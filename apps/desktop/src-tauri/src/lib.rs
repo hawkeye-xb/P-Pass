@@ -16,6 +16,7 @@ mod distribution;
 mod ipc;
 mod pair_qr;
 mod service_state;
+mod thumb_protocol;
 mod update_install;
 
 // QA-09 迁移（#211）：桌面壳现在有 9 个地方要调 platform 的能力，
@@ -2106,6 +2107,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        // #2112：注册只读缩略图自定义协议 `ppf-thumb`（仅由后台可信 status 同步根目录），
+        // 读盘走阻塞线程池，不阻塞 WebView 线程。
+        .manage(thumb_protocol::ThumbDirState::default())
+        .register_asynchronous_uri_scheme_protocol("ppf-thumb", |ctx, req, responder| {
+            let thumbs_dir = ctx
+                .app_handle()
+                .state::<thumb_protocol::ThumbDirState>()
+                .get();
+            tauri::async_runtime::spawn_blocking(move || {
+                let resp = thumb_protocol::serve_thumb_request(thumbs_dir.as_deref(), &req);
+                responder.respond(resp);
+            });
+        })
         .invoke_handler(tauri::generate_handler![
             daemon_api::daemon_status,
             daemon_api::daemon_low_space_ack,
@@ -2373,6 +2387,11 @@ mod tests {
                 "{key}：只允许本地打包的脚本文件"
             );
             assert_eq!(csp["object-src"], "'none'", "{key}");
+            assert_eq!(
+                csp["img-src"],
+                "'self' data: asset: http://asset.localhost ppf-thumb: http://ppf-thumb.localhost",
+                "{key}：图片源白名单只放本地、data、asset 与只读 ppf-thumb 协议（#2112）"
+            );
             assert!(
                 csp["connect-src"]
                     .as_str()

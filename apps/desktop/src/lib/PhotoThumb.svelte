@@ -7,8 +7,9 @@
   // #551: `serviceEpoch` 由 App 在服务恢复（onServiceBackOnline）时递增；
   // 变了就让失败态的格子在可见时重取一次（非失败态 no-op，DOM 不重建）。
   import { untrack } from "svelte";
+  import { convertFileSrc } from "@tauri-apps/api/core";
   import { callDaemon } from "./daemonApi.js";
-  import { createThumbLoader } from "./thumbLoader.js";
+  import { createThumbLoader, directThumbUrl } from "./thumbLoader.js";
 
   let { hash, size = 256, serviceEpoch = 0 } = $props();
   let src = $state(null);
@@ -31,13 +32,20 @@
   const loader = createThumbLoader(
     {
       call: (method, params) => callDaemon(method, params),
+      directUrl: () => directThumbUrl(convertFileSrc, hash, size),
       schedule: (ms, fn) => {
         const t = setTimeout(fn, ms);
         return () => clearTimeout(t);
       },
       whenVisible: (fn) => whenVisible(fn),
-      onSrc: (s) => (src = s),
-      onFailed: () => (failed = true),
+      onSrc: (s) => {
+        if (s) failed = false;
+        src = s;
+      },
+      onFailed: () => {
+        src = null;
+        failed = true;
+      },
     },
     {
       get hash() {
@@ -76,7 +84,7 @@
 </script>
 
 {#if src}
-  <img class="thumb" src={src} alt="" loading="lazy" bind:this={el} />
+  <img class="thumb" src={src} alt="" loading="lazy" bind:this={el} onerror={() => loader.onImgError(src)} />
 {:else if failed}
   <!-- #551: 失败格子也要绑 el，服务恢复后的重取靠它判可见。 -->
   <div class="thumb thumb-fail" bind:this={el}></div>

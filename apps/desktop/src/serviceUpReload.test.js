@@ -311,16 +311,25 @@ describe("DESK-38：服务恢复后照片墙自动重载", () => {
     expect(buttons[0].querySelector("img")).not.toBeNull();
     expect(thumbCalls("h1")).toBe(1);
 
-    // 用户停了服务：Rust 推 unreachable；这时 h2/h3 才进视口，thumb.get 失败 → 灰块。
+    // 用户停了服务：Rust 推 unreachable；这时 h2/h3 才进视口，thumb.get 失败。
+    // 注（#2112，AGENTS.md 第 321 条）：thumbLoader 对瞬时 IPC 报错增加了最多 2 次有限退避
+    // 重试（500ms + 1500ms，到期且可见）；耗尽后才落入 `.thumb-fail` 灰块并彻底停下。
     d.up = false;
     await pushServiceState("unreachable");
     await fireVisible();
-    expect(container.querySelectorAll(".thumb-fail").length).toBe(2);
     expect(thumbCalls("h2")).toBe(1);
-    // 服务没恢复之前，失败格子再进视口也不自己重试（不轮询、不自旋）。
+    await settle(500);
+    await fireVisible();
+    expect(thumbCalls("h2")).toBe(2);
+    await settle(1500);
+    await fireVisible();
+    expect(container.querySelectorAll(".thumb-fail").length).toBe(2);
+    expect(thumbCalls("h2")).toBe(3);
+    // 服务没恢复之前，耗尽有限退避后的失败格子再进视口也不自己重试（不轮询、不自旋）。
     await fireVisible();
     await settle(5000);
-    expect(thumbCalls("h2"), "离线期间不许自己重试").toBe(1);
+    await fireVisible();
+    expect(thumbCalls("h2"), "离线耗尽有限退避后不许再自己重试").toBe(3);
 
     // 服务被拉起来，停在照片页上不切页；Rust 推 running，代际让灰块重取。
     d.up = true;
@@ -332,8 +341,8 @@ describe("DESK-38：服务恢复后照片墙自动重载", () => {
       expect(b.isConnected, "缩略图按钮节点不许重建（DESK-38）").toBe(true);
       expect(b.querySelector("img")).not.toBeNull();
     }
-    expect(thumbCalls("h2"), "失败的格子恰好重取一次").toBe(2);
-    expect(thumbCalls("h3")).toBe(2);
+    expect(thumbCalls("h2"), "失败的格子恰好重取一次").toBe(4);
+    expect(thumbCalls("h3")).toBe(4);
     expect(thumbCalls("h1"), "真图是终态，不重拉（DESK-34）").toBe(1);
     const pages = invokeMock.mock.calls.filter(
       ([cmd, a]) => daemonMethodOf(cmd) === "timeline.page",

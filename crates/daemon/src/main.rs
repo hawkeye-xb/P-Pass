@@ -604,6 +604,7 @@ async fn run() -> anyhow::Result<()> {
         pending_rx,
         event_bus.clone(),
     );
+    ipc.set_thumbs_root(layout.thumbs());
     ipc.set_outdated_peers(outdated.clone());
     // #1118：配对时给手机看的电脑名（系统里的名字）。可能含用户真名：不写日志。
     let desktop_name = platform::adapter()

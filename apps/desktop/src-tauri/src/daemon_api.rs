@@ -9,10 +9,149 @@
 //! 参数名沿用后台服务的 snake_case（`rename_all = "snake_case"`），前端传的
 //! 键名与 daemon 收到的字段名一字不差。
 
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
+
 use serde_json::{json, Value};
 
-use crate::{ipc, ServiceStateManager};
+use crate::{ipc, thumb_protocol::ThumbDirState, ServiceStateManager};
 use tauri::Manager;
+
+/// #2112：`thumb.get` 并发上限（ADR 约定 4–6 路）。
+/// 批量 404 回退风暴下把并发短连接锁死在 6 路内，杜绝打爆 256 FD 上限。
+const THUMB_GET_MAX_CONCURRENCY: usize = 6;
+
+struct SemaphoreState {
+    available: usize,
+    waiters: VecDeque<(u64, Waker)>,
+    next_id: u64,
+}
+
+/// 零依赖异步有界信号量（支持取消安全与 Drop 自动释放唤醒）。
+pub(crate) struct AsyncSemaphore {
+    state: Mutex<SemaphoreState>,
+}
+
+impl AsyncSemaphore {
+    pub(crate) fn new(permits: usize) -> Self {
+        assert!(permits > 0, "semaphore permits must be > 0");
+        Self {
+            state: Mutex::new(SemaphoreState {
+                available: permits,
+                waiters: VecDeque::new(),
+                next_id: 0,
+            }),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> SemaphoreAcquire<'_> {
+        SemaphoreAcquire {
+            sem: self,
+            waiter_id: None,
+            acquired: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn available(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .available
+    }
+}
+
+pub(crate) struct SemaphoreAcquire<'a> {
+    sem: &'a AsyncSemaphore,
+    waiter_id: Option<u64>,
+    acquired: bool,
+}
+
+pub(crate) struct SemaphorePermit<'a> {
+    sem: &'a AsyncSemaphore,
+}
+
+impl<'a> Future for SemaphoreAcquire<'a> {
+    type Output = SemaphorePermit<'a>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut st = self.sem.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.available > 0 {
+            st.available -= 1;
+            if let Some(id) = self.waiter_id.take() {
+                if let Some(pos) = st.waiters.iter().position(|(wid, _)| *wid == id) {
+                    st.waiters.remove(pos);
+                }
+            }
+            self.acquired = true;
+            return Poll::Ready(SemaphorePermit { sem: self.sem });
+        }
+        match self.waiter_id {
+            Some(id) => {
+                if let Some((_, w)) = st.waiters.iter_mut().find(|(wid, _)| *wid == id) {
+                    *w = cx.waker().clone();
+                } else {
+                    // 曾被唤醒但名额被后来者抢先拿走，回到队首保持 FIFO。
+                    st.waiters.push_front((id, cx.waker().clone()));
+                }
+            }
+            None => {
+                let id = st.next_id;
+                st.next_id = st.next_id.wrapping_add(1);
+                st.waiters.push_back((id, cx.waker().clone()));
+                self.waiter_id = Some(id);
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for SemaphoreAcquire<'_> {
+    fn drop(&mut self) {
+        if self.acquired {
+            return;
+        }
+        if let Some(id) = self.waiter_id.take() {
+            let relay_waker = {
+                let mut st = self.sem.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(pos) = st.waiters.iter().position(|(wid, _)| *wid == id) {
+                    st.waiters.remove(pos);
+                    None
+                } else if st.available > 0 {
+                    // 若在被取消前刚被出队唤醒，接力唤醒下一位等待者防止丢失唤醒。
+                    st.waiters.pop_front().map(|(_, w)| w)
+                } else {
+                    None
+                }
+            };
+            if let Some(w) = relay_waker {
+                w.wake();
+            }
+        }
+    }
+}
+
+impl Drop for SemaphorePermit<'_> {
+    fn drop(&mut self) {
+        let waker = {
+            let mut st = self.sem.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.available += 1;
+            st.waiters.pop_front().map(|(_, w)| w)
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+}
+
+static THUMB_GET_SEMAPHORE: OnceLock<AsyncSemaphore> = OnceLock::new();
+
+fn thumb_get_semaphore() -> &'static AsyncSemaphore {
+    THUMB_GET_SEMAPHORE.get_or_init(|| AsyncSemaphore::new(THUMB_GET_MAX_CONCURRENCY))
+}
 
 /// 所有具名命令的同一条出口：发出去，失败记进诊断（DESK-63 #946）。
 ///
@@ -48,12 +187,18 @@ pub(crate) async fn daemon_status<R: tauri::Runtime>(
     shell_version: Option<String>,
 ) -> Result<Value, String> {
     let disk_encryption = window_disk_encryption().await;
-    forward(
-        app,
+    let res = forward(
+        app.clone(),
         "status",
         json!({ "shell_version": shell_version, "disk_encryption": disk_encryption }),
     )
-    .await
+    .await;
+    if let Ok(ref value) = res {
+        if let Some(state) = app.try_state::<ThumbDirState>() {
+            state.sync_from_status(value);
+        }
+    }
+    res
 }
 
 /// W-4：平台说磁盘加密状态由窗口程序读（Windows 服务形态：服务账户读不到）时，以主人身份读，
@@ -225,6 +370,7 @@ pub(crate) async fn daemon_thumb_get<R: tauri::Runtime>(
     // 后台 `ThumbSize` 的线上格式是整数（256 / 1024），前端也传数字。
     size: u32,
 ) -> Result<Value, String> {
+    let _permit = thumb_get_semaphore().acquire().await;
     forward(app, "thumb.get", json!({ "hash": hash, "size": size })).await
 }
 
@@ -415,5 +561,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// #2112：有界异步并发队列实测——并发 24 路慢任务进入上限 6 的信号量，
+    /// 活跃峰值必须严格 <= 6 且 > 1（并发真实生效），24 路全部完成且名额无泄漏。
+    /// 反证：放开上限或去掉 acquire ⇒ 峰值冲到 24，红。
+    #[test]
+    fn thumb_get_semaphore_bounds_concurrency_to_six() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        tauri::async_runtime::block_on(async {
+            let sem = Arc::new(super::AsyncSemaphore::new(super::THUMB_GET_MAX_CONCURRENCY));
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::new(AtomicUsize::new(0));
+
+            let mut handles = Vec::with_capacity(24);
+            for _ in 0..24 {
+                let sem = Arc::clone(&sem);
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let completed = Arc::clone(&completed);
+                handles.push(tauri::async_runtime::spawn(async move {
+                    let _permit = sem.acquire().await;
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    // 阻塞线程池短睡模拟 IPC 往返，给足窗口让并行任务撞满上限。
+                    let _ = tauri::async_runtime::spawn_blocking(|| {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    })
+                    .await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                }));
+            }
+            for h in handles {
+                h.await.expect("task completed");
+            }
+            let max_seen = peak.load(Ordering::SeqCst);
+            assert_eq!(completed.load(Ordering::SeqCst), 24);
+            assert!(
+                max_seen <= super::THUMB_GET_MAX_CONCURRENCY,
+                "并发峰值 {max_seen} 超过上限 {}",
+                super::THUMB_GET_MAX_CONCURRENCY
+            );
+            assert!(max_seen > 1, "并发峰值仅 {max_seen}，退化为串行");
+            assert_eq!(
+                sem.available(),
+                super::THUMB_GET_MAX_CONCURRENCY,
+                "任务结束后所有名额必须归还"
+            );
+        });
+    }
+
+    /// 取消安全：等待中的 Acquire 被提前 drop 不泄漏名额，且不会阻断排在后面的等待者。
+    #[test]
+    fn thumb_get_semaphore_handles_cancelled_waiter_without_starvation() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        let sem = super::AsyncSemaphore::new(1);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut f0 = Box::pin(sem.acquire());
+        let p0 = match Pin::as_mut(&mut f0).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("第一个名额必须立刻拿到"),
+        };
+
+        let mut f1 = Box::pin(sem.acquire());
+        assert!(Pin::as_mut(&mut f1).poll(&mut cx).is_pending());
+
+        let mut f2 = Box::pin(sem.acquire());
+        assert!(Pin::as_mut(&mut f2).poll(&mut cx).is_pending());
+
+        // 释放 p0（唤醒队首 f1），随后 f1 在被 poll 前被取消；f2 必须仍能顺利拿到名额。
+        drop(p0);
+        drop(f1);
+
+        let p2 = match Pin::as_mut(&mut f2).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("f1 取消后 f2 必须拿到名额"),
+        };
+        drop(p2);
+        assert_eq!(sem.available(), 1);
     }
 }
