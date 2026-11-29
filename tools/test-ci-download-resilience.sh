@@ -7,13 +7,16 @@
 #      「if 带 success()」与「key 取 steps.gradle-dist.outputs.key」——否则每次都从 services.gradle.org
 #      现拉发行版，GitHub 抖动时把 job / 发版卡住；没有 success() 又会把半截下载存进缓存。
 #   2. tools/fetch-ffmpeg.sh 的下载必须带 `curl -fL --retry 5 --retry-delay 2 --retry-all-errors`，
-#      且 verify_sha256 校验还在——重试不能换来「校验被绕开」。
+#      verify_sha256 校验还在（重试不能换来「校验被绕开」），且 FFMPEG_BTBN_BRANCH="nX.Y" 的
+#      版本号与 FFMPEG_WIN_ZIP / FFMPEG_LINUX_AMD64_TAR / FFMPEG_LINUX_ARM64_TAR 的 lgpl-X.Y 后缀、
+#      FFMPEG_MAC_VER 主次版本（X.Y）一致（防升版漏改导致 404 或跨端版本漂移）。
 #   3. 任何 workflow 都不许用 apt 装 just（#1683）：runner 解析 security.ubuntu.com 抖动时
 #      `apt-get install just` 整步红，flow-tests 与汇总它的 gate 连坐假红。走 install-action
 #      或带重试的二进制下载。
 # 反证：把 workflows 与 fetch-ffmpeg.sh 复制到临时目录做变异（删缓存 action / 去掉 success() /
 #       e2e 删缓存 action / 去掉 --retry-all-errors / --retry 5 改 0 / 原地删掉校验函数体 /
-#       原地删掉两处校验调用 / ci-docs 装 just 改回 apt），每种都必须判红；原样必须判绿。
+#       原地删掉两处校验调用 / lgpl-9.1 漂移成 lgpl-9.0 / FFMPEG_MAC_VER 主次版本漂移 /
+#       ci-docs 装 just 改回 apt），每种都必须判红；原样必须判绿。
 #
 # 用法: tools/test-ci-download-resilience.sh
 # 退出码: 0 全过 / 1 有失败
@@ -85,6 +88,36 @@ if not defined:
 elif calls < 2:
     bad.append(f"tools/fetch-ffmpeg.sh: verify_sha256 的调用只有 {calls} 处（两条下载路径都必须校验）")
 
+branch_m = re.search(r'^FFMPEG_BTBN_BRANCH="n(\d+\.\d+)"\s*$', text, re.M)
+if not branch_m:
+    bad.append('tools/fetch-ffmpeg.sh: 缺少 FFMPEG_BTBN_BRANCH="nX.Y" 定义')
+else:
+    branch_ver = branch_m.group(1)
+    for var in ("FFMPEG_WIN_ZIP", "FFMPEG_LINUX_AMD64_TAR", "FFMPEG_LINUX_ARM64_TAR"):
+        vm = re.search(rf'^{var}="([^"]+)"\s*$', text, re.M)
+        if not vm:
+            bad.append(f"tools/fetch-ffmpeg.sh: 缺少 {var} 定义")
+            continue
+        val = vm.group(1)
+        lgpl_m = re.search(r"lgpl-(\d+\.\d+)", val)
+        if not lgpl_m:
+            bad.append(f"tools/fetch-ffmpeg.sh: {var} 缺少 lgpl-X.Y 后缀（当前 {val!r}）")
+        elif lgpl_m.group(1) != branch_ver:
+            bad.append(
+                f"tools/fetch-ffmpeg.sh: {var} 的 lgpl-{lgpl_m.group(1)} 与 FFMPEG_BTBN_BRANCH=n{branch_ver} 不一致"
+            )
+        if "${FFMPEG_BTBN_BRANCH}" not in val and f"n{branch_ver}" not in val:
+            bad.append(
+                f"tools/fetch-ffmpeg.sh: {var} 未对齐 FFMPEG_BTBN_BRANCH=n{branch_ver}（当前 {val!r}）"
+            )
+    mac_m = re.search(r'^FFMPEG_MAC_VER="(\d+\.\d+)(?:\.\d+)*"\s*$', text, re.M)
+    if not mac_m:
+        bad.append('tools/fetch-ffmpeg.sh: 缺少或格式非法的 FFMPEG_MAC_VER="X.Y[.Z]" 定义')
+    elif mac_m.group(1) != branch_ver:
+        bad.append(
+            f"tools/fetch-ffmpeg.sh: FFMPEG_MAC_VER 主次版本 {mac_m.group(1)} 与 FFMPEG_BTBN_BRANCH=n{branch_ver} 不一致"
+        )
+
 for b in bad:
     print(b)
 sys.exit(1 if bad else 0)
@@ -139,6 +172,10 @@ mutant "fetch-ffmpeg.sh 原地删掉校验函数体（只留注释）" tools/fet
   "/^verify_sha256\(\) \{/,/^\}/d"
 mutant "fetch-ffmpeg.sh 原地删掉两处校验调用（函数还在）" tools/fetch-ffmpeg.sh \
   "/^[[:space:]]*verify_sha256[[:space:]]+/d"
+mutant "fetch-ffmpeg.sh 的 FFMPEG_WIN_ZIP 后缀 lgpl-9.1 漂移成 lgpl-9.0" tools/fetch-ffmpeg.sh \
+  's/(FFMPEG_WIN_ZIP=.*)lgpl-9\.1/\1lgpl-9.0/'
+mutant "fetch-ffmpeg.sh 的 FFMPEG_MAC_VER 主次版本与 BtbN 分支漂移" tools/fetch-ffmpeg.sh \
+  's/^FFMPEG_MAC_VER="9\.1"/FFMPEG_MAC_VER="9.0.2"/'
 mutant "ci-docs.yml 装 just 改回 apt" .github/workflows/ci-docs.yml \
   "s|uses: taiki-e/install-action@[0-9a-f]+.*|run: sudo apt-get install -y -qq just|"
 
