@@ -51,7 +51,7 @@ tools/ios/e2e-sim.sh           # 模拟器端到端：配对 → 选相册 → �
 
 - **模拟器相册授权**：`simctl privacy grant photos` 写进 TCC 库的行是 `auth_version=1`，App 读到的是「未决定」、一张照片也取不到；要把 `auth_version` 改成 2。`apps/ios/Packages/PPassMedia/scripts/sim-photos-auth.sh` 已封装，`auth_value=3` 是部分授权。SwiftPM 包的测试进程没有 bundle 身份，TCC 直接拒绝，所以 PPassMedia 的集成测试要挂宿主 App。详见 [PPassMedia README](../apps/ios/Packages/PPassMedia/README.md)。
 - **模拟器切片只有 arm64**：传输 XCFramework 的模拟器切片只编 `aarch64-apple-ios-sim`，工程里 `EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64`。Intel Mac（x86_64 模拟器）不支持。
-- **链接报 `Undefined symbols _nw_*`**：缺 Network.framework。iroh 依赖的 netdev 要用它；project.yml 与 `PPassTransport` 包都显式链接了 Network / SystemConfiguration / Security，自己新建 target 时别漏。
+- **链接报 `Undefined symbols _nw_*` 或 `_res_9_*`**：缺 Network.framework 或 libresolv。iroh 依赖的 netdev 要用它们；project.yml 与 `PPassTransport` 包都显式链接了 Network / SystemConfiguration / Security / libresolv，自己新建 target 时别漏。
 - **最低 iOS 16**：不许用 iOS 17 才有的 API（`@Observable` 等），状态用 `ObservableObject`。
 - **daemon 必须绑 `0.0.0.0:0`**：端到端里绑 `127.0.0.1` 会让首次拉取约 30 秒后失败（根因未查清，见 ios-device-forensics.md）。
 - **模拟器全被判不可用（`Unable to find a destination`）**：Xcode 自带的 SDK 比已装模拟器 runtime 新时会这样，`tools/ios/test.sh` 失败时会打印让该 SDK 用已装 runtime 的解法。
