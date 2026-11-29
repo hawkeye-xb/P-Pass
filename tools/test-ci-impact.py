@@ -182,10 +182,10 @@ class ImpactEngineTests(unittest.TestCase):
     def test_1_real_repo_graph_parsing_and_patch_closure(self) -> None:
         g = impact.RepoGraph(ROOT)
         self.assertIn("crates/transport", g.root_member_dirs)
-        self.assertIn("third_party/noq-udp", g.patch_dirs)
+        self.assertNotIn("third_party/noq-udp", g.patch_dirs)
         self.assertEqual(g.tauri_pkg, "p-pass-desktop")
         ffi_dirs = g.ffi_crate_prefixes()
-        self.assertTrue({"crates/transport", "crates/proto", "third_party/noq-udp"} <= ffi_dirs)
+        self.assertTrue({"crates/transport", "crates/proto", "crates/pair-pake"} <= ffi_dirs)
         self.assertEqual(set(g.rust_readers["apps/desktop/src/i18n/en.json"]), {"diag", "p-pass-desktop"})
         self.assertIn("daemon", g.rust_readers["docs/desktop/business-rules.zh-CN.md"])
         self.assertIn("p-pass-desktop", g.rust_readers["docs/desktop/business-rules.zh-CN.md"])
@@ -202,7 +202,7 @@ class ImpactEngineTests(unittest.TestCase):
         self.assertIn("assets/privacy/redact-vectors.json", g.android_readers)
         self.assertIn("assets/privacy/redact-vectors.json", g.ios_readers)
         self.assertIn("apps/ios/PPass/Resources/PrivacyInfo.xcprivacy", g.ios_ffi_readers)
-        self.assertIn("third_party/noq-udp", g.ios_ffi_inputs)
+        self.assertIn("crates/pair-pake", g.ios_ffi_inputs)
 
     def test_2_toml_python310_fallback_parity(self) -> None:
         fixed_toml = (
@@ -224,17 +224,25 @@ class ImpactEngineTests(unittest.TestCase):
         self.assertEqual(parsed_fixed_load["patch"]["crates-io"]["noq-udp"]["path"], "third_party/noq-udp")
 
         if impact.tomllib is not None:
+            parsed_fixed_std = impact.tomllib.loads(fixed_toml)
+            self.assertEqual(
+                parsed_fixed_fb["patch"]["crates-io"]["noq-udp"],
+                parsed_fixed_std["patch"]["crates-io"]["noq-udp"],
+            )
             sample = _read(ROOT / "Cargo.toml")
             parsed_fb = impact._parse_toml_fallback(sample)
             parsed_std = impact.tomllib.loads(sample)
             self.assertEqual(parsed_fb["workspace"]["members"], parsed_std["workspace"]["members"])
-            self.assertEqual(parsed_fb["patch"]["crates-io"]["noq-udp"], parsed_std["patch"]["crates-io"]["noq-udp"])
+            self.assertEqual(parsed_fb.get("patch"), parsed_std.get("patch"))
 
     def test_3_synthetic_symmetry_closures_and_fail_closed(self) -> None:
         tmp = Path(tempfile.mkdtemp(prefix="ci_impact_syn_"))
         try:
             _build_synthetic_repo(tmp)
             g = impact.RepoGraph(tmp)
+            self.assertIn("third_party/noq-udp", g.patch_dirs)
+            self.assertTrue({"crates/transport", "crates/proto", "third_party/noq-udp"} <= g.ffi_crate_prefixes())
+            self.assertIn("third_party/noq-udp", g.ios_ffi_inputs)
 
             def d(lane: str, files: list[str]) -> bool:
                 return impact.decide_ci(lane, files, tmp, graph=g)[0]
@@ -255,6 +263,9 @@ class ImpactEngineTests(unittest.TestCase):
                 self.assertTrue(d(lane, noq), f"expected True for {lane}")
             self.assertFalse(d("docs", noq))
             self.assertFalse(d("docs-flow", noq))
+            g_noq = impact.compute_local_gates(noq, tmp)
+            self.assertIn("cargo nextest run -p platform", g_noq)
+            self.assertIn("cargo nextest run -p transport", g_noq)
 
             # iOS 普通 UI 不触发 ios-ffi；FFI 测试 / PrivacyInfo / transport 触发 ios-ffi
             self.assertTrue(d("ios", [f"apps/ios/PPass/Home/AboutScreen.{EXT_SWIFT}"]))
@@ -392,7 +403,7 @@ class ImpactEngineTests(unittest.TestCase):
             [f"apps/ios/PPass/Home/AboutScreen.{EXT_SWIFT}"],
             ["apps/ios/PPass/Resources/PrivacyInfo.xcprivacy"],
             [f"crates/transport/src/lib.{EXT_RS}"],
-            [f"third_party/noq-udp/src/lib.{EXT_RS}"],
+            [f"crates/proto/src/lib.{EXT_RS}"],
             ["newthing/unknown.xyz"],
         ]
         for s in samples:
@@ -421,9 +432,9 @@ class ImpactEngineTests(unittest.TestCase):
         self.assertNotIn("just ci", g_unk)
         self.assertIn("just arch-check", g_unk)
 
-        g_noq = impact.compute_local_gates([f"third_party/noq-udp/src/lib.{EXT_RS}"], ROOT)
-        self.assertIn("cargo nextest run -p platform", g_noq)
-        self.assertIn("cargo nextest run -p transport", g_noq)
+        g_proto = impact.compute_local_gates([f"crates/proto/src/lib.{EXT_RS}"], ROOT)
+        self.assertIn("cargo nextest run -p proto", g_proto)
+        self.assertIn("cargo clippy -p proto --all-targets -- -D warnings", g_proto)
 
     def test_5_historical_pr_replays_when_workflows_migrated(self) -> None:
         ci_ios_txt = (ROOT / ".github/workflows/ci-ios.yml").read_text(encoding="utf-8")

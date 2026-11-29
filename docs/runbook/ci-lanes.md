@@ -63,7 +63,7 @@ stub `gh` 真跑两个脚本，再从 `release.yml` 抽收敛步骤的 run 块�
 ## 统一依赖图影响范围引擎（`tools/ci/impact.py`）与 `tools/ci-needs-full-lane.sh`
 
 - **云端与本地同源（#2089）**：`.github/actions/changes/action.yml`（`android` / `ios` / `ios-ffi` / `docs` / `docs-flow`）、`tools/ci-needs-full-lane.sh`（`default` / `rust-workspace`，保留原 CLI 契约）、`tools/flow/flow.py` 的 `pick_gates`、`tools/e3/verify` 的 Android lane 判定统一委托 `tools/ci/impact.py`。
-- **现场图推导**：直接解析 `Cargo.toml` / `apps/desktop/src-tauri/Cargo.toml` / `Cargo.lock`（含 `[patch.crates-io]` `third_party/noq-udp`）、跨目录 `include_str!` / `readFileSync` / `read_to_string` 契约消费者、`tools/build-ios-transport-xcframework.sh` 与 `apps/android/app/build.gradle.kts` `include(...)`、以及各 lane 活跃 workflow / action 的 `tools/` 引用闭包。
+- **现场图推导**：直接解析 `Cargo.toml` / `apps/desktop/src-tauri/Cargo.toml` / `Cargo.lock`（含若存在时的 `[patch.crates-io]` 本地路径依赖）、跨目录 `include_str!` / `readFileSync` / `read_to_string` 契约消费者、`tools/build-ios-transport-xcframework.sh` 与 `apps/android/app/build.gradle.kts` `include(...)`、以及各 lane 活跃 workflow / action 的 `tools/` 引用闭包。
 - **fail-closed 口径**：未知路径、空改动列表、未知 lane、git diff / git grep 异常、HEAD 不存在的 `tools/` 文件、workflow/action 里的动态 `tools/*$` 引用一律保守返回 `true`；不调用 `just` 的 CI lane 不会被 `justfile` 或 `tools/just/*.just` 误触。
 - **两个 Rust/Desktop lane**：`default`（`arch-check.sh` 扫 `apps/**` 与 `ci-desktop`）与 `rust-workspace`（主 workspace 专属，把未消费的 `apps/**` 算惰性），包含关系 `run_heavy=true ⇒ run_arch=true` 由 `tools/test-ci-needs-full-lane.sh` 与 `tools/test-ci-impact.py` 双方检验。
 - **justfile 拆分**：根 `justfile` 按领域拆至 `tools/just/` 并通过 `import` 引入；本地与 `ci-docs` 共用同一份 `flow-tests` 清单（在 `tools/just/checks.just`）。

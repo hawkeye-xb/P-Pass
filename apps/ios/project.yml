@@ -14,7 +14,7 @@ configFiles:
 # 本地 SwiftPM 包：PPassCore（Flow 引擎 / 账本 / 后台任务薄层）、PPassMedia（PhotoKit）、
 # PPassTransport（传输 XCFramework 的 Swift 绑定，包定义在 TransportFFITests/，产物由
 # tools/build-ios-transport-xcframework.sh 在构建前生成到 TransportFFITests/Generated/，不入库）。
-# 系统框架 Network / SystemConfiguration / Security 由 PPassTransport 包的 linkerSettings 带上。
+# 系统框架 Network / SystemConfiguration / Security 与系统库 libresolv 由 PPassTransport 包的 linkerSettings 带上。
 packages:
   PPassCore:
     path: Packages/PPassCore
@@ -49,10 +49,11 @@ targets:
         product: PPassBackgroundTasks
       - package: PPassMedia
       - package: PPassTransport
-      # 兜底：显式链接，不依赖包的传递 linkerSettings（缺 Network 会报 Undefined symbols _nw_*）。
+      # 兜底：显式链接，不依赖包的传递 linkerSettings（缺 Network 会报 Undefined symbols _nw_*；缺 libresolv 会报 netdev 的 _res_9_*）。
       - sdk: Network.framework
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
+      - sdk: libresolv.tbd
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(PPASS_BUNDLE_ID)

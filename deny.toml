@@ -12,10 +12,6 @@ ignore = [
   # (notify 7 is the current stable line; notify 8 reworks the dep tree).
   # Re-check when bumping notify.
   "RUSTSEC-2024-0384",
-  # `paste` is unmaintained (informational, no vulnerability). Pulled in via
-  # iroh → netwatch → netlink-packet-core (T-020); no safe upgrade exists
-  # upstream. Re-check when bumping iroh.
-  "RUSTSEC-2024-0436",
   # Unmaintained (informational, no vulnerability), both via iroh-blobs
   # (T-021): atomic-polyfill ← postcard, proc-macro-error ← genawaiter ←
   # bao-tree. No safe upgrade exists upstream. Re-check when bumping

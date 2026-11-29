@@ -2,7 +2,7 @@
 //! 必须及时返回，不能停在收包循环里。
 //!
 //! 走的是 iroh 实际用的那一层（`noq_udp::UdpSocketState::recv`）。macOS / iOS
-//! 上它落到 `recv_single`，这正是 `third_party/noq-udp` 补丁改的函数；Linux /
+//! 上它落到 `recv_single`（上游 `noq-udp 1.5.0` 已修复该处截断包处理）；Linux /
 //! Android 走 recvmmsg、Windows 走 WSARecvMsg，同样的断言在那里也必须成立。
 //! 放在 platform 这个 crate：CI 的 macOS lane 只跑 `cargo test -p platform`。
 

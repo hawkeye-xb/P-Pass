@@ -27,6 +27,7 @@ let package = Package(
                 .linkedFramework("SystemConfiguration"),
                 .linkedFramework("Security"),
                 .linkedFramework("Network"),
+                .linkedLibrary("resolv"),
             ]
         ),
         .testTarget(
