@@ -324,6 +324,10 @@ pub struct IpcServer {
     desktop_name: Option<String>,
     /// #1115：`config.set_library` 的写入处。`None`（测试沙盒、测试）= 这个方法不开放。
     library_location: Option<Arc<crate::library_location::LibraryLocation>>,
+    /// #2112：当前库的缩略图根目录（`layout.thumbs()`），由 `status` 暴露给桌面壳
+    /// 只读自定义协议 `ppf-thumb` 零拷贝直读。未注入时优先取 `query.thumbs_root`，
+    /// 再兜底回老布局 `layout::legacy::thumbs(&self.data_dir)`。
+    thumbs_root: std::sync::OnceLock<PathBuf>,
 }
 
 /// #1122：审计载荷导出时去掉设备名（含改名前后的名字）。设备名是用户起的
@@ -1155,6 +1159,7 @@ impl IpcServer {
             outdated: crate::router::OutdatedPeers::new(),
             desktop_name: None,
             library_location: None,
+            thumbs_root: std::sync::OnceLock::new(),
         }
     }
 
@@ -1189,6 +1194,12 @@ impl IpcServer {
     /// timeline/thumb/asset.*。重复 set 静默忽略（只注入一次）。
     pub fn set_query(&self, query: crate::query::QueryEngine) {
         let _ = self.query.set(query);
+    }
+
+    /// #2112：注入当前库的缩略图根目录（`layout.thumbs()`），由 `status` 返回给桌面壳
+    /// `ppf-thumb` 协议直读；重复 set 静默忽略。
+    pub fn set_thumbs_root(&self, path: PathBuf) {
+        let _ = self.thumbs_root.set(path);
     }
 
     /// #563: inject the Flow delivery port so `device.revoke` can cancel the
@@ -2637,6 +2648,12 @@ impl IpcServer {
                 crate::device_projection::Removal::Removed => removed_devices += 1,
             }
         }
+        let thumbs_dir = self
+            .thumbs_root
+            .get()
+            .cloned()
+            .or_else(|| self.query.get().map(|q| q.thumbs_root.clone()))
+            .unwrap_or_else(|| crate::layout::legacy::thumbs(&self.data_dir));
         Ok(serde_json::json!({
             // T-090 data-plane fields (桌面总览卡直接消费).
             "photo_count": photo_count,
@@ -2666,6 +2683,8 @@ impl IpcServer {
             // photo folder" needs an answer to "传到哪儿了" (real
             // walkthrough question, 2026-07-31).
             "library_dir": self.data_dir.display().to_string(),
+            // #2112：当前库的本机缩略图目录（layout.thumbs()），供桌面壳 ppf-thumb 只读协议直读。
+            "thumbs_dir": thumbs_dir.display().to_string(),
             // #639：上一次「更改照片库位置」没成的原因（keyed ui_err）；没有就是 null。
             "relocate_error": self
                 .library_location
@@ -3526,6 +3545,120 @@ mod tests {
                     .unwrap_or_default()
                     .contains("ui.err_library_sensitive"),
             "服务端已有事实时不许被客户端伪造的 user_dirs 覆盖：{resp:?}"
+        );
+    }
+
+    /// #2112：`status` 返回当前库的 `thumbs_dir`（注入 `set_thumbs_root` 后返回注入路径，
+    /// 换库重启后随新 `layout.thumbs()` 更新，未注入回退老布局），而无可用库的等待态
+    /// （`unconfigured` / `library_missing` / `relocating`）绝不暴露 `thumbs_dir`。
+    /// 反证：去掉 `status` 中的 `thumbs_dir` 字段或去掉 `set_thumbs_root` 优先读取，本测试红。
+    #[tokio::test]
+    async fn status_reports_thumbs_dir_and_waiting_states_omit_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+
+        let status_req = || Req {
+            id: "status".into(),
+            method: "status".into(),
+            params: serde_json::json!({}),
+            ..Default::default()
+        };
+
+        // 1. 未显式注入 thumbs_root 时，兜底返回老布局 `.ppf/thumbs`。
+        let server_legacy = test_server(&db, dir.path());
+        let resp = server_legacy.dispatch(status_req(), None).await;
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(
+            resp.result.unwrap()["thumbs_dir"].as_str(),
+            Some(
+                crate::layout::legacy::thumbs(dir.path())
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        // 2. 注入 `layout.thumbs()` 后返回本机库缩略图目录；换库构造新实例随新 layout 更新。
+        let local_base = dir.path().join("local");
+        let layout_a = crate::layout::LibraryLayout::new(
+            &dir.path().join("lib-a"),
+            &local_base,
+            "11111111111111111111111111111111",
+        );
+        let server_a = test_server(&db, layout_a.root());
+        server_a.set_thumbs_root(layout_a.thumbs());
+        let resp_a = server_a.dispatch(status_req(), None).await;
+        assert!(resp_a.ok, "{resp_a:?}");
+        assert_eq!(
+            resp_a.result.unwrap()["thumbs_dir"].as_str(),
+            Some(layout_a.thumbs().display().to_string().as_str())
+        );
+
+        let layout_b = crate::layout::LibraryLayout::new(
+            &dir.path().join("lib-b"),
+            &local_base,
+            "22222222222222222222222222222222",
+        );
+        let server_b = test_server(&db, layout_b.root());
+        server_b.set_thumbs_root(layout_b.thumbs());
+        let resp_b = server_b.dispatch(status_req(), None).await;
+        assert!(resp_b.ok, "{resp_b:?}");
+        assert_eq!(
+            resp_b.result.unwrap()["thumbs_dir"].as_str(),
+            Some(layout_b.thumbs().display().to_string().as_str())
+        );
+        assert_ne!(layout_a.thumbs(), layout_b.thumbs());
+
+        // 3. 无可用库状态（unconfigured / library_missing / relocating）不带 thumbs_dir。
+        let location = Arc::new(crate::library_location::LibraryLocation::with(
+            None,
+            dir.path().join("platform"),
+        ));
+        let uncfg = unconfigured_dispatch(
+            &status_req(),
+            IpcClient::Shell,
+            "0.12.3",
+            0,
+            &location,
+            None,
+        )
+        .await;
+        assert!(uncfg.ok);
+        assert!(
+            uncfg.result.unwrap().get("thumbs_dir").is_none(),
+            "unconfigured 不许返回 thumbs_dir"
+        );
+
+        let missing = library_missing_dispatch(
+            &status_req(),
+            IpcClient::Shell,
+            "0.12.3",
+            0,
+            MissingFacts {
+                dir: dir.path(),
+                local_base: &local_base,
+                picked_count: None,
+            },
+            None,
+        );
+        assert!(missing.ok);
+        assert!(
+            missing.result.unwrap().get("thumbs_dir").is_none(),
+            "library_missing 不许返回 thumbs_dir"
+        );
+
+        let live = crate::relocate::Live::new(crate::relocate::Plan {
+            from: dir.path().join("lib-a"),
+            to: dir.path().join("lib-b"),
+            id: "11111111111111111111111111111111".into(),
+            flipped: false,
+            promoting: false,
+        });
+        let reloc = relocating_dispatch(&status_req(), IpcClient::Shell, "0.12.3", 0, &live);
+        assert!(reloc.ok);
+        assert!(
+            reloc.result.unwrap().get("thumbs_dir").is_none(),
+            "relocating 不许返回 thumbs_dir"
         );
     }
 }
