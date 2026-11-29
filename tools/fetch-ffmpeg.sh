@@ -16,7 +16,7 @@
 #
 # #700 起 Windows / Linux 改了口径，macOS 不变：
 #   Windows / Linux → BtbN 的**固定地址** `releases/download/latest/
-#                     ffmpeg-n9.0-latest-*-lgpl-9.0.*`：锁死 9.0 这条
+#                     ffmpeg-n9.1-latest-*-lgpl-9.1.*`：锁死 9.1 这条
 #                     release 分支（只进 bug 修复，不跳大版本），校验用
 #                     **同一个 release 里官方的 checksums.sha256**。
 #   macOS           → evermeet.cx 带版本号的固定地址 + 本仓写死的 SHA256
@@ -31,11 +31,11 @@
 #   - 仍然 fail-closed：拿不到官方校验和、或文件与之不符，一律删文件 +
 #     非零退出，绝不「校验不了就先用着」。能挡住传输损坏、截断、CDN 投毒。
 #   - 放松的是「冻结点」：校验和来自发布方而不是本仓，所以挡不住 BtbN 本身
-#     被攻破后连同 checksums 一起换包；内容也会随 9.0 分支的修复版更新。
+#     被攻破后连同 checksums 一起换包；内容也会随 9.1 分支的修复版更新。
 #     这里只在 CI 上把 ffmpeg 当外部工具跑缩略图测试，产品从不捆绑它，
 #     接受这个取舍。
 #
-# 👉 升级大版本时：改 FFMPEG_BTBN_BRANCH（n9.0 → nX.Y）和文件名里的
+# 👉 升级大版本时：改 FFMPEG_BTBN_BRANCH（n9.1 → nX.Y）和文件名里的
 #    lgpl-X.Y；macOS 那条 evermeet 版本与之保持同一大版本。改完把官方
 #    checksum 那一行改错一位跑一次反证 → 本脚本必须非零退出。
 set -euo pipefail
@@ -50,11 +50,11 @@ set -euo pipefail
 # --disable-libxvid`，不含 GPL 组件，与 BUILD-08 给 libheif 选 `[core]`
 # 摘掉 x265 是同一个取舍。
 FFMPEG_BTBN_BASE="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
-FFMPEG_BTBN_BRANCH="n9.0"
+FFMPEG_BTBN_BRANCH="n9.1"
 
-FFMPEG_WIN_ZIP="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-win64-lgpl-9.0.zip"
-FFMPEG_LINUX_AMD64_TAR="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-linux64-lgpl-9.0.tar.xz"
-FFMPEG_LINUX_ARM64_TAR="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-linuxarm64-lgpl-9.0.tar.xz"
+FFMPEG_WIN_ZIP="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-win64-lgpl-9.1.zip"
+FFMPEG_LINUX_AMD64_TAR="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-linux64-lgpl-9.1.tar.xz"
+FFMPEG_LINUX_ARM64_TAR="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-linuxarm64-lgpl-9.1.tar.xz"
 
 # ── macOS：evermeet.cx ────────────────────────────────────────────────
 # BtbN **不出 macOS 构建**（该 release 只有 win64/winarm64/linux64/
@@ -62,7 +62,7 @@ FFMPEG_LINUX_ARM64_TAR="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-linuxarm64-lgpl-9.0.
 # evermeet 的 `getrelease/zip` 是滚动地址，**但它同时提供带版本号的固定
 # 地址** `https://evermeet.cx/ffmpeg/ffmpeg-<ver>.zip`（由
 # `https://evermeet.cx/ffmpeg/info/ffmpeg/release` 这个 JSON 接口给出），
-# 钉的就是后者。大版本 9.0 与上面 BtbN 的 n9.0 分支对齐，是刻意选的。
+# 钉的就是后者。大版本 9.1 与上面 BtbN 的 n9.1 分支对齐，是刻意选的。
 #
 # ⚠️ **许可不对称，必须知情**：evermeet 的构建是 **GPL** 的
 # （二进制里实测含 `--enable-gpl --enable-libx264 --enable-libx265`），
@@ -75,8 +75,8 @@ FFMPEG_LINUX_ARM64_TAR="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-linuxarm64-lgpl-9.0.
 # 🔴 **重估触发条件**：哪天真要把 ffmpeg 捆进 macOS 安装包（MOB-74 菜单里
 #    的方案 A），这个 GPL 选择**必须在发版之前重新评估**，否则就是带着
 #    GPL 组件分发。那一刻请回到本注释。
-FFMPEG_MAC_VER="9.0.2"
-FFMPEG_MAC_SHA256="4acc0be580f9b2788029eb7bd4d645ff87968911b0a62aeeb3940d42d54558d5"
+FFMPEG_MAC_VER="9.1"
+FFMPEG_MAC_SHA256="9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a301820598a"
 
 DEST="${1:-$(dirname "$0")/ffmpeg}"
 mkdir -p "$DEST"
