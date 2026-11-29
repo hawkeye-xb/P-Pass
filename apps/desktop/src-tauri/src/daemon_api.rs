@@ -181,24 +181,39 @@ fn forward_blocking<R: tauri::Runtime>(
     }
 }
 
-#[tauri::command(rename_all = "snake_case")]
-pub(crate) async fn daemon_status<R: tauri::Runtime>(
+/// #2112：`daemon_status` 的唯一响应处理入口——拿到 `status` 结果后，若为 `Ok` 则同步
+/// 更新托管的 [`ThumbDirState`]（`Err` 保留旧值不动），供 `ppf-thumb` 协议零拷贝直读。
+async fn daemon_status_with<R: tauri::Runtime, F, Fut>(
     app: tauri::AppHandle<R>,
-    shell_version: Option<String>,
-) -> Result<Value, String> {
-    let disk_encryption = window_disk_encryption().await;
-    let res = forward(
-        app.clone(),
-        "status",
-        json!({ "shell_version": shell_version, "disk_encryption": disk_encryption }),
-    )
-    .await;
+    fetch: F,
+) -> Result<Value, String>
+where
+    F: FnOnce(tauri::AppHandle<R>) -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let res = fetch(app.clone()).await;
     if let Ok(ref value) = res {
         if let Some(state) = app.try_state::<ThumbDirState>() {
             state.sync_from_status(value);
         }
     }
     res
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_status<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    shell_version: Option<String>,
+) -> Result<Value, String> {
+    let disk_encryption = window_disk_encryption().await;
+    daemon_status_with(app, move |app| {
+        forward(
+            app,
+            "status",
+            json!({ "shell_version": shell_version, "disk_encryption": disk_encryption }),
+        )
+    })
+    .await
 }
 
 /// W-4：平台说磁盘加密状态由窗口程序读（Windows 服务形态：服务账户读不到）时，以主人身份读，
@@ -363,6 +378,17 @@ pub(crate) async fn daemon_timeline_page<R: tauri::Runtime>(
     .await
 }
 
+/// #2112：`daemon_thumb_get` 的唯一限流执行入口——进入前占用全局 6 路并发信号量，
+/// 确保批量 404 回退风暴不会打爆 macOS 256 FD 上限。
+async fn run_thumb_get_bounded<F, Fut>(op: F) -> Result<Value, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Value, String>>,
+{
+    let _permit = thumb_get_semaphore().acquire().await;
+    op().await
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn daemon_thumb_get<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -370,8 +396,8 @@ pub(crate) async fn daemon_thumb_get<R: tauri::Runtime>(
     // 后台 `ThumbSize` 的线上格式是整数（256 / 1024），前端也传数字。
     size: u32,
 ) -> Result<Value, String> {
-    let _permit = thumb_get_semaphore().acquire().await;
-    forward(app, "thumb.get", json!({ "hash": hash, "size": size })).await
+    run_thumb_get_bounded(move || forward(app, "thumb.get", json!({ "hash": hash, "size": size })))
+        .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -648,5 +674,119 @@ mod tests {
         };
         drop(p2);
         assert_eq!(sem.available(), 1);
+    }
+
+    /// #2112 wiring：`daemon_status` 的响应同步入口必须刷新托管在 Tauri App 上的
+    /// `ThumbDirState`（正常写入、换库更新、报错不误清、不可用态清空）。
+    /// 反证：去掉 `daemon_status_with` 里的 `app.try_state::<ThumbDirState>()` 同步 ⇒ 红。
+    #[test]
+    fn daemon_status_syncs_managed_thumb_dir_state() {
+        use std::path::PathBuf;
+        use tauri::Manager as _;
+
+        let app = mock_builder()
+            .manage(super::ThumbDirState::default())
+            .build(mock_context(noop_assets()))
+            .expect("mock app");
+        let handle = app.handle().clone();
+
+        tauri::async_runtime::block_on(async {
+            assert_eq!(app.state::<super::ThumbDirState>().get(), None);
+
+            // 1. 正常 status 写入 thumbs_dir
+            let r1 = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "thumbs_dir": "/tmp/lib-a/thumbs" }))
+            })
+            .await;
+            assert!(r1.is_ok());
+            assert_eq!(
+                app.state::<super::ThumbDirState>().get(),
+                Some(PathBuf::from("/tmp/lib-a/thumbs"))
+            );
+
+            // 2. 换库后刷新 thumbs_dir
+            let r2 = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "thumbs_dir": "/tmp/lib-b/thumbs" }))
+            })
+            .await;
+            assert!(r2.is_ok());
+            assert_eq!(
+                app.state::<super::ThumbDirState>().get(),
+                Some(PathBuf::from("/tmp/lib-b/thumbs"))
+            );
+
+            // 3. 瞬时 IPC 错误不覆盖既有目录
+            let r_err = super::daemon_status_with(handle.clone(), |_| async {
+                Err("transient ipc error".into())
+            })
+            .await;
+            assert!(r_err.is_err());
+            assert_eq!(
+                app.state::<super::ThumbDirState>().get(),
+                Some(PathBuf::from("/tmp/lib-b/thumbs"))
+            );
+
+            // 4. 不可用态清空 thumbs_dir
+            let r_missing = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "library_missing": true, "thumbs_dir": "/tmp/lib-b/thumbs" }))
+            })
+            .await;
+            assert!(r_missing.is_ok());
+            assert_eq!(app.state::<super::ThumbDirState>().get(), None);
+        });
+    }
+
+    /// #2112 wiring：驱动 `daemon_thumb_get` 的真实限流入口 `run_thumb_get_bounded`，
+    /// 24 路并发必须被全局 6 路信号量压在 `1 < peak <= 6`，全部完成且名额无泄漏。
+    /// 反证：去掉 `run_thumb_get_bounded` 中的 `thumb_get_semaphore().acquire().await` ⇒ 峰值冲到 24，红。
+    #[test]
+    fn daemon_thumb_get_bounded_helper_caps_concurrency_to_six() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        tauri::async_runtime::block_on(async {
+            let active = Arc::new(AtomicUsize::new(0));
+            let peak = Arc::new(AtomicUsize::new(0));
+            let completed = Arc::new(AtomicUsize::new(0));
+
+            let mut handles = Vec::with_capacity(24);
+            for i in 0..24 {
+                let active = Arc::clone(&active);
+                let peak = Arc::clone(&peak);
+                let completed = Arc::clone(&completed);
+                handles.push(tauri::async_runtime::spawn(async move {
+                    let res = super::run_thumb_get_bounded(move || async move {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        let _ = tauri::async_runtime::spawn_blocking(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        })
+                        .await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        Ok(json!({ "idx": i }))
+                    })
+                    .await;
+                    assert!(res.is_ok());
+                }));
+            }
+            for h in handles {
+                h.await.expect("task completed");
+            }
+            let max_seen = peak.load(Ordering::SeqCst);
+            assert_eq!(completed.load(Ordering::SeqCst), 24);
+            assert!(
+                max_seen <= super::THUMB_GET_MAX_CONCURRENCY,
+                "并发峰值 {max_seen} 超过上限 {}",
+                super::THUMB_GET_MAX_CONCURRENCY
+            );
+            assert!(max_seen > 1, "并发峰值仅 {max_seen}，退化为串行");
+
+            let mut reacquired = Vec::with_capacity(super::THUMB_GET_MAX_CONCURRENCY);
+            for _ in 0..super::THUMB_GET_MAX_CONCURRENCY {
+                reacquired.push(super::thumb_get_semaphore().acquire().await);
+            }
+            drop(reacquired);
+        });
     }
 }
