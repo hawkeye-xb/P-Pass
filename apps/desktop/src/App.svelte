@@ -2234,7 +2234,7 @@
               {#key imageFrame}
                 {@const frame = imageFrame}
                 <img class="photo-viewer-img" src={frame.src} alt={photoName(photoViewer)}
-                  onload={() => imageViewer?.onLoad(frame)} onerror={() => imageViewer?.onError(frame)} />
+                  onerror={() => imageViewer?.onError(frame)} />
               {/key}
             {:else if viewerSrc}
               <img class="photo-viewer-img" src={viewerSrc} alt={photoName(photoViewer)}

@@ -105,6 +105,21 @@ it("显示 1440 预览；系统打开与文件管理器只发送照片标识", a
   }
 });
 
+it("旧库的 1440 路径未命中时，使用本次请求返回的预览而不再读同一个路径", async () => {
+  desktop();
+  await click(/^查看大图/);
+  const viewer = within(await dialog());
+  const initial = viewer.getByRole("img", { name: /^查看大图/ });
+  expect(initial.getAttribute("src")).toBe(`ppf-thumb://localhost/${hash}.1440.jpg`);
+  await fireEvent.error(initial);
+  await waitFor(() => {
+    expect(viewer.getByRole("img", { name: /^查看大图/ }).getAttribute("src"))
+      .toBe("data:image/jpeg;base64,VEhVTUI=");
+  });
+  expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_thumb_get"))
+    .toEqual([["daemon_thumb_get", { hash, size: 1440 }]]);
+});
+
 it("按设备筛选全部图库，来源相册只读且显示设备名", async () => {
   desktop();
   const filters = await screen.findByRole("combobox", { name: "来源设备" });

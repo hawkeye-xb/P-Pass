@@ -4,7 +4,7 @@ import { createImageViewer } from "./viewerImage.js";
 const hash = "a".repeat(64);
 const url = (size) => `ppf-thumb://localhost/${hash}.${size}.jpg`;
 
-function viewer(call = vi.fn(async () => ({ placeholder: false }))) {
+function viewer(call = vi.fn(async () => ({ jpeg_base64: "/9j/2Q==" }))) {
   const onChange = vi.fn();
   const scheduleRetry = vi.fn(() => () => {});
   const loader = createImageViewer({
@@ -24,7 +24,7 @@ describe("大图预览", () => {
     expect(v.call).not.toHaveBeenCalled();
   });
 
-  it("1440 缺失时先显示旧 1024、按需补 1440，随后仍从协议读取", async () => {
+  it("1440 直读缺档时先显示旧 1024，再用本次生成的 1440 JPEG", async () => {
     const v = viewer();
     v.load();
     const initial = v.current();
@@ -32,7 +32,7 @@ describe("大图预览", () => {
     expect(v.current().src).toBe(url(1024));
     expect(v.call).toHaveBeenCalledExactlyOnceWith("thumb.get", { hash, size: 1440 });
     await generated;
-    expect(v.current().src).toBe(url(1440));
+    expect(v.current().src).toBe("data:image/jpeg;base64,/9j/2Q==");
     expect(v.current()).not.toBe(initial);
   });
 
@@ -60,19 +60,19 @@ describe("大图预览", () => {
     expect(v.call).toHaveBeenCalledTimes(1);
     const retry = v.scheduleRetry.mock.lastCall[1]();
     v.dispose();
-    finish({ placeholder: false });
+    finish({ jpeg_base64: "/9j/2Q==" });
     await retry;
     expect(v.current().src).toBe(url(1024));
   });
 
-  it("补出的 1440 仍不可读时保留已读到的 1024，不循环补图", async () => {
+  it("生成 1440 时旧 1024 尚未载入，也直接使用生成的 JPEG", async () => {
     const v = viewer();
     v.load();
     const generated = v.onError(v.current());
-    v.onLoad(v.current());
+    const old = v.current();
     await generated;
-    v.onError(v.current());
-    expect(v.current().src).toBe(url(1024));
+    await v.onError(old);
+    expect(v.current().src).toBe("data:image/jpeg;base64,/9j/2Q==");
     expect(v.call).toHaveBeenCalledTimes(1);
   });
 });

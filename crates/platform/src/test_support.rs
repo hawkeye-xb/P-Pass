@@ -21,6 +21,16 @@
 use std::io;
 use std::path::Path;
 
+/// 扩展盘符路径及传给系统默认应用时的预期形式。
+pub fn system_opener_path_example() -> (&'static Path, &'static Path) {
+    let verbatim = Path::new(r"\\?\C:\photos\a.jpg");
+    #[cfg(windows)]
+    let expected = Path::new(r"C:\photos\a.jpg");
+    #[cfg(not(windows))]
+    let expected = verbatim;
+    (verbatim, expected)
+}
+
 /// 本系统上「能指向目录的链接」的一种形态。
 ///
 /// Windows 有两种（junction 与目录符号链接），unix 一种（符号链接）。
