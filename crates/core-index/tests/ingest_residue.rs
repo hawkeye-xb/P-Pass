@@ -89,6 +89,9 @@ async fn a_path_with_an_index_row_is_never_swept() {
         src_device: vec![0xcc; 32],
         added_at: 0,
         thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
     })
     .await
     .unwrap();

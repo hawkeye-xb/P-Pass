@@ -1072,6 +1072,16 @@ impl FlowDelivery {
             // phone's own flow.status() fallback kicked in, for a receipt
             // the daemon had known about the entire time).
             let rebound = self.matching_grant(&grant).await?;
+            let hash = array32(&rebound.content_hash).expect("validated by checked_request");
+            self.ingestor
+                .record_duplicate_source(
+                    &hash,
+                    &rebound.node_id,
+                    &rebound.file_name,
+                    &source_hint_for_grant(&rebound),
+                )
+                .await
+                .map_err(|e| self.ingest_failure(&e))?;
             let receipt = self.persisted_receipt(&rebound).await?;
             // NET-24: the push stays (it is the acceleration path for any
             // caller already subscribed), but it is no longer the ONLY way
@@ -1148,6 +1158,18 @@ impl FlowDelivery {
         peer: NodeId,
         grant: &FlowGrant,
     ) -> Result<FlowStatusReply, DeliveryError> {
+        // #2149: 1x 物理原文件去重快路——不拉字节、不建硬链接或软链接，
+        // 但必须将本台手机的投递来源记入 `asset_source`。
+        let hash = array32(&grant.content_hash).expect("validated by checked_request");
+        self.ingestor
+            .record_duplicate_source(
+                &hash,
+                &grant.node_id,
+                &grant.file_name,
+                &source_hint_for_grant(grant),
+            )
+            .await
+            .map_err(|e| self.ingest_failure(&e))?;
         let receipt_id = receipt_id()?;
         if !self
             .db
@@ -1440,17 +1462,20 @@ impl FlowDelivery {
         // 逐张入库只在两种例外写审计（见 `Ingestor::ingest_flow`）。
         match self
             .ingestor
-            .ingest_flow(&IncomingFile {
-                src_path: staged.clone(),
-                file_name: grant.file_name.clone(),
-                media_type: grant.media_type.clone(),
-                src_device: grant.node_id.clone(),
-                // DESK-12: the phone's own capture-time fact travels on the
-                // wire in this same request — reading it here (not from the
-                // durable `grant`) avoids a schema migration for a value
-                // that is only ever needed once, at this ingest call.
-                capture_at_ms_hint: Some(request.capture_at_ms),
-            })
+            .ingest_flow_with_source(
+                &IncomingFile {
+                    src_path: staged.clone(),
+                    file_name: grant.file_name.clone(),
+                    media_type: grant.media_type.clone(),
+                    src_device: grant.node_id.clone(),
+                    // DESK-12: the phone's own capture-time fact travels on the
+                    // wire in this same request — reading it here (not from the
+                    // durable `grant`) avoids a schema migration for a value
+                    // that is only ever needed once, at this ingest call.
+                    capture_at_ms_hint: Some(request.capture_at_ms),
+                },
+                &source_hint_for_grant(grant),
+            )
             .await
         {
             Ok(outcome) => {
@@ -2281,6 +2306,18 @@ fn unix_ms_now() -> i64 {
 
 fn storage_error(error: storage::StorageError) -> DeliveryError {
     DeliveryError::Storage(error.to_string())
+}
+
+fn source_hint_for_grant(grant: &FlowGrant) -> core_index::SourceHint {
+    let kind = if grant.source == "picked" {
+        "picked"
+    } else {
+        "library"
+    };
+    core_index::SourceHint {
+        source_kind: Some(kind.to_string()),
+        source_album: None,
+    }
 }
 
 #[cfg(test)]

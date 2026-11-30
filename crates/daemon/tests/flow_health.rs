@@ -549,6 +549,9 @@ async fn offer_of_content_the_library_already_has_completes_even_on_a_full_disk(
         src_device: vec![9u8; 32],
         added_at: 1,
         thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
     })
     .await
     .unwrap();

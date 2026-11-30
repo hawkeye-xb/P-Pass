@@ -1,6 +1,6 @@
 //! #851: 用原图替换旧副本——索引侧的原子一步与别名查询。
 
-use crate::{Asset, Db, Result};
+use crate::{album_repo::bump_albums_rev_tx, Asset, Db, Result};
 
 /// 一次尚未换完文件的替换（见 migrations/0011）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,8 +11,9 @@ pub struct PendingSwap {
 }
 
 impl Db {
-    /// 一个事务里：删旧行、插新行（同一个 rel_path）、记别名（并把指向旧指纹的旧别名改指新指纹）、
-    /// 记一条待换文件。任何一步失败整体回滚，索引不会出现「旧行没了、新行没进来」。
+    /// 一个事务里：插新行、把旧行的设备来源与虚拟相册引用迁到新指纹、删旧行、
+    /// 记别名（并把指向旧指纹的旧别名改指新指纹）、记一条待换文件。
+    /// 任何一步失败整体回滚，索引不会出现「旧行没了、新行没进来」或「替换原图后相册/来源丢了」。
     pub async fn supersede_asset(
         &self,
         old_hash: &[u8],
@@ -21,14 +22,11 @@ impl Db {
         now_ms: i64,
     ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
-        sqlx::query("DELETE FROM asset WHERE hash = ?")
-            .bind(old_hash)
-            .execute(&mut *tx)
-            .await?;
         sqlx::query(
-            "INSERT INTO asset (hash, rel_path, media_type, bytes, taken_at, width, height,
-                                src_device, added_at, thumb_state)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO asset (
+                 hash, rel_path, media_type, bytes, taken_at, width, height,
+                 src_device, added_at, thumb_state, duration_ms, thumbhash, meta_state
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&new.hash)
         .bind(&new.rel_path)
@@ -40,8 +38,61 @@ impl Db {
         .bind(&new.src_device)
         .bind(new.added_at)
         .bind(new.thumb_state)
+        .bind(new.duration_ms)
+        .bind(&new.thumbhash)
+        .bind(new.meta_state)
         .execute(&mut *tx)
         .await?;
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO asset_source (
+                 hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+             )
+             SELECT ?1, ?2, src_device, file_name, source_kind, source_album, added_at
+             FROM asset_source
+             WHERE hash = ?3",
+        )
+        .bind(&new.hash)
+        .bind(&new.rel_path)
+        .bind(old_hash)
+        .execute(&mut *tx)
+        .await?;
+
+        let moved_items = sqlx::query("UPDATE OR IGNORE album_item SET hash = ?1 WHERE hash = ?2")
+            .bind(&new.hash)
+            .bind(old_hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let deduped_items = sqlx::query("DELETE FROM album_item WHERE hash = ?1")
+            .bind(old_hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if moved_items > 0 || deduped_items > 0 {
+            sqlx::query(
+                "UPDATE album
+                 SET rev = rev + 1,
+                     updated_at = MAX(updated_at, ?1),
+                     cover_hash = CASE WHEN cover_hash = ?2 THEN ?3 ELSE cover_hash END
+                 WHERE cover_hash = ?2
+                    OR EXISTS (
+                        SELECT 1 FROM album_item
+                        WHERE album_item.album_id = album.album_id AND album_item.hash = ?3
+                    )",
+            )
+            .bind(now_ms)
+            .bind(old_hash)
+            .bind(&new.hash)
+            .execute(&mut *tx)
+            .await?;
+            bump_albums_rev_tx(&mut tx).await?;
+        }
+
+        sqlx::query("DELETE FROM asset WHERE hash = ?")
+            .bind(old_hash)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE asset_alias SET new_hash = ? WHERE new_hash = ?")
             .bind(&new.hash)
             .bind(old_hash)

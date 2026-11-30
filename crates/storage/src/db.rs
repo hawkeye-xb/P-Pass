@@ -226,4 +226,105 @@ mod tests {
         assert!(err.is_schema_newer_than_binary(), "{err}");
         assert!(!crate::StorageError::InvalidCursor.is_schema_newer_than_binary());
     }
+
+    /// #2149：验证 0016 终局迁移对存量 0015 老库的升级回填与二次打开幂等性。
+    #[tokio::test]
+    async fn migration_0016_backfills_legacy_assets_and_reopens_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        // 1. 先只跑到 0015，构造升级前的真实老库与存量 asset 行。
+        let pre_0016 = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                MIGRATOR
+                    .migrations
+                    .iter()
+                    .filter(|m| m.version < 16)
+                    .cloned()
+                    .collect(),
+            ),
+            ignore_missing: MIGRATOR.ignore_missing,
+            locking: MIGRATOR.locking,
+            no_tx: MIGRATOR.no_tx,
+        };
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            pre_0016.run(&mut *conn).await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+
+        let h1 = vec![0x11u8; 32];
+        let h2 = vec![0x22u8; 32];
+        let d1 = vec![0xA1u8; 32];
+        let d2 = vec![0xB2u8; 32];
+        for (h, rel, dev, added) in [
+            (
+                &h1,
+                "originals/a1a1a1a1/2026/07/IMG_0001.HEIC",
+                &d1,
+                1_750_000_001_000i64,
+            ),
+            (&h2, "originals/flat.jpg", &d2, 1_750_000_002_000i64),
+        ] {
+            sqlx::query(
+                "INSERT INTO asset (
+                     hash, rel_path, media_type, bytes, taken_at, width, height,
+                     src_device, added_at, thumb_state
+                 ) VALUES (?, ?, 'image/jpeg', 1234, 1750000000000, 800, 600, ?, ?, 1)",
+            )
+            .bind(h)
+            .bind(rel)
+            .bind(dev)
+            .bind(added)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+
+        // 2. 用当前二进制打开老库，触发 0016 迁移与存量 asset_source 回填。
+        let db = Db::open(&path).await.expect("upgrade 0015 -> 0016");
+        let a1 = db.get_asset(&h1).await.unwrap().expect("h1 preserved");
+        assert_eq!(a1.duration_ms, None);
+        assert_eq!(a1.thumbhash, None);
+        assert_eq!(a1.meta_state, 0);
+        assert_eq!(a1.thumb_state, 1, "既有 thumb_state 保持不变");
+        assert_eq!(db.albums_rev().await.unwrap(), 0);
+
+        let s1 = db.list_asset_sources(&h1).await.unwrap();
+        assert_eq!(s1.len(), 1);
+        assert_eq!(s1[0].rel_path, "originals/a1a1a1a1/2026/07/IMG_0001.HEIC");
+        assert_eq!(s1[0].file_name, "IMG_0001.HEIC");
+        assert_eq!(s1[0].src_device, d1);
+        assert_eq!(s1[0].source_kind, "library");
+        assert_eq!(s1[0].source_album, None);
+        assert_eq!(s1[0].added_at, 1_750_000_001_000);
+
+        let s2 = db.list_asset_sources(&h2).await.unwrap();
+        assert_eq!(s2.len(), 1);
+        assert_eq!(s2[0].file_name, "flat.jpg");
+        db.close().await;
+
+        // 3. 再次打开同一数据库，验证迁移幂等、不重复生成记录。
+        let db_again = Db::open(&path).await.expect("reopen migrated 0016 db");
+        assert_eq!(db_again.list_asset_sources(&h1).await.unwrap().len(), 1);
+        assert_eq!(db_again.list_asset_sources(&h2).await.unwrap().len(), 1);
+    }
 }

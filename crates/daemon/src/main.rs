@@ -517,6 +517,19 @@ async fn run() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // #2149: 删掉 `index.sqlite` 重启或换新电脑首次挂载照片库时，`album` 表为空，
+    // 从库盘 `.ppf/albums.json` 自动恢复虚拟相册与条目引用（暂缺原图的哈希待后续 Reconcile 收编后自动显现）。
+    match core_index::restore_albums_from_snapshot_if_empty(&db, &data_dir).await {
+        Ok(true) => tracing::info!(
+            "#2149: 已从 {} 恢复虚拟相册快照",
+            data_dir.join(core_index::ALBUMS_SNAPSHOT_REL).display()
+        ),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(
+            "#2149: 读取虚拟相册快照 {} 失败：{e}",
+            data_dir.join(core_index::ALBUMS_SNAPSHOT_REL).display()
+        ),
+    }
     // ── Persistent daemon identity (真机 P0: 每次重启换 NodeId 会把
     // 所有已配对手机变成孤儿——配对绑的就是 NodeId). #1109：macOS 存
     // data protection 钥匙串，Windows / Linux 仍是数据目录里的 identity.key；

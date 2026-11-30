@@ -31,6 +31,15 @@ use storage::{AuditEntry, Db};
 
 use crate::events::{self, EventBus};
 
+/// 缺失主路径资产的对账结果（#2149）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum MissingAssetOutcome {
+    /// `asset_source` 中存在另一份存活且内容一致的物理副本，已晋升为新主路径。
+    Promoted(String),
+    /// 无任何存活副本，已按外部删除清理 `asset` 行并记录 `external_delete` 墓碑。
+    Removed,
+}
+
 /// 一轮对账的统计（供调用方记录/测试断言）。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ReconcileReport {
@@ -99,22 +108,9 @@ impl Reconcile {
     /// 对账一轮：枚举索引侧全集，磁盘上缺文件即按外部删除清理。
     /// 任何单条失败不中断整轮（一条坏路径不拖垮其余），返回统计。
     pub async fn run_once(&self) -> ReconcileReport {
-        let Ok(paths) = self.db.list_asset_paths().await else {
-            // 索引不可读（库损坏等）——静默跳过本轮，等下一轮再试；
-            // 对账是收敛手段，不能把 daemon 启动搞挂。
-            return ReconcileReport::default();
-        };
         let mut report = ReconcileReport::default();
         if !self.library_here() {
             return report;
-        }
-        for (hash, rel_path) in paths {
-            if !self.library_root.join(&rel_path).exists()
-                && self.remove_asset(&hash, &rel_path).await.is_ok()
-            {
-                report.removed += 1;
-                self.total_removed.fetch_add(1, Ordering::Relaxed);
-            }
         }
 
         // #1044 B3：口径统一前 adopt/rebuild 收进来的非媒体行（`Thumbs.db`、
@@ -122,22 +118,46 @@ impl Reconcile {
         // 索引的筛选查询。
         self.purge_non_media_rows().await;
 
-        // IDX-01: 另一半方向——文件在、索引行没了就补回来。
-        //
-        // 为什么先删后收：两个方向的作用集天然不相交（删的是"行在文件没了"，
-        // 收的是"文件在行没了"），顺序不影响结果；先删只是让同一轮里被判为
-        // 外部删除的那条不会白白参与下面的 hash 计算。
-        //
-        // 为什么不看 `audit_tombstone`：墓碑记的是"这份内容离开过库"，而能走
-        // 到这里说明文件此刻**确实躺在 originals/ 里**——那是有人把它放回来
-        // 了。按墓碑把它永久拉黑，会让"删了又放回来"的照片再也进不了库，
-        // 比本卡要修的问题更糟。
+        // IDX-01 / #2149: 先跑孤儿收编与路径原地晋升，再跑缺失路径对账：
+        // - 若用户在 Finder 里将照片从目录 X 移到目录 Y，先跑 `adopt_orphans` 会识别出
+        //   旧 `rel_path` 已消失且 Y 的 BLAKE3 哈希匹配既有资产，当场 `promote_asset_path`
+        //   原地更新主路径与 `asset_source`，不删 `asset`、不删缩略图、不写假 `external_delete` 墓碑；
+        // - 若用户在目录 Z 放了同内容第二份副本，`adopt_orphans` 先把 Z 记入 `asset_source`，
+        //   随后即使 X 被删也能由 `reconcile_missing_asset` 无损晋升 Z；
+        // - 不看 `audit_tombstone`：墓碑记的是"这份内容离开过库"，而此刻文件躺在 `originals/`
+        //   说明用户把它放回来了（此时保留在 `album_item` 中的哈希引用也随之自动恢复可见）。
         if let Some(node_id) = &self.local_node_id {
             match core_index::adopt_orphans(&self.db, &self.library_root, node_id).await {
                 Ok(adopted) => report.adopted = adopted.adopted,
-                // 与上面 `list_asset_paths` 失败同一条纪律：对账是收敛手段，
+                // 与下面 `list_asset_paths` 失败同一条纪律：对账是收敛手段，
                 // 一轮收编失败就等下一轮，绝不把 daemon 启动搞挂。
                 Err(e) => tracing::warn!("IDX-01: 孤儿收编本轮失败，等下一轮：{e}"),
+            }
+        }
+
+        let Ok(paths) = self.db.list_asset_paths().await else {
+            // 索引不可读（库损坏等）——静默跳过本轮，等下一轮再试；
+            // 对账是收敛手段，不能把 daemon 启动搞挂。
+            return report;
+        };
+        for (hash, rel_path) in paths {
+            if !self.library_root.join(&rel_path).exists() {
+                if let Ok(MissingAssetOutcome::Removed) =
+                    self.reconcile_missing_asset(&hash, &rel_path).await
+                {
+                    report.removed += 1;
+                    self.total_removed.fetch_add(1, Ordering::Relaxed);
+                }
+            } else if let Ok(candidates) = self.db.list_distinct_source_rel_paths(&hash).await {
+                // 主路径仍在，清理 `asset_source` 里已被用户删除的次要物理副本路径并归并来源到主路径。
+                for cand in candidates {
+                    if cand != rel_path && !self.library_root.join(&cand).exists() {
+                        let _ = self
+                            .db
+                            .prune_dead_source_path(&hash, &cand, &rel_path)
+                            .await;
+                    }
+                }
             }
         }
 
@@ -206,6 +226,47 @@ impl Reconcile {
             );
         }
         here
+    }
+
+    /// #2149：主路径 `rel_path` 缺失时的统一裁决（`run_once` 与 `LibraryWatcher::reconcile_under` 共用）：
+    /// 1. 先检查 `asset_source` 是否登记了另一份存活的普通文件副本且 BLAKE3 哈希仍等于 `hash`；
+    ///    若有，调用 `promote_asset_path` 将存活副本提升为主路径并合并来源，不删 `asset`、不删缩略图、不写墓碑；
+    /// 2. 若无任何存活副本，调用 `remove_asset` 执行外部删除（`album_item` 无外键级联，相册哈希引用保留）。
+    pub(crate) async fn reconcile_missing_asset(
+        &self,
+        hash: &[u8],
+        rel_path: &str,
+    ) -> storage::Result<MissingAssetOutcome> {
+        let candidates = self.db.list_distinct_source_rel_paths(hash).await?;
+        let mut dead_cands = Vec::new();
+        for cand in candidates {
+            if cand == rel_path {
+                continue;
+            }
+            let full = self.library_root.join(&cand);
+            let is_live_regular = std::fs::symlink_metadata(&full)
+                .map(|m| m.file_type().is_file() && m.len() > 0)
+                .unwrap_or(false);
+            if !is_live_regular {
+                dead_cands.push(cand);
+                continue;
+            }
+            let matches_hash = tokio::task::spawn_blocking(move || core_index::hash_file(&full))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|actual| actual.as_slice() == hash)
+                .unwrap_or(false);
+            if matches_hash {
+                self.db.promote_asset_path(hash, rel_path, &cand).await?;
+                for dead in &dead_cands {
+                    let _ = self.db.prune_dead_source_path(hash, dead, &cand).await;
+                }
+                return Ok(MissingAssetOutcome::Promoted(cand));
+            }
+        }
+        self.remove_asset(hash, rel_path).await?;
+        Ok(MissingAssetOutcome::Removed)
     }
 
     /// WATCH-01: `pub(crate)`——目录监听的局部对账复用同一清理逻辑
@@ -394,6 +455,9 @@ mod tests {
             src_device: vec![7u8; 32],
             added_at: 12345,
             thumb_state: 1,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
         })
         .await
         .unwrap();
@@ -434,6 +498,9 @@ mod tests {
             src_device: vec![7u8; 32],
             added_at: 1,
             thumb_state: 2,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
         };
         std::fs::write(month.join("Thumbs.db"), b"junk").unwrap();
         db.insert_asset(&row(
@@ -531,6 +598,9 @@ mod tests {
             src_device: vec![1u8; 32],
             added_at: 1,
             thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
         })
         .await
         .unwrap();
@@ -557,5 +627,189 @@ mod tests {
             "filesystem-detected deletion is unattributable by design"
         );
         assert!(!tombstones[0].entry.recoverable);
+    }
+
+    // #2149：多副本下删除主路径文件时，自动晋升 `asset_source` 里的存活副本，
+    // 不删 `asset`、不写 `external_delete` 墓碑，相册条目持续可见。
+    // 反证：若 `reconcile_missing_asset` 直接走 `remove_asset`，此处 `removed == 1` 且相册变空，断言红。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_primary_copy_promotes_surviving_duplicate_and_keeps_album_membership() {
+        let db = Db::open_in_memory().await.unwrap();
+        let dir = library_dir();
+        let local = [0xccu8; 32];
+        let a_dir = dir.path().join("originals/folder-a");
+        let b_dir = dir.path().join("originals/folder-b");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::create_dir_all(&b_dir).unwrap();
+        let bytes = b"identical photo bytes across two folders";
+        std::fs::write(a_dir.join("dup.jpg"), bytes).unwrap();
+        std::fs::write(b_dir.join("dup.jpg"), bytes).unwrap();
+        let hash = core_index::hash_file(&a_dir.join("dup.jpg"))
+            .unwrap()
+            .to_vec();
+
+        let reconcile = Reconcile::new(db.clone(), dir.path()).with_local_node_id(local);
+        let r1 = reconcile.run_once().await;
+        assert_eq!((r1.adopted, r1.removed), (1, 0));
+        let asset_before = db.get_asset(&hash).await.unwrap().unwrap();
+        assert_eq!(asset_before.rel_path, "originals/folder-a/dup.jpg");
+        assert_eq!(
+            db.list_distinct_source_rel_paths(&hash).await.unwrap(),
+            vec![
+                "originals/folder-a/dup.jpg".to_string(),
+                "originals/folder-b/dup.jpg".to_string()
+            ]
+        );
+
+        let album = db.create_shared_album("家庭旅行", None, 100).await.unwrap();
+        db.add_album_items(&album.album_id, std::slice::from_ref(&hash), None, 101)
+            .await
+            .unwrap();
+
+        // 删除主副本 folder-a/dup.jpg，次要副本 folder-b/dup.jpg 仍在（含未接 local_node_id 的局部对账路径）：
+        std::fs::remove_file(a_dir.join("dup.jpg")).unwrap();
+        let watcher_reconcile = Reconcile::new(db.clone(), dir.path());
+        let outcome = watcher_reconcile
+            .reconcile_missing_asset(&hash, "originals/folder-a/dup.jpg")
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            MissingAssetOutcome::Promoted("originals/folder-b/dup.jpg".into())
+        );
+
+        let asset_after = db
+            .get_asset(&hash)
+            .await
+            .unwrap()
+            .expect("存活副本在，资产不得删除");
+        assert_eq!(asset_after.rel_path, "originals/folder-b/dup.jpg");
+        assert!(
+            db.list_tombstones_for_asset(&hash)
+                .await
+                .unwrap()
+                .is_empty(),
+            "有存活副本晋升时绝不写 external_delete 墓碑"
+        );
+        let visible = db.list_album_assets(&album.album_id).await.unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].rel_path, "originals/folder-b/dup.jpg");
+    }
+
+    // #2149：用户在 Finder 里把单份照片从旧目录移到新目录后跑 `run_once`，
+    // 原地更新 `rel_path`（保留 `added_at` / `thumb_state`）、零墓碑、不丢相册引用。
+    // 反证：若 `run_once` 先删后收，此处会产生 `removed == 1` + `external_delete` 墓碑 + `thumb_state` 归零，断言红。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn moving_file_across_folders_updates_path_in_place_without_tombstone_or_album_loss() {
+        let db = Db::open_in_memory().await.unwrap();
+        let dir = library_dir();
+        let local = [0xccu8; 32];
+        let old_dir = dir.path().join("originals/2026/05");
+        let new_dir = dir.path().join("originals/精选");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        let old_file = old_dir.join("move_me.jpg");
+        std::fs::write(&old_file, b"moved photo content").unwrap();
+        let hash = core_index::hash_file(&old_file).unwrap().to_vec();
+
+        db.insert_asset(&storage::Asset {
+            hash: hash.clone(),
+            rel_path: "originals/2026/05/move_me.jpg".into(),
+            media_type: "image/jpeg".into(),
+            bytes: 19,
+            taken_at: Some(1_700_000_000_000),
+            width: Some(800),
+            height: Some(600),
+            src_device: vec![0xaa; 32],
+            added_at: 77777,
+            thumb_state: 1,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+        let album = db.create_shared_album("精选", None, 200).await.unwrap();
+        db.add_album_items(&album.album_id, std::slice::from_ref(&hash), None, 201)
+            .await
+            .unwrap();
+
+        std::fs::rename(&old_file, new_dir.join("move_me.jpg")).unwrap();
+
+        let reconcile = Reconcile::new(db.clone(), dir.path()).with_local_node_id(local);
+        let report = reconcile.run_once().await;
+        assert_eq!(report.removed, 0, "库内挪动文件不得算作外部删除");
+        assert_eq!(report.adopted, 0, "已在册哈希原地晋升不虚增 adopted");
+
+        let updated = db.get_asset(&hash).await.unwrap().unwrap();
+        assert_eq!(updated.rel_path, "originals/精选/move_me.jpg");
+        assert_eq!(updated.added_at, 77777, "added_at 原封不动");
+        assert_eq!(updated.thumb_state, 1, "缩略图状态不归零");
+        assert!(db
+            .list_tombstones_for_asset(&hash)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.list_album_assets(&album.album_id).await.unwrap().len(),
+            1
+        );
+    }
+
+    // #2149：`album_item` 不设到 `asset(hash)` 的外键级联——原图被外部删除期间相册不可见该幽灵，
+    // 但哈希引用保留；当原图稍后放回 `originals/` 被重新收编后，相册成员自动恢复可见。
+    // 反证：若 `album_item` 配了 `ON DELETE CASCADE`，第一轮删除就会抹掉相册成员，放回后长度为 0，断言红。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn external_delete_keeps_album_item_and_reappearing_file_restores_album_visibility() {
+        let db = Db::open_in_memory().await.unwrap();
+        let dir = library_dir();
+        let local = [0xccu8; 32];
+        let folder = dir.path().join("originals/2026/11");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("temp_away.jpg");
+        let content = b"temporarily moved outside library";
+        std::fs::write(&file, content).unwrap();
+        let hash = core_index::hash_file(&file).unwrap().to_vec();
+
+        let reconcile = Reconcile::new(db.clone(), dir.path()).with_local_node_id(local);
+        assert_eq!(reconcile.run_once().await.adopted, 1);
+        let album = db.create_shared_album("灾备验证", None, 300).await.unwrap();
+        db.add_album_items(&album.album_id, std::slice::from_ref(&hash), None, 301)
+            .await
+            .unwrap();
+        assert_eq!(
+            db.list_album_assets(&album.album_id).await.unwrap().len(),
+            1
+        );
+
+        // 外部移出库盘：
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(reconcile.run_once().await.removed, 1);
+        assert!(
+            db.list_album_assets(&album.album_id)
+                .await
+                .unwrap()
+                .is_empty(),
+            "原图不在时相册可见视图不返回幽灵条目"
+        );
+        let retained: Vec<Vec<u8>> = db
+            .list_album_items(&album.album_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|it| it.hash)
+            .collect();
+        assert_eq!(
+            retained,
+            vec![hash.clone()],
+            "album_item 哈希引用必须保留，不能被级联删除"
+        );
+
+        // 用户把原图重新放回 originals/：
+        std::fs::write(&file, content).unwrap();
+        assert_eq!(reconcile.run_once().await.adopted, 1);
+        let restored = db.list_album_assets(&album.album_id).await.unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].hash, hash);
     }
 }

@@ -347,17 +347,24 @@ impl LibraryWatcher {
             .unwrap_or_default();
 
             for (hash, rel_path) in missing {
-                if self
+                match self
                     .inner
                     .reconcile
-                    .remove_asset(&hash, &rel_path)
+                    .reconcile_missing_asset(&hash, &rel_path)
                     .await
-                    .is_ok()
                 {
-                    removed += 1;
-                    if let Some(t) = &self.inner.throttle {
-                        t.signal();
+                    Ok(crate::reconcile::MissingAssetOutcome::Removed) => {
+                        removed += 1;
+                        if let Some(t) = &self.inner.throttle {
+                            t.signal();
+                        }
                     }
+                    Ok(crate::reconcile::MissingAssetOutcome::Promoted(_)) => {
+                        if let Some(t) = &self.inner.throttle {
+                            t.signal();
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
         }

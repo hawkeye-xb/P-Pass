@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use storage::{Asset, Db};
 
-use crate::{dedup, IndexError, Ingestor, Result};
+use crate::{albums_snapshot::sync_albums_snapshot, dedup, IndexError, Ingestor, Result};
 
 /// 一次替换最多向手机要这么多字节（MP4 的 moov 可能有几 MB）；超过就拒绝，不整张重传。
 pub const MAX_REGION_BYTES: u64 = 8 * 1024 * 1024;
@@ -209,10 +209,12 @@ impl Ingestor {
             return Ok(SupersedeApplied::Refused(reason));
         }
 
+        let prev_albums_rev = self.db.albums_rev().await?;
         let replacement = Asset {
             hash: new.to_vec(),
             bytes: size as i64,
             thumb_state: 0,
+            meta_state: 0,
             ..asset
         };
         if let Err(e) = self
@@ -231,6 +233,9 @@ impl Ingestor {
         }
         // 走到这里待换记录已在：换文件失败时 staged 必须留着，由 `finish_pending_swaps` 补完。
         self.swap_in(new, &plan.rel_path, &staged_rel).await?;
+        if self.db.albums_rev().await? > prev_albums_rev {
+            sync_albums_snapshot(&self.db, &self.library_root).await?;
+        }
         Ok(SupersedeApplied::Replaced {
             rel_path: plan.rel_path.clone(),
         })
