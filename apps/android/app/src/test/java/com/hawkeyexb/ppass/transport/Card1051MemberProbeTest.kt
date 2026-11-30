@@ -45,7 +45,7 @@ class Card1051MemberProbeTest {
         assertNotNull(hello)
         assertEquals("e".repeat(32), hello!!.pairingId)
         assertEquals("Home PC", hello.deviceName)
-        // Only hello — never backup.begin (that is the whole point of #1051).
+        // Only hello — never backup.begin (member probe stays read-only).
         assertEquals(listOf(Methods.HELLO), desk.methods)
     }
 

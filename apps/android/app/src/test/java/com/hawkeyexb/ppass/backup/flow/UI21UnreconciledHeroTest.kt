@@ -29,7 +29,7 @@ class UI21UnreconciledHeroTest {
     // 引擎还没算待办时首页是 H-C；引擎自己启动（start → 重算待办）之后，不碰电脑就回到三元组 7 / 7。
     // 反证 1：FlowEngine.start() 去掉 refreshPending() → pendingKnown 一直是 false，settle 后仍是 Unreconciled，红。
     // 反证 2：visibleEngineView 不看 pendingKnown（恒返回 view）→ 第一段断言 Unreconciled 变 Triplet，红
-    //        （那等于在待办没算出来时就说数，是 #418 要堵的另一句假话）。
+    //        （待办未算出前绝不能输出确定张数）。
     @Test
     fun `the unreconciled hero clears by itself on the phone without reaching the computer`() = runTest {
         val rig = Rig(this)

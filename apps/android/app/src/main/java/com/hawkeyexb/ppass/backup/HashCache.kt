@@ -24,6 +24,7 @@ fun hashCacheKey(
     api30Plus: Boolean,
 ): String = if (api30Plus) "$uri|g$generation" else "$uri|m$dateModified|s$bytes"
 
+/** 缓存优先计算内容哈希：命中直接返回，未命中才调用 [open] 重算并回写。 */
 fun hashWithCache(cache: HashCache, key: String, open: () -> InputStream): String {
     cache.get(key)?.let { return it }
     return open().use { blake3Hex(it) }.also { cache.put(key, it) }
@@ -60,6 +61,7 @@ class HashCache(private val file: File) {
         memory[key] = hash
     }
 
+    /** 缓存条目数（供清理阈值判断）。 */
     fun size(): Int = memory.size
 
     /** 按内容 hash 反查 fileKey（uri 部分）；可能命中旧 key，调用方需按当前 key 重算确认。 */
@@ -69,6 +71,7 @@ class HashCache(private val file: File) {
             .filter { it.value in hashes }
             .mapTo(mutableSetOf()) { it.key.substringBefore('|') }
 
+    /** 通过 tmp+rename 落盘（通常在哈希阶段末调用一次以持久化命中）。 */
     fun flush() {
         file.parentFile?.mkdirs()
         val tmp = File(file.parentFile, "${file.name}.tmp")
@@ -76,6 +79,7 @@ class HashCache(private val file: File) {
         check(atomicReplace(tmp, file)) { "cannot persist hash cache" }
     }
 
+    /** 仅保留 uri 前缀位于 [validUris] 内的条目；集合未变化时不写盘。 */
     fun prune(validUris: Set<String>) {
         val kept = memory.filterKeys { it.substringBefore('|') in validUris }.toMutableMap()
         if (kept.size != memory.size) {

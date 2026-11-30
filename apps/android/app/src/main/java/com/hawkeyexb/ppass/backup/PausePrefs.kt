@@ -5,6 +5,7 @@ import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+/** 用户按下「暂停」的时刻（unix ms；0 表示无待续传暂停）。 */
 @Serializable
 data class PauseState(val pausedAt: Long = 0L)
 
@@ -13,6 +14,7 @@ class PausePrefs(private val dir: File) {
     private val file = File(dir, "pause_state.json")
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** 读盘失败或文件不存在一律返回 0，防止单个偏好文件异常崩溃。 */
     fun pausedAt(): Long =
         if (file.isFile) {
             runCatching {
@@ -28,6 +30,7 @@ class PausePrefs(private val dir: File) {
     }
 }
 
+/** 一轮备份开跑的时刻（unix ms；0 表示从未运行）。 */
 @Serializable
 data class RunStartState(val startedAt: Long = 0L)
 
@@ -36,6 +39,7 @@ class RunStartPrefs(private val dir: File) {
     private val file = File(dir, "run_start.json")
     private val json = Json { ignoreUnknownKeys = true }
 
+    /** 读盘失败或文件不存在一律返回 0，防止单个偏好文件异常崩溃。 */
     fun startedAt(): Long =
         if (file.isFile) {
             runCatching {

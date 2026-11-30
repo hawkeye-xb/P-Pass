@@ -112,7 +112,7 @@ class MOB114KnownDesktopRoundTripTest {
 
     @Test
     fun an_onboarded_desktop_without_its_own_scope_goes_back_through_onboarding() {
-        // MOB-92：范围必须按这台问；这台没有范围，就让用户重选。
+        // 范围按当前桌面查询；该桌面无范围则引导用户重选。
         OnboardedDesktopsStore(dir()).markOnboarded(macNodeId)
         assertFalse(known(macNodeId))
     }
@@ -150,8 +150,8 @@ class MOB114KnownDesktopRoundTripTest {
     @Test
     fun onboarding_completion_writes_the_marker_and_disconnect_never_clears_it() {
         val src = main()
-        // #1263：没有完成页了——首次选范围点「开始备份」就是走完 onboarding。
-        // #1321：决定页的两个出口（首次选范围 / 单张选完）都经 markDecided 落标记。
+        // 首次选范围点击「开始备份」即完成 onboarding（无独立完成页）。
+        // 决定页两个出口（首次选范围 / 单张选完）均经 markDecided 落标记。
         val finish = src.substringAfter("is Screen.Buckets -> {").substringAfter("if (s.firstTime) {").substringBefore("} else if")
         assertTrue("走完 onboarding 必须落标记", finish.contains("markDecided(s.pairing, \"scope\")"))
         val mark = src.substringAfter("val markDecided: (Pairing, String) -> Unit = {").substringBefore("\n    }")
@@ -161,7 +161,7 @@ class MOB114KnownDesktopRoundTripTest {
         val clear = src.substringAfter("private fun clearLocalPairing(").substringBefore("\n}")
         assertFalse("断开 / 配对失效不许碰「连过」的标记", clear.contains("OnboardedDesktops"))
         assertFalse("断开 / 配对失效不许碰「连过」的标记", clear.contains("onboarded_desktops"))
-        // MOB-95：断开的处置只在清单里——「连过」那一行必须是 KEEP，且断开真的走清单。
+        // 断开处置统一收口在清单中：「连过」状态须为 KEEP，且断开流程走清单执行。
         assertTrue("断开必须按清单执行", clear.contains("applyDisconnectManifest("))
         assertEquals(
             "断开 / 配对失效不许碰「连过」的标记",

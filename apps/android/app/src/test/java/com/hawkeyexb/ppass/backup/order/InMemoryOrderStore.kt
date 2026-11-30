@@ -22,7 +22,7 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
         val auditSeqs: Map<String, Long> = emptyMap(),
         val lastAuditSeq: Long = 0L,
         val onceKeys: Set<String> = emptySet(),
-        /** AUDIT-07（#499）：未闭合那一轮的 round_id（与 SQLite meta 表同语义）。 */
+        /** 未闭合那一轮的 round_id（与 SQLite meta 表同语义）。 */
         val openRound: String? = null,
     )
 
@@ -285,7 +285,7 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
             rows.clear()
             volumes.clear()
             audits.clear()
-            // AUDIT-07（#499）：未闭合的那一轮属于旧桌面那套账，一起作废。
+            // 未闭合的那一轮属于旧桌面账本，一起作废。
             openRound = null
             scan = ScanState(dirty = true, cursor = 0L)
         }

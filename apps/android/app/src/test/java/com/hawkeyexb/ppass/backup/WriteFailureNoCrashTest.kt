@@ -130,7 +130,7 @@ class WriteFailureNoCrashTest {
     @Test
     fun new_desktop_intent_clear_failure_is_reported_and_the_finish_page_rewrite_stops_the_silent_resume() {
         val prefs = AutoBackupPrefs(dir)
-        prefs.set(requested = true, enabled = false) // 断开旧电脑后：停生产者、留意图（MOB-93）
+        prefs.set(requested = true, enabled = false) // 断开旧电脑后：停生产者、留意图
         breakWrites()
 
         assertFalse(writer.write("autoBackup", "new desktop, ask again") { prefs.setRequested(false) })
@@ -138,7 +138,7 @@ class WriteFailureNoCrashTest {
         assertTrue("旧意图还在盘上", prefs.requested())
 
         spaceFreed()
-        // 不再写一次的话：回到前台的 #540 对账会把新电脑的后台备份悄悄打开——这正是完成页「进入」要再写一次的原因。
+        // 若不覆写为关：回到前台的授权对账会把新电脑的后台备份悄悄打开。
         val wouldResume = restoreAutoBackupIfAuthorized(dir, paired = true, backgroundAuthorized = true, awaitingUserConsent = false) {}
         assertEquals(AuthorizationRestore.RESUMED, wouldResume)
 
@@ -176,7 +176,7 @@ class WriteFailureNoCrashTest {
         assertTrue(AutoBackupPrefs(dir).enabled())
     }
 
-    // #1321 判断 A：补记从「每次进首页」挪到进程启动时只做一次（PPassApplication 用 runCatching 包住，只记日志）。
+    // 补记在进程启动时仅执行一次（PPassApplication 用 runCatching 包住，仅记日志）。
     // 写不下来：这次没补、也没落「已初始化」，下次启动再做。
     @Test
     fun launch_backfill_failure_is_retried_next_launch() {
@@ -255,7 +255,7 @@ class WriteFailureNoCrashTest {
 
     @Test
     fun first_scope_save_rewrites_the_intent_and_pair_save_failure_goes_to_the_trouble_page() {
-        // #1263：没有完成页了——首次选范围点「开始备份」时按「后台备份关」把意图再写一次。
+        // 首次选范围点「开始备份」时按「后台备份关」将意图再写一次。
         val enter = main.substringAfter("is Screen.Buckets -> {").substringAfter("if (s.firstTime) {").substringBefore("} else if")
         assertTrue(
             "首次选完范围要按「关」把意图再写一次",

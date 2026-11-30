@@ -80,7 +80,7 @@ class NET14PushFirstDeliveryTest {
         assertNull(parseFlowPushOutcome("flow.delivered", data, tuple.toRef()))
     }
 
-    // flowWaitStep 的判据（#410 新参数：15s / 3min 字节停滞）由 ARCH13DeliveryPortTest 覆盖。
+    // flowWaitStep 的 15s / 3min 字节停滞判据由 ARCH13DeliveryPortTest 覆盖。
 
     private data class FlowTupleRefFixture(val queueSequence: Long, val pairingId: String, val leaseToken: String) {
         fun toRef() = com.hawkeyexb.ppass.proto.FlowTupleRef(

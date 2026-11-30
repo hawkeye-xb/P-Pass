@@ -38,7 +38,7 @@ class C1072VersionMismatchEngineTest {
         rig.close()
     }
 
-    // #1072 final: an error that should not happen (bad_request, grant_*, unknown, …) is one item
+    // Unexpected errors (bad_request, grant_*, unknown, …) fail one item
     // failed — it must not hold up the rest of the round. Counter-proof: classifying it as a round
     // exit (the earlier PhoneError → UNEXPECTED_ERROR) leaves photo 2 untouched — red.
     @Test

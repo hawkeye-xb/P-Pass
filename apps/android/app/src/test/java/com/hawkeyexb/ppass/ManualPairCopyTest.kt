@@ -19,7 +19,7 @@ class ManualPairCopyTest {
             ?.replace("\\'", "'")
             ?: error("缺少字符串 $name")
 
-    /** 桌面端文案的来源：`apps/desktop/src/i18n`（#1302 起桌面字典住在桌面目录下）。 */
+    /** 桌面端文案的来源：`apps/desktop/src/i18n`。 */
     private fun desktop(lang: String, key: String): String =
         Regex(""""${Regex.escape(key)}":\s*"(.*?)"""")
             .find(File("../../desktop/src/i18n/$lang.json").readText())?.groupValues?.get(1)

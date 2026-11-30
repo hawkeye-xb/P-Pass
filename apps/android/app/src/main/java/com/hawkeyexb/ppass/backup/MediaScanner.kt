@@ -22,11 +22,13 @@ data class MediaItem(
     val generation: Long,
     /** MediaStore DATE_MODIFIED (seconds, all API levels). */
     val dateModified: Long,
+    /** 所属 MediaStore 相册 ID（随记录带入确认缓存以支持按范围计数）。 */
     val bucketId: Long?,
 )
 
 data class ScanResult(
     val items: List<MediaItem>,
+    /** 仅在对应条目提交完成后方可持久化的新水位。 */
     val nextWatermark: Long,
 )
 
@@ -57,6 +59,7 @@ class MediaScanner(private val resolver: ContentResolver?) {
         val name: String?,
         val count: Int,
         val coverUri: Uri? = null,
+        /** 是否系统相机相册（首次选范围默认勾选，首页空态据此提示）。 */
         val isCamera: Boolean = false,
     )
 

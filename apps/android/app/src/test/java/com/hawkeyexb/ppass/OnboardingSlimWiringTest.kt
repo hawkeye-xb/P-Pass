@@ -12,7 +12,7 @@ class OnboardingSlimWiringTest {
 
     @Test
     fun first_scope_save_finishes_onboarding_and_goes_home() {
-        // #1321：落盘收口到决定页的 markDecided（范围备份 / 单张备份两个出口共用）；首次选范围同时打开「自动备份」规则。
+        // 落盘收口到决定页的 markDecided（范围备份 / 单张备份两个出口共用）；首次选范围同时打开「自动备份」规则。
         assertTrue(firstTime.contains("markDecided(s.pairing, \"scope\")"))
         assertTrue(firstTime.contains("rulePrefs.set(true)"))
         val mark = main.substringAfter("val markDecided: (Pairing, String) -> Unit = {").substringBefore("\n    }")
@@ -46,7 +46,7 @@ class OnboardingSlimWiringTest {
     @Test
     fun engine_and_counts_use_the_full_scope() {
         val runtime = File("src/main/java/com/hawkeyexb/ppass/backup/flow/AndroidFlowRuntime.kt").readText()
-        // #1778：相册段先剔除目录 bucket，目录段统一经 effectiveBackupScope 取得范围；
+        // 相册段先剔除目录 bucket，目录段统一经 effectiveBackupScope 取得范围；
         // 旧版目录按现存授权并入，新版未勾选目录不再绕过统一范围。
         assertTrue(runtime.contains("effectiveBackupScope("))
         assertTrue(runtime.contains("folderRegistry.allRecords().mapTo(HashSet()) { it.bucketId }"))
@@ -60,7 +60,7 @@ class OnboardingSlimWiringTest {
 
     @Test
     fun legacy_order_scope_decisions_recalculate_from_the_current_source() {
-        // #1778 旧订单查询侧重算：引擎的范围门槛带 mediaId 走 runtime 的 scopeTimeOf（按当前来源重算、stored 只作回退）；
+        // 旧订单查询侧重算：引擎的范围门槛带 mediaId 走 runtime 的 scopeTimeOf（按当前来源重算、stored 只作回退）；
         // 首页账目投影同样带上。反证：inScope 退回两参（只用 stored 值）或投影不传 scopeTimeOf → 红。
         val runtime = File("src/main/java/com/hawkeyexb/ppass/backup/flow/AndroidFlowRuntime.kt").readText()
         assertTrue("范围门槛带 mediaId（旧订单重算的缝）", runtime.contains("inScope = { bucket, added, mediaId ->"))
@@ -75,7 +75,7 @@ class OnboardingSlimWiringTest {
 
     @Test
     fun photos_tab_guides_to_the_scope_picker_when_no_album_is_chosen() {
-        // #1322：「还没有选择相册」并入引导位第一步（开启范围备份）：开关开着只是没选相册 → 按钮直达选范围页。
+        // 「还没有选择相册」并入引导位第一步（开启范围备份）：开关开着只是没选相册 → 按钮直达选范围页。
         val photos = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt").readText()
         assertTrue(photos.contains("if (guide != PhotosGuide.None) {"))
         assertFalse("photos_empty 被替换", photos.contains("R.string.photos_empty"))
@@ -97,7 +97,7 @@ class OnboardingSlimWiringTest {
     @Test
     fun scope_time_always_names_the_date() {
         // 10-29 文案定稿：时间二选一不再有「从今天起」；选项用 scope_time_*，设置行的值用 scope_value_*（英文更短）。
-        // #1995 产品定案选项 A：设置行在全部历史时不拖尾巴（返回空串），某日起展示 scope_value_since。
+        // 设置行在全部历史时不拖尾巴（返回空串），某日起展示 scope_value_since。
         // 反证：设置行还用 scope_time_since_date，或留着 scope_time_today → 红。
         assertFalse(main.contains("scope_time_today"))
         val value = main.substringAfter("internal fun scopeValueLabel(").substringBefore("\n\n")

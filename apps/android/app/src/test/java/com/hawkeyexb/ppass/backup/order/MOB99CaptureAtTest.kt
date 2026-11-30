@@ -10,7 +10,7 @@ import org.junit.Test
 
 class MOB99CaptureAtTest {
 
-    // #301 卡面鸿蒙真机实测的那一行：_id=60346 wx_camera_1789878898637.jpg
+    // 鸿蒙真机实测样例行：_id=60346 wx_camera_1789878898637.jpg
     private val realModifiedSec = 1_789_878_898L // 2026-09-20 12:34:58，与文件名里的时间戳逐秒吻合
     private val realAddedSec = 1_789_962_757L // 2026-09-21 11:52:37，移动进相册的时刻
 

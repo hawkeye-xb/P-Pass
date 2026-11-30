@@ -95,11 +95,11 @@ class UpdateCheckerTest {
         assertNull(parseUpdateManifest("", "0.1.0"))
     }
 
-    // ── REL-02 / UPD-12 (#650): 通道 → manifest 候选列表（反证红线：顺序与每一项都不准动） ──
+    // ── 通道 → manifest 候选列表（反证红线：顺序与每一项都不准动） ──
 
     @Test
     fun channelManifestUrls_stableLockedToOrderedChain() {
-        // 红线（#650 改写为更强形式）：不是「锁一个 URL」，而是「锁**有序候选列表** +
+        // 红线：不是「锁一个 URL」，而是「锁**有序候选列表** +
         // 每一项的确切 URL」——增删、重排、换域名都必须同时改本测试，不允许静默漂移。
         // 1st = R2（国内可达，与官网下载同链路）；2nd = GitHub（兜底，旧客户端一直打的它）。
         assertEquals(

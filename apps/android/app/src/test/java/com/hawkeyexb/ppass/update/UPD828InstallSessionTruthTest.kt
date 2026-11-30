@@ -11,7 +11,7 @@ class UPD828InstallSessionTruthTest {
     private val ready = UpdateUiState.ReadyToInstall("0.9.12")
     private val installing = UpdateUiState.Installing("0.9.12")
 
-    /** 反证：回到 #793 的判定（不看会话）→ 第一条红：这正是三星上被撤销的那次安装。 */
+    /** 反证：若不校验安装会话存活 → 第一条红（无法识别被系统撤销的安装）。 */
     @Test
     fun aLiveSessionIsNeverReconciledAway() {
         assertEquals(ResumeInstallAction.None, resumeInstallAction(installing, false, true, sessionAlive = true))

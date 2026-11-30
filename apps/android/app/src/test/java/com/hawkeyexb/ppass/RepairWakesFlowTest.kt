@@ -9,7 +9,7 @@ import org.junit.Test
 
 class RepairWakesFlowTest {
 
-    /** 剥注释行：正向 contains 会被「把那行注释掉」骗过。同 MOB-38 的惯例。 */
+    /** 剥注释行：正向 contains 会被「把那行注释掉」骗过。 */
     private fun code(relative: String): String {
         var dir = File(System.getProperty("user.dir"))
         while (!File(dir, "apps/android").isDirectory) {
@@ -36,7 +36,7 @@ class RepairWakesFlowTest {
     fun a_successful_pairing_wakes_flow_without_an_app_restart() {
         // 本卡本体判据。锚点选 `pairings.save(` 而不是分支名——保存新配对
         // 就是「配对成功」这个事实落地的那一刻，唤醒必须紧跟着它。
-        // #1039：保存改为经 savePairingOrError（写失败进配对失败页），唤醒仍要在保存成功之后的同一分支里。
+        // 保存经 savePairingOrError（写失败进配对失败页），唤醒仍须在保存成功后的同一分支内。
         val joined = sliceBetween(mainActivity(), "savePairingOrError { pairings.save(outcome.pairing) }", "is PairOutcome.Refused")
         assertTrue(
             "配对成功必须当场叫醒 Flow——这是 MOB-87 的原症状：不接的话要杀 App 重开才动",
@@ -44,7 +44,7 @@ class RepairWakesFlowTest {
         )
     }
 
-    // ARCH-13 (#417) → #413：重新授权 = 一次带对账的触发（含问桌面「还在吗」），不再是 wake + 单独的对账函数。
+    // 重新授权 = 一次带对账的触发（含问桌面「还在吗」），不再分拆为 wake + 独立对账函数。
     @Test
     fun the_repair_path_also_runs_one_reconciliation() {
         val runtime = code("app/src/main/java/com/hawkeyexb/ppass/backup/flow/AndroidFlowRuntime.kt")

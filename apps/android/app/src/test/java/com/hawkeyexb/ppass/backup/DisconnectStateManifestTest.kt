@@ -238,8 +238,8 @@ class DisconnectStateManifestTest {
 
     @Test
     fun the_behaviour_that_other_cards_decided_is_unchanged() {
-        // #282 验收 4：账本、相册选择、Wi-Fi/充电仍保留；配对记录、租约、生产者仍清停。
-        // #461：「连过这台」要留。红线：身份。
+        // 断开后账本、相册选择、Wi-Fi/充电设置保留；配对记录、租约、生产者清停。
+        // 「连过这台」记录须保留（身份红线）。
         val keep = listOf(
             DisconnectState.IDENTITY, DisconnectState.ONBOARDED_DESKTOPS, DisconnectState.BACKUP_SCOPE,
             DisconnectState.BACKUP_SETTINGS, DisconnectState.ORDER_DB, DisconnectState.NATIVE_BLOB_STORE,
@@ -254,7 +254,7 @@ class DisconnectStateManifestTest {
             listOf(BACKUP_WORK_NAME, CATCHUP_WORK_NAME, PROCESS_CATCHUP_WORK_NAME, MANUAL_BACKUP_WORK_NAME),
             DisconnectState.AUTO_BACKUP_WORKS.workNames,
         )
-        // #1119：原先「待拍板」的两条与引擎登记的三条唤醒，都改为断开取消。
+        // 断开时统一取消引擎登记的相关唤醒。
         listOf(DisconnectState.OTHER_WORKS, DisconnectState.ENGINE_WAKE_WORKS)
             .forEach { assertEquals(it.name, DisconnectDisposition.STOP, it.disposition) }
         listOf(DisconnectState.ORIGINAL_VIDEO_CACHE, DisconnectState.SHARE_CACHE)

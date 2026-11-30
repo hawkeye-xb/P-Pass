@@ -15,21 +15,27 @@ data class FlowProjection(
     val confirmed: Long,
     val inScopeTotal: Long?,
     val failed: Long,
+    /** 尚未进入终态的在途行计数（PAUSED / QUEUED / TRANSFERRING / FAILED）。 */
     val unfinished: Long = 0L,
     val lastSuccessAt: Long = 0L,
+    /** 确认水位之后新出现的「原图已从手机相册删除」张数（供横幅提示）。 */
     val missingSourceUnacknowledged: Long = 0L,
     val missingSourceAcknowledged: Long = 0L,
     val fgsBlock: FgsBlockReason? = null,
     val skippedByUser: Long = 0L,
     val skippedByUserTotal: Long = 0L,
+    /** 账本计数是否成功读取；false 表示计数字段为占位 0（不得据此判完成或失败）。 */
     val countsReadable: Boolean = true,
 ) {
     val state: GlobalState get() = view?.state ?: GlobalState.IDLE
 
+    /** 只在 [GlobalState.WAITING] 时非空。 */
     val waitReason: WaitReason? get() = view?.waitReason?.takeIf { state == GlobalState.WAITING }
 
+    /** 当前这一张：只在备份中才有。 */
     val current: CurrentItem? get() = view?.current?.takeIf { state == GlobalState.RUNNING }
 
+    /** 「待备份 K」= 待办大小（唯一来源），null 表示尚未算出。 */
     val remaining: Long? get() = view?.pending?.toLong()
 
     /** 英雄区已备份数：`n - remaining - skippedByUser`，避免原图删改时 `m > n`；未知时退回 [confirmed]。 */
@@ -44,6 +50,7 @@ data class FlowProjection(
     val running: Boolean get() = state == GlobalState.RUNNING
 
     companion object {
+        /** 读库失败时的投影：计数字段置为占位 0 且 [countsReadable] 为 false，保留 n 与引擎视图。 */
         fun unreadable(inScopeTotal: Long?, view: EngineView?): FlowProjection = FlowProjection(
             view = view,
             confirmed = 0L,
@@ -52,6 +59,7 @@ data class FlowProjection(
             countsReadable = false,
         )
 
+        /** 读取 order 表与 [FlowControl] 组装账目事实；引擎视图单独变化时仅 `copy(view = …)` 即可。 */
         fun facts(
             store: OrderStore,
             control: FlowControl,
@@ -79,6 +87,7 @@ data class FlowProjection(
             )
         }
 
+        /** 由运行态、持久暂停/等待原因与 [remaining] 合成统一投影（[remaining] 为 null 时视图未知）。 */
         fun of(
             store: OrderStore,
             status: LoopStatus,
@@ -121,11 +130,13 @@ private fun idleUiStateOf(p: FlowProjection, noAlbums: Boolean): BackupUiState =
     else -> BackupUiState.Idle
 }
 
+/** 本轮序号「第 x / y 张」，确保分母不小于分子以防并发改待办导致倒挂。 */
 internal fun roundOrdinalOf(doneThisRound: Int, pending: Int): Pair<Int, Int> {
     val done = doneThisRound.coerceAtLeast(0) + 1
     return done to (doneThisRound.coerceAtLeast(0) + pending.coerceAtLeast(0)).coerceAtLeast(done)
 }
 
+/** 范围内每一张都已有结局（有待办时以待办为 0 为准，且需至少确认过 1 张且无未完成行）。 */
 internal fun flowAllDone(p: FlowProjection): Boolean {
     if (!p.countsReadable) return false
     p.remaining?.let { k -> if (p.inScopeTotal != null) return k == 0L && p.done > 0 }
@@ -136,6 +147,10 @@ internal fun flowAllDone(p: FlowProjection): Boolean {
 /** 首次精确待办算出前返回 null，避免英雄区误报「照片都存好了」或闪现 `confirmed > n`。 */
 fun visibleEngineView(view: EngineView, pendingKnown: Boolean): EngineView? = view.takeIf { pendingKnown }
 
+/**
+ * 英雄区三元组：m = [FlowProjection.done]（`n - remaining - skippedByUser`）、n = 范围内总数、K = 待办。
+ * 未选/读不到范围、账本不可读或 n 未知时返回 null。
+ */
 fun flowTripletOf(p: FlowProjection, bucketIds: Set<Long>?): BackupTriplet? {
     if (bucketIds == null || !p.countsReadable) return null
     val n = p.inScopeTotal ?: return null
@@ -150,33 +165,43 @@ fun flowTripletOf(p: FlowProjection, bucketIds: Set<Long>?): BackupTriplet? {
     )
 }
 
+/** 英雄区主按钮背后的持久命令（与当前投影同源路由）。 */
 enum class FlowCommand { Pause, Continue, Retry, Wake }
 
+/** 按当前投影决定按钮指令：暂停→继续，运行→暂停，其余有失败则重试否则唤醒。 */
 fun flowCommandOf(p: FlowProjection): FlowCommand = when (p.state) {
     GlobalState.PAUSED -> FlowCommand.Continue
     GlobalState.RUNNING -> FlowCommand.Pause
     GlobalState.IDLE, GlobalState.WAITING -> if (p.failed > 0) FlowCommand.Retry else FlowCommand.Wake
 }
 
+/** 手机侧已删除原图的只读跳过提示（永不重试）。 */
 data class MissingSourceNotice(val count: Int)
 
 fun flowMissingSourceNotice(p: FlowProjection): MissingSourceNotice? =
     p.missingSourceUnacknowledged.takeIf { it > 0 }?.let { MissingSourceNotice(it.toInt()) }
 
+/** 当前项字节进度千分比（首页进度条与 FGS 通知共用）；总字节未知或未传时返回 null。 */
 fun transferPermilleOf(current: CurrentItem?): Int? {
     val item = current ?: return null
     if (item.totalBytes <= 0) return null
     return ((item.bytesSent.coerceIn(0, item.totalBytes) * 1000) / item.totalBytes).toInt()
 }
 
+/**
+ * 设置页「取消剩余 N 张」行的 N（仅已暂停/等待中展示；配对失效时返回 null 因出路是重连而非取消）。
+ * 确认弹窗不读此值，改用点击瞬间的 [RemainingSnapshot] 快照。
+ */
 fun cancelRemainingRowCount(p: FlowProjection?, pairingLost: Boolean): Long? {
     if (p == null || pairingLost) return null
     if (p.state != GlobalState.PAUSED && p.state != GlobalState.WAITING) return null
     return p.remaining?.takeIf { it > 0 }
 }
 
+/** 「已跳过的照片 N 张 · 点击恢复」的 N；配对失效时仍展示（恢复只改本机账目）。 */
 fun skippedRowCount(p: FlowProjection?): Long? = p?.skippedByUserTotal?.takeIf { it > 0 }
 
+/** 等待原因对应的状态栏提示文案；NOT_PAIRED 由红卡承接故返回 null，FGS 受阻按 [FlowProjection.fgsBlock] 细分。 */
 fun waitReasonTextRes(p: FlowProjection): Int? {
     if (p.state != GlobalState.WAITING) return null
     val reason = p.waitReason ?: return null
@@ -200,6 +225,7 @@ internal fun waitReasonTextRes(reason: WaitReason, fgsBlock: FgsBlockReason?): I
     WaitReason.SOURCE_UNAVAILABLE -> R.string.state_waiting_source_unavailable
 }
 
+/** 桌面剩余空间不足 5 GiB 预警（已因桌面存满而等待时不重复展示）。 */
 fun desktopLowSpaceWarning(p: FlowProjection?): Boolean {
     val v = p?.view ?: return false
     if (v.desktopHealth?.lowSpace != true) return false
@@ -212,8 +238,10 @@ internal const val TRANSFER_SLOW_AFTER_MS = LOCAL_IDLE_STALL_THRESHOLD_MS
 /** 单行文件名的最大宽度单位（ASCII=1，CJK/全角/emoji=2）。 */
 internal const val TRANSFER_FILE_NAME_MAX_UNITS = 26
 
+/** 单张停滞判据标记（记录 [orderId] 字节数变为 [bytesSent] 的单调时刻 [atMs]）。 */
 data class TransferMark(val orderId: Long, val bytesSent: Long, val atMs: Long)
 
+/** 换张、首次见到或字节数推进时以 [nowMs] 重新打点；字节未动则保留原标记累积静默时长。 */
 fun advanceTransferMark(previous: TransferMark?, current: CurrentItem?, nowMs: Long): TransferMark? {
     val item = current ?: return null
     if (previous == null || previous.orderId != item.orderId || previous.bytesSent != item.bytesSent) {
@@ -222,6 +250,7 @@ fun advanceTransferMark(previous: TransferMark?, current: CurrentItem?, nowMs: L
     return previous
 }
 
+/** 传输节奏（[FINISHING] 表示字节已发完在等桌面落库，字节不动属于正常阶段）。 */
 enum class TransferPace { MOVING, SLOW, FINISHING }
 
 fun transferPaceOf(

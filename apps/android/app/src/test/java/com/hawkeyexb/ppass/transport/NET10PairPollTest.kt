@@ -307,7 +307,7 @@ class NET10PairPollTest {
         // 诊断原文仅记日志，不显示在失败页上。
         assertEquals("java.io.IOException: x", (failed as PairOutcome.Failed).diagnostic)
         assertEquals(PairFailure.UNREACHABLE, failed.kind)
-        // #1118: a wrong code / a missing desktop proof is a refusal the desktop owner did not choose.
+        // A wrong code / a missing desktop proof is a refusal the desktop owner did not choose.
         for ((verdict, cause) in listOf(
             PairVerdict.CodeWrong to PairRefusal.CODE_WRONG,
             PairVerdict.ProofFailed to PairRefusal.PROOF_FAILED,

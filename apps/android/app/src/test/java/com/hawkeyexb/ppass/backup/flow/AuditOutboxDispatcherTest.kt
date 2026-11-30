@@ -65,7 +65,7 @@ class AuditOutboxDispatcherTest {
         assertEquals(0, calls)
     }
 
-    /** Like a pre-#460 daemon facing a pre-#460 phone: item facts without itemRef are refused, everything else lands. */
+    /** Legacy validation compatibility: item facts without itemRef are refused, everything else lands. */
     private fun rejectingItemsWithoutItemRef(submitted: MutableList<List<String>> = mutableListOf()) = object : FlowAuditTransport {
         override suspend fun submit(events: List<AuditRecord>): FlowAuditAccepted {
             submitted += events.map { it.eventId }
@@ -75,7 +75,7 @@ class AuditOutboxDispatcherTest {
 
     private fun rejected(id: String) = AuditRecord(id, AuditKinds.ITEM_CONFIRMED, null, 1L, mapOf("queueSequence" to id, "contentHash" to "00"))
 
-    // Card acceptance #2 (E2). Reverse proof: flush() reads only the oldest AUDIT_BATCH once (the pre-#460
+    // Reverse proof: flush() reads only the oldest AUDIT_BATCH once (the legacy
     // `store.pendingAudit(200)` single shot) -> the legit events behind 250 rejected ones are never sent, red.
     @Test
     fun permanently_rejected_events_in_front_never_block_the_events_behind_them() {

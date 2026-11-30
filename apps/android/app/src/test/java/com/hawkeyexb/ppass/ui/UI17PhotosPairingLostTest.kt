@@ -13,7 +13,7 @@ class UI17PhotosPairingLostTest {
     private val exhausted = SubscriptionSessionState(subscribeHadFailure = true, subscribeExhausted = true)
     private val rawKey = "timeline: err.not_authorized"
 
-    /** #1883：投影的输入收成了唯一连接状态——这里按同一份合成函数造输入。 */
+    /** 投影的输入收成了唯一连接状态——这里按同一份合成函数造输入。 */
     private fun chrome(pairingLost: Boolean, state: SubscriptionSessionState, error: String?) =
         photosTimelineChrome(connectionStateOf(pairingLost = pairingLost, state = state), error)
 

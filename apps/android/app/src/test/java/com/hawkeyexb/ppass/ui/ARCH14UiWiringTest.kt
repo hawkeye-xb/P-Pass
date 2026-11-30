@@ -109,7 +109,7 @@ class ARCH14UiWiringTest {
         assertTrue(skippedRow.contains("onRestoreSkipped"))
     }
 
-    // 「电脑上少了照片、正在重新传回」提示：新模型自动补传、不打扰（#413），接不上 → 删。
+    // 「电脑上少了照片、正在重新传回」提示：Flow 自动补传不打扰，此处确保已清理。
     @Test
     fun the_reupload_notice_is_gone() {
         val notices = read("ui/HomeNotices.kt")

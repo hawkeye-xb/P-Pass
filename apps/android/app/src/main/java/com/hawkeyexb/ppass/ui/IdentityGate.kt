@@ -1,4 +1,4 @@
-// #1106: nothing in the app runs without the device identity. When Keystore cannot unseal it
+// Nothing in the app runs without the device identity. When Keystore cannot unseal it
 // (after IdentityStore's own retries) the app refuses to start — no plaintext fallback — and offers
 // two ways out: try again, or reset (this phone becomes a new device and pairs again).
 package com.hawkeyexb.ppass.ui

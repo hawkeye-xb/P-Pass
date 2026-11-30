@@ -30,6 +30,7 @@ internal fun enqueueReuploads(
     return targets
 }
 
+/** 待定向补偿的 fileKey 队列状态（与 [ConfirmedState.files] 同 key）。 */
 @Serializable
 internal data class ReuploadState(val keys: Set<String> = emptySet())
 
@@ -45,11 +46,13 @@ internal class ReuploadQueue(private val dir: File) {
             }.getOrDefault(emptySet())
         } else emptySet()
 
+    /** 幂等加入待补偿的 fileKey。 */
     fun add(keys: Set<String>) {
         if (keys.isEmpty()) return
         persist(load() + keys)
     }
 
+    /** 丢弃已完成、源失效或不在范围内的队列条目。 */
     fun remove(keys: Set<String>) {
         if (keys.isEmpty()) return
         val cur = load()
@@ -65,6 +68,7 @@ internal class ReuploadQueue(private val dir: File) {
     }
 }
 
+/** 本轮定向补偿的待传条目与须从队列丢弃的失效 key。 */
 internal data class ReuploadPlan<T>(val items: List<T>, val drop: Set<String>)
 
 /** 合并增量扫描与定向补偿条目（去重以保证候选列表 1:1 对齐），并标出已删/越界待丢弃的 key。 */

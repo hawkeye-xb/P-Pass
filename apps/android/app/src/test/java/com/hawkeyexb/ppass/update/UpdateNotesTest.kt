@@ -8,7 +8,7 @@ import org.junit.Test
 
 class UpdateNotesTest {
 
-    /** 0.6.2-test.x 时期的 release 正文骨架（#580 截图里的那段），即旧 manifest 的 notes。 */
+    /** 早期版本的 release 正文骨架，即旧 manifest 的 notes 格式样例。 */
     private val skeleton = """
         ## P-Pass 0.6.2-test.1
 

@@ -204,7 +204,7 @@ class DefinitiveEventNoticesTest {
         assertEquals("e1", DefinitiveNoticeStore(dir).load().notifiedLostPairingId)
     }
 
-    // ---- 接线点（源文本）：四个评估入口都在，且都不在 #162 的文件里 ----
+    // ---- 接线点（源文本）：四个评估入口均在位 ----
 
     private fun src(rel: String): String {
         var root = File(System.getProperty("user.dir"))

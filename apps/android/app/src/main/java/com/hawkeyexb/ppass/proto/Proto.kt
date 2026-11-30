@@ -22,6 +22,7 @@ const val MIN_SUPPORTED_VER: Int = 3
 /** Sentinel version for pre-v2 frames without `ver` / `min_ver`. */
 const val V1: Int = 1
 
+/** The single Json instance every wire encode/decode must go through. */
 val ProtoJson: Json = Json {
     ignoreUnknownKeys = true
     explicitNulls = false
@@ -30,6 +31,7 @@ val ProtoJson: Json = Json {
 
 // ── Envelope ────────────────────────────────────────
 
+/** RPC request envelope carrying [PROTO_VER] and [MIN_SUPPORTED_VER]. */
 @Serializable
 data class Req(
     val id: String = "",
@@ -39,6 +41,7 @@ data class Req(
     val ver: Int = PROTO_VER,
 )
 
+/** Protocol v2 error payload; the phone branches on [reason] and owns user-facing wording. */
 @Serializable
 data class RespError(
     val code: String = "",
@@ -46,6 +49,7 @@ data class RespError(
     val params: JsonObject? = null,
 )
 
+/** [RespError.reason] mapped onto the registry; anything unregistered is [Reason.UNKNOWN]. */
 val RespError.reasonKind: Reason get() = Reason.fromWire(reason)
 
 /** Mirror of `proto::Reason`; unknown wire values decode to [UNKNOWN] while keeping raw [RespError.reason]. */
@@ -53,6 +57,7 @@ enum class Reason(val wire: String) {
     NOT_PAIRED("not_paired"),
     ROLE_FORBIDDEN("role_forbidden"),
     PAIR_TOKEN_INVALID("pair_token_invalid"),
+    /** The pairing confirmation code typed on the computer did not match the one shown on this phone. */
     PAIR_CODE_WRONG("pair_code_wrong"),
     PHONE_OUTDATED("phone_outdated"),
     DESKTOP_OUTDATED("desktop_outdated"),
@@ -77,6 +82,7 @@ enum class Reason(val wire: String) {
     }
 }
 
+/** RPC response envelope; `ver` / `min_ver` default to [V1] when omitted by a pre-v2 desktop. */
 @Serializable
 data class Resp(
     val id: String = "",
@@ -95,9 +101,11 @@ data class Hello(
     val capabilities: List<String> = emptyList(),
     @SerialName("device_name") val deviceName: String = "",
     @SerialName("pairing_id") val pairingId: String? = null,
+    /** Desktop health status; null from legacy desktops means healthy. */
     val health: HelloHealth? = null,
 )
 
+/** Fixed-schema `health` block in `hello` replies. */
 @Serializable
 data class HelloHealth(
     @SerialName("free_bytes") val freeBytes: Long? = null,
@@ -112,8 +120,9 @@ data class PairRequest(
     val token: String = "",
     @SerialName("device_name") val deviceName: String = "",
     val role: String = "member",
-    // null (never false) so legacy frames omit the key, matching Rust skip_serializing_if.
+    /** True requests queued ack + `pair.status` polling; null (never false) omits key for legacy frames. */
     @SerialName("ack_then_poll") val ackThenPoll: Boolean? = null,
+    /** Phone SPAKE2 message (66-char hex), required by v3+ desktops. */
     @SerialName("pake_a") val pakeA: String? = null,
 )
 
@@ -123,35 +132,44 @@ data class PairAccepted(
     @SerialName("pairing_id") val pairingId: String = "",
 )
 
+/** Queued reply for `pair.request` when [PairRequest.ackThenPoll] is true; poll [requestId]. */
 @Serializable
 data class PairSubmitted(
     val accepted: Boolean = false,
     @SerialName("request_id") val requestId: String = "",
+    /** Polling deadline from the desktop (single source: its PENDING_TTL_MS). */
     @SerialName("ttl_ms") val ttlMs: Long = 0,
 )
 
+/** Parameters for `pair.status`. */
 @Serializable
 data class PairStatusRequest(
     @SerialName("request_id") val requestId: String = "",
 )
 
+/** Reply for `pair.status` (`pending` / `accepted` / `denied` / `expired` / `not_found` / `failed`). */
 @Serializable
 data class PairStatusReply(
     val state: String = "",
     val accepted: PairAccepted? = null,
+    /** Desktop SPAKE2 message; appears while `state` is `pending` once the owner enters the code. */
     @SerialName("pake_b") val pakeB: String? = null,
+    /** Desktop key confirmation, present with `accepted`. */
     @SerialName("confirm_b") val confirmB: String? = null,
 )
 
+/** Wire strings for `pair.status` `state` (mirror of `proto::PairStatusState`). */
 object PairStatusState {
     const val PENDING = "pending"
     const val ACCEPTED = "accepted"
     const val DENIED = "denied"
     const val EXPIRED = "expired"
+    /** Code confirmation mismatch; the request and its token are void. */
     const val FAILED = "failed"
     const val NOT_FOUND = "not_found"
 }
 
+/** Parameters for `pair.confirm`: phone key confirmation for [requestId]. */
 @Serializable
 data class PairConfirmRequest(
     @SerialName("request_id") val requestId: String = "",
@@ -250,6 +268,7 @@ data class FlowFetchRequest(
     // to its own local mtime (which for a Flow-delivered file is the
     // export/ingest moment, not the real capture moment).
     @SerialName("capture_at_ms") val captureAtMs: Long = 0L,
+    /** 字节数（0 表示未知），供桌面 offer 阶段预检剩余空间。 */
     @SerialName("size_bytes") val sizeBytes: Long = 0L,
     /** `"picked"` 或 `"auto"`（默认不上线，保持与旧桌面兼容）。 */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val source: String = FLOW_SOURCE_AUTO,
@@ -258,14 +277,17 @@ data class FlowFetchRequest(
 const val FLOW_SOURCE_AUTO = "auto"
 const val FLOW_SOURCE_PICKED = "picked"
 
+/** Kotlin mirror of `proto::FlowSupersedeRequest`（用原图原地替换桌面抹过地点的旧副本）。 */
 @Serializable
 data class FlowSupersedeRequest(
     @SerialName("pairing_id") val pairingId: String = "",
     @SerialName("old_hash") val oldHash: String = "",
     @SerialName("new_hash") val newHash: String = "",
+    /** 原图 (`new_hash`) 的 iroh-blobs ticket。 */
     val provider: String = "",
 )
 
+/** Kotlin mirror of `proto::FlowFailedPush` (`flow.failed` push payload). */
 @Serializable
 data class FlowFailedPush(
     @SerialName("node_id") val nodeId: String = "",
@@ -275,12 +297,14 @@ data class FlowFailedPush(
     val reason: String = "",
 )
 
+/** Kotlin mirror of `proto::FlowSupersedeReply` (`outcome` = `replaced` / `refused`). */
 @Serializable
 data class FlowSupersedeReply(
     val outcome: String = "",
     val reason: String = "",
 )
 
+/** Mirror of `proto::SupersedeRefusal`; unrecognized reasons decode to [UNKNOWN] while preserving raw [FlowSupersedeReply.reason]. */
 enum class SupersedeRefusal(val wire: String) {
     OLD_MISSING("old_missing"),
     NOT_UPLOADER("not_uploader"),
@@ -302,6 +326,7 @@ enum class SupersedeRefusal(val wire: String) {
     }
 }
 
+/** Kotlin mirror of `proto::FlowCompletionReceipt`. */
 @Serializable
 data class FlowCompletionReceipt(
     @SerialName("queue_sequence") val queueSequence: Long = 0L,
@@ -321,6 +346,7 @@ data class FlowTupleRef(
     @SerialName("lease_token") val leaseToken: String = "",
 )
 
+/** Kotlin mirror of `proto::FlowStatusReply` (`state` in `active`/`completed`/`cancelled`/`not_found`; queried instead of inferring state from RPC timeout). */
 @Serializable
 data class FlowStatusReply(
     val state: String = "",
@@ -330,6 +356,7 @@ data class FlowStatusReply(
 
 // ── Flow audit outbox delivery ──────────────────────
 
+/** Kotlin mirror of `proto::FlowAuditEvent` — wire shape of a phone-side durable outbox event. */
 @Serializable
 data class FlowAuditEvent(
     @SerialName("event_id") val eventId: String = "",
@@ -339,11 +366,13 @@ data class FlowAuditEvent(
     val payload: Map<String, String> = emptyMap(),
 )
 
+/** Kotlin mirror of `proto::FlowAuditSubmit`. */
 @Serializable
 data class FlowAuditSubmit(
     val events: List<FlowAuditEvent> = emptyList(),
 )
 
+/** Kotlin mirror of `proto::FlowAuditAccepted`. */
 @Serializable
 data class FlowAuditAccepted(
     @SerialName("event_ids") val eventIds: List<String> = emptyList(),
@@ -380,6 +409,7 @@ data class BackupMissing(
 
 @Serializable
 data class BackupCommit(
+    /** MediaStore generation watermark, persisted on success. */
     val generation: Long? = null,
 )
 
@@ -399,28 +429,37 @@ data class DiagStatus(
 object Methods {
     const val HELLO = "hello"
     const val PAIR_REQUEST = "pair.request"
+    /** Read-only verdict query for an `ack_then_poll` `pair.request`. */
     const val PAIR_STATUS = "pair.status"
+    /** Withdraws the phone's own pending `pair.request`. */
     const val PAIR_CANCEL = "pair.cancel"
+    /** Phone key confirmation after desktop `pake_b` arrives. */
     const val PAIR_CONFIRM = "pair.confirm"
     const val TIMELINE_PAGE = "timeline.page"
     const val ASSET_META = "asset.meta"
     const val THUMB_GET = "thumb.get"
     const val ASSET_BLOB_TICKET = "asset.blob_ticket"
     const val FLOW_OFFER = "flow.offer"
+    /** Read-only status query for one exact tuple. */
     const val FLOW_STATUS = "flow.status"
     /** Interrupts the active fetch task while keeping the grant active. */
     const val FLOW_SUSPEND = "flow.suspend"
+    /** Cancels by tuple identity alone (no content_hash/provider required). */
     const val FLOW_CANCEL_TUPLE = "flow.cancel_tuple"
+    /** Submits phone-side durable outbox audit events to daemon v2 audit repo. */
     const val FLOW_AUDIT_SUBMIT = "flow.audit.submit"
+    /** Replaces a desktop redacted copy with the original; call only when `hello` advertises [FLOW_SUPERSEDE_CAPABILITY]. */
     const val FLOW_SUPERSEDE = "flow.supersede"
     const val BACKUP_BEGIN = "backup.begin"
     const val BACKUP_MANIFEST = "backup.manifest"
     const val BACKUP_PRESENCE = "backup.presence"
     const val BACKUP_COMMIT = "backup.commit"
     const val DIAG_STATUS = "diag.status"
+    /** Foreground-only persistent timeline subscription. */
     const val TIMELINE_SUBSCRIBE = "timeline.subscribe"
 }
 
+/** Capability advertised by desktops supporting `flow.supersede`; legacy desktops lack it so original uploads aren't duplicated. */
 const val FLOW_SUPERSEDE_CAPABILITY = "flow.supersede.v1"
 
 object Codes {
@@ -430,6 +469,7 @@ object Codes {
     const val STORAGE_FULL = "STORAGE_FULL"
     const val VERSION_MISMATCH = "VERSION_MISMATCH"
     const val INTERNAL = "INTERNAL"
+    /** Protocol error category for desktop storage failures. */
     const val DESKTOP_STORAGE = "DESKTOP_STORAGE"
     const val PATH_FAILED = "PATH_FAILED"
     const val FLOW_REJECTED = "FLOW_REJECTED"

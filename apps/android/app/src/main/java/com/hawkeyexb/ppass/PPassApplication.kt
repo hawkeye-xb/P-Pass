@@ -67,6 +67,7 @@ class PPassApplication : Application() {
         client.onPeerClosed = { nodeId, code -> onDesktopClosedConnection(nodeId, code) }
     }
 
+    /** 上传 provider 入站关闭监听（与 [daemonClient] 共用 [onDesktopClosedConnection]，由运行时打开时登记）。 */
     internal val providerCloseListener by lazy {
         peerCloseListener { nodeId, code -> onDesktopClosedConnection(nodeId, code) }
     }
@@ -143,6 +144,7 @@ class PPassApplication : Application() {
         if (resolver.isAlive) PLog.w("PPassIdentity", "identity still resolving after ${IDENTITY_WAIT_MS}ms; continuing start-up")
     }
 
+    /** 确定事件评估与监听用的进程级 IO scope（涉及阻塞文件读取与 binder 调用）。 */
     internal val noticeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private fun registerNetworkCallback() {

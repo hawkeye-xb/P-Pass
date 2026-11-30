@@ -21,7 +21,7 @@ class HomeNoticesTest {
 
     @Test
     fun the_most_urgent_notice_wins() {
-        // UI-04 的场景：重启后「后台进程有问题」与「去授权」同时成立。
+        // 重启后「后台进程有问题」与「去授权」同时成立的场景。
         val top = topNotice(
             listOf(
                 notice(HomeNoticeKind.SOURCE_MISSING),
@@ -79,7 +79,7 @@ class HomeNoticesTest {
         assertNotEquals(HomeNoticeKind.SOURCE_MISSING, topNotice(candidates)?.kind)
     }
 
-    // UI-12: HomeNotice 新增字段的默认值与语义——不引入运行时依赖，
+    // HomeNotice 字段默认值与语义——不引入运行时依赖，
     // 纯数据类可以直接在 JVM 测试里断言，不需要 stringResource/Compose。
     @Test
     fun a_notice_is_not_critical_and_has_no_dismiss_by_default() {

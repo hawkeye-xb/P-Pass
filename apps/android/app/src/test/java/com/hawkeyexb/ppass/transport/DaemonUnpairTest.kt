@@ -56,7 +56,7 @@ print('confirmed', resp['result'])
                 val phone = async(Dispatchers.IO) {
                     pairWithQr(
                         client, qr!!.trim(), deviceName = "JVM 测试手机",
-                        // #1118: automation = always "connect"; the code shown goes to the owner side.
+                        // Automation = always "connect"; the code shown goes to the owner side.
                         onCode = { code, _, node -> shown.complete(code to node) },
                     )
                 }

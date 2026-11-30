@@ -119,7 +119,7 @@ class OnboardingGateTest {
     fun a_new_desktop_that_inherited_the_legacy_scope_is_not_backfilled_after_init() {
         // 新装 / 升级时没有配对：初始化做完。
         assertFalse(store().initIfAbsent(null) { error("没有配对不读范围") })
-        // 之后配一台从没连过的新电脑，MOB-92 一次性认领让它的范围非空。
+        // 之后配一台从未连过的新电脑，一次性认领让它的范围非空。
         scopes[win] = setOf(7L)
         // 反证：恢复「每次进照片页补记」或去掉「已初始化」判断，这条红。
         assertFalse(store().initIfAbsent(win, scopeNonEmpty(win)))

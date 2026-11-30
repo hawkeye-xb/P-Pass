@@ -65,7 +65,7 @@ class ApkVerifierTest {
 
     @Test
     fun blankShaIsHardFailure() {
-        // #1121：sha256 必填。反证：恢复「空 sha256 跳过传输门」——签名有效的包会返回 Ok，红。
+        // sha256 必填。反证：恢复「空 sha256 跳过传输门」——签名有效的包会返回 Ok，红。
         assertEquals(ApkVerifier.Result.NoSha256, verify(writeApk(), "", testSig))
         assertEquals(ApkVerifier.Result.NoSha256, verify(writeApk(), "  ", testSig))
     }

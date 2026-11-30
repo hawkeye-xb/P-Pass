@@ -48,6 +48,7 @@ internal fun flowConstraintsSatisfied(context: Context): Boolean {
 }
 
 
+/** 此刻的相册权限是否足以把「MediaStore 查不到」判为原图已删除。 */
 internal fun mediaAbsenceTrustedNow(context: Context): Boolean {
     fun granted(permission: String) = ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
     val sdk = Build.VERSION.SDK_INT
@@ -70,6 +71,7 @@ internal fun isBatteryLow(context: Context): Boolean {
 
 // ------------------------------------------------------------------ 触发入口
 
+/** 通用异步唤醒入口（不阻塞调用方，暂停校验统一在引擎内部处理）。 */
 internal fun requestFlowWake(context: Context, reason: TriggerReason) {
     val app = context.applicationContext
     thread(name = "ppass-flow-wake") {
@@ -85,20 +87,25 @@ internal suspend fun runFlowWake(context: Context, reason: TriggerReason) {
         ?: PLog.w(TAG, "wake $reason: checks did not finish within ${WORKER_CHECK_BUDGET_MS}ms; the cycle continues on its own")
 }
 
+/** 新增相册：立刻唤醒并对账（新相册历史照片在 G 以下，仅对账可扫出）；缩小范围无需调用。 */
 @Suppress("UNUSED_PARAMETER")
 internal fun requestFlowScopeBackfillAndWake(context: Context, constraintsSatisfied: Boolean) =
     requestFlowWake(context, TriggerReason.SCOPE_ADDED)
 
+/** 重新配对成功：触发唤醒并对账（含向桌面确认已传清单）。 */
 internal fun requestFlowWakeAfterRepair(context: Context) = requestFlowWake(context, TriggerReason.PAIRING_REPAIRED)
 
+/** 暂停备份（仅在备份中有效）。 */
 internal fun pauseFlow(context: Context) {
     runtimeFor(context.applicationContext)?.engine?.pause()
 }
 
+/** 继续备份（仅在已暂停有效）。 */
 internal fun continueFlow(context: Context) {
     runtimeFor(context.applicationContext)?.engine?.resume()
 }
 
+/** 用户点击「重试」：将 FAILED 改回待传输（不受兜底上限约束）并唤醒循环。 */
 internal fun retryFailedFlow(context: Context) {
     val app = context.applicationContext
     thread(name = "ppass-flow-retry") {
@@ -106,18 +113,23 @@ internal fun retryFailedFlow(context: Context) {
     }
 }
 
+/** UI 与 FGS 通知共享的引擎唯一状态流；未配对/运行时不可用时返回 null。 */
 internal fun engineViewFlow(context: Context): kotlinx.coroutines.flow.StateFlow<EngineView>? =
     runtimeFor(context.applicationContext)?.engine?.view
 
+/** 获取「取消剩余 N 张」弹窗弹出瞬间的边界与张数快照；运行时不可用时返回 null。 */
 internal suspend fun remainingSnapshotFlow(context: Context): RemainingSnapshot? =
     runtimeFor(context.applicationContext)?.engine?.remainingSnapshot()
 
+/** 确认取消剩余（仅已暂停/等待中有效），返回实际写入张数；状态不允许或不可用返回 null。 */
 internal suspend fun cancelRemainingFlow(context: Context, snapshot: RemainingSnapshot): Int? =
     runtimeFor(context.applicationContext)?.engine?.cancelRemaining(snapshot)?.await()
 
+/** 恢复已跳过照片并返回恢复张数。 */
 internal suspend fun restoreSkippedFlow(context: Context): Int =
     runtimeFor(context.applicationContext)?.engine?.restoreSkipped()?.await() ?: 0
 
+/** 计算设置页「取消剩余 N 张」展示数（与取消执行同一边界）；不可用时返回 null。 */
 internal suspend fun countRemainingFlow(context: Context): Int? =
     runtimeFor(context.applicationContext)?.engine?.countRemaining()
 
@@ -125,6 +137,7 @@ internal fun acknowledgeFlowMissingSource(context: Context) {
     runtimeFor(context.applicationContext)?.engine?.acknowledgeMissingSource()
 }
 
+/** App 进入前台：同步记录前台时刻后异步触发带对账唤醒。 */
 internal fun onFlowAppForeground(context: Context) {
     val app = context.applicationContext
     // 先同步记录前台时刻，防止后续获取运行时失败或超时导致额度闸门漏判。
@@ -134,6 +147,7 @@ internal fun onFlowAppForeground(context: Context) {
     }
 }
 
+/** 处于 [WaitReason.SOURCE_UNAVAILABLE] 时检查目录是否恢复可读，已可读则清等待并唤醒循环。 */
 internal fun healFlowSourceUnavailableIfReadable(context: Context) {
     val app = context.applicationContext
     thread(name = "ppass-flow-heal") {
@@ -146,6 +160,7 @@ internal fun healFlowSourceUnavailableIfReadable(context: Context) {
     }
 }
 
+/** 前台心跳确认桌面可达时通知引擎（仅在等待桌面不可达/不健康时唤醒）。 */
 internal fun onFlowDesktopReachable(context: Context) {
     val app = context.applicationContext
     thread(name = "ppass-flow-reachable") {
@@ -165,6 +180,7 @@ internal fun onFlowNetworkChanged(context: Context, lost: Boolean = false) {
     }
 }
 
+/** 不计流量网络出现或断开：出现时重新检查仅 Wi‑Fi 条件；固定流量网络断开时立即判路径失败，不退回移动数据。 */
 internal fun onUnmeteredNetworkChanged(context: Context, network: android.net.Network, lost: Boolean) {
     val app = context.applicationContext
     thread(name = "ppass-flow-network") {
@@ -438,6 +454,7 @@ private fun buildRuntime(app: Context, key: String): AndroidFlowRuntime {
     return built
 }
 
+/** 一次性清理旧账本与旧保护状态文件（桌面按内容去重，不迁移旧账本；仅通过标记文件执行一次）。 */
 internal fun migrateLegacyFlowState(filesDir: File) {
     val marker = File(filesDir, "flow-migrated-arch13")
     if (marker.exists()) return
@@ -453,6 +470,7 @@ private val nativeProviderLock = Any()
 @Volatile
 private var sharedNativeProvider: AndroidNativeIrohBlobsProvider? = null
 
+/** 关闭原生 provider endpoint（不关 store）；未打开返回 true，桌面仍在传输时返回 false。 */
 internal fun parkFlowNetwork(): Boolean =
     sharedNativeProvider?.let { runCatching { it.park() }.getOrElse { failure -> PLog.w(TAG, "park failed", failure); false } } ?: true
 

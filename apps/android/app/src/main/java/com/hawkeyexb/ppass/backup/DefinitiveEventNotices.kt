@@ -20,38 +20,54 @@ import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+/** 三类确定事件，每类固定一个通知 id（后发替换先发）。 */
 enum class DefinitiveEvent { PAIRING_LOST, MEDIA_ACCESS_REVOKED, BACKGROUND_STOPPED }
 
+/** 单条待发送的确定事件通知及文案所需事实。 */
 sealed class DefinitiveNotice(val event: DefinitiveEvent) {
     data object PairingLost : DefinitiveNotice(DefinitiveEvent.PAIRING_LOST)
 
+    /** [now] 为降级后的档位（PARTIAL 或 NONE）。 */
     data class MediaAccessRevoked(val now: MediaAccess) : DefinitiveNotice(DefinitiveEvent.MEDIA_ACCESS_REVOKED)
 
+    /** [batteryOnly] 为 true 表示仅电池优化被打开（无其他调度中断）；两者并存时按中断表述。 */
     data class BackgroundStopped(val batteryOnly: Boolean) : DefinitiveNotice(DefinitiveEvent.BACKGROUND_STOPPED)
 }
 
+/** 运行时采集的确定事件输入事实（纯函数 [decideDefinitiveNotices] 只读它）。 */
 data class DefinitiveFacts(
+    /** 当前配对 id；null 表示未配对。 */
     val pairingId: String?,
+    /** 当前配对是否被桌面明确拒绝过（`flowDeliveryPairingLoss.isLost(pairingId)`）。 */
     val pairingLost: Boolean,
     val mediaAccess: MediaAccess,
+    /** 用户是否要求后台备份（意图状态，非此刻调度状态）。 */
     val backgroundRequested: Boolean,
+    /** 未被用户确认的调度中断时刻 `detectedAt`；null 表示无未确认中断。 */
     val interruptionDetectedAt: Long?,
     val batteryWhitelisted: Boolean,
+    /** 「自动备份」规则是否开启（关闭时相册权限降级属于常态，不发通知）。 */
     val autoBackupRuleOn: Boolean = true,
+    /** 本次是否仍有可用备份来源（仅在相册权限非完整时用于判定是否需要降级通知）。 */
     val hasUsableSource: Boolean,
 )
 
 @Serializable
 data class DefinitiveNoticeState(
+    /** 已为其发送过「配对失效」通知的配对 id。 */
     val notifiedLostPairingId: String? = null,
+    /** 上次观测到的相册权限档位（[MediaAccess.name]）；null 表示从未记录。 */
     val lastMediaAccess: String? = null,
+    /** 已为其发送过「系统停止了后台备份」的中断时刻 `detectedAt`。 */
     val notifiedInterruptionAt: Long? = null,
+    /** 上次观测到的电池优化豁免状态；null 表示从未记录。 */
     val lastBatteryWhitelisted: Boolean? = null,
 )
 
 data class DefinitiveDecision(
     val next: DefinitiveNoticeState,
     val post: List<DefinitiveNotice>,
+    /** 已恢复的事件：须撤回仍挂着的旧通知。 */
     val cancel: Set<DefinitiveEvent>,
 )
 
@@ -61,6 +77,7 @@ private fun rankOf(access: MediaAccess): Int = when (access) {
     MediaAccess.NONE -> 0
 }
 
+/** 纯判定：结合上次状态与本次事实，输出新状态、待发通知与待撤通知。 */
 fun decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: DefinitiveFacts): DefinitiveDecision {
     val post = mutableListOf<DefinitiveNotice>()
     val cancel = mutableSetOf<DefinitiveEvent>()
@@ -108,6 +125,7 @@ fun decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: DefinitiveFacts)
     )
 }
 
+/** 确定事件去重状态落盘存储（tmp+rename 原子替换）。 */
 class DefinitiveNoticeStore(private val dir: File) {
     private val file = File(dir, "definitive_notices.json")
     private val json = Json { ignoreUnknownKeys = true }
@@ -128,7 +146,9 @@ class DefinitiveNoticeStore(private val dir: File) {
     }
 }
 
+/** 系统通知发送边界（Android 侧走系统实现，JVM 单测注入 fake）。 */
 interface DefinitiveEventNotifier {
+    /** 「需要处理时通知我」开关开启且系统允许本 App 发通知。 */
     fun enabled(): Boolean
     fun post(notice: DefinitiveNotice)
     fun cancel(event: DefinitiveEvent)
@@ -150,10 +170,12 @@ class DefinitiveEventMonitor(
     }
 
     private companion object {
+        /** 启动线程、Worker、前台与配对失效订阅可能并发评估，进程内串行化保证状态单调。 */
         val LOCK = Any()
     }
 }
 
+/** 相册权限三档生产查询点（API 33+ 查 `READ_MEDIA_IMAGES`，低版本查 `READ_EXTERNAL_STORAGE`）。 */
 fun currentMediaAccess(context: Context): MediaAccess = mediaAccessOf(
     imagesGranted = ContextCompat.checkSelfPermission(
         context,
@@ -165,6 +187,7 @@ fun currentMediaAccess(context: Context): MediaAccess = mediaAccessOf(
     sdkInt = Build.VERSION.SDK_INT,
 )
 
+/** 采集本次运行的确定事件事实（含阻塞文件读取与 binder 调用，须在非主线程调用）。 */
 internal fun definitiveFactsOf(context: Context): DefinitiveFacts {
     val dir = context.filesDir
     val pairing = PairingStore(dir).load()

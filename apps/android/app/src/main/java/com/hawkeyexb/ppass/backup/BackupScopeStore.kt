@@ -7,10 +7,12 @@ import com.hawkeyexb.ppass.transport.PairingStore
 
 /** 备份范围读取结果，区分从未保存、已保存与解析失败。 */
 sealed interface ScopeRead {
+    /** 从未保存过范围。 */
     data object NeverSaved : ScopeRead
 
     data class Saved(val ids: Set<Long>) : ScopeRead
 
+    /** 存有记录但无法读取（区别于从未保存，界面须如实提示「读不到」）。 */
     data class Unreadable(val cause: Throwable) : ScopeRead
 }
 
@@ -36,12 +38,14 @@ class BackupScopeStore(context: Context, daemonNodeId: String? = null) {
         }
     }
 
+    /** 区分从未保存 / 已保存 / 读取失败三态读取备份范围。 */
     fun readScope(): ScopeRead = try {
         parseScope(prefs.getString(KEY_BUCKETS, null))
     } catch (e: Exception) {
         ScopeRead.Unreadable(e)
     }
 
+    /** 最近一次保存范围时看到的全部相册 id；null 表示从未选过范围（选相册页不标「新」徽标）。 */
     fun knownBucketIds(): Set<Long>? {
         val raw = prefs.getString(KEY_KNOWN, null) ?: return null
         return raw.split(",").mapNotNull { it.toLongOrNull() }.toSet()
@@ -50,8 +54,10 @@ class BackupScopeStore(context: Context, daemonNodeId: String? = null) {
     /** 范围起始时间（epoch 秒）；缺失或解析失败返回 null（按「全部」处理，不悄悄缩窄范围）。 */
     fun sinceSec(): Long? = runCatching { prefs.getString(KEY_SINCE, null)?.toLongOrNull() }.getOrNull()
 
+    /** 引擎与计数用的完整范围；从未保存或读取失败时为 null（等同空范围）。 */
     fun scope(): BackupScope? = selectedBucketIds()?.let { BackupScope(it, sinceSec()) }
 
+    /** 持久化选中相册、[allCurrent] 全集（供识别新相册）与起始时间 [sinceSec]（null 为全部）。 */
     fun saveScope(selected: Set<Long>, allCurrent: Set<Long>, sinceSec: Long?) {
         // 用 commit 同步校验写盘结果，避免 apply 静默吞掉存储失败。
         val edit = prefs.edit()
@@ -79,17 +85,24 @@ class BackupScopeStore(context: Context, daemonNodeId: String? = null) {
             return ScopeRead.Saved(ids.toSet())
         }
 
+        /** 记录老全局范围已被哪台桌面认领（只认领一次）。 */
         internal const val KEY_ADOPTED_BY = "adopted_by"
 
+        /** 范围偏好文件名（纯函数，无 Android 依赖以支持 JVM 单测；未配对落回全局名）。 */
         internal fun scopePrefsName(nodeId: String?): String =
             if (nodeId.isNullOrBlank()) LEGACY_PREFS else "$LEGACY_PREFS-$nodeId"
 
+        /** [decideAdoption] 的三种认领结局。 */
         internal enum class Adoption {
+            /** 已被某台桌面认领，不再动作。 */
             ALREADY_CLAIMED,
+            /** 老全局范围非空：复制给当前桌面并盖章。 */
             COPY_THEN_STAMP,
+            /** 老全局范围为空：仅盖章，防后续桌面把新写入范围误当历史遗留继承。 */
             STAMP_ONLY,
         }
 
+        /** 判定老全局范围是否应归属当前桌面（仅首个来取的桌面认领一次）。 */
         internal fun decideAdoption(alreadyAdoptedBy: String?, legacyBuckets: String?): Adoption =
             when {
                 !alreadyAdoptedBy.isNullOrBlank() -> Adoption.ALREADY_CLAIMED

@@ -71,7 +71,7 @@ internal class AndroidNativeIrohBlobsProvider private constructor(
 
     companion object {
         init {
-            // 将 Rust/iroh tracing 日志接入 logcat（tag=PPassRust，默认 INFO，可通过 log.tag.PPassRust 调整）；
+            // 将 Rust/iroh tracing 日志接入 logcat（tag=PPassRust，默认 INFO，可通过 log.tag.PPassRust 调整，鸿蒙同样支持 log.tag.*）；
             // Rust 侧将 net_report 压到 ERROR 以避免暴露本机公网地址。每进程只注册一次。
             runCatching { initLogcatLogging(rustLogLevel()) }
         }

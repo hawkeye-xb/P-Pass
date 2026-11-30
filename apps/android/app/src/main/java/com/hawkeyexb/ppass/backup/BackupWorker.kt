@@ -42,6 +42,7 @@ const val CONSTRAINT_WAKE_WORK_NAME = "ppass-constraint-wake"
 
 /** 额度复位一次性唤醒（不复用周期任务，以免 WorkManager 推迟周期运行）。 */
 const val BUDGET_RESET_WAKE_WORK_NAME = "ppass-fgs-budget-reset-wake"
+/** 续传哨兵工作名（在传时登记、正常收尾撤掉；进程中途被杀后拉起续传）。 */
 const val RESUME_SENTINEL_WORK_NAME = "ppass-resume-sentinel"
 val UNREACHABLE_PROBE_DELAYS_MINUTES = listOf(10L, 20L, 40L, 80L)
 
@@ -248,8 +249,11 @@ fun rescheduleAutoBackup(context: Context) {
 
 /** 重连已知桌面时按保留意图与授权决定是否恢复自动备份（新桌面由 onboarding 处理）。 */
 enum class AutoBackupResume {
+    /** 意图与授权均在，重新排上后台生产者。 */
     ENABLE,
+    /** 意图仍在但后台授权缺失，保留意图先不排期。 */
     SUSPEND,
+    /** 用户未要求后台备份，严禁代为开启。 */
     LEAVE_OFF,
 }
 
@@ -267,6 +271,7 @@ fun suspendAutoBackupForPairingChange(dir: java.io.File) {
     AutoBackupPrefs(dir).apply { set(requested = requested(), enabled = false) }
 }
 
+/** 快速重连路径按保留意图恢复自动备份；换新电脑走 onboarding 重新询问，不走此入口。 */
 fun restoreAutoBackupAfterRepair(context: Context, backgroundAuthorized: Boolean) {
     val requested = AutoBackupPrefs(context.filesDir).requested()
     when (autoBackupResumeDecision(requested, backgroundAuthorized)) {
@@ -278,12 +283,15 @@ fun restoreAutoBackupAfterRepair(context: Context, backgroundAuthorized: Boolean
 
 /** 后台授权恢复后，按用户意图决定是否重新启用生产者。 */
 enum class AuthorizationRestore {
+    /** 条件不满足（未配对 / 无意图 / 生产者已在运行 / 仍缺授权），不作调整。 */
     NONE,
+    /** 意图与授权均恢复，按 [enableAutoBackup] 重新排期。 */
     RESUMED,
     /** 意图与授权均在，但监听曾被强停待用户确认：只恢复开关，不重挂监听。 */
     RESUMED_AWAITING_CONSENT,
 }
 
+/** 测试口：隔离 WorkManager 调度调用，供 JVM 单测完整执行文件落盘逻辑。 */
 internal fun interface AutoBackupScheduler {
     fun schedule()
 }
@@ -310,6 +318,7 @@ internal fun restoreAutoBackupIfAuthorized(
     return AuthorizationRestore.RESUMED
 }
 
+/** 前台 `ON_RESUME` 与进程启动共用的授权恢复入口；[source] 仅用于日志区分恢复路径。 */
 fun restoreAutoBackupAfterAuthorizationReturned(
     context: Context,
     backgroundAuthorized: Boolean,
@@ -351,6 +360,7 @@ fun enableAutoBackup(context: Context) {
     scheduleAutoBackup(context)
 }
 
+/** [enableAutoBackup] 的落盘一半，供恢复路径复用。 */
 internal fun markAutoBackupEnabled(dir: java.io.File) {
     AutoBackupPrefs(dir).set(requested = true, enabled = true)
 }
@@ -363,6 +373,7 @@ fun suspendAutoBackupUntilAuthorized(context: Context) {
     cancelMediaWatch(context)
 }
 
+/** [suspendAutoBackupUntilAuthorized] 的落盘一半（保留意图、停用生产者），供测试与恢复复用。 */
 internal fun markAutoBackupSuspended(dir: java.io.File) {
     AutoBackupPrefs(dir).set(requested = true, enabled = false)
 }

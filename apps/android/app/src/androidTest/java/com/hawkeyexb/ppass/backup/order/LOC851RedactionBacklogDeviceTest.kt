@@ -44,7 +44,7 @@ class LOC851RedactionBacklogDeviceTest {
         assertEquals(LocationVerdict.REFUSED, store.get(refused.id)!!.locationVerdict)
     }
 
-    // #1005：每一种结论都写进 location_redacted 列、退出待办、读得回来。
+    // 每一种结论都写进 location_redacted 列、退出待办、读得回来。
     @Test
     fun everyLocationVerdictEndsTheBacklogRowAndReadsBack() {
         val ended = LocationVerdict.entries.filter { it != LocationVerdict.NO_LOCATION }

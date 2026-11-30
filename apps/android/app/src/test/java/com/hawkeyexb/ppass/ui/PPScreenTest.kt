@@ -29,7 +29,7 @@ class PPScreenTest {
 
     @Test
     fun opening_and_closing_viewer_switches_top_level_background_and_restores_light_status_bars() {
-        // #1926：首页（浅色）→ 打开查看器（深色）→ 退出查看器（恢复浅色）。
+        // 首页（浅色）→ 打开查看器（深色）→ 退出查看器（恢复浅色）。
         // 唯一顶层 PPScreen 的 background 随 viewerOpen 切换，从而触发系统栏明暗同步：
         // 首页 true（深色图标）→ 查看器 false（浅色图标）→ 退出后必须恢复 true（深色图标）。
         val homeBg = twoTabsBackground(viewerOpen = false)

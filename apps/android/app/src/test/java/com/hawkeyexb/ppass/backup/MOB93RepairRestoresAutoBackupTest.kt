@@ -140,13 +140,13 @@ class MOB93RepairRestoresAutoBackupTest {
         )
     }
 
-    // ── 接线：纯函数对了，没人调用也是白搭（#139 栽过这一跤）──────
+    // ── 接线验证：确保恢复函数在生产路径被调用 ──────
     @Test
     fun the_fast_repair_path_actually_calls_the_restore() {
         val source = File("src/main/java/com/hawkeyexb/ppass/MainActivity.kt").readText()
 
         val clearBody = source.substringAfter("private fun clearLocalPairing(")
-        // MOB-95：处置挪进了清单；断开必须按清单执行，且后台备份意图那一行是「停生产者、留意图」。
+        // 断开必须按清单执行，且后台备份意图条目为「停生产者、留意图」。
         assertTrue("断开必须按清单执行", clearBody.substringBefore("\n}").contains("applyDisconnectManifest("))
         assertEquals(
             "断开必须走留意图的那条处置",

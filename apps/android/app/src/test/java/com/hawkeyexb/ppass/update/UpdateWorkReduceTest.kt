@@ -111,7 +111,7 @@ class UpdateWorkReduceTest {
         assertEquals(UpdateFailureKind.Unexpected, failureKindOf(ApkDownloadResult.Ok(1)))
     }
 
-    // ── UPD-21: pendingAutoCheckAction 真值表 ──
+    // ── pendingAutoCheckAction 真值表 ──
 
     @Test
     fun noPendingChecksAsUsual() {

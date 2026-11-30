@@ -39,6 +39,7 @@ sealed interface UpdateUiState {
 /** Snackbar 级一过性反馈。 */
 data class UpdateNotice(val textRes: Int, val arg: String? = null)
 
+/** WorkManager 状态归约输入（提纯以支持 JVM 单测，不依赖 `WorkInfo`）。 */
 internal enum class WorkSignal { None, Enqueued, Running, Succeeded, Failed, Cancelled }
 
 /**
@@ -64,6 +65,7 @@ internal fun reduceWorkSignal(
     WorkSignal.None, WorkSignal.Cancelled -> null
 }
 
+/** 自动检查遇到落盘待办时的策略（[pendingAutoCheckAction] 返回值）。 */
 internal enum class PendingAutoCheckAction {
     Check,
     Skip,
@@ -125,6 +127,7 @@ internal suspend fun runAutoCheck(
     return true
 }
 
+/** App 回到前台时安装步骤的收尾动作（[resumeInstallAction] 返回值）。 */
 internal enum class ResumeInstallAction {
     None,
     ContinueInstall,
@@ -293,6 +296,7 @@ class UpdateUiController(
         }
     }
 
+    /** 「正在安装」弹窗点击「以后再说」：用户显式放弃此次安装，回退待安装状态。 */
     fun onGiveUpInstall() {
         val s = _state.value as? UpdateUiState.Installing ?: return
         installJob?.cancel()
@@ -397,6 +401,7 @@ class UpdateUiController(
         UpdateDownloadWorker.enqueue(context, request)
     }
 
+    /** 「稍后」：Available 关闭本次；ReadyToInstall 本次会话暂压制；Downloading/Verifying 收起弹窗继续后台下载。 */
     fun onUserLater() {
         when (val s = _state.value) {
             is UpdateUiState.Available -> _state.value = UpdateUiState.Idle
@@ -410,6 +415,7 @@ class UpdateUiController(
         }
     }
 
+    /** 「重试」：安装失败直接退回待安装；下载类失败按落盘待办重新入队并保持后台下载。 */
     fun onUserRetry() {
         val s = _state.value as? UpdateUiState.Failed ?: return
         val pending = prefs.pendingUpdate() ?: run {
@@ -434,6 +440,7 @@ class UpdateUiController(
         _state.value = UpdateUiState.Downloading(0L, -1L, pending.version)
     }
 
+    /** 失败弹窗点击「关闭」：放弃当前更新线并清理待办与残包。 */
     fun onUserDismissFailed() {
         dialogSuppressed.value = false
         prefs.clearPending()
@@ -443,6 +450,7 @@ class UpdateUiController(
         _state.value = UpdateUiState.Idle
     }
 
+    /** 「立即安装」：检查未知来源授权后将已校验 APK 交给系统安装器等待回执。 */
     fun onUserInstall() {
         val s = _state.value as? UpdateUiState.ReadyToInstall ?: return
         val apk = prefs.pendingUpdate()?.artifacts(context.cacheDir)?.apk ?: run {

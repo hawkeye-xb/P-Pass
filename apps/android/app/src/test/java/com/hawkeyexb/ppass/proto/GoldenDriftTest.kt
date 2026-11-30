@@ -130,10 +130,10 @@ class GoldenDriftTest {
     @Test fun flowAuditAccepted() = check("snapshots__flow_audit_accepted", FlowAuditAccepted.serializer())
     @Test fun backupPresenceQuery() = check("snapshots__backup_presence_query", BackupPresenceQuery.serializer())
 
-    // ── #1070 protocol v2 ──────────────────────────
+    // ── protocol v2 ───────────────────────────────
     @Test fun respErrWithParams() = check("snapshots__resp_err_with_params", Resp.serializer())
     /**
-     * #1072: the v1 shim's `msg_key` exists only for pre-v2 phones; this phone dropped the field and
+     * The v1 shim's `msg_key` exists only for pre-v2 phones; this phone dropped the field and
      * must still read the shimmed refusal as "phone outdated" (never as a pairing or item verdict).
      */
     @Test fun respErrV1ShimFlow() = checkShim("snapshots__resp_err_v1_shim_flow")

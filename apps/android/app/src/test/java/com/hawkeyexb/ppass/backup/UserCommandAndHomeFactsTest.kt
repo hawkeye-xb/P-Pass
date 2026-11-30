@@ -33,7 +33,7 @@ class UserCommandAndHomeFactsTest {
     @After
     fun tearDown() = PLog.resetSink()
 
-    // ---------------------------------------------------------------- #1020 命令
+    // ---------------------------------------------------------------- 命令
 
     @Test
     fun command_that_throws_is_reported_not_swallowed_or_crashed() = runBlocking {
@@ -86,7 +86,7 @@ class UserCommandAndHomeFactsTest {
         assertTrue(main.contains("scopeUnreadable = scopeUnreadable"))
     }
 
-    // ---------------------------------------------------------------- #1038 计数读库失败
+    // ---------------------------------------------------------------- 计数读库失败
 
     private val idleNothingPending = EngineView(GlobalState.IDLE, pending = 0)
 
@@ -130,7 +130,7 @@ class UserCommandAndHomeFactsTest {
         assertTrue(source("MainActivity.kt").contains("LaunchedEffect(holder, resumeCount) { holder.onResume() }"))
     }
 
-    // ---------------------------------------------------------------- #1038 未选相册
+    // ---------------------------------------------------------------- 未选相册
 
     @Test
     fun no_albums_when_never_saved_unreadable_empty_or_all_gone() {

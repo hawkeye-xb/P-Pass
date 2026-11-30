@@ -34,21 +34,25 @@ internal fun isSystemBudgetExhausted(failure: Throwable): Boolean =
 internal fun fgsBlockReasonOf(failure: Throwable): FgsBlockReason =
     if (isSystemBudgetExhausted(failure)) FgsBlockReason.BUDGET_EXHAUSTED else FgsBlockReason.START_REFUSED
 
+/** 服务在 `onStartCommand` 中观测到的结论（被拒时保留系统原始原因供日志记录）。 */
 internal sealed interface FgsVerdict {
     data object Granted : FgsVerdict
 
     data class Refused(val reason: FgsBlockReason, val detail: String) : FgsVerdict
 }
 
+/** 有界等待服务启动结论；null 表示真正超时（明确拒绝会作为 [FgsVerdict.Refused] 原样返回）。 */
 internal suspend fun awaitFgsVerdict(verdict: Deferred<FgsVerdict>, timeoutMs: Long): FgsVerdict? =
     withTimeoutOrNull(timeoutMs) { verdict.await() }
 
+/** 格式化未拿到前台的日志（被拒写具体原因，真超时才写 no verdict）。 */
 internal fun fgsNotGrantedLog(verdict: FgsVerdict?, timeoutMs: Long): String = when (verdict) {
     is FgsVerdict.Refused -> "foreground: refused by the system (${verdict.reason}: ${verdict.detail}); waiting for the next trigger"
     null -> "foreground: no verdict within ${timeoutMs}ms; treating as refused"
     FgsVerdict.Granted -> "foreground: granted"
 }
 
+/** 记录系统拒绝前台（仅明确额度耗尽时才写「确定被拒」供后台跳过申请）。 */
 internal fun noteFgsRefusal(control: FlowControl?, refusal: Throwable, now: BootInstant?): FgsBlockReason {
     val reason = fgsBlockReasonOf(refusal)
     control?.recordFgsBlock(reason)
@@ -56,16 +60,23 @@ internal fun noteFgsRefusal(control: FlowControl?, refusal: Throwable, now: Boot
     return reason
 }
 
+/** 读取系统额度时钟当前时刻；读取失败返回 null（调用方据此不跳过申请）。 */
 internal fun androidBootInstant(context: Context): BootInstant? = runCatching {
     BootInstant(Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT), SystemClock.elapsedRealtime())
 }.getOrNull()
 
+/** 进程内 FGS 服务与租约交接总线。 */
 internal object FlowForegroundHandoff {
+    /** 租约 `acquire` 等待的前台启动结论（由服务 `onStartCommand` 完成）。 */
     @Volatile var verdict: CompletableDeferred<FgsVerdict>? = null
+    /** 服务当前是否真实驻留前台。 */
     @Volatile var held: Boolean = false
+    /** 服务被系统 `onTimeout` 收走时通知引擎停循环。 */
     @Volatile var onLost: ((FgsBlockReason) -> Unit)? = null
+    /** 供服务写入受阻事实的控制端口。 */
     @Volatile var control: FlowControl? = null
     @Volatile var latestText: String = ""
+    /** App 最近一次进入前台的时刻（由 ForegroundWatcher 同步写入）。 */
     @Volatile var lastAppForegroundAt: BootInstant? = null
 }
 
@@ -162,6 +173,7 @@ internal data class TransferNotificationParts(
     val title: String,
     val privateText: String,
     val publicText: String,
+    /** null + [indeterminate] 表示有在传照片但无字节进度；null + 非 [indeterminate] 表示无进度条。 */
     val permille: Int?,
     val indeterminate: Boolean,
 )

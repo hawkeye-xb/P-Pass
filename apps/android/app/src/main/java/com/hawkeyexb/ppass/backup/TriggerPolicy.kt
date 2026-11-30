@@ -2,12 +2,17 @@ package com.hawkeyexb.ppass.backup
 
 /** 备份触发档位，仅在运行条件检测上有区别。 */
 enum class BackupTier {
+    /** 人在场非直接命令（打开 App / 改完范围返回）。 */
     USER_PRESENT,
+    /** 机器自动触发（新照片 / 周期兜底）。 */
     BACKGROUND,
+    /** 用户手点「立即备份」：人在场明确指令，压过自动规则限制（不检条件）。 */
     MANUAL,
 }
 
+/** WorkManager 约束纯数据描述（不依赖 `androidx.work`，便于 JVM 单测）。 */
 data class BackupConstraintsSpec(
+    /** 取代 `requiresCharging`，避免部分机型充到上限呈 NOT_CHARGING 误杀任务。 */
     val requiresBatteryNotLow: Boolean,
     val requiresUnmetered: Boolean,
 )
@@ -32,11 +37,13 @@ fun constraintsFor(tier: BackupTier, settings: BackupSettingsState): BackupConst
         )
     }
 
+/** 单轮最多短退避重试 2 次（扛网络瞬断），第 3 次放弃交由后续触发事件捞回。 */
 const val MAX_BACKUP_RETRIES = 2
 
 fun shouldRetryAfter(consecutiveFailures: Int): Boolean =
     consecutiveFailures <= MAX_BACKUP_RETRIES
 
+/** 新相册判定：[known] 为 null（全量模式）不标新；否则返回未曾见过且默认不勾选的新相册集合。 */
 fun newAlbumIds(current: Set<Long>, known: Set<Long>?): Set<Long> =
     if (known == null) emptySet() else current - known
 

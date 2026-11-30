@@ -61,7 +61,7 @@ class MOB94MediaAccessTest {
         )
     }
 
-    // ── 与 MOB-02 的既有判定保持一致，不许互相打架 ───────────────
+    // ── 与既有部分授权判定保持一致，互不冲突 ───────────────
     @Test
     fun the_partial_tier_still_agrees_with_the_mob02_predicate() {
         for (images in listOf(true, false)) {

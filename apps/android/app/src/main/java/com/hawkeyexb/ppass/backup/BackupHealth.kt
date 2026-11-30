@@ -8,9 +8,13 @@ import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
+/** 监听不在位时的恢复决策。 */
 enum class WatchRecovery {
+    /** 监听在位，正常路径。 */
     NORMAL,
+    /** 重启或首次安装导致监听缺失（非用户主动停止），自动重新挂载。 */
     AUTO_REARM,
+    /** 同一次开机内监听凭空消失（强停或 OEM 清理），禁止自动恢复并提示用户点击。 */
     ASK_USER,
 }
 
@@ -37,7 +41,9 @@ internal fun decideRecovery(
 
 @Serializable
 data class BackupHealthState(
+    /** 检测到调度中断且用户尚未确认知晓。 */
     val interruptedUnacknowledged: Boolean = false,
+    /** 检测到中断的时刻（unix ms；0 表示无记录）。 */
     val detectedAt: Long = 0L,
     /** 上次进程记录的开机时刻；0 表示首次安装，按不同次开机处理。 */
     val lastBootStamp: Long = 0L,
@@ -60,10 +66,12 @@ class BackupHealthPrefs(private val dir: File) {
         save(load().copy(interruptedUnacknowledged = true, detectedAt = now))
     }
 
+    /** 每次进程启动记一次开机时刻（用于与中断判定对照）。 */
     fun recordBootStamp(stamp: Long) {
         save(load().copy(lastBootStamp = stamp))
     }
 
+    /** 标记用户已知晓：UI 提示消失，但保留 [BackupHealthState.detectedAt]。 */
     fun acknowledge() {
         save(load().copy(interruptedUnacknowledged = false))
     }

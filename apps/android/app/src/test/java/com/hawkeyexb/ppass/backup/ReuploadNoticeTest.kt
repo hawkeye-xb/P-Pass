@@ -73,7 +73,7 @@ class ReuploadNoticeTest {
         var notifications = 0
 
         noteReuploadNotice(prefs, setOf("a"), now = 1L) { notifications++ }
-        // 同一批又来一次（MOB-33: 手动通道与周期通道可以并发校准）。
+        // 同一批再次到来（手动通道与周期通道可并发校准）。
         noteReuploadNotice(prefs, setOf("a"), now = 2L) { notifications++ }
         // 用户还没点「知道了」时来了新的一批——**照样不许再发一条**。
         // 「不重试通知」是本卡的显式定调：重试只制造骚扰，治不了

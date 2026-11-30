@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 @Serializable
 private data class OnboardedDesktopsData(
     val nodeIds: Set<String> = emptySet(),
+    /** 升级后一次性补记是否已完成（旧文件缺此字段视为未完成）。 */
     val initialized: Boolean = false,
 )
 
@@ -22,6 +23,7 @@ class OnboardedDesktopsStore(private val dir: File) {
     fun wasOnboarded(daemonNodeId: String): Boolean =
         daemonNodeId.isNotBlank() && daemonNodeId in load().nodeIds
 
+    /** 当前手机是否完成过任意一次 onboarding（用于识别已有用户）。 */
     fun anyOnboarded(): Boolean = load().nodeIds.isNotEmpty()
 
     fun markOnboarded(daemonNodeId: String) {
