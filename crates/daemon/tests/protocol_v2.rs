@@ -240,6 +240,7 @@ fn offer_params(epoch: &str) -> serde_json::Value {
         capture_at_ms: 0,
         size_bytes: 0,
         source: Default::default(),
+        ..Default::default()
     })
     .unwrap()
 }

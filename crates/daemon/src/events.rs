@@ -35,6 +35,9 @@ pub const DEVICE_CHANGED: &str = "device.changed";
 /// 时间线可能已变化（ingest/对账）——不带数据，只是"该刷新了"的 ping。
 /// SYNC-02（docs/product/2026-08-12-metadata-sync-decisions.md §②③④⑤）。
 pub const TIMELINE_INVALIDATED: &str = "timeline.invalidated";
+/// 公共相册的 RPC 写操作已同步灾备快照；来源入库沿用 `timeline.invalidated`，
+/// 携带 `{"albums_rev": <i64>}`，广播给桌面 IPC 订阅端和手机 QUIC 订阅端。
+pub const ALBUMS_CHANGED: &str = proto::events::ALBUMS_CHANGED;
 /// NET-14: 一次 Flow 交付任务真正完成——desktop 已经写完账本、有回执。
 /// 携带 `node_id`（forwarding 时按此过滤，只推给订阅的那一台手机）+ 完整
 /// tuple + receipt。手机侧订阅这个事件，不必再靠轮询 `flow.status` 发现

@@ -1122,6 +1122,7 @@ dependencies = [
 name = "decode-worker"
 version = "0.12.4"
 dependencies = [
+ "core-media",
  "image",
  "infer",
  "libheif-rs",

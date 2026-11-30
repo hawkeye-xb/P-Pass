@@ -249,7 +249,10 @@ fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, DecodeError> {
         rgb.extend_from_slice(row);
     }
     let buf = image::RgbImage::from_raw(w, h, rgb).ok_or_else(|| failed("plane size mismatch"))?;
-    Ok(DynamicImage::ImageRgb8(buf))
+    let orientation = core_media::heif_exif_orientation_fallback(&mut Cursor::new(bytes))
+        .and_then(|value| u8::try_from(value).ok())
+        .and_then(image::metadata::Orientation::from_exif);
+    Ok(apply_exif_orient(DynamicImage::ImageRgb8(buf), orientation))
 }
 
 fn decode_raw(bytes: &[u8], target_max_edge: u32) -> Result<DynamicImage, DecodeError> {
@@ -540,6 +543,22 @@ mod tests {
         assert!(p[0] > 200 && p[2] < 60, "{p:?}");
         let img = decode_bytes(&jpeg_with_orientation(1), "jpg").unwrap();
         assert_eq!((img.width(), img.height()), (2, 1));
+    }
+
+    #[test]
+    fn heic_applies_exif_orientation_unless_container_already_rotates() {
+        // Synthetic 64x48 image: red left, blue right, EXIF Orientation=6.
+        for bytes in [
+            &include_bytes!("../tests/exif-only.heic")[..],
+            &include_bytes!("../tests/exif-and-irot.heic")[..],
+        ] {
+            let img = decode_bytes(bytes, "").unwrap().to_rgb8();
+            assert_eq!(img.dimensions(), (48, 64));
+            let top = img.get_pixel(24, 16).0;
+            let bottom = img.get_pixel(24, 48).0;
+            assert!(top[0] > 200 && top[2] < 60, "{top:?}");
+            assert!(bottom[2] > 200 && bottom[0] < 60, "{bottom:?}");
+        }
     }
 
     #[test]

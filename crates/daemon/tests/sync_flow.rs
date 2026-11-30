@@ -295,6 +295,7 @@ async fn external_deletion_reconciles_index_thumbs_and_audit() {
         .timeline(&TimelineQuery {
             cursor: None,
             limit: 100,
+            ..Default::default()
         })
         .await
         .unwrap();

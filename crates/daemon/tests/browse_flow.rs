@@ -137,7 +137,11 @@ async fn browse_500_assets_paginate_thumbs_and_originals() {
     let mut seen = HashSet::new();
     let mut cursor: Option<String> = None;
     loop {
-        let q = TimelineQuery { cursor, limit: 37 };
+        let q = TimelineQuery {
+            cursor,
+            limit: 37,
+            ..Default::default()
+        };
         let resp = h
             .call("timeline.page", serde_json::to_value(&q).unwrap())
             .await;

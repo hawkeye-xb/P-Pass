@@ -19,6 +19,7 @@ path = "src/bin/ppf-decoder.rs"
 vendored = ["libheif-rs/embedded-libheif"]
 
 [dependencies]
+core-media = { path = "../core-media" }
 # 与 media-codec 原先的取舍相同：关 default features 去掉 AVIF 编码器（rav1e）。
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico", "rayon"] }
 libheif-rs = { version = "2", default-features = false, features = ["v1_17"] }

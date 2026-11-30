@@ -41,6 +41,24 @@ pub struct TimelinePage {
     pub next_cursor: Option<String>,
 }
 
+/// Optional media kind filter for timeline queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimelineMediaKind {
+    Photo,
+    Video,
+}
+
+/// Optional filter predicates applied to [`Db::timeline_page_filtered`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TimelineFilter {
+    /// 32-byte NodeId; matches `asset.src_device` or any row in `asset_source`.
+    pub device_id: Option<Vec<u8>>,
+    /// Virtual album ID; matches rows present in `album_item`.
+    pub album_id: Option<String>,
+    /// `"photo"` vs `"video"` media kind filter.
+    pub media_kind: Option<TimelineMediaKind>,
+}
+
 /// One backup-activity batch (T-090 `activity.list`): a run of assets
 /// from one device whose arrival times never gap past the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -432,44 +450,79 @@ impl Db {
     /// sorts as 0 (oldest); ties on `taken_at` break by ascending hash, so
     /// the order is total and pages never overlap or skip.
     pub async fn timeline_page(&self, cursor: Option<&str>, limit: u32) -> Result<TimelinePage> {
-        let limit = limit.clamp(1, 1000);
-        // Fetch limit+1 to learn whether another page exists without a
-        // second query (and without ever handing out an empty last page).
-        let probe = i64::from(limit) + 1;
+        self.timeline_page_filtered(cursor, limit, &TimelineFilter::default())
+            .await
+    }
 
-        let rows = match cursor {
-            None => {
-                sqlx::query(
-                    "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
-                            src_device, added_at, thumb_state,
-                            duration_ms, thumbhash, meta_state
-                     FROM asset
-                     ORDER BY COALESCE(taken_at, 0) DESC, hash ASC
-                     LIMIT ?",
-                )
-                .bind(probe)
-                .fetch_all(self.pool())
-                .await?
-            }
-            Some(c) => {
-                let (taken_at, hash) = decode_cursor(c)?;
-                sqlx::query(
-                    "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
-                            src_device, added_at, thumb_state,
-                            duration_ms, thumbhash, meta_state
-                     FROM asset
-                     WHERE COALESCE(taken_at, 0) < ?1
-                        OR (COALESCE(taken_at, 0) = ?1 AND hash > ?2)
-                     ORDER BY COALESCE(taken_at, 0) DESC, hash ASC
-                     LIMIT ?3",
-                )
-                .bind(taken_at)
-                .bind(hash.as_slice())
-                .bind(probe)
-                .fetch_all(self.pool())
-                .await?
+    /// Filtered variant of [`Self::timeline_page`]: supports optional device,
+    /// virtual album, and media-kind predicates while preserving the exact
+    /// `(COALESCE(taken_at, 0) DESC, hash ASC)` keyset cursor order.
+    pub async fn timeline_page_filtered(
+        &self,
+        cursor: Option<&str>,
+        limit: u32,
+        filter: &TimelineFilter,
+    ) -> Result<TimelinePage> {
+        let limit = limit.clamp(1, 1000);
+        let probe = i64::from(limit) + 1;
+        let decoded_cursor = cursor.map(decode_cursor).transpose()?;
+
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT a.hash, a.rel_path, a.media_type, a.bytes, a.taken_at, a.width, a.height,
+                    a.src_device, a.added_at, a.thumb_state,
+                    a.duration_ms, a.thumbhash, a.meta_state
+             FROM asset a",
+        );
+
+        let mut has_where = false;
+        let mut push_cond = |qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>| {
+            if has_where {
+                qb.push(" AND ");
+            } else {
+                qb.push(" WHERE ");
+                has_where = true;
             }
         };
+
+        if let Some((taken_at, hash)) = decoded_cursor {
+            push_cond(&mut qb);
+            qb.push("(COALESCE(a.taken_at, 0) < ");
+            qb.push_bind(taken_at);
+            qb.push(" OR (COALESCE(a.taken_at, 0) = ");
+            qb.push_bind(taken_at);
+            qb.push(" AND a.hash > ");
+            qb.push_bind(hash);
+            qb.push("))");
+        }
+
+        if let Some(ref device_id) = filter.device_id {
+            push_cond(&mut qb);
+            qb.push("(a.src_device = ");
+            qb.push_bind(device_id.clone());
+            qb.push(" OR EXISTS (SELECT 1 FROM asset_source s WHERE s.hash = a.hash AND s.src_device = ");
+            qb.push_bind(device_id.clone());
+            qb.push("))");
+        }
+
+        if let Some(ref album_id) = filter.album_id {
+            push_cond(&mut qb);
+            qb.push("EXISTS (SELECT 1 FROM album_item ai WHERE ai.album_id = ");
+            qb.push_bind(album_id.clone());
+            qb.push(" AND ai.hash = a.hash)");
+        }
+
+        if let Some(kind) = filter.media_kind {
+            push_cond(&mut qb);
+            match kind {
+                TimelineMediaKind::Video => qb.push("a.media_type LIKE 'video/%'"),
+                TimelineMediaKind::Photo => qb.push("a.media_type NOT LIKE 'video/%'"),
+            };
+        }
+
+        qb.push(" ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC LIMIT ");
+        qb.push_bind(probe);
+
+        let rows = qb.build().fetch_all(self.pool()).await?;
 
         let mut assets: Vec<Asset> = rows.iter().map(asset_from_row).collect();
         let next_cursor = if assets.len() > limit as usize {
@@ -505,14 +558,14 @@ pub(crate) fn asset_from_row(r: &sqlx::sqlite::SqliteRow) -> Asset {
 }
 
 /// Cursor wire format: base64url(8-byte BE taken_at ++ 32-byte hash).
-fn encode_cursor(taken_at: i64, hash: &[u8]) -> String {
+pub(crate) fn encode_cursor(taken_at: i64, hash: &[u8]) -> String {
     let mut buf = Vec::with_capacity(8 + hash.len());
     buf.extend_from_slice(&taken_at.to_be_bytes());
     buf.extend_from_slice(hash);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
-fn decode_cursor(cursor: &str) -> Result<(i64, Vec<u8>)> {
+pub(crate) fn decode_cursor(cursor: &str) -> Result<(i64, Vec<u8>)> {
     let bytes = URL_SAFE_NO_PAD
         .decode(cursor)
         .map_err(|_| StorageError::InvalidCursor)?;

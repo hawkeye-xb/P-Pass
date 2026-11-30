@@ -291,15 +291,13 @@ pub fn probe_media_reader<R: Read + Seek>(reader: &mut R) -> ProbedMedia {
         }
         DetectedFormat::Heif | DetectedFormat::Avif => {
             let heif = parse_heif_meta(reader);
-            let (exif_dims, orient) = probe_nom_exif(reader);
-            let orient = orient.or_else(|| probe_kamadak_orientation(reader));
+            let (exif_dims, orient) = probe_heif_exif(reader);
             out.orientation = orient;
             if let Some((w, h)) = heif.dims.or(exif_dims) {
-                // ISO/IEC 23008-12：存在 `irot` 时只按 `irot` 判旋转，避免与同义 EXIF Orientation 双重交换。
-                let (w, h) = match heif.irot_angle {
-                    Some(angle) if (angle & 1) == 1 => (h, w),
-                    Some(_) => (w, h),
-                    None => apply_exif_orientation(w, h, orient),
+                let (w, h) = if heif.irot_angle.is_some_and(|angle| angle & 1 == 1) {
+                    (h, w)
+                } else {
+                    apply_exif_orientation(w, h, heif.exif_fallback(orient))
                 };
                 out.width = Some(w);
                 out.height = Some(h);
@@ -1194,6 +1192,32 @@ fn read_tiff_uint_vec<R: Read + Seek>(
 struct HeifMeta {
     dims: Option<(u32, u32)>,
     irot_angle: Option<u8>,
+}
+
+impl HeifMeta {
+    fn exif_fallback(&self, orientation: Option<u16>) -> Option<u16> {
+        // libheif already applies the container rotation, including an explicit zero angle.
+        if self.irot_angle.is_some() {
+            None
+        } else {
+            orientation
+        }
+    }
+}
+
+/// EXIF orientation to apply after the decoder's HEIF container transforms.
+pub fn heif_exif_orientation_fallback<R: Read + Seek>(reader: &mut R) -> Option<u16> {
+    let heif = parse_heif_meta(reader);
+    if heif.irot_angle.is_some() {
+        return None;
+    }
+    probe_heif_exif(reader).1
+}
+
+fn probe_heif_exif<R: Read + Seek>(reader: &mut R) -> (Option<(u32, u32)>, Option<u16>) {
+    let (dims, orientation) = probe_nom_exif(reader);
+    let orientation = orientation.or_else(|| probe_kamadak_orientation(reader));
+    (dims, orientation)
 }
 
 #[derive(Clone, Copy)]
