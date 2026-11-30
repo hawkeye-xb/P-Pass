@@ -53,6 +53,7 @@ struct HeroCard: View {
                 }
                 if render != .accessBlocked || !app.autoRule {
                     Rectangle().fill(Self.dividerColor(tone)).frame(height: 1)
+                        .reportHeroFrame("hero_divider")
                         .padding(.top, PPUI.Layout.heroDividerAbove).padding(.bottom, PPUI.Layout.heroDividerBelow)
                     progressRow
                 }
@@ -67,7 +68,9 @@ struct HeroCard: View {
                         .accessibilityIdentifier("pickedInterrupted")
                 }
             }
-            .padding(.vertical, 6)
+            .padding(.top, 6)
+            .padding(.bottom, 0)
+            .reportHeroFrame("hero_card")
             .ppTinted(Self.surfaceBackground(tone))
             .coordinateSpace(name: "heroCard")
             .onPreferenceChange(HeroProgressFrameKey.self) { frames in
@@ -143,6 +146,7 @@ struct HeroCard: View {
             VStack(alignment: .leading, spacing: 0) {
                 if state.isRunning { transferSlots(state) } else if let text = statusText(state) {
                     Text(text).font(PPFont.statusLine).foregroundStyle(statusColor(state))
+                        .reportHeroFrame("hero_progress_idle_line")
                         .accessibilityIdentifier("hero_progress_idle_line")
                 }
             }
@@ -195,7 +199,7 @@ struct HeroCard: View {
                         .reportHeroFrame("hero_progress_line2")
                         .accessibilityIdentifier("hero_progress_line2")
                 }
-                Spacer().frame(height: 8)
+                Spacer().frame(height: 6)
                 if case .fetchingFromICloud(_, _, _, let fraction?) = state {
                     PPProgressBar(value: fraction, total: 1, tint: PPColor.safe, track: PPColor.safe.opacity(0.18))
                         .reportHeroFrame("hero_progress_bar")

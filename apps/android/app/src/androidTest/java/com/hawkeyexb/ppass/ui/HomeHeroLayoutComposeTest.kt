@@ -121,6 +121,9 @@ class HomeHeroLayoutComposeTest {
         // 1. AllSafe (1.0×)
         compose.onNodeWithText(locCtx.getString(R.string.state_safe)).assertIsDisplayed()
         val allSafeRowHeight = measureRowHeight()
+        val safeCard = compose.onNodeWithTag("hero_card").getBoundsInRoot()
+        val safeDiv = compose.onNodeWithTag("hero_divider").getBoundsInRoot()
+        val safeIdle = compose.onNodeWithTag("hero_progress_idle_line").getBoundsInRoot()
 
         // 2. Pending (1.0×)
         compose.runOnIdle {
@@ -130,6 +133,17 @@ class HomeHeroLayoutComposeTest {
         compose.waitForIdle()
         compose.onNodeWithText(locCtx.resources.getQuantityString(R.plurals.state_pending, 20, 20)).assertIsDisplayed()
         val pendingRowHeight = measureRowHeight()
+
+        // 2b. Paused (1.0×，带操作按钮的单行空闲态)
+        compose.runOnIdle {
+            uiState = BackupUiState.Paused
+            triplet = activeTriplet
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText(locCtx.getString(R.string.state_paused)).assertIsDisplayed()
+        compose.onNodeWithText(locCtx.getString(R.string.backup_resume)).assertIsDisplayed()
+        val pausedRowHeight = measureRowHeight()
+        val pausedCard = compose.onNodeWithTag("hero_card").getBoundsInRoot()
 
         // 3. Preparing (1.0×)
         compose.runOnIdle {
@@ -151,11 +165,31 @@ class HomeHeroLayoutComposeTest {
         compose.onNodeWithText("IMG_4821.HEIC").assertIsDisplayed()
         compose.onNodeWithText(locCtx.getString(R.string.state_sending_detail, "12.3 / 45.6 MB", 11, 20)).assertIsDisplayed()
         val sendingRowHeight = measureRowHeight()
+        val sendCard = compose.onNodeWithTag("hero_card").getBoundsInRoot()
+        val sendRow = compose.onNodeWithTag("hero_progress_row").getBoundsInRoot()
+        val sendL1 = compose.onNodeWithTag("hero_progress_line1").getBoundsInRoot()
+        val sendL2 = compose.onNodeWithTag("hero_progress_line2").getBoundsInRoot()
+        val sendBar = compose.onNodeWithTag("hero_progress_bar").getBoundsInRoot()
 
-        assertTrue("($locale) 进度行最小高度须 >= 64dp（实际=$sendingRowHeight）", sendingRowHeight >= 63.5f)
+        assertTrue("($locale) 进度行最小高度须在 [49.5, 54.5]dp（实际=$sendingRowHeight）", sendingRowHeight in 49.5f..54.5f)
+        assertEquals("($locale) AllSafe 与 Sending 英雄卡整卡高度必须一致", sendCard.height.value, safeCard.height.value, 0.5f)
+        assertEquals("($locale) Paused 与 Sending 英雄卡整卡高度必须一致", sendCard.height.value, pausedCard.height.value, 0.5f)
         assertEquals("($locale) AllSafe 与 Sending 进度行自身高度必须一致", sendingRowHeight, allSafeRowHeight, 0.5f)
         assertEquals("($locale) Pending 与 Sending 进度行自身高度必须一致", sendingRowHeight, pendingRowHeight, 0.5f)
+        assertEquals("($locale) Paused 与 Sending 进度行自身高度必须一致", sendingRowHeight, pausedRowHeight, 0.5f)
         assertEquals("($locale) Preparing 与 Sending 进度行自身高度必须一致", sendingRowHeight, preparingRowHeight, 0.5f)
+        assertContainedInRow("($locale) 1.0× line1", sendL1, sendRow)
+        assertContainedInRow("($locale) 1.0× line2", sendL2, sendRow)
+        assertContainedInRow("($locale) 1.0× bar", sendBar, sendRow)
+
+        val safeTopGap = safeIdle.top.value - safeDiv.bottom.value
+        val safeBottomGap = safeCard.bottom.value - safeIdle.bottom.value
+        assertTrue("($locale) 单行安全态分隔线到文字留白须 <= 30dp（实际=$safeTopGap）", safeTopGap <= 30.0f)
+        assertTrue("($locale) 单行安全态文字到底边留白须 <= 32dp（实际=$safeBottomGap）", safeBottomGap <= 32.0f)
+        assertTrue(
+            "($locale) 单行安全态上下留白差须 <= 4dp（top=$safeTopGap, bottom=$safeBottomGap）",
+            kotlin.math.abs(safeTopGap - safeBottomGap) <= 4.0f,
+        )
 
         // 5. Sending (1.5× 大字号)：直接测进度行自身及其内部两行文字、进度条边界
         compose.runOnIdle {

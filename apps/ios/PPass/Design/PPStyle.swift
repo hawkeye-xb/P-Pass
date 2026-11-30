@@ -82,7 +82,7 @@ extension PPColor {
 }
 
 extension PPUI.Layout {
-    static let heroProgressRowMinHeight: CGFloat = 56
+    static let heroProgressRowMinHeight: CGFloat = 50
 }
 
 /// 全局 UIKit 外观：导航栏 / Tab 栏 / 分段控件的颜色与字体取 token（SwiftUI 的 `toolbarBackground` 管背景，
