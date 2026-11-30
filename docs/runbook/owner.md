@@ -92,6 +92,14 @@ owner 只统筹，不当传声筒：这些命令是 owner 的工具，不是合�
 - **无人模式（`--unattended`）**：`just start <号> --unattended` 逐台查所需设备锁与在线未锁屏状态，锁屏/被占立即 `0s` 打印 `SUSPENDED_ENV`（退出码 3）跳过；`just done --unattended` 连续 2 轮未过门禁即触发 `SUSPENDED_CIRCUIT_BREAK`（退出码 4）熔断挂起，并自动 `git rebase origin/main` + 重跑门禁重验。
 - **流程规则自测**：修改流程或门禁规则后运行 `python3 -B -I tools/test-flow.py` 与 `just ci-docs`。
 
+## 长任务下沉与心跳隔离
+
+- **主会话快速响应与长任务下沉**：无论日间还是夜间，直接对接人的 owner 主会话必须保持轻量与快速响应；凡耗时超过 1 分钟的构建、发包（如 `just release-test`）、回归或重编译等阻塞命令，一律下沉给独立 subagent / Paseo worker 执行，禁止在主会话直接跑，防止新消息打断或强杀。
+- **心跳与监控隔离**：
+  - PR 监视统一走事件驱动的 `just pr-watch --state-file`（等待期 0 token，仅在状态跃迁或出现卡点时唤醒），不手动轮询 CI。
+  - 夜间无人巡检改用 Paseo 守护进程级心跳（`create_heartbeat`），不用易随新消息或重启清停的会话内 `schedule`，并在任务结束时清理心跳。
+- **4 节点一行播报口径**：长任务统一在「**PR 合入 / 拉起发包 / 异常卡点 / 任务完成**」4 个关键节点向产品负责人发一行同步；单任务等待超过 15 分钟必须主动出声报现状与卡点。
+
 **release-test** 的判定：
 
 - 版本号取远端最新 `v<X.Y.Z>-test.N` 的 N+1。X.Y.Z 必须高于 `release/versions.json` 里每一端的正式版本号，
