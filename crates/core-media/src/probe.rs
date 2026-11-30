@@ -1192,12 +1192,17 @@ fn read_tiff_uint_vec<R: Read + Seek>(
 struct HeifMeta {
     dims: Option<(u32, u32)>,
     irot_angle: Option<u8>,
+    mirrored: bool,
 }
 
 impl HeifMeta {
+    fn has_container_orientation(&self) -> bool {
+        self.irot_angle.is_some() || self.mirrored
+    }
+
     fn exif_fallback(&self, orientation: Option<u16>) -> Option<u16> {
-        // libheif already applies the container rotation, including an explicit zero angle.
-        if self.irot_angle.is_some() {
+        // libheif already applies the primary item's rotation and mirroring.
+        if self.has_container_orientation() {
             None
         } else {
             orientation
@@ -1208,7 +1213,7 @@ impl HeifMeta {
 /// EXIF orientation to apply after the decoder's HEIF container transforms.
 pub fn heif_exif_orientation_fallback<R: Read + Seek>(reader: &mut R) -> Option<u16> {
     let heif = parse_heif_meta(reader);
-    if heif.irot_angle.is_some() {
+    if heif.has_container_orientation() {
         return None;
     }
     probe_heif_exif(reader).1
@@ -1225,6 +1230,7 @@ enum HeifProp {
     Ispe(u32, u32),
     Clap(u32, u32),
     Irot(u8),
+    Imir,
     Other,
 }
 
@@ -1321,6 +1327,7 @@ fn parse_heif_meta_body(body: &[u8], out: &mut HeifMeta) {
                 }
             }
             b"irot" if !ppayload.is_empty() => HeifProp::Irot(ppayload[0] & 0x03),
+            b"imir" if !ppayload.is_empty() => HeifProp::Imir,
             _ => HeifProp::Other,
         };
         props.push(prop);
@@ -1339,6 +1346,7 @@ fn parse_heif_meta_body(body: &[u8], out: &mut HeifMeta) {
                         HeifProp::Ispe(w, h) => ispe = Some((w, h)),
                         HeifProp::Clap(w, h) => clap = Some((w, h)),
                         HeifProp::Irot(a) => irot = Some(a),
+                        HeifProp::Imir => out.mirrored = true,
                         HeifProp::Other => {}
                     }
                 }
@@ -1354,10 +1362,8 @@ fn parse_heif_meta_body(body: &[u8], out: &mut HeifMeta) {
     // 无 `pitm` / `ipma` 关联时回退最大 `ispe`。
     let mut best_ispe = None;
     for prop in &props {
-        match *prop {
-            HeifProp::Ispe(w, h) => update_larger(&mut best_ispe, (w, h)),
-            HeifProp::Irot(a) if out.irot_angle.is_none() => out.irot_angle = Some(a),
-            _ => {}
+        if let HeifProp::Ispe(w, h) = *prop {
+            update_larger(&mut best_ispe, (w, h));
         }
     }
     out.dims = best_ispe;

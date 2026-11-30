@@ -562,6 +562,23 @@ mod tests {
     }
 
     #[test]
+    fn heic_does_not_repeat_container_mirror_from_exif() {
+        let bytes = include_bytes!("../tests/exif-and-imir.heic");
+        let img = decode_bytes(bytes, "").unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (64, 48));
+        let left = img.get_pixel(16, 24).0;
+        let right = img.get_pixel(48, 24).0;
+        assert!(
+            left[2] > 200 && left[0] < 60,
+            "expected blue on left: {left:?}"
+        );
+        assert!(
+            right[0] > 200 && right[2] < 60,
+            "expected red on right: {right:?}"
+        );
+    }
+
+    #[test]
     fn extensionless_magic_routes_jpeg_heic_and_malformed_raw() {
         // 无扩展名暂存文件靠字节魔数分流到 image-rs / libheif / rawler。
         let jpg = decode_bytes(&jpeg_with_orientation(6), "").unwrap();

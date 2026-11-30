@@ -311,19 +311,10 @@ impl GenerationContext {
     }
 }
 
-async fn read_cached_thumb(
-    paths: &media_codec::ThumbPaths,
-    size: ThumbSize,
-) -> std::io::Result<Vec<u8>> {
-    match size {
-        ThumbSize::S256 => tokio::fs::read(&paths.t256).await,
-        ThumbSize::S1440 => tokio::fs::read(&paths.t1440).await,
-        // 存量兼容：优先直读老库 `.1024.jpg`；新资产只落盘 `.256.jpg` + `.1440.jpg` 时无感回退读 `.1440.jpg`。
-        ThumbSize::S1024 => match tokio::fs::read(&paths.t1024).await {
-            Ok(bytes) => Ok(bytes),
-            Err(_) => tokio::fs::read(&paths.t1440).await,
-        },
-    }
+enum CachedThumb {
+    Hit(Vec<u8>),
+    Miss,
+    Unavailable(Duration),
 }
 
 /// DESK-34 / IDX-06: close out one generation — shared by the `thumb.get`
@@ -590,6 +581,76 @@ impl QueryEngine {
         Ok(self.thumb_reply(t).await?.bytes)
     }
 
+    async fn read_cached_thumb(
+        &self,
+        paths: &media_codec::ThumbPaths,
+        size: ThumbSize,
+        started: Instant,
+    ) -> CachedThumb {
+        let path = match size {
+            ThumbSize::S256 => &paths.t256,
+            ThumbSize::S1024 => &paths.t1024,
+            ThumbSize::S1440 => &paths.t1440,
+        };
+        match tokio::fs::read(path).await {
+            Ok(bytes) => return CachedThumb::Hit(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("thumbnail cache read failed: {e}");
+                return CachedThumb::Unavailable(self.retry_after);
+            }
+        }
+        if size != ThumbSize::S1024 {
+            return CachedThumb::Miss;
+        }
+        match tokio::fs::try_exists(&paths.t1440).await {
+            Ok(false) => return CachedThumb::Miss,
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!("preview cache lookup failed: {e}");
+                return CachedThumb::Unavailable(self.retry_after);
+            }
+        }
+
+        // Keep legacy responses within their wire limit without adding a disk tier.
+        let remaining = || self.budget.saturating_sub(started.elapsed());
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            remaining(),
+            Arc::clone(&self.gate.generations).acquire_owned(),
+        )
+        .await
+        else {
+            return CachedThumb::Unavailable(self.budget);
+        };
+        if remaining().is_zero() {
+            return CachedThumb::Unavailable(self.budget);
+        }
+        let source = paths.t1440.clone();
+        let budget = self.budget;
+        let foreground = ForegroundGuard::new(&self.gate);
+        let job = tokio::task::spawn_blocking(move || {
+            let (_permit, _foreground) = (permit, foreground);
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            media_codec::resize_cached_preview(&source, size as u32, remaining).map(Some)
+        });
+        match tokio::time::timeout(remaining(), job).await {
+            Ok(Ok(Ok(Some(bytes)))) => CachedThumb::Hit(bytes),
+            Ok(Ok(Ok(None))) => CachedThumb::Unavailable(self.budget),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!("legacy preview conversion failed: {e}");
+                CachedThumb::Unavailable(self.retry_after)
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("legacy preview conversion task failed: {e}");
+                CachedThumb::Unavailable(self.retry_after)
+            }
+            Err(_) => CachedThumb::Unavailable(self.budget),
+        }
+    }
+
     /// `thumb.get`: cache hit reads the file; miss generates within the
     /// budget; over-budget (or unknown asset) answers the placeholder —
     /// a grid never blocks on a slow decode.
@@ -610,9 +671,14 @@ impl QueryEngine {
             return Ok(placeholder(Duration::ZERO));
         };
         let paths = media_codec::thumb_paths(&self.thumbs_root, &hash);
-        if let Ok(bytes) = read_cached_thumb(&paths, size).await {
+        let cached = match self.read_cached_thumb(&paths, size, started).await {
+            CachedThumb::Hit(bytes) => Some(ThumbReply::real(bytes)),
+            CachedThumb::Unavailable(retry_after) => Some(placeholder(retry_after)),
+            CachedThumb::Miss => None,
+        };
+        if let Some(reply) = cached {
             self.record_first_byte(started, "thumb");
-            return Ok(ThumbReply::real(bytes));
+            return Ok(reply);
         }
 
         // Miss: the asset must exist.
@@ -672,9 +738,10 @@ impl QueryEngine {
         let result = if finished {
             // Finished without a file = the generation failed and the
             // negative cache now holds the hash for the full window.
-            match read_cached_thumb(&paths, size).await {
-                Ok(bytes) => ThumbReply::real(bytes),
-                Err(_) => placeholder(self.retry_after),
+            match self.read_cached_thumb(&paths, size, started).await {
+                CachedThumb::Hit(bytes) => ThumbReply::real(bytes),
+                CachedThumb::Miss => placeholder(self.retry_after),
+                CachedThumb::Unavailable(retry_after) => placeholder(retry_after),
             }
         } else {
             // Budget blown: placeholder now; the owner task keeps running
@@ -1724,7 +1791,8 @@ mod tests {
         assert!(updated.thumbhash.is_some());
         assert_eq!(updated.meta_state, 1);
 
-        // 3. `.1024.jpg` 清理后，后续 `S1024` 请求无感回退读 `.1440.jpg`。
+        // 3. 只剩缓存时，旧客户端仍能拿到不超过 1024 的预览。
+        std::fs::remove_file(&src).unwrap();
         let r1024_after = f
             .engine
             .thumb_reply(&ThumbGet {
@@ -1734,7 +1802,15 @@ mod tests {
             .await
             .unwrap();
         assert!(!r1024_after.placeholder);
-        assert_eq!(r1024_after.bytes, r1440.bytes);
+        let compat =
+            image::load_from_memory_with_format(&r1024_after.bytes, image::ImageFormat::Jpeg)
+                .expect("legacy client receives a JPEG");
+        assert_eq!((compat.width(), compat.height()), (1024, 512));
+        assert!(
+            !paths.t1024.exists(),
+            "compatibility must not add a disk tier"
+        );
+        assert_eq!(std::fs::read(&paths.t1440).unwrap(), r1440.bytes);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 

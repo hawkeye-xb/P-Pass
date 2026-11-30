@@ -37,9 +37,17 @@ pub fn decode_image(path: &Path) -> Result<DynamicImage> {
 
 /// 解码一张静态图并由沙箱子进程直接缩放到 `max_edge` 以内（如老库 `.256.jpg` 补算 100px `thumbhash`）。
 pub(crate) fn decode_image_max_edge(path: &Path, max_edge: u32) -> Result<DynamicImage> {
+    decode_image_at_edge_within(path, max_edge, DEADLINE)
+}
+
+pub(crate) fn decode_image_at_edge_within(
+    path: &Path,
+    max_edge: u32,
+    deadline: Duration,
+) -> Result<DynamicImage> {
     decode_with(
         path,
-        DEADLINE,
+        deadline.min(DEADLINE),
         proto::KIND_STILL,
         max_edge,
         platform::isolated::decoder_worker_path(),

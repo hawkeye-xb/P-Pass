@@ -261,7 +261,7 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 ### 5.5 缩略图
 
 - `media_codec::thumb`：`THUMB_SIZES` 两档（256 网格档 + 1440 大图预览档，最长边）及内存 ~25 B `thumbhash`（写回 `asset.thumbhash`），JPEG 质量 `JPEG_QUALITY`，路径 `<缩略图根>/<hash 前 2 位>/<hash>.{256,1440}.jpg`（存量老库升级遗留的 `.1024.jpg` 保持可读，按需成功生成 `.1440.jpg` 后删除 `.1024.jpg`）。失败不在最终路径写任何东西，记 `thumb_state=2`，回内存占位图。
-- `thumb.get`（`QueryEngine`）：支持 `256`、`1024`（无 `.1024.jpg` 时无感回退 `.1440.jpg`）、`1440`；即时生成预算 `THUMB_BUDGET`，超时回占位图；失败负缓存 `THUMB_RETRY_AFTER`（内存，重启清空）；同 hash 同时只生成一次；存量 `thumb_state=1` 按需升级 `1440` 失败时保留既有 `.256.jpg` / `.1024.jpg` 与 `thumb_state=1`。
+- `thumb.get`（`QueryEngine`）：支持 `256`、`1024`（优先直读旧档；若只剩 `.1440.jpg`，则在内存中缩至最长边不超过 1024，不另存文件）、`1440`；即时生成预算 `THUMB_BUDGET`，超时回占位图；失败负缓存 `THUMB_RETRY_AFTER`（内存，重启清空）；同 hash 同时只生成一次；存量 `thumb_state=1` 按需升级 `1440` 失败时保留既有 `.256.jpg` / `.1024.jpg` 与 `thumb_state=1`。
 - 预生成与存量元数据补齐（`daemon::thumb_pregen`）：前台 `thumb.get` 生成时让路；启动回填重试 `thumb_state=2` 的行；低优先级遍历 `pending_meta_page` 用 `core_media::probe_media` 补齐缺失宽高 / 时长并从既有 `.256.jpg` 补算 `thumbhash`（不批量重编 `.1440.jpg`）。
 
 ### 5.6 运行模型纪律

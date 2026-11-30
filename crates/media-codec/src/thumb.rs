@@ -156,6 +156,23 @@ pub fn thumbhash_from_thumb_256(thumb_256_path: &Path) -> Result<Vec<u8>> {
     })
 }
 
+/// Serve a smaller preview from the cached JPEG without writing another tier.
+pub fn resize_cached_preview(
+    path: &Path,
+    max_edge: u32,
+    deadline: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let img = sandbox::decode_image_at_edge_within(path, max_edge, deadline)?;
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+        .encode_image(&img.to_rgb8())
+        .map_err(|e| CodecError::Decode {
+            path: path.to_path_buf(),
+            msg: e.to_string(),
+        })?;
+    Ok(bytes)
+}
+
 fn first_frame(src: &Path) -> Result<DynamicImage> {
     // MOB-74 B (user decision 2026-09-13: 「能用系统的就先用系统的」):
     // ffmpeg keeps priority when the release pipeline ships or the operator
