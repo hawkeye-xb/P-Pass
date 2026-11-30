@@ -54,6 +54,9 @@ pub enum StorageError {
     #[error("invalid {field} value: {value}")]
     InvalidEnum { field: &'static str, value: String },
 
+    #[error("album revision exhausted")]
+    AlbumRevisionExhausted,
+
     #[error("unsupported albums snapshot schema version: {0}")]
     UnsupportedSnapshotVersion(u32),
 

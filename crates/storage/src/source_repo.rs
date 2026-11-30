@@ -243,7 +243,7 @@ impl Db {
             "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
              FROM asset_pair
              WHERE primary_hash = ?1
-             ORDER BY created_at ASC
+             ORDER BY created_at ASC, pair_id ASC
              LIMIT 1",
         )
         .bind(primary_hash)
@@ -257,7 +257,7 @@ impl Db {
             "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
              FROM asset_pair
              WHERE companion_hash = ?1
-             ORDER BY created_at ASC
+             ORDER BY created_at ASC, pair_id ASC
              LIMIT 1",
         )
         .bind(companion_hash)
@@ -322,21 +322,20 @@ impl Db {
                     sep.push_bind(h);
                 }
             }
-            pqb.push(")");
+            pqb.push(") ORDER BY created_at ASC, pair_id ASC");
             let pair_rows = pqb.build().fetch_all(self.pool()).await?;
             for r in pair_rows {
                 let pair_id: String = r.get("pair_id");
                 let primary_hash: Vec<u8> = r.get("primary_hash");
                 let companion_hash: Vec<u8> = r.get("companion_hash");
-                if chunk.iter().any(|h| h == &primary_hash) {
-                    let entry = out.entry(primary_hash).or_default();
-                    entry.pair_id = Some(pair_id.clone());
-                    entry.pair_role = Some("primary".to_string());
-                }
-                if chunk.iter().any(|h| h == &companion_hash) {
-                    let entry = out.entry(companion_hash).or_default();
-                    entry.pair_id = Some(pair_id);
-                    entry.pair_role = Some("companion".to_string());
+                for (hash, role) in [(primary_hash, "primary"), (companion_hash, "companion")] {
+                    if chunk.contains(&hash) {
+                        let entry = out.entry(hash).or_default();
+                        if entry.pair_id.is_none() {
+                            entry.pair_id = Some(pair_id.clone());
+                            entry.pair_role = Some(role.to_owned());
+                        }
+                    }
                 }
             }
         }

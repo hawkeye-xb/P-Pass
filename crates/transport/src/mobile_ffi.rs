@@ -330,6 +330,14 @@ pub struct ProtoFlowFetchRequest {
     pub size_bytes: i64,
     /// #1272: `"auto"` or `"picked"` ([`proto::FlowItemSource`] spelling; anything else is auto).
     pub source: String,
+    #[uniffi(default = None)]
+    pub source_album: Option<String>,
+    #[uniffi(default = None)]
+    pub source_kind: Option<String>,
+    #[uniffi(default = None)]
+    pub pair_group_id: Option<String>,
+    #[uniffi(default = None)]
+    pub pair_role: Option<String>,
 }
 
 impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
@@ -345,6 +353,10 @@ impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
             capture_at_ms,
             size_bytes,
             source,
+            source_album,
+            source_kind,
+            pair_group_id,
+            pair_role,
         } = value;
         proto::FlowFetchRequest {
             queue_sequence,
@@ -357,7 +369,10 @@ impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
             capture_at_ms,
             size_bytes,
             source: proto::FlowItemSource::from_wire(&source),
-            ..Default::default()
+            source_album,
+            source_kind,
+            pair_group_id,
+            pair_role,
         }
     }
 }
@@ -375,7 +390,10 @@ impl From<proto::FlowFetchRequest> for ProtoFlowFetchRequest {
             capture_at_ms,
             size_bytes,
             source,
-            ..
+            source_album,
+            source_kind,
+            pair_group_id,
+            pair_role,
         } = value;
         ProtoFlowFetchRequest {
             queue_sequence,
@@ -388,6 +406,10 @@ impl From<proto::FlowFetchRequest> for ProtoFlowFetchRequest {
             capture_at_ms,
             size_bytes,
             source: source.as_str().into(),
+            source_album,
+            source_kind,
+            pair_group_id,
+            pair_role,
         }
     }
 }
@@ -1370,6 +1392,10 @@ mod tests {
             capture_at_ms: 1_790_243_013_123,
             size_bytes: 532_102,
             source: "picked".into(),
+            source_album: None,
+            source_kind: None,
+            pair_group_id: None,
+            pair_role: None,
         }
     }
 
@@ -1379,6 +1405,21 @@ mod tests {
         let decoded: proto::FlowFetchRequest = proto::codec::decode(&frame).unwrap();
         assert_eq!(ProtoFlowFetchRequest::from(decoded), sample());
         assert_eq!(decode_flow_fetch_request(frame).unwrap(), sample());
+    }
+
+    #[test]
+    fn flow_fetch_request_preserves_v3_extensions_and_legacy_frames() {
+        let legacy = encode_flow_fetch_request(sample()).unwrap();
+        let mut wire: proto::FlowFetchRequest = proto::codec::decode(&legacy).unwrap();
+        assert!(wire.source_album.is_none() && wire.source_kind.is_none());
+        assert!(wire.pair_group_id.is_none() && wire.pair_role.is_none());
+        wire.source_album = Some("Camera".into());
+        wire.source_kind = Some("library".into());
+        wire.pair_group_id = Some("group".into());
+        wire.pair_role = Some("primary".into());
+        let extended = proto::codec::encode(&wire).unwrap();
+        let via_ffi = decode_flow_fetch_request(extended.clone()).unwrap();
+        assert_eq!(encode_flow_fetch_request(via_ffi).unwrap(), extended);
     }
 
     #[test]

@@ -2351,15 +2351,17 @@ impl IpcServer {
                 let Some(query) = self.query.get() else {
                     return Resp::err(id, RespError::new(Reason::UnsupportedMethod));
                 };
-                crate::album::handle(
-                    &self.db,
-                    query.library_root(),
-                    Some(&self.events),
-                    None,
-                    (self.now)(),
-                    &req,
-                )
-                .await
+                query
+                    .album_publisher
+                    .handle(
+                        &self.db,
+                        query.library_root(),
+                        Some(&self.events),
+                        None,
+                        (self.now)(),
+                        &req,
+                    )
+                    .await
             }
             // DESK-03: 查询平面（桌面照片墙，与手机同一数据源）——
             // 未注入 QueryEngine 时统一答 unsupported_method（老测试构造

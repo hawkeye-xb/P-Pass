@@ -945,6 +945,9 @@ pub struct AlbumCreateRequest {
 pub struct AlbumCreateReply {
     pub album: AlbumSummary,
     pub albums_rev: i64,
+    /// The write is committed, but the disaster-recovery snapshot is not current yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_pending: bool,
 }
 
 /// Request payload for `album.rename`.
@@ -961,6 +964,9 @@ pub struct AlbumRenameRequest {
 pub struct AlbumRenameReply {
     pub album: AlbumSummary,
     pub albums_rev: i64,
+    /// The write is committed, but the disaster-recovery snapshot is not current yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_pending: bool,
 }
 
 /// Request payload for `album.delete`.
@@ -976,6 +982,9 @@ pub struct AlbumDeleteRequest {
 pub struct AlbumDeleteReply {
     pub deleted: bool,
     pub albums_rev: i64,
+    /// The write is committed, but the disaster-recovery snapshot is not current yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_pending: bool,
 }
 
 /// Request payload for `album.add_items`.
@@ -993,6 +1002,9 @@ pub struct AlbumAddItemsRequest {
 pub struct AlbumAddItemsReply {
     pub added: u64,
     pub albums_rev: i64,
+    /// The write is committed, but the disaster-recovery snapshot is not current yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_pending: bool,
 }
 
 /// Request payload for `album.remove_items`.
@@ -1010,6 +1022,9 @@ pub struct AlbumRemoveItemsRequest {
 pub struct AlbumRemoveItemsReply {
     pub removed: u64,
     pub albums_rev: i64,
+    /// The write is committed, but the disaster-recovery snapshot is not current yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub snapshot_pending: bool,
 }
 
 /// Push event payload for `albums.changed`.

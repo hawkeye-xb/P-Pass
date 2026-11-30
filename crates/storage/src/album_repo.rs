@@ -20,6 +20,8 @@ use crate::{
 pub enum AlbumOpError {
     /// 目标相册不存在。
     NotFound,
+    /// An asset in the requested batch is not in the library.
+    AssetNotFound,
     /// 越权操作（如修改 `kind = 'source'` 相册、非创建设备改名/删除、非创建设备移出他人条目）。
     Forbidden,
 }
@@ -142,19 +144,24 @@ pub(crate) fn generate_hex_id() -> Result<String> {
 }
 
 /// 在给定写事务内将 `library_meta.albums_rev` 单调 `+1` 并返回最新值。
+fn next_rev(rev: i64) -> Result<i64> {
+    rev.checked_add(1)
+        .ok_or(StorageError::AlbumRevisionExhausted)
+}
+
 pub(crate) async fn bump_albums_rev_tx(tx: &mut Transaction<'_, Sqlite>) -> Result<i64> {
-    sqlx::query(
-        "INSERT INTO library_meta (key, value)
-         VALUES ('albums_rev', '1')
-         ON CONFLICT(key) DO UPDATE
-           SET value = CAST(CAST(library_meta.value AS INTEGER) + 1 AS TEXT)",
-    )
-    .execute(&mut **tx)
-    .await?;
-    let rev: i64 = sqlx::query_scalar(
+    let current: Option<i64> = sqlx::query_scalar(
         "SELECT CAST(value AS INTEGER) FROM library_meta WHERE key = 'albums_rev'",
     )
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let rev = next_rev(current.unwrap_or(0))?;
+    sqlx::query(
+        "INSERT INTO library_meta (key, value) VALUES ('albums_rev', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(rev.to_string())
+    .execute(&mut **tx)
     .await?;
     Ok(rev)
 }
@@ -245,6 +252,27 @@ pub(crate) async fn ensure_source_album_item_tx(
             Ok(true)
         }
     }
+}
+
+// Project visible assets without rewriting the recovery ledger.
+const ALBUM_SUMMARIES: &str = "
+    SELECT al.album_id, al.kind, al.owner_device, al.source_key, al.name,
+           al.rev, al.created_at, al.updated_at,
+           COALESCE(
+               (SELECT ai.hash FROM album_item ai JOIN asset a ON a.hash = ai.hash
+                WHERE ai.album_id = al.album_id AND ai.hash = al.cover_hash),
+               (SELECT ai.hash FROM album_item ai JOIN asset a ON a.hash = ai.hash
+                WHERE ai.album_id = al.album_id ORDER BY ai.added_at, ai.hash LIMIT 1)
+           ) AS cover_hash,
+           (SELECT COUNT(*) FROM album_item ai JOIN asset a ON a.hash = ai.hash
+            WHERE ai.album_id = al.album_id) AS item_count
+    FROM album al";
+
+fn album_summary_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AlbumWithCount> {
+    Ok(AlbumWithCount {
+        album: album_from_row(row)?,
+        item_count: u64::try_from(row.get::<i64, _>("item_count")).unwrap_or(0),
+    })
 }
 
 fn album_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<Album> {
@@ -523,30 +551,15 @@ impl Db {
         .await?;
         let albums_rev = rev.unwrap_or(0);
 
-        let rows = sqlx::query(
-            "SELECT al.album_id, al.kind, al.owner_device, al.source_key, al.name, al.cover_hash,
-                    al.rev, al.created_at, al.updated_at,
-                    (
-                        SELECT COUNT(*)
-                        FROM album_item ai
-                        INNER JOIN asset a ON a.hash = ai.hash
-                        WHERE ai.album_id = al.album_id
-                    ) AS item_count
-             FROM album al
-             ORDER BY al.updated_at DESC, al.album_id ASC",
-        )
+        let rows = sqlx::query(&format!(
+            "{ALBUM_SUMMARIES} ORDER BY al.updated_at DESC, al.album_id ASC"
+        ))
         .fetch_all(&mut *tx)
         .await?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for r in &rows {
-            let album = album_from_row(r)?;
-            let cnt: i64 = r.get("item_count");
-            out.push(AlbumWithCount {
-                album,
-                item_count: u64::try_from(cnt).unwrap_or(0),
-            });
-        }
+        let out = rows
+            .iter()
+            .map(album_summary_from_row)
+            .collect::<Result<_>>()?;
         tx.commit().await?;
         Ok((albums_rev, out))
     }
@@ -706,7 +719,7 @@ impl Db {
         let Some(row) = row else {
             return Ok(Err(AlbumOpError::NotFound));
         };
-        let mut album = album_from_row(&row)?;
+        let album = album_from_row(&row)?;
         if album.kind != AlbumKind::Shared {
             return Ok(Err(AlbumOpError::Forbidden));
         }
@@ -716,40 +729,24 @@ impl Db {
             }
         }
 
-        let updated_at = album.updated_at.max(now_ms);
         sqlx::query(
-            "UPDATE album
-             SET name = ?1, rev = rev + 1, updated_at = ?2
-             WHERE album_id = ?3",
+            "UPDATE album SET name = ?1, rev = ?2, updated_at = MAX(updated_at, ?3)
+             WHERE album_id = ?4",
         )
         .bind(new_name)
-        .bind(updated_at)
+        .bind(next_rev(album.rev)?)
+        .bind(now_ms)
         .bind(album_id)
         .execute(&mut *tx)
         .await?;
         let albums_rev = bump_albums_rev_tx(&mut tx).await?;
-
-        let cnt: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)
-             FROM album_item ai
-             INNER JOIN asset a ON a.hash = ai.hash
-             WHERE ai.album_id = ?1",
-        )
-        .bind(album_id)
-        .fetch_one(&mut *tx)
-        .await?;
-
+        let row = sqlx::query(&format!("{ALBUM_SUMMARIES} WHERE al.album_id = ?1"))
+            .bind(album_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        let summary = album_summary_from_row(&row)?;
         tx.commit().await?;
-        album.name = new_name.to_string();
-        album.rev += 1;
-        album.updated_at = updated_at;
-        Ok(Ok((
-            AlbumWithCount {
-                album,
-                item_count: u64::try_from(cnt).unwrap_or(0),
-            },
-            albums_rev,
-        )))
+        Ok(Ok((summary, albums_rev)))
     }
 
     /// 单事务鉴权并删除公共相册（仅删 `album` 与级联 `album_item`，绝不触碰 `asset`）：
@@ -819,24 +816,31 @@ impl Db {
 
         let mut inserted = 0u64;
         for hash in hashes {
-            let res = sqlx::query(
-                "INSERT OR IGNORE INTO album_item (album_id, hash, added_by, added_at)
-                 VALUES (?1, ?2, ?3, ?4)",
+            let exists: Option<i64> = sqlx::query_scalar("SELECT 1 FROM asset WHERE hash = ?1")
+                .bind(hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if exists.is_none() {
+                return Ok(Err(AlbumOpError::AssetNotFound));
+            }
+            inserted += sqlx::query(
+                "INSERT INTO album_item (album_id, hash, added_by, added_at)
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT(album_id, hash) DO NOTHING",
             )
             .bind(album_id)
             .bind(hash)
             .bind(actor)
             .bind(added_at)
             .execute(&mut *tx)
-            .await?;
-            inserted += res.rows_affected();
+            .await?
+            .rows_affected();
         }
 
         let albums_rev = if inserted > 0 {
             let first_hash = &hashes[0];
             sqlx::query(
                 "UPDATE album
-                 SET rev = rev + 1,
+                 SET rev = ?4,
                      updated_at = MAX(updated_at, ?1),
                      cover_hash = COALESCE(cover_hash, ?2)
                  WHERE album_id = ?3",
@@ -844,6 +848,7 @@ impl Db {
             .bind(added_at)
             .bind(first_hash)
             .bind(album_id)
+            .bind(next_rev(album.rev)?)
             .execute(&mut *tx)
             .await?;
             bump_albums_rev_tx(&mut tx).await?
@@ -922,7 +927,7 @@ impl Db {
         let albums_rev = if removed > 0 {
             sqlx::query(
                 "UPDATE album
-                 SET rev = rev + 1,
+                 SET rev = ?3,
                      updated_at = MAX(updated_at, ?1),
                      cover_hash = CASE
                          WHEN cover_hash IS NOT NULL
@@ -942,6 +947,7 @@ impl Db {
             )
             .bind(now_ms)
             .bind(album_id)
+            .bind(next_rev(album.rev)?)
             .execute(&mut *tx)
             .await?;
             bump_albums_rev_tx(&mut tx).await?
@@ -1085,6 +1091,29 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rename_rejects_exhausted_revision_without_committing() {
+        let db = Db::open_in_memory().await.unwrap();
+        let (album, library_rev) = db
+            .create_shared_album_with_rev("Before", None, 1)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE album SET rev = ?1 WHERE album_id = ?2")
+            .bind(i64::MAX)
+            .bind(&album.album_id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .rename_shared_album_authorized(&album.album_id, "After", None, 2)
+            .await
+            .is_err());
+        let saved = db.get_album(&album.album_id).await.unwrap().unwrap();
+        assert_eq!(saved.name, "Before");
+        assert_eq!(saved.rev, i64::MAX);
+        assert_eq!(db.albums_rev().await.unwrap(), library_rev);
+    }
 
     fn sample_asset(n: u8, taken_at: i64) -> Asset {
         let mut hash = vec![0u8; 32];

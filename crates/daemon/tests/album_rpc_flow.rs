@@ -21,7 +21,7 @@ use interprocess::local_socket::GenericNamespaced;
 use proto::{
     capabilities, methods, AlbumAddItemsReply, AlbumCreateReply, AlbumDeleteReply, AlbumItemsReply,
     AlbumListReply, AlbumRemoveItemsReply, AlbumRenameReply, AssetMeta, Hello, Reason, Req, Resp,
-    ThumbGet, ThumbSize, TimelinePage, TimelineQuery, PROTO_VER,
+    ThumbData, ThumbGet, ThumbSize, TimelinePage, TimelineQuery, PROTO_VER,
 };
 use serde_json::{json, Value};
 use storage::{Asset, AssetPair, AssetSource, Db, PairKind, Pairing as PairingRow, Role};
@@ -221,6 +221,39 @@ async fn setup_full_harness() -> FullHarness {
     }
 }
 
+async fn assert_published_revision(
+    h: &FullHarness,
+    previous: &mut i64,
+    revision: i64,
+    ipc: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    quic: &mut transport::BiStream,
+) {
+    assert_eq!(*previous + 1, revision, "one revision per committed write");
+    *previous = revision;
+    let disk = core_index::read_albums_snapshot(&h.library_root)
+        .unwrap()
+        .expect("committed snapshot");
+    assert_eq!(disk.albums_rev, revision);
+    assert_eq!(disk, h.db.export_albums_snapshot().await.unwrap());
+    let expected =
+        json!({"event": daemon::events::ALBUMS_CHANGED, "data": {"albums_rev": revision}});
+    let mut line = String::new();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), ipc.read_line(&mut line))
+            .await
+            .expect("IPC albums.changed timeout")
+            .unwrap()
+            > 0
+    );
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), expected);
+    let frame = tokio::time::timeout(Duration::from_secs(5), quic.recv_frame())
+        .await
+        .expect("QUIC albums.changed timeout")
+        .unwrap()
+        .expect("event frame");
+    assert_eq!(proto::codec::decode::<Value>(&frame).unwrap(), expected);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     let h = setup_full_harness().await;
@@ -402,7 +435,18 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
         .expect("initial push frame");
     let init_ev: Value = proto::codec::decode(&init_frame).unwrap();
     assert_eq!(init_ev["event"], daemon::events::TIMELINE_INVALIDATED);
-    let mut bus_rx = h.event_bus.subscribe();
+    let (mut events_r, mut events_w) = connect_ipc(&h.ipc_socket, &h.ipc_token).await;
+    assert!(
+        ipc_call(
+            &mut events_r,
+            &mut events_w,
+            "events.subscribe",
+            json!({"types": [daemon::events::ALBUMS_CHANGED]})
+        )
+        .await
+        .ok
+    );
+    let mut previous_rev = h.db.albums_rev().await.unwrap();
 
     // 6. Member A creates a shared album and adds hash1.
     let create_resp = quic_call(
@@ -420,30 +464,25 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
         created.album.owner_device.as_deref(),
         Some(hex32(&member_a.node_id().0).as_str())
     );
-    assert!(created.albums_rev >= 2);
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        created.albums_rev,
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
-    // Snapshot file must be synced atomically with matching albums_rev.
-    let snapshot_path = h.library_root.join(".ppf").join("albums.json");
-    let snap_raw = std::fs::read_to_string(&snapshot_path).expect(".ppf/albums.json must exist");
-    let snap_json: Value = serde_json::from_str(&snap_raw).unwrap();
-    assert_eq!(snap_json["albums_rev"].as_i64(), Some(created.albums_rev));
-
-    // Both EventBus (Desktop IPC) and QUIC timeline.subscribe receive albums.changed.
-    let bus_ev = tokio::time::timeout(Duration::from_secs(2), bus_rx.recv())
-        .await
-        .expect("bus albums.changed")
-        .unwrap();
-    assert_eq!(bus_ev["event"], daemon::events::ALBUMS_CHANGED);
-    assert_eq!(bus_ev["data"]["albums_rev"], created.albums_rev);
-
-    let quic_ev_frame = tokio::time::timeout(Duration::from_secs(2), sub_stream.recv_frame())
-        .await
-        .expect("quic albums.changed")
-        .unwrap()
-        .unwrap();
-    let quic_ev: Value = proto::codec::decode(&quic_ev_frame).unwrap();
-    assert_eq!(quic_ev["event"], daemon::events::ALBUMS_CHANGED);
-    assert_eq!(quic_ev["data"]["albums_rev"], created.albums_rev);
+    let missing = quic_call(
+        &member_a,
+        h.storage_tp.node_id(),
+        methods::ALBUM_ADD_ITEMS,
+        json!({"album_id": shared_id, "hashes": [hash1_hex, "ff".repeat(32)]}),
+    )
+    .await;
+    assert_eq!(missing.error.unwrap().reason(), &Reason::NotFound);
+    assert_eq!(h.db.albums_rev().await.unwrap(), previous_rev);
+    assert!(h.db.list_album_items(&shared_id).await.unwrap().is_empty());
 
     // Member A adds hash1.
     let add_a = quic_call(
@@ -456,6 +495,14 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     assert!(add_a.ok, "member A add failed: {add_a:?}");
     let add_a_reply: AlbumAddItemsReply = serde_json::from_value(add_a.result.unwrap()).unwrap();
     assert_eq!(add_a_reply.added, 1);
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        add_a_reply.albums_rev,
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     // 7. Member B can add hash2 to Member A's shared album, but cannot rename/delete
     //    the album or remove Member A's hash1 (including atomic rollback on mixed batch).
@@ -467,6 +514,14 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     )
     .await;
     assert!(add_b.ok, "member B add failed: {add_b:?}");
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        add_b.result.unwrap()["albums_rev"].as_i64().unwrap(),
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     let b_rename = quic_call(
         &member_b,
@@ -519,18 +574,32 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     let b_removed: AlbumRemoveItemsReply =
         serde_json::from_value(b_remove_own.result.unwrap()).unwrap();
     assert_eq!(b_removed.removed, 1);
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        b_removed.albums_rev,
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     // Member B re-adds hash2 so we can test creator A removing B's item.
-    assert!(
-        quic_call(
-            &member_b,
-            h.storage_tp.node_id(),
-            methods::ALBUM_ADD_ITEMS,
-            json!({ "album_id": shared_id, "hashes": [hash2_hex] }),
-        )
-        .await
-        .ok
-    );
+    let readded = quic_call(
+        &member_b,
+        h.storage_tp.node_id(),
+        methods::ALBUM_ADD_ITEMS,
+        json!({ "album_id": shared_id, "hashes": [hash2_hex] }),
+    )
+    .await;
+    assert!(readded.ok, "{readded:?}");
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        readded.result.unwrap()["albums_rev"].as_i64().unwrap(),
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     // Member A (creator) can rename album and remove Member B's hash2.
     let a_rename = quic_call(
@@ -543,6 +612,14 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     assert!(a_rename.ok, "creator rename failed: {a_rename:?}");
     let a_renamed: AlbumRenameReply = serde_json::from_value(a_rename.result.unwrap()).unwrap();
     assert_eq!(a_renamed.album.name, "Summer Trip");
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        a_renamed.albums_rev,
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     let a_remove_b = quic_call(
         &member_a,
@@ -555,6 +632,15 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
         a_remove_b.ok,
         "creator remove B's item failed: {a_remove_b:?}"
     );
+
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        a_remove_b.result.unwrap()["albums_rev"].as_i64().unwrap(),
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     // Writes against kind='source' album are forbidden for Member A too.
     for (method, params) in [
@@ -610,19 +696,33 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     let shell_album: AlbumCreateReply =
         serde_json::from_value(shell_create.result.unwrap()).unwrap();
     assert_eq!(shell_album.album.owner_device, None);
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        shell_album.albums_rev,
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
     let desktop_album_id = shell_album.album.album_id;
 
     // Desktop adds hash1; Member A cannot remove Desktop's hash1 nor rename/delete Desktop's album.
-    assert!(
-        ipc_call(
-            &mut ipc_r,
-            &mut ipc_w,
-            methods::ALBUM_ADD_ITEMS,
-            json!({ "album_id": desktop_album_id, "hashes": [hash1_hex] }),
-        )
-        .await
-        .ok
-    );
+    let shell_added = ipc_call(
+        &mut ipc_r,
+        &mut ipc_w,
+        methods::ALBUM_ADD_ITEMS,
+        json!({ "album_id": desktop_album_id, "hashes": [hash1_hex] }),
+    )
+    .await;
+    assert!(shell_added.ok, "{shell_added:?}");
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        shell_added.result.unwrap()["albums_rev"].as_i64().unwrap(),
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
     assert_eq!(
         quic_call(
             &member_a,
@@ -663,6 +763,17 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
         "shell fallback rename failed: {shell_rename_a:?}"
     );
 
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        shell_rename_a.result.unwrap()["albums_rev"]
+            .as_i64()
+            .unwrap(),
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
+
     let shell_delete_a = ipc_call(
         &mut ipc_r,
         &mut ipc_w,
@@ -677,6 +788,14 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
     let del_reply: AlbumDeleteReply =
         serde_json::from_value(shell_delete_a.result.unwrap()).unwrap();
     assert!(del_reply.deleted);
+    assert_published_revision(
+        &h,
+        &mut previous_rev,
+        del_reply.albums_rev,
+        &mut events_r,
+        &mut sub_stream,
+    )
+    .await;
 
     // Physical safety check: album & album_item gone, asset rows & originals/ untouched!
     assert!(h.db.get_album(&shared_id).await.unwrap().is_none());
@@ -821,6 +940,17 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     .await
     .unwrap();
 
+    h.db.upsert_asset_pair(&AssetPair {
+        pair_id: "a-later-pair".into(),
+        pair_kind: PairKind::LivePhoto,
+        primary_hash: photo_hash.to_vec(),
+        companion_hash: other_photo_hash.to_vec(),
+        src_device: member_b.node_id().0.to_vec(),
+        created_at: 1_700_003_000_000,
+    })
+    .await
+    .unwrap();
+
     // Create a shared album containing only photo_hash.
     let create_resp = quic_call(
         &member_a,
@@ -939,6 +1069,19 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
         Some(hex32(&member_a.node_id().0).as_str())
     );
 
+    h.db.delete_asset(&photo_hash).await.unwrap();
+    let renamed = quic_call(
+        &member_a,
+        h.storage_tp.node_id(),
+        methods::ALBUM_RENAME,
+        json!({"album_id": album_id, "name": "Visible picks"}),
+    )
+    .await;
+    let renamed: AlbumRenameReply = serde_json::from_value(renamed.result.unwrap()).unwrap();
+    assert_eq!(renamed.album.cover_hash, None);
+    assert_eq!(renamed.album.item_count, 0);
+    assert_eq!(h.db.list_album_items(&album_id).await.unwrap().len(), 1);
+
     // Invalid timeline filters return BadRequest.
     let bad_kind = quic_call(
         &member_a,
@@ -977,22 +1120,94 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     assert!(list_resp.ok);
     let list: AlbumListReply = serde_json::from_value(list_resp.result.unwrap()).unwrap();
     let picks = list.albums.iter().find(|a| a.album_id == album_id).unwrap();
-    assert_eq!(picks.item_count, 1);
+    assert_eq!(picks.item_count, 0);
+    assert_eq!(picks.cover_hash, None);
 
-    // ThumbSize::S1440 is accepted by thumb.get without error.
-    let thumb_resp = quic_call(
-        &member_a,
-        h.storage_tp.node_id(),
-        methods::THUMB_GET,
-        serde_json::to_value(ThumbGet {
-            hash: hex32(&photo_hash),
-            size: ThumbSize::S1440,
-        })
-        .unwrap(),
+    let paths = media_codec::thumb_paths(&h.library_root.join(".ppf/thumbs"), &photo_hash);
+    let detail = paths
+        .t1024
+        .with_file_name(format!("{}.1440.jpg", hex32(&photo_hash)));
+    std::fs::create_dir_all(paths.t1024.parent().unwrap()).unwrap();
+    let jpeg = |width| {
+        let mut bytes = Vec::new();
+        let image = image::RgbImage::new(width, 8);
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode_image(&image)
+            .unwrap();
+        bytes
+    };
+    let preview = jpeg(8);
+    let full = jpeg(16);
+    std::fs::write(&paths.t1024, &preview).unwrap();
+    std::fs::write(&detail, &full).unwrap();
+    for expected in [&full, &preview] {
+        let response = quic_call(
+            &member_a,
+            h.storage_tp.node_id(),
+            methods::THUMB_GET,
+            serde_json::to_value(ThumbGet {
+                hash: hex32(&photo_hash),
+                size: ThumbSize::S1440,
+            })
+            .unwrap(),
+        )
+        .await;
+        let thumb: ThumbData = serde_json::from_value(response.result.unwrap()).unwrap();
+        assert!(!thumb.placeholder);
+        assert_eq!(
+            &base64::engine::general_purpose::STANDARD
+                .decode(thumb.jpeg_base64)
+                .unwrap(),
+            expected
+        );
+        if expected == &full {
+            std::fs::remove_file(&detail).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn committed_write_reports_pending_snapshot_and_noop_repairs_it() {
+    let h = setup_full_harness().await;
+    let (mut reader, mut writer) = connect_ipc(&h.ipc_socket, &h.ipc_token).await;
+    let path = h.library_root.join(core_index::ALBUMS_SNAPSHOT_REL);
+    std::fs::create_dir(&path).unwrap();
+    let mut events = h.event_bus.subscribe();
+    let created = ipc_call(
+        &mut reader,
+        &mut writer,
+        methods::ALBUM_CREATE,
+        json!({"name":"Trip"}),
     )
     .await;
     assert!(
-        thumb_resp.ok,
-        "thumb.get(S1440) must succeed: {thumb_resp:?}"
+        created.ok,
+        "a committed create must not be reported as failed: {created:?}"
     );
+    let created = created.result.unwrap();
+    assert_eq!(created["snapshot_pending"], true);
+    assert_eq!(h.db.count_albums().await.unwrap(), 1);
+    assert!(events.try_recv().is_err(), "snapshot not yet published");
+    std::fs::remove_dir(&path).unwrap();
+    let noop = ipc_call(
+        &mut reader,
+        &mut writer,
+        methods::ALBUM_ADD_ITEMS,
+        json!({"album_id": created["album"]["album_id"], "hashes": []}),
+    )
+    .await
+    .result
+    .unwrap();
+    assert_eq!(noop["added"], 0);
+    assert_eq!(noop["albums_rev"], created["albums_rev"]);
+    assert!(noop.get("snapshot_pending").is_none());
+    assert_eq!(
+        core_index::read_albums_snapshot(&h.library_root)
+            .unwrap()
+            .unwrap()
+            .albums_rev,
+        created["albums_rev"].as_i64().unwrap()
+    );
+    let event = events.try_recv().expect("repaired revision announced");
+    assert_eq!(event["data"]["albums_rev"], created["albums_rev"]);
 }

@@ -21,29 +21,90 @@ use storage::{AlbumOpError, AlbumWithCount, Db, StorageError};
 use crate::events::{self, EventBus};
 use crate::query::{asset_meta_with_extra, parse_hex_32};
 
-/// 统一分发全部 `album.*` 方法。
-pub async fn handle(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    actor: Option<&[u8]>,
-    now_ms: i64,
-    req: &Req,
-) -> Resp {
-    match req.method.as_str() {
-        methods::ALBUM_LIST => handle_list(db, req).await,
-        methods::ALBUM_ITEMS => handle_items(db, req).await,
-        methods::ALBUM_CREATE => handle_create(db, library_root, events, actor, now_ms, req).await,
-        methods::ALBUM_RENAME => handle_rename(db, library_root, events, actor, now_ms, req).await,
-        methods::ALBUM_DELETE => handle_delete(db, library_root, events, actor, req).await,
-        methods::ALBUM_ADD_ITEMS => {
-            handle_add_items(db, library_root, events, actor, now_ms, req).await
+/// The IPC server and QUIC router share this publisher through `QueryEngine`.
+#[derive(Default)]
+pub(crate) struct Publisher(tokio::sync::Mutex<bool>);
+
+impl Publisher {
+    pub(crate) async fn handle(
+        &self,
+        db: &Db,
+        library_root: &Path,
+        events: Option<&EventBus>,
+        actor: Option<&[u8]>,
+        now_ms: i64,
+        req: &Req,
+    ) -> Resp {
+        match req.method.as_str() {
+            methods::ALBUM_LIST => return handle_list(db, req).await,
+            methods::ALBUM_ITEMS => return handle_items(db, req).await,
+            _ => {}
         }
-        methods::ALBUM_REMOVE_ITEMS => {
-            handle_remove_items(db, library_root, events, actor, now_ms, req).await
+
+        // Hold one per-library lock from mutation through publication so another
+        // RPC cannot announce its newer revision first.
+        let mut pending = self.0.lock().await;
+        let mut reply = match req.method.as_str() {
+            methods::ALBUM_CREATE => handle_create(db, actor, now_ms, req).await,
+            methods::ALBUM_RENAME => handle_rename(db, actor, now_ms, req).await,
+            methods::ALBUM_DELETE => handle_delete(db, actor, req).await,
+            methods::ALBUM_ADD_ITEMS => handle_add_items(db, actor, now_ms, req).await,
+            methods::ALBUM_REMOVE_ITEMS => handle_remove_items(db, actor, now_ms, req).await,
+            _ => return Resp::err(req.id.clone(), RespError::new(Reason::UnsupportedMethod)),
+        };
+        let Some(result) = reply.result.as_mut() else {
+            return reply;
+        };
+        let Some(revision) = result["albums_rev"].as_i64() else {
+            return reply;
+        };
+        let changed = result["added"]
+            .as_u64()
+            .or_else(|| result["removed"].as_u64())
+            != Some(0);
+        if revision == 0 {
+            return reply;
         }
-        _ => Resp::err(req.id.clone(), RespError::new(Reason::UnsupportedMethod)),
+        *pending |= changed;
+        match ensure_snapshot(db, library_root, revision).await {
+            Ok(repaired) => {
+                if *pending || repaired {
+                    if let Some(bus) = events {
+                        events::emit(
+                            bus,
+                            events::ALBUMS_CHANGED,
+                            json!({ "albums_rev": revision }),
+                        );
+                    }
+                }
+                *pending = false;
+            }
+            Err(e) => {
+                // The database transaction is already durable; a failed reply
+                // would invite a retry that could repeat a committed mutation.
+                tracing::warn!(revision, method = %req.method, "committed album snapshot is pending: {e}");
+                *pending = true;
+                result["snapshot_pending"] = json!(true);
+            }
+        }
+        reply
     }
+}
+
+async fn ensure_snapshot(db: &Db, root: &Path, revision: i64) -> anyhow::Result<bool> {
+    if core_index::sync_albums_snapshot_if_behind(db, root).await? {
+        return Ok(true);
+    }
+    // `false` also covers a missing library marker. Do not recreate it at
+    // a mount point: the next write can repair the snapshot when it returns.
+    let root = root.to_path_buf();
+    let current =
+        tokio::task::spawn_blocking(move || core_index::read_albums_snapshot(&root)).await??;
+    anyhow::ensure!(
+        current.is_some_and(|snapshot| snapshot.albums_rev >= revision),
+        "snapshot not current"
+    );
+    Ok(false)
 }
 
 async fn handle_list(db: &Db, req: &Req) -> Resp {
@@ -112,14 +173,7 @@ async fn handle_items(db: &Db, req: &Req) -> Resp {
     ok_json(&req.id, &reply)
 }
 
-async fn handle_create(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    actor: Option<&[u8]>,
-    now_ms: i64,
-    req: &Req,
-) -> Resp {
+async fn handle_create(db: &Db, actor: Option<&[u8]>, now_ms: i64, req: &Req) -> Resp {
     let Ok(body) = serde_json::from_value::<AlbumCreateRequest>(req.params.clone()) else {
         return bad_request(&req.id);
     };
@@ -136,29 +190,18 @@ async fn handle_create(
         }
     };
 
-    if let Err(e) = sync_and_emit(db, library_root, events, albums_rev).await {
-        tracing::warn!("album.create snapshot sync failed: {e}");
-        return internal(&req.id);
-    }
-
     let reply = AlbumCreateReply {
         album: album_summary(&AlbumWithCount {
             album,
             item_count: 0,
         }),
         albums_rev,
+        snapshot_pending: false,
     };
     ok_json(&req.id, &reply)
 }
 
-async fn handle_rename(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    actor: Option<&[u8]>,
-    now_ms: i64,
-    req: &Req,
-) -> Resp {
+async fn handle_rename(db: &Db, actor: Option<&[u8]>, now_ms: i64, req: &Req) -> Resp {
     let Ok(body) = serde_json::from_value::<AlbumRenameRequest>(req.params.clone()) else {
         return bad_request(&req.id);
     };
@@ -180,25 +223,15 @@ async fn handle_rename(
         }
     };
 
-    if let Err(e) = sync_and_emit(db, library_root, events, albums_rev).await {
-        tracing::warn!("album.rename snapshot sync failed: {e}");
-        return internal(&req.id);
-    }
-
     let reply = AlbumRenameReply {
         album: album_summary(&album_with_count),
         albums_rev,
+        snapshot_pending: false,
     };
     ok_json(&req.id, &reply)
 }
 
-async fn handle_delete(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    actor: Option<&[u8]>,
-    req: &Req,
-) -> Resp {
+async fn handle_delete(db: &Db, actor: Option<&[u8]>, req: &Req) -> Resp {
     let Ok(body) = serde_json::from_value::<AlbumDeleteRequest>(req.params.clone()) else {
         return bad_request(&req.id);
     };
@@ -216,26 +249,15 @@ async fn handle_delete(
         }
     };
 
-    if let Err(e) = sync_and_emit(db, library_root, events, albums_rev).await {
-        tracing::warn!("album.delete snapshot sync failed: {e}");
-        return internal(&req.id);
-    }
-
     let reply = AlbumDeleteReply {
         deleted: true,
         albums_rev,
+        snapshot_pending: false,
     };
     ok_json(&req.id, &reply)
 }
 
-async fn handle_add_items(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    actor: Option<&[u8]>,
-    now_ms: i64,
-    req: &Req,
-) -> Resp {
+async fn handle_add_items(db: &Db, actor: Option<&[u8]>, now_ms: i64, req: &Req) -> Resp {
     let Ok(body) = serde_json::from_value::<AlbumAddItemsRequest>(req.params.clone()) else {
         return bad_request(&req.id);
     };
@@ -259,25 +281,15 @@ async fn handle_add_items(
         }
     };
 
-    if added > 0 {
-        if let Err(e) = sync_and_emit(db, library_root, events, albums_rev).await {
-            tracing::warn!("album.add_items snapshot sync failed: {e}");
-            return internal(&req.id);
-        }
-    }
-
-    let reply = AlbumAddItemsReply { added, albums_rev };
+    let reply = AlbumAddItemsReply {
+        added,
+        albums_rev,
+        snapshot_pending: false,
+    };
     ok_json(&req.id, &reply)
 }
 
-async fn handle_remove_items(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    actor: Option<&[u8]>,
-    now_ms: i64,
-    req: &Req,
-) -> Resp {
+async fn handle_remove_items(db: &Db, actor: Option<&[u8]>, now_ms: i64, req: &Req) -> Resp {
     let Ok(body) = serde_json::from_value::<AlbumRemoveItemsRequest>(req.params.clone()) else {
         return bad_request(&req.id);
     };
@@ -301,35 +313,12 @@ async fn handle_remove_items(
         }
     };
 
-    if removed > 0 {
-        if let Err(e) = sync_and_emit(db, library_root, events, albums_rev).await {
-            tracing::warn!("album.remove_items snapshot sync failed: {e}");
-            return internal(&req.id);
-        }
-    }
-
     let reply = AlbumRemoveItemsReply {
         removed,
         albums_rev,
+        snapshot_pending: false,
     };
     ok_json(&req.id, &reply)
-}
-
-async fn sync_and_emit(
-    db: &Db,
-    library_root: &Path,
-    events: Option<&EventBus>,
-    albums_rev: i64,
-) -> core_index::Result<()> {
-    core_index::sync_albums_snapshot(db, library_root).await?;
-    if let Some(bus) = events {
-        events::emit(
-            bus,
-            events::ALBUMS_CHANGED,
-            json!({ "albums_rev": albums_rev }),
-        );
-    }
-    Ok(())
 }
 
 fn parse_hash_list(raw: &[String]) -> Option<Vec<Vec<u8>>> {
@@ -361,7 +350,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn map_op_err(id: &str, err: AlbumOpError) -> Resp {
     let reason = match err {
-        AlbumOpError::NotFound => Reason::NotFound,
+        AlbumOpError::NotFound | AlbumOpError::AssetNotFound => Reason::NotFound,
         AlbumOpError::Forbidden => Reason::RoleForbidden,
     };
     Resp::err(id.to_string(), RespError::new(reason))

@@ -814,15 +814,17 @@ impl Router {
         let Some(query) = &self.query else {
             return Resp::err(req.id.clone(), RespError::new(Reason::UnsupportedMethod));
         };
-        crate::album::handle(
-            &self.db,
-            query.library_root(),
-            self.events.as_ref(),
-            Some(&peer.0),
-            (self.now)(),
-            req,
-        )
-        .await
+        query
+            .album_publisher
+            .handle(
+                &self.db,
+                query.library_root(),
+                self.events.as_ref(),
+                Some(&peer.0),
+                (self.now)(),
+                req,
+            )
+            .await
     }
 
     /// Browse methods (T-033): timeline pages, per-asset metadata,

@@ -91,6 +91,7 @@ pub struct QueryEngine {
     /// clone of this engine (the router clones it — a per-clone table
     /// would silently defeat the dedup).
     pub(crate) gate: Arc<ThumbGate>,
+    pub(crate) album_publisher: Arc<crate::album::Publisher>,
     pub(crate) generator: ThumbGen,
     pub(crate) budget: Duration,
     pub(crate) retry_after: Duration,
@@ -393,6 +394,7 @@ impl QueryEngine {
             thumbs_root: root.join(".ppf/thumbs"),
             library_root: root,
             gate: Arc::default(),
+            album_publisher: Arc::default(),
             generator: Arc::new(|hash: &[u8; 32], src: &Path, root: &Path| {
                 media_codec::make_thumbs(hash, src, root)
             }),
