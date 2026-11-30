@@ -35,6 +35,9 @@ mod tests {
                 src_device: vec![1u8; 32],
                 added_at: 0,
                 thumb_state: 0,
+                duration_ms: None,
+                thumbhash: None,
+                meta_state: 0,
             })
             .await
             .unwrap();

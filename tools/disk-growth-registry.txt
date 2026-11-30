@@ -16,3 +16,4 @@ dir|flow-blobs.db|flow-blobs 的元数据库，随 iroh GC 收敛
 dir|thumbs|缩略图：ThumbOrphan 清扫（索引里已无此 hash 即删）+ ThumbTemp（.thumb-* 过 RESIDUE_GRACE 即删）；有索引行的缩略图是照片的派生物，随照片删除而清
 dir|.thumb-|缩略图原子写入的临时文件：ResidueSweeper 的 thumb-temp，过 RESIDUE_GRACE 即删
 dir|identity|设备身份私钥文件（.ppf/identity.key），单文件，不随照片数增长
+dir|albums|虚拟相册灾备快照（.ppf/albums.json）：单文件覆盖式原子替换，体量只随相册与条目哈希引用变化，不存副本；同目录 .albums.json.tmp-<pid>-<seq> 写完即 rename 或失败当场 unlink，崩溃残留由 sweep_stale_snapshot_temps 在下次写入或开库恢复时按非本进程 pid 清扫

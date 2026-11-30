@@ -65,6 +65,17 @@ pub struct FlowReceipt {
     pub content_hash: Vec<u8>,
 }
 
+/// 去重快路在单事务内完成交付记录并写入 `asset_source` 的三态结果（#2149）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowDuplicateCompleteOutcome {
+    /// 已在同一事务内将 `flow_delivery` 置为 `completed` 并记录 `asset_source`（及可选来源相册）。
+    Completed { albums_changed: bool },
+    /// `flow_delivery` 已不在 `active` 状态（输给并发 cancel/完成），未写入任何 `asset_source`。
+    GrantNotActive,
+    /// `content_hash`（及其 `asset_alias` 指向的新哈希）在 `asset` 表中已不存在，事务未提交，`grant` 保持原状。
+    AssetMissing,
+}
+
 /// #1272：只读地数一下「手机上手动挑选、已送达」的张数。照片库找不到时数据库还在本机，
 /// 说明里要写这个数。打不开 / 没有这一列（更早的版本建的库）⇒ `None`，调用方不显示这一句。
 pub async fn completed_picked_count_at(path: &std::path::Path) -> Option<i64> {
@@ -263,6 +274,85 @@ impl Db {
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// 去重快路（NET-20 / #2149）单事务完成：
+    /// 1. 在同一写事务内确认 `grant.content_hash`（或 `asset_alias` 替换后的目标资产）仍在 `asset` 表；
+    ///    若资产已被并发删除，不改写 `flow_delivery`、返回 [`FlowDuplicateCompleteOutcome::AssetMissing`]；
+    /// 2. 在同一写事务内将 `state = 'active'` 跃迁为 `'completed'`；若已被取消/完成则返回
+    ///    [`FlowDuplicateCompleteOutcome::GrantNotActive`] 且不触碰 `asset_source`；
+    /// 3. 在同一写事务内把本次设备交图写入 `asset_source`（及可选来源相册），杜绝回执与来源账本脱节。
+    pub async fn complete_flow_grant_with_source(
+        &self,
+        grant: &FlowGrant,
+        receipt_id: &str,
+        file_name: &str,
+        source_kind: &str,
+        source_album: Option<String>,
+        now_ms: i64,
+    ) -> Result<FlowDuplicateCompleteOutcome> {
+        let mut tx = self.begin_immediate().await?;
+
+        let direct: Option<(Vec<u8>, String)> =
+            sqlx::query_as("SELECT hash, rel_path FROM asset WHERE hash = ?1")
+                .bind(&grant.content_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let resolved = match direct {
+            Some(found) => Some(found),
+            None => {
+                let alias: Option<(Vec<u8>,)> =
+                    sqlx::query_as("SELECT new_hash FROM asset_alias WHERE old_hash = ?1")
+                        .bind(&grant.content_hash)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                match alias {
+                    Some((target,)) => {
+                        sqlx::query_as("SELECT hash, rel_path FROM asset WHERE hash = ?1")
+                            .bind(&target)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                    }
+                    None => None,
+                }
+            }
+        };
+        let Some((asset_hash, rel_path)) = resolved else {
+            return Ok(FlowDuplicateCompleteOutcome::AssetMissing);
+        };
+
+        let updated = sqlx::query(
+            "UPDATE flow_delivery SET state = 'completed', receipt_id = ?
+             WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
+               AND content_hash = ? AND state = 'active'",
+        )
+        .bind(receipt_id)
+        .bind(&grant.pairing_id)
+        .bind(grant.queue_sequence)
+        .bind(&grant.lease_token)
+        .bind(&grant.content_hash)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(FlowDuplicateCompleteOutcome::GrantNotActive);
+        }
+
+        let albums_changed = crate::source_repo::record_source_delivery_tx(
+            &mut tx,
+            &crate::AssetSource {
+                hash: asset_hash,
+                rel_path,
+                src_device: grant.node_id.clone(),
+                file_name: file_name.to_string(),
+                source_kind: source_kind.to_string(),
+                source_album,
+                added_at: now_ms,
+            },
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(FlowDuplicateCompleteOutcome::Completed { albums_changed })
     }
 
     /// The receipt adapter reads only completed rows; active/cancelled work
@@ -570,5 +660,104 @@ mod tests {
         // Counter-proof: a closed index must not report healthy.
         db.pool().close().await;
         assert!(db.index_health_check().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn complete_flow_grant_with_source_is_atomic_on_missing_asset_and_cancelled_grant() {
+        use super::FlowDuplicateCompleteOutcome;
+
+        let db = paired_db("pairing").await;
+        let g_missing = grant(0x55, FlowGrantState::Active, 10);
+        db.upsert_flow_grant(&g_missing).await.unwrap();
+
+        // 1. 资产已不在库中：不得标记 completed，也不得写 asset_source
+        assert_eq!(
+            db.complete_flow_grant_with_source(
+                &g_missing,
+                "rcpt-missing",
+                "10.jpg",
+                "library",
+                Some("Trip".into()),
+                1000,
+            )
+            .await
+            .unwrap(),
+            FlowDuplicateCompleteOutcome::AssetMissing
+        );
+        assert_eq!(
+            db.flow_grant(&[9; 32], "pairing", 10)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            FlowGrantState::Active
+        );
+
+        // 插入真实资产后：
+        db.insert_asset(&crate::Asset {
+            hash: vec![0x55; 32],
+            rel_path: "originals/dev/p.jpg".into(),
+            media_type: "image/jpeg".into(),
+            bytes: 128,
+            taken_at: Some(100),
+            width: None,
+            height: None,
+            src_device: vec![1; 32],
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+
+        // 2. 已取消的 grant 输掉竞态时：不得写入假设备来源或相册
+        let g_cancelled = grant(0x55, FlowGrantState::Cancelled, 11);
+        db.upsert_flow_grant(&g_cancelled).await.unwrap();
+        assert_eq!(
+            db.complete_flow_grant_with_source(
+                &g_cancelled,
+                "rcpt-cancel",
+                "11.jpg",
+                "picked",
+                Some("Trip".into()),
+                1001,
+            )
+            .await
+            .unwrap(),
+            FlowDuplicateCompleteOutcome::GrantNotActive
+        );
+        assert!(db.list_asset_sources(&[0x55; 32]).await.unwrap().is_empty());
+        assert_eq!(db.albums_rev().await.unwrap(), 0);
+
+        // 3. active grant + 资产存在：同一事务完成回执、登记来源并创建来源相册
+        assert_eq!(
+            db.complete_flow_grant_with_source(
+                &g_missing,
+                "rcpt-ok",
+                "10.jpg",
+                "picked",
+                Some("Trip".into()),
+                1002,
+            )
+            .await
+            .unwrap(),
+            FlowDuplicateCompleteOutcome::Completed {
+                albums_changed: true
+            }
+        );
+        assert_eq!(
+            db.flow_receipt(&[9; 32], "pairing", 10)
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt_id,
+            "rcpt-ok"
+        );
+        let sources = db.list_asset_sources(&[0x55; 32]).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].src_device, vec![9; 32]);
+        assert_eq!(sources[0].source_album.as_deref(), Some("Trip"));
     }
 }

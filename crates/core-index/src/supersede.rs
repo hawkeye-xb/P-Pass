@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 
 use storage::{Asset, Db};
 
-use crate::{dedup, IndexError, Ingestor, Result};
+use crate::{albums_snapshot::sync_albums_snapshot_if_behind, dedup, IndexError, Ingestor, Result};
 
 /// 一次替换最多向手机要这么多字节（MP4 的 moov 可能有几 MB）；超过就拒绝，不整张重传。
 pub const MAX_REGION_BYTES: u64 = 8 * 1024 * 1024;
@@ -85,6 +85,7 @@ impl Ingestor {
         if self.db.alias_target(old).await?.as_deref() == Some(new.as_slice())
             && self.has_durable_copy(new).await?
         {
+            sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
             return Ok(SupersedeCheck::AlreadyDone);
         }
         let Some(asset) = self.db.get_asset(old).await? else {
@@ -213,6 +214,7 @@ impl Ingestor {
             hash: new.to_vec(),
             bytes: size as i64,
             thumb_state: 0,
+            meta_state: 0,
             ..asset
         };
         if let Err(e) = self
@@ -231,12 +233,13 @@ impl Ingestor {
         }
         // 走到这里待换记录已在：换文件失败时 staged 必须留着，由 `finish_pending_swaps` 补完。
         self.swap_in(new, &plan.rel_path, &staged_rel).await?;
+        sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
         Ok(SupersedeApplied::Replaced {
             rel_path: plan.rel_path.clone(),
         })
     }
 
-    /// 启动时调：补完「索引已改、文件还没换」的替换。返回补完了几条。
+    /// 启动时调：补完「索引已改、文件还没换」的替换，并把可能落后的相册快照追平到最新修订号。返回补完了几条。
     pub async fn finish_pending_swaps(&self) -> Result<usize> {
         let pending = self.db.pending_swaps().await?;
         let n = pending.len();
@@ -244,6 +247,7 @@ impl Ingestor {
             self.swap_in(&p.new_hash, &p.rel_path, &p.staged_path)
                 .await?;
         }
+        sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
         Ok(n)
     }
 

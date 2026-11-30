@@ -6,6 +6,7 @@
 //!
 //! All timestamps are unix epoch milliseconds.
 
+mod album_repo;
 mod asset_repo;
 mod audit_repo;
 pub mod copy;
@@ -15,8 +16,13 @@ mod diag_repo;
 mod flow_delivery_repo;
 mod low_space_repo;
 mod pairing_vault;
+mod source_repo;
 mod supersede_repo;
 
+pub use album_repo::{
+    Album, AlbumItem, AlbumKind, AlbumsSnapshot, SnapshotAlbum, SnapshotAlbumItem,
+    ALBUMS_SNAPSHOT_SCHEMA_VER,
+};
 pub use asset_repo::{ActivityBatch, Asset, TimelinePage};
 pub use audit_repo::{
     AuditEntry, AuditOperationEntry, AuditOperationRecord, AuditRecord, DecisionEntry,
@@ -25,9 +31,12 @@ pub use audit_repo::{
 pub use db::Db;
 pub use device_repo::{DepartedBy, DeviceProfile, DeviceRow, DeviceWatermark, Pairing, Role};
 pub use diag_repo::DiagEvent;
-pub use flow_delivery_repo::{completed_picked_count_at, FlowGrant, FlowGrantState, FlowReceipt};
+pub use flow_delivery_repo::{
+    completed_picked_count_at, FlowDuplicateCompleteOutcome, FlowGrant, FlowGrantState, FlowReceipt,
+};
 pub use low_space_repo::LowSpaceNotice;
 pub use pairing_vault::{MemoryVault, PairingVault, VaultAlignment};
+pub use source_repo::{AssetPair, AssetSource, PairKind};
 pub use supersede_repo::PendingSwap;
 
 /// Storage-layer errors.
@@ -41,6 +50,12 @@ pub enum StorageError {
 
     #[error("invalid timeline cursor")]
     InvalidCursor,
+
+    #[error("invalid {field} value: {value}")]
+    InvalidEnum { field: &'static str, value: String },
+
+    #[error("unsupported albums snapshot schema version: {0}")]
+    UnsupportedSnapshotVersion(u32),
 
     /// #1115：配对记录正本（钥匙串）读写失败。
     #[error("pairing vault ({location}): {detail}")]

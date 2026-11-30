@@ -93,6 +93,9 @@ async fn existing_rows_survive_untouched_while_the_missing_one_is_added() {
         src_device: vec![7u8; 32],
         added_at: 4242,
         thumb_state: 1,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
     })
     .await
     .unwrap();

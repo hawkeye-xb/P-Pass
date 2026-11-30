@@ -567,6 +567,9 @@ mod tests {
             src_device: vec![0xcc; 32],
             added_at: 0,
             thumb_state: 1,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
         }
     }
 

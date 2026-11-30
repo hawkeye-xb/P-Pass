@@ -439,6 +439,9 @@ fn seeded_asset(src: u8, hash_byte: u8, added_at: i64) -> storage::Asset {
         src_device: vec![src; 32],
         added_at,
         thumb_state: 1,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
     }
 }
 

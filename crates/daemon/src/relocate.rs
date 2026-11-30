@@ -1701,4 +1701,54 @@ mod tests {
         assert!(!from.exists(), "原目录已删");
         assert!(pending(local.path()).is_none(), "计划已清");
     }
+
+    /// #2149：整库搬迁（同卷改名与跨卷复制两种模式）完整延续库盘 `.ppf/albums.json` 灾备快照，
+    /// 搬完后在新库路径上可直接恢复虚拟相册。
+    #[tokio::test]
+    async fn relocate_preserves_ppf_albums_snapshot_across_same_and_cross_volume() {
+        for is_same_vol in [true, false] {
+            let home = tempfile::tempdir().unwrap();
+            let local = tempfile::tempdir().unwrap();
+            let (from, id) = library(home.path(), "Lib");
+            let dest = user_dest(home.path());
+
+            let seed_db = storage::Db::open_in_memory().await.unwrap();
+            let album = seed_db
+                .create_shared_album("搬迁延续相册", None, 1000)
+                .await
+                .unwrap();
+            let expected_album_id = album.album_id.clone();
+            seed_db
+                .add_album_items(&album.album_id, &[vec![0x33u8; 32]], None, 1001)
+                .await
+                .unwrap();
+            core_index::sync_albums_snapshot(&seed_db, &from)
+                .await
+                .unwrap();
+            let before_bytes = std::fs::read(from.join(core_index::ALBUMS_SNAPSHOT_REL)).unwrap();
+
+            let c = plan(&from, &dest, local.path(), None).unwrap();
+            let vol = |_: &Path, _: &Path| Some(is_same_vol);
+            move_library_with(&c.plan, &no_progress(), &indexed_ok, &deps(&vol, &|_| {})).unwrap();
+            complete(local.path(), &c.plan, |_| Ok(())).unwrap();
+
+            assert_eq!(layout::read_library_id(&dest), Some(id));
+            let after_bytes = std::fs::read(dest.join(core_index::ALBUMS_SNAPSHOT_REL)).unwrap();
+            assert_eq!(
+                after_bytes, before_bytes,
+                "same_volume={is_same_vol}: `.ppf/albums.json` 必须字节级无损随库搬迁"
+            );
+
+            let restored_db = storage::Db::open_in_memory().await.unwrap();
+            assert!(
+                core_index::restore_albums_from_snapshot_if_empty(&restored_db, &dest)
+                    .await
+                    .unwrap()
+            );
+            let albums = restored_db.list_albums().await.unwrap();
+            assert_eq!(albums.len(), 1);
+            assert_eq!(albums[0].album_id, expected_album_id);
+            assert_eq!(albums[0].name, "搬迁延续相册");
+        }
+    }
 }

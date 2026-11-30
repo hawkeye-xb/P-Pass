@@ -25,6 +25,12 @@ pub struct Asset {
     pub added_at: i64,
     /// 0 = pending, 1 = done, 2 = failed (placeholder thumb served).
     pub thumb_state: i64,
+    /// 视频毫秒时长；静态图片或待回填行可为 `None`（0016 / #2149）。
+    pub duration_ms: Option<i64>,
+    /// 约 25–32 字节 ThumbHash 占位码；待回填行可为 `None`（0016 / #2149）。
+    pub thumbhash: Option<Vec<u8>>,
+    /// 元数据回填状态：0 = pending, 1 = done, 2 = failed（与 `thumb_state` 解耦，0016）。
+    pub meta_state: i64,
 }
 
 /// One timeline page, newest first.
@@ -54,9 +60,10 @@ impl Db {
     /// (T-011) check `get_asset` first; a violation here means a logic bug.
     pub async fn insert_asset(&self, a: &Asset) -> Result<()> {
         sqlx::query(
-            "INSERT INTO asset (hash, rel_path, media_type, bytes, taken_at, width, height,
-                                src_device, added_at, thumb_state)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO asset (
+                 hash, rel_path, media_type, bytes, taken_at, width, height,
+                 src_device, added_at, thumb_state, duration_ms, thumbhash, meta_state
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&a.hash)
         .bind(&a.rel_path)
@@ -68,6 +75,9 @@ impl Db {
         .bind(&a.src_device)
         .bind(a.added_at)
         .bind(a.thumb_state)
+        .bind(a.duration_ms)
+        .bind(&a.thumbhash)
+        .bind(a.meta_state)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -163,15 +173,25 @@ impl Db {
 
     /// 把一条资产重新指向新的 `rel_path` —— WATCH-03「库内移动」。
     /// 用户在 Finder 里把照片拖进自建目录属于重新分类，内容没变（hash
-    /// 是身份），索引跟着走即可，绝不能删行让照片凭空消失。
+    /// 是身份），索引跟着走即可，绝不能删行让照片凭空消失；同时在单事务内将原主路径上的
+    /// 设备来源记录同步迁移到新 `rel_path`（#2149）。
     /// 返回受影响行数（0 = 该 hash 不在索引里）。
     pub async fn update_asset_rel_path(&self, hash: &[u8], rel_path: &str) -> Result<u64> {
-        Ok(sqlx::query("UPDATE asset SET rel_path = ? WHERE hash = ?")
-            .bind(rel_path)
-            .bind(hash)
-            .execute(self.pool())
-            .await?
-            .rows_affected())
+        let mut tx = self.begin_immediate().await?;
+        let existing: Option<(String,)> =
+            sqlx::query_as("SELECT rel_path FROM asset WHERE hash = ?")
+                .bind(hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((old_rel,)) = existing else {
+            return Ok(0);
+        };
+        let affected =
+            crate::source_repo::promote_asset_path_tx(&mut tx, hash, &old_rel, rel_path).await?;
+        if affected > 0 {
+            tx.commit().await?;
+        }
+        Ok(affected)
     }
 
     /// Remove one asset row — SYNC-01 外部删除对账（索引是派生数据，
@@ -205,6 +225,36 @@ impl Db {
             .execute(self.pool())
             .await?;
         Ok(())
+    }
+
+    /// 更新 0016 扩展轻量元数据（宽高、视频时长、`thumbhash` 与 `meta_state`）。
+    pub async fn set_asset_meta(
+        &self,
+        hash: &[u8],
+        width: Option<i64>,
+        height: Option<i64>,
+        duration_ms: Option<i64>,
+        thumbhash: Option<&[u8]>,
+        meta_state: i64,
+    ) -> Result<u64> {
+        let res = sqlx::query(
+            "UPDATE asset
+             SET width = COALESCE(?1, width),
+                 height = COALESCE(?2, height),
+                 duration_ms = COALESCE(?3, duration_ms),
+                 thumbhash = COALESCE(?4, thumbhash),
+                 meta_state = ?5
+             WHERE hash = ?6",
+        )
+        .bind(width)
+        .bind(height)
+        .bind(duration_ms)
+        .bind(thumbhash)
+        .bind(meta_state)
+        .bind(hash)
+        .execute(self.pool())
+        .await?;
+        Ok(res.rows_affected())
     }
 
     /// Total number of indexed assets — `status.photo_count` (T-090).
@@ -297,7 +347,8 @@ impl Db {
     pub async fn get_asset(&self, hash: &[u8]) -> Result<Option<Asset>> {
         let row = sqlx::query(
             "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
-                    src_device, added_at, thumb_state
+                    src_device, added_at, thumb_state,
+                    duration_ms, thumbhash, meta_state
              FROM asset WHERE hash = ?",
         )
         .bind(hash)
@@ -320,7 +371,8 @@ impl Db {
             None => {
                 sqlx::query(
                     "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
-                            src_device, added_at, thumb_state
+                            src_device, added_at, thumb_state,
+                            duration_ms, thumbhash, meta_state
                      FROM asset
                      ORDER BY COALESCE(taken_at, 0) DESC, hash ASC
                      LIMIT ?",
@@ -333,7 +385,8 @@ impl Db {
                 let (taken_at, hash) = decode_cursor(c)?;
                 sqlx::query(
                     "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
-                            src_device, added_at, thumb_state
+                            src_device, added_at, thumb_state,
+                            duration_ms, thumbhash, meta_state
                      FROM asset
                      WHERE COALESCE(taken_at, 0) < ?1
                         OR (COALESCE(taken_at, 0) = ?1 AND hash > ?2)
@@ -363,7 +416,7 @@ impl Db {
     }
 }
 
-fn asset_from_row(r: &sqlx::sqlite::SqliteRow) -> Asset {
+pub(crate) fn asset_from_row(r: &sqlx::sqlite::SqliteRow) -> Asset {
     Asset {
         hash: r.get("hash"),
         rel_path: r.get("rel_path"),
@@ -375,6 +428,9 @@ fn asset_from_row(r: &sqlx::sqlite::SqliteRow) -> Asset {
         src_device: r.get("src_device"),
         added_at: r.get("added_at"),
         thumb_state: r.get("thumb_state"),
+        duration_ms: r.get("duration_ms"),
+        thumbhash: r.get("thumbhash"),
+        meta_state: r.get("meta_state"),
     }
 }
 
@@ -417,6 +473,9 @@ mod tests {
             src_device: vec![9u8; 32],
             added_at: 1_753_770_000_000,
             thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
         }
     }
 
@@ -425,6 +484,11 @@ mod tests {
         let db = Db::open_in_memory().await.expect("open + migrate");
         for table in [
             "asset",
+            "asset_source",
+            "asset_pair",
+            "album",
+            "album_item",
+            "library_meta",
             "device_profile",
             "pairing",
             "backup_watermark",

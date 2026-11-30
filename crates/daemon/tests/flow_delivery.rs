@@ -1266,6 +1266,9 @@ async fn offer_skips_the_network_fetch_when_content_already_has_a_durable_copy()
         src_device: vec![9u8; 32],
         added_at: 1,
         thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
     })
     .await
     .unwrap();
@@ -1545,6 +1548,9 @@ async fn offer_reply_carries_the_terminal_receipt_when_content_already_exists() 
         src_device: vec![9u8; 32],
         added_at: 1,
         thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
     })
     .await
     .unwrap();
@@ -3207,4 +3213,109 @@ async fn offer_records_the_item_source_the_phone_reported() {
     };
     assert_eq!(source(8).await, "picked");
     assert_eq!(source(7).await, "auto");
+}
+
+/// #2149：第二台已配对设备对库中已有 `hash` 发起 `flow.offer`（命中 NET-20 `complete_without_fetch`
+/// 免拉取快路）时，必须将该设备及 `source_kind` 补记进 `asset_source`，同时 `originals/` 严格维持
+/// 唯一 1 份普通文件（不写第二份、不建硬链接或软链接）。
+/// 反证：去掉 `complete_without_fetch` 中的 `record_duplicate_source` 调用，`sources` 不含 `peer_b`，断言红。
+#[tokio::test(flavor = "multi_thread")]
+async fn second_device_dedup_offer_records_asset_source_without_creating_second_file_or_links() {
+    let root = tempdir().unwrap();
+    let peer_a = transport::NodeId([0x61; 32]);
+    let peer_b = transport::NodeId([0x62; 32]);
+    let db = Db::open_in_memory().await.unwrap();
+    for (peer, name, id) in [(peer_a, "phone-a", "pair-a"), (peer_b, "phone-b", "pair-b")] {
+        db.accept_pairing(
+            &peer.0,
+            name,
+            &Pairing {
+                id: id.into(),
+                node_id: peer.0.to_vec(),
+                role: Role::Member,
+                paired_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let bytes = b"M1-1 cross-device dedup source attribution";
+    let hash = *blake3::hash(bytes).as_bytes();
+    std::fs::create_dir_all(root.path().join("originals")).unwrap();
+    let rel_path = "originals/device_a_primary.jpg".to_string();
+    let primary_path = root.path().join(&rel_path);
+    std::fs::write(&primary_path, bytes).unwrap();
+    db.insert_asset(&Asset {
+        hash: hash.to_vec(),
+        rel_path: rel_path.clone(),
+        media_type: "image/jpeg".into(),
+        bytes: bytes.len() as i64,
+        taken_at: Some(1_730_000_000_000),
+        width: Some(100),
+        height: Some(100),
+        src_device: peer_a.0.to_vec(),
+        added_at: 10,
+        thumb_state: 0,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 0,
+    })
+    .await
+    .unwrap();
+    db.upsert_asset_source(&storage::AssetSource {
+        hash: hash.to_vec(),
+        rel_path: rel_path.clone(),
+        src_device: peer_a.0.to_vec(),
+        file_name: "IMG_A.JPG".into(),
+        source_kind: "library".into(),
+        source_album: None,
+        added_at: 10,
+    })
+    .await
+    .unwrap();
+
+    let transport = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+        .await
+        .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs, root.path());
+
+    let mut offer_b = request(
+        "pair-b",
+        "lease-b-dedup",
+        hash,
+        transport.local_addr().to_string(),
+    );
+    offer_b.file_name = "IMG_B_PICKED.JPG".into();
+    offer_b.source = proto::FlowItemSource::Picked;
+
+    let reply = delivery.offer(peer_b, &offer_b).await.unwrap();
+    assert_eq!(reply.state, "completed");
+
+    let sources = db.list_asset_sources(&hash).await.unwrap();
+    assert_eq!(
+        sources.len(),
+        2,
+        "手机 A 与手机 B 都必须在 asset_source 留痕"
+    );
+    let b_row = sources
+        .iter()
+        .find(|s| s.src_device == peer_b.0)
+        .expect("去重快路必须补记手机 B 的来源");
+    assert_eq!(b_row.rel_path, rel_path);
+    assert_eq!(b_row.file_name, "IMG_B_PICKED.JPG");
+    assert_eq!(b_row.source_kind, "picked");
+
+    let entries: Vec<_> = std::fs::read_dir(root.path().join("originals"))
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(entries.len(), 1, "严禁写第二份原图或建链接目录");
+    let meta = std::fs::symlink_metadata(&primary_path).unwrap();
+    assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
 }

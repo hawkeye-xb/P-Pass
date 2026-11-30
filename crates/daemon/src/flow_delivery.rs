@@ -1072,6 +1072,22 @@ impl FlowDelivery {
             // phone's own flow.status() fallback kicked in, for a receipt
             // the daemon had known about the entire time).
             let rebound = self.matching_grant(&grant).await?;
+            let hash = array32(&rebound.content_hash).expect("validated by checked_request");
+            let recorded = self
+                .ingestor
+                .record_duplicate_source(
+                    &hash,
+                    &rebound.node_id,
+                    &rebound.file_name,
+                    &source_hint_for_grant(&rebound),
+                )
+                .await
+                .map_err(|e| self.ingest_failure(&e))?;
+            if !recorded {
+                core_index::sync_albums_snapshot_if_behind(&self.db, &self.library_root)
+                    .await
+                    .map_err(|e| self.ingest_failure(&e))?;
+            }
             let receipt = self.persisted_receipt(&rebound).await?;
             // NET-24: the push stays (it is the acceleration path for any
             // caller already subscribed), but it is no longer the ONLY way
@@ -1113,7 +1129,15 @@ impl FlowDelivery {
         // completed item at the same queue sequence.
         let stored = self.matching_grant(&grant).await?;
         if durable {
-            return self.complete_without_fetch(peer, &stored).await;
+            if let Some(reply) = self.try_complete_without_fetch(peer, &stored).await? {
+                return Ok(reply);
+            }
+            // 原图在 `has_durable_copy` 后、单事务完成前已被外部删除：补做空间准入（拒绝则撤销刚写的 active grant），
+            // 通过后自然回退到下面的 `spawn_fetch_task` 重新拉取字节。
+            if let Err(err) = self.admit(&hash, request.size_bytes).await {
+                let _ = self.db.cancel_flow_grant(&stored).await;
+                return Err(err);
+            }
         }
         // NET-06: this is the async-202 trigger — offer's job ends here; the
         // actual transfer runs on its own task, tracked by `self.tasks` so
@@ -1143,35 +1167,48 @@ impl FlowDelivery {
     /// path instead of inventing a new "skipped/duplicate" wire state
     /// (the card's own default: don't add protocol fields without deciding
     /// to).
-    async fn complete_without_fetch(
+    /// NET-20 / #2149: 单事务完成去重快路（`flow_delivery` 跃迁与 `asset_source` 登记原子绑定）：
+    /// - `Some(reply)`：已完成（含并发已决态重读）；
+    /// - `None`：原图在检查后已被外部删除，未产生假完成回执，调用方回退走网络拉取。
+    async fn try_complete_without_fetch(
         &self,
         peer: NodeId,
         grant: &FlowGrant,
-    ) -> Result<FlowStatusReply, DeliveryError> {
+    ) -> Result<Option<FlowStatusReply>, DeliveryError> {
         let receipt_id = receipt_id()?;
-        if !self
-            .db
-            .complete_flow_grant(grant, &receipt_id)
+        match self
+            .ingestor
+            .complete_duplicate_flow_grant(grant, &receipt_id, &source_hint_for_grant(grant))
             .await
-            .map_err(storage_error)?
+            .map_err(|e| self.ingest_failure(&e))?
         {
-            // Lost a race with cancel/suspend or a concurrent completion.
-            // NET-24: never fabricate a receipt here — re-read whichever
-            // outcome actually won and report that, exactly as `status()`
-            // would. The caller then sees `cancelled` (or a completion it
-            // did not mint) instead of a completion that never happened.
-            let current = self.matching_grant(grant).await?;
-            return self.reply_for_grant(peer, &current).await;
+            storage::FlowDuplicateCompleteOutcome::Completed { .. } => {
+                let receipt = receipt_from(grant, receipt_id);
+                // NET-24: push kept as the acceleration path; the reply below is
+                // the guaranteed one.
+                self.emit_flow_delivered(peer, grant, &receipt);
+                Ok(Some(FlowStatusReply {
+                    state: "completed".into(),
+                    receipt: Some(receipt),
+                    task_running: false,
+                }))
+            }
+            storage::FlowDuplicateCompleteOutcome::GrantNotActive => {
+                // Lost a race with cancel/suspend or a concurrent completion.
+                // NET-24: never fabricate a receipt here — re-read whichever
+                // outcome actually won and report that, exactly as `status()`
+                // would. The caller then sees `cancelled` (or a completion it
+                // did not mint) instead of a completion that never happened.
+                let current = self.matching_grant(grant).await?;
+                if current.state == FlowGrantState::Completed {
+                    core_index::sync_albums_snapshot_if_behind(&self.db, &self.library_root)
+                        .await
+                        .map_err(|e| self.ingest_failure(&e))?;
+                }
+                Ok(Some(self.reply_for_grant(peer, &current).await?))
+            }
+            storage::FlowDuplicateCompleteOutcome::AssetMissing => Ok(None),
         }
-        let receipt = receipt_from(grant, receipt_id);
-        // NET-24: push kept as the acceleration path; the reply below is
-        // the guaranteed one.
-        self.emit_flow_delivered(peer, grant, &receipt);
-        Ok(FlowStatusReply {
-            state: "completed".into(),
-            receipt: Some(receipt),
-            task_running: false,
-        })
     }
 
     /// NET-06: idempotently ensure exactly one background native-fetch task
@@ -1285,8 +1322,11 @@ impl FlowDelivery {
                         .has_durable_copy(&hash)
                         .await
                         .map_err(|e| self.ingest_failure(&e))?
+                        && self
+                            .try_complete_without_fetch(peer, grant)
+                            .await?
+                            .is_some()
                     {
-                        self.complete_without_fetch(peer, grant).await?;
                         return Ok(FetchTaskOutcome::Reused);
                     }
                 }
@@ -1440,17 +1480,20 @@ impl FlowDelivery {
         // 逐张入库只在两种例外写审计（见 `Ingestor::ingest_flow`）。
         match self
             .ingestor
-            .ingest_flow(&IncomingFile {
-                src_path: staged.clone(),
-                file_name: grant.file_name.clone(),
-                media_type: grant.media_type.clone(),
-                src_device: grant.node_id.clone(),
-                // DESK-12: the phone's own capture-time fact travels on the
-                // wire in this same request — reading it here (not from the
-                // durable `grant`) avoids a schema migration for a value
-                // that is only ever needed once, at this ingest call.
-                capture_at_ms_hint: Some(request.capture_at_ms),
-            })
+            .ingest_flow_with_source(
+                &IncomingFile {
+                    src_path: staged.clone(),
+                    file_name: grant.file_name.clone(),
+                    media_type: grant.media_type.clone(),
+                    src_device: grant.node_id.clone(),
+                    // DESK-12: the phone's own capture-time fact travels on the
+                    // wire in this same request — reading it here (not from the
+                    // durable `grant`) avoids a schema migration for a value
+                    // that is only ever needed once, at this ingest call.
+                    capture_at_ms_hint: Some(request.capture_at_ms),
+                },
+                &source_hint_for_grant(grant),
+            )
             .await
         {
             Ok(outcome) => {
@@ -2281,6 +2324,18 @@ fn unix_ms_now() -> i64 {
 
 fn storage_error(error: storage::StorageError) -> DeliveryError {
     DeliveryError::Storage(error.to_string())
+}
+
+fn source_hint_for_grant(grant: &FlowGrant) -> core_index::SourceHint {
+    let kind = if grant.source == "picked" {
+        "picked"
+    } else {
+        "library"
+    };
+    core_index::SourceHint {
+        source_kind: Some(kind.to_string()),
+        source_album: None,
+    }
 }
 
 #[cfg(test)]

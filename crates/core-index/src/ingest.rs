@@ -10,10 +10,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use storage::{Asset, AuditEntry, Db};
+use storage::{Asset, AssetSource, AuditEntry, Db};
 use time::OffsetDateTime;
 
-use crate::{dedup, IndexError, Result};
+use crate::{
+    albums_snapshot::{sync_albums_snapshot, sync_albums_snapshot_if_behind},
+    dedup, IndexError, Result,
+};
+
+/// 设备交图时的来源分类与来源相册提示（0016 / #2149）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceHint {
+    /// `'library'`（默认） | `'picked'` | `'folder'`。
+    pub source_kind: Option<String>,
+    /// 设备侧相册名或目录标识；非空时同事务建/更 `kind='source'` 相册并同步 `.ppf/albums.json`。
+    pub source_album: Option<String>,
+}
 
 /// A file handed to ingest — bytes already fully on local disk (landed by
 /// the blobs receiver, or found by the directory watcher). Ingest *moves*
@@ -140,7 +152,15 @@ impl Ingestor {
     }
 
     pub async fn ingest(&self, f: &IncomingFile) -> Result<IngestOutcome> {
-        self.ingest_inner(f, AuditPolicy::Full).await
+        self.ingest_with_source(f, &SourceHint::default()).await
+    }
+
+    pub async fn ingest_with_source(
+        &self,
+        f: &IncomingFile,
+        hint: &SourceHint,
+    ) -> Result<IngestOutcome> {
+        self.ingest_inner(f, hint, AuditPolicy::Full).await
     }
 
     /// AUDIT-01（#1044 B1）：Flow 逐张入库不写长期审计——一轮只有一条
@@ -150,10 +170,140 @@ impl Ingestor {
     /// `ingest.new` / `ingest.duplicate` 不写。其余与 [`Self::ingest`] 逐字
     /// 相同；目录监听与 rebuild 仍走全量审计的 [`Self::ingest`]。
     pub async fn ingest_flow(&self, f: &IncomingFile) -> Result<IngestOutcome> {
-        self.ingest_inner(f, AuditPolicy::ExceptionsOnly).await
+        self.ingest_flow_with_source(f, &SourceHint::default())
+            .await
     }
 
-    async fn ingest_inner(&self, f: &IncomingFile, policy: AuditPolicy) -> Result<IngestOutcome> {
+    pub async fn ingest_flow_with_source(
+        &self,
+        f: &IncomingFile,
+        hint: &SourceHint,
+    ) -> Result<IngestOutcome> {
+        self.ingest_inner(f, hint, AuditPolicy::ExceptionsOnly)
+            .await
+    }
+
+    /// Flow 去重快路（`has_durable_copy == true`、网络跳过拉取原图字节）时的来源登记：
+    /// 不创建任何物理文件、硬链接或软链接，仅将本次交图的设备与来源相册线索记入
+    /// `asset_source`（若触发来源相册变更或快照落后则同步落盘 `.ppf/albums.json`）。
+    pub async fn record_duplicate_source(
+        &self,
+        hash: &[u8; 32],
+        src_device: &[u8],
+        file_name: &str,
+        hint: &SourceHint,
+    ) -> Result<bool> {
+        let existing = match self.db.get_asset(hash).await? {
+            Some(existing) => existing,
+            None => match self.db.alias_target(hash).await? {
+                Some(target) => match self.db.get_asset(&target).await? {
+                    Some(existing) => existing,
+                    None => return Ok(false),
+                },
+                None => return Ok(false),
+            },
+        };
+        if !self.library_root.join(&existing.rel_path).exists() {
+            return Ok(false);
+        }
+        self.record_delivery_and_sync(
+            &existing.hash,
+            &existing.rel_path,
+            src_device,
+            file_name,
+            hint,
+            unix_ms_now(),
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// Flow 去重快路（NET-20 / #2149）单事务完成与来源登记：
+    /// 1. 复核磁盘物理原图仍在；若在 `has_durable_copy` 后已被外部删除则返回 `AssetMissing`（不标完成，供调用方回退拉取）；
+    /// 2. 在单个 SQLite 写事务内同时完成 `flow_delivery` 状态跃迁与 `asset_source`（及来源相册）写入；
+    /// 3. 提交后同步或追平 `.ppf/albums.json`。
+    pub async fn complete_duplicate_flow_grant(
+        &self,
+        grant: &storage::FlowGrant,
+        receipt_id: &str,
+        hint: &SourceHint,
+    ) -> Result<storage::FlowDuplicateCompleteOutcome> {
+        let Ok(hash) = <[u8; 32]>::try_from(grant.content_hash.as_slice()) else {
+            return Ok(storage::FlowDuplicateCompleteOutcome::AssetMissing);
+        };
+        if !self.has_durable_copy(&hash).await? {
+            return Ok(storage::FlowDuplicateCompleteOutcome::AssetMissing);
+        }
+        let clean_name = sanitize_file_name(&grant.file_name);
+        let kind = hint
+            .source_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("library");
+        let outcome = self
+            .db
+            .complete_flow_grant_with_source(
+                grant,
+                receipt_id,
+                &clean_name,
+                kind,
+                hint.source_album.clone(),
+                unix_ms_now(),
+            )
+            .await?;
+        if let storage::FlowDuplicateCompleteOutcome::Completed { albums_changed } = outcome {
+            if albums_changed {
+                sync_albums_snapshot(&self.db, &self.library_root).await?;
+            } else {
+                sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
+            }
+        }
+        Ok(outcome)
+    }
+
+    async fn record_delivery_and_sync(
+        &self,
+        hash: &[u8],
+        rel_path: &str,
+        src_device: &[u8],
+        raw_file_name: &str,
+        hint: &SourceHint,
+        now_ms: i64,
+    ) -> Result<()> {
+        let clean_name = sanitize_file_name(raw_file_name);
+        let kind = hint
+            .source_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("library");
+        let changed = self
+            .db
+            .record_source_delivery(&AssetSource {
+                hash: hash.to_vec(),
+                rel_path: rel_path.to_string(),
+                src_device: src_device.to_vec(),
+                file_name: clean_name,
+                source_kind: kind.to_string(),
+                source_album: hint.source_album.clone(),
+                added_at: now_ms,
+            })
+            .await?;
+        if changed {
+            sync_albums_snapshot(&self.db, &self.library_root).await?;
+        } else {
+            sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
+        }
+        Ok(())
+    }
+
+    async fn ingest_inner(
+        &self,
+        f: &IncomingFile,
+        hint: &SourceHint,
+        policy: AuditPolicy,
+    ) -> Result<IngestOutcome> {
         let audited = policy == AuditPolicy::Full;
         // block_in_place: hashing and (cross-volume) copying a large file
         // are CPU/IO-bound synchronous work whose cost scales with file
@@ -171,7 +321,29 @@ impl Ingestor {
 
         if let Some(existing) = self.db.get_asset(&hash).await? {
             if self.library_root.join(&existing.rel_path).exists() {
-                if audited && !self.is_recorded_file(&f.src_path, &existing.rel_path) {
+                let same_file = self.is_recorded_file(&f.src_path, &existing.rel_path);
+                if same_file && hint.source_album.is_none() {
+                    // WATCH-07：目录监听对刚落位的主文件本身的复检，不将本机监听身份混入 `asset_source`。
+                    sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
+                } else {
+                    // 如果源文件已在 originals/ 树内且是不同于主路径的第二份物理副本，
+                    // 按其真实物理 rel_path 登记进 asset_source（供主路径删除时存活晋升）；
+                    // 否则（来自库外 staging 的重复上传）不落第二份文件，挂在既有主路径名下。
+                    let source_rel = match self.rel_inside_originals(&f.src_path) {
+                        Some(in_tree_rel) => in_tree_rel,
+                        None => existing.rel_path.clone(),
+                    };
+                    self.record_delivery_and_sync(
+                        &hash,
+                        &source_rel,
+                        &f.src_device,
+                        &f.file_name,
+                        hint,
+                        now_ms,
+                    )
+                    .await?;
+                }
+                if audited && !same_file {
                     self.audit(
                         now_ms,
                         f,
@@ -187,11 +359,42 @@ impl Ingestor {
             // 这份内容早就属于这个库，只是搬了家——重新指向，不重复入库。
             // 已经在 originals/ 树内 = 用户自己摆的位置，就地采纳（分类归
             // 用户）；来自库外（staging）= 按 canonical 布局落位。
-            let new_rel = match self.rel_inside_originals(&f.src_path) {
-                Some(rel) => rel,
-                None => self.place(f, taken_at_ms(&f.src_path, f.capture_at_ms_hint)?)?,
+            let (new_rel, in_tree_move) = match self.rel_inside_originals(&f.src_path) {
+                Some(rel) => (rel, true),
+                None => (
+                    self.place(f, taken_at_ms(&f.src_path, f.capture_at_ms_hint)?)?,
+                    false,
+                ),
             };
-            self.db.update_asset_rel_path(&hash, &new_rel).await?;
+            self.db
+                .promote_asset_path(&hash, &existing.rel_path, &new_rel)
+                .await?;
+            if in_tree_move && hint.source_album.is_none() {
+                // Finder 库内搬家：`promote_asset_path` 已把原设备来源迁至 `new_rel`，
+                // 仅用原资产 `src_device` 幂等兜底物理路径记录，不混入 watcher 本机身份。
+                self.db
+                    .upsert_asset_source(&AssetSource {
+                        hash: hash.to_vec(),
+                        rel_path: new_rel.clone(),
+                        src_device: existing.src_device.clone(),
+                        file_name: sanitize_file_name(&f.file_name),
+                        source_kind: "library".into(),
+                        source_album: None,
+                        added_at: now_ms,
+                    })
+                    .await?;
+                sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
+            } else {
+                self.record_delivery_and_sync(
+                    &hash,
+                    &new_rel,
+                    &f.src_device,
+                    &f.file_name,
+                    hint,
+                    now_ms,
+                )
+                .await?;
+            }
             self.audit(now_ms, f, &hash, "asset.relocated", Some(new_rel.clone()))
                 .await?;
             return Ok(IngestOutcome::Moved(new_rel));
@@ -257,6 +460,9 @@ impl Ingestor {
             src_device: f.src_device.clone(),
             added_at: now_ms,
             thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
         };
         if let Err(e) = self.db.insert_asset(&asset).await {
             // 只回滚**我们自己搬进来的**文件（来自库外）。就地采纳的文件是
@@ -266,6 +472,22 @@ impl Ingestor {
             }
             if is_unique_violation(&e) {
                 // Lost a race with a concurrent ingest of the same content.
+                if let Some(winner) = self.db.get_asset(&hash).await? {
+                    let winner_rel = if !we_moved_it {
+                        rel_path
+                    } else {
+                        winner.rel_path
+                    };
+                    self.record_delivery_and_sync(
+                        &hash,
+                        &winner_rel,
+                        &f.src_device,
+                        &f.file_name,
+                        hint,
+                        now_ms,
+                    )
+                    .await?;
+                }
                 if audited {
                     self.audit(now_ms, f, &hash, "ingest.duplicate", None)
                         .await?;
@@ -274,6 +496,9 @@ impl Ingestor {
             }
             return Err(e.into());
         }
+
+        self.record_delivery_and_sync(&hash, &rel_path, &f.src_device, &f.file_name, hint, now_ms)
+            .await?;
 
         if audited {
             self.audit(now_ms, f, &hash, "ingest.new", Some(rel_path.clone()))

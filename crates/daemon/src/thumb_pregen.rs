@@ -296,6 +296,9 @@ pub(crate) mod tests {
                 src_device: vec![9u8; 32],
                 added_at: 1_690_000_000_000,
                 thumb_state: *state,
+                duration_ms: None,
+                thumbhash: None,
+                meta_state: 0,
             })
             .await
             .unwrap();

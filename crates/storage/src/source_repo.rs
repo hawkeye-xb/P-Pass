@@ -1,0 +1,622 @@
+//! 多来源交图登记本（`asset_source`）与 Live/Motion 配对底座（`asset_pair`，0016 / #2149）。
+//!
+//! 设计要点（方案 `docs/decisions/2026-11-30-013-m1-foundation.md` §1）：
+//! - 物理占盘始终维持 `1x`（绝不创建硬链接或软链接）：不同设备上传相同 BLAKE3 `hash` 时，
+//!   磁盘只保留 `asset.rel_path` 这一份原文件，`asset_source` 以 `(hash, src_device, rel_path)`
+//!   记录各台设备的交图事实、原始文件名与来源相册线索；
+//! - 若磁盘上确实存在多份同内容物理副本（如用户手动拷入），当主 `asset.rel_path` 被外部删除时，
+//!   [`Db::promote_asset_path`] 在单事务内将存活路径晋升为新主路径，并将原挂在旧主路径上的
+//!   其他设备逻辑来源记录无缝迁移至存活路径。
+
+use sqlx::Row;
+
+use crate::{album_repo::ensure_source_album_item_tx, Db, Result, StorageError};
+
+/// 一条设备交图或物理副本来源记录（映射 `asset_source` 表）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetSource {
+    pub hash: Vec<u8>,
+    pub rel_path: String,
+    pub src_device: Vec<u8>,
+    pub file_name: String,
+    /// `'library'` | `'picked'` | `'folder'`。
+    pub source_kind: String,
+    pub source_album: Option<String>,
+    pub added_at: i64,
+}
+
+/// Live Photo / Motion Photo 配对类型（映射 `asset_pair.pair_kind`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairKind {
+    LivePhoto,
+    MotionPhoto,
+}
+
+impl PairKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PairKind::LivePhoto => "live_photo",
+            PairKind::MotionPhoto => "motion_photo",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "live_photo" => Ok(PairKind::LivePhoto),
+            "motion_photo" => Ok(PairKind::MotionPhoto),
+            other => Err(StorageError::InvalidEnum {
+                field: "asset_pair.pair_kind",
+                value: other.to_string(),
+            }),
+        }
+    }
+}
+
+/// 一组主静图与伴随视频配对记录（映射 `asset_pair` 表）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetPair {
+    pub pair_id: String,
+    pub pair_kind: PairKind,
+    pub primary_hash: Vec<u8>,
+    pub companion_hash: Vec<u8>,
+    pub src_device: Vec<u8>,
+    pub created_at: i64,
+}
+
+fn source_from_row(r: &sqlx::sqlite::SqliteRow) -> AssetSource {
+    AssetSource {
+        hash: r.get("hash"),
+        rel_path: r.get("rel_path"),
+        src_device: r.get("src_device"),
+        file_name: r.get("file_name"),
+        source_kind: r.get("source_kind"),
+        source_album: r.get("source_album"),
+        added_at: r.get("added_at"),
+    }
+}
+
+fn pair_from_row(r: &sqlx::sqlite::SqliteRow) -> Result<AssetPair> {
+    let kind_str: String = r.get("pair_kind");
+    Ok(AssetPair {
+        pair_id: r.get("pair_id"),
+        pair_kind: PairKind::parse(&kind_str)?,
+        primary_hash: r.get("primary_hash"),
+        companion_hash: r.get("companion_hash"),
+        src_device: r.get("src_device"),
+        created_at: r.get("created_at"),
+    })
+}
+
+impl Db {
+    /// 扫描磁盘（`rebuild` / `adopt_orphans`）时幂等登记一条物理路径记录，不覆盖已有业务来源字段。
+    pub async fn upsert_asset_source(&self, s: &AssetSource) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO asset_source (
+                 hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(hash, src_device, rel_path) DO UPDATE
+               SET source_album = COALESCE(asset_source.source_album, excluded.source_album)",
+        )
+        .bind(&s.hash)
+        .bind(&s.rel_path)
+        .bind(&s.src_device)
+        .bind(&s.file_name)
+        .bind(&s.source_kind)
+        .bind(&s.source_album)
+        .bind(s.added_at)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    /// 真实设备交图（首张落盘或去重命中已有 `hash`）的原子登记：
+    /// 单事务写入/更新 `asset_source`，若携带非空 `source_album`，同事务创建或复用
+    /// `(src_device, source_album)` 对应的 `kind='source'` 相册并追加 `album_item`、推进 `albums_rev`。
+    ///
+    /// 返回 `Ok(true)` 表示本次事务修改了相册或相册条目（调用方随后应原子同步 `.ppf/albums.json`）。
+    pub async fn record_source_delivery(&self, s: &AssetSource) -> Result<bool> {
+        let mut tx = self.begin_immediate().await?;
+        let albums_changed = record_source_delivery_tx(&mut tx, s).await?;
+        tx.commit().await?;
+        Ok(albums_changed)
+    }
+
+    /// 列出指定资产的全部设备来源与物理路径记录（按首次记录时间升序）。
+    pub async fn list_asset_sources(&self, hash: &[u8]) -> Result<Vec<AssetSource>> {
+        let rows = sqlx::query(
+            "SELECT hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+             FROM asset_source
+             WHERE hash = ?1
+             ORDER BY added_at ASC, src_device ASC, rel_path ASC",
+        )
+        .bind(hash)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.iter().map(source_from_row).collect())
+    }
+
+    /// 列出指定资产在 `asset_source` 中登记过的所有不重复 `rel_path`（供对账寻找存活副本）。
+    pub async fn list_distinct_source_rel_paths(&self, hash: &[u8]) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT rel_path
+             FROM asset_source
+             WHERE hash = ?1
+             GROUP BY rel_path
+             ORDER BY MIN(added_at) ASC, rel_path ASC",
+        )
+        .bind(hash)
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows.iter().map(|r| r.get("rel_path")).collect())
+    }
+
+    /// 当旧主路径 `dead_rel_path` 失效（被删或库内移动）且确认 `survivor_rel_path` 存活时：
+    /// 在单事务内先以 `WHERE hash = ?2 AND rel_path = ?3` 条件将 `asset.rel_path` 晋升为
+    /// `survivor_rel_path`，仅当主路径仍等于 `dead_rel_path` 时才把挂在其下的逻辑设备来源迁移至
+    /// `survivor_rel_path` 并清理失效路径记录（若并发调用已抢先改写主路径则返回 `Ok(0)`，绝不倒退覆盖）。
+    pub async fn promote_asset_path(
+        &self,
+        hash: &[u8],
+        dead_rel_path: &str,
+        survivor_rel_path: &str,
+    ) -> Result<u64> {
+        let mut tx = self.begin_immediate().await?;
+        let affected =
+            promote_asset_path_tx(&mut tx, hash, dead_rel_path, survivor_rel_path).await?;
+        if affected > 0 {
+            tx.commit().await?;
+        }
+        Ok(affected)
+    }
+
+    /// 当主路径 `primary_rel_path` 存活，但某个次要物理副本路径 `dead_rel_path` 已被删除时，
+    /// 将该次要路径上的设备来源归并到主路径并清理失效路径记录。
+    pub async fn prune_dead_source_path(
+        &self,
+        hash: &[u8],
+        dead_rel_path: &str,
+        primary_rel_path: &str,
+    ) -> Result<u64> {
+        if dead_rel_path == primary_rel_path {
+            return Ok(0);
+        }
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query(
+            "INSERT INTO asset_source (
+                 hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+             )
+             SELECT hash, ?1, src_device, file_name, source_kind, source_album, added_at
+             FROM asset_source
+             WHERE hash = ?2 AND rel_path = ?3
+             ON CONFLICT(hash, src_device, rel_path) DO UPDATE
+               SET source_album = COALESCE(asset_source.source_album, excluded.source_album),
+                   added_at = MIN(asset_source.added_at, excluded.added_at)",
+        )
+        .bind(primary_rel_path)
+        .bind(hash)
+        .bind(dead_rel_path)
+        .execute(&mut *tx)
+        .await?;
+
+        let del = sqlx::query("DELETE FROM asset_source WHERE hash = ?1 AND rel_path = ?2")
+            .bind(hash)
+            .bind(dead_rel_path)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(del.rows_affected())
+    }
+
+    /// 幂等写入或更新一条 Live Photo / Motion Photo 配对关系。
+    pub async fn upsert_asset_pair(&self, pair: &AssetPair) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO asset_pair (
+                 pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(primary_hash, companion_hash) DO UPDATE
+               SET pair_kind = excluded.pair_kind,
+                   src_device = excluded.src_device",
+        )
+        .bind(&pair.pair_id)
+        .bind(pair.pair_kind.as_str())
+        .bind(&pair.primary_hash)
+        .bind(&pair.companion_hash)
+        .bind(&pair.src_device)
+        .bind(pair.created_at)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_pair_by_primary(&self, primary_hash: &[u8]) -> Result<Option<AssetPair>> {
+        let row = sqlx::query(
+            "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             FROM asset_pair
+             WHERE primary_hash = ?1
+             ORDER BY created_at ASC
+             LIMIT 1",
+        )
+        .bind(primary_hash)
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(|r| pair_from_row(&r)).transpose()
+    }
+
+    pub async fn get_pair_by_companion(&self, companion_hash: &[u8]) -> Result<Option<AssetPair>> {
+        let row = sqlx::query(
+            "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             FROM asset_pair
+             WHERE companion_hash = ?1
+             ORDER BY created_at ASC
+             LIMIT 1",
+        )
+        .bind(companion_hash)
+        .fetch_optional(self.pool())
+        .await?;
+        row.map(|r| pair_from_row(&r)).transpose()
+    }
+
+    pub async fn delete_asset_pair(&self, pair_id: &str) -> Result<u64> {
+        Ok(sqlx::query("DELETE FROM asset_pair WHERE pair_id = ?1")
+            .bind(pair_id)
+            .execute(self.pool())
+            .await?
+            .rows_affected())
+    }
+}
+
+pub(crate) async fn record_source_delivery_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    s: &AssetSource,
+) -> Result<bool> {
+    let normalized_album = s
+        .source_album
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+
+    sqlx::query(
+        "INSERT INTO asset_source (
+             hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(hash, src_device, rel_path) DO UPDATE
+           SET file_name = excluded.file_name,
+               source_kind = excluded.source_kind,
+               source_album = COALESCE(excluded.source_album, asset_source.source_album),
+               added_at = MIN(asset_source.added_at, excluded.added_at)",
+    )
+    .bind(&s.hash)
+    .bind(&s.rel_path)
+    .bind(&s.src_device)
+    .bind(&s.file_name)
+    .bind(&s.source_kind)
+    .bind(normalized_album)
+    .bind(s.added_at)
+    .execute(&mut **tx)
+    .await?;
+
+    if let Some(album_key) = normalized_album {
+        ensure_source_album_item_tx(tx, &s.src_device, album_key, &s.hash, s.added_at).await
+    } else {
+        Ok(false)
+    }
+}
+
+pub(crate) async fn promote_asset_path_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    hash: &[u8],
+    dead_rel_path: &str,
+    survivor_rel_path: &str,
+) -> Result<u64> {
+    let res = sqlx::query("UPDATE asset SET rel_path = ?1 WHERE hash = ?2 AND rel_path = ?3")
+        .bind(survivor_rel_path)
+        .bind(hash)
+        .bind(dead_rel_path)
+        .execute(&mut **tx)
+        .await?;
+    let affected = res.rows_affected();
+    if affected > 0 && dead_rel_path != survivor_rel_path {
+        sqlx::query(
+            "INSERT INTO asset_source (
+                 hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+             )
+             SELECT hash, ?1, src_device, file_name, source_kind, source_album, added_at
+             FROM asset_source
+             WHERE hash = ?2 AND rel_path = ?3
+             ON CONFLICT(hash, src_device, rel_path) DO UPDATE
+               SET source_album = COALESCE(asset_source.source_album, excluded.source_album),
+                   added_at = MIN(asset_source.added_at, excluded.added_at)",
+        )
+        .bind(survivor_rel_path)
+        .bind(hash)
+        .bind(dead_rel_path)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query("DELETE FROM asset_source WHERE hash = ?1 AND rel_path = ?2")
+            .bind(hash)
+            .bind(dead_rel_path)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(affected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AlbumKind, Asset};
+
+    fn make_asset(n: u8, rel_path: &str, dev: u8) -> Asset {
+        let mut hash = vec![0u8; 32];
+        hash[0] = n;
+        Asset {
+            hash,
+            rel_path: rel_path.into(),
+            media_type: "image/jpeg".into(),
+            bytes: 4096,
+            taken_at: Some(1_700_000_000_000),
+            width: Some(3024),
+            height: Some(4032),
+            src_device: vec![dev; 32],
+            added_at: 1_700_000_000_000,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_delivery_records_multiple_devices_and_source_albums_atomically() {
+        let db = Db::open_in_memory().await.unwrap();
+        let a = make_asset(1, "originals/aabbccdd/2026/11/IMG_0001.jpg", 0x11);
+        db.insert_asset(&a).await.unwrap();
+
+        // 设备 A 首次上传（普通图库，无来源相册）
+        let changed_a = db
+            .record_source_delivery(&AssetSource {
+                hash: a.hash.clone(),
+                rel_path: a.rel_path.clone(),
+                src_device: vec![0x11; 32],
+                file_name: "IMG_0001.jpg".into(),
+                source_kind: "library".into(),
+                source_album: None,
+                added_at: 100,
+            })
+            .await
+            .unwrap();
+        assert!(!changed_a, "无 source_album 不得产生相册变更");
+        assert_eq!(db.albums_rev().await.unwrap(), 0);
+
+        // 设备 B 上传相同 hash（去重命中，物理路径仍指主 rel_path，但携带来源相册「京都秋日」）
+        let changed_b = db
+            .record_source_delivery(&AssetSource {
+                hash: a.hash.clone(),
+                rel_path: a.rel_path.clone(),
+                src_device: vec![0x22; 32],
+                file_name: "DSC_9981.jpg".into(),
+                source_kind: "folder".into(),
+                source_album: Some("京都秋日".into()),
+                added_at: 200,
+            })
+            .await
+            .unwrap();
+        assert!(
+            changed_b,
+            "首次为 (dev B, 京都秋日) 建来源相册应推进 albums_rev"
+        );
+        assert_eq!(db.albums_rev().await.unwrap(), 1);
+
+        // 重复重放同一条交图记录必须完全幂等（不新建重复相册，也不递增 albums_rev）
+        let replay = db
+            .record_source_delivery(&AssetSource {
+                hash: a.hash.clone(),
+                rel_path: a.rel_path.clone(),
+                src_device: vec![0x22; 32],
+                file_name: "DSC_9981.jpg".into(),
+                source_kind: "folder".into(),
+                source_album: Some("京都秋日".into()),
+                added_at: 250,
+            })
+            .await
+            .unwrap();
+        assert!(!replay);
+        assert_eq!(db.albums_rev().await.unwrap(), 1);
+
+        // asset 表仍只有 1 行（1x），asset_source 记录了 A 与 B 两台设备的来源事实
+        assert_eq!(db.count_assets().await.unwrap(), 1);
+        let sources = db.list_asset_sources(&a.hash).await.unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[0].src_device, vec![0x11; 32]);
+        assert_eq!(sources[1].src_device, vec![0x22; 32]);
+        assert_eq!(sources[1].source_album.as_deref(), Some("京都秋日"));
+
+        let albums = db.list_albums().await.unwrap();
+        assert_eq!(albums.len(), 1);
+        assert_eq!(albums[0].kind, AlbumKind::Source);
+        assert_eq!(albums[0].owner_device.as_deref(), Some(&[0x22u8; 32][..]));
+        assert_eq!(albums[0].source_key.as_deref(), Some("京都秋日"));
+        let visible = db.list_album_assets(&albums[0].album_id).await.unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].hash, a.hash);
+    }
+
+    #[tokio::test]
+    async fn promote_asset_path_migrates_logical_sources_from_dead_primary() {
+        let db = Db::open_in_memory().await.unwrap();
+        let primary = "originals/dev1/2026/11/a.jpg";
+        let backup_copy = "originals/manual-copy/a_copy.jpg";
+        let a = make_asset(2, primary, 0x11);
+        db.insert_asset(&a).await.unwrap();
+
+        // 设备 0x11 与去重命中的设备 0x22 都挂在原主路径 primary 下；
+        // 同时用户在磁盘另一个目录手动拷了一份同内容物理副本 backup_copy（设备 0x99 本机收编）。
+        db.record_source_delivery(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: primary.into(),
+            src_device: vec![0x11; 32],
+            file_name: "a.jpg".into(),
+            source_kind: "library".into(),
+            source_album: None,
+            added_at: 100,
+        })
+        .await
+        .unwrap();
+        db.record_source_delivery(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: primary.into(),
+            src_device: vec![0x22; 32],
+            file_name: "from_mom.jpg".into(),
+            source_kind: "picked".into(),
+            source_album: Some("家庭精选".into()),
+            added_at: 150,
+        })
+        .await
+        .unwrap();
+        db.upsert_asset_source(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: backup_copy.into(),
+            src_device: vec![0x99; 32],
+            file_name: "a_copy.jpg".into(),
+            source_kind: "library".into(),
+            source_album: None,
+            added_at: 200,
+        })
+        .await
+        .unwrap();
+
+        // 原主路径被删，晋升 backup_copy 为新主路径
+        let updated = db
+            .promote_asset_path(&a.hash, primary, backup_copy)
+            .await
+            .unwrap();
+        assert_eq!(updated, 1);
+
+        let after = db.get_asset(&a.hash).await.unwrap().unwrap();
+        assert_eq!(after.rel_path, backup_copy);
+
+        // 挂在旧路径上的 0x11 和 0x22 逻辑来源全部迁移到了新存活路径，且无任何残留死路径
+        let sources = db.list_asset_sources(&a.hash).await.unwrap();
+        assert_eq!(sources.len(), 3);
+        assert!(sources.iter().all(|s| s.rel_path == backup_copy));
+        assert!(sources.iter().any(
+            |s| s.src_device == vec![0x22; 32] && s.source_album.as_deref() == Some("家庭精选")
+        ));
+    }
+
+    #[tokio::test]
+    async fn asset_pair_cascades_when_either_asset_is_deleted() {
+        let db = Db::open_in_memory().await.unwrap();
+        let still = make_asset(10, "originals/dev/IMG_0010.HEIC", 0x11);
+        let mut video = make_asset(11, "originals/dev/IMG_0010.MOV", 0x11);
+        video.media_type = "video/quicktime".into();
+        video.duration_ms = Some(1800);
+        db.insert_asset(&still).await.unwrap();
+        db.insert_asset(&video).await.unwrap();
+
+        let pair = AssetPair {
+            pair_id: "pair-0010".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: still.hash.clone(),
+            companion_hash: video.hash.clone(),
+            src_device: vec![0x11; 32],
+            created_at: 500,
+        };
+        db.upsert_asset_pair(&pair).await.unwrap();
+        assert_eq!(
+            db.get_pair_by_primary(&still.hash).await.unwrap(),
+            Some(pair.clone())
+        );
+        assert_eq!(
+            db.get_pair_by_companion(&video.hash).await.unwrap(),
+            Some(pair)
+        );
+
+        // 删除伴随视频后，配对关系随 ON DELETE CASCADE 自动解除
+        db.delete_asset(&video.hash).await.unwrap();
+        assert_eq!(db.get_pair_by_primary(&still.hash).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stale_promote_asset_path_never_overwrites_newer_primary_or_sources() {
+        let db = Db::open_in_memory().await.unwrap();
+        let old_primary = "originals/dev1/2026/11/old.jpg";
+        let newer_primary = "originals/dev1/2026/11/newer.jpg";
+        let stale_cand = "originals/dev1/2026/11/stale_cand.jpg";
+        let a = make_asset(20, old_primary, 0x11);
+        db.insert_asset(&a).await.unwrap();
+        db.record_source_delivery(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: old_primary.into(),
+            src_device: vec![0x11; 32],
+            file_name: "old.jpg".into(),
+            source_kind: "library".into(),
+            source_album: Some("旅行".into()),
+            added_at: 100,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            db.promote_asset_path(&a.hash, old_primary, newer_primary)
+                .await
+                .unwrap(),
+            1
+        );
+        // 迟到的旧对账拿着已过期的 `old_primary` 试图晋升 `stale_cand`，必须因主路径不匹配返回 0：
+        assert_eq!(
+            db.promote_asset_path(&a.hash, old_primary, stale_cand)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.get_asset(&a.hash).await.unwrap().unwrap().rel_path,
+            newer_primary
+        );
+        let sources = db.list_asset_sources(&a.hash).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].rel_path, newer_primary);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_update_asset_rel_path_moves_sources_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("index.sqlite")).await.unwrap();
+        let start = "originals/p0.jpg";
+        let a = make_asset(21, start, 0x11);
+        db.insert_asset(&a).await.unwrap();
+        db.record_source_delivery(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: start.into(),
+            src_device: vec![0x11; 32],
+            file_name: "p0.jpg".into(),
+            source_kind: "library".into(),
+            source_album: Some("家庭".into()),
+            added_at: 100,
+        })
+        .await
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 1..=8 {
+            let db_c = db.clone();
+            let h = a.hash.clone();
+            handles.push(tokio::spawn(async move {
+                db_c.update_asset_rel_path(&h, &format!("originals/p{idx}.jpg"))
+                    .await
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), 1);
+        }
+
+        let final_rel = db.get_asset(&a.hash).await.unwrap().unwrap().rel_path;
+        let sources = db.list_asset_sources(&a.hash).await.unwrap();
+        assert_eq!(sources.len(), 1, "并发改路径绝不能留下旧路径残影");
+        assert_eq!(sources[0].rel_path, final_rel);
+        db.close().await;
+    }
+}

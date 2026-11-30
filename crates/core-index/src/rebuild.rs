@@ -33,9 +33,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use storage::{Asset, AuditEntry, Db};
+use storage::{Asset, AssetSource, AuditEntry, Db};
 
-use crate::{ingest, IndexError, ResidueSweep, Result};
+use crate::{
+    albums_snapshot::restore_albums_from_snapshot_if_empty, ingest, IndexError, ResidueSweep,
+    Result,
+};
 
 /// What a rebuild did. `duplicates` counts extra on-disk copies of content
 /// already indexed this run — the first path (lexicographic) wins the row.
@@ -72,6 +75,11 @@ pub async fn rebuild(db: &Db, library_root: &Path, local_node_id: &[u8]) -> Resu
     db.clear_assets().await?;
 
     let scan = index_missing_files(db, library_root, local_node_id).await?;
+    // #2149：若删过 index.sqlite（或新机首次开库）导致 album 表为空，从库盘 .ppf/albums.json
+    // 自动恢复相册、条目与 albums_rev；若只是原地 rebuild，album_item 未设外键级联本就保留，
+    // count_albums > 0 时此步 O(1) 幂等跳过。
+    restore_albums_from_snapshot_if_empty(db, library_root).await?;
+
     let report = RebuildReport {
         indexed: scan.inserted,
         duplicates: scan.skipped,
@@ -185,7 +193,39 @@ async fn index_missing_files(
             continue;
         }
         let hash = crate::hash_file(path)?;
-        if db.get_asset(&hash).await?.is_some() {
+        let rel_path = rel_path_of(library_root, path)?;
+        let src_device = device_of(&rel_path, local_node_id);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unnamed.bin".into());
+        let now_ms = unix_ms_now();
+        if let Some(existing) = db.get_asset(&hash).await? {
+            let primary_alive = library_root.join(&existing.rel_path).exists();
+            if !primary_alive {
+                // WATCH-03 / 多副本兜底：索引里记录的原主路径已不在磁盘上，而本次扫描发现了存活同内容路径，
+                // 直接将存活路径晋升为新主路径（并保留原主路径上的逻辑来源记录），无需先删行再插行。
+                db.promote_asset_path(&hash, &existing.rel_path, &rel_path)
+                    .await?;
+            }
+            // 若该路径就是主路径（或刚由失联主路径晋升而来），沿用 `existing.src_device` 幂等兜底，
+            // 避免每小时 `adopt_orphans` 用路径推断出的 `local_node_id` 污染已入库资产的设备归属；
+            // 仅当原主路径仍存活且 `rel_path != existing.rel_path`（确为第二份物理副本）时按路径登记副本来历。
+            let recorded_device = if primary_alive && existing.rel_path != rel_path {
+                src_device
+            } else {
+                existing.src_device
+            };
+            db.upsert_asset_source(&AssetSource {
+                hash: hash.to_vec(),
+                rel_path,
+                src_device: recorded_device,
+                file_name,
+                source_kind: "library".into(),
+                source_album: None,
+                added_at: now_ms,
+            })
+            .await?;
             skipped += 1;
             continue;
         }
@@ -193,7 +233,6 @@ async fn index_missing_files(
             path: path.clone(),
             source,
         })?;
-        let rel_path = rel_path_of(library_root, path)?;
         // IDX-03: 与 `ingest.rs` 逐字同一口径的 header-only probe。这里曾经
         // 硬写 `None`，而同一个插入块里的 `taken_at` 是实算的——于是所有经
         // adopt/rebuild 入库的行（手放进 originals/ 的文件、索引丢失后被重新
@@ -224,19 +263,46 @@ async fn index_missing_files(
                 taken_at: Some(ingest::taken_at_ms(path, None)?),
                 width,
                 height,
-                src_device: device_of(&rel_path, local_node_id),
-                added_at: unix_ms_now(),
+                src_device: src_device.clone(),
+                added_at: now_ms,
                 thumb_state: 0,
+                duration_ms: None,
+                thumbhash: None,
+                meta_state: 0,
             })
             .await;
         match insert {
-            Ok(()) => inserted += 1,
+            Ok(()) => {
+                db.upsert_asset_source(&AssetSource {
+                    hash: hash.to_vec(),
+                    rel_path,
+                    src_device,
+                    file_name,
+                    source_kind: "library".into(),
+                    source_album: None,
+                    added_at: now_ms,
+                })
+                .await?;
+                inserted += 1;
+            }
             // IDX-01: `insert_asset` 撞主键就报错（它的契约是"重复 = 逻辑
             // bug"），对一次性的 rebuild 成立，但 adopt 要和 ingest 长期
             // 并存——`get_asset` 与 insert 之间真有窗口。窗口输了不是错误，
             // 是"别人先落库了"，按跳过处理；**只有确认对方真的落了行才
             // 咽下这个错**，否则原样上抛，不拿竞态当万能借口。
-            Err(_) if db.get_asset(&hash).await?.is_some() => skipped += 1,
+            Err(_) if db.get_asset(&hash).await?.is_some() => {
+                db.upsert_asset_source(&AssetSource {
+                    hash: hash.to_vec(),
+                    rel_path,
+                    src_device,
+                    file_name,
+                    source_kind: "library".into(),
+                    source_album: None,
+                    added_at: now_ms,
+                })
+                .await?;
+                skipped += 1;
+            }
             Err(e) => return Err(e.into()),
         }
     }
