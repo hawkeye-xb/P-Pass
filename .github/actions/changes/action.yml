@@ -5,7 +5,7 @@ description: >-
 
 # 为什么从触发层挪到 job 层：被 workflow 级 `paths` 过滤掉的 workflow 根本不汇报状态，
 # 设成必过项就永久 Pending（CI-07 #189）。job 级 `if:` 跳过会汇报 skipped，对必过项算通过，
-# 所以既按需又挡得住。真正挡人的是每条 lane 末尾 `if: always()` 的汇总 job（tools/ci-gate.sh）。
+# 所以既按需又挡得住。真正挡人的是每条 lane 末尾 `if: ${{ !cancelled() }}` 的汇总 job（tools/ci-gate.sh）。
 #
 # 口径：
 #   - 优先使用 `lane`（委托统一依赖图引擎 `tools/ci/impact.py`，自测 `tools/test-ci-impact.py`）；

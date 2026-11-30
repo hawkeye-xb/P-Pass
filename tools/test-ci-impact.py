@@ -151,10 +151,6 @@ def _build_synthetic_repo(root: Path) -> None:
         "      - uses: ./.github/actions/changes\n"
         "        with:\n"
         "          lane: docs\n"
-        "  acceptance-gate:\n"
-        "    if: ${{ github.event_name == 'pull_request' }}\n"
-        "    steps:\n"
-        "      - run: echo acceptance\n"
         "  docs:\n"
         "    needs: changes\n"
         "    if: ${{ !cancelled() && needs.changes.outputs.run != 'false' }}\n"
@@ -384,7 +380,7 @@ class ImpactEngineTests(unittest.TestCase):
                 tmp / ".github/workflows/ci-docs.yml",
                 _read(tmp / ".github/workflows/ci-docs.yml")
                 .replace("  flow-tests:\n", "  flow-tests-renamed:\n", 1)
-                .replace("  acceptance-gate:\n", "  acceptance-gate-renamed:\n", 1),
+                .replace("  docs:\n", "  docs-renamed:\n", 1),
             )
             self.assertTrue(impact.decide_ci("docs-flow", [".coderabbit.yaml"], tmp, graph=g2)[0])
             self.assertTrue(impact.decide_ci("docs", [f"crates/proto/src/lib.{EXT_RS}"], tmp, graph=g2)[0])

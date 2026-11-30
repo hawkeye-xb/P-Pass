@@ -439,6 +439,199 @@ class CleanFlowEngineTests(unittest.TestCase):
         self.assertIn("bounds.height > 0", prompt)
         self.assertIn("[阻断]", prompt)
 
+    def test_9_pr_watch_cancelled_does_not_poison_failed_dedup_key(self) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="v3_prwatch_cancel_"))
+        try:
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir()
+            state_file = tmp / "watch.state"
+            scenario_file = tmp / "scenario.json"
+
+            fake_gh = bin_dir / "fake-gh"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "sc = json.loads(pathlib.Path(os.environ['PW_SCENARIO']).read_text(encoding='utf-8'))\n"
+                "poll_f = pathlib.Path(os.environ['PW_POLL'])\n"
+                "poll = int(poll_f.read_text(encoding='utf-8')) if poll_f.is_file() else 0\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['pr', 'list']:\n"
+                "    poll += 1\n"
+                "    poll_f.write_text(str(poll), encoding='utf-8')\n"
+                "    polls = sc.get('polls') or [sc]\n"
+                "    cur = polls[min(poll - 1, len(polls) - 1)]\n"
+                "    sys.stdout.write(json.dumps(cur.get('open', []), ensure_ascii=False))\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['pr', 'view']:\n"
+                "    pr = str(args[2])\n"
+                "    polls = sc.get('polls') or [sc]\n"
+                "    cur = polls[min(max(poll - 1, 0), len(polls) - 1)]\n"
+                "    row = (cur.get('views') or {}).get(pr)\n"
+                "    if row is None:\n"
+                "        for r in cur.get('open', []):\n"
+                "            if str(r['number']) == pr:\n"
+                "                row = r\n"
+                "                break\n"
+                "    if row is not None:\n"
+                "        sys.stdout.write(json.dumps(row, ensure_ascii=False))\n"
+                "        sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+
+            fake_status = bin_dir / "fake-status"
+            fake_status.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "sc = json.loads(pathlib.Path(os.environ['PW_SCENARIO']).read_text(encoding='utf-8'))\n"
+                "poll_f = pathlib.Path(os.environ['PW_POLL'])\n"
+                "poll = int(poll_f.read_text(encoding='utf-8')) if poll_f.is_file() else 1\n"
+                "polls = sc.get('polls') or [sc]\n"
+                "cur = polls[min(max(poll - 1, 0), len(polls) - 1)]\n"
+                "st = cur['status'][str(sys.argv[1])]\n"
+                "sys.stdout.write(st['out'])\n"
+                "sys.exit(int(st['rc']))\n",
+                encoding="utf-8",
+            )
+            fake_status.chmod(0o755)
+
+            poll_file = tmp / "poll.idx"
+            env = {
+                **os.environ,
+                "PPASS_HOOK_REPO": "o/r",
+                "PR_WATCH_GH_BIN": str(fake_gh),
+                "PR_WATCH_STATUS_BIN": str(fake_status),
+                "PW_SCENARIO": str(scenario_file),
+                "PW_POLL": str(poll_file),
+            }
+            watch_sh = str(ROOT / "tools/flow/pr-watch.sh")
+
+            # 1) 并发取消（纯 CANCELLED）：不得写入 <pr>:<sha>:failed
+            scenario_file.write_text(
+                json.dumps(
+                    {
+                        "open": [{"number": 910, "title": "ci: cancel test", "headRefOid": "sha910a", "state": "OPEN"}],
+                        "status": {
+                            "910": {
+                                "rc": 1,
+                                "out": (
+                                    "PR #910 ci: cancel test\n"
+                                    "  https://github.com/o/r/pull/910\n\n"
+                                    "检查：未过 1，进行中 0\n"
+                                    "  ✗ CI Docs gate（CANCELLED）https://example.invalid/1\n\n"
+                                    "未解决的评审线程：0\n\n"
+                                    "冲突：无\n自动合入：已开（SQUASH）\n\n"
+                                    "合不进去：1 个检查没过\n"
+                                ),
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            r1 = subprocess.run(
+                ["bash", watch_sh, "--interval", "0", "--state-file", str(state_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r1.returncode, 1, r1.stdout + r1.stderr)
+            self.assertIn("[CANCELLED]", r1.stdout)
+            state_txt = state_file.read_text(encoding="utf-8") if state_file.is_file() else ""
+            self.assertNotIn("910:sha910a:failed", state_txt, f"并发取消误记为 failed：{state_txt}")
+
+            # 2) 同一 SHA 后续真实失败：必须仍能唤醒退出 1 并记入 <pr>:<sha>:failed
+            poll_file.unlink(missing_ok=True)
+            scenario_file.write_text(
+                json.dumps(
+                    {
+                        "polls": [
+                            {
+                                "open": [{"number": 910, "title": "ci: cancel test", "headRefOid": "sha910a", "state": "OPEN"}],
+                                "status": {
+                                    "910": {
+                                        "rc": 1,
+                                        "out": (
+                                            "PR #910 ci: cancel test\n"
+                                            "  https://github.com/o/r/pull/910\n\n"
+                                            "检查：未过 1，进行中 0\n"
+                                            "  ✗ CI Rust gate（FAILURE）https://example.invalid/2\n\n"
+                                            "未解决的评审线程：0\n\n"
+                                            "冲突：无\n自动合入：已开（SQUASH）\n\n"
+                                            "合不进去：1 个检查没过\n"
+                                        ),
+                                    }
+                                },
+                            },
+                            {
+                                "open": [],
+                                "views": {
+                                    "910": {"number": 910, "title": "ci: cancel test", "headRefOid": "sha910a", "state": "MERGED"}
+                                },
+                                "status": {"910": {"rc": 0, "out": "PR #910 ci: cancel test\n✅ 已合入\n"}},
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            r2 = subprocess.run(
+                ["bash", watch_sh, "--interval", "0", "--state-file", str(state_file)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r2.returncode, 1, r2.stdout + r2.stderr)
+            self.assertIn("[FAILED]", r2.stdout)
+            self.assertIn("910:sha910a:failed", r2.stdout)
+            self.assertIn("910:sha910a:failed", state_file.read_text(encoding="utf-8").splitlines())
+
+            # 3) 混有 CANCELLED 与真实 FAILURE / 未解决线程时，仍记为 failed
+            poll_file.unlink(missing_ok=True)
+            scenario_file.write_text(
+                json.dumps(
+                    {
+                        "open": [{"number": 911, "title": "fix: CANCELLED text in title", "headRefOid": "sha911a", "state": "OPEN"}],
+                        "status": {
+                            "911": {
+                                "rc": 1,
+                                "out": (
+                                    "PR #911 fix: CANCELLED text in title\n"
+                                    "  https://github.com/o/r/pull/911\n\n"
+                                    "检查：未过 2，进行中 0\n"
+                                    "  ✗ CI Docs gate（CANCELLED）https://example.invalid/3\n"
+                                    "  ✗ CI Rust gate（FAILURE）https://example.invalid/4\n\n"
+                                    "未解决的评审线程：1\n"
+                                    "  PRRT_1  foo.sh:1  @bot\n"
+                                    "      ✗ CI Docs gate（CANCELLED）\n\n"
+                                    "冲突：无\n自动合入：没开\n\n"
+                                    "合不进去：2 个检查没过；1 条评审线程没解决\n"
+                                ),
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            r3 = subprocess.run(
+                ["bash", watch_sh, "--interval", "0", "--state-file", str(state_file), "911"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r3.returncode, 1, r3.stdout + r3.stderr)
+            self.assertIn("[FAILED]", r3.stdout)
+            self.assertIn("911:sha911a:failed", state_file.read_text(encoding="utf-8").splitlines())
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

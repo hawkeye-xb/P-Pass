@@ -118,11 +118,11 @@ jobs:
           path: ~/.gradle/wrapper/dists
           key: ${{ steps.gradle-dist.outputs.key }}
 
-  # #1187：分支保护只要求这一条。`if: always()` 必不可少——没有它，上游一红本 job 就被跳过，
-  # 而 skipped 对必过项算通过，等于没设门。判定见 tools/ci-gate.sh。
+  # #1187 / #2130：分支保护只要求这一条。`!cancelled()` 必不可少——上游失败时仍执行汇总
+  # （skipped 对必过项算通过），不用 `always()` 是为了避免并发取消时把 cancelled 判成假红。判定见 tools/ci-gate.sh。
   gate:
     name: CI Android gate
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [changes, android]
     runs-on: ubuntu-latest
     timeout-minutes: 5

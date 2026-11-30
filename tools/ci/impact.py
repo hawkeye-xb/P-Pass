@@ -625,7 +625,7 @@ def _lane_workflow_slices(lane: str, repo_root: Path) -> tuple[dict[str, str], b
         "android": [(".github/workflows/ci-android.yml", None)],
         "ios": [(".github/workflows/ci-ios.yml", None)],
         "ios-ffi": [(".github/workflows/ci-ios.yml", ("changes", "ios-ffi", "gate"))],
-        "docs": [(".github/workflows/ci-docs.yml", ("changes", "acceptance-gate", "docs", "gate"))],
+        "docs": [(".github/workflows/ci-docs.yml", ("changes", "docs", "gate"))],
         "docs-flow": [(".github/workflows/ci-docs.yml", ("changes", "flow-tests", "gate"))],
     }
     slices: dict[str, str] = {}

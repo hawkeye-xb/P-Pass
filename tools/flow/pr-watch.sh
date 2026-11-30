@@ -187,6 +187,50 @@ sleep_interval() {
   sleep "${INTERVAL}"
 }
 
+is_pure_cancelled_status() {
+  python3 -B -I -c '
+import re, sys
+
+text = sys.stdin.read()
+lines = text.splitlines()
+
+# 1. 若有「合不进去：…」行，只允许「N 个检查没过」与等待类提示；有任何其它真实卡点则不算纯取消
+for line in lines:
+    if line.startswith("合不进去："):
+        parts = [p.strip() for p in line[len("合不进去："):].split("；") if p.strip()]
+        for p in parts:
+            if re.fullmatch(r"\d+\s+个检查没过", p):
+                continue
+            if (
+                re.fullmatch(r"\d+\s+个检查还在跑", p)
+                or "没算出来" in p
+                or "还没有检查" in p
+                or "超过 100 个" in p
+            ):
+                continue
+            sys.exit(1)
+
+# 2. 只解析「检查：…」段落内的失败项行，避免被 PR 标题或评审评论里的 CANCELLED 字样误导
+has_check_hdr = any(l.startswith("检查：") for l in lines)
+in_checks = not has_check_hdr
+conclusions = []
+for line in lines:
+    if has_check_hdr:
+        if line.startswith("检查："):
+            in_checks = True
+            continue
+        if in_checks and re.match(r"^(?:未解决的评审线程|冲突|自动合入|合不进去|暂无卡点|✅)", line):
+            in_checks = False
+    if not in_checks:
+        continue
+    m = re.match(r"^\s*✗\s+.+（([A-Z_]+)）(?:\s|$|https?://)", line)
+    if m:
+        conclusions.append(m.group(1))
+
+sys.exit(0 if conclusions and all(c == "CANCELLED" for c in conclusions) else 1)
+'
+}
+
 TRACKED_PRS=""
 EXPLICIT_MODE=0
 if [ -n "${EXPLICIT_PRS}" ]; then
@@ -351,6 +395,9 @@ EOF_POST
         if [ "${gh_state}" = "CLOSED" ]; then
           ev_status="closed"
           ev_label="CLOSED"
+        elif printf '%s\n' "${status_out}" | is_pure_cancelled_status; then
+          ev_status="cancelled"
+          ev_label="CANCELLED"
         fi
         key="${pr}:${sha}:${ev_status}"
         if has_key "${key}"; then
