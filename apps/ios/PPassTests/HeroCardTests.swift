@@ -211,6 +211,7 @@ final class HeroCardTests: XCTestCase {
     func testHeroProgressRowHeightIsStableAcrossIdleAndBusyStatesAndExpandsAt1_5x() throws {
         let safeApp = makeHeroApp(state: .idle, pending: 0)
         let pendingApp = makeHeroApp(state: .idle, pending: 20)
+        let pausedApp = makeHeroApp(state: .paused, pending: 20)
         let preparingApp = makeHeroApp(state: .running, pending: 20, currentFile: nil)
         let sendingApp = makeHeroApp(
             state: .running,
@@ -222,11 +223,13 @@ final class HeroCardTests: XCTestCase {
 
         XCTAssertEqual(HomeProjection.statusLine(safeApp.uiState, pendingK: safeApp.triplet?.k ?? 0), .allSafe)
         XCTAssertEqual(HomeProjection.statusLine(pendingApp.uiState, pendingK: pendingApp.triplet?.k ?? 0), .pending(20))
+        XCTAssertEqual(HomeProjection.statusLine(pausedApp.uiState, pendingK: pausedApp.triplet?.k ?? 0), .paused)
         XCTAssertEqual(preparingApp.uiState, .preparing)
         XCTAssertEqual(sendingApp.uiState, .sending(done: 12, total: 31, currentFile: "IMG_4821.HEIC"))
 
         let safe = try measureHeroLayout(app: safeApp, sizeCategory: .large)
         let pending = try measureHeroLayout(app: pendingApp, sizeCategory: .large)
+        let paused = try measureHeroLayout(app: pausedApp, sizeCategory: .large)
         let preparing = try measureHeroLayout(app: preparingApp, sizeCategory: .large)
         let sending = try measureHeroLayout(app: sendingApp, sizeCategory: .large)
 
@@ -234,20 +237,41 @@ final class HeroCardTests: XCTestCase {
                        "AllSafe(\(safe.cellHeight)) 与 Sending(\(sending.cellHeight)) 英雄卡高度必须一致")
         XCTAssertEqual(pending.cellHeight, sending.cellHeight, accuracy: 1.0,
                        "Pending(\(pending.cellHeight)) 与 Sending(\(sending.cellHeight)) 英雄卡高度必须一致")
+        XCTAssertEqual(paused.cellHeight, sending.cellHeight, accuracy: 1.0,
+                       "Paused(\(paused.cellHeight)) 与 Sending(\(sending.cellHeight)) 英雄卡高度必须一致")
         XCTAssertEqual(preparing.cellHeight, sending.cellHeight, accuracy: 1.0,
                        "Preparing(\(preparing.cellHeight)) 与 Sending(\(sending.cellHeight)) 英雄卡高度必须一致")
 
         let safeRow = try XCTUnwrap(safe.frames["hero_progress_row"], "AllSafe 缺 hero_progress_row 测量框：\(safe.frames.keys)")
         let pendingRow = try XCTUnwrap(pending.frames["hero_progress_row"], "Pending 缺 hero_progress_row 测量框：\(pending.frames.keys)")
+        let pausedRow = try XCTUnwrap(paused.frames["hero_progress_row"], "Paused 缺 hero_progress_row 测量框：\(paused.frames.keys)")
         let preparingRow = try XCTUnwrap(preparing.frames["hero_progress_row"], "Preparing 缺 hero_progress_row 测量框：\(preparing.frames.keys)")
         let sendingRow = try XCTUnwrap(sending.frames["hero_progress_row"], "Sending 缺 hero_progress_row 测量框：\(sending.frames.keys)")
         let line1_10x = try XCTUnwrap(sending.frames["hero_progress_line1"], "1.0× 缺 hero_progress_line1")
         let line2_10x = try XCTUnwrap(sending.frames["hero_progress_line2"], "1.0× 缺 hero_progress_line2")
+        let bar_10x = try XCTUnwrap(sending.frames["hero_progress_bar"], "1.0× 缺 hero_progress_bar")
+        let safeDivider = try XCTUnwrap(safe.frames["hero_divider"])
+        let safeIdle = try XCTUnwrap(safe.frames["hero_progress_idle_line"])
+        let safeCard = try XCTUnwrap(safe.frames["hero_card"])
 
-        XCTAssertGreaterThanOrEqual(sendingRow.height, 55.5, "进度行最小高度须 >= 56pt（实际=\(sendingRow.height)）")
+        XCTAssertGreaterThanOrEqual(sendingRow.height, 49.5, "进度行最小高度须 >= 50pt（实际=\(sendingRow.height)）")
+        XCTAssertLessThanOrEqual(sendingRow.height, 52.5, "进度行最小高度须收紧到 <= 52pt（实际=\(sendingRow.height)）")
         XCTAssertEqual(safeRow.height, sendingRow.height, accuracy: 1.0, "AllSafe 与 Sending 进度行自身高度必须一致")
         XCTAssertEqual(pendingRow.height, sendingRow.height, accuracy: 1.0, "Pending 与 Sending 进度行自身高度必须一致")
+        XCTAssertEqual(pausedRow.height, sendingRow.height, accuracy: 1.0, "Paused 与 Sending 进度行自身高度必须一致")
         XCTAssertEqual(preparingRow.height, sendingRow.height, accuracy: 1.0, "Preparing 与 Sending 进度行自身高度必须一致")
+        assertFrameContained("1.0× line1", line1_10x, in: sendingRow)
+        assertFrameContained("1.0× line2", line2_10x, in: sendingRow)
+        assertFrameContained("1.0× bar", bar_10x, in: sendingRow)
+
+        let cellBottomInset = (safe.cellHeight - safeCard.height) / 2.0
+        let safeTopGap = safeIdle.minY - safeDivider.maxY
+        let safeBottomGap = (safeCard.maxY + cellBottomInset) - safeIdle.maxY
+        XCTAssertLessThanOrEqual(safeCard.height, 154.0, "单行安全态卡片内容高度须收紧 <= 154pt（实际=\(safeCard.height)）")
+        XCTAssertLessThanOrEqual(safeTopGap, 29.0, "单行安全态分隔线到文字留白须 <= 29pt（实际=\(safeTopGap)）")
+        XCTAssertLessThanOrEqual(safeBottomGap, 32.5, "单行安全态文字到底边留白须 <= 32.5pt（实际=\(safeBottomGap)）")
+        XCTAssertLessThanOrEqual(abs(safeTopGap - safeBottomGap), 4.0,
+                                 "单行安全态上下留白须均衡（top=\(safeTopGap), bottom=\(safeBottomGap)）")
 
         // 1.5× 动态字号下直接量测进度行自身及其内部两行文字、进度条边界
         let scale15Trait = UITraitCollection(preferredContentSizeCategory: .accessibilityMedium)

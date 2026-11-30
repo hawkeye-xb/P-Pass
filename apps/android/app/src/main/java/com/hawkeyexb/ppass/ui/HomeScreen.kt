@@ -62,6 +62,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -264,9 +266,10 @@ internal fun HomeScreen(
         Surface(
             color = heroSurfaceBackground(heroTone),
             shape = RoundedCornerShape(PPSize.RadiusCard),
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().testTag("hero_card"),
         ) {
-            Column(Modifier.padding(20.dp)) {
+            val heroBottomPadding = if (!autoBackupRuleOn || !heroBlocked) 12.dp else 20.dp
+            Column(Modifier.padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = heroBottomPadding)) {
                 if (!autoBackupRuleOn) {
                     Text(stringResource(R.string.auto_backup_off_hero), color = PPColor.Ink, fontSize = 15.sp)
                 } else if (mixedAlbumIncomplete) {
@@ -340,7 +343,7 @@ internal fun HomeScreen(
 
                 if (!autoBackupRuleOn || !heroBlocked) {
                 Spacer(Modifier.height(14.dp))
-                HorizontalDivider(color = heroSurfaceDivider(heroTone))
+                HorizontalDivider(color = heroSurfaceDivider(heroTone), modifier = Modifier.testTag("hero_divider"))
                 Spacer(Modifier.height(12.dp))
 
                 Row(
@@ -351,12 +354,17 @@ internal fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
+                        androidx.compose.material3.ProvideTextStyle(
+                            LocalTextStyle.current.copy(
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                            ),
+                        ) {
                         if (busy) {
                             val slots = heroBusySlotsOf(line as StatusLine.Working, transferRow, transferProgress)
                             val textMaxLines = heroBusyTextMaxLines(slots)
                             Text(
                                 slots.fileNameOverride ?: workingText(line),
-                                fontSize = 13.5.sp, fontWeight = FontWeight.Medium,
+                                fontSize = 13.5.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium,
                                 color = PPColor.Ink60,
                                 maxLines = textMaxLines, minLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.testTag("hero_progress_line1"),
@@ -370,12 +378,12 @@ internal fun HomeScreen(
                                     HeroBusySecondLine.Kind.COUNT_ONLY ->
                                         stringResource(R.string.state_sending, slots.secondLine.done, slots.secondLine.total)
                                 },
-                                fontSize = 13.sp,
+                                fontSize = 13.sp, lineHeight = 18.sp,
                                 color = slots.secondLineColor,
                                 maxLines = textMaxLines, minLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.testTag("hero_progress_line2"),
                             )
-                            Spacer(Modifier.height(8.dp))
+                            Spacer(Modifier.height(6.dp))
                             val progress = transferProgress
                             // 没有进度时也占住同高的槽，忙碌块换行时卡片不跳动。
                             val barHeight = heroBusyProgressSlotHeight(slots)
@@ -414,10 +422,12 @@ internal fun HomeScreen(
                                 Text(
                                     idleLine,
                                     fontSize = 13.5.sp,
+                                    lineHeight = 19.sp,
                                     color = heroIdleLineColor(waitReason = waitReason, line = line, allSafeAllowed = allSafeAllowed),
-                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("hero_progress_idle_line"),
                                 )
                             }
+                        }
                         }
                     }
                     val heroAction = heroActionOf(state, connection)
