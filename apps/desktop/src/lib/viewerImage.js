@@ -10,7 +10,6 @@ export function createImageViewer({ call, convertFileSrc, onChange, scheduleRetr
   let frame = null;
   let cancelRetry;
   let generating = false;
-  let legacyReady = false;
 
   function show(kind, src) {
     frame = { kind, src };
@@ -25,9 +24,10 @@ export function createImageViewer({ call, convertFileSrc, onChange, scheduleRetr
       // 后台不可用时已有 1024 仍可读取。
     }
     if (!active) return;
-    if (reply?.placeholder === false) {
+    if (!reply?.placeholder && reply?.jpeg_base64) {
       generating = false;
-      show("generated", full);
+      // 直读未命中时用本次生成的预览，避免重读刚失败的 URL。
+      show("generated", `data:image/jpeg;base64,${reply.jpeg_base64}`);
     } else if (mayRetry && reply?.placeholder && reply.retry_after_ms > 0 &&
                reply.retry_after_ms <= GENERATION_WAIT_MS) {
       cancelRetry = scheduleRetry(reply.retry_after_ms, () => {
@@ -44,9 +44,6 @@ export function createImageViewer({ call, convertFileSrc, onChange, scheduleRetr
       if (full) show("initial", full);
       else show("failed");
     },
-    onLoad(loaded) {
-      if (active && frame === loaded && frame.kind === "legacy") legacyReady = true;
-    },
     onError(failed) {
       if (!active || frame !== failed) return;
       if (frame.kind === "initial") {
@@ -55,8 +52,7 @@ export function createImageViewer({ call, convertFileSrc, onChange, scheduleRetr
         else show("loading");
         return generate(true);
       }
-      if (frame.kind === "generated" && legacyReady) show("legacy", legacy);
-      else if (frame.kind === "legacy" || frame.kind === "generated") {
+      if (frame.kind === "legacy" || frame.kind === "generated") {
         show(generating ? "loading" : "failed");
       }
     },

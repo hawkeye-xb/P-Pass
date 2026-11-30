@@ -324,7 +324,7 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 
 ### 6.3 原图与设备目录
 
-- 桌面照片大图直接读 `ppf-thumb` 的 `1440` JPEG。缺档时先兼容已有 `1024`，同时通过 `thumb.get(1440)` 按需生成；新档落盘后清理旧档。`asset.original` 已退役，本机 IPC 不再返回原图字节。
+- 桌面照片大图直接读 `ppf-thumb` 的 `1440` JPEG。缺档时先兼容已有 `1024`，同时通过 `thumb.get(1440)` 按需生成并显示回包中的 JPEG；新档落盘后清理旧档，下次直接读取。`asset.original` 已退役，本机 IPC 不再返回原图字节。
 - 打开原图或在文件管理器中显示时，桌面壳凭 hash 通过 `asset.path` 取得库内原文件路径；系统打开额外校验照片文件名类型，前端不传路径。视频继续通过单文件 `asset://` 流式播放。
 - `device.folder`：返回 `{path, is_device_dir}`：`originals/<device_dir>` 存在则用它，否则 `originals/`，再否则库根。壳不自己拼存储路径。
 

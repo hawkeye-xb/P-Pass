@@ -2474,6 +2474,7 @@ dependencies = [
 name = "p-pass-desktop"
 version = "0.12.4"
 dependencies = [
+ "dunce",
  "interprocess",
  "platform",
  "qrcode",

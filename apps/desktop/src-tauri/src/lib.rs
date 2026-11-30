@@ -1802,11 +1802,17 @@ async fn reveal_asset(hash: String) -> Result<(), String> {
     .await?
 }
 
+fn open_asset_target(file: &std::path::Path) -> &std::path::Path {
+    dunce::simplified(file)
+}
+
 #[tauri::command]
 async fn open_asset(hash: String) -> Result<(), String> {
     off_main(move || {
         let file = resolve_asset_file(&hash, true)?;
-        tauri_plugin_opener::open_path(file, None::<&str>).map_err(|e| e.to_string())
+        // Windows 的默认应用 API 需要可兼容的路径；保留不能安全转换的路径。
+        tauri_plugin_opener::open_path(open_asset_target(&file), None::<&str>)
+            .map_err(|e| e.to_string())
     })
     .await?
 }
@@ -2386,6 +2392,29 @@ mod business_rules_table;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_asset_target_preserves_an_ordinary_path() {
+        let file = std::path::Path::new("photos/a.jpg");
+        assert_eq!(open_asset_target(file).as_os_str(), file.as_os_str());
+    }
+
+    #[test]
+    fn open_asset_target_simplifies_only_compatible_paths() {
+        use std::path::Path;
+
+        let (verbatim, expected) = platform::test_support::system_opener_path_example();
+        assert_eq!(
+            open_asset_target(verbatim).as_os_str(),
+            expected.as_os_str()
+        );
+        for file in [
+            Path::new(r"\\?\C:\photos\NUL.jpg"),
+            Path::new(r"\\?\UNC\server\share\a.jpg"),
+        ] {
+            assert_eq!(open_asset_target(file).as_os_str(), file.as_os_str());
+        }
+    }
+
     /// #1122：诊断包只写到用户选的绝对路径、`.zip` 结尾。
     #[test]
     fn diag_export_target_takes_only_an_absolute_zip_path() {
