@@ -1,14 +1,8 @@
-// DESK-14: 保持透明 Overlay 的视觉连续性；拖拽只交给两个 32px 的空 hit area。
+// 透明 Overlay 拖拽命中区测试（仅限两个 32px 空 hit area）。
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
-/**
- * 读源码前先把 CRLF 归一成 LF（#297）。
- *
- * 仓库里存的是 LF，但 core.autocrlf 让 Windows 检出成 CRLF；下面
- * `.titlebar-drag-region {\n  display: none;` 那条断言按 LF 写死了换行，
- * 不归一化就是同一份 CSS 在 Linux 上过、在 Windows 上挂。
- */
+// CRLF 归一成 LF，确保 Windows 检出下换行断言一致。
 function read(url) {
   return readFileSync(url, "utf8").replace(/\r\n/g, "\n");
 }

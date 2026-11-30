@@ -1,13 +1,5 @@
 // @vitest-environment jsdom
-//
-// #1045：两份向导视图共用的状态机（lib/wizardFlow.js）。视图级行为（红条文案、
-// 三步走完）由 wizardStartupFailure / i18nEnglish / wizardStep3Copy 挂真组件覆盖；
-// 这里直接测状态机本身：步骤流转、config 写入失败不前进、钩子失败同样不前进、
-// 就绪轮询与 onDone。
-//
-// 反证：把 toStep2 里 `await beforeStep2()` 挪到 catch 外面，「钩子抛错
-// 不得前进」必须红；把 finishSetup 的 onDone() 提到轮询前，「没就绪不 onDone」必须红；
-// toStep2 里调 write_config → 「前两步不写盘」红；finishSetup 先 start_daemon → 「先写后启」红。
+// 首启向导共用状态机（lib/wizardFlow.js）单元测试：步骤流转、校验失败回退、就绪轮询与 onDone。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createWizardFlow, stepBar, WIZARD_STEP_COUNT } from "./wizardFlow.js";
@@ -17,7 +9,6 @@ setLocale("zh");
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
-// #1150：选目录的系统对话框由壳弹（pick_library_dir），网页侧不再 import dialog 的 open。
 
 function make(over = {}) {
   const view = { step: 1, libraryDir: "", busy: false, error: "" };

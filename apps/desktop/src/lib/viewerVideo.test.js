@@ -1,4 +1,4 @@
-// MOB-47 视频查看器加载编排的回归锁（L2 审查三契约）。
+// 视频查看器加载编排测试（安全边界、回退路径与代际防竞态）。
 import { describe, expect, it } from "vitest";
 import * as viewerVideo from "./viewerVideo.js";
 const { loadVideoViewer, loadVideoThumbnail, handleVideoError } = viewerVideo;

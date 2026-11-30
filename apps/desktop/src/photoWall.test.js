@@ -1,12 +1,4 @@
-// 照片墙窗口对账的回归锁。
-//
-// 这个函数已经回归过两次：
-//   DESK-06（8/13）修"墙压根不失效"→ 整墙清空重拉
-//   8/17 去卡顿 → 换成增量合并，但只做了"插入新 hash"，于是
-//        ①只看第一页 ②已有条目不更新 ③删除不消失 三个口子一起开
-// 用户 2026-08-20 实测 186 张、拍摄时间跨 7 个月的库时全部撞上。
-//
-// 桌面端在此之前**零测试**，这是第一个。
+// 照片墙窗口对账单元测试。
 import { describe, expect, it } from "vitest";
 import { comparePhotoOrder, insertSorted, reconcilePhotoWall } from "./photoWall.js";
 

@@ -1,12 +1,5 @@
-// DESK-63 (#946): the desktop shell's view of the background service.
-//
-// The Rust side owns the state (`apps/desktop/src-tauri/src/service_state.rs`)
-// and pushes transitions through the `service-state` event. This module is
-// the pure presentation/decision layer the UI and its tests share.
-//
-// The rule that fixes #946: a data refresh result is NOT a service-state
-// input. A failed `devices.list` is a data error; it must not turn a running
-// service into "not running".
+// 后台服务状态展示与恢复动作映射：状态由 Rust 侧拥有并经 `service-state` 事件推送，
+// 数据刷新结果（如 devices.list 失败）不改变服务状态。
 
 export const SERVICE_STATES = [
   "not_configured",
@@ -35,11 +28,7 @@ export function isServiceRecovery(previous, next) {
 }
 
 /**
- * 首页阻断卡的恢复按钮（10-30 偏离 1）：
- * - `stopped`：用户停的，按钮是「启动后台服务」；
- * - `unreachable`：进程可能还在但不应答，按钮是「重启后台服务」——
- *   `restart_daemon_process` 先杀再拉，卡死和已退出两种都能救；
- * - 其余状态没有按钮。
+ * 首页阻断卡的恢复动作：stopped → start（启动），unreachable → restart（重启，先杀再拉）。
  * @returns {"start" | "restart" | null}
  */
 export function serviceRecoveryAction(state) {
@@ -53,8 +42,7 @@ export function canStopService(state) {
   return state === "running" || state === "starting";
 }
 
-/** i18n key for the sidebar pill / its title. Reuses existing dictionary
- *  entries — no new keys, so the i18n coverage and bundle copies stay put. */
+/** i18n key for the sidebar pill / its title (reuses existing dictionary entries). */
 export function serviceStateLabelKey(state) {
   switch (state) {
     case "running":
@@ -77,11 +65,7 @@ export function serviceStateActionKey(state) {
 /** Rust `service_state::STOPPED_OUTSIDE`。 */
 export const STOPPED_OUTSIDE = "stopped outside";
 
-/**
- * DESK-63 contract, expressed as a function so the test documents it:
- * whatever the data layer did, the service state is unchanged here. The
- * Rust connection owner is the only thing allowed to move it.
- */
+/** 数据刷新不得改变服务状态（状态仅由 Rust 连接层驱动）。 */
 export function serviceStateAfterDataRefresh(state) {
   return state;
 }

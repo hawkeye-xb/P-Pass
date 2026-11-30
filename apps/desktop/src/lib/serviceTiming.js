@@ -1,5 +1,4 @@
-// 桌面前端的服务时序常量（#1049：从 App.svelte 提出来，供
-// docs/desktop/business-rules.zh-CN.md §12 常量表测试导入比对）。
+// 桌面前端服务时序常量（供 businessRulesTable.test.js 与文档 §12 表比对）。
 
 /** 前端自愈（self_heal_daemon）两次尝试之间的冷却（§8.3）。 */
 export const SELF_HEAL_COOLDOWN_MS = 30000;

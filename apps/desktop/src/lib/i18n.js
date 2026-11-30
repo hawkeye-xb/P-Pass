@@ -1,13 +1,4 @@
-// I18N-03 (#492): the desktop's single t().
-//
-// Copy lives in two files (#1302): the desktop's own src/i18n/{en,zh}.json and
-// the small cross-end set at the repo root assets/i18n/{en,zh}.json (the
-// daemon's wire msg_keys, also bundled by the phones). crates/diag registers
-// every key, keeps both languages complete and each key in exactly one file.
-// Imported straight from source — zero copies, zero drift. One language per session (the UI
-// is single-language by design): the user's choice from Settings (#557) if
-// there is one, else the system language. The tray menu is told the same
-// answer via `set_tray_locale`, so shell and window agree.
+// 桌面端统一文案入口：合并跨端字典与桌面字典，会话内单语言并同步托盘菜单。
 import sharedEn from "../../../../assets/i18n/en.json";
 import sharedZh from "../../../../assets/i18n/zh.json";
 import desktopEn from "../i18n/en.json";
@@ -15,19 +6,13 @@ import desktopZh from "../i18n/zh.json";
 
 const DICTS = { en: { ...sharedEn, ...desktopEn }, zh: { ...sharedZh, ...desktopZh } };
 
-/**
- * "zh-CN" / "zh-Hans" / "zh" → zh; anything else → en, **including an empty or
- * missing language** (#1045: the platform layer answers "can't read it → English"
- * everywhere, so the UI must not pick a different default).
- */
+/** "zh*" → zh，其余（含空串/缺失）→ en，与平台层默认语言口径一致。 */
 export function localeFor(lang) {
   if (!lang) return "en";
   return String(lang).toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
-// #557: the Settings language choice. "system" = follow navigator.language.
-// Stored in localStorage (a per-machine UI preference, like the tray-hint
-// flag — the daemon's config.toml is library config, not UI state).
+// 界面语言偏好存在 localStorage，不写入 daemon 的 config.toml（后者仅放库配置）。
 export const LANG_PREF_KEY = "ppass.ui_language";
 export const LANG_PREFS = ["system", "zh", "en"];
 
@@ -63,11 +48,7 @@ export function setLocale(lang) {
 }
 
 /**
- * #557: switch language from Settings. Persist first — a choice that cannot
- * be saved would silently revert on the reload, so a write failure throws
- * (the caller shows it) and nothing else happens. Then tell the tray (its
- * failure only affects the tray, so it is swallowed like at startup), then
- * reload so every t() call — NAV included — re-evaluates in the new language.
+ * 切换界面语言：先落盘（失败则抛错不重载），再尽力同步托盘语言并重载以刷新所有 t()。
  */
 export async function applyLangPref(pref, { storage = globalThis.localStorage, invoke, reload }) {
   const p = normalizePref(pref);
@@ -94,21 +75,8 @@ export function hasKey(key) {
 }
 
 /**
- * B13：报错的显示 = 「正文 + 错误代码」两段，原始内容（OS 原文、stderr、JS 异常、
- * params 里的 err / path / dir / reason）只进 console，不进界面。
- *
- * Rust 壳回来的错误形状：
- *   - keyed 错误 `{"key":"ui.…","params":{…}}`（JSON 串或对象）——参数值本身可以
- *     还是 keyed 错误（壳错误包着一条 IPC 错误）；
- *   - 裸的已登记 key；
- *   - 其它（没登记的串、Error 对象）。
- *
- * 正文取嵌套里**最内层**的已登记 key（出路最具体）；`ui.err_generic` 不算，
- * 它只是兜底。找不到时用调用处给的包装句（`ui.stop_failed` 这类），再没有就
- * `ui.err_generic`。错误代码 = 正文所用 key 去掉 `ui.err_` / `err.` / `ui.` 前缀，
- * 用 `ui.err_code` 渲染成小字，只用于对照日志。
- *
- * 字典里个别还带占位符的报错（如 `{err}`）照常替换，嵌套的 keyed 参数渲染成它的正文。
+ * 报错渲染：正文取最内层已登记 key（排除兜底 `ui.err_generic`），找不到则用 wrapperKey；
+ * 原始内容（OS 原文、stderr、JS 异常）仅写 console，不暴露到界面。
  *
  * @param {unknown} e
  * @param {string} [wrapperKey] 内层不是已登记 key 时显示的包装句
@@ -117,7 +85,6 @@ export function hasKey(key) {
 export function errMessage(e, wrapperKey) {
   const inner = innermostKeyed(e);
   if (inner) {
-    // 原始内容（嵌套参数里的 OS 原文等）只进 console；裸 key 没有可记的东西。
     if (inner.key !== e) console.warn("[err]", inner.key, "raw:", e);
     return { key: inner.key, text: t(inner.key, renderVars(inner.params)), code: errCode(inner.key) };
   }
@@ -141,10 +108,7 @@ export function errText(e) {
   return errMessage(e).text;
 }
 
-/**
- * 窗口与后台服务之间的通信出错（10-30 偏离 1）。这类报错的出路是「重启后台服务」：
- * `restart_daemon_process` 不经过这条通信，后台服务卡死或已退出都能救。
- */
+/** 窗口与后台服务通信失败类错误，toast 提供「重启后台服务」操作。 */
 const SERVICE_LINK_ERROR_KEYS = new Set([
   "ui.err_socket_name",
   "ui.err_connect",
@@ -199,7 +163,6 @@ function asKeyed(e) {
       const v = JSON.parse(e);
       if (v && typeof v.key === "string") return v;
     } catch {
-      // not ours — fall through and show it raw
     }
   }
   return null;

@@ -1,10 +1,4 @@
-// DESK-69 (#997) / #1043：桌面前端里「按平台不同」的界面决定，全部集中在这里。
-//
-// #1043 起前端**不再判断平台**：关窗要不要提示、标题栏是不是 Overlay、电脑
-// 睡眠由谁负责，都由 Rust 侧的平台适配器回答，经 `platform_ux` 命令下发；
-// 这里只读这些字段。字段缺失或取值不认识一律报错，不许悄悄落到某个默认值上
-// ——以前「不是 windows 就当 macOS」让 Linux 拿到 Finder、macOS 系统保护、
-// 右键打开这类文案。
+// 桌面前端平台界面能力读取：由 Rust 侧 `platform_ux` 命令下发，字段缺失或未知一律报错。
 import { invoke } from "@tauri-apps/api/core";
 
 let pending = null;
@@ -33,11 +27,7 @@ function flag(ux, key, what) {
 }
 
 /**
- * 首启向导用哪一份。两份向导是刻意拆开的（文案与 UX 各自定制，见
- * WizardWindows.svelte 顶部注释）；第 2 步的分歧就是「睡眠由谁负责」：
- * - "user"：向导请用户关掉空闲自动睡眠（Wizard.svelte）；
- * - "daemon"：daemon 自动保持唤醒，向导只说明（WizardWindows.svelte）。
- * 没有桌面向导的平台（Linux，#752）给 null，直接报错。
+ * 按睡眠责任方选择向导视图（无桌面向导的平台给 null 并报错）。
  * @returns {"user-sleep" | "daemon-sleep"}
  */
 export function wizardVariant(ux) {

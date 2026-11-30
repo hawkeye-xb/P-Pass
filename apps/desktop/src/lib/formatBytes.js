@@ -1,9 +1,4 @@
-// T-092: 字节 → 人读容量（设置页磁盘水位「可用 X GB / 共 Y GB」用）。
-// 纯函数，无 DOM/Tauri 依赖。
-//
-// 数据来源：status.disk_free_bytes / disk_total_bytes（crates/daemon/src/
-// ipc.rs status()，disk_stats 拿不到时为 null）。null/缺失/负值 → null，
-// 调用方整行隐藏——绝不渲染 undefined/NaN。
+// 磁盘容量格式化与已用百分比计算（纯函数，无 DOM/Tauri 依赖）。
 
 const UNITS = ["B", "KB", "MB", "GB", "TB"];
 

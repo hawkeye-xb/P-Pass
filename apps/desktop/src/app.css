@@ -4,15 +4,7 @@
 
 @custom-variant dark (&:is(.dark *));
 
-/* ============================================================
- * DESK-07: Tailwind 主题桥——只"消费" assets/design/tokens.css
- * 的 --pp-* 变量，不新建调色板、不重复任何数值。tokens.css 仍是
- * 颜色/圆角/字体的唯一真相源；以后改色只改 tokens.css，本文件
- * 零改动。
- *
- * 用 @theme inline：工具类直接 emit var(--pp-xxx)，运行时解析，
- * 不经过中间变量，杜绝"两处同步"型 drift。
- * ============================================================ */
+/* Tailwind 主题桥：消费 assets/design/tokens.css 的 --pp-*，用 @theme inline 直接 emit var()。 */
 @theme inline {
   /* surfaces */
   --color-paper: var(--pp-paper);
@@ -27,7 +19,7 @@
   --color-ink-40: var(--pp-ink-40);
   --color-hairline: var(--pp-hairline);
 
-  /* 三个语义色 + 中性 idle */
+  /* 语义色 */
   --color-safe: var(--pp-safe);
   --color-safe-bg: var(--pp-safe-bg);
   --color-waiting: var(--pp-waiting);
@@ -42,20 +34,17 @@
   --color-border-strong: var(--pp-border-strong);
   --color-divider: var(--pp-divider);
 
-  /* type：字体栈读 tokens.css，不内置 Inter */
+  /* type */
   --font-serif: var(--pp-font-serif);
   --font-sans: var(--pp-font-sans);
 
-  /* radii：Tailwind 圆角刻度映射到 P-Pass 圆角 token */
+  /* radii */
   --radius-sm: var(--pp-radius-control-sm); /* 12px */
   --radius-md: var(--pp-radius-control);    /* 14px */
   --radius-xl: var(--pp-radius-card);       /* 20px */
   --radius-3xl: var(--pp-radius-pill);      /* 999px */
 
-  /* shadcn 语义槽位 → P-Pass 语义（不是 shadcn 默认值）：
-     primary = 墨底纸白字（P-Pass 的主按钮是 ink 不是绿，绿=安全状态色）
-     destructive = act 红（危险操作）
-     secondary/muted/accent = linen/idle-bg 中性浅色 */
+  /* shadcn 语义槽位映射到 P-Pass tokens（primary = ink，destructive = act） */
   --color-background: var(--pp-paper);
   --color-foreground: var(--pp-ink);
   --color-card: var(--pp-paper);
@@ -99,14 +88,10 @@
   }
   html {
     font-family: var(--font-sans);
-    /* Tailwind preflight 默认给 html 设 line-height: 1.5 并继承到所有元素，
-       会让未显式设行高的页面整体变高（内容下移、字形重排）——旧渲染靠
-       浏览器默认行高。DESK-07 只迁「家人与设备」页，其它页渲染必须原样，
-       所以在这里还原为 normal（显式 leading-* 工具类不受影响）。 */
+    /* 抵消 Tailwind preflight 的 line-height: 1.5，保持未显式设行高页面的原排版。 */
     line-height: normal;
   }
-  /* preflight 会给 code/kbd/samp/pre 换 ui-monospace 字体栈，旧渲染是 UA
-     默认 monospace（如设置页的库路径框 code.path）——还原，避免字形变化。 */
+  /* 抵消 preflight 的 ui-monospace，保持 code/kbd 等使用 UA 默认 monospace。 */
   code,
   kbd,
   samp,
@@ -118,17 +103,7 @@
   }
 }
 
-/* ============================================================
- * macOS Overlay 标题栏（tauri.conf.json: titleBarStyle "Overlay"）：
- * 红绿灯悬浮在窗口左上角（约 78×28），内容区延伸到窗口顶部——
- * 给会被红绿灯压住的区域补顶部留白。只改 padding-top，左右/底部
- * 内边距仍归 App.svelte 组件样式管。
- *
- * 用 #app 提权的原因：App.svelte 是 Svelte 作用域样式（类名 +
- * 作用域属性，特异性 0-2-0），全局裸类选择器压不过；ID 选择器
- * （1-1-0）稳定胜出，与组件样式加载顺序无关。收起态（<1080px）
- * 同样生效——brand 隐藏但红绿灯还在，侧栏顶部留白不能丢。
- * ============================================================ */
+/* macOS Overlay 标题栏：避让左上角红绿灯；用 #app ID 选择器压过 Svelte 作用域类。 */
 #app .sidebar {
   padding-top: 40px;
 }
@@ -136,9 +111,7 @@
   padding-top: 44px;
 }
 
-/* DESK-14: Overlay 视觉必须连续。拖拽命中区是 #app 的直系透明层：
- * 不占布局、不上色，只覆盖比内容 34px 留白更小的 32px 顶部安全区。
- * macOS 之外 display:none，避免改变其它平台的鼠标语义。 */
+/* 顶部透明拖拽区，非 macOS Overlay 时 display:none 避免改变鼠标语义。 */
 .titlebar-drag-region {
   display: none;
 }
@@ -156,9 +129,7 @@
   background: transparent;
 }
 
-/* UI-04b: Sonner 负责通知的行为与形态；颜色只从 P-Pass 三个语义 token 取。
- * richColors 在每个 toast 上声明同名变量，故此处用 !important 覆盖库默认色，
- * 不复制 Sonner 的布局/动效，也不另造通知组件。 */
+/* 覆盖 Sonner richColors 的内联变量，统一用 P-Pass 语义色。 */
 [data-sonner-toast][data-rich-colors='true'][data-type='success'] {
   --success-bg: var(--color-safe-bg) !important;
   --success-border: var(--color-safe) !important;

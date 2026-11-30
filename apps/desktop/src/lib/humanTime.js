@@ -1,14 +1,4 @@
-// T-091: 人性化时间 + 哨兵判定 —— 纯函数，无 DOM/Tauri 依赖。I18N-03 (#492)
-// 起文案经 ./i18n.js 取自 assets/i18n（JSON import 要 Vite/vitest 解析），
-// 裸 node 不能直跑。
-//
-// 时间戳单位 = unix 毫秒。代码依据（不是猜的）：
-// - device.watermarks.last_backup_at ← backup_watermark.updated_at，
-//   写入点 crates/daemon/src/backup.rs 的 set_watermark(..., unix_ms_now())，
-//   unix_ms_now() = SystemTime as_millis()；
-//   storage 层 device_repo.rs 的测试断言 13 位毫秒值。
-// - devices.list.last_seen ← 配对时 pairing.rs `Pairing::apply_verdict` 写
-//   last_seen: Some(now_ms)；hello 时 router.rs `record_presence` 刷新。
+// 人性化时间与相对时间（纯函数，无 DOM/Tauri 依赖；时间戳单位为 unix 毫秒）。
 
 import { t } from "./i18n.js";
 
@@ -25,18 +15,15 @@ const WEEKDAY = [
 
 const pad = (n) => String(n).padStart(2, "0");
 const hm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-// 按本地日历日对齐（「昨天」是日历意义上的昨天，不是 24 小时前）
+// 按本地日历日零点对齐（「昨天」指日历昨天，而非 24 小时前）
 const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
 
 /**
- * unix 毫秒 → 人性化时间。
- * 刚刚(<60s) / 今天 HH:MM / 昨天 HH:MM / 周X HH:MM(<7天) / MM-DD / 跨年 YYYY-MM-DD。
- * 缺失、0、负值 → null（调用方自己决定「还没备份过」之类的文案），
- * 绝不把 epoch 渲染成 1970-01-01。
+ * unix 毫秒 → 人性化时间（缺失/非正值返回 null，避免渲染 1970-01-01）。
  */
 export function humanTime(tsMs, nowMs = Date.now()) {
   if (typeof tsMs !== "number" || !Number.isFinite(tsMs) || tsMs <= 0) return null;
-  if (nowMs - tsMs < 60_000) return t("ui.time_just_now"); // 含轻微时钟偏差（未来值）
+  if (nowMs - tsMs < 60_000) return t("ui.time_just_now"); // 含轻微时钟超前
   const d = new Date(tsMs);
   const now = new Date(nowMs);
   const dayDiff = Math.round((dayStart(now) - dayStart(d)) / DAY_MS);
@@ -48,10 +35,7 @@ export function humanTime(tsMs, nowMs = Date.now()) {
 }
 
 /**
- * PRES-01: 相对时间（「3 分钟前在线」的数据源）。
- * <60s 刚刚 / <60min N 分钟前 / <24h N 小时前 / <30d N 天前 / 更早或
- * 缺失 → null（调用方退回 humanTime 的日历格式）。时钟偏差（未来值）
- * 视为刚刚。向下取整，最小 1（61s → 1 分钟前）。
+ * 相对时间（<60s 刚刚 / <60min / <24h / <30d，更早或缺失返回 null 由调用方退回日历格式）。
  */
 export function relativeTime(tsMs, nowMs = Date.now()) {
   if (typeof tsMs !== "number" || !Number.isFinite(tsMs) || tsMs <= 0) return null;

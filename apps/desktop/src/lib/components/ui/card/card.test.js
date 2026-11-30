@@ -1,6 +1,4 @@
-// DESK-15 轻量门禁：锁定 Card 的 size/variant 视觉合同——同款教训见
-// ui/button/button.test.js（子串匹配会被 min-h-11 之类误判，这里直接按
-// token 精确比对）。
+// Card 组件 size/variant 视觉契约测试。
 import { describe, expect, it } from "vitest";
 import { cardVariants } from "./card.svelte";
 

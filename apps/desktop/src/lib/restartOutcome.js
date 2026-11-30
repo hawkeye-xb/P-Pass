@@ -1,8 +1,4 @@
-// 「重启后台服务」的结果怎么说（纯函数，restartOutcome.test.js）。
-//
-// Rust `restart_outcome` 只给事实：答没答上（still_starting）、杀前 / 杀后版本、版本变没变（changed）。
-// 「版本没变」只在更新场景算没成功（磁盘上的服务文件没换，DAE-04）；失联恢复场景（报错 toast、
-// 首页阻断卡上的按钮）要的是服务回来，答上了就是恢复了（v0.10.3-test.1 回归 F3）。
+// 「重启后台服务」结果文案：更新场景要求版本变化，失联恢复场景只要答上即算成功。
 
 /**
  * @param {{changed?: boolean, still_starting?: boolean, old_version?: string|null, new_version?: string|null}} r

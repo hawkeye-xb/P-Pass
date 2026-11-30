@@ -1,30 +1,9 @@
-// DESK-34 (#428) + #551 + #2112: 照片墙缩略图单元的加载编排（PhotoThumb.svelte 的逻辑本体）。
-//
-// 规则（有界，不轮询）：
-// - #2112 直读优先：当 `directUrl()` 返回合法的 `ppf-thumb` URL 时，直接下发给 `<img>`
-//   （0 次 `thumb.get` IPC）；仅当 `<img>` 针对该直读 URL 触发 `onImgError`（404 / 未就绪 /
-//   权限拒绝）时，才回退到 `thumb.get` IPC，且回退后的 `data:` URL 再报错不递归重拉。
-// - 真图：终态，永不重拉。
-// - 占位图且 retry_after_ms > 0：等窗口到期，**且组件可见**时重取一次；
-//   每次挂载至多一次，重取回来仍是占位图就停在占位图。
-// - 占位图且 retry_after_ms == 0（未知资产/坏 hash）：不重取。
-// - #2112 瞬时 IPC 报错：按有限退避（最多 2 次：`[500, 1500]` ms，到期且组件可见）重取；
-//   2 次重试仍失败才置失败态（灰块）并停下（不轮询、不自旋）。
-// - #551：失败态后，只有「服务恢复」信号（retryFailed()，App 在
-//   onServiceBackOnline 时发）才重取——等组件可见时重拉（优先再试直读）。
-//   真图/占位图/加载中调它一律 no-op，重复调用幂等。
-//
-// 依赖全部注入，便于测试：
-//   call(method, params) -> Promise<ThumbData>
-//   directUrl?()         -> string | null
-//   schedule(ms, fn)     -> cancel()
-//   whenVisible(fn)      -> cancel()   组件（已/将）可见时调 fn 一次
-//   onSrc(src) / onFailed()
-// params 在每次 load 时读（组件传 getter，拿到的是当前 props）。
+// 照片墙缩略图加载编排：直读 `ppf-thumb` 优先（失败回退 `thumb.get`），
+// 占位图与瞬时 IPC 错误采用有界可见性重试（不轮询）。
 
 const HASH_64_HEX = /^[0-9a-f]{64}$/;
 
-/** #2112：瞬时 IPC 错误的有限退避重试间隔（毫秒），最多 2 次。 */
+/** 瞬时 IPC 错误的有限退避重试间隔（毫秒），最多 2 次。 */
 export const IPC_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
 
 /**
@@ -57,10 +36,8 @@ export function createThumbLoader(deps, params) {
   let retried = false;
   let disposed = false;
   let cancelPending = null;
-  // #551：上一次 load 在有限重试耗尽后仍以调用报错告终（且之后没有新的 load 在跑）。
   let lastFailed = false;
   let cancelFailedRetry = null;
-  // #2112：当前挂给 <img> 的直读 URL；仅它触发 onImgError 才回退 thumb.get。
   let activeDirectSrc = null;
   let directFailed = false;
   let errRetries = 0;

@@ -1,15 +1,5 @@
 // @vitest-environment jsdom
-//
-// #1118：确认加入 = 输入手机屏幕上的 6 位验证码。挂载真的 App.svelte，daemon 由 invoke mock 扮演
-// （脚手架同 pairWithdrawnRow.test.js）。钉住：
-// - 不满 6 位数字时「允许加入」不可点；满了才可点，提交时带上这一行的码（node_id + code）；
-// - 码错（daemon 回 pair_code_wrong，并撤掉这一行）提示留在该设备那块里；
-// - Esc / 关闭只收起弹窗，不拒绝；请求留在首页「待处理」；
-// - 每台一块，按钮单独一行（不和 6 个格子挤一行被裁掉）；重连的标题与按钮一致；
-// - 还在等手机（verifying）给出「验证码已提交」；
-// - #1257：电脑标识（status.desktop_fingerprint）只在输验证码的待确认弹窗里显示（用户正是在这一步对着手机核对），
-//   措辞同手机「电脑标识」；二维码弹窗只显示电脑名，不显示标识。
-// 反证：去掉按钮的 disabled={!isPairCode(code)} ⇒ 第一条红；confirmPair 不带 code ⇒ 第一条红。
+// 6 位配对验证码确认弹窗交互、错误保留、桌面标识显示及重连文案一致性测试。
 import { cleanup, render, screen, fireEvent, within } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";

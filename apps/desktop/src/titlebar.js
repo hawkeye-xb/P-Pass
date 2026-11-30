@@ -1,9 +1,4 @@
-// macOS Overlay 的拖拽目标是专用、透明的顶部 hit area，而不是业务容器。
-// Tauri 只认直接命中的 data-tauri-drag-region；把属性限定在空元素本身，
-// 导航、表单、链接和滚动自然保持原交互。
-//
-// DESK-69 (#997)：「哪个平台是 Overlay」不再嗅探 UserAgent（能被改写），
-// 改问 platformUx.js。#1043 起答案来自 Rust 侧平台适配器（`platform_ux`）。
+// macOS Overlay 标题栏：仅给专用透明命中区打 data-tauri-drag-region，避免影响导航与表单交互。
 import { loadPlatformUx, usesOverlayTitlebar } from "./platformUx.js";
 
 const DRAG_SELECTOR = ".titlebar-drag-region";
@@ -21,8 +16,7 @@ export async function setupTitlebarDragRegions(uxPromise = loadPlatformUx()) {
   try {
     ux = await uxPromise;
   } catch (e) {
-    // 问不到就按系统原生标题栏处理：窗口照样能拖（系统标题栏），只是
-    // macOS Overlay 下少了假标题栏——不能因此让整个界面起不来。
+    // platform_ux 不可用时退回系统标题栏，避免阻塞界面启动。
     console.warn("[titlebar] platform_ux unavailable:", e);
     return;
   }

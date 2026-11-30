@@ -1,7 +1,4 @@
-// #639：设置页「更改照片库位置」恢复（DESK-48 隐藏到此结束），语义是整库搬迁：
-// 手机不重扫码、不重传，原目录搬空。选位置走系统对话框（壳暂存路径，网页递不进，#1150），
-// 确认后调壳的 relocate_library，由后台服务落计划、重启去搬。
-// 反证：入口仍藏在注释里，或 chooseFolder 仍调只改指向的 set_library_dir ⇒ 红。
+// 设置页「更改照片库位置」整库搬迁入口接线测试。
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
