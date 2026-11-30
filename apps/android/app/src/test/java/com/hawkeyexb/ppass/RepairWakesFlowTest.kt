@@ -1,21 +1,5 @@
-// MOB-87（2026-09-17 真机 NET-25 验收时捞出）：会话内重新扫码配对成功 →
-// 什么都不发生。验收人等了约 9 秒（手机侧 `PPassFlow` 零行），把 App 划掉
-// 重开，1.7 秒后传输就开始了。
-//
-// 这是 MOB-33/34/35/38 之后「漏接一处」的**第五例**。前四例的教训写在
-// `foregroundCatchup` 的注释里：「提成函数不是为了少打字，是为了让『漏接
-// 一处』变得不可能」。可补捞的两个触发点都接不住配对成功：
-//
-// - `LaunchedEffect(backupInterrupted)`：键里没有配对状态，composition
-//   存活期间只跑一次；
-// - `ON_RESUME`（MOB-38 补的）：会话内扫码时用户人一直在 App 里，Activity
-//   没走过 STOPPED → RESUMED，这个分支根本不触发。
-//
-// 于是「配对成功」这个状态跃迁**两个都不在其中**。
-//
-// 门禁用源文本而不是行为测试：这一处是 Compose 里的一行调用，JVM 侧跑不起
-// Activity；而它的失效方式恰恰是「有人重构时把那一行弄丢了」——源文本正好
-// 能钉住。同形状先例见 ForegroundCatchupOnResumeTest（MOB-38）。
+// 会话内重新扫码配对成功时 ON_RESUME 与 LaunchedEffect(backupInterrupted) 都不会触发，
+// 因此用剥注释的源文本检查钉住该 Compose 状态跃迁入口，防止重构时丢失调用。
 package com.hawkeyexb.ppass
 
 import java.io.File

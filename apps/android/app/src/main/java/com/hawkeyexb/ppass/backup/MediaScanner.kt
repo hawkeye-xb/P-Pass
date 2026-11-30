@@ -174,7 +174,10 @@ class MediaScanner(private val resolver: ContentResolver?) {
         return ScanResult(items, maxGen)
     }
 
-    /** 查询已选相册内水位以下的条目元数据（捕获移入相册但 generation 未更新的老照片），不推进水位。 */
+    /**
+     * 查询已选相册内水位以下的条目元数据（捕获移入相册但 generation 未更新的老照片），不返回或推进水位。
+     * 仅投影元数据交由 [planScopeBackfill] 按 `files` / 哈希缓存筛出未备份条目（返回集不许全量哈希）。
+     */
     fun scanScopeBelow(watermark: Long, bucketIds: Set<Long>?): List<MediaItem> {
         if (bucketIds.isNullOrEmpty() || watermark <= 0L) return emptyList()
         val items = mutableListOf<MediaItem>()
@@ -196,6 +199,7 @@ class MediaScanner(private val resolver: ContentResolver?) {
                 MediaStore.MediaColumns.DATE_MODIFIED,
                 MediaStore.MediaColumns.BUCKET_ID,
             )
+            // bucketIds 是由 BackupScopeStore.toLongOrNull 解析出的 Long，拼进 IN () 无 SQL 注入面。
             val where = "$genCol <= ? AND " +
                 "${MediaStore.MediaColumns.BUCKET_ID} IN (${bucketIds.joinToString(",")})"
             requireResolver().query(

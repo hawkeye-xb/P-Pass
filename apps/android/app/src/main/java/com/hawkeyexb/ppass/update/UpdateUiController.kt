@@ -235,6 +235,8 @@ class UpdateUiController(
         }
     }
 
+    // ── 触发节点 1+2：冷启动 / ON_RESUME，共用 6h 节流门 ──
+
     fun onColdStart() = autoCheck()
 
     fun onResume() {

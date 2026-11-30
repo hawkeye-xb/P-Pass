@@ -50,9 +50,17 @@ fun isPartialMediaAccess(
     sdkInt: Int,
 ): Boolean = sdkInt >= 34 && !imagesGranted && visualSelectedGranted
 
+/**
+ * 相册权限三档。`imagesGranted`（API 33+ 为 `READ_MEDIA_IMAGES`，低版本为 `READ_EXTERNAL_STORAGE`）是完整授权的充分条件。
+ */
 enum class MediaAccess {
+    /** 完整相册权限——正常三元组。 */
     FULL,
+
+    /** 只给了部分照片（API 34+）——N/M 是假数，出引导卡。 */
     PARTIAL,
+
+    /** 一张都看不到——出引导卡，绝不能显示「照片都存好了」。 */
     NONE,
 }
 

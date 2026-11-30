@@ -131,7 +131,13 @@ data class DeliveryRequest(
     val leaseToken: String get() = leaseTokenFor(orderId)
 }
 
-/** 一次传输的结局分类。 */
+/**
+ * 一次传输的结局分类（契约 §5）：
+ * - [SourceMissing]：原图消失或中断期间被编辑（hash 变化）——记「源已删」，不计失败。
+ * - [ItemFailure]：单张读取失败或桌面拒收——立即重试 1 次，仍失败记 FAILED 并计次数。
+ * - [PathFailure]：路走不通（不可达、握手失败、断网、无新字节超时等）——order 保持「传输中」可续传，退出循环，不计次数。
+ * - [PeerFailure]：桌面自身问题（`storage_full` / `library_unavailable` / `storage_failed`）——退出循环，不计次数。
+ */
 sealed interface DeliveryOutcome {
     data class Confirmed(val receipt: CompletionReceipt) : DeliveryOutcome
     data object SourceMissing : DeliveryOutcome
@@ -139,6 +145,7 @@ sealed interface DeliveryOutcome {
     data class PathFailure(val reason: String) : DeliveryOutcome
     data class PeerFailure(val kind: PeerFailureKind, val code: String) : DeliveryOutcome
     data object PairingLost : DeliveryOutcome
+    /** 版本不兼容——退出循环，不计次数，不动配对。 */
     data class NeedsUpdate(val side: OutdatedSide) : DeliveryOutcome
 }
 
@@ -220,6 +227,10 @@ enum class FgsStall {
     NOT_GRANTED,
 }
 
+/**
+ * 登记哪种唤醒的不变式：队列未传完 ⇒ 至少登记一个会触发的唤醒，例外只有需用户动作的 [AwaitsUser]。
+ * 等待中由 [wakePlanOf] 按等待原因穷举；在传时为 [ResumeSentinel]（防进程半途被杀后失去后续触发）。
+ */
 sealed interface WakePlan {
     data object AwaitsUser : WakePlan
     data class WhenConditionsMet(val reason: WaitReason) : WakePlan
