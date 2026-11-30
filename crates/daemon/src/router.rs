@@ -31,6 +31,8 @@ use crate::subscriptions::SubscriptionRegistry;
 /// it the phone reports "desktop too old" instead of timing out.
 pub const SERVER_CAPABILITIES: &[&str] = &[
     "thumbnail.v1",
+    proto::capabilities::THUMB_1440_V1,
+    proto::capabilities::ALBUMS_V1,
     PAIR_STATUS_CAPABILITY,
     PAIR_CANCEL_CAPABILITY,
     FLOW_SUPERSEDE_CAPABILITY,
@@ -647,11 +649,14 @@ impl Router {
                 }
                 ev = rx.recv() => {
                     match ev {
-                        Ok(v) if v.get("event").and_then(|e| e.as_str())
-                            == Some(events::TIMELINE_INVALIDATED) =>
+                        Ok(v) if matches!(
+                            v.get("event").and_then(|e| e.as_str()),
+                            Some(events::TIMELINE_INVALIDATED) | Some(events::ALBUMS_CHANGED)
+                        ) =>
                         {
+                            let kind = v.get("event").and_then(|e| e.as_str()).unwrap_or("?");
                             if let Err(e) = self.send_push(stream, &v).await {
-                                break format!("write_error(timeline.invalidated): {e}"); // 写失败 = 连接真的断了
+                                break format!("write_error({kind}): {e}"); // 写失败 = 连接真的断了
                             }
                         }
                         // NET-14: 完成/失败推送——只转发给这条订阅所属的那台
@@ -750,6 +755,13 @@ impl Router {
             | methods::ASSET_META
             | methods::THUMB_GET
             | methods::ASSET_BLOB_TICKET => self.handle_query(req).await,
+            methods::ALBUM_LIST
+            | methods::ALBUM_ITEMS
+            | methods::ALBUM_CREATE
+            | methods::ALBUM_RENAME
+            | methods::ALBUM_DELETE
+            | methods::ALBUM_ADD_ITEMS
+            | methods::ALBUM_REMOVE_ITEMS => self.handle_album(peer, req).await,
             methods::HELLO => {
                 // PRES-01: hello 是「我还活着」的轻信号——已配对未吊销的
                 // 设备每次 hello 更新 last_seen（三档在线态的数据源）+
@@ -796,6 +808,25 @@ impl Router {
         }
     }
 
+    /// Virtual album RPCs (`album.*`): shared implementation with Desktop IPC,
+    /// passing the authenticated peer's 32-byte NodeId as `actor`.
+    async fn handle_album(&self, peer: transport::NodeId, req: &Req) -> Resp {
+        let Some(query) = &self.query else {
+            return Resp::err(req.id.clone(), RespError::new(Reason::UnsupportedMethod));
+        };
+        query
+            .album_publisher
+            .handle(
+                &self.db,
+                query.library_root(),
+                self.events.as_ref(),
+                Some(&peer.0),
+                (self.now)(),
+                req,
+            )
+            .await
+    }
+
     /// Browse methods (T-033): timeline pages, per-asset metadata,
     /// thumbnails (base64 JPEG in-frame), blob tickets for originals.
     async fn handle_query(&self, req: &Req) -> Resp {
@@ -816,6 +847,7 @@ impl Router {
                 };
                 match query.timeline(&q).await {
                     Ok(page) => ok_or(&req.id, serde_json::to_value(&page)),
+                    Err(crate::query::QueryError::BadRequest) => bad_request(),
                     Err(_) => not_found(),
                 }
             }

@@ -2339,6 +2339,30 @@ impl IpcServer {
                     internal(id)
                 }
             },
+            // 虚拟相册与公共相册控制面（桌面端 IpcClient::Shell 兜底权限，actor = None；
+            // IpcClient::Daemon 已在入口被 DAEMON_CLIENT_METHODS 拒绝）。
+            proto::methods::ALBUM_LIST
+            | proto::methods::ALBUM_ITEMS
+            | proto::methods::ALBUM_CREATE
+            | proto::methods::ALBUM_RENAME
+            | proto::methods::ALBUM_DELETE
+            | proto::methods::ALBUM_ADD_ITEMS
+            | proto::methods::ALBUM_REMOVE_ITEMS => {
+                let Some(query) = self.query.get() else {
+                    return Resp::err(id, RespError::new(Reason::UnsupportedMethod));
+                };
+                query
+                    .album_publisher
+                    .handle(
+                        &self.db,
+                        query.library_root(),
+                        Some(&self.events),
+                        None,
+                        (self.now)(),
+                        &req,
+                    )
+                    .await
+            }
             // DESK-03: 查询平面（桌面照片墙，与手机同一数据源）——
             // 未注入 QueryEngine 时统一答 unsupported_method（老测试构造
             // 零波及；main 总是注入）。响应形状与网络平面逐字段一致，
@@ -2359,6 +2383,9 @@ impl IpcServer {
                                 Ok(v) => Resp::ok(id, v),
                                 Err(_) => internal(id),
                             },
+                            Err(crate::query::QueryError::BadRequest) => {
+                                Resp::err(id, RespError::new(Reason::BadRequest))
+                            }
                             Err(_) => Resp::err(id, RespError::new(Reason::NotFound)),
                         }
                     }
@@ -3660,5 +3687,61 @@ mod tests {
             reloc.result.unwrap().get("thumbs_dir").is_none(),
             "relocating 不许返回 thumbs_dir"
         );
+    }
+
+    #[test]
+    fn album_methods_return_library_unavailable_in_waiting_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_base = dir.path().join("local");
+        let live = crate::relocate::Live::new(crate::relocate::Plan {
+            from: dir.path().join("lib-a"),
+            to: dir.path().join("lib-b"),
+            id: "11111111111111111111111111111111".into(),
+            flipped: false,
+            promoting: false,
+        });
+        let methods = [
+            proto::methods::ALBUM_LIST,
+            proto::methods::ALBUM_ITEMS,
+            proto::methods::ALBUM_CREATE,
+            proto::methods::ALBUM_RENAME,
+            proto::methods::ALBUM_DELETE,
+            proto::methods::ALBUM_ADD_ITEMS,
+            proto::methods::ALBUM_REMOVE_ITEMS,
+        ];
+        for m in methods {
+            let req = Req {
+                id: format!("req-{m}"),
+                method: m.into(),
+                params: serde_json::json!({}),
+                ..Default::default()
+            };
+            let missing = library_missing_dispatch(
+                &req,
+                IpcClient::Shell,
+                "0.12.4",
+                0,
+                MissingFacts {
+                    dir: dir.path(),
+                    local_base: &local_base,
+                    picked_count: None,
+                },
+                None,
+            );
+            assert!(!missing.ok, "library_missing must deny {m}");
+            assert_eq!(
+                missing.error.unwrap().reason(),
+                &Reason::LibraryUnavailable,
+                "library_missing {m}"
+            );
+
+            let reloc = relocating_dispatch(&req, IpcClient::Shell, "0.12.4", 0, &live);
+            assert!(!reloc.ok, "relocating must deny {m}");
+            assert_eq!(
+                reloc.error.unwrap().reason(),
+                &Reason::LibraryUnavailable,
+                "relocating {m}"
+            );
+        }
     }
 }

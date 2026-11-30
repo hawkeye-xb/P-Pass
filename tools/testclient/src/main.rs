@@ -121,7 +121,11 @@ async fn browse(limit: u32, node: &str, identity: &str) -> anyhow::Result<String
     let mut cursor: Option<String> = None;
     let mut first_hash: Option<String> = None;
     loop {
-        let q = proto::TimelineQuery { cursor, limit };
+        let q = proto::TimelineQuery {
+            cursor,
+            limit,
+            ..Default::default()
+        };
         let resp = call("timeline.page", serde_json::to_value(&q)?).await?;
         anyhow::ensure!(resp.ok, "timeline.page 被拒：{:?}", resp.error);
         let page: proto::TimelinePage = serde_json::from_value(resp.result.unwrap_or_default())?;

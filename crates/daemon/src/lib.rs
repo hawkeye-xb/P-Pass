@@ -3,6 +3,7 @@
 //! No `unwrap`/`expect` allowed in production code (CI-enforced).
 
 pub mod admission;
+pub mod album;
 pub mod audit_projection;
 pub mod audit_route;
 pub mod authz;

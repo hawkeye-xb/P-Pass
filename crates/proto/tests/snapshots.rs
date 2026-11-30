@@ -211,6 +211,7 @@ fn snapshot_timeline_query() {
     let tq = TimelineQuery {
         cursor: Some("opaque-cursor-001".into()),
         limit: 200,
+        ..Default::default()
     };
     assert_roundtrip(&tq);
     snapshot_message("timeline_query", &tq);
@@ -230,6 +231,7 @@ fn snapshot_timeline_page() {
                 src_device: Some(
                     "0101010101010101010101010101010101010101010101010101010101010101".into(),
                 ),
+                ..Default::default()
             },
             AssetMeta {
                 hash: "c3d2e1f0a0000000000000000000000000000000000000000000000000000000".into(),
@@ -241,6 +243,7 @@ fn snapshot_timeline_page() {
                 src_device: Some(
                     "0202020202020202020202020202020202020202020202020202020202020202".into(),
                 ),
+                ..Default::default()
             },
         ],
         next: Some("next-cursor-002".into()),
@@ -448,6 +451,7 @@ fn snapshot_flow_delivery() {
         size_bytes: 3_500_000,
         // #1272: auto is not sent — the frame stays byte-identical to the pre-#1272 one.
         source: FlowItemSource::Auto,
+        ..Default::default()
     };
     assert_roundtrip(&fetch);
     snapshot_message("flow_fetch_request", &fetch);

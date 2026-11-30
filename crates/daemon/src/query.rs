@@ -21,8 +21,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use proto::{AssetMeta, BlobTicketResponse, ThumbGet, ThumbSize, TimelineQuery};
-use storage::Db;
+use storage::{AssetMetaExtra, Db, TimelineFilter, TimelineMediaKind};
 use transport::Blobs;
 
 use crate::stats;
@@ -71,6 +72,8 @@ pub(crate) type ThumbGen = media_codec::ThumbGenerator;
 pub enum QueryError {
     #[error("storage: {0}")]
     Storage(#[from] storage::StorageError),
+    #[error("bad request")]
+    BadRequest,
     #[error("unknown asset")]
     NotFound,
     #[error("blob ticket: {0}")]
@@ -88,6 +91,7 @@ pub struct QueryEngine {
     /// clone of this engine (the router clones it — a per-clone table
     /// would silently defeat the dedup).
     pub(crate) gate: Arc<ThumbGate>,
+    pub(crate) album_publisher: Arc<crate::album::Publisher>,
     pub(crate) generator: ThumbGen,
     pub(crate) budget: Duration,
     pub(crate) retry_after: Duration,
@@ -390,6 +394,7 @@ impl QueryEngine {
             thumbs_root: root.join(".ppf/thumbs"),
             library_root: root,
             gate: Arc::default(),
+            album_publisher: Arc::default(),
             generator: Arc::new(|hash: &[u8; 32], src: &Path, root: &Path| {
                 media_codec::make_thumbs(hash, src, root)
             }),
@@ -413,24 +418,69 @@ impl QueryEngine {
         });
     }
 
-    /// `timeline.page`: keyset pagination straight off the repo.
+    /// 库根目录路径，供共享 `album.*` 处理器同步 `.ppf/albums.json`。
+    pub fn library_root(&self) -> &Path {
+        &self.library_root
+    }
+
+    /// `timeline.page`: keyset pagination straight off the repo, with optional
+    /// device / album / media_kind filtering and extended metadata hydration.
     pub async fn timeline(&self, q: &TimelineQuery) -> Result<proto::TimelinePage, QueryError> {
-        let page = self.db.timeline_page(q.cursor.as_deref(), q.limit).await?;
+        let device_id = match q.device_id.as_deref() {
+            Some(hex) => Some(parse_hex_32(hex).ok_or(QueryError::BadRequest)?.to_vec()),
+            None => None,
+        };
+        let album_id = q
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let media_kind = match q.media_kind.as_deref() {
+            None => None,
+            Some("photo") => Some(TimelineMediaKind::Photo),
+            Some("video") => Some(TimelineMediaKind::Video),
+            Some(_) => return Err(QueryError::BadRequest),
+        };
+        let filter = TimelineFilter {
+            device_id,
+            album_id,
+            media_kind,
+        };
+        let page = match self
+            .db
+            .timeline_page_filtered(q.cursor.as_deref(), q.limit, &filter)
+            .await
+        {
+            Ok(p) => p,
+            Err(storage::StorageError::InvalidCursor) => return Err(QueryError::BadRequest),
+            Err(e) => return Err(QueryError::Storage(e)),
+        };
+        let hashes: Vec<Vec<u8>> = page.assets.iter().map(|a| a.hash.clone()).collect();
+        let extras = self.db.asset_meta_extras(&hashes).await?;
         Ok(proto::TimelinePage {
-            items: page.assets.iter().map(asset_meta).collect(),
+            items: page
+                .assets
+                .iter()
+                .map(|a| asset_meta_with_extra(a, extras.get(&a.hash)))
+                .collect(),
             next: page.next_cursor,
         })
     }
 
     /// `asset.meta`: one asset by hash.
     pub async fn asset_meta(&self, hash_hex: &str) -> Result<AssetMeta, QueryError> {
-        let hash = parse_hash(hash_hex).ok_or(QueryError::NotFound)?;
+        let hash = parse_hex_32(hash_hex).ok_or(QueryError::NotFound)?;
         let asset = self
             .db
             .get_asset(&hash)
             .await?
             .ok_or(QueryError::NotFound)?;
-        Ok(asset_meta(&asset))
+        let extras = self
+            .db
+            .asset_meta_extras(std::slice::from_ref(&asset.hash))
+            .await?;
+        Ok(asset_meta_with_extra(&asset, extras.get(&asset.hash)))
     }
 
     /// `thumb.get` bytes only — see [`Self::thumb_reply`].
@@ -461,6 +511,19 @@ impl QueryEngine {
         let path = match size {
             ThumbSize::S256 => paths.t256.clone(),
             ThumbSize::S1024 => paths.t1024.clone(),
+            ThumbSize::S1440 => {
+                // 1440 编码管线由 M1-2 接入；若磁盘上已有 1440 产物则直读，
+                // 否则兼容回退到 1024 路径。
+                let candidate = paths.t1024.with_file_name(format!(
+                    "{}.1440.jpg",
+                    hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                ));
+                if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
+                    candidate
+                } else {
+                    paths.t1024.clone()
+                }
+            }
         };
         if let Ok(bytes) = tokio::fs::read(&path).await {
             self.record_first_byte(started, "thumb");
@@ -672,8 +735,12 @@ pub(crate) fn is_still_image(media_type: &str) -> bool {
     media_type.to_ascii_lowercase().starts_with("image/")
 }
 
-/// storage 行 → 线上元数据: taken_at ms→s, MIME → "photo"/"video" 粗类.
-fn asset_meta(a: &storage::Asset) -> AssetMeta {
+/// storage 行 → 线上元数据: taken_at ms→s, MIME → "photo"/"video" 粗类，
+/// 同时回填可选的 `duration_ms`、`thumbhash`、`source_count`、`pair_id`、`pair_role`。
+pub(crate) fn asset_meta_with_extra(
+    a: &storage::Asset,
+    extra: Option<&AssetMetaExtra>,
+) -> AssetMeta {
     AssetMeta {
         hash: a.hash.iter().map(|b| format!("{b:02x}")).collect(),
         taken_at: a.taken_at.unwrap_or(0) / 1000,
@@ -687,10 +754,24 @@ fn asset_meta(a: &storage::Asset) -> AssetMeta {
         bytes: a.bytes.max(0) as u64,
         src_device: (a.src_device.len() == 32)
             .then(|| a.src_device.iter().map(|b| format!("{b:02x}")).collect()),
+        duration_ms: a.duration_ms.and_then(|v| u64::try_from(v).ok()),
+        thumbhash: a
+            .thumbhash
+            .as_ref()
+            .filter(|b| !b.is_empty())
+            .map(|b| base64::engine::general_purpose::STANDARD.encode(b)),
+        source_count: extra.and_then(|e| e.source_count),
+        pair_id: extra.and_then(|e| e.pair_id.clone()),
+        pair_role: extra.and_then(|e| e.pair_role.clone()),
     }
 }
 
-fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+#[cfg(test)]
+fn asset_meta(a: &storage::Asset) -> AssetMeta {
+    asset_meta_with_extra(a, None)
+}
+
+pub(crate) fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
     let hex = hex.trim();
     if hex.len() != 64 {
         return None;
@@ -702,6 +783,10 @@ fn parse_hash(hex: &str) -> Option<[u8; 32]> {
         out[i] = ((hi << 4) | lo) as u8;
     }
     Some(out)
+}
+
+fn parse_hash(hex: &str) -> Option<[u8; 32]> {
+    parse_hex_32(hex)
 }
 
 #[cfg(test)]
