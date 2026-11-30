@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import XCTest
 @testable import PPass
 
-/// #1152：诊断「复制」只写本机剪贴板并带过期时间。反证：去掉 `.localOnly` 或 `.expirationDate` ⇒ 红；
+/// 诊断「复制」只写本机剪贴板并带过期时间。反证：去掉 `.localOnly` 或 `.expirationDate` ⇒ 红；
 /// 诊断页改回 `UIPasteboard.general.string =` ⇒ 接线那条红。
 final class DiagnosticsClipboardTests: XCTestCase {
     func test_payload_is_local_only_and_expires() {

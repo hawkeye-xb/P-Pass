@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PPassCore
 
-/// #1069 §2 / #1073：手机对每条应答再核一次版本（覆盖 v2 之前的电脑），所有调用方看到同一个样子。
+/// 手机对每条应答再核一次版本（覆盖 v2 之前的电脑），所有调用方看到同一个样子。
 /// 反证：去掉 `ProtoClient.callRaw` 的 `.versionChecked()`，`testEveryCallSeesAnOldDesktopAsDesktopOutdated` 红。
 final class VersionCheckTests: XCTestCase {
     func testCompatibilityMirrorsRustForThePhoneRole() {

@@ -1,13 +1,4 @@
-// #413 三层模型的「事实」层与「意图」层的跳过名单（对位 Android `order/OrderStore.kt`）。
-//   意图（相册范围、跳过名单、暂停标志）—— 只有用户操作写；范围在 BackupScopeStore，暂停在 FlowControl，跳过名单在这里。
-//   事实（order：一次传输一行）—— 只有执行循环与对账写。
-//   待办 —— 不存；现算 = 范围内照片 − 跳过名单 − 已有结局（见 FlowEngine 的计数）。
-//
-// 与 Android 的差异（登记在 iOS 变体文档）：
-//   - 媒体身份是字符串（PHAsset.localIdentifier），相册身份也是字符串；两路归并一律按 **UTF-8 字节序**（= SQLite BINARY）。
-//   - 发现游标 G 不是 (generation, `_id`)，而是一个**不透明位置**（PHPersistentChangeToken + 批内进度），只有一个照片库，
-//     没有多卷；推进 = 覆盖写，单调性由引擎保证（不能像 Android 那样在 SQL 里取 max）。
-//   - 没有 `location_redacted`（#843/#851）：PhotoKit 给的原始资源不抹地点。
+// 订单三层模型的「事实」层与跳过名单：两路归并一律按 UTF-8 字节序（= SQLite BINARY），G 游标为不透明位置。
 import Foundation
 
 /// 一条 order（一次传输）的状态。持久化存 rawValue，**不许改名**。
@@ -34,7 +25,7 @@ public enum OrderState: String, CaseIterable, Codable, Sendable {
 }
 
 public enum OrderStoreLimits {
-    /// 同一行最多失败几次（当场重试 1 次 + 兜底对账 1 次，#413 裁定 6）；到了之后保持失败，只有用户点「重试」再来。
+    /// 同一行最多失败次数（当场重试 1 次 + 兜底对账 1 次）；之后保持失败直至用户手动重试。
     public static let maxFailures = 2
 }
 
@@ -59,7 +50,7 @@ public enum MediaOrder {
 public struct Order: Equatable, Sendable {
     public let id: Int64
     public let mediaId: String
-    /// 内容版本（只看内容变没变；Android：修改时间 + 大小，见 `sourceVersionOf`；iOS：备份那份资源的类型 + 编辑记录摘要，见 06-ios-variants「源版本」一节）。
+    /// 内容版本（只随备份内容变化，如资源类型与编辑摘要）。
     public let sourceVersion: String
     public let bucketId: String
     /// BLAKE3 hex；导入之前为 nil。
@@ -67,11 +58,11 @@ public struct Order: Equatable, Sendable {
     public let state: OrderState
     /// 失败次数（每记一次 FAILED 加 1；当场重试那一次不单独算）。
     public let attempts: Int
-    /// 建这行时的配对代号（防护列，#415 裁决 6）。
+    /// 建这行时的配对代号（防串配对防护列）。
     public let pairingId: String
     public let createdAtMs: Int64
     public let updatedAtMs: Int64
-    /// 照片库里已经没有这张的原图。CONFIRMED 不改写，只打这个标记（#416 裁决 2 / #459）。
+    /// 照片库里已经没有这张的原图；CONFIRMED 不改写，只打此标记。
     public let sourceMissing: Bool
 }
 
@@ -117,15 +108,14 @@ public struct SkipResult: Equatable, Sendable {
     public let untouched: Int
 }
 
-/// 发现游标 G：媒体源给出的不透明位置（iOS 上 = PHPersistentChangeToken + 批内进度，由 PPassMedia 编码）。
-/// 核心只存、只比较相等，从不解释它的字节。
+/// 发现游标 G：媒体源的不透明位置（PPassMedia 编码），核心只存与判等，不解析字节。
 public struct DiscoveryPosition: Equatable, Hashable, Codable, Sendable {
     public let raw: Data
 
     public init(raw: Data) { self.raw = raw }
 }
 
-/// 照片库的游标状态（对位 Android `VolumeState`，只有一个库）。
+/// 照片库的游标状态（单照片库）。
 public struct DiscoveryState: Equatable, Sendable {
     /// 已处理到的位置：之后的变化才是「新照片」。
     public let position: DiscoveryPosition
@@ -176,5 +166,5 @@ public struct SequencedAudit: Equatable, Sendable {
     public let record: AuditRecord
 }
 
-/// MOB-98：一张照片的「版本」只由内容变没变决定（Android：修改时间 + 大小；iOS 版本由媒体源自己给，见 06-ios-variants 「源版本」一节）。
+/// 一张照片的版本由内容是否变化决定。
 public func sourceVersionOf(modifiedAtMs: Int64, size: Int64) -> String { "\(modifiedAtMs):\(size)" }

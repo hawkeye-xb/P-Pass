@@ -1,6 +1,6 @@
-// 卡 #1935：对齐 Android #124（MOB-73），查看本机已备份照片/视频时优先读本机相册与文件夹原图。
+// 查看本机已备份照片/视频时优先读本机相册与文件夹原图。
 //
-// 验收场景（卡上原文）：
+// 关键行为（单测 + 反证）：
 // 1. 【E2 单测 + 反证】给定 `isMine == true` + 账本 CONFIRMED 命中 + 本地可读且 `sourceVersion` 一致，
 //    缩略图（256/1024）与原图（保存/分享/视频播放）均直接读本机，远端 ProtoClient / fetchBlob 调用次数为 0；
 //    把本机优先分支旁路后测试变红。
@@ -200,7 +200,7 @@ final class LocalSourceFirstTests: XCTestCase {
                 let body = #"{"jpeg_base64":"\#(remoteJpeg.base64EncodedString())","placeholder":false}"#
                 return try ProtoJSON.encode(Resp(id: "1", ok: true, result: try JSONValue.parse(Data(body.utf8))))
             case Methods.assetBlobTicket:
-                // #1940：票据回带请求里的内容哈希，让 fetchBlob 桩能返回与任意条目匹配的哈希（照片/视频通用）。
+                // 票据回带请求里的内容哈希，让 fetchBlob 桩能返回与任意条目匹配的哈希（照片/视频通用）。
                 let object = (try? JSONSerialization.jsonObject(with: paramsJSON)) as? [String: Any]
                 let requestedHash = (object?["hash"] as? String) ?? ""
                 let body = #"{"ticket":"\#(requestedHash)"}"#
@@ -492,7 +492,7 @@ final class LocalSourceFirstTests: XCTestCase {
         let url = try await timeline.original(item(hash: photoHash, isMine: true), progress: { _ in })
         LiveTimeline.discardShared(url)
 
-        // #1940：目录源视频同样强制回退远端，覆盖视频上行路径也不带 folder mediaId / 本地路径。
+        // 目录源视频同样强制回退远端，覆盖视频上行路径也不带 folder mediaId / 本地路径。
         // 视频走远端 original 需要正数 bytes（与 fake fetchBlob 写出的字节数一致），否则会被 unknownSize 提前挡下。
         let videoItem = item(hash: videoHash, isVideo: true, bytes: Int64(remoteJpeg.count), isMine: true)
         _ = try await timeline.thumbnail(videoItem, large: false)
@@ -561,7 +561,7 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertEqual(loads, 4, "invalidate 后立即重读")
     }
 
-    // MARK: - ④ (#1937) 取消后快速退出 / 拷贝途中改写必须拒绝
+    // MARK: ④ 取消后快速退出 / 拷贝途中改写必须拒绝
 
     /// 网格快速滚走：本机缩略图读取因取消返回 nil 时，不再发远端 `thumb.get`（对齐 `original`）。
     /// 反证：删掉 `thumbnail` 里本机读取后的 `Task.checkCancellation()`，远端 thumb.get 次数变 1，本用例红。
@@ -657,7 +657,7 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertFalse(edited.degraded)
     }
 
-    // MARK: - ⑤ (#1940) 缓存代次隔离 / 并发 .part 隔离 / 无 bytes 本机视频落 shareDir / 单调时钟回拨
+    // MARK: ⑤ 缓存代次隔离 / 并发 .part 隔离 / 无 bytes 本机视频落 shareDir / 单调时钟回拨
 
     /// 缩略图异步读取途中清空内存缓存：返回给调用方的图照常可用，但不得回填被清空过的 NSCache。
     /// 反证：去掉 `storeIfCurrentGeneration` 的代次核对、无条件 `cache.setObject`，第二次调用直接命中旧缓存，
@@ -795,7 +795,7 @@ final class LocalSourceFirstTests: XCTestCase {
     }
 }
 
-/// #1937 测试用：让「本机读取在进行中」与「外部取消」两件事有确定的先后顺序。
+/// 让「本机读取在进行中」与「外部取消」两件事有确定的先后顺序。
 private actor AsyncGate {
     private var entered = false
     private var released = false
@@ -856,7 +856,7 @@ private final class OnceFlag: @unchecked Sendable {
     }
 }
 
-/// #1940：本机缩略图读入后停住，等测试在读取途中清空缓存，再返回一张真实图片。
+/// 本机缩略图读入后停住，等测试在读取途中清空缓存，再返回一张真实图片。
 private final class GatedThumbReader: LocalOriginalReading, @unchecked Sendable {
     private let gate: AsyncGate
     private let image: UIImage
@@ -880,7 +880,7 @@ private final class GatedThumbReader: LocalOriginalReading, @unchecked Sendable 
               progress: @escaping @Sendable (Double) -> Void) async -> Bool { false }
 }
 
-/// #1940：让两路并发取回按「先后写出暂存 → 两路都到齐 → 逐路放行」的确定性顺序推进，
+/// 让两路并发取回按「先后写出暂存 → 两路都到齐 → 逐路放行」的确定性顺序推进，
 /// 用于验证两路 `inflight-*.part` 在盘上同时存在且互不删除。
 private actor StagedFetchGate {
     private var nextIndex = 0

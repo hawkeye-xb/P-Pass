@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PPass
 
-/// #1152 / #1227：全部 `PPASS_*` 调试入口只在 DEBUG 构建里生效。
+/// 全部 `PPASS_*` 调试入口只在 DEBUG 构建里生效。
 /// 反证：去掉 `value` 里的 `guard enabled` ⇒ 非 DEBUG 那几条变红；在门控外直接读 `"PPASS_…"` ⇒ 源码扫描变红。
 final class DebugLaunchInputTests: XCTestCase {
     private let suite = "debug-launch-input-tests"
@@ -25,7 +25,7 @@ final class DebugLaunchInputTests: XCTestCase {
         XCTAssertNil(DebugLaunchInput.value("PPASS_PAIR_CODE", enabled: true, environment: ["PPASS_PAIR_CODE": ""], defaults: defaults), "空串当没传")
     }
 
-    /// #1227：登记的每个键（env 与 UserDefaults 两个来源）在非 DEBUG 下都读不到。
+    /// 登记的每个键（env 与 UserDefaults 两个来源）在非 DEBUG 下都读不到。
     func test_release_ignores_every_gated_key() {
         for key in DebugLaunchInput.gatedKeys {
             defaults.set("1", forKey: key)
@@ -51,7 +51,7 @@ final class DebugLaunchInputTests: XCTestCase {
         Self.literal.matches(in: source, range: NSRange(source.startIndex..., in: source)).map { String(source[Range($0.range, in: source)!]) }
     }
 
-    /// 源码扫描门禁（#1152 起，#1227 扩到全部 `PPASS_*`）：App 源码和本地包的非测试源码里，
+    /// 源码扫描门禁：App 源码和本地包的非测试源码里，
     /// `"PPASS_…"` 字面量只许出现在 DebugLaunchInput.swift（门控函数）和整文件包在 `#if DEBUG` 里的 `PPass/Debug/*.swift`。
     /// 别处再直接读环境变量 / UserDefaults，Release 包就又多一个可被外部塞的入口。
     func test_only_the_gate_reads_ppass_keys() throws {

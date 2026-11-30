@@ -1,5 +1,5 @@
-// #1005：本地已经判得出「没有要传的」时，任何触发都不许去连桌面（不探测、不问 presence、不申请租约）。
-// 唯一例外是兜底的 PERIODIC：按设计要问桌面「这些还在吗」，留作对照。（对位 Android `FlowEngineIdleProbeTest.kt`）
+// 本地已经判得出「没有要传的」时，任何触发都不许去连桌面（不探测、不问 presence、不申请租约）。
+// 唯一例外是兜底的 PERIODIC：按设计要问桌面「这些还在吗」，留作对照。
 // 反证：让 FlowEngine.hasWork 恒返回 true → 第一条用例的探测次数不为 0，红。
 import XCTest
 @testable import PPassCore

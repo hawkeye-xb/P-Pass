@@ -64,7 +64,7 @@ final class HomeProjectionTests: XCTestCase {
         XCTAssertFalse(P.allSafeTextAllowed(.full, t, pairingLost: false, missingSource: 0))
     }
 
-    /// MOB-02 / MOB-94：权限不全 → 引导卡顶替数字（不渲染任何数，所以不可能盖「都存好了」的章）。
+    /// 权限不全 → 引导卡顶替数字（不渲染任何数，所以不可能盖「都存好了」的章）。
     func test_h_a_h_b_access_blocked_and_unreadable() {
         XCTAssertEqual(P.heroRender(.none, healthy), .accessBlocked)
         XCTAssertEqual(P.heroRender(.partial, healthy), .accessBlocked)
@@ -77,7 +77,7 @@ final class HomeProjectionTests: XCTestCase {
         XCTAssertFalse(P.allSafeTextAllowed(.partial, healthy, pairingLost: false, missingSource: 0))
     }
 
-    /// #1811：还有可用来源时权限不全不再压成「自动备份已停止」——纯目录按普通进度渲染；
+    /// 还有可用来源时权限不全不再压成「自动备份已停止」——纯目录按普通进度渲染；
     /// 目录 + 相册混合单独出「相册未完整授权」，只给「调整范围」出口。
     /// 反证：`heroRender` 去掉 `hasUsableSource` / `mixedAlbumIncomplete` 分支，本条红。
     func test_i_usable_source_keeps_progress_and_mixed_album_incomplete() {
@@ -120,7 +120,7 @@ final class HomeProjectionTests: XCTestCase {
         XCTAssertEqual(P.backupUiState(facts(EngineSnapshot(state: .idle, pending: 5)), noAlbums: false), .idle)
     }
 
-    /// #1092：取原图这一段。从 iCloud 下载 → 专门的状态（带进度、仍算进行中、可暂停）；本机读取 → 照常「传输中」。
+    /// 取原图这一段。从 iCloud 下载 → 专门的状态（带进度、仍算进行中、可暂停）；本机读取 → 照常「传输中」。
     /// 反证：下载期间沿用上一张的 current（字节不动）→ 15 秒后「没有新数据」。
     func test_fetching_original_from_icloud_has_its_own_state() {
         var v = EngineSnapshot(state: .running, pending: 4, doneThisRound: 2)
@@ -202,7 +202,7 @@ final class HomeProjectionTests: XCTestCase {
         }
     }
 
-    // MARK: #2082 heroSurfaceTone 状态矩阵
+    // MARK: heroSurfaceTone 状态矩阵
 
     func test_hero_surface_tone_matrix() {
         let done = P.tripletOf(n: 10, confirmed: 10, lastSuccessAt: 1)

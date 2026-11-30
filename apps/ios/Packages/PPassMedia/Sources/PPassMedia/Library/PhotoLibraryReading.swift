@@ -1,11 +1,9 @@
 import Foundation
 import Photos
 
-/// 相册库里的一个集合（PhotoKit `PHAssetCollection` 的值类型投影）。
-///
-/// 不做任何取舍——哪些集合进可选列表由 ``AlbumCatalog`` 决定，这样取舍规则能脱离真库用 fake 测。
+/// 相册库集合的值类型投影（不做过滤，取舍由 ``AlbumCatalog`` 决定）。
 public struct LibraryCollection: Equatable, Sendable {
-    /// `PHAssetCollection.localIdentifier`。同一台设备上稳定；跨设备 / 重装后不保证（见 README 差异 ④）。
+    /// `PHAssetCollection.localIdentifier`（本机稳定，跨设备不保证）。
     public let id: String
     /// `localizedTitle` 原样：智能相册由系统按 App 的本地化给出；用户相册是用户起的名字，可能为 nil 或空串。
     public let title: String?

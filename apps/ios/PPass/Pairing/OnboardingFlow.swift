@@ -2,20 +2,13 @@ import AVFoundation
 import PPassCore
 import SwiftUI
 
-/// 欢迎 → 扫码 / 手动输入配对串 → 配对状态（对位 Android Onboarding.kt + ScanScreen.kt + PairStatusScreen）。
-/// 手动粘贴的配对串与二维码是**同一个字符串**，走同一条路（`AppModel` → PairingService.pair）。
-/// 没有相机（模拟器）或没给相机权限时，扫码页直接说明并给出「手动输入」入口。
+/// 配对引导流：手动粘贴串与二维码走同一路径，无相机权限时由扫码页切到手动输入。
 struct OnboardingFlow: View {
-    /// `manual(fromScan:)`：手动输入从哪儿进来就退回哪儿（Android ScanScreen `leaveManual`：扫码页点进来 → 回扫码页，
-    /// 欢迎页直接进来 → 回欢迎页）。
+    /// 手动输入页返回到进入它的来源页（扫码页或欢迎页）。
     enum Step: Equatable { case welcome, scan, manual(fromScan: Bool), status(PairStep) }
     enum PairStep: Equatable {
         case waiting
-        /// 提交成功之后才有的验证码页（电脑名 + 6 位数字 + 电脑标识）。扫码后不经任何询问直接到这里（中间只有发请求的等待）。
         case code(PairCodeShown)
-        /// refused：titleKey = 标题（`PairNote.titleKey`）；note = 原因行（自带操作，nil = 只有标题）；
-        /// errorCode = 原因行下的小字「错误代码：…」。
-        /// failed：哪一种失败页；诊断原文进日志。
         case refused(titleKey: String, note: String?, errorCode: String? = nil), needsUpdate(OutdatedSide), failed(PairFailure)
     }
 
@@ -59,7 +52,6 @@ struct OnboardingFlow: View {
             }
         }
         .onAppear(perform: applyRoute)
-        // 电脑端移除本机配对、被拒即清理之后说明一次（对位 Android PairingRemovedNoticeStore）。
         .alert(L.s("pairing_lost_title"), isPresented: $app.showPairingRemovedNotice) {
             Button(L.s("missing_source_notice_dismiss")) { app.dismissPairingRemovedNotice() }
         } message: {
@@ -78,11 +70,8 @@ struct OnboardingFlow: View {
         }
     }
 
-    /// 手动输入页「返回」去哪（Android `leaveManual`）。
     static func manualBackTarget(fromScan: Bool) -> Step { fromScan ? .scan : .welcome }
 
-    /// 同 Android WelcomeScreen：顶部字标「P-PASS」，标题衬线 36 压在下半屏，三步是三行 ink-40 小字（不成卡），
-    /// 主按钮 64 高 / 19 字与「无法扫码？手动配对」组成配对操作组紧贴；页脚「还没装电脑端？获取下载链接」以 ≥28pt 留白推至底部并弱化为常规字重 ink-40。
     static func makeWelcomeScreen(flowModel: FlowModel) -> WelcomeScreen {
         WelcomeScreen(
             onScan: { flowModel.openScan() },
@@ -124,7 +113,7 @@ struct OnboardingFlow: View {
     }
 
     private func applyRoute() {
-        // 配对失效卡「重新连接」时相机已授权 → 直达扫码页（对位 Android），不停在欢迎页。
+        // 配对失效重连时直达扫码页，不停在欢迎页
         if app.resumeToScan {
             app.consumeResumeToScan()
             step = .scan
@@ -293,7 +282,7 @@ struct ManualPairScreen: View {
             }
         }
         .onAppear {
-            // 自动化（模拟器端到端，仅 DEBUG 构建）：环境变量直接给配对串，等同于用户粘贴后点「连接」。
+            // 仅 DEBUG：端到端注入配对串
             if let code = DebugLaunchInput.pairCode {
                 text = code
                 if let c = PairCode.normalized(code) { onSubmit(c) }
@@ -308,7 +297,7 @@ struct PairStatusScreen: View {
     let onRetry: () -> Void
 
     var body: some View {
-        // 对位 Android 的垂直居中；`minHeight: geo.size.height` 让内容矮时居中、大字号超高时照常可滚，不被裁掉。
+        // `minHeight: geo.size.height` 让内容矮时垂直居中、大字号超高时仍可滚动
         GeometryReader { geo in
             ScrollView {
                 content
@@ -318,7 +307,6 @@ struct PairStatusScreen: View {
         }
         .ppScreen()
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            // 同 Android：两种状态都是描边次级按钮（58 高 / 18 字），这一屏没有主动作。
             Group {
                 if step.isWaiting {
                     PPButton(title: L.s("cancel"), kind: .quiet, height: 58, fontSize: 18, action: onCancel)
@@ -330,26 +318,22 @@ struct PairStatusScreen: View {
         }
     }
 
-    /// 同 Android PairStatusScreen：只有标题 + 正文，不加状态图标；等待时保留系统转圈（原生的进行中指示）。
     @ViewBuilder private var content: some View {
         VStack(spacing: 14) {
             switch step {
             case .waiting:
-                // 等待页只有标题和转圈。
                 ProgressView().controlSize(.large).padding(.bottom, 6)
                 message(title: L.s("pair_waiting_title"))
             case .code(let shown):
                 PairCodeView(shown: shown)
             case .refused(let titleKey, let note, let errorCode):
-                // 正文就是原因行（自带操作）；电脑上点了拒绝时没有原因行。
                 message(title: L.s(titleKey), body: note,
                         footnote: errorCode.map { L.f("error_code_line", $0) })
             case .needsUpdate(let side):
-                // 配对过程中发现版本不兼容——标题「需要更新」，正文说清是哪一端的 P-Pass。
                 message(title: L.s("pair_needs_update_title"),
                         body: L.s(side == .phone ? "state_waiting_phone_outdated" : "state_waiting_desktop_outdated"))
             case .failed(let kind):
-                // 异常原文不上屏（tokens.json rules 第 10 条），只在日志里；按失败种类各一页。
+                // 诊断原文不上屏，只写日志
                 switch kind {
                 case .unreachable: message(title: L.s("pair_failed_title"), body: L.s("pair_failed_body"))
                 case .notACode: message(title: L.s("not_a_code"))
@@ -371,7 +355,6 @@ struct PairStatusScreen: View {
 }
 
 extension OnboardingFlow.PairStep {
-    /// 还在等的两种（发请求中 / 显示验证码中）：底部是「取消」，其余是「重新扫码」。
     var isWaiting: Bool {
         switch self {
         case .waiting, .code: return true
@@ -380,10 +363,7 @@ extension OnboardingFlow.PairStep {
     }
 }
 
-/// 验证码页（对位 Android PairCodeScreen），从上到下、主次由强到弱：「正在连接」小标签 → 电脑名 → 6 位验证码（3 + 3）→
-/// 说明 → 电脑标识。字号只用 PPFont 语义样式（随系统字号缩放）：验证码 pairCode > 电脑名 title3 > 说明 body > 标识 monoSmall，
-/// 电脑名封顶在 AX4（`nameCap`，系统 dynamicTypeSize 上限）：title3 涨得比 largeTitle 快，不封顶的话 AX5 会反超验证码。
-/// 与 Android 的主次一致；两端字号差异登记在 tokens.json platforms.ios。
+/// 验证码页：电脑名封顶在 AX4（title3 随系统字号增长比 largeTitle 快，防止 AX5 下反超验证码）。
 struct PairCodeView: View {
     let shown: PairCodeShown
     static let nameCap = DynamicTypeSize.accessibility4

@@ -2,15 +2,13 @@
 import Foundation
 
 public enum ScopePolicy {
-    /// 这次保存相对上次**新增**的相册（MainActivity：`if (prevScope == null) sel else sel - prevScope`）。
-    /// 非空才触发 SCOPE_ADDED；减少相册或原样保存不触发。previous == nil = 从未保存过范围，选了的全算新增。
+    /// 相对上次新增的相册；previous == nil 表示从未保存过，选中项全算新增。
     public static func added(previous: Set<String>?, selected: Set<String>) -> Set<String> {
         guard let previous else { return selected }
         return selected.subtracting(previous)
     }
 
-    /// 「已选相册」计数（HomeScreen `selectedExistingCount`，#836）：已选且当前存在。
-    /// existing == nil = 读不到相册（无完整授权），无从判断哪些还在，沿用已选个数；selected == nil = 从未保存。
+    /// 已选且当前存在的相册数；existing == nil 时（无完整授权）沿用 selected.count。
     public static func selectedExistingCount(selected: Set<String>?, existing: Set<String>?) -> Int? {
         guard let selected else { return nil }
         guard let existing else { return selected.count }
@@ -18,11 +16,8 @@ public enum ScopePolicy {
     }
 }
 
-/// 备份范围的时间一档（#1263）：只有「从今天起」和「全部」两档，不做自选日期。
-/// 「从今天起」存的是**绝对时刻**（选定那天的零点，unix ms），不是每次求值时现算的「今天」——否则窗口每天往后滑，
-/// 昨天还没传完的会被踢出范围。
-///
-/// 统一时间语义：优先媒体拍摄/创建时间，取不到时才回退文件修改时间。修改时间仍可用于内容版本识别，不与范围过滤混用。
+/// 备份范围时间档：仅「从今天起」与「全部」。
+/// 「从今天起」存选定当天零点绝对时间戳（ms），避免窗口每日滑动；优先拍摄时间，缺失时回退文件修改时间。
 public enum BackupSince: Equatable, Sendable {
     case all
     case since(ms: Int64)
@@ -31,8 +26,7 @@ public enum BackupSince: Equatable, Sendable {
 }
 
 extension ScopePolicy {
-    /// 保存时落盘的时间档。选「全部」→ 全部；选「从今天起」且之前已经是「从今天起」→ 锚点不动（编辑相册不该把起点往后挪）；
-    /// 其余（首次保存 / 从「全部」改回来）→ 当天零点（#1263：「今天」从零点算，今天已经拍的照片也算）。
+    /// 落盘的时间档：已在「从今天起」时编辑相册保持原锚点不动，其余取当天零点。
     public static func sinceForSave(previous: BackupSince?, wantsAll: Bool, now: Date, calendar: Calendar = .current) -> BackupSince {
         if wantsAll { return .all }
         if case .since(let ms)? = previous { return .since(ms: ms) }
@@ -49,15 +43,13 @@ extension ScopePolicy {
         }
     }
 
-    /// 选范围页一进来时间档是不是「全部」（对位 Android `initialScopeTime`）：保存过 → 回显；没保存过、只给了部分照片 →
-    /// 「全部」（10-30：只挑了几张就是想传它们，多半是以前的照片）；没保存过、完整访问 →「从今天起」。
+    /// 选范围页初始时间档：已保存则回显；未保存且部分授权默认「全部」，完整访问默认「从今天起」。
     public static func initialWantsAll(saved: BackupSince?, partialAccess: Bool) -> Bool {
         if let saved { return saved.isAll }
         return partialAccess
     }
 
-    /// 选范围页的初始勾选：从未保存过 → 默认勾上「最近项目」（iOS 上相机拍的照片只在这里，对位 Android 的相机相册，#1263）；
-    /// 保存过 → 已保存且当前还在的（新相册默认不勾，MOB-02）。
+    /// 选范围页初始勾选：未保存时默认勾选「最近项目」，已保存时只保留仍存在的已选项（新相册默认不勾）。
     public static func initialSelection(saved: Set<String>?, available: Set<String>, cameraAlbum: String?) -> Set<String> {
         guard let saved else { return cameraAlbum.map { available.contains($0) ? [$0] : [] } ?? [] }
         return saved.intersection(available)
@@ -83,9 +75,7 @@ extension ScopePolicy {
     }
 }
 
-/// 范围键（`MediaSnapshot.bucketId` / `Order.bucketId`）的 iOS 编码：媒体源定义、引擎只经注入的 `inScope` 解释（FlowTypes）。
-/// 内容 = 可选的有效拍摄时刻一行 `t:<unix ms>` + 所属来源 id（相册或 folder:<sourceId>）每行一个。时间编在键里，是为了让已经落库的 order 也能按时间档判断
-/// （改回「从今天起」后，没传的以前的照片不再传）。没有时间行（拍摄时间未知 / #1263 之前建的行）在「从今天起」下算范围外。
+/// 范围键编码：可选 `t:<unix ms>` 行加所属来源 id 行。将时间编入键中以便已落库订单也能按当前时间档过滤；无时间行在「从今天起」下算范围外。
 public enum ScopeKey {
     static let timePrefix = "t:"
 

@@ -1,4 +1,4 @@
-// #973：首页计数读库失败要抛出去，不许落成 0。
+// 首页计数读库失败时向上抛出而不回退为 0 的测试。
 import Foundation
 import XCTest
 @testable import PPassCore

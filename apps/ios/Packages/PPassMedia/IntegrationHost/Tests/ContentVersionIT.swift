@@ -3,7 +3,7 @@ import Photos
 import UIKit
 import PPassMedia
 
-/// #968 / #1016 真 PhotoKit：收藏、加进相册不换版本（修改时间口径会变，反证），编辑换版本，再编辑再换，还原回到原值。
+/// 真 PhotoKit 集成测试：收藏/加相册不换版本，编辑换版本，还原回到原值。
 final class ContentVersionIT: XCTestCase {
     private func asset(_ id: String) -> PHAsset { PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).firstObject! }
     private let reader = OriginalContentReader()

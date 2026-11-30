@@ -1,4 +1,4 @@
-// #1731 卡 3：LiveBackend 装配的 wiring 测试——统一经 Composite（无目录也走 Composite，ADR §1「不另做实施分支」）、
+// LiveBackend 装配的 wiring 测试——统一经 Composite、
 // 按全部 folderSources 装配多来源、folder:<sourceId> 按 mediaId 里的 sourceId 精确路由、folder 与相册统一范围和时间过滤。
 // 用装配函数本体核对：LiveBackend 引擎拿到的 media / importer / inScope 就是 assembleMedia / engineInScope 的产物，
 // 不构造 LiveBackend（要真钥匙串 / 控制面）；装配件用与 FolderImporterTests 相同的本地临时目录 + 真 NativeProvider。
@@ -40,7 +40,7 @@ final class CompositeWiringTests: XCTestCase {
                                              provider: native!, logger: logger)
     }
 
-    // 统一经 Composite（ADR §1「不另做实施分支」）：无登记目录也是 Composite 装配（不是裸 PhotoMediaSource）。
+    // 统一经 Composite：无登记目录也是 Composite 装配（不是裸 PhotoMediaSource）。
     // 反证：装配回退成「空目录直接返回 PhotoMediaSource」→ 断言红。
     func testAssemblyWithoutFolderSourcesStillUsesComposite() throws {
         let assembled = try assemble(folderSources: [])
@@ -127,9 +127,9 @@ final class CompositeWiringTests: XCTestCase {
         XCTAssertEqual(folder.released.get(), ["hash-x", "hash-x"], "广播且幂等：两次调用两次送达")
     }
 
-    // MARK: #1763 运行时目录集合替换（设置页添加 / 移除 / 重新授权后进引擎的唯一出口）
+    // MARK: 运行时目录集合替换（设置页添加 / 移除 / 重新授权后进引擎的唯一出口）
 
-    // 添加：替换后新来源的媒体在 Composite 扫描里出现（引擎不重启也能发现新目录，ADR §1 统一经 Composite）。
+    // 添加：替换后新来源的媒体在 Composite 扫描里出现。
     // 反证：replaceFolderSources 改成 no-op（集合固定在 init）→ inScope 扫不到 → 红。
     func testReplaceFolderSourcesMakesNewSourceDiscoverable() async throws {
         let assembled = try assemble(folderSources: [])
@@ -140,7 +140,7 @@ final class CompositeWiringTests: XCTestCase {
         XCTAssertNotNil(batch.first(where: { $0.mediaId.hasPrefix("folder:\(id):") }), "替换后新目录的媒体要能被发现")
     }
 
-    // 移除：替换后旧来源不再被发现、id 不被认领（与「装配里没有 → 缺席」同一口径，ADR §4）。
+    // 移除：替换后旧来源不再被发现、id 不被认领。
     // 反证：替换后仍保留旧来源 → 第一条红；误路由到 library → 第二条红。
     func testReplaceFolderSourcesDropsRemovedSource() async throws {
         let s1 = try addFolder("removed-later")
@@ -173,7 +173,7 @@ final class CompositeWiringTests: XCTestCase {
     }
 
     // SourceUnavailable 从装配产物穿透：整条 Flow 等待的口径（引擎侧由 SourceUnavailableEngineTests 覆盖）。
-    // 触发用 ADR 异常口径第一行「书签不存在、损坏」：确定性，不依赖模拟器对已删目标的解析行为。
+    // 触发用 异常口径第一行「书签不存在、损坏」：确定性，不依赖模拟器对已删目标的解析行为。
     // 反证：装配层把它吞成 nil / 空集 → 引擎按「没有待办」结束而不是等待 → 红。
     func testWiringSourceUnavailablePassesThrough() async throws {
         let s = try addFolder("gone")

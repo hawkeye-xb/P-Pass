@@ -1,19 +1,5 @@
-// #981：失败通知的触发集合与去重，对位 Android `DefinitiveEventNotices.kt`（#130 第 1 层）。
-//
-// 只发「确定、不会自愈、用户能处理」的三类事件：
-// 1. 配对失效：桌面明确不认这台手机。去重键是配对代号（pairingId）；只有「没配对了」或「换了代号（重新扫码）」才复位。
-// 2. 相册权限变差（完整 → 部分 / 无，部分 → 无）：记上次看到的档位，变差才发，回到完整复位；没有基线只记不发。
-// 3. 后台被停：iOS 的对位物是「后台 App 刷新」从可用变成不可用（Android 的对位是电池优化被重新打开），
-//    且用户要后台备份（`AutoBackupPrefs.requested()`）时才发；没有基线只记不发。
-//
-// 「备份出问题」（单张 / 整体失败、Trouble）**不发**：Android 因 #418（失败分类刚落地，多半误报或会自愈）故意不发。
-// Android 的另一半「后台中断」（MOB-28：同一次开机内监听凭空消失 = force-stop / OEM 清理）iOS 没有对位物，
-// 登记在 docs/design/2026-08-29-arch01-backup-core/06-ios-variants.zh-CN.md。
-//
-// 去重状态落盘（`definitive_notices.json`，文件名与字段同 Android）：每次后台任务拉起的都是新进程，只放内存会每次重发。
-//
-// 开关 / 系统授权只挡「发出去」这一步（`deliverable`），状态照常往前走（与 Android 一致）：
-// 否则开关关着 / 未授权时发生过的事，会在用户打开开关或授权那一刻一起补发。
+// 确定性失败通知的触发判定与去重：只发「确定、不会自愈、用户能处理」的三类（配对失效、相册权限变差、后台刷新被停）。
+// 单张/整体失败不发通知（易误报或自愈）。状态落盘以便后台新进程去重；未授权或关开关时照常推进状态但不补发。
 import Foundation
 
 /// 三类确定事件；每类一个通知标识（后发的替换先发的，恢复时按它撤）。
@@ -25,7 +11,7 @@ public enum NoticeEvent: String, CaseIterable, Sendable {
     public var notificationIdentifier: String { "ppass.\(rawValue)" }
 }
 
-/// 相册权限三档（Android `MediaAccess`）。iOS 的 denied / restricted / notDetermined 都归 `.none`，与首页同口径。
+/// 相册权限三档。denied / restricted / notDetermined 均归 `.none`，与首页同口径。
 public enum MediaAccessTier: String, Sendable {
     case full, partial, none
 
@@ -65,10 +51,9 @@ public struct DefinitiveFacts: Equatable, Sendable {
     /// 用户要后台备份（意图，不是此刻排没排上）。
     public var backgroundRequested: Bool
     public var backgroundRefresh: BackgroundRefreshAvailability
-    /// #1272 B：「自动备份」规则开着。权限被收回 / 改成部分只在规则开着时通知（规则关着是正常状态，不是故障）。
+    /// 「自动备份」规则开着。仅规则开着时才通知权限被收回或降档。
     public var autoRuleOn: Bool
-    /// #1811：还有能继续备份的来源（可用目录，或完整授权下已选且存在的相册）。有可用来源时，
-    /// 照片权限变差不等于「自动备份已停止」，不发相册权限变差通知。
+    /// 还有可用来源（可用目录或有效已选相册）时，照片权限变差不触发通知。
     public var hasUsableSource: Bool
 
     public init(pairingId: String?, pairingLost: Bool, mediaAccess: MediaAccessTier, backgroundRequested: Bool, backgroundRefresh: BackgroundRefreshAvailability, autoRuleOn: Bool = true, hasUsableSource: Bool = false) {
@@ -82,7 +67,7 @@ public struct DefinitiveFacts: Equatable, Sendable {
     }
 }
 
-/// 落盘的上一次状态（字段名同 Android；`lastBackgroundRefreshAvailable` 对位 `lastBatteryWhitelisted`）。
+/// 落盘的上一次通知去重状态。
 public struct DefinitiveNoticeState: Codable, Equatable, Sendable {
     /// 已为哪个配对代号发过「配对失效」。
     public var notifiedLostPairingId: String?
@@ -113,8 +98,7 @@ public func decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: Definiti
     var cancel: Set<NoticeEvent> = []
     let paired = facts.pairingId != nil
 
-    // 1. 配对失效：键是 pairingId。换了代号（重新扫码）才复位；lost 变 false（进程重启）不算恢复。
-    // #1119：被拒即清理会把配对记录删掉再提示用户，所以「没有配对」不能复位、也不能撤通知——否则通知刚发就被撤。
+    // 1. 配对失效：键是 pairingId；被拒即清理会删配对记录，因此「没有配对」不能复位也不能撤通知。
     var notifiedLostPairingId = prev.notifiedLostPairingId
     if let notified = notifiedLostPairingId, let current = facts.pairingId, notified != current {
         notifiedLostPairingId = nil
@@ -126,8 +110,7 @@ public func decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: Definiti
         cancel.remove(.pairingLost)
     }
 
-    // 2. 相册权限：变差才发，回到完整复位；没有基线只记不发；没配对时只记。
-    // #1811：还有可用来源（目录照常备份）时，「自动备份已停止」不是事实，不发。
+    // 2. 相册权限：变差才发，回到完整复位；还有可用来源时不发。
     let lastAccess = prev.lastMediaAccess.flatMap(MediaAccessTier.init(rawValue:))
     if let last = lastAccess, facts.mediaAccess.rank < last.rank, paired, facts.autoRuleOn, !facts.hasUsableSource {
         post.append(.mediaAccessRevoked(now: facts.mediaAccess))

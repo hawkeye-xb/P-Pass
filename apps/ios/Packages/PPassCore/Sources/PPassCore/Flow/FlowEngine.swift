@@ -1,18 +1,6 @@
-// #891：逐张循环（对位 Android `flow/FlowEngine.kt`，依赖倒置：循环不认识「哪类照片」，只认识「取件来源」）。
-//
-// 入口（不持有执行租约、不读文件、不做 presence 网络请求）：
-//   暂停？→ 游标就位（G 缺失 / 照片库换了 → 扫描置脏）→ 精确计数 → 条件 → 有活吗 → 探测 + 桌面健康 →
-//   申请执行租约 + 一条推送订阅。
-// 循环每张：重检 → 取件（固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传）→ 准备（已有 order 重新导入比 hash；
-//   新照片导入算 hash）→ 传输（offer，桌面「已有」即完成）→ 提交（只有新照片推进 G，扫描只推进 S）。
-// 取不到 → 释放租约、订阅。
-//
-// 单写者：引擎是一个 actor，所有状态变更都在它上面顺序发生（Android 是单线程 dispatcher）。导入、读照片库、走网络都是
-// `await` 出去，挂起期间 actor 空出来处理别的命令（暂停、取消），所以不会被一张 4GB 视频卡住。
-//
-// 取消语义（与 Kotlin 不同，必须显式）：Kotlin 在任何挂起点被取消都会抛 CancellationException；Swift 不会。
-// 所以每个 `await` 端口调用之后都 `try Task.checkCancellation()`，与 Kotlin 会抛的位置一一对应。取消之后还要做的收尾
-// （重算待办、审计冲刷）放进一个不继承取消的非结构化 Task 里等它完成——对位 `withContext(NonCancellable)`。
+// 逐张备份引擎（actor 单写者）：只通过协议接口取件、导入、传输与提交。
+// 取消语义：Swift 不会在挂起点自动抛取消，故每个端口 await 后均显式 `try Task.checkCancellation()`；
+// 取消后的收尾放进不继承取消的非结构化 Task 中等待完成。
 import Foundation
 
 public actor FlowEngine {
@@ -42,11 +30,11 @@ public actor FlowEngine {
     private let onPairingIdAdvertised: @Sendable (String) -> Void
     /// 视图变化的出口（UI 投影订阅它）。
     private let onView: @Sendable (EngineView) -> Void
-    /// #1272：手选（系统选择器）。nil = 没有这件事（测试用）。取件时优先于自动备份，对账 / 计数碰不到它。
+    /// 手选队列（nil 表示未启用）；取件优先于自动备份，不入对账与计数。
     private let picked: PickedStore?
-    /// #1272：App 此刻在前台。手选只在前台传（itemProvider 只在进程存活期间有效，不复制进 App 空间）。
+    /// App 当前在前台；手选 itemProvider 仅在进程存活时有效，只在此时传输。
     private let isForeground: @Sendable () -> Bool
-    /// #1272 B：「自动备份」规则开关。关着 = 自动备份那一支不跑，只跑手选。
+    /// 「自动备份」规则开关；关时只跑手选队列。
     private let autoRuleEnabled: @Sendable () -> Bool
 
     // MARK: 状态（只在 actor 上读写）
@@ -66,11 +54,11 @@ public actor FlowEngine {
     private var cycleActive = false
     private var pendingTriggers: [TriggerReason] = []
     private var started = false
-    /// #1272：正在传的是手选的一张（退到后台时据此打断这一轮）。
+    /// 当前正在传的是手选照片（退后台时据此打断本轮）。
     private var processingPicked = false
-    /// AUDIT-07：这一轮已经发出的逐张事实计数（键 == 桌面 `audit_item_evidence.outcome`）。
+    /// 本轮已发出逐张事实计数（键同桌面 `audit_item_evidence.outcome`）。
     private var roundOutcomes: [String: Int] = [:]
-    /// #958：这一轮因「只传照片」没处理的视频。按 mediaId 去重——同一段在一轮里可能先被发现建行、再被待传取件看到（#991）。
+    /// 本轮因「只传照片」跳过的视频，按 mediaId 去重。
     private var roundVideosDeferred = Set<String>()
     private var lastPublished: EngineView?
     private var lastPublishedAt: Int64 = .min
@@ -216,7 +204,7 @@ public actor FlowEngine {
 
     // MARK: 审计
 
-    /// 一条审计事实。`round_id` 一律取**当前未闭合的那一轮**（AUDIT-07）；不在任何一轮里的事实为 nil。
+    /// 一条审计事实。`round_id` 取当前未闭合轮次（不在轮次内则为 nil）。
     private func audit(_ kind: String, _ payload: [String: String], roundId: String?? = .none) -> AuditRecord {
         let rid: String?
         switch roundId {
@@ -226,12 +214,12 @@ public actor FlowEngine {
         return AuditRecord(eventId: UUID().uuidString.lowercased(), kind: kind, roundId: rid, occurredAtMs: clock(), payload: payload)
     }
 
-    /// AUDIT-06：逐张审计一律带 `itemRef`（`media:<id>`），桌面据此落逐张证据。
+    /// 逐张审计附带 `itemRef`（`media:<id>`）。
     private func itemAudit(_ kind: String, _ mediaId: String, _ payload: [String: String]) -> AuditRecord {
         audit(kind, payload.merging(["itemRef": "media:\(mediaId)"]) { a, _ in a })
     }
 
-    /// 这条事实**已经写进 outbox** 之后才计入本轮自报计数（Android 在构造审计时就计，转换失败时会多算一条）。
+    /// 写入 outbox 后再计入本轮自报计数，避免转换失败时多算。
     private func countOutcome(_ record: AuditRecord) {
         let outcome: String?
         switch record.kind {
@@ -254,7 +242,7 @@ public actor FlowEngine {
     public func start() async {
         if started { return }
         started = true
-        // AUDIT-07：上一次进程被杀掉时留下的未闭合轮——先替它补上终态（不带计数：桌面按证据自己重算）。
+        // 替被杀进程留下的未闭合轮补记终态（不带计数，由桌面按证据重算）。
         if let abandoned = (try? store.openRoundId()) ?? nil {
             log("round \(abandoned): closing the round a killed process left open")
             do { try store.closeRound(finishedAudit(abandoned, [:])) } catch { log("round \(abandoned): close failed (\(error))") }
@@ -263,8 +251,7 @@ public actor FlowEngine {
         bump()
     }
 
-    /// 任何触发的唯一入口：只叫醒循环（在跑就合并，D-02）。暂停中只记意图（新增相册置脏、重算待办），不跑。
-    /// 返回 true = 这次触发起了一轮新的循环。
+    /// 触发唯一入口（在跑时合并）；暂停中只记意图并重算待办。返回 true 表示新起了循环。
     @discardableResult
     public func trigger(_ reason: TriggerReason) async -> Bool {
         if reason == .scopeAdded {
@@ -304,14 +291,14 @@ public actor FlowEngine {
         }
     }
 
-    /// C-01：暂停只在「备份中」有效。写暂停标志 → 退出循环（传输端口在取消时同步发 `flow.suspend`）→ 释放租约。
+    /// 暂停仅在备份中有效：写暂停标志 → 退出循环（传输端口同步发 `flow.suspend`）→ 释放租约。
     @discardableResult
     public func pause() async -> Bool {
         guard globalState() == .running else {
             log("pause ignored: not running (\(globalState().rawValue))")
             return false
         }
-        // AUDIT-07：先记下被打断的那一轮——「暂停」决策要挂到它身上。
+        // 先记下被打断的轮次以便挂入暂停决策审计。
         let interrupted = (try? store.openRoundId()) ?? nil
         setPausedFlag(true)
         pendingTriggers.removeAll()
@@ -322,7 +309,7 @@ public actor FlowEngine {
         return true
     }
 
-    /// 断开（UX-06）：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
+    /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
         pendingTriggers.removeAll()
         await cancelAndJoinCycle()
@@ -397,10 +384,8 @@ public actor FlowEngine {
         return n
     }
 
-    /// 执行时间可能被系统收回（iOS 的某个执行窗口到期，对位 Android onTimeout）：记原因、停循环、等待中。下一次触发照常再申请。
-    /// #1007：Android 的 FGS 是唯一来源，被收走就是事实；iOS 的租约是多个窗口的并集，到期信号又是在窗口外发出、异步送到的。
-    /// 所以停不停只在这里、按此刻的租约定：还有执行时间（例如信号在路上时用户回了前台）就不停；
-    /// 停的过程中（等在飞的那张退出）执行时间又回来了、还有触发进来，接着跑这些触发，不丢。
+    /// 执行窗口到期通知：因 iOS 租约是多窗口并集且信号异步到达，在此按实时租约决定停不停；
+    /// 停循环期间若执行时间恢复且仍有待办触发，立即重启。
     public func onLeaseExpired() async {
         guard !lease.hasExecutionTime else {
             log("execution window closed, another one is still open: the loop keeps running")
@@ -420,20 +405,19 @@ public actor FlowEngine {
         await trigger(.appForeground)
     }
 
-    /// #439：前台心跳确认桌面可达。只在「等待中（桌面不可达 / 桌面不健康且最近一次探测本身就报不健康）」时叫醒循环。
+    /// 前台心跳确认桌面可达时，仅在等待桌面不可达/不健康或版本不兼容时唤醒循环。
     public func onDesktopReachable() async {
         guard let waiting = control.waitReason() else { return }
         let wake: Bool
         switch waiting {
         case .desktopUnreachable: wake = true
         case .desktopStorageFull, .desktopLibraryUnavailable, .desktopStorageError: wake = waitReasonOf(desktopHealth) != nil
-        // iCloud 原图在等的是互联网，不是桌面——连得上桌面证明不了 iCloud 拉得到。
-        // #1072 / #1073：心跳只在版本兼容时才报可达——能走到这里说明已经不再过旧。
+        // iCloud 拉取依赖互联网而非桌面；版本兼容由心跳校验通过放行。
         case .phoneOutdated, .desktopOutdated: wake = true
-        // 健康探针看不出 `internal`：同「探测报健康的对端失败」，交给退避探测。
+        // 健康探针无法反映 internal 错误，交由退避探测处理。
         case .notPaired, .disabled, .wifi, .battery, .executionBlocked, .unexpectedError, .originalUnavailable, .localStorageFull,
              .desktopInternal: wake = false
-        // #1731：桌面可达证明不了目录授权恢复——等用户回前台重新授权。
+        // 桌面可达无法恢复目录授权，等用户回前台重新授权。
         case .sourceUnavailable: wake = false
         }
         guard wake else { return }
@@ -451,7 +435,7 @@ public actor FlowEngine {
         await trigger(.networkChange)
     }
 
-    /// C-13：手机此刻没有任何可用网络 → 在飞的这张立即判路径失败。
+    /// 无任何可用网络时立即将当前在飞项判为路径失败并停循环。
     public func onNetworkLost() async {
         guard cycleActive else { return }
         log("network lost: path failure for the in-flight item; waiting for the network to come back")
@@ -484,7 +468,7 @@ public actor FlowEngine {
             scheduler.scheduleWhenConditionsMet(r)
         case .retryProbes:
             if control.retryLadderSpent() {
-                // #762：这次故障已经排过一组，不再加排——否则「开始传之后才出错」会每轮重排、无界循环。
+                // 这次故障已排过一组探测，避免开始传输后出错导致无界重排。
                 log("waiting for \(reason.rawValue): retry probes already used for this outage")
             } else {
                 scheduler.scheduleUnreachableProbes()
@@ -494,7 +478,7 @@ public actor FlowEngine {
         }
     }
 
-    /// #762：成功了——这次故障结束：清掉「退避已用」，撤掉还没跑的探测。
+    /// 本次故障结束：清除退避已用标记并取消未跑探测。
     private func recovered(_ why: String) {
         guard control.retryLadderSpent() else { return }
         control.setRetryLadderSpent(false)
@@ -537,10 +521,8 @@ public actor FlowEngine {
                 }
             }
             if status.phase != .idle { setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason)) }
-            // 对位 withContext(NonCancellable)：非结构化 Task 不继承取消。
+            // 非结构化 Task 不继承取消，保证收尾完成；再检查期间新到达的触发以免丢失。
             await Task { await self.refreshPending(); await self.afterCycle() }.value
-            // 收尾期间（afterCycle 是一次走网络的审计冲刷，可能几秒）到达的触发被合并进了队列——这里不接住就丢了。
-            // Android 的 drain 有同一个窗口（更窄），已另行挂号。
             if pendingTriggers.isEmpty || Task.isCancelled { break }
             log("triggers \(pendingTriggers.map(\.rawValue)) arrived while the cycle was finishing; running again")
         }
@@ -557,9 +539,8 @@ public actor FlowEngine {
         guard pairingId() != nil else { return settle(.notPaired) }
 
         // ---- 入口：不持有执行租约，只读元数据 ----
-        // #1272：手选不需要照片权限——这一轮只因手选而起（或照片库这一侧读不动）时，整段 PhotoKit 的准备跳过，只传手选。
+        // 手选不依赖照片权限：仅因手选触发或照片库不可用时跳过 PhotoKit 准备，只传手选。
         let pickedReady = hasPickedReady()
-        // 规则关着：自动备份不跑（没有手选可传就整轮无事）。
         var autoSkipped = !autoRuleEnabled() || (pickedReady && reasons.allSatisfy { $0 == .pickedAdded })
         var sourcePresenceTrusted = false
         if !autoSkipped {
@@ -569,7 +550,6 @@ public actor FlowEngine {
                 throw CancellationError()
             } catch let e as SourceUnavailable {
                 guard pickedReady else {
-                    // #1731：来源整体不可用——入口读元数据就不该继续；整条 Flow 等待。
                     log("cycle \(names): media source unavailable at entry; waiting, nothing counted")
                     return settle(.sourceUnavailable)
                 }
@@ -590,7 +570,6 @@ public actor FlowEngine {
             do {
                 transferWork = try await hasWork(reconcile: reconcile, askPresence: reasons.contains(.periodic))
             } catch is SourceUnavailable {
-                // #1731：入口计数就碰到来源不可用——不申请租约，整条 Flow 等待。
                 log("cycle \(names): media source unavailable while counting; waiting, nothing counted")
                 return settle(.sourceUnavailable)
             }
@@ -609,21 +588,20 @@ public actor FlowEngine {
         case .pairingLost:
             return settle(.notPaired)
         case let .versionMismatch(side):
-            // #1069：握手时就发现版本不兼容——不申请租约、不发起传输、不计失败、不动配对。
             log("cycle \(names): protocol version mismatch (\(side.rawValue) outdated); no lease, no attempt counted")
             return settle(waitReasonOf(side))
         case let .reachable(advertised, health, _):
             if let advertised, !advertised.isBlank, advertised != pairingId() { onPairingIdAdvertised(advertised) }
             desktopHealth = health
             publish()
-            // 契约 §7：桌面不健康 → 不申请租约，等待中（具体原因）。
+            // 桌面不健康时不申请租约，直接进入对应等待原因。
             if let unhealthy = waitReasonOf(health) {
                 log("cycle \(names): desktop unhealthy; waiting for \(unhealthy.rawValue)")
                 return settle(unhealthy)
             }
         }
 
-        // ---- 申请执行租约：整轮只申请这一次（C-06）；被拒就等下一次触发 ----
+        // ---- 申请执行租约（整轮申请一次）----
         guard await lease.acquire() else {
             control.recordLeaseBlock(.refused)
             log("cycle \(names): execution lease refused: waiting; the next trigger requests it again")
@@ -634,7 +612,7 @@ public actor FlowEngine {
         setStatus(LoopStatus(phase: .running))
         setWait(nil)
         doneThisRound = 0
-        // AUDIT-07：租约到手 = 这一轮真的开始跑。先给这一轮一个身份并落库，再开跑。
+        // 租约到手即落库开启新轮次。
         let roundId = UUID().uuidString.lowercased()
         try store.openRound(roundId)
         roundOutcomes = [:]
@@ -656,7 +634,6 @@ public actor FlowEngine {
         do {
             exit = try result.get()
         } catch let e as SourceUnavailable {
-            // #1731：来源整体不可用（扫描 / 发现 / 取件任何一步抛出）——整条 Flow 等待，不计失败。
             log("cycle \(names): media source unavailable (\(e.reason)); waiting, nothing counted")
             exit = .sourceUnavailable
         } catch {
@@ -666,8 +643,7 @@ public actor FlowEngine {
         if exit == nil && !control.paused() { recovered("round finished") }
     }
 
-    /// AUDIT-07：关掉这一轮。一轮一张都没碰过就不发终态（没有对象、没有证据，不构成一次备份操作）。
-    /// 入口里读照片库元数据的那一段（游标、对账、计数）。
+    /// 关闭轮次；若本轮一张未碰则不发送终态。
     private func prepareAuto(reconcile: Bool, names: [String]) async throws -> Bool {
         try await prepareCursors(reconcile: reconcile)
         let sourcePresenceTrusted = reconcile ? await reconcileSourcePresence() : false
@@ -682,10 +658,10 @@ public actor FlowEngine {
         return sourcePresenceTrusted
     }
 
-    /// #1272：有手选的照片等着传，且 App 在前台。
+    /// 有手选待传且 App 在前台。
     private func hasPickedReady() -> Bool { isForeground() && picked?.hasOpen() == true }
 
-    /// #1272：退到后台——正在传的是手选的一张就打断这一轮（不写暂停标志：回前台由 appForeground 接着传）。
+    /// 退到后台：正在传的是手选的一张就打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
     public func onAppBackground() async {
         guard processingPicked else { return }
         log("app left the foreground while a picked photo was in flight: stopping the loop; it resumes on the next foreground")
@@ -701,11 +677,8 @@ public actor FlowEngine {
         do { try store.closeRound(counts.isEmpty ? nil : finishedAudit(roundId, counts)) } catch { log("round \(roundId): close failed (\(error))") }
     }
 
-    /// 入口：游标就位。G 缺失（新装、换桌面清库）或照片库身份变了 → G 从当前位置起步、扫描置脏。只读元数据。
-    ///
-    /// #904：G 不精确（媒体源说不出 G 是不是还指着这个库——PHPersistentChangeToken 跨图库可能静默错位）时，
-    /// **每个对账轮都把扫描置脏**：G 以下漏掉的照片由扫描按 id 找回、按内容哈希判重收敛。
-    /// 对位 Android `prepareCursors` 里的 `if (reconcile && !media.preciseGeneration) store.markScanDirty()`（API < 30）。
+    /// 入口游标就位：G 缺失或照片库身份变化时从当前位置起步并置脏扫描（仅读元数据）。
+    /// 当媒体源的 G 不精确时，每个对账轮均将扫描置脏以便按 id 兜底找回漏项。
     private func prepareCursors(reconcile: Bool) async throws {
         let identity = try await media.libraryIdentity()
         try Task.checkCancellation()
@@ -719,7 +692,7 @@ public actor FlowEngine {
         }
     }
 
-    /// G 重置到当前位置、扫描置脏：已有的照片交给扫描（按 id），新照片仍然按 G（F3 的 3105 兜底走同一条路）。
+    /// G 重置到当前位置、扫描置脏：已有的照片交给扫描（按 id），新照片仍然按 G。
     private func resetDiscovery(_ why: String, identity: String?? = .none) async throws {
         let position = try await media.currentPosition()
         try Task.checkCancellation()
@@ -757,7 +730,7 @@ public actor FlowEngine {
         var retryAfter: Int64 = 0
         var presenceDone: Bool
         var handled = Set<Int64>()
-        /// #1272：只传手选，不碰照片库（取完手选就结束）。
+        /// 只传手选，不碰照片库。
         let pickedOnly: Bool
 
         init(reconcile: Bool, userPresent: Bool, pickedOnly: Bool = false, sourcePresenceTrusted: Bool) {
@@ -773,7 +746,7 @@ public actor FlowEngine {
     private func loop(_ round: Round) async throws -> WaitReason? {
         while true {
             try Task.checkCancellation()
-            // C-07：每张开始前重检条件，并确认租约仍然有效。
+            // 每张开始前重检条件与租约状态。
             if control.paused() { return nil }
             if let reason = waitReasonOf(conditions(), userPresent: round.userPresent) { return reason }
             if !lease.isHeld() { return .executionBlocked }
@@ -799,7 +772,7 @@ public actor FlowEngine {
     private enum WorkItem {
         case existing(Order, Origin)
         case fresh(MediaSnapshot, Origin)
-        /// #1272：用户手选的一张（系统选择器，不进备份范围）。
+        /// 用户手选的一张（不进备份范围）。
         case picked(PickedItem)
     }
 
@@ -817,7 +790,7 @@ public actor FlowEngine {
 
     /// 取件固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试 / 桌面缺失）。
     private func pickNext(_ round: Round) async throws -> WorkItem? {
-        // #1272：手选优先于自动备份（正在传的那张不打断——这里只在两张之间取）；离开 P-Pass 时不取。
+        // 手选优先于自动备份（仅在项间切换，不打断在飞）；后台时不取。
         if isForeground(), let next = picked?.nextOpen() { return .picked(next) }
         if round.pickedOnly { return nil }
         while true {
@@ -881,10 +854,7 @@ public actor FlowEngine {
         }
     }
 
-    /// 发现：按 G 取新照片（D-01：按媒体源的顺序、不插队），不需要动作的批量推进 G。
-    ///
-    /// iOS 变体：G 是不透明位置，推进是覆盖写（SQL 里取不了 max）。单调性由这里保证——G 只沿 `changes` 的返回顺序前进：
-    /// 跳过的推进到最后一张跳过的位置；需要动作的那张在结局落库时才推进到它自己的位置（它是 skippedTo 之后的第一张）。
+    /// 发现：按媒体源返回顺序推进 G（G 为不透明位置，需在此覆盖写以维持单调性）。
     private func discoveryStep() async throws -> DiscoveryStep {
         guard var after = try store.discoveryState()?.position else { return .none }
         while true {
@@ -913,7 +883,7 @@ public actor FlowEngine {
 
     // MARK: 准备 → 传输 → 提交
 
-    /// 提交时推进哪个游标：只有新照片推进 G，扫描只推进 S，已有 order 什么都不推进（O-12）。
+    /// 提交时推进哪个游标：只有新照片推进 G，扫描只推进 S，已有 order 什么都不推进。
     private struct Progress {
         var advance: DiscoveryPosition?
         var scanTo: String?
@@ -940,9 +910,7 @@ public actor FlowEngine {
         }
     }
 
-    /// #1272：传一张手选的照片。和 [processFresh] / [deliverAndCommit] 同一条传输链路（导入 → provider → offer），
-    /// 区别只在身份：不查照片库、不建 order、不推进任何游标、不对账；结局记在手选队列里。
-    /// 电脑上已有同内容（按哈希去重）时桌面在 offer 回复里直接给完成，一个字节没发——记「已有」。
+    /// 传输手选照片：复用传输链路，但不查照片库、不建 order、不推进游标、不对账。
     private func processPicked(_ item: PickedItem, pairingId pid: String) async throws -> StepResult {
         guard let picked else { return .next }
         processingPicked = true
@@ -1010,7 +978,7 @@ public actor FlowEngine {
 
     /// 导入（准备这一步唯一读文件的地方），单张失败当场重试 1 次。结果 nil 表示两次都抛了，第二项是原因。
     private func importWithRetry(_ details: MediaDetails) async throws -> (ImportResult?, String) {
-        // #1092：取原图这一段单独显示（上一张的 current 不再挂着，首页不把下载时间算成「没有新数据」）；导入结束就收起。
+        // 取原图期间单独展示 fetching（避免旧 current 滞留触发误判停滞）。
         let mediaId = details.snapshot.mediaId
         var s = status
         s.current = nil
@@ -1032,7 +1000,7 @@ public actor FlowEngine {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let e as SourceUnavailable {
-                // #1731：来源整体不可用不是这一张的问题——不当单张失败吞掉，原样上抛让整条 Flow 等待。
+                // 来源整体不可用不是单张问题，原样上抛使整条 Flow 等待。
                 throw e
             } catch {
                 if Task.isCancelled { throw CancellationError() }
@@ -1049,7 +1017,7 @@ public actor FlowEngine {
         do {
             details = try await media.lookup(snapshot.mediaId)
         } catch is SourceUnavailable {
-            // #1731：来源整体不可用——不写任何游标/行，整条 Flow 等待。
+            // 来源整体不可用：不写游标或行，整条 Flow 等待。
             log("media \(LogRedact.id(snapshot.mediaId)): source unavailable; waiting, nothing counted")
             return .exit(.sourceUnavailable)
         }
@@ -1061,8 +1029,7 @@ public actor FlowEngine {
         let version = details.snapshot.sourceVersion
         let bucket = details.snapshot.bucketId
         if lease.photosOnly, Self.isVideo(details) {
-            // #958：只有短任务窗口：视频留给别的窗口。建一行待传输（不带 hash、不计次数）并推进游标——
-            // 这样它不挡后面的照片，也不会被发现 / 扫描再取一遍；之后由「待传输」取件在有长窗口时处理。
+            // 仅短任务窗口时视频留给长窗口：建待传输行并推进游标以免阻塞后续照片。
             try store.insert(
                 NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .pending, pairingId: pairingId),
                 advance: progress.advance, scanTo: progress.scanTo, audit: nil
@@ -1076,7 +1043,7 @@ public actor FlowEngine {
         do {
             (imported, failure) = try await importWithRetry(details)
         } catch is SourceUnavailable {
-            // #1731：来源整体不可用——没建行、没推进游标，整条 Flow 等待（下面各分支都不走）。
+            // 来源整体不可用：未建行未推进游标，整条 Flow 等待。
             log("media \(LogRedact.id(snapshot.mediaId)): source unavailable; waiting, nothing counted")
             return .exit(.sourceUnavailable)
         }
@@ -1098,17 +1065,16 @@ public actor FlowEngine {
             bump()
             return .next
         case let .originalUnavailable(reason):
-            // #311 D4：iCloud 原图因网络拉不下来——不建行、不推进游标、不计失败；退出循环等网络（下一轮从同一张重来）。
+            // iCloud 原图网络拉取失败：不建行、不推进游标、不计失败，退出等网络。
             log("media \(LogRedact.id(snapshot.mediaId)): original not available (\(reason)); waiting, nothing counted")
             return .exit(.originalUnavailable)
         case let .localStorageFull(reason):
-            // #911：手机空间不足——同 D4 的处置：不建行、不推进游标、不计失败，整体等待。
+            // 手机空间不足：不建行、不推进游标、不计失败，整体等待。
             log("media \(LogRedact.id(snapshot.mediaId)): phone storage full (\(reason)); waiting, nothing counted")
             return .exit(.localStorageFull)
         case let .imported(hash, size):
-            // 导入算出 hash → 建 order（传输中，带 hash）→ 传输。G / S 在结局落库时一起推进（#415 裁决 8）。
-            // #775：导入一拿到手就进作用域——建 order 本身也可能失败。
-            // 字节数以导入时读到的为准（iOS 的 lookup 给不出，#1016）。
+            // 导入得 hash 后建 order 并传输，G/S 在结局落库时推进；导入起即受 releasingOnAbort 保护。
+            // 字节数以导入实值为准。
             let details = details.withSize(size)
             return try await releasingOnAbort(hash) {
                 let row = try self.store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: hash, state: .transferring, pairingId: pairingId))
@@ -1126,7 +1092,7 @@ public actor FlowEngine {
         do {
             details = try await media.lookup(order.mediaId)
         } catch is SourceUnavailable {
-            // #1731：来源整体不可用——在途 order 原样不动，整条 Flow 等待。
+            // 来源整体不可用：在途 order 原样不动，整条 Flow 等待。
             log("order \(order.id): source unavailable; waiting, nothing counted")
             return .exit(.sourceUnavailable)
         }
@@ -1145,7 +1111,7 @@ public actor FlowEngine {
             return .next
         }
         if lease.photosOnly, Self.isVideo(details) {
-            // #958：只有短任务窗口：状态原样不动（不记失败、不加次数、不进跳过名单）；游标已越过它，本轮继续下一张。
+            // 仅短任务窗口：状态原样不动，本轮继续下一张。
             roundVideosDeferred.insert(order.mediaId)
             return .next
         }
@@ -1154,7 +1120,7 @@ public actor FlowEngine {
         do {
             (imported, failure) = try await importWithRetry(details)
         } catch is SourceUnavailable {
-            // #1731：来源整体不可用——行原样不动、不加次数，整条 Flow 等待。
+            // 来源整体不可用：行原样不动、不加次数，整条 Flow 等待。
             log("order \(order.id): source unavailable; waiting, nothing counted")
             return .exit(.sourceUnavailable)
         }
@@ -1212,7 +1178,7 @@ public actor FlowEngine {
         let settled = try store.transition(order.id, expected: OrderState.open, to: .skippedSourceMissing, countAttempt: false, contentHash: nil, advance: nil, scanTo: nil, audit: record)
         if settled {
             countOutcome(record)
-            // #1731：这一行的内容不再需要（源缺失结案）——放掉导入的引用（#1753：全部出口清理）。
+            // 此行内容不再需要（源缺失结案），放掉导入引用。
             if let hash = order.contentHash { importer.release(hash) }
             if discard { await delivery.discardPartial(orderId: order.id, pairingId: order.pairingId) }
             bump()
@@ -1222,7 +1188,7 @@ public actor FlowEngine {
 
     static func isVideo(_ details: MediaDetails) -> Bool { details.mimeType.lowercased().hasPrefix("video/") }
 
-    /// #1272：这一张传输期间回报过的最大字节数（进度回调里同步记，不经 actor）。
+    /// 本张传输期间已回报的最大字节数（在进度回调里同步更新，不经 actor）。
     private final class SentBytes: @unchecked Sendable {
         private let lock = NSLock()
         private var value: Int64 = 0
@@ -1230,7 +1196,7 @@ public actor FlowEngine {
         var max: Int64 { lock.lock(); defer { lock.unlock() }; return value }
     }
 
-    /// #958：每张开始 / 结束各一行（hash 前缀、字节数、耗时），不写文件名。
+    /// 每张开始/结束各打一行日志（仅 hash 前缀、字节数、耗时，不含文件名）。
     private func deliverAndCommit(_ order: Order, hash: String, details: MediaDetails, progress: Progress, pairingId: String) async throws -> StepResult {
         let started = monotonic()
         let tag = "order \(order.id) hash=\(hash.prefix(8)) bytes=\(details.sizeBytes)"
@@ -1255,7 +1221,7 @@ public actor FlowEngine {
         setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
         var outcome = try await deliverOnce(request)
         if case let .itemFailure(reason) = outcome {
-            // C-09：单张失败立即重试 1 次。
+            // 单张失败立即重试 1 次。
             log("order \(order.id): item failure (\(reason)); retrying once")
             outcome = try await deliverOnce(request)
         }
@@ -1266,15 +1232,14 @@ public actor FlowEngine {
                 log("order \(order.id): receipt does not match the request; treating as item failure")
                 try fail(order, progress, "receipt_mismatch")
             } else {
-                // E-01 / O-07：CONFIRMED、hash 映射（行本身）、游标推进、确认审计——同一次写入。
+                // 同一事务内落库 CONFIRMED、hash 映射、游标推进与确认审计。
                 let record = itemAudit(AuditKinds.itemConfirmed, order.mediaId, [
                     "queueSequence": "\(order.id)", "sourceVersion": order.sourceVersion, "contentHash": hash, "receiptRef": receipt.receiptId,
                 ])
                 if try store.transition(order.id, expected: [.transferring], to: .confirmed, countAttempt: false, contentHash: nil, advance: progress.advance, scanTo: progress.scanTo, audit: record) {
                     countOutcome(record)
                     doneThisRound += 1
-                    // #1731：桌面已收下这份内容（对过 receipt）——放掉导入的引用（#1753：全部出口清理，
-                    // FolderImporter 的安全作用域由这一步关掉；release 幂等，PhotoImporter 的临时文件同样清）。
+                    // 桌面已收下内容，放掉导入引用与底层安全作用域/临时文件。
                     importer.release(hash)
                     onSettled()
                     recovered("a photo was confirmed")
@@ -1298,7 +1263,7 @@ public actor FlowEngine {
             try fail(order, progress, reason)
             return .next
         case let .pathFailure(reason):
-            // C-05 / C-10：路径失败——order 保持「传输中」可续传，不计次数，退出循环、登记探测。
+            // 路径失败：order 保持传输中以便续传，不计失败次数，退出循环并登记探测。
             log("order \(order.id): path failure (\(reason)); leaving it resumable")
             return .exit(.desktopUnreachable)
         case let .peerFailure(kind, code):
@@ -1359,7 +1324,7 @@ public actor FlowEngine {
     }
 
     private func fail(_ order: Order, _ progress: Progress, _ reason: String) throws {
-        // #418：「一张照片记为 FAILED」的唯一调用点；失败通知故意不在这里发（分类刚落地，多半是会自愈的问题）。
+        // 记为 FAILED 的唯一调用点；不在此发通知（多半为可自愈问题）。
         let record = itemAudit(AuditKinds.itemAttention, order.mediaId, ["reason": reason, "queueSequence": "\(order.id)"])
         if try store.transition(order.id, expected: [.transferring], to: .failed, countAttempt: true, contentHash: nil, advance: progress.advance, scanTo: progress.scanTo, audit: record) {
             countOutcome(record)
@@ -1416,18 +1381,17 @@ public actor FlowEngine {
         return requeued
     }
 
-    // MARK: 对账：原图还在吗（#459）
+    // MARK: 对账：原图还在吗
 
     private struct SourcePresencePlan {
         let mark: [Int64]
         let clear: [Int64]
     }
 
-    /// #459：对账轮入口（只读元数据、不持有租约）按各来源差集写 `source_missing`。
-    /// 各来源的 existingIds 自己证明缺席是否可信；任一相关来源不可信则整轮不写。
+    /// 对账轮入口（只读元数据、不持有租约）：仅当相关来源全部可信时按差集写 `source_missing`。
     private func reconcileSourcePresence() async -> Bool {
         guard control.waitReason() != .sourceUnavailable else {
-            // #1731：来源不可用等待中——缺席证明不了什么，不写源缺失（恢复后由对账重新判定）。
+            // 来源不可用等待中，缺席无法证明源丢失，跳过本轮写源缺失。
             log("source_missing: a source is unavailable; absence proves nothing, skipped")
             return false
         }

@@ -1,12 +1,10 @@
-// 「保存到相册」去重记录：内容哈希 → 相册里那张的 localIdentifier（#1152）。
-// 之前放 UserDefaults（`ppass.saved_to_gallery`）：断开配对清不掉，也会随 iCloud / Finder 备份走。
-// 现在是存储根下的一个文件：存储根整个不进备份（localIdentifier 只在本机相册库里有意义，恢复到别的手机上没用），
-// 断开时由 [DisconnectState.savedToGallery] 清掉（哪些照片存过相册，是这台电脑相册的痕迹）。
+// 「保存到相册」去重记录（内容哈希 → 相册 localIdentifier）。
+// 放在不进备份的存储根内、断开时清除，避免 localIdentifier 跨机迁移及残留记录。
 import Foundation
 
 public struct SavedToGalleryStore: Sendable {
     public static let fileName = "saved_to_gallery.json"
-    /// 旧版本的 UserDefaults 键：启动时删一次，不迁移（iOS 未宣发，全是测试机）。
+    /// 旧版本 UserDefaults 键：启动时清理。
     public static let legacyDefaultsKey = "ppass.saved_to_gallery"
 
     private let url: URL

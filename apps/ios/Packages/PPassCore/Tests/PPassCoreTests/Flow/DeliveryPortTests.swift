@@ -1,19 +1,5 @@
-// #891：传输端口（对位 Android `C413DeliveryPortTest` / `ARCH13DeliveryPortTest` / `NET06` / `NET14` / `NET29` /
-// `MOB117` / `ARCH01RemotePresenceProbeTest` / `AuditOutboxDispatcherTest`）。
-// 真实的 FlowDeliveryPort 等待循环；原生 provider、桌面控制面、推送订阅是假的。时间参数整体缩小到毫秒级、真跑。
-//
-// 工具链缺陷登记（#938）：Swift 6.3.3（swiftlang-6.3.3.1.3）/ Xcode 26.6（17F113）/ ld-1267。
-// - 现象：只改本文件的测试代码（如把读 Rust 常量的测试改成 NSRegularExpression 写法），两条取消类测试
-//   （testCancellingADelivery… / testADesktopThatNeverAnswersFlowSuspend…）就稳定崩溃，
-//   运行时报 `freed pointer was not the last allocation`（swift_task_dealloc，栈在 waitForCompletion 的 sleep 处）。
-// - 机制：公共 init 的默认参数若是 async 闭包字面量，-Onone 下定义模块（PPassCore）和调用方模块（本测试 /
-//   App 的 LiveBackend）各生成一份同名 weak 符号，两份记录的 async context 大小不同（80 vs 64 字节）。
-//   链接器分别挑函数体和 async 函数指针，可能拼出「80 字节的函数体 + 64 字节的 context」，运行时越界写坏
-//   任务分配器。挑哪一份取决于目标文件布局，所以改一段无关的测试代码就能翻转结果。Release（-O）未见此问题。
-// - 规避：公共 API 的默认参数里不写 async 闭包字面量；默认值写 `nil`，在函数体里补上（见 DeliveryPort.swift
-//   的 `taskSleepMs`）。
-// - 复现对布局敏感：改完测试不崩不代表隐患消失。核对办法是在 .build/<config>/PPassCore.build 与
-//   PPassCoreTests.build 的全部 .o 上列出在两个以上目标文件里出现的 weak `…Tu` 符号，比较 context 大小，应当全部一致。
+// FlowDeliveryPort 等待循环、取消挂起、桌面健康与探测测试。
+// Swift 6.3.3 -Onone 公共 API 默认参数避免 async 闭包字面量的规避细节见 DeliveryPort.swift 的 `taskSleepMs`。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -352,7 +338,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(unpaired, .pairingLost)
     }
 
-    // MARK: 等待循环（C-10 / C-11 / R-05 / #250）
+    // MARK: 等待循环（C-10 / C-11 / R-05）
 
     /// C-10：连着、但太久没有新的文件字节 → 主动断开，路径失败（不计次）。
     func testConnectedButNoNewFileBytesIsAPathFailureAndDisconnects() async throws {
@@ -379,7 +365,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertGreaterThan(h.progress.get().count, 3)
     }
 
-    /// #250：本地传输已完成 → 等回执之前先报一次满。
+    /// 本地传输已完成 → 等回执之前先报一次满。
     func testALocallyCompletedTransferReportsFullBytesBeforeTheReceipt() async throws {
         let h = PortHarness()
         h.provider.status.set { .completed(hash: "x") }
@@ -522,7 +508,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertNil(parseFlowPushOutcome(kind: "timeline.invalidated", data: .object(mine), tuple: h.tuple))
     }
 
-    // MARK: 桌面健康（H-01 / H-02 / #555）
+    // MARK: 桌面健康（H-01 / H-02）
 
     /// hello 的 health 按契约字段名解析；没有 health = 健康（H-02）。
     func testHelloHealthIsParsedAndAbsentMeansHealthy() async throws {
@@ -538,7 +524,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(waitReasonOf(DesktopHealth(freeBytes: 1024, libraryWritable: true, indexOk: false)), .desktopStorageError)
     }
 
-    /// #555：照片库不可写 + 剩余空间低于保留余量 = 空间不足，不是「文件夹打不开」。
+    /// 照片库不可写 + 剩余空间低于保留余量 = 空间不足，不是「文件夹打不开」。
     func testAnUnwritableLibraryOnAFullDiskReadsAsStorageFull() {
         XCTAssertEqual(waitReasonOf(DesktopHealth(freeBytes: 10 * 1024 * 1024, libraryWritable: false)), .desktopStorageFull)
         XCTAssertEqual(waitReasonOf(DesktopHealth(freeBytes: 100 * 1024 * 1024 * 1024, libraryWritable: false)), .desktopLibraryUnavailable)
@@ -558,7 +544,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(DesktopHealth.criticallyLowBytes, mib * 1024 * 1024)
     }
 
-    // MARK: 探测与配对失效（MOB-117 / #466）
+    // MARK: 探测与配对失效
 
     func testAProbeRejectedAsNotAuthorizedReportsPairingLostForThatPairingId() async {
         let h = PortHarness()
@@ -581,7 +567,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(unpaired, .pairingLost)
     }
 
-    // MARK: presence（ARCH-08）
+    // MARK: presence
 
     func testAPresencePageIsValidated() async throws {
         let h = PortHarness()

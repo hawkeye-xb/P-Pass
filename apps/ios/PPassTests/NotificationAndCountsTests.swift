@@ -3,12 +3,12 @@ import UserNotifications
 import XCTest
 @testable import PPass
 
-/// #975 通知授权三态映射 + #973 首页计数读库失败 → UI 状态。
+/// 通知授权三态映射 + 首页计数读库失败 → UI 状态。
 final class NotificationAndCountsTests: XCTestCase {
     typealias P = HomeProjection
     private struct Boom: Error {}
 
-    // MARK: #975
+    // MARK: 通知授权状态映射
 
     func test_system_status_maps_to_three_states() {
         XCTAssertEqual(NotificationAuthorization(.notDetermined), .notDetermined)
@@ -18,7 +18,7 @@ final class NotificationAndCountsTests: XCTestCase {
         XCTAssertEqual(NotificationAuthorization(.ephemeral), .authorized)
     }
 
-    // MARK: #973
+    // MARK: 首页计数读库失败
 
     private func readableFacts(pending: Int = 0) -> FlowFacts {
         FlowFacts(view: EngineSnapshot(state: .idle, pending: pending), confirmed: 10, inScopeTotal: 10)

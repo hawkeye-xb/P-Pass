@@ -1,4 +1,4 @@
-// #1731 卡 2：FolderMediaSource 的合同测试（游标契约 / 过滤 / 版本 / 授权失效口径）。
+// FolderMediaSource 的合同测试（游标契约 / 过滤 / 版本 / 授权失效口径）。
 import XCTest
 import ImageIO
 import PPassCore
@@ -89,7 +89,7 @@ final class FolderMediaSourceTests: XCTestCase {
         XCTAssertEqual(details?.captureAtMs, Int64(parts[0]) ?? 0, "captureAtMs = 修改时间")
     }
 
-    // 分页按 mediaId 字节序（ADR §4.1）：全局升序、翻页无跳过。
+    // 分页按 mediaId 字节序：全局升序、翻页无跳过。
     // 反证：按相对路径排序分页 → 路径顺序与随机 opaqueId 无关，第二页出现「id ≤ 游标」的条目 → 红。
     func testPaginationIsByMediaIdByteOrder() async throws {
         for n in 0..<12 { try put("file\(n).jpg", content: "c\(n)") }
@@ -265,7 +265,7 @@ final class FolderMediaSourceTests: XCTestCase {
         return "folder:\(sourceId!):\(opaque)"
     }
 
-    // MARK: - #1937 热路径单次轻量计数
+    // MARK: 热路径单次轻量计数
 
     // 大于单页阈值（500）的目录：一次枚举数完，不生成 opaque 映射、不排序。
     // 反证：把 inScopeCount 改回分页调 inScope，每页都会全量枚举（日志出现多条 "scan ok"），断言红。

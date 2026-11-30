@@ -3,11 +3,7 @@ import Photos
 import UIKit
 import PPassMedia
 
-/// IOS-11（#337）在模拟器真 PhotoKit 上的验收：取出的原始字节与灌进去的文件逐字节一致（JPEG / HEIC / MP4 各一例）。
-///
-/// 「BLAKE3 与 Desktop 一致」的前提是两边喂进哈希的是同一串字节。BLAKE3 来自 XCFramework（#313），本包不实现，
-/// 所以这里证明的是前提本身：取出的字节 == 原文件字节。另外用测试内的 FNV-1a 流式摘要走一遍 `fetchAndHash`，
-/// 证明注入的哈希函数拿到的是完整文件。
+/// 在模拟器真 PhotoKit 上验证取出的原始字节与原始文件逐字节一致（JPEG / HEIC / MP4）。
 final class OriginalBytesIT: XCTestCase {
     private var root: URL!
 
@@ -95,9 +91,7 @@ final class OriginalBytesIT: XCTestCase {
 }
 
 extension OriginalBytesIT {
-    /// 编辑过的照片：取到的是编辑后的渲染结果，不是未编辑原图（#337 拍板：备份「相册里看到的那张」）。
-    /// 用 `PHContentEditingOutput` 在真库里造一次编辑，再确认资源集里出现 `.fullSizePhoto`、取到的字节与编辑前不同，
-    /// 且恰好等于写进渲染文件的那份字节。
+    /// 编辑过的照片取渲染结果（.fullSizePhoto），而非未编辑原图。
     func testEditedPhotoFetchesRenderedVersionNotOriginal() async throws {
         try IT.requireFullAccess()
         let label = "ppit-edited-\(IT.nonce)"

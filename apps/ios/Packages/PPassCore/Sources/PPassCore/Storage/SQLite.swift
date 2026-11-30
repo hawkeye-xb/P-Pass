@@ -8,7 +8,7 @@ public struct SQLiteError: Error, CustomStringConvertible, Sendable {
     public let message: String
     public var description: String { "SQLite(\(code)): \(message)" }
 
-    /// 文件本身坏了（不是某条 SQL 写错）：对位 Android 默认 `DatabaseErrorHandler` 的删库重建条件。
+    /// 文件本身损坏（非单条 SQL 语法错误），用于触发删库重建。
     public var isCorruption: Bool { code == SQLITE_CORRUPT || code == SQLITE_NOTADB }
 }
 

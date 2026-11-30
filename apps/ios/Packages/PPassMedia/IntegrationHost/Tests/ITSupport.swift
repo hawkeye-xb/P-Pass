@@ -94,7 +94,7 @@ enum IT {
         return PHAssetResource.assetResources(for: asset).first?.originalFilename ?? "?"
     }
 
-    /// 原图资源的完整字节（测试用的直接读法；产品路径见 IOS-11 的资源读取模块）。
+    /// 原图资源的完整字节（测试用直接读取）。
     static func originalBytes(of asset: PHAsset) throws -> Data {
         let resources = PHAssetResource.assetResources(for: asset)
         let wanted: PHAssetResourceType = asset.mediaType == .video ? .video : .photo

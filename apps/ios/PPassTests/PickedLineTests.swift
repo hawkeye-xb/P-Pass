@@ -2,7 +2,7 @@ import PPassCore
 import XCTest
 @testable import PPass
 
-/// #1272：「挑几张传」行的进度 / 结果句与被杀后的提示（数字按实际）。文案在 Localizable / IOS.strings。
+/// 「挑几张传」行的进度 / 结果句与被杀后的提示（数字按实际）。文案在 Localizable / IOS.strings。
 final class PickedLineTests: XCTestCase {
     private func batch(total: Int, delivered: Int = 0, existing: Int = 0, failed: Int = 0, interrupted: Bool = false) -> PickedBatchSummary {
         PickedBatchSummary(total: total, delivered: delivered, alreadyThere: existing, failed: failed, interrupted: interrupted)

@@ -1,11 +1,10 @@
-// #338 验收 4：暂停（PAUSED_BY_USER）跨重启不被解除；等待原因持久化；写盘失败不崩、内存值照样生效。
+// FlowControlStore 持久化与写盘失败不崩溃测试。
 import Foundation
 import XCTest
 @testable import PPassCore
 
 final class FlowControlStoreTests: XCTestCase {
 
-    /// 反证：把 paused 只放内存（不写盘），新实例读回 false，红。
     func testPauseSurvivesRestart() {
         let tmp = TempDir()
         FlowControlStore(directory: tmp.url).setPaused(true)

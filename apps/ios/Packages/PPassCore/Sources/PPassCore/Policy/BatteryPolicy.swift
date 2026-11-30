@@ -1,5 +1,4 @@
-// 电量低判定（#980）。Android 对位：AndroidFlowRuntime.isBatteryLow——未插电且电量 ≤ 15%，
-// 与 WorkManager `requiresBatteryNotLow` 同一口径。两端不分叉：阈值只在这里。
+// 电量低判定：未插电且电量 ≤ 15%。
 import Foundation
 
 public enum BatteryPolicy {

@@ -1,4 +1,4 @@
-// #1126：电脑删掉这台设备时，除控制面连接外，上传 provider 的入站连接也被它以 410 关掉。
+// 电脑删掉这台设备时，除控制面连接外，上传 provider 的入站连接也被它以 410 关掉。
 // 这里验接线：provider 的关闭监听 → 与控制面同一个处理（`desktopCloseHandler` → `recordDesktopClose`）→ 记配对失效。
 // 用真实的 PairingStore / PairingLoss / NativeProvider（真实 uniffi Provider）；410 的真实来源（桌面关连接）由 Rust 侧测试覆盖，
 // 这里直接以 provider 注册的那个监听对象回调，等同 Rust 线程的回调。

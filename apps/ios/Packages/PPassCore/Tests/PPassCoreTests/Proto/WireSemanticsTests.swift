@@ -1,4 +1,4 @@
-// #890：golden 覆盖不到的线上语义——缺键默认值（serde `#[serde(default)]`）、严格解码、全等比较器本身。
+// golden 覆盖不到的线上语义——缺键默认值（serde `#[serde(default)]`）、严格解码、全等比较器本身。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -11,7 +11,7 @@ final class WireSemanticsTests: XCTestCase {
 
     /// `{}` 解出 Rust 的 `Default`——不是 Swift 的零值。逐个写死 Rust 那边的非零默认。
     func testEmptyObjectDecodesToRustDefaults() throws {
-        // #1070：缺 `ver` / `min_ver` = v1 发送方（新建时才取本端版本）。
+        // 缺 `ver` / `min_ver` = v1 发送方（新建时才取本端版本）。
         XCTAssertEqual(try decodeEmpty(Req.self), Req(id: "", method: "", params: .null, minVer: 1, ver: 1))
         XCTAssertEqual(try decodeEmpty(Resp.self), Resp(id: "", ok: false, result: nil, error: nil, ver: 1, minVer: 1))
         XCTAssertEqual(try decodeEmpty(Hello.self), Hello(protoVer: ProtoVersion.current, capabilities: [], deviceName: ""))
@@ -47,14 +47,14 @@ final class WireSemanticsTests: XCTestCase {
         XCTAssertEqual(tuple.queueSequence, 7)
     }
 
-    /// #1070：Rust 的 `RespError` 缺键取默认（code/reason 空串、无 params），这里同样宽容。
+    /// Rust 的 `RespError` 缺键取默认（code/reason 空串、无 params），这里同样宽容。
     func testRespErrorMissingKeysTakeDefaults() throws {
         let e = try ProtoJSON.decode(RespError.self, from: Data(#"{"code":"NOT_FOUND"}"#.utf8))
         XCTAssertEqual(e, RespError(code: "NOT_FOUND", msgKey: "", reason: "", params: nil))
         XCTAssertEqual(e.reasonKind, .unknown)
     }
 
-    /// #1070 验收 4：未登记的 reason 解码不失败，原值保留，映射为 `.unknown`。
+    /// 未登记的 reason 解码不失败，原值保留，映射为 `.unknown`。
     func testUnknownReasonDecodesAndKeepsItsString() throws {
         let resp = try ProtoJSON.decode(
             Resp.self,
@@ -67,7 +67,7 @@ final class WireSemanticsTests: XCTestCase {
         XCTAssertEqual(resp.ver, 3)
     }
 
-    /// #1070：Swift 的 `ProtoReason` 与 Rust 登记表一一对应（`reasons_registry` 金样）。
+    /// Swift 的 `ProtoReason` 与 Rust 登记表一一对应（`reasons_registry` 金样）。
     func testReasonRegistryMatchesRust() throws {
         let rust = try ProtoJSON.decode([RespError].self, from: RepoFixtures.goldenBody("snapshots__reasons_registry"))
         for e in rust {
@@ -79,7 +79,7 @@ final class WireSemanticsTests: XCTestCase {
         )
     }
 
-    /// #1118：`pair_code_wrong` 登记在两边的表里，线上字符串与方法名钉死；归类 = 不是丢配对 / 版本问题（走配对自己的判决）。
+    /// `pair_code_wrong` 登记在两边的表里，线上字符串与方法名钉死；归类 = 不是丢配对 / 版本问题（走配对自己的判决）。
     func testPairCodeWrongIsRegisteredAndNotAPairingLoss() throws {
         XCTAssertEqual(ProtoReason.pairCodeWrong.rawValue, "pair_code_wrong")
         XCTAssertEqual(DesktopReason(wire: "pair_code_wrong"), .registered(.pairCodeWrong))
@@ -87,7 +87,7 @@ final class WireSemanticsTests: XCTestCase {
         XCTAssertEqual(reasonClass(.registered(.pairCodeWrong)), .itemFailure)
     }
 
-    /// #1118：pake_a 空串时不上线（旧样本不变），非空时原样上线。
+    /// pake_a 空串时不上线（旧样本不变），非空时原样上线。
     func testPairRequestOmitsEmptyPakeAndSendsNonEmpty() throws {
         let plain = try JSONValue.parse(ProtoJSON.encode(PairRequest(token: "t", deviceName: "d", ackThenPoll: true)))
         XCTAssertEqual(plain, try JSONValue.parse(Data(#"{"token":"t","device_name":"d","role":"member","ack_then_poll":true}"#.utf8)))
@@ -95,7 +95,7 @@ final class WireSemanticsTests: XCTestCase {
         XCTAssertEqual(pake, try JSONValue.parse(Data(#"{"token":"t","device_name":"d","role":"member","ack_then_poll":true,"pake_a":"41ab"}"#.utf8)))
     }
 
-    /// #1070：新建的请求带本端版本。
+    /// 新建的请求带本端版本。
     func testBuiltRequestCarriesThisBuildsVersions() throws {
         let wire = try JSONValue.parse(ProtoJSON.encode(Req(id: "1", method: "hello")))
         XCTAssertEqual(wire, try JSONValue.parse(Data(#"{"id":"1","method":"hello","params":null,"ver":3,"min_ver":3}"#.utf8)))
@@ -110,7 +110,7 @@ final class WireSemanticsTests: XCTestCase {
     func testRespNullResultIsNone() throws {
         let resp = try ProtoJSON.decode(Resp.self, from: Data(#"{"id":"1","ok":true,"result":null}"#.utf8))
         XCTAssertNil(resp.result)
-        // #1070：信封总是写出 ver / min_ver（与 Rust 一致）；缺键解码 = v1。
+        // 信封总是写出 ver / min_ver（与 Rust 一致）；缺键解码 = v1。
         XCTAssertEqual(
             try JSONValue.from(resp),
             .object(["id": .string("1"), "ok": .bool(true), "ver": .int(1), "min_ver": .int(1)])

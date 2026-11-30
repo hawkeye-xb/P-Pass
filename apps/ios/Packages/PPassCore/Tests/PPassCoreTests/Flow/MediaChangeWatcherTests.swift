@@ -1,5 +1,4 @@
-// #978：前台相册变化监听。对位 Android BackupUiStateHolder 的 MediaStore ContentObserver →
-// `gateway.onMediaChanged()`（FOREGROUND_MEDIA_CHANGE，人在场）+ 重算首页计数。
+// 前台相册变化监听生命周期与触发路由测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -50,7 +49,7 @@ final class MediaChangeWatcherTests: XCTestCase {
         XCTAssertEqual(source.starts, 1)
     }
 
-    /// 断开：注销；没注册时 stop 不碰 source；重新配对后可以再注册（#974 的 stopMediaChangeObserver 对位）。
+    /// 断开：注销；没注册时 stop 不碰 source；重新配对后可以再注册。
     func testStopUnregistersAndRestartRegistersAgain() {
         let source = FakeSource(), box = Box()
         let watcher = makeWatcher(source, box)
@@ -98,7 +97,7 @@ final class ForegroundMediaChangeTests: XCTestCase {
         XCTAssertEqual(trace.all, ["recount", "trigger:FOREGROUND_MEDIA_CHANGE"])
     }
 
-    /// 不在前台（后台任务窗口里进程活着时收到通知）：只重算计数，不叫醒引擎——后台由 BGTask 管（对位 Android isAppVisible 判断）。
+    /// 不在前台（后台任务窗口里进程活着时收到通知）：只重算计数，不叫醒引擎——后台由 BGTask 管。
     func testNotForegroundOnlyRecounts() async {
         let trace = Trace()
         let change = ForegroundMediaChange(isForeground: { false }, recount: { trace.add("recount") },

@@ -1,4 +1,4 @@
-// #338 / #1172：存储根落在 App 私有目录下的 PPass/（不是 App Group 共享容器），建好目录、整个不进备份。
+// 存储根位于 App 私有目录且整体排除备份的测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -21,8 +21,7 @@ final class StorageRootTests: XCTestCase {
         XCTAssertThrowsError(try StorageRoot.resolve(appPrivateDirectory: tmp.file("private"), logger: RecordingLogger()))
     }
 
-    /// 存储根整个不进备份：配对与本次安装的标记跟着这台设备走。
-    /// 反证：去掉 resolve 里的 excludeFromBackup，断言变红。
+    /// 存储根整个不进备份。
     func testRootIsExcludedFromBackup() throws {
         let tmp = TempDir()
         let root = try StorageRoot.resolve(appPrivateDirectory: tmp.file("private"), logger: RecordingLogger())

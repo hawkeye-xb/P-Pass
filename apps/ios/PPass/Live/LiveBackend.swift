@@ -7,8 +7,7 @@ import PPassTransport
 import UIKit
 import UniformTypeIdentifiers
 
-/// 真实现的总装（#925）：存储根 → 身份 → 控制面 → 配对 → 相册 → Flow 引擎（+ 前台追赶 / 后台尽力而为 #340）。
-/// 端口的实现都在 Live/ 里，引擎与账本在 PPassCore，PhotoKit 在 PPassMedia，字节与 BLAKE3 在传输 FFI。
+/// 真实端口总装。
 final class LiveBackend: @unchecked Sendable {
     let root: StorageRoot
     let logger: CoreLogger = OSLogger()
@@ -24,12 +23,10 @@ final class LiveBackend: @unchecked Sendable {
     let providerParker: ProviderIdleParker
     let orders: SQLiteOrderStore
     let control: FlowControlStore
-    /// #1763：目录来源注册表（一个进程一个实例，见 FolderRegistry 类注释）与 Composite 引用
-    /// （注册表变化后替换 folder 集合的落点，见 refreshFolderSources）。
+    /// 目录来源注册表（单进程唯一实例）及运行时替换 Composite 集合的落点。
     let folders: FolderRegistry
     private let compositeMedia: CompositeMediaSource
     private let compositeImporter: CompositeImporter
-    /// 上一次 refreshFolderSources 装配的实例（按 sourceId）；未变化来源复用，见 refreshFolderSources。
     private let folderPartsLock = NSLock()
     private var folderPartsCache: [String: (source: FolderMediaSource, importer: FolderImporter)] = [:]
     let settings: BackupSettings
@@ -38,43 +35,35 @@ final class LiveBackend: @unchecked Sendable {
     let cardPrefs: BackgroundBackupOfferPrefs
     let pendingAccessPrefs: PendingFullPhotoAccessPrefs
     let noticeStore: DefinitiveNoticeStore
-    /// #1964：被电脑端移除配对、本地被拒即清理之后的一次性说明标记（对位 Android `PairingRemovedNoticeStore`）。
     let pairingRemovedNotice: PairingRemovedNoticeStore
-    /// #1272 挑几张传：手选队列（进程内）+ 批次汇总（落盘）。
     let picked: PickedQueue
-    /// #1272 B：「自动备份」规则开关（没存过值时按当前真实状态初始化一次）。
     let autoRule: AutoBackupRulePrefs
     let pairingLoss = PairingLoss()
     let sentinel: SentinelStore
     let heartbeat: ForegroundHeartbeat
-    /// 照片页实时更新（#963）：订阅跟前台心跳同一层，前台开、后台关。
     let timelineLive: LiveTimelineFeed
     let network = NetworkState()
     let engineModel: LiveEngineModel
-    /// 前台相册变化监听（#978，对位 Android BackupUiStateHolder 的 MediaStore ContentObserver）。
     let mediaWatcher: MediaChangeWatcher
-    /// 被拒即清理（#1119）：所有路径发现「电脑已不认这台手机」都汇到这里，幂等。
     private(set) var rejectedCleanup: RejectedPairingCleanup!
     private let timelineLock = NSLock()
     private var liveTimeline: LiveTimeline?
     #if DEBUG
-    /// 真机验证用的私钥指纹（BLAKE3 前 8 位）；Release 没有这个字段。
     let identityFingerprint: String
     #endif
 
-    /// 存储根：App 私有容器 Application Support 下的 `PPass/`（#1172：不放 App Group，见 [StorageRoot]）。
+    /// 存储根位于 App 私有目录 `Application Support/PPass/`（不可放 App Group，详见 StorageRoot）。
     static func resolveRoot(logger: CoreLogger) throws -> StorageRoot {
         let appSupport = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         return try StorageRoot.resolve(appPrivateDirectory: appSupport, logger: logger)
     }
 
-    /// 身份换新时清掉旧配对：此刻引擎还没建，只有 BGTask 里挂着的唤醒要撤（唤醒计划文件由清单的 clear 行删）。
+    /// 身份换新时清旧配对：此刻引擎未建，仅撤 BGTask 挂起唤醒。
     static func clearPairingBeforeStart(root: URL, logger: CoreLogger) throws {
         try applyDisconnectManifest(root: root, runtime: DisconnectActions(stopFlow: {}, cancelWakes: { BGTaskSubmitter().cancelAll() }, stopMedia: {}, clearThumbs: {}),
                                     logger: logger, external: .system)
     }
 
-    /// 拒绝启动页的「重置并重新配对」：换新私钥、清本地配对（DeviceIdentity.becomeNewDevice），之后重新起 App 即回到扫码。
     static func resetIdentity(store: IdentitySecretStore = KeychainIdentityStore()) throws {
         let logger = OSLogger()
         let dir = try resolveRoot(logger: logger).url
@@ -82,10 +71,7 @@ final class LiveBackend: @unchecked Sendable {
                                                clearPairing: { try clearPairingBeforeStart(root: dir, logger: logger) }, logger: logger)
     }
 
-    /// #1731：装配 media / importer（ADR §1：首版统一经 Composite，「不另做实施分支」）。
-    /// folderSources 为空 = Composite 只装 PhotoKit（行为与直接装配一致）；有登记 = 全部目录来源逐个装进去。
-    /// 装配规则单一出处：records → 来源的映射在 folderParts（#1763 运行时替换复用同一份），LiveBackend 与
-    /// CompositeWiringTests 共用同一份函数（测试核对的就是引擎拿到的产物）。
+    /// 统一经 Composite 装配所有来源（与运行时替换、单测共用同一映射函数）。
     static func assembleMedia(folderSources: [FolderRecord], registry: FolderRegistry, directory: URL,
                               photoSource: MediaSource, photoImporter: MediaImporter,
                               provider: NativeProvider, logger: CoreLogger,
@@ -95,8 +81,6 @@ final class LiveBackend: @unchecked Sendable {
                 importer: CompositeImporter(library: photoImporter, others: parts.importers))
     }
 
-    /// #1763：records → 目录来源 / 导入器。assembleMedia 与 refreshFolderSources 共用的同一份映射——
-    /// 运行时替换与首次装配必须产出一模一样的集合，不另做实施分支。
     static func folderParts(records: [FolderRecord], registry: FolderRegistry, directory: URL,
                             provider: NativeProvider, logger: CoreLogger,
                             folderScope: FolderScopeProvider? = nil) -> (sources: [FolderMediaSource], importers: [FolderImporter]) {
@@ -104,12 +88,11 @@ final class LiveBackend: @unchecked Sendable {
          records.map { FolderImporter(registry: registry, sourceId: $0.id, directory: directory, provider: provider, logger: logger) })
     }
 
-    /// 相册与文件夹共用同一个范围键：任一所属来源被选中且有效拍摄时间在档位内。
     static func engineInScope(_ bucketId: String, selected: Set<String>, since: BackupSince) -> Bool {
         ScopeKey.inScope(bucketId, selected: selected, since: since)
     }
 
-    /// 引擎与目录源共用同一份有效选中集合：旧版目录并入，新版明确取消和待保存目录排除；不改存值。
+    /// 有效选中集合：并入旧版目录，排除新版明确取消与待保存目录，不改存值。
     static func engineSelectedScope(saved: Set<String>?, known: Set<String>, records: [FolderRecord]) -> Set<String> {
         let available = Set(records.filter { $0.status != FolderMediaSource.pendingScopeStatus }
             .map { FolderMediaSource.bucketId(sourceId: $0.id) })
@@ -117,14 +100,11 @@ final class LiveBackend: @unchecked Sendable {
         return (saved ?? []).union(legacyFolders)
     }
 
-    /// 设置状态用：待保存目录仍显示在 folderSources，但不能算「已有有效范围」。
     static func activeFolderCount(records: [FolderRecord]) -> Int {
         records.filter { $0.status != FolderMediaSource.pendingScopeStatus }.count
     }
 
-    /// 规则初值（#1272 B / #1811）：没存过值才初始化一次。完整权限且读过非空范围 ⇒ 开；读到 nil / 空集 ⇒ 关；
-    /// 范围读失败 ⇒ **不写**（返回 nil），保留「尚未初始化」，下次能读到真实范围再按现状初始化。
-    /// 已有存值直接返回，不覆盖。
+    /// 首次初始化自动备份规则：范围读失败时返回 nil 保留未初始化状态，不误落「关」。
     @discardableResult
     static func initializeAutoRuleIfAbsent(_ prefs: AutoBackupRulePrefs, access: MediaAccess,
                                            readScope: () throws -> Set<String>?, logger: CoreLogger = NoopLogger()) -> Bool? {
@@ -139,10 +119,7 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 通知侧「还有可用来源」的运行时口径（`evaluateNotices` 直接走这里）：
-    /// - 范围读失败 ⇒ false（不猜来源，也不走 knownAlbums / 旧目录回退），降级通知照发；
-    /// - 目录只数登记有效的（pendingScope 不算），否则待保存目录会吞掉降级通知；
-    /// - 只有选中了相册才去查现有相册（`existingAlbumIds`，读失败/未选中都不查）。
+    /// 通知侧「还有可用来源」口径：范围读失败按无来源（不猜来源），目录只数已保存有效的。
     static func noticeUsableSource(readScope: () throws -> Set<String>?, knownAlbums: Set<String>,
                                    folderRecords: [FolderRecord], photoAccess: MediaAccess,
                                    existingAlbumIds: (Set<String>) async -> Set<String>?,
@@ -161,7 +138,6 @@ final class LiveBackend: @unchecked Sendable {
                                                existingAlbums: existingAlbums, photoAccess: photoAccess)
     }
 
-    /// 目录源与 PhotoKit 读取同一份范围存值。known 用来区分旧版目录（本来就在备份）与新版明确取消。
     static func folderScopeProvider(media: LiveMediaLibrary, logger: CoreLogger) -> FolderScopeProvider {
         {
             do {
@@ -175,8 +151,7 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 起 App 的第一件事是取身份：读不到钥匙串（开机后还没解锁过）抛 `IdentityStoreError.locked`，
-    /// 钥匙串故障抛 `IdentityStoreError` 其余几种——都在碰任何存储之前（AppBoot 据此分流）。
+    /// 先取钥匙串身份再碰存储：首次解锁前抛 `IdentityStoreError.locked` 供 AppBoot 等待。
     init(identityStore: IdentitySecretStore = KeychainIdentityStore()) throws {
         let fm = FileManager.default
         let logger = self.logger
@@ -189,22 +164,20 @@ final class LiveBackend: @unchecked Sendable {
         identityFingerprint = String(blake3Hex(data: identity.key).prefix(8))
         #endif
         pairingStore = PairingStore(root: dir)
-        if let record = pairingStore.load() { LogRedact.registerDeviceNames([record.storageDeviceName]) } // #1152：电脑名不进日志
+        if let record = pairingStore.load() { LogRedact.registerDeviceNames([record.storageDeviceName]) } // 电脑名不进日志
         onboarded = OnboardedDesktopsStore(directory: dir, logger: logger)
         let pairingStore = self.pairingStore
-        // #1124：任何一条连接（请求、探测、订阅流、取原图）被「记录里的那台电脑」以 401 / 410 关掉 ⇒ 立刻记成配对失效，
-        // 走被拒即清理（setOnLost 在后面接上）；别的关闭方、别的码一律当连不上，不动配对。
-        // 控制面与上传 provider（#1126）的关闭监听共用同一个处理。
+        // 任何连接被配对电脑以 401/410 关闭均按配对失效触发清理，其余按连不上处理
         let onClosed = desktopCloseHandler(pairingStore: pairingStore, loss: pairingLoss, logger: logger)
         plane.setOnPeerClosed(onClosed)
-        UnpairNotice.removeLegacyOutbox(root: dir, logger: logger) // #956 撤销：老版本的断开发件箱（含旧电脑 peerToken）
+        UnpairNotice.removeLegacyOutbox(root: dir, logger: logger)
         media = LiveMediaLibrary { BackupScopeStore(directory: dir, daemonNodeId: pairingStore.load()?.daemonNodeId, logger: logger) }
         provider = try NativeProvider(root: dir, onPeerClosed: onClosed)
         provider.applyAllowedPeer(pairingStore.load()?.daemonNodeId, context: "startup", logger: logger)
         let parker = ProviderIdleParker(provider: provider, logger: logger)
         providerParker = parker
         orders = try SQLiteOrderStore(directory: dir, logger: logger)
-        // 收件箱（#958）：与账本同一个文件、独立的表和连接。必须在账本之后打开——账本发现文件损坏会删掉整个文件重建。
+        // 收件箱与账本同库独立连接：须在账本之后打开，防止损坏重建删掉文件
         let inbox = try Inbox(path: orders.path, history: PhotoKitChangeHistory(), log: { logger.log($0) })
         control = FlowControlStore(directory: dir, logger: logger)
         settings = BackupSettings(directory: dir, logger: logger)
@@ -216,19 +189,16 @@ final class LiveBackend: @unchecked Sendable {
         pairingRemovedNotice = PairingRemovedNoticeStore(directory: dir)
         picked = PickedQueue(directory: dir, logger: logger)
         autoRule = AutoBackupRulePrefs(directory: dir, logger: logger)
-        // #1262：通知默认关；老用户升级保持原状态。必须在任何 markOnboarded 之前定老用户（新装用户此刻没有配对、没走过 onboarding）。
+        // 须在任何 markOnboarded 前定老用户通知开关默认值
         notifyPrefs.initIfAbsent(existingUser: pairingStore.load() != nil || onboarded.anyOnboarded())
-        // #1323 判断 A：「连过」记录的一次性补记——升级后第一次启动，给**当时配着的那台**（范围按这台 nodeId 读、非空）补记一次，
-        // 之后不再补（不然新电脑经 MOB-92 认领拿到旧的全局范围会被误记成连过）。必须在 AppModel 判冷启动首屏之前（判断 B）。
-        // 写不下来只记日志：后果是老用户这次多见一次决定页（偏安全的一侧）。
+        // 升级后仅补记一次当前配对电脑的已引导状态；写失败仅记日志（偏安全侧）
         let launchNode = pairingStore.load()?.daemonNodeId
         do {
             if try onboarded.initIfAbsent(daemonNodeId: launchNode, scopeNonEmpty: { Self.scopeNonEmpty(directory: dir, daemonNodeId: launchNode ?? "", logger: logger) }) {
                 logger.log("onboarding: backfilled desktop=\(LogRedact.id(launchNode ?? "")) at init")
             }
         } catch { logger.log("onboarding: init backfill failed: \(error)") }
-        // 全新安装后台备份默认关（对位 Android `AutoBackupPrefs.autoEnabled = false`，#982）：#1263 起 onboarding 不问，由首页引导卡让用户自己开。
-        // #1119：未配对不向系统挂任何后台任务（启动 / 回前台 / 引擎登记唤醒 / 短任务续挂都过这道门）。
+        // 未配对时不向系统注册任何后台唤醒任务
         scheduler = PlannedWakeScheduler(directory: dir, submitter: BGTaskSubmitter(), logger: logger, isPaired: { pairingStore.load() != nil })
 
         let plane = self.plane
@@ -236,16 +206,12 @@ final class LiveBackend: @unchecked Sendable {
             guard let r = pairingStore.load(), !r.lost, !r.pairingId.isEmpty else { return nil }
             return r.pairingId
         }
-        // #1119：hello 成功但没有 / 不是本地的 pairing_id，等同被拒（not_paired / pairing_mismatch），一律走「被拒」路径。
         let desktop = ControlPlaneDesktop(client: ProtoClient(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), localPairingId: pairingId)
         let delivery = FlowDeliveryPort(provider: FfiBlobProvider(provider: provider), currentPairingId: pairingId, desktop: desktop,
                                         push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss)
         let media = self.media
-        // #1272 B：规则开关没存过值 → 读现状初始化一次（有完整访问权限且已选过备份范围 ⇒ 开，否则 ⇒ 关）。
-        // #1811 评审：范围读失败时不得落关，保留「尚未初始化」，等下次能读到真实范围再按现状初始化。
         Self.initializeAutoRuleIfAbsent(autoRule, access: media.access(), readScope: { try media.savedScope() }, logger: logger)
         let folderRegistry = FolderRegistry(directory: dir, logger: logger)
-        // 读盘失败给空范围；旧版目录按当前登记并入，明确取消和 pendingScope 不并入（#971 / #1775）。
         let scope: @Sendable () -> Set<String> = {
             do {
                 return Self.engineSelectedScope(saved: try media.savedScope(), known: media.knownAlbums(), records: folderRegistry.allRecords())
@@ -254,7 +220,6 @@ final class LiveBackend: @unchecked Sendable {
                 return []
             }
         }
-        // #1263 时间档。读失败时上面的相册已经是空集（一张都不在范围内），这里给「全部」也不会多传。
         let since: @Sendable () -> BackupSince = {
             do { return try media.savedSince() ?? .all } catch {
                 logger.log("backup-scope: since unreadable, album scope is empty anyway: \(error)")
@@ -266,23 +231,17 @@ final class LiveBackend: @unchecked Sendable {
         let network = self.network
         let model = LiveEngineModel()
         engineModel = model
-        // #966：审计 outbox 冲刷（对位 Android `dispatcher`）。确认删除要回到引擎的单写者上，而引擎此刻还没建好——用盒子延后绑定。
+        // 用盒子延后绑定引擎单写者以确认删除审计 outbox
         let engineBox = EngineBox()
         let audit = AuditOutboxDispatcher(
             store: orders, desktop: FlowWiring.auditDesktop(store: pairingStore, desktop: desktop),
             acknowledge: { ids in await engineBox.engine?.acknowledgeAudit(ids) })
-        // #1731：目录来源（ADR 已采纳）——首版不接 UI；**统一经 Composite 装配**（ADR §1「不另做实施分支」）：
-        // 无登记目录 = Composite 只装 PhotoKit（行为与直接装配一致）；有登记 = 全部目录来源逐个装进去（按 sourceId 路由）。
-        // 一个进程一个 FolderRegistry 实例（FolderRegistry 的类注释），传给扫描与导入两侧（含 FolderBookmarks.resolve）。
-        // 装配规则单一出处：assembleMedia / engineInScope 是 CompositeWiringTests 与这里共用的同一份函数。
         let photoSource = PhotoMediaSource(selected: scope, since: since, inbox: inbox, log: { logger.log($0) })
         let photoImporter = PhotoImporter(provider: provider, tempRoot: fm.temporaryDirectory.appendingPathComponent("ppass-originals"),
                                           pickedRoot: fm.temporaryDirectory.appendingPathComponent(OriginalCachePaths.pickedScratchDirName))
         let assembled = Self.assembleMedia(folderSources: folderRegistry.allRecords(), registry: folderRegistry, directory: dir,
                                            photoSource: photoSource, photoImporter: photoImporter, provider: provider, logger: logger,
                                            folderScope: Self.folderScopeProvider(media: media, logger: logger))
-        // #1763：留存注册表与 Composite 引用——设置页添加 / 移除 / 重新授权后经 refreshFolderSources()
-        // 替换 folder 集合（引擎 media/importer 是 let，这是唯一出口）。
         folders = folderRegistry
         compositeMedia = assembled.media
         compositeImporter = assembled.importer
@@ -309,8 +268,6 @@ final class LiveBackend: @unchecked Sendable {
         )
         engineBox.engine = engine
         catchup = ForegroundCatchup(engine: engine)
-        // #977：前台心跳（对位 Android ForegroundHeartbeat）。结果映射在 PPassCore，这里只接线：
-        // 可达 → 叫醒引擎（#439）；被拒为配对失效 → 记进 PairingLoss 并刷新首页事实（refreshFacts 据此标红卡，#466）。
         sentinel = SentinelStore(directory: dir, logger: logger)
         let loss = pairingLoss
         let liveFeed = LiveTimelineFeed(transport: CurrentPeerTransport(plane: plane, store: pairingStore),
@@ -320,7 +277,7 @@ final class LiveBackend: @unchecked Sendable {
             desktop: desktop, currentPairingId: pairingId, ledger: sentinel, now: { Int64(Date().timeIntervalSince1970 * 1000) },
             onReachable: { [engine = self.engine] in
                 await engine.onDesktopReachable()
-                liveFeed.session.onDesktopReachable() // 实时更新退避耗尽后桌面回来了：自动恢复，不等用户点「重试」（Android #474）
+                liveFeed.session.onDesktopReachable()
                 await model.refresh?()
             },
             onPairingLost: { pairingId, failure in
@@ -328,8 +285,6 @@ final class LiveBackend: @unchecked Sendable {
                 await model.refresh?()
             },
             logger: logger)
-        // #978：前台相册变化 → 重算首页计数 + FOREGROUND_MEDIA_CHANGE 叫醒引擎。生命周期：配对着且相册已授权（完整或部分）
-        // 才注册，断开清单注销，重新配对 / 授权后由 `mediaWatcher.start()`（paired / refreshFacts）恢复。
         let window = self.window
         let engine = self.engine
         let change = ForegroundMediaChange(isForeground: { window.isAppActive }, recount: { await model.refresh?() },
@@ -344,13 +299,12 @@ final class LiveBackend: @unchecked Sendable {
         scheduler.ensureScheduled()
         scheduler.ensureShortScheduled()
         network.onUpdate = { [weak self] update in self?.networkPathChanged(update) }
-        // #1119：被拒即清理。回调可能被多条路径重复触发、也可能在引擎一轮里同步触发，所以只派一个 Task 出去，清理本身幂等。
         rejectedCleanup = RejectedPairingCleanup(
             localPairingId: { pairingStore.load()?.pairingId },
             announce: { [weak self] id in await self?.evaluateNotices(assumeLostPairingId: id) },
             clear: { [weak self] in
                 await self?.disconnect()
-                // #1964：清理之后落标记（这一行在断开清单里是 KEEP），下一次未配对页说明一次。
+                // 清理之后落标记，在断开清单中为 KEEP
                 do { try self?.pairingRemovedNotice.record() } catch { self?.logger.log("pairing-removed-notice: record failed: \(error)") }
             },
             logger: logger)
@@ -360,14 +314,11 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 缩略图的内存缓存（`ports()` 造出的那个时间线持有它）；还没造出来就没有可清的。
     private func clearThumbnailMemoryCache() {
         timelineLock.lock(); let timeline = liveTimeline; timelineLock.unlock()
         timeline?.clearMemoryCache()
     }
 
-    /// #976：路径更新 → 先让 iroh 重探路径，再交给引擎（对位 Android `onFlowNetworkChanged`）：
-    /// 整条路径不可用 → 在飞的这张判路径失败；否则当作一次网络变化（跑中切到蜂窝且仅 Wi‑Fi → 停轮等 WIFI）。
     func networkPathChanged(_ update: NetworkPathTracker.Update) {
         let provider = self.provider, engine = self.engine
         Task {
@@ -377,18 +328,13 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 后台任务被叫醒时用的那一套（注册在 AppBoot，不在这里：见 PPassBackgroundTasks.register）。
-    /// #981：后台任务跑完、交还系统之前评估一次通知（对位 Android BackupWorker 结束时的评估）。
     func backgroundTarget() -> BackgroundTarget {
         BackgroundTarget(engine: engine, window: window, scheduler: scheduler, afterRun: { [weak self] in await self?.evaluateNotices() })
     }
 
-    // MARK: #1763 素材文件夹（设置页动作；探测与装配的静态函数由 FolderSettingsTests / CompositeWiringTests 核对）
+    // MARK: 素材文件夹
 
-    /// 复用与退役的纯决策（FolderSettingsTests 判红，#1763 评审建议1）：注册表里还在的 id 一律复用原实例
-    /// （两个类都按 sourceId 读注册表，书签变化不影响实例有效性；整体重建会在换集合的瞬间放掉仍在供数期
-    /// 的根授权 FolderScopeLease.deinit，别处目录正在供数的大文件会因此失败），注册表里已消失的 id 进
-    /// dropped（调用方负责 releaseHeld）。
+    /// 注册表仍在的 id 复用原实例（整体重建会放掉供数中大文件的 FolderScopeLease），消失的进 dropped 交调用方释放。
     static func mergedFolderParts(records: [FolderRecord], fresh: (sources: [FolderMediaSource], importers: [FolderImporter]),
                                   prior: [String: (source: FolderMediaSource, importer: FolderImporter)])
         -> (sources: [FolderMediaSource], importers: [FolderImporter], dropped: [FolderImporter]) {
@@ -409,10 +355,6 @@ final class LiveBackend: @unchecked Sendable {
         return (sources, importers, dropped)
     }
 
-    /// 注册表变化（添加 / 移除 / 重新授权）后重建 folder 集合并替换进 Composite。
-    /// 映射用 folderParts——与首次装配同一份函数，替换与装配产出同一形状的集合（ADR §1 不另做实施分支）；
-    /// 复用与退役决策见 mergedFolderParts。被移除来源的导入器退役时显式 releaseHeld 放掉持有的引用与授权
-    /// （在飞导入晚于退役完成的，由 FolderImporter.deinit 兜底收掉）。
     func refreshFolderSources() {
         let records = folders.allRecords()
         let parts = Self.folderParts(records: records, registry: folders, directory: root.url, provider: provider, logger: logger,
@@ -435,8 +377,6 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 二级页一行：注册表记录 + 此刻可达性（探测失败一律 false = 等待重新授权，不误报可用）。
-    /// #1961：可用时顺带数出目录里的图片 / 视频张数，供范围页卡片展示「N 张」；不可用记 0。
     func folderSourceInfos() async -> [FolderSourceInfo] {
         var out: [FolderSourceInfo] = []
         for record in folders.allRecords() {
@@ -447,9 +387,7 @@ final class LiveBackend: @unchecked Sendable {
         return out
     }
 
-    /// #1961：范围页文件夹卡片上的「N 张」——授权作用域内递归数图片 / 视频，过滤口径与
-    /// `FolderMediaSource.walk` 一致（跳过符号链接，只数 UTI 为图片或影片的普通文件）。
-    /// 只数不建映射、不排序；不可达 / 枚举失败返回 0（卡片同时显示「等待重新授权」，不编数字）。
+    /// 统计可用目录内的图片/视频文件数（跳过 symlink）；不可达或枚举失败返回 0。
     static func folderMediaCount(record: FolderRecord, registry: FolderRegistry, logger: CoreLogger) async -> Int {
         let root: FolderRoot
         do {
@@ -485,7 +423,6 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 可达性探测：书签可解析且根目录此刻可达。只读；stale 重建沿用 resolve 的既有口径（在当前授权内原子换）。
     static func folderSourceAvailable(record: FolderRecord, registry: FolderRegistry, logger: CoreLogger) async -> Bool {
         let root: FolderRoot
         do {
@@ -494,7 +431,7 @@ final class LiveBackend: @unchecked Sendable {
             return false
         }
         if record.status == FolderMediaSource.pendingScopeStatus, root.record.status != FolderMediaSource.pendingScopeStatus {
-            // 书签 stale 重建只更新授权，不能把待保存目录顺带标成已选。
+            // 书签 stale 重建只更新授权，不能把待保存目录顺带标成已选
             var pending = root.record
             pending.status = FolderMediaSource.pendingScopeStatus
             _ = registry.upsert(pending)
@@ -509,13 +446,10 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 添加：系统目录选择器授权回调内调用（url 带安全作用域）。只登记授权并替换进 Composite；
-    /// 不在范围保存前叫醒备份。范围页把新目录默认勾进待保存集合，统一保存时才通过 albumsChosen 唤醒。
-    /// 显示名不进日志（用户目录名，ADR §2「不写日志」口径）。
+    /// 添加目录并标为 pendingScope（显示名不进日志），保存范围时才激活并唤醒。
     func addFolderSource(at url: URL, displayName: String) throws {
         let opened = url.startAccessingSecurityScopedResource()
         defer { if opened { url.stopAccessingSecurityScopedResource() } }
-        // #1770：共享 App 容器（如 Blackmagic Camera）物理末段是 `Documents`，在安全作用域内解析系统本地化显示名。
         let resolvedName = FolderDisplayName.resolve(url: url, fallback: displayName)
         let id = try folders.addFolder(at: url, displayName: resolvedName)
         do {
@@ -530,12 +464,10 @@ final class LiveBackend: @unchecked Sendable {
         refreshFolderSources()
     }
 
-    /// 重新授权：既有记录原子换书签（保留 id 与 opaque 映射）。成功后叫醒一轮——SourceUnavailable 等待中
-    /// 心跳不自醒（FlowEngine.onDesktopReachable 对 sourceUnavailable wake=false），用户刚做完授权动作，用 manual 唤醒。
+    /// 重新授权后必须用 `.manual` 唤醒引擎（SourceUnavailable 等待中桌面心跳不会自醒）。
     func reauthorizeFolderSource(id: String, at url: URL) throws {
         let opened = url.startAccessingSecurityScopedResource()
         defer { if opened { url.stopAccessingSecurityScopedResource() } }
-        // #1770：同样在安全作用域内解析，历史存成 `Documents` 的来源可恢复真实应用名。
         let resolvedName = FolderDisplayName.resolve(url: url, fallback: url.lastPathComponent)
         try folders.reauthorize(id: id, at: url, displayName: resolvedName)
         logger.log("folder \(id): reauthorized via settings")
@@ -543,10 +475,7 @@ final class LiveBackend: @unchecked Sendable {
         Task { _ = await engine.trigger(.manual) }
     }
 
-    /// 移除：只删注册表记录（不删手机素材、不删桌面已确认副本）。落盘失败抛给界面（不假装成功）。
-    /// 替换后该来源 id 按 Composite 既有「装配里没有 → 缺席」口径结案，并叫醒一轮（#1763 评审建议2：
-    /// SourceUnavailable 等待不自醒（onDesktopReachable wake=false），用户移除的目录若正是等待中的来源，
-    /// 不起轮就会一直停在「等待重新授权」；缺席判定也只在带对账的轮里发生）。
+    /// 移除注册表记录并唤醒一轮以结案（SourceUnavailable 等待不自醒，必须触发一次对账）。
     func removeFolderSource(id: String) throws {
         let store = BackupScopeStore(directory: root.url, daemonNodeId: pairingStore.load()?.daemonNodeId, logger: logger)
         if var selected = try store.selectedBucketIds() {
@@ -561,7 +490,7 @@ final class LiveBackend: @unchecked Sendable {
         Task { _ = await engine.trigger(.manual) }
     }
 
-    /// 这台电脑（按 nodeId 显式读，不按当前已存的配对读——配对那一刻存的可能还是旧电脑）的相册范围非空。读不出来 = 空（宁可多问一次）。
+    /// 按 nodeId 显式读取这台电脑的范围是否非空；读不出来按空处理（宁可多问一次）。
     static func scopeNonEmpty(directory: URL, daemonNodeId: String, logger: CoreLogger) -> Bool {
         do { return try BackupScopeStore(directory: directory, daemonNodeId: daemonNodeId, logger: logger).selectedBucketIds()?.isEmpty == false } catch {
             logger.log("onboarding: scope unreadable for desktop=\(LogRedact.id(daemonNodeId)), treating as new: \(error)")
@@ -569,19 +498,17 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 配对成功后的分流判据（#1323，ADR 结论 3，两端同名同义）：`isKnownDesktop = 有记录 && 这台范围非空`。
-    /// 只决定「是不是首次」；要不要信「已是成员」只看记录（LivePairing `onboarded`）。范围惰性读：没记录不读（读会触发 MOB-92 认领）。
+    /// 惰性读范围判据：仅在有引导记录时才读范围，避免未记录设备提前触发全局范围认领。
     static func knownDesktopCheck(onboarded: OnboardedDesktopsStore, directory: URL, logger: CoreLogger) -> (String) -> Bool {
         { nodeId in isKnownDesktop(onboarded, daemonNodeId: nodeId) { scopeNonEmpty(directory: directory, daemonNodeId: nodeId, logger: logger) } }
     }
 
-    /// 冷启动首屏用（#1323 判断 B）：**只看记录**，不看范围——选了单张备份的人有记录、范围为空，看范围会每次打开都被拦进决定页。
+    /// 冷启动首屏只看引导记录，避免单张备份用户（范围为空）每次打开都被拦进决定页。
     static func onboardedForLaunch(_ onboarded: OnboardedDesktopsStore, daemonNodeId: String?) -> Bool {
         guard let id = daemonNodeId else { return false }
         return onboarded.wasOnboarded(id)
     }
 
-    /// 对外的端口集合（界面只认这几个 protocol）。
     func ports() -> Backend {
         let pairing = LivePairing(transportFor: { [plane] in PeerCtrlTransport(plane: plane, peerToken: $0) }, store: pairingStore,
                                   onboarded: { [onboarded] in onboarded.wasOnboarded($0) },
@@ -607,28 +534,23 @@ final class LiveBackend: @unchecked Sendable {
                        pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice))
     }
 
-    /// 返回 true = 要提示用户「设置没存上」（见 `applyAutoBackupOnPairing`）。
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
         provider.applyAllowedPeer(record.daemonNodeId, context: "paired", logger: logger)
-        // #935：换了一台电脑就清旧账（已确认计数不能算给新电脑）；同一台重新配对不动。失败要暴露，不静默沿用旧账。
+        // 换电脑清旧账；同一台重配不动
         do { _ = try adoptDesktop(orders, daemonNodeId: record.daemonNodeId, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) }
         catch { logger.log("adoptDesktop failed: \(error)") }
-        clearThumbnailMemoryCache() // #1935：换电脑可能清过账本，同步清空缩略图与本机来源内存快照
-        // 「连过这台电脑」不在这里记：要等用户在决定页做出选择（范围保存成功 / 单张选完）才落盘（#1323 onboarding 闸门，对位 Android markOnboarded）。
+        clearThumbnailMemoryCache()
         let settingSaveFailed = applyAutoBackupOnPairing(autoPrefs, knownDesktop: knownDesktop, logger: logger)
-        mediaWatcher.start() // 断开时注销了；重新配对后恢复（#978）
-        timelineLive.session.pairingChanged() // 新配对：按新对端重建实时订阅（#963）
+        mediaWatcher.start()
+        timelineLive.session.pairingChanged()
         Task { _ = await engine.trigger(.pairingRepaired) }
         return settingSaveFailed
     }
 
-    /// 本地断开：先停引擎这一轮，再按断开清单清存储根（配对凭据、唤醒计划、自动备份生产者）与原图缓存。
-    /// 身份、相册范围、账本、「连过哪些电脑」都保留——重新扫码后不会重传已备份的。
-    /// 用户手动断开（`LivePairing.disconnect` 通知电脑之后）、被拒即清理、配对失效卡的「重新连接」共用这一份，本身不发任何通知。
+    /// 本地断开：停引擎后按断开清单清理（保留身份、范围、账本与已引导桌面列表）。
     func disconnect() async {
         await engine.stopForDisconnect()
-        picked.clearAll() // #1272：手选队列与汇总随配对清空（拷贝目录、汇总文件由清单清）
-        // provider 撤销（#974）、唤醒取消、相册监听注销都在清单的运行时三行里，清文件失败也不会跳过它们。
+        picked.clearAll()
         let provider = self.provider, scheduler = self.scheduler, watcher = mediaWatcher, logger = self.logger
         let actions = DisconnectActions(stopFlow: { provider.teardownForDisconnect(logger: logger) },
                                         cancelWakes: { scheduler.stop() }, stopMedia: { watcher.stop() },
@@ -636,13 +558,13 @@ final class LiveBackend: @unchecked Sendable {
         do { try applyDisconnectManifest(root: root.url, runtime: actions, logger: logger, external: .system) } catch {
             logger.log("disconnect manifest failed: \(error)")
         }
-        timelineLive.session.pairingChanged() // 配对已清：旧订阅关掉，空闲等下次配对（#963）
+        timelineLive.session.pairingChanged()
         await refreshFacts()
     }
 
     func start() {
         let parker = providerParker
-        window.observeLease { held in parker.setEngineBusy(held) } // #979：对位 Android engine.status → setEngineBusy
+        window.observeLease { held in parker.setEngineBusy(held) }
         Task {
             await engine.start()
             await refreshFacts()
@@ -651,9 +573,9 @@ final class LiveBackend: @unchecked Sendable {
 
     func setActive(_ active: Bool) {
         window.setAppActive(active)
-        if !active { Task { [engine] in await engine.onAppBackground() } } // #1272：离开 P-Pass 暂停手选传输
-        providerParker.setForeground(active) // #979：不在前台且引擎空闲 → 回收 provider endpoint
-        // 心跳只在前台跑（两端一致，没有后台心跳）：回前台立即拍一次，退后台停。
+        if !active { Task { [engine] in await engine.onAppBackground() } }
+        providerParker.setForeground(active)
+        // 心跳与实时订阅只在前台跑
         if active { heartbeat.start(); timelineLive.session.start() } else { heartbeat.stop(); timelineLive.session.stop() }
         if active {
             scheduler.ensureScheduled()
@@ -662,7 +584,7 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// #1933：统计已选目录来源在当前时间档内的总条目数。任一选中目录不可读（授权失效/枚举失败）返回 nil（宁可未知，不给假数字）。
+    /// 统计已选目录在当前时间档内的条目数；任一目录不可读返回 nil（宁可未知，不给假数字）。
     static func folderInScopeCount(selected: Set<String>, since: BackupSince, known: Set<String>,
                                    registry: FolderRegistry, directory: URL, logger: CoreLogger) async -> Int64? {
         let records = registry.allRecords()
@@ -683,13 +605,12 @@ final class LiveBackend: @unchecked Sendable {
         return total
     }
 
-    /// 首页事实：引擎视图在第一次精确计数（pendingKnown）之前不给（对位 Android visibleEngineView / UI21）。
     func refreshFacts() async {
-        mediaWatcher.start() // 幂等；相册授权晚于启动（首次授权）时在这里补注册（#978）
+        mediaWatcher.start()
         let known = await engine.pendingKnown
         let view = await engine.view
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        // #973：账本读失败不许落成 0（会被首页读成「都存好了」）——记日志，事实标「计数不可读」，投影层不给完成度结论。
+        // 账本读失败保留 Failure，不得落成 0 误判完成
         let counts = Result { try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs) }
         if case .failure(let error) = counts { logger.log("home-facts: order counts unreadable: \(error)") }
         let folderCount: (Set<String>, BackupSince) async -> Int64? = { [media, folders, root, logger] selected, since in
@@ -721,14 +642,11 @@ final class LiveBackend: @unchecked Sendable {
         await MainActor.run { backgroundRefreshOnMain() }
     }
 
-    /// 失败通知（#981，对位 Android `evaluateDefinitiveEvents`）：进程启动 / 回前台 / 刷新首页事实 / 后台任务结束都走这里。
-    /// 只看确定事件（配对失效、相册权限变差、后台刷新被关），不看首页的 Trouble。
-    /// [assumeLostPairingId]：被拒即清理在删配对记录**之前**发提示用（此刻盘上还没有 lost 标记）。
+    /// 评估三类确定性失败通知；`assumeLostPairingId` 供被拒清理在删记录前发提示。
     func evaluateNotices(assumeLostPairingId: String? = nil) async {
         let record = pairingStore.load()
         let pairingId = record.map(\.pairingId).flatMap { $0.isEmpty ? nil : $0 }
         let level = PhotoKitAuthorization().currentLevel()
-        // 读范围失败 ≠ 从未保存过：失败时不猜来源，直接按「没有可用来源」处理（不抑制降级通知），见 noticeUsableSource。
         let hasUsableSource = await Self.noticeUsableSource(
             readScope: { try media.savedScope() }, knownAlbums: media.knownAlbums(), folderRecords: folders.allRecords(),
             photoAccess: LiveMediaLibrary.map(level), existingAlbumIds: { _ in await media.existingAlbumIds() },
@@ -745,7 +663,6 @@ final class LiveBackend: @unchecked Sendable {
     }
 }
 
-/// 构造期的引擎引用（审计冲刷的 acknowledge 在引擎建好之前就要成形）。
 final class EngineBox: @unchecked Sendable {
     private let lock = NSLock()
     private var stored: FlowEngine?
@@ -755,10 +672,7 @@ final class EngineBox: @unchecked Sendable {
     }
 }
 
-/// 控制面传输：对端 = 当前配对记录里的 peer token（配对 / 重新配对后自动换）。
-/// #1122：调用因为连接被「记录里的那台电脑」以 401 / 410 关闭而失败 → 翻成与 `not_paired` 应答同一个 [DesktopRejected]，
-/// 汇入同一条被拒即清理路径；其它一切原样抛出（按「连不上」处理）。流式调用与取原图不在这里翻译：#1124 起共享 Rust 核心的
-/// 关闭监听（`ControlPlane.setOnPeerClosed`，LiveBackend 接线）对每一条连接都上报，立即触发清理。
+/// 控制面传输：一轮调用遇配对电脑 401/410 关闭转成 `DesktopRejected`；流与取原图由共享关闭监听处理。
 struct CurrentPeerTransport: CtrlTransport {
     let plane: PeerCallPlane
     let store: PairingStore
@@ -799,12 +713,7 @@ actor LiveEngineModel {
     }
 }
 
-/// `BackupEngine` 端口的真实现。
-/// 配对成功后的后台备份意图（#982，对位 Android 配对结局）：断开时只停生产者、留意图（MOB-93）——连回以前连过的电脑
-/// 按意图恢复；换新电脑 = 新的信任关系，清意图，由首页引导卡让用户重新选（#1263）。
-/// 返回 true = 要提示用户：换新电脑清意图没写下来（#1039）。不拦配对；首次选完范围时再写一次「关」，
-/// 否则旧电脑留下的意图会被带到新电脑上。老电脑按意图恢复失败只记日志（Android `settingsWriter.quiet`）：
-/// 意图还在盘上，也没有用户在等这一步的结果。
+/// 配对后应用后台备份意图（换新电脑清意图；写失败返回 true 提示用户，不拦配对）。
 func applyAutoBackupOnPairing(_ prefs: AutoBackupPrefs, knownDesktop: Bool, logger: CoreLogger) -> Bool {
     do {
         try prefs.applyOnPairing(knownDesktop: knownDesktop)
@@ -873,10 +782,10 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             backend.logger.log("auto-backup prefs: write failed (on=\(on)): \(error)")
             throw error
         }
-        Task { await backend.refreshFacts() } // 只改策略，不凭空起一轮（Android 同：开关只存偏好）
+        Task { await backend.refreshFacts() }
     }
 
-    /// 用户命令（#972）：失败记日志后抛给界面；成功与否都先刷新首页事实再返回。「状态不允许」是返回值（nil），不是错误。
+    /// 失败记日志后抛给界面，成功与否都刷新首页事实；nil 表示状态不允许。
     private func command<T>(_ name: String, _ body: () async throws -> T) async throws -> T {
         do {
             let result = try await body()
@@ -934,7 +843,6 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         LiveBackend.onboardedForLaunch(backend.onboarded, daemonNodeId: backend.pairingStore.load()?.daemonNodeId)
     }
 
-    /// 「连过这台电脑」落盘。
     func finishOnboarding() throws {
         guard let record = backend.pairingStore.load() else {
             backend.logger.log("onboarded: finish without a pairing; nothing to mark"); return
@@ -955,7 +863,6 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             throw error
         }
         Task {
-            // 只有「正因为 Wi-Fi 在等」时放宽条件才有事可做：叫醒一轮接着传；其余情况不起轮。
             if !on, await backend.engine.view.waitReason == .wifi { _ = await backend.engine.trigger(.manual) }
             await backend.refreshFacts()
         }
@@ -972,7 +879,6 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         backend.logger.log("auto-rule: saved enabled=\(on)")
     }
 
-    /// 有限访问：把用户允许的照片按手选链路传一次（只这一次，不进备份范围）。返回实际登记的张数。
     func sendAllowedPhotos() async -> Int {
         let items = await Task.detached { PHAssetPayload.allowedImages() }.value
         guard backend.picked.addBatch(items) > 0 else { return 0 }
@@ -996,7 +902,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         _ = try await command("retryFailed") { try await backend.engine.retryFailed() }
     }
 
-    // MARK: #1763 素材文件夹（BackupEngine 端口的真实现；失败经 command 记日志后抛给界面）
+    // MARK: 素材文件夹
 
     func folderSourceCount() -> Int { LiveBackend.activeFolderCount(records: backend.folders.allRecords()) }
     func folderSources() async -> [FolderSourceInfo] { await backend.folderSourceInfos() }
@@ -1012,7 +918,6 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 }
 
-/// 路径来源：生产是 `NWPathMonitor`，测试里换成假的，按需喂「可用 / 昂贵」。
 protocol NetworkPathSource: AnyObject {
     func start(_ handler: @escaping @Sendable (_ satisfied: Bool, _ expensive: Bool, _ interfaces: [String]) -> Void)
 }
@@ -1025,14 +930,11 @@ final class NWPathSource: NetworkPathSource {
     }
 }
 
-/// 当前网络是否「昂贵」（蜂窝 / 个人热点）——「仅 Wi‑Fi」的判据；并把每次路径更新交给 `onUpdate`（对位 Android
-/// `registerNetworkCallback` → `onFlowNetworkChanged`）。进程活着就一直监听，前台、宽限期、后台任务窗口都算。
 final class NetworkState: @unchecked Sendable {
     private let source: NetworkPathSource
     private let lock = NSLock()
     private var expensive = false
     private var tracker = NetworkPathTracker()
-    /// 每次路径更新一次；首次回调的 `action` 为 nil（启动由 `LiveBackend.start` 管）。在 monitor 队列上调用。
     var onUpdate: ((NetworkPathTracker.Update) -> Void)?
 
     init(source: NetworkPathSource = NWPathSource()) {
@@ -1050,7 +952,7 @@ final class NetworkState: @unchecked Sendable {
     var isExpensive: Bool { lock.lock(); defer { lock.unlock() }; return expensive }
 }
 
-/// 电量低（≤15% 且没插电，阈值在 PPassCore `BatteryPolicy`，与 Android 同口径 #980）。UIDevice 只能在主线程读，所以在主线程上监听并缓存，引擎从任意线程读缓存。
+/// UIDevice 只能在主线程读，因此在主线程监听并缓存给引擎线程读。
 final class BatteryState: @unchecked Sendable {
     static let shared = BatteryState()
     private let lock = NSLock()
@@ -1074,8 +976,6 @@ final class BatteryState: @unchecked Sendable {
     }
 }
 
-/// 断开清单里的运行时生产者（#974）。引擎这一轮由 `LiveBackend.disconnect` 在清单之前就停好；
-/// 四项各接真逻辑：provider 撤销、取消 BGTask 唤醒（长任务 + 短任务）、注销相册监听、清缩略图内存缓存（#1119）。
 struct DisconnectActions: DisconnectRuntime {
     let stopFlow: () -> Void
     let cancelWakes: () -> Void
@@ -1087,8 +987,7 @@ struct DisconnectActions: DisconnectRuntime {
     func clearThumbnailMemoryCache() { clearThumbs() }
 }
 
-/// #1964：`PairingRemovedNoticeStore`（只读写一个标记文件）到界面端口的接线。
-/// 不放进 `LivePairing`：那是核心路径（`.github/core-paths.txt`），这个提示与配对协议无关。
+/// 独立于核心路径 LivePairing 的一次性移除提示接口。
 struct LivePairingRemovedNotice: PairingRemovedNoticeService {
     let store: PairingRemovedNoticeStore
     func pending() -> Bool { store.pending() }

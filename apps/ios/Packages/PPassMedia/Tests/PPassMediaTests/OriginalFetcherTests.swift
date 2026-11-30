@@ -40,7 +40,7 @@ final class FakeOriginalSource: OriginalResourceSource, @unchecked Sendable {
     }
 }
 
-/// IOS-11（#337）：取原图的流式写入、清理、错误分类。
+/// 取原图流式写入、清理与错误分类测试。
 final class OriginalFetcherTests: XCTestCase {
     private var root: URL!
 
@@ -72,7 +72,7 @@ final class OriginalFetcherTests: XCTestCase {
         XCTAssertEqual(leftovers(), [], "discard 删掉这次的目录，重复调用无害")
     }
 
-    /// #1092：读之前回报一次原图在不在本机（首页据此说「正在从 iCloud 获取原图」）；判断不了就不回报。
+    /// 已知时在开始读之前汇报一次原图是否在本机；未知时不汇报。
     func testLocalityIsReportedOnceBeforeReadingAndOnlyWhenKnown() async throws {
         let source = FakeOriginalSource(steps: [.chunk(Data("ab".utf8))])
         let fetcher = OriginalFetcher(source: source, tempRoot: root)

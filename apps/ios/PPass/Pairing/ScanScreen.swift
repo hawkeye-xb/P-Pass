@@ -1,8 +1,7 @@
 import AVFoundation
 import SwiftUI
 
-/// 扫码页（对位 Android ScanScreen.kt）：深色底，「✕ + 扫码连接」，圆角取景框 + 提示，底部「手动输入」。
-/// 只接受以 `ppf://pair` 开头的二维码内容。没有相机（模拟器）或相机权限被拒时，取景框位置换成说明。
+/// 扫码连接页：只接受 `ppf://pair` 二维码，无相机或拒绝权限时展示说明与手动输入入口。
 struct ScanScreen: View {
     let onCode: (String) -> Void
     let onManual: () -> Void
@@ -38,7 +37,7 @@ struct ScanScreen: View {
             }
             .frame(width: 260, height: 260)
             Text(L.s("scan_hint")).font(PPFont.sans(15, relativeTo: .subheadline)).lineSpacing(5).multilineTextAlignment(.center).foregroundStyle(PPColor.paperDim)
-            // #1013：扫码成功后系统会弹「本地网络」权限框；先在这里说清用途，不另起弹窗。
+            // 扫码成功后系统会弹「本地网络」权限框，先在页面说明用途
             Text(L.s("scan_local_network_note")).font(PPFont.subheadline).multilineTextAlignment(.center).foregroundStyle(PPColor.paperDim)
             Spacer()
             Button(L.s("scan_manual_link")) {
@@ -60,7 +59,7 @@ struct ScanScreen: View {
             case .unavailable: cameraState = .unavailable
             case .deniedOnFirstAsk:
                 cameraState = .unavailable
-                // #1964：首次系统弹框里点了拒绝 → 直接去手动输入页（对位 Android），不停在黑框扫码页等用户再点底部链接。
+                // 首次系统弹框拒绝直接去手动输入，避免停在无取景框页面
                 Self.openManualEntry(onManual)
             }
         }
@@ -79,7 +78,7 @@ struct ScanScreen: View {
         onManual()
     }
 
-    /// 进入扫码页时相机能不能用。首次申请被拒单独分出来：那一次直接跳手动输入；之前拒过则停在说明页（底部仍有「手动输入」）。
+    /// 首次申请被拒单独返回 deniedOnFirstAsk，由调用方自动跳手动输入。
     enum CameraAccess { case ready, unavailable, deniedOnFirstAsk }
 
     static func cameraAccess() async -> CameraAccess {

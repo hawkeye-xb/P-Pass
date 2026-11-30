@@ -1,8 +1,7 @@
 @testable import PPass
 import XCTest
 
-/// #1962：照片页引导位的「首次引导只发生一次」守卫（对位 Android `scopeNeedsFirstChoice`，
-/// 产品负责人 2026-11-17 口径）。保存过任何范围（含空集）后主动关掉规则，不再反复弹
+/// 照片页引导位的「首次引导只发生一次」守卫：保存过任何范围（含空集）后主动关掉规则，不再反复弹
 /// 「开启范围备份」；只有从未保存过范围且没有既有目录才算「还没定过」。
 final class PhotosGuideTests: XCTestCase {
     private func facts(scopeOn: Bool = false, firstUploaded: Bool = false, backgroundOn: Bool = false,

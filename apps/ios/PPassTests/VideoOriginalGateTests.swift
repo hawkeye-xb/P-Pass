@@ -5,7 +5,7 @@ import XCTest
 @testable import PPass
 
 /// 视频：翻到只显示封面，点了播放才取原片；电脑没给大小或手机空间不够就不开始；
-/// 收到的字节超过声明大小立即中止（对位 Android `VideoPlaybackTest` / `DeclaredSizeGuardTest`）。
+/// 收到的字节超过声明大小立即中止。
 final class VideoOriginalGateTests: XCTestCase {
     private struct TicketTransport: CtrlTransport {
         func call(method: String, paramsJSON: Data, timeoutMs: UInt64?) async throws -> Data {

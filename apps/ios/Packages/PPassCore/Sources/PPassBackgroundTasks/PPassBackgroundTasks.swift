@@ -1,23 +1,8 @@
-// #340：BGTaskScheduler 的薄层——App 直接调用，业务判断全在 PPassCore（BackgroundWakePlanner / BackgroundRun）。
-//
-// App 侧接线点（App 线集成时照做）：
-// 1. Info.plist：`BGTaskSchedulerPermittedIdentifiers` 加 `BackgroundWakePlanner.identifier`（com.hawkeyexb.ppass.backup）；
-//    `UIBackgroundModes` 加 `processing`。
-// 2. 启动时（`application(_:didFinishLaunchingWithOptions:)` 返回之前，或 SwiftUI App 的 init 里）调 `PPassBackgroundTasks.register(logger:target:)`，
-//    不等 App 的其余部分起来（target 被叫醒时才取）：
-//    系统要求所有 identifier 在启动完成前注册完，晚了 `submit` 会被拒。
-// 3. 构造引擎时把 `PlannedWakeScheduler(directory:submitter: BGTaskSubmitter(), …)` 作为 WakeScheduler 注入，
-//    `ExecutionWindow()` 作为 ExecutionLease 注入；进程启动、回前台时调一次 `scheduler.ensureScheduled()`。
-// 4. scenePhase：.active → `window.setAppActive(true)` + `ForegroundCatchup.appDidBecomeActive()`；
-//    .background → `window.setAppActive(false)`，并用 `UIApplication.beginBackgroundTask` 申请收尾时间
-//    （开始 `window.setFinishingTime(true)`；结束 `window.setFinishingTime(false)`；expiration 在 handler 里同步关窗口、
-//    同步 `endBackgroundTask`，再异步 `engine.onLeaseExpired()`——停不停由引擎按此刻的租约定，#1007）。
-// 5. 断开（DisconnectRuntime.cancelScheduledWakes）调 `scheduler.stop()`。
-// 短任务（#958）：identifier `BackgroundWakePlanner.shortTaskIdentifier`（com.hawkeyexb.ppass.refresh）也要进 Info.plist，
-//   `UIBackgroundModes` 再加 `fetch`；启动 / 回前台 / 进后台调 `scheduler.ensureShortScheduled()`。
-// 模拟器验证：在 launch 之后用 LLDB
-//   e -l objc -- (void)[[BGTaskScheduler sharedScheduler] _simulateLaunchForTaskWithIdentifier:@"com.hawkeyexb.ppass.backup"]
-// 触发一次（只在调试器里可用）。
+// BGTaskScheduler 薄层，业务判定在 PPassCore（BackgroundWakePlanner / BackgroundRun）。
+// 系统接线要求：Info.plist 的 BGTaskSchedulerPermittedIdentifiers 必须包含长任务
+// BackgroundWakePlanner.identifier（com.hawkeyexb.ppass.backup）与短任务 BackgroundWakePlanner.shortTaskIdentifier
+//（com.hawkeyexb.ppass.refresh），UIBackgroundModes 需含 processing 与 fetch；
+// 且所有 task identifier 必须在启动完成前注册完成，否则 submit 会被系统拒绝。
 #if canImport(BackgroundTasks) && canImport(UIKit)
 import BackgroundTasks
 import Foundation
@@ -73,12 +58,11 @@ public enum PPassBackgroundTasks {
         return registerLongTask(logger: logger, target: target) && shortOK
     }
 
-    /// #958：短任务（BGAppRefreshTask）。每次被叫醒先挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
+    /// 短任务（BGAppRefreshTask）。每次被叫醒先挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
     private static func registerShortTask(logger: CoreLogger, target: @escaping @Sendable () -> BackgroundTarget?) -> Bool {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: BackgroundWakePlanner.shortTaskIdentifier, using: nil) { task in
             LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.shortTaskIdentifier, logger: logger)
-            // #1119：未配对不再给自己续挂（门禁在 scheduler 里）。App 起不来（拿不到 scheduler）时无从判断，照旧续挂，
-            // 下一次起得来时由 scheduler 按配对状态收口。
+            // 未配对不再续挂（门禁在 scheduler）；App 尚未就绪拿不到 scheduler 时先续挂，下次由 scheduler 收口。
             guard let t = target() else {
                 ensureShortScheduled(logger: logger)
                 logger.log("short task: app not ready (identity locked or unavailable); finishing without a run")

@@ -1,4 +1,4 @@
-// #1122：桌面在接受连接时就以 401 关掉未配对的手机、删配对时以 410 关掉已有连接。
+// 桌面在接受连接时就以 401 关掉未配对的手机、删配对时以 410 关掉已有连接。
 // 这里验：控制面调用因「记录里的那台电脑」以 401 / 410 关闭而失败 → 与 `not_paired` 应答同一条被拒即清理路径
 // （配对记录被删、只清一次、不发 device.unpair）；其它一切（别的关闭码、别的关闭方、超时、网络断、本地取消）不清。
 // 用真实的 PairingStore / CurrentPeerTransport / ControlPlaneDesktop / ControlPlaneProbe / RejectedPairingCleanup；底座（FFI）用脚本化假实现。
@@ -184,9 +184,9 @@ final class PeerClosedPairingLossTests: XCTestCase {
         return Data(parts.dropFirst(2).joined(separator: "---").trimmingCharacters(in: .whitespacesAndNewlines).utf8)
     }
 
-    /// 源文本接线断言（对位 Android UI17 的做法）：两个页面真的消费唯一状态，而不是留着旧的二元判断。
-    /// 只钉纯函数映射、正文不用它，这套断言会红（Android #1883 评审抓到的正是这种「接线没断」）。
-    /// 读宿主源码，必须在 `tools/ios/host-only-tests.txt` 的宿主测试类里跑（#1904）。
+    /// 源文本接线断言：两个页面真的消费唯一状态，而不是留着旧的二元判断。
+    /// 只钉纯函数映射、正文不用它，这套断言会红。
+    /// 读宿主源码，必须在 `tools/ios/host-only-tests.txt` 的宿主测试类里跑。
     func testStorageDetailAndPhotosScreensReadTheUnifiedConnection() throws {
         let diag = try String(contentsOf: RepoPaths.root.appendingPathComponent(
             "apps/ios/PPass/Diagnostics/DiagnosticsScreen.swift"), encoding: .utf8)

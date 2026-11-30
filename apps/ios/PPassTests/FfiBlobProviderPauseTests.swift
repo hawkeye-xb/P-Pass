@@ -4,7 +4,7 @@ import PPassTransport
 import XCTest
 @testable import PPass
 
-/// #958：暂停（`FfiBlobProvider.pause`）之后，同一进程里再供数 / 再取原图必须还能成功。
+/// 暂停（`FfiBlobProvider.pause`）之后，同一进程里再供数 / 再取原图必须还能成功。
 /// 走真实的原生 provider + 控制端点（离线回环，不需要 daemon）：Rust 侧 `stop_active_fetch` 会把当前 handler 的
 /// `accepting` 置 false，只有 `revoke` 拿掉 handler 才能恢复，所以这里是端到端地验证「stop + revoke」。
 final class FfiBlobProviderPauseTests: XCTestCase {

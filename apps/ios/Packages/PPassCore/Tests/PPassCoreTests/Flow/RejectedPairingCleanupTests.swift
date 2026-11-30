@@ -1,4 +1,4 @@
-// #1119：被拒即清理的幂等性。
+// 被拒即清理的幂等性。
 import Foundation
 import XCTest
 @testable import PPassCore

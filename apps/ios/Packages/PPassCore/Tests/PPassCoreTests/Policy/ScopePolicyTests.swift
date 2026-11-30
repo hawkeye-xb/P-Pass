@@ -1,6 +1,4 @@
-// #983：相册范围语义与 Android 同口径。
-// - 新增相册判定：MainActivity `added = if (prevScope == null) sel else sel - prevScope`，非空才触发 SCOPE_ADDED。
-// - 「已选相册」计数：HomeScreen `selectedExistingCount`（#836）——已选且当前存在。
+// 相册范围新增与已选计数语义测试。
 import XCTest
 @testable import PPassCore
 

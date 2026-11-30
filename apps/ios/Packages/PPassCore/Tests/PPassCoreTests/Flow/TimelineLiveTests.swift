@@ -1,5 +1,4 @@
-// #963：照片页实时订阅会话（对位 Android `TimelineSubscriptionHolder` / `SubscribeRetryTest`）。
-// 时间用可拨动的睡眠，不靠真实等待。
+// 照片页实时订阅会话测试（使用可拨动的虚拟睡眠时钟）。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -115,7 +114,7 @@ final class TimelineLiveTests: XCTestCase {
         XCTAssertFalse(lost.showReconnecting)
     }
 
-    // MARK: 唯一连接状态（#1904，对位 Android #1883 `connectionStateOf`）
+    // MARK: 唯一连接状态
 
     func testConnectionStateOfFollowsAndroidPriorityOrder() {
         var s = TimelineLiveState()

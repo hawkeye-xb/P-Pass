@@ -1,4 +1,4 @@
-// #1263：备份范围 = 相册 + 时间档（从今天起 / 全部）。范围仍只是查询条件：时间编进范围键，引擎对已落库的行也按它判断。
+// 备份范围时间档（从今天起 / 全部）与 ScopeKey 编码测试。
 import XCTest
 @testable import PPassCore
 
@@ -18,7 +18,7 @@ final class ScopeTimeTests: XCTestCase {
         XCTAssertEqual(ScopePolicy.sinceForSave(previous: nil, wantsAll: false, now: now, calendar: utc8), .since(ms: midnightMs))
     }
 
-    /// 编辑相册、时间档仍是「从今天起」：起点不往后挪（否则昨天还没传的会掉出范围）。反证：去掉 `previous` 分支，这里红。
+    /// 编辑相册时保持已有「从今天起」起点不后移。
     func testEditingKeepsTheExistingAnchor() {
         let later = now.addingTimeInterval(3 * 86_400)
         XCTAssertEqual(ScopePolicy.sinceForSave(previous: .since(ms: midnightMs), wantsAll: false, now: later, calendar: utc8), .since(ms: midnightMs))
@@ -68,14 +68,14 @@ final class ScopeTimeTests: XCTestCase {
         XCTAssertFalse(ScopeKey.inScope(key, selected: [], since: .since(ms: midnightMs)))
     }
 
-    /// 拍摄时间未知、或 #1263 之前建的行（键里没有时间）：「从今天起」下算范围外，「全部」下照旧。
+    /// 拍摄时间未知、或历史已建的行（键里没有时间）：「从今天起」下算范围外，「全部」下照旧。
     func testKeyWithoutTimeIsOutsideFromToday() {
         let legacy = "recents" // 旧格式：只有相册
         XCTAssertFalse(ScopeKey.inScope(legacy, selected: ["recents"], since: .since(ms: midnightMs)))
         XCTAssertTrue(ScopeKey.inScope(legacy, selected: ["recents"], since: .all))
     }
 
-    // MARK: 时间档初值（10-30：部分照片默认「全部」）
+    // MARK: 时间档初值（部分照片默认「全部」）
 
     func testPartialAccessOpensOnAllUnlessAChoiceWasSaved() {
         XCTAssertTrue(ScopePolicy.initialWantsAll(saved: nil, partialAccess: true))
@@ -146,7 +146,7 @@ final class ScopeTimeTests: XCTestCase {
         XCTAssertNil(try BackupScopeStore(directory: tmp.url, daemonNodeId: "win").since(), "按电脑各存一份")
     }
 
-    /// #1263 之前保存的文件没有 since_ms：按「全部」读（老范围的语义不变）。
+    /// 早期保存的文件没有 since_ms：按「全部」读（老范围的语义不变）。
     func testOldFileWithoutTheFieldMeansAll() throws {
         let tmp = TempDir()
         tmp.write("backup_scope-mac.json", #"{"bucket_ids":["a"],"known_bucket_ids":["a"]}"#)

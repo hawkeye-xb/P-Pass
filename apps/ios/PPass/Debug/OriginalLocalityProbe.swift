@@ -4,12 +4,8 @@ import Photos
 import PPassCore
 import PPassMedia
 
-/// 仅 DEBUG（#337 / #1016 真机取证）：启动时记下测试文件的状态。原图在不在本机用 PPassMedia
-/// `PhotoKitOriginalSource.isLocal`（公开 API、不触发下载；生产取原图时也用它，#1092）。
+/// 仅 DEBUG：启动时只读记录 `ppass-test-` 前缀测试文件的在库状态（不下载、不碰用户照片）。
 enum OriginalLocalityProbe {
-    /// 启动时把 #337 的测试文件（原始文件名以 `ppass-test-` 开头，程序生成、经 Mac「照片」传进 iCloud）逐个记一行：
-    /// 标签（A/B/C）、脱敏 id、媒体类型、资源类型、要备份的那份资源在不在本机、内容版本（#1016）、修改时间。
-    /// 只记测试文件，不碰用户自己的照片；只读，不下载。没有完全访问权限时什么都不做。
     static func logTestFilesAtLaunch() {
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else { return }
         Task.detached(priority: .utility) {

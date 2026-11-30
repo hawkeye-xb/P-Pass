@@ -9,52 +9,15 @@ import UniformTypeIdentifiers
 /// sqlite3_bind_text 的 destructor：让 sqlite 在语句执行期内复制字符串（Swift String 与 C 回调的边界）。
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-/// 仅 DEBUG：tools/ios/sim-bg-task.sh（#958 后台短任务真机模拟）、tools/ios/e3-batch.sh、tools/ios/delete-test-assets.sh
-/// 与 tools/e3/scenarios/ios/（#1744 目录来源真机 E3）用的驱动。
-/// 经 E2EDriver 进来（PPASS_E2E_DIR=container），状态写 `<dir>/status.json`，脚本用 devicectl 拉回。一次启动只做一种：
-///
-///   PPASS_BGTEST_SCOPE_EXPORT=1  导出当前相册范围（selected / known）和测试相册里的资源数，不改任何东西。
-///   PPASS_BGTEST=1               清存储根（PPASS_E2E_RESET）后：配对临时 daemon → 新建空相册「PPass BGTest <run>」并只选它 → `ready`；
-///                                等脚本把 *.jpg / *.mov 和信号文件 `go` 拷进 `<dir>/seed/`，写进这个相册 → `seeded`。
-///                                每轮一个新相册：旧相册里的照片不会混进这一轮的待传。
-///   PPASS_BGTEST_DUMP=1          把存储根里的账本（backup-orders.db / -wal / -shm）拷到 `<dir>/db`（脚本统一从这里拉）。
-///   PPASS_BGTEST_PAIR_ONLY=1     配回正式桌面：先把范围清空 → 配对（PPASS_E2E_PAIR_LINK）→ 若给了
-///                                PPASS_BGTEST_SCOPE_RESTORE（导出时的 JSON {selected, known}），且所选相册里**没有任何测试资源**，
-///                                恢复成那组范围；有交集就保持空范围并报 `scope_conflict`（不让测试照片进用户真实的照片库）。
-///                                PPASS_BGTEST_ALLOW_TEST_SCOPE=1：对端是测试沙盒 daemon（e3-batch.sh），没有真实照片库要护，
-///                                测试相册照样恢复。
-///   PPASS_BGTEST_DELETE_TEST=1   删除所有「PPass BGTest *」相册里的资源和这些相册。iOS 会弹系统确认框，要人在手机上点「删除」。
-///
-///   PPASS_BGTEST_FOLDER_ADD=<JSON>    #1744：把脚本推到 stage 的文件按 manifest 摆成嵌套目录 → 经真实
-///                                     FolderRegistry.addFolder 登记（登记的启动是专用启动，见下）。JSON：
-///                                     {"dir":"foldere3-<run>","stage":"foldere3-stage-<run>","display":"…",
-///                                      "manifest":{"<目录内相对路径>":"<stage 里的文件名>",…}}；stage 缺省时目录必须已存在。
-///   PPASS_BGTEST_FOLDER_LIST=1        导出登记记录（id / display / status / 项数）与每来源文件数，不改任何东西。
-///   PPASS_BGTEST_FOLDER_RUN=1         空相册范围 + 自动备份开 + 触发一轮带对账的备份：folder: 项全部在范围内
-///                                     （ADR §4），PhotoKit 一张都不进范围；轮询引擎事实直到收场并写进 status。
-///   PPASS_BGTEST_FOLDER_MUTATE=<JSON> 对测试目录做增/改名/移/改/删（增的源文件在 stage），走真实 FileManager；
-///                                     下一轮 reconcile 才发现——这正是 ADR E3「不依赖门铃」要验的语义。
-///   PPASS_BGTEST_FOLDER_CORRUPT=<JSON> 对测试目录里一个文件做「改一字节 / 截断」（供数期反证注入，配合
-///                                     PPASS_BGTEST_FOLDER_INTEGRITY 之外单独用：注入后由脚本拉证据判红）。
-///   PPASS_BGTEST_FOLDER_INTEGRITY=<JSON> 一条启动里做完整反证闭环：等大文件导入完成 → 注入 → 等
-///                                     「source changed while serving」→ 还原 → 再触发对账 → 等重新确认。
-///   PPASS_BGTEST_FOLDER_DISK=1        实测各子树占盘字节（App tmp、provider blobs、账本、foldere3-* 测试目录）。
-///   PPASS_BGTEST_FOLDER_CLEANUP=<JSON> 删 foldere3-* 测试目录（只认这个前缀）与 FolderE3 登记记录。
-///   PPASS_BGTEST_FOLDER_PICK=1        弹系统目录选择器（由 UI 测试 FolderPickerDrive 点「打开」）；授权回调内经真实
-///                                     addFolder 登记，PPASS_BGTEST_FOLDER_STAGE=1 时再把目录里最小的媒体文件
-///                                     拷进 seed（相册+目录同内容去重用例）。
-///
-/// 目录钩子的注册表实例说明：FolderRegistry 约定一个进程一个实例；登记/改表类钩子各跑在专用启动里
-/// （devicectl --terminate-existing 串行，产品实例在该启动里不写注册表，钩子写完即被下一个启动替换），
-/// 不存在同一进程内两个写者。目录书签与相对路径只留在 App 私有容器（ADR §2：不写日志、不进协议）——
-/// status.json 与 AppLog 只报步骤名、数量、状态与哈希前缀，不报路径。
+/// 仅 DEBUG：后台短任务与目录来源真机 E3 测试驱动，经 E2EDriver 进入，状态写 `<dir>/status.json`。
+/// 目录钩子的登记/改表均在串行专用启动中运行，书签与相对路径只留在 App 私有容器，不写日志不进协议。
 @MainActor
 enum BGTestDriver {
     static let albumPrefix = "PPass BGTest"
-    /// #1744 测试目录与登记显示名共用的前缀（清理只认它，绝不碰用户素材）。
+    /// 测试目录与登记显示名共用前缀（清理只认此前缀，不碰用户素材）。
     static let folderPrefix = "foldere3-"
     static let folderDisplayPrefix = "PPass FolderE3"
-    /// pick 暂存的「同内容双来源」素材文件名前缀：seedRun 要把它种进相册，但不能删——场景随后按名拉回对哈希
+    /// pick 暂存的双来源去重素材前缀：seedRun 种进相册但不删除，供后续按名核对哈希。
     static let stagedDedupPrefix = "foldere3-dedup."
 
     /// 处理了返回 true（E2EDriver 不再走默认的端到端流程）。
@@ -148,7 +111,7 @@ enum BGTestDriver {
             let conflict = allowTestScope ? [] : inSelected.intersection(test)
             if conflict.isEmpty {
                 do {
-                    // 导出时没有 since_ms（全部，或 #1263 之前导出的）→ 全部。
+                    // 无 since_ms 时视为全部。
                     let since = (json["since_ms"] as? NSNumber).map { BackupSince.since(ms: $0.int64Value) } ?? .all
                     try await media.saveScope(selected, known: known, since: since)
                     extra["scope_restored"] = true
@@ -190,6 +153,7 @@ enum BGTestDriver {
         return out
     }
 
+    /// 删除所有「PPass BGTest *」相册及其中资源（PhotoKit 会弹系统确认框，要人在手机上点「删除」）。
     private static func deleteTestAssets(status: StatusFile) async {
         let ids = Array(testAssetIds())
         let albums = testAlbums()
@@ -240,8 +204,7 @@ enum BGTestDriver {
             try? await Task.sleep(nanoseconds: 300_000_000)
             waitedForGo += 0.3
         }
-        // 与 pick 暂存（FolderPickBox.mediaExts）同一份格式表：暂存什么就种得进什么——两边不一致时
-        // E3-4 的「相册+目录同内容去重」会静默变成只种进 0 个。
+        // 与 FolderPickBox.mediaExts 保持同一份格式表，确保去重测试可正常入库。
         let imageExts: Set<String> = ["jpg", "jpeg", "png", "heic"]
         let videoExts: Set<String> = ["mov", "mp4", "m4v"]
         let files = ((try? FileManager.default.contentsOfDirectory(at: seed, includingPropertiesForKeys: nil)) ?? [])
@@ -271,8 +234,7 @@ enum BGTestDriver {
         guard imported > 0 else {
             status.write("failed", ["error": "seed import created no assets", "done": true]); return
         }
-        // 只清已导入的素材与 go 信号；pick 暂存的 foldere3-dedup.* 同样被种进了相册，但必须留在 seed 里——
-        // folder-blackmagic 随后按 staged.name 拉回它做 BLAKE3 对比，删掉会让那一步必然失败。
+        // 保留 foldere3-dedup.* 供后续按 staged.name 核对 BLAKE3。
         for url in photos + videos where !url.lastPathComponent.hasPrefix(stagedDedupPrefix) {
             try? FileManager.default.removeItem(at: url)
         }
@@ -296,7 +258,7 @@ enum BGTestDriver {
         status.write("dumped", ["copied": copied, "done": true])
     }
 
-    // MARK: #1744 目录来源真机 E3 钩子
+    // MARK: 目录来源真机 E3 钩子
 
     private static func json(_ s: String) -> [String: Any]? {
         (try? JSONSerialization.jsonObject(with: Data(s.utf8))) as? [String: Any]
@@ -321,10 +283,8 @@ enum BGTestDriver {
         return true
     }
 
-    /// 空相册范围 + 自动备份开 + 触发一轮带对账的备份：folder: 项全部在范围内（ADR §4），PhotoKit 一张都不进。
-    /// 相册权限：**不主动 requestAccess**（后台启动弹窗无人点会永久卡住；真机实测）。目录来源不依赖 PhotoKit，
-    /// 权限不是 .full 只影响 PhotoKit 侧（mediaAbsenceTrusted=false、相册侧无发现），folder: 项的发现/导入/传输照常。
-    /// 需要相册的场景（dedupe 的 seedRun）自带 requestAccess 路径。
+    /// 空相册范围 + 自动备份开 + 触发带对账的备份；不主动 requestAccess（后台弹窗无交互会卡死）。
+    /// 非 .full 权限只影响 PhotoKit 侧，目录来源发现/导入/传输照常。
     private static func folderBegin(model: AppModel, link: String, status: StatusFile) async -> Bool {
         let access = model.backend.media.access()
         status.write("access", ["level": "\(access)"])
@@ -339,9 +299,8 @@ enum BGTestDriver {
         }
         let albums = (try? await model.backend.media.albums()) ?? []
         let known = Set(albums.map(\.id))
-        // 已保存的非空相册范围（如 dedupe 用例里 seedRun 选的测试相册）保持不动；空/未保存才写空范围。
-        // 不走 model.albumsChosen：它的 firstTime 路径（finishFirstScope）是异步 Task，会把自动备份写回「关」，
-        // 与下面 setAutoBackup(true) 竞态（真机实测 04:30:01 on=true→on=false）。这里直接写引擎层三件事：
+        // 非空相册范围（如 dedupe 的测试相册）保持不动；空或未保存时写入空范围。
+        // 不走 model.albumsChosen：finishFirstScope 异步会把自动备份写回关，与下面 setAutoBackup(true) 竞态。
         let saved = (try? model.backend.media.savedScope()) ?? nil
         if (saved ?? []).isEmpty {
             do { try await model.backend.media.saveScope([], known: known, since: .all) } catch {
@@ -351,8 +310,8 @@ enum BGTestDriver {
         do { try model.backend.engine.setAutoRule(true) } catch {
             status.write("failed", ["error": "setAutoRule: \(error)", "done": true]); return false
         }
-        model.setAutoBackup(true) // 目录来源是持续自动备份（ADR §1）；前台轮不需要它，按真实使用状态设上
-        await model.backend.engine.wake() // trigger(.scopeAdded)：带 reconcile 的轮，folder: 项这一轮被发现
+        model.setAutoBackup(true)
+        await model.backend.engine.wake()
         return true
     }
 
@@ -386,11 +345,9 @@ enum BGTestDriver {
         return "unattached"
     }
 
-    /// 轮询直到收场：账本里 folder: 订单全部 CONFIRMED 且引擎停转（连稳两拍）；超时返回 false。
-    /// 不能用 FlowFacts.inScopeTotal 判完成：它只算所选相册的 PhotoKit 项（LiveMediaLibrary.inScopeTotal），
-    /// 目录-only 轮恒为 0——目录项的完成事实只能看账本。
-    /// watchMediaId 非 nil 时每拍顺带报这一张的订单状态（E3-5 崩溃注入用它证明大文件确实 TRANSFERRING
-    /// 中，不是扫描/导入阶段）。场景切换到后台的那一拍把账本状态一并落日志（bgtest: scene=… 行）。
+    /// 轮询直到账本 folder: 订单全部 CONFIRMED 且引擎连稳两拍停转。
+    /// 不能用 FlowFacts.inScopeTotal 判完成（只算 PhotoKit 项，目录-only 轮恒为 0）。
+    /// watchMediaId 非 nil 时每拍附报订单状态；切后台那一拍将账本状态落日志。
     private static func waitFolderDone(model: AppModel, rootURL: URL, timeoutSecs: Double,
                                        watchMediaId: String?, status: StatusFile) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSecs)
@@ -448,10 +405,7 @@ enum BGTestDriver {
         }
         guard await folderBegin(model: model, link: link, status: status) else { return }
         let rootURL = (try? LiveBackend.resolveRoot(logger: NoopLogger()).url) ?? URL(fileURLWithPath: "/nonexistent")
-        // 退到后台时系统会在挂起前交付 didEnterBackground；这一刻先落一行账本事实，不能只靠 1s 轮询——
-        // 真机实测：App 进后台立即挂起，轮询的下一次 tick 永远不会跑，E3-6 的「后台那一刻 transferring≥1」
-        // 直接缺证据。带 scene 的 App 发的是 UIScene.didEnterBackgroundNotification（UIApplication 那条
-        // 真机实测不送达：只有 engine 的 park 行），两条都挂上，回调里同步查一次账本（只读、很小）。
+        // 退后台挂起前立即写一行账本事实；带 scene 的 App 发 UIScene.didEnterBackgroundNotification，两条都监听。
         let logBackground = { [rootURL] in
             let states = folderOrderStates(rootURL: rootURL)
             AppLog.log("bgtest: scene=background orders=\(states.count)"
@@ -740,9 +694,7 @@ enum BGTestDriver {
         return String(text[r])
     }
 
-    /// 完整反证闭环（一次启动内）：等导入 → 注入 → 等「source changed while serving」→ 查订单未确认 → 还原 → 再触发 → 等重新确认。
-    /// spec 的 "display"（可选）指定目标登记记录：反证必须在**尚未备份过**的来源上做——已确认项不会重新导入，
-    /// 等不到新的导入-供数窗口。
+    /// 完整反证闭环（仅限尚未备份过的来源）：等导入 → 注入 → 等传输中止 → 查订单未确认 → 还原 → 再触发 → 等重新确认。
     private static func folderIntegrity(model: AppModel, link: String, spec: String, status: StatusFile) async {
         status.write("started")
         guard let spec0 = json(spec), let dirName = spec0["dir"] as? String, safeName(dirName),
@@ -759,9 +711,7 @@ enum BGTestDriver {
         do {
             let root = try FolderBookmarks.resolve(record, registry: registry, logger: NoopLogger())
             try await FolderBookmarks.withScope(root.url) { _ in
-                // 可选 seed：把 stage 里的文件在**这次启动内**搬进已登记目录。反证需要「首次导入-供数窗口」，
-                // 若提前用另一个钩子搬文件，那个启动里的自动备份会先把文件导入掉，本钩子的日志基线就永远
-                // 等不到导入行（真机实测 reference import not observed）。搬与导入在同一进程，基线才成立。
+                // 搬文件与导入需在同一进程内完成，否则先前启动的自动备份会提前导入导致基线日志匹配不到导入行。
                 if let stageName = spec0["seed_stage"] as? String, safeName(stageName),
                    let from = spec0["seed_from"] as? String, let toRaw = spec0["seed_to"] as? String,
                    let to = try? FolderPaths.normalize(toRaw) {
@@ -777,17 +727,12 @@ enum BGTestDriver {
             status.write("failed", ["error": "stat: \(error.localizedDescription)", "done": true]); return
         }
         guard size > 0 else { status.write("failed", ["error": "empty file", "done": true]); return }
-        // 不再按 registry 自建 opaqueId 拼 mediaId：DEBUG 钩子与产品各有一个 FolderRegistry 实例，
-        // 同一路径可能各分配一个 opaqueId，订单的 media_id 与钩子算出来的对不上。改用日志里这条导入行
-        // 的 hash 前缀（AppLog 只打 hash 前 16 位）查订单——内容哈希与实例无关。
+        // 用日志里导入行的 hash 前缀查订单（钩子与产品各自 FolderRegistry 分配的 opaqueId 可能不同）。
         let logPath = NSHomeDirectory() + "/Library/Logs/ppass.log"
         status.write("armed", ["size": size, "mode": mode])
-        // 1. 触发一轮带对账的备份（配对、空相册范围、自动备份开）
         let baseline = logOffset(logPath)
         guard await folderBegin(model: model, link: link, status: status) else { return }
-        // 2. 等这个文件的引用导入完成（sourceId 唯一，旧行不会撞上）。日志里的来源 id 被 LogRedact
-        // 抹成「前 8 位…<masked>」：只按完整 UUID 匹配永远等不到（真机实测 reference import not
-        // observed，导入其实已经发生）。两种形态都认。
+        // LogRedact 会将来源 id 脱敏为「前 8 位…<masked>」，两种形态都匹配。
         let maskedId = String(sourceId.prefix(8)) + "…<masked>"
         guard let importedLine = await waitLog(pattern: "folder (\(sourceId)|\(maskedId)): imported bytes=\(size) hash=.* ref=yes",
                                                fromOffset: baseline, timeoutSecs: 300, logPath: logPath),
@@ -795,25 +740,20 @@ enum BGTestDriver {
             status.write("failed", ["error": "reference import not observed", "done": true]); return
         }
         status.write("imported", ["line": String(importedLine.suffix(80)), "hash_prefix": hashPrefix])
-        // 3. 注入故障
         guard let (corrupt, backup) = await corruptFile(record: record, registry: registry, relativePath: rel,
                                                         mode: mode, spec: spec0, status: status) else { return }
-        // StatusFile.write 是顶层合并：不嵌套一层的话 old_byte/offset 会落在顶层，
-        // 判据读的 j["corrupted"]["old_byte"] 永远为空，真机反证会被误判成链条不完整。
+        // StatusFile.write 是顶层合并，需嵌套在 corrupted 下以免判据读不到字段。
         status.write("corrupted", ["corrupted": corrupt])
-        // 4. 供数期源被改：传输必须放弃（不得确认）
         if await waitLog(pattern: "source changed while serving", fromOffset: logOffset(logPath),
                          timeoutSecs: 240, logPath: logPath) == nil {
             status.write("failed", ["error": "serve did not abort after corruption", "done": true]); return
         }
         status.write("serve_aborted")
-        // 5. 注入那一刻该张的订单历史（不得出现 CONFIRMED 的坏内容版本）
         let statesAfterAbort = orderStates(at: rootURL.appendingPathComponent("backup-orders.db"), hashPrefix: hashPrefix)
         status.write("orders_after_abort", ["orders_after_abort": ["states": statesAfterAbort] as [String: Any]])
         if statesAfterAbort.contains("CONFIRMED") {
             status.write("failed", ["error": "corrupted content got CONFIRMED", "done": true]); return
         }
-        // 6. 还原 → 再触发对账 → 等重新确认（内容与导入一致）
         guard await restoreFile(record: record, registry: registry, relativePath: rel, corrupt: corrupt, backup: backup) else {
             status.write("failed", ["error": "restore failed", "done": true]); return
         }
@@ -857,7 +797,7 @@ enum BGTestDriver {
         return nil
     }
 
-    /// 实测各子树占盘字节（ADR E3：不能只检查 App tmp）。
+    /// 实测各子树占盘字节（不能只检查 App tmp）。
     private static func folderDisk(status: StatusFile) {
         func du(_ url: URL) -> Int64 {
             var total: Int64 = 0
@@ -902,8 +842,7 @@ enum BGTestDriver {
                 if (try? registry.removeFolder(id: record.id)) != nil { removedRecords += 1 }
             }
         }
-        // 暂存的同内容素材也要清：seedRun 现在会保留它，留着会被下一场 seedRun 一起种进测试相册，
-        // 让 folder-dedupe 的确认数与 photo_count 对不上。只按前缀删，不碰 seed 里别的文件。
+        // 清理暂存的同内容素材，防止污染下一轮测试相册（仅按前缀删除）。
         let seed = status.url.deletingLastPathComponent().appendingPathComponent("seed", isDirectory: true)
         let staged = (try? FileManager.default.contentsOfDirectory(at: seed, includingPropertiesForKeys: nil)) ?? []
         var removedStaged = 0

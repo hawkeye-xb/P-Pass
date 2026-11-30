@@ -11,13 +11,13 @@ struct PPassApp: App {
 
     init() {
         PPAppearance.install()
-        ForegroundNotificationPresenter.install() // #1018：前台发出的通知也要展示，须在启动早期设代理
+        ForegroundNotificationPresenter.install() // 前台发出的通知也要展示，须在启动早期设代理
     }
 
     var body: some Scene {
         WindowGroup {
             BootView(boot: boot)
-                // 系统默认 tint 是蓝色：根上统一换成品牌 accent（墨 / 深色下为纸），控件不会冒出库色（#344 / #943）。
+                // 系统默认 tint 是蓝色，根上统一换成品牌 accent
                 .tint(PPColor.ink)
         }
         .onChange(of: scenePhase) { phase in
@@ -44,17 +44,12 @@ private struct BootView: View {
     }
 }
 
-/// 选哪套端口实现（#925）。默认真实现；宿主 XCTest 与显式要演示场景时（截图、调试）用演示数据。
-/// 真实现起不来时如实显示，不悄悄退回演示数据：
-/// - 开机后还没解锁过（钥匙串里的身份读不到）→ 等：受保护数据可用 / 回到前台时再起一次，不算故障；
-/// - 钥匙串故障 → 拒绝启动页（重试 / 重置并重新配对），不回退、不悄悄换身份；
-/// - 其余（存储根 / provider 打不开）→ 错误页。
+/// 装配端口实现：真实现起不来时按锁屏等待 / 钥匙串故障拒启 / 错误页如实暴露，不悄悄退回演示数据。
 @MainActor
 final class AppBoot: ObservableObject {
     enum State {
         case ready(AppModel, LiveLifecycle?)
         case waitingForUnlock
-        /// [resetFailed]：用户点了「重置并重新配对」也没成（文案换成重置失败的说明）。
         case identityUnavailable(String, resetFailed: Bool)
         case failed(String)
     }
@@ -71,15 +66,13 @@ final class AppBoot: ObservableObject {
         }
         AppLog.logLaunch()
         #if DEBUG
-        OriginalLocalityProbe.logTestFilesAtLaunch() // #337 / #1016 真机取证：只读、不下载
-        // 仅 DEBUG：PPASS_E2E_RESET=1 → 清掉真实存储根和钥匙串身份（见 E2EReset）。
+        OriginalLocalityProbe.logTestFilesAtLaunch()
         if DebugLaunchInput.e2eReset {
             do { E2EReset.wipe(root: try LiveBackend.resolveRoot(logger: logger), identity: KeychainIdentityStore(), logger: logger) } catch {
                 logger.log("boot: DEBUG E2E reset could not resolve the storage root: \(error)")
             }
         }
-        // 仅 DEBUG：PPASS_DEBUG_DROP_IDENTITY=1 → 只删钥匙串里的身份、存储根原样，等价于「备份恢复到新手机 / 钥匙串被清」：
-        // 真机上验证「有配对、没私钥 → 新设备、清配对」，不用抹机恢复。
+        // 仅 DEBUG：只删钥匙串身份保留存储根，模拟「备份恢复到新机 / 钥匙串被清」
         if DebugLaunchInput.dropIdentity {
             do { try KeychainIdentityStore().delete(); logger.log("boot: DEBUG dropped the identity key") } catch {
                 logger.log("boot: DEBUG drop identity failed: \(error)")
@@ -97,17 +90,16 @@ final class AppBoot: ObservableObject {
         state = build()
     }
 
-    /// 开机后首次解锁：系统发 protectedDataDidBecomeAvailable；被预热拉起的进程挂着时可能收不到，回前台时也补一次。
+    /// 开机首次解锁后补试启动（预热挂起时可能收不到系统通知，回前台时兜底）。
     func retryIfWaitingForUnlock() {
         guard case .waitingForUnlock = state else { return }
         logger.log("boot: protected data available, starting again")
         state = build()
     }
 
-    /// 拒绝启动页「重试」。
     func retry() { state = build() }
 
-    /// 拒绝启动页「重置并重新配对」：换新私钥、清本地配对，再起一次（未配对 → 扫码）。
+    /// 换新私钥、清本地配对后重起（回到未配对扫码）。
     func resetIdentityAndRetry() {
         do {
             try LiveBackend.resetIdentity()
@@ -122,11 +114,10 @@ final class AppBoot: ObservableObject {
         do {
             let live = try LiveBackend(identityStore: Self.identityStore)
             #if DEBUG
-            // 真机验证用：私钥指纹（BLAKE3 前 8 位），比对两次启动是不是同一把；Release 不打。
             logger.log("identity: debug fingerprint \(live.identityFingerprint)")
             #endif
-            LiveTimeline.clearShareDir() // 上次被杀 / 崩溃留下的原图残留
-            SavedToGalleryStore.removeLegacyDefaults() // #1152：旧版本放在 UserDefaults 里的「保存到相册」记录
+            LiveTimeline.clearShareDir() // 上次崩溃留下的原图残留
+            SavedToGalleryStore.removeLegacyDefaults() // 清理旧版 UserDefaults 去重记录
             BatteryState.shared.start()
             let model = AppModel(backend: live.ports())
             live.start()
@@ -146,7 +137,6 @@ final class AppBoot: ObservableObject {
         }
     }
 
-    /// 仅 DEBUG：PPASS_DEBUG_IDENTITY_FAIL=1 → 钥匙串读失败（看拒绝启动页用）。
     private static var identityStore: IdentitySecretStore {
         #if DEBUG
         if DebugLaunchInput.identityFail { return FailingIdentityStore() }
@@ -185,14 +175,12 @@ final class BackgroundTargetBox: @unchecked Sendable {
     }
 }
 
-/// scenePhase → 执行窗口（#340 接线说明第 4 条）：前台 = 可以跑；进后台申请一段收尾时间，到期收回租约。
+/// scenePhase 映射为执行窗口：前台可跑，退后台申请收尾时间，到期收回租约。
 @MainActor
 final class LiveLifecycle {
     private let backend: LiveBackend
     private var finishing: UIBackgroundTaskIdentifier = .invalid
-    /// 真的在前台（没退到过 .background）。对位 Android 按 Activity started/stopped 计数、不按 resumed/paused：
-    /// 下拉控制中心 / 通知中心、App 切换器拉一半又松手、系统权限框，都只是 .inactive → .active，不算「回到前台」，
-    /// 不该每次都跑一遍带对账的前台补捞、重拍心跳。
+    /// 控制中心、权限弹窗等只会触发 .inactive → .active，不算回到前台，不重跑前台补捞与心跳。
     private var inForeground = false
 
     init(backend: LiveBackend) { self.backend = backend }
@@ -214,8 +202,7 @@ final class LiveLifecycle {
             backend.scheduler.ensureShortScheduled()
             guard finishing == .invalid else { return }
             backend.window.setFinishingTime(true)
-            // 系统在主线程上调 expiration handler，到期前必须结束后台任务，否则进程被杀（#1007）：
-            // 在 handler 里同步关窗口、同步 endBackgroundTask，不排到 handler 返回之后。
+            // 到期前必须同步关窗口并结束后台任务，否则进程会被系统杀掉。
             finishing = UIApplication.shared.beginBackgroundTask(withName: "ppass.finish") { [weak self] in
                 MainActor.assumeIsolated { self?.endFinishing(expired: true) }
             }
@@ -255,8 +242,7 @@ struct StartupFailureView: View {
     }
 }
 
-/// 钥匙串里的身份读写失败（不是「开机后还没解锁过」）：不回退、不悄悄换身份，说明原因，给两条路。
-/// 对位 Android #1106 `IdentityUnavailableScreen`（同一组文案 identity_*、同样的排版）；技术原因只进日志，不上屏。
+/// 钥匙串读写失败页：不静默换身份，技术原因只进日志不上屏。
 struct IdentityUnavailableView: View {
     let resetFailed: Bool
     let onRetry: () -> Void

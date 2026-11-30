@@ -1,7 +1,6 @@
 import Foundation
 
-/// 进程启动来源（#958）。App 初始化时场景与后台任务都还没分发，`applicationState` 不可信，所以不在那时猜；
-/// 等第一个真实入口到达（场景第一次 active / 后台任务回调）再记，整个进程只记一次，先到者赢。
+/// 进程启动来源：init 时 `applicationState` 不可靠，由首个真实入口（前台 active 或后台任务回调）记录一次。
 public final class LaunchOriginRecorder: @unchecked Sendable {
     public static let shared = LaunchOriginRecorder()
 

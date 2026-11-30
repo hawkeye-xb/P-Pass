@@ -1,9 +1,5 @@
-// #1122 / #1119：桌面在连接层发出的 QUIC 应用关闭码（跨端注册表，Rust 唯一定义在 `crates/proto/src/close_codes.rs`）。
-//
-// 关闭帧在 TLS 握手之后发出，经桌面身份认证，与 `not_paired` 应答同样可信。手机只在「关闭方就是配对记录里的那台电脑」
-// 且关闭码是下面两个之一时，把这次失败归为明确的「未配对」，汇入与 `not_paired` 应答同一条「被拒即清理」路径；
-// 其它一律按「连不上」（超时、网络断、本地关闭、未知关闭码如 blobs 的 403、关闭方不是记录的那台电脑）。
-// 取值不在别处重复：契约测试读 `snapshots__close_codes_registry` 快照核对这里（`DesktopCloseCodesContractTests`）。
+// 桌面连接层发出的 QUIC 应用关闭码（唯一定义在 `crates/proto/src/close_codes.rs`，快照契约由测试校对）。
+// 关闭帧在 TLS 握手之后经身份认证发出；仅当关闭方为当前配对桌面且关闭码属未配对时才触发被拒即清理，其余按连不上处理。
 import Foundation
 
 public enum DesktopCloseCodes {
@@ -40,9 +36,7 @@ public func desktopRejection(forClose closed: PeerClosedConnection, recordedDaem
     return DesktopRejected(reason: .registered(.notPaired), method: method)
 }
 
-/// #1124：共享 Rust 核心的关闭监听（`CtrlClient.setPeerCloseListener`）回调到这里——这个客户端上任何一条连接
-/// （请求、探测、订阅流、取原图）被对端用应用关闭码关掉。关闭方是配对记录里的那台电脑、且码是「未配对」⇒
-/// 记进 [loss]（随后由被拒即清理删配对、清缓存、停任务，#1119）并返回 true；其余不动，按「连不上」处理。
+/// 监听客户端上任意连接被对端以应用关闭码关闭；若关闭方为当前配对桌面且码属未配对，记入 [loss] 并返回 true。
 @discardableResult
 public func recordDesktopClose(_ closed: PeerClosedConnection, recordedDaemonNodeId: String?, pairingId: String?,
                                loss: PairingLoss) -> Bool {

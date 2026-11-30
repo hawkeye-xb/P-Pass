@@ -1,6 +1,4 @@
-// #1119：被拒即清理的触发判据。只有经过认证的控制面应答里「明确的未配对」才触发：
-// `not_paired` / `pairing_mismatch`，或 hello 成功但 pairing_id 缺失 / 为空 / 与本地不一致。
-// 超时、连不上、版本不匹配、role_forbidden 等一律不触发。
+// 被拒即清理的触发判据测试：仅明确的 `not_paired` / `pairing_mismatch` 或 hello pairing_id 缺失/不符才触发。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -21,7 +19,6 @@ final class PairingRejectionTests: XCTestCase {
 
     // MARK: hello 成功但电脑不认这台手机
 
-    /// 反证：把 `isBlank` 判断去掉，"  " 会被当成有代号，红；把「不一致」判成认得，pairing_mismatch 那行红。
     func testHelloWithoutAMatchingPairingIdIsTheSameFactAsARejection() {
         for advertised in [nil, "", "  "] as [String?] {
             XCTAssertEqual(helloUnpairedRejection(advertised: advertised, local: "e1")?.reason, .registered(.notPaired), "\(String(describing: advertised))")

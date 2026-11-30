@@ -2,13 +2,12 @@ import XCTest
 import Photos
 @testable import PPassMedia
 
-/// #968 / #1016：源版本只随「实际备份的那份资源」的内容变，不随收藏、挪相册等元数据变；只用公开信息。
+/// 源版本只随实际备份资源内容变化，不随收藏、挪相册等元数据变化；仅使用公开信息。
 final class ContentVersionTests: XCTestCase {
     private func v(_ types: [PHAssetResourceType], adj: String? = nil, modified: Int64 = 1, media: PHAssetMediaType = .image) -> OriginalContent {
         originalContent(types: types, mediaType: media, adjustmentDigest: adj, modifiedAtMs: modified)
     }
 
-    /// 反证：只用修改时间的口径下，收藏 / 挪相册推进修改时间，版本就变；这里不变。
     func testMetadataOnlyChangeKeepsTheVersion() {
         XCTAssertEqual(v([.photo], modified: 1_000).version, v([.photo], modified: 2_500).version)
         let edited = [PHAssetResourceType.photo, .adjustmentData, .fullSizePhoto]

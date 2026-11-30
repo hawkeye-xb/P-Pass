@@ -2,10 +2,7 @@ import XCTest
 import Photos
 import PPassMedia
 
-/// #958：取件按张反查所属相册（`AlbumMembership.of`）在真 PhotoKit 上与全表（`all`，旧算法）逐张给出完全相同的范围键。
-///
-/// 场景：同一张照片在多个用户相册里、文件夹里的相册、个人收藏（智能相册）、视频（智能相册）、只在「最近项目」里的照片；
-/// 外加 40 个用户相册和 60 张照片，让计时有点规模（模拟器数字，不代表真机绝对值）。
+/// 在真 PhotoKit 上验证按张反查（`AlbumMembership.of`）与全表（`all`）给出完全相同的范围键。
 final class AlbumMembershipIT: XCTestCase {
     func testPerAssetKeysMatchFullTableAcrossWholeLibrary() throws {
         try IT.requireFullAccess()

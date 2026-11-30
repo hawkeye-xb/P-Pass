@@ -1,6 +1,6 @@
 import XCTest
 
-/// #887：宿主 App 能被装进模拟器、测试 bundle 能注入并读到它的 Info.plist。
+/// 宿主 App 能被装进模拟器、测试 bundle 能注入并读到它的 Info.plist。
 /// 这是脚手架的冒烟测试——测的是「工程能构建、能跑测试」，不是业务行为。
 final class AppBundleTests: XCTestCase {
     func testHostAppBundleIsLoaded() throws {

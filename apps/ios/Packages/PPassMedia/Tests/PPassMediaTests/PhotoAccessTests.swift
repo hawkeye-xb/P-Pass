@@ -2,7 +2,7 @@ import XCTest
 import Photos
 @testable import PPassMedia
 
-/// IOS-10（#336）：授权档位 → 首页表达；后台上传闸门。
+/// 授权档位 → 首页表达与后台上传闸门测试。
 final class PhotoAccessTests: XCTestCase {
     func testStatusMapping() {
         XCTAssertEqual(PhotoAccessLevel(readWriteStatus: .authorized), .full)
@@ -13,7 +13,7 @@ final class PhotoAccessTests: XCTestCase {
         XCTAssertEqual(PhotoAccessLevel(readWriteStatus: PHAuthorizationStatus(rawValue: 99)!), .denied, "未知档位按拿不到处理")
     }
 
-    // MARK: 验收 1：拿不到完整权限时不显示假 0/0、不盖「都存好了」的章
+    // MARK: 拿不到完整权限时不显示假 0/0、不盖「都存好了」的章
 
     func testOnlyFullAccessShowsCountsAndStamp() {
         for level in PhotoAccessLevel.allCases {
@@ -24,7 +24,7 @@ final class PhotoAccessTests: XCTestCase {
         }
     }
 
-    // MARK: 验收 2：部分授权要说「现在只能前台备份」，并引导去完整授权
+    // MARK: 部分授权要说「现在只能前台备份」，并引导去完整授权
 
     func testLimitedAccessSaysForegroundOnlyAndGuidesToSettings() {
         let p = PhotoAccessPresentation.of(.limited)
@@ -35,7 +35,7 @@ final class PhotoAccessTests: XCTestCase {
         XCTAssertNotEqual(p.notice?.bodyKey, PhotoAccessPresentation.of(.denied).notice?.bodyKey, "部分 / 全拒各说各的（MOB-94）")
     }
 
-    // MARK: 验收 3：引导卡能一键去设置（动作由 App 用 openSettingsURLString 执行）
+    // MARK: 引导卡能一键去设置（动作由 App 用 openSettingsURLString 执行）
 
     func testActionsPerLevel() {
         XCTAssertEqual(PhotoAccessPresentation.of(.denied).notice?.action, .openAppSettings)
@@ -54,7 +54,7 @@ final class PhotoAccessTests: XCTestCase {
         XCTAssertEqual(Set(used), Set(PhotoAccessPresentation.Keys.all), "列出的 key 都被用到、用到的都列出了（给 i18n 线核对）")
     }
 
-    // MARK: 验收 4：uploadJobExtensionEnabled 为 false 时不得尝试建 job
+    // MARK: uploadJobExtensionEnabled 为 false 时不得尝试建 job
 
     func testUploadGateRequiresFullAccessAndEnabledExtensionOnSupportedOS() {
         XCTAssertTrue(BackgroundUploadGate.mayCreateUploadJobs(level: .full, extensionEnabled: true))

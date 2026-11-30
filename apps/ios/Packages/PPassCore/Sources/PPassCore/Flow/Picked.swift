@@ -1,6 +1,5 @@
-// #1272 挑几张传（iOS）：手选的照片单独存，不进 order 表 / 范围 / 对账。
-// 照片本身不落盘：PHPicker 给回的 itemProvider 只在本进程里有效，每次只加载正在传的那一张（见 App 侧的手选导入器）。
-// 进程被杀 = 内存里的这批没了；只有「批次汇总」写在磁盘上，下次打开据此提示「上次挑的 N 张有 M 张没传完」。
+// 手选几张传：独立队列，不进 order 表 / 范围 / 对账。
+// PHPicker 的 itemProvider 仅在当前进程存活，只在盘上落「批次汇总」以便进程被杀后下次打开提示未传完张数。
 import Foundation
 
 /// 手选一张的来源句柄（App 侧是 NSItemProvider 的包装）。PPassCore 不认识它的内容，只原样交给导入器。
@@ -26,7 +25,7 @@ public struct PickedItem: Sendable {
     public let mimeType: String
     public let payload: PickedPayload
 
-    /// 交给传输层的 queue_sequence：与 order 行 id 隔开（同 Android `SEQUENCE_BASE`）。
+    /// 交给传输层的 queue_sequence，与 order 行 id 隔离。
     public var queueSequence: Int64 { PickedQueue.sequenceBase + id }
 }
 

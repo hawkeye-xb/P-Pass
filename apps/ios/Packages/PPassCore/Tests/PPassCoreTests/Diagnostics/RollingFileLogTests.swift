@@ -2,8 +2,7 @@ import XCTest
 @testable import PPassCore
 
 final class RollingFileLogTests: XCTestCase {
-    /// #1122：日志目录不进备份（只它自己，上级目录不动），读回确认，结果行说明 true。
-    /// 反证：去掉 excludeFromBackup 的 setResourceValues（或不调用 excludeDirectoryFromBackup / open 里的重设），三条断言红。
+    /// 仅日志目录自身排除备份，父目录不受影响。
     func testLogDirectoryIsExcludedFromBackupAndOnlyThatDirectory() throws {
         let dir = TempDir()
         let log = RollingFileLog(url: dir.file("Parent/Logs/ppass.log"))
@@ -89,7 +88,7 @@ final class RollingFileLogTests: XCTestCase {
         XCTAssertEqual(LogRedact.scrub("cycle [launch] round 12 open"), "cycle [launch] round 12 open")
     }
 
-    // MARK: #1152 日志脱敏补 IP 与设备名
+    // MARK: 日志脱敏补 IP 与设备名
 
     func testPublicIpsAreMaskedButTimestampsVersionsAndHashesSurvive() {
         let line = LogRedact.scrub("connecting remote=203.0.113.7:4433 lan=192.168.1.20:4433 v6=[2001:db8::1]:7842")

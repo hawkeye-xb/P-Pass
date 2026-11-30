@@ -1,4 +1,4 @@
-// #890 契约测试：解码 Rust 侧 `cargo test -p proto` 断言的同一批 insta 样本（crates/proto/tests/snapshots），
+// 契约测试：解码 Rust 侧 `cargo test -p proto` 断言的同一批 insta 样本（crates/proto/tests/snapshots），
 // 重新编码后要求与样本 **JSON 值全等**。任何一边改了形状，两边之一当场变红。
 //
 // 比 Android 的 GoldenDriftTest（golden ⊆ 编码，null 等于缺键）更严：Rust 写 `null` 的字段这里也必须写 `null`，
@@ -22,7 +22,7 @@ final class GoldenContractTests: XCTestCase {
         "snapshots__pair_status_request": roundtrip(PairStatusRequest.self),
         "snapshots__pair_status_reply_accepted": roundtrip(PairStatusReply.self),
         "snapshots__pair_status_reply_denied": roundtrip(PairStatusReply.self),
-        // #1118 配对验证码（proto v3）
+        // 配对验证码（proto v3）
         "snapshots__pair_request_pake": roundtrip(PairRequest.self),
         "snapshots__pair_status_reply_pake_b": roundtrip(PairStatusReply.self),
         "snapshots__pair_confirm_request": roundtrip(PairConfirmRequest.self),
@@ -60,13 +60,13 @@ final class GoldenContractTests: XCTestCase {
         "snapshots__flow_status_reply_active": roundtrip(FlowStatusReply.self),
         "snapshots__flow_audit_submit": roundtrip(FlowAuditSubmit.self),
         "snapshots__flow_audit_accepted": roundtrip(FlowAuditAccepted.self),
-        // #1070 协议 v2
+        // 协议 v2
         "snapshots__resp_err_with_params": roundtrip(Resp.self),
         "snapshots__resp_err_v1_shim_flow": roundtrip(Resp.self),
         "snapshots__resp_err_v1_shim_pair": roundtrip(Resp.self),
         "snapshots__flow_failed_push": roundtrip(FlowFailedPush.self),
         "snapshots__reasons_registry": roundtrip([RespError].self),
-        // #1122 / #1119：连接层关闭码注册表（取值核对见 DesktopCloseCodesContractTests）
+        // 连接层关闭码注册表（取值核对见 DesktopCloseCodesContractTests）
         "snapshots__close_codes_registry": roundtrip([CloseCodeEntry].self),
     ]
 
@@ -91,7 +91,7 @@ final class GoldenContractTests: XCTestCase {
     }
 
     /// 每个 JSON 形状的样本都必须登记：新增 Rust 消息而 Swift 没镜像，这里红，而不是在线上。
-    /// `_hex` 是长度前缀帧的字节，帧编解码来自 FFI（#313），不归这里。
+    /// `_hex` 是长度前缀帧的字节，帧编解码来自 FFI，不归这里。
     func testEverySnapshotIsCovered() throws {
         let onDisk = try RepoFixtures.snapshotNames().filter { !$0.hasSuffix("_hex") }
         XCTAssertEqual(Set(onDisk), Set(Self.registry.keys), "snapshot coverage drifted")

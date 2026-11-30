@@ -1,4 +1,4 @@
-// #338：意图与偏好的小文件 store——每份都「写入 → 新实例（= 杀进程重启）→ 读回」真跑，损坏文件的处置与 Android 代码一致。
+// 偏好与意图小文件 store 往返与损坏兜底测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -43,7 +43,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertFalse(AutoBackupPrefs(directory: tmp.url).enabled(), "类型不对按缺键处理")
     }
 
-    /// MOB-93：断开停生产者、留意图。反证：把 suspend 写成同时清 userRequested，requested() 变 false，红。
+    /// 断开停生产者、留意图。
     func testSuspendForPairingChangeStopsProducerKeepsIntent() throws {
         let tmp = TempDir()
         let prefs = AutoBackupPrefs(directory: tmp.url)
@@ -54,8 +54,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertTrue(reopened.requested())
     }
 
-    /// #982（Android MOB-93 / MainActivity 配对完成两条路）：连回以前连过的电脑 → 按留下的意图恢复；换新电脑 → 清意图，要重新问。
-    /// 反证：把 `knownDesktop` 的两个分支对调，下面两条都红。
+    /// 连回已知电脑按留下的意图恢复；换新电脑清意图。
     func testPairingKnownDesktopRestoresRequestedIntent() throws {
         let tmp = TempDir()
         let prefs = AutoBackupPrefs(directory: tmp.url)
@@ -91,12 +90,11 @@ final class PrefsTests: XCTestCase {
         XCTAssertThrowsError(try AutoBackupPrefs(directory: tmp.url).applyOnPairing(knownDesktop: false), "写盘失败要抛给调用方，不吞")
     }
 
-    /// #1039：用户的选择（意图 + 生产者）一次落盘。目录只读（0o500：能读、建不出原子写的临时文件）→ 抛出、盘上原样；
-    /// 恢复可写后同一次调用写成。反证：让 `setUserChoice` 吞掉错误，第一条断言红；让它只写 `autoEnabled`，后两条红。
+    /// 用户选择（意图 + 生产者）原子落盘：目录只读时抛出并保持原状，恢复可写后成功写入。
     func testUserChoiceIsOneWriteAndRecoversAfterTheDirectoryIsWritableAgain() throws {
         let tmp = TempDir()
         let prefs = AutoBackupPrefs(directory: tmp.url)
-        try prefs.set(requested: true, enabled: false) // 断开旧电脑后：停生产者、留意图（MOB-93）
+        try prefs.set(requested: true, enabled: false)
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: tmp.url.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: tmp.url.path) }
         XCTAssertTrue(prefs.requested(), "前提：只读目录下读仍然有效")
@@ -134,7 +132,7 @@ final class PrefsTests: XCTestCase {
 
     // MARK: NotifyOnFailurePrefs
 
-    /// #1262：缺失 / 损坏都按「关」。
+    /// 缺失或损坏按「关」处理。
     func testNotifyOnFailureDefaultsOffAndRoundTrips() throws {
         let tmp = TempDir()
         XCTAssertFalse(NotifyOnFailurePrefs(directory: tmp.url).enabled())
@@ -161,7 +159,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertFalse(reopened.wasOnboarded("node-new"))
     }
 
-    /// 损坏 = 空集 = 按新电脑走 onboarding（失败关闭）。反证：损坏时返回「全部连过」，新电脑静默继承意图，红。
+    /// 损坏视为空集，按新电脑走 onboarding（fail-closed）。
     func testOnboardedDesktopsCorruptMeansNewDesktop() {
         let tmp = TempDir()
         tmp.write(OnboardedDesktopsStore.fileName, #"{"nodeIds": "#)
@@ -170,7 +168,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertFalse(store.anyOnboarded())
     }
 
-    // MARK: onboarding 闸门判断 A（#1323，对位 Android OnboardingGateTest）：补记只在升级后第一次启动做一次
+    // MARK: 升级后首次启动一次性补记
 
     func testInitBackfillsTheDesktopPairedAtUpgradeOnce() throws {
         let tmp = TempDir()
@@ -189,8 +187,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertFalse(store.wasOnboarded("node-mac"))
     }
 
-    /// 已初始化之后，新电脑经 MOB-92 认领拿到非空范围，不被补记成连过。
-    /// 反证：去掉「已初始化」判断（每次启动都补），这条红。
+    /// 已初始化后，认领老范围的新电脑不被补记为已知桌面。
     func testNewDesktopThatInheritedTheLegacyScopeIsNotBackfilledAfterInit() throws {
         let tmp = TempDir()
         let store = OnboardedDesktopsStore(directory: tmp.url)
@@ -274,7 +271,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertEqual(SentinelStore(directory: tmp.url).load(), SentinelState())
     }
 
-    // MARK: BackupScopeStore（MOB-92）
+    // MARK: BackupScopeStore
 
     /// macOS 选 3 个 → 断开 → 连 Windows 选 1 个 → 连回 macOS：拿到的还是 macOS 那 3 个。
     func testScopeIsPerDesktop() throws {
@@ -294,8 +291,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertEqual(try BackupScopeStore(directory: tmp.url, daemonNodeId: "mac").selectedBucketIds(), [])
     }
 
-    /// 未配对时存的全局范围：第一台来取的桌面复制认领一次并盖章，第二台新桌面不继承。
-    /// 反证：去掉盖章，第二台也拿到 ["x"]，红。
+    /// 未配对时存的全局范围仅由首台配对桌面复制认领并盖章，第二台不继承。
     func testUnpairedScopeIsAdoptedOnceByTheFirstDesktop() throws {
         let tmp = TempDir()
         try BackupScopeStore(directory: tmp.url, daemonNodeId: nil).saveScope(selected: ["x"], allCurrent: ["x", "y"])
@@ -319,7 +315,7 @@ final class PrefsTests: XCTestCase {
         XCTAssertNil(try BackupScopeStore(directory: tmp.url, daemonNodeId: "mac").selectedBucketIds())
     }
 
-    /// #1323：「去系统设置改照片权限、还没接着走完」的记号——缺失 / 损坏 = 没有；写了重启还在（iOS 改权限会结束进程），清了就没了。
+    /// 跨重启保留「待续完整照片权限」标记；缺失或损坏视作 false。
     func testPendingFullPhotoAccessSurvivesRestartAndCorruptMeansNone() throws {
         let tmp = TempDir()
         XCTAssertFalse(PendingFullPhotoAccessPrefs(directory: tmp.url).pending())

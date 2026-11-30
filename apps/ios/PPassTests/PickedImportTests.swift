@@ -4,7 +4,7 @@ import XCTest
 @testable import PPass
 
 final class PickedImportTests: XCTestCase {
-    /// #1840（产品口径 2026-11-17）：单次入口只允许图片与视频，不允许文件夹。
+    /// 单次入口只允许图片与视频，不允许文件夹。
     /// 视频被选中后走哪条链路由 `testPhotoPickerPayloadAcceptsVideo` 覆盖，这里钉住两件事：
     /// 选择器真的用 `mediaFilter`（不是另写一份），且 `mediaFilter` 就是图片 + 视频。
     /// 反证：`configuration()` 的 filter 改回 `.images` → 第一条红；`mediaFilter` 改成 `.images`

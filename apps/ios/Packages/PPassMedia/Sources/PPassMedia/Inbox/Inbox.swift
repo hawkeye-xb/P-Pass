@@ -12,19 +12,8 @@ public struct InboxEntry: Equatable, Sendable {
     }
 }
 
-/// 收件箱（iOS「取新系统」，refs #958）：给每张新照片一个只增不减、可以断点续取的位置。
-///
-/// Android 的系统媒体库给每张照片一个 `(GENERATION_MODIFIED, _id)`，引擎可以「取一张、推进一格」。PhotoKit 只按**变更**给令牌，
-/// 一次变更可能新增多张，所以由这里补上：系统变更只用来往收件箱**追加**照片 id，SQLite `AUTOINCREMENT` 分配序号，
-/// 引擎把序号当作发现游标 G（`discovery_state.position` 存 ``position(of:)`` 的编码）。
-///
-/// 定位：只服务「发现」这条快速通道，**不是事实来源**——只是一份「这些 id 按这个顺序出现过」的提示，取到的每一张都要再查相册现状。
-/// 最终完整由对账保证。收件箱不认识账本、电脑、对账和引擎；它也**不推进任何东西**，推进 G 只有引擎。
-///
-/// 存储：和账本同一个 SQLite 文件（路径由 App 层注入），独立的表（`inbox` / `inbox_meta`）和独立的连接；
-/// 不碰 `user_version`（账本用它判断是否删表重建）。连接要在账本打开之后再开：账本发现文件损坏会删掉整个文件。
-///
-/// 线程：内部一把锁串行化。引擎在 await 处可重入（计数与取件可能同时调 `changes`），进箱不能并发，否则同一条变更会进两次。
+/// 收件箱：将 PhotoKit 变更增量转存为 SQLite 自增序号，供引擎当作可断点续取的发现游标 G。
+/// 仅服务快速发现通道（不推进 G、不碰 `user_version`），最终一致性由对账保证；内部加锁防并发重复进箱。
 public final class Inbox: @unchecked Sendable {
     private let history: ChangeHistoryReading
     private let log: (String) -> Void
@@ -71,8 +60,7 @@ public final class Inbox: @unchecked Sendable {
         return top
     }
 
-    /// 取件：`seq > after`，按 seq 升序，最多 `limit` 条。G 之后不够 `limit` 条时先进箱（§3.2）。**不删任何行**：
-    /// `after` 不一定是 G（引擎计数翻页时会传 G 之后的位置）。
+    /// 取件：`seq > after`，不足 `limit` 时先进箱。不删行（计数翻页传入的 `after` 非 G）。
     public func entries(after: Int64, limit: Int) throws -> [InboxEntry] {
         lock.lock(); defer { lock.unlock() }
         let pending = try read(after: after, limit: limit)

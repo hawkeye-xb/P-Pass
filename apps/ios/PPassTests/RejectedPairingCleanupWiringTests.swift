@@ -1,4 +1,4 @@
-// #1119：被拒即清理，从「应答」到「配对记录没了 / 后台任务取消 / 缓存清空 / 回欢迎页」的整条链。
+// 被拒即清理，从「应答」到「配对记录没了 / 后台任务取消 / 缓存清空 / 回欢迎页」的整条链。
 // 用真实的 PairingStore、PlannedWakeScheduler、断开清单与 RejectedPairingCleanup；传输用脚本化的假传输，BGTask 提交器可注入。
 import Foundation
 import PPassCore
@@ -134,7 +134,7 @@ final class RejectedPairingCleanupWiringTests: XCTestCase {
             let rig = try Rig(root: root, caches: caches, tmp: tmp, behavior: behavior)
             let first = await rig.probe.probe()
             XCTAssertEqual(first, .pairingLost, name)
-            // 清理在 setOnLost 起的 Task 里按清单逐行执行，caches / tmp 两行排在配对记录与取消之后（#1464）：
+            // 清理在 setOnLost 起的 Task 里按清单逐行执行，caches / tmp 两行排在配对记录与取消之后：
             // 等到清单里最后要验的那几行都生效再断言，否则主线程可能看到清理进行到一半。
             await waitUntil("\(name): 清理完成") {
                 rig.store.load() == nil && rig.submitter.cancels >= 1 && videosCleared() && shareTempCleared()

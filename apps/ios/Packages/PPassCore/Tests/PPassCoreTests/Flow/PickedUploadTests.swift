@@ -1,4 +1,4 @@
-// #1272 挑几张传（iOS）：手选走同一条传输链路，但不进 order / 范围 / 对账；只在前台传；不需要照片权限。
+// 手选几张传测试：走统一传输链路但不进 order/范围/对账，仅在前台且不要求照片权限。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -26,8 +26,7 @@ final class PickedUploadTests: XCTestCase {
         rig.picked.addBatch(names.map { (fileName: $0, mimeType: "image/jpeg", payload: Stub()) })
     }
 
-    /// 验收：不给任何照片权限（照片库每个读取都抛）、自动备份没开，手选照样传完；请求带 source=picked，序号与 order 隔开；
-    /// 不建任何 order。反证：引擎入口不放行手选（照片库抛错就整轮失败）⇒ 一张都没传，红。
+    /// 无照片权限且自动备份关时手选仍传完，不建 order。
     func testPickedTransfersWithoutPhotoAccessAndAutoBackupOff() async throws {
         let rig = try Rig(source: { _ in DeniedMedia() })
         rig.conditions.set(Conditions(autoBackupEnabled: false))
@@ -43,8 +42,7 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertEqual(rig.importer.released.get(), ["picked-hash-a.jpg", "picked-hash-b.jpg"], "传完放掉导入")
     }
 
-    /// 手选没有拍摄时间（PHPicker 不给 assetIdentifier）：请求固定 captureAtMs=0（0=不知道，FlowTypes），
-    /// 不许拿当前时间冒充拍摄时刻（#1812）。反证：把引擎里 picked 的 captureAtMs 改成当前时间，本例必红。
+    /// 手选缺少拍摄时间时 captureAtMs 固定为 0，不用当前时间冒充。
     func testPickedRequestCarriesNoCaptureTime() async throws {
         let rig = try Rig(source: { _ in DeniedMedia() })
         rig.conditions.set(Conditions(autoBackupEnabled: false))
@@ -152,13 +150,12 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(relaunched.nextOpen()).id, 12)
     }
 
-    /// #1789（评审 Ad 判红，对位 Android `summary_spans_all_batches…`）：上一批还在传时再挑新一批，
-    /// summary 必须并成两批的汇总——上一批的未结束项不能从英雄区消失（iOS 的 addBatch 并回同一批，
-    /// 这里锁死口径：改成「清了再开新批」本条就红）。
+    /// 上一批还在传时再挑新一批，summary 必须并成两批的汇总——上一批的未结束项不能从英雄区消失
+    ///（addBatch 并回同一批，改成「清了再开新批」本条就红）。
     func testNewSelectionAppendsWithoutReplacingOpenItems() throws {
         let q = PickedQueue(directory: TempDir().url)
         q.addBatch(["a.jpg", "b.jpg"].map { (fileName: $0, mimeType: "image/jpeg", payload: Stub()) })
-        // 上一批：1 送达、1 还在传（对应 Android 判红测试里 delivered=1、transferring=1、pending=3 的同一场景）。
+        // 上一批：1 送达、1 还在传。
         q.mark(try XCTUnwrap(q.nextOpen()).id, .delivered)
         q.addBatch(["c.mov", "d.mov", "e.mov"].map { (fileName: $0, mimeType: "video/quicktime", payload: Stub()) })
 

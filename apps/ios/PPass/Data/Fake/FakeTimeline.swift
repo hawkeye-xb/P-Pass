@@ -85,7 +85,7 @@ enum FakeImages {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }()
 
-    /// 与进程无关的 seed：`hashValue` 每次启动都会变，截图要可复现。
+    /// 使用与进程无关的 seed 保证截图可复现（String.hashValue 每次启动不同）。
     static func stableSeed(_ id: String) -> Int {
         Int(id.suffix(8), radix: 16) ?? id.unicodeScalars.reduce(0) { $0 &* 31 &+ Int($1.value) }
     }

@@ -14,7 +14,7 @@ final class NetworkPathTrackerTests: XCTestCase {
         XCTAssertEqual(b.update(satisfied: false, signature: "none"), u(nil))
     }
 
-    /// 签名变了才通知引擎（对位 Android `changed()`）：换接口 / 昂贵度 → changed；整条路径没了 → lost；回来 → recovered。
+    /// 签名变了才通知引擎：换接口或昂贵度 → changed；整条路径断开 → lost；恢复 → recovered。
     func testASignatureChangeMapsToChangedOrLost() {
         var t = NetworkPathTracker()
         _ = t.update(satisfied: true, signature: "en0|cheap")
@@ -24,8 +24,7 @@ final class NetworkPathTrackerTests: XCTestCase {
         XCTAssertEqual(t.update(satisfied: true, signature: "en0|cheap"), u(.changed, recovered: true))
     }
 
-    /// 签名没变的重复回调（信号强度等成串到达）不再触发——对位 Android `if (signature == lastNetworkSignature) return`。
-    /// 反证：去掉去重 → 第二、三条各多触发一次，红。
+    /// 签名未变的重复回调不触发引擎更新。
     func testRepeatedCallbacksWithTheSameSignatureAreDropped() {
         var t = NetworkPathTracker()
         _ = t.update(satisfied: true, signature: "en0|cheap")

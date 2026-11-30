@@ -13,13 +13,11 @@ enum SettingsLayout {
     enum Backup: Hashable {
         case rule, scope, background
 
-        /// 该行对应的二级路由；没有二级页的行（开关）返回 nil。
         var route: SettingsScreen.Route? { self == .scope ? .bucket : nil }
     }
     enum Condition: Hashable {
         case wifi, notifications, more
 
-        /// 该行对应的二级路由；开关行返回 nil。
         var route: SettingsScreen.Route? { self == .more ? .more : nil }
     }
 

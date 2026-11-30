@@ -5,7 +5,6 @@ import PPassMedia
 import UIKit
 import UniformTypeIdentifiers
 
-/// 手机相册（PPassMedia）：授权三档、相册目录、备份范围（PPassCore `BackupScopeStore`，按电脑分文件）。
 final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     typealias CoverImageCompletion = @Sendable (UIImage?, [AnyHashable: Any]?) -> Void
     typealias CoverImageRequester = @Sendable (
@@ -62,7 +61,7 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
 
     private static let albumCatalogQueue = DispatchQueue(label: "com.ppass.ios.album-catalog", qos: .userInitiated)
 
-    /// 选备份范围封面请求配置（#1944）：只读系统本地已有的快速缩略图，绝不联网拉取 iCloud 原图。
+    /// 封面请求仅读取本地快速缩略图，不联网拉取 iCloud 原图。
     static func coverRequestOptions() -> PHImageRequestOptions {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = false
@@ -71,7 +70,7 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         return options
     }
 
-    /// 权限三档 → 首页表达（#336：只有完整授权才显示数字、才允许「都存好了」）。没决定过也算拿不到。
+    /// 只有完整授权才展示计数与完成态。
     func access() -> MediaAccess { Self.map(auth.currentLevel()) }
 
     static func map(_ level: PhotoAccessLevel) -> MediaAccess {
@@ -80,7 +79,6 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         return level == .limited ? .partial : .none
     }
 
-    /// 同一份映射给通知用（PPassCore 的三档）。
     static func tier(_ level: PhotoAccessLevel) -> MediaAccessTier {
         switch map(level) {
         case .full: return .full
@@ -188,10 +186,8 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         }
     }
 
-    /// 范围内总数 = 所选相册的**并集**去重（一张照片可以在多个相册里，不能按相册相加），再按时间档筛（#1263，首页分母跟着范围走）；
-    /// 已选文件夹按同一时间档计入（#1933）。
-    /// - 仅选文件夹（folder-only）时不依赖照片库权限，即使照片权限为 denied/limited/notDetermined/restricted 也能返回真实总数；
-    /// - 只要包含相册且照片未完整授权，返回 nil（保留原有权限闸门，不给假数字）。
+    /// 范围内总数 = 所选相册去重并集 + 已选文件夹（各自按时间档过滤）。
+    /// 仅选文件夹时不依赖照片权限；包含相册且未完整授权时返回 nil。
     func inScopeTotal(folderCount: ((Set<String>, BackupSince) async -> Int64?)? = nil) async -> Int64? {
         let selected: Set<String>
         let since: BackupSince
@@ -244,22 +240,11 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     }
 }
 
-/// PPassCore `MediaSource` 的 PhotoKit 实现。
-///
-/// 范围键（`MediaSnapshot.bucketId`）按 06-ios-variants 的登记：编码这张照片所属的**相册集合**（排序后用换行连接），
-/// `inScope` = 任一所属相册被选中。集合只在「可选相册」（AlbumCatalog）里算，同一张照片每次算出的键相同。
-///
-/// 发现走收件箱（PPassMedia `Inbox`，refs #958）：G 是收件箱序号的编码（`Inbox.position(of:)`），逐张推进，对齐 Android 的
-/// `(GENERATION_MODIFIED, _id)`。收件箱进箱不看范围；范围与「照片还在不在」在这里取件时过滤（MediaSource 契约：只返回范围内）。
+/// PhotoKit 媒体源：范围键编码所属可选相册集合，发现走收件箱（seq 游标），取件时按范围过滤。
 final class PhotoMediaSource: MediaSource, @unchecked Sendable {
-    /// 授权注入点（#1937）：沿用 PPassMedia 既有协议 ``PhotoAuthorizationProviding``，只在本类里给「照片库授权」
-    /// 一个语义化名字，不另造一份重复协议；测试注入 FakeAuthorization 即可验证生产默认 `accessDecided` 闭包。
     typealias PhotoKitAuthorizing = PhotoAuthorizationProviding
     private let selected: @Sendable () -> Set<String>
     private let since: @Sendable () -> BackupSince
-    /// 系统问过照片权限没有（#1259）。没问过时不碰 PhotoKit：App 第一次用 PhotoKit 取资源 / 读变更令牌，系统会自动弹授权框；
-    /// 配对成功后引擎那一轮会在配对页上、在用户没走到选范围页之前就把它弹出来。系统框只该由选范围页读相册列表时弹（`LiveMediaLibrary.albums`）。
-    /// 没问过 = 一张照片都读不到，范围内本来就是空的。
     private let accessDecided: @Sendable () -> Bool
     private let absenceTrusted: @Sendable () -> Bool
     private let library = PhotoKitLibrary()
@@ -267,9 +252,7 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
     private let inbox: Inbox
     private let log: @Sendable (String) -> Void
 
-    /// 只有已获得可读照片权限（full / limited）才允许触碰 PhotoKit（含 inbox 变更历史）。
-    /// - notDetermined：碰 PhotoKit 会抢先弹系统授权框（#1259）；
-    /// - denied / restricted：曾授过权留有旧 token 时调 inbox 会抛错导致 UNEXPECTED_ERROR，拖垮混合范围里的目录来源（#1933）。
+    /// 仅获得可读照片权限（full / limited）才可触碰 PhotoKit：notDetermined 会抢先弹权限框，denied/restricted 调变更历史会抛错并拖垮目录来源。
     static func canReadPhotoKit(_ level: PhotoAccessLevel) -> Bool {
         switch level {
         case .full, .limited: return true
@@ -290,13 +273,11 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
         self.log = log
     }
 
-    /// 范围键带拍摄时刻（`ScopeKey`，#1263）：已落库的行也能按时间档判断。
     static func inScope(bucketId: String, selected: Set<String>, since: BackupSince) -> Bool {
         ScopeKey.inScope(bucketId, selected: selected, since: since)
     }
 
-    /// 拍摄时间优先，只有 creationDate 缺失才用 modificationDate。预查询必须保留「creationDate 为空」的候选，
-    /// 否则回退项会在 snapshots 之前就被漏掉。
+    /// 预查询必须保留 `creationDate == nil` 的回退候选，避免漏掉缺失拍摄时间的资源。
     static func inTime(_ ids: Set<String>, since: BackupSince) -> Set<String> {
         guard case .since(let ms) = since, !ids.isEmpty else { return ids }
         let options = PHFetchOptions()
@@ -311,11 +292,9 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
         (asset.creationDate ?? asset.modificationDate).map { Int64($0.timeIntervalSince1970 * 1000) }
     }
 
-    /// 所属可选相册（每张排序）：全量对账用 `all()` 一次拼全表；取件与 lookup 用 `of(ids)` 只反查手里这几张。
-    /// 两条路对同一张照片算出同一个键（PPassMedia AlbumMembershipIT 在真 PhotoKit 上逐张核对）。
+    /// 全量对账用 `all()` 一次拼全表，取件与 lookup 用 `of(ids)` 按张反查，两边保持键一致。
     private var membership: AlbumMembership { AlbumMembership(library: library) }
 
-    /// 照片库里还在的那些 id 的快照（按传入顺序；查不到的略过）。[positions] 给出每一项的发现位置（与 ids 一一对应）。
     private func snapshots(_ ids: [String], members: [String: [String]], positions: [DiscoveryPosition?]? = nil) async -> [MediaSnapshot] {
         guard !ids.isEmpty else { return [] }
         let assets = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil)
@@ -336,10 +315,9 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
 
     func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
         let chosen = selected().filter { !$0.hasPrefix("folder:") }
-        // 范围空集不发查询（对位 AlbumScope / FIX-T6）；无可读照片权限不碰 PhotoKit（#1259 / #1933）。
         guard !chosen.isEmpty, accessDecided() else { return [] }
         let members = membership.all()
-        // 时间档要在截取 limit 之前筛：一页全被筛掉会被扫描当成读完（ScopeCursor：不足一页 = 到底）。
+        // 时间档须在截取 limit 前过滤，防止整页被筛空导致 ScopeCursor 误判到底
         let candidates = Set(members.filter { !chosen.isDisjoint(with: $0.value) }.keys
             .filter { id in after.map { Array($0.utf8).lexicographicallyPrecedes(Array(id.utf8)) } ?? true })
         let ids = Self.inTime(candidates, since: since())
@@ -347,9 +325,7 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
         return await snapshots(Array(ids.prefix(limit)), members: members)
     }
 
-    /// 发现：收件箱里 `seq > G` 的行，按 seq；只留照片库里还在、且在范围内的，每张带自己的位置（它的 seq）。
-    /// 不够 [limit] 张就接着往后翻，直到凑够或读完——前一页全在范围外时不能返回空，否则后面的新照片会卡住。
-    /// G 解不出（长度不对）按 0 处理。令牌失效由收件箱自己处理（重置令牌、缺口交给对账），这里不会抛 DiscoveryCursorExpired。
+    /// 发现不够 limit 张时须向后翻页，防止前一页全在范围外导致后续新照片卡死。
     func changes(after position: DiscoveryPosition, limit: Int) async throws -> [MediaSnapshot] {
         var after = Inbox.seq(fromPosition: position.raw)
         var out: [MediaSnapshot] = []
@@ -369,16 +345,13 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
         return Array(out.prefix(limit))
     }
 
-    /// G 重置（首次、换电脑、照片库换了）：收件箱当前最大序号；收件箱顺带清掉 `seq <= 它` 的行。
-    /// 没问过照片权限：给 0，不读变更令牌（会弹框，#1259）。没问过只可能是全新安装，收件箱是空的，高水位本来就是 0；
-    /// 令牌留到第一次取件时初始化，之前的照片由保存范围触发的 SCOPE_ADDED 对账扫到。
+    /// 未授权时不读变更令牌以防抢弹授权框，返回 0 留待首次取件时初始化。
     func currentPosition() async throws -> DiscoveryPosition {
         guard accessDecided() else { return DiscoveryPosition(raw: Inbox.position(of: 0)) }
         return DiscoveryPosition(raw: Inbox.position(of: try inbox.currentPosition()))
     }
 
-    /// nil 是契约里的「说不出」，不是占位：PhotoKit 没有对外的照片库身份（06-ios-variants O-03 / D-07 登记了查证过程：
-    /// 令牌里的 store UUID 在模拟器 erase 前后不变，认不出换库）。换库的兜底是 `preciseDiscovery = false`：每个对账轮都扫。
+    /// PhotoKit 无对外图库身份（token 内 store UUID 在重置后也不变），换库兜底靠 `preciseDiscovery = false`。
     func libraryIdentity() async throws -> String? { nil }
 
     func lookup(_ mediaId: String) async throws -> MediaDetails? {
@@ -388,7 +361,7 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
         let resources = PHAssetResource.assetResources(for: asset)
         let index = selectOriginalResource(types: resources.map(\.type), mediaType: asset.mediaType)
         let res = index.map { resources[$0] }
-        // 大小在取原图之前不可知（公开 API 不给，#1016）：0 = 未知，引擎以导入时的实际字节数为准。
+        // 取原图前大小不可知（公开 API 不提供），以导入后实际字节数为准
         let size: Int64 = 0
         let mime = res.flatMap { UTType($0.uniformTypeIdentifier)?.preferredMIMEType } ?? "application/octet-stream"
         let captured = Int64((asset.creationDate ?? asset.modificationDate ?? .distantPast).timeIntervalSince1970 * 1000)
@@ -404,7 +377,7 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
     }
 }
 
-// MARK: - 选范围相册目录与封面并发取消盒（#1944）
+// MARK: - 选范围相册目录与封面并发取消盒
 
 private final class AsyncCatalogBox<Value: Sendable>: @unchecked Sendable {
     private let lock = NSLock()

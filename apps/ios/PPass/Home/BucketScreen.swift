@@ -2,21 +2,14 @@ import SwiftUI
 import PPassCore
 import PPassMedia
 
-/// 统一备份范围：顶部时间分段、相册双列网格与按需展示的紧凑文件夹分组共享同一个保存动作。
-/// 顶栏右侧提供克制的目录图标入口；从未添加过文件夹时不出现文件夹区块。
-/// 添加文件夹只登记授权并标成待保存；取消勾选保留授权，移除需单独确认且不删原素材。
-/// 首次（从未保存过）不预选任何来源；时间默认「从今天起」；新相册默认不勾。允许空集 = 一个都不备份。
-/// 相册未完整授权时只显示「保存过的相册」供取消，不给新增相册。
-/// 底部主按钮实时展示已选摘要（如「保存（已选 2 相册 · 1 文件夹）」）。
+/// 备份范围选择页：时间档、相册与按需展示的文件夹共享同一保存动作。
 struct BucketScreen: View {
     let firstTime: Bool
-    /// 选中的来源、保存时看到的全部来源、时间档是不是「全部」。
     let onDone: (Set<String>, Set<String>, Bool) -> Void
     @EnvironmentObject var app: AppModel
     @State private var albums: [AlbumBucket]?
     @State private var checked: Set<String> = []
     @State private var wantsAll = false
-    /// 保存过的时间档（nil = 从未保存）：选项「M月d日起的照片」的日期从这里来。
     @State private var savedSince: BackupSince?
     @State private var known: Set<String> = []
     @State private var error: String?
@@ -48,7 +41,6 @@ struct BucketScreen: View {
                 }
             }
             .task { await load() }
-            // 从系统设置改完权限回来（sceneBecameActive 会重读权限档）：按新的一档重读相册。
             .onChange(of: app.access) { _ in Task { await load() } }
             .sheet(isPresented: $showingAddPicker) {
                 FolderPicker { url in Task { await addFolder(url) } }
@@ -56,7 +48,6 @@ struct BucketScreen: View {
             .sheet(item: $reauthTarget) { target in
                 FolderPicker { url in Task { await reauthorize(target, at: url) } }
             }
-            // 移除确认用带文件夹名的 .alert（与 Android AlertDialog 同语义）。
             .alert(L.f("folder_sources_remove_confirm_title", removeTarget?.displayName ?? ""), isPresented: Binding(
                 get: { removeTarget != nil }, set: { if !$0 { removeTarget = nil } })) {
                 Button(L.s("folder_sources_remove"), role: .destructive) {
@@ -98,10 +89,9 @@ struct BucketScreen: View {
         }
     }
 
-    /// 页面按照片权限档多说的一句（权限两态：完整 / 未完整）。
     enum AccessNotice: Equatable { case none, noAccess }
 
-    /// 完整授权才把相册当成自动备份来源；有限授权和拒绝统一成「相册未完整授权」，同一套提示与出口。
+    /// 完整授权才把相册当成自动备份来源；有限与拒绝统一为「相册未完整授权」。
     static func notice(for access: MediaAccess) -> AccessNotice {
         access == .full ? .none : .noAccess
     }
@@ -110,15 +100,12 @@ struct BucketScreen: View {
         notice(for: access) == .noAccess ? "scope_album_no_access_title" : nil
     }
 
-    /// 相册卡片显示哪些：完整授权显示全部；相册未完整授权只显示「当前编辑态里选中的相册」
-    /// （已保存的 + 本次未保存勾选的）。已保存但当前列表里没有的相册仍留在 checked（不静默丢范围），
-    /// 但无法逐个展示/取消。
+    /// 未完整授权时只展示已勾选相册供取消；列表中不可见的已保存相册仍留在 checked，防止静默丢范围。
     static func visibleAlbums(_ albums: [AlbumBucket], checked: Set<String>, photoAccess: MediaAccess) -> [AlbumBucket] {
         guard photoAccess != .full else { return albums }
         return albums.filter { checked.contains($0.id) }
     }
 
-    /// 文件夹分组仅在添加过文件夹时按需显示。
     static func showsFolderSection(folders: [FolderSourceInfo]) -> Bool {
         !folders.isEmpty
     }
@@ -148,8 +135,7 @@ struct BucketScreen: View {
         return String(format: L.s("bucket_action_with_summary", bundle: bundle), locale: locale, arguments: [base, summary])
     }
 
-    /// 首次加载：没有存过的范围一律空——显式传 cameraAlbum 也不预选相机相册；
-    /// 已保存的相册全部保留（含当前列表里不可见的），权限恢复后重新可见，不会因权限切换静默丢掉已存范围。
+    /// 首次加载不预选任何来源；已保存但当前不可见的相册保留在集合中，避免权限切换后丢范围。
     static func initialSelectionWithUnavailable(saved: Set<String>?, availableAlbums: Set<String>,
                                                 cameraAlbum: String?) -> Set<String> {
         guard let saved else { return [] }
@@ -158,12 +144,7 @@ struct BucketScreen: View {
         return visible.union(invisibleSaved)
     }
 
-    /// 授权后的刷新不得覆盖未保存选择，也绝不静默改变已保存范围：
-    /// - 目录：仍可用就保留；
-    /// - 已保存的相册：保留在当前 checked 里（none / albums 为空时也不丢，full 恢复后重新可见）；
-    ///   用户已主动取消的（不在 current 里）不会被刷新加回；
-    /// - 本次未保存勾选的相册：partial 时列表里能展示就保留，none（albums 为空、无法展示）时从编辑态移除。
-    /// 只改编辑态，不写持久 scope：用户点保存后才改变持久范围。
+    /// 授权刷新仅更新编辑态：保留已保存与仍可见的未保存勾选，不覆盖用户取消选择也不写持久范围。
     static func selectionForReload(current: Set<String>, saved: Set<String>?, availableAlbums: Set<String>,
                                    availableFolders: Set<String>, photoAccess: MediaAccess) -> Set<String> {
         current.filter { id in
@@ -174,9 +155,6 @@ struct BucketScreen: View {
         }
     }
 
-    /// 相册权限提示只针对相册；文件夹仍可添加和备份。首次点击才申请，拒绝后改去系统设置。
-    /// 与首页权限卡、Android `AlbumNoAccessNotice` 同一套：actBg 圆角 16 卡、ink 标题、
-    /// ink40 正文、40pt 紧凑描边次级按钮。
     private var noAccess: some View {
         let presentation = PhotoAccessPresentation.of(PhotoKitAuthorization().currentLevel())
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -213,7 +191,6 @@ struct BucketScreen: View {
         .background(PPColor.actBg, in: shape)
     }
 
-    /// 权限卡里的紧凑次级按钮（Android OutlinedButton：40 高、圆角 14、act 40% 描边、act 字色）。
     private func noticeActionButton(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
@@ -230,7 +207,6 @@ struct BucketScreen: View {
         .buttonStyle(.plain)
     }
 
-    /// 封面左下角的来源类型角标（相册 / 文件夹），读屏读出类型词（对齐 Android SourceCard 的 kind 图标）。
     private func kindBadge(symbol: String, label: String) -> some View {
         Image(systemName: symbol)
             .font(PPFont.iconBadge)
@@ -241,8 +217,6 @@ struct BucketScreen: View {
             .accessibilityLabel(label)
     }
 
-    /// Android BucketCard：圆角 16、选中 paper 底 2pt ink 描边 / 未选 linen 底 1pt border 描边；
-    /// 文字区内边距 12/9/12/11；封面左下角标相册类型。
     private func card(_ album: AlbumBucket) -> some View {
         let on = checked.contains(album.id)
         return Button {
@@ -273,7 +247,6 @@ struct BucketScreen: View {
         .modifier(SourceCardChrome(selected: on))
     }
 
-    /// 相册网格下方按需出现的紧凑文件夹分组，传达「立即管理（添加/重授/移除）vs 点保存生效」的心智区分。
     private var folderSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(L.s("scope_folders_section"))
@@ -395,7 +368,6 @@ struct BucketScreen: View {
         })
     }
 
-    /// 失败提示按操作区分（添加 / 重新授权 / 移除）。
     @discardableResult
     private func runFolder(_ what: String, failureKey: String, operation: () async throws -> Void,
                            apply: ([FolderSourceInfo]) -> Void = { _ in }) async -> Bool {
@@ -417,7 +389,6 @@ struct BucketScreen: View {
         return true
     }
 
-    /// 时间二选一（M月d日起的照片 / 含以前的照片）：带极轻区块标签的系统分段控件。
     private var timeSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text(L.s("scope_time_section"))
@@ -434,8 +405,7 @@ struct BucketScreen: View {
         }
     }
 
-    /// 「某天起的照片」那一档的选项文字，一律写日期（同 Android `scopeSinceOptionLabel`）：保存过某天 → 那一天；
-    /// 从未保存或存的是「全部」→ 今天（保存时落的就是今天零点，见 `ScopePolicy.sinceForSave`）。
+    /// 「某天起的照片」选项：保存过某天用该天，否则用今天（保存时按当天零点落盘）。
     static func sinceOptionLabel(_ saved: BackupSince?, now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
         let start: Date
         if case .since(let ms)? = saved {
@@ -446,7 +416,6 @@ struct BucketScreen: View {
         return L.f("scope_time_since_date", SettingsScreen.scopeDate(start, calendar: calendar, locale: locale))
     }
 
-    /// 底部主按钮实时展示已选摘要（如「保存（已选 2 相册 · 1 文件夹）」）；paper 底 + 顶部分隔线。
     private var footer: some View {
         let counts = Self.selectedCounts(albums: albums ?? [], folders: folders, checked: checked, photoAccess: app.access)
         let title = Self.actionButtonTitle(firstTime: firstTime, albumCount: counts.albums, folderCount: counts.folders)
@@ -498,18 +467,12 @@ struct BucketScreen: View {
     }
 }
 
-/// 双列来源卡的统一外壳（对齐 Android SourceCard）：圆角 16；选中 paper 底 + 2pt ink 描边，
-/// 未选 linen 底 + 1pt border 描边。视觉值由计算属性给出，单测逐项钉住。
 struct SourceCardChrome: ViewModifier {
     let selected: Bool
 
-    /// 圆角 16（对齐 Android SourceCard 的 RoundedCornerShape(16.dp)）。
     var cornerRadius: CGFloat { 16 }
-    /// 选中 paper / 未选 linen（对齐 Android SourceCard 的 sourceCardColors）。
     var backgroundColor: Color { selected ? PPColor.paper : PPColor.linen }
-    /// 选中 ink / 未选 border（对齐 Android SourceCard 的 border）。
     var borderColor: Color { selected ? PPColor.ink : PPColor.border }
-    /// 选中 2pt / 未选 1pt。
     var borderLineWidth: CGFloat { selected ? 2 : 1 }
 
     func body(content: Content) -> some View {
@@ -521,18 +484,12 @@ struct SourceCardChrome: ViewModifier {
     }
 }
 
-/// 右上勾选角标（Android SelectBadge）：22 圆；选中 = ink 底 paper 勾，未选 = paper-dim 底 + 1.5 border-strong 圈。
-/// 视觉值由计算属性给出，单测逐项钉住。
 struct SelectBadge: View {
     let selected: Bool
 
-    /// 直径 22（对齐 Android SelectBadge 的 size(24.dp) 内圆）。
     var diameter: CGFloat { 22 }
-    /// 选中 ink / 未选 paper-dim。
     var fillColor: Color { selected ? PPColor.ink : PPColor.paperDim }
-    /// 未选态的描边色。
     var unselectedBorderColor: Color { PPColor.borderStrong }
-    /// 未选态的描边宽度。
     var unselectedBorderWidth: CGFloat { 1.5 }
 
     var body: some View {
@@ -549,7 +506,6 @@ struct SelectBadge: View {
     }
 }
 
-/// 封面 1.6:1（Android BucketCoverImage），linen 占位，裁切填满。
 private struct AlbumCover: View {
     let album: AlbumBucket
     @EnvironmentObject var app: AppModel
@@ -560,7 +516,6 @@ private struct AlbumCover: View {
             .aspectRatio(1.6, contentMode: .fit)
             .overlay { if let image { Image(uiImage: image).resizable().scaledToFill() } }
             .clipped()
-            // side = 封面高（pt），宽按 1.6 由 cover 自己算。
             .task(id: "\(album.id)|\(album.coverAssetId ?? "")") {
                 let loaded = await app.backend.media.cover(album, side: 120)
                 guard !Task.isCancelled else { return }

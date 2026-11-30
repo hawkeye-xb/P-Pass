@@ -1,4 +1,4 @@
-// #890：类型化客户端对着 [CtrlTransport] 假实现跑——证明「参数编码 → 信封解码 → 结果解码」这条链与线上形状一致。
+// 类型化客户端对着 [CtrlTransport] 假实现跑——证明「参数编码 → 信封解码 → 结果解码」这条链与线上形状一致。
 import Foundation
 import XCTest
 @testable import PPassCore

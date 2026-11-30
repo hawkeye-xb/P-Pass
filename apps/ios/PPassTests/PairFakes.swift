@@ -3,7 +3,7 @@ import PPassCore
 import XCTest
 @testable import PPass
 
-/// #1118 的假 PAKE 会话：记录调用顺序，finish / verify 的结果可配置。
+/// 记录调用顺序，finish / verify 的结果可配置。
 final class FakePairSession: PairPhoneSession, @unchecked Sendable {
     private let lock = NSLock()
     private var log: [String] = []
@@ -51,7 +51,7 @@ final class FakePairCrypto: PairCrypto, @unchecked Sendable {
 final class FakeDesk: @unchecked Sendable {
     enum Step {
         case resp(Resp), fail
-        /// #1264：抛出这个错误（例如 FFI 的 `PeerClosed`：电脑在握手时关掉连接）。
+        /// 抛出这个错误（例如 FFI 的 `PeerClosed`：电脑在握手时关掉连接）。
         case throwing(Error)
         static func ok(_ value: some Encodable) throws -> Step { .resp(Resp(ok: true, result: try JSONValue.from(value))) }
         static func err(_ code: String, _ reason: String) -> Step { .resp(Resp(ok: false, error: RespError(code: code, reason: reason))) }

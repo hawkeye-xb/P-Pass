@@ -1,11 +1,11 @@
-// #975 / #1262：通知开关的默认值（新装关、老用户保持）+ 开关三态的纯函数。
+// 通知开关默认值（新装关、老用户保持）与三态映射测试。
 import Foundation
 import XCTest
 @testable import PPassCore
 
 final class NotificationAskTests: XCTestCase {
 
-    // MARK: 默认值（#1262）
+    // MARK: 默认值
 
     /// 新装：首次启动落盘「关」；之后配对、走完 onboarding 再调用也不变（幂等）。
     func testNewInstallDefaultsOffAndStaysOffAfterOnboarding() {
@@ -16,8 +16,7 @@ final class NotificationAskTests: XCTestCase {
         XCTAssertFalse(NotifyOnFailurePrefs(directory: tmp.url).enabled(), "新用户不能因为后来配对了就被当成老用户打开")
     }
 
-    /// 老用户升级、从没动过开关（没有文件）：保持升级前的默认「开」，不重置。
-    /// 反证：initIfAbsent 改成一律写 false，这里红。
+    /// 老用户升级、未改过开关时保留原默认「开」。
     func testUpgradedUserWithoutFileKeepsOldDefaultOn() {
         let tmp = TempDir()
         NotifyOnFailurePrefs(directory: tmp.url).initIfAbsent(existingUser: true)

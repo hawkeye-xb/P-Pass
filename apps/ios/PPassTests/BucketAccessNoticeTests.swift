@@ -3,8 +3,8 @@ import SwiftUI
 import XCTest
 @testable import PPass
 
-/// 10-29：选范围页按照片权限档多说一句。10-30：没有照片权限时不给选择，不说「没有找到照片」。
-/// #1811 起权限两态（产品口径）：完整授权 = 相册可自动备份；有限授权与拒绝统一成「相册未完整授权」，
+/// 选范围页按照片权限档多说一句。没有照片权限时不给选择，不说「没有找到照片」。
+/// 起权限两态（产品口径）：完整授权 = 相册可自动备份；有限授权与拒绝统一成「相册未完整授权」，
 /// 相册不进自动范围，文件夹照常，用户挑的几张只走「挑几张传」。
 /// 反证：`BucketScreen.notice(for:)` 把 `.partial` 映射成旧的可选状态，本条红。
 final class BucketAccessNoticeTests: XCTestCase {
@@ -14,7 +14,7 @@ final class BucketAccessNoticeTests: XCTestCase {
         XCTAssertEqual(BucketScreen.notice(for: .none), .noAccess)
     }
 
-    /// #1811 评审不变量：checked 里不能有看不见、无法取消的相册。
+    /// checked 里不能有看不见、无法取消的相册。
     /// 完整授权显示全部；未完整授权只显示当前 checked（已保存 + 本次未保存勾选），保证都能取消；
     /// none 时 albums() 为空，卡片为空。
     /// 反证：`visibleAlbums` 只按 saved 过滤（本次勾选的 b 会消失）或不筛直接全显示，对应断言红。
@@ -31,7 +31,7 @@ final class BucketAccessNoticeTests: XCTestCase {
                        "拒绝授权且 albums() 为空：一张都展示不了（编辑态相册部分由刷新清空）")
     }
 
-    /// #1961：来源卡外壳与勾选角标的视觉值必须来自设计 token（对齐 Android SourceCard / SelectBadge），
+    /// 来源卡外壳与勾选角标的视觉值必须来自设计 token：
     /// 相册卡与文件夹行角标都真实套用同一组视觉 token。
     /// 反证：删掉 `SourceCardChrome` / `SelectBadge` 会编译失败；把 paper/linen、ink/border、2pt/1pt、
     /// 22pt、borderStrong 1.5 改成别的值，对应断言红。
@@ -57,14 +57,14 @@ final class BucketAccessNoticeTests: XCTestCase {
         XCTAssertEqual(off.unselectedBorderWidth, 1.5, "未选角标 1.5pt 圈")
     }
 
-    /// #2067：从未添加文件夹时页面完全不出现文件夹区块；添加过后按需展示紧凑分组。
+    /// 从未添加文件夹时页面完全不出现文件夹区块；添加过后按需展示紧凑分组。
     func test_folder_section_visibility_is_on_demand() {
         XCTAssertFalse(BucketScreen.showsFolderSection(folders: []), "未添加文件夹时不展示文件夹区块")
         let folder = FolderSourceInfo(id: "f1", displayName: "Cam", available: true, count: 5)
         XCTAssertTrue(BucketScreen.showsFolderSection(folders: [folder]), "已有文件夹时按需展示")
     }
 
-    /// #2067：已选计数按相册权限档与可见性准确汇总，不把不可见或已移除来源虚算进去。
+    /// 已选计数按相册权限档与可见性准确汇总，不把不可见或已移除来源虚算进去。
     func test_selected_counts_respect_access_tier_and_folder_ids() {
         let a = AlbumBucket(id: "a", name: "A", count: 3, isCameraAlbum: false)
         let b = AlbumBucket(id: "b", name: "B", count: 4, isCameraAlbum: false)
@@ -89,7 +89,7 @@ final class BucketAccessNoticeTests: XCTestCase {
         XCTAssertEqual(noneEmptyCounts.folders, 0)
     }
 
-    /// #2067：底部主按钮摘要在中英文、单复数、首次「开始备份」与编辑「保存」各组合下保持清晰自然。
+    /// 底部主按钮摘要在中英文、单复数、首次「开始备份」与编辑「保存」各组合下保持清晰自然。
     func test_action_button_title_formats_selected_summary_in_both_languages() throws {
         let zhBundle = try XCTUnwrap(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj").flatMap(Bundle.init(path:)))
         let enBundle = try XCTUnwrap(Bundle.main.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:)))
@@ -131,7 +131,7 @@ final class BucketAccessNoticeTests: XCTestCase {
         )
     }
 
-    /// #1961 / #2067：未完整权限提示与新增范围区块文案在共享与 IOS 词表中双语齐全，
+    /// 未完整权限提示与新增范围区块文案在共享与 IOS 词表中双语齐全，
     /// 失效文件夹显性文案对齐「需要重新允许」/「Permission needed」。
     func test_shared_scope_copy_is_used_and_legacy_keys_are_gone() throws {
         let expected: [String: [String: String]] = [

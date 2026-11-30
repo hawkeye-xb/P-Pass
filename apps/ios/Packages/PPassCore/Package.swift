@@ -10,7 +10,7 @@ let package = Package(
     platforms: [.iOS(.v16), .macOS(.v13)],
     products: [
         .library(name: "PPassCore", targets: ["PPassCore"]),
-        // #340：BGTaskScheduler 的薄层（只在 iOS 上有内容；macOS host 上编成空模块，便于 `swift test`）。
+        // BGTaskScheduler 薄层：macOS host 上编译为空模块以支持 swift test。
         .library(name: "PPassBackgroundTasks", targets: ["PPassBackgroundTasks"]),
     ],
     targets: [

@@ -1,7 +1,7 @@
 import XCTest
 @testable import PPass
 
-/// #346：装进模拟器的这个包，版本号可判定。读的是**构建产物**的 Info.plist（Bundle.main），
+/// 装进模拟器的这个包，版本号可判定。读的是**构建产物**的 Info.plist（Bundle.main），
 /// 也就是「Stamp version」构建阶段真正写进去的值，不是源码里的占位。
 final class VersionStampTests: XCTestCase {
     private let v = AppVersion.current

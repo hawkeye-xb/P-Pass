@@ -2,11 +2,7 @@ import Foundation
 import XCTest
 @testable import PPassCore
 
-/// #1073 门禁：iOS 的控制流只认 `reason`，不许再按桌面发来的文案 key 判断。
-/// 扫 `apps/ios/Packages/*/Sources` 与 `apps/ios/PPass` 下的全部 Swift：
-///   - 读 `.msgKey`（线上字段只剩 v1 垫片用，模型本身在 `Proto/Messages.swift`，豁免）；
-///   - 拿 `"err.…"` 字面量做比较（`contains` / `hasPrefix` / `hasSuffix` / `==` / `case`）。
-/// 本机字典的查表（`DiagText.resolve("err.pair_expired")`、`PairNote.diagKey`）是显示，不是判断，不拦。
+/// 门禁测试：iOS 控制流只认 `reason`，不按桌面文案 key（`err.*` / `.msgKey`）作判断（字典查表展示除外）。
 final class WireTextGateTests: XCTestCase {
     static let patterns: [(name: String, regex: NSRegularExpression)] = [
         ("reads msgKey", try! NSRegularExpression(pattern: #"\.msgKey\b"#)),

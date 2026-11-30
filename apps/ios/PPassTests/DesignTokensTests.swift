@@ -3,7 +3,7 @@ import UIKit
 import XCTest
 @testable import PPass
 
-/// #344：iOS 设计 token 与 assets/design/tokens.json 同源。
+/// iOS 设计 token 与 assets/design/tokens.json 同源。
 ///
 /// 读的是**仓库里的源文件**（不是 bundle 里的副本），逐键对照生成物
 /// `PPass/Design/Tokens.generated.swift`。改了 tokens.json 却没重新生成 ⇒ 本测试红。
@@ -60,7 +60,7 @@ final class DesignTokensTests: XCTestCase {
         }
     }
 
-    /// #943：iOS 对 mobile-ui 的偏离只能登记在 tokens.json platforms.ios，且每条都有理由。
+    /// iOS 对 mobile-ui 的偏离只能登记在 tokens.json platforms.ios，且每条都有理由。
     /// 生成物里的覆盖清单与源文件逐键一致（漏生成 / 手改生成物都会红）。
     func testIosOverridesMatchSourceAndCarryReasons() throws {
         let url = RepoPaths.root.appendingPathComponent("assets/design/tokens.json")

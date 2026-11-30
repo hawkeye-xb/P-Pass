@@ -1,4 +1,4 @@
-// #340（IOS-14）：前台追赶 + BGProcessingTask 尽力而为的调度逻辑（系统注册之外的部分全在这里测）。
+// 前台补捞与后台唤醒调度逻辑测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -26,7 +26,7 @@ final class RecordingSubmitter: BackgroundTaskSubmitter, @unchecked Sendable {
 
 final class ForegroundCatchupTests: XCTestCase {
 
-    /// 验收 1（E2 一半）：回到前台 → 一轮带对账的补捞 → 新照片被传。
+    /// 回到前台发起一轮补捞并传完新照片。
     func testComingBackToTheForegroundCatchesUp() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -38,8 +38,7 @@ final class ForegroundCatchupTests: XCTestCase {
         XCTAssertEqual(rig.delivery.deliveredIds, [1])
     }
 
-    /// 验收 2：连续多次回前台只跑一轮（对位 Android 那条 KEEP 唯一任务）。
-    /// 反证：每次 resume 都发触发 → 引擎在跑完之后又因合并进来的 APP_FOREGROUND 多跑一轮（lease 申请 2 次），红。
+    /// 连续多次回前台合并成一轮补捞。
     func testRepeatedResumesCoalesceIntoOneRound() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -63,7 +62,7 @@ final class ForegroundCatchupTests: XCTestCase {
         await catchup.awaitSettled()
     }
 
-    /// 验收 5：暂停期间回前台不恢复消费（只重算待办）。
+    /// 暂停期间回前台不恢复消费（只重算待办）。
     func testAResumeWhilePausedDoesNotConsume() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -79,7 +78,7 @@ final class ForegroundCatchupTests: XCTestCase {
         XCTAssertEqual(pending, 1)
     }
 
-    /// 验收 4：Wi‑Fi 条件不满足时回前台 → 等待中（WIFI），不计失败、不申请租约。
+    /// Wi‑Fi 条件不满足时回前台 → 等待中（WIFI），不计失败、不申请租约。
     func testAResumeOnCellularWithWifiOnlyWaitsWithoutCounting() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)

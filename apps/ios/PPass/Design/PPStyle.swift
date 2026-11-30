@@ -1,18 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// 品牌语义层。
-///
-/// 组件用 SwiftUI 原生的（TabView / NavigationStack / List / SF Symbols / 系统转场），**设计语言是品牌基础、
-/// 与 Android 一致**：颜色只用 tokens.json 生成的 `PPColor`、字体只用 Manrope（正文 / UI）+ Newsreader（标题 / 结论句）、
-/// 界面只有浅色（Info.plist `UIUserInterfaceStyle=Light`，对位 Android `Theme.Material.Light`；扫码 / 看图 / 视频
-/// 这类 Android 用 `surface-dark` 的屏才是深色）。不使用系统语义色（tools/ios/check-no-color-literals.sh 守门）。
-/// 这里不写任何色值字面量（同一个脚本）。
+/// 品牌语义层：颜色只用 `PPColor`（禁止系统语义色与色值字面量，由 check-no-color-literals.sh 守门），
+/// 字体用 Manrope + Newsreader，全局浅色，仅扫码/看图使用深色面。
 
-/// 品牌字体。全部 `Font.custom(_, size:, relativeTo:)`，随 Dynamic Type 缩放。
-/// 字重对位 Android `PPFont`：Manrope Regular / Medium / Bold，Newsreader Regular / Medium / SemiBold。
+/// 品牌字体，全部随 Dynamic Type 缩放。
 enum PPFont {
-    /// 品牌字体的 PostScript 名（tools/ios/prepare-fonts.py 生成的字体文件，Info.plist UIAppFonts 注册）。
+    /// PostScript 名（与 Info.plist UIAppFonts 注册一致）。
     static let faces = [
         "Newsreader-Regular", "Newsreader-Medium", "Newsreader-SemiBold",
         "Manrope-Regular", "Manrope-Medium", "Manrope-Bold",
@@ -43,27 +37,21 @@ enum PPFont {
     static var footnote: Font { sans(13, relativeTo: .footnote) }
     static var caption: Font { sans(12, relativeTo: .caption) }
     static var captionBold: Font { sans(12, .bold, relativeTo: .caption) }
-    /// 等宽（诊断细节 / 配对串）：Manrope 没有等宽，退到系统等宽，只用于代码样的文本。
     static var mono: Font { .system(.body, design: .monospaced) }
     static var monoSmall: Font { .system(.footnote, design: .monospaced) }
-    /// 配对验证码（6 位数字，3 + 3）：配对页最大一级，系统等宽 largeTitle 档粗体，随系统字号缩放。
     static var pairCode: Font { .system(.largeTitle, design: .monospaced).weight(.bold) }
     static var headline: Font { serif(18, relativeTo: .headline) }
     static var title3: Font { serif(24, relativeTo: .title3) }
     static var title2: Font { serif(30, relativeTo: .title2) }
     static var largeTitle: Font { serif(36, relativeTo: .largeTitle) }
-    /// 首页英雄数字与「/ N 张」：Android 是 Newsreader **Regular**（不是 semibold），字号走 tokens.json mobile-ui。
     static var heroNumber: Font { serif(PPUI.TextSize.heroNumber, .regular, relativeTo: .largeTitle) }
     static var heroOfN: Font { serif(PPUI.TextSize.heroOfN, .regular, relativeTo: .headline) }
-    /// 首页卡片（引导 / 故障 / 失联 / 重新清点）：Android 标题是无衬线粗体、不是衬线大字；iOS 字号见 platforms.ios。
     static var cardTitle: Font { sans(PPUI.TextSize.cardTitle, .bold, relativeTo: .headline) }
     static var cardBody: Font { sans(PPUI.TextSize.cardBody) }
     static var statusLine: Font { sans(PPUI.TextSize.statusLine, relativeTo: .footnote) }
     static func brand(_ size: CGFloat, relativeTo style: Font.TextStyle = .largeTitle) -> Font { serif(size, relativeTo: style) }
 
-    /// 纯图标字号 token：SF Symbols 只取字体的点值与粗细，不取品牌字形。用于封面占位、勾选角标、
-    /// 播放标记这类固定容器里的装饰图标，按容器固定、不随 Dynamic Type 放大；业务视图只许引用具名 token，
-    /// 禁止传裸点值（由 M.4 门禁拦截）。
+    /// 固定容器内的装饰图标字号 token，不随 Dynamic Type 放大；业务视图禁止传裸点值（M.4 门禁拦截）。
     static let iconPlay: Font = icon(10, .bold)
     static let iconCheckSmall: Font = icon(11, .bold)
     static let iconBadge: Font = icon(13, .semibold)
@@ -76,7 +64,7 @@ enum PPFont {
     }
 }
 
-/// 压在深色面（surface-dark）上的次级文字：paper 62%（Android `PPColor.PaperDim`，与 tokens.json 同源的 paper 叠透明度）。
+/// 深色面上的次级文字（paper 62%）。
 extension PPColor {
     static let paperDim = PPColor.paper.opacity(0.62)
 }
@@ -85,8 +73,7 @@ extension PPUI.Layout {
     static let heroProgressRowMinHeight: CGFloat = 50
 }
 
-/// 全局 UIKit 外观：导航栏 / Tab 栏 / 分段控件的颜色与字体取 token（SwiftUI 的 `toolbarBackground` 管背景，
-/// 字体与分段控件只有 UIKit appearance 能管）。在 App 启动时调一次。
+/// 全局 UIKit 外观（SwiftUI 的 toolbarBackground 不管字体与分段控件，需启动时设一次）。
 enum PPAppearance {
     static func install() {
         let paper = UIColor(PPColor.paper), ink = UIColor(PPColor.ink)
@@ -124,16 +111,13 @@ enum PPAppearance {
     }
 }
 
-/// 触感反馈。`sensoryFeedback` 是 iOS 17+，最低 iOS 16，所以直接用 UIKit 生成器（两个版本都可用）。
+/// 触感反馈：使用 UIKit 生成器以兼容 iOS 16（`sensoryFeedback` 需 iOS 17+）。
 enum Haptics {
     static func selection() { UISelectionFeedbackGenerator().selectionChanged() }
     static func success() { UINotificationFeedbackGenerator().notificationOccurred(.success) }
     static func failure() { UINotificationFeedbackGenerator().notificationOccurred(.error) }
 }
 
-/// 主 / 次 / 危险按钮（Android `PPButton`）：圆角 20、Manrope Bold；主 = ink 底 paper 字，
-/// 次 = paper 底 + 1.5 border-strong 描边 + ink-60 字，危险 = act 底。二选一的两个按钮同组件、同高、等宽（tokens.json）。
-/// 高度 / 字号默认 56 / 17；Android 在引导与选相册页用更大的（60/18、64/19），调用处按 Android 传。
 struct PPButton: View {
     enum Kind { case main, quiet, danger }
     let title: String
@@ -148,7 +132,6 @@ struct PPButton: View {
             Text(title)
                 .font(PPFont.sans(fontSize, .bold))
                 .multilineTextAlignment(.center)
-                // 长文案不顶到按钮边（欢迎页英文主按钮）；左右内边距用现有的按钮左右内边距 token。
                 .padding(.horizontal, PPUI.Layout.chipPaddingX)
                 .frame(maxWidth: .infinity, minHeight: height)
         }
@@ -167,7 +150,7 @@ struct PPButtonStyle: ButtonStyle {
             .background(background(configuration.isPressed), in: RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous)
-                    .stroke(kind == .quiet ? PPColor.borderStrong : Color.clear, lineWidth: 1.5) // Android OutlinedButton 1.5
+                    .stroke(kind == .quiet ? PPColor.borderStrong : Color.clear, lineWidth: 1.5)
             )
             .opacity(isEnabled ? 1 : 0.5)
     }
@@ -181,7 +164,6 @@ struct PPButtonStyle: ButtonStyle {
     }
 }
 
-/// 行内的次级小按钮（暂停 / 继续、重试）：paper 底 + border-strong 描边 + ink 字（Android HeroSecondaryButton），高度随字。
 struct PPChipButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
@@ -196,14 +178,12 @@ struct PPChipButtonStyle: ButtonStyle {
     }
 }
 
-/// 居中的整屏提示（空态 / 加载态 / 错误态共用的形状）。
 struct PPStateMessage: View {
     let text: String
     var symbol: String?
     var loading = false
     var actionTitle: String?
     var action: (() -> Void)?
-    /// 深色面（扫码 / 看图）上用 paper 系文字。
     var onDark = false
 
     var body: some View {
@@ -213,7 +193,6 @@ struct PPStateMessage: View {
             } else if let symbol {
                 Image(systemName: symbol).font(.largeTitle).foregroundStyle(onDark ? PPColor.paperDim : PPColor.ink40)
             }
-            // 文字 ink40（Android PhotosScreen `Center`）。
             Text(text).font(PPFont.body).foregroundStyle(onDark ? PPColor.paperDim : PPColor.ink40).multilineTextAlignment(.center)
             if let actionTitle, let action {
                 Button(actionTitle, action: action).buttonStyle(PPChipButtonStyle())
@@ -224,7 +203,6 @@ struct PPStateMessage: View {
     }
 }
 
-/// 屏内浮出的短提示（保存成功 / 失败）：ink 胶囊 + paper 字，约 2 秒自动消失。
 struct PPToast: ViewModifier {
     @Binding var text: String?
 
@@ -249,7 +227,6 @@ struct PPToast: ViewModifier {
     }
 }
 
-/// 进度条：hairline 轨道 + 含义色填充（Android 同款，不用系统 ProgressView 的灰轨）。
 struct PPProgressBar: View {
     let value: Double
     let total: Double
@@ -269,7 +246,6 @@ struct PPProgressBar: View {
     }
 }
 
-/// 行内分隔线（token divider）。
 struct PPDivider: View {
     var body: some View { Rectangle().fill(PPColor.divider).frame(height: 1) }
 }
@@ -277,9 +253,7 @@ struct PPDivider: View {
 extension View {
     func ppToast(_ text: Binding<String?>) -> some View { modifier(PPToast(text: text)) }
 
-    /// 原生 `List` / `Form` 套品牌：paper 底、分隔线 hairline、文字 ink。
-    /// 行底色**不在这里**：`listRowBackground` 挂在 List 上不会传给各行（iOS 26 实测，行仍是系统白 #FFFFFF），
-    /// 必须挂在 Section 或行上——用 `ppTinted(_:)`。
+    /// 原生 `List` 套品牌：行底色须用 `ppTinted(_:)` 挂在 Section 或行上，挂在 List 上不会下传（iOS 26 实测）。
     func ppList() -> some View {
         self.font(PPFont.body)
             .scrollContentBackground(.hidden)
@@ -289,24 +263,19 @@ extension View {
             .tint(PPColor.ink)
     }
 
-    /// 导航栏（与 Tab 栏）底色取 paper；字体 / 分隔线在 `PPAppearance`。
     func ppNavBar() -> some View {
         self.toolbarBackground(PPColor.paper, for: .navigationBar)
             .toolbarBackground(.visible, for: .navigationBar)
     }
 
-    /// 整页 paper 底 + 默认前景 ink（不让系统 label 色漏进来）。
     func ppScreen(_ fill: Color = PPColor.paper) -> some View {
         self.foregroundStyle(PPColor.ink)
             .background(fill.ignoresSafeArea())
     }
 
-    /// 列表行的含义色淡底（token 的 *-bg）。挂在 Section 上对整组生效。
     func ppTinted(_ bg: Color?) -> some View { listRowBackground(bg ?? PPColor.linen) }
 
-    /// 首页 / 存储电脑页卡片的间距对位 Android（tokens.json mobile-ui.layout：顶部 14、卡间 18）。
-    /// 原生 insetGrouped 默认是顶部 35、卡间 35——那是给分组标题留的位置，首页没有分组标题。
-    /// `listSectionSpacing` / `contentMargins` 是 iOS 17+；iOS 16 退回系统默认间距（只是松一些，不影响内容）。
+    /// 卡片间距对齐品牌布局（`listSectionSpacing` / `contentMargins` 需 iOS 17+，iOS 16 退回默认间距）。
     @ViewBuilder func ppCardSpacing() -> some View {
         if #available(iOS 17, *) {
             self.listSectionSpacing(PPUI.Layout.cardGap)

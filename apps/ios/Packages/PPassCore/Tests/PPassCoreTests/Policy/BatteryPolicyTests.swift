@@ -1,4 +1,4 @@
-// #980：电量低阈值与 Android 同口径（`isBatteryLow`：未插电且 ≤ 15%；与 WorkManager requiresBatteryNotLow 一致）。
+// 低电量阈值（未插电且 ≤ 15%）测试。
 import XCTest
 @testable import PPassCore
 
@@ -14,7 +14,7 @@ final class BatteryPolicyTests: XCTestCase {
         XCTAssertFalse(BatteryPolicy.isLow(level: 0.16, unplugged: true))
     }
 
-    /// 旧阈值 20% 下的 15–20% 区间不再算低（#980 的现象）。
+    /// 15–20% 区间不算低电量。
     func testBetweenFifteenAndTwentyIsNotLow() {
         for pct in 16...20 { XCTAssertFalse(BatteryPolicy.isLow(level: Float(pct) / 100, unplugged: true), "\(pct)%") }
     }

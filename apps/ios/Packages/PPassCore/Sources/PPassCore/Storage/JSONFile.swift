@@ -1,8 +1,4 @@
-// 小 JSON 文件的读写（对位 Android 各 store 的 `tmp + rename`）：
-//   - 写：`Data.write(options: .atomic)` = 唯一临时文件 + rename（MOB-102 的教训：固定 `.tmp` 名两个写者会互相踩）；
-//   - 读：文件不在 → 默认值；读出来解不开（损坏 / 半截）→ 默认值，**并记一行日志**（Android 静默 getOrDefault，
-//     值的语义一致；多记一行是为了不静默）。
-// 同一进程里所有 JSON store 共用一把锁：读-改-写不交错（#540 的教训：两个线程写同一份文件）。
+// 小 JSON 文件的原子读写：使用 Data.write(.atomic) 防并发踩踏；读取损坏时记日志并回退默认值；全进程共用一把锁防交错写。
 import Foundation
 
 enum JSONFile {
@@ -42,7 +38,7 @@ enum JSONFile {
     }
 }
 
-/// Android `JSONObject` 风格的取值：类型不对按「没有这个键」处理（kotlinx `booleanOrNull` 的对位）。
+/// 类型不匹配时按缺键处理。
 extension Dictionary where Key == String, Value == Any {
     func bool(_ key: String) -> Bool? {
         guard let n = self[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }

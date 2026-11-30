@@ -33,7 +33,7 @@ private final class ScriptedTransport: CtrlTransport, @unchecked Sendable {
     }
 }
 
-/// #969 / #970：配对记录的写盘与「已是成员」快路径（#1116 N1 起只对本机配对完成过的电脑走快路径）。
+/// 配对记录的写盘与「已是成员」快路径。
 final class PairingWiringTests: XCTestCase {
     private var dir: URL!
     private var link = ""
@@ -67,7 +67,7 @@ final class PairingWiringTests: XCTestCase {
                     onDisconnect: onDisconnect, logger: LogSink(), localNodeId: { PairFixtures.phoneNode }, crypto: FakePairCrypto())
     }
 
-    /// 走完验证码交换的正常配对（#1118）、电脑同意：新电脑（#1116 N1 起不走成员快路径）的必经之路。
+    /// 走完验证码交换的正常配对、电脑同意：新电脑的必经之路。
     private func acceptedPairing(pairingId: String) throws -> ScriptedTransport {
         ScriptedTransport([
             Methods.hello: try .ok(Hello(capabilities: [PairVerdictLoop.statusCapability], deviceName: "Mac")),
@@ -83,7 +83,7 @@ final class PairingWiringTests: XCTestCase {
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("pairing.json"), withIntermediateDirectories: false)
     }
 
-    // MARK: PairingStore（#969）
+    // MARK: PairingStore
 
     func test_save_throws_when_the_file_cannot_be_written() throws {
         let store = PairingStore(root: dir)
@@ -120,13 +120,13 @@ final class PairingWiringTests: XCTestCase {
         let outcome = await makePairing(transport, store: store, onboarded: { _ in true }) { _, _ in paired += 1; return false }
             .pair(code: link)
         guard case .failed(let diagnostic, let kind) = outcome else { return XCTFail("写盘失败应当配对失败，实际 \(outcome)") }
-        // #1264：屏幕上只有本机的说明；系统错误原文只在诊断里。10-29 文案：「加入失败」+ pair_save_failed 那一页。
+        // 屏幕上只有本机的说明；系统错误原文只在诊断里。文案：「加入失败」+ pair_save_failed 那一页。
         XCTAssertEqual(kind, .saveFailed)
         XCTAssertTrue(diagnostic.contains("pairing.json"), diagnostic)
         XCTAssertEqual(paired, 0, "没落盘就不能触发 onPaired")
     }
 
-    /// 10-29 文案 B7：扫到的不是 P-Pass 配对码 → 单独一页（标题 not_a_code，无正文），不套「无法连接电脑」；不拨号、不写盘。
+    /// 扫到的不是 P-Pass 配对码 → 单独一页（标题 not_a_code，无正文），不套「无法连接电脑」；不拨号、不写盘。
     func test_not_a_pairing_code_is_its_own_page() async throws {
         let store = PairingStore(root: dir)
         var paired = 0
@@ -141,7 +141,7 @@ final class PairingWiringTests: XCTestCase {
     func test_accepted_path_also_fails_when_persisting_fails() async throws {
         let store = PairingStore(root: dir)
         try blockPairingFile()
-        // 走完验证码交换的正常路径（#1118）：confirm_b 验过之后写盘失败 → 配对失败、不报已配对。
+        // 走完验证码交换的正常路径：confirm_b 验过之后写盘失败 → 配对失败、不报已配对。
         let transport = ScriptedTransport([
             Methods.hello: try .ok(Hello(capabilities: [PairVerdictLoop.statusCapability], deviceName: "Mac")),
             Methods.pairRequest: try .ok(PairSubmitted(accepted: true, requestId: "r1", ttlMs: 60_000)),
@@ -155,7 +155,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertEqual(paired, 0)
     }
 
-    /// #982：「这台电脑以前连过吗」必须在 onPaired 把它标成连过**之前**定。之前顺序反了，firstTime 恒为 false，
+    /// 「这台电脑以前连过吗」必须在 onPaired 把它标成连过**之前**定。之前顺序反了，firstTime 恒为 false，
     /// 首次配对既进不了选相册、也进不了完成页（后台备份的选择因此不可达）。
     /// 反证：把 `known` 改回在 save 之后求值，本条红。
     func test_first_time_is_decided_before_onPaired_marks_the_desktop() async throws {
@@ -184,7 +184,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertEqual(knownSeenByOnPaired, true)
     }
 
-    // MARK: #1323 配对后分流的判据（ADR 结论 3，两端同名同义）：连过 = 有记录 && 这台电脑的范围非空
+    // MARK: 配对后分流的判据：连过 = 有记录 && 这台电脑的范围非空
 
     /// 真实的记录文件与按 nodeId 的范围文件，经 `LiveBackend.knownDesktopCheck`（`ports()` 交给 LivePairing 的同一个闭包）。
     /// 反证：`knownDesktopCheck` 改回只看记录（`onboarded.wasOnboarded`），「有记录无范围」红。
@@ -237,7 +237,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertEqual(paired?.pairingId, "e9")
     }
 
-    /// #1116 N1：没配对过的电脑自称「你已是成员」——不采信、不落配对，转去走验证码（这里脚本没有 pair.request，
+    /// 没配对过的电脑自称「你已是成员」——不采信、不落配对，转去走验证码（这里脚本没有 pair.request，
     /// 所以停在失败）。反证：去掉 `known ?` 这道门，伪造的成员回复会被存成配对，`XCTAssertNil` 红。
     func test_unknown_desktop_claiming_membership_is_not_trusted() async throws {
         let store = PairingStore(root: dir)
@@ -249,7 +249,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertNil(store.load())
     }
 
-    // MARK: 换新电脑清旧的后台备份意图写失败（#1039，对位 Android）
+    // MARK: 换新电脑清旧的后台备份意图写失败
 
     /// 偏好放在单独的目录里，改成只读（0o500：能读、建不出原子写的临时文件）——配对文件所在目录照常可写。
     private func readOnlyPrefs(requested: Bool) throws -> (AutoBackupPrefs, URL) {
@@ -297,7 +297,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertFalse(prefs.requested())
     }
 
-    // MARK: 快路径 hello 失败（#970）
+    // MARK: 快路径 hello 失败
 
     func test_member_fast_path_hello_failure_falls_back_to_pairing_without_saving_empty_pairing_id() async throws {
         let store = PairingStore(root: dir)
@@ -313,7 +313,7 @@ final class PairingWiringTests: XCTestCase {
                        "第二次 hello 来自正常配对流程——证明确实落回了配对")
     }
 
-    /// #1052 E2 三种情况（成员见 test_member_fast_path_saves_name_and_pairing_id_when_hello_succeeds）。
+    /// 三种情况（成员见 test_member_fast_path_saves_name_and_pairing_id_when_hello_succeeds）。
     /// 非成员：未配对的电脑 hello 只回能力握手，不带 pairing_id → 走正常配对，且绝不再调 backup.begin。
     func test_non_member_hello_without_pairing_id_goes_through_normal_pairing() async throws {
         let store = PairingStore(root: dir)
@@ -355,7 +355,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertEqual(transport.calls.prefix(2), [Methods.hello, Methods.hello])
     }
 
-    /// #1117：协议 v3 起旧配对作废；`pairing.json` 还是 `pairingEpoch` 旧键 → 按未配对处理（不迁移）。
+    /// 协议 v3 起旧配对作废；`pairing.json` 还是 `pairingEpoch` 旧键 → 按未配对处理（不迁移）。
     func test_legacy_pairing_json_with_epoch_key_is_treated_as_not_paired() throws {
         let legacy = #"{"daemonNodeId":"n","peerToken":"t","storageDeviceName":"Mac","pairedAt":1,"pairingEpoch":"e1","lost":false}"#
         try legacy.write(to: dir.appendingPathComponent("pairing.json"), atomically: true, encoding: .utf8)
@@ -371,7 +371,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertNil(store.load())
     }
 
-    // MARK: 主动断开（#956 关闭裁决：尽力通知一次，之后什么都不做；#1239：通知在后台发，断开不等它）
+    // MARK: 主动断开
 
     /// 电脑不可达：只试一次，配对照样清；清完之后存储根里没有任何文件还带着这台电脑的 peerToken——
     /// 回前台 / 网络恢复 / 重启时就没有任何东西能拿来再连它。
@@ -406,7 +406,7 @@ final class PairingWiringTests: XCTestCase {
         XCTAssertTrue(cleared)
     }
 
-    // MARK: 引擎接线（#967 / #966）
+    // MARK: 引擎接线
 
     /// 引擎一侧看到 hello 宣布的代号与本地不一致 = pairing_mismatch：按被拒处理（记 PairingLoss → 被拒即清理），不再把新代号写回记录。
     /// 反证：改回「把宣布的代号写进 pairing.json」，记录被改写、PairingLoss 不触发，两条断言红。

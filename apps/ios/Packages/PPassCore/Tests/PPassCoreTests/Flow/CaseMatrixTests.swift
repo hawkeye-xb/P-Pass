@@ -1,13 +1,11 @@
-// #339：04-case-matrix 里还没有被引擎 / 端口测试直接覆盖的那些行，各一条（方法名以矩阵 ID 开头）。
-// 全部 63 行（含已废弃）与仅 iOS 的 I 组怎么落到测试 / 变体登记，见 CaseMatrixCoverageTests 的注册表。
+// 补充覆盖 04-case-matrix 尚未在其它测试覆盖的行（注册表在 CaseMatrixCoverageTests）。
 import Foundation
 import XCTest
 @testable import PPassCore
 
 final class CaseMatrixTests: XCTestCase {
 
-    /// O-04：已确认的照片被编辑（内容 H1 → H2）→ 按新版本新建一行传到已确认；H1 那一行仍是已确认。
-    /// 反证：只按 media id 判重（不看版本）→ H2 不传，红；改写 H1 那一行 → 红。
+    /// O-04：已确认照片编辑后（H1 → H2）新建一行传到已确认，旧行保持已确认。
     func testO04_anEditedConfirmedPhotoIsSentAgainOnANewRowAndTheOldRowStaysConfirmed() async throws {
         let rig = try Rig()
         var p = rig.photo(1, generation: 1, content: "H1")
