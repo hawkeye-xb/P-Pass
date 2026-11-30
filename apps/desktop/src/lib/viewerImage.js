@@ -1,52 +1,68 @@
-// 图片大图加载编排：按真实 media_type 组 data URL，解码失败回退 1024 缩略图。
-import { loadVideoThumbnail } from "./viewerVideo.js";
+import { directThumbUrl } from "./thumbLoader.js";
 
-// 安全边界：只接受 image/<子类型> MIME，防止任意字符（如 `;`、`,`）注入 data URL。
-const IMAGE_MIME = /^image\/[a-z0-9][a-z0-9.+-]*$/;
+// 按需解码超过 5 秒会先返回占位；十分钟负缓存不在本次打开时等待。
+const GENERATION_WAIT_MS = 5000;
 
-/** `asset.original` 回复 → data URL；media_type 缺失/不合法（旧 daemon）按 jpeg。 */
-export function originalDataUrl(o) {
-  const mt = String(o?.media_type ?? "").toLowerCase();
-  const type = IMAGE_MIME.test(mt) ? mt : "image/jpeg";
-  return `data:${type};base64,${o.data_base64}`;
-}
+export function createImageViewer({ call, convertFileSrc, onChange, scheduleRetry }, hash) {
+  const full = directThumbUrl(convertFileSrc, hash, 1440);
+  const legacy = directThumbUrl(convertFileSrc, hash, 1024);
+  let active = true;
+  let frame = null;
+  let cancelRetry;
+  let generating = false;
+  let legacyReady = false;
 
-/**
- * 打开图片大图：asset.original 成功给原图；失败（含超过上限、视频等
- * daemon 返回 NotFound）→ thumb.get 1024；都失败才 failed。每步过 isCancelled 闸。
- *
- * @returns {Promise<{kind:"original"|"thumb", src:string}|{kind:"failed"}|{kind:"cancelled"}>}
- */
-export async function loadImageViewer(deps, { hash }) {
-  const { call, isCancelled } = deps;
-  try {
-    const o = await call("asset.original", { hash });
-    if (isCancelled()) return { kind: "cancelled" };
-    return { kind: "original", src: originalDataUrl(o) };
-  } catch (_) {
-    if (isCancelled()) return { kind: "cancelled" };
-    return loadVideoThumbnail(deps, { hash });
+  function show(kind, src) {
+    frame = { kind, src };
+    onChange(frame);
   }
-}
 
-/**
- * `<img>` onerror：当前显示的是原图 → 回退缩略图；已经是缩略图（或已失败）
- * → failed，不再循环。isActive 防止旧 viewer 的迟到错误覆盖新 viewer。
- *
- * @returns {Promise<{kind:"thumb", src:string}|{kind:"failed"}|{kind:"ignored"}>}
- */
-export async function handleImageError({
-  call,
-  hash,
-  showingOriginal,
-  isActive,
-}) {
-  if (!isActive()) return { kind: "ignored" };
-  if (!showingOriginal) return { kind: "failed" };
-  const r = await loadVideoThumbnail(
-    { call, isCancelled: () => !isActive() },
-    { hash },
-  );
-  if (r.kind === "cancelled") return { kind: "ignored" };
-  return r;
+  async function generate(mayRetry) {
+    let reply;
+    try {
+      reply = await call("thumb.get", { hash, size: 1440 });
+    } catch (_) {
+      // 后台不可用时已有 1024 仍可读取。
+    }
+    if (!active) return;
+    if (reply?.placeholder === false) {
+      generating = false;
+      show("generated", full);
+    } else if (mayRetry && reply?.placeholder && reply.retry_after_ms > 0 &&
+               reply.retry_after_ms <= GENERATION_WAIT_MS) {
+      cancelRetry = scheduleRetry(reply.retry_after_ms, () => {
+        if (active) return generate(false);
+      });
+    } else {
+      generating = false;
+      if (frame.kind === "loading") show("failed");
+    }
+  }
+
+  return {
+    load() {
+      if (full) show("initial", full);
+      else show("failed");
+    },
+    onLoad(loaded) {
+      if (active && frame === loaded && frame.kind === "legacy") legacyReady = true;
+    },
+    onError(failed) {
+      if (!active || frame !== failed) return;
+      if (frame.kind === "initial") {
+        generating = true;
+        if (legacy) show("legacy", legacy);
+        else show("loading");
+        return generate(true);
+      }
+      if (frame.kind === "generated" && legacyReady) show("legacy", legacy);
+      else if (frame.kind === "legacy" || frame.kind === "generated") {
+        show(generating ? "loading" : "failed");
+      }
+    },
+    dispose() {
+      active = false;
+      cancelRetry?.();
+    },
+  };
 }

@@ -39,6 +39,8 @@
   import Wizard from "./Wizard.svelte";
   import WizardWindows from "./WizardWindows.svelte";
   import PhotoThumb from "./lib/PhotoThumb.svelte";
+  import PhotoAlbums from "./lib/PhotoAlbums.svelte";
+  import AlbumPicker from "./lib/AlbumPicker.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Card } from "$lib/components/ui/card";
   import { Dialog } from "$lib/components/ui/dialog";
@@ -85,7 +87,7 @@
     handleVideoError,
     handleVideoLoadedMetadata,
   } from "./lib/viewerVideo.js";
-  import { loadImageViewer, handleImageError } from "./lib/viewerImage.js";
+  import { createImageViewer } from "./lib/viewerImage.js";
   import { t, errText, errMessage, errCodeLine, errKey, offersServiceRestart, getLocale, readLangPref, applyLangPref } from "./lib/i18n.js";
 
   // icon 仅在 <1080px 收起态显示，展开态只显示 label。
@@ -866,6 +868,7 @@
   function onDaemonEvent(ev) {
     const name = ev?.payload?.event;
     if (!name) return;
+    if (name === "albums.changed" || name === "timeline.invalidated") albumsRevision++;
     if (
       name === "activity.appended" ||
       name === "device.changed" ||
@@ -884,6 +887,7 @@
   }
 
   function onServiceBackOnline() {
+    albumsRevision++;
     if (photos.length > 0) syncPhotosWallIncremental();
     else resetPhotosWall();
     // 驱动停服期间失败的缩略图格子在可见时重取一次（不重建墙 DOM）。
@@ -944,7 +948,7 @@
       let reachedEnd = false;
       const cap = held + PHOTOS_PAGE_SIZE;
       while (fresh.length < cap) {
-        const r = await call("timeline.page", { cursor, limit: PHOTOS_PAGE_SIZE });
+        const r = await fetchPhotoPage(cursor);
         const items = r.items ?? [];
         fresh.push(...items);
         cursor = r.next ?? null;
@@ -1138,7 +1142,35 @@
       : null
   );
   const PHOTOS_PAGE_SIZE = 60;
+  let photoView = $state("all");
+  let photoDevice = $state("");
+  let albumsRevision = $state(0);
+  let albumPickerOpen = $state(false);
   let photos = $state([]);
+
+  function fetchPhotoPage(cursor) {
+    return call("timeline.page", { cursor, limit: PHOTOS_PAGE_SIZE, ...(photoDevice ? { device_id: photoDevice } : {}) });
+  }
+
+  function selectPhotoDevice(event) {
+    photoDevice = event.currentTarget.value;
+    resetPhotosWall();
+  }
+
+  function confirmAlbumDelete(name) {
+    return confirmDialog(t("ui.album_delete_body", { name }), {
+      title: t("ui.album_delete"), kind: "warning", okLabel: t("ui.album_delete"),
+    });
+  }
+
+  function warnAlbumSnapshot() {
+    flashMessage(t("ui.album_snapshot_pending"), "warning");
+  }
+
+  function onAlbumAdded(added) {
+    albumsRevision++;
+    flashMessage(t(added ? "ui.album_added" : "ui.album_already_added"));
+  }
   let photosNext = $state(null);
   let photosLoading = $state(false);
   let photosLoaded = $state(false);
@@ -1146,8 +1178,9 @@
   let sentinelEl = $state(null);
   let photoViewer = $state(null);
   let viewerSrc = $state(null);
-  let viewerSrcIsOriginal = $state(false);
-  let viewerPath = $state(null);
+  let imageFrame = $state.raw(null);
+  let imageViewer;
+  let viewerHasOriginal = $state(false);
   let viewerVideoSrc = $state(null);
   let viewerFailed = $state(false);
   let viewerVideoGen = 0; // 不可变代际快照，防迟到 video 错误覆盖新 viewer
@@ -1158,7 +1191,7 @@
     photosLoading = true;
     const gen = photosGen;
     try {
-      const r = await call("timeline.page", { cursor: photosNext, limit: PHOTOS_PAGE_SIZE });
+      const r = await fetchPhotoPage(photosNext);
       if (gen !== photosGen) return;
       photos = photos.concat(r.items ?? []);
       photosNext = r.next ?? null;
@@ -1171,11 +1204,11 @@
   }
 
   $effect(() => {
-    if (page !== "photos") return;
+    if (page !== "photos" || photoView !== "all") return;
     if (!photosLoaded && !photosLoading) {
       photosLoading = true;
       const gen = photosGen;
-      call("timeline.page", { cursor: null, limit: PHOTOS_PAGE_SIZE })
+      fetchPhotoPage(null)
         .then((r) => {
           if (gen !== photosGen) return;
           photos = r.items ?? [];
@@ -1248,8 +1281,9 @@
   $effect(() => {
     const v = photoViewer;
     viewerSrc = null;
-    viewerSrcIsOriginal = false;
-    viewerPath = null;
+    imageFrame = null;
+    albumPickerOpen = false;
+    viewerHasOriginal = false;
     viewerVideoSrc = null;
     viewerVideoToken = null;
     viewerFailed = false;
@@ -1270,7 +1304,7 @@
         );
         if (isCancelled()) return;
         if (r.kind === "video") {
-          viewerPath = r.path;
+          viewerHasOriginal = true;
           viewerVideoSrc = r.src;
         } else if (r.kind === "thumb") {
           viewerSrc = r.src;
@@ -1279,47 +1313,33 @@
         }
       })();
     } else {
-      (async () => {
-        const r = await loadImageViewer({ call, isCancelled }, { hash: v.hash });
-        if (!cancelled && (r.kind === "original" || r.kind === "thumb")) {
-          viewerSrcIsOriginal = r.kind === "original";
-          viewerSrc = r.src;
-        }
-        try {
-          const p = await call("asset.path", { hash: v.hash });
-          if (!cancelled) viewerPath = p.path;
-        } catch (_) {}
-      })();
+      imageViewer = createImageViewer({
+        call,
+        convertFileSrc,
+        onChange: (frame) => { imageFrame = frame; },
+        scheduleRetry: (ms, retry) => {
+          const timer = setTimeout(retry, ms);
+          return () => clearTimeout(timer);
+        },
+      }, v.hash);
+      imageViewer.load();
+      call("asset.path", { hash: v.hash }).then((result) => {
+        if (!cancelled) viewerHasOriginal = !!result.path;
+      }).catch(() => {});
     }
     return () => {
       cancelled = true;
+      imageViewer?.dispose();
+      imageViewer = null;
     };
   });
 
-  async function revealPhotoInFinder() {
-    if (!viewerPath || !photoViewer) return;
+  async function originalAction(command, errorKey) {
+    if (!viewerHasOriginal || !photoViewer) return;
     try {
-      await invoke("reveal_asset", { hash: photoViewer.hash });
+      await invoke(command, { hash: photoViewer.hash });
     } catch (e) {
-      flashError(e, "ui.reveal_failed");
-    }
-  }
-
-  async function onViewerImgError(event) {
-    const hash = event?.currentTarget?.dataset?.imgHash;
-    if (!hash) return;
-    const r = await handleImageError({
-      call,
-      hash,
-      showingOriginal: viewerSrcIsOriginal,
-      isActive: () => photoViewer?.hash === hash,
-    });
-    if (r.kind === "thumb") {
-      viewerSrcIsOriginal = false;
-      viewerSrc = r.src;
-    } else if (r.kind === "failed") {
-      viewerSrc = null;
-      viewerFailed = true;
+      flashError(e, errorKey);
     }
   }
 
@@ -1328,7 +1348,6 @@
     const r = out.result;
     if (r.kind === "thumb") {
       viewerVideoSrc = null;
-      viewerSrcIsOriginal = false;
       viewerSrc = r.src;
     } else {
       viewerFailed = true;
@@ -1818,42 +1837,64 @@
             </div>
             <div class="flex flex-none items-center gap-[10px]">
               <Button variant="secondary" class="mt-[2px] flex-none" onclick={openLibrary}>{t("ui.photos_open_library")}</Button>
-              <Button variant="secondary" class="mt-[2px] flex-none" onclick={resetPhotosWall}>
-                {photosLoading ? t("ui.photos_refreshing") : t("ui.photos_refresh")}
+              <Button variant="secondary" class="mt-[2px] flex-none" onclick={() => photoView === "albums" ? albumsRevision++ : resetPhotosWall()}>
+                {photoView === "all" && photosLoading ? t("ui.photos_refreshing") : t("ui.photos_refresh")}
               </Button>
             </div>
           </div>
-          <Card class="min-h-0 flex-1 overflow-y-auto text-[16px]">
-            {#if photosLoaded && photos.length === 0}
-              <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_empty")}</p>
-            {:else if !photosLoaded}
-              <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_loading")}</p>
-            {:else}
-              {#each photoGroups as g (g.key)}
-                <h3 class="mt-[14px] mb-[8px] text-[13px] font-semibold text-ink-60 first:mt-0">{g.label}</h3>
-                <div class="grid grid-cols-[repeat(auto-fill,minmax(110px,1fr))] gap-[6px]">
-                  {#each g.items as item (item.hash)}
-                    <button
-                      class="relative aspect-square cursor-zoom-in overflow-hidden rounded-sm border-0 border-none bg-border p-0 hover:outline-2 hover:outline-ink hover:outline-offset-2"
-                      onclick={() => (photoViewer = item)}
-                      aria-label={photoName(item)}
-                    >
-                      <PhotoThumb hash={item.hash} serviceEpoch={thumbServiceEpoch} />
-                      {#if item.media_type === "video"}
-                        <span class="pointer-events-none absolute bottom-[5px] right-[5px] rounded-[4px] bg-black/55 px-[5px] py-[1px] text-[11px] text-white">▶</span>
-                      {/if}
-                    </button>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap gap-2">
+              <Button variant={photoView === "all" ? "primary" : "secondary"} aria-pressed={photoView === "all"} onclick={() => { photoView = "all"; }}>{t("ui.photos_all")}</Button>
+              <Button variant={photoView === "albums" ? "primary" : "secondary"} aria-pressed={photoView === "albums"} onclick={() => { photoView = "albums"; }}>{t("ui.photos_albums")}</Button>
+            </div>
+            {#if photoView === "all"}
+              <label class="flex flex-wrap items-center gap-2 text-sm text-ink-60">
+                {t("ui.photos_device_filter")}
+                <select class="min-h-11 rounded-md border border-border-strong bg-paper px-3 text-ink focus-visible:ring-3 focus-visible:ring-ring" value={photoDevice} onchange={selectPhotoDevice}>
+                  <option value="">{t("ui.photos_all_devices")}</option>
+                  {#each devices.filter((d) => d.node_id) as device (device.node_id)}
+                    <option value={device.node_id}>{displayName(device)}</option>
                   {/each}
-                </div>
-              {/each}
-              {#if photosNext}
-                <div class="h-6 text-center text-[12px] text-ink-60" bind:this={sentinelEl}>
-                  {photosLoading ? t("ui.loading") : ""}
-                </div>
-              {/if}
+                </select>
+              </label>
             {/if}
-          </Card>
-          <p class="mt-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_footnote")}</p>
+          </div>
+          {#if photoView === "albums"}
+            <PhotoAlbums {call} {devices} revision={albumsRevision} serviceEpoch={thumbServiceEpoch}
+              {photoName} onView={(item) => { photoViewer = item; }} onWarning={warnAlbumSnapshot} confirmDelete={confirmAlbumDelete} />
+          {:else}
+            <Card class="min-h-0 flex-1 overflow-y-auto text-[16px]">
+              {#if photosLoaded && photos.length === 0}
+                <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_empty")}</p>
+              {:else if !photosLoaded}
+                <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_loading")}</p>
+              {:else}
+                {#each photoGroups as g (g.key)}
+                  <h3 class="mt-[14px] mb-[8px] text-[13px] font-semibold text-ink-60 first:mt-0">{g.label}</h3>
+                  <div class="grid grid-cols-[repeat(auto-fill,minmax(110px,1fr))] gap-[6px]">
+                    {#each g.items as item (item.hash)}
+                      <button
+                        class="relative aspect-square cursor-zoom-in overflow-hidden rounded-sm border-0 border-none bg-border p-0 hover:outline-2 hover:outline-ink hover:outline-offset-2"
+                        onclick={() => (photoViewer = item)}
+                        aria-label={photoName(item)}
+                      >
+                        <PhotoThumb hash={item.hash} serviceEpoch={thumbServiceEpoch} />
+                        {#if item.media_type === "video"}
+                          <span class="pointer-events-none absolute bottom-[5px] right-[5px] rounded-[4px] bg-black/55 px-[5px] py-[1px] text-[11px] text-white">▶</span>
+                        {/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/each}
+                {#if photosNext}
+                  <div class="h-6 text-center text-[12px] text-ink-60" bind:this={sentinelEl}>
+                    {photosLoading ? t("ui.loading") : ""}
+                  </div>
+                {/if}
+              {/if}
+            </Card>
+            <p class="mt-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_footnote")}</p>
+          {/if}
         </section>
       {:else if page === "log"}
         <section class="page" data-testid="page-log">
@@ -2172,7 +2213,7 @@
     <Dialog
       open={!!photoViewer}
       onClose={() => (photoViewer = null)}
-      class="w-[min(88vw,880px)]"
+      class="max-h-[94vh] w-[min(88vw,880px)] overflow-y-auto"
       ariaLabel={photoName(photoViewer) || t("ui.photo_view_large")}
     >
       <div class="photo-viewer-wrap">
@@ -2189,22 +2230,35 @@
                   onloadedmetadata={onVideoLoadedMetadata}
                   onerror={onVideoError}></video>
               {/key}
+            {:else if imageFrame?.src}
+              {#key imageFrame}
+                {@const frame = imageFrame}
+                <img class="photo-viewer-img" src={frame.src} alt={photoName(photoViewer)}
+                  onload={() => imageViewer?.onLoad(frame)} onerror={() => imageViewer?.onError(frame)} />
+              {/key}
             {:else if viewerSrc}
-              <img
-                class="photo-viewer-img"
-                src={viewerSrc}
-                alt={photoName(photoViewer)}
-                data-img-hash={photoViewer?.hash}
-                onerror={onViewerImgError}
-              />
-            {:else if viewerFailed}
-              <div class="photo-viewer-loading">{t("ui.video_load_failed")}</div>
+              <img class="photo-viewer-img" src={viewerSrc} alt={photoName(photoViewer)}
+                onerror={() => { viewerSrc = null; viewerFailed = true; }} />
+            {:else if viewerFailed || imageFrame?.kind === "failed"}
+              <div class="photo-viewer-loading">{t(viewerFailed ? "ui.video_load_failed" : "ui.photo_load_failed")}</div>
             {:else}
               <div class="photo-viewer-loading">{t("ui.loading")}</div>
             {/if}
           </div>
-      <div class="modal-actions mt-[14px]">
-        <Button variant="secondary" onclick={revealPhotoInFinder} disabled={!viewerPath}>
+      {#if albumPickerOpen && photoViewer}
+        <AlbumPicker {call} {devices} hash={photoViewer.hash} revision={albumsRevision}
+          onWarning={warnAlbumSnapshot} onAdded={onAlbumAdded} onClose={() => { albumPickerOpen = false; }} />
+      {/if}
+      <div class="modal-actions mt-[14px] flex-wrap">
+        {#if photoViewer?.media_type !== "video"}
+          <Button variant="secondary" onclick={() => originalAction("open_asset", "ui.photo_open_original_failed")} disabled={!viewerHasOriginal}>
+            {t("ui.photo_open_original")}
+          </Button>
+        {/if}
+        {#if !albumPickerOpen}
+          <Button variant="secondary" onclick={() => { albumPickerOpen = true; }}>{t("ui.album_add_action")}</Button>
+        {/if}
+        <Button variant="secondary" onclick={() => originalAction("reveal_asset", "ui.reveal_failed")} disabled={!viewerHasOriginal}>
           {t("ui.photos_open_in_finder")}
         </Button>
         <Button onclick={() => (photoViewer = null)}>{t("ui.close")}</Button>

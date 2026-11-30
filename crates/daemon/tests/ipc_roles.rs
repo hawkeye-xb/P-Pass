@@ -32,7 +32,8 @@ fn a_daemon_client_may_only_hand_over_and_export_logs() {
         "device.rename",
         "devices.list",
         "events.subscribe",
-        "asset.original",
+        "asset.path",
+        proto::methods::ALBUM_DELETE,
         "config.set_library",
     ] {
         assert!(!IpcClient::Daemon.may_call(m), "daemon 自身不许调 {m}");

@@ -182,20 +182,29 @@ async fn allow_media_scope(app: tauri::AppHandle, hash: String) -> Result<String
 
 fn allow_media_scope_blocking(app: tauri::AppHandle, hash: String) -> Result<String, String> {
     use tauri::Manager;
-    // 路径只能来自 daemon 按 hash 的记录查找，杜绝渲染进程传入任意路径。
-    let resp = ipc::DaemonHandle::discover()?
-        .call("asset.path", json!({ "hash": hash }))
-        .map_err(|e| format!("取资产路径失败：{e}"))?;
-    let raw = resp
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "后台服务未返回资产路径".to_string())?;
-    let file = validate_asset_file(std::path::Path::new(raw))?;
+    let file = resolve_asset_file(&hash, false)?;
     // 只放开这一个文件（不是目录层、不是父目录）。
     app.asset_protocol_scope()
         .allow_file(&file)
         .map_err(|e| format!("授权媒体文件失败：{e}"))?;
     Ok(file.to_string_lossy().into_owned())
+}
+
+// 网页只传资产标识；根路径限制由 daemon 的 `asset.path` 负责。
+fn resolve_asset_file(hash: &str, for_photo_open: bool) -> Result<std::path::PathBuf, String> {
+    let resp = ipc::DaemonHandle::discover()?.call(
+        "asset.path",
+        json!({ "hash": hash, "for_photo_open": for_photo_open }),
+    )?;
+    asset_file_from_reply(&resp, for_photo_open)
+}
+
+fn asset_file_from_reply(resp: &Value, for_photo_open: bool) -> Result<std::path::PathBuf, String> {
+    // 旧后台会忽略未知参数；只有明确确认过的回复才能交给系统打开。
+    if for_photo_open && resp["photo_open_allowed"].as_bool() != Some(true) {
+        return Err(ipc::ui_err("ui.photo_open_original_failed", &[]));
+    }
+    validate_asset_file(std::path::Path::new(path_from_reply(resp)?))
 }
 
 /// 授权前校验：canonicalize（解析软链）+ 必须是普通文件。路径必须来自
@@ -1786,7 +1795,20 @@ async fn reveal_library() -> Result<(), String> {
 /// #1150：在文件管理器里揭示一个原文件（按 hash，路径由 daemon 的记录给出）。
 #[tauri::command]
 async fn reveal_asset(hash: String) -> Result<(), String> {
-    off_main(move || reveal_daemon_path("asset.path", json!({ "hash": hash }))).await?
+    off_main(move || {
+        let file = resolve_asset_file(&hash, false)?;
+        tauri_plugin_opener::reveal_item_in_dir(file).map_err(|e| e.to_string())
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn open_asset(hash: String) -> Result<(), String> {
+    off_main(move || {
+        let file = resolve_asset_file(&hash, true)?;
+        tauri_plugin_opener::open_path(file, None::<&str>).map_err(|e| e.to_string())
+    })
+    .await?
 }
 
 /// #1150：在文件管理器里揭示某台设备自己的存储目录（路径由 daemon 的 `device.folder` 给出）。
@@ -1797,11 +1819,13 @@ async fn reveal_device_folder(node_id: String) -> Result<(), String> {
 
 fn reveal_daemon_path(method: &str, params: Value) -> Result<(), String> {
     let resp = ipc::DaemonHandle::discover()?.call(method, params)?;
-    let path = resp
-        .get("path")
+    reveal_in_file_manager(path_from_reply(&resp)?)
+}
+
+fn path_from_reply(resp: &Value) -> Result<&str, String> {
+    resp.get("path")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| ipc::ui_err("ui.err_generic", &[]))?;
-    reveal_in_file_manager(path)
+        .ok_or_else(|| ipc::ui_err("ui.err_generic", &[]))
 }
 
 fn reveal_in_file_manager(path: &str) -> Result<(), String> {
@@ -2137,7 +2161,13 @@ pub fn run() {
             daemon_api::daemon_audit_list,
             daemon_api::daemon_timeline_page,
             daemon_api::daemon_thumb_get,
-            daemon_api::daemon_asset_original,
+            daemon_api::daemon_album_list,
+            daemon_api::daemon_album_items,
+            daemon_api::daemon_album_create,
+            daemon_api::daemon_album_rename,
+            daemon_api::daemon_album_delete,
+            daemon_api::daemon_album_add_items,
+            daemon_api::daemon_album_remove_items,
             daemon_api::daemon_asset_path,
             service_state,
             wizard_state,
@@ -2166,6 +2196,7 @@ pub fn run() {
             export_logs_bundle,
             reveal_library,
             reveal_asset,
+            open_asset,
             reveal_device_folder,
             pick_library_dir,
             use_default_library_dir,
@@ -3254,6 +3285,23 @@ mod tests {
     // MOB-47 安全契约（L2 审查）：授权前校验只认「真实存在的普通文件」。
     // 目录、软链指向的目录、不存在的路径都必须拒绝——asset scope 绝不
     // 放开一个目录层（那会让同一层其它文件可被读取）。
+    #[test]
+    fn system_photo_open_requires_daemon_confirmation_and_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.heic");
+        std::fs::write(&path, b"fixture").unwrap();
+        let legacy = json!({ "path": path });
+        assert!(asset_file_from_reply(&legacy, false).is_ok());
+        assert!(asset_file_from_reply(&legacy, true).is_err());
+        let approved = json!({ "path": path, "photo_open_allowed": true });
+        assert_eq!(
+            asset_file_from_reply(&approved, true).unwrap(),
+            path.canonicalize().unwrap()
+        );
+        let directory = json!({ "path": dir.path(), "photo_open_allowed": true });
+        assert!(asset_file_from_reply(&directory, true).is_err());
+    }
+
     #[test]
     fn validate_asset_file_accepts_only_real_regular_files() {
         let tmp = tempfile::tempdir().unwrap();

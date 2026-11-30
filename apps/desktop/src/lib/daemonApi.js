@@ -18,8 +18,14 @@ export const DAEMON_COMMANDS = Object.freeze({
   "audit.list": "daemon_audit_list",
   "timeline.page": "daemon_timeline_page",
   "thumb.get": "daemon_thumb_get",
-  "asset.original": "daemon_asset_original",
   "asset.path": "daemon_asset_path",
+  "album.list": "daemon_album_list",
+  "album.items": "daemon_album_items",
+  "album.create": "daemon_album_create",
+  "album.rename": "daemon_album_rename",
+  "album.delete": "daemon_album_delete",
+  "album.add_items": "daemon_album_add_items",
+  "album.remove_items": "daemon_album_remove_items",
 });
 
 const METHOD_OF = Object.freeze(

@@ -170,7 +170,7 @@ fn forward_blocking<R: tauri::Runtime>(
     method: &str,
     params: Value,
 ) -> Result<Value, String> {
-    match ipc::DaemonHandle::discover().and_then(|d| d.call(method, params)) {
+    match call_backend(app, method, params) {
         Ok(value) => Ok(value),
         Err(e) => {
             // 数据调用失败不改服务状态（见 service_state），但必须进诊断包。
@@ -369,11 +369,12 @@ pub(crate) async fn daemon_timeline_page<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     cursor: Option<String>,
     limit: u32,
+    device_id: Option<String>,
 ) -> Result<Value, String> {
     forward(
         app,
         "timeline.page",
-        json!({ "cursor": cursor, "limit": limit }),
+        json!({ "cursor": cursor, "limit": limit, "device_id": device_id }),
     )
     .await
 }
@@ -393,7 +394,7 @@ where
 pub(crate) async fn daemon_thumb_get<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     hash: String,
-    // 后台 `ThumbSize` 的线上格式是整数（256 / 1024），前端也传数字。
+    // 后台 `ThumbSize` 的线上格式是整数（256 / 1024 / 1440），前端也传数字。
     size: u32,
 ) -> Result<Value, String> {
     run_thumb_get_bounded(move || forward(app, "thumb.get", json!({ "hash": hash, "size": size })))
@@ -401,11 +402,83 @@ pub(crate) async fn daemon_thumb_get<R: tauri::Runtime>(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub(crate) async fn daemon_asset_original<R: tauri::Runtime>(
+pub(crate) async fn daemon_album_list<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
-    hash: String,
 ) -> Result<Value, String> {
-    forward(app, "asset.original", json!({ "hash": hash })).await
+    forward(app, "album.list", json!({})).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_album_items<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    album_id: String,
+    cursor: Option<String>,
+    limit: u32,
+) -> Result<Value, String> {
+    forward(
+        app,
+        "album.items",
+        json!({ "album_id": album_id, "cursor": cursor, "limit": limit }),
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_album_create<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    name: String,
+) -> Result<Value, String> {
+    forward(app, "album.create", json!({ "name": name })).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_album_rename<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    album_id: String,
+    name: String,
+) -> Result<Value, String> {
+    forward(
+        app,
+        "album.rename",
+        json!({ "album_id": album_id, "name": name }),
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_album_delete<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    album_id: String,
+) -> Result<Value, String> {
+    forward(app, "album.delete", json!({ "album_id": album_id })).await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_album_add_items<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    album_id: String,
+    hashes: Vec<String>,
+) -> Result<Value, String> {
+    forward(
+        app,
+        "album.add_items",
+        json!({ "album_id": album_id, "hashes": hashes }),
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub(crate) async fn daemon_album_remove_items<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    album_id: String,
+    hashes: Vec<String>,
+) -> Result<Value, String> {
+    forward(
+        app,
+        "album.remove_items",
+        json!({ "album_id": album_id, "hashes": hashes }),
+    )
+    .await
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -416,6 +489,18 @@ pub(crate) async fn daemon_asset_path<R: tauri::Runtime>(
     forward(app, "asset.path", json!({ "hash": hash })).await
 }
 
+fn call_backend<R: tauri::Runtime>(
+    _app: &tauri::AppHandle<R>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(wire) = _app.try_state::<tests::MockDaemon>() {
+        return Ok((wire.0)(method, params));
+    }
+    ipc::DaemonHandle::discover().and_then(|d| d.call(method, params))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
@@ -423,7 +508,7 @@ mod tests {
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
     use tauri::webview::InvokeRequest;
 
-    use crate::service_state::{ServiceState, ServiceStateManager};
+    pub(super) struct MockDaemon(pub fn(&str, Value) -> Value);
 
     /// 前端实际发出的参数（键名、JSON 类型与 App.svelte / PhotoThumb / viewer*.js 一致）。
     /// 走 Tauri 真实的命令参数反序列化：类型对不上时命令体根本不执行、
@@ -457,11 +542,34 @@ mod tests {
             ),
             (
                 "daemon_timeline_page",
-                json!({ "cursor": "c", "limit": 60 }),
+                json!({ "cursor": "c", "limit": 60, "device_id": "d" }),
             ),
             ("daemon_thumb_get", json!({ "hash": "00", "size": 256 })),
             ("daemon_thumb_get", json!({ "hash": "00", "size": 1024 })),
-            ("daemon_asset_original", json!({ "hash": "00" })),
+            ("daemon_thumb_get", json!({ "hash": "00", "size": 1440 })),
+            ("daemon_album_list", json!({})),
+            (
+                "daemon_album_items",
+                json!({ "album_id": "a", "cursor": null, "limit": 60 }),
+            ),
+            (
+                "daemon_album_items",
+                json!({ "album_id": "a", "cursor": "c", "limit": 60 }),
+            ),
+            ("daemon_album_create", json!({ "name": "x" })),
+            (
+                "daemon_album_rename",
+                json!({ "album_id": "a", "name": "y" }),
+            ),
+            ("daemon_album_delete", json!({ "album_id": "a" })),
+            (
+                "daemon_album_add_items",
+                json!({ "album_id": "a", "hashes": ["00"] }),
+            ),
+            (
+                "daemon_album_remove_items",
+                json!({ "album_id": "a", "hashes": ["00"] }),
+            ),
             ("daemon_asset_path", json!({ "hash": "00" })),
         ]
     }
@@ -528,11 +636,9 @@ mod tests {
 
     #[test]
     fn frontend_params_deserialize_into_every_named_command() {
-        let tmp = tempfile::tempdir().unwrap();
         let app = mock_builder()
-            .manage(ServiceStateManager::new(
-                ServiceState::Running,
-                tmp.path().join("service.log"),
+            .manage(MockDaemon(
+                |method, params| json!({ "method": method, "params": params }),
             ))
             .invoke_handler(tauri::generate_handler![
                 super::daemon_status,
@@ -549,7 +655,13 @@ mod tests {
                 super::daemon_audit_list,
                 super::daemon_timeline_page,
                 super::daemon_thumb_get,
-                super::daemon_asset_original,
+                super::daemon_album_list,
+                super::daemon_album_items,
+                super::daemon_album_create,
+                super::daemon_album_rename,
+                super::daemon_album_delete,
+                super::daemon_album_add_items,
+                super::daemon_album_remove_items,
                 super::daemon_asset_path,
             ])
             .build(mock_context(noop_assets()))
@@ -572,19 +684,17 @@ mod tests {
                     invoke_key: INVOKE_KEY.to_string(),
                 },
             );
-            // 命令体执行了就行：本机有没有后台服务、调用成不成功不是这里要验的。
-            if let Err(e) = res {
-                let e = e.to_string();
-                assert!(
-                    !e.contains("invalid args"),
-                    "{cmd} {params}: 参数没进到命令体：{e}"
-                );
-                // 失败也必须是命令体里出来的（我们的 keyed 错误：连不上 / 后台拒绝），
-                // 不能是来源校验、ACL 在命令执行前就拒掉——那样这条测试等于空过。
-                assert!(
-                    e.contains("\\\"key\\\""),
-                    "{cmd} {params}: 命令没有执行：{e}"
-                );
+            let reply: Value = res
+                .unwrap_or_else(|e| panic!("{cmd} {params}: {e}"))
+                .deserialize()
+                .unwrap();
+            if let Some(method) = cmd.strip_prefix("daemon_album_") {
+                assert_eq!(reply["method"], format!("album.{method}"));
+                assert_eq!(reply["params"], params);
+            }
+            if cmd == "daemon_timeline_page" {
+                assert_eq!(reply["method"], "timeline.page");
+                assert_eq!(reply["params"]["device_id"], params["device_id"]);
             }
         }
     }

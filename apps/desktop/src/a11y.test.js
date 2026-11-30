@@ -23,7 +23,7 @@ const { invokeMock, handlers } = vi.hoisted(() => {
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
-  convertFileSrc: (p) => p,
+  convertFileSrc: (p, protocol) => `${protocol}://localhost/${p}`,
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.6.0" }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -75,7 +75,7 @@ const device = (ch, name, extra = {}) => ({
   ...extra,
 });
 const photo = (n) => ({
-  hash: `hash${n}`,
+  hash: n.toString(16).padStart(64, "0"),
   taken_at: 1_799_000_000 + n * 60,
   media_type: "image",
 });

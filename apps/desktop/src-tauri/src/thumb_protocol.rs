@@ -1,7 +1,7 @@
 //! #2112：桌面端只读缩略图自定义协议 `ppf-thumb`（ADR：`docs/decisions/2026-11-28-desktop-thumb-protocol.md`）。
 //!
 //! 职责边界：
-//! - 只接受 `GET` 请求，且路径严格匹配 `/<64位小写hex>.<256|1024>.jpg`（单段文件名）。
+//! - 只接受 `GET` 请求，且路径严格匹配 `/<64位小写hex>.<256|1024|1440>.jpg`（单段文件名）。
 //! - 根目录仅由后台可信 `status` 响应同步至 [`ThumbDirState`]，不向前端暴露任何写入口或绝对路径。
 //! - 逐级拦截符号链接越界，并校验内容非空且以 JPEG 魔数 `FF D8` 开头；命中返回
 //!   `200 image/jpeg` + `Cache-Control: public, max-age=31536000, immutable`。
@@ -66,7 +66,7 @@ fn parse_thumb_filename(filename: &str) -> Option<(&str, &str)> {
     if !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return None;
     }
-    if suffix != ".256.jpg" && suffix != ".1024.jpg" {
+    if !matches!(suffix, ".256.jpg" | ".1024.jpg" | ".1440.jpg") {
         return None;
     }
     Some((hash, filename))
@@ -212,10 +212,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_thumb(dir.path(), SAMPLE_HASH, 256, SAMPLE_JPEG);
         write_thumb(dir.path(), SAMPLE_HASH, 1024, SAMPLE_JPEG);
+        write_thumb(dir.path(), SAMPLE_HASH, 1440, SAMPLE_JPEG);
 
         for uri in [
             format!("ppf-thumb://localhost/{SAMPLE_HASH}.256.jpg"),
             format!("http://ppf-thumb.localhost/{SAMPLE_HASH}.1024.jpg"),
+            format!("ppf-thumb://localhost/{SAMPLE_HASH}.1440.jpg"),
+            format!("http://ppf-thumb.localhost/{SAMPLE_HASH}.1440.jpg"),
             format!("/{SAMPLE_HASH}.256.jpg"),
         ] {
             let resp = serve_thumb_request(Some(dir.path()), &get_req(&uri));

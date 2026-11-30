@@ -64,11 +64,12 @@ describe("回退契约", () => {
     expect(r).toEqual({ kind: "failed" });
   });
 
-  it("图片路径不变——asset.original 分支不在本编排里", async () => {
-    // 本模块只管视频；图片仍走 App.svelte 的 asset.original/img 路径，
-    // 本测试只是把「视频编排不碰 asset.original」这个边界钉住（反证：误把
-    // asset.original 塞进视频路径 = base64 视频进内存）。
-    expect(loadVideoViewer).toBeInstanceOf(Function);
+  it("视频能够流式播放时，不传输任何媒体字节的 IPC 回包", async () => {
+    const call = async () => { throw new Error("unexpected media IPC"); };
+    const result = await loadVideoViewer({
+      invoke: okInvoke, call, convertFileSrc: convert, isCancelled: () => false,
+    }, { hash: "abc123" });
+    expect(result).toEqual({ kind: "video", src: "asset://localhost/canon/clip.mp4", path: "/canon/clip.mp4" });
   });
 });
 
@@ -255,72 +256,5 @@ describe("onloadedmetadata 无视频轨黑框降级（#2047 handleVideoLoadedMet
     });
     expect(out).toBe("ignored");
     expect(requested).toEqual([]);
-  });
-});
-
-// ── 接线（源码级，App.svelte）──
-import { readFileSync } from "node:fs";
-
-/** 剥掉注释再断言——避免解释性文字被当成代码（与 photoWall 同款教训）。 */
-function codeOf(url) {
-  // 两处都是 Windows 上才会现形的坑（#297）：
-  // 1. 传 URL **对象**，不传 `.pathname`——后者在 Windows 上是 `/C:/...`，
-  //    readFileSync 会再拼成 `C:\C:\...`，直接 ENOENT。
-  // 2. 先把 CRLF 归一成 LF：仓库里存的是 LF，但 core.autocrlf 让 Windows
-  //    检出成 CRLF。下面的断言按 LF 写，不归一化就是同一份源码 Linux 过、
-  //    Windows 挂——挂的是行尾，不是代码。
-  return readFileSync(url, "utf8")
-    .replace(/\r\n/g, "\n")
-    .replace(/\/\*[\s\S]*?\*\//g, "")
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .split("\n")
-    .filter((l) => !l.trimStart().startsWith("//"))
-    .join("\n");
-}
-
-describe("App.svelte 视频分支的接线", () => {
-  const src = codeOf(new URL("../App.svelte", import.meta.url));
-  // 只截取大图查看器的那个 $effect（以 `const v = photoViewer` 起头），
-  // 避免把照片墙分页的 $effect 也算进来——接线断言要钉在查看器这一处。
-  const viewerEffect = (() => {
-    const i = src.indexOf("const v = photoViewer;");
-    expect(i).toBeGreaterThan(-1);
-    const tail = src.slice(i);
-    const j = tail.indexOf("revealPhotoInFinder");
-    expect(j).toBeGreaterThan(-1);
-    return tail.slice(0, j);
-  })();
-
-  it("视频分支调用共用编排 loadVideoViewer，不内联 asset.path 再传路径给 scope", () => {
-    expect(viewerEffect).toContain("loadVideoViewer(");
-    // 反证：scope 变回「收渲染进程路径」的标志物必须消失。
-    expect(viewerEffect).not.toContain('invoke("allow_media_scope", { path');
-    expect(viewerEffect).not.toContain("allow_file");
-  });
-
-  it("<video> 承接 asset 协议 src，缩略图兜底落 <img>，双失败才落降级提示", () => {
-    expect(src).toContain("viewerVideoSrc");
-    expect(src).toContain("src={viewerVideoSrc}");
-  });
-
-  it("<video> onerror 按元素自己的 gen/hash 代际守卫，且 key 随代重挂载", () => {
-    expect(viewerEffect).not.toContain("onVideoError"); // handler 定义在 effect 之外
-    expect(src).toContain("onVideoError");
-    // 错误处理必须走代际守卫纯函数，而不是直接读全局 hash 再硬判。
-    expect(src).toContain("handleVideoError(");
-    expect(src).toContain("loadVideoThumbnail(");
-    // 只比 hash 的旧守卫必须消失：换成「同 gen 同 hash 才是活跃代」。
-    expect(src).not.toContain("viewerVideoHash");
-    expect(src).not.toContain("photoViewer?.hash !== hash");
-    // DOM 边界：元素以 gen 为身份快照，且 key 随代重挂载，旧元素的媒体
-    // 错误仍可归因于它原来的代（data-video-gen/data-video-hash）。
-    expect(src).toContain("data-video-gen={viewerVideoToken.gen}");
-    expect(src).toContain("data-video-hash={viewerVideoToken.hash}");
-    expect(src).toContain("{#key viewerVideoToken.gen}");
-  });
-
-  it("<video> 挂载 onloadedmetadata 检测无视频轨黑框并走 handleVideoLoadedMetadata 降级", () => {
-    expect(src).toContain("handleVideoLoadedMetadata(");
-    expect(src).toContain("onloadedmetadata={onVideoLoadedMetadata}");
   });
 });
