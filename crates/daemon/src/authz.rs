@@ -75,6 +75,8 @@ fn role_allows(role: Role, method: &str) -> bool {
             | methods::ASSET_META
             | methods::THUMB_GET
             | methods::ASSET_BLOB_TICKET
+            | methods::ALBUM_LIST
+            | methods::ALBUM_ITEMS
             | methods::DIAG_STATUS
             | methods::TIMELINE_SUBSCRIBE
             | BLOBS_FETCH
@@ -83,6 +85,16 @@ fn role_allows(role: Role, method: &str) -> bool {
     // （device.unpair 只作用于调用者自身，无需 owner 在场）。
     let self_unpair = method == methods::DEVICE_UNPAIR;
     let member_delivery = method.starts_with("backup.") || method.starts_with("flow.");
+    // 公共相册写入口：Viewer 一律在此拦截（RoleForbidden），Member 放行到
+    // SQLite 单写者事务内按「创建者归属 + 电脑端兜底」矩阵做细粒度鉴权。
+    let member_albums = matches!(
+        method,
+        methods::ALBUM_CREATE
+            | methods::ALBUM_RENAME
+            | methods::ALBUM_DELETE
+            | methods::ALBUM_ADD_ITEMS
+            | methods::ALBUM_REMOVE_ITEMS
+    );
     // NET-10: see UNPAIRED_METHODS — own-request scoping lives in the handler.
     if method == methods::PAIR_STATUS
         || method == methods::PAIR_CANCEL
@@ -92,7 +104,7 @@ fn role_allows(role: Role, method: &str) -> bool {
     }
     match role {
         Role::Viewer => viewer_ok || self_unpair,
-        Role::Member => viewer_ok || self_unpair || member_delivery,
+        Role::Member => viewer_ok || self_unpair || member_delivery || member_albums,
     }
 }
 
@@ -174,6 +186,8 @@ mod tests {
             methods::ASSET_META,
             methods::THUMB_GET,
             methods::ASSET_BLOB_TICKET,
+            methods::ALBUM_LIST,
+            methods::ALBUM_ITEMS,
             methods::DIAG_STATUS,
             methods::TIMELINE_SUBSCRIBE,
         ] {
@@ -188,9 +202,20 @@ mod tests {
             methods::FLOW_SUSPEND,
             methods::FLOW_CANCEL_TUPLE,
             methods::FLOW_AUDIT_SUBMIT,
+            methods::ALBUM_CREATE,
+            methods::ALBUM_RENAME,
+            methods::ALBUM_DELETE,
+            methods::ALBUM_ADD_ITEMS,
+            methods::ALBUM_REMOVE_ITEMS,
             methods::PAIR_REQUEST,
         ] {
-            assert!(!allowed(Some(&d), m), "viewer must not reach {m}");
+            assert_eq!(
+                check(Some(&d), m),
+                Decision::Deny {
+                    reason: Reason::RoleForbidden
+                },
+                "viewer must get RoleForbidden on {m}"
+            );
         }
     }
 
@@ -205,6 +230,24 @@ mod tests {
         assert!(allowed(Some(&d), methods::FLOW_SUSPEND));
         assert!(allowed(Some(&d), methods::FLOW_CANCEL_TUPLE));
         assert!(allowed(Some(&d), methods::FLOW_AUDIT_SUBMIT));
+        for m in [
+            methods::ALBUM_LIST,
+            methods::ALBUM_ITEMS,
+            methods::ALBUM_CREATE,
+            methods::ALBUM_RENAME,
+            methods::ALBUM_DELETE,
+            methods::ALBUM_ADD_ITEMS,
+            methods::ALBUM_REMOVE_ITEMS,
+        ] {
+            assert!(allowed(Some(&d), m), "member must reach {m}");
+            assert_eq!(
+                check(None, m),
+                Decision::Deny {
+                    reason: Reason::NotPaired
+                },
+                "unpaired must not reach {m}"
+            );
+        }
         assert!(!allowed(Some(&d), methods::PAIR_REQUEST));
     }
 

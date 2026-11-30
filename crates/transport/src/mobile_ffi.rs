@@ -357,6 +357,7 @@ impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
             capture_at_ms,
             size_bytes,
             source: proto::FlowItemSource::from_wire(&source),
+            ..Default::default()
         }
     }
 }
@@ -374,6 +375,7 @@ impl From<proto::FlowFetchRequest> for ProtoFlowFetchRequest {
             capture_at_ms,
             size_bytes,
             source,
+            ..
         } = value;
         ProtoFlowFetchRequest {
             queue_sequence,

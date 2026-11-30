@@ -8,9 +8,19 @@
 //!   [`Db::promote_asset_path`] 在单事务内将存活路径晋升为新主路径，并将原挂在旧主路径上的
 //!   其他设备逻辑来源记录无缝迁移至存活路径。
 
+use std::collections::HashMap;
+
 use sqlx::Row;
 
 use crate::{album_repo::ensure_source_album_item_tx, Db, Result, StorageError};
+
+/// 供 `AssetMeta` 批量回填的来源数量与 Live/Motion 配对信息。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetMetaExtra {
+    pub source_count: Option<u32>,
+    pub pair_id: Option<String>,
+    pub pair_role: Option<String>,
+}
 
 /// 一条设备交图或物理副本来源记录（映射 `asset_source` 表）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +272,76 @@ impl Db {
             .execute(self.pool())
             .await?
             .rows_affected())
+    }
+
+    /// 批量查询一组资产的 `source_count`（`asset_source` 不同 `src_device` 数）与
+    /// `pair_id` / `pair_role`（`asset_pair` 主/伴随角色），避免时间线页 N+1 查询。
+    pub async fn asset_meta_extras(
+        &self,
+        hashes: &[Vec<u8>],
+    ) -> Result<HashMap<Vec<u8>, AssetMetaExtra>> {
+        let mut out: HashMap<Vec<u8>, AssetMetaExtra> = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+
+        // 每批最多 200 个参数，远低于 SQLite SQLITE_MAX_VARIABLE_NUMBER (999)。
+        for chunk in hashes.chunks(200) {
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT hash, COUNT(DISTINCT src_device) AS cnt FROM asset_source WHERE hash IN (",
+            );
+            {
+                let mut sep = qb.separated(", ");
+                for h in chunk {
+                    sep.push_bind(h);
+                }
+            }
+            qb.push(") GROUP BY hash");
+            let rows = qb.build().fetch_all(self.pool()).await?;
+            for r in rows {
+                let hash: Vec<u8> = r.get("hash");
+                let cnt: i64 = r.get("cnt");
+                if cnt > 0 {
+                    out.entry(hash).or_default().source_count = u32::try_from(cnt).ok();
+                }
+            }
+
+            let mut pqb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT pair_id, primary_hash, companion_hash FROM asset_pair WHERE primary_hash IN (",
+            );
+            {
+                let mut sep = pqb.separated(", ");
+                for h in chunk {
+                    sep.push_bind(h);
+                }
+            }
+            pqb.push(") OR companion_hash IN (");
+            {
+                let mut sep = pqb.separated(", ");
+                for h in chunk {
+                    sep.push_bind(h);
+                }
+            }
+            pqb.push(")");
+            let pair_rows = pqb.build().fetch_all(self.pool()).await?;
+            for r in pair_rows {
+                let pair_id: String = r.get("pair_id");
+                let primary_hash: Vec<u8> = r.get("primary_hash");
+                let companion_hash: Vec<u8> = r.get("companion_hash");
+                if chunk.iter().any(|h| h == &primary_hash) {
+                    let entry = out.entry(primary_hash).or_default();
+                    entry.pair_id = Some(pair_id.clone());
+                    entry.pair_role = Some("primary".to_string());
+                }
+                if chunk.iter().any(|h| h == &companion_hash) {
+                    let entry = out.entry(companion_hash).or_default();
+                    entry.pair_id = Some(pair_id);
+                    entry.pair_role = Some("companion".to_string());
+                }
+            }
+        }
+
+        Ok(out)
     }
 }
 

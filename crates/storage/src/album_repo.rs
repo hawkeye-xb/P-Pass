@@ -10,7 +10,42 @@
 
 use sqlx::{Row, Sqlite, Transaction};
 
-use crate::{asset_repo::asset_from_row, Asset, Db, Result, StorageError};
+use crate::{
+    asset_repo::{asset_from_row, decode_cursor, encode_cursor},
+    Asset, Db, Result, StorageError,
+};
+
+/// 单事务授权相册写操作的业务错误。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlbumOpError {
+    /// 目标相册不存在。
+    NotFound,
+    /// 越权操作（如修改 `kind = 'source'` 相册、非创建设备改名/删除、非创建设备移出他人条目）。
+    Forbidden,
+}
+
+/// 附带可见资产计数的相册摘要（`INNER JOIN asset`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumWithCount {
+    pub album: Album,
+    pub item_count: u64,
+}
+
+/// 分页返回的单条相册资产记录（含添加者与添加时间）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumAssetEntry {
+    pub asset: Asset,
+    pub added_by: Option<Vec<u8>>,
+    pub added_at: i64,
+}
+
+/// 相册内可见资产的一页查询结果。
+#[derive(Debug)]
+pub struct AlbumItemsPage {
+    pub albums_rev: i64,
+    pub items: Vec<AlbumAssetEntry>,
+    pub next_cursor: Option<String>,
+}
 
 /// 当前 `.ppf/albums.json` 快照格式版本。
 pub const ALBUMS_SNAPSHOT_SCHEMA_VER: u32 = 1;
@@ -476,6 +511,451 @@ impl Db {
         .fetch_all(self.pool())
         .await?;
         Ok(rows.iter().map(asset_from_row).collect())
+    }
+
+    /// 只读快照事务：返回 `(albums_rev, 全部相册及其可见资产计数)`。
+    pub async fn list_albums_with_counts(&self) -> Result<(i64, Vec<AlbumWithCount>)> {
+        let mut tx = self.pool().begin().await?;
+        let rev: Option<i64> = sqlx::query_scalar(
+            "SELECT CAST(value AS INTEGER) FROM library_meta WHERE key = 'albums_rev'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let albums_rev = rev.unwrap_or(0);
+
+        let rows = sqlx::query(
+            "SELECT al.album_id, al.kind, al.owner_device, al.source_key, al.name, al.cover_hash,
+                    al.rev, al.created_at, al.updated_at,
+                    (
+                        SELECT COUNT(*)
+                        FROM album_item ai
+                        INNER JOIN asset a ON a.hash = ai.hash
+                        WHERE ai.album_id = al.album_id
+                    ) AS item_count
+             FROM album al
+             ORDER BY al.updated_at DESC, al.album_id ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let album = album_from_row(r)?;
+            let cnt: i64 = r.get("item_count");
+            out.push(AlbumWithCount {
+                album,
+                item_count: u64::try_from(cnt).unwrap_or(0),
+            });
+        }
+        tx.commit().await?;
+        Ok((albums_rev, out))
+    }
+
+    /// 只读快照事务：按 `(COALESCE(taken_at, 0) DESC, hash ASC)` keyset 分页查询指定相册的可见资产。
+    /// 相册不存在返回 `Ok(None)`。
+    pub async fn album_items_page(
+        &self,
+        album_id: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Option<AlbumItemsPage>> {
+        let limit = limit.clamp(1, 1000);
+        let probe = i64::from(limit) + 1;
+        let decoded_cursor = cursor.map(decode_cursor).transpose()?;
+
+        let mut tx = self.pool().begin().await?;
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM album WHERE album_id = ?1 LIMIT 1")
+                .bind(album_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if exists.is_none() {
+            return Ok(None);
+        }
+
+        let rev: Option<i64> = sqlx::query_scalar(
+            "SELECT CAST(value AS INTEGER) FROM library_meta WHERE key = 'albums_rev'",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        let albums_rev = rev.unwrap_or(0);
+
+        let rows = match decoded_cursor {
+            None => sqlx::query(
+                "SELECT a.hash, a.rel_path, a.media_type, a.bytes, a.taken_at, a.width, a.height,
+                            a.src_device, a.added_at, a.thumb_state,
+                            a.duration_ms, a.thumbhash, a.meta_state,
+                            ai.added_by AS item_added_by,
+                            ai.added_at AS item_added_at
+                     FROM album_item ai
+                     INNER JOIN asset a ON a.hash = ai.hash
+                     WHERE ai.album_id = ?1
+                     ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC
+                     LIMIT ?2",
+            )
+            .bind(album_id)
+            .bind(probe)
+            .fetch_all(&mut *tx)
+            .await?,
+            Some((taken_at, hash)) => sqlx::query(
+                "SELECT a.hash, a.rel_path, a.media_type, a.bytes, a.taken_at, a.width, a.height,
+                            a.src_device, a.added_at, a.thumb_state,
+                            a.duration_ms, a.thumbhash, a.meta_state,
+                            ai.added_by AS item_added_by,
+                            ai.added_at AS item_added_at
+                     FROM album_item ai
+                     INNER JOIN asset a ON a.hash = ai.hash
+                     WHERE ai.album_id = ?1
+                       AND (COALESCE(a.taken_at, 0) < ?2
+                            OR (COALESCE(a.taken_at, 0) = ?2 AND a.hash > ?3))
+                     ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC
+                     LIMIT ?4",
+            )
+            .bind(album_id)
+            .bind(taken_at)
+            .bind(hash.as_slice())
+            .bind(probe)
+            .fetch_all(&mut *tx)
+            .await?,
+        };
+
+        let mut items: Vec<AlbumAssetEntry> = rows
+            .iter()
+            .map(|r| AlbumAssetEntry {
+                asset: asset_from_row(r),
+                added_by: r.get("item_added_by"),
+                added_at: r.get("item_added_at"),
+            })
+            .collect();
+
+        let next_cursor = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items
+                .last()
+                .map(|last| encode_cursor(last.asset.taken_at.unwrap_or(0), &last.asset.hash))
+        } else {
+            None
+        };
+
+        tx.commit().await?;
+        Ok(Some(AlbumItemsPage {
+            albums_rev,
+            items,
+            next_cursor,
+        }))
+    }
+
+    /// 创建公共相册并在同一事务内返回最新 `(Album, albums_rev)`。
+    pub async fn create_shared_album_with_rev(
+        &self,
+        name: &str,
+        owner_device: Option<&[u8]>,
+        now_ms: i64,
+    ) -> Result<(Album, i64)> {
+        let album_id = generate_hex_id()?;
+        let mut tx = self.begin_immediate().await?;
+        sqlx::query(
+            "INSERT INTO album (
+                 album_id, kind, owner_device, source_key, name, cover_hash,
+                 rev, created_at, updated_at
+             ) VALUES (?1, 'shared', ?2, NULL, ?3, NULL, 1, ?4, ?4)",
+        )
+        .bind(&album_id)
+        .bind(owner_device)
+        .bind(name)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        let albums_rev = bump_albums_rev_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok((
+            Album {
+                album_id,
+                kind: AlbumKind::Shared,
+                owner_device: owner_device.map(|b| b.to_vec()),
+                source_key: None,
+                name: name.to_string(),
+                cover_hash: None,
+                rev: 1,
+                created_at: now_ms,
+                updated_at: now_ms,
+            },
+            albums_rev,
+        ))
+    }
+
+    /// 单事务鉴权并重命名公共相册：
+    /// - 仅允许 `kind = 'shared'`；
+    /// - `actor == None`（电脑端兜底）或 `album.owner_device == actor` 放行，否则 `Err(AlbumOpError::Forbidden)`。
+    pub async fn rename_shared_album_authorized(
+        &self,
+        album_id: &str,
+        new_name: &str,
+        actor: Option<&[u8]>,
+        now_ms: i64,
+    ) -> Result<std::result::Result<(AlbumWithCount, i64), AlbumOpError>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query(
+            "SELECT album_id, kind, owner_device, source_key, name, cover_hash,
+                    rev, created_at, updated_at
+             FROM album WHERE album_id = ?1",
+        )
+        .bind(album_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(Err(AlbumOpError::NotFound));
+        };
+        let mut album = album_from_row(&row)?;
+        if album.kind != AlbumKind::Shared {
+            return Ok(Err(AlbumOpError::Forbidden));
+        }
+        if let Some(caller) = actor {
+            if album.owner_device.as_deref() != Some(caller) {
+                return Ok(Err(AlbumOpError::Forbidden));
+            }
+        }
+
+        let updated_at = album.updated_at.max(now_ms);
+        sqlx::query(
+            "UPDATE album
+             SET name = ?1, rev = rev + 1, updated_at = ?2
+             WHERE album_id = ?3",
+        )
+        .bind(new_name)
+        .bind(updated_at)
+        .bind(album_id)
+        .execute(&mut *tx)
+        .await?;
+        let albums_rev = bump_albums_rev_tx(&mut tx).await?;
+
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)
+             FROM album_item ai
+             INNER JOIN asset a ON a.hash = ai.hash
+             WHERE ai.album_id = ?1",
+        )
+        .bind(album_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        album.name = new_name.to_string();
+        album.rev += 1;
+        album.updated_at = updated_at;
+        Ok(Ok((
+            AlbumWithCount {
+                album,
+                item_count: u64::try_from(cnt).unwrap_or(0),
+            },
+            albums_rev,
+        )))
+    }
+
+    /// 单事务鉴权并删除公共相册（仅删 `album` 与级联 `album_item`，绝不触碰 `asset`）：
+    /// - 仅允许 `kind = 'shared'`；
+    /// - `actor == None`（电脑端兜底）或 `album.owner_device == actor` 放行，否则 `Err(AlbumOpError::Forbidden)`。
+    pub async fn delete_shared_album_authorized(
+        &self,
+        album_id: &str,
+        actor: Option<&[u8]>,
+    ) -> Result<std::result::Result<i64, AlbumOpError>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query(
+            "SELECT album_id, kind, owner_device, source_key, name, cover_hash,
+                    rev, created_at, updated_at
+             FROM album WHERE album_id = ?1",
+        )
+        .bind(album_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(Err(AlbumOpError::NotFound));
+        };
+        let album = album_from_row(&row)?;
+        if album.kind != AlbumKind::Shared {
+            return Ok(Err(AlbumOpError::Forbidden));
+        }
+        if let Some(caller) = actor {
+            if album.owner_device.as_deref() != Some(caller) {
+                return Ok(Err(AlbumOpError::Forbidden));
+            }
+        }
+
+        sqlx::query("DELETE FROM album WHERE album_id = ?1")
+            .bind(album_id)
+            .execute(&mut *tx)
+            .await?;
+        let albums_rev = bump_albums_rev_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok(Ok(albums_rev))
+    }
+
+    /// 单事务鉴权并向公共相册加图：
+    /// - 仅允许 `kind = 'shared'`（任意 Member 或电脑端均可加图，记录 `added_by = actor`）。
+    pub async fn add_shared_album_items_authorized(
+        &self,
+        album_id: &str,
+        hashes: &[Vec<u8>],
+        actor: Option<&[u8]>,
+        added_at: i64,
+    ) -> Result<std::result::Result<(u64, i64), AlbumOpError>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query(
+            "SELECT album_id, kind, owner_device, source_key, name, cover_hash,
+                    rev, created_at, updated_at
+             FROM album WHERE album_id = ?1",
+        )
+        .bind(album_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(Err(AlbumOpError::NotFound));
+        };
+        let album = album_from_row(&row)?;
+        if album.kind != AlbumKind::Shared {
+            return Ok(Err(AlbumOpError::Forbidden));
+        }
+
+        let mut inserted = 0u64;
+        for hash in hashes {
+            let res = sqlx::query(
+                "INSERT OR IGNORE INTO album_item (album_id, hash, added_by, added_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(album_id)
+            .bind(hash)
+            .bind(actor)
+            .bind(added_at)
+            .execute(&mut *tx)
+            .await?;
+            inserted += res.rows_affected();
+        }
+
+        let albums_rev = if inserted > 0 {
+            let first_hash = &hashes[0];
+            sqlx::query(
+                "UPDATE album
+                 SET rev = rev + 1,
+                     updated_at = MAX(updated_at, ?1),
+                     cover_hash = COALESCE(cover_hash, ?2)
+                 WHERE album_id = ?3",
+            )
+            .bind(added_at)
+            .bind(first_hash)
+            .bind(album_id)
+            .execute(&mut *tx)
+            .await?;
+            bump_albums_rev_tx(&mut tx).await?
+        } else {
+            let rev: Option<i64> = sqlx::query_scalar(
+                "SELECT CAST(value AS INTEGER) FROM library_meta WHERE key = 'albums_rev'",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            rev.unwrap_or(0)
+        };
+
+        tx.commit().await?;
+        Ok(Ok((inserted, albums_rev)))
+    }
+
+    /// 单事务鉴权并从公共相册移出条目：
+    /// - 仅允许 `kind = 'shared'`；
+    /// - `actor == None`（电脑端兜底）或 `album.owner_device == actor` 可移出任意条目；
+    /// - 其他 `Member` 仅可移出 `added_by == actor` 的条目；请求中包含任一非自己添加的现存条目时
+    ///   整次事务原子回滚并返回 `Err(AlbumOpError::Forbidden)`。
+    pub async fn remove_shared_album_items_authorized(
+        &self,
+        album_id: &str,
+        hashes: &[Vec<u8>],
+        actor: Option<&[u8]>,
+        now_ms: i64,
+    ) -> Result<std::result::Result<(u64, i64), AlbumOpError>> {
+        let mut tx = self.begin_immediate().await?;
+        let row = sqlx::query(
+            "SELECT album_id, kind, owner_device, source_key, name, cover_hash,
+                    rev, created_at, updated_at
+             FROM album WHERE album_id = ?1",
+        )
+        .bind(album_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(Err(AlbumOpError::NotFound));
+        };
+        let album = album_from_row(&row)?;
+        if album.kind != AlbumKind::Shared {
+            return Ok(Err(AlbumOpError::Forbidden));
+        }
+
+        if let Some(caller) = actor {
+            if album.owner_device.as_deref() != Some(caller) {
+                for hash in hashes {
+                    let item_row = sqlx::query(
+                        "SELECT added_by FROM album_item WHERE album_id = ?1 AND hash = ?2",
+                    )
+                    .bind(album_id)
+                    .bind(hash)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(r) = item_row {
+                        let added_by: Option<Vec<u8>> = r.get("added_by");
+                        if added_by.as_deref() != Some(caller) {
+                            return Ok(Err(AlbumOpError::Forbidden));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut removed = 0u64;
+        for hash in hashes {
+            let res = sqlx::query("DELETE FROM album_item WHERE album_id = ?1 AND hash = ?2")
+                .bind(album_id)
+                .bind(hash)
+                .execute(&mut *tx)
+                .await?;
+            removed += res.rows_affected();
+        }
+
+        let albums_rev = if removed > 0 {
+            sqlx::query(
+                "UPDATE album
+                 SET rev = rev + 1,
+                     updated_at = MAX(updated_at, ?1),
+                     cover_hash = CASE
+                         WHEN cover_hash IS NOT NULL
+                              AND EXISTS (
+                                  SELECT 1 FROM album_item
+                                  WHERE album_id = ?2 AND hash = album.cover_hash
+                              )
+                         THEN cover_hash
+                         ELSE (
+                             SELECT hash FROM album_item
+                             WHERE album_id = ?2
+                             ORDER BY added_at ASC, hash ASC
+                             LIMIT 1
+                         )
+                     END
+                 WHERE album_id = ?2",
+            )
+            .bind(now_ms)
+            .bind(album_id)
+            .execute(&mut *tx)
+            .await?;
+            bump_albums_rev_tx(&mut tx).await?
+        } else {
+            let rev: Option<i64> = sqlx::query_scalar(
+                "SELECT CAST(value AS INTEGER) FROM library_meta WHERE key = 'albums_rev'",
+            )
+            .fetch_optional(&mut *tx)
+            .await?;
+            rev.unwrap_or(0)
+        };
+
+        tx.commit().await?;
+        Ok(Ok((removed, albums_rev)))
     }
 
     /// 导出完整相册与引用账本供写入 `.ppf/albums.json`（只读快照事务保证 `albums_rev` 与条目一致）。

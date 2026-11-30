@@ -2117,6 +2117,7 @@ fn resume_request(grant: &FlowGrant) -> FlowFetchRequest {
         // Only the offer-time precheck reads it; a respawn is past that.
         size_bytes: 0,
         source: proto::FlowItemSource::from_wire(&grant.source),
+        ..Default::default()
     }
 }
 

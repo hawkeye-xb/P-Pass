@@ -317,6 +317,15 @@ pub struct TimelineQuery {
     pub cursor: Option<String>,
     /// Maximum number of items to return.
     pub limit: u32,
+    /// Optional 64-char hex NodeId filter (matches `asset.src_device` or `asset_source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// Optional virtual album ID filter (matches `album_item.album_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub album_id: Option<String>,
+    /// Optional media kind filter: `"photo"` or `"video"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
 }
 
 #[allow(clippy::derivable_impls)]
@@ -325,6 +334,9 @@ impl Default for TimelineQuery {
         Self {
             cursor: None,
             limit: 200,
+            device_id: None,
+            album_id: None,
+            media_kind: None,
         }
     }
 }
@@ -360,22 +372,39 @@ pub struct AssetMeta {
     ///
     /// `None` is the wire-compatible representation of legacy/rebuilt rows
     /// whose source identity is unavailable.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src_device: Option<String>,
+    /// Video duration in milliseconds when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Base64-encoded ThumbHash placeholder bytes when computed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbhash: Option<String>,
+    /// Number of distinct source devices that have delivered this asset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_count: Option<u32>,
+    /// Pair identifier for Live Photo / Motion Photo grouping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_id: Option<String>,
+    /// Role within the pair (`"primary"` or `"companion"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_role: Option<String>,
 }
 
 // ── Thumbnail ───────────────────────────────────────
 
 /// Preset thumbnail sizes.
-/// Serialised as a u32 integer (e.g. 256, 1024) — not a string.
+/// Serialised as a u32 integer (e.g. 256, 1024, 1440) — not a string.
 /// This is the final wire format; chosen before any peer implementation exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThumbSize {
     /// 256 px thumbnail for grid display.
     #[default]
     S256 = 256,
-    /// 1024 px preview for detail view.
+    /// 1024 px legacy preview size (retained for v3 read compatibility).
     S1024 = 1024,
+    /// 1440 px preview for detail view (negotiated via `thumb.1440.v1`).
+    S1440 = 1440,
 }
 
 impl serde::Serialize for ThumbSize {
@@ -390,8 +419,9 @@ impl<'de> serde::Deserialize<'de> for ThumbSize {
         match val {
             256 => Ok(ThumbSize::S256),
             1024 => Ok(ThumbSize::S1024),
+            1440 => Ok(ThumbSize::S1440),
             other => Err(serde::de::Error::custom(format!(
-                "unknown ThumbSize: {} (expected 256 or 1024)",
+                "unknown ThumbSize: {} (expected 256, 1024, or 1440)",
                 other
             ))),
         }
@@ -486,6 +516,18 @@ pub struct FlowFetchRequest {
     /// an automatic item is not sent at all, and an old desktop ignores the key.
     #[serde(skip_serializing_if = "FlowItemSource::is_auto")]
     pub source: FlowItemSource,
+    /// Reserved source album name from the sender device (e.g. Android bucket / iOS album).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_album: Option<String>,
+    /// Reserved source kind classification (e.g. `"library"`, `"camera"`, `"screenshot"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    /// Reserved pair group identifier linking a Live Photo / Motion Photo primary & companion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_group_id: Option<String>,
+    /// Reserved role within the pair group (`"primary"` or `"companion"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_role: Option<String>,
 }
 
 /// #1272: the origin of one [`FlowFetchRequest`]. Unknown values decode as [`Self::Auto`] so a
@@ -807,6 +849,192 @@ pub struct DiagStatus {
     pub detail: Option<String>,
 }
 
+// ── Virtual Albums ──────────────────────────────────
+
+/// Summary metadata for one virtual album (source or shared).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumSummary {
+    pub album_id: String,
+    /// `"source"` or `"shared"`.
+    pub kind: String,
+    /// Full 64-char hex NodeId of the creator device; `None` when created by Desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_device: Option<String>,
+    /// Stable source album key when `kind == "source"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_key: Option<String>,
+    pub name: String,
+    /// Full 64-char hex BLAKE3 hash of the cover asset, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_hash: Option<String>,
+    /// Number of visible assets currently present in this album.
+    pub item_count: u64,
+    pub rev: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// One asset membership row inside an album listing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumItemMeta {
+    pub asset: AssetMeta,
+    /// Full 64-char hex NodeId of the device that added this asset; `None` if added by Desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_by: Option<String>,
+    /// Unix timestamp in milliseconds when added to the album.
+    pub added_at: i64,
+}
+
+/// Request payload for `album.list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumListQuery {}
+
+/// Response payload for `album.list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumListReply {
+    pub albums_rev: i64,
+    pub albums: Vec<AlbumSummary>,
+}
+
+/// Request payload for `album.items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct AlbumItemsQuery {
+    pub album_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub limit: u32,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for AlbumItemsQuery {
+    fn default() -> Self {
+        Self {
+            album_id: String::new(),
+            cursor: None,
+            limit: 200,
+        }
+    }
+}
+
+/// Response payload for `album.items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumItemsReply {
+    pub album_id: String,
+    pub albums_rev: i64,
+    pub items: Vec<AlbumItemMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+/// Request payload for `album.create` (always creates a `shared` album).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumCreateRequest {
+    pub name: String,
+}
+
+/// Response payload for `album.create`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumCreateReply {
+    pub album: AlbumSummary,
+    pub albums_rev: i64,
+}
+
+/// Request payload for `album.rename`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumRenameRequest {
+    pub album_id: String,
+    pub name: String,
+}
+
+/// Response payload for `album.rename`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumRenameReply {
+    pub album: AlbumSummary,
+    pub albums_rev: i64,
+}
+
+/// Request payload for `album.delete`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumDeleteRequest {
+    pub album_id: String,
+}
+
+/// Response payload for `album.delete`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumDeleteReply {
+    pub deleted: bool,
+    pub albums_rev: i64,
+}
+
+/// Request payload for `album.add_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumAddItemsRequest {
+    pub album_id: String,
+    /// BLAKE3 hashes (64-char hex).
+    pub hashes: Vec<String>,
+}
+
+/// Response payload for `album.add_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumAddItemsReply {
+    pub added: u64,
+    pub albums_rev: i64,
+}
+
+/// Request payload for `album.remove_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumRemoveItemsRequest {
+    pub album_id: String,
+    /// BLAKE3 hashes (64-char hex).
+    pub hashes: Vec<String>,
+}
+
+/// Response payload for `album.remove_items`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumRemoveItemsReply {
+    pub removed: u64,
+    pub albums_rev: i64,
+}
+
+/// Push event payload for `albums.changed`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AlbumsChangedEvent {
+    pub albums_rev: i64,
+}
+
+// ── Capability & Event name constants ───────────────
+
+/// Well-known `Hello.capabilities` tokens negotiated on wire v3.
+pub mod capabilities {
+    /// 1440 px detail preview thumbnails (`ThumbSize::S1440`).
+    pub const THUMB_1440_V1: &str = "thumb.1440.v1";
+    /// Virtual albums RPCs (`album.*`) and `albums.changed` push events.
+    pub const ALBUMS_V1: &str = "albums.v1";
+}
+
+/// Well-known push event names shared between QUIC subscriptions and Desktop IPC.
+pub mod events {
+    /// Emitted whenever shared/source album metadata or membership changes.
+    pub const ALBUMS_CHANGED: &str = "albums.changed";
+}
+
 // ── Method name constants ───────────────────────────
 
 /// Well-known method names used in `Req.method`.
@@ -830,6 +1058,13 @@ pub mod methods {
     pub const ASSET_META: &str = "asset.meta";
     pub const THUMB_GET: &str = "thumb.get";
     pub const ASSET_BLOB_TICKET: &str = "asset.blob_ticket";
+    pub const ALBUM_LIST: &str = "album.list";
+    pub const ALBUM_ITEMS: &str = "album.items";
+    pub const ALBUM_CREATE: &str = "album.create";
+    pub const ALBUM_RENAME: &str = "album.rename";
+    pub const ALBUM_DELETE: &str = "album.delete";
+    pub const ALBUM_ADD_ITEMS: &str = "album.add_items";
+    pub const ALBUM_REMOVE_ITEMS: &str = "album.remove_items";
     /// REBUILD-02: creates the Desktop-side current item grant. It carries no
     /// content and is not part of the frozen batch backup protocol.
     pub const FLOW_OFFER: &str = "flow.offer";
@@ -1165,6 +1400,7 @@ mod tests {
         TimelineQuery {
             cursor: Some("opaque-cursor".into()),
             limit: 50,
+            ..Default::default()
         }
     );
 
@@ -1182,6 +1418,7 @@ mod tests {
                 src_device: Some(
                     "0101010101010101010101010101010101010101010101010101010101010101".into()
                 ),
+                ..Default::default()
             }],
             next: Some("next-cursor".into()),
         }
@@ -1198,6 +1435,7 @@ mod tests {
             height: 1080,
             bytes: 50_000_000,
             src_device: Some("a1b2c3d4".into()),
+            ..Default::default()
         }
     );
 
@@ -1211,15 +1449,160 @@ mod tests {
             height: 3024,
             bytes: 3_500_000,
             src_device: Some("a1b2c3d4".into()),
+            ..Default::default()
         };
         let json = serde_json::to_string(&current).unwrap();
         assert!(json.contains("\"src_device\":\"a1b2c3d4\""));
+        assert!(!json.contains("duration_ms"));
+        assert!(!json.contains("thumbhash"));
+        assert!(!json.contains("source_count"));
+        assert!(!json.contains("pair_id"));
+        assert!(!json.contains("pair_role"));
         assert_eq!(serde_json::from_str::<AssetMeta>(&json).unwrap(), current);
 
         let old = r#"{"hash":"abcdef1234567890","taken_at":1690000000,"media_type":"photo","width":4032,"height":3024,"bytes":3500000}"#;
+        let parsed: AssetMeta = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.src_device, None);
+        assert_eq!(parsed.duration_ms, None);
+        assert_eq!(parsed.thumbhash, None);
+        assert_eq!(parsed.source_count, None);
+        assert_eq!(parsed.pair_id, None);
+        assert_eq!(parsed.pair_role, None);
+    }
+
+    #[test]
+    fn proto_v3_extensions_roundtrip_and_compat() {
+        assert_eq!(crate::PROTO_VER, 3);
+        assert_eq!(crate::MIN_SUPPORTED_VER, 3);
+
+        // ThumbSize: S256 / S1024 / S1440 all serialize as integers and roundtrip.
+        for (size, expected) in [
+            (ThumbSize::S256, "256"),
+            (ThumbSize::S1024, "1024"),
+            (ThumbSize::S1440, "1440"),
+        ] {
+            let s = serde_json::to_string(&size).unwrap();
+            assert_eq!(s, expected);
+            assert_eq!(serde_json::from_str::<ThumbSize>(&s).unwrap(), size);
+        }
+        assert!(serde_json::from_str::<ThumbSize>("512").is_err());
+
+        // TimelineQuery: optional filters omitted when None, preserved when Some.
+        let legacy_tq: TimelineQuery =
+            serde_json::from_str(r#"{"cursor":null,"limit":100}"#).unwrap();
+        assert_eq!(legacy_tq.device_id, None);
+        assert_eq!(legacy_tq.album_id, None);
+        assert_eq!(legacy_tq.media_kind, None);
+        let legacy_json = serde_json::to_string(&legacy_tq).unwrap();
+        assert!(!legacy_json.contains("device_id"));
+        assert!(!legacy_json.contains("album_id"));
+        assert!(!legacy_json.contains("media_kind"));
+
+        let filtered_tq = TimelineQuery {
+            cursor: Some("c1".into()),
+            limit: 50,
+            device_id: Some("aa".repeat(32)),
+            album_id: Some("alb-1".into()),
+            media_kind: Some("video".into()),
+        };
         assert_eq!(
-            serde_json::from_str::<AssetMeta>(old).unwrap().src_device,
-            None
+            serde_json::from_str::<TimelineQuery>(&serde_json::to_string(&filtered_tq).unwrap())
+                .unwrap(),
+            filtered_tq
+        );
+
+        // AssetMeta extended fields roundtrip.
+        let rich = AssetMeta {
+            hash: "aa".repeat(32),
+            taken_at: 1_700_000_000,
+            media_type: "video".into(),
+            width: 1920,
+            height: 1080,
+            bytes: 12_345,
+            src_device: Some("bb".repeat(32)),
+            duration_ms: Some(15_400),
+            thumbhash: Some("AQIDBA==".into()),
+            source_count: Some(2),
+            pair_id: Some("pair-1".into()),
+            pair_role: Some("primary".into()),
+        };
+        assert_eq!(
+            serde_json::from_str::<AssetMeta>(&serde_json::to_string(&rich).unwrap()).unwrap(),
+            rich
+        );
+
+        // FlowFetchRequest reserved fields omitted when None, preserved when Some.
+        let legacy_flow: FlowFetchRequest = serde_json::from_str(
+            r#"{"queue_sequence":1,"pairing_id":"p","lease_token":"l","content_hash":"h","file_name":"a.jpg","media_type":"image/jpeg","provider":"pr","capture_at_ms":0,"size_bytes":10}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_flow.source_album, None);
+        assert_eq!(legacy_flow.source_kind, None);
+        assert_eq!(legacy_flow.pair_group_id, None);
+        assert_eq!(legacy_flow.pair_role, None);
+        let legacy_flow_json = serde_json::to_string(&legacy_flow).unwrap();
+        assert!(!legacy_flow_json.contains("source_album"));
+        assert!(!legacy_flow_json.contains("source_kind"));
+        assert!(!legacy_flow_json.contains("pair_group_id"));
+        assert!(!legacy_flow_json.contains("pair_role"));
+
+        let extended_flow = FlowFetchRequest {
+            source_album: Some("Camera".into()),
+            source_kind: Some("library".into()),
+            pair_group_id: Some("pg-1".into()),
+            pair_role: Some("companion".into()),
+            ..legacy_flow
+        };
+        assert_eq!(
+            serde_json::from_str::<FlowFetchRequest>(
+                &serde_json::to_string(&extended_flow).unwrap()
+            )
+            .unwrap(),
+            extended_flow
+        );
+
+        // Album RPC payloads roundtrip.
+        let summary = AlbumSummary {
+            album_id: "alb-1".into(),
+            kind: "shared".into(),
+            owner_device: Some("cc".repeat(32)),
+            source_key: None,
+            name: "Trip".into(),
+            cover_hash: Some("aa".repeat(32)),
+            item_count: 3,
+            rev: 2,
+            created_at: 1000,
+            updated_at: 2000,
+        };
+        let list_reply = AlbumListReply {
+            albums_rev: 5,
+            albums: vec![summary.clone()],
+        };
+        assert_eq!(
+            serde_json::from_str::<AlbumListReply>(&serde_json::to_string(&list_reply).unwrap())
+                .unwrap(),
+            list_reply
+        );
+        let items_reply = AlbumItemsReply {
+            album_id: "alb-1".into(),
+            albums_rev: 5,
+            items: vec![AlbumItemMeta {
+                asset: rich,
+                added_by: Some("cc".repeat(32)),
+                added_at: 1500,
+            }],
+            next: Some("cur-2".into()),
+        };
+        assert_eq!(
+            serde_json::from_str::<AlbumItemsReply>(&serde_json::to_string(&items_reply).unwrap())
+                .unwrap(),
+            items_reply
+        );
+        let changed = AlbumsChangedEvent { albums_rev: 5 };
+        assert_eq!(
+            serde_json::from_str::<AlbumsChangedEvent>(&serde_json::to_string(&changed).unwrap())
+                .unwrap(),
+            changed
         );
     }
 
@@ -1284,6 +1667,7 @@ mod tests {
             capture_at_ms: 1_700_000_000_000,
             size_bytes: 3_000_000,
             source: FlowItemSource::Picked,
+            ..Default::default()
         }
     );
 
