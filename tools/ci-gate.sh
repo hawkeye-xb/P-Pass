@@ -4,8 +4,9 @@
 #   NEEDS='${{ toJSON(needs) }}' tools/ci-gate.sh
 #
 # 上游任一 job 是 failure / cancelled ⇒ 退出 1；success 与 skipped（按需跳过）⇒ 通过。
-# 汇总 job 必须写 `if: always()`：否则上游一红它就被跳过，而 skipped 对必过项算通过，
-# 等于没设门。读不懂 NEEDS（空、不是 JSON、一个 job 都没有）一律判失败。
+# 汇总 job 必须写 `if: ${{ !cancelled() }}`：否则上游一红它就被跳过，而 skipped 对必过项算通过，
+# 等于没设门；并发取消时整条 run 被取消，不用 `always()` 是为了避免把 cancelled 判成 failure 假红。
+# 读不懂 NEEDS（空、不是 JSON、一个 job 都没有）一律判失败。
 
 set -uo pipefail
 

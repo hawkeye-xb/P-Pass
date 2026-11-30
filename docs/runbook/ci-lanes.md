@@ -81,9 +81,9 @@ stub `gh` 真跑两个脚本，再从 `release.yml` 抽收敛步骤的 run 块�
 - composite action 里每个 `run` 步骤**必须**显式写 `shell:`；actionlint 默认不扫那个
   文件，语法错误要到 CI 真跑才暴露。
 
-## acceptance gate（#1422）
+## acceptance gate（#1422 / #2130）
 
-`ci-docs.yml` 里名字写死的 job `acceptance gate`：PR 碰界面文案路径（`acceptance-gate.sh` 的 `UI_GLOBS`）、核心路径，或 `apps/**` 下的非测试文件（测试位置见 `acceptance-gate.sh` 的 `TEST_RE`）时，
+`ci-acceptance.yml` 里名字写死的独立 job `acceptance gate`（#2130 从 `ci-docs.yml` 拆出，与 `edited` 触发隔离，避免 bot 修改 PR 正文取消 `CI Docs` 文件门禁）：PR 碰界面文案路径（`acceptance-gate.sh` 的 `UI_GLOBS`）、核心路径，或 `apps/**` 下的非测试文件（测试位置见 `acceptance-gate.sh` 的 `TEST_RE`）时，
 按级别判（#1471 按版本验收）：用户看得到的改动（含只改更新说明）合入不要验收行，直接绿，发版前由 `just release-scope` 的台账兜住；
 碰核心的要正文引用 origin/main 上已采纳的方案，看不见的核心（如发布链脚本）还要改动带测试，否则红；只改版本号行的核心文件不算核心
 （`ci-paths.sh core --diff`）；自动级直接绿。改正文补方案引用后 `edited` 事件会重跑它。

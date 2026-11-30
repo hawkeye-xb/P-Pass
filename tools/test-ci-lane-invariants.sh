@@ -14,8 +14,10 @@
 #      `Install cargo-deny`、`License and bans audit (src-tauri)`、`Advisory audit (…)`、`vite build (UI)`
 #      四步必须存在且**不带任何 `if:`**（跟着 desktop-windows 无条件跑——判的是 Cargo.lock / advisory DB /
 #      Node 产物，与 runner 平台无关）；整个 action 不许有按 Linux 分支的步骤，`System deps (tauri v2 on Linux)`
-#      不许回来。两条必需检查名（`desktop (windows-latest)`、`CI Desktop gate`）与 gate 的 `if: always()`
-#      也在断言里（一个字不能改）。
+#      不许回来。两条必需检查名（`desktop (windows-latest)`、`CI Desktop gate`）也在断言里（一个字不能改）。
+#   4b. #2130：5 条 lane 的汇总 `gate` job 必须写 `if: ${{ !cancelled() }}`（不得写 `always()`），避免并发取消时把
+#       `cancelled` 判成 `FAILURE` 假红；`ci-docs.yml` 隔离 `edited`/`ready_for_review` 且不再承载 `acceptance-gate`；
+#       `ci-acceptance.yml` 独立承担 `acceptance gate` 必需检查并在 bot `edited` 时不取消在跑任务且不跳过（防 fail-open）。
 #   5. #1556：release.yml 有 workflow 级 concurrency——tag 含 `-test.` 的 test 发布固定到
 #      key `test-channel`、cancel-in-progress: false（新 run 排队等前一个跑完，不取消）；
 #      stable 发布用另一个 key。两个 test tag 必须同组，test 与 stable 必须不同组。
@@ -77,6 +79,14 @@ RELEASE_GROUP_RE = re.compile(
 )
 DESKTOP_WIN_NAME = "desktop (windows-latest)"
 DESKTOP_GATE_NAME = "CI Desktop gate"
+GATE_NAMES = {
+    "ci-rust.yml": "CI Rust gate",
+    "ci-desktop.yml": "CI Desktop gate",
+    "ci-android.yml": "CI Android gate",
+    "ci-ios.yml": "CI iOS gate",
+    "ci-docs.yml": "CI Docs gate",
+}
+GATE_IF_RE = re.compile(r"^\$\{\{\s*!cancelled\(\)\s*\}\}$")
 # #1555：这四步原来带 `if: runner.os == 'Linux'`，现在跟着 desktop-windows 无条件跑。
 PORTABLE_STEPS = {
     "Install cargo-deny",
@@ -129,19 +139,28 @@ for lane in LANES:
             bad.append(f"{lane}: Windows job「{name}」必须满足四端 PR 对称门禁（!cancelled() && 开头、无 ||、不得跳过 pull_request），实为 {cond!r}")
 
     if lane == "ci-docs.yml":
+        pr_on = on.get("pull_request") if isinstance(on, dict) else None
+        pr_types = pr_on.get("types") if isinstance(pr_on, dict) else None
+        if isinstance(pr_types, list) and any(t in pr_types for t in ("edited", "ready_for_review")):
+            bad.append(
+                f"ci-docs.yml: on.pull_request.types 不得包含 edited / ready_for_review（避免正文编辑取消文件门禁），实为 {pr_types!r}"
+            )
+        if "acceptance-gate" in jobs:
+            bad.append("ci-docs.yml: acceptance-gate 必须拆出至独立 ci-acceptance.yml，不得与 edited 共享并发组")
         steps = jobs.get("changes", {}).get("steps", [])
         c_with = next((step.get("with", {}) for step in steps if step.get("id") == "c"), {})
         c_lane = c_with.get("lane", "")
         if c_lane:
             if c_lane != "docs":
                 bad.append(f"ci-docs.yml: changes step c lane 应为 docs，实为 {c_lane!r}")
-            for name in ("AGENTS.md", "CLAUDE.md"):
-                if subprocess.run(
-                    ["python3", "-B", "-I", sys.argv[3], "ci", "--repo", sys.argv[4], "--base", "-", "--lane", c_lane],
-                    input=name + "\n",
-                    capture_output=True, text=True, check=True,
-                ).stdout.strip() != "true":
-                    bad.append(f"ci-docs.yml: only changing {name} must run the docs check")
+            elif os.path.realpath(root) == os.path.realpath(sys.argv[4]):
+                for name in ("AGENTS.md", "CLAUDE.md"):
+                    if subprocess.run(
+                        ["python3", "-B", "-I", sys.argv[3], "ci", "--repo", sys.argv[4], "--base", "-", "--lane", c_lane],
+                        input=name + "\n",
+                        capture_output=True, text=True, check=True,
+                    ).stdout.strip() != "true":
+                        bad.append(f"ci-docs.yml: only changing {name} must run the docs check")
         else:
             paths = c_with.get("paths", "")
             globs = [line.strip() for line in paths.splitlines() if line.strip() and not line.lstrip().startswith("#")]
@@ -168,8 +187,6 @@ for lane in LANES:
         else:
             if ios_gate.get("name") != "CI iOS gate":
                 bad.append(f"ci-ios.yml: gate 的 name 应为「CI iOS gate」，实为 {ios_gate.get('name')!r}")
-            if ios_gate.get("if") != "always()":
-                bad.append(f"ci-ios.yml: gate 的 if 必须是 always()，实为 {ios_gate.get('if')!r}")
             gneeds = ios_gate.get("needs")
             if not isinstance(gneeds, list) or not {"changes", "ios-static", "ios", "ios-packages", "ios-ffi"} <= set(gneeds):
                 bad.append(f"ci-ios.yml: gate.needs 必须含 changes/ios-static/ios/ios-packages/ios-ffi，实为 {gneeds!r}")
@@ -202,8 +219,6 @@ for lane in LANES:
         else:
             if gate.get("name") != DESKTOP_GATE_NAME:
                 bad.append(f"ci-desktop.yml: gate 的 name 应为「{DESKTOP_GATE_NAME}」，实为 {gate.get('name')!r}")
-            if gate.get("if") != "always()":
-                bad.append(f"ci-desktop.yml: gate 的 if 必须是 always()，实为 {gate.get('if')!r}")
             needs = gate.get("needs")
             if not isinstance(needs, list):
                 bad.append(f"ci-desktop.yml: gate.needs 必须是列表，实为 {needs!r}")
@@ -213,9 +228,66 @@ for lane in LANES:
                 if not {"changes", "desktop-windows"} <= set(needs):
                     bad.append(f"ci-desktop.yml: gate.needs 必须含 changes / desktop-windows，实为 {needs!r}")
 
+    # #2130：所有 5 条 lane 的汇总 gate 必须用 ${{ !cancelled() }}，绝不能用 always()（避免并发取消判假红）。
+    lane_gate = jobs.get("gate")
+    if not isinstance(lane_gate, dict):
+        bad.append(f"{lane}: 缺 gate job（{GATE_NAMES[lane]}）")
+    else:
+        if lane_gate.get("name") != GATE_NAMES[lane]:
+            bad.append(f"{lane}: gate 的 name 应为「{GATE_NAMES[lane]}」，实为 {lane_gate.get('name')!r}")
+        gate_if = lane_gate.get("if")
+        if not isinstance(gate_if, str) or not GATE_IF_RE.match(gate_if.strip()):
+            bad.append(f"{lane}: gate 的 if 必须是 ${{{{ !cancelled() }}}}（不得为 always() 或省略），实为 {gate_if!r}")
+
 missing = WIN_NAMES - seen_win
 if missing:
     bad.append("缺 Windows job：" + "、".join(sorted(missing)))
+
+# #2130：acceptance gate 必须独立在 ci-acceptance.yml，保住必需检查名且不被 bot edited 干扰或 fail-open。
+acc_path = os.path.join(wf, "ci-acceptance.yml")
+try:
+    with open(acc_path, encoding="utf-8") as f:
+        acc = yaml.safe_load(f)
+except Exception as e:
+    bad.append(f"ci-acceptance.yml: 读不出 YAML（{e}）")
+    acc = None
+if isinstance(acc, dict):
+    acc_on = acc.get("on", acc.get(True))
+    acc_pr = acc_on.get("pull_request") if isinstance(acc_on, dict) else None
+    if not isinstance(acc_pr, dict) or acc_pr.get("branches") != ["main"]:
+        bad.append(f"ci-acceptance.yml: on.pull_request.branches 应为 [main]，实为 {acc_pr!r}")
+    else:
+        acc_types = acc_pr.get("types")
+        req_types = {"opened", "synchronize", "reopened", "edited", "ready_for_review"}
+        if not isinstance(acc_types, list) or not (req_types <= set(acc_types)):
+            bad.append(f"ci-acceptance.yml: on.pull_request.types 必须包含 {sorted(req_types)}，实为 {acc_types!r}")
+    if acc.get("permissions") != {"contents": "read"}:
+        bad.append(f"ci-acceptance.yml: permissions 应恰为 {{'contents': 'read'}}，实为 {acc.get('permissions')!r}")
+    acc_conc = acc.get("concurrency")
+    acc_cip = acc_conc.get("cancel-in-progress") if isinstance(acc_conc, dict) else None
+    if (
+        not isinstance(acc_cip, str)
+        or "github.event.action != 'edited'" not in acc_cip
+        or "github.event.sender.type != 'Bot'" not in acc_cip
+    ):
+        bad.append(
+            f"ci-acceptance.yml: concurrency.cancel-in-progress 必须避免 bot edited 取消在跑检查，实为 {acc_cip!r}"
+        )
+    acc_jobs = acc.get("jobs") or {}
+    acc_job = acc_jobs.get("acceptance-gate")
+    if not isinstance(acc_job, dict):
+        bad.append("ci-acceptance.yml: 缺 acceptance-gate job")
+    else:
+        if acc_job.get("name") != "acceptance gate":
+            bad.append(f"ci-acceptance.yml: acceptance-gate 的 name 应为「acceptance gate」，实为 {acc_job.get('name')!r}")
+        acc_if = str(acc_job.get("if") or "")
+        if "sender.type" in acc_if or "action != 'edited'" in acc_if:
+            bad.append(
+                f"ci-acceptance.yml: acceptance-gate 不得在 job 级 if 跳过 bot edited（会导致 SKIPPED 覆盖 FAILURE 的 fail-open），实为 {acc_if!r}"
+            )
+        steps_txt = "\n".join(str(s.get("run", "")) for s in (acc_job.get("steps") or []) if isinstance(s, dict))
+        if "tools/flow/acceptance-gate.sh check" not in steps_txt:
+            bad.append("ci-acceptance.yml: acceptance-gate 必须执行 tools/flow/acceptance-gate.sh check")
 
 # #1555：共享 action 里的 Linux-only 判断与系统依赖必须没有了。
 try:
@@ -485,10 +557,33 @@ mutant "System deps (tauri v2 on Linux) 加回来" .github/actions/desktop-check
   "s/^(    - name: Stub sidecar)\$/    - name: System deps (tauri v2 on Linux)\n      shell: bash\n      run: echo apt\n\\1/"
 mutant "gate.needs 加回 desktop-linux" .github/workflows/ci-desktop.yml \
   "s/^    needs: \\[changes, desktop-windows\\]\$/    needs: [changes, desktop-linux, desktop-windows]/"
-mutant "CI Desktop gate 去掉 if: always()" .github/workflows/ci-desktop.yml \
-  "/^  gate:/,/^    runs-on:/ s/^    if: always\\(\\)\$/    if: false/"
+mutant "CI Desktop gate 退回 if: always()" .github/workflows/ci-desktop.yml \
+  "/^  gate:/,/^    runs-on:/ s/^    if: .*$/    if: always()/"
+mutant "CI Desktop gate 改为 if: false" .github/workflows/ci-desktop.yml \
+  "/^  gate:/,/^    runs-on:/ s/^    if: .*$/    if: false/"
+mutant "CI Rust gate 退回 if: always()" .github/workflows/ci-rust.yml \
+  "/^  gate:/,/^    runs-on:/ s/^    if: .*$/    if: always()/"
+mutant "CI Android gate 退回 if: always()" .github/workflows/ci-android.yml \
+  "/^  gate:/,/^    runs-on:/ s/^    if: .*$/    if: always()/"
+mutant "CI iOS gate 退回 if: always()" .github/workflows/ci-ios.yml \
+  "/^  gate:/,/^    runs-on:/ s/^    if: .*$/    if: always()/"
+mutant "CI Docs gate 退回 if: always()" .github/workflows/ci-docs.yml \
+  "/^  gate:/,/^    runs-on:/ s/^    if: .*$/    if: always()/"
 mutant "CI Desktop gate 改名字" .github/workflows/ci-desktop.yml \
   "s/^    name: CI Desktop gate\$/    name: CI Desktop Gate/"
+
+mutant "ci-docs.yml 加回 edited 触发" .github/workflows/ci-docs.yml \
+  "/^  pull_request:\$/,/^  workflow_call:\$/ s/^    branches: \\[main\\]\$/    branches: [main]\n    types: [opened, synchronize, reopened, edited, ready_for_review]/"
+mutant "ci-docs.yml 加回 acceptance-gate job" .github/workflows/ci-docs.yml \
+  "s/^  docs:\$/  acceptance-gate:\n    name: acceptance gate\n    runs-on: ubuntu-latest\n  docs:/"
+mutant "ci-acceptance.yml 改掉必需检查名" .github/workflows/ci-acceptance.yml \
+  "s/^    name: acceptance gate\$/    name: acceptance-gate/"
+mutant "ci-acceptance.yml 去掉 edited 触发" .github/workflows/ci-acceptance.yml \
+  "s/, edited,/,/"
+mutant "ci-acceptance.yml 的 cancel-in-progress 改回无条件 true" .github/workflows/ci-acceptance.yml \
+  "s/^  cancel-in-progress: .*/  cancel-in-progress: true/"
+mutant "ci-acceptance.yml 的 acceptance-gate 在 job 级跳过 bot edited（fail-open）" .github/workflows/ci-acceptance.yml \
+  "/^  acceptance-gate:\$/,/^    runs-on:\$/ s/^    if: .*\$/    if: \${{ github.event_name == 'pull_request' \&\& (github.event.action != 'edited' || github.event.sender.type != 'Bot') }}/"
 
 mutant "release.yml 去掉 workflow 级 concurrency" .github/workflows/release.yml \
   "/^concurrency:\$/,/^jobs:\$/d"
@@ -498,8 +593,8 @@ mutant "release.yml 的 test 匹配条件改成 stable" .github/workflows/releas
   "s/'-test.'/'-stable.'/"
 mutant "release.yml 的 stable 也并进 test-channel 组" .github/workflows/release.yml \
   "s/format\('release-stable-.*inputs\.tag\)/'test-channel'/"
-mutant "ci-docs 的 acceptance-gate 加回越级的 issues: read" .github/workflows/ci-docs.yml \
-  "/^  acceptance-gate:\$/,/^    steps:\$/ s/^      contents: read\$/      contents: read\n      issues: read/"
+mutant "ci-docs 的 docs job 加回越级的 issues: read" .github/workflows/ci-docs.yml \
+  "/^  docs:\$/,/^    steps:\$/ s/^    runs-on: ubuntu-latest\$/    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      issues: read/"
 mutant "main-red.yml 的 actions: write 退回 read" .github/workflows/main-red.yml \
   "s/^  actions: write\$/  actions: read/"
 mutant "main-red.yml 越权新增 pull-requests: write" .github/workflows/main-red.yml \

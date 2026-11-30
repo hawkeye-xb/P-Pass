@@ -394,5 +394,65 @@ JSON
 run_watch "${SCRIPT}" --state-file "${FAKE}/not_a_dir/state8.txt"
 [ "${rc}" -eq 2 ] && has "状态文件" && ok "场景8：state-file 写入失败时显式报错并退出 2" || bad "场景8：state-file 写入失败未传播，rc=${rc}：${out}"
 
+# ── 9. CANCELLED 不写入 <pr>:<sha>:failed，同 SHA 后续真实失败仍唤醒 ────────
+reset_case
+cat >"${FAKE}/scenario.json" <<'JSON'
+{
+  "polls": [
+    {
+      "open": [{"number": 901, "title": "ci: concurrent cancel", "headRefOid": "sha901", "state": "OPEN"}],
+      "status": {
+        "901": {"rc": 1, "out": "PR #901 ci: concurrent cancel\n\n检查：未过 1，进行中 0\n  ✗ CI Docs gate（CANCELLED）https://example.invalid/1\n\n未解决的评审线程：0\n\n冲突：无\n\n合不进去：1 个检查没过"}
+      }
+    }
+  ]
+}
+JSON
+run_watch "${SCRIPT}" --state-file "${FAKE}/state9.txt"
+[ "${rc}" -eq 1 ] && has "[CANCELLED]" && ok "场景9a：纯 CANCELLED 退出 1 且标为 [CANCELLED]" || bad "场景9a：应标为 [CANCELLED] 并退出 1，rc=${rc}：${out}"
+! grep -Fxq "901:sha901:failed" "${FAKE}/state9.txt" && grep -Fxq "901:sha901:cancelled" "${FAKE}/state9.txt" && ok "场景9a：记为 cancelled 而非 failed" || bad "场景9a：state-file 异常：$(cat "${FAKE}/state9.txt")"
+
+reset_case
+cat >"${FAKE}/scenario.json" <<'JSON'
+{
+  "polls": [
+    {
+      "open": [{"number": 901, "title": "ci: concurrent cancel", "headRefOid": "sha901", "state": "OPEN"}],
+      "status": {
+        "901": {"rc": 1, "out": "PR #901 ci: concurrent cancel\n\n检查：未过 1，进行中 0\n  ✗ CI Rust gate（FAILURE）https://example.invalid/2\n\n未解决的评审线程：0\n\n冲突：无\n\n合不进去：1 个检查没过"}
+      }
+    },
+    {
+      "open": [],
+      "views": {
+        "901": {"number": 901, "title": "ci: concurrent cancel", "headRefOid": "sha901", "state": "MERGED"}
+      },
+      "status": {
+        "901": {"rc": 0, "out": "PR #901 ci: concurrent cancel\n✅ 已合入"}
+      }
+    }
+  ]
+}
+JSON
+run_watch "${SCRIPT}" --state-file "${FAKE}/state9.txt"
+[ "${rc}" -eq 1 ] && has "[FAILED]" && has "901:sha901:failed" && ok "场景9b：同一 SHA 后续真实失败不被吞掉，正常报警退出 1" || bad "场景9b：同 SHA 后续真实失败被吞掉，rc=${rc}：${out}"
+grep -Fxq "901:sha901:failed" "${FAKE}/state9.txt" && ok "场景9b：state-file 记入 901:sha901:failed" || bad "场景9b：state-file 未记入 failed"
+
+reset_case
+cat >"${FAKE}/scenario.json" <<'JSON'
+{
+  "polls": [
+    {
+      "open": [{"number": 902, "title": "fix: CANCELLED 文案", "headRefOid": "sha902", "state": "OPEN"}],
+      "status": {
+        "902": {"rc": 1, "out": "PR #902 fix: CANCELLED 文案\n\n检查：未过 0，进行中 0\n\n未解决的评审线程：1\n  PRRT_1  foo.sh:1  @bot\n      ✗ CI Docs gate（CANCELLED）\n\n冲突：无\n\n合不进去：1 条评审线程没解决"}
+      }
+    }
+  ]
+}
+JSON
+run_watch "${SCRIPT}" --state-file "${FAKE}/state9.txt"
+[ "${rc}" -eq 1 ] && has "[FAILED]" && grep -Fxq "902:sha902:failed" "${FAKE}/state9.txt" && ok "场景9c：标题/评审正文含 CANCELLED 但非检查取消时仍记为 failed" || bad "场景9c：被标题或评论文本误导，rc=${rc}：${out}"
+
 printf '\n通过 %d，失败 %d\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

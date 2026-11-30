@@ -303,11 +303,11 @@ jobs:
           "$RUNNER_TEMP/asc-venv/bin/python" tools/ios/asc-certificates.py | tee "$RUNNER_TEMP/certs.md"
           cat "$RUNNER_TEMP/certs.md" >> "$GITHUB_STEP_SUMMARY"
 
-  # #1187：分支保护只要求这一条。`if: always()` 必不可少，见 ci-android.yml 同名 job。
+  # #1187 / #2130：分支保护只要求这一条。`!cancelled()` 必不可少，见 ci-android.yml 同名 job。
   # 手动上传 TestFlight 那条路径不在这里汇总（它不是合入门）。
   gate:
     name: CI iOS gate
-    if: always()
+    if: ${{ !cancelled() }}
     needs: [changes, ios-static, ios, ios-packages, ios-ffi]
     runs-on: ubuntu-latest
     timeout-minutes: 5

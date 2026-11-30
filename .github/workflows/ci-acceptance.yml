@@ -1,0 +1,58 @@
+# #2130 / #1422 / #1471：PR 正文与核心方案引用门禁（acceptance gate）。
+#
+# 独立成轻量 workflow（与 ci-docs.yml 隔离）：
+#   - ci-docs.yml 不再监听 edited / ready_for_review，bot 或人工修改 PR 正文不再并发取消并重跑
+#     md-check / flow-tests / release-dry-run 等文件类 job。
+#   - 本 job name 固定为 `acceptance gate`，保持 main 分支保护必需检查名不变。
+#   - concurrency.cancel-in-progress 仅在非 edited，或非 bot 且修改正文（changes.body != null）时取消旧 run；
+#     bot edited / 仅改标题不打断在跑检查，且不在 job 级 if 里跳过（避免 SKIPPED 覆盖 FAILURE 的 fail-open）。
+name: CI Acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-acceptance-${{ github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event.action != 'edited' || (github.event.sender.type != 'Bot' && github.event.changes.body != null) }}
+
+jobs:
+  # #1471 按版本验收：用户看得到的改动合入时不要验收行（发版前由 just release-scope 的台账清零兜住）；
+  # 本 job 只把核心的方案关：碰核心的要正文引用已采纳方案，看不见的核心还要带测试。
+  # 判定见 tools/flow/acceptance-gate.sh 头注释。名字写死，不依赖路径判定。
+  acceptance-gate:
+    name: acceptance gate
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: 判据测试
+        if: ${{ github.event.action != 'edited' || (github.event.sender.type != 'Bot' && github.event.changes.body != null) }}
+        run: |
+          bash tools/test-acceptance-gate.sh
+          bash tools/test-release-scope.sh
+          bash tools/test-release-acceptance.sh
+      - name: 核心方案检查
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          printf '%s\n' "$PR_BODY" >"${RUNNER_TEMP}/pr-body.txt"
+          git -c core.quotepath=false diff --name-only --no-renames "origin/${BASE_REF}...HEAD" >"${RUNNER_TEMP}/pr-files.txt"
+          # 完整 diff：只改版本号行的核心文件不算核心（#1451，判定在 tools/ci-paths.sh）。
+          git -c core.quotepath=false diff --no-color --no-renames --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ "origin/${BASE_REF}...HEAD" >"${RUNNER_TEMP}/pr.diff"
+          cards_arg=()
+          case "$PR_AUTHOR" in app/dependabot | dependabot | "dependabot[bot]") cards_arg+=(--cards "") ;; esac
+          bash tools/flow/acceptance-gate.sh check --files "${RUNNER_TEMP}/pr-files.txt" --body "${RUNNER_TEMP}/pr-body.txt" \
+            --diff "${RUNNER_TEMP}/pr.diff" ${cards_arg[@]+"${cards_arg[@]}"}
