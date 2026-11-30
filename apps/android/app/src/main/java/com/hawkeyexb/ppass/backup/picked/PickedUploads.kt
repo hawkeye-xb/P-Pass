@@ -7,8 +7,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 
 /**
- * #1272 挑几张传：App 侧入口。选择器给的 URI 在这里登记成一批手选订单，之后由 [com.hawkeyexb.ppass.backup.flow.FlowEngine]
- * 在同一条循环里（手选优先）传走。**不需要任何照片权限**；也**不会**写进备份范围。
+ * 挑几张传 App 侧入口：将选择器 URI 登记为手选订单，不申请照片权限也不写入备份范围。
  */
 object PickedUploads {
     /** 一次最多挑几张：Android 系统选择器的上限（AOSP `PICK_IMAGES_MAX_LIMIT`），iOS 的 selectionLimit 与之一致。 */
@@ -49,10 +48,7 @@ object PickedUploads {
         return items.size
     }
 
-    /**
-     * #1272 §4「有限访问」：开启自动备份时用户只授权了部分照片——把系统此刻允许我们看见的图片按手选链路传一次
-     * （不进备份范围、以后追加授权的不会自动跟着传）。返回实际登记的张数（Android 的有限授权是累计的，以此为准）。
-     */
+    /** 有限访问下将系统当前可见照片按手选链路传一次（不进备份范围，不跟传后续新增）。 */
     fun enqueueAllowedImages(context: Context): Int {
         val app = context.applicationContext
         val uris = runCatching {

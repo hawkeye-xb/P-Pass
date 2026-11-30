@@ -1,6 +1,4 @@
-// #1072: the phone's half of protocol v2 version negotiation (crates/proto version.rs `compatibility`,
-// Role::Phone). The desktop already refuses an outdated phone; this covers the other direction — a
-// pre-v2 desktop answers without `ver`, so only the phone can tell.
+// Phone-side protocol v2 version negotiation (mirrors `proto::compatibility`, including pre-v2 peers without `ver`).
 package com.hawkeyexb.ppass.proto
 
 /** Which device has to be updated before the two can talk again. */
@@ -17,8 +15,7 @@ fun outdatedSideOf(peerVer: Int, peerMinVer: Int): OutdatedSide? = when {
 class ProtocolOutdatedException(val side: OutdatedSide) : IllegalStateException("protocol version mismatch: $side outdated")
 
 /**
- * `phone_outdated` / `desktop_outdated` → the side; `unsupported_method` (the desktop does not know a
- * method this phone relies on) → the desktop (#1069 sign-off); any other reason → null.
+ * `phone_outdated` / `desktop_outdated` → the outdated side; `unsupported_method` → desktop; anything else → null.
  */
 fun outdatedSideOf(reason: Reason): OutdatedSide? = when (reason) {
     Reason.PHONE_OUTDATED -> OutdatedSide.PHONE

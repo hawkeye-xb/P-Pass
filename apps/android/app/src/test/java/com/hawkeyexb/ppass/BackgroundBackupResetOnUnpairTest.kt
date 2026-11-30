@@ -9,16 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * MOB-68 立的规矩：断开配对绝不能把后台备份**打开**。那一条不变。
- *
- * MOB-93 改的是另一半。MOB-68 当时把"不许打开"实现成了"连用户的意图
- * 一起清掉"，理由写在 `clearLocalPairing` 的注释里——「下一轮 onboarding
- * 会重新问」。#257 加了快速重连（连回以前连过的电脑直接回首页、跳过
- * onboarding）之后，那个"重新问"不再必然发生，意图有去无回，兜底对账
- * 的载体跟着一起没了（真机取证见 MOB-93）。
- *
- * 所以清意图这件事挪到了它本来该在的地方：**换一台新电脑时的 onboarding
- * 入口**。断开只负责停生产者。
+ * 断开配对仅停止后台生产者并绝不打开后台备份；清除用户备份意图的逻辑仅在「换新电脑的 onboarding 入口」触发。
  */
 class BackgroundBackupResetOnUnpairTest {
 

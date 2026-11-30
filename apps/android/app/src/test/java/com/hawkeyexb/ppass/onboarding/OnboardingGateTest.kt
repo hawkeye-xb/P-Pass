@@ -1,5 +1,4 @@
-// onboarding 闸门（#1321，docs/decisions/2026-11-03-onboarding-gate.md）：配对后先做备份决定，「连过」由决定落盘。
-// 判断 A / B 见 #1321 评论：补记只在升级后第一次启动做一次；冷启动先补记再按记录判去向。
+// onboarding 闸门测试：新电脑先去决定页（「连过」标记在完成决定时写入），存量升级仅首次冷启动按规则补记。
 package com.hawkeyexb.ppass.onboarding
 
 import com.hawkeyexb.ppass.Screen

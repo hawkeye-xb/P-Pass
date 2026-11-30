@@ -1,8 +1,4 @@
-// T-052 acceptance, wire level: full pairing against a LIVE daemon —
-// the Kotlin client plays the phone, this test plays the owner
-// clicking Allow through the daemon's local IPC (same as the desktop
-// shell does). Set PPF_DAEMON_QR + PPF_DAEMON_IPC ("sock\ntoken" file
-// path); `just android-pair` orchestrates it.
+// Wire-level full pairing round trip against a live daemon (`just android-pair`, skipped if env vars unset).
 package com.hawkeyexb.ppass.transport
 
 import java.io.File

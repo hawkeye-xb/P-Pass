@@ -1,9 +1,5 @@
-// #1124 真机冒烟：Android 控制面经共享 Rust 核心（uniffi CtrlClient），在真机上对着本机测试沙盒 daemon
-// 走一遍：配对 → 请求 / 探测（call_traced 逐阶段记录）→ 订阅 → 取原图（asset.blob_ticket + fetch_blob）→
-// 电脑删掉这台设备（410，订阅挂着）→ 关闭监听立刻收到 → 之后的请求被拒；从没申请过的新身份在握手时被 401 拒。
-//
-// 只由 tools/android-ctrl-smoke.sh 驱动（-e qr <配对串>；主机脚本预置照片、自动允许配对、在本测试打出
-// `C1124 READY_FOR_REVOKE` 后经 IPC 删配对）。没给参数就跳过。用一次性随机身份，不碰 App 自己的身份与配对。
+// 真机控制面冒烟（由 tools/android-ctrl-smoke.sh 传入 `-e qr` 驱动）：
+// 走通配对 → 探测 → 订阅 → 取原图 → 桌面删设备触发 410 关闭监听 → 后续被拒与未配对新身份 401 拒绝。
 package com.hawkeyexb.ppass
 
 import android.util.Log
@@ -59,8 +55,7 @@ class C1124CtrlSmokeTest {
                 // 1. 配对（主机自动允许）。
                 val outcome = pairWithQr(
                     client, qr!!.trim(), deviceName = "C1124-smoke",
-                    // #1118：自动化 = 总是「连接」；码在提交成功后打出，宿主脚本（desk_auto_allow）
-                    // 扫 logcat 里这一行，扮演业主在电脑上输码。只在测试路径打，正式 UI 不写日志。
+                    // 仅自动化测试路径记录配对码供宿主脚本读取并在电脑端输入。
                     onCode = { code, _, node -> say("PAIR_CODE=$code node=$node") },
                 )
                 assertTrue("pair: $outcome", outcome is PairOutcome.Joined)
@@ -118,9 +113,7 @@ class C1124CtrlSmokeTest {
                 assertTrue(recordDesktopClose(pairing.daemonNodeId, 410, pairing, loss))
                 assertTrue(loss.isLost(PairingId(pairing.pairingId)))
 
-                // 5a. 本机之后不再被认。#1122：提交过申请的设备在申请记录的保留期内仍过准入（好轮询自己的
-                //     结果），hello 对谁都答——被拒的形状是「hello 不带本机的 pairing_id」（#1119 的同一判据），
-                //     或已经是握手层的 401。两种都算。
+                // 5a. 本机在申请记录保留期内仍过准入，被拒体现为 hello 不带本机 pairing_id 或握手 401。
                 val after = runCatching { client.call(desk, Methods.HELLO, buildJsonObject {}) }
                 val helloAfter = after.getOrNull()?.takeIf { it.ok }?.result
                     ?.let { ProtoJson.decodeFromJsonElement(com.hawkeyexb.ppass.proto.Hello.serializer(), it) }

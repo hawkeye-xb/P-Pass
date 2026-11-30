@@ -1,9 +1,4 @@
-// #250 UI-14 / #251 UI-15：首页「当前这一张」那一块的投影契约（E2，纯函数）。
-//  - 正常增长 vs 字节停滞 → 不同的节奏（#250 验收 3）；
-//  - 文件名中间截断、保住扩展名、宽度有上限（#251：单行的前提）；
-//  - 「12.3 / 189 MB」。
-// 接线（holder → MainActivity → HomeScreen、单行约束）的源文本门禁在 ui/UI15TransferRowWiringTest.kt。
-// 反证写在每个测试上方。
+// 首页当前传输行投影纯函数契约：正常涨字节 vs 字节停滞节奏、文件名中间截断（保扩展名）、与统一字节单位格式化。
 package com.hawkeyexb.ppass.backup.flow
 
 import org.junit.Assert.assertEquals
@@ -98,10 +93,9 @@ class UI14TransferRowTest {
         assertNull(advanceTransferMark(TransferMark(1, 2, 3), null, 10))
     }
 
-    // ---------------------------------------------------------------- #251 文件名
+    // ---------------------------------------------------------------- 文件名截断
 
-    // 验收人现场的长名字：单行放得下（宽度 ≤ 上限），扩展名和尾部的序号都还在，开头也认得出。
-    // 反证：middleEllipsize 改成 `name.take(maxUnits)`（纯尾部截断）→ 扩展名没了，红；改成原样返回 → 宽度超限，红。
+    // 长文件名按单行上限中间截断，保留开头、尾部序号与扩展名。
     @Test
     fun `long names are cut in the middle and keep the extension`() {
         val names = listOf(
@@ -149,10 +143,9 @@ class UI14TransferRowTest {
         assertEquals(middleEllipsize("Screenshot_20260910_161635_One UI Home.jpg"), row.fileName)
     }
 
-    // ---------------------------------------------------------------- #250 字节文案
+    // ---------------------------------------------------------------- 字节文案
 
-    // 单位按总大小选、两边同一个单位；十进制；小于 100 一位小数，否则取整。
-    // 反证：单位按已传字节各自选 → 「900 KB / 189 MB」，第二条红。
+    // 按总大小统一双边单位，十进制，小于 100 保留一位小数。
     @Test
     fun `bytes text uses the total's unit on both sides`() {
         assertEquals("12.3 / 189 MB", bytesProgressText(12_300_000, 189_000_000))

@@ -1,5 +1,4 @@
-// #1322 照片页可选引导（docs/decisions/2026-11-03-onboarding-gate.md 结论 6、7）：只有决定页是必经，进照片页之后
-// 按当前开关现算引导位给哪一张；点 × 整条结束（按手机记）；范围里暂无照片是状态提示，不受 × 影响。
+// 照片页可选引导测试：按当前开关现算引导位，点 × 永久关闭整条引导（按手机记录），范围无照片提示不受 × 影响。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.backup.BackgroundBackupOfferStore
@@ -13,10 +12,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/**
- * #1272 §6：权限提示收缩成一种（开关下方一行小字 + 通知），照片页不再有权限卡——引导位只看开关，不看权限档。
- * #1322：引导位按开关现算（开启范围备份 → 开启后台备份 → 结束），「还没选相册」并入第一步。
- */
+/** 照片页引导位仅看开关状态（开启范围备份 → 开启后台备份 → 结束），不看权限档。 */
 class PhotosGuideTest {
     @get:Rule
     val tmp = TemporaryFolder()
@@ -101,11 +97,7 @@ class PhotosGuideTest {
         assertTrue(homeCall.contains("mediaAccess == MediaAccess.NONE -> R.string.auto_backup_rule_none_hint"))
     }
 
-    /**
-     * 场景 B（产品负责人 2026-11-04）：拒绝后挑了照片（单张备份）进了照片页，用户自己去设置改成「全部」再回来——
-     * 自动备份保持关（用户没选过开启，不替他开）；引导卡是第一张「开启」；点它走开启链路（全部权限下不弹框、直接进选范围页）；不出红卡。
-     * 反证：回前台按权限替用户把开关打开（ON_RESUME 里写 rulePrefs），或「开启」在开关关着时绕过 onToggleRule，本条红。
-     */
+    /** 拒绝后用户自行去系统设置改成「全部」回来时，自动备份仍保持关并出第一步「开启」引导卡。 */
     @Test
     fun user_grants_full_in_settings_after_picking_and_nothing_is_turned_on_for_them() {
         val main = File("src/main/java/com/hawkeyexb/ppass/MainActivity.kt").readText()
@@ -118,6 +110,6 @@ class PhotosGuideTest {
         // 「开启」：开关关着 → 走开启链路；全部权限下开启链路不弹框、直接开并进选范围页
         val action = main.substringAfter("onGuideAction = { g ->").substringBefore("PhotosGuide.EnableBackground")
         assertTrue(action.contains("if (ruleOn) enterBucketPicker(s.pairing, firstTime = false) else onToggleRule(s.pairing, true)"))
-        // 全部权限下 onToggleRule 不弹框、直接开并进选范围页：由 #1353 的 RuleEnableWhenPartialTest（Apply 分支）钉住，这里不重复解析它的实现。
+        // 全部权限下直接开启并进选范围页由 RuleEnableWhenPartialTest 覆盖。
     }
 }

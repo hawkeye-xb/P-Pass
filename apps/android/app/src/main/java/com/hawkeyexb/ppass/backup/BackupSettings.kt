@@ -1,7 +1,4 @@
-// UX-03: 自动备份极简设置——「仅充电」「仅 WiFi」两开关，写 WorkManager
-// 约束（BackupWorker 的 Constraints 由 BackupSettings 决定，改开关即
-// rescheduleAutoBackup 按新约束重建周期任务）。
-// filesDir JSON（WatermarkStore 同款：tmp+rename 崩溃安全，损坏读默认）。
+// 自动备份约束设置（「仅 Wi‑Fi」开关），变更时重建 WorkManager 周期任务；tmp+rename 落盘，损坏回退默认。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -9,10 +6,7 @@ import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-/** 极简设置快照。默认值 = 产品默认：WiFi 才跑。
- *  MOB-10: `chargeOnly` 已删除（见 TriggerPolicy.constraintsFor 注释）。
- *  旧版本存过 `"chargeOnly": true/false` 的 json 由 `ignoreUnknownKeys`
- *  安全忽略，不需要迁移。 */
+/** 设置快照（产品默认仅 Wi‑Fi；`ignoreUnknownKeys` 兼容旧版遗留 `chargeOnly` 字段）。 */
 @Serializable
 data class BackupSettingsState(
     val wifiOnly: Boolean = true,

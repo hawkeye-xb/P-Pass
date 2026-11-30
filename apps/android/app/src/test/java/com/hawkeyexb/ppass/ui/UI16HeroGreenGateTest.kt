@@ -117,8 +117,7 @@ class UI16HeroGreenGateTest {
             "S2：有「已跳过 N 张…不会再重传」时不许同屏说都存好了",
             allSafeTextAllowed(MediaAccess.FULL, t, false, 1),
         )
-        // #418：S3 改读三元组里「范围内用户取消过的张数」（取消轮已删除）。
-        // 反证：allSafeTextAllowed 去掉 skippedByUser 条件 → 这条为 true，红。
+        // S3 读三元组中范围内用户跳过的张数，存在跳过则不显示「都存好了」。
         assertFalse(
             "S3：范围内有用户取消过（SKIPPED_BY_USER）的照片时不许说都存好了",
             allSafeTextAllowed(MediaAccess.FULL, t.copy(skippedByUser = 3), false, 0),

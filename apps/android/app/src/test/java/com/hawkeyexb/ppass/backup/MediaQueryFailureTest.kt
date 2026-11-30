@@ -1,17 +1,4 @@
-// DOG-01d acceptance (counterproof): a failing MediaStore query must
-// degrade to "triplet hidden" (null), never crash the app.
-//
-// Samsung repro: countAll's COUNT(*) projection is rejected by the
-// scoped-storage provider (Invalid column count(*)), and refreshTriplet
-// runs at startup with no catch -> first launch FATAL. The fix: compliant
-// [_ID] projection + Throwable-level guard in the production function
-// computeTripletSafe (what refreshTriplet actually calls - DOG-01c rule:
-// tests go through the production call chain).
-//
-// JVM unit tests cannot instantiate ContentResolver (android.jar stubs
-// throw on construction), so a null resolver makes countAll's query
-// throw NPE - same Throwable-level contract as the Samsung
-// IllegalArgumentException; both must land in the null branch.
+// MediaStore 查询失败时须降级隐藏三元组（返回 null），不得在启动路径向上抛异常导致崩溃。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File

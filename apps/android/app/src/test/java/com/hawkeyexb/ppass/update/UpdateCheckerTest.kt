@@ -1,5 +1,4 @@
-// UPD-01: update checker pure-logic tests — semver comparison + manifest
-// parsing (network/install are device-side, covered by real-device check).
+// 更新检查器纯逻辑测试（semver 比较、通道识别与候选源链式回退）。
 package com.hawkeyexb.ppass.update
 
 import org.junit.Assert.assertEquals
@@ -25,7 +24,7 @@ class UpdateCheckerTest {
         assertEquals(false, isNewer("0.1.0-test.3", "0.1.0")) // 同主版本预发布不视为升级
     }
 
-    // ── DESK-02①: 同核心预发布按数字段比较（test 通道连续 tag 自动升级） ──
+    // ── 同核心预发布按数字段比较（test 通道自动升级） ──
 
     @Test
     fun isNewer_prereleaseSameCore() {
@@ -40,7 +39,7 @@ class UpdateCheckerTest {
         assertTrue(isNewer("0.3.3-test.1", "0.3.2-test.9"))
     }
 
-    // ── DESK-02①: 更新通道由构建推导（零 UI、零持久化） ──
+    // ── 更新通道由构建推导（零 UI、零持久化） ──
 
     @Test
     fun channelFromVersion_derivesFromVersionString() {
@@ -119,16 +118,14 @@ class UpdateCheckerTest {
 
     @Test
     fun channelManifestUrls_testIsGitHubOnly() {
-        // REL-07 + #650：test 通道的对象只在 GitHub 上（滚动 prerelease）⇒ 候选里**不许**
-        // 出现 R2，否则每次检查都白打一次 404。
-        // #852：test 读与 stable 同一种分端清单（manifest-android.json），只有地址不同。
+        // test 通道仅存在于 GitHub prerelease，不可含 R2（避免每次检查白打 404），读取相同分端 manifest 格式。
         assertEquals(
             listOf("https://github.com/hawkeye-xb/P-Pass/releases/download/test-channel/manifest-android.json"),
             channelManifestUrls(UpdateChannel.Test),
         )
     }
 
-    // ── #650 链式决策（纯函数，fetch 注入 ⇒ 确定性，且不碰 android.util.Log） ──
+    // ── 链式决策 ──
 
     private val newerManifest =
         """{"version":"0.9.0","notes":"n","platforms":{"android-arm64":{"url":"https://example/apk","signature":"s","sha256":"h"}}}"""
@@ -237,7 +234,7 @@ class UpdateCheckerTest {
         assertEquals(emptyList<String>(), f.calls)
     }
 
-    // ── REL-07: 404 = 无 release；5xx（Worker 上游故障/限流）= 检查失败，不是「已是最新」 ──
+    // ── 404 = 无 release；5xx = 检查失败，不是「已是最新」 ──
 
     @Test
     fun classifyManifestStatus_separatesNoReleaseFromUpstreamFailure() {

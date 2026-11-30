@@ -1,12 +1,4 @@
-// UPD-02: minisign 验签的端到端锁——真实密钥对 + 真实签名向量（生成脚本
-// 用 PyNaCl/libsodium，与 minisign/rsign2 同一密码学底座）。
-//
-// 向量形状与生产完全一致：公钥恒 "Ed"，签名默认 "ED"（预哈希）——
-// rsign2/tauri signer 产出的正是这个组合（见 MinisignVerifier 类注释）。
-// 另有一组 legacy "Ed"（对原始字节直签）向量覆盖第二条分支。
-//
-// 反证红线（tamper-must-fail）：被改一个字节的 APK 必须验出 Invalid，
-// 绝不许 Valid——这是整条验签链存在的意义。
+// Minisign 验签端到端测试（覆盖 "ED" 预哈希、"Ed" 直签、按通道选公钥及 `.minisig` 文本框线格式）。
 package com.hawkeyexb.ppass.update
 
 import java.io.File
@@ -102,7 +94,7 @@ class MinisignVerifierTest {
         )
     }
 
-    // ── #1121：按通道选公钥 ──
+    // ── 按通道选公钥 ──
 
     @Test
     fun stableKeyComesFromTauriConfAtBuildTime() {
@@ -166,9 +158,7 @@ class MinisignVerifierTest {
         assertTrue("$r", r is MinisignVerifier.Result.Error)
     }
 
-    // ── UPD-11 (#641)：生产形状 = base64(整个 `.minisig` 文本盒) ──────────
-    // 线上 manifest 的 `signature` 字段就是这一形状（与桌面端 tauri updater 消费的同一个
-    // 字段、同一种形状）。旧实现把它当裸 74 字节结构解 ⇒ 每次更新必然「校验未通过」。
+    // ── 生产形状：base64(整个 `.minisig` 文本框) ──────────
 
     /** 线上 v0.8.2 `manifest.json` → `platforms["android-arm64"].signature` 的**原文**。 */
     private val productionSignatureBox =

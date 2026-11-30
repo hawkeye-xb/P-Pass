@@ -1,19 +1,12 @@
-// #1072: what the phone does about each desktop `reason` — the one table every delivery channel reads
-// (offer / status rejections and `flow.failed` pushes alike). Decided on the reason alone, never on
-// text. Exhaustive over [Reason] with no `else`: a reason added to the registry (and mirrored in
-// Proto.kt) does not compile until it is placed here.
-// Principle (#1069 sign-off): classify by where the problem is and who can fix it. Everything that
-// should not happen (a phone bug, records out of step, a reason this build does not know) takes the
-// ordinary one-item-failed path: skip this photo, carry on with the round, count it (bounded), let
-// reconciliation retry (#1072 final). iOS mirrors this table (#1073); ReasonPolicyTest pins it.
+// Maps each desktop `reason` to its phone-side outcome across offer/status rejections and `flow.failed` pushes.
+// Exhaustive over [Reason] without an `else` branch so newly added reasons force explicit placement.
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Reason
 
 enum class ReasonClass {
     /**
-     * The desktop no longer recognises this pairing (#1119): the phone deletes its side of the pairing and clears up
-     * (see PairingRejectionCleanup), shows the notice, and waits for the user to scan again.
+     * The desktop no longer recognizes this pairing: delete local pairing state (PairingRejectionCleanup) and prompt re-scan.
      */
     PAIRING_LOST,
     /** P-Pass on one side is too old for the other: stop, count nothing, keep the pairing, say which. */
@@ -33,8 +26,7 @@ enum class ReasonClass {
 }
 
 fun reasonClassOf(reason: Reason): ReasonClass = when (reason) {
-    // #1119: only the two explicit "not paired" answers. role_forbidden means the pairing is fine and this role
-    // may not call that method — a request the phone should not have made (ITEM_FAILED below), never a reason to unpair.
+    // Only the two explicit "not paired" answers unpair; role_forbidden means the pairing itself is valid.
     Reason.NOT_PAIRED, Reason.PAIRING_MISMATCH -> ReasonClass.PAIRING_LOST
     // unsupported_method: the desktop does not know a method this phone relies on — it is too old.
     Reason.PHONE_OUTDATED, Reason.DESKTOP_OUTDATED, Reason.UNSUPPORTED_METHOD -> ReasonClass.OUTDATED
@@ -51,9 +43,7 @@ fun reasonClassOf(reason: Reason): ReasonClass = when (reason) {
 fun isPairingLost(reason: Reason): Boolean = reasonClassOf(reason) == ReasonClass.PAIRING_LOST
 
 /**
- * #1119: a successful `hello` that does not carry *this phone's* pairing id is the same fact as a `not_paired`
- * business reply — the desktop has no pairing record for us (or a different one). A missing / blank id or a
- * different one both count; a hello that could not be decoded at all is not a signal (callers never get here).
+ * A successful `hello` lacking this phone's pairing id indicates the desktop has no matching pairing record.
  */
 fun helloDeniesPairing(advertisedPairingId: String?, localPairingId: String): Boolean =
     advertisedPairingId.isNullOrBlank() || advertisedPairingId != localPairingId

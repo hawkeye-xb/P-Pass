@@ -1,4 +1,4 @@
-// MOB-99 (#301)：captureAt 回退链 DATE_TAKEN → DATE_MODIFIED → DATE_ADDED，且 lookup 投影带上 DATE_MODIFIED。
+// captureAt 回退链（DATE_TAKEN → DATE_MODIFIED → DATE_ADDED）及 lookup 投影包含 DATE_MODIFIED 验证。
 package com.hawkeyexb.ppass.backup.order
 
 import android.database.Cursor

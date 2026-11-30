@@ -1,6 +1,4 @@
-// #1263：首页「开启后台备份」卡片。onboarding 里不再问后台备份（新用户默认关），首页一直挂一张卡，
-// 直到用户开启或手动关掉。这里只记「手动关掉了」；开没开看 AutoBackupPrefs 的意图。
-// filesDir JSON，tmp+rename，损坏当没关过（卡片再出现一次，偏「让用户知道有这个选项」的一侧）。
+// 首页「开启后台备份」卡片关闭记录（是否已开启读 AutoBackupPrefs 意图；文件损坏按未关闭处理）。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.io.atomicReplace

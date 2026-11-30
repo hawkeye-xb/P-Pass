@@ -8,10 +8,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * #2067 / #1961 / #1811：备份范围页（BucketScreen）业务状态与逻辑的 JVM 行为单测。
- * 真实渲染与 1.5× 大字号几何断言见 androidTest `BucketScreenComposeTest` 与 `NativeControlsScreensTest`。
- */
+/** 备份范围页（BucketScreen）业务状态与底部摘要计数纯逻辑测试。 */
 class UI08BucketScreenTest {
 
     @Test
@@ -76,12 +73,7 @@ class UI08BucketScreenTest {
         )
     }
 
-    /**
-     * #2067：底部已选摘要的计数必须与 `onDone` 提交的选择一致：
-     * - FULL 下仅计现存已选相册（剔除已被系统删除的残留 id）；
-     * - PARTIAL / NONE 下保留在 `checked` 里的不可见已保存相册仍会在 `onDone` 提交，必须计入摘要，
-     *   只有真正全空时才报「未选来源」。
-     */
+    /** 底部已选摘要计数必须与 `onDone` 提交的选择一致（FULL 仅计现存已选，非 FULL 计 checked.size）。 */
     @Test
     fun summary_counts_match_submitted_selection_across_access_tiers() {
         val a = MediaScanner.Bucket(1L, "Camera", 10)

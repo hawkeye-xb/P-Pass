@@ -1,14 +1,5 @@
-// #1883 存储电脑详情页「已连接」与照片页「连接已中断」同屏矛盾——E2 合同测试。
-//
-// 本质要保证的：屏幕上任何一句「连接状态」都来自**一个**权威事实，文案说的就是那个事实本身。
-// 「已连接」这种强断言，只能在真的有连接时用。
-//
-// 钉住的不变量（详情页与照片页都从 connectionStateOf 出的 ConnectionState 取文案与显示条件）：
-//   1. 「配对有效 + 订阅退避耗尽」时两页结论一致（都说没连上）——旧写法在这里红：旧
-//      storageDetailBody(pairingLost = false, …) 会给「已连接」，而照片页同时给「已中断」。
-//   2. 配对被吊销时，两页都走「重新扫码连接」。
-//   3. 真正直连/中继时，两页都说已连接。
-//   4. 失联天数由同一个状态携带，不再是第三个独立信号。
+// 详情页与照片页连接状态一致性契约：两者共用 connectionStateOf 输出的单一权威状态，
+// 退避耗尽、配对吊销、已连接及失联天数均不得出现同屏自相矛盾。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.R
@@ -146,14 +137,11 @@ class S1883ConnectionConsistencyTest {
         }
     }
 
-    // ── 连上之后照片页不再整页说「无法连接电脑」（评审 #1898 建议 1，Bugbot 复审后改了做法） ──
+    // ── 连上之后照片页不再整页说「无法连接电脑」 ──
 
     @Test
     fun photosChromeShowsTheRawErrorOnlyWhileThereIsOne() {
-        // 这一层不再按连接状态二次遮 error：遮掉会让下面「error 非空且一张都没有」那条
-        // 落到空白页（Bugbot 在 #1898 上抓到过）。真正的修法在源头——holder 在 onConnected
-        // 里补一次整页，把连上之后作废的旧 error 清掉（协程级断言见
-        // TimelineSubscriptionHolderTest.connectingRetriesThePageThatFailedBeforeTheConnection）。
+        // 不在渲染层按连接状态二次遮蔽 error（否则会落到空白页），由 holder.onConnected 重刷整页清除旧 error。
         val connected = connectionStateOf(pairingLost = false, state = live())
         assertTrue(connected.isConnected)
         assertFalse("没有 error 就不显", photosTimelineChrome(connected, error = null).showTimelineError)
@@ -163,7 +151,7 @@ class S1883ConnectionConsistencyTest {
         assertFalse(photosTimelineChrome(lost, error = "boom").showTimelineError)
     }
 
-    // ── 接线门禁（源文本）：裁决算对了但正文没用它 = 白做（独立评审 #1898 建议 2） ──
+    // ── 接线门禁（源文本）：确认渲染层实际消费同一状态源 ──
 
     /** 剥注释行：正向 contains 会被「把那行注释掉」骗过。 */
     private fun homeScreenSource(): String {

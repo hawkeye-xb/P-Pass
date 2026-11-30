@@ -1,9 +1,4 @@
-// #719: 同一时刻只有一条更新线；被顶替的旧下载不许碰新线的东西。
-//
-// 本质：两个 Worker 共用同一个文件、界面状态没绑到具体请求。标准做法：
-//  1. 产物按身份分目录（内容寻址）——不同版本的 Worker 物理上碰不到对方的文件；
-//  2. 被停的 Worker 按 WorkManager 约定尽快停手（downloadApk 的 isStopped）；
-//  3. 待办绑定请求 id，界面只认这个 id 的信号；同一份更新重复提交 = 幂等。
+// 更新线归属锁测试：产物按身份分目录、被停 Worker 尽早停止，待办绑定具体 WorkRequest id。
 package com.hawkeyexb.ppass.update
 
 import androidx.work.WorkInfo
@@ -166,7 +161,7 @@ class UPD719UpdateLineOwnershipTest {
         assertFalse(downloadAlreadyInFlight(null, info, WorkSignal.Running))
     }
 
-    /** #719 之前写下的待办没有请求 id：读不出 id ⇒ 没有能驱动它的请求 ⇒ 按孤儿清理（UPD-21）。 */
+    /** 无关联请求 id 的孤儿待办应按孤儿清理。 */
     @Test
     fun legacyPendingWithoutWorkIdIsAnOrphan() {
         val legacy = pending("0.9.11", "https://example.invalid/v1.apk", "aa".repeat(32), null)

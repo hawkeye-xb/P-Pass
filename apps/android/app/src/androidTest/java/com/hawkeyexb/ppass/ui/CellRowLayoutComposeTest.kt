@@ -32,14 +32,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * #2110：真实渲染 [CellRow] 的 Compose 布局与样式回归测试（E2）。
- *
- * 验证：
- * 1. 标准宽度下精简标题 + 邮箱稳稳单行并排，且 `Text` 实际渲染样式与 `rememberTextMeasurer()` 所用
- *    `labelStyle` / `valueStyle` 一致（不被 Material3 `ListItem` 的 `LabelSmall` Medium 字重覆写）；
- * 2. 在 8dp→16dp 尾部间距差值窗口内（以及旧长标题场景），`CellRow` 准确切为堆叠把邮箱落到
- *    `supportingContent`，绝不把左侧标题折断成两行；
- * 3. 1.5× 大字号与 320dp 窄屏（280dp 卡片）下均安全堆叠、左侧标题保持单行。
+ * [CellRow] Compose 真实渲染与样式回归：验证标准屏单行并排、8dp→16dp 差值窗口/大字号/窄屏下正确切为堆叠且左侧标题不折行。
  */
 @RunWith(AndroidJUnit4::class)
 class CellRowLayoutComposeTest {

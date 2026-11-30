@@ -70,9 +70,7 @@ class BucketScreenI18nTest {
         assertEquals("未命名", stringValue("values-zh", "bucket_unnamed"))
     }
 
-    /**
-     * #1797：同名来源要有类型标识——相册与文件夹的类型词两种语言都要有，且互不相同。
-     */
+    /** 相册与文件夹类型标识双语齐全且互不相同。 */
     @Test
     fun source_type_labels_are_localized_and_distinct() {
         assertEquals("Album", stringValue("values", "source_kind_album"))
@@ -85,7 +83,7 @@ class BucketScreenI18nTest {
         )
     }
 
-    /** #1797：来源卡的选中/未选中状态交给标准读屏语义，两种语言都要有。 */
+    /** 来源卡选中态使用标准无障碍语义，两种语言齐全。 */
     @Test
     fun selection_state_copy_is_localized() {
         assertEquals("Selected", stringValue("values", "source_selected"))
@@ -94,7 +92,7 @@ class BucketScreenI18nTest {
         assertEquals("未选择", stringValue("values-zh", "source_unselected"))
     }
 
-    /** #1797 / #2067：文件夹行菜单与重授/时间区块/文件夹分组文案双语齐全。 */
+    /** 文件夹行菜单与重授/时间区块/文件夹分组文案双语齐全。 */
     @Test
     fun bucket_scope_section_and_folder_action_copy_are_localized() {
         assertEquals("More actions", stringValue("values", "source_more_actions"))
@@ -107,7 +105,7 @@ class BucketScreenI18nTest {
         assertEquals("需要重新允许", stringValue("values-zh", "folder_status_needs_permission", "strings_android_only.xml"))
     }
 
-    /** #2067：生产函数 bucketActionSummarySpec 配合真实中英 strings.xml 渲染全部组合。 */
+    /** bucketActionSummarySpec 在中英 strings.xml 下的全部组合渲染正确。 */
     @Test
     fun action_button_summary_renders_real_strings_in_en_and_zh() {
         assertEquals("保存（已选 2 相册 · 1 文件夹）", renderActionSummary("values-zh", firstTime = false, albumCount = 2, folderCount = 1))
@@ -121,14 +119,14 @@ class BucketScreenI18nTest {
         assertEquals("Start backup (none selected)", renderActionSummary("values", firstTime = true, albumCount = 0, folderCount = 0))
     }
 
-    /** #1788：范围页相册提示的动作分流——系统还肯弹框（rationale=true）就申请；不再弹框（被锁）改「去设置」。 */
+    /** 范围页相册提示按 rationale 分流申请 / 去设置，双语文案齐全。 */
     @Test
     fun notice_action_follows_whether_the_system_still_prompts() {
         assertFalse("还肯弹框：动作是页内申请", albumNoAccessNoticeOpensSettings(canPrompt = true))
         assertTrue("不再弹框（问过至少一次后被锁）：动作改「去设置」", albumNoAccessNoticeOpensSettings(canPrompt = false))
     }
 
-    /** #1788：被锁那档复用状态卡的「去设置」词条（同一个目的地同一个词），两种语言都得有。 */
+    /** 被锁时复用「去设置」词条，两种语言齐全。 */
     @Test
     fun locked_notice_action_uses_the_same_copy_as_the_blocked_hero() {
         assertEquals("Open settings", stringValue("values", "auto_backup_blocked_action"))

@@ -1,7 +1,4 @@
-// #1072 acceptance 3: version compatibility is decided at the handshake. An incompatible desktop —
-// one that says so (`phone_outdated` / `desktop_outdated`) or one too old to send `ver` — becomes the
-// same VERSION_MISMATCH rejection for every caller (DaemonClient → Resp.versionChecked), pairing
-// sends no pair.request, and the home screen's prompt follows the latest reply.
+// Protocol v2 handshake compatibility checks (DaemonClient → Resp.versionChecked, pairing guard, and prompt).
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Codes

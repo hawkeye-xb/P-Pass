@@ -1,4 +1,4 @@
-// #843：照片的拍摄地点——读原样字节、如实记录是否被抹、拿到权限不翻旧账也不漏传。
+// 拍摄地点读取契约：有权限读原样字节并如实记录 locationRedacted；新获权限不重传已确认旧照，在途未确认重读带原样字节重传。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.GenerationAdvance

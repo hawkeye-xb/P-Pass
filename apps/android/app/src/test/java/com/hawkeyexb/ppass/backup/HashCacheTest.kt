@@ -1,9 +1,4 @@
-// PERF-01 验收：哈希缓存——同一张没变过的照片只在第一次备份读流哈希
-// 一次；第二次跑同一批候选 open 调用次数 = 0；generation 变化必须重算；
-// 缓存文件损坏 → 当空缓存全量重算不崩。
-//
-// 验收①②③全部走生产函数 hashWithCache（BackupUiStateHolder /
-// BackupWorker 的 hash 阶段接线就是调它），open 工厂注入可计数实现。
+// 哈希缓存契约：未变化照片二次命中缓存（open=0）、generation/mtime+size 变化重算、损坏文件按空缓存重算不崩溃。
 package com.hawkeyexb.ppass.backup
 
 import java.io.ByteArrayInputStream

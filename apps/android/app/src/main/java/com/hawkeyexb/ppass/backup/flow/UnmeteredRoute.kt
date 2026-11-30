@@ -1,4 +1,4 @@
-// #1220：「仅 Wi‑Fi」的判据与流量走向——看「有没有不计流量的网」，并把流量固定到它上面。
+// 「仅 Wi‑Fi」选路判据与进程网络绑定。
 package com.hawkeyexb.ppass.backup.flow
 
 import android.content.Context

@@ -1,14 +1,5 @@
-// 卡 #124（MOB-73）：查看本机已备份照片时优先读取本地源。
-//
-// 验收场景（卡上原文）：
-// ① 本机来源 + 账本命中 + 能读到 + 大小/修改时间一致 → 缩略图、大图、保存、分享
-//    四条路都读本机，远端 loader/download 调用次数为 0（用计数桩证明）。
-// ② 非本机来源 / 账本没有 / sourceMissing / 读不了 / 核对不一致 → 全部只回退远端。
-// ③ 安全：新增代码路径不把 content:// 或 mediaId 交给任何上行接口。
-//
-// 本文件同时盯住索引本身（只收可用行、重复指纹取谁、重读节奏）与解码采样。
-// Android 的 MediaStore 读取在 AndroidOriginalReader 里，本地单测跑不了，用
-// FakeReader 顶替；四条路的「读本机 / 回退」判定全在 JVM 上可判。
+// 本机已备份照片优先读取本地源契约：缩略图/大图/保存/分享命中本机（零远端调用）、异常回退远端，
+// content:// 与 mediaId 绝不上行（MediaStore 由 FakeReader 替换）。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.backup.LOCAL_INDEX_EMPTY_RETRY_MS

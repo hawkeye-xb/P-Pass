@@ -1,9 +1,4 @@
-// UX-06 acceptance, wire level: unilateral stop against a LIVE daemon —
-// pair fresh, call device.unpair, then verify hello is DENIED (revoked
-// devices get nothing, not even hello) and that the same identity can
-// rejoin with a fresh owner-issued token. Set PPF_DAEMON_QR +
-// PPF_DAEMON_IPC ("sock\ntoken" file path); `just android-pair`
-// orchestrates it (same harness as DaemonPairTest).
+// Live-daemon unilateral unpair (`device.unpair`) round-trip test (`just android-pair`, skipped if unset).
 package com.hawkeyexb.ppass.transport
 
 import java.io.File

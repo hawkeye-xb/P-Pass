@@ -1,4 +1,4 @@
-// ARCH-13 (#417)：暂停 / FGS 受阻事实的持久化，与单写者门禁（MOB-88 的继任者）。
+// FlowControlStore 暂停/FGS 受阻持久化与单写者线程门禁测试。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.InMemoryOrderStore

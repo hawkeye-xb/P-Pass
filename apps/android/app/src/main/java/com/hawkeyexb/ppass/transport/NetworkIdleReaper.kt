@@ -1,13 +1,5 @@
-// #434: 空闲时关掉手机进程里的 iroh endpoint。
-//
-// 一个绑定着的 iroh endpoint 哪怕什么都不传也在联网：每 15 s ping 一次 home relay，每 20–26 s
-// 做一次 net report（向 relay 列表发探测），每 5 分钟一次完整探测。进程里有两个（控制通道
-// DaemonClient + 传照片的原生 provider），以前都活到进程被杀为止。鸿蒙 4.2 真机实测：后台被
-// 相册 / WorkManager 叫醒一次、判定「没有要传的」之后，这两个 endpoint 继续以约 20 MB/h 的
-// 速度收发，移动网络下每天 200 MB 上下，基带一直降不下来。
-//
-// 规则：不在前台、引擎这一轮也结束了，再等 [graceMs]，就请调用方关掉 endpoint；下次有人要用时
-// 各自懒绑定。调用方回 false（还有请求在飞 / 对端还连着）就隔一个 [graceMs] 再试。
+// 空闲回收 iroh endpoint：iroh endpoint 空闲时仍会周期 ping relay 与发 net report，
+// 当 App 不在前台且引擎本轮结束并等待 [graceMs] 后关闭（有在飞任务时延后再试），下次按需懒绑定。
 package com.hawkeyexb.ppass.transport
 
 import kotlinx.coroutines.CoroutineScope

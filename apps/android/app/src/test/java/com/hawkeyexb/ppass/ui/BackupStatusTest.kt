@@ -14,15 +14,7 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
- * T-080: 状态条裁决逻辑（纯函数）——锁死两个真机确认过的缺陷：
- *  (a) 待备份 K > 0 时顶部状态不得出现「照片都存好了」类文案；
- *  (b) 从未成功备份（时间戳 <= 0）必须走「暂未备份」（last_success_never），
- *      日期分支绝不接到 epoch 0（真机曾渲染「01-01 08:00」假话）。
- *
- * 裁决 → 文案的映射固定为：Pending → state_pending、AllSafe → state_safe、
- * Never → last_success_never（HomeScreen.statusText / lastSuccessText）。
- * 本测试同时解析真实 values-zh/strings.xml，把断言落到实际中文文案上，
- * 防止有人改字符串绕过裁决。
+ * 状态条裁决纯函数测试：待备份 K > 0 永不显示 AllSafe；从未成功（时间戳 <= 0）恒映射至「暂未备份」。
  */
 class BackupStatusTest {
 
@@ -47,7 +39,7 @@ class BackupStatusTest {
     @Test
     fun pending_copy_does_not_say_all_safe() {
         val zh = zhStrings()
-        // Pending 映射到 state_pending——它的真实中文文案不得含「已全部备份」（10-29 定稿前是「都存好了」）。
+        // Pending 映射至 state_pending，中文不得含「已全部备份」。
         val pending = zh.getValue("state_pending")
         assertFalse("state_pending 文案说了假话: $pending", pending.contains("已全部备份"))
         assertTrue("state_pending 应说明欠账: $pending", pending.contains("待备份"))
@@ -70,7 +62,7 @@ class BackupStatusTest {
         val now = 1_754_400_000_000L // 2026-08-05 前后，任意固定 now
         assertEquals(LastSuccess.Never, lastSuccessOf(0L, now))
         assertEquals(LastSuccess.Never, lastSuccessOf(-1L, now))
-        // Never 对应的真实文案（#1584 产品定案更新为「暂未备份」/「No backups yet」）：
+        // Never 对应「暂未备份」/「No backups yet」。
         val neverZh = zhStrings().getValue("last_success_never")
         val neverEn = stringsFor("values").getValue("last_success_never")
         assertEquals("last_success_never 中文文案不对: $neverZh", "暂未备份", neverZh)
@@ -100,7 +92,7 @@ class BackupStatusTest {
         assertEquals(listOf("b"), filterTimeline(items, TimelineFilter.Family, mine) { it })
     }
 
-    // ── #2082：英雄卡四档底色状态机 + 去重 + 备份 Tab / 分组标题文案 ──
+    // ── 英雄卡四档底色状态机 + 去重 + 备份 Tab / 分组标题文案 ──
 
     @Test
     fun hero_surface_tone_matrix_enforces_four_semantic_tones() {
@@ -179,7 +171,7 @@ class BackupStatusTest {
             val el = nodes.item(i) as Element
             result[el.getAttribute("name")] = el.textContent?.trim().orEmpty()
         }
-        // plurals（#418 回归起 state_pending 等带数量的文案是 plurals）：取 other 那一条参与同样的断言。
+        // state_pending 等带数量文案为 plurals，取 other 参与校验。
         val plurals = doc.getElementsByTagName("plurals")
         for (i in 0 until plurals.length) {
             val el = plurals.item(i) as Element

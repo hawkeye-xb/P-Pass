@@ -1,6 +1,4 @@
-// ARCH-13 (#417) → #413: 测试用 MediaStore。语义与 ContentResolverMediaSnapshotSource 相同：
-// readInScope = 范围内、_id > afterId，按 _id 升序；readChangedSince = 该卷上范围内、(generation, _id) > G，
-// 按 (generation, _id) 升序。
+// 测试用 MediaStore 替身，语义对齐 ContentResolverMediaSnapshotSource。
 package com.hawkeyexb.ppass.backup.order
 
 import com.hawkeyexb.ppass.backup.flow.sourceVersionOf

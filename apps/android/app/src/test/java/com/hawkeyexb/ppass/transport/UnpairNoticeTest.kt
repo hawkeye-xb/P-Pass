@@ -1,5 +1,4 @@
-// #956 关闭裁决（2026-10-22）：主动断开时尽力通知电脑一次，收到就收到，没收到就算了；之后不再有任何动作
-// （撤掉 #565 的发件箱）。通知仍带要结束的那次配对 id。#1239：不等通知——立刻清本地，通知在后台发。
+// 主动断开一次性通知测试：本地凭据立即清理不等通知，通知在应用级作用域带上 pairing_id 发一次，之后永不重发。
 package com.hawkeyexb.ppass.transport
 
 import androidx.work.OneTimeWorkRequestBuilder
@@ -168,7 +167,7 @@ class UnpairNoticeTest {
         val main = File("src/main/java/com/hawkeyexb/ppass/MainActivity.kt").readText()
         val branch = main.substringAfter("onDisconnect = {").substringBefore("\n                        },")
         val notify = branch.indexOf("notifyUnpairOnce(client, s.pairing)")
-        // #1039：断开经 clearLocalPairingLogged（清理写失败只记日志、照常离开）。
+        // 断开经 clearLocalPairingLogged 写入（写失败只记日志、照常离开）。
         val clear = branch.indexOf("clearLocalPairingLogged(context, s.pairing)")
         assertTrue("断开必须尽力通知一次: $branch", notify >= 0)
         assertTrue("通知所需的值在清理前取出（notifyUnpairOnce 在调用点求值，早于清理）", notify in 0 until clear)

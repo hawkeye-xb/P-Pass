@@ -7,13 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * NET-06: pure decision functions extracted from NativeFlowDeliveryPort's
- * offer->poll-status loop. NativeFlowDeliveryPort itself constructs a real
- * android.content.ContentResolver-backed IrohBlobsProviderBridge and is
- * exercised at the daemon integration level and on real devices; these
- * tests lock in the JVM-testable decision seam (flowStatusPollOutcome,
- * nextStatusPollDelayMs) that the loop is built from, so the branching
- * logic itself has a fast, deterministic RED->GREEN gate.
+ * Pure decision tests for NativeFlowDeliveryPort's status-poll outcome and bounded backoff.
  */
 class NET06StatusPollDeliveryTest {
 

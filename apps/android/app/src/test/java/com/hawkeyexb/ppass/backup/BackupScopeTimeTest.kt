@@ -13,7 +13,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/** #1263：范围 = 相册 + 开始时间；首次默认勾相机相册；首页「开启后台备份」卡片。判据全是纯函数。 */
+/** 备份范围（相册 + 开始时间）、首次默认不预勾、目录/范围合并判据及后台卡片展示纯函数测试。 */
 class BackupScopeTimeTest {
     private val shanghai = ZoneId.of("Asia/Shanghai")
     private fun ms(y: Int, mo: Int, d: Int, h: Int, mi: Int, zone: ZoneId = shanghai) =
@@ -79,10 +79,7 @@ class BackupScopeTimeTest {
         )
     }
 
-    /**
-     * #1794 阻断：设置页「添加文件夹」只写 registry、不调 saveScope，引擎的 [effectiveBackupScope] 照样把它并进
-     * 有效范围并真的备份——首页的来源判据必须与引擎同一口径，不能只看已保存范围里有没有目录 id。
-     */
+    /** 设置页添加文件夹只写 registry 不调 saveScope 时，首页来源判据必须经 effectiveBackupScope 与引擎一致。 */
     @Test
     fun registered_folder_without_a_saved_scope_counts_as_a_source() {
         val folder = 0x4000000000000003L
@@ -118,11 +115,7 @@ class BackupScopeTimeTest {
         )
     }
 
-    /**
-     * #1794：英雄区判据（不是只看 [noAlbumsOf]）——「有效范围非空（含已登记目录）即不算未选定」。
-     * 从未保存范围、只从设置页加了目录时，引擎会备份该目录、设置行显示「文件夹 1」，
-     * 英雄区也必须是「读不到相册数量」，不能再说「未选定自动备份范围」；目录移除后才回到「未选定」。
-     */
+    /** 英雄区判据与有效范围一致：有已登记目录时不算未选定，目录全移除后才回「未选定」。 */
     @Test
     fun hero_does_not_say_no_scope_when_a_registered_folder_is_the_only_source() {
         val folder = 0x4000000000000003L
@@ -162,10 +155,7 @@ class BackupScopeTimeTest {
         )
     }
 
-    /**
-     * #1794：首页来源判据的接线——`known_bucket_ids` 与目录登记表每次刷新都要重读，
-     * 设置页加/删目录后（onResume、引擎 revision 都是 recount=false）首页不会停在旧来源。
-     */
+    /** 首页来源判据每次刷新须重读 `known_bucket_ids` 与目录登记表（不依赖 recount=true）。 */
     @Test
     fun home_refreshes_known_ids_and_folder_registry_on_every_refresh() {
         val holder = File("src/main/java/com/hawkeyexb/ppass/backup/BackupUiStateHolder.kt").readText()
@@ -224,7 +214,7 @@ class BackupScopeTimeTest {
         assertEquals(ScopeTime.SINCE_TODAY, initialScopeTime(saved = true, sinceSec = 5L))
     }
 
-    // 10-30：只给了部分照片 = 用户亲手挑了要传的那几张，默认「全部」，否则挑的老照片一张都不传。
+    // 部分授权默认全选历史（传出用户选定的旧照）。
     @Test
     fun partial_access_opens_on_all_unless_a_choice_was_saved() {
         assertEquals(ScopeTime.ALL, initialScopeTime(saved = false, sinceSec = null, partialAccess = true))
@@ -233,10 +223,9 @@ class BackupScopeTimeTest {
         assertEquals(ScopeTime.ALL, initialScopeTime(saved = true, sinceSec = null, partialAccess = true))
     }
 
-    // ── #1811 / #1961：首次默认一个都不勾 ────────────────────────
+    // ── 首次默认不预勾任何相册 ────────────────────────
 
-    // 产品负责人 2026-11-17 定案（#1811）：首次加载不自动预选相机相册，由用户显式勾选来源。
-    // 旧断言曾要求首次勾上相机相册（firstTime -> cameraBucketIds），#1961 按定案改成空集。
+    // 首次加载不自动预选相机相册，由用户显式勾选来源。
     @Test
     fun first_time_selects_nothing_by_default() {
         assertEquals(emptySet<Long>(), initialSelection(saved = null, firstTime = true, cameraBucketIds = setOf(11L)))

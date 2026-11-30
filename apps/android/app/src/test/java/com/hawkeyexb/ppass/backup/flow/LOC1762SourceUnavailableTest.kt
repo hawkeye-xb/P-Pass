@@ -1,7 +1,4 @@
-// #1762：引擎缝。目录来源（素材文件夹）授权失效 → WAITING/sourceUnavailable：
-// 不推进 G/S、不写 sourceMissing、不计单张失败、不把在途 order 变成失败或源已删除；
-// MediaStore（PhotoKit）行不被误标（presence 对账整体「不知道」）；唤醒计划 = 等用户（AwaitsUser）。
-// 走真实组合层 Composite(FakeMedia, FolderMediaSnapshotSource(FileFolderTree))；每条附反证。
+// 目录来源授权失效时的引擎契约测试：进入 WAITING/sourceUnavailable，不推进游标、不打 sourceMissing、不计单张失败。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.folder.CompositeMediaSnapshotSource
@@ -226,8 +223,7 @@ class LOC1762SourceUnavailableTest {
         rig.close()
     }
 
-    // #2063：进入 SOURCE_UNAVAILABLE 后，若原目录重新可读（例如容器/SAF 恢复），
-    // 回到前台（onAppForeground）应自动清除不可用等待态、恢复对账判定（不跳过源缺失核对）并唤醒备份队列。
+    // 进入 SOURCE_UNAVAILABLE 后若原目录重新可读，onAppForeground 自动清除等待态、恢复对账并唤醒队列。
     @Test
     fun `foreground self-heals SOURCE_UNAVAILABLE and runs full reconciliation when folder becomes readable`() = runTest {
         val (rig, folder, root) = rigWithFolder()
@@ -257,8 +253,7 @@ class LOC1762SourceUnavailableTest {
         rig.close()
     }
 
-    // #2063：即使处于暂停态（如恢复之前先暂停，或暂停期间触发了不可用），
-    // 回到前台发现目录重新可读时也必须清除过期的 SOURCE_UNAVAILABLE 标记。
+    // 即使处于暂停态，回到前台发现目录重新可读时也必须清除过期 SOURCE_UNAVAILABLE 标记。
     @Test
     fun `foreground clears stale SOURCE_UNAVAILABLE wait reason even while paused when folder is readable`() = runTest {
         val (rig, folder, _) = rigWithFolder()
@@ -274,7 +269,7 @@ class LOC1762SourceUnavailableTest {
         rig.close()
     }
 
-    // #2063：纯判定 shouldHealSourceUnavailable + onSourcesReadable 仅在确实可读且处于 SOURCE_UNAVAILABLE 时唤醒。
+    // shouldHealSourceUnavailable 与 onSourcesReadable 仅在确可读且处于 SOURCE_UNAVAILABLE 时唤醒。
     @Test
     fun `onSourcesReadable heals only when SOURCE_UNAVAILABLE and directory is actually readable`() = runTest {
         assertTrue(shouldHealSourceUnavailable(WaitReason.SOURCE_UNAVAILABLE, sourcesReadable = true))

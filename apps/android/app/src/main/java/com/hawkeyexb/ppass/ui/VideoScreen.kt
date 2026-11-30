@@ -1,7 +1,4 @@
-// T-056/MOB-47/#1963: 视频查看页——打开只展示封面、大小标签与保存/分享操作（不自动下载）；
-// 点播放或保存/分享时按需优先直读本机原片（MediaStore / SAF），未命中则流式下载到缓存并展示
-// 线性进度条 + 百分比。仅点播放才切入 Media3 ExoPlayer / PlayerView（带 play/pause、进度条、
-// seek 与错误态，onDispose 里 release 防止泄漏）；未点播放前点保存/分享保持封面态不自动起播。
+// 视频查看页：初始只展封面、大小与保存/分享入口（不自动下载）；按需直读本机或流式下载后播放，退出即释放播放器。
 package com.hawkeyexb.ppass.ui
 
 import android.net.Uri
@@ -60,7 +57,7 @@ import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
 import kotlinx.coroutines.launch
 
-/** RET-01/MOB-06: 查看页可用动作——保存到相册 / 分享。 */
+/** 查看页可用动作：保存到相册 / 分享。 */
 private enum class VideoOp { Save, Share }
 
 @Composable
@@ -74,7 +71,7 @@ internal fun VideoScreen(
     val context = LocalContext.current
     // 翻到这一页只建状态机、取封面，不下载；点播放走 [VideoPlayback.play]，点保存/分享走 [VideoPlayback.prepareOriginal]。
     // 优先直读本机已有视频（MediaStore 或已授权 SAF 目录），未命中再走缓存/远端下载。
-    // MOB-115: 命中缓存要求长度 == asset.bytes（截断的旧缓存会被删掉重下）。
+    // 缓存命中要求长度等于 asset.bytes（避免截断残留）。
     val playback = remember(asset.hash, isMine) {
         VideoPlayback(
             tag = asset.hash.take(16),
@@ -91,7 +88,7 @@ internal fun VideoScreen(
     val cover by produceState<Bitmap?>(initialValue = thumbCache.get("${asset.hash}/256"), asset.hash) {
         runCatching { loader.thumb(asset.hash, ThumbSize.S1024) }.getOrNull()?.let { value = it }
     }
-    // RET-01/#1963: 未点播放前同样可直接点「保存到相册 / 分享」——按需拉取（本机命中则直读 URI，免下载），且拉取完不自动起播。
+    // 未点播放前可直接点保存/分享按需准备原片，完成后不自动起播。
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
@@ -116,7 +113,7 @@ internal fun VideoScreen(
                             is VideoSource.LocalUri -> saveUriToGallery(context, Uri.parse(source.uri), asset)
                             is VideoSource.CachedFile -> saveToGallery(context, source.file, asset)
                         }
-                        // MOB-24: 存过就直说，别让用户以为没生效又点一次。
+                        // 存过直接提示，避免重复点击。
                         notice = context.getString(
                             if (saved.alreadyExisted) R.string.already_in_gallery
                             else R.string.saved_to_gallery,
@@ -157,8 +154,7 @@ internal fun VideoScreen(
         }
     }
 
-    // #1926：整屏底色、安全区 inset 与系统栏图标明暗已由外层 TwoTabs 唯一顶层 PPScreen
-    // 按 photoViewerOpen 切到 SurfaceDark；这里不再嵌套第二层 PPScreen。
+    // 整屏底色与系统栏 appearance 由外层 TwoTabs 唯一顶层 PPScreen 控制，不再嵌套 PPScreen。
     Box(Modifier.fillMaxSize().background(PPColor.SurfaceDark)) {
         Column(Modifier.fillMaxSize().padding(16.dp)) {
             Row(
@@ -166,8 +162,7 @@ internal fun VideoScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // #1800：关闭与分享都用 Material3 IconButton——触控区、涟漪、
-                // role=Button 与 contentDescription 由组件给出，禁用态也自带语义。
+                // 关闭与分享使用 IconButton 以提供标准触控区、涟漪与无障碍语义。
                 IconButton(onClick = onClose) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
@@ -175,7 +170,7 @@ internal fun VideoScreen(
                         tint = PPColor.Paper,
                     )
                 }
-                // MOB-06/#1963: 右上角分享——未点播放前亦可直接点击，按需直读本机或拉取后呼起系统分享面板。
+                // 右上角分享，未点播放前同样可按需拉取原片。
                 IconButton(
                     onClick = { runAssetAction(VideoOp.Share) },
                     enabled = videoActionsEnabled(busy),
@@ -193,18 +188,14 @@ internal fun VideoScreen(
                 fontSize = 13.sp, color = PPColor.PaperDim,
                 modifier = Modifier.padding(horizontal = 10.dp),
             )
-            // MOB-22: 同 PhotosScreen——Column 里用 fillMaxSize 会把下面的
-            // 动作按钮顶出屏幕。改 weight(1f)：占剩余空间但给按钮让位。
+            // Column 里用 weight(1f) 占位，避免 fillMaxSize 把底部操作按钮顶出屏幕。
             Box(
                 Modifier.fillMaxWidth().weight(1f),
                 contentAlignment = Alignment.Center,
             ) {
                 when (val s = state) {
                     is VideoPhase.Fetching -> VideoFetchingStatus(s.percent)
-                    // MOB-47: 播放器层换 Media3 ExoPlayer/PlayerView——
-                    // PlayerView 自带播放/暂停/进度条/seek/错误态，播放器在
-                    // onDispose 里 release，退出查看器不泄漏（logcat 无
-                    // MediaCodec/ExoPlayer 泄漏即验收项）。
+                    // ExoPlayer 生命周期绑定在 DisposableEffect 上，退出或切换时立即 release。
                     is VideoPhase.Ready -> VideoPlayer(s.source)
                     else -> VideoCover(
                         cover = cover,
@@ -296,9 +287,7 @@ internal fun VideoCover(cover: Bitmap?, sizeLabel: String, notice: String?, onPl
     }
 }
 
-/** MOB-47/#1963: 单个视频来源的 Media3 播放器（支持本机 URI 直读与缓存文件）。player 的生命周期绑定在
- *  composition 上——[DisposableEffect] onDispose 里 `release()`，退出查看器
- *  / 切 asset 时播放器立即释放（不依赖 AndroidView 的 destroy）。 */
+/** Media3 播放器：支持本机 URI 直读与缓存文件，通过 DisposableEffect 绑定组合生命周期立即释放。 */
 @Composable
 private fun VideoPlayer(source: VideoSource) {
     val context = LocalContext.current

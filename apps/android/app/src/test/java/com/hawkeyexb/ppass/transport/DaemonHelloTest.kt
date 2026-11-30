@@ -1,21 +1,5 @@
-// T-051 acceptance: a REAL round trip — this JVM test binds an actual
-// iroh endpoint (the iroh-ffi jar ships desktop natives) and speaks
-// hello to a live storage daemon, exactly like the phone will.
-//
-// Needs a daemon: set PPF_DAEMON_QR to a fresh pairing QR string
-// (`ppf://pair?node=…&t=…&r=…`). Skipped when unset so CI stays hermetic;
-// `just android-hello` runs the full script locally.
-//
-// E2E-02（2026-08-20）：本测试原先第一步断言 `parsed.addr != null`，也就是
-// 要求配对码带 `&a=` 段。而 **H-10b（2026-08-08）已经把 `a=` 从配对码里
-// 去掉了**——完整 PeerAddr（100–180 字符 base64）太密扫不动，新码只带
-// relay URL（`r=`），手机端从 node+relay 重建地址。于是这个断言从那天起
-// 恒假，e2e 门禁（nightly + 每个 release tag）**一直是红的**，且 daemon
-// 日志一切正常，迷惑性极强（用户打 v0.3.3-test.7 时实际撞到）。
-//
-// 修法就是照生产代码走：地址重建逻辑与 `PairFlow.kt` 完全同源
-// （`parsed.addr ?: relayUrl -> PeerAddrParts(node, relay, [])`）。
-// 测试必须走用户真实走的那条路，不能停在一个三周前就废弃的契约上。
+// Live-daemon hello round trip (`just android-hello`, skipped when PPF_DAEMON_QR is unset),
+// rebuilding peer address from relay URL just like PairFlow.kt.
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Hello
@@ -36,7 +20,7 @@ class DaemonHelloTest {
         assumeTrue("PPF_DAEMON_QR not set — skipping live-daemon test", !qr.isNullOrBlank())
 
         runBlocking {
-            // 与 PairFlow.pairWithQr 同一个解析器（Rust 核心，#1149），见 PairingQrAddr.kt。
+            // 与 PairFlow.pairWithQr 共用同一核心解析器（见 PairingQrAddr.kt）。
             val addr: PeerAddrParts = addrOf(qr!!)
 
             val client = DaemonClient()

@@ -1,9 +1,5 @@
-// #409 / #652：「必有唤醒」不变式——队列里有没传完的、当前又没在传 ⇒ 至少登记着一个会触发的唤醒。
-// 例外只有要用户动手的：未配对（NOT_PAIRED）、后台备份关着（DISABLED）。
-//
-// 结构：引擎所有进入等待的路径只经 FlowEngine.registerWake，唤醒种类只由 wakePlanOf 对 WaitReason 的穷举 when 决定
-// （没有 else：新增 WaitReason 不写映射就编译不过）。这里再用表驱动在运行时兜一遍：表必须覆盖全部 WaitReason，
-// 每个原因都在真引擎上走一遍，断言假调度器上登记到了对应的唤醒。
+// 「必有唤醒」不变式测试：队列未传完且当前不在传时至少登记了一个会触发的唤醒（例外仅未配对、后台备份关、目录撤权等须用户干预项）。
+// 验证 wakePlanOf 穷举映射并驱动真实引擎覆盖每个 WaitReason。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.OrderState
@@ -51,12 +47,11 @@ class C409WakeInvariantTest {
         WaitReason.DESKTOP_INTERNAL to WakePlan.RetryProbes,
         WaitReason.PHONE_OUTDATED to WakePlan.AwaitsUser,
         WaitReason.DESKTOP_OUTDATED to WakePlan.RetryProbes,
-        // #1762：等用户重新授权（二级页）。
+        // 目录授权失效须等用户重授。
         WaitReason.SOURCE_UNAVAILABLE to WakePlan.AwaitsUser,
     )
 
-    // 反证：把任一个不健康原因映射成 AwaitsUser（#652 的旧行为：settle 后无唤醒）→ 值不等，红；
-    // 新增 WaitReason 不进表 → 第一条断言红（编译期另有穷举 when 挡着）。
+    // 反证：把不健康原因映射成 AwaitsUser 或新增 WaitReason 漏进表均变红。
     @Test
     fun `every wait reason maps to a wake, except the ones that need the user`() {
         assertEquals("表必须覆盖全部 WaitReason", WaitReason.entries.toSet(), expectedPlan.keys)
@@ -64,7 +59,7 @@ class C409WakeInvariantTest {
             assertEquals(reason.name, plan, wakePlanOf(reason) { WakePlan.BudgetReset(-1L) })
         }
         val exceptions = WaitReason.entries.filter { wakePlanOf(it) { WakePlan.RetryProbes } == WakePlan.AwaitsUser }
-        // #1762：目录授权失效同样只能等用户（重新授权），加入例外。
+        // 目录授权失效仅等用户重授，加入例外。
         assertEquals(
             "例外只有要用户动手的",
             listOf(WaitReason.NOT_PAIRED, WaitReason.DISABLED, WaitReason.PHONE_OUTDATED, WaitReason.SOURCE_UNAVAILABLE),
@@ -125,7 +120,7 @@ class C409WakeInvariantTest {
             WaitReason.DESKTOP_INTERNAL -> rig.delivery.script += { DeliveryOutcome.PeerFailure(PeerFailureKind.DESKTOP_INTERNAL, "internal") }
             WaitReason.PHONE_OUTDATED -> rig.probeResult = ProbeResult.NeedsUpdate(com.hawkeyexb.ppass.proto.OutdatedSide.PHONE)
             WaitReason.DESKTOP_OUTDATED -> rig.probeResult = ProbeResult.NeedsUpdate(com.hawkeyexb.ppass.proto.OutdatedSide.DESKTOP)
-            // #1762：目录授权失效——import 阶段抛来源级异常（不许吞成单张失败），引擎进 WAITING。
+            // 目录授权失效在 import 阶段抛来源级异常使引擎进 WAITING。
             WaitReason.SOURCE_UNAVAILABLE -> rig.importer.failures += SourceUnavailableException("folder permission revoked")
         }
         rig.trigger(TriggerReason.MEDIA_CHANGE)
@@ -145,11 +140,11 @@ class C409WakeInvariantTest {
         WaitReason.DESKTOP_LIBRARY_UNAVAILABLE to setOf(Wake.PROBES),
         WaitReason.DESKTOP_STORAGE_ERROR to setOf(Wake.PROBES),
         WaitReason.UNEXPECTED_ERROR to setOf(Wake.PROBES),
-        // #1072：手机过旧只能等用户更新 App；电脑过旧时电脑可能自己更新，周期重探。
+        // 手机过旧等用户更新；电脑过旧周期重探。
         WaitReason.DESKTOP_INTERNAL to setOf(Wake.PROBES),
         WaitReason.PHONE_OUTDATED to setOf(Wake.NONE),
         WaitReason.DESKTOP_OUTDATED to setOf(Wake.PROBES),
-        // #1762：等用户重新授权（二级页），不排自动唤醒。
+        // 目录撤权等用户重新授权，不排自动唤醒。
         WaitReason.SOURCE_UNAVAILABLE to setOf(Wake.NONE),
     )
 
@@ -165,9 +160,9 @@ class C409WakeInvariantTest {
         assertEquals(expectedWake, got)
     }
 
-    // ---------------------------------------------------------------- 违反点 1（#409）：FGS 被系统收走
+    // ---------------------------------------------------------------- FGS 被系统收走
 
-    // 反证（修复前红）：onForegroundLost 只 stopCycle(FGS_BLOCKED) 不登记 → budgetResetWakes 为空。
+    // onForegroundLost 登记额度复位唤醒。
     @Test
     fun `a foreground taken away by onTimeout registers a one-off wake past last grant plus 24h`() = runTest {
         val rig = Rig(this)
@@ -232,9 +227,9 @@ class C409WakeInvariantTest {
         rig.close()
     }
 
-    // ---------------------------------------------------------------- 违反点 2（#409）：申请被拒、不是额度原因
+    // ---------------------------------------------------------------- 申请被拒、非额度原因
 
-    // 反证（修复前红）：只有「确定耗尽」才登记 → 说不清原因的拒绝之后 unreachableProbes = 0。
+    // 非额度原因的 FGS 被拒登记探测梯。
     @Test
     fun `an unexplained refusal registers the probe ladder, and the next probe resumes and clears it`() = runTest {
         val rig = Rig(this)
@@ -257,10 +252,9 @@ class C409WakeInvariantTest {
         rig.close()
     }
 
-    // ---------------------------------------------------------------- 违反点 3（#652）：桌面不健康
+    // ---------------------------------------------------------------- 桌面不健康
 
-    // 探测带回「文件夹不可写」→ 等待 + 探测梯；桌面恢复后，探测梯那一拍自己续传、等待原因（提示）清掉。
-    // 反证（修复前红）：settle(unhealthy) 不登记 → unreachableProbes = 0；且 Reachable 时先撤了探测梯。
+    // 探测报桌面不健康时登记探测梯；恢复后自动续传并清除等待原因。
     @Test
     fun `an unhealthy desktop registers the probe ladder and the next probe resumes once it recovers`() = runTest {
         val rig = Rig(this)
@@ -300,9 +294,7 @@ class C409WakeInvariantTest {
         rig.close()
     }
 
-    // #652 验收「前台按某个周期重探（断言探测次数随虚拟时间推进）」：App 在前台、桌面不健康，
-    // 心跳每 30 秒一拍，每一拍都重探一次；桌面恢复后的那一拍续传、提示消失。
-    // 反证：onDesktopReachable 只认 DESKTOP_UNREACHABLE（修复前）→ probes 不随时间增长，红。
+    // 前台桌面不健康且最近探测即报不健康时，心跳每 30 秒重探一次直至恢复；恢复后清除等待并续传。
     @Test
     fun `in the foreground the heartbeat re-probes an unhealthy desktop and resumes once it recovers`() = runTest {
         val rig = Rig(this)
@@ -356,9 +348,7 @@ class C409WakeInvariantTest {
         rig.close()
     }
 
-    // #522 的拒绝晚到（等结论超时后服务才记下 "Time limit"）：那一轮按说不清原因走了探测梯；之后探测梯那一拍
-    // 走跳过申请，同样要（重）登记复位唤醒——否则探测梯走完就再没有唤醒。
-    // 反证：跳过路径改回「不登记」→ budgetResetWakes 为空，红。
+    // 晚到的额度耗尽在下一拍探测梯触发跳过路径时，同样须登记额度复位唤醒。
     @Test
     fun `a budget refusal recorded late still gets its reset wake on the next skipped trigger`() = runTest {
         val rig = Rig(this)

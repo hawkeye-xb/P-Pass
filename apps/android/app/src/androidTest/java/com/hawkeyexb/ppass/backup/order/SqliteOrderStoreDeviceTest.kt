@@ -1,8 +1,4 @@
-// ARCH-12 (#416) → #413: SqliteOrderStore 与 ContentResolverMediaSnapshotSource 的设备测试。
-//
-// src/test 里的 OrderStoreContract 在 androidTest 编译单元里不可见（两套源集互不引用，
-// 改 build.gradle 共享源码不在本卡范围），所以这里按同样的用例逐条对 SQLite 实现再跑一遍（用例正文与契约逐字一致）。
-// 全部用内存库（name = null），不碰 App 自己的数据；MediaStore 只读。
+// SqliteOrderStore 与 ContentResolverMediaSnapshotSource 的真机仪器测试（仅用内存库与只读 MediaStore）。
 package com.hawkeyexb.ppass.backup.order
 
 import android.os.Build
@@ -224,7 +220,7 @@ class SqliteOrderStoreDeviceTest {
             null,
         )?.use { c -> while (c.moveToNext()) allBuckets += c.getLong(0) }
 
-        // #1771：existingIds 的「缺席可信」已下沉到来源；设备未必有完整相册权限，这里显式声明按可信口径测查询本身。
+        // 测试 App 未必有完整相册权限，此处显式按可信口径测 queries 本身与不可信分支。
         val source = ContentResolverMediaSnapshotSource(
             context,
             { com.hawkeyexb.ppass.backup.BackupScope(allBuckets, null) },
@@ -234,11 +230,11 @@ class SqliteOrderStoreDeviceTest {
         val ids = all.map { it.mediaId }
         assertEquals("strictly ascending _id", ids.sorted().distinct(), ids)
         assertTrue(all.all { it.bucketId in allBuckets })
-        // #1263：快照带上 DATE_ADDED（范围的时间条件按它判）。
+        // 快照带上 DATE_ADDED 供时间范围过滤判定。
         assertTrue(all.all { it.dateAddedSec > 0 })
 
         // 列名或语法写错会抛异常：让真实的 selection / sortOrder 在 MediaProvider 上执行一次。bucket -1 不存在。
-        // #1263：带上开始时间，`DATE_ADDED >= ?` 那一段也在 MediaProvider 上真实执行。
+        // 在真实 MediaProvider 上校验含开始时间的 `DATE_ADDED >= ?` SQL。
         val probe = ContentResolverMediaSnapshotSource(
             context,
             { com.hawkeyexb.ppass.backup.BackupScope(setOf(-1L), 1L) },
@@ -260,11 +256,11 @@ class SqliteOrderStoreDeviceTest {
             val after = volumes.flatMap { v -> source.readChangedSince(v, mid.generation, mid.mediaId) { it.toList() } }
             assertTrue(after.all { it.generation > mid.generation || (it.generation == mid.generation && it.mediaId > mid.mediaId) })
             assertEquals(all.filter { it.mediaId > first.mediaId }, source.readInScope(first.mediaId) { it.toList() })
-            // #459：existingIds 不看范围（范围是空集的 probe 也查得到），不存在的 id 不在结果里。
+            // existingIds 不受范围过滤（空范围也可查）。
             assertEquals(setOf(first.mediaId), probe.existingIds(listOf(first.mediaId, Long.MAX_VALUE)))
         }
         assertEquals(emptySet<Long>(), source.existingIds(listOf(Long.MAX_VALUE)))
-        // #1771：来源判定缺席不可信时回答「不知道」（null），不许把查不到的 ID 当「已删除」。
+        // 缺席不可信时返回 null（「不知道」），不将未查到当作「已删除」。
         val untrusted = ContentResolverMediaSnapshotSource(context, { null }, absenceTrusted = { false })
         assertNull(untrusted.existingIds(listOf(Long.MAX_VALUE)))
         assertNull(untrusted.existingIds(emptyList()))

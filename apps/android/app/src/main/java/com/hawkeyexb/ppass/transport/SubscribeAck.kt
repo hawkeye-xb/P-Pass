@@ -1,9 +1,4 @@
-// #522（MOB-119）：`timeline.subscribe` 的第一帧是应答本身，不一定是「订阅成功」。
-//
-// daemon 的 router 在鉴权拒绝时（设备已被撤销等）第一帧回 `{"ok":false,"error":{"code":"NOT_AUTHORIZED",...}}`
-// 然后关流。旧实现「读到第一帧就算连上」，于是撤销后每轮都先打一行 `subscribe: connected`，几毫秒后才
-// `ended (IrohException: null)`。这里把第一帧分成「确认」和「被拒」：只有确认才算连上，被拒抛类型化异常，
-// 调用方据此写出能区分「被拒 / 未授权」的日志。
+// 区分 `timeline.subscribe` 首帧是订阅确认还是鉴权拒绝（避免撤销后先打印 connected 再立即断开）。
 package com.hawkeyexb.ppass.transport
 
 import java.io.IOException
@@ -31,10 +26,8 @@ internal fun subscribeRejectionOf(firstFrame: JsonElement): SubscribeRejectedExc
 }
 
 /**
- * 订阅流的读循环（与传输解耦，JVM 可测）：[nextFrame] 读下一帧，流结束 / 连接坏了由它抛出。
- * 第一帧是应答：被拒就抛 [SubscribeRejectedException]，**不调** [onConnected]；确认才调一次 [onConnected]。
- * 之后每个 `timeline.invalidated` 调 [onInvalidated]；`flow.delivered` / `flow.failed` 带 data 调 [onFlowEvent]
- * （NET-14：daemon 已按手机过滤，到这里的都是这台手机自己的事件）。没有 `event` 键的帧忽略。
+ * 订阅流读循环（与传输解耦）：首帧被拒抛 [SubscribeRejectedException]（不调 [onConnected]），确认调一次 [onConnected]，
+ * 后续按 `timeline.invalidated` 与 `flow.delivered`/`flow.failed` 分发，无 `event` 键的帧忽略。
  */
 internal suspend fun readSubscriptionFrames(
     nextFrame: suspend () -> JsonElement,

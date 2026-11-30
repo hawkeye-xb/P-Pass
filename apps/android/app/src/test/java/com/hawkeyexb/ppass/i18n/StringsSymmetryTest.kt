@@ -8,13 +8,7 @@ import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
 /**
- * T-072: UI 层新 key 的双语覆盖——Android 自己的 strings.xml 必须
- * en/zh 键集一致且无空翻译（与 diag 字典同纪律）。新增任何 UI 文案时
- * 漏掉一种语言，本测试立刻红。
- *
- * T-042b: 用真实 XML 解析器（javax.xml DOM）替代正则——旧正则
- * `name="...">([^<]*)</string>` 会静默跳过带属性（如 `translatable="false"`、
- * 格式化参数 `formatted="false"`）或多行内容的条目，漏检即无保护。
+ * Android strings.xml 中英双语键集与非空对称性门禁（使用真实 javax.xml DOM 解析带属性/CDATA 条目）。
  */
 class StringsSymmetryTest {
 
@@ -26,10 +20,7 @@ class StringsSymmetryTest {
         return File(dir, "apps/android/app/src/main/res")
     }
 
-    /**
-     * 该语言目录下的全部文案文件：strings.xml（两部手机共用）+ strings_android_only.xml（#1302，
-     * 只在 Android 出现）。aapt 把同目录的 values 文件合成一张表，这里也按一张表查。
-     */
+    /** 合并同语言目录下的 strings.xml 与 strings_android_only.xml（对齐 aapt 合并行为）。 */
     private fun stringFiles(resDir: File, localeDir: String): List<File> {
         val files = File(resDir, localeDir).listFiles()
             ?.filter { it.name == "strings.xml" || it.name == "strings_android_only.xml" }
@@ -89,10 +80,7 @@ class StringsSymmetryTest {
         return result
     }
 
-    // #418 回归：N=1 时英文显示成「Cancel remaining 1 photos」。带数量的文案一律 plurals：
-    // en 必须有 one + other，且 one 里不许出现复数名词；zh 没有复数，只给 other（给 one 会被 lint 报 UnusedQuantity）。
-    // 反证：把 cancel_remaining_label 改回 <string> → 下面的键集断言缺这个 key，红；
-    // 把 en 的 one 写成「%1$d photos」→ 复数名词断言红。
+    // 带数量文案一律使用 plurals（en 需 one+other 且 one 不出现复数名词，zh 仅用 other）。
     @Test
     fun counted_copy_uses_plurals_with_a_real_english_singular() {
         val res = appRes()
@@ -172,11 +160,7 @@ class StringsSymmetryTest {
 
     private fun hasChinese(line: String): Boolean = line.any { it in '\u4e00'..'\u9fff' }
 
-    /**
-     * T-042b 回归：带属性（translatable/formatted）或多行内容的条目必须被
-     * 解析器抓到——旧正则静默跳过它们。构造一个带属性 + CDATA 的临时
-     * strings.xml，断言两个条目都进映射。
-     */
+    /** 带属性（translatable/formatted）或 CDATA 多行条目须正常进入映射。 */
     @Test
     fun parser_captures_attributed_and_multiline_entries() {
         val tmp = File.createTempFile("strings", ".xml")

@@ -1,14 +1,4 @@
-// MOB-95（#282）：断开清单的行为测试 + 登记门禁。
-//
-// 1. 行为：用**真的 store** 把每一行清单状态写进一个假的 App 数据目录 →
-//    跑生产里 clearLocalPairing 执行的同一个 applyDisconnectManifest →
-//    逐行断言留 / 清 / 改写 / 停。
-// 2. 门禁（文件层）：写完之后遍历 files/、shared_prefs/、databases/，每个路径
-//    都必须落在某一行清单里（unregisteredStatePaths 也是真机断开时打日志用的那个）。
-// 3. 门禁（编译产物）：解析 app 编译出的每一个 .class，凡是构造参数带
-//    java.io.File、或调用 SharedPreferences / 数据库 API 的类，都必须是某一行
-//    清单的 owner，或者在下面「不是持久状态」的白名单里写明理由。
-//    解析的是字节码常量池与方法表，不读源码。
+// 断开清单行为测试与持久化登记门禁（真实目录文件检查 + .class 字节码扫描所有持有 File/SharedPreferences/SQLite 的类）。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.flow.FlowControlStore
@@ -81,7 +71,7 @@ class DisconnectStateManifestTest {
             DisconnectState.IDENTITY -> IdentityStore(filesDir, FakeIdentityKeyWrapper()).secretKey()
             DisconnectState.IDENTITY_RETIRED_PLAINTEXT -> fake("files/identity.key")
             DisconnectState.ONBOARDED_DESKTOPS -> OnboardedDesktopsStore(filesDir).markOnboarded(nodeId)
-            // #1762：真实 store 写（FolderRegistry 是 files/ JSON，JVM 可跑）。
+            // FolderRegistry 是 files/ JSON，用真实 store 写入。
             DisconnectState.FOLDER_REGISTRY ->
                 com.hawkeyexb.ppass.backup.folder.FolderRegistry(java.io.File(filesDir, "folder-registry.json"))
                     .addFolder("content://tree/primary%3ADCIM", "DCIM")
@@ -205,9 +195,7 @@ class DisconnectStateManifestTest {
         assertEquals("断开之后也不许留下清单之外的东西", emptyList<String>(), unregisteredStatePaths(dataDir))
     }
 
-    // #1119：原图缓存 / 分享目录断开后是空的；与配对无关的 cache/update 不碰；全部后台任务名都在取消名单里。
-    // 反证：把 ORIGINAL_VIDEO_CACHE / SHARE_CACHE 改回 KEEP、或 CLEAR 不再处理 cache/ → 红；
-    //       把 ENGINE_WAKE_WORKS / OTHER_WORKS 改回 KEEP 或删掉某个名字 → 红。
+    // 原图缓存 / 分享目录断开后清空；与配对无关的 cache/update 保留；全部后台任务都在取消名单里。
     @Test
     fun disconnect_empties_the_original_caches_and_cancels_every_background_work() {
         seedAll()

@@ -1,7 +1,4 @@
-// ARCH-12 (#416) → #413: OrderStore 契约（order 事实 + 跳过名单意图 + 游标）。任何实现都要过这一套。
-//
-// JVM 上只有 InMemoryOrderStore 能跑（android.database.sqlite 需要真机）；
-// SqliteOrderStore 由 src/androidTest/.../SqliteOrderStoreDeviceTest 在设备上跑同样的用例。
+// OrderStore 契约测试（JVM 跑 InMemoryOrderStore，真机由 SqliteOrderStoreDeviceTest 跑同一套件）。
 package com.hawkeyexb.ppass.backup.order
 
 import org.junit.Assert.assertEquals
@@ -20,7 +17,7 @@ abstract class OrderStoreContract {
     private fun newOrder(mediaId: Long, state: OrderState = OrderState.TRANSFERRING, hash: String? = "h$mediaId", version: String = "v1") =
         NewOrder(mediaId = mediaId, sourceVersion = version, bucketId = 7, contentHash = hash, state = state, pairingId = "e3")
 
-    // #851：「用原图替换旧副本」的待办只取当前行、已确认、抹过地点、原图还在、还没有结论的。
+    // 补地点待办仅取当前行、已确认、抹过地点、原图仍在且尚无结论者。
     @Test
     fun `location-redacted backlog lists only current confirmed redacted rows without a verdict`() {
         val store = newStore(clock)
@@ -45,7 +42,7 @@ abstract class OrderStoreContract {
         assertEquals(superseded.mediaId, 4L)
     }
 
-    // #1005：每一种「补不成」的结论都让这一行退出待办，原因读得回来（抹过地点的事实不变）。
+    // 任一「补不成」结论落库后即退出待办并可回读原因（locationRedacted 事实不变）。
     @Test
     fun `every location verdict ends the backlog row and reads back`() {
         val store = newStore(clock)
@@ -102,8 +99,7 @@ abstract class OrderStoreContract {
         assertEquals(listOf(audit), store.pendingAudit(10))
     }
 
-    // AUDIT-06 (#460): the outbox pages by an increasing seq that survives acknowledging earlier events, so the
-    // dispatcher can walk past events the daemon refuses instead of re-reading the same oldest page.
+    // Outbox pages by increasing seq cursor across acknowledged deletions so rejected head entries never block tail events.
     @Test
     fun `the audit outbox pages by an increasing seq that acknowledging earlier events does not disturb`() {
         val store = newStore(clock)
@@ -229,9 +225,7 @@ abstract class OrderStoreContract {
         assertEquals(2, store.confirmedWithHashAfter(0L, 10).size)
     }
 
-    // #1778 旧订单查询侧重算（评审 4583725659）：升级前写入的行，date_added_sec 是旧口径（DATE_ADDED，入相册时刻）。
-    // 传 scopeTimeOf 时，范围计数按当前来源的时间重算；不传保持旧行为（stored 值）。
-    // 反证：旧行按 stored 数 → 「从今天起」把老照片计入、把今天拍的漏掉，红。
+    // 旧订单传 scopeTimeOf 时按当前来源拍摄时间重算范围，不传保留 stored 旧行为。
     @Test
     fun `counts follow the recalculated scope time for legacy rows`() {
         val store = newStore(clock)
@@ -271,9 +265,7 @@ abstract class OrderStoreContract {
         assertEquals("「全部」范围不做重算", before, calls)
     }
 
-    // #459：标记是 MediaStore 的观察结果，不是一次传输的结局——不动 updated_at（「最近成功」与横幅水位按它算），
-    // 只对 CONFIRMED 生效，值没变返回 false。
-    // 反证：setSourceMissing 照旧写 updated_at_ms → lastConfirmedAtMs 跳到 9_000，红。
+    // source_missing 标记仅对 CONFIRMED 生效且不改 updated_at_ms。
     @Test
     fun `source missing flag only applies to confirmed rows and never moves updated_at`() {
         val store = newStore(clock)
@@ -295,8 +287,7 @@ abstract class OrderStoreContract {
         assertEquals(kept, store.get(kept.id))
     }
 
-    // #459：同一个 key 只追加一次；审计被桌面确认删掉之后也不重复。
-    // 反证：appendAuditOnce 不记 key、直接追加 → 第二次返回 true、outbox 里 2 条，红。
+    // 同一个一次性审计 key 仅追加一次，已被桌面确认删除后仍不再重复。
     @Test
     fun `append audit once records a key only once even after the outbox is acknowledged`() {
         val store = newStore(clock)
@@ -310,9 +301,7 @@ abstract class OrderStoreContract {
         assertEquals(listOf("ev-4"), store.pendingAudit(10).map { it.eventId })
     }
 
-    // AUDIT-07 (#499)：未闭合那一轮的身份（round_id）是落库的账本事实——开了就在，关了就清，
-    // 关轮时终态事实与清标记同一步生效。
-    // 反证：closeRound 只清标记不写终态（或反过来）→ 下面的断言成对地红。
+    // 未闭合轮 round_id 持久化在账本，关轮时写终态事实与清标记同一步完成。
     @Test
     fun `the open round marker lives from round start until its terminal fact is appended`() {
         val store = newStore(clock)
@@ -334,7 +323,7 @@ abstract class OrderStoreContract {
         assertEquals(2, store.pendingAudit(10).size)
     }
 
-    // AUDIT-07 (#499)：换桌面那套账一起作废——旧桌面的未闭合轮不能在新桌面上补终态。
+    // 切换桌面时作废旧桌面未闭合轮标记。
     @Test
     fun `changing desktops drops the open round marker`() {
         val store = newStore(clock)

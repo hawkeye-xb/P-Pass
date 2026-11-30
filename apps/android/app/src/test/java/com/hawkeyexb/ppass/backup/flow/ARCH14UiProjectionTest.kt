@@ -1,6 +1,4 @@
-// ARCH-14 (#418) E2：逐张循环的 UI 投影。接替 #417 删掉的 UI09 / UI16HeroScope / MOB51 / MOB67 / MOB100 /
-// UI10 / UI19PauseReasonRender——判据改成新模型的事实源（order 表 + 循环运行态 + FlowControl + 引擎现算的剩余张数），
-// 端到端走真实 FlowEngine（Rig），不手搓账本。反证写在每个测试上方，输出见 #418 报告。
+// Flow 引擎 UI 投影端到端契约测试（基于真实 FlowEngine + Rig：m/n/K 三元组、取消剩余、进度条、按钮与等待原因）。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.R
@@ -40,9 +38,7 @@ class ARCH14UiProjectionTest {
 
     // ---------------------------------------------------------------- 英雄区 m / n / K
 
-    // 协调方追加的必修项：用户删掉已备份的照片（最常见的用法），英雄区必须是「全部完成」，不是 H-C「正在核对」。
-    // #413 裁定：m = n − 待办 − 范围内已跳过（与待办同一套现算差集），不靠 source_missing 写入——原图删了就不在 n 里。
-    // 反证：flowTripletOf 的 confirmedCount 改回 p.confirmed（order 表里 CONFIRMED 仍是 10）→ m 10 > n 7，Unreconciled，红。
+    // 用户删掉已备份的照片时，m = n − 待办 − 范围内已跳过（与待办同一差集），英雄区应显示「全部完成」而非「正在核对」。
     @Test
     fun `deleting backed-up photos from the phone still shows all done, not the unreconciled card`() = runTest {
         val rig = backedUp(10)
@@ -79,7 +75,7 @@ class ARCH14UiProjectionTest {
         rig.close()
     }
 
-    // #413 裁定补充：删掉一部分已备份照片、同时还有一张没传完、一张被跳过——m / n / K 三者自洽，传完之后显示全部完成。
+    // 删掉部分已备份照片且同时存在未传完与已跳过项时，m/n/K 自洽并在传完后显示全部完成。
     @Test
     fun `after deleting backed-up photos the hero shows all done once the rest is sent`() = runTest {
         val rig = backedUp(5)
@@ -101,11 +97,7 @@ class ARCH14UiProjectionTest {
         rig.close()
     }
 
-    // 「待备份 K」=「取消剩余 N 张」的 N = 取消时真正写下的张数，三处同一个定义（含 FAILED）。
-    // 取消之后 K 归零、那一行收起；用户取消过的照片挡住「照片都存好了」这句话（规则 S3）。
-    // #413：那一行只在已暂停 / 等待中出现，所以这里在已暂停的视图上看它。
-    // 反证 1：BackupTriplet.k 改回 n − m → 取消后 k = 3，红。
-    // 反证 2：cancelRemainingRowCount 不看 remaining > 0 → 取消后那一行仍在（0），红。
+    // 「待备份 K」与「取消剩余 N 张」口径一致；取消行只在已暂停/等待中出现，取消后 K 归零且挡住「都存好了」。
     @Test
     fun `K, the cancel row N and the photos actually skipped are the same number`() = runTest {
         val rig = Rig(this)
@@ -178,7 +170,7 @@ class ARCH14UiProjectionTest {
         (1L..2L).forEach { rig.photo(it, generation = it) }
         rig.cancelRemainingNow()
         rig.settle()
-        // #413 契约 §3：pause() 只在备份中有效；这里直接摆出「已暂停」的意图。
+        // pause() 仅在备份中有效。
         rig.control.pausedFlag = true
         rig.engine.restoreSkipped()
         rig.settle()
@@ -208,9 +200,7 @@ class ARCH14UiProjectionTest {
 
     // ---------------------------------------------------------------- 在传：状态行与进度条
 
-    // 在传时：大数字仍是「已确认 / 总数」；状态行的「第 x / y 张」按本轮算（#413 §8）：
-    // x = 本轮已完成 + 1，y = 本轮已完成 + 待备份（待备份含正在传的这一张）；进度条是这张的字节进度。
-    // 反证：Sending 的 total 用 inScopeTotal（旧口径）→ 断言 total == 2 变 4，红。
+    // 在传时大数字仍为「已确认 / 总数」，状态行按本轮进度计算第 x/y 张，进度条为当前照片字节进度。
     @Test
     fun `while sending the status line counts this photo and the bar shows its bytes`() = runTest {
         val rig = backedUp(2)
@@ -266,11 +256,9 @@ class ARCH14UiProjectionTest {
         assertEquals(11, (backupUiStateOf(p) as BackupUiState.Sending).total)
     }
 
-    // ---------------------------------------------------------------- 按钮与状态（MOB-51 接替）
+    // ---------------------------------------------------------------- 按钮与状态
 
-    // #413：按钮只看全局状态——「继续」只在已暂停，「暂停」只在备份中；FAILED 且空闲 = Trouble（点 = 立即重试）；否则唤醒。
-    // Trouble 带的只是技术标记，主文案由 run_failed 出（规则 6：不许在这里造英文句子）。
-    // 反证：flowCommandOf 改回先看 failed → 已暂停且有 FAILED 时给 Retry，红。
+    // 按钮只看全局状态：继续仅在已暂停，暂停仅在备份中，FAILED 且空闲为 Trouble。
     @Test
     fun `hero state and hero command are routed on the same projection`() {
         fun p(state: GlobalState, current: CurrentItem? = null, failed: Long = 0) = FlowProjection(
@@ -290,11 +278,9 @@ class ARCH14UiProjectionTest {
         assertEquals(FlowCommand.Wake, flowCommandOf(p(GlobalState.IDLE)))
     }
 
-    // ---------------------------------------------------------------- 等待理由（UI19 接替）
+    // ---------------------------------------------------------------- 等待理由
 
-    // FGS 被拒：等待态的状态行换成那句人话；只在此刻挡路的确实是 FGS 时说。
-    // 回到前台：受阻事实清掉，理由消失，循环照常跑。
-    // 反证：fgsBlockWaitNoticeRes 不看 waitReason（只看 fgsBlock != null）→ Wi‑Fi 那一条给出额度文案，红。
+    // FGS 受阻时按原因展示等待文案，回前台清除；不影响未受阻的其它等待。
     @Test
     fun `a refused foreground service explains the wait only while it is what blocks the loop`() = runTest {
         val rig = Rig(this)
@@ -341,10 +327,9 @@ class ARCH14UiProjectionTest {
         rig.close()
     }
 
-    // ---------------------------------------------------------------- 「已从手机删除」（MOB-100 接替）
+    // ---------------------------------------------------------------- 「已从手机删除」横幅
 
-    // 还没传就被删的照片：横幅数出来；「知道了」之后收进设置卡那一行；之后再删的又会出现在横幅里。
-    // 反证：acknowledgeMissingSource 不写确认水位 → 确认后横幅仍是 1，红。
+    // 还没传就被删的照片弹出横幅，确认后收进设置卡水位，之后新删的再次出现。
     @Test
     fun `the deleted-before-sent notice counts, clears on acknowledgement and comes back for new ones`() = runTest {
         val rig = Rig(this)

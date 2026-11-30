@@ -12,9 +12,8 @@ sealed interface BackgroundBackupState {
 }
 
 /**
- * @param producerEnabled `AutoBackupPrefs.enabled()`——生产者此刻是否真的开着。#540：意图在、白名单在、
- * 生产者却停着时，旧写法只看中断标志，算出 Armed（「自动进行」），而 JobScheduler 里 0 个任务。
- * 故意不给默认值：每个调用方都得接上真相源。
+ * @param producerEnabled `AutoBackupPrefs.enabled()` indicating whether the scheduler producer is active
+ *   (kept without default so every caller wires the real producer state).
  */
 fun backgroundBackupStateOf(
     userEnabled: Boolean,

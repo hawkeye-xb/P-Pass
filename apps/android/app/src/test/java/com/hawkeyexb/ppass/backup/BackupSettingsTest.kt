@@ -1,7 +1,4 @@
-// UX-03: 极简设置持久化测试——默认值、保存重开、损坏回默认。
-// MOB-10: chargeOnly 已删除（见 TriggerPolicy.constraintsFor），只剩
-// wifiOnly 一个开关；旧版本存过的 chargeOnly 字段由 ignoreUnknownKeys
-// 安全忽略，本文件末尾有向后兼容的显式断言。
+// 自动备份设置持久化测试（默认值、往返读写、损坏回默认，以及 ignoreUnknownKeys 兼容旧版 chargeOnly 字段）。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File

@@ -1,9 +1,4 @@
-// #1039（#1020 之外的写盘点，对位 iOS #969 / #971 / #974）：完成页标记、通知询问标记、中断确认、配对分支、断开清单、
-// 配对文件、回到前台的对账、首页补记、启动时定老用户——写失败不崩溃、盘上停在真实值、该提示的提示；
-// 存储空间恢复后再做一次就能正常落盘。
-//
-// 写失败是真实制造的：让目录拒绝新建文件（WriteBlock：POSIX 去写权限 / Windows 加拒绝 ACL），store 的 tmp 文件写不进去（与真机「存储满」同一条抛出路径），不是 mock。
-// 界面接线（MainActivity 是否真的走这些边界）由最后两条源码门禁钉住。
+// 磁盘写失败不崩溃契约测试：真实目录写禁令（WriteBlock）下各持久化点写失败不崩溃、保留盘上真实值、空间恢复后正常落盘。
 //
 // 反证（脚本逐个施加，见 PR）：SettingsWriter.quiet 去掉 catch / savePairingOrError 去掉 catch /
 // applyDisconnectManifest 去掉逐行 catch / acknowledgeInterruptionThenRearm 先重挂再确认 /

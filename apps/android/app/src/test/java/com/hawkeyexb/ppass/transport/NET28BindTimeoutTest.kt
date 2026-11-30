@@ -1,13 +1,5 @@
-// NET-28 (#454): a hung endpoint bind must end the pairing wait with a
-// distinguishable failure instead of spinning forever.
-//
-// The fake bind blocks its THREAD (CountDownLatch.await), not just its
-// coroutine: that is what the #454 thread dump shows (a JVM thread stuck in
-// a native syscall inside uniffi's synchronous poll), and it is the case a
-// plain `withTimeout { bind() }` cannot interrupt. A fake built on delay()
-// or awaitCancellation() would pass against that broken fix too.
-//
-// @Test(timeout) keeps a regression red instead of hanging the suite.
+// Bounded single-flight timeout test for a hung native endpoint bind (blocking its thread via CountDownLatch);
+// `@Test(timeout)` guards against hanging regressions.
 package com.hawkeyexb.ppass.transport
 
 import java.util.concurrent.CountDownLatch

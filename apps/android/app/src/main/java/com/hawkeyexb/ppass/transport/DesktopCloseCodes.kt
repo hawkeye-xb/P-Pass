@@ -1,10 +1,5 @@
-// #1122 / #1124：桌面在连接层发出的 QUIC 应用关闭码（跨端注册表，Rust 唯一定义在
-// `crates/proto/src/close_codes.rs`；iOS 镜像 `PPassCore/Flow/DesktopCloseCodes.swift`）。
-//
-// 关闭帧在 TLS 握手之后发出，经桌面身份认证，与 `not_paired` 应答同样可信。手机只在「关闭方就是配对
-// 记录里的那台电脑」且关闭码是下面两个之一时，把这次关闭归为明确的「未配对」，汇入与 `not_paired`
-// 应答同一条「被拒即清理」路径；其它一律按「连不上」（超时、网络断、本地关闭、未知关闭码、关闭方
-// 不是记录的那台电脑）。取值不在别处重复：契约测试读 `snapshots__close_codes_registry` 快照核对这里。
+// 桌面 QUIC 应用关闭码跨端注册表（对齐 `crates/proto/src/close_codes.rs` 及 `snapshots__close_codes_registry`）。
+// TLS 握手后的应用关闭帧经桌面身份认证：仅当关闭方为本地配对记录中的电脑且关闭码属「未配对」时按未配对清理，其余按断连重试。
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.backup.flow.DesktopRejectedException
@@ -51,9 +46,7 @@ internal fun desktopRejectionForClose(
 }
 
 /**
- * #1124：[DaemonClient.onPeerClosed] 的处理——任何一条连接（请求、探测、订阅流、取原图）被对端用应用
- * 关闭码关掉时调用。关闭方是 [pairing] 里记录的那台电脑、且码是「未配对」⇒ 记进 [loss]（随后由被拒即
- * 清理删配对、清缓存、停任务，#1119）并返回 true；其余（别的关闭方、别的码、没有配对）不动，按连不上处理。
+ * [DaemonClient.onPeerClosed] 处理入口：关闭方为配对电脑且关闭码属于「未配对」时记入 [loss] 并返回 true，其余按断连处理。
  */
 internal fun recordDesktopClose(
     nodeId: String,
@@ -67,10 +60,7 @@ internal fun recordDesktopClose(
     return true
 }
 
-/**
- * FFI 的 [PeerCloseListener] → Kotlin 回调。控制面（[DaemonClient]）与上传 provider（#1126）共用这一个：
- * 回调在 Rust 自己的线程上，抛出的异常不能穿回 Rust，所以统一 `runCatching`。
- */
+/** FFI [PeerCloseListener] → Kotlin 回调（控制面与上传 provider 共用）；在 Rust 线程触发，用 `runCatching` 防异常穿透。 */
 internal fun peerCloseListener(handler: (nodeId: String, code: Long) -> Unit): PeerCloseListener =
     object : PeerCloseListener {
         override fun onPeerClosed(nodeId: String, code: ULong) {

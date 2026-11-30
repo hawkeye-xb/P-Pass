@@ -9,12 +9,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * NET-14: pure decision functions the phone's push-first wait loop is
- * built from — push-vs-tuple matching, and
- * the priority order (push > local signal > bounded status() fallback).
- * These are the JVM-testable seam; the coroutine wiring itself
- * (NativeFlowDeliveryPort.start's launch block) is exercised on real
- * devices, same split as NET06StatusPollDeliveryTest.
+ * Pure decision tests for push-vs-tuple matching and wait-loop priority (push > local signal > bounded status fallback).
  */
 class NET14PushFirstDeliveryTest {
 

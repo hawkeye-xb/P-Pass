@@ -1,10 +1,4 @@
-// MOB-29: 校准告知的判定 + 「脱离备份开始」的校准内核。
-//
-// 反证怎么做（验收标准第 4 条）：把 [lostFromLibrary] 的交集条件去掉
-// （`missing.filterTo(mutableSetOf()) { it in confirmed }` → `missing.toSet()`），
-// 则 [new_photos_never_trigger_the_notice] 与
-// [transfer_failed_photos_never_trigger_the_notice] 必须变红——它们喂的
-// missing 里全是**没进过 confirmed** 的 hash。
+// 校准内核与重传告知纯函数测试（仅从 confirmed 集合交集判定丢失、先通知再 removeMissing 的顺序约束）。
 package com.hawkeyexb.ppass.backup
 
 import kotlinx.coroutines.runBlocking

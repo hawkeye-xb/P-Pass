@@ -1,12 +1,5 @@
-// #1762 目录来源 → 现有 [MediaSnapshotSource] 的适配。ADR docs/decisions/2026-11-13-local-folder-media-source.md §2/§3/§4：
-// - 递归枚举目录内照片/视频元数据，经 FolderRegistry 分配 Long mediaId/bucketId（bit 62 命名空间）进现有 order 流程；
-// - readInScope = 对账扫描：完整枚举成功 → registry.reconcile（新项分配、缺席删除）；**授权失效抛
-//   [SourceUnavailableException]**，不返回空列表冒充「没有文件」；
-// - readChangedSince 恒空、maxGeneration 0、volumeNames 空：目录新项只在 reconcile 轮被发现（ADR §4），
-//   Folder 不参与 G 游标与卷口径；
-// - lookup 单文件：文件没了 → null（源缺失）；授权失效 → SourceUnavailableException（不许混）；
-// - existingIds：只在「最近一次完整枚举成功后」的映射上回答（对账轮的顺序保证：reconcileSourcePresence
-//   先 readInScope 再 existingIds）。
+// 本地目录来源 → [MediaSnapshotSource] 适配（经 FolderRegistry 映射 bit 62 ID）。
+// 不参与 G 游标与卷口径；授权失效抛 [SourceUnavailableException] 而非返回空集。
 package com.hawkeyexb.ppass.backup.folder
 
 import android.content.Context
@@ -84,7 +77,7 @@ class FolderMediaSnapshotSource(
         return block(snapshots)
     }
 
-    /** ADR §4：changes 恒返回空批，目录新项不依赖 incremental changes，只在 reconcile（readInScope）轮出现。 */
+    /** changes 恒返回空批；目录新项只在 reconcile（readInScope）轮发现。 */
     override fun <R> readChangedSince(volumeName: String, afterGeneration: Long, afterMediaId: Long, block: (Sequence<MediaSnapshot>) -> R): R =
         block(emptySequence())
 
@@ -125,16 +118,13 @@ class FolderMediaSnapshotSource(
             mimeType = file.mimeType,
             sizeBytes = file.sizeBytes,
             captureAtMs = captured ?: file.modifiedAtMs,
-            // 引用导入的 dataPath：externalstorage 的 documentId 可推导真实路径；推导不出为 null（回退复制）。
-            // 原生侧校验路径与描述符不一致自动复制——传错只会慢，不会传错数据（#413 §3）。
+            // externalstorage 的 documentId 可推导真实路径则走引用导入，否则 null 回退复制（原生侧会再核路径与描述符一致性）。
             dataPath = tree.filePath(relativePath),
         )
     }
 
     /**
-     * #459 presence 对账的 folder 一侧：这些 Long ID 里哪些还在已登记目录里。
-     * 授权失效抛 [SourceUnavailableException]（Composite 捕获后整体返回 null =「不知道」，不许当「全没了」）。
-     * 前提：本轮 reconcileSourcePresence 已先跑过 [readInScope]（registry.items 是最新可信扫描结果）。
+     * presence 对账的 folder 一侧（前提：本轮已先跑 [readInScope]）：授权失效抛 [SourceUnavailableException]。
      */
     override fun existingIds(mediaIds: Collection<Long>): Set<Long>? {
         val folderIds = mediaIds.filter { isFolderId(it) }

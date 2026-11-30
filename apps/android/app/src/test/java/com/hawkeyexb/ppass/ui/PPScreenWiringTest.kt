@@ -1,5 +1,4 @@
-// #112：静态扫描——入口 / 双 tab 首页 / 相册选择 / onboarding / 查看器都经 PPScreen；
-// 安全区 inset 只在 PPScreen 消费。例外必须写在这里并说明理由。
+// 静态扫描：全应用页面均经单层顶层 PPScreen 管控背景与系统栏外观，安全区 inset 仅在 PPScreen 与白名单处消费。
 package com.hawkeyexb.ppass.ui
 
 import java.io.File
@@ -33,8 +32,7 @@ class PPScreenWiringTest {
     // 嵌套函数有缩进，不匹配，所以不会提前截断。
     private fun topLevelBody(path: String, funSig: String): String {
         val text = File(sourceRoot, path).readText()
-        // #1930：签名找不到时必须立刻失败——过去找不到签名会静默返回空串，
-        // 函数重命名后 `!body.contains("PPScreen")` 会假绿，等于这条守卫悄悄失效。
+        // 签名找不到时立即失败，防函数重命名后假绿。
         check(text.contains(funSig)) { "在 $path 中找不到函数签名：$funSig" }
         val after = text.substringAfter(funSig)
         val next = Regex("""\n(?:private |internal |public |override |suspend )?fun [A-Za-z]""").find(after)
@@ -71,8 +69,7 @@ class PPScreenWiringTest {
     fun entry_home_picker_onboarding_and_viewer_all_go_through_ppscreen() {
         // 函数签名 → 所在文件。判据：该函数体里必须有 PPScreen 调用——按函数体判，
         // 避免整文件 contains 扫到同文件里另一个页面的调用（Onboarding.kt 有 WelcomeScreen 和 PairStatusScreen 两个调用点）。
-        // #1926：PhotoViewer / VideoScreen 运行在 TwoTabs 的唯一顶层 PPScreen 内，不再单独套 PPScreen；
-        // 由下方 two_tabs_is_the_single_top_level_ppscreen_for_home_and_viewer 锁定查看器走 TwoTabs(background = ...)。
+        // PhotoViewer / VideoScreen 运行在 TwoTabs 的唯一顶层 PPScreen 内，不得嵌套第二层 PPScreen。
         val required = mapOf(
             "入口 WelcomeScreen" to ("ui/Onboarding.kt" to "fun WelcomeScreen("),
             "双 tab 首页与查看器宿主" to ("ui/TwoTabs.kt" to "fun TwoTabs("),
@@ -87,9 +84,7 @@ class PPScreenWiringTest {
 
     @Test
     fun two_tabs_is_the_single_top_level_ppscreen_for_home_and_viewer() {
-        // #1926：一个 Window 同一时刻只能有一个顶层 PPScreen 控制整屏底色、安全区 inset 与系统栏外观。
-        // PhotoViewer / VideoScreen 在 TwoTabs 子树内，禁止再嵌套调用 PPScreen（否则外层 Paper 消费
-        // safeDrawingPadding 后顶部露出 97px 浅色白条，且退出查看器时外层不重组导致状态栏图标卡死变白）。
+        // 同一 Window 只允许一个顶层 PPScreen，PhotoViewer/VideoScreen 禁止嵌套调用（防二次消费 safeDrawingPadding 与状态栏图标卡死）。
         val photoViewerBody = topLevelBody("ui/PhotosScreen.kt", "private fun PhotoViewer(")
         val videoScreenBody = topLevelBody("ui/VideoScreen.kt", "fun VideoScreen(")
         val twoTabsBody = topLevelBody("ui/TwoTabs.kt", "fun TwoTabs(")
@@ -116,15 +111,13 @@ class PPScreenWiringTest {
 
     @Test(expected = IllegalStateException::class)
     fun top_level_body_fails_fast_when_signature_is_missing() {
-        // #1930：签名拼错/函数被改名时必须抛错，不能静默返回空串让调用方误判为绿。
+        // 签名未找到时立即失败。
         topLevelBody("ui/PhotosScreen.kt", "fun 不存在的函数签名(")
     }
 
     @Test
     fun viewer_screens_have_no_nested_ppscreen_anywhere_in_code() {
-        // #1926 的补充：不只看 PhotoViewer / VideoScreen 两个函数体，还扫描两个文件里所有
-        // 非注释代码行——查看器子树任何位置（PhotosScreen 本体、MediaViewer、PhotoViewer…）
-        // 都不允许再套一层 PPScreen，否则外层安全区与系统栏外观会被第二层抢走。
+        // 扫描查看器子树所有非注释代码行，禁止任何嵌套 PPScreen。
         val violations = mutableListOf<String>()
         for (path in listOf("ui/PhotosScreen.kt", "ui/VideoScreen.kt")) {
             codeLines(path).forEach { line ->
@@ -177,8 +170,7 @@ class PPScreenWiringTest {
     @Test
     fun ppscreen_tracks_nesting_and_restores_system_bar_appearance_on_background_change() {
         val ppscreen = File(sourceRoot, "ui/PPScreen.kt").readText()
-        // #1926：显式守卫禁止运行时嵌套 PPScreen，同时用 DisposableEffect(window, view, lightAppearance)
-        // 同步系统栏明暗，保证背景切换或重新进入时立即更新窗口系统栏外观。
+        // 运行时 CompositionLocal 守卫禁止嵌套 PPScreen，DisposableEffect 同步系统栏明暗。
         assertTrue("PPScreen 必须检测禁止嵌套", ppscreen.contains("LocalInsidePPScreen"))
         assertTrue("PPScreen 必须校验非嵌套前置条件", ppscreen.contains("check(!LocalInsidePPScreen.current)"))
         assertTrue("PPScreen 必须提供嵌套标记", ppscreen.contains("CompositionLocalProvider(LocalInsidePPScreen provides true)"))

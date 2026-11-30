@@ -1,6 +1,5 @@
-// MOB-65: 自动备份开关只拥有「是否允许自动唤醒」这一条策略事实；当前轮的
-// 暂停/继续仍完全由 Flow ledger 的 ConsumerGate 拥有。
-// filesDir JSON，tmp+rename 崩溃安全，损坏回默认（自动备份关闭，同 [AutoBackupPrefsData] 的默认值）。
+// 自动备份策略存储（是否允许后台自动唤醒），与 Flow 暂停标志相互独立。
+// 以 filesDir JSON（tmp+rename）落盘，损坏回退关闭。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -39,24 +38,18 @@ class AutoBackupPrefs(private val dir: File) {
         save(load().copy(userRequested = requested))
     }
 
-    /** #1020：意图与生产者一次落盘。分两次写的话，第二次失败会把盘上留在半截（意图改了、生产者没改）。 */
+    /** 意图与生产者单次落盘，避免两次写入中途失败造成状态撕裂。 */
     fun set(requested: Boolean, enabled: Boolean) = synchronized(LOCK) {
         save(AutoBackupPrefsData(autoEnabled = enabled, userRequested = requested))
     }
 
     companion object {
-        /**
-         * #540：进程启动线程（`reconcileWatchOnProcessStart`）与主线程（`ON_RESUME`）都会写这份文件；
-         * 两个写者共用一个 `.tmp`，不串行化的话后到的 rename 找不到 tmp，`check` 直接抛。
-         */
+        /** 进程启动线程与主线程均可写入，同一 `.tmp` 路径须串行防并发 rename 踩踏。 */
         private val LOCK = Any()
 
         private val _revision = MutableStateFlow(0L)
 
-        /**
-         * #540：每落盘一次加一。界面据此重读 [enabled]——生产者状态可能由别的线程（进程启动对账）
-         * 改掉，只在界面自己的回调里刷新会漏，漏了就是「开关开、状态行写自动进行、实际 0 个任务」。
-         */
+        /** 每次落盘递增，供 UI 观察并重读（防止后台线程变更生产者状态后 UI 未同步）。 */
         val revision: StateFlow<Long> = _revision.asStateFlow()
     }
 

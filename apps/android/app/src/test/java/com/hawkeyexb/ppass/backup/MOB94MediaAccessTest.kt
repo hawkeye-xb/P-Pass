@@ -1,12 +1,4 @@
-// MOB-94: 相册权限被全部关掉时，首页显示「0 / 0 张已回家 · 照片都存好了」。
-//
-// 真机实测 2026-09-21（0.5.6-test.3 / SM-S9210）：pm revoke 掉
-// READ_MEDIA_IMAGES / READ_MEDIA_VIDEO / READ_MEDIA_VISUAL_USER_SELECTED
-// 之后启动 App，首屏就是那句绿卡。没有任何提示，也没有任何地方能把
-// 权限要回来——一张也扫不到，却盖了个「都存好了」的章。
-//
-// MOB-02 §二做了「只给了部分照片」那一档，**全拒这一档没人管**：两个
-// 权限都没给时 isPartialMediaAccess 返回 false，于是落进「正常」分支。
+// 三档媒体访问权限（FULL / PARTIAL / NONE）分类测试：全拒归 NONE，不落入正常完成态。
 package com.hawkeyexb.ppass.backup
 
 import org.junit.Assert.assertEquals

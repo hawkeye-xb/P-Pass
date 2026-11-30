@@ -1,13 +1,5 @@
-// 用户主动断开（UX-06）时告诉电脑「这次配对我结束了」：断开立即完成，通知在后台尽力发一次，收到就收到，没收到就算了。
-//
-// 主动断开是单向行为（#956 关闭裁决，2026-10-22）：本地配对凭据清掉的那一刻断开就完成了，不留发件箱、
-// 不在之后的任何时机（回前台 / 网络恢复 / 重启）重发。电脑上残留的设备行归电脑端管理（最近活动、手动移除）。
-// 次序（#1239）：点确认后立刻清本地、回欢迎页，不等通知；通知所需的地址 / 配对 id 在清理前取出、拷进通知闭包，
-// 在应用级作用域里 fire-and-forget（不随界面销毁被取消），结果只写日志、不重试、不持久化。
-// 配对期间的被动断开（断网、电脑重启）才需要恢复机制，与这里无关。
-//
-// 撤掉的是 #565 的发件箱（WorkManager 一次性投递、指数退避、7 天期限）。保留的一半：通知带上要结束的那次
-// 配对 id，电脑只在配对 id 一致时吊销——迟到的通知不会误删新配对，对单次发送同样成立。
+// 主动断开配对是一次性行为：确认后立刻清理本地凭据回欢迎页，同时在应用级作用域尽力发送一次
+// 通知（带 pairing_id 防误删新配对），不重试、不持久化发件箱。
 package com.hawkeyexb.ppass.transport
 
 import android.content.Context
@@ -74,10 +66,7 @@ internal suspend fun disconnectAndNotifyInBackground(
     withContext(NonCancellable) { clearLocal() }
 }
 
-/**
- * 老版本（#565）为每台电脑排过一条 `ppass.unpair-notice.<daemonNodeId>` 一次性任务，输入里存着电脑地址。
- * WorkManager 默认把 Worker 的全限定类名加成 tag，按它一次撤掉全部（断开之后已拿不到 daemonNodeId，按名撤不了）。
- */
+/** 取消旧版按全限定类名打 tag 的遗留 WorkManager 通知任务。 */
 internal const val LEGACY_UNPAIR_NOTICE_TAG = "com.hawkeyexb.ppass.transport.UnpairNoticeWorker"
 
 fun cancelLegacyUnpairNotices(context: Context) {

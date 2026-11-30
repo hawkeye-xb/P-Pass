@@ -1,19 +1,5 @@
-// MOB-100：两条「已跳过」的文案区分。
-//
-// `missing_source_notice_body`（源缺失，**永久不可恢复**）与
-// `cancelled_round_cell_label` / `_value`（用户取消，**点一下全回来**）
-// 语义正好相反，此前中文都以「已跳过」开头，真机已同屏出现
-// （docs/design/2026-09-22-home-notice-priority.md §4.3 真机组合 2）。
-//
-// 处置是**并存、不互斥**——`deliveryState` 本就互斥，同一张照片不会被两边
-// 数到；强行互斥会重犯 MOB-59 那次「提示消失了，那批再也找不到」。并存的
-// 前置条件是第一行就可区分，这里就是那条门禁。
-//
-// ⚠️ 卡面给的可判定形式是「前 4 个字符不得相同」，但那一条**今天就是绿的**：
-// 旧文案 `已跳过 %1$d 张…` 的第 4 个字符是空格，`已跳过的照片` 的是「的」。
-// 字面判据挡不住它要挡的东西，所以这里用它的**严格化形式**：去掉占位符与
-// 空白后，两条文案的**公共前缀必须短于 4 个字符**，且不得共用起首词——
-// 旧文案公共前缀 = 「已跳过」= 3 个字符 ⇒ 红。
+// 两条「已跳过」文案前缀区分门禁：`missing_source_notice_body`（源缺失）与
+// `cancelled_round_cell_label`/`_value`（用户跳过）去掉占位符与空白后公共前缀须短于 4 个字符。
 package com.hawkeyexb.ppass.i18n
 
 import java.io.File
@@ -46,7 +32,7 @@ class MOB100SkippedCopyDistinctTest {
             val el = nodes.item(i) as Element
             result[el.getAttribute("name")] = el.textContent?.trim().orEmpty()
         }
-        // plurals（#418 回归起 state_pending 等带数量的文案是 plurals）：取 other 那一条参与同样的断言。
+        // state_pending 等带数量文案为 plurals，取 other 参与断言。
         val plurals = doc.getElementsByTagName("plurals")
         for (i in 0 until plurals.length) {
             val el = plurals.item(i) as Element

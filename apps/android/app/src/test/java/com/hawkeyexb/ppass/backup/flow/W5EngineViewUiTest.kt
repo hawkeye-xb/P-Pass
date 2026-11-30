@@ -1,5 +1,4 @@
-// #413 W5：UI 只读 EngineView 渲染。全部用手搓的 EngineView 走纯函数，不经引擎（W1 正在改引擎 API）。
-// 反证写在每个测试上方。
+// UI 只读 EngineView 渲染的纯函数契约测试。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.R
@@ -136,12 +135,11 @@ class W5EngineViewUiTest {
         assertEquals(R.string.state_background_protection_unknown, waitReasonTextRes(WaitReason.FGS_BLOCKED, FgsBlockReason.START_REFUSED))
     }
 
-    // 额度受阻是「等待中」，不是「已暂停」——那两句话里不许再说暂停（#413 §4：已暂停只指用户暂停）。
-    // 反证：把「备份已暂停」加回 state_background_budget_paused → 红。
+    // 额度受阻是「等待中」而非用户暂停，文案不得再出现「暂停」。
     @Test
     fun `the background budget sentences no longer call the wait a pause`() {
         val res = File("src/main/res")
-        // #1302：这两句只在 Android 出现，住在 strings_android_only.xml。
+        // 该句仅 Android 有，位于 strings_android_only.xml。
         val zh = File(res, "values-zh/strings_android_only.xml").readText()
         val en = File(res, "values/strings_android_only.xml").readText()
         fun line(xml: String, key: String) = xml.lines().single { it.contains("name=\"$key\"") }.substringAfter(">")
@@ -167,7 +165,7 @@ class W5EngineViewUiTest {
         assertFalse(desktopLowSpaceHintVisible(true, MediaAccess.PARTIAL, pairingLost = false))
     }
 
-    // 等待态状态行的出场闸门对每个原因都成立（接替 #418 只对 FGS 受阻的那一条）。
+    // 等待态状态行闸门须覆盖所有等待原因。
     @Test
     fun `the wait sentence replaces the status line only while waiting`() {
         val waiting = BackupUiState.Waiting(WaitReason.DESKTOP_UNREACHABLE)

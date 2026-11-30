@@ -1,10 +1,4 @@
-// NET-06: `triggerUserPresentBackup` fires because a human is looking at the
-// screen right now (scope confirm, app foreground) — it must run even when
-// the *background* auto-backup switch is off. Before this fix it silently
-// no-op'd whenever the user had chosen "暂不开启" for background backup,
-// which looked to a real user like "I selected an album and nothing
-// happened" (found during the NET-06 real-device regression, 2026-09-15;
-// this is a MOB-65 regression, unrelated to the offer/poll rewrite itself).
+// `triggerUserPresentBackup` fires for foreground user actions even when the background auto-backup switch is off.
 package com.hawkeyexb.ppass.backup
 
 import java.io.File

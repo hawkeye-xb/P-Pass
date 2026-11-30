@@ -1,9 +1,4 @@
-// #474（MOB-118）：照片 tab 的实时订阅退避 6 次用完进入 exhausted 后，只有手点「重试」
-// 才会重连——桌面回来了也不自己接上。前台心跳 hello 成功（onReachable）已经知道桌面可达，
-// 这里钉住两件事：
-//  ① holder 层（虚拟时间 + fake 通道）：耗尽 + 可达 → 重启一次；连上/退避中 + 可达 → 不动；
-//     心跳每 30s 重复调用也只重启一次（幂等）。
-//  ② 接线层（源文本门禁）：MainActivity 里心跳的 onReachable 同时叫醒 Flow（#449）和时间线。
+// 订阅退避耗尽后前台心跳可达时自动重启订阅会话（幂等，重复心跳不重开）与 MainActivity 接线测试。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.proto.TimelinePage

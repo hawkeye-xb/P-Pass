@@ -6,11 +6,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
 /**
- * #1272 挑几张传：用户在系统照片选择器里挑的照片的订单。
- *
- * 和自动备份的 order 表**结构上隔离**（单独的库文件）：对账（#459）、首页待办计数、范围、跳过名单都碰不到它。
- * 手选的照片永远不写进备份范围；这里只存「现在要送过去的这几张」，送完即结束。
- * 只存 URI 和元数据，不复制原图——轮到时才读（一次挑上百张，先复制会占满手机空间）。
+ * 用户手选照片订单（独立数据库，与自动备份 order 表、对账、待办计数、范围及跳过名单隔离）。
+ * 仅存 URI 与元数据，轮到传输时才读取原图以防大批量挑选撑爆空间。
  */
 enum class PickedState(val wire: String) {
     PENDING("pending"),
@@ -83,11 +80,7 @@ interface PickedStore {
     /** 最近一批；从没挑过 = null。 */
     fun latestBatch(): PickedBatchSummary?
 
-    /**
-     * 全部行的聚合（不按批次分组）：英雄区口径——#1789（评审 Ad，卡上产品定案「英雄区读取全部未结束
-     * 手选项，不能继续只看单批汇总」）：上一批还在传时再挑新一批，[latestBatch] 只报新一批，旧批的
-     * 未结束项在英雄区消失。这里把所有批次的行并成一份汇总；没有行 = null。
-     */
+    /** 全部批次的聚合统计（用于英雄区显示所有未结束手选项，无记录返回 null）。 */
     fun summary(): PickedBatchSummary?
 
     /** 用户看过结果后清掉已结束的行（保留未结束的）。 */

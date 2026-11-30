@@ -1,11 +1,4 @@
-// UPD-02 / #1151: BLAKE2b 的正确性锁——minisign「ED」验签链路的第一段。
-// #1151 起摘要实现是 BouncyCastle 的 Blake2bDigest（不再手写），这些向量证明它与
-// 权威实现一致。向量全部来自 JDK/Python hashlib（权威实现），含：
-//  - RFC 7693 经典向量（空串 / "abc" / fox）；
-//  - 跨块长输入（128B 整数倍、129B 越界、1000B 多块）；
-//  - 分片喂入与整喂等价（流式 API 的正确性）；
-//  - digestSize 参数（32 字节摘要）。
-// 反证：摘要位数 / 终块处理 / 流式喂入错了，必有向量红。
+// BouncyCastle Blake2bDigest 向量测试（RFC 7693、跨块长、流式分段喂入与 32 字节摘要）。
 package com.hawkeyexb.ppass.update
 
 import org.bouncycastle.crypto.digests.Blake2bDigest

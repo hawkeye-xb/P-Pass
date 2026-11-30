@@ -1,6 +1,4 @@
-// #1762：组合层契约（issue #1762 E2「Composite 在 Folder 撤权时 presence 对账整体返回不知道」）。
-// primary 用测试侧 FakeMedia（MediaStore 段），folder 段用真实 FolderMediaSnapshotSource + FileFolderTree。
-// 每条附反证。
+// 组合快照/导入源契约测试（MediaStore 与 Folder 合并排序、按来源独立询问 existingIds，以及撤权整体返回 null / 转 SourceUnavailableException）。
 package com.hawkeyexb.ppass.backup.folder
 
 import com.hawkeyexb.ppass.backup.flow.ImportResult
@@ -130,13 +128,12 @@ class CompositeMediaSourceTest {
         assertEquals("目录 ID 正常时能回答", folderIds.toSet(), composite.existingIds(folderIds))
 
         folder.revoked = true
-        // #1771：只有被问到的来源才影响结果——纯相册 ID 不问目录，目录撤权与它无关。
+        // 仅被询问的来源才影响结果（纯相册 ID 不受目录撤权影响）。
         assertEquals("纯相册 ID 不问目录", setOf(3L), composite.existingIds(listOf(3L)))
         assertNull("目录被问到且撤权 → 整体「不知道」，不许部分回答", composite.existingIds(folderIds + 3L))
     }
 
-    // #1771：existingIds 按来源子集分区询问——纯目录 ID 只问目录，相册不可信不影响；混合请求整体「不知道」。
-    // 反证：无条件把整批 ID 交给 primary（空子集也问）→ primary 不可信返回 null，第一条断言红。
+    // existingIds 按来源子集分区询问：纯目录只问目录，混合请求任一不可信则返回整体 null。
     @Test
     fun `existing ids are partitioned by source so folder-only survives an untrusted album`() {
         val primary = FakeMedia().also { it.put(FakePhoto(3L, 100L, 10L, "c3", 1L)) }

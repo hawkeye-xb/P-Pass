@@ -1,9 +1,4 @@
-// 品牌色主题：M3 组件的默认色只能来自 PPColor，不许落到 M3 基线配色。
-//
-// 起因：工程原本没有 MaterialTheme，设置页开关在真机上是 M3 基线紫 #6750A4。
-// PPColorScheme 是普通 val，JVM 单测直接读每个槽位（真行为）；「根部真的包了
-// PPTheme」「开关开启色是 Safe」是 Composable 接线，本仓无 Robolectric，由末尾
-// 源文本门禁钉住。
+// 品牌色主题测试：M3 ColorScheme 槽位全部来自 PPColor，根部包了 PPTheme 且开关开启色为 Safe。
 package com.hawkeyexb.ppass.ui
 
 import androidx.compose.material3.lightColorScheme

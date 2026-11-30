@@ -1,4 +1,4 @@
-// #112：背景亮度 → 系统栏图标深浅的纯函数（浅色背景深色图标，深色背景浅色图标）。
+// 背景亮度到系统栏图标深浅的纯函数映射与全屏查看器明暗往返测试。
 package com.hawkeyexb.ppass.ui
 
 import androidx.compose.ui.graphics.Color

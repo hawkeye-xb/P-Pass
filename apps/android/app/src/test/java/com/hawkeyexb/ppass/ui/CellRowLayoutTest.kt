@@ -8,21 +8,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * #1881：设置页「备份范围」行「并排还是换行」判定的 JVM 单测。
- *
- * 输入取自三星 SM-S928N（Android 16，1080×2340，450dpi，2.8125 px/dp）实测，见共享笔记
- * `1881-settings-scope-row.md`：
- *
- *  | 配置        | 整行 | 内边距 | 摘要 | 箭头 | 间距 | 标签列 |
- *  | zh-CN 1.08× | 968  | 45     | 439  | 31   | 11   | 397    |
- *  | zh-CN 1.5×  | 968  | 45     | 639  | 40   | 11   | 188    |
- *  | en-US 1.08× | 968  | 45     | 470  | 31   | 11   | 366    |
- *  | en-US 1.5×  | 968  | 45     | 684  | 40   | 11   | 143    |
- *
- * 「标签列」= 整行 − 两内边距 − 摘要 − 箭头 − 间距，正是旧写法（标签 `weight(1f)` 吃剩余）
- * 下标签拿到的宽度。1.08× 时标签在该列里放得下（单行）；1.5× 时放不下（中文断成 2 行、
- * 英文断成 4 行 `Bac / kup / rang / e`）。所以判定比的是「标签单行宽 vs 标签列」，标签单行宽
- * 随字号线性放大。
+ * 设置页「备份范围」与邮件反馈行并排/换行纯函数判定测试（基准尺寸取自 1080×2340 三星真机实测与 Material3 ListItem 真实内边距）。
  */
 class CellRowLayoutTest {
 
@@ -124,18 +110,7 @@ class CellRowLayoutTest {
         assertNotEquals("旧规则永远并排，与新判定相反——旧行为在这组必红", newDecision, oldRuleAlwaysSideBySide)
     }
 
-    /**
-     * #2110：Material3 ListItem 实际有左右各 16dp（90px）与 TrailingContentStartPadding 16dp（45px），
-     * 三星 384dp 屏（卡片 344dp = 968px，2.8125 px/dp）上真正留给 headline+trailing 内容的宽度是 833px
-     * （旧误估 8dp 时为 855px）。
-     *
-     * 覆盖四类真实输入：
-     * 1. 标准字号 1.08×「邮件反馈」+ ppass@hawkeye-xb.com（698px ≤ 833px）稳稳单行；
-     * 2. 落在 (833, 855] 窗口的边界输入（335 + 468 + 42 = 845px）：旧 8dp 误判并排（断言红），
-     *    当前 16dp 正确判堆叠（断言绿），把 HomeScreen.kt 改回 8dp 必回红；
-     * 3. 1.5× 大字号（962px > 833px）切换为堆叠；
-     * 4. 320dp 窄屏（卡片 280dp ≈ 787px，可用 652px < 698px）切换为堆叠。
-     */
+    /** Material3 ListItem 真实左右各 16dp、TrailingContentStartPadding 16dp（可用 833px），覆盖标准/边界/大字号/窄屏场景。 */
     @Test
     fun about_email_row_stays_single_line_at_standard_scale_and_stacks_when_tight() {
         val samsungDensity = 2.8125f
@@ -168,11 +143,7 @@ class CellRowLayoutTest {
         )
     }
 
-    /**
-     * #2110 基线反证（8dp → 16dp 宽裕量）：
-     * 335 + 468 + 42 = 845px 落在 (833, 855] 区间——旧 8dp 误估下 available=855px 会错判并排（本条必红），
-     * 当前 16dp 真实值下 available=833px 正确判堆叠（本条为绿）。
-     */
+    /** 8dp → 16dp 边界窗口反证（845px 落在 (833, 855] 之间）。 */
     @Test
     fun boundary_between_8dp_and_16dp_trailing_padding_stacks() {
         val availablePx = cellRowAvailableWidthPx(maxWidthPx = 968, density = 2.8125f, hasTrailing = true)

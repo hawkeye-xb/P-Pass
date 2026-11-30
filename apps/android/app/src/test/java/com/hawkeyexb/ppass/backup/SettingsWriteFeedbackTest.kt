@@ -1,11 +1,4 @@
-// #1020（对位 iOS SettingsFeedbackTests）：设置写盘失败不崩溃、显示值回到盘上的真实值、给一过性提示、记日志；
-// 相册范围「读不出来」与「从未保存」分开。
-//
-// 写失败是真实制造的：让偏好目录拒绝新建文件（WriteBlock：POSIX 去写权限 / Windows 加拒绝 ACL），store 的 tmp 文件写不进去（与真机「存储满 / 容器写失败」同一条抛出路径），
-// 不是 mock。store 自己照旧抛出（后台写者靠它暴露问题），吞不吞只在 UI 边界 [SettingsWriter]。
-//
-// 反证：把 SettingsWriter.write 的 try/catch 去掉（直接 op()），write_failure_* 三条变红（异常抛到测试里）；
-// 把 BackupScopeStore.parseScope 改回 mapNotNull，unparsable_scope_is_unreadable 变红。
+// 设置写盘失败（真实 WriteBlock 目录禁写）UI 边界测试：不崩溃、保持盘上真实值、弹提示，区分范围读失败与未保存。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.R

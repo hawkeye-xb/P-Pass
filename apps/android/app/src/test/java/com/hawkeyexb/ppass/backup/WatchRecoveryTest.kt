@@ -1,12 +1,4 @@
-// MOB-28：监听中断的区分与"用户点了才恢复"的回归锁。
-//
-// 这张卡的存在理由是一句用户原话（2026-08-19）：
-//   "不要做静默恢复，就是要提醒。"
-//   "必须点了才恢复。你都提示了，就别自作主张。"
-// 当初 MOB-18 做不到，因为监听是 WorkManager 的 work，ForceStopRunnable
-// 会在我们任何代码之前自愈。MOB-27 把监听搬到我们自己的 JobScheduler job
-// 之后，WorkManager 碰不到它，这个语义才成立——所以本文件的断言同时在
-// 保护 MOB-27 的架构前提。
+// 监听中断区分与「用户点击恢复才重挂后台监听」的行为与闸门测试（监听跑在 JobScheduler 上，不被 WorkManager 自愈）。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -35,14 +27,7 @@ class WatchRecoveryTest {
     private fun src(rel: String): String =
         codeOf(File(repoRoot(), "apps/android/app/src/main/java/com/hawkeyexb/ppass/$rel"))
 
-    /** 源码切片——**必须先确认锚点存在**。
-     *
-     *  教训 C（2026-08-20，反证实测撞到）：Kotlin 的 `substringAfter` /
-     *  `substringBefore` 在**找不到分隔符时返回整个字符串**
-     *  （`missingDelimiterValue` 默认就是 receiver 本身）。于是
-     *  `sliceAfter(src, "finally").contains("pending.finish()")`
-     *  在把 finally 整块删掉之后**反而变成对全文求 contains，照样绿**——
-     *  反证跑出来不红才发现。切片类断言一律走这里。 */
+    /** 源码切片：必须先确认锚点存在（Kotlin `substringAfter` 找不到分隔符会返回全文导致假绿）。 */
     private fun sliceAfter(src: String, marker: String): String {
         assertTrue("源码锚点已消失，断言失效：$marker", src.contains(marker))
         return src.substringAfter(marker)
@@ -200,27 +185,14 @@ class WatchRecoveryTest {
 
     @Test
     fun opening_the_app_does_not_silently_recover() {
-        // 用户实测两次都栽在这条路径上："还是没有提示，强行停止立即就恢复了。"
-        // Application 的对账和 MainActivity 的 LaunchedEffect 是两条独立入口，
-        // 闸门缺一处就等于没有。
-        //
-        // MOB-35（2026-08-25）改了这条断言的**形状**，没改它守的**不变量**：
-        // 原来断言的是 `if (backupInterrupted) return@LaunchedEffect` 这个具体
-        // 写法，但那一个 return 同时挡住了「重挂后台监听」（该挡）和「用户在
-        // 前台的补捞」（不该挡）。用户定调："前台情况下，都无法上传，是不是
-        // 不合理呢？"——前台 = 人在场 = 该传。
-        // 于是断言改成盯不变量本身：**重挂必须受中断标志门控**。谁把门控去掉
-        // （写成裸的 scheduleAutoBackup），这条照样红。
+        // Application 对账与 foregroundCatchup 共用入口皆须受中断标志门控（仅挡重挂后台，不挡前台补捞）。
         val s = src("MainActivity.kt")
-        // MOB-38：逻辑从 LaunchedEffect 块挪进共用函数 foregroundCatchup
-        // （ON_RESUME 也要调它）。守的不变量没变，切片位置跟着走。
         val effect = sliceBetween(s, "val foregroundCatchup =", "LaunchedEffect(backupInterrupted)")
         assertTrue(
             "打开 App 不许悄悄重挂后台监听——重挂必须受中断标志门控",
             effect.contains("if (!backupInterrupted) scheduleAutoBackup"),
         )
-        // 反面：块内不许有「命中中断标志就整块早退」的写法，那会把前台补捞
-        // 一起冻住（MOB-35 回归）。
+        // 块内不许因中断标志整块早退（避免冻住前台补捞）。
         assertFalse(
             "不许整块早退——那会连前台补捞一起冻住（MOB-35）",
             effect.contains("if (backupInterrupted) return"),

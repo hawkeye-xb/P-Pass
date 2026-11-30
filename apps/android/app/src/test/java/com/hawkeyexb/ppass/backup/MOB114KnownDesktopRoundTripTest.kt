@@ -1,12 +1,4 @@
-// MOB-114（#455）：连回同一台电脑必须被认出来。
-//
-// 旧判据是 `flow-state/<id>/discovery-ledger.json` 在不在；#413 的
-// `migrateLegacyFlowState` 删了整个 `flow-state/`，之后没人再写——判据恒为
-// false，MOB-87 快速重连与 MOB-93 恢复后台备份两条分支成了死代码。
-//
-// 这里走的是**真的文件往返**：配对 → onboarding 完成落标记 → 断开（跑
-// clearLocalPairing 里所有文件层的清理，外加 #413 那次迁移本身）→ 再配对
-// 同一个 nodeId。判据函数单测不够——上一次就是判据"对"、事实被删。
+// 重连同一台电脑的真实文件往返测试：配对 → onboarding 落标记 → 执行断开清单 → 重连同一 nodeId 必须识别。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.flow.migrateLegacyFlowState
@@ -53,8 +45,7 @@ class MOB114KnownDesktopRoundTripTest {
         OnboardedDesktopsStore(dir()).markOnboarded(nodeId)
     }
 
-    /** clearLocalPairing 实际执行的那份断开清单（MOB-95：它就是全部处置；运行时
-     *  那几行记账不落盘），再加上 #413 那次一次性迁移——正是它删掉了旧判据依赖的文件。 */
+    /** clearLocalPairing 执行的断开清单与老状态清理。 */
     private fun disconnect(nodeId: String) {
         File(dir(), "backup-state/$nodeId").mkdirs()
         File(dir(), "flow-state/$nodeId").mkdirs()
@@ -114,8 +105,7 @@ class MOB114KnownDesktopRoundTripTest {
 
     @Test
     fun a_legacy_scope_alone_does_not_make_a_new_desktop_known() {
-        // MOB-92 的一次性认领会让从没连过的桌面继承老的全局范围——范围非空
-        // 不等于连过，所以才需要标记。
+        // 旧范围与新桌面隔离，仅靠范围内存在记录不足以替代已连过标记。
         scopes[newNodeId] = setOf(7L)
         assertFalse(known(newNodeId))
     }
@@ -140,7 +130,7 @@ class MOB114KnownDesktopRoundTripTest {
 
     @Test
     fun devices_onboarded_before_this_fix_are_backfilled_once_at_launch() {
-        // 存量：onboarding 在旧版本走完，没有标记。#1321 判断 A：升级后第一次启动，当时配着的那台 + 有范围 = 连过。
+        // 存量升级：首次启动按当时已配对电脑与非空范围补记为已知桌面。
         scopes[macNodeId] = setOf(1L)
         OnboardedDesktopsStore(dir()).initIfAbsent(macNodeId) { scopes[macNodeId]?.isNotEmpty() == true }
         disconnect(macNodeId)

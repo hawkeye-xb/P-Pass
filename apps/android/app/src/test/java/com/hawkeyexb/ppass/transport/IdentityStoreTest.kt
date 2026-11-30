@@ -1,6 +1,5 @@
-// #1106: IdentityStore state machine with Keystore abstracted (FakeIdentityKeyWrapper is real
-// AES-GCM). The safety property under test: only a definitive loss ever replaces the identity;
-// a transient Keystore failure touches nothing and never falls back to plaintext.
+// IdentityStore state machine tests: only definitive key loss replaces the identity;
+// transient Keystore failures never modify state or fall back to plaintext.
 package com.hawkeyexb.ppass.transport
 
 import java.io.File

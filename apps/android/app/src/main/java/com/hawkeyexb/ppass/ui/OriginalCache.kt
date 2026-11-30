@@ -1,13 +1,5 @@
-// MOB-115: 原片（视频）长期缓存的命中判据。
-//
-// 旧判据 `isFile && length() > 0` 让断流留下的截断文件永久命中。新判据：
-// 文件长度必须等于 asset 元数据里的 bytes（来源：timeline 的 AssetMeta.bytes
-// ← daemon query.rs 的 asset.bytes ← 入库时的文件大小）。不符、或期望长度
-// 未知（<= 0，无从校验）就删掉重下——升级前留下的坏缓存也由此清掉。
-//
-// 命中时只校长度、不重算 BLAKE3：每次打开都读一遍整文件的代价与文件大小
-// 成正比；新写入的缓存在下载时已校验过 BLAKE3 才落盘（VerifiedDownload.kt），
-// 而旧逻辑唯一的坏法是截断，长度足以识别。
+// 原片（视频）长期缓存命中判据：仅检查文件长度 == 元数据 bytes（写入时已校验 BLAKE3，避免打开时重算全文件哈希）。
+// 不符或期望长度未知则删除残留文件重下。
 package com.hawkeyexb.ppass.ui
 
 import java.io.File

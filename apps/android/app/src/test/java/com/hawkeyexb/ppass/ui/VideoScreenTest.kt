@@ -1,11 +1,4 @@
-// MOB-47: 播放器层替换守卫——VideoScreen 从系统 VideoView 换成 Media3
-// ExoPlayer/PlayerView 的成熟方案。像 CacheRedlineTest 一样用源码扫描钉
-// 不变量（JVM 单测跑不了 Android framework 的 PlayerView 渲染，但这几件事
-// 是「换成熟播放器」这张卡的核心判据，用文本级守卫锁死回归）：
-//  ① 不再引用 android.widget.VideoView（MVP 已撤）
-//  ② 播放器实例是 ExoPlayer，且 release() 绑在 DisposableEffect 的
-//     onDispose 里（退出查看器不泄漏——验收项「logcat 无泄漏」的代码面）
-//  ③ 经 PlayerView 呈现（自带播放/暂停/进度/seek/错误态）
+// 播放器守卫：VideoScreen 使用 Media3 ExoPlayer/PlayerView（不再引用 VideoView），并在 DisposableEffect onDispose 释放。
 package com.hawkeyexb.ppass.ui
 
 import java.io.File

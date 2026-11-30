@@ -19,10 +19,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 
-/**
- * #1263：范围 = 相册 + 开始时间。时间条件只是 inScope 里多一个 `DATE_ADDED >= since`，
- * 扩大 / 缩小沿用 #413 裁定 8：已传完的不删；在途被移出的不续传、丢半截；没传的从待办消失，扩回来自动回来。
- */
+/** 备份范围 = 相册 + 开始时间契约测试（含扩大/缩小与旧订单按当前来源重算拍摄时间）。 */
 class C1263ScopeTimeTest {
     private val today = 1_000L
 
@@ -43,10 +40,7 @@ class C1263ScopeTimeTest {
         rig.close()
     }
 
-    // 改成「全部」= 范围扩大：走补扫（SCOPE_ADDED），以前的照片补传上来。
-    // 顺序按现有引擎走（10-29 定稿，不改引擎）：#413 取件优先级里对账扫描先于新照片（case matrix D-01），
-    // 先补以前的照片 #1 #2，补扫期间新拍的 #3 排在后面。
-    // 反证：SCOPE_ADDED 不置脏 / readInScope 仍按 since 过滤 → #1 #2 取不到，红。
+    // 改成「全部」= 范围扩大：走补扫（SCOPE_ADDED），按对账扫描先于新照片顺序补传以前的照片。
     @Test
     fun `widening to all backfills earlier photos after new ones`() = runTest {
         // 生产的起点：onboarding 第一轮 G 从当前最大 generation 起步，已有的照片只能由对账扫描取到。
@@ -102,11 +96,8 @@ class C1263ScopeTimeTest {
         rig.close()
     }
 
-    // ---------------------------------------------------------------- 旧订单查询侧重算（#1778 / 评审 4583725659）
-    //
-    // 升级前写入的行，date_added_sec 是旧口径（DATE_ADDED，入 MediaStore 的时刻），schema 不变、不迁移；
-    // 引擎的门槛 / 取件 / 对账一律按当前来源的拍摄时间重算（生产 = AndroidFlowRuntime.scopeTimeOf，测试 = rig 的
-    // inScope 走同一条 media.lookup），stored 只作 lookup 失败时的回退。
+    // ---------------------------------------------------------------- 旧订单查询侧重算
+    // 升级前旧行不改 schema，引擎门槛/取件/对账按当前来源拍摄时间重算（stored 仅作 lookup 失败回退）。
 
     /** 升级前的旧行：state、hash、locationRedacted 可指定，dateAddedSec 用旧口径的存储值。 */
     private fun oldRow(
@@ -409,9 +400,7 @@ class C1263ScopeTimeTest {
         rig.close()
     }
 
-    // 评审 PRRT_kwDOTiNAK864OXUP：运行中合并进来的触发重算遇到撤权，要先停掉活动循环再进等待——
-    // 只 enterWait 的话界面已显示等待，在飞的传输照常跑完，并把等待原因清掉。
-    // 反证（撤掉修复）：在飞那张不被取消、跑完后等待原因变 null，红。
+    // 运行中合并触发重算遇到撤权时须先停掉活动循环再进等待，防止在飞传输完成后清除等待原因。
     @Test
     fun `a revoked folder recount while a transfer is running stops the loop before waiting`() = runTest {
         val root = tmp.newFolder("media-root-running-revoke")

@@ -1,8 +1,4 @@
-// AUDIT-01: the phone -> daemon leg of the durable audit outbox (now in the order store, #417).
-// Locks in: a successful daemon accept acknowledges exactly the accepted event ids; anything the daemon
-// does not report back, or a transport failure, stays in the outbox for the next flush.
-// AUDIT-06 (#460): a fact the daemon permanently rejects stays queued but never blocks the facts behind it —
-// one flush pages through the whole outbox by seq, however many rejected ones sit in front.
+// Durable audit outbox dispatcher tests: acknowledges accepted events only and pages by seq cursor past rejected ones.
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.AuditRecord

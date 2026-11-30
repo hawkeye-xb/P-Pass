@@ -1,6 +1,4 @@
-// ARCH-14 (#418) 生产链路门禁（源文本）：证明 FlowUiProjection 的纯函数真的接进了 holder → MainActivity →
-// HomeScreen / 前台服务通知，取消轮与补传提示的 UI 真的删干净了，失败通知真的没有调用点。
-// 纯函数本身的行为判据在 backup/flow/ARCH14UiProjectionTest.kt。
+// FlowUiProjection 生产接线源码门禁（holder → MainActivity → HomeScreen / 前台服务通知，失败通知 main 无调用点）。
 package com.hawkeyexb.ppass.ui
 
 import java.io.File
@@ -36,7 +34,7 @@ class ARCH14UiWiringTest {
 
         assertTrue(holder.contains("cancelRemainingRowCount(p, pairingLostState.value.value)"))
         assertTrue(holder.contains("_skippedCount.value = skippedRowCount(p)"))
-        // #1020：命令带上名字（日志 `command restore-skipped ok` / 出错提示），仍是直接转发引擎。
+        // 命令带日志名转发引擎。
         assertTrue(holder.contains("fun restoreSkipped() = command(\"restore-skipped\") { gateway?.restoreSkipped() }"))
         assertTrue(holder.contains("_triplet.value = flowTripletOf(p, lastBucketIds)"))
         assertTrue(holder.contains("_waitReasonNotice.value = waitReasonTextRes(p)"))
@@ -45,8 +43,7 @@ class ARCH14UiWiringTest {
         assertTrue("点那一行要先向引擎要快照再弹框", holder.contains("fun requestCancelRemaining()") && holder.contains("g.remainingSnapshot()"))
     }
 
-    // #413 §5：取消边界 = 弹窗显示那一刻。确认时交回引擎的必须是弹框时拿到的**同一个**快照，不许确认时重算。
-    // 反证：confirmCancelRemaining 里改成 `gateway?.cancelRemaining(g.remainingSnapshot())` → 红。
+    // 取消边界为弹窗那一刻拿到的快照，确认时不重算。
     @Test
     fun the_cancel_confirmation_hands_back_the_snapshot_taken_when_the_dialog_opened() {
         val request = holder.substringAfter("fun requestCancelRemaining()").substringBefore("fun restoreSkipped()")
@@ -58,8 +55,7 @@ class ARCH14UiWiringTest {
         assertFalse("确认时不许重算", confirm.contains("remainingSnapshot()"))
     }
 
-    // #413：UI 只经 EngineGateway 碰引擎——holder 里不再直接调旧引擎的暂停 / 继续 / 取消 / 计数入口。
-    // 反证：backupNow 改回 `pauseFlow(context)` → 红。
+    // UI 只经 EngineGateway 操作引擎。
     @Test
     fun the_holder_reaches_the_engine_only_through_the_gateway() = kotlinx.coroutines.test.runTest {
         val calls = mutableListOf<String>()
@@ -84,8 +80,7 @@ class ARCH14UiWiringTest {
         assertEquals(listOf("pause", "resume", "retry", "wake"), calls)
     }
 
-    // 确认框：写明 N；关闭按钮不许也叫「取消」（要确认的动作本身就叫取消，MOB-89 同形的误触）。
-    // 反证：dismissButton 用 R.string.cancel → 红。
+    // 确认框展示 N 且关闭按钮不得叫「取消」。
     @Test
     fun the_confirm_dialog_names_N_and_its_dismiss_button_is_not_called_cancel() {
         val dialog = home.substringAfter("if (cancelConfirmCount != null) {").substringBefore("\n    Column(")
@@ -124,8 +119,7 @@ class ARCH14UiWiringTest {
         assertFalse(activity.contains("reuploadNoticeCount"))
     }
 
-    // 英雄区进度条是这一张的字节进度；前台服务通知用同一个函数（#418 决策 3）。
-    // 反证：通知里自己再算一遍 permille → 这条红（两处漂移的起点）。
+    // 英雄区与通知共用同一个进度千分比函数。
     @Test
     fun the_hero_bar_and_the_transfer_notification_share_one_progress_function() {
         val fgs = read("backup/flow/FlowTransferForegroundService.kt")
@@ -135,8 +129,7 @@ class ARCH14UiWiringTest {
         assertFalse(home.contains("roundProgress"))
     }
 
-    // #418 决策 4：失败通知的代码保留，但 main 里没有任何调用点（失败要先分类；兜底会自动重发）。
-    // 反证：在 FlowEngine.fail() 里加一行 `notifier.postFailure(n)` → 这条红。
+    // 失败通知代码保留但 main 中无调用点。
     @Test
     fun the_failure_notification_is_kept_but_never_posted() {
         val callers = main.walkTopDown()

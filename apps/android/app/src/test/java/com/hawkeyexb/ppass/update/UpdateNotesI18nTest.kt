@@ -1,8 +1,4 @@
-// #741：手写更新说明的客户端侧——清单 notes_i18n 解析（宽松）、按语言选取、拒收兜底。
-//
-// 反证：把 isSafeUpdateNotes 改成恒 true，下面每个「拒收」用例必红；把 updateNotesLang
-// 改成恒 "en"，中文选取用例必红；把 notesI18nMap 的宽松处理去掉（形状不对就抛），
-// 「坏形状照常出弹窗」用例必红。
+// 客户端更新说明 notes_i18n 宽松解析、按语言选取与安全拒收（含中文紧接 URL 的正则边界）测试。
 package com.hawkeyexb.ppass.update
 
 import org.junit.Assert.assertEquals

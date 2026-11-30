@@ -5,10 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-/**
- * #1263 的接线（本仓没有 Robolectric，按源码形状钉住）：没有完成页；首次选范围点「开始备份」就走完 onboarding；
- * 后台备份关着时打开 App 照样前台补传（否则「拍一张试试」不成立）。
- */
+/** 精简引导（无完成页，首次选范围即完成 onboarding 且后台关着时前台仍补传）源码接线门禁。 */
 class OnboardingSlimWiringTest {
     private val main = File("src/main/java/com/hawkeyexb/ppass/MainActivity.kt").readText()
     private val firstTime = main.substringAfter("is Screen.Buckets -> {").substringAfter("if (s.firstTime) {").substringBefore("} else if")

@@ -1,6 +1,4 @@
-// #1118: the pairing screen that carries the code exchange — "enter this code on the computer",
-// shown right after the scan once the request was queued.
-// Same page shell and tokens as the other pairing screens ([PairStatusScreen]).
+// 配对码确认页（扫码后展示 6 位验证码与电脑标识，共用 [PairStatusScreen] 壳层）。
 package com.hawkeyexb.ppass.ui
 
 import androidx.compose.foundation.layout.Arrangement
@@ -55,11 +53,7 @@ internal fun pairCodeType(t: Typography) = PairCodeType(
     identity = t.bodySmall.copy(fontFamily = FontFamily.Monospace),
 )
 
-/**
- * The code page, straight after the scan (#1118; no "connect to this computer?" step): which
- * computer this is, the code in 3 + 3 groups, what to do with it, and the computer's identity (the
- * same `AB12 CD34` the computer prints under its QR code).
- */
+/** The pairing code page shown straight after scanning, displaying the 3+3 code and computer identity. */
 @Composable
 fun PairCodeScreen(code: String, desktopName: String, fingerprint: String, onCancel: () -> Unit) {
     val type = pairCodeType(MaterialTheme.typography)

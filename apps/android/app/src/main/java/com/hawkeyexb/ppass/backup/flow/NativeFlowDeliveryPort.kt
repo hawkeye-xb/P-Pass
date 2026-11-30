@@ -1,19 +1,4 @@
-// REBUILD-03 / ARCH-13 (#417) → #413: phone-side adapter from one order to a Desktop receipt.
-//
-// #417 的改动：
-// - queue_sequence / lease_token 由 order 行 id 填（线协议不改）。
-// - 回调风格改成挂起函数，结局按 #410 分类返回（路径 / 单张 / 对端），不再是一种「失败」。
-// - #410 参数：15 秒没人来连 → 去问桌面，回 active 就继续等；3 分钟没有新的文件字节 → 主动断开，路径失败。
-// - 不直接碰 android.util.Log / SystemClock：日志和时钟都注入，整条等待循环能在 JVM 上用虚拟时间测。
-//
-// #413 的改动（契约 §5）：
-// - 暂停 / FGS 被收 / 断网（协程取消）改发 `flow.suspend`：同步、不可取消、限时约 3 秒。**不再发 `flow.cancel`**
-//   ——它让桌面把 grant 标成 cancelled，半截失去 GC 保护。丢弃半截只走 [NativeFlowDeliveryPort.discardPartial]
-//   （`flow.cancel_tuple`）。
-// - 推送订阅每轮一条（[NativeFlowDeliveryPort.session]）：首张 offer 前限时等订阅就绪，缓冲无界，按 tuple 过滤。
-// - 错误码按契约重新分类：storage_full / library_unavailable / storage_failed → 对端失败；fetch_failed → 路径失败；
-//   provider 上线超时 → 路径失败；导入 hash 与声明的对不上 → 源已删（不计失败）。
-// - offer 带 `size_bytes`，桌面按它预检剩余空间。
+// Phone-side adapter mapping one upload order to a Desktop receipt.
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.AuditRecord
@@ -63,8 +48,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 
 /**
- * 桌面对一条请求回了 `ok=false`：对端**可达**、明确拒绝——不是路径问题。
- * #1072：只带 [reason]（线上原样）与它在登记表里的 [kind]；判断一律看 [kind]，绝不看文字。
+ * 桌面对一条请求回了 `ok=false`：对端可达且明确拒绝（非路径问题）。
+ * 判断一律看 [kind]，不看原始文案。
  */
 internal class DesktopRejectedException(val reason: String, method: String) :
     IllegalStateException("$method rejected: $reason") {
@@ -75,27 +60,23 @@ internal class DesktopRejectedException(val reason: String, method: String) :
 internal interface FlowReceiptClient {
     suspend fun currentPairingId(): String?
 
-    /**
-     * DIAG-A：`hello` 探测，把这次往返的逐阶段记录交给 [trace]（只有真实客户端有）。
-     * #413：顺带带回桌面健康（契约 §5 的 `health`；旧桌面没有 → null）。
-     */
+    /** `hello` 探测，将往返记录交给 [trace] 并带回桌面健康状态（旧桌面无此字段时返回 null）。 */
     suspend fun probeHello(trace: (CallTrace) -> Unit): Hello = Hello(pairingId = currentPairingId())
 
     /**
-     * NET-24: returns the same [FlowStatusReply] a [status] call issued right now would return.
-     * `state == "active"` is the genuinely-async case (go wait); a terminal state means the daemon
-     * already finished (NET-20 content dedup or NET-22 rebind).
+     * Returns the same [FlowStatusReply] a [status] call issued right now would return;
+     * `state == "active"` awaits async transfer, while terminal states indicate already finished.
      */
     suspend fun offer(request: FlowFetchRequest): FlowStatusReply
 
-    /** NET-06: read-only control-plane query for one exact tuple. */
+    /** Read-only control-plane query for one exact tuple. */
     suspend fun status(tuple: FlowTupleRef): FlowStatusReply
 
-    /** NET-06 / #413：`flow.suspend`——打断桌面的拉取任务，grant 保持 active（半截受保护，续传只补缺的）。 */
+    /** `flow.suspend`：打断桌面拉取但保持 grant active，使半截保留 GC 保护以供续传。 */
     suspend fun suspendFetch(tuple: FlowTupleRef)
 }
 
-/** AUDIT-01: the one daemon interaction the audit outbox dispatcher needs. */
+/** Daemon interaction needed by the audit outbox dispatcher. */
 internal interface FlowAuditTransport {
     suspend fun submit(events: List<AuditRecord>): FlowAuditAccepted
 }
@@ -130,21 +111,15 @@ internal class DaemonFlowAuditTransport(
 }
 
 /**
- * AUDIT-01: drains the order store's durable audit outbox to the daemon over `flow.audit.submit`,
- * acknowledging exactly the event ids the daemon confirmed durable. Anything not confirmed stays for
- * the next flush (never drop on send, only on confirmed daemon receipt).
- *
- * AUDIT-06 (#460): one flush walks the **whole** outbox in seq-ordered pages of [AUDIT_BATCH], with a
- * seq cursor (not "the oldest N" again — acks land asynchronously on the writer, and re-reading from
- * the head would resend the same page). A fact the daemon permanently rejects therefore stays queued
- * but never blocks the facts behind it, however many rejected ones pile up in front.
+ * Drains the order store's durable audit outbox over `flow.audit.submit`,
+ * walking seq-ordered pages with a cursor so permanently rejected entries do not block newer ones.
  */
 internal class AuditOutboxDispatcher(
     /** Up to [AUDIT_BATCH] outbox events with `seq > afterSeq`, seq ascending. */
     private val outboxAfter: (afterSeq: Long) -> List<SequencedAudit>,
     private val pairing: () -> Pairing?,
     private val transportFor: suspend (Pairing) -> FlowAuditTransport,
-    /** MOB-88: 删已确认事件这一步回到单写者上执行。 */
+    /** 删除已确认事件：必须在单写者线程执行。 */
     private val acknowledgeEvents: (Set<String>) -> Unit,
 ) {
     constructor(
@@ -185,7 +160,7 @@ internal class FlowDeliveryPairingLoss {
     @Volatile private var lostPairingId: String? = null
     private val _changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
 
-    /** #466: 每记一次加 1——红卡订阅它，任何写入方（投递 / 探测 / 前台心跳）记下的失效都立刻亮。 */
+    /** 每次记录配对失效时递增，供 UI 订阅立刻触发红卡提示。 */
     val changes: kotlinx.coroutines.flow.StateFlow<Long> get() = _changes
 
     fun record(pid: PairingId, failure: Throwable) {
@@ -195,7 +170,7 @@ internal class FlowDeliveryPairingLoss {
         }
     }
 
-    /** #1119: 桌面明确说不认这条配对（拒绝原因，或 hello 成功却不带本机的 pairing id）。 */
+    /** 桌面明确不认当前配对（拒绝原因或 hello 未返回本机 pairing id）。 */
     fun recordLost(pid: PairingId) {
         lostPairingId = pid.value
         _changes.value += 1
@@ -241,7 +216,7 @@ internal class DaemonFlowReceiptClient(
     override suspend fun offer(request: FlowFetchRequest): FlowStatusReply {
         val response = client.call(peer, Methods.FLOW_OFFER, ProtoJson.encodeToJsonElement(FlowFetchRequest.serializer(), request))
         if (!response.ok) throw DesktopRejectedException(response.error?.reason.orEmpty(), "flow.offer")
-        // NET-24: a null result means the peer daemon predates NET-24. Fail loudly.
+        // A null result means the peer daemon predates synchronous offer status; fail loudly.
         val result = response.result
         check(result != null && result !is JsonNull) {
             "flow.offer: empty reply — peer daemon predates NET-24 and cannot report terminal state on offer"
@@ -263,8 +238,7 @@ internal fun desktopHealthOf(health: HelloHealth?): DesktopHealth? =
     health?.let { DesktopHealth(freeBytes = it.freeBytes, libraryWritable = it.libraryWritable, indexOk = it.indexOk) }
 
 /**
- * #413 契约 §5 / #1072：桌面给出的失败原因 → 这一张的结局。offer / status 被拒与 `flow.failed` 推送用同一张表
- * （[reasonClassOf]，#1069 拍板：按「问题出在哪、谁能解决」）。[channel] 只用于日志前缀。
+ * 将桌面给出的失败原因映射为单张结局；offer/status 被拒与 `flow.failed` 推送共用 [reasonClassOf]。
  */
 internal fun deliveryOutcomeOf(raw: String, channel: String): DeliveryOutcome {
     val kind = Reason.fromWire(raw)
@@ -291,7 +265,7 @@ private const val PUSHED = "pushed"
 internal fun classifyRejection(rejected: DesktopRejectedException): DeliveryOutcome =
     deliveryOutcomeOf(rejected.reason, REJECTED)
 
-/** #1072：这次失败里桌面给的原因（拒绝或推送）；不是桌面的结论 → null。 */
+/** 桌面明确拒绝或推送的失败原因；非桌面结论返回 null。 */
 internal fun desktopReasonOf(failure: Throwable): Reason? = when (failure) {
     is DesktopRejectedException -> failure.kind
     is FlowPushedFailureException -> Reason.fromWire(failure.reason)
@@ -337,18 +311,13 @@ internal class NativeFlowDeliveryPort(
     /** Seam for tests: production binds the real client and builds a [DaemonFlowReceiptClient]. */
     private val desktopFor: suspend (Pairing) -> FlowReceiptClient,
     /**
-     * NET-14 push subscription (`timeline.subscribe`); suspends until the stream ends.
-     * 第二个参数在订阅确认帧到达时调用（DIAG-B：区分「连上了」和「还在连」）。
-     * 实现要自己保证客户端已 bind：它在每轮开头就起，不一定排在某次 [desktopFor] 之后。
+     * Push subscription (`timeline.subscribe`); invokes the readiness callback on subscription ack.
+     * Implementations must ensure the client is bound since this starts before [desktopFor].
      */
     private val subscribe: suspend (Pairing, () -> Unit, (String, JsonObject) -> Unit) -> Unit,
-    /** NET-06: `flow.cancel_tuple` for discarding a partial. */
+    /** Sends `flow.cancel_tuple` to discard a partial on Desktop. */
     private val cancelTuple: suspend (Pairing, FlowTupleRef) -> Unit,
-    /**
-     * 这一张的 ticket：#413 契约 §4，准备阶段已由 [MediaImporter.import] 导入，这里只以这张 order 的 lease 供数
-     * （生产是 `importer.serve(lease)`，它把 lease 设为桥的当前 lease——[IrohBlobsProviderBridge.transferStatus] /
-     * [IrohBlobsProviderBridge.pause] 靠它）。
-     */
+    /** 以准备阶段已导入的 order lease 供数（生产中会更新桥的当前 lease）。 */
     private val serve: (ProviderLease, DeliveryRequest) -> String = { lease, _ -> bridge.serve(lease) },
     /** 已确认（含桌面「已有」）：放掉供数占用与导入。不许抛。 */
     private val release: (ProviderLease) -> Unit = { lease ->
@@ -453,7 +422,7 @@ internal class NativeFlowDeliveryPort(
             log.log("Flow offer sent seq=${fetch.queueSequence} sizeBytes=${fetch.sizeBytes}")
             val offerReply = client.offer(fetch)
             log.log("Flow offer replied seq=${fetch.queueSequence} state=${offerReply.state} inMs=${clock() - offerAt}")
-            // NET-24: terminal state may already ride back on the offer reply (dedup / rebind).
+            // Terminal state may already ride back on the offer reply (dedup / rebind).
             when (val immediate = flowStatusPollOutcome(offerReply)) {
                 is FlowStatusPollOutcome.Completed -> {
                     log.log("Flow resolved by=offer_reply seq=${fetch.queueSequence}")
@@ -518,7 +487,7 @@ internal class NativeFlowDeliveryPort(
         pid: PairingId,
         onProgress: (Long) -> Unit,
     ): DeliveryOutcome {
-        // NET-06/NET-14: priority order — push, then local iroh-blobs signal, then a bounded status() check.
+        // Priority order: push, local iroh-blobs signal, then bounded status() check.
         val seq = fetch.queueSequence
         var pollDelayIndex = 0
         var consecutiveStatusFailures = 0
@@ -539,8 +508,7 @@ internal class NativeFlowDeliveryPort(
                 log.log("Flow push received kind=$kind seq=$seq matched=${pushed != null} elapsedMs=${clock() - attemptStartedAt}")
             }
             val local = bridge.transferStatus()
-            // #413：引用的原图在供数期间被删 / 被改。桌面那边只会报 fetch_failed（流被重置），所以要先看这里，
-            // 否则会被误判为路径失败、下一轮又续传同一份坏内容。桌面已经回了完整回执的除外（它按 BLAKE3 校验过）。
+            // 引用的原图在供数期间被删/被改时桌面只会报 fetch_failed，须优先识别本地源缺失（完整回执已做 BLAKE3 校验的除外）。
             val fault = (local as? TransferStatus.Aborted)?.source ?: (local as? TransferStatus.InProgress)?.source
             if (fault != null && pushed !is FlowPushOutcome.Delivered) {
                 log.log("order $seq: source ${fault.name.lowercase()} while serving; abandoning as source missing")
@@ -586,8 +554,7 @@ internal class NativeFlowDeliveryPort(
                     onProgress(sent)
                 }
             }
-            // #250：本地传输已完成（不是中止）→ 字节全部发出了，报一次满。Completed 不带字节数，最后一次 500ms 采样
-            // 通常差一点才到总数；不补这一下，等回执的那段时间首页停在 99%，满 15 秒还会被判成「没有新数据」。
+            // 本地传输完成时补发一次满字节进度（Completed 帧不含字节数，避免等待回执期间卡在 99%）。
             if (local is TransferStatus.Completed && fetch.sizeBytes > 0 && lastBytes < fetch.sizeBytes) {
                 lastBytes = fetch.sizeBytes
                 onProgress(fetch.sizeBytes)
@@ -605,10 +572,10 @@ internal class NativeFlowDeliveryPort(
                     }
                     FlowStatusPollOutcome.KeepPolling -> continue
                 }
-                // #1072：推送的失败与被拒走同一出口（外层 catch：停传输、核 pairing id、记配对失效、分类）。
+                // 推送失败与被拒走同一外层分类与配对校验出口。
                 is FlowWaitStep.Failed -> throw FlowPushedFailureException(step.reason)
                 FlowWaitStep.Stalled -> {
-                    // #410：连接还在、3 分钟没有新的文件字节 → 主动断开，路径失败。
+                    // 连接还在但长时间无新字节，主动断开判路径失败。
                     log.log("order $seq: no new file bytes for ${byteStallThresholdMs}ms; disconnecting")
                     bridge.pause(lease)
                     return DeliveryOutcome.PathFailure("byte_stall")
@@ -639,7 +606,7 @@ internal class NativeFlowDeliveryPort(
                             bridge.pause(lease)
                             return DeliveryOutcome.PathFailure("cancelled")
                         }
-                        // #410：桌面回 active 就继续等，不判失败（字节停滞由 Stalled 兜底）。
+                        // 桌面仍 active 则继续等（由 Stalled 兜底无字节进度超时）。
                         FlowStatusPollOutcome.KeepPolling -> {
                             val next = nextStatusPollDelayMs(pollDelayIndex++)
                             log.log("Flow status poll seq=$seq state=${reply.state} elapsedMs=$elapsed local=$local subscription=${subscriptionState.name} nextInMs=$next")
@@ -651,15 +618,14 @@ internal class NativeFlowDeliveryPort(
         }
     }
 
-    /** DIAG-B：订阅此刻的状态，写进 status 兜底那几行日志——推送丢了的时候一眼看出订阅在不在。 */
+    /** 订阅当前状态，写入 status 兜底日志以排查推送丢失。 */
     private enum class SubscriptionState { CONNECTING, CONNECTED, DOWN }
 
     @Volatile private var subscriptionState = SubscriptionState.DOWN
 
     /**
-     * DIAG-B：保持这一轮的推送订阅一直在。订阅流结束（正常结束或抛错）就按 [subscriptionRetryDelaysMs]
-     * 退避重建，直到 [session] 结束取消它。建立 / 断开 / 重建各一行日志。
-     * 取消必须原样抛出：吞掉它等于这一轮结束了还在后台一直重连。
+     * 维持本轮推送订阅，断流后按 [subscriptionRetryDelaysMs] 退避重建直到 [session] 结束。
+     * 取消异常必须原样抛出，避免轮次结束后后台继续重连。
      */
     private suspend fun keepSubscribed(r: Round) {
         var attempt = 0
@@ -696,7 +662,7 @@ internal class NativeFlowDeliveryPort(
 
     private fun accept(receipt: FlowCompletionReceipt, fetch: FlowFetchRequest, lease: ProviderLease): DeliveryOutcome {
         val completed = relayFlowCompletion(receipt, fetch)
-        // BLOB-03: release provider retention only at the validated success boundary.
+        // Release provider retention only at the validated success boundary.
         runCatching { release(lease) }
         return DeliveryOutcome.Confirmed(completed)
     }
@@ -708,7 +674,7 @@ internal class NativeFlowDeliveryPort(
     }
 }
 
-/** `hello` 探测（有超时）：桌面可达吗、它现在的配对 id是什么、它健不健康（#413 契约 §5）。 */
+/** 带超时的 `hello` 探测：检查桌面可达性、当前配对 id 与健康状态。 */
 internal class DaemonDesktopProbe(
     private val pairing: () -> Pairing?,
     private val desktopFor: suspend (Pairing) -> FlowReceiptClient,
@@ -718,9 +684,7 @@ internal class DaemonDesktopProbe(
     private val pairingLoss: FlowDeliveryPairingLoss = flowDeliveryPairingLoss,
 ) : DesktopProbe {
     /**
-     * DIAG-A：每次探测一行 `Flow probe result=…`：总耗时、`desktopFor`（含 endpoint bind）耗时，以及
-     * 真实客户端给的逐阶段记录（[CallTrace.render]）。注意实际上限通常是 DaemonClient 自己的 15 秒
-     * （`CONNECT_TIMEOUT_MS`，抛 DaemonUnreachableException），不是这里的 [timeoutMs]。
+     * 探测入口，日志记录总耗时与逐阶段详情；实际连接上限受 DaemonClient 的 15s 超时（`CONNECT_TIMEOUT_MS`）约束。
      */
     override suspend fun probe(): ProbeResult {
         val current = pairing() ?: return ProbeResult.PairingLost
@@ -738,7 +702,7 @@ internal class DaemonDesktopProbe(
                 client.probeHello { trace = it }
             }
             if (helloDeniesPairing(hello.pairingId, current.pairingId)) {
-                // #1119：hello 成功但没有（或不是本机保存的）pairing id = 桌面不认这条配对，与业务请求回 not_paired 同一个事实。
+                // hello 成功但未返回匹配本机的 pairing id：桌面已不认当前配对。
                 report("rejected:not_paired(hello pairing_id=${hello.pairingId ?: "-"})", null)
                 pairingLoss.recordLost(PairingId(current.pairingId))
                 ProbeResult.PairingLost
@@ -748,9 +712,9 @@ internal class DaemonDesktopProbe(
             }
         } catch (rejected: DesktopRejectedException) {
             report("rejected:${rejected.reason}", rejected)
-            // #466：#424 之后每轮先探测，桌面移除这台手机时走不到投递——探测这里不记，红卡就永远不亮。
+            // 每轮先探测，若桌面移除了本机配对须在此立即记录失效以触发 UI 提示。
             pairingLoss.record(PairingId(current.pairingId), rejected)
-            // #1072：握手就判版本——不兼容就不发起任何传输。
+            // 握手即校验版本兼容性，不兼容时不发起传输。
             val outdated = outdatedSideOf(rejected.kind)
             when {
                 outdated != null -> ProbeResult.NeedsUpdate(outdated)
@@ -773,7 +737,7 @@ internal class DaemonDesktopProbe(
     }
 }
 
-/** NET-06: pure decision over one [FlowStatusReply]. "not_found" is a genuine inconsistency. */
+/** Pure decision over one [FlowStatusReply]; "not_found" indicates an inconsistency. */
 internal sealed interface FlowStatusPollOutcome {
     data class Completed(val receipt: FlowCompletionReceipt) : FlowStatusPollOutcome
     object Cancelled : FlowStatusPollOutcome
@@ -788,13 +752,13 @@ internal fun flowStatusPollOutcome(reply: FlowStatusReply): FlowStatusPollOutcom
         else -> FlowStatusPollOutcome.KeepPolling
     }
 
-/** NET-14: a `flow.delivered`/`flow.failed` push matched against this attempt's exact tuple. */
+/** A `flow.delivered`/`flow.failed` push matched against this attempt's exact tuple. */
 internal sealed interface FlowPushOutcome {
     data class Delivered(val receipt: FlowCompletionReceipt) : FlowPushOutcome
     data class Failed(val reason: String) : FlowPushOutcome
 }
 
-/** The daemon pushed a terminal failure for this exact tuple; [reason] is now classified (#410). */
+/** The daemon pushed a terminal failure for this exact tuple. */
 internal class FlowPushedFailureException(val reason: String) :
     Exception("desktop pushed a terminal flow.failed: $reason")
 
@@ -810,17 +774,17 @@ internal fun parseFlowPushOutcome(kind: String, data: JsonObject, tuple: FlowTup
             val receiptElement = data["receipt"] ?: return null
             FlowPushOutcome.Delivered(ProtoJson.decodeFromJsonElement(FlowCompletionReceipt.serializer(), receiptElement))
         }
-        // #1070：载荷是 proto::FlowFailedPush，原因在 `reason`（v2 之前叫 `code`）。
+        // 载荷为 proto::FlowFailedPush，原因在 `reason`（旧字段名为 `code`）。
         "flow.failed" -> FlowPushOutcome.Failed((data["reason"] as? JsonPrimitive)?.content ?: "unknown")
         else -> null
     }
 }
 
-/** NET-14 / #410: the wait loop's next action. */
+/** Next action for the wait loop. */
 internal sealed interface FlowWaitStep {
     data class Resolved(val outcome: FlowStatusPollOutcome) : FlowWaitStep
     data class Failed(val reason: String) : FlowWaitStep
-    /** #410：3 分钟没有新的文件字节——主动断开，路径失败。 */
+    /** 3 分钟没有新的文件字节——主动断开，判路径失败。 */
     object Stalled : FlowWaitStep
     object KeepWaitingForPush : FlowWaitStep
     object CheckStatusNow : FlowWaitStep
@@ -863,7 +827,7 @@ internal fun flowWaitStep(
     }
 }
 
-/** NET-06: status-poll backoff — starts fast, settles at the ceiling, never grows unbounded. */
+/** Status-poll backoff: starts fast and caps at ceiling. */
 internal fun nextStatusPollDelayMs(pollIndex: Int): Long =
     STATUS_POLL_DELAYS_MS.getOrElse(pollIndex) { STATUS_POLL_DELAYS_MS.last() }
 
@@ -872,23 +836,23 @@ private val STATUS_POLL_DELAYS_MS = longArrayOf(1_000, 2_000, 3_000, 5_000, 8_00
 /** A run of this many consecutive status round-trip failures gives up on this attempt (path failure). */
 internal const val STATUS_POLL_MAX_CONSECUTIVE_FAILURES = 5
 
-/** #410：没人来连多久就去问桌面（原 30s 降到 15s）。 */
+/** 无人来连多久后主动询问桌面状态。 */
 internal const val LOCAL_IDLE_STALL_THRESHOLD_MS = 15_000L
 
-/** #410：连接还在但多久没有新的文件字节就判路径失败。 */
+/** 连接仍在但多久无新字节进展时判路径失败。 */
 internal const val BYTE_STALL_THRESHOLD_MS = 180_000L
 
-/** DIAG-B：推送订阅断开后的重建退避（封顶 10s，不无限增长）。 */
+/** 推送订阅断开后的重建退避（封顶 10s）。 */
 internal val SUBSCRIPTION_RETRY_DELAYS_MS = longArrayOf(1_000, 2_000, 5_000, 10_000)
 
-/** NET-14: how often the wait loop re-reads the local iroh-blobs signal (local field read, no network). */
+/** How often the wait loop reads the local iroh-blobs state (memory read, no network). */
 internal const val LOCAL_STATUS_RECHECK_MS = 500L
 
-/** #413：每轮首张 offer 之前最多等订阅就绪多久（超时照样 offer，status 兜底）。 */
+/** 每轮首张 offer 前等待推送订阅就绪的上限（超时仍继续，由 status 兜底）。 */
 internal const val SUBSCRIPTION_READY_TIMEOUT_MS = 2_000L
 
-/** #413：本地传输中止 / 推送订阅丢了之后那一次 `flow.status` 最多等多久；等不到就判路径失败。 */
+/** 本地传输中止或订阅丢失后那次 `flow.status` 的超时上限，超时判路径失败。 */
 internal const val STALL_STATUS_TIMEOUT_MS = 3_000L
 
-/** #413：`flow.suspend` / `flow.cancel_tuple` 这类控制面请求最多等多久（暂停不能被一次 15 秒的连接超时卡住）。 */
+/** `flow.suspend` / `flow.cancel_tuple` 等控制面请求的超时上限（避免暂停被长连接超时卡住）。 */
 internal const val CONTROL_CALL_TIMEOUT_MS = 3_000L

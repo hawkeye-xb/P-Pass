@@ -164,9 +164,7 @@ class PPThemeTokensTest {
 
     @Test
     fun app_does_not_follow_system_dark_mode() {
-        // #1872 产品定案：本期不实现深色外观，暖纸是唯一外观——系统明暗取到的是同一套配色。
-        // 本仓没有 Robolectric，Composable 的运行时配色取不到，这里钉住的是「App 里不存在跟随
-        // 系统深色的依赖、也不存在第二套配色」这条真实约束：把跟随分支或暗色一套加回来必须变红。
+        // 本期仅支持暖纸单一外观（不跟随系统深色，无暗色配色）。
         val sources = File("src/main/java/com/hawkeyexb/ppass")
             .walkTopDown().filter { it.isFile && it.extension == "kt" }
             .associate { it.name to codeOnly(it.readText()) }

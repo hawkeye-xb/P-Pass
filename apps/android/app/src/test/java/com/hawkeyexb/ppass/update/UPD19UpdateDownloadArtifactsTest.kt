@@ -1,10 +1,4 @@
-// UPD-19: 更新下载产物的两条锁（走 Worker 真实流程 runUpdateDownload，只把网络
-// 换成假连接、把验签换成可注入的判定）：
-//  1. 可重试失败（停滞 / 断连）后残包保留，下一跑请求带 `Range: bytes=N-` 续传；
-//     不可重试（4xx、写盘失败、次数用尽）与校验失败仍删包。
-//  2. 残包 / 完成标记属于 v1 时，以 v2 跑必须先清掉——不许拿 v1 整包去验 v2，
-//     不许把 v2 的后半段 Range 接到 v1 的半包上，必须完整下载。
-//     #719 起「属于谁」由目录表达（产物按身份分目录），不再有身份旁路文件。
+// 更新下载产物契约：可重试失败保留残包续传（不可重试/校验失败删除），跨版本隔离目录不混用旧版本残包或完成标记。
 package com.hawkeyexb.ppass.update
 
 import java.io.ByteArrayInputStream
@@ -230,7 +224,7 @@ class UPD19UpdateDownloadArtifactsTest {
 
     @Test
     fun legacyFlatArtifactsAreClearedOnFirstRun() {
-        // #719 之前产物平铺在 update/ 下（含身份旁路文件）：一律当作过期，清掉。
+        // 平铺在 update/ 下的旧版残包一律当作过期清理。
         val root = updateRootDir(dir)
         File(root, "ppass-update.apk").writeBytes(ByteArray(1500) { 7 })
         File(root, "ppass-update.apk.complete").writeText("ok")

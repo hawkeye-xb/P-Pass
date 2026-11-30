@@ -1,16 +1,6 @@
-// NET-28 (#454): one in-flight attempt at a time, and callers wait for it
-// for a bounded time only.
-//
-// Why the caller does not just wrap the attempt in `withTimeout`: an
-// iroh-ffi call is a uniffi future, and uniffi's `RustFuture::poll` runs the
-// Rust future synchronously on the calling thread (uniffi_core 0.31.2,
-// ffi/rustfuture/future.rs). If the Rust side blocks inside a poll — the
-// #454 thread dump shows exactly that, a JVM thread parked in a native
-// syscall under `ffi_iroh_ffi_rust_future_poll_u64` — the coroutine never
-// reaches a suspension point, so cancellation (and therefore `withTimeout`)
-// can never take effect. The attempt therefore runs in a scope the caller
-// does not own, and the caller only suspends on `Deferred.await()`, which is
-// always cancellable.
+// One in-flight attempt at a time with bounded caller wait.
+// Uses an unowned scope + `Deferred.await()` instead of `withTimeout` because uniffi `RustFuture::poll`
+// runs synchronously on the calling thread; if Rust blocks inside a poll, `withTimeout` cannot cancel it.
 package com.hawkeyexb.ppass.transport
 
 import kotlinx.coroutines.CoroutineScope

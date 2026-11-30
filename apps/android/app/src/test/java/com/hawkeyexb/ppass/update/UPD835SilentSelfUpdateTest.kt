@@ -1,6 +1,4 @@
-// #835：自我更新按平台标准请求免确认（PackageInstaller.SessionParams.setRequireUserAction）。
-// 平台条件（Android 15）：已获 REQUEST_INSTALL_PACKAGES、更新自己、目标 SDK ≥ 33、声明
-// UPDATE_PACKAGES_WITHOUT_USER_ACTION。少任何一条，系统都会退回弹确认页——所以两处都要锁住。
+// 自我更新免确认设置与清单权限 `UPDATE_PACKAGES_WITHOUT_USER_ACTION` 门禁测试。
 package com.hawkeyexb.ppass.update
 
 import java.io.File

@@ -1,9 +1,5 @@
-// #522（MOB-119）：dataSync 额度**确定**耗尽、之后没回过前台期间，后台触发不再调 startForegroundService；
-// 回前台（或人在场）后复位；过了系统复位点 / 重启过设备就照常申请。另外钉住 acquire 的日志：被拒写被拒 + 原因，
-// 真超时才写 no verdict。
-//
-// 「确定」只认系统抛出的 "Time limit already exhausted"（AOSP android15 ActiveServices 在「上次超时后没回过 TOP、
-// 最近一次会话开始不到 24h」时抛）。onTimeout 和说不清原因的拒绝都不是闸门（#413）。
+// dataSync FGS 额度确定耗尽（仅识别系统抛出 "Time limit already exhausted"，不含 onTimeout 或笼统拒绝）时，
+// 后台触发跳过 startForegroundService 并在复位后或回前台时恢复。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.OrderState
@@ -152,10 +148,7 @@ class C522FgsBudgetSkipTest {
 
     // ---------------------------------------------------------------- 额度复位唤醒
 
-    // 耗尽后 App 自己登记一个一次性唤醒，定在「最近一次授予 + 24h + 余量」。
-    // #409：跳过的触发也进「等待中」，按「必有唤醒」不变式同样登记——唯一名 + REPLACE，算出的是**同一个绝对时刻**，
-    // 所以重登记不会把唤醒往后推（原意「一次耗尽只对应一个复位唤醒」由「绝对时刻不变」守住）。
-    // 反证：去掉登记 → 0 次，红；跳过路径按「现在 + 24h」登记（往后推）→ 绝对时刻不等，红；延迟少了余量 → 值不等，红。
+    // 耗尽后在「最近一次授予 + 24h + 余量」登记单槽 REPLACE 复位唤醒；跳过的触发算出同一绝对时刻不往后推。
     @Test
     fun `a certain exhaustion registers exactly one reset wake just past the system reset point`() = runTest {
         val rig = Rig(this)
@@ -295,8 +288,7 @@ class C522FgsBudgetSkipTest {
         rig.close()
     }
 
-    // #413 原意保持：说不清原因的拒绝、onTimeout 都不是闸门。
-    // 反证：把 START_REFUSED 或 onTimeout 也记成「确定被拒」→ 下一次后台触发被跳过，红。
+    // 说不清原因的拒绝与 onTimeout 不作为额度跳过闸门。
     @Test
     fun `unexplained refusals and onTimeout alone never gate the next trigger`() = runTest {
         val rig = Rig(this)

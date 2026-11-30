@@ -1,5 +1,4 @@
-// #413 契约 §5：传输端口的四条新规矩——取消发 flow.suspend（有界）、一轮一条推送订阅、offer 带 size_bytes、
-// 错误码按契约分类；外加 hello 的 health 解析。真实的 NativeFlowDeliveryPort，桥 / 原生 / 桌面都是假的，虚拟时间。
+// NativeFlowDeliveryPort 契约测试：取消发 flow.suspend（有界）、每轮一条推送订阅、offer 带 size_bytes、错误分类与 hello 健康解析。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.LEGACY_VOLUME
@@ -246,8 +245,7 @@ class C413DeliveryPortTest {
         val health = desktopHealthOf(hello.health)!!
         assertEquals(DesktopHealth(123L, libraryWritable = false, indexOk = true), health)
         assertTrue(health.lowSpace)
-        // #555：123 字节自由空间 = 盘满——「不可写 + 低于保留余量」归为空间不足，
-        // 不再报「文件夹无法打开」（反证：去掉 criticallyLow 分支 → 这里变红）。
+        // 不可写且低于保留余量归类为盘满（空间不足），而非文件夹打不开。
         assertEquals(WaitReason.DESKTOP_STORAGE_FULL, waitReasonOf(health))
         assertEquals(WaitReason.DESKTOP_STORAGE_ERROR, waitReasonOf(DesktopHealth(null, indexOk = false)))
         assertNull(waitReasonOf(DesktopHealth(1L)))
@@ -256,8 +254,7 @@ class C413DeliveryPortTest {
         assertNull(waitReasonOf(desktopHealthOf(old.health)))
     }
 
-    // #555（2026-09-30 真机：Mac 剩约 200MB 时手机被报「文件夹无法打开」）——
-    // 不可写 + 盘满证据 → 空间不足；不可写 + 空间充足/未知 → 仍是文件夹不可用。
+    // 不可写 + 盘满证据归空间不足；不可写 + 空间充足/未知仍归文件夹不可用。
     @Test
     fun `an unwritable library on a full disk reads as storage full, not library unavailable`() {
         val full = DesktopHealth.CRITICALLY_LOW_BYTES - 1

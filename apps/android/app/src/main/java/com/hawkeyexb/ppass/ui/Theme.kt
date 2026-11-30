@@ -1,21 +1,5 @@
-// P-Pass 的 Material3 主题：把 PPColor 映射进 M3 colorScheme 的每个槽位。
-//
-// 没有这一层时，所有没显式传颜色的 M3 组件都落到 M3 基线配色（开关开启
-// 是紫色 #6750A4、对话框底是偏紫的浅灰、TextButton 文字是紫色）。在根部
-// 包一层主题，是 Compose 的标准做法：组件默认色从这里取，一处堵住全部默认色。
-//
-// 对齐 iOS 的两层结构：根部 tint = ink（PPassApp.swift / RootView.swift），
-// 设置页 Toggle 单独 tint = safe（SettingsScreen.swift）。所以这里
-// primary = Ink（tokens.json：ink 是「文字与主按钮」），开关的 Safe 在
-// RuleSwitchRow 里单独给——不用 primary = Safe：那会让「取消」「去设置」
-// 这类没传色的 TextButton 也变绿，违反「绿色只表示安全」。
-//
-// 本期不实现深色外观（#1872，产品负责人 2026-11-19 定「暂不支持」）：不跟随系统深色，
-// 暖纸是唯一外观，所以这里没有第二个配色入口，也不读 isSystemInDarkTheme——「跟随了
-// 却不变」比不跟随更像故障。也绝不用 dynamicColorScheme（三星会按壁纸取色）。
-//
-// 字体与圆角由同一个根 MaterialTheme 下发（ui/theme/PPTypography.kt、
-// ui/theme/PPShapes.kt）：没显式传字号/圆角的 M3 组件从这里取默认值。
+// Material3 主题：将 PPColor 映射至 M3 colorScheme（primary 取 Ink，开关 Safe 色在 RuleSwitchRow 单独指定）。
+// 仅支持暖纸浅色外观，不跟随系统深色也不启用 dynamicColorScheme（避免三星按壁纸取色）。
 package com.hawkeyexb.ppass.ui
 
 import androidx.compose.material3.ColorScheme

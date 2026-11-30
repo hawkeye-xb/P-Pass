@@ -1,8 +1,4 @@
-// ARCH-13 (#417) → #413: 意图层的暂停标志、持久化的等待原因、最近一次 FGS 受阻原因。
-// #522：再加 dataSync 额度的两条系统事实（最近一次授予、确定被拒），跨进程保留，见 [FlowControl.fgsBudgetFacts]。
-//
-// 取代 ledger 里的 ConsumerGate 与 flow-transfer-protection.json（TransferProtectionStore）。
-// 单个小 JSON 文件，唯一临时文件名 + rename（MOB-102 的教训：固定 .tmp 名在两个线程同一毫秒写时会互相踩）。
+// 意图层的暂停标志、持久化等待原因、FGS 受阻原因与系统额度事实存储（单 JSON 文件，唯一临时文件名原子替换防并发踩踏）。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -19,15 +15,15 @@ internal data class FlowControlState(
     val fgsBlocked: String = "",
     val fgsBlockedAtMs: Long = 0L,
     val missingSourceAckAtMs: Long = 0L,
-    /** #522：最近一次 startForeground 成功（开机序号 + elapsedRealtime）；-1 = 不知道。 */
+    /** 最近一次 startForeground 成功时刻（开机序号 + elapsedRealtime），-1 表示未知。 */
     val fgsGrantBoot: Int = -1,
     val fgsGrantElapsedMs: Long = -1L,
-    /** #522：系统明确说额度耗尽的时刻；-1 = 没有（或之后成功过 / 回过前台）。 */
+    /** 系统明确报告额度耗尽的时刻；-1 表示无（或之后已成功/回过前台）。 */
     val budgetRefusalBoot: Int = -1,
     val budgetRefusalElapsedMs: Long = -1L,
-    /** #762：这次故障的退避探测已经排过；成功才清。 */
+    /** 本次故障的退避探测是否已调度（恢复成功时清零）。 */
     val retryLadderSpent: Boolean = false,
-    /** #827：连续开了却没处理完任何一张的轮数。 */
+    /** 连续开启却未处理完任何一张的轮次计数。 */
     val resumeStrikes: Int = 0,
 )
 
@@ -83,7 +79,7 @@ class FlowControlStore(private val dir: File, private val clock: () -> Long = Sy
     override fun fgsBlock(): FgsBlockReason? = FgsBlockReason.entries.firstOrNull { it.name == load().fgsBlocked }
 
     override fun recordFgsBlock(reason: FgsBlockReason) = update {
-        // 已经受阻时不覆盖：额度耗尽（能说清原因的那条）不被随后「说不清原因的拒绝」冲掉（UI-19 的教训）。
+        // 已有受阻原因时不覆盖，防止明确原因（如额度耗尽）被笼统拒绝冲掉。
         if (it.fgsBlocked.isNotEmpty()) it else it.copy(fgsBlocked = reason.name, fgsBlockedAtMs = clock())
     }
 
