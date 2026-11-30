@@ -899,7 +899,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     }
   });
 
-  it("#2129 最小窗口下摘要带换行或触发实测溢出时，动态收紧条目数直至容器无纵向滚动条", async () => {
+  it("#2129 最小窗口下字体放大/实测行高超出预算时，溢出兜底分支动态收紧条目数直至容器无纵向滚动条", async () => {
     let roCallback = null;
     const origRO = globalThis.ResizeObserver;
     const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
@@ -910,16 +910,17 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     const MIN_WIN_H = 600;
     const CONTENT_W = 856;
     const PAD_BOTTOM = 48;
-    // 模拟摘要带与标题换行导致 overview-grid 下移到 y=268（留给 grid 仅 284px）
-    const WRAPPED_GRID_TOP = 268;
+    const GRID_TOP = 184;
 
+    // 模拟字号/行距偏大导致单行高度超出预算（活动 54px、设备 92px），
+    // 仅靠 gridAvailHeight 初始渲染（3 设备 + 7 活动）仍会溢出 600px，必须走 $effect 溢出收紧分支
     const measure = (el) => {
       const activityRows = el.querySelectorAll('[data-testid="overview-activity-card"] ul li').length;
       const backupRows = el.querySelectorAll('[data-testid="overview-backup-card"] ul li').length;
-      const activityH = 4 + 28 + activityRows * 38 + 30;
-      const backupH = 42 + 32 + backupRows * 65 + 30;
+      const activityH = 4 + 28 + activityRows * 54 + 30;
+      const backupH = 42 + 32 + backupRows * 92 + 30;
       const gridH = Math.max(activityH, backupH);
-      return { activityH, backupH, gridH, totalScrollH: WRAPPED_GRID_TOP + gridH + PAD_BOTTOM };
+      return { activityH, backupH, gridH, totalScrollH: GRID_TOP + gridH + PAD_BOTTOM };
     };
 
     Object.defineProperty(HTMLElement.prototype, "clientHeight", {
@@ -947,15 +948,15 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       }
       if (this.getAttribute?.("data-testid") === "overview-grid" && content) {
         const { gridH } = measure(content);
-        return { top: WRAPPED_GRID_TOP, bottom: WRAPPED_GRID_TOP + gridH, left: 102, right: 882, width: 780, height: gridH };
+        return { top: GRID_TOP, bottom: GRID_TOP + gridH, left: 102, right: 882, width: 780, height: gridH };
       }
       if (this.getAttribute?.("data-testid") === "overview-activity-card" && content) {
         const { activityH } = measure(content);
-        return { top: WRAPPED_GRID_TOP, bottom: WRAPPED_GRID_TOP + activityH, left: 593, right: 882, width: 289, height: activityH };
+        return { top: GRID_TOP, bottom: GRID_TOP + activityH, left: 593, right: 882, width: 289, height: activityH };
       }
       if (this.getAttribute?.("data-testid") === "overview-backup-card" && content) {
         const { backupH } = measure(content);
-        return { top: WRAPPED_GRID_TOP, bottom: WRAPPED_GRID_TOP + backupH, left: 102, right: 565, width: 463, height: backupH };
+        return { top: GRID_TOP, bottom: GRID_TOP + backupH, left: 102, right: 565, width: 463, height: backupH };
       }
       return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
     };
@@ -994,7 +995,117 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       expect(mainContent.scrollHeight).toBeLessThanOrEqual(mainContent.clientHeight);
       expect(activityCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(MIN_WIN_H - PAD_BOTTOM);
       expect(backupCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(MIN_WIN_H - PAD_BOTTOM);
-      expect(activityCard.querySelectorAll("ul li").length).toBeGreaterThanOrEqual(1);
+      expect(activityCard.querySelectorAll("ul li").length).toBeLessThanOrEqual(5);
+      expect(backupCard.querySelectorAll("ul li").length).toBeLessThanOrEqual(2);
+      expect(screen.getByRole("button", { name: /查看全部/ })).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+      else delete HTMLElement.prototype.clientHeight;
+      if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+      else delete HTMLElement.prototype.clientWidth;
+      if (origScrollH) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollH);
+      else delete HTMLElement.prototype.scrollHeight;
+    }
+  });
+
+  it("#2129 多台置顶异常设备不可继续收紧时溢出兜底稳定收敛，不触发 Svelte 更新死循环", async () => {
+    let roCallback = null;
+    const origRO = globalThis.ResizeObserver;
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origScrollH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+
+    const MIN_WIN_H = 600;
+    const CONTENT_W = 856;
+    const PAD_BOTTOM = 48;
+    const GRID_TOP = 240;
+
+    const measure = (el) => {
+      const activityRows = el.querySelectorAll('[data-testid="overview-activity-card"] ul li').length;
+      const backupRows = el.querySelectorAll('[data-testid="overview-backup-card"] ul li').length;
+      const activityH = 4 + 28 + activityRows * 48 + 30;
+      // 3 台异常设备固定置顶（约 3*92 + 104 = 380px > 312px），降 deviceLimit 无法再减行
+      const backupH = 42 + 32 + backupRows * 92 + 30;
+      const gridH = Math.max(activityH, backupH);
+      return { activityH, backupH, gridH, totalScrollH: GRID_TOP + gridH + PAD_BOTTOM };
+    };
+
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? MIN_WIN_H : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? CONTENT_W : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? measure(this).totalScrollH : 0;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      const content = document.querySelector("main.content");
+      if (this === content) {
+        return { top: 0, bottom: MIN_WIN_H, left: 64, right: 920, width: CONTENT_W, height: MIN_WIN_H };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-grid" && content) {
+        const { gridH } = measure(content);
+        return { top: GRID_TOP, bottom: GRID_TOP + gridH, left: 102, right: 882, width: 780, height: gridH };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-activity-card" && content) {
+        const { activityH } = measure(content);
+        return { top: GRID_TOP, bottom: GRID_TOP + activityH, left: 593, right: 882, width: 289, height: activityH };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-backup-card" && content) {
+        const { backupH } = measure(content);
+        return { top: GRID_TOP, bottom: GRID_TOP + backupH, left: 102, right: 565, width: 463, height: backupH };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+    globalThis.ResizeObserver = class {
+      constructor(cb) {
+        roCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    try {
+      const devs = [
+        makeDevice("a", "异常手机1", { row_state: "needs_attention", needs_attention: true, last_activity_at: NOW - 10_000 }),
+        makeDevice("b", "异常手机2", { row_state: "needs_attention", needs_attention: true, last_activity_at: NOW - 20_000 }),
+        makeDevice("c", "异常手机3", { row_state: "needs_attention", needs_attention: true, last_activity_at: NOW - 30_000 }),
+        makeDevice("d", "正常手机4", { last_activity_at: NOW - 40_000 }),
+      ];
+      const events = Array.from({ length: 10 }, (_, i) => ({
+        id: `ea-${i}`,
+        ts: NOW - (i + 1) * 60_000,
+        kind: "pair.accepted",
+        actor: "a".repeat(64),
+        payload: {},
+      }));
+      setupDaemon({
+        devices: devs,
+        audit: events,
+        lastBackupOverall: { at: NOW - 60_000, name: "异常手机1" },
+      });
+      await openApp("#/overview");
+      roCallback?.([{ contentRect: { width: CONTENT_W - 76, height: MIN_WIN_H - 82 } }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      // 不抛出 effect_update_depth_exceeded，且正常设备被收紧、只保留 3 台置顶异常设备，活动也收紧到不自身溢出
+      const backupCard = screen.getByTestId("overview-backup-card");
+      const activityCard = screen.getByTestId("overview-activity-card");
+      expect(backupCard.querySelectorAll("ul li")).toHaveLength(3);
+      expect(activityCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(MIN_WIN_H - PAD_BOTTOM);
       expect(screen.getByRole("button", { name: /查看全部/ })).toBeTruthy();
     } finally {
       globalThis.ResizeObserver = origRO;

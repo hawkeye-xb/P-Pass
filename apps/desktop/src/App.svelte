@@ -559,8 +559,8 @@
   let contentHeight = $state(0);
   let contentWidth = $state(0);
   let gridAvailHeight = $state(null);
-  let auditTrim = $state(0);
-  let deviceTrim = $state(0);
+  let auditCapOverride = $state(null);
+  let deviceCapOverride = $state(null);
   let lastOverviewSig = "";
 
   $effect(() => {
@@ -586,21 +586,30 @@
   );
   const isWideOverview = $derived(overviewBaseLimits.wide);
   const overviewDeviceLimit = $derived(
-    Math.max(1, overviewBaseLimits.deviceLimit - deviceTrim),
+    deviceCapOverride === null
+      ? overviewBaseLimits.deviceLimit
+      : Math.max(1, Math.min(overviewBaseLimits.deviceLimit, deviceCapOverride)),
   );
   const overviewAuditLimit = $derived(
-    Math.max(1, overviewBaseLimits.auditLimit - auditTrim),
+    auditCapOverride === null
+      ? overviewBaseLimits.auditLimit
+      : Math.max(1, Math.min(overviewBaseLimits.auditLimit, auditCapOverride)),
   );
 
   const lastBackupOverall = $derived(lastBackupOverallWire);
   const deviceGroups = $derived(deviceGroupsOf(devices, byActivity));
   const waterRows = $derived(overviewRows(devices, watermarks, nowMs, overviewDeviceLimit));
+  const overviewAlertCount = $derived(
+    devices.filter(
+      (d) => d.removal === "none" && deviceRow(d, watermarks[d.node_id], nowMs).alert,
+    ).length,
+  );
 
   $effect(() => {
     if (page !== "overview" || !contentEl || !overviewGridEl) {
       gridAvailHeight = null;
-      auditTrim = 0;
-      deviceTrim = 0;
+      auditCapOverride = null;
+      deviceCapOverride = null;
       lastOverviewSig = "";
       return;
     }
@@ -619,9 +628,9 @@
     ].join(":");
     if (sig !== lastOverviewSig) {
       lastOverviewSig = sig;
-      if (auditTrim !== 0 || deviceTrim !== 0) {
-        auditTrim = 0;
-        deviceTrim = 0;
+      if (auditCapOverride !== null || deviceCapOverride !== null) {
+        auditCapOverride = null;
+        deviceCapOverride = null;
         return;
       }
     }
@@ -646,43 +655,44 @@
       const activityH = overviewActivityEl?.getBoundingClientRect().height ?? 0;
       const shownAuditCount = Math.min(visibleAudit.length, overviewAuditLimit);
       const shownDeviceCount = waterRows.shown.length;
-      const canTrimAudit = shownAuditCount > 1;
-      const canTrimDevice = shownDeviceCount > 1;
+      const canTrimAudit = overviewAuditLimit > 1 && shownAuditCount > 1;
+      // overviewRows 始终置顶保留全部 alert 设备，降 cap 无法减少 alert 行
+      const canTrimDevice =
+        overviewDeviceLimit > 1 && shownDeviceCount > Math.max(1, overviewAlertCount);
       const stepAudit = () => {
-        auditTrim = Math.max(
-          auditTrim + 1,
-          overviewBaseLimits.auditLimit - (shownAuditCount - 1),
-        );
+        const nextLimit = Math.max(1, shownAuditCount - 1);
+        if (nextLimit < overviewAuditLimit) {
+          auditCapOverride = nextLimit;
+          return true;
+        }
+        return false;
       };
       const stepDevice = () => {
-        deviceTrim = Math.max(
-          deviceTrim + 1,
-          overviewBaseLimits.deviceLimit - (shownDeviceCount - 1),
-        );
+        const nextLimit = Math.max(1, shownDeviceCount - 1);
+        if (nextLimit < overviewDeviceLimit) {
+          deviceCapOverride = nextLimit;
+          return true;
+        }
+        return false;
       };
 
       if (overviewBaseLimits.wide) {
-        if (canTrimAudit && activityH >= backupH) {
-          stepAudit();
-        } else if (canTrimDevice && backupH >= activityH) {
-          stepDevice();
-        } else if (canTrimAudit) {
-          stepAudit();
-        } else if (canTrimDevice) {
-          stepDevice();
+        if (canTrimAudit && activityH >= backupH && stepAudit()) {
+          return;
+        } else if (canTrimDevice && backupH >= activityH && stepDevice()) {
+          return;
+        } else if (canTrimAudit && stepAudit()) {
+          return;
+        } else if (canTrimDevice && stepDevice()) {
+          return;
         }
-      } else if (canTrimAudit) {
-        stepAudit();
-      } else if (canTrimDevice) {
-        stepDevice();
+      } else if (canTrimAudit && stepAudit()) {
+        return;
+      } else if (canTrimDevice && stepDevice()) {
+        return;
       }
     }
   });
-  const overviewAlertCount = $derived(
-    devices.filter(
-      (d) => d.removal === "none" && deviceRow(d, watermarks[d.node_id], nowMs).alert,
-    ).length,
-  );
 
   $effect(() => {
     if (page !== "devices" || !focusedDeviceId) return;
