@@ -1,15 +1,11 @@
 import Foundation
 import Photos
 
-/// 取原图失败的分类，按 #311 D4 的处置方式分（ARCH-01 的词：等待中(原因) / 源已删 / 失败计次）。
-///
-/// 对接 PPassCore `ImportResult`（#903）的方式：
-/// - ``sourceMissing`` 对应 `.sourceMissing`。
-/// - ``network`` 对应 `.originalUnavailable(reason:)`，不计失败预算，等网络。
-/// - ``localStorageFull`` 是手机自己空间不足，写不下临时文件。它不是网络问题，也不是这张照片的问题，换一张照样写不下，
-///   所以**不该**计入单张失败，而是整体等待。PPassCore 的 `WaitReason` 里目前没有这一项，对接时需要补上（PR 里已登记）。
-/// - ``unavailable`` 表示资源确实拿不到：抛错，由引擎按单张失败计次。
-/// 取消不在这里：直接抛 `CancellationError`。
+/// 取原图失败分类，映射至 PPassCore `ImportResult`（取消直接抛 `CancellationError`）：
+/// - ``sourceMissing`` → `.sourceMissing`
+/// - ``network`` → `.originalUnavailable(reason:)`（不计失败预算，等网络）
+/// - ``localStorageFull`` → `.localStorageFull(reason:)`（整体等待空间释放，不计失败预算）
+/// - ``unavailable`` → 抛错计入单张失败。
 public enum OriginalFetchFailure: Error, Equatable {
     /// 照片库里已经没有这一项。
     case sourceMissing

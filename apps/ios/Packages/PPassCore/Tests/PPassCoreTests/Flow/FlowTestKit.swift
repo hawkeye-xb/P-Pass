@@ -1,5 +1,4 @@
-// #891：逐张循环契约测试用的假端口（对位 Android `FlowTestKit.kt` + `FakeMedia.kt`）。
-// 存储用**真实的 SQLiteOrderStore**（临时目录，真跑 IO）；导入、传输、租约、调度、桌面探测是计数的假端口。
+// FlowEngine 契约测试夹具：真实 SQLiteOrderStore + 计数假端口。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -434,17 +433,17 @@ final class Rig: @unchecked Sendable {
     let advertised = Locked<[String]>([])
     let conditionsHook = Locked<(() throws -> Conditions)?>(nil)
     private(set) var engine: FlowEngine!
-    /// #1272：手选队列与「App 在前台」。
+    /// 手选队列与前台标志。
     let picked: PickedQueue
     let foreground = Locked(true)
-    /// #1272 B：自动备份规则开关。
+    /// 自动备份规则开关。
     let autoRule = Locked(true)
 
     /// 非 nil 时引擎用它（真实的 FlowDeliveryPort）而不是 [delivery] 这个假端口。
     let portOverride: ItemDelivery?
     let leaseOverride: ExecutionLease?
     let schedulerOverride: WakeScheduler?
-    /// 引擎看到的媒体源：默认就是 [media]；收件箱测试（#958）换成按 seq 取件的包装。
+    /// 引擎看到的媒体源（默认直接用 [media]）。
     private(set) var source: MediaSource!
 
     init(_ name: String = #function, cursors: Bool = true, openRound: String? = nil, control: FlowControl? = nil, directory: TempDir? = nil, port: ItemDelivery? = nil, lease: ExecutionLease? = nil, scheduler: WakeScheduler? = nil, source: ((FakeMedia) -> MediaSource)? = nil) throws {

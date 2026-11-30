@@ -2,8 +2,7 @@ import Foundation
 import XCTest
 @testable import PPassCore
 
-/// #1069 / #1073：版本不兼容与「桌面拒了请求但不是照片的问题」在引擎里的落点。
-/// 反证：把 FlowEngine 的 `.versionMismatch` 分支改成走 `fail()`，或探测的 `.versionMismatch` 改成 `.unreachable`，本组红。
+/// 版本不兼容与单张拒绝在 FlowEngine 中的控制流处理测试。
 final class VersionMismatchEngineTests: XCTestCase {
     /// 握手（hello 探测）发现不兼容：不申请租约、不发起传输、不计任何失败；等待原因指明更新哪一端。
     func testHandshakeMismatchStopsBeforeTheLeaseAndCountsNothing() async throws {
@@ -22,7 +21,7 @@ final class VersionMismatchEngineTests: XCTestCase {
         }
     }
 
-    /// 心跳只在版本兼容时报可达：「需要更新」等待中收到可达 → 叫醒引擎，重新握手后照常备份（与 Android 同）。
+    /// 心跳只在版本兼容时报可达，「需要更新」等待中收到可达后重新握手备份。
     func testAReachableHeartbeatWakesTheLoopOutOfAVersionWait() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -48,8 +47,7 @@ final class VersionMismatchEngineTests: XCTestCase {
         XCTAssertEqual(view.waitReason, .desktopOutdated)
     }
 
-    /// 不该发生的错误（这里用 `grant_conflict`，`bad_request` / 未登记值等同一条路）：一张照片反复被拒，只算它自己的单张失败，
-    /// 后面的照片照常传完；不进等待、不退出本轮。反证：把 `reasonClass` 里这类 reason 改回退出本轮（如对端失败），本条红。
+    /// 非预期错误（如 grant_conflict）按单张失败计次并跳过，不阻塞后续照片。
     func testARepeatedlyRejectedPhotoDoesNotBlockTheOnesAfterIt() async throws {
         let rig = try Rig()
         for n in 1...3 { rig.photo(n, generation: Int64(n)) }

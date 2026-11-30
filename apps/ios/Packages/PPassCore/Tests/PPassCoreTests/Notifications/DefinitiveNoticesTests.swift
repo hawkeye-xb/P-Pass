@@ -1,5 +1,4 @@
-// #981：失败通知的触发集合与去重——对位 Android `DefinitiveEventNoticesTest`。
-// 只发三类确定事件（配对失效 / 相册权限变差 / 后台刷新被关），「备份出问题」不发（#418）；去重状态落盘。
+// 失败通知的触发集合、去重与落盘测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -19,7 +18,6 @@ final class DefinitiveNoticesTests: XCTestCase {
     // MARK: 触发集合
 
     func testOnlyTheThreeDefinitiveEventsExist() {
-        // 「备份出问题」（run_failed / Trouble）不在集合里：Android 因 #418 故意不发，iOS 不许多发。
         XCTAssertEqual(Set(NoticeEvent.allCases), [.pairingLost, .mediaAccessRevoked, .backgroundStopped])
     }
 
@@ -50,8 +48,7 @@ final class DefinitiveNoticesTests: XCTestCase {
         XCTAssertEqual(decide(rescanned.next, facts(pairingId: "e2", lost: true)).post, [.pairingLost])
     }
 
-    /// #1119：被拒即清理删掉配对记录之后，已发的「配对已失效」通知必须留着（用户要看到它），也不重发。
-    /// 反证：把「没有配对」改回复位 + 撤通知（旧行为），cancel 变成 [.pairingLost]、notified 被清空，这条红。
+    /// 被拒即清理删掉配对记录后，已发的「配对已失效」通知保留不撤也不重发。
     func testNoPairingKeepsTheLostNoticeAndNeverPostsAgain() {
         let posted = decide(DefinitiveNoticeState(), facts(lost: true)).next
         for lost in [true, false] {
@@ -93,8 +90,7 @@ final class DefinitiveNoticesTests: XCTestCase {
         XCTAssertEqual(d.next.lastMediaAccess, "none")
     }
 
-    /// #1811：还有可用来源（folder-only / 混合里的目录）时备份仍在继续，权限变差不发「自动备份已停止」；状态照常推进，之后也不补发。
-    /// 反证：去掉 `hasUsableSource` 守卫，本条红在 post 上。
+    /// 仍有可用来源时备份可继续，照片权限下降不发「自动备份已停止」但仍推进基线。
     func testUsableSourceScopeDoesNotNotifyOnPhotoAccessDrop() {
         let full = decide(DefinitiveNoticeState(), facts(media: .full, hasUsableSource: true)).next
         let partial = decide(full, facts(media: .partial, hasUsableSource: true))
@@ -112,7 +108,7 @@ final class DefinitiveNoticesTests: XCTestCase {
         XCTAssertEqual(d.post, [.mediaAccessRevoked(now: .none)])
     }
 
-    // MARK: 后台被停（iOS 对位：「后台 App 刷新」从可用变成不可用）
+    // MARK: 后台刷新被停
 
     func testFirstEvaluationOnlyRecordsTheRefreshBaseline() {
         let d = decide(DefinitiveNoticeState(), facts(refresh: .denied))
@@ -147,7 +143,7 @@ final class DefinitiveNoticesTests: XCTestCase {
         XCTAssertEqual(d.next.lastBackgroundRefreshAvailable, false)
     }
 
-    // MARK: 开关 / 系统授权：只挡「发出去」，状态照常推进，之后打开也不补发（同 Android）
+    // MARK: 开关 / 系统授权：只挡发送，状态照常推进且不补发
 
     func testUndeliverableSuppressesPostButAdvancesState() {
         let prev = DefinitiveNoticeState(lastMediaAccess: "full", lastBackgroundRefreshAvailable: true)
@@ -175,7 +171,7 @@ final class DefinitiveNoticesTests: XCTestCase {
         let tmp = TempDir()
         let first = try DefinitiveEventMonitor.evaluate(store: DefinitiveNoticeStore(directory: tmp.url), facts: facts(lost: true), deliverable: true)
         XCTAssertEqual(first.post, [.pairingLost])
-        // 重启 = 全新 store 实例读同一个目录：不重发。反证：换一个空目录（等价于只在内存里去重）就会重发。
+        // 重启后同一目录读取应不重发。
         let restarted = try DefinitiveEventMonitor.evaluate(store: DefinitiveNoticeStore(directory: tmp.url), facts: facts(lost: true), deliverable: true)
         XCTAssertEqual(restarted.post, [])
         let inMemoryOnly = try DefinitiveEventMonitor.evaluate(store: DefinitiveNoticeStore(directory: TempDir().url), facts: facts(lost: true), deliverable: true)

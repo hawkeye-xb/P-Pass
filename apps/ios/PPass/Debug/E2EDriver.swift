@@ -6,21 +6,7 @@ import PPassMedia
 import PPassTransport
 import UIKit
 
-/// 仅 DEBUG：模拟器端到端（tools/ios/e2e-sim.sh）的驱动。
-///
-/// 用环境变量启用（`SIMCTL_CHILD_` 前缀经 `simctl launch` 传入）：
-///   PPASS_E2E_DIR        状态文件目录（`status.json` 每一步原子重写；`done` = 跑完）
-///   PPASS_E2E_PAIR_LINK  配对串（ppf://pair?...）
-///   PPASS_E2E_DIR=container  真机用：状态文件写进 App 容器的 Documents/e2e（经 devicectl 拉回）
-///   PPASS_E2E_ALBUM=smallest 只备份张数最少的非空相册（真机上有用户的真照片，不整库备份）；
-///                            张数超过 PPASS_E2E_MAX_ASSETS（默认 12）就拒绝并报错
-///   同时用独立的 PhotoKit 读取路径（PHAssetResourceManager，只读）算「手机原始字节」的 BLAKE3，写进 `originals`。
-/// 驱动走的是真实端口（Backend / AppModel）：配对 → 选全部相册 → 前台备份 → 时间线取页，与用户点界面走同一条代码路径；
-/// 只是把「点」换成了函数调用（不用 XCUITest：授权弹窗、扫码、选相册的坐标点击在本机模拟器上很脆，见 e2e-sim.sh 头注释）。
-/// #1118：自动化客户端在**提交成功后**打出一行 `PAIR_CODE=<6 位> node=<本机 NodeId>`，宿主机（扮演桌面业主）读到后
-/// 调 `pairing.confirm {accept:true,node_id,code}`。约定：追加写进 `<PPASS_E2E_DIR>/pair_code.txt`（`container` 时是 App 容器的
-/// `Documents/e2e/pair_code.txt`，经 devicectl 拉回），脚本把这个文件路径作为额外参数传给 `desk_auto_allow`。
-/// 只在 e2e 路径调（`PPASS_E2E_DIR` 没设就什么都不写）；正式 UI 路径绝不往日志 / 文件写验证码。
+/// 仅 DEBUG：端到端测试驱动（由 PPASS_E2E_DIR 启用；正式 UI 路径绝不写验证码到文件或日志）。
 enum E2EPairCode {
     static let fileName = "pair_code.txt"
 
@@ -73,9 +59,8 @@ enum E2EDriver {
         let timeoutSecs = Double(env["PPASS_E2E_TIMEOUT"] ?? "") ?? 120
         let pick = env["PPASS_E2E_ALBUM"] ?? ""
         let maxAssets = Int(env["PPASS_E2E_MAX_ASSETS"] ?? "") ?? 12
-        // #1118：每次启动先清掉上一次留下的验证码文件，宿主脚本不会拿旧码去确认新的配对请求。
+        // 启动先清上次遗留验证码文件，防止宿主脚本拿旧码确认
         try? FileManager.default.removeItem(at: URL(fileURLWithPath: dir).appendingPathComponent(E2EPairCode.fileName))
-        // 后台任务模拟（tools/ios/sim-bg-task.sh）的几种模式见 BGTestDriver。
         if BGTestDriver.run(model: model, dir: URL(fileURLWithPath: dir), env: env) { return }
         Task { await drive(model: model, dir: URL(fileURLWithPath: dir), link: link, timeoutSecs: timeoutSecs, pick: pick, maxAssets: maxAssets) }
     }

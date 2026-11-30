@@ -1,12 +1,11 @@
-// #340：引擎的 [WakeScheduler] 在 iOS 上的实现——把引擎登记的唤醒合进 [BackgroundWakePlan]、落盘，
-// 再交给 [BackgroundTaskSubmitter]（薄层：BGTaskScheduler）挂成一条请求。
+// 引擎 [WakeScheduler] 的 iOS 实现：合并唤醒到 [BackgroundWakePlan] 落盘，再由 [BackgroundTaskSubmitter] 提交。
 import Foundation
 
-/// 薄层要实现的两件事（生产：`PPassBackgroundTasks.BGTaskSubmitter`；测试：记账的假实现）。
+/// 后台任务提交抽象（生产由 PPassBackgroundTasks 实现，测试用假实现）。
 public protocol BackgroundTaskSubmitter: Sendable {
     /// 挂一条请求（同 identifier 的旧请求被替换）。系统拒绝时抛（模拟器 / 没开「后台 App 刷新」/ identifier 没登记）。
     func submit(_ spec: BackgroundTaskRequestSpec) throws
-    /// 短任务（BGAppRefreshTask，#958）：同 identifier 再提交即替换。
+    /// 短任务（BGAppRefreshTask）：同 identifier 再提交即替换。
     func submitShort(earliestBeginDate: Date) throws
     func cancelAll()
 }
@@ -20,8 +19,7 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
     private let isPaired: @Sendable () -> Bool
     private let lock = NSLock()
 
-    /// [isPaired]（#1119）：未配对时不向系统挂任何请求（长任务 / 短任务都一样）——没有配对就没有要备份的东西，
-    /// 重排只会让系统白白唤醒 App。唯一的挂请求入口是 `resubmit` / `ensureShortScheduled`，门禁就在这两处。
+    /// [isPaired] 为 false 时不向系统提交任何后台任务，避免未配对时白白唤醒 App。
     public init(directory: URL, submitter: BackgroundTaskSubmitter, logger: CoreLogger, now: @escaping @Sendable () -> Date = { Date() },
                 isPaired: @escaping @Sendable () -> Bool = { true }) {
         url = directory.appendingPathComponent(Self.fileName)
@@ -82,7 +80,7 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
         update { $0 = BackgroundWakePlanner.afterRun($0, ran: reason, now: at) }
     }
 
-    /// 断开（MOB-93 对位）：撤掉请求、清掉计划。
+    /// 断开配对时撤掉全部计划唤醒。
     public func stop() {
         lock.lock()
         try? FileManager.default.removeItem(at: url)

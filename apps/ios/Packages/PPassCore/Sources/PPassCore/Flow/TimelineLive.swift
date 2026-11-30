@@ -1,15 +1,8 @@
-// #963：照片页实时刷新的订阅会话（对位 Android `TimelineSubscriptionHolder` SYNC-06 + `nextSubscribeRetry` SYNC-04）。
-//
-// 生命周期跟前台心跳同一层：`start()`（回前台）开订阅，`stop()`（退后台 / 锁屏）关订阅，后台零网络（PRES-01）。
-// 订阅是监听：桌面推一帧 `timeline.invalidated`，就通知上层刷新；桌面在订阅建立时也会立即推一帧当前态，
-// 所以回前台 / 重连之后补齐后台期间错过的变化不需要额外再拉一次。
-// 断线按 1/2/4/8/15/30 秒退避重连，用完停下来交给用户（手动重试，或前台心跳确认桌面可达时自动恢复）。
-// 60 秒兜底 tick 只防真实丢事件，不是主通道。
-//
-// 这里只管「什么时候开 / 关订阅、断了怎么重连、收到信号通知谁」；信号来了刷新哪些数据由上层决定（App 的 TimelineModel）。
+// 照片页实时刷新订阅会话：前后台随心跳启停，断线按 1/2/4/8/15/30 秒退避重连，60 秒兜底 tick。
+// 建连时桌面即推当前态，故回前台重连不额外拉取；本模块只管订阅生命周期与连接状态，数据刷新由上层决定。
 import Foundation
 
-/// 一次订阅断开之后该怎么做（对位 Android `SubscribeRetryDecision`）。
+/// 订阅断开后的退避决策。
 public struct TimelineRetryDecision: Equatable, Sendable {
     public let nextAttempt: Int
     public let exhausted: Bool
@@ -18,11 +11,9 @@ public struct TimelineRetryDecision: Equatable, Sendable {
 }
 
 public enum TimelineRetryPolicy {
-    /// 对位 Android `SUBSCRIBE_RETRY_DELAYS_MS`。
     public static let delaysMs: [Int64] = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000]
-    /// 连上并撑过这段时间才断，算一次「曾经连上」，退避从头算（对位 `SUBSCRIBE_WAS_LIVE_MS`）。
+    /// 连上并撑过该时长才断，视作曾经可用、退避清零。
     public static let wasLiveMs: Int64 = 5_000
-    /// 订阅之外的兜底频率（对位 `FULL_REFRESH_FALLBACK_MS`）。
     public static let fallbackMs: Int64 = 60_000
 
     public static func next(attempt: Int, wasLive: Bool, delays: [Int64] = delaysMs) -> TimelineRetryDecision {
@@ -32,7 +23,6 @@ public enum TimelineRetryPolicy {
     }
 }
 
-/// 对位 Android `SubscriptionSessionState`。
 public struct TimelineLiveState: Equatable, Sendable {
     public var attempt = 0
     public var exhausted = false
@@ -43,14 +33,7 @@ public struct TimelineLiveState: Equatable, Sendable {
     public init() {}
 }
 
-/// #1904（对位 Android #1883）：手机与电脑之间**唯一**的连接状态——存储电脑详情页与照片页都从这里取文案与
-/// 显示条件，同一时刻不可能给出相反结论。
-///
-/// 词汇表对齐桌面 `crates/transport/src/conninfo.rs` 的 `ConnectionStatus`（Direct / Relay / Offline / Unknown），
-/// 另加一档「配对已失效」：那是另一个维度（配对还有没有效），不是连接状态本身。
-///
-/// 手机侧不区分直连与中继——实时订阅只知道「连上没有」，路径分类只存在于诊断探测里，拿不到就不编：
-/// 连上就是 `.connected`。
+/// 手机与电脑之间唯一连接状态源（存储电脑详情页与照片页共用）。实时订阅连上即 `.connected`。
 public struct ConnectionState: Equatable, Sendable {
     public enum Status: Equatable, Sendable {
         /// 配对已失效（桌面吊销 / 移除本设备）——重新扫码连接是唯一出路。
@@ -81,11 +64,7 @@ public struct ConnectionState: Equatable, Sendable {
     public var needsRepair: Bool { status == .pairingLost }
 }
 
-/// #1904（对位 Android #1883 `connectionStateOf`）：把三份信号合成唯一状态——配对有效性、实时订阅会话、
-/// 失联天数。配对有效性是另一个维度，优先；其余按订阅会话判定。
-///
-/// 顺序即优先级：配对已失效 > 已连上 > 退避耗尽（断开）> 重连中 > 未知。
-/// 「已连上」排在「退避耗尽」前面——真的连上了就是连上了，即便上一轮的退避记录还在。
+/// 合成唯一连接状态，优先级：配对失效 > 已连接 > 退避耗尽（断开）> 重连中 > 未知。
 public func connectionStateOf(
     pairingLost: Bool,
     state: TimelineLiveState,
@@ -106,12 +85,11 @@ public func connectionStateOf(
     return ConnectionState(status: status, daysUnreachable: daysUnreachable)
 }
 
-/// 页面上的提示，对位 Android `photosTimelineChrome`：配对失效时全部收起（红卡是唯一出路）。
+/// 照片页提示状态：配对失效时全部收起（由红卡提示唯一出路）。
 public struct TimelineLiveChrome: Equatable, Sendable {
     public let showReconnecting: Bool
     public let showExhaustedRetry: Bool
 
-    /// #1904：从唯一连接状态取——重连中 / 断开两档由同一个事实源决定，与存储电脑详情页同源。
     public init(connection: ConnectionState) {
         showReconnecting = connection.status == .reconnecting
         showExhaustedRetry = connection.status == .offline

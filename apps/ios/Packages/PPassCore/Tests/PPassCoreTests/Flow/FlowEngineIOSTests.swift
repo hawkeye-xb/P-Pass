@@ -1,15 +1,13 @@
-// #891：Android 其余引擎测试文件（C409 / C439 / C459 / AUDIT07 / ARCH13 控制）里与 iOS 相关的语义，
-// 加上只有 iOS 才有的三件事：iCloud 原图（#311 D4）、发现游标失效（3105，F3）、执行租约被收回。
+// iOS 特有引擎语义测试（iCloud 原图、游标失效 3105、执行租约收回等）。
 import Foundation
 import XCTest
 @testable import PPassCore
 
 final class FlowEngineIOSTests: XCTestCase {
 
-    // MARK: #1016：字节数以导入为准
+    // MARK: 字节数以导入为准
 
-    /// iOS 的 lookup 在取原图之前给不出字节数（0）：交付请求与首页的「当前这一张」都用导入时读到的实际字节数。
-    /// 反证：引擎沿用 lookup 的 details → 请求里 sizeBytes=0，桌面拿不到大小、首页总字节为 0，红。
+    /// lookup 给不出字节数时，交付请求与视图均以导入实测字节数为准。
     func testDeliveryUsesTheImportedSizeWhenLookupCannotTell() async throws {
         let rig = try Rig()
         let p = rig.photo(1, generation: 1)
@@ -23,11 +21,9 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertGreaterThan(p.size, 0)
     }
 
-    // MARK: #1092：取原图这一段单独显示
+    // MARK: 取原图阶段单独显示
 
-    /// 从 iCloud 下载原图期间：视图给出「正在取原图」这一项（来自 iCloud、带进度），上一张已传完的不再挂在 current 上
-    /// ——首页的「没有新数据」计时只认 current 的字节，下载期间就不会误报。下载完开始交付后 fetching 收起。
-    /// 反证：不设 fetching、不清 current → 视图仍是上一张（字节不动），红。
+    /// 从 iCloud 下载期间视图展示 fetching、清掉上一张 current，交付开始后收起 fetching。
     func testWhileFetchingFromICloudTheViewShowsTheFetchNotThePreviousItem() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -65,10 +61,9 @@ final class FlowEngineIOSTests: XCTestCase {
         await eventually("delivered") { rig.delivery.deliveredIds == [1] }
     }
 
-    // MARK: #311 D4：iCloud 原图
+    // MARK: iCloud 原图
 
-    /// 新照片的原图在 iCloud、因网络拉不下来：不建行、不推进 G、不计失败；等待中（ORIGINAL_UNAVAILABLE）+ 探测梯。
-    /// 网络回来后同一张照常传完。反证：把 originalUnavailable 当导入失败（抛错）→ 记 FAILED、attempts=1，红。
+    /// 新照片 iCloud 原图因网络拉取失败：不建行、不推进 G、不计失败，等待并排探测梯；恢复后照常传完。
     func testANewPhotoWhoseICloudOriginalCannotBeFetchedWaitsWithoutCountingAFailure() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -156,11 +151,9 @@ final class FlowEngineIOSTests: XCTestCase {
         rig.importer.releaseHold()
     }
 
-    // MARK: #911：手机本地空间不足
+    // MARK: 手机本地空间不足
 
-    /// I-09：取原图时手机空间不足 → 不建行、不推进 G、不计失败；全局等待中（LOCAL_STORAGE_FULL）+ 探测梯；
-    /// 后面的照片也不去试（换一张照样写不下）；空间释放后照常传完。
-    /// 反证：把空间不足当单张失败 → 逐张记 FAILED、把整队的失败预算耗光，红。
+    /// 取原图时手机空间不足：不建行、不推进 G、不计失败，整体等待（LOCAL_STORAGE_FULL）并排探测梯；空间释放后传完。
     func testPhoneStorageFullWaitsWithoutCountingAnyFailure() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -200,10 +193,9 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.fakeControl?.wait, .localStorageFull)
     }
 
-    // MARK: F3：发现游标失效（3105）
+    // MARK: 发现游标失效（3105）
 
-    /// token 过期 → G 重置到当前位置、扫描置脏；已确认的同版本照片不重传（needsNewOrder 看当前行），只传真正的新照片。
-    /// 反证：过期后不置脏、只重置 G → 过期期间新拍的 #3（在新 G 之下）永远取不到，红。
+    /// token 过期：G 重置并置脏扫描，已确认同版本不重传，只传新照片。
     func testAnExpiredDiscoveryCursorRescansAndConvergesWithoutDuplicates() async throws {
         let rig = try Rig()
         let one = rig.photo(1, generation: 1)
@@ -228,8 +220,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.delivery.deliveredIds, [3, 4])
     }
 
-    /// 计数阶段撞上过期：用全量差集给出精确张数，但**不写 G**（计数会被重入，写了会和挂起的那一轮互相覆盖）；
-    /// 重置交给下一轮。反证：计数路径里调 resetDiscovery → 这里 G 的 token 代变成 2、扫描被置脏，红。
+    /// 计数阶段撞上过期：用全量差集精确计数且不写 G，重置交由下一轮。
     func testAnExpiredCursorWhileCountingGivesAnExactCountWithoutTouchingG() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -248,8 +239,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(FakePosition.decode(try rig.store.discoveryState()!.position).pairingId, 2)
     }
 
-    /// 一轮收尾（审计冲刷，走网络）期间到达的触发不丢：收尾完再跑一轮。
-    /// 反证：drain 收尾后不再看队列（Android 现状）→ 这张照片要等下一次外部触发，红。
+    /// 收尾期间到达的触发不丢，收尾后继续跑下一轮。
     func testATriggerArrivingWhileTheCycleIsFinishingIsNotLost() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -299,11 +289,9 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(end.generation, 50, "最后发现链走过了 #1 所在的第 50 代（它已有行，被跳过推进）")
     }
 
-    // MARK: #904：G 跨图库静默错位
+    // MARK: G 跨图库静默错位
 
-    /// I-10：G 不精确时，G 以下漏掉的照片在下一个对账轮被扫描找回；非对账触发不扫（不为每次相册变化都全量扫）；
-    /// 已确认的照片不重传（按当前行判重）。
-    /// 反证：对账轮不按 preciseDiscovery 置脏（只在 3105 时扫）→ 错位漏掉的 #3 永远取不到，红。
+    /// G 不精确时，下一个对账轮扫描找回漏项（非对账触发不扫，已确认不重传）。
     func testAMisplacedCursorIsCaughtByTheNextReconcileRound() async throws {
         let rig = try Rig()
         rig.media.precise.set(false)
@@ -438,7 +426,7 @@ final class FlowEngineIOSTests: XCTestCase {
         }
     }
 
-    /// #762：一次故障只排一组探测；成功一张之后清掉标记并撤掉剩余探测，下一次故障重新排。
+    /// 一次故障只排一组探测，成功一张后清标记并撤剩余探测。
     func testOneOutageSchedulesOneLadderAndASuccessResetsIt() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -488,8 +476,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.scheduler.constraintWakes.get(), [.wifi])
     }
 
-    /// 空闲时网络变化 → 当作一次 NETWORK_CHANGE 触发，把积压的跑完（对位 Android onNetworkChanged 的非停轮分支）。
-    /// 反证：onNetworkChanged 空闲时直接返回 → 一张都没传，红。
+    /// 空闲时网络变化触发一轮补跑待办。
     func testANetworkChangeWhileIdleTriggersARound() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -663,8 +650,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(try rig.store.get(order.id)?.sourceMissing, false)
     }
 
-    /// 混合来源：PhotoKit 不可信时不得只写 Folder 的部分结果；全部可信后才可打标。
-    /// 反证：Composite 把 nil 来源排除后返回部分并集，前两条断言红。
+    /// 混合来源：PhotoKit 不可信时不写 Folder 的部分结果，全部可信后才打标。
     func testMixedSourcePresenceDoesNotWritePartialFolderResult() async throws {
         let folderMedia = FakeMedia()
         let folder = FakeFolderSource("s1", media: folderMedia)
@@ -690,8 +676,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(try rig.store.get(photoOrder.id)?.sourceMissing, true)
     }
 
-    /// 目录枚举不可信 + 桌面也缺：既不标源缺失，也不能记 UNRECOVERABLE 或补传。
-    /// 反证：把 nil 当空集，sourceMissing 与 UNRECOVERABLE 断言红。
+    /// 目录枚举不可信且桌面缺失时，既不标源缺失也不记 UNRECOVERABLE 或补传。
     func testUnreadableFolderCannotMarkSourceMissingOrUnrecoverable() async throws {
         let folderMedia = FakeMedia()
         let folder = FakeFolderSource("s1", media: folderMedia)
@@ -746,9 +731,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.advertised.get(), ["e2"])
     }
 
-    /// 媒体 id 用字节序归并、按字节判等：Swift `String ==` 认为相等的两种写法（预组合 é / e + 组合重音）是两张照片。
-    /// 其中一张已确认时，另一张仍是待办、照常传。反证：把归并里的 `MediaOrder.same` 换成 `==`，已确认那张的行被当成
-    /// 另一张的当前行，待办算成 0、它永远不传，红。
+    /// 媒体 id 按 UTF-8 字节序归并和判等（预组合与分解重音字视为不同照片）。
     func testMediaIdsAreComparedByBytesNotByUnicodeEquivalence() async throws {
         let rig = try Rig()
         let composed = FakePhoto(n: 1, modified: 1, size: 1, content: "composed", generation: 1, idOverride: "\u{00E9}")

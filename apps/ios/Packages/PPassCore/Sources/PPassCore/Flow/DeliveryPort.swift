@@ -1,8 +1,5 @@
-// #891：传输端口的真实实现（对位 Android `NativeFlowDeliveryPort` / `DaemonDesktopProbe` / `RemotePresenceProbe` /
-// `AuditOutboxDispatcher`）。字节走原生 iroh-blobs（FFI，#313），这里只管控制面与等待循环：
-//   serve → offer（带 size_bytes）→ 等结局（推送优先 → 本地信号 → 有界 status 兜底）→ 四字段核对回执。
-// 取消（暂停 / 执行时间被收回 / 断网）时：停原生传输 → 同步、不继承取消、有界（约 3 秒）地发 `flow.suspend` → 再抛取消。
-// **取消绝不发 `flow.cancel`**；丢弃半截只走 `discardPartial`（`flow.cancel_tuple`）。
+// 传输端口实现（serve → offer → 等结局 → 四字段核对回执）。字节传输走原生 iroh-blobs（FFI）。
+// 取消时：停原生传输 → 在不继承取消的 Task 中发 `flow.suspend`（绝不发 `flow.cancel`）→ 再抛取消。
 import Foundation
 
 /// 一次供数占用 provider 的凭据：queue_sequence = order 行 id，lease_token = `lease-<id>`。
@@ -18,7 +15,7 @@ public struct ProviderLease: Equatable, Sendable {
     }
 }
 
-/// 原生 iroh-blobs provider（FFI，#313 / IOS-05）中传输端口用到的那一部分。
+/// 原生 iroh-blobs provider 接口。
 public protocol BlobProvider: Sendable {
     /// 让已导入的内容成为当前 lease 并返回 ticket。原图已删 / 已变、端点没上线时抛 [ProviderFailure]。
     func serve(_ lease: ProviderLease) async throws -> String
@@ -36,10 +33,10 @@ public protocol FlowPushSource: Sendable {
     func subscribe(onConnected: @escaping @Sendable () -> Void, onEvent: @escaping @Sendable (String, JSONValue) -> Void) async throws
 }
 
-/// 传输端口需要的桌面控制面（对位 Android `FlowReceiptClient`）。对端可达但拒绝时抛 [DesktopRejected]。
+/// 传输端口需要的桌面控制面。对端可达但拒绝时抛 [DesktopRejected]。
 public protocol FlowDesktop: Sendable {
     func hello() async throws -> Hello
-    /// NET-24：offer 的回复与此刻 status 的回复同形；终态（桌面按 hash 判重已有 / rebind）可能直接随 offer 回来。
+    /// offer 回复与 status 同形；桌面判重已有时可能直接随 offer 返回终态。
     func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply
     func status(_ tuple: FlowTupleRef) async throws -> FlowStatusReply
     /// `flow.suspend`：打断桌面的拉取任务，grant 保持 active（半截受保护，续传只补缺的）。
@@ -53,9 +50,7 @@ public protocol FlowDesktop: Sendable {
 /// [FlowDesktop] 的控制面实现：一切经 [ProtoClient]（FFI 的 `call(method, params_json)`）。
 public struct ControlPlaneDesktop: FlowDesktop {
     public let client: ProtoClient
-    /// 本地保存的配对代号（#1119）。给了就用它核对 `hello`：成功应答里没有 / 为空 / 不是这个代号，等同于业务请求被拒——
-    /// 抛 [DesktopRejected]（`not_paired` / `pairing_mismatch`），心跳、探测、引擎一律走同一条「被拒」路径。
-    /// 本地没有代号（nil）时不核对（没有可比的对象，也没有可清的配对）。
+    /// 本地保存的配对代号；提供时用于核对 `hello` 应答中的 pairingId，不匹配或缺失按被拒处理。
     public let localPairingId: (@Sendable () -> String?)?
 
     public init(client: ProtoClient, localPairingId: (@Sendable () -> String?)? = nil) {
@@ -94,16 +89,14 @@ public struct ControlPlaneDesktop: FlowDesktop {
     }
 }
 
-/// #1119：`hello` 成功但电脑不认这台手机——应答里没有 `pairing_id`（缺失 / null / 空白）等同 `not_paired`，
-/// 带的代号与本地保存的不一致等同 `pairing_mismatch`。认得（代号一致）返回 nil。
+/// `hello` 成功但电脑不认本机（缺 `pairing_id` 视作 `not_paired`，代号不符视作 `pairing_mismatch`）。
 public func helloUnpairedRejection(advertised: String?, local: String) -> DesktopRejected? {
     guard let advertised, !advertised.isBlank else { return DesktopRejected(reason: .registered(.notPaired), method: Methods.hello) }
     guard advertised == local else { return DesktopRejected(reason: .registered(.pairingMismatch), method: Methods.hello) }
     return nil
 }
 
-/// 进程内的「配对已失效」事实（某个配对代号被桌面以明确的「未配对」拒绝过：`not_paired` / `pairing_mismatch`，见 `reasonClass`）。
-/// #1119：这个事实一出现就触发 [onLost]（被拒即清理）；回调可能被多条路径重复触发，接收方必须幂等。
+/// 进程内的「配对已失效」事实（被桌面明确拒绝 `not_paired` / `pairing_mismatch`）；一出现即触发幂等 [onLost] 清理。
 public final class PairingLoss: @unchecked Sendable {
     private let lock = NSLock()
     private var lostPairingId: String?
@@ -123,7 +116,7 @@ public final class PairingLoss: @unchecked Sendable {
         markLost(pairingId: pairingId)
     }
 
-    /// `flow.failed` 推送归类为配对失效（#1069：推送与应答同一张表）。
+    /// `flow.failed` 推送归类为配对失效（推送与应答共用同一分类表）。
     public func markLost(pairingId: String) {
         lock.lock()
         lostPairingId = pairingId
@@ -146,11 +139,9 @@ public final class PairingLoss: @unchecked Sendable {
 
 /// 默认的毫秒级 sleep（可被取消）。
 ///
-/// #938：公共 API 的默认参数里**不写 async 闭包字面量**，默认值一律是 `nil`、在函数体内补上。
-/// 默认参数表达式会被序列化进调用方模块：-Onone 下调用方和本模块各生成一份同名 weak 的
-/// async 闭包，两份记录的 async context 大小不同（Swift 6.3.3 实测 64 vs 80 字节），链接器
-/// 可能把一份的函数体配上另一份的 context 大小，运行时越界写坏任务分配器，
-/// 报 `freed pointer was not the last allocation`。默认值留在函数体里，async 代码就只有本模块这一份。
+/// 公共 API 的默认参数不写 async 闭包字面量（一律传 `nil` 在函数体内补上），避免 -Onone 下
+/// 调用方与本模块各自生成同名 weak async 闭包且 async context 大小不一致（Swift 6.3.3 实测 64 vs 80 字节），
+/// 导致运行时越界写坏任务分配器（`freed pointer was not the last allocation`）。
 func taskSleepMs(_ ms: Int64) async throws {
     try await Task.sleep(nanoseconds: UInt64(max(0, ms)) * 1_000_000)
 }
@@ -410,7 +401,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
     }
 
     private func waitForCompletion(_ r: Round, _ fetch: FlowFetchRequest, _ tuple: FlowTupleRef, _ lease: ProviderLease, _ pairingId: String, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
-        // NET-06 / NET-14：优先级——推送，然后本地 iroh-blobs 信号，然后有界的 status() 兜底。
+        // 优先级：推送 → 本地 iroh-blobs 信号 → 有界 status() 兜底。
         let seq = fetch.queueSequence
         var pollIndex = 0
         var consecutiveStatusFailures = 0
@@ -429,7 +420,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 pushed = parseFlowPushOutcome(kind: kind, data: data, tuple: tuple)
             }
             let local = provider.transferStatus()
-            // 引用的原图在供数期间被删 / 被改：桌面那边只会报 fetch_failed，所以先看这里（R-05）。桌面已经回了完整回执的除外。
+            // 引用的原图在供数期间被删/改时桌面只会报 fetch_failed，故先检查本地状态（已有完整回执除外）。
             var fault: SourceFault?
             switch local {
             case let .aborted(_, source): fault = source
@@ -465,7 +456,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 lastBytes = sent
                 onProgress(sent)
             }
-            // 本地传输已完成 → 字节全部发出了，报一次满（#250：否则等回执那段时间停在 99%）。
+            // 本地传输完成时补报一次满进度（避免等回执期间停在 99%）。
             if case .completed = local, fetch.sizeBytes > 0, lastBytes < fetch.sizeBytes {
                 lastBytes = fetch.sizeBytes
                 onProgress(fetch.sizeBytes)
@@ -489,7 +480,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 if outcome == .pairingLost { pairingLoss.markLost(pairingId: pairingId) }
                 return outcome
             case .stalled:
-                // C-10：连接还在、很久没有新的文件字节 → 主动断开，路径失败。
+                // 连接仍在但长期无新文件字节 → 主动断开，路径失败。
                 log("order \(seq): no new file bytes for \(timings.byteStallThresholdMs)ms; disconnecting")
                 provider.pause(lease)
                 return .pathFailure("byte_stall")
@@ -593,7 +584,7 @@ private final class LockedFlag: @unchecked Sendable {
     var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
 }
 
-/// `hello` 探测（有超时）：桌面可达吗、它现在的配对代号是什么、它健不健康（#413 契约 §5）。
+/// `hello` 探测（有超时）：检查桌面可达性、配对代号及健康状态。
 public struct ControlPlaneProbe: DesktopProbe {
     let currentPairingId: @Sendable () -> String?
     let desktop: FlowDesktop
@@ -625,7 +616,7 @@ public struct ControlPlaneProbe: DesktopProbe {
         case let .failure(error)?:
             if let rejected = error as? DesktopRejected {
                 logger.log("Flow probe result=rejected:\(rejected.reason)")
-                // #466：每轮先探测，桌面移除这台手机时走不到投递——探测这里也要记，红卡才会亮。
+                // 桌面移除此设备时探测步就会被拒，此处同步记录配对失效以点亮提示。
                 pairingLoss.record(pairingId: pairingId, failure: rejected)
                 switch rejected.reasonClass {
                 case .pairingLost: return .pairingLost
@@ -640,7 +631,7 @@ public struct ControlPlaneProbe: DesktopProbe {
     }
 }
 
-/// ARCH-08：一页「这些 hash 你还在吗」最多这么多条。
+/// 一页 presence 查询上限。
 public let remotePresencePageSize = 500
 
 /// 一页 presence 查询的校验：非空、不超过一页、全是 64 位十六进制 BLAKE3。
@@ -664,8 +655,7 @@ public struct ControlPlanePresence: RemotePresence {
     }
 }
 
-/// AUDIT-01：把 order 库的持久审计 outbox 冲到桌面（`flow.audit.submit`），只删桌面确认落库的那些。
-/// AUDIT-06：一次冲刷按 seq 分页走完整个 outbox（不是每次都从最旧的读）：被桌面永久拒收的留在原地，但挡不住后面的。
+/// 审计 outbox 冲刷：按 seq 分页全部提交，仅删除桌面确认落库的事件。
 public struct AuditOutboxDispatcher: Sendable {
     public static let batch = 200
     let store: OrderStore

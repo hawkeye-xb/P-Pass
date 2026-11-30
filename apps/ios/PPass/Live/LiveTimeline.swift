@@ -2,21 +2,17 @@ import Foundation
 import PPassCore
 import UIKit
 
-/// 时间线 = 电脑照片库（`timeline.page` + `thumb.get`，对位 Android TimelineLoader）。缩略图只在内存里缓存。
-/// 「仅本机 / 家人的」按 `src_device` 是否等于本机 NodeId 区分；src_device 为空的只出现在「全部」里。
+/// 时间线（缩略图仅内存缓存；src_device 为空只出现在「全部」里）。
 final class LiveTimeline: TimelineSource, @unchecked Sendable {
     private let client: () -> ProtoClient?
     private let myNodeId: () -> String?
-    /// 返回取回内容的 BLAKE3（64 hex），调用方据此校验。
     private let fetchBlob: (String, URL, @escaping @Sendable (UInt64) -> Void) async throws -> String
     private let cache = NSCache<NSString, UIImage>()
-    /// #1940：缩略图代次隔离——`clearMemoryCache()` 递增代次，读取途中返回的结果不再塞回已被清空的 NSCache。
+    /// 代次隔离：`clearMemoryCache()` 递增代次，读取途中返回的结果不再塞回已清空的缓存。
     private let cacheLock = NSLock()
     private var cacheGeneration: UInt64 = 0
     private let logger: CoreLogger
-    /// 下载视频前查的剩余空间（字节）；测试里换成固定值。
     private let freeBytes: () -> Int64?
-    /// #1935：本机已备份照片/视频的优先读取入口（丙案：内存映射 + 版本核对；nil = 未启用，只走远端）。
     private let localOriginals: LocalFirstOriginals?
 
     init(client: @escaping () -> ProtoClient?, myNodeId: @escaping () -> String?,
@@ -31,7 +27,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         self.localOriginals = localOriginals
     }
 
-    /// #987：照片页每次请求一行——方法、结果（成功或错误类别）、耗时；不记哈希、文件名、照片内容。
+    /// 仅记录方法、结果类别与耗时，不记录哈希、文件名或照片内容。
     private func logged<T>(_ head: String, _ ok: (T) -> String, _ body: () async throws -> T) async throws -> T {
         let start = ContinuousClock.now
         func ms() -> Int64 { let d = ContinuousClock.now - start; return d.components.seconds * 1000 + d.components.attoseconds / 1_000_000_000_000_000 }
@@ -55,11 +51,8 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
 
     enum Failure: Error, CustomStringConvertible {
         case notPaired, placeholder, originalUnsupported, hashMismatch, invalidContentHash
-        /// 电脑没给出视频大小：无从限定下载量，不下载。
         case unknownSize
-        /// 手机剩余空间不够，没有开始下载。
         case noRoom(needed: Int64, free: Int64)
-        /// 收到的字节超过电脑声明的大小，已中止。
         case exceedsDeclaredSize(declared: Int64, got: Int64)
         var description: String {
             switch self {
@@ -95,39 +88,35 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage {
         let key = "\(item.id)-\(large ? 1024 : 256)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        // #1940：读取代次快照。异步读取期间若 `clearMemoryCache()` 已清空缓存，返回给当前调用方的结果照样可用，
-        // 但不再写回内存缓存，避免旧图把清空后的缓存重新填脏。
+        // 读取代次快照：清空缓存期间在途读出的结果仍返给调用方，但不再写回缓存
         let generation = cacheLock.withLock { cacheGeneration }
         if item.isMine == true, let local = await localOriginals?.thumb(hash: item.id, isVideo: item.isVideo, maxPx: large ? 1024 : 256) {
             storeIfCurrentGeneration(local, forKey: key, generation: generation)
             return local
         }
-        // #1937：本机读取因任务取消（网格快速滚走）返回 nil 时不再发远端缩略图请求，与 `original` 同口径。
+        // 本机读取因任务取消返回 nil 时不再发远端请求
         try Task.checkCancellation()
         let image = try await logged("thumb.get size=\(large ? 1024 : 256)", { (_: UIImage) in "" }) {
             guard let client = client() else { throw Failure.notPaired }
             let data = try await client.call(Methods.thumbGet, ThumbGet(hash: item.id, size: large ? .s1024 : .s256), as: ThumbData.self)
             guard !data.placeholder, let bytes = Data(base64Encoded: data.jpegBase64) else { throw Failure.placeholder }
-            return try DesktopThumb.decode(bytes) // 只认 JPEG、宽高 ≤1024；不合格的抛出原因，由 logged 记一行
+            return try DesktopThumb.decode(bytes)
 
         }
         storeIfCurrentGeneration(image, forKey: key, generation: generation)
         return image
     }
 
-    /// 只在读取开始后缓存未被清空（代次未变）时写回，防止旧读取结果污染已清空的缓存。
     private func storeIfCurrentGeneration(_ image: UIImage, forKey key: NSString, generation: UInt64) {
         cacheLock.withLock {
             if cacheGeneration == generation { cache.setObject(image, forKey: key) }
         }
     }
 
-    /// 视频原图缓存目录（`Caches/ppass-videos/`）。断开清单里同名的那一行清的就是它（`OriginalCachePaths.videosDirName`）。
     static var videoCacheDir: URL {
         FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent(OriginalCachePaths.videosDirName, isDirectory: true)
     }
 
-    /// 清空缩略图的内存缓存与本机来源索引快照（断开清单的 `thumbnailMemoryCache` 行，#1119 / #1935）。
     func clearMemoryCache() {
         cacheLock.withLock {
             cacheGeneration &+= 1
@@ -136,8 +125,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         localOriginals?.invalidate()
     }
 
-    /// #1149：桌面给的内容 hash 先验格式再拼本地路径——必须正好 64 位 hex（BLAKE3）。空串、`../`、
-    /// 路径分隔符、别的长度都不是 hash；拼进路径之前挡掉，缓存目录一个字节都不碰。
+    /// 拼本地路径前先验正好 64 位 hex（BLAKE3），防止 `../` 或空串破坏缓存目录。
     static func isContentHash(_ s: String) -> Bool {
         s.utf8.count == 64 && s.utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) || ($0 >= 0x41 && $0 <= 0x46) }
     }
@@ -147,9 +135,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return Self.completeCached(item, in: Self.videoCacheDir)
     }
 
-    /// 取原图（RET-01：取回 = 使用动作）：问电脑要 `asset.blob_ticket`，再走 iroh-blobs 拉回来。
-    /// 照片即用即清（`tmp/ppass-share/`，不建长期原图缓存）；视频与 Android 一样进缓存目录，按字节数校验后复用——
-    /// 滑过再滑回来不会重下（系统在空间紧张时会清 Caches，手机是减负端不是第二存储端）。
+    /// 照片即用即清（`tmp/ppass-share/`）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
         guard Self.isContentHash(item.id) else { throw Failure.invalidContentHash }
         let fm = FileManager.default
@@ -157,13 +143,12 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
         if item.isVideo, let hit = Self.completeCached(item, in: dir) { return hit }
 
-        // #1935：本机来源先查内存映射并核对版本，命中则直接从本机相册或授权目录导出，失败静默回退远端。
+        // 本机来源先查内存映射并核对版本，命中则直接导出，失败回退远端
         if item.isMine == true, let localOriginals {
-            // #1940：本机视频没有正数 `bytes` 时无从按字节数校验并复用缓存，落即用即清的 `shareDir`，
-            // 不长期占 `Caches/ppass-videos/`（1x 占盘）；有正数 `bytes` 的仍进视频缓存目录复用。
+            // 无正数 bytes 的本机视频无从校字节复用，落 shareDir 即用即清（1x 占盘）
             let localDir = (item.isVideo && (item.bytes ?? 0) <= 0) ? Self.shareDir : dir
             try fm.createDirectory(at: localDir, withIntermediateDirectories: true)
-            // #1940：暂存文件不以 `item.id` 开头，避免同一视频并发取回时 `completeCached(hasPrefix:)` 误删另一路仍在写入的 .part。
+            // 暂存名不以 item.id 开头，避免并发取回时被 completeCached 误删
             let localRaw = localDir.appendingPathComponent("inflight-\(UUID().uuidString).part")
             let copied = await localOriginals.copy(hash: item.id, isVideo: item.isVideo, dest: localRaw) { p in progress(p) }
             if copied, !Task.isCancelled {
@@ -181,15 +166,12 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             try Task.checkCancellation()
         }
 
-        // 视频：先确认电脑给了大小、手机放得下，再去要票据（对位 Android VideoPlayback）。
         if item.isVideo { try checkVideoStart(item) }
         guard let client = client() else { throw Failure.notPaired }
         let ticket = try await client.call(Methods.assetBlobTicket, BlobTicketRequest(hash: item.id), as: BlobTicketResponse.self).ticket
-        // #1940：远端暂存文件同样不以 `item.id` 开头，避免并发取回同一视频时被彼此的前缀清理误删。
         let raw = dir.appendingPathComponent("inflight-\(UUID().uuidString).part")
         try? fm.removeItem(at: raw)
         let total = Double(max(item.bytes ?? 0, 1))
-        // 视频收到的字节一超过声明大小就中止取回（对位 Android DeclaredSizeGuard）。
         let limit = SizeGuard(declared: item.isVideo ? (item.bytes ?? 0) : 0)
         let fetchBlob = self.fetchBlob
         do {
@@ -202,27 +184,25 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             limit.attach(fetch)
             let got = try await withTaskCancellationHandler { try await fetch.value } onCancel: { fetch.cancel() }
             if let over = limit.exceededAt { throw Failure.exceedsDeclaredSize(declared: item.bytes ?? 0, got: over) }
-            // item.id 就是内容 BLAKE3 hex（asset.blob_ticket 以它为键）；取回内容不符按失败处理。
             guard got.lowercased() == item.id.lowercased() else { throw Failure.hashMismatch }
             try Task.checkCancellation()
         } catch {
-            try? fm.removeItem(at: raw) // 失败 / 取消 / 校验不符都不留文件
+            try? fm.removeItem(at: raw)
             if let over = limit.exceededAt, !(error is Failure) {
-                // 中止是我们自己发起的取消：按「超过声明大小」失败上报，不当作用户划走。
+                // 自发中止按超声明大小上报，不误报为用户取消
                 logger.log("original video stopped: more data than declared (\(over) > \(item.bytes ?? 0) bytes)")
                 throw Failure.exceedsDeclaredSize(declared: item.bytes ?? 0, got: over)
             }
             throw error
         }
-        // 线上只有内容哈希、没有文件名：按文件头认格式，补上扩展名（分享面板 / 存相册靠它识别）。
+        // 线上仅传内容哈希无文件名，按文件头补全扩展名供分享与存相册识别
         let named = dir.appendingPathComponent(item.id).appendingPathExtension(Self.fileExtension(of: raw, isVideo: item.isVideo))
         try? fm.removeItem(at: named)
         try fm.moveItem(at: raw, to: named)
         return named
     }
 
-    /// 下载一段视频要占的空间：取回时临时仓库里一份、导出到缓存文件又一份（iroh-blobs 的 export 是复制），
-    /// 所以按声明大小的两倍，再留 64 MiB 余量（与 Android `videoSpaceNeeded` 同一口径）。
+    /// 取回临时仓库 + 导出缓存各占一份，按声明大小 2 倍 + 64 MiB 余量校验。
     static func videoSpaceNeeded(_ declared: Int64) -> Int64 { declared * 2 + 64 * 1024 * 1024 }
 
     private func checkVideoStart(_ item: TimelineItem) throws {
@@ -239,21 +219,16 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         logger.log("original video space ok: needs \(needed) bytes, \(free) free")
     }
 
-    /// 系统给「用户主动发起的下载」可用的空间（Apple 推荐 `volumeAvailableCapacityForImportantUsage`）。
     static func systemFreeBytes() -> Int64? {
         try? FileManager.default.temporaryDirectory
             .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
     }
 
-    /// 照片原图的即用即清目录（`tmp/ppass-share/`）。
     static var shareDir: URL { FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.shareDirName, isDirectory: true) }
 
-    /// 分享面板关闭 / 存相册完成后删掉那份原图。
     static func discardShared(_ url: URL) { try? FileManager.default.removeItem(at: url) }
 
-    /// App 启动时清一次上次崩溃 / 被杀留下的残留：`shareDir` 整目录清掉；
-    /// 视频缓存目录只清 `inflight-*.part` 暂存（可能是上次进程崩溃留下的半截文件，1x 占盘），
-    /// 已完成的视频原图不动（运行期 `completeCached` 负责复用与清理）。
+    /// 启动时清理上次崩溃残留：整删 shareDir，只清视频缓存目录的 `.part` 暂存（已完成视频留作复用）。
     static func clearShareDir() {
         let fm = FileManager.default
         try? fm.removeItem(at: shareDir)
@@ -263,9 +238,8 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         }
     }
 
-    /// 缓存命中判据同 Android MOB-115：文件长度必须等于元数据里的字节数；不符或无从校验就删掉重下。
     private static func completeCached(_ item: TimelineItem, in dir: URL) -> URL? {
-        guard isContentHash(item.id) else { return nil } // 空串 hasPrefix 恒真——会把整个缓存目录当成这条的残留删掉
+        guard isContentHash(item.id) else { return nil } // 防止空串 hasPrefix 恒真误删整目录
         let fm = FileManager.default
         let files = (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
         for f in files where f.lastPathComponent.hasPrefix(item.id) {

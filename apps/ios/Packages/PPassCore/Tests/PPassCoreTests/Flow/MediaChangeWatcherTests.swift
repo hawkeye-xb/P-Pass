@@ -1,5 +1,4 @@
-// #978：前台相册变化监听。对位 Android BackupUiStateHolder 的 MediaStore ContentObserver →
-// `gateway.onMediaChanged()`（FOREGROUND_MEDIA_CHANGE，人在场）+ 重算首页计数。
+// 前台相册变化监听生命周期与触发路由测试。
 import Foundation
 import XCTest
 @testable import PPassCore

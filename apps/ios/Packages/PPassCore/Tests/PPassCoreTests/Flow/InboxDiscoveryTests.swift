@@ -1,11 +1,4 @@
-// #958 收件箱（取新系统）的引擎级端到端测试：引擎不改，只验证「按 seq 取件」的媒体源在现有引擎下的行为。
-// 设计：P-Pass-iOS-取新系统-设计.md §3 / §6；每条测试注释标注对应的 §6 条目。
-//
-// SeqInboxMedia 按 App 层 `PhotoMediaSource` + PPassMedia `Inbox` 的契约建模（收件箱本身的单测在 PPassMedia/InboxTests）：
-// - 系统变更先挂着（未进箱）；`changes(after:)` 在 G 之后不够 limit 条时进箱：每条变更内按 id 排序、各占一个 AUTOINCREMENT 序号；
-// - 取件时过滤「照片库里还在」与「在范围内」，不够就往后翻；每张的位置 = 它的 seq（8 字节大端，与 `Inbox.position(of:)` 相同）；
-// - `currentPosition()` = 序号高水位，并清掉 `seq <= 它` 的行；
-// - 令牌失效：只把未进箱的变更丢掉（缺口交给对账），不抛错、不动 G。
+// 收件箱（按 seq 发现）媒体源在 FlowEngine 下的端到端行为测试。
 import Foundation
 import XCTest
 @testable import PPassCore

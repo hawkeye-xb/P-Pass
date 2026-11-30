@@ -2,10 +2,7 @@ import XCTest
 import Photos
 import PPassMedia
 
-/// IOS-10（#336）在模拟器上的验收：scripts/test.sh 把宿主授权依次设成 full / limited / denied / 未决定，
-/// 每档跑一次本测试，经 PPASS_MEDIA_EXPECTED_ACCESS 告诉它该读到哪一档。
-///
-/// 关键反证点：limited 档下，旧 API `authorizationStatus()` 返回 `.authorized`。如果实现误用旧 API，这里会读成 full 而变红。
+/// 在模拟器上按 `PPASS_MEDIA_EXPECTED_ACCESS` 验证授权档位映射（并核对 limited 下旧 API 会误报 `.authorized`）。
 final class AccessLevelIT: XCTestCase {
     func testLevelReadFromSystemMatchesWhatWasGranted() throws {
         guard let expectedRaw = ProcessInfo.processInfo.environment["PPASS_MEDIA_EXPECTED_ACCESS"], !expectedRaw.isEmpty else {

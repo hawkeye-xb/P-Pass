@@ -1,11 +1,5 @@
-// 卡 #1935：对齐 Android #124（MOB-73），查看本机已备份的照片/视频时优先读本机相册与文件夹原图。
-//
-// 方案「丙」（产品负责人 2026-11-12 / 2026-11-20 定）：只经 `OrderStore.currentOrders()` 只读接口
-// 把「当前行、CONFIRMED、有 contentHash、!sourceMissing」的条目读进内存，构建
-// `contentHash -> LocalOriginal(mediaId, sourceVersion)` 映射；不落盘、不改账本、不碰核心路径。
-//
-// 安全硬约束：`mediaId` / `PHAsset.localIdentifier` / 本地文件路径只在本层内部使用，
-// 绝不传给任何发往电脑的上行请求或写入日志。
+// 查看本机已备份照片/视频时优先读本机相册与授权目录原图。
+// 安全约束：`mediaId` / `PHAsset.localIdentifier` / 本地路径仅本层使用，绝不进上行请求或日志。
 import AVFoundation
 import CryptoKit
 import Foundation
@@ -15,13 +9,11 @@ import PPassCore
 import PPassMedia
 import UIKit
 
-/// 账本里一条可用的本机原图：媒体标识（相册 `localIdentifier` 或 `folder:<sourceId>:<opaque>`）+ 入账时的内容版本。
 struct LocalOriginal: Equatable, Sendable {
     let mediaId: String
     let sourceVersion: String
 }
 
-/// 内容指纹（小写 64-hex BLAKE3） → 本机原图。`empty` = 没有可用的本机来源，一律走远端。
 struct LocalSourceIndex: Sendable {
     static let empty = LocalSourceIndex(byHash: [:])
 
@@ -33,9 +25,7 @@ struct LocalSourceIndex: Sendable {
         byHash[hash.lowercased()]
     }
 
-    /// 只收「已确认、有非空内容指纹、原图未标缺失」的当前行。
-    /// 同一个指纹对应多条 `mediaId` 时，按 `MediaOrder.precedes`（UTF-8 字节序）取最大的那条，保证结果确定；
-    /// 具体能否读取仍须通过 `LocalOriginalReading` 的版本核对，核对不上只会回退远端，绝不串图。
+    /// 同一指纹对应多条 mediaId 时按 UTF-8 字节序取最大以保证确定性；读取前仍须核对版本，不符则回退远端。
     static func of(_ orders: [Order]) -> LocalSourceIndex {
         var out: [String: LocalOriginal] = [:]
         for order in orders {
@@ -44,7 +34,6 @@ struct LocalSourceIndex: Sendable {
         return out.isEmpty ? .empty : LocalSourceIndex(byHash: out)
     }
 
-    /// 经 `OrderStore.currentOrders()` 分页只读构建快照；读失败返回空索引，下次按 5 秒节奏重试。
     static func read(from store: OrderStore) -> LocalSourceIndex {
         do {
             let cursor = try store.currentOrders().cursor()
@@ -69,31 +58,22 @@ struct LocalSourceIndex: Sendable {
     }
 }
 
-/// 空索引（账本刚初始化 / 尚未备份完成）隔 5 秒重读一次。
 let localIndexEmptyRetryMs: Int64 = 5_000
-
-/// 有内容时隔 60 秒重读一次（新备份的照片进映射；旧条目过期只会在版本核对时回退远端）。
 let localIndexRefreshMs: Int64 = 60_000
 
-/// `loadedAtMs == nil` 表示尚未读过。纯函数。
 func localIndexReloadDue(nowMs: Int64, loadedAtMs: Int64?, hasEntries: Bool) -> Bool {
     guard let loadedAtMs else { return true }
-    // #1940：注入的时钟若发生回拨（nowMs 落后于上次加载时刻），窗口差值恒为负、永远到不了期，索引会卡死不再刷新；
-    // 直接判到期，立即重读一次。单调时钟本身不会回拨，这里兜住测试注入或异常时钟。
+    // 时钟回拨时直接判到期，避免窗口差值恒负导致索引卡死不再刷新
     if nowMs < loadedAtMs { return true }
     let window = hasEntries ? localIndexRefreshMs : localIndexEmptyRetryMs
     return nowMs - loadedAtMs >= window
 }
 
-/// 打开本机媒体标识、核对版本、读出缩略图或复制原图。
 protocol LocalOriginalReading: Sendable {
-    /// 核对一致 → 原图解码出的缩略图（像素长边不超过 `maxPx`）；读不到 / 核对不上 / 仅在 iCloud → nil。
     func thumb(mediaId: String, sourceVersion: String, isVideo: Bool, maxPx: Int) async -> UIImage?
-    /// 核对一致 → 把原图复制到 `dest`；读不到 / 核对不上 / 仅在 iCloud → false（不留下半截文件）。
     func copy(mediaId: String, sourceVersion: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
 }
 
-/// 丙案的内存映射 + 本机读取：索引按 `localIndexReloadDue` 节奏从账本重读，命中后交给 `reader` 核对版本并读取。
 final class LocalFirstOriginals: @unchecked Sendable {
     private let reader: LocalOriginalReading
     private let loadIndex: @Sendable () -> LocalSourceIndex
@@ -180,7 +160,7 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
 
     // MARK: - 相册来源（PhotoKit，纯本机离线读取）
 
-    /// 未决定（`.notDetermined`）时绝不触碰 PhotoKit，防止系统自动弹授权框（#1259）；拒绝/受限也直接放弃。
+    /// 未决定（`.notDetermined`）时绝不触碰 PhotoKit，防止系统自动弹授权框；拒绝/受限也直接放弃。
     private var canReadPhotoLibrary: Bool {
         switch auth.currentLevel() {
         case .full, .limited: return true
@@ -353,8 +333,7 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
     }
 
     private static func folderFileVersion(at url: URL) -> (version: String, sizeBytes: Int64)? {
-        // #1937：`URL.resourceValues` 按 URL 实例缓存；`folderCopy` 在同一 NSFileCoordinator 回调里先验一次、
-        // 拷完再复核同一个 URL，不复位缓存会读到拷贝前的旧属性。读之前清空，确保拿到当前磁盘属性。
+        // `URL.resourceValues` 按实例缓存；`folderCopy` 先验再复核同一 URL，须先清空缓存再读磁盘属性
         var fresh = url
         fresh.removeAllCachedResourceValues()
         guard let values = try? fresh.resourceValues(forKeys: [

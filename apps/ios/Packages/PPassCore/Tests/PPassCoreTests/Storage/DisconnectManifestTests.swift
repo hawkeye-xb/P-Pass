@@ -1,4 +1,4 @@
-// #338 验收 5 + MOB-95 门禁的 iOS 对位：断开按清单执行；存储根下每个文件都必须登记。
+// 断开清单门禁测试：验证按清单执行，以及存储根/外部缓存目录下所有持久化状态均已登记。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -48,9 +48,7 @@ final class DisconnectManifestTests: XCTestCase {
         try Data([0]).write(to: root.appendingPathComponent("iroh-blobs-provider/data/blob"))
     }
 
-    /// #974：某一行（这里是配对凭据）清不掉，后面的运行时停止行仍要执行；错误在最后抛出，不吞。
-    /// stopFlowRuntime 现在承担 provider 撤销（revoke + 清允许对端），不能被前一行的失败短路。
-    /// 反证：把 catch 改回原来的「首错即抛」，runtime.calls 为空，红。
+    /// 某行清理文件失败时不短路后续运行时停止行，全部执行完后抛出首个错误。
     func testARowThatFailsDoesNotSkipTheRuntimeStopsAfterIt() throws {
         let tmp = TempDir()
         let stuck = tmp.file("pairing.json")
@@ -63,8 +61,7 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertEqual(Set(runtime.calls), ["flow", "wakes", "media", "thumbs"], "前面的行失败，运行时停止行照常执行")
     }
 
-    /// 门禁：每一样落盘的状态都在清单里（含 SQLite 的 -wal / -shm 伴生文件）。
-    /// 反证：新增一个不登记的文件，这里列出它，红。
+    /// 门禁：每一样落盘的状态都在清单里（含 SQLite 伴生文件）。
     func testEveryPersistedFileIsRegistered() throws {
         let tmp = TempDir()
         try populate(tmp.url)
@@ -86,9 +83,7 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertTrue(AutoBackupPrefs(directory: tmp.url).requested())
         XCTAssertTrue(FileManager.default.fileExists(atPath: tmp.file(DeviceIdentity.markerFileName).path), "本次安装的标记留着：断开后再配对还是同一台手机")
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmp.file(DeviceIdentity.legacyPlaintextFileName).path), "旧明文私钥随断开清掉")
-        // #1152：「保存到相册」去重记录随断开清掉。反证：savedToGallery 行改成 .keep ⇒ 红。
         XCTAssertNil(SavedToGalleryStore(directory: tmp.url).localIdentifier(for: "h"), "保存到相册的记录随断开清掉")
-        // #1964：被移除说明的标记在清理**之后**写入，断开清单必须 KEEP 它。反证：这一行改成 .clear ⇒ 红。
         XCTAssertTrue(PairingRemovedNoticeStore(directory: tmp.url).pending(), "被移除说明的标记活过断开")
         XCTAssertTrue(OnboardedDesktopsStore(directory: tmp.url).wasOnboarded("node-a"))
         XCTAssertEqual(try BackupScopeStore(directory: tmp.url, daemonNodeId: "node-a").selectedBucketIds(), ["a"])
@@ -98,7 +93,7 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tmp.file("iroh-blobs-provider/data/blob").path))
     }
 
-    // MARK: 原图缓存（#1119）：存储根之外的 Caches / tmp
+    // MARK: 原图缓存（存储根外 Caches / tmp）
 
     private struct Roots {
         let root = TempDir(), caches = TempDir(), tmp = TempDir()
@@ -120,9 +115,7 @@ final class DisconnectManifestTests: XCTestCase {
         try Data([1]).write(to: r.tmp.file("system-owned.tmp"))
     }
 
-    /// 断开清掉视频原图缓存（含 .part）、照片原图临时目录、取回临时仓库；不碰系统自己的文件，也不碰备份导入器的临时目录。
-    /// 反证：把 originalVideoCache / originalShareTemp / fetchScratch 任一行改成 .keep，对应断言红；
-    /// 把清除范围放大成整个 Caches / tmp，system-owned 两条红。
+    /// 断开清理外部原图缓存与临时仓库，不触碰系统文件及导入器目录。
     func testDisconnectClearsTheOriginalCachesOutsideTheStorageRoot() throws {
         let r = Roots()
         try populateOriginalCaches(r)
@@ -144,8 +137,7 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertTrue(r.exists(r.tmp, "ppass-share/p.jpg"))
     }
 
-    /// 门禁也盯 Caches / tmp 里 ppass- 开头的目录：新加的缓存目录不登记就过不了。
-    /// 反证：删掉 originalVideoCache 这一行，门禁把 caches:ppass-videos 列出来，红。
+    /// 门禁同步覆盖 Caches / tmp 中 `ppass-` 前缀目录。
     func testTheGateCoversTheOriginalCacheDirectories() throws {
         let r = Roots()
         try populateOriginalCaches(r)
@@ -168,8 +160,7 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertFalse(DisconnectState.flowRuntime.matches("anything"))
     }
 
-    /// #1964：一次性说明标记的往返；断开清单这一行是 KEEP（标记在清理之后写入，必须活过清理）。
-    /// 反证：把 `pairingRemovedNotice` 改成 `.clear`，最后一条红；`record` 不落盘，第二条红。
+    /// 被拒移除一次性说明标记的往返读写及 KEEP 语义验证。
     func testPairingRemovedNoticeRoundTripsAndSurvivesTheManifest() throws {
         let tmp = TempDir()
         let store = PairingRemovedNoticeStore(directory: tmp.url)

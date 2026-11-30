@@ -2,7 +2,7 @@ import XCTest
 import Photos
 import PPassMedia
 
-/// IOS-08（#314）在模拟器真 PhotoKit 上的验收：灌进去的素材与建出来的相册，枚举结果逐条对上。
+/// 在模拟器真 PhotoKit 上验证素材与相册的枚举结果。
 final class AlbumEnumerationIT: XCTestCase {
     func testAlbumsMatchWhatWasPutIntoTheLibrary() throws {
         try IT.requireFullAccess()

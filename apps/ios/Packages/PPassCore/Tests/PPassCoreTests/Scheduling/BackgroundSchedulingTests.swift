@@ -1,4 +1,4 @@
-// #340：BGProcessingTask 唤醒计划、执行窗口与一次后台任务的跑法。
+// BGProcessingTask 唤醒计划、执行窗口与后台运行测试。
 import Foundation
 import XCTest
 @testable import PPassCore

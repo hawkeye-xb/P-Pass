@@ -1,11 +1,5 @@
-// #955：日志落盘。NSLog 在后台拉起（BGTask / 静默唤醒）时没有任何可取回的落点，这里把同一行写进容器内的滚动文件，
-// 开发机用 `devicectl device copy from` 取回。
-//
-// 约束：
-// - 线程安全且不阻塞调用方：调用方只入队，格式化与写盘都在一条串行队列上。
-// - 写失败一律吞掉（日志不能拖垮业务），下一行重试。
-// - 单文件上限 [maxBytes]，超过就把 ppass.log 换成 ppass.log.1（只保留这 2 份），总占用 ≤ 2 × maxBytes。
-// - 文件保护取 completeUntilFirstUserAuthentication：手机锁屏时被 BGTask 拉起也写得进去（默认的 complete 会写失败）。
+// 滚动诊断日志：串行队列异步写盘、写失败吞掉；单文件上限 maxBytes（最多保留主文件与 .1 共两份）。
+// 文件保护取 completeUntilFirstUserAuthentication，保证锁屏时后台拉起也能写入。
 import Foundation
 
 public final class RollingFileLog: @unchecked Sendable {
@@ -82,8 +76,7 @@ public final class RollingFileLog: @unchecked Sendable {
         return h
     }
 
-    /// #1122：日志目录（只这一个目录，不碰它的上级）不进 iCloud / Finder 备份——日志是这台设备的诊断，不该随备份流到别处。
-    /// 建好目录、设 isExcludedFromBackup、读回确认，返回要记的一行（调用方写进日志）。
+    /// 将日志目录标记为不进 iCloud / Finder 备份，并读回确认后返回诊断日志行。
     public func excludeDirectoryFromBackup() -> String {
         let dir = url.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,

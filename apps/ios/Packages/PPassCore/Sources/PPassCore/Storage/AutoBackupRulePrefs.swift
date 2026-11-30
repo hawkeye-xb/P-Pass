@@ -1,6 +1,4 @@
-// #1272 B：「自动备份」规则开关（与 `AutoBackupPrefs` 的「App 关着也传」是两件事）。对位 Android AutoBackupRulePrefs.kt。
-// 没存过值时，按当前真实状态初始化一次并落盘（读现状，不是迁移）：有完全访问权限且已选过备份范围 ⇒ 开，否则 ⇒ 关；
-// 之后以存下的值为准。权限被收回时偏好不动（界面单独显示成「已停止」）。
+// 「自动备份」规则开关：未存过值时按当前真实状态初始化一次，之后以存盘值为准（权限被收回时不改写偏好）。
 import Foundation
 
 public final class AutoBackupRulePrefs: @unchecked Sendable {

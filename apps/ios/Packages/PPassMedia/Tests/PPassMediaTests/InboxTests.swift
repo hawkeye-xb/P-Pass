@@ -3,7 +3,7 @@ import Photos
 import SQLite3
 @testable import PPassMedia
 
-/// 收件箱（取新系统，refs #958）。设计：P-Pass-iOS-取新系统-设计.md §3；测试清单编号见每条注释（§6-N）。
+/// 收件箱单元测试：覆盖初始化、逐张序号推进、中断恢复、令牌失效重置与去重边界。
 final class InboxTests: XCTestCase {
     private var path: String!
     private var logs: [String] = []
@@ -22,8 +22,7 @@ final class InboxTests: XCTestCase {
 
     private func ids(_ entries: [InboxEntry]) -> [String] { entries.map(\.assetId) }
 
-    /// 首次初始化（§3.1 初始化时机 / §6-7 的起点）：没有令牌时取当前令牌、返回当前最大序号（空表 0）；
-    /// 此前的照片不进箱（它们走 SCOPE_ADDED 对账）。
+    /// 首次初始化：无令牌时记录当前令牌并返回当前最大序号（空表 0），此前已有照片不进箱。
     func testFirstPositionTakesTheCurrentTokenAndStartsAtZero() throws {
         let history = FakeChangeHistory()
         history.append(inserted: ["old-1", "old-2"])
@@ -36,7 +35,7 @@ final class InboxTests: XCTestCase {
         XCTAssertEqual(ids(try inbox.entries(after: 0, limit: 10)), ["new"])
     }
 
-    /// §6-1（逐张推进）：一条变更新增 6 张，每张一个自己的序号，按 id 排序；从任意一张的序号往后取，只拿到它之后的。
+    /// 单条变更含多张照片时按 id 排序各自配发序号，支持逐张推进游标。
     func testOneChangeWithSixPhotosGivesEachItsOwnSeq() throws {
         let history = FakeChangeHistory()
         let inbox = try open(history)
@@ -71,7 +70,7 @@ final class InboxTests: XCTestCase {
         XCTAssertEqual(ids(try inbox.entries(after: 2, limit: 1)), ["b"], "seq > after，按 seq，最多 limit 条")
     }
 
-    /// §6-4：进箱途中被杀——已提交的变更不重复进箱，未提交的下次继续进箱。
+    /// 进箱途中崩溃：已提交变更不重进，未提交变更下次续上。
     func testKilledMidIngestResumesWithoutDuplicatesOrGaps() throws {
         let history = FakeChangeHistory()
         let first = try open(history)
@@ -94,7 +93,7 @@ final class InboxTests: XCTestCase {
         XCTAssertEqual(all.map(\.seq), [1, 2, 3, 4, 5])
     }
 
-    /// §6-8：序号不复用——`currentPosition()`（G 重置）清掉 `seq <= 当前最大序号` 的行之后，新进箱的序号仍然更大。
+    /// `currentPosition()` 清理旧行后 AUTOINCREMENT 高水位不回退，新入箱序号严格递增。
     func testSeqIsNeverReusedAfterCleanup() throws {
         let history = FakeChangeHistory()
         let inbox = try open(history)
@@ -128,8 +127,7 @@ final class InboxTests: XCTestCase {
         XCTAssertEqual(ids(try inbox.entries(after: 0, limit: 10)), ["a", "b", "c"])
     }
 
-    /// §6-9（方案改定：不抛错、不动 G）：令牌失效时收件箱只把自己的令牌重置为当前令牌、打一行日志，然后照常返回；
-    /// 已进箱的行照常往下取；失效期间没进箱的照片留给对账。
+    /// 令牌失效时不抛错、不改 G：仅重置令牌并记日志，已进箱行继续出队。
     func testExpiredTokenResetsOnlyTheInboxTokenAndKeepsServing() throws {
         let history = FakeChangeHistory()
         let inbox = try open(history)
@@ -164,8 +162,7 @@ final class InboxTests: XCTestCase {
         XCTAssertEqual(ids(try inbox.entries(after: 0, limit: 10)), ["a"], "令牌没被重置，授权恢复后那张照样进箱")
     }
 
-    /// §6-10：同一个 id 重复进箱（例如删除后恢复、id 不变）——收件箱照实记两行，判重交给引擎（已有 order 时跳过）。
-    /// 同一条变更里重复的 id 只记一行。
+    /// 同条变更内重复 id 去重；跨变更重复出现则照实记两次交由引擎判重。
     func testTheSameIdInTwoChangesIsRecordedTwiceAndOnceWithinAChange() throws {
         let history = FakeChangeHistory()
         let inbox = try open(history)

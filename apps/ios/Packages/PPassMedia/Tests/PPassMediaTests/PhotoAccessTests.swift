@@ -2,7 +2,7 @@ import XCTest
 import Photos
 @testable import PPassMedia
 
-/// IOS-10（#336）：授权档位 → 首页表达；后台上传闸门。
+/// 授权档位 → 首页表达与后台上传闸门测试。
 final class PhotoAccessTests: XCTestCase {
     func testStatusMapping() {
         XCTAssertEqual(PhotoAccessLevel(readWriteStatus: .authorized), .full)

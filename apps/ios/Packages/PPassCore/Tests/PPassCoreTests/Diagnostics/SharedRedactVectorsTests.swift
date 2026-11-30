@@ -1,5 +1,4 @@
-// #1152：iOS 日志脱敏与电脑端 / Android 同口径——跑 daemon / 桌面壳 / transport / Android 共用的同一份
-// assets/privacy/redact-vectors.json（exact + keep 两段；export 段是导出件专用的路径规则，日志写入器不用）。
+// 共享日志脱敏向量测试（与 `assets/privacy/redact-vectors.json` exact/keep 段锁定）。
 import Foundation
 import XCTest
 @testable import PPassCore

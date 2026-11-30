@@ -1,11 +1,5 @@
-// #891：逐张循环的核心类型与端口（对位 Android `flow/FlowContract.kt` + `flow/FlowCore.kt`）。本文件不碰任何平台 API。
-//
-// 模型（#413 最终设计）：三层——意图（范围、跳过名单、暂停标志）/ 事实（order：一次传输一行）/ 待办（现算）。
-// 触发只叫醒循环 → 入口检查（不持有执行租约、不读文件）→ 申请执行租约 + 一条推送订阅 →
-// 取件（遗留续传 → 对账扫描 → 新照片 → 对账补传）→ 准备 → 传输 → 提交 → 下一张 → 释放。
-//
-// 平台依赖全部是 protocol：媒体源（PhotoKit，#314/#335）、导入 / 哈希（PhotoKit 取字节 + FFI BLAKE3，#337/#313）、
-// 传输（FFI，#313）、桌面探测、执行租约（前台 / 后台任务时间）、唤醒登记（BGTaskScheduler，#340）、时钟、日志。
+// 逐张备份循环的核心类型与端口协议（纯 Swift，不触碰平台 API）。
+// 模型分三层：意图（范围/跳过/暂停）/ 事实（order）/ 待办（现算）。平台依赖全部走 protocol 注入。
 import Foundation
 
 /// 全局状态。暂停是全局的，不是 order 的状态。
@@ -35,7 +29,7 @@ public struct DesktopHealth: Equatable, Sendable {
     }
 
     public static let lowSpaceBytes: Int64 = 5 * 1024 * 1024 * 1024
-    /// 与 daemon 的 `SPACE_RESERVE_BYTES`（crates/daemon/src/flow_delivery.rs）同值（#555）。
+    /// 与 daemon 的 `SPACE_RESERVE_BYTES` 保持同值。
     public static let criticallyLowBytes: Int64 = 256 * 1024 * 1024
 
     public var lowSpace: Bool { freeBytes.map { $0 < Self.lowSpaceBytes } ?? false }
@@ -47,7 +41,7 @@ public enum PeerFailureKind: String, Sendable {
     case storageFull = "STORAGE_FULL"
     case libraryUnavailable = "LIBRARY_UNAVAILABLE"
     case storageError = "STORAGE_ERROR"
-    /// #1069：电脑上的 P-Pass 自己出错了（`internal`）。
+    /// 电脑端内部错误。
     case desktopInternal = "DESKTOP_INTERNAL"
 }
 
@@ -123,7 +117,7 @@ public enum TriggerReason: String, CaseIterable, Sendable {
     case foregroundMediaChange = "FOREGROUND_MEDIA_CHANGE"
     /// 等待中（桌面不可达）时前台心跳又连上了桌面。
     case desktopReachable = "DESKTOP_REACHABLE"
-    /// #1272：用户刚在系统选择器里挑了几张。人在场（自动备份没开也要传），不对账。
+    /// 用户通过系统选择器挑中的项：人在场，不对账。
     case pickedAdded = "PICKED_ADDED"
 
     /// 人在场（打开 App、改范围、点继续、手动）——不查后台开关、不查电量。仅 Wi‑Fi 对所有触发都生效。
@@ -160,18 +154,17 @@ public func wakePlanOf(_ reason: WaitReason) -> WakePlan {
     switch reason {
     case .notPaired, .disabled: return .awaitsUser
     case .wifi, .battery: return .whenConditionsMet(reason)
-    // iOS 变体：执行时间被收回 / 拿不到——没有 Android 的 FGS 额度窗口可算，交给探测梯（由 BGTask 尽力兑现）。
+    // 执行租约被收回或拿不到：交给探测梯由 BGTask 尽力重排。
     case .executionBlocked: return .retryProbes
     case .desktopUnreachable, .desktopStorageFull, .desktopLibraryUnavailable, .desktopStorageError, .desktopInternal, .unexpectedError: return .retryProbes
-    // #1069：手机太旧要用户去更新（更新后 App 重启自然重来）；电脑太旧时手机能做的只有过一阵再问（与 Android 同）。
+    // 手机太旧需等用户更新 App；电脑太旧则过一阵再探测。
     case .phoneOutdated: return .awaitsUser
     case .desktopOutdated: return .retryProbes
-    // D4：iCloud 原图因网络拉不下来——与桌面不可达同一类（网络回来时网络变化就是触发，探测梯兜底）。
+    // iCloud 原图网络拉取失败：网络变化即触发，探测梯兜底。
     case .originalUnavailable: return .retryProbes
-    // #911：空间释放没有系统事件可等；探测梯 + 回前台 / 周期兜底接住。
+    // 本机空间不足：靠探测梯 + 回前台/周期兜底接住。
     case .localStorageFull: return .retryProbes
-    // #1731：来源整体不可用（目录授权失效）等的是用户回到 App 重新授权——没有系统事件可等；
-    // 回前台就是一次触发（重新授权后下一轮对账接住）。
+    // 来源整体不可用（如目录授权失效）：等用户回 App 重新授权，回前台即触发。
     case .sourceUnavailable: return .awaitsUser
     }
 }
@@ -221,7 +214,7 @@ public struct MediaDetails: Equatable, Sendable {
     public let snapshot: MediaSnapshot
     public let fileName: String
     public let mimeType: String
-    /// 字节数。iOS 在取原图之前不可知（公开 API 不给，#1016），lookup 给 0；引擎导入后改用实际字节数（``withSize(_:)``）。
+    /// 字节数（iOS 取原图前不可知，lookup 给 0，导入后经 ``withSize(_:)`` 替换为实值）。
     public let sizeBytes: Int64
     /// 拍摄时刻（unix ms；0 = 不知道）。
     public let captureAtMs: Int64
@@ -240,15 +233,13 @@ public struct MediaDetails: Equatable, Sendable {
     }
 }
 
-/// 发现游标已经失效（iOS：`PHPhotosErrorPersistentChangeTokenExpired` = 3105）。引擎的处置与 Android「MediaStore
-/// 版本变了」同一条路：G 重置到当前位置、对账扫描置脏，已有照片交给扫描（按内容哈希去重收敛）。
+/// 发现游标已失效（如 PHPhotosErrorPersistentChangeTokenExpired）：重置 G、对账扫描置脏。
 public struct DiscoveryCursorExpired: Error, Equatable, Sendable {
     public init() {}
 }
 
-/// 一个**来源**此刻整体不可用（目录来源的根授权失效/被撤、根不可达；#1731 ADR）。不是某一张的问题：
-/// 引擎的处置是**整条 Flow 等待**——不推进 G/S、不写 sourceMissing、不计单张失败、在途 order 原样不动。
-/// `reason` 只进日志，不含路径（审计不携带目录结构）。
+/// 来源整体不可用（目录授权失效或根不可达）：整条 Flow 等待，不推进 G/S、不写源缺失、不计失败。
+/// `reason` 只进日志且不含路径。
 public struct SourceUnavailable: Error, Equatable, Sendable {
     public let reason: String
     public init(reason: String) { self.reason = reason }
@@ -277,14 +268,12 @@ public protocol MediaSource: Sendable {
     /// [mediaIds] 里哪些此刻还在照片库里（**不看范围**）。nil = 读不出来（调用方当「不知道」，不许当「全都没了」）。
     func existingIds(_ mediaIds: [String]) async throws -> Set<String>?
 
-    /// G 是否可信到「G 以下不会漏照片」。false 时每个对账轮都扫一遍范围（#904）。
-    /// PhotoKit：`PHPersistentChangeToken` 不绑定图库，跨库可能不报错地错位，而 PhotoKit 没有可用的图库标识可比
-    /// （查证见 06-ios-variants O-03）——所以 PPassMedia 报 false，这是常态，不是待办。
+    /// G 是否可信到「G 以下不会漏照片」；PHPersistentChangeToken 无法绑定图库且无可靠图库标识，故为 false，每轮对账扫范围。
     var preciseDiscovery: Bool { get }
 }
 
 extension MediaSource {
-    /// 默认失败关闭：说不清就当不精确（多扫一遍只费元数据读，漏照片是丢备份）。
+    /// 默认失败关闭：不确定时按不精确处理以免漏备份。
     public var preciseDiscovery: Bool { false }
 }
 
@@ -295,29 +284,19 @@ public enum ImportResult: Equatable, Sendable {
     case imported(contentHash: String, sizeBytes: Int64)
     /// 照片库还列着、原图读不到（被删）。
     case sourceMissing
-    /// #311 D4：iCloud 优化存储下原图不在本机，**因为网络**拉不下来——暂时性，不计失败预算。
-    /// 资源确实不可得（不是网络问题）要抛错，由引擎当单张失败计次。
+    /// iCloud 优化存储下原图不在本机且网络拉取失败（暂态，不计失败预算）；非网络错误应抛错。
     case originalUnavailable(reason: String)
-    /// #911：手机本地空间不足，取原图的临时文件写不下（PhotoKit 3305 / 写盘 ENOSPC）。不是这张照片的问题，
-    /// 不计失败预算，整体等待。
+    /// 本机空间不足导致临时文件写不下，不计失败预算、整体等待。
     case localStorageFull(reason: String)
 }
 
-/// 原图 → 手机侧 iroh store（FFI）。导入与供数分两步：先拿 hash 建 order，再用这张 order 的 lease 供数。
+/// 原图 → 手机侧 iroh store。导入与供数分两步：先取 hash 建 order，再凭 lease 供数。
 public protocol MediaImporter: Sendable {
-    /// iOS：经 PHAssetResourceManager（`isNetworkAccessAllowed = true`）取原始字节到临时目录、算哈希、导入；
-    /// 临时文件由实现负责清理。只在备份轮内被调用（天然受 Wi‑Fi / 电量约束）。
-    ///
-    /// **取消契约**：必须响应 Task 取消——停掉进行中的下载（`cancelDataRequest`）、删掉临时文件、抛 `CancellationError`。
-    /// 不响应的话，暂停 / 断网要等整段 iCloud 下载（大视频是 GB 级）结束才生效。
-    /// **归因契约**：只有能判定是网络造成的拉取失败（如 NSURLErrorDomain 的断网 / 超时）才返回 `.originalUnavailable`；
-    /// 归因错了会让队头这张一直卡住后面的照片（它既不计次也不推进 G）。资源确实不可得要抛错。
-    /// **进度契约**（#1092）：原图要从 iCloud 下载时，经 [onFetch] 回报（先报一次 `fromICloud = true`，之后带进度）；
-    /// 本机原图不必回报。可在任意线程调用。
+    /// 拉取原始字节导入；必须响应 Task 取消（取消下载、删临时文件、抛 CancellationError）；
+    /// 仅明确的网络错误才返回 `.originalUnavailable`；从 iCloud 下载时经 [onFetch] 回报进度。
     func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
 
-    /// #1272：导入一张手选的照片（系统选择器的 itemProvider，不是照片库里的 asset）。只在这张轮到时才读，读完临时文件由实现负责。
-    /// 默认实现抛错（没有手选这件事的导入器 / 测试用的假导入器）。
+    /// 导入手选图片（system picker itemProvider），仅轮到该项时读取并负责清理临时文件。
     func importPicked(_ item: PickedItem) async throws -> ImportResult
 
     /// 这份内容不再需要（桌面已有、放弃这一张、这一轮走不完）。幂等、不许抛。
@@ -338,7 +317,7 @@ public struct DeliveryRequest: Equatable, Sendable {
     public let pairingId: String
     public let contentHash: String
     public let details: MediaDetails
-    /// #1272：`"picked"` = 手选；nil = 自动备份（不上线）。
+    /// `"picked"` = 手选；nil = 自动备份。
     public let source: String?
 
     public init(orderId: Int64, pairingId: String, contentHash: String, details: MediaDetails, source: String? = nil) {
@@ -352,7 +331,7 @@ public struct DeliveryRequest: Equatable, Sendable {
     public var leaseToken: String { leaseTokenFor(orderId) }
 }
 
-/// 一次传输的结局（#410 / #415 裁决 3 / #413 契约 §5）。
+/// 一次传输的结局。
 public enum DeliveryOutcome: Equatable, Sendable {
     case confirmed(CompletionReceipt)
     /// 原图没了 / 供数时内容变了：源已删，不计失败。
@@ -364,15 +343,11 @@ public enum DeliveryOutcome: Equatable, Sendable {
     /// 桌面自身的问题：退出循环，不计次数，原因带回手机显示。
     case peerFailure(PeerFailureKind, code: String)
     case pairingLost
-    /// #1069：协议版本不兼容。退出循环，不计次数，不动配对，提示更新哪一端。
+    /// 协议版本不兼容：退出循环，不计次数，不动配对，提示更新。
     case versionMismatch(OutdatedSide)
 }
 
-/// 传输端口。
-///
-/// 取消（Task cancel：暂停 / 执行时间被收回 / 断网）时实现必须：停掉原生传输 → 同步、有界（约 3 秒）地发
-/// `flow.suspend`（桌面保持 grant active、半截受保护）→ 再抛 `CancellationError`。**取消绝不发 `flow.cancel`**；
-/// 丢弃半截只走显式的 [discardPartial]。
+/// 传输端口；取消时先停原生传输再发 `flow.suspend`（绝不发 `flow.cancel`）后抛 `CancellationError`。
 public protocol ItemDelivery: Sendable {
     /// 一轮传输的会话：持有执行租约期间整轮共用一条推送订阅，[body] 返回（或被取消）时关掉。
     func session<T>(_ body: () async throws -> T) async throws -> T
@@ -392,7 +367,7 @@ public enum ProbeResult: Equatable, Sendable {
     case reachable(advertisedPairingId: String?, health: DesktopHealth?, capabilities: Set<String>)
     case unreachable
     case pairingLost
-    /// #1069：握手（hello）发现版本不兼容——不申请租约、不发起传输。
+    /// 握手发现版本不兼容，不申请租约也不发起传输。
     case versionMismatch(OutdatedSide)
 }
 
@@ -421,8 +396,7 @@ public protocol ExecutionLease: AnyObject, Sendable {
     func renew()
     func update(_ status: LoopStatus)
     func release()
-    /// #958：当前只有短任务窗口开着（前台 / 宽限期 / 长任务都没开）。引擎据此不处理视频（20 秒内读不完，被打断要从头重来）。
-    /// 每张开始前读取。默认 false（不改协议的线上格式，只是引擎本地的取件策略）。
+    /// 当前仅短任务窗口开启时只处理照片、跳过视频（避免 20 秒内读不完被迫重来）。
     var photosOnly: Bool { get }
 }
 
@@ -430,12 +404,12 @@ extension ExecutionLease {
     public var photosOnly: Bool { false }
 }
 
-/// 条件不满足时登记的唤醒。引擎只经 [wakePlanOf] 决定登记哪一种。
+/// 条件不满足时登记的唤醒，引擎按 [wakePlanOf] 决策。
 public protocol WakeScheduler: AnyObject, Sendable {
-    /// 探测梯：4 个一次性唤醒，退避 10 / 20 / 40 / 80 分钟。iOS 上由 BGTaskScheduler 尽力兑现（#340）。
+    /// 探测梯（10 / 20 / 40 / 80 分钟一次性唤醒）。
     func scheduleUnreachableProbes()
     func cancelUnreachableProbes()
-    /// 条件不满足：一个带相应约束（Wi‑Fi / 电量）的一次性唤醒。
+    /// 条件不满足：带对应约束（Wi‑Fi / 电量）的一次性唤醒。
     func scheduleWhenConditionsMet(_ reason: WaitReason)
 }
 
@@ -448,8 +422,7 @@ public struct CurrentItem: Equatable, Sendable {
     public let totalBytes: Int64
 }
 
-/// 取原图这一段（#1092）：导入在建 order 之前，还没有 [CurrentItem]。首页按这一项显示，不跑「没有新数据」计时
-/// ——从 iCloud 下载原图期间没有字节流向桌面是正常的。引擎的停滞判据从交付开始算，也不含这一段。
+/// 取原图阶段视图项：建 order 之前使用，不触发停滞计时（iCloud 拉取期间无字节外发属正常）。
 public struct FetchingItem: Equatable, Sendable {
     public let mediaId: String
     public let fileName: String
@@ -495,7 +468,7 @@ public struct EngineView: Equatable, Sendable {
     public var pending: Int = 0
     public var doneThisRound: Int = 0
     public var current: CurrentItem?
-    /// 正在取原图的这一张（#1092）；与 [current] 不会同时有值。
+    /// 正在取原图的项，与 [current] 互斥。
     public var fetching: FetchingItem?
     public var desktopHealth: DesktopHealth?
 }
@@ -507,7 +480,7 @@ public struct RemainingSnapshot: Sendable {
     let targets: [SkipTarget]
 }
 
-/// AUDIT-01：长期审计事件的种类（与 Android / daemon 同名）。
+/// 长期审计事件种类。
 public enum AuditKinds {
     public static let roundFinished = "flow.round.finished"
     public static let roundControlled = "flow.round.controlled"

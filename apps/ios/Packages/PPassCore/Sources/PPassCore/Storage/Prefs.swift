@@ -1,25 +1,9 @@
-// #338：意图与偏好的小文件 store，逐个对位 Android（apps/android/.../backup/）。
-// 文件名、字段名、默认值、损坏时的处置照 Android **代码**（不照注释）：
-//
-// | iOS                       | Android 对位                 | 文件                          | 损坏 / 缺失时             |
-// |---------------------------|-----------------------------|-------------------------------|--------------------------|
-// | AutoBackupPrefs           | AutoBackupPrefs.kt          | auto_backup_prefs.json        | autoEnabled=false，userRequested=nil |
-// | BackupSettings            | BackupSettings.kt           | backup-settings.json          | wifiOnly=true            |
-// | NotifyOnFailurePrefs      | NotifyOnFailurePrefs.kt     | notify_on_failure_prefs.json  | enabled=false（#1262）   |
-// | BackgroundBackupOfferPrefs | （#1263，与 Android 同名）    | background_backup_offer.json  | dismissed=false          |
-// | PendingFullPhotoAccessPrefs | （#1323，iOS 特有）          | pending_full_photo_access.json | pending=false           |
-// | OnboardedDesktopsStore    | OnboardedDesktopsStore.kt   | onboarded_desktops.json       | 空集（失败关闭：按新电脑走） |
-// | SentinelStore             | SentinelStore.kt            | sentinel.json                 | 全 0                     |
-// | BackupScopeStore          | BackupScopeStore.kt         | backup_scope[-<nodeId>].json  | nil（= 一张都不在范围内）  |
-//
-// 不移植（Android 已退役，见 DisconnectStateManifest 的 RETIRED 行）：PausePrefs、ConfirmedStore、HashCache、
-// ReuploadQueue、WatermarkStore、BackupAttemptStore、WhitelistNudgeStore。暂停标志在 [FlowControlStore]。
+// 意图与偏好的小文件 JSON store 集合；损坏或缺失时均按默认值兜底（并记录日志）。
 import Foundation
 
 // MARK: - AutoBackupPrefs
 
-/// 自动备份开关：只拥有「是否允许自动唤醒」这一条策略事实（MOB-65）。
-/// [enabled] 是生产者的实际状态；[requested] 是用户的明确意图——断开时停生产者、留意图（MOB-93）。
+/// 自动备份开关：[enabled] 为生产者当前状态，[requested] 为用户明确意图（断开时停生产者、留意图）。
 public final class AutoBackupPrefs: @unchecked Sendable {
     public static let fileName = "auto_backup_prefs.json"
     private let url: URL
@@ -68,16 +52,16 @@ public final class AutoBackupPrefs: @unchecked Sendable {
         try JSONFile.write(s, url)
     }
 
-    /// 意图与生产者一次落盘（对位 Android `AutoBackupPrefs.set`，#1039）：写失败时盘上不会停在半截。
+    /// 意图与生产者一次原子落盘。
     public func set(requested: Bool, enabled: Bool) throws {
         JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
         try JSONFile.write(State(autoEnabled: enabled, userRequested: requested), url)
     }
 
-    /// 用户在设置页 / 首页引导卡的选择：意图与生产者同值，一次落盘（对位 Android `enableAutoBackup` / `disableAutoBackup` 的写盘部分）。
+    /// 用户开关选择：意图与生产者同值落盘。
     public func setUserChoice(_ on: Bool) throws { try set(requested: on, enabled: on) }
 
-    /// MOB-93：断开 / 配对变化——**停生产者，留意图**（对位 `suspendAutoBackupForPairingChange`）。
+    /// 断开或配对变化：停生产者、保留用户意图。
     public func suspendForPairingChange() throws {
         JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
         try setRequested(requested())
@@ -86,10 +70,8 @@ public final class AutoBackupPrefs: @unchecked Sendable {
 }
 
 extension AutoBackupPrefs {
-    /// 配对成功后的后台意图（#982；对位 Android：以前连过的电脑 → `restoreAutoBackupAfterRepair` 按意图恢复；
-    /// 换新电脑 → `setRequested(false)`，由首页引导卡让用户重新选，#1263）。
-    /// iOS 没有 App 内申请「后台执行」的系统框（后台 App 刷新只能用户在系统设置里开），所以恢复时不因它而挂起，
-    /// 关着的情况由设置页告示说明（AppModel.backgroundNotice）——见 06-ios-variants「后台备份默认值与完成页」。
+    /// 配对成功后的后台意图：已知电脑按原意图恢复，新电脑重置为未请求以让用户重新选择。
+    /// iOS 无法在 App 内申请系统「后台刷新」权限，故不因未开启而挂起恢复（由设置页告示提示）。
     public func applyOnPairing(knownDesktop: Bool) throws {
         guard knownDesktop else { try setRequested(false); return }
         if AutoBackupResume.decide(userRequested: requested(), backgroundAuthorized: true) == .enable { try setEnabled(true) }
@@ -136,8 +118,8 @@ public final class BackupSettings: @unchecked Sendable {
 
 // MARK: - NotifyOnFailurePrefs
 
-/// 设置页「需要处理时通知我」（#130）。#1262 起默认关：onboarding 不再申请通知，用户在设置里打开时才申请。
-/// 老用户升级保持原状态：首次启动由 [initIfAbsent] 把当时生效的值落盘（老用户 = 开，那时的默认值），之后只认文件。
+/// 设置页「需要处理时通知我」，默认关（仅在设置页打开时申请通知权限）。
+/// 首次启动由 [initIfAbsent] 为老用户写入默认值（开），之后只认落盘文件。
 public final class NotifyOnFailurePrefs: @unchecked Sendable {
     public static let fileName = "notify_on_failure_prefs.json"
     private let url: URL
@@ -174,8 +156,7 @@ public final class NotifyOnFailurePrefs: @unchecked Sendable {
 
 // MARK: - BackgroundBackupOfferPrefs
 
-/// 首页「开启后台备份」引导卡（#1263：onboarding 不再问后台备份，改在首页引导）。卡片一直显示，直到用户开启后台备份，
-/// 或点「不用了」手动关掉——「关掉过」记在这里。缺失 / 损坏 = 没关过。
+/// 首页「开启后台备份」引导卡是否被用户手动关闭（缺失或损坏视为未关闭）。
 public final class BackgroundBackupOfferPrefs: @unchecked Sendable {
     public static let fileName = "background_backup_offer.json"
     private let url: URL
@@ -204,9 +185,7 @@ public final class BackgroundBackupOfferPrefs: @unchecked Sendable {
 
 // MARK: - PendingFullPhotoAccessPrefs
 
-/// #1323（iOS 特有，Android 无对位）：部分照片权限下点了开自动备份、被带去系统设置改成「所有照片」，这一步还没接着走完。
-/// iOS 在系统设置里改照片权限会结束 App 进程，只放内存会丢，所以落盘；回到前台或冷启动读到就按真实权限接着走、随即清掉。
-/// 不是开关的存值，只记「还有一步没走完」。缺失 / 损坏 = 没有。
+/// 部分照片权限下开启自动备份后前往系统设置改为「所有照片」的未完成接力标记（因改权限会终止进程需落盘，冷启动/回前台读取后清除）。
 public final class PendingFullPhotoAccessPrefs: @unchecked Sendable {
     public static let fileName = "pending_full_photo_access.json"
     private let url: URL
@@ -232,8 +211,7 @@ public final class PendingFullPhotoAccessPrefs: @unchecked Sendable {
 
 // MARK: - OnboardedDesktopsStore
 
-/// 「这台电脑以前连过吗」的唯一事实来源（MOB-114）。只增不减；断开、配对失效都不碰。
-/// 损坏 = 空集 = 按新电脑走 onboarding：宁可多问一次，不许把新电脑当旧电脑静默继承后台备份意图。
+/// 记录已走过 onboarding 的电脑 nodeId（只增不减）；损坏视为空集，避免新电脑静默继承后台备份意图。
 public final class OnboardedDesktopsStore: @unchecked Sendable {
     public static let fileName = "onboarded_desktops.json"
     private let url: URL
@@ -244,7 +222,7 @@ public final class OnboardedDesktopsStore: @unchecked Sendable {
         self.logger = logger
     }
 
-    /// initialized：onboarding 闸门（2026-11-03 判断 A）升级后的一次性补记做过没有；老文件没有这个字段 = 没做过。
+    /// initialized：是否已做过一次性历史补记（老文件缺此字段视为未做）。
     private struct State: Codable { var nodeIds: [String]; var initialized: Bool? }
 
     private func load() -> Set<String> {
@@ -257,7 +235,7 @@ public final class OnboardedDesktopsStore: @unchecked Sendable {
         return JSONFile.read(State.self, url, logger: logger)
     }
 
-    /// 新版本写下的文件一律带「已初始化」：判断 A 的补记只在升级后第一次启动做。
+    /// 新写入文件一律标记 initialized，保证补记只在升级后首次启动执行。
     private func write(_ ids: Set<String>) throws {
         try JSONFile.write(State(nodeIds: ids.sorted(), initialized: true), url)
     }
@@ -281,12 +259,8 @@ public final class OnboardedDesktopsStore: @unchecked Sendable {
         try write(ids)
     }
 
-    /// onboarding 闸门（2026-11-03 判断 A，对位 Android `OnboardedDesktopsStore.initIfAbsent`）：升级后第一次启动，按现状给
-    /// **当时配着的那台**补记一次，之后不再补。每次进照片页都补的话，一台从没连过的新电脑经 MOB-92 一次性认领拿到老的全局范围，
-    /// 范围非空，就被误记成「连过」。
-    /// - 没做过（文件不存在、或老文件没有 `initialized`）：有配对、没记录、`scopeNonEmpty` → 补记；然后落「已初始化」。返回这次有没有补记。
-    /// - 文件读不出来：按已初始化处理，不补（和「损坏 = 空集 = 多问一次」同方向）。
-    /// - `scopeNonEmpty` 惰性：不补的情况下不读范围（读范围会触发认领）。
+    /// 升级后首次启动一次性补记当前已配对且非空范围的桌面；文件损坏时按已初始化处理，不补记。
+    /// [scopeNonEmpty] 惰性求值，不需补记时不读取范围（以免触发全局范围一次性认领）。
     @discardableResult
     public func initIfAbsent(daemonNodeId: String?, scopeNonEmpty: () -> Bool) throws -> Bool {
         JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
@@ -302,8 +276,8 @@ public final class OnboardedDesktopsStore: @unchecked Sendable {
     }
 }
 
-/// 连回的是不是以前连过的那台：走完过 onboarding，**并且这台**桌面的相册范围还在（MOB-92）。
-/// [scopeNonEmpty] 惰性：标记不在就不读范围（读范围会触发一次性认领）。
+/// 判断是否为已知桌面：走过 onboarding 且该桌面的备份范围仍在。
+/// [scopeNonEmpty] 惰性求值，未走过 onboarding 时不读范围以免触发一次性认领。
 public func isKnownDesktop(_ store: OnboardedDesktopsStore, daemonNodeId: String, scopeNonEmpty: () -> Bool) -> Bool {
     store.wasOnboarded(daemonNodeId) && scopeNonEmpty()
 }
@@ -378,10 +352,8 @@ public final class SentinelStore: @unchecked Sendable {
 
 // MARK: - BackupScopeStore
 
-/// 备份范围（选了哪些相册 + 时间档，#1263）——**每台桌面一份**（MOB-92）。相册 id 是 PHAssetCollection 的 localIdentifier。
-///
-/// 未配对（nodeId 为空）时读写全局那一份 `backup_scope.json`；第一台来取范围的桌面**复制**认领它一次并盖章，
-/// 之后连上的新桌面不再继承（Android `decideAdoption` 的同一判据）。
+/// 备份范围（已选相册 + 时间档），按桌面 nodeId 隔离存储。
+/// 未配对时读写全局文件 `backup_scope.json`；首台配对桌面会复制认领一次并盖章，后续新桌面不再继承。
 public final class BackupScopeStore: @unchecked Sendable {
     public static let legacyName = "backup_scope"
     private let directory: URL
@@ -412,7 +384,7 @@ public final class BackupScopeStore: @unchecked Sendable {
         var bucketIds: [String]?
         var knownBucketIds: [String]?
         var adoptedBy: String?
-        /// #1263「从今天起」的起点（unix ms）；nil = 全部（含 #1263 之前保存的文件）。
+        /// 「从今天起」的起点（unix ms）；nil = 全部。
         var sinceMs: Int64?
 
         enum CodingKeys: String, CodingKey {
@@ -449,12 +421,12 @@ public final class BackupScopeStore: @unchecked Sendable {
         return load(url)
     }
 
-    /// 选中的相册。nil = 从未保存过范围——**不是**「全部」：引擎把 nil 与空集都当成一张都不在范围内（MOB-40）。
+    /// 选中的相册；nil 表示从未保存过范围（引擎将 nil 与空集均视为无范围）。
     public func selectedBucketIds() throws -> Set<String>? {
         try current().bucketIds.map(Set.init)
     }
 
-    /// MOB-02：最近一次保存范围时看到的全部相册；不在里面的相册在选择页标「新」、默认不勾。
+    /// 最近一次保存范围时可见的全部相册，用于识别新相册（默认不勾）。
     public func knownBucketIds() throws -> Set<String>? {
         try current().knownBucketIds.map(Set.init)
     }

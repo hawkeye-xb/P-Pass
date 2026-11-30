@@ -1,4 +1,4 @@
-// #1152：「保存到相册」去重记录在存储根里（不进备份、断开清掉），旧 UserDefaults 键启动时删。
+// 「保存到相册」去重记录与旧 UserDefaults 键清理测试。
 import Foundation
 import XCTest
 @testable import PPassCore

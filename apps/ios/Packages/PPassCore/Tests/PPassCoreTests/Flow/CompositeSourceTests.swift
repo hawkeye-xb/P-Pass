@@ -1,5 +1,4 @@
-// #1731 卡 3：Composite 的合同测试（卡 1 钉死的 presence 契约在此落地）。
-// 反证说明在每条注释；用 test double 直接构造「一个来源不可信」的场景。
+// CompositeMediaSource / CompositeImporter 契约测试（presence 合并、路由与广播 release）。
 import XCTest
 @testable import PPassCore
 

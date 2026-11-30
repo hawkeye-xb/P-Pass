@@ -2,11 +2,11 @@ import XCTest
 import Photos
 @testable import PPassMedia
 
-/// IOS-08（#314）相册枚举的取舍与口径。真 PhotoKit 上的同一组形状见 IntegrationHost/Tests/AlbumEnumerationIT.swift。
+/// 相册枚举的取舍与口径测试。
 final class AlbumCatalogTests: XCTestCase {
     private func date(_ seconds: TimeInterval) -> Date { Date(timeIntervalSince1970: seconds) }
 
-    // MARK: 卡面验收 5：空相册、无名相册、仅视频相册三种形状
+    // MARK: 空相册、无名相册、仅视频相册
 
     func testEmptyAlbumIsListedWithZeroCountAndNoCover() {
         let lib = FakePhotoLibrary()
@@ -52,7 +52,7 @@ final class AlbumCatalogTests: XCTestCase {
         XCTAssertEqual(album.coverAssetId, "v-new")
     }
 
-    // MARK: 卡面验收 3：封面 = 相册内最新一项
+    // MARK: 封面 = 相册内最新一项
 
     func testCoverIsNewestByCreationDateNotAlbumOrder() {
         let lib = FakePhotoLibrary()
@@ -64,7 +64,7 @@ final class AlbumCatalogTests: XCTestCase {
         XCTAssertEqual(AlbumCatalog(library: lib).listAlbums()[0].coverAssetId, "newest")
     }
 
-    // MARK: 卡面验收 4：「已隐藏」「最近删除」不得出现在可选范围里
+    // MARK: 排除「已隐藏」「最近删除」与系统不可选集合
 
     func testHiddenRecentlyDeletedAndOtherSystemCollectionsAreNeverSelectable() {
         let lib = FakePhotoLibrary()
@@ -144,7 +144,7 @@ final class AlbumCatalogTests: XCTestCase {
         XCTAssertEqual(AlbumCatalog(library: lib).listAlbums().map(\.id), ["kept"])
     }
 
-    // MARK: 范围计数口径（README 差异 ①）
+    // MARK: 范围计数口径（并集去重）
 
     func testScopeCountIsUnionNotSumOfAlbumCounts() {
         let lib = FakePhotoLibrary()
@@ -189,7 +189,7 @@ final class AlbumCatalogTests: XCTestCase {
         XCTAssertEqual(AlbumScope(library: lib).assetIdentifiers(inAlbums: ["mixed"]), ["p"])
     }
 
-    // MARK: #1949 大批量相册：一次批量统计、0 次逐 id 回退
+    // MARK: 大批量相册：一次批量统计、0 次逐 id 回退
 
     /// 80 个可选相册规模下，`listAlbums()` 只调 1 次批量 `collectionSummaries(matching:)`，
     /// 不回退逐 id `summary(ofCollection:)`；不可选集合被提前过滤、连统计都不查。

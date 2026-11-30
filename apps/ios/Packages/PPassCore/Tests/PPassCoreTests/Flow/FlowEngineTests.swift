@@ -1,5 +1,4 @@
-// #891：Android `C413EngineTest` 逐条的 Swift 版（同名语义、同样的反证说明）。
-// 真实的 FlowEngine + 真实的 SQLiteOrderStore + FakeMedia；导入、传输、租约、调度、桌面探测是计数的假端口。
+// FlowEngine 核心状态机与取件优先级测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -8,8 +7,7 @@ final class FlowEngineTests: XCTestCase {
 
     // MARK: 取件优先级
 
-    // 固定优先级：遗留续传 → 对账扫描（G 以下）→ 新照片（G 之后）→ 对账补传（待传输 / 失败重试）。
-    // 反证：pickNext 把 discoveryStep 挪到 scanStep 之前 → 顺序变成 1, 3, 2, …，红。
+    // 固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试）。
     func testPickOrderIsLegacyThenScanThenNewThenReuploadsAndRetries() async throws {
         let rig = try Rig()
         let legacy = rig.photo(1, generation: 1)
@@ -34,7 +32,7 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(pending, 0)
     }
 
-    // 失败重试只在对账轮；待传输（补传）任何一轮都取。反证：非对账轮也把 FAILED 放进来源 → MEDIA_CHANGE 这一轮就重传了，红。
+    // 失败重试仅在对账轮执行；待传输任何一轮都取。
     func testFailedRowsAreRetriedOnlyByAReconcileRound() async throws {
         let rig = try Rig()
         let failed = rig.photo(5, generation: 4)
@@ -52,8 +50,7 @@ final class FlowEngineTests: XCTestCase {
 
     // MARK: G 只由新照片推进
 
-    // O-12：已有 order（遗留续传）提交不推进 G——否则 G 被它推高，跳过中间还没取到的新照片。
-    // 反证：已有 order 的 Progress 带上 lookup 的位置 → #2 开始时 G 已经跳到 10，红。
+    // 已有 order（遗留续传）提交不推进 G。
     func testCommittingAnExistingOrderNeverMovesGPastANewPhoto() async throws {
         let rig = try Rig()
         let legacy = rig.photo(1, generation: 10)
@@ -70,7 +67,7 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(try rig.state(2), .confirmed)
     }
 
-    // 扫描来源提交只推进 S，不推进 G；新照片提交推进 G。反证：progressOf(scan) 也带位置 → #3 开始时 G ≠ 30，红。
+    // 扫描提交只推进 S，新照片提交推进 G。
     func testAReconcileScanCommitMovesSAndLeavesGToNewPhotos() async throws {
         let rig = try Rig()
         try rig.advanceG(30)

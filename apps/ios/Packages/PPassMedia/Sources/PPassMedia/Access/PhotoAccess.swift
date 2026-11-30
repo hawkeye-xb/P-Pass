@@ -1,8 +1,7 @@
 import Foundation
 import Photos
 
-/// 相册授权的档位（IOS-10）。对位 Android `MediaAccess`（FULL / PARTIAL / NONE），iOS 多两档：
-/// 还没问过（`notDetermined`，可以直接弹系统授权框），以及受设备管理限制（`restricted`，用户自己在设置里也改不了）。
+/// 相册授权档位。
 public enum PhotoAccessLevel: String, Equatable, Sendable, CaseIterable {
     case notDetermined
     case full
@@ -10,8 +9,7 @@ public enum PhotoAccessLevel: String, Equatable, Sendable, CaseIterable {
     case denied
     case restricted
 
-    /// **只认 `authorizationStatus(for: .readWrite)` 的结果。** 旧 API `authorizationStatus()`（不带 level）在部分授权下返回
-    /// `.authorized`（模拟器实测：limited 档 readWrite=4、旧 API=3），用它会把部分授权当成完整授权，重演 MOB-94 的「假 0/0 + 都存好了」。
+    /// 必须使用 `authorizationStatus(for: .readWrite)`；旧无参 `authorizationStatus()` 在部分授权下会误报 `.authorized`。
     public init(readWriteStatus status: PHAuthorizationStatus) {
         switch status {
         case .authorized: self = .full
@@ -51,7 +49,7 @@ public enum PhotoAccessAction: String, Equatable, Sendable {
     case openAppSettings
 }
 
-/// 首页告示的文案 key 与动作。文案本身由 i18n 线落进 assets/i18n（本包不写文案，README 里列了建议文案，改前给用户确认）。
+/// 首页告示文案 key 与动作（具体文案在 assets/i18n）。
 public struct PhotoAccessNotice: Equatable, Sendable {
     public let titleKey: String
     public let bodyKey: String
@@ -60,18 +58,14 @@ public struct PhotoAccessNotice: Equatable, Sendable {
     public let actionKey: String?
 }
 
-/// 授权档位 → 首页该怎么表达（IOS-10，沿用 MOB-02 / MOB-94 的结论，不重新讨论）。
-///
-/// 定调（2026-09-21）：部分授权**不是要支持的形态**，UI 只负责把用户引导到完整授权，不为它设计降级功能。
-/// 拿不到完整权限时，首页**不显示**备份进度数字（不出假 0/0），**不盖**「都存好了」的章。
+/// 授权档位对应的首页表达：非完整授权时不显示进度数字、不盖「都存好了」章，只引导获取完整授权。
 public struct PhotoAccessPresentation: Equatable, Sendable {
     public let level: PhotoAccessLevel
-    /// 首页能不能显示「M / N 张已回家 · 待备份 K」这类数字。只有完整授权时为真。
+    /// 是否允许显示备份进度数字（仅完整授权为真）。
     public let showsBackupCounts: Bool
-    /// 能不能盖「都存好了」的章。只有完整授权时才**可能**为真（其他闸门由首页自己再判）。
+    /// 是否允许显示「都存好了」印章（仅完整授权下可为真）。
     public let allowsAllBackedUpStamp: Bool
-    /// 能不能把系统后台上传通道（`PHAssetResourceUploadJob`）当作可用。`PHPhotoLibrary.h` 写明要有完整相册权限。
-    /// 后台上传本轮不做（IOS-15 挂起），这里只把「部分授权下它整个不可用」这件事表达出来。
+    /// `PHAssetResourceUploadJob` 系统后台上传通道是否可用（需完整权限）。
     public let backgroundUploadPossible: Bool
     /// 首页告示；完整授权时为 nil。
     public let notice: PhotoAccessNotice?
@@ -97,7 +91,7 @@ public struct PhotoAccessPresentation: Equatable, Sendable {
         }
     }
 
-    /// 文案 key。命名沿 assets/i18n 的点分风格；落文案前与 i18n 线核对，不在本包里写死文字。
+    /// 文案 key（具体文本由 assets/i18n 提供）。
     public enum Keys {
         public static let limitedTitle = "photo_access.limited.title"
         public static let limitedBody = "photo_access.limited.body"

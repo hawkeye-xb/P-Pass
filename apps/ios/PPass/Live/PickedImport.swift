@@ -3,11 +3,10 @@ import Photos
 import PPassCore
 import UniformTypeIdentifiers
 
-/// #1272 B：有限访问时用户在系统框里允许的那些照片（相册里的 asset）。传法同手选：轮到时才取原图，不复制整批。
+/// 有限访问时用户允许的相册照片句柄，轮到传输时再取原图。
 struct PHAssetPayload: PickedPayload, @unchecked Sendable {
     let localIdentifier: String
 
-    /// 系统此刻允许 P-Pass 看到的静态图片（有限访问下只含用户允许的）。
     static func allowedImages() -> [(fileName: String, mimeType: String, payload: PickedPayload)] {
         let result = PHAsset.fetchAssets(with: .image, options: nil)
         var out: [(fileName: String, mimeType: String, payload: PickedPayload)] = []
@@ -21,13 +20,12 @@ struct PHAssetPayload: PickedPayload, @unchecked Sendable {
     }
 }
 
-/// #1272 挑几张传：PHPicker 给回的一张。`NSItemProvider` 只在本进程存活期间有效，所以只存句柄、不复制照片；
-/// 轮到这一张时才 `loadFileRepresentation`（系统给的临时文件在回调结束就删，所以在回调里立刻拷到 App 自己的临时目录）。
+/// PHPicker 选中的项：`NSItemProvider` 仅在本进程内有效，轮到时再拷出临时文件（系统临时文件在回调返回后即删除）。
 struct PHPickedPayload: PickedFilePayload, @unchecked Sendable {
     let provider: NSItemProvider
     let type: UTType
 
-    /// 这张的文件名与 MIME（选择器不给 assetIdentifier，也没有拍摄时间）。只接受照片或视频。
+    /// 选择器不提供 assetIdentifier 与拍摄时间；只接受照片或视频。
     static func describe(_ provider: NSItemProvider, index: Int) -> (name: String, mime: String, payload: PickedPayload)? {
         let types = provider.registeredTypeIdentifiers.compactMap { UTType($0) }
         guard let type = types.first(where: { $0.conforms(to: .image) || $0.conforms(to: .movie) }) else { return nil }

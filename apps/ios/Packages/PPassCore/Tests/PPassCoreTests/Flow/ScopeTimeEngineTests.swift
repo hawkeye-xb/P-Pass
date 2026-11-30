@@ -1,5 +1,4 @@
-// #1263：时间档在真引擎上的效果。范围仍只是查询条件（#413 裁定 8）：键里带拍摄时刻，引擎经注入的 inScope 判断，
-// 扫描 / 发现 / 已落库的行走同一个判断。
+// 时间档在 FlowEngine 中的过滤测试（扫描 / 发现 / 已落库订单共用 inScope）。
 import XCTest
 @testable import PPassCore
 
@@ -15,8 +14,7 @@ final class ScopeTimeEngineTests: XCTestCase {
 
     private func key(_ capturedAtMs: Int64) -> String { ScopeKey.encode(albums: ["R"], capturedAtMs: capturedAtMs) }
 
-    /// 默认「从今天起」：以前的照片不传，今天之后新增的传；改成「全部」走 SCOPE_ADDED 补扫，以前的照片补传。
-    /// 反证：把 `ScopeKey.inTime` 恒返回 true，第一段就会传 1、2，红。
+    /// 默认「从今天起」跳过以前的照片，改成「全部」后经 SCOPE_ADDED 补传。
     func testFromTodaySkipsOlderPhotosAndAllBackfillsThem() async throws {
         let since = Locked(BackupSince.since(ms: today))
         let rig = try rig(since: since)
@@ -40,8 +38,7 @@ final class ScopeTimeEngineTests: XCTestCase {
         XCTAssertEqual(pending, 0)
     }
 
-    /// 「全部 → 从今天起」：已经传完的留着不动；还没传的以前的照片不再传、从待办里消失；以后扩回来会自动回来。
-    /// 反证：把引擎取件处的 `inScope(order.bucketId)` 去掉，第一段会把 1 传出去，红。
+    /// 「全部 → 从今天起」：已确认保留，未传的旧照片不再传也不算待办。
     func testNarrowingToTodayDropsUnsentOlderPhotosButKeepsConfirmed() async throws {
         let since = Locked(BackupSince.all)
         let rig = try rig(since: since)

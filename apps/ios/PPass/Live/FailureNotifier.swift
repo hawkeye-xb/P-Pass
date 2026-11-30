@@ -46,8 +46,7 @@ extension UIApplication {
     }
 }
 
-/// 前台也照常展示（#1018，对位 Android 前台照常弹系统通知）：不设代理时，App 在前台发出的通知既不弹横幅也不进通知中心。
-/// 代理必须在启动早期设上（`PPassApp.init`）；通知中心对代理是弱引用，所以用常驻单例。
+/// 必须尽早安装到 UNUserNotificationCenter，否则前台发出的通知不会展示；弱引用故用单例。
 final class ForegroundNotificationPresenter: NSObject, UNUserNotificationCenterDelegate {
     static let shared = ForegroundNotificationPresenter()
 
@@ -57,13 +56,11 @@ final class ForegroundNotificationPresenter: NSObject, UNUserNotificationCenterD
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
         let id = notification.request.identifier
         completionHandler([.banner, .list, .sound])
-        // 展示与否最终由系统按用户的通知设置决定：把这几项一并记下，真机上「没看到」时据此区分是设置还是时机（#1018）。
         center.getNotificationSettings { st in
             AppLog.log("notify: \(id) presented in foreground (alert=\(st.alertSetting.rawValue) style=\(st.alertStyle.rawValue) center=\(st.notificationCenterSetting.rawValue) appState=\(UIApplication.sharedApplicationStateName))")
         }
     }
 
-    /// 点通知：系统已把 App 带到前台，首页自会按最新事实刷新；这里不做额外跳转（Android 点通知同样只是打开 App）。
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         AppLog.log("notify: \(response.notification.request.identifier) tapped")
@@ -71,16 +68,13 @@ final class ForegroundNotificationPresenter: NSObject, UNUserNotificationCenterD
     }
 }
 
-/// 失败本地通知（Android `DefinitiveEventNotices`，#130 / #981）：只发三类确定事件——配对失效、相册权限变差、
-/// 「后台 App 刷新」被关；「备份出问题」不发（#418）。触发与去重是 PPassCore 的纯判定 + 落盘状态，这里只负责发 / 撤。
-/// iOS 上通知只能在 App 有执行时间时发出（前台，或后台任务拉起的那一轮），这是平台限制，不是遗漏。
-/// #975：发之前读系统真实授权；未授权 / 开关关着不静默吞掉——不发（状态照常推进，同 Android，之后打开也不补发），每类事件只记一行日志。
+/// 失败本地通知：只发配对失效、相册权限变差、后台刷新被关三类确定事件（发前校验真实授权）。
 enum FailureNotifier {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var loggedUndeliverable: Set<NoticeEvent> = []
     nonisolated(unsafe) private static var loggedFacts: DefinitiveFacts?
 
-    /// 评估 → 先落盘 → 发 / 撤。幂等；落盘失败只记日志（App 内红卡 / 告示才是状态真相，通知是补充渠道）。
+    /// 评估并先落盘再去重发/撤；落盘失败只记日志，不发通知。
     static func evaluate(facts: DefinitiveFacts, notifyEnabled: Bool, store: DefinitiveNoticeStore, logger: CoreLogger) async {
         let auth = await SystemNotifications.authorization()
         let deliverable = notifyEnabled && NotifyToggle.canDeliver(auth)
@@ -89,7 +83,7 @@ enum FailureNotifier {
         catch { logger.log("notify: cannot persist definitive_notices.json (\(error)); not posting"); return }
 
         lock.lock()
-        // 判定输入变了才记一行（真机上据此对账「为什么发 / 没发」，#939）；配对代号不落日志。
+        // 判定输入变化时记录一次，配对代号不落日志
         if loggedFacts != facts {
             loggedFacts = facts
             logger.log("notify: facts mediaAccess=\(facts.mediaAccess) autoRuleOn=\(facts.autoRuleOn) hasUsableSource=\(facts.hasUsableSource) backgroundRequested=\(facts.backgroundRequested) backgroundRefresh=\(facts.backgroundRefresh) paired=\(facts.pairingId != nil) pairingLost=\(facts.pairingLost)")
@@ -97,7 +91,6 @@ enum FailureNotifier {
         for event in decision.undeliverable where loggedUndeliverable.insert(event).inserted {
             logger.log("notify: \(event.rawValue) not delivered, enabled=\(notifyEnabled) system authorization=\(auth)")
         }
-        // 发出去了或已恢复的事件，下次再不可送达时重新记一行。
         loggedUndeliverable.subtract(decision.post.map(\.event))
         loggedUndeliverable.subtract(decision.cancel)
         lock.unlock()
@@ -117,13 +110,11 @@ enum FailureNotifier {
             let id = notice.event.notificationIdentifier
             center.add(UNNotificationRequest(identifier: id, content: content, trigger: nil)) { error in
                 guard let error else { logger.log("notify: \(id) posted"); return }
-                // 状态已落盘，这一条不会自动补发；留日志，真机才能判定。
                 logger.log("notify: \(id) add failed: \(error)")
             }
         }
     }
 
-    /// 文案：配对失效 / 相册标题复用 Android 的 key，正文用 Android 通知专用的 key；iOS 说法不同的在 IOS.strings 里覆盖。
     private static func text(for notice: NoticeKind) -> (title: String, body: String) {
         switch notice {
         case .pairingLost:

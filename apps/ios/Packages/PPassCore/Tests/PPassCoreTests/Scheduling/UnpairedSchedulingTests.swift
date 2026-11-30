@@ -1,4 +1,4 @@
-// #1119：未配对时不再向系统挂后台任务；断开 / 被拒即清理时取消全部（长任务 + 短任务）。
+// 未配对后台任务门禁与断开全部取消测试。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -8,8 +8,7 @@ final class UnpairedSchedulingTests: XCTestCase {
         PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), isPaired: { paired.get() })
     }
 
-    /// 未配对：启动 / 回前台的重排、引擎登记的唤醒、短任务续挂，一概不提交。配对后恢复提交。
-    /// 反证：去掉 `resubmit` / `ensureShortScheduled` 里的 isPaired 判断，未配对段的断言红。
+    /// 未配对时不向系统提交任何后台任务，配对后恢复提交。
     func testNothingIsSubmittedWhileUnpaired() {
         let dir = TempDir()
         let submitter = RecordingSubmitter()
@@ -30,8 +29,7 @@ final class UnpairedSchedulingTests: XCTestCase {
         XCTAssertEqual(submitter.shorts.get().count, 1)
     }
 
-    /// 断开：计划文件删掉、系统请求全部取消（提交器的 cancelAll 同时撤长任务与短任务）；之后（已无配对）重排也不再提交。
-    /// 反证：`stop()` 不调 cancelAll，cancels 为 0，红。
+    /// 断开删除计划并取消所有长/短后台请求，之后重排不再提交。
     func testStopCancelsEverythingAndNothingComesBackAfterwards() {
         let dir = TempDir()
         let submitter = RecordingSubmitter()

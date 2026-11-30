@@ -1,13 +1,9 @@
-// #1731 本地授权目录来源：目录导入器（ADR §2 FolderImporter / §5 授权生命周期与读取）。
-// 按私有映射找到文件，在协调回调内打开句柄（用 newURL），经 provider import_media(path:fd:) 引用导入。
-// 引用没成立（预期 inline 之外的回退）按单张失败处理，不静默复制回退；scope 配对 start/stop；
-// 导入成功后为 provider 供数期保住根授权，release 时放掉（ADR：持有期覆盖 provider 实际需要）。
+// 本地授权目录导入器：在安全作用域和文件协调内打开句柄并按引用导入；非预期回退按单张失败处理，不静默复制。
 import Foundation
 import PPassCore
 import PPassTransport
 
 final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked Sendable {
-    /// 装配路由用：本来源的 sourceId。
     let folderSourceId: String
     private let registry: FolderRegistry
     private let sourceId: String
@@ -15,7 +11,7 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
     private let provider: NativeProvider
     private let logger: CoreLogger
     private let coordinator = NSFileCoordinator()
-    /// hash → 供数期授权令牌（provider 按引用在 serve 时还要读源文件）。release 时关掉。
+    /// 供数期根授权令牌：provider 按引用 serve 时仍需读源文件，release 时释放。
     private var heldScopes: [String: FolderScopeLease] = [:]
     private let heldLock = NSLock()
 
@@ -34,7 +30,6 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
             throw FolderImportError(reason: "mediaId not a folder id of source \(sourceId)")
         }
         guard let path = registry.relativePath(sourceId: sourceId, opaqueId: opaque) else {
-            // 映射里没有了：按源缺失处理（照片库里列着、原图读不到的同一口径）。
             return .sourceMissing
         }
         guard let record = registry.record(id: sourceId) else {
@@ -47,12 +42,12 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
             throw SourceUnavailable(reason: e.reason)
         }
         let target = root.url.appendingPathComponent(path)
-        // 每次文件打开都在各自的协调回调内完成，使用回调提供的 newURL；security scope 由根负责（不在子文件上重复开）。
+        // 在文件协调回调内用 newURL 打开句柄；安全作用域统一由根目录持有
         let imported: (hash: String, size: UInt64, byReference: Bool, fallback: String?) = try await FolderBookmarks.withScope(root.url) { _ in
             var lastError: Error?
             for _ in 0..<2 {
                 do {
-                    // 协调回调（同步）里只打开文件句柄；fd 在句柄关闭前有效，FFI 先 dup（#1126 契约）。
+                    // 同步协调回调内打开句柄；FFI 会先 dup fd，句柄在函数返回后安全关闭
                     var handle: FileHandle?
                     var usedURL: URL?
                     var coordError: NSError?
@@ -64,13 +59,7 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
                     guard let handle, let usedURL else { throw FolderImportError(reason: "open failed after coordination") }
                     defer { try? handle.close() }
                     let r = try await self.provider.run { try $0.importMedia(path: usedURL.path, fd: handle.fileDescriptor) }
-                    // ADR：不静默复制回退。provider 的 fallback 语义：
-                    //   small（≤16KiB inline）/ shared_reference（同内容另一条路径已引用，
-                    //   复制是为了删掉第一条后仍可供数）= store 的预期形态，接受；
-                    //   already_in_store（崩溃失忆）在 provider 侧直接失败，不会走到这里；
-                    //   identity_mismatch / head_mismatch / reference_failed / changed_during_import /
-                    //   no_path = 引用没成立且不是预期的 inline，按单张失败（不静默复制）。
-                    // 错误只带 fallback 枚举词，不带 r.detail（Rust 的 detail 里有绝对路径，不能进日志）。
+                    // 仅接受 small/shared_reference 回退；其余视为引用失败（不静默复制）。只记录枚举词，禁止将含绝对路径的 r.detail 写入日志。
                     let acceptedFallbacks: Set<String> = ["small", "shared_reference"]
                     if !r.byReference, let fallback = r.fallback, !acceptedFallbacks.contains(fallback) {
                         throw FolderImportError(reason: "reference import failed: \(fallback)")
@@ -88,14 +77,12 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
             }
             throw lastError ?? FolderImportError(reason: "import failed")
         }
-        // provider 按引用在 serve（桌面拉取）时还要读源文件：把根授权留到 release（供数期覆盖 provider 实际需要）。
-        // 同 hash 已有令牌就沿用（引用指向同一内容，一个 scope 足够）。测试用的临时目录 start=false，令牌同样成对。
+        // 为 provider 供数期保住根授权直至 release
         heldLock.lock()
         if heldScopes[imported.hash] == nil {
             heldScopes[imported.hash] = FolderScopeLease(root.url)
         }
         heldLock.unlock()
-        // 复制路径也要写出原因：不能出现「复制了却看不到为什么」。
         let refState = imported.byReference
             ? (imported.fallback.map { " ref=fallback:\($0)" } ?? " ref=yes")
             : (imported.fallback.map { " copy:\($0)" } ?? " copy")
@@ -107,7 +94,7 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
         throw PickedImportUnsupported()
     }
 
-    /// 这份内容不再需要：幂等、不许抛。放掉 provider 的引用 hold 与供数期根授权。
+    /// 释放 provider 引用与供数期根授权（幂等、不抛错）。
     func release(_ contentHash: String) {
         try? provider.ffi.release(hash: contentHash)
         heldLock.lock()
@@ -116,8 +103,7 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
         if let lease { lease.close() }
     }
 
-    /// 全部出口清理（ADR §5）的「来源被移除 / 实例退役」出口：放掉本导入器持有的全部 provider
-    /// 引用与供数期根授权。幂等；deinit 兜底——在飞导入完成晚于退役登记的，最后也在这里收掉。
+    /// 来源移除或实例退役时释放全部持有的引用与根授权（deinit 兜底）。
     func releaseHeld() {
         heldLock.lock()
         let leases = heldScopes
@@ -132,8 +118,7 @@ final class FolderImporter: MediaImporter, FolderImportIdentifying, @unchecked S
     deinit { releaseHeld() }
 }
 
-/// 一次 `startAccessingSecurityScopedResource` 的配对令牌（构造时 start、close/deinit 时 stop）。
-/// start 返回 false（无 security scope，比如测试的普通目录）也保持成对，不重复 stop。
+/// `startAccessingSecurityScopedResource` 配对令牌（构造时 start，close/deinit 时 stop）。
 final class FolderScopeLease: @unchecked Sendable {
     private let started: Bool
     private let url: URL

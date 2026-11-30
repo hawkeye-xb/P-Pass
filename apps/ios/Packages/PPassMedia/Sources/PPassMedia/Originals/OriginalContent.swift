@@ -2,17 +2,10 @@ import CryptoKit
 import Foundation
 import Photos
 
-/// 备份的那一份原图资源与它的「内容版本」（refs #968、#1016）。
-///
-/// Android 的版本 = `dateModified:size`，两个量都只随文件内容变。PhotoKit 的 `PHAsset.modificationDate` 不是：
-/// 收藏 / 取消收藏会推进它（模拟器实测），在 Mac 上把照片加进相册、同步到手机后也会推进它（真机实测，#1016），内容没动。
-/// 所以 iOS 的版本**不含修改时间**，只用公开信息描述「实际备份的那份资源」（``selectOriginalResource``）：
-/// - 没编辑过：取 `.photo` / `.video`。PhotoKit 的原始资源不可改写，版本 = 「类型:original」，一辈子不变。
-/// - 编辑过：取渲染结果 `.fullSizePhoto` / `.fullSizeVideo`，版本 = 「类型:adj:<编辑记录摘要>」。
-///   编辑记录（`.adjustmentData` 资源）描述这次编辑做了什么；再编辑会换掉它，还原编辑则渲染资源消失、回到「类型:original」。
-/// 收藏、挪相册等元数据变化不影响版本，也就不会重新取原图（iCloud 优化存储下等于整张重下）。
-///
-/// 不用 `PHAssetResource` 的 `fileSize`：那是非公开 KVC，有审核风险（#1016 决定）。
+/// 备份原图资源及其内容版本。
+/// PhotoKit 的 `PHAsset.modificationDate` 在收藏/取消收藏或加进相册同步时都会推进，故版本不含修改时间，
+/// 仅由实际备份资源与编辑摘要构成（未编辑 `"类型:original"`，已编辑 `"类型:adj:<摘要>"`）。
+/// 不用 `PHAssetResource.fileSize`（非公开 KVC 存在审核风险）。
 public struct OriginalContent: Equatable, Sendable {
     /// 选中的资源在 `assetResources(for:)` 里的下标；没有可用资源时为 nil。
     public let resourceIndex: Int?
@@ -46,11 +39,8 @@ func adjustmentDigest(of data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined().prefix(16).description
 }
 
-/// PhotoKit 读法：快照与 lookup 必须走同一处，否则引擎按版本相等判定会全部判成「版本变了」。
-///
-/// 编辑过的照片要读一次 `.adjustmentData` 资源（几百字节到几 KB）。按「照片 id + 修改时间」缓存：修改时间不变就不再读；
-/// 变了（收藏、挪相册、再编辑都会推进它）重读这份小文件，算出的版本只在真编辑时才变。
-/// 允许走网络（iCloud 优化存储下编辑记录也可能不在本机）；调用方只在备份轮内调用（#311 D4）。
+/// PhotoKit 读法（快照与 lookup 共用）。按「照片 id + 修改时间」缓存 `.adjustmentData` 摘要，仅编辑真变时才变更版本。
+/// 仅在受约束的备份轮内调用（iCloud 下允许拉取 `.adjustmentData`）。
 public final class OriginalContentReader: @unchecked Sendable {
     private let lock = NSLock()
     private var digests: [String: String] = [:]

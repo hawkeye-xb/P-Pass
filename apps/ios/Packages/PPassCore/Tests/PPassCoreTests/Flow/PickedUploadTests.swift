@@ -1,4 +1,4 @@
-// #1272 挑几张传（iOS）：手选走同一条传输链路，但不进 order / 范围 / 对账；只在前台传；不需要照片权限。
+// 手选几张传测试：走统一传输链路但不进 order/范围/对账，仅在前台且不要求照片权限。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -26,8 +26,7 @@ final class PickedUploadTests: XCTestCase {
         rig.picked.addBatch(names.map { (fileName: $0, mimeType: "image/jpeg", payload: Stub()) })
     }
 
-    /// 验收：不给任何照片权限（照片库每个读取都抛）、自动备份没开，手选照样传完；请求带 source=picked，序号与 order 隔开；
-    /// 不建任何 order。反证：引擎入口不放行手选（照片库抛错就整轮失败）⇒ 一张都没传，红。
+    /// 无照片权限且自动备份关时手选仍传完，不建 order。
     func testPickedTransfersWithoutPhotoAccessAndAutoBackupOff() async throws {
         let rig = try Rig(source: { _ in DeniedMedia() })
         rig.conditions.set(Conditions(autoBackupEnabled: false))
@@ -43,8 +42,7 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertEqual(rig.importer.released.get(), ["picked-hash-a.jpg", "picked-hash-b.jpg"], "传完放掉导入")
     }
 
-    /// 手选没有拍摄时间（PHPicker 不给 assetIdentifier）：请求固定 captureAtMs=0（0=不知道，FlowTypes），
-    /// 不许拿当前时间冒充拍摄时刻（#1812）。反证：把引擎里 picked 的 captureAtMs 改成当前时间，本例必红。
+    /// 手选缺少拍摄时间时 captureAtMs 固定为 0，不用当前时间冒充。
     func testPickedRequestCarriesNoCaptureTime() async throws {
         let rig = try Rig(source: { _ in DeniedMedia() })
         rig.conditions.set(Conditions(autoBackupEnabled: false))

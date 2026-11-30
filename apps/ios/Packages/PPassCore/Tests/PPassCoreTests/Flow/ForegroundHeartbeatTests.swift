@@ -1,5 +1,4 @@
-// #977：前台心跳（对位 Android `ForegroundHeartbeat` + `applyHeartbeatOutcome`）。
-// 时间用可拨动的睡眠，不靠真实等待；账本是真实的 SentinelStore（临时目录）。
+// 前台轻心跳测试（使用虚拟睡眠时钟与临时目录 SentinelStore）。
 import Foundation
 import XCTest
 @testable import PPassCore

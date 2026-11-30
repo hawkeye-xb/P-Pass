@@ -1,16 +1,8 @@
-// #977：前台轻心跳（对位 Android `ForegroundHeartbeat.kt`，PRES-01 / #439 / #466）。
-//
-// 只在 App 前台跑：进前台立即拍一次，之后每 30 秒一次 `hello`；退后台 / 锁屏即停，不常驻、不做后台心跳。
-// 复用 `hello`（唯一对成员与未配对都放行的零数据方法），不新增协议动词。
-//
-// 一拍的结果（与 Android `applyHeartbeatOutcome` 同一映射）：
-// - 桌面应答（ok）→ 记「最近一次可达」并叫醒引擎（引擎只在「等待桌面不可达 / 不健康」时才据此起轮）；
-// - 被拒为 not_paired / not_authorized → 配对失效（红卡），不记可达也不记不可达；
-// - 其它失败 / 超时 → 记一次不可达，不重试、不告警，等下一拍。
-// 与 Android 一致：对端回了别的拒绝文案也算「可达」（对端在答话），只有配对失效单独处理。
+// 前台轻心跳：进前台立即发一次 hello，之后每 30 秒一次；退后台/锁屏即停。
+// 应答成功记可达并唤醒引擎；not_paired/not_authorized 触发配对失效；其余错误记不可达（版本不兼容单独记录）。
 import Foundation
 
-/// 心跳往哪里记可达性：「失联 N 天」的口径（`SentinelStore`，对位 Android `SentinelStore`）。
+/// 可达性账本写口（「失联 N 天」哨兵口径）。
 public protocol ReachabilityLedger: Sendable {
     func recordReachable(now: Int64) throws
     func recordUnreachable() throws
@@ -94,7 +86,7 @@ public final class ForegroundHeartbeat: @unchecked Sendable {
             await markReachable()
         case let .failure(rejected as DesktopRejected)?:
             if case let .versionMismatch(side) = rejected.reasonClass {
-                // #1069：版本不兼容——既不是配对失效，也不叫醒引擎（醒了也传不了）；等用户 / 电脑更新，引擎下一次握手时显示原因。
+                // 版本不兼容：既非配对失效也不唤醒引擎，由下次握手展示原因。
                 logger.log("Heartbeat hello rejected: \(rejected.reason) → \(side.rawValue) outdated; not waking the engine")
             } else if rejected.isPairingLost {
                 logger.log("Heartbeat hello rejected: \(rejected.reason) → pairing lost")

@@ -1,10 +1,6 @@
 import Foundation
 
-/// 界面文案（#315）。两张表：
-/// - `IOS.strings`：手写，只放 iOS 独有或 Android 说法在 iOS 上不成立的句子（先查这张）。
-/// - `Localizable.strings` / `.stringsdict`：由 tools/ios/gen-strings.py 从 Android strings.xml 生成，
-///   key 与 Android 完全一致——两端说同一句话。
-/// diag/err 的 msg_key 不走这里，走 `DiagText`（assets/i18n 的逐字节副本）。
+/// 界面文案查表：优先 `IOS.strings`（iOS 独有说法），其次 `Localizable.strings`（从 Android 生成）。
 enum L {
     private static let missing = "\u{1}__missing__"
 

@@ -1,14 +1,6 @@
 import Foundation
 
-/// 从相册取一张照片的原始字节，写到临时文件（IOS-11，对齐 #311 D4 / Immich 的做法）。
-///
-/// 流程：解析原图资源 → 在 ``tempRoot`` 下为这一次读取建一个独立目录 → 流式写入 → 交给调用方（算哈希、导入 iroh store）
-/// → 调用方用完后 ``FetchedOriginal/discard()``。
-///
-/// 清理保证：
-/// - 任何失败（网络、空间、资源不可得、取消）都会在抛出之前删掉这次的目录，不留半截文件。
-/// - ``FetchedOriginal`` 被释放时也会删（兜底，防止调用方忘了 discard）。
-/// - 进程崩溃时留下的目录，由下一轮开始时调用 ``purgeLeftovers()`` 清掉。
+/// 从相册流式取原图写到独立临时目录；任何失败/取消、对象释放及 ``purgeLeftovers()`` 均负责清理。
 public final class OriginalFetcher: @unchecked Sendable {
     public let tempRoot: URL
     private let source: OriginalResourceSource

@@ -1,6 +1,4 @@
-// #1731 本地授权目录来源：组合（ADR §1 固定主流程 / §2 模块职责 / §4 presence 合并）。
-// CompositeMediaSource / CompositeImporter 只是把多个来源装进现有的 MediaSource / MediaImporter 接口——
-// 不是新的流程阶段，不返回部分可信结果；FlowEngine 仍每次处理一件，不并行跑两条备份链路。
+// 组合多来源为单一 MediaSource / MediaImporter：不返回部分可信的 presence 并集，引擎仍串行处理每一项。
 import Foundation
 
 /// 多来源的 mediaId 分发：`folder:` 前缀 = 目录来源（FolderImporter/FolderMediaSource），其余 = PhotoKit。
@@ -25,18 +23,12 @@ public protocol FolderSourceIdentifying: MediaSource {
     var folderSourceId: String { get }
 }
 
-/// 把多个 MediaSource 合成对引擎的一个 MediaSource（ADR §1/§2）。
-/// - inScope / changes：顺序扫描各来源并合并，按 mediaId 字节序稳定排序、全局分页。
-/// - presence 合并（ADR）：任一来源不可信（nil）或读不出 → 整体 nil，**不得返回部分并集**。
-/// - 任一来源抛 SourceUnavailable → 原样上抛（整条 Flow 等待是 ADR 明确的首版代价）。
-/// - libraryIdentity / currentPosition：PhotoKit 是唯一的「库」语义来源；目录来源占位且 nil，不参与。
+/// 合成多个 MediaSource：按 mediaId 字节序分页合并；presence 任一不可信即整体 nil；任意 SourceUnavailable 原样上抛。
 public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
     /// PhotoKit 来源（唯一的库身份与游标持有者）。
     private let library: MediaSource
-    /// 其余来源（FolderMediaSource；按 mediaId 里的 sourceId 精确路由）。
-    /// 锁保护：设置页运行时替换（#1763）。读取取快照，替换不中断在飞的扫描。
+    /// 目录来源（按 mediaId 内 sourceId 路由，受锁保护以支持设置页运行时替换）。
     private var others: [MediaSource]
-    /// sourceId → 来源（folder:<sourceId>:<opaque> 的第二段；FolderMediaSource 的 id 已核实唯一）。
     private var bySourceId: [String: MediaSource]
     private let setLock = NSLock()
 
@@ -47,9 +39,7 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
         replaceFolderSources(others)
     }
 
-    /// 运行时替换目录来源集合（#1763 设置页添加 / 移除 / 重新授权后；引擎持有 media 为 let，这是
-    /// 新目录进引擎、被移除目录退出引擎的唯一出口）。锁内整体替换：已发起的扫描拿替换前的快照继续。
-    /// 集合里仍按 FolderSourceIdentifying 自报的 sourceId 建路由（与 init 同一规则）。
+    /// 运行时替换目录来源集合：持锁整体替换，已发起的扫描继续沿用替换前快照。
     public func replaceFolderSources(_ sources: [MediaSource]) {
         setLock.lock(); defer { setLock.unlock() }
         others = sources
@@ -87,7 +77,7 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
         return Array(merged.sorted { MediaOrder.precedes($0.mediaId, $1.mediaId) }.prefix(limit))
     }
 
-    /// 合并各来源的增量；目录来源恒空批（ADR），不破坏位置单调性。
+    /// 合并各来源的增量（目录来源返回空批）。
     public func changes(after position: DiscoveryPosition, limit: Int) async throws -> [MediaSnapshot] {
         var merged: [MediaSnapshot] = try await library.changes(after: position, limit: limit)
         for source in folderSnapshot().sources {
@@ -96,23 +86,23 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
         return merged
     }
 
-    /// PhotoKit 的游标（目录来源的占位不参与；首版 library 恒在装配里）。
+    /// PhotoKit 游标。
     public func currentPosition() async throws -> DiscoveryPosition {
         try await library.currentPosition()
     }
 
-    /// 聚合身份：只有 PhotoKit 有库语义；目录来源 nil 不触发重置（ADR）。
+    /// 只有 PhotoKit 有库身份语义。
     public func libraryIdentity() async throws -> String? {
         try await library.libraryIdentity()
     }
 
-    /// 按前缀路由 lookup；路由不到的 id 返回 nil（不是这个来源的）。
+    /// 按前缀路由 lookup；路由不到返回 nil。
     public func lookup(_ mediaId: String) async throws -> MediaDetails? {
         guard let source = route(mediaId) else { return nil }
         return try await source.lookup(mediaId)
     }
 
-    /// presence 合并（ADR）：任一来源不可信（nil）→ 整体 nil；不得返回部分并集、不得把不可用来源当空集。
+    /// 合并 presence：任一来源不可信即整体 nil；未知 sourceId 视作缺席以免阻塞对账。
     public func existingIds(_ mediaIds: [String]) async throws -> Set<String>? {
         // 按 mediaId 里的 sourceId 分组，每组路由到对应来源（与 lookup / import 同一规则，不只 others.first）；
         // 非 folder → library。sourceId 在装配里没有的 folder id（来源已移除或 id 不成形）：本组合不认领，视作缺席——
@@ -145,13 +135,10 @@ public final class CompositeMediaSource: MediaSource, @unchecked Sendable {
     }
 }
 
-/// 把多个 MediaImporter 合成一个（ADR §2）：import 按前缀分发，**release 广播给全部子导入器**（各自幂等清理）——
-/// 不按 contentHash 推断来源（哈希判断不了来源），也不改变导入结果。手选（picked）只可能来自 PhotoKit 路径。
+/// 合成多个 MediaImporter：import 按前缀分发，release 广播给全部子导入器（各自幂等）。
 public final class CompositeImporter: MediaImporter, @unchecked Sendable {
     private let library: MediaImporter
-    /// 锁保护：设置页运行时替换（#1763）。读取取快照，替换不中断在飞的导入。
     private var others: [MediaImporter]
-    /// sourceId → 目录导入器（folder:<sourceId>:<opaque> 按第二段精确分发）。
     private var bySourceId: [String: MediaImporter]
     private let setLock = NSLock()
 
@@ -162,10 +149,7 @@ public final class CompositeImporter: MediaImporter, @unchecked Sendable {
         replaceFolderSources(others)
     }
 
-    /// 运行时替换目录导入器集合（#1763，与 CompositeMediaSource.replaceFolderSources 同一口径：
-    /// 设置页添加 / 移除 / 重新授权后，导入侧按新集合分发）。在飞的导入拿替换前的快照继续；
-    /// 已移除来源的引用与授权由其导入器自身的出口清理（FolderImporter.releaseHeld / deinit，ADR §5），
-    /// 由装配方在退役时调用，不经这里的替换负责。
+    /// 运行时替换目录导入器集合；在飞导入沿用替换前快照，已移除来源的租约释放由装配方在退役时调用。
     public func replaceFolderSources(_ importers: [MediaImporter]) {
         setLock.lock(); defer { setLock.unlock() }
         others = importers
@@ -195,7 +179,7 @@ public final class CompositeImporter: MediaImporter, @unchecked Sendable {
         return try await library.importMedia(details, onFetch: onFetch)
     }
 
-    /// 手选只可能来自 PhotoKit 路径（目录来源不支持 picked，ADR）。
+    /// 手选只来自 PhotoKit 路径。
     public func importPicked(_ item: PickedItem) async throws -> ImportResult {
         try await library.importPicked(item)
     }

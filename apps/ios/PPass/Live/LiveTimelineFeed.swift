@@ -1,8 +1,7 @@
 import Foundation
 import PPassCore
 
-/// 照片页实时更新的真实现（#963）：把 PPassCore 的 `TimelineLive`（订阅会话 + 退避 + 兜底 tick）接给页面。
-/// 生命周期由 LiveBackend 管（setActive / 配对变化 / 心跳可达），页面只观察。
+/// 照片页实时更新封装：生命周期由 LiveBackend 管，页面只观察。
 final class LiveTimelineFeed: TimelineLiveFeed, @unchecked Sendable {
     private(set) var session: TimelineLive!
     @MainActor private var observers: [UUID: @MainActor (TimelineLiveEvent) -> Void] = [:]

@@ -1,16 +1,8 @@
-// 断开时「什么留什么清」的唯一落点（对位 Android `DisconnectStateManifest.kt`，MOB-95 #282）。
-//
-// - 存储根下每一样持久状态、每一个断开时要停的运行时生产者，都在 [DisconnectState] 里登记一行：处置 + 依据。
-// - 断开只做一件事：[applyDisconnectManifest] 按清单逐行执行。不存在清单之外的断开动作。
-// - 新增持久状态不登记会被门禁挡下（`unregisteredStatePaths`：真跑完全部 store 的往返之后遍历目录）。
-//
-// 与 Android 的差异：iOS 只有一个存储根（App 容器 Application Support 下的 `PPass/`），没有 files / shared_prefs / databases 三处；
-// 旧文件有两样，都存着凭据，不能套 Android RETIRED 的「无人读、留着无妨」，所以登记成 CLEAR、启动时也删：
-// #956 撤销的断开发件箱（`legacyUnpairOutbox`，旧电脑的 peerToken，[UnpairNotice.removeLegacyOutbox]）；
-// #1107 之前的明文私钥（`legacyPlaintextIdentity`，[DeviceIdentity] 见到就按新设备处理）。
+// 断开时「什么留什么清」的唯一清单：存储根下的每项持久状态与运行时生产者均需在此登记（未登记项会被门禁拦截）。
+// 含凭据的旧文件（legacyUnpairOutbox / legacyPlaintextIdentity）按 CLEAR 处置且启动时即清理。
 import Foundation
 
-/// 路径相对哪个根（#1119）：原图缓存不在存储根里——视频在系统 Caches，照片原图与取回临时仓库在 tmp。
+/// 路径相对哪个根：原图缓存不在存储根内（视频在 Caches，照片原图与临时仓库在 tmp）。
 public enum DisconnectBase: Equatable, Sendable {
     case storageRoot
     case caches
@@ -42,7 +34,7 @@ public enum OriginalCachePaths {
     public static let fetchScratchDirName = "ppass-blobstore"
     /// `tmp/ppass-originals/`：备份导入器的临时目录（手机自己的照片，不是电脑的原图缓存）。
     public static let importScratchDirName = "ppass-originals"
-    /// `tmp/ppass-picked/`：手选导入器把正在传的那一张从选择器的临时文件拷到这里（#1272），传完即删。
+    /// `tmp/ppass-picked/`：手选导入器的临时拷入目录，传完即删。
     public static let pickedScratchDirName = "ppass-picked"
 }
 
@@ -206,11 +198,9 @@ public protocol DisconnectRuntime {
     func clearThumbnailMemoryCache()
 }
 
-/// 断开（UX-06）与「配对失效重新扫码」共用的清理：按 [DisconnectState] 逐行执行，不依赖桌面是否可达。
-/// 某一行失败（清文件出错）不短路后面的行：运行时停止行（provider 撤销、唤醒、相册监听）必须照常执行，
-/// 否则「配对文件删不掉」会连带让旧桌面还能拉原图（#974）。所有行跑完后抛出第一个错误，不吞。
-///
-/// [external]：存储根之外的 Caches / tmp（原图缓存，#1119）。生产传 `.system`；不传则这几行跳过并记一行日志。
+/// 断开（主动断开与配对失效重新扫码）共用的清理：按 [DisconnectState] 逐行执行，不依赖桌面可达。
+/// 某行清理文件失败不短路后续行，确保运行时停止（provider 撤销等）照常执行；全部跑完后抛出首个错误。
+/// [external] 生产传 `.system`；未传则跳过存储根外目录并记日志。
 public func applyDisconnectManifest(root: URL, runtime: DisconnectRuntime, logger: CoreLogger = NoopLogger(), manifest: [DisconnectState] = DisconnectState.allCases,
                                     external: DisconnectExternalRoots? = nil) throws {
     var firstError: Error?
@@ -255,9 +245,7 @@ private func deleteMatching(_ root: URL, _ state: DisconnectState) throws {
     }
 }
 
-/// 登记门禁的运行时一半：存储根下**不属于任何一行清单**的路径（已登记路径不再下钻；未登记的空目录也算）。
-/// [external] 给了就再查 Caches / tmp 根下**以 `ppass-` 开头**的条目（不碰系统自己的东西）：没有登记的也列出来，
-/// 以 `caches:` / `tmp:` 作前缀（#1119：新加的缓存目录不登记过不了门禁）。
+/// 登记门禁检查：返回存储根下未在清单中登记的路径；传入 [external] 时一并检查 Caches/tmp 下未登记的 `ppass-*` 目录。
 public func unregisteredStatePaths(root: URL, manifest: [DisconnectState] = DisconnectState.allCases, external: DisconnectExternalRoots? = nil) -> [String] {
     var out: [String] = []
     let rootRows = manifest.filter { $0.base == .storageRoot }

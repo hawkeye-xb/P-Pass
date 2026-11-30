@@ -1,5 +1,4 @@
-// #339 覆盖门禁：04-case-matrix 的每一行（含已废弃、含仅 iOS 的 I 组）在 iOS 上要么有同语义 XCTest，
-// 要么在 06-ios-variants.zh-CN.md 有一节书面登记——不允许静默豁免。测试名按 XCTest 运行时枚举核对（改名即红）。
+// 覆盖门禁：对照 04-case-matrix 核对各行的 XCTest 与变体文档登记（按运行时测试方法名核对）。
 import Foundation
 import XCTest
 @testable import PPassCore
@@ -109,7 +108,7 @@ enum MatrixRegistry {
         "I-03": .same(["FlowEngineIOSTests/testAnOriginalThatIsGenuinelyUnavailableCountsAsAFailure"]),
         "I-04": .same(["FlowEngineIOSTests/testTheEntryNeverTriggersAnICloudDownload", "CaseMatrixTests/testD08_theEntryCountIsExactAndReadsNoFile"]),
         "I-05": .same(["FlowEngineIOSTests/testLosingTheNetworkDuringAnICloudDownloadCountsNothing"]),
-        // #958：PhotoKit 媒体源的令牌失效由收件箱自己处理（重置令牌、G 不动、缺口交给对账），见 06-ios-variants O-01 / I-06。
+        // PhotoKit 令牌失效由收件箱在内部重置（G 不动、缺口留给对账），见 06-ios-variants O-01 / I-06。
         "I-06": .variant(["InboxDiscoveryTests/testS6_9_anExpiredTokenLeavesGAloneAndTheGapIsReconciled", "FlowEngineIOSTests/testAMisplacedCursorIsCaughtByTheNextReconcileRound", "FlowEngineIOSTests/testAnExpiredDiscoveryCursorRescansAndConvergesWithoutDuplicates"]),
         "I-07": .same(["FlowEngineIOSTests/testAnExpiredCursorWhileCountingGivesAnExactCountWithoutTouchingG"]),
         "I-09": .same(["FlowEngineIOSTests/testPhoneStorageFullWaitsWithoutCountingAnyFailure", "FlowEngineIOSTests/testPhoneStorageFullLeavesALegacyOrderAsItIs"]),

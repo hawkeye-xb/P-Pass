@@ -2,7 +2,7 @@ import XCTest
 import Photos
 import PPassMedia
 
-/// 收件箱（refs #958）在模拟器真 PhotoKit 上的验收：令牌存取、新照片进箱、坏令牌的处理。
+/// 收件箱在模拟器真 PhotoKit 上的集成测试：令牌存取、新照片进箱与坏令牌重置。
 final class ChangeTokenIT: XCTestCase {
     /// 令牌落进 `inbox_meta` → 新连接读回后仍能用于 `fetchPersistentChanges`：新增一张照片 → 进箱且只进这一张 →
     /// 从它的序号往后再取是空的；重开连接后再加一张，接着进箱、序号更大。

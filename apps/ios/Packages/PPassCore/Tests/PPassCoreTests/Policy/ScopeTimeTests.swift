@@ -1,4 +1,4 @@
-// #1263：备份范围 = 相册 + 时间档（从今天起 / 全部）。范围仍只是查询条件：时间编进范围键，引擎对已落库的行也按它判断。
+// 备份范围时间档（从今天起 / 全部）与 ScopeKey 编码测试。
 import XCTest
 @testable import PPassCore
 
@@ -18,7 +18,7 @@ final class ScopeTimeTests: XCTestCase {
         XCTAssertEqual(ScopePolicy.sinceForSave(previous: nil, wantsAll: false, now: now, calendar: utc8), .since(ms: midnightMs))
     }
 
-    /// 编辑相册、时间档仍是「从今天起」：起点不往后挪（否则昨天还没传的会掉出范围）。反证：去掉 `previous` 分支，这里红。
+    /// 编辑相册时保持已有「从今天起」起点不后移。
     func testEditingKeepsTheExistingAnchor() {
         let later = now.addingTimeInterval(3 * 86_400)
         XCTAssertEqual(ScopePolicy.sinceForSave(previous: .since(ms: midnightMs), wantsAll: false, now: later, calendar: utc8), .since(ms: midnightMs))

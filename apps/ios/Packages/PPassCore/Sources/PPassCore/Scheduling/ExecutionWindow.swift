@@ -1,10 +1,5 @@
-// #340：iOS 的执行租约（Android FGS + wakelock 的对位）与一次后台任务的跑法。
-//
-// iOS 上能让循环跑的「执行时间」有四种来源：App 在前台；`beginBackgroundTask` 给的收尾时间（刚退到后台的几十秒）；
-// 系统按 BGProcessingTask 给的窗口（长任务）；BGAppRefreshTask 给的窗口（短任务，#958：20 秒自收尾、只传照片）。
-// [ExecutionWindow] 把它们合成一个租约：任一个开着就算持有。
-// 任一窗口到期，App 层只关它自己并调 `engine.onLeaseExpired()`；引擎按此刻的租约定停不停（#1007）——窗口全部关掉
-// （App 退后台且收尾时间用完、后台任务到期）才停循环、传输端口有界地发 `flow.suspend`、在飞的那张保持传输中、等待中（EXECUTION_BLOCKED）。
+// iOS 执行租约：合并前台、收尾时间（beginBackgroundTask）、长后台任务（BGProcessingTask）与短任务（BGAppRefreshTask）。
+// 任一窗口开着即持有租约；窗口全部关闭时停循环并按需挂起传输。
 import Foundation
 
 public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
@@ -19,8 +14,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
 
     public init() {}
 
-    /// 租约持有状态变化（true = 这一轮开始持有，false = 释放 / 没拿到）。给「引擎空闲才回收网络」用（#979，对位 Android
-    /// `engine.status` → `NetworkIdleReaper.setEngineBusy`）。接线时设一次；回调在锁外调用。
+    /// 租约持有状态变化回调（接线时设一次；在锁外调用）。
     public func observeLease(_ onChange: @escaping @Sendable (Bool) -> Void) {
         lock.lock(); defer { lock.unlock() }
         onLease = onChange
@@ -34,7 +28,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         appActive = active
     }
 
-    /// App 现在是否在前台（scenePhase == .active）。给「只在人在场时才做」的触发用（相册变化 → FOREGROUND_MEDIA_CHANGE，#978）。
+    /// App 是否处于前台 active，用于限制相册变化仅在前台触发补扫。
     public var isAppActive: Bool {
         lock.lock(); defer { lock.unlock() }
         return appActive
@@ -133,14 +127,7 @@ public enum BackgroundRun {
         return view.waitReason != .executionBlocked
     }
 
-    /// 短任务的跑法（#958）：打开短任务窗口 → 触发一轮 → 并行一个 [budget] 计时。窗口取并集：其他窗口已开着也照常叠加
-    /// （引擎在跑时会合并触发；photosOnly 按当前开着的窗口实时算；到期只关自己）。
-    /// 结束条件是「这一轮结束」或「计时到点」，先到的那个：到点走 [expireShort]（只关短任务窗口；别的窗口还开着，这一轮不停），
-    /// 然后就返回，不等前台 / 宽限期启动的那一轮跑完。系统任务的完成由调用方只调一次。
-    /// 返回给系统的 success：恒为 true（收尾是我们自己定的，不需要系统重试）。
-    /// 触发原因默认 [.mediaChange]（对齐 Android 拍照后的 MediaWatchJob）：只做增量发现（沿 G 游标 / PHPersistentChangeToken），
-    /// 不做全量对账（不查源文件在不在、不置脏扫描、不问桌面）——那一步真机上 0 张待传也要约 3.6 秒，而预算只有 20 秒；
-    /// 全量对账留给长任务和前台。不算人在场，后台开关与电量检查照常。
+    /// 短任务跑法：开短任务窗口并触发增量发现（不做全量对账以控制 20 秒预算），到达预算或引擎空闲即先退出并返回 true。
     public static func runShort(
         engine: FlowEngine, window: ExecutionWindow, logger: CoreLogger = NoopLogger(),
         budget: TimeInterval = 20, reason: TriggerReason = .mediaChange
@@ -169,9 +156,7 @@ public enum BackgroundRun {
         return true
     }
 
-    /// 长任务（BGProcessingTask）到期：只关长任务自己这一个来源，然后告诉引擎。停不停由引擎按此刻的租约定（#1007）：
-    /// 没有任何窗口还开着才停（在飞的那张保持传输中）；前台 / 宽限期 / 短任务还开着，这一轮继续。
-    /// 这里不先判断再通知——判断和引擎动手之间隔着一次异步投递，窗口可能已经重开。
+    /// 长任务到期：只关长任务自己并通知引擎；仅在所有窗口均已关闭时引擎才停（不在通知前预判以免竞态）。
     public static func expire(engine: FlowEngine, window: ExecutionWindow) async {
         window.setBackgroundTask(false)
         await engine.onLeaseExpired()

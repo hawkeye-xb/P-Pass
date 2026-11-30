@@ -1,6 +1,4 @@
-// #973：首页事实的账本读口。读不到必须抛出去让上层成为「无法读取」，**绝不能落成 0**——
-// 0 张失败、0 张未完成、「还没成功过」会被首页读成「照片都存好了」。
-// 对位 Android `FlowProjection.facts`：那里五个读口都是直接抛，不吞。
+// 首页事实账本读口：任何子查询失败都整体抛出，绝不回退为 0（以免首页误判为全部存好）。
 import Foundation
 
 public protocol OrderCountReading: AnyObject, Sendable {

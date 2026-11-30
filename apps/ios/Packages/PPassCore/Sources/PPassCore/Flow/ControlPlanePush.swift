@@ -1,5 +1,4 @@
-// #963：`timeline.subscribe` 推送源的真实实现（对位 Android `DaemonClient.subscribeTimeline` + `SubscribeAck.kt`）。
-// 订阅是监听：发一次请求，之后桌面推一帧才处理一帧，不轮询。
+// `timeline.subscribe` 推送源实现：按帧监听推送，不做轮询。
 import Foundation
 
 /// 桌面拒绝了这次订阅（第一帧就是 `ok:false` 的应答），例如设备未配对时的 `NOT_AUTHORIZED`。

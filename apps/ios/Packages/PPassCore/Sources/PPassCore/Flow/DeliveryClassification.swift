@@ -1,9 +1,7 @@
-// #891：传输端口的纯判定（对位 Android `NativeFlowDeliveryPort.kt` 文件里的顶层函数与 `IrohBlobsProviderBridge.parseTransferStatus`）。
-// 全是纯函数：失败码分类（#410 / #413 契约 §5）、回执核对、推送匹配、等待循环下一步（C-10 / C-11）、状态轮询退避。
+// 传输端口纯判定：失败码分类、回执核对、推送匹配、等待循环步进与轮询退避。
 import Foundation
 
-/// #1073：桌面错误应答里的 `reason`（协议 v2 登记表，见 `ProtoReason`）。登记表外的值原样保留在 `.unknown` 里，
-/// 只用于日志——控制流与文案都只认登记过的值，不认识的一律走兜底。
+/// 桌面错误应答的 `reason`；未知值原样留作 `.unknown` 只记日志，控制流与文案一律走兜底。
 public enum DesktopReason: Equatable, Sendable, CustomStringConvertible {
     case registered(ProtoReason)
     case unknown(String)
@@ -23,16 +21,15 @@ public enum DesktopReason: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-/// 版本不兼容时太旧的是哪一端（#1069 §2）。
+/// 版本不兼容时太旧的一端。
 public enum OutdatedSide: String, Equatable, Sendable {
     case phone
     case desktop
 }
 
-/// 一条 `reason` 的控制流归类（#1069 拍板：按「问题出在哪、谁能解决」，#1072 / #1073 两端逐条一致）。
+/// `reason` 控制流归类。
 public enum ReasonClass: Equatable, Sendable {
-    /// 明确的「未配对」（`not_paired` / `pairing_mismatch`）：电脑已不认这台手机。被拒即清理（#1119）：
-    /// 删本地配对记录、清缓存、取消后台任务，回到欢迎页。`role_forbidden` 不在这里（已配对，只是角色不允许这个方法）。
+    /// 明确的「未配对」（`not_paired` / `pairing_mismatch`）：触发被拒即清理（`role_forbidden` 不在此列）。
     case pairingLost
     /// 协议版本不兼容：停备份、不计失败、不动配对，提示更新 [OutdatedSide] 那一端。
     case versionMismatch(OutdatedSide)
@@ -40,13 +37,11 @@ public enum ReasonClass: Equatable, Sendable {
     case peerFailure(PeerFailureKind)
     /// 网络：路走不通，可续传，不计次数。
     case pathFailure
-    /// 不该发生的错误（手机发错请求 / 两端记录对不上 / 不认识的 reason）：走现有的单张失败——跳过这一张、计次数、
-    /// 继续后面的照片，由对账轮重试，日志记下 reason（#1069 / #1072 最终拍板）。
+    /// 不该发生的错误或未知 reason：走单张失败并计次数、记日志。
     case itemFailure
 }
 
-/// #1073 归类表（与 Android `ReasonPolicy.kt` 同一张，应答与 `flow.failed` 推送共用）。
-/// `ProtoReason` 的 switch 不带 `default`：登记表新增一个值，这里编译不过，逼着显式归类。
+/// 原因归类表（应答与 `flow.failed` 推送共用；穷举 switch 强制显式归类）。
 public func reasonClass(_ reason: DesktopReason) -> ReasonClass {
     guard case let .registered(r) = reason else { return .itemFailure }
     switch r {
@@ -59,7 +54,7 @@ public func reasonClass(_ reason: DesktopReason) -> ReasonClass {
     case .storageFailed: return .peerFailure(.storageError)
     case .internal: return .peerFailure(.desktopInternal)
     case .fetchFailed: return .pathFailure
-    // role_forbidden（#1119）：已配对、只是角色不允许这个方法——不是「未配对」，不触发清理，按手机发错请求走单张失败。
+    // role_forbidden：已配对但角色无权限，不触发清理，按单张失败处理。
     case .badRequest, .notFound, .backupFailed, .cancelled, .pairTokenInvalid, .pairCodeWrong, .grantNotFound, .grantConflict, .roleForbidden, .unknown:
         return .itemFailure
     }
@@ -141,7 +136,7 @@ public func classifyProviderFailure(_ error: Error) -> DeliveryOutcome {
     }
 }
 
-/// 回执四字段核对通过之前，不许确认 order（REBUILD-03）。
+/// 四字段核对全部通过才允许确认 order。
 public func relayFlowCompletion(_ receipt: FlowCompletionReceipt, _ request: FlowFetchRequest) throws -> CompletionReceipt {
     guard receipt.queueSequence == request.queueSequence else { throw ReceiptMismatch(field: "queue_sequence") }
     guard receipt.pairingId == request.pairingId else { throw ReceiptMismatch(field: "pairing_id") }
@@ -153,7 +148,7 @@ public func relayFlowCompletion(_ receipt: FlowCompletionReceipt, _ request: Flo
     )
 }
 
-/// NET-06：对一次 `FlowStatusReply` 的判定。`not_found` 是真正的不一致（桌面没有我们自己的 grant）。
+/// `FlowStatusReply` 状态判定；`not_found` 为协议不一致错误。
 public enum FlowStatusPollOutcome: Equatable, Sendable {
     case completed(FlowCompletionReceipt)
     case cancelled
@@ -171,7 +166,7 @@ public func flowStatusPollOutcome(_ reply: FlowStatusReply) throws -> FlowStatus
     }
 }
 
-/// NET-14：与这次尝试的 tuple 精确匹配的 `flow.delivered` / `flow.failed` 推送。
+/// 与当前 tuple 匹配的 `flow.delivered` / `flow.failed` 推送。
 public enum FlowPushOutcome: Equatable, Sendable {
     case delivered(FlowCompletionReceipt)
     case failed(DesktopReason)
@@ -193,7 +188,6 @@ public func parseFlowPushOutcome(kind: String, data: JSONValue, tuple: FlowTuple
         guard let element = fields["receipt"], let receipt = try? element.decode(FlowCompletionReceipt.self) else { return nil }
         return .delivered(receipt)
     case "flow.failed":
-        // #1070：载荷的 `code` 改名为 `reason`。
         if case let .string(reason)? = fields["reason"] { return .failed(DesktopReason(wire: reason)) }
         return .failed(.unknown(""))
     default:
@@ -207,7 +201,7 @@ public enum SourceFault: String, Sendable {
     case changed
 }
 
-/// 原生 provider 作为 iroh-blobs 发送端能观察到的本地传输状态（对位 Android `TransferStatus`）。
+/// 原生 provider 作为 iroh-blobs 发送端能观察到的本地传输状态。
 public enum TransferStatus: Equatable, Sendable {
     case noLease
     case completed(hash: String)
@@ -239,20 +233,17 @@ public enum TransferStatus: Equatable, Sendable {
     }
 }
 
-/// NET-14 / #410：等待循环的下一步。
+/// 等待循环下一步动作。
 public enum FlowWaitStep: Equatable, Sendable {
     case resolved(FlowStatusPollOutcome)
     case failed(DesktopReason)
-    /// C-10：连着、但很久没有新的文件字节——主动断开，路径失败。
+    /// 连接仍在但长期无新文件字节，主动断开判路径失败。
     case stalled
     case keepWaitingForPush
     case checkStatusNow
 }
 
-/// - 推送优先：Delivered → 结账；Failed(reason) → 按 reason 分类。
-/// - 本地终态（Completed / Aborted / NoLease）→ 问桌面要持久回执，绝不拿本地信号当回执。
-/// - 进行中：字节停滞 ≥ [byteStallThresholdMs] → stalled（从最后一次字节前进算；还没字节就从这次尝试开始算）；
-///   连着 → 安静等推送；没连着且空闲 ≥ [idleStallThresholdMs]（C-11：15 s）→ 问桌面。
+/// 推送优先；本地终态则向桌面查询持久回执；进行中则检查字节停滞与空闲超时。
 public func flowWaitStep(pushed: FlowPushOutcome?, local: TransferStatus, idleStallThresholdMs: Int64, byteStallThresholdMs: Int64, attemptElapsedMs: Int64) -> FlowWaitStep {
     switch pushed {
     case let .delivered(receipt)?: return .resolved(.completed(receipt))
@@ -271,17 +262,17 @@ public func flowWaitStep(pushed: FlowPushOutcome?, local: TransferStatus, idleSt
     }
 }
 
-/// NET-06：状态轮询退避——起步快、封顶，不无限增长。
+/// 状态轮询退避（起步快、封顶）。
 public func nextStatusPollDelayMs(_ index: Int) -> Int64 {
     let delays: [Int64] = [1_000, 2_000, 3_000, 5_000, 8_000]
     return delays[min(max(index, 0), delays.count - 1)]
 }
 
-/// 传输端口的时间参数（与 Android 同值；测试里可以整体缩小）。
+/// 传输端口时间参数。
 public struct DeliveryTimings: Sendable {
-    /// C-11：没人来连多久就去问桌面。
+    /// 无人来连时去问桌面的空闲阈值。
     public var idleStallThresholdMs: Int64 = 15_000
-    /// C-10：连接还在但多久没有新的文件字节就判路径失败。
+    /// 连接还在但无新文件字节时的路径失败阈值。
     public var byteStallThresholdMs: Int64 = 180_000
     /// 推送订阅断开后的重建退避（封顶 10 s）。
     public var subscriptionRetryDelaysMs: [Int64] = [1_000, 2_000, 5_000, 10_000]

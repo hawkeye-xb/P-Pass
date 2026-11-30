@@ -2,15 +2,12 @@ import Foundation
 import PPassCore
 import UIKit
 
-/// 演示数据（#315）。用于界面壳与模拟器截图：启动参数 / 环境变量 `PPASS_SCENARIO` 选场景，
-/// 每个空态 / 加载态 / 错误态都能直接进，不靠点坐标。诊断页会如实显示「演示数据」。
+/// 演示数据（通过 PPASS_SCENARIO 切换状态用于界面预览与截图）。
 enum FakeScenario: String, CaseIterable {
     case normal, sending, paused, waiting, allSafe, trouble
     case partialAccess, noAccess, noAlbums, lost, notPaired
     case timelineEmpty, timelineLoading, timelineError
-    /// 设置页告示区：后台 App 刷新关着 + 有未确认的源已删除（两条告示同时出现）。
     case notices
-    /// 设置页「后台备份已关闭」引导卡：后台备份关着、卡片没被关掉。
     case backgroundOff
 
     static var current: FakeScenario {
@@ -118,7 +115,6 @@ final class FakePairing: PairingService {
 
 enum FakeBackendError: Error { case demoHasNoLedger }
 
-/// #1964：演示 / 单测用的「有一条待说明的移除」；界面读到就会弹一次说明。
 final class FakePairingRemovedNotice: PairingRemovedNoticeService {
     var pendingFlag = false
     func pending() -> Bool { pendingFlag }
@@ -202,14 +198,13 @@ final class FakeEngine: BackupEngine {
     func notificationAuthorization() async -> NotificationAuthorization { fakeAuthorization }
     func requestNotificationAuthorization() async -> NotificationAuthorization { fakeAuthorization }
     @MainActor func openNotificationSettings() {}
-    /// 演示数据：已配对的场景都当作做过决定（直接进照片页）；演示配对（`FakePairing.pair` 恒为首次）之后走决定页，选完落这里。
     private lazy var onboarded = scenario != .notPaired
     func finishOnboarding() throws { onboarded = true }
     func onboardedCurrent() -> Bool { onboarded }
 
     func backgroundRefresh() -> BackgroundRefreshAvailability { scenario == .notices ? .denied : .available }
 
-    // MARK: #1763 素材文件夹（演示数据：内存登记，不走真注册表；界面壳与截图用）
+    // MARK: 素材文件夹
     private struct FakeFolder {
         let id: String
         let displayName: String
@@ -232,7 +227,6 @@ final class FakeEngine: BackupEngine {
     }
 }
 
-/// 演示数据没有电脑可订阅：不产生任何信号（页面行为 = 演示数据本身），状态恒为初始。
 final class FakeTimelineLive: TimelineLiveFeed {
     @MainActor func observe(_ handler: @escaping @MainActor (TimelineLiveEvent) -> Void) -> UUID { handler(.state(TimelineLiveState())); return UUID() }
     @MainActor func remove(_ token: UUID) {}

@@ -1,4 +1,4 @@
-// #963：`timeline.subscribe` 订阅流的帧解析与推送源（对位 Android `SubscribeAck.kt`）。
+// `timeline.subscribe` 订阅流帧解析与推送源测试。
 import XCTest
 @testable import PPassCore
 

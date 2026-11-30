@@ -1,5 +1,4 @@
-// iOS 唯一真实存在的后台开关「后台 App 刷新」的状态。设置页告示（`AppModel.backgroundNotice`）与失败通知（`DefinitiveFacts`）据此判定。
-// #343：首页不放「打开 P-Pass 时备份」之类的常驻说明（Android 也没有）；「后台不保证」的解释归 Q&A。
+// iOS 唯一真实的系统级后台开关「后台 App 刷新」状态，供设置页告示与失败通知判定。
 import Foundation
 
 /// `UIApplication.backgroundRefreshStatus` 的对位（App 层读系统值传进来）。

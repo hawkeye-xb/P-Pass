@@ -1,11 +1,5 @@
-// 日志统一脱敏（按值的形状，不按字段名）——`crates/daemon/src/redact.rs` 里 `redact()`（规则 0–4）的 Swift 移植（#1152），
-// 与 Android `log/Redact.kt` 同一件事：公网 IP、URL 主机名、十进制字节数组、长不透明串 / 长 hex 串。
-//
-// 口径锁定：`SharedRedactVectorsTests` 跑与 daemon / 桌面壳 / transport / Android 同一份 `assets/privacy/redact-vectors.json`
-// （exact + keep 两段）。改规则先改向量，各份实现一起过。
-//
-// 移植约定（同 Kotlin 版）：字符类一律显式 ASCII；IP 只做字面量解析，逐步复刻 Rust `core::net` 解析器
-// （IPv4 拒前导 0、IPv6 允许尾部内嵌 IPv4、`::` 至少代表一组）；绝不用 inet_pton / NWEndpoint 这类会碰系统解析的接口。
+// 日志按值形状脱敏（公网 IP、URL 主机名、十进制字节数组、长不透明串/长 hex 串）。
+// 规则口径与 `assets/privacy/redact-vectors.json` 锁定；IP 只做字面量解析，不用会触发系统解析的 inet_pton / NWEndpoint。
 import Foundation
 
 public enum SharedRedact {

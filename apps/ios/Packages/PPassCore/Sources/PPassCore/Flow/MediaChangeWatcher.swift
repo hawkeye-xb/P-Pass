@@ -1,12 +1,4 @@
-// #978：App 在前台时的相册变化监听。对位 Android `BackupUiStateHolder` 的 MediaStore ContentObserver：
-// 变化 → `gateway.onMediaChanged()`（FOREGROUND_MEDIA_CHANGE，人在场不查后台开关）+ 重算首页计数。
-//
-// 本文件只放平台无关的两件事，PhotoKit 的注册在 App 层（`PhotoLibraryChangeSource`）：
-// - `MediaChangeWatcher`：监听的生命周期（注册 / 注销 / 条件不满足时不注册并留日志）。
-// - `ForegroundMediaChange`：一次变化通知该做什么（重算计数；在前台才叫醒引擎）。
-//
-// iOS 后台不会因相册变化唤醒 App（BackgroundWakePlanner 头注释；对位 Android 后台 MediaWatchJob 的差异登记在
-// 06-ios-variants「前台相册变化监听」）：所以这里没有后台路径，后台新增的照片靠回前台追赶 / BGTask 周期兜底。
+// 前台相册变化监听（iOS 后台无相册变化唤醒，后台新增靠回前台补捞与周期任务兜底）。
 import Foundation
 
 /// 相册变化的来源。生产是 `PHPhotoLibraryChangeObserver`，测试里换成假的。`onChange` 可能在任意线程上被调用。
@@ -74,9 +66,7 @@ public final class MediaChangeWatcher: @unchecked Sendable {
     }
 }
 
-/// 一次相册变化通知的处理：先重算首页计数（Android `scheduleRefresh(recount = true)`，不依赖前台与否），
-/// 在前台再以 FOREGROUND_MEDIA_CHANGE 叫醒引擎（Android `if (isAppVisible()) engine.trigger(...)`）。
-/// 先重算、后触发：计数不依赖引擎这一轮，先给；引擎起轮后的视图变化会再推一次首页事实。
+/// 一次相册变化处理：先重算首页计数（不依赖前后台），若在前台再触发 FOREGROUND_MEDIA_CHANGE。
 public struct ForegroundMediaChange: Sendable {
     private let isForeground: @Sendable () -> Bool
     private let recount: @Sendable () async -> Void

@@ -1,14 +1,11 @@
-// #1731：来源整体不可用（SourceUnavailable）的引擎缝——整条 Flow 等待，不推进 G/S、不写源缺失、
-// 不计单张失败、在途 order 原样不动；恢复后下一轮照常。反证说明写在每条测试注释里：去掉对应的
-// 捕获（引擎按单张失败 / unexpectedError 口径处理）测试就红。
+// 来源整体不可用（SourceUnavailable）的引擎处理与全出口导入释放测试。
 import Foundation
 import XCTest
 @testable import PPassCore
 
 final class SourceUnavailableEngineTests: XCTestCase {
 
-    // 导入时抛 SourceUnavailable：进 WAITING/sourceUnavailable，G 不推进、不建行、不计失败、不排探测。
-    // 反证：引擎没有这条缝时，importWithRetry 把它当普通导入错误吞掉（两次都抛 → 单张失败：建行、计次、推进游标），红。
+    // 导入抛 SourceUnavailable：进 WAITING/sourceUnavailable，G 不推进、不建行、不计失败、不排探测。
     func testImportThrowingSourceUnavailableWaitsTheWholeFlowWithoutCountingAnything() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -29,8 +26,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(rig.scheduler.unreachableProbes.get(), 0)
     }
 
-    // lookup 时抛 SourceUnavailable（fresh 取件）：同样整条 Flow 等待、什么都不写。
-    // 反证：lookup 的异常没有专门分类时会沿 runCycle 抛到 drain 落成 WAITING/unexpectedError，红。
+    // lookup 抛 SourceUnavailable（新项）：整条 Flow 等待，不写游标或行。
     func testLookupThrowingSourceUnavailableOnAFreshItemWaitsWithoutWritingAnything() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -49,8 +45,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(rig.importer.imported.get(), [], "没走到导入")
     }
 
-    // lookup 时抛 SourceUnavailable（在途 order）：行原样不动（transferring 保持），不加次数。
-    // 反证：按单张失败口径会 transition 成 failed 并 countAttempt，红。
+    // lookup 抛 SourceUnavailable（在途 order）：行原样不动，不加失败次数。
     func testLookupThrowingSourceUnavailableOnAnInFlightOrderLeavesTheRowUntouched() async throws {
         let rig = try Rig()
         let p = rig.photo(1, generation: 1)
@@ -68,8 +63,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(row?.attempts, 0, "不计失败")
     }
 
-    // 恢复：等待中下一轮（回前台触发）来源恢复 → 照常传完，WAITING 清除。
-    // 反证：等待原因把引擎卡死（下一轮不再取件）的话这条红。
+    // 等待中下一轮恢复后照常传完并清除 WAITING。
     func testTheNextRoundAfterRecoveryTransfersNormallyAndClearsTheWait() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -88,8 +82,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertNil(view.waitReason)
     }
 
-    // 等待中（sourceUnavailable）的对账轮不写 source_missing：即使相册权限是完整的、照片已从库里消失。
-    // 反证：去掉 reconcileSourcePresence 的等待守卫 → photo 1 被标 skippedSourceMissing，红。
+    // 等待 sourceUnavailable 期间的对账轮不写 source_missing。
     func testPresenceReconciliationDoesNotWriteSourceMissingWhileWaitingForASource() async throws {
         let rig = try Rig()
         let p = rig.photo(1, generation: 1)
@@ -106,9 +99,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         let view = await rig.engine.view
         XCTAssertEqual(view.waitReason, .sourceUnavailable, "photo 2 的导入抛出来，整条 Flow 等待")
 
-        // 等待中 photo 1 从来源消失：缺席此刻不可信（授权失效的「不在」证明不了删除）。
-        // 轮 3 入口仍在 sourceUnavailable 等待：守卫拦截对账，photo 1 不得被标源缺失——
-        // 即使本轮把 photo 2 传完、等待随后清除。反证：去掉 reconcileSourcePresence 的等待守卫 → 红。
+        // 轮 3 入口仍在 sourceUnavailable 等待：缺席不可信，不得标源缺失。
         rig.media.remove(1)
         await rig.trigger(.periodic)
 
@@ -124,8 +115,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(st2?.state, .confirmed, "presence 对账只标标志，不改状态")
     }
 
-    // 扫描 / 发现阶段抛 SourceUnavailable（目录枚举中途失败）：整条 Flow 等待、扫描保持脏，不计失败。
-    // 反证：runCycle 不把 SourceUnavailable 分类成等待 → 沿 drain 落成 WAITING/unexpectedError，红。
+    // 扫描/发现阶段抛 SourceUnavailable：整条 Flow 等待，扫描保持脏。
     func testScanThrowingSourceUnavailableWaitsAndKeepsTheScanDirty() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -144,21 +134,18 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(gen3, 0, "G 不推进")
     }
 
-    // 每种等待原因的唤醒映射（C-08 的穷举侧）：sourceUnavailable 要用户重新授权 → awaitsUser、不排探测。
-    // 反证：映射成 retryProbes 会在 FlowEngineIOSTests.testEveryWaitReasonRegistersTheRightWake 红。
     func testWakePlanForSourceUnavailableAwaitsTheUser() {
         XCTAssertEqual(wakePlanOf(.sourceUnavailable), .awaitsUser)
     }
 
-    // rawValue 固定（持久化在 flow-control.json 里，改名会让旧值解不出来）。
+    // rawValue 持久化于 flow-control.json，不可改名。
     func testRawValueIsStableForPersistence() {
         XCTAssertEqual(WaitReason.sourceUnavailable.rawValue, "SOURCE_UNAVAILABLE")
     }
 
-    // MARK: 全出口清理（#1753 / ADR §5）
+    // MARK: 全出口清理
 
-    // 确认出口：桌面收下（confirmed）→ importer.release(hash) 被调用（FolderImporter 的安全作用域由此关闭）。
-    // 反证：去掉 confirmed 分支的 release → released 为空 → 红。
+    // 确认出口调用 importer.release(hash)。
     func testConfirmedPathReleasesTheImport() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -170,9 +157,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertEqual(rig.importer.released.get(), ["blake3:c1"], "释放的是这张的 hash")
     }
 
-    // offer-已有（桌面按哈希判重、零字节完成）也释放：已在桌面 = 手机侧不再需要。
-    // FakeDelivery 的「已有」= reportsBytes=false（offer 直接给完成，一个字节没发）。
-    // 反证：去掉 deliverOnce confirmed 上的 release（processFresh 路径的 releasingOnAbort 不覆盖成功返回）→ 红。
+    // offer 判重零字节完成也应释放导入引用。
     func testAlreadyOnDesktopReleasesTheImport() async throws {
         let rig = try Rig()
         let p = rig.photo(1, generation: 1)
@@ -184,8 +169,7 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertTrue(rig.importer.released.get().contains("blake3:c1"), "桌面已有也释放")
     }
 
-    // 源缺失出口：settleSourceMissing 结案 → 释放行里记的旧 hash。
-    // 反证：去掉 settleSourceMissing 的 release → 该 hash 不在 released → 红。
+    // 源缺失出口释放行里记录的旧 hash。
     func testSourceMissingReleasesTheRecordedHash() async throws {
         let rig = try Rig()
         let p = rig.photo(1, generation: 1)

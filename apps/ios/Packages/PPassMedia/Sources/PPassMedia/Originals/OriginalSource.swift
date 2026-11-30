@@ -23,13 +23,8 @@ public struct OriginalResourceInfo: Equatable, Sendable {
     }
 }
 
-/// 选哪一份资源来备份：相册里用户看到的那一张。
-///
-/// 规则：资产编辑过（带 `.fullSizePhoto` / `.fullSizeVideo` 渲染结果）就取编辑后的渲染结果，否则图片取 `.photo`、视频取 `.video`。
-/// 编辑参数（`.adjustmentData`）不取。实况照片只取静态图（编辑过为 `.fullSizePhoto`，否则 `.photo`），配对视频
-/// （`.pairedVideo` / `.fullSizePairedVideo`）不取（沿用 MOB-79：跨端实况保真本轮不做）。
-/// RAW+JPEG 成对拍摄的照片取 `.photo`（JPEG），RAW 在 `.alternatePhoto` 里，不取。
-/// 找不到对应类型的资源时返回 nil，调用方按「资源确实不可得」计入失败。
+/// 选要备份的资源（用户相册里看到的原图）：编辑过取 `.fullSizePhoto`/`.fullSizeVideo`，未编辑取 `.photo`/`.video`；
+/// 实况只取静态图（不取配对视频），RAW+JPEG 取 JPEG（不取 `.alternatePhoto`）。找不到返回 nil。
 public func selectOriginalResource(types: [PHAssetResourceType], mediaType: PHAssetMediaType) -> Int? {
     let edited: PHAssetResourceType
     let unedited: PHAssetResourceType
@@ -63,11 +58,8 @@ public extension OriginalResourceSource {
     func isLocal(_ resource: OriginalResourceInfo) async -> Bool? { nil }
 }
 
-/// ``OriginalResourceSource`` 的 PhotoKit 实现：`PHAssetResourceManager.requestData`，并设 `isNetworkAccessAllowed = true`。
-///
-/// 依据 #311 D4：只在备份轮内调用，备份轮本身受 Wi-Fi / 电量约束，这里不另外判断蜂窝网络。
-/// 用 `requestData`（按块回调）而不是 `writeData(toFile:)`：边下边写边计数，内存占用与文件大小无关，
-/// 而且能在中途因为本地写失败而主动取消。
+/// ``OriginalResourceSource`` 的 PhotoKit 实现：`PHAssetResourceManager.requestData`（`isNetworkAccessAllowed = true`）。
+/// 按块回调边下边写边计数，内存占用与文件大小无关且可在写盘失败时中途取消（仅在受 Wi-Fi/电量约束的备份轮内调用）。
 public struct PhotoKitOriginalSource: OriginalResourceSource {
     public init() {}
 
@@ -131,8 +123,7 @@ public struct PhotoKitOriginalSource: OriginalResourceSource {
 }
 
 extension PhotoKitOriginalSource {
-    /// 用「不许走网络」读一次：收到第一块数据 = 在本机（随即取消，不读完）；系统报「需要网络」（PHPhotosError 3164）
-    /// = 原图在 iCloud。只用公开 API，不触发下载（#337 真机验证过这条判据，#1092 用它决定首页文案）。
+    /// 不走网络读一次以探测原图是否在本地（仅公开 API，不触发 iCloud 下载）。
     public func isLocal(_ resource: OriginalResourceInfo) async -> Bool? {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [resource.assetId], options: nil).firstObject,
               let target = PHAssetResource.assetResources(for: asset).first(where: { r in
