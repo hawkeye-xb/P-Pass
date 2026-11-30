@@ -84,6 +84,7 @@ function setupDaemon({
   pairedOverride = null,
   photoCountOverride = null,
   removedDevices = 0,
+  lastBackupOverall = null,
 } = {}) {
   invokeMock.mockImplementation(async (cmd) => {
     switch (daemonMethodOf(cmd) ? "daemon" : cmd) {
@@ -129,7 +130,7 @@ function setupDaemon({
             };
           case "devices.list":
             if (devicesError) throw new Error(devicesError);
-            return { devices, last_backup_overall: null };
+            return { devices, last_backup_overall: lastBackupOverall };
           case "device.watermarks":
             return { watermarks: [] };
           case "audit.list":
@@ -754,5 +755,256 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(strip.textContent).toContain("已配对设备 1 台");
     expect(strip.textContent).toContain("另有 1 台已断开");
     expect(strip.textContent).toContain("另有 2 台已移除");
+  });
+
+  it("#2129 macOS 最小窗口 920×600 与长活动文案下，总览最近活动单行截断且容器不出现纵向滚动条", async () => {
+    let roCallback = null;
+    const origRO = globalThis.ResizeObserver;
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origScrollH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+
+    const MIN_WIN_H = 600;
+    const CONTENT_W = 856; // 920 - 64 (<1080px 侧栏宽度)
+    const PAD_TOP = 34;
+    const PAD_BOTTOM = 48;
+    const HEADER_OVERHEAD = 150; // hero(66) + gap(22) + summary-strip(40) + gap(22)
+    const GRID_TOP = PAD_TOP + HEADER_OVERHEAD; // 184
+
+    const computeOverviewLayout = (el) => {
+      const activityCard = el.querySelector('[data-testid="overview-activity-card"]');
+      const backupCard = el.querySelector('[data-testid="overview-backup-card"]');
+      const activityRows = activityCard ? Array.from(activityCard.querySelectorAll("ul li")) : [];
+      const backupRows = backupCard ? Array.from(backupCard.querySelectorAll("ul li")) : [];
+
+      // 右栏宽约 289px（扣时间与间距后文案仅 ~220px ≈ 16 个中文字符宽），未截断的长文案按真实宽度换行
+      const activityH =
+        4 +
+        28 +
+        activityRows.reduce((sum, li) => {
+          const textSpan = li.querySelector("span.flex-1");
+          const hasTruncate = textSpan ? tokensOf(textSpan).has("truncate") : false;
+          const textLen = (textSpan?.textContent || "").trim().length;
+          const lines = hasTruncate ? 1 : Math.max(1, Math.ceil(textLen / 16));
+          return sum + 19 + lines * 19;
+        }, 0) +
+        30;
+
+      const backupH = 42 + 32 + backupRows.length * 65 + (backupCard?.textContent?.includes("另有") ? 30 : 0);
+      const gridH = Math.max(activityH, backupH);
+      return { activityH, backupH, gridH, totalScrollH: GRID_TOP + gridH + PAD_BOTTOM };
+    };
+
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? MIN_WIN_H : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? CONTENT_W : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        if (this.matches?.("main.content")) return computeOverviewLayout(this).totalScrollH;
+        return 0;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      const content = document.querySelector("main.content");
+      if (this === content) {
+        return { top: 0, bottom: MIN_WIN_H, left: 64, right: 920, width: CONTENT_W, height: MIN_WIN_H };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-grid" && content) {
+        const { gridH } = computeOverviewLayout(content);
+        return { top: GRID_TOP, bottom: GRID_TOP + gridH, left: 102, right: 882, width: 780, height: gridH };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-activity-card" && content) {
+        const { activityH } = computeOverviewLayout(content);
+        return { top: GRID_TOP, bottom: GRID_TOP + activityH, left: 593, right: 882, width: 289, height: activityH };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-backup-card" && content) {
+        const { backupH } = computeOverviewLayout(content);
+        return { top: GRID_TOP, bottom: GRID_TOP + backupH, left: 102, right: 565, width: 463, height: backupH };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+    globalThis.ResizeObserver = class {
+      constructor(cb) {
+        roCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    try {
+      const devs = Array.from({ length: 6 }, (_, i) =>
+        makeDevice(String.fromCharCode(97 + i), `客厅妈妈的备用手机编号_${i + 1}`, {
+          last_activity_at: NOW - i * 10_000,
+        }),
+      );
+      const events = Array.from({ length: 10 }, (_, i) => ({
+        id: `long-${i}`,
+        ts: NOW - (i + 1) * 60_000,
+        kind: i % 3 === 0 ? "flow.round.finished" : i % 3 === 1 ? "device.renamed" : "asset.removed_external",
+        actor: "a".repeat(64),
+        counts: { backedUp: 128, needsAttention: 3, skipped: 4 },
+        payload: {
+          oldName: "卧室旧版测试用长名称手机",
+          newName: "客厅全家相册主力备份手机",
+          relPath: "DCIM/Camera/IMG_20261130_104500_HDR_LONG_NAME.JPG",
+        },
+      }));
+
+      setupDaemon({
+        devices: devs,
+        audit: events,
+        photoCountOverride: 1280,
+        lastBackupOverall: { at: NOW - 120_000, name: "客厅妈妈的备用手机编号_1" },
+      });
+      await openApp("#/overview");
+      roCallback?.([{ contentRect: { width: CONTENT_W - 76, height: MIN_WIN_H - PAD_TOP - PAD_BOTTOM } }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const mainContent = document.querySelector("main.content");
+      const activityCard = screen.getByTestId("overview-activity-card");
+      const activityRows = Array.from(activityCard.querySelectorAll("ul li"));
+      expect(activityRows.length).toBeGreaterThanOrEqual(4);
+
+      // 每条活动文案容器必须单行截断，避免长文案折行撑爆 920×600 可视区
+      for (const li of activityRows) {
+        const textSpan = li.querySelector("span.flex-1");
+        expect(tokensOf(textSpan).has("truncate")).toBe(true);
+        expect(tokensOf(li).has("items-center")).toBe(true);
+      }
+
+      // 容器不能出现纵向溢出/滚动条，且底部「查看全部 ›」必须留在可视底边距内
+      expect(mainContent.scrollHeight).toBeLessThanOrEqual(mainContent.clientHeight);
+      expect(activityCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(MIN_WIN_H - PAD_BOTTOM);
+      expect(screen.getByRole("button", { name: /查看全部/ })).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+      else delete HTMLElement.prototype.clientHeight;
+      if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+      else delete HTMLElement.prototype.clientWidth;
+      if (origScrollH) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollH);
+      else delete HTMLElement.prototype.scrollHeight;
+    }
+  });
+
+  it("#2129 最小窗口下摘要带换行或触发实测溢出时，动态收紧条目数直至容器无纵向滚动条", async () => {
+    let roCallback = null;
+    const origRO = globalThis.ResizeObserver;
+    const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
+    const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origScrollH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+
+    const MIN_WIN_H = 600;
+    const CONTENT_W = 856;
+    const PAD_BOTTOM = 48;
+    // 模拟摘要带与标题换行导致 overview-grid 下移到 y=268（留给 grid 仅 284px）
+    const WRAPPED_GRID_TOP = 268;
+
+    const measure = (el) => {
+      const activityRows = el.querySelectorAll('[data-testid="overview-activity-card"] ul li').length;
+      const backupRows = el.querySelectorAll('[data-testid="overview-backup-card"] ul li').length;
+      const activityH = 4 + 28 + activityRows * 38 + 30;
+      const backupH = 42 + 32 + backupRows * 65 + 30;
+      const gridH = Math.max(activityH, backupH);
+      return { activityH, backupH, gridH, totalScrollH: WRAPPED_GRID_TOP + gridH + PAD_BOTTOM };
+    };
+
+    Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? MIN_WIN_H : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? CONTENT_W : 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollHeight", {
+      configurable: true,
+      get() {
+        return this.matches?.("main.content") ? measure(this).totalScrollH : 0;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      const content = document.querySelector("main.content");
+      if (this === content) {
+        return { top: 0, bottom: MIN_WIN_H, left: 64, right: 920, width: CONTENT_W, height: MIN_WIN_H };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-grid" && content) {
+        const { gridH } = measure(content);
+        return { top: WRAPPED_GRID_TOP, bottom: WRAPPED_GRID_TOP + gridH, left: 102, right: 882, width: 780, height: gridH };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-activity-card" && content) {
+        const { activityH } = measure(content);
+        return { top: WRAPPED_GRID_TOP, bottom: WRAPPED_GRID_TOP + activityH, left: 593, right: 882, width: 289, height: activityH };
+      }
+      if (this.getAttribute?.("data-testid") === "overview-backup-card" && content) {
+        const { backupH } = measure(content);
+        return { top: WRAPPED_GRID_TOP, bottom: WRAPPED_GRID_TOP + backupH, left: 102, right: 565, width: 463, height: backupH };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+    globalThis.ResizeObserver = class {
+      constructor(cb) {
+        roCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    try {
+      const devs = Array.from({ length: 6 }, (_, i) =>
+        makeDevice(String.fromCharCode(97 + i), `设备${i + 1}`, { last_activity_at: NOW - i * 10_000 }),
+      );
+      const events = Array.from({ length: 12 }, (_, i) => ({
+        id: `e-${i}`,
+        ts: NOW - (i + 1) * 60_000,
+        kind: "pair.accepted",
+        actor: "a".repeat(64),
+        payload: {},
+      }));
+      setupDaemon({
+        devices: devs,
+        audit: events,
+        lastBackupOverall: { at: NOW - 60_000, name: "设备1" },
+      });
+      await openApp("#/overview");
+      roCallback?.([{ contentRect: { width: CONTENT_W - 76, height: MIN_WIN_H - 82 } }]);
+      await vi.advanceTimersByTimeAsync(0);
+
+      const mainContent = document.querySelector("main.content");
+      const activityCard = screen.getByTestId("overview-activity-card");
+      const backupCard = screen.getByTestId("overview-backup-card");
+
+      expect(mainContent.scrollHeight).toBeLessThanOrEqual(mainContent.clientHeight);
+      expect(activityCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(MIN_WIN_H - PAD_BOTTOM);
+      expect(backupCard.getBoundingClientRect().bottom).toBeLessThanOrEqual(MIN_WIN_H - PAD_BOTTOM);
+      expect(activityCard.querySelectorAll("ul li").length).toBeGreaterThanOrEqual(1);
+      expect(screen.getByRole("button", { name: /查看全部/ })).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
+      else delete HTMLElement.prototype.clientHeight;
+      if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+      else delete HTMLElement.prototype.clientWidth;
+      if (origScrollH) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollH);
+      else delete HTMLElement.prototype.scrollHeight;
+    }
   });
 });

@@ -70,6 +70,7 @@
   // #1433：设备名兜底（空名 → 「手机 · <ID 前 4 位>」）抽成共用函数，所有显示
   // 设备名的地方都走它——主行、水位卡、移除确认弹窗各写一套口径一定会漂。
   import { displayName } from "./lib/deviceDisplayName.js";
+  import { OVERVIEW_CONTENT_PAD_X, overviewRowLimits } from "./lib/overviewLayout.js";
   import {
     pendingDialogText,
     pendingSubText,
@@ -552,42 +553,131 @@
   // 优雅退回旧文案（没备份过/watermarks 还没加载完时不假装有数据）。
   // #1066：由 daemon 在 devices.list 里给结论（{at, name} | null），前端不再拿水位推导。
   let contentEl = $state(null);
+  let overviewGridEl = $state(null);
+  let overviewBackupEl = $state(null);
+  let overviewActivityEl = $state(null);
   let contentHeight = $state(0);
   let contentWidth = $state(0);
+  let gridAvailHeight = $state(null);
+  let auditTrim = $state(0);
+  let deviceTrim = $state(0);
+  let lastOverviewSig = "";
+
   $effect(() => {
     const el = contentEl;
     if (!el) return;
     const updateSize = () => {
       contentHeight = el.clientHeight || 0;
-      contentWidth = Math.max(0, (el.clientWidth || 0) - 76);
+      contentWidth = Math.max(0, (el.clientWidth || 0) - OVERVIEW_CONTENT_PAD_X);
     };
     updateSize();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
       contentHeight = el.clientHeight || rect?.height || 0;
-      contentWidth = rect?.width ?? Math.max(0, (el.clientWidth || 0) - 76);
+      contentWidth = rect?.width ?? Math.max(0, (el.clientWidth || 0) - OVERVIEW_CONTENT_PAD_X);
     });
     ro.observe(el);
     return () => ro.disconnect();
   });
 
-  const isWideOverview = $derived(contentWidth >= 760);
-  const overviewAvailH = $derived(
-    isWideOverview
-      ? Math.max(0, contentHeight - 320)
-      : Math.max(0, contentHeight - 360) / 2,
+  const overviewBaseLimits = $derived(
+    overviewRowLimits({ contentWidth, contentHeight, gridAvailHeight }),
   );
+  const isWideOverview = $derived(overviewBaseLimits.wide);
   const overviewDeviceLimit = $derived(
-    Math.max(1, Math.floor(overviewAvailH / 68)),
+    Math.max(1, overviewBaseLimits.deviceLimit - deviceTrim),
   );
   const overviewAuditLimit = $derived(
-    Math.max(1, Math.min(isWideOverview ? 12 : 8, Math.floor(overviewAvailH / 38))),
+    Math.max(1, overviewBaseLimits.auditLimit - auditTrim),
   );
 
   const lastBackupOverall = $derived(lastBackupOverallWire);
   const deviceGroups = $derived(deviceGroupsOf(devices, byActivity));
   const waterRows = $derived(overviewRows(devices, watermarks, nowMs, overviewDeviceLimit));
+
+  $effect(() => {
+    if (page !== "overview" || !contentEl || !overviewGridEl) {
+      gridAvailHeight = null;
+      auditTrim = 0;
+      deviceTrim = 0;
+      lastOverviewSig = "";
+      return;
+    }
+
+    const sig = [
+      contentHeight,
+      contentWidth,
+      pairedCount,
+      visibleAudit.length,
+      devices.length,
+      Boolean(lastBackupOverall),
+      Boolean(deleteWarning),
+      pendingCount,
+      Boolean(updateFailure),
+      getLocale(),
+    ].join(":");
+    if (sig !== lastOverviewSig) {
+      lastOverviewSig = sig;
+      if (auditTrim !== 0 || deviceTrim !== 0) {
+        auditTrim = 0;
+        deviceTrim = 0;
+        return;
+      }
+    }
+
+    const clientH = contentEl.clientHeight;
+    if (!clientH) return;
+
+    const padBottom =
+      Number.parseFloat(getComputedStyle(contentEl).paddingBottom) || 48;
+    const contentRect = contentEl.getBoundingClientRect();
+    const gridRect = overviewGridEl.getBoundingClientRect();
+    if (gridRect.top > contentRect.top || gridRect.height > 0) {
+      const gridTop = gridRect.top - contentRect.top + contentEl.scrollTop;
+      const measuredAvail = Math.max(0, Math.floor(clientH - padBottom - gridTop));
+      if (gridAvailHeight === null || Math.abs(measuredAvail - gridAvailHeight) > 1) {
+        gridAvailHeight = measuredAvail;
+      }
+    }
+
+    if (contentEl.scrollHeight > clientH) {
+      const backupH = overviewBackupEl?.getBoundingClientRect().height ?? 0;
+      const activityH = overviewActivityEl?.getBoundingClientRect().height ?? 0;
+      const shownAuditCount = Math.min(visibleAudit.length, overviewAuditLimit);
+      const shownDeviceCount = waterRows.shown.length;
+      const canTrimAudit = shownAuditCount > 1;
+      const canTrimDevice = shownDeviceCount > 1;
+      const stepAudit = () => {
+        auditTrim = Math.max(
+          auditTrim + 1,
+          overviewBaseLimits.auditLimit - (shownAuditCount - 1),
+        );
+      };
+      const stepDevice = () => {
+        deviceTrim = Math.max(
+          deviceTrim + 1,
+          overviewBaseLimits.deviceLimit - (shownDeviceCount - 1),
+        );
+      };
+
+      if (overviewBaseLimits.wide) {
+        if (canTrimAudit && activityH >= backupH) {
+          stepAudit();
+        } else if (canTrimDevice && backupH >= activityH) {
+          stepDevice();
+        } else if (canTrimAudit) {
+          stepAudit();
+        } else if (canTrimDevice) {
+          stepDevice();
+        }
+      } else if (canTrimAudit) {
+        stepAudit();
+      } else if (canTrimDevice) {
+        stepDevice();
+      }
+    }
+  });
   const overviewAlertCount = $derived(
     devices.filter(
       (d) => d.removal === "none" && deviceRow(d, watermarks[d.node_id], nowMs).alert,
@@ -2007,8 +2097,8 @@
               </Card>
             {:else}
               <!-- 3 层视觉金字塔中层 + 底层：<760px 单列竖排，≥760px 左主栏「备份状态」卡片（1.6fr）+ 右辅栏安静「最近活动」时间线（1fr）。 -->
-              <div class="overview-grid" data-testid="overview-grid">
-                <Card class="min-w-0 text-[16px]" data-testid="overview-backup-card">
+              <div class="overview-grid" data-testid="overview-grid" bind:this={overviewGridEl}>
+                <Card bind:ref={overviewBackupEl} class="min-w-0 text-[16px]" data-testid="overview-backup-card">
                   <h3 class="mb-[12px] text-[15px] font-semibold">{t("ui.backup_status")}</h3>
                   {#if devicesError}
                     <!-- DESK-63 (#946): the service may be running fine while
@@ -2048,7 +2138,7 @@
                 </Card>
 
                 <!-- 底层 / 右辅栏：彻底降重的安静时间线（无厚重白卡边框、无 <b> 加粗、克制 4–6 条） -->
-                <section class="min-w-0 pt-[4px]" data-testid="overview-activity-card">
+                <section class="min-w-0 pt-[4px]" data-testid="overview-activity-card" bind:this={overviewActivityEl}>
                   <h3 class="m-0 mb-[10px] text-[13px] font-semibold tracking-[0.02em] text-ink-60">{t("ui.recent_activity")}</h3>
                   {#if visibleAudit.length === 0}
                     <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.no_activity")}</p>
@@ -2058,10 +2148,10 @@
                         {@const at = humanTime(e.ts, nowMs)}
                         {@const actor = auditActorParts(e, devices)}
                         <li
-                          class="flex items-baseline justify-between gap-[12px] border-b border-divider py-[9px] last:border-b-0"
+                          class="flex items-center justify-between gap-[12px] border-b border-divider py-[9px] last:border-b-0"
                           title={auditWho(e, devices)}
                         >
-                          <span class="min-w-0 flex-1">
+                          <span class="min-w-0 flex-1 truncate">
                             <span class="text-ink-60">{actor.name}</span>{" "}
                             <span class="text-ink-40">{auditText(e)}</span>
                           </span>
