@@ -163,7 +163,7 @@ func boundedWait<T: Sendable>(_ timeoutMs: Int64, sleep: @escaping @Sendable (In
     }
 }
 
-/// 传输端口（对位 Android `NativeFlowDeliveryPort`）。
+/// 传输端口。
 public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
     private let provider: BlobProvider
     private let currentPairingId: @Sendable () -> String?

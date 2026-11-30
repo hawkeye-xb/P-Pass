@@ -99,7 +99,7 @@ public struct PhotoKitLibrary: PhotoLibraryReading {
     }
 
     /// 一个集合的统计：1 次无排序 fetch 拿总数与图片/视频计数（`countOfAssets(with:)`），
-    /// 只有多于 1 项时才再跑 1 次排序 fetch 取最新封面；空相册与单元素相册一次排序查询都不发（#1949）。
+    /// 只有多于 1 项时才再跑 1 次排序 fetch 取最新封面；空相册与单元素相册一次排序查询都不发。
     private static func summary(of collection: PHAssetCollection) -> CollectionSummary {
         let assets = PHAsset.fetchAssets(in: collection, options: Self.mediaOptions())
         let total = assets.count

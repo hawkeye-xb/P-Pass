@@ -338,7 +338,7 @@ final class InboxDiscoveryTests: XCTestCase {
 
     // MARK: §6-11 只剩短任务窗口时遇到视频
 
-    /// §6-11（#958）：只剩短任务窗口时遇到视频——建一条待传记录，G 前进，后面的照片照常处理。
+    /// §6-11：只剩短任务窗口时遇到视频——建一条待传记录，G 前进，后面的照片照常处理。
     func testS6_11_aVideoUnderTheShortWindowIsLeftPendingAndGMovesOn() async throws {
         let (rig, inbox) = try await makeRig()
         rig.lease.photosOnlyFlag.set(true)
@@ -352,7 +352,7 @@ final class InboxDiscoveryTests: XCTestCase {
         XCTAssertEqual(try g(rig), 3, "G 越过视频，不挡后面的照片")
     }
 
-    /// #991：同一段视频在一轮里先被发现建待传行、又被待传取件看到——日志只算一次。
+    /// 同一段视频在一轮里先被发现建待传行、又被待传取件看到——日志只算一次。
     func testS6_11_aDeferredVideoIsCountedOncePerRound() async throws {
         let (rig, inbox) = try await makeRig()
         rig.lease.photosOnlyFlag.set(true)

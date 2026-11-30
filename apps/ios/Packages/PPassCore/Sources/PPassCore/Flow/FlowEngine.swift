@@ -661,7 +661,7 @@ public actor FlowEngine {
     /// 有手选待传且 App 在前台。
     private func hasPickedReady() -> Bool { isForeground() && picked?.hasOpen() == true }
 
-    /// #1272：退到后台——正在传的是手选的一张就打断这一轮（不写暂停标志：回前台由 appForeground 接着传）。
+    /// 退到后台：正在传的是手选的一张就打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
     public func onAppBackground() async {
         guard processingPicked else { return }
         log("app left the foreground while a picked photo was in flight: stopping the loop; it resumes on the next foreground")

@@ -93,7 +93,7 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
     public func scheduleUnreachableProbes() {
         let at = now().timeIntervalSince1970
         update { p in
-            // 梯子没走完就不重排（对位 Android 探测梯的 KEEP）。
+            // 梯子没走完时不重排。
             if p.probeRung == nil {
                 p.probeRung = 0
                 p.probeAnchor = at

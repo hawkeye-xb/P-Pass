@@ -245,7 +245,7 @@ public struct SourceUnavailable: Error, Equatable, Sendable {
     public init(reason: String) { self.reason = reason }
 }
 
-/// 媒体源（只读元数据、不读文件、不联系桌面）。对位 Android `MediaSnapshotSource`。
+/// 媒体源（只读元数据、不读文件、不联系桌面）。
 /// 长查询（几万张的 fetch）应响应 Task 取消：暂停 / 断网要尽快生效。
 public protocol MediaSource: Sendable {
     /// 对账扫描 / 精确计数：**范围内**、id 按字节序大于 [after] 的照片，按 id 字节序严格升序，最多 [limit] 张。
@@ -383,14 +383,14 @@ public protocol RemotePresence: Sendable {
 
 // MARK: - 执行租约与唤醒
 
-/// 执行租约 = 循环的生命周期（Android 的 FGS + wakelock 的 iOS 对位：前台，或 `beginBackgroundTask` 给的时间）。
+/// 执行租约 = 循环的生命周期（前台，或 `beginBackgroundTask` / 后台任务时间）。
 /// [acquire] 每轮只调一次；拿不到返回 false，引擎进「等待中」，下一次触发照常再申请。
 public protocol ExecutionLease: AnyObject, Sendable {
     func acquire() async -> Bool
     /// 租约仍有效（没被系统收回）。每张开始前检查。
     func isHeld() -> Bool
-    /// 此刻有没有执行时间（现在 [acquire] 会不会成功），与这一轮持没持有无关。#1007：执行时间被收回的信号
-    /// 送到引擎时用它重读——iOS 的租约是多个窗口的并集，「某个窗口到期」只说明一个来源关了。
+    /// 此刻有没有执行时间（现在 [acquire] 会不会成功），与这一轮持没持有无关。
+    /// iOS 的租约是多个窗口的并集，「某个窗口到期」只说明一个来源关了，信号送达引擎时用它重读。
     var hasExecutionTime: Bool { get }
     /// 有进度就续期。
     func renew()

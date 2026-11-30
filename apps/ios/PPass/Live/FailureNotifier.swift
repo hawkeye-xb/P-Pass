@@ -69,6 +69,7 @@ final class ForegroundNotificationPresenter: NSObject, UNUserNotificationCenterD
 }
 
 /// 失败本地通知：只发配对失效、相册权限变差、后台刷新被关三类确定事件（发前校验真实授权）。
+/// iOS 上通知只能在 App 有执行时间时发出（前台，或后台任务拉起的那一轮），这是平台限制，不是遗漏。
 enum FailureNotifier {
     private static let lock = NSLock()
     nonisolated(unsafe) private static var loggedUndeliverable: Set<NoticeEvent> = []

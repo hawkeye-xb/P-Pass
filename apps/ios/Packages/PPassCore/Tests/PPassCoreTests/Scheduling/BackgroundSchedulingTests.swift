@@ -145,7 +145,7 @@ final class BackgroundRunTests: XCTestCase {
     }
 }
 
-/// #958：短任务窗口（第 4 种执行窗口）：20 秒自收尾、只传照片。
+/// 短任务窗口（第 4 种执行窗口）：20 秒自收尾、只传照片。
 final class ShortTaskWindowTests: XCTestCase {
     func testPhotosOnlyHoldsOnlyWhileTheShortTaskIsTheSoleWindow() {
         let w = ExecutionWindow()
@@ -377,7 +377,7 @@ final class ShortTaskWindowTests: XCTestCase {
         XCTAssertNotEqual(view.waitReason, .executionBlocked)
     }
 
-    // MARK: #1007 到期以引擎重读租约为准
+    // MARK: 到期以引擎重读租约为准
 
     /// 过时的到期：宽限期关掉、到期信号还在路上时用户回了前台、前台一轮已开跑——信号送到时还有执行时间，这一轮不停。
     func testAStaleExpiryDoesNotStopTheForegroundRound() async throws {

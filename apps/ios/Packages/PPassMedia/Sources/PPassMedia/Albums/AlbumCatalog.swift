@@ -120,7 +120,7 @@ public struct AlbumCatalog {
     }
 }
 
-/// 名字为空或全是空白时返回 nil，交给 UI 本地化（对位 Android `bucketNameOrNull`）。
+/// 名字为空或全是空白时返回 nil，交给 UI 本地化。
 public func albumTitleOrNil(_ title: String?) -> String? {
     guard let title, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
     return title

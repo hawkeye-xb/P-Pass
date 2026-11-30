@@ -88,7 +88,7 @@ final class RollingFileLogTests: XCTestCase {
         XCTAssertEqual(LogRedact.scrub("cycle [launch] round 12 open"), "cycle [launch] round 12 open")
     }
 
-    // MARK: #1152 日志脱敏补 IP 与设备名
+    // MARK: 日志脱敏补 IP 与设备名
 
     func testPublicIpsAreMaskedButTimestampsVersionsAndHashesSurvive() {
         let line = LogRedact.scrub("connecting remote=203.0.113.7:4433 lan=192.168.1.20:4433 v6=[2001:db8::1]:7842")

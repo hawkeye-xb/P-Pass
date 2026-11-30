@@ -102,7 +102,7 @@ enum MatrixRegistry {
         // P：换 Desktop
         "P-01": .variant(["CaseMatrixTests/testP01_changingDesktopsDropsOldProgressButKeepsIntent", "OrderStoreTests/testChangingDesktopsClearsFactsKeepsSkipListAndLiftsIdFloor", "OrderStoreTests/testPairingANewDesktopDoesNotInheritTheOldDesktopsConfirmedCount", "OrderStoreTests/testRepairingTheSameDesktopKeepsConfirmedOrders", "DisconnectManifestTests/testDisconnectAppliesEveryRow"]),
         "P-02": .same(["CaseMatrixTests/testP02_aReceiptFromTheOldPairingNeverConfirms"]),
-        // I：仅 iOS（#311 D4 / F3）
+        // I：仅 iOS
         "I-01": .same(["FlowEngineIOSTests/testANewPhotoWhoseICloudOriginalCannotBeFetchedWaitsWithoutCountingAFailure"]),
         "I-02": .same(["FlowEngineIOSTests/testALegacyOrderWhoseICloudOriginalCannotBeFetchedIsLeftAsItIs"]),
         "I-03": .same(["FlowEngineIOSTests/testAnOriginalThatIsGenuinelyUnavailableCountsAsAFailure"]),

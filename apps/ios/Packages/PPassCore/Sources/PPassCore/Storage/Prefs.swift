@@ -78,11 +78,11 @@ extension AutoBackupPrefs {
     }
 }
 
-/// 快速重连后按留下的意图恢复自动备份（对位 `autoBackupResumeDecision`）。
+/// 快速重连后按留下的意图恢复自动备份。
 public enum AutoBackupResume: Equatable, Sendable {
     case enable, suspend, leaveOff
 
-    /// [backgroundAuthorized]：后台执行的前提（Android 是电池白名单；iOS 是「后台 App 刷新」）。
+    /// [backgroundAuthorized]：后台执行的前提（iOS 是「后台 App 刷新」）。
     public static func decide(userRequested: Bool, backgroundAuthorized: Bool) -> AutoBackupResume {
         if !userRequested { return .leaveOff }
         return backgroundAuthorized ? .enable : .suspend
@@ -91,7 +91,7 @@ public enum AutoBackupResume: Equatable, Sendable {
 
 // MARK: - BackupSettings
 
-/// 自动备份的极简设置：仅 Wi‑Fi（UX-03；MOB-10 删掉了「仅充电」，旧文件里的 chargeOnly 忽略）。
+/// 自动备份设置：仅 Wi‑Fi（忽略旧文件里的 chargeOnly 字段）。
 public final class BackupSettings: @unchecked Sendable {
     public static let fileName = "backup-settings.json"
     private let url: URL

@@ -109,10 +109,10 @@ public struct PhotoAccessPresentation: Equatable, Sendable {
     }
 }
 
-/// 后台上传任务（`PHAssetResourceUploadJob`，iOS 26.1+）的闸门（验收 4）。
+/// 后台上传任务（`PHAssetResourceUploadJob`，iOS 26.1+）的闸门。
 ///
 /// 三个条件全满足才允许建 job：系统版本 ≥ 26.1、完整相册授权、`PHPhotoLibrary.uploadJobExtensionEnabled` 为真。
-/// 任一不满足返回 false，调用方**不得**尝试建 job（不是建了再看报错）。后台上传本轮挂起（IOS-15），闸门先立住，接上时直接用。
+/// 任一不满足返回 false，调用方**不得**尝试建 job（不是建了再看报错）。
 public enum BackgroundUploadGate {
     /// 纯判定，便于测试。`extensionEnabled` 为 nil 表示系统版本低于 26.1、读不到这个开关。
     public static func mayCreateUploadJobs(level: PhotoAccessLevel, extensionEnabled: Bool?) -> Bool {

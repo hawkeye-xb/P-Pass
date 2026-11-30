@@ -57,9 +57,9 @@ struct FakePosition: Codable, Equatable {
 final class FakeMedia: MediaSource, @unchecked Sendable {
     private let state = Locked<(photos: [FakePhoto], scope: Set<String>?, pairingId: Int, identity: String?, duplicate: Set<String>, existingUnreadable: Bool)>(([], ["B7"], 1, "lib-1", [], false))
     let metadataReads = Locked(0)
-    /// iOS（#1016）：lookup 给不出字节数（0），只有导入后才知道。
+    /// lookup 给不出字节数（0），只有导入后才知道。
     let sizeUnknownBeforeImport = Locked(false)
-    /// 默认 true：大部分测试关心的是 G 本身的语义；#904 的测试显式置 false。
+    /// 默认 true：是否精确计数，测试需模糊计数时可显式置 false。
     let precise = Locked(true)
     var preciseDiscovery: Bool { precise.get() }
     let existingIdsCalls = Locked(0)
@@ -85,10 +85,10 @@ final class FakeMedia: MediaSource, @unchecked Sendable {
 
     func put(_ p: FakePhoto) { state.update { s in s.photos.removeAll { $0.n == p.n }; s.photos.append(p) } }
     func remove(_ n: Int) { state.update { s in s.photos.removeAll { $0.n == n } } }
-    /// F3 / 3105：之前发出去的位置全部失效。
+    /// 之前发出去的位置全部失效。
     func expireTokens() { state.update { $0.pairingId += 1 } }
 
-    /// 设了就由它判断范围键（#1263：键里带拍摄时刻，判断要解析，不是集合包含）；nil = 按 [scope] 集合包含。
+    /// 设了就由它判断范围键（键里带拍摄时刻时需解析判断，而非集合包含）；nil = 按 [scope] 集合包含。
     let scopeRule = Locked<(@Sendable (String) -> Bool)?>(nil)
 
     func isInScope(_ bucket: String) -> Bool {
@@ -100,7 +100,7 @@ final class FakeMedia: MediaSource, @unchecked Sendable {
         MediaSnapshot(mediaId: p.mediaId, sourceVersion: p.sourceVersion, bucketId: p.bucket, position: position)
     }
 
-    /// #1731：设了就由 inScope 对账扫描抛这个错（枚举中途失败/授权失效）；nil = 照常。
+    /// 设了就由 inScope 对账扫描抛这个错（枚举中途失败/授权失效）；nil = 照常。
     let scanThrows = Locked<Error?>(nil)
 
     func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
@@ -133,7 +133,7 @@ final class FakeMedia: MediaSource, @unchecked Sendable {
 
     func libraryIdentity() async throws -> String? { state.get().identity }
 
-    /// #1731：设了就由 lookup 抛这个错（来源整体不可用）；nil = 照常。
+    /// 设了就由 lookup 抛这个错（来源整体不可用）；nil = 照常。
     let lookupThrows = Locked<Error?>(nil)
 
     func lookup(_ mediaId: String) async throws -> MediaDetails? {
@@ -178,9 +178,9 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
     let failures = Locked<[Error]>([])
     /// 照片库还列着、文件读不到。
     let unreadable = Locked<Set<String>>([])
-    /// D4：原图在 iCloud、因网络拉不下来。
+    /// 原图在 iCloud、因网络拉不下来。
     let iCloudOffline = Locked<Set<String>>([])
-    /// #911：手机空间不足，临时文件写不下。
+    /// 手机空间不足，临时文件写不下。
     let phoneStorageFull = Locked(false)
     let hashOverride = Locked<[String: String]>([:])
     /// 导入期间挂起（模拟一次很长的 iCloud 下载），直到被放行。
@@ -212,7 +212,7 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
         return .imported(contentHash: hashOverride.get()[id] ?? p.hash, sizeBytes: p.size)
     }
 
-    /// #1272：手选导入——按文件名给 hash / 字节数；[pickedUnreadable] 里的读不到。
+    /// 手选导入——按文件名给 hash / 字节数；[pickedUnreadable] 里的读不到。
     let pickedImported = Locked<[String]>([])
     let pickedUnreadable = Locked<Set<String>>([])
 
@@ -269,12 +269,12 @@ final class FakeDelivery: ItemDelivery, @unchecked Sendable {
     /// 下一次（及之后每次）传输的结局；为空时默认 Confirmed。
     let script = Locked<[(DeliveryRequest) -> DeliveryOutcome]>([])
     let hold = Locked(false)
-    /// 默认 true：传输时回报字节进度。false = 桌面按哈希判重已有，offer 直接给完成、一个字节没发（#1272「已有」）。
+    /// 默认 true：传输时回报字节进度。false = 桌面按哈希判重已有，offer 直接给完成、一个字节没发。
     let reportsBytes = Locked(true)
     let onStart = Locked<(DeliveryRequest) -> Void>({ _ in })
     /// 结局之前的进度回调脚本。
     let progress = Locked<(DeliveryRequest, (Int64) -> Void) async -> Void>({ _, _ in })
-    /// 被取消、退出之前调（#1007：在「引擎停循环、等在飞的那张退出」这个窗口里插事件）。
+    /// 被取消、退出之前调（在「引擎停循环、等在飞的那张退出」这个窗口里插事件）。
     let onCancel = Locked<(DeliveryRequest) async -> Void>({ _ in })
     private let gate = Gate()
 

@@ -607,7 +607,7 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
-    // #775：导入成功后建 order 失败：这次导入同样要放掉；这一轮按意外错误等待重试。
+    // 导入成功后建 order 失败：这次导入同样要放掉；这一轮按意外错误等待重试。
     // 反证：releasingOnAbort 只接取消（不接失败），或把 insert 移出作用域 → released 为空，红。
     func testAnImportIsReleasedWhenRecordingItsOrderFails() async throws {
         let rig = try Rig()

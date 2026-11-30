@@ -153,6 +153,7 @@ enum BGTestDriver {
         return out
     }
 
+    /// 删除所有「PPass BGTest *」相册及其中资源（PhotoKit 会弹系统确认框，要人在手机上点「删除」）。
     private static func deleteTestAssets(status: StatusFile) async {
         let ids = Array(testAssetIds())
         let albums = testAlbums()
@@ -796,7 +797,7 @@ enum BGTestDriver {
         return nil
     }
 
-    /// 实测各子树占盘字节（ADR E3：不能只检查 App tmp）。
+    /// 实测各子树占盘字节（不能只检查 App tmp）。
     private static func folderDisk(status: StatusFile) {
         func du(_ url: URL) -> Int64 {
             var total: Int64 = 0

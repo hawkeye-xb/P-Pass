@@ -256,7 +256,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.delivery.deliveredIds, [1, 2])
     }
 
-    /// 照片库身份变了（换库 / 重建）：G 重置、扫描置脏（Android「getVersion 变了」的对位）。
+    /// 照片库身份变了（换库 / 重建）：G 重置、扫描置脏。
     func testAChangedLibraryIdentityResetsTheCursor() async throws {
         let rig = try Rig()
         let one = rig.photo(1, generation: 1)
@@ -334,7 +334,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertFalse(try rig.store.scanState().dirty)
     }
 
-    // MARK: 执行租约（iOS 对位 FGS）
+    // MARK: 执行租约
 
     /// 后台时间到期（onLeaseExpired）：停循环、在飞的保持传输中、等待中（EXECUTION_BLOCKED）、受阻原因记「到期」。
     func testAnExpiredLeaseStopsTheLoopAndWaits() async throws {
@@ -412,13 +412,13 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(view.waitReason, .wifi)
     }
 
-    // MARK: 唤醒（C409 / C439 / #762）
+    // MARK: 唤醒
 
     /// 每种等待原因登记的唤醒：要用户动手的不登记；Wi‑Fi / 电量登记约束唤醒；其余走探测梯。
     func testEveryWaitReasonRegistersTheRightWake() {
         for reason in WaitReason.allCases {
             switch wakePlanOf(reason) {
-            // #1069：手机上的 P-Pass 太旧只能等用户更新。#1731：来源不可用要用户回到 App 重新授权。
+            // 手机上的 P-Pass 太旧只能等用户更新；来源不可用要用户回到 App 重新授权。
             case .awaitsUser: XCTAssertTrue([.notPaired, .disabled, .phoneOutdated, .sourceUnavailable].contains(reason), "\(reason)")
             case let .whenConditionsMet(r): XCTAssertEqual(r, reason); XCTAssertTrue([.wifi, .battery].contains(reason))
             case .retryProbes: XCTAssertFalse([.notPaired, .disabled, .wifi, .battery, .phoneOutdated].contains(reason))
@@ -524,7 +524,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(try rig.current(1)?.attempts, 0)
     }
 
-    /// 没有在跑的循环时断网：什么都不做（对位 Android `cycleJob?.isActive != true → return`）。
+    /// 没有在跑的循环时断网：什么都不做。
     func testLosingTheNetworkWhileIdleIsANoOp() async throws {
         let rig = try Rig()
         await rig.start()
@@ -533,7 +533,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.scheduler.unreachableProbes.get(), 0)
     }
 
-    /// #439：前台心跳只在「桌面不可达」或「探测本身报不健康」的等待里叫醒循环；iCloud 原图的等待不叫醒。
+    /// 前台心跳只在「桌面不可达」或「探测本身报不健康」的等待里叫醒循环；iCloud 原图的等待不叫醒。
     func testTheForegroundHeartbeatWakesOnlyDesktopWaits() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -590,7 +590,7 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertFalse(outbox.contains { $0.kind == AuditKinds.roundFinished && $0.roundId == interrupted }, "一张都没结掉的轮不发终态")
     }
 
-    // MARK: #459：原图还在吗
+    // MARK: 原图还在吗
 
     /// 完整相册权限下，已确认照片的原图被删 → 打 source_missing（不改状态、不动 updated_at）；恢复 → 清掉。部分授权 → 整步跳过。
     func testSourcePresenceIsReconciledOnlyWithFullAccess() async throws {

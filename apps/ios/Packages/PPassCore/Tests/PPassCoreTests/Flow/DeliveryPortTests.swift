@@ -338,7 +338,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(unpaired, .pairingLost)
     }
 
-    // MARK: 等待循环（C-10 / C-11 / R-05 / #250）
+    // MARK: 等待循环（C-10 / C-11 / R-05）
 
     /// C-10：连着、但太久没有新的文件字节 → 主动断开，路径失败（不计次）。
     func testConnectedButNoNewFileBytesIsAPathFailureAndDisconnects() async throws {
@@ -365,7 +365,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertGreaterThan(h.progress.get().count, 3)
     }
 
-    /// #250：本地传输已完成 → 等回执之前先报一次满。
+    /// 本地传输已完成 → 等回执之前先报一次满。
     func testALocallyCompletedTransferReportsFullBytesBeforeTheReceipt() async throws {
         let h = PortHarness()
         h.provider.status.set { .completed(hash: "x") }
@@ -508,7 +508,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertNil(parseFlowPushOutcome(kind: "timeline.invalidated", data: .object(mine), tuple: h.tuple))
     }
 
-    // MARK: 桌面健康（H-01 / H-02 / #555）
+    // MARK: 桌面健康（H-01 / H-02）
 
     /// hello 的 health 按契约字段名解析；没有 health = 健康（H-02）。
     func testHelloHealthIsParsedAndAbsentMeansHealthy() async throws {
@@ -524,7 +524,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(waitReasonOf(DesktopHealth(freeBytes: 1024, libraryWritable: true, indexOk: false)), .desktopStorageError)
     }
 
-    /// #555：照片库不可写 + 剩余空间低于保留余量 = 空间不足，不是「文件夹打不开」。
+    /// 照片库不可写 + 剩余空间低于保留余量 = 空间不足，不是「文件夹打不开」。
     func testAnUnwritableLibraryOnAFullDiskReadsAsStorageFull() {
         XCTAssertEqual(waitReasonOf(DesktopHealth(freeBytes: 10 * 1024 * 1024, libraryWritable: false)), .desktopStorageFull)
         XCTAssertEqual(waitReasonOf(DesktopHealth(freeBytes: 100 * 1024 * 1024 * 1024, libraryWritable: false)), .desktopLibraryUnavailable)
@@ -544,7 +544,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(DesktopHealth.criticallyLowBytes, mib * 1024 * 1024)
     }
 
-    // MARK: 探测与配对失效（MOB-117 / #466）
+    // MARK: 探测与配对失效
 
     func testAProbeRejectedAsNotAuthorizedReportsPairingLostForThatPairingId() async {
         let h = PortHarness()

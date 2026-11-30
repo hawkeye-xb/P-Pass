@@ -114,7 +114,7 @@ final class TimelineLiveTests: XCTestCase {
         XCTAssertFalse(lost.showReconnecting)
     }
 
-    // MARK: 唯一连接状态（#1904，对位 Android #1883 `connectionStateOf`）
+    // MARK: 唯一连接状态
 
     func testConnectionStateOfFollowsAndroidPriorityOrder() {
         var s = TimelineLiveState()
