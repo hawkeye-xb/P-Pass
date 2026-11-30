@@ -1,12 +1,5 @@
 // @vitest-environment jsdom
-//
-// #1402 卡1：总览顶部、备份状态卡、设备页三处说同一件事。挂载真的
-// App.svelte，daemon 由 invoke mock 扮演（同 deviceNeedsUpdate.test.js）。
-//
-// 反证：把顶部/设备页的计数改回数列表行（含已断开的），第一条里
-// 「已配对设备 0 台」变 1 台、第二条的「另有 1 台已断开」消失。
-// 卡片空状态判据由 daemon 计数保证：把 App.svelte 的 pairedCount === 0
-// 改回「数列表里 removal=none 的行」，下面「两次 IPC 之间手机断开」这条用例变红。
+// 验证总览顶部、备份状态卡、设备页三处使用 daemon 统一下发的设备计数，不各自数列表。
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

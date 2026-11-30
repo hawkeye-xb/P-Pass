@@ -1,8 +1,4 @@
-// AUDIT-02: canonical audit operations → user-facing activity text.
-// #1044 B1：哪些事件给用户看、每轮计数怎么分类，都由 daemon 决定
-// （crates/daemon/src/audit_projection.rs；`audit.list(visibility:"user")`
-// 已在截断前过滤，`flow.round.finished` 带分好类的 `counts`）。本模块只按
-// kind 取文案。
+// 审计事件向用户文案映射（可见集过滤与计数分类由 daemon audit_projection.rs 给出）。
 
 import { t } from "./lib/i18n.js";
 

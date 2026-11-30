@@ -1,6 +1,4 @@
-/**
- * #2065：桌面端「设置 → 关于」外链清单与打开封装（与 Android / iOS 四端对齐）。
- */
+/** 桌面端「设置 → 关于」外链清单。 */
 export function aboutLinks(locale = "en") {
   const isZh = String(locale).toLowerCase().startsWith("zh");
   const prefix = isZh

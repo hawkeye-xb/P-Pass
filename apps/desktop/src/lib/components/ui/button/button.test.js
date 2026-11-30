@@ -1,11 +1,8 @@
-// DESK-15 轻量门禁：锁定 Button 的 variant/size/tone 视觉合同——数值改动
-// 必须是有意为之的一次性编辑（改这份测试），不能被无关重构悄悄带偏。
-// 不追求重型像素回归（卡片验收标准明确说不需要），只锁组件对外契约。
+// Button 组件 variant/size 视觉契约测试。
 import { describe, expect, it } from "vitest";
 import { buttonVariants } from "./button.svelte";
 
-/** 按空白切成独立 class token 再判断有没有——避免 "h-11" 被
- * "min-h-11" 这种子串误判为命中（真实踩过一次才加的）。 */
+// 按空白分词匹配，避免 "h-11" 被 "min-h-11" 子串误命中。
 function tokens(classString) {
   return new Set(classString.split(/\s+/).filter(Boolean));
 }

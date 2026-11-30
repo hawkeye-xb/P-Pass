@@ -1,17 +1,4 @@
-// DESK-08 回归锁：活动流的 #each key 必须是审计主键，不是时间戳拼串。
-//
-// 现场（2026-08-21 用户真机）：WATCH-02 一次删 5 张照片 → 5 条
-// `asset.removed_external` **全落在同一毫秒**（ts=1787292449250）。App.svelte
-// 的 `#each visibleAudit as e (e.ts + ":" + e.kind)` 立刻撞键：
-//
-//   Svelte error: each_key_duplicate
-//   Keyed each block has duplicate key `1787292449250:asset.removed_external`
-//
-// 整个活动流挂掉。**时间戳不是身份，主键才是。**
-//
-// 这是源码级断言：真正的唯一性由 Rust 侧
-// `audit_rows_in_the_same_millisecond_get_distinct_ids` 钉死（那条测的是
-// audit.list 真的给出互不相同的 id）。这里只防"有人把 key 改回去"。
+// 回归锁：活动流的 #each key 必须是审计主键 e.id（同毫秒多条事件用 ts+kind 会撞键）。
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";

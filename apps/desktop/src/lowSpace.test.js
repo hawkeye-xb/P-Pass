@@ -1,10 +1,6 @@
-// #1044 B11：低空间判定（阈值 5 GiB、回差 6 GiB、布防状态）已挪进 daemon
-// 并持久化（crates/daemon/src/low_space.rs，规则测试在那边）。桌面只负责
-// 把 status 带出的待展示通知弹出来、再 ack 掉。
+// 低空间通知接线测试（阈值判定在 daemon，桌面只负责弹出后 ack）。
 import { describe, expect, it } from "vitest";
 
-// 接线：规则再对，没接上也等于没有。反证：删掉 refresh 里的
-// showLowSpaceNotice 调用、或壳里没注册 notify_system，下面会挂。
 import { readFileSync } from "node:fs";
 const lf = (s) => s.replace(/\r\n/g, "\n");
 const app = lf(readFileSync(new URL("./App.svelte", import.meta.url), "utf8"));

@@ -1,21 +1,7 @@
-// DEV-06: 配对结果 toast 的名字，来源必须是设备表，不是手机自报名。
-//
-// 真机实测（#349 第二条评论）：同一屏上「已允许 SM-S9210 加入」与活动记录
-// 的「客厅的手机 已加入」并排出现——同一事件两个名字。弹窗标题和活动记录
-// 都对，错的只有 `confirmPair` 里那一行 toast，它用了 `pairing.confirm` 回
-// 的 `r.device`。那个字段就是队列里的自报名（crates/daemon/src/ipc.rs
-// `IpcServer::confirm` 取请求里的 device_name），永远不会是业主改过的称呼。
-//
-// 正确来源是 `pairing.pending` 那一行的 `name`：daemon 已经按 DEV-04 的口径
-// 解析过了（ipc.rs `IpcServer::pending_summary`：known 时取 device 表的 name，否则自报名），
-// 弹窗标题正因为用它才是对的。
-//
-// 反证：把 pairResultName 改回 `resp.device` 优先，或让 App.svelte 那行退回
-// `{ name: r.device }`——下面的断言会挂。
+// 配对结果 toast 优先使用设备表名称（pending 行），避免改名设备回退成手机自报名。
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { pairResultName } from "./lib/pending.js";
-// I18N-03 (#492)：App.svelte 用的就是这个共享 t()——断言的是**渲染出来的整句**，不是参数。
 import { setLocale, t } from "./lib/i18n.js";
 
 setLocale("zh");

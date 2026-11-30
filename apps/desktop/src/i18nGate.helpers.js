@@ -1,11 +1,4 @@
-// I18N-03 (#492) gate helpers: strip comments from desktop sources so the
-// "no hardcoded CJK" gate only looks at code/markup that can reach the user.
-//
-// Hand-rolled on purpose (no parser dependency): a small state machine that
-// knows JS strings / template literals / regex literals well enough that a
-// `//` inside "https://…" is not mistaken for a comment, plus Svelte's three
-// regions (<script>, <style>, markup with `{…}` expressions and <!-- -->).
-// Comments are replaced by spaces (newlines kept) so line numbers survive.
+// i18n 门禁辅助函数：剥离 JS/TS/Svelte/CSS 注释以便仅扫描可达用户的源码，保留换行符以维持行号。
 
 const blank = (s) => s.replace(/[^\n]/g, " ");
 

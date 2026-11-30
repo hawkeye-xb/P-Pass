@@ -1,19 +1,5 @@
 // @vitest-environment jsdom
-//
-// #1132 桌面无障碍（#1127 审计的 D1–D12）。两层：
-//
-// 1. axe 扫描（卡验收 2）：用与审计同一套规则集（wcag2a / wcag2aa /
-//    wcag21aa / wcag22aa / best-practice）扫主界面五个页 + 向导两个变体
-//    （含失败态）+ 打开着的配对弹窗，violation 必须为 0。color-contrast
-//    在 jsdom 不可测，按卡说明排除，改由下面对比度的数学断言 + D7/D12
-//    源码断言核对。挂载真的 App.svelte，daemon 由 invoke mock 扮演
-//    （脚手架同 deviceCountsUi.test.js）。
-//    反证：去掉某条修复（如 h1、进度条 role、弹窗 aria-label）⇒ 对应扫描红。
-// 2. 逐项断言（卡验收 3）：D2/D3/D4/D5/D6/D10 各一条能判红的测试；
-//    D7/D12 对比度直接算 WCAG 公式（token 值）钉下限。
-//
-// D9（窄窗裁切）与 E3（VoiceOver、真机键盘走查）不在 jsdom 可测范围，
-// 按卡归 E3 验收。
+// 桌面端无障碍测试：axe 扫描（主界面 5 页 + 向导 2 变体 + 配对弹窗）及对比度/焦点/可访问名逐项断言。
 import { cleanup, render, screen, fireEvent } from "@testing-library/svelte";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -531,7 +517,7 @@ describe("#1132 逐项断言", () => {
     expect((img.getAttribute("alt") || "").length).toBeGreaterThan(0);
   });
 
-  // D10 / #2079：每行「断开」/「移除」按钮的可访问名都要带上设备名，读屏才能分辨。
+  // 设备行「断开」/「移除」按钮可访问名必须包含设备名。
   it("D10 断开与移除按钮名称带设备名", async () => {
     daemon({
       devices: [
@@ -557,10 +543,7 @@ describe("#1132 逐项断言", () => {
     expect(removes.map((b) => b.getAttribute("aria-label"))).toEqual(["移除 旧手机"]);
   });
 
-  // D9 / #1924：200% 缩放与窄窗重排（WCAG 1.4.10）——设备行 flex-wrap 下，
-  // 名称容器原先只带 flex-1 min-w-0（flex-basis: 0%），中间宽度下不触发
-  // 换行反而被压到 ~24px，内部 whitespace-nowrap 按钮横向溢出盖住右侧 #ID。
-  // 反证：把名称容器改回 flex-1 min-w-0 或去掉按钮的 max-w-full / 文字截断 ⇒ 本条红。
+  // WCAG 1.4.10 重排：flex-wrap 下名称列需有最小宽度与 basis 保护，防止窄窗下溢出遮盖 #ID。
   it("D9 设备行名称列有最小宽度保护且名称按钮/改名框不会溢出盖住 #ID", async () => {
     daemon({ devices: [device("a", "Galaxy S24 Ultra")] });
     await open("#/devices");

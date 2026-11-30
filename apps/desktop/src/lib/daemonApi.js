@@ -1,7 +1,4 @@
-// #1120：后台方法 → 壳的具名命令（src-tauri/src/daemon_api.rs）。
-//
-// 没有通用转发：只有这里列出的方法能调，未知方法当场抛错。名单之外的方法
-// 即使绕过本表直接 invoke，也会被 Tauri 的 capabilities 拒绝。
+// 安全边界：仅白名单内的后台方法可经具名命令调用，其余均被本表及 Tauri capabilities 拒绝。
 import { invoke } from "@tauri-apps/api/core";
 
 export const DAEMON_COMMANDS = Object.freeze({

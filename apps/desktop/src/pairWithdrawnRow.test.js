@@ -1,17 +1,5 @@
 // @vitest-environment jsdom
-//
-// DEV-07 后续（#463，产品拍板）：手机在等待页点「取消」撤回配对请求后，
-// 桌面待确认列表里那一行**直接消失**，而不是留一行、点了「允许」才报
-// 「确认失败」。
-//
-// 前端没有为此新增代码：daemon 在撤回时把该行移出主人队列（ipc.rs
-// `live_queue`），并推已有的 `pairing.pending_changed`；App.svelte 的
-// onDaemonEvent → refresh() 重新拉 `status` + `pairing.pending`，列表空了就
-// 关确认弹窗（与主人自己处理完最后一行走同一条路）。本文件把这条既有路径
-// 钉住，挂载的是真的 App.svelte，daemon 由 invoke mock 扮演。
-//
-// 反证：把 onDaemonEvent 里的 refresh() 去掉，前两条用例必须红（弹窗和
-// 「允许加入」按钮都还在）。
+// 验证手机撤回配对请求后，桌面待确认列表及弹窗自动同步移除该行。
 import { cleanup, render, screen, fireEvent } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

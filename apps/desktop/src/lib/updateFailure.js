@@ -1,9 +1,6 @@
-// #1063：安装失败横幅的纯逻辑（App.svelte 只做接线，便于单测）。
-//
-// 失败标记由安装器 `.onInstFailed` 写（install-failed / version / service），
-// 新壳启动读一次；用户点「重试」或「关闭」后清掉。
+// 上次安装失败横幅逻辑（读取安装器标记并在重试/关闭时清除）。
 
-/** 手动下载入口：发布页（与站点 consts 的 RELEASES_URL 同源）。 */
+/** 手动下载入口：发布页。 */
 export const RELEASES_URL = "https://github.com/hawkeye-xb/P-Pass/releases/latest";
 
 /** 横幅正文 key：知道目标版本就带上，不知道就退回泛化文案。 */

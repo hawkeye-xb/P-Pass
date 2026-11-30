@@ -1,6 +1,4 @@
-// DESK-36 (#456) 向导门的判据矩阵在 Rust（`show_wizard`，lib.rs 的
-// `the_wizard_gate_separates_user_stop_from_an_abandoned_wizard`，#1045）；
-// 这里只钉前端接线：向导门读 Rust 给的 `wizard.show_wizard`，不再自己拼。
+// 向导门前端接线测试（判据矩阵在 Rust 侧，前端只读 wizard.show_wizard）。
 import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { serviceCameBack } from "./serviceGate.js";

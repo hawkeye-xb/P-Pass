@@ -1,28 +1,5 @@
 // @vitest-environment jsdom
-//
-// DESK-38 (#475)：服务从「不可用」变成「可用」时，照片墙必须自己重新拉。
-//
-// 现场（0.6.0-test.4，本机 macOS）：停服 → 退出重开 App（服务仍停，#456）→
-// 点「启动后台服务」→ 状态点变绿、daemon 可用，照片墙却一直空白，要重开 App。
-//
-// 根因：照片墙首拉（App.svelte 进照片页的 $effect）在 daemon 不可达时失败，
-// catch 之后照样把 photosLoaded 置 true、photos 留空——墙从此认定「已加载、
-// 库是空的」。之后 refresh() 只重拉状态/设备/活动，不碰墙；墙唯一的增量
-// 同步入口 syncPhotosWallIncremental 只挂在 daemon 事件上，服务刚起来、
-// 没有新照片就没有事件，于是墙永远停在空。
-//
-// 这里挂载的是真的 App.svelte，daemon 由 invoke mock 扮演：start_daemon 之前
-// 每个后台命令（#1120 起是 daemon_* 具名命令）都失败，之后正常应答。断言盯渲染出来的缩略图按钮。
-//
-// 反证：
-//   - 把 App.svelte refresh() 里「服务刚恢复 → onServiceBackOnline()」那一行
-//     去掉，前三条用例必须红（墙上 0 张）；
-//   - 把首拉 finally 里的 `if (gen === photosGen)` 去掉（过期的失败照样置
-//     photosLoaded），第三条必须红；
-//   - 把 onServiceBackOnline 改成无条件 resetPhotosWall()，「不清墙」那条必须红。
-//   - #551：把 onServiceBackOnline 里的 `thumbServiceEpoch++` 去掉，或把
-//     PhotoThumb 失败灰块上的 `bind:this={el}` 去掉，「#551」那条必须红
-//     （灰块还在）。
+// 验证服务从「不可用」恢复为「可用」时，照片墙能自动重载且不误清已有内容（含失败缩略图重试）。
 import { cleanup, render, screen, fireEvent } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 

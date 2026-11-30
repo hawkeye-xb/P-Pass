@@ -1,19 +1,5 @@
 // @vitest-environment jsdom
-//
-// DESK-09 的护栏：**挂载向导、走完三步、让 daemon 起不来，然后读渲染出来的那条红条**。
-//
-// 在这之前（QA-16 / #326）本仓没有组件渲染能力，这条链路的"护栏"是一段
-// `readFileSync` 源码 grep——字符串还在、行为已断，测试照样绿（#326 的 M3 变异）。
-//
-// B13 起红条的规矩：正文 + 错误代码，daemon 的 stderr 原文只进 console。断言盯红条里
-// 真正出现的字：
-//   1. daemon 认出原因时，说那条原因的人话，错误代码是那条 key；
-//   2. stderr 原文**不**出现在界面上；
-//   3. 兜底文案**没有**赢——读 stderr 那一步（`startupFailureKey(stderr) ||`）被摘掉时
-//      正是它顶上来，这条才是真正把 M3 钉死的判据。
-//
-// 反证（复现 #326 M3）：删掉 `lib/wizardFlow.js` finishSetup 里的
-// `startupFailureKey(stderr) ||`，本文件必须红。
+// 向导完成阶段 daemon 启动失败提示渲染测试（验证具体原因优先于兜底文案且 stderr 不进界面）。
 import { cleanup, render, screen, fireEvent } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -22,12 +8,8 @@ import WizardWindows from "./WizardWindows.svelte";
 import { setLocale } from "./lib/i18n.js";
 import { daemonMethodOf } from "./lib/daemonApi.js";
 
-// I18N-03 (#492)：文案搬进字典后按系统语言取词；这里断言的是中文原文——
-// 只搬字不改措辞，zh 下渲染结果必须和搬迁前逐字相同。
 setLocale("zh");
 
-// 那次真实事故的 stderr（装回旧版本 → 库的 migration 比二进制新）。#1044 起
-// daemon 自己认出原因、给 keyed 错误，壳拆成 { key, detail } 交给向导。
 const DAEMON_STDERR =
   "migration: migration 2 was previously applied but is missing in the resolved migrations";
 const STARTUP_ERROR = { key: "ui.startup_migration_guidance", detail: DAEMON_STDERR };

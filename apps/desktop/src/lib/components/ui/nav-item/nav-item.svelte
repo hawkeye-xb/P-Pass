@@ -2,10 +2,6 @@
 	import { cn } from "$lib/utils.js";
 	import type { Component } from "svelte";
 
-	/* DESK-15：侧栏导航项收进组件——原 App.svelte .nav-item/.nav-icon/
-	   .nav-label 三条规则（含 <1080px 收起成纯图标的响应式覆盖）原样
-	   收编为 Tailwind class，数值不变，不是重新设计。图标颜色靠
-	   currentColor 跟随按钮文字色，不用像原 CSS 那样单独覆盖。 */
 	let {
 		icon: Icon,
 		label,

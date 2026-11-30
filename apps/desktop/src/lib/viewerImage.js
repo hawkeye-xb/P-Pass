@@ -1,9 +1,7 @@
-// #1054 图片大图加载编排：按 daemon 给的真实 media_type 组 data URL，
-// `<img>` 解不了（onerror）时回退 1024 缩略图。可单测，App.svelte 只做接线。
+// 图片大图加载编排：按真实 media_type 组 data URL，解码失败回退 1024 缩略图。
 import { loadVideoThumbnail } from "./viewerVideo.js";
 
-// 只接受形如 image/<子类型> 的 MIME，防止任意字符串（含 `;`、`,`）拼进 URL。
-// 不限定具体格式：能不能解码由 `<img>` 决定，解不了走 onerror 回退。
+// 安全边界：只接受 image/<子类型> MIME，防止任意字符（如 `;`、`,`）注入 data URL。
 const IMAGE_MIME = /^image\/[a-z0-9][a-z0-9.+-]*$/;
 
 /** `asset.original` 回复 → data URL；media_type 缺失/不合法（旧 daemon）按 jpeg。 */
