@@ -159,6 +159,8 @@ async fn multi_device_same_photo_keeps_1x_original_without_links_and_syncs_sourc
     let snap = decode_albums_snapshot(&snap_bytes).unwrap();
     assert_eq!(snap.albums.len(), 3);
     assert_eq!(snap.albums_rev, db.albums_rev().await.unwrap());
+    drop(ingestor);
+    db.close().await;
 }
 
 /// 场景 2：删掉 `index.sqlite` 后执行 `rebuild`（以及新机首次打开空库恢复），
@@ -222,11 +224,14 @@ async fn rebuild_and_fresh_db_restore_shared_and_source_albums_from_ppf_snapshot
         sync_albums_snapshot(&db, &lib).await.unwrap();
         expected_rev = db.albums_rev().await.unwrap();
         assert!(lib.join(ALBUMS_SNAPSHOT_REL).is_file());
+        drop(ingestor);
+        db.close().await;
         shared_id
     };
 
     // 彻底删除本机 `index.sqlite`（连同 wal/shm），模拟索引毁损重建或换新电脑首次挂载库盘：
-    for suffix in ["", "-wal", "-shm"] {
+    std::fs::remove_file(&sqlite_path).expect("close() 后必须释放 SQLite 文件句柄（含 Windows）");
+    for suffix in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", sqlite_path.display()));
     }
     assert!(!sqlite_path.exists());
@@ -284,4 +289,100 @@ async fn rebuild_and_fresh_db_restore_shared_and_source_albums_from_ppf_snapshot
         "非空库再次调用必须幂等跳过，绝不覆盖实时变更"
     );
     assert_eq!(second_machine_db.albums_rev().await.unwrap(), expected_rev);
+    fresh_db.close().await;
+    second_machine_db.close().await;
+}
+
+/// 场景 3：
+/// 1. 目录监听 / `adopt_orphans` 复检已落位的主文件时，绝不将本机 `local_node_id` 混入手机投递照片的 `asset_source`；
+/// 2. 若 `.ppf/albums.json` 因前序故障缺失或落后，重复重试同一 `(hash, src_device, source_album)` 或执行 `finish_pending_swaps`
+///    即使 `albums_rev` 未再次递增，也会自动追平写出最新 `.ppf/albums.json`。
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_and_pending_swaps_heal_lagging_snapshot_without_polluting_device_sources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("library");
+    std::fs::create_dir_all(lib.join(".ppf")).unwrap();
+    let db = Db::open_in_memory().await.unwrap();
+    let ingestor = Ingestor::new(db.clone(), lib.clone());
+
+    let stage = tmp.path().join("cam.jpg");
+    std::fs::write(&stage, b"camera-roll-item").unwrap();
+    let hash_arr = hash_file(&stage).unwrap();
+    let phone_dev = vec![0x55u8; 32];
+    let local_desktop = [0xEEu8; 32];
+
+    let rel = match ingestor
+        .ingest_flow_with_source(
+            &IncomingFile {
+                src_path: stage,
+                file_name: "CAM_01.JPG".into(),
+                media_type: "image/jpeg".into(),
+                src_device: phone_dev.clone(),
+                capture_at_ms_hint: Some(1_730_000_200_000),
+            },
+            &SourceHint {
+                source_kind: Some("library".into()),
+                source_album: Some("Camera".into()),
+            },
+        )
+        .await
+        .unwrap()
+    {
+        IngestOutcome::New(r) => r,
+        other => panic!("expected New, got {other:?}"),
+    };
+
+    // 模拟 LibraryWatcher 与每小时 `adopt_orphans` 扫过这同一份主文件：
+    let watch_out = ingestor
+        .ingest(&IncomingFile {
+            src_path: lib.join(&rel),
+            file_name: "CAM_01.JPG".into(),
+            media_type: "image/jpeg".into(),
+            src_device: local_desktop.to_vec(),
+            capture_at_ms_hint: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(watch_out, IngestOutcome::Duplicate);
+    adopt_orphans(&db, &lib, &local_desktop).await.unwrap();
+
+    let sources = db.list_asset_sources(&hash_arr).await.unwrap();
+    assert_eq!(
+        sources.len(),
+        1,
+        "目录监听与孤儿巡检不得把桌面本机身份塞进手机照片的 asset_source：{sources:?}"
+    );
+    assert_eq!(sources[0].src_device, phone_dev);
+
+    // 模拟上次快照写盘中途崩溃导致 `.ppf/albums.json` 缺失，随后手机用完全相同的来源幂等重试：
+    let snap_path = lib.join(ALBUMS_SNAPSHOT_REL);
+    std::fs::remove_file(&snap_path).unwrap();
+    assert!(!snap_path.exists());
+
+    ingestor
+        .record_duplicate_source(
+            &hash_arr,
+            &phone_dev,
+            "CAM_01.JPG",
+            &SourceHint {
+                source_kind: Some("library".into()),
+                source_album: Some("Camera".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        snap_path.is_file(),
+        "幂等重试即使 albums_changed == false 也必须追平缺失的 .ppf/albums.json"
+    );
+
+    // 再次移走快照，验证 daemon 启动入口 `finish_pending_swaps` 同样追平落后的快照：
+    std::fs::remove_file(&snap_path).unwrap();
+    assert_eq!(ingestor.finish_pending_swaps().await.unwrap(), 0);
+    let healed = decode_albums_snapshot(&std::fs::read(&snap_path).unwrap()).unwrap();
+    assert_eq!(healed.albums_rev, db.albums_rev().await.unwrap());
+    assert_eq!(healed.albums.len(), 1);
+
+    drop(ingestor);
+    db.close().await;
 }

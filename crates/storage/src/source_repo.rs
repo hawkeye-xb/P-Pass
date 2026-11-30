@@ -115,40 +115,8 @@ impl Db {
     ///
     /// 返回 `Ok(true)` 表示本次事务修改了相册或相册条目（调用方随后应原子同步 `.ppf/albums.json`）。
     pub async fn record_source_delivery(&self, s: &AssetSource) -> Result<bool> {
-        let normalized_album = s
-            .source_album
-            .as_deref()
-            .map(str::trim)
-            .filter(|k| !k.is_empty());
-
-        let mut tx = self.pool().begin().await?;
-        sqlx::query(
-            "INSERT INTO asset_source (
-                 hash, rel_path, src_device, file_name, source_kind, source_album, added_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(hash, src_device, rel_path) DO UPDATE
-               SET file_name = excluded.file_name,
-                   source_kind = excluded.source_kind,
-                   source_album = COALESCE(excluded.source_album, asset_source.source_album),
-                   added_at = MIN(asset_source.added_at, excluded.added_at)",
-        )
-        .bind(&s.hash)
-        .bind(&s.rel_path)
-        .bind(&s.src_device)
-        .bind(&s.file_name)
-        .bind(&s.source_kind)
-        .bind(normalized_album)
-        .bind(s.added_at)
-        .execute(&mut *tx)
-        .await?;
-
-        let albums_changed = if let Some(album_key) = normalized_album {
-            ensure_source_album_item_tx(&mut tx, &s.src_device, album_key, &s.hash, s.added_at)
-                .await?
-        } else {
-            false
-        };
-
+        let mut tx = self.begin_immediate().await?;
+        let albums_changed = record_source_delivery_tx(&mut tx, s).await?;
         tx.commit().await?;
         Ok(albums_changed)
     }
@@ -183,48 +151,22 @@ impl Db {
     }
 
     /// 当旧主路径 `dead_rel_path` 失效（被删或库内移动）且确认 `survivor_rel_path` 存活时：
-    /// 在单事务内把挂在 `dead_rel_path` 下的逻辑设备来源迁移至 `survivor_rel_path`、
-    /// 删除失效路径记录，并将 `asset.rel_path` 晋升为 `survivor_rel_path`。
+    /// 在单事务内先以 `WHERE hash = ?2 AND rel_path = ?3` 条件将 `asset.rel_path` 晋升为
+    /// `survivor_rel_path`，仅当主路径仍等于 `dead_rel_path` 时才把挂在其下的逻辑设备来源迁移至
+    /// `survivor_rel_path` 并清理失效路径记录（若并发调用已抢先改写主路径则返回 `Ok(0)`，绝不倒退覆盖）。
     pub async fn promote_asset_path(
         &self,
         hash: &[u8],
         dead_rel_path: &str,
         survivor_rel_path: &str,
     ) -> Result<u64> {
-        let mut tx = self.pool().begin().await?;
-        if dead_rel_path != survivor_rel_path {
-            sqlx::query(
-                "INSERT INTO asset_source (
-                     hash, rel_path, src_device, file_name, source_kind, source_album, added_at
-                 )
-                 SELECT hash, ?1, src_device, file_name, source_kind, source_album, added_at
-                 FROM asset_source
-                 WHERE hash = ?2 AND rel_path = ?3
-                 ON CONFLICT(hash, src_device, rel_path) DO UPDATE
-                   SET source_album = COALESCE(asset_source.source_album, excluded.source_album),
-                       added_at = MIN(asset_source.added_at, excluded.added_at)",
-            )
-            .bind(survivor_rel_path)
-            .bind(hash)
-            .bind(dead_rel_path)
-            .execute(&mut *tx)
-            .await?;
-
-            sqlx::query("DELETE FROM asset_source WHERE hash = ?1 AND rel_path = ?2")
-                .bind(hash)
-                .bind(dead_rel_path)
-                .execute(&mut *tx)
-                .await?;
+        let mut tx = self.begin_immediate().await?;
+        let affected =
+            promote_asset_path_tx(&mut tx, hash, dead_rel_path, survivor_rel_path).await?;
+        if affected > 0 {
+            tx.commit().await?;
         }
-
-        let res = sqlx::query("UPDATE asset SET rel_path = ?1 WHERE hash = ?2")
-            .bind(survivor_rel_path)
-            .bind(hash)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-        Ok(res.rows_affected())
+        Ok(affected)
     }
 
     /// 当主路径 `primary_rel_path` 存活，但某个次要物理副本路径 `dead_rel_path` 已被删除时，
@@ -238,7 +180,7 @@ impl Db {
         if dead_rel_path == primary_rel_path {
             return Ok(0);
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         sqlx::query(
             "INSERT INTO asset_source (
                  hash, rel_path, src_device, file_name, source_kind, source_album, added_at
@@ -321,6 +263,83 @@ impl Db {
             .await?
             .rows_affected())
     }
+}
+
+pub(crate) async fn record_source_delivery_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    s: &AssetSource,
+) -> Result<bool> {
+    let normalized_album = s
+        .source_album
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+
+    sqlx::query(
+        "INSERT INTO asset_source (
+             hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(hash, src_device, rel_path) DO UPDATE
+           SET file_name = excluded.file_name,
+               source_kind = excluded.source_kind,
+               source_album = COALESCE(excluded.source_album, asset_source.source_album),
+               added_at = MIN(asset_source.added_at, excluded.added_at)",
+    )
+    .bind(&s.hash)
+    .bind(&s.rel_path)
+    .bind(&s.src_device)
+    .bind(&s.file_name)
+    .bind(&s.source_kind)
+    .bind(normalized_album)
+    .bind(s.added_at)
+    .execute(&mut **tx)
+    .await?;
+
+    if let Some(album_key) = normalized_album {
+        ensure_source_album_item_tx(tx, &s.src_device, album_key, &s.hash, s.added_at).await
+    } else {
+        Ok(false)
+    }
+}
+
+pub(crate) async fn promote_asset_path_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    hash: &[u8],
+    dead_rel_path: &str,
+    survivor_rel_path: &str,
+) -> Result<u64> {
+    let res = sqlx::query("UPDATE asset SET rel_path = ?1 WHERE hash = ?2 AND rel_path = ?3")
+        .bind(survivor_rel_path)
+        .bind(hash)
+        .bind(dead_rel_path)
+        .execute(&mut **tx)
+        .await?;
+    let affected = res.rows_affected();
+    if affected > 0 && dead_rel_path != survivor_rel_path {
+        sqlx::query(
+            "INSERT INTO asset_source (
+                 hash, rel_path, src_device, file_name, source_kind, source_album, added_at
+             )
+             SELECT hash, ?1, src_device, file_name, source_kind, source_album, added_at
+             FROM asset_source
+             WHERE hash = ?2 AND rel_path = ?3
+             ON CONFLICT(hash, src_device, rel_path) DO UPDATE
+               SET source_album = COALESCE(asset_source.source_album, excluded.source_album),
+                   added_at = MIN(asset_source.added_at, excluded.added_at)",
+        )
+        .bind(survivor_rel_path)
+        .bind(hash)
+        .bind(dead_rel_path)
+        .execute(&mut **tx)
+        .await?;
+
+        sqlx::query("DELETE FROM asset_source WHERE hash = ?1 AND rel_path = ?2")
+            .bind(hash)
+            .bind(dead_rel_path)
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(affected)
 }
 
 #[cfg(test)]
@@ -517,5 +536,87 @@ mod tests {
         // 删除伴随视频后，配对关系随 ON DELETE CASCADE 自动解除
         db.delete_asset(&video.hash).await.unwrap();
         assert_eq!(db.get_pair_by_primary(&still.hash).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn stale_promote_asset_path_never_overwrites_newer_primary_or_sources() {
+        let db = Db::open_in_memory().await.unwrap();
+        let old_primary = "originals/dev1/2026/11/old.jpg";
+        let newer_primary = "originals/dev1/2026/11/newer.jpg";
+        let stale_cand = "originals/dev1/2026/11/stale_cand.jpg";
+        let a = make_asset(20, old_primary, 0x11);
+        db.insert_asset(&a).await.unwrap();
+        db.record_source_delivery(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: old_primary.into(),
+            src_device: vec![0x11; 32],
+            file_name: "old.jpg".into(),
+            source_kind: "library".into(),
+            source_album: Some("旅行".into()),
+            added_at: 100,
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            db.promote_asset_path(&a.hash, old_primary, newer_primary)
+                .await
+                .unwrap(),
+            1
+        );
+        // 迟到的旧对账拿着已过期的 `old_primary` 试图晋升 `stale_cand`，必须因主路径不匹配返回 0：
+        assert_eq!(
+            db.promote_asset_path(&a.hash, old_primary, stale_cand)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.get_asset(&a.hash).await.unwrap().unwrap().rel_path,
+            newer_primary
+        );
+        let sources = db.list_asset_sources(&a.hash).await.unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].rel_path, newer_primary);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_update_asset_rel_path_moves_sources_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("index.sqlite")).await.unwrap();
+        let start = "originals/p0.jpg";
+        let a = make_asset(21, start, 0x11);
+        db.insert_asset(&a).await.unwrap();
+        db.record_source_delivery(&AssetSource {
+            hash: a.hash.clone(),
+            rel_path: start.into(),
+            src_device: vec![0x11; 32],
+            file_name: "p0.jpg".into(),
+            source_kind: "library".into(),
+            source_album: Some("家庭".into()),
+            added_at: 100,
+        })
+        .await
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 1..=8 {
+            let db_c = db.clone();
+            let h = a.hash.clone();
+            handles.push(tokio::spawn(async move {
+                db_c.update_asset_rel_path(&h, &format!("originals/p{idx}.jpg"))
+                    .await
+                    .unwrap()
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap(), 1);
+        }
+
+        let final_rel = db.get_asset(&a.hash).await.unwrap().unwrap().rel_path;
+        let sources = db.list_asset_sources(&a.hash).await.unwrap();
+        assert_eq!(sources.len(), 1, "并发改路径绝不能留下旧路径残影");
+        assert_eq!(sources[0].rel_path, final_rel);
+        db.close().await;
     }
 }

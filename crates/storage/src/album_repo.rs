@@ -253,7 +253,7 @@ impl Db {
         now_ms: i64,
     ) -> Result<Album> {
         let album_id = generate_hex_id()?;
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         sqlx::query(
             "INSERT INTO album (
                  album_id, kind, owner_device, source_key, name, cover_hash,
@@ -283,7 +283,7 @@ impl Db {
 
     /// 重命名相册，若存在则同事务递增 `album.rev` 与 `albums_rev`。返回受影响行数。
     pub async fn rename_album(&self, album_id: &str, new_name: &str, now_ms: i64) -> Result<u64> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let res = sqlx::query(
             "UPDATE album
              SET name = ?1, rev = rev + 1, updated_at = MAX(updated_at, ?2)
@@ -304,7 +304,7 @@ impl Db {
 
     /// 删除相册（仅删虚拟相册及级联 `album_item`，绝不触碰 `asset` 与磁盘原图）。
     pub async fn delete_album(&self, album_id: &str) -> Result<u64> {
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let res = sqlx::query("DELETE FROM album WHERE album_id = ?1")
             .bind(album_id)
             .execute(&mut *tx)
@@ -328,7 +328,7 @@ impl Db {
         if hashes.is_empty() {
             return Ok(0);
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let mut inserted = 0u64;
         for hash in hashes {
             let res = sqlx::query(
@@ -373,7 +373,7 @@ impl Db {
         if hashes.is_empty() {
             return Ok(0);
         }
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let mut removed = 0u64;
         for hash in hashes {
             let res = sqlx::query("DELETE FROM album_item WHERE album_id = ?1 AND hash = ?2")
@@ -546,7 +546,7 @@ impl Db {
             return Err(StorageError::UnsupportedSnapshotVersion(snap.schema_ver));
         }
 
-        let mut tx = self.pool().begin().await?;
+        let mut tx = self.begin_immediate().await?;
         let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM album")
             .fetch_one(&mut *tx)
             .await?;

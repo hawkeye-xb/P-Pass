@@ -3,15 +3,18 @@
 //! 设计依据（`docs/decisions/2026-11-30-013-m1-foundation.md` §1）：
 //! - 索引 `index.sqlite` 存放在本机目录，而虚拟相册结构属于用户/家庭组织资产，无法仅靠
 //!   `originals/` 目录树反推；因此在库盘 `.ppf/albums.json` 维护原子快照；
-//! - 写入采用同目录临时文件 + `sync_all` + `rename` 原子替换；若 `library_root` 本身不存在
-//!   （如外接盘未挂载，`#1253`），绝不凭空创建目录；
+//! - 写入采用同目录临时文件 + `sync_all` + `rename` 原子替换；若 `library_root` 或其下的库标记
+//!   `.ppf/` 目录不存在（如外接盘未挂载或卸载后残留空挂载点，`#1253`），绝不凭空创建目录；
+//! - 进程内串行化导出与写入，且单调校验 `albums_rev` 不回退；
 //! - `rebuild` 或新机首次开库检测到 `album` 表为空且 `.ppf/albums.json` 存在时，自动导入恢复
 //!   `album`、`album_item` 与 `albums_rev`（含当时磁盘暂缺哈希的引用）。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
-use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use storage::{
@@ -170,9 +173,59 @@ pub fn decode_albums_snapshot(bytes: &[u8]) -> Result<AlbumsSnapshot> {
     })
 }
 
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const TMP_PREFIX: &str = ".albums.json.tmp-";
+
+fn snapshot_sync_lock_for(library_root: &Path) -> Arc<tokio::sync::Mutex<()>> {
+    type LockMap = Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>;
+    static LOCKS: OnceLock<LockMap> = OnceLock::new();
+    let key = library_root
+        .canonicalize()
+        .unwrap_or_else(|_| library_root.to_path_buf());
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 清扫 `.ppf/` 下由已退出旧进程崩溃遗留的 `.albums.json.tmp-<pid>-<seq>` 临时普通文件；
+/// 本进程 `pid` 正在写的临时文件一律不碰。
+fn sweep_stale_snapshot_temps(ppf_dir: &Path) {
+    let Ok(rd) = fs::read_dir(ppf_dir) else {
+        return;
+    };
+    let self_pid = std::process::id();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = s.strip_prefix(TMP_PREFIX) else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
 /// 原子写入 `<library_root>/.ppf/albums.json`（同目录临时文件 + `sync_all` + `rename`）。
 ///
-/// 若 `library_root` 当前不存在，返回 `Ok(false)`，绝不在未挂载路径建假目录（`#1253`）。
+/// - 若 `library_root` 或其下的库标记目录 `.ppf/` 当前不存在，返回 `Ok(false)`，绝不在未挂载路径
+///   或卸载后残留的空挂载点目录凭空创建 `.ppf` 假库标记（`#1253`）；
+/// - 若磁盘上已有可解码的快照且 `existing.albums_rev > snap.albums_rev`，拒绝倒退覆盖并返回 `Ok(false)`。
 pub fn write_albums_snapshot_atomically(
     library_root: &Path,
     snap: &AlbumsSnapshot,
@@ -184,16 +237,18 @@ pub fn write_albums_snapshot_atomically(
     let parent = target
         .parent()
         .expect("ALBUMS_SNAPSHOT_REL has .ppf parent");
-    fs::create_dir_all(parent).map_err(|source| IndexError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
+    if !parent.is_dir() {
+        return Ok(false);
+    }
 
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(".albums.json.tmp-{}-{nanos}", std::process::id()));
+    if let Ok(Some(existing)) = read_albums_snapshot(library_root) {
+        if existing.albums_rev > snap.albums_rev {
+            return Ok(false);
+        }
+    }
+
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("{TMP_PREFIX}{}-{seq}", std::process::id()));
     let payload = encode_albums_snapshot(snap);
 
     let write_res = (|| -> std::io::Result<()> {
@@ -211,6 +266,7 @@ pub fn write_albums_snapshot_atomically(
             source,
         });
     }
+    sweep_stale_snapshot_temps(parent);
     Ok(true)
 }
 
@@ -231,7 +287,47 @@ pub fn read_albums_snapshot(library_root: &Path) -> Result<Option<AlbumsSnapshot
 }
 
 /// 从 `db` 导出当前全量相册账本并原子落盘至 `<library_root>/.ppf/albums.json`。
+///
+/// 按 `library_root` 串行化「导出 + 原子落盘」临界区，防止同库并发变更时旧导出晚落盘覆盖新快照，
+/// 同时不阻塞不同库目录之间的独立操作。
 pub async fn sync_albums_snapshot(db: &Db, library_root: &Path) -> Result<bool> {
+    let lock = snapshot_sync_lock_for(library_root);
+    let _guard = lock.lock().await;
+    let snap = db.export_albums_snapshot().await?;
+    let root = library_root.to_path_buf();
+    tokio::task::spawn_blocking(move || write_albums_snapshot_atomically(&root, &snap))
+        .await
+        .expect("albums snapshot write task panicked")
+}
+
+/// 当 `db.albums_rev() > 0` 且磁盘 `<library_root>/.ppf/albums.json` 缺失、损坏或修订号落后时，
+/// 在同库互斥锁内重新导出并原子追平快照（供失败后幂等重试、`supersede` 恢复等路径自愈）。
+pub async fn sync_albums_snapshot_if_behind(db: &Db, library_root: &Path) -> Result<bool> {
+    if db.albums_rev().await? <= 0 {
+        return Ok(false);
+    }
+    let lock = snapshot_sync_lock_for(library_root);
+    let _guard = lock.lock().await;
+    let db_rev = db.albums_rev().await?;
+    if db_rev <= 0 {
+        return Ok(false);
+    }
+    let probe_root = library_root.to_path_buf();
+    let needs_sync = tokio::task::spawn_blocking(move || {
+        if !probe_root.is_dir() || !probe_root.join(".ppf").is_dir() {
+            return false;
+        }
+        !matches!(
+            read_albums_snapshot(&probe_root),
+            Ok(Some(existing)) if existing.albums_rev >= db_rev
+        )
+    })
+    .await
+    .expect("albums snapshot probe task panicked");
+
+    if !needs_sync {
+        return Ok(false);
+    }
     let snap = db.export_albums_snapshot().await?;
     let root = library_root.to_path_buf();
     tokio::task::spawn_blocking(move || write_albums_snapshot_atomically(&root, &snap))
@@ -243,6 +339,15 @@ pub async fn sync_albums_snapshot(db: &Db, library_root: &Path) -> Result<bool> 
 ///
 /// 返回 `Ok(true)` 表示实际执行了恢复；表非空或快照文件不存在均返回 `Ok(false)`。
 pub async fn restore_albums_from_snapshot_if_empty(db: &Db, library_root: &Path) -> Result<bool> {
+    let sweep_root = library_root.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let ppf = sweep_root.join(".ppf");
+        if ppf.is_dir() {
+            sweep_stale_snapshot_temps(&ppf);
+        }
+    })
+    .await;
+
     if db.count_albums().await? > 0 {
         return Ok(false);
     }
@@ -351,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_library_root_is_never_created_by_snapshot_writer() {
+    fn missing_library_root_or_missing_ppf_marker_is_never_created_by_snapshot_writer() {
         let dir = tempfile::tempdir().unwrap();
         let missing_root = dir.path().join("unmounted-disk");
         let snap = AlbumsSnapshot {
@@ -364,5 +469,117 @@ mod tests {
             !missing_root.exists(),
             "#1253：未挂载的库根目录绝不能被快照写入凭空建出来"
         );
+
+        // 外接盘卸载后残留空挂载点目录（`library_root` 存在但无 `.ppf` 库标记目录）：
+        // 绝不能凭空新建 `.ppf` 假库标记目录（`#1253`）。
+        let empty_mountpoint = dir.path().join("unmounted-mountpoint-stub");
+        fs::create_dir_all(&empty_mountpoint).unwrap();
+        assert!(!write_albums_snapshot_atomically(&empty_mountpoint, &snap).unwrap());
+        assert!(
+            !empty_mountpoint.join(".ppf").exists(),
+            "#1253：空挂载点目录下缺失 `.ppf` 时绝不能创建 `.ppf` 假库标记"
+        );
+    }
+
+    #[test]
+    fn stale_lower_albums_rev_never_overwrites_newer_snapshot_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        fs::create_dir_all(root.join(".ppf")).unwrap();
+
+        let newer = AlbumsSnapshot {
+            schema_ver: ALBUMS_SNAPSHOT_SCHEMA_VER,
+            albums_rev: 10,
+            albums: vec![SnapshotAlbum {
+                album_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                kind: AlbumKind::Shared,
+                owner_device: None,
+                source_key: None,
+                name: "最新相册".into(),
+                cover_hash: None,
+                rev: 2,
+                created_at: 100,
+                updated_at: 200,
+                items: vec![],
+            }],
+        };
+        assert!(write_albums_snapshot_atomically(&root, &newer).unwrap());
+
+        let stale = AlbumsSnapshot {
+            schema_ver: ALBUMS_SNAPSHOT_SCHEMA_VER,
+            albums_rev: 9,
+            albums: vec![],
+        };
+        assert!(
+            !write_albums_snapshot_atomically(&root, &stale).unwrap(),
+            "旧版本快照不得倒退覆盖磁盘上的新版本快照"
+        );
+
+        let on_disk = read_albums_snapshot(&root).unwrap().unwrap();
+        assert_eq!(on_disk, newer);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_sync_albums_snapshot_converges_to_latest_db_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        fs::create_dir_all(root.join(".ppf")).unwrap();
+        let db = Db::open(&dir.path().join("index.sqlite")).await.unwrap();
+
+        let mut handles = Vec::new();
+        for idx in 0..16 {
+            let db_clone = db.clone();
+            let root_clone = root.clone();
+            handles.push(tokio::spawn(async move {
+                db_clone
+                    .create_shared_album(&format!("并发相册-{idx}"), None, 1_700_000_000_000 + idx)
+                    .await
+                    .unwrap();
+                assert!(sync_albums_snapshot(&db_clone, &root_clone).await.unwrap());
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let expected_rev = db.albums_rev().await.unwrap();
+        assert_eq!(expected_rev, 16);
+        let on_disk = read_albums_snapshot(&root).unwrap().unwrap();
+        assert_eq!(on_disk.albums_rev, expected_rev);
+        assert_eq!(on_disk.albums.len(), 16);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn sync_albums_snapshot_if_behind_heals_missing_or_stale_snapshot_and_sweeps_orphan_tmp()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        let ppf = root.join(".ppf");
+        fs::create_dir_all(&ppf).unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+
+        // albums_rev == 0 时不做任何落盘
+        assert!(!sync_albums_snapshot_if_behind(&db, &root).await.unwrap());
+        assert!(!root.join(ALBUMS_SNAPSHOT_REL).exists());
+
+        // 模拟旧崩溃进程留下的 `.albums.json.tmp-<other_pid>-0` 孤儿文件：
+        let other_pid = std::process::id().wrapping_add(99_999);
+        let orphan_tmp = ppf.join(format!(".albums.json.tmp-{other_pid}-0"));
+        fs::write(&orphan_tmp, b"partial-crash-bytes").unwrap();
+
+        // DB 已有修订但前次落盘曾失败（磁盘上尚无 albums.json）：`if_behind` 必须自动补齐并清扫孤儿 tmp
+        db.create_shared_album("补写相册", None, 1000)
+            .await
+            .unwrap();
+        assert!(sync_albums_snapshot_if_behind(&db, &root).await.unwrap());
+        assert!(!orphan_tmp.exists(), "非当前进程的崩溃残留临时文件应被清扫");
+        assert_eq!(
+            read_albums_snapshot(&root).unwrap().unwrap().albums_rev,
+            db.albums_rev().await.unwrap()
+        );
+
+        // 已追平时再次调用应幂等返回 false
+        assert!(!sync_albums_snapshot_if_behind(&db, &root).await.unwrap());
     }
 }

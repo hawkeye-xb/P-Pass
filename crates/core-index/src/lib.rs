@@ -19,8 +19,8 @@ mod timeline;
 
 pub use albums_snapshot::{
     decode_albums_snapshot, encode_albums_snapshot, read_albums_snapshot,
-    restore_albums_from_snapshot_if_empty, sync_albums_snapshot, write_albums_snapshot_atomically,
-    ALBUMS_SNAPSHOT_REL,
+    restore_albums_from_snapshot_if_empty, sync_albums_snapshot, sync_albums_snapshot_if_behind,
+    write_albums_snapshot_atomically, ALBUMS_SNAPSHOT_REL,
 };
 pub use confine::{resolve_in_library, resolve_in_library_or_missing, ConfineError};
 pub use dedup::hash_file;

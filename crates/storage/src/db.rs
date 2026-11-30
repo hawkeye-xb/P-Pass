@@ -165,6 +165,12 @@ impl Db {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    /// 开启 `BEGIN IMMEDIATE` 写事务：在事务起点即经 SQLite `busy_timeout` 排队获取写锁，
+    /// 避免多连接池下「先 `SELECT` 拿读快照、再 `UPDATE/INSERT` 升级写锁」触发 `SQLITE_BUSY_SNAPSHOT`。
+    pub(crate) async fn begin_immediate(&self) -> Result<sqlx::Transaction<'_, sqlx::Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
 }
 
 /// 在事务外临时关闭外键约束后执行嵌入式迁移，完成后无条件恢复 `PRAGMA foreign_keys = ON`。

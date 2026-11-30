@@ -36,8 +36,39 @@ use crate::events::{self, EventBus};
 pub(crate) enum MissingAssetOutcome {
     /// `asset_source` 中存在另一份存活且内容一致的物理副本，已晋升为新主路径。
     Promoted(String),
+    /// 并发路径已先行改变了该资产的主路径（或文件已回到原位），本轮跳过删除。
+    ConcurrentChanged,
     /// 无任何存活副本，已按外部删除清理 `asset` 行并记录 `external_delete` 墓碑。
     Removed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CandidateProbe {
+    MissingOrInvalid,
+    LiveHash([u8; 32]),
+}
+
+fn probe_candidate_file(full: &std::path::Path) -> std::io::Result<CandidateProbe> {
+    let meta = match std::fs::symlink_metadata(full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CandidateProbe::MissingOrInvalid);
+        }
+        Err(e) => return Err(e),
+    };
+    if !meta.file_type().is_file() || meta.len() == 0 {
+        return Ok(CandidateProbe::MissingOrInvalid);
+    }
+    match core_index::hash_file(full) {
+        Ok(h) => Ok(CandidateProbe::LiveHash(h)),
+        Err(core_index::IndexError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(CandidateProbe::MissingOrInvalid)
+        }
+        Err(core_index::IndexError::Io { source, .. }) => Err(source),
+        Err(other) => Err(std::io::Error::other(other.to_string())),
+    }
 }
 
 /// 一轮对账的统计（供调用方记录/测试断言）。
@@ -230,13 +261,27 @@ impl Reconcile {
 
     /// #2149：主路径 `rel_path` 缺失时的统一裁决（`run_once` 与 `LibraryWatcher::reconcile_under` 共用）：
     /// 1. 先检查 `asset_source` 是否登记了另一份存活的普通文件副本且 BLAKE3 哈希仍等于 `hash`；
-    ///    若有，调用 `promote_asset_path` 将存活副本提升为主路径并合并来源，不删 `asset`、不删缩略图、不写墓碑；
-    /// 2. 若无任何存活副本，调用 `remove_asset` 执行外部删除（`album_item` 无外键级联，相册哈希引用保留）。
+    ///    - 若遇到权限拒绝或瞬态 I/O 错误（非 `ErrorKind::NotFound`），记 `warn` 并提前返回 `Err`，绝不误删 `asset`；
+    ///    - 若找到匹配副本，调用条件化 `promote_asset_path` 将存活副本提升为主路径并合并来源，不删 `asset`、不删缩略图、不写墓碑；
+    /// 2. 若无任何存活副本，复核索引行仍停留在 `rel_path` 且原路径仍缺失后，调用 `remove_asset` 执行外部删除。
     pub(crate) async fn reconcile_missing_asset(
         &self,
         hash: &[u8],
         rel_path: &str,
-    ) -> storage::Result<MissingAssetOutcome> {
+    ) -> core_index::Result<MissingAssetOutcome> {
+        self.reconcile_missing_asset_with(hash, rel_path, probe_candidate_file)
+            .await
+    }
+
+    async fn reconcile_missing_asset_with<F>(
+        &self,
+        hash: &[u8],
+        rel_path: &str,
+        probe: F,
+    ) -> core_index::Result<MissingAssetOutcome>
+    where
+        F: Fn(&std::path::Path) -> std::io::Result<CandidateProbe> + Send + Sync + Copy + 'static,
+    {
         let candidates = self.db.list_distinct_source_rel_paths(hash).await?;
         let mut dead_cands = Vec::new();
         for cand in candidates {
@@ -244,26 +289,50 @@ impl Reconcile {
                 continue;
             }
             let full = self.library_root.join(&cand);
-            let is_live_regular = std::fs::symlink_metadata(&full)
-                .map(|m| m.file_type().is_file() && m.len() > 0)
-                .unwrap_or(false);
-            if !is_live_regular {
-                dead_cands.push(cand);
-                continue;
-            }
-            let matches_hash = tokio::task::spawn_blocking(move || core_index::hash_file(&full))
+            let full_for_probe = full.clone();
+            let probed = tokio::task::spawn_blocking(move || probe(&full_for_probe))
                 .await
-                .ok()
-                .and_then(|r| r.ok())
-                .map(|actual| actual.as_slice() == hash)
-                .unwrap_or(false);
-            if matches_hash {
-                self.db.promote_asset_path(hash, rel_path, &cand).await?;
-                for dead in &dead_cands {
-                    let _ = self.db.prune_dead_source_path(hash, dead, &cand).await;
+                .map_err(|e| core_index::IndexError::Io {
+                    path: full.clone(),
+                    source: std::io::Error::other(e.to_string()),
+                })?;
+            match probed {
+                Err(io_err) => {
+                    tracing::warn!(
+                        "SYNC-01: 读取候选副本 {} 遇到非缺失 I/O 错误，跳过本轮删除以防误删：{io_err}",
+                        full.display()
+                    );
+                    return Err(core_index::IndexError::Io {
+                        path: full,
+                        source: io_err,
+                    });
                 }
-                return Ok(MissingAssetOutcome::Promoted(cand));
+                Ok(CandidateProbe::MissingOrInvalid) => {
+                    dead_cands.push(cand);
+                }
+                Ok(CandidateProbe::LiveHash(actual)) => {
+                    if actual.as_slice() == hash {
+                        let promoted = self.db.promote_asset_path(hash, rel_path, &cand).await?;
+                        if promoted == 0 {
+                            return Ok(MissingAssetOutcome::ConcurrentChanged);
+                        }
+                        for dead in &dead_cands {
+                            let _ = self.db.prune_dead_source_path(hash, dead, &cand).await;
+                        }
+                        return Ok(MissingAssetOutcome::Promoted(cand));
+                    }
+                }
             }
+        }
+        match self.db.get_asset(hash).await? {
+            None => return Ok(MissingAssetOutcome::ConcurrentChanged),
+            Some(current) if current.rel_path != rel_path => {
+                return Ok(MissingAssetOutcome::ConcurrentChanged);
+            }
+            Some(_) => {}
+        }
+        if self.library_root.join(rel_path).exists() {
+            return Ok(MissingAssetOutcome::ConcurrentChanged);
         }
         self.remove_asset(hash, rel_path).await?;
         Ok(MissingAssetOutcome::Removed)
@@ -811,5 +880,79 @@ mod tests {
         let restored = db.list_album_assets(&album.album_id).await.unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].hash, hash);
+    }
+
+    // #2149 防误删护栏：
+    // 1. 候选副本存在但探针遇到权限拒绝 / 瞬态 I/O 错误（非 NotFound）时，绝不能把该副本视作已死并误删 `asset`；
+    // 2. 若枚举缺失列表后并发流程已把 `asset.rel_path` 迁到新路径，持旧 `rel_path` 的对账必须返回 `ConcurrentChanged`，不得覆盖新路径或删除资产。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn candidate_io_error_or_stale_rel_path_never_deletes_live_asset() {
+        let db = Db::open_in_memory().await.unwrap();
+        let dir = library_dir();
+        let hash = vec![0x99u8; 32];
+        db.insert_asset(&storage::Asset {
+            hash: hash.clone(),
+            rel_path: "originals/a/gone.jpg".into(),
+            media_type: "image/jpeg".into(),
+            bytes: 16,
+            taken_at: Some(10),
+            width: None,
+            height: None,
+            src_device: vec![0x11; 32],
+            added_at: 10,
+            thumb_state: 1,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+        db.upsert_asset_source(&storage::AssetSource {
+            hash: hash.clone(),
+            rel_path: "originals/b/locked_copy.jpg".into(),
+            src_device: vec![0x22; 32],
+            file_name: "locked_copy.jpg".into(),
+            source_kind: "library".into(),
+            source_album: None,
+            added_at: 11,
+        })
+        .await
+        .unwrap();
+
+        let reconcile = Reconcile::new(db.clone(), dir.path());
+        let io_res = reconcile
+            .reconcile_missing_asset_with(&hash, "originals/a/gone.jpg", |_p| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "transient EACCES on secondary copy",
+                ))
+            })
+            .await;
+        assert!(io_res.is_err(), "非 NotFound 的候选读取错误必须中止删除");
+        assert!(
+            db.get_asset(&hash).await.unwrap().is_some(),
+            "候选副本 I/O 报错时绝不可误删 asset"
+        );
+        assert!(db
+            .list_tombstones_for_asset(&hash)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 模拟并发流程已将资产主路径迁到 `originals/c/fresh.jpg`：
+        let c_dir = dir.path().join("originals/c");
+        std::fs::create_dir_all(&c_dir).unwrap();
+        std::fs::write(c_dir.join("fresh.jpg"), b"fresh").unwrap();
+        db.update_asset_rel_path(&hash, "originals/c/fresh.jpg")
+            .await
+            .unwrap();
+
+        let stale_outcome = reconcile
+            .reconcile_missing_asset(&hash, "originals/a/gone.jpg")
+            .await
+            .unwrap();
+        assert_eq!(stale_outcome, MissingAssetOutcome::ConcurrentChanged);
+        let asset_now = db.get_asset(&hash).await.unwrap().unwrap();
+        assert_eq!(asset_now.rel_path, "originals/c/fresh.jpg");
     }
 }

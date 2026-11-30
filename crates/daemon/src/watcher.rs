@@ -364,7 +364,7 @@ impl LibraryWatcher {
                             t.signal();
                         }
                     }
-                    Err(_) => {}
+                    Ok(crate::reconcile::MissingAssetOutcome::ConcurrentChanged) | Err(_) => {}
                 }
             }
         }

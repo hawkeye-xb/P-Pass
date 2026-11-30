@@ -177,15 +177,21 @@ impl Db {
     /// 设备来源记录同步迁移到新 `rel_path`（#2149）。
     /// 返回受影响行数（0 = 该 hash 不在索引里）。
     pub async fn update_asset_rel_path(&self, hash: &[u8], rel_path: &str) -> Result<u64> {
+        let mut tx = self.begin_immediate().await?;
         let existing: Option<(String,)> =
             sqlx::query_as("SELECT rel_path FROM asset WHERE hash = ?")
                 .bind(hash)
-                .fetch_optional(self.pool())
+                .fetch_optional(&mut *tx)
                 .await?;
-        match existing {
-            None => Ok(0),
-            Some((old_rel,)) => self.promote_asset_path(hash, &old_rel, rel_path).await,
+        let Some((old_rel,)) = existing else {
+            return Ok(0);
+        };
+        let affected =
+            crate::source_repo::promote_asset_path_tx(&mut tx, hash, &old_rel, rel_path).await?;
+        if affected > 0 {
+            tx.commit().await?;
         }
+        Ok(affected)
     }
 
     /// Remove one asset row — SYNC-01 外部删除对账（索引是派生数据，

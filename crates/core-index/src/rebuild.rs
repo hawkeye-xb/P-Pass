@@ -201,16 +201,25 @@ async fn index_missing_files(
             .unwrap_or_else(|| "unnamed.bin".into());
         let now_ms = unix_ms_now();
         if let Some(existing) = db.get_asset(&hash).await? {
-            if !library_root.join(&existing.rel_path).exists() {
+            let primary_alive = library_root.join(&existing.rel_path).exists();
+            if !primary_alive {
                 // WATCH-03 / 多副本兜底：索引里记录的原主路径已不在磁盘上，而本次扫描发现了存活同内容路径，
                 // 直接将存活路径晋升为新主路径（并保留原主路径上的逻辑来源记录），无需先删行再插行。
                 db.promote_asset_path(&hash, &existing.rel_path, &rel_path)
                     .await?;
             }
+            // 若该路径就是主路径（或刚由失联主路径晋升而来），沿用 `existing.src_device` 幂等兜底，
+            // 避免每小时 `adopt_orphans` 用路径推断出的 `local_node_id` 污染已入库资产的设备归属；
+            // 仅当原主路径仍存活且 `rel_path != existing.rel_path`（确为第二份物理副本）时按路径登记副本来历。
+            let recorded_device = if primary_alive && existing.rel_path != rel_path {
+                src_device
+            } else {
+                existing.src_device
+            };
             db.upsert_asset_source(&AssetSource {
                 hash: hash.to_vec(),
                 rel_path,
-                src_device,
+                src_device: recorded_device,
                 file_name,
                 source_kind: "library".into(),
                 source_album: None,
