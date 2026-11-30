@@ -1,5 +1,5 @@
 //! #1150：读库内文件前限定在库根内。索引里记录的路径含 `..`、是绝对路径、或经符号链接
-//! 指到库外时，`original` / `asset_path` / `blob_ticket` / 缩略图生成都不得打开它。
+//! 指到库外时，`asset_path` / `blob_ticket` / 缩略图生成都不得打开它。
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -43,7 +43,7 @@ async fn fixture(base: &Path) -> Fixture {
         .await
         .unwrap();
     let outside = base.join("outside.jpg");
-    // 真图：若被读到，缩略图会生成成功（非占位），原图也会返回字节。
+    // 真图：若被读到，缩略图会生成成功（非占位）。
     let mut other = jpeg();
     other.push(0);
     std::fs::write(&outside, other).unwrap();
@@ -67,10 +67,6 @@ async fn fixture(base: &Path) -> Fixture {
 async fn assert_all_refused(f: &Fixture, why: &str) {
     let h = hex::encode(f.hash);
     assert!(
-        matches!(f.q.original(&h).await, Err(QueryError::NotFound)),
-        "original：{why}"
-    );
-    assert!(
         matches!(f.q.asset_path(&h).await, Err(QueryError::NotFound)),
         "asset_path：{why}"
     );
@@ -93,7 +89,6 @@ async fn a_recorded_path_inside_the_library_still_works() {
     let base = tempfile::tempdir().unwrap();
     let f = fixture(base.path()).await;
     let h = hex::encode(f.hash);
-    assert!(f.q.original(&h).await.is_ok());
     assert!(f
         .q
         .asset_path(&h)

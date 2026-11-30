@@ -76,6 +76,13 @@ describe("#2112：ppf-thumb 直读优先与 404 回退", () => {
       `http://ppf-thumb.localhost/${SAMPLE_HASH}.1024.jpg`,
     );
 
+    expect(directThumbUrl(macStyle, SAMPLE_HASH, 1440)).toBe(
+      `ppf-thumb://localhost/${SAMPLE_HASH}.1440.jpg`,
+    );
+    expect(directThumbUrl(winStyle, SAMPLE_HASH, 1440)).toBe(
+      `http://ppf-thumb.localhost/${SAMPLE_HASH}.1440.jpg`,
+    );
+
     // 非法 hash / 尺寸 / 未实现协议的 mock convertFileSrc → 返回 null，直接走 thumb.get。
     expect(directThumbUrl(macStyle, "abc", 256)).toBeNull();
     expect(directThumbUrl(macStyle, SAMPLE_HASH.toUpperCase(), 256)).toBeNull();

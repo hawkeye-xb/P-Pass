@@ -186,11 +186,6 @@ fn registry() -> Vec<(&'static str, Vec<u128>, &'static str)> {
             "ms",
         ),
         (
-            "daemon::query::ORIGINAL_CAP",
-            vec![query::ORIGINAL_CAP as u128],
-            "B",
-        ),
-        (
             "daemon::low_space::LOW_SPACE_THRESHOLD_BYTES",
             vec![low_space::LOW_SPACE_THRESHOLD_BYTES as u128],
             "B",

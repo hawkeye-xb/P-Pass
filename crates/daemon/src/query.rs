@@ -29,9 +29,6 @@ use transport::Blobs;
 use crate::stats;
 
 /// The 5 s thumb-generation budget (契约).
-/// `asset.original` 的原图上限：base64(12 MiB) ≈ 16 MiB 单条 IPC 回包。
-pub(crate) const ORIGINAL_CAP: i64 = 12 * 1024 * 1024;
-
 pub(crate) const THUMB_BUDGET: Duration = Duration::from_secs(5);
 
 /// DESK-34 (#428): how long a failed / over-budget generation keeps its
@@ -847,51 +844,6 @@ impl QueryEngine {
             .ok_or(QueryError::NotFound)?;
         self.confined(&asset.rel_path)
     }
-
-    /// DESK-03: `asset.original` — 原图字节（大图查看用，不落盘）。
-    ///
-    /// 同机桌面壳直接读原文件字节，内存展示后即弃——「不长期落盘」由
-    /// 不写任何临时文件天然满足。只走桌面本机 IPC（不经 QUIC ctrl）；
-    /// 超过 [`ORIGINAL_CAP`]（12 MiB）的原图返回 NotFound（单条 IPC 回包的
-    /// 体量护栏，base64 后约 16 MiB），桌面端降级到 1024 缩略图。
-    /// 只服务 photo（video 原片体量必然超限，桌面大图只看照片）。
-    ///
-    /// #1054：所有静态图片（[`is_still_image`]）都返回原图，连同真实 MIME 一起给
-    /// 壳组 data URL；渲染端解不了（如 WebView2 的 HEIC/RAW）由壳的 `<img>`
-    /// onerror 回退 1024 缩略图，不再全黑。
-    pub async fn original(&self, hash_hex: &str) -> Result<(String, Vec<u8>), QueryError> {
-        let started = std::time::Instant::now();
-        let hash = parse_hash(hash_hex).ok_or(QueryError::NotFound)?;
-        let asset = self
-            .db
-            .get_asset(&hash)
-            .await?
-            .ok_or(QueryError::NotFound)?;
-        if !is_still_image(&asset.media_type) {
-            return Err(QueryError::NotFound); // 视频不走大图
-        }
-        if asset.bytes > ORIGINAL_CAP {
-            return Err(QueryError::NotFound);
-        }
-        let abs = self.confined(&asset.rel_path)?;
-        let bytes = tokio::fs::read(&abs)
-            .await
-            .map_err(|_| QueryError::NotFound)?;
-        // Only a successful read actually delivers a first byte to the
-        // viewer; NotFound/oversize/non-image paths never emit bytes, so
-        // recording latency for them would not measure what the card asks
-        // for ("翻相册卡不卡").
-        self.record_first_byte(started, "blob");
-        Ok((asset.media_type.to_ascii_lowercase(), bytes))
-    }
-}
-
-/// #1054：大图只认静态图片 MIME。能不能解码交给渲染端（WebView `<img>`）：
-/// macOS WebKit 能解 HEIC，WebView2 不能；解不了时壳在 onerror 里回退缩略图。
-/// 不在 daemon 维护「哪些格式浏览器能显示」的白名单——那是渲染端的能力，
-/// 写死在这里会让能显示的平台平白降级。
-pub(crate) fn is_still_image(media_type: &str) -> bool {
-    media_type.to_ascii_lowercase().starts_with("image/")
 }
 
 /// storage 行 → 线上元数据: taken_at ms→s, MIME → "photo"/"video" 粗类，

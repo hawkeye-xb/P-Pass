@@ -1,9 +1,4 @@
-//! TEL-04 / #949: `QueryEngine::original()` (and, by the same
-//! `record_first_byte` helper, `thumb()`) writes one local `first_byte`
-//! stats line per successful request — into the daemon log, never the
-//! network. Only `original()` is exercised here — it does not depend on
-//! media-codec's thumbnail generation, keeping the fixture to a single real
-//! ingested JPEG.
+//! TEL-04 / #949：预览请求的首字节耗时只写本机诊断日志。
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -74,8 +69,7 @@ fn captured_runtime(cap: &Capture) -> (tokio::runtime::Runtime, tracing::subscri
     (rt, guard)
 }
 
-/// A real, tiny, decodable JPEG (media type must be image/* and under the
-/// 12 MiB original cap; content does not matter beyond that).
+/// A tiny, decodable JPEG for the on-disk preview.
 fn tiny_jpeg() -> Vec<u8> {
     let img = image::RgbImage::from_fn(8, 8, |x, y| image::Rgb([x as u8, y as u8, 0]));
     let mut out = Vec::new();
@@ -102,8 +96,11 @@ async fn seeded_query(root: &std::path::Path) -> (QueryEngine, [u8; 32]) {
     .await
     .unwrap();
 
-    // original() never touches blobs — a Blobs instance is only required
-    // by QueryEngine::new's signature.
+    let thumbs = media_codec::thumb_paths(&library_root.join(".ppf/thumbs"), &hash);
+    std::fs::create_dir_all(thumbs.t1440.parent().unwrap()).unwrap();
+    std::fs::write(thumbs.t1440, &bytes).unwrap();
+
+    // A Blobs instance is required by QueryEngine::new.
     let transport = IrohTransport::bind(TransportConfig::loopback(vec!["ppf/blobs/1".into()]))
         .await
         .unwrap();
@@ -116,27 +113,29 @@ async fn seeded_query(root: &std::path::Path) -> (QueryEngine, [u8; 32]) {
 }
 
 #[test]
-fn original_logs_one_first_byte_stats_line_on_success() {
+fn preview_logs_one_first_byte_stats_line_on_success() {
     let cap = Capture::default();
     let (rt, _guard) = captured_runtime(&cap);
-    rt.block_on(original_logs_one_first_byte_stats_line_on_success_body(
-        &cap,
-    ));
+    rt.block_on(preview_logs_one_first_byte_stats_line_on_success_body(&cap));
 }
 
-async fn original_logs_one_first_byte_stats_line_on_success_body(cap: &Capture) {
+async fn preview_logs_one_first_byte_stats_line_on_success_body(cap: &Capture) {
     let root = tempfile::tempdir().unwrap();
     let (query, hash) = seeded_query(root.path()).await;
-    let (_media_type, bytes) = query
-        .original(&hex::encode(hash))
+    let preview = query
+        .thumb_reply(&proto::ThumbGet {
+            hash: hex::encode(hash),
+            size: proto::ThumbSize::S1440,
+        })
         .await
         .expect("seeded asset must be readable");
-    assert!(!bytes.is_empty());
+    assert!(!preview.placeholder);
+    assert_eq!(preview.bytes, tiny_jpeg());
 
     let lines = cap.stats_lines();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("event=\"first_byte\""), "{}", lines[0]);
-    assert!(lines[0].contains("kind=\"blob\""), "{}", lines[0]);
+    assert!(lines[0].contains("kind=\"thumb\""), "{}", lines[0]);
     assert!(lines[0].contains(" ms="), "{}", lines[0]);
 }
 
@@ -151,7 +150,7 @@ async fn not_found_asset_never_logs_a_first_byte_line_body(cap: &Capture) {
     let root = tempfile::tempdir().unwrap();
     let (query, _hash) = seeded_query(root.path()).await;
     let missing = [0x42u8; 32];
-    assert!(query.original(&hex::encode(missing)).await.is_err());
+    assert!(query.asset_path(&hex::encode(missing)).await.is_err());
 
     assert!(
         cap.stats_lines().is_empty(),

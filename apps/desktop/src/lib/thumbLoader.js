@@ -13,7 +13,7 @@ export const IPC_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
 export function directThumbUrl(convertFileSrc, hash, size) {
   if (typeof convertFileSrc !== "function") return null;
   if (typeof hash !== "string" || !HASH_64_HEX.test(hash)) return null;
-  if (size !== 256 && size !== 1024) return null;
+  if (size !== 256 && size !== 1024 && size !== 1440) return null;
   let url;
   try {
     url = convertFileSrc(`${hash}.${size}.jpg`, "ppf-thumb");

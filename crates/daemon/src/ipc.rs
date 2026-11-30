@@ -2367,7 +2367,7 @@ impl IpcServer {
             // 未注入 QueryEngine 时统一答 unsupported_method（老测试构造
             // 零波及；main 总是注入）。响应形状与网络平面逐字段一致，
             // 桌面端消费代码可与手机端镜像。
-            "timeline.page" | "thumb.get" | "asset.meta" | "asset.path" | "asset.original" => {
+            "timeline.page" | "thumb.get" | "asset.meta" | "asset.path" => {
                 let Some(query) = self.query.get() else {
                     return Resp::err(id, RespError::new(Reason::UnsupportedMethod));
                 };
@@ -2422,25 +2422,21 @@ impl IpcServer {
                         };
                         match query.asset_path(hash).await {
                             Ok(path) => {
+                                if req.params["for_photo_open"].as_bool() == Some(true) {
+                                    // 系统打开按文件名关联应用，不能仅信上传时声明的 MIME。
+                                    if core_index::media_kind(&path)
+                                        != Some(core_index::MediaKind::Image)
+                                    {
+                                        return Resp::err(id, RespError::new(Reason::NotFound));
+                                    }
+                                    return Resp::ok(
+                                        id,
+                                        serde_json::json!({
+                                            "path": path.to_string_lossy(), "photo_open_allowed": true,
+                                        }),
+                                    );
+                                }
                                 Resp::ok(id, serde_json::json!({ "path": path.to_string_lossy() }))
-                            }
-                            Err(_) => Resp::err(id, RespError::new(Reason::NotFound)),
-                        }
-                    }
-                    "asset.original" => {
-                        let Some(hash) = req.params.get("hash").and_then(|v| v.as_str()) else {
-                            return Resp::err(id, RespError::new(Reason::BadRequest));
-                        };
-                        match query.original(hash).await {
-                            Ok((media_type, bytes)) => {
-                                use base64::Engine as _;
-                                Resp::ok(
-                                    id,
-                                    serde_json::json!({
-                                        "media_type": media_type,
-                                        "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes),
-                                    }),
-                                )
                             }
                             Err(_) => Resp::err(id, RespError::new(Reason::NotFound)),
                         }

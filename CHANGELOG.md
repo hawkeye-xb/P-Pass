@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- 桌面端：照片页新增按设备筛选和相册视图；可查看来源相册、管理公共相册，移出照片或删除相册不会删除原文件（#2152）。
+
+### Changed
+- 桌面端：大图使用 1440 像素预览，支持 HEIC 与常见 RAW；也可用系统默认应用打开原文件或在文件管理器中显示（#2152）。
+
 ## [2026.11.7] - 2026-11-30
 
 ### Changed

@@ -205,26 +205,49 @@ async fn query_plane_over_ipc_and_three_way_count() {
         "asset.path must point at the originals file on disk: {path:?}"
     );
 
-    // ── asset.original：原图字节与 seed 一致（内存展示数据源）──
+    let allowed = c
+        .call(
+            "asset.path",
+            serde_json::json!({ "hash": first_hash, "for_photo_open": true }),
+        )
+        .await;
+    assert_eq!(allowed.result.unwrap()["photo_open_allowed"], true);
+
+    let original = fs::read(&path).unwrap();
+    assert!(image::load_from_memory(&original).is_ok());
+    assert_eq!(hex::encode(blake3::hash(&original).as_bytes()), first_hash);
+
     let resp = c
         .call("asset.original", serde_json::json!({ "hash": first_hash }))
         .await;
-    assert!(resp.ok, "asset.original must work: {resp:?}");
-    let result = resp.result.unwrap();
-    assert_eq!(
-        result["media_type"], "image/jpeg",
-        "reply must carry the real media_type"
-    );
-    let original = base64::engine::general_purpose::STANDARD
-        .decode(result["data_base64"].as_str().unwrap())
-        .unwrap();
-    // first_hash 对应 i=0 的 seed（timeline 新→旧，taken_at 相同按 hash 升序——
-    // 无法确定是哪一张，但必须是三张之一且可解码）。
     assert!(
-        image::load_from_memory(&original).is_ok(),
-        "original must be a decodable image"
+        !resp.ok && resp.result.is_none(),
+        "obsolete IPC returned data: {resp:?}"
     );
-    assert!(!original.is_empty());
+    assert_eq!(
+        resp.error.unwrap().reason(),
+        &proto::Reason::UnsupportedMethod
+    );
+
+    let file_with_other_extension = path.with_extension("txt");
+    fs::rename(&path, &file_with_other_extension).unwrap();
+    let library = dir.path().join("library").canonicalize().unwrap();
+    let rel = file_with_other_extension.strip_prefix(&library).unwrap();
+    db.update_asset_rel_path(&hex::decode(&first_hash).unwrap(), rel.to_str().unwrap())
+        .await
+        .unwrap();
+    let denied = c
+        .call(
+            "asset.path",
+            serde_json::json!({ "hash": first_hash, "for_photo_open": true }),
+        )
+        .await;
+    assert_eq!(denied.error.unwrap().reason(), &proto::Reason::NotFound);
+    let reveal = c
+        .call("asset.path", serde_json::json!({ "hash": first_hash }))
+        .await;
+    assert!(reveal.ok);
+    assert!(reveal.result.unwrap().get("photo_open_allowed").is_none());
 
     // ── 未注入查询平面的旧构造（回归：老测试零波及）──
     let (event_bus2, _probe2) = daemon::events::bus();

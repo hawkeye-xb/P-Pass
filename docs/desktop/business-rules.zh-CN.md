@@ -324,7 +324,8 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 
 ### 6.3 原图与设备目录
 
-- `asset.original`（`QueryEngine::original`，只走本机 IPC）：静态图片（MIME 以 image/ 开头）且 ≤ `ORIGINAL_CAP` 才返回字节，回复带真实 `media_type`（壳按它组 data URL）；视频一律 NotFound。能否解码交给渲染端：`<img>` 解不了（如 WebView2 的 HEIC/RAW）时壳回退 1024 缩略图（#1054；Windows 真正看到 HEIC/RAW 见 #1061）。
+- 桌面照片大图直接读 `ppf-thumb` 的 `1440` JPEG。缺档时先兼容已有 `1024`，同时通过 `thumb.get(1440)` 按需生成；新档落盘后清理旧档。`asset.original` 已退役，本机 IPC 不再返回原图字节。
+- 打开原图或在文件管理器中显示时，桌面壳凭 hash 通过 `asset.path` 取得库内原文件路径；系统打开额外校验照片文件名类型，前端不传路径。视频继续通过单文件 `asset://` 流式播放。
 - `device.folder`：返回 `{path, is_device_dir}`：`originals/<device_dir>` 存在则用它，否则 `originals/`，再否则库根。壳不自己拼存储路径。
 
 ### 6.4 审计用户投影（`audit.list`）
@@ -537,7 +538,6 @@ Windows 真机验证清单：#1056。
 | `media_codec::JPEG_QUALITY` | daemon | 85 | 个 | 缩略图 JPEG 质量（§5.5） |
 | `daemon::query::THUMB_BUDGET` | daemon | 5000 | ms | 即时生成预算（§5.5） |
 | `daemon::query::THUMB_RETRY_AFTER` | daemon | 600000 | ms | 失败负缓存 10 min（§5.5） |
-| `daemon::query::ORIGINAL_CAP` | daemon | 12582912 | B | 原图 12 MiB 上限（§6.3） |
 | `daemon::low_space::LOW_SPACE_THRESHOLD_BYTES` | daemon | 5368709120 | B | 低空间通知 5 GiB（§7.3） |
 | `daemon::low_space::LOW_SPACE_REARM_BYTES` | daemon | 6442450944 | B | 回到 6 GiB 重新布防（§7.3） |
 | `daemon::PATROL_INTERVAL` | daemon | 3600000 | ms | 每小时巡检周期（§5.4） |

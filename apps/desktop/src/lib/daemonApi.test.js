@@ -14,6 +14,7 @@ describe("daemonApi", () => {
 
   it("未开放的方法当场拒绝，不发任何 invoke", async () => {
     await expect(callDaemon("pairing.reset", {})).rejects.toThrow("not exposed");
+    await expect(callDaemon("asset.original", { hash: "a".repeat(64) })).rejects.toThrow("not exposed");
     await expect(callDaemon("__proto__")).rejects.toThrow("not exposed");
     expect(invokeMock).not.toHaveBeenCalled();
   });

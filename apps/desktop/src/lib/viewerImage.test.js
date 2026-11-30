@@ -1,106 +1,78 @@
-// #1054：data URL 的类型取 daemon 真实 media_type；<img> 加载失败回退缩略图。
-import { describe, expect, it } from "vitest";
-import {
-  originalDataUrl,
-  loadImageViewer,
-  handleImageError,
-} from "./viewerImage.js";
+import { describe, expect, it, vi } from "vitest";
+import { createImageViewer } from "./viewerImage.js";
 
-describe("originalDataUrl", () => {
-  it.each([
-    "image/jpeg",
-    "image/png",
-    "image/gif",
-    "image/webp",
-    "image/heic",
-    "image/x-canon-cr2",
-  ])("%s 按真实类型组装", (mt) => {
-    expect(originalDataUrl({ media_type: mt, data_base64: "QUJD" })).toBe(
-      `data:${mt};base64,QUJD`,
-    );
-  });
-  it("缺失或不合法（旧 daemon / 异常值）按 jpeg，且不把任意字符串拼进 URL", () => {
-    expect(originalDataUrl({ data_base64: "QUJD" })).toBe(
-      "data:image/jpeg;base64,QUJD",
-    );
-    expect(
-      originalDataUrl({ media_type: "text/html;x=1", data_base64: "QUJD" }),
-    ).toBe("data:image/jpeg;base64,QUJD");
-  });
-});
+const hash = "a".repeat(64);
+const url = (size) => `ppf-thumb://localhost/${hash}.${size}.jpg`;
 
-describe("loadImageViewer", () => {
-  const live = () => false;
-  it("png 原图用 data:image/png，而不是写死 jpeg", async () => {
-    const call = async () => ({ media_type: "image/png", data_base64: "QUJD" });
-    expect(
-      await loadImageViewer({ call, isCancelled: live }, { hash: "h" }),
-    ).toEqual({
-      kind: "original",
-      src: "data:image/png;base64,QUJD",
-    });
-  });
-  it("asset.original NotFound（HEIC/RAW）→ 回退 1024 缩略图", async () => {
-    const seen = [];
-    const call = async (m, p) => {
-      seen.push([m, p]);
-      if (m === "asset.original") throw new Error("not found");
-      return { jpeg_base64: "VEhVTUI=" };
-    };
-    expect(
-      await loadImageViewer({ call, isCancelled: live }, { hash: "h" }),
-    ).toEqual({
-      kind: "thumb",
-      src: "data:image/jpeg;base64,VEhVTUI=",
-    });
-    expect(seen[1]).toEqual(["thumb.get", { hash: "h", size: 1024 }]);
-  });
-  it("缩略图也失败 → failed", async () => {
-    const call = async () => {
-      throw new Error("x");
-    };
-    expect(
-      await loadImageViewer({ call, isCancelled: live }, { hash: "h" }),
-    ).toEqual({ kind: "failed" });
-  });
-});
+function viewer(call = vi.fn(async () => ({ placeholder: false }))) {
+  const onChange = vi.fn();
+  const scheduleRetry = vi.fn(() => () => {});
+  const loader = createImageViewer({
+    call,
+    convertFileSrc: (file, protocol) => `${protocol}://localhost/${file}`,
+    onChange,
+    scheduleRetry,
+  }, hash);
+  return { ...loader, call, onChange, scheduleRetry, current: () => onChange.mock.lastCall[0] };
+}
 
-describe("handleImageError（<img> onerror）", () => {
-  const thumbCall = async () => ({ jpeg_base64: "VEhVTUI=" });
-  it("原图解不了 → 回退缩略图", async () => {
-    const r = await handleImageError({
-      call: thumbCall,
-      hash: "h",
-      showingOriginal: true,
-      isActive: () => true,
-    });
-    expect(r).toEqual({
-      kind: "thumb",
-      src: "data:image/jpeg;base64,VEhVTUI=",
-    });
+describe("大图预览", () => {
+  it("已有 1440 直读，不传原图字节也不发 IPC", () => {
+    const v = viewer();
+    v.load();
+    expect(v.current().src).toBe(url(1440));
+    expect(v.call).not.toHaveBeenCalled();
   });
-  it("缩略图本身出错 → failed，不再循环请求", async () => {
-    let calls = 0;
-    const call = async () => {
-      calls += 1;
-      return { jpeg_base64: "x" };
-    };
-    const r = await handleImageError({
-      call,
-      hash: "h",
-      showingOriginal: false,
-      isActive: () => true,
-    });
-    expect(r).toEqual({ kind: "failed" });
-    expect(calls).toBe(0);
+
+  it("1440 缺失时先显示旧 1024、按需补 1440，随后仍从协议读取", async () => {
+    const v = viewer();
+    v.load();
+    const initial = v.current();
+    const generated = v.onError(initial);
+    expect(v.current().src).toBe(url(1024));
+    expect(v.call).toHaveBeenCalledExactlyOnceWith("thumb.get", { hash, size: 1440 });
+    await generated;
+    expect(v.current().src).toBe(url(1440));
+    expect(v.current()).not.toBe(initial);
   });
-  it("viewer 已关闭/换人 → 忽略迟到错误", async () => {
-    const r = await handleImageError({
-      call: thumbCall,
-      hash: "h",
-      showingOriginal: true,
-      isActive: () => false,
-    });
-    expect(r).toEqual({ kind: "ignored" });
+
+  it("生成失败保留旧图；两档都缺失时明确显示加载失败", async () => {
+    const v = viewer(vi.fn(async () => ({ placeholder: true, retry_after_ms: 600_000 })));
+    v.load();
+    await v.onError(v.current());
+    expect(v.current().src).toBe(url(1024));
+    expect(v.scheduleRetry).not.toHaveBeenCalled();
+    await v.onError(v.current());
+    expect(v.current().kind).toBe("failed");
+    expect(v.call).toHaveBeenCalledTimes(1);
+  });
+
+  it("生成中的占位只重试一次，迟到错误和已关闭窗口都不写回", async () => {
+    let finish;
+    const v = viewer(vi.fn()
+      .mockResolvedValueOnce({ placeholder: true, retry_after_ms: 5000 })
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; })));
+    v.load();
+    const initial = v.current();
+    await v.onError(initial);
+    expect(v.scheduleRetry).toHaveBeenCalledExactlyOnceWith(5000, expect.any(Function));
+    await v.onError(initial);
+    expect(v.call).toHaveBeenCalledTimes(1);
+    const retry = v.scheduleRetry.mock.lastCall[1]();
+    v.dispose();
+    finish({ placeholder: false });
+    await retry;
+    expect(v.current().src).toBe(url(1024));
+  });
+
+  it("补出的 1440 仍不可读时保留已读到的 1024，不循环补图", async () => {
+    const v = viewer();
+    v.load();
+    const generated = v.onError(v.current());
+    v.onLoad(v.current());
+    await generated;
+    v.onError(v.current());
+    expect(v.current().src).toBe(url(1024));
+    expect(v.call).toHaveBeenCalledTimes(1);
   });
 });
