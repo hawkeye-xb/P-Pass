@@ -1,5 +1,8 @@
-//! Thumbnail generation: 256px + 1024px longest-edge JPEGs under
-//! `thumbs/<hash前2>/<hash>.{256,1024}.jpg` (详细设计 §4.2).
+//! Thumbnail generation: 256px + 1440px longest-edge JPEGs under
+//! `thumbs/<hash前2>/<hash>.{256,1440}.jpg` plus an in-memory ~25-byte
+//! `thumbhash` placeholder (`docs/decisions/2026-11-30-013-m1-foundation.md`).
+//! Legacy `<hash>.1024.jpg` files from pre-0.13 libraries remain readable and
+//! sweepable via [`ThumbPaths::t1024`] and [`RECOGNIZED_THUMB_SIZES`].
 //!
 //! 契约: `make_thumbs` never panics and never errors. Any failure —
 //! unreadable file, corrupt image, missing ffmpeg — says so in the outcome
@@ -20,13 +23,26 @@ use image::DynamicImage;
 
 use crate::{ffmpeg, quicklook, sandbox, CodecError, Result};
 
-pub const THUMB_SIZES: [u32; 2] = [256, 1024];
+/// 新生成缩略图落盘的两档长边尺寸（256 网格档 + 1440 大图预览档）。
+pub const THUMB_SIZES: [u32; 2] = [256, 1440];
+/// 磁盘上合法缩略图档位全集（含存量老库升级遗留的 `1024` 档，供孤儿清扫与对账识别）。
+pub const RECOGNIZED_THUMB_SIZES: [u32; 3] = [256, 1024, 1440];
 pub const JPEG_QUALITY: u8 = 85;
+/// `thumbhash` 编码输入上限（库要求宽高均 ≤ 100）。
+pub const THUMBHASH_MAX_EDGE: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbPaths {
     pub t256: PathBuf,
     pub t1024: PathBuf,
+    pub t1440: PathBuf,
+}
+
+impl ThumbPaths {
+    /// 该资产可能落盘的全部缩略图路径（256 / 存量 1024 / 1440）。
+    pub fn all(&self) -> [&Path; 3] {
+        [&self.t256, &self.t1024, &self.t1440]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +62,7 @@ pub enum ThumbOutcome {
 pub struct ThumbResult {
     pub paths: ThumbPaths,
     pub outcome: ThumbOutcome,
+    pub thumbhash: Option<Vec<u8>>,
 }
 
 /// Where the thumbs of `hash` live under `thumbs_root` (§4.2 layout:
@@ -56,21 +73,25 @@ pub fn thumb_paths(thumbs_root: &Path, hash: &[u8; 32]) -> ThumbPaths {
     ThumbPaths {
         t256: dir.join(format!("{hex}.256.jpg")),
         t1024: dir.join(format!("{hex}.1024.jpg")),
+        t1440: dir.join(format!("{hex}.1440.jpg")),
     }
 }
 
-/// Generate both thumbnails for `src_path`, whose content hash is `hash`.
-/// Video first-frame goes through ffmpeg; stills decode directly.
+/// Generate `.256.jpg` + `.1440.jpg` thumbnails and `thumbhash` for `src_path`,
+/// whose content hash is `hash`. Video first-frame goes through ffmpeg/system;
+/// stills decode in the isolated `ppf-decoder` worker.
 pub fn make_thumbs(hash: &[u8; 32], src_path: &Path, thumbs_root: &Path) -> ThumbResult {
     let paths = thumb_paths(thumbs_root, hash);
     match generate(src_path, &paths) {
-        Ok(()) => ThumbResult {
+        Ok(thumbhash) => ThumbResult {
             paths,
             outcome: ThumbOutcome::Generated,
+            thumbhash,
         },
         Err(CodecError::SandboxUnavailable(reason)) => ThumbResult {
             paths,
             outcome: ThumbOutcome::Unavailable { reason },
+            thumbhash: None,
         },
         // DESK-35 (#441): no placeholder at the final paths — see module doc.
         Err(e) => ThumbResult {
@@ -78,22 +99,78 @@ pub fn make_thumbs(hash: &[u8; 32], src_path: &Path, thumbs_root: &Path) -> Thum
             outcome: ThumbOutcome::Placeholder {
                 reason: e.to_string(),
             },
+            thumbhash: None,
         },
     }
 }
 
-fn generate(src_path: &Path, paths: &ThumbPaths) -> Result<()> {
-    // #1044 B3：图/视频的判定只问 core-index 的唯一口径。
-    let img = if core_index::media_kind(src_path) == Some(core_index::MediaKind::Video) {
+fn is_video_source(src_path: &Path) -> bool {
+    match core_index::media_kind(src_path) {
+        Some(core_index::MediaKind::Video) => true,
+        Some(_) => false,
+        None => core_media::detect_media_kind(src_path) == Some(core_media::DetectedKind::Video),
+    }
+}
+
+fn generate(src_path: &Path, paths: &ThumbPaths) -> Result<Option<Vec<u8>>> {
+    let img = if is_video_source(src_path) {
         first_frame(src_path)?
     } else {
         sandbox::decode_image(src_path)?
     };
-    // 先合成白底再缩放：非预乘 alpha 直接缩放会把透明像素里的黑色带进边缘。
+    // 先合成白底再缩放与算 thumbhash：非预乘 alpha 直接缩放会把透明像素里的黑色带进边缘，
+    // 同时保证新图 thumbhash 与老库从 `.256.jpg` 补算的 thumbhash 视觉底色一致。
     let img = flatten_on_white(img);
+    let thumbhash = compute_thumbhash(&img);
     write_thumb(&img, 256, &paths.t256)?;
-    write_thumb(&img, 1024, &paths.t1024)?;
-    Ok(())
+    write_thumb(&img, 1440, &paths.t1440)?;
+    Ok(thumbhash)
+}
+
+/// 将已摆正方向的图像缩至 ≤100×100 RGBA8 并编码为 ~25 字节 `thumbhash`。
+pub fn compute_thumbhash(img: &DynamicImage) -> Option<Vec<u8>> {
+    if img.width() == 0 || img.height() == 0 {
+        return None;
+    }
+    let small = if img.width() <= THUMBHASH_MAX_EDGE && img.height() <= THUMBHASH_MAX_EDGE {
+        img.to_rgba8()
+    } else {
+        img.thumbnail(THUMBHASH_MAX_EDGE, THUMBHASH_MAX_EDGE)
+            .to_rgba8()
+    };
+    let (w, h) = (small.width() as usize, small.height() as usize);
+    if w == 0 || h == 0 || w > THUMBHASH_MAX_EDGE as usize || h > THUMBHASH_MAX_EDGE as usize {
+        return None;
+    }
+    Some(thumbhash::rgba_to_thumb_hash(w, h, small.as_raw()))
+}
+
+/// 从存量 `.256.jpg` 经隔离解码子进程取回 ≤100×100 像素并计算 `thumbhash`
+/// （老库低优先级元数据补齐专用，宿主进程不直接解析 JPEG 容器）。
+pub fn thumbhash_from_thumb_256(thumb_256_path: &Path) -> Result<Vec<u8>> {
+    let img = sandbox::decode_image_max_edge(thumb_256_path, THUMBHASH_MAX_EDGE)?;
+    let img = flatten_on_white(img);
+    compute_thumbhash(&img).ok_or_else(|| CodecError::Decode {
+        path: thumb_256_path.to_path_buf(),
+        msg: "empty image for thumbhash".into(),
+    })
+}
+
+/// Serve a smaller preview from the cached JPEG without writing another tier.
+pub fn resize_cached_preview(
+    path: &Path,
+    max_edge: u32,
+    deadline: std::time::Duration,
+) -> Result<Vec<u8>> {
+    let img = sandbox::decode_image_at_edge_within(path, max_edge, deadline)?;
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY)
+        .encode_image(&img.to_rgb8())
+        .map_err(|e| CodecError::Decode {
+            path: path.to_path_buf(),
+            msg: e.to_string(),
+        })?;
+    Ok(bytes)
 }
 
 fn first_frame(src: &Path) -> Result<DynamicImage> {
@@ -234,6 +311,7 @@ mod tests {
         let hex = "ab".repeat(32);
         assert_eq!(paths.t256, PathBuf::from(format!("/t/ab/{hex}.256.jpg")));
         assert_eq!(paths.t1024, PathBuf::from(format!("/t/ab/{hex}.1024.jpg")));
+        assert_eq!(paths.t1440, PathBuf::from(format!("/t/ab/{hex}.1440.jpg")));
     }
 
     #[test]

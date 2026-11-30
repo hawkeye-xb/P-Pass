@@ -15,6 +15,7 @@ unicode-properties = { version = "0.1", default-features = false, features = ["g
 transport = { path = "../transport" }
 storage = { path = "../storage" }
 core-index = { path = "../core-index" }
+core-media = { path = "../core-media" }
 platform = { path = "../platform" }
 media-codec = { path = "../media-codec" }
 diag = { path = "../diag" }

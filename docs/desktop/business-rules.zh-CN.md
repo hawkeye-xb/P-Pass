@@ -260,9 +260,9 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 
 ### 5.5 缩略图
 
-- `media_codec::thumb`：`THUMB_SIZES` 两档（最长边），JPEG 质量 `JPEG_QUALITY`，路径 `.ppf/thumbs/<hash 前 2 位>/<hash>.{256,1024}.jpg`。失败不在最终路径写任何东西，记 `thumb_state=2`，回内存占位图。
-- `thumb.get`（`QueryEngine`）：即时生成预算 `THUMB_BUDGET`，超时回占位图；失败负缓存 `THUMB_RETRY_AFTER`（内存，重启清空）；同 hash 同时只生成一次。
-- 预生成（`daemon::thumb_pregen`）：前台 `thumb.get` 生成时让路；启动回填重试 `thumb_state=2` 的行。
+- `media_codec::thumb`：`THUMB_SIZES` 两档（256 网格档 + 1440 大图预览档，最长边）及内存 ~25 B `thumbhash`（写回 `asset.thumbhash`），JPEG 质量 `JPEG_QUALITY`，路径 `<缩略图根>/<hash 前 2 位>/<hash>.{256,1440}.jpg`（存量老库升级遗留的 `.1024.jpg` 保持可读，按需成功生成 `.1440.jpg` 后删除 `.1024.jpg`）。失败不在最终路径写任何东西，记 `thumb_state=2`，回内存占位图。
+- `thumb.get`（`QueryEngine`）：支持 `256`、`1024`（优先直读旧档；若只剩 `.1440.jpg`，则在内存中缩至最长边不超过 1024，不另存文件）、`1440`；即时生成预算 `THUMB_BUDGET`，超时回占位图；失败负缓存 `THUMB_RETRY_AFTER`（内存，重启清空）；同 hash 同时只生成一次；存量 `thumb_state=1` 按需升级 `1440` 失败时保留既有 `.256.jpg` / `.1024.jpg` 与 `thumb_state=1`。
+- 预生成与存量元数据补齐（`daemon::thumb_pregen`）：前台 `thumb.get` 生成时让路；启动回填重试 `thumb_state=2` 的行；低优先级遍历 `pending_meta_page` 用 `core_media::probe_media` 补齐缺失宽高 / 时长并从既有 `.256.jpg` 补算 `thumbhash`（不批量重编 `.1440.jpg`）。
 
 ### 5.6 运行模型纪律
 
@@ -290,7 +290,7 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 | `superseded` | `.ppf/superseded/<旧指纹>.<扩展名>` | #1182 之前的 supersede（现无写入方） | 别名 old→new 在、new 的行在且 `rel_path` 在盘上、new 没有待换记录——**全部满足才算可删**，否则留 | 无 | 同左；目录删空后 `remove_dir` | `ResidueSweeper` |
 | `ingest-temp` | `originals/**/.ppf-ingest-<pid>-<纳秒>.part` | 跨卷入库 `publish_no_clobber`（§4.4） | 名字里的 pid = 本进程（可能正在复制）；有索引行指向这个路径 | 无（同 `supersede-staging`） | 普通文件、前后缀严格匹配、pid 不是本进程、没有索引行 | `ResidueSweeper` |
 | `thumb-temp` | `<缩略图根>/<xx>/.thumb-XXXXXX`（6 位字母数字；缩略图根在本机 `libraries/<库 ID>/thumbs`，#1260 之前是 `.ppf/thumbs`） | 缩略图原子写入（`media_codec`） | 未过宽限的视为正在写 | `RESIDUE_GRACE` | 普通文件、名字严格匹配、mtime 过宽限 | `ResidueSweeper` |
-| `thumb-orphan` | `<缩略图根>/<xx>/<hash>.{256,1024}.jpg` | 缩略图生成（§5.5） | 索引里有这个 hash（快照 + 删除前逐个现查）；索引为空整类跳过（分不清没照片与索引丢失） | `RESIDUE_GRACE` | 普通文件、名字严格匹配且 `<xx>` = hash 前两位、索引里没有、mtime 过宽限 | `ResidueSweeper` |
+| `thumb-orphan` | `<缩略图根>/<xx>/<hash>.{256,1024,1440}.jpg` | 缩略图生成（§5.5） | 索引里有这个 hash（快照 + 删除前逐个现查）；索引为空整类跳过（分不清没照片与索引丢失） | `RESIDUE_GRACE` | 普通文件、名字严格匹配且 `<xx>` = hash 前两位、索引里没有、mtime 过宽限 | `ResidueSweeper` |
 | — | `.ppf/blobs/`（数据）+ 本机 `libraries/<库 ID>/blobs.db`（元数据，#1260） | 旧管线回退拉取（iroh store） | 启动这一刻没有传输在飞 | 无 | 必须在 `Blobs::open` 之前处理：启动时数据目录整个 rename 成 `.ppf/blobs-retired-<pid>-<纳秒>`（O(1)，与内容多少无关），挪走了（或本来就没有）才删本机的元数据库，两边同一个退役动作；是真目录才挪，符号链接 / 文件不碰 | `retire_blob_store`（启动同步） |
 | — | `.ppf/flow-blobs/`（数据）+ 本机 `libraries/<库 ID>/flow-blobs.db`（元数据，#1260） | Flow 拉取（iroh store） | `Db::active_flow_content_hashes` | — | iroh 周期 GC（§3.4） | iroh GC |
 
@@ -533,7 +533,7 @@ Windows 真机验证清单：#1056。
 | `daemon::watcher::DEFAULT_INGEST_CONCURRENCY` | daemon | 4 | 个 | 监听入库并发（§5.1） |
 | `daemon::events::DEFAULT_THROTTLE_WINDOW` | daemon | 1000 | ms | `timeline.invalidated` 节流窗口（§6.6） |
 | `daemon::PREGEN_WORKERS` | daemon | 1 | 个 | 缩略图预生成线程（§5.5） |
-| `media_codec::THUMB_SIZES` | daemon | 256,1024 | px | 缩略图两档最长边（§5.5） |
+| `media_codec::THUMB_SIZES` | daemon | 256,1440 | px | 缩略图两档最长边（§5.5） |
 | `media_codec::JPEG_QUALITY` | daemon | 85 | 个 | 缩略图 JPEG 质量（§5.5） |
 | `daemon::query::THUMB_BUDGET` | daemon | 5000 | ms | 即时生成预算（§5.5） |
 | `daemon::query::THUMB_RETRY_AFTER` | daemon | 600000 | ms | 失败负缓存 10 min（§5.5） |

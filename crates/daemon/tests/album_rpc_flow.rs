@@ -1124,10 +1124,7 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     assert_eq!(picks.cover_hash, None);
 
     let paths = media_codec::thumb_paths(&h.library_root.join(".ppf/thumbs"), &photo_hash);
-    let detail = paths
-        .t1024
-        .with_file_name(format!("{}.1440.jpg", hex32(&photo_hash)));
-    std::fs::create_dir_all(paths.t1024.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(paths.t1440.parent().unwrap()).unwrap();
     let jpeg = |width| {
         let mut bytes = Vec::new();
         let image = image::RgbImage::new(width, 8);
@@ -1139,15 +1136,16 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     let preview = jpeg(8);
     let full = jpeg(16);
     std::fs::write(&paths.t1024, &preview).unwrap();
-    std::fs::write(&detail, &full).unwrap();
-    for expected in [&full, &preview] {
+    std::fs::write(&paths.t1440, &full).unwrap();
+    // S1440 reads the new preview; legacy clients still get their cached S1024.
+    for (size, expected) in [(ThumbSize::S1440, &full), (ThumbSize::S1024, &preview)] {
         let response = quic_call(
             &member_a,
             h.storage_tp.node_id(),
             methods::THUMB_GET,
             serde_json::to_value(ThumbGet {
                 hash: hex32(&photo_hash),
-                size: ThumbSize::S1440,
+                size,
             })
             .unwrap(),
         )
@@ -1160,9 +1158,6 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
                 .unwrap(),
             expected
         );
-        if expected == &full {
-            std::fs::remove_file(&detail).unwrap();
-        }
     }
 }
 

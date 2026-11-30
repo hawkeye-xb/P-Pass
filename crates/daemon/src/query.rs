@@ -279,70 +279,163 @@ impl ThumbGate {
     }
 }
 
+/// 缩略图生成前采集的存量保护与源元数据上下文（`thumb.get` 与 `thumb_pregen` 共用）。
+#[derive(Debug, Clone)]
+pub(crate) struct GenerationContext {
+    pub src: PathBuf,
+    /// 存量 `thumb_state = 1` 且已有 `.256.jpg` 或 `.1024.jpg` 时为 `true`：
+    /// 按需升级 `1440` 若失败，保留既有缩略图与 `thumb_state = 1` 不降级。
+    pub preserve_existing_thumbs: bool,
+    pub had_dims: bool,
+    pub needs_duration: bool,
+    pub had_thumbhash: bool,
+    pub prev_meta_state: i64,
+}
+
+impl GenerationContext {
+    pub(crate) fn from_asset(
+        asset: &storage::Asset,
+        src: PathBuf,
+        preserve_existing_thumbs: bool,
+    ) -> Self {
+        Self {
+            src,
+            preserve_existing_thumbs,
+            had_dims: asset.width.is_some() && asset.height.is_some(),
+            needs_duration: asset.duration_ms.is_none()
+                && (asset.media_type.starts_with("video/")
+                    || asset.media_type == "application/octet-stream"),
+            had_thumbhash: asset.thumbhash.is_some(),
+            prev_meta_state: asset.meta_state,
+        }
+    }
+}
+
+enum CachedThumb {
+    Hit(Vec<u8>),
+    Miss,
+    Unavailable(Duration),
+}
+
 /// DESK-34 / IDX-06: close out one generation — shared by the `thumb.get`
 /// owner task and the pre-generation pool, so both write `thumb_state`,
 /// log, and release the gate slot identically. `joined` is the generator's
 /// result, or why there is none (task death, pool worker lost).
 ///
 /// DESK-35 (#441): on failure, whatever sits at the final thumb paths is
-/// removed. `make_thumbs` itself no longer writes there on failure, so what
-/// this catches is a placeholder left by an older build (`thumb_state=2`
-/// rows from before the fix): as long as it stays, the disk-hit check
-/// serves it and the negative cache's expiry never gets a say.
+/// removed (unless `ctx.preserve_existing_thumbs` protects valid legacy
+/// `.256.jpg`/`.1024.jpg` during an on-demand `1440` upgrade).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn settle_generation(
     db: &Db,
     gate: &ThumbGate,
     thumbs_root: &Path,
     hash: &[u8; 32],
+    ctx: GenerationContext,
     joined: Result<media_codec::ThumbResult, String>,
     retry_after: Duration,
     tx: tokio::sync::watch::Sender<bool>,
 ) {
     let prefix = hash_prefix(hash);
-    let failed = match joined {
-        Ok(result) => {
-            let (state, failed) = match &result.outcome {
-                media_codec::ThumbOutcome::Generated => (Some(1), false),
-                media_codec::ThumbOutcome::Placeholder { reason } => {
-                    tracing::warn!(
-                        hash = %prefix,
-                        reason = %reason,
-                        "thumb generation failed; placeholder served"
-                    );
-                    (Some(2), true)
-                }
-                // 解码子进程本机不可用：系统性问题，不记 thumb_state=2
-                // （否则整库被永久冻成占位图），走 retry_after 重试。
-                media_codec::ThumbOutcome::Unavailable { reason } => {
-                    tracing::error!(
-                        hash = %prefix,
-                        reason = %reason,
-                        "decode sandbox unavailable; placeholder served, will retry"
-                    );
-                    (None, true)
-                }
-            };
-            if let Some(state) = state {
-                if let Err(e) = db.set_thumb_state(hash, state).await {
-                    tracing::warn!(hash = %prefix, "thumb_state write failed: {e}");
-                }
+    let mut generated_thumbhash: Option<Vec<u8>> = None;
+    let (desired_thumb_state, failed) = match joined {
+        Ok(result) => match result.outcome {
+            media_codec::ThumbOutcome::Generated => {
+                generated_thumbhash = result.thumbhash;
+                (Some(1), false)
             }
-            failed
-        }
+            media_codec::ThumbOutcome::Placeholder { reason } => {
+                tracing::warn!(
+                    hash = %prefix,
+                    reason = %reason,
+                    "thumb generation failed; placeholder served"
+                );
+                ((!ctx.preserve_existing_thumbs).then_some(2), true)
+            }
+            // 解码子进程本机不可用：系统性问题，不记 thumb_state=2
+            // （否则整库被永久冻成占位图），走 retry_after 重试。
+            media_codec::ThumbOutcome::Unavailable { reason } => {
+                tracing::error!(
+                    hash = %prefix,
+                    reason = %reason,
+                    "decode sandbox unavailable; placeholder served, will retry"
+                );
+                (None, true)
+            }
+        },
         Err(e) => {
             tracing::warn!(
                 hash = %prefix,
                 reason = %e,
                 "thumb generation task died; placeholder served"
             );
-            let _ = db.set_thumb_state(hash, 2).await;
-            true
+            ((!ctx.preserve_existing_thumbs).then_some(2), true)
         }
     };
+    let paths = media_codec::thumb_paths(thumbs_root, hash);
     if failed {
-        let paths = media_codec::thumb_paths(thumbs_root, hash);
-        for p in [&paths.t256, &paths.t1024] {
-            let _ = tokio::fs::remove_file(p).await;
+        if ctx.preserve_existing_thumbs {
+            let _ = tokio::fs::remove_file(&paths.t1440).await;
+        } else {
+            for p in paths.all() {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+        }
+    } else {
+        // 新 `.1440.jpg` 确认已落盘后再删除被取代的存量 `.1024.jpg`（含 pre-#441 占位残留），严守占盘 1x。
+        if tokio::fs::try_exists(&paths.t1440).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_file(&paths.t1024).await;
+        }
+        let (pw, ph, pdur) = if !ctx.had_dims || ctx.needs_duration {
+            let src = ctx.src.clone();
+            let need_dims = !ctx.had_dims;
+            let need_dur = ctx.needs_duration;
+            tokio::task::spawn_blocking(move || {
+                if !src.is_file() {
+                    return (None, None, None);
+                }
+                let p = core_media::probe_media(&src);
+                let (w, h) = if need_dims {
+                    (p.width, p.height)
+                } else {
+                    (None, None)
+                };
+                let dur = if need_dur { p.duration_ms } else { None };
+                (w, h, dur)
+            })
+            .await
+            .unwrap_or((None, None, None))
+        } else {
+            (None, None, None)
+        };
+        if generated_thumbhash.is_some() || pw.is_some() || ph.is_some() || pdur.is_some() {
+            let final_has_dims = ctx.had_dims || (pw.is_some() && ph.is_some());
+            let final_has_th = ctx.had_thumbhash || generated_thumbhash.is_some();
+            let next_meta_state = if final_has_dims && final_has_th {
+                1
+            } else if ctx.prev_meta_state == 2 {
+                2
+            } else {
+                0
+            };
+            if let Err(e) = db
+                .set_asset_meta(
+                    hash,
+                    pw.map(i64::from),
+                    ph.map(i64::from),
+                    pdur.and_then(|ms| i64::try_from(ms).ok()),
+                    generated_thumbhash.as_deref(),
+                    next_meta_state,
+                )
+                .await
+            {
+                tracing::warn!(hash = %prefix, "asset meta write failed: {e}");
+            }
+        }
+    }
+    if let Some(state) = desired_thumb_state {
+        if let Err(e) = db.set_thumb_state(hash, state).await {
+            tracing::warn!(hash = %prefix, "thumb_state write failed: {e}");
         }
     }
     gate.finish(hash, failed, retry_after);
@@ -488,6 +581,76 @@ impl QueryEngine {
         Ok(self.thumb_reply(t).await?.bytes)
     }
 
+    async fn read_cached_thumb(
+        &self,
+        paths: &media_codec::ThumbPaths,
+        size: ThumbSize,
+        started: Instant,
+    ) -> CachedThumb {
+        let path = match size {
+            ThumbSize::S256 => &paths.t256,
+            ThumbSize::S1024 => &paths.t1024,
+            ThumbSize::S1440 => &paths.t1440,
+        };
+        match tokio::fs::read(path).await {
+            Ok(bytes) => return CachedThumb::Hit(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("thumbnail cache read failed: {e}");
+                return CachedThumb::Unavailable(self.retry_after);
+            }
+        }
+        if size != ThumbSize::S1024 {
+            return CachedThumb::Miss;
+        }
+        match tokio::fs::try_exists(&paths.t1440).await {
+            Ok(false) => return CachedThumb::Miss,
+            Ok(true) => {}
+            Err(e) => {
+                tracing::warn!("preview cache lookup failed: {e}");
+                return CachedThumb::Unavailable(self.retry_after);
+            }
+        }
+
+        // Keep legacy responses within their wire limit without adding a disk tier.
+        let remaining = || self.budget.saturating_sub(started.elapsed());
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            remaining(),
+            Arc::clone(&self.gate.generations).acquire_owned(),
+        )
+        .await
+        else {
+            return CachedThumb::Unavailable(self.budget);
+        };
+        if remaining().is_zero() {
+            return CachedThumb::Unavailable(self.budget);
+        }
+        let source = paths.t1440.clone();
+        let budget = self.budget;
+        let foreground = ForegroundGuard::new(&self.gate);
+        let job = tokio::task::spawn_blocking(move || {
+            let (_permit, _foreground) = (permit, foreground);
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            media_codec::resize_cached_preview(&source, size as u32, remaining).map(Some)
+        });
+        match tokio::time::timeout(remaining(), job).await {
+            Ok(Ok(Ok(Some(bytes)))) => CachedThumb::Hit(bytes),
+            Ok(Ok(Ok(None))) => CachedThumb::Unavailable(self.budget),
+            Ok(Ok(Err(e))) => {
+                tracing::warn!("legacy preview conversion failed: {e}");
+                CachedThumb::Unavailable(self.retry_after)
+            }
+            Ok(Err(e)) => {
+                tracing::warn!("legacy preview conversion task failed: {e}");
+                CachedThumb::Unavailable(self.retry_after)
+            }
+            Err(_) => CachedThumb::Unavailable(self.budget),
+        }
+    }
+
     /// `thumb.get`: cache hit reads the file; miss generates within the
     /// budget; over-budget (or unknown asset) answers the placeholder —
     /// a grid never blocks on a slow decode.
@@ -508,26 +671,14 @@ impl QueryEngine {
             return Ok(placeholder(Duration::ZERO));
         };
         let paths = media_codec::thumb_paths(&self.thumbs_root, &hash);
-        let path = match size {
-            ThumbSize::S256 => paths.t256.clone(),
-            ThumbSize::S1024 => paths.t1024.clone(),
-            ThumbSize::S1440 => {
-                // 1440 编码管线由 M1-2 接入；若磁盘上已有 1440 产物则直读，
-                // 否则兼容回退到 1024 路径。
-                let candidate = paths.t1024.with_file_name(format!(
-                    "{}.1440.jpg",
-                    hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
-                ));
-                if tokio::fs::try_exists(&candidate).await.unwrap_or(false) {
-                    candidate
-                } else {
-                    paths.t1024.clone()
-                }
-            }
+        let cached = match self.read_cached_thumb(&paths, size, started).await {
+            CachedThumb::Hit(bytes) => Some(ThumbReply::real(bytes)),
+            CachedThumb::Unavailable(retry_after) => Some(placeholder(retry_after)),
+            CachedThumb::Miss => None,
         };
-        if let Ok(bytes) = tokio::fs::read(&path).await {
+        if let Some(reply) = cached {
             self.record_first_byte(started, "thumb");
-            return Ok(ThumbReply::real(bytes));
+            return Ok(reply);
         }
 
         // Miss: the asset must exist.
@@ -545,6 +696,11 @@ impl QueryEngine {
             self.record_first_byte(started, "thumb");
             return Ok(placeholder(self.retry_after));
         };
+
+        let preserve_existing_thumbs = asset.thumb_state == 1
+            && (tokio::fs::try_exists(&paths.t256).await.unwrap_or(false)
+                || tokio::fs::try_exists(&paths.t1024).await.unwrap_or(false));
+        let ctx = GenerationContext::from_asset(&asset, src, preserve_existing_thumbs);
 
         // DESK-34 (#428): consult the gate before spawning anything — a
         // recent failure answers at once, a running generation is joined
@@ -568,7 +724,7 @@ impl QueryEngine {
                     done,
                     permit,
                 } => {
-                    self.spawn_generation(hash, src, tx, permit);
+                    self.spawn_generation(hash, ctx, tx, permit);
                     (gen_started, done)
                 }
             };
@@ -582,9 +738,10 @@ impl QueryEngine {
         let result = if finished {
             // Finished without a file = the generation failed and the
             // negative cache now holds the hash for the full window.
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => ThumbReply::real(bytes),
-                Err(_) => placeholder(self.retry_after),
+            match self.read_cached_thumb(&paths, size, started).await {
+                CachedThumb::Hit(bytes) => ThumbReply::real(bytes),
+                CachedThumb::Miss => placeholder(self.retry_after),
+                CachedThumb::Unavailable(retry_after) => placeholder(retry_after),
             }
         } else {
             // Budget blown: placeholder now; the owner task keeps running
@@ -604,7 +761,7 @@ impl QueryEngine {
     fn spawn_generation(
         &self,
         hash: [u8; 32],
-        src: PathBuf,
+        ctx: GenerationContext,
         tx: tokio::sync::watch::Sender<bool>,
         permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) {
@@ -623,6 +780,7 @@ impl QueryEngine {
             let _permit = permit;
             let prefix = hash_prefix(&hash);
             let root = thumbs_root.clone();
+            let src = ctx.src.clone();
             let mut handle = tokio::task::spawn_blocking(move || generator(&hash, &src, &root));
             let joined = match tokio::time::timeout(budget, &mut handle).await {
                 Ok(joined) => joined,
@@ -641,6 +799,7 @@ impl QueryEngine {
                 &gate,
                 &thumbs_root,
                 &hash,
+                ctx,
                 joined.map_err(|e| e.to_string()),
                 retry_after,
                 tx,
@@ -901,6 +1060,7 @@ mod tests {
                 outcome: media_codec::ThumbOutcome::Placeholder {
                     reason: "quicklook on clip.mp4: qlmanage exited with exit status: 1".into(),
                 },
+                thumbhash: None,
             }
         })
     }
@@ -927,6 +1087,7 @@ mod tests {
                 outcome: media_codec::ThumbOutcome::Placeholder {
                     reason: "quicklook on clip.mp4: qlmanage exited with exit status: 1".into(),
                 },
+                thumbhash: None,
             }
         })
     }
@@ -1071,10 +1232,11 @@ mod tests {
             let paths = media_codec::thumb_paths(root, hash);
             std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
             std::fs::write(&paths.t256, b"REAL-256").unwrap();
-            std::fs::write(&paths.t1024, b"REAL-1024").unwrap();
+            std::fs::write(&paths.t1440, b"REAL-1440").unwrap();
             media_codec::ThumbResult {
                 paths,
                 outcome: media_codec::ThumbOutcome::Generated,
+                thumbhash: None,
             }
         });
         let f = fixture(
@@ -1124,10 +1286,11 @@ mod tests {
             let paths = media_codec::thumb_paths(root, hash);
             std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
             std::fs::write(&paths.t256, b"REAL-256").unwrap();
-            std::fs::write(&paths.t1024, b"REAL-1024").unwrap();
+            std::fs::write(&paths.t1440, b"REAL-1440").unwrap();
             media_codec::ThumbResult {
                 paths,
                 outcome: media_codec::ThumbOutcome::Generated,
+                thumbhash: None,
             }
         })
     }
@@ -1219,9 +1382,11 @@ mod tests {
             let paths = media_codec::thumb_paths(root, hash);
             std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
             std::fs::write(&paths.t256, b"REAL-256").unwrap();
+            std::fs::write(&paths.t1440, b"REAL-1440").unwrap();
             media_codec::ThumbResult {
                 paths,
                 outcome: media_codec::ThumbOutcome::Generated,
+                thumbhash: None,
             }
         })
     }
@@ -1327,7 +1492,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         let paths = media_codec::thumb_paths(&f.engine.thumbs_root, &a);
         assert!(
-            !paths.t256.exists() && !paths.t1024.exists(),
+            !paths.t256.exists() && !paths.t1024.exists() && !paths.t1440.exists(),
             "a failure must not land at the final thumb paths"
         );
 
@@ -1406,6 +1571,7 @@ mod tests {
                 outcome: media_codec::ThumbOutcome::Placeholder {
                     reason: "quicklook on clip.mp4: qlmanage produced no thumbnail".into(),
                 },
+                thumbhash: None,
             }
         });
         let f = fixture(
@@ -1509,10 +1675,11 @@ mod tests {
             let paths = media_codec::thumb_paths(root, hash);
             std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
             std::fs::write(&paths.t256, b"REAL-256").unwrap();
-            std::fs::write(&paths.t1024, b"REAL-1024").unwrap();
+            std::fs::write(&paths.t1440, b"REAL-1440").unwrap();
             media_codec::ThumbResult {
                 paths,
                 outcome: media_codec::ThumbOutcome::Generated,
+                thumbhash: None,
             }
         });
         let f = fixture(
@@ -1552,5 +1719,161 @@ mod tests {
         assert!(r.placeholder);
         assert_eq!(r.retry_after, Duration::ZERO);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_1024_hits_disk_upgrades_to_1440_on_demand_and_cleans_stale_1024() {
+        use crate::thumb_pregen::tests::fixture as pregen_fixture;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = Arc::clone(&calls);
+        let generator: ThumbGen = Arc::new(move |hash: &[u8; 32], src: &Path, root: &Path| {
+            c.fetch_add(1, Ordering::SeqCst);
+            media_codec::make_thumbs(hash, src, root)
+        });
+        let a = [0x61; 32];
+        let mut f = pregen_fixture(
+            Some(generator),
+            Duration::from_secs(600),
+            &[(a, "originals/legacy.jpg".into(), 1)],
+        )
+        .await;
+        f.engine.budget = Duration::from_secs(60);
+
+        let src = f.library().join("originals/legacy.jpg");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        image::RgbImage::from_fn(1600, 800, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 120])
+        })
+        .save_with_format(&src, image::ImageFormat::Jpeg)
+        .unwrap();
+
+        let paths = media_codec::thumb_paths(&f.engine.thumbs_root, &a);
+        std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
+        std::fs::write(&paths.t256, b"LEGACY-256").unwrap();
+        std::fs::write(&paths.t1024, b"LEGACY-1024").unwrap();
+
+        // 1. 存量 `.1024.jpg` 存在时，`S1024` 直接命中老文件，不触发任何重编。
+        let r1024 = f
+            .engine
+            .thumb_reply(&ThumbGet {
+                hash: hex::encode(a),
+                size: ThumbSize::S1024,
+            })
+            .await
+            .unwrap();
+        assert!(!r1024.placeholder);
+        assert_eq!(r1024.bytes, b"LEGACY-1024");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!paths.t1440.exists());
+
+        // 2. 首次请求 `S1440` 按需生成 `.1440.jpg` 并在落盘后清理 `.1024.jpg`，顺带补齐元数据。
+        let r1440 = f
+            .engine
+            .thumb_reply(&ThumbGet {
+                hash: hex::encode(a),
+                size: ThumbSize::S1440,
+            })
+            .await
+            .unwrap();
+        assert!(!r1440.placeholder);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let decoded = image::load_from_memory(&r1440.bytes).expect("real 1440 jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (1440, 720));
+        assert!(paths.t1440.is_file());
+        assert!(
+            !paths.t1024.exists(),
+            "stale .1024.jpg must be removed once .1440.jpg lands"
+        );
+
+        let updated = f.engine.db.get_asset(&a).await.unwrap().unwrap();
+        assert_eq!(updated.thumb_state, 1);
+        assert_eq!((updated.width, updated.height), (Some(1600), Some(800)));
+        assert!(updated.thumbhash.is_some());
+        assert_eq!(updated.meta_state, 1);
+
+        // 3. 只剩缓存时，旧客户端仍能拿到不超过 1024 的预览。
+        std::fs::remove_file(&src).unwrap();
+        let r1024_after = f
+            .engine
+            .thumb_reply(&ThumbGet {
+                hash: hex::encode(a),
+                size: ThumbSize::S1024,
+            })
+            .await
+            .unwrap();
+        assert!(!r1024_after.placeholder);
+        let compat =
+            image::load_from_memory_with_format(&r1024_after.bytes, image::ImageFormat::Jpeg)
+                .expect("legacy client receives a JPEG");
+        assert_eq!((compat.width(), compat.height()), (1024, 512));
+        assert!(
+            !paths.t1024.exists(),
+            "compatibility must not add a disk tier"
+        );
+        assert_eq!(std::fs::read(&paths.t1440).unwrap(), r1440.bytes);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_1440_upgrade_failure_preserves_existing_256_and_1024_thumbs() {
+        use crate::thumb_pregen::tests::fixture as pregen_fixture;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let a = [0x62; 32];
+        let mut f = pregen_fixture(
+            Some(failing_gen(Arc::clone(&calls), Duration::ZERO)),
+            Duration::from_secs(600),
+            &[(a, "originals/legacy-missing.jpg".into(), 1)],
+        )
+        .await;
+        f.engine.budget = Duration::from_secs(10);
+
+        let paths = media_codec::thumb_paths(&f.engine.thumbs_root, &a);
+        std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
+        std::fs::write(&paths.t256, b"LEGACY-256").unwrap();
+        std::fs::write(&paths.t1024, b"LEGACY-1024").unwrap();
+
+        let r1440 = f
+            .engine
+            .thumb_reply(&ThumbGet {
+                hash: hex::encode(a),
+                size: ThumbSize::S1440,
+            })
+            .await
+            .unwrap();
+        assert!(r1440.placeholder);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 存量保护：既有 `.256.jpg` / `.1024.jpg` 不删，`thumb_state` 不降级为 2。
+        assert_eq!(
+            f.engine
+                .db
+                .get_asset(&a)
+                .await
+                .unwrap()
+                .unwrap()
+                .thumb_state,
+            1
+        );
+        assert_eq!(std::fs::read(&paths.t256).unwrap(), b"LEGACY-256");
+        assert_eq!(std::fs::read(&paths.t1024).unwrap(), b"LEGACY-1024");
+
+        let r256 = f
+            .engine
+            .thumb(&ThumbGet {
+                hash: hex::encode(a),
+                size: ThumbSize::S256,
+            })
+            .await
+            .unwrap();
+        let r1024 = f
+            .engine
+            .thumb(&ThumbGet {
+                hash: hex::encode(a),
+                size: ThumbSize::S1024,
+            })
+            .await
+            .unwrap();
+        assert_eq!(r256, b"LEGACY-256");
+        assert_eq!(r1024, b"LEGACY-1024");
     }
 }

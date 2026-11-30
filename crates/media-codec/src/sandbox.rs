@@ -22,7 +22,7 @@ use image::{DynamicImage, RgbaImage};
 use crate::{CodecError, Result};
 
 /// 回传像素的最长边：与最大一档缩略图对齐，更大的原图由子进程先缩小。
-pub const DECODE_MAX_EDGE: u32 = 1024;
+pub const DECODE_MAX_EDGE: u32 = 1440;
 
 /// 单张图的整体时限：到点强杀子进程。
 const DEADLINE: Duration = Duration::from_secs(30);
@@ -32,10 +32,24 @@ const WORKER_MEMORY: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 解码一张静态图，返回方向已摆正、最长边不超过 [`DECODE_MAX_EDGE`] 的像素。
 pub fn decode_image(path: &Path) -> Result<DynamicImage> {
+    decode_image_max_edge(path, DECODE_MAX_EDGE)
+}
+
+/// 解码一张静态图并由沙箱子进程直接缩放到 `max_edge` 以内（如老库 `.256.jpg` 补算 100px `thumbhash`）。
+pub(crate) fn decode_image_max_edge(path: &Path, max_edge: u32) -> Result<DynamicImage> {
+    decode_image_at_edge_within(path, max_edge, DEADLINE)
+}
+
+pub(crate) fn decode_image_at_edge_within(
+    path: &Path,
+    max_edge: u32,
+    deadline: Duration,
+) -> Result<DynamicImage> {
     decode_with(
         path,
-        DEADLINE,
+        deadline.min(DEADLINE),
         proto::KIND_STILL,
+        max_edge,
         platform::isolated::decoder_worker_path(),
         true,
         WORKER_MEMORY,
@@ -49,6 +63,7 @@ pub fn decode_image_within(path: &Path, deadline: Duration) -> Result<DynamicIma
         path,
         deadline,
         proto::KIND_STILL,
+        DECODE_MAX_EDGE,
         platform::isolated::decoder_worker_path(),
         true,
         WORKER_MEMORY,
@@ -62,6 +77,7 @@ pub fn decode_video(path: &Path) -> Result<DynamicImage> {
         path,
         DEADLINE,
         proto::KIND_VIDEO,
+        DECODE_MAX_EDGE,
         platform::isolated::video_decoder_worker_path(),
         false,
         WORKER_MEMORY,
@@ -75,6 +91,7 @@ pub fn decode_video_within(path: &Path, deadline: Duration) -> Result<DynamicIma
         path,
         deadline,
         proto::KIND_VIDEO,
+        DECODE_MAX_EDGE,
         platform::isolated::video_decoder_worker_path(),
         false,
         WORKER_MEMORY,
@@ -93,16 +110,19 @@ pub fn decode_video_with_limits(
         path,
         deadline,
         proto::KIND_VIDEO,
+        DECODE_MAX_EDGE,
         platform::isolated::video_decoder_worker_path(),
         false,
         memory_bytes,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_with(
     path: &Path,
     deadline: Duration,
     kind: u8,
+    max_edge: u32,
     worker_path: Option<std::path::PathBuf>,
     win32k_lockdown: bool,
     memory_bytes: u64,
@@ -162,13 +182,13 @@ fn decode_with(
 
     // 写请求：写失败（子进程已死）不在这里报，读应答时自然得到「没有应答」。
     let sent = (|| -> io::Result<()> {
-        proto::write_request_header(&mut stdin, kind, DECODE_MAX_EDGE, &ext, len)
+        proto::write_request_header(&mut stdin, kind, max_edge, &ext, len)
             .map_err(|e| io::Error::other(e.to_string()))?;
         io::copy(&mut (&mut file).take(len), &mut stdin)?;
         Ok(())
     })();
     drop(stdin);
-    let resp = proto::read_response(&mut stdout, DECODE_MAX_EDGE);
+    let resp = proto::read_response(&mut stdout, max_edge);
     let _ = child.wait();
     let _ = stop_tx.send(());
     let _ = watchdog.join();

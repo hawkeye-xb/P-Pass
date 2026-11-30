@@ -272,7 +272,7 @@ impl ResidueSweeper {
         }
     }
 
-    /// 缩略图孤儿：名字严格是 `<64 hex>.<THUMB_SIZES 之一>.jpg`、所在扇出目录 = hash 前两位、
+    /// 缩略图孤儿：名字严格是 `<64 hex>.<RECOGNIZED_THUMB_SIZES 之一>.jpg`、所在扇出目录 = hash 前两位、
     /// 索引里没有这个 hash、mtime 超过宽限；删之前逐个现查一次索引（防与新入库竞态）。
     /// 索引为空时整类跳过：分不清「库里真没照片」和「索引丢了正在重建」。
     async fn sweep_thumb_orphans(&self) -> KindOutcome {
@@ -495,11 +495,11 @@ fn is_thumb_temp_name(name: &str) -> bool {
     })
 }
 
-/// `<64 位小写 hex>.<THUMB_SIZES 之一>.jpg` 且扇出目录 = hash 前两位 → hash；别的 `None`。
+/// `<64 位小写 hex>.<RECOGNIZED_THUMB_SIZES 之一>.jpg` 且扇出目录 = hash 前两位 → hash；别的 `None`。
 fn thumb_name_hash(dir: &str, name: &str) -> Option<[u8; 32]> {
     let stem = name.strip_suffix(".jpg")?;
     let (hex64, size) = stem.split_once('.')?;
-    if !media_codec::THUMB_SIZES
+    if !media_codec::RECOGNIZED_THUMB_SIZES
         .iter()
         .any(|s| s.to_string() == size)
     {
@@ -758,11 +758,11 @@ mod tests {
         l.db.insert_asset(&asset(live, "originals/a.jpg"))
             .await
             .unwrap();
-        let kept: Vec<_> = media_codec::THUMB_SIZES
+        let kept: Vec<_> = media_codec::RECOGNIZED_THUMB_SIZES
             .iter()
             .map(|s| write(&thumb(&l.root, &live, *s), b"live"))
             .collect();
-        let orphans: Vec<_> = media_codec::THUMB_SIZES
+        let orphans: Vec<_> = media_codec::RECOGNIZED_THUMB_SIZES
             .iter()
             .map(|s| write(&thumb(&l.root, &gone, *s), b"orphan"))
             .collect();
@@ -771,8 +771,8 @@ mod tests {
         }
         let s = ResidueSweeper::new(l.db.clone(), &l.root).run_once().await;
         let r = swept(&s, ResidueKind::ThumbOrphan);
-        assert_eq!(r.removed, 2, "{r:?}");
-        assert_eq!(r.freed_bytes, 12);
+        assert_eq!(r.removed, 3, "{r:?}");
+        assert_eq!(r.freed_bytes, 18);
         assert!(kept.iter().all(|p| p.exists()));
         assert!(orphans.iter().all(|p| !p.exists()));
     }
@@ -903,6 +903,10 @@ mod tests {
         );
         assert_eq!(
             thumb_name_hash("b2", &format!("{hex}.1024.jpg")),
+            Some([0xb2; 32])
+        );
+        assert_eq!(
+            thumb_name_hash("b2", &format!("{hex}.1440.jpg")),
             Some([0xb2; 32])
         );
         assert_eq!(thumb_name_hash("c3", &format!("{hex}.256.jpg")), None);

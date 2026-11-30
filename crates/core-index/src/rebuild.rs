@@ -248,12 +248,12 @@ async fn index_missing_files(
         // （上面 `get_asset` 就 continue 了）。而这个循环对每个文件本来就已经
         // 付了一次全文件 `hash_file`，新行还要再付一次 EXIF 解析；只读文件头的
         // probe 比两者都便宜。每小时那一轮的稳态是「一条没收」= 零次 probe。
-        let (width, height) = match image::image_dimensions(path) {
-            Ok((w, h)) => (Some(i64::from(w)), Some(i64::from(h))),
-            // 视频与异体编码本来就没有 header-only 尺寸，诚实记 None——
-            // 绝不拿 0 充数：那是个看起来像真数据的假数据。
-            Err(_) => (None, None),
-        };
+        // M1 #2150: 与 `ingest.rs` 统一走 `core_media::probe_media`（内容魔数 +
+        // 方向修正宽高 + MP4/MOV 时长），零像素解码；确实无头部尺寸的异体编码仍诚实记 None。
+        let probed = core_media::probe_media(path);
+        let width = probed.width.map(i64::from);
+        let height = probed.height.map(i64::from);
+        let duration_ms = probed.duration_ms.and_then(|d| i64::try_from(d).ok());
         let insert = db
             .insert_asset(&Asset {
                 hash: hash.to_vec(),
@@ -266,7 +266,7 @@ async fn index_missing_files(
                 src_device: src_device.clone(),
                 added_at: now_ms,
                 thumb_state: 0,
-                duration_ms: None,
+                duration_ms,
                 thumbhash: None,
                 meta_state: 0,
             })

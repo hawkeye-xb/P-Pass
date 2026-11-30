@@ -19,7 +19,7 @@ pub fn run(input: &mut impl Read, output: &mut impl Write) -> Result<(), proto::
             "payload shorter than declared".into(),
         ));
     }
-    let resp = match decode::decode_bytes(&payload, &req.ext) {
+    let resp = match decode::decode_bytes_with_target(&payload, &req.ext, req.max_edge) {
         Ok(mut img) => {
             drop(payload);
             if img.width() > req.max_edge || img.height() > req.max_edge {

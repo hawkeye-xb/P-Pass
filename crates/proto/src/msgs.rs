@@ -1837,9 +1837,13 @@ mod tests {
     fn thumb_size_serialisation() {
         assert_eq!(serde_json::to_string(&ThumbSize::S256).unwrap(), "256");
         assert_eq!(serde_json::to_string(&ThumbSize::S1024).unwrap(), "1024");
+        assert_eq!(serde_json::to_string(&ThumbSize::S1440).unwrap(), "1440");
         let s: ThumbSize = serde_json::from_str("256").unwrap();
         assert_eq!(s, ThumbSize::S256);
         let s1024: ThumbSize = serde_json::from_str("1024").unwrap();
         assert_eq!(s1024, ThumbSize::S1024);
+        let s1440: ThumbSize = serde_json::from_str("1440").unwrap();
+        assert_eq!(s1440, ThumbSize::S1440);
+        assert!(serde_json::from_str::<ThumbSize>("512").is_err());
     }
 }

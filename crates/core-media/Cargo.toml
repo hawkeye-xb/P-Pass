@@ -14,6 +14,10 @@ kamadak-exif = "0.6"
 # 而 `UtcOffset::current_local_offset()` 被 `#[cfg(feature = "local-offset")]`
 # 门着，不开这个 feature 根本没有这个函数。
 time = { version = "0.3", features = ["local-offset"] }
+# 内容魔数探测（不依赖文件扩展名识别位图、ISOBMFF、相机 RAW 与视频容器）。
+infer = { version = "0.22.0", default-features = false }
+# HEIC/ISOBMFF/RAW/MP4/MOV 头部 EXIF 朝向与视频轨道宽高/时长提取（不解码像素）。
+nom-exif = { version = "3.8.0", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"

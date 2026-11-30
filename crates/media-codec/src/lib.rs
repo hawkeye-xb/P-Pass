@@ -28,8 +28,9 @@ pub use sandbox::{
     DECODE_MAX_EDGE,
 };
 pub use thumb::{
-    make_thumbs, placeholder_jpeg, thumb_paths, ThumbOutcome, ThumbPaths, ThumbResult,
-    JPEG_QUALITY, THUMB_SIZES,
+    compute_thumbhash, make_thumbs, placeholder_jpeg, resize_cached_preview, thumb_paths,
+    thumbhash_from_thumb_256, ThumbOutcome, ThumbPaths, ThumbResult, JPEG_QUALITY,
+    RECOGNIZED_THUMB_SIZES, THUMBHASH_MAX_EDGE, THUMB_SIZES,
 };
 
 /// Codec-layer errors. Like core-index, every I/O failure names its path —

@@ -6,7 +6,7 @@ license.workspace = true
 publish = false
 
 # 解码子进程 `ppf-decoder` 及其与 daemon 之间的协议。
-# 刻意只依赖 image + libheif-rs：不链 platform / 任何 UI 系统库，
+# 刻意只依赖纯像素/头部库（image + libheif-rs + rawler + infer）：不链 platform / 任何 UI 系统库，
 # 子进程才能在 Windows 上开 win32k lockdown 起得来。
 # 视频首帧解码（ppf-video-decoder）不在这里：它要 Media Foundation，
 # 属平台实现，在 crates/platform/src/video_decode.rs（B.2/G5）。
@@ -19,9 +19,14 @@ path = "src/bin/ppf-decoder.rs"
 vendored = ["libheif-rs/embedded-libheif"]
 
 [dependencies]
+core-media = { path = "../core-media" }
 # 与 media-codec 原先的取舍相同：关 default features 去掉 AVIF 编码器（rav1e）。
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "ico", "rayon"] }
 libheif-rs = { version = "2", default-features = false, features = ["v1_17"] }
+# 相机 RAW 解码与内嵌预览提取：严禁开启 `rawdb` feature（会引入 ureq 外联依赖，违反红线 2）。
+rawler = { version = "0.8.0", default-features = false }
+# 按字节魔数分流位图 / HEIC / RAW，摆脱无扩展名暂存文件解码盲区。
+infer = { version = "0.22.0", default-features = false }
 
 thiserror.workspace = true
 

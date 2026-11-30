@@ -51,7 +51,7 @@ pub fn extract_frame(qlmanage: &Path, video: &Path, out_dir: &Path) -> Result<Pa
     // qlmanage prints its own banner to stdout; keep the pipes quiet.
     // DESK-33 (#325)：子进程统一走 platform::command（macOS 上即 Command::new）。
     let mut child = platform::command(qlmanage)
-        .args(["-t", "-s", "1024"])
+        .args(["-t", "-s", "1440"])
         .arg("-o")
         .arg(out_dir)
         .arg(video)

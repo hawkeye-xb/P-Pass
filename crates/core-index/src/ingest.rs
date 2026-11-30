@@ -407,12 +407,12 @@ impl Ingestor {
             })?
             .len() as i64;
         let taken_at = taken_at_ms(&f.src_path, f.capture_at_ms_hint)?;
-        // Header-only probe; videos and exotic codecs are honest None
-        // (the timeline shows them without dimensions).
-        let (width, height) = match image::image_dimensions(&f.src_path) {
-            Ok((w, h)) => (Some(w as i64), Some(h as i64)),
-            Err(_) => (None, None),
-        };
+        // M1 #2150: 按内容魔数与容器头提取旋转修正后的宽高与视频毫秒时长，
+        // 消除 staging 无扩展名文件（flow_delivery 暂存路径）宽高恒为 NULL 的盲区。
+        let probed = core_media::probe_media(&f.src_path);
+        let width = probed.width.map(i64::from);
+        let height = probed.height.map(i64::from);
+        let duration_ms = probed.duration_ms.and_then(|d| i64::try_from(d).ok());
         // 宽容落位（2026-08-21 用户裁决）：`originals/` 是**用户的**目录。
         // 已经在树内的文件就地采纳（他在 Finder 里怎么摆就怎么留）；只有
         // 来自库外（手机上传落在 staging）的文件才由我们按 canonical 布局
@@ -460,7 +460,7 @@ impl Ingestor {
             src_device: f.src_device.clone(),
             added_at: now_ms,
             thumb_state: 0,
-            duration_ms: None,
+            duration_ms,
             thumbhash: None,
             meta_state: 0,
         };

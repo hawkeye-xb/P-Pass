@@ -26,11 +26,13 @@ ignore = [
   # 只能升 sqlx 0.9（破坏性升级，落在存储核心）。#1629 升完删掉这一行。
   "RUSTSEC-2026-0459",
   # `chrono 0.4.45` is unmaintained（#1921 / #1851，无已知漏洞，自研代码 0 直接引用，
-  # cargo-deny 报 `No safe upgrade is available!`）。两条强制传递链：① `iroh-blobs
+  # cargo-deny 报 `No safe upgrade is available!`）。强制传递链：① `iroh-blobs
   # 0.103.1 → chrono`（必选依赖，上游最新 `0.105.0` 仍必选）；② `iroh → netwatch
   # 0.19.3 → wmi 0.18.4 → chrono`（Windows 必选，上游 `n0-computer/net-tools#226`
-  # 未合入；`netwatch` 最新 `0.20.2` 仍带 `chrono`）。删除条件：#1851 保持 open 跟踪，
-  # 上游发布去 `chrono` 版本并升级后 `cargo tree -i chrono`（含 `--target all`）为空时删除本行。
+  # 未合入；`netwatch` 最新 `0.20.2` 仍带 `chrono`）；③ `rawler 0.8.0 → chrono` 与
+  # `nom-exif 3.8.0 → chrono`（M1 #2150 引入的相机 RAW 解码与跨容器头部探测传递链）。
+  # 删除条件：#1851 保持 open 跟踪，上游发布去 `chrono` 版本并升级后
+  # `cargo tree -i chrono`（含 `--target all`）为空时删除本行。
   "RUSTSEC-2026-0543",
   # `curve25519-dalek` AVX-512 后端标量乘法算术缺陷（#2139）：
   # ① 原 `5.0.0`（via `ed25519-dalek 3.0.0` / `iroh 1.5.0`）已随本卡升至 `5.1.0` 修复；
@@ -69,6 +71,12 @@ allow = [
 ]
 confidence-threshold = 0.8
 private = { ignore = true }
+
+# Added with rawler (M1 #2150): LGPL-2.1 is compatible with P-Pass's AGPL-3.0
+# license; scoped to rawler inside the isolated ppf-decoder worker.
+[[licenses.exceptions]]
+name = "rawler"
+allow = ["LGPL-2.1"]
 
 [bans]
 multiple-versions = "warn"

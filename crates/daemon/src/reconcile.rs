@@ -235,13 +235,14 @@ impl Reconcile {
         }
     }
 
-    /// 缩略图两个文件（<缩略图根>/<2hex>/<hex>.{256,1024}.jpg）——纯文件，
-    /// 直接删；不存在（从未生成过缩略图）也正常。
+    /// 缩略图文件（`<缩略图根>/<2hex>/<hex>.{256,1024,1440}.jpg`）——纯文件，
+    /// 直接删；不存在（从未生成过缩略图或无存量档）也正常。
     fn remove_thumbs(&self, hash: &[u8]) {
         if let Ok(h32) = <[u8; 32]>::try_from(hash) {
             let paths = media_codec::thumb_paths(&self.thumbs_root, &h32);
-            let _ = std::fs::remove_file(&paths.t256);
-            let _ = std::fs::remove_file(&paths.t1024);
+            for p in paths.all() {
+                let _ = std::fs::remove_file(p);
+            }
         }
     }
 
