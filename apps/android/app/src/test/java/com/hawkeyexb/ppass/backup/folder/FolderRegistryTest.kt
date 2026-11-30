@@ -1,6 +1,4 @@
-// #1762：FolderRegistry 契约。验收场景（issue #1762 E2）：
-// 往返 / 重启恢复 / 移除防复用 / 负 Long 映射不撞 MediaStore 正 ID / 路径规范化拒绝绝对路径与 `..`。
-// 全部用临时目录里的真实 JSON 文件（同生产持久化路径），不 mock 持久化。
+// FolderRegistry 持久化、重启恢复、移除防复用、bit 62 映射不撞 MediaStore、路径规范化与 reconcile 契约测试。
 package com.hawkeyexb.ppass.backup.folder
 
 import java.io.File

@@ -1,12 +1,5 @@
-// #409 / #652 追加验收：新增的唤醒必须有界、不形成频繁唤醒。同一等待原因反复进入等待（连续多轮桌面不健康 /
-// FGS 被拒 / 确定耗尽期间的跳过），登记的唤醒不累加：探测梯一条最多 4 拍（#762 退避：10 / 20 / 40 / 80 分钟）、走完就停；
-// 额度复位唤醒 24h 内只有一个。
-// #762：「开始传之后才出错」也不能重排——一次故障只排一组，成功才清；之后只剩 5h 兜底与事件。
-//
-// JVM 里没有 WorkManager，这里用 [UniqueWorkModel] 按 WorkManager 文档的 unique work 语义建模
-// （KEEP：同名还有没结束的——排着的或正在跑的——就什么都不做，否则插入新的；REPLACE：取消旧的、插入新的；
-// 链上前一个结束后，后一个的 initialDelay 才开始算），把真引擎接在上面跑，到点就以 UNREACHABLE_PROBE / BUDGET_RESET
-// 触发它。生产写法（一条 KEEP 链、REPLACE 单槽）由下面的源文本门禁钉住；真 WorkManager 的行为见 PR 里的 E3 workdb 取证。
+// 有界唤醒契约测试：同等待原因反复进入时唤醒不累加（探测梯最多 4 拍退避，额度复位唤醒 24h 内唯一）。
+// 用 [UniqueWorkModel] 按 WorkManager KEEP/REPLACE 语义在虚拟时间建模并驱动真实引擎。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.OrderState
@@ -19,7 +12,7 @@ import org.junit.Test
 private const val MINUTE = 60_000L
 private const val HOUR = 60 * MINUTE
 
-/** #762：与生产的 UNREACHABLE_PROBE_DELAYS_MINUTES 同值（源文本门禁钉住生产那份）。 */
+/** 与生产 UNREACHABLE_PROBE_DELAYS_MINUTES 同值。 */
 private val LADDER_DELAYS = listOf(10L, 20L, 40L, 80L).map { it * MINUTE }
 
 /**
@@ -224,13 +217,9 @@ class C409WakeBoundedTest {
         rig.close()
     }
 
-    // ---------------------------------------------------------------- #762：开始传之后才出错
+    // ---------------------------------------------------------------- 开始传之后才出错
 
-    // 探测每次都说健康，但每张都在传输中被桌面拒收（#763 修复前「originals 写不进」的样子；修复后仍可能出现在还没失败过的
-    // 月份文件夹上）。App 在后台推 12 小时，期间 5h 兜底照常来两次：
-    // 一次故障只排一组 4 拍，兜底再失败也不重排；FGS 只在「初次 + 4 拍 + 2 次兜底」时申请。
-    // 反证：去掉「退避已用」标记（每次进入等待都登记）→ 拿到 FGS 时梯子已走完、KEEP 拦不住，每拍跑完又排一整组，
-    // 12 小时里响几十拍，红。
+    // 探测健康但传输阶段被拒：一次故障只排一组 4 拍，兜底再失败也不重排。
     @Test
     fun `a transfer that keeps failing after the foreground service gets one ladder, not a loop`() = runTest {
         val model = UniqueWorkModel()
@@ -283,8 +272,7 @@ class C409WakeBoundedTest {
         rig.close()
     }
 
-    // #762 原题：一轮跑到一半（已拿到 FGS）抛了没分类的异常，队列里仍有待办 ⇒ 进「等待中」（原因可见）并登记退避探测。
-    // 反证：catch 里改回 settle(null) → 等待原因为 null、没有登记任何唤醒，红。
+    // 一轮运行中抛出未分类异常且队列有待办时：进可见等待并登记退避探测。
     @Test
     fun `an unexpected error mid-round waits visibly with the ladder registered`() = runTest {
         val model = UniqueWorkModel()

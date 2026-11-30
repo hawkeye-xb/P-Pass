@@ -1,15 +1,4 @@
-// MOB-38（2026-08-26 真机 0.4.0-test.5）：回到前台就补捞一次。
-//
-// 验收人原话：「在前台，一张照片很久也没有同步。……就是，从我们 app 切换到
-// 相机，这样就不算前台了吗？我记得咱们针对不同的 app 状态有过讨论的啊。」
-//
-// 答案是：算前台，但我们没在「回到前台」这个时机补捞。补捞原来只挂在
-// `LaunchedEffect(backupInterrupted)` 上——键只有一个，composition 存活期间
-// 只跑一次；Activity 走 STOPPED → RESUMED 不会让它重跑。
-//
-// 讽刺的是同一个文件里**已经有**四处 ON_RESUME 刷新（电池白名单 DOG-02、
-// 通知权限、失联天数 SENT-01、部分授权态 MOB-02）外加两处 start/stop
-// （心跳 PRES-01、时间线订阅 SYNC-06）——唯独备份补捞漏了。
+// 回到前台（ON_RESUME）时触发补捞，并与首次进入组合共用单一门控函数 `foregroundCatchup`。
 package com.hawkeyexb.ppass
 
 import java.io.File
@@ -58,8 +47,7 @@ class ForegroundCatchupOnResumeTest {
 
     @Test
     fun the_catchup_logic_exists_in_exactly_one_place() {
-        // MOB-33/34/35/38 四个 bug 全是「漏接一处」。两处各写一遍门控的话，
-        // 下次改其中一条就又会漏——所以门控必须只有一份。
+        // 门控仅单一来源、ON_RESUME 与首次进入组合都转调共用函数。
         val s = code()
         assertTrue("必须提成一个共用的补捞函数", s.contains("val foregroundCatchup ="))
         // 门控（配对、自动策略、中断）只允许出现在那个函数体内。
@@ -102,8 +90,7 @@ class ForegroundCatchupOnResumeTest {
         // 既有刷新还在」，避免有人为了加补捞而误删旁边的东西。
         val resume = onResumeBlock()
         assertTrue("电池白名单刷新仍经授权 adapter", resume.contains("backgroundAuthorization.isGranted"))
-        // MOB-94: 判据从布尔「是不是部分授权」换成三档 MediaAccess，
-        // 刷新这件事本身没变，锚点跟着改名。
+        // 保留既有 ON_RESUME 刷新项（状态判定已统一至三档 MediaAccess）。
         assertTrue("相册权限态刷新还在", resume.contains("mediaAccess = mediaAccess(context)"))
         assertTrue("前台心跳还在", resume.contains("heartbeat.start()"))
         assertTrue("时间线订阅还在", resume.contains("timeline.start()"))

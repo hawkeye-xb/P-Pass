@@ -1,7 +1,4 @@
-// T-053: BLAKE3 content hashing. The hex digest IS the cross-device
-// identity of a photo — dedup, storage paths and blob transfer all key
-// on it, so Kotlin and Rust MUST agree bit-for-bit. Blake3VectorTest
-// pins this against Rust-generated vectors.
+// BLAKE3 content hashing (cross-device photo identity, pinned against Rust via Blake3VectorTest).
 package com.hawkeyexb.ppass.backup
 
 import io.github.rctcwyvrn.blake3.Blake3

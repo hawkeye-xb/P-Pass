@@ -1,15 +1,4 @@
-// ARCH-13 (#417) → #413: 逐张循环（依赖倒置：循环不认识「哪类照片」，只认识「取件来源」）。
-//
-// 入口（不持有 FGS、不读文件、不做 presence 网络请求）：
-//   暂停？→ 游标就位（G 缺失 / getVersion 变 → 扫描置脏）→ 精确计数 → 条件 → 有活吗 → 探测 + 桌面健康 →
-//   申请 FGS + wakelock + 一条推送订阅。
-// 循环每张：重检 → 取件（固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传）→ 准备（已有 order 读 hash；
-//   新照片调 MediaImporter.import）→ 传输（offer，桌面「已有」即完成）→ 提交（只有新照片推进 G，扫描只推进 S）。
-// 取不到 → 释放 FGS、订阅、wakelock。
-//
-// 单写者（MOB-88 的思想保留）：所有状态变更都在 [scope] 上执行，而 [scope] 跑在一个单线程
-// dispatcher 上（生产见 FlowWriter）。导入、读 MediaStore、走网络都 `withContext(io)` 出去，
-// 挂起期间写者线程空出来处理别的命令（暂停、取消），所以不会被一张 4GB 视频卡住。
+// 逐张备份主循环：以单写者（[scope]）驱动状态变更，IO 操作（导入、MediaStore、网络）切到 io 调度避免阻塞控制命令。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.AuditRecord
@@ -64,7 +53,7 @@ internal class FlowEngine(
     private val scheduler: WakeScheduler,
     private val control: FlowControl,
     private val conditions: () -> Conditions,
-    /** #1263：范围 = 相册 + 开始时间（[com.hawkeyexb.ppass.backup.BackupScope.contains]）。 */
+    /** 备份范围 = 相册 + 开始时间。 */
     private val inScope: (bucketId: Long, dateAddedSec: Long, mediaId: Long) -> Boolean,
     /** 当前配对 id；null = 未配对。 */
     private val pairingId: () -> PairingId?,
@@ -73,37 +62,30 @@ internal class FlowEngine(
     private val io: CoroutineDispatcher,
     private val log: FlowLogger = FlowLogger { },
     private val clock: () -> Long = System::currentTimeMillis,
-    /**
-     * 每轮结束后（审计 outbox 冲刷）。#1005：只在这一轮连上过桌面时调用——审计是给桌面看的历史、不急，搭已经建好的
-     * 连接走；没连桌面的一轮（没东西要传 / 桌面不可达）不为它单独建连接，积压的留到下一次连上。
-     */
+    /** 每轮结束后冲刷审计 outbox；仅在连上过桌面时搭车上报，不为审计单独建连。 */
     private val afterCycle: () -> Unit = {},
     /** 单调时钟（ms），只给刷新节流用；[clock] 是墙钟（审计时间戳）。 */
     private val monotonicClock: () -> Long = { System.nanoTime() / 1_000_000 },
-    /** #522：系统额度时钟（开机序号 + elapsedRealtime）。null = 读不到 → 从不跳过申请。 */
+    /** 系统 FGS 额度时钟（开机序号 + elapsedRealtime），null 时从不跳过申请。 */
     private val bootClock: () -> BootInstant? = { null },
-    /** #522：App 最近一次进入前台的时刻（进程内事实，不依赖引擎当时是否已起来）。 */
+    /** App 最近一次进入前台的时刻（进程内事实，不依赖引擎当时是否已起来）。 */
     private val appForegroundAt: () -> BootInstant? = { null },
-    /** #851：现在读得到原样字节（有 `ACCESS_MEDIA_LOCATION`）吗。 */
+    /** 当前是否具备读取原样字节权限（`ACCESS_MEDIA_LOCATION`）。 */
     private val locationReadable: () -> Boolean = { false },
-    /** #851：请桌面用原图原地替换抹过地点的旧副本。null = 不做这件事。 */
+    /** 请求桌面用原图原地替换抹过地点的旧副本；null 表示禁用。 */
     private val supersede: SupersedeClient? = null,
-    /** #1220：「仅 Wi‑Fi」时流量固定到不计流量的网上；条件检查通过后、第一次连桌面前调用。 */
+    /** 「仅 Wi‑Fi」时将流量固定到不计流量网络；条件通过后、首次连桌面前调用。 */
     private val route: NetworkRoute = NetworkRoute.Default,
-    /** #1272：手选订单。null = 没有这件事（测试用）。取件时优先于自动备份，对账 / 计数碰不到它。 */
+    /** 手选订单队列（测试可为 null）；取件优先级高于自动备份，不计入对账与待办计数。 */
     private val picked: PickedStore? = null,
-    /** #1272：一张手选照片结束（送达 / 已有 / 没传成）——释放它的 URI 持久授权。 */
+    /** 手选照片结束时释放持久 URI 授权。 */
     private val onPickedSettled: (PickedItem) -> Unit = {},
     /**
-     * #1762：目录来源（素材文件夹）的对账入口。null = 没有目录来源。ADR §4「新素材在下一个
-     * reconcile 轮被发现」：Android 的对账扫描只在脏扫描跑，素材变化不置脏（SAF 目录没有
-     * watcher）——所以「带 reconcile 的轮」（APP_FOREGROUND / PERIODIC 等）在非脏计数时显式问一次
-     * 目录段的全集（[MediaSnapshotSource.readInScope] 的 folder 语义：完整枚举 + registry 对账，
-     * 授权失效抛 [SourceUnavailableException] 整轮等待）。普通轮（MEDIA_CHANGE 等）不问：目录对账
-     * 的成本 = 一次树枚举，不放进每轮。
+     * 目录来源（SAF 文件夹无 watcher）的对账入口，仅在带 reconcile 的轮次显式枚举；
+     * 授权失效时抛 [SourceUnavailableException] 使整轮进入等待。
      */
     private val folderDiscovery: (() -> Sequence<MediaSnapshot>)? = null,
-    /** #2063：当前已登记目录来源是否都可读；用于在回到前台/恢复检查时自愈清除 [WaitReason.SOURCE_UNAVAILABLE]。 */
+    /** 检查已登记目录来源是否均可读，用于前台恢复时清除 [WaitReason.SOURCE_UNAVAILABLE]。 */
     private val sourcesReadable: () -> Boolean = { true },
 ) {
     // 写 `_status` 就是写原始运行态；要不要刷新通知 / 首页由 [LoopStatusCell] 按「值变了 + 节流」决定。
@@ -119,8 +101,8 @@ internal class FlowEngine(
     private val facts = MutableStateFlow(ViewFacts(paused = control.paused(), waitReason = control.waitReason()))
 
     /**
-     * #413 契约 §3：UI 与 FGS 通知读的唯一视图。暂停压过一切；在跑（含检查阶段）是 RUNNING；有等待原因是 WAITING；
-     * 否则 IDLE。[EngineView.pending] 在第一次精确计数出来之前是 0——要区分「还不知道」用 [pendingKnown]。
+     * UI 与 FGS 通知读取的统一视图（暂停 > RUNNING > WAITING > IDLE）。
+     * 在 [pendingKnown] 为 true 之前，[EngineView.pending] 保持 0。
      */
     val view: StateFlow<EngineView> = combine(_status.display, facts) { status, f -> engineViewOf(status, f) }
         .stateIn(scope, SharingStarted.Eagerly, engineViewOf(LoopStatus(), facts.value))
@@ -137,22 +119,18 @@ internal class FlowEngine(
     // ---- 以下字段只在写者 scope 上读写 ----
     private var cycleJob: Job? = null
 
-    /** #1005：这一次 drain 里探测到过桌面（连接已建好）——[afterCycle] 只在此时搭车上报。 */
+    /** 本轮 drain 是否探测连上过桌面（用于决定 [afterCycle] 是否冲刷审计）。 */
     private var reachedDesktop = false
     private val pending = LinkedHashSet<TriggerReason>()
     private var started = false
 
-    /** #827：这一轮登记过续传哨兵（在跑时哨兵到点才再排；放弃登记的那一轮不再排）。 */
+    /** 本轮是否已登记续传哨兵（在跑时哨兵到点才再排）。 */
     private var sentinelArmed = false
 
-    /**
-     * AUDIT-07（#499）：这一轮已经发出的、会挂到本轮证据上的逐张事实计数（键 == 桌面
-     * `audit_item_evidence.outcome`）。轮开始时清空、轮结束时随终态事实一起发出去。它是**手机自报**的
-     * 最终计数；桌面展示一律用它自己按已落库证据重算的 evidence_summary。
-     */
+    /** 本轮手机自报的逐张事实计数，随轮终态上报；桌面展示以已落库证据重算为准。 */
     private val roundOutcomes = LinkedHashMap<String, Int>()
 
-    /** #851：最近一次探测时桌面宣告了 `flow.supersede.v1`。旧桌面上不重读已备份的照片（原图会成为第二张）。 */
+    /** 最近探测时桌面是否支持 `flow.supersede.v1`（不支持时跳过原地替换以免出现副本）。 */
     private var desktopCanSupersede = false
 
     private fun msSince(startedNanos: Long): Long = (System.nanoTime() - startedNanos) / 1_000_000
@@ -162,10 +140,8 @@ internal class FlowEngine(
     }
 
     /**
-     * 写一条审计事实。AUDIT-07（#499）：`round_id` 一律取**当前未闭合的那一轮**——它是本轮逐张证据与
-     * 决策事实挂到桌面的同一次操作上的唯一依据。轮的身份只存在一处（order store 的未闭合轮标记），
-     * 内存里不再另存副本，免得两边漂移。不在任何一轮里的事实（例如空闲时点「取消剩余」/「恢复已跳过」）
-     * `round_id` 为 null：它不对应任何一次备份操作，不造假引用。
+     * 写审计事实：`round_id` 直接取 order store 当前未闭合轮标记（不在任何轮内时为 null），
+     * 避免内存副本与落库状态漂移。
      */
     private fun audit(
         kind: String,
@@ -173,10 +149,7 @@ internal class FlowEngine(
         roundId: String? = store.openRoundId(),
     ): AuditRecord = AuditRecord(UUID.randomUUID().toString(), kind, roundId, clock(), payload)
 
-    /**
-     * #902：把一条**已经落库**的事实计进本轮自报计数（`flow.round.finished` 的 payload）。构造时不计：
-     * 带审计的转换在行已被别处结掉时返回 false、审计不落库，这时计了就和桌面按证据重算的数对不上。
-     */
+    /** 仅将已实际落库的事实计入本轮自报计数（转换失败未落库时不计，以免与桌面计数漂移）。 */
     private fun countPersisted(record: AuditRecord) {
         evidenceOutcomeOf(record.kind, record.payload)?.let { roundOutcomes[it] = (roundOutcomes[it] ?: 0) + 1 }
     }
@@ -195,9 +168,7 @@ internal class FlowEngine(
     }
 
     /**
-     * AUDIT-06（#460）：逐张审计（flow.item.*）的 payload 一律带 `itemRef`（这张照片的稳定身份
-     * `media:<MediaStore _ID>`），桌面据此落 `audit_item_evidence`。旧桌面（test.2 及更早）缺它就拒收。
-     * 两端契约锚点：仓库根 `tests/flow-audit-item-events.json`（两端测试都读它），改 payload 形状先改那份。
+     * 逐张审计 payload 须带 `itemRef`（`media:<_ID>`），两端契约见根仓 `tests/flow-audit-item-events.json`。
      */
     private fun itemAudit(kind: String, mediaId: Long, payload: Map<String, String>) =
         audit(kind, mapOf("itemRef" to "media:$mediaId") + payload)
@@ -224,9 +195,7 @@ internal class FlowEngine(
     fun start(): Job = scope.launch {
         if (started) return@launch
         started = true
-        // AUDIT-07（#499）：上一次进程被系统杀掉时留下未闭合的一轮——那个传输段已经不可能再继续了，
-        // 先替它补上终态再开新轮。手机自报的计数随那个进程一起消失，所以这条终态不带计数：
-        // 桌面按已落库的逐张证据自己重算（这正是 evidence_summary 由桌面重算、不信手机自报的原因）。
+        // 补齐上次进程被杀遗留的未闭合轮次（不带计数，由桌面按逐张证据重算）。
         store.openRoundId()?.let { abandoned ->
             log.log("round $abandoned: closing the round a killed process left open")
             store.closeRound(finishedAudit(abandoned, emptyMap()))
@@ -234,8 +203,7 @@ internal class FlowEngine(
         try {
             refreshPending()
         } catch (unavailable: SourceUnavailableException) {
-            // #1762：撤权且扫描脏时启动会在这里枚举目录——进 WAITING/sourceUnavailable（与 drain 同一口径），
-            // 不让异常从 start 的协程逃出。
+            // 目录来源撤权且扫描脏时与 drain 保持同一口径：进 WAITING/sourceUnavailable，不从 start 抛异常。
             log.log("start: folder source unavailable while counting: ${unavailable.message}")
             enterWait(WaitReason.SOURCE_UNAVAILABLE, FgsStall.NOT_GRANTED)
         }
@@ -259,7 +227,7 @@ internal class FlowEngine(
                 return false
             }
             if (reason == TriggerReason.RESUME_SENTINEL && cycleJob?.isActive == true) {
-                // #827：哨兵到点而这一轮还在跑——进程活着，只把它往后再排一次。不进 pending：否则这一轮结束后会白跑一轮。
+                // 哨兵到点时若本轮仍在运行，只推迟哨兵而不记 pending（避免本轮结束多空转一轮）。
                 if (sentinelArmed) registerWake(WakePlan.ResumeSentinel(RESUME_SENTINEL_DELAY_MS), "round still running")
                 return false
             }
@@ -306,16 +274,15 @@ internal class FlowEngine(
     }
 
     /**
-     * C-01 / 契约 §3：暂停只在「备份中」有效。写暂停标志 → 退出循环（传输端口在取消时同步发 `flow.suspend`）
-     * → 释放 FGS。**这条路径不会申请 FGS**（#414）。返回是否真的暂停了。
+     * 暂停只在「备份中」有效：写暂停标志 → 退出循环（端口取消时发 `flow.suspend`）→ 释放 FGS。
+     * 本路径不会额外申请 FGS。
      */
     fun pause(): Deferred<Boolean> = scope.async {
         if (globalState() != GlobalState.RUNNING) {
             log.log("pause ignored: not running (${globalState()})")
             return@async false
         }
-        // AUDIT-07（#499）：先记下被打断的那一轮——它的终态要等 cancelAndJoin 之后才发得出来，
-        // 而这条「暂停」决策要挂到它身上（case matrix §2：pause intent 带 operation id）。
+        // 先记录被打断的轮次：需等 cancelAndJoin 完成后补发终态，且暂停决策要挂到它身上。
         val interrupted = store.openRoundId()
         setPausedFlag(true)
         pending.clear()
@@ -326,7 +293,7 @@ internal class FlowEngine(
         true
     }
 
-    /** 契约 §3：继续只在「已暂停」有效；回到入口（续传 + 对账：暂停期间只改了意图，待办现算）。 */
+    /** 继续只在「已暂停」有效，回到入口重新计算待办并续传/对账。 */
     fun resume(): Deferred<Boolean> = scope.async {
         if (!control.paused()) {
             log.log("resume ignored: not paused")
@@ -341,8 +308,7 @@ internal class FlowEngine(
     }
 
     /**
-     * 「取消剩余 N 张」弹窗那一刻的边界 + 张数（契约 §3）。与计数是**同一个差集**（范围内照片 − 跳过名单 − 已有结局），
-     * 确认时交给 [cancelRemaining]：写下的正是这份边界里的照片，弹窗之后新拍的不在里面。
+     * 计算「取消剩余 N 张」弹窗的快照边界（范围内照片 − 跳过名单 − 已有结局），避免弹窗后新拍入内。
      */
     suspend fun remainingSnapshot(): RemainingSnapshot {
         val targets = withContext(io) { todoTargets() }
@@ -354,9 +320,7 @@ internal class FlowEngine(
     suspend fun countRemaining(): Int = remainingSnapshot().count
 
     /**
-     * X-01 / 契约 §3：「取消剩余 N 张」，只在「已暂停」与「等待中」有效。一个事务把 [snapshot] 里的照片写进跳过名单、
-     * 它们的在途 order 改成用户跳过；在飞的那张请桌面丢掉半截（`cancel_tuple`）；清除暂停标志 → 空闲。
-     * 返回写进跳过名单的张数；不在允许的状态时返回 null。
+     * 取消剩余（仅「已暂停」与「等待中」有效）：写入跳过名单、将对应在途 order 标为跳过、通知桌面丢弃在飞半截。
      */
     fun cancelRemaining(snapshot: RemainingSnapshot): Deferred<Int?> = scope.async {
         val state = globalState()
@@ -383,10 +347,7 @@ internal class FlowEngine(
         result.written
     }
 
-    /**
-     * #418「已跳过的照片 · 点击恢复」：一个事务清空跳过名单并把对账扫描置脏——这些照片在 G 以下，只有扫描取得到，
-     * 待办现算自然包含它们。暂停中只改意图，继续之后接上。返回恢复了几张。
-     */
+    /** 恢复已跳过照片：单事务清空跳过名单并置脏扫描，暂停中只改意图。 */
     fun restoreSkipped(): Deferred<Int> = scope.async {
         val restored = store.restoreSkipped(audit(AuditKinds.ROUND_CONTROLLED, mapOf("action" to "restore")))
         log.log("restore: $restored photos removed from the skip list; the reconcile scan will pick them up")
@@ -404,8 +365,8 @@ internal class FlowEngine(
     }
 
     /**
-     * FGS 被系统收走（onTimeout）：记原因、停循环（端口发 flow.suspend）、等待中。下一次触发照常再申请（#413）。
-     * #409：同时在额度复位点之后登记一次性保底唤醒（[FgsStall.LOST]）；不记「确定被拒」，不挡更早的触发。
+     * FGS 被系统收回（onTimeout）：记等待并退出循环（端口发 flow.suspend），同时在额度复位后登记一次性保底唤醒。
+     * 不记确定被拒，不挡更早的新触发。
      */
     fun onForegroundLost(reason: FgsBlockReason = FgsBlockReason.BUDGET_EXHAUSTED): Job = scope.launch {
         control.recordFgsBlock(reason)
@@ -413,7 +374,7 @@ internal class FlowEngine(
         stopCycle(WaitReason.FGS_BLOCKED, FgsStall.LOST)
     }
 
-    /** App 回到前台：一次触发（含对账）。#522：回过前台 = 复位额度；#2063：若等待 SOURCE_UNAVAILABLE 且目录恢复可读则自愈清等待。 */
+    /** App 回到前台：触发对账、复位 FGS 额度状态，并按需自愈目录等待。 */
     fun onAppForeground(): Job = scope.launch {
         resetBudgetRefusal("app came to the foreground")
         if (control.waitReason() == WaitReason.SOURCE_UNAVAILABLE) {
@@ -425,7 +386,7 @@ internal class FlowEngine(
         onTrigger(TriggerReason.APP_FOREGROUND)
     }
 
-    /** #2063：前台检查确认所有目录来源恢复可读时，清除 [WaitReason.SOURCE_UNAVAILABLE] 并唤醒对账循环。 */
+    /** 若已登记目录来源全部恢复可读，清除 [WaitReason.SOURCE_UNAVAILABLE] 并唤醒对账。 */
     fun onSourcesReadable(): Job = scope.launch {
         if (control.waitReason() != WaitReason.SOURCE_UNAVAILABLE) return@launch
         val readable = withContext(io) { runCatching { sourcesReadable() }.getOrDefault(false) }
@@ -448,9 +409,7 @@ internal class FlowEngine(
     }
 
     /**
-     * #409 / #652：进入「等待中」后登记唤醒——**所有**进入等待的路径（[settle] / [stopCycle]）都只经过这里，
-     * 唤醒种类只由 [wakePlanOf] 对 [WaitReason] 的穷举决定。不变式：有没传完的、当前又没在传 ⇒ 至少登记着一个会触发的唤醒，
-     * 例外只有要用户动手的（未配对、后台备份关着）。[stall] 只对 [WaitReason.FGS_BLOCKED] 有意义。
+     * 所有进入「等待中」的路径统一经此按 [wakePlanOf] 登记唤醒（[stall] 仅用于 [WaitReason.FGS_BLOCKED]）。
      */
     private fun registerWake(reason: WaitReason, stall: FgsStall) {
         val plan = wakePlanOf(reason) {
@@ -465,7 +424,7 @@ internal class FlowEngine(
             WakePlan.AwaitsUser -> log.log("$context: needs the user, no wake registered")
             is WakePlan.WhenConditionsMet -> scheduler.scheduleWhenConditionsMet(plan.reason)
             WakePlan.RetryProbes -> if (control.retryLadderSpent()) {
-                // #762：这次故障已经排过一组。不再加排——否则「开始传之后才出错」会每轮重排、无界循环。
+                // 同一次故障只排一组退避探测，避免「开始后才出错」导致无限重排。
                 log.log("$context: retry probes already used for this outage; the 5h fallback and events carry on until a success")
             } else {
                 scheduler.scheduleUnreachableProbes()
@@ -489,10 +448,7 @@ internal class FlowEngine(
         }
     }
 
-    /**
-     * #827：一轮开了（FGS 到手）——登记哨兵，进程死在半路时由它拉起来续传。有界：连续
-     * [RESUME_SENTINEL_MAX_STRIKES] 轮都死在半路（没处理完任何一张）就不再登记，见 [WakePlan.ResumeSentinel]。
-     */
+    /** 登记有界续传哨兵：进程中途被杀时拉起续传，连续半路死亡超限后停排。 */
     private fun armResumeSentinel(roundId: String) {
         val strikes = control.resumeStrikes()
         if (strikes >= RESUME_SENTINEL_MAX_STRIKES) {
@@ -503,7 +459,7 @@ internal class FlowEngine(
         registerWake(WakePlan.ResumeSentinel(RESUME_SENTINEL_DELAY_MS), "round $roundId")
     }
 
-    /** #827：一轮收尾（进程还活着）：撤掉哨兵、清零计数。 */
+    /** 轮次正常收尾时撤掉续传哨兵并清零半路失败计数。 */
     private fun disarmResumeSentinel() {
         sentinelArmed = false
         scheduler.cancelResumeSentinel()
@@ -511,22 +467,14 @@ internal class FlowEngine(
     }
 
     /**
-     * #439：前台心跳确认桌面可达。只在「等待中（桌面不可达 / 桌面不健康）」时叫醒循环——否则桌面回来之后，
-     * 人就在 App 里看着，也要等下一次 10 分钟的探测。其他状态一律不动（心跳每 30 秒一拍，不能变成触发源）。
-     * #652：不健康时心跳只说明「连得上」，健康要这一轮的探测去看：恢复了就续传、提示随等待原因一起消失；
-     * 没恢复就在探测这一步停下、回到同一个等待（不申请 FGS、不传）。代价是 App 在前台、桌面不健康期间每 30 秒
-     * 一次检查（读计数 + hello），只在前台。
-     * 闸门：只有**最近一次探测本身就报不健康**时才叫醒。等待原因来自传输时的对端失败、而探测报健康
-     * （#763 之后健康探针看得到这台手机的设备目录与失败过的月份文件夹，但还没失败过的某个月份文件夹看不到）时，
-     * 叫醒的那一轮会一路走到申请 FGS 再整张重传、再失败——每 30 秒一次。那种情况交给退避探测。
-     * 进程重启后没有健康快照，同样交给退避探测（失败关闭）。手机这边的意外错误（[WaitReason.UNEXPECTED_ERROR]）
-     * 与桌面无关，心跳不叫醒。
+     * 前台心跳确认桌面可达时，仅在因「桌面不可达」或「上次探测即报不健康」而等待时唤醒循环
+     * （传输阶段才暴露的对端错误、目录授权失效及本机意外错误交由退避探测或用户恢复处理）。
      */
     fun onDesktopReachable(): Job = scope.launch {
         val waiting = control.waitReason() ?: return@launch
         val wake = when (waiting) {
             WaitReason.DESKTOP_UNREACHABLE -> true
-            // #1072：心跳只在版本兼容时才算可达——能走到这里说明已经不再过旧。
+            // 走到这里说明版本已兼容。
             WaitReason.PHONE_OUTDATED,
             WaitReason.DESKTOP_OUTDATED,
             -> true
@@ -534,7 +482,7 @@ internal class FlowEngine(
             WaitReason.DESKTOP_LIBRARY_UNAVAILABLE,
             WaitReason.DESKTOP_STORAGE_ERROR,
             -> waitReasonOf(facts.value.desktopHealth) != null
-            // #1072：健康探针看不出 `internal`；同「探测报健康的对端失败」，交给退避探测。
+            // 健康探针无法预判 `internal`，交给退避探测。
             WaitReason.DESKTOP_INTERNAL -> false
             WaitReason.NOT_PAIRED,
             WaitReason.DISABLED,
@@ -542,7 +490,7 @@ internal class FlowEngine(
             WaitReason.BATTERY,
             WaitReason.FGS_BLOCKED,
             WaitReason.UNEXPECTED_ERROR,
-            // #1762：目录授权失效与桌面无关——心跳「连得上桌面」不构成重新授权，不叫醒。
+            // 目录授权失效与桌面连通性无关，心跳不叫醒。
             WaitReason.SOURCE_UNAVAILABLE,
             -> false
         }
@@ -566,10 +514,7 @@ internal class FlowEngine(
         onTrigger(TriggerReason.NETWORK_CHANGE)
     }
 
-    /**
-     * #413：onLost（手机此刻没有任何可用网络）→ 在飞的这张立即判路径失败：停循环（端口尽力发 flow.suspend），
-     * order 保持「传输中」可续传，等待中（桌面不可达）+ 退避探测（这次故障还没排过的话）；网络回来时网络回调就是下一次触发。
-     */
+    /** onLost（无可用网络）：立即判在飞传输路径失败、停循环（尽量发 flow.suspend），等待网络恢复唤醒。 */
     fun onNetworkLost(): Job = scope.launch {
         if (cycleJob?.isActive != true) return@launch
         log.log("network lost: path failure for the in-flight item; waiting for the network to come back")
@@ -586,10 +531,7 @@ internal class FlowEngine(
         enterWait(reason, stall)
     }
 
-    /**
-     * #762：成功了（传成一张 / 一轮正常跑完 / 没东西要传）——这次故障结束：清掉「退避已用」，撤掉这组还没跑的探测。
-     * 下一次出问题算新的一次，重新排一组。
-     */
+    /** 本次故障结束（成功或无待办），清除退避标记并撤掉未跑的探测梯。 */
     private fun recovered(why: String) {
         if (!control.retryLadderSpent()) return
         control.setRetryLadderSpent(false)
@@ -632,14 +574,11 @@ internal class FlowEngine(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (unavailable: SourceUnavailableException) {
-                        // #1762：目录来源（素材文件夹）授权失效——**整个来源**暂时不可用，不是某一张的问题：
-                        // 进 WAITING/sourceUnavailable，不推进 G/S、不写 sourceMissing、不计单张失败、
-                        // 不把在途 order 变成失败或源已删除。恢复靠用户在二级页重新授权（新触发自然清掉）。
+                        // 目录来源授权失效导致整个来源不可用，统一进 WAITING/sourceUnavailable，不记单张失败或推进游标。
                         log.log("cycle $reasons: source unavailable: ${unavailable.message}")
                         settle(WaitReason.SOURCE_UNAVAILABLE)
                     } catch (failure: Exception) {
-                        // 一轮失败（例如本地数据库写入抛错）不能让引擎死掉。#762：进「等待中」（原因可见）并按退避登记唤醒，
-                        // 不能只清成空闲——那样既不显示原因，也没有任何唤醒，只能等下一次外部触发。
+                        // 一轮异常（如本地写库失败）须进可见等待并按退避登记唤醒，避免静默卡死。
                         log.log("cycle $reasons failed: ${failure.javaClass.simpleName}: ${failure.message}")
                         settle(WaitReason.UNEXPECTED_ERROR)
                     }
@@ -652,8 +591,7 @@ internal class FlowEngine(
                     if (reachedDesktop) afterCycle()
                 }
             }
-            // #900：收尾要在 io 上重算待办（会让出写者），这段时间 cycleJob 仍 active，到达的触发被合并进了 pending——
-            // 这里不再看一眼就丢了。看到空就结束：从这里到协程结束没有挂起点，之后的触发会自己起新一轮。
+            // 收尾期间若因让出写者而合并了新触发，立刻再看一眼，避免漏掉待办变更。
             if (pending.isEmpty() || !currentCoroutineContext().isActive) break
             log.log("triggers $pending arrived while the cycle was finishing; running again")
         }
@@ -676,7 +614,7 @@ internal class FlowEngine(
     private suspend fun runCycle(reasons: Set<TriggerReason>) {
         val userPresent = reasons.any { it.userPresent }
         val reconcile = reasons.any { it.reconcile }
-        // #522：人在场的触发都来自可见的 App（系统此刻按 TOP 复位额度），同样清掉「确定被拒」。多清只会多试一次。
+        // 人在场触发由可见 App 发起，系统按 TOP 复位额度，清掉确定被拒标记。
         if (userPresent) resetBudgetRefusal("user present ($reasons)")
         _status.value = LoopStatus(phase = LoopPhase.CHECKING)
         if (control.paused()) return settle(null)
@@ -691,10 +629,9 @@ internal class FlowEngine(
             }
         }
         prepareCursors(reconcile)
-        // #1771：本轮来源缺席是否可信——由各来源自己证明（MediaStore 看完整相册权限、目录看根授权与完整枚举），
-        // 不再由全局相册权限门控。可信才让桌面缺失触发 REUPLOAD / UNRECOVERABLE。
+        // 各来源独立判断缺席是否可信（MediaStore 完整权限 / 目录根授权），可信才允许桌面缺失触发补传。
         val sourcePresenceTrusted = if (reconcile) reconcileSourcePresence() else false
-        // #1762：目录段全集对账（见 [folderDiscovery]）——新素材建 PENDING 行，交给 retry 取件路径。
+        // 目录段全集对账（见 [folderDiscovery]），新素材建 PENDING 行交由 retry 取件。
         if (reconcile) folderEnroll(pid)
         val todo = withContext(io) { countTodo(reconcile) }
         setPending(todo)
@@ -708,13 +645,13 @@ internal class FlowEngine(
             log.log("cycle $reasons: waiting for $reason (no foreground service requested)")
             return settle(reason)
         }
-        // #1220：之后的 presence / 探测 / 传输都连桌面——先把流量固定到不计流量的网上；固定不了不退回移动数据。
+        // 之后的网络操作均连桌面，先固定到不计流量的网络；固定失败不退回移动数据。
         if (!route.ensure()) {
             log.log("cycle $reasons: wifi-only but the traffic cannot be pinned to an unmetered network; waiting for ${WaitReason.WIFI}")
             return settle(WaitReason.WIFI)
         }
         val transferWork = hasWork(reconcile, askPresence = sourcePresenceTrusted && TriggerReason.PERIODIC in reasons)
-        // #851：只有「用原图替换旧副本」可做时也要探测一次——桌面支不支持只有 hello 说得清。
+        // 只有「用原图替换旧副本」可做时也须探测，以确认桌面是否支持。
         val upgradeWork = !transferWork && upgradeEnabled() && hasUpgradeCandidate()
         if (!transferWork && !upgradeWork) {
             log.log("cycle $reasons: nothing to transfer")
@@ -736,7 +673,7 @@ internal class FlowEngine(
             }
             is ProbeResult.Reachable -> {
                 reachedDesktop = true
-                // #652：探测梯在这里还不能撤——桌面可能可达但不健康，那时它正是唤醒；拿到 FGS 才撤（见下）。
+                // 桌面可能可达但不健康，探测梯留到拿到 FGS 再撤。
                 facts.update { it.copy(desktopHealth = reach.health) }
                 desktopCanSupersede = FLOW_SUPERSEDE_CAPABILITY in reach.capabilities
                 if (!transferWork && !desktopCanSupersede) {
@@ -744,7 +681,7 @@ internal class FlowEngine(
                     recovered("nothing the desktop can take")
                     return settle(null)
                 }
-                // 契约 §7：桌面不健康 → 不申请 FGS，等待中（具体原因）。
+                // 桌面不健康时不申请 FGS，直接进入对应等待原因。
                 waitReasonOf(reach.health)?.let { unhealthy ->
                     log.log("cycle $reasons: desktop unhealthy (${reach.health}); waiting for $unhealthy")
                     return settle(unhealthy)
@@ -752,9 +689,8 @@ internal class FlowEngine(
             }
         }
 
-        // ---- 申请 FGS + wakelock：整轮只申请这一次（C-06）；被拒就等下一次触发 ----
-        // #522：系统已明确说额度耗尽、之后没回过前台、也没过系统复位点——这次申请必被拒，后台触发直接跳过。
-        // 人在场时不跳过（系统按 TOP 复位）。依据与边界见 [fgsBudgetSkipReason]。
+        // ---- 申请 FGS + wakelock：整轮仅申请一次 ----
+        // 系统已报告额度耗尽且未回前台/未过复位点时，后台触发直接跳过（详见 [fgsBudgetSkipReason]）。
         if (!userPresent) {
             fgsBudgetDecision(control.fgsBudgetFacts(), bootClock(), appForegroundAt())?.let { decision ->
                 if (decision.skip) {
@@ -769,14 +705,12 @@ internal class FlowEngine(
             log.log("cycle $reasons: foreground service refused: waiting; the next trigger requests it again")
             return settle(WaitReason.FGS_BLOCKED, FgsStall.NOT_GRANTED)
         }
-        // #762：拿到 FGS 不等于恢复（开始传之后照样可能失败），退避探测在这里不撤，成功了才撤（[recovered]）。
+        // 拿到 FGS 后仍不撤退避探测（传输阶段仍可能失败），成功传成或正常完轮才撤。
         _status.value = LoopStatus(phase = LoopPhase.RUNNING)
         setWait(null)
         facts.update { it.copy(doneThisRound = 0) }
         checksDone.update { it + 1 }
-        // AUDIT-07（#499）：FGS 到手 = 这一轮真的开始跑。先给这一轮一个身份并落库，之后这一轮发出的
-        // 每条逐张/决策事实都带上它；轮结束时（正常跑完、被暂停/断网/FGS 被收打断）补发终态并清掉标记。
-        // 先落库再开跑：进程被杀在中间时它仍在，下一次进程启动会替这一轮补上终态（见 [start]）。
+        // 先落库本轮操作标识再开跑：进程若中途被杀，下次启动可补齐终态事实。
         val roundId = UUID.randomUUID().toString()
         store.openRound(roundId)
         roundOutcomes.clear()
@@ -784,7 +718,7 @@ internal class FlowEngine(
         var exit: WaitReason? = null
         try {
             armResumeSentinel(roundId)
-            // 一轮一条推送订阅（契约 §5），随 FGS 一起释放。
+            // 一轮共用一条推送订阅，随 FGS 一起释放。
             exit = delivery.session { loop(Round(reconcile, userPresent, sourcePresenceTrusted)) }
             if (exit == null && !control.paused()) recovered("round finished")
         } finally {
@@ -800,8 +734,7 @@ internal class FlowEngine(
     }
 
     /**
-     * AUDIT-07（#499）：关掉这一轮——逐张事实都已经写进同一条 outbox（seq 在终态之前），这里补上终态。
-     * 一轮一张照片都没碰过（没有任何逐张证据）就不发：没有对象、没有证据，不构成「一次备份操作」。
+     * 闭合本轮并发送终态审计（未触碰任何照片时不发，不构成有效备份操作）。
      */
     private fun closeRound(roundId: String) {
         val counts = roundOutcomes.mapValues { it.value.toString() }
@@ -856,7 +789,7 @@ internal class FlowEngine(
         var legacyAfter = 0L
         var retryAfter = 0L
         var upgradeAfter = 0L
-        // #1771：缺席不可信 ≠ 原图还在：这一轮不能让桌面缺失触发 REUPLOAD / UNRECOVERABLE。
+        // 缺席不可信时不让桌面缺失触发 REUPLOAD / UNRECOVERABLE。
         var presenceDone = !reconcile || !sourcePresenceTrusted
         val handled = HashSet<Long>()
     }
@@ -864,7 +797,7 @@ internal class FlowEngine(
     /** 逐张循环本体。返回退出原因（null = 取不到下一张，正常结束）。 */
     private suspend fun loop(round: Round): WaitReason? {
         while (true) {
-            // C-07：每张开始前重检条件，并确认 FGS 仍然有效。
+            // 每张开始前重检条件，并确认 FGS 仍然有效。
             if (control.paused()) return null
             waitReasonOf(conditions(), round.userPresent)?.let { return it }
             if (!foreground.isHeld()) return WaitReason.FGS_BLOCKED
@@ -878,7 +811,7 @@ internal class FlowEngine(
                 StepResult.Next -> Unit
                 is StepResult.Exit -> return step.reason
             }
-            // #827：这一张处理完了（进程没死在它身上）：清零「连续死在半路」的计数。
+            // 本张处理完毕，清零连续半路死亡计数。
             control.setResumeStrikes(0)
             foreground.renew()
         }
@@ -893,10 +826,10 @@ internal class FlowEngine(
         data class Existing(val order: Order, val origin: Origin) : WorkItem
         data class Fresh(val snapshot: MediaSnapshot, val origin: Origin) : WorkItem
 
-        /** #851：已确认、当时地点被抹的一张——重读原样字节，请桌面原地替换。 */
+        /** 已确认且原被抹地点的照片：重读原样字节并请求桌面原地替换。 */
         data class Upgrade(val order: Order) : WorkItem
 
-        /** #1272：用户手选的一张（系统选择器，不进备份范围）。 */
+        /** 用户手选订单（系统选择器，不计入备份范围）。 */
         data class Picked(val item: PickedItem) : WorkItem
     }
 
@@ -907,7 +840,7 @@ internal class FlowEngine(
 
     /** 取件固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试 / 桌面缺失）。 */
     private suspend fun pickNext(round: Round): WorkItem? {
-        // #1272：手选优先于自动备份（正在传的那张不打断——这里只在两张之间取）。
+        // 手选优先于自动备份（仅在两张之间切换时生效，不打断正在传的张）。
         picked?.nextOpen()?.let { return WorkItem.Picked(it) }
         while (true) {
             store.currentInStates(setOf(OrderState.TRANSFERRING), afterId = round.legacyAfter, limit = 1).firstOrNull()?.let {
@@ -930,7 +863,7 @@ internal class FlowEngine(
                 round.presenceDone = true
                 if (runRemotePresence() > 0) continue
             }
-            // #851：最低优先级——该传的都传完了，才补地点。
+            // 最低优先级：常规待传全部处理完再补地点。
             if (desktopCanSupersede && upgradeEnabled()) upgradeStep(round)?.let { return it }
             return null
         }
@@ -1038,9 +971,8 @@ internal class FlowEngine(
     }
 
     /**
-     * #1272：传一张手选的照片。和 [processFresh] / [deliverAndCommit] 同一条传输链路（导入 → provider → offer），
-     * 区别只在身份：不查 MediaStore、不建 order、不推进任何游标、不对账；结局记在手选表里。
-     * 电脑上已有同内容（按哈希去重）时桌面在 offer 回复里直接给完成，一个字节没发——记「已有」。
+     * 传输一张手选照片（复用导入 → provider → offer 链路），不查 MediaStore、不建 order、不推进游标。
+     * 桌面哈希命中时直接记「已有」。
      */
     private suspend fun processPicked(item: PickedItem, pid: PairingId): StepResult {
         val store = checkNotNull(picked)
@@ -1106,14 +1038,8 @@ internal class FlowEngine(
     }
 
     /**
-     * #851：重读这张已确认照片的原样字节。和传过的一样（本来就没有地点）→ 只记结论；不一样 → 请桌面把它手里
-     * 抹过的副本原地换成原图，成功后记一行 CONFIRMED（原图的 hash，当前行随之换成它）。
-     *
-     * 全程**不建传输中的行**：进程在中途被杀，下一轮从同一张重来（桌面对重放回成功），绝不会被当成一次普通
-     * 传输把原图当第二张交付。桌面不可达 / 暂时拉不到 → 留待下一轮；桌面拒绝 → 记结论，不再尝试。
-     *
-     * #1005：「以后也补不成」的每一种情况（原图查不到 / 被编辑成新版本 / 读不出来）都要落一个结论（[LocationVerdict]），
-     * 和主传输的 [processExisting] 一样推进状态。只跳过不记，这一行就永远是待办，每次触发都为它探测桌面、起一轮。
+     * 重读已确认照片原样字节；若确含地点则请桌面原地替换抹过地点的旧副本。
+     * 不建传输中行以免中断重放出现副本；无法补成时必须落 [LocationVerdict] 结论以退出待办。
      */
     private suspend fun processUpgrade(order: Order, pid: PairingId): StepResult {
         val client = supersede ?: return StepResult.Next
@@ -1175,7 +1101,7 @@ internal class FlowEngine(
         }
     }
 
-    /** #1005：这张的地点补不成了——记结论（原因），退出补地点的待办。 */
+    /** 标记该照片已无法补地点并退出对应待办。 */
     private fun endUpgrade(order: Order, verdict: LocationVerdict, detail: String? = null): StepResult {
         store.resolveLocationRedaction(order.id, verdict)
         bump()
@@ -1192,7 +1118,7 @@ internal class FlowEngine(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (unavailable: SourceUnavailableException) {
-                // #1762：目录来源授权失效不是这张照片的失败——不许吞进单张重试，抛给一轮级处理（WAITING/sourceUnavailable）。
+                // 目录来源授权失效须抛到轮次级处理（WAITING/sourceUnavailable），不可被单张重试吞掉。
                 throw unavailable
             } catch (failure: Exception) {
                 reason = "import:${failure.javaClass.simpleName}"
@@ -1235,8 +1161,7 @@ internal class FlowEngine(
                 return StepResult.Next
             }
             is ImportResult.Imported -> {
-                // 引用导入算出 hash → 建 order（传输中，带 hash）→ 传输。G / S 在结局落库时一起推进（#415 裁决 8）。
-                // #775：导入一拿到手就进作用域——建 order 本身也可能失败（存储满时的 SQLiteFullException）。
+                // 导入后立即进入资源作用域：建 order 时也可能因磁盘满抛 SQLiteFullException。
                 return releasingOnAbort(imported.contentHash) {
                     val row = store.insert(
                         NewOrder(snapshot.mediaId, version, bucket, imported.contentHash, OrderState.TRANSFERRING, pid.value, imported.locationRedacted, added),
@@ -1261,7 +1186,7 @@ internal class FlowEngine(
             return StepResult.Next
         }
         if (!inScope(details.snapshot.bucketId, details.snapshot.dateAddedSec, details.snapshot.mediaId)) {
-            // 在途的这张所在相册被移出范围：不续传，丢弃半截（#413 裁定 8）；它从待办里消失（范围是查询条件）。
+            // 相册移出范围后不再续传：丢弃半截；它已不在范围条件内，自动退出待办。
             if (transferring && store.transition(order.id, setOf(OrderState.TRANSFERRING), OrderState.PENDING)) {
                 delivery.discardPartial(order.id, pid)
                 bump()
@@ -1281,12 +1206,10 @@ internal class FlowEngine(
             is ImportResult.Imported -> imported
         }
         val hash = current.contentHash
-        // #775：从拿到导入起就在作用域里——下面每一步落库都可能抛。
+        // 从拿到导入起即纳入资源作用域，确保后续任一步落库异常都能释放导入。
         return releasingOnAbort(hash) {
             if (order.contentHash != null && order.contentHash != hash) {
-                // 同一版本读出了另一份字节（中断期间被原地改写、MediaStore 版本没跟上；或 #843 拿到位置权限后读到了原样
-                // 字节）：这一行的 lease 描述的那份内容已不存在——源已删 + cancel_tuple；**现在的字节另起一行传**。
-                // 不另起的话，版本没变，扫描不会再给它建行，这张照片就静默漏传了。
+                // 同一版本读出不同字节（原地改写或新获位置权限）：作废旧 lease 并以新字节另起一行，否则扫描不会重建。
                 if (!settleSourceMissing(order, "content_changed", discard = true)) {
                     // 这一行已被别处结掉（例如用户取消剩余）：不另起。
                     importer.release(hash)
@@ -1308,10 +1231,7 @@ internal class FlowEngine(
     }
 
     /**
-     * 一次导入是一份资源：复制回退时它占着一整份文件大小的空间（W3 的规矩）。[block] 正常返回 = 它自己对每种
-     * 结局作了交代（确认 / 交给端口 / 留作续传 / 已显式 release）；**异常退出一律放掉**——取消（暂停 / FGS 被收 /
-     * 断网）和失败（#775：存储满时建 order 抛 SQLiteFullException）是同一件事：这条路走不完了。
-     * release 幂等，已 serve 的、已显式放过的再放一次都无害。
+     * 一次导入在复制回退下占整份文件空间：[block] 异常退出时一律 release（含取消与存储满异常）。
      */
     private suspend fun <T> releasingOnAbort(hash: String, block: suspend () -> T): T =
         try {
@@ -1338,7 +1258,7 @@ internal class FlowEngine(
         _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(order.id, details.fileName, 0L, details.sizeBytes))
         var outcome = deliverOnce(request)
         if (outcome is DeliveryOutcome.ItemFailure) {
-            // C-09：单张失败立即重试 1 次。
+            // 单张失败立即重试 1 次。
             log.log("order ${order.id}: item failure (${outcome.reason}); retrying once")
             outcome = deliverOnce(request)
         }
@@ -1367,7 +1287,7 @@ internal class FlowEngine(
                         OrderState.CONFIRMED,
                         advance = progress.advance,
                         scanTo = progress.scanTo,
-                        // E-01 / O-07：CONFIRMED、hash 映射（行本身）、游标推进、确认审计——同一次写入。
+                        // 同一次事务落库：CONFIRMED、hash 映射、游标推进与确认审计。
                         audit = fact,
                     )
                 ) {
@@ -1405,7 +1325,7 @@ internal class FlowEngine(
                 StepResult.Next
             }
             is DeliveryOutcome.PathFailure -> {
-                // C-05 / C-10：路径失败——order 保持「传输中」可续传，不计次数，退出循环、登记探测。
+                // 路径失败：order 保持「传输中」可续传，不计失败次数，退出循环并登记探测。
                 log.log("order ${order.id}: path failure (${outcome.reason}); leaving it resumable")
                 StepResult.Exit(WaitReason.DESKTOP_UNREACHABLE)
             }
@@ -1416,7 +1336,7 @@ internal class FlowEngine(
             }
             DeliveryOutcome.PairingLost -> StepResult.Exit(WaitReason.NOT_PAIRED)
             is DeliveryOutcome.NeedsUpdate -> {
-                // #1072：兜底（握手时兼容、传到一半对端换了版本）。不计次数，order 保持可续传。
+                // 版本不兼容兜底（握手时兼容但途中对端变更）：不计次数，order 保持可续传。
                 log.log("order ${order.id}: version mismatch (${outcome.side} outdated); leaving it resumable")
                 StepResult.Exit(waitReasonOf(outcome.side))
             }
@@ -1439,12 +1359,8 @@ internal class FlowEngine(
         }
 
     private fun fail(order: Order, progress: Progress, reason: String) {
-        // #418：这里是「一张照片记为 FAILED」的唯一调用点，失败通知（FailureNotifier / SystemFailureNotifier，
-        // 代码保留）**故意不在这里调用**：
-        //  1. 失败要先按 路径 / 单张 / 对端 分类（#410 / #413 契约 §5）——分类刚落地，各类的真机比例还没看过，
-        //     现在推给用户的「备份失败」多半是误报（待分类确认后再决定哪一类要通知）；
-        //  2. 兜底对账会自动再试一次 FAILED——现在就推通知，大多数是会自愈的问题。
-        // 结构测试 ARCH14UiWiringTest.the_failure_notification_is_kept_but_never_posted 锁住「main 里没有 postFailure 调用点」。
+        // 故意不在这里调用失败通知（FailureNotifier 代码保留供后续按分类启用）：当前兜底对账可自愈多数单张失败；
+        // 结构测试 ARCH14UiWiringTest 锁定 main 中无 postFailure 调用点。
         val fact = itemAudit(AuditKinds.ITEM_ATTENTION, order.mediaId, mapOf("reason" to reason, "queueSequence" to order.id.toString()))
         if (store.transition(
                 order.id,
@@ -1469,9 +1385,7 @@ internal class FlowEngine(
     // ---------------------------------------------------------------- 对账补传：桌面缺失
 
     /**
-     * 对账（O-08，持有 FGS 之后、对账轮里一次）：分页问桌面「已确认的这些还在吗」。缺的且原图还在、在范围内 →
-     * **新建一行**待传输（桌面对已完成的同编号直接回完成，不会重拉，所以不能复用原 order id）；原图也没了 →
-     * 只记审计 `unrecoverable`（#415 裁决 2）。返回新建了几行。
+     * 分页向桌面确认已确认照片是否仍在：缺失且原图仍在时新建 order 待传，原图也没了只记审计 `unrecoverable`。
      */
     private suspend fun runRemotePresence(): Int {
         var after = 0L
@@ -1491,9 +1405,7 @@ internal class FlowEngine(
                 val hash = order.contentHash ?: continue
                 if (hash !in missing || !inScope(order.bucketId, order.dateAddedSec, order.mediaId)) continue
                 if (order.sourceMissing) {
-                    // 桌面缺 + 手机原图也没了（#415 裁决 2；MOB-87 卡面「对账边界」第 6 条：标 UNRECOVERABLE、落审计事实、
-                    // **不提示**）：不补传、不建行，所以也不进「无法恢复」横幅。这条审计的读者是我们（查「账本说谎」），
-                    // 不是用户。CONFIRMED 行留着、每个对账轮都会再遇到它：同一行同一配对 id只记一次。
+                    // 桌面缺且手机原图也已删：仅落 unrecoverable 审计，不建行、不弹横幅。
                     val pairingKey = pairingId()?.value ?: order.pairingId
                     store.appendAuditOnce(
                         "unrecoverable:${order.id}:$pairingKey",
@@ -1519,7 +1431,7 @@ internal class FlowEngine(
         return requeued
     }
 
-    // ---------------------------------------------------------------- 对账：目录来源（#1762）
+    // ---------------------------------------------------------------- 对账：目录来源
 
     /**
      * 目录来源的全集对账（只在带 reconcile 的轮跑）：[folderDiscovery] 完整枚举 + registry 对账
@@ -1541,28 +1453,18 @@ internal class FlowEngine(
         bump()
     }
 
-    // ---------------------------------------------------------------- 对账：原图还在吗（#459）
+    // ---------------------------------------------------------------- 对账：原图还在吗
 
     /** [sourcePresencePlan] 的结果：要打 / 要清 `source_missing` 的 order id。 */
     private class SourcePresencePlan(val mark: List<Long>, val clear: List<Long>)
 
     /**
-     * #459：对账轮入口（只读元数据、不持有 FGS）按各来源差集写 `source_missing`，让 order 表的「已确认且原图还在」
-     * （[OrderStore.countConfirmedPresent]，英雄区 m 在待办 / n 未知时的兜底）跟得上相册里的删除与恢复。
-     * 返回值 = 本轮各相关来源的缺席是否可信（[Round.presenceDone] 与 `hasWork(askPresence)` 据此门控桌面缺失处置）。
-     *
-     * 边界（任何一条不满足就不写）：
-     * - 只看**当前行是 CONFIRMED** 的：用户跳过（跳过名单 / SKIPPED_BY_USER）、源已删（SKIPPED_SOURCE_MISSING，
-     *   横幅水位按它的 updated_at 算）、在路上的行一概不碰；标记本身也不改 updated_at（见 [OrderStore.setSourceMissing]）。
-     * - 行记的相册不在范围里（相册被取消选中）→ 不打也不清：范围是查询条件，不是删除。
-     * - 不在范围内列表里 ≠ 被删：挪到别的相册的也不在。要再用 [MediaSnapshotSource.existingIds]（不看范围）确认；
-     *   它读不出来（null）→ 这一轮什么都不写。
-     * - #1771：各来源自己证明缺席是否可信（MediaStore 看完整相册权限、目录看根授权与完整枚举），不再由全局
-     *   相册权限统一门控——任一相关来源不可信（existingIds 返回 null）→ 整步不写，且本轮视为缺席不可信。
+     * 对账轮入口（不持有 FGS）：按各来源差集更新 `source_missing`（不碰跳过/在途行、不改 updated_at，
+     * 不在范围不等于删除，且所有相关来源均可信才写入）。返回值表示本轮缺席结果是否可信。
      */
     private suspend fun reconcileSourcePresence(): Boolean {
         if (control.waitReason() == WaitReason.SOURCE_UNAVAILABLE) {
-            // #1731：来源不可用等待中——缺席证明不了什么，不写源缺失（恢复后由对账重新判定）。
+            // 来源不可用等待中时缺席结论不可信，暂不写源缺失。
             log.log("source_missing: a source is unavailable; absence proves nothing, skipped")
             return false
         }
@@ -1572,7 +1474,7 @@ internal class FlowEngine(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (unavailable: SourceUnavailableException) {
-            // #1762：目录来源撤权 = 整个来源暂不可用——交给 runCycle 外层进 SOURCE_UNAVAILABLE，不当普通读失败吞掉。
+            // 目录来源撤权需交由 runCycle 外层进 SOURCE_UNAVAILABLE，不可作为普通读失败吞掉。
             throw unavailable
         } catch (failure: Exception) {
             log.log("source_missing: source read failed (${failure.javaClass.simpleName}: ${failure.message}); nothing written")
@@ -1633,13 +1535,8 @@ internal class FlowEngine(
         !skipped && !(current != null && current.sourceVersion == snapshot.sourceVersion && current.state.isSettled)
 
     /**
-     * 精确的待办张数（只读元数据）。
-     * - 扫描脏时（新相册 / 恢复 / 重建之后，G 以下可能有待办）：全量差集，与 [todoTargets] 同一个函数。
-     * - 不脏时：G 以下没有漏网的，待办只可能是「新照片（G 之后）」或「当前行还在路上（待传输 / 传输中 / 失败）」——
-     *   两部分按 media_id 去重（中断的新照片两边都在），所以互斥、不重复。在路上的那部分只读 order 表（按状态过滤走
-     *   `orders_state` 索引，10 万张实测热 1 ms / 冷 44 ms），按行里记的相册判范围，不逐张回查 MediaStore。
-     * - #1762：[reconcile] 为 true 且目录来源在场时，再问一次目录段的全集（见 [folderDiscovery]）——
-     *   MediaStore 的增量发现靠 G 游标，目录没有游标，新素材只有对账扫得到。
+     * 精确待办计数（只读元数据）：扫描脏时跑全量差集；不脏时仅计 G 之后新照 + 范围内在途行；
+     * reconcile 为 true 且存在目录来源时额外查目录全集以发现新素材。
      */
     private fun countTodo(reconcile: Boolean): Int {
         if (store.scanState().dirty) return todoTargets().size
@@ -1688,8 +1585,7 @@ internal class FlowEngine(
         private const val RETRY_BATCH = 32
 
         /**
-         * #851：桌面这样拒绝是暂时的，下一轮再试——`fetch_failed`（拉原图的块失败）、`pairing_mismatch`（配对 id
-         * 正在更新）。其余拒绝是对这张照片的结论（不是本机传的、格式不认识、不只是抹地点……），记下不再试。
+         * `fetch_failed` 与 `pairing_mismatch` 属于暂时性拒绝，下轮再试；其余拒绝对该照片持久记下不再尝试。
          */
         private val TRANSIENT_SUPERSEDE_REFUSALS = setOf(SupersedeRefusal.FETCH_FAILED, SupersedeRefusal.PAIRING_MISMATCH)
         private val OPEN = OrderState.entries.filter { it.isOpen }.toSet()

@@ -1,11 +1,4 @@
-// NET-09: APK 下载的三种失败（字节停滞 / HTTP 非 200 / 连接失败）必须分得开。
-//
-// 两组用例：
-//  - 假 HttpURLConnection：逐阶段注入异常，钉住「按阶段分类」——尤其是同一个
-//    SocketTimeoutException 在 connect 阶段算连接失败、在读阶段才算停滞。
-//  - 本机回环真 socket：用 JDK 真实的 HttpURLConnection 确认上面的阶段假设
-//    与真实实现一致（拒绝连接在 connect() 抛、等头/读 body 超时是
-//    SocketTimeoutException、404 不碰 inputStream）。
+// APK 下载失败分类测试（按阶段区分 connect 超时/失败、read 超时字节停滞、非 200 HTTP，并在本机回环真 socket 上核对阶段行为）。
 package com.hawkeyexb.ppass.update
 
 import java.io.ByteArrayInputStream
@@ -134,7 +127,7 @@ class NET09ApkDownloadFailureKindsTest {
             ApkDownloadResult.Stalled(ApkDownloadResult.Phase.Body, 32L * 1024, APK_READ_TIMEOUT_MS),
             r,
         )
-        // UPD-19: 停滞是瞬时故障，残包留给下一跑续传（不会误装：没有完成标记）。
+        // 停滞属瞬时故障，保留残包供下次续传。
         assertEquals(32L * 1024, dest.length())
     }
 

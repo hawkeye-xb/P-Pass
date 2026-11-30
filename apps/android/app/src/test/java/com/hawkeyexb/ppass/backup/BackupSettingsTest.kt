@@ -1,7 +1,4 @@
-// UX-03: 极简设置持久化测试——默认值、保存重开、损坏回默认。
-// MOB-10: chargeOnly 已删除（见 TriggerPolicy.constraintsFor），只剩
-// wifiOnly 一个开关；旧版本存过的 chargeOnly 字段由 ignoreUnknownKeys
-// 安全忽略，本文件末尾有向后兼容的显式断言。
+// 自动备份设置持久化测试（默认值、往返读写、损坏回默认，以及 ignoreUnknownKeys 兼容旧版 chargeOnly 字段）。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -45,7 +42,7 @@ class BackupSettingsTest {
 
     @Test
     fun legacy_charge_only_field_is_ignored_not_crash() {
-        // MOB-10 升级路径：装过旧版的机器上，磁盘里存的是带 chargeOnly 的
+        // 升级路径：旧版机器磁盘里存的是带 chargeOnly 的
         // json。必须能正常读出 wifiOnly，而不是解析失败回默认——后者会把
         // 用户手动关掉的「仅 WiFi」悄悄打开。
         val dir = tempDir("legacy")

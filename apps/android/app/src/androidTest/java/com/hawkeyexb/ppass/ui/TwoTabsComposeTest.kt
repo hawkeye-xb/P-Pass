@@ -50,12 +50,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 
 /**
- * #2113：Android 底部导航 Tab 真实渲染行为与无障碍回归测试（Compose UI E2）。
- * 验证：
- * 1. 移除选中 Tab 顶部的 2.dp PPColor.Ink 横杠指示器；
- * 2. 选中/未选中态文字颜色与字重切换（Ink+Bold vs Ink40+Medium）；
- * 3. 照片与备份图标在选中/未选中态渲染形态明显变化（实心/加粗强调 vs 线框）；
- * 4. settingsAlert 红点角标显隐与 Tab 读屏角色/选中语义保持正常。
+ * Android 底部导航 Tab 渲染与无障碍回归（无顶部横杠、选中态颜色/字重/图标切换、红点角标与隐藏底栏）。
  */
 @RunWith(AndroidJUnit4::class)
 class TwoTabsComposeTest {

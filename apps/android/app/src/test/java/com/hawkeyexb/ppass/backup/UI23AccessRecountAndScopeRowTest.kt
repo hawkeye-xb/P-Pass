@@ -1,13 +1,4 @@
-// #541（UI-23，2026-09-29 夜间回归，0.6.1-test.2 模拟器）：
-//
-// ① 媒体权限「无 → 全部」之后，首页英雄卡停在 `0 / 0`，回前台不刷新，`am kill` 重开才恢复 7 / 7。
-//    根因：BackupUiStateHolder 把 n（范围内 MediaStore 计数）缓存在 inScopeTotal 里，只在 init 与 ContentObserver
-//    回调时重数。无权限时数出来是 0（查询返回空，不抛异常，所以不是「读不到」而是 0 / 0）；授权既不触发
-//    ContentObserver，也不杀进程（撤销才杀——所以 am kill / 撤销后重开都「修好了」）；MainActivity 在 ON_RESUME
-//    重读了 mediaAccess，却从来没交给 holder。
-// ② 0 张照片走完 onboarding 后，设置行显示「All albums」，实际一张都不备份。
-//    根因：设置行把「范围从未保存（null）」渲染成「全部相册」——MOB-40 之前「没选过 = 全量」的旧语义；
-//    引擎早已把 null 与空集都当成「一张都不在范围内」。
+// 媒体权限升级后重数范围总数 n、暂扣旧引擎视图防假完成，以及设置行与引擎范围同源测试。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.flow.EngineView
@@ -52,7 +43,7 @@ class UI23AccessRecountAndScopeRowTest {
         assertEquals(7L, flowTripletOf(stale.copy(inScopeTotal = 7L), setOf(1L))?.n)
     }
 
-    // ── ① 档位刚变时暂扣旧视图（#401 的「先说都存好了」不许借这条路回来）──────────
+    // ── 档位刚变时暂扣旧视图（防先说都存好了）──────────
 
     @Test
     fun stale_engine_view_after_access_change_is_held_until_the_engine_emits_again() {
@@ -123,7 +114,7 @@ class UI23AccessRecountAndScopeRowTest {
 
     @Test
     fun scope_sources_joined_with_middle_dot_and_uses_compact_folder_plural() {
-        // #1995（产品负责人选项 A）：相册与素材文件夹用「 · 」连接，文件夹使用短词条 backup_scope_folder_n。
+        // 相册与素材文件夹用「 · 」连接，文件夹使用 backup_scope_folder_n。
         val home = code("ui/HomeScreen.kt")
         assertTrue("来源用「 · 」连接", home.contains("joinToString(\" · \")"))
         assertTrue("文件夹使用短词条", home.contains("R.plurals.backup_scope_folder_n"))

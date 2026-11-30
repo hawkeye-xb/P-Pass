@@ -1,18 +1,4 @@
-// MOB-95（#282）：断开时「什么留什么清」的**唯一落点**。
-//
-// 以前是三张卡各自决定、结果堆在 `clearLocalPairing` 里的一串语句；MOB-93
-// 的回归就出在有人在别处单独决定了，看不见那串语句依赖的前提。现在：
-//
-// - 手机侧每一样持久状态（files/、shared_prefs/、databases/ 下的东西）和
-//   每一个断开时要停的运行时生产者，都在 [DisconnectState] 里登记一行：
-//   处置 + 依据（卡号）。
-// - 断开只做一件事：[applyDisconnectManifest] 按清单逐行执行。改某一行的
-//   处置，行为跟着变；不存在清单之外的断开动作。
-// - 新增持久状态不登记会被门禁挡下（DisconnectStateManifestTest：编译产物
-//   扫描 + 真实文件往返后遍历目录）。
-//
-// 依据写 [UNDECIDED] 的行：现行为就是「不碰」，但没有任何卡或注释定过它
-// 断开时该留还是该清——保持现状登记在这里，等拍板，不在代码里替人决定。
+// 断开时持久状态与运行时生产者的唯一清理清单（由 DisconnectStateManifestTest 对账防漏登）。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -41,7 +27,7 @@ enum class StateLocation(val dirName: String?) {
     SHARED_PREFS("shared_prefs"),
     DATABASES("databases"),
 
-    /** `Context.cacheDir`（App 数据目录下的 `cache/`）。#1119：原图缓存在这里。 */
+    /** `Context.cacheDir`（原图缓存在此）。 */
     CACHE("cache"),
     RUNTIME(null),
 }
@@ -107,7 +93,7 @@ enum class DisconnectState(
         "MOB-27/MOB-93：相册变更监听（JobScheduler）是生产者，断开停掉",
     ),
 
-    // ── 缓存（cacheDir）：#1119 断开清掉这台电脑的原图 ──────────────
+    // ── 缓存（cacheDir）：断开清掉这台电脑的原图 ──────────────
     ORIGINAL_VIDEO_CACHE(
         StateLocation.CACHE, "video-$ID", DisconnectDisposition.CLEAR,
         "#1119：视频原片缓存 video-<hash>.mp4 及下载中的 .part——来自这台电脑的内容，断开后不许留在手机上",
@@ -300,15 +286,13 @@ interface DisconnectRuntime {
     fun cancelUniqueWork(name: String)
     fun cancelMediaWatch()
 
-    /** #1119：清空内存里的小图缓存。 */
+    /** 清空内存缩略图缓存。 */
     fun clearPreviewCache()
 }
 
 /**
- * 断开（UX-06/UX-06b）与「配对已失效重新扫码」共用的清理：按 [DisconnectState]
- * 逐行执行，不依赖 daemon 是否可达 / 是否已撤销本设备。
- *
- * [filesDir] 的父目录即 App 数据目录（`shared_prefs/`、`databases/` 与它平级）；[cacheDir] 是 `Context.cacheDir`（#1119）。
+ * 主动断开与配对失效重扫共用的清理入口：按 [DisconnectState] 逐行执行，不依赖 daemon 可达性。
+ * [filesDir] 父目录即 App 数据目录（含 `shared_prefs/`、`databases/`）。
  */
 fun applyDisconnectManifest(
     filesDir: File,
@@ -316,8 +300,7 @@ fun applyDisconnectManifest(
     runtime: DisconnectRuntime,
     manifest: List<DisconnectState> = DisconnectState.entries,
 ) {
-    // #1039（对位 iOS #974）：某一行失败（写盘 / 删文件出错）不短路后面的行——停任务、停监听、停 Flow 必须照常执行，
-    // 否则「偏好写不进去」会连带让旧配对的后台生产者继续跑。全部跑完后抛出第一个错误，不吞，由调用方记日志。
+    // 某一行失败不短路后续行（避免写入失败导致后台生产者继续运行），全部执行完后抛出第一个异常。
     var firstError: Exception? = null
     for (state in manifest) {
         try {
@@ -341,7 +324,7 @@ private fun applyDisconnectRow(filesDir: File, cacheDir: File, runtime: Disconne
             deleteMatching(root, "", state)
         }
         DisconnectDisposition.RESET -> when (state) {
-            // MOB-93：停生产者，**留意图**（换新电脑时由 onboarding 入口清意图）。
+            // 停生产者并保留备份意图（换新电脑时由 onboarding 清意图）。
             DisconnectState.AUTO_BACKUP_PREFS -> suspendAutoBackupForPairingChange(filesDir)
             else -> error("$state: no RESET action defined")
         }

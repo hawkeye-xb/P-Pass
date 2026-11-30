@@ -1,13 +1,5 @@
-// #1762 本地授权目录来源：来源与文件映射的注册表（对位 iOS FolderRegistry，ADR §2 SourceRegistry）。
-// 保存 sourceId、显示名、SAF 树 URI、授权状态与 opaque itemId ↔ 相对路径的私有映射，跨启动恢复。
-// 目录树 URI 与完整相对路径只放在这里（App 私有容器）：不写日志、不进 order、不进审计 itemRef、不上协议。
-//
-// 与 iOS 的关键差异：Android 的 order 表 media_id / bucket_id 是 Long（SQLite INTEGER），
-// 目录来源的字符串 ID 不能直接进 order。这里用「私有映射」把字符串 ID 映射到 Long：
-//   - sourceId（UUID 字符串）→ bucketId（Long，bit 62 置位）
-//   - opaque itemId（字符串）→ mediaId（Long，bit 62 置位）
-// bit 62 置位 = 目录命名空间；MediaStore 的 `_id` 是 AUTOINCREMENT 的小正整数，永不撞上 2^62。
-// 不改 backup/order/** 的 INTEGER 格式，也不改扫描游标从 0 起步的语义（负 ID 会被 `_id > 0` 漏掉）。
+// 本地授权目录来源与文件映射注册表（私有容器持久化，树 URI 与相对路径不写日志、不进 order/审计/协议）。
+// 将字符串 sourceId / opaque itemId 映射为 bit 62 置位的非负 Long（避开 MediaStore 自增小整数且保持 order 表格式不变）。
 package com.hawkeyexb.ppass.backup.folder
 
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -56,7 +48,7 @@ data class FolderItem(
     val mediaId: Long,
 )
 
-/** 相对路径的语法规范化（ADR §3）：分隔符与 `.` 段处理，拒绝绝对路径和 `..`；不折叠 Unicode、不判等大小写。 */
+/** 相对路径语法规范化：处理分隔符与 `.` 段，拒绝绝对路径和 `..`；不折叠 Unicode、不判等大小写。 */
 object FolderPaths {
     fun normalize(raw: String): String? {
         if (raw.startsWith("/")) return null
@@ -115,7 +107,7 @@ class FolderRegistry(private val file: File) {
         return id
     }
 
-    /** 登记一个目录来源：分配 sourceId 与 bucketId，书签（树 URI）写失败就不启用该来源（ADR「书签保存失败：不启用」）。 */
+    /** 登记目录来源（分配 sourceId 与 bucketId）；书签写失败则不启用该来源。 */
     fun addFolder(treeUri: String, displayName: String): String {
         synchronized(lock) {
             val id = UUID.randomUUID().toString().lowercase()

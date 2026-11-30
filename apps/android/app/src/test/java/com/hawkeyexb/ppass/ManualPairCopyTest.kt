@@ -1,7 +1,4 @@
-// #739：手动输入配对串页的占位符和说明，必须和真实配对串、桌面端真实入口对得上。
-//
-// 原来：占位符是 `PP-XXXX-XXXX-XXXX-XXXX`，真实配对串却是约 145 字符的
-// `ppf://pair?node=…`——用户会以为自己复制错了。说明里的桌面按钮名英文版也和桌面端不一致。
+// 手动输入配对串页的占位符格式及桌面端入口说明一致性校验。
 package com.hawkeyexb.ppass
 
 import java.io.File
@@ -22,7 +19,7 @@ class ManualPairCopyTest {
             ?.replace("\\'", "'")
             ?: error("缺少字符串 $name")
 
-    /** 桌面端文案的来源：`apps/desktop/src/i18n`（#1302 起桌面字典住在桌面目录下）。 */
+    /** 桌面端文案的来源：`apps/desktop/src/i18n`。 */
     private fun desktop(lang: String, key: String): String =
         Regex(""""${Regex.escape(key)}":\s*"(.*?)"""")
             .find(File("../../desktop/src/i18n/$lang.json").readText())?.groupValues?.get(1)

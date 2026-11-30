@@ -1,5 +1,4 @@
-// #418 回归：FGS 通知 / 首页英雄区的刷新闸门——值变了才刷新，字节进度每秒最多一次，换张 / 换阶段立即刷新。
-// 反证写在每个测试上方。
+// FGS 通知与首页英雄区刷新闸门契约（纯函数与端到端引擎）：值不变跳过、字节推进按每秒节流、换张/换阶段立即刷新。
 package com.hawkeyexb.ppass.backup.flow
 
 import kotlinx.coroutines.delay

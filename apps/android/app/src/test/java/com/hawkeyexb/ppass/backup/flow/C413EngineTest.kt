@@ -1,7 +1,4 @@
-// #413 三层模型 + 依赖倒置循环的契约测试：取件优先级、计数互斥、状态机、取消边界、暂停只改意图、
-// 旧版本清理、G 只由新照片推进、错误分类、失败重试上限、FGS 之前不读文件。
-// 真实的 FlowEngine + InMemoryOrderStore + FakeMedia；导入、传输、FGS、调度、桌面探测是计数的假端口。
-// 每条附反证（去掉对应的实现这一条必须红），写在测试上方。
+// FlowEngine 主循环契约测试（真实 FlowEngine + InMemoryOrderStore + FakeMedia，假端口跑虚拟时间）。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.GenerationAdvance
@@ -324,9 +321,7 @@ class C413EngineTest {
         rig.close()
     }
 
-    // 版本没跟上但内容变了（导入出来的 hash 与行里记的不符）：旧行源已删 + cancel_tuple；**现在的字节另起一行传**（#843）。
-    // 反证一：去掉 hash 比对 → 旧 tuple 带着新内容续传（requests 里出现旧 id），红。
-    // 反证二：只结旧行不另起（#843 之前）→ 版本没变、扫描不再建行，这张照片漏传：requests 为空，红。
+    // 版本未更新但内容已变（导入 hash 与行内不符）：旧行标源已删并 cancel_tuple，以当前字节另起一行重传。
     @Test
     fun `a legacy order whose imported hash no longer matches is replaced by a new row carrying the current bytes`() = runTest {
         val rig = Rig(this)
@@ -408,9 +403,7 @@ class C413EngineTest {
         rig.close()
     }
 
-    // 桌面不健康（探测带回 library_writable=false）→ 不申请 FGS，等待中（具体原因）。
-    // #555：自由空间给足——本例钉的是「文件夹打不开」这一路；「不可写 + 低于保留余量」
-    // 已改归 DESKTOP_STORAGE_FULL（盘满归因，C413DeliveryPortTest 钉）。
+    // 桌面不健康（library_writable=false 且空间充足）→ 不申请 FGS，进入等待。
     @Test
     fun `an unhealthy desktop keeps the loop waiting without the foreground service`() = runTest {
         val rig = Rig(this)
@@ -619,8 +612,7 @@ class C413EngineTest {
         rig.close()
     }
 
-    // #775：导入成功后建 order 失败（存储满时 SQLiteFullException）：这次导入同样要放掉——失败与取消是同一件事。
-    // 反证：releasingOnAbort 只接 CancellationException（改回 releasingOnCancel 的语义），或把 insert 移出作用域 → released 为空，红。
+    // 导入成功后建 order 失败（如磁盘满抛 SQLiteFullException）同样释放本次导入。
     @Test
     fun `an import is released when recording its order fails`() = runTest {
         val rig = Rig(this)

@@ -1,12 +1,4 @@
-// UI-17（#354）：配对失效时照片 tab 只剩红卡这一个出路。
-//
-// 2026-09-28 回归实测：同一屏里同时出现「和家里的电脑失去了联系 … 重新扫码连接」红卡、
-// 时间线区域的「正在重新连接电脑…」，以及「没能连上电脑。(timeline: err.not_authorized)」。
-// 一个说要重新扫码，一个说正在重连，还露出了原始错误 key。设置 tab 同一信号下只给「重新扫码」。
-//
-// 判据：配对失效（#1883 起 = 唯一连接状态里的 ConnectionState.Status.PairingLost，
-// 与红卡、设置 tab 同一个 holder.pairingLost）时，时间线区域的重连 / 耗尽重试 / 原始错误
-// 三处提示全部收起；其余状态行为与改动前一致。
+// 配对失效时照片 tab 只保留红卡出口（隐藏时间线重连/重试/原始错误三处提示）的投影与接线测试。
 package com.hawkeyexb.ppass.ui
 
 import java.io.File
@@ -21,7 +13,7 @@ class UI17PhotosPairingLostTest {
     private val exhausted = SubscriptionSessionState(subscribeHadFailure = true, subscribeExhausted = true)
     private val rawKey = "timeline: err.not_authorized"
 
-    /** #1883：投影的输入收成了唯一连接状态——这里按同一份合成函数造输入。 */
+    /** 投影的输入收成了唯一连接状态——这里按同一份合成函数造输入。 */
     private fun chrome(pairingLost: Boolean, state: SubscriptionSessionState, error: String?) =
         photosTimelineChrome(connectionStateOf(pairingLost = pairingLost, state = state), error)
 

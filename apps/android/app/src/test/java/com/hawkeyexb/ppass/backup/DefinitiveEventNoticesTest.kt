@@ -1,4 +1,4 @@
-// #130 第 1 层：确定事件通知的去重 / 复位状态机、开关闸控、各事件判定，以及接线点。
+// 确定事件通知状态机、开关闸控、各事件判定与接线点测试。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -48,8 +48,7 @@ class DefinitiveEventNoticesTest {
         assertTrue("isLost 变 false 不是恢复，不许撤通知", DefinitiveEvent.PAIRING_LOST !in n.cancelled)
     }
 
-    // #1119：被拒即清理会把配对删掉，这条通知是留给用户的唯一提示——「没有配对了」不许把它撤掉，
-    // 重新配对出新的代号才复位、撤旧通知。反证：把 decideDefinitiveNotices 改回「pairingId == null 就复位 / 撤」→ 红。
+    // 被拒清理删除本地配对后仍保留该通知，直到重配生成新代号才复位并撤回旧通知。
     @Test
     fun pairing_lost_notice_survives_the_automatic_cleanup_and_resets_on_the_new_pairing() {
         val n = FakeNotifier()
@@ -205,7 +204,7 @@ class DefinitiveEventNoticesTest {
         assertEquals("e1", DefinitiveNoticeStore(dir).load().notifiedLostPairingId)
     }
 
-    // ---- 接线点（源文本）：四个评估入口都在，且都不在 #162 的文件里 ----
+    // ---- 接线点（源文本）：四个评估入口均在位 ----
 
     private fun src(rel: String): String {
         var root = File(System.getProperty("user.dir"))
@@ -213,8 +212,7 @@ class DefinitiveEventNoticesTest {
         return File(root, "apps/android/app/src/main/java/com/hawkeyexb/ppass/$rel").readText()
     }
 
-    // 2026-11-03 产品负责人拍板：通知下面不再放解释小字（原来是「配对失效、权限收回…」）。
-    // 断言从「有」改成「没有」——保的是同一件事：这一行只留开关本身。
+    // 通知开关下方不展示多余解释小字，只留开关本身。
     @Test
     fun the_notify_switch_has_no_explaining_caption() {
         assertTrue(

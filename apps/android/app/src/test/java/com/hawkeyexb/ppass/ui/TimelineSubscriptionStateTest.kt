@@ -1,9 +1,4 @@
-// SYNC-06: 订阅会话状态机的纯函数断言（JVM 可测，不起 Compose 测试环境）。
-//
-// 核心契约：订阅状态机的输入集只有前台生命周期事件（ON_RESUME/ON_STOP）
-// 和用户动作（手动重试）——**tab 切换不在输入集里**。旧实现里每次切回
-// 照片 tab 都会重建订阅连接（LaunchedEffect 重新进入组合树）；新实现
-// tab 0→1→0 不产生任何状态转换，订阅发起次数保持 0 变化。
+// 订阅会话状态机纯函数断言：输入仅限前台生命周期（ON_RESUME/ON_STOP）与手动重试，tab 切换不触发状态转换。
 package com.hawkeyexb.ppass.ui
 
 import org.junit.Assert.assertEquals
@@ -17,7 +12,7 @@ class TimelineSubscriptionStateTest {
 
     private fun retry(attempt: Int, wasLive: Boolean) = nextSubscribeRetry(attempt, wasLive, delays)
 
-    // ── SYNC-06 验收面：tab 切换不得重新触发订阅 ──────────────
+    // ── tab 切换不得触发订阅 ──────────────
 
     @Test
     fun tabSwitchAppliesNoTransitionsToSubscriptionMachine() {
@@ -46,7 +41,7 @@ class TimelineSubscriptionStateTest {
         assertEquals(2, state.subscriptionsStarted)
     }
 
-    // ── 会话内状态转换（退避决策复用 SYNC-04 nextSubscribeRetry） ──
+    // ── 会话内退避状态转换 ──
 
     @Test
     fun connectClearsFailureAndSetsConnected() {
@@ -120,7 +115,7 @@ class TimelineSubscriptionStateTest {
         assertFalse(s.subscribeHadFailure)
     }
 
-    // ── #474: 退避耗尽后，前台心跳判定桌面可达 → 自动重启会话 ──────────────
+    // ── 退避耗尽后前台心跳判定桌面可达 → 自动重启会话 ──────────────
 
     @Test
     fun reachableWhileExhaustedRestartsSession() {

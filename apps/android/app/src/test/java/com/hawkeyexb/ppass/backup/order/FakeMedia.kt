@@ -1,6 +1,4 @@
-// ARCH-13 (#417) → #413: 测试用 MediaStore。语义与 ContentResolverMediaSnapshotSource 相同：
-// readInScope = 范围内、_id > afterId，按 _id 升序；readChangedSince = 该卷上范围内、(generation, _id) > G，
-// 按 (generation, _id) 升序。
+// 测试用 MediaStore 替身，语义对齐 ContentResolverMediaSnapshotSource。
 package com.hawkeyexb.ppass.backup.order
 
 import com.hawkeyexb.ppass.backup.flow.sourceVersionOf
@@ -14,7 +12,7 @@ data class FakePhoto(
     val generation: Long,
     val bucketId: Long = 7,
     val volume: String = LEGACY_VOLUME,
-    /** #1263：MediaStore `DATE_ADDED`（秒）。 */
+    /** MediaStore `DATE_ADDED`（秒）。 */
     val dateAdded: Long = 0L,
 ) {
     val snapshot get() = MediaSnapshot(mediaId, sourceVersionOf(modified, size), bucketId, generation, volume, dateAdded)
@@ -46,7 +44,7 @@ class FakeMedia(photos: List<FakePhoto> = emptyList(), var scope: Set<Long>? = s
         photos.removeAll { it.mediaId == mediaId }
     }
 
-    /** #1263：范围的开始时间（DATE_ADDED 秒）；null = 全部。 */
+    /** 范围的开始时间（DATE_ADDED 秒）；null = 全部。 */
     var since: Long? = null
 
     fun inScope(bucketId: Long, dateAdded: Long): Boolean =
@@ -79,11 +77,11 @@ class FakeMedia(photos: List<FakePhoto> = emptyList(), var scope: Set<Long>? = s
 
     override fun volumeVersions(): Map<String, String> = versions
 
-    /** #459：为 true 时 [existingIds] 返回 null（模拟查询拿到 null 游标）。 */
+    /** 为 true 时 [existingIds] 返回 null（模拟查询拿到 null 游标）。 */
     var existingIdsUnreadable = false
     var existingIdsCalls = 0
 
-    /** #1771：缺席是否可信（false = 非完整相册权限 / 枚举不完整：查不到不能证明被删）。 */
+    /** 缺席是否可信（false = 非完整相册权限 / 枚举不完整：查不到不能证明被删）。 */
     var absenceTrusted = true
 
     override fun existingIds(mediaIds: Collection<Long>): Set<Long>? {

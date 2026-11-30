@@ -1,14 +1,4 @@
-// #1801 E2：范围页相册卡（ui/components/SourceCards.kt 的 SourceCard）读屏语义回归。
-//
-// 语义口径 = #1801 第三轮真机报告（.evidence/1801/round3/scope/ 的 uiautomator dump）实测：
-//   - 卡节点本身 checkable + checked（Role.Checkbox + selected 在 a11y 边界的体现），整卡可点；
-//   - 卡子树里合并了标题、张数文本与「Album/相册」类型 desc（名称与类型一口报出）；
-//   - 选中卡另有「Selected/已选择」角标 desc，stateDescription 报「Selected/已选择」，
-//     未选卡 checked=false、stateDescription 报「Not selected/未选择」；
-//   - 「添加文件夹」卡（AddSourceCard）是按钮（Role.Button → a11y className Button）。
-//
-// 反证（卡上验收「至少一条删掉语义后变红」的第一条）：把 SourceCellFrame 里
-// semantics(mergeDescendants) 块（role/selected/stateDescription）删掉，本类相册卡三条全红。
+// 范围页相册卡（SourceCard）与「添加文件夹」按钮的读屏语义回归测试。
 
 package com.hawkeyexb.ppass.ui.accessibility
 
@@ -128,7 +118,7 @@ class SourceCardSemanticsTest {
         }
     }
 
-    /** 范围页标题「备份范围」带 heading 语义（#1801：页标题 TalkBack 按标题导航直达）。 */
+    /** 范围页标题「备份范围」带 heading 语义。 */
     @Test
     fun bucket_screen_title_carries_heading_semantics() {
         hostCompose(

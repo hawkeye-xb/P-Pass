@@ -1,7 +1,5 @@
-// #1072 acceptance 3 (engine side): an incompatible version stops the round without counting
-// anything, without touching the pairing, and without starting a transfer when the handshake
-// already said so. Counter-proof: classifying NeedsUpdate as an ItemFailure turns attempts to 1
-// and the order to FAILED — the delivery test below goes red.
+// Engine-side version mismatch stops the round without counting attempts or clearing pairing;
+// unexpected item-level desktop rejections still fail only that item so the round proceeds.
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.OrderState
@@ -40,7 +38,7 @@ class C1072VersionMismatchEngineTest {
         rig.close()
     }
 
-    // #1072 final: an error that should not happen (bad_request, grant_*, unknown, …) is one item
+    // Unexpected errors (bad_request, grant_*, unknown, …) fail one item
     // failed — it must not hold up the rest of the round. Counter-proof: classifying it as a round
     // exit (the earlier PhoneError → UNEXPECTED_ERROR) leaves photo 2 untouched — red.
     @Test

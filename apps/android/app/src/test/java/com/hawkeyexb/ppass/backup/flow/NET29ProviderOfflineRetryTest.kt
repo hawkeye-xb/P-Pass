@@ -1,8 +1,4 @@
-// NET-29 (#467)：手机供数端点上不了线（provider_offline）时，App 开在前台就要一直接着试，不能试两次就停。
-// 端点本身的自愈（没上线就换一个新端点）在 crates/transport/src/android_blobs.rs，由 media_import.rs 的
-// NET-29 测试锁住；这里锁的是它依赖的那一半：provider_offline 是路径失败（不计次数、这张保持传输中），
-// 之后每一拍前台心跳都叫醒循环再试一次，直到供数成功。
-// 卡面现场（test.2）试两次就停，是因为 test.2 不含 #439 的心跳叫醒；main 已含，这里把它钉在 provider_offline 上。
+// provider_offline 归为路径失败（不计单张失败次数，保持传输中），每拍前台心跳均可唤醒重试直至成功。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.OrderState

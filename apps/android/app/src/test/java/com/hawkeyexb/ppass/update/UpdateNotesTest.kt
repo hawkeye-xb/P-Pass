@@ -1,7 +1,4 @@
-// UPD-03（#580）：更新弹窗正文的清洗与截断。
-// 现象：弹窗直接 take(200) 展示 release 正文，`##`、`**`、反引号、`>` 原样露出，
-// 并在第 200 个字符处半个词/半句话截断。这里锁住：输出无 markdown 记号、
-// 截断落在句/词边界、空或纯符号输入回落（返回 ""，由弹窗显示默认文案）。
+// 更新弹窗正文清洗与截断测试：移除 markdown 记号，在句/词边界截断，空或纯符号输入回落默认文案。
 package com.hawkeyexb.ppass.update
 
 import org.junit.Assert.assertEquals
@@ -11,7 +8,7 @@ import org.junit.Test
 
 class UpdateNotesTest {
 
-    /** 0.6.2-test.x 时期的 release 正文骨架（#580 截图里的那段），即旧 manifest 的 notes。 */
+    /** 早期版本的 release 正文骨架，即旧 manifest 的 notes 格式样例。 */
     private val skeleton = """
         ## P-Pass 0.6.2-test.1
 

@@ -1,9 +1,4 @@
-// #828: 安装结果以系统安装会话为准。#793 的「回到前台 1.5 秒无回执 = 没装」把仍在进行的会话
-// 撤销了（三星发布签名包实测：点「更新」后 `Session was abandoned`，界面退回「可以安装」）。
-//
-// 本质：会话还活着 = 安装还在进行（等用户确认或系统在装），App 只能等，不能替系统下结论。
-// 标准做法：回到前台时查 PackageInstaller.getSessionInfo(id)；会话已不存在且没有回执，
-// 才退回「可以安装」。放弃会话只能来自用户的显式动作（「以后再说」）或新一次安装顶替。
+// 安装状态对账以系统 PackageInstaller 会话为准：会话仍活跃则继续等待，不存在且无回执才退回「可以安装」。
 package com.hawkeyexb.ppass.update
 
 import java.io.File
@@ -16,7 +11,7 @@ class UPD828InstallSessionTruthTest {
     private val ready = UpdateUiState.ReadyToInstall("0.9.12")
     private val installing = UpdateUiState.Installing("0.9.12")
 
-    /** 反证：回到 #793 的判定（不看会话）→ 第一条红：这正是三星上被撤销的那次安装。 */
+    /** 反证：若不校验安装会话存活 → 第一条红（无法识别被系统撤销的安装）。 */
     @Test
     fun aLiveSessionIsNeverReconciledAway() {
         assertEquals(ResumeInstallAction.None, resumeInstallAction(installing, false, true, sessionAlive = true))

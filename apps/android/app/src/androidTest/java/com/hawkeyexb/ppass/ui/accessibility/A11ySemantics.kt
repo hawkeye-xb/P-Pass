@@ -1,17 +1,5 @@
-// #1801 E2：Compose 读屏语义回归——宿主与取树工具。
-//
-// 断言对象 = UiAutomation 读到的 AccessibilityNodeInfo 树：这是 TalkBack 实际消费的
-// 界面，也是 round3 真机 uiautomator dump 的同一口径（E2 与 E3 判同一种语义，
-// 卡上验收「E2 Compose 语义覆盖名称/角色/状态/选中」在 a11y 边界上成立）。
-//
-// 宿主 = 本 App 自己的 MainActivity（ComponentActivity）：launch 之后把窗口内容换成
-// 被测组件。为什么不用 androidx.test:core 的 BootstrapActivity——它是普通 Activity
-// （不是 ComponentActivity），挂不上 Compose 需要的 ViewTreeLifecycleOwner /
-// SavedStateRegistryOwner；也不新增 test 清单或 gradle 依赖（本卡不改构建配置）。
-// MainActivity 的欢迎页会先渲染一两秒（身份解析），替换内容后即为被测界面。
-//
-// 只在本测试进程内生效：setContentView 只换了测试里这个 activity 实例的内容，
-// 不写任何生产状态、不发请求。
+// Compose 读屏语义测试宿主与取树工具：以本 App MainActivity 宿主（带 Compose 所需 Lifecycle/SavedStateOwner）
+// 替换窗口内容，通过 UiAutomation 遍历 AccessibilityNodeInfo 树，不写任何生产状态或发请求。
 
 package com.hawkeyexb.ppass.ui.accessibility
 

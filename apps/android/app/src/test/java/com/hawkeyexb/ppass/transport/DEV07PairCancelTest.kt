@@ -1,8 +1,4 @@
-// DEV-07 (#463): leaving the waiting screen must withdraw the request on the
-// desktop. Before, Cancel only changed the phone's screen; the desktop kept
-// the row approvable for the whole pending window and a later "Allow" wrote a
-// device the phone never learned about. A scripted PairRpc plays the desktop;
-// virtual time plays the minutes.
+// 离开配对等待页时尽最大努力撤回桌面挂起的配对请求（pair.cancel），有界超时且不因撤回失败崩溃。
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Hello
@@ -135,7 +131,7 @@ class DEV07PairCancelTest {
         assertEquals(1, desk.cancels().size)
     }
 
-    /** 兼容：桌面 hello 没有 pair.cancel.v1（#468 那一版）→ 不发（旧桌面会按未知方法拒绝并记 denial）。 */
+    /** 旧桌面 hello 不含 pair.cancel.v1 时不发送撤回。 */
     @Test
     fun desktopWithoutTheCapability_isNeverSentAWithdrawal() = runTest {
         val desk = Desk(this, caps = listOf("thumbnail.v1", PAIR_STATUS_CAPABILITY))

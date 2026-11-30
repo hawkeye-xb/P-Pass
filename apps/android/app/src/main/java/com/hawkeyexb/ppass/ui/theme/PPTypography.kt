@@ -1,10 +1,4 @@
-// P-Pass 字体层：把 tokens.json 的字族与 mobile-ui.type 的字号映射进 M3 Typography。
-//
-// 只映射 tokens.json 记过的档位；没记过的槽位保持 M3 默认。等宽（验证码、电脑标识）
-// 由页面显式 copy FontFamily.Monospace，不在主题里强制——同一个 bodySmall 也用于
-// 来源卡数量这类正文，强制等宽会改错地方。
-//
-// 尺寸以 tokens 为准，测试 PPThemeTokensTest 逐个读 tokens.json 比对，防止漂移。
+// 字体层：映射 tokens.json 已登记字号至 M3 Typography（由 PPThemeTokensTest 校验防漂移）；等宽字体在页面显式覆盖。
 package com.hawkeyexb.ppass.ui.theme
 
 import androidx.compose.material3.Typography

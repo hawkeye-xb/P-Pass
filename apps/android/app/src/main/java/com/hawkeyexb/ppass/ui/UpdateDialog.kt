@@ -1,8 +1,4 @@
-// UPD-02: 更新对话框——渲染 UpdateUiState 的弹窗态（Available /
-// Downloading / Verifying / Failed / ReadyToInstall / Installing）。
-// 视觉与既有对话框（媒体权限引导、Wi-Fi 二次确认、取消剩余确认）同构：
-// M3 AlertDialog + PP 语义色按钮；进度条按 MOB-33 教训显式覆盖 M3 1.3
-// 的 gapSize / drawStopIndicator 默认值，否则条上会出现"移动的洞"。
+// 更新弹窗：M3 AlertDialog + PP 语义色；进度条显式覆盖 M3 1.3 的 gapSize / drawStopIndicator 默认值以防渲染缺口。
 package com.hawkeyexb.ppass.ui
 
 import androidx.compose.foundation.layout.Column
@@ -37,10 +33,7 @@ fun UpdateDialog(
 ) {
     when (state) {
         is UpdateUiState.Available -> {
-            // #741：按 App 当前语言选 notes_i18n（取不到回落 notes）→ 含网址/控制字符等
-            // 整段拒收 → 清洗截断（UPD-03 #580）。10-29 文案：结果为空就不放正文，标题和按钮已说清。
-            // 语言取自与 stringResource 同一份 Configuration（per-app 语言 / 系统语言都
-            // 反映在这里），保证说明与弹窗其余文字同一种语言。
+            // 按当前语言选 notes_i18n 并清洗截断（含网址/控制字符整段拒收）；结果为空时不展示正文。
             val languageTag = LocalConfiguration.current.locales[0].toLanguageTag()
             val notes = displayUpdateNotes(state.info.notesI18n, state.info.notes, languageTag)
             AlertDialog(
@@ -145,7 +138,7 @@ fun UpdateDialog(
             },
         )
 
-        // #828：系统确认页可能被 Home 盖到后台（会话还在、没有终态）——给两个显式出口，不把人卡住。
+        // 系统安装确认页可能被切到后台，提供两个显式操作出口避免卡死。
         is UpdateUiState.Installing -> AlertDialog(
             onDismissRequest = {}, // 系统确认页在前，点外面不关；要走用下面的按钮
             title = { Text(stringResource(R.string.update_installing_title)) },
@@ -175,7 +168,7 @@ fun UpdateDialog(
     }
 }
 
-/** 进度条：null = 不确定总量（往返动画）。MOB-33 的两个显式覆盖不能省。 */
+/** 进度条：null 表示不确定总量；需保留 M3 1.3 gapSize / drawStopIndicator 显式覆盖。 */
 @Composable
 private fun UpdateProgressBar(progress: Float?) {
     if (progress != null) {

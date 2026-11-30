@@ -1,8 +1,4 @@
-// DIAG-A: 手机侧连接诊断——路径分类与一次探测的逐阶段记录。
-//
-// 分类口径与桌面 `crates/transport/src/conninfo.rs` 的 PathKind 完全一致（lan / direct / relay）：
-// 选中的路径优先，没有选中就取第一条；relay 路径是 relay；IP 路径按对端地址是否可路由分 lan / direct。
-// 纯函数，不碰 iroh 类型，JVM 单测直接喂字符串。
+// 手机侧连接诊断：路径分类与一次探测的逐阶段记录（口径与桌面 `conninfo.rs` PathKind 一致）。
 package com.hawkeyexb.ppass.transport
 
 /** iroh 无关的一条路径快照（来自 `Connection.paths()`）。 */
@@ -56,10 +52,7 @@ private fun parseV4(host: String): Pair<Int, Int>? {
 /** 失败时 iroh 手里对端的地址（`Endpoint.remoteAddr`）。只进 [CallTrace.render]，按类别输出。 */
 data class KnownAddr(val relay: String?, val direct: List<String>)
 
-/**
- * #548：地址 → 类别，不含原文。`v4:lan` / `v4:public` / `v6:lan` / `v6:public`；不是 IP 字面量 → `other`。
- * lan / public 与 [isLanAddr] 同口径（私网 / 回环 / 链路本地 / ULA 为 lan）。
- */
+/** 地址转类别（不含原文）：`v4:lan` / `v4:public` / `v6:lan` / `v6:public` / `other`。 */
 fun addrClass(addr: String): String {
     val host = hostOf(addr) ?: return "other"
     val family = when {
@@ -73,10 +66,7 @@ fun addrClass(addr: String): String {
 /** 一组地址 → `[v4:lan,v6:public]`（顺序保留，个数即直连候选数）。 */
 fun addrClasses(addrs: List<String>): String = addrs.joinToString(",", "[", "]") { addrClass(it) }
 
-/**
- * #548：relay URL → `n0`（n0 的公共 relay，`*.iroh.link`，地域码只到大洲级）/ `custom`（自建 relay，
- * 域名能识别人）/ `-`（没有）。白名单与桌面脱敏规则（redact-vectors.json）一致。
- */
+/** relay URL 脱敏归类为 `n0`（`*.iroh.link`）/ `custom`（自建）/ `-`（无），与 redact-vectors.json 一致。 */
 fun relayClass(url: String?): String {
     if (url.isNullOrBlank()) return "-"
     val host = url.substringAfter("://").takeWhile { it !in "/:?#[]" }.trimEnd('.').lowercase()
@@ -84,15 +74,7 @@ fun relayClass(url: String?): String {
 }
 
 /**
- * 一次 `callTraced` 的逐阶段记录。时间都是从调用开始算的毫秒；没走到那一步就是 null。
- * - [homeRelayAtStart]：开始时本端 endpoint 地址里的 relay（null = 还没有 home relay）。
- * - [onlineAfterMs]：本端 `online()`（home relay 连上）在这次调用期间何时返回；0 附近 = 开始时已 online。
- * - [connectMs]：`connect()` 返回（QUIC 握手完成）；[roundTripMs]：收到回复。
- * - [peerKnownAddr]：失败时 iroh 手里对端的地址（relay + 直连地址）——看直连地址是不是过期了。
- *
- * #548：[render] 进 logcat，只输出类别，不输出原文——地址只给「v4 / v6 × lan / public」，relay 只给
- * 「n0（公共 relay）/ custom（自建，域名能识别人）」。排障要的是「有没有直连地址、是不是公网、走哪类
- * relay」，不是具体的 IP 和域名。原生层异常文本（[errorMessage]）原样交出，由日志出口 PLog 统一脱敏。
+ * 一次 `callTraced` 的逐阶段记录（各耗时均为起调毫秒，[render] 输出仅含地址/relay 类别，原生错误由 PLog 脱敏）。
  */
 data class CallTrace(
     val method: String,

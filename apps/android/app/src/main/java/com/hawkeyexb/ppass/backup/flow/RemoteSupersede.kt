@@ -1,4 +1,4 @@
-// #851: ask the Desktop to replace its location-redacted copy with the original, in place.
+// Ask Desktop to replace its location-redacted copy with the original in place.
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.proto.FlowSupersedeReply

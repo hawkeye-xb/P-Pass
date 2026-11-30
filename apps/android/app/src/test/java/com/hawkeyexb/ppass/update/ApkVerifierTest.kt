@@ -1,7 +1,4 @@
-// UPD-02: 下载 → 安装之间完整性闸门的全路径锁。
-// sha256 管「传输完整」（字节没坏），minisign 管「真实来源」（是我们的签名）；
-// 两道都过才 Ok，任何一道不过都绝不进安装器。
-// 验签器经 internal 重载注入（测试密钥对，不碰生产公钥）。
+// APK 下载→安装完整性双道闸门测试（SHA-256 必填校验 + Minisign 来源签名验证）。
 package com.hawkeyexb.ppass.update
 
 import java.io.File
@@ -68,7 +65,7 @@ class ApkVerifierTest {
 
     @Test
     fun blankShaIsHardFailure() {
-        // #1121：sha256 必填。反证：恢复「空 sha256 跳过传输门」——签名有效的包会返回 Ok，红。
+        // sha256 必填。反证：恢复「空 sha256 跳过传输门」——签名有效的包会返回 Ok，红。
         assertEquals(ApkVerifier.Result.NoSha256, verify(writeApk(), "", testSig))
         assertEquals(ApkVerifier.Result.NoSha256, verify(writeApk(), "  ", testSig))
     }

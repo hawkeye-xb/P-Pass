@@ -1,9 +1,4 @@
-// UPD-02: 更新状态机的三块纯逻辑锁——
-//  - reduceWorkSignal：worker 信号 → UI 状态真值表（None/Cancelled 不出状态，
-//    防「pending 已写、work 未可见」的竞态把进行中打回 Idle）；
-//  - retryVerdictOf：失败该不该让 WorkManager 退避重试（有次数上限）；
-//  - failureKindOf：下载结果 → 失败类（UI 文案按类分句）；
-//  - pendingAutoCheckAction：待办在但 work 记录被剪 ⇒ 不许永久跳过自动检查（UPD-21）。
+// 更新状态机纯逻辑锁：reduceWorkSignal 真值表、retryVerdictOf 退避与上限、failureKindOf 映射及 pendingAutoCheckAction。
 package com.hawkeyexb.ppass.update
 
 import org.junit.Assert.assertEquals
@@ -116,7 +111,7 @@ class UpdateWorkReduceTest {
         assertEquals(UpdateFailureKind.Unexpected, failureKindOf(ApkDownloadResult.Ok(1)))
     }
 
-    // ── UPD-21: pendingAutoCheckAction 真值表 ──
+    // ── pendingAutoCheckAction 真值表 ──
 
     @Test
     fun noPendingChecksAsUsual() {

@@ -1,4 +1,4 @@
-// ARCH-08: validate one bounded, read-only Desktop presence page.
+// Validate one bounded, read-only Desktop presence page.
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.proto.BackupPresenceQuery

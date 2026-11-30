@@ -1,12 +1,4 @@
-// MOB-37: 重传告知的落盘（通知丢了也要留下痕迹）。
-//
-// 反证怎么做（验收标准第 2 条）：把 [noteReuploadNotice] 改成只发通知、
-// 不落盘（`if (lost.isEmpty()) return; runCatching { notify() }`），则
-// [state_survives_a_notification_that_throws]、
-// [in_app_notice_reads_the_disk_not_the_notification]、
-// [acknowledge_hides_it_and_a_new_batch_shows_again]、
-// [calibration_prunes_the_cache_even_when_the_notification_throws]
-// 必须全部变红。
+// 重传告知落盘契约测试：先落盘后发通知（通知异常不影响落盘与 removeMissing），同一批不重复提醒。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -81,7 +73,7 @@ class ReuploadNoticeTest {
         var notifications = 0
 
         noteReuploadNotice(prefs, setOf("a"), now = 1L) { notifications++ }
-        // 同一批又来一次（MOB-33: 手动通道与周期通道可以并发校准）。
+        // 同一批再次到来（手动通道与周期通道可并发校准）。
         noteReuploadNotice(prefs, setOf("a"), now = 2L) { notifications++ }
         // 用户还没点「知道了」时来了新的一批——**照样不许再发一条**。
         // 「不重试通知」是本卡的显式定调：重试只制造骚扰，治不了
@@ -94,8 +86,7 @@ class ReuploadNoticeTest {
 
     @Test
     fun the_same_batch_twice_never_inflates_the_count() {
-        // MOB-33 并发双发：两轮都在对方 removeMissing 之前看到同一批 3 个
-        // hash。累加计数会报「6 张」——一个编出来的数字。并集是幂等的。
+        // 并发双发命中同一批时并集幂等不重复计数。
         val dir = tempDir("union")
         val prefs = ReuploadNoticePrefs(dir)
         noteReuploadNotice(prefs, setOf("a", "b", "c"), now = 1L) {}

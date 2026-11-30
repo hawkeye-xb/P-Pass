@@ -9,10 +9,7 @@ class MOB62RuntimeInitializationTest {
     private fun source(): String =
         File("src/main/java/com/hawkeyexb/ppass/backup/flow/AndroidFlowRuntime.kt").readText()
 
-    /**
-     * MOB-62 / #414：原生初始化（数秒）绝不能在 runtimeLock 里做，调用方也绝不能无界等待它——
-     * 之前 flowConstructionLock 里原生 open 永久阻塞时，所有入口跟着永久阻塞。
-     */
+    /** 原生初始化不得持有 runtimeLock，避免阻塞全部运行时入口。 */
     @Test
     fun runtime_map_lock_never_wraps_native_provider_open() {
         val source = source()
@@ -25,17 +22,7 @@ class MOB62RuntimeInitializationTest {
         assertTrue("原生 open 在构造里", build.contains("sharedNativeProvider(app)"))
     }
 
-    /**
-     * MOB-91：原生仓库**开一次，永不关**。
-     *
-     * 同一进程内的第二次打开（`Provider(root)`）会永久阻塞（真机实测 60s+ 未返回），
-     * 而它卡在 `flowConstructionLock` 里，之后每个 `runtimeFor` 全部堵死——
-     * 整个 Flow 引擎瘫痪到进程重启为止。**这就是 MOB-87「必须杀掉 App
-     * 重开」的真根因。**
-     *
-     * 仓库里没有 token / pairing_id / 密钥对，它是资产不是会话，本就该
-     * 跨配对活着。解除配对只停在飞的传输（revoke），不关仓库（close）。
-     */
+    /** 原生仓库进程内单例开一次永不关（同进程第二次 open 会永久阻塞）；解配仅 revoke 在飞传输而不 close。 */
     @Test
     fun the_native_provider_is_opened_once_per_process_and_never_closed() {
         val source = source()

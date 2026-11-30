@@ -1,8 +1,4 @@
-// UI-18（#355）：配对失效红卡「重新扫码连接」是恢复路径，不是开场路径。
-//
-// 原来：clearLocalPairing → Screen.Welcome（onboarding 第一页）→ 再点「扫码」
-// → Scan。多一屏一次点击；而且 #455 让连回同一台电脑也走 Buckets → Started，
-// 用户以为自己被重置了。
+// 配对失效红卡「重新扫码连接」恢复路由测试：直达扫码页（跳过欢迎页），并在顶部保持原 tab 状态。
 package com.hawkeyexb.ppass
 
 import java.io.File

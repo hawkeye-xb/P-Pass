@@ -1,8 +1,4 @@
-// M2/M3（全页面状态稿）：暗底扫码页——顶部窄标题栏 + X 关闭（代替
-// "取消"按钮）；取景窗口只显示圆角相机画面，不加额外装饰边框；底部只有
-// 一行文字链接切到独立的"输入配对串"子页（M3），不是内联展开。
-// CameraX analysis frames decode through ZXing (pure Java, no Play
-// Services — HarmonyOS-safe).
+// 暗底扫码页与独立手动输入配对串子页；CameraX 通过纯 Java ZXing 解码（无 Play Services 依赖，兼容鸿蒙）。
 package com.hawkeyexb.ppass.ui
 
 import androidx.camera.core.CameraSelector
@@ -104,8 +100,7 @@ fun ScanScreen(
             setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
         }
     }
-    // H-10b/M3: 手动输入配对串（扫码扫不出的退路——二维码太密/摄像头差
-    // 时），M3 是独立子页，不是内联展开。
+    // 独立手动输入配对串子页（无摄像头或扫码失败时的入口）。
     var manual by remember { mutableStateOf(startManual) }
     var input by remember { mutableStateOf("") }
     var inputError by remember { mutableStateOf(false) }
@@ -140,7 +135,7 @@ fun ScanScreen(
             androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
         ) {
         Column(Modifier.fillMaxSize()) {
-            // M2 头部：X 关闭（代替"取消"按钮）+ 居中标题 + 对称占位。
+            // 头部：X 关闭 + 居中标题 + 对称占位。
             Row(
                 Modifier.fillMaxWidth().padding(20.dp, 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -157,11 +152,7 @@ fun ScanScreen(
                 Spacer(Modifier.width(20.dp))
             }
 
-            // 设计稿：取景窗口是固定 240dp 圆角方框，不是铺满全屏——窗口
-            // 之外是纯黑背景（PPScreen 已经是 SurfaceDark），摄像头画面
-            // 本身也裁到这个窗口里，不是裁剪只套在装饰框上而画面照样
-            // 铺满全屏（那样黑底区域会全被摄像头画面占掉，跟设计稿的
-            // "小窗口+大片纯黑"对不上）。
+            // 取景窗口为 240dp 圆角方框，预览画面需裁剪在框内以保留外围纯黑背景。
             Box(
                 Modifier.weight(1f).fillMaxWidth(),
                 contentAlignment = Alignment.Center,
@@ -214,7 +205,7 @@ fun ScanScreen(
                 }
             }
 
-            // M2 底部：纯文字链接，不是按钮——切到 M3 独立子页。
+            // 底部文字链接切换至手动输入子页。
             Text(
                 stringResource(R.string.scan_manual_link),
                 fontSize = 14.sp, fontWeight = FontWeight.Bold, color = PPColor.PaperDim,
@@ -228,7 +219,7 @@ fun ScanScreen(
     }
 }
 
-/** M3（全页面状态稿）：独立子页——说明段 + 单行粘贴框 + 提示 + 主按钮。 */
+/** 独立手动输入配对串子页：说明段 + 单行粘贴框 + 提示 + 主按钮。 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun ManualPairScreen(
@@ -287,11 +278,7 @@ internal fun ManualPairScreen(
                     .border(1.5.dp, PPColor.BorderStrong, RoundedCornerShape(PPSize.RadiusCard)),
             ) {
                 Column(Modifier.padding(16.dp)) {
-                    // 真实可编辑输入框——之前误用 Text 纯展示，既打不了字也
-                    // 长按不出系统粘贴菜单（用户实机反馈的真 bug）；
-                    // BasicTextField 自带长按选择/粘贴工具条，不用自己接。
-                    // 配对串不进输入法词库——关闭联想（textNoSuggestions）与个性化学习
-                    // （IME_FLAG_NO_PERSONALIZED_LEARNING）。
+                    // 使用 BasicTextField 保留系统长按选择与粘贴菜单，并关闭输入法联想与个性化学习防止配对串进词库。
                     NoPersonalizedLearning {
                     androidx.compose.foundation.text.BasicTextField(
                         value = input,

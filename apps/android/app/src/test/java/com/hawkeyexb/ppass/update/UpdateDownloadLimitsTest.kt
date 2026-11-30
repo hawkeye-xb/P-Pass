@@ -1,7 +1,4 @@
-// #1151：更新清单 / 安装包的大小上限与总时长上限（TUF 的 endless data / slow retrieval）。
-//
-// 每条上限都有反证：同样的输入在上限之内必须照常成功（对照），超出上限必须中止；
-// 把 downloadApk / readTextBounded 的上限判断拿掉，对应用例必红。
+// 更新清单与安装包大小上限及总时长上限测试（anti endless-data / slow-retrieval）。
 package com.hawkeyexb.ppass.update
 
 import java.io.ByteArrayInputStream

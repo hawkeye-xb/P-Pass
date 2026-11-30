@@ -1,8 +1,4 @@
-// T-052 acceptance, wire level: full pairing against a LIVE daemon —
-// the Kotlin client plays the phone, this test plays the owner
-// clicking Allow through the daemon's local IPC (same as the desktop
-// shell does). Set PPF_DAEMON_QR + PPF_DAEMON_IPC ("sock\ntoken" file
-// path); `just android-pair` orchestrates it.
+// Wire-level full pairing round trip against a live daemon (`just android-pair`, skipped if env vars unset).
 package com.hawkeyexb.ppass.transport
 
 import java.io.File
@@ -64,12 +60,12 @@ print('confirmed', resp['result'])
                 val phone = async(Dispatchers.IO) {
                     pairWithQr(
                         client, qr!!.trim(), deviceName = "JVM 测试手机",
-                        // #1118: automation = always "connect"; the code shown goes to the owner side.
+                        // Automation = always "connect"; the code shown goes to the owner side.
                         onCode = { code, _, node -> shown.complete(code to node) },
                     )
                 }
                 launch(Dispatchers.IO) {
-                    // #1118: the owner types the code the phone shows (only after the request was queued).
+                    // The owner types the code the phone shows (only after the request was queued).
                     val (code, node) = shown.await()
                     ipcConfirm(ipc!!.trim(), node, code)
                 }

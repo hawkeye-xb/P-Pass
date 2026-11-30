@@ -1,6 +1,4 @@
-// #1072 acceptance 1 + 2: every reason in the Rust registry has an explicit control-flow class and
-// phone-side wording, per the #1069 sign-off table (one table for offer / status rejections and
-// `flow.failed` pushes alike; hello probe and heartbeat keep their own narrower verdicts).
+// Exhaustive control-flow and wording checks for every desktop reason in the shared registry.
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.R
@@ -46,7 +44,7 @@ class ReasonPolicyTest {
     private val pinned: Map<Reason, ReasonClass> = mapOf(
         Reason.NOT_PAIRED to ReasonClass.PAIRING_LOST,
         Reason.PAIRING_MISMATCH to ReasonClass.PAIRING_LOST,
-        // #1119: role_forbidden = paired, but this role may not call that method — never a reason to unpair.
+        // role_forbidden means paired but unauthorized for that method — never a reason to unpair.
         Reason.ROLE_FORBIDDEN to ReasonClass.ITEM_FAILED,
         Reason.PHONE_OUTDATED to ReasonClass.OUTDATED,
         Reason.DESKTOP_OUTDATED to ReasonClass.OUTDATED,

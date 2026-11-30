@@ -1,4 +1,4 @@
-// ARCH-13 (#417)：暂停 / FGS 受阻事实的持久化，与单写者门禁（MOB-88 的继任者）。
+// FlowControlStore 暂停/FGS 受阻持久化与单写者线程门禁测试。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.InMemoryOrderStore
@@ -25,7 +25,7 @@ class ARCH13ControlAndWriterTest {
         assertFalse(FlowControlStore(d).paused())
     }
 
-    // C-08 / #414：受阻事实持久化；进前台清除；能说清原因的（额度耗尽）不被随后的「被拒」覆盖。
+    // 受阻事实持久化；进前台清除；明确原因（额度耗尽）不被随后的通用「被拒」覆盖。
     @Test
     fun `the foreground-blocked fact persists, keeps the explained reason, and clears on foreground`() {
         val d = dir()
@@ -44,7 +44,7 @@ class ARCH13ControlAndWriterTest {
         assertNull(FlowControlStore(d).fgsBlock())
     }
 
-    // MOB-88 的不变量换了形式仍成立：绕过写者线程的写入当场抛，而不是静默竞争。
+    // 写线程不变量：绕过写者线程的写入当场抛异常，不静默竞争。
     // 反证：WriterGuardedOrderStore 的 write{} 不调 guard.assertAllowed() → 这条不再抛，红。
     @Test
     fun `order writes off the single writer thread throw on the spot`() {
@@ -77,7 +77,7 @@ class ARCH13ControlAndWriterTest {
     }
 }
 
-// #413：等待原因持久化——换一个原因要真的写盘（模拟器上看到过「日志说 DISABLED、文件里还是 DESKTOP_UNREACHABLE」）。
+// 等待原因持久化：切换原因必须实际写盘。
 class C413FlowControlStoreTest {
     @org.junit.Test
     fun `the wait reason is persisted and replaced`() {

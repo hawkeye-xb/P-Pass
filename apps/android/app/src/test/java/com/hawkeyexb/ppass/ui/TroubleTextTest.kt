@@ -1,9 +1,4 @@
-// T-083 目标 3：失败红卡渲染闸门单测——设计红线「报错永远不出现代码」
-// （10-29 文案定稿起不再要求先说『照片没丢』：安抚话一律删除）。troubleTextOf 是原始错误串（IrohError dump / 异常
-// toString）进 UI 的唯一通道：主文案（main）恒为人话正文，绝不含代码
-// 碎片；原文只落 detail（默认收起的「查看技术详情」+ 诊断导出可达）。
-// 同 BackupStatusTest 手法解析真实 values-zh/strings.xml，把断言落到
-// 实际中文文案上，防止有人改字符串绕过红线。
+// 失败红卡渲染闸门测试：主文案不含错误代码或安抚话，原文仅入折叠 detail 与诊断导出。
 package com.hawkeyexb.ppass.ui
 
 import org.junit.Assert.assertEquals
@@ -57,13 +52,12 @@ class TroubleTextTest {
     @Test
     fun redCardHumanCopySaysWhatHappenedAndCarriesNoCode() {
         val zh = zhStrings()
-        // 配对失效卡：10-29 文案定稿删掉安抚话（「一张没丢」），只说现状和出路；不含代码碎片（T-083 红线）。
+        // 配对失效卡仅陈述现状与出路，不含安抚话与代码碎片。
         val pairingLost = zh.getValue("pairing_lost_body")
         assertTrue("pairing_lost_body 要给出路「重新配对」: $pairingLost", pairingLost.contains("重新配对"))
         assertFalse("pairing_lost_body 不再写安抚话: $pairingLost", pairingLost.contains("没丢"))
         assertFalse("pairing_lost_body 不得含代码碎片", pairingLost.contains("{") || pairingLost.contains("kind:"))
-        // 10-29 文案定稿：失败只自动重试到上限，之后要点「再试一次」——文案不再承诺「会自动再试」。
-        // 资源级红线保留：人话正文、不含任何代码碎片。
+        // 失败超上限后引导点「再试一次」，不承诺无限自动重试且不含代码碎片。
         val runFailed = zh.getValue("run_failed")
         assertEquals("run_failed 必须是定稿文案", "有照片没能备份。", runFailed)
         assertFalse("run_failed 不许承诺自动重试: $runFailed", runFailed.contains("自动再试"))

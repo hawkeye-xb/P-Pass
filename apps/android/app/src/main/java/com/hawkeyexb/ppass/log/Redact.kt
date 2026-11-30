@@ -1,17 +1,5 @@
-// #548：Android 日志的统一脱敏（按值的形状，不按字段名）。
-//
-// 这是 `crates/daemon/src/redact.rs` 里 `redact()`（规则 0–4）的 Kotlin 移植——桌面 daemon 的
-// 日志写入器（`log_guard`）在落盘前只过这一个函数，这里是 Android 端同一位置的同一件事：
-// [PLog] 是 App 写 logcat 的唯一出口，每一行写出前都过 [redact]。导出件专用的路径 / 文件名规则
-// （`redact_export`）不属于日志写入器的口径，没有移植。
-//
-// 口径锁定：JVM 单测 `RedactVectorsTest` 跑与 daemon / 桌面壳 / transport 同一份
-// `assets/privacy/redact-vectors.json`（exact + keep 两段）。改规则先改向量，四份实现一起过。
-//
-// 移植约定：
-// - 字符类一律是显式 ASCII（对应 Rust 的 `is_ascii_*`）；Kotlin 的 isLetterOrDigit 认 Unicode，不能用。
-// - IP 只做字面量解析，逐步复刻 Rust `core::net` 解析器（IPv4 拒前导 0、IPv6 允许尾部内嵌 IPv4、
-//   `::` 至少代表一组）。绝不用 InetAddress——它对不认识的字面量会去查 DNS。
+// Android 日志脱敏（`crates/daemon/src/redact.rs` 规则 0–4 的 Kotlin 移植，PLog 写 logcat 的唯一出口）。
+// 口径由 `RedactVectorsTest` 对齐 `assets/privacy/redact-vectors.json`；字符类只用显式 ASCII，IP 仅字面量解析绝不查 DNS。
 package com.hawkeyexb.ppass.log
 
 object Redact {

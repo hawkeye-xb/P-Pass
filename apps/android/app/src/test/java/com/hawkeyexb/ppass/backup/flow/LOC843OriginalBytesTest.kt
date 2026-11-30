@@ -1,4 +1,4 @@
-// #843：照片的拍摄地点——读原样字节、如实记录是否被抹、拿到权限不翻旧账也不漏传。
+// 拍摄地点读取契约：有权限读原样字节并如实记录 locationRedacted；新获权限不重传已确认旧照，在途未确认重读带原样字节重传。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.GenerationAdvance
@@ -54,7 +54,7 @@ class LOC843OriginalBytesTest {
     }
 
     // 升级那一刻还在路上的照片：拿到权限后重新导入读到原样字节（hash 变了）→ 旧行结掉、新行带原样字节传完，不漏。
-    // 反证：#843 之前的处理（只结旧行）→ 这张照片永远不传，requests 为空，红。
+    // 反证：若只结旧行不重传 → 这张照片永远不传，requests 为空，红。
     @Test
     fun `a photo in flight when the grant appears is delivered with its original bytes`() = runTest {
         val rig = Rig(this)

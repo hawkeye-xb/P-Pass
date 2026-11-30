@@ -1,19 +1,5 @@
-// #513：界面上描述「自动备份条件」的文案，必须与 TriggerPolicy 的真实判定一致。
-//
-// MOB-10 早已把后台档的 requiresCharging 换成 requiresBatteryNotLow，但文案仍写「插电 + Wi-Fi」，
-// 用户会以为不插电就不备份。本文件把文案钉在 constraintsFor(BACKGROUND, 默认设置) 上：
-// - 默认 requiresUnmetered → 每条都要说 Wi-Fi（统一写 ASCII 连字符的 "Wi-Fi"）；
-// - requiresBatteryNotLow → 每条都要说电量 / battery；
-// - 任何一条都不许再出现充电类字样。
-//
-// 只查下面这几个 key，不对整份 strings.xml 禁「充电」：state_waiting_battery（「电量低，充电后自动接着备份」）
-// 说的是电量低时的恢复路径，那是实话。
-//
-// #581：auto_backup_rule / auto_backup_pause_hint 是无引用死文案（lint-baseline 登记 UnusedResources），
-// 已随 #581 删除；同卡新增 idle_auto_hint_any_network——关掉「仅 Wi-Fi」后首页空闲行不许再承诺 Wi-Fi。
-//
-// 反证：把任一 key 还原成旧文案（如 zh idle_auto_hint「插电 + Wi-Fi 时自动进行」）→ 红；
-// 去掉 idleHintRes 的 wifiOnly 分支 → `idle hint with wifi-only off does not promise Wi-Fi` 红。
+// 自动备份条件文案与 TriggerPolicy.constraintsFor 一致性测试：
+// 默认含 Wi-Fi 与电量描述，不含「插电」要求；关闭「仅 Wi-Fi」时空闲提示不得承诺 Wi-Fi。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.R
@@ -29,8 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MOB513BackupConditionCopyTest {
-    /** 描述后台自动备份默认条件的文案（HomeScreen 空闲行）。
-     *  #581 前还有 auto_backup_rule / auto_backup_pause_hint 两条，全仓无引用，已删；#1263 删了选范围页的汇总句 bucket_summary。 */
+    /** 描述后台自动备份默认条件的文案（HomeScreen 空闲行）。 */
     private val conditionKeys = listOf("idle_auto_hint")
 
     private val res = File("src/main/res")
@@ -86,8 +71,7 @@ class MOB513BackupConditionCopyTest {
 
     @Test
     fun `idle hint with wifi-only off does not promise Wi-Fi`() {
-        // #581：关掉「仅 Wi-Fi 时备份」后后台档不再要求 unmetered（移动网络也会备份），
-        // 首页空闲行必须换成不提 Wi-Fi 的那句。
+        // 关掉「仅 Wi-Fi 时备份」后空闲行切换至不提 Wi-Fi 的文案。
         val spec = constraintsFor(BackupTier.BACKGROUND, BackupSettingsState(wifiOnly = false))
         assertFalse("关掉仅 Wi-Fi 后后台档不再要求 unmetered", spec.requiresUnmetered)
 

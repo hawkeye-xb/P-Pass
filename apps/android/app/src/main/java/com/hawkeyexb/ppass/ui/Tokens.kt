@@ -50,10 +50,8 @@ object PPSize {
     val PageGutter = 20.dp
 }
 
-// Brand fonts (MOB-66): Newsreader for headlines/conclusion sentences,
-// Manrope for body/UI text. Bundled offline from Google Fonts (SIL OFL 1.1)
-// under res/font/ — no runtime download. Weight mapping mirrors
-// assets/design/tokens.json font.serif / font.sans.
+// Brand fonts: Newsreader for headlines/conclusion sentences, Manrope for body/UI text,
+// bundled offline under res/font/ (no runtime download). Mirrors assets/design/tokens.json.
 object PPFont {
     val Serif = FontFamily(
         Font(R.font.newsreader_regular, FontWeight.Normal),

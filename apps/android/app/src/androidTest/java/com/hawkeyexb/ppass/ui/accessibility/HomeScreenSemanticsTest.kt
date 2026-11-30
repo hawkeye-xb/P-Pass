@@ -1,23 +1,5 @@
-// #1801 E2：设置页开关行、单次入口两行、英雄区单次传输状态行的读屏语义回归。
-//
-// 语义口径 = #1801 第三轮真机报告（.evidence/1801/round3/ 的 uiautomator dump）实测：
-//   - 开关行（RuleSwitchRow）：整行一个语义节点——checkable + checked 报开合状态，
-//     名称（自动备份 / 仅 Wi-Fi / 通知）合并在行子树里，行内 Switch 只画状态、
-//     不单独暴露 checkable 子节点；点整行切换开关（TalkBack 双击走同一个 ACTION_CLICK）。
-//   - 单次入口两行（CellRow 从相册选择 / 从文件选择）：整行可点（Role.Button 的
-//     a11y 体现是 className Button），不是勾选项，名称合并在行子树里。
-//   - 英雄区单次传输状态行：进度「Sending x/y」与结果「Delivered N」是可读的文本节点，
-//     且带 liveRegion=polite——文案会变，TalkBack 变化后要主动报（#1801 阻断 1）。
-//   - 分组标题：三个固定分组不贴标签（2026-09-14 用户拍板，组名即首行），首行标 heading
-//     语义——a11y 边界的体现是 isHeading=true（#1801 阻断 1）。#1889 起「更多」并入「通知」
-//     所在组，不再是分组首行，也就没有 heading 语义。
-//   - 触控目标：开关行与入口行高 ≥48dp（round3 实测 51.9dp）。
-//
-// 反证（卡上验收「至少一条删掉语义后变红」的第二条）：把 RuleSwitchRow 行本体的
-// .toggleable(...) 删掉（退回 #1799 之前「行无语义 + Switch 自带 onCheckedChange」
-// 的旧写法），本类开关行三条全红；heading/liveRegion 两条各自把生产里的
-// .semantics { heading() } / { liveRegion = … } 删掉也红（group_first_rows… /
-// hero_status_line_announces…）。
+// 设置页开关行、单次入口两行、分组标题、英雄区单次传输状态行的读屏语义回归测试。
+// 验证开关行整行 checkable/checked、入口行 Role.Button、状态行 liveRegion=polite 与组首行 heading 语义。
 
 package com.hawkeyexb.ppass.ui.accessibility
 
@@ -164,7 +146,7 @@ class HomeScreenSemanticsTest {
         }
     }
 
-    /** 分组标题：第 1 组紧跟英雄卡、首行「自动备份」带 heading 语义；第 2、3 组由独立分组标题（单次手动传 / 偏好与更多）承载 heading 语义（#2082）。 */
+    /** 第 1 组首行「自动备份」带 heading 语义；第 2、3 组由独立分组标题承载 heading 语义。 */
     @Test
     fun group_first_rows_carry_heading_semantics() {
         host {
@@ -193,10 +175,7 @@ class HomeScreenSemanticsTest {
         }
     }
 
-    /** #1889：设置页「更多」并入「通知」所在的那一组——不再单独分组。
-     *  两件事一起判：① 它不再是分组首行（不带 heading 语义，撤掉生产改动这条就红）；
-     *  ② 它紧跟在「通知」下面、中间只有一条分隔线，不是隔了 18dp 组间距的另一张卡。
-     *  行序与间距在真机上是分组的唯一可见边界（组内不贴 section 标签，2026-09-14 用户拍板）。 */
+    /** 「更多」并入「通知」组，不再带 heading 语义，且紧跟在「通知」下方仅隔一条分隔线。 */
     @Test
     fun more_row_joins_the_notify_group() {
         host {
@@ -247,9 +226,7 @@ class HomeScreenSemanticsTest {
             awaitNode("标题「$label」") { it.text?.toString() == label }
         }
 
-    /** #1888：首页「更多」二级页的 24sp 页标题必须带 heading 语义（TalkBack 按标题导航直达本页，
-     *  与 BucketScreen 页标题同款，WCAG 2.2 AA 2.4.1 Section Headings）。
-     *  反证：撤掉生产里 MorePage 标题的 `.semantics { heading() }`，本用例超时变红。 */
+    /** 「更多」二级页 24sp 页标题必须带 heading 语义。 */
     @Test
     fun more_page_title_carries_heading_semantics() {
         host {
@@ -262,8 +239,7 @@ class HomeScreenSemanticsTest {
         }
     }
 
-    /** #1888：从「更多」进「存储电脑」详情页，其 24sp 页标题必须带 heading 语义。
-     *  反证：撤掉 StorageComputerDetail 标题的 `.semantics { heading() }`，本用例超时变红。 */
+    /** 「存储电脑」详情页 24sp 页标题必须带 heading 语义。 */
     @Test
     fun storage_detail_title_carries_heading_semantics() {
         host {
@@ -278,10 +254,7 @@ class HomeScreenSemanticsTest {
         }
     }
 
-    /** #1888：英雄区主状态行（idleLine）会随状态变化（等待原因/空闲裁决文案），必须 liveRegion=polite——
-     *  TalkBack 在变化后主动播报一句。默认 host（Idle + 自动备份开 + 仅 Wi-Fi）下主状态行就是
-     *  `idle_auto_hint`；它是本屏该状态下唯一的 polite 区域（单次传输行此时不渲染）。
-     *  反证：撤掉生产里 idleLine Text 的 `.semantics { liveRegion = LiveRegionMode.Polite }`，本用例变红。 */
+    /** 英雄区主状态行（idleLine）须带 liveRegion=polite 以便变化后主动播报。 */
     @Test
     fun hero_idle_line_announces_via_polite_live_region() {
         host {
@@ -310,7 +283,7 @@ class HomeScreenSemanticsTest {
         }
     }
 
-    /** 英雄区状态行（有失败）：部分送达+部分失败也只报失败句，不再拼送达张数（#1459）。 */
+    /** 英雄区状态行（有失败）：部分送达+部分失败也只报失败句。 */
     @Test
     fun hero_line_reads_failure_result_only() {
         heroLineTest(

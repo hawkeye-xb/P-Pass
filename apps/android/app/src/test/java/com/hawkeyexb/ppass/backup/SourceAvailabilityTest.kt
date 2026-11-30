@@ -6,9 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * #1788：备份来源可用性的统一口径（对齐 iOS `SourceAvailabilityTests.swift`）——
- * folder-only 不被全局照片权限门控误报全停；「自动备份已停止」只对真正没有可用来源的状态说。
- * 纯判定，JVM 单测直接可测；英雄区最终展示归 #1789 接线。
+ * 备份来源可用性纯判定测试：folder-only 不受全局照片权限阻断，仅无可用来源时才报自动备份已停止。
  */
 class SourceAvailabilityTest {
 

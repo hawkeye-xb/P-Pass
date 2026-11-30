@@ -1,7 +1,4 @@
-// T-052 onboarding — three screens from the design file (P-Pass
-// Mobile.dc.html): welcome → scan → joined. One promise, one big
-// button; Chinese always at the same level as English; body >=17sp,
-// buttons >=56dp.
+// 引导页（欢迎 → 扫码 → 完成）：body >=17sp，主按钮 >=56dp，中英等权。
 package com.hawkeyexb.ppass.ui
 
 import androidx.compose.foundation.clickable
@@ -89,8 +86,7 @@ fun WelcomeScreen(
         androidx.compose.material3.ProvideTextStyle(
             androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
         ) {
-        // #1964：系统最大字号下正文会高于屏幕——整屏可纵向滚动；内容矮时用 SpaceBetween 把字标顶到上、主操作组压在中间、页脚退路推至最底（对位 iOS）。
-        // 不能在可滚动的 Column 里用 weight 占位：滚动的无限高度约束会直接崩；heightIn(min = maxHeight) + SpaceBetween 是同一效果的合法写法。
+        // 整屏可滚动防最大字号裁剪；用 heightIn(min = maxHeight) + SpaceBetween 代替 weight 占位（避免滚动无限高约束崩溃）。
         BoxWithConstraints(Modifier.fillMaxSize()) {
             Column(
                 Modifier.fillMaxWidth()
@@ -117,7 +113,7 @@ fun WelcomeScreen(
                         fontSize = PPSize.BodyMin, lineHeight = 28.sp, color = PPColor.Ink60,
                     )
                     Spacer(Modifier.height(20.dp))
-                    // T-080 layout v1: 三步说明——1 打开电脑端 / 2 扫码 / 3 什么都不用做。
+                    // 三步说明。
                     Text(
                         stringResource(R.string.welcome_step1),
                         fontSize = 15.sp, lineHeight = 25.sp, color = PPColor.Ink40,
@@ -132,9 +128,7 @@ fun WelcomeScreen(
                     )
                     Spacer(Modifier.height(40.dp))
                     PrimaryButton(stringResource(R.string.welcome_scan), onScan)
-                    // #421：扫不了码的人（不给摄像头 / 摄像头坏了）在这一屏就有退路，
-                    // 与扫码页底部同一行文字链接、同一句文案。
-                    // #2093：与主按钮紧贴为同一配对操作组，保持 Ink60 与 ≥48dp 最小触摸高度。
+                    // 无法扫码退路与主按钮同组，保持 ≥48dp 触控高度。
                     Text(
                         stringResource(R.string.scan_manual_link),
                         fontSize = 14.sp,
@@ -150,7 +144,7 @@ fun WelcomeScreen(
                             .wrapContentHeight(Alignment.CenterVertically),
                     )
                 }
-                // #2093：页脚兜底退路，由 SpaceBetween 推至页面最底部，大字号滚动时保底留出 ≥28dp 间距。
+                // 页脚退路，大字号滚动时保底留出 ≥28dp 间距。
                 Text(
                     stringResource(R.string.welcome_desktop_link),
                     style = MaterialTheme.typography.labelLarge,
@@ -170,11 +164,7 @@ fun WelcomeScreen(
     }
 }
 
-/**
- * Pairing in flight / refused / failed states share one screen. [body] null = title only (10-29 copy
- * B5/B7/B8); [footnote] = the small "error code" line under the body (B13).
- * [loading] = 正在等电脑确认（`PairPhase.Asking`）：标题上方画系统转圈（对位 iOS ProgressView）。
- */
+/** 配对中 / 拒绝 / 失败共用页：[body] 为 null 仅显标题；[loading] 为 true 时标题上方显示系统加载圈。 */
 @Composable
 fun PairStatusScreen(
     title: String,
@@ -187,7 +177,7 @@ fun PairStatusScreen(
         androidx.compose.material3.ProvideTextStyle(
             androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
         ) {
-        // #1964：内容矮时垂直居中（`heightIn(min = maxHeight)` + Center），大字号超高时照常可滚，不被裁掉。
+        // 内容矮时垂直居中，大字号超时可滚防裁剪。
         BoxWithConstraints(Modifier.fillMaxSize()) {
             Column(
                 Modifier.fillMaxWidth()

@@ -1,6 +1,4 @@
-// #1051: the "am I already a member of this computer?" probe is hello, not
-// backup.begin. Member = hello comes back with a non-empty pairing_id.
-// Unpaired / revoked / unreachable all mean "go through normal pairing".
+// Member probe uses `hello` (never `backup.begin`); returns member only when pairing_id is non-empty and locally known.
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Hello
@@ -47,15 +45,11 @@ class Card1051MemberProbeTest {
         assertNotNull(hello)
         assertEquals("e".repeat(32), hello!!.pairingId)
         assertEquals("Home PC", hello.deviceName)
-        // Only hello — never backup.begin (that is the whole point of #1051).
+        // Only hello — never backup.begin (member probe stays read-only).
         assertEquals(listOf(Methods.HELLO), desk.methods)
     }
 
-    /**
-     * #1116 N1: a computer this phone never paired with claims "you're a member" — the claim is
-     * ignored and the computer is not even asked, so pairing goes through the #1118 code. Red if the
-     * gate is dropped (the forged member reply would be returned).
-     */
+    /** Claims from a computer this phone never paired with are ignored and routed through normal code pairing. */
     @Test
     fun unknownComputerClaimingMembershipIsNotTrusted() = runTest {
         val forged = Desk { helloOk("f".repeat(32), name = "Forged PC") }

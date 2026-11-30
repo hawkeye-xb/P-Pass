@@ -1,4 +1,4 @@
-// #851：拿到位置权限、桌面支持时，把当年抹过地点的已备份照片原地换成原图——不重传成第二张、不漏、可重放。
+// 获位置权限后在支持 `flow.supersede.v1` 的桌面上用原图原地替换抹地点副本契约测试（不建传输中行、可重放、无法补成时落结论退出待办）。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.LocationVerdict
@@ -15,7 +15,7 @@ class LOC851SupersedeTest {
     private val capable = ProbeResult.Reachable(capabilities = setOf(FLOW_SUPERSEDE_CAPABILITY))
     private val original = "blake3:original-with-gps"
 
-    /** 一张照片按 #843 之前的样子备份完（地点被抹），然后用户给了位置权限。 */
+    /** 一张照片在无位置权限下已确认（地点被抹），随后用户授予位置权限。 */
     private fun TestScope.backedUpRedacted(): Pair<Rig, String> {
         val rig = Rig(this)
         val p = rig.photo(1, generation = 1)
@@ -142,8 +142,7 @@ class LOC851SupersedeTest {
     }
 
     /**
-     * #1005：这一轮补不成、以后也补不成 → 落 [verdict]、退出待办；之后的触发（后台截图 / 换网这类）不再为它探测桌面。
-     * 反证：processUpgrade 在这些情况下只 return Next、不记结论 → 这一行一直是待办，每次触发 probes 都 +1，红。
+     * 无法补成时必须落 [verdict] 结论并退出待办，防止后续触发反复空探测桌面。
      */
     private fun Rig.upgradeEndsWith(verdict: LocationVerdict) {
         trigger(TriggerReason.MEDIA_CHANGE)

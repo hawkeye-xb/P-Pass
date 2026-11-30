@@ -1,8 +1,4 @@
-// MOB-92 的接线门禁。判据本身在 MOB92PerDesktopScopeTest 里钉，这里只守
-// 「生产代码真的按桌面问范围」——本仓没有 Robolectric，SharedPreferences
-// 的实际读写在 JVM 侧跑不起来，而这条链的失效方式恰恰是「有人重构时
-// 又把 nodeId 丢了」，源文本正好能钉住（同 ForegroundCatchupOnResumeTest
-// 的做法）。
+// 按桌面隔离备份范围的源码接线门禁（确保构造、prefs 命名与重连直通分支均携带 nodeId）。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -39,7 +35,7 @@ class MOB92ScopeWiringTest {
 
     @Test
     fun repairing_asks_this_desktop_for_its_own_scope() {
-        // 本卡最要紧的一处：MOB-87 的「连回旧电脑直接回首页」如果读全局范围，
+        // 关键接线：「连回旧电脑直接回首页」不可读全局范围，
         // 「macOS → Windows → 回 macOS」时它非空（是 Windows 的 2 个），
         // 于是直接放行、静默用着错的范围开始备份。
         val main = code("app/src/main/java/com/hawkeyexb/ppass/MainActivity.kt")

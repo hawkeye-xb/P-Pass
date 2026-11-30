@@ -7,16 +7,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * T-072: DiagText resolution + the UI layer's half of the dictionary
- * coverage ("assert_all_keys_translated 覆盖 UI 层新 key").
- *
- * Pure-JVM: loads the repo-source dictionaries (same files the Rust
- * `assert_all_keys_translated` test validates) and asserts:
- *  1. every msg_key resolves to non-empty text in BOTH languages
- *  2. en/zh key sets are identical (no unilateral additions)
- *  3. placeholder formatting works
- *  4. unknown keys return null (UI falls back, never crashes)
- *  5. the app's bundled assets never drift from the repo source
+ * Pure-JVM tests for DiagText resolution, en/zh key parity, placeholder formatting,
+ * unknown key fallback, and repo-to-app assets parity.
  */
 class DiagTextTest {
 
@@ -52,8 +44,7 @@ class DiagTextTest {
         }
     }
 
-    // #1302：手机包只捆跨端集合（线上 msg_key），原样例 ui.paired_count 是桌面 key、已不在包里；
-    // 占位符替换是解析器的行为，与具体字典无关，改用内联样例字典，意图不变。
+    // 使用内联样例字典测占位符替换（手机端仅打包跨端 msg_key）。
     @Test
     fun placeholder_formatting_works() {
         val en = """{"ui.paired_count": "Paired devices: {n}"}"""

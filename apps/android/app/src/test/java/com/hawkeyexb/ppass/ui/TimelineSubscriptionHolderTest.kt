@@ -1,9 +1,4 @@
-// SYNC-06: TimelineSubscriptionHolder 的协程级断言——用计数 fake 通道
-// （不走网络），在 kotlinx-coroutines-test 的虚拟时间里验证：
-//  ① tab 切换不重新订阅（UI 层零调用，连接保持）；
-//  ② start() 幂等（即使 UI 误调也不会重连）；
-//  ③ ON_STOP 关闭 / ON_RESUME 重建（预期行为，与心跳同边界）；
-//  ④ 退避耗尽停止静默重试，手动重试重新发起。
+// TimelineSubscriptionHolder 协程级行为测试：tab 切换不重订、start() 幂等、ON_STOP 关闭/ON_RESUME 重建、退避耗尽停试与手动重试恢复。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.proto.AssetMeta
@@ -80,7 +75,7 @@ class TimelineSubscriptionHolderTest {
         override fun onAppended(hashes: Set<String>) {}
     }
 
-    /** #1883：第一次整页加载失败（留下 error），之后的加载成功；订阅一上来就连上。 */
+    /** 初始整页加载失败后，后续加载成功且订阅连上。 */
     private class FlakyFirstLoadChannel : TimelineChannel {
         var pageCalls: Int = 0
             private set
@@ -107,11 +102,7 @@ class TimelineSubscriptionHolderTest {
         override fun onAppended(hashes: Set<String>) {}
     }
 
-    /**
-     * #1883：初始整页加载失败留下的 error，在订阅连上后不能自己赖着不走——那段里详情页已经说
-     * 「已连接」，照片页却还整页说「无法连接电脑」（或者被遮成空白页，Bugbot 在 #1898 上抓过）。
-     * 连上就补一次整页：成功即清 error。
-     */
+    /** 订阅连上后自动补拉一次整页，清除之前遗留的加载失败错误（防止与「已连接」状态冲突）。 */
     @Test
     fun connectingRetriesThePageThatFailedBeforeTheConnection() = runTest {
         val ch = FlakyFirstLoadChannel()
@@ -169,10 +160,7 @@ class TimelineSubscriptionHolderTest {
 
     @Test
     fun stopClosesAndResumeRestarts() = runTest {
-        // ON_STOP（退后台）关闭订阅；ON_RESUME（回前台）重建——这是预期
-        // 行为（跟心跳同一个 ON_RESUME~ON_STOP 边界），重建后整页刷新
-        // 补齐后台期间错过的变化（SYNC-04 挂账剧本③的判定边界从"tab 切走"
-        // 变成"Activity 真正 onStop"）。
+        // ON_STOP 关闭订阅，ON_RESUME 重建并补全整页刷新（以 Activity 生命周期而非 tab 切换为边界）。
         val ch = FakeChannel()
         val holder = TimelineSubscriptionHolder(
             scope = backgroundScope,

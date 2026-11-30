@@ -1,6 +1,4 @@
-// #1762「素材文件夹」的 UI ↔ 引擎装配层：进程级单例 registry（引擎与设置页共用一份，互不覆盖写）、
-// 二级页的读取与三项操作（添加 / 移除 / 重新授权）。全部在调用方的 IO 线程执行（UI 侧 withContext(IO)）。
-// 变更后一律叫醒引擎（SCOPE_ADDED：人在场 + 对账），备份立刻跟上——不依赖下一次周期触发。
+// 「素材文件夹」的 UI ↔ 引擎装配层：进程级单例 registry，在调用方 IO 线程执行增删与重授权并在变更后唤醒引擎。
 package com.hawkeyexb.ppass.backup.folder
 
 import android.content.Context

@@ -1,5 +1,4 @@
-// ARCH-13 (#417) E2：传输端口——#410 的参数（15 秒 / 3 分钟无新字节）与失败分类，在虚拟时间里跑真实的
-// NativeFlowDeliveryPort 等待循环（桥、原生 provider、桌面控制面都是假的）。反证写在测试上方。
+// NativeFlowDeliveryPort 虚拟时间契约测试：订阅重建与取消清理、3 分钟无新字节超时、15s 询问 active 继续等及取消发 suspend。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.LEGACY_VOLUME
@@ -37,7 +36,7 @@ class ARCH13DeliveryPortTest {
         val nativeEvents = mutableListOf<String>()
         var onRegister: () -> Unit = {}
         val native = object : NativeIrohBlobsProvider {
-            // #413：导入在准备阶段已做，端口只 serve（大文件的阻塞现在落在这一步之前的导入上）。
+            // 导入在准备阶段已完成，端口仅 serve。
             override fun serve(hash: String): String {
                 onRegister()
                 return "ticket"
@@ -124,7 +123,7 @@ class ARCH13DeliveryPortTest {
         }
     }
 
-    // #417：queue_sequence 与 lease_token 用 order 行 id 填，线协议不改；NET-24：offer 回复已是终态就当场结账。
+    // queue_sequence 与 lease_token 使用 order 行 id；offer 返回终态即当场结账。
     @Test
     fun `the wire tuple is the order id and a terminal offer reply confirms without waiting`() = runTest {
         val h = Harness(this)
@@ -137,9 +136,7 @@ class ARCH13DeliveryPortTest {
         assertEquals(listOf("release"), h.nativeEvents)
     }
 
-    // DIAG-B：订阅流中途结束（或一开始就没连上）必须重建。连着的时候循环只等推送、不问 status，
-    // 不重建 = 这一张只剩字节停滞 / 本地结束后的 status 兜底。
-    // 反证：keepSubscribed 去掉重建循环、只订阅一次 → 推送落空，60 秒后仍未结束，红。
+    // 订阅流中途断连须重建；不重建会导致推送丢失后只能依赖长超时兜底。
     @Test
     fun `DIAG-B a dropped push subscription is rebuilt and the delivered push still resolves the item`() = runTest {
         val h = Harness(this)
@@ -169,9 +166,7 @@ class ARCH13DeliveryPortTest {
         assertTrue(h.logLines.toString(), h.logLines.any { it.startsWith("Flow resolved by=push") })
     }
 
-    // DIAG-B：重建循环必须随这一张结束而停，不能在后台一直重连。
-    // 反证：订阅循环改到 sideEffects 上 launch、finally 里不 cancel（脱离这一张的生命周期）→
-    // 结束后 subscribeCalls 继续增长，红。
+    // 订阅重建循环随本张结束而停止，不得在后台继续重连。
     @Test
     fun `DIAG-B the subscription loop stops with the item and never reconnects in the background`() = runTest {
         val h = Harness(this)
@@ -200,8 +195,7 @@ class ARCH13DeliveryPortTest {
         assertEquals("no reconnect after the item finished", callsAtEnd, h.subscribeCalls)
     }
 
-    // C-10 / #410：连接还在、3 分钟没有新的文件字节 → 主动断开，判路径失败（不是单张失败）。
-    // 反证：flowWaitStep 删掉 Stalled 分支 → 181 秒后仍未结束，红。
+    // 连接仍在但 3 分钟无新字节进展 → 主动断开，判路径失败。
     @Test
     fun `C-10 connected but no new file bytes for three minutes is a path failure and disconnects`() = runTest {
         val h = Harness(this)
@@ -221,7 +215,7 @@ class ARCH13DeliveryPortTest {
         assertTrue("disconnected", h.nativeEvents.containsAll(listOf("stop:$orderId", "revoke")))
     }
 
-    // #410：relay 限流时字节仍在走——只要 end_offset 在前进，就不会被误杀；进度会上报。
+    // relay 限流时只要字节仍在前进就不误杀，进度正常上报。
     @Test
     fun `bytes that keep moving are never mistaken for a stall`() = runTest {
         val h = Harness(this)
@@ -240,9 +234,7 @@ class ARCH13DeliveryPortTest {
         assertTrue("progress reported", h.progress.size > 100 && h.progress == h.progress.sorted())
     }
 
-    // #250：本地传输完成（Completed 不带字节数）→ 端口报一次满，**在回执到之前**。否则最后一次采样停在 99%，
-    // 等回执的那段时间首页不到头，满 15 秒还会被判成「没有新数据」（UI14TransferRowTest 的 FINISHING 依赖这一下）。
-    // 反证：删掉 waitForCompletion 里「local is Completed → onProgress(fetch.sizeBytes)」那一段 → 最后一次进度是 700000，红。
+    // 本地传输完成（Completed 不带字节数）时在回执到达前补发满字节进度（避免卡在 99% 误判停滞）。
     @Test
     fun `a locally completed transfer reports full bytes before the receipt arrives`() = runTest {
         val h = Harness(this)
@@ -265,8 +257,7 @@ class ARCH13DeliveryPortTest {
         assertEquals("只报一次满", listOf(700_000L, 1_000_000L), h.progress)
     }
 
-    // C-11 / #410：15 秒没人来连 → 去问桌面；桌面回 active 就继续等，不判失败。
-    // 反证：把 status「active」当失败（flowStatusPollOutcome 的 else → error）→ 结果变成失败，红。
+    // 15 秒无人来连去问桌面：回 active 继续等，不判失败。
     @Test
     fun `C-11 nobody connected for fifteen seconds asks the desktop and keeps waiting while it says active`() = runTest {
         val h = Harness(this)
@@ -284,8 +275,7 @@ class ARCH13DeliveryPortTest {
         assertTrue(job.await() is DeliveryOutcome.Confirmed)
     }
 
-    // #410 / #415 裁决 3：桌面推来的 flow.failed 按 code 分类，code 终于被读。
-    // 反证：classifyPushedFailure 一律返回 ItemFailure（原先「只有一种失败」）→ 前两条红。
+    // 桌面推送 flow.failed 按错误码分类。
     @Test
     fun `pushed failure codes are classified - storage is a peer failure, fetch is a path failure, unknown is an item failure`() = runTest {
         for ((code, expected) in listOf(
@@ -314,7 +304,7 @@ class ARCH13DeliveryPortTest {
         assertEquals(DeliveryOutcome.PeerFailure(PeerFailureKind.STORAGE_ERROR, "storage_failed"), classifyDeliveryFailure(FlowPushedFailureException("storage_failed")))
     }
 
-    // C-01（传输侧）：被取消（暂停 / 取消 / FGS 收走）→ 停掉原生传输、告诉桌面不等了、把取消抛出去。
+    // 被取消（暂停/FGS 收回）→ 停原生传输、发 suspend、抛出取消。
     @Test
     fun `cancelling a waiting delivery stops the native fetch and tells the desktop`() = runTest {
         val h = Harness(this)

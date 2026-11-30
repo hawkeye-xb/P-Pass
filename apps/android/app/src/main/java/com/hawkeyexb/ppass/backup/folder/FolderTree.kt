@@ -1,6 +1,4 @@
-// #1762 本地授权目录来源：目录树访问抽象（ADR §2 FolderMediaSource / §5 授权生命周期）。
-// 生产用 SAF（DocumentFile + ContentResolver），JVM 单测用 java.io.File——枚举、类型过滤、
-// sourceVersion 这些判据不依赖 Android API，直接可跑。
+// 本地授权目录树访问抽象（生产走 SAF，JVM 单测走 java.io.File）。
 package com.hawkeyexb.ppass.backup.folder
 
 import java.io.InputStream
@@ -23,9 +21,7 @@ interface FolderTree {
     fun enumerate(): List<FolderFile>
 
     /**
-     * 文件的 content URI（进 [com.hawkeyexb.ppass.backup.order.MediaDetails.uri]，导入时打开）。
-     * **文件已不在 → 返回 null**（「这一个没了」是源缺失，不是授权失效）；授权失效 / 根不可达抛
-     * [SourceUnavailableException]——两者语义不同，不许混（#1762 ADR §5）。
+     * 文件 content URI：单文件不在返回 null（源缺失）；授权失效/根不可达抛 [SourceUnavailableException]。
      */
     fun uriOf(relativePath: String): String?
 
@@ -36,10 +32,7 @@ interface FolderTree {
     fun stat(relativePath: String): FolderFile?
 
     /**
-     * 文件的真实路径（引用导入的 dataPath）。SAF 文档没有「官方」路径；[SafFolderTree] 按
-     * externalstorage provider 的 documentId 约定（`primary:relative` → `/storage/emulated/0/relative`）
-     * 推导——推导错时原生侧校验路径与描述符不一致自动回退复制（传错只会慢，不会传错数据，#413 §3）。
-     * null = 推导不出（该来源交给复制导入）。
+     * 文件的真实路径（供引用导入）：SAF 按 externalstorage 约定推导，原生侧会再核一致性，推导不出返回 null 走复制导入。
      */
     fun filePath(relativePath: String): String?
 }

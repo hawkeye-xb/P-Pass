@@ -1,8 +1,4 @@
-// DOG-02: ROM 电池优化白名单引导——鸿蒙/三星杀后台是 A2 case 已知咬点。
-//
-// 检测：PowerManager.isIgnoringBatteryOptimizations（API 23+，minSdk 26 可用）。
-// 跳转回退链：标准请求对话框 → 三星智能管理器 → 鸿蒙手机管家 → 通用列表。
-// 每个 intent 经 resolveActivity 过滤，全部不可用则静默返回（不崩）。
+// 电池优化白名单引导（支持标准请求、三星智能管理器、鸿蒙手机管家与通用列表回退，intent 均经 resolveActivity 检查）。
 package com.hawkeyexb.ppass.battery
 
 import android.content.ComponentName

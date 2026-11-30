@@ -1,12 +1,5 @@
-// M10（全页面状态稿）："需要处理时通知我"是设置页里一个真实的开关行，
-// 不是系统通知权限本身（那个在 OS 层，这里管的是"P-Pass 要不要在这个
-// 本地偏好上再加一道闸"）。
-// #130：类名沿用历史，语义已是「需要处理时通知我」——闸控 DefinitiveEventNotices 的三类确定事件；
-// 单张失败通知仍不发（#418），这个开关不管它。
-// #1262：默认**关**——onboarding 不再申请通知权限，用户在设置里打开开关时才申请。
-// 老用户升级保持原状态：进程启动时文件不存在就落一次盘（[initIfAbsent]），之后只认文件。
-// #1398：0.10.2 的默认值是开，kotlinx 不写等于默认值的字段，开着的老用户文件内容是 `{}`。
-// 所以文件里**缺 enabled 字段 = 旧版语义的开**；本版起落盘一律显式写出字段。
+// 设置页「需要处理时通知我」本地开关（闸控确定事件通知，与系统通知权限正交）；
+// 默认关，首次启动对已有用户（含旧版无字段 `{}` 视为开）显式落盘，新用户落盘 false。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -18,7 +11,7 @@ import kotlinx.serialization.json.Json
 data class NotifyOnFailurePrefsData(
     /** 磁盘上缺字段（0.10.2 默认值开、不落盘）读成 null，由 [NotifyOnFailurePrefs] 解释成开。 */
     val enabled: Boolean? = null,
-    /** #1262：从设置开关发起过系统通知申请。用来分辨「系统不会再弹」（问过且不再给解释机会）→ 去系统设置。 */
+    /** 是否从设置开关发起过系统通知权限申请（用于区分需跳系统设置页的情况）。 */
     val systemAsked: Boolean = false,
 )
 
@@ -39,12 +32,7 @@ class NotifyOnFailurePrefs(private val dir: File) {
     fun markSystemAsked() = save(load().copy(systemAsked = true))
 
     /**
-     * #1262：第一次运行这一版时定下开关的起始值。文件已存在就什么都不做（幂等）——用户动过开关、
-     * 或上一版 onboarding 问过通知，状态都在文件里，原样保留。
-     *
-     * 文件不存在时：老用户（已有配对 / 走完过 onboarding）写 true——上一版的默认值就是开，升级不许
-     * 悄悄变成关；新装用户写 false。**无条件**落盘：之后新装用户配对成功、重启，不会因为「有配对」
-     * 被误判成老用户。
+     * 首次运行初始化开关值（幂等）：已有文件保留原值；文件不存在时老用户写 true，新装写 false 并立即落盘。
      */
     fun initIfAbsent(existingUser: Boolean) {
         if (file.isFile) return
@@ -75,12 +63,7 @@ class NotifyOnFailurePrefs(private val dir: File) {
     }
 }
 
-/**
- * #1262：设置里打开「通知」开关时该做什么（纯函数，判据本体）。
- * - 已授权（含 Android 12 及以下，没有运行时权限）→ 直接打开；
- * - 没问过，或系统还肯再弹（给了解释机会）→ 弹系统框，结果写回开关；
- * - 问过且系统不会再弹 → 去系统设置页。
- */
+/** 设置里打开「通知」开关时的纯决策：已授权直接开；可弹则请求系统权限；问过且被永久拒绝则跳系统设置。 */
 enum class NotifyEnableAction { ENABLE, REQUEST, OPEN_SETTINGS }
 
 fun notifyEnableAction(granted: Boolean, askedBefore: Boolean, systemWillShowRationale: Boolean): NotifyEnableAction = when {

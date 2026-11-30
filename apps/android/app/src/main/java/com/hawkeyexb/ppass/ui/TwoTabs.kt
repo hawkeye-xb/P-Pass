@@ -31,18 +31,9 @@ import androidx.compose.ui.unit.sp
 import com.hawkeyexb.ppass.R
 
 /**
- * [showTabBar] = false（2026-08-17，大图查看页导航修复）：查看大图时
- * 主 [照片]/[设置] tab 栏不应该出现——不是"盖住了看不见"，是根本不
- * 渲染（参考系统相册的惯例：网格页有主 tab 栏，进大图页换成大图页
- * 自己的操作行，不是两套导航叠在一起）。调用方（MainActivity）按
- * "是否正在看大图"传入，`photos`/`backup` 内容区不受影响，只是底部
- * 那一整条 tab 栏 Row 在 showTabBar=false 时不进组合树。
+ * [showTabBar] = false 时不渲染底部主 tab 栏（用于全屏大图查看器切换至自身操作栏）。
  */
-/**
- * #1926：首页（照片/设置双 tab）与全屏媒体查看器共用 `TwoTabs` 唯一顶层 [PPScreen]。
- * 查看器打开时整屏（含顶部状态栏与底部导航栏安全区）切到 [PPColor.SurfaceDark]（浅色图标），
- * 退出查看器时立即切回 [PPColor.Paper]（深色图标），不再在子树里嵌套第二层 [PPScreen]。
- */
+/** 首页与全屏查看器共用同一顶层 [PPScreen]（查看器打开时切至 [PPColor.SurfaceDark]，不嵌套第二层）。 */
 internal fun twoTabsBackground(viewerOpen: Boolean): Color =
     if (viewerOpen) PPColor.SurfaceDark else PPColor.Paper
 
@@ -66,11 +57,9 @@ fun TwoTabs(
     backup: @Composable () -> Unit,
     background: Color = PPColor.Paper,
     showTabBar: Boolean = true,
-    // M13 哨兵态：长期失联时设置图标角标一个红点（不是文字变色/变红——
-    // 那个方案照的是过时设计稿快照，已在 798b7ae 里被官方最新稿否掉）。
+    // 长期失联时在设置图标角标显示红点。
     settingsAlert: Boolean = false,
-    // #1962：系统告示条不再挂在两个 Tab 的顶层——它只在「设置」页（HomeScreen 的
-    // 备份 tab）里展示，与 iOS `SettingsScreen` 对齐。见 `HomeScreen(notice = …)`。
+    // 系统告示条仅在「备份」tab（HomeScreen）展示。
 ) {
     PPScreen(background = background) {
         Column(Modifier.fillMaxSize()) {

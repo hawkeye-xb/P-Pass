@@ -1,7 +1,4 @@
-// ARCH-12 (#416) / ARCH-13 (#417) → #413: 测试用 order 存储 + 跳过名单。与 SqliteOrderStore 共用 OrderStoreContract。
-//
-// 事务语义靠「拷贝一份、全部成功才替换」实现：写到一半抛异常时原表一行不变，
-// 这样「取消剩余是单事务」的契约测试才能真的红（原地改的实现测不出回滚）。
+// 内存 OrderStore 测试实现（事务靠拷贝替换实现真回滚语义），与 SqliteOrderStore 共用 OrderStoreContract。
 package com.hawkeyexb.ppass.backup.order
 
 class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMillis) : OrderStore {
@@ -25,7 +22,7 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
         val auditSeqs: Map<String, Long> = emptyMap(),
         val lastAuditSeq: Long = 0L,
         val onceKeys: Set<String> = emptySet(),
-        /** AUDIT-07（#499）：未闭合那一轮的 round_id（与 SQLite meta 表同语义）。 */
+        /** 未闭合那一轮的 round_id（与 SQLite meta 表同语义）。 */
         val openRound: String? = null,
     )
 
@@ -288,7 +285,7 @@ class InMemoryOrderStore(private val clock: () -> Long = System::currentTimeMill
             rows.clear()
             volumes.clear()
             audits.clear()
-            // AUDIT-07（#499）：未闭合的那一轮属于旧桌面那套账，一起作废。
+            // 未闭合的那一轮属于旧桌面账本，一起作废。
             openRound = null
             scan = ScanState(dirty = true, cursor = 0L)
         }

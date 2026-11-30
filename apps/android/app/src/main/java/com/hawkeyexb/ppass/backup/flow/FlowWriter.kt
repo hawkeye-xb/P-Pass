@@ -1,9 +1,4 @@
-// MOB-88 → ARCH-13 (#417): Flow 状态的单写者。
-//
-// 思想保留：所有状态变更都在**一个线程**上顺序发生，并发不是被锁住的，是不存在。
-// 形式变了：改造前是「一条 action 队列 + reducer」，写的是整份 JSON 快照；现在是一个单线程
-// CoroutineDispatcher，[FlowEngine] 的每条命令都在它上面跑，写的是 order 表的行事务。
-// 写入门禁同样保留：[WriterGuardedOrderStore] 让任何绕过写者线程的写入当场抛，而不是静默竞争。
+// Flow 状态单写者：所有变更均在单线程 CoroutineDispatcher 上顺序执行，并由 [WriterGuardedOrderStore] 拦截越线程写入。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.AuditRecord

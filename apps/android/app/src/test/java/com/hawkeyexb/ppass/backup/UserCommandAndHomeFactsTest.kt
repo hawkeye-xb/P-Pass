@@ -1,13 +1,4 @@
-// #1020（命令）与 #1038（首页计数读库失败、未选相册），对位 iOS SettingsFeedbackTests / NotificationAndCountsTests。
-//
-// 行为在纯函数这一层真跑（本仓 Android 没有 Robolectric，holder 要 Context）；holder 与 MainActivity 的接线
-// 用源文本门禁钉住（只钉「接线还在」，不钉行为）。
-//
-// 反证：
-// - attemptUserCommand 去掉 catch → command_that_throws_* 变红（异常抛到测试里）；
-// - factsOrUnreadable 去掉 catch → unreadable_counts_* 变红；
-// - idleUiStateOf / flowAllDone / flowTripletOf 去掉 countsReadable 短路 → unreadable_counts_never_conclude 变红；
-// - idleUiStateOf 去掉 noAlbums 分支 → no_albums_* 变红；heroRenderOf 去掉两条新分支 → hero_* 变红。
+// 用户命令错误处理、首页计数读库失败降级与未选相册判据测试（含 UI 边界接线门禁）。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.flow.EngineView
@@ -42,7 +33,7 @@ class UserCommandAndHomeFactsTest {
     @After
     fun tearDown() = PLog.resetSink()
 
-    // ---------------------------------------------------------------- #1020 命令
+    // ---------------------------------------------------------------- 命令
 
     @Test
     fun command_that_throws_is_reported_not_swallowed_or_crashed() = runBlocking {
@@ -95,7 +86,7 @@ class UserCommandAndHomeFactsTest {
         assertTrue(main.contains("scopeUnreadable = scopeUnreadable"))
     }
 
-    // ---------------------------------------------------------------- #1038 计数读库失败
+    // ---------------------------------------------------------------- 计数读库失败
 
     private val idleNothingPending = EngineView(GlobalState.IDLE, pending = 0)
 
@@ -139,7 +130,7 @@ class UserCommandAndHomeFactsTest {
         assertTrue(source("MainActivity.kt").contains("LaunchedEffect(holder, resumeCount) { holder.onResume() }"))
     }
 
-    // ---------------------------------------------------------------- #1038 未选相册
+    // ---------------------------------------------------------------- 未选相册
 
     @Test
     fun no_albums_when_never_saved_unreadable_empty_or_all_gone() {

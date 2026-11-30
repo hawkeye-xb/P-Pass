@@ -7,9 +7,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * #1259（10-29 改决定）：照片权限框前面不加说明屏。流程是 扫码 → 验证码 → 系统照片权限框 → 选范围页 → 首页。
- * 没问过权限就直接弹系统框；只给了部分照片也进选范围页（页顶说明一行，只备份允许的那些）；
- * 全拒落到首页，由首页权限卡（`no_media_access_*`）和对话框兜底。
+ * 照片权限前置与分流契约测试：未授权不拦进范围页，系统不再弹框时范围页转「去设置」并按现状推导初始发射记录。
  */
 class MediaPermissionRouteTest {
     private val pairing = com.hawkeyexb.ppass.transport.Pairing(daemonNodeId = "a".repeat(64), daemonAddrToken = "t", storageDeviceName = "Home")
@@ -18,11 +16,7 @@ class MediaPermissionRouteTest {
         listOf("values", "values-zh").associateWith { File(r, "$it/strings.xml").readText() }
     }
 
-    /**
-     * #1794：范围页始终能进——没有相册权限也能进去管理文件夹（对齐 iOS），
-     * 相册区在页内说明并给申请入口，不再在进页前先弹照片权限框。
-     * 反证：改回「进页前先申请」，或把申请入口挪回 enterBucketPicker，本条红。
-     */
+    /** 范围页始终可进（无相册权限也能管理文件夹），申请入口在页内。 */
     @Test
     fun scope_page_opens_without_asking_for_photo_permission_first() {
         val picker = main.substringAfter("fun enterBucketPicker(").substringBefore("\n    }\n")
@@ -51,11 +45,7 @@ class MediaPermissionRouteTest {
         assertTrue(buckets.contains("scopeStore.saveScope("))
     }
 
-    /**
-     * #1788（产品定案 #1783）：系统不再允许弹窗时，范围页相册提示的动作改为「去设置」，返回后按真实权限更新。
-     * 对齐 iOS 同位置的 requestAccess / openAppSettings 分流。反证：撤掉页内分流，
-     * 或去掉申请返回 / ON_RESUME 两处的重读，本条红。
-     */
+    /** 系统不再允许弹窗时范围页提示改走「去设置」，返回后按真实权限更新。 */
     @Test
     fun locked_album_access_switches_the_scope_notice_to_open_settings() {
         val screen = File("src/main/java/com/hawkeyexb/ppass/ui/BucketScreen.kt").readText()
@@ -71,12 +61,7 @@ class MediaPermissionRouteTest {
         assertTrue("从设置回来按真实状态重算页内动作", resume.contains("albumAccessCanPrompt = canPromptForFullMediaAccess(context)"))
     }
 
-    /**
-     * #1788（评审阻断）：shouldShowRequestPermissionRationale 把「从没申请过」与「被永久拒绝」都读成
-     * false，单靠 rationale 区分不开；API<33 旧实现又无条件返回 true，被永久拒绝的用户永远换不到「去设置」。
-     * 「还能不能弹框」提纯成双输入纯判定，四种入参组合直接跑，不比对源码。
-     * 反证：退回 rationale 单输入（旧 SDK 33+ 分支），前两条红；退回无条件可弹（旧 API<33 分支），末条红。
-     */
+    /** 「能否继续弹窗」须结合 `hasPrompted` 与 `rationale` 判定（区分从未申请与永久拒绝）。 */
     @Test
     fun can_prompt_follows_request_history_and_rationale() {
         assertTrue("从没申请过：首次申请必弹框（rationale=false 也会弹）",
@@ -89,12 +74,7 @@ class MediaPermissionRouteTest {
             systemCanPromptAlbumAccess(requestedOnce = true, rationale = false))
     }
 
-    /**
-     * #1788：申请记录没存值时按当前真实状态算初值（AGENTS.md「读现状初始化，不写迁移」）——
-     * 已授权、或被拒过一次（rationale=true）都说明申请过；rationale=false 分不出「没申请过」与
-     * 「被永久拒绝」，按没申请过算（点击才申请；真被锁的用户点一次后当场翻面）。
-     * 反证：一律按「问过」算（旧实现的隐含状态），末两条红。
-     */
+    /** 申请记录缺失时按现状推导初值（已授权或 rationale=true 为已申请，否则按未申请处理）。 */
     @Test
     fun requested_once_starts_from_the_real_state_when_never_recorded() {
         assertTrue("已授权：按申请过算", AlbumAccessPromptPrefs.initialAlbumRequestedOnce(photoGranted = true, rationale = null))
@@ -106,11 +86,7 @@ class MediaPermissionRouteTest {
             AlbumAccessPromptPrefs.initialAlbumRequestedOnce(photoGranted = false, rationale = null))
     }
 
-    /**
-     * #1788（评审阻断）：rationale 分不清「从没申请过」与「被永久拒绝」，只能靠自己的发射记录补这一维，
-     * 所以每个相册权限申请口发射时都要记一笔。本仓没有 Robolectric，接线按源码形状钉住
-     * （MOB92ScopeWiringTest 同做法）：三个申请口必须都走同一个发射口；决定页不申请。
-     */
+    /** 三个相册权限申请口必须共用同一发射记录入口（决定页不申请）。 */
     @Test
     fun every_album_permission_launch_goes_through_the_recording_gate() {
         assertFalse("决定页不发照片权限请求", main.contains("val decisionPermission ="))

@@ -1,18 +1,4 @@
-// UPD-03（#580）：manifest notes → 更新弹窗正文（纯函数，UpdateNotesTest 锁行为）。
-//
-// #741 起流水线给的是手写的用户更新说明（release/notes/**，CI lint 把关，
-// 规则见 docs/release-notes-rules.md）：notes = 中文，notes_i18n = {zh, en}。
-// 这里做三件事：
-//   1. 按 App 当前语言选一份（[pickUpdateNotes]）：zh 系取 zh，其它取 en；
-//      取不到回落 notes，再回落默认文案（调用方）。
-//   2. 拒收（[isSafeUpdateNotes]）：清单没签名，文字可能被篡改。只要含网址/域名、
-//      邮箱、电话样式、Unicode 双向控制符、零宽或其它控制字符，就整段丢弃、
-//      显示默认文案——不尝试另一种语言，也不做部分清洗。判的是**原文**
-//      （清洗会把 [t](url) 变成 t，先清洗再判就漏了）。
-//   3. 清洗兜底（[userFacingNotes]）：老 release 的 manifest、手工修过的 manifest
-//      里仍可能是 markdown / 构建台账。只展示「去掉 markdown 记号、截在句或词边界」
-//      的一段短文；清洗后没剩可读内容 ⇒ 返回 ""，由调用方回落默认文案。
-// 纯文本渲染，不做链接识别。不依赖 R / Context，JVM 单测可直接跑。
+// 更新弹窗正文处理：对未签名 manifest 的 notes 按语言选取、拒收含链接/控制字符的不安全文本，并清洗截断。
 package com.hawkeyexb.ppass.update
 
 /** 弹窗正文上限（字符数，不含截断后追加的「…」）。沿用原 take(200) 的量级。 */
@@ -78,7 +64,7 @@ internal fun truncateAtBoundary(text: String, maxChars: Int): String {
     return text.substring(0, cut).trimEnd().trimEnd('，', '、', ',', '：', ':', '；', ';') + "…"
 }
 
-// ── #741：按语言选取 + 拒收 ──────────────────────────────────────────
+// ── 按语言选取与安全校验 ──────────────────────────────────────────
 
 /**
  * 网址：协议头、www.、以及会被系统当链接处理的 scheme。

@@ -1,11 +1,4 @@
-// MOB-94: 首页在拿不到相册时不许说「照片都存好了」。
-//
-// HomeScreen 是 Compose，本仓没有 Robolectric，所以这里测的是两件能测的
-// 事：① 渲染分支的判据（纯函数 visibleWaitReasonRes / desktopLowSpaceHintVisible 同一口径）；
-// ② 源文本门禁——绿卡分支必须被非 FULL 挡在外面，且两档文案不共用。
-//
-// ②是源文本，只能证明写法，证明不了效果；判据本身由 MOB94MediaAccessTest
-// 的真行为测试守着。
+// 无相册权限时首页英雄区判据与渲染分支门禁：非 FULL 且无可用来源时拦截绿卡与虚假进度，不误压目录-only/手选状态。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.backup.MediaAccess
@@ -21,8 +14,7 @@ class MOB94HomeNoAccessTest {
 
     @Test
     fun the_waiting_hint_is_suppressed_whenever_the_library_is_not_fully_readable() {
-        // 拿不到完整相册时 N/M 是假数，"将在连上 Wi-Fi 后进行"也就无从谈起。
-        // #413：这句话现在是等待中（WIFI）的状态行，闸门在 visibleWaitReasonRes。
+        // 非 FULL 时禁止展示基于虚假 N/M 的等待原因，闸门在 visibleWaitReasonRes。
         val wifi = BackupUiState.Waiting(com.hawkeyexb.ppass.backup.flow.WaitReason.WIFI)
         val res = com.hawkeyexb.ppass.R.string.wifi_deferred_hint
         assertTrue(visibleWaitReasonRes(wifi, MediaAccess.FULL, pairingLost = false, reasonRes = res) == res)
@@ -42,10 +34,7 @@ class MOB94HomeNoAccessTest {
     fun the_hero_card_is_gated_on_full_access_not_on_partial_alone() {
         val source = homeScreen()
 
-        // #1789 接线（#1788 交付判定、本卡消费）：blocked 分支必须同时要求「不是 FULL」与「没有可用来源」——
-        // 漏掉后者会把 folder-only 也压成「自动备份已停止」，正是验收 5 要挡的「全局权限卡顶替真实进度」。
-        // 评审 Bg：断言限定到渲染 blocked 卡的分支行（heroBlocked 赋值与 else-if 分支），
-        // 不再全文件匹配——同名判据在 heroRenderOf / visibleWaitReasonRes 里出现是正常的。
+        // blocked 分支必须同时要求「非 FULL」与「无可用来源」（folder-only 不得被全局权限卡顶替）。
         val blockedLine = source.lineSequence().firstOrNull { it.contains("val heroBlocked =") }
         assertTrue("英雄卡要有一处 blocked 汇总判据（heroBlocked）", blockedLine != null)
         assertTrue(
@@ -63,12 +52,7 @@ class MOB94HomeNoAccessTest {
         )
     }
 
-    /**
-     * #1789（#1788 评审定案接线，评审 Ak）：空范围（没有已选相册）缺的是**来源**不是权限——
-     * 权限不完整也不出「自动备份已停止」（[HeroRender.AccessBlocked]），落到空范围自己的状态；
-     * 真的选了相册且没有可用目录时照旧报权限阻断。判据本体 [heroRenderOf] 是纯函数，JVM 直接测——
-     * 反证：heroRenderOf 第一分支去掉 `hasSelectedAlbum` 条件，前两条红。
-     */
+    /** 空范围缺的是来源而非权限：不显示权限阻断卡；选了相册且无可用目录时才报权限阻断。 */
     @Test
     fun empty_scope_does_not_render_the_access_blocked_hero() {
         val t = com.hawkeyexb.ppass.backup.tripletOf(n = 10, confirmedCount = 3, lastSuccessAt = 1)
@@ -86,10 +70,7 @@ class MOB94HomeNoAccessTest {
         }
     }
 
-    /**
-     * #1789（评审 A4）：手选的传输不依赖相册权限——还有未结束的单次项时，等待原因不被 ACCESS 压制，
-     * 用户看得到文件传输为什么没开始。反证：visibleWaitReasonRes 的 ACCESS 判据去掉 `!pickedOpen`，本条红。
-     */
+    /** 手选传输不依赖相册权限：存在未结束手选项时，等待原因不被 ACCESS 压制。 */
     @Test
     fun picked_transfer_wait_reason_is_not_suppressed_by_album_access() {
         val wifi = BackupUiState.Waiting(com.hawkeyexb.ppass.backup.flow.WaitReason.WIFI)
@@ -106,11 +87,7 @@ class MOB94HomeNoAccessTest {
         )
     }
 
-    /**
-     * #1789（#1784 验收 5，真行为测试）：folder-only 且照片权限非完整时，英雄区仍显示真实进度与等待原因，
-     * 不被全局权限卡顶替。判据本体 [heroRenderOf] / [visibleWaitReasonRes] 是纯函数，JVM 直接测——
-     * 反证：任一处把「不是 FULL 且没有可用来源」改回只看 access，对应断言红。
-     */
+    /** folder-only 且照片权限非完整时，英雄区仍正常展示进度与等待原因，不被全局权限卡顶替。 */
     @Test
     fun folder_only_keeps_the_real_progress_and_wait_reason_when_photo_access_is_not_full() {
         val t = com.hawkeyexb.ppass.backup.tripletOf(n = 10, confirmedCount = 3, lastSuccessAt = 1)
@@ -135,7 +112,7 @@ class MOB94HomeNoAccessTest {
         )
     }
 
-    // #1272 §6：两档各说各的——现在落在开关下方的小字上（部分 / 没有访问权限），权限卡与长正文已删。
+    // 两档权限提示文案（部分 / 无访问）相互独立。
     @Test
     fun the_two_blocked_tiers_do_not_share_one_string() {
         for (loc in listOf("values", "values-zh")) {

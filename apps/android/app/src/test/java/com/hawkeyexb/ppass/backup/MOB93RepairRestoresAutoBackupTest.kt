@@ -1,16 +1,4 @@
-// MOB-93: 重连回以前连过的电脑之后，自动备份必须自己回来。
-//
-// 验收人 2026-09-21 真机取证：19:55:29 有一次成功的快速重连，而
-// `ppass-auto-backup`（5 小时周期，KEY_RECONCILE_REMOTE 的唯一载体）
-// 状态仍是 CANCELLED，最后一次写入停在 19:32:03。于是兜底对账没有
-// 载体、切后台回来不补捞、相册变更不再触发——三条链静默全死。
-//
-// 成因不是谁写错了代码，是一个**只写在注释里的不变量**被后来的改动
-// 打破：`clearLocalPairing` 清掉备份意图，理由写的是「下一轮 onboarding
-// 会重新问」；#257 加了快速重连，那一轮 onboarding 不再必然发生。
-//
-// 所以这里测的是行为，不是源文本：AutoBackupPrefs 就是文件 IO，纯 JVM
-// 跑得动，断开→重连这一整条往返可以真的走一遍。
+// 快速重连回旧电脑后，自动备份按保留的 userRequested 意图自动恢复的行为与接线测试。
 package com.hawkeyexb.ppass.backup
 
 import java.io.File
@@ -32,7 +20,7 @@ class MOB93RepairRestoresAutoBackupTest {
         setEnabled(true)
     }
 
-    /** MOB-95：断开走的是生产里 clearLocalPairing 执行的同一份清单，不是手抄的某一步。 */
+    /** 断开执行生产清单同一处置逻辑。 */
     private val runtime = object : DisconnectRuntime {
         val cancelled = mutableListOf<String>()
         var mediaWatchCancelled = false
@@ -152,13 +140,13 @@ class MOB93RepairRestoresAutoBackupTest {
         )
     }
 
-    // ── 接线：纯函数对了，没人调用也是白搭（#139 栽过这一跤）──────
+    // ── 接线验证：确保恢复函数在生产路径被调用 ──────
     @Test
     fun the_fast_repair_path_actually_calls_the_restore() {
         val source = File("src/main/java/com/hawkeyexb/ppass/MainActivity.kt").readText()
 
         val clearBody = source.substringAfter("private fun clearLocalPairing(")
-        // MOB-95：处置挪进了清单；断开必须按清单执行，且后台备份意图那一行是「停生产者、留意图」。
+        // 断开必须按清单执行，且后台备份意图条目为「停生产者、留意图」。
         assertTrue("断开必须按清单执行", clearBody.substringBefore("\n}").contains("applyDisconnectManifest("))
         assertEquals(
             "断开必须走留意图的那条处置",

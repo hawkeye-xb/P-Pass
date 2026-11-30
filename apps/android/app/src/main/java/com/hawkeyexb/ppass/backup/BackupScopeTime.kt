@@ -1,4 +1,4 @@
-// #1263 / #1778：备份范围 = 选中的来源 + 固定起点。时间档只有从今天起 / 全部，起点保存后不滑动。
+// 备份范围 = 选中的来源 + 固定起点（从今天起 / 全部，起点保存后不滑动）。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.folder.isFolderId
@@ -41,9 +41,7 @@ fun effectiveBackupScope(
 }
 
 /**
- * 是不是还没定过备份范围——只有「从未保存且没有既有目录」这一个时机算，也是唯一一次主动引导/强制进范围页。
- * 产品口径（产品负责人 2026-11-17）：保存过任何值（包括空集）都是明确选择，不再跳页、不再反复引导；
- * 读取失败同样按已定过范围处理。开完开关要不要引导去范围页、开之前要不要先去选，都用这一个判据。
+ * 是否尚未配置过备份范围（仅「从未保存且无既有目录」时主动引导去选范围；空集亦算已显式选择）。
  */
 fun scopeNeedsFirstChoice(read: ScopeRead, existingFolderCount: Int): Boolean =
     read is ScopeRead.NeverSaved && existingFolderCount == 0
@@ -83,11 +81,7 @@ fun initialScopeTime(saved: Boolean, sinceSec: Long?, partialAccess: Boolean = f
 fun sinceWidened(previousSinceSec: Long?, newSinceSec: Long?): Boolean =
     previousSinceSec != null && (newSinceSec == null || newSinceSec < previousSinceSec)
 
-/**
- * 选范围页一进来勾着哪些相册：这台电脑存过范围就是存下的那些；首次选（onboarding）一律一个都不勾
- * （#1811 / 产品负责人 2026-11-17 定案：由用户显式勾选来源，空范围明写未选择任何来源）。
- * 从设置里进来、但从没存过范围的，同样一个都不勾。
- */
+/** 首次选择默认不预勾任何相册，由用户显式勾选来源。 */
 fun initialSelection(saved: Set<Long>?, firstTime: Boolean, cameraBucketIds: Set<Long>): Set<Long> =
     saved ?: emptySet()
 

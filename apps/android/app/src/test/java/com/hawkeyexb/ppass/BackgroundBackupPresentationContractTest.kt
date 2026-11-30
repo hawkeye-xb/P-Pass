@@ -18,22 +18,21 @@ class BackgroundBackupPresentationContractTest {
 
     @Test
     fun onboarding_asks_for_neither_background_authorization_nor_notifications() {
-        // #1263：onboarding 里不再问后台备份（首页卡片引导开启）；#1262：也不再申请通知。
+        // onboarding 不询问后台备份授权或通知权限；首次选范围取消回决定页，切片以 onCancel 为界。
         val main = source("MainActivity.kt")
-        // #1321：首次选范围取消回决定页，切片终点改成 onCancel 本身（不再写死回首页那一句）。
         val buckets = main.substringAfter("\n        is Screen.Buckets -> {").substringBefore("onCancel = {")
         assertTrue(buckets.contains("if (s.firstTime) {"))
         assertFalse("onboarding 不许申请后台授权", buckets.contains("requestIntent()"))
         assertFalse("onboarding 不许申请通知权限", buckets.contains("POST_NOTIFICATIONS"))
         assertFalse("完成页已删除", main.contains("Screen.Started"))
-        // #1272：首页「开启后台备份」卡片已删（「App 关着也传」就在「自动备份」下面）；设置页开关照旧。
+        // 后台开关由设置页与照片页引导位承接，首页与照片页不再展示独立卡片。
         assertTrue(main.contains("onToggleAutoBackup = onToggleAutoBackup,"))
         assertFalse("卡片已删", main.contains("offerBackgroundBackup"))
         assertFalse("卡片已删", source("ui/HomeScreen.kt").contains("ENABLE_BACKGROUND_BACKUP"))
         val host = source("ui/HomeNotices.kt").substringAfter("fun NoticeHost(")
         assertFalse(host.contains("background_backup_offer"))
         assertFalse(source("ui/PhotosScreen.kt").contains("background_backup_offer"))
-        // #1322：「App 关着也能自动备份」回到照片页引导位第二步，走卡片自己的白名单申请（弹框前不写意图）。
+        // 照片页引导位第二步走卡片自己的白名单申请（弹框前不写意图）。
         assertTrue(main.contains("PhotosGuide.EnableBackground -> onEnableFromOffer()"))
     }
 
@@ -44,8 +43,7 @@ class BackgroundBackupPresentationContractTest {
         val tabsCall = main.substringAfter("TwoTabs(").substringBefore("photos = {")
         val photosBranch = main.substringAfter("photos = {").substringBefore("backup = {")
         val backupBranch = main.substringAfter("backup = {")
-        // #1962：系统告示条从 TwoTabs 顶层移到设置页——TwoTabs 与照片页分支都不再挂载 NoticeHost，
-        // 只在 backup = { } 里的 HomeScreen(notice = …) 挂载（对齐 iOS SettingsScreen）。
+        // 系统告示条仅挂载在设置页 HomeScreen(notice = …)，不挂在 TwoTabs 顶层或照片页分支。
         assertFalse(notices.substringAfter("fun NoticeHost(").contains("backupInterrupted"))
         assertFalse("TwoTabs 不再持有 notice 槽", tabsCall.contains("NoticeHost("))
         assertFalse("照片页不再挂载 NoticeHost", photosBranch.contains("NoticeHost("))
@@ -55,11 +53,7 @@ class BackgroundBackupPresentationContractTest {
 
     @Test
     fun settings_tab_alert_is_not_raised_by_a_healthy_running_background_backup() {
-        // 2026-09-15 用户反馈：设置图标红点一直亮着不消失。根因是
-        // `settingsAlert` 曾用 `!= OffByUser` 判后台备份，把正常运行中的
-        // `Armed` 状态也算作"需要提示"——只要用户开着后台备份就永久亮红点。
-        // 红点只应在两个真出问题的状态触发：待授权白名单 / 监听被系统清掉。
-        // #1962：settingsAlert 仍在 TwoTabs 调用头里；切片止于 photos 分支（notice 已移出这里）。
+        // settingsAlert 仅在 NeedsSystemAuthorization / SystemStoppedWatcher 亮红点，不误报正常运行中的 Armed。
         val tabsCall = source("MainActivity.kt").substringAfter("TwoTabs(")
             .substringBefore("photos = {")
 
@@ -73,11 +67,7 @@ class BackgroundBackupPresentationContractTest {
 
     @Test
     fun ui12_background_backup_states_are_wired_into_the_global_notice_host() {
-        // UI-12: 后台备份被系统限制这件事此前只埋在设置页 CellRow 里，
-        // 跟 NoticeHost 自己声明的"全局唯一提示宿主"契约矛盾（用户反馈
-        // "起不到通知作用"）。RED（改前）：NoticeHost 函数体不引用
-        // BackgroundBackupState；GREEN（改后）：NoticeHost 消费该状态并
-        // 生成 BACKUP_INTERRUPTED 候选，MainActivity 的调用点把状态传进去。
+        // NoticeHost 须消费 BackgroundBackupState 并生成 BACKUP_INTERRUPTED 候选，MainActivity 调用点须传入该状态。
         val notices = source("ui/HomeNotices.kt")
         val noticeHostBody = notices.substringAfter("fun NoticeHost(")
 
@@ -92,7 +82,7 @@ class BackgroundBackupPresentationContractTest {
             noticeHostBody.contains("HomeNoticeKind.BACKUP_INTERRUPTED"),
         )
 
-        // #1962：NoticeHost 调用点从 TwoTabs 移到设置页 HomeScreen，切片按参数列表自身的锚点收口。
+        // 按 NoticeHost 参数列表自身的锚点切片。
         val mainActivityNoticeCall = source("MainActivity.kt")
             .substringAfter("NoticeHost(")
             .substringBefore("locationRedacted")
@@ -104,11 +94,7 @@ class BackgroundBackupPresentationContractTest {
 
     @Test
     fun ui12_backup_interrupted_notice_has_no_dismiss_action() {
-        // UI-12 二次修正（2026-09-15，用户判断）：横幅和设置页 hint 描述
-        // 同一个事实，不能给两个不同的承诺（横幅"已读不打扰" vs hint
-        // "问题还在"）。RED（改前）：BACKUP_INTERRUPTED 候选带 dismissLabel；
-        // GREEN（改后）：唯一退出路径是把配置改成跟现状一致（关开关），
-        // 不维护独立的"已忽略"状态。
+        // BACKUP_INTERRUPTED 横幅与设置页 hint 描述同一事实，不维护独立的 dismissLabel 或忽略状态。
         val notices = source("ui/HomeNotices.kt")
         val noticeHostBody = notices.substringAfter("fun NoticeHost(")
         val backupInterruptedBlock = noticeHostBody
@@ -127,7 +113,7 @@ class BackgroundBackupPresentationContractTest {
 
     @Test
     fun b11_banner_button_says_what_tapping_it_does_per_state() {
-        // 10-29 文案 B11：一个笼统的「去处理」拆成按状态的按钮。反证：两个状态共用一个按钮文案 → 红。
+        // 按后台中断状态拆分具体按钮文案（反证：共用笼统按钮文案 → 红）。
         assertEquals(
             R.string.background_backup_needs_authorization to R.string.background_backup_action_allow,
             backgroundBackupNoticeRes(BackgroundBackupState.NeedsSystemAuthorization),

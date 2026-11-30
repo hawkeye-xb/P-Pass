@@ -1,8 +1,4 @@
-// #1788：备份来源可用性的统一口径——「现在还有没有能继续备份的来源」。
-// 开关、英雄区、通知、设置页要读的同一份口径；本卡只交付判定本体，展示与通知接线归 #1789，
-// 接线前不要声称已生效。folder-only 不被全局权限门控误报全停。对齐 iOS `Live/SourceAvailability.swift`；
-// Android 的范围存值是 Long 集合，目录来源带 FOLDER_ID_FLAG（iOS 是 "folder:" 前缀字符串）。
-// 纯判定、零 Android 框架依赖，JVM 单测直接可测。
+// 备份来源可用性的统一纯判定（页面、开关、英雄区与通知共用同一口径）；无 Android 框架依赖，可直接跑 JVM 单测。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.folder.isFolderId

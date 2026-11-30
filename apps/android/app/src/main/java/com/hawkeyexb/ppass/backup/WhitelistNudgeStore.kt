@@ -1,9 +1,4 @@
-// DOG-02b: 契机式电池白名单提醒（decisions ④）——常驻引导卡保留，
-// 新增「该跑没跑成才提醒」：近 2 天存在应触发的自动备份但均未成功执行
-// 且当前未加白 → 通知一次「昨晚没备份成，可能是系统限制了后台」。
-// 判定纯函数化（与 SENT-01 同套路，各自独立 store 不耦合）；加白后 /
-// 成功一轮后状态清零；通知去重窗口 ≥72h。
-// tmp+rename 崩溃安全，损坏当空。
+// 契机式电池白名单提醒存储：近 2 天存在未恢复的自动备份失败、当前未加白且距上次提醒 >72h 时触发提醒。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -26,16 +21,7 @@ data class WhitelistNudgeState(
     val lastNudgedAt: Long = 0,
 )
 
-/**
- * DOG-02b 判定纯函数（JVM 可测）：该不该发「昨晚没备份成」提醒。
- * 全部条件满足才发：
- *  1. 当前未加白名单（isIgnoringBatteryOptimizations == false）；
- *  2. 有失败记录（lastFailedAt > 0）；
- *  3. 最近一次失败距今 ≤ 2 天（近 N 天内确实跑过但没成）；
- *  4. 失败之后没有成功过（lastSuccessAt < lastFailedAt——当前处于
- *     「连续没跑成」状态，不是「失败后已恢复」）；
- *  5. 距上次提醒 > 72h（去重窗口）。
- */
+/** 纯判定是否发送白名单提醒（未加白、近 2 天内有失败且未恢复、距上次提醒 > 72h）。 */
 fun shouldNudgeWhitelist(
     state: WhitelistNudgeState,
     now: Long = System.currentTimeMillis(),

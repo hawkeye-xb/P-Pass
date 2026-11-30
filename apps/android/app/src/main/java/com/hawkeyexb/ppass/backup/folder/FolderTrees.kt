@@ -1,5 +1,4 @@
-// #1762 [FolderTree] 的两个实现：生产走 SAF（DocumentsContract，零新依赖），JVM 单测走 java.io.File。
-// 两者共用同一套类型口径（mimeByExtension / isMediaMime），测试与生产对「哪些文件算照片/视频」判等。
+// [FolderTree] 实现：生产走 SAF（DocumentsContract），JVM 单测走 java.io.File，共用扩展名/MIME 过滤口径。
 package com.hawkeyexb.ppass.backup.folder
 
 import android.content.ContentResolver
@@ -62,9 +61,7 @@ class FileFolderTree(private val root: File) : FolderTree {
         val children = dir.listFiles() ?: throw SourceUnavailableException("cannot list directory: ${dir.name}")
         // 目录内按名字排（枚举顺序稳定，只影响日志与分配次序，不影响判等——判等按 mediaId）。
         for (child in children.sortedBy { it.name }) {
-            // ADR §3：首版跳过 symlink，不解析、不跟随（目录同理）。
-            // 注意：不能用 canonicalPath != absolutePath——路径**前缀**里有 symlink（macOS /var → /private/var、
-            // 某些模拟器路径）时恒为真，会把整棵树误跳成空；只看最后一段本身是不是 symlink。
+            // 首版跳过 symlink，只检查最后一段本身以免前缀 symlink（如 /var -> /private/var）误判整棵树。
             if (runCatching { java.nio.file.Files.isSymbolicLink(child.toPath()) }.getOrDefault(false)) continue
             if (child.isDirectory) {
                 walk(child, out)
@@ -216,7 +213,7 @@ class SafFolderTree(context: Context, private val treeUri: Uri) : FolderTree {
             treeUri,
             DocumentsContract.getDocumentId(parentDoc),
         )
-        // provider 读失败 / 崩溃给 null 游标 = 来源不可用（不许把「查不出」当「文件没了」，CodeRabbit 同款意见）。
+        // provider 读失败给 null 游标视为来源不可用，不误当文件缺失。
         val rows = resolver.query(
             childrenUri,
             arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME),

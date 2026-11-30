@@ -1,7 +1,4 @@
-// #1072 acceptance 3: version compatibility is decided at the handshake. An incompatible desktop —
-// one that says so (`phone_outdated` / `desktop_outdated`) or one too old to send `ver` — becomes the
-// same VERSION_MISMATCH rejection for every caller (DaemonClient → Resp.versionChecked), pairing
-// sends no pair.request, and the home screen's prompt follows the latest reply.
+// Protocol v2 handshake compatibility checks (DaemonClient → Resp.versionChecked, pairing guard, and prompt).
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Codes
@@ -70,7 +67,7 @@ class C1072VersionHandshakeTest {
     @Test
     fun `DaemonClient routes every reply through the check`() {
         val src = java.io.File("src/main/java/com/hawkeyexb/ppass/transport/DaemonClient.kt").readText()
-        // #1124：回复由共享 Rust 核心交回 JSON；Resp 只在 decodeReply 一处解码，且必经 checkedReply。
+        // 回复由共享 Rust 核心交回 JSON；Resp 只在 decodeReply 一处解码，且必经 checkedReply。
         val decodes = Regex("""Resp\.serializer\(\)""").findAll(src).count()
         val checked = Regex("""checkedReply\(\s*ProtoJson\.decodeFromString\(\s*Resp\.serializer\(\)""").findAll(src).count()
         assertEquals("exactly one Resp decode", 1, decodes)

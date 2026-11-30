@@ -22,12 +22,7 @@ private fun newPicked(n: Int) = NewPicked(
 )
 
 /**
- * #1789（父卡 #1784）：设置固定分组、两个单次入口只发起选择、单次状态只在英雄区出现。
- *
- * 两件能测的事（HomeScreen 是 Compose，本仓没有 Robolectric，同 MOB94 的分工）：
- * ① 单次传输状态句的判据本体（[SingleTransferStatus.heroLine]，纯函数）；
- * ② 源文本门禁——固定分组的组序、入口行不带进度/结果、英雄区接线、选择时清理已结束记录。
- * ②是源文本，只能证明写法，证明不了效果；真机表现随版本验收台账验。
+ * 单次传输英雄区状态纯函数 [SingleTransferStatus.heroLine]、固定分组及设置入口/英雄区/清理时序接线门禁测试。
  */
 class SingleTransferStatusTest {
 
@@ -48,14 +43,14 @@ class SingleTransferStatusTest {
 
     @Test
     fun open_items_show_progress_counting_the_one_in_flight() {
-        // #1272 同口径：正在传的那一张算进度（settled + 1）。
+        // 正在传的那一张计入进度（settled + 1）。
         assertEquals(SingleTransferStatus.Line.Progress(done = 3, total = 5), SingleTransferStatus.heroLine(batch(total = 5, delivered = 2)))
         assertEquals(SingleTransferStatus.Line.Progress(done = 1, total = 5), SingleTransferStatus.heroLine(batch(total = 5)))
     }
 
     @Test
     fun settled_batch_hides_delivered_and_only_shows_failures() {
-        // #1459：全部送达（含电脑上已有）后不再显示结果句。
+        // 全部送达（含电脑上已有）后不再显示结果句。
         assertNull(SingleTransferStatus.heroLine(batch(total = 3, delivered = 3, open = 0)))
         assertNull(SingleTransferStatus.heroLine(batch(total = 3, delivered = 1, alreadyThere = 2, open = 0)))
         // 部分送达 + 部分失败：只显示失败张数，不再拼「送达 N 张」。
@@ -72,20 +67,13 @@ class SingleTransferStatusTest {
 
     @Test
     fun interrupted_process_does_not_count_as_failure() {
-        // #1789 验收 4：进程被杀时没传完的行留在 pending/transferring——它们仍是 open，
-        // 英雄区出的是进度句，绝不是把没传完的张数记进 failed。
+        // 进程被杀未传完的行留在 pending/transferring（仍为 open），出进度句而不记为失败。
         val killed = batch(total = 12, delivered = 9, open = 3)
         assertEquals(SingleTransferStatus.Line.Progress(done = 10, total = 12), SingleTransferStatus.heroLine(killed))
         assertEquals(0, killed.failed)
     }
 
-    /** #1789 验收 3（评审 Ad 判红）：上一批还在传时再挑新一批，`summary()` 必须并成两批的汇总——
-     *  `latestBatch()` 只报新一批（对照），旧批的未结束项不能在英雄区消失。撤销修复（summary 改回按
-     *  MAX(batch_id) 过滤、或消费方改回 latestBatch）任一条都变红。
-     *  评审（#1878 建议 2）：按真实入口的顺序走——MainActivity 两个入口都是 enqueue 成功后先
-     *  clearSettled() 再读 summary()（评审 AP），上一批已送达的行此时被清掉：上一批剩 4 个未结束
-     *  （1 在传 3 排队）+ 新批 3 = 7 行全未结束，英雄区出「正在传 1/7」，不是 2/8；
-     *  「已送达的不丢」由 clearSettled 之前的对照断言锁住。 */
+    /** 上一批还在传时再挑新一批，`summary()` 合并全部未结束批；入口顺序为 enqueue 成功后先 clearSettled 再读 summary。 */
     @Test
     fun summary_spans_all_batches_while_the_previous_one_is_still_in_flight() {
         val store = InMemoryPickedStore()
@@ -94,7 +82,7 @@ class SingleTransferStatusTest {
         // 上一批：1 送达、1 在传、3 还在排队。
         store.mark(1, PickedState.DELIVERED)
         store.mark(2, PickedState.TRANSFERRING)
-        // 用户又挑了 3 张（同 #1784 验收 3：相册选 2 项后文件选 3 项）。
+        // 用户又挑了 3 张。
         val second = store.addBatch((6..8).map(::newPicked))
         assertTrue(second > first)
         // 入口同款时序（MainActivity.kt 两个单次入口）：登记成功 → 清已结算 → 读汇总。
@@ -113,7 +101,7 @@ class SingleTransferStatusTest {
         // 对照：latestBatch 的单批口径正是缺陷本体——只报新一批 3 行，旧批 4 个未结束在英雄区消失。
         assertEquals(3, store.latestBatch()!!.total)
 
-        // 全部送达后（无失败）：英雄区不再显示结果句（#1459）。
+        // 全部送达后不再显示结果句。
         (2L..5L).forEach { store.mark(it, PickedState.DELIVERED) }
         (6L..8L).forEach { store.mark(it, PickedState.ALREADY_THERE) }
         assertNull(SingleTransferStatus.heroLine(store.summary()))
@@ -152,10 +140,9 @@ class SingleTransferStatusTest {
         )
     }
 
-    // ── #1864 单次传输入队失败：给用户提示，不静默 ─────────────────
+    // ── 单次传输入队失败提示 ─────────────────
 
-    /** #1864：用户选了东西而 PickedUploads.enqueue 抛异常——弹出既有 command_failed 提示，
-     *  不进成功路径（不 clearSettled、不刷新汇总、不唤醒传输循环），异常原样交给调用方记日志。 */
+    /** 用户选了内容但 enqueue 抛异常时弹出 command_failed 提示，不进成功路径（不 clearSettled/刷新/唤醒）。 */
     @Test
     fun picked_enqueue_exception_notifies_the_user_and_skips_the_success_path() {
         var success = 0
@@ -174,7 +161,7 @@ class SingleTransferStatusTest {
         assertTrue("异常原样交给调用方记日志", failures.single() is IllegalStateException)
     }
 
-    /** #1864：enqueue 正常返回但一个都没登记上（返回 0）——同样提示，同样不进成功路径。 */
+    /** enqueue 返回 0 时同样提示失败，不进成功路径。 */
     @Test
     fun picked_enqueue_registering_nothing_notifies_the_user() {
         var success = 0
@@ -193,7 +180,7 @@ class SingleTransferStatusTest {
         assertNull("没有异常时 onFailure 收到 null", failures.single())
     }
 
-    /** #1864：登记成功——进成功路径，不弹失败提示。反证：去掉 notifyFailure 调用只影响失败分支。 */
+    /** 登记成功时进成功路径且不弹失败提示。 */
     @Test
     fun picked_enqueue_success_runs_the_success_path_without_a_notice() {
         var enqueued = 0
@@ -212,7 +199,7 @@ class SingleTransferStatusTest {
         assertEquals("成功时不弹失败提示", 0, notices)
     }
 
-    /** #1864：用户取消选择（空列表）不是错误——不登记、不提示，也不当成失败日志。 */
+    /** 用户取消选择（空列表）不登记、不提示。 */
     @Test
     fun cancelling_the_picker_is_not_an_error() {
         var enqueued = 0
@@ -233,7 +220,7 @@ class SingleTransferStatusTest {
         assertEquals(0, failures)
     }
 
-    /** #1864：首页相册、首页文件、决定页三处单次入口都接到失败反馈链路（源文本门禁，只能证明写法）。 */
+    /** 首页相册、首页文件、决定页三处单次入口均接入失败反馈。 */
     @Test
     fun all_three_single_transfer_entries_surface_enqueue_failures_to_the_user() {
         val main = mainActivity()
@@ -313,15 +300,14 @@ class SingleTransferStatusTest {
         )
     }
 
-    /** #1784：英雄区读取手选状态（进度 / 结果），自动与单次状态统一由英雄区展示。 */
+    /** 英雄区统一展示手选进度与结果。 */
     @Test
     fun hero_shows_the_single_transfer_status_line() {
         val source = homeScreen()
         assertTrue("英雄区消费单次传输投影", source.contains("SingleTransferStatus.heroLine(pickedBatch)"))
     }
 
-    /** #1784：已结束记录随下一次选择清理（评审 B1：各自回调内断言顺序，不靠全文包含；
-     *  评审 AP：清理在**登记成功之后**——登记失败时不得动原状态，所以顺序是 enqueue → clearSettled）。 */
+    /** 已结束记录在下一次选择登记成功之后清理（顺序必须为 enqueue → clearSettled）。 */
     @Test
     fun picking_again_clears_the_settled_records_first() {
         val main = mainActivity()
@@ -344,7 +330,7 @@ class SingleTransferStatusTest {
         assertTrue("文件入口存在", main.contains("filePickLauncher.launch(com.hawkeyexb.ppass.ui.SingleTransferFilePicker.intent())"))
     }
 
-    /** #1784：条件行只在原组内显隐、尊重系统减少动态效果——状态变化直接呈现，不加过渡动画。 */
+    /** 条件行在原组内直接显隐，不加过渡动画。 */
     @Test
     fun settings_and_hero_render_state_directly_without_transitions() {
         val source = homeScreen()
@@ -354,19 +340,12 @@ class SingleTransferStatusTest {
     }
 
     /**
-     * #1799：设置组里可点的行给标准 button 语义（role = Role.Button，TalkBack 报「按钮」）；
-     * 账目行（onClick = null）保持不可点——MOB-100：有雪佛龙却点不动比没有更坏，这条防线不许松。
-     * 行高例外（UI-13：不套 ListItem 的量出理由）原样保留。
-     * 反证：可点行退回无 role 的 clickable、或把 clickable 提出条件分支（无条件挂上、回调传空），
-     * 第一条红；箭头或间距改成无条件显示，第二、三条红。
-     * #1881：CellRow 改按内容量宽后，尾部守卫统一用局部 `clickable = onClick != null`（remember 键也含它）；
-     * 「›」在并排与堆叠两个分支都要守——堆叠分支曾漏守卫（评审阻断项）。改断言保意图，不删测试。
+     * 设置可点行须带 Role.Button 语义且在并排/堆叠分支均受 `clickable = onClick != null` 守卫（账目行不可点且无箭头）。
      */
     @Test
     fun clickable_rows_carry_button_semantics_and_accounts_stay_inert() {
         val row = homeScreen().substringAfter("internal fun CellRow(").substringBefore("\n}\n")
-        // #1879 评审：断言拆开、各自可判红——role 挂在「onClick != null」守卫分支里，
-        // 不是「clickable 无条件挂上、回调传空」的假不可点。
+        // role 须挂在 `onClick != null` 守卫分支内（不许无条件挂 clickable 传空回调）。
         assertTrue(
             "可点行必须带 role = Role.Button，且 clickable 只在 onClick != null 分支里",
             row.contains(".let { if (onClick != null) it.clickable(role = Role.Button, onClick = onClick) else it }"),

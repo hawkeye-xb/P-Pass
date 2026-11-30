@@ -1,9 +1,4 @@
-// UPD-02: HTTP Range 断点续传的计划与协议行为锁。
-//  - ResumePlan：0/负 → 不发 Range；N>0 → "bytes=N-"。
-//  - 206 = 服务端接受断点 → 追加在残包后面；
-//  - 200 = 服务端不理会 Range → 截断从头来（不许把残包当前缀）；
-//  - 416 = 残包与远端对不上 → 删残包、摘 Range、完整重试一次，再 416 就如实报。
-//  - UPD-19: 206 的 Content-Range 起点 ≠ 残包长度 → 同 416 处理（不许错位拼接）。
+// HTTP Range 断点续传计划与状态码契约测试（206 续传/起点校验、200 截断重来、416 删包完整重试）。
 package com.hawkeyexb.ppass.update
 
 import java.io.ByteArrayInputStream

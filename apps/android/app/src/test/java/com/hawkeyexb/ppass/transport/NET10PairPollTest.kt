@@ -1,7 +1,4 @@
-// NET-10 (#128): the phone-side pairing state machine — submit ≠ wait.
-// A scripted PairRpc plays the desktop; kotlinx-coroutines-test virtual
-// time plays the owner's minutes, so the 1 s cadence and the desktop-sent
-// deadline are asserted exactly, without sleeping.
+// Phone-side pairing state machine tests using virtual time and a scripted PairRpc.
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.proto.Hello
@@ -38,9 +35,9 @@ class NET10PairPollTest {
         val caps: List<String>? = listOf("thumbnail.v1", PAIR_STATUS_CAPABILITY),
         val submit: () -> Resp,
         val status: (atMs: Long) -> PairStatusReply,
-        /** #1118: the desktop's answer to pair.confirm (default: the code matched → accepted + cB). */
+        /** Answer to `pair.confirm` (defaults to matched/accepted + cB). */
         val confirm: (PairConfirmRequest) -> Resp = { ok(ProtoJson.encodeToJsonElement(PairStatusReply.serializer(), PairStatusReply(state = "accepted", accepted = PairAccepted("Home PC", "e".repeat(32)), confirmB = "cb".repeat(32)))) },
-        /** #1264: what the desktop does to the hello instead of answering (e.g. close at the handshake). */
+        /** Action for `hello` instead of answering (e.g., handshake close). */
         val helloThrows: (() -> Nothing)? = null,
     ) : PairRpc {
         val calls = mutableListOf<Pair<String, Long>>()
@@ -80,7 +77,7 @@ class NET10PairPollTest {
         ),
     )
     private fun pending() = PairStatusReply(state = "pending")
-    /** #1118: the owner has typed the code — the desktop's pake_b is out. */
+    /** 主人已输码，桌面发出 pake_b。 */
     private fun pendingWithPakeB() = PairStatusReply(state = "pending", pakeB = "bb".repeat(33))
 
     /** 验收：主人隔 60 s 才输码 → 经 1 s 轮询走到 pake_b → pair.confirm → accepted，全程无失败。 */
@@ -98,7 +95,7 @@ class NET10PairPollTest {
         assertEquals("t", req.token)
     }
 
-    /** 死因 1：主人拒绝 → Denied(DENIED)，下一次轮询即出结果（#1072：v2 的 denied 不带任何文案 key）。 */
+    /** 主人拒绝 → Denied(DENIED)，v2 拒绝不带文案 key。 */
     @Test
     fun ownerDeny_isItsOwnBranch() = runTest {
         val desk = FakeDesk(this, submit = { queued() }, status = { at ->
@@ -125,10 +122,7 @@ class NET10PairPollTest {
         assertEquals(1, desk.calls.count { it.first == Methods.PAIR_REQUEST })
     }
 
-    /**
-     * #1219 V3：桌面重启后手里没了这条申请，#1122 准入在握手时就用 401 关掉连接，手机收不到 not_found——
-     * 同义，第一次就判 DesktopRestarted，不等满失败次数报「连不上」。
-     */
+    /** 桌面重启后准入在握手时以 401 关闭连接：立即判 DesktopRestarted，不等满失败次数。 */
     @Test
     fun desktopRestart_closedWithNotPaired_isDesktopRestarted() = runTest {
         val desk = FakeDesk(this, submit = { queued() }, status = { at ->
@@ -139,7 +133,7 @@ class NET10PairPollTest {
         assertEquals(1, desk.calls.count { it.first == Methods.PAIR_REQUEST })
     }
 
-    /** #1219 V3：pair.confirm 那一拍被 401 关掉，同样是申请已失效。 */
+    /** pair.confirm 阶段被 401 关闭同样判为申请失效。 */
     @Test
     fun confirmClosedWithNotPaired_isDesktopRestarted() = runTest {
         val desk = FakeDesk(
@@ -151,11 +145,7 @@ class NET10PairPollTest {
         assertEquals(PairVerdict.DesktopRestarted, awaitPairVerdict(desk, "t", "d", FakeCeremony()))
     }
 
-    /**
-     * #1264：二维码已过期 / 已关掉——还没提交申请，电脑就在握手时用 401 关掉连接（#1122 准入）。
-     * 这是「码失效了，刷新再扫」，不是网络问题，也不是电脑主人拒绝；不发 pair.request。
-     * 反证：去掉 hello 处的 pairWindowClosed 判断 ⇒ 落到 Unreachable，这条红。
-     */
+    /** 二维码过期或配对窗关闭（hello 握手被 401 关闭）→ 立即判码失效且不发 pair.request。 */
     @Test
     fun helloClosedWithNotPaired_isQrExpired() = runTest {
         val desk = FakeDesk(
@@ -172,7 +162,7 @@ class NET10PairPollTest {
         assertFalse("码失效不是「电脑说不」", (outcome as PairOutcome.Refused).ownerSaidNo)
     }
 
-    /** #1264：hello 刚放行、提交那一拍码恰好到期（新连接被 401 关掉），同样是码失效。 */
+    /** hello 放行后提交瞬间二维码到期（被 401 关闭），同样判码失效。 */
     @Test
     fun submitClosedWithNotPaired_isQrExpired() = runTest {
         val desk = FakeDesk(
@@ -183,7 +173,7 @@ class NET10PairPollTest {
         assertEquals(PairVerdict.Denied(PairRefusal.QR_EXPIRED), awaitPairVerdict(desk, "t", "d", FakeCeremony()))
     }
 
-    /** #1264 反面：hello 被别的关闭码关掉、或真连不上，仍是「连不上」。 */
+    /** hello 被非 401 关闭码关闭或真断连仍按「连不上」处理。 */
     @Test
     fun helloOtherFailure_staysNetworkFailure() = runTest {
         for (thrown in listOf(PeerClosedException("d".repeat(64), 0), DaemonUnreachableException("no answer"))) {
@@ -193,7 +183,7 @@ class NET10PairPollTest {
         }
     }
 
-    /** #1219 V3 反面：别的关闭码（不是「未配对」）仍按连不上计数，不误报成「电脑重启了」。 */
+    /** 非「未配对」关闭码按断连计数，不误报「电脑重启」。 */
     @Test
     fun otherCloseCode_staysNetworkFailure() = runTest {
         val desk = FakeDesk(this, submit = { queued() }, status = {
@@ -260,8 +250,7 @@ class NET10PairPollTest {
         assertTrue(desk.statusTimes().isEmpty())
     }
 
-    /** 10-29 B13：手机没有文案的拒绝原因 → 屏幕只说「错误代码：generic」，原始 reason 随结果带出去写日志。
-     *  反证：提交被拒时不保留原始 reason ⇒ wireReason 为 null，这条红。 */
+    /** 手机未识别的拒绝原因在屏幕上只显示通用错误代码，原始 reason 留作写日志。 */
     @Test
     fun unknownRefusal_keepsTheRawReasonForTheLog() = runTest {
         val desk = FakeDesk(
@@ -282,7 +271,7 @@ class NET10PairPollTest {
         assertEquals(PairVerdict.Accepted(accepted), awaitPairVerdict(desk, "t", "d", FakeCeremony()))
     }
 
-    /** #1118：旧桌面按旧同步形状回了 PairAccepted——它没验过验证码，不算加入，按「桌面过旧」处理。 */
+    /** 旧桌面返回无验证码校验的同步 PairAccepted，按「桌面过旧」拒绝。 */
     @Test
     fun legacyBlockingReply_neverCheckedACode_isNotAJoin() = runTest {
         val desk = FakeDesk(this, caps = null, submit = {
@@ -291,13 +280,13 @@ class NET10PairPollTest {
         assertEquals(PairVerdict.DesktopTooOld, awaitPairVerdict(desk, "t", "d", FakeCeremony()))
     }
 
-    /** 屏幕映射：每个死因一条独立出口；自行失效的不说「电脑拒绝了」；桌面太旧走「需要更新电脑端」（#1072）。 */
+    /** 屏幕映射：每个死因独立出口；桌面过旧走「需要更新电脑端」。 */
     @Test
     fun everyCause_mapsToItsOwnScreen() {
         val join = { a: PairAccepted -> Pairing("n", "t", a.storageDeviceName, 1L, a.pairingId) }
         val joined = PairVerdict.Accepted(accepted).toOutcome(join)
         assertTrue(joined is PairOutcome.Joined)
-        // 10-29 B6：只有电脑上点了「拒绝」才是「电脑拒绝」；配对码无效 / 已用归「加入失败」。
+        // 仅电脑端显式点「拒绝」才显示「电脑拒绝」，配对码无效/已用归「加入失败」。
         val denied = PairVerdict.Denied(PairRefusal.DENIED).toOutcome(join) as PairOutcome.Refused
         assertEquals(PairRefusal.DENIED, denied.cause)
         assertTrue("DENIED is the computer saying no", denied.ownerSaidNo)
@@ -315,10 +304,10 @@ class NET10PairPollTest {
         assertEquals(PairOutcome.NeedsUpdate(OutdatedSide.PHONE), PairVerdict.NeedsUpdate(OutdatedSide.PHONE).toOutcome(join))
         val failed = PairVerdict.Unreachable("java.io.IOException: x").toOutcome(join)
         assertTrue(failed is PairOutcome.Failed)
-        // #1264：诊断原文只进日志，失败页上没有可显示的附注。
+        // 诊断原文仅记日志，不显示在失败页上。
         assertEquals("java.io.IOException: x", (failed as PairOutcome.Failed).diagnostic)
         assertEquals(PairFailure.UNREACHABLE, failed.kind)
-        // #1118: a wrong code / a missing desktop proof is a refusal the desktop owner did not choose.
+        // A wrong code / a missing desktop proof is a refusal the desktop owner did not choose.
         for ((verdict, cause) in listOf(
             PairVerdict.CodeWrong to PairRefusal.CODE_WRONG,
             PairVerdict.ProofFailed to PairRefusal.PROOF_FAILED,

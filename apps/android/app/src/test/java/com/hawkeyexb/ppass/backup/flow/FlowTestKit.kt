@@ -1,4 +1,4 @@
-// ARCH-13 (#417) → #413: 逐张循环契约测试用的假端口。全部在 kotlinx-coroutines-test 的虚拟时间里跑。
+// 逐张循环契约测试用假端口（在虚拟时间中运行）。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.FakeMedia
@@ -37,7 +37,7 @@ class FakeDelivery : ItemDelivery {
     /** 结局之前的进度脚本（可挂起、可在虚拟时间里 delay）；默认什么都不报。 */
     var progress: suspend (DeliveryRequest, (Long) -> Unit) -> Unit = { _, _ -> }
 
-    /** #1272：桌面上已有的内容 hash。 */
+    /** 桌面上已有的内容 hash。 */
     val alreadyOnDesktop = mutableSetOf<String>()
 
     val deliveredMediaIds get() = requests.map { it.details.snapshot.mediaId }
@@ -52,7 +52,7 @@ class FakeDelivery : ItemDelivery {
             throw c
         }
         progress(request, onProgress)
-        // #1272：桌面已有同内容（按哈希去重）时 offer 回复就是完成，一个字节没发。
+        // 桌面哈希命中时 offer 回复直接完成（零字节传输）。
         if (request.contentHash !in alreadyOnDesktop) onProgress(request.details.sizeBytes)
         val next = script.removeFirstOrNull() ?: { r -> confirmed(r) }
         return next(request)
@@ -81,13 +81,13 @@ class FakeForeground(private val control: FlowControl) : ForegroundLease {
     var grant = true
     var held = false
 
-    /** #413：受阻原因不是闸门——每次 acquire 都真的调一次 startForegroundService；成功就清掉原因。 */
+    /** 受阻原因不是闸门：每次 acquire 都真实请求 FGS，成功时清除受阻原因。 */
     var startForegroundServiceCalls = 0
 
-    /** #522：被拒时系统抛的异常（null = 服务没给结论，按旧的 START_REFUSED 记）。走生产的 [noteFgsRefusal]。 */
+    /** 被拒时系统抛出的异常（null 按 START_REFUSED 处理）。 */
     var refusal: Throwable? = null
 
-    /** #522：系统额度时钟上的「现在」（生产是 BOOT_COUNT + elapsedRealtime）。 */
+    /** 系统额度时钟当前时刻（对应生产 BOOT_COUNT + elapsedRealtime）。 */
     var bootNow: () -> BootInstant? = { null }
 
     override suspend fun acquire(): Boolean {
@@ -142,7 +142,7 @@ class FakeScheduler : WakeScheduler {
         constraintWakes += reason
     }
 
-    /** #522：每次登记的额度复位唤醒延迟（ms）。 */
+    /** 每次登记的额度复位唤醒延迟（ms）。 */
     val budgetResetWakes = mutableListOf<Long>()
     var budgetResetWakeCancels = 0
 
@@ -154,7 +154,7 @@ class FakeScheduler : WakeScheduler {
         budgetResetWakeCancels++
     }
 
-    /** #827：每次登记的续传哨兵延迟（ms）；撤掉的次数。 */
+    /** 每次登记的续传哨兵延迟（ms）及撤掉次数。 */
     val resumeSentinels = mutableListOf<Long>()
     var resumeSentinelCancels = 0
 
@@ -231,7 +231,7 @@ internal class FakeImporter(private val media: FakeMedia) : MediaImporter {
     /** 覆盖某张照片导入出来的 hash（模拟「中断期间被编辑、MediaStore 版本没跟上」）。 */
     val hashOverride = mutableMapOf<Long, String>()
 
-    /** 为真时导入结果记「拍摄地点被抹掉」（#843：没有位置权限）。 */
+    /** 为真时导入结果标记「拍摄地点被抹掉」。 */
     var locationRedacted = false
 
     override fun import(mediaId: Long, contentUri: String, dataPath: String?): ImportResult {
@@ -242,7 +242,7 @@ internal class FakeImporter(private val media: FakeMedia) : MediaImporter {
         return ImportResult.Imported(hashOverride[mediaId] ?: photo.hash, photo.size, byReference = true, locationRedacted = locationRedacted)
     }
 
-    /** #1272：选择器 URI 读不到的（被删 / 授权丢了）。 */
+    /** 选择器 URI 读不到的列表（已删或授权丢失）。 */
     val pickedUnreadable = mutableSetOf<String>()
     val pickedImported = mutableListOf<String>()
 
@@ -269,29 +269,20 @@ internal class Rig(
     openRound: String? = null,
     wakes: WakeScheduler? = null,
     separateIo: Boolean = false,
-    /** #1762：替换引擎看到的快照源（例如「目录授权失效」的假源）；导入侧仍读 [media] 的内容。 */
+    /** 替换引擎可见的快照源（导入仍读 [media]）。 */
     mediaOverride: com.hawkeyexb.ppass.backup.order.MediaSnapshotSource? = null,
-    /** #1762：替换范围闭包（folder 测试要放行 bit 62 的目录 bucket）。 */
+    /** 替换范围闭包（供目录测试放行 bit 62 目录 bucket）。 */
     inScopeOverride: ((bucketId: Long, dateAddedSec: Long) -> Boolean)? = null,
-    /**
-     * #1778：不替换范围闭包、只放宽相册集合（folder 测试放行 bit 62 的目录 bucket——FakeMedia 的
-     * scope 仍是相册段，镜像不会从主段重复输出）。与 [inScopeOverride] 互斥使用：给了 override 以它为准。
-     */
+    /** 放宽范围的相册集合（供目录测试放行 bit 62 bucket）；若同时给 [inScopeOverride] 则以前者为准。 */
     val inScopeBuckets: Set<Long> = emptySet(),
-    /** #1762：reconcile 轮的目录段对账入口（对位生产的 Composite.readFolderInScope）。 */
+    /** reconcile 轮的目录段对账入口。 */
     folderDiscovery: (() -> Sequence<com.hawkeyexb.ppass.backup.order.MediaSnapshot>)? = null,
-    /**
-     * #1762：注入 primary（MediaStore 段）的 [FakeMedia] 实例——mediaOverride 引用同一个实例时，
-     * 测试要在 Rig 构造前往里放照片（组合源测试用）。
-     */
+    /** 注入 primary [FakeMedia] 实例供组合源测试在构造前预填数据。 */
     primaryMedia: FakeMedia? = null,
 ) {
     val dispatcher = StandardTestDispatcher(test.testScheduler)
 
-    /**
-     * #900：[separateIo] 为 true 时 io 是另一个调度器——`withContext(io)` 真的让出写者（生产就是这样：
-     * 写者单线程、io 是 Dispatchers.IO），写者上排着的触发能插进来。默认与写者同一个，切换不挂起。
-     */
+    /** 为 true 时 io 使用独立调度器使 `withContext(io)` 真实让出写者。 */
     val io = if (separateIo) StandardTestDispatcher(test.testScheduler) else dispatcher
     val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val testScope = test
@@ -302,7 +293,7 @@ internal class Rig(
     val delivery = FakeDelivery()
     val control = FakeControl()
 
-    /** #1272：手选订单（内存版）；结束的行记在 [pickedSettled]。 */
+    /** 手选订单列表与已结算记录。 */
     val picked = InMemoryPickedStore()
     val pickedSettled = mutableListOf<String>()
     val foreground = FakeForeground(control).also { it.clock = { test.testScheduler.currentTime } }
@@ -315,21 +306,21 @@ internal class Rig(
     var missingOnDesktop: Set<String> = emptySet()
     var presenceCalls = 0
 
-    /** #1220：选路结果（false = 「仅 Wi‑Fi」下流量固定不到不计流量的网上）；每次调用记进 [netEvents]。 */
+    /** 选路结果（false 表示仅 Wi‑Fi 下无可用不计流量网络）；顺序记录在 [netEvents]。 */
     var routeOk = true
 
-    /** #1220：连桌面相关动作的先后（选路 / presence / 探测），钉住「先选路、后连桌面」。 */
+    /** 连桌面相关动作顺序（选路 / presence / 探测）。 */
     val netEvents = mutableListOf<String>()
 
-    /** #1005：引擎调 afterCycle（审计 outbox 冲刷）的次数。 */
+    /** afterCycle（审计 outbox 冲刷）调用次数。 */
     var afterCycles = 0
     var conditions = Conditions()
 
-    /** #762：非 null 时由它给条件（可以在第 N 次读取时抛异常，模拟一轮跑到一半的意外错误）。 */
+    /** 可选条件检查注入器（可用于模拟一轮半途异常）。 */
     var conditionsHook: (() -> Conditions)? = null
     var pid: PairingId? = PairingId("e1")
 
-    /** #459 / #1771：完整相册权限（false = 部分授权 / 没授权：「查不到」不能当「被删了」）。委托给来源替身。 */
+    /** 完整相册权限标志（false 表示部分/无授权）。 */
     var fullMediaAccess: Boolean
         get() = media.absenceTrusted
         set(value) {
@@ -337,26 +328,26 @@ internal class Rig(
         }
     val logs = mutableListOf<String>()
 
-    /** #522：系统额度时钟（开机序号 + elapsedRealtime）。引擎和假前台读同一个。 */
+    /** 系统额度时钟（引擎与假前台共用）。 */
     var boot: BootInstant? = null
 
-    /** #522：进程内「App 最近一次进入前台」（生产由 ForegroundWatcher 同步写入）。 */
+    /** 进程内 App 最近一次进入前台的时刻。 */
     var appForegroundAt: BootInstant? = null
 
-    /** #851：有位置权限（读得到原样字节）。 */
+    /** 是否具备位置权限以读取原样字节。 */
     var locationReadable = false
 
-    /** #851：桌面对 flow.supersede 的回答（可抛异常模拟不可达）；每次调用记进 [supersedeCalls]。 */
+    /** 桌面对 flow.supersede 的处理回调。 */
     var supersedeReply: suspend (oldHash: String, newHash: String) -> SupersedeOutcome = { _, _ -> SupersedeOutcome.Replaced }
     val supersedeCalls = mutableListOf<Triple<String, String, String>>()
 
-    /** #2063：目录来源是否全部可读（控制 SOURCE_UNAVAILABLE 自愈检查）。 */
+    /** 目录来源是否全部可读（控制 SOURCE_UNAVAILABLE 自愈检查）。 */
     var sourcesReadable = true
 
     init {
         foreground.bootNow = { boot }
         if (cursors) store.saveVolumeState(VolumeState(LEGACY_VOLUME, 0L, 0L, "v1"))
-        // AUDIT-07（#499）：预置「上一次进程被系统杀掉、留下未闭合的一轮」——引擎 start() 之前就有它。
+        // 预置上次进程被杀遗留的未闭合轮次。
         openRound?.let { store.openRound(it) }
     }
 
@@ -380,9 +371,7 @@ internal class Rig(
             if (inScopeOverride != null) {
                 inScopeOverride(bucket, added)
             } else {
-                // #1778：旧订单重算走引擎同一条 lookup——mediaOverride（组合源）在撤权时于门槛处抛
-                // SourceUnavailable，与生产 AndroidFlowRuntime 的 scopeTimeOf 同口径；stored 只作回退。
-                // [inScopeBuckets] 只放宽相册集合（folder 测试放行 bit 62 的目录 bucket），时间判定仍按当前来源重算。
+                // 旧订单时间重算走与生产相同的 lookup 路径（撤权抛 SourceUnavailable，stored 作回退）。
                 val source = mediaOverride ?: media
                 val scope = media.scope?.let { it + inScopeBuckets } ?: inScopeBuckets
                 val effectiveScope = com.hawkeyexb.ppass.backup.BackupScope(scope, media.since)

@@ -1,4 +1,4 @@
-// #1902：配对后优先引导开启自动备份，也可从相册或文件发起单次传输。
+// 配对后优先引导开启自动备份，也可从相册或文件发起单次传输。
 package com.hawkeyexb.ppass.ui
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer

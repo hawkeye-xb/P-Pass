@@ -1,7 +1,4 @@
-// T-050 drift check: decode the SAME insta snapshots that
-// crates/proto/tests/snapshots.rs asserts against. If the Rust wire
-// format and these Kotlin types ever disagree, this suite goes red on
-// the same commit that changed the shape.
+// Wire-format drift check against `crates/proto/tests/snapshots.rs` insta snapshots.
 package com.hawkeyexb.ppass.proto
 
 import java.io.File
@@ -81,7 +78,7 @@ class GoldenDriftTest {
         check("snapshots__pair_status_request", PairStatusRequest.serializer())
     @Test fun pairStatusReplyAccepted() =
         check("snapshots__pair_status_reply_accepted", PairStatusReply.serializer())
-    // #1118: code exchange — the new fields and the `failed` state.
+    // Code exchange fields and `failed` state.
     @Test fun pairRequestPake() = check("snapshots__pair_request_pake", PairRequest.serializer())
     @Test fun pairStatusReplyPakeB() =
         check("snapshots__pair_status_reply_pake_b", PairStatusReply.serializer())
@@ -121,7 +118,7 @@ class GoldenDriftTest {
     @Test fun flowSupersedeReplaced() = check("snapshots__flow_supersede_reply_replaced", FlowSupersedeReply.serializer())
     @Test fun flowSupersedeRefused() = check("snapshots__flow_supersede_reply_refused", FlowSupersedeReply.serializer())
 
-    // #890：Flow 逐张交付补齐的 golden（iOS PPassCore 读同一批文件）。
+    // Flow item-by-item delivery goldens.
     @Test fun helloPairedWithHealth() = check("snapshots__hello_paired_with_health", Hello.serializer())
     @Test fun helloHealthFreeBytesUnknown() = check("snapshots__hello_health_free_bytes_unknown", Hello.serializer())
     @Test fun flowFetchRequest() = check("snapshots__flow_fetch_request", FlowFetchRequest.serializer())
@@ -133,10 +130,10 @@ class GoldenDriftTest {
     @Test fun flowAuditAccepted() = check("snapshots__flow_audit_accepted", FlowAuditAccepted.serializer())
     @Test fun backupPresenceQuery() = check("snapshots__backup_presence_query", BackupPresenceQuery.serializer())
 
-    // ── #1070 protocol v2 ──────────────────────────
+    // ── protocol v2 ───────────────────────────────
     @Test fun respErrWithParams() = check("snapshots__resp_err_with_params", Resp.serializer())
     /**
-     * #1072: the v1 shim's `msg_key` exists only for pre-v2 phones; this phone dropped the field and
+     * The v1 shim's `msg_key` exists only for pre-v2 phones; this phone dropped the field and
      * must still read the shimmed refusal as "phone outdated" (never as a pairing or item verdict).
      */
     @Test fun respErrV1ShimFlow() = checkShim("snapshots__resp_err_v1_shim_flow")
@@ -178,7 +175,7 @@ class GoldenDriftTest {
         )
     }
 
-    /** #1122 / #1124: the Kotlin close-code registry is the Rust one, row for row. */
+    /** Close-code registry matches Rust row for row. */
     @Test
     fun closeCodesRegistryMatchesRust() {
         val rust = (goldenJson("snapshots__close_codes_registry") as kotlinx.serialization.json.JsonArray).map {
@@ -189,7 +186,7 @@ class GoldenDriftTest {
         assertEquals(rust, com.hawkeyexb.ppass.transport.DesktopCloseCodes.registry)
     }
 
-    /** #1072: the Kotlin SupersedeRefusal mirrors every `proto::SupersedeRefusal::as_str` wire string. */
+    /** SupersedeRefusal mirrors every `proto::SupersedeRefusal::as_str` wire string. */
     @Test
     fun supersedeRefusalsMatchRust() {
         val msgs = File(snapshotsDir.parentFile.parentFile, "src/msgs.rs").readText()
@@ -213,7 +210,7 @@ class GoldenDriftTest {
         assertEquals(3, resp.ver)
     }
 
-    /** #1070 envelope: a reply without version keys is a v1 desktop; a built request carries v2. */
+    /** Envelope: missing version keys indicates v1 desktop; built requests carry v2. */
     @Test
     fun envelopeVersionDefaults() {
         val old = ProtoJson.decodeFromString(Resp.serializer(), """{"id":"1","ok":true}""")

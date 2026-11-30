@@ -1,30 +1,5 @@
-// #130 第 1 层：手机端对**确定事件**发系统通知——只发「确定、不会自愈、用户能处理」的三类事件。
-//
-// 1. 配对失效：桌面明确回 not_authorized / not_paired（#466 的判据，事实源是
-//    `flowDeliveryPairingLoss`——投递、探测、前台心跳三处都往它里记，红卡也读它）。
-// 2. 相册权限被收回（含从「全部」降到「部分」）：`mediaAccessOf` 三档，任一次运行时对比上次看到的档位。
-// 3. 系统停止了后台备份：MOB-28 的中断事实（`BackupHealthState.interruptedUnacknowledged`），
-//    或电池优化被重新打开（`isIgnoringBatteryOptimizations` true → false）。
-//
-// 临时失败（桌面不在、网络、中继限流、重试中）和单张最终失败**不在这里**——#418 的决定不变，
-// `FlowEngine.fail()` 仍不发通知。
-//
-// ## 去重 / 复位（状态落盘，进程重启不重复发）
-//
-// 每类事件「状态变化时只发一次，恢复后复位」。判定是纯函数 [decideDefinitiveNotices]，
-// 上一次的状态存在 `definitive_notices.json`：
-// - 配对失效的去重键是**配对 id**。`flowDeliveryPairingLoss` 只在内存里，进程重启后
-//   `isLost` 会是 false——那不代表恢复。复位只有两种：本地没有配对了，或当前配对换了代号（重新扫码）。
-// - 相册权限记上次看到的档位：变差才发（FULL → PARTIAL / NONE，PARTIAL → NONE），回到 FULL 复位。
-//   从没记过（新装、升级上来）只记基线不发。
-// - 后台中断的去重键是 `detectedAt`（`recordInterrupted` 只在未确认时写，同一次中断它不变）；
-//   用户点了「恢复」（interruptedUnacknowledged = false）复位。电池优化记上次看到的值，只在 true → false
-//   且用户要后台备份（`AutoBackupPrefs.requested()`）时发；从没记过只记基线。
-//
-// ## 开关与通知权限
-//
-// 「需要处理时通知我」开关（NotifyOnFailurePrefs）和系统通知权限只挡**发出去**这一步，状态照常往前走：
-// 否则开关关着时发生过的事，会在用户打开开关那一刻一起补发。后台从不申请 POST_NOTIFICATIONS。
+// 确定事件系统通知：只发「配对失效 / 相册权限降级 / 后台备份被停」三类需用户处理的事件；
+// 状态落盘去重，通知开关与系统通知权限仅控制实际发送，后台从不申请 POST_NOTIFICATIONS。
 package com.hawkeyexb.ppass.backup
 
 import android.Manifest
@@ -45,54 +20,54 @@ import java.io.File
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
-/** 三类确定事件。每类一个通知 id（后发的替换先发的）。 */
+/** 三类确定事件，每类固定一个通知 id（后发替换先发）。 */
 enum class DefinitiveEvent { PAIRING_LOST, MEDIA_ACCESS_REVOKED, BACKGROUND_STOPPED }
 
-/** 一条要发的通知：事件 + 文案需要的那一点事实。 */
+/** 单条待发送的确定事件通知及文案所需事实。 */
 sealed class DefinitiveNotice(val event: DefinitiveEvent) {
     data object PairingLost : DefinitiveNotice(DefinitiveEvent.PAIRING_LOST)
 
-    /** [now] 是降到的那一档（PARTIAL 或 NONE）。 */
+    /** [now] 为降级后的档位（PARTIAL 或 NONE）。 */
     data class MediaAccessRevoked(val now: MediaAccess) : DefinitiveNotice(DefinitiveEvent.MEDIA_ACCESS_REVOKED)
 
-    /** [batteryOnly] = 只是电池优化被打开（没有 MOB-28 中断）。两者同时成立时按中断说。 */
+    /** [batteryOnly] 为 true 表示仅电池优化被打开（无其他调度中断）；两者并存时按中断表述。 */
     data class BackgroundStopped(val batteryOnly: Boolean) : DefinitiveNotice(DefinitiveEvent.BACKGROUND_STOPPED)
 }
 
-/** 这一次运行看到的事实（Android 侧查出来，纯函数只读它）。 */
+/** 运行时采集的确定事件输入事实（纯函数 [decideDefinitiveNotices] 只读它）。 */
 data class DefinitiveFacts(
-    /** 当前配对的代号；null = 没有配对。 */
+    /** 当前配对 id；null 表示未配对。 */
     val pairingId: String?,
-    /** 当前配对被桌面明确拒绝过（`flowDeliveryPairingLoss.isLost(当前 pairing id)`）。 */
+    /** 当前配对是否被桌面明确拒绝过（`flowDeliveryPairingLoss.isLost(pairingId)`）。 */
     val pairingLost: Boolean,
     val mediaAccess: MediaAccess,
-    /** 用户要后台备份（意图，不是此刻排没排上）。 */
+    /** 用户是否要求后台备份（意图状态，非此刻调度状态）。 */
     val backgroundRequested: Boolean,
-    /** MOB-28 的中断还没被用户确认时的 `detectedAt`；null = 没有未确认的中断。 */
+    /** 未被用户确认的调度中断时刻 `detectedAt`；null 表示无未确认中断。 */
     val interruptionDetectedAt: Long?,
     val batteryWhitelisted: Boolean,
-    /** #1272：「自动备份」规则开着。没开自动备份时照片权限变差是正常状态，不发通知。 */
+    /** 「自动备份」规则是否开启（关闭时相册权限降级属于常态，不发通知）。 */
     val autoBackupRuleOn: Boolean = true,
-    /** 本次是否还有可用备份来源；只在相册权限非完整时用于降级通知。 */
+    /** 本次是否仍有可用备份来源（仅在相册权限非完整时用于判定是否需要降级通知）。 */
     val hasUsableSource: Boolean,
 )
 
 @Serializable
 data class DefinitiveNoticeState(
-    /** 已为哪个配对 id发过「配对失效」。 */
+    /** 已为其发送过「配对失效」通知的配对 id。 */
     val notifiedLostPairingId: String? = null,
-    /** 上次看到的相册权限档位（MediaAccess.name）；null = 从没记过。 */
+    /** 上次观测到的相册权限档位（[MediaAccess.name]）；null 表示从未记录。 */
     val lastMediaAccess: String? = null,
-    /** 已为哪一次中断（detectedAt）发过「系统停止了后台备份」。 */
+    /** 已为其发送过「系统停止了后台备份」的中断时刻 `detectedAt`。 */
     val notifiedInterruptionAt: Long? = null,
-    /** 上次看到的电池优化豁免；null = 从没记过。 */
+    /** 上次观测到的电池优化豁免状态；null 表示从未记录。 */
     val lastBatteryWhitelisted: Boolean? = null,
 )
 
 data class DefinitiveDecision(
     val next: DefinitiveNoticeState,
     val post: List<DefinitiveNotice>,
-    /** 已恢复的事件：撤掉还挂着的旧通知。 */
+    /** 已恢复的事件：须撤回仍挂着的旧通知。 */
     val cancel: Set<DefinitiveEvent>,
 )
 
@@ -102,15 +77,13 @@ private fun rankOf(access: MediaAccess): Int = when (access) {
     MediaAccess.NONE -> 0
 }
 
-/** 纯判定：上一次的状态 + 这一次的事实 → 新状态、要发的、要撤的。 */
+/** 纯判定：结合上次状态与本次事实，输出新状态、待发通知与待撤通知。 */
 fun decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: DefinitiveFacts): DefinitiveDecision {
     val post = mutableListOf<DefinitiveNotice>()
     val cancel = mutableSetOf<DefinitiveEvent>()
     val paired = facts.pairingId != null
 
-    // 1. 配对失效：键是 pairing id。换了代号才复位；isLost 变 false（进程重启）不算恢复。
-    // #1119：没有配对（facts.pairingId == null）**不**复位——被拒即清理会把配对删掉，这条通知正是留给用户的提示，
-    // 不能在下一次评估时因为「没配对了」就被撤掉；重新配对出新的代号时再复位、撤掉。
+    // 配对失效以 pairingId 去重；被拒清理删配对后仍保留已发记录，直到重新配出新 pairingId 才复位撤销。
     var notifiedLostPairingId = prev.notifiedLostPairingId
     if (notifiedLostPairingId != null && facts.pairingId != null && notifiedLostPairingId != facts.pairingId) {
         notifiedLostPairingId = null
@@ -122,7 +95,6 @@ fun decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: DefinitiveFacts)
         cancel -= DefinitiveEvent.PAIRING_LOST
     }
 
-    // 2. 相册权限：变差才发，回到 FULL 复位；没有基线只记不发；没配对时只记（没有要备份的东西）。
     val lastAccess = prev.lastMediaAccess?.let { name -> MediaAccess.entries.firstOrNull { it.name == name } }
     if (lastAccess != null && rankOf(facts.mediaAccess) < rankOf(lastAccess) && paired && facts.autoBackupRuleOn && !facts.hasUsableSource) {
         post += DefinitiveNotice.MediaAccessRevoked(facts.mediaAccess)
@@ -131,7 +103,6 @@ fun decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: DefinitiveFacts)
         cancel += DefinitiveEvent.MEDIA_ACCESS_REVOKED
     }
 
-    // 3. 后台被停：中断按 detectedAt 去重；电池优化只在 true → false 且用户要后台备份时发。
     val interruptionAt = facts.interruptionDetectedAt?.takeIf { facts.backgroundRequested }
     val newInterruption = interruptionAt != null && interruptionAt != prev.notifiedInterruptionAt
     val batteryReenabled = prev.lastBatteryWhitelisted == true && !facts.batteryWhitelisted && facts.backgroundRequested
@@ -154,7 +125,7 @@ fun decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: DefinitiveFacts)
     )
 }
 
-/** 落盘（tmp+rename，与 BackupHealthPrefs 同款）。 */
+/** 确定事件去重状态落盘存储（tmp+rename 原子替换）。 */
 class DefinitiveNoticeStore(private val dir: File) {
     private val file = File(dir, "definitive_notices.json")
     private val json = Json { ignoreUnknownKeys = true }
@@ -175,15 +146,15 @@ class DefinitiveNoticeStore(private val dir: File) {
     }
 }
 
-/** 发送边界（Android 侧是 [SystemDefinitiveEventNotifier]，JVM 测试用 fake）。 */
+/** 系统通知发送边界（Android 侧走系统实现，JVM 单测注入 fake）。 */
 interface DefinitiveEventNotifier {
-    /** 「需要处理时通知我」开关开着，且系统允许本 App 发通知。 */
+    /** 「需要处理时通知我」开关开启且系统允许本 App 发通知。 */
     fun enabled(): Boolean
     fun post(notice: DefinitiveNotice)
     fun cancel(event: DefinitiveEvent)
 }
 
-/** 读状态 → 判定 → 先落盘，再 best-effort 发/撤。状态推进不看开关。 */
+/** 先落盘状态推进再尽力发送系统通知，确保开关关闭时状态不积压补发。 */
 class DefinitiveEventMonitor(
     private val store: DefinitiveNoticeStore,
     private val notifier: DefinitiveEventNotifier,
@@ -199,15 +170,12 @@ class DefinitiveEventMonitor(
     }
 
     private companion object {
-        /** 启动线程、Worker、前台、配对失效订阅可能同时评估——进程内串行（本 App 单进程）。 */
+        /** 启动线程、Worker、前台与配对失效订阅可能并发评估，进程内串行化保证状态单调。 */
         val LOCK = Any()
     }
 }
 
-/**
- * MOB-94 的相册权限三档生产查询点（MainActivity 与这里共用）。
- * `imagesGranted` 取主相册权限——API 33+ 是 READ_MEDIA_IMAGES，更低版本是 READ_EXTERNAL_STORAGE。
- */
+/** 相册权限三档生产查询点（API 33+ 查 `READ_MEDIA_IMAGES`，低版本查 `READ_EXTERNAL_STORAGE`）。 */
 fun currentMediaAccess(context: Context): MediaAccess = mediaAccessOf(
     imagesGranted = ContextCompat.checkSelfPermission(
         context,
@@ -219,7 +187,7 @@ fun currentMediaAccess(context: Context): MediaAccess = mediaAccessOf(
     sdkInt = Build.VERSION.SDK_INT,
 )
 
-/** 这一次运行的事实。阻塞（读文件 + binder），调用方放到非主线程。 */
+/** 采集本次运行的确定事件事实（含阻塞文件读取与 binder 调用，须在非主线程调用）。 */
 internal fun definitiveFactsOf(context: Context): DefinitiveFacts {
     val dir = context.filesDir
     val pairing = PairingStore(dir).load()
@@ -229,7 +197,7 @@ internal fun definitiveFactsOf(context: Context): DefinitiveFacts {
     val autoRuleOn = autoBackupRulePrefs(context).enabled()
     val hasUsableSource = if (pairing != null && autoRuleOn && mediaAccess != MediaAccess.FULL) {
         val store = BackupScopeStore(context, pairing.daemonNodeId)
-        // 目录仍登记不代表仍有授权；轻查根目录，不枚举素材。
+        // 轻查根目录确认当前 SAF 授权仍有效，不递归枚举素材。
         val readableFolders = FolderAccess.registry(context).allRecords().filter { folder ->
             runCatching { SafFolderTree(context, Uri.parse(folder.treeUri)).checkReadable() }.isSuccess
         }.mapTo(HashSet()) { it.bucketId }
@@ -255,10 +223,7 @@ internal fun definitiveFactsOf(context: Context): DefinitiveFacts {
     )
 }
 
-/**
- * #130 第 1 层的唯一评估入口：进程启动、Worker 唤醒、App 进前台、配对失效被记下时都调它。
- * 幂等；任何异常都吞掉（通知是补充渠道，App 内红卡 / 引导卡才是状态真相）。
- */
+/** 进程启动、Worker 唤醒、回前台及配对失效时幂等评估确定事件，吞掉发送异常。 */
 fun evaluateDefinitiveEvents(context: Context) {
     val app = context.applicationContext
     runCatching {

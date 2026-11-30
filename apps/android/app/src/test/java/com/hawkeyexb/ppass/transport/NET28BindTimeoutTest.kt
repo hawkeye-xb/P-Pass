@@ -1,13 +1,5 @@
-// NET-28 (#454): a hung endpoint bind must end the pairing wait with a
-// distinguishable failure instead of spinning forever.
-//
-// The fake bind blocks its THREAD (CountDownLatch.await), not just its
-// coroutine: that is what the #454 thread dump shows (a JVM thread stuck in
-// a native syscall inside uniffi's synchronous poll), and it is the case a
-// plain `withTimeout { bind() }` cannot interrupt. A fake built on delay()
-// or awaitCancellation() would pass against that broken fix too.
-//
-// @Test(timeout) keeps a regression red instead of hanging the suite.
+// Bounded single-flight timeout test for a hung native endpoint bind (blocking its thread via CountDownLatch);
+// `@Test(timeout)` guards against hanging regressions.
 package com.hawkeyexb.ppass.transport
 
 import java.util.concurrent.CountDownLatch
@@ -60,10 +52,10 @@ class NET28BindTimeoutTest {
         val failed = outcome as PairOutcome.Failed
         val reason = failed.diagnostic
         assertTrue(reason, reason.contains("EndpointBindTimeoutException"))
-        // Distinguishable from "cannot reach the computer" (UX-11's failure) — in the log (#1264).
+        // Distinguishable in the log from "cannot reach the computer".
         assertFalse(reason, reason.contains("DaemonUnreachableException"))
         assertTrue(reason, reason.contains("not the computer"))
-        // #1264: the exception text never reaches the trouble screen (tokens.json rule 10); it is the
+        // The exception text never reaches the trouble screen; it is the
         // plain "can't connect" page (10-29 B7), not the not-a-code / needs-update pages.
         assertEquals(PairFailure.UNREACHABLE, failed.kind)
     }

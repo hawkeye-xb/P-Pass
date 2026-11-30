@@ -1,10 +1,4 @@
-// #793: 用户在系统任一层（「安装未知应用」授权页 / 「不允许此来源」门 / 安装确认页）离开，
-// App 都要如实回到「可以安装」，不许停在「正在安装…」。
-//
-// 本质：系统弹窗的结果 App 必须如实反映。标准做法（Android 官方）：
-//  1. 提交安装会话前先查 canRequestPackageInstalls()，没有授权先带去授权页；
-//  2. 回到前台时对账「正在安装」：以系统安装会话为准——会话已不存在、仍无回执 = 这次没装；
-//     会话还在就继续等（#828，见 UPD828InstallSessionTruthTest）。
+// 提交安装会话前检查授权并跳转授权页，回到前台对账系统安装会话：会话已不存在且无回执时退回「可以安装」。
 package com.hawkeyexb.ppass.update
 
 import java.io.File
@@ -17,10 +11,7 @@ class UPD793InstallReturnTest {
     private val ready = UpdateUiState.ReadyToInstall("0.9.12")
     private val installing = UpdateUiState.Installing("0.9.12")
 
-    /**
-     * 反证：去掉 ReconcileInstalling 分支（= 回到前台不对账）→ 第一条红：
-     * 这正是 #793 的现场——会话没了、回执不来，界面一直「正在安装」。
-     */
+    /** 缺少 ReconcileInstalling 分支时，会话消失且无回执会导致界面卡在「正在安装」。 */
     @Test
     fun comingBackWhileInstallingWithTheSessionGoneIsReconciled() {
         assertEquals(ResumeInstallAction.ReconcileInstalling, resumeInstallAction(installing, false, true, false))

@@ -1,6 +1,4 @@
-// #1119 被拒即清理：每一条信号路径（探测 / 投递 / 前台心跳）→ 记失效 → PairingRejectionCleanup → 断开清单。
-// 用真的 store、真的 DaemonDesktopProbe / applyHeartbeatOutcome / FlowDeliveryPairingLoss.record、真的清单执行器；
-// 唯一的替身是对端（FlowReceiptClient / Resp）与运行时记账（DisconnectRuntime）。
+// 被拒即清理端到端测试：各信号入口记失效后经 PairingRejectionCleanup 执行断开清单（被动清理不发 device.unpair）。
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.Screen

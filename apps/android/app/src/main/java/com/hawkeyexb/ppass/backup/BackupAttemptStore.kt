@@ -1,6 +1,4 @@
-// MOB-02（2026-08-11 用户定稿）§五：失败重试计数——连续失败次数落盘。
-// 成功或放弃本轮时 reset（下一个触发事件 ②③④ 天然就是新一轮重试）。
-// tmp+rename 崩溃安全（WatermarkStore 同款），损坏读 0。
+// 连续失败重试计数持久化（tmp+rename 写入，损坏读 0，成功或放弃本轮时清零）。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.io.atomicReplace

@@ -1,19 +1,4 @@
-// MOB-92（2026-09-20 验收人真机）：
-//
-//   macOS 选 7 个相册 → 断开 → 连 Windows 选 2 个 → 断开 → 连回 macOS
-//
-// 回到 macOS 拿到的是给 Windows 选的那 2 个。验收人原话：
-//
-// > 这对应不上吧？这账本有问题吧，不是说好了这些信息状态保留吗？
-//
-// 根因：交付账本按桌面分（files/flow-state/<daemonNodeId>/），范围不分
-// ——一个写死的全局 `backup_scope`。而 MOB-87 新增的「连回旧电脑就直接
-// 回首页」看到「范围非空」就放行，于是用户连重选的机会都没有，**静默用着
-// 错的范围开始备份**。
-//
-// 本仓没有 Robolectric，SharedPreferences 在 JVM 侧跑不起来，所以判据提成
-// 纯函数在这里钉边界（同 flowReuploadNoticeCount / externalDeleteNotice 的
-// 惯例），接线由 MOB92ScopeWiringTest 的源文本门禁守。
+// 按桌面隔离备份范围的纯函数契约测试（避免切换电脑后再切回时误用另一台桌面的备份范围）；接线门禁见 MOB92ScopeWiringTest。
 package com.hawkeyexb.ppass.backup
 
 import com.hawkeyexb.ppass.backup.BackupScopeStore.Companion.Adoption

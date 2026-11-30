@@ -1,7 +1,5 @@
-// #459（MOB-116）：order 的 `source_missing` 由对账轮入口按 MediaStore 差集写——原图删了打 1、同一媒体回来清 0，
-// 「已确认且原图还在」（countConfirmedPresent，英雄区 m 的兜底口径）随之下降 / 恢复。
-// 边界：部分授权 / 没授权、相册被取消选中、挪到范围外相册、MediaStore 读不出来、用户跳过、已记「源已删」的行——
-// 一律不能被误判成 source_missing。真实 FlowEngine + InMemoryOrderStore + FakeMedia。每条附反证。
+// 对账轮 `source_missing` 标记与边界测试：原图删/恢复同步标清、`countConfirmedPresent` 联动，
+// 以及部分授权、取消选中、移至他处、null 游标、跳过/源已删行不误标。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.folder.CompositeMediaSnapshotSource
@@ -49,7 +47,7 @@ class C459SourceMissingTest {
         assertEquals(OrderState.CONFIRMED, rig.state(2))
         assertEquals(1L, rig.store.countConfirmedPresent(setOf(7L)))
         assertEquals("「最近成功」不因删原图而变", lastSuccess, rig.store.lastConfirmedAtMs())
-        // 待办还没算出来时英雄区退回 order 表的口径：m 不能比 n 大（#401 的闪现来源之一）。
+        // 待办未算出时英雄区退回 order 表口径：m 不得大于 n。
         val p = FlowProjection.of(rig.store, LoopStatus(), rig.control, setOf(7L), inScopeTotal = 1L, remaining = null)
         assertEquals(1L, p.done)
         assertTrue(rig.logs.any { it.startsWith("source_missing: marked 1 cleared 0") })
@@ -73,10 +71,7 @@ class C459SourceMissingTest {
         rig.close()
     }
 
-    // 部分授权 / 没授权：看不见 ≠ 被删。不打也不清。
-    // #1771：门控已从 FlowEngine 全局下沉到 existingIds（MediaStore 侧自己回答「不知道」）——这条用例走的
-    // 是「来源回答不知道 → 整步什么都不写」的同一路径。
-    // 反证：去掉 reconcileSourcePresence 对 plan == null 的早退（把 null 当空集）→ #2 被打上标记，红。
+    // 部分授权/未授权下 existingIds 返回 null，整步不写也不清。
     @Test
     fun `without full media access absence proves nothing - no mark and no clear`() = runTest {
         val rig = backedUp()
@@ -149,8 +144,7 @@ class C459SourceMissingTest {
         rig.close()
     }
 
-    // 用户跳过的、已记「源已删」的行不碰：只看 CONFIRMED，且 #390 横幅的确认水位（按 updated_at）不被搅动。
-    // 反证：sourcePresencePlan 不按 CONFIRMED 过滤、setSourceMissing 又改 updated_at → 已确认过的横幅张数回来，红。
+    // 用户跳过与已记「源已删」的行不碰，也不搅动横幅水位 updated_at。
     @Test
     fun `skipped and already-settled source-missing rows are left alone`() = runTest {
         val rig = backedUp()
@@ -191,9 +185,9 @@ class C459SourceMissingTest {
 
     private fun Rig.unrecoverableAudits() = store.pendingAudit(100).filter { it.payload["disposition"] == "UNRECOVERABLE" }
 
-    // ---------------------------------------------------------------- #1771：缺席可信度按来源判定
+    // ---------------------------------------------------------------- 缺席可信度按来源独立判定
 
-    /** #1771：目录来源替身——独立于相册的 [FakeMedia]（缺席可信度可单独切换），ID 用 bit 62 命名空间。 */
+    /** 目录来源替身（ID 落 bit 62 命名空间），缺席可信度可独立切换。 */
     private class FakeFolderSource(private val media: FakeMedia) : MediaSnapshotSource by media
 
     /** 目录段的一张照片（mediaId / bucketId 都落在 bit 62 命名空间）。 */
@@ -311,9 +305,7 @@ class C459SourceMissingTest {
         rig.close()
     }
 
-    // 桌面缺 + 原图也删了：意图来源 MOB-87 卡面「对账边界」第 6 条（已退役卡片，git 历史 8917fa05 可查；与 #415 裁决 2 一致）——
-    // 标 UNRECOVERABLE、只落审计事实、**不提示**：不补传、不建新行、不进「无法恢复」横幅。
-    // 反证：去掉 runRemotePresence 按 order.sourceMissing 分流的那一支 → 新建一行、取件记「源已删」、横幅 1 张，红。
+    // 桌面缺 + 原图也删了：仅落 UNRECOVERABLE 审计（不补传、不建行、不进「无法恢复」横幅）。
     @Test
     fun `a marked photo the desktop lost is audited as unrecoverable and never reaches the banner`() = runTest {
         val rig = backedUp()

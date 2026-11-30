@@ -13,11 +13,7 @@ import org.junit.Test
 import java.io.File
 
 /**
- * #1353（产品负责人 2026-11-04 三星验收）：
- * 1. 已是「部分照片」时开自动备份不再申请权限（拒绝两次后 READ_MEDIA_IMAGES 是 USER_FIXED，系统不再弹框），
- *    直接打开本 App 的系统设置页；回到前台按真实权限现算，只接一次（同 iOS）。
- * 2. 不再弹「已把你允许的 N 张传到电脑…」：弹出时照片还没传。
- * 3. 手选结果行不再保留已废除的送达文案（#1459：全部送达后不显示结果句，只保留失败句）。
+ * 开启自动备份时的路由（按当前范围与权限/rationale 决定选范围 / 申请 / 去设置）与相关状态接线测试。
  */
 class RuleEnableWhenPartialTest {
     private val main by lazy { File("src/main/java/com/hawkeyexb/ppass/MainActivity.kt").readText() }
@@ -27,11 +23,7 @@ class RuleEnableWhenPartialTest {
     private val folderOnlyScope = ScopeRead.Saved(setOf(FOLDER_ID_FLAG or 3L))
     private val noScope = ScopeRead.NeverSaved
 
-    /**
-     * #1794：开关按范围实际需不需要相册判断，不再一律要完整相册权限。
-     * 产品口径：只有从未保存过范围才首次引导；保存过任何值（包括空集）都是明确选择，off→on 只开关、不跳页。
-     * 反证：把保存过空集当回 ChooseScope，或允许只读文件夹直接开，对应断言红。
-     */
+    /** 开关按范围是否实际需要相册判断；仅从未保存过范围时首次引导去选范围，保存过空集也算明确选择。 */
     @Test
     fun scope_decides_whether_album_permission_is_needed_at_all() {
         assertEquals("从未保存过范围：首次引导进范围页选来源", RuleEnableRoute.ChooseScope, ruleEnableRoute(MediaAccess.NONE, canPrompt = false, noScope, folderCount = 0))
@@ -41,11 +33,7 @@ class RuleEnableWhenPartialTest {
         assertEquals("已有文件夹 + 相册：仍按权限走", RuleEnableRoute.Request, ruleEnableRoute(MediaAccess.NONE, canPrompt = false, ScopeRead.Saved(setOf(7L)), folderCount = 1))
     }
 
-    /**
-     * 产品负责人 2026-11-04 改定（Android 官方做法）：部分权限下先看系统还肯不肯弹框——
-     * 肯弹（rationale=true）→ 照旧申请，用户在框里能选「全部允许」；被锁（rationale=false）→ 去系统设置。
-     * 反证：部分权限一律走 Settings（不看 canPrompt），rationale=true 那条红。
-     */
+    /** 部分权限下若系统仍允许弹窗（rationale=true）则先申请，被永久拒绝（rationale=false）再引导去系统设置。 */
     @Test
     fun partial_access_requests_while_the_system_still_prompts_and_goes_to_settings_once_locked() {
         assertEquals(RuleEnableRoute.Request, ruleEnableRoute(MediaAccess.PARTIAL, canPrompt = true, albumScope, folderCount = 0))
@@ -71,7 +59,7 @@ class RuleEnableWhenPartialTest {
         assertFalse("被锁时不再申请", settings.contains("rulePermission.launch"))
         assertFalse("不预写开关", settings.contains("rulePrefs.set(true)"))
         val request = toggle.substringAfter("RuleEnableRoute.Request -> {")
-        // #1788：申请改走共用发射口（发射成功记「本机申请过一次」，rationale 分不清「没申请过」与「被锁」）。
+        // 经共用发射口申请并记录本机已发起过权限申请。
         assertTrue("Request 经发射口申请", request.contains("launchAlbumAccessPrompt(rulePermission"))
         assertTrue("#1788：还能不能弹框由发射记录 + 系统 rationale 共同判定，且问的是本机实际申请的那支权限",
             main.contains("shouldShowRequestPermissionRationale(it, primary)") &&
@@ -80,9 +68,7 @@ class RuleEnableWhenPartialTest {
                 main.contains("AlbumAccessPromptPrefs(context).requestedOnce("))
     }
 
-    /**
-     * #1902：仅开启自动备份时显示范围入口。把该行移出规则分支，即使保留缩进，本条也会失败。
-     */
+    /** 仅开启自动备份时显示范围入口。 */
     @Test
     fun settings_scope_row_requires_auto_backup() {
         val card = home.substringAfter("label = stringResource(R.string.auto_backup_rule_label)")
@@ -97,10 +83,7 @@ class RuleEnableWhenPartialTest {
         assertTrue("备份范围行必须在自动备份规则开启的分支里", guarded != null)
     }
 
-    /**
-     * #1794 产品口径：没有任何来源时统一说「未选定自动备份范围」，不再说「未选相册」（目录来源也是来源）。
-     * 反证：改回「未选相册」，本条红。
-     */
+    /** 无任何来源时统一提示「未选定自动备份范围」。 */
     @Test
     fun no_scope_copy_says_the_scope_is_not_selected() {
         fun value(file: String): String =
@@ -110,10 +93,7 @@ class RuleEnableWhenPartialTest {
         assertFalse("两种语言都不再说「未选相册」", File("src/main/res/values-zh/strings.xml").readText().contains("未选相册"))
     }
 
-    /**
-     * #1794 产品口径：只有从未保存过范围才引导一次；保存过空集（明确不选）后不再反复引导。
-     * 反证：让 guideForCurrentScope 无条件放行 EnableScope，空集那条红。
-     */
+    /** 仅从未保存过范围时首次引导；保存过空集后不再反复引导。 */
     @Test
     fun scope_guide_only_before_any_scope_is_saved() {
         assertEquals("从未保存过范围：引导一次", PhotosGuide.EnableScope, guideForCurrentScope(PhotosGuide.EnableScope, firstChoicePending = true))
@@ -131,11 +111,7 @@ class RuleEnableWhenPartialTest {
         assertEquals("有来源但三元组暂时读不到：仍说读不到", HeroRender.Unreadable, heroRenderOf(MediaAccess.FULL, null, scopeSaved = true))
     }
 
-    /**
-     * #1794 阻断：无存值用户拨开自动备份 → 进范围页 → 保存回首页，开关必须仍是开的。
-     * ChooseScope 只导航不开开关、范围页保存分支又只在 firstTime 时开，旧实现会留下「开关仍关」。
-     * 反证：撤掉 ChooseScope 里的 `rulePrefs.set(true)`，本条红。
-     */
+    /** 首次拨开开关经选范围页保存回首页后，自动备份开关须保持开启。 */
     @Test
     fun choose_scope_turns_the_rule_on_before_opening_the_scope_page() {
         val toggle = main.substringAfter("val onToggleRule: (Pairing, Boolean) -> Unit").substringBefore("\n    }\n")
@@ -148,10 +124,7 @@ class RuleEnableWhenPartialTest {
         assertTrue("范围页以 firstTime=false 打开，保存分支不会替用户开会关", choose.contains(", false)"))
     }
 
-    /**
-     * 场景 C（产品负责人 2026-11-04）：开关开着时权限被收回、用户没点「去设置」而是自己去设置改回全部再回来——
-     * ON_RESUME 重读真实权限，状态卡按 `blockedHeroOffersSettings` 现算消失，开关不动。
-     */
+    /** 用户自行去系统设置恢复全部权限后回到前台，ON_RESUME 重读权限并清除阻塞状态卡，开关不变。 */
     @Test
     fun user_restores_full_access_on_their_own_and_the_blocked_card_goes_away() {
         val resume = main.substringAfter("Lifecycle.Event.ON_RESUME -> {").substringBefore("resumeCount++")

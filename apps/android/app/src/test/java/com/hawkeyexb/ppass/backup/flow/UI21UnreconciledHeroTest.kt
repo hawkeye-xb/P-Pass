@@ -1,8 +1,4 @@
-// UI-21 (#401)：英雄卡 H-C（`confirmedRaw > n`，「正在重新清点照片」）承诺的事必须真的会发生。
-//
-// 新模型（#413）里 H-C 只出现在一个窗口：引擎第一次算出待办之前，首页拿到的视图是 null（visibleEngineView），
-// m 退回 order 表的 CONFIRMED 数——已备份后又从相册删掉的照片还算在里面。让它消失的是引擎在手机上自己算待办，
-// 不需要连着电脑；算出来之后 m = n − 待办 − 已跳过，恒 ≤ n。本文件钉住这条收敛路径，并钉住文案只说这件事。
+// 英雄卡 H-C（confirmedRaw > n）收敛测试：首次算待办前视图为 null 显示 H-C，手机本地重算待办后收敛到 m <= n。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.MediaAccess
@@ -33,7 +29,7 @@ class UI21UnreconciledHeroTest {
     // 引擎还没算待办时首页是 H-C；引擎自己启动（start → 重算待办）之后，不碰电脑就回到三元组 7 / 7。
     // 反证 1：FlowEngine.start() 去掉 refreshPending() → pendingKnown 一直是 false，settle 后仍是 Unreconciled，红。
     // 反证 2：visibleEngineView 不看 pendingKnown（恒返回 view）→ 第一段断言 Unreconciled 变 Triplet，红
-    //        （那等于在待办没算出来时就说数，是 #418 要堵的另一句假话）。
+    //        （待办未算出前绝不能输出确定张数）。
     @Test
     fun `the unreconciled hero clears by itself on the phone without reaching the computer`() = runTest {
         val rig = Rig(this)

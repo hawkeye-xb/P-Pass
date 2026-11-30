@@ -1,15 +1,5 @@
-// #1124：Android 接 #1122 的关闭码。共享 Rust 核心对这个客户端上任何一条连接（请求、探测、订阅流、
-// 取原图）被对端用应用关闭码关掉都回调 DaemonClient.onPeerClosed（Rust 侧测试见
-// crates/transport/src/mobile_ffi.rs 的 every_path_reports_a_peer_close_to_the_listener /
-// a_held_stream_closed_with_410_reports_at_once）。这里钉 Kotlin 一侧的判定与接线：
-// 只有「关闭方 = 配对记录里的那台电脑」且码是 401 / 410 才记成配对失效（随后被拒即清理）；
-// 其余一律当连不上，不动配对。
-//
-// #1126：上传 provider 的入站连接关闭监听与控制面共用同一个监听接口（peerCloseListener）与同一个判据
-// （recordDesktopClose），下面「provider 关闭监听」几条钉住接线。
-//
-// 反证：去掉 desktopRejectionForClose 的关闭方核对 ⇒ 「别的 NodeId」一条变红；去掉码的核对 ⇒
-// 「别的关闭码」一条变红；PPassApplication 不接 onPeerClosed ⇒ 接线一条变红。
+// 桌面 QUIC 应用关闭码判定与接线测试：仅关闭方为当前配对电脑且码为 401/410 时记为配对失效，
+// 其余按断连处理；控制面 DaemonClient 与上传 provider 共用同一监听回调与判据。
 package com.hawkeyexb.ppass.transport
 
 import com.hawkeyexb.ppass.backup.flow.DeliveryOutcome
@@ -84,7 +74,7 @@ class C1124DesktopCloseTest {
         )
     }
 
-    /** 接线：进程级 DaemonClient 的关闭监听接到 recordDesktopClose 与配对失效入口（#1119 清理从那里接走）。 */
+    /** DaemonClient 关闭监听接至 recordDesktopClose 与配对失效清理入口。 */
     @Test
     fun `the process client routes peer closes into the pairing-loss entry`() {
         val app = File("src/main/java/com/hawkeyexb/ppass/PPassApplication.kt").readText()
@@ -95,7 +85,7 @@ class C1124DesktopCloseTest {
         assertTrue(client.contains("it.setPeerCloseListener(closeListener)"))
     }
 
-    // ---------------------------------------------------------------- #1126 provider 关闭监听
+    // ---------------------------------------------------------------- provider 关闭监听
 
     /** 假 provider：登记监听后，由测试像 Rust 那样回调 (NodeId, code)。 */
     private class FakeProvider : com.hawkeyexb.ppass.backup.flow.NativeIrohBlobsProvider {
@@ -157,7 +147,7 @@ class C1124DesktopCloseTest {
         assertTrue(provider.contains("provider.setPeerCloseListener(peerClose)"))
     }
 
-    /** #1124：PeerAddrParts → token → PeerAddrParts 无损（共享 Rust 核心按 token 拨号）。 */
+    /** PeerAddrParts → token → PeerAddrParts 往返无损。 */
     @Test
     fun `peer token round trips`() {
         val parts = PeerAddrParts(desk, "https://relay.example/", listOf("192.168.1.2:41145", "[fe80::1]:41145"))

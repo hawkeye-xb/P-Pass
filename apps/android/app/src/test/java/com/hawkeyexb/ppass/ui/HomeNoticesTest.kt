@@ -1,4 +1,4 @@
-// MOB-37: 提示优先级的骨架（给 UI-04 留的接口）。
+// 首页提示优先级与标准 M3 动作按钮/目录失效横幅测试。
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.R
@@ -21,7 +21,7 @@ class HomeNoticesTest {
 
     @Test
     fun the_most_urgent_notice_wins() {
-        // UI-04 的场景：重启后「后台进程有问题」与「去授权」同时成立。
+        // 重启后「后台进程有问题」与「去授权」同时成立的场景。
         val top = topNotice(
             listOf(
                 notice(HomeNoticeKind.SOURCE_MISSING),
@@ -34,7 +34,7 @@ class HomeNoticesTest {
 
     @Test
     fun source_missing_is_the_least_urgent_of_the_ranked_kinds() {
-        // 补充信息类（#418 删掉 REUPLOAD 之后，它是问题类的末位；#1263 的「开启后台备份」邀请不是问题，排在它后面）。
+        // 补充信息类位于问题类末位，开启后台备份卡片不是问题排在其后。
         // 排序是提案，但它绝不该盖住「备份停了」这类阻塞态。
         assertEquals(HOME_NOTICE_PRIORITY.size - 2, HOME_NOTICE_PRIORITY.indexOf(HomeNoticeKind.SOURCE_MISSING))
         assertEquals(HOME_NOTICE_PRIORITY.size - 1, HOME_NOTICE_PRIORITY.indexOf(HomeNoticeKind.ENABLE_BACKGROUND_BACKUP))
@@ -44,7 +44,7 @@ class HomeNoticesTest {
 
     @Test
     fun location_redacted_needs_a_grant_so_it_ranks_above_source_missing_and_below_blockers() {
-        // #843：照常备份、只缺地点——要用户授权，比只读告知急，比「备份停了」缓。
+        // 缺少位置权限需用户授权，优先级介于只读告知与备份停止之间。
         val p = HOME_NOTICE_PRIORITY
         assertTrue(p.indexOf(HomeNoticeKind.LOCATION_REDACTED) < p.indexOf(HomeNoticeKind.SOURCE_MISSING))
         assertTrue(p.indexOf(HomeNoticeKind.LOCATION_REDACTED) > p.indexOf(HomeNoticeKind.BACKUP_INTERRUPTED))
@@ -79,7 +79,7 @@ class HomeNoticesTest {
         assertNotEquals(HomeNoticeKind.SOURCE_MISSING, topNotice(candidates)?.kind)
     }
 
-    // UI-12: HomeNotice 新增字段的默认值与语义——不引入运行时依赖，
+    // HomeNotice 字段默认值与语义——不引入运行时依赖，
     // 纯数据类可以直接在 JVM 测试里断言，不需要 stringResource/Compose。
     @Test
     fun a_notice_is_not_critical_and_has_no_dismiss_by_default() {
@@ -106,13 +106,9 @@ class HomeNoticesTest {
         assertTrue("dismiss action must fire independently of primary", dismissed)
     }
 
-    // ── #1799：提示卡的动作交给标准组件 ─────────────────────────────
+    // ── 提示卡动作使用标准 TextButton ─────────────────────────────
 
-    /**
-     * #1799：提示卡的「知道了」与「去处理」用 M3 TextButton 承载——role、最小触控区与涟漪
-     * 由组件给出；带 × 的一行版式（C1）的动作同样处理，「×」已是标准 IconButton 不动。
-     * 反证：换回自绘 clickable 文本动作，两条断言红。
-     */
+    /** 提示卡的「知道了」与「去处理」须由 M3 TextButton 承载。 */
     @Test
     fun notice_actions_are_standard_text_buttons() {
         val src = File("src/main/java/com/hawkeyexb/ppass/ui/HomeNotices.kt").readText()
@@ -125,7 +121,7 @@ class HomeNoticesTest {
         assertTrue("两处动作文案来源不变", card.contains("notice.dismissLabel") && card.contains("notice.actionLabel"))
     }
 
-    // ── #2063：首页目录失效横幅（单一失效直接重授 / 多个或兜底直达备份范围） ───────
+    // ── 首页目录失效横幅（单一失效直接重授 / 多个或兜底直达备份范围） ───────
 
     @Test
     fun folder_permission_notice_offers_direct_reauthorize_for_single_expired_folder() {
