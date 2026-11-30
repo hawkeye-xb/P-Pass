@@ -1,0 +1,3 @@
+Updated bottom tabs, home card spacing, and backup status copy.
+Skip placeholder cache; pull to refresh retries unloaded tiles.
+Refined About rows and labels; improved connection stability.
