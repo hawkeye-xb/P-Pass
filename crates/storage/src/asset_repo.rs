@@ -257,6 +257,76 @@ impl Db {
         Ok(res.rows_affected())
     }
 
+    /// 按时间线从新到旧分页拉取待补齐轻量元数据的已就绪缩略图资产（M1 #2150）：
+    /// 覆盖存量老库 `meta_state = 0`、`width IS NULL`（且未永久失败）及启动重试 `meta_state = 2`。
+    pub async fn pending_meta_page(
+        &self,
+        cursor: Option<&str>,
+        limit: u32,
+        retry_failed: bool,
+    ) -> Result<TimelinePage> {
+        let limit = limit.clamp(1, 1000);
+        let probe = i64::from(limit) + 1;
+        let retry_flag = i64::from(retry_failed);
+
+        let rows = match cursor {
+            None => {
+                sqlx::query(
+                    "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
+                            src_device, added_at, thumb_state,
+                            duration_ms, thumbhash, meta_state
+                     FROM asset
+                     WHERE thumb_state = 1
+                       AND (meta_state = 0
+                            OR (width IS NULL AND meta_state != 2)
+                            OR (?1 = 1 AND meta_state = 2))
+                     ORDER BY COALESCE(taken_at, 0) DESC, hash ASC
+                     LIMIT ?2",
+                )
+                .bind(retry_flag)
+                .bind(probe)
+                .fetch_all(self.pool())
+                .await?
+            }
+            Some(c) => {
+                let (taken_at, hash) = decode_cursor(c)?;
+                sqlx::query(
+                    "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
+                            src_device, added_at, thumb_state,
+                            duration_ms, thumbhash, meta_state
+                     FROM asset
+                     WHERE thumb_state = 1
+                       AND (meta_state = 0
+                            OR (width IS NULL AND meta_state != 2)
+                            OR (?1 = 1 AND meta_state = 2))
+                       AND (COALESCE(taken_at, 0) < ?2
+                            OR (COALESCE(taken_at, 0) = ?2 AND hash > ?3))
+                     ORDER BY COALESCE(taken_at, 0) DESC, hash ASC
+                     LIMIT ?4",
+                )
+                .bind(retry_flag)
+                .bind(taken_at)
+                .bind(hash.as_slice())
+                .bind(probe)
+                .fetch_all(self.pool())
+                .await?
+            }
+        };
+
+        let mut assets: Vec<Asset> = rows.iter().map(asset_from_row).collect();
+        let next_cursor = if assets.len() > limit as usize {
+            assets.truncate(limit as usize);
+            let last = assets.last().expect("limit >= 1");
+            Some(encode_cursor(last.taken_at.unwrap_or(0), &last.hash))
+        } else {
+            None
+        };
+        Ok(TimelinePage {
+            assets,
+            next_cursor,
+        })
+    }
+
     /// Total number of indexed assets — `status.photo_count` (T-090).
     /// Read-only; the count is over the whole library regardless of
     /// which device contributed the asset.

@@ -536,10 +536,14 @@ mod tests {
             "256 thumb missing after thumb_state=1"
         );
         assert!(
-            paths.t1024.is_file(),
-            "1024 thumb missing after thumb_state=1"
+            paths.t1440.is_file(),
+            "1440 thumb missing after thumb_state=1"
+        );
+        assert!(
+            !paths.t1024.exists(),
+            "new ingest must not write legacy 1024 thumb"
         );
         image::open(&paths.t256).expect("real 256 thumb");
-        image::open(&paths.t1024).expect("real 1024 thumb");
+        image::open(&paths.t1440).expect("real 1440 thumb");
     }
 }

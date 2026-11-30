@@ -36,6 +36,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 thread-priority = "3"
 # Atomic thumb writes (temp file + rename) and ffmpeg frame staging.
 tempfile = "3"
+# 约 25 字节二进制模糊占位码（M1 方案 §1.1 / §3.2）。
+thumbhash = "0.1.0"
 thiserror.workspace = true
 
 # 视频 decoder 超时 / 内存上限的对抗实测：子进程就是本测试二进制自己（环境变量

@@ -161,14 +161,8 @@ async fn rebuild_reproduces_the_index_exactly() {
 ///
 /// 口径一致是模块注释的铁律（「严格入库 + 宽容重建」会让重建一次库的
 /// 语义就变了），本卡正是它被破掉的一处。
-///
-/// ⚠️ 这条**不能**被读成「ingest 侧在生产上是好的」。它绿，只因为
-/// `ingest_one` 给 staging 文件带了扩展名；生产的 staging 文件名是
-/// `flow_delivery.rs` 的 `staged_path`——`{node}-{seq}-{hash}`，**没有扩展
-/// 名**，而 `image::image_dimensions` 只按扩展名认格式。同一份 5×2 PNG：
-/// staging 名 `staging-0` → ingest 记 `(None, None)`；改成 `staging-0-real.png`
-/// → `(Some(5), Some(2))`。所以手机 flow 推上来的照片在 ingest 侧同样恒为
-/// NULL。那是 IDX-03 范围外的另一处根因，另开卡。
+/// （注：旧版 `image::image_dimensions` 对无扩展名 staging 文件返回 `None`
+/// 的问题已随 M1 #2150 `core_media::probe_media` 解决，见 `tests/ingest.rs`。）
 #[tokio::test(flavor = "multi_thread")]
 async fn rebuild_agrees_with_ingest_on_pixel_dimensions() {
     let (dir, db, ing) = setup().await;

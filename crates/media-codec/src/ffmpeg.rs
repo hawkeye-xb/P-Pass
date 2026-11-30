@@ -53,13 +53,29 @@ pub const FFMPEG_DEADLINE: Duration = Duration::from_secs(4);
 /// probing the content, so a file is only ever parsed as what its name says.
 /// `None`: not a container we take thumbnails from.
 fn demuxer_for(src: &Path) -> Option<&'static str> {
-    let ext = src.extension()?.to_str()?.to_ascii_lowercase();
-    Some(match ext.as_str() {
-        "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2" => "mov",
-        "mkv" | "webm" => "matroska",
-        "avi" => "avi",
-        _ => return None,
-    })
+    if let Some(ext) = src.extension().and_then(|e| e.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        return match lower.as_str() {
+            "mp4" | "m4v" | "mov" | "qt" | "3gp" | "3g2" => Some("mov"),
+            "mkv" | "webm" => Some("matroska"),
+            "avi" => Some("avi"),
+            _ => None,
+        };
+    }
+    let probed = core_media::probe_media(src);
+    if probed.kind != Some(core_media::DetectedKind::Video) {
+        return None;
+    }
+    match probed.format? {
+        core_media::DetectedFormat::Mp4 | core_media::DetectedFormat::Mov => Some("mov"),
+        core_media::DetectedFormat::OtherVideo => match probed.mime? {
+            "video/x-matroska" | "video/webm" => Some("matroska"),
+            "video/x-msvideo" => Some("avi"),
+            "video/3gpp" | "video/3gpp2" => Some("mov"),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The full argument list for one first-frame extraction. Input options

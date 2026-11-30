@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 
-use crate::query::{hash_prefix, settle_generation, Plan, QueryEngine};
+use crate::query::{hash_prefix, settle_generation, GenerationContext, Plan, QueryEngine};
 
 /// Pre-generation concurrency cap. One: a video's first frame is a child
 /// process at normal priority, and the whole point is not to compete with
@@ -173,6 +173,47 @@ impl Worker {
         if queued > 0 {
             tracing::info!("IDX-06: 缩略图补齐处理 {queued} 条（retry_failed={retry_failed}）");
         }
+        self.scan_legacy_meta(retry_failed).await;
+    }
+
+    /// 存量老库低优先级元数据补齐：遍历 `pending_meta_page`，仅用 `core_media::probe_media`
+    /// 补齐缺失的 `width` / `height` / `duration_ms`，并从既有 `.256.jpg`（或既有大图缩略图）
+    /// 经隔离解码子进程补算 `thumbhash`，绝不批量重编 `.1440.jpg`。
+    async fn scan_legacy_meta(self: &Arc<Self>, retry_failed: bool) {
+        let mut cursor: Option<String> = None;
+        let mut queued = 0u64;
+        loop {
+            let page = match self
+                .engine
+                .db
+                .pending_meta_page(cursor.as_deref(), SCAN_PAGE, retry_failed)
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!("IDX-06: 存量元数据补齐扫描失败，下次再试: {e}");
+                    return;
+                }
+            };
+            for asset in &page.assets {
+                let Ok(hash) = <[u8; 32]>::try_from(asset.hash.as_slice()) else {
+                    continue;
+                };
+                let Ok(permit) = Arc::clone(&self.permits).acquire_owned().await else {
+                    return;
+                };
+                queued += 1;
+                let w = Arc::clone(self);
+                tokio::spawn(async move { w.process_meta(hash, retry_failed, permit).await });
+            }
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        if queued > 0 {
+            tracing::info!("IDX-06: 存量元数据补齐处理 {queued} 条（retry_failed={retry_failed}）");
+        }
     }
 
     /// One asset, holding one permit throughout.
@@ -198,6 +239,11 @@ impl Worker {
         if legacy_retry && !retry_failed {
             return;
         }
+        // 存量 `thumb_state=1` 资产若因文件移动触发 `ingested`，只要既有 `.256.jpg` 与
+        // `.1024.jpg`/`.1440.jpg` 完好，绝不在后台顺手重编 `.1440.jpg`（`1440` 仅按需升级）。
+        if asset.thumb_state == 1 && has_usable_thumbs(&engine.thumbs_root, &hash) {
+            return;
+        }
         if !legacy_retry && both_on_disk(&engine.thumbs_root, &hash) {
             if asset.thumb_state != 1 {
                 let _ = engine.db.set_thumb_state(&hash, 1).await;
@@ -210,6 +256,15 @@ impl Worker {
         else {
             return;
         };
+        let paths_before = media_codec::thumb_paths(&engine.thumbs_root, &hash);
+        let preserve_existing_thumbs = asset.thumb_state == 1
+            && (tokio::fs::try_exists(&paths_before.t256)
+                .await
+                .unwrap_or(false)
+                || tokio::fs::try_exists(&paths_before.t1024)
+                    .await
+                    .unwrap_or(false));
+        let ctx = GenerationContext::from_asset(&asset, src.clone(), preserve_existing_thumbs);
 
         // Same gate as `thumb.get`. Nothing below may `.await` before the
         // job is submitted: a waiter's budget runs from the slot's start.
@@ -237,17 +292,149 @@ impl Worker {
             &engine.gate,
             &engine.thumbs_root,
             &hash,
+            ctx,
             joined,
             engine.retry_after,
             tx,
         )
         .await;
     }
+
+    async fn process_meta(&self, hash: [u8; 32], retry_failed: bool, permit: OwnedSemaphorePermit) {
+        let _permit = permit;
+        let engine = &self.engine;
+        // 前台 `thumb.get` 生成期间无条件让路。
+        engine.gate.foreground_idle().await;
+
+        let asset = match engine.db.get_asset(&hash).await {
+            Ok(Some(a)) => a,
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!(hash = %hash_prefix(&hash), "IDX-06: 存量元数据读资产失败: {e}");
+                return;
+            }
+        };
+        if asset.thumb_state != 1 {
+            return;
+        }
+        let needs_meta = asset.meta_state == 0
+            || (asset.width.is_none() && asset.meta_state != 2)
+            || (retry_failed && asset.meta_state == 2);
+        if !needs_meta {
+            return;
+        }
+
+        let need_dims = asset.width.is_none() || asset.height.is_none();
+        let need_duration = asset.duration_ms.is_none()
+            && (asset.media_type.starts_with("video/")
+                || asset.media_type == "application/octet-stream");
+        let need_thumbhash = asset.thumbhash.is_none();
+        if !need_dims && !need_duration && !need_thumbhash {
+            let _ = engine
+                .db
+                .set_asset_meta(&hash, None, None, None, None, 1)
+                .await;
+            return;
+        }
+
+        let src =
+            core_index::resolve_in_library_or_missing(&engine.library_root, &asset.rel_path).ok();
+        let thumbs_root = engine.thumbs_root.clone();
+
+        let (probed_w, probed_h, probed_dur, probed_th, sandbox_unavailable, decode_err) =
+            tokio::task::spawn_blocking(move || {
+                let mut pw = None;
+                let mut ph = None;
+                let mut pdur = None;
+                if let Some(src) = src.filter(|p| (need_dims || need_duration) && p.is_file()) {
+                    let p = core_media::probe_media(&src);
+                    if need_dims {
+                        pw = p.width.map(i64::from);
+                        ph = p.height.map(i64::from);
+                    }
+                    if need_duration {
+                        pdur = p.duration_ms.and_then(|ms| i64::try_from(ms).ok());
+                    }
+                }
+
+                let mut pth = None;
+                let mut unavail = None;
+                let mut derr = None;
+                if need_thumbhash {
+                    let paths = media_codec::thumb_paths(&thumbs_root, &hash);
+                    let candidate = [&paths.t256, &paths.t1440, &paths.t1024]
+                        .into_iter()
+                        .find(|p| p.is_file());
+                    if let Some(tp) = candidate {
+                        match media_codec::thumbhash_from_thumb_256(tp) {
+                            Ok(th) => pth = Some(th),
+                            Err(media_codec::CodecError::SandboxUnavailable(reason)) => {
+                                unavail = Some(reason);
+                            }
+                            Err(e) => derr = Some(e.to_string()),
+                        }
+                    }
+                }
+                (pw, ph, pdur, pth, unavail, derr)
+            })
+            .await
+            .unwrap_or((None, None, None, None, None, Some("task panicked".into())));
+
+        let prefix = hash_prefix(&hash);
+        if let Some(reason) = sandbox_unavailable {
+            tracing::warn!(
+                hash = %prefix,
+                reason = %reason,
+                "legacy meta backfill: decode sandbox unavailable, will retry"
+            );
+            let keep_state = if asset.meta_state == 2 { 2 } else { 0 };
+            let _ = engine
+                .db
+                .set_asset_meta(&hash, probed_w, probed_h, probed_dur, None, keep_state)
+                .await;
+            return;
+        }
+
+        let final_has_dims = (asset.width.is_some() || probed_w.is_some())
+            && (asset.height.is_some() || probed_h.is_some());
+        let final_has_th = asset.thumbhash.is_some() || probed_th.is_some();
+        let next_state = if final_has_dims && final_has_th {
+            1
+        } else {
+            if let Some(reason) = decode_err {
+                tracing::warn!(
+                    hash = %prefix,
+                    reason = %reason,
+                    "legacy thumbhash backfill failed"
+                );
+            }
+            2
+        };
+        if let Err(e) = engine
+            .db
+            .set_asset_meta(
+                &hash,
+                probed_w,
+                probed_h,
+                probed_dur,
+                probed_th.as_deref(),
+                next_state,
+            )
+            .await
+        {
+            tracing::warn!(hash = %prefix, "legacy meta write failed: {e}");
+        }
+    }
 }
 
 fn both_on_disk(thumbs_root: &Path, hash: &[u8; 32]) -> bool {
     let paths = media_codec::thumb_paths(thumbs_root, hash);
-    paths.t256.is_file() && paths.t1024.is_file()
+    paths.t256.is_file() && paths.t1440.is_file()
+}
+
+fn has_usable_thumbs(thumbs_root: &Path, hash: &[u8; 32]) -> bool {
+    let paths = media_codec::thumb_paths(thumbs_root, hash);
+    paths.t256.is_file() && (paths.t1440.is_file() || paths.t1024.is_file())
 }
 
 #[cfg(test)]
@@ -427,10 +614,11 @@ pub(crate) mod tests {
         let paths = media_codec::thumb_paths(root, hash);
         std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
         std::fs::write(&paths.t256, b"REAL-256").unwrap();
-        std::fs::write(&paths.t1024, b"REAL-1024").unwrap();
+        std::fs::write(&paths.t1440, b"REAL-1440").unwrap();
         media_codec::ThumbResult {
             paths,
             outcome: media_codec::ThumbOutcome::Generated,
+            thumbhash: None,
         }
     }
 
@@ -462,10 +650,14 @@ pub(crate) mod tests {
         for (hash, _, _) in &rows {
             wait_state(&f, hash, 1, "backfill").await;
             let paths = media_codec::thumb_paths(&f.engine.thumbs_root, hash);
-            for (p, edge) in [(&paths.t256, 256), (&paths.t1024, 1024)] {
+            for (p, edge) in [(&paths.t256, 256), (&paths.t1440, 1440)] {
                 let img = image::open(p).unwrap_or_else(|e| panic!("{p:?} must decode: {e}"));
                 assert!(img.width().max(img.height()) <= edge);
             }
+            assert!(!paths.t1024.exists());
+            let row = f.engine.db.get_asset(hash).await.unwrap().unwrap();
+            assert!(row.thumbhash.is_some());
+            assert_eq!(row.meta_state, 1);
         }
         let mut seen: Vec<[u8; 32]> = events.iter().map(|e| e.hash).collect();
         seen.sort();
@@ -495,6 +687,7 @@ pub(crate) mod tests {
                     outcome: media_codec::ThumbOutcome::Unavailable {
                         reason: "ppf-decoder missing".into(),
                     },
+                    thumbhash: None,
                 },
             );
         let (generator, mut rx) = observed_thumb_gen(inner);
@@ -719,7 +912,7 @@ pub(crate) mod tests {
             ev.outcome
         );
         let deadline = Instant::now() + Duration::from_secs(10);
-        while paths.t256.exists() || paths.t1024.exists() {
+        while paths.t256.exists() || paths.t1024.exists() || paths.t1440.exists() {
             assert!(
                 Instant::now() < deadline,
                 "stale placeholder files were never removed"
@@ -727,5 +920,176 @@ pub(crate) mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(state(&f, &a).await, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_meta_backfill_populates_dims_duration_and_thumbhash_without_reencoding_1440() {
+        let gen_calls = Arc::new(AtomicUsize::new(0));
+        let gc = Arc::clone(&gen_calls);
+        let forbidden_gen: ThumbGen = Arc::new(move |hash: &[u8; 32], src: &Path, root: &Path| {
+            gc.fetch_add(1, Ordering::SeqCst);
+            media_codec::make_thumbs(hash, src, root)
+        });
+
+        let photo_noext = h(0x71);
+        let video_row = h(0x72);
+        let half_migrated = h(0x73);
+        let f = fixture(
+            Some(forbidden_gen),
+            Duration::from_secs(600),
+            &[
+                (photo_noext, "originals/legacy-heic-noext".into(), 1),
+                (half_migrated, "originals/legacy-photo.jpg".into(), 1),
+            ],
+        )
+        .await;
+
+        // 模拟 `meta_state = 1` 但 `width IS NULL` 的遗留行，验证 `(width IS NULL AND meta_state != 2)` 兜底。
+        f.engine
+            .db
+            .set_asset_meta(&half_migrated, None, None, None, None, 1)
+            .await
+            .unwrap();
+        // 将视频行的 media_type 置为真实 `video/mp4`。
+        f.engine
+            .db
+            .insert_asset(&storage::Asset {
+                hash: video_row.to_vec(),
+                rel_path: "originals/legacy-clip.mp4".into(),
+                media_type: "video/mp4".into(),
+                bytes: 42,
+                taken_at: Some(1_690_000_000_999),
+                width: None,
+                height: None,
+                src_device: vec![9u8; 32],
+                added_at: 1_690_000_000_000,
+                thumb_state: 1,
+                duration_ms: None,
+                thumbhash: None,
+                meta_state: 0,
+            })
+            .await
+            .unwrap();
+
+        let codec_fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("media-codec/tests/fixtures");
+        let heic_dst = f.library().join("originals/legacy-heic-noext");
+        std::fs::create_dir_all(heic_dst.parent().unwrap()).unwrap();
+        std::fs::copy(codec_fixtures.join("tiny.heic"), &heic_dst).unwrap();
+        std::fs::copy(
+            codec_fixtures.join("tiny.mp4"),
+            f.library().join("originals/legacy-clip.mp4"),
+        )
+        .unwrap();
+        write_jpeg(&f.library().join("originals/legacy-photo.jpg"));
+
+        // 预置存量 `.256.jpg` 与 `.1024.jpg`（无 `.1440.jpg`）。
+        for hash in [photo_noext, video_row, half_migrated] {
+            let paths = media_codec::thumb_paths(&f.engine.thumbs_root, &hash);
+            write_jpeg(&paths.t256);
+            std::fs::write(&paths.t1024, b"LEGACY-1024-BYTES").unwrap();
+        }
+
+        let pregen = f.engine.start_thumb_pregen(PREGEN_WORKERS);
+        pregen.backfill(false);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let a1 = f.engine.db.get_asset(&photo_noext).await.unwrap().unwrap();
+            let a2 = f.engine.db.get_asset(&video_row).await.unwrap().unwrap();
+            let a3 = f
+                .engine
+                .db
+                .get_asset(&half_migrated)
+                .await
+                .unwrap()
+                .unwrap();
+            if a1.meta_state == 1 && a2.meta_state == 1 && a3.meta_state == 1 && a3.width.is_some()
+            {
+                assert_eq!((a1.width, a1.height), (Some(64), Some(48)));
+                assert!(a1.thumbhash.is_some());
+                assert_eq!((a2.width, a2.height), (Some(64), Some(48)));
+                assert!(a2.duration_ms.unwrap_or(0) > 0, "video duration backfilled");
+                assert!(a2.thumbhash.is_some());
+                assert_eq!((a3.width, a3.height), (Some(320), Some(240)));
+                assert!(a3.thumbhash.is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "legacy meta backfill never converged: a1={a1:?}, a2={a2:?}, a3={a3:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        assert_eq!(
+            gen_calls.load(Ordering::SeqCst),
+            0,
+            "legacy meta backfill must NEVER invoke make_thumbs or re-encode 1440"
+        );
+        for hash in [photo_noext, video_row, half_migrated] {
+            let paths = media_codec::thumb_paths(&f.engine.thumbs_root, &hash);
+            assert!(!paths.t1440.exists(), "must not bulk-generate .1440.jpg");
+            assert_eq!(std::fs::read(&paths.t1024).unwrap(), b"LEGACY-1024-BYTES");
+        }
+        let rem = f
+            .engine
+            .db
+            .pending_meta_page(None, 50, false)
+            .await
+            .unwrap();
+        assert!(rem.assets.is_empty(), "all pending_meta rows settled");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn legacy_meta_backfill_marks_broken_rows_state_2_and_stops_rescanning() {
+        let broken = h(0x74);
+        let f = fixture(
+            None,
+            Duration::from_secs(600),
+            &[(broken, "originals/corrupt.jpg".into(), 1)],
+        )
+        .await;
+        let src = f.library().join("originals/corrupt.jpg");
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"corrupt original").unwrap();
+        let paths = media_codec::thumb_paths(&f.engine.thumbs_root, &broken);
+        std::fs::create_dir_all(paths.t256.parent().unwrap()).unwrap();
+        std::fs::write(&paths.t256, b"corrupt thumb").unwrap();
+
+        let pregen = f.engine.start_thumb_pregen(PREGEN_WORKERS);
+        pregen.backfill(false);
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while f
+            .engine
+            .db
+            .get_asset(&broken)
+            .await
+            .unwrap()
+            .unwrap()
+            .meta_state
+            != 2
+        {
+            assert!(
+                Instant::now() < deadline,
+                "broken row never reached meta_state=2"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        // 每小时巡检 `backfill(false)` 不再重复扫描 `meta_state = 2` 的行。
+        let rem_hourly = f
+            .engine
+            .db
+            .pending_meta_page(None, 50, false)
+            .await
+            .unwrap();
+        assert!(rem_hourly.assets.is_empty());
+        // 下次启动 `retry_failed = true` 仍可拾起一次。
+        let rem_startup = f.engine.db.pending_meta_page(None, 50, true).await.unwrap();
+        assert_eq!(rem_startup.assets.len(), 1);
     }
 }

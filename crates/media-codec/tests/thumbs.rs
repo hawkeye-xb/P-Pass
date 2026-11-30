@@ -42,7 +42,23 @@ fn jpeg_gets_both_sizes_aspect_preserved() {
     assert_eq!(r.outcome, ThumbOutcome::Generated);
     let (w, h) = assert_valid_jpeg_max_edge(&r.paths.t256, 256);
     assert_eq!((w, h), (256, 128), "2:1 aspect must survive");
-    assert_valid_jpeg_max_edge(&r.paths.t1024, 1024);
+    let (w1440, h1440) = assert_valid_jpeg_max_edge(&r.paths.t1440, 1440);
+    assert_eq!(
+        (w1440, h1440),
+        (1440, 720),
+        "1440 preview preserves 2:1 aspect"
+    );
+    assert!(
+        !r.paths.t1024.exists(),
+        "new thumbnails only write .256.jpg + .1440.jpg"
+    );
+    let th = r
+        .thumbhash
+        .as_deref()
+        .expect("Generated must include thumbhash");
+    assert!((16..=36).contains(&th.len()), "thumbhash size={}", th.len());
+    let (tw, th_h, rgba) = thumbhash::thumb_hash_to_rgba(th).expect("valid thumbhash");
+    assert!(tw > 0 && th_h > 0 && rgba.len() == tw * th_h * 4);
 }
 
 #[test]
@@ -55,7 +71,7 @@ fn small_images_are_not_upscaled() {
 
     let r = make_thumbs(&[0x22; 32], &src, &dir.path().join("thumbs"));
     assert_eq!(r.outcome, ThumbOutcome::Generated);
-    let img = image::open(&r.paths.t1024).unwrap();
+    let img = image::open(&r.paths.t1440).unwrap();
     assert_eq!(img.dimensions(), (40, 30), "never upscale");
 }
 
@@ -100,9 +116,10 @@ fn corrupt_file_yields_placeholder_not_panic() {
         "reason names the file: {reason}"
     );
     assert!(
-        !r.paths.t256.exists() && !r.paths.t1024.exists(),
+        !r.paths.t256.exists() && !r.paths.t1024.exists() && !r.paths.t1440.exists(),
         "a failed generation must leave the final thumb paths empty"
     );
+    assert!(r.thumbhash.is_none());
     // What the caller serves instead is still a real, decodable JPEG.
     let bytes = media_codec::placeholder_jpeg(256);
     let img = image::load_from_memory(&bytes).expect("placeholder decodes");
@@ -119,9 +136,10 @@ fn missing_file_yields_placeholder_too() {
     );
     assert!(matches!(r.outcome, ThumbOutcome::Placeholder { .. }));
     assert!(
-        !r.paths.t256.exists() && !r.paths.t1024.exists(),
+        !r.paths.t256.exists() && !r.paths.t1024.exists() && !r.paths.t1440.exists(),
         "a failed generation must leave the final thumb paths empty"
     );
+    assert!(r.thumbhash.is_none());
 }
 
 #[test]
@@ -234,7 +252,7 @@ fn transparent_png_is_flattened_onto_white() {
     let r = make_thumbs(&[0x77; 32], &src, &dir.path().join("thumbs"));
     assert_eq!(r.outcome, ThumbOutcome::Generated);
     assert_white_left_red_right(&r.paths.t256);
-    assert_white_left_red_right(&r.paths.t1024);
+    assert_white_left_red_right(&r.paths.t1440);
 }
 
 /// ICO 能出缩略图（程序现场生成样本），透明部分同样垫白底。
@@ -254,4 +272,28 @@ fn ico_gets_thumbnails_on_white() {
     let r = make_thumbs(&[0x78; 32], &src, &dir.path().join("thumbs"));
     assert_eq!(r.outcome, ThumbOutcome::Generated, "ICO 必须能解码");
     assert_white_left_red_right(&r.paths.t256);
+}
+
+#[test]
+fn extensionless_media_and_legacy_t256_thumbhash_backfill_work() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 无扩展名 HEIC 与无扩展名 MP4 均能靠魔数生成 256/1440 缩略图与 thumbhash。
+    let heic_noext = dir.path().join("staged-heic");
+    fs::copy(fixture("tiny.heic"), &heic_noext).unwrap();
+    let r_heic = make_thumbs(&[0x81; 32], &heic_noext, &dir.path().join("t"));
+    assert_eq!(r_heic.outcome, ThumbOutcome::Generated);
+    assert!(r_heic.paths.t256.is_file() && r_heic.paths.t1440.is_file());
+    assert!(r_heic.thumbhash.is_some());
+
+    let mp4_noext = dir.path().join("staged-mp4");
+    fs::copy(fixture("tiny.mp4"), &mp4_noext).unwrap();
+    let r_mp4 = make_thumbs(&[0x82; 32], &mp4_noext, &dir.path().join("t"));
+    assert_eq!(r_mp4.outcome, ThumbOutcome::Generated);
+    assert!(r_mp4.paths.t256.is_file() && r_mp4.paths.t1440.is_file());
+
+    // 存量老库从已有 `.256.jpg` 经沙箱子进程补算 thumbhash。
+    let backfilled = media_codec::thumbhash_from_thumb_256(&r_heic.paths.t256).unwrap();
+    let (w, h, rgba) = thumbhash::thumb_hash_to_rgba(&backfilled).unwrap();
+    assert!(w > 0 && h > 0 && rgba.len() == w * h * 4);
 }

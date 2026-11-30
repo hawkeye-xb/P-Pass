@@ -367,15 +367,17 @@ pub struct AssetMeta {
 // ── Thumbnail ───────────────────────────────────────
 
 /// Preset thumbnail sizes.
-/// Serialised as a u32 integer (e.g. 256, 1024) — not a string.
+/// Serialised as a u32 integer (e.g. 256, 1024, 1440) — not a string.
 /// This is the final wire format; chosen before any peer implementation exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThumbSize {
     /// 256 px thumbnail for grid display.
     #[default]
     S256 = 256,
-    /// 1024 px preview for detail view.
+    /// 1024 px legacy preview for pre-0.13 detail view compatibility.
     S1024 = 1024,
+    /// 1440 px preview for high-DPI detail view.
+    S1440 = 1440,
 }
 
 impl serde::Serialize for ThumbSize {
@@ -390,8 +392,9 @@ impl<'de> serde::Deserialize<'de> for ThumbSize {
         match val {
             256 => Ok(ThumbSize::S256),
             1024 => Ok(ThumbSize::S1024),
+            1440 => Ok(ThumbSize::S1440),
             other => Err(serde::de::Error::custom(format!(
-                "unknown ThumbSize: {} (expected 256 or 1024)",
+                "unknown ThumbSize: {} (expected 256, 1024, or 1440)",
                 other
             ))),
         }
@@ -1438,9 +1441,13 @@ mod tests {
     fn thumb_size_serialisation() {
         assert_eq!(serde_json::to_string(&ThumbSize::S256).unwrap(), "256");
         assert_eq!(serde_json::to_string(&ThumbSize::S1024).unwrap(), "1024");
+        assert_eq!(serde_json::to_string(&ThumbSize::S1440).unwrap(), "1440");
         let s: ThumbSize = serde_json::from_str("256").unwrap();
         assert_eq!(s, ThumbSize::S256);
         let s1024: ThumbSize = serde_json::from_str("1024").unwrap();
         assert_eq!(s1024, ThumbSize::S1024);
+        let s1440: ThumbSize = serde_json::from_str("1440").unwrap();
+        assert_eq!(s1440, ThumbSize::S1440);
+        assert!(serde_json::from_str::<ThumbSize>("512").is_err());
     }
 }

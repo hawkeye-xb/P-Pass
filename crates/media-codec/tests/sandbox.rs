@@ -74,7 +74,7 @@ fn real_worker_decodes_and_caps_the_edge() {
         .save(&big)
         .unwrap();
     let img = with_worker(&real_worker(), || decode_image(&big)).unwrap();
-    assert_eq!((img.width(), img.height()), (1024, 512));
+    assert_eq!((img.width(), img.height()), (1440, 720));
     let small = png(dir.path());
     let img = with_worker(&real_worker(), || decode_image(&small)).unwrap();
     assert_eq!((img.width(), img.height()), (8, 4));

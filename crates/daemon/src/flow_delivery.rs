@@ -1636,10 +1636,11 @@ impl FlowDelivery {
                 Ok(refused(supersede_refusal(reason)))
             }
             SupersedeApplied::Replaced { rel_path } => {
-                // 旧指纹的缩略图没人再引用：删掉（不留孤儿）；新指纹的照常预生成。
+                // 旧指纹的缩略图没人再引用：删掉（含存量 1024 与新 1440 档，不留孤儿）；新指纹的照常预生成。
                 let stale = media_codec::thumb_paths(&self.thumbs_root, &old);
-                let _ = std::fs::remove_file(stale.t256);
-                let _ = std::fs::remove_file(stale.t1024);
+                for p in stale.all() {
+                    let _ = std::fs::remove_file(p);
+                }
                 if let Some(thumbs) = &self.thumbs {
                     thumbs.ingested(&rel_path);
                 }

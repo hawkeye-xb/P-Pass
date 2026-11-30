@@ -208,6 +208,7 @@ async fn external_deletion_reconciles_index_thumbs_and_audit() {
         std::fs::create_dir_all(tp.t256.parent().unwrap()).unwrap();
         std::fs::write(&tp.t256, b"thumb-256").unwrap();
         std::fs::write(&tp.t1024, b"thumb-1024").unwrap();
+        std::fs::write(&tp.t1440, b"thumb-1440").unwrap();
         disk_paths.push((parse_hash(h), abs));
     }
 
@@ -255,12 +256,18 @@ async fn external_deletion_reconciles_index_thumbs_and_audit() {
             std::fs::metadata(&tp.t1024).is_err(),
             "deleted asset thumb 1024 must be gone"
         );
+        assert!(
+            std::fs::metadata(&tp.t1440).is_err(),
+            "deleted asset thumb 1440 must be gone"
+        );
     }
     for (h, _) in &disk_paths[2..] {
         let tp = media_codec::thumb_paths(&thumbs_root, h);
         assert!(
-            std::fs::metadata(&tp.t256).is_ok(),
-            "surviving asset thumb 256 stays"
+            std::fs::metadata(&tp.t256).is_ok()
+                && std::fs::metadata(&tp.t1024).is_ok()
+                && std::fs::metadata(&tp.t1440).is_ok(),
+            "surviving asset thumbs stay"
         );
     }
 

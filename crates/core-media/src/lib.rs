@@ -7,6 +7,11 @@
 
 mod exif_meta;
 mod metadata_ranges;
+mod probe;
 
 pub use exif_meta::{read_meta, read_meta_with_local_offset, MediaMeta};
 pub use metadata_ranges::{metadata_ranges, metadata_ranges_from};
+pub use probe::{
+    detect_bytes, detect_media_kind, probe_media, probe_media_reader, DetectedFormat, DetectedKind,
+    ProbedMedia,
+};

@@ -51,7 +51,7 @@ fn video_thumbs_survive_a_machine_without_ffmpeg() {
         ThumbOutcome::Generated,
         "Quick Look must carry video thumbs when ffmpeg is absent"
     );
-    for p in [&r.paths.t256, &r.paths.t1024] {
+    for p in [&r.paths.t256, &r.paths.t1440] {
         let img = image::open(p).unwrap_or_else(|e| panic!("{p:?} must decode: {e}"));
         let (w, h) = img.dimensions();
         assert!(w > 0 && h > 0, "thumb must be real pixels");

@@ -649,3 +649,169 @@ async fn flow_landing_on_an_occupied_path_is_audited_as_replaced_in_place() {
     assert_eq!(sqlx_count(&db, "asset.replaced_in_place").await, 1);
     assert_eq!(sqlx_count(&db, "ingest.new").await, 0);
 }
+
+// ---------------------------------------------------------------------------
+// M1 #2150：无扩展名 staging 文件魔数探测、EXIF 旋转宽高与 MP4 视频时长入库
+// ---------------------------------------------------------------------------
+
+/// 最小合规 JPEG（SOF0 指定原始像素 `raw_w × raw_h`，APP1 EXIF 写入 `Orientation`）。
+fn jpeg_sof_with_orientation(raw_w: u16, raw_h: u16, orientation: u16) -> Vec<u8> {
+    // Little-endian TIFF IFD0，仅 1 个标签 Orientation (0x0112, SHORT=3, count=1)。
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"II*\x00");
+    tiff.extend_from_slice(&8u32.to_le_bytes());
+    tiff.extend_from_slice(&1u16.to_le_bytes());
+    tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+    tiff.extend_from_slice(&3u16.to_le_bytes());
+    tiff.extend_from_slice(&1u32.to_le_bytes());
+    tiff.extend_from_slice(&orientation.to_le_bytes());
+    tiff.extend_from_slice(&0u16.to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes());
+
+    let mut app1_payload = b"Exif\x00\x00".to_vec();
+    app1_payload.extend_from_slice(&tiff);
+    let app1_len = (app1_payload.len() + 2) as u16;
+
+    // SOF0 载荷：precision(1) + height(2 BE) + width(2 BE) + components(1) + comp1(3)
+    let sof0_payload = [
+        8u8,
+        (raw_h >> 8) as u8,
+        raw_h as u8,
+        (raw_w >> 8) as u8,
+        raw_w as u8,
+        1,
+        1,
+        0x11,
+        0,
+    ];
+    let sof0_len = (sof0_payload.len() + 2) as u16;
+
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&app1_len.to_be_bytes());
+    out.extend_from_slice(&app1_payload);
+    out.extend_from_slice(&[0xFF, 0xC0]);
+    out.extend_from_slice(&sof0_len.to_be_bytes());
+    out.extend_from_slice(&sof0_payload);
+    out.extend_from_slice(&[0xFF, 0xD9]);
+    out
+}
+
+/// 最小合规 MP4（`ftypmp42` + `moov` 含 `mvhd` 时长与 90° 旋转矩阵 `tkhd`）。
+fn mp4_rotated_90(raw_w: u16, raw_h: u16, duration_ms: u32) -> Vec<u8> {
+    fn mp4_box(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut b = Vec::with_capacity(len as usize);
+        b.extend_from_slice(&len.to_be_bytes());
+        b.extend_from_slice(typ);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    let mut ftyp = Vec::new();
+    ftyp.extend_from_slice(b"mp42");
+    ftyp.extend_from_slice(&0u32.to_be_bytes());
+    ftyp.extend_from_slice(b"mp42isom");
+
+    // mvhd v0: version/flags(4) + ctime(4) + mtime(4) + timescale(4) + duration(4) + rest(76)
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&duration_ms.to_be_bytes());
+
+    // tkhd v0 (84 bytes): matrix at 40..76, width at 76..80 (16.16), height at 80..84 (16.16)
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 0x07; // track_enabled | in_movie | in_preview
+                    // 90° CW matrix: a=0, b=1.0, u=0, c=-1.0, d=0, v=0, x=0, y=0, w=1.0 (2.30)
+    tkhd[44..48].copy_from_slice(&0x0001_0000i32.to_be_bytes());
+    tkhd[52..56].copy_from_slice(&(-0x0001_0000i32).to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000i32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&(u32::from(raw_w) << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&(u32::from(raw_h) << 16).to_be_bytes());
+
+    let mut hdlr = vec![0u8; 24];
+    hdlr[8..12].copy_from_slice(b"vide");
+    let mdia = mp4_box(b"mdia", &mp4_box(b"hdlr", &hdlr));
+
+    let mut trak_body = mp4_box(b"tkhd", &tkhd);
+    trak_body.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_body);
+
+    let mut moov_body = mp4_box(b"mvhd", &mvhd);
+    moov_body.extend_from_slice(&trak);
+
+    let mut out = mp4_box(b"ftyp", &ftyp);
+    out.extend_from_slice(&mp4_box(b"moov", &moov_body));
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extensionless_staged_files_record_rotated_dimensions_and_video_duration() {
+    // 复现生产 flow_delivery.rs 的 staged_path（如 `node-1-deadbeef`，无任何扩展名）：
+    // 旧版 `image::image_dimensions` 只认扩展名，入库宽高恒为 NULL，视频也无时长。
+    let (dir, db, ing) = setup().await;
+    let staging_dir = dir.path().join("staging");
+    fs::create_dir_all(&staging_dir).unwrap();
+
+    // 1. 无扩展名竖拍 JPEG（原始 400×300，EXIF Orientation=6 → 入库应为 300×400）。
+    let staged_jpg = staging_dir.join("node-1-photo-noext");
+    let jpg_bytes = jpeg_sof_with_orientation(400, 300, 6);
+    fs::write(&staged_jpg, &jpg_bytes).unwrap();
+    let jpg_hash = *blake3::hash(&jpg_bytes).as_bytes();
+    let out_jpg = ing
+        .ingest_flow(&IncomingFile {
+            src_path: staged_jpg,
+            file_name: "IMG_9001.JPG".into(),
+            media_type: "image/jpeg".into(),
+            src_device: DEV_A.to_vec(),
+            capture_at_ms_hint: Some(1_700_000_000_000),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out_jpg, IngestOutcome::New(_)));
+
+    let stored_jpg = db.get_asset(&jpg_hash).await.unwrap().unwrap();
+    assert_eq!(
+        (stored_jpg.width, stored_jpg.height, stored_jpg.duration_ms),
+        (Some(300), Some(400), None),
+        "无扩展名竖拍照片必须按魔数与 EXIF Orientation=6 写入旋转后宽高"
+    );
+
+    // 2. 无扩展名竖拍 MP4（原始轨道 1920×1080，tkhd 90° 旋转矩阵，时长 4321ms → 1080×1920）。
+    let staged_mp4 = staging_dir.join("node-2-video-noext");
+    let mp4_bytes = mp4_rotated_90(1920, 1080, 4_321);
+    fs::write(&staged_mp4, &mp4_bytes).unwrap();
+    let mp4_hash = *blake3::hash(&mp4_bytes).as_bytes();
+    let out_mp4 = ing
+        .ingest_flow(&IncomingFile {
+            src_path: staged_mp4,
+            file_name: "VID_9002.MP4".into(),
+            media_type: "video/mp4".into(),
+            src_device: DEV_A.to_vec(),
+            capture_at_ms_hint: Some(1_700_000_001_000),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(out_mp4, IngestOutcome::New(_)));
+
+    let stored_mp4 = db.get_asset(&mp4_hash).await.unwrap().unwrap();
+    assert_eq!(
+        (stored_mp4.width, stored_mp4.height, stored_mp4.duration_ms),
+        (Some(1080), Some(1920), Some(4_321)),
+        "无扩展名竖拍 MP4 必须写入 tkhd 旋转后宽高与毫秒时长"
+    );
+
+    // 3. rebuild 重建后与 ingest 逐字段一致。
+    let fresh = Db::open_in_memory().await.unwrap();
+    core_index::rebuild(&fresh, &dir.path().join("library"), &DEV_A)
+        .await
+        .unwrap();
+    let reb_jpg = fresh.get_asset(&jpg_hash).await.unwrap().unwrap();
+    let reb_mp4 = fresh.get_asset(&mp4_hash).await.unwrap().unwrap();
+    assert_eq!(
+        (reb_jpg.width, reb_jpg.height, reb_jpg.duration_ms),
+        (Some(300), Some(400), None)
+    );
+    assert_eq!(
+        (reb_mp4.width, reb_mp4.height, reb_mp4.duration_ms),
+        (Some(1080), Some(1920), Some(4_321))
+    );
+}
