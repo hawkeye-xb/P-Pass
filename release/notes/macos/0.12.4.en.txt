@@ -1,0 +1,3 @@
+Read local thumbnails directly to prevent gray tiles on scroll.
+Fit Overview recent activity in the window without scrolling.
+Simplified About feedback labels and improved link stability.
