@@ -4,7 +4,7 @@ import UIKit
 import XCTest
 @testable import PPass
 
-/// #987：照片页的 timeline.page / thumb.get 每次请求一行日志——方法、为什么取、结果、耗时；不带哈希。
+/// 照片页的 timeline.page / thumb.get 每次请求一行日志——方法、为什么取、结果、耗时；不带哈希。
 final class LiveTimelineLogTests: XCTestCase {
     private final class Lines: CoreLogger, @unchecked Sendable {
         private let lock = NSLock()

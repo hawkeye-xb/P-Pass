@@ -2,7 +2,7 @@ import PPassCore
 import XCTest
 @testable import PPass
 
-/// #1073 配对通道：被拒的说明按 `reason` 本端挑（线上不再带文案 key），版本不兼容不算「电脑主人拒绝」。
+/// 配对通道：被拒的说明按 `reason` 本端挑（线上不再带文案 key），版本不兼容不算「电脑主人拒绝」。
 final class PairReasonTests: XCTestCase {
     private func loop(_ replies: [String: Resp]) -> PairVerdictLoop {
         var l = PairVerdictLoop(rpc: { method, _ in
@@ -20,7 +20,7 @@ final class PairReasonTests: XCTestCase {
 
     private func rejected(_ code: String, _ reason: String) -> Resp { Resp(ok: false, error: RespError(code: code, reason: reason)) }
 
-    /// 令牌无效：本端文案「配对码无效或已被使用」（#1072 §5）。10-29 文案 B6：不算电脑主人说不，标题是「加入失败」。
+    /// 令牌无效：本端文案「配对码无效或已被使用」。不算电脑主人说不，标题是「加入失败」。
     /// 反证：`ownerSaidNo` 改回对所有 `.denied(note)` 为真 → 红。
     func test_bad_token_is_a_refusal_with_its_own_note() async throws {
         let v = try await loop([Methods.hello: try hello(), Methods.pairRequest: rejected(Codes.notAuthorized, "pair_token_invalid")]).run(token: "t", deviceName: "d")
@@ -28,7 +28,7 @@ final class PairReasonTests: XCTestCase {
         XCTAssertEqual(v.outcome, .refused(note: .tokenInvalid, ownerSaidNo: false))
     }
 
-    /// 版本在握手（hello）时判定：不兼容就不发 pair.request，直接「需要更新」（#1069）。
+    /// 版本在握手（hello）时判定：不兼容就不发 pair.request，直接「需要更新」。
     func test_version_mismatch_at_hello_never_sends_the_pair_request() async throws {
         for (reason, side) in [("phone_outdated", OutdatedSide.phone), ("desktop_outdated", .desktop)] {
             var calls: [String] = []
@@ -54,7 +54,7 @@ final class PairReasonTests: XCTestCase {
         }
     }
 
-    /// 不认识的 reason：通用提示「请再试一次」+ 小字「错误代码：generic」，绝不显示原始代码（10-29 文案 B13）；
+    /// 不认识的 reason：通用提示「请再试一次」+ 小字「错误代码：generic」，绝不显示原始代码；
     /// 不算电脑主人说不（B6）。
     func test_unknown_reason_shows_the_generic_note() async throws {
         let v = try await loop([Methods.hello: try hello(), Methods.pairRequest: rejected("SOMETHING_NEW", "from_the_future")]).run(token: "t", deviceName: "d")
@@ -63,7 +63,7 @@ final class PairReasonTests: XCTestCase {
         for note in PairNote.allCases where note != .generic { XCTAssertNil(note.errorCode, "\(note)") }
     }
 
-    /// v2 的 pair.status denied：电脑上点了「拒绝」，只有标题，没有原因行（10-29 文案 B5）。
+    /// v2 的 pair.status denied：电脑上点了「拒绝」，只有标题，没有原因行。
     func test_denied_status_has_no_reason_line() async throws {
         let submitted = Resp(ok: true, result: try JSONValue.from(PairSubmitted(accepted: true, requestId: "r1", ttlMs: 60_000)))
         let denied = Resp(ok: true, result: try JSONValue.from(PairStatusReply(state: "denied")))

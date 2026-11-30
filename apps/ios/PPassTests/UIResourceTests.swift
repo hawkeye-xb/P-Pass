@@ -59,7 +59,7 @@ final class UIResourceTests: XCTestCase {
                        "照片权限已关闭，自动备份已停止。点开后在系统设置中允许访问。")
     }
 
-    /// 10-29 文案 B12：iOS 首页不再有 idle_auto_hint 状态行，覆盖层里也不留这两条（留着会让人以为还在用）。
+    /// iOS 首页不再有 idle_auto_hint 状态行，覆盖层里也不留这两条（留着会让人以为还在用）。
     func testIdleAutoHintIsNotOverriddenOnIOS() throws {
         for lang in ["zh-Hans", "en"] {
             let b = try XCTUnwrap(Bundle.main.path(forResource: lang, ofType: "lproj").flatMap(Bundle.init(path:)))

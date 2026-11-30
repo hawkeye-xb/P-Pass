@@ -1,6 +1,4 @@
-// 卡 #1944：iOS 备份范围页加载封面误拉 iCloud 且未取消请求，导致部分空白与退出重进卡死「正在读取相册…」。
-//
-// 验收场景（纯内存注入 E2 单测，带反证）：
+// iOS 备份范围页加载封面防误拉 iCloud 与取消请求并发单测（纯内存注入，带反证）：
 // 1. O(1) 封面查询：调用 1 次 `albums()` + 并发调用 20 次 `cover(_:side:)`，底层 `collections()` 只被调用 1 次
 //    （旧代码每张封面重扫全量相册，调用 21 次），且空相册（`coverAssetId == nil`）0 次图片请求直接返回 nil。
 // 2. 禁止拉取 iCloud：选范围封面请求必须 `isNetworkAccessAllowed == false`、`deliveryMode == .fastFormat`、

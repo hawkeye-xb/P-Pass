@@ -1,6 +1,6 @@
 import XCTest
 
-/// 界面回归用例（#1458）。每个用例由 tools/ios/ui-regress.sh 单独跑一次（-only-testing），从欢迎页起：
+/// 界面回归用例。每个用例由 tools/ios/ui-regress.sh 单独跑一次（-only-testing），从欢迎页起：
 /// 清 App 数据 → 手动配对到隔离配对桩 → 决定页。判定看 App 日志（tools/ios/ui-regress-rules.tsv），不在这里断言结果。
 /// 用例名（去掉 test 前缀）= 判定表里的名字 = --invert 的参数。
 final class RegressionTests: UIRegressCase {
@@ -25,18 +25,18 @@ final class RegressionTests: UIRegressCase {
     }
 
     // 设置页「自动备份」：判定只认实际操作阶段的日志。准备阶段保存范围也会打一条 enabled=true，
-    // 它不许当作通过证据——判定要求它之后有实际操作阶段的 false→true（#1812）。
+    // 它不许当作通过证据——判定要求它之后有实际操作阶段的 false→true。
     func testSettingsRuleFull() {
         ruleCase()
     }
 
-    /// 有限授权路径（相册-only，#1787 保留）：决定页权限选「限制访问」选 1 张 → 设置页开「自动备份」
+    /// 有限授权路径：决定页权限选「限制访问」选 1 张 → 设置页开「自动备份」
     /// → App 带去系统设置 → 回前台（不改权限）→ 允许的照片按手选发一次、开关保持关。
     func testSettingsRuleLimited() {
         limitedRuleCase()
     }
 
-    /// #1453：单次挑图进主界面（照片权限未申请）→ 设置页开「自动备份」→ 进范围页申请照片权限点「不允许」。
+    /// 单次挑图进主界面（照片权限未申请）→ 设置页开「自动备份」→ 进范围页申请照片权限点「不允许」。
     /// 反证：答「允许完全访问」→ 日志为 full 而非 none ⇒ 判定 FAIL。
     func testSettingsRuleDenied() {
         let answer = inverted ? SystemButton.photosFull : SystemButton.dontAllow
@@ -59,7 +59,7 @@ final class RegressionTests: UIRegressCase {
         }
         if !inverted {
             // 正向：再真实打开，最终开启。判定要求 false 之后新出现一条 enabled=true，
-            // 准备阶段那条 enabled=true 不算数，实际操作失效必红（#1812）。
+            // 准备阶段那条 enabled=true 不算数，实际操作失效必红。
             // 不在界面上断言开关：开成功后 App 会 push 进选范围页（`openScopeEditor`），开关已不在界面上，
             // 读它必报「No matches found for Descendants matching type Switch」；结论以 App 日志为准（见文件开头）。
             flip(rule)
@@ -98,7 +98,7 @@ final class RegressionTests: UIRegressCase {
     private func pickOnePhotoInLimitedSheet() {
         let deadline = Date().addingTimeInterval(20)
         while Date() < deadline {
-            // #1941：优先选静态图片格子（跳过视频与非可选占位项）；未命中前缀时再回退到既有索引策略。
+            // 优先选静态图片格子（跳过视频与非可选占位项）；未命中前缀时再回退到既有索引策略。
             if let cell = firstStaticPhotoPickerCell() ?? pickerCell(at: 1) ?? pickerCell(at: 0) ?? firstPickerCell() {
                 tapPickerCell(cell)
                 UIReg.say("LIMITED_SELECTED 1")
@@ -144,7 +144,7 @@ final class RegressionTests: UIRegressCase {
         settle(5)
     }
 
-    /// #1840：单次入口能选到视频（产品口径 2026-11-17：只允许图片与视频）。
+    /// 单次入口能选到视频。
     func testSettingsPickVideo() {
         launchFreshAndPair(resetPhotos: false)
         reachSettingsViaPick()

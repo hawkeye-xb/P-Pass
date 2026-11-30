@@ -12,6 +12,7 @@ public struct MediaAlbum: Equatable, Sendable {
         case smartAlbum(PHAssetCollectionSubtype)
     }
 
+    /// `PHAssetCollection.localIdentifier`（字符串形式的系统相册唯一标识）。
     public let id: String
     /// nil = 系统未给名或空白，由 UI 本地化成「未命名相册」。
     public let title: String?

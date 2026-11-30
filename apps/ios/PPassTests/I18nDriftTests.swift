@@ -1,8 +1,7 @@
 import XCTest
 @testable import PPass
 
-/// #316：i18n 的第四个消费者——iOS 捆绑副本不许漂移（对位 Android
-/// `DiagTextTest.bundled_assets_never_drift_from_repo_source`）。
+/// iOS 捆绑 i18n 副本不许漂移（与 `assets/i18n/<lang>.json` 保持一致）。
 ///
 /// 比的是**原始字符串**（不是解析后的 JSON 对象）：一侧是仓库源文件 `assets/i18n/<lang>.json`，
 /// 另一侧是**构建出来的 App bundle 里**的 `i18n/<lang>.json`——比仓库里的副本更进一步，连
@@ -32,7 +31,7 @@ final class I18nDriftTests: XCTestCase {
         }
     }
 
-    /// #1302：手机包只捆跨端集合（线上 msg_key），原样例 ui.paired_count 是桌面 key、已不在包里；
+    /// 手机包只捆跨端集合（线上 msg_key），原样例 ui.paired_count 是桌面 key、已不在包里；
     /// 占位符替换是解析器的行为，改用内联样例字典，捆绑字典仍用来验 nil 与按语言选文件。
     func test_resolver_fills_placeholders_and_returns_nil_for_unknown_keys() throws {
         let sample = Data(#"{"ui.paired_count": "Paired devices: {n}"}"#.utf8)

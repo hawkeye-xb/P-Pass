@@ -2,7 +2,7 @@ import Foundation
 import XCTest
 @testable import PPassCore
 
-/// #1122 / #1119：契约——本端的关闭码常量 / 判据与 Rust 注册表快照一致（关闭码唯一定义在 `crates/proto/src/close_codes.rs`）。
+/// 契约——本端的关闭码常量 / 判据与 Rust 注册表快照一致（关闭码唯一定义在 `crates/proto/src/close_codes.rs`）。
 final class DesktopCloseCodesContractTests: XCTestCase {
     func testRegistryMatchesRustSnapshot() throws {
         let rust = try ProtoJSON.decode([CloseCodeEntry].self, from: RepoFixtures.goldenBody("snapshots__close_codes_registry"))
@@ -21,7 +21,7 @@ final class DesktopCloseCodesContractTests: XCTestCase {
     }
 }
 
-/// #1122：关闭帧 → 「未配对」的判定（含关闭方核对）与它汇入既有「被拒」归类。
+/// 关闭帧 → 「未配对」的判定（含关闭方核对）与它汇入既有「被拒」归类。
 final class DesktopCloseRejectionTests: XCTestCase {
     private let daemon = String(repeating: "ab", count: 32)
     private let stranger = String(repeating: "cd", count: 32)
@@ -66,7 +66,7 @@ final class DesktopCloseRejectionTests: XCTestCase {
     }
 }
 
-/// #1124：共享 Rust 核心的关闭监听 → 配对失效入口。任何一条连接（订阅流、取原图也算）被记录的电脑以
+/// 共享 Rust 核心的关闭监听 → 配对失效入口。任何一条连接（订阅流、取原图也算）被记录的电脑以
 /// 401 / 410 关掉都立即记成配对失效（随后被拒即清理）；别的关闭方、别的码、没有配对一律不动。
 /// 反证（已实测）：去掉 recordDesktopClose 里的 desktopRejection 判定 ⇒「别的关闭方」「别的码」两条变红
 /// （「没有配对」一条由 pairingId 为空先挡住，不受影响）。

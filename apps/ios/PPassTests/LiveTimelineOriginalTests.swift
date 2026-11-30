@@ -3,7 +3,7 @@ import PPassCore
 import XCTest
 @testable import PPass
 
-/// 取原图（#953）：哈希校验、取消清半截文件、tmp/ppass-share 即用即清。
+/// 取原图：哈希校验、取消清半截文件、tmp/ppass-share 即用即清。
 final class LiveTimelineOriginalTests: XCTestCase {
     private struct TicketTransport: CtrlTransport {
         func call(method: String, paramsJSON: Data, timeoutMs: UInt64?) async throws -> Data {
@@ -78,7 +78,7 @@ final class LiveTimelineOriginalTests: XCTestCase {
         XCTAssertEqual(leftovers(), [])
     }
 
-    // MARK: #1149 桌面给的 hash 先验格式再拼路径
+    // MARK: 桌面给的 hash 先验格式再拼路径
 
     private func item(id: String, isVideo: Bool = false) -> TimelineItem {
         TimelineItem(id: id, takenAt: Date(), isVideo: isVideo, width: nil, height: nil, bytes: 4, isMine: nil)

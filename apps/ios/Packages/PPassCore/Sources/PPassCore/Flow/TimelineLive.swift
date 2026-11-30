@@ -11,9 +11,11 @@ public struct TimelineRetryDecision: Equatable, Sendable {
 }
 
 public enum TimelineRetryPolicy {
+    /// 订阅重连退避序列（ms，对位 Android `SUBSCRIBE_RETRY_DELAYS_MS`）。
     public static let delaysMs: [Int64] = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000]
     /// 连上并撑过该时长才断，视作曾经可用、退避清零。
     public static let wasLiveMs: Int64 = 5_000
+    /// 订阅之外的兜底刷新频率（ms，对位 Android `FULL_REFRESH_FALLBACK_MS`）。
     public static let fallbackMs: Int64 = 60_000
 
     public static func next(attempt: Int, wasLive: Bool, delays: [Int64] = delaysMs) -> TimelineRetryDecision {
@@ -23,6 +25,7 @@ public enum TimelineRetryPolicy {
     }
 }
 
+/// 实时订阅会话状态（对位 Android `SubscriptionSessionState`）。
 public struct TimelineLiveState: Equatable, Sendable {
     public var attempt = 0
     public var exhausted = false
@@ -90,6 +93,7 @@ public struct TimelineLiveChrome: Equatable, Sendable {
     public let showReconnecting: Bool
     public let showExhaustedRetry: Bool
 
+    /// 从唯一连接状态派生提示开关：重连中与断开由同一事实源决定，与存储电脑详情页同源。
     public init(connection: ConnectionState) {
         showReconnecting = connection.status == .reconnecting
         showExhaustedRetry = connection.status == .offline

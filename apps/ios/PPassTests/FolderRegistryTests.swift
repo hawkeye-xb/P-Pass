@@ -1,4 +1,4 @@
-// #1731 卡 2：SourceRegistry 的合同测试。ADR「验收标准 E1/E2」Registry 条目；全部用本地临时目录。
+// SourceRegistry 的合同测试（全部用本地临时目录）。
 import XCTest
 @testable import PPass
 
@@ -195,7 +195,7 @@ final class FolderRegistryTests: XCTestCase {
         _ = url
     }
 
-    // 书签写盘失败：addFolder 抛错、来源未启用（ADR「不假装登记成功」）。
+    // 书签写盘失败：addFolder 抛错、来源未启用。
     // 反证：吞掉写失败直接返回 id → 来源在内存里活着、重启后凭空消失 → 红线上的事故；测试用只读目录锁住这条。
     func testPersistFailureDoesNotRegisterTheSource() throws {
         let readOnly = dir.appendingPathComponent("readonly", isDirectory: true)
@@ -217,7 +217,7 @@ final class FolderRegistryTests: XCTestCase {
         XCTAssertTrue(locked.allRecords().isEmpty, "来源未启用")
     }
 
-    // MARK: #1763 重新授权（设置页）：既有记录上原子换书签，保留 id 与 opaque 映射
+    // MARK: 重新授权（设置页）：既有记录上原子换书签，保留 id 与 opaque 映射
 
     // 换书签成功：id 不变、映射保留、状态回 registered、书签确实是新目录的（换到另一个真实目录）。
     // 反证：reauthorize 删掉重建（新 id）→ 映射丢失 → 第一条红；只换内存不落盘 → 重建实例读到旧书签 → 第二条红。
@@ -240,7 +240,7 @@ final class FolderRegistryTests: XCTestCase {
         XCTAssertEqual(root.url.lastPathComponent, "after", "书签换到重新授权的目录")
     }
 
-    // 书签生成失败（对不存在的路径重新授权）→ 抛错，旧书签原样保留（不先毁后建，ADR §5）。
+    // 书签生成失败（对不存在的路径重新授权）→ 抛错，旧书签原样保留。
     func testReauthorizeFailureKeepsOldBookmark() throws {
         let url = try makeFolder(name: "keepme")
         let id = try registry.addFolder(at: url, displayName: "keepme")
@@ -261,7 +261,7 @@ final class FolderRegistryTests: XCTestCase {
     }
 
     // 移除落盘失败：抛错且内存回退（记录与墓碑都还原，重启不会凭空复活或凭空消失）——与 add/reauthorize
-    // 同口径（#1763 评审建议4）。反证：吞掉写失败 → 记录在内存里没了、盘上还在，重启后目录复活且无提示 → 红。
+    // 同口径。反证：吞掉写失败 → 记录在内存里没了、盘上还在，重启后目录复活且无提示 → 红。
     // 先在可写目录登记成功，再把**注册表目录**设只读锁住原子写的临时文件创建（外层目录锁不住已存在目录里的写）。
     func testRemovePersistFailureRollsBack() throws {
         let registryDir = dir.appendingPathComponent("locked-rm-registry", isDirectory: true)
@@ -279,7 +279,7 @@ final class FolderRegistryTests: XCTestCase {
         XCTAssertFalse(locked.record(id: id) == nil && locked.isKnownOrRemoved(id), "不留没有记录的墓碑")
     }
 
-    // MARK: #1770 共享 App 容器显示名（物理末段固定 Documents，系统本地化名在安全作用域内读）
+    // MARK: 共享 App 容器显示名（物理末段固定 Documents，系统本地化名在安全作用域内读）
 
     // 共享 App 容器（如 Blackmagic Camera）：末段是 Documents，本地化名解析出真实应用名。
     // 反证：直接用 lastPathComponent → 返回 "Documents" → 覆盖不到「黑魔法显示成 Documents」的现场。

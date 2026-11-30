@@ -1,5 +1,8 @@
 // BGTaskScheduler 薄层，业务判定在 PPassCore（BackgroundWakePlanner / BackgroundRun）。
-// 系统要求所有 task identifier 必须在启动完成前注册完成，否则 submit 会被拒绝。
+// 系统接线要求：Info.plist 的 BGTaskSchedulerPermittedIdentifiers 必须包含长任务
+// BackgroundWakePlanner.identifier（com.hawkeyexb.ppass.backup）与短任务 BackgroundWakePlanner.shortTaskIdentifier
+//（com.hawkeyexb.ppass.refresh），UIBackgroundModes 需含 processing 与 fetch；
+// 且所有 task identifier 必须在启动完成前注册完成，否则 submit 会被系统拒绝。
 #if canImport(BackgroundTasks) && canImport(UIKit)
 import BackgroundTasks
 import Foundation

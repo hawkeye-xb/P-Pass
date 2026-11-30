@@ -1,4 +1,4 @@
-// #338：OrderStore 契约（对位 Android `OrderStoreContract.kt` 逐条），对着真实 SQLite 文件跑；
+// OrderStore 契约，对着真实 SQLite 文件跑；
 // 另加 Android JVM 上跑不了、iOS 能真跑的几条：跨「重启」读回、事务中途失败整体回滚、坏库删库重建、字节序。
 import Foundation
 import XCTest
@@ -188,7 +188,7 @@ final class OrderStoreTests: XCTestCase {
         XCTAssertEqual(try store.confirmedWithHashAfter(0, limit: 10).count, 2)
     }
 
-    /// #459：标记不动 updated_at，只对 CONFIRMED 生效，值没变返回 false。
+    /// 标记不动 updated_at，只对 CONFIRMED 生效，值没变返回 false。
     func testSourceMissingFlagOnlyOnConfirmedAndNeverMovesUpdatedAt() throws {
         let store = try newStore()
         let kept = try store.insert(newOrder("m1", .confirmed))
@@ -241,7 +241,7 @@ final class OrderStoreTests: XCTestCase {
         XCTAssertNil(try store.openRoundId())
     }
 
-    /// #935：配对（App 侧的唯一入口）必须走「换桌面」清理——否则新电脑继承旧电脑的「已确认」，首页显示 4/4 已备份而新电脑一张都没有。
+    /// 配对（App 侧的唯一入口）必须走「换桌面」清理——否则新电脑继承旧电脑的「已确认」，首页显示 4/4 已备份而新电脑一张都没有。
     func testPairingANewDesktopDoesNotInheritTheOldDesktopsConfirmedCount() throws {
         let store = try newStore()
         try adoptDesktop(store, daemonNodeId: "node-a", nowMs: 1_000)
@@ -256,7 +256,7 @@ final class OrderStoreTests: XCTestCase {
         XCTAssertGreaterThan(try store.insert(newOrder("m1", .pending)).id, 1_800_000_000_000)
     }
 
-    /// #935 守护：重新配对同一台电脑（断开 / 地址变了再扫码）不清账本，已备份的不重传。
+    /// 重新配对同一台电脑（断开 / 地址变了再扫码）不清账本，已备份的不重传。
     func testRepairingTheSameDesktopKeepsConfirmedOrders() throws {
         let store = try newStore()
         try adoptDesktop(store, daemonNodeId: "node-a", nowMs: 1_000)
@@ -296,7 +296,7 @@ final class OrderStoreTests: XCTestCase {
         XCTAssertFalse(try reopened.claimOwner("desk-a", idFloor: 0), "同一台桌面重开不清")
     }
 
-    /// 坏库：对位 Android 默认 DatabaseErrorHandler——删库重建，空账本照常可用，并说实话（日志 + 标志位）。
+    /// 坏库：。
     func testACorruptDatabaseIsRecreatedAndReported() throws {
         tmp.write(SQLiteOrderStore.fileName, String(repeating: "garbage not a sqlite file ", count: 200))
         let logger = RecordingLogger()

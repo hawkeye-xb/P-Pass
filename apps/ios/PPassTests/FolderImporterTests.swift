@@ -1,4 +1,4 @@
-// #1731 卡 2：FolderImporter 的合同测试（引用导入 / by_reference / 失败口径 / release 幂等）。
+// FolderImporter 的合同测试（引用导入 / by_reference / 失败口径 / release 幂等）。
 // 用真 NativeProvider（FFI provider 对本地临时目录）+ 本地媒体目录；不需要真机授权。
 import XCTest
 import PPassCore
@@ -70,7 +70,7 @@ final class FolderImporterTests: XCTestCase {
         XCTAssertTrue(stillThere, "引用导入的内容在 store 里")
     }
 
-    // #1821：崩溃重启后（provider 重建、进程内引用映射清空）同一文件必须仍走引用导入，
+    // 崩溃重启后（provider 重建、进程内引用映射清空）同一文件必须仍走引用导入，
     // 不能退化成复制整份文件（占盘 1x）。反证：去掉 provider 启动时对旧 store 的退役，
     // 重启后会按 already_in_store 回退复制，store 里出现 .data 载荷。
     func testRestartImportsSameFileByReferenceAgain() async throws {
@@ -92,7 +92,7 @@ final class FolderImporterTests: XCTestCase {
         XCTAssertTrue(data.isEmpty, "重启后不许复制整份文件：\(data)")
     }
 
-    // provider store 里的某类文件（#1821：引用导入只有 outboard，复制才有 .data）。
+    // provider store 里的某类文件。
     private func storeFiles(extension ext: String) throws -> [URL] {
         let root = providerDir.appendingPathComponent("iroh-blobs-provider")
         guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else {
@@ -150,7 +150,7 @@ final class FolderImporterTests: XCTestCase {
         guard case let .imported(hash, _) = r else { return XCTFail() }
         importer.release(hash)
         importer.release(hash)
-        // 1x 占盘验收口径：短暂等待 GC 后核对内容真的被回收（不靠 GC 间隔默认 60s 的运气）。
+        // 短暂等待 GC 后核对内容真的被回收（不靠 GC 间隔默认 60s 的运气）。
         let deadline = Date().addingTimeInterval(70)
         var gone = false
         while Date() < deadline {

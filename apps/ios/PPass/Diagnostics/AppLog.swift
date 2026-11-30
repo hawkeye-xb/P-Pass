@@ -17,6 +17,7 @@ enum AppLog {
         return log
     }()
 
+    /// 本机设备名登记一次，之后任何日志行里出现都统一抹成 `<device>`。
     private static let registeredOwnName: Void = LogRedact.registerDeviceNames([UIDevice.current.name])
 
     static func log(_ message: String) {

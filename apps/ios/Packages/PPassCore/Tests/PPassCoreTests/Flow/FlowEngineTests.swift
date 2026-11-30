@@ -193,7 +193,7 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(end, .idle)
     }
 
-    // 断开（UX-06）：正在传的这一轮被取消、回到空闲，且不写暂停标志（暂停意图属于断开清单里的 keep）。
+    // 断开：正在传的这一轮被取消、回到空闲，且不写暂停标志（暂停意图属于断开清单里的 keep）。
     // 反证：stopForDisconnect 不取消当前循环 → 状态仍是 running，红；误写暂停标志 → pausedFlag 为真，红。
     func testStopForDisconnectCancelsTheRunningRoundAndLeavesNoPauseFlag() async throws {
         let rig = try Rig()

@@ -90,7 +90,7 @@ final class FolderSettingsTests: XCTestCase {
         }
     }
 
-    // #1961：移除确认标题带文件夹名（%@），中英都要真的插进去。反证：标题退回「移除这个文件夹？」无占位符，本条红。
+    // 移除确认标题带文件夹名（%@），中英都要真的插进去。反证：标题退回「移除这个文件夹？」无占位符，本条红。
     func testRemoveConfirmTitleInterpolatesFolderName() throws {
         for lang in ["zh-Hans", "en"] {
             let path = try XCTUnwrap(Bundle.main.path(forResource: lang, ofType: "lproj"))
@@ -103,7 +103,7 @@ final class FolderSettingsTests: XCTestCase {
         }
     }
 
-    // #1961：文件夹卡片的「N 张」——默认 0（兼容既有构造），相等性包含张数。
+    // 文件夹卡片的「N 张」——默认 0（兼容既有构造），相等性包含张数。
     func testFolderSourceInfoCarriesMediaCount() {
         XCTAssertEqual(FolderSourceInfo(id: "f", displayName: "F", available: true).count, 0)
         XCTAssertEqual(FolderSourceInfo(id: "f", displayName: "F", available: true, count: 7).count, 7)
@@ -111,7 +111,7 @@ final class FolderSettingsTests: XCTestCase {
                           FolderSourceInfo(id: "f", displayName: "F", available: true, count: 8))
     }
 
-    // #1961：张数按图片 / 视频扩展名递归统计（与 FolderMediaSource 的过滤同口径），子目录里的媒体也计入，
+    // 张数按图片 / 视频扩展名递归统计（与 FolderMediaSource 的过滤同口径），子目录里的媒体也计入，
     // 非媒体文件不计。反证：不过滤扩展名（把 notes.txt 算进去）或只数顶层（漏 nested/c.png），本条红。
     func testFolderMediaCountCountsImagesAndVideosRecursively() async throws {
         let url = try makeFolder(name: "counted")
@@ -126,7 +126,7 @@ final class FolderSettingsTests: XCTestCase {
         XCTAssertEqual(count, 3, "a.jpg + b.mp4 + nested/c.png（notes.txt 不算）")
     }
 
-    // #1961：书签坏了读不到目录时张数记 0（卡片同时显示「等待重新授权」），不编数字。
+    // 书签坏了读不到目录时张数记 0（卡片同时显示「等待重新授权」），不编数字。
     func testFolderMediaCountIsZeroWhenUnavailable() async throws {
         let url = try makeFolder(name: "count-broken")
         let id = try registry.addFolder(at: url, displayName: "broken")
@@ -137,7 +137,7 @@ final class FolderSettingsTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
-    // MARK: refreshFolderSources 的复用与退役（#1763 评审建议1 判红）
+    // MARK: refreshFolderSources 的复用与退役
 
     // 注册表里还在的 id 复用原实例（=== 同一实例——整体重建会在换集合瞬间放掉仍在供数期的根授权，
     // 别处目录正在供数的大文件会因此失败）；注册表里消失的 id 进 dropped 且不再在装配集合里。

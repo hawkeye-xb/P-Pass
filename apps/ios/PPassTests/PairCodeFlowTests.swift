@@ -4,7 +4,7 @@ import PPassTransport
 import XCTest
 @testable import PPass
 
-/// #1118 配对验证码状态机（假电脑 + 假 PAKE；真 PairPhone 由 FFI 冒烟与集成 / 真机覆盖）。
+/// 配对验证码状态机（假电脑 + 假 PAKE；真 PairPhone 由 FFI 冒烟与集成 / 真机覆盖）。
 /// 每条断言的反证（临时改坏实现 → 红 → 改回）见汇报。
 final class PairCodeFlowTests: XCTestCase {
     private typealias F = PairFixtures
@@ -119,7 +119,7 @@ final class PairCodeFlowTests: XCTestCase {
         XCTAssertEqual(crypto.session.events.filter { $0.hasPrefix("finish") }.count, 1)
     }
 
-    // MARK: #1264 扫到过期 / 已关掉的二维码
+    // MARK: 扫到过期 / 已关掉的二维码
 
     /// 电脑的配对窗口已关：握手时就用 401 关掉连接。说「二维码已过期」，不是「连不上」，也不是「电脑说不」；不发申请。
     /// 反证：去掉 hello 处的 pairWindowClosed 判断 ⇒ 落到 .unreachable，本条红。
@@ -129,7 +129,7 @@ final class PairCodeFlowTests: XCTestCase {
         XCTAssertEqual(v, .qrExpired)
         XCTAssertFalse(desk.methods.contains(Methods.pairRequest))
         XCTAssertEqual(v.outcome, .refused(note: .qrExpired, ownerSaidNo: false))
-        // 10-29 文案 C10：单独一页，标题「二维码已过期」、正文「二维码 10 分钟内有效。」（对位 Android）。
+        // 单独一页，标题「二维码已过期」、正文「二维码 10 分钟内有效。」。
         XCTAssertEqual(PairNote.titleKey(.qrExpired, ownerSaidNo: false), "pair_qr_expired_title")
         XCTAssertEqual(PairNote.qrExpired.key, "pair_qr_expired_body")
         XCTAssertEqual(PairNote.titleKey(.denied, ownerSaidNo: true), "pair_refused_title")

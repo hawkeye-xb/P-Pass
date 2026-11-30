@@ -1,6 +1,6 @@
 import XCTest
 
-/// #1744 目录来源真机 E3：只负责像用户一样点系统目录选择器（我的 iPhone → 目标目录路径 → 打开）。
+/// 目录来源真机 E3：只负责像用户一样点系统目录选择器（我的 iPhone → 目标目录路径 → 打开）。
 /// 判定一律看 App 落盘日志与 status.json（UIRegress 同一约定：这里不判 PASS/FAIL，点不到才让 XCTest 失败）。
 /// 由 tools/e3/scenarios/ios/folder-blackmagic.sh 经 xcodebuild test -only-testing 驱动；环境经 TEST_RUNNER_ 前缀传入：
 ///   UIREG_RUN     登记轮次串（透传给 App 的 PPASS_E2E_RUN）
@@ -280,7 +280,7 @@ final class FolderPickerDrive: XCTestCase {
             .replacingOccurrences(of: "’", with: "'").trimmingCharacters(in: .whitespaces).lowercased()
     }
 
-    /// #1744 E3「后台只记录系统实际行为」：本用例自己带 env 启动 App（配对+备份一轮），
+    /// E3「后台只记录系统实际行为」：本用例自己带 env 启动 App（配对+备份一轮），
     /// 启动 UIREG_HOME_WAIT 秒后按 Home 把它退到后台（记录系统真实行为，不做任何进度承诺）。
     /// TEST_RUNNER_UIREG_HOME_WAIT = 按 Home 前等待的秒数（场景脚本用它对齐「进入传输中」）。
     /// TEST_RUNNER_UIREG_RUN / TEST_RUNNER_UIREG_PAIR_LINK 透传给 App 的 PPASS_E2E_*。

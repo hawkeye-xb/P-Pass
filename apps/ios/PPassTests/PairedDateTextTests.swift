@@ -1,7 +1,7 @@
 import XCTest
 @testable import PPass
 
-/// #1206：「存储电脑」的配对日期按界面语言给本地化长日期，不写死中文格式串（与 Android `pairedDateText` 同一对结果）。
+/// 「存储电脑」的配对日期按界面语言给本地化长日期，不写死中文格式串（与 Android `pairedDateText` 同一对结果）。
 /// E2 反证：把实现改回 `dateFormat = "yyyy年M月d日"`，下面两条用例都会红。
 final class PairedDateTextTests: XCTestCase {
     /// 本地 2026-10-14 正午：无论模拟器在哪个时区，格式化出来都是 10 月 14 日。

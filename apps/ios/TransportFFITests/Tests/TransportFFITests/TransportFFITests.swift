@@ -1,4 +1,4 @@
-// IOS-06（#313）：Swift 经 XCFramework 调 Rust 导出的 BLAKE3 / proto 编解码 / provider /
+// Swift 经 XCFramework 调 Rust 导出的 BLAKE3 / proto 编解码 / provider /
 // 控制面客户端。本文件里没有任何 BLAKE3 或帧编解码的 Swift 实现——只有输入数据的生成与比对。
 import Foundation
 import PPassCore
@@ -155,7 +155,7 @@ final class TransportFFITests: XCTestCase {
             as! [String: Any]
         XCTAssertEqual(back["method"] as? String, "hello")
         XCTAssertThrowsError(try decodeFrameJson(frame: frame.prefix(frame.count - 1)))
-        // #1070：Rust 侧 PROTO_VER 与 Swift 侧 ProtoVersion.current 必须是同一个数，不写死字面量。
+        // Rust 侧 PROTO_VER 与 Swift 侧 ProtoVersion.current 必须是同一个数，不写死字面量。
         XCTAssertEqual(protoVersion(), ProtoVersion.current)
     }
 
@@ -179,7 +179,7 @@ final class TransportFFITests: XCTestCase {
         XCTAssertNil(bare.relayUrl)
         XCTAssertEqual(bare.token, "deadbeefdeadbeefdeadbeef")
 
-        // #1149：严格校验——node 必须 64 位 hex、t 必须 24 位 hex、relay 必须 https + 合法主机名。
+        // 严格校验——node 必须 64 位 hex、t 必须 24 位 hex、relay 必须 https + 合法主机名。
         let tok = "0123456789abcdef01234567"
         for malformed in [
             "ppf://pair?node=\(node.dropLast(2))&t=\(tok)",                    // node 太短
@@ -238,7 +238,7 @@ final class TransportFFITests: XCTestCase {
         provider.shutdown()
     }
 
-    /// #1126：provider 的关闭监听只报「已配对电脑用非 0 应用码关连接」；本地的 revoke / release / 停传输 / shutdown 都不报。
+    /// provider 的关闭监听只报「已配对电脑用非 0 应用码关连接」；本地的 revoke / release / 停传输 / shutdown 都不报。
     /// （410 的正向路径由 Rust 侧测试覆盖。）注册与清除（nil）都不抛。
     func testProviderLocalCloseDoesNotFirePeerCloseListener() throws {
         let root = FileManager.default.temporaryDirectory
@@ -296,7 +296,7 @@ final class TransportFFITests: XCTestCase {
         XCTAssertEqual(deniedResp["ok"] as? Bool, false, denied)
         print("ctrl diag.status (unpaired) reply: \(denied)")
 
-        // #963：未配对身份发 timeline.subscribe——流式调用收到的第一帧就是拒绝应答，随后流结束。
+        // 未配对身份发 timeline.subscribe——流式调用收到的第一帧就是拒绝应答，随后流结束。
         let rec = StreamRecorder()
         let handle = try client.openStream(peerToken: token, method: "timeline.subscribe", paramsJson: "{}",
                                            connectTimeoutMs: 0, listener: rec)
@@ -307,7 +307,7 @@ final class TransportFFITests: XCTestCase {
         print("ctrl timeline.subscribe (unpaired): frames=\(rec.frames) closed=\(String(describing: rec.closed))")
     }
 
-    // MARK: - G2 模拟器版（IOS-07 #334）：provider 挂起前后 → 本机隔离 daemon 拉走一张 → 凭据回来
+    // MARK: G2 模拟器版：provider 挂起前后 → 本机隔离 daemon 拉走一张 → 凭据回来
 
     private struct PrintLogger: CoreLogger {
         func log(_ message: String) { print("core-log: \(message)") }
@@ -364,11 +364,11 @@ final class TransportFFITests: XCTestCase {
         let peer = try parsePairLink(link: "ppf://pair?node=\(link.nodeId)&t=\(link.token)&a=\(directToken)").peerToken
 
         // ② 配对：pair.request(ack_then_poll) 立即回执 → 轮询 pair.status 到业主点允许
-        //    （宿主脚本的 owner_loop 代点）。阻塞式 pair.request 已退役（#1050）。
+        //    （宿主脚本的 owner_loop 代点）。阻塞式 pair.request 已退役。
         let client = try CtrlClient.bind(
             config: CtrlConfig(secretKey: nil, relayUrls: [], offline: true, bindTimeoutMs: 0))
         defer { client.shutdown() }
-        // #1118：验证码交换走共享 Rust 内核（PairPhone）；验证码由手机生成，提交成功后写进 `$E2E/pair_code.txt`
+        // 验证码交换走共享 Rust 内核（PairPhone）；验证码由手机生成，提交成功后写进 `$E2E/pair_code.txt`
         // （`PAIR_CODE=<码> node=<本机 NodeId>`），宿主脚本的 owner_loop 按 node 取码调 pairing.confirm。
         let phoneNode = try client.nodeId()
         let code = try pairCodeGenerate()
@@ -447,7 +447,7 @@ final class TransportFFITests: XCTestCase {
             print("G2 suspension step skipped (PPASS_SUSPEND_SECS=0)")
         }
 
-        // #963：offer 之前订阅好推送，确认帧到了才 offer（桌面的 broadcast 不重放）。
+        // offer 之前订阅好推送，确认帧到了才 offer（桌面的 broadcast 不重放）。
         let push = StreamRecorder()
         let subscription = try client.openStream(peerToken: peer, method: "timeline.subscribe", paramsJson: "{}",
                                                  connectTimeoutMs: 0, listener: push)
@@ -481,7 +481,7 @@ final class TransportFFITests: XCTestCase {
         XCTAssertFalse((r["receipt_id"] as? String ?? "").isEmpty)
         print("G2 receipt: \(r)")
 
-        // #963：同一张的完成也经推送到达（flow.delivered，带这张的 queue_sequence 与同一份回执）。
+        // 同一张的完成也经推送到达（flow.delivered，带这张的 queue_sequence 与同一份回执）。
         try waitFor(15, "flow.delivered push") {
             push.frames.contains { ($0["event"] as? String) == "flow.delivered"
                 && (($0["data"] as? [String: Any])?["queue_sequence"] as? Int) == 1 }
@@ -502,7 +502,7 @@ final class TransportFFITests: XCTestCase {
         XCTAssertNotNil(landed, "the photo must be materialized under the daemon library \(library.path)")
         print("G2 landed on desktop: \(landed ?? "-")")
 
-        // ⑦ 反证（IOS-07 验收 3）：放掉 lease 的 TempTag ⇒ 下一个 GC 周期后 blob 消失。
+        // ⑦ 反证：放掉 lease 的 TempTag ⇒ 下一个 GC 周期后 blob 消失。
         provider.releaseRetention()
         try waitFor(15, "GC reclaims the released blob") { try !provider.hasBlob(hash: imported.hash) }
         let released = listing(store)
@@ -511,7 +511,7 @@ final class TransportFFITests: XCTestCase {
     }
 }
 
-/// #963：记录流式调用收到的帧与结束原因（FFI 回调来自 Rust 的 runtime 线程）。
+/// 记录流式调用收到的帧与结束原因（FFI 回调来自 Rust 的 runtime 线程）。
 private final class PeerCloseRecorder: PeerCloseListener, @unchecked Sendable {
     private let lock = NSLock()
     private var recorded: [String] = []

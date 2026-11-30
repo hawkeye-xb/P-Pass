@@ -4,7 +4,7 @@ import PPassCore
 import UIKit
 import XCTest
 
-/// #1962 / #2106：英雄卡与 Android `HomeScreen.kt` 双端对齐的纯值测试及真实视图几何回归测试。
+/// 英雄卡与 Android `HomeScreen.kt` 双端对齐的纯值测试及真实视图几何回归测试。
 @MainActor
 final class HeroCardTests: XCTestCase {
     private final class StubHeroEngine: BackupEngine {
@@ -178,7 +178,7 @@ final class HeroCardTests: XCTestCase {
         XCTAssertTrue(tapped)
     }
 
-    /// #2082：英雄卡四档底色与分隔线颜色一一对应 tokens.json 语义色。
+    /// 英雄卡四档底色与分隔线颜色一一对应 tokens.json 语义色。
     func testHeroSurfaceToneColorsAndDividers() {
         XCTAssertEqual(HeroCard.surfaceBackground(.act), PPColor.actBg)
         XCTAssertEqual(HeroCard.dividerColor(.act), PPColor.act.opacity(0.18))
@@ -190,7 +190,7 @@ final class HeroCardTests: XCTestCase {
         XCTAssertEqual(HeroCard.dividerColor(.safe), PPColor.safe.opacity(0.18))
     }
 
-    /// #2082：上半区 lastLine 只显示最近成功，即使 k > 0 也不再拼接待备份张数（避免与下半区 state_pending 重复）。
+    /// 上半区 lastLine 只显示最近成功，即使 k > 0 也不再拼接待备份张数（避免与下半区 state_pending 重复）。
     func testLastLineDoesNotAppendPendingCountWhenKIsPositive() {
         let withPending = BackupTriplet(n: 10, m: 4, lastSuccessAt: 1_700_000_000_000, confirmedRaw: 4)
         let zeroPending = BackupTriplet(n: 10, m: 10, lastSuccessAt: 1_700_000_000_000, confirmedRaw: 10)
@@ -206,7 +206,7 @@ final class HeroCardTests: XCTestCase {
         XCTAssertLessThanOrEqual(child.maxY, container.maxY + 0.5, "\(childName) maxY(\(child.maxY)) 超出进度行下边界(\(container.maxY))", file: file, line: line)
     }
 
-    /// #2106：标准字号下空闲态（AllSafe / Pending）与忙碌态（Preparing / Sending）进度行及整卡高度一致，
+    /// 标准字号下空闲态（AllSafe / Pending）与忙碌态（Preparing / Sending）进度行及整卡高度一致，
     /// 1.5× 大字号下进度行自身自然撑高，且两行文字与进度条完整落在进度行区域内不裁剪。
     func testHeroProgressRowHeightIsStableAcrossIdleAndBusyStatesAndExpandsAt1_5x() throws {
         let safeApp = makeHeroApp(state: .idle, pending: 0)

@@ -164,7 +164,7 @@ final class LiveBackend: @unchecked Sendable {
         identityFingerprint = String(blake3Hex(data: identity.key).prefix(8))
         #endif
         pairingStore = PairingStore(root: dir)
-        if let record = pairingStore.load() { LogRedact.registerDeviceNames([record.storageDeviceName]) }
+        if let record = pairingStore.load() { LogRedact.registerDeviceNames([record.storageDeviceName]) } // 电脑名不进日志
         onboarded = OnboardedDesktopsStore(directory: dir, logger: logger)
         let pairingStore = self.pairingStore
         // 任何连接被配对电脑以 401/410 关闭均按配对失效触发清理，其余按连不上处理

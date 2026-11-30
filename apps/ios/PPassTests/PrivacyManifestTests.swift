@@ -1,6 +1,6 @@
 import XCTest
 
-/// #937：隐私清单必须真的进了 App bundle 根目录——源码里有文件不等于打进了包，
+/// 隐私清单必须真的进了 App bundle 根目录——源码里有文件不等于打进了包，
 /// Apple 只认 bundle 里的那一份。声明内容是否覆盖用到的 API 由 tools/ios/check-privacy-manifest.py 守。
 final class PrivacyManifestTests: XCTestCase {
     func testPrivacyManifestIsBundledAndDeclaresNoTracking() throws {

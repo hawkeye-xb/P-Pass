@@ -4,9 +4,9 @@ import PPassTransport
 import XCTest
 @testable import PPass
 
-/// #974：断开时 provider 清理（对位 Android `clearFlowRuntime`：`setAllowedPeer(null)` + `revoke("")`）。
+/// 断开时 provider 清理。
 /// 走真实的原生 provider + 控制端点（离线回环）：断开之后旧 ticket 拉不到、导入被放掉；重新配对（同一进程）之后
-/// 重新导入 → 供数 → 取原图正常——与 #958 暂停同一套语义（stop + revoke 之后 handler 重建）。
+/// 重新导入 → 供数 → 取原图正常——与 同一套语义（stop + revoke 之后 handler 重建）。
 final class DisconnectProviderTests: XCTestCase {
     private var dir: URL!
     private var client: CtrlClient!
@@ -125,7 +125,7 @@ final class DisconnectProviderTests: XCTestCase {
         } catch {}
     }
 
-    /// #1015：setAllowedPeer 失败（node id 非法）必须留日志并返回 false；合法 id 返回 true 且不写日志。
+    /// setAllowedPeer 失败（node id 非法）必须留日志并返回 false；合法 id 返回 true 且不写日志。
     /// 反证：把 applyAllowedPeer 里的 logger.log 去掉 → 日志断言红；改回 `try?` 同样红。
     func testApplyAllowedPeerLogsFailure() throws {
         let log = LogLines()

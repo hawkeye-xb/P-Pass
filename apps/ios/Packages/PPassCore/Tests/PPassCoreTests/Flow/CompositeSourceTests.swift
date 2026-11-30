@@ -74,7 +74,7 @@ final class CompositeSourceTests: XCTestCase {
         MediaSnapshot(mediaId: id, sourceVersion: "1", bucketId: "b")
     }
 
-    // MARK: presence 合并（卡 1 钉死的契约）
+    // MARK: presence 合并
 
     // 任一来源不可信（nil）→ 整体 nil。
     // 反证：返回部分并集（把 nil 当空集继续归并）→ 返回了非 nil → 红。

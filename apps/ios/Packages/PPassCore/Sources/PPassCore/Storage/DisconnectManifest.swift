@@ -49,7 +49,7 @@ public enum DisconnectDisposition: Equatable, Sendable {
     case stop
 }
 
-/// 依据前缀：没有卡定过语义，现状保留、待拍板（与 Android 同一批行同一个结论）。
+/// 未显式变更语义项的默认保留前缀。
 public let undecidedBasis = "待拍板"
 
 /// 断开时的状态清单。**声明顺序就是执行顺序**（配对凭据最先作废）。

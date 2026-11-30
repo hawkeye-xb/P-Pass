@@ -3,8 +3,8 @@ import PPassMedia
 import XCTest
 @testable import PPass
 
-/// #1259：系统还没问过照片权限时，媒体源不碰 PhotoKit（第一次用 PhotoKit 取资源 / 读变更令牌会自动弹系统框，
-/// 配对后引擎那一轮会在配对页上抢先弹出，系统框只该由选范围页弹）。范围空集同样不发查询（FIX-T6）。
+/// 系统还没问过照片权限时，媒体源不碰 PhotoKit（第一次用 PhotoKit 取资源 / 读变更令牌会自动弹系统框，
+/// 配对后引擎那一轮会在配对页上抢先弹出，系统框只该由选范围页弹）。范围空集同样不发查询。
 /// 反证：去掉 `PhotoMediaSource` 里的 accessDecided 守卫，currentPosition 会读变更令牌，`history.calls` 不为 0，红。
 final class PhotoMediaSourceAccessTests: XCTestCase {
     /// 被读就记一笔：断言它一次都没被读。
@@ -93,7 +93,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertEqual(auth.requests, 1)
     }
 
-    /// #1811 评审：状态保留——已保存的相册在编辑态里全部保留（含当前列表里看不见的），权限恢复后重新可见；
+    /// 状态保留——已保存的相册在编辑态里全部保留（含当前列表里看不见的），权限恢复后重新可见；
     /// 从未保存则一律空。
     /// 反证：恢复「看不见的已保存相册不进编辑态」，第一条红。
     func testInitialSelectionKeepsInvisibleSavedAlbums() {
@@ -107,7 +107,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
                        [], "从未保存：仍然为空")
     }
 
-    /// #1811（评审）：没有存过的范围一律空——相机相册即使显式可用 / 显式传入也不预选；
+    /// 没有存过的范围一律空——相机相册即使显式可用 / 显式传入也不预选；
     /// 有保存记录时也不预选新相册，只保留已保存的相册。
     /// 反证：恢复 `ScopePolicy.initialSelection` 的「saved==nil 预选相机相册」，第一条红。
     func testInitialSelectionNeverPreselectsCameraAlbum() {
@@ -119,7 +119,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
                        ["mine"], "有保存记录：不预选相机相册，只保留已保存的")
     }
 
-    /// #1811 评审：刷新按「已保存 / 本次未保存」区分——
+    /// 刷新按「已保存 / 本次未保存」区分——
     /// 已保存相册即使在 none / albums 为空时也留在 checked（full 恢复后重新可见）；本次未保存勾选只在能展示时保留；
     /// 用户主动取消的已保存相册不会被刷新加回。只改编辑态，不写持久 scope。
     /// 反证：把已保存相册按可见性过滤，第一条（none）红；把「不在 current 就加回」，取消一条红。
@@ -153,7 +153,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertEqual(removedFolder, ["a"], "已移除目录不能靠刷新复活")
     }
 
-    /// #1811 评审：权限切换后保存不会误删原范围——编辑态保留着不可见的已保存相册，原样保存时落盘不变。
+    /// 权限切换后保存不会误删原范围——编辑态保留着不可见的已保存相册，原样保存时落盘不变。
     /// 反证：把初始选择改成「只保留可见相册」，保存端收到空集即删掉 a，本断言红。
     func testSavingAfterPermissionRoundTripKeepsSavedScope() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -182,7 +182,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertFalse(source.contains("sendAllowedPhotos()"), "授权不等于发起单次传输")
     }
 
-    /// #1811：权限两态——有限授权与拒绝在范围页是同一套「相册未完整授权」，相册不进自动范围，文件夹照常。
+    /// 权限两态——有限授权与拒绝在范围页是同一套「相册未完整授权」，相册不进自动范围，文件夹照常。
     /// 未完整授权时相册卡片只显示当前编辑态里选中的（已保存 + 本次勾选），保证没有隐藏、无法取消的勾选。
     /// 反证：`notice(for:)` 把 `.partial` 当可选项（旧行为），本组红。
     func testIncompletePhotoAccessUsesOneNoticeState() {
@@ -214,7 +214,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertEqual(try store.selectedBucketIds(), ["folder:f1"])
     }
 
-    /// #1811 评审：混合范围 [a, folder:f] 在 partial 下能看到并取消 a；保存后成为纯文件夹并已提交。
+    /// 混合范围 [a, folder:f] 在 partial 下能看到并取消 a；保存后成为纯文件夹并已提交。
     /// 反证：`visibleAlbums` 不显示 checked 里的相册（旧「未完整授权全隐藏」），第一步红；保存端退回「不可见就保留」，第二步红。
     func testMixedScopeCanCancelSavedAlbumUnderPartialAccess() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -234,7 +234,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertEqual(try store.selectedBucketIds(), ["folder:f"])
     }
 
-    /// #1811 评审：规则初值——savedScope 读失败不得落关（保留「尚未初始化」），下次能读到真实范围再按现状初始化；
+    /// 规则初值——savedScope 读失败不得落关（保留「尚未初始化」），下次能读到真实范围再按现状初始化；
     /// 已有存值不覆盖。
     /// 反证：恢复旧写法 `(try? savedScope()) ?? nil`（读失败当 nil），第一条断言红。
     func testAutoRuleInitDefersWhenScopeUnreadable() throws {
@@ -257,7 +257,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertEqual(prefs.stored(), true)
     }
 
-    /// #1811 评审：成功读到 nil / 空集按定案关；非完整授权不读范围、直接关。
+    /// 成功读到 nil / 空集则关闭；非完整授权不读范围、直接关。
     func testAutoRuleInitOffForNilEmptyScopeOrIncompleteAccess() throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: base) }
@@ -284,7 +284,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         XCTAssertEqual(partialPrefs.stored(), false)
     }
 
-    /// #1933 缺陷 1：曾授予照片权限（inbox.db 已有 token）后系统改回 .denied / .restricted 时，
+    /// 曾授予照片权限（inbox.db 已有 token）后系统改回 .denied / .restricted 时，
     /// PhotoMediaSource 不再碰 PhotoKit inbox（不抛 UNEXPECTED_ERROR），混合范围下目录来源仍可正常扫描。
     /// 反证：恢复默认 accessDecided 为 `currentLevel() != .notDetermined`，.denied/.restricted 返回 true 并调用 inbox 抛错，本用例红。
     func testDeniedOrRestrictedPhotoAccessDoesNotTouchInboxAndLetsFolderScanContinue() async throws {
@@ -342,7 +342,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         }
     }
 
-    /// #1933 缺陷 2：folder-only（仅选文件夹、未选任何相册）且照片权限非完整时，inScopeTotal 应返回文件夹实际总数，
+    /// folder-only（仅选文件夹、未选任何相册）且照片权限非完整时，inScopeTotal 应返回文件夹实际总数，
     /// 不再返回 nil 导致首页投影落入 .unreadable（「无法读取相册里的照片数量」）；
     /// 同时保留含相册且照片未完整授权时返回 nil 的原行为。
     /// 反证：恢复 inScopeTotal 开头写死 `guard access() == .full else { return nil }`，folder-only 在 denied/limited/notDetermined 下返回 nil，本用例红。
@@ -392,7 +392,7 @@ final class PhotoMediaSourceAccessTests: XCTestCase {
         }
     }
 
-    /// #1937：不覆盖 `accessDecided` / `absenceTrusted`，只注入授权实现，验证生产默认闭包本身走 `canReadPhotoKit`。
+    /// 不覆盖 `accessDecided` / `absenceTrusted`，只注入授权实现，验证生产默认闭包本身走 `canReadPhotoKit`。
     /// 反证：把默认 `accessDecided` 改回 `currentLevel() != .notDetermined`，.denied / .restricted 会碰 inbox 抛错/记调用，
     /// `history.calls` 不为 0，本用例红。
     func testDefaultAccessClosuresReadInjectedAuthorizationAndKeepMixedFolderScanning() async throws {

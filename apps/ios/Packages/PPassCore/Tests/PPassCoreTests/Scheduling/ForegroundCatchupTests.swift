@@ -62,7 +62,7 @@ final class ForegroundCatchupTests: XCTestCase {
         await catchup.awaitSettled()
     }
 
-    /// 验收 5：暂停期间回前台不恢复消费（只重算待办）。
+    /// 暂停期间回前台不恢复消费（只重算待办）。
     func testAResumeWhilePausedDoesNotConsume() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
@@ -78,7 +78,7 @@ final class ForegroundCatchupTests: XCTestCase {
         XCTAssertEqual(pending, 1)
     }
 
-    /// 验收 4：Wi‑Fi 条件不满足时回前台 → 等待中（WIFI），不计失败、不申请租约。
+    /// Wi‑Fi 条件不满足时回前台 → 等待中（WIFI），不计失败、不申请租约。
     func testAResumeOnCellularWithWifiOnlyWaitsWithoutCounting() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)

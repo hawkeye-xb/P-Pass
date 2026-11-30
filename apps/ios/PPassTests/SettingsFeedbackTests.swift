@@ -3,7 +3,7 @@ import UIKit
 import XCTest
 @testable import PPass
 
-/// #971 设置写盘失败回到真实值并提示 / #972 用户命令出错有反馈 / #982 关「仅 Wi‑Fi」先确认、后台备份默认关。
+/// 设置写盘失败回到真实值并提示 / 用户命令出错有反馈 / 关「仅 Wi‑Fi」先确认、后台备份默认关。
 /// 引擎与相册换成可注入失败的替身，AppModel 是真的。
 @MainActor
 final class SettingsFeedbackTests: XCTestCase {
@@ -53,7 +53,7 @@ final class SettingsFeedbackTests: XCTestCase {
         func onboardedCurrent() -> Bool { onboarded }
         func wifiOnly() -> Bool { disk.wifi }
         func setWifiOnly(_ on: Bool) throws { calls.append("wifi=\(on)"); if failWrites { throw Boom() }; disk.wifi = on }
-        /// 设了就走真盘：与 `LiveEngineAdapter.setAutoBackup` 同一个写盘函数，写失败来自真实的只读目录（#1039）。
+        /// 设了就走真盘：与 `LiveEngineAdapter.setAutoBackup` 同一个写盘函数，写失败来自真实的只读目录。
         var prefs: AutoBackupPrefs?
         func autoBackup() -> Bool { prefs?.enabled() ?? disk.auto }
         func setAutoBackup(_ on: Bool) throws {
@@ -113,7 +113,7 @@ final class SettingsFeedbackTests: XCTestCase {
     /// 等主 actor 上排队的 Task 跑完。
     private func settle() async { for _ in 0..<20 { await Task.yield() }; try? await Task.sleep(nanoseconds: 50_000_000) }
 
-    // MARK: 后台刷新告示（f57a2942 误删，对位 Android NoticeHost BACKUP_INTERRUPTED）
+    // MARK: 后台刷新告示
 
     /// 用户要后台备份、后台刷新被关 → 两页都显示告示、带「去处理」；被限制 → 显示但不给按钮。
     /// 反证：把 `refresh()` 里给 backgroundNotice 赋值那行删掉，或去掉 backgroundRequested 守卫，本组红。
@@ -140,9 +140,9 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertNil(app.backgroundNotice, "后台刷新恢复 → 告示消失")
     }
 
-    // MARK: #1019
+    // MARK: 首次选范围后开始备份
 
-    /// 首次选范围点「开始备份」= 决定页选了范围备份（#1263 没有完成页）：保存范围后记「连过这台电脑」、「自动备份」规则打开（#1323）、
+    /// 首次选范围点「开始备份」= 决定页选了范围备份：保存范围后记「连过这台电脑」、「自动备份」规则打开、
     /// 后台备份写「关」、唤醒引擎、直接进首页。
     /// 反证：去掉 `finishFirstScope` 的调用，onboarded 不出现、phase 停在 chooseAlbums，本条红；去掉里面写规则那行，rule=true 不出现，本条红。
     private func chooseFirstScope(_ app: AppModel, wantsAll: Bool = false) {
@@ -174,9 +174,9 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(app.notice?.message, L.s("setting_save_failed"))
     }
 
-    // MARK: #1259 照片权限：不加说明屏（10-29 改决定）
+    // MARK: 照片权限：不加说明屏
 
-    /// #1323（改断言、保意图：原「首次配对直接进照片页」）：首次 / 新电脑配对 → 决定页；配对这一步不弹照片权限框，
+    /// （改断言、保意图：原「首次配对直接进照片页」）：首次 / 新电脑配对 → 决定页；配对这一步不弹照片权限框，
     /// 也**不落盘**「连过这台」（落盘在决定页的选择回调）；规则与后台备份按「关」写一次。
     /// 反证：把 `finishOnboarding()` 留在 `paired` 里，onboarded 出现，本条红；`paired` 仍进 `.main`，phase 断言红。
     func test_first_pairing_goes_to_the_decision_page_without_marking() {
@@ -234,7 +234,7 @@ final class SettingsFeedbackTests: XCTestCase {
         }
     }
 
-    /// #1373 评审（定案「决定开始处理后，决定页两个按钮都不可点，直到进照片页或回到决定页」）：
+    ///
     /// 处理中再点（任一按钮）不触发第二次；选图取消 / 没登记上 / 换页之后能再点。
     /// 反证：去掉 `decisionChooseScope` / `decisionPickPhotos` 开头的 `guard !decisionBusy`，requested / picker 断言红；
     /// 去掉 `pickerRequested` 收起时的解锁，「取消后能再点」那段红。
@@ -449,8 +449,8 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(media.requested, 0)
     }
 
-    /// 10-29：选范围页读相册时可能刚弹过系统框，`refreshAccess` 让页面按弹框之后的那一档显示。
-    /// #1811 起权限两态：部分与拒绝都是「相册未完整授权」同一状态。
+    /// 选范围页读相册时可能刚弹过系统框，`refreshAccess` 让页面按弹框之后的那一档显示。
+    /// 起权限两态：部分与拒绝都是「相册未完整授权」同一状态。
     func test_refresh_access_picks_up_the_answer_from_the_prompt() async {
         let (app, _, media) = make()
         media.granted = nil
@@ -463,9 +463,9 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(BucketScreen.notice(for: app.access), .noAccess)
     }
 
-    // MARK: #1039 换新电脑清旧的后台备份意图写失败（对位 Android）
+    // MARK: 换新电脑清旧的后台备份意图写失败
 
-    /// 配对结局带着「清意图没写下来」：照常往下走（#1323 起新电脑进决定页），并提示。反证：去掉 `paired` 里设 notice 那段，本条红。
+    /// 配对结局带着「清意图没写下来」：照常往下走，并提示。反证：去掉 `paired` 里设 notice 那段，本条红。
     func test_new_desktop_intent_clear_failure_still_goes_on_and_tells_the_user() {
         let (app, _, _) = make()
         app.paired(firstTime: true, settingSaveFailed: true)
@@ -492,7 +492,7 @@ final class SettingsFeedbackTests: XCTestCase {
         return (app, prefs, prefsDir)
     }
 
-    /// 首次选完范围：把意图写成「不开」，盘上 requested=false、enabled=false（#1039 的写入在 #1263 去掉完成页后保留）。
+    /// 首次选完范围：把意图写成「不开」，盘上 requested=false、enabled=false。
     /// 反证：去掉 `finishFirstScope` 里的 `setAutoBackup(false)`，盘上仍是旧意图，本条红。
     func test_finishing_without_background_backup_writes_not_requested_to_disk() async throws {
         let (app, prefs, _) = try leftoverIntent()
@@ -526,7 +526,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertFalse(prefs.enabled())
     }
 
-    // MARK: #971
+    // MARK: 设置写盘失败回退
 
     /// 反证：把 `settingWriteFailed` 里的 `refresh()` 去掉、或让 `setAutoBackup` 先改显示值再写盘，下面的断言红。
     func test_failed_auto_backup_write_keeps_the_disk_value_and_tells_the_user() {
@@ -578,7 +578,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertFalse(app.scopeUnreadable, "从未保存不是读失败")
     }
 
-    // MARK: #982
+    // MARK: 关仅 Wi-Fi 需确认
 
     /// 反证：把 `setWifiOnly(false)` 改回直接写盘，`wifi=false` 出现在 calls 里，本条红。
     func test_turning_wifi_only_off_asks_first_and_cancel_writes_nothing() {
@@ -614,7 +614,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertNotNil(app.notice)
     }
 
-    // MARK: #1263 时间档、首页后台备份卡、照片页空状态
+    // MARK: 时间档、首页后台备份卡、照片页空状态
 
     /// 编辑范围：从今天起 → 全部 = 放宽，走 SCOPE_ADDED（相册没变也要补扫）；改回从今天起 = 缩小，不叫醒。
     /// 反证：`albumsChosen` 只看 added 不看 widened，第一段的 wake 断言红。
@@ -643,7 +643,7 @@ final class SettingsFeedbackTests: XCTestCase {
     }
 
 
-    /// #1324（改写自原「照片页空库两种说法」：「没选相册 → 引导去选」并入引导位第一步）：引导位的事实来自真实开关——
+    /// （改写自原「照片页空库两种说法」：「没选相册 → 引导去选」并入引导位第一步）：引导位的事实来自真实开关——
     /// 规则开 + 选了相册（含「最近项目」）才算范围备份开着；没选 / 从未保存 / 规则关 → 第一步。
     func test_photos_guide_reads_the_real_switches() async {
         let (app, engine, media) = make()
@@ -653,7 +653,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(app.photosGuide, .none, "还没传成功：不出卡")
         media.disk = []
         app.refresh()
-        // #1962：保存过空集也是明确选择，不再反复引导（对位 Android `guideForCurrentScope`）。
+        // 保存过空集也是明确选择，不再反复引导。
         XCTAssertEqual(app.photosGuide, .none, "保存过空集：不再反复引导")
         media.disk = nil
         app.refresh()
@@ -739,7 +739,7 @@ final class SettingsFeedbackTests: XCTestCase {
     /// × 写不下来：卡片留着、提示用户。
     func test_dismiss_write_failure_keeps_the_card_and_tells_the_user() async {
         let (app, engine, media) = make()
-        // #1962：第一步引导只在「从未保存过范围」时出现；这里要一张真的卡片来验证 × 写失败后卡片留着。
+        // 第一步引导只在「从未保存过范围」时出现；这里要一张真的卡片来验证 × 写失败后卡片留着。
         media.disk = nil
         engine.failWrites = true
         engine.rule = false
@@ -760,7 +760,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(app.tab, .settings)
     }
 
-    /// #1811：folder-only + 部分权限 + 规则关：按钮写「开启自动备份」并且真的直接开启，不能写「去设置」却不开设置。
+    /// folder-only + 部分权限 + 规则关：按钮写「开启自动备份」并且真的直接开启，不能写「去设置」却不开设置。
     /// 反证：`scopeGuideActionKey` 只看 `access == .partial`（旧行为），第一条断言红、`opened` 变 1。
     func test_folder_only_partial_access_guide_action_matches_its_label() async {
         let (app, engine, media) = make()
@@ -839,7 +839,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertFalse(cold.wantsScopeEditor, "已有范围：冷启动接续只恢复备份，不主动跳范围页")
     }
 
-    /// #1783：还没问过照片权限时开自动备份也不主动弹权限框。无已保存范围只进入编辑，开关保留用户开启意图。
+    /// 还没问过照片权限时开自动备份也不主动弹权限框。无已保存范围只进入编辑，开关保留用户开启意图。
     /// 旧「首次弹框选部分照片」由明确授权动作触发，不再由开关自动触发。
     func test_undetermined_scope_toggle_does_not_prompt_for_photo_access() async {
         let (app, engine, media) = make()
@@ -862,7 +862,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertNil(app.ruleNote)
     }
 
-    // MARK: 拒绝后用户自己去系统设置改成「全部」再回来（产品负责人 2026-11-04 补的场景，两端同一预期）
+    // MARK: 拒绝后用户自己去系统设置改成「全部」再回来
 
     /// 单次选图取消后，去系统设置改为完全访问，返回时仍须留在决定页。
     /// 反证：回前台自动跳页，或主按钮不能直接进范围页，本条红。
@@ -893,7 +893,7 @@ final class SettingsFeedbackTests: XCTestCase {
 
     /// 场景 B：拒绝后挑了照片（单张备份）进了照片页；自己去设置改成全部回来 → 自动备份保持关（不替用户开）；
     /// 按钮词条是「开启」不是「去设置」；点开启 → 不去设置、直接开并恢复备份；不出「自动备份已停止」。
-    /// #1962：已保存过范围（演示数据 ["a"]）时不再主动弹第一步引导——对齐 Android `guideForCurrentScope`，
+    /// 已保存过范围（演示数据 ["a"]）时不再主动弹第一步引导——
     /// 保存过任何范围（含空集）就是明确选择，不再反复引导；这里直接验证按钮词条与开启动作本身。
     /// 反证：回前台按权限替用户把开关打开，或全部权限下按钮仍是「去设置」，本条红。
     func test_scenario_b_full_access_after_picking_does_not_turn_backup_on_for_the_user() async {
@@ -951,7 +951,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertNotEqual(L.s("photos_scope_empty_all"), "photos_scope_empty_all", "文案已打包")
     }
 
-    /// 设置行的时间档一律写日期（#1995 产品定案）：全部不拖尾巴，某天起写「 · M月d日起」。
+    /// 设置行的时间档一律写日期：全部不拖尾巴，某天起写「 · M月d日起」。
     /// 选范围页的选项用 scope_time_*，没存过时日期是今天。
     func test_scope_time_label() {
         var cal = Calendar(identifier: .gregorian)
@@ -979,9 +979,9 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertTrue(app.wantsScopeEditor)
     }
 
-    // MARK: #1789 设置分组与单次入口（#1784）
+    // MARK: 设置分组与单次入口
 
-    /// #1789（验收 1）/ #1995（产品定案选项 A）：精简设置行文案保单行——相册与文件夹采用短写法并用「 · 」连接，
+    /// 精简设置行文案保单行——相册与文件夹采用短写法并用「 · 」连接，
     /// 全部历史不再显示尾巴；自某日起显示「 · M月d日起」；旧版已登记目录（从未保存过范围）也按真实来源显示，不再误报「未选相册」。
     /// 反证：`scopeValueText` 删掉 folders 段（回到只数相册），前两条红；删掉空兜底，第三条红。
     func test_scope_value_lists_albums_and_folders_in_one_row() {
@@ -999,8 +999,8 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(SettingsScreen.scopeValueText(unreadable: true, albumCount: 3, folderCount: 2, since: .all, now: Date()), L.s("backup_scope_unreadable"))
     }
 
-    /// #1789（验收 1）：行值里的文件夹数——新版按勾选存值里的目录数；known 里有、勾选里没有 = 明确取消过，不算；
-    /// 旧版没有勾选存值按当前登记数读现状（对位 Android `selectedFolderCount`）。
+    /// 行值里的文件夹数——新版按勾选存值里的目录数；known 里有、勾选里没有 = 明确取消过，不算；
+    /// 旧版没有勾选存值按当前登记数读现状。
     /// 反证：`selectedFolderCount` 删掉旧版回退，第三段红；删掉「明确取消」判断，第二段红。
     func test_selected_folder_count_follows_scope_and_registry() async {
         let (app, engine, media) = make()
@@ -1022,10 +1022,10 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(app.selectedFolderCount, 2)
     }
 
-    /// #1789 接线（#1788 同判据）：保存了空范围时缺的是**来源**不是权限——「自动备份已停止」与「去设置」都不出；
+    /// 保存了空范围时缺的是**来源**不是权限——「自动备份已停止」与「去设置」都不出；
     /// 真的选了相册、没有可用目录：照旧报权限阻断。
     /// 反证：`SourceAvailability.showsGlobalPhotoBlock` 去掉 `hasSelectedAlbum` 条件，空范围两条红；
-    /// `HomeProjection.heroRender` 去掉 `hasSelectedAlbum` 条件，英雄区渲染两条红（评审 Co）。
+    /// `HomeProjection.heroRender` 去掉 `hasSelectedAlbum` 条件，英雄区渲染两条红。
     func test_empty_scope_does_not_report_auto_backup_blocked() async {
         let (app, engine, media) = make()
         media.disk = []
@@ -1033,7 +1033,7 @@ final class SettingsFeedbackTests: XCTestCase {
         app.refresh()
         XCTAssertFalse(app.autoRuleBlocked, "空范围缺的是来源，不是权限")
         XCTAssertFalse(app.blockedHeroOffersSettings)
-        // 评审 Co：英雄区实际用的渲染判据——输入与 HeroCard 完全同一组，空范围不出「自动备份已停止」。
+        // 英雄区实际用的渲染判据——输入与 HeroCard 完全同一组，空范围不出「自动备份已停止」。
         XCTAssertNotEqual(
             HomeProjection.heroRender(app.access, app.triplet, countsReadable: app.facts.countsReadable,
                                       scopeSaved: !app.noAlbums, hasUsableSource: app.backupAvailability.hasUsableSource,
@@ -1056,7 +1056,7 @@ final class SettingsFeedbackTests: XCTestCase {
         )
     }
 
-    /// #1789（评审 CV）：移除文件夹源会把 folder: 项从**磁盘已保存范围**里一起删掉（LiveBackend.removeFolderSource），
+    /// 移除文件夹源会把 folder: 项从**磁盘已保存范围**里一起删掉（LiveBackend.removeFolderSource），
     /// 移除后的刷新（`refreshFolderCount`，BucketScreen 成功回调调用的同一个方法）必须连同已保存范围一起重读——
     /// 只读登记数会让「素材文件夹 N」继续按旧 scope 勾选显示移除前的个数。
     /// 反证：`refreshFolderCount` 去掉 `rereadSavedScope()`，本条红（app.scope 还是旧勾选）。
@@ -1074,7 +1074,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(app.selectedFolderCount, 0, "移除后范围行不得继续按旧勾选显示「素材文件夹 1」")
     }
 
-    /// #1789（验收 2/3）：「从文件选择」与「从相册选择」同一条登记链路——pickedChosen → addPicked；
+    /// 「从文件选择」与「从相册选择」同一条登记链路——pickedChosen → addPicked；
     /// 文件选择不受相册 100 张上限截断（PickedFilePayload.selectionLimit = nil 由 PickedQueue 放行）。
     func test_file_pick_registers_through_the_same_picked_chain() async {
         let (app, engine, _) = make()
@@ -1085,7 +1085,7 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertEqual(engine.calls.filter { $0 == "picked" }.count, 1, "走既有登记链路：\(engine.calls)")
     }
 
-    // MARK: #972
+    // MARK: 用户命令失败反馈
 
     /// 反证：把 runCommand 里的 `catch { commandFailed }` 换回吞掉，notice 为 nil，本条红。
     func test_failed_commands_are_reported_not_swallowed() async {
@@ -1123,9 +1123,9 @@ final class SettingsFeedbackTests: XCTestCase {
         XCTAssertNotNil(app.notice)
     }
 
-    // MARK: #1453
+    // MARK: 成功路径日志写入
 
-    /// #1453：设置页通知开关、挑几张传选择器、自动备份开关的成功路径必须写入本地 ppass.log，
+    /// 设置页通知开关、挑几张传选择器、自动备份开关的成功路径必须写入本地 ppass.log，
     /// 写盘失败时不误记成功行，且不包含任何配对串或文件名。
     func test_success_path_logs_are_written_for_notify_picker_and_auto_rule() async throws {
         let lib = try FileManager.default.url(for: .libraryDirectory, in: .userDomainMask, appropriateFor: nil, create: true)

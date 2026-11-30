@@ -73,7 +73,7 @@ final class AlbumEnumerationIT: XCTestCase {
         XCTAssertEqual(recents.count, images + videos)
         print("IT-LIBRARY images=\(images) videos=\(videos) recents=\(recents.count)")
 
-        // 卡面验收 4：隐藏 / 最近删除不在可选范围里（按子类型判，不按随语言变化的标题判）
+        // 隐藏 / 最近删除不在可选范围里（按子类型判，不按随语言变化的标题判）
         for album in albums {
             if case .smartAlbum(let subtype) = album.kind {
                 XCTAssertTrue(AlbumCatalog.selectableSmartSubtypes.contains(subtype.rawValue))

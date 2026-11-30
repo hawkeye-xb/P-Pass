@@ -1,6 +1,6 @@
 import XCTest
 
-/// 界面回归的共用部分（#1458）。只由 tools/ios/ui-regress.sh 驱动：它起隔离配对桩、给每个用例一条新配对串、
+/// 界面回归的共用部分。只由 tools/ios/ui-regress.sh 驱动：它起隔离配对桩、给每个用例一条新配对串、
 /// 跑完拉回 App 落盘日志按通过行判定。**这里不判 PASS/FAIL**：测试只负责像用户一样点界面和系统弹窗，
 /// 点不到（元素 / 弹窗按钮找不到）才让 XCTest 失败；结论一律以 App 日志为准（tools/ios/ui-regress-rules.tsv）。
 ///
@@ -142,7 +142,7 @@ class UIRegressCase: XCTestCase {
     /// 本用例要的照片权限答案。iOS 26+ 的照片框是 SpringBoard 的 staged alert
     /// （identifier `kTCCServicePhotos-staged-alert`），**出现时机不受测试控制**：实测重装后 App 启动约 3 秒就弹，
     /// 早于「点选择备份范围」那一步；配对阶段的清场如果只认「允许 / 无线数据」，框会留在屏幕上，
-    /// 之后点 App 的按钮时被 XCUITest 当成 interruption 处理、点击被吞掉（#1844）。所以配对等待和每次点 App 之前
+    /// 之后点 App 的按钮时被 XCUITest 当成 interruption 处理、点击被吞掉。所以配对等待和每次点 App 之前
     /// 都按这个答案把照片框点掉。
     var photoAnswer: [String] = SystemButton.photosFull
     /// 清场时已经点掉的照片框按钮；`answerSystemAlert("photos")` 据此知道框已经答过。
@@ -339,7 +339,7 @@ class UIRegressCase: XCTestCase {
         if springboard.alerts.count > 0 || app.alerts.count > 0 { clearSystemAlerts(what, maxSeconds: maxSeconds) }
     }
 
-    /// 点 App 里的元素前先把系统弹窗清干净：staged 照片框会吞掉点击，被吞掉的那一下会让整个流程卡住（#1844）。
+    /// 点 App 里的元素前先把系统弹窗清干净：staged 照片框会吞掉点击，被吞掉的那一下会让整个流程卡住。
     func tapApp(_ what: String, _ element: XCUIElement) {
         clearSystemAlertsIfAny("before:\(what)")
         element.tap()
@@ -382,9 +382,9 @@ class UIRegressCase: XCTestCase {
         return false
     }
 
-    /// #1840：选第一段视频并确认。选择器里连视频格子都看不到就是失败——这是「视频可选」的真机判据。
+    /// 选第一段视频并确认。选择器里连视频格子都看不到就是失败——这是「视频可选」的真机判据。
     /// PHPicker 的视频格子 label 以「视频, 」开头（英文「Video, 」）。
-    /// #1941：图库照片多于一屏时（如模拟器或真机存量图库），首屏可能全是静态照片，
+    /// 图库照片多于一屏时（如模拟器或真机存量图库），首屏可能全是静态照片，
     /// 网格加载后先在可见区域找，找不到则逐屏向下滚网格（最多 8 屏）继续找。
     func pickOneVideo() {
         let videoPredicate = NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@", "视频, ", "Video, ")
@@ -429,7 +429,7 @@ class UIRegressCase: XCTestCase {
         tapButton(SystemButton.pickerAdd, what: "picker-add")
     }
 
-    /// #1941：受限相册选片页只挑静态图片格子，避开视频（label 以「视频, / Video, 」开头）与非照片占位项，
+    /// 受限相册选片页只挑静态图片格子，避开视频（label 以「视频, / Video, 」开头）与非照片占位项，
     /// 防止前排为 `.mov` 视频时 `allowedImages()` 计为 0 导致 `SettingsRuleLimited` 误红。
     /// 保留 iOS 27 真机经验：候选多于 1 个时优先取索引 1（第 0 格在部分真机视图上可能是不可选头格）。
     func firstStaticPhotoPickerCell() -> XCUIElement? {
@@ -520,7 +520,7 @@ class UIRegressCase: XCTestCase {
     func openSettingsTab() {
         for label in UIReg.labels("UIREG_SETTINGS_TAB", fallback: ["备份", "Backup"]) {
             let b = app.tabBars.buttons[label]
-            // 清场紧贴点击：等待的这两秒里系统也可能把照片框弹出来，弹框在场时点击会被吞掉（#1844）。
+            // 清场紧贴点击：等待的这两秒里系统也可能把照片框弹出来，弹框在场时点击会被吞掉。
             if b.waitForExistence(timeout: 2) { clearSystemAlertsIfAny("before:settings-tab"); b.tap(); UIReg.say("SETTINGS_OPEN"); return }
         }
         // iOS 26 的标签栏不一定是 tabBars：退回按文字找按钮。
@@ -582,7 +582,7 @@ class UIRegressCase: XCTestCase {
 
     // MARK: 诊断
 
-    /// 系统弹窗可能承载的进程（#1844）：SpringBoard 之外逐个探一眼有没有 alerts，把数量打出来。
+    /// 系统弹窗可能承载的进程：SpringBoard 之外逐个探一眼有没有 alerts，把数量打出来。
     /// 照片权限框实测在 SpringBoard（`kTCCServicePhotos-staged-alert`），PhotosUIApp 只承载 PHPicker。
     static let otherAlertHosts = ["com.apple.PhotosUIPrivate.PhotosUIApp", "com.apple.CoreAuthUI",
                                   "com.apple.Preferences", "com.apple.InCallService"]

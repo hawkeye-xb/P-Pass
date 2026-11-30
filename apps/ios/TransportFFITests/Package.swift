@@ -1,5 +1,5 @@
 // swift-tools-version:5.9
-// IOS-06（#313）：transport XCFramework 的最小 Swift 消费方 + 模拟器测试。
+// transport XCFramework 的最小 Swift 消费方 + 模拟器测试。
 //
 // Generated/ 不入库，由 tools/ios/test-transport-ffi.sh 调
 // tools/build-ios-transport-xcframework.sh 生成（SwiftPM 要求本地 binaryTarget 在包目录内）。
@@ -13,7 +13,7 @@ let package = Package(
         .library(name: "PPassTransport", targets: ["PPassTransport"]),
     ],
     dependencies: [
-        // 只给测试用：PPassCore（#890）的 Codable FlowFetchRequest 编出的 JSON 要能被 crates/proto 解码。
+        // 只给测试用：PPassCore 的 Codable FlowFetchRequest 编出的 JSON 要能被 crates/proto 解码。
         .package(path: "../Packages/PPassCore"),
     ],
     targets: [

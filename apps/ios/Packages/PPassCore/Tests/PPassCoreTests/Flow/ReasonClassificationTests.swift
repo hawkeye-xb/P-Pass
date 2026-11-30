@@ -2,10 +2,9 @@ import Foundation
 import XCTest
 @testable import PPassCore
 
-/// #1073：协议 v2 `reason` 的控制流归类。与 Android #1072 是同一张表（两端逐条一致，改一端必须改另一端）。
+/// 协议 v2 `reason` 的控制流归类。
 final class ReasonClassificationTests: XCTestCase {
-    /// reason → 归类（#1069 拍板 https://github.com/hawkeye-xb/P-Pass/issues/1069#issuecomment-6306902273 及其后
-    /// 「不该发生的错误走单张失败」的修订）。与 Android `ReasonPolicyTest` 同一张表、同一套标签、同一行序（`reasons_registry` 金样）。
+    /// reason → 归类（含「不该发生的错误走单张失败」语义），与 `reasons_registry` 金样一致。
     /// 应答（offer / status / hello 探测 / 前台心跳 / 配对失效红卡）与 `flow.failed` 推送共用这一张。
     static let table: [(reason: String, cls: String)] = [
         ("not_paired", "pairing_lost"),
@@ -112,7 +111,7 @@ final class ReasonClassificationTests: XCTestCase {
         "internal": "internal",
     ]
 
-    /// 相对 v1 有意改变的格子（#1069 / #1072 拍板）。其余格子 v2 与 v1 结论必须相同。
+    /// 相对 v1 有意改变的格子。其余格子 v2 与 v1 结论必须相同。
     static let approvedReplyChanges: Set = [
         "pair_token_invalid", "cancelled", "grant_not_found", "grant_conflict", // 配对失效 → 单张失败（照片传不上不算配对问题）
         "unsupported_method", // 单张失败 → 需要更新（电脑太旧）
@@ -124,7 +123,7 @@ final class ReasonClassificationTests: XCTestCase {
         "internal", // 单张失败 → 对端失败
     ]
 
-    /// 应答通道：v2 与 v1 不同的格子必须恰好是拍板过的那些（多一个、少一个都红）。
+    /// 应答通道：v2 与 v1 不同的格子必须恰好是预期改动的那些（多一个、少一个都红）。
     func testReplyChangesAgainstV1AreExactlyTheApprovedOnes() {
         var changed = Set<String>()
         for (reason, key) in Self.v1ReplyKey where Self.label(reasonClass(DesktopReason(wire: reason))) != Self.v1Reply(key) {
@@ -162,7 +161,7 @@ final class ReasonClassificationTests: XCTestCase {
         XCTAssertTrue(loss.isLost(pairingId: "e1"))
     }
 
-    /// `flow.failed` 推送载荷读 `reason`（#1070 改名）；缺键 → 不认识。
+    /// `flow.failed` 推送载荷读 `reason`；缺键 → 不认识。
     func testPushedFailureReadsTheReasonField() {
         let tuple = FlowTupleRef(queueSequence: 3, pairingId: "e", leaseToken: "l")
         let base: [String: JSONValue] = ["queue_sequence": .int(3), "pairing_id": .string("e"), "lease_token": .string("l")]

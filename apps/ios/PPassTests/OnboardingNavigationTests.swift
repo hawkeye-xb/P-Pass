@@ -5,7 +5,7 @@ import XCTest
 @testable import PPass
 
 /// 手动输入配对串的「返回」：从哪儿进来就回哪儿（Android ScanScreen `leaveManual`）。
-/// #1323 onboarding 闸门：冷启动首屏、决定页主按钮的落点（纯函数，对位 Android `launchScreen` / `decisionLanding`）。
+/// onboarding 闸门：冷启动首屏、决定页主按钮的落点。
 final class OnboardingNavigationTests: XCTestCase {
     func testManualFromScanGoesBackToScan() {
         XCTAssertEqual(OnboardingFlow.manualBackTarget(fromScan: true), .scan)
@@ -15,7 +15,7 @@ final class OnboardingNavigationTests: XCTestCase {
         XCTAssertEqual(OnboardingFlow.manualBackTarget(fromScan: false), .welcome)
     }
 
-    // MARK: #1324 照片页引导位（ADR 结论 6、7，对位 Android PhotosGuideTest）
+    // MARK: 照片页引导位
 
     private func facts(scopeOn: Bool = false, firstUploaded: Bool = false, backgroundOn: Bool = false, finished: Bool = false) -> GuideFacts {
         GuideFacts(scopeOn: scopeOn, firstUploaded: firstUploaded, backgroundOn: backgroundOn, finished: finished)
@@ -59,7 +59,7 @@ final class OnboardingNavigationTests: XCTestCase {
         XCTAssertFalse(AppModel.scopeEmptyHintShown(facts(scopeOn: true), inScope: nil), "还没数出来不说")
     }
 
-    // MARK: #1323 判断 B：冷启动只看记录，不看范围
+    // MARK: 冷启动只看记录，不看范围
 
     private func tempDir() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("onboarding-nav-\(UUID().uuidString)")
@@ -101,7 +101,7 @@ final class OnboardingNavigationTests: XCTestCase {
         XCTAssertTrue(source.contains("title: L.s(\"pick_from_files_label\"), action: app.decisionPickFiles"))
     }
 
-    /// #1945：决定页单次传输独立卡片使用品牌圆角 PPRadius.card、1pt PPColor.border 描边、PPDivider()、
+    /// 决定页单次传输独立卡片使用品牌圆角 PPRadius.card、1pt PPColor.border 描边、PPDivider、
     /// PPUI.Layout.rowMinHeight 与 16pt 水平内边距，不再硬编码 cornerRadius: 12 或裸 Divider()。
     /// 反证：回退 DecisionScreen.swift 到旧写法，本条判红。
     func testDecisionSingleTransferCardFollowsDesignTokens() throws {
@@ -117,7 +117,7 @@ final class OnboardingNavigationTests: XCTestCase {
         XCTAssertNil(source.range(of: #"\bDivider\(\)"#, options: .regularExpression), "决定页单次传输卡片不得使用裸 Divider()")
     }
 
-    /// 产品负责人 2026-11-04：部分照片权限下不让系统在 App 回前台 / 首次读相册时自动弹「选择更多照片」——
+    /// 部分照片权限下不让系统在 App 回前台 / 首次读相册时自动弹「选择更多照片」——
     /// 苹果标准做法是 Info.plist 的 PHPhotoLibraryPreventAutomaticLimitedAccessAlert = YES。反证：删掉这个键，本条红。
     func testLimitedAccessAutoAlertIsSuppressed() {
         XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "PHPhotoLibraryPreventAutomaticLimitedAccessAlert") as? Bool, true)
@@ -137,7 +137,7 @@ final class OnboardingNavigationTests: XCTestCase {
         }
     }
 
-    /// #1964：扫码页首次申请相机权限被拒时自动去手动输入页（对位 Android），之前拒过则停在说明页（仍有底部链接）。
+    /// 扫码页首次申请相机权限被拒时自动去手动输入页，之前拒过则停在说明页（仍有底部链接）。
     /// 反证：把 `.task` 里的 `onManual()` 去掉，本条红。
     func testScanScreenRoutesAFreshCameraDenialToManualEntry() throws {
         let scan = try String(contentsOf: RepoPaths.root.appendingPathComponent("apps/ios/PPass/Pairing/ScanScreen.swift"), encoding: .utf8)
@@ -145,7 +145,7 @@ final class OnboardingNavigationTests: XCTestCase {
         XCTAssertTrue(scan.contains("onManual()"), "首次拒绝 → 自动去手动输入页")
     }
 
-    /// 决定页标题下一行说明照片传到哪台电脑（对位 Android decision_destination）；没有电脑名时退回默认叫法。
+    /// 决定页标题下一行说明照片传到哪台电脑；没有电脑名时退回默认叫法。
     func testDecisionPageSaysWherePhotosGo() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         let decision = try String(contentsOf: root.appendingPathComponent("PPass/Home/DecisionScreen.swift"), encoding: .utf8)
@@ -428,8 +428,8 @@ final class OnboardingNavigationTests: XCTestCase {
     }
 }
 
-/// #1964：被电脑端移除配对之后的一次性说明（对位 Android `PairingRemovedNoticeStore`）；
-/// 相机已授权时「重新连接」直达扫码页（对位 Android #355）。
+/// 被电脑端移除配对之后的一次性说明；
+/// 相机已授权时「重新连接」直达扫码页。
 @MainActor
 final class PairingRemovedNoticeAndStartOverTests: XCTestCase {
     private func fake(_ scenario: FakeScenario) -> (Backend, FakePairingRemovedNotice) {

@@ -309,7 +309,7 @@ public actor FlowEngine {
         return true
     }
 
-    /// 断开（UX-06）：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
+    /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
         pendingTriggers.removeAll()
         await cancelAndJoinCycle()
@@ -692,7 +692,7 @@ public actor FlowEngine {
         }
     }
 
-    /// G 重置到当前位置、扫描置脏：已有的照片交给扫描（按 id），新照片仍然按 G（F3 的 3105 兜底走同一条路）。
+    /// G 重置到当前位置、扫描置脏：已有的照片交给扫描（按 id），新照片仍然按 G。
     private func resetDiscovery(_ why: String, identity: String?? = .none) async throws {
         let position = try await media.currentPosition()
         try Task.checkCancellation()

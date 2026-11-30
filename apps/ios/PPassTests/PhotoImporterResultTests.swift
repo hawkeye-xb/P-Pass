@@ -3,7 +3,7 @@ import PPassMedia
 import XCTest
 @testable import PPass
 
-/// #337 / #311 D4：取原图失败 → 引擎导入结果。只有「资源确实不可得」抛错计次，其余都不扣失败预算。
+/// D4：取原图失败 → 引擎导入结果。只有「资源确实不可得」抛错计次，其余都不扣失败预算。
 /// 反证：`localStorageFull` 曾落进 `default: throw`，手机空间不足被当成这张照片失败、扣预算。
 final class PhotoImporterResultTests: XCTestCase {
     func testOnlyUnavailableIsCountedAsFailure() {

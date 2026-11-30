@@ -102,7 +102,7 @@ final class BackgroundSchedulingTests: XCTestCase {
 
 final class BackgroundRunTests: XCTestCase {
 
-    /// 验收 3（E2 一半）：系统给到窗口 → 打开执行窗口 → 用计划里的原因叫醒引擎 → 跑完一轮 → 关窗口 → 重新挂下一条请求。
+    /// 后台调度闭环：系统给到窗口 → 打开执行窗口 → 用计划里的原因叫醒引擎 → 跑完一轮 → 关窗口 → 重新挂下一条请求。
     func testABackgroundTaskRunsOneRoundInsideItsWindow() async throws {
         let dir = TempDir()
         let window = ExecutionWindow()
@@ -278,7 +278,7 @@ final class ShortTaskWindowTests: XCTestCase {
         XCTAssertFalse(window.hasExecutionTime)
     }
 
-    /// 评审 bug：短任务跑着、用户打开 App——计时到点只关短任务自己的窗口，前台还开着，这一轮不能被停；
+    /// 短任务跑着、用户打开 App——计时到点只关短任务自己的窗口，前台还开着，这一轮不能被停；
     /// 之后的照片和视频（此时不再只传照片）继续处理。
     func testTheShortBudgetDoesNotStopARoundThatTheForegroundKeepsOpen() async throws {
         let (rig, window) = try makeRig()

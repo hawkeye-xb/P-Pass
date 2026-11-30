@@ -13,7 +13,7 @@ final class SourceAvailabilityTests: XCTestCase {
         XCTAssertFalse(SourceAvailability(autoRule: false, photoAccess: .none, hasUsableFolder: false, hasSelectedAlbum: true).showsGlobalPhotoBlock)
     }
 
-    /// #1811：目录 + 相册混合、照片权限未完整：文件夹还在传，英雄区只说「相册未完整授权」并给「调整范围」，
+    /// 目录 + 相册混合、照片权限未完整：文件夹还在传，英雄区只说「相册未完整授权」并给「调整范围」，
     /// 不再出「自动备份已停止」，也不用相册-only 的「去设置」出口。
     func testMixedScopeShowsIncompleteAlbumInsteadOfStopped() {
         let partial = SourceAvailability(autoRule: true, photoAccess: .partial, hasUsableFolder: true, hasSelectedAlbum: true)
@@ -29,7 +29,7 @@ final class SourceAvailabilityTests: XCTestCase {
         XCTAssertFalse(ruleOff.mixedAlbumIncomplete, "规则关着是正常状态，不出状态卡")
     }
 
-    /// #1811：只有目录时照片权限变差不产生停止状态，也不给「去设置」出口——目录备份仍在继续。
+    /// 只有目录时照片权限变差不产生停止状态，也不给「去设置」出口——目录备份仍在继续。
     func testFolderOnlyKeepsNoStopStateForAnyPhotoAccess() {
         for access in [MediaAccess.partial, .none] {
             let facts = SourceAvailability(autoRule: true, photoAccess: access, hasUsableFolder: true, hasSelectedAlbum: false)
@@ -70,7 +70,7 @@ final class SourceAvailabilityTests: XCTestCase {
         XCTAssertFalse(SourceAvailability.hasUsableFolder(selected: ["a"], known: [], folderCount: 0))
     }
 
-    /// #1811（夜间 owner 复核）：「自动备份已停止」卡的「去设置」出口按两态——有可用目录来源时备份没停，不给出口。
+    /// （夜间 owner 复核）：「自动备份已停止」卡的「去设置」出口按两态——有可用目录来源时备份没停，不给出口。
     /// 反证：去掉 `!hasUsableFolder`（旧三态口径），带目录来源的两条断言红。
     func testBlockedHeroSettingsFollowsTwoStatePhotoAccess() {
         XCTAssertTrue(AppModel.blockedHeroOffersSettings(autoRule: true, access: .partial, hasUsableFolder: false), "纯相册部分")
@@ -83,7 +83,7 @@ final class SourceAvailabilityTests: XCTestCase {
         XCTAssertFalse(AppModel.blockedHeroOffersSettings(autoRule: true, access: .full, hasUsableFolder: false), "全部：不出")
     }
 
-    /// #1811 评审：通知侧「还有可用来源」的运行时口径（evaluateNotices 实际调用的 `noticeUsableSource`）：
+    /// 通知侧「还有可用来源」的运行时口径（evaluateNotices 实际调用的 `noticeUsableSource`）：
     /// 待保存目录（pendingScope）不能把降级通知吞掉；范围读失败时即使有有效目录也不抑制通知，且不去查现有相册。
     /// 反证：改回 allRecords().count 第一条红；把读失败分支改回「当成 nil 继续」，第二条红且 existingAlbumIds 被调用。
     func testNoticeUsableSourceIgnoresPendingScopeFolders() async {

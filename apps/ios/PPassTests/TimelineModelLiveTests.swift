@@ -4,7 +4,7 @@ import UIKit
 import XCTest
 @testable import PPass
 
-/// 照片页实时刷新（#963，对位 Android SYNC-06 holder 的刷新语义）。
+/// 照片页实时刷新。
 @MainActor
 final class TimelineModelLiveTests: XCTestCase {
     private func item(_ n: Int) -> TimelineItem {
@@ -181,7 +181,7 @@ final class TimelineModelLiveTests: XCTestCase {
         XCTAssertEqual(feed.retries, 1)
     }
 
-    // MARK: 唯一连接状态（#1904，对位 Android #1883）
+    // MARK: 唯一连接状态
 
     /// 初始整页加载失败留下的 error 不会自己消失；订阅连上后必须补拉一次整页，成功即清 error。
     func testConnectedStateAfterFailedFirstLoadRefetchesAndClearsTheError() async {
@@ -211,7 +211,7 @@ final class TimelineModelLiveTests: XCTestCase {
         XCTAssertNotNil(m.error)
     }
 
-    // MARK: 存储电脑详情卡（#1904，对位 Android #1883 `storageDetailLines`）
+    // MARK: 存储电脑详情卡
 
     /// 只有真的连上才说「已连接」；其余三档一律「未连接 · 最近同步 X」。反证：改回「非配对失效一律已连接」即红。
     func testStorageDetailLinesOnlyClaimConnectedWhenActuallyConnected() {

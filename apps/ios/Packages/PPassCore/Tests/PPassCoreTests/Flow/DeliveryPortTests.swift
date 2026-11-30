@@ -567,7 +567,7 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertEqual(unpaired, .pairingLost)
     }
 
-    // MARK: presence（ARCH-08）
+    // MARK: presence
 
     func testAPresencePageIsValidated() async throws {
         let h = PortHarness()

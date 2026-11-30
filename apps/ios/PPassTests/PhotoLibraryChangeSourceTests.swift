@@ -5,7 +5,7 @@ import PPassMedia
 import XCTest
 @testable import PPass
 
-/// #978：PhotoKit 变更监听的适配层。注册表换成假的（真 PHPhotoLibrary 需要授权，测试进程拿不到）。
+/// PhotoKit 变更监听的适配层。注册表换成假的（真 PHPhotoLibrary 需要授权，测试进程拿不到）。
 final class PhotoLibraryChangeSourceTests: XCTestCase {
     private final class FakeRegistry: PhotoLibraryRegistering, @unchecked Sendable {
         var registered: [ObjectIdentifier] = []
