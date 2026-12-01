@@ -472,8 +472,8 @@ struct SourceCardChrome: ViewModifier {
 
     var cornerRadius: CGFloat { 16 }
     var backgroundColor: Color { selected ? PPColor.paper : PPColor.linen }
-    var borderColor: Color { selected ? PPColor.ink : PPColor.border }
-    var borderLineWidth: CGFloat { selected ? 2 : 1 }
+    var borderColor: Color { PPColor.border }
+    var borderLineWidth: CGFloat { 1 }
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)

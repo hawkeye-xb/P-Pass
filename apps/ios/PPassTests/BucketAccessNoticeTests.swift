@@ -32,9 +32,10 @@ final class BucketAccessNoticeTests: XCTestCase {
     }
 
     /// 来源卡外壳与勾选角标的视觉值必须来自设计 token：
-    /// 相册卡与文件夹行角标都真实套用同一组视觉 token。
-    /// 反证：删掉 `SourceCardChrome` / `SelectBadge` 会编译失败；把 paper/linen、ink/border、2pt/1pt、
-    /// 22pt、borderStrong 1.5 改成别的值，对应断言红。
+    /// 相册卡选中态对齐 iOS 原生多选（Apple Photos / Files），仅靠右上角 `SelectBadge` 与克制底色区分，
+    /// 不画 `PPColor.ink` 2pt 粗黑外框，统一保持轻量 1pt `PPColor.border` 描边。
+    /// 反证：删掉 `SourceCardChrome` / `SelectBadge` 会编译失败；恢复选中态 `PPColor.ink` 或 2pt 粗框，
+    /// 或改动 paper/linen、border、1pt、22pt、borderStrong 1.5，对应断言红。
     func test_source_card_chrome_and_badge_match_design_tokens() {
         let selectedCard = SourceCardChrome(selected: true)
         let unselectedCard = SourceCardChrome(selected: false)
@@ -42,9 +43,10 @@ final class BucketAccessNoticeTests: XCTestCase {
         XCTAssertEqual(unselectedCard.cornerRadius, 16)
         XCTAssertEqual(selectedCard.backgroundColor, PPColor.paper, "选中卡 paper 底")
         XCTAssertEqual(unselectedCard.backgroundColor, PPColor.linen, "未选卡 linen 底")
-        XCTAssertEqual(selectedCard.borderColor, PPColor.ink, "选中卡 ink 描边")
+        XCTAssertEqual(selectedCard.borderColor, PPColor.border, "选中卡保持轻量 border 描边，不画粗黑外框")
+        XCTAssertNotEqual(selectedCard.borderColor, PPColor.ink, "选中卡不得使用 ink 粗黑外框")
         XCTAssertEqual(unselectedCard.borderColor, PPColor.border, "未选卡 border 描边")
-        XCTAssertEqual(selectedCard.borderLineWidth, 2, "选中卡 2pt 描边")
+        XCTAssertEqual(selectedCard.borderLineWidth, 1, "选中卡保持 1pt 轻量描边，不加粗为 2pt")
         XCTAssertEqual(unselectedCard.borderLineWidth, 1, "未选卡 1pt 描边")
 
         let on = SelectBadge(selected: true)
