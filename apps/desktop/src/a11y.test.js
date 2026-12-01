@@ -135,6 +135,21 @@ function daemon({ devices = [], photos = [], audit = [] } = {}) {
             return { events: audit };
           case "timeline.page":
             return { items: photos, next: null };
+          case "album.list":
+            return {
+              albums_rev: 1,
+              albums: [
+                { album_id: "shared-1", kind: "shared", name: "周末相册", cover_hash: photos[0]?.hash ?? null, item_count: photos.length },
+                { album_id: "source-1", kind: "source", name: "相机", owner_device: devices[0]?.node_id, cover_hash: photos[0]?.hash ?? null, item_count: photos.length },
+              ],
+            };
+          case "album.items":
+            return {
+              albums_rev: 1,
+              album_id: "shared-1",
+              items: photos.map((asset) => ({ asset })),
+              next: null,
+            };
           case "pairing.pending":
             return { pending: [] };
           case "pairing.start":
@@ -240,6 +255,7 @@ describe("#1132 axe 扫描零 violation", () => {
   for (const [name, hash] of [
     ["总览", "#/overview"],
     ["照片", "#/photos"],
+    ["相册", "#/albums"],
     ["设备", "#/devices"],
     ["活动", "#/log"],
     ["设置", "#/settings"],
@@ -252,6 +268,16 @@ describe("#1132 axe 扫描零 violation", () => {
       expect((await scan()).map(fmt)).toEqual([]);
     });
   }
+
+  it("主界面·相册详情页（公共相册照片墙与角标操作）", async () => {
+    daemon(RICH);
+    await open("#/albums");
+    await settle();
+    await fireEvent.click(screen.getByRole("button", { name: /^周末相册/ }));
+    await settle();
+    expect(screen.getByTestId("album-detail-header")).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+  });
 
   it("向导·macOS·第 1 步", async () => {
     invokeMock.mockImplementation(async (cmd) => (cmd === "power_hint" ? { kind: "never" } : null));

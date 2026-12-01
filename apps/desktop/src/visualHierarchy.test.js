@@ -137,6 +137,21 @@ function setupDaemon({
             return { events: audit };
           case "timeline.page":
             return { items: photos, next: null };
+          case "album.list":
+            return {
+              albums_rev: 1,
+              albums: [
+                { album_id: "shared-1", kind: "shared", name: "周末出游", cover_hash: null, item_count: 0 },
+                { album_id: "source-1", kind: "source", name: "相册来源", owner_device: devices[0]?.node_id, cover_hash: null, item_count: 2 },
+              ],
+            };
+          case "album.items":
+            return {
+              albums_rev: 1,
+              album_id: "shared-1",
+              items: [{ asset: { hash: "a".repeat(64), media_type: "photo", taken_at: 0 } }],
+              next: null,
+            };
           case "pairing.pending":
             return { pending: [] };
           case "pairing.start":
@@ -1117,5 +1132,37 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       if (origScrollH) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollH);
       else delete HTMLElement.prototype.scrollHeight;
     }
+  });
+
+  it("#2171 相册独立一级页无外层 Card 嵌套、封面无框圆角、详情页紧凑照片墙且移出按钮悬停/聚焦显隐", async () => {
+    setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
+    await openApp("#/albums");
+
+    const main = document.querySelector('main.content[data-page="albums"]');
+    expect(main).toBeTruthy();
+    const albumsPage = screen.getByTestId("page-albums");
+    expect(albumsPage.querySelector('[data-slot="card"]')).toBeNull();
+    const scroller = screen.getByTestId("albums-scroll");
+    expect(tokensOf(scroller).has("overflow-y-auto")).toBe(true);
+    expect(tokensOf(scroller).has("min-h-0")).toBe(true);
+    const sharedGrid = screen.getByTestId("album-grid-shared");
+    const firstAlbumBtn = sharedGrid.querySelector("button");
+    expect(firstAlbumBtn).toBeTruthy();
+    expect(tokensOf(firstAlbumBtn).has("border-border")).toBe(false);
+    expect(firstAlbumBtn.textContent).toContain("0 张 · 公共");
+
+    await fireEvent.click(firstAlbumBtn);
+    await vi.advanceTimersByTimeAsync(0);
+
+    const wall = screen.getByTestId("album-photo-wall");
+    const firstTile = wall.querySelector("li");
+    expect(firstTile).toBeTruthy();
+    expect(tokensOf(firstTile).has("border")).toBe(false);
+    const removeBtn = screen.getByRole("button", { name: "移出相册" });
+    const removeCls = tokensOf(removeBtn);
+    expect(removeCls.has("opacity-0")).toBe(true);
+    expect(removeCls.has("group-hover:opacity-100")).toBe(true);
+    expect(removeCls.has("focus-visible:opacity-100")).toBe(true);
+    expect(removeCls.has("focus-visible:ring-3")).toBe(true);
   });
 });
