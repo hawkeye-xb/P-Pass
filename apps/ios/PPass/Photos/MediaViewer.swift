@@ -26,7 +26,10 @@ struct MediaViewer: View {
 
     var body: some View {
         NavigationStack {
-            pager
+            VStack(spacing: 0) {
+                pager
+                detailMetaStrip(current)
+            }
             .background(PPColor.surfaceDark.ignoresSafeArea())
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -88,6 +91,55 @@ struct MediaViewer: View {
         let f = DateFormatter()
         f.dateFormat = "MM-dd"
         return L.f(item.isMine == true ? "attribution_mine" : "attribution_family", f.string(from: item.takenAt))
+    }
+
+    private func detailMetaStrip(_ item: TimelineItem) -> some View {
+        let onLocal = timeline.hasLocalOriginal(hash: item.id)
+        let info = AssetDetailProjection.detailInfo(
+            item: item,
+            onLocalDevice: onLocal,
+            thisDeviceLabel: L.s("detail_source_this_device"),
+            otherDeviceLabel: L.s("detail_source_other_device")
+        )
+        let presenceText = Self.presenceLabel(info.presence)
+        let sourceText = Self.sourcesLine(info)
+        return HStack(spacing: 10) {
+            Text(presenceText)
+                .font(PPFont.captionBold)
+                .foregroundStyle(PPColor.paper)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(PPColor.paper.opacity(0.16), in: Capsule())
+                .accessibilityIdentifier("viewerPresenceBadge")
+            if let sourceText {
+                Text(sourceText)
+                    .font(PPFont.caption)
+                    .foregroundStyle(PPColor.paperDim)
+                    .lineLimit(1)
+                    .accessibilityIdentifier("viewerSourcesText")
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, PPUI.Layout.photosGutter)
+        .padding(.vertical, 8)
+        .background(PPColor.surfaceDark)
+    }
+
+    static func presenceLabel(_ presence: AssetPresenceState) -> String {
+        switch presence {
+        case .localOnly: return L.s("detail_presence_local_only")
+        case .localAndDesktop: return L.s("detail_presence_local_and_desktop")
+        case .desktopOnly: return L.s("detail_presence_desktop_only")
+        }
+    }
+
+    static func sourcesLine(_ info: AssetDetailInfo) -> String? {
+        guard !info.backupSources.isEmpty else { return nil }
+        let joined = info.backupSources.joined(separator: " / ")
+        let detail = info.extraSourceCount > 0
+            ? "\(joined) \(L.f("detail_sources_more", info.backupSources.count + info.extraSourceCount))"
+            : joined
+        return L.f("detail_sources_label", detail)
     }
 
     private func save() async {

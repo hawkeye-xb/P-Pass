@@ -107,6 +107,12 @@ struct HeroCard: View {
             }
             .foregroundStyle(color)
             Text(Self.lastLine(t)).font(PPFont.sans(PPUI.TextSize.heroMeta, relativeTo: .subheadline)).foregroundStyle(PPColor.ink60)
+            if app.facts.mergedDuplicates > 0 {
+                Text(L.f("backup_merged_duplicates_hint", app.facts.mergedDuplicates))
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink40)
+                    .accessibilityIdentifier("heroMergedDuplicates")
+            }
         }
     }
 

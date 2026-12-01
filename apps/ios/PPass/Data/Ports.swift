@@ -20,9 +20,11 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
     let thumbhash: String?
     /// 来源设备 NodeId（可选）。
     let srcDevice: String?
+    /// 备份来源设备数量（含重复合并后的来源计数，nil 表示未知/按 1 处理）。
+    let sourceCount: Int?
 
     init(id: String, takenAt: Date, isVideo: Bool, width: Int?, height: Int?, bytes: Int64?, isMine: Bool?,
-         durationMs: Int64? = nil, thumbhash: String? = nil, srcDevice: String? = nil) {
+         durationMs: Int64? = nil, thumbhash: String? = nil, srcDevice: String? = nil, sourceCount: Int? = nil) {
         self.id = id
         self.takenAt = takenAt
         self.isVideo = isVideo
@@ -33,6 +35,7 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
         self.durationMs = durationMs
         self.thumbhash = thumbhash
         self.srcDevice = srcDevice
+        self.sourceCount = sourceCount
     }
 }
 
@@ -53,11 +56,68 @@ protocol TimelineSource: AnyObject {
     /// 命中本地视频缓存（已校字节数）返回 URL，否则 nil；照片不缓存。
     func cachedOriginal(_ item: TimelineItem) -> URL?
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL
+    /// 判断指定内容 hash 是否仍在本机备份索引中存在原图（供大图详情三态落脚点展示）。
+    func hasLocalOriginal(hash: String) -> Bool
+    /// 当前手机设备 NodeId（用于公共相册权限与我的相册归属过滤）。
+    func localNodeId() -> String?
 }
 
 extension TimelineSource {
     func cachedOfflineItems() -> [TimelineItem] { [] }
     func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] { [] }
+    func hasLocalOriginal(hash: String) -> Bool { false }
+    func localNodeId() -> String? { nil }
+}
+
+/// 虚拟相册条目（附带 `addedBy` / `addedAt`，用于公共相册成员移出鉴权）。
+struct AlbumEntry: Identifiable, Equatable {
+    let item: TimelineItem
+    let addedBy: String?
+    let addedAt: Int64
+    var id: String { item.id }
+}
+
+struct AlbumItemsPage: Equatable {
+    let albumId: String
+    let albumsRev: Int64
+    let entries: [AlbumEntry]
+    let nextCursor: String?
+}
+
+/// 虚拟相册操作端口（`album.*` RPC + 离线快照读 + 本地已选备份范围镜像）。
+protocol AlbumService: AnyObject {
+    func cachedAlbums() -> [AlbumSummaryV2]
+    func listAlbums() async throws -> [AlbumSummaryV2]
+    func localScopeMirrors() async -> [LocalScopeAlbumMirror]
+    func localMirrorItems(sourceId: String) async -> [AlbumEntry]
+    func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage
+    func createSharedAlbum(name: String) async throws -> AlbumSummaryV2
+    func renameSharedAlbum(albumId: String, name: String) async throws -> AlbumSummaryV2
+    func deleteSharedAlbum(albumId: String) async throws
+    func addItems(albumId: String, hashes: [String]) async throws -> Int
+    func removeItems(albumId: String, hashes: [String]) async throws -> Int
+}
+
+extension AlbumService {
+    func localScopeMirrors() async -> [LocalScopeAlbumMirror] { [] }
+    func localMirrorItems(sourceId: String) async -> [AlbumEntry] { [] }
+}
+
+final class NoopAlbumService: AlbumService {
+    func cachedAlbums() -> [AlbumSummaryV2] { [] }
+    func listAlbums() async throws -> [AlbumSummaryV2] { [] }
+    func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage {
+        AlbumItemsPage(albumId: albumId, albumsRev: 0, entries: [], nextCursor: nil)
+    }
+    func createSharedAlbum(name: String) async throws -> AlbumSummaryV2 {
+        AlbumSummaryV2(albumId: UUID().uuidString, kind: AlbumKind.shared, name: name)
+    }
+    func renameSharedAlbum(albumId: String, name: String) async throws -> AlbumSummaryV2 {
+        AlbumSummaryV2(albumId: albumId, kind: AlbumKind.shared, name: name)
+    }
+    func deleteSharedAlbum(albumId: String) async throws {}
+    func addItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
+    func removeItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
 }
 
 /// 三桶磁盘缓存管理端口（设置页只读占用与清理缓存，绝不动离线索引与备份账本）。
@@ -74,6 +134,7 @@ final class NoopCacheStorage: CacheStorageService {
 /// 照片页的实时更新通道：订阅属于 App 前台，页面仅观察不管理连接。
 enum TimelineLiveEvent: Equatable {
     case invalidated
+    case albumsChanged
     case fallbackTick
     case state(TimelineLiveState)
 }
@@ -282,6 +343,7 @@ struct Backend {
     let engine: BackupEngine
     var pairingRemovedNotice: PairingRemovedNoticeService = NoPairingRemovedNotice()
     var cacheStorage: CacheStorageService = NoopCacheStorage()
+    var albums: AlbumService = NoopAlbumService()
 }
 
 enum PairCode {

@@ -109,6 +109,14 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         }
     }
 
+    func hasLocalOriginal(hash: String) -> Bool {
+        localOriginals?.currentIndex().find(hash) != nil
+    }
+
+    func localNodeId() -> String? {
+        myNodeId()
+    }
+
     /// 首页同步时顺带拉取 `album.list` 快照落盘；老服务端不支持时静默跳过，不阻断照片页加载。
     func syncAlbumSnapshotsIfNeeded() async {
         guard let offlineIndex, let client = client() else { return }
@@ -118,20 +126,58 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             if localRev == reply.albumsRev, let existing = try? offlineIndex.listAlbums(), existing.count == reply.albums.count {
                 return
             }
-            let snapshots = reply.albums.map { a in
-                OfflineAlbumSnapshot(
-                    albumId: a.albumId,
-                    name: a.name,
-                    rev: a.rev,
-                    coverHash: a.coverHash,
-                    itemCount: Int(clamping: a.itemCount),
-                    updatedAt: a.updatedAt
-                )
-            }
+            let snapshots = reply.albums.map { Self.snapshot(from: $0) }
             try offlineIndex.replaceAlbums(snapshots, rev: reply.albumsRev)
         } catch {
             logger.log("offline-index: album.list sync skipped (\(Self.category(error)))")
         }
+    }
+
+    static func snapshot(from summary: AlbumSummaryV2) -> OfflineAlbumSnapshot {
+        OfflineAlbumSnapshot(
+            albumId: summary.albumId,
+            kind: summary.kind,
+            ownerDevice: summary.ownerDevice,
+            sourceKey: summary.sourceKey,
+            name: summary.name,
+            rev: summary.rev,
+            coverHash: summary.coverHash,
+            itemCount: Int(clamping: summary.itemCount),
+            createdAt: summary.createdAt,
+            updatedAt: summary.updatedAt
+        )
+    }
+
+    static func summary(from snapshot: OfflineAlbumSnapshot) -> AlbumSummaryV2 {
+        AlbumSummaryV2(
+            albumId: snapshot.albumId,
+            kind: snapshot.kind,
+            ownerDevice: snapshot.ownerDevice,
+            sourceKey: snapshot.sourceKey,
+            name: snapshot.name,
+            coverHash: snapshot.coverHash,
+            itemCount: UInt64(max(snapshot.itemCount, 0)),
+            rev: snapshot.rev,
+            createdAt: snapshot.createdAt,
+            updatedAt: snapshot.updatedAt
+        )
+    }
+
+    func item(from meta: AssetMetaV2) -> TimelineItem {
+        let me = myNodeId()
+        return TimelineItem(
+            id: meta.hash,
+            takenAt: Date(timeIntervalSince1970: Double(meta.takenAt)),
+            isVideo: meta.mediaType == "video" || meta.mediaType.hasPrefix("video/"),
+            width: meta.width > 0 ? Int(meta.width) : nil,
+            height: meta.height > 0 ? Int(meta.height) : nil,
+            bytes: meta.bytes > 0 ? Int64(meta.bytes) : nil,
+            isMine: (meta.srcDevice?.isEmpty == false) ? (meta.srcDevice == me) : nil,
+            durationMs: meta.durationMs.flatMap { Int64(exactly: $0) },
+            thumbhash: meta.thumbhash,
+            srcDevice: meta.srcDevice,
+            sourceCount: meta.sourceCount.map(Int.init)
+        )
     }
 
     func page(cursor: String?, reason: TimelinePageReason) async throws -> TimelinePage {
@@ -140,17 +186,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             guard let client = client() else { throw Failure.notPaired }
             return try await client.call(Methods.timelinePage, TimelineQuery(cursor: cursor, limit: 60), as: TimelinePageV2.self)
         }
-        let me = myNodeId()
-        let items = page.items.map { m in
-            TimelineItem(id: m.hash, takenAt: Date(timeIntervalSince1970: Double(m.takenAt)),
-                         isVideo: m.mediaType == "video" || m.mediaType.hasPrefix("video/"),
-                         width: m.width > 0 ? Int(m.width) : nil, height: m.height > 0 ? Int(m.height) : nil,
-                         bytes: m.bytes > 0 ? Int64(m.bytes) : nil,
-                         isMine: (m.srcDevice?.isEmpty == false) ? (m.srcDevice == me) : nil,
-                         durationMs: m.durationMs.flatMap { Int64(exactly: $0) },
-                         thumbhash: m.thumbhash,
-                         srcDevice: m.srcDevice)
-        }
+        let items = page.items.map { self.item(from: $0) }
         if let offlineIndex, !page.items.isEmpty {
             let records = page.items.map { m in
                 OfflineAssetRecord(

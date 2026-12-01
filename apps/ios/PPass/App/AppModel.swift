@@ -42,7 +42,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    enum Tab: Hashable { case photos, settings }
+    enum Tab: Hashable, CaseIterable { case photos, albums, settings }
 
     let backend: Backend
     @Published var phase: Phase { didSet { if phase != oldValue { decisionBusy = false } } }

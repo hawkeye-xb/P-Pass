@@ -32,18 +32,28 @@ public struct OfflineAssetRecord: Equatable, Sendable {
 /// 离线持久化的相册快照记录（与服务端 `album.list` 同步）。
 public struct OfflineAlbumSnapshot: Equatable, Sendable {
     public let albumId: String
+    public let kind: String
+    public let ownerDevice: String?
+    public let sourceKey: String?
     public let name: String
     public let rev: Int64
     public let coverHash: String?
     public let itemCount: Int
+    public let createdAt: Int64
     public let updatedAt: Int64
 
-    public init(albumId: String, name: String, rev: Int64, coverHash: String? = nil, itemCount: Int = 0, updatedAt: Int64 = 0) {
+    public init(albumId: String, kind: String = "shared", ownerDevice: String? = nil, sourceKey: String? = nil,
+                name: String, rev: Int64, coverHash: String? = nil, itemCount: Int = 0,
+                createdAt: Int64 = 0, updatedAt: Int64 = 0) {
         self.albumId = albumId
+        self.kind = kind
+        self.ownerDevice = ownerDevice
+        self.sourceKey = sourceKey
         self.name = name
         self.rev = rev
         self.coverHash = coverHash
         self.itemCount = itemCount
+        self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
 }
@@ -99,10 +109,14 @@ public final class OfflineMetadataIndex: @unchecked Sendable {
                 ON offline_assets (taken_at DESC, hash DESC);
             CREATE TABLE IF NOT EXISTS offline_albums (
                 album_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL DEFAULT 'shared',
+                owner_device TEXT,
+                source_key TEXT,
                 name TEXT NOT NULL,
                 rev INTEGER NOT NULL DEFAULT 0,
                 cover_hash TEXT,
                 item_count INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS offline_meta (
@@ -110,6 +124,26 @@ public final class OfflineMetadataIndex: @unchecked Sendable {
                 value TEXT NOT NULL
             );
             """)
+        try ensureAlbumColumns(db)
+    }
+
+    private static func ensureAlbumColumns(_ db: SQLiteDatabase) throws {
+        var cols: Set<String> = []
+        try db.query("PRAGMA table_info(offline_albums)") { row in
+            cols.insert(row.text(1))
+        }
+        if !cols.contains("kind") {
+            try db.exec("ALTER TABLE offline_albums ADD COLUMN kind TEXT NOT NULL DEFAULT 'shared';")
+        }
+        if !cols.contains("owner_device") {
+            try db.exec("ALTER TABLE offline_albums ADD COLUMN owner_device TEXT;")
+        }
+        if !cols.contains("source_key") {
+            try db.exec("ALTER TABLE offline_albums ADD COLUMN source_key TEXT;")
+        }
+        if !cols.contains("created_at") {
+            try db.exec("ALTER TABLE offline_albums ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;")
+        }
     }
 
     /// 批量写入或更新资产元数据（单事务）。
@@ -195,16 +229,20 @@ public final class OfflineMetadataIndex: @unchecked Sendable {
             do {
                 try db.run("DELETE FROM offline_albums")
                 let sql = """
-                    INSERT INTO offline_albums (album_id, name, rev, cover_hash, item_count, updated_at)
-                    VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    INSERT INTO offline_albums (album_id, kind, owner_device, source_key, name, rev, cover_hash, item_count, created_at, updated_at)
+                    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                     """
                 for a in albums {
                     try db.run(sql, [
                         .text(a.albumId),
+                        .text(a.kind),
+                        .optText(a.ownerDevice),
+                        .optText(a.sourceKey),
                         .text(a.name),
                         .int(a.rev),
                         .optText(a.coverHash),
                         .int(Int64(a.itemCount)),
+                        .int(a.createdAt),
                         .int(a.updatedAt),
                     ])
                 }
@@ -223,17 +261,21 @@ public final class OfflineMetadataIndex: @unchecked Sendable {
         try lock.withLock {
             var out: [OfflineAlbumSnapshot] = []
             try db.query("""
-                SELECT album_id, name, rev, cover_hash, item_count, updated_at
+                SELECT album_id, kind, owner_device, source_key, name, rev, cover_hash, item_count, created_at, updated_at
                 FROM offline_albums
                 ORDER BY updated_at DESC, name ASC
                 """) { row in
                 out.append(OfflineAlbumSnapshot(
                     albumId: row.text(0),
-                    name: row.text(1),
-                    rev: row.int(2),
-                    coverHash: row.optText(3),
-                    itemCount: Int(row.int(4)),
-                    updatedAt: row.int(5)
+                    kind: row.text(1),
+                    ownerDevice: row.optText(2),
+                    sourceKey: row.optText(3),
+                    name: row.text(4),
+                    rev: row.int(5),
+                    coverHash: row.optText(6),
+                    itemCount: Int(row.int(7)),
+                    createdAt: row.int(8),
+                    updatedAt: row.int(9)
                 ))
             }
             return out

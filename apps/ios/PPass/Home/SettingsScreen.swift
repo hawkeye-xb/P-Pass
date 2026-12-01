@@ -214,26 +214,6 @@ struct SettingsScreen: View {
                     Text(L.s("rule_notify_denied_hint")).font(Self.hintFont).foregroundStyle(PPColor.ink40)
                 }
             }
-        case .cache:
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(L.s("setting_cache_label")).font(Self.labelFont).foregroundStyle(PPColor.ink)
-                    Text(ByteCountFormatter.string(fromByteCount: max(app.cacheBytes, 0), countStyle: .file))
-                        .font(Self.hintFont).foregroundStyle(PPColor.ink40)
-                        .accessibilityIdentifier("settingsCacheSizeValue")
-                }
-                Spacer(minLength: 8)
-                Button(L.s("setting_cache_clear")) {
-                    app.clearCache()
-                    cacheToast = L.s("setting_cache_cleared")
-                    Haptics.success()
-                }
-                .font(PPFont.subheadlineBold)
-                .foregroundStyle(app.cacheBytes > 0 ? PPColor.ink : PPColor.ink40)
-                .buttonStyle(.borderless)
-                .disabled(app.cacheBytes <= 0)
-                .accessibilityIdentifier("settingsClearCacheButton")
-            }
         case .more:
             if let route = condition.route {
                 row(L.s("more_label"), value: "", route: route)
@@ -244,15 +224,43 @@ struct SettingsScreen: View {
     private var moreScreen: some View {
         List {
             Section {
-                row(L.s("storage_computer"), value: "", route: .storage)
-                row(L.s("setting_version"), value: AppVersion.current.displayLine, route: .diagnostics)
-                row(L.s("about_label"), value: "", route: .about)
+                ForEach(SettingsLayout.moreRows, id: \.self) { item in
+                    switch item {
+                    case .storage:
+                        row(L.s("storage_computer"), value: "", route: .storage)
+                    case .cache:
+                        Button {
+                            app.clearCache()
+                            cacheToast = L.s("setting_cache_cleared")
+                            Haptics.success()
+                        } label: {
+                            LabeledContent {
+                                Text(ByteCountFormatter.string(fromByteCount: max(app.cacheBytes, 0), countStyle: .file))
+                                    .font(Self.valueFont)
+                                    .foregroundStyle(PPColor.ink40)
+                                    .accessibilityIdentifier("settingsCacheSizeValue")
+                            } label: {
+                                Text(L.s("setting_cache_clear"))
+                                    .font(Self.labelFont)
+                                    .foregroundStyle(app.cacheBytes > 0 ? PPColor.ink : PPColor.ink40)
+                            }
+                        }
+                        .disabled(app.cacheBytes <= 0)
+                        .accessibilityIdentifier("settingsClearCacheButton")
+                    case .version:
+                        row(L.s("setting_version"), value: AppVersion.current.displayLine, route: .diagnostics)
+                    case .about:
+                        row(L.s("about_label"), value: "", route: .about)
+                    }
+                }
             }
             .ppTinted(PPUI.Surface.settingsCard)
         }
         .listStyle(.insetGrouped)
         .ppList()
         .ppNavBar()
+        .ppToast($cacheToast)
+        .onAppear { app.refreshCacheBytes() }
         .navigationTitle(L.s("more_label"))
         .navigationBarTitleDisplayMode(.inline)
     }
