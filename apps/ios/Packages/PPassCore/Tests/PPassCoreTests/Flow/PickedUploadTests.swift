@@ -130,6 +130,106 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 2, alreadyThere: 0, failed: 0, interrupted: false))
     }
 
+    /// 路径 A（#2204）：持有持续后台任务窗口（continuedTask == true）时，手选退后台不打断在飞项且继续取队列下一项；
+    /// 对照反证：仅持有 30 秒收尾宽限期（finishingTime）或纯后台任务（backgroundTask / nightly / shortTask）时仍严格拦截手选。
+    func testContinuedWindowAllowsPickedToFinishInBackgroundWhileGraceAndSilentWindowsStillBlock() async throws {
+        let window = ExecutionWindow()
+        let rig = try Rig(lease: window, source: { _ in DeniedMedia() })
+        window.setAppActive(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        pick(rig, ["clip1.mov", "clip2.mov"])
+        await rig.engine.trigger(.pickedAdded)
+        await eventually("first picked video in flight") { rig.delivery.requests.get().count == 1 }
+
+        // 持续后台窗口打开后退后台：不打断在飞项，继续把队列里的第二项也传完。
+        window.setContinuedTask(true)
+        XCTAssertTrue(window.hasContinuedTask)
+        XCTAssertTrue(window.allowsPickedInBackground)
+        window.setAppActive(false)
+        rig.foreground.set(false)
+        await rig.engine.onAppBackground()
+        XCTAssertEqual(rig.delivery.cancelled.get().count, 0, "持有持续后台窗口时退后台不得打断在飞手选")
+
+        rig.delivery.release()
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.delivery.requests.get().count, 2, "后台持续窗口内 pickNext 必须放行第二项手选")
+        XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 2, alreadyThere: 0, failed: 0, interrupted: false))
+        window.setContinuedTask(false)
+
+        // 对照：普通 30 秒收尾宽限期（finishingTime）与纯后台静默窗口绝不允许后台手选。
+        for (name, openWindow, closeWindow) in [
+            ("finishingTime", { window.setFinishingTime(true) }, { window.setFinishingTime(false) }),
+            ("backgroundTask", { window.setBackgroundTask(true) }, { window.setBackgroundTask(false) }),
+            ("nightlyTask", { window.setNightlyTask(true) }, { window.setNightlyTask(false) }),
+            ("shortTask", { window.setShortTask(true) }, { window.setShortTask(false) }),
+        ] {
+            openWindow()
+            XCTAssertFalse(window.allowsPickedInBackground, "\(name) 不得放行后台手选")
+            pick(rig, ["blocked-\(name).mov"])
+            await rig.trigger(.pickedAdded)
+            XCTAssertEqual(rig.delivery.requests.get().count, 2, "\(name) 窗口下不得在后台启动手选传输")
+            XCTAssertTrue(rig.picked.hasOpen())
+            closeWindow()
+        }
+
+        // 在飞手选遇到退后台且仅有 30 秒宽限期（无 continuedTask）时，仍须立即打断在飞项。
+        window.setAppActive(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.engine.trigger(.appForeground)
+        await eventually("grace-only picked in flight") { rig.delivery.requests.get().count == 3 }
+        window.setFinishingTime(true)
+        window.setAppActive(false)
+        rig.foreground.set(false)
+        await rig.engine.onAppBackground()
+        XCTAssertEqual(rig.delivery.cancelled.get().count, 1, "仅 30 秒宽限期退后台仍须打断在飞手选")
+        window.setFinishingTime(false)
+        rig.delivery.release()
+    }
+
+    /// 路径 A（#2204）：手选 iCloud 大视频经真实 FlowEngine.processPicked -> onFetch -> status.fetching -> onView
+    /// 推进 ContinuedBackupProgressTracker 的 0...300（iCloud 拉取）与 300...999（QUIC 发送）全链路进度，防锁屏假死。
+    func testPickedICloudFetchProgressFlowsThroughEngineToContinuedProgressTracker() async throws {
+        let rig = try Rig(source: { _ in DeniedMedia() })
+        rig.importer.pickedICloudProgress.set(["icloud-clip.mov": [0.5, 1.0]])
+        rig.importer.pickedHoldNames.set(["icloud-clip.mov"])
+        rig.delivery.progress.set { _, onProgress in
+            onProgress(500)
+        }
+        await rig.start()
+
+        let tracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 0)
+        pick(rig, ["icloud-clip.mov"])
+        await rig.engine.trigger(.pickedAdded)
+        await eventually("picked iCloud fetching fraction reached 1.0") {
+            let v = await rig.engine.view
+            return v.fetching?.fromICloud == true && v.fetching?.fraction == 1.0
+        }
+
+        let fetchingView = await rig.engine.view
+        XCTAssertTrue(fetchingView.processingPicked)
+        let fetchUpdate = tracker.update(view: fetchingView, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(fetchUpdate.totalUnitCount, 1_000)
+        XCTAssertEqual(fetchUpdate.completedUnitCount, 300, "手选 iCloud 拉取必须推进 0...300 阶段")
+
+        rig.importer.pickedHoldNames.set([])
+        rig.importer.releaseHold()
+        await rig.engine.awaitIdle()
+
+        // 回放引擎产出的全部真实视图，核实从 iCloud 阶段平滑过渡到 QUIC 发送阶段且严格单调递增
+        let observedUnits = rig.views.get().map { view in
+            tracker.update(view: view, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_001)).completedUnitCount
+        }
+        XCTAssertTrue(observedUnits.contains { $0 >= 650 }, "QUIC 发送阶段应在 300...999 继续递增，实际序列：\(observedUnits)")
+        for i in 1..<observedUnits.count {
+            XCTAssertGreaterThanOrEqual(observedUnits[i], observedUnits[i - 1], "细粒度进度必须单调不倒退")
+        }
+        XCTAssertEqual(rig.picked.summary()?.delivered, 1)
+    }
+
     /// 进程被杀：新进程读到上一批没传完的汇总，标成被打断，张数 = 没送达的。
     func testKilledProcessLeavesAnInterruptedSummary() throws {
         let dir = TempDir()

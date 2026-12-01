@@ -143,3 +143,7 @@
 "detail_sources_more" = "and %ld more";
 "backup_merged_duplicates_hint" = "%ld duplicate copies merged";
 "confirm_action" = "Confirm";
+
+/* #2204: iOS 26+ BGContinuedProcessingTask Dynamic Island / Lock Screen copy (generic title + item count/percent only; no file name, album name, computer name, or node ID). */
+"continued_backup_title" = "Backing up photos";
+"continued_backup_subtitle" = "Backing up item %1$ld of %2$ld · %3$ld%%";

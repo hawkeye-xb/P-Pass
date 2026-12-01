@@ -17,6 +17,7 @@ final class LiveBackend: @unchecked Sendable {
     let media: LiveMediaLibrary
     let window = ExecutionWindow()
     let scheduler: PlannedWakeScheduler
+    let continuedBackup: ContinuedBackupController
     let engine: FlowEngine
     let catchup: ForegroundCatchup
     let provider: NativeProvider
@@ -50,6 +51,7 @@ final class LiveBackend: @unchecked Sendable {
     private(set) var rejectedCleanup: RejectedPairingCleanup!
     private let timelineLock = NSLock()
     private var liveTimeline: LiveTimeline?
+    private let latestViewBox = EngineViewBox()
     #if DEBUG
     let identityFingerprint: String
     #endif
@@ -204,6 +206,15 @@ final class LiveBackend: @unchecked Sendable {
         } catch { logger.log("onboarding: init backfill failed: \(error)") }
         // 未配对时不向系统注册任何后台唤醒任务
         scheduler = PlannedWakeScheduler(directory: dir, submitter: BGTaskSubmitter(), logger: logger, isPaired: { pairingStore.load() != nil })
+        continuedBackup = ContinuedBackupController(
+            logger: logger,
+            formatCopy: { display in
+                (
+                    title: L.s("continued_backup_title"),
+                    subtitle: L.f("continued_backup_subtitle", display.currentItemIndex, display.totalItems, display.percent)
+                )
+            }
+        )
 
         let plane = self.plane
         let pairingId: @Sendable () -> String? = {
@@ -266,6 +277,9 @@ final class LiveBackend: @unchecked Sendable {
         folders = folderRegistry
         compositeMedia = assembled.media
         compositeImporter = assembled.importer
+        let continuedBackup = self.continuedBackup
+        let viewBox = self.latestViewBox
+        let pickedStore = self.picked
         engine = FlowEngine(
             store: orders, media: assembled.media,
             importer: assembled.importer,
@@ -282,12 +296,17 @@ final class LiveBackend: @unchecked Sendable {
             pairingId: pairingId, logger: logger,
             afterCycle: FlowWiring.afterCycle(dispatcher: audit),
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
-            onView: { view in Task { await model.engineChanged(view) } },
+            onView: { view in
+                viewBox.set(view)
+                continuedBackup.updateProgress(view: view, picked: pickedStore.summary())
+                Task { await model.engineChanged(view) }
+            },
             picked: picked,
             isForeground: { [window = self.window] in window.isAppActive },
             autoRuleEnabled: { [rule = self.autoRule] in rule.stored() ?? false }
         )
         engineBox.engine = engine
+        continuedBackup.setTarget(engine: engine, window: window, hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() })
         catchup = ForegroundCatchup(engine: engine)
         sentinel = SentinelStore(directory: dir, logger: logger)
         let loss = pairingLoss
@@ -592,6 +611,7 @@ final class LiveBackend: @unchecked Sendable {
 
     /// 本地断开：停引擎后按断开清单清理（保留身份、范围、账本与已引导桌面列表）。
     func disconnect() async {
+        continuedBackup.cancelAll()
         await engine.stopForDisconnect()
         picked.clearAll()
         let provider = self.provider, scheduler = self.scheduler, watcher = mediaWatcher, logger = self.logger
@@ -603,6 +623,32 @@ final class LiveBackend: @unchecked Sendable {
         }
         timelineLive.session.pairingChanged()
         await refreshFacts()
+    }
+
+    /// 严格前台路径申请 iOS 26+ 持续后台任务（纯后台静默唤醒恒被策略拒绝；iOS 16–25 自动回退 beginBackgroundTask）。
+    func requestContinuedBackup(origin: ContinuedBackupOrigin) {
+        let view = latestViewBox.get()
+        let summary = picked.summary()
+        let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
+        let context = ContinuedBackupContext(
+            isForeground: window.isAppActive,
+            isPaired: paired,
+            phase: window.status.phase,
+            pending: view.pending,
+            processingPicked: window.status.processingPicked || view.processingPicked,
+            hasOpenPicked: picked.hasOpen()
+        )
+        let totalItems: Int
+        switch origin {
+        case .foregroundPicked:
+            totalItems = max(summary?.total ?? 0, view.pending, 1)
+        case .foregroundUserAction, .foregroundEnteringBackground:
+            totalItems = max(view.doneThisRound + view.pending + (summary?.open ?? 0), 1)
+        case .backgroundSilentWake:
+            totalItems = 1
+        }
+        let initial = ContinuedBackupDisplay(currentItemIndex: 1, totalItems: totalItems, percent: 0)
+        _ = continuedBackup.request(origin: origin, context: context, initialDisplay: initial)
     }
 
     func start() {
@@ -720,6 +766,13 @@ final class EngineBox: @unchecked Sendable {
     }
 }
 
+final class EngineViewBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = EngineView()
+    func get() -> EngineView { lock.lock(); defer { lock.unlock() }; return stored }
+    func set(_ view: EngineView) { lock.lock(); stored = view; lock.unlock() }
+}
+
 /// 控制面传输：一轮调用遇配对电脑 401/410 关闭转成 `DesktopRejected`；流与取原图由共享关闭监听处理。
 struct CurrentPeerTransport: CtrlTransport {
     let plane: PeerCallPlane
@@ -808,7 +861,13 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     func pauseOrResume() async {
         let view = await backend.engine.view
-        if view.state == .paused { _ = await backend.engine.resume() } else { _ = await backend.engine.pause() }
+        if view.state == .paused {
+            if await backend.engine.resume() {
+                backend.requestContinuedBackup(origin: .foregroundUserAction)
+            }
+        } else {
+            _ = await backend.engine.pause()
+        }
         await backend.refreshFacts()
     }
 
@@ -932,6 +991,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         guard backend.picked.addBatch(items) > 0 else { return 0 }
         let n = backend.picked.summary()?.total ?? 0
         _ = await backend.engine.trigger(.pickedAdded)
+        backend.requestContinuedBackup(origin: .foregroundPicked)
         await backend.refreshFacts()
         return n
     }
@@ -942,12 +1002,16 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         let added = backend.picked.addBatch(items)
         guard added > 0 else { return 0 }
         _ = await backend.engine.trigger(.pickedAdded)
+        backend.requestContinuedBackup(origin: .foregroundPicked)
         await backend.refreshFacts()
         return added
     }
 
     func retryFailed() async throws {
-        _ = try await command("retryFailed") { try await backend.engine.retryFailed() }
+        let retried = try await command("retryFailed") { try await backend.engine.retryFailed() }
+        if retried > 0 {
+            backend.requestContinuedBackup(origin: .foregroundUserAction)
+        }
     }
 
     // MARK: 素材文件夹

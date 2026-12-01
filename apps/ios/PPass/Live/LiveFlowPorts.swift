@@ -82,7 +82,11 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
     }
 
     func importPicked(_ item: PickedItem) async throws -> ImportResult {
-        if let asset = item.payload as? PHAssetPayload { return try await importAsset(asset, item: item) }
+        try await importPicked(item, onFetch: { _ in })
+    }
+
+    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        if let asset = item.payload as? PHAssetPayload { return try await importAsset(asset, item: item, onFetch: onFetch) }
         guard let payload = item.payload as? PickedFilePayload else { throw PickedImportUnsupported() }
         let copy: URL
         do {
@@ -113,10 +117,17 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
         return .imported(contentHash: imported.hash, sizeBytes: Int64(imported.size))
     }
 
-    private func importAsset(_ asset: PHAssetPayload, item: PickedItem) async throws -> ImportResult {
+    private func importAsset(_ asset: PHAssetPayload, item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        let progress = OriginalProgress()
         let original: FetchedOriginal
         do {
-            original = try await fetcher.fetch(assetId: asset.localIdentifier, progress: { _ in }, onLocality: { _ in })
+            original = try await fetcher.fetch(assetId: asset.localIdentifier, progress: { p in
+                progress.record(p)
+                if progress.fromICloud == true { onFetch(OriginalFetchUpdate(fromICloud: true, fraction: p)) }
+            }, onLocality: { local in
+                progress.setFromICloud(!local)
+                if !local { onFetch(OriginalFetchUpdate(fromICloud: true, fraction: nil)) }
+            })
         } catch let failure as OriginalFetchFailure {
             return Self.result(for: failure) ?? .sourceMissing
         }

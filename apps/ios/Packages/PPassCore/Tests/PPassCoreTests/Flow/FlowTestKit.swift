@@ -212,12 +212,23 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
         return .imported(contentHash: hashOverride.get()[id] ?? p.hash, sizeBytes: p.size)
     }
 
-    /// 手选导入——按文件名给 hash / 字节数；[pickedUnreadable] 里的读不到。
+    /// 手选导入——按文件名给 hash / 字节数；[pickedUnreadable] 里的读不到；[pickedICloudProgress] 模拟 iCloud 下载进度。
     let pickedImported = Locked<[String]>([])
     let pickedUnreadable = Locked<Set<String>>([])
+    let pickedICloudProgress = Locked<[String: [Double]]>([:])
+    let pickedHoldNames = Locked<Set<String>>([])
 
     func importPicked(_ item: PickedItem) async throws -> ImportResult {
+        try await importPicked(item, onFetch: { _ in })
+    }
+
+    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         pickedImported.update { $0.append(item.fileName) }
+        if let steps = pickedICloudProgress.get()[item.fileName] {
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: nil))
+            for f in steps { onFetch(OriginalFetchUpdate(fromICloud: true, fraction: f)) }
+        }
+        if pickedHoldNames.get().contains(item.fileName) { try await gate.wait() }
         if pickedUnreadable.get().contains(item.fileName) { return .sourceMissing }
         return .imported(contentHash: "picked-hash-\(item.fileName)", sizeBytes: 1_000)
     }

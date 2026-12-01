@@ -1,4 +1,5 @@
-// iOS 执行租约：合并前台、收尾时间（beginBackgroundTask）、长后台任务（BGProcessingTask）与短任务（BGAppRefreshTask）。
+// iOS 执行租约：合并前台、收尾时间（beginBackgroundTask）、长后台任务（BGProcessingTask）、夜间插电长任务、
+// 短任务（BGAppRefreshTask）与 iOS 26+ 持续后台任务（BGContinuedProcessingTask）。
 // 任一窗口开着即持有租约；窗口全部关闭时停循环并按需挂起传输。
 import Foundation
 
@@ -9,6 +10,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     private var backgroundTask = false
     private var nightlyTask = false
     private var shortTask = false
+    private var continuedTask = false
     private var acquired = false
     private var lastStatus = LoopStatus()
     private var onLease: (@Sendable (Bool) -> Void)?
@@ -21,7 +23,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         onLease = onChange
     }
 
-    private func open() -> Bool { appActive || finishingTime || backgroundTask || nightlyTask || shortTask }
+    private func open() -> Bool { appActive || finishingTime || backgroundTask || nightlyTask || shortTask || continuedTask }
 
     /// App 的 scenePhase 变化（.active = true；.background / .inactive = false）。
     public func setAppActive(_ active: Bool) {
@@ -59,6 +61,25 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         shortTask = open
     }
 
+    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）窗口开始 / 结束。
+    public func setContinuedTask(_ open: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        continuedTask = open
+    }
+
+    /// 是否正持有 iOS 26+ 持续后台任务窗口。
+    public var hasContinuedTask: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return continuedTask
+    }
+
+    /// 仅在前台或持有持续后台任务窗口时允许非前台手选传输；
+    /// 普通 30 秒收尾宽限期（finishingTime）与纯后台静默唤醒（backgroundTask / nightlyTask / shortTask）恒为 false。
+    public var allowsPickedInBackground: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return appActive || continuedTask
+    }
+
     /// 除短任务外还开着哪些窗口（只给日志用，如 `[finishing]`）。
     public var openSourcesExceptShort: [String] {
         lock.lock(); defer { lock.unlock() }
@@ -67,13 +88,14 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
             finishingTime ? "finishing" : nil,
             backgroundTask ? "long" : nil,
             nightlyTask ? "nightly" : nil,
+            continuedTask ? "continued" : nil,
         ].compactMap { $0 }
     }
 
     /// 只有短任务窗口开着、其他窗口都没开：引擎不处理视频。
     public var photosOnly: Bool {
         lock.lock(); defer { lock.unlock() }
-        return shortTask && !(appActive || finishingTime || backgroundTask || nightlyTask)
+        return shortTask && !(appActive || finishingTime || backgroundTask || nightlyTask || continuedTask)
     }
 
     /// 是否有任何执行时间（[ExecutionLease.hasExecutionTime]：引擎收到到期信号时重读）。
@@ -201,6 +223,15 @@ public enum BackgroundRun {
     /// 宽限期（beginBackgroundTask）到期：规则同 [expire]，只关宽限期自己。
     public static func expireFinishingTime(engine: FlowEngine, window: ExecutionWindow) async {
         window.setFinishingTime(false)
+        await engine.onLeaseExpired()
+    }
+
+    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）到期或用户在灵动岛/锁屏点停止：
+    /// 严禁调用 `engine.pause()`（避免把系统回收或单次停止误写为永久暂停，阻断后续夜间后台备份）；
+    /// 只关 `continuedTask` 窗口位 → `engine.onLeaseExpired()` → 传输端口在独立非取消 Task 发 `flow.suspend`
+    /// → 收口 `WAITING(EXECUTION_BLOCKED)` 交棒给后续 `BGProcessingTask`（含 `nightly`）。
+    public static func expireContinued(engine: FlowEngine, window: ExecutionWindow) async {
+        window.setContinuedTask(false)
         await engine.onLeaseExpired()
     }
 }

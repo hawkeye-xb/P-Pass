@@ -183,7 +183,14 @@ final class LiveLifecycle {
     /// 控制中心、权限弹窗等只会触发 .inactive → .active，不算回到前台，不重跑前台补捞与心跳。
     private var inForeground = false
 
-    init(backend: LiveBackend) { self.backend = backend }
+    init(backend: LiveBackend) {
+        self.backend = backend
+        backend.continuedBackup.setOnWindowOpened { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.endFinishing(expired: false)
+            }
+        }
+    }
 
     func scenePhase(_ phase: ScenePhase) {
         switch phase {
@@ -198,9 +205,13 @@ final class LiveLifecycle {
             backend.setActive(true)
         case .background:
             inForeground = false
+            // 前台正在传输切入后台瞬间申请 iOS 26+ 持续后台任务（必须在 setActive(false) 之前判定前台）；
+            // iOS 16–25 自动回退下方 beginBackgroundTask 30 秒收尾宽限期。
+            backend.requestContinuedBackup(origin: .foregroundEnteringBackground)
             backend.setActive(false)
             backend.scheduler.ensureShortScheduled()
-            guard finishing == .invalid else { return }
+            // 持续后台任务已开启时不再叠加冗余的 30 秒宽限期，确保灵动岛点停止能立即收口。
+            guard !backend.window.hasContinuedTask, finishing == .invalid else { return }
             backend.window.setFinishingTime(true)
             // 到期前必须同步关窗口并结束后台任务，否则进程会被系统杀掉。
             finishing = UIApplication.shared.beginBackgroundTask(withName: "ppass.finish") { [weak self] in

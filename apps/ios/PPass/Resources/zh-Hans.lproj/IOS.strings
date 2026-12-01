@@ -145,3 +145,7 @@
 "detail_sources_more" = "等 %ld 台设备";
 "backup_merged_duplicates_hint" = "另有 %ld 张重复内容已合并";
 "confirm_action" = "确定";
+
+/* #2204：iOS 26+ BGContinuedProcessingTask 灵动岛与锁屏进度文案（仅通用标题与计数/百分比，不含文件名、相册名、电脑名或节点 ID）。 */
+"continued_backup_title" = "正在备份照片";
+"continued_backup_subtitle" = "正在备份第 %1$ld/%2$ld 项 · %3$ld%%";

@@ -296,7 +296,11 @@ public protocol MediaImporter: Sendable {
     /// 仅明确的网络错误才返回 `.originalUnavailable`；从 iCloud 下载时经 [onFetch] 回报进度。
     func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
 
-    /// 导入手选图片（system picker itemProvider），仅轮到该项时读取并负责清理临时文件。
+    /// 导入手选图片（system picker itemProvider / PHAsset），仅轮到该项时读取并负责清理临时文件；
+    /// 从 iCloud 拉取原图时经 [onFetch] 回报下载进度，供持续后台任务推进 0...300 阶段防 stalled。
+    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
+
+    /// 导入手选图片（无进度回调兼容重载）。
     func importPicked(_ item: PickedItem) async throws -> ImportResult
 
     /// 这份内容不再需要（桌面已有、放弃这一张、这一轮走不完）。幂等、不许抛。
@@ -307,6 +311,9 @@ public struct PickedImportUnsupported: Error { public init() {} }
 
 extension MediaImporter {
     public func importPicked(_ item: PickedItem) async throws -> ImportResult { throw PickedImportUnsupported() }
+    public func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        try await importPicked(item)
+    }
 }
 
 // MARK: - 传输
@@ -398,10 +405,13 @@ public protocol ExecutionLease: AnyObject, Sendable {
     func release()
     /// 当前仅短任务窗口开启时只处理照片、跳过视频（避免 20 秒内读不完被迫重来）。
     var photosOnly: Bool { get }
+    /// 是否允许非前台继续传输手选条目（仅前台或持有 iOS 26+ 持续后台任务窗口时为 true；普通 30 秒宽限期与纯后台静默唤醒为 false）。
+    var allowsPickedInBackground: Bool { get }
 }
 
 extension ExecutionLease {
     public var photosOnly: Bool { false }
+    public var allowsPickedInBackground: Bool { false }
 }
 
 /// 条件不满足时登记的唤醒，引擎按 [wakePlanOf] 决策。
@@ -453,12 +463,15 @@ public struct LoopStatus: Equatable, Sendable {
     public var current: CurrentItem?
     public var fetching: FetchingItem?
     public var waitReason: WaitReason?
+    /// 当前是否正在处理手选队列（用于前台切后台申请持续任务时判断是否处于手选传输中）。
+    public var processingPicked: Bool = false
 
-    public init(phase: LoopPhase = .idle, current: CurrentItem? = nil, fetching: FetchingItem? = nil, waitReason: WaitReason? = nil) {
+    public init(phase: LoopPhase = .idle, current: CurrentItem? = nil, fetching: FetchingItem? = nil, waitReason: WaitReason? = nil, processingPicked: Bool = false) {
         self.phase = phase
         self.current = current
         self.fetching = fetching
         self.waitReason = waitReason
+        self.processingPicked = processingPicked
     }
 }
 
@@ -473,6 +486,28 @@ public struct EngineView: Equatable, Sendable {
     /// 正在取原图的项，与 [current] 互斥。
     public var fetching: FetchingItem?
     public var desktopHealth: DesktopHealth?
+    /// 当前是否正在处理手选队列。
+    public var processingPicked: Bool = false
+
+    public init(
+        state: GlobalState = .idle,
+        waitReason: WaitReason? = nil,
+        pending: Int = 0,
+        doneThisRound: Int = 0,
+        current: CurrentItem? = nil,
+        fetching: FetchingItem? = nil,
+        desktopHealth: DesktopHealth? = nil,
+        processingPicked: Bool = false
+    ) {
+        self.state = state
+        self.waitReason = waitReason
+        self.pending = pending
+        self.doneThisRound = doneThisRound
+        self.current = current
+        self.fetching = fetching
+        self.desktopHealth = desktopHealth
+        self.processingPicked = processingPicked
+    }
 }
 
 /// 「取消剩余 N 张」弹窗那一刻的边界：确认时只把这份边界里的照片写进跳过名单——弹窗之后新拍的不在里面。
