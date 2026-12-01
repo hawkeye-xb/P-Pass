@@ -97,6 +97,7 @@ final class AppModel: ObservableObject {
     private var notificationRequestInFlight = false
     private(set) var transferMark: (orderId: Int64, bytes: Int64, at: Date)?
     @Published private(set) var folderCount = 0
+    @Published private(set) var cacheBytes: Int64 = 0
     @Published private var liveState = TimelineLiveState()
     private var liveToken: UUID?
 
@@ -176,6 +177,17 @@ final class AppModel: ObservableObject {
         backgroundRefresh = backend.engine.backgroundRefresh()
         backgroundNotice = Self.backgroundNotice(backgroundRefresh, backgroundRequested: autoBackup)
         folderCount = backend.engine.folderSourceCount()
+        cacheBytes = backend.cacheStorage.totalCacheBytes()
+    }
+
+    func refreshCacheBytes() {
+        cacheBytes = backend.cacheStorage.totalCacheBytes()
+    }
+
+    func clearCache() {
+        backend.cacheStorage.clearCache()
+        cacheBytes = backend.cacheStorage.totalCacheBytes()
+        AppLog.log("settings: cleared three-bucket cache, now=\(cacheBytes) bytes")
     }
 
     private func rereadSavedScope() {

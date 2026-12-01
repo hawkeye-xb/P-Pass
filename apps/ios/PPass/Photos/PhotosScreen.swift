@@ -90,6 +90,13 @@ struct PhotosScreen: View {
 
     @ViewBuilder private var disconnected: some View {
         let chrome = TimelineLiveChrome(connection: conn)
+        if model.showingOfflineCache && !model.items.isEmpty && !chrome.showReconnecting && !chrome.showExhaustedRetry {
+            Text(L.s("photos_offline_cache_notice")).font(PPFont.footnote).foregroundStyle(PPColor.ink40)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, PPUI.Layout.photosGutter).padding(.bottom, 12)
+                .background(PPColor.paper)
+                .accessibilityIdentifier("photosOfflineCacheNotice")
+        }
         if chrome.showReconnecting {
             Text(L.s("photos_live_reconnecting")).font(PPFont.sans(13)).foregroundStyle(PPColor.ink40)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -98,7 +105,8 @@ struct PhotosScreen: View {
         }
         if chrome.showExhaustedRetry {
             HStack {
-                Text(L.s("photos_live_disconnected")).font(PPFont.sans(13)).foregroundStyle(PPColor.ink40)
+                Text(L.s(model.showingOfflineCache && !model.items.isEmpty ? "photos_offline_cache_notice" : "photos_live_disconnected"))
+                    .font(PPFont.sans(13)).foregroundStyle(PPColor.ink40)
                 Spacer()
                 Button(L.s("photos_live_retry")) { model.retryLive() }
                     .font(PPFont.sans(13, .semibold)).foregroundStyle(PPColor.ink).padding(6)
@@ -176,26 +184,60 @@ struct Thumb: View {
     let item: TimelineItem
     let timeline: TimelineSource
     @State private var image: UIImage?
+    @State private var placeholder: UIImage?
+
+    private var durationText: String? {
+        item.isVideo ? VideoDurationFormatter.format(durationMs: item.durationMs) : nil
+    }
+
+    /// 网格占位宽高比：优先按 `item.width / item.height` 留位并夹紧在 `[0.65, 1.5]`，避免极端细长图撑坏三列网格；未知尺寸回退 1:1。
+    static func tileAspectRatio(width: Int?, height: Int?) -> CGFloat {
+        guard let w = width, let h = height, w > 0, h > 0 else { return 1 }
+        return min(max(CGFloat(w) / CGFloat(h), 0.65), 1.5)
+    }
 
     var body: some View {
+        let ratio = Self.tileAspectRatio(width: item.width, height: item.height)
         PPColor.linen
-            .aspectRatio(1, contentMode: .fit)
-            .overlay { if let image { Image(uiImage: image).resizable().scaledToFill() } }
+            .aspectRatio(ratio, contentMode: .fit)
+            .overlay {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFill()
+                } else if let placeholder {
+                    Image(uiImage: placeholder).resizable().scaledToFill()
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .bottomTrailing) {
                 if item.isVideo {
-                    Image(systemName: "play.fill").font(PPFont.iconPlay)
-                        .foregroundStyle(PPColor.paper)
-                        .frame(width: 22, height: 22)
-                        .background(PPColor.surfaceDark.opacity(0.62), in: Circle())
-                        .padding(6)
-                        .accessibilityHidden(true)
+                    if let durationText {
+                        Text(durationText)
+                            .font(PPFont.captionBold)
+                            .foregroundStyle(PPColor.paper)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
+                            .padding(6)
+                            .accessibilityHidden(true)
+                    } else {
+                        Image(systemName: "play.fill").font(PPFont.iconPlay)
+                            .foregroundStyle(PPColor.paper)
+                            .frame(width: 22, height: 22)
+                            .background(PPColor.surfaceDark.opacity(0.62), in: Circle())
+                            .padding(6)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(L.s(item.isVideo ? "a11y_thumb_video" : "a11y_thumb_photo"))
             .accessibilityAddTraits(.isButton)
-            .task(id: item.id) { image = try? await timeline.thumbnail(item, large: false) }
+            .task(id: item.id) {
+                if placeholder == nil, let th = item.thumbhash {
+                    placeholder = ThumbHashImageCache.shared.image(for: th)
+                }
+                image = try? await timeline.thumbnail(item, large: false)
+            }
     }
 }

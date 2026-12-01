@@ -69,6 +69,6 @@ final class LiveTimelineLogTests: XCTestCase {
         let lines = Lines()
         let tl = timeline([Methods.thumbGet: #"{"jpeg_base64":"","placeholder":true}"#], lines)
         _ = try? await tl.thumbnail(item, large: true)
-        XCTAssertTrue(lines.all.first?.hasPrefix("thumb.get size=1024 failed (thumbnail not ready) in ") == true, "\(lines.all)")
+        XCTAssertTrue(lines.all.first?.hasPrefix("thumb.get size=1440 failed (thumbnail not ready) in ") == true, "\(lines.all)")
     }
 }

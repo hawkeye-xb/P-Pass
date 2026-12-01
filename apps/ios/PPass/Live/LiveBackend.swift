@@ -22,6 +22,8 @@ final class LiveBackend: @unchecked Sendable {
     let provider: NativeProvider
     let providerParker: ProviderIdleParker
     let orders: SQLiteOrderStore
+    let offlineIndex: OfflineMetadataIndex
+    let threeBucketCache: ThreeBucketCache
     let control: FlowControlStore
     /// 目录来源注册表（单进程唯一实例）及运行时替换 Composite 集合的落点。
     let folders: FolderRegistry
@@ -177,6 +179,8 @@ final class LiveBackend: @unchecked Sendable {
         let parker = ProviderIdleParker(provider: provider, logger: logger)
         providerParker = parker
         orders = try SQLiteOrderStore(directory: dir, logger: logger)
+        offlineIndex = try OfflineMetadataIndex(directory: dir, logger: logger)
+        threeBucketCache = ThreeBucketCache(logger: logger)
         // 收件箱与账本同库独立连接：须在账本之后打开，防止损坏重建删掉文件
         let inbox = try Inbox(path: orders.path, history: PhotoKitChangeHistory(), log: { logger.log($0) })
         control = FlowControlStore(directory: dir, logger: logger)
@@ -317,6 +321,7 @@ final class LiveBackend: @unchecked Sendable {
     private func clearThumbnailMemoryCache() {
         timelineLock.lock(); let timeline = liveTimeline; timelineLock.unlock()
         timeline?.clearMemoryCache()
+        ThumbHashImageCache.shared.clear()
     }
 
     func networkPathChanged(_ update: NetworkPathTracker.Update) {
@@ -527,17 +532,27 @@ final class LiveBackend: @unchecked Sendable {
         fetchBlob: { [plane] ticket, dest, progress in
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.fetchScratchDirName)
             return try await plane.fetchBlob(ticket: ticket, scratch: scratch, dest: dest, progress: progress)
-        }, logger: logger, localOriginals: localOriginals)
+        }, logger: logger, localOriginals: localOriginals, diskCache: threeBucketCache, offlineIndex: offlineIndex)
         timelineLock.lock(); liveTimeline = timeline; timelineLock.unlock()
+        let cacheStorage = LiveCacheStorage(cache: threeBucketCache, clearMemory: { [weak self] in
+            self?.clearThumbnailMemoryCache()
+        })
         return Backend(isDemo: false, timeline: timeline, live: timelineLive, media: media, pairing: pairing,
                        engine: LiveEngineAdapter(backend: self),
-                       pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice))
+                       pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice),
+                       cacheStorage: cacheStorage)
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
         provider.applyAllowedPeer(record.daemonNodeId, context: "paired", logger: logger)
         // 换电脑清旧账；同一台重配不动
-        do { _ = try adoptDesktop(orders, daemonNodeId: record.daemonNodeId, nowMs: Int64(Date().timeIntervalSince1970 * 1000)) }
+        do {
+            let switched = try adoptDesktop(orders, daemonNodeId: record.daemonNodeId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+            if switched {
+                try? offlineIndex.clearAll()
+                threeBucketCache.clearAll()
+            }
+        }
         catch { logger.log("adoptDesktop failed: \(error)") }
         clearThumbnailMemoryCache()
         let settingSaveFailed = applyAutoBackupOnPairing(autoPrefs, knownDesktop: knownDesktop, logger: logger)
@@ -992,4 +1007,25 @@ struct LivePairingRemovedNotice: PairingRemovedNoticeService {
     let store: PairingRemovedNoticeStore
     func pending() -> Bool { store.pending() }
     func dismiss() { store.clear() }
+}
+
+/// 设置页三桶缓存只读统计与清理（只清三桶文件与内存缩略图，绝不动离线索引与备份账本）。
+final class LiveCacheStorage: CacheStorageService, @unchecked Sendable {
+    private let cache: ThreeBucketCache
+    private let clearMemory: () -> Void
+
+    init(cache: ThreeBucketCache, clearMemory: @escaping () -> Void) {
+        self.cache = cache
+        self.clearMemory = clearMemory
+    }
+
+    func totalCacheBytes() -> Int64 {
+        cache.totalUsedBytes()
+    }
+
+    func clearCache() {
+        cache.clearAll()
+        clearMemory()
+        ThumbHashImageCache.shared.clear()
+    }
 }

@@ -88,3 +88,9 @@
 "folder_sources_add_failed" = "Couldn't add the folder. Try again.";
 "folder_sources_reauth_failed" = "Re-authorize didn't finish. Pick the same folder and try again.";
 "folder_sources_remove_failed" = "Couldn't remove the folder. Try again.";
+
+/* #2175: Offline cache banner and Settings cache storage row (three-bucket cache). */
+"photos_offline_cache_notice" = "Computer unreachable · Showing cached library";
+"setting_cache_label" = "Cached photos";
+"setting_cache_clear" = "Clear cache";
+"setting_cache_cleared" = "Cache cleared";

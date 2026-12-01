@@ -14,6 +14,26 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
     let bytes: Int64?
     /// 是不是这台手机拍的；nil 表示未知，只在「全部」里出现。
     let isMine: Bool?
+    /// 视频时长（毫秒），照片或未知时为 nil。
+    let durationMs: Int64?
+    /// Base64 编码的 ThumbHash 模糊占位。
+    let thumbhash: String?
+    /// 来源设备 NodeId（可选）。
+    let srcDevice: String?
+
+    init(id: String, takenAt: Date, isVideo: Bool, width: Int?, height: Int?, bytes: Int64?, isMine: Bool?,
+         durationMs: Int64? = nil, thumbhash: String? = nil, srcDevice: String? = nil) {
+        self.id = id
+        self.takenAt = takenAt
+        self.isVideo = isVideo
+        self.width = width
+        self.height = height
+        self.bytes = bytes
+        self.isMine = isMine
+        self.durationMs = durationMs
+        self.thumbhash = thumbhash
+        self.srcDevice = srcDevice
+    }
 }
 
 struct TimelinePage: Equatable {
@@ -27,10 +47,28 @@ enum TimelinePageReason: String {
 
 protocol TimelineSource: AnyObject {
     func page(cursor: String?, reason: TimelinePageReason) async throws -> TimelinePage
+    func cachedOfflineItems() -> [TimelineItem]
+    func cachedOfflineAlbums() -> [OfflineAlbumSnapshot]
     func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage
     /// 命中本地视频缓存（已校字节数）返回 URL，否则 nil；照片不缓存。
     func cachedOriginal(_ item: TimelineItem) -> URL?
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL
+}
+
+extension TimelineSource {
+    func cachedOfflineItems() -> [TimelineItem] { [] }
+    func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] { [] }
+}
+
+/// 三桶磁盘缓存管理端口（设置页只读占用与清理缓存，绝不动离线索引与备份账本）。
+protocol CacheStorageService: AnyObject {
+    func totalCacheBytes() -> Int64
+    func clearCache()
+}
+
+final class NoopCacheStorage: CacheStorageService {
+    func totalCacheBytes() -> Int64 { 0 }
+    func clearCache() {}
 }
 
 /// 照片页的实时更新通道：订阅属于 App 前台，页面仅观察不管理连接。
@@ -243,6 +281,7 @@ struct Backend {
     let pairing: PairingService
     let engine: BackupEngine
     var pairingRemovedNotice: PairingRemovedNoticeService = NoPairingRemovedNotice()
+    var cacheStorage: CacheStorageService = NoopCacheStorage()
 }
 
 enum PairCode {

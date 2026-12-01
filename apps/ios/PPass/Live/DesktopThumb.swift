@@ -3,9 +3,9 @@ import ImageIO
 import UIKit
 import UniformTypeIdentifiers
 
-/// 电脑缩略图校验：先验 JPEG 魔数，再用 `CGImageSource` 只读文件头尺寸（≤1024）后才解码。
+/// 电脑缩略图校验：先验 JPEG 魔数，再用 `CGImageSource` 只读文件头尺寸（≤1440）后才解码。
 enum DesktopThumb {
-    static let maxEdge = 1024
+    static let maxEdge = 1440
 
     enum Rejection: Error, Equatable, CustomStringConvertible {
         case notJpeg, unreadable, tooLarge(width: Int, height: Int)

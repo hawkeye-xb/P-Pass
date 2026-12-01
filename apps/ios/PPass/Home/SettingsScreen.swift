@@ -9,6 +9,7 @@ struct SettingsScreen: View {
     @State private var cancelSnapshot: RemainingSnapshot?
     @State private var asking = false
     @State private var showFilePicker = false
+    @State private var cacheToast: String?
 
     enum Route: CaseIterable, Hashable { case bucket, storage, diagnostics, more, about }
 
@@ -62,6 +63,8 @@ struct SettingsScreen: View {
             .listStyle(.insetGrouped)
             .ppList()
             .ppCardSpacing()
+            .ppToast($cacheToast)
+            .onAppear { app.refreshCacheBytes() }
             .sheet(isPresented: $showFilePicker) {
                 SingleTransferFilePicker { items in app.pickedChosen(items) }
             }
@@ -210,6 +213,26 @@ struct SettingsScreen: View {
                 if app.notificationAuthorization == .denied {
                     Text(L.s("rule_notify_denied_hint")).font(Self.hintFont).foregroundStyle(PPColor.ink40)
                 }
+            }
+        case .cache:
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L.s("setting_cache_label")).font(Self.labelFont).foregroundStyle(PPColor.ink)
+                    Text(ByteCountFormatter.string(fromByteCount: max(app.cacheBytes, 0), countStyle: .file))
+                        .font(Self.hintFont).foregroundStyle(PPColor.ink40)
+                        .accessibilityIdentifier("settingsCacheSizeValue")
+                }
+                Spacer(minLength: 8)
+                Button(L.s("setting_cache_clear")) {
+                    app.clearCache()
+                    cacheToast = L.s("setting_cache_cleared")
+                    Haptics.success()
+                }
+                .font(PPFont.subheadlineBold)
+                .foregroundStyle(app.cacheBytes > 0 ? PPColor.ink : PPColor.ink40)
+                .buttonStyle(.borderless)
+                .disabled(app.cacheBytes <= 0)
+                .accessibilityIdentifier("settingsClearCacheButton")
             }
         case .more:
             if let route = condition.route {

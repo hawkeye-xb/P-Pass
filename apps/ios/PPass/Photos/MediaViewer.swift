@@ -253,7 +253,7 @@ private struct ViewerPage: View {
 
     private func load() async {
         do { image = try await timeline.thumbnail(item, large: true) } catch {
-            AppLog.log("viewer 1024 thumb failed: \(LiveTimeline.category(error))")
+            AppLog.log("viewer 1440 thumb failed: \(LiveTimeline.category(error))")
             do { image = try await timeline.thumbnail(item, large: false) } catch {
                 AppLog.log("viewer 256 thumb failed: \(LiveTimeline.category(error))")
                 photoRejected = error is DesktopThumb.Rejection

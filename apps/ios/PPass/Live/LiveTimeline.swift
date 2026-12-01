@@ -2,7 +2,7 @@ import Foundation
 import PPassCore
 import UIKit
 
-/// 时间线（缩略图仅内存缓存；src_device 为空只出现在「全部」里）。
+/// 时间线（接入三桶有界磁盘缓存 + 离线元数据索引；src_device 为空只出现在「全部」里）。
 final class LiveTimeline: TimelineSource, @unchecked Sendable {
     private let client: () -> ProtoClient?
     private let myNodeId: () -> String?
@@ -14,17 +14,23 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     private let logger: CoreLogger
     private let freeBytes: () -> Int64?
     private let localOriginals: LocalFirstOriginals?
+    private let diskCache: ThreeBucketCache?
+    private let offlineIndex: OfflineMetadataIndex?
 
     init(client: @escaping () -> ProtoClient?, myNodeId: @escaping () -> String?,
          fetchBlob: @escaping (String, URL, @escaping @Sendable (UInt64) -> Void) async throws -> String,
          logger: CoreLogger, freeBytes: @escaping () -> Int64? = LiveTimeline.systemFreeBytes,
-         localOriginals: LocalFirstOriginals? = nil) {
+         localOriginals: LocalFirstOriginals? = nil,
+         diskCache: ThreeBucketCache? = nil,
+         offlineIndex: OfflineMetadataIndex? = nil) {
         self.client = client
         self.myNodeId = myNodeId
         self.fetchBlob = fetchBlob
         self.logger = logger
         self.freeBytes = freeBytes
         self.localOriginals = localOriginals
+        self.diskCache = diskCache
+        self.offlineIndex = offlineIndex
     }
 
     /// 仅记录方法、结果类别与耗时，不记录哈希、文件名或照片内容。
@@ -68,11 +74,71 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         }
     }
 
+    func cachedOfflineItems() -> [TimelineItem] {
+        guard let offlineIndex else { return [] }
+        let me = myNodeId()
+        do {
+            let records = try offlineIndex.listAssets(limit: 500, offset: 0)
+            return records.map { r in
+                TimelineItem(
+                    id: r.hash,
+                    takenAt: Date(timeIntervalSince1970: Double(r.takenAt)),
+                    isVideo: r.mediaType == "video" || r.mediaType.hasPrefix("video/"),
+                    width: r.width > 0 ? r.width : nil,
+                    height: r.height > 0 ? r.height : nil,
+                    bytes: r.bytes > 0 ? r.bytes : nil,
+                    isMine: (r.srcDevice?.isEmpty == false) ? (r.srcDevice == me) : nil,
+                    durationMs: r.durationMs,
+                    thumbhash: r.thumbhash,
+                    srcDevice: r.srcDevice
+                )
+            }
+        } catch {
+            logger.log("offline-index: read failed: \(error)")
+            return []
+        }
+    }
+
+    func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] {
+        guard let offlineIndex else { return [] }
+        do {
+            return try offlineIndex.listAlbums()
+        } catch {
+            logger.log("offline-index: read albums failed: \(error)")
+            return []
+        }
+    }
+
+    /// 首页同步时顺带拉取 `album.list` 快照落盘；老服务端不支持时静默跳过，不阻断照片页加载。
+    func syncAlbumSnapshotsIfNeeded() async {
+        guard let offlineIndex, let client = client() else { return }
+        do {
+            let reply = try await client.call(AlbumMethodsV2.list, AlbumListQueryV2(), as: AlbumListReplyV2.self)
+            let localRev = try? offlineIndex.albumsRev()
+            if localRev == reply.albumsRev, let existing = try? offlineIndex.listAlbums(), existing.count == reply.albums.count {
+                return
+            }
+            let snapshots = reply.albums.map { a in
+                OfflineAlbumSnapshot(
+                    albumId: a.albumId,
+                    name: a.name,
+                    rev: a.rev,
+                    coverHash: a.coverHash,
+                    itemCount: Int(clamping: a.itemCount),
+                    updatedAt: a.updatedAt
+                )
+            }
+            try offlineIndex.replaceAlbums(snapshots, rev: reply.albumsRev)
+        } catch {
+            logger.log("offline-index: album.list sync skipped (\(Self.category(error)))")
+        }
+    }
+
     func page(cursor: String?, reason: TimelinePageReason) async throws -> TimelinePage {
         let page = try await logged("timeline.page reason=\(reason.rawValue) cursor=\(cursor == nil ? "first" : "next")",
-                                    { (p: PPassCore.TimelinePage) in "items=\(p.items.count) more=\(p.next != nil)" }) {
+                                    { (p: TimelinePageV2) in "items=\(p.items.count) more=\(p.next != nil)" }) {
             guard let client = client() else { throw Failure.notPaired }
-            return try await client.call(Methods.timelinePage, TimelineQuery(cursor: cursor, limit: 60), as: PPassCore.TimelinePage.self)
+            return try await client.call(Methods.timelinePage, TimelineQuery(cursor: cursor, limit: 60), as: TimelinePageV2.self)
         }
         let me = myNodeId()
         let items = page.items.map { m in
@@ -80,31 +146,88 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                          isVideo: m.mediaType == "video" || m.mediaType.hasPrefix("video/"),
                          width: m.width > 0 ? Int(m.width) : nil, height: m.height > 0 ? Int(m.height) : nil,
                          bytes: m.bytes > 0 ? Int64(m.bytes) : nil,
-                         isMine: (m.srcDevice?.isEmpty == false) ? (m.srcDevice == me) : nil)
+                         isMine: (m.srcDevice?.isEmpty == false) ? (m.srcDevice == me) : nil,
+                         durationMs: m.durationMs.flatMap { Int64(exactly: $0) },
+                         thumbhash: m.thumbhash,
+                         srcDevice: m.srcDevice)
+        }
+        if let offlineIndex, !page.items.isEmpty {
+            let records = page.items.map { m in
+                OfflineAssetRecord(
+                    hash: m.hash,
+                    takenAt: m.takenAt,
+                    mediaType: m.mediaType,
+                    width: Int(m.width),
+                    height: Int(m.height),
+                    bytes: Int64(clamping: m.bytes),
+                    durationMs: m.durationMs.flatMap { Int64(exactly: $0) },
+                    thumbhash: m.thumbhash,
+                    srcDevice: m.srcDevice
+                )
+            }
+            do { try offlineIndex.upsertAssets(records) } catch {
+                logger.log("offline-index: upsert failed: \(error)")
+            }
+        }
+        if cursor == nil, offlineIndex != nil {
+            await syncAlbumSnapshotsIfNeeded()
         }
         return TimelinePage(items: items, nextCursor: page.next)
     }
 
     func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage {
-        let key = "\(item.id)-\(large ? 1024 : 256)" as NSString
+        let targetPx: UInt32 = large ? 1440 : 256
+        let key = "\(item.id)-\(targetPx)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
         // 读取代次快照：清空缓存期间在途读出的结果仍返给调用方，但不再写回缓存
         let generation = cacheLock.withLock { cacheGeneration }
-        if item.isMine == true, let local = await localOriginals?.thumb(hash: item.id, isVideo: item.isVideo, maxPx: large ? 1024 : 256) {
+        let bucket: CacheBucket = large ? .large1440 : .thumb256
+        let diskKey = "\(item.id).jpg"
+        if Self.isContentHash(item.id), let diskBytes = diskCache?.read(bucket: bucket, key: diskKey) {
+            if let decoded = try? DesktopThumb.decode(diskBytes) {
+                storeIfCurrentGeneration(decoded, forKey: key, generation: generation)
+                return decoded
+            }
+        }
+        if item.isMine == true, let local = await localOriginals?.thumb(hash: item.id, isVideo: item.isVideo, maxPx: Int(targetPx)) {
             storeIfCurrentGeneration(local, forKey: key, generation: generation)
             return local
         }
         // 本机读取因任务取消返回 nil 时不再发远端请求
         try Task.checkCancellation()
-        let image = try await logged("thumb.get size=\(large ? 1024 : 256)", { (_: UIImage) in "" }) {
-            guard let client = client() else { throw Failure.notPaired }
-            let data = try await client.call(Methods.thumbGet, ThumbGet(hash: item.id, size: large ? .s1024 : .s256), as: ThumbData.self)
-            guard !data.placeholder, let bytes = Data(base64Encoded: data.jpegBase64) else { throw Failure.placeholder }
-            return try DesktopThumb.decode(bytes)
-
+        let (image, jpegBytes): (UIImage, Data)
+        if large {
+            do {
+                (image, jpegBytes) = try await fetchRemoteThumb(hash: item.id, size: 1440)
+            } catch let error as ProtoRejection {
+                logger.log("thumb.get size=1440 rejected (\(error.error?.code ?? "unknown")), falling back to 1024")
+                (image, jpegBytes) = try await fetchRemoteThumb(hash: item.id, size: 1024)
+            } catch let error as ProtoMalformed {
+                logger.log("thumb.get size=1440 malformed (\(error.detail)), falling back to 1024")
+                (image, jpegBytes) = try await fetchRemoteThumb(hash: item.id, size: 1024)
+            }
+        } else {
+            (image, jpegBytes) = try await fetchRemoteThumb(hash: item.id, size: 256)
         }
         storeIfCurrentGeneration(image, forKey: key, generation: generation)
+        if Self.isContentHash(item.id), isCurrentGeneration(generation) {
+            _ = diskCache?.write(bucket: bucket, key: diskKey, data: jpegBytes)
+        }
         return image
+    }
+
+    private func fetchRemoteThumb(hash: String, size: UInt32) async throws -> (UIImage, Data) {
+        try await logged("thumb.get size=\(size)", { (_: (UIImage, Data)) in "" }) {
+            guard let client = client() else { throw Failure.notPaired }
+            let data = try await client.call(Methods.thumbGet, ThumbGetV2(hash: hash, size: size), as: ThumbData.self)
+            guard !data.placeholder, let bytes = Data(base64Encoded: data.jpegBase64) else { throw Failure.placeholder }
+            let decoded = try DesktopThumb.decode(bytes)
+            return (decoded, bytes)
+        }
+    }
+
+    private func isCurrentGeneration(_ generation: UInt64) -> Bool {
+        cacheLock.withLock { cacheGeneration == generation }
     }
 
     private func storeIfCurrentGeneration(_ image: UIImage, forKey key: NSString, generation: UInt64) {
