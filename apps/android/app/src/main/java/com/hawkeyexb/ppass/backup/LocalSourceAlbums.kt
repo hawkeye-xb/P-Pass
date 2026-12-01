@@ -1,8 +1,10 @@
 package com.hawkeyexb.ppass.backup
 
 import android.content.Context
+import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
 import com.hawkeyexb.ppass.backup.folder.FolderAccess
+import com.hawkeyexb.ppass.backup.folder.FolderRecord
 import com.hawkeyexb.ppass.backup.folder.isFolderId
 import com.hawkeyexb.ppass.backup.order.Order
 import com.hawkeyexb.ppass.backup.order.OrderState
@@ -18,15 +20,47 @@ internal data class LocalBackupAlbumSnapshot(
 )
 
 /**
+ * 规范化单个相册/文件夹的展示名：去除首尾空白；若为 null 或空白，使用 [unnamedName] 兜底
+ * （对齐 `BucketScreen` 的 `R.string.bucket_unnamed` 口径）。
+ */
+internal fun resolveAlbumDisplayName(rawName: String?, unnamedName: String?): String? =
+    rawName?.trim()?.takeIf { it.isNotEmpty() } ?: unnamedName?.trim()?.takeIf { it.isNotEmpty() }
+
+/**
+ * 从已登记 SAF 目录与 MediaStore 相册中收集已选 `selectedBucketIds` 的展示名映射。
+ * 对系统 `BUCKET_DISPLAY_NAME = NULL` / 空白相册以及空白 SAF 展示名统一用 [unnamedName] 兜底，不再过滤丢弃。
+ */
+internal fun collectLocalBackupBucketNames(
+    selectedBucketIds: Set<Long>,
+    folderRecords: Iterable<FolderRecord>,
+    mediaBuckets: Iterable<MediaScanner.Bucket>,
+    unnamedName: String,
+): Map<Long, String> {
+    val names = HashMap<Long, String>()
+    for (record in folderRecords) {
+        if (record.bucketId in selectedBucketIds) {
+            resolveAlbumDisplayName(record.displayName, unnamedName)?.let { names[record.bucketId] = it }
+        }
+    }
+    for (bucket in mediaBuckets) {
+        if (bucket.id in selectedBucketIds) {
+            resolveAlbumDisplayName(bucket.name, unnamedName)?.let { names[bucket.id] = it }
+        }
+    }
+    return names
+}
+
+/**
  * 结合「已选 bucketIds + bucket 名称映射 + 本机已确认 orders」构建各来源相册的镜像快照：
- * - 仅纳入 `bucketIds` 中能解析出非空名称的相册/文件夹；
+ * - 纳入 `bucketIds` 中存在于 `bucketNames` 的相册/文件夹；名称为 null/空白时用 `unnamedName` 兜底，无有效兜底名时忽略；
  * - 同一 bucket 内已确认的 hash 去重并按最近 `updatedAtMs` 倒序排列，取首张作为封面。
  */
 internal fun buildLocalBackupAlbumSnapshots(
     selectedBucketIds: Set<Long>,
-    bucketNames: Map<Long, String>,
+    bucketNames: Map<Long, String?>,
     orders: Sequence<Order>,
     sinceSec: Long? = null,
+    unnamedName: String? = null,
 ): List<LocalBackupAlbumSnapshot> {
     if (selectedBucketIds.isEmpty()) return emptyList()
     val byBucket = LinkedHashMap<Long, MutableList<Pair<Long, String>>>()
@@ -38,7 +72,8 @@ internal fun buildLocalBackupAlbumSnapshots(
         byBucket.getOrPut(order.bucketId) { mutableListOf() }.add(order.updatedAtMs to hash)
     }
     return selectedBucketIds.mapNotNull { bucketId ->
-        val name = bucketNames[bucketId]?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        if (bucketId !in bucketNames) return@mapNotNull null
+        val name = resolveAlbumDisplayName(bucketNames[bucketId], unnamedName) ?: return@mapNotNull null
         val orderedHashes = byBucket[bucketId]
             ?.sortedByDescending { it.first }
             ?.map { it.second }
@@ -63,25 +98,19 @@ internal fun loadLocalBackupAlbumSnapshots(context: Context): List<LocalBackupAl
     val selected = (store.readScope() as? ScopeRead.Saved)?.ids ?: return emptyList()
     if (selected.isEmpty()) return emptyList()
     val sinceSec = store.sinceSec()
+    val unnamedName = app.getString(R.string.bucket_unnamed)
 
-    val names = HashMap<Long, String>()
-    for (record in FolderAccess.registry(app).allRecords()) {
-        if (record.bucketId in selected) {
-            record.displayName.trim().takeIf { it.isNotEmpty() }?.let { names[record.bucketId] = it }
-        }
-    }
-    if (selected.any { !isFolderId(it) }) {
+    val folderRecords = FolderAccess.registry(app).allRecords()
+    val mediaBuckets = if (selected.any { !isFolderId(it) }) {
         runCatching { MediaScanner(app.contentResolver).listBuckets() }
             .getOrDefault(emptyList())
-            .forEach { bucket ->
-                if (bucket.id in selected) {
-                    bucket.name?.trim()?.takeIf { it.isNotEmpty() }?.let { names[bucket.id] = it }
-                }
-            }
+    } else {
+        emptyList()
     }
+    val names = collectLocalBackupBucketNames(selected, folderRecords, mediaBuckets, unnamedName)
     if (names.isEmpty()) return emptyList()
     val snapshots = liveFlowRuntime()?.store?.readCurrentOrders { seq ->
-        buildLocalBackupAlbumSnapshots(selected, names, seq, sinceSec)
+        buildLocalBackupAlbumSnapshots(selected, names, seq, sinceSec, unnamedName = unnamedName)
     }
-    return snapshots ?: buildLocalBackupAlbumSnapshots(selected, names, emptySequence(), sinceSec)
+    return snapshots ?: buildLocalBackupAlbumSnapshots(selected, names, emptySequence(), sinceSec, unnamedName = unnamedName)
 }
