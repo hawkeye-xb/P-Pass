@@ -1133,7 +1133,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     }
   });
 
-  it("#2171 相册独立一级页无外层 Card 嵌套、封面无框圆角、详情页紧凑照片墙且移出按钮悬停/聚焦显隐", async () => {
+  it("#2171 + #2191 相册独立一级页无外层 Card 嵌套、封面无框圆角、详情页紧凑照片墙且无裸露单张移除钮", async () => {
     setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
     await openApp("#/albums");
 
@@ -1157,12 +1157,15 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     const firstTile = wall.querySelector("li");
     expect(firstTile).toBeTruthy();
     expect(tokensOf(firstTile).has("border")).toBe(false);
-    const removeBtn = screen.getByRole("button", { name: "移出相册" });
-    const removeCls = tokensOf(removeBtn);
-    expect(removeCls.has("opacity-0")).toBe(true);
-    expect(removeCls.has("group-hover:opacity-100")).toBe(true);
-    expect(removeCls.has("focus-visible:opacity-100")).toBe(true);
-    expect(removeCls.has("focus-visible:ring-2")).toBe(true);
+    // #2191 去掉每张图裸露单张移除按钮，改为悬停/聚焦显隐的 Checkbox 多选入口
+    expect(screen.queryByRole("button", { name: "移出相册" })).toBeNull();
+    const checkbox = screen.getByRole("checkbox", { name: /^选择照片/ });
+    const checkboxWrapCls = tokensOf(checkbox.parentElement);
+    expect(checkboxWrapCls.has("opacity-0")).toBe(true);
+    expect(checkboxWrapCls.has("group-hover:opacity-100")).toBe(true);
+    expect(checkboxWrapCls.has("group-focus-within:opacity-100")).toBe(true);
+    expect(tokensOf(checkbox).has("focus-visible:ring-2")).toBe(true);
+    expect(screen.getByTestId("album-detail-more")).toBeTruthy();
   });
 
   it("#2182 照片/设备/活动记录页去掉外层大 Card 壳，保持通透画布", async () => {

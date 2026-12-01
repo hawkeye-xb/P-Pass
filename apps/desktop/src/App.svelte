@@ -44,8 +44,11 @@
   import AddToAlbumDialog from "./lib/AddToAlbumDialog.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Card } from "$lib/components/ui/card";
+  import { Checkbox } from "$lib/components/ui/checkbox";
   import { Dialog } from "$lib/components/ui/dialog";
+  import * as DropdownMenu from "$lib/components/ui/dropdown-menu";
   import { Input } from "$lib/components/ui/input";
+  import * as Select from "$lib/components/ui/select";
   import { onDigitsInput, onDigitsPaste } from "./lib/digitsField.js";
   import Loader2Icon from "@lucide/svelte/icons/loader-2";
   import { Toaster } from "$lib/components/ui/sonner";
@@ -61,6 +64,10 @@
   import FolderOpenIcon from "@lucide/svelte/icons/folder-open";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import ExternalLinkIcon from "@lucide/svelte/icons/external-link";
+  import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
+  import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
+  import XIcon from "@lucide/svelte/icons/x";
+  import { applyRangeSelection, pruneSelection, toggleSelection } from "./lib/photoSelection.js";
   import { aboutLinks } from "./lib/aboutLinks.js";
   import { humanTime } from "./lib/humanTime.js";
   import { byActivity, deviceRow, overviewRows } from "./lib/deviceOverview.js";
@@ -1139,13 +1146,25 @@
       : null
   );
   const PHOTOS_PAGE_SIZE = 60;
+  const ALL_DEVICES_VALUE = "__all__";
   let photoDevice = $state("");
   let albumsRevision = $state(0);
   let addToAlbumHashes = $state(null);
+  let onAddToAlbumSuccess = null;
   let viewerAlbum = $state(null);
   let viewerRemovingFromAlbum = $state(false);
   let viewerList = $state([]);
   let photos = $state([]);
+  let photoSelectMode = $state(false);
+  let photoSelected = $state(new Set());
+  let photoSelectAnchor = $state(null);
+  let photoCheckboxShift = false;
+
+  const photoDeviceLabel = $derived.by(() => {
+    if (!photoDevice) return t("ui.photos_all_devices");
+    const found = devices.find((d) => d.node_id === photoDevice);
+    return found ? displayName(found) : t("ui.photos_all_devices");
+  });
 
   function openPhotoViewer(item, album = null, list = null) {
     viewerAlbum = album?.kind === "shared" ? album : null;
@@ -1158,16 +1177,67 @@
     viewerAlbum = null;
     viewerList = [];
     addToAlbumHashes = null;
+    onAddToAlbumSuccess = null;
   }
 
-  function openAddToAlbum(hashes) {
+  function openAddToAlbum(hashes, onDone = null) {
     if (Array.isArray(hashes) && hashes.length > 0) {
       addToAlbumHashes = hashes;
+      onAddToAlbumSuccess = onDone;
     }
   }
 
   function closeAddToAlbum() {
     addToAlbumHashes = null;
+    onAddToAlbumSuccess = null;
+  }
+
+  function enterPhotoSelectMode() {
+    if (!photos.length) return;
+    photoSelectMode = true;
+    photoSelected = new Set();
+    photoSelectAnchor = null;
+  }
+
+  function exitPhotoSelectMode() {
+    photoSelectMode = false;
+    photoSelected = new Set();
+    photoSelectAnchor = null;
+  }
+
+  function togglePhotoSelect(hash, shiftKey = false) {
+    photoSelectMode = true;
+    photoSelected = shiftKey
+      ? applyRangeSelection(photoSelected, photoOrderedHashes, photoSelectAnchor, hash)
+      : toggleSelection(photoSelected, hash);
+    photoSelectAnchor = hash;
+  }
+
+  function togglePhotoSelectAll() {
+    if (photoAllSelected) {
+      photoSelected = new Set();
+      photoSelectAnchor = null;
+    } else {
+      photoSelected = new Set(photoOrderedHashes);
+      photoSelectAnchor = photoOrderedHashes[photoOrderedHashes.length - 1] ?? null;
+    }
+  }
+
+  function onPhotoTileClick(item, event) {
+    if (photoSelectMode) {
+      togglePhotoSelect(item.hash, event.shiftKey);
+      return;
+    }
+    openPhotoViewer(item, null, photos);
+  }
+
+  function onAppKeydown(event) {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (showPairModal || showConfirmModal || photoViewer || addToAlbumHashes?.length) return;
+    if (page === "photos" && photoSelectMode) {
+      event.preventDefault();
+      exitPhotoSelectMode();
+    }
   }
 
   async function removeViewerPhotoFromAlbum() {
@@ -1193,8 +1263,11 @@
     return call("timeline.page", { cursor, limit: PHOTOS_PAGE_SIZE, ...(photoDevice ? { device_id: photoDevice } : {}) });
   }
 
-  function selectPhotoDevice(event) {
-    photoDevice = event.currentTarget.value;
+  function selectPhotoDeviceValue(next) {
+    const normalized = next === ALL_DEVICES_VALUE ? "" : (next || "");
+    if (normalized === photoDevice) return;
+    photoDevice = normalized;
+    exitPhotoSelectMode();
     resetPhotosWall();
   }
 
@@ -1215,6 +1288,12 @@
     } else {
       flashMessage(t("ui.album_already_added"));
     }
+    onAddToAlbumSuccess?.();
+    onAddToAlbumSuccess = null;
+  }
+
+  function onAlbumItemsRemoved(count = 1) {
+    flashMessage(count > 1 ? t("ui.album_removed_count", { n: count }) : t("ui.album_removed"));
   }
   let photosNext = $state(null);
   let photosLoading = $state(false);
@@ -1303,6 +1382,27 @@
     return groups.filter((g) => g.items.length > 0);
   });
 
+  const photoOrderedHashes = $derived(
+    photoGroups.flatMap((g) => g.items.map((item) => item.hash)),
+  );
+  const photoAllSelected = $derived(
+    photoOrderedHashes.length > 0 && photoSelected.size === photoOrderedHashes.length,
+  );
+
+  $effect(() => {
+    if (page !== "photos" && photoSelectMode) {
+      exitPhotoSelectMode();
+    }
+  });
+
+  $effect(() => {
+    const hashes = photoOrderedHashes;
+    if (photoSelected.size > 0) {
+      const pruned = pruneSelection(photoSelected, hashes);
+      if (pruned.size !== photoSelected.size) photoSelected = pruned;
+    }
+  });
+
   const photoIndex = $derived(new Map(photos.map((p, i) => [p.hash, i + 1])));
   function photoName(item) {
     if (!item) return "";
@@ -1326,6 +1426,8 @@
 </script>
 
 <Toaster position="top-right" />
+
+<svelte:window onkeydown={onAppKeydown} />
 
 {#if wizard?.show_wizard}
   <div class="titlebar-drag-region wizard-titlebar-drag-region" aria-hidden="true"></div>
@@ -1751,39 +1853,111 @@
         </section>
       {:else if page === "photos"}
         <section class="page" data-testid="page-photos">
-          <div class="flex flex-wrap items-start justify-between gap-[12px]">
-            <div class="min-w-0">
-              <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3]">{t("ui.nav_photos")}</h2>
-              <p class="mt-[6px] text-[14px] text-ink-40">
-                {#if status?.library_dir}
-                  {t("ui.photos_count_path", {
-                    n: photoCount !== null ? photoCount : 0,
-                    path: status.library_dir,
-                  })}
-                {:else}
-                  {t("ui.photos_count", {
-                    n: photoCount !== null ? photoCount : 0,
-                    m: photoSources !== null ? photoSources : 0,
-                  })}
-                {/if}
-              </p>
+          {#if photoSelectMode}
+            <div
+              class="flex flex-wrap items-center justify-between gap-3 rounded-md bg-linen px-4 py-2.5"
+              data-testid="photos-selection-bar"
+            >
+              <div class="flex items-center gap-2.5">
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  class="size-9 min-h-9 min-w-9 rounded-full"
+                  aria-label={t("ui.photos_exit_select")}
+                  title={t("ui.photos_exit_select")}
+                  onclick={exitPhotoSelectMode}
+                >
+                  <XIcon class="size-4" aria-hidden="true" />
+                </Button>
+                <h2 class="m-0 text-[15px] font-semibold text-ink" data-testid="photos-selected-count">
+                  {t("ui.album_add_selected_count", { n: photoSelected.size })}
+                </h2>
+              </div>
+              <div class="flex flex-none flex-wrap items-center gap-2">
+                <Button
+                  variant="secondary"
+                  size="compact"
+                  onclick={togglePhotoSelectAll}
+                  disabled={photoOrderedHashes.length === 0}
+                >
+                  {t(photoAllSelected ? "ui.photos_deselect_all" : "ui.photos_select_all")}
+                </Button>
+                <Button
+                  size="compact"
+                  disabled={photoSelected.size === 0}
+                  onclick={() => openAddToAlbum([...photoSelected], exitPhotoSelectMode)}
+                >
+                  {t("ui.album_add_action")}
+                </Button>
+              </div>
             </div>
-            <div class="flex flex-none flex-wrap items-center gap-[10px]">
-              <label class="flex items-center gap-2 text-sm text-ink-60">
-                {t("ui.photos_device_filter")}
-                <select class="min-h-11 rounded-md border border-border-strong bg-paper px-3 text-ink outline-none focus-visible:ring-2 focus-visible:ring-ring" value={photoDevice} onchange={selectPhotoDevice}>
-                  <option value="">{t("ui.photos_all_devices")}</option>
-                  {#each devices.filter((d) => d.node_id) as device (device.node_id)}
-                    <option value={device.node_id}>{displayName(device)}</option>
-                  {/each}
-                </select>
-              </label>
-              <Button variant="secondary" class="flex-none" onclick={openLibrary}>{t("ui.photos_open_library")}</Button>
-              <Button variant="secondary" class="flex-none" onclick={resetPhotosWall}>
-                {photosLoading ? t("ui.photos_refreshing") : t("ui.photos_refresh")}
-              </Button>
+          {:else}
+            <div class="flex flex-wrap items-center justify-between gap-[12px]" data-testid="photos-header">
+              <div class="flex min-w-0 items-baseline gap-3">
+                <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3]">{t("ui.nav_photos")}</h2>
+                <p class="m-0 text-[14px] text-ink-40" data-testid="photos-count">
+                  {t("ui.photos_count", { n: photoCount !== null ? photoCount : 0 })}
+                </p>
+              </div>
+              <div class="flex flex-none flex-wrap items-center gap-2">
+                <Select.Root
+                  type="single"
+                  value={photoDevice || ALL_DEVICES_VALUE}
+                  onValueChange={selectPhotoDeviceValue}
+                >
+                  <Select.Trigger
+                    class="min-w-[144px]"
+                    aria-label={t("ui.photos_device_filter")}
+                    data-testid="photos-device-select"
+                  >
+                    <span data-slot="select-value">{photoDeviceLabel}</span>
+                  </Select.Trigger>
+                  <Select.Content portalProps={{ disabled: true }} class="z-50 min-w-[180px]">
+                    <Select.Item value={ALL_DEVICES_VALUE} label={t("ui.photos_all_devices")} />
+                    {#each devices.filter((d) => d.node_id) as device (device.node_id)}
+                      <Select.Item value={device.node_id} label={displayName(device)} />
+                    {/each}
+                  </Select.Content>
+                </Select.Root>
+                <Button
+                  variant="secondary"
+                  onclick={enterPhotoSelectMode}
+                  disabled={!photos.length}
+                >
+                  {t("ui.photos_select")}
+                </Button>
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger
+                    class="inline-flex size-11 cursor-pointer items-center justify-center rounded-md border-[1.5px] border-border-strong bg-transparent text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:bg-linen"
+                    aria-label={t("ui.photo_more_actions")}
+                    title={t("ui.photo_more_actions")}
+                    data-testid="photos-more-menu"
+                  >
+                    <EllipsisIcon class="size-5" aria-hidden="true" />
+                  </DropdownMenu.Trigger>
+                  <DropdownMenu.Content
+                    align="end"
+                    sideOffset={6}
+                    portalProps={{ disabled: true }}
+                    class="z-50 w-auto min-w-[208px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"
+                  >
+                    <DropdownMenu.Item class="cursor-pointer py-2" onSelect={openLibrary}>
+                      <FolderOpenIcon class="size-4" aria-hidden="true" />
+                      <span>{t("ui.photos_open_library")}</span>
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      class="cursor-pointer py-2"
+                      disabled={photosLoading}
+                      onSelect={resetPhotosWall}
+                    >
+                      <RefreshCwIcon class="size-4" aria-hidden="true" />
+                      <span>{photosLoading ? t("ui.photos_refreshing") : t("ui.photos_refresh")}</span>
+                    </DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Root>
+              </div>
             </div>
-          </div>
+          {/if}
           <div class="min-h-0 flex-1 overflow-y-auto text-[16px]">
             {#if photosLoaded && photos.length === 0}
               <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_empty")}</p>
@@ -1795,19 +1969,42 @@
                 <div class="grid grid-cols-[repeat(auto-fill,minmax(110px,1fr))] gap-[6px]">
                   {#each g.items as item (item.hash)}
                     {@const duration = item.media_type === "video" ? formatVideoDuration(item.duration_ms) : null}
-                    <button
-                      class="relative aspect-square cursor-zoom-in overflow-hidden rounded-sm border-0 border-none bg-border p-0 hover:outline-2 hover:outline-ink hover:outline-offset-2"
-                      onclick={() => openPhotoViewer(item, null, photos)}
-                      aria-label={photoName(item)}
-                    >
-                      <PhotoThumb hash={item.hash} thumbhash={item.thumbhash} serviceEpoch={thumbServiceEpoch} />
-                      {#if item.media_type === "video"}
-                        <span
-                          class="pointer-events-none absolute bottom-[5px] right-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
-                          data-testid="video-duration-badge"
-                        >{duration ?? "▶"}</span>
-                      {/if}
-                    </button>
+                    {@const selected = photoSelected.has(item.hash)}
+                    <div class="group relative min-w-0">
+                      <button
+                        type="button"
+                        class="relative block aspect-square w-full overflow-hidden rounded-sm border-0 border-none bg-border p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring {photoSelectMode ? 'cursor-pointer' : 'cursor-zoom-in'} {selected ? 'ring-2 ring-ink ring-offset-2' : 'hover:outline-2 hover:outline-ink hover:outline-offset-2'}"
+                        onclick={(e) => onPhotoTileClick(item, e)}
+                        aria-label={photoName(item)}
+                        aria-pressed={photoSelectMode ? selected : undefined}
+                      >
+                        <PhotoThumb hash={item.hash} thumbhash={item.thumbhash} serviceEpoch={thumbServiceEpoch} />
+                        {#if item.media_type === "video"}
+                          <span
+                            class="pointer-events-none absolute bottom-[5px] right-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
+                            data-testid="video-duration-badge"
+                          >{duration ?? "▶"}</span>
+                        {/if}
+                      </button>
+                      <div
+                        class="absolute top-1.5 left-1.5 z-10 flex size-7 items-center justify-center rounded-full bg-surface-dark/65 transition-opacity {photoSelectMode || selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}"
+                      >
+                        <Checkbox
+                          checked={selected}
+                          aria-label={`${t("ui.photos_select_item")} ${photoName(item)}`}
+                          class="size-4 border-paper/90 bg-transparent data-checked:border-paper data-checked:bg-paper data-checked:text-ink"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            photoCheckboxShift = e.shiftKey;
+                          }}
+                          onCheckedChange={() => {
+                            const s = photoCheckboxShift;
+                            photoCheckboxShift = false;
+                            togglePhotoSelect(item.hash, s);
+                          }}
+                        />
+                      </div>
+                    </div>
                   {/each}
                 </div>
               {/each}
@@ -1822,8 +2019,20 @@
         </section>
       {:else if page === "albums"}
         <section class="page" data-testid="page-albums">
-          <PhotoAlbums {call} {devices} revision={albumsRevision} serviceEpoch={thumbServiceEpoch}
-            {photoName} onView={openPhotoViewer} onWarning={warnAlbumSnapshot} confirmDelete={confirmAlbumDelete} />
+          <PhotoAlbums
+            {call}
+            {devices}
+            revision={albumsRevision}
+            serviceEpoch={thumbServiceEpoch}
+            {photoName}
+            suspended={!!photoViewer || !!addToAlbumHashes?.length || showPairModal || showConfirmModal}
+            onView={openPhotoViewer}
+            onAddToAlbum={openAddToAlbum}
+            onAdded={onAlbumAdded}
+            onRemoved={onAlbumItemsRemoved}
+            onWarning={warnAlbumSnapshot}
+            confirmDelete={confirmAlbumDelete}
+          />
         </section>
       {:else if page === "log"}
         <section class="page" data-testid="page-log">

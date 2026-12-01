@@ -427,6 +427,28 @@ describe("#1132 axe 扫描零 violation", () => {
     expect(await screen.findByRole("dialog", { name: "添加到公共相册" })).toBeTruthy();
     expect((await scan()).map(fmt)).toEqual([]);
   });
+
+  it("照片页多选批量操作条与公共相册「+ 添加照片」选图弹窗（#2191）", async () => {
+    vi.useRealTimers();
+    daemon(RICH);
+    location.hash = "#/photos";
+    render(App);
+    await screen.findAllByRole("button", { name: /^查看大图/ });
+    await fireEvent.click(await screen.findByRole("button", { name: "选择" }));
+    expect(await screen.findByTestId("photos-selection-bar")).toBeTruthy();
+    const firstCheck = (await screen.findAllByRole("checkbox", { name: /^选择照片/ }))[0];
+    await fireEvent.click(firstCheck);
+    expect((await scan()).map(fmt)).toEqual([]);
+
+    // 切到相册详情页打开「+ 添加照片」选图弹窗扫 axe
+    vi.useRealTimers();
+    const nav = document.querySelector("aside.sidebar nav");
+    await fireEvent.click(nav.querySelectorAll("button")[2]);
+    await fireEvent.click(await screen.findByRole("button", { name: /^周末相册/ }));
+    await fireEvent.click(await screen.findByRole("button", { name: "添加照片" }));
+    expect(await screen.findByTestId("album-photo-picker-grid")).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+  });
 });
 
 // ---- 第 2 层：逐项断言 ----

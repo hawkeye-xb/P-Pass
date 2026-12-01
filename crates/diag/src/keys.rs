@@ -186,6 +186,11 @@ msg_keys! {
     UI_NAV_PHOTOS => "ui.nav_photos",
     UI_NAV_ALBUMS => "ui.nav_albums",
     UI_PHOTOS_COUNT => "ui.photos_count",
+    UI_PHOTOS_SELECT => "ui.photos_select",
+    UI_PHOTOS_SELECT_ITEM => "ui.photos_select_item",
+    UI_PHOTOS_SELECT_ALL => "ui.photos_select_all",
+    UI_PHOTOS_DESELECT_ALL => "ui.photos_deselect_all",
+    UI_PHOTOS_EXIT_SELECT => "ui.photos_exit_select",
     UI_PHOTOS_TODAY => "ui.photos_today",
     // 2026-08-18（用户反馈②）：照片墙分组从三档细化到五档。
     UI_PHOTOS_YESTERDAY => "ui.photos_yesterday",
@@ -229,6 +234,10 @@ msg_keys! {
     UI_ALBUM_DELETE_BODY => "ui.album_delete_body",
     UI_ALBUM_REMOVE_ITEM => "ui.album_remove_item",
     UI_ALBUM_REMOVED => "ui.album_removed",
+    UI_ALBUM_REMOVED_COUNT => "ui.album_removed_count",
+    UI_ALBUM_ADD_PHOTOS => "ui.album_add_photos",
+    UI_ALBUM_ADD_PHOTOS_TITLE => "ui.album_add_photos_title",
+    UI_ALBUM_ADD_PHOTOS_CONFIRM => "ui.album_add_photos_confirm",
     UI_ALBUM_ITEMS_EMPTY => "ui.album_items_empty",
     UI_ALBUM_GROUP_EMPTY => "ui.album_group_empty",
     UI_ALBUM_MORE => "ui.album_more",
@@ -242,8 +251,6 @@ msg_keys! {
     UI_ALBUM_ADDED => "ui.album_added",
     UI_ALBUM_ALREADY_ADDED => "ui.album_already_added",
     UI_PHOTOS_OPEN_IN_FINDER => "ui.photos_open_in_finder",
-    /// 设计稿 v2：照片页副标题 = 张数 + 真实库路径。
-    UI_PHOTOS_COUNT_PATH => "ui.photos_count_path",
     /// 设计稿 v2：lede 右侧「在 Finder 中打开」。
     UI_PHOTOS_OPEN_LIBRARY => "ui.photos_open_library",
     /// 设计稿 v2：配对横幅点名设备名。
@@ -678,6 +685,11 @@ mod tests {
             UI_NAV_PHOTOS,
             UI_NAV_ALBUMS,
             UI_PHOTOS_COUNT,
+            UI_PHOTOS_SELECT,
+            UI_PHOTOS_SELECT_ITEM,
+            UI_PHOTOS_SELECT_ALL,
+            UI_PHOTOS_DESELECT_ALL,
+            UI_PHOTOS_EXIT_SELECT,
             UI_PHOTOS_TODAY,
             UI_PHOTOS_YESTERDAY,
             UI_PHOTOS_WEEK,
@@ -713,6 +725,10 @@ mod tests {
             UI_ALBUM_DELETE_BODY,
             UI_ALBUM_REMOVE_ITEM,
             UI_ALBUM_REMOVED,
+            UI_ALBUM_REMOVED_COUNT,
+            UI_ALBUM_ADD_PHOTOS,
+            UI_ALBUM_ADD_PHOTOS_TITLE,
+            UI_ALBUM_ADD_PHOTOS_CONFIRM,
             UI_ALBUM_ITEMS_EMPTY,
             UI_ALBUM_GROUP_EMPTY,
             UI_ALBUM_MORE,
@@ -726,7 +742,6 @@ mod tests {
             UI_ALBUM_ADDED,
             UI_ALBUM_ALREADY_ADDED,
             UI_PHOTOS_OPEN_IN_FINDER,
-            UI_PHOTOS_COUNT_PATH,
             UI_PHOTOS_OPEN_LIBRARY,
             UI_PENDING_BANNER_TEXT,
             UI_PENDING_BANNER_TEXT_KNOWN,
@@ -996,7 +1011,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 436);
+        assert_eq!(ALL.len(), 444);
     }
 
     #[test]

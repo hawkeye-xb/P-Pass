@@ -146,9 +146,11 @@ it("侧栏独立相册导航与照片页解耦；按设备筛选照片，来源�
   const navLabels = Array.from(nav.querySelectorAll("button")).map((b) => b.textContent?.trim());
   expect(navLabels).toEqual(["总览", "照片", "相册", "家人与设备", "活动记录", "设置"]);
 
-  const filters = await screen.findByRole("combobox", { name: "来源设备" });
-  await screen.findByRole("option", { name: "旅行手机" });
-  await fireEvent.change(filters, { target: { value: device } });
+  const trigger = await screen.findByTestId("photos-device-select");
+  await fireEvent.click(trigger);
+  const opt = await screen.findByRole("option", { name: "旅行手机" });
+  await fireEvent.pointerDown(opt, { button: 0 });
+  await fireEvent.pointerUp(opt, { button: 0 });
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("daemon_timeline_page", { cursor: null, limit: 60, device_id: device }));
 
   // 点击侧栏「相册」一级导航，进入独立相册页
@@ -163,6 +165,8 @@ it("侧栏独立相册导航与照片页解耦；按设备筛选照片，来源�
 
   expect(await screen.findByRole("heading", { name: "旅行" })).toBeTruthy();
   expect(await screen.findByText("1 张 · 来源：旅行手机")).toBeTruthy();
+  expect(screen.queryByTestId("album-detail-more")).toBeNull();
+  expect(screen.queryByRole("button", { name: "添加照片" })).toBeNull();
   expect(screen.queryByRole("button", { name: "改名" })).toBeNull();
   expect(screen.queryByRole("button", { name: "删除相册" })).toBeNull();
   expect(screen.queryByRole("button", { name: "移出相册" })).toBeNull();
@@ -192,12 +196,18 @@ it("创建、改名、加图、角标/大图移图、推送刷新和删除分组
   await fireEvent.click(createDialog.getByRole("button", { name: "创建" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-  const sharedCard = await button(/^周末/);
-  expect(sharedCard.textContent).toContain("0 张 · 公共");
-  await fireEvent.click(sharedCard);
+  // 新建公共相册后自动进入详情页，且展示「+ 添加照片」入口
+  expect(await screen.findByRole("heading", { name: "周末" })).toBeTruthy();
   expect(await screen.findByText("0 张 · 创建于：此电脑")).toBeTruthy();
+  expect(await screen.findByTestId("album-empty-add-photos")).toBeTruthy();
 
-  await click("改名");
+  // 改名收口在顶栏 [···] 菜单内
+  const openAlbumMore = async () => {
+    const more = await screen.findByTestId("album-detail-more");
+    await fireEvent.pointerDown(more, { button: 0, ctrlKey: false });
+  };
+  await openAlbumMore();
+  await fireEvent.click(await screen.findByRole("menuitem", { name: "改名" }));
   const renameDialog = within(await dialog());
   await fireEvent.input(renameDialog.getByLabelText("相册名称"), { target: { value: "周末出游" } });
   await fireEvent.click(renameDialog.getByRole("button", { name: "保存" }));
@@ -219,11 +229,13 @@ it("创建、改名、加图、角标/大图移图、推送刷新和删除分组
   expect(invoke).toHaveBeenCalledWith("daemon_album_add_items", { album_id: "shared", hashes: [hash] });
   await fireEvent.click(viewer.getByRole("button", { name: "关闭" }));
 
-  // 回到侧栏「相册」页查看刚加入的照片，验证角标移出与紧凑墙
+  // 回到侧栏「相册」页查看刚加入的照片，验证多选批量移出与紧凑墙（无裸露单张移除钮）
   await fireEvent.click(within(nav).getByRole("button", { name: "相册" }));
   if (!screen.queryByRole("heading", { name: "家人出游" })) await click(/^家人出游/);
-  expect(await screen.findByTestId("album-photo-wall")).toBeTruthy();
+  const wall = await screen.findByTestId("album-photo-wall");
   expect(screen.queryByText(/添加自/)).toBeNull();
+  expect(within(wall).queryByRole("button", { name: "移出相册" })).toBeNull();
+  await fireEvent.click(within(wall).getByRole("checkbox", { name: /^选择照片/ }));
   await click("移出相册");
   expect(await screen.findByText("这个相册还没有照片。")).toBeTruthy();
   expect(invoke).toHaveBeenCalledWith("daemon_album_remove_items", { album_id: "shared", hashes: [hash] });
@@ -248,12 +260,14 @@ it("创建、改名、加图、角标/大图移图、推送刷新和删除分组
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(await screen.findByText("这个相册还没有照片。")).toBeTruthy();
 
-  // 删除相册需二次确认
+  // 删除相册收口在 [···] 菜单，仍需二次确认
   confirm.mockResolvedValueOnce(false);
-  await click("删除相册");
+  await openAlbumMore();
+  await fireEvent.click(await screen.findByRole("menuitem", { name: "删除相册" }));
   expect(confirm).toHaveBeenCalledWith("删除「家人出游」只会移除相册分组，不会删除原文件。", expect.any(Object));
   expect(invoke.mock.calls.some(([cmd]) => cmd === "daemon_album_delete")).toBe(false);
-  await click("删除相册");
+  await openAlbumMore();
+  await fireEvent.click(await screen.findByRole("menuitem", { name: "删除相册" }));
   await waitFor(() => expect(screen.queryByRole("heading", { name: "家人出游" })).toBeNull());
   expect(invoke).toHaveBeenCalledWith("daemon_album_delete", { album_id: "shared" });
 
