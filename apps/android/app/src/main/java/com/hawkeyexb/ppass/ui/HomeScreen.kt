@@ -200,6 +200,8 @@ internal fun HomeScreen(
         MorePage(
             onOpenStorage = { showStorageDetail = true },
             onOpenAbout = { showAbout = true },
+            cacheUsageLabel = cacheUsageLabel,
+            onClearCache = onClearCache,
             onCheckUpdate = onCheckUpdate,
             updateRowValue = updateRowValue,
             onBack = { showMore = false; onStorageDetailOpenChange(false) },
@@ -749,13 +751,6 @@ internal fun HomeScreen(
                     checked = notifyOnFailure,
                     onCheckedChange = onNotifyOnFailureChange,
                 )
-                if (cacheUsageLabel != null && onClearCache != null) {
-                    HorizontalDivider(color = PPColor.Divider)
-                    CacheUsageRow(
-                        usageLabel = cacheUsageLabel,
-                        onClearCache = onClearCache,
-                    )
-                }
                 HorizontalDivider(color = PPColor.Divider)
                 CellRow(
                     label = stringResource(R.string.more_label),
@@ -780,48 +775,21 @@ internal fun appVersionLine(
     "$versionName ($versionCode) $buildStamp"
 }
 
-@Composable
-private fun CacheUsageRow(
-    usageLabel: String,
-    onClearCache: () -> Unit,
-) {
-    ListItem(
-        headlineContent = {
-            Text(
-                stringResource(R.string.settings_cache_usage_label),
-                style = MaterialTheme.typography.bodyMedium,
-                color = PPColor.Ink,
-            )
-        },
-        supportingContent = {
-            Text(
-                usageLabel,
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-            )
-        },
-        trailingContent = {
-            TextButton(onClick = onClearCache) {
-                Text(
-                    stringResource(R.string.settings_cache_clear_action),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = PPColor.Ink,
-                )
-            }
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-    )
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MorePage(
     onOpenStorage: () -> Unit,
     onOpenAbout: () -> Unit,
+    cacheUsageLabel: String?,
+    onClearCache: (() -> Unit)?,
     onCheckUpdate: (() -> Unit)?,
     updateRowValue: String?,
     onBack: () -> Unit,
 ) {
+    val moreRows = SettingsLayout.moreRows(
+        hasCache = cacheUsageLabel != null && onClearCache != null,
+        hasUpdate = onCheckUpdate != null,
+    )
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = PPColor.Paper,
@@ -862,27 +830,32 @@ private fun MorePage(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column {
-                CellRow(
-                    label = stringResource(R.string.storage_computer),
-                    onClick = onOpenStorage,
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                CellRow(
-                    label = stringResource(R.string.setting_version),
-                    value = appVersionLine(),
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                CellRow(
-                    label = stringResource(R.string.about_label),
-                    onClick = onOpenAbout,
-                )
-                if (onCheckUpdate != null) {
-                    HorizontalDivider(color = PPColor.Divider)
-                    CellRow(
-                        label = stringResource(R.string.update_check_now),
-                        value = updateRowValue,
-                        onClick = onCheckUpdate,
-                    )
+                moreRows.forEachIndexed { idx, row ->
+                    if (idx > 0) HorizontalDivider(color = PPColor.Divider)
+                    when (row) {
+                        SettingsLayout.More.STORAGE_COMPUTER -> CellRow(
+                            label = stringResource(R.string.storage_computer),
+                            onClick = onOpenStorage,
+                        )
+                        SettingsLayout.More.PREVIEW_CACHE -> CellRow(
+                            label = stringResource(R.string.settings_cache_clear_action),
+                            value = cacheUsageLabel,
+                            onClick = onClearCache,
+                        )
+                        SettingsLayout.More.VERSION -> CellRow(
+                            label = stringResource(R.string.setting_version),
+                            value = appVersionLine(),
+                        )
+                        SettingsLayout.More.ABOUT -> CellRow(
+                            label = stringResource(R.string.about_label),
+                            onClick = onOpenAbout,
+                        )
+                        SettingsLayout.More.CHECK_UPDATE -> CellRow(
+                            label = stringResource(R.string.update_check_now),
+                            value = updateRowValue,
+                            onClick = onCheckUpdate,
+                        )
+                    }
                 }
             }
         }

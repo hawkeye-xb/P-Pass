@@ -2,6 +2,7 @@ package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
+import com.hawkeyexb.ppass.proto.AssetMeta
 
 /**
  * 公共相册 / 我的相册的纯函数业务模型（权限投影、离线只读闸门、分区排序与多选状态）。
@@ -9,6 +10,42 @@ import com.hawkeyexb.ppass.proto.AlbumSummary
 
 internal const val ALBUM_KIND_SHARED = "shared"
 internal const val ALBUM_KIND_SOURCE = "source"
+internal const val LOCAL_MIRROR_ALBUM_PREFIX = "local-mirror:"
+
+/** 本机备份范围里一个来源相册的镜像信息（用于服务端尚无对应 `kind='source'` 记录时的兜底展示）。 */
+internal data class LocalSourceAlbumMirror(
+    val bucketId: Long,
+    val name: String,
+    val confirmedHashes: List<String> = emptyList(),
+    val coverHash: String? = confirmedHashes.firstOrNull(),
+) {
+    val albumId: String get() = "$LOCAL_MIRROR_ALBUM_PREFIX$bucketId"
+
+    fun toAlbumSummary(localNodeId: String?): AlbumSummary = AlbumSummary(
+        albumId = albumId,
+        kind = ALBUM_KIND_SOURCE,
+        ownerDevice = localNodeId,
+        sourceKey = name,
+        name = name,
+        coverHash = coverHash ?: confirmedHashes.firstOrNull(),
+        itemCount = confirmedHashes.size.toLong(),
+    )
+}
+
+internal fun isLocalMirrorAlbum(album: AlbumSummary): Boolean =
+    album.albumId.startsWith(LOCAL_MIRROR_ALBUM_PREFIX)
+
+/** 本地镜像相册详情项：按已确认 hash 集合从当前时间线元数据里匹配条目（保持时间线顺序）。 */
+internal fun resolveLocalMirrorAlbumItems(
+    mirror: LocalSourceAlbumMirror,
+    timelineItems: List<AssetMeta>,
+): List<AlbumItemMeta> {
+    if (mirror.confirmedHashes.isEmpty() || timelineItems.isEmpty()) return emptyList()
+    val wanted = mirror.confirmedHashes.toHashSet()
+    return timelineItems
+        .filter { it.hash in wanted }
+        .map { AlbumItemMeta(asset = it, addedBy = it.srcDevice, addedAt = it.takenAt) }
+}
 
 /** 相册页两个主区块：公共相册（家庭共享）与我的相册（本机来源映射）。 */
 internal data class AlbumSections(
@@ -19,20 +56,33 @@ internal data class AlbumSections(
 /**
  * 将 `album.list` 结果拆分为「公共相册」与「我的相册」：
  * - 公共相册：`kind == "shared"`，按最近更新时间倒序；
- * - 我的相册：`kind == "source"` 且属于当前设备（或 `ownerDevice == null` 兜底），按名称排序。
+ * - 我的相册：`kind == "source"` 且属于当前设备（或 `ownerDevice == null` 兜底），
+ *   并与 [localMirrors] 按来源名去重合并（服务端已有优先，缺失则补齐本机已选备份范围的镜像相册），按名称排序。
  */
 internal fun partitionAlbums(
     albums: List<AlbumSummary>,
     localNodeId: String?,
+    localMirrors: List<LocalSourceAlbumMirror> = emptyList(),
 ): AlbumSections {
     val shared = albums
         .filter { it.kind == ALBUM_KIND_SHARED }
         .sortedWith(compareByDescending<AlbumSummary> { it.updatedAt }.thenBy { it.albumId })
-    val mine = albums
-        .filter { album ->
-            album.kind == ALBUM_KIND_SOURCE &&
-                (localNodeId.isNullOrBlank() || album.ownerDevice == null || album.ownerDevice == localNodeId)
+    val serverMine = albums.filter { album ->
+        album.kind == ALBUM_KIND_SOURCE &&
+            (localNodeId.isNullOrBlank() || album.ownerDevice == null || album.ownerDevice == localNodeId)
+    }
+    val coveredKeys = serverMine
+        .flatMap { listOfNotNull(it.sourceKey?.trim(), it.name.trim()) }
+        .filter { it.isNotEmpty() }
+        .map { it.lowercase() }
+        .toHashSet()
+    val extraMirrors = localMirrors
+        .filter { mirror ->
+            val key = mirror.name.trim().lowercase()
+            key.isNotEmpty() && key !in coveredKeys
         }
+        .map { it.toAlbumSummary(localNodeId) }
+    val mine = (serverMine + extraMirrors)
         .sortedWith(compareBy<AlbumSummary> { it.name.lowercase() }.thenBy { it.albumId })
     return AlbumSections(shared = shared, mine = mine)
 }
