@@ -1,7 +1,10 @@
 package com.hawkeyexb.ppass.ui
 
+import com.hawkeyexb.ppass.backup.MediaScanner
 import com.hawkeyexb.ppass.backup.buildLocalBackupAlbumSnapshots
+import com.hawkeyexb.ppass.backup.collectLocalBackupBucketNames
 import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
+import com.hawkeyexb.ppass.backup.folder.FolderRecord
 import com.hawkeyexb.ppass.backup.flow.DeliveryRequest
 import com.hawkeyexb.ppass.backup.flow.PairingId
 import com.hawkeyexb.ppass.backup.flow.SourceAlbumResolver
@@ -216,6 +219,83 @@ class AlbumsAndBatchStateTest {
     }
 
     @Test
+    fun local_backup_album_snapshots_fallback_to_unnamed_for_null_and_blank_buckets() {
+        // 复现 #2199：系统 BUCKET_DISPLAY_NAME = NULL（如外部存储根目录）或空白名称的相册、
+        // 以及空白展示名的 SAF 目录被选中并确认备份后，必须用 bucket_unnamed 口径兜底，不得被过滤丢弃。
+        val unnamedRootBucketId = 1389444597L
+        val blankMediaBucketId = 1389444598L
+        val blankFolderBucketId = FOLDER_ID_FLAG or 9L
+        val missingBucketId = 999999L
+        val selected = setOf(100L, unnamedRootBucketId, blankMediaBucketId, blankFolderBucketId, missingBucketId)
+
+        val collectedNames = collectLocalBackupBucketNames(
+            selectedBucketIds = selected,
+            folderRecords = listOf(
+                FolderRecord(
+                    id = "f-blank",
+                    displayName = "   ",
+                    treeUri = "content://tree/blank",
+                    bucketId = blankFolderBucketId,
+                ),
+            ),
+            mediaBuckets = listOf(
+                MediaScanner.Bucket(id = 100L, name = "Blackmagic Camera", count = 2),
+                MediaScanner.Bucket(id = unnamedRootBucketId, name = null, count = 18),
+                MediaScanner.Bucket(id = blankMediaBucketId, name = "  ", count = 3),
+            ),
+            unnamedName = "未命名",
+        )
+        assertEquals(
+            mapOf(
+                100L to "Blackmagic Camera",
+                unnamedRootBucketId to "未命名",
+                blankMediaBucketId to "未命名",
+                blankFolderBucketId to "未命名",
+            ),
+            collectedNames,
+        )
+
+        val orders = sequenceOf(
+            Order(1, 10, "1:1", 100L, "h-bm-1", OrderState.CONFIRMED, 0, "p1", 100, 100, dateAddedSec = 500),
+            Order(2, 11, "1:1", unnamedRootBucketId, "h-root-old", OrderState.CONFIRMED, 0, "p1", 100, 150, dateAddedSec = 501),
+            Order(3, 12, "1:1", unnamedRootBucketId, "h-root-new", OrderState.CONFIRMED, 0, "p1", 200, 300, dateAddedSec = 502),
+            Order(4, 13, "1:1", blankMediaBucketId, "h-blank-media", OrderState.CONFIRMED, 0, "p1", 120, 120, dateAddedSec = 503),
+            Order(5, 14, "1:1", blankFolderBucketId, "h-blank-folder", OrderState.CONFIRMED, 0, "p1", 130, 130, dateAddedSec = 504),
+            Order(6, 15, "1:1", missingBucketId, "h-missing", OrderState.CONFIRMED, 0, "p1", 140, 140, dateAddedSec = 505),
+        )
+        // 直接向 buildLocalBackupAlbumSnapshots 传入含 null / 空白值的映射，也应按 unnamedName 兜底并忽略不在映射中的 bucket。
+        val snaps = buildLocalBackupAlbumSnapshots(
+            selectedBucketIds = selected,
+            bucketNames = mapOf(
+                100L to "Blackmagic Camera",
+                unnamedRootBucketId to null,
+                blankMediaBucketId to "   ",
+                blankFolderBucketId to "",
+            ),
+            orders = orders,
+            sinceSec = 500L,
+            unnamedName = "未命名",
+        )
+        assertEquals(4, snaps.size)
+        assertEquals(listOf(100L, unnamedRootBucketId, blankMediaBucketId, blankFolderBucketId), snaps.map { it.bucketId })
+        assertEquals(listOf("Blackmagic Camera", "未命名", "未命名", "未命名"), snaps.map { it.name })
+        assertEquals(listOf("h-root-new", "h-root-old"), snaps[1].confirmedHashes)
+        assertEquals("h-root-new", snaps[1].coverHash)
+
+        // 投影到「我的相册」后，Blackmagic Camera 与未命名相册均可见。
+        val sections = partitionAlbums(
+            albums = emptyList(),
+            localNodeId = me,
+            localMirrors = snaps.map {
+                LocalSourceAlbumMirror(it.bucketId, it.name, it.confirmedHashes, it.coverHash)
+            },
+        )
+        assertEquals(4, sections.mine.size)
+        assertEquals(listOf("Blackmagic Camera", "未命名", "未命名", "未命名"), sections.mine.map { it.name })
+        assertEquals(listOf(1L, 2L, 1L, 1L), sections.mine.map { it.itemCount })
+    }
+
+    @Test
     fun shared_album_permissions_enforce_creator_and_online_rules() {
         val myShared = AlbumSummary(albumId = "s1", kind = ALBUM_KIND_SHARED, ownerDevice = me, name = "Trip")
         val otherShared = AlbumSummary(albumId = "s2", kind = ALBUM_KIND_SHARED, ownerDevice = other, name = "Family")
@@ -372,6 +452,66 @@ class AlbumsAndBatchStateTest {
             FlowFetchRequest(queueSequence = 1L, sourceAlbum = null),
         ) as JsonObject
         assertFalse("source_album 为 null 时不应上线", encodedLegacy.containsKey("source_album"))
+    }
+
+    @Test
+    fun source_album_resolver_falls_back_to_unnamed_for_null_and_blank_buckets_and_folders() {
+        // 复现 #2199：MediaStore bucket.name == null / 空白及 SAF 空展示名在上报 source_album 时
+        // 均应兜底为 bucket_unnamed，且未知 bucket / 手选单次传输仍返回 null。
+        val unnamedRootBucketId = 1389444597L
+        val blankMediaBucketId = 1389444598L
+        val blankFolderBucketId = FOLDER_ID_FLAG or 11L
+        val unknownFolderBucketId = FOLDER_ID_FLAG or 12L
+        var mediaListCalls = 0
+        var nowMs = 1_000L
+
+        val resolver = SourceAlbumResolver.forSources(
+            listFolders = {
+                listOf(
+                    FolderRecord(
+                        id = "f-blank",
+                        displayName = "   ",
+                        treeUri = "content://tree/blank",
+                        bucketId = blankFolderBucketId,
+                    ),
+                )
+            },
+            listMediaBuckets = {
+                mediaListCalls++
+                listOf(
+                    MediaScanner.Bucket(id = 100L, name = "Blackmagic Camera", count = 2),
+                    MediaScanner.Bucket(id = unnamedRootBucketId, name = null, count = 18),
+                    MediaScanner.Bucket(id = blankMediaBucketId, name = "  ", count = 3),
+                )
+            },
+            unnamedAlbumName = { "未命名" },
+            clockMs = { nowMs },
+        )
+
+        fun req(bucketId: Long, source: String = FLOW_SOURCE_AUTO) = DeliveryRequest(
+            orderId = 1L,
+            pairingId = PairingId("p1"),
+            contentHash = "h".repeat(64),
+            details = MediaDetails(
+                snapshot = MediaSnapshot(mediaId = 1L, sourceVersion = "1:1", bucketId = bucketId, generation = 1L),
+                uri = "content://media/1",
+                fileName = "IMG_001.png",
+                mimeType = "image/png",
+                sizeBytes = 100L,
+                captureAtMs = 1000L,
+            ),
+            source = source,
+        )
+
+        assertEquals("Blackmagic Camera", resolver.resolve(req(100L)))
+        assertEquals("未命名", resolver.resolve(req(unnamedRootBucketId)))
+        assertEquals("未命名", resolver.resolve(req(blankMediaBucketId)))
+        assertEquals("缓存命中后不应为未命名相册重复扫描 MediaStore", 1, mediaListCalls)
+
+        assertEquals("未命名", resolver.resolve(req(blankFolderBucketId)))
+        assertNull(resolver.resolve(req(unknownFolderBucketId)))
+        assertNull(resolver.resolve(req(999999L)))
+        assertNull(resolver.resolve(req(unnamedRootBucketId, source = FLOW_SOURCE_PICKED)))
     }
 
     @Test
