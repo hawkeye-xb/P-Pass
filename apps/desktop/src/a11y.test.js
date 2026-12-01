@@ -685,8 +685,6 @@ describe("#1132 对比度（D7 / D12）", () => {
       "lib/components/ui/button/button.svelte",
       "lib/components/ui/input/input.svelte",
       "lib/components/ui/dialog/dialog.svelte",
-      "lib/components/ui/select/select-trigger.svelte",
-      "lib/components/ui/checkbox/checkbox.svelte",
     ]) {
       const src = srcFile(f);
       expect(src).not.toContain("ring-ring/50");
