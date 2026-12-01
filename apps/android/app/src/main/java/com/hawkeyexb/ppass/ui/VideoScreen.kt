@@ -53,6 +53,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.cache.AppMediaCache
+import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
 import kotlinx.coroutines.launch
@@ -72,21 +74,33 @@ internal fun VideoScreen(
     // 翻到这一页只建状态机、取封面，不下载；点播放走 [VideoPlayback.play]，点保存/分享走 [VideoPlayback.prepareOriginal]。
     // 优先直读本机已有视频（MediaStore 或已授权 SAF 目录），未命中再走缓存/远端下载。
     // 缓存命中要求长度等于 asset.bytes（避免截断残留）。
+    val mediaCache = remember(context) { AppMediaCache.get(context) }
     val playback = remember(asset.hash, isMine) {
+        val videoFile = mediaCache.fileFor(CacheBucket.VIDEO_SEGMENT, "video-${asset.hash.take(16)}.mp4")
         VideoPlayback(
             tag = asset.hash.take(16),
             declared = asset.bytes,
-            cache = File(context.cacheDir, "video-${asset.hash.take(16)}.mp4"),
+            cache = videoFile,
             freeBytes = { allocatableCacheBytes(context) },
-            download = { dest, onProgress -> loader.download(asset.hash, dest, asset.bytes, onProgress) },
+            download = { dest, onProgress ->
+                dest.parentFile?.mkdirs()
+                loader.download(asset.hash, dest, asset.bytes, onProgress)
+                mediaCache.onFileWritten(CacheBucket.VIDEO_SEGMENT, dest)
+            },
             resolveLocalUri = { localMedia.localVideoUri(asset, isMine) },
         )
     }
     val state by playback.phase.collectAsState()
-    // 封面 = 电脑生成的 1024 缩略图（与照片同一条 JPEG 预检），取不到退回网格里的 256。
+    // 封面优先取 S1440（老服务端自动降级 S1024），未加载前先展示 256 缓存或 thumbhash 占位。
+    val initialCover = remember(asset.hash, asset.thumbhash) {
+        thumbCache.get("${asset.hash}/1440")
+            ?: thumbCache.get("${asset.hash}/1024")
+            ?: thumbCache.get("${asset.hash}/256")
+            ?: decodeThumbHashBitmap(asset.thumbhash)
+    }
     @Suppress("ProduceStateDoesNotAssignValue")
-    val cover by produceState<Bitmap?>(initialValue = thumbCache.get("${asset.hash}/256"), asset.hash) {
-        runCatching { loader.thumb(asset.hash, ThumbSize.S1024) }.getOrNull()?.let { value = it }
+    val cover by produceState<Bitmap?>(initialValue = initialCover, asset.hash) {
+        runCatching { loader.thumb(asset.hash, ThumbSize.S1440) }.getOrNull()?.let { value = it }
     }
     // 未点播放前可直接点保存/分享按需准备原片，完成后不自动起播。
     val scope = rememberCoroutineScope()

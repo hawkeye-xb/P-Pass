@@ -93,10 +93,23 @@ enum class DisconnectState(
         "MOB-27/MOB-93：相册变更监听（JobScheduler）是生产者，断开停掉",
     ),
 
-    // ── 缓存（cacheDir）：断开清掉这台电脑的原图 ──────────────
+    // ── 缓存（cacheDir）：断开清掉这台电脑的原图与预览缓存 ─────
     ORIGINAL_VIDEO_CACHE(
         StateLocation.CACHE, "video-$ID", DisconnectDisposition.CLEAR,
-        "#1119：视频原片缓存 video-<hash>.mp4 及下载中的 .part——来自这台电脑的内容，断开后不许留在手机上",
+        "#1119：旧版根目录视频原片缓存 video-<hash>.mp4 及下载中的 .part——来自这台电脑的内容，断开后不许留在手机上",
+    ),
+    THUMB_256_BUCKET_CACHE(
+        StateLocation.CACHE, "cache-thumb-256", DisconnectDisposition.CLEAR,
+        "#2174：三桶有界缓存桶 1（256px 缩略图），属于当前配对电脑的内容，断开后清空",
+        owners = listOf("com.hawkeyexb.ppass.cache.ThreeBucketCache"),
+    ),
+    PREVIEW_1440_BUCKET_CACHE(
+        StateLocation.CACHE, "cache-preview-1440", DisconnectDisposition.CLEAR,
+        "#2174：三桶有界缓存桶 2（1440 大图 / 临时原图），属于当前配对电脑的内容，断开后清空",
+    ),
+    VIDEO_SEGMENT_BUCKET_CACHE(
+        StateLocation.CACHE, "cache-video-segments", DisconnectDisposition.CLEAR,
+        "#2174：三桶有界缓存桶 3（视频分片 / 视频缓存），属于当前配对电脑的内容，断开后清空",
     ),
     SHARE_CACHE(
         StateLocation.CACHE, "share", DisconnectDisposition.CLEAR,
@@ -167,6 +180,11 @@ enum class DisconnectState(
         StateLocation.DATABASES, "picked-uploads.db", DisconnectDisposition.KEEP,
         "#1272：手选订单（一次性动作）；库有活句柄不能从文件层删，断开时 clearLocalPairing 清空全部行并释放 URI 授权——挑给旧电脑的不许传给下一台",
         owners = listOf("com.hawkeyexb.ppass.backup.picked.SqlitePickedStore"),
+    ),
+    OFFLINE_INDEX_DB(
+        StateLocation.DATABASES, "offline-index.db", DisconnectDisposition.KEEP,
+        "#2174：本地离线元数据索引（照片 hash/时间/宽高/时长/thumbhash 与相册快照）；库有活句柄不能从文件层删，断开时由 clearLocalPairing 清空该电脑的行",
+        owners = listOf("com.hawkeyexb.ppass.cache.SqliteOfflineIndexStore"),
     ),
     NATIVE_BLOB_STORE(
         StateLocation.FILES, "iroh-blobs-provider", DisconnectDisposition.KEEP,

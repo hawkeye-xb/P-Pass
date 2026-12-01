@@ -1,4 +1,4 @@
-// 电脑发来的缩略图：只认 JPEG，宽高都不超过 1024（电脑生成的最大档，见
+// 电脑发来的缩略图：只认 JPEG，宽高都不超过 1440（电脑生成的最大档，见
 // crates/media-codec/src/thumb.rs THUMB_SIZES）。先看魔数，再用
 // inJustDecodeBounds 只读文件头里的格式和宽高，合格了才真正解码；不合格的
 // 不解码、写一行日志，界面显示占位。手机本机相册走系统 loadThumbnail，不经过这里。
@@ -8,7 +8,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.hawkeyexb.ppass.log.PLog
 
-internal const val DESKTOP_THUMB_MAX_EDGE = 1024
+internal const val DESKTOP_THUMB_MAX_EDGE = 1440
 
 internal sealed interface ThumbVerdict {
     data object Ok : ThumbVerdict

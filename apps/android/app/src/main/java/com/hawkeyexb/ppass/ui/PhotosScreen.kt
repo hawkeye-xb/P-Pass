@@ -83,8 +83,13 @@ import com.hawkeyexb.ppass.backup.LocalFirstOriginals
 import com.hawkeyexb.ppass.backup.MediaAccess
 import com.hawkeyexb.ppass.backup.readLocalSourceIndex
 import com.hawkeyexb.ppass.backup.resolveLocalMediaUri
+import com.hawkeyexb.ppass.cache.CacheBucket
+import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.log.PLog
+import com.hawkeyexb.ppass.proto.AlbumListQuery
+import com.hawkeyexb.ppass.proto.AlbumListReply
 import com.hawkeyexb.ppass.proto.AssetMeta
+import com.hawkeyexb.ppass.proto.Codes
 import com.hawkeyexb.ppass.proto.Methods
 import com.hawkeyexb.ppass.proto.ProtoJson
 import com.hawkeyexb.ppass.proto.ThumbData
@@ -101,10 +106,13 @@ import kotlinx.coroutines.withContext
 import me.saket.telephoto.zoomable.rememberZoomableState
 import me.saket.telephoto.zoomable.zoomable
 
-// 红线②：内存缩略图缓存，绝不落盘
+// 内存缩略图 LruCache（与 ThreeBucketCache 磁盘三桶缓存联动，清理缓存或断开配对时一并清空）
 internal val thumbCache = LruCache<String, Bitmap>(32 * 1024 * 1024 / 40_000)
 
-internal fun evictPhotoPreviews() = thumbCache.evictAll()
+internal fun evictPhotoPreviews() {
+    thumbCache.evictAll()
+    evictThumbHashBitmaps()
+}
 
 internal val SUBSCRIBE_RETRY_DELAYS_MS = longArrayOf(1_000, 2_000, 4_000, 8_000, 15_000, 30_000)
 internal const val SUBSCRIBE_WAS_LIVE_MS = 5_000L
@@ -136,9 +144,12 @@ internal fun nextSubscribeRetry(
 class TimelineLoader(
     private val client: DaemonClient,
     private val daemon: PeerAddrParts,
+    private val diskCache: ThreeBucketCache? = null,
     private val ensureBound: suspend () -> Unit,
 ) {
     private val knownHashes = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    @Volatile
+    private var supports1440: Boolean = true
 
     fun onTimelineRefreshed(hashes: Set<String>) {
         knownHashes.clear()
@@ -170,6 +181,16 @@ class TimelineLoader(
         return ProtoJson.decodeFromJsonElement(TimelinePage.serializer(), resp.result!!)
     }
 
+    suspend fun albums(): AlbumListReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_LIST,
+            ProtoJson.encodeToJsonElement(AlbumListQuery.serializer(), AlbumListQuery),
+        )
+        check(resp.ok) { "album.list rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumListReply.serializer(), resp.result!!)
+    }
+
     suspend fun download(
         hash: String,
         dest: java.io.File,
@@ -181,24 +202,74 @@ class TimelineLoader(
     }
 
     suspend fun thumb(hash: String, size: ThumbSize): Bitmap? {
-        val key = "$hash/${size.px}"
+        val effectiveSize = if (size == ThumbSize.S1440 && !supports1440) ThumbSize.S1024 else size
+        val key = "$hash/${effectiveSize.px}"
         thumbCache.get(key)?.let { return it }
+
+        val bucket = cacheBucketForThumb(effectiveSize)
+        val diskKey = "${hash}_${effectiveSize.px}.jpg"
+        diskCache?.getBytes(bucket, diskKey)?.let { cachedBytes ->
+            val bmp = decodeDesktopThumb(cachedBytes, hash, effectiveSize.px)
+            if (bmp != null) {
+                thumbCache.put(key, bmp)
+                return bmp
+            }
+        }
+        // 请求 S1440 但本地已有旧 S1024 缓存时，若远端不可达则回退本地 S1024。
+        val fallbackDiskBytes = if (effectiveSize == ThumbSize.S1440) {
+            diskCache?.getBytes(CacheBucket.PREVIEW_1440, "${hash}_${ThumbSize.S1024.px}.jpg")
+        } else {
+            null
+        }
+
+        val fetched = runCatching { fetchThumbRemote(hash, effectiveSize) }.getOrNull()
+        if (fetched != null) {
+            val (actualSize, bytes) = fetched
+            val bmp = decodeDesktopThumb(bytes, hash, actualSize.px) ?: return null
+            val actualKey = "$hash/${actualSize.px}"
+            thumbCache.put(actualKey, bmp)
+            if (actualKey != key) thumbCache.put(key, bmp)
+            diskCache?.putBytes(cacheBucketForThumb(actualSize), "${hash}_${actualSize.px}.jpg", bytes)
+            return bmp
+        }
+
+        if (fallbackDiskBytes != null) {
+            val bmp = decodeDesktopThumb(fallbackDiskBytes, hash, ThumbSize.S1024.px)
+            if (bmp != null) {
+                thumbCache.put("$hash/${ThumbSize.S1024.px}", bmp)
+                return bmp
+            }
+        }
+        return null
+    }
+
+    private suspend fun fetchThumbRemote(hash: String, size: ThumbSize): Pair<ThumbSize, ByteArray>? {
         ensureBound()
         val resp = client.call(
             daemon, Methods.THUMB_GET,
             ProtoJson.encodeToJsonElement(ThumbGet.serializer(), ThumbGet(hash, size)),
         )
-        if (!resp.ok) return null
+        if (!resp.ok) {
+            // 老服务端不支持 1440 时返回 INVALID_REQUEST，自动降级到 1024。
+            if (size == ThumbSize.S1440 && resp.error?.code == Codes.INVALID_REQUEST) {
+                supports1440 = false
+                return fetchThumbRemote(hash, ThumbSize.S1024)
+            }
+            return null
+        }
         val result = resp.result ?: return null
         val data = ProtoJson.decodeFromJsonElement(ThumbData.serializer(), result)
         if (data.placeholder) return null
         val bytes = Base64.decode(data.jpegBase64, Base64.DEFAULT)
-        val bmp = decodeDesktopThumb(bytes, hash, size.px) ?: return null
-        thumbCache.put(key, bmp)
-        return bmp
+        return size to bytes
     }
 
     fun localNodeIdHex(): String? = client.nodeIdHex()
+}
+
+internal fun cacheBucketForThumb(size: ThumbSize): CacheBucket = when (size) {
+    ThumbSize.S256 -> CacheBucket.THUMB_256
+    ThumbSize.S1024, ThumbSize.S1440 -> CacheBucket.PREVIEW_1440
 }
 
 internal fun filterAssetsBySource(
@@ -391,6 +462,16 @@ internal fun PhotosScreen(
             }
         }
 
+        if (holder.showingOfflineIndex && items.isNotEmpty() && !connection.needsRepair && !chrome.showReconnecting && !chrome.showExhaustedRetry) {
+            Text(
+                stringResource(R.string.photos_offline_cached_hint),
+                style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+                color = PPColor.Ink40,
+                modifier = Modifier.fillMaxWidth().padding(PPSize.PageGutter, 0.dp, PPSize.PageGutter, 12.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+        }
+
         if (scopeEmptyHint != null) {
             LaunchedEffect(Unit) { PLog.i("PPassGuide", "photos-guide: scope empty hint") }
             Text(
@@ -406,9 +487,9 @@ internal fun PhotosScreen(
             modifier = Modifier.fillMaxWidth().weight(1f),
         ) {
         when {
-            loader == null -> Center(stringResource(R.string.photos_loading))
-            loading -> Center(stringResource(R.string.photos_loading))
-            error != null && chrome.showTimelineError -> Center(stringResource(R.string.photos_unreachable), live = true)
+            items.isEmpty() && loader == null -> Center(stringResource(R.string.photos_loading))
+            items.isEmpty() && loading -> Center(stringResource(R.string.photos_loading))
+            items.isEmpty() && error != null && chrome.showTimelineError -> Center(stringResource(R.string.photos_unreachable), live = true)
             error != null && items.isEmpty() -> Unit
             items.isEmpty() -> Center(stringResource(R.string.home_empty_albums))
             shown.isEmpty() -> Center(stringResource(R.string.photos_filter_empty))
@@ -508,21 +589,43 @@ private fun ThumbCell(
             runCatching { localMedia.thumb(asset, ThumbSize.S256, isMine) }.getOrNull()
         }
     }
+    val placeholderBmp = remember(asset.thumbhash) { decodeThumbHashBitmap(asset.thumbhash) }
+    val durationLabel = remember(asset.durationMs) { formatVideoDuration(asset.durationMs) }
     Box(
         Modifier.aspectRatio(1f).clip(RoundedCornerShape(10.dp))
             .background(PPColor.Linen).clickable(onClick = onOpen),
         contentAlignment = Alignment.Center,
     ) {
-        val b = bmp
-        if (b != null) {
+        val displayBmp = bmp ?: placeholderBmp
+        if (displayBmp != null) {
             Image(
-                bitmap = b.asImageBitmap(), contentDescription = asset.hash.take(8),
+                bitmap = displayBmp.asImageBitmap(), contentDescription = asset.hash.take(8),
                 modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
             )
         }
         if (asset.mediaType.startsWith("video")) {
-            VideoBadge(Modifier.align(Alignment.BottomEnd).padding(6.dp))
+            if (durationLabel != null) {
+                VideoDurationBadge(durationLabel, Modifier.align(Alignment.BottomEnd).padding(6.dp))
+            } else {
+                VideoBadge(Modifier.align(Alignment.BottomEnd).padding(6.dp))
+            }
         }
+    }
+}
+
+@Composable
+private fun VideoDurationBadge(duration: String, modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+    ) {
+        Text(
+            text = duration,
+            style = androidx.compose.material3.MaterialTheme.typography.labelSmall,
+            color = androidx.compose.ui.graphics.Color.White,
+        )
     }
 }
 
@@ -594,12 +697,22 @@ private fun PhotoViewer(
     isMine: Boolean,
     onClose: () -> Unit,
 ) {
-    // 红线③：大图查看与导出仅用内存缓存或临时文件即看即清
+    // 大图查看优先请求 S1440（老服务端自动降级 S1024）并缓存进桶 2，未加载前先展示 256 缓存或 thumbhash 占位。
     var previewMissing by remember(asset.hash) { mutableStateOf(false) }
-    @Suppress("ProduceStateDoesNotAssignValue")
-    val bmp by produceState<Bitmap?>(initialValue = null, asset.hash) {
-        value = runCatching { localMedia.thumb(asset, ThumbSize.S1024, isMine) }.getOrNull()
+    val initialPreview = remember(asset.hash, asset.thumbhash) {
+        thumbCache.get("${asset.hash}/1440")
+            ?: thumbCache.get("${asset.hash}/1024")
             ?: thumbCache.get("${asset.hash}/256")
+            ?: decodeThumbHashBitmap(asset.thumbhash)
+    }
+    @Suppress("ProduceStateDoesNotAssignValue")
+    val bmp by produceState<Bitmap?>(initialValue = initialPreview, asset.hash) {
+        val loaded = runCatching { localMedia.thumb(asset, ThumbSize.S1440, isMine) }.getOrNull()
+        if (loaded != null) {
+            value = loaded
+        } else if (value == null) {
+            value = thumbCache.get("${asset.hash}/256") ?: decodeThumbHashBitmap(asset.thumbhash)
+        }
         previewMissing = value == null
     }
     val zoomableState = rememberZoomableState()

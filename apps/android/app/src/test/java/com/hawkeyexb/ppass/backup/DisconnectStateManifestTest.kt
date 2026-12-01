@@ -85,6 +85,7 @@ class DisconnectStateManifestTest {
             }
             DisconnectState.AUTO_BACKUP_RULE -> AutoBackupRulePrefs(filesDir).set(true)
             DisconnectState.PICKED_DB -> fake("databases/picked-uploads.db")
+            DisconnectState.OFFLINE_INDEX_DB -> fake("databases/offline-index.db")
             DisconnectState.NATIVE_BLOB_STORE -> fake("files/iroh-blobs-provider/blobs.db")
             DisconnectState.FLOW_MIGRATION_MARKER -> com.hawkeyexb.ppass.backup.flow.migrateLegacyFlowState(filesDir)
             DisconnectState.ONBOARDING_NOTIFICATION_ASK -> fake("files/onboarding_notification_ask.json")
@@ -119,6 +120,9 @@ class DisconnectStateManifestTest {
                 fake("cache/video-0123456789abcdef.mp4.part")
                 fake("cache/video-fedcba9876543210.mp4")
             }
+            DisconnectState.THUMB_256_BUCKET_CACHE -> fake("cache/cache-thumb-256/a_256.jpg")
+            DisconnectState.PREVIEW_1440_BUCKET_CACHE -> fake("cache/cache-preview-1440/a_1440.jpg")
+            DisconnectState.VIDEO_SEGMENT_BUCKET_CACHE -> fake("cache/cache-video-segments/video-a.mp4")
             DisconnectState.SHARE_CACHE -> fake("cache/share/video-0123456789abcdef.mp4")
             DisconnectState.UPDATE_ARTIFACTS -> fake("cache/update/k1/app.apk")
             DisconnectState.FLOW_RUNTIME,

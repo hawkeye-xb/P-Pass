@@ -199,15 +199,46 @@ data class AssetMeta(
     val height: Int = 0,
     val bytes: Long = 0,
     @SerialName("src_device") val srcDevice: String? = null,
+    @SerialName("duration_ms") val durationMs: Long? = null,
+    val thumbhash: String? = null,
+    @SerialName("source_count") val sourceCount: Int? = null,
+    @SerialName("pair_id") val pairId: String? = null,
+    @SerialName("pair_role") val pairRole: String? = null,
+)
+
+// ── Virtual Albums ──────────────────────────────────
+
+@Serializable
+data class AlbumSummary(
+    @SerialName("album_id") val albumId: String = "",
+    val kind: String = "",
+    @SerialName("owner_device") val ownerDevice: String? = null,
+    @SerialName("source_key") val sourceKey: String? = null,
+    val name: String = "",
+    @SerialName("cover_hash") val coverHash: String? = null,
+    @SerialName("item_count") val itemCount: Long = 0L,
+    val rev: Long = 0L,
+    @SerialName("created_at") val createdAt: Long = 0L,
+    @SerialName("updated_at") val updatedAt: Long = 0L,
+)
+
+@Serializable
+data object AlbumListQuery
+
+@Serializable
+data class AlbumListReply(
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    val albums: List<AlbumSummary> = emptyList(),
 )
 
 // ── Thumbnail ───────────────────────────────────────
 
-/** Wire format: a bare u32 (256 / 1024), same as the Rust enum. */
+/** Wire format: a bare u32 (256 / 1024 / 1440), same as the Rust enum. */
 @Serializable(with = ThumbSizeSerializer::class)
 enum class ThumbSize(val px: Int) {
     S256(256),
-    S1024(1024);
+    S1024(1024),
+    S1440(1440);
 }
 
 object ThumbSizeSerializer : KSerializer<ThumbSize> {
@@ -221,8 +252,9 @@ object ThumbSizeSerializer : KSerializer<ThumbSize> {
         when (val v = decoder.decodeInt()) {
             256 -> ThumbSize.S256
             1024 -> ThumbSize.S1024
+            1440 -> ThumbSize.S1440
             else -> throw IllegalArgumentException(
-                "unknown ThumbSize: $v (expected 256 or 1024)"
+                "unknown ThumbSize: $v (expected 256, 1024, or 1440)"
             )
         }
 }
@@ -457,10 +489,15 @@ object Methods {
     const val DIAG_STATUS = "diag.status"
     /** Foreground-only persistent timeline subscription. */
     const val TIMELINE_SUBSCRIBE = "timeline.subscribe"
+    /** Virtual album list query (`album.list`). */
+    const val ALBUM_LIST = "album.list"
 }
 
 /** Capability advertised by desktops supporting `flow.supersede`; legacy desktops lack it so original uploads aren't duplicated. */
 const val FLOW_SUPERSEDE_CAPABILITY = "flow.supersede.v1"
+
+/** Capability advertised by desktops supporting `ThumbSize.S1440`. */
+const val THUMB_1440_CAPABILITY = "thumb.1440.v1"
 
 object Codes {
     const val NOT_AUTHORIZED = "NOT_AUTHORIZED"

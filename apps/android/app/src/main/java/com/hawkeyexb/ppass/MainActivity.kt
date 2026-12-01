@@ -331,17 +331,26 @@ fun PPassApp() {
         return ((System.currentTimeMillis() - last) / (24 * 60 * 60 * 1000L)).toInt()
     }
     var daysUnreachable by remember { mutableStateOf(computeDaysUnreachable()) }
+    val mediaCache = remember { com.hawkeyexb.ppass.cache.AppMediaCache.get(context) }
+    val offlineIndex = remember { com.hawkeyexb.ppass.cache.SqliteOfflineIndexStore.get(context) }
+    var cacheUsageBytes by remember { mutableStateOf(0L) }
+    val refreshCacheUsage: () -> Unit = {
+        scope.launch {
+            cacheUsageBytes = withContext(Dispatchers.IO) { mediaCache.totalUsageBytes() }
+        }
+    }
     val timeline = remember {
         TimelineSubscriptionHolder(
             scope = scope,
             currentPairing = { pairings.load() },
             channelFor = { p ->
                 LoaderTimelineChannel(
-                    TimelineLoader(client, parsePeerAddrToken(p.daemonAddrToken)) {
+                    TimelineLoader(client, parsePeerAddrToken(p.daemonAddrToken), diskCache = mediaCache) {
                         client.bind(identity.secretKey())
                     }
                 )
             },
+            offlineIndex = offlineIndex,
             log = { PLog.i("PPassTimeline", it) },
         )
     }
@@ -377,6 +386,7 @@ fun PPassApp() {
                     mediaLocation = AndroidMediaImporter.canReadMediaLocation(context)
                     albumAccessCanPrompt = canPromptForFullMediaAccess(context)
                     resumeCount++
+                    refreshCacheUsage()
                     heartbeat.start()
                     timeline.start()
                     foregroundCatchup()
@@ -1151,6 +1161,14 @@ fun PPassApp() {
                                 }
                             }
                         },
+                        cacheUsageLabel = com.hawkeyexb.ppass.ui.formatCacheSizeBytes(cacheUsageBytes),
+                        onClearCache = {
+                            scope.launch {
+                                withContext(Dispatchers.IO) { mediaCache.clearAll() }
+                                cacheUsageBytes = withContext(Dispatchers.IO) { mediaCache.totalUsageBytes() }
+                                snackbarHostState.showSnackbar(context.getString(R.string.settings_cache_cleared_notice))
+                            }
+                        },
                         selectedBucketCount = selectedBucketCount,
                         selectedFolderCount = selectedFolderCount,
                         scopeUnreadable = scopeUnreadable,
@@ -1559,6 +1577,8 @@ private fun clearLocalPairing(
         },
     )
     com.hawkeyexb.ppass.backup.picked.PickedUploads.discardAll(context)
+    runCatching { com.hawkeyexb.ppass.cache.SqliteOfflineIndexStore.get(context).clearForDaemon(pairing.daemonNodeId) }
+        .onFailure { PLog.w("PPassDisconnect", "offline index clear failed", it) }
     context.filesDir.parentFile?.let { dataDir ->
         unregisteredStatePaths(dataDir).takeIf { it.isNotEmpty() }?.let {
             PLog.w("PPassDisconnect", "unregistered app state (register in DisconnectState): $it")
