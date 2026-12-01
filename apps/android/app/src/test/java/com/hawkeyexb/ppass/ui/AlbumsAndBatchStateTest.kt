@@ -78,43 +78,55 @@ class AlbumsAndBatchStateTest {
         assertEquals(listOf(2L, 1L), sectionsNoServer.mine.map { it.itemCount })
         assertEquals(listOf("h2", "h3"), sectionsNoServer.mine.map { it.coverHash })
 
-        // 当服务端已有 Camera（source_key = "Camera"）但尚无 Screenshots 时，应去重合并：保留服务端 Camera + 补齐本地 Screenshots。
-        val serverCamera = AlbumSummary(
+        // 当服务端已有 Camera（source_key = "Camera"，但仅有 1 张新图、旧版 2 张尚在本地）且尚无 Screenshots 时，
+        // 应保留服务端 Camera 并按本地已确认数取大值/补齐空封面，同时补齐本地 Screenshots。
+        val serverCameraPartial = AlbumSummary(
             albumId = "srv-cam",
             kind = ALBUM_KIND_SOURCE,
             ownerDevice = me,
             sourceKey = "Camera",
             name = "Camera",
-            coverHash = "h9",
-            itemCount = 5L,
+            coverHash = null,
+            itemCount = 1L,
         )
         val sectionsMerged = partitionAlbums(
-            albums = listOf(serverCamera),
+            albums = listOf(serverCameraPartial),
             localNodeId = me,
             localMirrors = localMirrors,
         )
         assertEquals(listOf("Camera", "Screenshots"), sectionsMerged.mine.map { it.name })
         assertEquals("srv-cam", sectionsMerged.mine[0].albumId)
-        assertEquals(5L, sectionsMerged.mine[0].itemCount)
+        assertEquals(2L, sectionsMerged.mine[0].itemCount)
+        assertEquals("h2", sectionsMerged.mine[0].coverHash)
         assertTrue(isLocalMirrorAlbum(sectionsMerged.mine[1]))
         assertEquals(1L, sectionsMerged.mine[1].itemCount)
+        assertEquals(localMirrors[0], findMatchingLocalMirror(sectionsMerged.mine[0], localMirrors))
     }
 
     @Test
-    fun local_mirror_album_resolves_assets_from_timeline_items_in_order() {
+    fun local_mirror_and_server_source_album_merge_by_hash_and_keep_unloaded_confirmed_items() {
         val mirror = LocalSourceAlbumMirror(
             bucketId = 100L,
             name = "Camera",
-            confirmedHashes = listOf("h1", "h2"),
-            coverHash = "h2",
+            confirmedHashes = listOf("h3", "h2", "h1"),
+            coverHash = "h3",
         )
+        // 模拟时间线首屏分页只加载了 h2，h1/h3 不在当前分页里：仍须补全全部 3 张，不出现张数与详情错位。
         val timeline = listOf(
-            AssetMeta(hash = "h2", mediaType = "image/jpeg", takenAt = 200),
-            AssetMeta(hash = "h-other", mediaType = "image/jpeg", takenAt = 150),
-            AssetMeta(hash = "h1", mediaType = "image/jpeg", takenAt = 100),
+            AssetMeta(hash = "h2", mediaType = "image/jpeg", takenAt = 200, srcDevice = me),
+            AssetMeta(hash = "h-other", mediaType = "image/jpeg", takenAt = 150, srcDevice = me),
         )
-        val resolved = resolveLocalMirrorAlbumItems(mirror, timeline)
-        assertEquals(listOf("h2", "h1"), resolved.map { it.asset.hash })
+        val resolved = resolveLocalMirrorAlbumItems(mirror, timeline, localNodeId = me)
+        assertEquals(listOf("h2", "h3", "h1"), resolved.map { it.asset.hash })
+        assertEquals(me, resolved[1].asset.srcDevice)
+
+        // 服务端来源相册已有新图 h4 与重叠图 h2，合并本地镜像后按 hash 去重补齐旧图 h3、h1。
+        val serverItems = listOf(
+            AlbumItemMeta(asset = AssetMeta(hash = "h4", mediaType = "image/jpeg", takenAt = 400)),
+            AlbumItemMeta(asset = AssetMeta(hash = "h2", mediaType = "image/jpeg", takenAt = 200)),
+        )
+        val merged = mergeSourceAlbumItems(serverItems, mirror, timeline, localNodeId = me)
+        assertEquals(listOf("h4", "h2", "h3", "h1"), merged.map { it.asset.hash })
     }
 
     @Test

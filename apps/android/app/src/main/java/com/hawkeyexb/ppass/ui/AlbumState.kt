@@ -35,16 +35,64 @@ internal data class LocalSourceAlbumMirror(
 internal fun isLocalMirrorAlbum(album: AlbumSummary): Boolean =
     album.albumId.startsWith(LOCAL_MIRROR_ALBUM_PREFIX)
 
-/** 本地镜像相册详情项：按已确认 hash 集合从当前时间线元数据里匹配条目（保持时间线顺序）。 */
+/** 本地镜像相册详情项：优先复用时间线元数据，未落在已加载分页里的已确认 hash 兜底生成条目，避免张数与详情错位。 */
 internal fun resolveLocalMirrorAlbumItems(
     mirror: LocalSourceAlbumMirror,
     timelineItems: List<AssetMeta>,
+    localNodeId: String? = null,
 ): List<AlbumItemMeta> {
-    if (mirror.confirmedHashes.isEmpty() || timelineItems.isEmpty()) return emptyList()
+    if (mirror.confirmedHashes.isEmpty()) return emptyList()
+    val byHash = timelineItems.associateBy { it.hash }
+    val seen = HashSet<String>(mirror.confirmedHashes.size)
+    val result = ArrayList<AlbumItemMeta>(mirror.confirmedHashes.size)
+    // 先保留已落在时间线里的条目（按时间线顺序），再补齐不在当前分页里的已确认 hash。
     val wanted = mirror.confirmedHashes.toHashSet()
-    return timelineItems
-        .filter { it.hash in wanted }
-        .map { AlbumItemMeta(asset = it, addedBy = it.srcDevice, addedAt = it.takenAt) }
+    for (asset in timelineItems) {
+        if (asset.hash in wanted && seen.add(asset.hash)) {
+            result.add(AlbumItemMeta(asset = asset, addedBy = asset.srcDevice, addedAt = asset.takenAt))
+        }
+    }
+    for (hash in mirror.confirmedHashes) {
+        if (seen.add(hash)) {
+            val fallback = byHash[hash] ?: AssetMeta(
+                hash = hash,
+                mediaType = "image/jpeg",
+                srcDevice = localNodeId.orEmpty(),
+            )
+            result.add(AlbumItemMeta(asset = fallback, addedBy = fallback.srcDevice, addedAt = fallback.takenAt))
+        }
+    }
+    return result
+}
+
+/** 将服务端来源相册条目与同来源本地镜像的已确认条目按 hash 去重补差合并。 */
+internal fun mergeSourceAlbumItems(
+    serverItems: List<AlbumItemMeta>,
+    mirror: LocalSourceAlbumMirror?,
+    timelineItems: List<AssetMeta>,
+    localNodeId: String? = null,
+): List<AlbumItemMeta> {
+    if (mirror == null) return serverItems
+    val seen = serverItems.mapTo(HashSet(serverItems.size)) { it.asset.hash }
+    val extras = resolveLocalMirrorAlbumItems(mirror, timelineItems, localNodeId)
+        .filter { seen.add(it.asset.hash) }
+    return if (extras.isEmpty()) serverItems else serverItems + extras
+}
+
+/** 查找与某个「我的相册」条目同来源名的本地镜像（用于过渡期服务端缺旧图时按 hash 补差）。 */
+internal fun findMatchingLocalMirror(
+    album: AlbumSummary,
+    localMirrors: List<LocalSourceAlbumMirror>,
+): LocalSourceAlbumMirror? {
+    if (album.kind != ALBUM_KIND_SOURCE) return null
+    val byId = localMirrors.firstOrNull { it.albumId == album.albumId }
+    if (byId != null) return byId
+    val keys = listOfNotNull(album.sourceKey?.trim(), album.name.trim())
+        .filter { it.isNotEmpty() }
+        .map { it.lowercase() }
+        .toSet()
+    if (keys.isEmpty()) return null
+    return localMirrors.firstOrNull { it.name.trim().lowercase() in keys }
 }
 
 /** 相册页两个主区块：公共相册（家庭共享）与我的相册（本机来源映射）。 */
@@ -57,7 +105,8 @@ internal data class AlbumSections(
  * 将 `album.list` 结果拆分为「公共相册」与「我的相册」：
  * - 公共相册：`kind == "shared"`，按最近更新时间倒序；
  * - 我的相册：`kind == "source"` 且属于当前设备（或 `ownerDevice == null` 兜底），
- *   并与 [localMirrors] 按来源名去重合并（服务端已有优先，缺失则补齐本机已选备份范围的镜像相册），按名称排序。
+ *   并与 [localMirrors] 按来源名合并：服务端已有同名相册时保留服务端条目并按本地已确认数取大值/补齐空封面，
+ *   服务端缺失时补齐本机已选备份范围的镜像相册，按名称排序。
  */
 internal fun partitionAlbums(
     albums: List<AlbumSummary>,
@@ -67,19 +116,36 @@ internal fun partitionAlbums(
     val shared = albums
         .filter { it.kind == ALBUM_KIND_SHARED }
         .sortedWith(compareByDescending<AlbumSummary> { it.updatedAt }.thenBy { it.albumId })
-    val serverMine = albums.filter { album ->
-        album.kind == ALBUM_KIND_SOURCE &&
-            (localNodeId.isNullOrBlank() || album.ownerDevice == null || album.ownerDevice == localNodeId)
-    }
-    val coveredKeys = serverMine
-        .flatMap { listOfNotNull(it.sourceKey?.trim(), it.name.trim()) }
-        .filter { it.isNotEmpty() }
-        .map { it.lowercase() }
-        .toHashSet()
+    val mirrorsByKey = localMirrors
+        .filter { it.name.trim().isNotEmpty() }
+        .associateBy { it.name.trim().lowercase() }
+    val matchedMirrorKeys = HashSet<String>()
+    val serverMine = albums
+        .filter { album ->
+            album.kind == ALBUM_KIND_SOURCE &&
+                (localNodeId.isNullOrBlank() || album.ownerDevice == null || album.ownerDevice == localNodeId)
+        }
+        .map { album ->
+            val keys = listOfNotNull(album.sourceKey?.trim(), album.name.trim())
+                .filter { it.isNotEmpty() }
+                .map { it.lowercase() }
+            val mirror = keys.firstNotNullOfOrNull { k ->
+                mirrorsByKey[k]?.also { matchedMirrorKeys.add(k) }
+            }
+            if (mirror == null) {
+                album
+            } else {
+                val mergedCount = maxOf(album.itemCount, mirror.confirmedHashes.size.toLong())
+                val mergedCover = album.coverHash?.takeIf { it.isNotBlank() }
+                    ?: mirror.coverHash
+                    ?: mirror.confirmedHashes.firstOrNull()
+                album.copy(itemCount = mergedCount, coverHash = mergedCover)
+            }
+        }
     val extraMirrors = localMirrors
         .filter { mirror ->
             val key = mirror.name.trim().lowercase()
-            key.isNotEmpty() && key !in coveredKeys
+            key.isNotEmpty() && key !in matchedMirrorKeys
         }
         .map { it.toAlbumSummary(localNodeId) }
     val mine = (serverMine + extraMirrors)

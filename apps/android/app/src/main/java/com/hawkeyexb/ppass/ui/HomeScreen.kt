@@ -740,22 +740,25 @@ internal fun HomeScreen(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column {
-                RuleSwitchRow(
-                    label = stringResource(R.string.setting_wifi_only),
-                    checked = wifiOnly,
-                    onCheckedChange = onWifiOnlyChange,
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                RuleSwitchRow(
-                    label = stringResource(R.string.rule_notify),
-                    checked = notifyOnFailure,
-                    onCheckedChange = onNotifyOnFailureChange,
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                CellRow(
-                    label = stringResource(R.string.more_label),
-                    onClick = { showMore = true; onStorageDetailOpenChange(true) },
-                )
+                SettingsLayout.conditionRows.forEachIndexed { idx, row ->
+                    if (idx > 0) HorizontalDivider(color = PPColor.Divider)
+                    when (row) {
+                        SettingsLayout.Condition.WIFI -> RuleSwitchRow(
+                            label = stringResource(R.string.setting_wifi_only),
+                            checked = wifiOnly,
+                            onCheckedChange = onWifiOnlyChange,
+                        )
+                        SettingsLayout.Condition.NOTIFICATIONS -> RuleSwitchRow(
+                            label = stringResource(R.string.rule_notify),
+                            checked = notifyOnFailure,
+                            onCheckedChange = onNotifyOnFailureChange,
+                        )
+                        SettingsLayout.Condition.MORE -> CellRow(
+                            label = stringResource(R.string.more_label),
+                            onClick = { showMore = true; onStorageDetailOpenChange(true) },
+                        )
+                    }
+                }
             }
         }
 

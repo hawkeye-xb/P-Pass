@@ -131,8 +131,8 @@ internal fun AlbumsScreen(
                 ?: sections.mine.firstOrNull { it.albumId == id }
         }
     }
-    val openedLocalMirror = remember(openedAlbumId, localMirrors) {
-        openedAlbumId?.let { id -> localMirrors.firstOrNull { it.albumId == id } }
+    val openedLocalMirror = remember(openedAlbum, localMirrors) {
+        openedAlbum?.let { findMatchingLocalMirror(it, localMirrors) }
     }
     var showCreateDialog by remember { mutableStateOf(false) }
 
@@ -424,14 +424,22 @@ private fun AlbumDetailScreen(
 
     LaunchedEffect(album.albumId, album.rev, reloadTick, localMirror, holder.items) {
         if (isLocalMirrorAlbum(album)) {
-            albumItems = localMirror?.let { resolveLocalMirrorAlbumItems(it, holder.items) }.orEmpty()
+            albumItems = localMirror?.let {
+                resolveLocalMirrorAlbumItems(it, holder.items, localNodeId)
+            }.orEmpty()
             loading = false
             return@LaunchedEffect
         }
         loading = true
         val reply = runCatching { loader?.albumItems(album.albumId, cursor = null, limit = 200) }.getOrNull()
         if (reply != null) {
-            albumItems = reply.items
+            albumItems = if (album.kind == ALBUM_KIND_SOURCE) {
+                mergeSourceAlbumItems(reply.items, localMirror, holder.items, localNodeId)
+            } else {
+                reply.items
+            }
+        } else if (album.kind == ALBUM_KIND_SOURCE && localMirror != null) {
+            albumItems = resolveLocalMirrorAlbumItems(localMirror, holder.items, localNodeId)
         }
         loading = false
     }
