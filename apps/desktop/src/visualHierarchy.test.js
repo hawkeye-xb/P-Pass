@@ -1138,8 +1138,13 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
     await openApp("#/albums");
 
+    const main = document.querySelector('main.content[data-page="albums"]');
+    expect(main).toBeTruthy();
     const albumsPage = screen.getByTestId("page-albums");
     expect(albumsPage.querySelector('[data-slot="card"]')).toBeNull();
+    const scroller = screen.getByTestId("albums-scroll");
+    expect(tokensOf(scroller).has("overflow-y-auto")).toBe(true);
+    expect(tokensOf(scroller).has("min-h-0")).toBe(true);
     const sharedGrid = screen.getByTestId("album-grid-shared");
     const firstAlbumBtn = sharedGrid.querySelector("button");
     expect(firstAlbumBtn).toBeTruthy();

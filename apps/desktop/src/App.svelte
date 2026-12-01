@@ -2422,6 +2422,7 @@
   }
   main[data-page="log"] .content-container,
   main[data-page="photos"] .content-container,
+  main[data-page="albums"] .content-container,
   main[data-page="devices"] .content-container {
     height: 100%;
   }
@@ -2505,6 +2506,7 @@
   /* 撑满内容区高度，使内部卡片 flex-1 + overflow-y-auto 可独立滚动。 */
   main[data-page="log"] .page,
   main[data-page="photos"] .page,
+  main[data-page="albums"] .page,
   main[data-page="devices"] .page {
     height: 100%;
     box-sizing: border-box;
