@@ -678,21 +678,22 @@ describe("#1132 对比度（D7 / D12）", () => {
     expect(contrast(value("ink-40"), value("paper"))).toBeGreaterThanOrEqual(4.5);
   });
 
-  // D12：焦点环从 ring/50（3.40:1，刚过线没余量）改成 ring 全量。
-  it("D12 焦点环 ink on paper ≥ 3:1，且不再用 50% 透明", () => {
-    expect(contrast(value("ink"), value("paper"))).toBeGreaterThanOrEqual(3);
+  // D12：焦点环用克制 2px ring-ring（ink-40 全量，在 paper 上 ≥ 4.5:1），且不再与全局 outline 叠加。
+  it("D12 焦点环 ink-40 on paper ≥ 3:1，且不再用 50% 透明或全局粗黑 outline 叠环", () => {
+    expect(contrast(value("ink-40"), value("paper"))).toBeGreaterThanOrEqual(3);
     for (const f of [
       "lib/components/ui/button/button.svelte",
       "lib/components/ui/input/input.svelte",
       "lib/components/ui/dialog/dialog.svelte",
+      "lib/components/ui/select/select-trigger.svelte",
+      "lib/components/ui/checkbox/checkbox.svelte",
     ]) {
       const src = srcFile(f);
       expect(src).not.toContain("ring-ring/50");
-      // CodeRabbit：宽度和颜色都钉住——只查颜色类时，整个 focus-visible:ring-3
-      // 被删掉这条测试不红。反证：删掉任一文件的 focus-visible:ring-3 ⇒ 本条红。
-      expect(src).toContain("focus-visible:ring-3");
+      expect(src).toContain("focus-visible:ring-2");
       expect(src).toContain("focus-visible:ring-ring");
     }
+    expect(srcFile("App.svelte")).not.toContain(":global(:focus-visible)");
   });
 
   // D7 同类（CodeRabbit）：向导/设备/活动/设置的错误码行也是 12px 半透明小字

@@ -44,10 +44,10 @@
   --radius-xl: var(--pp-radius-card);       /* 20px */
   --radius-3xl: var(--pp-radius-pill);      /* 999px */
 
-  /* shadcn 语义槽位映射到 P-Pass tokens（primary = ink，destructive = act） */
+  /* shadcn 语义槽位映射到 P-Pass tokens（paper 主画布与浮层，linen 内嵌卡，primary = ink，destructive = act） */
   --color-background: var(--pp-paper);
   --color-foreground: var(--pp-ink);
-  --color-card: var(--pp-paper);
+  --color-card: var(--pp-linen);
   --color-card-foreground: var(--pp-ink);
   --color-primary: var(--pp-ink);
   --color-primary-foreground: var(--pp-paper);
@@ -60,7 +60,7 @@
   --color-destructive: var(--pp-act);
   --color-destructive-foreground: var(--pp-act-bg);
   --color-input: var(--pp-border-strong);
-  --color-ring: var(--pp-ink);
+  --color-ring: var(--pp-ink-40);
   --color-popover: var(--pp-paper);
   --color-popover-foreground: var(--pp-ink);
   --color-sidebar: var(--pp-linen);
@@ -70,7 +70,7 @@
   --color-sidebar-accent: var(--pp-hairline);
   --color-sidebar-accent-foreground: var(--pp-ink);
   --color-sidebar-border: var(--pp-border);
-  --color-sidebar-ring: var(--pp-ink);
+  --color-sidebar-ring: var(--pp-ink-40);
   --color-chart-1: var(--pp-safe);
   --color-chart-2: var(--pp-waiting);
   --color-chart-3: var(--pp-act);

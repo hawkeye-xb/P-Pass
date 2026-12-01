@@ -151,7 +151,7 @@
 					type="button"
 					data-slot="dialog-close"
 					aria-label={closeLabel}
-					class="absolute top-3 right-3 inline-flex size-8 items-center justify-center rounded-md text-ink-40 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-3 focus-visible:ring-ring"
+					class="absolute top-3 right-3 inline-flex size-8 items-center justify-center rounded-md text-ink-40 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring"
 					onclick={onClose}
 				>
 					<XIcon class="size-4" aria-hidden="true" />

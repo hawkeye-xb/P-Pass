@@ -1565,7 +1565,7 @@
 
       {#if updateFailure}
         <div
-          class="mb-4 rounded-xl border border-act/30 bg-act-bg px-5 py-4"
+          class="mb-4 rounded-xl bg-act-bg px-5 py-4"
           role="alert"
           data-testid="update-failure-banner"
         >
@@ -1643,7 +1643,7 @@
               {#if overviewAlertCount > 0}
                 <button
                   type="button"
-                  class="inline-flex cursor-pointer items-center gap-[6px] rounded-sm border-0 bg-transparent p-0 font-sans text-[13px] font-medium text-act outline-none hover:underline focus-visible:ring-3 focus-visible:ring-ring"
+                  class="inline-flex cursor-pointer items-center gap-[6px] rounded-sm border-0 bg-transparent p-0 font-sans text-[13px] font-medium text-act outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring"
                   data-testid="overview-health-btn"
                   onclick={() => go("devices")}
                 >
@@ -1667,7 +1667,7 @@
           {#if !isServiceRunning(serviceState)}
             <Card
               variant={blocker?.tone === "act" ? "danger" : "default"}
-              class="text-[16px] {blocker?.tone === 'waiting' ? 'border-waiting bg-waiting-bg' : ''}"
+              class="text-[16px] {blocker?.tone === 'waiting' ? 'bg-waiting-bg' : ''}"
               role={blocker?.tone === "act" ? "alert" : "status"}
               data-testid="service-blocker"
             >
@@ -1694,7 +1694,7 @@
               {/if}
             </Card>
           {:else if status?.relocating}
-            <Card class="border-waiting bg-waiting-bg text-[16px]" role="status" data-testid="relocating">
+            <Card class="bg-waiting-bg text-[16px]" role="status" data-testid="relocating">
               <p class="m-0 text-[14px] leading-[1.6] text-ink">
                 {#if status.relocate_total_bytes > 0}
                   {t("ui.relocating_progress", { done: formatBytes(status.relocate_done_bytes), total: formatBytes(status.relocate_total_bytes), to: status.relocate_to })}
@@ -1718,7 +1718,7 @@
             </Card>
           {:else}
             {#if pendingCount > 0 && !showConfirmModal}
-              <div class="flex items-center gap-[16px] rounded-xl border border-border bg-waiting-bg px-[22px] py-[18px]">
+              <div class="flex items-center gap-[16px] rounded-xl bg-waiting-bg px-[22px] py-[18px]">
                 <div class="flex flex-1 flex-col gap-[3px]">
                   <strong class="text-[16px]">{t("diag.desktop.pairing")}</strong>
                   {#if pendingList.length > 0}
@@ -1735,7 +1735,7 @@
             {/if}
 
             {#if deleteWarning}
-              <div class="flex items-center gap-[16px] rounded-xl border border-border bg-act-bg px-[22px] py-[18px]">
+              <div class="flex items-center gap-[16px] rounded-xl bg-act-bg px-[22px] py-[18px]">
                 <div class="flex flex-1 flex-col gap-[3px]">
                   <span class="text-[14px] leading-[1.6] text-ink-60"
                     >{t("ui.library_delete_warn", { n: deleteWarning.count })}</span
@@ -1781,7 +1781,7 @@
                       <li class="border-b border-divider last:border-b-0">
                         <button
                           type="button"
-                          class="-mx-[10px] flex w-[calc(100%+20px)] cursor-pointer items-center gap-[12px] rounded-sm border-0 bg-transparent px-[10px] py-[12px] text-left font-sans transition-colors outline-none hover:bg-linen focus-visible:ring-3 focus-visible:ring-ring"
+                          class="-mx-[10px] flex w-[calc(100%+20px)] cursor-pointer items-center gap-[12px] rounded-sm border-0 bg-transparent px-[10px] py-[12px] text-left font-sans transition-colors outline-none hover:bg-paper/70 focus-visible:ring-2 focus-visible:ring-ring"
                           onclick={() => goToDevice(d.node_id)}
                         >
                           <span class="h-[9px] w-[9px] flex-none rounded-full {DOT_BG[row.dot]}"></span>
@@ -1840,28 +1840,28 @@
             <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3]">{t("ui.nav_devices")}</h2>
             <p class="mt-[6px] text-[14px] text-ink-40">{t("ui.devices_paired_line", { n: pairedCount })}{disconnectedClause(disconnectedCount)}</p>
           </div>
-          <Card size="flush" class="min-h-0 flex-1 overflow-y-auto">
+          <div class="min-h-0 flex-1 overflow-y-auto">
             {#if devicesError}
-              <p class="m-0 px-[22px] py-[18px] text-[13px] leading-[1.6] text-act" data-testid="devices-error">
+              <p class="m-0 py-[18px] text-[13px] leading-[1.6] text-act" data-testid="devices-error">
                 {devicesError.text}<span class="mt-[2px] block text-[12px]">{errCodeLine(devicesError)}</span>
               </p>
             {/if}
             {#if devices.length === 0}
-              <p class="m-0 px-[22px] py-[18px] text-[13px] leading-[1.6] text-ink-40">{t("ui.no_devices")}</p>
+              <p class="m-0 py-[18px] text-[13px] leading-[1.6] text-ink-40">{t("ui.no_devices")}</p>
             {:else}
               {#if deviceGroups.length === 0}
-                <p class="m-0 px-[22px] py-[18px] text-[13px] leading-[1.6] text-ink-40">{t("ui.no_devices")}</p>
+                <p class="m-0 py-[18px] text-[13px] leading-[1.6] text-ink-40">{t("ui.no_devices")}</p>
               {:else}
                 {#each deviceGroups as group}
-                  <h3 data-testid="device-group-{group.key}" class="px-[22px] pt-[14px] pb-[4px] text-[13px] font-semibold text-ink-60">{t(group.title)}</h3>
-                  <ul>
+                  <h3 data-testid="device-group-{group.key}" class="pt-[14px] pb-[4px] text-[13px] font-semibold text-ink-60 first:pt-0">{t(group.title)}</h3>
+                  <ul class="m-0 list-none p-0">
                     {#each group.items as d}
                       {@const row = deviceRow(d, watermarks[d.node_id], nowMs)}
                     <li
                       data-device-id={d.node_id}
                       tabindex="-1"
                       data-highlighted={highlightedDeviceId === d.node_id ? "true" : undefined}
-                      class="flex flex-wrap items-center gap-x-[14px] gap-y-[6px] border-b border-divider px-[22px] py-[18px] outline-none transition-colors last:border-b-0 {highlightedDeviceId === d.node_id ? 'bg-linen ring-2 ring-inset ring-ink/30' : ''}"
+                      class="flex flex-wrap items-center gap-x-[14px] gap-y-[6px] border-b border-divider py-[16px] outline-none transition-colors last:border-b-0 {highlightedDeviceId === d.node_id ? 'rounded-md bg-linen px-3 ring-2 ring-inset ring-ink/30' : ''}"
                     >
                       <span class="h-[9px] w-[9px] flex-none rounded-full {DOT_BG[row.dot]}"></span>
                       <!-- truncate 放在内层 span，避免外层设 overflow-hidden 裁掉 focus-visible:ring-3。 -->
@@ -1929,7 +1929,7 @@
                 {/each}
               {/if}
             {/if}
-          </Card>
+          </div>
           <p class="text-[13px] leading-[1.6] text-ink-40">{t("ui.devices_footnote")}</p>
         </section>
       {:else if page === "photos"}
@@ -1954,7 +1954,7 @@
             <div class="flex flex-none flex-wrap items-center gap-[10px]">
               <label class="flex items-center gap-2 text-sm text-ink-60">
                 {t("ui.photos_device_filter")}
-                <select class="min-h-11 rounded-md border border-border-strong bg-paper px-3 text-ink focus-visible:ring-3 focus-visible:ring-ring" value={photoDevice} onchange={selectPhotoDevice}>
+                <select class="min-h-11 rounded-md border border-border-strong bg-paper px-3 text-ink outline-none focus-visible:ring-2 focus-visible:ring-ring" value={photoDevice} onchange={selectPhotoDevice}>
                   <option value="">{t("ui.photos_all_devices")}</option>
                   {#each devices.filter((d) => d.node_id) as device (device.node_id)}
                     <option value={device.node_id}>{displayName(device)}</option>
@@ -1967,7 +1967,7 @@
               </Button>
             </div>
           </div>
-          <Card class="min-h-0 flex-1 overflow-y-auto text-[16px]">
+          <div class="min-h-0 flex-1 overflow-y-auto text-[16px]">
             {#if photosLoaded && photos.length === 0}
               <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_empty")}</p>
             {:else if !photosLoaded}
@@ -2000,7 +2000,7 @@
                 </div>
               {/if}
             {/if}
-          </Card>
+          </div>
           <p class="mt-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_footnote")}</p>
         </section>
       {:else if page === "albums"}
@@ -2017,20 +2017,20 @@
             </div>
           </div>
           <!-- 滚动容器设 tabindex=0 与 region 名称，确保无交互行时键盘也可滚动。 -->
-          <Card size="flush" class="min-h-0 flex-1 overflow-y-auto text-[16px]" role="region" aria-label={t("ui.nav_log")} tabindex="0">
+          <div class="min-h-0 flex-1 overflow-y-auto text-[16px] outline-none focus-visible:ring-2 focus-visible:ring-ring" role="region" aria-label={t("ui.nav_log")} tabindex="0">
             {#if auditError}
-              <p class="m-0 px-[22px] py-[18px] text-[13px] leading-[1.6] text-act" data-testid="audit-error"
+              <p class="m-0 py-[18px] text-[13px] leading-[1.6] text-act" data-testid="audit-error"
                 >{auditError.text}<span class="mt-[2px] block text-[12px]">{errCodeLine(auditError)}</span></p
               >
             {:else if visibleAudit.length === 0}
-              <p class="m-0 px-[22px] py-[18px] text-[13px] leading-[1.6] text-ink-40">{t("ui.log_empty")}</p>
+              <p class="m-0 py-[18px] text-[13px] leading-[1.6] text-ink-40">{t("ui.log_empty")}</p>
             {:else}
               <ul class="m-0 list-none p-0">
                 {#each visibleAudit as e (e.id)}
                   {@const at = humanTime(e.ts, nowMs)}
                   {@const exact = exactTime(e.ts)}
                   {@const actor = auditActorParts(e, devices)}
-                  <li class="flex items-baseline gap-[14px] border-b border-divider px-[22px] py-[16px] last:border-b-0">
+                  <li class="flex items-baseline gap-[14px] border-b border-divider py-[16px] last:border-b-0">
                     <span class="flex-1 text-[15px] text-ink"
                       ><b class="font-semibold text-ink">{actor.name}</b>{#if actor.shortId}<span class="ml-1.5 font-mono text-[12px] font-normal text-ink-40">{actor.shortId}</span>{/if} {auditText(e)}</span
                     >
@@ -2042,7 +2042,7 @@
                 {/each}
               </ul>
             {/if}
-          </Card>
+          </div>
           <p class="mt-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.log_footnote")}</p>
         </section>
       {:else if page === "settings"}
@@ -2055,7 +2055,7 @@
             <Card class="settings-library-card text-[16px]" data-testid="settings-library-card">
               <h3 class="mb-[12px] text-[15px] font-semibold">{t("ui.library")}</h3>
               {#if status?.library_dir}
-                <code class="block rounded-sm bg-linen px-[16px] py-[12px] text-[14px] break-all">{status.library_dir}</code>
+                <code class="block rounded-sm bg-paper px-[16px] py-[12px] text-[14px] break-all">{status.library_dir}</code>
               {/if}
               <div class="mt-[12px] flex flex-wrap gap-[10px]">
                 <Button onclick={openLibrary}>{t("ui.open_library")}</Button>
@@ -2088,8 +2088,8 @@
             </Card>
 
             <Card size="flush" class="settings-about-card text-[16px]" data-testid="about-card">
-              <h3 class="m-0 border-b border-divider px-[22px] py-[14px] text-[15px] font-semibold">{t("ui.about")}</h3>
-              <div class="flex items-center justify-between gap-[12px] border-b border-divider px-[22px] py-[13px] text-[15px] font-medium">
+              <h3 class="m-0 px-[22px] pt-[18px] pb-[6px] text-[15px] font-semibold">{t("ui.about")}</h3>
+              <div class="flex items-center justify-between gap-[12px] px-[22px] py-[10px] text-[15px] font-medium">
                 <span>{t("ui.about_shell_version")}</span>
                 <span class="flex items-center gap-[8px] font-mono text-[13.5px] font-normal text-ink-40" data-testid="about-shell-version">
                   {#if isTestBuild}
@@ -2098,7 +2098,7 @@
                   {shellVersion ? `v${shellVersion}` : "—"}
                 </span>
               </div>
-              <div class="flex items-center justify-between gap-[12px] px-[22px] py-[13px] text-[15px] font-medium">
+              <div class="flex items-center justify-between gap-[12px] px-[22px] py-[10px] text-[15px] font-medium">
                 <span>{t("ui.about_service_version")}</span>
                 <span class="flex items-center gap-[8px] font-mono text-[13.5px] font-normal text-ink-40" data-testid="about-service-version">
                   {#if versionsDiffer}
@@ -2107,7 +2107,7 @@
                   {serviceVersion ? `v${serviceVersion}` : "—"}
                 </span>
               </div>
-              <div class="flex items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[8px] text-[15px] font-medium">
+              <div class="flex items-center justify-between gap-[12px] border-t border-divider px-[22px] py-[10px] text-[15px] font-medium">
                 <span>{t("ui.software_update")}</span>
                 <Button variant="secondary" class="h-[30px] min-h-[30px] px-3 text-[13px]" onclick={() => checkForUpdate(true)} disabled={updateBusy}>
                   {t("ui.check_update")}
@@ -2168,7 +2168,7 @@
               {#each aboutLinks(getLocale()) as link (link.id)}
                 <button
                   type="button"
-                  class="flex w-full cursor-pointer items-center justify-between gap-[12px] border-t border-divider bg-transparent px-[22px] py-[12px] text-left font-sans text-[15px] font-medium text-ink transition-colors outline-none hover:bg-linen focus-visible:ring-3 focus-visible:ring-ring"
+                  class="flex w-full cursor-pointer items-center justify-between gap-[12px] border-t border-divider bg-transparent px-[22px] py-[12px] text-left font-sans text-[15px] font-medium text-ink transition-colors outline-none hover:bg-paper/70 focus-visible:ring-2 focus-visible:ring-ring"
                   data-testid={`about-link-${link.id}`}
                   onclick={() => openAboutLink(link.url)}
                 >
@@ -2422,7 +2422,7 @@
   {#if relocLock}
     <div class="relocate-lock" data-testid="relocate-lock">
       <div class="titlebar-drag-region shell-titlebar-drag-region" aria-hidden="true"></div>
-      <Card class="w-full max-w-[520px] border-waiting bg-waiting-bg text-[16px]" role="status" aria-live="polite">
+      <Card class="w-full max-w-[520px] bg-waiting-bg text-[16px]" role="status" aria-live="polite">
         <h2 class="m-0 font-serif text-[24px] font-normal leading-[1.3] text-waiting">{t("ui.blocked_relocating")}</h2>
         <p class="m-0 text-[14px] leading-[1.6] text-ink">
           {#if status.relocate_total_bytes > 0}
@@ -2448,10 +2448,6 @@
   }
   :global(html), :global(body), :global(#app) {
     height: 100%;
-  }
-  :global(:focus-visible) {
-    outline: 2px solid var(--pp-ink);
-    outline-offset: 2px;
   }
 
   .relocate-lock {
