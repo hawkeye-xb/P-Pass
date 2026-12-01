@@ -77,7 +77,10 @@ function samePhoto(a, b) {
     a.width === b.width &&
     a.height === b.height &&
     a.bytes === b.bytes &&
-    a.src_device === b.src_device
+    a.src_device === b.src_device &&
+    a.duration_ms === b.duration_ms &&
+    a.thumbhash === b.thumbhash &&
+    a.source_count === b.source_count
   );
 }
 

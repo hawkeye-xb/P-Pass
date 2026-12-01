@@ -844,6 +844,24 @@ impl QueryEngine {
             .ok_or(QueryError::NotFound)?;
         self.confined(&asset.rel_path)
     }
+
+    /// #248 / #2176：返回某资产的全部去重来源设备 NodeId（按首次入库时间升序）。
+    /// 仅本地桌面 IPC 详情页消费，不走网络协议；空/非 32 字节的来源（如本地采纳）跳过。
+    pub async fn asset_source_devices(&self, hash_hex: &str) -> Result<Vec<String>, QueryError> {
+        let hash = parse_hash(hash_hex).ok_or(QueryError::NotFound)?;
+        let sources = self.db.list_asset_sources(&hash).await?;
+        let mut out: Vec<String> = Vec::new();
+        for src in sources {
+            if src.src_device.len() != 32 {
+                continue;
+            }
+            let hex: String = src.src_device.iter().map(|b| format!("{b:02x}")).collect();
+            if !out.contains(&hex) {
+                out.push(hex);
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// storage 行 → 线上元数据: taken_at ms→s, MIME → "photo"/"video" 粗类，
@@ -1827,5 +1845,99 @@ mod tests {
             .unwrap();
         assert_eq!(r256, b"LEGACY-256");
         assert_eq!(r1024, b"LEGACY-1024");
+    }
+
+    #[tokio::test]
+    async fn asset_source_devices_returns_deduped_32_byte_ids_in_order() {
+        let hash = [0x42u8; 32];
+        let dev_a = vec![0xaa; 32];
+        let dev_b = vec![0xbb; 32];
+        let f = fixture(
+            failing_gen(Arc::new(AtomicUsize::new(0)), Duration::ZERO),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &[],
+        )
+        .await;
+        f.engine
+            .db
+            .insert_asset(&storage::Asset {
+                hash: hash.to_vec(),
+                rel_path: "originals/multi.jpg".into(),
+                media_type: "image/jpeg".into(),
+                bytes: 123,
+                taken_at: Some(1_700_000_000_000),
+                width: Some(100),
+                height: Some(100),
+                src_device: dev_a.clone(),
+                added_at: 1_700_000_000_000,
+                thumb_state: 1,
+                duration_ms: None,
+                thumbhash: None,
+                meta_state: 1,
+            })
+            .await
+            .unwrap();
+        f.engine
+            .db
+            .upsert_asset_source(&storage::AssetSource {
+                hash: hash.to_vec(),
+                rel_path: "originals/multi.jpg".into(),
+                src_device: dev_a.clone(),
+                file_name: "a.jpg".into(),
+                source_kind: "upload".into(),
+                source_album: None,
+                added_at: 100,
+            })
+            .await
+            .unwrap();
+        // 空 src_device（如本地采纳）应被跳过
+        f.engine
+            .db
+            .upsert_asset_source(&storage::AssetSource {
+                hash: hash.to_vec(),
+                rel_path: "originals/local.jpg".into(),
+                src_device: Vec::new(),
+                file_name: "local.jpg".into(),
+                source_kind: "adopt".into(),
+                source_album: None,
+                added_at: 150,
+            })
+            .await
+            .unwrap();
+        f.engine
+            .db
+            .upsert_asset_source(&storage::AssetSource {
+                hash: hash.to_vec(),
+                rel_path: "originals/multi.jpg".into(),
+                src_device: dev_b.clone(),
+                file_name: "b.jpg".into(),
+                source_kind: "upload".into(),
+                source_album: None,
+                added_at: 200,
+            })
+            .await
+            .unwrap();
+        // 同设备重复路径应去重
+        f.engine
+            .db
+            .upsert_asset_source(&storage::AssetSource {
+                hash: hash.to_vec(),
+                rel_path: "originals/dup.jpg".into(),
+                src_device: dev_a.clone(),
+                file_name: "a2.jpg".into(),
+                source_kind: "upload".into(),
+                source_album: None,
+                added_at: 300,
+            })
+            .await
+            .unwrap();
+
+        let devices = f
+            .engine
+            .asset_source_devices(&hex::encode(hash))
+            .await
+            .unwrap();
+        assert_eq!(devices, vec!["aa".repeat(32), "bb".repeat(32)]);
     }
 }

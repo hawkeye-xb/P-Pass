@@ -285,6 +285,26 @@ it("视频继续走单文件流式授权，旧代错误不影响新打开的视�
   expect(invoke).toHaveBeenCalledWith("daemon_thumb_get", { hash, size: 1024 });
 });
 
+it("新建相册弹窗保存失败时错误提示渲染在 Dialog 内部", async () => {
+  desktop();
+  const baseImpl = invoke.getMockImplementation();
+  invoke.mockImplementation(async (cmd, p) => {
+    if (cmd === "daemon_album_create") throw new Error("write failed");
+    return baseImpl(cmd, p);
+  });
+
+  const nav = await screen.findByRole("navigation");
+  await fireEvent.click(within(nav).getByRole("button", { name: "相册" }));
+  await click("新建相册");
+
+  const dlg = await dialog();
+  await fireEvent.input(within(dlg).getByLabelText("相册名称"), { target: { value: "失败测试" } });
+  await fireEvent.click(within(dlg).getByRole("button", { name: "创建" }));
+
+  const alert = await within(dlg).findByRole("alert");
+  expect(alert.textContent).toContain("相册没有更新");
+});
+
 async function openVideo(container) {
   await click(/^查看大图/);
   return waitFor(() => {

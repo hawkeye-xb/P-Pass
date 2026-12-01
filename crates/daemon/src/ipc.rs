@@ -2436,7 +2436,15 @@ impl IpcServer {
                                         }),
                                     );
                                 }
-                                Resp::ok(id, serde_json::json!({ "path": path.to_string_lossy() }))
+                                let source_devices =
+                                    query.asset_source_devices(hash).await.unwrap_or_default();
+                                Resp::ok(
+                                    id,
+                                    serde_json::json!({
+                                        "path": path.to_string_lossy(),
+                                        "source_devices": source_devices,
+                                    }),
+                                )
                             }
                             Err(_) => Resp::err(id, RespError::new(Reason::NotFound)),
                         }

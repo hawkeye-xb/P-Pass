@@ -2,13 +2,16 @@
   import { untrack } from "svelte";
   import { convertFileSrc } from "@tauri-apps/api/core";
   import { callDaemon } from "./daemonApi.js";
+  import { decodeThumbHashUrl } from "./mediaMeta.js";
   import { createThumbLoader, directThumbUrl } from "./thumbLoader.js";
 
-  let { hash, size = 256, serviceEpoch = 0 } = $props();
+  let { hash, size = 256, serviceEpoch = 0, thumbhash = null } = $props();
   let src = $state(null);
+  let loaded = $state(false);
   let failed = $state(false);
   let el = $state(null);
   let started = false;
+  const placeholderUrl = $derived(decodeThumbHashUrl(thumbhash));
 
   function whenVisible(fn) {
     if (!el) return () => {};
@@ -32,10 +35,12 @@
       whenVisible: (fn) => whenVisible(fn),
       onSrc: (s) => {
         if (s) failed = false;
+        if (s !== src) loaded = false;
         src = s;
       },
       onFailed: () => {
         src = null;
+        loaded = false;
         failed = true;
       },
     },
@@ -73,16 +78,36 @@
   });
 </script>
 
-{#if src}
-  <img class="thumb" src={src} alt="" loading="lazy" bind:this={el} onerror={() => loader.onImgError(src)} />
-{:else if failed}
-  <!-- 失败格子保留 el 绑定，供服务恢复后可见性重取使用。 -->
-  <div class="thumb thumb-fail" bind:this={el}></div>
-{:else}
-  <div class="thumb thumb-skeleton" bind:this={el}></div>
-{/if}
+<div class="thumb-frame" bind:this={el}>
+  {#if placeholderUrl && !loaded}
+    <img class="thumb thumb-placeholder" src={placeholderUrl} alt="" aria-hidden="true" data-testid="thumbhash-placeholder" />
+  {/if}
+  {#if src}
+    <img
+      class="thumb thumb-real"
+      class:thumb-ready={loaded}
+      src={src}
+      alt=""
+      loading="lazy"
+      onload={() => { loaded = true; }}
+      onerror={() => { loaded = false; loader.onImgError(src); }}
+    />
+  {:else if failed && !placeholderUrl}
+    <div class="thumb thumb-fail"></div>
+  {:else if !placeholderUrl}
+    <div class="thumb thumb-skeleton"></div>
+  {/if}
+</div>
 
 <style>
+  .thumb-frame {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: var(--pp-radius-control-sm, 6px);
+    overflow: hidden;
+    background: var(--pp-border, #e8e0d5);
+  }
   .thumb {
     width: 100%;
     height: 100%;
@@ -90,6 +115,16 @@
     display: block;
     border-radius: var(--pp-radius-control-sm, 6px);
     background: var(--pp-border, #e8e0d5);
+  }
+  .thumb-placeholder {
+    position: absolute;
+    inset: 0;
+    filter: blur(2px);
+    transform: scale(1.04);
+  }
+  .thumb-real {
+    position: relative;
+    background: transparent;
   }
   .thumb-fail {
     background: var(--pp-border, #e8e0d5);
