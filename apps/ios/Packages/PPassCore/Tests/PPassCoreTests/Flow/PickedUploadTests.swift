@@ -21,6 +21,48 @@ private struct DeniedMedia: MediaSource {
     func existingIds(_ mediaIds: [String]) async throws -> Set<String>? { throw Denied() }
 }
 
+/// 单次粘性门闩：open() 早于 wait() 调用时记住已放行状态，后续 wait() 立即返回，不丢失信号。
+private final class StickyGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isOpen = false
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    func wait() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if isOpen {
+                    lock.unlock()
+                    c.resume()
+                    return
+                }
+                if Task.isCancelled {
+                    lock.unlock()
+                    c.resume(throwing: CancellationError())
+                    return
+                }
+                waiters[id] = c
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            let c = waiters.removeValue(forKey: id)
+            lock.unlock()
+            c?.resume(throwing: CancellationError())
+        }
+    }
+
+    func open() {
+        lock.lock()
+        isOpen = true
+        let list = Array(waiters.values)
+        waiters.removeAll()
+        lock.unlock()
+        for c in list { c.resume() }
+    }
+}
+
 final class PickedUploadTests: XCTestCase {
     private func pick(_ rig: Rig, _ names: [String]) {
         rig.picked.addBatch(names.map { (fileName: $0, mimeType: "image/jpeg", payload: Stub()) })
@@ -234,10 +276,10 @@ final class PickedUploadTests: XCTestCase {
     /// FlowEngine.fetchUpdated 必须 clamp 到 0...1 且保持严格单调不回退，tracker 进度保持 300 不回落到 150。
     func testPickedICloudFetchProgressOutOfOrderNeverRegresses() async throws {
         let rig = try Rig(source: { _ in DeniedMedia() })
-        let stage1Gate = Gate()
-        let stage2Gate = Gate()
-        let stage3Gate = Gate()
-        let finishGate = Gate()
+        let stage1Gate = StickyGate()
+        let stage2Gate = StickyGate()
+        let stage3Gate = StickyGate()
+        let finishGate = StickyGate()
         defer {
             stage1Gate.open()
             stage2Gate.open()
@@ -263,25 +305,28 @@ final class PickedUploadTests: XCTestCase {
         await rig.engine.trigger(.pickedAdded)
 
         await eventually("initial clamped fetch fraction arrived") {
-            await rig.engine.view.fetching?.fraction != nil
+            await rig.engine.fetchUpdatesProcessed >= 1
         }
         let lowerClamped = await rig.engine.view
         XCTAssertEqual(lowerClamped.fetching?.fromICloud, true)
         XCTAssertEqual(lowerClamped.fetching?.fraction, 0.0, "负值进度必须 clamp 到 0.0")
+        let countAfterStage1 = await rig.engine.fetchUpdatesProcessed
         stage1Gate.open()
 
         await eventually("upper clamped fetch fraction arrived") {
-            let f = await rig.engine.view.fetching?.fraction
-            return f != nil && f != lowerClamped.fetching?.fraction
+            await rig.engine.fetchUpdatesProcessed >= countAfterStage1 + 1
         }
         let peakView = await rig.engine.view
         XCTAssertEqual(peakView.fetching?.fraction, 1.0, "超过 1.0 的进度必须 clamp 到 1.0")
         let peakUpdate = tracker.update(view: peakView, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertEqual(peakUpdate.completedUnitCount, 300)
+        let countAfterStage2 = await rig.engine.fetchUpdatesProcessed
         stage2Gate.open()
 
-        // 等待乱序落后的 0.5 回调 Task 到达 actor，核实 fetching.fraction 与 tracker（含新实例采样）均不回退。
-        try await Task.sleep(for: .milliseconds(50))
+        // 确定性等待乱序落后的 0.5 回调 Task 在 actor 上处理完毕，核实 fetching.fraction 与 tracker（含新实例采样）均不回退。
+        await eventually("stale lower fetch update processed") {
+            await rig.engine.fetchUpdatesProcessed >= countAfterStage2 + 1
+        }
         let afterStaleLower = await rig.engine.view
         XCTAssertEqual(afterStaleLower.fetching?.fraction, 1.0, "乱序落后的 0.5 不得让 fetching.fraction 从 1.0 倒退")
         let afterStaleUpdate = tracker.update(view: afterStaleLower, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_001))
@@ -289,9 +334,12 @@ final class PickedUploadTests: XCTestCase {
         let freshTracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 0)
         let freshSample = freshTracker.update(view: afterStaleLower, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_001))
         XCTAssertEqual(freshSample.completedUnitCount, 300, "乱序回调到达后新 tracker 采样也必须为 300，不得为 150")
+        let countAfterStage3 = await rig.engine.fetchUpdatesProcessed
         stage3Gate.open()
 
-        try await Task.sleep(for: .milliseconds(50))
+        await eventually("NaN and nil fetch updates processed") {
+            await rig.engine.fetchUpdatesProcessed >= countAfterStage3 + 2
+        }
         let afterNanAndNil = await rig.engine.view
         XCTAssertEqual(afterNanAndNil.fetching?.fraction, 1.0, "NaN 或 nil 回调不得污染或倒退 fetching.fraction")
         finishGate.open()
@@ -307,9 +355,9 @@ final class PickedUploadTests: XCTestCase {
     func testImportWithRetryResetsFetchingStateBeforeSecondAttempt() async throws {
         let rig = try Rig()
         rig.photo(1, generation: 1)
-        let attempt0Gate = Gate()
-        let attempt1StartGate = Gate()
-        let attempt1FinishGate = Gate()
+        let attempt0Gate = StickyGate()
+        let attempt1StartGate = StickyGate()
+        let attempt1FinishGate = StickyGate()
         let attempt1Entered = Locked(false)
         let attempt0OnFetch = Locked<(@Sendable (OriginalFetchUpdate) -> Void)?>(nil)
         defer {
@@ -334,10 +382,11 @@ final class PickedUploadTests: XCTestCase {
         await rig.engine.trigger(.mediaChange)
 
         await eventually("attempt 0 reached 0.8") {
-            await rig.engine.view.fetching?.fraction == 0.8
+            await rig.engine.fetchUpdatesProcessed >= 1
         }
         let attempt0View = await rig.engine.view
         XCTAssertEqual(attempt0View.fetching?.fromICloud, true)
+        XCTAssertEqual(attempt0View.fetching?.fraction, 0.8)
         attempt0Gate.open()
 
         await eventually("attempt 1 entered importMedia") {
@@ -347,18 +396,22 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertEqual(retryStartView.fetching?.mediaId, mid(1))
         XCTAssertEqual(retryStartView.fetching?.fromICloud, false, "第 2 次重试开始前必须重置 fromICloud")
         XCTAssertNil(retryStartView.fetching?.fraction, "第 2 次重试开始前必须重置 fraction，不得残留上一轮的 0.8")
+        let countBeforeAttempt1Update = await rig.engine.fetchUpdatesProcessed
         attempt1StartGate.open()
 
         await eventually("attempt 1 reported 0.25") {
-            await rig.engine.view.fetching?.fraction != nil
+            await rig.engine.fetchUpdatesProcessed >= countBeforeAttempt1Update + 1
         }
         let attempt1View = await rig.engine.view
         XCTAssertEqual(attempt1View.fetching?.fromICloud, true)
         XCTAssertEqual(attempt1View.fetching?.fraction, 0.25, "重置后第 2 次重试的 0.25 必须正常上报")
 
-        // 模拟第 1 次失败尝试迟到的 onFetch 回调：不得覆盖第 2 次重试的进度。
+        // 模拟第 1 次失败尝试迟到的 onFetch 回调：确定性等待其被 actor 处理后，核实不得覆盖第 2 次重试的进度。
+        let countBeforeStaleAttempt0 = await rig.engine.fetchUpdatesProcessed
         attempt0OnFetch.get()?(OriginalFetchUpdate(fromICloud: true, fraction: 0.9))
-        try await Task.sleep(for: .milliseconds(50))
+        await eventually("stale attempt 0 callback processed") {
+            await rig.engine.fetchUpdatesProcessed >= countBeforeStaleAttempt0 + 1
+        }
         let afterStaleAttempt0 = await rig.engine.view
         XCTAssertEqual(afterStaleAttempt0.fetching?.fraction, 0.25, "上一轮尝试迟到的 onFetch 不得污染当前重试进度")
         attempt1FinishGate.open()

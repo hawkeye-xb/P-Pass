@@ -59,6 +59,8 @@ public actor FlowEngine {
     /// 单调递增的取原图代次；每次开始取原图（含 importWithRetry 重试）+1，拦截上一轮或上一次尝试迟到的 onFetch Task。
     private var fetchGeneration: UInt64 = 0
     private var activeFetchGeneration: UInt64?
+    /// 已在 actor 上处理完毕的 fetchUpdated 回调次数（含被拦截/去重的回调），供并发回归测试做确定性等待。
+    internal private(set) var fetchUpdatesProcessed: UInt64 = 0
     /// 本轮已发出逐张事实计数（键同桌面 `audit_item_evidence.outcome`）。
     private var roundOutcomes: [String: Int] = [:]
     /// 本轮因「只传照片」跳过的视频，按 mediaId 去重。
@@ -1341,6 +1343,7 @@ public actor FlowEngine {
     }
 
     private func fetchUpdated(_ mediaId: String, generation: UInt64, _ update: OriginalFetchUpdate) {
+        fetchUpdatesProcessed &+= 1
         guard activeFetchGeneration == generation, var fetching = status.fetching, fetching.mediaId == mediaId else { return }
         fetching.fromICloud = fetching.fromICloud || update.fromICloud
         if let f = update.fraction, f.isFinite {
