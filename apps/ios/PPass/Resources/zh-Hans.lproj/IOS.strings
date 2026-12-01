@@ -90,3 +90,9 @@
 "folder_sources_add_failed" = "文件夹没添加成功，请重试。";
 "folder_sources_reauth_failed" = "重新授权没有完成，请重新选择同一个文件夹再试。";
 "folder_sources_remove_failed" = "没能移除这个文件夹，请重试。";
+
+/* #2175：离线索引轻量提示与设置页三桶缓存清理入口。 */
+"photos_offline_cache_notice" = "电脑暂未连接 · 正在查看本地缓存图库";
+"setting_cache_label" = "本地缓存";
+"setting_cache_clear" = "清理缓存";
+"setting_cache_cleared" = "缓存已清理";

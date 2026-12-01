@@ -26,19 +26,20 @@ final class DesktopThumbTests: XCTestCase {
         XCTAssertEqual(DesktopThumb.judge(magicOk: true, typeIdentifier: "public.png", width: 64, height: 64), .notJpeg)
     }
 
-    func test_thumbnail_rejects_edge_over_1024() {
-        XCTAssertThrowsError(try DesktopThumb.decode(jpeg(1025, 10))) {
-            XCTAssertEqual($0 as? DesktopThumb.Rejection, .tooLarge(width: 1025, height: 10))
+    func test_thumbnail_rejects_edge_over_1440() {
+        XCTAssertThrowsError(try DesktopThumb.decode(jpeg(1441, 10))) {
+            XCTAssertEqual($0 as? DesktopThumb.Rejection, .tooLarge(width: 1441, height: 10))
         }
-        XCTAssertThrowsError(try DesktopThumb.decode(jpeg(10, 1025))) {
-            XCTAssertEqual($0 as? DesktopThumb.Rejection, .tooLarge(width: 10, height: 1025))
+        XCTAssertThrowsError(try DesktopThumb.decode(jpeg(10, 1441))) {
+            XCTAssertEqual($0 as? DesktopThumb.Rejection, .tooLarge(width: 10, height: 1441))
         }
     }
 
-    func test_thumbnail_accepts_jpeg_up_to_1024() throws {
-        let img = try DesktopThumb.decode(jpeg(1024, 683))
-        XCTAssertEqual(img.cgImage?.width, 1024)
-        XCTAssertEqual(img.cgImage?.height, 683)
+    func test_thumbnail_accepts_jpeg_up_to_1440() throws {
+        let img = try DesktopThumb.decode(jpeg(1440, 960))
+        XCTAssertEqual(img.cgImage?.width, 1440)
+        XCTAssertEqual(img.cgImage?.height, 960)
+        XCTAssertNoThrow(try DesktopThumb.decode(jpeg(1024, 683)))
         XCTAssertNoThrow(try DesktopThumb.decode(jpeg(256, 171)))
     }
 
@@ -79,7 +80,7 @@ final class DesktopThumbTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? DesktopThumb.Rejection, .notJpeg)
         }
-        XCTAssertTrue(log.lines.contains { $0.contains("thumb.get size=1024 failed (rejected: not JPEG)") }, "\(log.lines)")
+        XCTAssertTrue(log.lines.contains { $0.contains("thumb.get size=1440 failed (rejected: not JPEG)") }, "\(log.lines)")
     }
 
     func test_timeline_thumbnail_rejects_oversized_jpeg_and_logs_it() async {

@@ -8,6 +8,8 @@ final class TimelineModel: ObservableObject {
     @Published private(set) var items: [TimelineItem] = []
     @Published private(set) var loading = false
     @Published private(set) var error: String?
+    /// 当前是否正在展示本地离线索引缓存（电脑不可达或首屏尚未完成远端刷新）。
+    @Published private(set) var showingOfflineCache = false
     @Published var filter: TimelineFilter = .all
     @Published private(set) var autoOpen: TimelineItem?
     var openOnLoad: LaunchRoute?
@@ -35,7 +37,7 @@ final class TimelineModel: ObservableObject {
             case .fallbackTick: Task { await self.refreshFallback() }
             case .state(let s):
                 self.live = s
-                if s.connected, self.error != nil {
+                if s.connected, (self.error != nil || self.showingOfflineCache) {
                     Task { await self.refreshFromSignal() }
                 }
             }
@@ -63,6 +65,7 @@ final class TimelineModel: ObservableObject {
                 exhausted = page.nextCursor == nil
                 snapshot += 1
                 error = nil
+                showingOfflineCache = false
             } catch {
             }
         } while refreshAgain
@@ -97,8 +100,15 @@ final class TimelineModel: ObservableObject {
         cursor = nil
         exhausted = false
         snapshot += 1
-        items = []
-        await load(reason)
+        let offline = source?.cachedOfflineItems() ?? []
+        if !offline.isEmpty {
+            items = offline
+            showingOfflineCache = true
+        } else {
+            items = []
+            showingOfflineCache = false
+        }
+        await load(reason, replaceOnSuccess: !offline.isEmpty)
         if let route = openOnLoad {
             openOnLoad = nil
             autoOpen = items.first { $0.isVideo == (route == .video) }
@@ -110,10 +120,10 @@ final class TimelineModel: ObservableObject {
 
     func loadMore(retry: Bool = false) async {
         guard !loading, !exhausted, retry || error == nil else { return }
-        await load(.more)
+        await load(.more, replaceOnSuccess: false)
     }
 
-    private func load(_ reason: TimelinePageReason) async {
+    private func load(_ reason: TimelinePageReason, replaceOnSuccess: Bool) async {
         guard let source else { return }
         loading = true
         error = nil
@@ -122,9 +132,14 @@ final class TimelineModel: ObservableObject {
         do {
             let page = try await source.page(cursor: cursor, reason: reason)
             guard mine == snapshot else { return }
-            items += page.items
+            if replaceOnSuccess {
+                items = page.items
+            } else {
+                items += page.items
+            }
             cursor = page.nextCursor
             exhausted = page.nextCursor == nil
+            showingOfflineCache = false
         } catch {
             guard mine == snapshot else { return }
             if items.isEmpty {

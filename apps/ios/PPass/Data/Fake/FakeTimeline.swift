@@ -15,8 +15,10 @@ final class FakeTimeline: TimelineSource {
             let age: TimeInterval = Double(i) * 86_400 * 2.1
             let id = String(format: "%064x", i + 1)
             let size = FakeImages.demoPhotoSize(seed: i + 1) ?? CGSize(width: 4032, height: 3024)
-            out.append(TimelineItem(id: id, takenAt: now.addingTimeInterval(-age), isVideo: i % 7 == 3,
-                                    width: Int(size.width), height: Int(size.height), bytes: 2_400_000, isMine: (i % 2 == 0) != flipMine))
+            let isVideo = i % 7 == 3
+            out.append(TimelineItem(id: id, takenAt: now.addingTimeInterval(-age), isVideo: isVideo,
+                                    width: Int(size.width), height: Int(size.height), bytes: 2_400_000, isMine: (i % 2 == 0) != flipMine,
+                                    durationMs: isVideo ? Int64((i + 1) * 12_000) : nil))
         }
         return out
     }()

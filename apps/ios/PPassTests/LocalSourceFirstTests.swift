@@ -290,7 +290,7 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertEqual(remoteSpy.thumbCalls, 0, "本机命中时 thumb.get 调用次数必须为 0")
         XCTAssertEqual(remoteSpy.ticketCalls, 0, "本机命中时 asset.blob_ticket 调用次数必须为 0")
         XCTAssertEqual(remoteSpy.fetchBlobCalls, 0, "本机命中时 fetchBlob 调用次数必须为 0")
-        XCTAssertEqual(reader.thumbCalls.map(\.maxPx), [256, 1024])
+        XCTAssertEqual(reader.thumbCalls.map(\.maxPx), [256, 1440])
         XCTAssertEqual(reader.thumbCalls.map(\.sourceVersion), [photoVersion, photoVersion])
     }
 

@@ -16,7 +16,7 @@ enum SettingsLayout {
         var route: SettingsScreen.Route? { self == .scope ? .bucket : nil }
     }
     enum Condition: Hashable {
-        case wifi, notifications, more
+        case wifi, notifications, cache, more
 
         var route: SettingsScreen.Route? { self == .more ? .more : nil }
     }
@@ -48,7 +48,7 @@ enum SettingsLayout {
 
     static let sections: [Group] = [.backup, .selection, .conditions]
     static let selectionRows: [Selection] = [.photos, .files]
-    static let conditionRows: [Condition] = [.wifi, .notifications, .more]
+    static let conditionRows: [Condition] = [.wifi, .notifications, .cache, .more]
 
     static func backupRows(autoRule: Bool) -> [Backup] {
         autoRule ? [.rule, .scope, .background] : [.rule]
