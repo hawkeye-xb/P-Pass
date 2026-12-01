@@ -377,3 +377,89 @@ pub(crate) fn spawn(exe: &Path, limits: &Limits) -> io::Result<IsolatedChild> {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::process::Command;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use super::app_container_sid;
+
+    const CHILD_ENV: &str = "PPF_WIN_AC_SID_CONC_CHILD";
+    const TEST_EXACT_NAME: &str = "isolated_windows::tests::app_container_sid_concurrent_processes";
+
+    fn call_sid_addr() -> usize {
+        let sid = app_container_sid().expect("真实 app_container_sid() 不应失败");
+        assert!(!sid.is_null(), "app_container_sid() 返回空 PSID");
+        sid as usize
+    }
+
+    #[test]
+    fn app_container_sid_concurrent_threads() {
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                call_sid_addr()
+            }));
+        }
+        let sids: Vec<usize> = handles
+            .into_iter()
+            .map(|h| h.join().expect("线程不应 panic"))
+            .collect();
+        let first = sids[0];
+        assert_ne!(first, 0);
+        for sid in sids {
+            assert_eq!(
+                sid, first,
+                "多线程并发调用 app_container_sid() 必须返回同一 SID"
+            );
+        }
+    }
+
+    #[test]
+    fn app_container_sid_concurrent_processes() {
+        if std::env::var_os(CHILD_ENV).as_deref() == Some(OsStr::new("1")) {
+            let first = call_sid_addr();
+            let second = call_sid_addr();
+            assert_eq!(
+                first, second,
+                "同进程重复调用 app_container_sid() 应命中同一 SID"
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("获取测试二进制路径失败");
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let exe = exe.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                Command::new(&exe)
+                    .args(["--exact", TEST_EXACT_NAME, "--nocapture"])
+                    .env(CHILD_ENV, "1")
+                    .output()
+                    .expect("拉起并发测试子进程失败")
+            }));
+        }
+        for (idx, h) in handles.into_iter().enumerate() {
+            let out = h.join().expect("子进程协调线程不应 panic");
+            assert!(
+                out.status.success(),
+                "并发子进程 #{idx} 失败 (status={}):\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_ne!(call_sid_addr(), 0);
+    }
+}

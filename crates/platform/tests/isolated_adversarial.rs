@@ -30,11 +30,14 @@ mod imp {
     use std::collections::HashMap;
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
     use platform::isolated::{spawn_isolated, Isolation, Limits};
 
     const CHILD_ENV: &str = "PPF_ISO_PROBE_CHILD";
+    const CHILD_NOOP_ENV: &str = "PPF_ISO_NOOP_CHILD";
+    const SPAWN_CONC_ENV: &str = "PPF_ISO_SPAWN_CONC";
 
     pub fn main() {
         // 自定义 harness 也要会答 libtest 的 `--list`（nextest 建测试清单时调用）。
@@ -47,9 +50,30 @@ mod imp {
         }
         if std::env::var_os(CHILD_ENV).is_some() {
             child();
+        } else if std::env::var_os(CHILD_NOOP_ENV).is_some() {
+            // 空载隔离子进程：立即退出 0，供多进程并发 spawn_isolated 回归使用。
+        } else if std::env::var_os(SPAWN_CONC_ENV).is_some() {
+            spawn_one_noop_isolated();
         } else {
             parent();
         }
+    }
+
+    fn spawn_one_noop_isolated() {
+        let exe = std::env::current_exe().unwrap();
+        std::env::set_var(CHILD_NOOP_ENV, "1");
+        let mut child = spawn_isolated(
+            &exe,
+            &Limits {
+                memory_bytes: 256 << 20,
+                win32k_lockdown: true,
+            },
+        )
+        .expect("并发子进程拉起 spawn_isolated 不应失败");
+        assert!(
+            child.wait().expect("等待隔离子进程退出失败"),
+            "空载隔离子进程应以状态 0 退出"
+        );
     }
 
     fn verdict<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
@@ -281,6 +305,33 @@ mod imp {
             assert!(v.starts_with("denied"), "{k} 应被拒绝，实际 {v}");
         }
         assert_eq!(got["pipe_bytes"], "1000", "管道应当可用");
+
+        // 多进程并发调用 spawn_isolated（#2164：覆盖 Windows AppContainer 首建竞态链路）。
+        let conc_n = 4;
+        let barrier = Arc::new(Barrier::new(conc_n));
+        let mut conc_handles = Vec::with_capacity(conc_n);
+        for _ in 0..conc_n {
+            let exe = exe.clone();
+            let b = Arc::clone(&barrier);
+            conc_handles.push(std::thread::spawn(move || {
+                b.wait();
+                std::process::Command::new(&exe)
+                    .env(SPAWN_CONC_ENV, "1")
+                    .output()
+                    .expect("拉起并发 spawn_isolated 子进程失败")
+            }));
+        }
+        for (idx, h) in conc_handles.into_iter().enumerate() {
+            let out = h.join().unwrap();
+            assert!(
+                out.status.success(),
+                "并发 spawn_isolated 子进程 #{idx} 失败 (status={}):\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
         println!("isolated_adversarial: all denied, pipe ok");
     }
 }
