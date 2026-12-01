@@ -35,6 +35,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-11-26 | [桌面端设备管理：已配对设备先断开再允许移除](2026-11-26-desktop-device-disconnect-before-remove.md) | 已采纳 |
 | 2026-11-28 | [桌面端注册只读缩略图自定义协议 `ppf-thumb` 并放行 CSP `img-src`](2026-11-28-desktop-thumb-protocol.md) | 已采纳 |
 | 2026-11-30 | [0.13 M1 终局底座技术方案（数据表、重复归属、1440 预览与公共相册权限）](2026-11-30-013-m1-foundation.md) | 已采纳 |
+| 2026-12-01 | [iOS 后台上传增强核心技术方案（夜间插电双通道与 iOS 26 `BGContinuedProcessingTask`）](2026-12-01-ios-background-continued-and-nightly-tasks.md) | 提议 |
 
 ## 写法
 
