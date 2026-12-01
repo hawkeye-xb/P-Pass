@@ -7,6 +7,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     private var appActive = false
     private var finishingTime = false
     private var backgroundTask = false
+    private var nightlyTask = false
     private var shortTask = false
     private var acquired = false
     private var lastStatus = LoopStatus()
@@ -20,7 +21,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         onLease = onChange
     }
 
-    private func open() -> Bool { appActive || finishingTime || backgroundTask || shortTask }
+    private func open() -> Bool { appActive || finishingTime || backgroundTask || nightlyTask || shortTask }
 
     /// App 的 scenePhase 变化（.active = true；.background / .inactive = false）。
     public func setAppActive(_ active: Bool) {
@@ -40,10 +41,16 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         finishingTime = open
     }
 
-    /// 系统给的 BGProcessingTask 窗口开始 / 结束。
+    /// 系统给的白天 BGProcessingTask 窗口开始 / 结束。
     public func setBackgroundTask(_ open: Bool) {
         lock.lock(); defer { lock.unlock() }
         backgroundTask = open
+    }
+
+    /// 系统给的夜间插电 BGProcessingTask（nightly）窗口开始 / 结束。
+    public func setNightlyTask(_ open: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        nightlyTask = open
     }
 
     /// 系统给的 BGAppRefreshTask 窗口（短任务）开始 / 结束。
@@ -55,13 +62,18 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     /// 除短任务外还开着哪些窗口（只给日志用，如 `[finishing]`）。
     public var openSourcesExceptShort: [String] {
         lock.lock(); defer { lock.unlock() }
-        return [appActive ? "foreground" : nil, finishingTime ? "finishing" : nil, backgroundTask ? "long" : nil].compactMap { $0 }
+        return [
+            appActive ? "foreground" : nil,
+            finishingTime ? "finishing" : nil,
+            backgroundTask ? "long" : nil,
+            nightlyTask ? "nightly" : nil,
+        ].compactMap { $0 }
     }
 
-    /// 只有短任务窗口开着、其他三种都没开：引擎不处理视频。
+    /// 只有短任务窗口开着、其他窗口都没开：引擎不处理视频。
     public var photosOnly: Bool {
         lock.lock(); defer { lock.unlock() }
-        return shortTask && !(appActive || finishingTime || backgroundTask)
+        return shortTask && !(appActive || finishingTime || backgroundTask || nightlyTask)
     }
 
     /// 是否有任何执行时间（[ExecutionLease.hasExecutionTime]：引擎收到到期信号时重读）。
@@ -156,9 +168,27 @@ public enum BackgroundRun {
         return true
     }
 
+    /// 夜间插电长任务跑法：独立窗口位 `nightlyTask`，即使与白天长任务临近/并发唤醒也不互相误关；
+    /// 单写者 `actor FlowEngine` 保证轮次串行执行、不双写账本或双开传输会话。
+    public static func runNightly(engine: FlowEngine, window: ExecutionWindow, scheduler: PlannedWakeScheduler) async -> Bool {
+        window.setNightlyTask(true)
+        await engine.trigger(.periodic)
+        await engine.awaitIdle()
+        window.setNightlyTask(false)
+        scheduler.didRun(.periodic)
+        let view = await engine.view
+        return view.waitReason != .executionBlocked
+    }
+
     /// 长任务到期：只关长任务自己并通知引擎；仅在所有窗口均已关闭时引擎才停（不在通知前预判以免竞态）。
     public static func expire(engine: FlowEngine, window: ExecutionWindow) async {
         window.setBackgroundTask(false)
+        await engine.onLeaseExpired()
+    }
+
+    /// 夜间插电长任务到期：只关夜间长任务自己并通知引擎；其他窗口仍开着时本轮不停。
+    public static func expireNightly(engine: FlowEngine, window: ExecutionWindow) async {
+        window.setNightlyTask(false)
         await engine.onLeaseExpired()
     }
 

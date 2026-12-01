@@ -6,6 +6,7 @@ import XCTest
 private struct NullSubmitter: BackgroundTaskSubmitter {
     func submit(_ spec: BackgroundTaskRequestSpec) throws {}
     func submitShort(earliestBeginDate: Date) throws {}
+    func cancel(identifier: String) {}
     func cancelAll() {}
 }
 

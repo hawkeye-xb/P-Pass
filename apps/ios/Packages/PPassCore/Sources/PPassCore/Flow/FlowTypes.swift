@@ -411,6 +411,8 @@ public protocol WakeScheduler: AnyObject, Sendable {
     func cancelUnreachableProbes()
     /// 条件不满足：带对应约束（Wi‑Fi / 电量）的一次性唤醒。
     func scheduleWhenConditionsMet(_ reason: WaitReason)
+    /// 同步待传积压状态：有积压时挂载夜间插电长任务，清零后取消多余夜间唤醒。
+    func setBacklog(_ hasBacklog: Bool)
 }
 
 // MARK: - 视图

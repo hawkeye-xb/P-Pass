@@ -16,6 +16,6 @@ let package = Package(
     targets: [
         .target(name: "PPassCore"),
         .target(name: "PPassBackgroundTasks", dependencies: ["PPassCore"]),
-        .testTarget(name: "PPassCoreTests", dependencies: ["PPassCore"]),
+        .testTarget(name: "PPassCoreTests", dependencies: ["PPassCore", "PPassBackgroundTasks"]),
     ]
 )

@@ -2,6 +2,10 @@
 import Foundation
 import XCTest
 @testable import PPassCore
+#if canImport(BackgroundTasks) && canImport(UIKit)
+import BackgroundTasks
+@testable import PPassBackgroundTasks
+#endif
 
 final class BackgroundSchedulingTests: XCTestCase {
     let t0 = Date(timeIntervalSince1970: 1_800_000_000)
@@ -98,6 +102,95 @@ final class BackgroundSchedulingTests: XCTestCase {
         w.setFinishingTime(false)
         XCTAssertFalse(w.isHeld())
     }
+
+    /// 夜间插电通道（#2203）：仅 `hasBacklog == true` 时生成 nightly 请求（requiresExternalPower/Network 恒为 true），
+    /// 且白天通道行为完全隔离（仅电量约束要求外部供电）。
+    func testNightlySpecTracksBacklogAndStaysIsolatedFromDaytimeChannel() {
+        XCTAssertNil(BackgroundWakePlanner.nightlySpec(BackgroundWakePlan(), now: t0))
+
+        let withBacklog = BackgroundWakePlan(probeRung: 0, probeAnchor: t0.timeIntervalSince1970, constraint: "WIFI", hasBacklog: true)
+        let nightly = BackgroundWakePlanner.nightlySpec(withBacklog, now: t0)
+        XCTAssertEqual(nightly?.identifier, "com.hawkeyexb.ppass.backup.nightly")
+        XCTAssertNil(nightly?.earliestBeginDate)
+        XCTAssertEqual(nightly?.requiresExternalPower, true)
+        XCTAssertEqual(nightly?.requiresNetworkConnectivity, true)
+        XCTAssertEqual(nightly?.reason, .periodic)
+
+        let daytimeWifi = BackgroundWakePlanner.next(withBacklog, now: t0)
+        XCTAssertEqual(daytimeWifi.identifier, "com.hawkeyexb.ppass.backup")
+        XCTAssertEqual(daytimeWifi.reason, .constraintsMet)
+        XCTAssertFalse(daytimeWifi.requiresExternalPower, "有积压也不能把白天 Wi-Fi 通道改成必须插电")
+
+        let daytimeProbe = BackgroundWakePlanner.next(BackgroundWakePlan(probeRung: 1, probeAnchor: t0.timeIntervalSince1970, hasBacklog: true), now: t0)
+        XCTAssertEqual(daytimeProbe.identifier, "com.hawkeyexb.ppass.backup")
+        XCTAssertFalse(daytimeProbe.requiresExternalPower, "白天探测梯保持不要求插电")
+
+        let daytimePeriodic = BackgroundWakePlanner.next(BackgroundWakePlan(hasBacklog: true), now: t0)
+        XCTAssertEqual(daytimePeriodic.identifier, "com.hawkeyexb.ppass.backup")
+        XCTAssertFalse(daytimePeriodic.requiresExternalPower, "白天 5h 周期兜底保持不要求插电")
+
+        let daytimeBattery = BackgroundWakePlanner.next(BackgroundWakePlan(constraint: "BATTERY", hasBacklog: true), now: t0)
+        XCTAssertTrue(daytimeBattery.requiresExternalPower, "白天仅电量约束要求插电")
+    }
+
+    /// 兼容旧版 `background-wakes.json`：缺少 `hasBacklog` 字段时解码成功且默认 `false`，不误挂 nightly。
+    func testLegacyWakePlanJsonWithoutHasBacklogDecodesAsFalse() throws {
+        let dir = TempDir()
+        let legacyJSON = #"{"probeRung":2,"probeAnchor":1800000000,"constraint":"WIFI"}"#
+        dir.write(PlannedWakeScheduler.fileName, legacyJSON)
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), now: { self.t0 })
+
+        let plan = scheduler.plan
+        XCTAssertEqual(plan.probeRung, 2)
+        XCTAssertEqual(plan.probeAnchor, 1_800_000_000)
+        XCTAssertEqual(plan.constraint, "WIFI")
+        XCTAssertFalse(plan.hasBacklog)
+
+        scheduler.ensureScheduled()
+        XCTAssertEqual(submitter.submitted.get().map(\.identifier), [BackgroundWakePlanner.identifier])
+    }
+
+    /// 积压驱动 nightly 提交、跨进程持久化、清零即撤销且后续不再重挂；stop() 全量撤单。
+    func testSchedulerSubmitsNightlyOnBacklogAndCancelsWhenCleared() {
+        let dir = TempDir()
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), now: { self.t0 })
+
+        scheduler.ensureScheduled()
+        XCTAssertEqual(submitter.submitted.get().map(\.identifier), [BackgroundWakePlanner.identifier])
+
+        scheduler.setBacklog(true)
+        XCTAssertTrue(scheduler.plan.hasBacklog)
+        let nightlySpecs = submitter.submitted.get().filter { $0.identifier == BackgroundWakePlanner.nightlyIdentifier }
+        XCTAssertEqual(nightlySpecs.count, 1)
+        XCTAssertEqual(nightlySpecs.first?.requiresExternalPower, true)
+        XCTAssertEqual(nightlySpecs.first?.requiresNetworkConnectivity, true)
+
+        // 重复 setBacklog(true) 幂等不刷盘不重提
+        scheduler.setBacklog(true)
+        XCTAssertEqual(submitter.submitted.get().filter { $0.identifier == BackgroundWakePlanner.nightlyIdentifier }.count, 1)
+
+        // 模拟后台新进程读回计划：ensureScheduled 同步重挂白天与 nightly 双通道
+        let reborn = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), now: { self.t0 })
+        XCTAssertTrue(reborn.plan.hasBacklog)
+        reborn.ensureScheduled()
+        XCTAssertEqual(submitter.submitted.get().suffix(2).map(\.identifier), [BackgroundWakePlanner.identifier, BackgroundWakePlanner.nightlyIdentifier])
+
+        // 积压清零：显式取消 nightly，后续 ensureScheduled / didRun 不再重挂 nightly
+        reborn.setBacklog(false)
+        XCTAssertFalse(reborn.plan.hasBacklog)
+        XCTAssertEqual(submitter.cancelledIdentifiers.get(), [BackgroundWakePlanner.nightlyIdentifier])
+        let beforeReschedule = submitter.submitted.get().count
+        reborn.ensureScheduled()
+        reborn.didRun(.periodic)
+        let afterSpecs = Array(submitter.submitted.get().dropFirst(beforeReschedule))
+        XCTAssertEqual(afterSpecs.map(\.identifier), [BackgroundWakePlanner.identifier, BackgroundWakePlanner.identifier])
+        XCTAssertFalse(afterSpecs.contains { $0.identifier == BackgroundWakePlanner.nightlyIdentifier })
+
+        reborn.stop()
+        XCTAssertEqual(submitter.cancels.get(), 1)
+    }
 }
 
 final class BackgroundRunTests: XCTestCase {
@@ -143,7 +236,180 @@ final class BackgroundRunTests: XCTestCase {
         let view = await rig.engine.view
         XCTAssertEqual(view.waitReason, .executionBlocked)
     }
+
+    /// 夜间插电任务跑完清积压：引擎待办清零自动撤销 nightly 且不再重挂；中途到期仍有积压时保留并重挂 nightly。
+    func testNightlyRunClearsBacklogAndCancelsNightlyWhileExpiryResubmitsNightly() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger())
+        let rig = try Rig(directory: dir, lease: window, scheduler: scheduler)
+        rig.photo(1, generation: 1)
+        rig.photo(2, generation: 2)
+        await rig.start()
+        XCTAssertTrue(scheduler.plan.hasBacklog, "有待传积压即持久化 hasBacklog 并挂起 nightly")
+        XCTAssertTrue(submitter.submitted.get().contains { $0.identifier == BackgroundWakePlanner.nightlyIdentifier && $0.requiresExternalPower })
+
+        // 第一次夜间唤醒在第一张卡住后到期：积压仍在，重挂 nightly
+        rig.delivery.hold.set(true)
+        let first = Task { await BackgroundRun.runNightly(engine: rig.engine, window: window, scheduler: scheduler) }
+        await eventually("nightly first delivery started") { rig.delivery.requests.get().count == 1 }
+        await BackgroundRun.expireNightly(engine: rig.engine, window: window)
+        let firstOk = await first.value
+        XCTAssertFalse(firstOk)
+        XCTAssertTrue(scheduler.plan.hasBacklog)
+        XCTAssertEqual(submitter.submitted.get().last?.identifier, BackgroundWakePlanner.nightlyIdentifier)
+
+        // 第二次夜间唤醒清空全部积压：撤销 nightly 且不再重挂
+        rig.delivery.hold.set(false)
+        let secondOk = await BackgroundRun.runNightly(engine: rig.engine, window: window, scheduler: scheduler)
+        XCTAssertTrue(secondOk)
+        XCTAssertEqual(Set(rig.delivery.deliveredIds), [1, 2])
+        XCTAssertFalse(scheduler.plan.hasBacklog)
+        XCTAssertTrue(submitter.cancelledIdentifiers.get().contains(BackgroundWakePlanner.nightlyIdentifier))
+        XCTAssertEqual(submitter.last?.identifier, BackgroundWakePlanner.identifier, "清零后 didRun 只重挂白天兜底，不重挂 nightly")
+        let countAfterClear = submitter.submitted.get().count
+        scheduler.ensureScheduled()
+        scheduler.didRun(.periodic)
+        let afterClear = Array(submitter.submitted.get().dropFirst(countAfterClear))
+        XCTAssertEqual(afterClear.map(\.identifier), [BackgroundWakePlanner.identifier, BackgroundWakePlanner.identifier], "清零后不再重挂 nightly")
+    }
+
+    /// 并发唤醒单写者串行：白天与夜间长任务同时被系统唤醒时，FlowEngine actor 保证每张只传一次、不双写账本；
+    /// 且白天先到期只关白天窗口位，夜间窗口继续把剩余照片传完。
+    func testConcurrentDaytimeAndNightlyWakesSerializeAndIsolateWindows() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger())
+        let rig = try Rig(directory: dir, lease: window, scheduler: scheduler)
+        rig.photo(1, generation: 1)
+        rig.photo(2, generation: 2)
+        await rig.start()
+        rig.delivery.hold.set(true)
+
+        let daytime = Task { await BackgroundRun.run(engine: rig.engine, window: window, scheduler: scheduler, reason: .periodic) }
+        await eventually("daytime started first delivery") { rig.delivery.requests.get().count == 1 }
+
+        let nightly = Task { await BackgroundRun.runNightly(engine: rig.engine, window: window, scheduler: scheduler) }
+        await eventually("nightly window opened") { window.openSourcesExceptShort.contains("nightly") }
+        XCTAssertEqual(rig.delivery.requests.get().count, 1, "单写者 actor 合并触发，不并发双开第二张传输")
+
+        // 白天任务先到期：只关白天窗口，夜间窗口仍开着，不打断在飞传输
+        await BackgroundRun.expire(engine: rig.engine, window: window)
+        XCTAssertTrue(window.hasExecutionTime, "夜间窗口位仍开着")
+        XCTAssertEqual(rig.delivery.cancelled.get().count, 0, "在飞传输不被误取消")
+
+        rig.delivery.release()
+        let (dayOk, nightOk) = await (daytime.value, nightly.value)
+        XCTAssertTrue(dayOk)
+        XCTAssertTrue(nightOk)
+        XCTAssertEqual(rig.delivery.deliveredIds.sorted(), [1, 2], "每张照片恰好确认一次，无重复传输")
+        XCTAssertEqual(rig.delivery.requests.get().count, 2)
+        XCTAssertFalse(window.hasExecutionTime)
+    }
+
+    /// 尊重用户暂停：暂停后撤销 nightly，恢复后若仍有积压重新挂起。
+    func testUserPauseClearsNightlyBacklogAndResumeRestoresIt() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        window.setAppActive(true)
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger())
+        let rig = try Rig(directory: dir, lease: window, scheduler: scheduler)
+        rig.photo(1, generation: 1)
+        rig.photo(2, generation: 2)
+        await rig.start()
+        XCTAssertTrue(scheduler.plan.hasBacklog)
+
+        rig.delivery.hold.set(true)
+        await rig.engine.trigger(.appForeground)
+        await eventually("foreground delivery started") { rig.delivery.requests.get().count == 1 }
+
+        let paused = await rig.engine.pause()
+        XCTAssertTrue(paused)
+        XCTAssertFalse(scheduler.plan.hasBacklog, "用户主动暂停时不再挂起夜间自动任务")
+        XCTAssertTrue(submitter.cancelledIdentifiers.get().contains(BackgroundWakePlanner.nightlyIdentifier))
+
+        let resumed = await rig.engine.resume()
+        XCTAssertTrue(resumed)
+        XCTAssertTrue(scheduler.plan.hasBacklog, "用户恢复且仍有积压时重新挂起夜间任务")
+        rig.delivery.release()
+        await rig.engine.awaitIdle()
+        XCTAssertFalse(scheduler.plan.hasBacklog, "恢复后全部传完再次清零")
+    }
 }
+
+#if canImport(BackgroundTasks) && canImport(UIKit)
+final class BackgroundTasksBridgeTests: XCTestCase {
+    /// PPassBackgroundTasks.register 必须一次性注册全部三个 identifier（refresh / backup / backup.nightly），不短路。
+    func testRegisterRegistersShortDaytimeAndNightlyIdentifiers() {
+        var registered: [String] = []
+        let ok = PPassBackgroundTasks.register(
+            registerHandler: { id, _ in
+                registered.append(id)
+                return true
+            },
+            logger: NoopLogger(),
+            target: { nil }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(
+            Set(registered),
+            Set([
+                BackgroundWakePlanner.shortTaskIdentifier,
+                BackgroundWakePlanner.identifier,
+                BackgroundWakePlanner.nightlyIdentifier,
+            ])
+        )
+
+        // 其中一个注册返回 false 时仍须把剩余 identifier 全部注册完，且总结果为 false。
+        var partial: [String] = []
+        let partialOK = PPassBackgroundTasks.register(
+            registerHandler: { id, _ in
+                partial.append(id)
+                return id != BackgroundWakePlanner.shortTaskIdentifier
+            },
+            logger: NoopLogger(),
+            target: { nil }
+        )
+        XCTAssertFalse(partialOK)
+        XCTAssertEqual(partial.count, 3)
+    }
+
+    /// BGTaskSubmitter 正确映射 nightly 请求属性并在 cancelAll() 中统一撤销含 nightly 的全部三个 identifier。
+    func testBGTaskSubmitterSubmitsNightlySpecAndCancelsAllThreeIdentifiers() throws {
+        let requests = Locked<[BGTaskRequest]>([])
+        let cancelled = Locked<[String]>([])
+        let submitter = BGTaskSubmitter(
+            submitRequest: { req in requests.update { $0.append(req) } },
+            cancelIdentifier: { id in cancelled.update { $0.append(id) } }
+        )
+
+        let nightly = try XCTUnwrap(BackgroundWakePlanner.nightlySpec(BackgroundWakePlan(hasBacklog: true), now: Date()))
+        try submitter.submit(nightly)
+        let submitted = try XCTUnwrap(requests.get().last as? BGProcessingTaskRequest)
+        XCTAssertEqual(submitted.identifier, "com.hawkeyexb.ppass.backup.nightly")
+        XCTAssertTrue(submitted.requiresExternalPower)
+        XCTAssertTrue(submitted.requiresNetworkConnectivity)
+        XCTAssertNil(submitted.earliestBeginDate)
+
+        submitter.cancel(identifier: BackgroundWakePlanner.nightlyIdentifier)
+        XCTAssertEqual(cancelled.get(), ["com.hawkeyexb.ppass.backup.nightly"])
+
+        cancelled.set([])
+        submitter.cancelAll()
+        XCTAssertEqual(
+            Set(cancelled.get()),
+            Set([
+                "com.hawkeyexb.ppass.backup",
+                "com.hawkeyexb.ppass.backup.nightly",
+                "com.hawkeyexb.ppass.refresh",
+            ])
+        )
+    }
+}
+#endif
 
 /// 短任务窗口（第 4 种执行窗口）：20 秒自收尾、只传照片。
 final class ShortTaskWindowTests: XCTestCase {
@@ -153,10 +419,10 @@ final class ShortTaskWindowTests: XCTestCase {
         w.setShortTask(true)
         XCTAssertTrue(w.photosOnly)
         XCTAssertTrue(w.hasExecutionTime)
-        for set in [{ w.setAppActive(true) }, { w.setFinishingTime(true) }, { w.setBackgroundTask(true) }] {
+        for set in [{ w.setAppActive(true) }, { w.setFinishingTime(true) }, { w.setBackgroundTask(true) }, { w.setNightlyTask(true) }] {
             set()
             XCTAssertFalse(w.photosOnly, "任一其他窗口开着就不是只传照片")
-            w.setAppActive(false); w.setFinishingTime(false); w.setBackgroundTask(false)
+            w.setAppActive(false); w.setFinishingTime(false); w.setBackgroundTask(false); w.setNightlyTask(false)
             XCTAssertTrue(w.photosOnly)
         }
         w.setShortTask(false)

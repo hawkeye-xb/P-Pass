@@ -6,6 +6,7 @@ import XCTest
 final class RecordingSubmitter: BackgroundTaskSubmitter, @unchecked Sendable {
     let submitted = Locked<[BackgroundTaskRequestSpec]>([])
     let shorts = Locked<[Date]>([])
+    let cancelledIdentifiers = Locked<[String]>([])
     let cancels = Locked(0)
     let refuse = Locked(false)
     struct Refused: Error {}
@@ -18,6 +19,10 @@ final class RecordingSubmitter: BackgroundTaskSubmitter, @unchecked Sendable {
     func submitShort(earliestBeginDate: Date) throws {
         if refuse.get() { throw Refused() }
         shorts.update { $0.append(earliestBeginDate) }
+    }
+
+    func cancel(identifier: String) {
+        cancelledIdentifiers.update { $0.append(identifier) }
     }
 
     func cancelAll() { cancels.update { $0 += 1 } }

@@ -7,6 +7,8 @@ public protocol BackgroundTaskSubmitter: Sendable {
     func submit(_ spec: BackgroundTaskRequestSpec) throws
     /// 短任务（BGAppRefreshTask）：同 identifier 再提交即替换。
     func submitShort(earliestBeginDate: Date) throws
+    /// 取消指定 identifier 的已挂起请求（例如积压清零后撤销夜间长任务）。
+    func cancel(identifier: String)
     func cancelAll()
 }
 
@@ -49,12 +51,30 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
             logger.log("background wakes: not paired; not submitting")
             return
         }
-        let spec = BackgroundWakePlanner.next(p, now: now())
+        let at = now()
+        let spec = BackgroundWakePlanner.next(p, now: at)
         do {
             try submitter.submit(spec)
             logger.log("background wakes: submitted \(spec.reason.rawValue) earliest=\(spec.earliestBeginDate.map { "\($0.timeIntervalSince1970)" } ?? "now") power=\(spec.requiresExternalPower)")
         } catch {
             logger.log("background wakes: submit refused (\(error)); only foreground catch-up will run")
+        }
+        resubmitNightly(p, at: at)
+    }
+
+    private func resubmitNightly(_ p: BackgroundWakePlan, at: Date) {
+        guard isPaired() else {
+            logger.log("background wakes: not paired; not submitting nightly")
+            return
+        }
+        guard let spec = BackgroundWakePlanner.nightlySpec(p, now: at) else {
+            return
+        }
+        do {
+            try submitter.submit(spec)
+            logger.log("background wakes: submitted nightly earliest=\(spec.earliestBeginDate.map { "\($0.timeIntervalSince1970)" } ?? "now") power=\(spec.requiresExternalPower)")
+        } catch {
+            logger.log("background wakes: nightly submit refused (\(error))")
         }
     }
 
@@ -108,5 +128,23 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
     public func scheduleWhenConditionsMet(_ reason: WaitReason) {
         guard reason == .wifi || reason == .battery else { return }
         update { $0.constraint = reason.rawValue }
+    }
+
+    public func setBacklog(_ hasBacklog: Bool) {
+        lock.lock()
+        var p = JSONFile.read(BackgroundWakePlan.self, url, logger: logger) ?? BackgroundWakePlan()
+        if p.hasBacklog == hasBacklog {
+            lock.unlock()
+            return
+        }
+        p.hasBacklog = hasBacklog
+        do { try JSONFile.write(p, url) } catch { logger.log("background wakes: write failed (\(error))") }
+        lock.unlock()
+        if hasBacklog {
+            resubmitNightly(p, at: now())
+        } else {
+            submitter.cancel(identifier: BackgroundWakePlanner.nightlyIdentifier)
+            logger.log("background wakes: backlog cleared; cancelled nightly")
+        }
     }
 }
