@@ -40,7 +40,8 @@
   import WizardWindows from "./WizardWindows.svelte";
   import PhotoThumb from "./lib/PhotoThumb.svelte";
   import PhotoAlbums from "./lib/PhotoAlbums.svelte";
-  import AlbumPicker from "./lib/AlbumPicker.svelte";
+  import PhotoViewer from "./lib/PhotoViewer.svelte";
+  import AddToAlbumDialog from "./lib/AddToAlbumDialog.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Card } from "$lib/components/ui/card";
   import { Dialog } from "$lib/components/ui/dialog";
@@ -82,20 +83,7 @@
   import { formatBytes, diskUsedPercent } from "./lib/formatBytes.js";
   import { externalDeleteNotice } from "./lib/externalDelete.js";
   import { auditActorParts, auditText, auditWho } from "./auditProjection.js";
-  import {
-    loadVideoViewer,
-    loadVideoThumbnail,
-    handleVideoError,
-    handleVideoLoadedMetadata,
-  } from "./lib/viewerVideo.js";
-  import { createImageViewer } from "./lib/viewerImage.js";
-  import { formatVideoDuration, resolveSourceDeviceNames } from "./lib/mediaMeta.js";
-  import {
-    createViewerZoom,
-    VIEWER_MAX_SCALE,
-    VIEWER_MIN_SCALE,
-    viewerShortcutAction,
-  } from "./lib/viewerZoom.js";
+  import { formatVideoDuration } from "./lib/mediaMeta.js";
   import { t, errText, errMessage, errCodeLine, errKey, offersServiceRestart, getLocale, readLangPref, applyLangPref } from "./lib/i18n.js";
 
   // icon 仅在 <1080px 收起态显示，展开态只显示 label。
@@ -1153,28 +1141,11 @@
   const PHOTOS_PAGE_SIZE = 60;
   let photoDevice = $state("");
   let albumsRevision = $state(0);
-  let albumPickerOpen = $state(false);
+  let addToAlbumHashes = $state(null);
   let viewerAlbum = $state(null);
   let viewerRemovingFromAlbum = $state(false);
   let viewerList = $state([]);
-  let viewerSourceDevices = $state(null);
-  let viewerZoomScale = $state(VIEWER_MIN_SCALE);
-  let viewerViewportEl = $state(null);
-  let viewerImgEl = $state(null);
-  let viewerZoom = null;
   let photos = $state([]);
-
-  const viewerIndex = $derived(
-    photoViewer ? viewerList.findIndex((it) => it.hash === photoViewer.hash) : -1
-  );
-  const viewerHasPrev = $derived(viewerIndex > 0);
-  const viewerHasNext = $derived(viewerIndex >= 0 && viewerIndex < viewerList.length - 1);
-  const viewerSourceNames = $derived(
-    resolveSourceDeviceNames(photoViewer, viewerSourceDevices, devices)
-  );
-  const viewerImageActive = $derived(
-    Boolean(photoViewer && !viewerVideoSrc && (imageFrame?.src || viewerSrc))
-  );
 
   function openPhotoViewer(item, album = null, list = null) {
     viewerAlbum = album?.kind === "shared" ? album : null;
@@ -1186,34 +1157,17 @@
     photoViewer = null;
     viewerAlbum = null;
     viewerList = [];
+    addToAlbumHashes = null;
   }
 
-  function stepPhotoViewer(delta) {
-    if (viewerIndex < 0) return;
-    const next = viewerList[viewerIndex + delta];
-    if (next) photoViewer = next;
-  }
-
-  function onViewerKeydown(event) {
-    if (!photoViewer) return;
-    const action = viewerShortcutAction(event);
-    if (!action) return;
-    if (action === "prev" && viewerHasPrev) {
-      event.preventDefault();
-      stepPhotoViewer(-1);
-    } else if (action === "next" && viewerHasNext) {
-      event.preventDefault();
-      stepPhotoViewer(1);
-    } else if (action === "zoom-in" && viewerZoom) {
-      event.preventDefault();
-      viewerZoom.zoomIn();
-    } else if (action === "zoom-out" && viewerZoom) {
-      event.preventDefault();
-      viewerZoom.zoomOut();
-    } else if (action === "reset" && viewerZoom) {
-      event.preventDefault();
-      viewerZoom.reset();
+  function openAddToAlbum(hashes) {
+    if (Array.isArray(hashes) && hashes.length > 0) {
+      addToAlbumHashes = hashes;
     }
+  }
+
+  function closeAddToAlbum() {
+    addToAlbumHashes = null;
   }
 
   async function removeViewerPhotoFromAlbum() {
@@ -1254,9 +1208,13 @@
     flashMessage(t("ui.album_snapshot_pending"), "warning");
   }
 
-  function onAlbumAdded(added) {
+  function onAlbumAdded({ added = 0, albumName = "" } = {}) {
     albumsRevision++;
-    flashMessage(t(added ? "ui.album_added" : "ui.album_already_added"));
+    if (added > 0) {
+      flashMessage(t("ui.album_added", { name: albumName }));
+    } else {
+      flashMessage(t("ui.album_already_added"));
+    }
   }
   let photosNext = $state(null);
   let photosLoading = $state(false);
@@ -1264,14 +1222,6 @@
   let photosGen = 0; // 代际比较：防止 resetPhotosWall 前发出的过期请求写回
   let sentinelEl = $state(null);
   let photoViewer = $state(null);
-  let viewerSrc = $state(null);
-  let imageFrame = $state.raw(null);
-  let imageViewer;
-  let viewerHasOriginal = $state(false);
-  let viewerVideoSrc = $state(null);
-  let viewerFailed = $state(false);
-  let viewerVideoGen = 0; // 不可变代际快照，防迟到 video 错误覆盖新 viewer
-  let viewerVideoToken = $state(null);
 
   async function loadPhotosPage() {
     if (photosLoading || !photosNext) return;
@@ -1365,150 +1315,17 @@
     );
   }
 
-  $effect(() => {
-    const v = photoViewer;
-    viewerSrc = null;
-    imageFrame = null;
-    albumPickerOpen = false;
-    viewerHasOriginal = false;
-    viewerSourceDevices = null;
-    viewerZoomScale = VIEWER_MIN_SCALE;
-    viewerVideoSrc = null;
-    viewerVideoToken = null;
-    viewerFailed = false;
-    if (!v) return;
-    let cancelled = false;
-    const isCancelled = () => cancelled;
-    const isVideo = String(v.media_type || "").startsWith("video");
-    if (isVideo) {
-      viewerVideoGen += 1;
-      viewerVideoToken = { gen: viewerVideoGen, hash: v.hash };
-    }
-
-    call("asset.path", { hash: v.hash }).then((result) => {
-      if (cancelled) return;
-      if (!isVideo) viewerHasOriginal = !!result?.path;
-      if (Array.isArray(result?.source_devices)) {
-        viewerSourceDevices = result.source_devices;
-      }
-    }).catch(() => {});
-
-    if (isVideo) {
-      (async () => {
-        const r = await loadVideoViewer(
-          { invoke, call, convertFileSrc, isCancelled },
-          { hash: v.hash }
-        );
-        if (isCancelled()) return;
-        if (r.kind === "video") {
-          viewerHasOriginal = true;
-          viewerVideoSrc = r.src;
-        } else if (r.kind === "thumb") {
-          viewerSrc = r.src;
-        } else {
-          viewerFailed = true;
-        }
-      })();
-    } else {
-      imageViewer = createImageViewer({
-        call,
-        convertFileSrc,
-        onChange: (frame) => { imageFrame = frame; },
-        scheduleRetry: (ms, retry) => {
-          const timer = setTimeout(retry, ms);
-          return () => clearTimeout(timer);
-        },
-      }, v.hash);
-      imageViewer.load();
-    }
-    return () => {
-      cancelled = true;
-      imageViewer?.dispose();
-      imageViewer = null;
-    };
-  });
-
-  $effect(() => {
-    const img = viewerImgEl;
-    const viewport = viewerViewportEl;
-    if (!photoViewer || !img || viewerVideoSrc) {
-      viewerZoomScale = VIEWER_MIN_SCALE;
-      return;
-    }
-    const ctrl = createViewerZoom(img, {
-      viewportEl: viewport,
-      onScaleChange: (s) => {
-        viewerZoomScale = s;
-      },
-    });
-    viewerZoom = ctrl;
-    return () => {
-      ctrl.dispose();
-      if (viewerZoom === ctrl) viewerZoom = null;
-    };
-  });
-
   async function originalAction(command, errorKey) {
-    if (!viewerHasOriginal || !photoViewer) return;
+    if (!photoViewer) return;
     try {
       await invoke(command, { hash: photoViewer.hash });
     } catch (e) {
       flashError(e, errorKey);
     }
   }
-
-  function applyVideoFallbackOutcome(out) {
-    if (out === "ignored" || out.kind !== "applied") return;
-    const r = out.result;
-    if (r.kind === "thumb") {
-      viewerVideoSrc = null;
-      viewerSrc = r.src;
-    } else {
-      viewerFailed = true;
-    }
-  }
-
-  function readVideoToken(el) {
-    const rawGen = el?.dataset?.videoGen;
-    const gen = rawGen != null ? Number(rawGen) : NaN;
-    const hash = el?.dataset?.videoHash;
-    if (!Number.isInteger(gen) || !hash) return null;
-    return { gen, hash };
-  }
-
-  async function onVideoError(event) {
-    const token = readVideoToken(event?.currentTarget);
-    if (!token) return;
-    const isActive = () =>
-      viewerVideoToken?.gen === token.gen && viewerVideoToken?.hash === token.hash;
-    const out = await handleVideoError({
-      token,
-      isActive,
-      loadThumb: (h) => loadVideoThumbnail({ call, isCancelled: () => false }, { hash: h }),
-    });
-    applyVideoFallbackOutcome(out);
-  }
-
-  async function onVideoLoadedMetadata(event) {
-    const el = event?.currentTarget;
-    const token = readVideoToken(el);
-    if (!token) return;
-    const isActive = () =>
-      viewerVideoToken?.gen === token.gen && viewerVideoToken?.hash === token.hash;
-    const out = await handleVideoLoadedMetadata({
-      token,
-      videoWidth: Number(el?.videoWidth) || 0,
-      videoHeight: Number(el?.videoHeight) || 0,
-      isActive,
-      loadThumb: (h) => loadVideoThumbnail({ call, isCancelled: () => false }, { hash: h }),
-    });
-    applyVideoFallbackOutcome(out);
-  }
 </script>
 
 <Toaster position="top-right" />
-
-<svelte:window onkeydown={onViewerKeydown} />
 
 {#if wizard?.show_wizard}
   <div class="titlebar-drag-region wizard-titlebar-drag-region" aria-hidden="true"></div>
@@ -2322,102 +2139,35 @@
         {/each}
       </div>
     </Dialog>
-    <Dialog
-      open={!!photoViewer}
+    <PhotoViewer
+      item={photoViewer}
+      album={viewerAlbum}
+      list={viewerList}
+      {devices}
+      removingFromAlbum={viewerRemovingFromAlbum}
+      suspended={!!addToAlbumHashes?.length}
+      {call}
+      {invoke}
+      {convertFileSrc}
+      {photoName}
+      formatExactTime={exactTime}
       onClose={closePhotoViewer}
-      class="max-h-[94vh] w-[min(88vw,880px)] overflow-y-auto"
-      ariaLabel={photoName(photoViewer) || t("ui.photo_view_large")}
-    >
-      <div class="photo-viewer-wrap" bind:this={viewerViewportEl} data-testid="photo-viewer-stage">
-            {#if viewerVideoSrc}
-              <!-- {#key viewerVideoToken.gen} 确保每次打开换新 DOM，使旧元素异步错误保持旧代快照。 -->
-              {#key viewerVideoToken.gen}
-                <video
-                  class="photo-viewer-video"
-                  src={viewerVideoSrc}
-                  controls
-                  muted
-                  data-video-gen={viewerVideoToken.gen}
-                  data-video-hash={viewerVideoToken.hash}
-                  onloadedmetadata={onVideoLoadedMetadata}
-                  onerror={onVideoError}></video>
-              {/key}
-            {:else if imageFrame?.src}
-              {#key imageFrame}
-                {@const frame = imageFrame}
-                <img class="photo-viewer-img" src={frame.src} alt={photoName(photoViewer)}
-                  bind:this={viewerImgEl}
-                  onerror={() => imageViewer?.onError(frame)} />
-              {/key}
-            {:else if viewerSrc}
-              <img class="photo-viewer-img" src={viewerSrc} alt={photoName(photoViewer)}
-                bind:this={viewerImgEl}
-                onerror={() => { viewerSrc = null; viewerFailed = true; }} />
-            {:else if viewerFailed || imageFrame?.kind === "failed"}
-              <div class="photo-viewer-loading">{t(viewerFailed ? "ui.video_load_failed" : "ui.photo_load_failed")}</div>
-            {:else}
-              <div class="photo-viewer-loading">{t("ui.loading")}</div>
-            {/if}
-          </div>
-      {#if viewerImageActive || viewerList.length > 1}
-        <div class="mt-[10px] flex flex-wrap items-center justify-between gap-2" data-testid="photo-viewer-controls">
-          <div class="flex items-center gap-1.5">
-            {#if viewerList.length > 1}
-              <Button variant="secondary" size="compact" onclick={() => stepPhotoViewer(-1)} disabled={!viewerHasPrev} aria-label={t("ui.photo_prev")}>
-                {t("ui.photo_prev")}
-              </Button>
-              <Button variant="secondary" size="compact" onclick={() => stepPhotoViewer(1)} disabled={!viewerHasNext} aria-label={t("ui.photo_next")}>
-                {t("ui.photo_next")}
-              </Button>
-            {/if}
-          </div>
-          {#if viewerImageActive}
-            <div class="flex items-center gap-1.5">
-              <Button variant="secondary" size="compact" onclick={() => viewerZoom?.zoomOut()} disabled={viewerZoomScale <= VIEWER_MIN_SCALE} aria-label={t("ui.photo_zoom_out")}>
-                {t("ui.photo_zoom_out")}
-              </Button>
-              <span class="min-w-[46px] text-center font-mono text-[12px] text-ink-60 tabular-nums" data-testid="photo-zoom-scale">
-                {Math.round(viewerZoomScale * 100)}%
-              </span>
-              <Button variant="secondary" size="compact" onclick={() => viewerZoom?.zoomIn()} disabled={viewerZoomScale >= VIEWER_MAX_SCALE} aria-label={t("ui.photo_zoom_in")}>
-                {t("ui.photo_zoom_in")}
-              </Button>
-              <Button variant="secondary" size="compact" onclick={() => viewerZoom?.reset()} disabled={viewerZoomScale <= VIEWER_MIN_SCALE} aria-label={t("ui.photo_zoom_reset")}>
-                {t("ui.photo_zoom_reset")}
-              </Button>
-            </div>
-          {/if}
-        </div>
-      {/if}
-      {#if photoViewer && viewerSourceNames.length > 0}
-        <p class="mt-[10px] mb-0 text-left text-[13px] text-ink-60" data-testid="photo-viewer-sources">
-          {t("ui.photo_backup_sources", { names: viewerSourceNames.join(t("ui.list_separator")) })}
-        </p>
-      {/if}
-      {#if albumPickerOpen && photoViewer}
-        <AlbumPicker {call} {devices} hash={photoViewer.hash} revision={albumsRevision}
-          onWarning={warnAlbumSnapshot} onAdded={onAlbumAdded} onClose={() => { albumPickerOpen = false; }} />
-      {/if}
-      <div class="modal-actions mt-[14px] flex-wrap">
-        {#if photoViewer?.media_type !== "video"}
-          <Button variant="secondary" onclick={() => originalAction("open_asset", "ui.photo_open_original_failed")} disabled={!viewerHasOriginal}>
-            {t("ui.photo_open_original")}
-          </Button>
-        {/if}
-        {#if !albumPickerOpen}
-          <Button variant="secondary" onclick={() => { albumPickerOpen = true; }}>{t("ui.album_add_action")}</Button>
-        {/if}
-        {#if viewerAlbum?.kind === "shared"}
-          <Button variant="danger" onclick={removeViewerPhotoFromAlbum} disabled={viewerRemovingFromAlbum}>
-            {t("ui.album_remove_item")}
-          </Button>
-        {/if}
-        <Button variant="secondary" onclick={() => originalAction("reveal_asset", "ui.reveal_failed")} disabled={!viewerHasOriginal}>
-          {t("ui.photos_open_in_finder")}
-        </Button>
-        <Button onclick={closePhotoViewer}>{t("ui.close")}</Button>
-      </div>
-    </Dialog>
+      onSelectItem={(next) => { photoViewer = next; }}
+      onAddToAlbum={openAddToAlbum}
+      onOriginalAction={originalAction}
+      onRemoveFromAlbum={removeViewerPhotoFromAlbum}
+    />
+    <AddToAlbumDialog
+      open={!!addToAlbumHashes?.length}
+      hashes={addToAlbumHashes ?? []}
+      {call}
+      {devices}
+      revision={albumsRevision}
+      serviceEpoch={thumbServiceEpoch}
+      onClose={closeAddToAlbum}
+      onAdded={onAlbumAdded}
+      onWarning={warnAlbumSnapshot}
+    />
   </div>
   {#if relocLock}
     <div class="relocate-lock" data-testid="relocate-lock">
@@ -2733,33 +2483,6 @@
     font-size: 13px;
     margin: 10px 0 0;
     line-height: 1.6;
-  }
-
-  .photo-viewer-wrap {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    min-height: 260px;
-    max-height: 70vh;
-    overflow: hidden;
-    background: #14100c;
-    border-radius: var(--pp-radius-control-sm, 6px);
-  }
-  .photo-viewer-img {
-    max-width: 100%;
-    max-height: 70vh;
-    object-fit: contain;
-  }
-  .photo-viewer-video {
-    max-width: 100%;
-    max-height: 70vh;
-    width: 100%;
-    outline: none;
-  }
-  .photo-viewer-loading {
-    color: #cbbfa8;
-    padding: 40px;
-    font-size: 13px;
   }
 
   /* 媒体查询放在 <style> 最末尾，保证层叠顺序下覆盖同优先级无条件规则。 */

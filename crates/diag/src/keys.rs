@@ -204,6 +204,14 @@ msg_keys! {
     UI_PHOTO_ZOOM_RESET => "ui.photo_zoom_reset",
     UI_PHOTO_PREV => "ui.photo_prev",
     UI_PHOTO_NEXT => "ui.photo_next",
+    UI_PHOTO_MORE_ACTIONS => "ui.photo_more_actions",
+    UI_PHOTO_DETAILS => "ui.photo_details",
+    UI_PHOTO_DETAILS_TAKEN => "ui.photo_details_taken",
+    UI_PHOTO_DETAILS_TYPE => "ui.photo_details_type",
+    UI_PHOTO_DETAILS_PHOTO => "ui.photo_details_photo",
+    UI_PHOTO_DETAILS_VIDEO => "ui.photo_details_video",
+    UI_PHOTO_DETAILS_DURATION => "ui.photo_details_duration",
+    UI_PHOTO_DETAILS_PATH => "ui.photo_details_path",
     UI_LIST_SEPARATOR => "ui.list_separator",
     UI_ALBUM_SHARED => "ui.album_shared",
     UI_ALBUM_SHARED_LABEL => "ui.album_shared_label",
@@ -228,8 +236,7 @@ msg_keys! {
     UI_ALBUM_WRITE_FAILED => "ui.album_write_failed",
     UI_ALBUM_SNAPSHOT_PENDING => "ui.album_snapshot_pending",
     UI_ALBUM_ADD_ACTION => "ui.album_add_action",
-    UI_ALBUM_CHOOSE => "ui.album_choose",
-    UI_ALBUM_ADD => "ui.album_add",
+    UI_ALBUM_ADD_SELECTED_COUNT => "ui.album_add_selected_count",
     UI_ALBUM_PICKER_CANCEL => "ui.album_picker_cancel",
     UI_ALBUM_PICKER_EMPTY => "ui.album_picker_empty",
     UI_ALBUM_ADDED => "ui.album_added",
@@ -682,6 +689,14 @@ mod tests {
             UI_PHOTO_OPEN_ORIGINAL,
             UI_PHOTO_OPEN_ORIGINAL_FAILED,
             UI_PHOTO_LOAD_FAILED,
+            UI_PHOTO_MORE_ACTIONS,
+            UI_PHOTO_DETAILS,
+            UI_PHOTO_DETAILS_TAKEN,
+            UI_PHOTO_DETAILS_TYPE,
+            UI_PHOTO_DETAILS_PHOTO,
+            UI_PHOTO_DETAILS_VIDEO,
+            UI_PHOTO_DETAILS_DURATION,
+            UI_PHOTO_DETAILS_PATH,
             UI_ALBUM_SHARED,
             UI_ALBUM_SHARED_LABEL,
             UI_ALBUM_SOURCE,
@@ -705,8 +720,7 @@ mod tests {
             UI_ALBUM_WRITE_FAILED,
             UI_ALBUM_SNAPSHOT_PENDING,
             UI_ALBUM_ADD_ACTION,
-            UI_ALBUM_CHOOSE,
-            UI_ALBUM_ADD,
+            UI_ALBUM_ADD_SELECTED_COUNT,
             UI_ALBUM_PICKER_CANCEL,
             UI_ALBUM_PICKER_EMPTY,
             UI_ALBUM_ADDED,
@@ -982,7 +996,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 429);
+        assert_eq!(ALL.len(), 436);
     }
 
     #[test]

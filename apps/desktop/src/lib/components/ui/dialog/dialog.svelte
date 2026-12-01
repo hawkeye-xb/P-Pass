@@ -21,6 +21,7 @@
 		closeLabel = undefined,
 		ariaLabel = undefined,
 		ariaLabelledby = undefined,
+		fullscreen = false,
 		class: className,
 		children,
 	}: {
@@ -32,6 +33,8 @@
 		ariaLabel?: string;
 		/** 弹窗的无障碍名（aria-labelledby），指向面板内标题元素的 id。 */
 		ariaLabelledby?: string;
+		/** 全屏暗色沉浸容器（如大图查看器），去掉居中白底圆角壳。 */
+		fullscreen?: boolean;
 		class?: string;
 		children?: Snippet;
 	} = $props();
@@ -98,13 +101,16 @@
 	});
 
 	function onKeydown(e: KeyboardEvent) {
-		if (!open) return;
+		if (!open || !panel) return;
+		// 多弹窗叠加时仅栈顶弹窗响应 Esc 与 Tab，避免一次 Esc 同时关掉底层查看器。
+		if (openDialogs[openDialogs.length - 1]?.panel !== panel) return;
 		if (onClose && e.key === "Escape") {
+			if (e.defaultPrevented) return;
 			e.preventDefault();
 			onClose();
 			return;
 		}
-		if (e.key !== "Tab" || !panel) return;
+		if (e.key !== "Tab") return;
 		const items = focusables();
 		if (items.length === 0) {
 			e.preventDefault();
@@ -130,8 +136,11 @@
 {#if open}
 	<div
 		bind:this={backdrop}
-		class="fixed inset-0 z-50 flex items-center justify-center bg-ink/45"
-		onclick={onClose}
+		class={cn(
+			"fixed inset-0 z-50 flex items-center justify-center",
+			fullscreen ? "bg-surface-dark" : "bg-ink/45",
+		)}
+		onclick={fullscreen ? undefined : onClose}
 	>
 		<div
 			bind:this={panel}
@@ -141,7 +150,9 @@
 			aria-labelledby={ariaLabelledby}
 			tabindex="-1"
 			class={cn(
-				"relative outline-none w-[420px] max-w-[92vw] rounded-xl bg-paper px-[30px] pt-[26px] pb-[22px] text-center shadow-[0_18px_50px_rgba(0,0,0,0.28)]",
+				fullscreen
+					? "relative outline-none flex h-full w-full flex-col bg-surface-dark text-paper"
+					: "relative outline-none w-[420px] max-w-[92vw] rounded-xl bg-paper px-[30px] pt-[26px] pb-[22px] text-center shadow-[0_18px_50px_rgba(0,0,0,0.28)]",
 				className,
 			)}
 			onclick={(e) => e.stopPropagation()}

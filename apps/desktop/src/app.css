@@ -110,6 +110,9 @@
 #app .wizard-shell {
   padding-top: 44px;
 }
+#app.macos-overlay-titlebar .photo-viewer-topbar {
+  padding-top: 36px;
+}
 
 /* 顶部透明拖拽区，非 macOS Overlay 时 display:none 避免改变鼠标语义。 */
 .titlebar-drag-region {

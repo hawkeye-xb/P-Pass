@@ -202,4 +202,34 @@ describe("dialog 焦点管理", () => {
     await rerender({ open: false });
     expect(document.activeElement).toBe(main);
   });
+
+  it("双弹窗叠层时按 Esc 仅关闭栈顶弹窗，底层弹窗保持打开", async () => {
+    opener();
+    const closeBottom = vi.fn();
+    const closeTop = vi.fn();
+    render(Dialog, {
+      open: true,
+      fullscreen: true,
+      onClose: closeBottom,
+      children: body('<button id="bottom-btn">底层</button>'),
+    });
+    await Promise.resolve();
+    const bottomPanel = document.querySelector('[role="dialog"]');
+    expect(bottomPanel.className).toContain("bg-surface-dark");
+    expect(bottomPanel.className).not.toContain("bg-paper");
+
+    render(Dialog, {
+      open: true,
+      onClose: closeTop,
+      children: body('<button id="top-btn">顶层</button>'),
+    });
+    await Promise.resolve();
+
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+    );
+    await Promise.resolve();
+    expect(closeTop).toHaveBeenCalledTimes(1);
+    expect(closeBottom).not.toHaveBeenCalled();
+  });
 });
