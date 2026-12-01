@@ -1079,7 +1079,7 @@ impl FlowDelivery {
                     &hash,
                     &rebound.node_id,
                     &rebound.file_name,
-                    &source_hint_for_grant(&rebound),
+                    &source_hint_for_grant(&rebound, request.source_album.as_deref()),
                 )
                 .await
                 .map_err(|e| self.ingest_failure(&e))?;
@@ -1129,7 +1129,10 @@ impl FlowDelivery {
         // completed item at the same queue sequence.
         let stored = self.matching_grant(&grant).await?;
         if durable {
-            if let Some(reply) = self.try_complete_without_fetch(peer, &stored).await? {
+            if let Some(reply) = self
+                .try_complete_without_fetch(peer, &stored, request.source_album.as_deref())
+                .await?
+            {
                 return Ok(reply);
             }
             // 原图在 `has_durable_copy` 后、单事务完成前已被外部删除：补做空间准入（拒绝则撤销刚写的 active grant），
@@ -1174,11 +1177,16 @@ impl FlowDelivery {
         &self,
         peer: NodeId,
         grant: &FlowGrant,
+        source_album: Option<&str>,
     ) -> Result<Option<FlowStatusReply>, DeliveryError> {
         let receipt_id = receipt_id()?;
         match self
             .ingestor
-            .complete_duplicate_flow_grant(grant, &receipt_id, &source_hint_for_grant(grant))
+            .complete_duplicate_flow_grant(
+                grant,
+                &receipt_id,
+                &source_hint_for_grant(grant, source_album),
+            )
             .await
             .map_err(|e| self.ingest_failure(&e))?
         {
@@ -1323,7 +1331,11 @@ impl FlowDelivery {
                         .await
                         .map_err(|e| self.ingest_failure(&e))?
                         && self
-                            .try_complete_without_fetch(peer, grant)
+                            .try_complete_without_fetch(
+                                peer,
+                                grant,
+                                request.source_album.as_deref(),
+                            )
                             .await?
                             .is_some()
                     {
@@ -1492,7 +1504,7 @@ impl FlowDelivery {
                     // that is only ever needed once, at this ingest call.
                     capture_at_ms_hint: Some(request.capture_at_ms),
                 },
-                &source_hint_for_grant(grant),
+                &source_hint_for_grant(grant, request.source_album.as_deref()),
             )
             .await
         {
@@ -2328,15 +2340,23 @@ fn storage_error(error: storage::StorageError) -> DeliveryError {
     DeliveryError::Storage(error.to_string())
 }
 
-fn source_hint_for_grant(grant: &FlowGrant) -> core_index::SourceHint {
+fn source_hint_for_grant(grant: &FlowGrant, source_album: Option<&str>) -> core_index::SourceHint {
     let kind = if grant.source == "picked" {
         "picked"
     } else {
         "library"
     };
+    let album = if kind == "picked" {
+        None
+    } else {
+        source_album
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     core_index::SourceHint {
         source_kind: Some(kind.to_string()),
-        source_album: None,
+        source_album: album,
     }
 }
 

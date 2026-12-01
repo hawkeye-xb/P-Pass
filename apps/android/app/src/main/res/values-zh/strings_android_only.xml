@@ -98,7 +98,6 @@
     <string name="about_open_link_failed">手机上没有能打开这个链接的应用。</string>
     <!-- #2174 离线预览缓存与设置页清理入口（Android 端） -->
     <string name="photos_offline_cached_hint">正在浏览离线图库，连上电脑后自动刷新</string>
-    <string name="settings_cache_usage_label">预览缓存</string>
     <string name="settings_cache_clear_action">清理缓存</string>
     <string name="settings_cache_cleared_notice">已清理缓存</string>
     <!-- #2177 3 Tab、公共与我的相册协作、多选批量操作、详情三态来源与 #248 合并提示 -->

@@ -3320,3 +3320,93 @@ async fn second_device_dedup_offer_records_asset_source_without_creating_second_
     let meta = std::fs::symlink_metadata(&primary_path).unwrap();
     assert!(meta.file_type().is_file() && !meta.file_type().is_symlink());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flow_offer_propagates_source_album_into_source_albums_for_fresh_and_duplicate_paths() {
+    let root = tempdir().unwrap();
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_blobs = Arc::new(provider_blobs);
+    let source = root.path().join("source.jpg");
+    std::fs::write(&source, b"source album propagation fixture 2188").unwrap();
+    let hash = *blake3::hash(b"source album propagation fixture 2188").as_bytes();
+    provider_blobs.import(hash, &source).await.unwrap();
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let db = paired_db("epoch-2188", provider_transport.node_id()).await;
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
+    let ticket = provider_transport.local_addr().to_string();
+
+    let mut req = request("epoch-2188", "lease-2188", hash, ticket.clone());
+    req.source_album = Some("Camera".into());
+    delivery
+        .offer(provider_transport.node_id(), &req)
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let reply = delivery
+            .status(
+                provider_transport.node_id(),
+                &tuple_ref("epoch-2188", "lease-2188", 7),
+            )
+            .await
+            .unwrap();
+        if reply.state == "completed" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flow offer with source_album never completed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let (_, albums) = db.list_albums_with_counts().await.unwrap();
+    let source_albums: Vec<_> = albums
+        .iter()
+        .filter(|a| a.album.kind == storage::AlbumKind::Source)
+        .collect();
+    assert_eq!(
+        source_albums.len(),
+        1,
+        "flow.offer carrying source_album must create a kind='source' album"
+    );
+    assert_eq!(source_albums[0].album.name, "Camera");
+    assert_eq!(source_albums[0].item_count, 1);
+
+    let mut dup_req = request("epoch-2188", "lease-2188-dup", hash, ticket);
+    dup_req.queue_sequence = 8;
+    dup_req.source_album = Some("Screenshots".into());
+    let dup_reply = delivery
+        .offer(provider_transport.node_id(), &dup_req)
+        .await
+        .unwrap();
+    assert_eq!(dup_reply.state, "completed");
+
+    let (_, albums_after_dup) = db.list_albums_with_counts().await.unwrap();
+    let names: Vec<_> = albums_after_dup
+        .iter()
+        .filter(|a| a.album.kind == storage::AlbumKind::Source)
+        .map(|a| a.album.name.as_str())
+        .collect();
+    assert!(
+        names.contains(&"Camera") && names.contains(&"Screenshots"),
+        "duplicate fast-path must also propagate source_album; got {names:?}"
+    );
+}

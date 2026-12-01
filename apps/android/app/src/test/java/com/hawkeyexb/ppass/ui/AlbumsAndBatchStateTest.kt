@@ -1,5 +1,6 @@
 package com.hawkeyexb.ppass.ui
 
+import com.hawkeyexb.ppass.backup.buildLocalBackupAlbumSnapshots
 import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
 import com.hawkeyexb.ppass.backup.flow.DeliveryRequest
 import com.hawkeyexb.ppass.backup.flow.PairingId
@@ -48,6 +49,170 @@ class AlbumsAndBatchStateTest {
         val sections = partitionAlbums(list, localNodeId = me)
         assertEquals(listOf("s2", "s1"), sections.shared.map { it.albumId })
         assertEquals(listOf("m2", "m1"), sections.mine.map { it.albumId })
+    }
+
+    @Test
+    fun partition_albums_mirrors_selected_backup_albums_when_server_has_no_source_rows() {
+        // 复现 #2188：手机备份范围已选并备份了 2 个相册，但服务端 album.list 尚无 kind='source' 记录时，
+        // 「我的相册」必须镜像呈现这两个已备份相册，并按来源名与服务端记录合并去重。
+        val localMirrors = listOf(
+            LocalSourceAlbumMirror(
+                bucketId = 100L,
+                name = "Camera",
+                confirmedHashes = listOf("h1", "h2"),
+                coverHash = "h2",
+            ),
+            LocalSourceAlbumMirror(
+                bucketId = 200L,
+                name = "Screenshots",
+                confirmedHashes = listOf("h3"),
+                coverHash = "h3",
+            ),
+        )
+        val sectionsNoServer = partitionAlbums(
+            albums = emptyList(),
+            localNodeId = me,
+            localMirrors = localMirrors,
+        )
+        assertEquals(listOf("Camera", "Screenshots"), sectionsNoServer.mine.map { it.name })
+        assertEquals(listOf(2L, 1L), sectionsNoServer.mine.map { it.itemCount })
+        assertEquals(listOf("h2", "h3"), sectionsNoServer.mine.map { it.coverHash })
+
+        // 当服务端已有 Camera（source_key = "Camera"，但仅有 1 张新图、旧版 2 张尚在本地）且尚无 Screenshots 时，
+        // 应保留服务端 Camera 并按本地已确认数取大值/补齐空封面，同时补齐本地 Screenshots。
+        val serverCameraPartial = AlbumSummary(
+            albumId = "srv-cam",
+            kind = ALBUM_KIND_SOURCE,
+            ownerDevice = me,
+            sourceKey = "Camera",
+            name = "Camera",
+            coverHash = null,
+            itemCount = 1L,
+        )
+        val sectionsMerged = partitionAlbums(
+            albums = listOf(serverCameraPartial),
+            localNodeId = me,
+            localMirrors = localMirrors,
+        )
+        assertEquals(listOf("Camera", "Screenshots"), sectionsMerged.mine.map { it.name })
+        assertEquals("srv-cam", sectionsMerged.mine[0].albumId)
+        assertEquals(2L, sectionsMerged.mine[0].itemCount)
+        assertEquals("h2", sectionsMerged.mine[0].coverHash)
+        assertTrue(isLocalMirrorAlbum(sectionsMerged.mine[1]))
+        assertEquals(1L, sectionsMerged.mine[1].itemCount)
+        assertEquals(localMirrors[0], findMatchingLocalMirror(sectionsMerged.mine[0], localMirrors))
+    }
+
+    @Test
+    fun local_mirror_and_server_source_album_merge_by_hash_and_keep_unloaded_confirmed_items() {
+        val mirror = LocalSourceAlbumMirror(
+            bucketId = 100L,
+            name = "Camera",
+            confirmedHashes = listOf("h3", "h2", "h1"),
+            coverHash = "h3",
+        )
+        // 模拟时间线首屏分页只加载了 h2，h1/h3 不在当前分页里：仍须补全全部 3 张，不出现张数与详情错位。
+        val timeline = listOf(
+            AssetMeta(hash = "h2", mediaType = "image/jpeg", takenAt = 200, srcDevice = me),
+            AssetMeta(hash = "h-other", mediaType = "image/jpeg", takenAt = 150, srcDevice = me),
+        )
+        val resolved = resolveLocalMirrorAlbumItems(mirror, timeline, localNodeId = me)
+        assertEquals(listOf("h2", "h3", "h1"), resolved.map { it.asset.hash })
+        assertEquals(me, resolved[1].asset.srcDevice)
+
+        // 服务端来源相册已有新图 h4 与重叠图 h2，合并本地镜像后按 hash 去重补齐旧图 h3、h1。
+        val serverItems = listOf(
+            AlbumItemMeta(asset = AssetMeta(hash = "h4", mediaType = "image/jpeg", takenAt = 400)),
+            AlbumItemMeta(asset = AssetMeta(hash = "h2", mediaType = "image/jpeg", takenAt = 200)),
+        )
+        val merged = mergeSourceAlbumItems(serverItems, mirror, timeline, localNodeId = me)
+        assertEquals(listOf("h4", "h2", "h3", "h1"), merged.map { it.asset.hash })
+    }
+
+    @Test
+    fun settings_cache_row_lives_in_more_page_not_main_conditions_list() {
+        val mainWithCache = SettingsLayout.mainConditionRowIds(hasCache = true)
+        val moreWithCache = SettingsLayout.moreRowIds(hasCache = true, hasUpdate = true)
+        val moreWithoutCache = SettingsLayout.moreRowIds(hasCache = false, hasUpdate = false)
+
+        assertFalse(
+            "主设置条件列表不得出现清理缓存行",
+            SettingsLayout.SettingsRowId.PREVIEW_CACHE in mainWithCache,
+        )
+        assertEquals(
+            listOf(
+                SettingsLayout.SettingsRowId.WIFI,
+                SettingsLayout.SettingsRowId.NOTIFICATIONS,
+                SettingsLayout.SettingsRowId.MORE,
+            ),
+            mainWithCache,
+        )
+        assertEquals(
+            listOf(
+                SettingsLayout.SettingsRowId.STORAGE_COMPUTER,
+                SettingsLayout.SettingsRowId.PREVIEW_CACHE,
+                SettingsLayout.SettingsRowId.VERSION,
+                SettingsLayout.SettingsRowId.ABOUT,
+                SettingsLayout.SettingsRowId.CHECK_UPDATE,
+            ),
+            moreWithCache,
+        )
+        assertEquals(
+            listOf(
+                SettingsLayout.SettingsRowId.STORAGE_COMPUTER,
+                SettingsLayout.SettingsRowId.VERSION,
+                SettingsLayout.SettingsRowId.ABOUT,
+            ),
+            moreWithoutCache,
+        )
+    }
+
+    @Test
+    fun duplicate_named_local_mirrors_are_not_lost_and_aggregate_into_server_source_album() {
+        val cam1 = LocalSourceAlbumMirror(bucketId = 101L, name = "Camera", confirmedHashes = listOf("h1"), coverHash = "h1")
+        val cam2 = LocalSourceAlbumMirror(bucketId = 102L, name = "Camera", confirmedHashes = listOf("h2", "h3"), coverHash = "h2")
+        val noServer = partitionAlbums(albums = emptyList(), localNodeId = me, localMirrors = listOf(cam1, cam2))
+        assertEquals(2, noServer.mine.size)
+        assertEquals(listOf("local-mirror:101", "local-mirror:102"), noServer.mine.map { it.albumId })
+
+        val srvCam = AlbumSummary(
+            albumId = "srv-cam",
+            kind = ALBUM_KIND_SOURCE,
+            ownerDevice = me,
+            sourceKey = "Camera",
+            name = "Camera",
+            coverHash = null,
+            itemCount = 1L,
+        )
+        val withServer = partitionAlbums(albums = listOf(srvCam), localNodeId = me, localMirrors = listOf(cam1, cam2))
+        assertEquals(1, withServer.mine.size)
+        assertEquals(3L, withServer.mine[0].itemCount)
+        assertEquals("h1", withServer.mine[0].coverHash)
+        val matched = findMatchingLocalMirror(withServer.mine[0], listOf(cam1, cam2))
+        assertEquals(listOf("h1", "h2", "h3"), matched?.confirmedHashes)
+    }
+
+    @Test
+    fun local_backup_album_snapshots_group_confirmed_orders_by_selected_bucket() {
+        val orders = sequenceOf(
+            Order(1, 10, "1:1", 100L, "h-old", OrderState.CONFIRMED, 0, "p1", 100, 100, dateAddedSec = 500),
+            Order(2, 11, "1:1", 100L, "h-new", OrderState.CONFIRMED, 0, "p1", 200, 300, dateAddedSec = 501),
+            Order(3, 12, "1:1", 100L, "h-new", OrderState.CONFIRMED, 0, "p1", 250, 250, dateAddedSec = 502),
+            Order(4, 13, "1:1", 200L, "h-ss", OrderState.CONFIRMED, 0, "p1", 150, 150, dateAddedSec = 503),
+            Order(5, 14, "1:1", 200L, "h-pending", OrderState.PENDING, 0, "p1", 400, 400, dateAddedSec = 504),
+            Order(6, 15, "1:1", 300L, "h-unselected", OrderState.CONFIRMED, 0, "p1", 500, 500, dateAddedSec = 505),
+        )
+        val snaps = buildLocalBackupAlbumSnapshots(
+            selectedBucketIds = setOf(100L, 200L),
+            bucketNames = mapOf(100L to "Camera", 200L to "Screenshots", 300L to "Downloads"),
+            orders = orders,
+            sinceSec = 500L,
+        )
+        assertEquals(listOf("Camera", "Screenshots"), snaps.map { it.name })
+        assertEquals(listOf("h-new", "h-old"), snaps[0].confirmedHashes)
+        assertEquals("h-new", snaps[0].coverHash)
+        assertEquals(listOf("h-ss"), snaps[1].confirmedHashes)
+        assertEquals("h-ss", snaps[1].coverHash)
     }
 
     @Test
