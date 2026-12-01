@@ -46,7 +46,7 @@
   }
 </script>
 
-<div class="mt-4 flex flex-col gap-[22px] rounded-xl border border-border bg-paper px-8 py-7">
+<div class="mt-4 flex flex-col gap-[22px] rounded-xl bg-linen px-8 py-7">
   <div class="flex gap-2">
     {#each stepBar(view.step) as s}
       <span aria-current={s.state === "current" ? "step" : undefined}
@@ -64,10 +64,10 @@
 
   {#if view.step === 1}
     <div class="flex flex-col gap-4">
-      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-3 focus-visible:ring-ring">{t("ui.wizard_library_title")}</h2>
+      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ui.wizard_library_title")}</h2>
       <p class="m-0 text-[15px] leading-[1.7] text-ink-60">{t("ui.wizard_library_body_mac")}</p>
       <div class="flex items-center gap-[10px]">
-        <code class="flex-1 rounded-xl bg-linen px-4 py-[13px] font-mono text-[14px] text-ink-60 break-all">{view.libraryDir}</code>
+        <code class="flex-1 rounded-xl bg-paper px-4 py-[13px] font-mono text-[14px] text-ink-60 break-all">{view.libraryDir}</code>
         <Button variant="secondary" class="flex-none" onclick={flow.chooseFolder}>{t("ui.wizard_change_folder")}</Button>
       </div>
       {#if view.libraryDir !== defaultDir}
@@ -82,16 +82,16 @@
     </div>
   {:else if view.step === 2}
     <div class="flex flex-col gap-4">
-      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-3 focus-visible:ring-ring">{t("ui.wizard_sleep_title")}</h2>
+      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ui.wizard_sleep_title")}</h2>
       <p class="m-0 text-[15px] leading-[1.7] text-ink-60">{t("ui.wizard_sleep_body")}</p>
       {#if power?.kind === "never"}
-        <div class="flex items-center gap-3 rounded-xl border border-border px-[18px] py-[14px]">
+        <div class="flex items-center gap-3 rounded-xl bg-paper px-[18px] py-[14px]">
           <span class="h-[9px] w-[9px] flex-none rounded-full bg-safe"></span>
           <span class="flex-1 text-[15px] font-semibold">{t("ui.wizard_sleep_never")}</span>
           <span class="text-[13px] text-safe">✓ {t("ui.wizard_check_passed")}</span>
         </div>
       {:else if power?.kind === "sleeps"}
-        <div class="flex flex-col gap-3 rounded-xl border border-border bg-waiting-bg px-[18px] py-[14px]">
+        <div class="flex flex-col gap-3 rounded-xl bg-waiting-bg px-[18px] py-[14px]">
           <div class="flex items-center gap-3">
             <span class="h-[9px] w-[9px] flex-none rounded-full bg-waiting"></span>
             <div class="flex-1">
@@ -124,10 +124,10 @@
     </div>
   {:else if view.step === 3}
     <div class="flex flex-col gap-4">
-      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-3 focus-visible:ring-ring">{t("ui.wizard_service_title")}</h2>
+      <h2 bind:this={stepTitle} tabindex="-1" class="m-0 font-serif text-[28px] font-normal leading-[1.3] outline-none focus-visible:ring-2 focus-visible:ring-ring">{t("ui.wizard_service_title")}</h2>
       <p class="m-0 text-[15px] leading-[1.7] text-ink-60">{t("ui.wizard_service_body")}</p>
       <!-- 启动 daemon 后系统会分别弹出开机自启通知与本地网络授权（显示进程名 ppf-daemon），拒绝直连后仍可经中继互通。 -->
-      <div class="rounded-xl border border-border">
+      <div class="rounded-xl bg-paper">
         <div class="flex gap-3 border-b border-divider px-[18px] py-[13px]">
           <span class="w-[120px] flex-none text-[14px] font-semibold text-ink-60">{t("ui.wizard_notice_only_label")}</span>
           <span class="text-[14px] leading-[1.5] text-ink-60">{t("ui.wizard_autostart_notice_mac")}</span>

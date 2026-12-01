@@ -62,7 +62,7 @@
   <form class="mt-3 flex flex-wrap items-end justify-center gap-2" onsubmit={submit}>
     <label class="min-w-36 text-left text-sm text-ink-60">
       {t("ui.album_shared")}
-      <select class="block min-h-11 w-full rounded-md border border-border-strong bg-paper px-3 text-ink focus-visible:ring-3 focus-visible:ring-ring" bind:value={selected} disabled={busy}>
+      <select class="block min-h-11 w-full rounded-md border border-border-strong bg-paper px-3 text-ink focus-visible:ring-2 focus-visible:ring-ring" bind:value={selected} disabled={busy}>
         <option value="" disabled>{t("ui.album_choose")}</option>
         {#each albums as album (album.album_id)}
           <option value={album.album_id}>{album.name} — {albumOwnerText(album, devices)}</option>

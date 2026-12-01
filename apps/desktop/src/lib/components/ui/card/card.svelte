@@ -8,9 +8,9 @@
 		variant = "default",
 	}: { size?: CardSize; variant?: CardVariant } = {}) {
 		return [
-			"group/card flex flex-col gap-0 overflow-hidden rounded-xl border text-sm text-card-foreground shadow-none ring-0 ring-transparent [--card-spacing:--spacing(6)] has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-xl *:[img:last-child]:rounded-b-xl",
+			"group/card flex flex-col gap-0 overflow-hidden rounded-xl border-0 text-sm text-card-foreground shadow-none ring-0 ring-transparent [--card-spacing:--spacing(6)] has-[>img:first-child]:pt-0 data-[size=sm]:[--card-spacing:--spacing(4)] *:[img:first-child]:rounded-t-xl *:[img:last-child]:rounded-b-xl",
 			size === "flush" ? "p-0" : "px-[22px] py-5",
-			variant === "danger" ? "border-act bg-act-bg" : "border-border bg-card",
+			variant === "danger" ? "bg-act-bg" : "bg-card",
 		].join(" ");
 	}
 </script>

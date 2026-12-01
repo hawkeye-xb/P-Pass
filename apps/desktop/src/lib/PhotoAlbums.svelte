@@ -95,7 +95,7 @@
       <div class="min-w-0 flex-1">
         <button
           type="button"
-          class="mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-1 py-0.5 text-[13.5px] font-medium text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-3 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          class="mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-1 py-0.5 text-[13.5px] font-medium text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
           aria-label={t("ui.album_back")}
           onclick={() => select(null)}
           disabled={busy}
@@ -151,7 +151,7 @@
             <li class="group relative min-w-0">
               <button
                 type="button"
-                class="relative block aspect-square w-full cursor-zoom-in overflow-hidden rounded-sm border-0 bg-border p-0 outline-none hover:outline-2 hover:outline-offset-2 hover:outline-ink focus-visible:ring-3 focus-visible:ring-ring"
+                class="relative block aspect-square w-full cursor-zoom-in overflow-hidden rounded-sm border-0 bg-border p-0 outline-none hover:outline-2 hover:outline-offset-2 hover:outline-ink focus-visible:ring-2 focus-visible:ring-ring"
                 aria-label={photoName(item.asset)}
                 onclick={() => onView(item.asset, album, view.items.map((x) => x.asset))}
               >
@@ -166,7 +166,7 @@
               {#if album.kind === "shared"}
                 <button
                   type="button"
-                  class="absolute top-1.5 right-1.5 inline-flex size-7 cursor-pointer items-center justify-center rounded-full border-0 bg-surface-dark/75 text-paper opacity-0 transition-opacity outline-none group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-dark focus-visible:opacity-100 focus-visible:ring-3 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
+                  class="absolute top-1.5 right-1.5 inline-flex size-7 cursor-pointer items-center justify-center rounded-full border-0 bg-surface-dark/75 text-paper opacity-0 transition-opacity outline-none group-hover:opacity-100 group-focus-within:opacity-100 hover:bg-surface-dark focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-40"
                   aria-label={t("ui.album_remove_item")}
                   title={t("ui.album_remove_item")}
                   disabled={busy}
@@ -199,7 +199,7 @@
                   <li class="min-w-0">
                     <button
                       type="button"
-                      class="group block w-full cursor-pointer border-0 bg-transparent p-0 text-left outline-none focus-visible:ring-3 focus-visible:ring-ring focus-visible:rounded-md disabled:pointer-events-none disabled:opacity-50"
+                      class="group block w-full cursor-pointer border-0 bg-transparent p-0 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:rounded-md disabled:pointer-events-none disabled:opacity-50"
                       onclick={() => select(album)}
                       disabled={busy}
                     >
