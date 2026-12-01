@@ -1,10 +1,11 @@
-// BGTaskScheduler 薄层，业务判定在 PPassCore（BackgroundWakePlanner / BackgroundRun）。
+// BGTaskScheduler 薄层，业务判定在 PPassCore（BackgroundWakePlanner / BackgroundRun / ContinuedBackupPolicy）。
 // 系统接线要求：Info.plist 的 BGTaskSchedulerPermittedIdentifiers 必须包含白天长任务
 // BackgroundWakePlanner.identifier（com.hawkeyexb.ppass.backup）、夜间插电长任务
-// BackgroundWakePlanner.nightlyIdentifier（com.hawkeyexb.ppass.backup.nightly）与短任务
-// BackgroundWakePlanner.shortTaskIdentifier（com.hawkeyexb.ppass.refresh），
-// UIBackgroundModes 需含 processing 与 fetch；
-// 且所有 task identifier 必须在启动完成前注册完成，否则 submit 会被系统拒绝。
+// BackgroundWakePlanner.nightlyIdentifier（com.hawkeyexb.ppass.backup.nightly）、短任务
+// BackgroundWakePlanner.shortTaskIdentifier（com.hawkeyexb.ppass.refresh）与 iOS 26+ 持续后台任务通配符
+// BackgroundWakePlanner.continuedIdentifierWildcard（com.hawkeyexb.ppass.continued.*），
+// UIBackgroundModes 需含 processing 与 fetch（不新增 GPU entitlement 或额外模式）；
+// 常规 task identifier 必须在启动完成前注册完成；iOS 26+ BGContinuedProcessingTask 按唯一 UUID 动态注册。
 #if canImport(BackgroundTasks) && canImport(UIKit)
 import BackgroundTasks
 import Foundation
@@ -219,6 +220,334 @@ private final class CompletionOnce: @unchecked Sendable {
         done = true
         lock.unlock()
         if first { task.setTaskCompleted(success: success) }
+    }
+}
+
+// MARK: - iOS 26+ BGContinuedProcessingTask（路径 A）
+
+/// 抽象持续后台任务句柄（生产实现隔离在 `@available(iOS 26.0, *)` 桥接 `BGContinuedProcessingTask`；单测注入假句柄）。
+protocol ContinuedProcessingTaskHandle: AnyObject, Sendable {
+    var identifier: String { get }
+    var progress: Progress { get }
+    func updateTitle(_ title: String, subtitle: String)
+    func setExpirationHandler(_ handler: (@Sendable () -> Void)?)
+    func setTaskCompleted(success: Bool)
+}
+
+@available(iOS 26.0, *)
+private final class LiveContinuedTaskHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+    private let task: BGContinuedProcessingTask
+    init(_ task: BGContinuedProcessingTask) { self.task = task }
+    var identifier: String { task.identifier }
+    var progress: Progress { task.progress }
+    func updateTitle(_ title: String, subtitle: String) {
+        task.updateTitle(title, subtitle: subtitle)
+    }
+    func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {
+        task.expirationHandler = handler
+    }
+    func setTaskCompleted(success: Bool) {
+        task.setTaskCompleted(success: success)
+    }
+}
+
+/// 保证持续后台任务的 `setTaskCompleted(success:)` 与关闭 `continuedTask` 窗口位仅执行一次。
+private final class ContinuedCompletionOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    private let handle: any ContinuedProcessingTaskHandle
+    private let window: ExecutionWindow
+    private let onClose: @Sendable (String) -> Void
+
+    init(handle: any ContinuedProcessingTaskHandle, window: ExecutionWindow, onClose: @escaping @Sendable (String) -> Void) {
+        self.handle = handle
+        self.window = window
+        self.onClose = onClose
+    }
+
+    func complete(success: Bool) {
+        lock.lock()
+        let first = !done
+        done = true
+        lock.unlock()
+        guard first else { return }
+        window.setContinuedTask(false)
+        onClose(handle.identifier)
+        handle.setTaskCompleted(success: success)
+    }
+}
+
+/// iOS 26+ 持续后台任务控制器：
+/// - 所有 `BGContinuedProcessingTask` / `BGContinuedProcessingTaskRequest` 调用严格隔离在 `@available(iOS 26.0, *)` 内；
+/// - 仅响应经 `ContinuedBackupPolicy.shouldSubmit` 放行的前台用户发起或前台传输切后台请求；
+/// - 持续回推细粒度进度（防大视频 stalled）并节流更新脱敏标题/副标题；
+/// - `expirationHandler` 仅调 `BackgroundRun.expireContinued`（严禁调用 `engine.pause()`）。
+public final class ContinuedBackupController: @unchecked Sendable {
+    typealias Submitter = @Sendable (
+        _ identifier: String,
+        _ title: String,
+        _ subtitle: String,
+        _ onLaunch: @escaping @Sendable (any ContinuedProcessingTaskHandle) -> Void
+    ) throws -> Bool
+
+    private struct Target {
+        let engine: FlowEngine
+        let window: ExecutionWindow
+    }
+
+    private struct PendingRequest {
+        let identifier: String
+        let initialTotalItems: Int
+    }
+
+    private struct ActiveSession {
+        let identifier: String
+        let handle: any ContinuedProcessingTaskHandle
+        let tracker: ContinuedBackupProgressTracker
+        let completion: ContinuedCompletionOnce
+    }
+
+    private let lock = NSLock()
+    private let logger: CoreLogger
+    private let formatCopy: @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String)
+    private let submitContinued: Submitter
+    private let cancelIdentifier: @Sendable (String) -> Void
+    private let makeIdentifier: @Sendable () -> String
+    private let titleThrottleInterval: TimeInterval
+
+    private var target: Target?
+    private var pending: PendingRequest?
+    private var active: ActiveSession?
+    private var latestView: EngineView?
+    private var latestPicked: PickedBatchSummary?
+    private var onWindowOpened: (@Sendable () -> Void)?
+
+    public convenience init(
+        logger: CoreLogger,
+        formatCopy: @escaping @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String) = ContinuedBackupCopy.defaultFormat
+    ) {
+        self.init(
+            logger: logger,
+            formatCopy: formatCopy,
+            submitContinued: { id, title, subtitle, onLaunch in
+                if #available(iOS 26.0, *) {
+                    return try Self.submitSystemContinued(identifier: id, title: title, subtitle: subtitle, onLaunch: onLaunch)
+                }
+                return false
+            },
+            cancelIdentifier: { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: $0) },
+            makeIdentifier: { BackgroundWakePlanner.makeContinuedIdentifier() },
+            titleThrottleInterval: ContinuedBackupProgressTracker.defaultTitleThrottleInterval
+        )
+    }
+
+    init(
+        logger: CoreLogger,
+        formatCopy: @escaping @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String) = ContinuedBackupCopy.defaultFormat,
+        submitContinued: @escaping Submitter,
+        cancelIdentifier: @escaping @Sendable (String) -> Void = { _ in },
+        makeIdentifier: @escaping @Sendable () -> String = { BackgroundWakePlanner.makeContinuedIdentifier() },
+        titleThrottleInterval: TimeInterval = ContinuedBackupProgressTracker.defaultTitleThrottleInterval
+    ) {
+        self.logger = logger
+        self.formatCopy = formatCopy
+        self.submitContinued = submitContinued
+        self.cancelIdentifier = cancelIdentifier
+        self.makeIdentifier = makeIdentifier
+        self.titleThrottleInterval = titleThrottleInterval
+    }
+
+    /// 绑定引擎与执行窗口（装配完成后设一次）。
+    public func setTarget(engine: FlowEngine, window: ExecutionWindow) {
+        lock.lock()
+        target = Target(engine: engine, window: window)
+        lock.unlock()
+    }
+
+    /// 持续后台窗口真正打开时的通知（供生命周期层结束冗余的 30 秒 beginBackgroundTask）。
+    public func setOnWindowOpened(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        onWindowOpened = handler
+        lock.unlock()
+    }
+
+    /// 申请持续后台任务。返回 true 表示已提交（或已有活跃/挂起会话覆盖）。
+    @discardableResult
+    public func request(
+        origin: ContinuedBackupOrigin,
+        context: ContinuedBackupContext,
+        initialDisplay: ContinuedBackupDisplay
+    ) -> Bool {
+        guard ContinuedBackupPolicy.shouldSubmit(origin: origin, context: context) else {
+            return false
+        }
+        let identifier: String
+        lock.lock()
+        guard target != nil else {
+            lock.unlock()
+            return false
+        }
+        if active != nil || pending != nil {
+            lock.unlock()
+            return true
+        }
+        identifier = makeIdentifier()
+        pending = PendingRequest(identifier: identifier, initialTotalItems: initialDisplay.totalItems)
+        lock.unlock()
+
+        let copy = formatCopy(initialDisplay)
+        do {
+            let accepted = try submitContinued(identifier, copy.title, copy.subtitle) { [weak self] handle in
+                self?.handleLaunch(handle)
+            }
+            if !accepted {
+                clearPendingIfMatches(identifier)
+                logger.log("continued task: unavailable or registration refused (\(identifier)); keeping grace fallback")
+                return false
+            }
+            logger.log("continued task: submitted (\(identifier))")
+            return true
+        } catch {
+            clearPendingIfMatches(identifier)
+            logger.log("continued task: submit refused (\(error)); keeping grace fallback")
+            return false
+        }
+    }
+
+    /// 引擎状态流回推细粒度进度至活跃持续后台任务句柄（防大视频 stalled）。
+    public func updateProgress(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) {
+        lock.lock()
+        latestView = view
+        latestPicked = picked
+        let session = active
+        lock.unlock()
+        guard let session else { return }
+        applyProgress(session: session, view: view, picked: picked, now: now)
+    }
+
+    /// 断开配对时撤掉挂起的持续后台请求并收口活跃会话。
+    public func cancelAll() {
+        lock.lock()
+        let p = pending
+        let a = active
+        pending = nil
+        active = nil
+        lock.unlock()
+        if let p {
+            cancelIdentifier(p.identifier)
+            logger.log("continued task: cancelled pending (\(p.identifier))")
+        }
+        if let a {
+            a.completion.complete(success: false)
+            logger.log("continued task: completed active as cancelled (\(a.identifier))")
+        }
+    }
+
+    private func clearPendingIfMatches(_ identifier: String) {
+        lock.lock()
+        if pending?.identifier == identifier {
+            pending = nil
+        }
+        lock.unlock()
+    }
+
+    private func sessionClosed(_ identifier: String) {
+        lock.lock()
+        if active?.identifier == identifier {
+            active = nil
+        }
+        lock.unlock()
+    }
+
+    private func handleLaunch(_ handle: any ContinuedProcessingTaskHandle) {
+        lock.lock()
+        guard let t = target, let p = pending, p.identifier == handle.identifier else {
+            lock.unlock()
+            logger.log("continued task: launched without matching pending request (\(handle.identifier)); finishing")
+            handle.setTaskCompleted(success: false)
+            return
+        }
+        pending = nil
+        let tracker = ContinuedBackupProgressTracker(
+            initialTotalItems: p.initialTotalItems,
+            titleThrottleInterval: titleThrottleInterval
+        )
+        let completion = ContinuedCompletionOnce(handle: handle, window: t.window) { [weak self] id in
+            self?.sessionClosed(id)
+        }
+        let session = ActiveSession(identifier: handle.identifier, handle: handle, tracker: tracker, completion: completion)
+        active = session
+        let snapshotView = latestView
+        let snapshotPicked = latestPicked
+        let notifyOpened = onWindowOpened
+        lock.unlock()
+
+        let initialTotalUnits = Int64(max(p.initialTotalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
+        handle.progress.totalUnitCount = initialTotalUnits
+        handle.progress.completedUnitCount = 0
+
+        t.window.setContinuedTask(true)
+        notifyOpened?()
+        logger.log("continued task: launched (\(handle.identifier))")
+
+        handle.setExpirationHandler { [weak self] in
+            self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
+            Task {
+                // 严禁调用 engine.pause()：只关闭 continuedTask 窗口位并交由 onLeaseExpired 发 flow.suspend → EXECUTION_BLOCKED。
+                await BackgroundRun.expireContinued(engine: t.engine, window: t.window)
+                completion.complete(success: false)
+            }
+        }
+
+        if let snapshotView {
+            applyProgress(session: session, view: snapshotView, picked: snapshotPicked, now: Date())
+        }
+
+        Task { [weak self] in
+            await t.engine.awaitIdle()
+            let finalView = await t.engine.view
+            let ok = finalView.state == .idle
+            if ok {
+                let done = tracker.completeAll()
+                handle.progress.totalUnitCount = done.totalUnitCount
+                handle.progress.completedUnitCount = done.completedUnitCount
+            }
+            self?.logger.log("continued task: finished (\(handle.identifier) state=\(finalView.state.rawValue) ok=\(ok))")
+            completion.complete(success: ok)
+        }
+    }
+
+    private func applyProgress(session: ActiveSession, view: EngineView, picked: PickedBatchSummary?, now: Date) {
+        let update = session.tracker.update(view: view, picked: picked, now: now)
+        session.handle.progress.totalUnitCount = update.totalUnitCount
+        session.handle.progress.completedUnitCount = update.completedUnitCount
+        if update.shouldUpdateTitle {
+            let copy = formatCopy(update.display)
+            session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private static func submitSystemContinued(
+        identifier: String,
+        title: String,
+        subtitle: String,
+        onLaunch: @escaping @Sendable (any ContinuedProcessingTaskHandle) -> Void
+    ) throws -> Bool {
+        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: identifier, using: nil) { task in
+            guard let continued = task as? BGContinuedProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            onLaunch(LiveContinuedTaskHandle(continued))
+        }
+        guard registered else { return false }
+        let request = BGContinuedProcessingTaskRequest(identifier: identifier, title: title, subtitle: subtitle)
+        request.strategy = .queue
+        // 明确不请求 GPU entitlement，沿用默认 CPU + 网络资源。
+        request.requiredResources = []
+        try BGTaskScheduler.shared.submit(request)
+        return true
     }
 }
 #endif

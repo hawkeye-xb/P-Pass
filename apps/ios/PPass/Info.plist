@@ -33,6 +33,7 @@
 		<string>com.hawkeyexb.ppass.backup</string>
 		<string>com.hawkeyexb.ppass.backup.nightly</string>
 		<string>com.hawkeyexb.ppass.refresh</string>
+		<string>com.hawkeyexb.ppass.continued.*</string>
 	</array>
 	<key>UIBackgroundModes</key>
 	<array>

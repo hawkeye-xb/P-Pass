@@ -398,10 +398,13 @@ public protocol ExecutionLease: AnyObject, Sendable {
     func release()
     /// 当前仅短任务窗口开启时只处理照片、跳过视频（避免 20 秒内读不完被迫重来）。
     var photosOnly: Bool { get }
+    /// 是否允许非前台继续传输手选条目（仅前台或持有 iOS 26+ 持续后台任务窗口时为 true；普通 30 秒宽限期与纯后台静默唤醒为 false）。
+    var allowsPickedInBackground: Bool { get }
 }
 
 extension ExecutionLease {
     public var photosOnly: Bool { false }
+    public var allowsPickedInBackground: Bool { false }
 }
 
 /// 条件不满足时登记的唤醒，引擎按 [wakePlanOf] 决策。
@@ -453,12 +456,15 @@ public struct LoopStatus: Equatable, Sendable {
     public var current: CurrentItem?
     public var fetching: FetchingItem?
     public var waitReason: WaitReason?
+    /// 当前是否正在处理手选队列（用于前台切后台申请持续任务时判断是否处于手选传输中）。
+    public var processingPicked: Bool = false
 
-    public init(phase: LoopPhase = .idle, current: CurrentItem? = nil, fetching: FetchingItem? = nil, waitReason: WaitReason? = nil) {
+    public init(phase: LoopPhase = .idle, current: CurrentItem? = nil, fetching: FetchingItem? = nil, waitReason: WaitReason? = nil, processingPicked: Bool = false) {
         self.phase = phase
         self.current = current
         self.fetching = fetching
         self.waitReason = waitReason
+        self.processingPicked = processingPicked
     }
 }
 
@@ -473,6 +479,28 @@ public struct EngineView: Equatable, Sendable {
     /// 正在取原图的项，与 [current] 互斥。
     public var fetching: FetchingItem?
     public var desktopHealth: DesktopHealth?
+    /// 当前是否正在处理手选队列。
+    public var processingPicked: Bool = false
+
+    public init(
+        state: GlobalState = .idle,
+        waitReason: WaitReason? = nil,
+        pending: Int = 0,
+        doneThisRound: Int = 0,
+        current: CurrentItem? = nil,
+        fetching: FetchingItem? = nil,
+        desktopHealth: DesktopHealth? = nil,
+        processingPicked: Bool = false
+    ) {
+        self.state = state
+        self.waitReason = waitReason
+        self.pending = pending
+        self.doneThisRound = doneThisRound
+        self.current = current
+        self.fetching = fetching
+        self.desktopHealth = desktopHealth
+        self.processingPicked = processingPicked
+    }
 }
 
 /// 「取消剩余 N 张」弹窗那一刻的边界：确认时只把这份边界里的照片写进跳过名单——弹窗之后新拍的不在里面。

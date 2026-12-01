@@ -142,7 +142,8 @@ public actor FlowEngine {
             doneThisRound: doneThisRound,
             current: state == .running && status.phase == .running ? status.current : nil,
             fetching: state == .running && status.phase == .running ? status.fetching : nil,
-            desktopHealth: desktopHealth
+            desktopHealth: desktopHealth,
+            processingPicked: state == .running && status.phase == .running && processingPicked
         )
     }
 
@@ -664,12 +665,16 @@ public actor FlowEngine {
         return sourcePresenceTrusted
     }
 
-    /// 有手选待传且 App 在前台。
-    private func hasPickedReady() -> Bool { isForeground() && picked?.hasOpen() == true }
+    /// 有手选待传且 App 在前台或持有持续后台任务窗口。
+    private func hasPickedReady() -> Bool { (isForeground() || lease.allowsPickedInBackground) && picked?.hasOpen() == true }
 
-    /// 退到后台：正在传的是手选的一张就打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
+    /// 退到后台：正在传的是手选的一张且未持有持续后台窗口时打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
     public func onAppBackground() async {
         guard processingPicked else { return }
+        guard !lease.allowsPickedInBackground else {
+            log("app left the foreground while a picked photo was in flight, but continued background task is active: keeping the loop running")
+            return
+        }
         log("app left the foreground while a picked photo was in flight: stopping the loop; it resumes on the next foreground")
         pendingTriggers.removeAll()
         await cancelAndJoinCycle()
@@ -796,8 +801,8 @@ public actor FlowEngine {
 
     /// 取件固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试 / 桌面缺失）。
     private func pickNext(_ round: Round) async throws -> WorkItem? {
-        // 手选优先于自动备份（仅在项间切换，不打断在飞）；后台时不取。
-        if isForeground(), let next = picked?.nextOpen() { return .picked(next) }
+        // 手选优先于自动备份（仅在项间切换，不打断在飞）；仅在前台或持有持续后台任务窗口时取件。
+        if isForeground() || lease.allowsPickedInBackground, let next = picked?.nextOpen() { return .picked(next) }
         if round.pickedOnly { return nil }
         while true {
             if let order = try store.currentInStates([.transferring], afterId: round.legacyAfter, limit: 1).first {
@@ -920,7 +925,17 @@ public actor FlowEngine {
     private func processPicked(_ item: PickedItem, pairingId pid: String) async throws -> StepResult {
         guard let picked else { return .next }
         processingPicked = true
-        defer { processingPicked = false }
+        var startStatus = status
+        startStatus.processingPicked = true
+        setStatus(startStatus)
+        defer {
+            processingPicked = false
+            if status.processingPicked {
+                var endStatus = status
+                endStatus.processingPicked = false
+                setStatus(endStatus)
+            }
+        }
         func settle(_ state: PickedState) -> StepResult {
             picked.mark(item.id, state)
             bump()
@@ -945,7 +960,7 @@ public actor FlowEngine {
         let request = DeliveryRequest(orderId: item.queueSequence, pairingId: pid, contentHash: hash, details: details, source: "picked")
         let sent = SentBytes()
         return try await releasingOnAbort(hash) {
-            self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: item.fileName, bytesSent: 0, totalBytes: size)))
+            self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: item.fileName, bytesSent: 0, totalBytes: size), processingPicked: true))
             var outcome = try await self.deliverOnce(request, observed: sent)
             if case .itemFailure = outcome { outcome = try await self.deliverOnce(request, observed: sent) }
             switch outcome {

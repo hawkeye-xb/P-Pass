@@ -191,6 +191,171 @@ final class BackgroundSchedulingTests: XCTestCase {
         reborn.stop()
         XCTAssertEqual(submitter.cancels.get(), 1)
     }
+
+    /// 路径 A（#2204）：持续后台任务通配符前缀与动态唯一标识格式校验。
+    func testContinuedIdentifierPrefixAndUniqueGeneration() {
+        XCTAssertEqual(BackgroundWakePlanner.continuedIdentifierPrefix, "com.hawkeyexb.ppass.continued.")
+        XCTAssertEqual(BackgroundWakePlanner.continuedIdentifierWildcard, "com.hawkeyexb.ppass.continued.*")
+        let id1 = BackgroundWakePlanner.makeContinuedIdentifier()
+        let id2 = BackgroundWakePlanner.makeContinuedIdentifier()
+        XCTAssertTrue(id1.hasPrefix("com.hawkeyexb.ppass.continued."))
+        XCTAssertTrue(id2.hasPrefix("com.hawkeyexb.ppass.continued."))
+        XCTAssertNotEqual(id1, id2, "每次提交必须生成唯一 identifier，避免二次注册冲突")
+    }
+
+    /// 路径 A（#2204）：ExecutionWindow.continuedTask 并入 open()、放行手选、解除 photosOnly，
+    /// 且经 observeLease 通知 ProviderIdleParker 保持 QUIC 端点活跃。
+    func testContinuedWindowOpensLeaseNotifiesObserverAndDisablesPhotosOnly() async {
+        let w = ExecutionWindow()
+        let observed = Locked<[Bool]>([])
+        w.observeLease { held in observed.update { $0.append(held) } }
+
+        XCTAssertFalse(w.hasContinuedTask)
+        XCTAssertFalse(w.allowsPickedInBackground)
+        XCTAssertFalse(w.hasExecutionTime)
+
+        w.setContinuedTask(true)
+        XCTAssertTrue(w.hasContinuedTask)
+        XCTAssertTrue(w.allowsPickedInBackground)
+        XCTAssertTrue(w.hasExecutionTime)
+        XCTAssertEqual(w.openSourcesExceptShort, ["continued"])
+
+        w.setShortTask(true)
+        XCTAssertFalse(w.photosOnly, "持续后台窗口活跃时允许传大视频，不得降级为 photosOnly")
+        w.setShortTask(false)
+
+        let acquired = await w.acquire()
+        XCTAssertTrue(acquired)
+        XCTAssertTrue(w.isHeld())
+        XCTAssertEqual(observed.get(), [true], "observeLease 必须回报 held=true 以阻止 ProviderIdleParker 回收 QUIC 端点")
+
+        w.setContinuedTask(false)
+        XCTAssertFalse(w.hasContinuedTask)
+        XCTAssertFalse(w.allowsPickedInBackground)
+        XCTAssertFalse(w.isHeld())
+        w.release()
+        XCTAssertEqual(observed.get(), [true, false], "释放后 observeLease 回报 held=false 恢复正常回收")
+    }
+
+    /// 路径 A（#2204）：严格前台用户发起门控——纯后台静默唤醒与非前台场景恒禁止提交持续后台任务。
+    func testContinuedBackupPolicyStrictlyBlocksBackgroundAndSilentWakes() {
+        let fgRunning = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 3, processingPicked: false, hasOpenPicked: false)
+        let fgPicked = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+        let fgIdle = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .idle, pending: 0, processingPicked: false, hasOpenPicked: false)
+        let bgRunning = ContinuedBackupContext(isForeground: false, isPaired: true, phase: .running, pending: 5, processingPicked: true, hasOpenPicked: true)
+        let unpairedFg = ContinuedBackupContext(isForeground: true, isPaired: false, phase: .running, pending: 5, processingPicked: true, hasOpenPicked: true)
+
+        // 1. 纯后台静默唤醒（BGAppRefreshTask / BGProcessingTask / nightly）：任何上下文均禁止提交。
+        XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: .backgroundSilentWake, context: fgRunning))
+        XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: .backgroundSilentWake, context: fgPicked))
+        XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: .backgroundSilentWake, context: bgRunning))
+
+        // 2. 非前台或未配对：全部路径均禁止提交。
+        for origin in [ContinuedBackupOrigin.foregroundPicked, .foregroundUserAction, .foregroundEnteringBackground] {
+            XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: origin, context: bgRunning), "非前台绝不可提交 \(origin)")
+            XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: origin, context: unpairedFg), "未配对绝不可提交 \(origin)")
+        }
+
+        // 3. 三条前台用户路径精确放行。
+        XCTAssertTrue(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundPicked, context: fgPicked))
+        XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundPicked, context: fgIdle), "无待传手选不提交")
+        XCTAssertTrue(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundUserAction, context: fgIdle))
+        XCTAssertTrue(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundEnteringBackground, context: fgRunning))
+        XCTAssertTrue(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundEnteringBackground, context: fgPicked))
+        XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundEnteringBackground, context: fgIdle), "前台空闲切后台不提交")
+        let fgRunningEmpty = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: false, hasOpenPicked: false)
+        XCTAssertFalse(ContinuedBackupPolicy.shouldSubmit(origin: .foregroundEnteringBackground, context: fgRunningEmpty), "无待办且非手选切后台不提交")
+    }
+
+    /// 路径 A（#2204）：细粒度进度换算单调递增（单条大视频 iCloud 拉取 + QUIC 分片发送不断推进防 stalled）、节流 updateTitle 且文案严格脱敏。
+    func testContinuedProgressTrackerAdvancesMonotonicallyAcrossICloudAndQuicAndHidesSensitiveNames() {
+        let tracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 1.0)
+        let sampleFileName = "IMG_PASSPORT_2026.MOV"
+        let sampleMediaId = "family-album-01"
+        let totalBytes: Int64 = 500 * 1024 * 1024
+        var t = t0
+
+        // 阶段 1：iCloud 拉取 0% -> 25% -> 50% -> 100%
+        var units: [Int64] = []
+        for f in [0.0, 0.25, 0.5, 1.0] {
+            let u = tracker.update(
+                snapshot: ContinuedBackupSnapshot(
+                    completedItems: 0,
+                    totalItems: 1,
+                    fetching: FetchingItem(mediaId: sampleMediaId, fileName: sampleFileName, fromICloud: true, fraction: f),
+                    current: nil
+                ),
+                now: t
+            )
+            XCTAssertEqual(u.totalUnitCount, 1_000)
+            units.append(u.completedUnitCount)
+            let copy = ContinuedBackupCopy.defaultFormat(u.display)
+            XCTAssertFalse(copy.title.contains(sampleFileName))
+            XCTAssertFalse(copy.subtitle.contains(sampleFileName))
+            XCTAssertFalse(copy.subtitle.contains(sampleMediaId))
+            t = t.addingTimeInterval(0.2)
+        }
+        XCTAssertEqual(units, [0, 75, 150, 300], "iCloud 拉取阶段应占 0...300 且严格单调递增")
+
+        // 阶段切换瞬间（fetching 结束、current 尚未就位）：进度绝不倒退。
+        let gap = tracker.update(snapshot: ContinuedBackupSnapshot(completedItems: 0, totalItems: 1), now: t)
+        XCTAssertEqual(gap.completedUnitCount, 300)
+
+        // 阶段 2：QUIC 分片发送 0 -> 25% -> 50% -> 90% -> 100%（应在 300...999 持续递增）
+        var sendUnits: [Int64] = []
+        var titleUpdates = 0
+        for ratio in [0.0, 0.25, 0.5, 0.9, 1.0] {
+            let sent = Int64(Double(totalBytes) * ratio)
+            let u = tracker.update(
+                snapshot: ContinuedBackupSnapshot(
+                    completedItems: 0,
+                    totalItems: 1,
+                    fetching: nil,
+                    current: CurrentItem(orderId: 99, fileName: sampleFileName, bytesSent: sent, totalBytes: totalBytes)
+                ),
+                now: t
+            )
+            sendUnits.append(u.completedUnitCount)
+            if u.shouldUpdateTitle { titleUpdates += 1 }
+            t = t.addingTimeInterval(0.3) // 小于 1.0s，验证节流生效
+        }
+        XCTAssertEqual(sendUnits, [300, 475, 650, 930, 999], "QUIC 发送阶段应在 300...999 单调递增防 stalled")
+        XCTAssertLessThan(titleUpdates, sendUnits.count, "短于节流窗口的连续百分比变化必须节流 updateTitle")
+
+        let done = tracker.completeAll()
+        XCTAssertEqual(done.totalUnitCount, 1_000)
+        XCTAssertEqual(done.completedUnitCount, 1_000)
+    }
+
+    /// 多项混合批次（本地 + iCloud）：总单位 = totalItems * 1000，切项立刻刷新标题且全程单调。
+    func testContinuedProgressTrackerMultiItemBatchAndItemSwitch() {
+        let tracker = ContinuedBackupProgressTracker(initialTotalItems: 2, titleThrottleInterval: 10.0)
+        let u1 = tracker.update(
+            snapshot: ContinuedBackupSnapshot(
+                completedItems: 0,
+                totalItems: 2,
+                current: CurrentItem(orderId: 1, fileName: "a.jpg", bytesSent: 500, totalBytes: 1_000)
+            ),
+            now: t0
+        )
+        XCTAssertEqual(u1.totalUnitCount, 2_000)
+        XCTAssertEqual(u1.completedUnitCount, 500)
+        XCTAssertEqual(u1.display, ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 25))
+        XCTAssertTrue(u1.shouldUpdateTitle)
+
+        // 0.1s 后切到第 2 项：即便在节流间隔内，项序号变了也立即允许更新标题。
+        let u2 = tracker.update(
+            snapshot: ContinuedBackupSnapshot(
+                completedItems: 1,
+                totalItems: 2,
+                current: CurrentItem(orderId: 2, fileName: "b.mov", bytesSent: 250, totalBytes: 1_000)
+            ),
+            now: t0.addingTimeInterval(0.1)
+        )
+        XCTAssertEqual(u2.completedUnitCount, 1_250)
+        XCTAssertEqual(u2.display, ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 2, percent: 62))
+        XCTAssertTrue(u2.shouldUpdateTitle, "项序号切换时应立即刷新锁屏副标题")
+    }
 }
 
 final class BackgroundRunTests: XCTestCase {
@@ -338,6 +503,60 @@ final class BackgroundRunTests: XCTestCase {
         await rig.engine.awaitIdle()
         XCTAssertFalse(scheduler.plan.hasBacklog, "恢复后全部传完再次清零")
     }
+
+    /// 路径 A 核心不变式（#2204）：`BackgroundRun.expireContinued` 严禁调用 `engine.pause()`，
+    /// 必须通过真实 `FlowDeliveryPort` 在独立非取消 Task 中发 `flow.suspend`（绝不发 `flow.cancel_tuple`），
+    /// 收口为 `WAITING(EXECUTION_BLOCKED)` 且 `control.paused() == false`，后续 `nightly` 通道可无缝接力传完。
+    /// 反证：若 `expireContinued` 误调 `engine.pause()`，则 `control.paused()` 变 true、`view.state` 变 `.paused`、
+    /// `nightly` 接力被永久阻断，本测试立红。
+    func testExpireContinuedSendsFlowSuspendNeverSetsPausedAndHandsOffToNightly() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let control = FlowControlStore(directory: dir.url)
+        let submitter = RecordingSubmitter()
+        let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger())
+        let harness = PortHarness()
+        let rig = try Rig(control: control, directory: dir, port: harness.port, lease: window, scheduler: scheduler)
+        rig.photo(1, generation: 1)
+        await rig.start()
+
+        // 在后台仅由 continuedTask 窗口支撑传输
+        window.setContinuedTask(true)
+        await rig.engine.trigger(.userContinue)
+        await eventually("offer reached desktop via real FlowDeliveryPort") { harness.desktop.offers.get().count == 1 }
+
+        // 模拟系统到期或用户在灵动岛/锁屏点停止
+        await BackgroundRun.expireContinued(engine: rig.engine, window: window)
+
+        XCTAssertFalse(window.hasContinuedTask, "持续后台窗口位必须关闭")
+        XCTAssertFalse(window.hasExecutionTime)
+        XCTAssertFalse(control.paused(), "严禁把持续后台任务到期/停止误写为永久暂停")
+        XCTAssertFalse(FlowControlStore(directory: dir.url).paused(), "落盘的暂停标志也必须保持 false")
+        let view = await rig.engine.view
+        XCTAssertEqual(view.state, .waiting)
+        XCTAssertEqual(view.waitReason, .executionBlocked)
+        XCTAssertEqual(harness.desktop.suspends.get().count, 1, "传输端口必须在独立非取消 Task 发 flow.suspend 保住半截分片")
+        XCTAssertEqual(harness.desktop.cancels.get().count, 0, "绝不发 flow.cancel_tuple 丢弃半截")
+        XCTAssertEqual(try rig.state(1), .transferring)
+        XCTAssertEqual(try rig.current(1)?.attempts, 0)
+
+        // 后续夜间插电通道无缝接力传完同一张照片（反证：若被误置 paused 则此处永远传不出去）
+        let order = try XCTUnwrap(try rig.current(1))
+        let orderHash = try XCTUnwrap(order.contentHash)
+        harness.desktop.offerReply.set(FlowStatusReply(
+            state: "completed",
+            receipt: FlowCompletionReceipt(
+                queueSequence: UInt64(order.id),
+                receiptId: "r-nightly-resume",
+                pairingId: "e1",
+                leaseToken: leaseTokenFor(order.id),
+                contentHash: orderHash
+            )
+        ))
+        let nightlyOk = await BackgroundRun.runNightly(engine: rig.engine, window: window, scheduler: scheduler)
+        XCTAssertTrue(nightlyOk)
+        XCTAssertEqual(try rig.state(1), .confirmed, "未误置 paused 时夜间通道可无损续传确认")
+    }
 }
 
 #if canImport(BackgroundTasks) && canImport(UIKit)
@@ -408,6 +627,119 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             ])
         )
     }
+
+    /// 路径 A（#2204）：`ContinuedBackupController` 端到端桥接测试——
+    /// 1) 纯后台静默唤醒绝不提交；
+    /// 2) 前台提交生成 `com.hawkeyexb.ppass.continued.*` 标识并去重；
+    /// 3) 启动打开 `continuedTask` 窗口、回推细粒度进度与脱敏标题；
+    /// 4) 到期走 `expireContinued`（绝不置 `paused`）且 `setTaskCompleted` 经 `CompletionOnce` 仅调用一次；
+    /// 5) 正常跑完拉满 100% 并以 `success = true` 单次收口；断开时 `cancelAll` 撤销挂起请求。
+    func testContinuedBackupControllerLifecycleCompletionOnceAndExpirationInvariant() async throws {
+        final class FakeContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+            let identifier: String
+            let progress = Progress(totalUnitCount: 0)
+            let titles = Locked<[(String, String)]>([])
+            let expiration = Locked<(@Sendable () -> Void)?>(nil)
+            let completions = Locked<[Bool]>([])
+
+            init(identifier: String) { self.identifier = identifier }
+            func updateTitle(_ title: String, subtitle: String) { titles.update { $0.append((title, subtitle)) } }
+            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) { expiration.set(handler) }
+            func setTaskCompleted(success: Bool) { completions.update { $0.append(success) } }
+        }
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let control = FlowControlStore(directory: dir.url)
+        let rig = try Rig(control: control, directory: dir, lease: window)
+        rig.photo(1, generation: 1)
+        await rig.start()
+
+        let submitted = Locked<[(id: String, title: String, subtitle: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let cancelledIds = Locked<[String]>([])
+        let openedCount = Locked(0)
+
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, title, subtitle, onLaunch in
+                submitted.update { $0.append((id, title, subtitle, onLaunch)) }
+                return true
+            },
+            cancelIdentifier: { id in cancelledIds.update { $0.append(id) } },
+            titleThrottleInterval: 1.0
+        )
+        controller.setTarget(engine: rig.engine, window: window)
+        controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+
+        // 1. 纯后台静默唤醒：绝不提交
+        let silentCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 2, processingPicked: false, hasOpenPicked: false)
+        XCTAssertFalse(controller.request(origin: .backgroundSilentWake, context: silentCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0)))
+        XCTAssertEqual(submitted.get().count, 0, "纯后台静默唤醒绝不能提交持续后台任务")
+
+        // 2. 前台发起提交 + 去重
+        let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+        rig.delivery.hold.set(true)
+        window.setAppActive(true)
+        await rig.engine.trigger(.userContinue)
+        await eventually("delivery in flight") { rig.delivery.requests.get().count == 1 }
+
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        XCTAssertTrue(controller.request(origin: .foregroundEnteringBackground, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)), "已有挂起会话时应去重")
+        XCTAssertEqual(submitted.get().count, 1)
+        let firstReq = try XCTUnwrap(submitted.get().first)
+        XCTAssertTrue(firstReq.id.hasPrefix("com.hawkeyexb.ppass.continued."))
+
+        // 3. 系统拉起持续任务 → 切后台 → 推送细粒度进度
+        let handle1 = FakeContinuedHandle(identifier: firstReq.id)
+        firstReq.launch(handle1)
+        XCTAssertTrue(window.hasContinuedTask)
+        XCTAssertEqual(openedCount.get(), 1)
+        window.setAppActive(false)
+
+        let sampleView = EngineView(
+            state: .running,
+            pending: 1,
+            doneThisRound: 0,
+            current: CurrentItem(orderId: 1, fileName: "IMG_ID_CARD.HEIC", bytesSent: 500, totalBytes: 1_000)
+        )
+        controller.updateProgress(view: sampleView, now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(handle1.progress.totalUnitCount, 1_000)
+        XCTAssertEqual(handle1.progress.completedUnitCount, 500)
+        XCTAssertTrue(handle1.titles.get().allSatisfy { !$0.0.contains("IMG_ID_CARD") && !$0.1.contains("IMG_ID_CARD") })
+
+        // 4. 触发 expirationHandler：绝不置 paused，且 CompletionOnce 保证 setTaskCompleted 仅调用 1 次
+        handle1.expiration.get()?()
+        await eventually("expiration completed once") { handle1.completions.get().count == 1 }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(handle1.completions.get(), [false], "CompletionOnce 必须保证到期与 awaitIdle 竞争时只调一次 setTaskCompleted")
+        XCTAssertFalse(window.hasContinuedTask)
+        XCTAssertFalse(control.paused(), "expirationHandler 严禁调用 engine.pause()")
+        let viewAfterExpire = await rig.engine.view
+        XCTAssertEqual(viewAfterExpire.waitReason, .executionBlocked)
+
+        // 5. 第二轮正常完成：进度拉满 100% 且以 success = true 单次收口
+        rig.delivery.release()
+        rig.delivery.hold.set(true)
+        window.setAppActive(true)
+        await rig.engine.trigger(.userContinue)
+        await eventually("second delivery in flight") { rig.delivery.requests.get().count == 2 }
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        XCTAssertEqual(submitted.get().count, 2)
+        let secondReq = try XCTUnwrap(submitted.get().last)
+        let handle2 = FakeContinuedHandle(identifier: secondReq.id)
+        secondReq.launch(handle2)
+        rig.delivery.release()
+        await eventually("normal completion finished") { handle2.completions.get().count == 1 }
+        XCTAssertEqual(handle2.completions.get(), [true])
+        XCTAssertEqual(handle2.progress.completedUnitCount, handle2.progress.totalUnitCount)
+        XCTAssertFalse(window.hasContinuedTask)
+
+        // 6. 断开配对 cancelAll 撤销尚未拉起的挂起请求
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let thirdReq = try XCTUnwrap(submitted.get().last)
+        controller.cancelAll()
+        XCTAssertEqual(cancelledIds.get(), [thirdReq.id])
+    }
 }
 #endif
 
@@ -419,10 +751,10 @@ final class ShortTaskWindowTests: XCTestCase {
         w.setShortTask(true)
         XCTAssertTrue(w.photosOnly)
         XCTAssertTrue(w.hasExecutionTime)
-        for set in [{ w.setAppActive(true) }, { w.setFinishingTime(true) }, { w.setBackgroundTask(true) }, { w.setNightlyTask(true) }] {
+        for set in [{ w.setAppActive(true) }, { w.setFinishingTime(true) }, { w.setBackgroundTask(true) }, { w.setNightlyTask(true) }, { w.setContinuedTask(true) }] {
             set()
             XCTAssertFalse(w.photosOnly, "任一其他窗口开着就不是只传照片")
-            w.setAppActive(false); w.setFinishingTime(false); w.setBackgroundTask(false); w.setNightlyTask(false)
+            w.setAppActive(false); w.setFinishingTime(false); w.setBackgroundTask(false); w.setNightlyTask(false); w.setContinuedTask(false)
             XCTAssertTrue(w.photosOnly)
         }
         w.setShortTask(false)

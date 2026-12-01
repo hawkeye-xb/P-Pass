@@ -52,8 +52,17 @@ public enum BackgroundWakePlanner {
     public static let nightlyIdentifier = "com.hawkeyexb.ppass.backup.nightly"
     /// 短任务（BGAppRefreshTask）的 identifier，需写进 Info.plist。
     public static let shortTaskIdentifier = "com.hawkeyexb.ppass.refresh"
+    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）的动态标识前缀，需在 Info.plist 声明通配符 `com.hawkeyexb.ppass.continued.*`。
+    public static let continuedIdentifierPrefix = "com.hawkeyexb.ppass.continued."
+    /// Info.plist 中声明的持续后台任务通配符标识。
+    public static let continuedIdentifierWildcard = "com.hawkeyexb.ppass.continued.*"
     /// 本通道全部受管后台任务标识（用于断开配对时统一撤单）。
     public static let allIdentifiers: [String] = [identifier, nightlyIdentifier, shortTaskIdentifier]
+
+    /// 为一次持续后台任务生成唯一 identifier（避免重复注册同一 identifier 被系统强杀）。
+    public static func makeContinuedIdentifier(uuid: UUID = UUID()) -> String {
+        "\(continuedIdentifierPrefix)\(uuid.uuidString)"
+    }
     /// 短任务最早 5 分钟后再被叫醒（系统实际时机自己定）。
     public static let shortTaskEarliest: TimeInterval = 5 * 60
     /// 探测梯间隔（10 / 20 / 40 / 80 分钟）。
