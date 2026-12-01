@@ -230,6 +230,145 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertEqual(rig.picked.summary()?.delivered, 1)
     }
 
+    /// 回归（#2212）：iCloud 拉取回调乱序到达（1.0 先到、0.5 后到）以及越界/NaN/nil 值时，
+    /// FlowEngine.fetchUpdated 必须 clamp 到 0...1 且保持严格单调不回退，tracker 进度保持 300 不回落到 150。
+    func testPickedICloudFetchProgressOutOfOrderNeverRegresses() async throws {
+        let rig = try Rig(source: { _ in DeniedMedia() })
+        let stage1Gate = Gate()
+        let stage2Gate = Gate()
+        let stage3Gate = Gate()
+        let finishGate = Gate()
+        defer {
+            stage1Gate.open()
+            stage2Gate.open()
+            stage3Gate.open()
+            finishGate.open()
+        }
+        rig.importer.onPickedImport.set { item, onFetch in
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: -0.2))
+            try await stage1Gate.wait()
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: 1.5))
+            try await stage2Gate.wait()
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: 0.5))
+            try await stage3Gate.wait()
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: .nan))
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: nil))
+            try await finishGate.wait()
+            return .imported(contentHash: "picked-hash-\(item.fileName)", sizeBytes: 1_000)
+        }
+        await rig.start()
+
+        let tracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 0)
+        pick(rig, ["icloud-out-of-order.mov"])
+        await rig.engine.trigger(.pickedAdded)
+
+        await eventually("initial clamped fetch fraction arrived") {
+            await rig.engine.view.fetching?.fraction != nil
+        }
+        let lowerClamped = await rig.engine.view
+        XCTAssertEqual(lowerClamped.fetching?.fromICloud, true)
+        XCTAssertEqual(lowerClamped.fetching?.fraction, 0.0, "负值进度必须 clamp 到 0.0")
+        stage1Gate.open()
+
+        await eventually("upper clamped fetch fraction arrived") {
+            let f = await rig.engine.view.fetching?.fraction
+            return f != nil && f != lowerClamped.fetching?.fraction
+        }
+        let peakView = await rig.engine.view
+        XCTAssertEqual(peakView.fetching?.fraction, 1.0, "超过 1.0 的进度必须 clamp 到 1.0")
+        let peakUpdate = tracker.update(view: peakView, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(peakUpdate.completedUnitCount, 300)
+        stage2Gate.open()
+
+        // 等待乱序落后的 0.5 回调 Task 到达 actor，核实 fetching.fraction 与 tracker（含新实例采样）均不回退。
+        try await Task.sleep(for: .milliseconds(50))
+        let afterStaleLower = await rig.engine.view
+        XCTAssertEqual(afterStaleLower.fetching?.fraction, 1.0, "乱序落后的 0.5 不得让 fetching.fraction 从 1.0 倒退")
+        let afterStaleUpdate = tracker.update(view: afterStaleLower, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_001))
+        XCTAssertEqual(afterStaleUpdate.completedUnitCount, 300, "乱序回调到达后 tracker completedUnitCount 必须保持 300，不得倒退到 150")
+        let freshTracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 0)
+        let freshSample = freshTracker.update(view: afterStaleLower, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_001))
+        XCTAssertEqual(freshSample.completedUnitCount, 300, "乱序回调到达后新 tracker 采样也必须为 300，不得为 150")
+        stage3Gate.open()
+
+        try await Task.sleep(for: .milliseconds(50))
+        let afterNanAndNil = await rig.engine.view
+        XCTAssertEqual(afterNanAndNil.fetching?.fraction, 1.0, "NaN 或 nil 回调不得污染或倒退 fetching.fraction")
+        finishGate.open()
+
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.picked.summary()?.delivered, 1)
+        let idleView = await rig.engine.view
+        XCTAssertNil(idleView.fetching)
+    }
+
+    /// 回归（#2212）：importWithRetry 第 1 次失败进入第 2 次重试时，必须重置 status.fetching（fraction = nil, fromICloud = false），
+    /// 避免上一轮残留进度阻塞重试上报，同时拦截上一轮迟到的 onFetch 回调。
+    func testImportWithRetryResetsFetchingStateBeforeSecondAttempt() async throws {
+        let rig = try Rig()
+        rig.photo(1, generation: 1)
+        let attempt0Gate = Gate()
+        let attempt1StartGate = Gate()
+        let attempt1FinishGate = Gate()
+        let attempt1Entered = Locked(false)
+        let attempt0OnFetch = Locked<(@Sendable (OriginalFetchUpdate) -> Void)?>(nil)
+        defer {
+            attempt0Gate.open()
+            attempt1StartGate.open()
+            attempt1FinishGate.open()
+        }
+        rig.importer.onMediaImport.set { _, attempt, onFetch in
+            if attempt == 0 {
+                attempt0OnFetch.set(onFetch)
+                onFetch(OriginalFetchUpdate(fromICloud: true, fraction: 0.8))
+                try await attempt0Gate.wait()
+                throw URLError(.timedOut)
+            }
+            attempt1Entered.set(true)
+            try await attempt1StartGate.wait()
+            onFetch(OriginalFetchUpdate(fromICloud: true, fraction: 0.25))
+            try await attempt1FinishGate.wait()
+            return nil
+        }
+        await rig.start()
+        await rig.engine.trigger(.mediaChange)
+
+        await eventually("attempt 0 reached 0.8") {
+            await rig.engine.view.fetching?.fraction == 0.8
+        }
+        let attempt0View = await rig.engine.view
+        XCTAssertEqual(attempt0View.fetching?.fromICloud, true)
+        attempt0Gate.open()
+
+        await eventually("attempt 1 entered importMedia") {
+            attempt1Entered.get()
+        }
+        let retryStartView = await rig.engine.view
+        XCTAssertEqual(retryStartView.fetching?.mediaId, mid(1))
+        XCTAssertEqual(retryStartView.fetching?.fromICloud, false, "第 2 次重试开始前必须重置 fromICloud")
+        XCTAssertNil(retryStartView.fetching?.fraction, "第 2 次重试开始前必须重置 fraction，不得残留上一轮的 0.8")
+        attempt1StartGate.open()
+
+        await eventually("attempt 1 reported 0.25") {
+            await rig.engine.view.fetching?.fraction != nil
+        }
+        let attempt1View = await rig.engine.view
+        XCTAssertEqual(attempt1View.fetching?.fromICloud, true)
+        XCTAssertEqual(attempt1View.fetching?.fraction, 0.25, "重置后第 2 次重试的 0.25 必须正常上报")
+
+        // 模拟第 1 次失败尝试迟到的 onFetch 回调：不得覆盖第 2 次重试的进度。
+        attempt0OnFetch.get()?(OriginalFetchUpdate(fromICloud: true, fraction: 0.9))
+        try await Task.sleep(for: .milliseconds(50))
+        let afterStaleAttempt0 = await rig.engine.view
+        XCTAssertEqual(afterStaleAttempt0.fetching?.fraction, 0.25, "上一轮尝试迟到的 onFetch 不得污染当前重试进度")
+        attempt1FinishGate.open()
+
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.delivery.deliveredIds, [1])
+        let idleView = await rig.engine.view
+        XCTAssertNil(idleView.fetching)
+    }
+
     /// 进程被杀：新进程读到上一批没传完的汇总，标成被打断，张数 = 没送达的。
     func testKilledProcessLeavesAnInterruptedSummary() throws {
         let dir = TempDir()
