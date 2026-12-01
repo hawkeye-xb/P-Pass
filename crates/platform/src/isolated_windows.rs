@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Isolation::*;
@@ -24,10 +24,12 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
 
-use crate::isolated::{IsolatedChild, Isolation, Killer, Limits};
+use crate::isolated::{
+    resolve_app_container_sid_with, AppContainerSidCache, IsolatedChild, Isolation, Killer, Limits,
+    E_UNEXPECTED_HR,
+};
 
 const APP_CONTAINER_NAME: &str = "ppass.decoder";
-const ERROR_ALREADY_EXISTS_HR: u32 = 0x8007_00B7;
 
 // 进程创建属性常量（winbase.h 的 ProcThreadAttribute* 宏展开值）。
 const ATTR_MITIGATION_POLICY: usize = 0x0002_0007;
@@ -141,46 +143,49 @@ impl Inner {
 }
 
 /// 缓存的 AppContainer SID（地址存成 usize 以便放进 `OnceLock`）；
-/// 进程生命周期内不释放。
-static AC_SID: OnceLock<Result<usize, String>> = OnceLock::new();
+/// 进程生命周期内不释放；仅成功结果进缓存，瞬态失败不锁死后续调用。
+static AC_SID: AppContainerSidCache = AppContainerSidCache::new();
+
+fn sid_from_hr(hr: i32, sid: PSID) -> Result<usize, u32> {
+    if hr == 0 && !sid.is_null() {
+        Ok(sid as usize)
+    } else if hr == 0 {
+        Err(E_UNEXPECTED_HR)
+    } else {
+        Err(hr as u32)
+    }
+}
 
 fn app_container_sid() -> io::Result<PSID> {
-    let r = AC_SID.get_or_init(|| {
+    let sid = AC_SID.get_or_try_init(|| {
         let name = wide(OsStr::new(APP_CONTAINER_NAME));
-        let mut sid: PSID = null_mut();
-        // SAFETY: 参数指针均有效。
-        unsafe {
-            let hr = CreateAppContainerProfile(
-                name.as_ptr(),
-                name.as_ptr(),
-                name.as_ptr(),
-                null(),
-                0,
-                &mut sid,
-            );
-            if hr == 0 {
-                return Ok(sid as usize);
-            }
-            if hr as u32 != ERROR_ALREADY_EXISTS_HR {
-                return Err(format!(
-                    "CreateAppContainerProfile HRESULT=0x{:08X}",
-                    hr as u32
-                ));
-            }
-            let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
-            if hr != 0 {
-                return Err(format!(
-                    "DeriveAppContainerSidFromAppContainerName HRESULT=0x{:08X}",
-                    hr as u32
-                ));
-            }
-        }
-        Ok(sid as usize)
-    });
-    match r {
-        Ok(p) => Ok(*p as PSID),
-        Err(e) => Err(io::Error::new(io::ErrorKind::Unsupported, e.clone())),
-    }
+        resolve_app_container_sid_with(
+            || {
+                let mut sid: PSID = null_mut();
+                // SAFETY: 参数指针均有效。
+                let hr = unsafe {
+                    CreateAppContainerProfile(
+                        name.as_ptr(),
+                        name.as_ptr(),
+                        name.as_ptr(),
+                        null(),
+                        0,
+                        &mut sid,
+                    )
+                };
+                sid_from_hr(hr, sid)
+            },
+            || {
+                let mut sid: PSID = null_mut();
+                // SAFETY: 参数指针均有效。
+                let hr =
+                    unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+                sid_from_hr(hr, sid)
+            },
+            std::thread::sleep,
+        )
+    })?;
+    Ok(sid as PSID)
 }
 
 pub(crate) fn spawn(exe: &Path, limits: &Limits) -> io::Result<IsolatedChild> {
