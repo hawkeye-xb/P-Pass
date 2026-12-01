@@ -1,6 +1,6 @@
 # iOS 后台上传增强核心技术方案（夜间插电双通道与 iOS 26 `BGContinuedProcessingTask`）
 
-- 状态：草案 — 待产品负责人拍板
+- 状态：已采纳（产品负责人 2026-12-01 拍板：[拍板评论](https://github.com/hawkeye-xb/P-Pass/issues/2185#issuecomment-7308665595)）
 - 日期：2026-12-01
 - 关联：#2185（本方案）
 
