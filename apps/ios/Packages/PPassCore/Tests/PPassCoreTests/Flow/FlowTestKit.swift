@@ -195,10 +195,19 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
     let holdIds = Locked<Set<String>>([])
     /// 模拟 iCloud 下载：导入时按这些进度依次回报（`fromICloud = true`）。
     let iCloudProgress = Locked<[String: [Double]]>([:])
+    /// 可选异步钩子（用于确定性编排分阶段 onFetch 顺序与重试进度）；返回 nil 时回落默认行为。
+    let onMediaImport = Locked<(@Sendable (MediaDetails, Int, @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult?)?>(nil)
 
     func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         let id = details.snapshot.mediaId
-        imported.update { $0.append(id) }
+        let attempt = imported.update { list -> Int in
+            let prior = list.filter { $0 == id }.count
+            list.append(id)
+            return prior
+        }
+        if let hook = onMediaImport.get(), let result = try await hook(details, attempt, onFetch) {
+            return result
+        }
         if let steps = iCloudProgress.get()[id] {
             onFetch(OriginalFetchUpdate(fromICloud: true, fraction: nil))
             for f in steps { onFetch(OriginalFetchUpdate(fromICloud: true, fraction: f)) }
@@ -217,6 +226,8 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
     let pickedUnreadable = Locked<Set<String>>([])
     let pickedICloudProgress = Locked<[String: [Double]]>([:])
     let pickedHoldNames = Locked<Set<String>>([])
+    /// 可选异步钩子（用于确定性编排手选导入的分阶段 onFetch 顺序）；返回 nil 时回落默认行为。
+    let onPickedImport = Locked<(@Sendable (PickedItem, @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult?)?>(nil)
 
     func importPicked(_ item: PickedItem) async throws -> ImportResult {
         try await importPicked(item, onFetch: { _ in })
@@ -224,6 +235,9 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
 
     func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         pickedImported.update { $0.append(item.fileName) }
+        if let hook = onPickedImport.get(), let result = try await hook(item, onFetch) {
+            return result
+        }
         if let steps = pickedICloudProgress.get()[item.fileName] {
             onFetch(OriginalFetchUpdate(fromICloud: true, fraction: nil))
             for f in steps { onFetch(OriginalFetchUpdate(fromICloud: true, fraction: f)) }

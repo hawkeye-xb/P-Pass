@@ -56,6 +56,9 @@ public actor FlowEngine {
     private var started = false
     /// 当前正在传的是手选照片（退后台时据此打断本轮）。
     private var processingPicked = false
+    /// 单调递增的取原图代次；每次开始取原图（含 importWithRetry 重试）+1，拦截上一轮或上一次尝试迟到的 onFetch Task。
+    private var fetchGeneration: UInt64 = 0
+    private var activeFetchGeneration: UInt64?
     /// 本轮已发出逐张事实计数（键同桌面 `audit_item_evidence.outcome`）。
     private var roundOutcomes: [String: Int] = [:]
     /// 本轮因「只传照片」跳过的视频，按 mediaId 去重。
@@ -943,16 +946,12 @@ public actor FlowEngine {
         }
         picked.mark(item.id, .transferring)
         let pickedMediaId = "picked-\(item.id)"
-        var fetchingStatus = status
-        fetchingStatus.current = nil
-        fetchingStatus.fetching = FetchingItem(mediaId: pickedMediaId, fileName: item.fileName, fromICloud: false, fraction: nil)
-        fetchingStatus.processingPicked = true
-        setStatus(fetchingStatus)
+        let generation = beginFetch(mediaId: pickedMediaId, fileName: item.fileName, processingPicked: true)
         let imported: ImportResult
         do {
-            defer { fetchEnded(pickedMediaId) }
+            defer { fetchEnded(pickedMediaId, generation: generation) }
             imported = try await importer.importPicked(item) { [weak self] update in
-                Task { await self?.fetchUpdated(pickedMediaId, update) }
+                Task { await self?.fetchUpdated(pickedMediaId, generation: generation, update) }
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -1010,16 +1009,17 @@ public actor FlowEngine {
     private func importWithRetry(_ details: MediaDetails) async throws -> (ImportResult?, String) {
         // 取原图期间单独展示 fetching（避免旧 current 滞留触发误判停滞）。
         let mediaId = details.snapshot.mediaId
-        var s = status
-        s.current = nil
-        s.fetching = FetchingItem(mediaId: mediaId, fileName: details.fileName, fromICloud: false, fraction: nil)
-        setStatus(s)
-        defer { fetchEnded(mediaId) }
+        var currentGeneration = beginFetch(mediaId: mediaId, fileName: details.fileName)
+        defer { fetchEnded(mediaId, generation: currentGeneration) }
         var reason = "import"
         for attempt in 0..<2 {
+            if attempt > 0 {
+                currentGeneration = beginFetch(mediaId: mediaId, fileName: details.fileName)
+            }
+            let generation = currentGeneration
             do {
                 let result = try await importer.importMedia(details) { [weak self] update in
-                    Task { await self?.fetchUpdated(mediaId, update) }
+                    Task { await self?.fetchUpdated(mediaId, generation: generation, update) }
                 }
                 if Task.isCancelled {
                     // 导入完成时这一轮已被取消：这份导入不会再被用到，当场放掉。
@@ -1328,17 +1328,34 @@ public actor FlowEngine {
         }
     }
 
-    private func fetchUpdated(_ mediaId: String, _ update: OriginalFetchUpdate) {
-        guard var fetching = status.fetching, fetching.mediaId == mediaId else { return }
+    private func beginFetch(mediaId: String, fileName: String, processingPicked: Bool = false) -> UInt64 {
+        fetchGeneration &+= 1
+        let generation = fetchGeneration
+        activeFetchGeneration = generation
+        var s = status
+        s.current = nil
+        s.fetching = FetchingItem(mediaId: mediaId, fileName: fileName, fromICloud: false, fraction: nil)
+        if processingPicked { s.processingPicked = true }
+        setStatus(s)
+        return generation
+    }
+
+    private func fetchUpdated(_ mediaId: String, generation: UInt64, _ update: OriginalFetchUpdate) {
+        guard activeFetchGeneration == generation, var fetching = status.fetching, fetching.mediaId == mediaId else { return }
         fetching.fromICloud = fetching.fromICloud || update.fromICloud
-        if let f = update.fraction { fetching.fraction = f }
+        if let f = update.fraction, f.isFinite {
+            let clamped = min(max(f, 0), 1)
+            fetching.fraction = max(fetching.fraction ?? 0, clamped)
+        }
         guard fetching != status.fetching else { return }
         var s = status
         s.fetching = fetching
         setStatus(s)
     }
 
-    private func fetchEnded(_ mediaId: String) {
+    private func fetchEnded(_ mediaId: String, generation: UInt64) {
+        guard activeFetchGeneration == generation else { return }
+        activeFetchGeneration = nil
         guard status.fetching?.mediaId == mediaId else { return }
         var s = status
         s.fetching = nil
