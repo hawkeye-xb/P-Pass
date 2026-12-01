@@ -184,6 +184,7 @@ msg_keys! {
     // ── Desktop photos page (DESK-03) + env badge (DESK-02 收编债) ────
     UI_ENV_BADGE_TEST => "ui.env_badge_test",
     UI_NAV_PHOTOS => "ui.nav_photos",
+    UI_NAV_ALBUMS => "ui.nav_albums",
     UI_PHOTOS_COUNT => "ui.photos_count",
     UI_PHOTOS_TODAY => "ui.photos_today",
     // 2026-08-18（用户反馈②）：照片墙分组从三档细化到五档。
@@ -192,19 +193,18 @@ msg_keys! {
     UI_PHOTOS_MONTH => "ui.photos_month",
     UI_PHOTOS_EARLIER => "ui.photos_earlier",
     UI_PHOTOS_EMPTY => "ui.photos_empty",
-    UI_PHOTOS_ALL => "ui.photos_all",
-    UI_PHOTOS_ALBUMS => "ui.photos_albums",
     UI_PHOTOS_DEVICE_FILTER => "ui.photos_device_filter",
     UI_PHOTOS_ALL_DEVICES => "ui.photos_all_devices",
     UI_PHOTO_OPEN_ORIGINAL => "ui.photo_open_original",
     UI_PHOTO_OPEN_ORIGINAL_FAILED => "ui.photo_open_original_failed",
     UI_PHOTO_LOAD_FAILED => "ui.photo_load_failed",
     UI_ALBUM_SHARED => "ui.album_shared",
+    UI_ALBUM_SHARED_LABEL => "ui.album_shared_label",
     UI_ALBUM_SOURCE => "ui.album_source",
+    UI_ALBUM_COUNT => "ui.album_count",
     UI_ALBUM_THIS_COMPUTER => "ui.album_this_computer",
     UI_ALBUM_SOURCE_DEVICE => "ui.album_source_device",
     UI_ALBUM_CREATOR => "ui.album_creator",
-    UI_ALBUM_ADDED_BY => "ui.album_added_by",
     UI_ALBUM_BACK => "ui.album_back",
     UI_ALBUM_NAME => "ui.album_name",
     UI_ALBUM_NEW => "ui.album_new",
@@ -213,6 +213,7 @@ msg_keys! {
     UI_ALBUM_DELETE => "ui.album_delete",
     UI_ALBUM_DELETE_BODY => "ui.album_delete_body",
     UI_ALBUM_REMOVE_ITEM => "ui.album_remove_item",
+    UI_ALBUM_REMOVED => "ui.album_removed",
     UI_ALBUM_ITEMS_EMPTY => "ui.album_items_empty",
     UI_ALBUM_GROUP_EMPTY => "ui.album_group_empty",
     UI_ALBUM_MORE => "ui.album_more",
@@ -661,6 +662,7 @@ mod tests {
             UI_RESTART_SERVICE_FAILED,
             UI_ENV_BADGE_TEST,
             UI_NAV_PHOTOS,
+            UI_NAV_ALBUMS,
             UI_PHOTOS_COUNT,
             UI_PHOTOS_TODAY,
             UI_PHOTOS_YESTERDAY,
@@ -668,19 +670,18 @@ mod tests {
             UI_PHOTOS_MONTH,
             UI_PHOTOS_EARLIER,
             UI_PHOTOS_EMPTY,
-            UI_PHOTOS_ALL,
-            UI_PHOTOS_ALBUMS,
             UI_PHOTOS_DEVICE_FILTER,
             UI_PHOTOS_ALL_DEVICES,
             UI_PHOTO_OPEN_ORIGINAL,
             UI_PHOTO_OPEN_ORIGINAL_FAILED,
             UI_PHOTO_LOAD_FAILED,
             UI_ALBUM_SHARED,
+            UI_ALBUM_SHARED_LABEL,
             UI_ALBUM_SOURCE,
+            UI_ALBUM_COUNT,
             UI_ALBUM_THIS_COMPUTER,
             UI_ALBUM_SOURCE_DEVICE,
             UI_ALBUM_CREATOR,
-            UI_ALBUM_ADDED_BY,
             UI_ALBUM_BACK,
             UI_ALBUM_NAME,
             UI_ALBUM_NEW,
@@ -689,6 +690,7 @@ mod tests {
             UI_ALBUM_DELETE,
             UI_ALBUM_DELETE_BODY,
             UI_ALBUM_REMOVE_ITEM,
+            UI_ALBUM_REMOVED,
             UI_ALBUM_ITEMS_EMPTY,
             UI_ALBUM_GROUP_EMPTY,
             UI_ALBUM_MORE,
@@ -973,7 +975,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 421);
+        assert_eq!(ALL.len(), 422);
     }
 
     #[test]

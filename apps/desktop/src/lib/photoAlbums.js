@@ -19,6 +19,29 @@ export function albumOwnerText(album, devices) {
   });
 }
 
+export function albumCardMeta(album, devices) {
+  const count =
+    typeof album.item_count === "number" && Number.isFinite(album.item_count)
+      ? t("ui.album_count", { n: album.item_count })
+      : null;
+  const label =
+    album.kind === "source"
+      ? albumDeviceName(album.owner_device, devices)
+      : t("ui.album_shared_label");
+  return count ? `${count} · ${label}` : label;
+}
+
+export function albumDetailMeta(album, devices, loadedCount) {
+  const n =
+    typeof album.item_count === "number" && Number.isFinite(album.item_count)
+      ? album.item_count
+      : typeof loadedCount === "number" && Number.isFinite(loadedCount)
+        ? loadedCount
+        : null;
+  const owner = albumOwnerText(album, devices);
+  return n !== null ? `${t("ui.album_count", { n })} · ${owner}` : owner;
+}
+
 export function createAlbumBrowser({ call, onChange }) {
   let state = { albums: [], items: [], selected: null, next: null, loading: true, error: null };
   let epoch = 0;
