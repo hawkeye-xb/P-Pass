@@ -180,4 +180,76 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         XCTAssertEqual(cache.totalUsedBytes(), 0)
         XCTAssertEqual(try index.assetCount(), 1, "清理缓存不得删离线索引")
     }
+
+    private final class PageAndAlbumTransport: CtrlTransport, @unchecked Sendable {
+        func call(method: String, paramsJSON: Data, timeoutMs: UInt64?) async throws -> Data {
+            if method == Methods.timelinePage {
+                let body = Data(#"{"items":[{"hash":"\#(String(repeating: "aa", count: 32))","taken_at":1700000000,"media_type":"photo","width":4000,"height":3000,"bytes":1000,"thumbhash":"1QcSHQRnh493V4dIh4eXh1h4kJUI"}],"next":null}"#.utf8)
+                return try ProtoJSON.encode(Resp(id: "1", ok: true, result: try JSONValue.parse(body)))
+            }
+            if method == AlbumMethodsV2.list {
+                let body = Data(#"{"albums_rev":7,"albums":[{"album_id":"alb-1","kind":"shared","name":"Family","cover_hash":"\#(String(repeating: "aa", count: 32))","item_count":5,"rev":7,"created_at":100,"updated_at":200}]}"#.utf8)
+                return try ProtoJSON.encode(Resp(id: "2", ok: true, result: try JSONValue.parse(body)))
+            }
+            throw NSError(domain: "unexpected", code: -1)
+        }
+    }
+
+    func testFirstPageSyncsAlbumSnapshotsToOfflineIndexAndReadsOffline() async throws {
+        let storageDir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-album-sync-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: storageDir) }
+        let index = try OfflineMetadataIndex(directory: storageDir)
+        let transport = PageAndAlbumTransport()
+        let tl = LiveTimeline(client: { ProtoClient(transport: transport) }, myNodeId: { nil },
+                              fetchBlob: { _, _, _ in "" }, logger: NoopLogger(), offlineIndex: index)
+
+        _ = try await tl.page(cursor: nil, reason: .open)
+
+        // 断连后直接从离线索引读取相册快照与 rev
+        let offlineTl = LiveTimeline(client: { nil }, myNodeId: { nil },
+                                     fetchBlob: { _, _, _ in "" }, logger: NoopLogger(), offlineIndex: index)
+        let albums = offlineTl.cachedOfflineAlbums()
+        XCTAssertEqual(albums.count, 1)
+        XCTAssertEqual(albums[0].albumId, "alb-1")
+        XCTAssertEqual(albums[0].name, "Family")
+        XCTAssertEqual(albums[0].rev, 7)
+        XCTAssertEqual(albums[0].itemCount, 5)
+        XCTAssertEqual(try index.albumsRev(), 7)
+    }
+
+    func testThumbTileAspectRatioUsesDimensionsAndClampsExtremes() {
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 3000), CGFloat(4000) / CGFloat(3000), accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 3000, height: 4000), 0.75, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 1000), 1.5, accuracy: 0.001, "极宽图夹紧到 1.5")
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 1000, height: 4000), 0.65, accuracy: 0.001, "极高图夹紧到 0.65")
+        XCTAssertEqual(Thumb.tileAspectRatio(width: nil, height: nil), 1.0, accuracy: 0.001, "未知尺寸回退 1:1")
+    }
+
+    func testThreeBucketQuotaAndLowSpaceEvictionOrderInAppTarget() {
+        let mb: Int64 = 1024 * 1024
+        let gb: Int64 = 1024 * 1024 * 1024
+        let low = ThreeBucketQuota.compute(availableBytes: 1 * gb)
+        XCTAssertEqual(low.totalBytes, 150 * mb)
+        let high = ThreeBucketQuota.compute(availableBytes: 200 * gb)
+        XCTAssertEqual(high.thumb256Bytes, 600 * mb)
+        XCTAssertEqual(high.large1440Bytes, 450 * mb)
+        XCTAssertEqual(high.videoSegmentsBytes, 450 * mb)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-evict-app-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let quota = ThreeBucketQuota(totalBytes: 1_000, thumb256Bytes: 400, large1440Bytes: 300, videoSegmentsBytes: 300)
+        let cache = ThreeBucketCache(cachesRoot: dir, quota: quota, availableBytes: { 10 * gb })
+        XCTAssertTrue(cache.write(bucket: .thumb256, key: "b1.jpg", data: Data(repeating: 1, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .large1440, key: "b2.jpg", data: Data(repeating: 2, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .videoSegments, key: "b3.seg", data: Data(repeating: 3, count: 100)))
+
+        XCTAssertEqual(cache.evictForLowSpace(targetReclaimBytes: 100), 100)
+        XCTAssertFalse(cache.contains(bucket: .videoSegments, key: "b3.seg"))
+        XCTAssertTrue(cache.contains(bucket: .large1440, key: "b2.jpg"))
+        XCTAssertTrue(cache.contains(bucket: .thumb256, key: "b1.jpg"))
+
+        XCTAssertEqual(cache.evictForLowSpace(targetReclaimBytes: 100), 100)
+        XCTAssertFalse(cache.contains(bucket: .large1440, key: "b2.jpg"))
+        XCTAssertTrue(cache.contains(bucket: .thumb256, key: "b1.jpg"))
+    }
 }

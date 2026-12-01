@@ -29,7 +29,7 @@ public struct OfflineAssetRecord: Equatable, Sendable {
     }
 }
 
-/// 离线持久化的相册快照记录（为 M2 相册页离线读预留）。
+/// 离线持久化的相册快照记录（与服务端 `album.list` 同步）。
 public struct OfflineAlbumSnapshot: Equatable, Sendable {
     public let albumId: String
     public let name: String

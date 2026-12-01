@@ -48,6 +48,7 @@ enum TimelinePageReason: String {
 protocol TimelineSource: AnyObject {
     func page(cursor: String?, reason: TimelinePageReason) async throws -> TimelinePage
     func cachedOfflineItems() -> [TimelineItem]
+    func cachedOfflineAlbums() -> [OfflineAlbumSnapshot]
     func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage
     /// 命中本地视频缓存（已校字节数）返回 URL，否则 nil；照片不缓存。
     func cachedOriginal(_ item: TimelineItem) -> URL?
@@ -56,6 +57,7 @@ protocol TimelineSource: AnyObject {
 
 extension TimelineSource {
     func cachedOfflineItems() -> [TimelineItem] { [] }
+    func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] { [] }
 }
 
 /// 三桶磁盘缓存管理端口（设置页只读占用与清理缓存，绝不动离线索引与备份账本）。

@@ -99,6 +99,41 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         }
     }
 
+    func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] {
+        guard let offlineIndex else { return [] }
+        do {
+            return try offlineIndex.listAlbums()
+        } catch {
+            logger.log("offline-index: read albums failed: \(error)")
+            return []
+        }
+    }
+
+    /// 首页同步时顺带拉取 `album.list` 快照落盘；老服务端不支持时静默跳过，不阻断照片页加载。
+    func syncAlbumSnapshotsIfNeeded() async {
+        guard let offlineIndex, let client = client() else { return }
+        do {
+            let reply = try await client.call(AlbumMethodsV2.list, AlbumListQueryV2(), as: AlbumListReplyV2.self)
+            let localRev = try? offlineIndex.albumsRev()
+            if localRev == reply.albumsRev, let existing = try? offlineIndex.listAlbums(), existing.count == reply.albums.count {
+                return
+            }
+            let snapshots = reply.albums.map { a in
+                OfflineAlbumSnapshot(
+                    albumId: a.albumId,
+                    name: a.name,
+                    rev: a.rev,
+                    coverHash: a.coverHash,
+                    itemCount: Int(clamping: a.itemCount),
+                    updatedAt: a.updatedAt
+                )
+            }
+            try offlineIndex.replaceAlbums(snapshots, rev: reply.albumsRev)
+        } catch {
+            logger.log("offline-index: album.list sync skipped (\(Self.category(error)))")
+        }
+    }
+
     func page(cursor: String?, reason: TimelinePageReason) async throws -> TimelinePage {
         let page = try await logged("timeline.page reason=\(reason.rawValue) cursor=\(cursor == nil ? "first" : "next")",
                                     { (p: TimelinePageV2) in "items=\(p.items.count) more=\(p.next != nil)" }) {
@@ -133,6 +168,9 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             do { try offlineIndex.upsertAssets(records) } catch {
                 logger.log("offline-index: upsert failed: \(error)")
             }
+        }
+        if cursor == nil, offlineIndex != nil {
+            await syncAlbumSnapshotsIfNeeded()
         }
         return TimelinePage(items: items, nextCursor: page.next)
     }

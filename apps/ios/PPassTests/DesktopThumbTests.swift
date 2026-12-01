@@ -4,7 +4,7 @@ import UIKit
 import XCTest
 @testable import PPass
 
-/// 电脑发来的缩略图：只认 JPEG，宽高都不超过 1024。
+/// 电脑发来的缩略图：只认 JPEG，宽高都不超过 1440。
 /// 图片是现场编码的真 JPEG / PNG，判定走真实的 `CGImageSource`。
 final class DesktopThumbTests: XCTestCase {
     private func image(_ w: Int, _ h: Int) -> UIImage {

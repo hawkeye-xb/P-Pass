@@ -321,6 +321,7 @@ final class LiveBackend: @unchecked Sendable {
     private func clearThumbnailMemoryCache() {
         timelineLock.lock(); let timeline = liveTimeline; timelineLock.unlock()
         timeline?.clearMemoryCache()
+        ThumbHashImageCache.shared.clear()
     }
 
     func networkPathChanged(_ update: NetworkPathTracker.Update) {

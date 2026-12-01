@@ -190,9 +190,16 @@ struct Thumb: View {
         item.isVideo ? VideoDurationFormatter.format(durationMs: item.durationMs) : nil
     }
 
+    /// 网格占位宽高比：优先按 `item.width / item.height` 留位并夹紧在 `[0.65, 1.5]`，避免极端细长图撑坏三列网格；未知尺寸回退 1:1。
+    static func tileAspectRatio(width: Int?, height: Int?) -> CGFloat {
+        guard let w = width, let h = height, w > 0, h > 0 else { return 1 }
+        return min(max(CGFloat(w) / CGFloat(h), 0.65), 1.5)
+    }
+
     var body: some View {
+        let ratio = Self.tileAspectRatio(width: item.width, height: item.height)
         PPColor.linen
-            .aspectRatio(1, contentMode: .fit)
+            .aspectRatio(ratio, contentMode: .fit)
             .overlay {
                 if let image {
                     Image(uiImage: image).resizable().scaledToFill()
