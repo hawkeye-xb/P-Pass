@@ -71,4 +71,27 @@ class TwoTabsTest {
         )
         assertNotEquals(unselected.mode, selected.mode)
     }
+
+    @Test
+    fun albums_tab_icon_switches_between_outlined_and_filled_morphology() {
+        val unselected = albumsTabIconSpec(selected = false)
+        val selected = albumsTabIconSpec(selected = true)
+
+        assertEquals(TabIconRenderMode.OUTLINED, unselected.mode)
+        assertTrue(unselected.strokeWidthUnits > 0f)
+        assertNull(unselected.detailColor)
+
+        assertEquals(TabIconRenderMode.FILLED, selected.mode)
+        assertEquals(0f, selected.strokeWidthUnits, 0.0001f)
+        assertEquals(PPColor.Paper, selected.detailColor)
+        assertNotEquals(unselected.mode, selected.mode)
+    }
+
+    @Test
+    fun main_tab_maps_three_tabs_and_falls_back_to_gallery() {
+        assertEquals(MainTab.Gallery, MainTab.fromIndex(0))
+        assertEquals(MainTab.Albums, MainTab.fromIndex(1))
+        assertEquals(MainTab.Backup, MainTab.fromIndex(2))
+        assertEquals(MainTab.Gallery, MainTab.fromIndex(99))
+    }
 }

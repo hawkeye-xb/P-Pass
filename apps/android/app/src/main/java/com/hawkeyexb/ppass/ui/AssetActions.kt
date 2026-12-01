@@ -52,6 +52,43 @@ fun shareIntent(context: Context, file: File, asset: AssetMeta, chooserTitle: St
     return Intent.createChooser(send, chooserTitle)
 }
 
+fun shareMultipleIntent(
+    context: Context,
+    items: List<Pair<File, AssetMeta>>,
+    chooserTitle: String?,
+): Intent {
+    require(items.isNotEmpty()) { "shareMultipleIntent requires at least one item" }
+    if (items.size == 1) {
+        val (file, asset) = items.single()
+        return shareIntent(context, file, asset, chooserTitle)
+    }
+    val uris = ArrayList<Uri>(items.size)
+    var hasImage = false
+    var hasVideo = false
+    for ((file, asset) in items) {
+        val isVideo = asset.mediaType.startsWith("video")
+        if (isVideo) hasVideo = true else hasImage = true
+        uris.add(
+            FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                file,
+            ),
+        )
+    }
+    val mime = when {
+        hasImage && hasVideo -> "*/*"
+        hasVideo -> "video/*"
+        else -> "image/*"
+    }
+    val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+        type = mime
+        putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    return Intent.createChooser(send, chooserTitle)
+}
+
 fun shareUriIntent(context: Context, uri: Uri, asset: AssetMeta, chooserTitle: String?): Intent {
     val isVideo = asset.mediaType.startsWith("video")
     val mime = com.hawkeyexb.ppass.backup.sniffMimeFromUri(context, uri, isVideo)

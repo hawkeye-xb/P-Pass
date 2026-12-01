@@ -202,6 +202,7 @@ internal fun VideoScreen(
                 fontSize = 13.sp, color = PPColor.PaperDim,
                 modifier = Modifier.padding(horizontal = 10.dp),
             )
+            ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
             // Column 里用 weight(1f) 占位，避免 fillMaxSize 把底部操作按钮顶出屏幕。
             Box(
                 Modifier.fillMaxWidth().weight(1f),

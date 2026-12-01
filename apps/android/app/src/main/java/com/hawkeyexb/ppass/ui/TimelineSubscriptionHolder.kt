@@ -221,6 +221,19 @@ internal class TimelineSubscriptionHolder(
         }
     }
 
+    fun refreshAlbums() {
+        if (!active) return
+        val ch = channel ?: return
+        scope.launch {
+            runCatching { ch.loadAlbums() }.getOrNull()?.let { albumReply ->
+                albums = OfflineAlbumSnapshot(albumsRev = albumReply.albumsRev, albums = albumReply.albums)
+                targetPairing?.daemonNodeId?.let { daemonId ->
+                    runCatching { offlineIndex?.replaceAlbums(daemonId, albumReply.albumsRev, albumReply.albums) }
+                }
+            }
+        }
+    }
+
     fun retry() {
         if (!active) return
         state = onSubscriptionManualRetry(state)

@@ -319,6 +319,8 @@ internal class NativeFlowDeliveryPort(
     private val cancelTuple: suspend (Pairing, FlowTupleRef) -> Unit,
     /** 以准备阶段已导入的 order lease 供数（生产中会更新桥的当前 lease）。 */
     private val serve: (ProviderLease, DeliveryRequest) -> String = { lease, _ -> bridge.serve(lease) },
+    /** 解析上传条目的来源相册名（系统相册名或素材文件夹名；null/空白时不上报）。 */
+    private val resolveSourceAlbum: (DeliveryRequest) -> String? = { null },
     /** 已确认（含桌面「已有」）：放掉供数占用与导入。不许抛。 */
     private val release: (ProviderLease) -> Unit = { lease ->
         runCatching { bridge.releaseRetention(lease) }
@@ -394,6 +396,7 @@ internal class NativeFlowDeliveryPort(
             withContext(NonCancellable) { runCatching { bridge.pause(lease) } }
             throw cancelled
         }
+        val sourceAlbum = runCatching { resolveSourceAlbum(request)?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull()
         val fetch = FlowFetchRequest(
             queueSequence = request.orderId,
             pairingId = request.pairingId.value,
@@ -405,6 +408,7 @@ internal class NativeFlowDeliveryPort(
             captureAtMs = request.details.captureAtMs,
             sizeBytes = request.details.sizeBytes.coerceAtLeast(0L),
             source = request.source,
+            sourceAlbum = sourceAlbum,
         )
         val tuple = FlowTupleRef(queueSequence = fetch.queueSequence, pairingId = fetch.pairingId, leaseToken = fetch.leaseToken)
         var desktop: FlowReceiptClient? = null

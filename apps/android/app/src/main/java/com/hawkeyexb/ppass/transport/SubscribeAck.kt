@@ -45,7 +45,7 @@ internal suspend fun readSubscriptionFrames(
         }
         val event = ((payload as? JsonObject)?.get("event") as? JsonPrimitive)?.content
         when (event) {
-            "timeline.invalidated" -> onInvalidated()
+            "timeline.invalidated", "albums.changed" -> onInvalidated()
             "flow.delivered", "flow.failed" -> {
                 val data = (payload as? JsonObject)?.get("data") as? JsonObject
                 if (data != null) onFlowEvent(event, data)

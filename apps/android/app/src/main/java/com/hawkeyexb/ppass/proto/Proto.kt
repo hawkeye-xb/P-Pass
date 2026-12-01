@@ -231,6 +231,91 @@ data class AlbumListReply(
     val albums: List<AlbumSummary> = emptyList(),
 )
 
+@Serializable
+data class AlbumItemMeta(
+    val asset: AssetMeta = AssetMeta(),
+    @SerialName("added_by") val addedBy: String? = null,
+    @SerialName("added_at") val addedAt: Long = 0L,
+)
+
+@Serializable
+data class AlbumItemsQuery(
+    @SerialName("album_id") val albumId: String = "",
+    val cursor: String? = null,
+    val limit: Int = 200,
+)
+
+@Serializable
+data class AlbumItemsReply(
+    @SerialName("album_id") val albumId: String = "",
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    val items: List<AlbumItemMeta> = emptyList(),
+    val next: String? = null,
+)
+
+@Serializable
+data class AlbumCreateRequest(
+    val name: String = "",
+)
+
+@Serializable
+data class AlbumCreateReply(
+    val album: AlbumSummary = AlbumSummary(),
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    @SerialName("snapshot_pending") val snapshotPending: Boolean = false,
+)
+
+@Serializable
+data class AlbumRenameRequest(
+    @SerialName("album_id") val albumId: String = "",
+    val name: String = "",
+)
+
+@Serializable
+data class AlbumRenameReply(
+    val album: AlbumSummary = AlbumSummary(),
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    @SerialName("snapshot_pending") val snapshotPending: Boolean = false,
+)
+
+@Serializable
+data class AlbumDeleteRequest(
+    @SerialName("album_id") val albumId: String = "",
+)
+
+@Serializable
+data class AlbumDeleteReply(
+    val deleted: Boolean = false,
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    @SerialName("snapshot_pending") val snapshotPending: Boolean = false,
+)
+
+@Serializable
+data class AlbumAddItemsRequest(
+    @SerialName("album_id") val albumId: String = "",
+    val hashes: List<String> = emptyList(),
+)
+
+@Serializable
+data class AlbumAddItemsReply(
+    val added: Long = 0L,
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    @SerialName("snapshot_pending") val snapshotPending: Boolean = false,
+)
+
+@Serializable
+data class AlbumRemoveItemsRequest(
+    @SerialName("album_id") val albumId: String = "",
+    val hashes: List<String> = emptyList(),
+)
+
+@Serializable
+data class AlbumRemoveItemsReply(
+    val removed: Long = 0L,
+    @SerialName("albums_rev") val albumsRev: Long = 0L,
+    @SerialName("snapshot_pending") val snapshotPending: Boolean = false,
+)
+
 // ── Thumbnail ───────────────────────────────────────
 
 /** Wire format: a bare u32 (256 / 1024 / 1440), same as the Rust enum. */
@@ -304,6 +389,8 @@ data class FlowFetchRequest(
     @SerialName("size_bytes") val sizeBytes: Long = 0L,
     /** `"picked"` 或 `"auto"`（默认不上线，保持与旧桌面兼容）。 */
     @EncodeDefault(EncodeDefault.Mode.NEVER) val source: String = FLOW_SOURCE_AUTO,
+    /** 来源相册名（系统相册或素材文件夹显示名；null 时不上线，保持与旧桌面兼容）。 */
+    @SerialName("source_album") val sourceAlbum: String? = null,
 )
 
 const val FLOW_SOURCE_AUTO = "auto"
@@ -489,8 +576,14 @@ object Methods {
     const val DIAG_STATUS = "diag.status"
     /** Foreground-only persistent timeline subscription. */
     const val TIMELINE_SUBSCRIBE = "timeline.subscribe"
-    /** Virtual album list query (`album.list`). */
+    /** Virtual album RPCs (`album.*`). */
     const val ALBUM_LIST = "album.list"
+    const val ALBUM_ITEMS = "album.items"
+    const val ALBUM_CREATE = "album.create"
+    const val ALBUM_RENAME = "album.rename"
+    const val ALBUM_DELETE = "album.delete"
+    const val ALBUM_ADD_ITEMS = "album.add_items"
+    const val ALBUM_REMOVE_ITEMS = "album.remove_items"
 }
 
 /** Capability advertised by desktops supporting `flow.supersede`; legacy desktops lack it so original uploads aren't duplicated. */

@@ -140,6 +140,103 @@ fun PhotosTabIcon(
     }
 }
 
+internal data class AlbumsTabIconSpec(
+    val mode: TabIconRenderMode,
+    val strokeWidthUnits: Float,
+    val detailColor: Color?,
+)
+
+internal fun albumsTabIconSpec(
+    selected: Boolean,
+    detailColor: Color = PPColor.Paper,
+): AlbumsTabIconSpec =
+    if (selected) {
+        AlbumsTabIconSpec(
+            mode = TabIconRenderMode.FILLED,
+            strokeWidthUnits = 0f,
+            detailColor = detailColor,
+        )
+    } else {
+        AlbumsTabIconSpec(
+            mode = TabIconRenderMode.OUTLINED,
+            strokeWidthUnits = 1.8f,
+            detailColor = null,
+        )
+    }
+
+/** 相册 tab 图标：叠放双卡（未选中为线框，选中为实心前景卡配描边背景层）。 */
+@Composable
+fun AlbumsTabIcon(
+    tint: Color,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    detailColor: Color = PPColor.Paper,
+) {
+    val spec = albumsTabIconSpec(selected = selected, detailColor = detailColor)
+    Canvas(modifier.size(22.dp)) {
+        val s = size.width / 24f
+        val stroke = Stroke(
+            width = (if (spec.strokeWidthUnits > 0f) spec.strokeWidthUnits else 1.8f) * s,
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round,
+        )
+        // 顶部叠放卡背线
+        drawLine(
+            color = tint,
+            start = Offset(6.5f * s, 4.2f * s),
+            end = Offset(17.5f * s, 4.2f * s),
+            strokeWidth = 1.8f * s,
+            cap = StrokeCap.Round,
+        )
+        val frontTopLeft = Offset(3.5f * s, 7.2f * s)
+        val frontSize = Size(17f * s, 13.3f * s)
+        val cornerRadius = CornerRadius(2.4f * s, 2.4f * s)
+        when (spec.mode) {
+            TabIconRenderMode.FILLED -> {
+                val cutout = spec.detailColor ?: PPColor.Paper
+                drawRoundRect(
+                    color = tint,
+                    topLeft = frontTopLeft,
+                    size = frontSize,
+                    cornerRadius = cornerRadius,
+                    style = Fill,
+                )
+                drawCircle(
+                    color = cutout,
+                    radius = 1.5f * s,
+                    center = Offset(8.5f * s, 11.8f * s),
+                    style = Fill,
+                )
+                val hill = Path().apply {
+                    moveTo(5.8f * s, 18.2f * s)
+                    lineTo(10.0f * s, 14.3f * s)
+                    lineTo(12.2f * s, 16.0f * s)
+                    lineTo(15.3f * s, 12.8f * s)
+                    lineTo(18.2f * s, 18.2f * s)
+                    close()
+                }
+                drawPath(hill, color = cutout, style = Fill)
+            }
+            TabIconRenderMode.OUTLINED -> {
+                drawRoundRect(
+                    color = tint,
+                    topLeft = frontTopLeft,
+                    size = frontSize,
+                    cornerRadius = cornerRadius,
+                    style = stroke,
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(7.5f * s, 14.2f * s),
+                    end = Offset(16.5f * s, 14.2f * s),
+                    strokeWidth = spec.strokeWidthUnits * s,
+                    cap = StrokeCap.Round,
+                )
+            }
+        }
+    }
+}
+
 /** 备份 tab 图标：双弧循环箭头（对位 iOS arrow.triangle.2.circlepath，非云朵图标）；选中态加粗弧线并配实心箭头。 */
 @Composable
 fun BackupTabIcon(
