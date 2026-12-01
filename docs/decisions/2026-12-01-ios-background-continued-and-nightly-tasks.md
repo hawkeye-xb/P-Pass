@@ -59,7 +59,7 @@
   禁止在纯后台静默唤醒（`BGAppRefreshTask` / `BGProcessingTask`）中提交 `BGContinuedProcessingTaskRequest`。
 - **细粒度进度防 stalled 强杀**：
   - 将 `task.progress.totalUnitCount = Int64(max(totalItems, 1) * 1000)`；
-  - 将当前在飞条目的 iCloud 拉取进度（`OriginalFetcher` `progress` 回调）与 QUIC 发送字节进度（`CurrentItem.bytesSent / totalBytes`）按权重折算到当前项的 `0...1000` 单位内，持续推进 `task.progress.completedUnitCount` 并节流调用 `task.updateTitle(_:subtitle:)`（显示「正在备份第 X/Y 项」与已传百分比/文件名），防止传输单个数百 MB 大视频期间因进度条长时间不动被系统判定假死（stalled）而强杀；
+  - 将当前在飞条目的 iCloud 拉取进度（`OriginalFetcher` `progress` 回调）与 QUIC 发送字节进度（`CurrentItem.bytesSent / totalBytes`）按权重折算到当前项的 `0...1000` 单位内，持续推进 `task.progress.completedUnitCount` 并节流调用 `task.updateTitle(_:subtitle:)`（仅显示通用标题与「正在备份第 X/Y 项」及已传百分比，不显示文件名以防锁屏泄露隐私），防止传输单个数百 MB 大视频期间因进度条长时间不动被系统判定假死（stalled）而强杀；
   - 全部完成或引擎转入空闲/等待条件时调用 `task.setTaskCompleted(success:)` 并关闭 `continuedTask` 窗口位（经 `CompletionOnce` 保证仅调用一次）。
 - **`expirationHandler` 严守不变式（绝不误置永久暂停）**：
   - `BGContinuedProcessingTask` 的 `expirationHandler` 不区分「用户在灵动岛/锁屏点停止」与「系统资源/时长到期」；
@@ -100,7 +100,7 @@
   - 临时文件仍由 `OriginalFetcher` 随项清理与轮次入口 `purgeLeftovers()` 兜底，严守 1x 占盘红线。
 - **回滚策略**：
   - 两条通道完全向后兼容既有账本（`OrderStore`）与 `background-wakes.json`（`hasBacklog` 默认 `false`），无不可逆数据迁移；
-  - 如遇系统兼容或审核问题，可直接移除 `continued.*` 提交入口（代码侧开关/回退）或回滚该实现 PR，自动退回既有单通道 `BGProcessingTask` + `beginBackgroundTask`，零数据损失。
+  - 如遇系统兼容或审核问题，可按通道分别回滚：仅停用路径 A 时移除 `continued.*` 提交入口（退回双通道 `BGProcessingTask` + `beginBackgroundTask`）；若需彻底退回既有单通道，须同步停止提交 `com.hawkeyexb.ppass.backup.nightly` 并取消已挂起的 `nightly` 请求（或直接回滚整个实现 PR），零数据损失。
 
 ### 3. 验证方案
 
