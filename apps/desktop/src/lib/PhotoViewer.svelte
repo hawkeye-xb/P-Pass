@@ -1,0 +1,539 @@
+<script>
+  import { Dialog } from "$lib/components/ui/dialog";
+  import * as DropdownMenu from "$lib/components/ui/dropdown-menu";
+  import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
+  import ChevronLeftIcon from "@lucide/svelte/icons/chevron-left";
+  import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
+  import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
+  import ExternalLinkIcon from "@lucide/svelte/icons/external-link";
+  import FolderOpenIcon from "@lucide/svelte/icons/folder-open";
+  import FolderPlusIcon from "@lucide/svelte/icons/folder-plus";
+  import InfoIcon from "@lucide/svelte/icons/info";
+  import RotateCcwIcon from "@lucide/svelte/icons/rotate-ccw";
+  import XIcon from "@lucide/svelte/icons/x";
+  import ZoomInIcon from "@lucide/svelte/icons/zoom-in";
+  import ZoomOutIcon from "@lucide/svelte/icons/zoom-out";
+  import { createImageViewer } from "./viewerImage.js";
+  import {
+    handleVideoError,
+    handleVideoLoadedMetadata,
+    loadVideoThumbnail,
+    loadVideoViewer,
+  } from "./viewerVideo.js";
+  import {
+    createViewerZoom,
+    VIEWER_MAX_SCALE,
+    VIEWER_MIN_SCALE,
+    viewerShortcutAction,
+  } from "./viewerZoom.js";
+  import { formatVideoDuration, resolveSourceDeviceNames } from "./mediaMeta.js";
+  import { t } from "./i18n.js";
+
+  let {
+    item = null,
+    album = null,
+    list = [],
+    devices = [],
+    removingFromAlbum = false,
+    suspended = false,
+    call,
+    invoke,
+    convertFileSrc,
+    photoName,
+    formatExactTime,
+    onClose,
+    onSelectItem,
+    onAddToAlbum,
+    onOriginalAction,
+    onRemoveFromAlbum,
+  } = $props();
+
+  let viewerSrc = $state(null);
+  let imageFrame = $state.raw(null);
+  let imageViewer;
+  let viewerHasOriginal = $state(false);
+  let viewerOriginalPath = $state(null);
+  let viewerSourceDevices = $state(null);
+  let viewerVideoSrc = $state(null);
+  let viewerFailed = $state(false);
+  let viewerVideoGen = 0;
+  let viewerVideoToken = $state(null);
+  let viewerZoomScale = $state(VIEWER_MIN_SCALE);
+  let viewerViewportEl = $state(null);
+  let viewerImgEl = $state(null);
+  let viewerZoom = null;
+  let menuOpen = $state(false);
+  let detailsOpen = $state(false);
+
+  const viewerIndex = $derived(
+    item ? list.findIndex((it) => it.hash === item.hash) : -1,
+  );
+  const viewerHasPrev = $derived(viewerIndex > 0);
+  const viewerHasNext = $derived(viewerIndex >= 0 && viewerIndex < list.length - 1);
+  const viewerSourceNames = $derived(
+    resolveSourceDeviceNames(item, viewerSourceDevices, devices),
+  );
+  const viewerImageActive = $derived(
+    Boolean(item && !viewerVideoSrc && (imageFrame?.src || viewerSrc)),
+  );
+  const isVideoItem = $derived(String(item?.media_type || "").startsWith("video"));
+  const takenLabel = $derived(
+    item && typeof item.taken_at === "number" && item.taken_at > 0
+      ? formatExactTime(item.taken_at * 1000)
+      : null,
+  );
+  const videoDurationLabel = $derived(
+    isVideoItem ? formatVideoDuration(item?.duration_ms) : null,
+  );
+
+  function step(delta) {
+    if (viewerIndex < 0) return;
+    const next = list[viewerIndex + delta];
+    if (next) onSelectItem?.(next);
+  }
+
+  function requestClose() {
+    if (menuOpen) {
+      menuOpen = false;
+      return;
+    }
+    onClose?.();
+  }
+
+  function onViewerKeydown(event) {
+    if (!item || suspended || menuOpen) return;
+    const action = viewerShortcutAction(event);
+    if (!action) return;
+    if (action === "prev" && viewerHasPrev) {
+      event.preventDefault();
+      step(-1);
+    } else if (action === "next" && viewerHasNext) {
+      event.preventDefault();
+      step(1);
+    } else if (action === "zoom-in" && viewerZoom) {
+      event.preventDefault();
+      viewerZoom.zoomIn();
+    } else if (action === "zoom-out" && viewerZoom) {
+      event.preventDefault();
+      viewerZoom.zoomOut();
+    } else if (action === "reset" && viewerZoom) {
+      event.preventDefault();
+      viewerZoom.reset();
+    }
+  }
+
+  $effect(() => {
+    const v = item;
+    viewerSrc = null;
+    imageFrame = null;
+    viewerHasOriginal = false;
+    viewerOriginalPath = null;
+    viewerSourceDevices = null;
+    viewerZoomScale = VIEWER_MIN_SCALE;
+    viewerVideoSrc = null;
+    viewerVideoToken = null;
+    viewerFailed = false;
+    menuOpen = false;
+    if (!v) {
+      detailsOpen = false;
+      return;
+    }
+    let cancelled = false;
+    const isCancelled = () => cancelled;
+    const isVideo = String(v.media_type || "").startsWith("video");
+    if (isVideo) {
+      viewerVideoGen += 1;
+      viewerVideoToken = { gen: viewerVideoGen, hash: v.hash };
+    }
+
+    call("asset.path", { hash: v.hash })
+      .then((result) => {
+        if (cancelled) return;
+        viewerOriginalPath = result?.path ?? null;
+        if (!isVideo) viewerHasOriginal = !!result?.path;
+        if (Array.isArray(result?.source_devices)) {
+          viewerSourceDevices = result.source_devices;
+        }
+      })
+      .catch(() => {});
+
+    if (isVideo) {
+      (async () => {
+        const r = await loadVideoViewer(
+          { invoke, call, convertFileSrc, isCancelled },
+          { hash: v.hash },
+        );
+        if (isCancelled()) return;
+        if (r.kind === "video") {
+          viewerHasOriginal = true;
+          viewerVideoSrc = r.src;
+        } else if (r.kind === "thumb") {
+          viewerSrc = r.src;
+        } else {
+          viewerFailed = true;
+        }
+      })();
+    } else {
+      imageViewer = createImageViewer(
+        {
+          call,
+          convertFileSrc,
+          onChange: (frame) => {
+            imageFrame = frame;
+          },
+          scheduleRetry: (ms, retry) => {
+            const timer = setTimeout(retry, ms);
+            return () => clearTimeout(timer);
+          },
+        },
+        v.hash,
+      );
+      imageViewer.load();
+    }
+    return () => {
+      cancelled = true;
+      imageViewer?.dispose();
+      imageViewer = null;
+    };
+  });
+
+  $effect(() => {
+    const img = viewerImgEl;
+    const viewport = viewerViewportEl;
+    if (!item || !img || viewerVideoSrc) {
+      viewerZoomScale = VIEWER_MIN_SCALE;
+      return;
+    }
+    const ctrl = createViewerZoom(img, {
+      viewportEl: viewport,
+      onScaleChange: (s) => {
+        viewerZoomScale = s;
+      },
+    });
+    viewerZoom = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (viewerZoom === ctrl) viewerZoom = null;
+    };
+  });
+
+  function applyVideoFallbackOutcome(out) {
+    if (out === "ignored" || out.kind !== "applied") return;
+    const r = out.result;
+    if (r.kind === "thumb") {
+      viewerVideoSrc = null;
+      viewerSrc = r.src;
+    } else {
+      viewerFailed = true;
+    }
+  }
+
+  function readVideoToken(el) {
+    const rawGen = el?.dataset?.videoGen;
+    const gen = rawGen != null ? Number(rawGen) : NaN;
+    const hash = el?.dataset?.videoHash;
+    if (!Number.isInteger(gen) || !hash) return null;
+    return { gen, hash };
+  }
+
+  async function onVideoError(event) {
+    const token = readVideoToken(event?.currentTarget);
+    if (!token) return;
+    const isActive = () =>
+      viewerVideoToken?.gen === token.gen && viewerVideoToken?.hash === token.hash;
+    const out = await handleVideoError({
+      token,
+      isActive,
+      loadThumb: (h) => loadVideoThumbnail({ call, isCancelled: () => false }, { hash: h }),
+    });
+    applyVideoFallbackOutcome(out);
+  }
+
+  async function onVideoLoadedMetadata(event) {
+    const el = event?.currentTarget;
+    const token = readVideoToken(el);
+    if (!token) return;
+    const isActive = () =>
+      viewerVideoToken?.gen === token.gen && viewerVideoToken?.hash === token.hash;
+    const out = await handleVideoLoadedMetadata({
+      token,
+      videoWidth: Number(el?.videoWidth) || 0,
+      videoHeight: Number(el?.videoHeight) || 0,
+      isActive,
+      loadThumb: (h) => loadVideoThumbnail({ call, isCancelled: () => false }, { hash: h }),
+    });
+    applyVideoFallbackOutcome(out);
+  }
+</script>
+
+<svelte:window onkeydown={onViewerKeydown} />
+
+<Dialog
+  open={!!item}
+  fullscreen
+  onClose={requestClose}
+  ariaLabel={photoName(item) || t("ui.photo_view_large")}
+>
+  <header
+    class="photo-viewer-topbar flex flex-none items-center justify-between gap-3 px-4 py-3"
+    data-testid="photo-viewer-topbar"
+  >
+    <button
+      type="button"
+      class="inline-flex size-11 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper"
+      aria-label={t("ui.close")}
+      title={t("ui.close")}
+      onclick={() => onClose?.()}
+    >
+      <ArrowLeftIcon class="size-5" aria-hidden="true" />
+    </button>
+
+    <div class="flex items-center gap-1">
+      {#if viewerImageActive}
+        <div class="mr-1 flex items-center gap-0.5" data-testid="photo-viewer-zoom-controls">
+          <button
+            type="button"
+            class="inline-flex size-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper disabled:pointer-events-none disabled:opacity-40"
+            aria-label={t("ui.photo_zoom_out")}
+            title={t("ui.photo_zoom_out")}
+            disabled={viewerZoomScale <= VIEWER_MIN_SCALE}
+            onclick={() => viewerZoom?.zoomOut()}
+          >
+            <ZoomOutIcon class="size-[18px]" aria-hidden="true" />
+          </button>
+          <span
+            class="min-w-[46px] text-center font-mono text-[13px] text-paper tabular-nums"
+            data-testid="photo-zoom-scale"
+          >
+            {Math.round(viewerZoomScale * 100)}%
+          </span>
+          <button
+            type="button"
+            class="inline-flex size-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper disabled:pointer-events-none disabled:opacity-40"
+            aria-label={t("ui.photo_zoom_in")}
+            title={t("ui.photo_zoom_in")}
+            disabled={viewerZoomScale >= VIEWER_MAX_SCALE}
+            onclick={() => viewerZoom?.zoomIn()}
+          >
+            <ZoomInIcon class="size-[18px]" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="inline-flex size-10 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper disabled:pointer-events-none disabled:opacity-40"
+            aria-label={t("ui.photo_zoom_reset")}
+            title={t("ui.photo_zoom_reset")}
+            disabled={viewerZoomScale <= VIEWER_MIN_SCALE}
+            onclick={() => viewerZoom?.reset()}
+          >
+            <RotateCcwIcon class="size-4" aria-hidden="true" />
+          </button>
+        </div>
+      {/if}
+
+      <DropdownMenu.Root bind:open={menuOpen}>
+        <DropdownMenu.Trigger
+          class="inline-flex size-11 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper data-[state=open]:bg-white/15"
+          aria-label={t("ui.photo_more_actions")}
+          title={t("ui.photo_more_actions")}
+          data-testid="photo-viewer-more"
+        >
+          <EllipsisIcon class="size-5" aria-hidden="true" />
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={8}
+          portalProps={{ disabled: true }}
+          class="z-[60] w-auto min-w-[224px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"
+        >
+          <DropdownMenu.Item
+            class="cursor-pointer py-2"
+            onSelect={() => {
+              if (item) onAddToAlbum?.([item.hash]);
+            }}
+          >
+            <FolderPlusIcon class="size-4" aria-hidden="true" />
+            <span>{t("ui.album_add_action")}</span>
+          </DropdownMenu.Item>
+          <DropdownMenu.Item
+            class="cursor-pointer py-2"
+            onSelect={() => {
+              detailsOpen = !detailsOpen;
+            }}
+          >
+            <InfoIcon class="size-4" aria-hidden="true" />
+            <span>{t("ui.photo_details")}</span>
+          </DropdownMenu.Item>
+          {#if !isVideoItem}
+            <DropdownMenu.Item
+              class="cursor-pointer py-2"
+              disabled={!viewerHasOriginal}
+              onSelect={() => {
+                if (viewerHasOriginal) onOriginalAction?.("open_asset", "ui.photo_open_original_failed");
+              }}
+            >
+              <ExternalLinkIcon class="size-4" aria-hidden="true" />
+              <span>{t("ui.photo_open_original")}</span>
+            </DropdownMenu.Item>
+          {/if}
+          <DropdownMenu.Item
+            class="cursor-pointer py-2"
+            disabled={!viewerHasOriginal}
+            onSelect={() => {
+              if (viewerHasOriginal) onOriginalAction?.("reveal_asset", "ui.reveal_failed");
+            }}
+          >
+            <FolderOpenIcon class="size-4" aria-hidden="true" />
+            <span>{t("ui.photos_open_in_finder")}</span>
+          </DropdownMenu.Item>
+          {#if album?.kind === "shared"}
+            <DropdownMenu.Separator />
+            <DropdownMenu.Item
+              variant="destructive"
+              class="cursor-pointer py-2"
+              disabled={removingFromAlbum}
+              onSelect={() => {
+                if (!removingFromAlbum) onRemoveFromAlbum?.();
+              }}
+            >
+              <XIcon class="size-4" aria-hidden="true" />
+              <span>{t("ui.album_remove_item")}</span>
+            </DropdownMenu.Item>
+          {/if}
+        </DropdownMenu.Content>
+      </DropdownMenu.Root>
+    </div>
+  </header>
+
+  <div class="flex min-h-0 flex-1 overflow-hidden">
+    <div
+      class="relative flex min-h-0 min-w-0 flex-1 items-center justify-center overflow-hidden bg-surface-dark px-6 pb-6"
+      bind:this={viewerViewportEl}
+      data-testid="photo-viewer-stage"
+    >
+      {#if viewerVideoSrc}
+        <!-- {#key viewerVideoToken.gen} 确保每次打开换新 DOM，使旧元素异步错误保持旧代快照。 -->
+        {#key viewerVideoToken.gen}
+          <video
+            class="max-h-full max-w-full outline-none"
+            src={viewerVideoSrc}
+            controls
+            muted
+            data-video-gen={viewerVideoToken.gen}
+            data-video-hash={viewerVideoToken.hash}
+            onloadedmetadata={onVideoLoadedMetadata}
+            onerror={onVideoError}
+          ></video>
+        {/key}
+      {:else if imageFrame?.src}
+        {#key imageFrame}
+          {@const frame = imageFrame}
+          <img
+            class="max-h-full max-w-full object-contain select-none"
+            src={frame.src}
+            alt={photoName(item)}
+            bind:this={viewerImgEl}
+            onerror={() => imageViewer?.onError(frame)}
+          />
+        {/key}
+      {:else if viewerSrc}
+        <img
+          class="max-h-full max-w-full object-contain select-none"
+          src={viewerSrc}
+          alt={photoName(item)}
+          bind:this={viewerImgEl}
+          onerror={() => {
+            viewerSrc = null;
+            viewerFailed = true;
+          }}
+        />
+      {:else if viewerFailed || imageFrame?.kind === "failed"}
+        <div class="p-10 text-[14px] text-paper">
+          {t(viewerFailed ? "ui.video_load_failed" : "ui.photo_load_failed")}
+        </div>
+      {:else}
+        <div class="p-10 text-[14px] text-paper" role="status">{t("ui.loading")}</div>
+      {/if}
+
+      {#if list.length > 1}
+        <button
+          type="button"
+          class="absolute top-1/2 left-4 inline-flex size-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-surface-dark/70 text-paper transition-colors outline-none hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-paper disabled:pointer-events-none disabled:opacity-30"
+          aria-label={t("ui.photo_prev")}
+          title={t("ui.photo_prev")}
+          disabled={!viewerHasPrev}
+          onclick={() => step(-1)}
+        >
+          <ChevronLeftIcon class="size-6" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          class="absolute top-1/2 right-4 inline-flex size-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border-0 bg-surface-dark/70 text-paper transition-colors outline-none hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-paper disabled:pointer-events-none disabled:opacity-30"
+          aria-label={t("ui.photo_next")}
+          title={t("ui.photo_next")}
+          disabled={!viewerHasNext}
+          onclick={() => step(1)}
+        >
+          <ChevronRightIcon class="size-6" aria-hidden="true" />
+        </button>
+      {/if}
+    </div>
+
+    {#if detailsOpen && item}
+      <aside
+        class="w-[300px] max-w-[85vw] shrink-0 overflow-y-auto border-l border-white/15 bg-surface-dark px-5 py-4 text-left text-paper"
+        aria-label={t("ui.photo_details")}
+        data-testid="photo-viewer-details"
+      >
+        <div class="flex items-center justify-between gap-2 pb-3">
+          <h3 class="m-0 text-[15px] font-semibold text-paper">{t("ui.photo_details")}</h3>
+          <button
+            type="button"
+            class="inline-flex size-9 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper"
+            aria-label={`${t("ui.close")} ${t("ui.photo_details")}`}
+            onclick={() => {
+              detailsOpen = false;
+            }}
+          >
+            <XIcon class="size-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <dl class="m-0 flex flex-col gap-3.5 text-[13.5px]">
+          {#if takenLabel}
+            <div>
+              <dt class="text-[12.5px] text-[#BFB7AA]">{t("ui.photo_details_taken")}</dt>
+              <dd class="m-0 mt-0.5 tabular-nums text-paper">{takenLabel}</dd>
+            </div>
+          {/if}
+          <div>
+            <dt class="text-[12.5px] text-[#BFB7AA]">{t("ui.photo_details_type")}</dt>
+            <dd class="m-0 mt-0.5 text-paper">
+              {t(isVideoItem ? "ui.photo_details_video" : "ui.photo_details_photo")}
+            </dd>
+          </div>
+          {#if videoDurationLabel}
+            <div>
+              <dt class="text-[12.5px] text-[#BFB7AA]">{t("ui.photo_details_duration")}</dt>
+              <dd class="m-0 mt-0.5 font-mono tabular-nums text-paper">{videoDurationLabel}</dd>
+            </div>
+          {/if}
+          {#if viewerOriginalPath}
+            <div>
+              <dt class="text-[12.5px] text-[#BFB7AA]">{t("ui.photo_details_path")}</dt>
+              <dd class="m-0 mt-0.5 break-all font-mono text-[12.5px] text-paper">
+                {viewerOriginalPath}
+              </dd>
+            </div>
+          {/if}
+        </dl>
+        {#if viewerSourceNames.length > 0}
+          <p class="m-0 mt-3.5 text-[13.5px] text-paper" data-testid="photo-viewer-sources">
+            {t("ui.photo_backup_sources", {
+              names: viewerSourceNames.join(t("ui.list_separator")),
+            })}
+          </p>
+        {/if}
+      </aside>
+    {/if}
+  </div>
+</Dialog>

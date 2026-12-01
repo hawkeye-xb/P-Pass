@@ -91,6 +91,10 @@ function desktop(mediaType = "photo") {
 const button = (name) => screen.findByRole("button", { name });
 const click = async (name) => fireEvent.click(await button(name));
 const dialog = () => screen.findByRole("dialog");
+async function openViewerMenu(viewerScope) {
+  const trigger = viewerScope.getByTestId("photo-viewer-more");
+  await fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+}
 
 beforeEach(() => {
   setLocale("zh");
@@ -111,8 +115,9 @@ it("显示 1440 预览；系统打开与文件管理器只发送照片标识", a
   expect(img.getAttribute("src")).toBe(`ppf-thumb://localhost/${hash}.1440.jpg`);
   expect(invoke.mock.calls.some(([cmd]) => cmd === "daemon_thumb_get")).toBe(false);
   for (const [label, command] of [["用系统应用打开原文件", "open_asset"], ["在文件管理器中显示", "reveal_asset"]]) {
-    const action = viewer.getByRole("button", { name: label });
-    await waitFor(() => expect(action.disabled).toBe(false));
+    await openViewerMenu(viewer);
+    const action = await viewer.findByRole("menuitem", { name: label });
+    await waitFor(() => expect(action.getAttribute("aria-disabled")).not.toBe("true"));
     await fireEvent.click(action);
     expect(invoke).toHaveBeenCalledWith(command, { hash });
   }
@@ -162,10 +167,12 @@ it("侧栏独立相册导航与照片页解耦；按设备筛选照片，来源�
   expect(screen.queryByRole("button", { name: "删除相册" })).toBeNull();
   expect(screen.queryByRole("button", { name: "移出相册" })).toBeNull();
 
-  // 来源相册详情页大图查看器不显示移出按钮
+  // 来源相册详情页大图查看器 [···] 菜单不显示移出项
   await click(/^查看大图/);
   const viewer = within(await dialog());
-  expect(viewer.queryByRole("button", { name: "移出相册" })).toBeNull();
+  await openViewerMenu(viewer);
+  expect(await viewer.findByRole("menuitem", { name: "添加到公共相册" })).toBeTruthy();
+  expect(viewer.queryByRole("menuitem", { name: "移出相册" })).toBeNull();
   await fireEvent.click(viewer.getByRole("button", { name: "关闭" }));
 
   // 返回相册列表
@@ -200,15 +207,15 @@ it("创建、改名、加图、角标/大图移图、推送刷新和删除分组
   d.remoteRename("家人出游");
   expect(await screen.findByRole("heading", { name: "家人出游" })).toBeTruthy();
 
-  // 切回侧栏「照片」页，在大图查看器加入公共相册
+  // 切回侧栏「照片」页，在大图查看器 [···] 菜单弹出居中「添加到公共相册」Dialog，一键加入并关闭
   await fireEvent.click(within(nav).getByRole("button", { name: "照片" }));
   await click(/^查看大图/);
   const viewer = within(await dialog());
-  await fireEvent.click(viewer.getByRole("button", { name: "加入公共相册" }));
-  const picker = await viewer.findByRole("combobox", { name: "公共相册" });
-  await fireEvent.change(picker, { target: { value: "shared" } });
-  await fireEvent.click(viewer.getByRole("button", { name: "加入" }));
-  await waitFor(() => expect(viewer.queryByRole("button", { name: "加入" })).toBeNull());
+  await openViewerMenu(viewer);
+  await fireEvent.click(await viewer.findByRole("menuitem", { name: "添加到公共相册" }));
+  const addDialog = await screen.findByRole("dialog", { name: "添加到公共相册" });
+  await fireEvent.click(await within(addDialog).findByRole("button", { name: /^家人出游/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加到公共相册" })).toBeNull());
   expect(invoke).toHaveBeenCalledWith("daemon_album_add_items", { album_id: "shared", hashes: [hash] });
   await fireEvent.click(viewer.getByRole("button", { name: "关闭" }));
 
@@ -221,21 +228,23 @@ it("创建、改名、加图、角标/大图移图、推送刷新和删除分组
   expect(await screen.findByText("这个相册还没有照片。")).toBeTruthy();
   expect(invoke).toHaveBeenCalledWith("daemon_album_remove_items", { album_id: "shared", hashes: [hash] });
 
-  // 再加一次图，验证从公共相册点开大图查看器也可直接移出相册
+  // 再加一次图，验证从公共相册点开大图查看器也可在 [···] 菜单中直接移出相册
   await fireEvent.click(within(nav).getByRole("button", { name: "照片" }));
   await click(/^查看大图/);
   const viewer2 = within(await dialog());
-  await fireEvent.click(viewer2.getByRole("button", { name: "加入公共相册" }));
-  await fireEvent.change(await viewer2.findByRole("combobox", { name: "公共相册" }), { target: { value: "shared" } });
-  await fireEvent.click(viewer2.getByRole("button", { name: "加入" }));
-  await waitFor(() => expect(viewer2.queryByRole("button", { name: "加入" })).toBeNull());
+  await openViewerMenu(viewer2);
+  await fireEvent.click(await viewer2.findByRole("menuitem", { name: "添加到公共相册" }));
+  const addDialog2 = await screen.findByRole("dialog", { name: "添加到公共相册" });
+  await fireEvent.click(await within(addDialog2).findByRole("button", { name: /^家人出游/ }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加到公共相册" })).toBeNull());
   await fireEvent.click(viewer2.getByRole("button", { name: "关闭" }));
 
   await fireEvent.click(within(nav).getByRole("button", { name: "相册" }));
   await click(/^家人出游/);
   await click(/^查看大图/);
   const albumViewer = within(await dialog());
-  await fireEvent.click(albumViewer.getByRole("button", { name: "移出相册" }));
+  await openViewerMenu(albumViewer);
+  await fireEvent.click(await albumViewer.findByRole("menuitem", { name: "移出相册" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(await screen.findByText("这个相册还没有照片。")).toBeTruthy();
 
@@ -264,7 +273,9 @@ it("英文界面侧栏显示独立 Albums 导航，照片页与相册页文案�
   await fireEvent.click(within(nav).getByRole("button", { name: "Photos" }));
   expect(screen.queryByRole("button", { name: "All photos" })).toBeNull();
   await click(/^View full size/);
-  expect(within(await dialog()).getByRole("button", { name: "Open original in default app" })).toBeTruthy();
+  const enViewer = within(await dialog());
+  await openViewerMenu(enViewer);
+  expect(await enViewer.findByRole("menuitem", { name: "Open original in default app" })).toBeTruthy();
 });
 
 it("视频继续走单文件流式授权，旧代错误不影响新打开的视频", async () => {

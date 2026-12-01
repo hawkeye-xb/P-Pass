@@ -115,11 +115,22 @@ it("照片墙展示 thumbhash 占位与视频时长角标，页头保持安静�
   const badge = await within(page).findByTestId("video-duration-badge");
   expect(badge.textContent.trim()).toBe("2:05");
 
-  // 点击第一张照片打开大图，检查缩放控件、来源设备与键盘切图
+  // 点击第一张照片打开全屏暗色大图查看器，检查暗色背景、缩放控件、更多菜单「查看详情」与键盘切图
   const buttons = within(page).getAllByRole("button", { name: /查看大图/ });
   await fireEvent.click(buttons[0]);
 
   const dialog = await screen.findByRole("dialog");
+  const dialogClasses = new Set((dialog.getAttribute("class") || "").split(/\s+/));
+  expect(dialogClasses.has("bg-surface-dark")).toBe(true);
+  expect(dialogClasses.has("bg-paper")).toBe(false);
+  expect(within(dialog).getByTestId("photo-viewer-topbar")).toBeTruthy();
+
+  // 打开顶栏 [···] 菜单并点「查看详情」，查看来源设备信息
+  const moreBtn = within(dialog).getByTestId("photo-viewer-more");
+  await fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+  const detailsItem = await screen.findByRole("menuitem", { name: "查看详情" });
+  await fireEvent.click(detailsItem);
+
   await waitFor(() => {
     expect(within(dialog).getByTestId("photo-viewer-sources").textContent).toContain("备份来源：小米手机、备用 iPhone");
   });

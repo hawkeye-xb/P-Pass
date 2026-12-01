@@ -402,6 +402,31 @@ describe("#1132 axe 扫描零 violation", () => {
     expect(screen.getByRole("dialog", { name: "配对二维码" })).toBeTruthy();
     expect((await scan()).map(fmt)).toEqual([]);
   });
+
+  it("全屏暗色大图查看器与居中「添加到公共相册」弹窗（#2190）", async () => {
+    vi.useRealTimers();
+    daemon(RICH);
+    location.hash = "#/photos";
+    render(App);
+    const thumbs = await screen.findAllByRole("button", { name: /查看大图/ });
+    await fireEvent.click(thumbs[0]);
+    const viewer = await screen.findByRole("dialog", { name: /查看大图/ });
+    expect(viewer).toBeTruthy();
+
+    // 打开 [···] 菜单并展开详情侧栏后扫 axe
+    const more = screen.getByTestId("photo-viewer-more");
+    await fireEvent.pointerDown(more, { button: 0, ctrlKey: false });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "查看详情" }));
+    expect(await screen.findByTestId("photo-viewer-details")).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+
+    // 打开居中「添加到公共相册」弹窗后扫 axe
+    vi.useRealTimers();
+    await fireEvent.pointerDown(more, { button: 0, ctrlKey: false });
+    await fireEvent.click(await screen.findByRole("menuitem", { name: "添加到公共相册" }));
+    expect(await screen.findByRole("dialog", { name: "添加到公共相册" })).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+  });
 });
 
 // ---- 第 2 层：逐项断言 ----
