@@ -6,7 +6,9 @@
 //! 2. 删掉 `index.sqlite` 后运行 `rebuild` 及新库首次开库时，从 `originals/` + `.ppf/albums.json`
 //!    完整恢复 `shared` / `source` 相册、`albums_rev` 及暂缺原图的哈希引用，随后原图补回自动显现。
 
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use core_index::{
     adopt_orphans, decode_albums_snapshot, hash_file, rebuild,
@@ -230,11 +232,12 @@ async fn rebuild_and_fresh_db_restore_shared_and_source_albums_from_ppf_snapshot
     };
 
     // 彻底删除本机 `index.sqlite`（连同 wal/shm），模拟索引毁损重建或换新电脑首次挂载库盘：
-    std::fs::remove_file(&sqlite_path).expect("close() 后必须释放 SQLite 文件句柄（含 Windows）");
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{suffix}", sqlite_path.display()));
-    }
+    remove_sqlite_files_with_retry(&sqlite_path)
+        .await
+        .expect("close() 后必须释放 SQLite 文件句柄（含 Windows）");
     assert!(!sqlite_path.exists());
+    assert!(!PathBuf::from(format!("{}-wal", sqlite_path.display())).exists());
+    assert!(!PathBuf::from(format!("{}-shm", sqlite_path.display())).exists());
 
     // 路径 A：新库直接跑 `rebuild(&fresh_db, &lib, &local_node)`：
     let fresh_db = Db::open(&sqlite_path).await.unwrap();
@@ -385,4 +388,209 @@ async fn retry_and_pending_swaps_heal_lagging_snapshot_without_polluting_device_
 
     drop(ingestor);
     db.close().await;
+}
+
+/// Windows `ERROR_SHARING_VIOLATION` (`os error 32`): `sqlx::SqlitePool::close().await` 返回后，
+/// 后台 worker 释放 Win32 句柄或安全软件扫盘可能造成极短的共享占用窗口。
+const WIN_ERROR_SHARING_VIOLATION: i32 = 32;
+const SQLITE_REMOVE_MAX_ATTEMPTS: usize = 60;
+const SQLITE_REMOVE_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+async fn retry_on_sharing_violation<F, S, Fut>(
+    max_attempts: usize,
+    delay: Duration,
+    mut op: F,
+    mut sleep: S,
+) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+    S: FnMut(Duration) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    assert!(max_attempts >= 1, "max_attempts must be >= 1");
+    for attempt in 0..max_attempts {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err.raw_os_error() == Some(WIN_ERROR_SHARING_VIOLATION)
+                    && attempt + 1 < max_attempts =>
+            {
+                sleep(delay).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop always returns on Ok or final Err")
+}
+
+async fn remove_file_ignoring_not_found_with_retry(
+    path: &Path,
+    allow_missing: bool,
+) -> std::io::Result<()> {
+    retry_on_sharing_violation(
+        SQLITE_REMOVE_MAX_ATTEMPTS,
+        SQLITE_REMOVE_RETRY_DELAY,
+        || match std::fs::remove_file(path) {
+            Err(err) if allow_missing && err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+        tokio::time::sleep,
+    )
+    .await
+}
+
+async fn remove_sqlite_files_with_retry(sqlite_path: &Path) -> std::io::Result<()> {
+    remove_file_ignoring_not_found_with_retry(sqlite_path, false).await?;
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", sqlite_path.display()));
+        remove_file_ignoring_not_found_with_retry(&sidecar, true).await?;
+    }
+    Ok(())
+}
+
+/// 验证删库逻辑在遇到瞬时共享冲突（`os error 32`）时按有界预算重试并最终删掉真实文件，
+/// 以及连同 `-wal` / `-shm` 伴随文件一起清理（伴随文件不存在时幂等成功）。
+#[tokio::test]
+async fn remove_sqlite_retries_transient_sharing_violation_until_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sqlite_path = tmp.path().join("index.sqlite");
+    let wal_path = PathBuf::from(format!("{}-wal", sqlite_path.display()));
+    let shm_path = PathBuf::from(format!("{}-shm", sqlite_path.display()));
+    std::fs::write(&sqlite_path, b"sqlite-bytes").unwrap();
+
+    // 1. 不允许重试（max_attempts = 1）时，瞬时 `os error 32` 直接暴露且文件仍在盘上：
+    let mut single_attempt = 0usize;
+    let err = retry_on_sharing_violation(
+        1,
+        Duration::ZERO,
+        || {
+            single_attempt += 1;
+            if single_attempt <= 3 {
+                Err(std::io::Error::from_raw_os_error(
+                    WIN_ERROR_SHARING_VIOLATION,
+                ))
+            } else {
+                std::fs::remove_file(&sqlite_path)
+            }
+        },
+        |_| async {},
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(WIN_ERROR_SHARING_VIOLATION));
+    assert!(sqlite_path.exists());
+
+    // 2. 开启有界重试后，前 3 次瞬时 `os error 32` 被重试，第 4 次成功删除真实文件：
+    let mut attempts = 0usize;
+    let mut sleeps = 0usize;
+    retry_on_sharing_violation(
+        5,
+        Duration::from_millis(1),
+        || {
+            attempts += 1;
+            if attempts <= 3 {
+                Err(std::io::Error::from_raw_os_error(
+                    WIN_ERROR_SHARING_VIOLATION,
+                ))
+            } else {
+                std::fs::remove_file(&sqlite_path)
+            }
+        },
+        |_| {
+            sleeps += 1;
+            async {}
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(attempts, 4);
+    assert_eq!(sleeps, 3);
+    assert!(!sqlite_path.exists());
+
+    // 3. `remove_sqlite_files_with_retry` 清理主库及 `-wal`/`-shm`，且在无伴随文件时同样成功：
+    std::fs::write(&sqlite_path, b"sqlite-bytes").unwrap();
+    std::fs::write(&wal_path, b"wal-bytes").unwrap();
+    std::fs::write(&shm_path, b"shm-bytes").unwrap();
+    remove_sqlite_files_with_retry(&sqlite_path).await.unwrap();
+    assert!(!sqlite_path.exists() && !wal_path.exists() && !shm_path.exists());
+
+    std::fs::write(&sqlite_path, b"sqlite-only").unwrap();
+    remove_sqlite_files_with_retry(&sqlite_path).await.unwrap();
+    assert!(!sqlite_path.exists());
+}
+
+/// 验证持续占用与非共享冲突错误边界：
+/// - `os error 32` 耗尽预算后必须停下并返回原错误，不无限自旋；
+/// - 非 `os error 32`（如 `PermissionDenied`）必须在首次失败即返回，不做多余重试。
+#[tokio::test]
+async fn remove_sqlite_stops_on_exhausted_budget_or_non_sharing_error() {
+    let mut attempts = 0usize;
+    let mut sleeps = 0usize;
+    let err = retry_on_sharing_violation(
+        3,
+        Duration::from_millis(1),
+        || {
+            attempts += 1;
+            Err(std::io::Error::from_raw_os_error(
+                WIN_ERROR_SHARING_VIOLATION,
+            ))
+        },
+        |_| {
+            sleeps += 1;
+            async {}
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(WIN_ERROR_SHARING_VIOLATION));
+    assert_eq!(attempts, 3);
+    assert_eq!(sleeps, 2);
+
+    let mut non_sharing_attempts = 0usize;
+    let mut non_sharing_sleeps = 0usize;
+    let denied = retry_on_sharing_violation(
+        5,
+        Duration::from_millis(1),
+        || {
+            non_sharing_attempts += 1;
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        },
+        |_| {
+            non_sharing_sleeps += 1;
+            async {}
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+    assert_eq!(non_sharing_attempts, 1);
+    assert_eq!(non_sharing_sleeps, 0);
+}
+
+/// 确认 `Db::close` 对真实重开库路径无残留占用：关闭后立即可在同一路径重开读写。
+#[tokio::test(flavor = "multi_thread")]
+async fn db_close_allows_immediate_reopen_without_residual_lock() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sqlite_path = tmp.path().join("index.sqlite");
+    let dev = vec![0x11u8; 32];
+
+    let db = Db::open(&sqlite_path).await.unwrap();
+    let album = db
+        .create_shared_album("重开测试相册", Some(&dev), 1000)
+        .await
+        .unwrap();
+    let rev_before = db.albums_rev().await.unwrap();
+    db.close().await;
+
+    let reopened = Db::open(&sqlite_path).await.unwrap();
+    assert_eq!(reopened.albums_rev().await.unwrap(), rev_before);
+    let list = reopened.list_albums().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].album_id, album.album_id);
+    reopened
+        .create_shared_album("重开后写入", Some(&dev), 2000)
+        .await
+        .unwrap();
+    assert_eq!(reopened.albums_rev().await.unwrap(), rev_before + 1);
+    reopened.close().await;
 }
