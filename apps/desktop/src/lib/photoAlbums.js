@@ -62,13 +62,16 @@ export function createAlbumBrowser({ call, onChange }) {
     }
   }
 
-  async function refresh() {
+  async function refresh({ selectId = null } = {}) {
     const generation = ++epoch;
     update({ loading: true, error: null });
     try {
       const { albums } = await call("album.list");
       if (generation !== epoch) return;
-      const selected = albums.find(({ album_id }) => album_id === state.selected?.album_id) ?? null;
+      const targetId = selectId ?? state.selected?.album_id ?? null;
+      const selected = targetId
+        ? albums.find(({ album_id }) => album_id === targetId) ?? null
+        : null;
       update({ albums, selected, items: [], next: null, loading: !!selected });
       if (selected) await readItems(selected.album_id, null, generation);
     } catch (error) {

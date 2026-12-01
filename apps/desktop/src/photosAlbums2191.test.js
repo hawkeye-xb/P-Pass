@@ -1,0 +1,358 @@
+// @vitest-environment jsdom
+// #2191 照片页顶栏瘦身与多选批量流、相册页新建自动进详情页 + 双向加图 + 多选批量管理行为测试。
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { invoke, toastSuccess } = vi.hoisted(() => {
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  return { invoke: vi.fn(), toastSuccess: vi.fn() };
+});
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke,
+  convertFileSrc: (file, p = "asset") => `${p}://localhost/${file}`,
+}));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.13.0" }));
+vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn(), confirm: vi.fn(async () => true), message: vi.fn() }));
+vi.mock("@tauri-apps/plugin-updater", () => ({ check: async () => null }));
+vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: vi.fn() }));
+vi.mock("svelte-sonner", async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    toast: {
+      ...actual.toast,
+      success: (...args) => {
+        toastSuccess(...args);
+        return actual.toast.success(...args);
+      },
+    },
+  };
+});
+
+import App from "./App.svelte";
+import { setLocale } from "./lib/i18n.js";
+
+const h1 = "1".repeat(64);
+const h2 = "2".repeat(64);
+const h3 = "3".repeat(64);
+const devA = "a".repeat(64);
+const devB = "b".repeat(64);
+
+const PHOTOS = [
+  { hash: h1, media_type: "photo", taken_at: 1_700_000_300, src_device: devA },
+  { hash: h2, media_type: "photo", taken_at: 1_700_000_200, src_device: devA },
+  { hash: h3, media_type: "photo", taken_at: 1_700_000_100, src_device: devB },
+];
+
+function setupDesktop({ initialAlbums = null, initialItems = null } = {}) {
+  let rev = 1;
+  let nextId = 1;
+  const albumMap = new Map(
+    (
+      initialAlbums ?? [
+        { album_id: "shared-1", kind: "shared", name: "周末出游", cover_hash: h1, item_count: 2 },
+        { album_id: "source-1", kind: "source", name: "旅行", owner_device: devA, cover_hash: h1, item_count: 2 },
+      ]
+    ).map((a) => [a.album_id, { ...a }]),
+  );
+  const itemsMap = new Map(
+    initialItems ?? [
+      ["shared-1", [{ asset: PHOTOS[0] }, { asset: PHOTOS[1] }]],
+      ["source-1", [{ asset: PHOTOS[0] }, { asset: PHOTOS[1] }]],
+    ],
+  );
+
+  invoke.mockImplementation(async (cmd, p) => {
+    switch (cmd) {
+      case "wizard_state":
+        return { show_wizard: false };
+      case "service_state":
+        return { state: "running" };
+      case "daemon_status":
+        return {
+          version: "0.13.0",
+          library_dir: "/Users/demo/secret-library-path",
+          photo_count: PHOTOS.length,
+          photo_sources: 9,
+        };
+      case "daemon_devices_list":
+        return {
+          devices: [
+            { node_id: devA, name: "小米手机" },
+            { node_id: devB, name: "备用 iPhone" },
+          ],
+        };
+      case "daemon_timeline_page": {
+        const list = p?.device_id ? PHOTOS.filter((x) => x.src_device === p.device_id) : PHOTOS;
+        return { items: list, next: null };
+      }
+      case "daemon_album_list":
+        return { albums_rev: rev, albums: [...albumMap.values()] };
+      case "daemon_album_items":
+        return { albums_rev: rev, album_id: p.album_id, items: itemsMap.get(p.album_id) ?? [], next: null };
+      case "daemon_album_create": {
+        const id = `created-${nextId++}`;
+        const album = { album_id: id, kind: "shared", name: p.name, cover_hash: null, item_count: 0 };
+        albumMap.set(id, album);
+        itemsMap.set(id, []);
+        return { albums_rev: ++rev, album };
+      }
+      case "daemon_album_add_items": {
+        const curItems = itemsMap.get(p.album_id) ?? [];
+        const existing = new Set(curItems.map((x) => x.asset.hash));
+        let added = 0;
+        for (const h of p.hashes) {
+          if (!existing.has(h)) {
+            const found = PHOTOS.find((x) => x.hash === h) ?? { hash: h, media_type: "photo", taken_at: 0 };
+            curItems.push({ asset: found });
+            existing.add(h);
+            added += 1;
+          }
+        }
+        itemsMap.set(p.album_id, curItems);
+        const cur = albumMap.get(p.album_id);
+        if (cur) {
+          albumMap.set(p.album_id, {
+            ...cur,
+            cover_hash: cur.cover_hash ?? curItems[0]?.asset.hash ?? null,
+            item_count: curItems.length,
+          });
+        }
+        return { albums_rev: ++rev, added };
+      }
+      case "daemon_album_remove_items": {
+        const removeSet = new Set(p.hashes);
+        const nextItems = (itemsMap.get(p.album_id) ?? []).filter((x) => !removeSet.has(x.asset.hash));
+        itemsMap.set(p.album_id, nextItems);
+        const cur = albumMap.get(p.album_id);
+        if (cur) {
+          albumMap.set(p.album_id, {
+            ...cur,
+            cover_hash: nextItems[0]?.asset.hash ?? null,
+            item_count: nextItems.length,
+          });
+        }
+        return { albums_rev: ++rev, removed: p.hashes.length };
+      }
+      case "reveal_library":
+        return null;
+      default:
+        return {};
+    }
+  });
+
+  render(App);
+}
+
+beforeEach(() => {
+  setLocale("zh");
+  location.hash = "#/photos";
+  invoke.mockReset();
+  toastSuccess.mockReset();
+  window.matchMedia = () => ({
+    matches: false,
+    media: "",
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+  });
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(cb) {
+        this.cb = cb;
+      }
+      observe() {
+        this.cb([{ isIntersecting: true }]);
+      }
+      disconnect() {}
+    },
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
+
+describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图与批量管理", () => {
+  it("照片页顶栏去掉物理路径与常驻低频大按钮，改用 Select 设备筛选 +「选择」+「···」收口打开照片库和刷新", async () => {
+    setupDesktop();
+    const header = await screen.findByTestId("photos-header");
+
+    // 左侧仅留标题 + 轻量计数，不含物理路径噪音
+    await waitFor(() => {
+      expect(within(header).getByTestId("photos-count").textContent?.trim()).toBe("3 张");
+    });
+    expect(header.textContent).not.toContain("/Users/demo/secret-library-path");
+    expect(header.textContent).not.toContain("原始文件存放在");
+
+    // 取消原生 <select> 与常驻「在文件管理器中打开」「刷新」按钮
+    expect(header.querySelector("select")).toBeNull();
+    expect(within(header).queryByRole("button", { name: "在文件管理器中打开" })).toBeNull();
+    expect(within(header).queryByRole("button", { name: "刷新" })).toBeNull();
+
+    // shadcn-svelte Select 筛选设备生效
+    const selectTrigger = within(header).getByTestId("photos-device-select");
+    expect(selectTrigger.textContent).toContain("全部设备");
+    await fireEvent.click(selectTrigger);
+    const deviceOpt = await screen.findByRole("option", { name: "备用 iPhone" });
+    await fireEvent.pointerDown(deviceOpt, { button: 0 });
+    await fireEvent.pointerUp(deviceOpt, { button: 0 });
+    await waitFor(() => {
+      expect(invoke).toHaveBeenCalledWith("daemon_timeline_page", { cursor: null, limit: 60, device_id: devB });
+    });
+
+    // 「···」DropdownMenu 收口「在文件管理器中打开」和「刷新」
+    const moreBtn = within(header).getByTestId("photos-more-menu");
+    await fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    await fireEvent.click(await within(header).findByRole("menuitem", { name: "在文件管理器中打开" }));
+    expect(invoke).toHaveBeenCalledWith("reveal_library");
+
+    const beforeRefreshCalls = invoke.mock.calls.filter(([c]) => c === "daemon_timeline_page").length;
+    await fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    await fireEvent.click(await within(header).findByRole("menuitem", { name: "刷新" }));
+    await waitFor(() => {
+      expect(invoke.mock.calls.filter(([c]) => c === "daemon_timeline_page").length).toBeGreaterThan(
+        beforeRefreshCalls,
+      );
+    });
+  });
+
+  it("照片页多选双入口（点「选择」/Checkbox）、Shift 区间连选、全选、Esc 退出与批量添加到公共相册", async () => {
+    setupDesktop();
+    await screen.findAllByRole("button", { name: /^查看大图/ });
+
+    // 入口 1：点击「选择」进入多选，顶栏原地切换为批量操作条
+    await fireEvent.click(screen.getByRole("button", { name: "选择" }));
+    const bar = await screen.findByTestId("photos-selection-bar");
+    expect(screen.queryByTestId("photos-header")).toBeNull();
+    expect(within(bar).getByTestId("photos-selected-count").textContent).toContain("已选 0 项");
+    expect(within(bar).getByRole("button", { name: "添加到公共相册" }).disabled).toBe(true);
+
+    // 点击第 1 张，再 Shift+点第 3 张，连续选中全部 3 张
+    const tiles = screen.getAllByRole("button", { name: /^查看大图/ });
+    await fireEvent.click(tiles[0]);
+    expect(within(bar).getByTestId("photos-selected-count").textContent).toContain("已选 1 项");
+    await fireEvent.click(tiles[2], { shiftKey: true });
+    expect(within(bar).getByTestId("photos-selected-count").textContent).toContain("已选 3 项");
+    expect(within(bar).getByRole("button", { name: "取消全选" })).toBeTruthy();
+
+    // Esc 退出多选模式并恢复顶栏
+    await fireEvent.keyDown(window, { key: "Escape" });
+    expect(await screen.findByTestId("photos-header")).toBeTruthy();
+    expect(screen.queryByTestId("photos-selection-bar")).toBeNull();
+
+    // 入口 2：直接点击第 2 张缩略图左上角 Checkbox 进入多选，再点第 3 张，批量添加到公共相册
+    const checkboxes = screen.getAllByRole("checkbox", { name: /^选择照片/ });
+    await fireEvent.click(checkboxes[1]);
+    const bar2 = await screen.findByTestId("photos-selection-bar");
+    expect(within(bar2).getByTestId("photos-selected-count").textContent).toContain("已选 1 项");
+    await fireEvent.click(screen.getAllByRole("button", { name: /^查看大图/ })[2]);
+    expect(within(bar2).getByTestId("photos-selected-count").textContent).toContain("已选 2 项");
+
+    // 点击「添加到公共相册」复用居中 AddToAlbumDialog，点选相册一键批量加入并退出多选
+    await fireEvent.click(within(bar2).getByRole("button", { name: "添加到公共相册" }));
+    const addDialog = await screen.findByRole("dialog", { name: "添加到公共相册" });
+    expect(within(addDialog).getByTestId("add-to-album-count").textContent).toContain("已选 2 项");
+    await fireEvent.click(await within(addDialog).findByRole("button", { name: /^周末出游/ }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加到公共相册" })).toBeNull());
+    expect(invoke).toHaveBeenCalledWith("daemon_album_add_items", {
+      album_id: "shared-1",
+      hashes: [h2, h3],
+    });
+    expect(await screen.findByTestId("photos-header")).toBeTruthy();
+    expect(toastSuccess).toHaveBeenCalledWith("已添加到「周末出游」", undefined);
+  });
+
+  it("相册页新建公共相册后自动进入详情页，支持「+ 添加照片」批量选图并立即刷新详情墙", async () => {
+    location.hash = "#/albums";
+    setupDesktop();
+
+    await fireEvent.click(await screen.findByRole("button", { name: "新建相册" }));
+    const createDlg = await screen.findByRole("dialog", { name: "新建相册" });
+    await fireEvent.input(within(createDlg).getByLabelText("相册名称"), { target: { value: "春游" } });
+    await fireEvent.click(within(createDlg).getByRole("button", { name: "创建" }));
+
+    // 自动进入新建相册「春游」详情页，显示空态与「+ 添加照片」入口
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建相册" })).toBeNull());
+    expect(await screen.findByRole("heading", { name: "春游" })).toBeTruthy();
+    const emptyAddBtn = await screen.findByTestId("album-empty-add-photos");
+
+    // 打开「+ 添加照片」选择器，勾选 2 张照片批量加入
+    await fireEvent.click(emptyAddBtn);
+    const picker = await screen.findByRole("dialog", { name: "添加照片到「春游」" });
+    const pickerTiles = await within(picker).findAllByRole("button", { name: /^查看大图/ });
+    await fireEvent.click(pickerTiles[0]);
+    await fireEvent.click(pickerTiles[2]);
+    expect(within(picker).getByTestId("album-photo-picker-count").textContent).toContain("已选 2 项");
+
+    await fireEvent.click(within(picker).getByRole("button", { name: "添加 2 张" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加照片到「春游」" })).toBeNull());
+    expect(invoke).toHaveBeenCalledWith("daemon_album_add_items", {
+      album_id: "created-1",
+      hashes: [h1, h3],
+    });
+    expect(toastSuccess).toHaveBeenCalledWith("已添加到「春游」", undefined);
+
+    // 详情页照片墙已刷新出 2 张照片
+    const wall = await screen.findByTestId("album-photo-wall");
+    expect(within(wall).getAllByRole("button", { name: /^查看大图/ })).toHaveLength(2);
+  });
+
+  it("公共相册详情多选批量移出、来源相册（我的相册）详情多选批量加入公共相册", async () => {
+    location.hash = "#/albums";
+    setupDesktop();
+
+    // 1. 进入公共相册「周末出游」，确认无裸露移除钮且低频操作收进 [···]，多选 2 张批量移出
+    await fireEvent.click(await screen.findByRole("button", { name: /^周末出游/ }));
+    const sharedWall = await screen.findByTestId("album-photo-wall");
+    expect(within(sharedWall).queryByRole("button", { name: "移出相册" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "改名" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "删除相册" })).toBeNull();
+
+    const sharedChecks = within(sharedWall).getAllByRole("checkbox", { name: /^选择照片/ });
+    await fireEvent.click(sharedChecks[0]);
+    await fireEvent.click(sharedChecks[1], { shiftKey: true });
+    const albumBar = await screen.findByTestId("album-selection-bar");
+    expect(within(albumBar).getByTestId("album-selected-count").textContent).toContain("已选 2 项");
+
+    await fireEvent.click(within(albumBar).getByRole("button", { name: "移出相册" }));
+    await waitFor(() => expect(screen.getByText("这个相册还没有照片。")).toBeTruthy());
+    expect(invoke).toHaveBeenCalledWith("daemon_album_remove_items", {
+      album_id: "shared-1",
+      hashes: [h1, h2],
+    });
+    expect(toastSuccess).toHaveBeenCalledWith("已移出 2 项。", undefined);
+
+    // 2. 返回列表进入来源相册「旅行」，多选 2 张并复用居中 AddToAlbumDialog 批量加入公共相册
+    await fireEvent.click(screen.getByRole("button", { name: "返回相册列表" }));
+    await fireEvent.click(await screen.findByRole("button", { name: /^旅行/ }));
+    expect(screen.queryByTestId("album-detail-more")).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加照片" })).toBeNull();
+
+    await fireEvent.click(screen.getByRole("button", { name: "选择" }));
+    const srcBar = await screen.findByTestId("album-selection-bar");
+    await fireEvent.click(within(srcBar).getByRole("button", { name: "全选" }));
+    expect(within(srcBar).getByTestId("album-selected-count").textContent).toContain("已选 2 项");
+
+    await fireEvent.click(within(srcBar).getByRole("button", { name: "添加到公共相册" }));
+    const addDlg = await screen.findByRole("dialog", { name: "添加到公共相册" });
+    expect(within(addDlg).getByTestId("add-to-album-count").textContent).toContain("已选 2 项");
+    await fireEvent.click(await within(addDlg).findByRole("button", { name: /^周末出游/ }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "添加到公共相册" })).toBeNull());
+    expect(invoke).toHaveBeenCalledWith("daemon_album_add_items", {
+      album_id: "shared-1",
+      hashes: [h1, h2],
+    });
+    expect(screen.queryByTestId("album-selection-bar")).toBeNull();
+  });
+});
