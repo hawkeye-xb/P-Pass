@@ -305,9 +305,11 @@ private fun buildRuntime(app: Context, key: String): AndroidFlowRuntime {
         scopeProvider = { effectiveScope() },
         captureAtMs = captureTimeReader::read,
     )
+    val sourceAlbumResolver = SourceAlbumResolver.forAndroid(app, folderRegistry)
     val delivery = NativeFlowDeliveryPort(
         bridge = bridge,
         serve = { lease, _ -> importer.serve(lease) },
+        resolveSourceAlbum = sourceAlbumResolver::resolve,
         pairing = pairing,
         desktopFor = desktopFor,
         subscribe = { p, onConnected, onEvent ->

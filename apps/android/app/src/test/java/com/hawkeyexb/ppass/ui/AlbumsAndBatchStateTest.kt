@@ -1,0 +1,234 @@
+package com.hawkeyexb.ppass.ui
+
+import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
+import com.hawkeyexb.ppass.backup.flow.DeliveryRequest
+import com.hawkeyexb.ppass.backup.flow.PairingId
+import com.hawkeyexb.ppass.backup.flow.SourceAlbumResolver
+import com.hawkeyexb.ppass.backup.order.MediaDetails
+import com.hawkeyexb.ppass.backup.order.MediaSnapshot
+import com.hawkeyexb.ppass.backup.order.Order
+import com.hawkeyexb.ppass.backup.order.OrderState
+import com.hawkeyexb.ppass.proto.AlbumItemMeta
+import com.hawkeyexb.ppass.proto.AlbumSummary
+import com.hawkeyexb.ppass.proto.AssetMeta
+import com.hawkeyexb.ppass.proto.FLOW_SOURCE_AUTO
+import com.hawkeyexb.ppass.proto.FLOW_SOURCE_PICKED
+import com.hawkeyexb.ppass.proto.FlowFetchRequest
+import com.hawkeyexb.ppass.proto.ProtoJson
+import com.hawkeyexb.ppass.transport.readSubscriptionFrames
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * #2177：Android M2-2 公共/我的相册权限投影、离线只读、多选批量状态、
+ * 详情三态/来源、#248 重复合并统计、`source_album` 上传与 `albums.changed` 订阅行为单测（JVM E2）。
+ */
+class AlbumsAndBatchStateTest {
+
+    private val me = "a".repeat(64)
+    private val other = "b".repeat(64)
+
+    @Test
+    fun partition_albums_separates_shared_and_local_source_albums() {
+        val list = listOf(
+            AlbumSummary(albumId = "s1", kind = ALBUM_KIND_SHARED, ownerDevice = other, name = "Family", updatedAt = 10),
+            AlbumSummary(albumId = "s2", kind = ALBUM_KIND_SHARED, ownerDevice = me, name = "Trip", updatedAt = 30),
+            AlbumSummary(albumId = "m1", kind = ALBUM_KIND_SOURCE, ownerDevice = me, name = "Screenshots"),
+            AlbumSummary(albumId = "m2", kind = ALBUM_KIND_SOURCE, ownerDevice = me, name = "Camera"),
+            AlbumSummary(albumId = "m-other", kind = ALBUM_KIND_SOURCE, ownerDevice = other, name = "OtherPhone"),
+        )
+        val sections = partitionAlbums(list, localNodeId = me)
+        assertEquals(listOf("s2", "s1"), sections.shared.map { it.albumId })
+        assertEquals(listOf("m2", "m1"), sections.mine.map { it.albumId })
+    }
+
+    @Test
+    fun shared_album_permissions_enforce_creator_and_online_rules() {
+        val myShared = AlbumSummary(albumId = "s1", kind = ALBUM_KIND_SHARED, ownerDevice = me, name = "Trip")
+        val otherShared = AlbumSummary(albumId = "s2", kind = ALBUM_KIND_SHARED, ownerDevice = other, name = "Family")
+        val sourceAlbum = AlbumSummary(albumId = "m1", kind = ALBUM_KIND_SOURCE, ownerDevice = me, name = "Camera")
+
+        val creatorOnline = albumPermissionsOf(myShared, localNodeId = me, isOnline = true)
+        assertTrue(creatorOnline.canAddItems)
+        assertTrue(creatorOnline.canRename)
+        assertTrue(creatorOnline.canDelete)
+
+        val creatorOffline = albumPermissionsOf(myShared, localNodeId = me, isOnline = false)
+        assertFalse(creatorOffline.canAddItems)
+        assertFalse(creatorOffline.canRename)
+        assertFalse(creatorOffline.canDelete)
+        assertTrue(creatorOffline.isCreator)
+
+        val memberOnline = albumPermissionsOf(otherShared, localNodeId = me, isOnline = true)
+        assertTrue(memberOnline.canAddItems)
+        assertFalse(memberOnline.canRename)
+        assertFalse(memberOnline.canDelete)
+
+        val sourcePerms = albumPermissionsOf(sourceAlbum, localNodeId = me, isOnline = true)
+        assertFalse(sourcePerms.isShared)
+        assertFalse(sourcePerms.canAddItems)
+        assertFalse(sourcePerms.canRename)
+        assertFalse(sourcePerms.canDelete)
+
+        assertTrue(canCreateSharedAlbum(isOnline = true))
+        assertFalse(canCreateSharedAlbum(isOnline = false))
+    }
+
+    @Test
+    fun remove_album_item_allows_creator_all_and_member_only_own_when_online() {
+        val myShared = AlbumSummary(albumId = "s1", kind = ALBUM_KIND_SHARED, ownerDevice = me, name = "Trip")
+        val otherShared = AlbumSummary(albumId = "s2", kind = ALBUM_KIND_SHARED, ownerDevice = other, name = "Family")
+        val mineItem = AlbumItemMeta(asset = AssetMeta(hash = "h1"), addedBy = me)
+        val otherItem = AlbumItemMeta(asset = AssetMeta(hash = "h2"), addedBy = other)
+
+        assertTrue(canRemoveAlbumItem(myShared, otherItem, localNodeId = me, isOnline = true))
+        assertFalse(canRemoveAlbumItem(myShared, otherItem, localNodeId = me, isOnline = false))
+
+        assertTrue(canRemoveAlbumItem(otherShared, mineItem, localNodeId = me, isOnline = true))
+        assertFalse(canRemoveAlbumItem(otherShared, otherItem, localNodeId = me, isOnline = true))
+
+        val removable = removableHashesInAlbum(
+            album = otherShared,
+            items = listOf(mineItem, otherItem),
+            selectedHashes = setOf("h1", "h2"),
+            localNodeId = me,
+            isOnline = true,
+        )
+        assertEquals(listOf("h1"), removable)
+    }
+
+    @Test
+    fun multi_select_state_transitions_and_retention() {
+        val initial = MultiSelectState()
+        assertFalse(initial.active)
+        assertEquals(0, initial.count)
+
+        val entered = initial.enterWith("h1")
+        assertTrue(entered.active)
+        assertEquals(setOf("h1"), entered.selectedHashes)
+
+        val toggled = entered.toggle("h2").toggle("h1")
+        assertEquals(setOf("h2"), toggled.selectedHashes)
+
+        val retained = toggled.selectAll(listOf("h1", "h2", "h3")).retainVisible(setOf("h2", "h3"))
+        assertEquals(setOf("h2", "h3"), retained.selectedHashes)
+
+        val cleared = retained.clear()
+        assertFalse(cleared.active)
+        assertFalse(cleared.hasSelection)
+    }
+
+    @Test
+    fun asset_detail_info_projects_presence_and_backup_sources() {
+        assertEquals(AssetPresenceState.LocalAndDesktop, assetPresenceOf(onDesktop = true, onLocalDevice = true))
+        assertEquals(AssetPresenceState.DesktopOnly, assetPresenceOf(onDesktop = true, onLocalDevice = false))
+        assertEquals(AssetPresenceState.LocalOnly, assetPresenceOf(onDesktop = false, onLocalDevice = true))
+
+        val multiSource = assetDetailInfoOf(
+            asset = AssetMeta(hash = "h1", srcDevice = me, sourceCount = 3),
+            isMine = true,
+            onLocalDevice = true,
+            thisDeviceLabel = "本机",
+            otherDeviceLabel = "家人设备",
+        )
+        assertEquals(AssetPresenceState.LocalAndDesktop, multiSource.presence)
+        assertEquals(listOf("本机", "家人设备"), multiSource.backupSources)
+        assertEquals(1, multiSource.extraSourceCount)
+
+        val desktopOnly = assetDetailInfoOf(
+            asset = AssetMeta(hash = "h2", srcDevice = other, sourceCount = 1),
+            isMine = false,
+            onLocalDevice = false,
+            thisDeviceLabel = "本机",
+            otherDeviceLabel = "家人设备",
+        )
+        assertEquals(AssetPresenceState.DesktopOnly, desktopOnly.presence)
+        assertEquals(listOf("家人设备"), desktopOnly.backupSources)
+        assertEquals(0, desktopOnly.extraSourceCount)
+    }
+
+    @Test
+    fun merged_duplicate_count_only_counts_confirmed_in_scope_duplicate_hashes() {
+        val orders = sequenceOf(
+            Order(1, 10, "1:1", 100L, "hash-a", OrderState.CONFIRMED, 0, "p1", 0, 0, dateAddedSec = 500),
+            Order(2, 11, "1:1", 100L, "hash-a", OrderState.CONFIRMED, 0, "p1", 0, 0, dateAddedSec = 501),
+            Order(3, 12, "1:1", 100L, "hash-a", OrderState.CONFIRMED, 0, "p1", 0, 0, sourceMissing = true, dateAddedSec = 502),
+            Order(4, 13, "1:1", 100L, "hash-b", OrderState.CONFIRMED, 0, "p1", 0, 0, dateAddedSec = 503),
+            Order(5, 14, "1:1", 200L, "hash-a", OrderState.CONFIRMED, 0, "p1", 0, 0, dateAddedSec = 504),
+            Order(6, 15, "1:1", 100L, "hash-b", OrderState.PENDING, 0, "p1", 0, 0, dateAddedSec = 505),
+        )
+        assertEquals(1, mergedDuplicateCountOf(orders, bucketIds = setOf(100L), sinceSec = 500L))
+        assertEquals(2, mergedDuplicateCountOf(orders, bucketIds = setOf(100L, 200L), sinceSec = null))
+        assertEquals(0, mergedDuplicateCountOf(orders, bucketIds = emptySet(), sinceSec = null))
+    }
+
+    @Test
+    fun source_album_resolver_maps_system_bucket_and_saf_folder_and_skips_picked() {
+        val folderBucket = FOLDER_ID_FLAG or 7L
+        val resolver = SourceAlbumResolver(
+            lookupFolderName = { id -> if (id == folderBucket) "Travel RAW" else null },
+            listMediaBuckets = { mapOf(42L to "Camera", 99L to "Screenshots") },
+        )
+        fun req(bucketId: Long, source: String = FLOW_SOURCE_AUTO) = DeliveryRequest(
+            orderId = 1L,
+            pairingId = PairingId("p1"),
+            contentHash = "h".repeat(64),
+            details = MediaDetails(
+                snapshot = MediaSnapshot(mediaId = 1L, sourceVersion = "1:1", bucketId = bucketId, generation = 1L),
+                uri = "content://media/1",
+                fileName = "IMG_001.jpg",
+                mimeType = "image/jpeg",
+                sizeBytes = 100L,
+                captureAtMs = 1000L,
+            ),
+            source = source,
+        )
+
+        assertEquals("Camera", resolver.resolve(req(42L)))
+        assertEquals("Travel RAW", resolver.resolve(req(folderBucket)))
+        assertNull(resolver.resolve(req(42L, source = FLOW_SOURCE_PICKED)))
+
+        val encodedWithAlbum = ProtoJson.encodeToJsonElement(
+            FlowFetchRequest.serializer(),
+            FlowFetchRequest(queueSequence = 1L, sourceAlbum = "Camera"),
+        ) as JsonObject
+        assertEquals(JsonPrimitive("Camera"), encodedWithAlbum["source_album"])
+
+        val encodedLegacy = ProtoJson.encodeToJsonElement(
+            FlowFetchRequest.serializer(),
+            FlowFetchRequest(queueSequence = 1L, sourceAlbum = null),
+        ) as JsonObject
+        assertFalse("source_album 为 null 时不应上线", encodedLegacy.containsKey("source_album"))
+    }
+
+    @Test
+    fun albums_changed_push_triggers_invalidation() = runBlocking {
+        val frames = ArrayDeque<JsonObject>(
+            listOf(
+                buildJsonObject { put("ok", JsonPrimitive(true)) },
+                buildJsonObject { put("event", JsonPrimitive("albums.changed")) },
+            ),
+        )
+        var connected = 0
+        var invalidated = 0
+        try {
+            readSubscriptionFrames(
+                nextFrame = { frames.removeFirstOrNull() ?: throw CancellationException("done") },
+                onConnected = { connected++ },
+                onFlowEvent = { _, _ -> },
+                onInvalidated = { invalidated++ },
+            )
+        } catch (_: CancellationException) {
+        }
+        assertEquals(1, connected)
+        assertEquals(1, invalidated)
+    }
+}

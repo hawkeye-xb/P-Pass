@@ -49,22 +49,44 @@ internal fun tabCellStyle(selected: Boolean): TabCellStyle =
         TabCellStyle(tint = PPColor.Ink40, fontWeight = FontWeight.Medium)
     }
 
+/** 手机端底部 3 Tab 枚举：图库（0）/ 相册（1）/ 备份（2）。 */
+internal enum class MainTab(val index: Int) {
+    Gallery(0),
+    Albums(1),
+    Backup(2);
+
+    companion object {
+        fun fromIndex(index: Int): MainTab = entries.firstOrNull { it.index == index } ?: Gallery
+    }
+}
+
 @Composable
 fun TwoTabs(
     tab: Int,
     onTab: (Int) -> Unit,
     photos: @Composable () -> Unit,
     backup: @Composable () -> Unit,
+    albums: (@Composable () -> Unit)? = null,
     background: Color = PPColor.Paper,
     showTabBar: Boolean = true,
-    // 长期失联时在设置图标角标显示红点。
+    // 长期失联时在备份图标角标显示红点。
     settingsAlert: Boolean = false,
     // 系统告示条仅在「备份」tab（HomeScreen）展示。
 ) {
+    val activeTab = MainTab.fromIndex(tab)
+    val backupIndex = if (albums != null) MainTab.Backup.index else 1
     PPScreen(background = background) {
         Column(Modifier.fillMaxSize()) {
             Box(Modifier.weight(1f)) {
-                if (tab == 0) photos() else backup()
+                if (albums != null) {
+                    when (activeTab) {
+                        MainTab.Gallery -> photos()
+                        MainTab.Albums -> albums()
+                        MainTab.Backup -> backup()
+                    }
+                } else {
+                    if (tab == 0) photos() else backup()
+                }
             }
             if (showTabBar) {
                 HorizontalDivider(color = PPColor.Border)
@@ -77,7 +99,7 @@ fun TwoTabs(
                         .testTag("two_tabs_bar"),
                 ) {
                     TabCell(
-                        label = stringResource(R.string.tab_photos),
+                        label = stringResource(if (albums != null) R.string.tab_gallery else R.string.tab_photos),
                         selected = tab == 0,
                         modifier = Modifier.weight(1f).testTag("tab_cell_photos"),
                         icon = { tint ->
@@ -89,19 +111,34 @@ fun TwoTabs(
                         },
                         onClick = { onTab(0) },
                     )
+                    if (albums != null) {
+                        TabCell(
+                            label = stringResource(R.string.tab_albums),
+                            selected = tab == MainTab.Albums.index,
+                            modifier = Modifier.weight(1f).testTag("tab_cell_albums"),
+                            icon = { tint ->
+                                AlbumsTabIcon(
+                                    tint = tint,
+                                    selected = tab == MainTab.Albums.index,
+                                    modifier = Modifier.testTag("tab_icon_albums"),
+                                )
+                            },
+                            onClick = { onTab(MainTab.Albums.index) },
+                        )
+                    }
                     TabCell(
                         label = stringResource(R.string.tab_settings),
-                        selected = tab == 1,
+                        selected = tab == backupIndex,
                         modifier = Modifier.weight(1f).testTag("tab_cell_settings"),
                         icon = { tint ->
                             BackupTabIcon(
                                 tint = tint,
-                                selected = tab == 1,
+                                selected = tab == backupIndex,
                                 modifier = Modifier.testTag("tab_icon_settings"),
                             )
                         },
                         alert = settingsAlert,
-                        onClick = { onTab(1) },
+                        onClick = { onTab(backupIndex) },
                     )
                 }
             }

@@ -847,6 +847,7 @@ fun PPassApp() {
             }
             var pendingWifiOff by remember { mutableStateOf(false) }
             var photoViewerOpen by remember { mutableStateOf(false) }
+            var albumDetailOpen by remember { mutableStateOf(false) }
             var storageDetailOpen by remember { mutableStateOf(false) }
             LaunchedEffect(batteryWhitelisted) {
                 userRequestedBackgroundBackup = prefs.requested()
@@ -996,7 +997,7 @@ fun PPassApp() {
                 tab = tab,
                 onTab = { tab = it },
                 background = twoTabsBackground(viewerOpen = photoViewerOpen),
-                showTabBar = !photoViewerOpen && !storageDetailOpen,
+                showTabBar = !photoViewerOpen && !storageDetailOpen && !albumDetailOpen,
                 settingsAlert = connection.needsRepair ||
                     backgroundBackupState == BackgroundBackupState.NeedsSystemAuthorization ||
                     backgroundBackupState == BackgroundBackupState.SystemStoppedWatcher,
@@ -1045,6 +1046,16 @@ fun PPassApp() {
                                 context.getString(R.string.photos_scope_empty_since, scopeSinceDate(it, System.currentTimeMillis()), s.pairing.storageDeviceName)
                             } ?: context.getString(R.string.photos_scope_empty_all, s.pairing.storageDeviceName)
                         } else null,
+                        onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                    )
+                },
+                albums = {
+                    com.hawkeyexb.ppass.ui.AlbumsScreen(
+                        holder = timeline,
+                        connection = connection,
+                        onViewerOpenChange = { photoViewerOpen = it },
+                        onDetailOpenChange = { albumDetailOpen = it },
+                        onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                     )
                 },
                 backup = {
@@ -1058,6 +1069,7 @@ fun PPassApp() {
                         storageName = s.pairing.storageDeviceName,
                         state = holder.state.value,
                         triplet = holder.triplet.value,
+                        mergedDuplicates = holder.mergedDuplicates.value,
                         commandPending = holder.commandPending.value,
                         missingSourceNotice = holder.missingSourceNotice.value,
                         onAcknowledgeMissingSource = { holder.acknowledgeMissingSourceNotice() },

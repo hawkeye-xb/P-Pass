@@ -155,6 +155,7 @@ internal fun HomeScreen(
     onOpenExternalUrl: (String) -> Unit = {},
     cacheUsageLabel: String? = null,
     onClearCache: (() -> Unit)? = null,
+    mergedDuplicates: Int = 0,
     notice: (@Composable () -> Unit)? = null,
 ) {
     val line = statusLineOf(state, triplet?.k ?: 0L)
@@ -319,6 +320,15 @@ internal fun HomeScreen(
                         lastSuccessText(t.lastSuccessAt),
                         fontSize = 14.sp, color = PPColor.Ink60,
                     )
+                    if (mergedDuplicates > 0) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            stringResource(R.string.backup_merged_duplicates_hint, mergedDuplicates),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = PPColor.Ink40,
+                            modifier = Modifier.testTag("hero_merged_duplicates_hint"),
+                        )
+                    }
                 } else if (heroRender == HeroRender.Unreconciled) {
                     Text(
                         stringResource(R.string.hero_unreconciled_title),

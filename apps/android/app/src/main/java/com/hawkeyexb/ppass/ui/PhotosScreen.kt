@@ -86,8 +86,20 @@ import com.hawkeyexb.ppass.backup.resolveLocalMediaUri
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.log.PLog
+import com.hawkeyexb.ppass.proto.AlbumAddItemsReply
+import com.hawkeyexb.ppass.proto.AlbumAddItemsRequest
+import com.hawkeyexb.ppass.proto.AlbumCreateReply
+import com.hawkeyexb.ppass.proto.AlbumCreateRequest
+import com.hawkeyexb.ppass.proto.AlbumDeleteReply
+import com.hawkeyexb.ppass.proto.AlbumDeleteRequest
+import com.hawkeyexb.ppass.proto.AlbumItemsQuery
+import com.hawkeyexb.ppass.proto.AlbumItemsReply
 import com.hawkeyexb.ppass.proto.AlbumListQuery
 import com.hawkeyexb.ppass.proto.AlbumListReply
+import com.hawkeyexb.ppass.proto.AlbumRemoveItemsReply
+import com.hawkeyexb.ppass.proto.AlbumRemoveItemsRequest
+import com.hawkeyexb.ppass.proto.AlbumRenameReply
+import com.hawkeyexb.ppass.proto.AlbumRenameRequest
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.Codes
 import com.hawkeyexb.ppass.proto.Methods
@@ -189,6 +201,78 @@ class TimelineLoader(
         )
         check(resp.ok) { "album.list rejected: ${resp.error?.reason}" }
         return ProtoJson.decodeFromJsonElement(AlbumListReply.serializer(), resp.result!!)
+    }
+
+    suspend fun albumItems(albumId: String, cursor: String? = null, limit: Int = 60): AlbumItemsReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_ITEMS,
+            ProtoJson.encodeToJsonElement(
+                AlbumItemsQuery.serializer(),
+                AlbumItemsQuery(albumId = albumId, cursor = cursor, limit = limit),
+            ),
+        )
+        check(resp.ok) { "album.items rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumItemsReply.serializer(), resp.result!!)
+    }
+
+    suspend fun createSharedAlbum(name: String): AlbumCreateReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_CREATE,
+            ProtoJson.encodeToJsonElement(AlbumCreateRequest.serializer(), AlbumCreateRequest(name = name)),
+        )
+        check(resp.ok) { "album.create rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumCreateReply.serializer(), resp.result!!)
+    }
+
+    suspend fun renameSharedAlbum(albumId: String, name: String): AlbumRenameReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_RENAME,
+            ProtoJson.encodeToJsonElement(
+                AlbumRenameRequest.serializer(),
+                AlbumRenameRequest(albumId = albumId, name = name),
+            ),
+        )
+        check(resp.ok) { "album.rename rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumRenameReply.serializer(), resp.result!!)
+    }
+
+    suspend fun deleteSharedAlbum(albumId: String): AlbumDeleteReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_DELETE,
+            ProtoJson.encodeToJsonElement(AlbumDeleteRequest.serializer(), AlbumDeleteRequest(albumId = albumId)),
+        )
+        check(resp.ok) { "album.delete rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumDeleteReply.serializer(), resp.result!!)
+    }
+
+    suspend fun addAlbumItems(albumId: String, hashes: List<String>): AlbumAddItemsReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_ADD_ITEMS,
+            ProtoJson.encodeToJsonElement(
+                AlbumAddItemsRequest.serializer(),
+                AlbumAddItemsRequest(albumId = albumId, hashes = hashes),
+            ),
+        )
+        check(resp.ok) { "album.add_items rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumAddItemsReply.serializer(), resp.result!!)
+    }
+
+    suspend fun removeAlbumItems(albumId: String, hashes: List<String>): AlbumRemoveItemsReply {
+        ensureBound()
+        val resp = client.call(
+            daemon, Methods.ALBUM_REMOVE_ITEMS,
+            ProtoJson.encodeToJsonElement(
+                AlbumRemoveItemsRequest.serializer(),
+                AlbumRemoveItemsRequest(albumId = albumId, hashes = hashes),
+            ),
+        )
+        check(resp.ok) { "album.remove_items rejected: ${resp.error?.reason}" }
+        return ProtoJson.decodeFromJsonElement(AlbumRemoveItemsReply.serializer(), resp.result!!)
     }
 
     suspend fun download(
@@ -321,9 +405,12 @@ internal fun PhotosScreen(
     guideActionGoesToSettings: Boolean = false,
     onGuideDismiss: () -> Unit = {},
     scopeEmptyHint: String? = null,
+    onShowNotice: (String) -> Unit = {},
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val loader = holder.loader
-    val localMedia = rememberLocalSourceLoader(loader, LocalContext.current)
+    val localMedia = rememberLocalSourceLoader(loader, context)
     val items = holder.items
     val next = holder.next
     val loading = holder.loading
@@ -334,8 +421,19 @@ internal fun PhotosScreen(
 
     var viewer by remember { mutableStateOf<MediaViewerSession?>(null) }
     var filter by remember { mutableStateOf(TimelineFilter.All) }
+    var multiSelect by remember { mutableStateOf(MultiSelectState()) }
+    var batchBusy by remember { mutableStateOf(false) }
+    var showAlbumPicker by remember { mutableStateOf(false) }
     val localNodeId = loader?.localNodeIdHex()
     val shown = filterAssetsBySource(items, filter, localNodeId)
+    val sharedAlbums = remember(holder.albums, localNodeId) {
+        partitionAlbums(holder.albums.albums, localNodeId).shared
+    }
+    val batchShareLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) {
+        shareDir(context).listFiles()?.forEach { if (it.isFile) it.delete() }
+    }
     val updateViewer: (MediaViewerSession?) -> Unit = { next ->
         val resolved = if (loader != null) next else null
         viewer = resolved
@@ -356,6 +454,33 @@ internal fun PhotosScreen(
         }
         MediaViewer(loader, localMedia, currentViewer, localNodeId) { updateViewer(null) }
         return
+    }
+    if (multiSelect.active) {
+        BackHandler { multiSelect = multiSelect.clear() }
+    }
+    if (showAlbumPicker) {
+        SharedAlbumPickerDialog(
+            sharedAlbums = sharedAlbums,
+            onDismiss = { showAlbumPicker = false },
+            onPick = { target ->
+                showAlbumPicker = false
+                val hashes = multiSelect.selectedHashes.toList()
+                if (!connection.isConnected) {
+                    onShowNotice(context.getString(R.string.albums_offline_write_blocked))
+                    return@SharedAlbumPickerDialog
+                }
+                scope.launch {
+                    val reply = runCatching { loader?.addAlbumItems(target.albumId, hashes) }.getOrNull()
+                    if (reply != null) {
+                        holder.refreshAlbums()
+                        multiSelect = multiSelect.clear()
+                        onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
+                    } else {
+                        onShowNotice(context.getString(R.string.albums_op_failed))
+                    }
+                }
+            },
+        )
     }
 
     Column(Modifier.fillMaxSize().background(PPColor.Paper)) {
@@ -418,19 +543,49 @@ internal fun PhotosScreen(
             )
         }
 
-        FlowRow(
+        Row(
             Modifier.fillMaxWidth().padding(PPSize.PageGutter, 0.dp, PPSize.PageGutter, 12.dp).zIndex(1f),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            PhotoFilterChip(stringResource(R.string.chip_all), filter == TimelineFilter.All) {
-                filter = TimelineFilter.All
-            }
-            PhotoFilterChip(stringResource(R.string.chip_local), filter == TimelineFilter.LocalOnly) {
-                filter = TimelineFilter.LocalOnly
-            }
-            PhotoFilterChip(stringResource(R.string.chip_family), filter == TimelineFilter.Family) {
-                filter = TimelineFilter.Family
+            if (multiSelect.active) {
+                Text(
+                    stringResource(R.string.batch_selected_count, multiSelect.count),
+                    style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
+                    color = PPColor.Ink,
+                )
+                androidx.compose.material3.TextButton(onClick = { multiSelect = multiSelect.clear() }) {
+                    Text(
+                        stringResource(R.string.batch_cancel_action),
+                        style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+                        color = PPColor.Ink,
+                    )
+                }
+            } else {
+                FlowRow(
+                    modifier = Modifier.weight(1f).zIndex(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    PhotoFilterChip(stringResource(R.string.chip_all), filter == TimelineFilter.All) {
+                        filter = TimelineFilter.All
+                    }
+                    PhotoFilterChip(stringResource(R.string.chip_local), filter == TimelineFilter.LocalOnly) {
+                        filter = TimelineFilter.LocalOnly
+                    }
+                    PhotoFilterChip(stringResource(R.string.chip_family), filter == TimelineFilter.Family) {
+                        filter = TimelineFilter.Family
+                    }
+                }
+                if (shown.isNotEmpty()) {
+                    androidx.compose.material3.TextButton(onClick = { multiSelect = multiSelect.enterEmpty() }) {
+                        Text(
+                            stringResource(R.string.batch_select_action),
+                            style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
+                            color = PPColor.Ink,
+                        )
+                    }
+                }
             }
         }
 
@@ -509,13 +664,24 @@ internal fun PhotosScreen(
                         )
                     }
                     items(group, key = { it.hash }) { asset ->
-                        ThumbCell(
-                            localMedia, asset,
+                        SelectableThumbCell(
+                            localMedia = localMedia,
+                            asset = asset,
                             isMine = localNodeId?.let { asset.sourceDeviceOrNull() == it } == true,
+                            selectionActive = multiSelect.active,
+                            selected = asset.hash in multiSelect.selectedHashes,
                             refreshGeneration = refreshGeneration,
-                        ) {
-                            updateViewer(MediaViewerSession.open(shown, asset.hash))
-                        }
+                            onClick = {
+                                if (multiSelect.active) {
+                                    multiSelect = multiSelect.toggle(asset.hash)
+                                } else {
+                                    updateViewer(MediaViewerSession.open(shown, asset.hash))
+                                }
+                            },
+                            onLongClick = {
+                                multiSelect = multiSelect.enterWith(asset.hash)
+                            },
+                        )
                     }
                 }
                 if (next != null) {
@@ -528,12 +694,63 @@ internal fun PhotosScreen(
             }
         }
         }
+        if (multiSelect.active) {
+            BatchActionBar(
+                selectedCount = multiSelect.count,
+                busy = batchBusy,
+                showAddToAlbum = true,
+                addToAlbumEnabled = connection.isConnected,
+                onSave = {
+                    val targets = shown.filter { it.hash in multiSelect.selectedHashes }
+                    if (targets.isEmpty() || batchBusy) return@BatchActionBar
+                    batchBusy = true
+                    scope.launch {
+                        try {
+                            val summary = runBatchSaveToGallery(context, localMedia, targets, localNodeId)
+                            onShowNotice(formatBatchSaveNotice(context, summary))
+                            multiSelect = multiSelect.clear()
+                        } finally {
+                            batchBusy = false
+                        }
+                    }
+                },
+                onShare = {
+                    val targets = shown.filter { it.hash in multiSelect.selectedHashes }
+                    if (targets.isEmpty() || batchBusy) return@BatchActionBar
+                    batchBusy = true
+                    scope.launch {
+                        try {
+                            val prepared = prepareBatchShareFiles(context, localMedia, targets, localNodeId)
+                            batchShareLauncher.launch(
+                                shareMultipleIntent(
+                                    context,
+                                    prepared,
+                                    context.getString(R.string.share_to),
+                                ),
+                            )
+                            multiSelect = multiSelect.clear()
+                        } catch (_: Throwable) {
+                            onShowNotice(context.getString(R.string.batch_share_failed))
+                        } finally {
+                            batchBusy = false
+                        }
+                    }
+                },
+                onAddToAlbum = {
+                    if (!connection.isConnected) {
+                        onShowNotice(context.getString(R.string.albums_offline_write_blocked))
+                    } else {
+                        showAlbumPicker = true
+                    }
+                },
+            )
+        }
         }
     }
 }
 
 @Composable
-private fun rememberLocalSourceLoader(
+internal fun rememberLocalSourceLoader(
     loader: TimelineLoader?,
     context: Context,
 ): LocalFirstLoader<Bitmap> {
@@ -664,7 +881,7 @@ internal fun dimensionsText(width: Int, height: Int): String? =
     if (width > 0 && height > 0) "$width×$height" else null
 
 @Composable
-private fun MediaViewer(
+internal fun MediaViewer(
     loader: TimelineLoader,
     localMedia: LocalFirstLoader<Bitmap>,
     session: MediaViewerSession,
@@ -822,6 +1039,7 @@ private fun PhotoViewer(
             fontSize = 13.sp, color = PPColor.PaperDim,
             modifier = Modifier.padding(horizontal = 10.dp),
         )
+        ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
         Spacer(Modifier.height(8.dp))
         Box(
             Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(20.dp)),
@@ -972,6 +1190,54 @@ private fun PhotosGuideCard(
             onClose = onDismiss,
         )
     }
+}
+
+@Composable
+internal fun ViewerDetailMetaRow(
+    asset: AssetMeta,
+    isMine: Boolean,
+    onLocalDevice: Boolean,
+) {
+    val onLocal by produceState(initialValue = onLocalDevice, asset.hash) {
+        val localIdx = withContext(Dispatchers.IO) { runCatching { readLocalSourceIndex() }.getOrNull() }
+        value = localIdx?.find(asset.hash) != null
+    }
+    val thisDeviceLabel = stringResource(R.string.detail_source_this_device)
+    val otherDeviceLabel = stringResource(R.string.detail_source_other_device)
+    val info = remember(asset, isMine, onLocal, thisDeviceLabel, otherDeviceLabel) {
+        assetDetailInfoOf(
+            asset = asset,
+            isMine = isMine,
+            onLocalDevice = onLocal,
+            thisDeviceLabel = thisDeviceLabel,
+            otherDeviceLabel = otherDeviceLabel,
+        )
+    }
+    val presenceLabel = stringResource(
+        when (info.presence) {
+            AssetPresenceState.LocalOnly -> R.string.detail_presence_local_only
+            AssetPresenceState.LocalAndDesktop -> R.string.detail_presence_local_and_desktop
+            AssetPresenceState.DesktopOnly -> R.string.detail_presence_desktop_only
+        },
+    )
+    val sourcesJoined = buildString {
+        append(info.backupSources.joinToString("、"))
+        if (info.extraSourceCount > 0) {
+            if (isNotEmpty()) append(" ")
+            append(stringResource(R.string.detail_sources_more, info.extraSourceCount))
+        }
+    }
+    val line = if (sourcesJoined.isNotEmpty()) {
+        "$presenceLabel · ${stringResource(R.string.detail_sources_label, sourcesJoined)}"
+    } else {
+        presenceLabel
+    }
+    Text(
+        text = line,
+        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
+        color = PPColor.PaperDim,
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
+    )
 }
 
 @Composable

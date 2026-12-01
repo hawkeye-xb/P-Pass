@@ -127,6 +127,10 @@ class BackupUiStateHolder(
     private val _projection = mutableStateOf<FlowProjection?>(null)
     val projection: State<FlowProjection?> get() = _projection
 
+    /** #248：当前备份范围内已确认但内容重复被合并的张数（仅在 > 0 时于备份页对账状态说明）。 */
+    private val _mergedDuplicates = mutableStateOf(0)
+    val mergedDuplicates: State<Int> get() = _mergedDuplicates
+
     private val mediaObserver: ContentObserver
     private val refreshPending = AtomicBoolean(false)
     @Volatile private var inScopeTotal: Long? = null
@@ -306,8 +310,16 @@ class BackupUiStateHolder(
         }
         val sinceSec = withContext(Dispatchers.IO) { scopeStore.sinceSec() }
         val p = withContext(Dispatchers.IO) { currentFacts(recount, bucketIds, sinceSec) } ?: return
+        val merged = withContext(Dispatchers.IO) {
+            runCatching {
+                com.hawkeyexb.ppass.backup.flow.liveFlowRuntime()?.store?.readCurrentOrders { seq ->
+                    com.hawkeyexb.ppass.ui.mergedDuplicateCountOf(seq, bucketIds, sinceSec)
+                } ?: 0
+            }.getOrDefault(0)
+        }
         lastBucketIds = bucketIds
         lastNoAlbums = noAlbumsOf(bucketIds, existingBuckets, folderBuckets, knownSources)
+        _mergedDuplicates.value = merged
         publish(p)
     }
 
