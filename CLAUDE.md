@@ -6,16 +6,21 @@
 本文件只放 Claude Code 这个工具本身特有、其他 agent 用不到的内容。不要在这里
 重复 `AGENTS.md` 已写的规矩，改一处即可，改两处必然漂移。
 
-## 按需分配模型（验收人 2026-10-13 定）
+## 按需分配模型
 
-主会话每次调用工具都带着整段上下文计费；机械活不需要强模型，也不需要这么长的历史。
+主会话每次调用工具都带着整段上下文计费；机械活不需要强模型，也不需要这么长的历史（路由定义见 `~/.agents/GLOBAL.md`）：
 
-- **交给子 agent，用便宜模型**（Agent 工具的 `model` 参数选 `haiku` 即 `route13` `gemini-4-hydrogen`，或 `sonnet` 即 `route13` `gemini-4-argon`；禁用 `route12` 旧 sonnet；另有 Vela `route02` DeepSeek V4）：
-  界面点击、adb 操作、等 CI、日志检索、哈希对账、按 SOP 逐条跑回归用例。
-  prompt 里写清楚命令、脚本路径和预期输出，只要结论回来；干活子会话严禁再调 `start_session` 生孙会话。
-- **主会话只做**：根因分析、方案设计、改代码、判定结果、写报告。
+- **主会话（`opus`）**：路由 `claude-opus-5-5-route13`（`gemini-4-neon`），只做意图对齐、拆卡统筹、方案把控、消化子任务结果与汇报；长任务一律下沉。
+- **深度思考 Advisor（`fable`）**：路由 `claude-opus-5-5-route12`（`gemini-4-carbon`，`high`），复杂架构拍板、疑难根因排查或连续卡住需第二意见时，派生只读 `Agent(model: "fable")` 独立审视，由主会话吸收后汇报。
+- **后台开发子会话 / Subagent（`sonnet` / 默认子 agent）**：路由 `claude-opus-5-5-route05`（`chatgpt/gpt-6.2-sol`，`high`），承接独立卡开发、常规修复与验证；结果由主会话消化后汇报，干活子会话严禁再调 `start_session` 生孙会话。
+- **便宜三方主力（`haiku` / 机械与批量活）**：`Agent(model: "haiku")` 已路由 `claude-sonnet-5-route02`（`deepseek-v4.1-flash-1017`），或经 `~/.local/bin/claude -p --model deepseek-v4.1-flash-1017` 外包代码库调研、补单测、机械重构、日志检索、哈希对账、按 SOP 跑回归等任务。
 - **先把脚本写对再跑**：失败一次就停下来想清楚，不要边跑边改、来回试。
 - 长流程（如全量回归）开始前就按上面拆好，不要跑到一半才拆。
+
+## 单 Owner 统筹与子会话结对同步
+
+- 本仓在 Claude Desktop 下只保留 **1 个日间 Owner 主会话**统筹排程、分支与设备锁，并行任务通过 `start_session` 子会话或 `Agent` 承接，不另起平行顶层会话抢资源。
+- **用户结对与状态同步**：产品负责人可能直接点开侧边栏/分屏里的某个子会话结对讨论或拍板，其结论不会自动推回主会话；Owner 接管后续调度前先通过 `list_events` / issue 回执核对子会话最新状态或向产品负责人确认，避免覆盖刚定下的方向。
 
 ## 开 PR 后立即打开 PR 监控（Claude Desktop，产品负责人 2026-11-05 定）
 
@@ -27,6 +32,7 @@
 - 只有本会话在对应 worktree 里直接运行 `gh pr create` 开的 PR 能由会话打开 `auto_fix`；事后按分支绑上的开不了，
   把报错原文报给 owner，不换花样重试。
 - 打开后不轮询 CI（不用 `/loop`、定时任务或反复 `gh pr checks`），等 CI 红、新评审意见、冲突把会话唤醒再处理。
+- **多 PR 后台兜底**：子会话单 PR 优先按本节打开 Claude Desktop 原生 `set_monitor`；若 Owner 主会话需同时盯多个未绑定到自身的在途 PR，可在后台挂 1 个仓库级 `just pr-watch --state-file <路径>`（等待期 0 token，状态跃迁或合入时唤醒），不用 `/loop` 或定时轮询。
 
 ## 权限申请由 owner 汇总（产品负责人 2026-11-16 定）
 
