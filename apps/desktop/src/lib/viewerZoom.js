@@ -28,7 +28,6 @@ export function createViewerZoom(imgEl, options = {}) {
       minScale: VIEWER_MIN_SCALE,
       maxScale: VIEWER_MAX_SCALE,
       step: VIEWER_ZOOM_STEP,
-      contain: "outside",
       cursor: "grab",
       disablePan: false,
     });

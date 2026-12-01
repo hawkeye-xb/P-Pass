@@ -7,6 +7,7 @@
 
   let { hash, size = 256, serviceEpoch = 0, thumbhash = null } = $props();
   let src = $state(null);
+  let isPlaceholderSrc = $state(false);
   let loaded = $state(false);
   let failed = $state(false);
   let el = $state(null);
@@ -33,13 +34,16 @@
         return () => clearTimeout(t);
       },
       whenVisible: (fn) => whenVisible(fn),
-      onSrc: (s) => {
+      onSrc: (s, meta) => {
         if (s) failed = false;
-        if (s !== src) loaded = false;
+        const nextPlaceholder = Boolean(meta?.placeholder);
+        if (s !== src || nextPlaceholder !== isPlaceholderSrc) loaded = false;
+        isPlaceholderSrc = nextPlaceholder;
         src = s;
       },
       onFailed: () => {
         src = null;
+        isPlaceholderSrc = false;
         loaded = false;
         failed = true;
       },
@@ -82,14 +86,14 @@
   {#if placeholderUrl && !loaded}
     <img class="thumb thumb-placeholder" src={placeholderUrl} alt="" aria-hidden="true" data-testid="thumbhash-placeholder" />
   {/if}
-  {#if src}
+  {#if src && !(placeholderUrl && isPlaceholderSrc)}
     <img
       class="thumb thumb-real"
       class:thumb-ready={loaded}
       src={src}
       alt=""
       loading="lazy"
-      onload={() => { loaded = true; }}
+      onload={() => { if (!isPlaceholderSrc) loaded = true; }}
       onerror={() => { loaded = false; loader.onImgError(src); }}
     />
   {:else if failed && !placeholderUrl}

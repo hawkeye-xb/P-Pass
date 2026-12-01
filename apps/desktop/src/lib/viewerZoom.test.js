@@ -43,16 +43,20 @@ describe("createViewerZoom", () => {
     viewport.appendChild(img);
 
     let fake;
+    let passedOpts;
     const scales = [];
     const ctrl = createViewerZoom(img, {
       viewportEl: viewport,
       onScaleChange: (s) => scales.push(s),
-      createPanzoom: (target) => {
+      createPanzoom: (target, opts) => {
+        passedOpts = opts;
         fake = makeFakePanzoom(target);
         return fake;
       },
     });
 
+    expect(passedOpts?.contain).toBeUndefined();
+    expect(passedOpts?.minScale).toBe(VIEWER_MIN_SCALE);
     expect(ctrl.getScale()).toBe(VIEWER_MIN_SCALE);
 
     ctrl.zoomIn();
