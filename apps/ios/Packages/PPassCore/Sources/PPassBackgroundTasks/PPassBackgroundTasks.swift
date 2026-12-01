@@ -293,6 +293,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private struct Target {
         let engine: FlowEngine
         let window: ExecutionWindow
+        let hasOpenPicked: @Sendable () -> Bool
     }
 
     private struct PendingRequest {
@@ -357,10 +358,14 @@ public final class ContinuedBackupController: @unchecked Sendable {
         self.titleThrottleInterval = titleThrottleInterval
     }
 
-    /// 绑定引擎与执行窗口（装配完成后设一次）。
-    public func setTarget(engine: FlowEngine, window: ExecutionWindow) {
+    /// 绑定引擎、执行窗口与手选待传查询（装配完成后设一次）。
+    public func setTarget(
+        engine: FlowEngine,
+        window: ExecutionWindow,
+        hasOpenPicked: @escaping @Sendable () -> Bool = { false }
+    ) {
         lock.lock()
-        target = Target(engine: engine, window: window)
+        target = Target(engine: engine, window: window, hasOpenPicked: hasOpenPicked)
         lock.unlock()
     }
 
@@ -504,6 +509,14 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
 
         Task { [weak self] in
+            // 若用户发起传输后立刻锁屏/切后台，`onAppBackground()` 可能早于 `handleLaunch` 打断在飞手选，
+            // 或宽限期先到期转 `EXECUTION_BLOCKED`。此刻 `continuedTask` 窗口已打开（`allowsPickedInBackground == true`），
+            // 补发触发无缝接力；若原轮次仍在跑，`FlowEngine.trigger` 会幂等合并，且若用户已主动暂停则不重启。
+            if t.hasOpenPicked() {
+                _ = await t.engine.trigger(.pickedAdded)
+            } else if await t.engine.view.waitReason == .executionBlocked {
+                _ = await t.engine.trigger(.userContinue)
+            }
             await t.engine.awaitIdle()
             let finalView = await t.engine.view
             let ok = finalView.state == .idle

@@ -190,6 +190,46 @@ final class PickedUploadTests: XCTestCase {
         rig.delivery.release()
     }
 
+    /// 路径 A（#2204）：手选 iCloud 大视频经真实 FlowEngine.processPicked -> onFetch -> status.fetching -> onView
+    /// 推进 ContinuedBackupProgressTracker 的 0...300（iCloud 拉取）与 300...999（QUIC 发送）全链路进度，防锁屏假死。
+    func testPickedICloudFetchProgressFlowsThroughEngineToContinuedProgressTracker() async throws {
+        let rig = try Rig(source: { _ in DeniedMedia() })
+        rig.importer.pickedICloudProgress.set(["icloud-clip.mov": [0.5, 1.0]])
+        rig.importer.pickedHoldNames.set(["icloud-clip.mov"])
+        rig.delivery.progress.set { _, onProgress in
+            onProgress(500)
+        }
+        await rig.start()
+
+        let tracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 0)
+        pick(rig, ["icloud-clip.mov"])
+        await rig.engine.trigger(.pickedAdded)
+        await eventually("picked iCloud fetching fraction reached 1.0") {
+            let v = await rig.engine.view
+            return v.fetching?.fromICloud == true && v.fetching?.fraction == 1.0
+        }
+
+        let fetchingView = await rig.engine.view
+        XCTAssertTrue(fetchingView.processingPicked)
+        let fetchUpdate = tracker.update(view: fetchingView, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_000))
+        XCTAssertEqual(fetchUpdate.totalUnitCount, 1_000)
+        XCTAssertEqual(fetchUpdate.completedUnitCount, 300, "手选 iCloud 拉取必须推进 0...300 阶段")
+
+        rig.importer.pickedHoldNames.set([])
+        rig.importer.releaseHold()
+        await rig.engine.awaitIdle()
+
+        // 回放引擎产出的全部真实视图，核实从 iCloud 阶段平滑过渡到 QUIC 发送阶段且严格单调递增
+        let observedUnits = rig.views.get().map { view in
+            tracker.update(view: view, picked: rig.picked.summary(), now: Date(timeIntervalSince1970: 1_800_000_001)).completedUnitCount
+        }
+        XCTAssertTrue(observedUnits.contains { $0 >= 650 }, "QUIC 发送阶段应在 300...999 继续递增，实际序列：\(observedUnits)")
+        for i in 1..<observedUnits.count {
+            XCTAssertGreaterThanOrEqual(observedUnits[i], observedUnits[i - 1], "细粒度进度必须单调不倒退")
+        }
+        XCTAssertEqual(rig.picked.summary()?.delivered, 1)
+    }
+
     /// 进程被杀：新进程读到上一批没传完的汇总，标成被打断，张数 = 没送达的。
     func testKilledProcessLeavesAnInterruptedSummary() throws {
         let dir = TempDir()

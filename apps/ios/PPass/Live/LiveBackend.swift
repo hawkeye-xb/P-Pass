@@ -306,7 +306,7 @@ final class LiveBackend: @unchecked Sendable {
             autoRuleEnabled: { [rule = self.autoRule] in rule.stored() ?? false }
         )
         engineBox.engine = engine
-        continuedBackup.setTarget(engine: engine, window: window)
+        continuedBackup.setTarget(engine: engine, window: window, hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() })
         catchup = ForegroundCatchup(engine: engine)
         sentinel = SentinelStore(directory: dir, logger: logger)
         let loss = pairingLoss

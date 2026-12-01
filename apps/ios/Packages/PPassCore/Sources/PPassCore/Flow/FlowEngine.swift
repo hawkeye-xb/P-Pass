@@ -942,9 +942,18 @@ public actor FlowEngine {
             return .next
         }
         picked.mark(item.id, .transferring)
+        let pickedMediaId = "picked-\(item.id)"
+        var fetchingStatus = status
+        fetchingStatus.current = nil
+        fetchingStatus.fetching = FetchingItem(mediaId: pickedMediaId, fileName: item.fileName, fromICloud: false, fraction: nil)
+        fetchingStatus.processingPicked = true
+        setStatus(fetchingStatus)
         let imported: ImportResult
         do {
-            imported = try await importer.importPicked(item)
+            defer { fetchEnded(pickedMediaId) }
+            imported = try await importer.importPicked(item) { [weak self] update in
+                Task { await self?.fetchUpdated(pickedMediaId, update) }
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

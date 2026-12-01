@@ -740,6 +740,90 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         controller.cancelAll()
         XCTAssertEqual(cancelledIds.get(), [thirdReq.id])
     }
+
+    /// 路径 A 竞态回归（#2204）：真实「发起手选后立刻锁屏」顺序——
+    /// 1) 前台手选在飞，提交持续后台任务（pending，系统尚未回调 handleLaunch）；
+    /// 2) 立刻切后台触发 `onAppBackground()`，此时 `continuedTask` 尚未置位，引擎先打断在飞项并回到 idle；
+    /// 3) 随后系统回调 `handleLaunch` 打开 `continuedTask` 窗口，必须自动补发 `.pickedAdded` 在后台续传完剩余全部手选项，
+    ///    而不是见引擎 idle 就空跑直接收口。
+    func testContinuedBackupControllerResumesPickedInterruptedByImmediateBackgroundBeforeLaunch() async throws {
+        struct StubPayload: PickedPayload {}
+        final class FakeContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+            let identifier: String
+            let progress = Progress(totalUnitCount: 0)
+            let completions = Locked<[Bool]>([])
+
+            init(identifier: String) { self.identifier = identifier }
+            func updateTitle(_ title: String, subtitle: String) {}
+            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {}
+            func setTaskCompleted(success: Bool) { completions.update { $0.append(success) } }
+        }
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(directory: dir, lease: window)
+        rig.autoRule.set(false)
+        window.setAppActive(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            titleThrottleInterval: 0
+        )
+        controller.setTarget(engine: rig.engine, window: window, hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() })
+
+        // 1. 前台手选两段视频并开始传输，同时提交持续后台请求（尚未 launch）
+        rig.picked.addBatch([
+            (fileName: "big1.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            (fileName: "big2.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        await rig.engine.trigger(.pickedAdded)
+        await eventually("first picked in flight") { rig.delivery.requests.get().count == 1 }
+
+        let bgTransitionCtx = ContinuedBackupContext(
+            isForeground: true,
+            isPaired: true,
+            phase: .running,
+            pending: 0,
+            processingPicked: true,
+            hasOpenPicked: true
+        )
+        XCTAssertTrue(controller.request(
+            origin: .foregroundEnteringBackground,
+            context: bgTransitionCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0)
+        ))
+        XCTAssertEqual(submitted.get().count, 1)
+
+        // 2. 立刻切后台/锁屏（早于系统 handleLaunch 回调）：onAppBackground 先打断在飞项，引擎变为 idle
+        window.setAppActive(false)
+        rig.foreground.set(false)
+        await rig.engine.onAppBackground()
+        XCTAssertEqual(rig.delivery.cancelled.get().count, 1, "handleLaunch 到达前，onAppBackground 应先优雅打断在飞项")
+        let idleBeforeLaunch = await rig.engine.view
+        XCTAssertEqual(idleBeforeLaunch.state, .idle)
+        XCTAssertTrue(rig.picked.hasOpen(), "两段手选视频均留在待传队列")
+
+        // 3. 系统异步回调 handleLaunch：打开 continuedTask 窗口并自动补发触发，后台续传完两段视频
+        rig.delivery.release()
+        let req = try XCTUnwrap(submitted.get().first)
+        let handle = FakeContinuedHandle(identifier: req.id)
+        req.launch(handle)
+
+        await eventually("continued task finished after resuming picked") { handle.completions.get().count == 1 }
+        XCTAssertEqual(handle.completions.get(), [true])
+        XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 2, alreadyThere: 0, failed: 0, interrupted: false),
+                       "handleLaunch 必须接力把切后台前被打断的手选全部传完（去掉补发触发本例必红）")
+        XCTAssertEqual(handle.progress.completedUnitCount, handle.progress.totalUnitCount)
+        XCTAssertFalse(window.hasContinuedTask)
+    }
 }
 #endif
 

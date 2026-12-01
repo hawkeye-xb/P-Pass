@@ -296,7 +296,11 @@ public protocol MediaImporter: Sendable {
     /// 仅明确的网络错误才返回 `.originalUnavailable`；从 iCloud 下载时经 [onFetch] 回报进度。
     func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
 
-    /// 导入手选图片（system picker itemProvider），仅轮到该项时读取并负责清理临时文件。
+    /// 导入手选图片（system picker itemProvider / PHAsset），仅轮到该项时读取并负责清理临时文件；
+    /// 从 iCloud 拉取原图时经 [onFetch] 回报下载进度，供持续后台任务推进 0...300 阶段防 stalled。
+    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
+
+    /// 导入手选图片（无进度回调兼容重载）。
     func importPicked(_ item: PickedItem) async throws -> ImportResult
 
     /// 这份内容不再需要（桌面已有、放弃这一张、这一轮走不完）。幂等、不许抛。
@@ -307,6 +311,9 @@ public struct PickedImportUnsupported: Error { public init() {} }
 
 extension MediaImporter {
     public func importPicked(_ item: PickedItem) async throws -> ImportResult { throw PickedImportUnsupported() }
+    public func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        try await importPicked(item)
+    }
 }
 
 // MARK: - 传输

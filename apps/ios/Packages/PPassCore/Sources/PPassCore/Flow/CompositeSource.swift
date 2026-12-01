@@ -180,8 +180,12 @@ public final class CompositeImporter: MediaImporter, @unchecked Sendable {
     }
 
     /// 手选只来自 PhotoKit 路径。
+    public func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        try await library.importPicked(item, onFetch: onFetch)
+    }
+
     public func importPicked(_ item: PickedItem) async throws -> ImportResult {
-        try await library.importPicked(item)
+        try await library.importPicked(item, onFetch: { _ in })
     }
 
     /// 广播给全部子导入器（各自幂等）：不做来源推断。
