@@ -1,7 +1,9 @@
 // BGTaskScheduler 薄层，业务判定在 PPassCore（BackgroundWakePlanner / BackgroundRun）。
-// 系统接线要求：Info.plist 的 BGTaskSchedulerPermittedIdentifiers 必须包含长任务
-// BackgroundWakePlanner.identifier（com.hawkeyexb.ppass.backup）与短任务 BackgroundWakePlanner.shortTaskIdentifier
-//（com.hawkeyexb.ppass.refresh），UIBackgroundModes 需含 processing 与 fetch；
+// 系统接线要求：Info.plist 的 BGTaskSchedulerPermittedIdentifiers 必须包含白天长任务
+// BackgroundWakePlanner.identifier（com.hawkeyexb.ppass.backup）、夜间插电长任务
+// BackgroundWakePlanner.nightlyIdentifier（com.hawkeyexb.ppass.backup.nightly）与短任务
+// BackgroundWakePlanner.shortTaskIdentifier（com.hawkeyexb.ppass.refresh），
+// UIBackgroundModes 需含 processing 与 fetch；
 // 且所有 task identifier 必须在启动完成前注册完成，否则 submit 会被系统拒绝。
 #if canImport(BackgroundTasks) && canImport(UIKit)
 import BackgroundTasks
@@ -10,25 +12,46 @@ import PPassCore
 
 /// [BackgroundTaskSubmitter] 的 BGTaskScheduler 实现。
 public struct BGTaskSubmitter: BackgroundTaskSubmitter {
-    public init() {}
+    private let submitRequest: @Sendable (BGTaskRequest) throws -> Void
+    private let cancelIdentifier: @Sendable (String) -> Void
+
+    public init() {
+        self.init(
+            submitRequest: { try BGTaskScheduler.shared.submit($0) },
+            cancelIdentifier: { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: $0) }
+        )
+    }
+
+    init(
+        submitRequest: @escaping @Sendable (BGTaskRequest) throws -> Void,
+        cancelIdentifier: @escaping @Sendable (String) -> Void
+    ) {
+        self.submitRequest = submitRequest
+        self.cancelIdentifier = cancelIdentifier
+    }
 
     public func submit(_ spec: BackgroundTaskRequestSpec) throws {
         let request = BGProcessingTaskRequest(identifier: spec.identifier)
         request.earliestBeginDate = spec.earliestBeginDate
         request.requiresNetworkConnectivity = spec.requiresNetworkConnectivity
         request.requiresExternalPower = spec.requiresExternalPower
-        try BGTaskScheduler.shared.submit(request)
+        try submitRequest(request)
     }
 
     public func submitShort(earliestBeginDate: Date) throws {
         let request = BGAppRefreshTaskRequest(identifier: BackgroundWakePlanner.shortTaskIdentifier)
         request.earliestBeginDate = earliestBeginDate
-        try BGTaskScheduler.shared.submit(request)
+        try submitRequest(request)
+    }
+
+    public func cancel(identifier: String) {
+        cancelIdentifier(identifier)
     }
 
     public func cancelAll() {
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: BackgroundWakePlanner.identifier)
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: BackgroundWakePlanner.shortTaskIdentifier)
+        for identifier in BackgroundWakePlanner.allIdentifiers {
+            cancelIdentifier(identifier)
+        }
     }
 }
 
@@ -54,13 +77,34 @@ public enum PPassBackgroundTasks {
     /// 被叫醒时的触发原因按 `BackgroundWakePlanner.next(target.scheduler.plan, now:).reason` 取。
     @discardableResult
     public static func register(logger: CoreLogger, target: @escaping @Sendable () -> BackgroundTarget?) -> Bool {
-        let shortOK = registerShortTask(logger: logger, target: target)
-        return registerLongTask(logger: logger, target: target) && shortOK
+        register(
+            registerHandler: { id, handler in
+                BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil, launchHandler: handler)
+            },
+            logger: logger,
+            target: target
+        )
+    }
+
+    @discardableResult
+    static func register(
+        registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
+        logger: CoreLogger,
+        target: @escaping @Sendable () -> BackgroundTarget?
+    ) -> Bool {
+        let shortOK = registerShortTask(registerHandler: registerHandler, logger: logger, target: target)
+        let longOK = registerLongTask(registerHandler: registerHandler, logger: logger, target: target)
+        let nightlyOK = registerNightlyTask(registerHandler: registerHandler, logger: logger, target: target)
+        return shortOK && longOK && nightlyOK
     }
 
     /// 短任务（BGAppRefreshTask）。每次被叫醒先挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
-    private static func registerShortTask(logger: CoreLogger, target: @escaping @Sendable () -> BackgroundTarget?) -> Bool {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: BackgroundWakePlanner.shortTaskIdentifier, using: nil) { task in
+    private static func registerShortTask(
+        registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
+        logger: CoreLogger,
+        target: @escaping @Sendable () -> BackgroundTarget?
+    ) -> Bool {
+        registerHandler(BackgroundWakePlanner.shortTaskIdentifier) { task in
             LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.shortTaskIdentifier, logger: logger)
             // 未配对不再续挂（门禁在 scheduler）；App 尚未就绪拿不到 scheduler 时先续挂，下次由 scheduler 收口。
             guard let t = target() else {
@@ -95,8 +139,12 @@ public enum PPassBackgroundTasks {
         }
     }
 
-    private static func registerLongTask(logger: CoreLogger, target: @escaping @Sendable () -> BackgroundTarget?) -> Bool {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: BackgroundWakePlanner.identifier, using: nil) { task in
+    private static func registerLongTask(
+        registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
+        logger: CoreLogger,
+        target: @escaping @Sendable () -> BackgroundTarget?
+    ) -> Bool {
+        registerHandler(BackgroundWakePlanner.identifier) { task in
             LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.identifier, logger: logger)
             guard let t = target() else {
                 // 唤醒计划在存储根里，此刻读不到；短任务已挂着，App 起来后 scheduler.ensureScheduled() 会补挂长任务。
@@ -107,15 +155,51 @@ public enum PPassBackgroundTasks {
             let engine = t.engine, window = t.window, scheduler = t.scheduler, afterRun = t.afterRun
             let reason = BackgroundWakePlanner.next(scheduler.plan, now: Date()).reason
             logger.log("background task launched (\(reason.rawValue))")
+            let completed = CompletionOnce(task)
             let work = Task {
                 let ok = await BackgroundRun.run(engine: engine, window: window, scheduler: scheduler, reason: reason)
                 await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
-                task.setTaskCompleted(success: ok)
+                completed.complete(success: ok)
             }
             task.expirationHandler = {
                 logger.log("background task expired")
                 work.cancel()
-                Task { await BackgroundRun.expire(engine: engine, window: window) }
+                Task {
+                    await BackgroundRun.expire(engine: engine, window: window)
+                    completed.complete(success: false)
+                }
+            }
+        }
+    }
+
+    private static func registerNightlyTask(
+        registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
+        logger: CoreLogger,
+        target: @escaping @Sendable () -> BackgroundTarget?
+    ) -> Bool {
+        registerHandler(BackgroundWakePlanner.nightlyIdentifier) { task in
+            LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.nightlyIdentifier, logger: logger)
+            guard let t = target() else {
+                logger.log("nightly background task: app not ready (identity locked or unavailable); finishing without a run")
+                task.setTaskCompleted(success: false)
+                return
+            }
+            let engine = t.engine, window = t.window, scheduler = t.scheduler, afterRun = t.afterRun
+            logger.log("nightly background task launched")
+            let completed = CompletionOnce(task)
+            let work = Task {
+                let ok = await BackgroundRun.runNightly(engine: engine, window: window, scheduler: scheduler)
+                await afterRun()
+                completed.complete(success: ok)
+            }
+            task.expirationHandler = {
+                logger.log("nightly background task expired")
+                work.cancel()
+                Task {
+                    await BackgroundRun.expireNightly(engine: engine, window: window)
+                    scheduler.didRun(.periodic)
+                    completed.complete(success: false)
+                }
             }
         }
     }

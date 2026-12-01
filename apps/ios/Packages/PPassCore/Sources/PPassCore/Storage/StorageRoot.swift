@@ -21,6 +21,7 @@ public struct StorageRoot: Equatable, Sendable {
     }
 
     /// 解析存储根：[appPrivateDirectory]（通常是 Application Support）下的 [subdirectory]，不存在就建。
+    /// 目录统一设为 `completeUntilFirstUserAuthentication` 且排除备份，保证首次解锁后夜间锁屏后台可写盘。
     public static func resolve(
         appPrivateDirectory: URL,
         subdirectory: String = "PPass",
@@ -28,10 +29,20 @@ public struct StorageRoot: Equatable, Sendable {
         logger: CoreLogger
     ) throws -> StorageRoot {
         let url = appPrivateDirectory.appendingPathComponent(subdirectory, isDirectory: true)
-        try fileManager.createDirectory(at: url, withIntermediateDirectories: true)
+        let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        try fileManager.createDirectory(at: url, withIntermediateDirectories: true, attributes: protection)
+        applyFileProtection(url, fileManager: fileManager, logger: logger)
         logger.log("storage: using app container \(url.path)")
         excludeFromBackup(url, logger)
         return StorageRoot(url: url)
+    }
+
+    private static func applyFileProtection(_ url: URL, fileManager: FileManager, logger: CoreLogger) {
+        do {
+            try fileManager.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: url.path)
+        } catch {
+            logger.log("storage: could not set file protection on \(url.lastPathComponent): \(error)")
+        }
     }
 
     /// 整个存储根不进 iCloud / Finder 备份、不随换机迁移（设在目录上以免原子写新文件丢失属性；真正兜底靠 [DeviceIdentity]）。

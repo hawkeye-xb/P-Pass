@@ -22,19 +22,38 @@ public struct BackgroundWakePlan: Codable, Equatable, Sendable {
     public var probeAnchor: TimeInterval?
     /// 等着的约束（Wi‑Fi / 电量）的 rawValue。
     public var constraint: String?
+    /// 是否存在未清空的待传积压：为 true 时挂载夜间插电长任务 `nightly`。
+    public var hasBacklog: Bool
 
-    public init(probeRung: Int? = nil, probeAnchor: TimeInterval? = nil, constraint: String? = nil) {
+    public init(probeRung: Int? = nil, probeAnchor: TimeInterval? = nil, constraint: String? = nil, hasBacklog: Bool = false) {
         self.probeRung = probeRung
         self.probeAnchor = probeAnchor
         self.constraint = constraint
+        self.hasBacklog = hasBacklog
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case probeRung, probeAnchor, constraint, hasBacklog
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        probeRung = try container.decodeIfPresent(Int.self, forKey: .probeRung)
+        probeAnchor = try container.decodeIfPresent(TimeInterval.self, forKey: .probeAnchor)
+        constraint = try container.decodeIfPresent(String.self, forKey: .constraint)
+        hasBacklog = try container.decodeIfPresent(Bool.self, forKey: .hasBacklog) ?? false
     }
 }
 
 public enum BackgroundWakePlanner {
-    /// App 的 Info.plist `BGTaskSchedulerPermittedIdentifiers` 里必须有它。
+    /// 白天长任务（BGProcessingTask）的 identifier，需写进 Info.plist。
     public static let identifier = "com.hawkeyexb.ppass.backup"
+    /// 夜间插电长任务（BGProcessingTask，requiresExternalPower = true，关闭 CPU Monitor）的 identifier，需写进 Info.plist。
+    public static let nightlyIdentifier = "com.hawkeyexb.ppass.backup.nightly"
     /// 短任务（BGAppRefreshTask）的 identifier，需写进 Info.plist。
     public static let shortTaskIdentifier = "com.hawkeyexb.ppass.refresh"
+    /// 本通道全部受管后台任务标识（用于断开配对时统一撤单）。
+    public static let allIdentifiers: [String] = [identifier, nightlyIdentifier, shortTaskIdentifier]
     /// 短任务最早 5 分钟后再被叫醒（系统实际时机自己定）。
     public static let shortTaskEarliest: TimeInterval = 5 * 60
     /// 探测梯间隔（10 / 20 / 40 / 80 分钟）。
@@ -42,7 +61,7 @@ public enum BackgroundWakePlanner {
     /// 周期兜底间隔（5 小时）。
     public static let periodicFallback: TimeInterval = 5 * 60 * 60
 
-    /// 当前状态下最该挂的那一条请求。永远有一条（至少是周期兜底）。
+    /// 白天通道当前最该挂的那一条请求。永远有一条（至少是周期兜底）。
     public static func next(_ plan: BackgroundWakePlan, now: Date) -> BackgroundTaskRequestSpec {
         if let raw = plan.constraint, let reason = WaitReason(rawValue: raw) {
             return BackgroundTaskRequestSpec(
@@ -60,6 +79,15 @@ public enum BackgroundWakePlanner {
         return BackgroundTaskRequestSpec(
             identifier: identifier, earliestBeginDate: now.addingTimeInterval(periodicFallback),
             requiresNetworkConnectivity: true, requiresExternalPower: false, reason: .periodic
+        )
+    }
+
+    /// 夜间插电通道请求：仅在有未清积压（`hasBacklog == true`）时挂载，恒要求外部供电与联网以关闭系统 CPU Monitor。
+    public static func nightlySpec(_ plan: BackgroundWakePlan, now: Date) -> BackgroundTaskRequestSpec? {
+        guard plan.hasBacklog else { return nil }
+        return BackgroundTaskRequestSpec(
+            identifier: nightlyIdentifier, earliestBeginDate: nil,
+            requiresNetworkConnectivity: true, requiresExternalPower: true, reason: .periodic
         )
     }
 

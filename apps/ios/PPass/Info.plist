@@ -31,6 +31,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.hawkeyexb.ppass.backup</string>
+		<string>com.hawkeyexb.ppass.backup.nightly</string>
 		<string>com.hawkeyexb.ppass.refresh</string>
 	</array>
 	<key>UIBackgroundModes</key>

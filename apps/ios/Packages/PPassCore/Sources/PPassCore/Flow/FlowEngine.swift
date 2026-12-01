@@ -186,13 +186,19 @@ public actor FlowEngine {
     private func setPausedFlag(_ value: Bool) {
         control.setPaused(value)
         paused = value
+        if pendingKnown { syncBacklog() }
         publish()
     }
 
     private func setPending(_ n: Int) {
         pending = max(0, n)
         pendingKnown = true
+        syncBacklog()
         publish()
+    }
+
+    private func syncBacklog() {
+        scheduler.setBacklog(pending > 0 && !paused)
     }
 
     private func globalState() -> GlobalState {

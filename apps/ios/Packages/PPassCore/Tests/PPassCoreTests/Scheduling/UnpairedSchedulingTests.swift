@@ -18,14 +18,15 @@ final class UnpairedSchedulingTests: XCTestCase {
         s.ensureShortScheduled()
         s.scheduleUnreachableProbes()
         s.scheduleWhenConditionsMet(.wifi)
+        s.setBacklog(true)
         s.didRun(.periodic)
-        XCTAssertEqual(submitter.submitted.get().count, 0, "未配对不挂长任务")
+        XCTAssertEqual(submitter.submitted.get().count, 0, "未配对不挂长任务与夜间长任务")
         XCTAssertEqual(submitter.shorts.get().count, 0, "未配对不挂短任务")
 
         paired.set(true)
         s.ensureScheduled()
         s.ensureShortScheduled()
-        XCTAssertEqual(submitter.submitted.get().count, 1)
+        XCTAssertEqual(submitter.submitted.get().map(\.identifier), [BackgroundWakePlanner.identifier, BackgroundWakePlanner.nightlyIdentifier])
         XCTAssertEqual(submitter.shorts.get().count, 1)
     }
 
@@ -36,8 +37,9 @@ final class UnpairedSchedulingTests: XCTestCase {
         let paired = Locked(true)
         let s = scheduler(dir, submitter, paired: paired)
         s.scheduleUnreachableProbes()
+        s.setBacklog(true)
         s.ensureShortScheduled()
-        XCTAssertEqual(submitter.submitted.get().count, 1)
+        XCTAssertEqual(submitter.submitted.get().map(\.identifier), [BackgroundWakePlanner.identifier, BackgroundWakePlanner.nightlyIdentifier])
         XCTAssertTrue(FileManager.default.fileExists(atPath: dir.file(PlannedWakeScheduler.fileName).path))
 
         s.stop()
@@ -47,7 +49,8 @@ final class UnpairedSchedulingTests: XCTestCase {
         s.ensureScheduled()
         s.ensureShortScheduled()
         s.cancelUnreachableProbes()
-        XCTAssertEqual(submitter.submitted.get().count, 1, "取消之后不再有新的提交")
+        s.setBacklog(true)
+        XCTAssertEqual(submitter.submitted.get().count, 2, "取消之后不再有新的提交（含 nightly）")
         XCTAssertEqual(submitter.shorts.get().count, 1)
     }
 }

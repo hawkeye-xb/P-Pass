@@ -13,6 +13,7 @@ private final class CountingSubmitter: BackgroundTaskSubmitter, @unchecked Senda
     var cancels: Int { lock.lock(); defer { lock.unlock() }; return cancelCount }
     func submit(_ spec: BackgroundTaskRequestSpec) throws { lock.lock(); longs += 1; lock.unlock() }
     func submitShort(earliestBeginDate: Date) throws { lock.lock(); shorts += 1; lock.unlock() }
+    func cancel(identifier: String) {}
     func cancelAll() { lock.lock(); cancelCount += 1; lock.unlock() }
 }
 

@@ -4,17 +4,20 @@ import Foundation
 public final class OriginalFetcher: @unchecked Sendable {
     public let tempRoot: URL
     private let source: OriginalResourceSource
+    private let fileManager: FileManager
 
     /// - Parameter tempRoot: 临时目录根。默认放在 App 的 tmp 下；**只能**给本类专用，``purgeLeftovers()`` 会清空它。
     public init(source: OriginalResourceSource = PhotoKitOriginalSource(),
-                tempRoot: URL = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-originals", isDirectory: true)) {
+                tempRoot: URL = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-originals", isDirectory: true),
+                fileManager: FileManager = .default) {
         self.source = source
         self.tempRoot = tempRoot
+        self.fileManager = fileManager
     }
 
     /// 清掉上一轮（或崩溃）留下的临时文件。每个备份轮开始时调用一次；本轮还在用的 ``FetchedOriginal`` 不能和它并发。
     public func purgeLeftovers() {
-        let fm = FileManager.default
+        let fm = fileManager
         guard let entries = try? fm.contentsOfDirectory(at: tempRoot, includingPropertiesForKeys: nil) else { return }
         for entry in entries { try? fm.removeItem(at: entry) }
     }
@@ -29,13 +32,14 @@ public final class OriginalFetcher: @unchecked Sendable {
         let info = try source.resolveOriginal(assetId: assetId)
         if let local = await source.isLocal(info) { onLocality(local) }
         try Task.checkCancellation()
-        let fm = FileManager.default
+        let fm = fileManager
         let dir = tempRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let ext = (info.originalFilename as NSString).pathExtension
         let file = dir.appendingPathComponent(ext.isEmpty ? "original" : "original.\(ext)")
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            guard fm.createFile(atPath: file.path, contents: nil) else {
+            let protection: [FileAttributeKey: Any] = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: protection)
+            guard fm.createFile(atPath: file.path, contents: nil, attributes: protection) else {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: file.path])
             }
             let handle = try FileHandle(forWritingTo: file)

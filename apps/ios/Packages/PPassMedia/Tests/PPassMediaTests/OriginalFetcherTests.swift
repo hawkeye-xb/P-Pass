@@ -72,6 +72,57 @@ final class OriginalFetcherTests: XCTestCase {
         XCTAssertEqual(leftovers(), [], "discard 删掉这次的目录，重复调用无害")
     }
 
+    /// 锁屏文件保护加固（#2203）：临时目录与流式落盘原图均显式写入 completeUntilFirstUserAuthentication，
+    /// 即使父目录保护级别为 .complete 也不会继承导致锁屏后台写盘失败。
+    func testTempDirectoryAndStreamedFileHaveCompleteUntilFirstUserAuthenticationProtection() async throws {
+        let fm = ProtectionRecordingFileManager()
+        let source = FakeOriginalSource(steps: [.chunk(Data("hello".utf8))])
+        let fetcher = OriginalFetcher(source: source, tempRoot: root, fileManager: fm)
+        let fetched = try await fetcher.fetch(assetId: "asset-1")
+        defer { fetched.discard() }
+
+        let dirPath = fetched.fileURL.deletingLastPathComponent().standardizedFileURL.path
+        let filePath = fetched.fileURL.standardizedFileURL.path
+        XCTAssertEqual(
+            fm.createdDirProtection[dirPath],
+            .completeUntilFirstUserAuthentication,
+            "临时目录必须显式设置 completeUntilFirstUserAuthentication"
+        )
+        XCTAssertEqual(
+            fm.createdFileProtection[filePath],
+            .completeUntilFirstUserAuthentication,
+            "流式落盘文件必须显式设置 completeUntilFirstUserAuthentication"
+        )
+        #if !targetEnvironment(simulator)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: dirPath)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: filePath)
+        XCTAssertEqual(dirAttrs[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+        XCTAssertEqual(fileAttrs[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+        #endif
+
+        // 反证场景：父目录为 .complete 时，仍显式传 completeUntilFirstUserAuthentication，避免继承 .complete。
+        let strictRoot = root.appendingPathComponent("strict-parent", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: strictRoot,
+            withIntermediateDirectories: true,
+            attributes: [.protectionKey: FileProtectionType.complete]
+        )
+        let strictFetcher = OriginalFetcher(source: FakeOriginalSource(steps: [.chunk(Data("world".utf8))]), tempRoot: strictRoot, fileManager: fm)
+        let strictFetched = try await strictFetcher.fetch(assetId: "asset-2")
+        defer { strictFetched.discard() }
+
+        let strictDirPath = strictFetched.fileURL.deletingLastPathComponent().standardizedFileURL.path
+        let strictFilePath = strictFetched.fileURL.standardizedFileURL.path
+        XCTAssertEqual(fm.createdDirProtection[strictDirPath], .completeUntilFirstUserAuthentication)
+        XCTAssertEqual(fm.createdFileProtection[strictFilePath], .completeUntilFirstUserAuthentication)
+        #if !targetEnvironment(simulator)
+        let strictDirAttrs = try FileManager.default.attributesOfItem(atPath: strictDirPath)
+        let strictFileAttrs = try FileManager.default.attributesOfItem(atPath: strictFilePath)
+        XCTAssertEqual(strictDirAttrs[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+        XCTAssertEqual(strictFileAttrs[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
+        #endif
+    }
+
     /// 已知时在开始读之前汇报一次原图是否在本机；未知时不汇报。
     func testLocalityIsReportedOnceBeforeReadingAndOnlyWhenKnown() async throws {
         let source = FakeOriginalSource(steps: [.chunk(Data("ab".utf8))])
@@ -261,4 +312,35 @@ private final class LockedValues: @unchecked Sendable {
     private var _values: [Bool] = []
     func append(_ v: Bool) { lock.lock(); _values.append(v); lock.unlock() }
     var values: [Bool] { lock.lock(); defer { lock.unlock() }; return _values }
+}
+
+private final class ProtectionRecordingFileManager: FileManager, @unchecked Sendable {
+    private let lock = NSLock()
+    private var dirProtection: [String: FileProtectionType] = [:]
+    private var fileProtection: [String: FileProtectionType] = [:]
+
+    var createdDirProtection: [String: FileProtectionType] { lock.lock(); defer { lock.unlock() }; return dirProtection }
+    var createdFileProtection: [String: FileProtectionType] { lock.lock(); defer { lock.unlock() }; return fileProtection }
+
+    override func createDirectory(
+        at url: URL,
+        withIntermediateDirectories createIntermediates: Bool,
+        attributes: [FileAttributeKey: Any]? = nil
+    ) throws {
+        if let protection = attributes?[.protectionKey] as? FileProtectionType {
+            lock.lock(); dirProtection[url.standardizedFileURL.path] = protection; lock.unlock()
+        }
+        try super.createDirectory(at: url, withIntermediateDirectories: createIntermediates, attributes: attributes)
+    }
+
+    override func createFile(
+        atPath path: String,
+        contents data: Data?,
+        attributes attr: [FileAttributeKey: Any]? = nil
+    ) -> Bool {
+        if let protection = attr?[.protectionKey] as? FileProtectionType {
+            lock.lock(); fileProtection[URL(fileURLWithPath: path).standardizedFileURL.path] = protection; lock.unlock()
+        }
+        return super.createFile(atPath: path, contents: data, attributes: attr)
+    }
 }

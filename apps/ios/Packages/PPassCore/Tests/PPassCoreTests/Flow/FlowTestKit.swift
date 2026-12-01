@@ -348,10 +348,12 @@ final class FakeScheduler: WakeScheduler, @unchecked Sendable {
     let unreachableProbes = Locked(0)
     let probesCancelled = Locked(0)
     let constraintWakes = Locked<[WaitReason]>([])
+    let backlogUpdates = Locked<[Bool]>([])
 
     func scheduleUnreachableProbes() { unreachableProbes.update { $0 += 1 } }
     func cancelUnreachableProbes() { probesCancelled.update { $0 += 1 } }
     func scheduleWhenConditionsMet(_ reason: WaitReason) { constraintWakes.update { $0.append(reason) } }
+    func setBacklog(_ hasBacklog: Bool) { backlogUpdates.update { $0.append(hasBacklog) } }
 }
 
 final class FakeProbe: DesktopProbe, @unchecked Sendable {
