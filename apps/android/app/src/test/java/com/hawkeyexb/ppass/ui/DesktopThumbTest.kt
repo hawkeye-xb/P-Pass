@@ -30,15 +30,16 @@ class DesktopThumbTest {
     }
 
     @Test
-    fun thumbnailRejectsEdgeOver1024() {
-        assertEquals(ThumbVerdict.TooLarge(1025, 768), judgeDesktopThumb(true, "image/jpeg", 1025, 768))
-        assertEquals(ThumbVerdict.TooLarge(768, 1025), judgeDesktopThumb(true, "image/jpeg", 768, 1025))
+    fun thumbnailRejectsEdgeOver1440() {
+        assertEquals(ThumbVerdict.TooLarge(1441, 768), judgeDesktopThumb(true, "image/jpeg", 1441, 768))
+        assertEquals(ThumbVerdict.TooLarge(768, 1441), judgeDesktopThumb(true, "image/jpeg", 768, 1441))
         assertEquals(ThumbVerdict.TooLarge(40000, 40000), judgeDesktopThumb(true, "image/jpeg", 40000, 40000))
     }
 
     @Test
-    fun thumbnailAcceptsJpegUpTo1024() {
-        assertEquals(ThumbVerdict.Ok, judgeDesktopThumb(true, "image/jpeg", 1024, 1024))
+    fun thumbnailAcceptsJpegUpTo1440() {
+        assertEquals(ThumbVerdict.Ok, judgeDesktopThumb(true, "image/jpeg", 1440, 1440))
+        assertEquals(ThumbVerdict.Ok, judgeDesktopThumb(true, "image/jpeg", 1440, 960))
         assertEquals(ThumbVerdict.Ok, judgeDesktopThumb(true, "image/jpeg", 1024, 683))
         assertEquals(ThumbVerdict.Ok, judgeDesktopThumb(true, "image/jpeg", 256, 171))
     }
@@ -54,7 +55,7 @@ class DesktopThumbTest {
         // 反证：把 TimelineLoader.thumb 改回直接 BitmapFactory.decodeByteArray，本测试红。
         val loader = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt").readText()
         assertFalse("PhotosScreen 不应再直接解码", loader.contains("BitmapFactory"))
-        assertTrue(loader.contains("decodeDesktopThumb(bytes, hash, size.px)"))
+        assertTrue(loader.contains("decodeDesktopThumb(bytes, hash, actualSize.px)"))
         val decoder = File("src/main/java/com/hawkeyexb/ppass/ui/DesktopThumb.kt").readText()
         val bounds = decoder.indexOf("inJustDecodeBounds = true")
         val full = decoder.lastIndexOf("BitmapFactory.decodeByteArray(bytes, 0, bytes.size)")

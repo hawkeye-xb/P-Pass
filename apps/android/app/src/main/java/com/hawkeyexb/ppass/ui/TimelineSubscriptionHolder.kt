@@ -4,6 +4,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.hawkeyexb.ppass.cache.OfflineAlbumSnapshot
+import com.hawkeyexb.ppass.cache.OfflineIndexStore
+import com.hawkeyexb.ppass.proto.AlbumListReply
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.TimelinePage
 import com.hawkeyexb.ppass.transport.Pairing
@@ -98,6 +101,8 @@ internal interface TimelineChannel {
 
     suspend fun loadPage(cursor: String?): TimelinePage
 
+    suspend fun loadAlbums(): AlbumListReply? = null
+
     suspend fun subscribe(
         onConnected: suspend () -> Unit = {},
         onInvalidated: suspend () -> Unit,
@@ -111,6 +116,7 @@ internal interface TimelineChannel {
 internal class LoaderTimelineChannel(private val l: TimelineLoader) : TimelineChannel {
     override val loader: TimelineLoader get() = l
     override suspend fun loadPage(cursor: String?): TimelinePage = l.page(cursor)
+    override suspend fun loadAlbums(): AlbumListReply? = runCatching { l.albums() }.getOrNull()
     override suspend fun subscribe(
         onConnected: suspend () -> Unit,
         onInvalidated: suspend () -> Unit,
@@ -123,6 +129,7 @@ internal class TimelineSubscriptionHolder(
     private val scope: CoroutineScope,
     private val currentPairing: () -> Pairing?,
     private val channelFor: (Pairing) -> TimelineChannel,
+    private val offlineIndex: OfflineIndexStore? = null,
     private val log: (String) -> Unit = {},
 ) {
     internal var state by mutableStateOf(SubscriptionSessionState())
@@ -131,10 +138,16 @@ internal class TimelineSubscriptionHolder(
     var items by mutableStateOf<List<AssetMeta>>(emptyList())
         private set
 
+    var albums by mutableStateOf(OfflineAlbumSnapshot())
+        private set
+
     var next by mutableStateOf<String?>(null)
         private set
 
     var loading by mutableStateOf(false)
+        private set
+
+    var showingOfflineIndex by mutableStateOf(false)
         private set
 
     var refreshing by mutableStateOf(false)
@@ -233,14 +246,28 @@ internal class TimelineSubscriptionHolder(
                 channel = null
                 loader = null
                 items = emptyList()
+                albums = OfflineAlbumSnapshot()
                 next = null
                 error = null
+                showingOfflineIndex = false
                 state = SubscriptionSessionState()
                 if (pairing != null) {
                     val ch = channelFor(pairing)
                     channel = ch
                     loader = ch.loader
-                    loading = true
+                    val cachedAssets = runCatching { offlineIndex?.loadAssets(pairing.daemonNodeId).orEmpty() }
+                        .getOrDefault(emptyList())
+                    val cachedAlbums = runCatching { offlineIndex?.loadAlbums(pairing.daemonNodeId) }
+                        .getOrNull() ?: OfflineAlbumSnapshot()
+                    if (cachedAssets.isNotEmpty()) {
+                        items = cachedAssets
+                        albums = cachedAlbums
+                        showingOfflineIndex = true
+                        loading = false
+                    } else {
+                        albums = cachedAlbums
+                        loading = true
+                    }
                     launchSession()
                 } else {
                     loading = false
@@ -263,6 +290,9 @@ internal class TimelineSubscriptionHolder(
             throw e
         } catch (t: Throwable) {
             error = t.message
+            if (items.isNotEmpty()) {
+                showingOfflineIndex = true
+            }
         } finally {
             loading = false
         }
@@ -319,6 +349,16 @@ internal class TimelineSubscriptionHolder(
         val page = ch.loadPage(null)
         items = page.items
         next = page.next
+        showingOfflineIndex = false
+        targetPairing?.daemonNodeId?.let { daemonId ->
+            runCatching { offlineIndex?.replaceAssets(daemonId, page.items) }
+        }
+        ch.loadAlbums()?.let { albumReply ->
+            albums = OfflineAlbumSnapshot(albumsRev = albumReply.albumsRev, albums = albumReply.albums)
+            targetPairing?.daemonNodeId?.let { daemonId ->
+                runCatching { offlineIndex?.replaceAlbums(daemonId, albumReply.albumsRev, albumReply.albums) }
+            }
+        }
         ch.onRefreshed(page.items.map { it.hash }.toSet())
         error = null
         refreshGeneration++
@@ -333,6 +373,9 @@ internal class TimelineSubscriptionHolder(
             val page = ch.loadPage(cursor)
             items = items + page.items
             next = page.next
+            targetPairing?.daemonNodeId?.let { daemonId ->
+                runCatching { offlineIndex?.upsertAssets(daemonId, page.items) }
+            }
             ch.onAppended(page.items.map { it.hash }.toSet())
         } catch (e: CancellationException) {
             throw e
@@ -352,6 +395,9 @@ internal class TimelineSubscriptionHolder(
                 val fresh = page.items.filter { it.hash !in known }
                 if (fresh.isNotEmpty()) {
                     items = fresh + items
+                    targetPairing?.daemonNodeId?.let { daemonId ->
+                        runCatching { offlineIndex?.upsertAssets(daemonId, fresh) }
+                    }
                     ch.onAppended(fresh.map { it.hash }.toSet())
                 }
             } catch (_: Throwable) {

@@ -93,6 +93,9 @@ class PPassApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // 冷启动初始化三桶缓存定额（读一次可用空间，按 clamp(5%, 150 MiB, 1.5 GiB) 隔离三桶）。
+        runCatching { com.hawkeyexb.ppass.cache.AppMediaCache.initOnColdStart(this) }
+            .onFailure { PLog.w("PPassCache", "three-bucket cache cold-start init failed", it) }
         resolveIdentityFirst()
         // 任何 Activity/Worker 读取前先初始化通知偏好（新装默认关、已有用户保持原值）。
         runCatching {

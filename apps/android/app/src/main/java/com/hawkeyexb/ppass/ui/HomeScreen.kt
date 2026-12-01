@@ -153,6 +153,8 @@ internal fun HomeScreen(
     hasSelectedAlbum: Boolean = true,
     onPickFiles: () -> Unit = {},
     onOpenExternalUrl: (String) -> Unit = {},
+    cacheUsageLabel: String? = null,
+    onClearCache: (() -> Unit)? = null,
     notice: (@Composable () -> Unit)? = null,
 ) {
     val line = statusLineOf(state, triplet?.k ?: 0L)
@@ -737,6 +739,13 @@ internal fun HomeScreen(
                     checked = notifyOnFailure,
                     onCheckedChange = onNotifyOnFailureChange,
                 )
+                if (cacheUsageLabel != null && onClearCache != null) {
+                    HorizontalDivider(color = PPColor.Divider)
+                    CacheUsageRow(
+                        usageLabel = cacheUsageLabel,
+                        onClearCache = onClearCache,
+                    )
+                }
                 HorizontalDivider(color = PPColor.Divider)
                 CellRow(
                     label = stringResource(R.string.more_label),
@@ -759,6 +768,39 @@ internal fun appVersionLine(
     "$versionName ($versionCode)"
 } else {
     "$versionName ($versionCode) $buildStamp"
+}
+
+@Composable
+private fun CacheUsageRow(
+    usageLabel: String,
+    onClearCache: () -> Unit,
+) {
+    ListItem(
+        headlineContent = {
+            Text(
+                stringResource(R.string.settings_cache_usage_label),
+                style = MaterialTheme.typography.bodyMedium,
+                color = PPColor.Ink,
+            )
+        },
+        supportingContent = {
+            Text(
+                usageLabel,
+                style = MaterialTheme.typography.bodySmall,
+                color = PPColor.Ink40,
+            )
+        },
+        trailingContent = {
+            TextButton(onClick = onClearCache) {
+                Text(
+                    stringResource(R.string.settings_cache_clear_action),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = PPColor.Ink,
+                )
+            }
+        },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

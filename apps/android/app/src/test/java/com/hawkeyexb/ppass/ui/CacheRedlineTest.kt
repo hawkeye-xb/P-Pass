@@ -1,12 +1,14 @@
-// MOB-04 缓存红线守卫——①失效联动逐出决策（纯函数）②全工程无磁盘 thumb
-// 缓存（源码扫描 grep 守卫）③红线注释在位。
+// 缓存失效联动与三桶有界缓存守卫（#2174 按 #1732 定案从 MOB-04 纯内存缓存升级为三桶有界 LRU 磁盘缓存）。
 package com.hawkeyexb.ppass.ui
 
+import com.hawkeyexb.ppass.cache.CACHE_MAX_TOTAL_BYTES
+import com.hawkeyexb.ppass.cache.CACHE_MIN_TOTAL_BYTES
+import com.hawkeyexb.ppass.cache.CacheBucket
+import com.hawkeyexb.ppass.cache.computeThreeBucketQuota
+import com.hawkeyexb.ppass.proto.ThumbSize
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class CacheRedlineTest {
 
@@ -14,9 +16,7 @@ class CacheRedlineTest {
 
     @Test
     fun staleThumbKeys_evictsHashesNotInCurrentSet() {
-        val keys = listOf("aaa/256", "aaa/1024", "bbb/256", "ccc/256")
-        // 结果集只剩 aaa（bbb/ccc 被 SYNC-01 对账删除）——bbb/ccc 逐出，
-        // aaa 的不同尺寸 key 全部保留。
+        val keys = listOf("aaa/256", "aaa/1440", "bbb/256", "ccc/256")
         assertEquals(
             listOf("bbb/256", "ccc/256"),
             staleThumbKeys(keys, setOf("aaa")),
@@ -27,13 +27,13 @@ class CacheRedlineTest {
     fun staleThumbKeys_keepsAllSizesForKnownHashes() {
         assertEquals(
             emptyList<String>(),
-            staleThumbKeys(listOf("aaa/256", "aaa/1024", "aaa/512"), setOf("aaa")),
+            staleThumbKeys(listOf("aaa/256", "aaa/1024", "aaa/1440"), setOf("aaa")),
         )
     }
 
     @Test
     fun staleThumbKeys_emptyCurrentSetEvictsEverything() {
-        val keys = listOf("aaa/256", "bbb/1024")
+        val keys = listOf("aaa/256", "bbb/1440")
         assertEquals(keys, staleThumbKeys(keys, emptySet()))
     }
 
@@ -42,59 +42,32 @@ class CacheRedlineTest {
         assertEquals(emptyList<String>(), staleThumbKeys(emptyList(), setOf("aaa")))
     }
 
-    // ── 红线②：全工程无磁盘 thumb 缓存（源码 grep 守卫） ──
+    // ── 三桶有界与物理隔离守卫（替代旧 MOB-04 禁止落盘规则） ──
 
     @Test
-    fun noDiskThumbCacheInSources() {
-        // gradle Test workingDir = :app 模块目录（apps/android/app）。
-        val root = File("src/main")
-        if (!root.isDirectory) throw AssertionError(
-            "测试工作目录找不到源码根（应为 apps/android/app）：" + File(".").absolutePath
-        )
-        val ktFiles = root.walkTopDown().filter { it.isFile && it.name.endsWith(".kt") }.toList()
-        assertTrue("找不到 Kotlin 源码", ktFiles.isNotEmpty())
-
-        // 危险模式 = thumb 与文件系统落盘字样出现在同一语句（300 字符窗口）
-        // ——缩略图缓存只允许内存 LruCache。已知合法例外：confirmedHashesUnder
-        // 读 backup-state（确认缓存 hash 集合，与缩略图无关）在窗口外。
-        val diskHints = listOf("filesDir", "cacheDir", "externalCacheDir", ".thumb", "thumbCacheDir")
-        val violations = ktFiles.filter { f ->
-            val text = f.readText()
-            val idx = text.indexOf("thumb", ignoreCase = true)
-            idx >= 0 && diskHints.any { h ->
-                val hi = text.indexOf(h)
-                hi >= 0 && kotlin.math.abs(hi - idx) < 300
-            }
-        }
-        assertTrue(
-            "发现疑似磁盘 thumb 缓存实现：${violations.joinToString { it.path }}",
-            violations.isEmpty(),
-        )
-
-        // LruCache 声明必须只有 PhotosScreen.kt 一处（唯一内存缓存）。
-        val lruDecl = ktFiles.filter {
-            it.readText().contains("LruCache<")
-        }
+    fun threeBucketQuotaIsAlwaysBoundedAndIsolated() {
+        val buckets = CacheBucket.entries
+        assertEquals(3, buckets.size)
+        assertEquals(3, buckets.map { it.dirName }.toSet().size)
+        assertEquals(100, buckets.sumOf { it.ratioPercent })
         assertEquals(
-            "LruCache 声明只能有一处（PhotosScreen.kt 的内存缩略图缓存）",
-            listOf("PhotosScreen.kt"),
-            lruDecl.map { it.name },
+            listOf(CacheBucket.VIDEO_SEGMENT, CacheBucket.PREVIEW_1440, CacheBucket.THUMB_256),
+            CacheBucket.LOW_SPACE_EVICTION_ORDER,
         )
+
+        val low = computeThreeBucketQuota(1L)
+        val high = computeThreeBucketQuota(Long.MAX_VALUE / 2)
+        assertEquals(CACHE_MIN_TOTAL_BYTES, low.totalBytes)
+        assertEquals(CACHE_MAX_TOTAL_BYTES, high.totalBytes)
+        assertTrue(high.thumb256Bytes <= CacheBucket.THUMB_256.maxBytes)
+        assertTrue(high.preview1440Bytes <= CacheBucket.PREVIEW_1440.maxBytes)
+        assertTrue(high.videoSegmentBytes <= CacheBucket.VIDEO_SEGMENT.maxBytes)
     }
 
-    // ── 红线注释在位 ──
-
     @Test
-    fun redlineCommentsInPlace() {
-        val photos = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt")
-        val text = photos.readText()
-        // 红线①：失效联动注释
-        assertTrue("缺少红线①注释（失效联动）", text.contains("红线①失效联动"))
-        // 红线②：不落盘注释
-        assertTrue("缺少红线②注释（绝不落盘）", text.contains("红线②"))
-        assertTrue("缺少红线②注释（绝不落盘）", text.contains("绝不落盘"))
-        // 红线③：大图红线注释
-        assertTrue("缺少红线③注释（大图红线）", text.contains("红线③"))
-        assertFalse("大图红线注释被误删？", !text.contains("临时文件即看即清"))
+    fun thumbSizesRouteToIsolatedBuckets() {
+        assertEquals(CacheBucket.THUMB_256, cacheBucketForThumb(ThumbSize.S256))
+        assertEquals(CacheBucket.PREVIEW_1440, cacheBucketForThumb(ThumbSize.S1024))
+        assertEquals(CacheBucket.PREVIEW_1440, cacheBucketForThumb(ThumbSize.S1440))
     }
 }
