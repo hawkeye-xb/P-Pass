@@ -3,7 +3,7 @@
 // #2083 + #2084 桌面端视觉层级、可点性、降噪与向导焦点真实 DOM 行为回归：
 // 挂载真实 NavItem / App / Wizard / WizardWindows 组件，断言渲染 class、
 // 无障碍名、tooltip、焦点目标与 #2079 先断开再移除分支均按规范生效。
-import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import HouseIcon from "@lucide/svelte/icons/house";
 
@@ -365,6 +365,35 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     await fireEvent.click(dlModalBtn);
     await vi.advanceTimersByTimeAsync(0);
     expect(openUrl).toHaveBeenCalledWith("https://p-pass.hawkeye-xb.com");
+  });
+
+  it("#2168 920×600 最小窗口下添加设备配对弹窗约束视口高度并按视口缩放二维码，防纵向溢出", async () => {
+    setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
+    await openApp("#/overview");
+    await fireEvent.click(screen.getByRole("button", { name: "添加设备" }));
+    await vi.advanceTimersByTimeAsync(0);
+
+    const qrDialog = screen.getByRole("dialog", { name: "配对二维码" });
+    const dialogTokens = tokensOf(qrDialog);
+    expect(dialogTokens.has("max-h-[calc(100vh-2rem)]")).toBe(true);
+    expect(dialogTokens.has("overflow-y-auto")).toBe(true);
+    expect(tokensOf(qrDialog.parentElement).has("p-4")).toBe(true);
+
+    const qrImg = screen.getByTestId("pair-qr");
+    const qrTokens = tokensOf(qrImg);
+    expect(qrTokens.has("aspect-square")).toBe(true);
+    expect(qrTokens.has("shrink-0")).toBe(true);
+    expect(
+      [...qrTokens].some((tok) => tok.startsWith("w-[min(") && tok.includes("100vh")),
+    ).toBe(true);
+
+    // 关键内容完整留在弹窗内（标题 + 二维码 + 说明 + 刷新/关闭按钮 + 复制配对码 + 官网下载引导）
+    expect(qrDialog.textContent).toContain("配对二维码");
+    expect(qrDialog.textContent).toContain("用家人手机上的 P-Pass 扫描");
+    expect(within(qrDialog).getByRole("button", { name: "刷新二维码" })).toBeTruthy();
+    expect(within(qrDialog).getByRole("button", { name: "关闭" })).toBeTruthy();
+    expect(within(qrDialog).getByRole("button", { name: "无法扫码？复制配对码" })).toBeTruthy();
+    expect(within(qrDialog).getByTestId("mobile-download-modal")).toBeTruthy();
   });
 
   it("#2092 设置页删除角落版本号、版本行上移至检查更新前、行高紧凑且全部交互无回归", async () => {

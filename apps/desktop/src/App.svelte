@@ -2234,7 +2234,10 @@
     >
       <h3 class="m-0 text-[15px] font-semibold">{t("ui.pair_qr_title")}</h3>
       {#if qrDataUrl && qrState === "expired"}
-        <div class="qr-lg qr-expired m-0" data-testid="pair-qr-expired">
+        <div
+          class="qr-lg qr-expired m-0 w-[min(360px,100%,max(180px,calc(100vh-340px)))] max-w-full aspect-square shrink-0"
+          data-testid="pair-qr-expired"
+        >
           <p class="m-0 font-semibold">{t("ui.pair_qr_expired")}</p>
           <Button onclick={() => startPairing()}>{t("ui.refresh_qr")}</Button>
         </div>
@@ -2242,7 +2245,12 @@
           <Button variant="secondary" onclick={closePairModal}>{t("ui.close")}</Button>
         </div>
       {:else if qrDataUrl}
-        <img class="qr-lg m-0" src={qrDataUrl} alt={t("ui.pair_qr_title")} data-testid="pair-qr" />
+        <img
+          class="qr-lg m-0 w-[min(360px,100%,max(180px,calc(100vh-340px)))] max-w-full aspect-square shrink-0"
+          src={qrDataUrl}
+          alt={t("ui.pair_qr_title")}
+          data-testid="pair-qr"
+        />
         <p class="hint modal-hint m-0">
           {t("ui.pair_qr_body")}
         </p>
@@ -2603,8 +2611,6 @@
     letter-spacing: 0.02em;
   }
   .qr-lg {
-    width: 360px;
-    max-width: 100%;
     image-rendering: pixelated;
     border-radius: var(--pp-radius-control-sm);
     margin: 0;

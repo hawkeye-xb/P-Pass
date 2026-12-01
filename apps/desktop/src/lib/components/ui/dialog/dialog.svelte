@@ -138,7 +138,7 @@
 		bind:this={backdrop}
 		class={cn(
 			"fixed inset-0 z-50 flex items-center justify-center",
-			fullscreen ? "bg-surface-dark" : "bg-ink/45",
+			fullscreen ? "bg-surface-dark" : "bg-ink/45 p-4",
 		)}
 		onclick={fullscreen ? undefined : onClose}
 	>
@@ -152,7 +152,7 @@
 			class={cn(
 				fullscreen
 					? "relative outline-none flex h-full w-full flex-col bg-surface-dark text-paper"
-					: "relative outline-none w-[420px] max-w-[92vw] rounded-xl bg-paper px-[30px] pt-[26px] pb-[22px] text-center shadow-[0_18px_50px_rgba(0,0,0,0.28)]",
+					: "relative outline-none w-[420px] max-w-[92vw] max-h-[calc(100vh-2rem)] overflow-y-auto rounded-xl bg-paper px-[30px] pt-[26px] pb-[22px] text-center shadow-[0_18px_50px_rgba(0,0,0,0.28)]",
 				className,
 			)}
 			onclick={(e) => e.stopPropagation()}
