@@ -1,5 +1,6 @@
 import Foundation
 import PPassCore
+import SwiftUI
 import UIKit
 import XCTest
 @testable import PPass
@@ -217,12 +218,34 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         XCTAssertEqual(try index.albumsRev(), 7)
     }
 
-    func testThumbTileAspectRatioUsesDimensionsAndClampsExtremes() {
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 3000), CGFloat(4000) / CGFloat(3000), accuracy: 0.001)
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 3000, height: 4000), 0.75, accuracy: 0.001)
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 1000), 1.5, accuracy: 0.001, "极宽图夹紧到 1.5")
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 1000, height: 4000), 0.65, accuracy: 0.001, "极高图夹紧到 0.65")
-        XCTAssertEqual(Thumb.tileAspectRatio(width: nil, height: nil), 1.0, accuracy: 0.001, "未知尺寸回退 1:1")
+    func testThumbTileAspectRatioIsAlwaysSquareForAnyDimensions() {
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 2000), 1.0, accuracy: 0.001, "横图在固定三列网格中仍保持 1:1 正方形")
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 2000, height: 4000), 1.0, accuracy: 0.001, "竖图在固定三列网格中仍保持 1:1 正方形")
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 3000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 3000, height: 4000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 1000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 1000, height: 4000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: nil, height: nil), 1.0, accuracy: 0.001)
+
+        let source = OfflineCapableSource(offlineItems: [], remoteResult: .success(TimelinePage(items: [], nextCursor: nil)))
+        let landscape = TimelineItem(
+            id: String(repeating: "cc", count: 32),
+            takenAt: Date(timeIntervalSince1970: 1_700_000_000),
+            isVideo: false, width: 4000, height: 2000, bytes: 1000, isMine: true,
+            thumbhash: "1QcSHQRnh493V4dIh4eXh1h4kJUI"
+        )
+        let portrait = TimelineItem(
+            id: String(repeating: "dd", count: 32),
+            takenAt: Date(timeIntervalSince1970: 1_700_000_010),
+            isVideo: true, width: 2000, height: 4000, bytes: 2000, isMine: false,
+            durationMs: 65_000, thumbhash: "1QcSHQRnh493V4dIh4eXh1h4kJUI"
+        )
+        for item in [landscape, portrait] {
+            let host = UIHostingController(rootView: Thumb(item: item, timeline: source))
+            let size = host.sizeThatFits(in: CGSize(width: 120, height: UIView.layoutFittingExpandedSize.height))
+            XCTAssertEqual(size.width, 120, accuracy: 1.0)
+            XCTAssertEqual(size.height, 120, accuracy: 1.0, "Thumb 单元格实际布局高度应等于列宽（1:1 正方形）")
+        }
     }
 
     func testThreeBucketQuotaAndLowSpaceEvictionOrderInAppTarget() {

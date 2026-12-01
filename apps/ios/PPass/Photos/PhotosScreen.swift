@@ -327,10 +327,9 @@ struct Thumb: View {
         item.isVideo ? VideoDurationFormatter.format(durationMs: item.durationMs) : nil
     }
 
-    /// 网格占位宽高比：优先按 `item.width / item.height` 留位并夹紧在 `[0.65, 1.5]`，避免极端细长图撑坏三列网格；未知尺寸回退 1:1。
+    /// 固定列数照片网格统一使用 1:1 正方形单元格裁切填充，避免同行横竖图高矮参差。
     static func tileAspectRatio(width: Int?, height: Int?) -> CGFloat {
-        guard let w = width, let h = height, w > 0, h > 0 else { return 1 }
-        return min(max(CGFloat(w) / CGFloat(h), 0.65), 1.5)
+        1
     }
 
     var body: some View {
@@ -344,6 +343,7 @@ struct Thumb: View {
                     Image(uiImage: placeholder).resizable().scaledToFill()
                 }
             }
+            .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .topTrailing) {
                 if selectionMode {
