@@ -1198,6 +1198,7 @@ internal fun ViewerDetailMetaRow(
     isMine: Boolean,
     onLocalDevice: Boolean,
 ) {
+    @Suppress("ProduceStateDoesNotAssignValue")
     val onLocal by produceState(initialValue = onLocalDevice, asset.hash) {
         val localIdx = withContext(Dispatchers.IO) { runCatching { readLocalSourceIndex() }.getOrNull() }
         value = localIdx?.find(asset.hash) != null
