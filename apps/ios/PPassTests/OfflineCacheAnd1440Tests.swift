@@ -241,18 +241,20 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
             let cg = image.cgImage!
             let bytesPerRow = cg.width * 4
             var buf = [UInt8](repeating: 0, count: cg.height * bytesPerRow)
-            let ctx = CGContext(
-                data: &buf,
-                width: cg.width,
-                height: cg.height,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            )!
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
-            let offset = y * bytesPerRow + x * 4
-            return (buf[offset], buf[offset + 1], buf[offset + 2])
+            return buf.withUnsafeMutableBytes { raw in
+                let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: cg.width,
+                    height: cg.height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+                let offset = y * bytesPerRow + x * 4
+                return (raw[offset], raw[offset + 1], raw[offset + 2])
+            }
         }
 
         let cases: [(TimelineItem, UIImage)] = [
