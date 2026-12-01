@@ -1083,6 +1083,91 @@ fn resume_after_failed_update_blocking(app: tauri::AppHandle) -> Result<bool, St
     self_heal_now(&app, "update failed")
 }
 
+/// #2167：覆盖安装替换掉磁盘上的 daemon 后，旧常驻进程仍活着且被签名校验拒为
+/// `the code on disk does not match what is running`。记录最近一次触发自愈强制重启的
+/// 时间，冷却期内降级回 `bring_up_daemon(false)`，避免异常环境下无限重启风暴。
+const STALE_DAEMON_RESTART_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+struct StaleDaemonRestartGuard {
+    last_restart_at: Option<std::time::Instant>,
+}
+
+impl StaleDaemonRestartGuard {
+    fn try_consume(&mut self, now: std::time::Instant) -> bool {
+        if let Some(prev) = self.last_restart_at {
+            if now.saturating_duration_since(prev) < STALE_DAEMON_RESTART_COOLDOWN {
+                return false;
+            }
+        }
+        self.last_restart_at = Some(now);
+        true
+    }
+}
+
+/// #2167：判断连接失败原文是否属于「覆盖安装后磁盘二进制与运行中本应用 daemon 代码签名不一致」。
+///
+/// 生产错误形状：`ui.err_daemon_unresponsive` 包 `ui.err_daemon_not_ours`，其中 `reason`
+/// 由 `platform::verify_local_peer` 给出，包含 `platform::DAEMON_APP_ID` 与 macOS Security
+/// 框架固定报错 `the code on disk does not match what is running`。
+/// 其它 `ui.err_daemon_not_ours`（外部越权进程、签名不满足要求等）一律返回 `false`。
+fn is_stale_disk_mismatch_error(err: &str) -> bool {
+    const DISK_MISMATCH_MARKER: &str = "the code on disk does not match what is running";
+    let Ok(outer) = serde_json::from_str::<Value>(err) else {
+        return false;
+    };
+    let inner = match outer["key"].as_str() {
+        Some("ui.err_daemon_not_ours") => outer,
+        Some("ui.err_daemon_unresponsive") => {
+            let Some(nested) = outer["params"]["err"].as_str() else {
+                return false;
+            };
+            let Ok(parsed) = serde_json::from_str::<Value>(nested) else {
+                return false;
+            };
+            if parsed["key"].as_str() != Some("ui.err_daemon_not_ours") {
+                return false;
+            }
+            parsed
+        }
+        _ => return false,
+    };
+    let Some(reason) = inner["params"]["reason"].as_str() else {
+        return false;
+    };
+    reason.contains(platform::DAEMON_APP_ID)
+        && reason.to_ascii_lowercase().contains(DISK_MISMATCH_MARKER)
+}
+
+/// 自愈执行策略（纯函数，单测直接驱动，#2167）。
+/// 先守「用户主动停服 / 外部正常停服」两道门；仅当确认连接失败原因是本应用覆盖升级
+/// 导致的旧常驻 daemon 磁盘签名不匹配、且服务管理器确认本应用常驻进程在跑、且不在
+/// 重启冷却期内时，才升级为 `bring_up(true)` 替换旧进程；其余一律 `bring_up(false)`。
+fn self_heal_with_policy<F>(
+    allowed: bool,
+    stopped_outside: bool,
+    last_failure_reason: Option<&str>,
+    resident_pid: Option<u32>,
+    guard: &mut StaleDaemonRestartGuard,
+    now: std::time::Instant,
+    mut bring_up: F,
+) -> Result<bool, String>
+where
+    F: FnMut(bool) -> Result<BroughtUp, String>,
+{
+    if !allowed || stopped_outside {
+        return Ok(false);
+    }
+    let force_restart = resident_pid.is_some()
+        && last_failure_reason.is_some_and(is_stale_disk_mismatch_error)
+        && guard.try_consume(now);
+    bring_up(force_restart).map(|_| true)
+}
+
+/// #2167：进程内自愈重启冷却守卫（与 `UpdatePause` 同生命周期，不落盘）。
+#[derive(Default)]
+struct StaleDaemonRestartState(std::sync::Mutex<StaleDaemonRestartGuard>);
+
 /// 自愈本体（前端触发的 `self_heal_daemon` 与壳启动对账共用，#1046）：配置过、且
 /// 不是用户主动停的（`self_heal_allowed`，调用这一刻读盘）才拉。
 fn self_heal_now(app: &tauri::AppHandle, reason: &str) -> Result<bool, String> {
@@ -1090,13 +1175,54 @@ fn self_heal_now(app: &tauri::AppHandle, reason: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let manager = app.state::<ServiceStateManager>().inner().clone();
+    if manager.stopped_outside() {
+        eprintln!("F7: 常驻服务是被正常停掉的，不自愈");
+        manager.set(
+            app,
+            ServiceState::Stopped,
+            Some(service_state::STOPPED_OUTSIDE),
+        );
+        return Ok(false);
+    }
+    let last_failure = manager
+        .snapshot()
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let resident_pid = platform::hosting().resident_daemon_pid();
+    let probe_failure = last_failure
+        .filter(|r| is_stale_disk_mismatch_error(r))
+        .or_else(|| {
+            resident_pid
+                .and_then(|_| ipc::DaemonHandle::discover().err())
+                .filter(|e| is_stale_disk_mismatch_error(e))
+        });
     manager.begin_start(app, reason);
-    // #732：有 LaunchAgent 时交给 launchd 拉（不杀在跑的——自愈只补"没在跑"）。
-    let outcome = bring_up_daemon(false);
+    let guard_state = app.state::<StaleDaemonRestartState>();
+    let mut guard = guard_state.0.lock().unwrap_or_else(|e| e.into_inner());
+    let mut forced_restart = false;
+    // #732：常规自愈只补"没在跑"（`bring_up_daemon(false)`）；#2167：覆盖升级导致
+    // 本应用常驻旧 daemon 磁盘签名不匹配时升级为 `bring_up_daemon(true)` 替换旧进程。
+    let outcome = self_heal_with_policy(
+        true,
+        false,
+        probe_failure.as_deref(),
+        resident_pid,
+        &mut guard,
+        std::time::Instant::now(),
+        |kill_running| {
+            forced_restart = kill_running;
+            bring_up_daemon(kill_running)
+        },
+    );
+    drop(guard);
+    if forced_restart {
+        eprintln!("#2167: 检测到覆盖升级导致旧 daemon 磁盘签名不匹配，自愈已强制重启替换旧进程");
+    }
     // F5：服务本来就在跑（`AlreadyRunning`）而事件流一直连着时，没有「新建立」把
     // starting 翻回来——收尾按 status 落状态。
     settle_after_start_action(app, &manager, outcome.is_ok(), reason);
-    outcome.map(|_| true)
+    outcome
 }
 
 /// Stop the resident service the way a user means it: unregister the
@@ -2219,6 +2345,7 @@ pub fn run() {
             // stream starts. The stream's handshake and the stop/start
             // commands all write through this one object.
             let _ = app.manage(UpdatePause::default());
+            let _ = app.manage(StaleDaemonRestartState::default());
             let _ = app.manage(LibraryPick::default());
             let _ = app.manage(update_install::PendingUpdate::default());
             let _ = app.manage(ServiceStateManager::new(
@@ -2392,6 +2519,177 @@ mod business_rules_table;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn self_heal_restarts_only_on_stale_disk_mismatch_and_respects_user_stop_and_guard() {
+        let stale_inner = ipc::ui_err(
+            "ui.err_daemon_not_ours",
+            &[
+                ("path", &"/tmp/ppass.sock"),
+                (
+                    "reason",
+                    &"不满足 com.hawkeyexb.ppass.desktop.daemon：the code on disk does not match what is running",
+                ),
+            ],
+        );
+        let stale_err = ipc::ui_err(
+            "ui.err_daemon_unresponsive",
+            &[("path", &"/tmp/ppass.sock"), ("err", &stale_inner)],
+        );
+        let foreign_inner = ipc::ui_err(
+            "ui.err_daemon_not_ours",
+            &[
+                ("path", &"/tmp/ppass.sock"),
+                (
+                    "reason",
+                    &"不满足 com.hawkeyexb.ppass.desktop.daemon：code failed to satisfy specified code requirement(s)",
+                ),
+            ],
+        );
+        let foreign_err = ipc::ui_err(
+            "ui.err_daemon_unresponsive",
+            &[("path", &"/tmp/ppass.sock"), ("err", &foreign_inner)],
+        );
+        let stopped_outside_err = service_state::STOPPED_OUTSIDE.to_string();
+
+        // 1) 覆盖安装导致的磁盘与运行中签名不匹配 + 常驻托管存活 + 允许自愈 ⇒ 强制重启（kill_running = true）
+        let mut guard = StaleDaemonRestartGuard::default();
+        let t0 = std::time::Instant::now();
+        let mut calls = Vec::new();
+        let out = self_heal_with_policy(
+            true,
+            false,
+            Some(stale_err.as_str()),
+            Some(4242),
+            &mut guard,
+            t0,
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::Resident { pid: 5252 })
+            },
+        );
+        assert_eq!(out, Ok(true));
+        assert_eq!(
+            calls,
+            vec![true],
+            "覆盖安装导致磁盘与运行中签名不匹配时，自愈必须触发 bring_up_daemon(true) 替换旧进程"
+        );
+
+        // 2) 防抖守卫：冷却窗口内再次触发同类错误 ⇒ 降级回 bring_up_daemon(false)，避免重启风暴
+        calls.clear();
+        let out_cooldown = self_heal_with_policy(
+            true,
+            false,
+            Some(stale_err.as_str()),
+            Some(4242),
+            &mut guard,
+            t0 + std::time::Duration::from_secs(5),
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::Resident { pid: 5252 })
+            },
+        );
+        assert_eq!(out_cooldown, Ok(true));
+        assert_eq!(
+            calls,
+            vec![false],
+            "冷却期内再次自愈不得重复强制重启，防止无限重启风暴"
+        );
+
+        // 3) 冷却期过后仍未恢复 ⇒ 允许再次尝试重启
+        calls.clear();
+        let out_after_cooldown = self_heal_with_policy(
+            true,
+            false,
+            Some(stale_err.as_str()),
+            Some(4242),
+            &mut guard,
+            t0 + STALE_DAEMON_RESTART_COOLDOWN,
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::Resident { pid: 6262 })
+            },
+        );
+        assert_eq!(out_after_cooldown, Ok(true));
+        assert_eq!(calls, vec![true]);
+
+        // 4) 普通外部进程阻断（ui.err_daemon_not_ours 但非磁盘不匹配）⇒ 绝不误杀（kill_running = false）
+        let mut guard_foreign = StaleDaemonRestartGuard::default();
+        calls.clear();
+        let out_foreign = self_heal_with_policy(
+            true,
+            false,
+            Some(foreign_err.as_str()),
+            Some(4242),
+            &mut guard_foreign,
+            t0,
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::Resident { pid: 4242 })
+            },
+        );
+        assert_eq!(out_foreign, Ok(true));
+        assert_eq!(
+            calls,
+            vec![false],
+            "普通外部进程阻断（非覆盖升级签名不匹配）不得触发强制重启"
+        );
+
+        // 5) 非本应用常驻托管进程（resident_pid 为 None）⇒ 绝不误杀
+        let mut guard_unmanaged = StaleDaemonRestartGuard::default();
+        calls.clear();
+        let out_unmanaged = self_heal_with_policy(
+            true,
+            false,
+            Some(stale_err.as_str()),
+            None,
+            &mut guard_unmanaged,
+            t0,
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::OneShot)
+            },
+        );
+        assert_eq!(out_unmanaged, Ok(true));
+        assert_eq!(
+            calls,
+            vec![false],
+            "没有确认到本应用常驻托管进程时，不得触发强制重启"
+        );
+
+        // 6) 用户主动停服（self_heal_allowed = false）或外部正常停服（stopped_outside = true）⇒ 直接跳过，不拉起也不杀进程
+        let mut guard_stopped = StaleDaemonRestartGuard::default();
+        calls.clear();
+        let out_user_stopped = self_heal_with_policy(
+            false,
+            false,
+            Some(stale_err.as_str()),
+            Some(4242),
+            &mut guard_stopped,
+            t0,
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::Resident { pid: 4242 })
+            },
+        );
+        assert_eq!(out_user_stopped, Ok(false));
+        assert!(calls.is_empty(), "用户主动停服时绝不拉起或误杀");
+
+        let out_stopped_outside = self_heal_with_policy(
+            true,
+            true,
+            Some(stopped_outside_err.as_str()),
+            None,
+            &mut guard_stopped,
+            t0,
+            |kill_running| {
+                calls.push(kill_running);
+                Ok(BroughtUp::Resident { pid: 4242 })
+            },
+        );
+        assert_eq!(out_stopped_outside, Ok(false));
+        assert!(calls.is_empty(), "stopped_outside 时绝不拉起或误杀");
+    }
+
     #[test]
     fn open_asset_target_preserves_an_ordinary_path() {
         let file = std::path::Path::new("photos/a.jpg");
@@ -3705,9 +4003,13 @@ mod tests {
             .find("if !self_heal_allowed(&ShellHome::current()) {")
             .expect("先读盘上的「用户主动停止」标记与配置");
         let spawn = heal
-            .find("bring_up_daemon(false)")
-            .expect("自愈不杀在跑的内核");
+            .find("bring_up_daemon(kill_running)")
+            .expect("自愈通过 self_heal_with_policy 控制 bring_up_daemon");
         assert!(gate < spawn, "判据必须在 spawn 之前");
+        assert!(
+            heal.contains("self_heal_with_policy("),
+            "自愈必须经 self_heal_with_policy 统一判定是否强制重启（#2167）"
+        );
         assert!(body("self_heal_daemon_blocking").contains("self_heal_now(&app, "));
         // #1300：更新后恢复只认「为更新暂停」标记（读完即清），判据在拉起之前。
         let resume = body("resume_after_update");
