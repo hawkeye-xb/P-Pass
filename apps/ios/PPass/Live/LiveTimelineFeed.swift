@@ -11,6 +11,7 @@ final class LiveTimelineFeed: TimelineLiveFeed, @unchecked Sendable {
         session = TimelineLive(
             transport: transport, isPaired: isPaired, now: { Int64(Date().timeIntervalSince1970 * 1000) },
             onInvalidated: { [weak self] in self?.emit(.invalidated) },
+            onAlbumsChanged: { [weak self] in self?.emit(.albumsChanged) },
             onFallbackTick: { [weak self] in self?.emit(.fallbackTick) },
             onState: { [weak self] state in self?.emit(.state(state)) },
             logger: logger)

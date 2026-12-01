@@ -5,21 +5,48 @@ struct PhotosScreen: View {
     @EnvironmentObject var app: AppModel
     @StateObject private var model = TimelineModel()
     @State private var viewer: ViewerSession?
+    @State private var multiSelect = MultiSelectState()
+    @State private var batchBusy = false
+    @State private var sharePayload: BatchMediaActions.PreparedSharePayload?
+    @State private var showAlbumPicker = false
+    @State private var sharedAlbumsForPicker: [AlbumSummaryV2] = []
+    @State private var toast: String?
 
     private var conn: ConnectionState { app.connection }
+    private var isOnline: Bool { conn.status == .connected }
+    private var selectedItems: [TimelineItem] {
+        model.shown.filter { multiSelect.selectedHashes.contains($0.id) }
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 if conn.needsRepair { lostCard }
                 if guideShown { guideCard(app.photosGuide) }
-                chips
+                if multiSelect.active {
+                    multiSelectHeader
+                } else {
+                    chips
+                }
                 disconnected
                 if let hint = app.scopeEmptyHint { scopeEmptyLine(hint) }
                 content
+                if multiSelect.active {
+                    BatchActionBar(
+                        selectedCount: multiSelect.count,
+                        busy: batchBusy,
+                        canAddToShared: isOnline,
+                        canRemoveFromAlbum: false,
+                        onSave: { Task { await runBatchSave() } },
+                        onShare: { Task { await runBatchShare() } },
+                        onAddToShared: { Task { await openSharedAlbumPicker() } },
+                        onRemoveFromAlbum: nil
+                    )
+                }
             }
             .ppScreen()
             .toolbar(.hidden, for: .navigationBar)
+            .ppToast($toast)
         }
         .task { model.bind(app.backend.timeline); model.attach(app.backend.live); await model.loadFirst() }
         .onDisappear { model.detach() }
@@ -29,8 +56,22 @@ struct PhotosScreen: View {
             if LaunchRoute.current == .family { model.filter = .family }
         }
         .onChange(of: model.autoOpen) { item in if let item { open(item) } }
+        .onChange(of: model.shown) { shown in
+            multiSelect = multiSelect.retainingVisible(Set(shown.map(\.id)))
+        }
         .fullScreenCover(item: $viewer) { session in
             MediaViewer(session: session, timeline: app.backend.timeline, media: app.backend.media)
+        }
+        .sheet(item: $sharePayload, onDismiss: {
+            sharePayload?.discardable.forEach(LiveTimeline.discardShared)
+            sharePayload = nil
+        }) { payload in
+            ShareSheet(items: payload.urls)
+        }
+        .sheet(isPresented: $showAlbumPicker) {
+            SharedAlbumPickerSheet(sharedAlbums: sharedAlbumsForPicker) { album in
+                Task { await addSelectedToSharedAlbum(album) }
+            }
         }
     }
 
@@ -68,6 +109,25 @@ struct PhotosScreen: View {
             .accessibilityIdentifier("photosScopeEmptyHint")
     }
 
+    private var multiSelectHeader: some View {
+        HStack {
+            Text(L.f("batch_selected_count", multiSelect.count))
+                .font(PPFont.subheadlineBold)
+                .foregroundStyle(PPColor.ink)
+            Spacer()
+            Button(L.s("batch_cancel_action")) {
+                multiSelect = multiSelect.cleared()
+            }
+            .font(PPFont.subheadline)
+            .foregroundStyle(PPColor.ink)
+            .accessibilityIdentifier("photosBatchCancel")
+        }
+        .padding(.horizontal, PPUI.Layout.photosGutter)
+        .padding(.top, conn.needsRepair || guideShown ? 0 : 8)
+        .padding(.bottom, 12)
+        .background(PPColor.paper)
+    }
+
     private var chips: some View {
         HStack(spacing: 8) {
             ForEach(TimelineFilter.allCases, id: \.self) { f in
@@ -81,6 +141,14 @@ struct PhotosScreen: View {
                 .buttonStyle(.plain)
             }
             Spacer(minLength: 0)
+            if !model.shown.isEmpty {
+                Button(L.s("batch_select_action")) {
+                    multiSelect = multiSelect.enteringEmpty()
+                }
+                .font(PPFont.subheadline)
+                .foregroundStyle(PPColor.ink60)
+                .accessibilityIdentifier("photosSelectButton")
+            }
         }
         .padding(.horizontal, PPUI.Layout.photosGutter).padding(.top, conn.needsRepair || guideShown ? 0 : 8).padding(.bottom, 12)
         .background(PPColor.paper)
@@ -139,9 +207,27 @@ struct PhotosScreen: View {
                 ForEach(model.sections, id: \.title) { section in
                     Section {
                         ForEach(section.items) { item in
-                            Thumb(item: item, timeline: app.backend.timeline)
-                                .onTapGesture { open(item) }
-                                .onAppear { if item == model.shown.last { Task { await model.loadMore() } } }
+                            Thumb(
+                                item: item,
+                                timeline: app.backend.timeline,
+                                selectionMode: multiSelect.active,
+                                isSelected: multiSelect.selectedHashes.contains(item.id)
+                            )
+                            .onTapGesture {
+                                if multiSelect.active {
+                                    multiSelect = multiSelect.toggling(item.id)
+                                    Haptics.selection()
+                                } else {
+                                    open(item)
+                                }
+                            }
+                            .onLongPressGesture {
+                                if !multiSelect.active {
+                                    multiSelect = multiSelect.entering(with: item.id)
+                                    Haptics.selection()
+                                }
+                            }
+                            .onAppear { if item == model.shown.last { Task { await model.loadMore() } } }
                         }
                     } header: {
                         Text(section.title).font(PPFont.serif(18, .regular, relativeTo: .title3))
@@ -158,6 +244,55 @@ struct PhotosScreen: View {
     private func open(_ item: TimelineItem) {
         guard let index = model.shown.firstIndex(of: item) else { return }
         viewer = ViewerSession(items: model.shown, start: index)
+    }
+
+    private func runBatchSave() async {
+        guard !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        let summary = await BatchMediaActions.saveBatch(items: selectedItems, timeline: app.backend.timeline, media: app.backend.media)
+        toast = BatchMediaActions.saveSummaryText(summary)
+        if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }
+        multiSelect = multiSelect.cleared()
+    }
+
+    private func runBatchShare() async {
+        guard !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        if let payload = await BatchMediaActions.prepareShare(items: selectedItems, timeline: app.backend.timeline) {
+            sharePayload = payload
+            multiSelect = multiSelect.cleared()
+        } else {
+            toast = L.s("batch_share_failed")
+            Haptics.failure()
+        }
+    }
+
+    private func openSharedAlbumPicker() async {
+        guard isOnline else {
+            toast = L.s("albums_offline_write_blocked")
+            return
+        }
+        let all = (try? await app.backend.albums.listAlbums()) ?? app.backend.albums.cachedAlbums()
+        sharedAlbumsForPicker = AlbumProjection.partitionAlbums(all, localNodeId: app.backend.timeline.localNodeId()).shared
+        showAlbumPicker = true
+    }
+
+    private func addSelectedToSharedAlbum(_ album: AlbumSummaryV2) async {
+        let hashes = Array(multiSelect.selectedHashes)
+        guard !hashes.isEmpty, !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        do {
+            let added = try await app.backend.albums.addItems(albumId: album.albumId, hashes: hashes)
+            toast = L.f("albums_added_notice", added)
+            multiSelect = multiSelect.cleared()
+            Haptics.success()
+        } catch {
+            toast = L.s("albums_op_failed")
+            Haptics.failure()
+        }
     }
 }
 
@@ -183,6 +318,8 @@ struct ViewerSession: Identifiable {
 struct Thumb: View {
     let item: TimelineItem
     let timeline: TimelineSource
+    var selectionMode: Bool = false
+    var isSelected: Bool = false
     @State private var image: UIImage?
     @State private var placeholder: UIImage?
 
@@ -208,6 +345,20 @@ struct Thumb: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .topTrailing) {
+                if selectionMode {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(PPFont.iconAction)
+                        .foregroundStyle(isSelected ? PPColor.ink : PPColor.paper)
+                        .background(
+                            Circle()
+                                .fill(isSelected ? PPColor.paper : PPColor.surfaceDark.opacity(0.42))
+                                .padding(2)
+                        )
+                        .padding(6)
+                        .accessibilityHidden(true)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if item.isVideo {
                     if let durationText {

@@ -34,6 +34,7 @@ final class TimelineModel: ObservableObject {
             guard let self else { return }
             switch event {
             case .invalidated: Task { await self.refreshFromSignal() }
+            case .albumsChanged: break
             case .fallbackTick: Task { await self.refreshFallback() }
             case .state(let s):
                 self.live = s

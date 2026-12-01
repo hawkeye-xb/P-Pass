@@ -55,6 +55,8 @@ struct FlowFacts: Equatable {
     var skippedByUser: Int64 = 0
     var missingSourceAcknowledged: Int64 = 0
     var countsReadable = true
+    /// #248：当前备份范围内已确认但内容重复被合并的张数（仅在 > 0 时于备份页对账状态交代）。
+    var mergedDuplicates: Int = 0
 
     var state: GlobalState { view?.state ?? .idle }
     var waitReason: WaitReason? { state == .waiting ? view?.waitReason : nil }

@@ -1,0 +1,628 @@
+import PPassCore
+import SwiftUI
+
+/// 「相册」一级页的状态模型（订阅 `albums.changed` + 离线快照优先）。
+@MainActor
+final class AlbumsModel: ObservableObject {
+    @Published private(set) var albums: [AlbumSummaryV2] = []
+    @Published private(set) var localScopeMirrors: [LocalScopeAlbumMirror] = []
+    @Published private(set) var loading = false
+    @Published private(set) var showingOfflineCache = false
+    @Published private(set) var error: String?
+
+    private var service: AlbumService?
+    private var feed: TimelineLiveFeed?
+    private var feedToken: UUID?
+
+    func bind(_ service: AlbumService) {
+        if self.service == nil { self.service = service }
+    }
+
+    func attach(_ feed: TimelineLiveFeed) {
+        guard feedToken == nil else { return }
+        self.feed = feed
+        feedToken = feed.observe { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .albumsChanged, .invalidated:
+                Task { await self.refresh() }
+            case .state(let state):
+                if state.connected, (self.showingOfflineCache || self.error != nil) {
+                    Task { await self.refresh() }
+                }
+            case .fallbackTick:
+                break
+            }
+        }
+    }
+
+    func detach() {
+        if let token = feedToken { feed?.remove(token) }
+        feedToken = nil
+    }
+
+    func loadFirst() async {
+        guard let service else { return }
+        let cached = service.cachedAlbums()
+        if !cached.isEmpty {
+            albums = cached
+            showingOfflineCache = true
+        }
+        localScopeMirrors = await service.localScopeMirrors()
+        await refresh()
+    }
+
+    func refresh() async {
+        guard let service else { return }
+        loading = true
+        defer { loading = false }
+        localScopeMirrors = await service.localScopeMirrors()
+        do {
+            let fresh = try await service.listAlbums()
+            albums = fresh
+            showingOfflineCache = false
+            error = nil
+        } catch {
+            if albums.isEmpty {
+                self.error = String(describing: error)
+            } else {
+                showingOfflineCache = true
+            }
+        }
+    }
+
+    func sections(localNodeId: String?) -> AlbumSections {
+        AlbumProjection.partitionAlbums(albums, localNodeId: localNodeId, localScopeMirrors: localScopeMirrors)
+    }
+
+    func createShared(name: String) async throws -> AlbumSummaryV2 {
+        guard let service else { throw LiveTimeline.Failure.notPaired }
+        let created = try await service.createSharedAlbum(name: name)
+        await refresh()
+        return created
+    }
+
+    func renameShared(albumId: String, name: String) async throws -> AlbumSummaryV2 {
+        guard let service else { throw LiveTimeline.Failure.notPaired }
+        let renamed = try await service.renameSharedAlbum(albumId: albumId, name: name)
+        await refresh()
+        return renamed
+    }
+
+    func deleteShared(albumId: String) async throws {
+        guard let service else { throw LiveTimeline.Failure.notPaired }
+        try await service.deleteSharedAlbum(albumId: albumId)
+        await refresh()
+    }
+}
+
+/// 独立「相册」一级页：无框圆角封面网格，分区展示「公共相册」与「我的相册」。
+struct AlbumsScreen: View {
+    @EnvironmentObject var app: AppModel
+    @StateObject private var model = AlbumsModel()
+    @State private var path: [AlbumSummaryV2] = []
+    @State private var showCreateAlert = false
+    @State private var newAlbumName = ""
+    @State private var toast: String?
+
+    private var isOnline: Bool { app.connection.status == .connected }
+    private var localNodeId: String? { app.backend.timeline.localNodeId() }
+    private var sections: AlbumSections { model.sections(localNodeId: localNodeId) }
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if !isOnline {
+                        Text(L.s("albums_offline_readonly_hint"))
+                            .font(PPFont.footnote)
+                            .foregroundStyle(PPColor.ink40)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityIdentifier("albumsOfflineHint")
+                    }
+
+                    albumSection(
+                        title: L.s("albums_section_shared"),
+                        subtitle: nil,
+                        emptyText: L.s("albums_shared_empty"),
+                        albums: sections.shared
+                    )
+
+                    albumSection(
+                        title: L.s("albums_section_mine"),
+                        subtitle: L.s("albums_mine_readonly_hint"),
+                        emptyText: L.s("albums_mine_empty"),
+                        albums: sections.mine
+                    )
+                }
+                .padding(.horizontal, PPUI.Layout.photosGutter)
+                .padding(.vertical, 12)
+            }
+            .refreshable { await model.refresh() }
+            .ppScreen()
+            .navigationTitle(L.s("tab_albums"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        if AlbumProjection.canCreateSharedAlbum(isOnline: isOnline) {
+                            newAlbumName = ""
+                            showCreateAlert = true
+                        } else {
+                            toast = L.s("albums_offline_write_blocked")
+                        }
+                    } label: {
+                        Label(L.s("albums_create_action"), systemImage: "plus")
+                    }
+                    .accessibilityIdentifier("albumsCreateButton")
+                }
+            }
+            .navigationDestination(for: AlbumSummaryV2.self) { album in
+                AlbumDetailScreen(
+                    initialAlbum: album,
+                    albumsModel: model
+                )
+                .toolbar(.hidden, for: .tabBar)
+            }
+            .alert(L.s("albums_create_title"), isPresented: $showCreateAlert) {
+                TextField(L.s("albums_name_placeholder"), text: $newAlbumName)
+                Button(L.s("confirm_action")) {
+                    let trimmed = newAlbumName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    Task {
+                        do {
+                            _ = try await model.createShared(name: trimmed)
+                            Haptics.success()
+                        } catch {
+                            toast = L.s("albums_op_failed")
+                            Haptics.failure()
+                        }
+                    }
+                }
+                Button(L.s("batch_cancel_action"), role: .cancel) {}
+            }
+            .ppToast($toast)
+        }
+        .task {
+            model.bind(app.backend.albums)
+            model.attach(app.backend.live)
+            await model.loadFirst()
+        }
+        .onAppear { model.attach(app.backend.live) }
+        .onDisappear { model.detach() }
+    }
+
+    private func albumSection(
+        title: String,
+        subtitle: String?,
+        emptyText: String,
+        albums: [AlbumSummaryV2]
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(PPFont.headline)
+                    .foregroundStyle(PPColor.ink)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink40)
+                }
+            }
+
+            if albums.isEmpty {
+                Text(emptyText)
+                    .font(PPFont.subheadline)
+                    .foregroundStyle(PPColor.ink40)
+                    .padding(.vertical, 12)
+            } else {
+                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 16) {
+                    ForEach(albums) { album in
+                        Button { path.append(album) } label: {
+                            AlbumCoverTile(album: album, timeline: app.backend.timeline)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("albumTile_\(album.albumId)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 无边框 4:3 圆角封面 + 下方标题与张数副标题。
+private struct AlbumCoverTile: View {
+    let album: AlbumSummaryV2
+    let timeline: TimelineSource
+    @State private var cover: UIImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            PPColor.linen
+                .aspectRatio(4 / 3, contentMode: .fit)
+                .overlay {
+                    if let cover {
+                        Image(uiImage: cover).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: album.kind == AlbumKind.shared ? "rectangle.stack" : "photo.on.rectangle")
+                            .font(PPFont.iconAction)
+                            .foregroundStyle(PPColor.ink40)
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: PPRadius.card, style: .continuous))
+            Text(album.name)
+                .font(PPFont.subheadlineBold)
+                .foregroundStyle(PPColor.ink)
+                .lineLimit(1)
+            Text(L.f("albums_item_count", Int(clamping: album.itemCount)))
+                .font(PPFont.footnote)
+                .foregroundStyle(PPColor.ink40)
+                .lineLimit(1)
+        }
+        .contentShape(Rectangle())
+        .task(id: album.coverHash ?? album.albumId) {
+            guard let hash = album.coverHash, !hash.isEmpty else { cover = nil; return }
+            let stub = TimelineItem(id: hash, takenAt: .distantPast, isVideo: false, width: nil, height: nil, bytes: nil, isMine: nil)
+            cover = try? await timeline.thumbnail(stub, large: false)
+        }
+    }
+}
+
+/// 相册详情页：支持多选批量存回/分享、公共相册在线加图/移出/改名/删相册（删相册二次确认仅删引用不删原图）。
+struct AlbumDetailScreen: View {
+    @EnvironmentObject var app: AppModel
+    @Environment(\.dismiss) private var dismiss
+    let initialAlbum: AlbumSummaryV2
+    @ObservedObject var albumsModel: AlbumsModel
+
+    @State private var album: AlbumSummaryV2
+    @State private var entries: [AlbumEntry] = []
+    @State private var loading = false
+    @State private var loadFailed = false
+    @State private var viewer: ViewerSession?
+    @State private var multiSelect = MultiSelectState()
+    @State private var batchBusy = false
+    @State private var sharePayload: BatchMediaActions.PreparedSharePayload?
+    @State private var showAddPhotosSheet = false
+    @State private var showRenameAlert = false
+    @State private var renameText = ""
+    @State private var showDeleteConfirm = false
+    @State private var toast: String?
+
+    init(initialAlbum: AlbumSummaryV2, albumsModel: AlbumsModel) {
+        self.initialAlbum = initialAlbum
+        self.albumsModel = albumsModel
+        _album = State(initialValue: initialAlbum)
+    }
+
+    private var isOnline: Bool { app.connection.status == .connected }
+    private var localNodeId: String? { app.backend.timeline.localNodeId() }
+    private var permissions: AlbumPermissions {
+        AlbumProjection.permissions(for: album, localNodeId: localNodeId, isOnline: isOnline)
+    }
+
+    private var removableSelected: [String] {
+        AlbumProjection.removableHashes(
+            in: album,
+            entries: entries,
+            selectedHashes: multiSelect.selectedHashes,
+            localNodeId: localNodeId,
+            isOnline: isOnline
+        )
+    }
+
+    private var selectedItems: [TimelineItem] {
+        entries.map(\.item).filter { multiSelect.selectedHashes.contains($0.id) }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !isOnline {
+                Text(L.s("albums_offline_readonly_hint"))
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink40)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, PPUI.Layout.photosGutter)
+                    .padding(.vertical, 8)
+            }
+
+            content
+
+            if multiSelect.active {
+                BatchActionBar(
+                    selectedCount: multiSelect.count,
+                    busy: batchBusy,
+                    canAddToShared: false,
+                    canRemoveFromAlbum: !removableSelected.isEmpty,
+                    onSave: { Task { await runBatchSave() } },
+                    onShare: { Task { await runBatchShare() } },
+                    onAddToShared: nil,
+                    onRemoveFromAlbum: permissions.isShared ? { Task { await runBatchRemove() } } : nil
+                )
+            }
+        }
+        .ppScreen()
+        .navigationTitle(multiSelect.active ? L.f("batch_selected_count", multiSelect.count) : album.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if multiSelect.active {
+                    Button(L.s("batch_cancel_action")) { multiSelect = multiSelect.cleared() }
+                } else {
+                    if !entries.isEmpty {
+                        Button(L.s("batch_select_action")) { multiSelect = multiSelect.enteringEmpty() }
+                    }
+                    if permissions.isShared {
+                        Menu {
+                            Button {
+                                if permissions.canAddItems {
+                                    showAddPhotosSheet = true
+                                } else {
+                                    toast = L.s("albums_offline_write_blocked")
+                                }
+                            } label: {
+                                Label(L.s("albums_add_photos_action"), systemImage: "photo.badge.plus")
+                            }
+                            if permissions.isCreator {
+                                Button {
+                                    if permissions.canRename {
+                                        renameText = album.name
+                                        showRenameAlert = true
+                                    } else {
+                                        toast = L.s("albums_offline_write_blocked")
+                                    }
+                                } label: {
+                                    Label(L.s("albums_rename_action"), systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    if permissions.canDelete {
+                                        showDeleteConfirm = true
+                                    } else {
+                                        toast = L.s("albums_offline_write_blocked")
+                                    }
+                                } label: {
+                                    Label(L.s("albums_delete_action"), systemImage: "trash")
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        .accessibilityIdentifier("albumDetailMenu")
+                    }
+                }
+            }
+        }
+        .task { await loadItems() }
+        .fullScreenCover(item: $viewer) { session in
+            MediaViewer(session: session, timeline: app.backend.timeline, media: app.backend.media)
+        }
+        .sheet(item: $sharePayload, onDismiss: {
+            sharePayload?.discardable.forEach(LiveTimeline.discardShared)
+            sharePayload = nil
+        }) { payload in
+            ShareSheet(items: payload.urls)
+        }
+        .sheet(isPresented: $showAddPhotosSheet) {
+            AddPhotosToAlbumSheet(
+                albumName: album.name,
+                existingHashes: Set(entries.map(\.item.id)),
+                timeline: app.backend.timeline
+            ) { hashes in
+                Task { await addPhotos(hashes) }
+            }
+        }
+        .alert(L.s("albums_rename_title"), isPresented: $showRenameAlert) {
+            TextField(L.s("albums_name_placeholder"), text: $renameText)
+            Button(L.s("confirm_action")) {
+                let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return }
+                Task {
+                    do {
+                        album = try await albumsModel.renameShared(albumId: album.albumId, name: trimmed)
+                        Haptics.success()
+                    } catch {
+                        toast = L.s("albums_op_failed")
+                        Haptics.failure()
+                    }
+                }
+            }
+            Button(L.s("batch_cancel_action"), role: .cancel) {}
+        }
+        .alert(L.f("albums_delete_confirm_title", album.name), isPresented: $showDeleteConfirm) {
+            Button(L.s("albums_delete_action"), role: .destructive) {
+                Task {
+                    do {
+                        try await albumsModel.deleteShared(albumId: album.albumId)
+                        Haptics.success()
+                        dismiss()
+                    } catch {
+                        toast = L.s("albums_op_failed")
+                        Haptics.failure()
+                    }
+                }
+            }
+            Button(L.s("batch_cancel_action"), role: .cancel) {}
+        } message: {
+            Text(L.s("albums_delete_confirm_body"))
+        }
+        .ppToast($toast)
+    }
+
+    @ViewBuilder private var content: some View {
+        if loading && entries.isEmpty {
+            PPStateMessage(text: L.s("photos_loading"), loading: true)
+        } else if entries.isEmpty {
+            PPStateMessage(
+                text: L.s(!isOnline && loadFailed ? "albums_detail_offline_empty" : "albums_detail_empty"),
+                symbol: "photo.on.rectangle"
+            )
+        } else {
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                    ForEach(entries) { entry in
+                        let selected = multiSelect.selectedHashes.contains(entry.item.id)
+                        Thumb(
+                            item: entry.item,
+                            timeline: app.backend.timeline,
+                            selectionMode: multiSelect.active,
+                            isSelected: selected
+                        )
+                        .onTapGesture {
+                            if multiSelect.active {
+                                multiSelect = multiSelect.toggling(entry.item.id)
+                                Haptics.selection()
+                            } else if let idx = entries.firstIndex(where: { $0.id == entry.id }) {
+                                viewer = ViewerSession(items: entries.map(\.item), start: idx)
+                            }
+                        }
+                        .onLongPressGesture {
+                            if !multiSelect.active {
+                                multiSelect = multiSelect.entering(with: entry.item.id)
+                                Haptics.selection()
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, PPUI.Layout.photosGutter)
+                .padding(.vertical, 8)
+            }
+            .refreshable { await loadItems() }
+        }
+    }
+
+    private func loadItems() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let page = try await app.backend.albums.items(albumId: album.albumId, cursor: nil)
+            entries = page.entries
+            loadFailed = false
+            multiSelect = multiSelect.retainingVisible(Set(entries.map(\.item.id)))
+        } catch {
+            loadFailed = true
+        }
+    }
+
+    private func addPhotos(_ hashes: [String]) async {
+        guard !hashes.isEmpty else { return }
+        do {
+            let added = try await app.backend.albums.addItems(albumId: album.albumId, hashes: hashes)
+            toast = L.f("albums_added_notice", added)
+            Haptics.success()
+            await loadItems()
+            await albumsModel.refresh()
+        } catch {
+            toast = L.s("albums_op_failed")
+            Haptics.failure()
+        }
+    }
+
+    private func runBatchRemove() async {
+        let hashes = removableSelected
+        guard !hashes.isEmpty, !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        do {
+            let removed = try await app.backend.albums.removeItems(albumId: album.albumId, hashes: hashes)
+            toast = L.f("albums_removed_notice", removed)
+            multiSelect = multiSelect.cleared()
+            Haptics.success()
+            await loadItems()
+            await albumsModel.refresh()
+        } catch {
+            toast = L.s("albums_op_failed")
+            Haptics.failure()
+        }
+    }
+
+    private func runBatchSave() async {
+        guard !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        let summary = await BatchMediaActions.saveBatch(items: selectedItems, timeline: app.backend.timeline, media: app.backend.media)
+        toast = BatchMediaActions.saveSummaryText(summary)
+        if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }
+        multiSelect = multiSelect.cleared()
+    }
+
+    private func runBatchShare() async {
+        guard !batchBusy else { return }
+        batchBusy = true
+        defer { batchBusy = false }
+        if let payload = await BatchMediaActions.prepareShare(items: selectedItems, timeline: app.backend.timeline) {
+            sharePayload = payload
+            multiSelect = multiSelect.cleared()
+        } else {
+            toast = L.s("batch_share_failed")
+            Haptics.failure()
+        }
+    }
+}
+
+/// 从图库挑选照片加入公共相册的轻量弹窗。
+private struct AddPhotosToAlbumSheet: View {
+    let albumName: String
+    let existingHashes: Set<String>
+    let timeline: TimelineSource
+    let onConfirm: ([String]) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var candidates: [TimelineItem] = []
+    @State private var selected: Set<String> = []
+    @State private var loading = false
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if loading && candidates.isEmpty {
+                    PPStateMessage(text: L.s("photos_loading"), loading: true)
+                } else if candidates.isEmpty {
+                    PPStateMessage(text: L.s("home_empty_albums"), symbol: "photo.on.rectangle")
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
+                            ForEach(candidates) { item in
+                                Thumb(
+                                    item: item,
+                                    timeline: timeline,
+                                    selectionMode: true,
+                                    isSelected: selected.contains(item.id)
+                                )
+                                .onTapGesture {
+                                    if selected.contains(item.id) { selected.remove(item.id) } else { selected.insert(item.id) }
+                                    Haptics.selection()
+                                }
+                            }
+                        }
+                        .padding(.horizontal, PPUI.Layout.photosGutter)
+                        .padding(.vertical, 8)
+                    }
+                }
+            }
+            .ppScreen()
+            .navigationTitle(L.s("albums_add_photos_title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L.s("batch_cancel_action")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L.s("confirm_action")) {
+                        let picked = Array(selected)
+                        dismiss()
+                        onConfirm(picked)
+                    }
+                    .disabled(selected.isEmpty)
+                }
+            }
+            .task {
+                loading = true
+                defer { loading = false }
+                let offline = timeline.cachedOfflineItems().filter { !existingHashes.contains($0.id) }
+                if !offline.isEmpty { candidates = offline }
+                if let page = try? await timeline.page(cursor: nil, reason: .open) {
+                    candidates = page.items.filter { !existingHashes.contains($0.id) }
+                }
+            }
+        }
+    }
+}
