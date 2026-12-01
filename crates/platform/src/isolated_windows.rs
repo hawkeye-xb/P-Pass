@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Isolation::*;
@@ -24,10 +24,12 @@ use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::*;
 
-use crate::isolated::{IsolatedChild, Isolation, Killer, Limits};
+use crate::isolated::{
+    resolve_app_container_sid_with, AppContainerSidCache, IsolatedChild, Isolation, Killer, Limits,
+    E_UNEXPECTED_HR,
+};
 
 const APP_CONTAINER_NAME: &str = "ppass.decoder";
-const ERROR_ALREADY_EXISTS_HR: u32 = 0x8007_00B7;
 
 // 进程创建属性常量（winbase.h 的 ProcThreadAttribute* 宏展开值）。
 const ATTR_MITIGATION_POLICY: usize = 0x0002_0007;
@@ -141,46 +143,49 @@ impl Inner {
 }
 
 /// 缓存的 AppContainer SID（地址存成 usize 以便放进 `OnceLock`）；
-/// 进程生命周期内不释放。
-static AC_SID: OnceLock<Result<usize, String>> = OnceLock::new();
+/// 进程生命周期内不释放；仅成功结果进缓存，瞬态失败不锁死后续调用。
+static AC_SID: AppContainerSidCache = AppContainerSidCache::new();
+
+fn sid_from_hr(hr: i32, sid: PSID) -> Result<usize, u32> {
+    if hr == 0 && !sid.is_null() {
+        Ok(sid as usize)
+    } else if hr == 0 {
+        Err(E_UNEXPECTED_HR)
+    } else {
+        Err(hr as u32)
+    }
+}
 
 fn app_container_sid() -> io::Result<PSID> {
-    let r = AC_SID.get_or_init(|| {
+    let sid = AC_SID.get_or_try_init(|| {
         let name = wide(OsStr::new(APP_CONTAINER_NAME));
-        let mut sid: PSID = null_mut();
-        // SAFETY: 参数指针均有效。
-        unsafe {
-            let hr = CreateAppContainerProfile(
-                name.as_ptr(),
-                name.as_ptr(),
-                name.as_ptr(),
-                null(),
-                0,
-                &mut sid,
-            );
-            if hr == 0 {
-                return Ok(sid as usize);
-            }
-            if hr as u32 != ERROR_ALREADY_EXISTS_HR {
-                return Err(format!(
-                    "CreateAppContainerProfile HRESULT=0x{:08X}",
-                    hr as u32
-                ));
-            }
-            let hr = DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid);
-            if hr != 0 {
-                return Err(format!(
-                    "DeriveAppContainerSidFromAppContainerName HRESULT=0x{:08X}",
-                    hr as u32
-                ));
-            }
-        }
-        Ok(sid as usize)
-    });
-    match r {
-        Ok(p) => Ok(*p as PSID),
-        Err(e) => Err(io::Error::new(io::ErrorKind::Unsupported, e.clone())),
-    }
+        resolve_app_container_sid_with(
+            || {
+                let mut sid: PSID = null_mut();
+                // SAFETY: 参数指针均有效。
+                let hr = unsafe {
+                    CreateAppContainerProfile(
+                        name.as_ptr(),
+                        name.as_ptr(),
+                        name.as_ptr(),
+                        null(),
+                        0,
+                        &mut sid,
+                    )
+                };
+                sid_from_hr(hr, sid)
+            },
+            || {
+                let mut sid: PSID = null_mut();
+                // SAFETY: 参数指针均有效。
+                let hr =
+                    unsafe { DeriveAppContainerSidFromAppContainerName(name.as_ptr(), &mut sid) };
+                sid_from_hr(hr, sid)
+            },
+            std::thread::sleep,
+        )
+    })?;
+    Ok(sid as PSID)
 }
 
 pub(crate) fn spawn(exe: &Path, limits: &Limits) -> io::Result<IsolatedChild> {
@@ -370,5 +375,91 @@ pub(crate) fn spawn(exe: &Path, limits: &Limits) -> io::Result<IsolatedChild> {
                 proc: Arc::new(proc),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::process::Command;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    use super::app_container_sid;
+
+    const CHILD_ENV: &str = "PPF_WIN_AC_SID_CONC_CHILD";
+    const TEST_EXACT_NAME: &str = "isolated_windows::tests::app_container_sid_concurrent_processes";
+
+    fn call_sid_addr() -> usize {
+        let sid = app_container_sid().expect("真实 app_container_sid() 不应失败");
+        assert!(!sid.is_null(), "app_container_sid() 返回空 PSID");
+        sid as usize
+    }
+
+    #[test]
+    fn app_container_sid_concurrent_threads() {
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                call_sid_addr()
+            }));
+        }
+        let sids: Vec<usize> = handles
+            .into_iter()
+            .map(|h| h.join().expect("线程不应 panic"))
+            .collect();
+        let first = sids[0];
+        assert_ne!(first, 0);
+        for sid in sids {
+            assert_eq!(
+                sid, first,
+                "多线程并发调用 app_container_sid() 必须返回同一 SID"
+            );
+        }
+    }
+
+    #[test]
+    fn app_container_sid_concurrent_processes() {
+        if std::env::var_os(CHILD_ENV).as_deref() == Some(OsStr::new("1")) {
+            let first = call_sid_addr();
+            let second = call_sid_addr();
+            assert_eq!(
+                first, second,
+                "同进程重复调用 app_container_sid() 应命中同一 SID"
+            );
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("获取测试二进制路径失败");
+        let n = 8;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::with_capacity(n);
+        for _ in 0..n {
+            let exe = exe.clone();
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                Command::new(&exe)
+                    .args(["--exact", TEST_EXACT_NAME, "--nocapture"])
+                    .env(CHILD_ENV, "1")
+                    .output()
+                    .expect("拉起并发测试子进程失败")
+            }));
+        }
+        for (idx, h) in handles.into_iter().enumerate() {
+            let out = h.join().expect("子进程协调线程不应 panic");
+            assert!(
+                out.status.success(),
+                "并发子进程 #{idx} 失败 (status={}):\nstdout: {}\nstderr: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        assert_ne!(call_sid_addr(), 0);
     }
 }
