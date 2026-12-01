@@ -198,6 +198,13 @@ msg_keys! {
     UI_PHOTO_OPEN_ORIGINAL => "ui.photo_open_original",
     UI_PHOTO_OPEN_ORIGINAL_FAILED => "ui.photo_open_original_failed",
     UI_PHOTO_LOAD_FAILED => "ui.photo_load_failed",
+    UI_PHOTO_BACKUP_SOURCES => "ui.photo_backup_sources",
+    UI_PHOTO_ZOOM_IN => "ui.photo_zoom_in",
+    UI_PHOTO_ZOOM_OUT => "ui.photo_zoom_out",
+    UI_PHOTO_ZOOM_RESET => "ui.photo_zoom_reset",
+    UI_PHOTO_PREV => "ui.photo_prev",
+    UI_PHOTO_NEXT => "ui.photo_next",
+    UI_LIST_SEPARATOR => "ui.list_separator",
     UI_ALBUM_SHARED => "ui.album_shared",
     UI_ALBUM_SHARED_LABEL => "ui.album_shared_label",
     UI_ALBUM_SOURCE => "ui.album_source",
@@ -975,7 +982,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 422);
+        assert_eq!(ALL.len(), 429);
     }
 
     #[test]

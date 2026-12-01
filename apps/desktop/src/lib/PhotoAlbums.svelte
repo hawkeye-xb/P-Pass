@@ -8,6 +8,7 @@
   import PlusIcon from "@lucide/svelte/icons/plus";
   import XIcon from "@lucide/svelte/icons/x";
   import PhotoThumb from "./PhotoThumb.svelte";
+  import { formatVideoDuration } from "./mediaMeta.js";
   import {
     albumCardMeta,
     albumDetailMeta,
@@ -46,6 +47,7 @@
   function closeEdit() {
     if (busy) return;
     edit = null;
+    writeError = false;
   }
 
   async function write(method, params, { confirm, onSuccess } = {}) {
@@ -126,7 +128,7 @@
     </header>
   {/if}
 
-  {#if writeError}
+  {#if writeError && !edit}
     <p class="m-0 text-sm text-act" role="alert">{t("ui.album_write_failed")}</p>
   {/if}
 
@@ -145,16 +147,20 @@
       {:else}
         <ul class="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(124px,1fr))] gap-[6px] p-0" data-testid="album-photo-wall">
           {#each view.items as item (item.asset.hash)}
+            {@const duration = item.asset.media_type === "video" ? formatVideoDuration(item.asset.duration_ms) : null}
             <li class="group relative min-w-0">
               <button
                 type="button"
                 class="relative block aspect-square w-full cursor-zoom-in overflow-hidden rounded-sm border-0 bg-border p-0 outline-none hover:outline-2 hover:outline-offset-2 hover:outline-ink focus-visible:ring-3 focus-visible:ring-ring"
                 aria-label={photoName(item.asset)}
-                onclick={() => onView(item.asset, album)}
+                onclick={() => onView(item.asset, album, view.items.map((x) => x.asset))}
               >
-                <PhotoThumb hash={item.asset.hash} {serviceEpoch} />
+                <PhotoThumb hash={item.asset.hash} thumbhash={item.asset.thumbhash} {serviceEpoch} />
                 {#if item.asset.media_type === "video"}
-                  <span class="pointer-events-none absolute right-[5px] bottom-[5px] rounded-[4px] bg-black/55 px-[5px] py-[1px] text-[11px] text-white">▶</span>
+                  <span
+                    class="pointer-events-none absolute right-[5px] bottom-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
+                    data-testid="video-duration-badge"
+                  >{duration ?? "▶"}</span>
                 {/if}
               </button>
               {#if album.kind === "shared"}
@@ -235,6 +241,9 @@
       <span>{t("ui.album_name")}</span>
       <Input bind:value={name} disabled={busy} />
     </label>
+    {#if writeError}
+      <p class="m-0 text-sm text-act" role="alert">{t("ui.album_write_failed")}</p>
+    {/if}
     <div class="flex justify-end gap-2">
       <Button variant="secondary" size="compact" onclick={closeEdit} disabled={busy}>{t("ui.album_picker_cancel")}</Button>
       <Button type="submit" size="compact" disabled={busy || !name.trim()}>{t(edit?.album_id ? "ui.album_save" : "ui.album_create")}</Button>
