@@ -211,11 +211,28 @@ final class LiveBackend: @unchecked Sendable {
             return r.pairingId
         }
         let desktop = ControlPlaneDesktop(client: ProtoClient(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), localPairingId: pairingId)
-        let delivery = FlowDeliveryPort(provider: FfiBlobProvider(provider: provider), currentPairingId: pairingId, desktop: desktop,
-                                        push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss)
         let media = self.media
         Self.initializeAutoRuleIfAbsent(autoRule, access: media.access(), readScope: { try media.savedScope() }, logger: logger)
         let folderRegistry = FolderRegistry(directory: dir, logger: logger)
+        let sourceAlbumResolver = SourceAlbumResolver(
+            lookupFolderName: { sourceId in folderRegistry.record(id: sourceId)?.displayName },
+            listAlbumNames: {
+                AlbumCatalog(library: PhotoKitLibrary()).listAlbums().compactMap { album in
+                    guard let name = album.title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
+                    return (id: album.id, name: name, isCameraAlbum: album.kind == .library)
+                }
+            }
+        )
+        let offerDesktop = SourceAlbumAwareDesktop(
+            inner: desktop,
+            resolveBucketId: { [orders] seq in
+                guard let id = Int64(exactly: seq) else { return nil }
+                return (try? orders.get(id))?.bucketId
+            },
+            resolver: sourceAlbumResolver
+        )
+        let delivery = FlowDeliveryPort(provider: FfiBlobProvider(provider: provider), currentPairingId: pairingId, desktop: offerDesktop,
+                                        push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss)
         let scope: @Sendable () -> Set<String> = {
             do {
                 return Self.engineSelectedScope(saved: try media.savedScope(), known: media.knownAlbums(), records: folderRegistry.allRecords())
@@ -525,10 +542,11 @@ final class LiveBackend: @unchecked Sendable {
             reader: IOSOriginalReader(folders: folders, logger: logger),
             loadIndex: { [orders] in LocalSourceIndex.read(from: orders) }
         )
-        let timeline = LiveTimeline(client: { [pairingStore, plane] in
+        let clientProvider: () -> ProtoClient? = { [pairingStore, plane] in
             guard let r = pairingStore.load() else { return nil }
             return ProtoClient(transport: PeerCtrlTransport(plane: plane, peerToken: r.peerToken))
-        }, myNodeId: { [plane] in try? plane.nodeId() },
+        }
+        let timeline = LiveTimeline(client: clientProvider, myNodeId: { [plane] in try? plane.nodeId() },
         fetchBlob: { [plane] ticket, dest, progress in
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.fetchScratchDirName)
             return try await plane.fetchBlob(ticket: ticket, scratch: scratch, dest: dest, progress: progress)
@@ -537,10 +555,20 @@ final class LiveBackend: @unchecked Sendable {
         let cacheStorage = LiveCacheStorage(cache: threeBucketCache, clearMemory: { [weak self] in
             self?.clearThumbnailMemoryCache()
         })
+        let albums = LiveAlbumService(
+            client: clientProvider,
+            timeline: timeline,
+            offlineIndex: offlineIndex,
+            orders: orders,
+            media: media,
+            folders: folders,
+            logger: logger
+        )
         return Backend(isDemo: false, timeline: timeline, live: timelineLive, media: media, pairing: pairing,
                        engine: LiveEngineAdapter(backend: self),
                        pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice),
-                       cacheStorage: cacheStorage)
+                       cacheStorage: cacheStorage,
+                       albums: albums)
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
@@ -633,11 +661,16 @@ final class LiveBackend: @unchecked Sendable {
                                           registry: folders, directory: root.url, logger: logger)
         }
         let inScopeTotal = await media.inScopeTotal(folderCount: folderCount)
-        let facts = FlowFacts(
+        let savedScope = try? media.savedScope()
+        let effectiveScope = savedScope.map { Self.engineSelectedScope(saved: $0, known: media.knownAlbums(), records: folders.allRecords()) }
+        let savedSince = (try? media.savedSince()) ?? .all
+        let mergedDuplicates = AssetDetailProjection.readMergedDuplicateCount(from: orders, selectedScope: effectiveScope, since: savedSince)
+        var facts = FlowFacts(
             view: known ? EngineSnapshot(view) : nil,
             inScopeTotal: inScopeTotal,
             lastReachableAt: sentinel.load().lastReachableAt
         ).applying(counts: counts)
+        facts.mergedDuplicates = mergedDuplicates
         if pairingLoss.changeCount > 0, let e = pairingStore.load()?.pairingId, pairingLoss.isLost(pairingId: e) {
             do { try pairingStore.markLost() } catch { logger.log("pairing lost: cannot persist (\(error))") }
         }

@@ -1,5 +1,6 @@
 import Foundation
 import PPassCore
+import SwiftUI
 import UIKit
 import XCTest
 @testable import PPass
@@ -20,6 +21,7 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         var offlineItems: [TimelineItem]
         var remoteResult: Result<PPass.TimelinePage, Error>
         var holdRemote = false
+        var thumbImage: UIImage = UIImage()
         private var continuation: CheckedContinuation<Void, Never>?
 
         init(offlineItems: [TimelineItem], remoteResult: Result<PPass.TimelinePage, Error>) {
@@ -41,7 +43,7 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
             continuation = nil
         }
 
-        func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { UIImage() }
+        func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { thumbImage }
         func cachedOriginal(_ item: TimelineItem) -> URL? { nil }
         func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
             throw NSError(domain: "test", code: 1)
@@ -217,12 +219,106 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         XCTAssertEqual(try index.albumsRev(), 7)
     }
 
-    func testThumbTileAspectRatioUsesDimensionsAndClampsExtremes() {
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 3000), CGFloat(4000) / CGFloat(3000), accuracy: 0.001)
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 3000, height: 4000), 0.75, accuracy: 0.001)
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 1000), 1.5, accuracy: 0.001, "极宽图夹紧到 1.5")
-        XCTAssertEqual(Thumb.tileAspectRatio(width: 1000, height: 4000), 0.65, accuracy: 0.001, "极高图夹紧到 0.65")
-        XCTAssertEqual(Thumb.tileAspectRatio(width: nil, height: nil), 1.0, accuracy: 0.001, "未知尺寸回退 1:1")
+    func testThumbTileAspectRatioIsAlwaysSquareForAnyDimensions() async throws {
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 2000), 1.0, accuracy: 0.001, "横图在固定三列网格中仍保持 1:1 正方形")
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 2000, height: 4000), 1.0, accuracy: 0.001, "竖图在固定三列网格中仍保持 1:1 正方形")
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 3000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 3000, height: 4000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 4000, height: 1000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 1000, height: 4000), 1.0, accuracy: 0.001)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: nil, height: nil), 1.0, accuracy: 0.001)
+
+        func makeSolidImage(width: Int, height: Int, color: UIColor) -> UIImage {
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            return UIGraphicsImageRenderer(size: CGSize(width: width, height: height), format: format).image { ctx in
+                color.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }
+        }
+
+        func pixelRGBA(in image: UIImage, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
+            let cg = image.cgImage!
+            let bytesPerRow = cg.width * 4
+            var buf = [UInt8](repeating: 0, count: cg.height * bytesPerRow)
+            return buf.withUnsafeMutableBytes { raw in
+                let ctx = CGContext(
+                    data: raw.baseAddress,
+                    width: cg.width,
+                    height: cg.height,
+                    bitsPerComponent: 8,
+                    bytesPerRow: bytesPerRow,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                )!
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: cg.width, height: cg.height))
+                let offset = y * bytesPerRow + x * 4
+                return (raw[offset], raw[offset + 1], raw[offset + 2])
+            }
+        }
+
+        let cases: [(TimelineItem, UIImage)] = [
+            (
+                TimelineItem(
+                    id: String(repeating: "cc", count: 32),
+                    takenAt: Date(timeIntervalSince1970: 1_700_000_000),
+                    isVideo: false, width: 4000, height: 1000, bytes: 1000, isMine: true,
+                    thumbhash: "1QcSHQRnh493V4dIh4eXh1h4kJUI"
+                ),
+                makeSolidImage(width: 400, height: 100, color: .red)
+            ),
+            (
+                TimelineItem(
+                    id: String(repeating: "dd", count: 32),
+                    takenAt: Date(timeIntervalSince1970: 1_700_000_010),
+                    isVideo: true, width: 1000, height: 4000, bytes: 2000, isMine: false,
+                    durationMs: 65_000, thumbhash: "1QcSHQRnh493V4dIh4eXh1h4kJUI"
+                ),
+                makeSolidImage(width: 100, height: 400, color: .red)
+            ),
+        ]
+
+        for (item, img) in cases {
+            let source = OfflineCapableSource(offlineItems: [], remoteResult: .success(TimelinePage(items: [], nextCursor: nil)))
+            source.thumbImage = img
+
+            let sizeHost = UIHostingController(rootView: Thumb(item: item, timeline: source))
+            let size = sizeHost.sizeThatFits(in: CGSize(width: 120, height: UIView.layoutFittingExpandedSize.height))
+            XCTAssertEqual(size.width, 120, accuracy: 1.0)
+            XCTAssertEqual(size.height, 120, accuracy: 1.0, "Thumb 单元格实际布局高度应等于列宽（1:1 正方形）")
+
+            // 在 240×240 纯白画布中央放置 120 宽的 Thumb，验证 4:1 / 1:4 图片按 1:1 裁切不溢出到四周留白区
+            let canvas = ZStack {
+                Color.white
+                Thumb(item: item, timeline: source).frame(width: 120)
+            }.frame(width: 240, height: 240)
+            let renderHost = UIHostingController(rootView: canvas)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 240, height: 240))
+            window.rootViewController = renderHost
+            window.makeKeyAndVisible()
+            renderHost.view.frame = window.bounds
+            renderHost.view.setNeedsLayout()
+            renderHost.view.layoutIfNeeded()
+            try await Task.sleep(nanoseconds: 150_000_000)
+            renderHost.view.layoutIfNeeded()
+
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            let snap = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 240), format: fmt).image { _ in
+                renderHost.view.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+            }
+            window.isHidden = true
+
+            let center = pixelRGBA(in: snap, x: 120, y: 120)
+            XCTAssertGreaterThan(center.r, 200, "1:1 单元格内部应渲染缩略图内容")
+            XCTAssertLessThan(center.g, 80)
+            for (px, py) in [(20, 120), (220, 120), (120, 20), (120, 220)] {
+                let outer = pixelRGBA(in: snap, x: px, y: py)
+                XCTAssertGreaterThan(outer.r, 240, "scaledToFill 内容不得溢出 1:1 正方形边界（(\(px),\(py))）")
+                XCTAssertGreaterThan(outer.g, 240, "scaledToFill 内容不得溢出 1:1 正方形边界（(\(px),\(py))）")
+                XCTAssertGreaterThan(outer.b, 240, "scaledToFill 内容不得溢出 1:1 正方形边界（(\(px),\(py))）")
+            }
+        }
     }
 
     func testThreeBucketQuotaAndLowSpaceEvictionOrderInAppTarget() {

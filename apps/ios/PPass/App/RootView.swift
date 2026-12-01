@@ -2,7 +2,7 @@ import PhotosUI
 import SwiftUI
 
 enum LaunchRoute: String {
-    case photos, family, settings, viewer, video, bucket, storage, diagnostics, about
+    case photos, albums, family, settings, viewer, video, bucket, storage, diagnostics, about
     case decision
     case welcome, scan, manual, pairWaiting, pairCode, pairRefused, pairLapsed, pairFailed
 
@@ -59,6 +59,7 @@ struct RootView: View {
 
     private func applyLaunchRoute() {
         switch LaunchRoute.current {
+        case .albums: app.tab = .albums
         case .settings, .bucket, .storage, .diagnostics, .about: app.tab = .settings
         case .welcome, .scan, .manual, .pairWaiting, .pairCode, .pairRefused, .pairLapsed, .pairFailed: app.phase = .onboarding
         case .decision: app.phase = .decision
@@ -70,14 +71,20 @@ struct RootView: View {
 struct MainTabs: View {
     @EnvironmentObject var app: AppModel
 
+    static let galleryTabSymbol = "photo.on.rectangle"
+    static let albumsTabSymbol = "rectangle.stack"
     static let backupTabSymbol = "arrow.triangle.2.circlepath"
 
     var body: some View {
         TabView(selection: $app.tab) {
             PhotosScreen()
                 .toolbarBackground(PPColor.paper, for: .tabBar).toolbarBackground(.visible, for: .tabBar)
-                .tabItem { Label(L.s("tab_photos"), systemImage: "photo.on.rectangle") }
+                .tabItem { Label(L.s("tab_gallery"), systemImage: Self.galleryTabSymbol) }
                 .tag(AppModel.Tab.photos)
+            AlbumsScreen()
+                .toolbarBackground(PPColor.paper, for: .tabBar).toolbarBackground(.visible, for: .tabBar)
+                .tabItem { Label(L.s("tab_albums"), systemImage: Self.albumsTabSymbol) }
+                .tag(AppModel.Tab.albums)
             SettingsScreen()
                 .toolbarBackground(PPColor.paper, for: .tabBar).toolbarBackground(.visible, for: .tabBar)
                 .tabItem { Label(L.s("tab_settings"), systemImage: Self.backupTabSymbol) }

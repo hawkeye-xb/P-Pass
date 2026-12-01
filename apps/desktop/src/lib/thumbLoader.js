@@ -77,7 +77,7 @@ export function createThumbLoader(deps, params) {
     }
     if (disposed || seq !== loadSeq) return;
     errRetries = 0;
-    onSrc(`data:image/jpeg;base64,${r.jpeg_base64}`);
+    onSrc(`data:image/jpeg;base64,${r.jpeg_base64}`, { placeholder: Boolean(r.placeholder) });
     const wait = Number(r.retry_after_ms) || 0;
     if (r.placeholder && wait > 0 && !retried) {
       retried = true;

@@ -200,6 +200,8 @@ internal fun HomeScreen(
         MorePage(
             onOpenStorage = { showStorageDetail = true },
             onOpenAbout = { showAbout = true },
+            cacheUsageLabel = cacheUsageLabel,
+            onClearCache = onClearCache,
             onCheckUpdate = onCheckUpdate,
             updateRowValue = updateRowValue,
             onBack = { showMore = false; onStorageDetailOpenChange(false) },
@@ -737,30 +739,37 @@ internal fun HomeScreen(
             border = androidx.compose.foundation.BorderStroke(1.dp, PPColor.Border),
             modifier = Modifier.fillMaxWidth(),
         ) {
+            val mainRows = SettingsLayout.mainConditionRowIds(
+                hasCache = cacheUsageLabel != null && onClearCache != null,
+            )
             Column {
-                RuleSwitchRow(
-                    label = stringResource(R.string.setting_wifi_only),
-                    checked = wifiOnly,
-                    onCheckedChange = onWifiOnlyChange,
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                RuleSwitchRow(
-                    label = stringResource(R.string.rule_notify),
-                    checked = notifyOnFailure,
-                    onCheckedChange = onNotifyOnFailureChange,
-                )
-                if (cacheUsageLabel != null && onClearCache != null) {
-                    HorizontalDivider(color = PPColor.Divider)
-                    CacheUsageRow(
-                        usageLabel = cacheUsageLabel,
-                        onClearCache = onClearCache,
-                    )
+                mainRows.forEachIndexed { idx, row ->
+                    if (idx > 0) HorizontalDivider(color = PPColor.Divider)
+                    when (row) {
+                        SettingsLayout.SettingsRowId.WIFI -> RuleSwitchRow(
+                            label = stringResource(R.string.setting_wifi_only),
+                            checked = wifiOnly,
+                            onCheckedChange = onWifiOnlyChange,
+                        )
+                        SettingsLayout.SettingsRowId.NOTIFICATIONS -> RuleSwitchRow(
+                            label = stringResource(R.string.rule_notify),
+                            checked = notifyOnFailure,
+                            onCheckedChange = onNotifyOnFailureChange,
+                        )
+                        SettingsLayout.SettingsRowId.MORE -> CellRow(
+                            label = stringResource(R.string.more_label),
+                            onClick = { showMore = true; onStorageDetailOpenChange(true) },
+                        )
+                        SettingsLayout.SettingsRowId.PREVIEW_CACHE -> if (cacheUsageLabel != null && onClearCache != null) {
+                            CellRow(
+                                label = stringResource(R.string.settings_cache_clear_action),
+                                value = cacheUsageLabel,
+                                onClick = onClearCache,
+                            )
+                        }
+                        else -> Unit
+                    }
                 }
-                HorizontalDivider(color = PPColor.Divider)
-                CellRow(
-                    label = stringResource(R.string.more_label),
-                    onClick = { showMore = true; onStorageDetailOpenChange(true) },
-                )
             }
         }
 
@@ -780,48 +789,21 @@ internal fun appVersionLine(
     "$versionName ($versionCode) $buildStamp"
 }
 
-@Composable
-private fun CacheUsageRow(
-    usageLabel: String,
-    onClearCache: () -> Unit,
-) {
-    ListItem(
-        headlineContent = {
-            Text(
-                stringResource(R.string.settings_cache_usage_label),
-                style = MaterialTheme.typography.bodyMedium,
-                color = PPColor.Ink,
-            )
-        },
-        supportingContent = {
-            Text(
-                usageLabel,
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-            )
-        },
-        trailingContent = {
-            TextButton(onClick = onClearCache) {
-                Text(
-                    stringResource(R.string.settings_cache_clear_action),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = PPColor.Ink,
-                )
-            }
-        },
-        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-    )
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MorePage(
     onOpenStorage: () -> Unit,
     onOpenAbout: () -> Unit,
+    cacheUsageLabel: String?,
+    onClearCache: (() -> Unit)?,
     onCheckUpdate: (() -> Unit)?,
     updateRowValue: String?,
     onBack: () -> Unit,
 ) {
+    val moreRows = SettingsLayout.moreRowIds(
+        hasCache = cacheUsageLabel != null && onClearCache != null,
+        hasUpdate = onCheckUpdate != null,
+    )
     Scaffold(
         modifier = Modifier.fillMaxSize(),
         containerColor = PPColor.Paper,
@@ -862,27 +844,33 @@ private fun MorePage(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Column {
-                CellRow(
-                    label = stringResource(R.string.storage_computer),
-                    onClick = onOpenStorage,
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                CellRow(
-                    label = stringResource(R.string.setting_version),
-                    value = appVersionLine(),
-                )
-                HorizontalDivider(color = PPColor.Divider)
-                CellRow(
-                    label = stringResource(R.string.about_label),
-                    onClick = onOpenAbout,
-                )
-                if (onCheckUpdate != null) {
-                    HorizontalDivider(color = PPColor.Divider)
-                    CellRow(
-                        label = stringResource(R.string.update_check_now),
-                        value = updateRowValue,
-                        onClick = onCheckUpdate,
-                    )
+                moreRows.forEachIndexed { idx, row ->
+                    if (idx > 0) HorizontalDivider(color = PPColor.Divider)
+                    when (row) {
+                        SettingsLayout.SettingsRowId.STORAGE_COMPUTER -> CellRow(
+                            label = stringResource(R.string.storage_computer),
+                            onClick = onOpenStorage,
+                        )
+                        SettingsLayout.SettingsRowId.PREVIEW_CACHE -> CellRow(
+                            label = stringResource(R.string.settings_cache_clear_action),
+                            value = cacheUsageLabel,
+                            onClick = onClearCache,
+                        )
+                        SettingsLayout.SettingsRowId.VERSION -> CellRow(
+                            label = stringResource(R.string.setting_version),
+                            value = appVersionLine(),
+                        )
+                        SettingsLayout.SettingsRowId.ABOUT -> CellRow(
+                            label = stringResource(R.string.about_label),
+                            onClick = onOpenAbout,
+                        )
+                        SettingsLayout.SettingsRowId.CHECK_UPDATE -> CellRow(
+                            label = stringResource(R.string.update_check_now),
+                            value = updateRowValue,
+                            onClick = onCheckUpdate,
+                        )
+                        else -> Unit
+                    }
                 }
             }
         }

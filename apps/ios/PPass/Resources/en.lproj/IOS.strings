@@ -91,6 +91,55 @@
 
 /* #2175: Offline cache banner and Settings cache storage row (three-bucket cache). */
 "photos_offline_cache_notice" = "Computer unreachable · Showing cached library";
-"setting_cache_label" = "Cached photos";
 "setting_cache_clear" = "Clear cache";
 "setting_cache_cleared" = "Cache cleared";
+
+/* #2181: 3 Tabs, shared & my albums, batch save/share, detail presence/sources & #248 dedup hint. */
+"tab_gallery" = "Gallery";
+"tab_albums" = "Albums";
+"albums_section_shared" = "Shared albums";
+"albums_section_mine" = "My albums";
+"albums_shared_empty" = "No shared albums yet. Create one to share with family.";
+"albums_mine_empty" = "Source albums from your backup scope will appear here.";
+"albums_create_action" = "New album";
+"albums_create_title" = "New shared album";
+"albums_rename_action" = "Rename";
+"albums_rename_title" = "Rename album";
+"albums_name_placeholder" = "Album name";
+"albums_delete_action" = "Delete album";
+"albums_delete_confirm_title" = "Delete \"%@\"?";
+"albums_delete_confirm_body" = "This only removes the album and its references. Original photos will not be deleted.";
+"albums_add_photos_action" = "Add photos";
+"albums_add_to_shared_action" = "Add to album";
+"albums_remove_from_album_action" = "Remove";
+"albums_offline_readonly_hint" = "Computer is offline. Albums are read-only until reconnected.";
+"albums_offline_write_blocked" = "Computer is offline. Reconnect to make changes.";
+"albums_item_count" = "%ld items";
+"albums_detail_empty" = "No photos in this album yet";
+"albums_detail_offline_empty" = "Computer is offline. Reconnect to load this album.";
+"albums_picker_title" = "Choose shared album";
+"albums_picker_empty" = "No shared albums yet. Create one in the Albums tab first.";
+"albums_add_photos_title" = "Select photos to add";
+"albums_op_failed" = "Action failed. Please try again.";
+"albums_added_notice" = "Added %ld items to album";
+"albums_removed_notice" = "Removed %ld items from album";
+"albums_mine_readonly_hint" = "Mapped from your backup scope and managed by P-Pass after upload.";
+"batch_select_action" = "Select";
+"batch_cancel_action" = "Cancel";
+"batch_selected_count" = "%ld selected";
+"batch_save_action" = "Save";
+"batch_share_action" = "Share";
+"batch_save_done" = "Saved %ld items";
+"batch_save_done_with_existing" = "Saved %1$ld (%2$ld already in gallery)";
+"batch_save_all_existing" = "All selected items are already in your gallery";
+"batch_save_partial_failed" = "Saved %1$ld, %2$ld failed";
+"batch_share_failed" = "Couldn't prepare items to share. Try again.";
+"detail_presence_local_only" = "On this phone only";
+"detail_presence_local_and_desktop" = "On phone and computer";
+"detail_presence_desktop_only" = "On computer only";
+"detail_sources_label" = "Backed up from: %@";
+"detail_source_this_device" = "This phone";
+"detail_source_other_device" = "Family device";
+"detail_sources_more" = "and %ld more";
+"backup_merged_duplicates_hint" = "%ld duplicate copies merged";
+"confirm_action" = "Confirm";

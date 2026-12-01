@@ -74,11 +74,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.loadLocalBackupAlbumSnapshots
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * 独立「相册」一级页：
@@ -102,12 +105,34 @@ internal fun AlbumsScreen(
     val localNodeId = loader?.localNodeIdHex()
     val isOnline = connection.isConnected
 
-    val sections = remember(holder.albums, localNodeId) {
-        partitionAlbums(holder.albums.albums, localNodeId)
+    var localMirrors by remember { mutableStateOf<List<LocalSourceAlbumMirror>>(emptyList()) }
+    LaunchedEffect(holder.refreshGeneration, holder.items.size, holder.albums.albumsRev) {
+        localMirrors = withContext(Dispatchers.IO) {
+            runCatching { loadLocalBackupAlbumSnapshots(context) }
+                .getOrDefault(emptyList())
+                .map { snap ->
+                    LocalSourceAlbumMirror(
+                        bucketId = snap.bucketId,
+                        name = snap.name,
+                        confirmedHashes = snap.confirmedHashes,
+                        coverHash = snap.coverHash,
+                    )
+                }
+        }
+    }
+
+    val sections = remember(holder.albums, localNodeId, localMirrors) {
+        partitionAlbums(holder.albums.albums, localNodeId, localMirrors)
     }
     var openedAlbumId by remember { mutableStateOf<String?>(null) }
-    val openedAlbum = remember(openedAlbumId, holder.albums) {
-        openedAlbumId?.let { id -> holder.albums.albums.firstOrNull { it.albumId == id } }
+    val openedAlbum = remember(openedAlbumId, sections) {
+        openedAlbumId?.let { id ->
+            sections.shared.firstOrNull { it.albumId == id }
+                ?: sections.mine.firstOrNull { it.albumId == id }
+        }
+    }
+    val openedLocalMirror = remember(openedAlbum, localMirrors) {
+        openedAlbum?.let { findMatchingLocalMirror(it, localMirrors) }
     }
     var showCreateDialog by remember { mutableStateOf(false) }
 
@@ -125,6 +150,7 @@ internal fun AlbumsScreen(
         BackHandler { openedAlbumId = null }
         AlbumDetailScreen(
             album = openedAlbum,
+            localMirror = openedLocalMirror,
             holder = holder,
             loader = loader,
             localMedia = localMedia,
@@ -362,6 +388,7 @@ private fun AlbumCoverTile(
 @Composable
 private fun AlbumDetailScreen(
     album: AlbumSummary,
+    localMirror: LocalSourceAlbumMirror?,
     holder: TimelineSubscriptionHolder,
     loader: TimelineLoader?,
     localMedia: LocalFirstLoader<Bitmap>,
@@ -395,11 +422,24 @@ private fun AlbumDetailScreen(
         shareDir(context).listFiles()?.forEach { if (it.isFile) it.delete() }
     }
 
-    LaunchedEffect(album.albumId, album.rev, reloadTick) {
+    LaunchedEffect(album.albumId, album.rev, reloadTick, localMirror, holder.items) {
+        if (isLocalMirrorAlbum(album)) {
+            albumItems = localMirror?.let {
+                resolveLocalMirrorAlbumItems(it, holder.items, localNodeId)
+            }.orEmpty()
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         val reply = runCatching { loader?.albumItems(album.albumId, cursor = null, limit = 200) }.getOrNull()
         if (reply != null) {
-            albumItems = reply.items
+            albumItems = if (album.kind == ALBUM_KIND_SOURCE) {
+                mergeSourceAlbumItems(reply.items, localMirror, holder.items, localNodeId)
+            } else {
+                reply.items
+            }
+        } else if (album.kind == ALBUM_KIND_SOURCE && localMirror != null) {
+            albumItems = resolveLocalMirrorAlbumItems(localMirror, holder.items, localNodeId)
         }
         loading = false
     }

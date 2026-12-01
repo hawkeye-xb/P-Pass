@@ -337,4 +337,31 @@ describe("#551：服务恢复后失败态重取", () => {
     expect(h.calls).toHaveLength(7);
     expect(h.state.src).toBe("data:image/jpeg;base64,REAL");
   });
+
+  it("onSrc 透传 placeholder 标志，供 ThumbHash 仅在真实缩略图到达后隐藏", async () => {
+    const events = [];
+    const replies = [placeholder(500), REAL];
+    let timers = [];
+    const loader = createThumbLoader(
+      {
+        call: async () => replies.shift(),
+        schedule: (_ms, fn) => {
+          timers.push(fn);
+          return () => {};
+        },
+        whenVisible: (fn) => {
+          fn();
+          return () => {};
+        },
+        onSrc: (s, meta) => events.push({ s, placeholder: Boolean(meta?.placeholder) }),
+        onFailed: () => {},
+      },
+      { hash: SAMPLE_HASH, size: 256 },
+    );
+    await loader.load();
+    expect(events[0]).toEqual({ s: "data:image/jpeg;base64,GRAY", placeholder: true });
+    for (const fn of timers) fn();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(events[1]).toEqual({ s: "data:image/jpeg;base64,REAL", placeholder: false });
+  });
 });

@@ -1,11 +1,7 @@
 # P-Pass 研发工作规范
 
-唯一必读，适用于任何 agent 与任何外壳。读完就开工；规则只在这里和门禁脚本里，
-不在任何人的私有记忆里。
-
-**仅在领卡开发、改代码、跑门禁或执行变更类 owner 命令前跑 `just doctor`，不过就停。** 纯只读任务（review、代码阅读、讨论、查状态、记想法、汇报与运营类）不跑——它检查的是本地开发环境，不是所有任务的入口。它在自己的外壳里检查主副本 / 卡 worktree、
-bash 能否真执行、本地提交拦截、gh 能否读 issue、提交身份、磁盘与私仓模式；
-任一必需项不满足就非 0 退出并打印怎么修，修好再开工，不带病继续。
+唯一必读，适用于任何 agent 与任何外壳。规则只在本文件与门禁脚本里，不在私有记忆里。
+**仅在领卡开发、改代码、跑门禁或执行变更类 owner 命令前跑 `just doctor`，不过就停**；纯只读任务（review、代码阅读、讨论、查状态、记想法、汇报与运营类）不跑。
 
 ## 角色
 
@@ -13,364 +9,85 @@ bash 能否真执行、本地提交拦截、gh 能否读 issue、提交身份、
 
 | 谁 | 做什么 |
 |---|---|
-| 产品负责人（人） | 做五件事：定方向（做哪些功能、先后；想法先进想法池，说「要做」才开卡）；结对（可直接进任何干活的会话细跟，界面和流程操作都可以，这时那个会话由他直接带，owner 不插手）；拍板产品取向（一次一个问题，带两个选项和推荐）；真机验收（验收通过即放行）；发版（体验 test 包、决定发不发正式版、Publish 草稿与 App Store 提审/发布）。凭据与付费。**不做**：等 CI、批 PR、答技术问题、盯进度、处理环境问题 |
-| owner（一个，最强模型的会话） | 统筹，不当传声筒：拆功能、定技术方案、排先后、分配会话和设备、发现卡住就处理、出 test 包、触发正式版 Release 建草稿；把要产品负责人做的事合成一条消息发给他。产品负责人在某个会话结对时，不插手该会话。排先后按下面「优先级口径」。合入由 CI 与独立评审把关、自动完成，不经 owner 一手 |
-| 干活的会话（一个功能一个，任何机器、任何模型） | 领卡、写代码、本地测试、装手机、开 PR、修到 CI 全绿；到盯梢节点停下等人，等的时候做别的卡。卡范围内的技术问题自己定并记在卡上；跨卡、扩范围、碰核心才找 owner；产品取向问题交 owner 汇总，自己转做别的，不干等 |
-| 独立评审（CI 评审 job，每个 PR 头提交跑一次） | 没参与写代码，只读改动、对照卡上的范围与验收查正确性，结果写在 PR 评论和必需检查 `review/agent` 里；用便宜模型 |
-| 回归（发版前一个会话） | 按全量回归手册走全流程出报告，不改代码 |
-| CI | 判定能不能合入：格式、lint、测试、范围、核心方案引用、网络出口、占盘 |
+| 产品负责人（人） | 定方向（说「要做」才开卡）；结对（直接进会话带时 owner 不插手）；拍板产品取向（二选一加推荐）；真机验收；发版（体验 test 包、Publish 正式版草稿与 App Store 提审/发布）。凭据与付费。**不做**：等 CI、批 PR、答技术问题、盯进度、处理环境问题 |
+| owner（单主会话） | 统筹，不当传声筒：拆功能、定技术方案、按「影响×时间性」排 P0–P3、分配会话与设备、处理卡点、出 test 包、触发正式版 Release 草稿；耗时 >1 分钟长任务一律下沉给子会话/subagent；通知只报「能验了 / 要拍板 / 结果出来或长任务 4 节点」 |
+| 干活的会话 | 领卡、写代码、本地测试、装手机、开 PR、修到 CI 全绿；卡内技术问题自定并记在卡上，跨卡/扩范围/碰核心找 owner；产品取向打 `needs:product` 交 owner 汇总后转做别的，不干等 |
+| 独立评审（`review/agent`） | 没参与写代码的 CI job 全量审 `origin/main...HEAD` diff、对照卡范围与验收查正确性；只有误放行、安全、越界判 `[阻断]` |
+| 回归（发版前） | 按 `docs/runbook/full-regression-sop.md` 走全流程出报告，不改代码 |
+| CI | 判定能不能合入：格式、lint、四端快检、核心方案引用（`acceptance gate`）、网络出口、占盘与自启适应度 |
 
-### owner 长任务下沉与心跳隔离
+## 三级分级与核心路径
 
-- **主会话轻量响应，长任务一律下沉**：无论日间还是夜间，直接对接人的 owner 主会话只做统筹、拍板、派活与同步，必须保持轻量与快速响应；凡耗时超过 1 分钟的构建、发包（如 `just release-test`）、回归或重编译等阻塞命令，禁止在主会话直接执行，一律下沉给独立 subagent / Paseo worker，防止新消息打断或强杀。
-- **心跳与监控隔离**：PR 监视统一走事件驱动的 `just pr-watch --state-file`（等待期 0 token）；夜间无人巡检改用 Paseo 守护进程级心跳（`create_heartbeat`），不用易随新消息或重启清停的会话内 `schedule`，并在任务结束时清理心跳。
-
-### 优先级口径（P0–P3）
-
-优先级只用来决定**稀缺资源谁先用**：产品负责人的时间、owner 的评审与统筹、真机（每台一个主人）、预算、同一批文件（串行）。
-不抢这些资源的卡，预算允许就并行做，不排总队列。卡的类型（流程 / 功能）不决定优先级。
-
-- 两个输入：**影响**＝不可挽回（丢照片、隐私泄露、安全）/ 面广（主流程坏、发不了版）/ 局部（文案、样式）；
-  **时间性**＝停线（此刻卡住交付或卡着产品负责人）/ 截止日 / 线性 / 无。
-- 合成：停线 → P0（不可挽回且正在发生也算停线）；不可挽回的预防 → P1；面广有截止日 → P1；局部有截止日 → P2；
-  拖慢交付但没卡死的流程问题（面广 + 线性）→ P2；其余 P3。产品负责人点名的一类卡视为停线。
-- `just triage <号> [--priority P0..P3] [--mode fix|feature|verify] [--needs-product]` 直接完成极简立项（不再要求另写 18 字段方案文件）；标题以 `[MAIN-RED]` 开头的卡自动 P0。产品负责人可直接改标签覆盖。
-- P3 定期复看：owner 每次发版规划时列出 30 天未动的 P3，逐张升级或关闭（关闭写明「不做」与理由）。
-- triage 与复看时，先核实这张卡的实现状态（`git log` / `git grep` 看实物），已经做完的直接关掉，不按标题判。
-
-文字规则只写 CI 管不到的事；能写成检查的，一律写成检查。
-非必要不加流程：设计前先查清现有机制，方案先用现成的标识与判定；能自动推出的不加人工输入，已有出口的不设旁路，只有真有取舍才给选项。
-技术问题干活的会话自己定并记在卡上；碰到产品取向（用户感知的行为、隐私、数据去留）的，
-用产品语言写两个选项，打 `needs:product` 交产品负责人拍板，然后接着做别的卡，不干等。
-规矩原文或产品负责人原话已经能定的（owner 定案的依据只认 AGENTS.md 原文和仓库 owner 的评论），owner 直接定并留依据，
-打 `decided:owner`；卡上写明了 WAI-ARIA、Android 权限规范、NN/g、Google/Microsoft 写作指南等业界标准出处的，
-写 `**标准依据**`，同样由 owner 直接定，打 `decided:owner`。
-产品负责人已在本仓 issue 评论里拍板的，`**产品定案**` 引用那条评论即可，不要求另开一份方案文档；
-核心卡仍要按红线 6 引用 origin/main 上已采纳的方案。
-涉及隐私或数据的、Feature 新功能、真要取舍的，仍交产品负责人。
-
-### 任务分三级：级别决定人在哪里介入
-
-| 级别 | 什么卡 | 人在哪里介入 | 合入条件 |
+| 级别 | 什么卡（由 `tools/flow/acceptance-gate.sh` 判） | 人在哪里介入 | 合入与发版条件 |
 |---|---|---|---|
-| 自动 | 文档、内部重构、测试、工具，用户看不到的修复 | 不介入 | CI 全绿 + 独立评审通过 |
-| 盯梢 | 用户看得到的行为：界面、文案、备份行为、权限流程 | 不在 PR 上介入：PR 照常开（不开草稿）、CI 与评审过了就合；验收随版本，发版前按台账验（见下「按版本验收」） | CI 全绿 + 独立评审通过；发版前台账清零 |
-| 人控 | 核心路径（配对、加密、协议、存储迁移、更新链），以及产品负责人点名要把控的卡 | 开工前：agent 先在 issue 里写方案（做法 + 两个选项 + 风险），产品负责人点头才写代码。用户看得到的：之后同「盯梢」，随版本验收；用户看不见的（如发布链脚本）：不要真机验收，靠方案与带反证的测试 | 已采纳方案（PR 正文引用）+ 看不见的要带测试（acceptance gate）+ CI 全绿 + 独立评审通过；看得到的发版前台账清零 |
+| 自动 | 文档、内部重构、测试、工具、用户看不到的非核心修复 | 不介入 | CI 全绿 + `review/agent` 通过即 squash 合入 |
+| 盯梢 | 用户可见行为：界面、文案、备份行为、权限流程 | 不在 PR 上介入；随版本进 `[验收] <正式 tag>` 台账验 | CI 全绿 + `review/agent` 通过即合；正式发版前 `just release-acceptance` 台账清零 |
+| 人控 | `.github/core-paths.txt`（配对、加密、协议、存储迁移、更新链）及点名卡 | 开工前先在 issue 写方案（做法+两选项+风险），产品负责人点头才写代码 | PR 正文引用 `origin/main` 已采纳方案（`docs/decisions/`）+ 看不见的带反证测试 + CI 与评审全绿；可见改动发版前台账清零 |
 
-- 级别按范围路径判：界面路径 → 盯梢，核心路径（`.github/core-paths.txt`）→ 人控；产品负责人可以调高，agent 不能调低。
-- 「人控」只包括配对、加密、通信协议、数据存储与迁移、更新链，加产品负责人点名的卡；范围就是 `.github/core-paths.txt`
-  （只列具体文件或目录，新文件默认不算）。CI 配置与门禁脚本、App 普通界面与业务代码不在其中。
-- **按版本验收**（产品负责人 2026-11-06 定，#1471）：验收单位不是 PR，也不是里程碑，而是「候选版相对上一个正式版、用户看得见的改动」。
-  PR 合入不等产品负责人验收，main 上会有还没验的界面改动，由发版闸兜住：台账清零才出正式版。
-  - **范围从 git 算**：`just release-scope [--since <tag>] [--to <ref>]` 取上一个正式 tag 之后 squash 或普通合并的 PR，
-    按 `acceptance-gate.sh classify` 判级，界面（ui）、看得见的核心（core）、更新说明（notes）进范围，每项带关联卡的验收场景。
-  - **台账**：每个版本一张 issue（标题「[验收] <正式 tag>」，正式 tag 即批次号，如「[验收] v2026.11.2」；出第一个 test 包时建），清单由脚本维护、只存在 issue 里。出新 test 包后 owner 跑
-    `just release-scope --ledger <台账号> --pkg <test 包 tag>`：新合入的用户可见 PR 记「待验」；已验项若它改过的文件在
-    「验过的包..新包」之间又被改动记「待重验」，没被改动就沿用；判不了的一律待重验。验过的包记成「@<test tag>（<提交>）」，旧 test tag 被删了也按提交判。台账保留全部范围项，每次只新增待验、标出待重验，人只验这两类；验过且相关文件没再改的沿用，不重复验。
-  - **怎么验**：owner 按台账里的待验项给一份操作 SOP（照 [验收 SOP 模板](docs/runbook/acceptance-sop.md) 写），写明每一步怎么做、
-    日志里出现哪一行算通过；产品负责人照做，owner 读日志和截图判定，通过就在台账里把那一项勾上（可在行尾补「| 结论：…」）。
-    更新说明在台账里做文案确认。不能代替人去操作，不能编造日志结论。
-    发 SOP 之前，owner 先替人拿住涉及的设备锁（`tools/e3/lock hold-for-human <设备...>`，本机桌面 App 含正式版算 mac），
-    验收结束 `tools/e3/lock release-human <设备...>`；期间 agent 的场景排队等，不动这些设备。
-  - **出 test 包的节奏**由产品负责人决定；owner 在每日同步里报「自上个 test 包以来用户可见 PR 数」
-    （`just release-scope --since <上个 test 包 tag>`）供他判断。
-  - **发版闸**：已接进 Release（#1486，[方案](docs/decisions/2026-11-06-release-acceptance-gate.md)）：正式版发版时 `plan-builds` 按标题
-    「[验收] <正式 tag>」找台账（没有或同名多张都红），调 `just release-acceptance <台账号> <候选 ref>` 的同一份判定：重新算候选版的范围，
-    每一项都要在台账里已勾、且验过之后相关文件没再改；最后一个 test 包之后才合入的也算待验。有一项没清零就红，什么都不构建、不建 tag 与草稿。
-    某项确实免验：在台账里勾上并在行尾写「| 结论：免验，理由…」；但它在验过的包之后相关文件又改过时仍判待重验，要先出含这些改动的 test 包、更新台账再勾。
-  - **看不见的核心改动**（命中核心路径、不碰界面文案与 apps 下的非测试文件，如发布链脚本）：不进台账，
-    合入时要 PR 正文引用 origin/main 上已采纳的方案（`docs/decisions/<文件>.md`），且改动里带测试（带反证）。
-    只改版本号行（`tools/bump-version.sh` 产生的 `tauri.conf.json` 的 version 行）不算核心改动；同一文件改了别的行（如 updater 公钥、endpoints）仍算。
-  - 级别判定都在 `tools/flow/acceptance-gate.sh`，CI 的 acceptance gate、评审、`just done`、`just release-scope` 共用。
-- **独立评审**：由一个没参与写这个 PR 的 agent 只读评审（对照关联卡的范围与验收查漏），没有阻断项才合入（产品负责人 2026-11-06 定）。
-  **CI 评审 job 即独立评审**（`.github/workflows/ci-review.yml`），结论写在 PR 评论和提交状态 `review/agent` 里，
-  `review/agent` 是 main 的必需检查，只认 GitHub Actions 写的状态。
-  - **只评正式 PR，全量审阅完整 diff**：草稿不评，转正式时评。每次推新提交只要整体 diff 变了就审阅完整 `origin/main...HEAD` diff（彻底废除增量盲区，防止漏看前序提交缺陷）；只改正文（如补方案引用）或只合进了 main 的，复用上次结论、不调模型。
-  - **意见分三级**：阻断（只有误放行、安全、越界三类）、建议、风格。只有阻断让 `review/agent` 为 failure，按评论里的阻断项修，
-    推新提交即重评；建议与风格不挡合入，由开 PR 的会话自己判断改不改，不改就回一句理由。评审没跑成（`error`）不算通过，在 Actions 里重跑即可。
-  - **等齐一次推（攒齐本轮再修）与 0 阻断止损**：开出 PR 并开启自动合入后，若出现评审或 CodeRabbit 意见，不要见一条就推一次，
-    必须等本轮快检 + CodeRabbit + 独立评审（`review/agent`）全部出完结果，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次；
-    若 `review/agent` 已通过（0 阻断）且没有发现真 bug 或安全缺陷，禁止为了纯风格或可选「建议」再次推提交掐断正在跑的 CI，
-    简短回复理由并用 `just pr-thread` 关闭对应评审线程即可。
-  - **判不了的交 owner**：owner 复核后可在 PR 上评论 `/review-override <理由>` 放行，评审 job 只认对本仓有 admin 权限的账号，
-    把该头提交的 `review/agent` 改为 success 并引用这条评论；推新提交即作废。
-  碰核心的 PR 正文缺已采纳方案引用（看不见的核心还缺测试），评审一律判未通过（复用结论、owner 放行时也一样）：评审替代不了方案拍板。
-  owner 只在评审 job 不可用（例如模型服务长时间故障）或产品负责人点名时，派一个新会话用 `just review` 评审，
-  本机评审写的状态不顶替必需检查；评审 job 长期不可用时，是否临时撤掉这项必需检查交产品负责人定。
-  PR 开出后就开自动合入（`gh pr merge --auto --squash`），评审与其它必需检查全过即合；
-  只在 `review/agent` 已是 main 的必需检查时开（`just done` 会先核对，是才打印开自动合入的命令），否则 CI 一绿就合，等于绕过评审。
-- 现状：agent 与人共用同一个 GitHub 账号，GitHub 不允许给自己的 PR 批准，所以评审不用 approve，改用必需检查 `review/agent` 把关；
-  评审工具取 main 上的版本，被评审的 PR 改不了自己的评审结论
-  （产品负责人 2026-11-03 定：先靠自觉，暂不开独立身份；出现 agent 自己合入盯梢级 PR 再开）。
+- **级别与核心豁免**：产品负责人可调高级别，agent 不能调低；只改 `tools/bump-version.sh` 产生的版本号行不算核心改动。
+- **定案权限**：规矩原文、产品负责人 issue 评论原话（`**产品定案**` 引用链接）或行业标准（WAI-ARIA、Android 权限规范、NN/g、Google/Microsoft 写作指南，写 `**标准依据**`）已能定的，由 owner 直接定并打 `decided:owner`；涉及隐私、数据去留、新功能取舍的仍交产品负责人。
+- **按版本验收**：用户可见改动合入不等真机验收，由 owner 在出 test 包后用 `just release-scope --ledger <台账号> --pkg <test tag>` 维护版本台账；真机验前 `tools/e3/lock hold-for-human <设备...>` 持锁，正式版发版前由 `just release-acceptance` 拦截未清零项。
 
-## 通知
+## 看板、想法池与交付流程
 
-只有三类事叫产品负责人，其它一律不报：
-
-1. **能验了**：哪台设备、看哪几步。
-2. **要拍板**：一件事，带推荐。
-3. **结果出来了**：test 包好了、功能合进去了，一句话。
-
-要他做的放第一句，几件事合成一条。不报进度、会话间来回、CI 进度、修了哪个环境问题。
-唯一的例外是派活与长任务节点：owner 每派出一张卡，报一行「在做：#卡号 一句话为什么」；长任务统一在「**PR 合入 / 拉起发包 / 异常卡点 / 任务完成**」4 个关键节点发一行同步（单任务等待超过 15 分钟必须主动出声报现状与卡点），不需要他做什么；其余进度照样不报。
-通知都留在 owner 会话里，不推送到手机。
-
-## 机器与模型
-
-任何机器、任何模型都是可互换的「干活的」，不按机器单独定流程：
-
-1. **要动手时先跑自检**（`just doctor`）：仅在领卡开发、改代码、跑门禁或执行变更类 owner 命令前跑；纯只读任务（review、代码阅读、讨论、查状态、记想法、汇报与运营类）不跑。看这台机器能跑什么、连着哪些设备、能验到哪一级；不过就修环境，修不了就不接这张卡。
-2. **按能力派活，不按机器派**：需要结对的界面活派给手边有真机的那台；用户看不到的活哪台空派哪台；平台专属的事派给那个平台。
-3. **卡的写法统一**：范围、已核实的事实（附核实命令）、验收命令、必须停下的情况。
-4. **环境问题**：只改本机配置的可自己修、事后报告；要改仓库的开卡交 owner。派活前 owner 先确认对端自检通过、没有上次遗留的进程。
-5. **合入前一律过独立评审加 CI**，不论哪个模型写的。
-6. **不设花费上限**；每张卡记账（花费、步数、owner 介入次数、CI 轮数、评审查出的问题数），用来比较模型，不用来卡人。
-7. **机器自己的情况**（路径写法、换行、怎么从别的机器派活过去）只写那台机器的 `local-state.md`，不进流程。
-
-## 看板：GitHub Issues + 标签
-
-issue、PR、milestone 就是全部状态，仓库里没有任何状态文件。问进度、下一个做什么，只看 Issues 与 milestone；
-换会话、换模型，读 issue 与 PR 就能接着干。
-
-一张卡的状态标签：`status:inbox`（新诉求，待定范围）→ `status:ready`（范围、验收场景、复现路径已写好）→
-`status:doing`（已领）→ `status:review`（已交卡并开了 PR，等 CI 与评审）→ 合入后关闭。
-旁路：`status:blocked`（卡住，issue 里写明原因）；`needs:product`（等产品负责人拍板）。
-**想法不进 Issues**：还没决定做的功能放 Discussions 的 Ideas 分类；产品负责人说「要做」后，
-用「Create issue from discussion」转成 issue（类型 Feature，大功能拆子 issue，挂 milestone）。
-agent 只领 Issues，除 `just idea` 记想法外不碰 Discussions。issue 类型：Feature（新能力）/ Bug（行为与预期不符）/ Task（其它）。
-开卡用 issue 模板「任务卡」，字段缺了不受理。
-
-## 收到想法怎么办
-
-任何会话听到人类提出新想法，都用 `just idea "<原话>"` 记进 Discussions 的 Ideas，不顺手开工、不进看板。
-人类明确说「要做、但要先定方案」时加 `--discuss`，建一张 `status:inbox` 的 Feature issue。
-之后用 `just triage <号> [--priority P0..P3] [--mode fix|feature|verify] [--needs-product]` 定去向：产品负责人已在本仓 issue 评论里拍板的，卡上
-`**产品定案**` 引用评论链接即可；卡上写明 WAI-ARIA、Android 权限规范、NN/g、Google/Microsoft 写作指南等
-业界标准的，写 `**标准依据**`，owner 直接定。只有核心卡要求引用 origin/main 上已采纳的方案。
-见 [owner 流程](docs/runbook/owner.md)。
-
-## 交付流程
-
-**一个功能一个 PR，可关联一张或几张相关的卡，也可一卡一 PR，看情况；PR 上的一次 CI 加独立评审是合入的门槛。** 合入不等于发版：真机全量回归在发版车次做
-（见「发版」与 `docs/runbook/full-regression-sop.md`）。
+- **看板即全部状态**：issue、PR、milestone 是唯一状态源，不建仓内状态文件。状态流转：`status:inbox` → `status:ready`（含验收场景，Bug 必含复现路径）→ `status:doing` → `status:review` → 合入关闭；旁路为 `status:blocked`、`needs:product`。
+- **想法不进 Issues**：听到新想法用 `just idea "<原话>"` 记进 Discussions Ideas，不顺手开工；明确说「要做、先定方案」加 `--discuss` 建 `status:inbox` Feature 卡，再由 `just triage <号> [--priority P0..P3] [--mode fix|feature|verify] [--needs-product]` 分流。
 
 ```
-just start <issue号>          领卡：建 worktree 与分支，ready→doing，打印下一步
-（cd 进它给的目录，改代码，git add + git commit -s）
-just done                     交卡：过门禁与验收，全绿才推送、贴回执，doing→review
-（三级都直接开正式 PR，正文 closes #N、改了什么、证据与证据等级，CI 红了就修到绿；
-  用户看得到的改动不在 PR 上验收，随版本进台账，见「按版本验收」）
-just stuck <号> "<原因>"      卡住：写评论，打 status:blocked，去做下一张
+just start <issue号>          领卡：建 .worktrees/ 与分支，ready→doing（--unattended 探设备锁屏/离线自动跳过）
+just done                     交卡：过基线核心校验与改动模块门禁，全绿推送贴回执，doing→review
+just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无已采纳核心方案、无可用验收场景、同处连红 3 次必停）
 ```
 
-- **有人 / 无人双轨与自适应资源调度（V3 统一引擎 `tools/flow/flow.py`）**：
-  - **有人在场（轨 A）**：集中拍板取向、批核心方案、真机结对看界面（迭代期跳过慢测试）；本机默认限 `1` 个后台重编译槽保障秒回响应，探测到空闲远端节点自动分流跨平台任务。
-  - **无人模式（轨 B，`--unattended`）**：100% 免打扰；开工先探设备在线与未锁屏，遇锁屏/离线立即 `0s` 标 `SUSPENDED_ENV` 跳下一张，连续 2 轮未过门禁即触发 `SUSPENDED_CIRCUIT_BREAK` 熔断跳过，单步超 15 分钟看门狗自动终止放锁；合入前自动 `git rebase origin/main` 并重跑门禁防语义冲突（行冲突安全 `rebase --abort`）。
-  - **单测与真机物理隔离 & 禁假考卷**：普通单测（`just ios-test` 等）100% 跑模拟器/宿主，绝不自动抢物理真机；严禁提交任何 `exam_*` 一次性考卷或读取源码字符串的假测试，回归测试直接写进各端正式测试套件并在 `fix` 模式下做基线反证；worktree 统一建在仓内 `.worktrees/`。
-  - **本机与远端各司其职**：本机守专属安全白名单（`~/.git-allowed-identities`、公私隔离、`gitleaks`、`tools/hooks/dispatch.sh`）、基线 `.github/core-paths.txt` 核心禁区、秒级架构/适应度底线（`arch-check`、`fitness-check`）与改动模块的精准单测（绝不因未知配置文件回退跑全仓 `just ci`）；远端守跨平台矩阵与全量 diff `review/agent` 独立评审。改流程规则先跑 `python3 tools/test-flow.py`。
-- `just start` 只领 open、`status:ready`、有「验收场景」的卡（单卡普通文件范围白名单已移除，允许自由修改关联普通业务与配套单测，#1953）；Bug 卡还必须有「复现路径」（稳定复现的步骤/命令），缺一样不领。核心卡（`core` 标签）正文引用了
-  `origin/main` 上「已采纳」的方案就按方案实现，没有引用就只写复现、根因和两个修法，不改代码。
-- **核心禁区与 worktree 保护**：本地 hook（`tools/hooks/pre-commit`）与 `just done` 统一按不可变基线 `origin/main:.github/core-paths.txt` 拦截未带 `core` 标签的核心改动，并拒绝在主仓根目录直接提交卡分支，见 `tools/hooks/` 与
-  [本地提交拦截](docs/runbook/local-hooks.md)。
-- 每个提交 `git commit -s`（DCO 门禁），本仓库的提交身份必须在 `.github/allowed-identities.txt` 里；
-  从 fork 提交的外部贡献者不受此限（白名单只约束本仓库的机器）。
-- 本地分阶段，不在本地跑全量：
-  - **迭代期**（产品负责人在真机上看界面、提意见）：改完直接增量打包、覆盖安装（不卸载）、打开到对应页面，**不跑测试**——
-    测试结果这时没人用，只会拖慢他看到改动。
-  - **定稿后、推分支前**：只跑改动涉及的测试，跑一次（`just done` 按改动路径挑，见下）。提交前钩子随时拦本机安全链与核心禁区。
-  - **PR 上**：CI 按 `tools/ci/impact.py` 依赖图跑四端对称快检（含 Windows），是合入门禁。
-  - **合入 main 后**：CI 全量（含 Windows）批量跑：同一时间一次、正在跑的不取消、排队只留最新；main 红了只修或回滚元凶 PR，main 不冻结。
-  - **发版前**：Release 再验证一遍（桌面壳只跑 Windows；Linux 桌面检查已随 #1555 永久移除，见 [CI lane](docs/runbook/ci-lanes.md)），只从全绿提交切 tag。
-- `just done` 依次：基线核心禁区校验 → 正式单测反假考卷与 `fix` 零拷贝基线反证（基线红 → 当前绿）→ 按改动模块精准挑门禁（安卓 `just android-test`、iOS `just ios-test` 模拟器、文案/i18n `just mobile-static-check`、
-  桌面前端 `pnpm -C apps/desktop test`、Rust crate 对应 `cargo nextest run -p`、纯文档 `just md-check`、`AGENTS.md` / `justfile` / `tools/just/*.just` 跑 `just ci-docs`、代码改动补秒级 `arch-check` + `fitness-check`；未知配置文件绝不回退跑全仓 `just ci`）→ 推分支 → 在 issue 贴回执。
-  `just verify <号>` 不再默认跑：只有卡上写明 `**真机验证**：需要` 才跑（用户看得到的改动按「按版本验收」随版本验，#1471）。
-  核心违规等流程红线：不推送、打 `status:blocked`。本地门禁或 verify 红同样不推送，但不改卡状态、不刷 issue，修好直接重跑；无人模式连败 2 次自动熔断，有人模式同一处连红 3 次按 `just stuck` 处理。
-  - **变基重验与落后 main**：`--rebase` 或 `--unattended` 下自动 `git rebase origin/main` 并在新树上重跑门禁；有人模式默认落后无冲突照推，有冲突停下提示 `git rebase origin/main`。
-- 三级的 PR 都是 CI 全绿（含 acceptance gate：碰核心的要已采纳方案，拒绝任何 `exam_*` 一次性考卷入库）且独立评审通过就合（squash），不等真机验收；
-  用户看得到的改动随版本验收，发版前台账清零（见「按版本验收」）。开完 PR 立刻打开外壳的 PR 监控（见下两条）；CI 红了由干活的 agent 修到绿，不叫人。
-- 必须用 `just stuck` 停下的情况：命中核心且没有已采纳方案、没有可用的验收场景、同一处连红 3 次。
-- 用户看得到的行为按卡上的验收场景做真机验证（E3）：卡上写明 `**真机验证**：需要` 的，`just done` 才跑 `just verify`；
-  其余按「按版本验收」随版本验。验证环境开工时探测（见「验收」）；`just done` 的回执会写明哪些证据等级已自动取得。
-- 防发散：PR 正文 closes 它解决的所有卡，不夹带无关改动；同时开着的分支不超过 3 个、一两天内合；要好几天的功能用开关先合进 main、默认关；改到范围外文件就是红；新增网络出口、遥测依赖、自启点、落盘目录由 `just ci` 挡
-  （现有适应度检查）。「核心没有已采纳方案或评审不许合」的检查已建（acceptance gate、`review/agent`），
-  待产品负责人在仓库设置里设为必需检查后生效；「台账没清零不许发正式版」的检查已建并接进 Release（`just release-acceptance`，#1486）；PR 大小上限、同时打开的分支数上限尚未建，目前靠自觉。
-- **PR 由执行者自己开**：`just done` 推送后不开 PR，只写好正文、单独一行打印开 PR 的命令（`gh pr create …`，不带前缀），
-  执行者整行照抄自己运行，单独执行，不包进别的脚本（外壳的 PR 监控只认会话直接运行的开 PR 命令）。
-- **开 PR 的会话负责把它推进到合入**：CI 红、未解决的评审线程、和 main 冲突，任一条都算 PR 没过，由开 PR 的会话修到全清；
-  `just pr-status <PR号>` 一次列出这几类卡点。外壳有 PR 监控的（会在 CI 红、新评审意见、冲突时唤醒会话），开完 PR 立即打开，
-  之后被唤醒再修；不手动轮询 CI。各外壳的开法写在各自的说明里（Claude Code 见 `CLAUDE.md`）。
-- **评审意见逐条判定**（CodeRabbit 等机器人的行内意见同样算）：
-  - **等齐一次推（攒齐本轮再修）**：开出 PR 并开启自动合入后，不要见一条意见就推一次；等本轮快检 + CodeRabbit + 独立评审（`review/agent`）全部出完结果，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次。
-  - **0 阻断止损**：若 `review/agent` 已通过（0 阻断）且没有发现真 bug 或安全缺陷，禁止为了纯风格或可选「建议」再次推提交掐断正在跑的 CI；简短回复理由并关闭对应评审线程（`just pr-thread <线程ID> "<理由>"`）即可。
-  - **逐条处置口径**：成立且属阻断/真 bug 的一次改齐；改完、不改或不成立，都在线程里回一句理由并标为已解决（`just pr-thread <线程ID> "<理由>"`）。判不了的交 owner，不找产品负责人。
-    回复或关闭被外壳权限拒绝时，停下把被拒的命令原文报给 owner，不绕过。
-    本卡改动引发或暴露的问题（漏改、回归、边界 bug）在本 PR 内修完，不拆新 issue 甩锅。
-    **独立评审通过之后**再来的意见：会误放行/误报全清的、安全相关的、以及本卡改动直接引发的真实缺陷（漏改、回归、边界 bug）仍在本 PR 修；
-    纯风格、不成立或低价值挑刺直接回一句理由用 `just pr-thread` 关闭，**不开新卡**；
-    只有确实超出本卡范围、独立成事的真实问题才记到后续卡（优先记进已有卡，确有必要才开新卡），在线程里写明卡号后关闭，不为它推新提交——
-    每推一次都会招来新一轮意见，还要重评。
-- 压缩提交只能 `reset --soft $(git merge-base HEAD origin/main)`，**绝不 `reset --soft origin/main`**
-  （会把旧工作区当新内容提交，撤回别人刚合入的改动）。
-- 分拣、出 test 包、停下、记想法的命令见 [owner 流程](docs/runbook/owner.md)：
-  `just triage <号> [--priority P0..P3] [--mode fix|feature|verify] [--needs-product]` 给 `status:inbox` 的卡极简立项并分流
-  （涉及用户可见行为、隐私、数据去留且尚未拍板时传 `--needs-product` 打 `needs:product`；核心卡仍要求引用 `origin/main` 已采纳方案）；
-  `just release-test <端...>` 出 test 包（端以 plan-builds 判定为准；正式版由 owner 触发 Release 建草稿，Publish 与 App Store 提审/发布只归产品负责人）；
-  `just owner-stuck "<问题>" --product "<选项一>" "<选项二>"` 交产品取向的问题；
-  `just cleanup-local`（默认预览，删除要 `--apply`）清本机构建产物，squash 合并下判断分支能否删
-  看上游 `: gone]`，删用 `-D`。命令自带判定，红了或判定不了就写 issue 并停下，不绕过、不改判定。
+- **开 PR 与推进合入**：执行者照 `just done` 打印的 `gh pr create …` 单独直接运行开正式 PR（正文 `closes #N`、证据与等级），立刻开启 PR 监控与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程（`just pr-status <PR号>`）。
+- **评审意见闭环**：
+  - **等齐一次推**：开 PR 后等本轮快检 + CodeRabbit + `review/agent` 全部出完，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次。
+  - **0 阻断止损**：若 `review/agent` 已通过（0 阻断）且无真 bug 或安全缺陷，禁止为纯风格或可选建议再次推提交掐断 CI；用 `just pr-thread <线程ID> "<理由>"` 回复并关闭线程。超出本卡范围的真实独立问题记入后续卡后关线程，不为它重推。
+- **压缩提交与身份**：每个提交带 `-s`（DCO）且身份在 `.github/allowed-identities.txt` 内；压缩提交只能 `reset --soft $(git merge-base HEAD origin/main)`，严禁 `reset --soft origin/main`。
 
 ## 红线（违反 = 事故）
 
-1. **issue 外的活不做，但本卡引发的问题在本 PR 修完。** 本卡改动引发或暴露的漏改、回归、边界 bug 在本 PR 内一并修完，不拆新 issue 甩锅；只有与本卡无关的独立新问题才开新 issue（`status:inbox`），继续当前活，不顺手修。
-2. **核心禁区与产品红线即边界。** 普通业务与单测已放开修改，未获 `core` 批准严禁动 `.github/core-paths.txt` 核心路径。产品红线：只做图片，不做文件备份/同步；
-   **不做任何遥测 / 使用统计上报**，诊断只写本机日志
-   （[决策记录](docs/product/2026-10-13-telemetry-removal.md)）。改这条红线须产品负责人拍板。新增网络出口、遥测类依赖由 `just ci` 会挡（`tools/check-egress.py`，例外登记见 [适应度门禁](docs/runbook/fitness.md)）。
-3. **不捏造。** 报绿必须附命令 + 真实输出；故障/安全类判据必须带反证（去掉故障条件必须变红）；普通界面改动有单测即可，不要求反证。
-   「CI 绿」不等于验收。
-4. **凭据只在 GitHub Secrets。** 不进代码、issue、文档。凭据类方案先 `gh secret list`，
-   优先用现有 secret 的标准解；确需新增，先说清现有的为什么不够。
-   本机路径、设备序列号、机器状态只写本机 `local-state.md`（不进 git）。
-5. **红测不进 main。** PR 上的必需检查红了不进 main，红的停在自己分支上，在 issue 里写明停在哪；
-   合入后 main 的全量跑红了，按 `[MAIN-RED]` 卡处理（P0：能顺手修就往前修，不好修就回滚元凶 PR），
-   main 不冻结；发版只从全量全绿的提交切 tag。
-6. **核心改动先讨论。** `.github/core-paths.txt` 圈住的路径（门禁、配对/身份/加密/协议、
-   存储与迁移、更新链）：没有已采纳方案时只写复现、根因和两个修法，不改代码；
-   由产品负责人拍板方案后再实现；之后用户看得到的按「按版本验收」随版本验，看不见的靠 PR 引用已采纳方案与带反证的测试（acceptance gate 判）。
-7. **不公开的内容只进私仓。** 安全细节（漏洞利用、攻击面）、商业、竞品、运营内容不写进本仓库，
-   也不写进 issue、PR、提交说明；只写进主副本旁边的 `../private`，issue 里只留
-   「细节已存私仓」。「主副本旁边」是相对主仓根说的，不是相对当前目录，也不是环境变量。
-   没有 `../private` 就是协作者模式：一律不写，`just stuck <号> "需要写私仓，本机是协作者模式"` 停下。
-8. **先复现再修。** 修 bug 前必须先稳定复现：写一个能判红的测试/判据，确认它红在根因上（不是编译错、环境错），
-   再改行为让它绿；撤销修复必须回到红。复现不了的 bug 只许加日志、加护栏，卡上写「未复现，护栏已加，等现场」，
-   不许写「已修复」；还想修就 `just stuck` 转 blocked 找人对齐，不许自动改行为。
-   声称已修复却拿不出「故障在场时红 → 修复后绿 → 撤销回红」的原始输出，按把没过的报成全清处理。
+1. **issue 外的活不做，但本卡引发的问题在本 PR 修完**：本卡引发或暴露的漏改、回归、边界 bug 在本 PR 一并修完，不拆新卡甩锅；无关的独立新问题才开 `status:inbox` 新卡。
+2. **核心禁区与产品红线即边界**：未获 `core` 批准严禁动 `.github/core-paths.txt`；只做图片，不做文件备份/同步；**不做任何遥测 / 使用统计上报**，诊断只写本机日志（[决策记录](docs/product/2026-10-13-telemetry-removal.md)，`tools/check-egress.py` 把关）。
+3. **不捏造**：报绿必附命令 + 真实输出并标证据等级（E1 编译+`just ci`｜E2 contract 测试｜E3 真机实证｜E4 legacy 参考）；故障/安全类判据必须带反证，「CI 绿」不等于验收。
+4. **凭据只在 GitHub Secrets**：不进代码、issue、文档；凭据方案先查 `gh secret list` 复用现有 secret；本机路径与设备序列号只写不进 git 的 `local-state.md`。
+5. **红测不进 main**：必需检查红了停在分支修；合入后 main 全量红按 `[MAIN-RED]`（P0）顺手修或回滚元凶 PR，main 不冻结；发版只从全绿提交切 tag。
+6. **核心改动先讨论**：`.github/core-paths.txt` 路径无 `origin/main` 已采纳方案时，只写复现、根因和两个修法，不改代码；拍板后再实现。
+7. **不公开的内容只进私仓**：安全细节（漏洞利用、攻击面）、商业、竞品、运营只写进主仓旁 `../private`（issue 只留「细节已存私仓」）；无 `../private` 即协作者模式，一律不写并用 `just stuck` 停下。
+8. **先复现再修**：修 bug 前必先写出红在根因上的测试/判据（故障在场红 → 修复后绿 → 撤销回红）；复现不了只许加日志/护栏，卡上写「未复现，护栏已加，等现场」，严禁写「已修复」或擅改行为。
 
 ## 产品硬规矩（写卡、改代码、验收都按这些判）
 
-- **占盘 1x**：照片库总占盘 ≈ 照片本身。隔离区、回收站、缓存、staging 只增不删都算违规，
-  不是可选策略。写盘类改动的验收必须 `du -sh` 实测各子目录，不能只数文件。
-  新增落盘目录必须登记清理触发条件（`just ci` 会挡，`tools/check-disk-growth.py`）。
-- **尊重用户停掉的服务**：自愈、对账、自启、更新恢复时，「用户停过」永远优先于「服务该在」。
-  拿不准是不是用户意图，按「用户停的」处理，只在 App 里给显式开启入口。
-  新增自启 / 拉起调用点必须登记「先检查用户停过」的判断函数或 contract 测试（`just ci` 会挡，`tools/check-autostart.py`）。
-- **读现状初始化，不写迁移**：新开关/偏好没有存值时，按当前真实状态算初值（已授权、已选过
-  的就算开），之后以存值为准。「不写迁移」只针对数据格式，不能让用户已开的功能升级后悄悄停掉。
-- **iOS 没有对外用户**：iOS 本地数据格式直接改，不写旧数据迁移，不考虑升级代价，也不拿这个去问人。
+- **占盘 1x**：照片库总占盘 ≈ 照片本身；隔离区、回收站、缓存、staging 只增不删均属违规。写盘改动验收必用 `du -sh` 实测各子目录；新增落盘目录须登记清理条件（`tools/check-disk-growth.py`）。
+- **尊重用户停掉的服务**：自愈、对账、自启、更新恢复时，「用户停过」永远优先于「服务该在」；拿不准按「用户停的」处理，只在 App 给显式开启入口。新增自启/拉起点须登记检查（`tools/check-autostart.py`）。
+- **读现状初始化，不写迁移**：新开关/偏好无存值时按当前真实状态（已授权、已选过即算开）算初值，不让已开功能升级后静默停掉；**iOS 没有对外用户**，本地数据格式直接改，不写旧数据迁移。
 - **隐私优先**：不采任何敏感信息；对隐私有侵害的，哪怕排查更难也不采。
-- **品牌语言**：组件可以按平台原生，颜色、字体、明暗外观一律以 `assets/design/tokens.json`
-  与 Android 实现为准（iOS 的 token 由 `tools/ios/gen-tokens.py --check` 逐字节比对、颜色字面量由 `check-no-color-literals.sh` 拦，`just ci` 会挡）。偏离品牌语言的提案单独提 `needs:product`，不夹在「原生化」里。
-- **iOS 先对齐 Android**：两端小功能同步迭代，iOS 多出/少掉的按 Android 改；要加就两端一起加。
-  平台惯例（原生导航、下拉刷新等）可以保留。尺寸偏离登记进 `tokens.json` 的 `platforms.ios`
-  并写理由，不在代码里写死。
-- **桌面只改 i18n 副本**（同步 `assets/i18n` 在 Android/iOS 的逐字节副本）可以直接做；
-  任何影响手机行为、协议、真机表现的改动都要在卡上写明并经产品负责人确认。
-  副本逐字节一致由 `just mobile-static-check` 兜底（`just ci` 会挡）。
-- **界面文案**：先找行业标准（Android 权限规范、NN/g、Google、Microsoft 写作指南）。提示说现状，
-  不事事给操作建议；每句话只服务这一屏的作用；把已有功能说全，不替用户选；流程能省一屏就省；
-  说后果要准；状态类不提内部组件（写「备份已停止」，不写「后台服务未运行」）。
-  按钮名、词名先 grep 核对实物。
+- **品牌语言与 iOS 对齐 Android**：颜色、字体、明暗外观一律以 `assets/design/tokens.json` 与 Android 实现为准（`tools/ios/gen-tokens.py --check` 与 `check-no-color-literals.sh` 把关），偏离品牌语言单提 `needs:product`；两端小功能同步迭代，iOS 多出/少掉的按 Android 改，尺寸偏离登记进 `tokens.json`。
+- **i18n 副本与界面文案**：改 `assets/i18n/*.json` 须同步全部消费者与手机端副本（见 `apps/ios/PPass/I18n/DiagText.swift`，`just mobile-static-check` 兜底）；桌面只同步副本可直接做，影响手机行为须确认。文案先遵行业标准，只说现状与准确后果，状态类不提内部组件（写「备份已停止」不写「后台服务未运行」），按钮词名先 grep 核对实物。
 
-## 本地开发循环
+## 架构、真机自查与工程纪律
 
-- **一条命令装手机**：增量编译 → 覆盖安装（不卸载）→ 打开到要看的那一页；要从头走流程才加参数卸载重装。
-  命令是 `just dev`，由配套卡实现；落地前按各端现有构建命令装机。各工作目录共用编译缓存，卡目录只放源码。
-- **测试按阶段跑**：
+- **架构与测试红线**（`just arch-check` 把关）：
+  - 界面只做纯状态投影（M.3），不直读 `pairingLost` / `liveState` / `timeline.state`；依赖抽象数据端口，不直耦 `PhotoKit` / `MediaStore` / `ContentResolver`（M.1/M.2）。
+  - 列表行、次级页顶栏、返回导航用平台原生控件与字号 token（`MaterialTheme.typography` / `PPFont`，M.4/M.5）；平台分叉只在 `crates/platform/`，iroh 只在 `crates/transport/`。
+  - 禁交 `exam_*` 一次性考卷或偷读 `.rs/.kt/.swift/.svelte` 源码字符串的假测试；验证界面渲染、文案或无障碍时，仅断言 `bounds.height > 0` / `frame.height > 0` 或非空容器而未断言实际文案、元素或状态变化的空壳 UI 测试不算有效验收，独立评审判 `[阻断]`。
+- **UI 交互与真机自查口径**：
+  - 开工先探测在线设备（`adb devices`、`xcrun devicectl list devices`）；一台设备同一时间只归一个主人，单测 100% 跑模拟器不抢真机，给人看一律真机。
+  - 桌面界面先本地 `vite dev` + mock 在浏览器把流程点通；移动端增量覆盖安装（`just dev`）真机实测（产品负责人在场看界面时不跑慢测试；装完核对运行二进制版本，`adb push` 素材先清 `is_pending`）。
+- **门禁与发版铁律**：
+  - **job 的 `name` 不许随手改**，必需检查名必须写死；停用任何门禁/检查必须在同一次操作开卡且标题含该 workflow 的 `name:`，跑 `just gate-status` 核认。
+  - 发版唯一入口是手动触发 Release workflow（test 版用 `just release-test`），**严禁手动推 `v*` tag**；Publish 正式版草稿与 App Store 提审只归产品负责人（遵守 immutable releases 防呆）。
 
-  | 阶段 | 跑什么 |
-  |---|---|
-  | 产品负责人在场看界面、提意见 | 不跑测试，只打包、装手机 |
-  | agent 自己干、无人在场 | 改一处跑一处相关测试（自查的手段） |
-  | 定稿后、推送前 | 改动涉及的测试跑一次；界面文案在中英两种语言下都跑 |
-  | PR 上 | CI 按影响图跑四端对称快检（含 Windows），合入门槛 |
-  | 合入 main 后 | CI 全量（含 Windows）批量跑，不挡合入；发版前 Release 再验证（桌面壳只跑 Windows；Linux 桌面检查已永久移除） |
+## 按需路由索引（需要时才打开）
 
-- **设备归属**：一台设备同一时间只归一个主人。产品负责人验收或结对时归他，agent 要用先问；他不在时归 owner 分配。
-  用完还原（挪走的照片挪回、模拟器关掉）。开工探测在线设备，不写死。
-- **模拟器只给 agent 自己用**（单测、自查截图），给人看的一律真机；谁开谁关。
-- **远端 CI 只做安全网**：干净环境、其它平台、全量回归；开发过程中不等 CI。
-
-## 验收
-
-- **证据分级**：E1 编译 + `just ci`（永远可信）｜E2 针对当前架构的 contract 测试（可信）｜
-  E3 真机/真环境实证输出（用户看得到的行为必需）｜E4 legacy 测试（仅参考，不能单独作数）。
-  报绿时每条结论标出自哪一级。
-- **验证环境开工时探测，不写死设备**：先探测当前有什么——`adb devices`、`xcrun devicectl list devices`、
-  `xcrun simctl list devices booted`、桌面端是否在跑——按探测结果决定这张卡能验到哪一级（E1–E3），
-  并在回执里写明缺什么（例如「没有在线 iPhone，iOS 只到 E2」）。设备序列号、机器状态只写本机 `local-state.md`，不写进仓库。
-- **真机为准**：用户看得到的行为以真机为准；只有真机造不出来的（写盘失败、系统错误码等）
-  才用单测，并在卡里写明原因。每张卡的验收场景写成「操作 → 期望 → 日志里哪一行算过」；修复前先有能判红的测试，
-  回执按 红 → 修复 → 绿 → 撤销回红 给证据。成功路径也要打日志。
-- **只验未知**：先问这一步能证明什么现在不知道的事；能从已有实测推出来的不重测，写明推理依据。
-- **写给人照做的 SOP**：先 grep 界面的显示条件，不凭印象写入口；判定脚本只把真正必需的步骤设成失败项。
-- **派活、写卡时，已核实的事实标「已核实」**（写明核实用的命令或文件）：接手的人直接按它改，只查卡上没写的，不重复核实。
-- **删 UI 元素前**先核对它显示的是固定文案还是状态。
-- **界面改动先在本地预览**（桌面：vite dev + mock 在浏览器里把流程点一遍），自己核过再打包给人看。
-- **重复验证写成脚本**，判定交给脚本，不靠反复手动操作。
-
-## 工程纪律
-
-- **删接口 / 升依赖扫全 lane**：`git grep` 覆盖全仓所有语言；每份 `Cargo.lock` 都改到；
-  本地除 `just ci` 外跑全部 `tools/test-*.sh`。细节见 [CI lane](docs/runbook/ci-lanes.md)。
-- **job 的 name 不许随手改**；进必需检查的 job 名必须写死，不许用 `matrix` 现算。
-  理由见 [CI lane](docs/runbook/ci-lanes.md)。
-- **停用门禁要留卡**：手动停一个 workflow、从 main 的必需检查里撤掉一项，或者让某个 job 在
-  `workflow_call`（发版调用）时被 `if:` 跳过，都必须在同一次操作里开一张卡——标题里写出那个
-  workflow 的 `name:`（`just gate-status` 只认标题），并写明恢复条件与到期日。
-  改完跑一次 `just gate-status` 确认它认得到这张卡。停了没卡 = 没人知道门关着：
-  2026-11-05 `CI Review` 停了一晚，第二天本文件还写着它是必需检查。
-- **发版按端判定**：Android / macOS / Windows 谁改了才构建谁；test 与正式版走同一套机制。
-  汇报时说「按端判定」，不说「跳过某端」。细则见 `docs/RELEASING.md`。
-- **磁盘**：各工作目录共用编译缓存（共享缓存由配套卡落地，落地前沿用各自 `target/`，编完可删）。剩余空间
-  低于 15G 先停下报告。清理任何 worktree 前用 `lsof +D <目录>` 核实无人在用；
-  有未推送提交或未提交改动的 worktree 不动。
-- **撞到 bug 被写进测试**：改断言、保意图，不删测试，并在提交说明里登记为什么改了测试。
-- **真机取证**：装完核对运行中的实际二进制版本，同版号的旧进程不会被自动替换；
-  Android debug 包用 `adb shell run-as` 直读私有目录里的账本判定手机侧状态；
-  `adb push` 造的素材要先清 `is_pending`，否则 App 查不到。
-- **改 `assets/i18n/*.json`** 要同步全部消费者（diag 键注册表与计数、手机端副本），
-  清单见 `apps/ios/PPass/I18n/DiagText.swift`，`just mobile-static-check` 兜底。
-- **shell 脚本**：macOS 自带 bash 3.2 下失败的裸 `[[ ]]` 不触发 `set -e`，断言写成 `[[ ... ]] || fail`。
-- **界面只做状态投影，裁决收口在模型层**：界面组件只做纯状态投影与事件上抛，不直读底层半成品
-  传输/连接字段（`pairingLost`、`liveState`、`timeline.state`）；状态裁决集中在模型/状态层，
-  `just arch-check` 的 M.3 会挡。
-- **界面依赖抽象数据端口（依赖倒置）**：界面层不直接耦合系统媒体框架（`PhotoKit`、`MediaStore`、
-  `ContentResolver`），只依赖抽象端口，由实现层下沉；`just arch-check` 的 M.1 / M.2 会挡。
-- **平台原生控件与品牌字号 token 优先**：列表行、次级页顶栏、返回导航用平台原生控件
-  （Android `ListItem`、`Scaffold` + `TopAppBar`；iOS `NavigationStack`、`List`、`.toolbar`），
-  字号走 `MaterialTheme.typography` / `PPFont`；不自建跨端组件库、不手搓顶栏、不写裸字号，
-  `just arch-check` 的 M.4 / M.5 会挡。注释只留机器指令与无法从代码读出的系统/硬件约束，
-  不留修单流水账、过期尺寸理由与复述型注释。
-- **生产源码文本匹配不算行为单测**：业务回归测试必须测真实状态或组件行为（`flow.py` 与 `acceptance-gate.sh` 统一拦截各语言测试偷读 `.rs/.kt/.swift/.svelte` 源码字符串，仅显式登记的跨端常量同步契约例外）；静态结构约束放进
-  `tools/arch-check.sh` 等正式门禁，并用 `tools/test-arch-check.sh` 的正反例自测覆盖，
-  不把 grep 源码字符串当测试。卡上要求验证界面渲染、文案或无障碍时，仅断言 `bounds.height > 0` / `frame.height > 0` 或非空容器而未断言实际文案、元素或状态变化的空壳 UI 测试不算有效验收，独立评审判 `[阻断]`。
-- 平台分叉只许在 `crates/platform/`，iroh 只在 `crates/transport/`：`just arch-check` 会挡，
-  规则全文见 `tools/arch-check.sh`。工具链版本唯一真相：`rust-toolchain.toml`、`.java-version`。
-- 构建产物、日志、证据不进 main。
-
-## 发版
-
-- 发版只有一个入口：手动触发 Actions → Release → Run workflow（`release` 勾上，填新 tag 名，在 main 上；
-  test 版用 `just release-test`）。验证全绿后流程自己建 tag 与 release 草稿；**不要手动推 `v*` tag**
-  （推了不会触发任何东西）。`release` 不勾 + 已有 tag = 补跑单端，调管线不发版也走这里。
-- **正式版分工（产品负责人 2026-11-05 定）**：由 owner 触发正式版 Release workflow 建草稿（iOS 包进 TestFlight，用户不可见）；
-  **Publish 草稿与 App Store 提审/发布只归产品负责人**。Publish 前必须遵守 [`docs/RELEASING.md`](docs/RELEASING.md) 的
-  immutable releases 防呆（只能发布已有草稿，禁止新建同名 release 锁死 tag）。
-- release 正文 = 面向用户的 changelog：以该版本用户可见变更开头（对应 `CHANGELOG.md`
-  该版本段），签名、SHA-256、资产清单往后放。changelog 在提交阶段写进 `[Unreleased]`。
-- 应用内更新弹窗说明是手写文件：版本号涨了的每一端写 `release/notes/<端>/<版本>.<zh|en>.txt`，
-  合入后再触发发版。规则见 `docs/release-notes-rules.md`，步骤见 `docs/RELEASING.md`。
-
-## 索引（需要时才打开）
-
-| 要做什么 | 去哪 |
+| 要做什么 | 去哪看 |
 |---|---|
-| 开卡 | issue 模板「任务卡」 |
-| 本地命令 | `just --list` |
-| CI lane、必需检查、核心路径 | `docs/runbook/ci-lanes.md` |
-| 门开着还是关着 | `just gate-status` |
-| 真机/模拟器、配对、本机 daemon IPC | 本机 `local-state.md`（不进 git，先读它再说「做不到」） |
-| 全量回归 | `docs/runbook/full-regression-sop.md` |
-| 发版、签名、版本纪律 | `docs/RELEASING.md` |
-| 架构规则、验收抽检、自举类改动 | `docs/AGENT_PROTOCOL.md` |
-| 业务规则 | `docs/desktop/business-rules.zh-CN.md` |
-| 历史事故与教训 | `docs/lessons/` |
+| 开卡模板与本地命令全集 | `.github/ISSUE_TEMPLATE/task-card.md`、`just --list` |
+| Owner 命令、分拣与 P0–P3 矩阵、出 test 包、验收台账、V3 双轨调度 | [`docs/runbook/owner.md`](docs/runbook/owner.md)、[`docs/runbook/acceptance-sop.md`](docs/runbook/acceptance-sop.md) |
+| 发版流程（Release workflow）、分端涨号、更新说明、immutable 防呆 | [`docs/RELEASING.md`](docs/RELEASING.md)、[`docs/release-notes-rules.md`](docs/release-notes-rules.md) |
+| CI lane、必需检查名写死纪律、停用门禁留卡（`just gate-status`）、全仓扫接口 | [`docs/runbook/ci-lanes.md`](docs/runbook/ci-lanes.md) |
+| 设备锁（`tools/e3/lock`）、真机取证、本地提交钩子、本机设备状态 | [`docs/runbook/e3.md`](docs/runbook/e3.md)、[`docs/runbook/local-hooks.md`](docs/runbook/local-hooks.md)、本机 `local-state.md` |
+| 全量回归 SOP | [`docs/runbook/full-regression-sop.md`](docs/runbook/full-regression-sop.md) |
+| 适应度门禁（外联/占盘/自启例外登记） | [`docs/runbook/fitness.md`](docs/runbook/fitness.md) |
+| 架构规则、验收抽检、自举类改动协议 | [`docs/AGENT_PROTOCOL.md`](docs/AGENT_PROTOCOL.md) |
+| 桌面业务规则与历史事故教训 | [`docs/desktop/business-rules.zh-CN.md`](docs/desktop/business-rules.zh-CN.md)、`docs/lessons/` |

@@ -111,6 +111,7 @@ public final class TimelineLive: @unchecked Sendable {
     private let sleep: @Sendable (Int64) async throws -> Void
     private let logger: CoreLogger
     private let onInvalidated: @Sendable () -> Void
+    private let onAlbumsChanged: @Sendable () -> Void
     private let onFallbackTick: @Sendable () -> Void
     private let onState: @Sendable (TimelineLiveState) -> Void
 
@@ -125,6 +126,7 @@ public final class TimelineLive: @unchecked Sendable {
                 isPaired: @escaping @Sendable () -> Bool,
                 now: @escaping @Sendable () -> Int64,
                 onInvalidated: @escaping @Sendable () -> Void,
+                onAlbumsChanged: @escaping @Sendable () -> Void = {},
                 onFallbackTick: @escaping @Sendable () -> Void,
                 onState: @escaping @Sendable (TimelineLiveState) -> Void,
                 logger: CoreLogger,
@@ -133,6 +135,7 @@ public final class TimelineLive: @unchecked Sendable {
         self.isPaired = isPaired
         self.now = now
         self.onInvalidated = onInvalidated
+        self.onAlbumsChanged = onAlbumsChanged
         self.onFallbackTick = onFallbackTick
         self.onState = onState
         self.logger = logger
@@ -281,6 +284,7 @@ public final class TimelineLive: @unchecked Sendable {
                 onConnected()
             }
             if case .string("timeline.invalidated")? = fields["event"] { self.onInvalidated() }
+            if case .string("albums.changed")? = fields["event"] { self.onAlbumsChanged() }
         }
     }
 

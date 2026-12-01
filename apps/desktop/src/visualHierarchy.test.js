@@ -203,7 +203,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     handlers.clear();
   });
 
-  it("#2092 NavItem 选中态保留浅底、描边与加粗，不再渲染左侧竖条", () => {
+  it("#2092 + #2182 NavItem 选中态保留浅纸底与加粗，去掉多余 1px 内阴影与左侧竖条", () => {
     render(NavItem, { icon: HouseIcon, label: "总览", active: true });
     render(NavItem, { icon: HouseIcon, label: "照片", active: false });
 
@@ -213,10 +213,9 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(activeTokens.has("data-[active=true]:bg-paper")).toBe(true);
     expect(activeTokens.has("data-[active=true]:text-ink")).toBe(true);
     expect(activeTokens.has("data-[active=true]:font-semibold")).toBe(true);
-    expect(activeTokens.has("data-[active=true]:shadow-[inset_0_0_0_1px_var(--color-border)]")).toBe(true);
-    expect(activeTokens.has("max-[1079px]:data-[active=true]:shadow-[inset_0_0_0_1px_var(--color-border-strong)]")).toBe(true);
+    expect(Array.from(activeTokens).some((c) => c.includes("shadow-[inset"))).toBe(false);
     expect(Array.from(activeTokens).some((c) => c.includes("before:"))).toBe(false);
-    expect(activeTokens.has("focus-visible:ring-3")).toBe(true);
+    expect(activeTokens.has("focus-visible:ring-2")).toBe(true);
 
     const idleBtn = screen.getByRole("button", { name: "照片" });
     expect(idleBtn.getAttribute("aria-current")).toBeNull();
@@ -582,7 +581,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(macStep2Heading?.tagName).toBe("H2");
     expect(macStep2Heading?.getAttribute("tabindex")).toBe("-1");
     expect(tokensOf(macStep2Heading).has("outline-none")).toBe(true);
-    expect(tokensOf(macStep2Heading).has("focus-visible:ring-3")).toBe(true);
+    expect(tokensOf(macStep2Heading).has("focus-visible:ring-2")).toBe(true);
     expect(tokensOf(macStep2Heading).has("focus-visible:ring-ring")).toBe(true);
 
     cleanup();
@@ -605,7 +604,7 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(winStep2Heading?.tagName).toBe("H2");
     expect(winStep2Heading?.getAttribute("tabindex")).toBe("-1");
     expect(tokensOf(winStep2Heading).has("outline-none")).toBe(true);
-    expect(tokensOf(winStep2Heading).has("focus-visible:ring-3")).toBe(true);
+    expect(tokensOf(winStep2Heading).has("focus-visible:ring-2")).toBe(true);
     expect(tokensOf(winStep2Heading).has("focus-visible:ring-ring")).toBe(true);
   });
 
@@ -1163,6 +1162,20 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(removeCls.has("opacity-0")).toBe(true);
     expect(removeCls.has("group-hover:opacity-100")).toBe(true);
     expect(removeCls.has("focus-visible:opacity-100")).toBe(true);
-    expect(removeCls.has("focus-visible:ring-3")).toBe(true);
+    expect(removeCls.has("focus-visible:ring-2")).toBe(true);
+  });
+
+  it("#2182 照片/设备/活动记录页去掉外层大 Card 壳，保持通透画布", async () => {
+    setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
+    for (const [hash, testId] of [
+      ["#/photos", "page-photos"],
+      ["#/devices", "page-devices"],
+      ["#/log", "page-log"],
+    ]) {
+      cleanup();
+      await openApp(hash);
+      const page = screen.getByTestId(testId);
+      expect(page.querySelector('[data-slot="card"]')).toBeNull();
+    }
   });
 });

@@ -51,6 +51,21 @@ describe("Button 组件合同", () => {
     expect(compactPrimary.has("h-11")).toBe(false);
   });
 
+  it("ghost：无边框透明底、44px 高、悬停浅亚麻底", () => {
+    const cls = tokens(buttonVariants({ variant: "ghost", size: "default" }));
+    expect(cls.has("h-11")).toBe(true);
+    expect(cls.has("border-none")).toBe(true);
+    expect(cls.has("bg-transparent")).toBe(true);
+    expect(cls.has("hover:bg-linen")).toBe(true);
+  });
+
+  it("size=icon：44x44 方形等高图标按钮（与 primary/secondary/Select 齐平）", () => {
+    const cls = tokens(buttonVariants({ variant: "ghost", size: "icon" }));
+    expect(cls.has("h-11")).toBe(true);
+    expect(cls.has("w-11")).toBe(true);
+    expect(cls.has("p-0")).toBe(true);
+  });
+
   it("默认 variant 是 primary，不是 shadcn 原装的 default", () => {
     const cls = tokens(buttonVariants({}));
     expect(cls.has("bg-primary")).toBe(true);

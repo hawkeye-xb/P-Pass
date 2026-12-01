@@ -8,7 +8,8 @@ import XCTest
 final class SingleTransferStatusTests: XCTestCase {
     func testSettingsGroupsAreFixedAndInOrder() {
         XCTAssertEqual(SettingsLayout.sections, [.backup, .selection, .conditions])
-        XCTAssertEqual(SettingsLayout.conditionRows, [.wifi, .notifications, .cache, .more])
+        XCTAssertEqual(SettingsLayout.conditionRows, [.wifi, .notifications, .more])
+        XCTAssertEqual(SettingsLayout.moreRows, [.storage, .cache, .version, .about])
         XCTAssertNil(SettingsLayout.Group.backup.headerKey)
         XCTAssertEqual(SettingsLayout.Group.selection.headerKey, "settings_section_single_transfer")
         XCTAssertEqual(SettingsLayout.Group.conditions.headerKey, "settings_section_preferences")
