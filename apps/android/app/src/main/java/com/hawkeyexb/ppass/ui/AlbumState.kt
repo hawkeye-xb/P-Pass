@@ -79,7 +79,7 @@ internal fun mergeSourceAlbumItems(
     return if (extras.isEmpty()) serverItems else serverItems + extras
 }
 
-/** 查找与某个「我的相册」条目同来源名的本地镜像（用于过渡期服务端缺旧图时按 hash 补差）。 */
+/** 查找与某个「我的相册」条目匹配的本地镜像（优先按稳定 albumId 匹配；服务端条目按同名聚合全部 bucket 避免同名目录互相覆盖）。 */
 internal fun findMatchingLocalMirror(
     album: AlbumSummary,
     localMirrors: List<LocalSourceAlbumMirror>,
@@ -92,7 +92,17 @@ internal fun findMatchingLocalMirror(
         .map { it.lowercase() }
         .toSet()
     if (keys.isEmpty()) return null
-    return localMirrors.firstOrNull { it.name.trim().lowercase() in keys }
+    val matched = localMirrors.filter { it.name.trim().lowercase() in keys }
+    if (matched.isEmpty()) return null
+    if (matched.size == 1) return matched.first()
+    val mergedHashes = matched.flatMap { it.confirmedHashes }.distinct()
+    val first = matched.first()
+    return LocalSourceAlbumMirror(
+        bucketId = first.bucketId,
+        name = first.name,
+        confirmedHashes = mergedHashes,
+        coverHash = matched.firstNotNullOfOrNull { it.coverHash } ?: mergedHashes.firstOrNull(),
+    )
 }
 
 /** 相册页两个主区块：公共相册（家庭共享）与我的相册（本机来源映射）。 */
@@ -105,8 +115,8 @@ internal data class AlbumSections(
  * 将 `album.list` 结果拆分为「公共相册」与「我的相册」：
  * - 公共相册：`kind == "shared"`，按最近更新时间倒序；
  * - 我的相册：`kind == "source"` 且属于当前设备（或 `ownerDevice == null` 兜底），
- *   并与 [localMirrors] 按来源名合并：服务端已有同名相册时保留服务端条目并按本地已确认数取大值/补齐空封面，
- *   服务端缺失时补齐本机已选备份范围的镜像相册，按名称排序。
+ *   并与 [localMirrors] 按来源名合并：服务端已有同名相册时保留服务端条目并汇总同来源名全部本地镜像的已确认数/空封面，
+ *   服务端缺失时保留各 bucketId 对应的本地镜像（同名不同目录不会互相覆盖），按名称排序。
  */
 internal fun partitionAlbums(
     albums: List<AlbumSummary>,
@@ -118,7 +128,7 @@ internal fun partitionAlbums(
         .sortedWith(compareByDescending<AlbumSummary> { it.updatedAt }.thenBy { it.albumId })
     val mirrorsByKey = localMirrors
         .filter { it.name.trim().isNotEmpty() }
-        .associateBy { it.name.trim().lowercase() }
+        .groupBy { it.name.trim().lowercase() }
     val matchedMirrorKeys = HashSet<String>()
     val serverMine = albums
         .filter { album ->
@@ -129,16 +139,17 @@ internal fun partitionAlbums(
             val keys = listOfNotNull(album.sourceKey?.trim(), album.name.trim())
                 .filter { it.isNotEmpty() }
                 .map { it.lowercase() }
-            val mirror = keys.firstNotNullOfOrNull { k ->
+            val matched = keys.firstNotNullOfOrNull { k ->
                 mirrorsByKey[k]?.also { matchedMirrorKeys.add(k) }
             }
-            if (mirror == null) {
+            if (matched.isNullOrEmpty()) {
                 album
             } else {
-                val mergedCount = maxOf(album.itemCount, mirror.confirmedHashes.size.toLong())
+                val combinedHashes = matched.flatMap { it.confirmedHashes }.distinct()
+                val mergedCount = maxOf(album.itemCount, combinedHashes.size.toLong())
                 val mergedCover = album.coverHash?.takeIf { it.isNotBlank() }
-                    ?: mirror.coverHash
-                    ?: mirror.confirmedHashes.firstOrNull()
+                    ?: matched.firstNotNullOfOrNull { it.coverHash }
+                    ?: combinedHashes.firstOrNull()
                 album.copy(itemCount = mergedCount, coverHash = mergedCover)
             }
         }

@@ -131,28 +131,65 @@ class AlbumsAndBatchStateTest {
 
     @Test
     fun settings_cache_row_lives_in_more_page_not_main_conditions_list() {
+        val mainWithCache = SettingsLayout.mainConditionRowIds(hasCache = true)
+        val moreWithCache = SettingsLayout.moreRowIds(hasCache = true, hasUpdate = true)
+        val moreWithoutCache = SettingsLayout.moreRowIds(hasCache = false, hasUpdate = false)
+
         assertFalse(
-            "主设置条件列表不得直接放清理缓存行",
-            SettingsLayout.conditionRows.any { it.name.contains("CACHE", ignoreCase = true) },
+            "主设置条件列表不得出现清理缓存行",
+            SettingsLayout.SettingsRowId.PREVIEW_CACHE in mainWithCache,
         )
         assertEquals(
             listOf(
-                SettingsLayout.More.STORAGE_COMPUTER,
-                SettingsLayout.More.PREVIEW_CACHE,
-                SettingsLayout.More.VERSION,
-                SettingsLayout.More.ABOUT,
-                SettingsLayout.More.CHECK_UPDATE,
+                SettingsLayout.SettingsRowId.WIFI,
+                SettingsLayout.SettingsRowId.NOTIFICATIONS,
+                SettingsLayout.SettingsRowId.MORE,
             ),
-            SettingsLayout.moreRows(hasCache = true, hasUpdate = true),
+            mainWithCache,
         )
         assertEquals(
             listOf(
-                SettingsLayout.More.STORAGE_COMPUTER,
-                SettingsLayout.More.VERSION,
-                SettingsLayout.More.ABOUT,
+                SettingsLayout.SettingsRowId.STORAGE_COMPUTER,
+                SettingsLayout.SettingsRowId.PREVIEW_CACHE,
+                SettingsLayout.SettingsRowId.VERSION,
+                SettingsLayout.SettingsRowId.ABOUT,
+                SettingsLayout.SettingsRowId.CHECK_UPDATE,
             ),
-            SettingsLayout.moreRows(hasCache = false, hasUpdate = false),
+            moreWithCache,
         )
+        assertEquals(
+            listOf(
+                SettingsLayout.SettingsRowId.STORAGE_COMPUTER,
+                SettingsLayout.SettingsRowId.VERSION,
+                SettingsLayout.SettingsRowId.ABOUT,
+            ),
+            moreWithoutCache,
+        )
+    }
+
+    @Test
+    fun duplicate_named_local_mirrors_are_not_lost_and_aggregate_into_server_source_album() {
+        val cam1 = LocalSourceAlbumMirror(bucketId = 101L, name = "Camera", confirmedHashes = listOf("h1"), coverHash = "h1")
+        val cam2 = LocalSourceAlbumMirror(bucketId = 102L, name = "Camera", confirmedHashes = listOf("h2", "h3"), coverHash = "h2")
+        val noServer = partitionAlbums(albums = emptyList(), localNodeId = me, localMirrors = listOf(cam1, cam2))
+        assertEquals(2, noServer.mine.size)
+        assertEquals(listOf("local-mirror:101", "local-mirror:102"), noServer.mine.map { it.albumId })
+
+        val srvCam = AlbumSummary(
+            albumId = "srv-cam",
+            kind = ALBUM_KIND_SOURCE,
+            ownerDevice = me,
+            sourceKey = "Camera",
+            name = "Camera",
+            coverHash = null,
+            itemCount = 1L,
+        )
+        val withServer = partitionAlbums(albums = listOf(srvCam), localNodeId = me, localMirrors = listOf(cam1, cam2))
+        assertEquals(1, withServer.mine.size)
+        assertEquals(3L, withServer.mine[0].itemCount)
+        assertEquals("h1", withServer.mine[0].coverHash)
+        val matched = findMatchingLocalMirror(withServer.mine[0], listOf(cam1, cam2))
+        assertEquals(listOf("h1", "h2", "h3"), matched?.confirmedHashes)
     }
 
     @Test
