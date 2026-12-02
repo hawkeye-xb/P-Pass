@@ -14,11 +14,14 @@
   import ZoomInIcon from "@lucide/svelte/icons/zoom-in";
   import ZoomOutIcon from "@lucide/svelte/icons/zoom-out";
   import { createImageViewer } from "./viewerImage.js";
+  import VideoControlBar from "./VideoControlBar.svelte";
   import {
+    clampSeekTime,
     handleVideoError,
     handleVideoLoadedMetadata,
     loadVideoThumbnail,
     loadVideoViewer,
+    normalizeVolume,
   } from "./viewerVideo.js";
   import {
     createViewerZoom,
@@ -55,6 +58,15 @@
   let viewerOriginalPath = $state(null);
   let viewerSourceDevices = $state(null);
   let viewerVideoSrc = $state(null);
+  let viewerVideoEl = $state(null);
+  let viewerCloseBtnEl = $state(null);
+  let videoPlayBtnEl = $state(null);
+  let videoPlaying = $state(false);
+  let videoCurrentTime = $state(0);
+  let videoDuration = $state(0);
+  let videoMuted = $state(true);
+  let videoVolume = $state(1);
+  let lastNonZeroVolume = 1;
   let viewerFailed = $state(false);
   let viewerVideoGen = 0;
   let viewerVideoToken = $state(null);
@@ -119,6 +131,9 @@
     } else if (action === "reset" && viewerZoom) {
       event.preventDefault();
       viewerZoom.reset();
+    } else if (action === "toggle-play" && viewerVideoSrc) {
+      event.preventDefault();
+      if (!event.repeat) toggleVideoPlay();
     }
   }
 
@@ -131,11 +146,21 @@
     viewerSourceDevices = null;
     viewerZoomScale = VIEWER_MIN_SCALE;
     viewerVideoSrc = null;
+    viewerVideoEl = null;
     viewerVideoToken = null;
+    videoPlaying = false;
+    videoCurrentTime = 0;
+    videoDuration =
+      typeof v?.duration_ms === "number" && Number.isFinite(v.duration_ms) && v.duration_ms > 0
+        ? v.duration_ms / 1000
+        : 0;
     viewerFailed = false;
     menuOpen = false;
     if (!v) {
       detailsOpen = false;
+      videoMuted = true;
+      videoVolume = 1;
+      lastNonZeroVolume = 1;
       return;
     }
     let cancelled = false;
@@ -217,11 +242,144 @@
     };
   });
 
+  $effect(() => {
+    const el = viewerVideoEl;
+    if (!el) return;
+    el.muted = videoMuted;
+    el.volume = videoVolume;
+  });
+
+  $effect(() => {
+    const playBtn = videoPlayBtnEl;
+    if (!viewerVideoSrc || !playBtn || suspended || menuOpen) return;
+    const active = document.activeElement;
+    if (active === viewerCloseBtnEl || active?.getAttribute?.("role") === "dialog") {
+      playBtn.focus();
+    }
+  });
+
+  function toggleVideoPlay() {
+    const el = viewerVideoEl;
+    if (!el || !viewerVideoSrc) return;
+    if (videoPlaying && !el.ended) {
+      try {
+        el.pause?.();
+      } catch {
+        // 不可用媒体上下文下忽略
+      }
+      videoPlaying = false;
+      return;
+    }
+    if (el.ended) {
+      el.currentTime = 0;
+      videoCurrentTime = 0;
+    }
+    try {
+      const res = el.play?.();
+      videoPlaying = true;
+      if (res && typeof res.catch === "function") {
+        res.catch(() => {
+          videoPlaying = !el.paused && !el.ended;
+        });
+      }
+    } catch {
+      videoPlaying = !el.paused && !el.ended;
+    }
+  }
+
+  function seekVideo(nextSeconds) {
+    const el = viewerVideoEl;
+    const clamped = clampSeekTime(nextSeconds, videoDuration);
+    videoCurrentTime = clamped;
+    if (el && Number.isFinite(clamped)) {
+      try {
+        el.currentTime = clamped;
+      } catch {
+        // 媒体尚未就绪时保留目标时间状态
+      }
+    }
+  }
+
+  function toggleVideoMute() {
+    const el = viewerVideoEl;
+    if (videoMuted || videoVolume <= 0) {
+      const restored = lastNonZeroVolume > 0 ? lastNonZeroVolume : 1;
+      videoVolume = restored;
+      videoMuted = false;
+    } else {
+      if (videoVolume > 0) lastNonZeroVolume = videoVolume;
+      videoMuted = true;
+    }
+    if (el) {
+      el.volume = videoVolume;
+      el.muted = videoMuted;
+    }
+  }
+
+  function setVideoVolume(rawValue) {
+    const el = viewerVideoEl;
+    const next = normalizeVolume(rawValue);
+    videoVolume = next;
+    if (next > 0) {
+      lastNonZeroVolume = next;
+      videoMuted = false;
+    } else {
+      videoMuted = true;
+    }
+    if (el) {
+      el.volume = videoVolume;
+      el.muted = videoMuted;
+    }
+  }
+
+  function onVideoDurationChange(event) {
+    const el = event?.currentTarget;
+    if (el && Number.isFinite(el.duration) && el.duration > 0) {
+      videoDuration = el.duration;
+    }
+  }
+
+  function onVideoTimeUpdate(event) {
+    const el = event?.currentTarget;
+    if (el && Number.isFinite(el.currentTime)) {
+      videoCurrentTime = el.currentTime;
+    }
+  }
+
+  function onVideoPlay() {
+    videoPlaying = true;
+  }
+
+  function onVideoPause() {
+    videoPlaying = false;
+  }
+
+  function onVideoEnded(event) {
+    const el = event?.currentTarget;
+    videoPlaying = false;
+    if (el && Number.isFinite(el.duration) && el.duration > 0) {
+      videoDuration = el.duration;
+      videoCurrentTime = el.duration;
+    }
+  }
+
+  function onVideoVolumeChange(event) {
+    const el = event?.currentTarget;
+    if (!el) return;
+    videoMuted = Boolean(el.muted);
+    if (Number.isFinite(el.volume)) {
+      videoVolume = normalizeVolume(el.volume);
+      if (videoVolume > 0) lastNonZeroVolume = videoVolume;
+    }
+  }
+
   function applyVideoFallbackOutcome(out) {
     if (out === "ignored" || out.kind !== "applied") return;
     const r = out.result;
     if (r.kind === "thumb") {
       viewerVideoSrc = null;
+      viewerVideoEl = null;
+      videoPlaying = false;
       viewerSrc = r.src;
     } else {
       viewerFailed = true;
@@ -251,6 +409,9 @@
 
   async function onVideoLoadedMetadata(event) {
     const el = event?.currentTarget;
+    if (el && Number.isFinite(el.duration) && el.duration > 0) {
+      videoDuration = el.duration;
+    }
     const token = readVideoToken(el);
     if (!token) return;
     const isActive = () =>
@@ -283,6 +444,7 @@
       class="inline-flex size-11 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-paper transition-colors outline-none hover:bg-white/15 focus-visible:ring-2 focus-visible:ring-paper"
       aria-label={t("ui.close")}
       title={t("ui.close")}
+      bind:this={viewerCloseBtnEl}
       onclick={() => onClose?.()}
     >
       <ArrowLeftIcon class="size-5" aria-hidden="true" />
@@ -412,18 +574,47 @@
     >
       {#if viewerVideoSrc}
         <!-- {#key viewerVideoToken.gen} 确保每次打开换新 DOM，使旧元素异步错误保持旧代快照。 -->
-        {#key viewerVideoToken.gen}
-          <video
-            class="max-h-full max-w-full outline-none"
-            src={viewerVideoSrc}
-            controls
-            muted
-            data-video-gen={viewerVideoToken.gen}
-            data-video-hash={viewerVideoToken.hash}
-            onloadedmetadata={onVideoLoadedMetadata}
-            onerror={onVideoError}
-          ></video>
-        {/key}
+        <!-- 视频主体与轻量底部播控条纵向分排，移除原生 controls 避免 hover 整屏压暗遮罩。 -->
+        <div
+          class="flex h-full w-full flex-col items-center justify-center gap-3"
+          data-testid="photo-viewer-video-layout"
+        >
+          <div class="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
+            {#key viewerVideoToken.gen}
+              <!-- svelte-ignore a11y_media_has_caption -->
+              <video
+                class="max-h-full max-w-full cursor-pointer outline-none"
+                src={viewerVideoSrc}
+                playsinline
+                muted={videoMuted}
+                data-video-gen={viewerVideoToken.gen}
+                data-video-hash={viewerVideoToken.hash}
+                bind:this={viewerVideoEl}
+                onclick={toggleVideoPlay}
+                onloadedmetadata={onVideoLoadedMetadata}
+                ondurationchange={onVideoDurationChange}
+                ontimeupdate={onVideoTimeUpdate}
+                onplay={onVideoPlay}
+                onpause={onVideoPause}
+                onended={onVideoEnded}
+                onvolumechange={onVideoVolumeChange}
+                onerror={onVideoError}
+              ></video>
+            {/key}
+          </div>
+          <VideoControlBar
+            playing={videoPlaying}
+            currentTime={videoCurrentTime}
+            duration={videoDuration}
+            muted={videoMuted}
+            volume={videoVolume}
+            bind:playButtonEl={videoPlayBtnEl}
+            onTogglePlay={toggleVideoPlay}
+            onSeek={seekVideo}
+            onToggleMute={toggleVideoMute}
+            onVolumeChange={setVideoVolume}
+          />
+        </div>
       {:else if imageFrame?.src}
         {#key imageFrame}
           {@const frame = imageFrame}
