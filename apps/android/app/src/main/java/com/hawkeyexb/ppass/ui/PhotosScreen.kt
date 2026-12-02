@@ -1009,80 +1009,79 @@ private fun PhotoViewer(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(PPColor.SurfaceDark)) {
-        androidx.compose.material3.ProvideTextStyle(
-            androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
-        ) {
-        Column(Modifier.fillMaxSize().padding(16.dp)) {
+    androidx.compose.material3.ProvideTextStyle(
+        androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
+    ) {
         val chromeSpec = viewerChromeSpecOf(busy = busy)
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = stringResource(chromeSpec.closeDescriptionRes),
-                    tint = PPColor.Paper,
-                )
-            }
-            dimensionsText(asset.width, asset.height)?.let {
+        ViewerStageScaffold(
+            stageTopGapDp = 8,
+            topChrome = {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onClose) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(chromeSpec.closeDescriptionRes),
+                            tint = PPColor.Paper,
+                        )
+                    }
+                    dimensionsText(asset.width, asset.height)?.let {
+                        Text(
+                            it, fontSize = 14.sp,
+                            color = PPColor.PaperDim, modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
                 Text(
-                    it, fontSize = 14.sp,
-                    color = PPColor.PaperDim, modifier = Modifier.padding(10.dp),
+                    attributionText(isMine, asset.takenAt),
+                    fontSize = 13.sp, color = PPColor.PaperDim,
+                    modifier = Modifier.padding(horizontal = 10.dp),
                 )
-            }
-        }
-        Text(
-            attributionText(isMine, asset.takenAt),
-            fontSize = 13.sp, color = PPColor.PaperDim,
-            modifier = Modifier.padding(horizontal = 10.dp),
+                ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
+            },
+            stage = {
+                val b = bmp
+                if (b != null) {
+                    Image(
+                        bitmap = b.asImageBitmap(), contentDescription = null,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { translationY = pullDownPx }
+                            .then(pullToDismissModifier)
+                            .zoomable(zoomableState),
+                        contentScale = ContentScale.Fit,
+                    )
+                } else {
+                    Text(
+                        stringResource(if (previewMissing) R.string.preview_unavailable else R.string.photos_loading),
+                        color = PPColor.PaperDim, fontSize = 16.sp,
+                    )
+                }
+            },
+            bottomChrome = {
+                notice?.let { ViewerNoticeText(it) }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    ViewerAction(
+                        label = stringResource(R.string.save_to_gallery),
+                        enabled = chromeSpec.actionsEnabled,
+                        onClick = { runAssetAction(ViewerOp.Save) },
+                        modifier = Modifier.weight(1f),
+                    )
+                    ViewerAction(
+                        label = stringResource(R.string.share),
+                        enabled = chromeSpec.actionsEnabled,
+                        onClick = { runAssetAction(ViewerOp.Share) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            },
         )
-        ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
-        Spacer(Modifier.height(8.dp))
-        Box(
-            Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(20.dp)),
-            contentAlignment = Alignment.Center,
-        ) {
-            val b = bmp
-            if (b != null) {
-                Image(
-                    bitmap = b.asImageBitmap(), contentDescription = null,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer { translationY = pullDownPx }
-                        .then(pullToDismissModifier)
-                        .zoomable(zoomableState),
-                    contentScale = ContentScale.Fit,
-                )
-            } else {
-                Text(
-                    stringResource(if (previewMissing) R.string.preview_unavailable else R.string.photos_loading),
-                    color = PPColor.PaperDim, fontSize = 16.sp,
-                )
-            }
-        }
-        notice?.let { ViewerNoticeText(it) }
-        Row(
-            Modifier.fillMaxWidth().padding(top = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            ViewerAction(
-                label = stringResource(R.string.save_to_gallery),
-                enabled = chromeSpec.actionsEnabled,
-                onClick = { runAssetAction(ViewerOp.Save) },
-                modifier = Modifier.weight(1f),
-            )
-            ViewerAction(
-                label = stringResource(R.string.share),
-                enabled = chromeSpec.actionsEnabled,
-                onClick = { runAssetAction(ViewerOp.Share) },
-                modifier = Modifier.weight(1f),
-            )
-        }
-        }
-        }
     }
 }
 

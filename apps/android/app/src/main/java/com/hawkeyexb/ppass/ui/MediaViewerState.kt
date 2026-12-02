@@ -38,3 +38,22 @@ internal data class ViewerChromeSpec(
 
 internal fun viewerChromeSpecOf(busy: Boolean): ViewerChromeSpec =
     ViewerChromeSpec(actionsEnabled = !busy)
+
+/**
+ * 查看器画幅布局规格（#2256）：顶栏、归因/元信息与底部操作栏保留 16dp 水平边距，
+ * 中间视频播放器 / 封面 / 大图舞台左右贴边（0dp）撑满可用宽度，不对全幅画面做圆角裁切。
+ */
+internal data class ViewerStageLayoutSpec(
+    val chromeHorizontalPaddingDp: Int = 16,
+    val chromeVerticalPaddingDp: Int = 16,
+    val stageHorizontalPaddingDp: Int = 0,
+    val stageCornerRadiusDp: Int = 0,
+) {
+    fun stageWidthDp(containerWidthDp: Int): Int =
+        (containerWidthDp - stageHorizontalPaddingDp * 2).coerceAtLeast(0)
+
+    fun chromeWidthDp(containerWidthDp: Int): Int =
+        (containerWidthDp - chromeHorizontalPaddingDp * 2).coerceAtLeast(0)
+}
+
+internal val VIEWER_STAGE_LAYOUT = ViewerStageLayoutSpec()

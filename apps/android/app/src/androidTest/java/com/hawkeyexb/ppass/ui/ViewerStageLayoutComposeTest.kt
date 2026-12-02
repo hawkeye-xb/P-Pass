@@ -1,0 +1,136 @@
+package com.hawkeyexb.ppass.ui
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.hawkeyexb.ppass.R
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+
+/**
+ * #2256：真实 Compose 布局测试，验证查看器公共骨架 `ViewerStageScaffold` 在 390×844 竖屏下：
+ * 1. 中间视频/封面舞台（`viewer_media_stage`）左右贴边撑满全宽（left = 0dp, right = 390dp）；
+ * 2. 顶部返回/分享栏与底部保存/分享操作栏各自保持 16dp 水平安全边距（left = 16dp, right = 374dp）；
+ * 3. 播放、保存、分享与返回控件真实可见。
+ *
+ * 反证：若将 `ViewerStageScaffold` 退回旧版外层 `Column(Modifier.fillMaxSize().padding(16.dp))`，
+ * `viewer_media_stage` 的 left 会变成 16.dp、right 会变成 374.dp（宽 358.dp），下方宽度与贴边断言必红。
+ */
+@RunWith(AndroidJUnit4::class)
+class ViewerStageLayoutComposeTest {
+
+    @get:Rule
+    val compose = createComposeRule()
+
+    private val ctx get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun videoStageFillsFullWidthWhileTopAndBottomChromeKeep16DpMargin() {
+        val portraitCover = Bitmap.createBitmap(90, 160, Bitmap.Config.ARGB_8888)
+        val sizeLabel = "12 MB"
+
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(390.dp).height(844.dp)) {
+                    ViewerStageScaffold(
+                        topChrome = {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(onClick = {}) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = stringResource(R.string.back),
+                                        tint = PPColor.Paper,
+                                    )
+                                }
+                                IconButton(onClick = {}) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Share,
+                                        contentDescription = stringResource(R.string.share),
+                                        tint = PPColor.Paper,
+                                    )
+                                }
+                            }
+                        },
+                        stage = {
+                            VideoCover(
+                                cover = portraitCover,
+                                sizeLabel = sizeLabel,
+                                notice = null,
+                                onPlay = {},
+                            )
+                        },
+                        bottomChrome = {
+                            Row(
+                                Modifier.fillMaxWidth().padding(top = 10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                ViewerAction(
+                                    label = stringResource(R.string.save_to_gallery),
+                                    enabled = true,
+                                    onClick = {},
+                                    modifier = Modifier.weight(1f),
+                                )
+                                ViewerAction(
+                                    label = stringResource(R.string.share),
+                                    enabled = true,
+                                    onClick = {},
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        val stageBounds = compose.onNodeWithTag("viewer_media_stage").getBoundsInRoot()
+        val topBounds = compose.onNodeWithTag("viewer_top_chrome").getBoundsInRoot()
+        val bottomBounds = compose.onNodeWithTag("viewer_bottom_chrome").getBoundsInRoot()
+
+        assertEquals("视频/封面舞台左侧必须贴边（0dp）", 0f, stageBounds.left.value, 0.5f)
+        assertEquals("视频/封面舞台右侧必须贴边（390dp）", 390f, stageBounds.right.value, 0.5f)
+        assertEquals("视频/封面舞台宽度必须撑满 390dp", 390f, stageBounds.width.value, 0.5f)
+        assertTrue("竖屏视频舞台高度应大于 600dp，实测 ${stageBounds.height}", stageBounds.height > 600.dp)
+
+        assertEquals("顶栏左侧必须保持 16dp 边距", 16f, topBounds.left.value, 0.5f)
+        assertEquals("顶栏右侧必须保持 16dp 边距（374dp）", 374f, topBounds.right.value, 0.5f)
+        assertEquals("底栏左侧必须保持 16dp 边距", 16f, bottomBounds.left.value, 0.5f)
+        assertEquals("底栏右侧必须保持 16dp 边距（374dp）", 374f, bottomBounds.right.value, 0.5f)
+
+        compose.onNodeWithContentDescription(ctx.getString(R.string.back)).assertIsDisplayed()
+        compose.onNodeWithText(ctx.getString(R.string.video_play_size, sizeLabel)).assertIsDisplayed()
+        compose.onNodeWithText(ctx.getString(R.string.save_to_gallery)).assertIsDisplayed()
+        compose.onNodeWithText(ctx.getString(R.string.share)).assertIsDisplayed()
+    }
+}

@@ -70,6 +70,7 @@ struct MediaViewer: View {
         PageViewer(count: session.items.count, state: state) { i in
             AnyView(PageSlot(state: state, index: i, item: session.items[i], timeline: timeline))
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .offset(y: dragY)
         .opacity(1 - min(dragY / 400, 0.5))
         .simultaneousGesture(
@@ -315,21 +316,27 @@ private struct ViewerPage: View {
     }
 }
 
-private struct VideoCover: View {
+struct VideoCover: View {
     let image: UIImage?
     let bytes: Int64?
     let notice: String?
     let onPlay: () -> Void
 
+    static func playLabel(bytes: Int64?) -> String {
+        L.f("video_play_size", ByteCountFormatter.string(fromByteCount: max(bytes ?? 0, 0), countStyle: .file))
+    }
+
     var body: some View {
         ZStack {
             if let image {
-                Image(uiImage: image).resizable().scaledToFit()
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             VStack(spacing: 12) {
                 Button(action: onPlay) {
-                    Label(L.f("video_play_size", ByteCountFormatter.string(fromByteCount: max(bytes ?? 0, 0), countStyle: .file)),
-                          systemImage: "play.fill")
+                    Label(Self.playLabel(bytes: bytes), systemImage: "play.fill")
                         .frame(minHeight: PPSize.tapMin)
                 }
                 .buttonStyle(PPChipButtonStyle())
@@ -341,19 +348,55 @@ private struct VideoCover: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-/// 系统播放器；播放器实例只建一次（直接在 body 里 `AVPlayer(url:)` 会在每次刷新时重建）。
-private struct InlineVideo: View {
+/// 系统播放器；播放器实例只建一次（直接在 body 里 `AVPlayer(url:)` 会在每次刷新时重建），
+/// 显式使用 `.resizeAspect` 铺满可用画幅，避免竖屏视频被限制在固定横框内。
+struct InlineVideo: View {
     let url: URL
     @State private var player: AVPlayer?
 
     var body: some View {
-        VideoPlayer(player: player)
-            .aspectRatio(4 / 3, contentMode: .fit)
-            .onAppear { if player == nil { player = AVPlayer(url: url) }; player?.play() }
+        InlinePlayerController(player: player)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onAppear {
+                if player == nil { player = AVPlayer(url: url) }
+                player?.play()
+            }
+            .onChange(of: url) { newURL in
+                player?.pause()
+                let next = AVPlayer(url: newURL)
+                player = next
+                next.play()
+            }
             .onDisappear { player?.pause() }
+    }
+}
+
+private struct InlinePlayerController: UIViewControllerRepresentable {
+    let player: AVPlayer?
+
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
+        let controller = AVPlayerViewController()
+        controller.videoGravity = .resizeAspect
+        controller.showsPlaybackControls = true
+        controller.view.backgroundColor = .clear
+        controller.player = player
+        return controller
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        controller.videoGravity = .resizeAspect
+        if controller.player !== player {
+            controller.player = player
+        }
+    }
+
+    static func dismantleUIViewController(_ controller: AVPlayerViewController, coordinator: ()) {
+        controller.player?.pause()
+        controller.player = nil
     }
 }
 
@@ -368,7 +411,7 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-private struct ZoomableImage: UIViewRepresentable {
+struct ZoomableImage: UIViewRepresentable {
     let image: UIImage
     var onZoom: (Bool) -> Void
 

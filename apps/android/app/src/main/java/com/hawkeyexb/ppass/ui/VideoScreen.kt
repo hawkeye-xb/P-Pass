@@ -15,7 +15,9 @@ import androidx.compose.ui.layout.ContentScale
 import com.hawkeyexb.ppass.proto.ThumbSize
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -41,6 +43,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -50,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
@@ -169,8 +173,8 @@ internal fun VideoScreen(
     }
 
     // 整屏底色与系统栏 appearance 由外层 TwoTabs 唯一顶层 PPScreen 控制，不再嵌套 PPScreen。
-    Box(Modifier.fillMaxSize().background(PPColor.SurfaceDark)) {
-        Column(Modifier.fillMaxSize().padding(16.dp)) {
+    ViewerStageScaffold(
+        topChrome = {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -203,27 +207,25 @@ internal fun VideoScreen(
                 modifier = Modifier.padding(horizontal = 10.dp),
             )
             ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
-            // Column 里用 weight(1f) 占位，避免 fillMaxSize 把底部操作按钮顶出屏幕。
-            Box(
-                Modifier.fillMaxWidth().weight(1f),
-                contentAlignment = Alignment.Center,
-            ) {
-                when (val s = state) {
-                    is VideoPhase.Fetching -> VideoFetchingStatus(s.percent)
-                    // ExoPlayer 生命周期绑定在 DisposableEffect 上，退出或切换时立即 release。
-                    is VideoPhase.Ready -> VideoPlayer(s.source)
-                    else -> VideoCover(
-                        cover = cover,
-                        sizeLabel = Formatter.formatShortFileSize(context, asset.bytes.coerceAtLeast(0)),
-                        notice = when (s) {
-                            VideoPhase.NoRoom -> stringResource(R.string.video_no_space)
-                            VideoPhase.Failed -> stringResource(R.string.video_failed)
-                            else -> null
-                        },
-                        onPlay = { scope.launch { playback.play() } },
-                    )
-                }
+        },
+        stage = {
+            when (val s = state) {
+                is VideoPhase.Fetching -> VideoFetchingStatus(s.percent)
+                // ExoPlayer 生命周期绑定在 DisposableEffect 上，退出或切换时立即 release。
+                is VideoPhase.Ready -> VideoPlayer(s.source)
+                else -> VideoCover(
+                    cover = cover,
+                    sizeLabel = Formatter.formatShortFileSize(context, asset.bytes.coerceAtLeast(0)),
+                    notice = when (s) {
+                        VideoPhase.NoRoom -> stringResource(R.string.video_no_space)
+                        VideoPhase.Failed -> stringResource(R.string.video_failed)
+                        else -> null
+                    },
+                    onPlay = { scope.launch { playback.play() } },
+                )
             }
+        },
+        bottomChrome = {
             notice?.let { ViewerNoticeText(it) }
             Row(
                 Modifier.fillMaxWidth().padding(top = 10.dp),
@@ -242,6 +244,51 @@ internal fun VideoScreen(
                     modifier = Modifier.weight(1f),
                 )
             }
+        },
+    )
+}
+
+/**
+ * 媒体查看器公共画幅骨架（视频页与照片页共用）：
+ * 顶栏/元信息与底部操作栏各保持 `16.dp` 水平安全边距，中间媒体舞台左右贴边（`0.dp`）撑满全宽。
+ */
+@Composable
+internal fun ViewerStageScaffold(
+    topChrome: @Composable ColumnScope.() -> Unit,
+    stage: @Composable BoxScope.() -> Unit,
+    bottomChrome: @Composable ColumnScope.() -> Unit,
+    spec: ViewerStageLayoutSpec = VIEWER_STAGE_LAYOUT,
+    stageTopGapDp: Int = 0,
+) {
+    Box(Modifier.fillMaxSize().background(PPColor.SurfaceDark)) {
+        Column(Modifier.fillMaxSize().padding(vertical = spec.chromeVerticalPaddingDp.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = spec.chromeHorizontalPaddingDp.dp)
+                    .testTag("viewer_top_chrome"),
+                content = topChrome,
+            )
+            if (stageTopGapDp > 0) {
+                Spacer(Modifier.height(stageTopGapDp.dp))
+            }
+            // Column 里用 weight(1f) 占位，避免 fillMaxSize 把底部操作按钮顶出屏幕；舞台按 spec 贴边撑满可用宽。
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(horizontal = spec.stageHorizontalPaddingDp.dp)
+                    .testTag("viewer_media_stage"),
+                contentAlignment = Alignment.Center,
+                content = stage,
+            )
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = spec.chromeHorizontalPaddingDp.dp)
+                    .testTag("viewer_bottom_chrome"),
+                content = bottomChrome,
+            )
         }
     }
 }
@@ -303,6 +350,7 @@ internal fun VideoCover(cover: Bitmap?, sizeLabel: String, notice: String?, onPl
 }
 
 /** Media3 播放器：支持本机 URI 直读与缓存文件，通过 DisposableEffect 绑定组合生命周期立即释放。 */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 private fun VideoPlayer(source: VideoSource) {
     val context = LocalContext.current
@@ -327,9 +375,13 @@ private fun VideoPlayer(source: VideoSource) {
         factory = { ctx ->
             PlayerView(ctx).apply {
                 useController = true // 播放/暂停/进度条/seek/错误态
+                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                 this.player = player
             }
         },
-        update = { it.player = player },
+        update = {
+            it.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            it.player = player
+        },
     )
 }
