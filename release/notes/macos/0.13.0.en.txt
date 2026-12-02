@@ -1,0 +1,3 @@
+Albums nav & dark zoom viewer with 1440 previews (RAW/HEIC).
+Batch shared-album edits, blur placeholders & source info.
+Auto-restarts service on upgrade, compact UI & security.
