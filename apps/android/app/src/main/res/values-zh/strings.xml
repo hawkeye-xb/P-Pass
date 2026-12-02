@@ -321,4 +321,6 @@
     <string name="source_selected">已选择</string>
     <string name="source_unselected">未选择</string>
     <string name="source_more_actions">更多操作</string>
+    <!-- #2253 (D#2243): 我的相册来源只读提示，Android/iOS 共用 -->
+    <string name="albums_mine_readonly_hint">按手机备份范围自动生成，增删请到备份范围调整</string>
 </resources>

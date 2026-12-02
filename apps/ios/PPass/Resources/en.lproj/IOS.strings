@@ -123,7 +123,6 @@
 "albums_op_failed" = "Action failed. Please try again.";
 "albums_added_notice" = "Added %ld items to album";
 "albums_removed_notice" = "Removed %ld items from album";
-"albums_mine_readonly_hint" = "Mapped from your backup scope and managed by P-Pass after upload.";
 "batch_select_action" = "Select";
 "batch_cancel_action" = "Cancel";
 "batch_selected_count" = "%ld selected";

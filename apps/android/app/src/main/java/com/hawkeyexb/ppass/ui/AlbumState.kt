@@ -1,5 +1,7 @@
 package com.hawkeyexb.ppass.ui
 
+import androidx.annotation.StringRes
+import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
@@ -251,6 +253,21 @@ internal data class MultiSelectState(
     fun retainVisible(visibleHashes: Set<String>): MultiSelectState =
         if (!active) this else copy(selectedHashes = selectedHashes.intersect(visibleHashes))
 }
+
+/** 「我的相册」分组头部的资源与交互规格（标题 + 副标题 + 右侧「备份范围 ›」入口）。 */
+internal data class MyAlbumsHeaderSpec(
+    @StringRes val titleRes: Int,
+    @StringRes val subtitleRes: Int,
+    @StringRes val scopeActionRes: Int,
+    val scopeChevron: String,
+)
+
+internal fun myAlbumsHeaderSpec(): MyAlbumsHeaderSpec = MyAlbumsHeaderSpec(
+    titleRes = R.string.albums_section_mine,
+    subtitleRes = R.string.albums_mine_readonly_hint,
+    scopeActionRes = R.string.backup_scope,
+    scopeChevron = "›",
+)
 
 /** 批量存回系统相册的结果汇总。 */
 internal data class BatchSaveSummary(

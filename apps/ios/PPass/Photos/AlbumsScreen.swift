@@ -121,19 +121,7 @@ struct AlbumsScreen: View {
                             .accessibilityIdentifier("albumsOfflineHint")
                     }
 
-                    albumSection(
-                        title: L.s("albums_section_shared"),
-                        subtitle: nil,
-                        emptyText: L.s("albums_shared_empty"),
-                        albums: sections.shared
-                    )
-
-                    albumSection(
-                        title: L.s("albums_section_mine"),
-                        subtitle: L.s("albums_mine_readonly_hint"),
-                        emptyText: L.s("albums_mine_empty"),
-                        albums: sections.mine
-                    )
+                    sectionsContent(app: app, sections: sections)
                 }
                 .padding(.horizontal, PPUI.Layout.photosGutter)
                 .padding(.vertical, 12)
@@ -192,23 +180,36 @@ struct AlbumsScreen: View {
         .onDisappear { model.detach() }
     }
 
-    private func albumSection(
-        title: String,
-        subtitle: String?,
+    @ViewBuilder
+    internal func sectionsContent(app: AppModel, sections: AlbumSections) -> some View {
+        albumSection(
+            title: L.s("albums_section_shared"),
+            emptyText: L.s("albums_shared_empty"),
+            albums: sections.shared
+        ) {
+            Text(L.s("albums_section_shared"))
+                .font(PPFont.headline)
+                .foregroundStyle(PPColor.ink)
+                .accessibilityAddTraits(.isHeader)
+        }
+
+        albumSection(
+            title: L.s("albums_section_mine"),
+            emptyText: L.s("albums_mine_empty"),
+            albums: sections.mine
+        ) {
+            MyAlbumsSectionHeaderView(onOpenBackupScope: { app.openScopeEditor() })
+        }
+    }
+
+    private func albumSection<Header: View>(
+        title _: String,
         emptyText: String,
-        albums: [AlbumSummaryV2]
+        albums: [AlbumSummaryV2],
+        @ViewBuilder header: () -> Header
     ) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(PPFont.headline)
-                    .foregroundStyle(PPColor.ink)
-                if let subtitle {
-                    Text(subtitle)
-                        .font(PPFont.footnote)
-                        .foregroundStyle(PPColor.ink40)
-                }
-            }
+            header()
 
             if albums.isEmpty {
                 Text(emptyText)
@@ -226,6 +227,43 @@ struct AlbumsScreen: View {
                     }
                 }
             }
+        }
+    }
+}
+
+/// 「我的相册」分组头部：标题 + 右侧「备份范围 ›」直达入口 + 来源只读副标题。
+struct MyAlbumsSectionHeaderView: View {
+    let onOpenBackupScope: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(L.s("albums_section_mine"))
+                    .font(PPFont.headline)
+                    .foregroundStyle(PPColor.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                Button(action: onOpenBackupScope) {
+                    HStack(spacing: 3) {
+                        Text(L.s("backup_scope"))
+                        Image(systemName: "chevron.right")
+                            .font(PPFont.caption)
+                            .accessibilityHidden(true)
+                    }
+                    .font(PPFont.subheadline)
+                    .foregroundStyle(PPColor.ink60)
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L.s("backup_scope"))
+                .accessibilityIdentifier("albumsMineScopeButton")
+            }
+            Text(L.s("albums_mine_readonly_hint"))
+                .font(PPFont.footnote)
+                .foregroundStyle(PPColor.ink40)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("albumsMineSubtitle")
         }
     }
 }

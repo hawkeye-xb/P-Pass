@@ -221,6 +221,8 @@ msg_keys! {
     UI_ALBUM_SHARED => "ui.album_shared",
     UI_ALBUM_SHARED_LABEL => "ui.album_shared_label",
     UI_ALBUM_SOURCE => "ui.album_source",
+    UI_ALBUM_SOURCE_SUBTITLE => "ui.album_source_subtitle",
+    UI_ALBUM_SOURCE_READONLY_NOTE => "ui.album_source_readonly_note",
     UI_ALBUM_COUNT => "ui.album_count",
     UI_ALBUM_THIS_COMPUTER => "ui.album_this_computer",
     UI_ALBUM_SOURCE_DEVICE => "ui.album_source_device",
@@ -1025,10 +1027,12 @@ mod tests {
             UI_VIDEO_MUTE,
             UI_VIDEO_UNMUTE,
             UI_VIDEO_VOLUME,
+            UI_ALBUM_SOURCE_SUBTITLE,
+            UI_ALBUM_SOURCE_READONLY_NOTE,
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 452);
+        assert_eq!(ALL.len(), 454);
     }
 
     #[test]

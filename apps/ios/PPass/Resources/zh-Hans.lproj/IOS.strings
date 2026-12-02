@@ -125,7 +125,6 @@
 "albums_op_failed" = "操作未完成，请稍后重试";
 "albums_added_notice" = "已加入相册（%ld 张）";
 "albums_removed_notice" = "已从相册移出（%ld 张）";
-"albums_mine_readonly_hint" = "来自备份范围映射，传完后由 P-Pass 独立托管";
 "batch_select_action" = "选择";
 "batch_cancel_action" = "取消";
 "batch_selected_count" = "已选 %ld 张";

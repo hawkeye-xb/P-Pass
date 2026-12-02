@@ -339,10 +339,17 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
     });
     expect(toastSuccess).toHaveBeenCalledWith("已移出 2 项。", undefined);
 
-    // 2. 返回列表进入来源相册「旅行」，多选 2 张并复用居中 AddToAlbumDialog 批量加入公共相册
+    // 2. 返回列表进入来源相册「旅行」，验证 [···] 仅收纳只读说明与刷新，再多选 2 张加入公共相册
     await fireEvent.click(screen.getByRole("button", { name: "返回相册列表" }));
     await fireEvent.click(await screen.findByRole("button", { name: /^旅行/ }));
-    expect(screen.queryByTestId("album-detail-more")).toBeNull();
+    const sourceMore = await screen.findByTestId("album-detail-more");
+    await fireEvent.pointerDown(sourceMore, { button: 0, ctrlKey: false });
+    expect((await screen.findByTestId("album-source-readonly-note")).textContent).toContain(
+      "取消勾选仅停止备份新照片，不会删除电脑已备份照片",
+    );
+    expect(screen.queryByRole("menuitem", { name: "改名" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "删除相册" })).toBeNull();
+    await fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("button", { name: "添加照片" })).toBeNull();
 
     await fireEvent.click(screen.getByRole("button", { name: "选择" }));
