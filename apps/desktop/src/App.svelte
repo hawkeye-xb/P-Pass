@@ -2578,25 +2578,7 @@
       gap: 28px;
     }
   }
-  @container (max-width: 699px) {
-    .device-row {
-      flex-wrap: wrap;
-    }
-    .device-row-name {
-      min-width: min(100%, 160px);
-      flex-basis: 160px;
-    }
-  }
   @container (min-width: 860px) {
-    .device-row {
-      column-gap: 14px;
-    }
-    .device-row-sub {
-      width: 168px;
-    }
-    .device-row-right {
-      width: 140px;
-    }
     .settings-grid {
       grid-template-columns: minmax(0, 1.4fr) minmax(300px, 1fr);
       grid-template-rows: auto 1fr;
@@ -2778,5 +2760,27 @@
       display: none;
     }
   }
+  }
+
+  /* 放在 @layer components 外（unlayered），优先级高于 Tailwind @layer utilities 默认值（flex-nowrap、gap-x-[10px]、w-[132px]、w-[138px] 等）。 */
+  @container (max-width: 699px) {
+    .device-row {
+      flex-wrap: wrap;
+    }
+    .device-row-name {
+      min-width: min(100%, 160px);
+      flex-basis: 160px;
+    }
+  }
+  @container (min-width: 860px) {
+    .device-row {
+      column-gap: 14px;
+    }
+    .device-row-sub {
+      width: 168px;
+    }
+    .device-row-right {
+      width: 140px;
+    }
   }
 </style>
