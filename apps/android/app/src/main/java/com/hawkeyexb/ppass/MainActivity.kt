@@ -80,6 +80,7 @@ import com.hawkeyexb.ppass.backup.suspendAutoBackupUntilAuthorized
 import com.hawkeyexb.ppass.backup.triggerUserPresentBackup
 import com.hawkeyexb.ppass.backup.unregisteredStatePaths
 import com.hawkeyexb.ppass.battery.AndroidBackgroundAuthorizationAdapter
+import com.hawkeyexb.ppass.i18n.AppLanguagePrefs
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.transport.DaemonClient
 import com.hawkeyexb.ppass.transport.ForegroundHeartbeat
@@ -143,7 +144,12 @@ internal fun scopeValueLabel(context: Context, sinceSec: Long?, nowMs: Long = Sy
     }
 
 class MainActivity : ComponentActivity() {
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(AppLanguagePrefs.wrapBaseContext(newBase))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        AppLanguagePrefs.applyOnCreate(this)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent { PPTheme { IdentityGate((application as PPassApplication).identity) { PPassApp() } } }
@@ -245,6 +251,8 @@ fun PPassApp() {
     }
     var resumeCount by remember { mutableStateOf(0) }
     var tab by remember { mutableStateOf(0) }
+    val activity = context as? android.app.Activity
+    var appLanguage by remember { mutableStateOf(AppLanguagePrefs.current(context)) }
     var backupInterrupted by remember {
         mutableStateOf(BackupHealthPrefs(context.filesDir).load().interruptedUnacknowledged)
     }
@@ -1180,6 +1188,11 @@ fun PPassApp() {
                                 cacheUsageBytes = withContext(Dispatchers.IO) { mediaCache.totalUsageBytes() }
                                 snackbarHostState.showSnackbar(context.getString(R.string.settings_cache_cleared_notice))
                             }
+                        },
+                        currentLanguage = appLanguage,
+                        onSelectLanguage = { selected ->
+                            AppLanguagePrefs.setLanguage(context, selected, activity)
+                            appLanguage = AppLanguagePrefs.current(context)
                         },
                         selectedBucketCount = selectedBucketCount,
                         selectedFolderCount = selectedFolderCount,

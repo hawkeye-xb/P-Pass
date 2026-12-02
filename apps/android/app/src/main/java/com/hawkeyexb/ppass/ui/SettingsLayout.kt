@@ -10,7 +10,7 @@ internal object SettingsLayout {
     }
     enum class Backup { RULE, SCOPE, BACKGROUND }
     enum class Condition { WIFI, NOTIFICATIONS, MORE }
-    enum class More { STORAGE_COMPUTER, PREVIEW_CACHE, VERSION, ABOUT, CHECK_UPDATE }
+    enum class More { STORAGE_COMPUTER, PREVIEW_CACHE, LANGUAGE, VERSION, ABOUT, CHECK_UPDATE }
 
     /**
      * 主设置列表（含备份、单次传输、偏好设置）与「更多」子页的统一行路由模型：
@@ -22,6 +22,7 @@ internal object SettingsLayout {
         MORE,
         STORAGE_COMPUTER,
         PREVIEW_CACHE,
+        LANGUAGE,
         VERSION,
         ABOUT,
         CHECK_UPDATE,
@@ -56,6 +57,7 @@ internal object SettingsLayout {
             when (it) {
                 More.STORAGE_COMPUTER -> SettingsRowId.STORAGE_COMPUTER
                 More.PREVIEW_CACHE -> SettingsRowId.PREVIEW_CACHE
+                More.LANGUAGE -> SettingsRowId.LANGUAGE
                 More.VERSION -> SettingsRowId.VERSION
                 More.ABOUT -> SettingsRowId.ABOUT
                 More.CHECK_UPDATE -> SettingsRowId.CHECK_UPDATE
@@ -65,6 +67,7 @@ internal object SettingsLayout {
     fun moreRows(hasCache: Boolean, hasUpdate: Boolean): List<More> = buildList {
         add(More.STORAGE_COMPUTER)
         if (hasCache) add(More.PREVIEW_CACHE)
+        add(More.LANGUAGE)
         add(More.VERSION)
         add(More.ABOUT)
         if (hasUpdate) add(More.CHECK_UPDATE)

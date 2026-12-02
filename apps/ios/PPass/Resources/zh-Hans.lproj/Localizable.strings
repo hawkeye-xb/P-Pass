@@ -194,6 +194,10 @@
 "auto_backup_rule_none_hint" = "没有照片访问权限。";
 "auto_backup_from_today_empty" = "今天新拍的照片会自动传到电脑。去拍一张试试。";
 "more_label" = "更多";
+"setting_language" = "语言";
+"language_system" = "跟随系统";
+"language_zh" = "中文";
+"language_en" = "English";
 "about_label" = "关于";
 "about_tagline" = "跨生态家庭的照片中心，不用自己搭服务器。";
 "about_website" = "官网";

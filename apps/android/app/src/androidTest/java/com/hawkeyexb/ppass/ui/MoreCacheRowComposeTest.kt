@@ -11,6 +11,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.BackupTriplet
 import com.hawkeyexb.ppass.backup.MediaAccess
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -80,5 +81,39 @@ class MoreCacheRowComposeTest {
 
         compose.onNodeWithText(clearLabel).performClick()
         assertTrue("点击清理缓存应触发 onClearCache 回调", cleared)
+    }
+
+    @Test
+    fun language_row_renders_in_more_page_and_opens_single_choice_dialog() {
+        var selected: com.hawkeyexb.ppass.i18n.AppLanguage? = null
+        compose.setContent {
+            PPTheme {
+                HomeScreen(
+                    storageName = "My Mac",
+                    state = BackupUiState.AllSafe(ingested = 2, duplicates = 0),
+                    onBackupNow = {},
+                    connection = ConnectionState(ConnectionState.Status.Connected),
+                    currentLanguage = com.hawkeyexb.ppass.i18n.AppLanguage.SYSTEM,
+                    onSelectLanguage = { selected = it },
+                )
+            }
+        }
+
+        val moreLabel = ctx.getString(R.string.more_label)
+        val languageLabel = ctx.getString(R.string.setting_language)
+        val systemLabel = ctx.getString(R.string.language_system)
+        val zhLabel = ctx.getString(R.string.language_zh)
+        val enLabel = ctx.getString(R.string.language_en)
+
+        compose.onNodeWithText(languageLabel).assertDoesNotExist()
+        compose.onNodeWithText(moreLabel).assertIsDisplayed().performClick()
+
+        compose.onNodeWithText(languageLabel).assertIsDisplayed()
+        compose.onNodeWithText(systemLabel).assertIsDisplayed()
+        compose.onNodeWithText(languageLabel).performClick()
+
+        compose.onNodeWithText(zhLabel).assertIsDisplayed()
+        compose.onNodeWithText(enLabel).assertIsDisplayed().performClick()
+        assertEquals(com.hawkeyexb.ppass.i18n.AppLanguage.EN, selected)
     }
 }

@@ -70,7 +70,7 @@ struct AboutScreen: View {
     let versionLine: String
 
     init(
-        bundle: Bundle = .main,
+        bundle: Bundle = L.currentBundle,
         preferredLanguages: [String]? = nil,
         versionLine: String = AppVersion.current.displayLine
     ) {
@@ -81,9 +81,11 @@ struct AboutScreen: View {
 
     private var links: [AboutLinkItem] {
         let langs = preferredLanguages ?? (
-            bundle.preferredLocalizations.isEmpty
-                ? Locale.preferredLanguages
-                : bundle.preferredLocalizations
+            bundle === L.currentBundle
+                ? L.currentPreferredLanguages
+                : (bundle.preferredLocalizations.isEmpty
+                    ? Locale.preferredLanguages
+                    : bundle.preferredLocalizations)
         )
         return AboutLinks.items(preferredLanguages: langs, bundle: bundle)
     }

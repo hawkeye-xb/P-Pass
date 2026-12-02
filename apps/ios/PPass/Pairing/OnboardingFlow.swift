@@ -160,7 +160,7 @@ struct WelcomeScreen: View {
     static let desktopLinkWeight: Font.Weight = .regular
     static let desktopLinkColor = PPColor.ink40
 
-    var bundle: Bundle = .main
+    var bundle: Bundle = L.currentBundle
     let onScan: () -> Void
     let onManual: () -> Void
 

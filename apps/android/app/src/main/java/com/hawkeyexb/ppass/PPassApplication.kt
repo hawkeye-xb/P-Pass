@@ -19,6 +19,7 @@ import com.hawkeyexb.ppass.backup.OnboardedDesktopsStore
 import com.hawkeyexb.ppass.backup.flow.flowDeliveryPairingLoss
 import com.hawkeyexb.ppass.backup.reconcileWatchOnProcessStart
 import com.hawkeyexb.ppass.backup.flow.parkFlowNetwork
+import com.hawkeyexb.ppass.i18n.AppLanguagePrefs
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.transport.AndroidKeystoreIdentityWrapper
 import com.hawkeyexb.ppass.transport.DaemonClient
@@ -93,6 +94,7 @@ class PPassApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        AppLanguagePrefs.applyOnApplicationCreate(this)
         // 冷启动初始化三桶缓存定额（读一次可用空间，按 clamp(5%, 150 MiB, 1.5 GiB) 隔离三桶）。
         runCatching { com.hawkeyexb.ppass.cache.AppMediaCache.initOnColdStart(this) }
             .onFailure { PLog.w("PPassCache", "three-bucket cache cold-start init failed", it) }

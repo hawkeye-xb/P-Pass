@@ -45,6 +45,9 @@ final class AppModel: ObservableObject {
     enum Tab: Hashable, CaseIterable { case photos, albums, settings }
 
     let backend: Backend
+    private let languageStore: AppLanguageStore
+    @Published private(set) var language: AppLanguage
+    @Published var settingsPath: [SettingsScreen.Route] = []
     @Published var phase: Phase { didSet { if phase != oldValue { decisionBusy = false } } }
     @Published private(set) var decisionBusy = false
     @Published var tab: Tab = .photos
@@ -109,8 +112,12 @@ final class AppModel: ObservableObject {
     var cameraAuthorized: () -> Bool = { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
     @Published var resumeToScan = false
 
-    init(backend: Backend) {
+    init(backend: Backend, languageStore: AppLanguageStore = AppLanguageStore()) {
         self.backend = backend
+        self.languageStore = languageStore
+        let initialLanguage = languageStore.load()
+        self.language = initialLanguage
+        L.apply(initialLanguage, defaults: languageStore.userDefaults)
         let status = backend.pairing.status()
         phase = Self.launchPhase(status, onboarded: status != .notPaired && backend.engine.onboardedCurrent())
         refresh()
@@ -178,6 +185,17 @@ final class AppModel: ObservableObject {
         backgroundNotice = Self.backgroundNotice(backgroundRefresh, backgroundRequested: autoBackup)
         folderCount = backend.engine.folderSourceCount()
         cacheBytes = backend.cacheStorage.totalCacheBytes()
+    }
+
+    var effectiveLocale: Locale { L.currentLocale }
+
+    func setLanguage(_ next: AppLanguage) {
+        guard next != language else { return }
+        languageStore.save(next)
+        L.apply(next, defaults: languageStore.userDefaults)
+        language = next
+        refresh()
+        AppLog.log("settings: language changed to \(next.rawValue)")
     }
 
     func refreshCacheBytes() {

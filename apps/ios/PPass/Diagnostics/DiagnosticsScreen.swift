@@ -57,7 +57,7 @@ struct DiagnosticsScreen: View {
             (L.s("diag_media_access"), access),
             (L.s("diag_pairing"), pairing),
             (L.s("diag_engine"), engine),
-            (L.s("diag_language"), Locale.preferredLanguages.first ?? "—"),
+            (L.s("diag_language"), L.currentDiagnosticLanguage),
         ]
     }
 
@@ -77,7 +77,7 @@ struct DiagnosticsScreen: View {
 }
 
 enum PairedDateText {
-    static func format(pairedAt ms: Int64, locale: Locale = .current) -> String {
+    static func format(pairedAt ms: Int64, locale: Locale = L.currentLocale) -> String {
         let f = DateFormatter()
         f.locale = locale
         f.dateStyle = .long

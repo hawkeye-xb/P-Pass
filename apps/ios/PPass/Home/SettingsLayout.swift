@@ -22,7 +22,7 @@ enum SettingsLayout {
     }
 
     enum MoreRow: Hashable {
-        case storage, cache, version, about
+        case storage, cache, language, version, about
     }
 
     enum Selection: Hashable {
@@ -53,7 +53,7 @@ enum SettingsLayout {
     static let sections: [Group] = [.backup, .selection, .conditions]
     static let selectionRows: [Selection] = [.photos, .files]
     static let conditionRows: [Condition] = [.wifi, .notifications, .more]
-    static let moreRows: [MoreRow] = [.storage, .cache, .version, .about]
+    static let moreRows: [MoreRow] = [.storage, .cache, .language, .version, .about]
 
     static func backupRows(autoRule: Bool) -> [Backup] {
         autoRule ? [.rule, .scope, .background] : [.rule]

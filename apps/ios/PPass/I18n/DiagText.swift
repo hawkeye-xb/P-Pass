@@ -19,8 +19,9 @@ enum DiagText {
     }
 
     static func resolve(_ key: String, vars: [String: String] = [:],
-                        language: String = Locale.preferredLanguages.first ?? "en") -> String? {
-        guard let data = bundledDictionary(language: language) else { return nil }
+                        language: String? = nil) -> String? {
+        let resolvedLanguage = language ?? L.currentLanguageCode
+        guard let data = bundledDictionary(language: resolvedLanguage) else { return nil }
         return resolve(dictJSON: data, key: key, vars: vars)
     }
 }

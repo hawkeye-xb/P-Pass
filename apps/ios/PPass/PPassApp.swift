@@ -10,6 +10,7 @@ struct PPassApp: App {
     private let boot = AppBoot()
 
     init() {
+        L.apply(AppLanguageStore().load())
         PPAppearance.install()
         ForegroundNotificationPresenter.install() // 前台发出的通知也要展示，须在启动早期设代理
     }

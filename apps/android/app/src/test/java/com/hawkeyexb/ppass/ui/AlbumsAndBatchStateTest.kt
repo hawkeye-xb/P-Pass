@@ -154,6 +154,7 @@ class AlbumsAndBatchStateTest {
             listOf(
                 SettingsLayout.SettingsRowId.STORAGE_COMPUTER,
                 SettingsLayout.SettingsRowId.PREVIEW_CACHE,
+                SettingsLayout.SettingsRowId.LANGUAGE,
                 SettingsLayout.SettingsRowId.VERSION,
                 SettingsLayout.SettingsRowId.ABOUT,
                 SettingsLayout.SettingsRowId.CHECK_UPDATE,
@@ -163,6 +164,7 @@ class AlbumsAndBatchStateTest {
         assertEquals(
             listOf(
                 SettingsLayout.SettingsRowId.STORAGE_COMPUTER,
+                SettingsLayout.SettingsRowId.LANGUAGE,
                 SettingsLayout.SettingsRowId.VERSION,
                 SettingsLayout.SettingsRowId.ABOUT,
             ),
