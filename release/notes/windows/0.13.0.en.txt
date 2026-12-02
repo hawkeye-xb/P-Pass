@@ -1,3 +1,3 @@
 Albums nav & dark zoom viewer with 1440 previews (RAW/HEIC).
 Batch shared-album edits, blur placeholders & source info.
-Compact window fixes, original-file path & security update.
+Language switch, compact UI, original-file path & security.
