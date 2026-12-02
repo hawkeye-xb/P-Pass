@@ -130,7 +130,6 @@
     <string name="albums_added_notice">已加入相册（%1$d 张）</string>
     <string name="albums_removed_notice">已从相册移出（%1$d 张）</string>
     <string name="albums_deleted_notice">已删除相册</string>
-    <string name="albums_mine_readonly_hint">来自备份范围映射，传完后由 P-Pass 独立托管</string>
     <string name="batch_select_action">选择</string>
     <string name="batch_cancel_action">取消</string>
     <string name="batch_selected_count">已选 %1$d 张</string>

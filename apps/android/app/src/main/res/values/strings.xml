@@ -330,4 +330,6 @@
     <string name="source_selected">Selected</string>
     <string name="source_unselected">Not selected</string>
     <string name="source_more_actions">More actions</string>
+    <!-- #2253 (D#2243): My albums source read-only hint shared by Android and iOS -->
+    <string name="albums_mine_readonly_hint">Generated automatically from your phone\'s backup range. Add or remove albums in Backup range.</string>
 </resources>

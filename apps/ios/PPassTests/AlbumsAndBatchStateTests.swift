@@ -1,6 +1,8 @@
 import Foundation
 @testable import PPass
 import PPassCore
+import SwiftUI
+import UIKit
 import XCTest
 
 /// #2181 行为单测：
@@ -288,6 +290,194 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(model.albums.map(\.name), ["Updated"])
         model.detach()
+    }
+
+    // MARK: - #2253 (D#2243) 我的相册只读副标题与「备份范围 ›」直达入口
+
+    /// 真组件渲染 + 点击回调 + 中英双语 + 跨 Tab 跳备份范围页链路验证。
+    /// 反证：若撤回副标题新文案、删掉 `MyAlbumsSectionHeaderView` 中的「备份范围 ›」按钮或断开 `openScopeEditor()`，以下断言必红。
+    func testMyAlbumsHeaderRendersBilingualCopyAndScopeButtonOpensBackupScope() throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
+            "宿主 App 必须提供可用的 UIWindowScene"
+        )
+        let suiteName = "ppass.tests.albums.scope.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            L.reset()
+        }
+
+        let app = AppModel(backend: FakeBackend.make(.normal), languageStore: AppLanguageStore(userDefaults: defaults))
+        app.setLanguage(.zh)
+        app.tab = .albums
+
+        let host = UIHostingController(rootView: RootView().environmentObject(app))
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        func pumpLayout() {
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.35))
+        }
+
+        pumpLayout()
+
+        // 1) 中文界面：验证 Albums Tab 真挂载 + AlbumsScreen 生产工厂构造的分组头实际渲染文案与按钮回调
+        let zhTabTexts = collectRenderedTexts(in: host.view)
+        XCTAssertTrue(zhTabTexts.contains("相册"), "相册 Tab 顶栏应渲染「相册」，实际：\(zhTabTexts)")
+
+        let screen = AlbumsScreen()
+        let emptySections = AlbumSections(shared: [], mine: [])
+        let zhSectionsTree = screen.sectionsContent(app: app, sections: emptySections)
+        let zhHeader = try XCTUnwrap(
+            findMyAlbumsHeader(in: zhSectionsTree),
+            "AlbumsScreen 必须渲染 MyAlbumsSectionHeaderView（若回退为纯标题则此处必红）"
+        ).body
+        XCTAssertTrue(viewTreeContainsText(zhHeader, "我的相册"), "分组头必须渲染中文标题「我的相册」")
+        XCTAssertTrue(
+            viewTreeContainsText(zhHeader, "按手机备份范围自动生成，增删请到备份范围调整"),
+            "分组头必须渲染中文只读副标题"
+        )
+        XCTAssertTrue(viewTreeContainsText(zhHeader, "chevron.right"), "入口按钮必须带 chevron.right 指示图标")
+        let zhScopeAction = try XCTUnwrap(
+            findButtonAction(in: zhHeader, labeled: "备份范围"),
+            "我的相册标题右侧必须渲染「备份范围 ›」按钮"
+        )
+
+        // 冷路径触发按钮回调：从相册 Tab 切到备份 Tab 并由 SettingsScreen 消费 wantsScopeEditor 推入 .bucket
+        zhScopeAction()
+        pumpLayout()
+
+        XCTAssertEqual(app.tab, .settings, "点击「备份范围 ›」后应切到备份 Tab")
+        XCTAssertFalse(app.wantsScopeEditor, "SettingsScreen 挂载后应立即消费 wantsScopeEditor")
+        XCTAssertEqual(app.settingsPath, [.bucket], "冷路径从相册 Tab 跳入应直接推入备份范围选择页 .bucket")
+        let zhBucketTexts = collectRenderedTexts(in: host.view)
+        XCTAssertTrue(zhBucketTexts.contains("备份范围"), "推入后导航栏应渲染「备份范围」，实际：\(zhBucketTexts)")
+
+        // 2) 英文界面 + 热路径：备份 Tab 曾停留在 .more，切回相册 Tab 并切英文后再点「Backup range ›」
+        app.settingsPath = [.more]
+        app.tab = .albums
+        app.setLanguage(.en)
+        pumpLayout()
+
+        let enTabTexts = collectRenderedTexts(in: host.view)
+        XCTAssertTrue(enTabTexts.contains("Albums"), "切到英文后相册 Tab 顶栏应渲染 Albums，实际：\(enTabTexts)")
+
+        let enSectionsTree = screen.sectionsContent(app: app, sections: emptySections)
+        let enHeader = try XCTUnwrap(
+            findMyAlbumsHeader(in: enSectionsTree),
+            "英文界面 AlbumsScreen 必须渲染 MyAlbumsSectionHeaderView"
+        ).body
+        XCTAssertTrue(viewTreeContainsText(enHeader, "My albums"), "英文分组头必须渲染 My albums")
+        XCTAssertTrue(
+            viewTreeContainsText(
+                enHeader,
+                "Generated automatically from your phone's backup range. Add or remove albums in Backup range."
+            ),
+            "英文分组头必须渲染同步后的只读副标题"
+        )
+        let enScopeAction = try XCTUnwrap(
+            findButtonAction(in: enHeader, labeled: "Backup range"),
+            "英文界面标题右侧必须渲染 Backup range 按钮"
+        )
+
+        enScopeAction()
+        pumpLayout()
+
+        XCTAssertEqual(app.tab, .settings, "热路径点击 Backup range 应切回备份 Tab")
+        XCTAssertFalse(app.wantsScopeEditor)
+        XCTAssertEqual(app.settingsPath, [.bucket], "热路径从相册 Tab 跳入应替换旧路径并直达 .bucket")
+        let enBucketTexts = collectRenderedTexts(in: host.view)
+        XCTAssertTrue(enBucketTexts.contains("Backup range"), "英文推入后导航栏应渲染 Backup range，实际：\(enBucketTexts)")
+    }
+
+    private func findMyAlbumsHeader(in root: Any) -> MyAlbumsSectionHeaderView? {
+        if let header = root as? MyAlbumsSectionHeaderView { return header }
+        for child in Mirror(reflecting: root).children {
+            if let found = findMyAlbumsHeader(in: child.value) { return found }
+        }
+        return nil
+    }
+
+    private func viewTreeContainsText(_ value: Any, _ target: String) -> Bool {
+        if let s = value as? String, s == target { return true }
+        if let key = value as? LocalizedStringKey {
+            let mirror = Mirror(reflecting: key)
+            if let k = mirror.children.first(where: { $0.label == "key" })?.value as? String, k == target {
+                return true
+            }
+        }
+        for child in Mirror(reflecting: value).children {
+            if viewTreeContainsText(child.value, target) { return true }
+        }
+        return false
+    }
+
+    private func findButtonAction(in root: Any, labeled expectedLabel: String) -> (@MainActor () -> Void)? {
+        let typeName = String(describing: type(of: root))
+        let mirror = Mirror(reflecting: root)
+        if typeName.hasPrefix("Button<"),
+           viewTreeContainsText(root, expectedLabel),
+           let actionObj = mirror.children.first(where: { $0.label == "action" })?.value {
+            let closureVal = Mirror(reflecting: actionObj).children.first(where: { $0.label == "closure" })?.value
+            if let fn = closureVal as? (@MainActor () -> Void) {
+                return fn
+            }
+            if let fn = closureVal as? (() -> Void) {
+                return { fn() }
+            }
+        }
+        for child in mirror.children {
+            if let found = findButtonAction(in: child.value, labeled: expectedLabel) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    private func collectRenderedTexts(in root: UIView) -> [String] {
+        var result: [String] = []
+        var visited = Set<ObjectIdentifier>()
+
+        func walk(_ node: AnyObject) {
+            let oid = ObjectIdentifier(node)
+            guard visited.insert(oid).inserted else { return }
+            if let label = node as? UILabel, let text = label.text, !text.isEmpty {
+                result.append(text)
+            }
+            if let obj = node as? NSObject {
+                if let a11y = obj.accessibilityLabel, !a11y.isEmpty {
+                    result.append(a11y)
+                }
+                if let elements = obj.accessibilityElements {
+                    for child in elements {
+                        walk(child as AnyObject)
+                    }
+                }
+                let count = obj.accessibilityElementCount()
+                if count != NSNotFound && count > 0 {
+                    for i in 0 ..< count {
+                        if let child = obj.accessibilityElement(at: i) {
+                            walk(child as AnyObject)
+                        }
+                    }
+                }
+            }
+            if let view = node as? UIView {
+                for sub in view.subviews {
+                    walk(sub)
+                }
+            }
+        }
+
+        walk(root)
+        return result
     }
 }
 

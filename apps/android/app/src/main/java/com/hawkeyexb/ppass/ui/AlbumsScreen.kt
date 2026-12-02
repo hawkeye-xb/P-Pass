@@ -96,6 +96,7 @@ internal fun AlbumsScreen(
     connection: ConnectionState,
     onViewerOpenChange: (Boolean) -> Unit = {},
     onDetailOpenChange: (Boolean) -> Unit = {},
+    onOpenBackupScope: () -> Unit = {},
     onShowNotice: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -283,20 +284,7 @@ internal fun AlbumsScreen(
                 }
 
                 item(key = "hdr-mine", span = { GridItemSpan(2) }) {
-                    Column(Modifier.padding(top = 8.dp)) {
-                        Text(
-                            text = stringResource(R.string.albums_section_mine),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { heading() },
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = stringResource(R.string.albums_mine_readonly_hint),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = PPColor.Ink40,
-                        )
-                    }
+                    MyAlbumsSectionHeader(onOpenBackupScope = onOpenBackupScope)
                 }
                 if (sections.mine.isEmpty()) {
                     item(key = "empty-mine", span = { GridItemSpan(2) }) {
@@ -318,6 +306,53 @@ internal fun AlbumsScreen(
                 }
             }
         }
+    }
+}
+
+/** 「我的相册」分组头部：标题 + 右侧「备份范围 ›」直达入口 + 来源只读副标题。 */
+@Composable
+internal fun MyAlbumsSectionHeader(
+    onOpenBackupScope: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val spec = remember { myAlbumsHeaderSpec() }
+    Column(modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(spec.titleRes),
+                style = MaterialTheme.typography.titleMedium,
+                color = PPColor.Ink,
+                modifier = Modifier.weight(1f).semantics { heading() },
+            )
+            TextButton(
+                onClick = onOpenBackupScope,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                modifier = Modifier.testTag("albums_mine_scope_btn"),
+            ) {
+                Text(
+                    text = stringResource(spec.scopeActionRes),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = PPColor.Ink60,
+                )
+                Spacer(Modifier.width(2.dp))
+                Text(
+                    text = spec.scopeChevron,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = PPColor.Ink40,
+                )
+            }
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = stringResource(spec.subtitleRes),
+            style = MaterialTheme.typography.bodySmall,
+            color = PPColor.Ink40,
+            modifier = Modifier.testTag("albums_mine_subtitle"),
+        )
     }
 }
 

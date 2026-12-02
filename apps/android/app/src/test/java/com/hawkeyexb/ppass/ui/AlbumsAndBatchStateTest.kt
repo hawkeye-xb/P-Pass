@@ -1,6 +1,10 @@
 package com.hawkeyexb.ppass.ui
 
+import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.MediaScanner
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 import com.hawkeyexb.ppass.backup.buildLocalBackupAlbumSnapshots
 import com.hawkeyexb.ppass.backup.collectLocalBackupBucketNames
 import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
@@ -537,5 +541,60 @@ class AlbumsAndBatchStateTest {
         }
         assertEquals(1, connected)
         assertEquals(1, invalidated)
+    }
+
+    /**
+     * #2253 (D#2243)：「我的相册」分组头规格与双语共享文案验证。
+     * 反证：若将副标题改回旧文案、移出共享 strings.xml，或把「备份范围 ›」规格改错，以下断言必红。
+     */
+    @Test
+    fun my_albums_header_spec_and_shared_bilingual_strings_match_scope_clarity_copy() {
+        val spec = myAlbumsHeaderSpec()
+        assertEquals(R.string.albums_section_mine, spec.titleRes)
+        assertEquals(R.string.albums_mine_readonly_hint, spec.subtitleRes)
+        assertEquals(R.string.backup_scope, spec.scopeActionRes)
+        assertEquals("›", spec.scopeChevron)
+
+        val root = repoRoot()
+        fun readXmlString(localeDir: String, fileName: String, key: String): String? {
+            val xml = File(root, "apps/android/app/src/main/res/$localeDir/$fileName")
+            val nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                .parse(xml)
+                .getElementsByTagName("string")
+            for (i in 0 until nodes.length) {
+                val el = nodes.item(i) as Element
+                if (el.getAttribute("name") == key) {
+                    return el.textContent.trim().replace("\\'", "'")
+                }
+            }
+            return null
+        }
+
+        assertEquals(
+            "按手机备份范围自动生成，增删请到备份范围调整",
+            readXmlString("values-zh", "strings.xml", "albums_mine_readonly_hint"),
+        )
+        assertEquals(
+            "Generated automatically from your phone's backup range. Add or remove albums in Backup range.",
+            readXmlString("values", "strings.xml", "albums_mine_readonly_hint"),
+        )
+        assertNull(
+            "共用手机端副标题应放在 strings.xml 供 iOS 同步，不得残留在 strings_android_only.xml",
+            readXmlString("values-zh", "strings_android_only.xml", "albums_mine_readonly_hint"),
+        )
+        assertNull(
+            "Shared mobile subtitle must live in strings.xml, not strings_android_only.xml",
+            readXmlString("values", "strings_android_only.xml", "albums_mine_readonly_hint"),
+        )
+        assertEquals("备份范围", readXmlString("values-zh", "strings.xml", "backup_scope"))
+        assertEquals("Backup range", readXmlString("values", "strings.xml", "backup_scope"))
+    }
+
+    private fun repoRoot(): File {
+        var dir = File(System.getProperty("user.dir"))
+        while (!File(dir, "apps/android").isDirectory) {
+            dir = dir.parentFile ?: error("apps/android not found above ${System.getProperty("user.dir")}")
+        }
+        return dir
     }
 }

@@ -159,17 +159,39 @@ it("侧栏独立相册导航与照片页解耦；按设备筛选照片，来源�
   expect(document.querySelector("main.content")?.getAttribute("data-page")).toBe("albums");
   expect(await screen.findByTestId("page-albums")).toBeTruthy();
   expect(await screen.findByRole("heading", { name: "我的相册" })).toBeTruthy();
+  // #2253 (D#2243): 我的相册分组副标题补齐来源只读说明及取消勾选后果。
+  // 反证：删去 album-source-subtitle 或弱化取消勾选提示，以下断言必红。
+  const sourceSubtitle = await screen.findByTestId("album-source-subtitle");
+  expect(sourceSubtitle.textContent).toContain("按手机备份范围自动生成");
+  expect(sourceSubtitle.textContent).toContain("手机「备份范围」");
+  expect(sourceSubtitle.textContent).toContain("取消勾选仅停止备份新照片，不会删除电脑已备份照片");
   const sourceCard = await button(/^旅行/);
   expect(sourceCard.textContent).toContain("1 张 · 旅行手机");
   await fireEvent.click(sourceCard);
 
   expect(await screen.findByRole("heading", { name: "旅行" })).toBeTruthy();
   expect(await screen.findByText("1 张 · 来源：旅行手机")).toBeTruthy();
-  expect(screen.queryByTestId("album-detail-more")).toBeNull();
   expect(screen.queryByRole("button", { name: "添加照片" })).toBeNull();
   expect(screen.queryByRole("button", { name: "改名" })).toBeNull();
   expect(screen.queryByRole("button", { name: "删除相册" })).toBeNull();
   expect(screen.queryByRole("button", { name: "移出相册" })).toBeNull();
+
+  // #2253 (D#2243): 来源相册详情页顶栏 [···] 菜单收纳只读说明（非 menuitem），不含改名/删除写操作。
+  // 反证：隐藏来源相册 [···] 菜单或漏掉只读/取消勾选说明，以下断言必红。
+  const sourceMore = await screen.findByTestId("album-detail-more");
+  await fireEvent.pointerDown(sourceMore, { button: 0, ctrlKey: false });
+  const readonlyNote = await screen.findByTestId("album-source-readonly-note");
+  expect(readonlyNote.getAttribute("role")).not.toBe("menuitem");
+  expect(readonlyNote.textContent).toContain("按手机备份范围自动生成");
+  expect(readonlyNote.textContent).toContain("手机「备份范围」");
+  expect(readonlyNote.textContent).toContain("取消勾选仅停止备份新照片，不会删除电脑已备份照片");
+  expect(screen.queryByRole("menuitem", { name: "改名" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "删除相册" })).toBeNull();
+  const listCallsBeforeRefresh = invoke.mock.calls.filter(([cmd]) => cmd === "daemon_album_list").length;
+  await fireEvent.click(await screen.findByRole("menuitem", { name: "刷新" }));
+  await waitFor(() => {
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "daemon_album_list").length).toBeGreaterThan(listCallsBeforeRefresh);
+  });
 
   // 来源相册详情页大图查看器 [···] 菜单不显示移出项
   await click(/^查看大图/);
@@ -283,7 +305,19 @@ it("英文界面侧栏显示独立 Albums 导航，照片页与相册页文案�
   await fireEvent.click(within(nav).getByRole("button", { name: "Albums" }));
   expect(await screen.findByRole("heading", { name: "Shared albums" })).toBeTruthy();
   expect(await screen.findByRole("heading", { name: "My albums" })).toBeTruthy();
+  const enSourceSubtitle = await screen.findByTestId("album-source-subtitle");
+  expect(enSourceSubtitle.textContent).toContain("backup range");
+  expect(enSourceSubtitle.textContent).toContain("won't delete photos already backed up");
   expect(screen.getByRole("button", { name: "New album" })).toBeTruthy();
+  await fireEvent.click(await button(/^旅行/));
+  const enSourceMore = await screen.findByTestId("album-detail-more");
+  await fireEvent.pointerDown(enSourceMore, { button: 0, ctrlKey: false });
+  const enReadonlyNote = await screen.findByTestId("album-source-readonly-note");
+  expect(enReadonlyNote.textContent).toContain("backup range");
+  expect(enReadonlyNote.textContent).toContain("won't delete photos already backed up");
+  expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "Delete album" })).toBeNull();
+  await fireEvent.keyDown(document, { key: "Escape" });
   await fireEvent.click(within(nav).getByRole("button", { name: "Photos" }));
   expect(screen.queryByRole("button", { name: "All photos" })).toBeNull();
   await click(/^View full size/);
