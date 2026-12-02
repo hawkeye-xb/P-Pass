@@ -1881,7 +1881,7 @@
         <section class="page" data-testid="page-photos">
           {#if photoSelectMode}
             <div
-              class="flex min-h-11 flex-wrap items-center justify-between gap-3 rounded-md bg-linen px-3"
+              class="flex min-h-[52px] flex-wrap items-center justify-between gap-3 rounded-md bg-linen px-4 py-2"
               data-testid="photos-selection-bar"
             >
               <div class="flex items-center gap-2.5">
@@ -1903,6 +1903,7 @@
                 <Button
                   variant="secondary"
                   size="compact"
+                  class="h-9 min-h-9"
                   onclick={togglePhotoSelectAll}
                   disabled={photoOrderedHashes.length === 0}
                 >
@@ -1910,6 +1911,7 @@
                 </Button>
                 <Button
                   size="compact"
+                  class="h-9 min-h-9"
                   disabled={photoSelected.size === 0}
                   onclick={() => openAddToAlbum([...photoSelected], exitPhotoSelectMode)}
                 >
@@ -1918,7 +1920,7 @@
               </div>
             </div>
           {:else}
-            <div class="flex min-h-11 flex-wrap items-center justify-between gap-[12px]" data-testid="photos-header">
+            <div class="flex min-h-[52px] flex-wrap items-center justify-between gap-[12px]" data-testid="photos-header">
               <div class="flex min-w-0 items-baseline gap-3">
                 <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3]">{t("ui.nav_photos")}</h2>
                 <p class="m-0 text-[14px] text-ink-40" data-testid="photos-count">

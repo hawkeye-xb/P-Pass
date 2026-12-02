@@ -381,10 +381,10 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
       expect(boxCls.some((c) => c.startsWith("data-checked:bg-"))).toBe(true);
     };
 
-    // 1. 照片页：顶栏与选择栏均锁定 min-h-11，去掉 py-2.5 防垂直跳动
+    // 1. 照片页：顶栏与选择栏统一锁定 min-h-[52px]，选择栏恢复 px-4 py-2 留白且保持 0px 跳动（#2254 / D#2239）
     setupDesktop();
     const header = await screen.findByTestId("photos-header");
-    expect(header.className.split(/\s+/)).toContain("min-h-11");
+    expect(header.className.split(/\s+/)).toContain("min-h-[52px]");
 
     const photoTiles = await screen.findAllByRole("button", { name: /^查看大图/ });
     const photoChecks = screen.getAllByRole("checkbox", { name: /^选择照片/ });
@@ -392,7 +392,9 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
 
     await fireEvent.click(screen.getByRole("button", { name: "选择" }));
     const bar = await screen.findByTestId("photos-selection-bar");
-    expect(bar.className.split(/\s+/)).toContain("min-h-11");
+    expect(bar.className.split(/\s+/)).toContain("min-h-[52px]");
+    expect(bar.className.split(/\s+/)).toContain("px-4");
+    expect(bar.className.split(/\s+/)).toContain("py-2");
     expect(bar.className.split(/\s+/)).not.toContain("py-2.5");
 
     await fireEvent.click(screen.getAllByRole("button", { name: /^查看大图/ })[0]);
@@ -434,5 +436,112 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
       within(picker).getAllByRole("checkbox", { name: /^选择照片/ })[2],
       { selected: true },
     );
+  });
+
+  // #2254（D#2239）反证说明：
+  // 1) 若 photos-selection-bar 退回 min-h-11 / px-3 或删掉 py-2，留白与锁高断言立即判红；
+  // 2) 若 photos-header 退回 min-h-11（44px）而非 min-h-[52px]，顶栏高度与 0px 跳动断言立即判红；
+  // 3) 若 photos-selection-bar 内部按钮仍保留 h-10（40px）而未收齐到 h-9（36px），
+  //    在 py-2（上下共 16px）下外框会被撑到 40 + 16 = 56px != 52px，导致 4px 跳动并判红。
+  it("#2254 photos-selection-bar 恢复 px-4 py-2 留白并与 photos-header 统一锁高 52px，进出多选 0px 跳动", async () => {
+    const tokensOf = (el) => new Set((el.getAttribute("class") || "").split(/\s+/).filter(Boolean));
+    const parseTwPx = (token, prefix) => {
+      if (!token.startsWith(prefix)) return null;
+      const val = token.slice(prefix.length);
+      const arb = val.match(/^\[(\d+(?:\.\d+)?)px\]$/);
+      if (arb) return Number(arb[1]);
+      if (/^\d+(?:\.\d+)?$/.test(val)) return Number(val) * 4;
+      return null;
+    };
+    const resolveHeightPx = (el) => {
+      const toks = [...tokensOf(el)];
+      const dataSize = el.getAttribute("data-size");
+      let h = 0;
+      for (const tok of toks) {
+        const direct =
+          parseTwPx(tok, "h-") ??
+          parseTwPx(tok, "size-") ??
+          parseTwPx(tok, "min-h-") ??
+          (dataSize ? parseTwPx(tok, `data-[size=${dataSize}]:h-`) : null);
+        if (direct !== null) h = Math.max(h, direct);
+      }
+      return h;
+    };
+    const resolveBarGeometry = (barEl) => {
+      const toks = [...tokensOf(barEl)];
+      let minH = 0;
+      let padX = 0;
+      let padY = 0;
+      for (const tok of toks) {
+        const mh = parseTwPx(tok, "min-h-");
+        if (mh !== null) minH = mh;
+        const px = parseTwPx(tok, "px-");
+        if (px !== null) padX = px;
+        const py = parseTwPx(tok, "py-");
+        if (py !== null) padY = py;
+      }
+      const controls = [...barEl.querySelectorAll("button")];
+      expect(controls.length).toBeGreaterThan(0);
+      const controlHeights = controls.map(resolveHeightPx);
+      const maxControlH = Math.max(...controlHeights);
+      const renderedHeight = Math.max(minH, maxControlH + padY * 2);
+      return { minH, padX, padY, controlHeights, maxControlH, renderedHeight };
+    };
+
+    setupDesktop();
+    const header = await screen.findByTestId("photos-header");
+    await screen.findAllByRole("button", { name: /^查看大图/ });
+    const headerCls = tokensOf(header);
+    expect(headerCls.has("min-h-[52px]")).toBe(true);
+    expect(headerCls.has("min-h-11")).toBe(false);
+    const headerGeom = resolveBarGeometry(header);
+    expect(headerGeom.minH).toBe(52);
+    expect(headerGeom.maxControlH).toBe(44);
+    expect(headerGeom.renderedHeight).toBe(52);
+
+    // 切入多选态：photos-selection-bar 具备 min-h-[52px] + px-4 + py-2，且内部按钮统一 36px，总高严格 52px（0px 跳动）
+    await fireEvent.click(within(header).getByRole("button", { name: "选择" }));
+    const bar = await screen.findByTestId("photos-selection-bar");
+    expect(screen.queryByTestId("photos-header")).toBeNull();
+
+    const barCls = tokensOf(bar);
+    expect(barCls.has("min-h-[52px]")).toBe(true);
+    expect(barCls.has("min-h-11")).toBe(false);
+    expect(barCls.has("px-4")).toBe(true);
+    expect(barCls.has("px-3")).toBe(false);
+    expect(barCls.has("py-2")).toBe(true);
+    expect(barCls.has("py-2.5")).toBe(false);
+    expect(barCls.has("bg-linen")).toBe(true);
+    expect(barCls.has("items-center")).toBe(true);
+
+    // 验证左侧退出按钮与右侧两个操作按钮均收齐到 36px（h-9 / size-9），避免在 py-2 下把容器撑到 56px
+    const exitBtn = within(bar).getByRole("button", { name: "退出选择" });
+    const selectAllBtn = within(bar).getByRole("button", { name: "全选" });
+    const addBtn = within(bar).getByRole("button", { name: "添加到公共相册" });
+    expect(resolveHeightPx(exitBtn)).toBe(36);
+    expect(resolveHeightPx(selectAllBtn)).toBe(36);
+    expect(resolveHeightPx(addBtn)).toBe(36);
+    expect(tokensOf(selectAllBtn).has("h-10")).toBe(false);
+    expect(tokensOf(addBtn).has("h-10")).toBe(false);
+
+    const barGeom = resolveBarGeometry(bar);
+    expect(barGeom.minH).toBe(52);
+    expect(barGeom.padX).toBe(16);
+    expect(barGeom.padY).toBe(8);
+    expect(barGeom.renderedHeight).toBe(52);
+    expect(barGeom.renderedHeight - headerGeom.renderedHeight).toBe(0);
+
+    // 全选后文案切换为「取消全选」与「已选 3 项」，高度和留白保持不变
+    await fireEvent.click(selectAllBtn);
+    expect(within(bar).getByTestId("photos-selected-count").textContent).toContain("已选 3 项");
+    expect(within(bar).getByRole("button", { name: "取消全选" })).toBeTruthy();
+    expect(resolveBarGeometry(bar).renderedHeight).toBe(52);
+
+    // 点击退出按钮恢复顶栏，切回后高度仍为 52px（0px 跳动）
+    await fireEvent.click(exitBtn);
+    const restoredHeader = await screen.findByTestId("photos-header");
+    expect(screen.queryByTestId("photos-selection-bar")).toBeNull();
+    expect(resolveBarGeometry(restoredHeader).renderedHeight).toBe(52);
+    expect(resolveBarGeometry(restoredHeader).renderedHeight - barGeom.renderedHeight).toBe(0);
   });
 });
