@@ -22,7 +22,11 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         var remoteResult: Result<PPass.TimelinePage, Error>
         var holdRemote = false
         var thumbImage: UIImage = UIImage()
+        private let lock = NSLock()
         private var continuation: CheckedContinuation<Void, Never>?
+        private var released = false
+        private var requested = false
+        private var requestWaiters: [CheckedContinuation<Void, Never>] = []
 
         init(offlineItems: [TimelineItem], remoteResult: Result<PPass.TimelinePage, Error>) {
             self.offlineItems = offlineItems
@@ -32,15 +36,55 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         func cachedOfflineItems() -> [TimelineItem] { offlineItems }
 
         func page(cursor: String?, reason: PPass.TimelinePageReason) async throws -> PPass.TimelinePage {
-            if holdRemote {
-                await withCheckedContinuation { c in continuation = c }
+            let (waiters, shouldHold): ([CheckedContinuation<Void, Never>], Bool) = lock.withLock {
+                requested = true
+                let pending = requestWaiters
+                requestWaiters.removeAll()
+                return (pending, holdRemote && !released)
+            }
+            for waiter in waiters {
+                waiter.resume()
+            }
+            if shouldHold {
+                await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                    let resumeNow: Bool = lock.withLock {
+                        if released {
+                            return true
+                        }
+                        continuation = c
+                        return false
+                    }
+                    if resumeNow {
+                        c.resume()
+                    }
+                }
             }
             return try remoteResult.get()
         }
 
+        func waitUntilRemoteRequested() async {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                let alreadyRequested: Bool = lock.withLock {
+                    if requested {
+                        return true
+                    }
+                    requestWaiters.append(c)
+                    return false
+                }
+                if alreadyRequested {
+                    c.resume()
+                }
+            }
+        }
+
         func releaseRemote() {
-            continuation?.resume()
-            continuation = nil
+            let pending: CheckedContinuation<Void, Never>? = lock.withLock {
+                released = true
+                let c = continuation
+                continuation = nil
+                return c
+            }
+            pending?.resume()
         }
 
         func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { thumbImage }
@@ -72,7 +116,7 @@ final class OfflineCacheAnd1440Tests: XCTestCase {
         let model = TimelineModel()
         model.bind(source)
         let loadTask = Task { await model.loadFirst() }
-        await Task.yield()
+        await source.waitUntilRemoteRequested()
 
         // 远端尚未返回时，离线索引已立即可见，绝不卡死在空列表 loading
         XCTAssertEqual(model.items, [offlineItem])
