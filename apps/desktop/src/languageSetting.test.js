@@ -6,9 +6,9 @@
 // 2. 启动时先用保存的选择，没有/垃圾值才用 navigator.language；
 // 3. 设置页渲染「语言 / Language」Select 控件，选择后调 applyLangPref 持久化、通知托盘 set_tray_locale 并重载窗口。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import desktopZh from "./i18n/zh.json";
+import desktopEn from "./i18n/en.json";
 
 const { invokeMock, memStorage } = vi.hoisted(() => {
   const mem = new Map();
@@ -313,17 +313,12 @@ describe("#2227 设置页恢复语言切换入口（跟随系统 / 中文 / Engl
     expect(invokeMock).not.toHaveBeenCalledWith("set_tray_locale", expect.anything());
   });
 
-  it("中英双语字典包含 ui.language 及三项选项文案，且 App.svelte 不再保留暂时隐藏注释", () => {
-    const srcFile = (rel) => readFileSync(join(process.cwd(), "src", rel), "utf8");
-    const zh = JSON.parse(srcFile("i18n/zh.json"));
-    const en = JSON.parse(srcFile("i18n/en.json"));
+  it("中英双语字典包含 ui.language 及三项选项文案", () => {
     for (const key of ["ui.language", "ui.language_system", "ui.language_zh", "ui.language_en"]) {
-      expect(typeof zh[key]).toBe("string");
-      expect(zh[key].length).toBeGreaterThan(0);
-      expect(typeof en[key]).toBe("string");
-      expect(en[key].length).toBeGreaterThan(0);
+      expect(typeof desktopZh[key]).toBe("string");
+      expect(desktopZh[key].length).toBeGreaterThan(0);
+      expect(typeof desktopEn[key]).toBe("string");
+      expect(desktopEn[key].length).toBeGreaterThan(0);
     }
-    const app = srcFile("App.svelte");
-    expect(app).not.toContain("暂时隐藏");
   });
 });

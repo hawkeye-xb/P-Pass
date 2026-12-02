@@ -437,20 +437,26 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       title: "更改照片库位置",
     });
 
-    // ② 常规与支持：语言行置顶且保持标准行高，壳版本（含测试版徽标）与服务版本在软件更新上方，检查更新按钮紧凑
+    // ② 常规与支持：语言行置顶且保持标准行高与单焦点环，壳版本（含测试版徽标）与服务版本在软件更新上方，检查更新按钮紧凑
     const aboutCard = screen.getByTestId("about-card");
     const langRow = within(aboutCard).getByTestId("settings-language");
-    expect(tokensOf(langRow).has("px-[22px]")).toBe(true);
-    expect(tokensOf(langRow).has("py-[10px]")).toBe(true);
+    const langRowTokens = tokensOf(langRow);
+    expect(langRowTokens.has("flex")).toBe(true);
+    expect(langRowTokens.has("items-center")).toBe(true);
+    expect(langRowTokens.has("justify-between")).toBe(true);
+    expect(langRowTokens.has("gap-[12px]")).toBe(true);
+    expect(langRowTokens.has("border-b")).toBe(true);
+    expect(langRowTokens.has("border-divider")).toBe(true);
+    expect(langRowTokens.has("px-[22px]")).toBe(true);
+    expect(langRowTokens.has("py-[10px]")).toBe(true);
     const langTrigger = within(langRow).getByTestId("settings-language-select");
-    expect(tokensOf(langTrigger).has("outline-none")).toBe(true);
-    expect(tokensOf(langTrigger).has("focus-visible:ring-2")).toBe(true);
-    expect(tokensOf(langTrigger).has("focus-visible:ring-ring")).toBe(true);
+    const triggerTokens = tokensOf(langTrigger);
+    expect(langTrigger.getAttribute("data-size")).toBe("sm");
+    expect(triggerTokens.has("min-w-[144px]")).toBe(true);
+    expect(triggerTokens.has("outline-none")).toBe(true);
+    expect(triggerTokens.has("focus-visible:ring-2")).toBe(true);
+    expect(triggerTokens.has("focus-visible:ring-ring")).toBe(true);
     expect(aboutCard.firstElementChild).toBe(langRow);
-    // 920×600 最小窗口下容器横向不溢出（scrollWidth <= clientWidth）
-    const mainContent = document.querySelector("main.content");
-    expect(mainContent).toBeTruthy();
-    expect(mainContent.scrollWidth).toBeLessThanOrEqual(mainContent.clientWidth);
 
     const shellRow = screen.getByTestId("about-shell-version");
     expect(shellRow.textContent).toContain("v0.6.0");
@@ -499,6 +505,98 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     await vi.advanceTimersByTimeAsync(0);
     expect(confirmDialog).toHaveBeenCalled();
     expect(invokeMock).toHaveBeenCalledWith("stop_daemon");
+  });
+
+  it("#2227 920×600 最小窗口下设置页语言行与下拉宽度约束不超宽、单行容纳且不溢屏", async () => {
+    const origClientW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth");
+    const origScrollW = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollWidth");
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect;
+
+    const MIN_WIN_W = 920;
+    const SIDEBAR_W = 64; // <1080px 折叠侧栏
+    const CONTENT_W = MIN_WIN_W - SIDEBAR_W; // 856px
+    const PAD_X = 76; // 38px * 2
+    const INNER_W = CONTENT_W - PAD_X; // 780px（<860px 容器断点，单列铺满）
+    const ABOUT_MIN_COL_W = 300; // >=860px 双列时 minmax(300px, 1fr)
+
+    const pxToken = (toks, prefix) => {
+      const hit = [...toks].find((c) => c.startsWith(prefix));
+      const m = hit?.match(/\[(\d+)px\]/);
+      return m ? Number(m[1]) : 0;
+    };
+
+    // 由真实 DOM class token 推导语言行所需最小宽度：改大 min-w-[…] 或加长 padding 时立刻判红
+    const langRowDemand = (row) => {
+      const rowTokens = tokensOf(row);
+      const trigger = row.querySelector('[data-testid="settings-language-select"]');
+      const triggerTokens = tokensOf(trigger);
+      const padX = pxToken(rowTokens, "px-[") * 2;
+      const gap = pxToken(rowTokens, "gap-[");
+      const triggerMinW = pxToken(triggerTokens, "min-w-[");
+      const labelLen = (row.querySelector("span")?.textContent || "").trim().length;
+      return padX + labelLen * 15 + gap + triggerMinW;
+    };
+
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", {
+      configurable: true,
+      get() {
+        if (this.matches?.("main.content")) return CONTENT_W;
+        if (this.getAttribute?.("data-testid") === "about-card") return INNER_W;
+        if (this.getAttribute?.("data-testid") === "settings-language") return INNER_W;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", {
+      configurable: true,
+      get() {
+        if (this.matches?.("main.content")) {
+          const row = this.querySelector('[data-testid="settings-language"]');
+          return Math.max(CONTENT_W, row ? PAD_X + langRowDemand(row) : CONTENT_W);
+        }
+        if (this.getAttribute?.("data-testid") === "settings-language") {
+          return Math.max(INNER_W, langRowDemand(this));
+        }
+        return 0;
+      },
+    });
+    HTMLElement.prototype.getBoundingClientRect = function () {
+      if (this.matches?.("main.content")) {
+        return { top: 0, bottom: 600, left: SIDEBAR_W, right: MIN_WIN_W, width: CONTENT_W, height: 600 };
+      }
+      if (this.getAttribute?.("data-testid") === "settings-language") {
+        const w = Math.max(INNER_W, langRowDemand(this));
+        return { top: 381, bottom: 438, left: 102, right: 102 + w, width: w, height: 57 };
+      }
+      if (this.getAttribute?.("data-testid") === "settings-language-select") {
+        const w = pxToken(tokensOf(this), "min-w-[");
+        return { top: 391, bottom: 427, left: 860 - w, right: 860, width: w, height: 36 };
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 };
+    };
+
+    try {
+      setupDaemon({ devices: [makeDevice("a", "客厅的手机")] });
+      await openApp("#/settings");
+
+      const mainContent = document.querySelector("main.content");
+      const langRow = screen.getByTestId("settings-language");
+      const trigger = within(langRow).getByTestId("settings-language-select");
+
+      // 单行容纳、不可折行超宽
+      expect(tokensOf(langRow).has("flex-wrap")).toBe(false);
+      expect(tokensOf(trigger).has("whitespace-nowrap")).toBe(true);
+      expect(langRowDemand(langRow)).toBeLessThanOrEqual(ABOUT_MIN_COL_W);
+      expect(langRow.scrollWidth).toBeLessThanOrEqual(langRow.clientWidth);
+      expect(mainContent.scrollWidth).toBeLessThanOrEqual(mainContent.clientWidth);
+      expect(trigger.getBoundingClientRect().right).toBeLessThanOrEqual(MIN_WIN_W);
+      expect(langRow.getBoundingClientRect().right).toBeLessThanOrEqual(MIN_WIN_W);
+    } finally {
+      HTMLElement.prototype.getBoundingClientRect = origGetRect;
+      if (origClientW) Object.defineProperty(HTMLElement.prototype, "clientWidth", origClientW);
+      else delete HTMLElement.prototype.clientWidth;
+      if (origScrollW) Object.defineProperty(HTMLElement.prototype, "scrollWidth", origScrollW);
+      else delete HTMLElement.prototype.scrollWidth;
+    }
   });
 
   it("#2084 + #2079 设备页显示改名铅笔提示、文件夹文字按钮，并保留已配对「断开」/已断开「移除」的柔和危险权重", async () => {
