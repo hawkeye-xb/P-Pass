@@ -258,3 +258,37 @@ describe("onloadedmetadata 无视频轨黑框降级（#2047 handleVideoLoadedMet
     expect(requested).toEqual([]);
   });
 });
+
+describe("播控条纯函数工具（#2252 formatPlaybackTime / clampSeekTime / normalizeVolume）", () => {
+  // 反证：若 formatPlaybackTime 对 0/NaN/负数返回 null 或 "0:01" 而非 "0:00"，或小时格式漏补零 ⇒ 本条红。
+  it("formatPlaybackTime 将非法/非正秒数归零为 0:00，正常秒数按 m:ss 或 h:mm:ss 展示", () => {
+    expect(viewerVideo.formatPlaybackTime(null)).toBe("0:00");
+    expect(viewerVideo.formatPlaybackTime(undefined)).toBe("0:00");
+    expect(viewerVideo.formatPlaybackTime(Number.NaN)).toBe("0:00");
+    expect(viewerVideo.formatPlaybackTime(-5)).toBe("0:00");
+    expect(viewerVideo.formatPlaybackTime(0)).toBe("0:00");
+    expect(viewerVideo.formatPlaybackTime(0.8)).toBe("0:00");
+    expect(viewerVideo.formatPlaybackTime(9)).toBe("0:09");
+    expect(viewerVideo.formatPlaybackTime(125.9)).toBe("2:05");
+    expect(viewerVideo.formatPlaybackTime(3661)).toBe("1:01:01");
+  });
+
+  // 反证：若 clampSeekTime 放行负数、超过 duration 或 NaN ⇒ 拖动进度条时 `<video>.currentTime` 越界，本条红。
+  it("clampSeekTime 将拖动时间严格钳位在 [0, duration]", () => {
+    expect(viewerVideo.clampSeekTime(-10, 120)).toBe(0);
+    expect(viewerVideo.clampSeekTime(45.5, 120)).toBe(45.5);
+    expect(viewerVideo.clampSeekTime(200, 120)).toBe(120);
+    expect(viewerVideo.clampSeekTime(Number.NaN, 120)).toBe(0);
+    expect(viewerVideo.clampSeekTime(30, 0)).toBe(0);
+    expect(viewerVideo.clampSeekTime(30, Number.NaN)).toBe(0);
+  });
+
+  // 反证：若 normalizeVolume 允许越出 [0, 1] 或保留浮点噪声 ⇒ 音量滑块与 `<video>.volume` 不同步，本条红。
+  it("normalizeVolume 将音量钳位到 [0, 1] 并规整两位小数", () => {
+    expect(viewerVideo.normalizeVolume(-0.2)).toBe(0);
+    expect(viewerVideo.normalizeVolume(0)).toBe(0);
+    expect(viewerVideo.normalizeVolume(0.35000000001)).toBe(0.35);
+    expect(viewerVideo.normalizeVolume(1.5)).toBe(1);
+    expect(viewerVideo.normalizeVolume(Number.NaN)).toBe(1);
+  });
+});

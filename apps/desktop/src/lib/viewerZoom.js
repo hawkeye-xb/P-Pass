@@ -109,15 +109,32 @@ export function createViewerZoom(imgEl, options = {}) {
 }
 
 /**
- * 判断键盘事件是否应被大图查看器拦截（忽略输入框/文本域/select 内的按键）。
+ * 判断键盘事件是否应被大图查看器拦截（忽略输入框/文本域/select 内的按键；
+ * 空格键用于视频播放/暂停，仅在非按钮/菜单/文本输入焦点上触发，避免劫持原生控件激活）。
  *
  * @param {KeyboardEvent} event
- * @returns {"prev" | "next" | "zoom-in" | "zoom-out" | "reset" | null}
+ * @returns {"prev" | "next" | "zoom-in" | "zoom-out" | "reset" | "toggle-play" | null}
  */
 export function viewerShortcutAction(event) {
   if (!event || event.altKey || event.ctrlKey || event.metaKey) return null;
-  const tag = event.target?.tagName?.toUpperCase?.();
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || event.target?.isContentEditable) {
+  const target = event.target;
+  const tag = target?.tagName?.toUpperCase?.();
+  const isRangeInput = tag === "INPUT" && target?.type?.toLowerCase?.() === "range";
+  if (event.key === " " || event.code === "Space") {
+    if (
+      tag === "BUTTON" ||
+      tag === "A" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      (tag === "INPUT" && !isRangeInput) ||
+      target?.isContentEditable ||
+      target?.closest?.('button, a[href], [role="button"], [role="menuitem"], [role="option"]')
+    ) {
+      return null;
+    }
+    return "toggle-play";
+  }
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
     return null;
   }
   switch (event.key) {

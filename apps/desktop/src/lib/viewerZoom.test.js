@@ -99,4 +99,32 @@ describe("viewerShortcutAction", () => {
     expect(viewerShortcutAction({ key: "ArrowRight", target: input })).toBeNull();
     expect(viewerShortcutAction({ key: "ArrowRight", ctrlKey: true, target: document.body })).toBeNull();
   });
+
+  // 反证：若 Space 在非按钮区域不返回 toggle-play，或在按钮/文本输入上误劫持 Space，
+  // 或在 range 进度条上误把左右键判成 prev/next ⇒ 本条红。
+  it("Space 仅在非按钮/非文本输入/非菜单焦点上触发 toggle-play，且 range 滑块保留左右键拖动不翻页", () => {
+    expect(viewerShortcutAction({ key: " ", target: document.body })).toBe("toggle-play");
+
+    const range = document.createElement("input");
+    range.type = "range";
+    expect(viewerShortcutAction({ key: " ", target: range })).toBe("toggle-play");
+    expect(viewerShortcutAction({ key: "ArrowLeft", target: range })).toBeNull();
+    expect(viewerShortcutAction({ key: "ArrowRight", target: range })).toBeNull();
+
+    const btn = document.createElement("button");
+    const icon = document.createElement("span");
+    btn.appendChild(icon);
+    expect(viewerShortcutAction({ key: " ", target: btn })).toBeNull();
+    expect(viewerShortcutAction({ key: " ", target: icon })).toBeNull();
+
+    const textInput = document.createElement("input");
+    textInput.type = "text";
+    expect(viewerShortcutAction({ key: " ", target: textInput })).toBeNull();
+
+    const menuItem = document.createElement("div");
+    menuItem.setAttribute("role", "menuitem");
+    expect(viewerShortcutAction({ key: " ", target: menuItem })).toBeNull();
+
+    expect(viewerShortcutAction({ key: " ", metaKey: true, target: document.body })).toBeNull();
+  });
 });
