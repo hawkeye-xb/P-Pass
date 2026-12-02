@@ -11,7 +11,7 @@
 1. **传输层三模式枚举**：在 `crates/transport` 引入 `TransportMode`（`LanOnly` / `CustomRelay` / `PublicN0`），取代模糊的 `n0_services: bool + relay_urls`；`LanOnly` 与 `CustomRelay` 均以 `iroh::endpoint::presets::Minimal` 构造，彻底消除向 `n0.computer`（`iroh.link`）的隐式 Pkarr/DNS 与中继外联。
 2. **统一纯局域网底座（三层直连兜底）**：基于仓内已锁定的 `iroh 1.5.0` 引入官方 `iroh-mdns-address-lookup 0.6.1`（零核心依赖分裂），叠加「配对二维码携带 `mode + lan_addrs + relay_urls` + 本地持久化记住上次成功局域网 IP」作为 AP 隔离/无组播环境兜底；同时经统一 UniFFI 绑定（`mobile_ffi.rs`）同步至手机控制面 `CtrlClient` 与数据面 `BlobsProvider`（覆盖 #535）。
 3. **桌面唯一地区初值判定 + 手机纯跟随（未配对 0 外联）**：
-   - **Desktop（macOS / Windows）**：仅首次无配置初始化时读取系统准确 Region（只看地区码、不看语言；获取不到按 CN / `LanOnly` 保守兜底），**零 GeoIP 外联**。海外准确地区默认 `PublicN0`（家里仍优先 mDNS + 内网 IP 秒直连，外出走 n0 兜底）；CN 或地区未知默认 `LanOnly`，对外明确口径为「默认纯局域网直传，需要远程访问请配置自建中继（`CustomRelay`）」，出码页轻挂「家人不在同一 Wi-Fi？」直达自建中继配置并实时刷新二维码，不向 CN 宣传海外 `PublicN0`（仅在高级选项保留手动二次确认开启/自定义填写）。
+   - **Desktop（macOS / Windows）**：仅首次无配置初始化时读取系统准确 Region（只看地区码、不看语言；获取不到按 CN / `LanOnly` 保守兜底），**零 GeoIP 外联**。海外准确地区默认 `PublicN0`（家里仍优先 mDNS + 内网 IP 秒直连，外出走 n0 兜底）；CN 或地区未知默认 `LanOnly`，对外明确口径为「默认纯局域网直传，需要远程访问请配置自建中继（`CustomRelay`）」。CN Desktop Onboarding 出码页直接展示配对二维码、**零拦截可自然跳过**，仅给轻量提示「同一 Wi-Fi 下扫码直连」，出码页/设置页支持配置自建中继（保存实时刷新二维码）并附轻量 **FAQ 链接**说明远程访问与自建方法；CN 界面**不主动推荐、不显眼暴露** `PublicN0` 开关（懂行用户可自行查阅 FAQ / 文档后在高级配置或自定义中继中填写/开启）。
    - **手机端（iOS / Android）**：**彻底移除一切地区判断**，自身无内置默认中继、未配对 0 外联；扫码建连时完全跟随桌面二维码携带的 `mode + lan_addrs + relay_urls` 并落盘；配对后桌面变更配置经加密 `hello` 握手自动同步；在「更多 → 连接方式」低调展示当前模式并保留应急手动修改或重新扫码刷新入口（防死锁）。
    - **存量老用户升级**：遵循「读现状初始化，不写迁移」，已配对存量用户升级后保留原可用通道语义，绝不静默断连。
 
@@ -37,7 +37,7 @@
 | `PublicN0` | `presets::N0` | `default_relay_mode()` | n0 Pkarr/DNS + `MdnsAddressLookup` | 沿用现有机制 | n0 公共中继/DNS（直连优先） |
 
 - **`MdnsAddressLookup` 容错与过滤**：使用 `iroh-mdns-address-lookup = "0.6.1"`，通过 `AddrFilter` 剔除 CGNAT（`100.64.0.0/10`）与虚拟隧道地址；`LanOnly` 下同时剥离所有 `Relay` 地址。若宿主环境禁止绑定 UDP 5353（权限被拒/无组播网卡），记录 `warn` 并降级继续绑定端点，**绝不阻塞 `IrohTransport::bind`**。
-- **消除 `LanOnly` 下的无意义 `online()` 阻塞（含 #1180）**：`IrohTransport::wait_online()` 在无中继模式（`LanOnly`）下直接返回 `true`（`ep.online()` 无 relay 时永不就绪），同步消除 `crates/daemon/src/main.rs:737` 启动白等 10s 与误报日志；`crates/transport/src/provider.rs` 的 `ProviderEndpoint::waits_for_online()` 亦仅在 `CustomRelay` / `PublicN0` 下返回 `true`，`LanOnly` 立即就绪。
+- **消除 `LanOnly` 下的无意义 `online()` 阻塞**：`IrohTransport::wait_online()` 在无中继模式（`LanOnly`）下直接返回 `true`（`ep.online()` 无 relay 时永不就绪），同步消除 `crates/daemon/src/main.rs:737` 启动白等 10s 与误报日志；`crates/transport/src/provider.rs` 的 `ProviderEndpoint::waits_for_online()` 亦仅在 `CustomRelay` / `PublicN0` 下返回 `true`，`LanOnly` 立即就绪（注：`PublicN0` / `CustomRelay` 下网络恢复仍由 #1180 独立跟踪，不因本方案关闭）。
 
 ### 2. 三层局域网直连兜底、手机纯跟随与 #535 双通道同步
 
@@ -48,11 +48,11 @@
      - `LanOnly` 仅输出 `&m=lan&ip=...`；`CustomRelay` 输出 `&m=custom&r=<自建>&ip=...`；`PublicN0` 输出 `&m=n0[&r=<n0>]&ip=...`。
    - `crates/transport/src/pair_link.rs` 扩展解析 `&m=`、`&r=`（支持多地址校验）与 `&ip=`（校验单播 IP:port），并兼容既有无 `&m=` 的旧版二维码（缺 `&m=` 时按兼容旧桌面推导为 `PublicN0` 或按 `&a=` 解析）。
 3. **第三层（持久化记住上次成功局域网 IP）**：
-   - 控制面或数据面建立 `PathKind::Lan` 连接时，提取对端已选直连 `SocketAddr`（经 `is_cgnat` 过滤），回写至本地配对记录：iOS `PairingRecord.swift` 与 Android `Stores.kt`（`Pairing`）新增可选字段 `transportMode`、`relayUrls`、`lastLanAddrs`（默认空、兼容旧 JSON），重连拨号时合并进 `PeerAddrParts` / `peerToken`；桌面端在 `pairing_store` / 内存地址簿保留最近成功局域网地址。AP 隔离导致 mDNS 失效时，只要 IP 未变即可零配置回连。
+   - 控制面或数据面建立 `PathKind::Lan` 连接时，提取对端已选直连 `SocketAddr`（经 `is_cgnat` 过滤），回写至本地配对记录：iOS `PairingRecord.swift`（采用 `Optional` 字段或自定义 `init(from:)` 的 `decodeIfPresent`，确保旧 `pairing.json` 缺键绝不抛错触发误判未配对）与 Android `Stores.kt`（`Pairing` 默认值 + `ignoreUnknownKeys`）新增可选字段 `transportMode`、`relayUrls`、`lastLanAddrs`，重连拨号时合并进 `PeerAddrParts` / `peerToken`；桌面端在 `pairing_store` / 内存地址簿保留最近成功局域网地址。AP 隔离导致 mDNS 失效时，只要 IP 未变即可零配置回连。
 4. **手机纯跟随与配对后加密 `hello` 同步（覆盖 #535 + 防死锁）**：
    - **双通道同源（#535）**：`crates/transport/src/mobile_ffi.rs` 导出 `FfiTransportMode`（`LanOnly` / `CustomRelay { relay_urls }` / `PublicN0`），同时接入 `CtrlConfig.mode` 与 `Provider::with_config(root, config)`（取代无参 `Provider::new` 的写死 n0）。扫码时手机先解析二维码得到 `mode + relay_urls + lan_addrs`，再以对应模式绑定 `CtrlClient` 建连；SPAKE2 验签通过后原子落盘并同步应用到 `BlobsProvider`。
-   - **配对后自动同步**：在 `crates/proto/src/msgs.rs` 的 `Hello`（以及 iOS `PPassCore/Proto`、Android `proto` 镜像模型）新增可选字段 `transport_config: Option<TransportSyncConfig>`（含 `mode` 与 `relay_urls`，沿用 `Hello` 既有规则：仅向已配对成员下发、未配对 peer 一律省略，旧客户端按 `ignoreUnknownKeys` / `#[serde(default)]` 安全忽略）。桌面修改传输模式或自建中继后，手机在下次加密 `hello` 握手即自动更新本地落盘配置，并触发 `CtrlClient.shutdown()` + `Provider.park()` 重建双端点。
-   - **防死锁补丁**：在手机端「更多 → 连接方式」低调展示当前模式（`仅局域网` / `自建中继` / `公共中继`），同时保留**应急手动修改**（编辑自建中继地址或切换模式）与**重新扫码刷新连接**入口，防止电脑更换自建中继域名时手机离线无法经 `hello` 同步导致失联死锁。
+   - **配对后自动同步**：在 `crates/proto/src/msgs.rs` 的 `Hello`（以及 iOS `PPassCore/Proto`、Android `proto` 镜像模型）新增可选字段 `transport_config: Option<TransportSyncConfig>`（含 `mode` 与 `relay_urls`，沿用 `Hello` 既有规则：仅向已配对成员下发、未配对 peer 一律省略，旧客户端按 `ignoreUnknownKeys` / `#[serde(default)]` 安全忽略）。桌面修改传输模式或自建中继后，在手机未启用本地手动覆盖时，下次加密 `hello` 握手即自动更新本地落盘配置并重建双端点（`CtrlClient.shutdown()` + `Provider.park()`）。
+   - **防死锁补丁与优先级**：在手机端「更多 → 连接方式」低调展示当前模式（`仅局域网` / `自建中继` / `公共中继`），同时保留**应急手动修改**（编辑自建中继地址或切换模式）与**重新扫码刷新连接**入口，防止电脑更换自建中继域名时手机离线无法经 `hello` 同步导致失联死锁；手动修改后标记本地覆盖（与桌面 `hello` 配置一致时自动清标收敛，不一致时不静默回滚，直至用户重扫或点「跟随电脑」）。
 
 ### 3. Desktop 唯一地区初值判定与存量升级语义
 
@@ -60,8 +60,9 @@
   - 仅当桌面端首次初始化（无既有 `config.toml`，经 `config::init_config` / `init_config_with` → `render_first_run_config` 由 IPC 调起）时，调用 `crates/platform/` 的系统地区接口读取 **OS Region 码（只看 Region，不看界面语言**——macOS 读系统 Locale Country/Region Code，Windows 读 `GetUserGeoID` / `GetGeoInfoEx` ISO 3166-1 alpha-2）；**无法获取地区码、为空或格式异常时，保守按 `CN` / `LanOnly` 兜底**。
   - **海外准确地区（非 `CN` 且合法）**：默认写入 `PublicN0`（同局域网仍优先 mDNS + 内网 IP 秒直连，外出自动走 n0 兜底）。
   - **CN 或地区未知**：默认写入 `LanOnly`。对外明确口径与引导为**「默认纯局域网直传，需要远程访问请配置自建中继（`CustomRelay`）」**：
-    - 桌面出码页轻挂一行「家人不在同一 Wi-Fi？」入口，指向自建中继配置；保存后二维码立即刷新带入新 `mode + relay_urls + lan_addrs`；
-    - 不向 CN 用户宣传或承诺海外 `PublicN0`，仅在桌面「高级设置 → 传输模式」保留手动二次确认弹窗开启 `PublicN0` 与自定义填写能力给懂行用户自选。
+    - **Onboarding 出码页零拦截**：直接展示配对二维码，**零拦截可自然跳过**（不弹阻断框），仅提供轻量提示「同一 Wi-Fi 下扫码直连」；
+    - **自建中继与 FAQ 入口**：出码页（如轻挂「家人不在同一 Wi-Fi？」）与桌面设置页均允许配置自建中继（`CustomRelay`，保存后二维码立即刷新带入最新 `mode + relay_urls + lan_addrs`），并附轻量 **FAQ 链接**（复用白名单官网域名 `p-pass.hawkeye-xb.com`）说明远程访问与自建配置方法；
+    - **不主动暴露或推销 `n0`**：CN 界面**不主动推荐、不显眼暴露** `PublicN0` 公共中继开关；有动手能力的用户自行查阅 FAQ / 文档研究出 `n0` 后，可在高级配置（如 `config.toml` 或折叠的高级选项）或自定义中继中自行填写/开启即可。
 - **手机端（iOS / Android）**：**不做任何地区判定**，无内置默认中继、未配对 0 外联，完全跟随桌面。
 - **存量老用户升级语义（严格遵循「读现状初始化，不写迁移」）**：
   - **桌面端**（`crates/daemon/src/config.rs`）：旧 `config.toml` 无 `transport_mode` 字段时，按现状推导——`relay_urls` 非空 ⇒ `CustomRelay`；`relay_urls` 为空且已存在已配对设备 ⇒ 推导为 `PublicN0`（保住存量用户既有跨网通道，绝不静默断连）；全新安装（无 `config.toml`）才走上述地区判定并显式写入 `transport_mode`。
@@ -132,7 +133,7 @@
 ## 拆卡建议（拍板后按序推进）
 
 1. **卡 1（核心 · 传输底座）**：`crates/transport` 引入 `TransportMode`（`LanOnly`/`CustomRelay`/`PublicN0`）、接入 `iroh-mdns-address-lookup 0.6.1` 与 `AddrFilter`、`IrohTransport::wait_online` 与 `provider.rs` 在 `LanOnly` 直接就绪（含 E2 断外网 mDNS 与反证测试）。
-2. **卡 2（核心 · 桌面地区初值、配对串与 `hello` 同步协议）**：`crates/platform/`（桌面 OS Region 读取，缺失按 CN 兜底）、`crates/proto/src/msgs.rs`（`Hello.transport_config`）、`crates/daemon/src/{config.rs,pairing.rs,pairing_store.rs,main.rs}`、`crates/storage/**`（若扩展配对表）与 `crates/transport/src/pair_link.rs` 支持 `transport_mode`（含存量无迁移推导与 `main.rs` 跳过 `LanOnly` 中继等待）、二维码 `&m=&r=&ip=`（实际监听端口）编解码及桌面 `lastLanAddrs` 持久化。
-3. **卡 3（核心 · 手机纯跟随与双通道 UniFFI 同步，关闭 #535）**：`crates/transport/src/mobile_ffi.rs`、`apps/ios/Packages/PPassCore/Sources/PPassCore/Proto/**`、`apps/ios/PPass/Live/{LiveTransport,LivePairing,LiveFlowPorts,PairingRecord}.swift`、`apps/android/.../{proto,transport/{DaemonClient,PeerAddrToken,Stores,PairFlow},backup/flow/AndroidNativeIrohBlobsProvider}.kt` 实现未配对 0 外联、扫码跟随 `mode + lan_addrs + relay_urls`、配对后 `hello` 自动同步与 `CtrlClient`/`BlobsProvider` 双通道重建及 `lastLanAddrs` 刷新。
-4. **卡 4（盯梢 · 桌面配置引导与手机防死锁入口 UI）**：桌面出码页「家人不在同一 Wi-Fi？」自建中继入口（保存实时刷新二维码）、桌面高级设置传输模式（含 CN 手动切 `PublicN0` 二次确认）；手机端「更多 → 连接方式」低调展示当前模式 + 应急手动修改 / 重扫二维码刷新入口及三端 i18n 同步（无手机端地区判定）。
+2. **卡 2（核心 · 桌面地区初值、配对串与 `hello` 同步协议）**：`crates/platform/`（桌面 OS Region 读取，缺失按 CN 兜底）、`crates/proto/src/msgs.rs`（`Hello.transport_config`）、`crates/daemon/src/{config.rs,pairing.rs,pairing_store.rs,main.rs}`、`crates/storage/**`（若扩展配对表）与 `crates/transport/src/pair_link.rs` 支持 `transport_mode`（含存量无迁移推导与 `main.rs` 跳过 `LanOnly` 中继等待）、二维码 `&m=&r=&ip=`（实际监听端口）编解码及桌面 `lastLanAddrs` 持久化（含 E2 合同测试：旧 `config.toml` 无迁移推导、未知地区保守回退 `LanOnly`、`&m=&r=&ip=` 往返与非法参数反证、`Hello.transport_config` 仅向已配对成员下发）。
+3. **卡 3（核心 · 手机纯跟随与双通道 UniFFI 同步，关闭 #535）**：`crates/transport/src/mobile_ffi.rs`、`apps/ios/Packages/PPassCore/Sources/PPassCore/Proto/**`、`apps/ios/PPass/Live/{LiveTransport,LivePairing,LiveFlowPorts,PairingRecord}.swift`、`apps/android/.../{proto,transport/{DaemonClient,PeerAddrToken,Stores,PairFlow},backup/flow/AndroidNativeIrohBlobsProvider}.kt` 实现未配对 0 外联、扫码跟随 `mode + lan_addrs + relay_urls`、配对后 `hello` 自动同步（含应急手动覆盖优先级）、`CtrlClient`/`BlobsProvider` 双通道重建及 `lastLanAddrs` 刷新（含 E2 合同测试：未配对 0 外联、旧 `pairing.json` 解码兼容、`CustomRelay` 零 n0 双通道同步与手动覆盖不静默回滚）。
+4. **卡 4（盯梢 · 桌面引导/FAQ 与手机防死锁入口 UI）**：CN Desktop Onboarding 出码页零拦截直接出码 + 轻量提示「同一 Wi-Fi 下扫码直连」；出码页与设置页自建中继（`CustomRelay`）配置入口 + 轻量 FAQ 链接（保存实时刷新二维码），CN 界面不主动推荐或显眼暴露 `PublicN0` 开关（仅高级配置/自定义中继可自行填写或开启）；手机端「更多 → 连接方式」低调展示当前模式 + 应急手动修改 / 重扫二维码刷新入口及三端 i18n 同步（无手机端地区判定）。
 5. **卡 5（核心 · 平台组播权限与 E3 真机验收）**：iOS `Info.plist` 补 `NSBonjourServices: [_irohv1._udp]` 与 `PPass.entitlements` 接 Apple Multicast entitlement（并行提审）；Android `AndroidManifest.xml` 补 `CHANGE_WIFI_MULTICAST_STATE` 与 `MulticastLockGuard` 生命周期；四端断外网局域网配对/传输、配对后改自建中继 `hello` 同步与 AP 隔离回退真机实证。
