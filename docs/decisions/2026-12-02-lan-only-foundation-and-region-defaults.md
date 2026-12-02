@@ -34,13 +34,13 @@
 | `PublicN0` | `presets::N0` | `default_relay_mode()` | n0 Pkarr/DNS + `MdnsAddressLookup` | 沿用现有机制 | n0 公共中继/DNS（直连优先） |
 
 - **`MdnsAddressLookup` 容错与过滤**：使用 `iroh-mdns-address-lookup = "0.6.1"`，通过 `AddrFilter` 剔除 CGNAT（`100.64.0.0/10`）与虚拟隧道地址；`LanOnly` 下同时剥离所有 `Relay` 地址。若宿主环境禁止绑定 UDP 5353（权限被拒/无组播网卡），记录 `warn` 并降级继续绑定端点，**绝不阻塞 `IrohTransport::bind`**。
-- **消除 #1180 在纯局域网的 15s 阻塞**：`crates/transport/src/provider.rs` 的 `ProviderEndpoint::waits_for_online()` 仅在 `CustomRelay` / `PublicN0` 下返回 `true`，`LanOnly` 立即就绪。
+- **消除 `LanOnly` 下的无意义 `online()` 阻塞（含 #1180）**：`IrohTransport::wait_online()` 在无中继模式（`LanOnly`）下直接返回 `true`（`ep.online()` 无 relay 时永不就绪），同步消除 `crates/daemon/src/main.rs:737` 启动白等 10s 与误报日志；`crates/transport/src/provider.rs` 的 `ProviderEndpoint::waits_for_online()` 亦仅在 `CustomRelay` / `PublicN0` 下返回 `true`，`LanOnly` 立即就绪。
 
 ### 2. 三层局域网直连兜底与 #535 双通道同步
 
 1. **第一层（mDNS 自动发现）**：桌面常驻 daemon 持续发布 `_irohv1._udp`；手机端随 `CtrlClient` / `BlobsProvider` 绑定按需启停（`closeIfIdle` / `park` 时连同 `MdnsAddressLookup` `DropGuard` 一并释放，零后台常驻耗电）。
 2. **第二层（二维码携带局域网 IP）**：
-   - `crates/daemon/src/pairing.rs` 在生成 `ppf://pair?...` 时从 `IrohTransport::local_addr()` 筛选最多 2 个优选非 CGNAT 局域网地址（优先私有 IPv4 `192.168/10/172.16` + 端口 `DESKTOP_BIND_ADDR` 41145，按需附带非裸 link-local IPv6），追加 `&ip=<addr1>[,<addr2>]`；`pair_qr.rs` 低纠错 `EcLevel::L` 下仍保持低密度易扫。
+   - `crates/daemon/src/pairing.rs` 在生成 `ppf://pair?...` 时从 `IrohTransport::local_addr()` 筛选最多 2 个优选非 CGNAT 局域网地址（优先私有 IPv4 `192.168/10/172.16` 搭配 `local_addr()` 返回的实际监听端口——桌面首启默认 `41145`，若经 `config.toml` / `PPF_BIND_ADDR` 自定义或系统分配端口则原样保留；按需附带非裸 link-local IPv6），追加 `&ip=<addr1>[,<addr2>]`；`pair_qr.rs` 低纠错 `EcLevel::L` 下仍保持低密度易扫。
    - `crates/transport/src/pair_link.rs` 扩展解析 `&ip=` 写入 `PeerAddr`，并保持对既有 `&r=`、历史 `&a=`、纯 `node+t` 向后兼容；校验 IP:port 合法性并拒绝非单播/非法端口。`LanOnly` 仅输出 `&ip=`；`CustomRelay` 输出 `&r=<自建>&ip=<局域网>`；`PublicN0` 输出 `&r=<n0>&ip=<局域网>`。
 3. **第三层（持久化记住上次成功局域网 IP）**：
    - 控制面或数据面建立 `PathKind::Lan` 连接时，提取对端已选直连 `SocketAddr`（经 `is_cgnat` 过滤），回写至本地配对记录：iOS `PairingRecord.swift` 与 Android `Stores.kt`（`Pairing`）新增可选字段 `lastLanAddrs: [String]`（默认空、兼容旧 JSON），重连拨号时合并进 `PeerAddrParts` / `peerToken`；桌面端在 `pairing_store` / 内存地址簿保留最近成功局域网地址。AP 隔离导致 mDNS 失效时，只要 IP 未变即可零配置回连。
@@ -53,7 +53,7 @@
 | 平台 | 地区判定（纯本机，零网络请求） | CN 判据 | CN 新装默认 | 海外新装默认 |
 |---|---|---|---|---|
 | **iOS** | 首屏引导前异步读 `StoreKit.Storefront.current?.countryCode`；离线或 `nil` 回退 `Locale.current.region?.identifier` | `"CHN"`（Storefront）或 `"CN"`（Locale） | `LanOnly` | `PublicN0`（直连优先） |
-| **macOS / Windows** | 读系统 Locale 地区码（桌面首启 `config init` / `render_first_run_config` 落盘 `transport_mode`） | `"CN"` | `LanOnly` | `PublicN0`（直连优先） |
+| **macOS / Windows** | 读系统 Locale 地区码（桌面首启 `config::init_config` / `init_config_with` → `render_first_run_config` 经 IPC 落盘 `transport_mode`） | `"CN"` | `LanOnly` | `PublicN0`（直连优先） |
 | **Android** | 读 `Locale.getDefault().country`（支持 `LocaleList.getDefault()[0]`） | `"CN"` | `LanOnly` | `PublicN0`（直连优先） |
 
 - **Onboarding 与高级设置交互**：
@@ -85,7 +85,7 @@
 
 ### 1. 核心路径与适应度门禁影响
 
-- **命中 `.github/core-paths.txt`（人控）**：`crates/transport/**`、`crates/daemon/src/pairing.rs`、`apps/ios/PPass/{Info.plist,PPass.entitlements,Live/{LiveTransport,LivePairing,PairingRecord}.swift}`、`apps/android/app/src/main/{AndroidManifest.xml,java/com/hawkeyexb/ppass/transport/{DaemonClient,PeerAddrToken,Stores}.kt}`。
+- **命中 `.github/core-paths.txt`（人控）**：`crates/transport/**`、`crates/daemon/src/{pairing.rs,pairing_store.rs}`、`crates/storage/**`（若 `lastLanAddrs` 持久化进配对表）、`apps/ios/PPass/{Info.plist,PPass.entitlements,Live/{LiveTransport,LivePairing,PairingRecord}.swift}`、`apps/android/app/src/main/{AndroidManifest.xml,java/com/hawkeyexb/ppass/transport/{DaemonClient,PairFlow,PeerAddrToken,Stores}.kt}`。
 - **`tools/check-egress.py`**：`iroh-mdns-address-lookup` / `swarm-discovery` 非 `HTTP_DEPS` 亦非 `BANNED_DEPS`；`crates/transport/src/iroh_impl.rs` 已登记在 `tools/egress-allowlist.txt`（仅更新用途说明）；iOS `StoreKit.Storefront.current` 不触发 `SWIFT` 网络正则且无外联 host；**零新增外联白名单条目**。
 - **`tools/check-autostart.py` 与 `tools/check-disk-growth.py`**：无新增自启/后台拉起点；模式与 `lastLanAddrs` 复用既有 `config.toml` / `pairing.json` / 偏好存储，**不新增落盘目录**，严守 1x 占盘。
 - **`deny.toml` 许可证**：新增依赖 `iroh-mdns-address-lookup 0.6.1`（MIT OR Apache-2.0）、`swarm-discovery 0.6.6`（Apache-2.0）、`acto 0.8.2`（Apache-2.0 OR MIT）、`hickory-proto 0.26.4`（MIT OR Apache-2.0）全部在 `allow` 白名单内。
@@ -94,7 +94,7 @@
 
 - **已知限制**：处于 `LanOnly` 且路由器开启 AP 隔离（禁用组播）时，若电脑 DHCP 更换了局域网 IP，需重新扫码一次刷新 `&ip=`。
 - **iOS 审批前置**：`com.apple.developer.networking.multicast` 需由产品负责人用 Apple Developer 账号提交审批；审批完成前 iOS 仍可通过二维码 `&ip=` + `lastLanAddrs` 完成纯局域网配对与备份。
-- **回滚策略**：配置字段与 `pairing.json` 均向后兼容；可随时通过地区默认值配置切回或关闭 mDNS 挂载而不影响已有配对数据。
+- **回滚策略**：手机端 `pairing.json`（`ignoreUnknownKeys` / `Codable` 默认值）可安全回滚；桌面端因旧版 `crates/daemon/src/config.rs` 的 `Overlay` 启用了 `#[serde(deny_unknown_fields)]`，若需从 0.13.1 降级回旧版 daemon，须先从 `config.toml` 移除 `transport_mode` 行（否则旧版 daemon 会因未知字段拒启）。线上无需降级时，亦可随时将地区默认切回 `PublicN0` 或停用 mDNS 挂载而不影响已有配对数据。
 
 ## 备选
 
@@ -128,8 +128,8 @@
 
 ## 拆卡建议（拍板后按序推进）
 
-1. **卡 1（核心 · 传输底座）**：`crates/transport` 引入 `TransportMode`（`LanOnly`/`CustomRelay`/`PublicN0`）、接入 `iroh-mdns-address-lookup 0.6.1` 与 `AddrFilter`、`provider.rs` 跳过 `LanOnly` `online()` 阻塞（含 E2 断外网 mDNS 与反证测试）。
-2. **卡 2（核心 · 配对串与 daemon 配置）**：`crates/daemon/src/{config.rs,pairing.rs,main.rs}` 与 `crates/transport/src/pair_link.rs` 支持 `transport_mode` 配置（含存量无迁移推导）与二维码 `&ip=` 编解码、桌面 `lastLanAddrs` 持久化。
+1. **卡 1（核心 · 传输底座）**：`crates/transport` 引入 `TransportMode`（`LanOnly`/`CustomRelay`/`PublicN0`）、接入 `iroh-mdns-address-lookup 0.6.1` 与 `AddrFilter`、`IrohTransport::wait_online` 与 `provider.rs` 在 `LanOnly` 直接就绪（含 E2 断外网 mDNS 与反证测试）。
+2. **卡 2（核心 · 配对串与 daemon 配置）**：`crates/daemon/src/{config.rs,pairing.rs,pairing_store.rs,main.rs}`、`crates/storage/**`（若扩展配对表）与 `crates/transport/src/pair_link.rs` 支持 `transport_mode` 配置（含存量无迁移推导与 `main.rs` 跳过 `LanOnly` 中继等待）、二维码 `&ip=`（实际监听端口）编解码及桌面 `lastLanAddrs` 持久化。
 3. **卡 3（核心 · 手机双通道 UniFFI 同步，关闭 #535）**：`crates/transport/src/mobile_ffi.rs`、`apps/ios/PPass/Live/{LiveTransport,LivePairing,LiveFlowPorts,PairingRecord}.swift`、`apps/android/.../{DaemonClient,PeerAddrToken,Stores,PairFlow,AndroidNativeIrohBlobsProvider}.kt` 全链路透传 `FfiTransportMode` 与 `lastLanAddrs` 刷新。
 4. **卡 4（盯梢 · 地区默认初始化与高级设置 UI）**：三端地区判定（iOS `StoreKit.Storefront` + `Locale`；桌面/Android `Locale`）、CN Onboarding 轻量提示、三端「高级设置 → 传输模式」与 CN 切 `PublicN0` 二次确认弹窗及 i18n 同步。
 5. **卡 5（核心 · 平台组播权限与 E3 真机验收）**：iOS `Info.plist` 补 `NSBonjourServices: [_irohv1._udp]` 与 `PPass.entitlements` 接 Apple Multicast entitlement（并行提审）；Android `AndroidManifest.xml` 补 `CHANGE_WIFI_MULTICAST_STATE` 与 `MulticastLockGuard` 生命周期；四端断外网局域网配对/传输 + AP 隔离回退真机实证。
