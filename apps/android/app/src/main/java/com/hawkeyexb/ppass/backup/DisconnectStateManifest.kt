@@ -156,6 +156,11 @@ enum class DisconnectState(
             "本机权限史，与配对无关，断开不碰",
         owners = listOf("com.hawkeyexb.ppass.backup.AlbumAccessPromptPrefs"),
     ),
+    APP_LANGUAGE(
+        StateLocation.SHARED_PREFS, "ppass_language.xml", DisconnectDisposition.KEEP,
+        "#2228：应用内界面语言偏好（跟随系统 / 中文 / English）是用户对这台手机的偏好，与配对无关，断开保留",
+        owners = listOf("com.hawkeyexb.ppass.i18n.AppLanguagePrefs"),
+    ),
     FOLDER_REGISTRY(
         StateLocation.FILES, "folder-registry.json", DisconnectDisposition.KEEP,
         "#1762：素材文件夹的目录授权（SAF 书签 + opaque 映射）是用户对本机的授权，与配对无关——断开、重连、换桌面都沿用；order 行随账本认领语义走（换桌面由 claimOwner 清，内容按哈希重新备份）",

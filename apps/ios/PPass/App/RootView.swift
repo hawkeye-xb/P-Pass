@@ -55,6 +55,8 @@ struct RootView: View {
         .alert(L.s("notice_title"), isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) {
             Button(L.s("ok_got_it")) {}
         } message: { Text(app.notice?.message ?? "") }
+        .environment(\.locale, app.effectiveLocale)
+        .id(app.language)
     }
 
     private func applyLaunchRoute() {

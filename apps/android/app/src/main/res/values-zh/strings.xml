@@ -302,6 +302,10 @@
     <string name="auto_backup_rule_none_hint">没有照片访问权限。</string>
     <string name="auto_backup_from_today_empty">今天新拍的照片会自动传到电脑。去拍一张试试。</string>
     <string name="more_label">更多</string>
+    <string name="setting_language">语言</string>
+    <string name="language_system">跟随系统</string>
+    <string name="language_zh">中文</string>
+    <string name="language_en">English</string>
     <string name="about_label">关于</string>
     <string name="about_tagline">跨生态家庭的照片中心，不用自己搭服务器。</string>
     <string name="about_website">官网</string>

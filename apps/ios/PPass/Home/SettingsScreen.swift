@@ -4,17 +4,17 @@ import SwiftUI
 
 struct SettingsScreen: View {
     @EnvironmentObject var app: AppModel
-    @State private var path: [Route] = []
     @State private var showDetails = false
     @State private var cancelSnapshot: RemainingSnapshot?
     @State private var asking = false
+    @State private var askingLanguage = false
     @State private var showFilePicker = false
     @State private var cacheToast: String?
 
     enum Route: CaseIterable, Hashable { case bucket, storage, diagnostics, more, about }
 
     var body: some View {
-        NavigationStack(path: $path) {
+        NavigationStack(path: $app.settingsPath) {
             List {
                 HeroCard()
                 if let n = app.backgroundNotice {
@@ -84,14 +84,14 @@ struct SettingsScreen: View {
                 secondaryDestination(route).toolbar(.hidden, for: .tabBar)
             }
         }
-        .onAppear { if app.wantsScopeEditor { app.wantsScopeEditor = false; path = [.bucket] } }
-        .onChange(of: app.wantsScopeEditor) { wants in if wants { app.wantsScopeEditor = false; path = [.bucket] } }
+        .onAppear { if app.wantsScopeEditor { app.wantsScopeEditor = false; app.settingsPath = [.bucket] } }
+        .onChange(of: app.wantsScopeEditor) { wants in if wants { app.wantsScopeEditor = false; app.settingsPath = [.bucket] } }
         .onAppear {
             switch LaunchRoute.current {
-            case .bucket: path = [.bucket]
-            case .storage: path = [.storage]
-            case .diagnostics: path = [.diagnostics]
-            case .about: path = [.about]
+            case .bucket: app.settingsPath = [.bucket]
+            case .storage: app.settingsPath = [.storage]
+            case .diagnostics: app.settingsPath = [.diagnostics]
+            case .about: app.settingsPath = [.about]
             default: break
             }
         }
@@ -102,7 +102,7 @@ struct SettingsScreen: View {
         case .bucket:
             BucketScreen(firstTime: false) { selected, known, wantsAll in
                 app.albumsChosen(selected, known: known, wantsAll: wantsAll, firstTime: false) {
-                    path.removeAll()
+                    app.settingsPath.removeAll()
                 }
             }
         case .storage: StorageDetailScreen()
@@ -247,6 +247,23 @@ struct SettingsScreen: View {
                         }
                         .disabled(app.cacheBytes <= 0)
                         .accessibilityIdentifier("settingsClearCacheButton")
+                    case .language:
+                        let rowText = Self.languageRowTexts(for: app.language)
+                        Button {
+                            askingLanguage = true
+                        } label: {
+                            LabeledContent {
+                                Text(rowText.value)
+                                    .font(Self.valueFont)
+                                    .foregroundStyle(PPColor.ink40)
+                                    .accessibilityIdentifier("settingsLanguageValue")
+                            } label: {
+                                Text(rowText.title)
+                                    .font(Self.labelFont)
+                                    .foregroundStyle(PPColor.ink)
+                            }
+                        }
+                        .accessibilityIdentifier("settingsLanguageButton")
                     case .version:
                         row(L.s("setting_version"), value: AppVersion.current.displayLine, route: .diagnostics)
                     case .about:
@@ -263,6 +280,14 @@ struct SettingsScreen: View {
         .onAppear { app.refreshCacheBytes() }
         .navigationTitle(L.s("more_label"))
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(L.s("setting_language"), isPresented: $askingLanguage, titleVisibility: .visible) {
+            ForEach(AppLanguage.allCases, id: \.self) { option in
+                Button(option == app.language ? "✓ \(L.s(option.labelKey))" : L.s(option.labelKey)) {
+                    app.setLanguage(option)
+                }
+            }
+            Button(L.s("cancel"), role: .cancel) {}
+        }
     }
 
     private var ruleRow: some View {
@@ -276,12 +301,16 @@ struct SettingsScreen: View {
         }
     }
 
+    static func languageRowTexts(for language: AppLanguage) -> (title: String, value: String) {
+        (L.s("setting_language"), L.s(language.labelKey))
+    }
+
     private static let labelFont = PPFont.sans(PPUI.TextSize.rowLabel)
     private static let valueFont = PPFont.sans(PPUI.TextSize.rowValue, relativeTo: .subheadline)
     private static let hintFont = PPFont.sans(PPUI.TextSize.rowHint, relativeTo: .footnote)
 
     static func scopeValueText(unreadable: Bool, albumCount: Int?, folderCount: Int, since: BackupSince?,
-                               now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
+                               now: Date, calendar: Calendar = .current, locale: Locale = L.currentLocale) -> String {
         if unreadable { return L.s("backup_scope_unreadable") }
         let albums = albumCount.flatMap { $0 > 0 ? L.p("backup_scope_n", $0) : nil }
         let folders = folderCount > 0 ? L.p("backup_scope_folder_n", folderCount) : nil
@@ -296,12 +325,12 @@ struct SettingsScreen: View {
                             folderCount: app.selectedFolderCount, since: app.since, now: Date())
     }
 
-    static func timeLabel(_ since: BackupSince, now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
+    static func timeLabel(_ since: BackupSince, now: Date, calendar: Calendar = .current, locale: Locale = L.currentLocale) -> String {
         guard case .since(let ms) = since else { return "" }
         return L.f("scope_value_since", scopeDate(Date(timeIntervalSince1970: Double(ms) / 1000), calendar: calendar, locale: locale))
     }
 
-    static func scopeDate(_ date: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
+    static func scopeDate(_ date: Date, calendar: Calendar = .current, locale: Locale = L.currentLocale) -> String {
         let f = DateFormatter()
         f.calendar = calendar
         f.timeZone = calendar.timeZone

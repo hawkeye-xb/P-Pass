@@ -18,11 +18,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,6 +37,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -77,6 +81,7 @@ import com.hawkeyexb.ppass.backup.BackgroundBackupState
 import com.hawkeyexb.ppass.backup.BackupTriplet
 import com.hawkeyexb.ppass.backup.MediaAccess
 import com.hawkeyexb.ppass.backup.flow.WaitReason
+import com.hawkeyexb.ppass.i18n.AppLanguage
 
 sealed class BackupUiState {
     data object Idle : BackupUiState()
@@ -155,6 +160,8 @@ internal fun HomeScreen(
     onOpenExternalUrl: (String) -> Unit = {},
     cacheUsageLabel: String? = null,
     onClearCache: (() -> Unit)? = null,
+    currentLanguage: AppLanguage = AppLanguage.SYSTEM,
+    onSelectLanguage: (AppLanguage) -> Unit = {},
     mergedDuplicates: Int = 0,
     notice: (@Composable () -> Unit)? = null,
 ) {
@@ -202,6 +209,8 @@ internal fun HomeScreen(
             onOpenAbout = { showAbout = true },
             cacheUsageLabel = cacheUsageLabel,
             onClearCache = onClearCache,
+            currentLanguage = currentLanguage,
+            onSelectLanguage = onSelectLanguage,
             onCheckUpdate = onCheckUpdate,
             updateRowValue = updateRowValue,
             onBack = { showMore = false; onStorageDetailOpenChange(false) },
@@ -796,10 +805,13 @@ private fun MorePage(
     onOpenAbout: () -> Unit,
     cacheUsageLabel: String?,
     onClearCache: (() -> Unit)?,
+    currentLanguage: AppLanguage,
+    onSelectLanguage: (AppLanguage) -> Unit,
     onCheckUpdate: (() -> Unit)?,
     updateRowValue: String?,
     onBack: () -> Unit,
 ) {
+    var showLanguageDialog by remember { mutableStateOf(false) }
     val moreRows = SettingsLayout.moreRowIds(
         hasCache = cacheUsageLabel != null && onClearCache != null,
         hasUpdate = onCheckUpdate != null,
@@ -856,6 +868,11 @@ private fun MorePage(
                             value = cacheUsageLabel,
                             onClick = onClearCache,
                         )
+                        SettingsLayout.SettingsRowId.LANGUAGE -> CellRow(
+                            label = stringResource(R.string.setting_language),
+                            value = stringResource(currentLanguage.labelRes),
+                            onClick = { showLanguageDialog = true },
+                        )
                         SettingsLayout.SettingsRowId.VERSION -> CellRow(
                             label = stringResource(R.string.setting_version),
                             value = appVersionLine(),
@@ -875,6 +892,55 @@ private fun MorePage(
             }
         }
     }
+    }
+    if (showLanguageDialog) {
+        AlertDialog(
+            onDismissRequest = { showLanguageDialog = false },
+            title = {
+                Text(
+                    stringResource(R.string.setting_language),
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            },
+            text = {
+                Column(Modifier.selectableGroup()) {
+                    AppLanguage.entries.forEach { option ->
+                        val selected = option == currentLanguage
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .selectable(
+                                    selected = selected,
+                                    onClick = {
+                                        showLanguageDialog = false
+                                        onSelectLanguage(option)
+                                    },
+                                    role = Role.RadioButton,
+                                )
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            RadioButton(
+                                selected = selected,
+                                onClick = null,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = stringResource(option.labelRes),
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = PPColor.Ink,
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLanguageDialog = false }) {
+                    Text(stringResource(R.string.cancel), color = PPColor.Ink)
+                }
+            },
+        )
     }
 }
 
