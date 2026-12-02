@@ -43,6 +43,26 @@ class MediaViewerStateTest {
         assertFalse("下拉未到阈值不得误关闭", canDismissFromPull(zoomFraction = 0f, dragPx = 95f, thresholdPx = 96f))
     }
 
+    /**
+     * #2256：查看器视频/大图舞台左右贴边（0dp）撑满全宽、不做圆角裁切，顶底操作栏保留 16dp 水平安全边距。
+     * 反证：若把外层 Column 退回 `.padding(16.dp)`（等价于 stageHorizontalPaddingDp = 16），
+     * 390dp 屏宽下舞台可用宽会被压回 358dp，本测试必红。
+     */
+    @Test
+    fun viewerStageIsEdgeToEdgeWhileChromeKeeps16DpInset() {
+        val spec = VIEWER_STAGE_LAYOUT
+        assertEquals("媒体舞台左右必须贴边（0dp）", 0, spec.stageHorizontalPaddingDp)
+        assertEquals("全幅媒体舞台不得裁切圆角", 0, spec.stageCornerRadiusDp)
+        assertEquals("顶底操作与元信息栏必须保留 16dp 水平边距", 16, spec.chromeHorizontalPaddingDp)
+        assertEquals("查看器上下外边距保持 16dp", 16, spec.chromeVerticalPaddingDp)
+        assertEquals("390dp 竖屏下视频与照片舞台必须撑满 390dp", 390, spec.stageWidthDp(390))
+        assertEquals("390dp 竖屏下顶底操作栏宽必须为 358dp", 358, spec.chromeWidthDp(390))
+
+        val legacyPaddedStage = spec.copy(stageHorizontalPaddingDp = 16)
+        assertEquals("对照组：旧版外层 padding(16.dp) 会把 390dp 舞台压窄到 358dp", 358, legacyPaddedStage.stageWidthDp(390))
+        assertTrue("修复后舞台必须比旧版更宽", spec.stageWidthDp(390) > legacyPaddedStage.stageWidthDp(390))
+    }
+
     @Test
     fun photosScreenWiresSystemBackBeforeThePager() {
         val source = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt").readText()
