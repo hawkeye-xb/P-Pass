@@ -209,9 +209,16 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
       expect(invoke).toHaveBeenCalledWith("daemon_timeline_page", { cursor: null, limit: 60, device_id: devB });
     });
 
-    // 「···」DropdownMenu 收口「在文件管理器中打开」和「刷新」
+    // 「···」DropdownMenu 收口「在文件管理器中打开」和「刷新」，并在底部以非交互说明收口原底部删除提示
+    const pagePhotos = screen.getByTestId("page-photos");
+    expect(pagePhotos.querySelector(":scope > p")).toBeNull();
+    expect(pagePhotos.textContent).not.toContain("照片是普通文件，整理、导出、删除请在文件管理器中进行。");
+
     const moreBtn = within(header).getByTestId("photos-more-menu");
     await fireEvent.pointerDown(moreBtn, { button: 0, ctrlKey: false });
+    const footnoteNote = await within(header).findByTestId("photos-footnote-note");
+    expect(footnoteNote.textContent).toContain("照片是普通文件，整理、导出、删除请在文件管理器中进行。");
+    expect(footnoteNote.getAttribute("role")).not.toBe("menuitem");
     await fireEvent.click(await within(header).findByRole("menuitem", { name: "在文件管理器中打开" }));
     expect(invoke).toHaveBeenCalledWith("reveal_library");
 
@@ -354,5 +361,78 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
       hashes: [h1, h2],
     });
     expect(screen.queryByTestId("album-selection-bar")).toBeNull();
+  });
+
+  it("三处照片网格去掉选中黑框与 checkbox 圆形套壳，且照片页/相册页切换选择态锁定顶栏高度防抖动", async () => {
+    const assertCleanTile = (tileBtn, checkbox, { selected }) => {
+      const btnCls = tileBtn.className.split(/\s+/);
+      expect(btnCls).not.toContain("ring-ink");
+      expect(btnCls).not.toContain("ring-offset-2");
+      expect(btnCls).not.toContain("hover:outline-2");
+      expect(btnCls).not.toContain("hover:outline-ink");
+      if (selected) {
+        expect(tileBtn.querySelector('[data-selected-overlay="true"]')).toBeTruthy();
+      }
+      const wrapCls = checkbox.parentElement.className.split(/\s+/);
+      expect(wrapCls).not.toContain("rounded-full");
+      expect(wrapCls).not.toContain("bg-surface-dark/65");
+      const boxCls = checkbox.className.split(/\s+/);
+      expect(boxCls.some((c) => c.startsWith("shadow-"))).toBe(true);
+      expect(boxCls.some((c) => c.startsWith("data-checked:bg-"))).toBe(true);
+    };
+
+    // 1. 照片页：顶栏与选择栏均锁定 min-h-11，去掉 py-2.5 防垂直跳动
+    setupDesktop();
+    const header = await screen.findByTestId("photos-header");
+    expect(header.className.split(/\s+/)).toContain("min-h-11");
+
+    const photoTiles = await screen.findAllByRole("button", { name: /^查看大图/ });
+    const photoChecks = screen.getAllByRole("checkbox", { name: /^选择照片/ });
+    assertCleanTile(photoTiles[0], photoChecks[0], { selected: false });
+
+    await fireEvent.click(screen.getByRole("button", { name: "选择" }));
+    const bar = await screen.findByTestId("photos-selection-bar");
+    expect(bar.className.split(/\s+/)).toContain("min-h-11");
+    expect(bar.className.split(/\s+/)).not.toContain("py-2.5");
+
+    await fireEvent.click(screen.getAllByRole("button", { name: /^查看大图/ })[0]);
+    assertCleanTile(
+      screen.getAllByRole("button", { name: /^查看大图/ })[0],
+      screen.getAllByRole("checkbox", { name: /^选择照片/ })[0],
+      { selected: true },
+    );
+
+    cleanup();
+    // 2. 相册详情页：进入选择态保留 album-detail-header 并同高切换操作条，无多余圆形套壳与黑框
+    location.hash = "#/albums";
+    setupDesktop();
+    await fireEvent.click(await screen.findByRole("button", { name: /^周末出游/ }));
+    const albumWall = await screen.findByTestId("album-photo-wall");
+    const detailHeader = screen.getByTestId("album-detail-header");
+    expect(detailHeader.querySelector('[data-testid="album-detail-actions"]')?.className.split(/\s+/)).toContain("min-h-11");
+
+    await fireEvent.click(screen.getByRole("button", { name: "选择" }));
+    expect(screen.getByTestId("album-detail-header")).toBeTruthy();
+    const albumBar = await screen.findByTestId("album-selection-bar");
+    expect(albumBar.className.split(/\s+/)).toContain("min-h-11");
+    expect(albumBar.className.split(/\s+/)).not.toContain("py-2.5");
+    await fireEvent.click(within(albumWall).getAllByRole("button", { name: /^查看大图/ })[0]);
+    assertCleanTile(
+      within(albumWall).getAllByRole("button", { name: /^查看大图/ })[0],
+      within(albumWall).getAllByRole("checkbox", { name: /^选择照片/ })[0],
+      { selected: true },
+    );
+
+    // 3. 选图弹窗：同样去掉黑框与圆形套壳
+    await fireEvent.click(within(albumBar).getByRole("button", { name: "退出选择" }));
+    await fireEvent.click(screen.getByRole("button", { name: "添加照片" }));
+    const picker = await screen.findByRole("dialog", { name: "添加照片到「周末出游」" });
+    const pickerTiles = await within(picker).findAllByRole("button", { name: /^查看大图/ });
+    await fireEvent.click(pickerTiles[2]);
+    assertCleanTile(
+      within(picker).getAllByRole("button", { name: /^查看大图/ })[2],
+      within(picker).getAllByRole("checkbox", { name: /^选择照片/ })[2],
+      { selected: true },
+    );
   });
 });
