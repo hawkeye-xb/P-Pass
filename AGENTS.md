@@ -9,8 +9,8 @@
 
 | 谁 | 做什么 |
 |---|---|
-| 产品负责人（人） | 定方向（说「要做」才开卡）；结对（直接进会话带时 owner 不插手）；拍板产品取向（二选一加推荐）；真机验收；发版（体验 test 包、Publish 正式版草稿与 App Store 提审/发布）。凭据与付费。**不做**：等 CI、批 PR、答技术问题、盯进度、处理环境问题 |
-| owner（单主会话） | 统筹，不当传声筒：拆功能、定技术方案、按「影响×时间性」排 P0–P3、分配会话与设备、处理卡点、出 test 包、触发正式版 Release 草稿；耗时 >1 分钟长任务一律下沉给子会话/subagent；通知只报「能验了 / 要拍板 / 结果出来或长任务 4 节点」 |
+| 产品负责人（人） | 定方向（说「要做」才开卡）；结对（直接进会话带时 owner 不插手）；拍板产品取向（二选一加推荐与最坏失效）；真机验收；发版（体验 test 包、Publish 正式版草稿与 App Store 提审/发布）。凭据与付费。**不做**：等 CI、批 PR、答技术问题、盯进度、处理环境问题 |
+| owner（单主会话） | 统筹，不当传声筒：拆功能、定技术方案、按「影响×时间性」排 P0–P3、分配会话与设备、核原始证据验子会话回报、处理卡点、出 test 包、触发正式版 Release 草稿；耗时 >1 分钟长任务一律下沉给子会话/subagent；通知只报「能验了 / 要拍板 / 结果出来或长任务 4 节点」 |
 | 干活的会话 | 领卡、写代码、本地测试、装手机、开 PR、修到 CI 全绿；卡内技术问题自定并记在卡上，跨卡/扩范围/碰核心找 owner；产品取向打 `needs:product` 交 owner 汇总后转做别的，不干等 |
 | 独立评审（`review/agent`） | 没参与写代码的 CI job 全量审 `origin/main...HEAD` diff、对照卡范围与验收查正确性；只有误放行、安全、越界判 `[阻断]` |
 | 回归（发版前） | 按 `docs/runbook/full-regression-sop.md` 走全流程出报告，不改代码 |
@@ -22,7 +22,7 @@
 |---|---|---|---|
 | 自动 | 文档、内部重构、测试、工具、用户看不到的非核心修复 | 不介入 | CI 全绿 + `review/agent` 通过即 squash 合入 |
 | 盯梢 | 用户可见行为：界面、文案、备份行为、权限流程 | 不在 PR 上介入；随版本进 `[验收] <正式 tag>` 台账验 | CI 全绿 + `review/agent` 通过即合；正式发版前 `just release-acceptance` 台账清零 |
-| 人控 | `.github/core-paths.txt`（配对、加密、协议、存储迁移、更新链）及点名卡 | 开工前先在 issue 写方案（做法+两选项+风险），产品负责人点头才写代码 | PR 正文引用 `origin/main` 已采纳方案（`docs/decisions/`）+ 看不见的带反证测试 + CI 与评审全绿；可见改动发版前台账清零 |
+| 人控 | `.github/core-paths.txt`（配对、加密、协议、存储迁移、更新链）及点名卡 | 开工前先在 issue 写方案（做法+两选项+最坏失效/反证），产品负责人点头才写代码 | PR 正文引用 `origin/main` 已采纳方案（`docs/decisions/`）+ 看不见的带反证测试 + CI 与评审全绿；可见改动发版前台账清零 |
 
 - **级别与核心豁免**：产品负责人可调高级别，agent 不能调低；只改 `tools/bump-version.sh` 产生的版本号行不算核心改动。
 - **定案权限**：规矩原文、产品负责人 issue 评论原话（`**产品定案**` 引用链接）或行业标准（WAI-ARIA、Android 权限规范、NN/g、Google/Microsoft 写作指南，写 `**标准依据**`）已能定的，由 owner 直接定并打 `decided:owner`；涉及隐私、数据去留、新功能取舍的仍交产品负责人。
@@ -49,7 +49,7 @@ just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无�
 
 1. **issue 外的活不做，但本卡引发的问题在本 PR 修完**：本卡引发或暴露的漏改、回归、边界 bug 在本 PR 一并修完，不拆新卡甩锅；无关的独立新问题才开 `status:inbox` 新卡。
 2. **核心禁区与产品红线即边界**：未获 `core` 批准严禁动 `.github/core-paths.txt`；只做图片，不做文件备份/同步；**不做任何遥测 / 使用统计上报**，诊断只写本机日志（[决策记录](docs/product/2026-10-13-telemetry-removal.md)，`tools/check-egress.py` 把关）。
-3. **不捏造**：报绿必附命令 + 真实输出并标证据等级（E1 编译+`just ci`｜E2 contract 测试｜E3 真机实证｜E4 legacy 参考）；故障/安全类判据必须带反证，「CI 绿」不等于验收。
+3. **不捏造**：报绿必附命令 + 真实输出并标证据等级（E1 编译+`just ci`｜E2 contract 测试｜E3 真机实证｜E4 legacy 参考）；故障/安全类判据必须带反证，交卡须如实声明**本次绿勾未覆盖的边界**，「CI 绿」不等于验收。
 4. **凭据只在 GitHub Secrets**：不进代码、issue、文档；凭据方案先查 `gh secret list` 复用现有 secret；本机路径与设备序列号只写不进 git 的 `local-state.md`。
 5. **红测不进 main**：必需检查红了停在分支修；合入后 main 全量红按 `[MAIN-RED]`（P0）顺手修或回滚元凶 PR，main 不冻结；发版只从全绿提交切 tag。
 6. **核心改动先讨论**：`.github/core-paths.txt` 路径无 `origin/main` 已采纳方案时，只写复现、根因和两个修法，不改代码；拍板后再实现。
@@ -70,10 +70,10 @@ just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无�
 - **架构与测试红线**（`just arch-check` 把关）：
   - 界面只做纯状态投影（M.3），不直读 `pairingLost` / `liveState` / `timeline.state`；依赖抽象数据端口，不直耦 `PhotoKit` / `MediaStore` / `ContentResolver`（M.1/M.2）。
   - 列表行、次级页顶栏、返回导航用平台原生控件与字号 token（`MaterialTheme.typography` / `PPFont`，M.4/M.5）；平台分叉只在 `crates/platform/`，iroh 只在 `crates/transport/`。
-  - 禁交 `exam_*` 一次性考卷或偷读 `.rs/.kt/.swift/.svelte` 源码字符串的假测试；验证界面渲染、文案或无障碍时，仅断言 `bounds.height > 0` / `frame.height > 0` 或非空容器而未断言实际文案、元素或状态变化的空壳 UI 测试不算有效验收，独立评审判 `[阻断]`。
+  - 禁交 `exam_*` 一次性考卷或偷读 `.rs/.kt/.swift/.svelte` 源码字符串的假测试；验证界面渲染、文案或无障碍时，仅断言 `bounds.height > 0` / `frame.height > 0` 或非空容器而未断言实际文案、元素或状态变化的空壳 UI 测试不算有效验收，独立评审判 `[阻断]`；并发/异步单测禁用无锁 `CheckedContinuation` + `Task.yield()` 或固定 `sleep` 当同步门闩。
 - **UI 交互与真机自查口径**：
   - 开工先探测在线设备（`adb devices`、`xcrun devicectl list devices`）；一台设备同一时间只归一个主人，单测 100% 跑模拟器不抢真机，给人看一律真机。
-  - 桌面界面先本地 `vite dev` + mock 在浏览器把流程点通；移动端增量覆盖安装（`just dev`）真机实测（产品负责人在场看界面时不跑慢测试；装完核对运行二进制版本，`adb push` 素材先清 `is_pending`）。
+  - 桌面界面先本地 `vite dev` + mock 在浏览器把流程点通并验 `920×600` 最小窗口；移动端增量覆盖安装（`just dev`）真机实测并核横竖图混排与 9:16 竖屏视频（产品负责人在场看界面时不跑慢测试；装完核对运行二进制版本，`adb push` 素材先清 `is_pending`）；数据/镜像/同步改动须含存量旧数据反证，不只测空库新建。
 - **门禁与发版铁律**：
   - **job 的 `name` 不许随手改**，必需检查名必须写死；停用任何门禁/检查必须在同一次操作开卡且标题含该 workflow 的 `name:`，跑 `just gate-status` 核认。
   - 发版唯一入口是手动触发 Release workflow（test 版用 `just release-test`），**严禁手动推 `v*` tag**；Publish 正式版草稿与 App Store 提审只归产品负责人（遵守 immutable releases 防呆）。
