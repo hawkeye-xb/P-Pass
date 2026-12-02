@@ -1794,23 +1794,23 @@
               {:else}
                 {#each deviceGroups as group}
                   <h3 data-testid="device-group-{group.key}" class="pt-[14px] pb-[4px] text-[13px] font-semibold text-ink-60 first:pt-0">{t(group.title)}</h3>
-                  <ul class="m-0 list-none p-0">
+                  <ul class="m-0 list-none px-[2px] py-0">
                     {#each group.items as d}
                       {@const row = deviceRow(d, watermarks[d.node_id], nowMs)}
                     <li
                       data-device-id={d.node_id}
                       tabindex="-1"
                       data-highlighted={highlightedDeviceId === d.node_id ? "true" : undefined}
-                      class="flex flex-wrap items-center gap-x-[14px] gap-y-[6px] border-b border-divider py-[16px] outline-none transition-colors last:border-b-0 {highlightedDeviceId === d.node_id ? 'rounded-md bg-linen px-3 ring-2 ring-inset ring-ink/30' : ''}"
+                      class="device-row flex flex-nowrap items-center gap-x-[10px] gap-y-[6px] border-b border-divider py-[16px] outline-none transition-colors last:border-b-0 {highlightedDeviceId === d.node_id ? 'rounded-md bg-linen px-3 ring-2 ring-inset ring-ink/30' : ''}"
                     >
-                      <span class="h-[9px] w-[9px] flex-none rounded-full {DOT_BG[row.dot]}"></span>
-                      <!-- truncate 放在内层 span，避免外层设 overflow-hidden 裁掉 focus-visible:ring-3。 -->
-                      <span class="flex flex-1 basis-[160px] flex-col items-start gap-[2px] min-w-[min(100%,160px)]">
+                      <span class="h-[9px] w-[9px] shrink-0 rounded-full {DOT_BG[row.dot]}"></span>
+                      <!-- truncate 放在内层 span，避免外层设 overflow-hidden 裁掉 focus-visible:ring。 -->
+                      <span class="device-row-name flex min-w-0 flex-1 flex-col items-start gap-[2px]">
                         {#if renameTarget?.nodeId === d.node_id}
                           <!-- NAME-01: 改名输入框 -->
                           <input
                             aria-label={t("ui.rename")}
-                            class="w-full max-w-[260px] flex-none self-start rounded-sm border-[1.5px] border-border-strong bg-paper px-[6px] py-[2px] font-sans text-[16px] font-semibold text-ink focus:border-safe"
+                            class="w-full min-w-0 max-w-[260px] flex-none self-start rounded-sm border-[1.5px] border-border-strong bg-paper px-[6px] py-[2px] font-sans text-[16px] font-semibold text-ink focus:border-safe"
                             value={renameValue}
                             oninput={(e) => (renameValue = e.currentTarget.value)}
                             onkeydown={(e) => {
@@ -1825,25 +1825,30 @@
                           <Button
                             variant="link"
                             class="group -ml-[6px] h-auto min-h-0 max-w-full min-w-0 flex-none self-start justify-start rounded-sm border-0 border-none px-[6px] py-[2px] text-left text-[16px] leading-[1.38] font-semibold text-ink no-underline hover:bg-linen hover:underline hover:underline-offset-[3px]"
-                            title={t("ui.rename")}
+                            title={`${displayName(d)} · ${t("ui.rename")}`}
                             onclick={() => startRename(d)}
                           ><span class="truncate">{displayName(d)}</span><PencilIcon size={13} aria-hidden="true" class="size-[13px] shrink-0 text-ink-40/70 transition-colors group-hover:text-ink" /></Button>
                         {/if}
                         {#if d.needs_update === "phone" || d.needs_update === "desktop"}
-                          <span class="text-[12.5px] font-semibold text-act" data-testid="device-needs-update">
-                            {t(d.needs_update === "phone" ? "ui.device_needs_update_phone" : "ui.device_needs_update_desktop")}
+                          {@const updateText = t(d.needs_update === "phone" ? "ui.device_needs_update_phone" : "ui.device_needs_update_desktop")}
+                          <span
+                            class="max-w-full truncate text-[12.5px] font-semibold text-act"
+                            data-testid="device-needs-update"
+                            title={updateText}
+                          >
+                            {updateText}
                           </span>
                         {/if}
                       </span>
                       <span
-                        class="w-[76px] flex-none truncate font-mono text-[12.5px] text-ink-40"
+                        class="w-[72px] shrink-0 truncate font-mono text-[12.5px] text-ink-40"
                         title={d.node_id}
                       >#{d.node_id.slice(0, 8)}</span>
-                      <span class="w-[168px] flex-none text-[13.5px] {row.alert ? 'text-act' : 'text-ink-40'}">{row.sub}</span>
-                      <span class="w-[140px] flex-none text-[13.5px] {row.alert ? 'text-act' : 'text-ink-40'}">{row.right}</span>
+                      <span class="device-row-sub w-[132px] min-w-0 shrink-0 text-[13.5px] leading-[1.35] {row.alert ? 'text-act' : 'text-ink-40'}">{row.sub}</span>
+                      <span class="device-row-right w-[138px] min-w-0 shrink-0 text-[13.5px] leading-[1.35] {row.alert ? 'text-act' : 'text-ink-40'}">{row.right}</span>
                       <Button
                         variant="link"
-                        class="h-auto min-h-0 flex-none rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-60 no-underline hover:bg-linen hover:text-ink"
+                        class="h-auto min-h-0 shrink-0 whitespace-nowrap rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-60 no-underline hover:bg-linen hover:text-ink"
                         title={t("ui.device_open_folder")}
                         aria-label={`${t("ui.device_open_folder")} ${displayName(d)}`}
                         onclick={() => openDeviceFolder(d.node_id)}
@@ -1851,14 +1856,14 @@
                       {#if group.key === "paired"}
                         <Button
                           variant="link"
-                          class="h-auto min-h-0 rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-40 no-underline hover:bg-act-bg hover:text-act focus-visible:bg-act-bg focus-visible:text-act"
+                          class="h-auto min-h-0 shrink-0 whitespace-nowrap rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-40 no-underline hover:bg-act-bg hover:text-act focus-visible:bg-act-bg focus-visible:text-act"
                           aria-label={`${t("ui.disconnect")} ${displayName(d)}`}
                           onclick={() => disconnectDevice(d.node_id, displayName(d))}
                         >{t("ui.disconnect")}</Button>
                       {:else}
                         <Button
                           variant="link"
-                          class="h-auto min-h-0 rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-40 no-underline hover:bg-act-bg hover:text-act focus-visible:bg-act-bg focus-visible:text-act"
+                          class="h-auto min-h-0 shrink-0 whitespace-nowrap rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-40 no-underline hover:bg-act-bg hover:text-act focus-visible:bg-act-bg focus-visible:text-act"
                           aria-label={`${t("ui.remove")} ${displayName(d)}`}
                           onclick={() => revoke(d.node_id, displayName(d))}
                         >{t("ui.remove")}</Button>
@@ -2755,5 +2760,27 @@
       display: none;
     }
   }
+  }
+
+  /* 放在 @layer components 外（unlayered），优先级高于 Tailwind @layer utilities 默认值（flex-nowrap、gap-x-[10px]、w-[132px]、w-[138px] 等）。 */
+  @container (max-width: 699px) {
+    .device-row {
+      flex-wrap: wrap;
+    }
+    .device-row-name {
+      min-width: min(100%, 160px);
+      flex-basis: 160px;
+    }
+  }
+  @container (min-width: 860px) {
+    .device-row {
+      column-gap: 14px;
+    }
+    .device-row-sub {
+      width: 168px;
+    }
+    .device-row-right {
+      width: 140px;
+    }
   }
 </style>

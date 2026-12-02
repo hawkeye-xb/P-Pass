@@ -634,8 +634,9 @@ describe("#1132 逐项断言", () => {
     expect(removes.map((b) => b.getAttribute("aria-label"))).toEqual(["移除 旧手机"]);
   });
 
-  // WCAG 1.4.10 重排：flex-wrap 下名称列需有最小宽度与 basis 保护，防止窄窗下溢出遮盖 #ID。
-  it("D9 设备行名称列有最小宽度保护且名称按钮/改名框不会溢出盖住 #ID", async () => {
+  // WCAG 1.4.10 + #2234：920×600 以上设备行保持单行 flex-nowrap，名称列以 flex-1 min-w-0 压缩并截断，
+  // 窄列宽保证 ≥160px 可用空间；<700px 容器（200% 缩放）经 CSS @container 重排避免横向溢出。
+  it("D9 设备行保持单行不换行且名称按钮/改名框受约束不盖住 #ID", async () => {
     daemon({ devices: [device("a", "Galaxy S24 Ultra")] });
     await open("#/devices");
     await settle();
@@ -644,41 +645,33 @@ describe("#1132 逐项断言", () => {
     const row = nameBtn.closest("li");
     expect(row).toBeTruthy();
     const rowClasses = (row.getAttribute("class") || "").split(/\s+/);
-    expect(rowClasses).toContain("flex-wrap");
+    expect(rowClasses).toContain("flex-nowrap");
+    expect(rowClasses).not.toContain("flex-wrap");
+    expect(rowClasses).not.toContain("overflow-hidden");
 
-    // 名称容器必须带足够的最小宽度与 basis 保护（≥ 160px），迫使右侧固定列
-    // 在放不下时折行，不能退回 min-w-0 + flex-basis:0% 或过小数值被挤到几十像素。
     const nameCol = nameBtn.parentElement;
     const colClasses = (nameCol.getAttribute("class") || "").split(/\s+/);
     expect(colClasses).toContain("flex-1");
-    expect(colClasses).not.toContain("min-w-0");
-    const pxOf = (cls) => {
-      const m = cls.match(/(\d+)px/);
-      return m ? Number(m[1]) : 0;
-    };
-    const minW = colClasses.find((c) => /^min-w-\[/.test(c));
-    const basis = colClasses.find((c) => /^basis-\[/.test(c));
-    expect(minW).toBeTruthy();
-    expect(basis).toBeTruthy();
-    expect(pxOf(minW)).toBeGreaterThanOrEqual(160);
-    expect(pxOf(basis)).toBeGreaterThanOrEqual(160);
+    expect(colClasses).toContain("min-w-0");
 
     // 按钮自身受容器宽度约束，文字由内部 truncate 截断（不把 overflow-hidden 放父级，
-    // 避免裁掉按钮外圈 focus-visible:ring-3）。
+    // 避免裁掉按钮外圈 focus-visible:ring-2），完整名称保留在 title。
     const btnClasses = (nameBtn.getAttribute("class") || "").split(/\s+/);
     expect(btnClasses).toContain("max-w-full");
     expect(btnClasses).toContain("min-w-0");
+    expect(nameBtn.getAttribute("title")).toContain("Galaxy S24 Ultra");
     const labelSpan = nameBtn.querySelector("span");
     expect(labelSpan).toBeTruthy();
     expect((labelSpan.getAttribute("class") || "").split(/\s+/)).toContain("truncate");
     expect(labelSpan.textContent).toBe("Galaxy S24 Ultra");
 
-    // 点击进入改名态：输入框同样受名称列宽度约束（w-full + max-w-[260px]），不压过 #ID。
+    // 点击进入改名态：输入框同样受名称列宽度约束（w-full + min-w-0 + max-w-[260px]），不压过 #ID。
     await fireEvent.click(nameBtn);
     await settle();
     const input = screen.getByRole("textbox", { name: "改名" });
     const inputClasses = (input.getAttribute("class") || "").split(/\s+/);
     expect(inputClasses).toContain("w-full");
+    expect(inputClasses).toContain("min-w-0");
     expect(inputClasses).toContain("max-w-[260px]");
   });
 

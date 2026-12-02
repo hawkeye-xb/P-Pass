@@ -1369,4 +1369,117 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       expect(page.querySelector('[data-slot="card"]')).toBeNull();
     }
   });
+
+  it("#2234 中英文界面下 920×600 与 1080×600 设备列表行严格单行不换行且名称保留足够空间", async () => {
+    const { setLocale } = await import("./lib/i18n.js");
+    const pxToken = (toks, prefix) => {
+      const hit = [...toks].find((c) => c.startsWith(prefix));
+      const m = hit?.match(/\[(\d+)px\]/);
+      return m ? Number(m[1]) : 0;
+    };
+
+    const MIN_INNER_920 = 920 - 64 - 76; // 780px（<1080px 收起侧栏 + 38px*2 padding）
+    const MIN_INNER_1080 = 1080 - 216 - 76; // 788px（>=1080px 展开侧栏 + 38px*2 padding）
+    const HIGHLIGHT_PAD_X = 24; // px-3 左右共 24px
+    const MIN_NAME_W = 160;
+
+    try {
+      for (const lang of ["zh", "en"]) {
+        cleanup();
+        setLocale(lang);
+        setupDaemon({
+          devices: [
+            makeDevice("a", "妈妈的 iPhone 16 Pro Max 备用机", {
+              removal: "none",
+              presence: "online",
+              connection: "direct",
+              needs_update: "phone",
+            }),
+            makeDevice("b", "客厅的备用手机", {
+              removal: "none",
+              row_state: "needs_attention",
+              needs_attention: true,
+              needs_update: "desktop",
+            }),
+            makeDevice("c", "旧手机已断开", {
+              removal: "disconnected",
+              row_state: "disconnected",
+              departed_at: NOW - 60_000,
+              departed_by: "identity",
+            }),
+          ],
+        });
+        await openApp("#/devices");
+
+        const rows = Array.from(document.querySelectorAll("[data-device-id]"));
+        expect(rows).toHaveLength(3);
+
+        for (const li of rows) {
+          const rowToks = tokensOf(li);
+          expect(rowToks.has("flex")).toBe(true);
+          expect(rowToks.has("flex-nowrap")).toBe(true);
+          expect(rowToks.has("flex-wrap")).toBe(false);
+          expect(rowToks.has("overflow-hidden")).toBe(false);
+
+          const children = Array.from(li.children);
+          expect(children).toHaveLength(7);
+          const [dot, nameCol, nodeIdEl, subEl, rightEl, folderBtn, actionBtn] = children;
+
+          // 名称列自适应压缩并截断，完整设备名留在 title；更新提示同样受 max-w-full truncate 约束
+          const nameColToks = tokensOf(nameCol);
+          expect(nameColToks.has("flex-1")).toBe(true);
+          expect(nameColToks.has("min-w-0")).toBe(true);
+          const renameBtn = nameCol.querySelector("button");
+          expect(renameBtn).toBeTruthy();
+          expect(tokensOf(renameBtn).has("max-w-full")).toBe(true);
+          expect(tokensOf(renameBtn).has("min-w-0")).toBe(true);
+          expect(tokensOf(renameBtn.querySelector("span")).has("truncate")).toBe(true);
+          expect(renameBtn.getAttribute("title")).toContain(renameBtn.textContent.trim());
+
+          const updateBadge = nameCol.querySelector('[data-testid="device-needs-update"]');
+          if (updateBadge) {
+            expect(tokensOf(updateBadge).has("max-w-full")).toBe(true);
+            expect(tokensOf(updateBadge).has("truncate")).toBe(true);
+          }
+
+          // 固定列与右侧按钮不可被挤压或折行
+          expect(tokensOf(nodeIdEl).has("shrink-0")).toBe(true);
+          expect(tokensOf(subEl).has("shrink-0")).toBe(true);
+          expect(tokensOf(rightEl).has("shrink-0")).toBe(true);
+          expect(tokensOf(folderBtn).has("shrink-0")).toBe(true);
+          expect(tokensOf(folderBtn).has("whitespace-nowrap")).toBe(true);
+          expect(tokensOf(actionBtn).has("shrink-0")).toBe(true);
+          expect(tokensOf(actionBtn).has("whitespace-nowrap")).toBe(true);
+
+          // 由真实 DOM class token 计算非名称列预算：即使叠加高亮 px-3，在 920×600 与 1080×600 下
+          // 仍为设备名保留 >=160px，绝不溢出行或迫使按钮折行。
+          const dotW = pxToken(tokensOf(dot), "w-[");
+          const gapX = pxToken(rowToks, "gap-x-[");
+          const nodeIdW = pxToken(tokensOf(nodeIdEl), "w-[");
+          const subW = pxToken(tokensOf(subEl), "w-[");
+          const rightW = pxToken(tokensOf(rightEl), "w-[");
+          const folderEstW = 72; // 15px icon + 6px gap + "Folder"/"文件夹" + 8px padding
+          const actionEstW = lang === "en" ? 82 : 40; // "Disconnect"/"断开"
+          const nonNameTotal =
+            dotW + 6 * gapX + nodeIdW + subW + rightW + folderEstW + actionEstW;
+
+          expect(nonNameTotal + MIN_NAME_W).toBeLessThanOrEqual(MIN_INNER_920);
+          expect(nonNameTotal + MIN_NAME_W + HIGHLIGHT_PAD_X).toBeLessThanOrEqual(MIN_INNER_920);
+          expect(nonNameTotal + MIN_NAME_W + HIGHLIGHT_PAD_X).toBeLessThanOrEqual(MIN_INNER_1080);
+        }
+
+        // 进入改名态，输入框受 min-w-0 + w-full + max-w-[260px] 约束
+        const firstRenameBtn = rows[0].querySelector("button");
+        await fireEvent.click(firstRenameBtn);
+        await vi.advanceTimersByTimeAsync(0);
+        const inp = rows[0].querySelector("input");
+        expect(inp).toBeTruthy();
+        expect(tokensOf(inp).has("w-full")).toBe(true);
+        expect(tokensOf(inp).has("min-w-0")).toBe(true);
+        expect(tokensOf(inp).has("max-w-[260px]")).toBe(true);
+      }
+    } finally {
+      setLocale("zh");
+    }
+  });
 });
