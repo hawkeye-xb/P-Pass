@@ -94,7 +94,7 @@ final class AppLanguageTests: XCTestCase {
     }
 
     func testMoreRowsPlaceLanguageBetweenCacheAndVersion() {
-        XCTAssertEqual(SettingsLayout.moreRows, [.storage, .cache, .language, .version, .about])
+        XCTAssertEqual(SettingsLayout.moreRows, [.storage, .cache, .language, .version, .about, .rateApp])
     }
 
     func testMoreScreenRendersLanguageRowBetweenCacheAndVersionAndUpdatesOnLanguageSwitch() throws {

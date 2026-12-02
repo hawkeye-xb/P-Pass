@@ -3,6 +3,7 @@ import PhotosUI
 import SwiftUI
 
 struct SettingsScreen: View {
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject var app: AppModel
     @State private var showDetails = false
     @State private var cancelSnapshot: RemainingSnapshot?
@@ -268,6 +269,24 @@ struct SettingsScreen: View {
                         row(L.s("setting_version"), value: AppVersion.current.displayLine, route: .diagnostics)
                     case .about:
                         row(L.s("about_label"), value: "", route: .about)
+                    case .rateApp:
+                        let rateRow = Self.rateAppRowModel(app: app)
+                        Button {
+                            Self.performRateAppTap(app: app) { openURL($0) }
+                        } label: {
+                            LabeledContent {
+                                Image(systemName: "arrow.up.right")
+                                    .font(PPFont.iconBadge)
+                                    .foregroundStyle(PPColor.ink40)
+                                    .accessibilityHidden(true)
+                            } label: {
+                                Text(rateRow.title)
+                                    .font(Self.labelFont)
+                                    .foregroundStyle(PPColor.ink)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier(rateRow.accessibilityID)
                     }
                 }
             }
@@ -303,6 +322,25 @@ struct SettingsScreen: View {
 
     static func languageRowTexts(for language: AppLanguage) -> (title: String, value: String) {
         (L.s("setting_language"), L.s(language.labelKey))
+    }
+
+    struct RateAppRowModel: Equatable {
+        let title: String
+        let writeURL: URL
+        let accessibilityID: String
+    }
+
+    static func rateAppRowModel(app: AppModel) -> RateAppRowModel {
+        RateAppRowModel(
+            title: L.s("setting_rate_app"),
+            writeURL: app.reviewPromptWriteURL,
+            accessibilityID: "settingsRateAppButton"
+        )
+    }
+
+    static func performRateAppTap(app: AppModel, openURL: (URL) -> Void) {
+        app.recordRateAppEntryTapped()
+        openURL(app.reviewPromptWriteURL)
     }
 
     private static let labelFont = PPFont.sans(PPUI.TextSize.rowLabel)

@@ -146,3 +146,9 @@
 /* #2204: iOS 26+ BGContinuedProcessingTask Dynamic Island / Lock Screen copy (generic title + item count/percent only; no file name, album name, computer name, or node ID). */
 "continued_backup_title" = "Backing up photos";
 "continued_backup_subtitle" = "Backing up item %1$ld of %2$ld · %3$ld%%";
+
+/* #2246: iOS-only quiet review prompt banner and persistent More screen App Store rating entry (no StoreKit modal popup). */
+"review_prompt_banner_body" = "Quietly backed up %ld photos so far. Enjoying P-Pass? Leave a rating.";
+"review_prompt_banner_action" = "Rate";
+"review_prompt_banner_close" = "Dismiss rating prompt";
+"setting_rate_app" = "Rate P-Pass";

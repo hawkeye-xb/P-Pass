@@ -20,7 +20,8 @@ enum FakeBackend {
         let media = FakeMediaLibrary(scenario: s)
         return Backend(isDemo: true, timeline: FakeTimeline(scenario: s), live: FakeTimelineLive(), media: media,
                        pairing: FakePairing(scenario: s), engine: FakeEngine(scenario: s, media: media),
-                       pairingRemovedNotice: FakePairingRemovedNotice())
+                       pairingRemovedNotice: FakePairingRemovedNotice(),
+                       reviewPrompt: FakeReviewPromptService())
     }
 }
 
@@ -119,6 +120,14 @@ final class FakePairingRemovedNotice: PairingRemovedNoticeService {
     var pendingFlag = false
     func pending() -> Bool { pendingFlag }
     func dismiss() { pendingFlag = false }
+}
+
+final class FakeReviewPromptService: ReviewPromptService {
+    private var current = ReviewPromptState()
+    func state() -> ReviewPromptState { current }
+    func recordBannerRated() throws { current.bannerRated = true }
+    func recordBannerDismissed() throws { current.bannerDismissed = true }
+    func recordMoreEntryTapped() throws { current.moreEntryTapped = true }
 }
 
 final class FakeEngine: BackupEngine {

@@ -148,3 +148,9 @@
 /* #2204：iOS 26+ BGContinuedProcessingTask 灵动岛与锁屏进度文案（仅通用标题与计数/百分比，不含文件名、相册名、电脑名或节点 ID）。 */
 "continued_backup_title" = "正在备份照片";
 "continued_backup_subtitle" = "正在备份第 %1$ld/%2$ld 项 · %3$ld%%";
+
+/* #2246：iOS 独有 App Store 静默评分轻提示条与「更多」页常驻评分入口（零主动弹窗，不进 Android）。 */
+"review_prompt_banner_body" = "已安静帮你存好 %ld 张照片，觉得顺手的话给个评分？";
+"review_prompt_banner_action" = "去评分";
+"review_prompt_banner_close" = "关闭评分提示";
+"setting_rate_app" = "给 P-Pass 评分";
