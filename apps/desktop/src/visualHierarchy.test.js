@@ -437,8 +437,21 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       title: "更改照片库位置",
     });
 
-    // ② 常规与支持：壳版本（含测试版徽标）与服务版本在软件更新上方，检查更新按钮紧凑
+    // ② 常规与支持：语言行置顶且保持标准行高，壳版本（含测试版徽标）与服务版本在软件更新上方，检查更新按钮紧凑
     const aboutCard = screen.getByTestId("about-card");
+    const langRow = within(aboutCard).getByTestId("settings-language");
+    expect(tokensOf(langRow).has("px-[22px]")).toBe(true);
+    expect(tokensOf(langRow).has("py-[10px]")).toBe(true);
+    const langTrigger = within(langRow).getByTestId("settings-language-select");
+    expect(tokensOf(langTrigger).has("outline-none")).toBe(true);
+    expect(tokensOf(langTrigger).has("focus-visible:ring-2")).toBe(true);
+    expect(tokensOf(langTrigger).has("focus-visible:ring-ring")).toBe(true);
+    expect(aboutCard.firstElementChild).toBe(langRow);
+    // 920×600 最小窗口下容器横向不溢出（scrollWidth <= clientWidth）
+    const mainContent = document.querySelector("main.content");
+    expect(mainContent).toBeTruthy();
+    expect(mainContent.scrollWidth).toBeLessThanOrEqual(mainContent.clientWidth);
+
     const shellRow = screen.getByTestId("about-shell-version");
     expect(shellRow.textContent).toContain("v0.6.0");
     expect(screen.getByTestId("about-test-build").textContent).toBe("测试版");

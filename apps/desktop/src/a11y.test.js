@@ -269,6 +269,16 @@ describe("#1132 axe 扫描零 violation", () => {
     });
   }
 
+  it("主界面·设置页语言下拉展开时", async () => {
+    vi.useRealTimers();
+    daemon(RICH);
+    location.hash = "#/settings";
+    render(App);
+    await fireEvent.click(await screen.findByTestId("settings-language-select"));
+    expect(await screen.findByRole("option", { name: "跟随系统" })).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+  });
+
   it("主界面·相册详情页（公共相册照片墙与角标操作）", async () => {
     daemon(RICH);
     await open("#/albums");

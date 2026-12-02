@@ -131,17 +131,20 @@
   let lastSelfHealAttempt = 0;
   let selfHealRetry;
 
-  // 设置页语言入口暂时隐藏，保留能力供恢复与契约测试使用。
   const LANG_OPTIONS = [
     { pref: "system", label: "ui.language_system" },
     { pref: "zh", label: "ui.language_zh" },
     { pref: "en", label: "ui.language_en" },
   ];
-  const langPref = readLangPref();
+  let langPref = $state(readLangPref());
+  const langPrefLabel = $derived(
+    t((LANG_OPTIONS.find((opt) => opt.pref === langPref) ?? LANG_OPTIONS[0]).label),
+  );
   async function changeLanguage(pref) {
     if (pref === langPref) return;
     try {
       await applyLangPref(pref, { invoke, reload: () => location.reload() });
+      langPref = pref;
     } catch (e) {
       flashError(e, "ui.save_failed");
     }
@@ -2117,6 +2120,28 @@
             </Card>
 
             <Card size="flush" class="settings-about-card text-[16px]" data-testid="about-card">
+              <div class="flex items-center justify-between gap-[12px] border-b border-divider px-[22px] py-[10px] text-[15px] font-medium" data-testid="settings-language">
+                <span>{t("ui.language")}</span>
+                <Select.Root
+                  type="single"
+                  value={langPref}
+                  onValueChange={changeLanguage}
+                >
+                  <Select.Trigger
+                    size="sm"
+                    class="min-w-[144px]"
+                    aria-label={t("ui.language")}
+                    data-testid="settings-language-select"
+                  >
+                    <span data-slot="select-value">{langPrefLabel}</span>
+                  </Select.Trigger>
+                  <Select.Content portalProps={{ disabled: true }} class="z-50 min-w-[144px]">
+                    {#each LANG_OPTIONS as opt (opt.pref)}
+                      <Select.Item value={opt.pref} label={t(opt.label)} />
+                    {/each}
+                  </Select.Content>
+                </Select.Root>
+              </div>
               <h3 class="m-0 px-[22px] pt-[18px] pb-[6px] text-[15px] font-semibold">{t("ui.about")}</h3>
               <div class="flex items-center justify-between gap-[12px] px-[22px] py-[10px] text-[15px] font-medium">
                 <span>{t("ui.about_shell_version")}</span>

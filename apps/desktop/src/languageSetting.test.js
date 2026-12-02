@@ -1,15 +1,51 @@
-// #557：设置页「语言：跟随系统 / 中文 / English」。
+// @vitest-environment jsdom
+// #557 + #2227：设置页「语言：跟随系统 / 中文 / English」。
 //
 // 钉住三件事：
 // 1. 选择会持久化（跟随系统 = 清掉存储，回到按系统语言）；
 // 2. 启动时先用保存的选择，没有/垃圾值才用 navigator.language；
-// 3. 切换时把解析后的语言报给托盘（set_tray_locale），然后重载窗口。
-// 外加一条源码契约：设置页那一行确实调了 changeLanguage → applyLangPref。
-//
-// 反证（PR 里跑过）：删掉 applyLangPref 里的 setItem、删掉 current 初值里的
-// readLangPref、删掉 invoke("set_tray_locale")——对应用例必须红。
-import { afterEach, describe, expect, it, vi } from "vitest";
+// 3. 设置页渲染「语言 / Language」Select 控件，选择后调 applyLangPref 持久化、通知托盘 set_tray_locale 并重载窗口。
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+
+const { invokeMock, memStorage } = vi.hoisted(() => {
+  const mem = new Map();
+  const storage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+    clear: () => mem.clear(),
+  };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
+  Object.defineProperty(navigator, "language", { configurable: true, value: "zh-CN" });
+  return { invokeMock: vi.fn(), memStorage: storage };
+});
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: invokeMock,
+  convertFileSrc: (p) => p,
+}));
+vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.6.0" }));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async () => () => {},
+}));
+vi.mock("@tauri-apps/plugin-dialog", () => ({
+  open: vi.fn(),
+  confirm: vi.fn(async () => true),
+  message: vi.fn(async () => {}),
+}));
+vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn(async () => null) }));
+vi.mock("@tauri-apps/plugin-opener", () => ({
+  revealItemInDir: vi.fn(),
+  openUrl: vi.fn(),
+}));
+vi.mock("./lib/updateFlow.js", () => ({ runUpdate: vi.fn(async () => {}) }));
+
+import App from "./App.svelte";
+import { daemonMethodOf } from "./lib/daemonApi.js";
+import { setLocale } from "./lib/i18n.js";
 
 function memoryStorage(init = {}) {
   const m = new Map(Object.entries(init));
@@ -111,25 +147,183 @@ describe("#557 切换语言", () => {
   });
 });
 
-describe("UI-19 设置页语言入口已隐藏（源码契约）", () => {
-  const app = readFileSync(new URL("./App.svelte", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-
-  it("入口确实不在了：渲染标记与点击接线都不在源码里", () => {
-    // 反证：把入口那段标记放回去，本条立刻复红。
-    expect(app).not.toContain('data-testid="settings-language"');
-    expect(app).not.toContain("onclick={() => changeLanguage(opt.pref)}");
-  });
-
-  it("能力未损坏：选项文案 key、语言偏好读取、applyLangPref 接线都还在", () => {
-    for (const key of ["ui.language_system", "ui.language_zh", "ui.language_en"]) {
-      expect(app).toContain(`"${key}"`);
+function setupSettingsDaemon() {
+  invokeMock.mockImplementation(async (cmd) => {
+    switch (daemonMethodOf(cmd) ? "daemon" : cmd) {
+      case "wizard_state":
+        return { show_wizard: false };
+      case "service_state":
+        return { state: "running" };
+      case "is_test_build":
+        return false;
+      case "pending_shell_version":
+        return "";
+      case "update_failure_state":
+        return { failed: false };
+      case "kernel_convergence_phase":
+        return "idle";
+      case "set_tray_locale":
+      case "notify_system":
+      case "self_heal_daemon":
+      case "power_hint":
+      case "resident_hosting":
+        return null;
+      case "daemon":
+        switch (daemonMethodOf(cmd)) {
+          case "status":
+            return {
+              version: "v0.6.0",
+              pending_pairs: 0,
+              photo_sources: 0,
+              photo_count: 0,
+              paired_devices: 0,
+              disconnected_devices: 0,
+              removed_devices: 0,
+              library_dir: "/Users/demo/照片库",
+              disk_free_bytes: 5_000_000_000,
+              disk_total_bytes: 100_000_000_000,
+              disk_encryption: "on",
+            };
+          case "devices.list":
+            return { devices: [], last_backup_overall: null };
+          case "device.watermarks":
+            return { watermarks: [] };
+          case "audit.list":
+            return { events: [] };
+          case "timeline.page":
+            return { items: [], next: null };
+          case "album.list":
+            return { albums_rev: 1, albums: [] };
+          case "pairing.pending":
+            return { pending: [] };
+          default:
+            return {};
+        }
+      default:
+        return null;
     }
-    expect(app).toContain("const langPref = readLangPref();");
-    expect(app).toContain("await applyLangPref(pref, { invoke, reload: () => location.reload() });");
+  });
+}
+
+describe("#2227 设置页恢复语言切换入口（跟随系统 / 中文 / English）", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+    memStorage.clear();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: memStorage });
+    Object.defineProperty(navigator, "language", { configurable: true, value: "zh-CN" });
+    setLocale("zh-CN");
+    globalThis.IntersectionObserver = class {
+      observe() {}
+      disconnect() {}
+    };
+    window.matchMedia = () => ({
+      matches: false,
+      addEventListener() {},
+      removeEventListener() {},
+      addListener() {},
+      removeListener() {},
+    });
+    setupSettingsDaemon();
   });
 
-  it("字典文案仍在（隐藏入口 ≠ 删文案）", () => {
-    const zh = readFileSync(new URL("./i18n/zh.json", import.meta.url), "utf8");
-    expect(zh).toContain('"ui.language_system"');
+  afterEach(() => {
+    cleanup();
+    document.body.innerHTML = "";
+    vi.restoreAllMocks();
+  });
+
+  it("设置页渲染「语言」Select（跟随系统 / 中文 / English），切换后写入存储并通知托盘 set_tray_locale", async () => {
+    location.hash = "#/settings";
+    render(App);
+
+    const aboutCard = await screen.findByTestId("about-card");
+    const row = within(aboutCard).getByTestId("settings-language");
+    expect(row.textContent).toContain("语言");
+    expect(row.querySelector("select")).toBeNull();
+
+    const trigger = within(row).getByTestId("settings-language-select");
+    expect(trigger.getAttribute("aria-label")).toBe("语言");
+    expect(trigger.textContent).toContain("跟随系统");
+
+    await fireEvent.click(trigger);
+
+    expect(await screen.findByRole("option", { name: "跟随系统" })).toBeTruthy();
+    expect(screen.getByRole("option", { name: "中文" })).toBeTruthy();
+    const enOpt = screen.getByRole("option", { name: "English" });
+
+    await fireEvent.pointerDown(enOpt, { button: 0 });
+    await fireEvent.pointerUp(enOpt, { button: 0 });
+
+    await waitFor(() => {
+      expect(memStorage.getItem("ppass.ui_language")).toBe("en");
+      expect(invokeMock).toHaveBeenCalledWith("set_tray_locale", { lang: "en" });
+    });
+  });
+
+  it("英文界面已保存 en 时渲染 Language 选择器，切回 Follow system 后清掉存储并按系统语言通知托盘", async () => {
+    memStorage.setItem("ppass.ui_language", "en");
+    setLocale("en");
+    location.hash = "#/settings";
+    render(App);
+
+    const row = await screen.findByTestId("settings-language");
+    expect(row.textContent).toContain("Language");
+    const trigger = within(row).getByTestId("settings-language-select");
+    expect(trigger.getAttribute("aria-label")).toBe("Language");
+    expect(trigger.textContent).toContain("English");
+
+    await fireEvent.click(trigger);
+
+    expect(await screen.findByRole("option", { name: "Chinese" })).toBeTruthy();
+    const sysOpt = screen.getByRole("option", { name: "Follow system" });
+
+    await fireEvent.pointerDown(sysOpt, { button: 0 });
+    await fireEvent.pointerUp(sysOpt, { button: 0 });
+
+    await waitFor(() => {
+      expect(memStorage.getItem("ppass.ui_language")).toBeNull();
+      expect(invokeMock).toHaveBeenCalledWith("set_tray_locale", { lang: "zh" });
+    });
+  });
+
+  it("存储写入失败时提示保存失败，不通知托盘", async () => {
+    const failingStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error("QuotaExceededError");
+      },
+      removeItem: () => {},
+    };
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: failingStorage });
+
+    location.hash = "#/settings";
+    render(App);
+
+    const trigger = await screen.findByTestId("settings-language-select");
+    invokeMock.mockClear();
+    await fireEvent.click(trigger);
+
+    const enOpt = await screen.findByRole("option", { name: "English" });
+    await fireEvent.pointerDown(enOpt, { button: 0 });
+    await fireEvent.pointerUp(enOpt, { button: 0 });
+
+    await waitFor(() => {
+      expect(document.body.textContent).toContain("设置没有保存");
+    });
+    expect(invokeMock).not.toHaveBeenCalledWith("set_tray_locale", expect.anything());
+  });
+
+  it("中英双语字典包含 ui.language 及三项选项文案，且 App.svelte 不再保留暂时隐藏注释", () => {
+    const srcFile = (rel) => readFileSync(join(process.cwd(), "src", rel), "utf8");
+    const zh = JSON.parse(srcFile("i18n/zh.json"));
+    const en = JSON.parse(srcFile("i18n/en.json"));
+    for (const key of ["ui.language", "ui.language_system", "ui.language_zh", "ui.language_en"]) {
+      expect(typeof zh[key]).toBe("string");
+      expect(zh[key].length).toBeGreaterThan(0);
+      expect(typeof en[key]).toBe("string");
+      expect(en[key].length).toBeGreaterThan(0);
+    }
+    const app = srcFile("App.svelte");
+    expect(app).not.toContain("暂时隐藏");
   });
 });
