@@ -38,13 +38,12 @@
   import { onMount, onDestroy } from "svelte";
   import Wizard from "./Wizard.svelte";
   import WizardWindows from "./WizardWindows.svelte";
-  import PhotoThumb from "./lib/PhotoThumb.svelte";
+  import PhotoTile from "./lib/PhotoTile.svelte";
   import PhotoAlbums from "./lib/PhotoAlbums.svelte";
   import PhotoViewer from "./lib/PhotoViewer.svelte";
   import AddToAlbumDialog from "./lib/AddToAlbumDialog.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Card } from "$lib/components/ui/card";
-  import { Checkbox } from "$lib/components/ui/checkbox";
   import { Dialog } from "$lib/components/ui/dialog";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu";
   import { Input } from "$lib/components/ui/input";
@@ -90,7 +89,6 @@
   import { formatBytes, diskUsedPercent } from "./lib/formatBytes.js";
   import { externalDeleteNotice } from "./lib/externalDelete.js";
   import { auditActorParts, auditText, auditWho } from "./auditProjection.js";
-  import { formatVideoDuration } from "./lib/mediaMeta.js";
   import { t, errText, errMessage, errCodeLine, errKey, offersServiceRestart, getLocale, readLangPref, applyLangPref } from "./lib/i18n.js";
 
   // icon 仅在 <1080px 收起态显示，展开态只显示 label。
@@ -419,24 +417,33 @@
     return () => ro.disconnect();
   });
 
-  const overviewBaseLimits = $derived(
+  const overviewGridLimits = $derived(
     overviewRowLimits({ contentWidth, contentHeight, gridAvailHeight }),
   );
-  const isWideOverview = $derived(overviewBaseLimits.wide);
+  const isWideOverview = $derived(overviewGridLimits.wide);
   const overviewDeviceLimit = $derived(
     deviceCapOverride === null
-      ? overviewBaseLimits.deviceLimit
-      : Math.max(1, Math.min(overviewBaseLimits.deviceLimit, deviceCapOverride)),
-  );
-  const overviewAuditLimit = $derived(
-    auditCapOverride === null
-      ? overviewBaseLimits.auditLimit
-      : Math.max(1, Math.min(overviewBaseLimits.auditLimit, auditCapOverride)),
+      ? overviewGridLimits.deviceLimit
+      : Math.max(1, Math.min(overviewGridLimits.deviceLimit, deviceCapOverride)),
   );
 
   const lastBackupOverall = $derived(lastBackupOverallWire);
   const deviceGroups = $derived(deviceGroupsOf(devices, byActivity));
   const waterRows = $derived(overviewRows(devices, watermarks, nowMs, overviewDeviceLimit));
+  const overviewLinkedLimits = $derived(
+    overviewRowLimits({
+      contentWidth,
+      contentHeight,
+      gridAvailHeight,
+      deviceCount: waterRows.shown.length,
+      hasMoreDevices: waterRows.moreOk > 0,
+    }),
+  );
+  const overviewAuditLimit = $derived(
+    auditCapOverride === null
+      ? overviewLinkedLimits.auditLimit
+      : Math.max(1, Math.min(overviewLinkedLimits.auditLimit, auditCapOverride)),
+  );
   const overviewAlertCount = $derived(
     devices.filter(
       (d) => d.removal === "none" && deviceRow(d, watermarks[d.node_id], nowMs).alert,
@@ -488,33 +495,43 @@
       }
     }
 
-    if (contentEl.scrollHeight > clientH) {
-      const backupH = overviewBackupEl?.getBoundingClientRect().height ?? 0;
-      const activityH = overviewActivityEl?.getBoundingClientRect().height ?? 0;
-      const shownAuditCount = Math.min(visibleAudit.length, overviewAuditLimit);
-      const shownDeviceCount = waterRows.shown.length;
-      const canTrimAudit = overviewAuditLimit > 1 && shownAuditCount > 1;
-      // overviewRows 始终置顶保留全部 alert 设备，降 cap 无法减少 alert 行
-      const canTrimDevice =
-        overviewDeviceLimit > 1 && shownDeviceCount > Math.max(1, overviewAlertCount);
-      const stepAudit = () => {
-        const nextLimit = Math.max(1, shownAuditCount - 1);
-        if (nextLimit < overviewAuditLimit) {
-          auditCapOverride = nextLimit;
-          return true;
-        }
-        return false;
-      };
-      const stepDevice = () => {
-        const nextLimit = Math.max(1, shownDeviceCount - 1);
-        if (nextLimit < overviewDeviceLimit) {
-          deviceCapOverride = nextLimit;
-          return true;
-        }
-        return false;
-      };
+    const backupH = overviewBackupEl?.getBoundingClientRect().height ?? 0;
+    const activityH = overviewActivityEl?.getBoundingClientRect().height ?? 0;
+    const shownAuditCount = Math.min(visibleAudit.length, overviewAuditLimit);
+    const shownDeviceCount = waterRows.shown.length;
+    const canTrimAudit = overviewAuditLimit > 1 && shownAuditCount > 1;
+    // overviewRows 始终置顶保留全部 alert 设备，降 cap 无法减少 alert 行
+    const canTrimDevice =
+      overviewDeviceLimit > 1 && shownDeviceCount > Math.max(1, overviewAlertCount);
+    const stepAudit = () => {
+      const nextLimit = Math.max(1, shownAuditCount - 1);
+      if (nextLimit < overviewAuditLimit) {
+        auditCapOverride = nextLimit;
+        return true;
+      }
+      return false;
+    };
+    const stepDevice = () => {
+      const nextLimit = Math.max(1, shownDeviceCount - 1);
+      if (nextLimit < overviewDeviceLimit) {
+        deviceCapOverride = nextLimit;
+        return true;
+      }
+      return false;
+    };
 
-      if (overviewBaseLimits.wide) {
+    if (
+      overviewGridLimits.wide &&
+      backupH > 0 &&
+      activityH > backupH &&
+      canTrimAudit &&
+      stepAudit()
+    ) {
+      return;
+    }
+
+    if (contentEl.scrollHeight > clientH) {
+      if (overviewGridLimits.wide) {
         if (canTrimAudit && activityH >= backupH && stepAudit()) {
           return;
         } else if (canTrimDevice && backupH >= activityH && stepDevice()) {
@@ -1158,7 +1175,6 @@
   let photoSelectMode = $state(false);
   let photoSelected = $state(new Set());
   let photoSelectAnchor = $state(null);
-  let photoCheckboxShift = false;
 
   const photoDeviceLabel = $derived.by(() => {
     if (!photoDevice) return t("ui.photos_all_devices");
@@ -1724,7 +1740,10 @@
                 </Card>
 
                 <section class="min-w-0 pt-[4px]" data-testid="overview-activity-card" bind:this={overviewActivityEl}>
-                  <h3 class="m-0 mb-[10px] text-[13px] font-semibold tracking-[0.02em] text-ink-60">{t("ui.recent_activity")}</h3>
+                  <div class="mb-[10px] flex items-center justify-between gap-2">
+                    <h3 class="m-0 text-[13px] font-semibold tracking-[0.02em] text-ink-60">{t("ui.recent_activity")}</h3>
+                    <Button variant="link" class="shrink-0 text-[13px]" onclick={() => go("log")}>{t("ui.all_activity")} ›</Button>
+                  </div>
                   {#if visibleAudit.length === 0}
                     <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.no_activity")}</p>
                   {:else}
@@ -1747,7 +1766,6 @@
                       {/each}
                     </ul>
                   {/if}
-                  <Button variant="link" class="mt-[8px] self-start text-[13px]" onclick={() => go("log")}>{t("ui.all_activity")} ›</Button>
                 </section>
               </div>
             {/if}
@@ -1855,7 +1873,7 @@
         <section class="page" data-testid="page-photos">
           {#if photoSelectMode}
             <div
-              class="flex flex-wrap items-center justify-between gap-3 rounded-md bg-linen px-4 py-2.5"
+              class="flex min-h-11 flex-wrap items-center justify-between gap-3 rounded-md bg-linen px-3"
               data-testid="photos-selection-bar"
             >
               <div class="flex items-center gap-2.5">
@@ -1892,7 +1910,7 @@
               </div>
             </div>
           {:else}
-            <div class="flex flex-wrap items-center justify-between gap-[12px]" data-testid="photos-header">
+            <div class="flex min-h-11 flex-wrap items-center justify-between gap-[12px]" data-testid="photos-header">
               <div class="flex min-w-0 items-baseline gap-3">
                 <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3]">{t("ui.nav_photos")}</h2>
                 <p class="m-0 text-[14px] text-ink-40" data-testid="photos-count">
@@ -1939,7 +1957,7 @@
                     align="end"
                     sideOffset={6}
                     portalProps={{ disabled: true }}
-                    class="z-50 w-auto min-w-[208px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"
+                    class="z-50 w-auto min-w-[208px] max-w-[260px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"
                   >
                     <DropdownMenu.Item class="cursor-pointer py-2" onSelect={openLibrary}>
                       <FolderOpenIcon class="size-4" aria-hidden="true" />
@@ -1953,6 +1971,14 @@
                       <RefreshCwIcon class="size-4" aria-hidden="true" />
                       <span>{photosLoading ? t("ui.photos_refreshing") : t("ui.photos_refresh")}</span>
                     </DropdownMenu.Item>
+                    <DropdownMenu.Separator />
+                    <DropdownMenu.Label
+                      role="presentation"
+                      class="px-2 py-1.5 text-[12px] leading-[1.45] font-normal whitespace-normal text-ink-40"
+                      data-testid="photos-footnote-note"
+                    >
+                      {t("ui.photos_footnote")}
+                    </DropdownMenu.Label>
                   </DropdownMenu.Content>
                 </DropdownMenu.Root>
               </div>
@@ -1968,42 +1994,20 @@
                 <h3 class="mt-[14px] mb-[8px] text-[13px] font-semibold text-ink-60 first:mt-0">{g.label}</h3>
                 <div class="grid grid-cols-[repeat(auto-fill,minmax(110px,1fr))] gap-[6px]">
                   {#each g.items as item (item.hash)}
-                    {@const duration = item.media_type === "video" ? formatVideoDuration(item.duration_ms) : null}
                     {@const selected = photoSelected.has(item.hash)}
                     <div class="group relative min-w-0">
-                      <button
-                        type="button"
-                        class="relative block aspect-square w-full overflow-hidden rounded-sm border-0 border-none bg-border p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring {photoSelectMode ? 'cursor-pointer' : 'cursor-zoom-in'} {selected ? 'ring-2 ring-ink ring-offset-2' : 'hover:outline-2 hover:outline-ink hover:outline-offset-2'}"
+                      <PhotoTile
+                        hash={item.hash}
+                        thumbhash={item.thumbhash}
+                        serviceEpoch={thumbServiceEpoch}
+                        mediaType={item.media_type}
+                        durationMs={item.duration_ms}
+                        label={photoName(item)}
+                        {selected}
+                        selectMode={photoSelectMode}
                         onclick={(e) => onPhotoTileClick(item, e)}
-                        aria-label={photoName(item)}
-                        aria-pressed={photoSelectMode ? selected : undefined}
-                      >
-                        <PhotoThumb hash={item.hash} thumbhash={item.thumbhash} serviceEpoch={thumbServiceEpoch} />
-                        {#if item.media_type === "video"}
-                          <span
-                            class="pointer-events-none absolute bottom-[5px] right-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
-                            data-testid="video-duration-badge"
-                          >{duration ?? "▶"}</span>
-                        {/if}
-                      </button>
-                      <div
-                        class="absolute top-1.5 left-1.5 z-10 flex size-7 items-center justify-center rounded-full bg-surface-dark/65 transition-opacity {photoSelectMode || selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}"
-                      >
-                        <Checkbox
-                          checked={selected}
-                          aria-label={`${t("ui.photos_select_item")} ${photoName(item)}`}
-                          class="size-4 border-paper/90 bg-transparent data-checked:border-paper data-checked:bg-paper data-checked:text-ink"
-                          onclick={(e) => {
-                            e.stopPropagation();
-                            photoCheckboxShift = e.shiftKey;
-                          }}
-                          onCheckedChange={() => {
-                            const s = photoCheckboxShift;
-                            photoCheckboxShift = false;
-                            togglePhotoSelect(item.hash, s);
-                          }}
-                        />
-                      </div>
+                        onToggle={(shift) => togglePhotoSelect(item.hash, shift)}
+                      />
                     </div>
                   {/each}
                 </div>
@@ -2015,7 +2019,6 @@
               {/if}
             {/if}
           </div>
-          <p class="mt-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.photos_footnote")}</p>
         </section>
       {:else if page === "albums"}
         <section class="page" data-testid="page-albums">

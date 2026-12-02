@@ -1,7 +1,6 @@
 <script>
   import { untrack } from "svelte";
   import { Button } from "$lib/components/ui/button";
-  import { Checkbox } from "$lib/components/ui/checkbox";
   import { Dialog } from "$lib/components/ui/dialog";
   import * as DropdownMenu from "$lib/components/ui/dropdown-menu";
   import { Input } from "$lib/components/ui/input";
@@ -14,7 +13,7 @@
   import XIcon from "@lucide/svelte/icons/x";
   import AlbumPhotoPickerDialog from "./AlbumPhotoPickerDialog.svelte";
   import PhotoThumb from "./PhotoThumb.svelte";
-  import { formatVideoDuration } from "./mediaMeta.js";
+  import PhotoTile from "./PhotoTile.svelte";
   import {
     albumCardMeta,
     albumDetailMeta,
@@ -48,7 +47,6 @@
   let selectMode = $state(false);
   let selectedHashes = $state(new Set());
   let selectAnchor = $state(null);
-  let checkboxShift = false;
 
   const browser = createAlbumBrowser({
     call: (...args) => call(...args),
@@ -238,12 +236,29 @@
 <div class="flex min-h-0 flex-1 flex-col gap-5">
   {#if view.selected}
     {@const album = view.selected}
-    {#if selectMode}
-      <header
-        class="flex flex-wrap items-center justify-between gap-3 rounded-md bg-linen px-4 py-2.5"
-        data-testid="album-selection-bar"
-      >
-        <div class="flex items-center gap-2.5">
+    <header
+      class="flex flex-wrap items-start justify-between gap-3 border-b border-divider pb-4"
+      data-testid="album-detail-header"
+    >
+      <div class="min-w-0 flex-1">
+        <button
+          type="button"
+          class="mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-1 py-0.5 text-[13.5px] font-medium text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          aria-label={t("ui.album_back")}
+          onclick={() => select(null)}
+          disabled={busy}
+        >
+          <ArrowLeftIcon class="size-4 shrink-0" aria-hidden="true" />
+          <span>{t("ui.nav_albums")}</span>
+        </button>
+        <h2 class="m-0 truncate font-serif text-[28px] font-normal leading-[1.3] text-ink">{album.name}</h2>
+        <p class="m-0 mt-1 text-[13.5px] text-ink-40">{albumDetailMeta(album, devices, view.items.length)}</p>
+      </div>
+      {#if selectMode}
+        <div
+          class="flex min-h-11 flex-none flex-wrap items-center gap-2 rounded-md bg-linen px-3"
+          data-testid="album-selection-bar"
+        >
           <Button
             variant="ghost"
             size="icon"
@@ -255,11 +270,9 @@
           >
             <XIcon class="size-4" aria-hidden="true" />
           </Button>
-          <h2 class="m-0 text-[15px] font-semibold text-ink" data-testid="album-selected-count">
+          <span class="pr-1 text-[14px] font-semibold text-ink" data-testid="album-selected-count">
             {t("ui.album_add_selected_count", { n: selectedHashes.size })}
-          </h2>
-        </div>
-        <div class="flex flex-none flex-wrap items-center gap-2">
+          </span>
           <Button
             variant="secondary"
             size="compact"
@@ -287,27 +300,8 @@
             </Button>
           {/if}
         </div>
-      </header>
-    {:else}
-      <header
-        class="flex flex-wrap items-start justify-between gap-3 border-b border-divider pb-4"
-        data-testid="album-detail-header"
-      >
-        <div class="min-w-0 flex-1">
-          <button
-            type="button"
-            class="mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-1 py-0.5 text-[13.5px] font-medium text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
-            aria-label={t("ui.album_back")}
-            onclick={() => select(null)}
-            disabled={busy}
-          >
-            <ArrowLeftIcon class="size-4 shrink-0" aria-hidden="true" />
-            <span>{t("ui.nav_albums")}</span>
-          </button>
-          <h2 class="m-0 truncate font-serif text-[28px] font-normal leading-[1.3] text-ink">{album.name}</h2>
-          <p class="m-0 mt-1 text-[13.5px] text-ink-40">{albumDetailMeta(album, devices, view.items.length)}</p>
-        </div>
-        <div class="flex flex-none flex-wrap items-center gap-2 pt-1">
+      {:else}
+        <div class="flex min-h-11 flex-none flex-wrap items-center gap-2" data-testid="album-detail-actions">
           {#if album.kind === "shared"}
             <Button variant="primary" size="compact" onclick={openPicker}>
               <PlusIcon class="size-4" aria-hidden="true" />
@@ -356,8 +350,8 @@
             </DropdownMenu.Root>
           {/if}
         </div>
-      </header>
-    {/if}
+      {/if}
+    </header>
   {:else}
     <header class="flex flex-wrap items-center justify-between gap-3" data-testid="albums-header">
       <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3] text-ink">{t("ui.nav_albums")}</h2>
@@ -405,43 +399,21 @@
       {:else}
         <ul class="m-0 grid list-none grid-cols-[repeat(auto-fill,minmax(124px,1fr))] gap-[6px] p-0" data-testid="album-photo-wall">
           {#each view.items as item (item.asset.hash)}
-            {@const duration = item.asset.media_type === "video" ? formatVideoDuration(item.asset.duration_ms) : null}
             {@const selected = selectedHashes.has(item.asset.hash)}
             <li class="group relative min-w-0">
-              <button
-                type="button"
-                class="relative block aspect-square w-full overflow-hidden rounded-sm border-0 bg-border p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring {selectMode ? 'cursor-pointer' : 'cursor-zoom-in'} {selected ? 'ring-2 ring-ink ring-offset-2' : 'hover:outline-2 hover:outline-offset-2 hover:outline-ink'}"
-                aria-label={photoName(item.asset)}
-                aria-pressed={selectMode ? selected : undefined}
+              <PhotoTile
+                hash={item.asset.hash}
+                thumbhash={item.asset.thumbhash}
+                {serviceEpoch}
+                mediaType={item.asset.media_type}
+                durationMs={item.asset.duration_ms}
+                label={photoName(item.asset)}
+                {selected}
+                {selectMode}
+                disabled={busy}
                 onclick={(e) => onTileClick(album, item, e)}
-              >
-                <PhotoThumb hash={item.asset.hash} thumbhash={item.asset.thumbhash} {serviceEpoch} />
-                {#if item.asset.media_type === "video"}
-                  <span
-                    class="pointer-events-none absolute right-[5px] bottom-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
-                    data-testid="video-duration-badge"
-                  >{duration ?? "▶"}</span>
-                {/if}
-              </button>
-              <div
-                class="absolute top-1.5 left-1.5 z-10 flex size-7 items-center justify-center rounded-full bg-surface-dark/65 transition-opacity {selectMode || selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'}"
-              >
-                <Checkbox
-                  checked={selected}
-                  disabled={busy}
-                  aria-label={`${t("ui.photos_select_item")} ${photoName(item.asset)}`}
-                  class="size-4 border-paper/90 bg-transparent data-checked:border-paper data-checked:bg-paper data-checked:text-ink"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    checkboxShift = e.shiftKey;
-                  }}
-                  onCheckedChange={() => {
-                    const s = checkboxShift;
-                    checkboxShift = false;
-                    toggleItemSelect(item.asset.hash, s);
-                  }}
-                />
-              </div>
+                onToggle={(shift) => toggleItemSelect(item.asset.hash, shift)}
+              />
             </li>
           {/each}
         </ul>

@@ -428,12 +428,20 @@ describe("#1132 axe 扫描零 violation", () => {
     expect((await scan()).map(fmt)).toEqual([]);
   });
 
-  it("照片页多选批量操作条与公共相册「+ 添加照片」选图弹窗（#2191）", async () => {
+  it("照片页多选批量操作条、··· 菜单内说明项与公共相册「+ 添加照片」选图弹窗（#2191）", async () => {
     vi.useRealTimers();
     daemon(RICH);
     location.hash = "#/photos";
     render(App);
     await screen.findAllByRole("button", { name: /^查看大图/ });
+
+    // 打开右上角「···」菜单（含底部非交互说明项）后扫 axe
+    const morePhotos = screen.getByTestId("photos-more-menu");
+    await fireEvent.pointerDown(morePhotos, { button: 0, ctrlKey: false });
+    expect(await screen.findByTestId("photos-footnote-note")).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+    await fireEvent.keyDown(document, { key: "Escape" });
+
     await fireEvent.click(await screen.findByRole("button", { name: "选择" }));
     expect(await screen.findByTestId("photos-selection-bar")).toBeTruthy();
     const firstCheck = (await screen.findAllByRole("checkbox", { name: /^选择照片/ }))[0];

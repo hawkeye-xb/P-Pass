@@ -300,16 +300,20 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
       expect(backupCard.querySelectorAll("ul li")).toHaveLength(1);
       expect(activityCard.querySelectorAll("ul li")).toHaveLength(2);
 
-      // 高度变大（高窗）：动态展开更多设备与活动动态，不锁死 3 条
+      // 高度变大（高窗）：动态展开更多设备与活动动态，同时右栏收紧上限至 6 条以不压过左栏
       roCallback?.([{ contentRect: { width: 900, height: 860 } }]);
       await vi.advanceTimersByTimeAsync(0);
       expect(backupCard.querySelectorAll("ul li")).toHaveLength(5);
-      expect(activityCard.querySelectorAll("ul li")).toHaveLength(8);
+      expect(activityCard.querySelectorAll("ul li")).toHaveLength(6);
 
-      // 底层安静时间线：不套白卡边框、不用 <b> 加粗、底端保留「查看全部 ›」
+      // 底层安静时间线：不套白卡边框、不用 <b> 加粗、「查看全部 ›」与「最近活动」标题同行右上角
       expect(activityCard.closest('[data-slot="card"]')).toBeNull();
       expect(activityCard.querySelector("ul b")).toBeNull();
-      expect(screen.getByRole("button", { name: /查看全部/ })).toBeTruthy();
+      const allActivityBtn = within(activityCard).getByRole("button", { name: /查看全部/ });
+      const activityHeaderRow = activityCard.firstElementChild;
+      expect(activityHeaderRow.querySelector("h3")?.textContent).toContain("最近活动");
+      expect(activityHeaderRow.contains(allActivityBtn)).toBe(true);
+      expect(tokensOf(activityHeaderRow).has("justify-between")).toBe(true);
 
       // 备份状态设备行显示次行并可点击直达设备页
       const firstDeviceRow = backupCard.querySelector("ul li button");
@@ -1195,6 +1199,50 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(checkboxWrapCls.has("group-focus-within:opacity-100")).toBe(true);
     expect(tokensOf(checkbox).has("focus-visible:ring-2")).toBe(true);
     expect(screen.getByTestId("album-detail-more")).toBeTruthy();
+  });
+
+  it("总览右栏活动条数随左栏设备数联动收紧，仅 1 台或 2 台设备时右栏体量不超过左栏", async () => {
+    let roCallback = null;
+    const origRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(cb) {
+        roCallback = cb;
+      }
+      observe() {}
+      disconnect() {}
+    };
+
+    try {
+      const events = Array.from({ length: 10 }, (_, i) => ({
+        id: `ev-${i}`,
+        ts: NOW - (i + 1) * 60_000,
+        kind: "pair.accepted",
+        actor: "a".repeat(64),
+        payload: {},
+      }));
+
+      // 1 台设备 + 高窗：右栏收紧至 2 条
+      setupDaemon({ devices: [makeDevice("a", "客厅手机")], audit: events });
+      await openApp("#/overview");
+      roCallback?.([{ contentRect: { width: 900, height: 860 } }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByTestId("overview-backup-card").querySelectorAll("ul li")).toHaveLength(1);
+      expect(screen.getByTestId("overview-activity-card").querySelectorAll("ul li").length).toBeLessThanOrEqual(2);
+
+      cleanup();
+      // 2 台设备 + 高窗：右栏收紧至 <= 4 条
+      setupDaemon({
+        devices: [makeDevice("a", "客厅手机"), makeDevice("b", "书房平板")],
+        audit: events,
+      });
+      await openApp("#/overview");
+      roCallback?.([{ contentRect: { width: 900, height: 860 } }]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByTestId("overview-backup-card").querySelectorAll("ul li")).toHaveLength(2);
+      expect(screen.getByTestId("overview-activity-card").querySelectorAll("ul li").length).toBeLessThanOrEqual(4);
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
   });
 
   it("#2182 照片/设备/活动记录页去掉外层大 Card 壳，保持通透画布", async () => {

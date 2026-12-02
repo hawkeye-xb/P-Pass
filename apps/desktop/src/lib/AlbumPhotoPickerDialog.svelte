@@ -1,9 +1,7 @@
 <script>
   import { Button } from "$lib/components/ui/button";
-  import { Checkbox } from "$lib/components/ui/checkbox";
   import { Dialog } from "$lib/components/ui/dialog";
-  import PhotoThumb from "./PhotoThumb.svelte";
-  import { formatVideoDuration } from "./mediaMeta.js";
+  import PhotoTile from "./PhotoTile.svelte";
   import { applyRangeSelection, toggleSelection } from "./photoSelection.js";
   import { t } from "./i18n.js";
 
@@ -31,7 +29,6 @@
   let retry = $state(0);
   let picked = $state(new Set());
   let anchor = $state(null);
-  let pendingShift = false;
   let disposed = false;
 
   const existingSet = $derived(new Set(existingHashes ?? []));
@@ -158,46 +155,22 @@
         {#each items as item (item.hash)}
           {@const selected = picked.has(item.hash)}
           {@const alreadyIn = existingSet.has(item.hash)}
-          {@const duration = item.media_type === "video" ? formatVideoDuration(item.duration_ms) : null}
           <li class="group relative min-w-0">
-            <button
-              type="button"
-              class="relative block aspect-square w-full cursor-pointer overflow-hidden rounded-sm border-0 bg-border p-0 outline-none focus-visible:ring-2 focus-visible:ring-ring {selected ? 'ring-2 ring-ink ring-offset-2' : 'hover:outline-2 hover:outline-offset-2 hover:outline-ink'}"
-              aria-label={photoName(item)}
-              aria-pressed={selected}
+            <PhotoTile
+              hash={item.hash}
+              thumbhash={item.thumbhash}
+              {serviceEpoch}
+              mediaType={item.media_type}
+              durationMs={item.duration_ms}
+              label={photoName(item)}
+              {selected}
+              selectMode={true}
+              alwaysShowCheckbox={true}
+              {alreadyIn}
               disabled={busy}
               onclick={(e) => togglePick(item.hash, e.shiftKey)}
-            >
-              <PhotoThumb hash={item.hash} thumbhash={item.thumbhash} {serviceEpoch} />
-              {#if item.media_type === "video"}
-                <span
-                  class="pointer-events-none absolute right-[5px] bottom-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
-                >{duration ?? "▶"}</span>
-              {/if}
-              {#if alreadyIn && !selected}
-                <span
-                  class="pointer-events-none absolute inset-0 bg-surface-dark/25"
-                  aria-hidden="true"
-                ></span>
-              {/if}
-            </button>
-            <div class="absolute top-1.5 left-1.5 z-10 flex size-7 items-center justify-center rounded-full bg-surface-dark/65">
-              <Checkbox
-                checked={selected}
-                disabled={busy}
-                aria-label={`${t("ui.photos_select_item")} ${photoName(item)}`}
-                class="size-4 border-paper/90 bg-transparent data-checked:border-paper data-checked:bg-paper data-checked:text-ink"
-                onclick={(e) => {
-                  e.stopPropagation();
-                  pendingShift = e.shiftKey;
-                }}
-                onCheckedChange={() => {
-                  const s = pendingShift;
-                  pendingShift = false;
-                  togglePick(item.hash, s);
-                }}
-              />
-            </div>
+              onToggle={(shift) => togglePick(item.hash, shift)}
+            />
           </li>
         {/each}
       </ul>
