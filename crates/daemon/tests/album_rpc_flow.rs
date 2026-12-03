@@ -846,6 +846,8 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     let photo_hash = [0x31u8; 32];
     let video_hash = [0x32u8; 32];
     let other_photo_hash = [0x33u8; 32];
+    let extra_companion_hash = [0x34u8; 32];
+    let standalone_video_hash = [0x35u8; 32];
     let thumbhash_bytes = vec![1u8, 2, 3, 4, 5, 6];
     let thumbhash_b64 = base64::engine::general_purpose::STANDARD.encode(&thumbhash_bytes);
 
@@ -894,7 +896,7 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
         added_at: 1_700_002_000_000,
         thumb_state: 1,
         duration_ms: Some(3200),
-        thumbhash: Some(thumbhash_bytes),
+        thumbhash: Some(thumbhash_bytes.clone()),
         meta_state: 1,
     })
     .await
@@ -921,7 +923,7 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     .await
     .unwrap();
 
-    // Another photo from B only.
+    // Another photo from B only (unpaired, so it stays in main timeline grid).
     h.db.insert_asset(&Asset {
         hash: other_photo_hash.to_vec(),
         rel_path: "originals/b.jpg".into(),
@@ -940,13 +942,62 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     .await
     .unwrap();
 
+    // Extra companion MOV for deterministic pair ordering check ("a-later-pair" vs "pair-live-1").
+    h.db.insert_asset(&Asset {
+        hash: extra_companion_hash.to_vec(),
+        rel_path: "originals/live-alt.mov".into(),
+        media_type: "video/quicktime".into(),
+        bytes: 1500,
+        taken_at: Some(1_700_002_500_000),
+        width: Some(1920),
+        height: Some(1080),
+        src_device: member_b.node_id().0.to_vec(),
+        added_at: 1_700_002_500_000,
+        thumb_state: 0,
+        duration_ms: Some(1800),
+        thumbhash: None,
+        meta_state: 0,
+    })
+    .await
+    .unwrap();
+
     h.db.upsert_asset_pair(&AssetPair {
         pair_id: "a-later-pair".into(),
         pair_kind: PairKind::LivePhoto,
         primary_hash: photo_hash.to_vec(),
-        companion_hash: other_photo_hash.to_vec(),
+        companion_hash: extra_companion_hash.to_vec(),
         src_device: member_b.node_id().0.to_vec(),
         created_at: 1_700_003_000_000,
+    })
+    .await
+    .unwrap();
+
+    // Standalone video (not paired -> visible in TIMELINE_PAGE media_kind="video").
+    h.db.insert_asset(&Asset {
+        hash: standalone_video_hash.to_vec(),
+        rel_path: "originals/clip.mp4".into(),
+        media_type: "video/mp4".into(),
+        bytes: 4096,
+        taken_at: Some(1_700_004_000_000),
+        width: Some(1920),
+        height: Some(1080),
+        src_device: member_a.node_id().0.to_vec(),
+        added_at: 1_700_004_000_000,
+        thumb_state: 1,
+        duration_ms: Some(4800),
+        thumbhash: Some(thumbhash_bytes.clone()),
+        meta_state: 1,
+    })
+    .await
+    .unwrap();
+    h.db.record_source_delivery(&AssetSource {
+        hash: standalone_video_hash.to_vec(),
+        rel_path: "originals/clip.mp4".into(),
+        src_device: member_a.node_id().0.to_vec(),
+        file_name: "clip.mp4".into(),
+        source_kind: "library".into(),
+        source_album: None,
+        added_at: 1_700_004_000_000,
     })
     .await
     .unwrap();
@@ -974,7 +1025,7 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
         .ok
     );
 
-    // Filter by media_kind = "video".
+    // Filter by media_kind = "video" (companion MOVs are collapsed; only standalone video appears).
     let video_page_resp = quic_call(
         &member_a,
         h.storage_tp.node_id(),
@@ -990,12 +1041,28 @@ async fn timeline_filters_asset_meta_hydration_and_s1440_thumb() {
     let video_page: TimelinePage = serde_json::from_value(video_page_resp.result.unwrap()).unwrap();
     assert_eq!(video_page.items.len(), 1);
     let v = &video_page.items[0];
-    assert_eq!(v.hash, hex32(&video_hash));
-    assert_eq!(v.duration_ms, Some(3200));
+    assert_eq!(v.hash, hex32(&standalone_video_hash));
+    assert_eq!(v.duration_ms, Some(4800));
     assert_eq!(v.thumbhash.as_deref(), Some(thumbhash_b64.as_str()));
     assert_eq!(v.source_count, Some(1));
-    assert_eq!(v.pair_id.as_deref(), Some("pair-live-1"));
-    assert_eq!(v.pair_role.as_deref(), Some("companion"));
+    assert_eq!(v.pair_id, None);
+    assert_eq!(v.pair_role, None);
+
+    // Companion MOV still hydrates full pair/thumb metadata via ASSET_META directly.
+    let comp_meta_resp = quic_call(
+        &member_a,
+        h.storage_tp.node_id(),
+        methods::ASSET_META,
+        json!({ "hash": hex32(&video_hash) }),
+    )
+    .await;
+    assert!(comp_meta_resp.ok);
+    let comp_meta: AssetMeta = serde_json::from_value(comp_meta_resp.result.unwrap()).unwrap();
+    assert_eq!(comp_meta.duration_ms, Some(3200));
+    assert_eq!(comp_meta.thumbhash.as_deref(), Some(thumbhash_b64.as_str()));
+    assert_eq!(comp_meta.source_count, Some(1));
+    assert_eq!(comp_meta.pair_id.as_deref(), Some("pair-live-1"));
+    assert_eq!(comp_meta.pair_role.as_deref(), Some("companion"));
 
     // Filter by device_id = member_b (must include BOTH other_photo_hash and multi-source photo_hash!).
     let dev_b_resp = quic_call(

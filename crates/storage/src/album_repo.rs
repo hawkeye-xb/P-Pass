@@ -12,7 +12,7 @@ use sqlx::{Row, Sqlite, Transaction};
 
 use crate::{
     asset_repo::{asset_from_row, decode_cursor, encode_cursor},
-    Asset, Db, Result, StorageError,
+    Asset, Db, PairKind, Result, StorageError,
 };
 
 /// 单事务授权相册写操作的业务错误。
@@ -128,12 +128,24 @@ pub struct SnapshotAlbum {
     pub items: Vec<SnapshotAlbumItem>,
 }
 
+/// `.ppf/albums.json` 中单条 Live Photo / Motion Photo 配对灾备条目（#2264）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotAssetPair {
+    pub pair_id: String,
+    pub pair_kind: PairKind,
+    pub primary_hash: Vec<u8>,
+    pub companion_hash: Vec<u8>,
+    pub src_device: Vec<u8>,
+    pub created_at: i64,
+}
+
 /// `.ppf/albums.json` 完整灾备快照内存模型。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlbumsSnapshot {
     pub schema_ver: u32,
     pub albums_rev: i64,
     pub albums: Vec<SnapshotAlbum>,
+    pub pairs: Vec<SnapshotAssetPair>,
 }
 
 pub(crate) fn generate_hex_id() -> Result<String> {
@@ -1016,11 +1028,32 @@ impl Db {
                 items,
             });
         }
+        let pair_rows = sqlx::query(
+            "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             FROM asset_pair
+             ORDER BY created_at ASC, pair_id ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut pairs = Vec::with_capacity(pair_rows.len());
+        for pr in &pair_rows {
+            let kind_str: String = pr.get("pair_kind");
+            pairs.push(SnapshotAssetPair {
+                pair_id: pr.get("pair_id"),
+                pair_kind: PairKind::parse(&kind_str)?,
+                primary_hash: pr.get("primary_hash"),
+                companion_hash: pr.get("companion_hash"),
+                src_device: pr.get("src_device"),
+                created_at: pr.get("created_at"),
+            });
+        }
+
         tx.commit().await?;
         Ok(AlbumsSnapshot {
             schema_ver: ALBUMS_SNAPSHOT_SCHEMA_VER,
             albums_rev,
             albums,
+            pairs,
         })
     }
 
@@ -1085,6 +1118,29 @@ impl Db {
 
         tx.commit().await?;
         Ok(true)
+    }
+
+    /// 读取 `library_meta` 中的单键值标记（用于升级回填幂等位等内部元信息）。
+    pub async fn get_library_meta(&self, key: &str) -> Result<Option<String>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM library_meta WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// 写入或更新 `library_meta` 中的单键值标记。
+    pub async fn set_library_meta(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO library_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(self.pool())
+        .await?;
+        Ok(())
     }
 }
 

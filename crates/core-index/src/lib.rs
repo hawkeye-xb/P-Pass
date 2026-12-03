@@ -13,19 +13,25 @@ mod confine;
 mod dedup;
 mod ingest;
 mod media;
+mod motion;
 mod rebuild;
 mod supersede;
 mod timeline;
 
 pub use albums_snapshot::{
     decode_albums_snapshot, encode_albums_snapshot, read_albums_snapshot,
-    restore_albums_from_snapshot_if_empty, sync_albums_snapshot, sync_albums_snapshot_if_behind,
-    write_albums_snapshot_atomically, ALBUMS_SNAPSHOT_REL,
+    restore_albums_from_snapshot_if_empty, restore_pairs_from_snapshot, sync_albums_snapshot,
+    sync_albums_snapshot_if_behind, write_albums_snapshot_atomically, ALBUMS_SNAPSHOT_REL,
 };
 pub use confine::{resolve_in_library, resolve_in_library_or_missing, ConfineError};
+pub use core_media::{
+    probe_motion_photo, probe_motion_photo_reader, read_content_identifier,
+    read_content_identifier_reader, MotionPhotoClip,
+};
 pub use dedup::hash_file;
-pub use ingest::{device_dir, IncomingFile, IngestOutcome, Ingestor, SourceHint};
+pub use ingest::{device_dir, IncomingFile, IngestOutcome, Ingestor, PairHint, SourceHint};
 pub use media::{media_kind, media_type_for, MediaKind, NON_MEDIA_IMAGE_TYPES};
+pub use motion::{is_live_pair_still_valid, same_dir_same_stem};
 pub use rebuild::{adopt_orphans, rebuild, sweep_ingest_residue, AdoptReport, RebuildReport};
 pub use supersede::{
     sweep_supersede_staging, sweep_superseded_residue, ResidueSweep, SupersedeApplied,

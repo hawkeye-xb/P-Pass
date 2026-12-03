@@ -9,7 +9,7 @@
 //! - `rebuild` 或新机首次开库检测到 `album` 表为空且 `.ppf/albums.json` 存在时，自动导入恢复
 //!   `album`、`album_item` 与 `albums_rev`（含当时磁盘暂缺哈希的引用）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 use storage::{
-    AlbumKind, AlbumsSnapshot, Db, SnapshotAlbum, SnapshotAlbumItem, ALBUMS_SNAPSHOT_SCHEMA_VER,
+    AlbumKind, AlbumsSnapshot, AssetPair, Db, PairKind, SnapshotAlbum, SnapshotAlbumItem,
+    SnapshotAssetPair, ALBUMS_SNAPSHOT_SCHEMA_VER,
 };
 
 use crate::{IndexError, Result};
@@ -58,10 +59,26 @@ pub fn encode_albums_snapshot(snap: &AlbumsSnapshot) -> Vec<u8> {
         })
         .collect();
 
+    let pairs: Vec<Value> = snap
+        .pairs
+        .iter()
+        .map(|p| {
+            json!({
+                "pair_id": p.pair_id,
+                "pair_kind": p.pair_kind.as_str(),
+                "primary_hash": encode_hex(&p.primary_hash),
+                "companion_hash": encode_hex(&p.companion_hash),
+                "src_device": encode_hex(&p.src_device),
+                "created_at": p.created_at,
+            })
+        })
+        .collect();
+
     let root = json!({
         "schema_ver": snap.schema_ver,
         "albums_rev": snap.albums_rev,
         "albums": albums,
+        "pairs": pairs,
     });
     let mut out = serde_json::to_vec_pretty(&root).expect("JSON Value serialization is infallible");
     out.push(b'\n');
@@ -166,11 +183,77 @@ pub fn decode_albums_snapshot(bytes: &[u8]) -> Result<AlbumsSnapshot> {
         });
     }
 
+    let pairs = decode_snapshot_pairs(obj)?;
+
     Ok(AlbumsSnapshot {
         schema_ver,
         albums_rev,
         albums,
+        pairs,
     })
+}
+
+fn decode_snapshot_pairs(obj: &serde_json::Map<String, Value>) -> Result<Vec<SnapshotAssetPair>> {
+    let raw_pairs = match obj.get("pairs") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(arr)) => arr,
+        Some(_) => {
+            return Err(IndexError::InvalidSnapshot(
+                "pairs must be an array or null".into(),
+            ))
+        }
+    };
+    let mut pairs = Vec::with_capacity(raw_pairs.len());
+    for (idx, entry) in raw_pairs.iter().enumerate() {
+        let p = entry.as_object().ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}] must be an object"))
+        })?;
+        let pair_id = p
+            .get("pair_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| IndexError::InvalidSnapshot(format!("pairs[{idx}].pair_id missing")))?
+            .to_string();
+        let kind_str = p.get("pair_kind").and_then(Value::as_str).ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}].pair_kind missing"))
+        })?;
+        let pair_kind = PairKind::parse(kind_str)?;
+        let primary_hex = p
+            .get("primary_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                IndexError::InvalidSnapshot(format!("pairs[{idx}].primary_hash missing"))
+            })?;
+        let primary_hash = decode_hex(primary_hex).ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}].primary_hash invalid hex"))
+        })?;
+        let companion_hex = p
+            .get("companion_hash")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                IndexError::InvalidSnapshot(format!("pairs[{idx}].companion_hash missing"))
+            })?;
+        let companion_hash = decode_hex(companion_hex).ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}].companion_hash invalid hex"))
+        })?;
+        let src_dev_hex = p.get("src_device").and_then(Value::as_str).ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}].src_device missing"))
+        })?;
+        let src_device = decode_hex(src_dev_hex).ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}].src_device invalid hex"))
+        })?;
+        let created_at = p.get("created_at").and_then(Value::as_i64).ok_or_else(|| {
+            IndexError::InvalidSnapshot(format!("pairs[{idx}].created_at missing integer"))
+        })?;
+        pairs.push(SnapshotAssetPair {
+            pair_id,
+            pair_kind,
+            primary_hash,
+            companion_hash,
+            src_device,
+            created_at,
+        });
+    }
+    Ok(pairs)
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -300,6 +383,58 @@ pub async fn sync_albums_snapshot(db: &Db, library_root: &Path) -> Result<bool> 
         .expect("albums snapshot write task panicked")
 }
 
+/// 增量同步相册与实况配对快照：写盘前先把 `.ppf/albums.json` 里尚未写入当前 `db` 的有效配对恢复/并入，
+/// 避免局部入库或恢复中途回写快照时抹除尚未收编的跨目录配对（#2264）。
+pub(crate) async fn sync_albums_snapshot_preserving_pairs(
+    db: &Db,
+    library_root: &Path,
+) -> Result<bool> {
+    restore_pairs_from_snapshot(db, library_root).await?;
+    let lock = snapshot_sync_lock_for(library_root);
+    let _guard = lock.lock().await;
+    let mut snap = db.export_albums_snapshot().await?;
+    let root = library_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        merge_unrestored_snapshot_pairs(&root, &mut snap);
+        write_albums_snapshot_atomically(&root, &snap)
+    })
+    .await
+    .expect("albums snapshot write task panicked")
+}
+
+fn merge_unrestored_snapshot_pairs(library_root: &Path, snap: &mut AlbumsSnapshot) {
+    let Ok(Some(existing)) = read_albums_snapshot(library_root) else {
+        return;
+    };
+    if existing.pairs.is_empty() {
+        return;
+    }
+    let mut seen_ids: HashSet<String> = snap.pairs.iter().map(|p| p.pair_id.clone()).collect();
+    let mut seen_edges: HashSet<(Vec<u8>, Vec<u8>)> = snap
+        .pairs
+        .iter()
+        .map(|p| (p.primary_hash.clone(), p.companion_hash.clone()))
+        .collect();
+    let mut merged = false;
+    for p in existing.pairs {
+        let edge = (p.primary_hash.clone(), p.companion_hash.clone());
+        if seen_ids.contains(&p.pair_id) || seen_edges.contains(&edge) {
+            continue;
+        }
+        seen_ids.insert(p.pair_id.clone());
+        seen_edges.insert(edge);
+        snap.pairs.push(p);
+        merged = true;
+    }
+    if merged {
+        snap.pairs.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.pair_id.cmp(&b.pair_id))
+        });
+    }
+}
+
 /// 当 `db.albums_rev() > 0` 且磁盘 `<library_root>/.ppf/albums.json` 缺失、损坏或修订号落后时，
 /// 在同库互斥锁内重新导出并原子追平快照（供失败后幂等重试、`supersede` 恢复等路径自愈）。
 pub async fn sync_albums_snapshot_if_behind(db: &Db, library_root: &Path) -> Result<bool> {
@@ -328,11 +463,14 @@ pub async fn sync_albums_snapshot_if_behind(db: &Db, library_root: &Path) -> Res
     if !needs_sync {
         return Ok(false);
     }
-    let snap = db.export_albums_snapshot().await?;
+    let mut snap = db.export_albums_snapshot().await?;
     let root = library_root.to_path_buf();
-    tokio::task::spawn_blocking(move || write_albums_snapshot_atomically(&root, &snap))
-        .await
-        .expect("albums snapshot write task panicked")
+    tokio::task::spawn_blocking(move || {
+        merge_unrestored_snapshot_pairs(&root, &mut snap);
+        write_albums_snapshot_atomically(&root, &snap)
+    })
+    .await
+    .expect("albums snapshot write task panicked")
 }
 
 /// 若 `db` 中 `album` 表为空且 `<library_root>/.ppf/albums.json` 存在，则导入恢复相册、条目与 `albums_rev`。
@@ -359,6 +497,49 @@ pub async fn restore_albums_from_snapshot_if_empty(db: &Db, library_root: &Path)
         return Ok(false);
     };
     Ok(db.import_albums_snapshot_if_empty(&snap).await?)
+}
+
+/// 从 `<library_root>/.ppf/albums.json` 恢复 `asset_pair` 实况配对记录（仅当 `primary_hash` 与
+/// `companion_hash` 均已在当前 `asset` 表中索引时写入，跳过磁盘已缺失的孤儿配对）。
+pub async fn restore_pairs_from_snapshot(db: &Db, library_root: &Path) -> Result<u64> {
+    let root = library_root.to_path_buf();
+    let Some(snap) = tokio::task::spawn_blocking(move || read_albums_snapshot(&root))
+        .await
+        .expect("albums snapshot read task panicked")?
+    else {
+        return Ok(0);
+    };
+    if snap.pairs.is_empty() {
+        return Ok(0);
+    }
+    let existing: HashSet<(Vec<u8>, Vec<u8>)> = db
+        .list_asset_pairs()
+        .await?
+        .into_iter()
+        .map(|p| (p.primary_hash, p.companion_hash))
+        .collect();
+    let mut restored = 0u64;
+    for p in snap.pairs {
+        if existing.contains(&(p.primary_hash.clone(), p.companion_hash.clone())) {
+            continue;
+        }
+        if db.get_asset(&p.primary_hash).await?.is_none()
+            || db.get_asset(&p.companion_hash).await?.is_none()
+        {
+            continue;
+        }
+        let pair = AssetPair {
+            pair_id: p.pair_id,
+            pair_kind: p.pair_kind,
+            primary_hash: p.primary_hash,
+            companion_hash: p.companion_hash,
+            src_device: p.src_device,
+            created_at: p.created_at,
+        };
+        db.upsert_asset_pair(&pair).await?;
+        restored += 1;
+    }
+    Ok(restored)
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -437,6 +618,14 @@ mod tests {
                     added_at: 1_700_000_010_000,
                 }],
             }],
+            pairs: vec![SnapshotAssetPair {
+                pair_id: "live:010203".into(),
+                pair_kind: PairKind::LivePhoto,
+                primary_hash: vec![0xCD; 32],
+                companion_hash: vec![0xEF; 32],
+                src_device: vec![0xAB; 32],
+                created_at: 1_700_000_020_000,
+            }],
         };
 
         let encoded1 = encode_albums_snapshot(&snap);
@@ -444,6 +633,11 @@ mod tests {
         assert_eq!(decoded, snap);
         let encoded2 = encode_albums_snapshot(&decoded);
         assert_eq!(encoded1, encoded2, "同一份快照多次导出必须逐字节一致");
+
+        // M1 旧版未携带 pairs 字段的快照也必须向后兼容解码为空 vec
+        let legacy_m1 = br#"{"schema_ver": 1, "albums_rev": 2, "albums": []}"#;
+        let legacy_decoded = decode_albums_snapshot(legacy_m1).unwrap();
+        assert!(legacy_decoded.pairs.is_empty());
 
         // 未知 schema_ver 必须显式报错，绝不静默降级忽略
         let future = br#"{"schema_ver": 99, "albums_rev": 1, "albums": []}"#;
@@ -463,6 +657,7 @@ mod tests {
             schema_ver: ALBUMS_SNAPSHOT_SCHEMA_VER,
             albums_rev: 1,
             albums: vec![],
+            pairs: vec![],
         };
         assert!(!write_albums_snapshot_atomically(&missing_root, &snap).unwrap());
         assert!(
@@ -502,6 +697,7 @@ mod tests {
                 updated_at: 200,
                 items: vec![],
             }],
+            pairs: vec![],
         };
         assert!(write_albums_snapshot_atomically(&root, &newer).unwrap());
 
@@ -509,6 +705,7 @@ mod tests {
             schema_ver: ALBUMS_SNAPSHOT_SCHEMA_VER,
             albums_rev: 9,
             albums: vec![],
+            pairs: vec![],
         };
         assert!(
             !write_albums_snapshot_atomically(&root, &stale).unwrap(),

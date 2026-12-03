@@ -21,9 +21,12 @@ mod supersede_repo;
 
 pub use album_repo::{
     Album, AlbumAssetEntry, AlbumItem, AlbumItemsPage, AlbumKind, AlbumOpError, AlbumWithCount,
-    AlbumsSnapshot, SnapshotAlbum, SnapshotAlbumItem, ALBUMS_SNAPSHOT_SCHEMA_VER,
+    AlbumsSnapshot, SnapshotAlbum, SnapshotAlbumItem, SnapshotAssetPair,
+    ALBUMS_SNAPSHOT_SCHEMA_VER,
 };
-pub use asset_repo::{ActivityBatch, Asset, TimelineFilter, TimelineMediaKind, TimelinePage};
+pub use asset_repo::{
+    ActivityBatch, Asset, AssetMotion, TimelineFilter, TimelineMediaKind, TimelinePage,
+};
 pub use audit_repo::{
     AuditEntry, AuditOperationEntry, AuditOperationRecord, AuditRecord, DecisionEntry,
     DecisionRecord, ItemEvidenceEntry, ItemEvidenceRecord, TombstoneEntry, TombstoneRecord,
@@ -36,7 +39,9 @@ pub use flow_delivery_repo::{
 };
 pub use low_space_repo::LowSpaceNotice;
 pub use pairing_vault::{MemoryVault, PairingVault, VaultAlignment};
-pub use source_repo::{AssetMetaExtra, AssetPair, AssetSource, PairKind};
+pub use source_repo::{
+    AssetMetaExtra, AssetPair, AssetPairWithPaths, AssetSource, MotionClipInfo, PairKind,
+};
 pub use supersede_repo::PendingSwap;
 
 /// Storage-layer errors.
