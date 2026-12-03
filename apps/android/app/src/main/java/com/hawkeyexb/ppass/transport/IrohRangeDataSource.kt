@@ -40,6 +40,7 @@ class IrohRangeDataSource(
     private val readerFactory: () -> VideoRangeReader,
     private val segmentSizeBytes: Int = DEFAULT_VIDEO_SEGMENT_SIZE_BYTES,
     private val log: (String) -> Unit = { PLog.i("PPassStream", it) },
+    private val cacheBucket: CacheBucket = CacheBucket.VIDEO_SEGMENT,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     constructor(
@@ -48,12 +49,14 @@ class IrohRangeDataSource(
         reader: VideoRangeReader,
         segmentSizeBytes: Int = DEFAULT_VIDEO_SEGMENT_SIZE_BYTES,
         log: (String) -> Unit = { PLog.i("PPassStream", it) },
+        cacheBucket: CacheBucket = CacheBucket.VIDEO_SEGMENT,
     ) : this(
         videoHash = videoHash,
         cache = cache,
         readerFactory = { reader },
         segmentSizeBytes = segmentSizeBytes,
         log = log,
+        cacheBucket = cacheBucket,
     )
 
     private val segmentPrefix = videoSegmentPrefix(videoHash)
@@ -199,7 +202,7 @@ class IrohRangeDataSource(
         val expectedLen = minOf(segmentSizeBytes.toLong(), totalSize - segStart).toInt()
         val segKey = videoSegmentKey(videoHash, segIndex)
 
-        val diskFile = cache.getFileIfPresent(CacheBucket.VIDEO_SEGMENT, segKey)
+        val diskFile = cache.getFileIfPresent(cacheBucket, segKey)
         if (diskFile != null) {
             val diskBytes = readCachedSegmentIfExact(diskFile, expectedLen)
             if (diskBytes != null) {
@@ -211,7 +214,7 @@ class IrohRangeDataSource(
 
         val reader = activeReader ?: throw IOException("IrohRangeDataSource reader unavailable")
         val fetched = fetchExactSegment(reader, segStart, expectedLen)
-        writeSegmentToBucket3(segKey, fetched)
+        writeSegmentToBucket(segKey, fetched)
         cachedSegmentIndex = segIndex
         cachedSegmentBytes = fetched
         return fetched
@@ -276,8 +279,8 @@ class IrohRangeDataSource(
         }
     }
 
-    private fun writeSegmentToBucket3(segKey: String, bytes: ByteArray) {
-        val target = cache.fileForExternalWrite(CacheBucket.VIDEO_SEGMENT, segKey) ?: return
+    private fun writeSegmentToBucket(segKey: String, bytes: ByteArray) {
+        val target = cache.fileForExternalWrite(cacheBucket, segKey) ?: return
         val tmp = File(target.parentFile, "${target.name}.tmp")
         try {
             tmp.writeBytes(bytes)
@@ -289,10 +292,10 @@ class IrohRangeDataSource(
                 tmp.delete()
                 return
             }
-            cache.registerExternalWrite(CacheBucket.VIDEO_SEGMENT, segKey)
+            cache.registerExternalWrite(cacheBucket, segKey)
         } catch (e: IOException) {
             tmp.delete()
-            log("bucket3 segment cache write skipped for $segKey: ${e.message}")
+            log("${cacheBucket.dirName} segment cache write skipped for $segKey: ${e.message}")
         }
     }
 
@@ -303,6 +306,7 @@ class IrohRangeDataSource(
         private val readerFactory: () -> VideoRangeReader,
         private val segmentSizeBytes: Int = DEFAULT_VIDEO_SEGMENT_SIZE_BYTES,
         private val log: (String) -> Unit = { PLog.i("PPassStream", it) },
+        private val cacheBucket: CacheBucket = CacheBucket.VIDEO_SEGMENT,
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource = IrohRangeDataSource(
             videoHash = videoHash,
@@ -310,6 +314,7 @@ class IrohRangeDataSource(
             readerFactory = readerFactory,
             segmentSizeBytes = segmentSizeBytes,
             log = log,
+            cacheBucket = cacheBucket,
         )
     }
 }

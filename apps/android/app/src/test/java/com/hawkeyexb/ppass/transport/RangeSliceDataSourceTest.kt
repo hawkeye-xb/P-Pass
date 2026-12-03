@@ -9,6 +9,7 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
 import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
+import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.cache.ThreeBucketQuota
 import io.mockk.mockk
@@ -194,6 +195,47 @@ class RangeSliceDataSourceTest {
         } catch (_: EOFException) {
         }
         assertTrue("失败后必须关闭底层 reader", reader.closed)
-        assertFalse("失败后必须解除桶 3 前缀保护", cache.isProtected("${hashMotion}_000000.seg"))
+        assertFalse("失败后必须解除桶前缀保护", cache.isProtected("${hashMotion}_000000.seg"))
+    }
+
+    @Test
+    fun motionClipBucketWritesIntoBucket2Preview1440AndLeavesBucket3VideoSegmentEmpty() {
+        val blob = deterministicBytes(4_096, seed = 73)
+        val cache = ThreeBucketCache(
+            cacheRoot = tmp.newFolder("bucket2-cache"),
+            quota = ThreeBucketQuota(1_000_000L, 400_000L, 300_000L, 300_000L),
+            freeSpaceBytes = { 10L * CACHE_LOW_SPACE_THRESHOLD_BYTES },
+            log = {},
+        )
+        val irohFactory = IrohRangeDataSource.Factory(
+            videoHash = hashMotion,
+            cache = cache,
+            readerFactory = { RecordingRangeReader(blob) },
+            segmentSizeBytes = 1024,
+            cacheBucket = CacheBucket.PREVIEW_1440,
+            log = {},
+        )
+        val slicedFactory = RangeSliceDataSource.Factory(
+            upstreamFactory = irohFactory,
+            spec = RangeSliceSpec(offset = 1_500L, length = 2_000L),
+        )
+
+        val ds = slicedFactory.createDataSource()
+        assertEquals(2_000L, ds.open(spec(0L)))
+        assertTrue("播放期间分片前缀必须受活跃保护", cache.isProtected("${hashMotion}_000001.seg"))
+        assertArrayEquals(blob.copyOfRange(1_500, 3_500), readFully(ds))
+        ds.close()
+        assertFalse("关闭后必须解除分片前缀保护", cache.isProtected("${hashMotion}_000001.seg"))
+
+        assertTrue(
+            "MotionClip 分片必须写入桶 2（PREVIEW_1440）",
+            cache.keys(CacheBucket.PREVIEW_1440).isNotEmpty(),
+        )
+        assertEquals(
+            "MotionClip 绝对不能写入长视频流桶 3（VIDEO_SEGMENT）",
+            emptyList<String>(),
+            cache.keys(CacheBucket.VIDEO_SEGMENT),
+        )
+        assertEquals(0L, cache.bucketUsageBytes(CacheBucket.VIDEO_SEGMENT))
     }
 }

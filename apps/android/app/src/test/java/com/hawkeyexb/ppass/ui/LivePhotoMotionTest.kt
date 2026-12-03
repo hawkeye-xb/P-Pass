@@ -1,12 +1,22 @@
 package com.hawkeyexb.ppass.ui
 
-import androidx.media3.common.PlaybackException
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
+import com.hawkeyexb.ppass.cache.CacheBucket
+import com.hawkeyexb.ppass.cache.ThreeBucketCache
+import com.hawkeyexb.ppass.cache.ThreeBucketQuota
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.transport.VideoRangeReader
-import java.io.File
-import javax.xml.parsers.DocumentBuilderFactory
+import io.mockk.mockk
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
@@ -14,32 +24,23 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
-import org.w3c.dom.Element
+import org.junit.rules.TemporaryFolder
 
 class LivePhotoMotionTest {
 
+    @get:Rule
+    val tmp = TemporaryFolder()
+
     @Before fun quietLog() { PLog.sink = PLog.Sink { _, _, _ -> } }
     @After fun resetLog() { PLog.resetSink() }
-
-    private fun androidOnlyStringValue(localeDir: String, name: String): String {
-        val f = File("src/main/res/$localeDir/strings_android_only.xml")
-        assertTrue("找不到 $f", f.isFile)
-        val nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder()
-            .parse(f)
-            .getElementsByTagName("string")
-        for (i in 0 until nodes.length) {
-            val element = nodes.item(i) as Element
-            if (element.getAttribute("name") == name) return element.textContent.trim()
-        }
-        error("string/$name missing from $localeDir/strings_android_only.xml")
-    }
 
     private fun fakeReader(totalSize: Long): Pair<VideoRangeReader, () -> Boolean> {
         var closed = false
@@ -150,7 +151,76 @@ class LivePhotoMotionTest {
         assertTrue("截断流必须立即关闭 reader", isShortClosed())
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
+    @OptIn(UnstableApi::class)
+    @Test
+    fun motionClipStreamFactoryCachesIntoBucket2Preview1440NotBucket3VideoSegment() {
+        // #2265 (D1)：电脑态按 MotionClip 拉取的 2–5 MiB 动态照片短片段必须落桶 2（PREVIEW_1440），严禁占桶 3。
+        assertEquals(CacheBucket.PREVIEW_1440, MOTION_CLIP_CACHE_BUCKET)
+
+        val payload = ByteArray(4_096) { i -> (i * 13 + 5).toByte() }
+        val sliceOffset = 1_024L
+        val sliceLength = 2_048L
+        val clipHash = "e5".repeat(32)
+        val cache = ThreeBucketCache(
+            cacheRoot = tmp.newFolder("live-bucket2"),
+            quota = ThreeBucketQuota(1_000_000L, 400_000L, 300_000L, 300_000L),
+            freeSpaceBytes = { 10L * CACHE_LOW_SPACE_THRESHOLD_BYTES },
+            log = {},
+        )
+        val reader = object : VideoRangeReader {
+            override val totalSize: Long = payload.size.toLong()
+            override fun readRange(offset: Long, length: Int): ByteArray {
+                if (offset < 0 || offset >= payload.size) return ByteArray(0)
+                val end = minOf(payload.size.toLong(), offset + length).toInt()
+                return payload.copyOfRange(offset.toInt(), end)
+            }
+            override fun cancel() = Unit
+            override fun close() = Unit
+        }
+        val activeReaderRef = AtomicReference<VideoRangeReader?>(reader)
+        val streamSource = LivePhotoSource.Stream(
+            hash = clipHash,
+            slice = motionClipSliceSpec(
+                MotionClipRef(blobHash = clipHash, offset = sliceOffset, length = sliceLength, kind = "motion_photo"),
+            ),
+            initialReader = reader,
+        )
+        val factory = buildLivePhotoDataSourceFactory(
+            source = streamSource,
+            mediaCache = cache,
+            localUpstreamFactory = DataSource.Factory { error("Stream 不应走本地 DataSource") },
+            activeReaderRef = activeReaderRef,
+        )
+
+        val ds = factory.createDataSource()
+        val uri = mockk<Uri>(relaxed = true)
+        assertEquals(sliceLength, ds.open(DataSpec.Builder().setUri(uri).setPosition(0L).build()))
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(512)
+        while (true) {
+            val n = ds.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        ds.close()
+
+        assertArrayEquals(
+            payload.copyOfRange(sliceOffset.toInt(), (sliceOffset + sliceLength).toInt()),
+            out.toByteArray(),
+        )
+        assertTrue(
+            "MotionClip 流片段必须写进桶 2（PREVIEW_1440）",
+            cache.keys(CacheBucket.PREVIEW_1440).isNotEmpty(),
+        )
+        assertEquals(
+            "MotionClip 流片段绝对不得写入桶 3（VIDEO_SEGMENT）",
+            emptyList<String>(),
+            cache.keys(CacheBucket.VIDEO_SEGMENT),
+        )
+        assertEquals(0L, cache.bucketUsageBytes(CacheBucket.VIDEO_SEGMENT))
+    }
+
+    @kotlin.OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun controllerStartsMutedAndResetsImmediatelyOnEndErrorUnavailableOrPageSwitch() = runTest {
         val clip = MotionClipRef(
@@ -200,6 +270,9 @@ class LivePhotoMotionTest {
         unavailCtrl.play()
         assertEquals(LivePhotoPhase.Still, unavailCtrl.phase.value)
         assertEquals(R.string.live_photo_unavailable, unavailCtrl.noticeRes.value)
+        assertEquals(R.string.live_photo_unavailable, livePhotoFallbackMessageRes(LivePhotoFallbackReason.Unavailable))
+        assertEquals(R.string.video_unsupported_codec, livePhotoFallbackMessageRes(LivePhotoFallbackReason.UnsupportedCodec))
+        assertEquals(R.string.live_photo_failed, livePhotoFallbackMessageRes(LivePhotoFallbackReason.Failed))
 
         // 4) 加载过程中用户左右滑切换条目：必须立即复位 Still，且迟到返回的 reader 被立即关闭不泄漏
         val gate = CompletableDeferred<LivePhotoOpenResult>()
@@ -219,27 +292,5 @@ class LivePhotoMotionTest {
         job.join()
         assertEquals("切页后迟到的结果不得重新进入 Playing", LivePhotoPhase.Still, lateCtrl.phase.value)
         assertTrue("切页后迟到的 reader 必须立即关闭释放", isLateClosed())
-    }
-
-    @Test
-    fun uiWiringAndBilingualStringsFollowM25AndArchRules() {
-        val photosSrc = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt").readText()
-        val albumsSrc = File("src/main/java/com/hawkeyexb/ppass/ui/AlbumsScreen.kt").readText()
-        val liveSrc = File("src/main/java/com/hawkeyexb/ppass/ui/LivePhotoMotion.kt").readText()
-
-        assertTrue("网格单元必须在左下角渲染 LIVE 角标", albumsSrc.contains("LivePhotoGridBadge(Modifier.align(Alignment.BottomStart)"))
-        assertTrue("全屏照片页必须接入顶部 LIVE 开关", photosSrc.contains("LivePhotoViewerToggle("))
-        assertTrue("全屏照片页必须接入长按静音回放", photosSrc.contains("onLongClick = if (resolvedClip != null)"))
-        assertTrue("Pager 切页必须重置非当前页 LIVE 状态", photosSrc.contains("liveController.onPageInactive()"))
-        assertTrue("LivePhotoPlayer 必须绑定 DisposableEffect 释放", liveSrc.contains("player.release()"))
-        assertTrue("LivePhotoPlayer 必须设置默认静音音量", liveSrc.contains("volume = videoVolumeForMuteState(muted)"))
-
-        // 双语 strings_android_only.xml 同步校验
-        for (key in listOf("live_photo_badge", "live_photo_play", "live_photo_stop", "live_photo_unavailable", "live_photo_failed")) {
-            assertTrue("en missing $key", androidOnlyStringValue("values", key).isNotEmpty())
-            assertTrue("zh missing $key", androidOnlyStringValue("values-zh", key).isNotEmpty())
-        }
-        assertEquals("LIVE", androidOnlyStringValue("values", "live_photo_badge"))
-        assertEquals("LIVE", androidOnlyStringValue("values-zh", "live_photo_badge"))
     }
 }

@@ -52,6 +52,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.proto.AssetMeta
@@ -346,6 +347,9 @@ internal class LivePhotoPlaybackController(
     }
 }
 
+/** #2265 (D1)：动图短片段统一落桶 2（`PREVIEW_1440`），不占用长视频流桶 3（`VIDEO_SEGMENT`）。 */
+internal val MOTION_CLIP_CACHE_BUCKET: CacheBucket = CacheBucket.PREVIEW_1440
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal fun buildLivePhotoDataSourceFactory(
     source: LivePhotoSource,
@@ -362,6 +366,7 @@ internal fun buildLivePhotoDataSourceFactory(
                 val reader = activeReaderRef.get() ?: throw IOException("motion clip range stream is closed")
                 NonClosingSessionRangeReader(reader)
             },
+            cacheBucket = MOTION_CLIP_CACHE_BUCKET,
         )
     }
     return RangeSliceDataSource.Factory(

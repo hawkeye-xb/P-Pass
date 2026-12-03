@@ -58,6 +58,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -915,6 +916,10 @@ internal fun MediaViewer(
         initialPage = session.initialPage,
         pageCount = { session.assets.size },
     )
+    val defaultMotionClipReader: suspend (MotionClipRef) -> VideoRangeReader? = remember(loader) {
+        { clip -> loader.openVideoRangeReader(clip.blobHash, clip.offset + clip.length) }
+    }
+    val stableMotionClipReader = openMotionClipReader ?: defaultMotionClipReader
     HorizontalPager(
         state = pagerState,
         modifier = Modifier.fillMaxSize(),
@@ -932,8 +937,7 @@ internal fun MediaViewer(
                 isMine = isMine,
                 motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                 isActivePage = isActivePage,
-                openMotionClipReader = openMotionClipReader
-                    ?: { clip -> loader.openVideoRangeReader(clip.blobHash, clip.offset + clip.length) },
+                openMotionClipReader = stableMotionClipReader,
                 onClose = onClose,
             )
         }
@@ -1003,16 +1007,19 @@ private fun PhotoViewer(
     val resolvedClip = remember(asset.hash, asset.mediaType, motionClip) {
         resolveMotionClip(asset, rawMotionClip = motionClip)
     }
-    val liveController = remember(asset.hash, resolvedClip, openMotionClipReader) {
+    val currentOpenMotionClipReader by rememberUpdatedState(openMotionClipReader)
+    val currentIsMine by rememberUpdatedState(isMine)
+    val currentLocalMedia by rememberUpdatedState(localMedia)
+    val liveController = remember(asset.hash, resolvedClip) {
         LivePhotoPlaybackController(
             clip = resolvedClip,
             openSource = { clip ->
-                val readerOpener = openMotionClipReader ?: { null }
+                val readerOpener = currentOpenMotionClipReader ?: { null }
                 openMotionClipSource(
                     asset = asset,
                     clip = clip,
-                    isMine = isMine,
-                    localMedia = localMedia,
+                    isMine = currentIsMine,
+                    localMedia = currentLocalMedia,
                     openRangeReader = readerOpener,
                 )
             },
