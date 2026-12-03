@@ -3568,6 +3568,493 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(leftovers, [], "关闭实况播放后 shareDir 必须完全清零无残留")
     }
 
+    // MARK: - 6. #847 真机回归：readyToPlay 视频轨不可解码引导与静音按钮布局避让
+
+    /// 复现 iPhone 17e（iOS 26）播放合法 MP4 容器内 VP9 / MPEG-2 视频时的真机行为：
+    /// `AVPlayerItem` 进入 `.readyToPlay` 而非 `.failed`，控制器必须通过异步视频轨探测识别全部视频轨不可解码，
+    /// 立即暂停播放并切入 `.unsupportedCodec` 引导态（含 `ios_video_unsupported_codec` 文案与「分享原文件」按钮）。
+    @MainActor
+    func test_ready_to_play_with_undecodable_video_tracks_pauses_and_enters_unsupported_codec_guidance() async throws {
+        final class StaticCodecProbe: VideoTrackCodecProbing, @unchecked Sendable {
+            let result: VideoTrackCodecSupport
+            private let lock = NSLock()
+            private var _probeCount = 0
+            var probeCount: Int { lock.withLock { _probeCount } }
+            init(_ result: VideoTrackCodecSupport) { self.result = result }
+            func probeVideoTrackSupport(for asset: AVAsset) async throws -> VideoTrackCodecSupport {
+                lock.withLock { _probeCount += 1 }
+                return result
+            }
+        }
+
+        let probe = StaticCodecProbe(.unsupported)
+        let controller = InlineVideoPlayerController(trackCodecProbe: probe)
+        let url = tmpDir.appendingPathComponent("vp9-in-mp4.mp4")
+        try await Self.writeMinimalH264MP4(to: url)
+
+        controller.prepare(url: url, asset: nil, itemId: "vp9-item", active: true)
+        XCTAssertNil(controller.playbackFailure)
+        let currentItem = try XCTUnwrap(controller.player?.currentItem)
+
+        controller.handleItemStatusChange(.readyToPlay, for: currentItem)
+        await controller.waitForPendingCodecProbe()
+
+        XCTAssertEqual(probe.probeCount, 1)
+        XCTAssertEqual(controller.playbackFailure, .unsupportedCodec, "视频轨全部不可解码时必须切入 unsupportedCodec 引导态")
+        XCTAssertFalse(controller.isBuffering, "切入编码引导态后不得继续转圈")
+        XCTAssertEqual(controller.player?.rate, 0, "检测到不可解码视频轨后必须立即暂停静音播放")
+        XCTAssertEqual(controller.player?.timeControlStatus, .paused)
+
+        let card = InlineVideoErrorCard.presentation(for: .unsupportedCodec, hasRetry: true, hasShareOriginal: true)
+        XCTAssertEqual(card.message, L.s("ios_video_unsupported_codec"))
+        XCTAssertEqual(card.actionTitle, L.s("ios_video_share_original"))
+        XCTAssertEqual(card.actionIdentifier, "viewerVideoShareOriginalButton")
+    }
+
+    /// 正常可解码视频轨（含真实 H.264 MP4）与无视频轨素材（真实纯音频 M4A）均保持正常播放，不误触发不支持编码引导。
+    @MainActor
+    func test_ready_to_play_with_supported_video_or_audio_only_continues_playback_without_guidance() async throws {
+        // 1. 真实 H.264 MP4 与真实纯音频 M4A 走生产 AVFoundationVideoTrackCodecProbe，验证真实轨道探测语义。
+        let h264URL = tmpDir.appendingPathComponent("supported-h264.mp4")
+        try await Self.writeMinimalH264MP4(to: h264URL)
+        let audioOnlyURL = tmpDir.appendingPathComponent("audio-only.m4a")
+        try await Self.writeMinimalAudioOnlyM4A(to: audioOnlyURL)
+
+        let realProbe = AVFoundationVideoTrackCodecProbe()
+        let h264Support = try await realProbe.probeVideoTrackSupport(for: AVURLAsset(url: h264URL))
+        XCTAssertEqual(h264Support, .supported, "真实可解码 H.264 视频轨必须判为 supported")
+        let audioSupport = try await realProbe.probeVideoTrackSupport(for: AVURLAsset(url: audioOnlyURL))
+        XCTAssertEqual(audioSupport, .supported, "无视频轨的纯音频流不得误判为 unsupportedCodec")
+
+        // 2. 控制器在 readyToPlay 探测返回 supported 时保持 playbackFailure == nil，且同 item 重复 readyToPlay 不重复探测。
+        final class CountingSupportedProbe: VideoTrackCodecProbing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var _probeCount = 0
+            var probeCount: Int { lock.withLock { _probeCount } }
+            func probeVideoTrackSupport(for asset: AVAsset) async throws -> VideoTrackCodecSupport {
+                lock.withLock { _probeCount += 1 }
+                return .supported
+            }
+        }
+
+        let probe = CountingSupportedProbe()
+        let controller = InlineVideoPlayerController(trackCodecProbe: probe)
+        controller.prepare(url: h264URL, asset: nil, itemId: "h264-item", active: true)
+        let item1 = try XCTUnwrap(controller.player?.currentItem)
+        controller.handleItemStatusChange(.readyToPlay, for: item1)
+        await controller.waitForPendingCodecProbe()
+
+        XCTAssertNil(controller.playbackFailure, "可解码视频轨不得误触发不支持编码引导")
+        XCTAssertEqual(probe.probeCount, 1)
+
+        // 同 item 再次回调 readyToPlay 命中已核验缓存，不重复探测。
+        controller.handleItemStatusChange(.readyToPlay, for: item1)
+        await controller.waitForPendingCodecProbe()
+        XCTAssertEqual(probe.probeCount, 1)
+        XCTAssertNil(controller.playbackFailure)
+
+        // 纯音频素材同样正常保持无失败态。
+        controller.prepare(url: audioOnlyURL, asset: nil, itemId: "audio-only-item", active: true)
+        let item2 = try XCTUnwrap(controller.player?.currentItem)
+        controller.handleItemStatusChange(.readyToPlay, for: item2)
+        await controller.waitForPendingCodecProbe()
+        XCTAssertNil(controller.playbackFailure)
+        XCTAssertEqual(probe.probeCount, 2)
+    }
+
+    /// 快速切图、流恢复（streamGeneration 递增）或暂停/退后台/停播导致旧视频轨探测被取消或过期时，
+    /// 绝不把旧会话的 `.unsupported` 探测结果误写到新会话或已暂停会话上。
+    @MainActor
+    func test_stale_or_cancelled_codec_probe_never_corrupts_new_item_recovery_or_paused_session() async throws {
+        final class GatedCodecProbe: VideoTrackCodecProbing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var nextIndex = 0
+            private let results: [VideoTrackCodecSupport]
+            private let gatedIndices: Set<Int>
+            private var gates: [Int: DispatchSemaphore] = [:]
+            private var enteredStreams: [Int: AsyncStream<Void>] = [:]
+            private var enteredConts: [Int: AsyncStream<Void>.Continuation] = [:]
+            private var finishedStreams: [Int: AsyncStream<Void>] = [:]
+            private var finishedConts: [Int: AsyncStream<Void>.Continuation] = [:]
+            private var _cancelledIndices: [Int] = []
+            private var _finishedCount = 0
+
+            init(results: [VideoTrackCodecSupport], gatedIndices: Set<Int>) {
+                self.results = results
+                self.gatedIndices = gatedIndices
+                for idx in gatedIndices {
+                    gates[idx] = DispatchSemaphore(value: 0)
+                    var cont: AsyncStream<Void>.Continuation!
+                    enteredStreams[idx] = AsyncStream<Void> { cont = $0 }
+                    enteredConts[idx] = cont
+                    var fCont: AsyncStream<Void>.Continuation!
+                    finishedStreams[idx] = AsyncStream<Void> { fCont = $0 }
+                    finishedConts[idx] = fCont
+                }
+            }
+
+            func enteredStream(for index: Int) -> AsyncStream<Void> { enteredStreams[index]! }
+            func finishedStream(for index: Int) -> AsyncStream<Void> { finishedStreams[index]! }
+            func release(index: Int) { gates[index]?.signal() }
+            var cancelledIndices: [Int] { lock.withLock { _cancelledIndices } }
+            var finishedCount: Int { lock.withLock { _finishedCount } }
+
+            func probeVideoTrackSupport(for asset: AVAsset) async throws -> VideoTrackCodecSupport {
+                let idx = lock.withLock { () -> Int in
+                    let i = nextIndex
+                    nextIndex += 1
+                    return i
+                }
+                let result = idx < results.count ? results[idx] : .supported
+                if gatedIndices.contains(idx) {
+                    let gate = lock.withLock { gates[idx]! }
+                    let cont = lock.withLock { enteredConts[idx] }
+                    cont?.yield()
+                    cont?.finish()
+                    await withTaskCancellationHandler {
+                        await Task.detached(priority: .userInitiated) {
+                            gate.wait()
+                        }.value
+                    } onCancel: {
+                        self.lock.withLock { self._cancelledIndices.append(idx) }
+                    }
+                    // 故意不抛 CancellationError，而是返回过时的 `.unsupported`，
+                    // 用于反证控制器的 token / item 身份守卫而非仅依赖 probe 主动抛错。
+                }
+                let fCont = lock.withLock { () -> AsyncStream<Void>.Continuation? in
+                    _finishedCount += 1
+                    return finishedConts[idx]
+                }
+                fCont?.yield()
+                fCont?.finish()
+                return result
+            }
+        }
+
+        let validURLA = tmpDir.appendingPathComponent("stale-a.mp4")
+        let validURLB = tmpDir.appendingPathComponent("fresh-b.mp4")
+        try await Self.writeMinimalH264MP4(to: validURLA)
+        try FileManager.default.copyItem(at: validURLA, to: validURLB)
+
+        // 场景 A：切到新视频条目时，旧探测被取消且迟到的 .unsupported 绝不污染新会话。
+        do {
+            let probe = GatedCodecProbe(results: [.unsupported, .supported], gatedIndices: [0])
+            let controller = InlineVideoPlayerController(trackCodecProbe: probe)
+
+            controller.prepare(url: validURLA, asset: nil, itemId: "item-a", active: true)
+            let itemA = try XCTUnwrap(controller.player?.currentItem)
+            controller.handleItemStatusChange(.readyToPlay, for: itemA)
+
+            try await awaitBoundedEvent(
+                stream: probe.enteredStream(for: 0),
+                message: "旧条目探测任务未进入等待",
+                onTimeout: { probe.release(index: 0) }
+            )
+
+            // 切到新条目 B。
+            controller.prepare(url: validURLB, asset: nil, itemId: "item-b", active: true)
+            let itemB = try XCTUnwrap(controller.player?.currentItem)
+            XCTAssertTrue(probe.cancelledIndices.contains(0), "切到新条目时必须立即取消旧探测任务")
+
+            // 放行迟到的旧探测（故意返回 .unsupported），同时推进新条目 B 的探测返回 .supported。
+            probe.release(index: 0)
+            try await awaitBoundedEvent(stream: probe.finishedStream(for: 0), message: "旧条目探测任务未退出")
+            controller.handleItemStatusChange(.readyToPlay, for: itemB)
+            await controller.waitForPendingCodecProbe()
+
+            XCTAssertNil(controller.playbackFailure, "旧条目的过时 unsupported 探测结果绝不能污染新条目")
+            XCTAssertTrue(controller.player?.currentItem === itemB)
+        }
+
+        // 场景 B：同条视频切网/回前台流恢复（gen=1 → gen=2），gen=1 迟到的 .unsupported 绝不污染 gen=2。
+        do {
+            let probe = GatedCodecProbe(results: [.unsupported, .supported], gatedIndices: [0])
+            let controller = InlineVideoPlayerController(trackCodecProbe: probe)
+            let asset1 = AVURLAsset(url: validURLA)
+            let asset2 = AVURLAsset(url: validURLB)
+
+            controller.prepare(url: validURLA, asset: asset1, itemId: "stream-1", active: true, streamGeneration: 1)
+            let item1 = try XCTUnwrap(controller.player?.currentItem)
+            controller.handleItemStatusChange(.readyToPlay, for: item1)
+
+            try await awaitBoundedEvent(
+                stream: probe.enteredStream(for: 0),
+                message: "gen=1 探测任务未进入等待",
+                onTimeout: { probe.release(index: 0) }
+            )
+
+            // 触发流恢复至 gen=2。
+            controller.prepare(url: validURLB, asset: asset2, itemId: "stream-1", active: true, streamGeneration: 2, resumeAtSeconds: 42.0)
+            let item2 = try XCTUnwrap(controller.player?.currentItem)
+            XCTAssertTrue(probe.cancelledIndices.contains(0), "流恢复重建新代次时必须立即取消旧探测任务")
+
+            probe.release(index: 0)
+            try await awaitBoundedEvent(stream: probe.finishedStream(for: 0), message: "gen=1 探测任务未退出")
+            controller.handleItemStatusChange(.readyToPlay, for: item2)
+            await controller.waitForPendingCodecProbe()
+
+            XCTAssertNil(controller.playbackFailure, "gen=1 过时探测结果绝不能误把 gen=2 恢复会话标成不支持")
+            XCTAssertEqual(controller.lastSeekedSeconds, 42.0)
+        }
+
+        // 场景 C：探测期间用户暂停 / 退后台 / 滑离（active=false），旧探测被取消且迟到结果绝不写入 failure。
+        for action in ["pause", "background", "inactive"] {
+            let probe = GatedCodecProbe(results: [.unsupported], gatedIndices: [0])
+            let controller = InlineVideoPlayerController(trackCodecProbe: probe)
+
+            controller.prepare(url: validURLA, asset: nil, itemId: "stop-\(action)", active: true)
+            let item = try XCTUnwrap(controller.player?.currentItem)
+            controller.handleItemStatusChange(.readyToPlay, for: item)
+
+            try await awaitBoundedEvent(
+                stream: probe.enteredStream(for: 0),
+                message: "\(action) 场景探测任务未进入等待",
+                onTimeout: { probe.release(index: 0) }
+            )
+
+            switch action {
+            case "pause":
+                controller.pause()
+            case "background":
+                controller.pauseForBackground()
+            default:
+                controller.handleActiveChange(false)
+            }
+
+            XCTAssertTrue(probe.cancelledIndices.contains(0), "\(action) 时必须立即取消在途探测任务")
+            probe.release(index: 0)
+            await controller.waitForPendingCodecProbe()
+            XCTAssertEqual(probe.finishedCount, 1, "\(action) 后被放行的旧探测应已完整跑完退出")
+            XCTAssertNil(controller.playbackFailure, "\(action) 后过时探测结果绝不能写入 playbackFailure")
+        }
+    }
+
+    /// 回归 #847 真机布局问题：`#viewerVideoMuteButton` 必须避让 `AVPlayerViewController` 顶部系统音量/静音控件
+    /// （顶部约 0–56pt）与底部进度条（底部约 56pt），横竖屏均保留 `>= 44×44` 触控区、默认静音与无障碍标识。
+    @MainActor
+    func test_inline_video_mute_button_clears_system_controls_in_portrait_and_landscape() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let dummyURL = tmpDir.appendingPathComponent("mute-layout.mp4")
+        try await Self.writeMinimalH264MP4(to: dummyURL)
+
+        func viewTreeContainsString(_ value: Any, _ target: String) -> Bool {
+            if let s = value as? String, s == target { return true }
+            if let key = value as? LocalizedStringKey {
+                let mirror = Mirror(reflecting: key)
+                if let k = mirror.children.first(where: { $0.label == "key" })?.value as? String, k == target {
+                    return true
+                }
+            }
+            for child in Mirror(reflecting: value).children {
+                if viewTreeContainsString(child.value, target) { return true }
+            }
+            return false
+        }
+
+        XCTAssertGreaterThanOrEqual(InlineVideo.muteButtonTopInset, 60, "顶部避让间距必须大于系统控制栏高度（约 52pt）")
+
+        // 验证 InlineVideo.body 真实渲染出 #viewerVideoMuteButton 标识、起播默认静音文案与图标。
+        let inlineBody = InlineVideo(url: dummyURL, itemId: "mute-tree", active: true).body
+        XCTAssertTrue(
+            viewTreeContainsString(inlineBody, "viewerVideoMuteButton"),
+            "InlineVideo.body 必须保留无障碍标识 viewerVideoMuteButton"
+        )
+        XCTAssertTrue(
+            viewTreeContainsString(inlineBody, L.s("ios_video_unmute")),
+            "InlineVideo.body 默认静音态必须渲染取消静音无障碍文案"
+        )
+        XCTAssertTrue(
+            viewTreeContainsString(inlineBody, "speaker.slash.fill"),
+            "InlineVideo.body 默认静音态必须渲染静音图标"
+        )
+        XCTAssertEqual(InlineVideo.muteButtonAccessibilityLabel(isMuted: true), L.s("ios_video_unmute"))
+        XCTAssertEqual(InlineVideo.muteButtonAccessibilityLabel(isMuted: false), L.s("ios_video_mute"))
+
+        let viewports: [(name: String, windowSize: CGSize, playerSize: CGSize)] = [
+            ("portrait", CGSize(width: 393, height: 852), CGSize(width: 393, height: 700)),
+            ("landscape", CGSize(width: 852, height: 393), CGSize(width: 700, height: 260)),
+        ]
+
+        for vp in viewports {
+            var containerFrame = CGRect.zero
+            var muteButtonFrame = CGRect.zero
+            let host = UIHostingController(
+                rootView: InlineVideo(url: dummyURL, itemId: "layout-\(vp.name)", active: true)
+                    .onPreferenceChange(InlineVideoMuteButtonFrameKey.self) { muteButtonFrame = $0 }
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.onAppear { containerFrame = geo.frame(in: .global) }
+                        }
+                    )
+                    .frame(width: vp.playerSize.width, height: vp.playerSize.height)
+            )
+            let win = UIWindow(windowScene: scene)
+            win.frame = CGRect(origin: .zero, size: vp.windowSize)
+            win.rootViewController = host
+            win.makeKeyAndVisible()
+            host.view.frame = win.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+            host.view.layoutIfNeeded()
+            defer {
+                host.willMove(toParent: nil)
+                win.rootViewController = nil
+                win.isHidden = true
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+
+            XCTAssertNotEqual(containerFrame, .zero, "\(vp.name) 播放器容器必须完成布局")
+            XCTAssertNotEqual(muteButtonFrame, .zero, "\(vp.name) 视口必须渲染 #viewerVideoMuteButton")
+            XCTAssertGreaterThanOrEqual(muteButtonFrame.width, 44, "\(vp.name) 静音按钮宽度不得小于 44pt 触控区")
+            XCTAssertGreaterThanOrEqual(muteButtonFrame.height, 44, "\(vp.name) 静音按钮高度不得小于 44pt 触控区")
+
+            // AVPlayerViewController 顶部原生控制栏（左上全屏/隔空播放 + 右上系统音量/静音按钮）占据顶栏内 0–56pt。
+            let systemTopBarZone = CGRect(
+                x: containerFrame.minX,
+                y: containerFrame.minY,
+                width: containerFrame.width,
+                height: 56
+            )
+            // AVPlayerViewController 底部原生进度条与溢出菜单占据底部 56pt。
+            let systemBottomBarZone = CGRect(
+                x: containerFrame.minX,
+                y: containerFrame.maxY - 56,
+                width: containerFrame.width,
+                height: 56
+            )
+            XCTAssertFalse(
+                muteButtonFrame.intersects(systemTopBarZone),
+                "\(vp.name) #viewerVideoMuteButton (\(muteButtonFrame)) 绝不能与顶部系统音量控制区 (\(systemTopBarZone)) 重叠"
+            )
+            XCTAssertFalse(
+                muteButtonFrame.intersects(systemBottomBarZone),
+                "\(vp.name) #viewerVideoMuteButton (\(muteButtonFrame)) 绝不能与底部系统进度条区 (\(systemBottomBarZone)) 重叠"
+            )
+            XCTAssertGreaterThanOrEqual(muteButtonFrame.minY, containerFrame.minY + 60)
+            XCTAssertLessThanOrEqual(muteButtonFrame.maxX, containerFrame.maxX - PPUI.Layout.photosGutter + 1.0)
+        }
+    }
+
+    private static func writeMinimalH264MP4(to url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: 64,
+                kCVPixelBufferHeightKey as String: 64,
+            ]
+        )
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, nil, &pixelBuffer)
+        XCTAssertEqual(status, kCVReturnSuccess)
+        let pb = try XCTUnwrap(pixelBuffer)
+        XCTAssertTrue(adaptor.append(pb, withPresentationTime: .zero))
+        XCTAssertTrue(adaptor.append(pb, withPresentationTime: CMTime(value: 1, timescale: 30)))
+        input.markAsFinished()
+        await withCheckedContinuation { cont in
+            writer.finishWriting { cont.resume() }
+        }
+        if let err = writer.error { throw err }
+    }
+
+    private static func writeMinimalAudioOnlyM4A(to url: URL) async throws {
+        let writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44_100,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 64_000,
+        ]
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: settings)
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 44_100,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var formatDesc: CMAudioFormatDescription?
+        let fmtStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &formatDesc
+        )
+        XCTAssertEqual(fmtStatus, noErr)
+        let desc = try XCTUnwrap(formatDesc)
+
+        let frameCount = 1024
+        let byteCount = frameCount * 2
+        var blockBuffer: CMBlockBuffer?
+        let bbStatus = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: byteCount,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: byteCount,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &blockBuffer
+        )
+        XCTAssertEqual(bbStatus, kCMBlockBufferNoErr)
+        let bb = try XCTUnwrap(blockBuffer)
+        CMBlockBufferFillDataBytes(with: 0, blockBuffer: bb, offsetIntoDestination: 0, dataLength: byteCount)
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 44_100),
+            presentationTimeStamp: .zero,
+            decodeTimeStamp: .invalid
+        )
+        var sampleBuffer: CMSampleBuffer?
+        let sbStatus = CMSampleBufferCreate(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            dataReady: true,
+            makeDataReadyCallback: nil,
+            refcon: nil,
+            formatDescription: desc,
+            sampleCount: frameCount,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 0,
+            sampleSizeArray: nil,
+            sampleBufferOut: &sampleBuffer
+        )
+        XCTAssertEqual(sbStatus, noErr)
+        let sb = try XCTUnwrap(sampleBuffer)
+        XCTAssertTrue(input.append(sb))
+        input.markAsFinished()
+        await withCheckedContinuation { cont in
+            writer.finishWriting { cont.resume() }
+        }
+        if let err = writer.error { throw err }
+    }
+
     // MARK: - Helpers
 }
 
