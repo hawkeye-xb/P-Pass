@@ -1,7 +1,14 @@
 // 视频查看器加载编排测试（安全边界、回退路径与代际防竞态）。
 import { describe, expect, it } from "vitest";
 import * as viewerVideo from "./viewerVideo.js";
-const { loadVideoViewer, loadVideoThumbnail, handleVideoError } = viewerVideo;
+const {
+  VIDEO_ERROR_KIND,
+  classifyVideoError,
+  loadMotionClipViewer,
+  loadVideoViewer,
+  loadVideoThumbnail,
+  handleVideoError,
+} = viewerVideo;
 
 /** 立即成功/失败的假 invoke/convertFileSrc/call。 */
 const okInvoke = async () => "/canon/clip.mp4";
@@ -290,5 +297,88 @@ describe("播控条纯函数工具（#2252 formatPlaybackTime / clampSeekTime / 
     expect(viewerVideo.normalizeVolume(0.35000000001)).toBe(0.35);
     expect(viewerVideo.normalizeVolume(1.5)).toBe(1);
     expect(viewerVideo.normalizeVolume(Number.NaN)).toBe(1);
+  });
+});
+
+describe("MediaError 分类与动图解析（classifyVideoError / loadMotionClipViewer）", () => {
+  // 反证：若将 MEDIA_ERR_SRC_NOT_SUPPORTED / MEDIA_ERR_DECODE 误判成 network 或 unknown，
+  // 遇到杜比视界/无 HEVC 扩展时界面就会误报网络错误而非播放指引，本条红。
+  it("classifyVideoError 区分不支持编码与网络/中止/未知错误", () => {
+    expect(classifyVideoError({ code: 4 })).toBe(VIDEO_ERROR_KIND.UNSUPPORTED_CODEC);
+    expect(classifyVideoError({ code: 3 })).toBe(VIDEO_ERROR_KIND.UNSUPPORTED_CODEC);
+    expect(classifyVideoError({ code: 2 })).toBe(VIDEO_ERROR_KIND.NETWORK);
+    expect(classifyVideoError({ code: 1 })).toBe(VIDEO_ERROR_KIND.ABORTED);
+    expect(classifyVideoError(null)).toBe(VIDEO_ERROR_KIND.UNKNOWN);
+  });
+
+  it("handleVideoError 传入 error 时附带 errorKind 且不破坏旧调用形态", async () => {
+    const out = await handleVideoError({
+      token: { gen: 1, hash: "hevc1" },
+      error: { code: 4 },
+      isActive: () => true,
+      loadThumb: async (h) => ({ kind: "thumb", src: `thumb-${h}` }),
+    });
+    expect(out).toEqual({
+      kind: "applied",
+      result: { kind: "thumb", src: "thumb-hevc1" },
+      errorKind: VIDEO_ERROR_KIND.UNSUPPORTED_CODEC,
+    });
+  });
+
+  it("loadMotionClipViewer：支持自定义解析器、live_photo 默认 allow_media_scope 与偏移动图安全退化", async () => {
+    expect(await loadMotionClipViewer({}, { item: { hash: "h1" } })).toEqual({ kind: "none" });
+
+    const liveClip = { blob_hash: "mov123", offset: 0, length: 4096, kind: "live_photo" };
+    const seen = [];
+    const liveRes = await loadMotionClipViewer(
+      {
+        invoke: async (cmd, args) => {
+          seen.push({ cmd, args });
+          return "/library/originals/IMG_1234.MOV";
+        },
+        convertFileSrc: convert,
+        isCancelled: () => false,
+      },
+      { item: { hash: "img123", motion_clip: liveClip }, motionClip: liveClip },
+    );
+    expect(seen).toEqual([{ cmd: "allow_media_scope", args: { hash: "mov123" } }]);
+    expect(liveRes).toEqual({
+      kind: "clip",
+      src: "asset://localhost/library/originals/IMG_1234.MOV",
+      path: "/library/originals/IMG_1234.MOV",
+      motionClip: liveClip,
+    });
+
+    const motionClip = { blob_hash: "jpg123", offset: 102400, length: 20480, kind: "motion_photo" };
+    expect(await loadMotionClipViewer({ invoke: okInvoke, convertFileSrc: convert }, { motionClip })).toEqual({
+      kind: "unavailable",
+    });
+
+    const customRes = await loadMotionClipViewer(
+      {
+        resolveMotionClipSrc: async (_item, clip) => `http://127.0.0.1:9999/clip/${clip.blob_hash}?offset=${clip.offset}`,
+        isCancelled: () => false,
+      },
+      { item: { hash: "jpg123", motion_clip: motionClip }, motionClip },
+    );
+    expect(customRes).toEqual({
+      kind: "clip",
+      src: "http://127.0.0.1:9999/clip/jpg123?offset=102400",
+      path: null,
+      motionClip,
+    });
+
+    let cancelled = false;
+    const cancelledRes = await loadMotionClipViewer(
+      {
+        resolveMotionClipSrc: async () => {
+          cancelled = true;
+          return "http://127.0.0.1:9999/clip";
+        },
+        isCancelled: () => cancelled,
+      },
+      { motionClip },
+    );
+    expect(cancelledRes).toEqual({ kind: "cancelled" });
   });
 });

@@ -16,9 +16,12 @@
   import { createImageViewer } from "./viewerImage.js";
   import VideoControlBar from "./VideoControlBar.svelte";
   import {
+    VIDEO_ERROR_KIND,
     clampSeekTime,
+    classifyVideoError,
     handleVideoError,
     handleVideoLoadedMetadata,
+    loadMotionClipViewer,
     loadVideoThumbnail,
     loadVideoViewer,
     normalizeVolume,
@@ -29,7 +32,7 @@
     VIEWER_MIN_SCALE,
     viewerShortcutAction,
   } from "./viewerZoom.js";
-  import { formatVideoDuration, resolveSourceDeviceNames } from "./mediaMeta.js";
+  import { formatVideoDuration, resolveMotionClip, resolveSourceDeviceNames } from "./mediaMeta.js";
   import { t } from "./i18n.js";
 
   let {
@@ -42,6 +45,7 @@
     call,
     invoke,
     convertFileSrc,
+    resolveMotionClipSrc = null,
     photoName,
     formatExactTime,
     onClose,
@@ -67,6 +71,13 @@
   let videoMuted = $state(true);
   let videoVolume = $state(1);
   let lastNonZeroVolume = 1;
+  let videoErrorKind = $state(null);
+  let motionClipSrc = $state(null);
+  let motionClipEl = $state(null);
+  let motionClipPlaying = $state(false);
+  let motionClipLoading = $state(false);
+  let motionClipError = $state(null);
+  let motionClipGen = 0;
   let viewerFailed = $state(false);
   let viewerVideoGen = 0;
   let viewerVideoToken = $state(null);
@@ -85,10 +96,11 @@
   const viewerSourceNames = $derived(
     resolveSourceDeviceNames(item, viewerSourceDevices, devices),
   );
-  const viewerImageActive = $derived(
-    Boolean(item && !viewerVideoSrc && (imageFrame?.src || viewerSrc)),
-  );
   const isVideoItem = $derived(String(item?.media_type || "").startsWith("video"));
+  const motionClip = $derived(!isVideoItem ? resolveMotionClip(item) : null);
+  const viewerImageActive = $derived(
+    Boolean(item && !viewerVideoSrc && !motionClipPlaying && (imageFrame?.src || viewerSrc)),
+  );
   const takenLabel = $derived(
     item && typeof item.taken_at === "number" && item.taken_at > 0
       ? formatExactTime(item.taken_at * 1000)
@@ -134,6 +146,9 @@
     } else if (action === "toggle-play" && viewerVideoSrc) {
       event.preventDefault();
       if (!event.repeat) toggleVideoPlay();
+    } else if (action === "toggle-play" && motionClip) {
+      event.preventDefault();
+      if (!event.repeat) toggleMotionClip();
     }
   }
 
@@ -154,13 +169,20 @@
       typeof v?.duration_ms === "number" && Number.isFinite(v.duration_ms) && v.duration_ms > 0
         ? v.duration_ms / 1000
         : 0;
+    videoMuted = true;
+    videoVolume = 1;
+    lastNonZeroVolume = 1;
+    videoErrorKind = null;
+    motionClipGen += 1;
+    motionClipSrc = null;
+    motionClipEl = null;
+    motionClipPlaying = false;
+    motionClipLoading = false;
+    motionClipError = null;
     viewerFailed = false;
     menuOpen = false;
     if (!v) {
       detailsOpen = false;
-      videoMuted = true;
-      videoVolume = 1;
-      lastNonZeroVolume = 1;
       return;
     }
     let cancelled = false;
@@ -225,7 +247,7 @@
   $effect(() => {
     const img = viewerImgEl;
     const viewport = viewerViewportEl;
-    if (!item || !img || viewerVideoSrc) {
+    if (!item || !img || viewerVideoSrc || motionClipPlaying) {
       viewerZoomScale = VIEWER_MIN_SCALE;
       return;
     }
@@ -247,6 +269,21 @@
     if (!el) return;
     el.muted = videoMuted;
     el.volume = videoVolume;
+  });
+
+  $effect(() => {
+    const el = motionClipEl;
+    if (!el || !motionClipPlaying) return;
+    el.muted = true;
+    try {
+      if (el.ended) el.currentTime = 0;
+      const res = el.play?.();
+      if (res && typeof res.catch === "function") {
+        res.catch(() => {});
+      }
+    } catch {
+      // 不可用媒体上下文下忽略
+    }
   });
 
   $effect(() => {
@@ -373,13 +410,75 @@
     }
   }
 
-  function applyVideoFallbackOutcome(out) {
+  function stopMotionClip() {
+    try {
+      motionClipEl?.pause?.();
+    } catch {
+      // 不可用媒体上下文下忽略
+    }
+    motionClipPlaying = false;
+  }
+
+  async function toggleMotionClip() {
+    if (!motionClip || motionClipLoading) return;
+    if (motionClipPlaying) {
+      stopMotionClip();
+      return;
+    }
+    motionClipError = null;
+    if (motionClipSrc) {
+      motionClipPlaying = true;
+      return;
+    }
+    const token = ++motionClipGen;
+    const targetItem = item;
+    const targetClip = motionClip;
+    motionClipLoading = true;
+    const r = await loadMotionClipViewer(
+      {
+        invoke,
+        call,
+        convertFileSrc,
+        resolveMotionClipSrc,
+        isCancelled: () => token !== motionClipGen,
+      },
+      { item: targetItem, motionClip: targetClip },
+    );
+    if (token !== motionClipGen) return;
+    motionClipLoading = false;
+    if (r.kind === "clip") {
+      motionClipSrc = r.src;
+      motionClipPlaying = true;
+    } else if (r.kind === "unavailable" || r.kind === "failed") {
+      motionClipError = r.kind;
+    }
+  }
+
+  function onMotionClipError(event) {
+    const kind = classifyVideoError(event?.currentTarget?.error);
+    motionClipPlaying = false;
+    motionClipError =
+      kind === VIDEO_ERROR_KIND.UNSUPPORTED_CODEC
+        ? VIDEO_ERROR_KIND.UNSUPPORTED_CODEC
+        : "failed";
+  }
+
+  function onMotionClipLoadedMetadata(event) {
+    const el = event?.currentTarget;
+    if ((Number(el?.videoWidth) || 0) <= 0 || (Number(el?.videoHeight) || 0) <= 0) {
+      motionClipPlaying = false;
+      motionClipError = VIDEO_ERROR_KIND.UNSUPPORTED_CODEC;
+    }
+  }
+
+  function applyVideoFallbackOutcome(out, fallbackErrorKind = null) {
     if (out === "ignored" || out.kind !== "applied") return;
     const r = out.result;
+    videoErrorKind = out.errorKind ?? fallbackErrorKind ?? null;
+    viewerVideoSrc = null;
+    viewerVideoEl = null;
+    videoPlaying = false;
     if (r.kind === "thumb") {
-      viewerVideoSrc = null;
-      viewerVideoEl = null;
-      videoPlaying = false;
       viewerSrc = r.src;
     } else {
       viewerFailed = true;
@@ -395,12 +494,14 @@
   }
 
   async function onVideoError(event) {
-    const token = readVideoToken(event?.currentTarget);
+    const el = event?.currentTarget;
+    const token = readVideoToken(el);
     if (!token) return;
     const isActive = () =>
       viewerVideoToken?.gen === token.gen && viewerVideoToken?.hash === token.hash;
     const out = await handleVideoError({
       token,
+      error: el?.error ?? null,
       isActive,
       loadThumb: (h) => loadVideoThumbnail({ call, isCancelled: () => false }, { hash: h }),
     });
@@ -423,7 +524,7 @@
       isActive,
       loadThumb: (h) => loadVideoThumbnail({ call, isCancelled: () => false }, { hash: h }),
     });
-    applyVideoFallbackOutcome(out);
+    applyVideoFallbackOutcome(out, VIDEO_ERROR_KIND.UNSUPPORTED_CODEC);
   }
 </script>
 
@@ -451,6 +552,24 @@
     </button>
 
     <div class="flex items-center gap-1">
+      {#if motionClip}
+        <button
+          type="button"
+          class="mr-1 inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-paper/25 px-2.5 text-[12px] font-semibold leading-[1.3] tracking-[0.04em] transition-colors outline-none focus-visible:ring-2 focus-visible:ring-paper {motionClipPlaying ? 'bg-paper text-ink' : 'bg-white/10 text-paper hover:bg-white/20'}"
+          aria-label={t(motionClipPlaying ? "ui.live_photo_stop" : "ui.live_photo_play")}
+          aria-pressed={motionClipPlaying}
+          title={t(motionClipPlaying ? "ui.live_photo_stop" : "ui.live_photo_play")}
+          disabled={motionClipLoading}
+          data-testid="photo-viewer-live-toggle"
+          onclick={toggleMotionClip}
+        >
+          <span
+            class="size-1.5 rounded-full {motionClipPlaying ? 'bg-ink animate-pulse' : 'bg-paper'}"
+            aria-hidden="true"
+          ></span>
+          <span>{t("ui.live_photo_badge")}</span>
+        </button>
+      {/if}
       {#if viewerImageActive}
         <div class="mr-1 flex items-center gap-0.5" data-testid="photo-viewer-zoom-controls">
           <button
@@ -615,32 +734,128 @@
             onVolumeChange={setVideoVolume}
           />
         </div>
-      {:else if imageFrame?.src}
-        {#key imageFrame}
-          {@const frame = imageFrame}
-          <img
-            class="max-h-full max-w-full object-contain select-none"
-            src={frame.src}
-            alt={photoName(item)}
-            bind:this={viewerImgEl}
-            onerror={() => imageViewer?.onError(frame)}
-          />
-        {/key}
-      {:else if viewerSrc}
-        <img
-          class="max-h-full max-w-full object-contain select-none"
-          src={viewerSrc}
-          alt={photoName(item)}
-          bind:this={viewerImgEl}
-          onerror={() => {
-            viewerSrc = null;
-            viewerFailed = true;
-          }}
-        />
-      {:else if viewerFailed || imageFrame?.kind === "failed"}
-        <div class="p-10 text-[14px] text-paper">
-          {t(viewerFailed ? "ui.video_load_failed" : "ui.photo_load_failed")}
+      {:else if motionClipPlaying && motionClipSrc}
+        <div
+          class="flex h-full w-full items-center justify-center overflow-hidden"
+          data-testid="photo-viewer-motion-stage"
+        >
+          {#key `${item?.hash}:${motionClipSrc}`}
+            <!-- svelte-ignore a11y_media_has_caption -->
+            <video
+              class="max-h-full max-w-full cursor-pointer object-contain outline-none"
+              src={motionClipSrc}
+              muted
+              autoplay
+              playsinline
+              data-testid="motion-clip-video"
+              bind:this={motionClipEl}
+              onclick={stopMotionClip}
+              onended={stopMotionClip}
+              onerror={onMotionClipError}
+              onloadedmetadata={onMotionClipLoadedMetadata}
+            ></video>
+          {/key}
         </div>
+      {:else if imageFrame?.src}
+        <div class="flex h-full w-full flex-col items-center justify-center gap-3">
+          <div class="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
+            {#key imageFrame}
+              {@const frame = imageFrame}
+              <img
+                class="max-h-full max-w-full object-contain select-none"
+                src={frame.src}
+                alt={photoName(item)}
+                bind:this={viewerImgEl}
+                onerror={() => imageViewer?.onError(frame)}
+              />
+            {/key}
+          </div>
+          {#if motionClipError}
+            <div
+              class="max-w-[680px] flex-none rounded-xl border border-paper/15 bg-ink/90 px-4 py-2 text-[13px] text-paper shadow-sm"
+              role="status"
+              data-testid="motion-clip-guidance"
+            >
+              {t(
+                motionClipError === VIDEO_ERROR_KIND.UNSUPPORTED_CODEC
+                  ? "ui.video_unsupported_codec"
+                  : "ui.live_photo_unavailable",
+              )}
+            </div>
+          {/if}
+        </div>
+      {:else if viewerSrc}
+        <div class="flex h-full w-full flex-col items-center justify-center gap-3">
+          <div class="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
+            <img
+              class="max-h-full max-w-full object-contain select-none"
+              src={viewerSrc}
+              alt={photoName(item)}
+              bind:this={viewerImgEl}
+              onerror={() => {
+                viewerSrc = null;
+                viewerFailed = true;
+              }}
+            />
+          </div>
+          {#if videoErrorKind === VIDEO_ERROR_KIND.UNSUPPORTED_CODEC}
+            <div
+              class="flex max-w-[680px] flex-none flex-wrap items-center justify-center gap-3 rounded-xl border border-paper/15 bg-ink/90 px-4 py-2.5 text-[13px] text-paper shadow-sm"
+              role="status"
+              data-testid="video-unsupported-guidance"
+            >
+              <span>{t("ui.video_unsupported_codec")}</span>
+              {#if viewerHasOriginal && onOriginalAction}
+                <button
+                  type="button"
+                  class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-paper/25 bg-white/10 px-3 py-1 text-[12.5px] font-medium text-paper transition-colors outline-none hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-paper"
+                  onclick={() => onOriginalAction?.("reveal_asset", "ui.reveal_failed")}
+                >
+                  <FolderOpenIcon class="size-3.5" aria-hidden="true" />
+                  <span>{t("ui.photos_open_in_finder")}</span>
+                </button>
+              {/if}
+            </div>
+          {:else if videoErrorKind === VIDEO_ERROR_KIND.NETWORK}
+            <div
+              class="max-w-[680px] flex-none rounded-xl border border-paper/15 bg-ink/90 px-4 py-2.5 text-[13px] text-paper shadow-sm"
+              role="status"
+              data-testid="video-network-guidance"
+            >
+              {t("ui.video_network_failed")}
+            </div>
+          {/if}
+        </div>
+      {:else if viewerFailed || imageFrame?.kind === "failed"}
+        {#if viewerFailed && videoErrorKind === VIDEO_ERROR_KIND.UNSUPPORTED_CODEC}
+          <div
+            class="flex flex-col items-center gap-3 p-10 text-center text-[14px] text-paper"
+            role="status"
+            data-testid="video-unsupported-guidance"
+          >
+            <p class="m-0 max-w-[440px]">{t("ui.video_unsupported_codec")}</p>
+            {#if viewerHasOriginal && onOriginalAction}
+              <button
+                type="button"
+                class="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-paper/25 bg-white/10 px-3.5 py-1.5 text-[13px] font-medium text-paper transition-colors outline-none hover:bg-white/20 focus-visible:ring-2 focus-visible:ring-paper"
+                onclick={() => onOriginalAction?.("reveal_asset", "ui.reveal_failed")}
+              >
+                <FolderOpenIcon class="size-4" aria-hidden="true" />
+                <span>{t("ui.photos_open_in_finder")}</span>
+              </button>
+            {/if}
+          </div>
+        {:else}
+          <div class="p-10 text-[14px] text-paper" data-testid="video-load-failed">
+            {t(
+              viewerFailed
+                ? videoErrorKind === VIDEO_ERROR_KIND.NETWORK
+                  ? "ui.video_network_failed"
+                  : "ui.video_load_failed"
+                : "ui.photo_load_failed",
+            )}
+          </div>
+        {/if}
       {:else}
         <div class="p-10 text-[14px] text-paper" role="status">{t("ui.loading")}</div>
       {/if}
@@ -699,7 +914,7 @@
           <div>
             <dt class="text-[12.5px] text-[#BFB7AA]">{t("ui.photo_details_type")}</dt>
             <dd class="m-0 mt-0.5 text-paper">
-              {t(isVideoItem ? "ui.photo_details_video" : "ui.photo_details_photo")}
+              {t(isVideoItem ? "ui.photo_details_video" : motionClip ? "ui.photo_details_live_photo" : "ui.photo_details_photo")}
             </dd>
           </div>
           {#if videoDurationLabel}

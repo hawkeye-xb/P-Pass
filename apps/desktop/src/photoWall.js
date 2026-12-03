@@ -1,5 +1,6 @@
 // 照片墙窗口对账（纯函数，无 DOM/IPC 依赖）：重取当前前缀窗口并按 hash 三向合并，
 // 原地保持未变条目引用以避免 Svelte keyed each 销毁 DOM 重拉缩略图。
+import { normalizeMotionClip } from "./lib/mediaMeta.js";
 
 /** 墙的排序键比较（与 daemon 的 ORDER BY 同源，否则插入位置会错）。 */
 export function comparePhotoOrder(a, b) {
@@ -80,7 +81,21 @@ function samePhoto(a, b) {
     a.src_device === b.src_device &&
     a.duration_ms === b.duration_ms &&
     a.thumbhash === b.thumbhash &&
-    a.source_count === b.source_count
+    a.source_count === b.source_count &&
+    sameMotionClip(a.motion_clip, b.motion_clip)
+  );
+}
+
+function sameMotionClip(a, b) {
+  const ca = normalizeMotionClip(a);
+  const cb = normalizeMotionClip(b);
+  if (!ca && !cb) return true;
+  if (!ca || !cb) return false;
+  return (
+    ca.blob_hash === cb.blob_hash &&
+    ca.offset === cb.offset &&
+    ca.length === cb.length &&
+    ca.kind === cb.kind
   );
 }
 

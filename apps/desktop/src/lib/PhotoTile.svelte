@@ -1,7 +1,7 @@
 <script>
   import { Checkbox } from "$lib/components/ui/checkbox";
   import PhotoThumb from "./PhotoThumb.svelte";
-  import { formatVideoDuration } from "./mediaMeta.js";
+  import { formatVideoDuration, normalizeMotionClip } from "./mediaMeta.js";
   import { t } from "./i18n.js";
 
   let {
@@ -10,6 +10,7 @@
     serviceEpoch = 0,
     mediaType = "photo",
     durationMs = null,
+    motionClip = null,
     label,
     selected = false,
     selectMode = false,
@@ -21,7 +22,9 @@
   } = $props();
 
   let checkboxShift = false;
-  const duration = $derived(mediaType === "video" ? formatVideoDuration(durationMs) : null);
+  const isVideo = $derived(String(mediaType || "").startsWith("video"));
+  const duration = $derived(isVideo ? formatVideoDuration(durationMs) : null);
+  const isLivePhoto = $derived(!isVideo && Boolean(normalizeMotionClip(motionClip)));
 </script>
 
 <button
@@ -37,11 +40,17 @@
   >
     <PhotoThumb {hash} {thumbhash} {serviceEpoch} />
   </span>
-  {#if mediaType === "video"}
+  {#if isVideo}
     <span
       class="pointer-events-none absolute right-[5px] bottom-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[11px] leading-[1.3] text-white tabular-nums"
       data-testid="video-duration-badge"
     >{duration ?? "▶"}</span>
+  {:else if isLivePhoto}
+    <span
+      class="pointer-events-none absolute top-[5px] right-[5px] rounded-[4px] bg-black/65 px-[5px] py-[1px] font-mono text-[10px] font-semibold leading-[1.3] tracking-[0.04em] text-white"
+      data-testid="live-photo-badge"
+      aria-hidden="true"
+    >{t("ui.live_photo_badge")}</span>
   {/if}
   {#if alreadyIn && !selected}
     <span

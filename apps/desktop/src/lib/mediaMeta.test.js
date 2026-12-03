@@ -3,6 +3,8 @@ import { rgbaToThumbHash } from "thumbhash";
 import {
   decodeThumbHashUrl,
   formatVideoDuration,
+  normalizeMotionClip,
+  resolveMotionClip,
   resolveSourceDeviceNames,
 } from "./mediaMeta.js";
 import { setLocale } from "./i18n.js";
@@ -74,5 +76,39 @@ describe("resolveSourceDeviceNames", () => {
 
     expect(resolveSourceDeviceNames({ src_device: devA }, null, devices)).toEqual(["小米手机"]);
     expect(resolveSourceDeviceNames({ src_device: null }, [], devices)).toEqual([]);
+  });
+});
+
+describe("normalizeMotionClip / resolveMotionClip", () => {
+  it("合法 live_photo 与 motion_photo 规范化保留字段；缺失或非法返回 null", () => {
+    const hash = "d".repeat(64);
+    expect(
+      normalizeMotionClip({ blob_hash: ` ${hash} `, offset: 0, length: 4096, kind: "live_photo" }),
+    ).toEqual({
+      blob_hash: hash,
+      offset: 0,
+      length: 4096,
+      kind: "live_photo",
+    });
+
+    expect(
+      resolveMotionClip({
+        media_type: "photo",
+        motion_clip: { blob_hash: hash, offset: 12000, length: 204800, kind: "motion_photo" },
+      }),
+    ).toEqual({
+      blob_hash: hash,
+      offset: 12000,
+      length: 204800,
+      kind: "motion_photo",
+    });
+
+    expect(resolveMotionClip(null)).toBeNull();
+    expect(resolveMotionClip({ media_type: "photo" })).toBeNull();
+    expect(resolveMotionClip({ media_type: "video", motion_clip: { blob_hash: hash, offset: 0, length: 100, kind: "live_photo" } })).toBeNull();
+    expect(normalizeMotionClip({ blob_hash: "", offset: 0, length: 100, kind: "live_photo" })).toBeNull();
+    expect(normalizeMotionClip({ blob_hash: hash, offset: -1, length: 100, kind: "motion_photo" })).toBeNull();
+    expect(normalizeMotionClip({ blob_hash: hash, offset: 0, length: 0, kind: "live_photo" })).toBeNull();
+    expect(normalizeMotionClip({ blob_hash: hash, offset: 0, length: 100, kind: "" })).toBeNull();
   });
 });

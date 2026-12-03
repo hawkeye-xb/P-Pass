@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import axe from "axe-core";
+import PhotoTile from "./lib/PhotoTile.svelte";
 import PhotoViewer from "./lib/PhotoViewer.svelte";
 import { setLocale } from "./lib/i18n.js";
 import tokens from "../../../assets/design/tokens.json";
@@ -388,5 +389,358 @@ describe("#2252 全屏视频轻量底部播控条（移除原生 controls 压暗
       rules: { "color-contrast": { enabled: false } },
     });
     expect(results.violations.map((v) => `${v.id}: ${v.help}`)).toEqual([]);
+  });
+});
+
+describe("#2265 / #156 跨视频默认静音、不支持编码播放指引与 LIVE 动图内联静音播放", () => {
+  const videoHash2 = "c".repeat(64);
+  const VIDEO_ITEM_2 = {
+    hash: videoHash2,
+    media_type: "video",
+    taken_at: 1_700_001_000,
+    duration_ms: 42_000,
+    src_device: devA,
+  };
+  const liveHash = "d".repeat(64);
+  const movHash = "e".repeat(64);
+  const LIVE_PHOTO_ITEM = {
+    hash: liveHash,
+    media_type: "photo",
+    taken_at: 1_700_002_000,
+    src_device: devA,
+    motion_clip: {
+      blob_hash: movHash,
+      offset: 0,
+      length: 512_000,
+      kind: "live_photo",
+    },
+  };
+  const MOTION_PHOTO_ITEM = {
+    hash: "f".repeat(64),
+    media_type: "photo",
+    taken_at: 1_700_003_000,
+    src_device: devA,
+    motion_clip: {
+      blob_hash: "f".repeat(64),
+      offset: 120_000,
+      length: 340_000,
+      kind: "motion_photo",
+    },
+  };
+
+  // 反证：若切换下一条视频时未重置 videoMuted = true，取消静音视频 1 后切换到视频 2 会直接带声播放，本条红。
+  it("取消静音视频 1 后切换到视频 2，视频 2 仍默认静音（#156）", async () => {
+    const view = renderVideoViewer({ list: [VIDEO_ITEM, VIDEO_ITEM_2] });
+    const dialog = await screen.findByRole("dialog");
+
+    const v1 = await waitFor(() => {
+      const el = dialog.querySelector("video");
+      expect(el).not.toBeNull();
+      return el;
+    });
+    attachMediaHarness(v1, { duration: 125 });
+    expect(v1.muted).toBe(true);
+
+    await fireEvent.click(within(dialog).getByRole("button", { name: "取消静音" }));
+    expect(v1.muted).toBe(false);
+
+    await view.rerender({
+      item: VIDEO_ITEM_2,
+      list: [VIDEO_ITEM, VIDEO_ITEM_2],
+      devices: [{ node_id: devA, name: "客厅手机" }],
+      suspended: false,
+      call: view.call,
+      invoke: view.invoke,
+      convertFileSrc: (file, proto = "asset") => `${proto}://localhost/${file}`,
+      photoName: (it) => (it ? `clip-${it.hash.slice(0, 6)}` : ""),
+      formatExactTime: () => "2026-12-02 20:00",
+      onClose: view.onClose,
+      onSelectItem: view.onSelectItem,
+    });
+
+    const v2 = await waitFor(() => {
+      const el = dialog.querySelector("video");
+      expect(el).not.toBeNull();
+      expect(el.dataset.videoHash).toBe(videoHash2);
+      return el;
+    });
+    expect(v2.muted).toBe(true);
+    expect(within(dialog).getByRole("button", { name: "取消静音" })).toBeTruthy();
+  });
+
+  // 反证：若 MEDIA_ERR_SRC_NOT_SUPPORTED / 0×0 解码失败仍只静默显示缩略图或误报网络失败，用户无从得知需要用系统播放器打开，本条红。
+  it("MEDIA_ERR_SRC_NOT_SUPPORTED 展示明确编码指引与打开原文件位置按钮（不误报网络错误）且通过 axe 扫描", async () => {
+    const onOriginalAction = vi.fn();
+    renderVideoViewer({ onOriginalAction });
+    const dialog = await screen.findByRole("dialog");
+
+    const video = await waitFor(() => {
+      const el = dialog.querySelector("video");
+      expect(el).not.toBeNull();
+      return el;
+    });
+    Object.defineProperty(video, "error", {
+      configurable: true,
+      get: () => ({ code: 4 }),
+    });
+    await fireEvent.error(video);
+
+    const guidance = await within(dialog).findByTestId("video-unsupported-guidance");
+    expect(guidance.textContent).toContain("当前设备不支持直接播放该视频格式");
+    expect(guidance.textContent).toContain("系统播放器");
+    expect(guidance.textContent).not.toContain("网络");
+    expect(within(dialog).queryByTestId("video-network-guidance")).toBeNull();
+
+    const openBtn = within(guidance).getByRole("button", { name: "在文件管理器中显示" });
+    await fireEvent.click(openBtn);
+    expect(onOriginalAction).toHaveBeenCalledWith("reveal_asset", "ui.reveal_failed");
+
+    const results = await axe.run(dialog, {
+      runOnly: {
+        type: "tag",
+        values: ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa", "best-practice"],
+      },
+      rules: { "color-contrast": { enabled: false } },
+    });
+    expect(results.violations.map((v) => `${v.id}: ${v.help}`)).toEqual([]);
+  });
+
+  it("loadedmetadata 0×0 无视频画面同样展示编码不支持指引，而 MEDIA_ERR_NETWORK 走网络流错误文案", async () => {
+    const view = renderVideoViewer();
+    const dialog = await screen.findByRole("dialog");
+    const v1 = await waitFor(() => {
+      const el = dialog.querySelector("video");
+      expect(el).not.toBeNull();
+      return el;
+    });
+    Object.defineProperties(v1, {
+      videoWidth: { configurable: true, get: () => 0 },
+      videoHeight: { configurable: true, get: () => 0 },
+    });
+    await fireEvent.loadedMetadata(v1);
+
+    const codecGuidance = await within(dialog).findByTestId("video-unsupported-guidance");
+    expect(codecGuidance.textContent).toContain("系统播放器");
+
+    // 切换到另一条视频并触发网络错误（code = 2）
+    await view.rerender({
+      item: VIDEO_ITEM_2,
+      list: [VIDEO_ITEM, VIDEO_ITEM_2],
+      devices: [{ node_id: devA, name: "客厅手机" }],
+      suspended: false,
+      call: view.call,
+      invoke: view.invoke,
+      convertFileSrc: (file, proto = "asset") => `${proto}://localhost/${file}`,
+      photoName: (it) => (it ? `clip-${it.hash.slice(0, 6)}` : ""),
+      formatExactTime: () => "2026-12-02 20:00",
+      onClose: view.onClose,
+      onSelectItem: view.onSelectItem,
+    });
+    const v2 = await waitFor(() => {
+      const el = dialog.querySelector("video");
+      expect(el).not.toBeNull();
+      expect(el.dataset.videoHash).toBe(videoHash2);
+      return el;
+    });
+    Object.defineProperty(v2, "error", {
+      configurable: true,
+      get: () => ({ code: 2 }),
+    });
+    await fireEvent.error(v2);
+
+    const netGuidance = await within(dialog).findByTestId("video-network-guidance");
+    expect(netGuidance.textContent).toContain("无法读取该视频流");
+    expect(within(dialog).queryByTestId("video-unsupported-guidance")).toBeNull();
+  });
+
+  it("视频与缩略图均失败且错误为不支持编码时，失败页仍展示编码指引（英文无中文泄露）", async () => {
+    setLocale("en");
+    document.documentElement.lang = "en";
+    const onOriginalAction = vi.fn();
+    renderVideoViewer({
+      onOriginalAction,
+      call: vi.fn(async (method, params) => {
+        if (method === "asset.path") {
+          return { path: `/library/originals/${params.hash}.mov`, source_devices: [devA] };
+        }
+        if (method === "thumb.get") {
+          throw new Error("no thumb");
+        }
+        return {};
+      }),
+    });
+    const dialog = await screen.findByRole("dialog");
+    const video = await waitFor(() => {
+      const el = dialog.querySelector("video");
+      expect(el).not.toBeNull();
+      return el;
+    });
+    Object.defineProperty(video, "error", {
+      configurable: true,
+      get: () => ({ code: 4 }),
+    });
+    await fireEvent.error(video);
+
+    const guidance = await within(dialog).findByTestId("video-unsupported-guidance");
+    expect(guidance.textContent).toContain("system player");
+    expect(guidance.textContent).not.toMatch(/[\u4e00-\u9fff]/);
+    await fireEvent.click(within(guidance).getByRole("button", { name: "Show in file manager" }));
+    expect(onOriginalAction).toHaveBeenCalledWith("reveal_asset", "ui.reveal_failed");
+  });
+
+  it("PhotoTile 在存在 motionClip 时显示克制 LIVE 角标，普通照片与视频不显示", () => {
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    try {
+      const { container: liveC } = render(PhotoTile, {
+        props: {
+          hash: liveHash,
+          mediaType: "photo",
+          motionClip: LIVE_PHOTO_ITEM.motion_clip,
+          label: "实况照片",
+        },
+      });
+      const badge = within(liveC).getByTestId("live-photo-badge");
+      expect(badge.textContent.trim()).toBe("LIVE");
+
+      const { container: stillC } = render(PhotoTile, {
+        props: {
+          hash: photoHash2,
+          mediaType: "photo",
+          label: "普通照片",
+        },
+      });
+      expect(within(stillC).queryByTestId("live-photo-badge")).toBeNull();
+
+      const { container: videoC } = render(PhotoTile, {
+        props: {
+          hash: videoHash1,
+          mediaType: "video",
+          durationMs: 5_000,
+          motionClip: LIVE_PHOTO_ITEM.motion_clip,
+          label: "普通视频",
+        },
+      });
+      expect(within(videoC).queryByTestId("live-photo-badge")).toBeNull();
+      expect(within(videoC).getByTestId("video-duration-badge")).toBeTruthy();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // 反证：若 PhotoViewer 未渲染 LIVE 开关、点击后未静音播放动态片段，或普通照片误显示 LIVE 开关 ⇒ 本条红。
+  it("PhotoViewer 对含 motion_clip 的照片展示 LIVE 开关并支持原位静音播放与停止；普通照片零改动", async () => {
+    const resolveMotionClipSrc = vi.fn(async (_item, clip) => `http://127.0.0.1:4321/clip/${clip.blob_hash}`);
+    const view = renderVideoViewer({
+      item: MOTION_PHOTO_ITEM,
+      list: [MOTION_PHOTO_ITEM, PHOTO_ITEM],
+      resolveMotionClipSrc,
+    });
+    const dialog = await screen.findByRole("dialog");
+
+    const liveBtn = within(dialog).getByTestId("photo-viewer-live-toggle");
+    expect(liveBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(liveBtn.textContent).toContain("LIVE");
+    expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
+
+    // 点击 LIVE 开关 → 经可注入解析器拿到片段并原位静音播放
+    await fireEvent.click(liveBtn);
+    expect(resolveMotionClipSrc).toHaveBeenCalledWith(
+      MOTION_PHOTO_ITEM,
+      MOTION_PHOTO_ITEM.motion_clip,
+      expect.any(Object),
+    );
+    const motionVideo = await waitFor(() => {
+      const el = within(dialog).queryByTestId("motion-clip-video");
+      expect(el).not.toBeNull();
+      return el;
+    });
+    expect(motionVideo.getAttribute("src")).toBe(`http://127.0.0.1:4321/clip/${MOTION_PHOTO_ITEM.hash}`);
+    expect(motionVideo.muted).toBe(true);
+    expect(motionVideo.hasAttribute("controls")).toBe(false);
+    expect(liveBtn.getAttribute("aria-pressed")).toBe("true");
+
+    const results = await axe.run(dialog, {
+      preload: false,
+      runOnly: {
+        type: "tag",
+        values: ["wcag2a", "wcag2aa", "wcag21aa", "wcag22aa", "best-practice"],
+      },
+      rules: { "color-contrast": { enabled: false } },
+    });
+    expect(results.violations.map((v) => `${v.id}: ${v.help}`)).toEqual([]);
+
+    // 播放结束（ended）后回到静图
+    await fireEvent.ended(motionVideo);
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
+      expect(liveBtn.getAttribute("aria-pressed")).toBe("false");
+    });
+
+    // 再次点击 LIVE 复用已解析地址播放，再点一次停止
+    await fireEvent.click(liveBtn);
+    expect(await within(dialog).findByTestId("motion-clip-video")).toBeTruthy();
+    expect(resolveMotionClipSrc).toHaveBeenCalledTimes(1);
+    await fireEvent.click(liveBtn);
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
+    });
+
+    // 切换到普通静图：不显示 LIVE 开关
+    await view.rerender({
+      item: PHOTO_ITEM,
+      list: [MOTION_PHOTO_ITEM, PHOTO_ITEM],
+      devices: [{ node_id: devA, name: "客厅手机" }],
+      suspended: false,
+      call: view.call,
+      invoke: view.invoke,
+      convertFileSrc: (file, proto = "asset") => `${proto}://localhost/${file}`,
+      photoName: (it) => (it ? `clip-${it.hash.slice(0, 6)}` : ""),
+      formatExactTime: () => "2026-12-02 20:00",
+      onClose: view.onClose,
+      onSelectItem: view.onSelectItem,
+      resolveMotionClipSrc,
+    });
+    expect(within(dialog).queryByTestId("photo-viewer-live-toggle")).toBeNull();
+  });
+
+  it("live_photo 默认走 allow_media_scope(blob_hash) 播放；不可用时保留静图并给出轻提示", async () => {
+    const view = renderVideoViewer({
+      item: LIVE_PHOTO_ITEM,
+      list: [LIVE_PHOTO_ITEM, MOTION_PHOTO_ITEM],
+    });
+    const dialog = await screen.findByRole("dialog");
+
+    await fireEvent.click(within(dialog).getByTestId("photo-viewer-live-toggle"));
+    await waitFor(() => {
+      expect(view.invoke).toHaveBeenCalledWith("allow_media_scope", { hash: movHash });
+      const el = within(dialog).queryByTestId("motion-clip-video");
+      expect(el).not.toBeNull();
+      expect(el.getAttribute("src")).toBe(`asset://localhost//library/originals/${movHash}.mp4`);
+      expect(el.muted).toBe(true);
+    });
+
+    // 切到未注入 Range 解析器的 motion_photo，点击 LIVE 不崩溃，保持静图并展示轻提示
+    await view.rerender({
+      item: MOTION_PHOTO_ITEM,
+      list: [LIVE_PHOTO_ITEM, MOTION_PHOTO_ITEM],
+      devices: [{ node_id: devA, name: "客厅手机" }],
+      suspended: false,
+      call: view.call,
+      invoke: view.invoke,
+      convertFileSrc: (file, proto = "asset") => `${proto}://localhost/${file}`,
+      photoName: (it) => (it ? `clip-${it.hash.slice(0, 6)}` : ""),
+      formatExactTime: () => "2026-12-02 20:00",
+      onClose: view.onClose,
+      onSelectItem: view.onSelectItem,
+    });
+    await fireEvent.click(within(dialog).getByTestId("photo-viewer-live-toggle"));
+    expect(await within(dialog).findByTestId("motion-clip-guidance")).toBeTruthy();
+    expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
   });
 });
