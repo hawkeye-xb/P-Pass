@@ -36,6 +36,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-11-28 | [桌面端注册只读缩略图自定义协议 `ppf-thumb` 并放行 CSP `img-src`](2026-11-28-desktop-thumb-protocol.md) | 已采纳 |
 | 2026-11-30 | [0.13 M1 终局底座技术方案（数据表、重复归属、1440 预览与公共相册权限）](2026-11-30-013-m1-foundation.md) | 已采纳 |
 | 2026-12-01 | [iOS 后台上传增强核心技术方案（夜间插电双通道与 iOS 26 `BGContinuedProcessingTask`）](2026-12-01-ios-background-continued-and-nightly-tasks.md) | 已采纳 |
+| 2026-12-03 | [0.13 M2.5 视频边下边播、三桶缓存补齐与统一动态照片技术方案](2026-12-03-m25-video-streaming-and-motion-photos.md) | 已采纳 |
 
 ## 写法
 
