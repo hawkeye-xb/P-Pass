@@ -41,6 +41,7 @@
   import PhotoTile from "./lib/PhotoTile.svelte";
   import PhotoAlbums from "./lib/PhotoAlbums.svelte";
   import PhotoViewer from "./lib/PhotoViewer.svelte";
+  import { resolveMotionClipProtocolSrc } from "./lib/viewerVideo.js";
   import AddToAlbumDialog from "./lib/AddToAlbumDialog.svelte";
   import { Button } from "$lib/components/ui/button";
   import { Card } from "$lib/components/ui/card";
@@ -2402,6 +2403,7 @@
       {call}
       {invoke}
       {convertFileSrc}
+      resolveMotionClipSrc={resolveMotionClipProtocolSrc}
       {photoName}
       formatExactTime={exactTime}
       onClose={closePhotoViewer}

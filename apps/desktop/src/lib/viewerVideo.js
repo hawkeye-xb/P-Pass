@@ -2,6 +2,72 @@
 // 失败时回退 thumb.get 缩略图，全程通过 isCancelled 防止旧请求覆盖。
 import { normalizeMotionClip } from "./mediaMeta.js";
 
+const HASH_64_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * 构造只读自定义协议 `ppf-motion` 的原位切片流式 URL（跨端由 Tauri `convertFileSrc` 决定 scheme）。
+ * 参数不合法或返回值不是 `ppf-motion` 协议源时返回 `null`。
+ *
+ * @param {Function | null | undefined} convertFileSrc
+ * @param {unknown} motionClip
+ * @returns {string | null}
+ */
+export function directMotionUrl(convertFileSrc, motionClip) {
+  if (typeof convertFileSrc !== "function") return null;
+  const clip = normalizeMotionClip(motionClip);
+  if (!clip) return null;
+  if (!HASH_64_HEX.test(clip.blob_hash)) return null;
+  if (!Number.isSafeInteger(clip.offset) || clip.offset < 0) return null;
+  if (!Number.isSafeInteger(clip.length) || clip.length <= 0) return null;
+  if (!Number.isSafeInteger(clip.offset + clip.length)) return null;
+  let url;
+  try {
+    url = convertFileSrc(`${clip.blob_hash}.${clip.offset}.${clip.length}.mp4`, "ppf-motion");
+  } catch {
+    return null;
+  }
+  if (typeof url !== "string") return null;
+  if (
+    url.startsWith("ppf-motion://") ||
+    url.startsWith("http://ppf-motion.localhost/") ||
+    url.startsWith("https://ppf-motion.localhost/")
+  ) {
+    return url;
+  }
+  return null;
+}
+
+/**
+ * 桌面端 `PhotoViewer` 默认注入的动态照片地址解析器：
+ * 优先走 `ppf-motion` 协议原位切片（统一覆盖 `live_photo` `offset === 0` 与 `motion_photo` `offset > 0`）；
+ * 若外部仅提供旧式 `asset` 单参 `convertFileSrc`，对 `live_photo` 兜底走 `allow_media_scope`。
+ *
+ * @param {object | null | undefined} _item
+ * @param {unknown} motionClip
+ * @param {{ invoke?: Function, convertFileSrc?: Function, isCancelled?: () => boolean }} [deps]
+ * @returns {Promise<string | { src: string, path: string | null } | null>}
+ */
+export async function resolveMotionClipProtocolSrc(_item, motionClip, deps) {
+  const { invoke, convertFileSrc, isCancelled } = deps ?? {};
+  const clip = normalizeMotionClip(motionClip);
+  if (!clip) return null;
+  const direct = directMotionUrl(convertFileSrc, clip);
+  if (direct) return direct;
+  if (
+    clip.kind === "live_photo" &&
+    clip.offset === 0 &&
+    typeof invoke === "function" &&
+    typeof convertFileSrc === "function"
+  ) {
+    const canon = await invoke("allow_media_scope", { hash: clip.blob_hash });
+    if (isCancelled?.()) return null;
+    if (typeof canon === "string" && canon.trim()) {
+      return { src: convertFileSrc(canon), path: canon };
+    }
+  }
+  return null;
+}
+
 export const VIDEO_ERROR_KIND = Object.freeze({
   UNSUPPORTED_CODEC: "unsupported_codec",
   NETWORK: "network",
