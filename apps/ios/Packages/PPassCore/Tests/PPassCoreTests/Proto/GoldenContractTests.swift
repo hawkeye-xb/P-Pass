@@ -68,6 +68,10 @@ final class GoldenContractTests: XCTestCase {
         "snapshots__reasons_registry": roundtrip([RespError].self),
         // 连接层关闭码注册表（取值核对见 DesktopCloseCodesContractTests）
         "snapshots__close_codes_registry": roundtrip([CloseCodeEntry].self),
+        // M2.5 协议扩展
+        "snapshots__asset_meta_motion_clip": roundtrip(TimelinePage.self),
+        "snapshots__flow_fetch_request_pair_meta": roundtrip(FlowFetchRequest.self),
+        "snapshots__hello_m25_capabilities": roundtrip(Hello.self),
     ]
 
     /// decode → encode，并确认再 decode 一次与第一次相等（往返稳定）。

@@ -881,8 +881,16 @@ async fn run() -> anyhow::Result<()> {
 
     // One blob store handle, shared by backup (pulls) and query
     // (tickets); also serves fetches through the listen loop (T-033).
+    // Uses TryReference (`Blobs::push`) + bounded playback tag GC so `.ppf/blobs`
+    // only stores ephemeral outboards and never duplicates `originals/`.
     let blobs = std::sync::Arc::new(
-        transport::Blobs::open_split(&transport, &layout.blobs_db(), &layout.blobs_data()).await?,
+        transport::Blobs::open_split_with_playback_gc(
+            &transport,
+            &layout.blobs_db(),
+            &layout.blobs_data(),
+            transport::PlaybackGcConfig::default(),
+        )
+        .await?,
     );
     // #546: the blobs data plane passes the same authz gate as ctrl /
     // upload / download — per connection and per request, device row read

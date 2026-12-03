@@ -114,6 +114,9 @@ class GoldenDriftTest {
     @Test fun backupCommitGen() =
         check("snapshots__backup_commit_with_generation", BackupCommit.serializer())
     @Test fun diagStatus() = check("snapshots__diag_status", DiagStatus.serializer())
+    @Test fun assetMetaMotionClip() = check("snapshots__asset_meta_motion_clip", TimelinePage.serializer())
+    @Test fun flowFetchRequestPairMeta() = check("snapshots__flow_fetch_request_pair_meta", FlowFetchRequest.serializer())
+    @Test fun helloM25Capabilities() = check("snapshots__hello_m25_capabilities", Hello.serializer())
     @Test fun flowSupersedeRequest() = check("snapshots__flow_supersede_request", FlowSupersedeRequest.serializer())
     @Test fun flowSupersedeReplaced() = check("snapshots__flow_supersede_reply_replaced", FlowSupersedeReply.serializer())
     @Test fun flowSupersedeRefused() = check("snapshots__flow_supersede_reply_refused", FlowSupersedeReply.serializer())
@@ -257,6 +260,9 @@ class GoldenDriftTest {
             "snapshots__resp_err_v1_shim_flow", "snapshots__resp_err_v1_shim_pair",
             "snapshots__flow_failed_push", "snapshots__reasons_registry",
             "snapshots__close_codes_registry",
+            "snapshots__asset_meta_motion_clip",
+            "snapshots__flow_fetch_request_pair_meta",
+            "snapshots__hello_m25_capabilities",
         )
         val onDisk = snapshotsDir.listFiles()!!
             .map { it.name.removeSuffix(".snap") }
@@ -265,5 +271,28 @@ class GoldenDriftTest {
             .filterNot { it.endsWith("_hex") }
             .toSet()
         assertEquals("snapshot coverage drifted", onDisk, covered)
+    }
+
+    @Test
+    fun motionClipAndFlowPairBackwardCompatAndUnknownFields() {
+        val legacyAsset = ProtoJson.decodeFromString(
+            AssetMeta.serializer(),
+            """{"hash":"aa","taken_at":1,"media_type":"image/jpeg","width":10,"height":10,"bytes":5,"future":123}""",
+        )
+        assertEquals(null, legacyAsset.motionClip)
+        val unknownClip = ProtoJson.decodeFromString(
+            AssetMeta.serializer(),
+            """{"hash":"aa","taken_at":1,"media_type":"image/jpeg","width":10,"height":10,"bytes":5,"motion_clip":{"blob_hash":"bb","length":42,"kind":"motion_photo","future":"v"}}""",
+        )
+        assertEquals(MotionClip(blobHash = "bb", offset = 0L, length = 42L, kind = "motion_photo"), unknownClip.motionClip)
+
+        val legacyFlow = ProtoJson.decodeFromString(
+            FlowFetchRequest.serializer(),
+            """{"queue_sequence":1,"pairing_id":"p","lease_token":"l","content_hash":"h","file_name":"a.jpg","media_type":"image/jpeg","provider":"pr"}""",
+        )
+        assertEquals(null, legacyFlow.pairKind)
+        assertEquals(null, legacyFlow.pairPrimaryHash)
+        assertEquals("video.range.v1", VIDEO_RANGE_CAPABILITY)
+        assertEquals("livephoto.v1", LIVEPHOTO_CAPABILITY)
     }
 }

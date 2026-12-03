@@ -389,6 +389,23 @@ pub struct AssetMeta {
     /// Role within the pair (`"primary"` or `"companion"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_role: Option<String>,
+    /// Embedded or companion motion-video reference for Live Photos and Motion Photos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_clip: Option<MotionClip>,
+}
+
+/// Embedded or companion motion-video reference attached to a Live Photo / Motion Photo [`AssetMeta`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MotionClip {
+    /// BLAKE3 hex hash of the blob holding the motion clip.
+    pub blob_hash: String,
+    /// Byte offset inside `blob_hash` (`0` for standalone Live Photo companion videos).
+    #[serde(default)]
+    pub offset: u64,
+    /// Byte length of the playable motion stream.
+    pub length: u64,
+    /// Pairing kind (`"live_photo"` or `"motion_photo"`).
+    pub kind: String,
 }
 
 // ── Thumbnail ───────────────────────────────────────
@@ -528,6 +545,12 @@ pub struct FlowFetchRequest {
     /// Reserved role within the pair group (`"primary"` or `"companion"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_role: Option<String>,
+    /// Pair kind (`"live_photo"` or `"motion_photo"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_kind: Option<String>,
+    /// BLAKE3 hex hash of the paired primary asset (when uploading a companion video).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_primary_hash: Option<String>,
 }
 
 /// #1272: the origin of one [`FlowFetchRequest`]. Unknown values decode as [`Self::Auto`] so a
@@ -1042,6 +1065,10 @@ pub mod capabilities {
     pub const THUMB_1440_V1: &str = "thumb.1440.v1";
     /// Virtual albums RPCs (`album.*`) and `albums.changed` push events.
     pub const ALBUMS_V1: &str = "albums.v1";
+    /// Range-seeking verified video streaming (`VideoRangeStream` / `asset.blob_ticket`).
+    pub const VIDEO_RANGE_V1: &str = "video.range.v1";
+    /// Live Photo / Motion Photo companion & embedded clip metadata (`MotionClip`, `pair_*`).
+    pub const LIVEPHOTO_V1: &str = "livephoto.v1";
 }
 
 /// Well-known push event names shared between QUIC subscriptions and Desktop IPC.
@@ -1473,6 +1500,7 @@ mod tests {
         assert!(!json.contains("source_count"));
         assert!(!json.contains("pair_id"));
         assert!(!json.contains("pair_role"));
+        assert!(!json.contains("motion_clip"));
         assert_eq!(serde_json::from_str::<AssetMeta>(&json).unwrap(), current);
 
         let old = r#"{"hash":"abcdef1234567890","taken_at":1690000000,"media_type":"photo","width":4032,"height":3024,"bytes":3500000}"#;
@@ -1483,6 +1511,7 @@ mod tests {
         assert_eq!(parsed.source_count, None);
         assert_eq!(parsed.pair_id, None);
         assert_eq!(parsed.pair_role, None);
+        assert_eq!(parsed.motion_clip, None);
     }
 
     #[test]
@@ -1540,6 +1569,12 @@ mod tests {
             source_count: Some(2),
             pair_id: Some("pair-1".into()),
             pair_role: Some("primary".into()),
+            motion_clip: Some(MotionClip {
+                blob_hash: "cc".repeat(32),
+                offset: 3_500_000,
+                length: 1_250_000,
+                kind: "motion_photo".into(),
+            }),
         };
         assert_eq!(
             serde_json::from_str::<AssetMeta>(&serde_json::to_string(&rich).unwrap()).unwrap(),
@@ -1555,17 +1590,23 @@ mod tests {
         assert_eq!(legacy_flow.source_kind, None);
         assert_eq!(legacy_flow.pair_group_id, None);
         assert_eq!(legacy_flow.pair_role, None);
+        assert_eq!(legacy_flow.pair_kind, None);
+        assert_eq!(legacy_flow.pair_primary_hash, None);
         let legacy_flow_json = serde_json::to_string(&legacy_flow).unwrap();
         assert!(!legacy_flow_json.contains("source_album"));
         assert!(!legacy_flow_json.contains("source_kind"));
         assert!(!legacy_flow_json.contains("pair_group_id"));
         assert!(!legacy_flow_json.contains("pair_role"));
+        assert!(!legacy_flow_json.contains("pair_kind"));
+        assert!(!legacy_flow_json.contains("pair_primary_hash"));
 
         let extended_flow = FlowFetchRequest {
             source_album: Some("Camera".into()),
             source_kind: Some("library".into()),
             pair_group_id: Some("pg-1".into()),
             pair_role: Some("companion".into()),
+            pair_kind: Some("live_photo".into()),
+            pair_primary_hash: Some("dd".repeat(32)),
             ..legacy_flow
         };
         assert_eq!(
@@ -1575,6 +1616,13 @@ mod tests {
             .unwrap(),
             extended_flow
         );
+
+        // Unknown fields in MotionClip, AssetMeta, and FlowFetchRequest are tolerated.
+        let with_unknown = r#"{"hash":"aa","taken_at":1,"media_type":"image/heic","width":10,"height":10,"bytes":5,"motion_clip":{"blob_hash":"bb","length":100,"kind":"live_photo","future_codec":"hevc"},"future_asset_field":true}"#;
+        let parsed_meta: AssetMeta = serde_json::from_str(with_unknown).unwrap();
+        let clip = parsed_meta.motion_clip.expect("motion_clip decoded");
+        assert_eq!(clip.offset, 0);
+        assert_eq!(clip.kind, "live_photo");
 
         // Album RPC payloads roundtrip.
         let summary = AlbumSummary {

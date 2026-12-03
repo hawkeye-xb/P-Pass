@@ -12,7 +12,7 @@
 //! A daemon that serves both planes (ctrl + blobs) moves its ctrl accept
 //! loop into the same Router at T-030 — an endpoint has one accept queue.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+use iroh_blobs::api::blobs::{AddPathOptions, ImportMode};
+use iroh_blobs::api::TempTag;
 use iroh_blobs::provider::events::{
     AbortReason, ConnectMode, EventMask, EventResult, EventSender, ObserveMode, ProviderMessage,
     RequestMode, ThrottleMode,
@@ -28,7 +30,7 @@ use iroh_blobs::provider::events::{
 use iroh_blobs::store::fs::{options::Options, FsStore};
 use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
 use iroh_blobs::ticket::BlobTicket;
-use iroh_blobs::{BlobFormat, BlobsProtocol, Hash};
+use iroh_blobs::{BlobFormat, BlobsProtocol, Hash, HashAndFormat};
 
 use crate::iroh_impl::{IrohTransport, PeerAddr};
 use crate::{NodeId, Result, TransportError};
@@ -207,6 +209,130 @@ async fn request_verdict(
     Err(AbortReason::Permission)
 }
 
+/// Default interval between periodic GC sweeps on the playback/backup blob store.
+pub const DEFAULT_PLAYBACK_GC_INTERVAL: Duration = Duration::from_secs(60);
+/// Default idle lifetime of a transient playback `TempTag` retained by [`Blobs::push`].
+pub const DEFAULT_PLAYBACK_TAG_TTL: Duration = Duration::from_secs(10 * 60);
+/// Default maximum number of concurrently retained transient playback `TempTag`s.
+pub const DEFAULT_PLAYBACK_MAX_TAGS: usize = 64;
+/// Default maximum total estimated outboard bytes retained by transient playback tags (128 MiB).
+pub const DEFAULT_PLAYBACK_MAX_OUTBOARD_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Bounded retention and periodic GC settings for transient playback tags
+/// created by [`Blobs::push`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackGcConfig {
+    pub gc_interval: Duration,
+    pub tag_ttl: Duration,
+    pub max_tags: usize,
+    pub max_outboard_bytes: u64,
+}
+
+impl Default for PlaybackGcConfig {
+    fn default() -> Self {
+        Self {
+            gc_interval: DEFAULT_PLAYBACK_GC_INTERVAL,
+            tag_ttl: DEFAULT_PLAYBACK_TAG_TTL,
+            max_tags: DEFAULT_PLAYBACK_MAX_TAGS,
+            max_outboard_bytes: DEFAULT_PLAYBACK_MAX_OUTBOARD_BYTES,
+        }
+    }
+}
+
+struct PlaybackTagEntry {
+    hash: [u8; 32],
+    _tag: TempTag,
+    outboard_bytes: u64,
+    last_used_at: tokio::time::Instant,
+}
+
+struct PlaybackTagPool {
+    config: PlaybackGcConfig,
+    entries: Mutex<VecDeque<PlaybackTagEntry>>,
+}
+
+impl PlaybackTagPool {
+    fn new(config: PlaybackGcConfig) -> Self {
+        Self {
+            config,
+            entries: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    fn estimated_outboard_bytes(file_bytes: u64) -> u64 {
+        if file_bytes <= GROUP_BYTES {
+            0
+        } else {
+            (file_bytes.div_ceil(GROUP_BYTES) - 1) * 64
+        }
+    }
+
+    fn prune_expired_locked(
+        entries: &mut VecDeque<PlaybackTagEntry>,
+        ttl: Duration,
+        now: tokio::time::Instant,
+    ) -> usize {
+        let before = entries.len();
+        entries.retain(|entry| now.saturating_duration_since(entry.last_used_at) < ttl);
+        before.saturating_sub(entries.len())
+    }
+
+    fn retain(&self, hash: [u8; 32], tag: TempTag, file_bytes: u64) {
+        let now = tokio::time::Instant::now();
+        let mut entries = self.entries.lock().expect("playback tag pool lock");
+        Self::prune_expired_locked(&mut entries, self.config.tag_ttl, now);
+        entries.retain(|entry| entry.hash != hash);
+        if self.config.max_tags == 0 {
+            return;
+        }
+        let outboard_bytes = Self::estimated_outboard_bytes(file_bytes);
+        entries.push_back(PlaybackTagEntry {
+            hash,
+            _tag: tag,
+            outboard_bytes,
+            last_used_at: now,
+        });
+        let mut total_outboard: u64 = entries.iter().map(|entry| entry.outboard_bytes).sum();
+        while entries.len() > 1
+            && (entries.len() > self.config.max_tags
+                || total_outboard > self.config.max_outboard_bytes)
+        {
+            if let Some(evicted) = entries.pop_front() {
+                total_outboard = total_outboard.saturating_sub(evicted.outboard_bytes);
+            }
+        }
+    }
+
+    fn prune_expired(&self) -> usize {
+        let now = tokio::time::Instant::now();
+        let mut entries = self.entries.lock().expect("playback tag pool lock");
+        Self::prune_expired_locked(&mut entries, self.config.tag_ttl, now)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.lock().expect("playback tag pool lock").len()
+    }
+
+    fn total_outboard_bytes(&self) -> u64 {
+        self.entries
+            .lock()
+            .expect("playback tag pool lock")
+            .iter()
+            .map(|entry| entry.outboard_bytes)
+            .sum()
+    }
+
+    fn clear(&self) {
+        self.entries.lock().expect("playback tag pool lock").clear();
+    }
+}
+
+/// Keeps a blob alive in the store against periodic GC while an active
+/// transfer (`backup` fetch + export) is in progress.
+pub struct BlobHold {
+    _tag: TempTag,
+}
+
 /// Blob store + optional serving router for one endpoint.
 ///
 /// The store directory holds both complete blobs and partial downloads —
@@ -216,9 +342,32 @@ pub struct Blobs {
     transport: IrohTransport,
     /// Present while serving; dropped (with shutdown) in [`Self::close`].
     router: Option<Router>,
+    playback_tags: Arc<PlaybackTagPool>,
 }
 
 impl Blobs {
+    async fn load_store(
+        transport: &IrohTransport,
+        db_path: &Path,
+        data_root: &Path,
+        gc: Option<GcConfig>,
+        playback_tags: Arc<PlaybackTagPool>,
+    ) -> Result<Self> {
+        let mut options = Options::new(data_root);
+        options.gc = gc;
+        let store = FsStore::load_with_opts(db_path.to_path_buf(), options)
+            .await
+            .map_err(|e| {
+                TransportError::Io(format!("blob store {db_path:?} / {data_root:?}: {e}"))
+            })?;
+        Ok(Self {
+            store,
+            transport: transport.clone(),
+            router: None,
+            playback_tags,
+        })
+    }
+
     /// Open (or create) the blob store at `store_dir` for this endpoint.
     pub async fn open(transport: &IrohTransport, store_dir: &Path) -> Result<Self> {
         Self::open_split(transport, &store_dir.join("blobs.db"), store_dir).await
@@ -233,16 +382,42 @@ impl Blobs {
         db_path: &Path,
         data_root: &Path,
     ) -> Result<Self> {
-        let store = FsStore::load_with_opts(db_path.to_path_buf(), Options::new(data_root))
+        let playback_tags = Arc::new(PlaybackTagPool::new(PlaybackGcConfig::default()));
+        Self::load_store(transport, db_path, data_root, None, playback_tags).await
+    }
+
+    /// Open a blob store with bounded transient playback tag retention and periodic GC.
+    ///
+    /// Expired playback `TempTag`s from [`Self::push`] are pruned before each GC run so their
+    /// outboard `.obao4` files and metadata entries are reclaimed without touching referenced
+    /// files in `originals/`.
+    pub async fn open_with_playback_gc(
+        transport: &IrohTransport,
+        store_dir: &Path,
+        config: PlaybackGcConfig,
+    ) -> Result<Self> {
+        Self::open_split_with_playback_gc(transport, &store_dir.join("blobs.db"), store_dir, config)
             .await
-            .map_err(|e| {
-                TransportError::Io(format!("blob store {db_path:?} / {data_root:?}: {e}"))
-            })?;
-        Ok(Self {
-            store,
-            transport: transport.clone(),
-            router: None,
-        })
+    }
+
+    /// [`Self::open_with_playback_gc`] with the metadata database apart from the data.
+    pub async fn open_split_with_playback_gc(
+        transport: &IrohTransport,
+        db_path: &Path,
+        data_root: &Path,
+        config: PlaybackGcConfig,
+    ) -> Result<Self> {
+        let playback_tags = Arc::new(PlaybackTagPool::new(config));
+        let tags_for_gc = Arc::clone(&playback_tags);
+        let callback: ProtectCb = Arc::new(move |_live| {
+            tags_for_gc.prune_expired();
+            Box::pin(async move { ProtectOutcome::Continue })
+        });
+        let gc = Some(GcConfig {
+            interval: config.gc_interval,
+            add_protected: Some(callback),
+        });
+        Self::load_store(transport, db_path, data_root, gc, playback_tags).await
     }
 
     /// Open a blob store with periodic iroh GC. `protected_hashes` is queried
@@ -286,8 +461,11 @@ impl Blobs {
             + Sync
             + 'static,
     {
+        let playback_tags = Arc::new(PlaybackTagPool::new(PlaybackGcConfig::default()));
+        let tags_for_gc = Arc::clone(&playback_tags);
         let protected_hashes = Arc::new(protected_hashes);
         let callback: ProtectCb = Arc::new(move |live| {
+            tags_for_gc.prune_expired();
             let protected_hashes = Arc::clone(&protected_hashes);
             let query = tokio::spawn(async move { protected_hashes().await });
             Box::pin(async move {
@@ -311,21 +489,11 @@ impl Blobs {
                 }
             })
         });
-        let mut options = Options::new(data_root);
-        options.gc = Some(GcConfig {
+        let gc = Some(GcConfig {
             interval,
             add_protected: Some(callback),
         });
-        let store = FsStore::load_with_opts(db_path.to_path_buf(), options)
-            .await
-            .map_err(|e| {
-                TransportError::Io(format!("blob store {db_path:?} / {data_root:?}: {e}"))
-            })?;
-        Ok(Self {
-            store,
-            transport: transport.clone(),
-            router: None,
-        })
+        Self::load_store(transport, db_path, data_root, gc, playback_tags).await
     }
 
     /// Start answering fetch requests on [`crate::ALPN_BLOBS`], as the
@@ -363,24 +531,81 @@ impl Blobs {
             .set_blobs_handler(GatedBlobs::new(&self.store, gate));
     }
 
-    /// Import `path` into the store and return a ticket a peer can pull
-    /// with. `hash` is the caller's BLAKE3 of the file (core-index already
-    /// computed it) — a mismatch means the file changed underneath us and
-    /// is an error, not a silent re-key.
+    /// Reference `path` in-place via `ImportMode::TryReference` and return a
+    /// ticket a peer can pull or range-stream with.
+    ///
+    /// Preserves the 1x disk invariant: `path` (e.g. under `originals/`) is
+    /// never copied into the blob store — only the BLAKE3 outboard (`.obao4`)
+    /// is stored, guarded by a bounded transient [`TempTag`] pool so periodic
+    /// GC reclaims outboards after playback stops. `hash` is the caller's
+    /// BLAKE3 of the file (core-index already computed it) — a mismatch means
+    /// the file changed underneath us and is an error, not a silent re-key.
     pub async fn push(&self, hash: [u8; 32], path: &Path) -> Result<String> {
+        let abs_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::fs::canonicalize(path)
+                .map_err(|e| TransportError::Io(format!("resolve {path:?}: {e}")))?
+        };
+        let file_bytes = tokio::fs::metadata(&abs_path)
+            .await
+            .map_err(|e| TransportError::Io(format!("stat {abs_path:?}: {e}")))?
+            .len();
         let tag = self
             .store
             .blobs()
-            .add_path(path)
+            .add_path_with_opts(AddPathOptions {
+                path: abs_path.clone(),
+                mode: ImportMode::TryReference,
+                format: BlobFormat::Raw,
+            })
+            .temp_tag()
             .await
-            .map_err(|e| TransportError::Io(format!("import {path:?}: {e}")))?;
-        if tag.hash != Hash::from_bytes(hash) {
+            .map_err(|e| TransportError::Io(format!("import {abs_path:?}: {e}")))?;
+        let imported = tag.hash();
+        if imported != Hash::from_bytes(hash) {
             return Err(TransportError::Io(format!(
-                "content of {path:?} no longer matches its index hash (file changed?)"
+                "content of {abs_path:?} no longer matches its index hash (file changed?)"
             )));
         }
-        let ticket = BlobTicket::new(self.transport.endpoint().addr(), tag.hash, BlobFormat::Raw);
+        self.playback_tags.retain(hash, tag, file_bytes);
+        let ticket = BlobTicket::new(
+            self.transport.local_addr().into_endpoint_addr(),
+            imported,
+            BlobFormat::Raw,
+        );
         Ok(ticket.to_string())
+    }
+
+    /// Acquire a temporary tag keeping `hash` protected from periodic GC while
+    /// an active transfer (`backup` fetch + export) uses this store.
+    pub async fn hold_temp_tag(&self, hash: [u8; 32]) -> Result<BlobHold> {
+        let h = Hash::from_bytes(hash);
+        let tag = self
+            .store
+            .tags()
+            .temp_tag(HashAndFormat {
+                hash: h,
+                format: BlobFormat::Raw,
+            })
+            .await
+            .map_err(|e| TransportError::Io(format!("hold temp tag {h}: {e}")))?;
+        Ok(BlobHold { _tag: tag })
+    }
+
+    /// Number of transient playback tags currently retained by this store.
+    pub fn playback_tag_count(&self) -> usize {
+        self.playback_tags.len()
+    }
+
+    /// Total estimated outboard bytes across currently retained transient playback tags.
+    pub fn playback_outboard_bytes(&self) -> u64 {
+        self.playback_tags.total_outboard_bytes()
+    }
+
+    /// Drop all retained transient playback tags immediately so the next GC run reclaims them.
+    pub fn clear_playback_tags(&self) {
+        self.playback_tags.clear();
     }
 
     /// Fetch the blob a ticket points at and export it to `dest`.
@@ -743,12 +968,12 @@ impl Blobs {
 
 /// #851: iroh-blobs verifies in 16 KiB chunk groups (`IROH_BLOCK_SIZE`); ranged requests are
 /// widened to whole groups so every piece we export is a complete, verified group.
-const GROUP_BYTES: u64 = 16 * 1024;
+pub(crate) const GROUP_BYTES: u64 = 16 * 1024;
 
 /// NET-29 (#467) byte-stall watchdog shared by the full and the ranged fetch: fails once
 /// `byte_stall` passes without a single payload-byte progress event, and closes the blobs
 /// connection so the next attempt redials.
-async fn drive_with_stall(
+pub(crate) async fn drive_with_stall(
     progress: iroh_blobs::api::remote::GetProgress,
     conn: &Connection,
     peer: crate::NodeId,
@@ -874,5 +1099,240 @@ mod pull_observed_tests {
         );
         assert_eq!(*seen.last().unwrap(), data.len() as u64);
         rx.close().await;
+    }
+}
+
+#[cfg(test)]
+mod try_reference_and_gc_tests {
+    use super::*;
+    use crate::{IrohTransport, TransportConfig};
+    use std::io::{BufWriter, Write};
+    use std::process::Command;
+
+    #[allow(clippy::disallowed_methods)]
+    fn du_kib(dir: &Path) -> u64 {
+        let out = Command::new("du")
+            .arg("-sk")
+            .arg(dir)
+            .output()
+            .expect("run du -sk");
+        assert!(
+            out.status.success(),
+            "du -sk failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        text.split_whitespace()
+            .next()
+            .and_then(|n| n.parse::<u64>().ok())
+            .expect("parse du -sk KiB")
+    }
+
+    fn walk_store_bytes(dir: &Path) -> (u64, u64) {
+        let mut data_bytes = 0u64;
+        let mut outboard_bytes = 0u64;
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(cur) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                    let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    if ext == "data" {
+                        data_bytes += len;
+                    } else if ext == "obao4" {
+                        outboard_bytes += len;
+                    }
+                }
+            }
+        }
+        (data_bytes, outboard_bytes)
+    }
+
+    fn write_non_sparse_file(path: &Path, total_bytes: u64, seed: u64) -> [u8; 32] {
+        let mut pattern = Vec::with_capacity(1024 * 1024);
+        let mut s = seed;
+        while pattern.len() < 1024 * 1024 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            pattern.extend_from_slice(&s.to_le_bytes());
+        }
+        let file = std::fs::File::create(path).expect("create test video");
+        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let mut hasher = blake3::Hasher::new();
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let chunk = usize::try_from(remaining.min(pattern.len() as u64)).expect("chunk");
+            writer.write_all(&pattern[..chunk]).expect("write chunk");
+            hasher.update(&pattern[..chunk]);
+            remaining -= chunk as u64;
+        }
+        writer.flush().expect("flush");
+        writer
+            .into_inner()
+            .expect("inner")
+            .sync_all()
+            .expect("sync");
+        *hasher.finalize().as_bytes()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_1gib_uses_try_reference_1x_disk_and_counter_proof_copy_grows_storage() {
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let originals = dir.path().join("originals");
+        std::fs::create_dir_all(&originals).unwrap();
+        let video_path = originals.join("clip_1gib.mp4");
+        let hash = write_non_sparse_file(&video_path, ONE_GIB, 0x5EED_2263_0000_0001);
+
+        let tp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        let ref_store_dir = dir.path().join("ref-blobs");
+        let blobs = Blobs::open(&tp, &ref_store_dir).await.unwrap();
+        let ticket = blobs.push(hash, &video_path).await.unwrap();
+        let (_, ticket_hash) = Blobs::parse_blob_ticket(&ticket).unwrap();
+        assert_eq!(ticket_hash, hash);
+        blobs.wait_idle().await;
+
+        let (ref_data_bytes, ref_outboard_bytes) = walk_store_bytes(&ref_store_dir);
+        let ref_kib = du_kib(&ref_store_dir);
+        assert_eq!(
+            ref_data_bytes, 0,
+            "TryReference must store zero copied .data payload bytes"
+        );
+        assert!(
+            ref_outboard_bytes > 0 && ref_outboard_bytes < 8 * 1024 * 1024,
+            "expected ~4 MiB .obao4 outboard for 1 GiB video, got {ref_outboard_bytes}"
+        );
+        assert!(
+            ref_kib < 32 * 1024,
+            "TryReference blob store du -sk must stay < 32 MiB, got {ref_kib} KiB"
+        );
+        blobs.close().await;
+
+        // Counter-proof: ImportMode::Copy duplicates the 1 GiB payload into `.data` inside blobs/.
+        let copy_store_dir = dir.path().join("copy-blobs");
+        let copy_store = FsStore::load(&copy_store_dir).await.unwrap();
+        let _tag = copy_store
+            .blobs()
+            .add_path_with_opts(AddPathOptions {
+                path: video_path.clone(),
+                mode: ImportMode::Copy,
+                format: BlobFormat::Raw,
+            })
+            .temp_tag()
+            .await
+            .unwrap();
+        let _ = copy_store.wait_idle().await;
+
+        let (copy_data_bytes, _) = walk_store_bytes(&copy_store_dir);
+        let copy_kib = du_kib(&copy_store_dir);
+        assert!(
+            copy_data_bytes >= ONE_GIB,
+            "counter-proof ImportMode::Copy must create >= 1 GiB payload copy in store (got {copy_data_bytes})"
+        );
+        assert!(
+            copy_kib >= ONE_GIB / 1024,
+            "counter-proof ImportMode::Copy du -sk must report >= 1 GiB growth (got {copy_kib} KiB)"
+        );
+        let _ = copy_store.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn push_bounded_playback_tags_and_ttl_gc_reclaim_outboards_without_deleting_originals() {
+        let dir = tempfile::tempdir().unwrap();
+        let originals = dir.path().join("originals");
+        std::fs::create_dir_all(&originals).unwrap();
+        let p1 = originals.join("v1.mp4");
+        let p2 = originals.join("v2.mp4");
+        let p3 = originals.join("v3.mp4");
+        let h1 = write_non_sparse_file(&p1, 512 * 1024, 0x11);
+        let h2 = write_non_sparse_file(&p2, 512 * 1024, 0x22);
+        let h3 = write_non_sparse_file(&p3, 512 * 1024, 0x33);
+
+        let tp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        let store_dir = dir.path().join("gc-blobs");
+        let blobs = Blobs::open_with_playback_gc(
+            &tp,
+            &store_dir,
+            PlaybackGcConfig {
+                gc_interval: Duration::from_millis(80),
+                tag_ttl: Duration::from_secs(60),
+                max_tags: 2,
+                max_outboard_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+
+        blobs.push(h1, &p1).await.unwrap();
+        blobs.push(h2, &p2).await.unwrap();
+        blobs.push(h3, &p3).await.unwrap();
+        assert_eq!(
+            blobs.playback_tag_count(),
+            2,
+            "max_tags=2 must evict oldest transient playback tag"
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if blobs.local_bytes(h1).await.unwrap() == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "GC did not reclaim evicted playback tag h1 in time"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(blobs.local_bytes(h2).await.unwrap() > 0);
+        assert!(blobs.local_bytes(h3).await.unwrap() > 0);
+        assert!(p1.exists(), "originals/v1.mp4 must never be removed by GC");
+        blobs.close().await;
+
+        // TTL expiry reclaims remaining playback tags and outboards.
+        let ttl_dir = dir.path().join("ttl-blobs");
+        let ttl_blobs = Blobs::open_with_playback_gc(
+            &tp,
+            &ttl_dir,
+            PlaybackGcConfig {
+                gc_interval: Duration::from_millis(80),
+                tag_ttl: Duration::from_millis(120),
+                max_tags: 8,
+                max_outboard_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        ttl_blobs.push(h1, &p1).await.unwrap();
+        let ttl_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if ttl_blobs.playback_tag_count() == 0 && ttl_blobs.local_bytes(h1).await.unwrap() == 0
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < ttl_deadline,
+                "TTL + periodic GC did not reclaim playback tag & outboard in time"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            p1.exists(),
+            "originals/v1.mp4 must stay intact after TTL GC"
+        );
+        ttl_blobs.close().await;
     }
 }

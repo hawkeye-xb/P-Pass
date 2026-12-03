@@ -1,0 +1,26 @@
+---
+source: crates/proto/tests/snapshots.rs
+expression: json
+---
+{
+  "items": [
+    {
+      "hash": "0303030303030303030303030303030303030303030303030303030303030303",
+      "taken_at": 1790243013000,
+      "media_type": "image/jpeg",
+      "width": 4032,
+      "height": 3024,
+      "bytes": 4200000,
+      "source_count": 1,
+      "pair_id": "pair-lp-1",
+      "pair_role": "primary",
+      "motion_clip": {
+        "blob_hash": "0404040404040404040404040404040404040404040404040404040404040404",
+        "offset": 0,
+        "length": 1850000,
+        "kind": "live_photo"
+      }
+    }
+  ],
+  "next": null
+}

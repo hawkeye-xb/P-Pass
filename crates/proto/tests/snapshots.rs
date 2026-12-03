@@ -665,3 +665,78 @@ fn close_codes_registry() {
         .collect();
     insta::assert_json_snapshot!(json);
 }
+
+#[test]
+fn snapshot_asset_meta_motion_clip() {
+    let page = TimelinePage {
+        items: vec![AssetMeta {
+            hash: "0303030303030303030303030303030303030303030303030303030303030303".into(),
+            taken_at: 1_790_243_013_000,
+            media_type: "image/jpeg".into(),
+            width: 4032,
+            height: 3024,
+            bytes: 4_200_000,
+            src_device: None,
+            duration_ms: None,
+            thumbhash: None,
+            source_count: Some(1),
+            pair_id: Some("pair-lp-1".into()),
+            pair_role: Some("primary".into()),
+            motion_clip: Some(MotionClip {
+                blob_hash: "0404040404040404040404040404040404040404040404040404040404040404"
+                    .into(),
+                offset: 0,
+                length: 1_850_000,
+                kind: "live_photo".into(),
+            }),
+        }],
+        next: None,
+    };
+    assert_roundtrip(&page);
+    snapshot_message("asset_meta_motion_clip", &page);
+}
+
+#[test]
+fn snapshot_flow_fetch_request_pair_meta() {
+    let fetch = FlowFetchRequest {
+        queue_sequence: 19,
+        pairing_id: "epoch-7".into(),
+        lease_token: "lease-pair".into(),
+        content_hash: "0505050505050505050505050505050505050505050505050505050505050505".into(),
+        file_name: "IMG_0019.MOV".into(),
+        media_type: "video/quicktime".into(),
+        provider: "peer-token".into(),
+        capture_at_ms: 1_790_243_013_123,
+        size_bytes: 1_850_000,
+        source: FlowItemSource::Auto,
+        source_album: Some("Recents".into()),
+        source_kind: Some("library".into()),
+        pair_group_id: Some("lp-group-19".into()),
+        pair_role: Some("companion".into()),
+        pair_kind: Some("live_photo".into()),
+        pair_primary_hash: Some(
+            "0303030303030303030303030303030303030303030303030303030303030303".into(),
+        ),
+    };
+    assert_roundtrip(&fetch);
+    snapshot_message("flow_fetch_request_pair_meta", &fetch);
+}
+
+#[test]
+fn snapshot_hello_m25_capabilities() {
+    let hello = Hello {
+        proto_ver: proto::PROTO_VER,
+        capabilities: vec![
+            "thumbnail.v1".into(),
+            proto::capabilities::THUMB_1440_V1.into(),
+            proto::capabilities::ALBUMS_V1.into(),
+            proto::capabilities::VIDEO_RANGE_V1.into(),
+            proto::capabilities::LIVEPHOTO_V1.into(),
+        ],
+        device_name: "Living Room Mac".into(),
+        pairing_id: Some("epoch-7".into()),
+        health: None,
+    };
+    assert_roundtrip(&hello);
+    snapshot_message("hello_m25_capabilities", &hello);
+}

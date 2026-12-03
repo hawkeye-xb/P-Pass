@@ -1,0 +1,16 @@
+---
+source: crates/proto/tests/snapshots.rs
+expression: json
+---
+{
+  "proto_ver": 3,
+  "capabilities": [
+    "thumbnail.v1",
+    "thumb.1440.v1",
+    "albums.v1",
+    "video.range.v1",
+    "livephoto.v1"
+  ],
+  "device_name": "Living Room Mac",
+  "pairing_id": "epoch-7"
+}

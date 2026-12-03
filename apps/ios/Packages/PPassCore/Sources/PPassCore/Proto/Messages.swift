@@ -449,6 +449,40 @@ public struct TimelinePage: Codable, Equatable, Sendable {
     }
 }
 
+public struct MotionClip: Codable, Equatable, Sendable {
+    public var blobHash: String
+    public var offset: UInt64
+    public var length: UInt64
+    public var kind: String
+
+    public init(blobHash: String = "", offset: UInt64 = 0, length: UInt64 = 0, kind: String = "") {
+        self.blobHash = blobHash
+        self.offset = offset
+        self.length = length
+        self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case blobHash = "blob_hash", offset, length, kind
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        blobHash = try c.value(.blobHash, default: "")
+        offset = try c.value(.offset, default: 0)
+        length = try c.value(.length, default: 0)
+        kind = try c.value(.kind, default: "")
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(blobHash, forKey: .blobHash)
+        try c.encode(offset, forKey: .offset)
+        try c.encode(length, forKey: .length)
+        try c.encode(kind, forKey: .kind)
+    }
+}
+
 public struct AssetMeta: Codable, Equatable, Sendable {
     public var hash: String
     public var takenAt: Int64
@@ -457,8 +491,28 @@ public struct AssetMeta: Codable, Equatable, Sendable {
     public var height: UInt32
     public var bytes: UInt64
     public var srcDevice: String?
+    public var durationMs: UInt64?
+    public var thumbhash: String?
+    public var sourceCount: UInt32?
+    public var pairId: String?
+    public var pairRole: String?
+    public var motionClip: MotionClip?
 
-    public init(hash: String = "", takenAt: Int64 = 0, mediaType: String = "", width: UInt32 = 0, height: UInt32 = 0, bytes: UInt64 = 0, srcDevice: String? = nil) {
+    public init(
+        hash: String = "",
+        takenAt: Int64 = 0,
+        mediaType: String = "",
+        width: UInt32 = 0,
+        height: UInt32 = 0,
+        bytes: UInt64 = 0,
+        srcDevice: String? = nil,
+        durationMs: UInt64? = nil,
+        thumbhash: String? = nil,
+        sourceCount: UInt32? = nil,
+        pairId: String? = nil,
+        pairRole: String? = nil,
+        motionClip: MotionClip? = nil
+    ) {
         self.hash = hash
         self.takenAt = takenAt
         self.mediaType = mediaType
@@ -466,10 +520,18 @@ public struct AssetMeta: Codable, Equatable, Sendable {
         self.height = height
         self.bytes = bytes
         self.srcDevice = srcDevice
+        self.durationMs = durationMs
+        self.thumbhash = thumbhash
+        self.sourceCount = sourceCount
+        self.pairId = pairId
+        self.pairRole = pairRole
+        self.motionClip = motionClip
     }
 
     enum CodingKeys: String, CodingKey {
         case hash, takenAt = "taken_at", mediaType = "media_type", width, height, bytes, srcDevice = "src_device"
+        case durationMs = "duration_ms", thumbhash, sourceCount = "source_count"
+        case pairId = "pair_id", pairRole = "pair_role", motionClip = "motion_clip"
     }
 
     public init(from decoder: Decoder) throws {
@@ -481,6 +543,12 @@ public struct AssetMeta: Codable, Equatable, Sendable {
         height = try c.value(.height, default: 0)
         bytes = try c.value(.bytes, default: 0)
         srcDevice = try c.decodeIfPresent(String.self, forKey: .srcDevice)
+        durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs)
+        thumbhash = try c.decodeIfPresent(String.self, forKey: .thumbhash)
+        sourceCount = try c.decodeIfPresent(UInt32.self, forKey: .sourceCount)
+        pairId = try c.decodeIfPresent(String.self, forKey: .pairId)
+        pairRole = try c.decodeIfPresent(String.self, forKey: .pairRole)
+        motionClip = try c.decodeIfPresent(MotionClip.self, forKey: .motionClip)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -492,6 +560,12 @@ public struct AssetMeta: Codable, Equatable, Sendable {
         try c.encode(height, forKey: .height)
         try c.encode(bytes, forKey: .bytes)
         try c.encodeIfPresent(srcDevice, forKey: .srcDevice)
+        try c.encodeIfPresent(durationMs, forKey: .durationMs)
+        try c.encodeIfPresent(thumbhash, forKey: .thumbhash)
+        try c.encodeIfPresent(sourceCount, forKey: .sourceCount)
+        try c.encodeIfPresent(pairId, forKey: .pairId)
+        try c.encodeIfPresent(pairRole, forKey: .pairRole)
+        try c.encodeIfPresent(motionClip, forKey: .motionClip)
     }
 }
 
@@ -599,8 +673,31 @@ public struct FlowFetchRequest: Codable, Equatable, Sendable {
     public var sizeBytes: Int64
     /// #1272：这张照片的来源。`"picked"` = 用户在系统选择器里手选；nil = 自动备份（缺省，不上线，老电脑也认得）。
     public var source: String?
+    public var sourceAlbum: String?
+    public var sourceKind: String?
+    public var pairGroupId: String?
+    public var pairRole: String?
+    public var pairKind: String?
+    public var pairPrimaryHash: String?
 
-    public init(queueSequence: UInt64 = 0, pairingId: String = "", leaseToken: String = "", contentHash: String = "", fileName: String = "", mediaType: String = "", provider: String = "", captureAtMs: Int64 = 0, sizeBytes: Int64 = 0, source: String? = nil) {
+    public init(
+        queueSequence: UInt64 = 0,
+        pairingId: String = "",
+        leaseToken: String = "",
+        contentHash: String = "",
+        fileName: String = "",
+        mediaType: String = "",
+        provider: String = "",
+        captureAtMs: Int64 = 0,
+        sizeBytes: Int64 = 0,
+        source: String? = nil,
+        sourceAlbum: String? = nil,
+        sourceKind: String? = nil,
+        pairGroupId: String? = nil,
+        pairRole: String? = nil,
+        pairKind: String? = nil,
+        pairPrimaryHash: String? = nil
+    ) {
         self.queueSequence = queueSequence
         self.pairingId = pairingId
         self.leaseToken = leaseToken
@@ -611,12 +708,21 @@ public struct FlowFetchRequest: Codable, Equatable, Sendable {
         self.captureAtMs = captureAtMs
         self.sizeBytes = sizeBytes
         self.source = source
+        self.sourceAlbum = sourceAlbum
+        self.sourceKind = sourceKind
+        self.pairGroupId = pairGroupId
+        self.pairRole = pairRole
+        self.pairKind = pairKind
+        self.pairPrimaryHash = pairPrimaryHash
     }
 
     enum CodingKeys: String, CodingKey {
         case queueSequence = "queue_sequence", pairingId = "pairing_id", leaseToken = "lease_token"
         case contentHash = "content_hash", fileName = "file_name", mediaType = "media_type", provider
         case captureAtMs = "capture_at_ms", sizeBytes = "size_bytes", source
+        case sourceAlbum = "source_album", sourceKind = "source_kind"
+        case pairGroupId = "pair_group_id", pairRole = "pair_role"
+        case pairKind = "pair_kind", pairPrimaryHash = "pair_primary_hash"
     }
 
     public init(from decoder: Decoder) throws {
@@ -631,6 +737,12 @@ public struct FlowFetchRequest: Codable, Equatable, Sendable {
         captureAtMs = try c.value(.captureAtMs, default: 0)
         sizeBytes = try c.value(.sizeBytes, default: 0)
         source = try c.decodeIfPresent(String.self, forKey: .source)
+        sourceAlbum = try c.decodeIfPresent(String.self, forKey: .sourceAlbum)
+        sourceKind = try c.decodeIfPresent(String.self, forKey: .sourceKind)
+        pairGroupId = try c.decodeIfPresent(String.self, forKey: .pairGroupId)
+        pairRole = try c.decodeIfPresent(String.self, forKey: .pairRole)
+        pairKind = try c.decodeIfPresent(String.self, forKey: .pairKind)
+        pairPrimaryHash = try c.decodeIfPresent(String.self, forKey: .pairPrimaryHash)
     }
 }
 
@@ -998,6 +1110,10 @@ public enum Methods {
 public enum Capabilities {
     /// #851：桌面支持 `flow.supersede`。
     public static let flowSupersede = "flow.supersede.v1"
+    public static let thumb1440 = "thumb.1440.v1"
+    public static let albums = "albums.v1"
+    public static let videoRange = "video.range.v1"
+    public static let livephoto = "livephoto.v1"
 }
 
 public enum Codes {

@@ -74,6 +74,15 @@ impl PeerAddr {
         Self(addr)
     }
 
+    pub(crate) fn into_endpoint_addr(self) -> EndpointAddr {
+        self.0
+    }
+
+    #[cfg(all(test, feature = "mobile-ffi"))]
+    pub(crate) fn has_addrs(&self) -> bool {
+        !self.0.addrs.is_empty()
+    }
+
     /// Address of `node` reachable via `relay` (pairing link `r=`), or with no
     /// address hints at all (`relay = None`: iroh resolves it through address
     /// lookup when the endpoint has n0 services on).

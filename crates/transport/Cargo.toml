@@ -27,7 +27,7 @@ mobile-bindgen = ["dep:uniffi", "uniffi/cli"]
 # workspace.dependencies) to keep the isolation visible at a glance.
 # 下限钉到 1.1：与 Cargo.lock 一致，cargo update 不会回退到 1.0.x。
 iroh = "1.1"
-tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "fs", "time", "sync", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 # #1122：对端地址簿有上限、按最近使用淘汰（已在依赖树里）。
 lru = "0.18"
@@ -38,6 +38,7 @@ tracing.workspace = true
 # PeerAddr <-> QR-safe string (both already in the tree).
 serde_json.workspace = true
 base64 = "0.22" 
+getrandom = "0.3"
 iroh-blobs = { version = "0.103", default-features = false, features = ["fs-store"] }
 uniffi = { version = "0.32", optional = true }
 # #1122：关闭码等跨端注册表的唯一定义处（纯 serde，无平台依赖）。

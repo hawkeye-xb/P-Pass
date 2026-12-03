@@ -543,6 +543,14 @@ impl BackupEngine {
                     );
                     continue;
                 }
+                let _gc_hold =
+                    self.blobs
+                        .hold_temp_tag(hash)
+                        .await
+                        .map_err(|e| BackupError::Fetch {
+                            hash: item.hash.clone(),
+                            msg: e.to_string(),
+                        })?;
                 let fetched = match &dial_at {
                     Some(addr) => self.blobs.fetch_from_addr(addr, hash).await,
                     None => self.blobs.fetch_from(peer, hash).await,
