@@ -1,8 +1,30 @@
+import AVFoundation
 import Foundation
 import PPassCore
+import SwiftUI
 import UIKit
 
 // App 与业务之间的端口：界面只认这些 protocol。
+
+/// #2264 / #2265: 动态照片/实况照片的伴随视频片段引用（对齐 Rust `AssetMeta.motion_clip`）。
+struct LivePhotoMotionClipRef: Equatable, Hashable, Codable, Sendable {
+    let blobHash: String
+    let offset: Int64
+    let length: Int64
+    let kind: String
+
+    init?(blobHash: String, offset: Int64, length: Int64, kind: String) {
+        let trimmedHash = blobHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKind = kind.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHash.isEmpty, !trimmedKind.isEmpty, offset >= 0, length > 0 else {
+            return nil
+        }
+        self.blobHash = trimmedHash
+        self.offset = offset
+        self.length = length
+        self.kind = trimmedKind
+    }
+}
 
 /// 时间线里的一项。
 struct TimelineItem: Identifiable, Equatable, Hashable {
@@ -22,9 +44,14 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
     let srcDevice: String?
     /// 备份来源设备数量（含重复合并后的来源计数，nil 表示未知/按 1 处理）。
     let sourceCount: Int?
+    /// 实况/动态照片关联视频片段（非视频且有效时显示 LIVE 徽标与实况播放）。
+    let motionClip: LivePhotoMotionClipRef?
+
+    var isLivePhoto: Bool { !isVideo && motionClip != nil }
 
     init(id: String, takenAt: Date, isVideo: Bool, width: Int?, height: Int?, bytes: Int64?, isMine: Bool?,
-         durationMs: Int64? = nil, thumbhash: String? = nil, srcDevice: String? = nil, sourceCount: Int? = nil) {
+         durationMs: Int64? = nil, thumbhash: String? = nil, srcDevice: String? = nil, sourceCount: Int? = nil,
+         motionClip: LivePhotoMotionClipRef? = nil) {
         self.id = id
         self.takenAt = takenAt
         self.isVideo = isVideo
@@ -36,6 +63,7 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
         self.thumbhash = thumbhash
         self.srcDevice = srcDevice
         self.sourceCount = sourceCount
+        self.motionClip = isVideo ? nil : motionClip
     }
 }
 
@@ -56,6 +84,8 @@ protocol TimelineSource: AnyObject {
     /// 命中本地视频缓存（已校字节数）返回 URL，否则 nil；照片不缓存。
     func cachedOriginal(_ item: TimelineItem) -> URL?
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL
+    /// 提取实况/动态照片的伴随视频临时文件（用完由调用方清理）。
+    func motionClipFile(_ item: TimelineItem) async throws -> URL?
     /// 判断指定内容 hash 是否仍在本机备份索引中存在原图（供大图详情三态落脚点展示）。
     func hasLocalOriginal(hash: String) -> Bool
     /// 当前手机设备 NodeId（用于公共相册权限与我的相册归属过滤）。
@@ -65,6 +95,7 @@ protocol TimelineSource: AnyObject {
 extension TimelineSource {
     func cachedOfflineItems() -> [TimelineItem] { [] }
     func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] { [] }
+    func motionClipFile(_ item: TimelineItem) async throws -> URL? { nil }
     func hasLocalOriginal(hash: String) -> Bool { false }
     func localNodeId() -> String? { nil }
 }
@@ -173,6 +204,52 @@ protocol MediaLibrary: AnyObject {
     func existingAlbumIds() async -> Set<String>?
     func saveScope(_ selected: Set<String>, known: Set<String>, since: BackupSince) async throws
     func saveToGallery(fileURL: URL, isVideo: Bool, hash: String) async throws -> SaveToGalleryOutcome
+    func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome
+}
+
+extension MediaLibrary {
+    func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome {
+        try await saveToGallery(fileURL: stillImageURL, isVideo: false, hash: hash)
+    }
+}
+
+/// #847: 视频 / 动图片段回环流式播放目标。
+enum VideoRangeStreamTarget: Equatable, Sendable {
+    case video(hash: String, totalBytes: Int64)
+    case motionClip(hash: String, offset: Int64, length: Int64, kind: String)
+}
+
+/// #847: 一次回环流式读取会话。
+protocol VideoRangeStreamSession: AnyObject, Sendable {
+    var playbackURL: URL { get }
+    /// 若走 Rust HTTP 回环地址（`http://127.0.0.1:...`）则为 nil；纯 Swift 分片流桥接时提供 delegate。
+    var resourceLoaderDelegate: (any AVAssetResourceLoaderDelegate)? { get }
+    /// 立即取消在飞的范围读取请求（seek / 切图 / 关闭时调用）。
+    func cancelInFlight()
+    /// 关闭流式会话并释放资源。
+    func close()
+}
+
+/// #847: 视频 Range 回环流式播放端口（待 Rust `LoopbackRangeServer` FFI 合入后一行接线）。
+protocol VideoRangeLoopbackProviding: AnyObject, Sendable {
+    func openSession(target: VideoRangeStreamTarget) async throws -> (any VideoRangeStreamSession)?
+}
+
+final class NoopVideoRangeLoopbackProvider: VideoRangeLoopbackProviding, @unchecked Sendable {
+    func openSession(target: VideoRangeStreamTarget) async throws -> (any VideoRangeStreamSession)? { nil }
+}
+
+/// #2265: 将 `PHLivePhoto` / `PHLivePhotoView` 隔离在 `Live/` 层，UI 目录绝不直接 `import Photos`（M.1）。
+protocol LivePhotoViewing: AnyObject, Sendable {
+    @MainActor func synthesizeLivePhoto(stillImageURL: URL, pairedVideoURL: URL, placeholderImage: UIImage?) async -> AnyObject?
+    @MainActor func makeLivePhotoView(livePhoto: AnyObject, muted: Bool, onEnded: @escaping () -> Void) -> AnyView
+}
+
+final class NoopLivePhotoViewing: LivePhotoViewing, @unchecked Sendable {
+    @MainActor func synthesizeLivePhoto(stillImageURL: URL, pairedVideoURL: URL, placeholderImage: UIImage?) async -> AnyObject? { nil }
+    @MainActor func makeLivePhotoView(livePhoto: AnyObject, muted: Bool, onEnded: @escaping () -> Void) -> AnyView {
+        AnyView(Color.clear)
+    }
 }
 
 enum PairingStatus: Equatable {
@@ -360,6 +437,8 @@ struct Backend {
     var cacheStorage: CacheStorageService = NoopCacheStorage()
     var albums: AlbumService = NoopAlbumService()
     var reviewPrompt: ReviewPromptService = NoopReviewPromptService()
+    var rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider()
+    var livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
 }
 
 enum PairCode {

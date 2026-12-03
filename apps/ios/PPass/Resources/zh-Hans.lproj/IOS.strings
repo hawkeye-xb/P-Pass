@@ -154,3 +154,15 @@
 "review_prompt_banner_action" = "去评价";
 "review_prompt_banner_close" = "关闭评分提示";
 "setting_rate_app" = "在 App Store 评价";
+
+/* #156 / #847 / #2264 / #2265：视频默认静音、流式播放解码/断流指引与实况照片查看保存（iOS 独有键名，避开 Android 仅端键检查）。 */
+"a11y_thumb_live_photo" = "实况照片";
+"ios_live_photo_badge" = "LIVE";
+"ios_live_photo_play" = "LIVE · 播放实况";
+"ios_live_photo_stop" = "LIVE · 停止实况";
+"ios_live_photo_unavailable" = "暂无法播放实况片段，仍可查看静图。";
+"ios_video_mute" = "静音";
+"ios_video_unmute" = "取消静音";
+"ios_video_unsupported_codec" = "当前设备不支持直接播放该视频格式，可分享或保存原文件后用其他播放器打开。";
+"ios_video_stream_interrupted" = "视频播放连接中断，请重连电脑或重试。";
+"ios_video_share_original" = "分享原片";

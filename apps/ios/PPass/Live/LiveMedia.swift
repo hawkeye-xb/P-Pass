@@ -15,6 +15,9 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         _ resultHandler: @escaping CoverImageCompletion
     ) -> PHImageRequestID?
 
+    typealias LivePhotoAssetSaver = @Sendable (_ stillImageURL: URL, _ pairedVideoURL: URL) async throws -> String?
+    typealias AssetExistsChecker = @Sendable (_ localIdentifier: String) -> Bool
+
     private let auth: PhotoAuthorizationProviding
     private let catalog: AlbumCatalog
     private let albumListing: (() -> [AlbumBucket])?
@@ -22,6 +25,8 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     private let requestCoverImage: CoverImageRequester
     private let cancelCoverImage: @Sendable (PHImageRequestID) -> Void
     private let resolveSavedStore: @Sendable () -> SavedToGalleryStore?
+    private let livePhotoSaver: LivePhotoAssetSaver
+    private let assetExists: AssetExistsChecker
 
     init(
         scopeStore: @escaping () -> BackupScopeStore,
@@ -30,7 +35,9 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         albumListing: (() -> [AlbumBucket])? = nil,
         requestCoverImage: CoverImageRequester? = nil,
         cancelCoverImage: (@Sendable (PHImageRequestID) -> Void)? = nil,
-        savedStore: (@Sendable () -> SavedToGalleryStore?)? = nil
+        savedStore: (@Sendable () -> SavedToGalleryStore?)? = nil,
+        livePhotoSaver: LivePhotoAssetSaver? = nil,
+        assetExists: AssetExistsChecker? = nil
     ) {
         self.scopeStore = scopeStore
         self.auth = auth
@@ -39,6 +46,23 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         self.resolveSavedStore = savedStore ?? {
             guard let root = try? LiveBackend.resolveRoot(logger: NoopLogger()) else { return nil }
             return SavedToGalleryStore(directory: root.url)
+        }
+        self.livePhotoSaver = livePhotoSaver ?? { stillImageURL, pairedVideoURL in
+            var placeholder: String?
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = PHAssetCreationRequest.forAsset()
+                let photoOptions = PHAssetResourceCreationOptions()
+                photoOptions.shouldMoveFile = false
+                request.addResource(with: .photo, fileURL: stillImageURL, options: photoOptions)
+                let videoOptions = PHAssetResourceCreationOptions()
+                videoOptions.shouldMoveFile = false
+                request.addResource(with: .pairedVideo, fileURL: pairedVideoURL, options: videoOptions)
+                placeholder = request.placeholderForCreatedAsset?.localIdentifier
+            }
+            return placeholder
+        }
+        self.assetExists = assetExists ?? { id in
+            PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).count > 0
         }
         self.requestCoverImage = requestCoverImage ?? { assetId, targetSize, contentMode, options, resultHandler in
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
@@ -234,9 +258,19 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         return .saved
     }
 
+    func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome {
+        if stillExistsInGallery(hash: hash) {
+            return .alreadyExists
+        }
+        if let placeholder = try await livePhotoSaver(stillImageURL, pairedVideoURL) {
+            try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+        }
+        return .saved
+    }
+
     private func stillExistsInGallery(hash: String) -> Bool {
         guard let id = resolveSavedStore()?.localIdentifier(for: hash) else { return false }
-        return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).count > 0
+        return assetExists(id)
     }
 }
 

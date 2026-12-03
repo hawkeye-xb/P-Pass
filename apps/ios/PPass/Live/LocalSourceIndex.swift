@@ -72,6 +72,11 @@ func localIndexReloadDue(nowMs: Int64, loadedAtMs: Int64?, hasEntries: Bool) -> 
 protocol LocalOriginalReading: Sendable {
     func thumb(mediaId: String, sourceVersion: String, isVideo: Bool, maxPx: Int) async -> UIImage?
     func copy(mediaId: String, sourceVersion: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
+    func copyPairedVideo(mediaId: String, sourceVersion: String, dest: URL) async -> Bool
+}
+
+extension LocalOriginalReading {
+    func copyPairedVideo(mediaId: String, sourceVersion: String, dest: URL) async -> Bool { false }
 }
 
 final class LocalFirstOriginals: @unchecked Sendable {
@@ -118,6 +123,11 @@ final class LocalFirstOriginals: @unchecked Sendable {
         guard let hit = currentIndex().find(hash) else { return false }
         return await reader.copy(mediaId: hit.mediaId, sourceVersion: hit.sourceVersion, isVideo: isVideo, dest: dest, progress: progress)
     }
+
+    func copyPairedVideo(hash: String, dest: URL) async -> Bool {
+        guard let hit = currentIndex().find(hash) else { return false }
+        return await reader.copyPairedVideo(mediaId: hit.mediaId, sourceVersion: hit.sourceVersion, dest: dest)
+    }
 }
 
 /// iOS 真实现：支持 PhotoKit `PHAsset`（`isNetworkAccessAllowed = false`，绝不触发 iCloud 下载或权限弹窗）
@@ -156,6 +166,22 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
             try? FileManager.default.removeItem(at: dest)
         }
         return ok
+    }
+
+    func copyPairedVideo(mediaId: String, sourceVersion: String, dest: URL) async -> Bool {
+        guard !sourceVersion.isEmpty, Self.parseFolderMediaId(mediaId) == nil, !Task.isCancelled else { return false }
+        guard let (asset, _) = await verifiedPhotoAsset(mediaId: mediaId, expectedVersion: sourceVersion) else { return false }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let index = selectPairedVideoResource(
+            types: resources.map(\.type),
+            mediaType: asset.mediaType,
+            mediaSubtypes: asset.mediaSubtypes
+        ) else {
+            return false
+        }
+        let paired = resources[index]
+        guard await PhotoKitOriginalSource.isLocal(paired) == true, !Task.isCancelled else { return false }
+        return await streamLocalResource(paired, to: dest, progress: { _ in })
     }
 
     // MARK: - 相册来源（PhotoKit，纯本机离线读取）
@@ -236,6 +262,11 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         guard !Task.isCancelled, let (_, resource) = await verifiedPhotoAsset(mediaId: mediaId, expectedVersion: expectedVersion) else {
             return false
         }
+        return await streamLocalResource(resource, to: dest, progress: progress)
+    }
+
+    private func streamLocalResource(_ resource: PHAssetResource, to dest: URL,
+                                     progress: @escaping @Sendable (Double) -> Void) async -> Bool {
         let fm = FileManager.default
         try? fm.removeItem(at: dest)
         guard fm.createFile(atPath: dest.path, contents: nil),
@@ -276,6 +307,7 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
             progress(1.0)
             return true
         }
+        try? fm.removeItem(at: dest)
         return false
     }
 

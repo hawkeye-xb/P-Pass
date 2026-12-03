@@ -1,4 +1,6 @@
+import AVFoundation
 import AVKit
+import Combine
 import PPassCore
 import SwiftUI
 
@@ -6,6 +8,8 @@ struct MediaViewer: View {
     let session: ViewerSession
     let timeline: TimelineSource
     let media: MediaLibrary
+    let rangeLoopback: any VideoRangeLoopbackProviding
+    let livePhotoViewing: any LivePhotoViewing
     @Environment(\.dismiss) private var dismiss
     @StateObject private var state: ViewerState
     @State private var toast: String?
@@ -15,10 +19,18 @@ struct MediaViewer: View {
     @State private var work: Task<Void, Never>?
     @State private var sharedFile: URL?
 
-    init(session: ViewerSession, timeline: TimelineSource, media: MediaLibrary) {
+    init(
+        session: ViewerSession,
+        timeline: TimelineSource,
+        media: MediaLibrary,
+        rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
+        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+    ) {
         self.session = session
         self.timeline = timeline
         self.media = media
+        self.rangeLoopback = rangeLoopback
+        self.livePhotoViewing = livePhotoViewing
         _state = StateObject(wrappedValue: ViewerState(index: session.start))
     }
 
@@ -68,7 +80,20 @@ struct MediaViewer: View {
 
     private var pager: some View {
         PageViewer(count: session.items.count, state: state) { i in
-            AnyView(PageSlot(state: state, index: i, item: session.items[i], timeline: timeline))
+            AnyView(
+                PageSlot(
+                    state: state,
+                    index: i,
+                    item: session.items[i],
+                    timeline: timeline,
+                    rangeLoopback: rangeLoopback,
+                    livePhotoViewing: livePhotoViewing,
+                    onShareOriginal: {
+                        work?.cancel()
+                        work = Task { await prepareShare() }
+                    }
+                )
+            )
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .offset(y: dragY)
@@ -112,6 +137,15 @@ struct MediaViewer: View {
                 .padding(.vertical, 3)
                 .background(PPColor.paper.opacity(0.16), in: Capsule())
                 .accessibilityIdentifier("viewerPresenceBadge")
+            if current.isLivePhoto {
+                Text(L.s("ios_live_photo_badge"))
+                    .font(PPFont.captionBold)
+                    .foregroundStyle(PPColor.paper)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(PPColor.paper.opacity(0.16), in: Capsule())
+                    .accessibilityIdentifier("viewerLiveMetaBadge")
+            }
             if let sourceText {
                 Text(sourceText)
                     .font(PPFont.caption)
@@ -158,7 +192,13 @@ struct MediaViewer: View {
         }
         defer { if !item.isVideo { LiveTimeline.discardShared(url) } }
         do {
-            let outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
+            let outcome: SaveToGalleryOutcome
+            if item.isLivePhoto, let clipURL = try? await timeline.motionClipFile(item) {
+                defer { LiveTimeline.discardShared(clipURL) }
+                outcome = try await media.saveLivePhotoToGallery(stillImageURL: url, pairedVideoURL: clipURL, hash: item.id)
+            } else {
+                outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
+            }
             switch outcome {
             case .alreadyExists:
                 toast = L.s("already_in_gallery")
@@ -196,32 +236,84 @@ final class VideoPlaybackModel: ObservableObject {
     enum Phase: Equatable { case cover, fetching(Double), ready(URL), noRoom, failed }
 
     @Published private(set) var phase: Phase = .cover
+    @Published private(set) var streamAsset: AVURLAsset?
+    @Published private(set) var errorKind: VideoPlaybackErrorKind?
     private let item: TimelineItem
     private let timeline: TimelineSource
+    private let rangeLoopback: any VideoRangeLoopbackProviding
+    private let loaderQueue = DispatchQueue(label: "com.ppass.ios.video-range-loader")
     private var task: Task<Void, Never>?
+    private var streamSession: (any VideoRangeStreamSession)?
 
-    init(item: TimelineItem, timeline: TimelineSource) {
+    init(
+        item: TimelineItem,
+        timeline: TimelineSource,
+        rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider()
+    ) {
         self.item = item
         self.timeline = timeline
+        self.rangeLoopback = rangeLoopback
     }
 
     func play() {
         guard task == nil else { return }
         if case .ready = phase { return }
         AppLog.log("viewer video play tapped")
+        errorKind = nil
+        if let cached = timeline.cachedOriginal(item) {
+            streamAsset = nil
+            phase = .ready(cached)
+            return
+        }
         phase = .fetching(0)
-        task = Task { await fetch() }
+        task = Task { await startPlayback() }
+    }
+
+    func retry() {
+        closeStreamSession()
+        task?.cancel()
+        task = nil
+        errorKind = nil
+        phase = .cover
+        play()
     }
 
     func stop() {
         task?.cancel()
         task = nil
-        if case .fetching = phase { phase = .cover }
+        let hadStream = streamSession != nil
+        closeStreamSession()
+        if case .fetching = phase {
+            phase = .cover
+        } else if hadStream, case .ready = phase {
+            phase = .cover
+        }
     }
 
-    private func fetch() async {
+    private func closeStreamSession() {
+        streamSession?.cancelInFlight()
+        streamSession?.close()
+        streamSession = nil
+        streamAsset = nil
+    }
+
+    private func startPlayback() async {
         defer { task = nil }
         do {
+            let target = VideoRangeStreamTarget.video(hash: item.id, totalBytes: item.bytes ?? 0)
+            if let session = try await rangeLoopback.openSession(target: target) {
+                try Task.checkCancellation()
+                let asset = AVURLAsset(url: session.playbackURL)
+                if let delegate = session.resourceLoaderDelegate {
+                    asset.resourceLoader.setDelegate(delegate, queue: loaderQueue)
+                }
+                streamSession = session
+                streamAsset = asset
+                phase = .ready(session.playbackURL)
+                AppLog.log("viewer video loopback stream ready")
+                return
+            }
+
             let url = try await timeline.original(item) { p in
                 Task { @MainActor [weak self] in
                     guard let self, case .fetching = self.phase else { return }
@@ -229,15 +321,175 @@ final class VideoPlaybackModel: ObservableObject {
                 }
             }
             try Task.checkCancellation()
+            streamAsset = nil
             phase = .ready(url)
             AppLog.log("viewer video fetched, playing")
         } catch is CancellationError {
+            closeStreamSession()
             if case .fetching = phase { phase = .cover }
         } catch LiveTimeline.Failure.noRoom {
+            closeStreamSession()
             phase = .noRoom
         } catch {
+            closeStreamSession()
+            let kind = VideoPlaybackErrorClassifier.classify(error)
+            errorKind = (kind == .unknown || kind == .cancelled) ? .network : kind
             AppLog.log("viewer video failed: \(LiveTimeline.category(error))")
             phase = .failed
+        }
+    }
+}
+
+@MainActor
+final class LivePhotoPlaybackModel: ObservableObject {
+    enum Phase: Equatable {
+        case still
+        case loading
+        case playingSynthesized
+        case playingClip(URL)
+    }
+
+    @Published private(set) var phase: Phase = .still
+    @Published private(set) var synthesizedLivePhoto: AnyObject?
+    @Published private(set) var clipAsset: AVURLAsset?
+    @Published private(set) var noticeText: String?
+
+    private let item: TimelineItem
+    private let timeline: TimelineSource
+    private let rangeLoopback: any VideoRangeLoopbackProviding
+    private let livePhotoViewing: any LivePhotoViewing
+    private let loaderQueue = DispatchQueue(label: "com.ppass.ios.live-photo-loader")
+    private var task: Task<Void, Never>?
+    private var streamSession: (any VideoRangeStreamSession)?
+    private var tempStillURL: URL?
+    private var tempClipURL: URL?
+
+    var isPlaying: Bool {
+        switch phase {
+        case .playingSynthesized, .playingClip: return true
+        case .still, .loading: return false
+        }
+    }
+
+    init(
+        item: TimelineItem,
+        timeline: TimelineSource,
+        rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
+        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+    ) {
+        self.item = item
+        self.timeline = timeline
+        self.rangeLoopback = rangeLoopback
+        self.livePhotoViewing = livePhotoViewing
+    }
+
+    func toggle(stillImage: UIImage?) {
+        if isPlaying || phase == .loading {
+            stop()
+        } else {
+            play(stillImage: stillImage, muted: true)
+        }
+    }
+
+    func play(stillImage: UIImage?, muted: Bool = true) {
+        _ = muted // 实况与长按回放默认强制静音
+        guard item.isLivePhoto else { return }
+        stop(clearNotice: true)
+        phase = .loading
+        task = Task { await loadAndPlay(stillImage: stillImage) }
+    }
+
+    func stop(clearNotice: Bool = true) {
+        task?.cancel()
+        task = nil
+        closeResources()
+        if clearNotice { noticeText = nil }
+        phase = .still
+    }
+
+    func onPlaybackEnded() {
+        stop(clearNotice: true)
+    }
+
+    func onPlaybackFailed(showNotice: Bool = true) {
+        stop(clearNotice: false)
+        if showNotice {
+            noticeText = L.s("ios_live_photo_unavailable")
+        }
+    }
+
+    private func closeResources() {
+        streamSession?.cancelInFlight()
+        streamSession?.close()
+        streamSession = nil
+        clipAsset = nil
+        synthesizedLivePhoto = nil
+        if let tempStillURL { LiveTimeline.discardShared(tempStillURL) }
+        if let tempClipURL { LiveTimeline.discardShared(tempClipURL) }
+        tempStillURL = nil
+        tempClipURL = nil
+    }
+
+    private func loadAndPlay(stillImage: UIImage?) async {
+        defer { task = nil }
+        guard let clip = item.motionClip else {
+            onPlaybackFailed(showNotice: true)
+            return
+        }
+        do {
+            // 1. 优先尝试通过本地/远端提取片段文件，配合 PHLivePhotoView 合成原生实况回放。
+            if let clipURL = try await timeline.motionClipFile(item) {
+                try Task.checkCancellation()
+                tempClipURL = clipURL
+                if let stillURL = try? await timeline.original(item, progress: { _ in }) {
+                    if Task.isCancelled {
+                        LiveTimeline.discardShared(stillURL)
+                        throw CancellationError()
+                    }
+                    tempStillURL = stillURL
+                    if let synthesized = await livePhotoViewing.synthesizeLivePhoto(
+                        stillImageURL: stillURL,
+                        pairedVideoURL: clipURL,
+                        placeholderImage: stillImage
+                    ) {
+                        try Task.checkCancellation()
+                        synthesizedLivePhoto = synthesized
+                        phase = .playingSynthesized
+                        return
+                    }
+                }
+                // 无法合成 PHLivePhoto（如嵌入式 Motion Photo MP4 或模拟环境）时，无缝退回静音片段层叠回放。
+                try Task.checkCancellation()
+                clipAsset = AVURLAsset(url: clipURL)
+                phase = .playingClip(clipURL)
+                return
+            }
+
+            // 2. 未实现文件直提时，回退到 Range 回环流式会话播放动图片段。
+            let target = VideoRangeStreamTarget.motionClip(
+                hash: clip.blobHash,
+                offset: clip.offset,
+                length: clip.length,
+                kind: clip.kind
+            )
+            if let session = try await rangeLoopback.openSession(target: target) {
+                try Task.checkCancellation()
+                let asset = AVURLAsset(url: session.playbackURL)
+                if let delegate = session.resourceLoaderDelegate {
+                    asset.resourceLoader.setDelegate(delegate, queue: loaderQueue)
+                }
+                streamSession = session
+                clipAsset = asset
+                phase = .playingClip(session.playbackURL)
+                return
+            }
+
+            onPlaybackFailed(showNotice: true)
+        } catch is CancellationError {
+            stop(clearNotice: true)
+        } catch {
+            AppLog.log("viewer live photo failed: \(LiveTimeline.category(error))")
+            onPlaybackFailed(showNotice: true)
         }
     }
 }
@@ -245,19 +497,38 @@ final class VideoPlaybackModel: ObservableObject {
 private struct ViewerPage: View {
     let item: TimelineItem
     let timeline: TimelineSource
+    let livePhotoViewing: any LivePhotoViewing
     var active = true
     var onZoom: (Bool) -> Void = { _ in }
+    var onShareOriginal: () -> Void = {}
     @State private var image: UIImage?
     @State private var photoError: String?
     @State private var photoRejected = false
     @StateObject private var video: VideoPlaybackModel
+    @StateObject private var livePhoto: LivePhotoPlaybackModel
 
-    init(item: TimelineItem, timeline: TimelineSource, active: Bool = true, onZoom: @escaping (Bool) -> Void = { _ in }) {
+    init(
+        item: TimelineItem,
+        timeline: TimelineSource,
+        rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
+        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing(),
+        active: Bool = true,
+        onZoom: @escaping (Bool) -> Void = { _ in },
+        onShareOriginal: @escaping () -> Void = {}
+    ) {
         self.item = item
         self.timeline = timeline
+        self.livePhotoViewing = livePhotoViewing
         self.active = active
         self.onZoom = onZoom
-        _video = StateObject(wrappedValue: VideoPlaybackModel(item: item, timeline: timeline))
+        self.onShareOriginal = onShareOriginal
+        _video = StateObject(wrappedValue: VideoPlaybackModel(item: item, timeline: timeline, rangeLoopback: rangeLoopback))
+        _livePhoto = StateObject(wrappedValue: LivePhotoPlaybackModel(
+            item: item,
+            timeline: timeline,
+            rangeLoopback: rangeLoopback,
+            livePhotoViewing: livePhotoViewing
+        ))
     }
 
     var body: some View {
@@ -266,12 +537,64 @@ private struct ViewerPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: item.id) { await load() }
-        .onChange(of: active) { now in if !now { video.stop() } }
+        .onChange(of: active) { now in
+            if !now {
+                video.stop()
+                livePhoto.stop()
+            }
+        }
     }
 
     @ViewBuilder private var photoBody: some View {
         if let image {
-            ZoomableImage(image: image, onZoom: onZoom)
+            ZStack {
+                ZoomableImage(image: image, onZoom: onZoom)
+                    .onLongPressGesture(minimumDuration: 0.25) {
+                        guard item.isLivePhoto else { return }
+                        livePhoto.play(stillImage: image, muted: true)
+                    }
+
+                switch livePhoto.phase {
+                case .playingSynthesized:
+                    if let synthesized = livePhoto.synthesizedLivePhoto {
+                        livePhotoViewing.makeLivePhotoView(
+                            livePhoto: synthesized,
+                            muted: true,
+                            onEnded: { livePhoto.onPlaybackEnded() }
+                        )
+                        .allowsHitTesting(false)
+                    }
+                case .playingClip(let clipURL):
+                    MutedMotionClipOverlay(
+                        url: clipURL,
+                        asset: livePhoto.clipAsset,
+                        onEnded: { livePhoto.onPlaybackEnded() },
+                        onFailed: { livePhoto.onPlaybackFailed(showNotice: true) }
+                    )
+                    .allowsHitTesting(false)
+                case .still, .loading:
+                    EmptyView()
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if item.isLivePhoto {
+                    liveToggleButton
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if let notice = livePhoto.noticeText {
+                    Text(notice)
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.paper)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(PPColor.surfaceDark.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 16)
+                        .accessibilityIdentifier("viewerLivePhotoNotice")
+                }
+            }
         } else if photoError != nil {
             VStack(spacing: 10) {
                 Image(systemName: "photo").font(.largeTitle).foregroundStyle(PPColor.paperDim)
@@ -282,6 +605,33 @@ private struct ViewerPage: View {
         }
     }
 
+    private var liveToggleButton: some View {
+        Button {
+            livePhoto.toggle(stillImage: image)
+        } label: {
+            HStack(spacing: 6) {
+                if livePhoto.phase == .loading {
+                    ProgressView()
+                        .tint(PPColor.paper)
+                } else {
+                    Image(systemName: "livephoto")
+                        .font(PPFont.iconAction)
+                }
+                Text(L.s(livePhoto.isPlaying ? "ios_live_photo_stop" : "ios_live_photo_play"))
+                    .font(PPFont.captionBold)
+            }
+            .foregroundStyle(PPColor.paper)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(PPColor.surfaceDark.opacity(0.72), in: Capsule())
+            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, PPUI.Layout.photosGutter)
+        .padding(.top, 12)
+        .accessibilityIdentifier("viewerLivePhotoButton")
+    }
+
     @ViewBuilder private var videoBody: some View {
         switch video.phase {
         case .fetching(let p):
@@ -290,7 +640,14 @@ private struct ViewerPage: View {
                 Text(L.f("video_loading", Int(p * 100))).font(PPFont.body).foregroundStyle(PPColor.paperDim)
             }
         case .ready(let url):
-            InlineVideo(url: url)
+            InlineVideo(
+                url: url,
+                asset: video.streamAsset,
+                itemId: item.id,
+                active: active,
+                onRetry: video.retry,
+                onShareOriginal: onShareOriginal
+            )
         case .cover, .noRoom, .failed:
             VideoCover(image: image, bytes: item.bytes, notice: coverNotice, onPlay: video.play)
         }
@@ -299,7 +656,10 @@ private struct ViewerPage: View {
     private var coverNotice: String? {
         switch video.phase {
         case .noRoom: return L.s("video_no_space")
-        case .failed: return L.s("video_failed")
+        case .failed:
+            if video.errorKind == .unsupportedCodec { return L.s("ios_video_unsupported_codec") }
+            if video.errorKind == .network { return L.s("ios_video_stream_interrupted") }
+            return L.s("video_failed")
         default: return nil
         }
     }
@@ -352,26 +712,384 @@ struct VideoCover: View {
     }
 }
 
+/// #156 / #847: 视频播放器状态控制器（强默认静音 + 错误分类 + 防卡死转圈）。
+@MainActor
+final class InlineVideoPlayerController: ObservableObject {
+    @Published private(set) var player: AVPlayer?
+    @Published private(set) var isMuted: Bool = true
+    @Published private(set) var isBuffering: Bool = false
+    @Published private(set) var playbackFailure: VideoPlaybackErrorKind?
+
+    private var loadedSignature: String?
+    private var statusCancellable: AnyCancellable?
+    private var timeControlCancellable: AnyCancellable?
+    private var muteCancellable: AnyCancellable?
+    private var failedObserver: NSObjectProtocol?
+
+    deinit {
+        if let failedObserver {
+            NotificationCenter.default.removeObserver(failedObserver)
+        }
+    }
+
+    func prepare(url: URL, asset: AVURLAsset?, itemId: String, active: Bool) {
+        let sig = "\(itemId)|\(url.absoluteString)|\(asset.map { ObjectIdentifier($0).hashValue } ?? 0)"
+        let itemChanged = loadedSignature != sig
+
+        if player == nil {
+            let p = AVPlayer()
+            p.isMuted = true
+            isMuted = true
+            observePlayer(p)
+            player = p
+        }
+
+        if itemChanged {
+            loadedSignature = sig
+            // 每次进入或切到新视频条目时强制从静音起播，禁止跨条目延续未静音状态。
+            resetMute()
+            playbackFailure = nil
+            let playerItem = AVPlayerItem(asset: asset ?? AVURLAsset(url: url))
+            observeItem(playerItem)
+            player?.replaceCurrentItem(with: playerItem)
+        } else if active {
+            resetMute()
+        }
+
+        if active {
+            player?.play()
+        } else {
+            player?.pause()
+        }
+    }
+
+    func handleActiveChange(_ active: Bool) {
+        if !active {
+            player?.pause()
+            resetMute()
+        } else {
+            // 重新滑回该视频条目同样强制复位为静音起播。
+            resetMute()
+            if playbackFailure == nil {
+                player?.play()
+            }
+        }
+    }
+
+    func resetMute() {
+        isMuted = true
+        player?.isMuted = true
+    }
+
+    func toggleMute() {
+        let next = !isMuted
+        isMuted = next
+        player?.isMuted = next
+    }
+
+    func pause() {
+        player?.pause()
+        resetMute()
+    }
+
+    private func observePlayer(_ p: AVPlayer) {
+        timeControlCancellable = p.publisher(for: \.timeControlStatus)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self else { return }
+                if self.playbackFailure != nil {
+                    self.isBuffering = false
+                    return
+                }
+                self.isBuffering = (status == .waitingToPlayAtSpecifiedRate)
+            }
+        muteCancellable = p.publisher(for: \.isMuted)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] muted in
+                guard let self, self.isMuted != muted else { return }
+                self.isMuted = muted
+            }
+    }
+
+    private func observeItem(_ item: AVPlayerItem) {
+        if let failedObserver {
+            NotificationCenter.default.removeObserver(failedObserver)
+            self.failedObserver = nil
+        }
+        statusCancellable = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self else { return }
+                if status == .failed {
+                    self.handleItemError(item.error)
+                } else if status == .readyToPlay {
+                    self.isBuffering = false
+                }
+            }
+        failedObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] note in
+            let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+            Task { @MainActor [weak self] in
+                self?.handleItemError(err ?? item.error)
+            }
+        }
+    }
+
+    func handleItemError(_ error: Error?) {
+        isBuffering = false
+        let kind = VideoPlaybackErrorClassifier.classify(error)
+        guard kind != .cancelled else { return }
+        playbackFailure = kind
+        player?.pause()
+        AppLog.log("viewer video item failed kind=\(kind)")
+    }
+}
+
 /// 系统播放器；播放器实例只建一次（直接在 body 里 `AVPlayer(url:)` 会在每次刷新时重建），
 /// 显式使用 `.resizeAspect` 铺满可用画幅，避免竖屏视频被限制在固定横框内。
 struct InlineVideo: View {
     let url: URL
-    @State private var player: AVPlayer?
+    var asset: AVURLAsset? = nil
+    var itemId: String = ""
+    var active: Bool = true
+    var onRetry: (() -> Void)? = nil
+    var onShareOriginal: (() -> Void)? = nil
+    @StateObject private var controller = InlineVideoPlayerController()
 
     var body: some View {
-        InlinePlayerController(player: player)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .onAppear {
-                if player == nil { player = AVPlayer(url: url) }
-                player?.play()
+        ZStack {
+            InlinePlayerController(player: controller.player)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if controller.isBuffering && controller.playbackFailure == nil {
+                ProgressView()
+                    .tint(PPColor.paper)
+                    .padding(12)
+                    .background(PPColor.surfaceDark.opacity(0.72), in: Circle())
+                    .accessibilityIdentifier("viewerVideoBuffering")
             }
-            .onChange(of: url) { newURL in
-                player?.pause()
-                let next = AVPlayer(url: newURL)
-                player = next
-                next.play()
+
+            if let failure = controller.playbackFailure {
+                videoErrorOverlay(failure)
             }
-            .onDisappear { player?.pause() }
+        }
+        .overlay(alignment: .topTrailing) {
+            if controller.playbackFailure == nil {
+                Button {
+                    controller.toggleMute()
+                } label: {
+                    Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(PPFont.iconAction)
+                        .foregroundStyle(PPColor.paper)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(PPColor.surfaceDark.opacity(0.72), in: Circle())
+                        .overlay(Circle().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, PPUI.Layout.photosGutter)
+                .padding(.top, 12)
+                .accessibilityLabel(L.s(controller.isMuted ? "ios_video_unmute" : "ios_video_mute"))
+                .accessibilityIdentifier("viewerVideoMuteButton")
+            }
+        }
+        .onAppear {
+            controller.prepare(url: url, asset: asset, itemId: itemId, active: active)
+        }
+        .onChange(of: url) { newURL in
+            controller.prepare(url: newURL, asset: asset, itemId: itemId, active: active)
+        }
+        .onChange(of: itemId) { _ in
+            controller.resetMute()
+        }
+        .onChange(of: active) { now in
+            controller.handleActiveChange(now)
+        }
+        .onDisappear {
+            controller.pause()
+        }
+    }
+
+    @ViewBuilder
+    private func videoErrorOverlay(_ failure: VideoPlaybackErrorKind) -> some View {
+        InlineVideoErrorCard(
+            failure: failure,
+            onRetry: onRetry,
+            onShareOriginal: onShareOriginal
+        )
+    }
+}
+
+struct InlineVideoErrorCard: View {
+    struct Presentation: Equatable {
+        let message: String
+        let actionTitle: String?
+        let actionIdentifier: String?
+    }
+
+    let failure: VideoPlaybackErrorKind
+    let onRetry: (() -> Void)?
+    let onShareOriginal: (() -> Void)?
+
+    static func presentation(
+        for failure: VideoPlaybackErrorKind,
+        hasRetry: Bool,
+        hasShareOriginal: Bool
+    ) -> Presentation {
+        let message = L.s(
+            failure == .unsupportedCodec
+                ? "ios_video_unsupported_codec"
+                : (failure == .network ? "ios_video_stream_interrupted" : "video_failed")
+        )
+        if failure == .unsupportedCodec, hasShareOriginal {
+            return Presentation(
+                message: message,
+                actionTitle: L.s("ios_video_share_original"),
+                actionIdentifier: "viewerVideoShareOriginalButton"
+            )
+        }
+        if failure != .unsupportedCodec, hasRetry {
+            return Presentation(
+                message: message,
+                actionTitle: L.s("try_again"),
+                actionIdentifier: "viewerVideoRetryButton"
+            )
+        }
+        return Presentation(message: message, actionTitle: nil, actionIdentifier: nil)
+    }
+
+    var body: some View {
+        let p = Self.presentation(for: failure, hasRetry: onRetry != nil, hasShareOriginal: onShareOriginal != nil)
+        VStack(spacing: 12) {
+            Text(p.message)
+                .font(PPFont.body)
+                .foregroundStyle(PPColor.paper)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("viewerVideoErrorMessage")
+
+            if failure == .unsupportedCodec, let onShareOriginal, let actionTitle = p.actionTitle {
+                Button(action: onShareOriginal) {
+                    Label(actionTitle, systemImage: "square.and.arrow.up")
+                }
+                .buttonStyle(PPChipButtonStyle())
+                .accessibilityIdentifier(p.actionIdentifier ?? "viewerVideoShareOriginalButton")
+            } else if let onRetry, let actionTitle = p.actionTitle {
+                Button(actionTitle, action: onRetry)
+                    .buttonStyle(PPChipButtonStyle())
+                    .accessibilityIdentifier(p.actionIdentifier ?? "viewerVideoRetryButton")
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
+        .background(PPColor.surfaceDark.opacity(0.88), in: RoundedRectangle(cornerRadius: PPRadius.control, style: .continuous))
+        .padding(.horizontal, 24)
+        .accessibilityIdentifier("viewerVideoErrorOverlay")
+    }
+}
+
+/// 非 Apple 实况或无法合成 `PHLivePhoto` 时的静音片段叠层播放（播完或失败即刻退出，不留黑帧）。
+private struct MutedMotionClipOverlay: UIViewRepresentable {
+    let url: URL
+    let asset: AVURLAsset?
+    let onEnded: () -> Void
+    let onFailed: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onEnded: onEnded, onFailed: onFailed)
+    }
+
+    func makeUIView(context: Context) -> ClipPlayerView {
+        let view = ClipPlayerView()
+        view.playerLayer.videoGravity = .resizeAspect
+        view.backgroundColor = .clear
+        context.coordinator.attach(url: url, asset: asset, to: view)
+        return view
+    }
+
+    func updateUIView(_ view: ClipPlayerView, context: Context) {
+        context.coordinator.onEnded = onEnded
+        context.coordinator.onFailed = onFailed
+        context.coordinator.attachIfNeeded(url: url, asset: asset, to: view)
+    }
+
+    static func dismantleUIView(_ view: ClipPlayerView, coordinator: Coordinator) {
+        coordinator.teardown(view: view)
+    }
+
+    final class ClipPlayerView: UIView {
+        override static var layerClass: AnyClass { AVPlayerLayer.self }
+        var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    }
+
+    final class Coordinator: NSObject {
+        var onEnded: () -> Void
+        var onFailed: () -> Void
+        private var currentURL: URL?
+        private var player: AVPlayer?
+        private var endObserver: NSObjectProtocol?
+        private var failObserver: NSObjectProtocol?
+        private var statusObserver: NSKeyValueObservation?
+
+        init(onEnded: @escaping () -> Void, onFailed: @escaping () -> Void) {
+            self.onEnded = onEnded
+            self.onFailed = onFailed
+        }
+
+        func attachIfNeeded(url: URL, asset: AVURLAsset?, to view: ClipPlayerView) {
+            guard currentURL != url else { return }
+            attach(url: url, asset: asset, to: view)
+        }
+
+        func attach(url: URL, asset: AVURLAsset?, to view: ClipPlayerView) {
+            teardownObservers()
+            currentURL = url
+            let item = AVPlayerItem(asset: asset ?? AVURLAsset(url: url))
+            let p = AVPlayer(playerItem: item)
+            p.isMuted = true
+            p.actionAtItemEnd = .pause
+            player = p
+            view.playerLayer.player = p
+
+            endObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                self?.onEnded()
+            }
+            failObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemFailedToPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
+                self?.onFailed()
+            }
+            statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
+                if item.status == .failed {
+                    DispatchQueue.main.async { self?.onFailed() }
+                }
+            }
+            p.play()
+        }
+
+        func teardown(view: ClipPlayerView) {
+            teardownObservers()
+            player?.pause()
+            player?.replaceCurrentItem(with: nil)
+            player = nil
+            view.playerLayer.player = nil
+        }
+
+        private func teardownObservers() {
+            if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+            if let failObserver { NotificationCenter.default.removeObserver(failObserver) }
+            endObserver = nil
+            failObserver = nil
+            statusObserver?.invalidate()
+            statusObserver = nil
+        }
     }
 }
 
@@ -488,10 +1206,20 @@ private struct PageSlot: View {
     let index: Int
     let item: TimelineItem
     let timeline: TimelineSource
+    let rangeLoopback: any VideoRangeLoopbackProviding
+    let livePhotoViewing: any LivePhotoViewing
+    let onShareOriginal: () -> Void
 
     var body: some View {
-        ViewerPage(item: item, timeline: timeline, active: state.index == index,
-                   onZoom: { if state.index == index { state.zoomed = $0 } })
+        ViewerPage(
+            item: item,
+            timeline: timeline,
+            rangeLoopback: rangeLoopback,
+            livePhotoViewing: livePhotoViewing,
+            active: state.index == index,
+            onZoom: { if state.index == index { state.zoomed = $0 } },
+            onShareOriginal: onShareOriginal
+        )
     }
 }
 
