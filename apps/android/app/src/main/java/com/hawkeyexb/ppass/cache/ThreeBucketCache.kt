@@ -91,30 +91,66 @@ class ThreeBucketCache(
     private val log: (String) -> Unit = { PLog.i("PPassCache", it) },
 ) {
     private val lock = Any()
+    /** 同毫秒/粗粒度文件系统时间戳下递增序号，保证 LRU 顺序确定性。 */
+    private var accessCounter: Long = 0L
+    private val accessOrder = HashMap<String, Long>()
+    /** 活跃播放保护前缀计数（支持同一前缀多次 protect/unprotect 配对不提前失效）。 */
+    private val protectedPrefixCounts = HashMap<String, Int>()
+
+    companion object {
+        private const val MAX_KEY_BYTES = 128
+
+        /** 校验文件名：只允许安全字符（拒绝 `../` 逃逸、隐藏文件与 `.tmp` 临时文件冲突）。 */
+        fun isSafeKey(key: String): Boolean {
+            if (key.isEmpty() || key.startsWith('.') || key.endsWith(".tmp") || key.contains("..")) return false
+            if (key.toByteArray(Charsets.UTF_8).size > MAX_KEY_BYTES) return false
+            return key.all { ch ->
+                ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' || ch == '-' || ch == '_' || ch == '.'
+            }
+        }
+
+        /** 校验保护前缀：只允许安全字符且不能为空，避免空串或 `..` 误伤。 */
+        fun isSafePrefix(prefix: String): Boolean {
+            if (prefix.isEmpty() || prefix.startsWith('.') || prefix.contains("..")) return false
+            if (prefix.toByteArray(Charsets.UTF_8).size > MAX_KEY_BYTES) return false
+            return prefix.all { ch ->
+                ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' || ch == '-' || ch == '_' || ch == '.'
+            }
+        }
+    }
 
     fun bucketDir(bucket: CacheBucket): File = File(cacheRoot, bucket.dirName)
 
     fun fileFor(bucket: CacheBucket, key: String): File = File(bucketDir(bucket), sanitizeKey(key))
 
+    /** 为外部写入方（如 Rust 分片写盘）分配安全的目标路径并确保桶目录存在。 */
+    fun fileForExternalWrite(bucket: CacheBucket, key: String): File? {
+        if (!isSafeKey(key)) return null
+        val dir = bucketDir(bucket).apply { mkdirs() }
+        return File(dir, key)
+    }
+
     fun getBytes(bucket: CacheBucket, key: String): ByteArray? = synchronized(lock) {
         val file = fileFor(bucket, key)
         if (!file.isFile) return null
-        file.setLastModified(clockMs())
+        touchLocked(bucket, file)
         runCatching { file.readBytes() }.getOrNull()
     }
 
     fun getFileIfPresent(bucket: CacheBucket, key: String): File? = synchronized(lock) {
         val file = fileFor(bucket, key)
         if (!file.isFile) return null
-        file.setLastModified(clockMs())
+        touchLocked(bucket, file)
         file
     }
 
     fun putBytes(bucket: CacheBucket, key: String, data: ByteArray): File? = synchronized(lock) {
+        val neededBytes = data.size.toLong()
+        val limit = quota.limitFor(bucket)
+        if (neededBytes <= 0L || neededBytes > limit) return null
         val dir = bucketDir(bucket).apply { mkdirs() }
         val target = File(dir, sanitizeKey(key))
         val temp = File(dir, "${target.name}.tmp")
-        val neededBytes = data.size.toLong()
         evictForLowSpaceIfNeeded(neededBytes)
 
         var written = false
@@ -145,19 +181,61 @@ class ThreeBucketCache(
             temp.delete()
             return null
         }
-        target.setLastModified(clockMs())
-        trimBucketToQuota(bucket, protectedFile = target)
+        touchLocked(bucket, target)
+        trimBucketToQuota(bucket)
         target
     }
 
     /**
-     * 在已有文件落盘（例如视频下载完成到 [fileFor]）后登记并执行该桶 LRU 裁剪与低空间检查。
+     * 在已有文件落盘（例如视频下载或外部写盘完成到 [fileFor]）后登记并执行该桶确定性 LRU 裁剪与低空间检查。
      */
     fun onFileWritten(bucket: CacheBucket, file: File) = synchronized(lock) {
-        if (!file.isFile) return
-        file.setLastModified(clockMs())
-        evictForLowSpaceIfNeeded(0L, protectedFile = file)
-        trimBucketToQuota(bucket, protectedFile = file)
+        if (!file.isFile || file.name.endsWith(".tmp")) return
+        val expectedDir = runCatching { bucketDir(bucket).canonicalFile }.getOrNull() ?: return
+        val actualParent = runCatching { file.canonicalFile.parentFile }.getOrNull() ?: return
+        if (actualParent != expectedDir) return
+        onFileWrittenLocked(bucket, file, allowOversized = true)
+    }
+
+    /**
+     * 与 iOS `registerExternalWrite` 对称：校验安全 key 后登记外部写盘文件，更新确定性 LRU、检查低空间并按配额裁剪。
+     */
+    fun registerExternalWrite(bucket: CacheBucket, key: String): Boolean = synchronized(lock) {
+        if (!isSafeKey(key)) return false
+        val file = File(bucketDir(bucket), key)
+        if (!file.isFile) return false
+        onFileWrittenLocked(bucket, file, allowOversized = false)
+        true
+    }
+
+    /** 将指定前缀加入活跃播放保护名单；期间单桶 LRU 与 `< 1 GB` 低空间淘汰均不得删除匹配条目。 */
+    fun protect(prefix: String) = synchronized(lock) {
+        if (!isSafePrefix(prefix)) return
+        protectedPrefixCounts[prefix] = (protectedPrefixCounts[prefix] ?: 0) + 1
+    }
+
+    /** 解除对指定前缀的活跃播放保护；若对应桶当前超过配额，立即按 LRU 回收至配额上限。 */
+    fun unprotect(prefix: String) = synchronized(lock) {
+        if (!isSafePrefix(prefix)) return
+        val count = protectedPrefixCounts[prefix] ?: return
+        if (count <= 1) {
+            protectedPrefixCounts.remove(prefix)
+            for (bucket in CacheBucket.entries) {
+                trimBucketToQuota(bucket)
+            }
+        } else {
+            protectedPrefixCounts[prefix] = count - 1
+        }
+    }
+
+    /** 查询指定 key 当前是否受活跃播放保护（测试/诊断用）。 */
+    fun isProtected(key: String): Boolean = synchronized(lock) {
+        isProtectedLocked(key)
+    }
+
+    /** 列出指定桶当前存活的 key（测试/诊断用）。 */
+    fun keys(bucket: CacheBucket): List<String> = synchronized(lock) {
+        bucketFiles(bucket).map { it.name }
     }
 
     /** 主动触发一次低空间检查与按「桶 3 → 桶 2 → 桶 1」优先级淘汰。 */
@@ -186,9 +264,36 @@ class ThreeBucketCache(
                 }
             }
         }
+        accessOrder.clear()
         onMemoryClear()
         log("cache cleared: freed=$freed bytes")
         freed
+    }
+
+    private data class Entry(
+        val file: File,
+        val name: String,
+        val size: Long,
+        val mtimeMs: Long,
+        val order: Long,
+    )
+
+    private fun orderKey(bucket: CacheBucket, name: String): String = "${bucket.dirName}/$name"
+
+    private fun isProtectedLocked(name: String): Boolean =
+        protectedPrefixCounts.keys.any { name.startsWith(it) }
+
+    private fun touchLocked(bucket: CacheBucket, file: File) {
+        accessCounter += 1L
+        accessOrder[orderKey(bucket, file.name)] = accessCounter
+        file.setLastModified(clockMs())
+    }
+
+    private fun onFileWrittenLocked(bucket: CacheBucket, file: File, allowOversized: Boolean) {
+        touchLocked(bucket, file)
+        evictForLowSpaceIfNeeded(0L, protectedFile = file)
+        val protectOversized = if (allowOversized && file.length() > quota.limitFor(bucket)) file else null
+        trimBucketToQuota(bucket, protectedFile = protectOversized)
     }
 
     private fun evictForLowSpaceIfNeeded(
@@ -204,15 +309,16 @@ class ThreeBucketCache(
     private fun evictAcrossBuckets(targetFreeBytes: Long, protectedFile: File? = null): Long {
         if (targetFreeBytes <= 0L) return 0L
         var freed = 0L
+        val protectedPath = protectedFile?.let { runCatching { it.canonicalPath }.getOrNull() }
         for (bucket in CacheBucket.LOW_SPACE_EVICTION_ORDER) {
             if (freed >= targetFreeBytes) break
-            val files = bucketFiles(bucket).sortedBy { it.lastModified() }
-            for (file in files) {
+            for (entry in sortedOldestFirst(bucket)) {
                 if (freed >= targetFreeBytes) break
-                if (protectedFile != null && file.canonicalPath == protectedFile.canonicalPath) continue
-                val size = file.length()
-                if (file.delete()) {
-                    freed += size
+                if (protectedPath != null && runCatching { entry.file.canonicalPath }.getOrNull() == protectedPath) continue
+                if (isProtectedLocked(entry.name)) continue
+                if (entry.file.delete()) {
+                    freed += entry.size
+                    accessOrder.remove(orderKey(bucket, entry.name))
                 }
             }
         }
@@ -221,27 +327,63 @@ class ThreeBucketCache(
 
     private fun trimBucketToQuota(bucket: CacheBucket, protectedFile: File? = null) {
         val limit = quota.limitFor(bucket)
-        val files = bucketFiles(bucket).sortedBy { it.lastModified() }
-        var total = files.sumOf { it.length() }
+        val entries = sortedOldestFirst(bucket)
+        var total = entries.sumOf { it.size }
         if (total <= limit) return
-        for (file in files) {
+        val protectedPath = protectedFile?.let { runCatching { it.canonicalPath }.getOrNull() }
+        for (entry in entries) {
             if (total <= limit) break
-            if (protectedFile != null && file.canonicalPath == protectedFile.canonicalPath) continue
-            val size = file.length()
-            if (file.delete()) {
-                total -= size
+            if (protectedPath != null && runCatching { entry.file.canonicalPath }.getOrNull() == protectedPath) continue
+            if (isProtectedLocked(entry.name)) continue
+            if (entry.file.delete()) {
+                total -= entry.size
+                accessOrder.remove(orderKey(bucket, entry.name))
             }
         }
     }
 
+    private fun sortedOldestFirst(bucket: CacheBucket): List<Entry> =
+        bucketFiles(bucket)
+            .map { file ->
+                Entry(
+                    file = file,
+                    name = file.name,
+                    size = file.length(),
+                    mtimeMs = file.lastModified(),
+                    order = accessOrder[orderKey(bucket, file.name)] ?: 0L,
+                )
+            }
+            .sortedWith(
+                compareBy<Entry> { it.mtimeMs }
+                    .thenBy { it.order }
+                    .thenBy { it.name },
+            )
+
     private fun bucketFiles(bucket: CacheBucket): List<File> {
         val dir = bucketDir(bucket)
         if (!dir.isDirectory) return emptyList()
-        return dir.listFiles().orEmpty().filter { it.isFile && !it.name.endsWith(".tmp") }
+        return dir.listFiles().orEmpty().filter { it.isFile && !it.name.endsWith(".tmp") && !it.name.startsWith(".") }
     }
 
-    private fun sanitizeKey(key: String): String =
-        key.replace(Regex("[^A-Za-z0-9._-]"), "_")
+    private fun sanitizeKey(key: String): String {
+        var cleaned = key.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        while (cleaned.contains("..")) {
+            cleaned = cleaned.replace("..", "_")
+        }
+        while (cleaned.startsWith('.')) {
+            cleaned = "_" + cleaned.substring(1)
+        }
+        if (cleaned.length > MAX_KEY_BYTES) {
+            cleaned = cleaned.substring(0, MAX_KEY_BYTES)
+        }
+        if (cleaned.endsWith(".tmp")) {
+            cleaned = cleaned.dropLast(4) + "_tmp"
+        }
+        if (cleaned.isEmpty()) {
+            cleaned = "_"
+        }
+        return cleaned
+    }
 }
 
 internal object AppMediaCache {

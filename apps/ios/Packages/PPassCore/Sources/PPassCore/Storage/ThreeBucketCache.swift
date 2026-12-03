@@ -78,6 +78,8 @@ public final class ThreeBucketCache: @unchecked Sendable {
     /// 同秒内多次写入/读取时递增序号，保证 LRU 顺序确定性（不依赖文件系统时间戳粗粒度）。
     private var accessCounter: Int64 = 0
     private var accessOrder: [String: Int64] = [:]
+    /// 活跃播放保护前缀计数（支持同一前缀多次 protect/unprotect 配对不提前失效）。
+    private var protectedPrefixCounts: [String: Int] = [:]
 
     public init(cachesRoot: URL = ThreeBucketCache.defaultCachesRoot(),
                 quota: ThreeBucketQuota? = nil,
@@ -108,19 +110,46 @@ public final class ThreeBucketCache: @unchecked Sendable {
         cachesRoot.appendingPathComponent(bucket.dirName, isDirectory: true)
     }
 
-    /// 校验文件名：只允许安全字符（避免 `../` 逃逸）。
+    /// 校验文件名：只允许安全字符（避免 `../` 逃逸、隐藏文件或 `.tmp` 临时文件冲突）。
     public static func isSafeKey(_ key: String) -> Bool {
-        !key.isEmpty && key.utf8.count <= 128 && key.utf8.allSatisfy { b in
+        !key.isEmpty &&
+        !key.hasPrefix(".") &&
+        !key.hasSuffix(".tmp") &&
+        !key.contains("..") &&
+        key.utf8.count <= 128 &&
+        key.utf8.allSatisfy { b in
             (b >= 0x30 && b <= 0x39) || // 0-9
             (b >= 0x41 && b <= 0x5A) || // A-Z
             (b >= 0x61 && b <= 0x7A) || // a-z
             b == 0x2D || b == 0x5F || b == 0x2E // - _ .
-        } && !key.contains("..")
+        }
+    }
+
+    /// 校验保护前缀：只允许安全字符且不能为空，避免空串或 `..` 误伤。
+    public static func isSafePrefix(_ prefix: String) -> Bool {
+        !prefix.isEmpty &&
+        !prefix.hasPrefix(".") &&
+        !prefix.contains("..") &&
+        prefix.utf8.count <= 128 &&
+        prefix.utf8.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || // 0-9
+            (b >= 0x41 && b <= 0x5A) || // A-Z
+            (b >= 0x61 && b <= 0x7A) || // a-z
+            b == 0x2D || b == 0x5F || b == 0x2E // - _ .
+        }
     }
 
     private func fileURL(bucket: CacheBucket, key: String) -> URL? {
         guard Self.isSafeKey(key) else { return nil }
         return directory(for: bucket).appendingPathComponent(key, isDirectory: false)
+    }
+
+    /// 为外部写入方（如 Rust 分片写盘）分配安全的目标路径并确保桶目录存在。
+    public func fileURLForExternalWrite(bucket: CacheBucket, key: String) -> URL? {
+        guard Self.isSafeKey(key) else { return nil }
+        let dir = directory(for: bucket)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent(key, isDirectory: false)
     }
 
     /// 读取缓存字节并刷新 LRU 访问时间。
@@ -198,6 +227,60 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
+    /// 登记外部写入方（如 Rust）落盘的文件：更新确定性 LRU 访问序、检查 `< 1 GB` 低空间并按配额裁剪（保留活跃播放保护条目）。
+    @discardableResult
+    public func registerExternalWrite(bucket: CacheBucket, key: String) -> Bool {
+        lock.withLock {
+            guard let url = fileURL(bucket: bucket, key: key),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  (attrs[.type] as? FileAttributeType) == .typeRegular
+            else { return false }
+
+            touchUnlocked(url: url, bucket: bucket, key: key)
+
+            if let free = availableBytesProvider(), free < ThreeBucketQuota.lowSpaceThresholdBytes {
+                let targetReclaim = ThreeBucketQuota.lowSpaceThresholdBytes - free
+                _ = evictLowSpaceUnlocked(
+                    targetReclaimBytes: targetReclaim,
+                    excludingBucket: nil,
+                    excludingKey: orderKey(bucket, key)
+                )
+            }
+
+            enforceBucketLimitUnlocked(bucket)
+            return true
+        }
+    }
+
+    /// 将指定前缀加入活跃播放保护名单；期间单桶 LRU 与 `< 1 GB` 低空间淘汰均不得删除匹配条目。
+    public func protect(prefix: String) {
+        guard Self.isSafePrefix(prefix) else { return }
+        lock.withLock {
+            protectedPrefixCounts[prefix, default: 0] += 1
+        }
+    }
+
+    /// 解除对指定前缀的活跃播放保护；若对应桶当前超过配额，立即按 LRU 回收至配额上限。
+    public func unprotect(prefix: String) {
+        guard Self.isSafePrefix(prefix) else { return }
+        lock.withLock {
+            guard let count = protectedPrefixCounts[prefix] else { return }
+            if count <= 1 {
+                protectedPrefixCounts.removeValue(forKey: prefix)
+                for bucket in CacheBucket.allCases {
+                    enforceBucketLimitUnlocked(bucket)
+                }
+            } else {
+                protectedPrefixCounts[prefix] = count - 1
+            }
+        }
+    }
+
+    /// 查询指定 key 当前是否受活跃播放保护（测试/诊断用）。
+    public func isProtected(key: String) -> Bool {
+        lock.withLock { isProtectedUnlocked(key) }
+    }
+
     /// 显式触发低空间淘汰（按 桶 3 → 桶 2 → 桶 1 顺序，至少腾出 `targetReclaimBytes` 字节；返回实际腾出字节数）。
     @discardableResult
     public func evictForLowSpace(targetReclaimBytes: Int64) -> Int64 {
@@ -255,6 +338,10 @@ public final class ThreeBucketCache: @unchecked Sendable {
         "\(bucket.rawValue)/\(name)"
     }
 
+    private func isProtectedUnlocked(_ name: String) -> Bool {
+        protectedPrefixCounts.keys.contains { name.hasPrefix($0) }
+    }
+
     private func touchUnlocked(url: URL, bucket: CacheBucket, key: String) {
         accessCounter &+= 1
         accessOrder[orderKey(bucket, key)] = accessCounter
@@ -300,6 +387,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
         let fm = FileManager.default
         for entry in sortedOldestFirst(entries) {
             guard total > limit else { break }
+            if isProtectedUnlocked(entry.name) { continue }
             if (try? fm.removeItem(at: entry.url)) != nil {
                 total -= entry.size
                 accessOrder.removeValue(forKey: orderKey(bucket, entry.name))
@@ -307,7 +395,11 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    private func evictLowSpaceUnlocked(targetReclaimBytes: Int64, excludingBucket: CacheBucket?) -> Int64 {
+    private func evictLowSpaceUnlocked(
+        targetReclaimBytes: Int64,
+        excludingBucket: CacheBucket?,
+        excludingKey: String? = nil
+    ) -> Int64 {
         guard targetReclaimBytes > 0 else { return 0 }
         var reclaimed: Int64 = 0
         let fm = FileManager.default
@@ -316,6 +408,8 @@ public final class ThreeBucketCache: @unchecked Sendable {
             guard reclaimed < targetReclaimBytes else { break }
             for entry in sortedOldestFirst(bucketEntriesUnlocked(bucket)) {
                 guard reclaimed < targetReclaimBytes else { break }
+                if let excludingKey, orderKey(bucket, entry.name) == excludingKey { continue }
+                if isProtectedUnlocked(entry.name) { continue }
                 if (try? fm.removeItem(at: entry.url)) != nil {
                     reclaimed += entry.size
                     accessOrder.removeValue(forKey: orderKey(bucket, entry.name))
