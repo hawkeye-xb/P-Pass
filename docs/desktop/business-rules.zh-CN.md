@@ -291,7 +291,7 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 | `ingest-temp` | `originals/**/.ppf-ingest-<pid>-<纳秒>.part` | 跨卷入库 `publish_no_clobber`（§4.4） | 名字里的 pid = 本进程（可能正在复制）；有索引行指向这个路径 | 无（同 `supersede-staging`） | 普通文件、前后缀严格匹配、pid 不是本进程、没有索引行 | `ResidueSweeper` |
 | `thumb-temp` | `<缩略图根>/<xx>/.thumb-XXXXXX`（6 位字母数字；缩略图根在本机 `libraries/<库 ID>/thumbs`，#1260 之前是 `.ppf/thumbs`） | 缩略图原子写入（`media_codec`） | 未过宽限的视为正在写 | `RESIDUE_GRACE` | 普通文件、名字严格匹配、mtime 过宽限 | `ResidueSweeper` |
 | `thumb-orphan` | `<缩略图根>/<xx>/<hash>.{256,1024,1440}.jpg` | 缩略图生成（§5.5） | 索引里有这个 hash（快照 + 删除前逐个现查）；索引为空整类跳过（分不清没照片与索引丢失） | `RESIDUE_GRACE` | 普通文件、名字严格匹配且 `<xx>` = hash 前两位、索引里没有、mtime 过宽限 | `ResidueSweeper` |
-| — | `.ppf/blobs/`（数据）+ 本机 `libraries/<库 ID>/blobs.db`（元数据，#1260） | 旧管线回退拉取（iroh store） | 启动这一刻没有传输在飞 | 无 | 必须在 `Blobs::open` 之前处理：启动时数据目录整个 rename 成 `.ppf/blobs-retired-<pid>-<纳秒>`（O(1)，与内容多少无关），挪走了（或本来就没有）才删本机的元数据库，两边同一个退役动作；是真目录才挪，符号链接 / 文件不碰 | `retire_blob_store`（启动同步） |
+| — | `.ppf/blobs/`（数据）+ 本机 `libraries/<库 ID>/blobs.db`（元数据，#1260） | 备份拉取 + 播放/原图 `TryReference` 临时 outboard（#2263） | 运行期播放过期或超额（`PlaybackGcConfig`：60s 扫描 / 10 分钟 TTL / 64 个 / 128 MiB）；启动这一刻没有传输在飞 | 无 | 运行期 `Blobs::push` 仅以 `ImportMode::TryReference` 引用 `originals/`、不复制媒体文件，只持有有限 `TempTag` 并由周期 GC 清理 `.obao4`；启动时数据目录整个 rename 成 `.ppf/blobs-retired-<pid>-<纳秒>`（O(1)，与内容多少无关），挪走了（或本来就没有）才删本机的元数据库，两边同一个退役动作；是真目录才挪，符号链接 / 文件不碰 | `Blobs::open_split_with_playback_gc` + `retire_blob_store` |
 | — | `.ppf/flow-blobs/`（数据）+ 本机 `libraries/<库 ID>/flow-blobs.db`（元数据，#1260） | Flow 拉取（iroh store） | `Db::active_flow_content_hashes` | — | iroh 周期 GC（§3.4） | iroh GC |
 
 - 不在清单里的文件：`originals/` 里被索引的照片、库标记 `.ppf/library-id`、本机 `libraries/<库 ID>/index.sqlite*`（SQLite 自管）、身份私钥、`ipc.token`、`logs/`（§9.1 轮转）、有索引行的缩略图。

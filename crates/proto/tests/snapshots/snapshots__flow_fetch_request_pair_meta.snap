@@ -1,0 +1,21 @@
+---
+source: crates/proto/tests/snapshots.rs
+expression: json
+---
+{
+  "queue_sequence": 19,
+  "pairing_id": "epoch-7",
+  "lease_token": "lease-pair",
+  "content_hash": "0505050505050505050505050505050505050505050505050505050505050505",
+  "file_name": "IMG_0019.MOV",
+  "media_type": "video/quicktime",
+  "provider": "peer-token",
+  "capture_at_ms": 1790243013123,
+  "size_bytes": 1850000,
+  "source_album": "Recents",
+  "source_kind": "library",
+  "pair_group_id": "lp-group-19",
+  "pair_role": "companion",
+  "pair_kind": "live_photo",
+  "pair_primary_hash": "0303030303030303030303030303030303030303030303030303030303030303"
+}

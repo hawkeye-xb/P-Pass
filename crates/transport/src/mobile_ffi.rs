@@ -338,6 +338,12 @@ pub struct ProtoFlowFetchRequest {
     pub pair_group_id: Option<String>,
     #[uniffi(default = None)]
     pub pair_role: Option<String>,
+    /// Pair category (`"live_photo"` or `"motion_photo"`).
+    #[uniffi(default = None)]
+    pub pair_kind: Option<String>,
+    /// BLAKE3 hex hash of the paired primary asset (when forwarding a companion video).
+    #[uniffi(default = None)]
+    pub pair_primary_hash: Option<String>,
 }
 
 impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
@@ -357,6 +363,8 @@ impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
             source_kind,
             pair_group_id,
             pair_role,
+            pair_kind,
+            pair_primary_hash,
         } = value;
         proto::FlowFetchRequest {
             queue_sequence,
@@ -373,6 +381,8 @@ impl From<ProtoFlowFetchRequest> for proto::FlowFetchRequest {
             source_kind,
             pair_group_id,
             pair_role,
+            pair_kind,
+            pair_primary_hash,
         }
     }
 }
@@ -394,6 +404,8 @@ impl From<proto::FlowFetchRequest> for ProtoFlowFetchRequest {
             source_kind,
             pair_group_id,
             pair_role,
+            pair_kind,
+            pair_primary_hash,
         } = value;
         ProtoFlowFetchRequest {
             queue_sequence,
@@ -410,6 +422,8 @@ impl From<proto::FlowFetchRequest> for ProtoFlowFetchRequest {
             source_kind,
             pair_group_id,
             pair_role,
+            pair_kind,
+            pair_primary_hash,
         }
     }
 }
@@ -760,6 +774,129 @@ pub trait StreamListener: Send + Sync {
     fn on_closed(&self, error: Option<String>);
 }
 
+/// UniFFI handle to [`crate::VideoRangeStream`] for chunk-verified remote video playback.
+#[derive(uniffi::Object)]
+pub struct VideoRangeStream {
+    runtime: Arc<tokio::runtime::Runtime>,
+    inner: crate::VideoRangeStream,
+    close_listener: CloseListenerSlot,
+}
+
+#[uniffi::export]
+impl VideoRangeStream {
+    /// BLAKE3 Bao-verified total video byte length.
+    pub fn total_size(&self) -> u64 {
+        self.inner.total_size()
+    }
+
+    /// BLAKE3 hash of the video (64 lowercase hex chars).
+    pub fn content_hash(&self) -> String {
+        hex_lower(&self.inner.content_hash())
+    }
+
+    /// Bytes currently cached in the temporary playback scratch store.
+    pub fn local_bytes(&self) -> Result<u64, FfiError> {
+        self.runtime
+            .block_on(self.inner.local_bytes())
+            .map_err(FfiError::from)
+    }
+
+    /// Read verified bytes `[offset, offset + len)`. Concurrent seeks preempt older requests.
+    pub fn read_range(
+        &self,
+        offset: u64,
+        len: u64,
+        cancel: Option<Arc<FetchCancel>>,
+    ) -> Result<Vec<u8>, FfiError> {
+        let want =
+            usize::try_from(len).map_err(|_| invalid("video range length overflows usize"))?;
+        if want > crate::MAX_VIDEO_RANGE_READ_BYTES {
+            return Err(invalid(format!(
+                "video range read {want} bytes exceeds {} byte limit",
+                crate::MAX_VIDEO_RANGE_READ_BYTES
+            )));
+        }
+        let token = cancel
+            .as_ref()
+            .map_or_else(tokio_util::sync::CancellationToken::new, |c| {
+                c.token.clone()
+            });
+        let result = self
+            .runtime
+            .block_on(self.inner.read_range(offset, want, &token))
+            .map_err(FfiError::from);
+        if let Err(error) = &result {
+            notify_peer_closed(&self.close_listener, error);
+        }
+        result
+    }
+
+    /// Bind an authenticated `127.0.0.1:0` HTTP range server (`GET`/`HEAD`) backed by this stream.
+    pub fn start_loopback_server(
+        &self,
+        content_type: String,
+    ) -> Result<Arc<LoopbackRangeServer>, FfiError> {
+        let close_listener = Arc::clone(&self.close_listener);
+        let observer: crate::ErrorObserver = Arc::new(move |err| {
+            if let TransportError::PeerClosed { peer, code } = err {
+                let ffi_err = FfiError::PeerClosed {
+                    node_id: peer.to_string(),
+                    code: *code,
+                };
+                notify_peer_closed(&close_listener, &ffi_err);
+            }
+        });
+        let server = self
+            .runtime
+            .block_on(crate::LoopbackRangeServer::start_with_observer(
+                self.inner.clone(),
+                content_type,
+                Some(observer),
+            ))
+            .map_err(FfiError::from)?;
+        Ok(Arc::new(LoopbackRangeServer {
+            runtime: Arc::clone(&self.runtime),
+            inner: server,
+        }))
+    }
+
+    /// Stop active seeks, close the transport stream, and delete temporary scratch storage.
+    /// Named `shutdown`, not `close`: Kotlin's generated class already has `AutoCloseable.close()`.
+    pub fn shutdown(&self) {
+        self.runtime.block_on(self.inner.close());
+    }
+}
+
+/// UniFFI handle to [`crate::LoopbackRangeServer`].
+#[derive(uniffi::Object)]
+pub struct LoopbackRangeServer {
+    runtime: Arc<tokio::runtime::Runtime>,
+    inner: crate::LoopbackRangeServer,
+}
+
+#[uniffi::export]
+impl LoopbackRangeServer {
+    /// Bound `127.0.0.1` port.
+    pub fn port(&self) -> u16 {
+        self.inner.port()
+    }
+
+    /// 128-bit CSPRNG URL path token.
+    pub fn token(&self) -> String {
+        self.inner.token().to_owned()
+    }
+
+    /// Full authenticated loopback URL (`http://127.0.0.1:<port>/<token>`).
+    pub fn url(&self) -> String {
+        self.inner.url().to_owned()
+    }
+
+    /// Stop accepting new requests and close the underlying [`VideoRangeStream`].
+    pub fn shutdown(&self) {
+        self.runtime.block_on(self.inner.shutdown());
+    }
+}
+
 /// Stops one [`CtrlClient::open_stream`]; idempotent, sticky.
 #[derive(uniffi::Object)]
 pub struct StreamHandle {
@@ -855,7 +992,7 @@ pub struct CallTrace {
 /// queue behind each other on the daemon's per-connection serial serve loop.
 #[derive(uniffi::Object)]
 pub struct CtrlClient {
-    runtime: tokio::runtime::Runtime,
+    runtime: Arc<tokio::runtime::Runtime>,
     transport: Mutex<Option<Arc<IrohTransport>>>,
     next_id: AtomicU64,
     close_listener: CloseListenerSlot,
@@ -896,7 +1033,7 @@ impl CtrlClient {
                 msg: format!("endpoint bind exceeded {} ms", deadline.as_millis()),
             })??;
         Ok(Arc::new(Self {
-            runtime,
+            runtime: Arc::new(runtime),
             transport: Mutex::new(Some(Arc::new(transport))),
             next_id: AtomicU64::new(1),
             close_listener: Arc::new(Mutex::new(None)),
@@ -958,6 +1095,40 @@ impl CtrlClient {
             notify_peer_closed(&self.close_listener, error);
         }
         Ok(hex32(&result?))
+    }
+
+    /// Open a range-seeking verified video stream (`VideoRangeStream`) for `asset.blob_ticket`.
+    ///
+    /// Checks `ChunkRanges::last_chunk()` against `declared_size` immediately and uses
+    /// bounded 16 KiB-aligned chunks + 256–512 KiB lookahead inside `scratch_dir`.
+    pub fn open_video_range_stream(
+        &self,
+        ticket: String,
+        scratch_dir: String,
+        declared_size: u64,
+        stall_ms: u64,
+    ) -> Result<Arc<VideoRangeStream>, FfiError> {
+        let transport = self.live()?;
+        let stall = ms_or(stall_ms, 20_000);
+        let scratch = PathBuf::from(&scratch_dir);
+        let result = self
+            .runtime
+            .block_on(crate::VideoRangeStream::open(
+                &transport,
+                &scratch,
+                ticket.trim(),
+                declared_size,
+                stall,
+            ))
+            .map_err(FfiError::from);
+        if let Err(error) = &result {
+            notify_peer_closed(&self.close_listener, error);
+        }
+        Ok(Arc::new(VideoRangeStream {
+            runtime: Arc::clone(&self.runtime),
+            inner: result?,
+            close_listener: Arc::clone(&self.close_listener),
+        }))
     }
 
     /// Sends `{id, method, params}` to the daemon named by [peer_token] (the
@@ -1396,6 +1567,8 @@ mod tests {
             source_kind: None,
             pair_group_id: None,
             pair_role: None,
+            pair_kind: None,
+            pair_primary_hash: None,
         }
     }
 
@@ -1413,12 +1586,20 @@ mod tests {
         let mut wire: proto::FlowFetchRequest = proto::codec::decode(&legacy).unwrap();
         assert!(wire.source_album.is_none() && wire.source_kind.is_none());
         assert!(wire.pair_group_id.is_none() && wire.pair_role.is_none());
+        assert!(wire.pair_kind.is_none() && wire.pair_primary_hash.is_none());
         wire.source_album = Some("Camera".into());
         wire.source_kind = Some("library".into());
         wire.pair_group_id = Some("group".into());
-        wire.pair_role = Some("primary".into());
+        wire.pair_role = Some("companion".into());
+        wire.pair_kind = Some("live_photo".into());
+        wire.pair_primary_hash = Some("cd".repeat(32));
         let extended = proto::codec::encode(&wire).unwrap();
         let via_ffi = decode_flow_fetch_request(extended.clone()).unwrap();
+        assert_eq!(via_ffi.pair_kind.as_deref(), Some("live_photo"));
+        assert_eq!(
+            via_ffi.pair_primary_hash.as_deref(),
+            Some("cd".repeat(32).as_str())
+        );
         assert_eq!(encode_flow_fetch_request(via_ffi).unwrap(), extended);
     }
 
@@ -2059,6 +2240,204 @@ mod tests {
 
         assert!(PairPhone::start("12345".into(), token, phone, desk).is_err());
         assert_eq!(node_fingerprint("ab12cd34".repeat(8)), "AB12 CD34");
+    }
+
+    #[test]
+    fn ctrl_client_opens_video_range_stream_and_serves_loopback_ranges() {
+        use std::io::{Read as _, Write as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("sample.mp4");
+        let payload = vec![0x5Au8; 640 * 1024];
+        std::fs::write(&src, &payload).unwrap();
+        let hash = *blake3::hash(&payload).as_bytes();
+
+        let provider_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ticket, _ptp, pblobs) = provider_rt.block_on(async {
+            let ptp =
+                IrohTransport::bind(TransportConfig::loopback(
+                    vec![crate::ALPN_BLOBS.to_owned()],
+                ))
+                .await
+                .unwrap();
+            let addr_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !ptp.local_addr().has_addrs() {
+                assert!(
+                    tokio::time::Instant::now() < addr_deadline,
+                    "loopback provider never published a local address"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let mut blobs = crate::Blobs::open(&ptp, &dir.path().join("provider-store"))
+                .await
+                .unwrap();
+            blobs.serve();
+            let ticket = blobs.push(hash, &src).await.unwrap();
+            (ticket, ptp, blobs)
+        });
+
+        let client = offline_client();
+        let scratch = dir.path().join("ffi-scratch");
+        let stream = client
+            .open_video_range_stream(
+                ticket,
+                scratch.to_string_lossy().into_owned(),
+                payload.len() as u64,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(stream.total_size(), payload.len() as u64);
+        assert_eq!(stream.content_hash(), hex_lower(&hash));
+
+        let head = stream.read_range(0, 64, None).unwrap();
+        assert_eq!(head, payload[..64]);
+
+        let server = stream.start_loopback_server("video/mp4".into()).unwrap();
+        assert!(server.url().contains(&server.token()));
+
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+        let req = format!(
+            "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-31\r\nConnection: close\r\n\r\n",
+            server.token()
+        );
+        tcp.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        tcp.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.starts_with("HTTP/1.1 206 Partial Content"), "{text}");
+
+        server.shutdown();
+        client.shutdown();
+        provider_rt.block_on(pblobs.close());
+    }
+
+    #[test]
+    fn loopback_server_notifies_peer_close_listener_only_on_peer_closed() {
+        use crate::{Blobs, Transport as _};
+        use futures_core::Stream as _;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyCloseListener(Mutex<Vec<(String, u64)>>);
+        impl PeerCloseListener for SpyCloseListener {
+            fn on_peer_closed(&self, node_id: String, code: u64) {
+                self.0.lock().unwrap().push((node_id, code));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut payload = vec![0u8; 512 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13) & 0xFF) as u8;
+        }
+        let src = dir.path().join("ffi-loopback-close.mp4");
+        std::fs::write(&src, &payload).unwrap();
+        let hash = *blake3::hash(&payload).as_bytes();
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let allowed_gate = Arc::clone(&allowed);
+        let provider_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ptp, pblobs, ticket, listen_task) = provider_rt.block_on(async {
+            let tp = IrohTransport::bind(TransportConfig::loopback(vec![
+                crate::ALPN_CTRL.to_owned(),
+                crate::ALPN_BLOBS.to_owned(),
+            ]))
+            .await
+            .unwrap();
+            let blobs = Blobs::open(&tp, &dir.path().join("provider-store"))
+                .await
+                .unwrap();
+            blobs.attach_to_listener(Arc::new(move |_| {
+                let ok = allowed_gate.load(Ordering::Acquire);
+                Box::pin(async move { ok })
+            }));
+            let listener = tp.clone();
+            let listen_task = tokio::spawn(async move {
+                let incoming = listener.listen().await;
+                tokio::pin!(incoming);
+                while std::future::poll_fn(|cx| incoming.as_mut().poll_next(cx))
+                    .await
+                    .is_some()
+                {}
+            });
+            let addr_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !tp.local_addr().has_addrs() {
+                assert!(
+                    tokio::time::Instant::now() < addr_deadline,
+                    "loopback provider never published a local address"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ticket = blobs.push(hash, &src).await.unwrap();
+            (tp, blobs, ticket, listen_task)
+        });
+
+        let spy = Arc::new(SpyCloseListener(Mutex::new(Vec::new())));
+        let client = offline_client();
+        client.set_peer_close_listener(Some(spy.clone()));
+        let stream = client
+            .open_video_range_stream(
+                ticket,
+                dir.path()
+                    .join("client-scratch")
+                    .to_string_lossy()
+                    .into_owned(),
+                payload.len() as u64,
+                10_000,
+            )
+            .unwrap();
+
+        // FFI range read cap check must reject > MAX_VIDEO_RANGE_READ_BYTES without calling listener.
+        assert!(stream
+            .read_range(0, (crate::MAX_VIDEO_RANGE_READ_BYTES + 1) as u64, None)
+            .is_err());
+        assert!(spy.0.lock().unwrap().is_empty());
+
+        let server = stream.start_loopback_server("video/mp4".into()).unwrap();
+
+        // 403 / 416 HTTP errors and local client errors must not notify close listener.
+        {
+            let mut tcp = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            let bad_req =
+                "GET /wrongtoken HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            tcp.write_all(bad_req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).unwrap();
+            assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 403"));
+        }
+        assert!(spy.0.lock().unwrap().is_empty());
+
+        // Revoke authorization mid-playback -> provider rejects with DENIED_CLOSE_CODE (403).
+        allowed.store(false, Ordering::Release);
+        {
+            let mut tcp = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            let req = format!(
+                "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n",
+                server.token()
+            );
+            tcp.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).unwrap();
+            assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 502"));
+        }
+        assert_eq!(
+            *spy.0.lock().unwrap(),
+            vec![(
+                ptp.node_id().to_string(),
+                crate::blobs::DENIED_CLOSE_CODE as u64
+            )]
+        );
+
+        server.shutdown();
+        client.shutdown();
+        listen_task.abort();
+        provider_rt.block_on(pblobs.close());
     }
 
     /// 测试用：指向 [server] 的 blobs 票据（内容不存在也无所谓——准入在握手时就拒了）。

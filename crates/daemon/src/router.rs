@@ -33,6 +33,8 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "thumbnail.v1",
     proto::capabilities::THUMB_1440_V1,
     proto::capabilities::ALBUMS_V1,
+    proto::capabilities::VIDEO_RANGE_V1,
+    proto::capabilities::LIVEPHOTO_V1,
     PAIR_STATUS_CAPABILITY,
     PAIR_CANCEL_CAPABILITY,
     FLOW_SUPERSEDE_CAPABILITY,

@@ -296,6 +296,22 @@ async fn album_rpc_permission_matrix_snapshot_and_push_events() {
         "missing albums.v1: {:?}",
         hello.capabilities
     );
+    assert!(
+        hello
+            .capabilities
+            .iter()
+            .any(|c| c == capabilities::VIDEO_RANGE_V1),
+        "missing video.range.v1: {:?}",
+        hello.capabilities
+    );
+    assert!(
+        hello
+            .capabilities
+            .iter()
+            .any(|c| c == capabilities::LIVEPHOTO_V1),
+        "missing livephoto.v1: {:?}",
+        hello.capabilities
+    );
 
     // 3. Seed two physical files + assets in library, plus one kind='source' album.
     let hash1 = [0x11u8; 32];

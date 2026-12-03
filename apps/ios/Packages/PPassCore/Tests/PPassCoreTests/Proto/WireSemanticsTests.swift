@@ -152,4 +152,35 @@ final class WireSemanticsTests: XCTestCase {
         XCTAssertEqual(renamed.sizeBytes, 0)
         XCTAssertNotEqual(try JSONValue.from(renamed), golden)
     }
+
+    /// M2.5 扩展字段向后兼容：缺省不落盘，含未知字段也能正常解码。
+    func testMotionClipAndFlowPairBackwardCompatAndUnknownFields() throws {
+        let legacyAsset = try ProtoJSON.decode(
+            AssetMeta.self,
+            from: Data(#"{"hash":"aa","taken_at":1,"media_type":"image/jpeg","width":10,"height":10,"bytes":5,"future":true}"#.utf8)
+        )
+        XCTAssertNil(legacyAsset.motionClip)
+        XCTAssertNil(legacyAsset.durationMs)
+        let encodedLegacy = try JSONValue.from(legacyAsset)
+        if case let .object(dict) = encodedLegacy {
+            XCTAssertNil(dict["motion_clip"])
+        } else {
+            XCTFail("expected JSON object")
+        }
+
+        let withClip = try ProtoJSON.decode(
+            AssetMeta.self,
+            from: Data(#"{"hash":"aa","taken_at":1,"media_type":"image/heic","width":10,"height":10,"bytes":5,"motion_clip":{"blob_hash":"bb","length":128,"kind":"live_photo","future":"v"}}"#.utf8)
+        )
+        XCTAssertEqual(withClip.motionClip, MotionClip(blobHash: "bb", offset: 0, length: 128, kind: "live_photo"))
+
+        let legacyFlow = try ProtoJSON.decode(
+            FlowFetchRequest.self,
+            from: Data(#"{"queue_sequence":1,"pairing_id":"p","lease_token":"l","content_hash":"h","file_name":"a.jpg","media_type":"image/jpeg","provider":"pr"}"#.utf8)
+        )
+        XCTAssertNil(legacyFlow.pairKind)
+        XCTAssertNil(legacyFlow.pairPrimaryHash)
+        XCTAssertEqual(Capabilities.videoRange, "video.range.v1")
+        XCTAssertEqual(Capabilities.livephoto, "livephoto.v1")
+    }
 }

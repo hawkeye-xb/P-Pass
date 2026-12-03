@@ -19,8 +19,13 @@ mod pair_link;
 mod provider;
 /// #548：Rust → logcat 出口的脱敏（daemon `redact()` 的日志口径拷贝，跑共用向量）。
 pub mod redact;
+mod video_stream;
 
-pub use blobs::{export_temp_path, Blobs, PeerGate, EXPORT_TEMP_SUFFIX};
+pub use blobs::{
+    export_temp_path, BlobHold, Blobs, PeerGate, PlaybackGcConfig, PlaybackLease,
+    DEFAULT_PLAYBACK_GC_INTERVAL, DEFAULT_PLAYBACK_MAX_OUTBOARD_BYTES, DEFAULT_PLAYBACK_MAX_TAGS,
+    DEFAULT_PLAYBACK_TAG_TTL, EXPORT_TEMP_SUFFIX,
+};
 pub use conninfo::{ConnInfo, ConnectionStatus, PathKind};
 pub use iroh_impl::{
     node_id_from_secret_key, Admission, BiStream, Incoming, IrohTransport, PeerAddr,
@@ -32,6 +37,10 @@ pub use pair_link::{parse_pair_link, PairLink};
 pub use provider::BlobsProvider as AndroidBlobsProvider;
 pub use provider::{
     ActiveTransferStatus, BlobsProvider, ImportFallback, MediaImport, ServeError, SourceFault,
+};
+pub use video_stream::{
+    ErrorObserver, LoopbackRangeServer, VideoRangeStream, DEFAULT_VIDEO_LOOKAHEAD_BYTES,
+    MAX_VIDEO_LOOKAHEAD_BYTES, MAX_VIDEO_RANGE_READ_BYTES, MIN_VIDEO_LOOKAHEAD_BYTES,
 };
 
 use std::fmt;

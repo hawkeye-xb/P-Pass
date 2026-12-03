@@ -892,6 +892,7 @@ pub(crate) fn asset_meta_with_extra(
         source_count: extra.and_then(|e| e.source_count),
         pair_id: extra.and_then(|e| e.pair_id.clone()),
         pair_role: extra.and_then(|e| e.pair_role.clone()),
+        motion_clip: None,
     }
 }
 

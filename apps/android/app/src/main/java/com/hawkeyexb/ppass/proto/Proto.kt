@@ -204,6 +204,15 @@ data class AssetMeta(
     @SerialName("source_count") val sourceCount: Int? = null,
     @SerialName("pair_id") val pairId: String? = null,
     @SerialName("pair_role") val pairRole: String? = null,
+    @SerialName("motion_clip") val motionClip: MotionClip? = null,
+)
+
+@Serializable
+data class MotionClip(
+    @SerialName("blob_hash") val blobHash: String = "",
+    val offset: Long = 0L,
+    val length: Long = 0L,
+    val kind: String = "",
 )
 
 // ── Virtual Albums ──────────────────────────────────
@@ -391,6 +400,11 @@ data class FlowFetchRequest(
     @EncodeDefault(EncodeDefault.Mode.NEVER) val source: String = FLOW_SOURCE_AUTO,
     /** 来源相册名（系统相册或素材文件夹显示名；null 时不上线，保持与旧桌面兼容）。 */
     @SerialName("source_album") val sourceAlbum: String? = null,
+    @SerialName("source_kind") val sourceKind: String? = null,
+    @SerialName("pair_group_id") val pairGroupId: String? = null,
+    @SerialName("pair_role") val pairRole: String? = null,
+    @SerialName("pair_kind") val pairKind: String? = null,
+    @SerialName("pair_primary_hash") val pairPrimaryHash: String? = null,
 )
 
 const val FLOW_SOURCE_AUTO = "auto"
@@ -591,6 +605,15 @@ const val FLOW_SUPERSEDE_CAPABILITY = "flow.supersede.v1"
 
 /** Capability advertised by desktops supporting `ThumbSize.S1440`. */
 const val THUMB_1440_CAPABILITY = "thumb.1440.v1"
+
+/** Capability advertised by desktops supporting virtual album RPCs. */
+const val ALBUMS_CAPABILITY = "albums.v1"
+
+/** Capability advertised by desktops supporting range-seeking video streaming. */
+const val VIDEO_RANGE_CAPABILITY = "video.range.v1"
+
+/** Capability advertised by desktops supporting Live Photo / Motion Photo metadata (`MotionClip`, `pair_*`). */
+const val LIVEPHOTO_CAPABILITY = "livephoto.v1"
 
 object Codes {
     const val NOT_AUTHORIZED = "NOT_AUTHORIZED"
