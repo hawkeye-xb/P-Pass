@@ -221,16 +221,16 @@ final class ReviewPromptTests: XCTestCase {
         XCTAssertEqual(app.photosGuide, .none)
 
         let zhBanner = try XCTUnwrap(PhotosScreen.reviewPromptBannerModel(app: app, connection: app.connection))
-        XCTAssertEqual(zhBanner.text, "已安静帮你存好 128 张照片，觉得顺手的话给个评分？")
-        XCTAssertEqual(zhBanner.actionTitle, "去评分")
+        XCTAssertEqual(zhBanner.text, "已备份 128 张照片，如果帮上了忙，欢迎在 App Store 留个评价。")
+        XCTAssertEqual(zhBanner.actionTitle, "去评价")
         XCTAssertEqual(zhBanner.closeLabel, "关闭评分提示")
         XCTAssertEqual(zhBanner.accessibilityID, "photosReviewPromptBanner")
         XCTAssertEqual(zhBanner.writeURL.absoluteString, "https://apps.apple.com/app/id6822143047?action=write-review")
 
         app.setLanguage(.en)
         let enBanner = try XCTUnwrap(PhotosScreen.reviewPromptBannerModel(app: app, connection: app.connection))
-        XCTAssertEqual(enBanner.text, "Quietly backed up 128 photos so far. Enjoying P-Pass? Leave a rating.")
-        XCTAssertEqual(enBanner.actionTitle, "Rate")
+        XCTAssertEqual(enBanner.text, "128 photos backed up. If P-Pass helps, please leave a review.")
+        XCTAssertEqual(enBanner.actionTitle, "Review")
         XCTAssertEqual(enBanner.closeLabel, "Dismiss rating prompt")
         XCTAssertEqual(enBanner.accessibilityID, "photosReviewPromptBanner")
 
@@ -278,7 +278,7 @@ final class ReviewPromptTests: XCTestCase {
 
         XCTAssertEqual(SettingsLayout.moreRows, [.storage, .cache, .language, .version, .about, .rateApp])
         let zhRow = SettingsScreen.rateAppRowModel(app: app)
-        XCTAssertEqual(zhRow.title, "给 P-Pass 评分")
+        XCTAssertEqual(zhRow.title, "在 App Store 评价")
         XCTAssertEqual(zhRow.accessibilityID, "settingsRateAppButton")
         XCTAssertEqual(zhRow.writeURL.absoluteString, "https://apps.apple.com/app/id6822143047?action=write-review")
 
@@ -290,7 +290,7 @@ final class ReviewPromptTests: XCTestCase {
             let rateIndex = try XCTUnwrap(SettingsLayout.moreRows.firstIndex(of: .rateApp))
             let rateCell = try XCTUnwrap(
                 cv.cellForItem(at: IndexPath(item: rateIndex, section: 0)),
-                "更多页「给 P-Pass 评分」行应已实例化"
+                "更多页「在 App Store 评价」行应已实例化"
             )
             XCTAssertGreaterThanOrEqual(rateCell.frame.height, PPUI.Layout.rowMinHeight)
             XCTAssertLessThanOrEqual(rateCell.frame.maxX, 393)
@@ -302,7 +302,7 @@ final class ReviewPromptTests: XCTestCase {
             app.setLanguage(.en)
             pump()
             let enRow = SettingsScreen.rateAppRowModel(app: app)
-            XCTAssertEqual(enRow.title, "Rate P-Pass")
+            XCTAssertEqual(enRow.title, "Review on the App Store")
             let enNavLabels = allUILabelTexts(in: window)
             XCTAssertTrue(enNavLabels.contains("More"), "更多页英文标题应为 More，实际：\(enNavLabels)")
             let enRateCell = try XCTUnwrap(cv.cellForItem(at: IndexPath(item: rateIndex, section: 0)))
@@ -317,16 +317,118 @@ final class ReviewPromptTests: XCTestCase {
         XCTAssertTrue(ReviewPromptPrefs(directory: dir).state().moreEntryTapped)
     }
 
+    // MARK: - 375×667 Small-Screen Render & Layout Verification
+
+    /// 375×667 小屏（iPhone SE）双语真渲染与排版 sanity：验证 PhotosScreen 在 375pt 宽下完整渲染正文、CTA 与关闭按钮，不越界、CTA 单行不折、正文留宽充裕且多行折行高度合理。
+    func testReviewPromptBannerRendersCleanlyOn375SmallScreen() throws {
+        let smallSize = CGSize(width: 375, height: 667)
+        let cases: [(AppLanguage, Int64, String, String, String)] = [
+            (
+                .zh,
+                128,
+                "已备份 128 张照片，如果帮上了忙，欢迎在 App Store 留个评价。",
+                "去评价",
+                "关闭评分提示"
+            ),
+            (
+                .en,
+                128,
+                "128 photos backed up. If P-Pass helps, please leave a review.",
+                "Review",
+                "Dismiss rating prompt"
+            ),
+            (
+                .zh,
+                999_999,
+                "已备份 999,999 张照片，如果帮上了忙，欢迎在 App Store 留个评价。",
+                "去评价",
+                "关闭评分提示"
+            ),
+            (
+                .en,
+                999_999,
+                "999,999 photos backed up. If P-Pass helps, please leave a review.",
+                "Review",
+                "Dismiss rating prompt"
+            ),
+        ]
+
+        var stripByLang: [AppLanguage: Data] = [:]
+        for (lang, count, expectedBody, expectedAction, expectedClose) in cases {
+            let dir = try makeTempDir()
+            let app = makeEligibleApp(dir: dir, confirmed: count, autoBackup: true)
+            app.setLanguage(lang)
+
+            var measured = NoticeRowLayoutSnapshot()
+            let hosted = PhotosScreen()
+                .environmentObject(app)
+                .onPreferenceChange(NoticeRowFramePreferenceKey.self) { measured = $0 }
+
+            try withHostedView(hosted, size: smallSize) { window, pump in
+                pump()
+
+                XCTAssertEqual(measured.renderedText, expectedBody, "\(lang)@375x667 应渲染完整正文")
+                XCTAssertEqual(measured.renderedActionTitle, expectedAction, "\(lang)@375x667 应渲染 CTA 按钮")
+                XCTAssertEqual(measured.renderedCloseLabel, expectedClose, "\(lang)@375x667 应渲染关闭按钮读屏标签")
+
+                let cardFrame = try XCTUnwrap(measured.card, "\(lang)@375x667 缺少横幅卡片布局框")
+                let bodyFrame = try XCTUnwrap(measured.text, "\(lang)@375x667 缺少正文布局框")
+                let actionFrame = try XCTUnwrap(measured.action, "\(lang)@375x667 缺少 CTA 按钮布局框")
+                let closeFrame = try XCTUnwrap(measured.close, "\(lang)@375x667 缺少关闭按钮布局框")
+
+                // 所有真实渲染元素必须落在 375×667 可见视口内且尺寸非空
+                for (name, frame) in [("card", cardFrame), ("body", bodyFrame), ("action", actionFrame), ("close", closeFrame)] {
+                    XCTAssertGreaterThanOrEqual(frame.minX, 0, "\(lang) \(name) minX 越界: \(frame)")
+                    XCTAssertLessThanOrEqual(frame.maxX, smallSize.width, "\(lang) \(name) maxX 超出 375pt: \(frame)")
+                    XCTAssertGreaterThanOrEqual(frame.minY, 0, "\(lang) \(name) minY 越界: \(frame)")
+                    XCTAssertLessThanOrEqual(frame.maxY, smallSize.height, "\(lang) \(name) maxY 超出 667pt: \(frame)")
+                    XCTAssertGreaterThan(frame.width, 0, "\(lang) \(name) width 必须 > 0")
+                    XCTAssertGreaterThan(frame.height, 0, "\(lang) \(name) height 必须 > 0")
+                }
+
+                // 水平排版顺序：正文 → CTA → 关闭按钮，互不重叠且都在卡片内
+                XCTAssertGreaterThanOrEqual(bodyFrame.minX, cardFrame.minX, "\(lang) 正文左边界超出卡片")
+                XCTAssertLessThanOrEqual(bodyFrame.maxX, actionFrame.minX + 0.5, "\(lang) 正文与 CTA 重叠: body=\(bodyFrame) action=\(actionFrame)")
+                XCTAssertLessThanOrEqual(actionFrame.maxX, closeFrame.minX + 0.5, "\(lang) CTA 与关闭按钮重叠: action=\(actionFrame) close=\(closeFrame)")
+                XCTAssertLessThanOrEqual(closeFrame.maxX, cardFrame.maxX + 0.5, "\(lang) 关闭按钮超出卡片右边界")
+                XCTAssertFalse(bodyFrame.intersects(closeFrame), "\(lang) 正文与关闭按钮重叠")
+
+                // 折行与可点区 sanity：正文宽度充裕且高度在 1-4 行范围；CTA 单行不折；关闭按钮 >= 44pt 触控区
+                XCTAssertGreaterThanOrEqual(bodyFrame.width, 180, "\(lang)@375 正文可用宽度过窄: \(bodyFrame)")
+                XCTAssertLessThanOrEqual(bodyFrame.height, 95, "\(lang)@375 正文折行过多高度异常: \(bodyFrame)")
+                XCTAssertLessThanOrEqual(actionFrame.height, 32, "\(lang)@375 CTA 按钮不应折行: \(actionFrame)")
+                XCTAssertGreaterThanOrEqual(closeFrame.width, 44, "\(lang)@375 关闭按钮触控宽度不足 44pt: \(closeFrame)")
+                XCTAssertGreaterThanOrEqual(closeFrame.height, 44, "\(lang)@375 关闭按钮触控高度不足 44pt: \(closeFrame)")
+                XCTAssertLessThanOrEqual(cardFrame.height, 115, "\(lang)@375 横幅卡片整体过高: \(cardFrame)")
+
+                let beforePixels = try XCTUnwrap(renderTopStripPNG(of: window))
+                if count == 128 {
+                    stripByLang[lang] = beforePixels
+                }
+                app.dismissReviewPromptBanner()
+                pump()
+                let afterPixels = try XCTUnwrap(renderTopStripPNG(of: window))
+                XCTAssertNotEqual(beforePixels, afterPixels, "\(lang)@375 关闭后顶部渲染应随之变化")
+            }
+        }
+
+        XCTAssertNotEqual(stripByLang[.zh], stripByLang[.en], "375×667 下中英文横幅真实渲染像素必须不同")
+    }
+
     // MARK: - View Hosting Helpers
 
-    private func withHostedView<V: View>(_ view: V, body: (UIWindow, () -> Void) throws -> Void) throws {
+    private func withHostedView<V: View>(
+        _ view: V,
+        size: CGSize = CGSize(width: 393, height: 852),
+        body: (UIWindow, () -> Void) throws -> Void
+    ) throws {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
             "宿主 App 必须提供可用的 UIWindowScene"
         )
         let host = UIHostingController(rootView: view)
         let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        window.frame = CGRect(origin: .zero, size: size)
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer { window.isHidden = true }
