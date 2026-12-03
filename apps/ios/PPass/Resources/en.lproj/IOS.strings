@@ -152,3 +152,15 @@
 "review_prompt_banner_action" = "Review";
 "review_prompt_banner_close" = "Dismiss rating prompt";
 "setting_rate_app" = "Review on the App Store";
+
+/* #156 / #847 / #2264 / #2265: Video default mute, streaming codec/network guidance, and Live Photo / Motion Photo viewer & save. */
+"a11y_thumb_live_photo" = "Live Photo";
+"ios_live_photo_badge" = "LIVE";
+"ios_live_photo_play" = "LIVE · Play";
+"ios_live_photo_stop" = "LIVE · Stop";
+"ios_live_photo_unavailable" = "Motion clip isn't available right now; showing still photo.";
+"ios_video_mute" = "Mute";
+"ios_video_unmute" = "Unmute";
+"ios_video_unsupported_codec" = "This phone can't play this video format directly. Share or save the original file to open it in another app.";
+"ios_video_stream_interrupted" = "Video playback connection was interrupted. Reconnect to your computer or try again.";
+"ios_video_share_original" = "Share original";

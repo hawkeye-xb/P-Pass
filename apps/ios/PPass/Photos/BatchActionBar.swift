@@ -16,7 +16,13 @@ enum BatchMediaActions {
             do {
                 let url = try await timeline.original(item, progress: { _ in })
                 defer { if !item.isVideo { LiveTimeline.discardShared(url) } }
-                let outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
+                let outcome: SaveToGalleryOutcome
+                if item.isLivePhoto, let clipURL = try? await timeline.motionClipFile(item) {
+                    defer { LiveTimeline.discardShared(clipURL) }
+                    outcome = try await media.saveLivePhotoToGallery(stillImageURL: url, pairedVideoURL: clipURL, hash: item.id)
+                } else {
+                    outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
+                }
                 switch outcome {
                 case .saved: summary.saved += 1
                 case .alreadyExists: summary.alreadyExisted += 1

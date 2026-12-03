@@ -165,10 +165,14 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
 
     func item(from meta: AssetMetaV2) -> TimelineItem {
         let me = myNodeId()
+        let isVideo = meta.mediaType == "video" || meta.mediaType.hasPrefix("video/")
+        let motionClip: LivePhotoMotionClipRef? = isVideo ? nil : meta.motionClip.flatMap {
+            LivePhotoMotionClipRef(blobHash: $0.blobHash, offset: $0.offset, length: $0.length, kind: $0.kind)
+        }
         return TimelineItem(
             id: meta.hash,
             takenAt: Date(timeIntervalSince1970: Double(meta.takenAt)),
-            isVideo: meta.mediaType == "video" || meta.mediaType.hasPrefix("video/"),
+            isVideo: isVideo,
             width: meta.width > 0 ? Int(meta.width) : nil,
             height: meta.height > 0 ? Int(meta.height) : nil,
             bytes: meta.bytes > 0 ? Int64(meta.bytes) : nil,
@@ -176,7 +180,8 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             durationMs: meta.durationMs.flatMap { Int64(exactly: $0) },
             thumbhash: meta.thumbhash,
             srcDevice: meta.srcDevice,
-            sourceCount: meta.sourceCount.map(Int.init)
+            sourceCount: meta.sourceCount.map(Int.init),
+            motionClip: motionClip
         )
     }
 
@@ -359,6 +364,108 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         try? fm.removeItem(at: named)
         try fm.moveItem(at: raw, to: named)
         return named
+    }
+
+    /// 提取实况/动态照片的伴随视频临时文件（`shareDir` 内，调用方用完须清理）。
+    /// - `offset == 0`：拉取独立配对 `.MOV` blob（校验 `clip.blobHash`）。
+    /// - `offset > 0`：拉取宿主原图后流式切出 `[offset, offset + length)` 动态视频片段。
+    func motionClipFile(_ item: TimelineItem) async throws -> URL? {
+        guard !item.isVideo, let clip = item.motionClip else { return nil }
+        guard Self.isContentHash(clip.blobHash) else { throw Failure.invalidContentHash }
+        let fm = FileManager.default
+        try fm.createDirectory(at: Self.shareDir, withIntermediateDirectories: true)
+
+        if clip.offset == 0 {
+            let clipItem = TimelineItem(
+                id: clip.blobHash,
+                takenAt: item.takenAt,
+                isVideo: false,
+                width: item.width,
+                height: item.height,
+                bytes: clip.length,
+                isMine: item.isMine
+            )
+            // 先查本机（若主图是本机 Live Photo），再回退远端 blob 拉取。
+            if item.isMine == true, let localOriginals {
+                let raw = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString).part")
+                if await localOriginals.copyPairedVideo(hash: item.id, dest: raw) {
+                    let ext = Self.fileExtension(of: raw, isVideo: true)
+                    let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+                    try? fm.removeItem(at: named)
+                    try fm.moveItem(at: raw, to: named)
+                    return named
+                }
+                try? fm.removeItem(at: raw)
+            }
+            guard let client = client() else { throw Failure.notPaired }
+            let ticket = try await client.call(Methods.assetBlobTicket, BlobTicketRequest(hash: clipItem.id), as: BlobTicketResponse.self).ticket
+            let raw = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString).part")
+            try? fm.removeItem(at: raw)
+            do {
+                let got = try await fetchBlob(ticket, raw) { _ in }
+                guard got.lowercased() == clip.blobHash.lowercased() else { throw Failure.hashMismatch }
+                try Task.checkCancellation()
+            } catch {
+                try? fm.removeItem(at: raw)
+                throw error
+            }
+            let ext = Self.fileExtension(of: raw, isVideo: true)
+            let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+            try? fm.removeItem(at: named)
+            try fm.moveItem(at: raw, to: named)
+            return named
+        }
+
+        // 内嵌动态照片（offset > 0）：取回宿主原图并在本地按字节范围切片提取，用完立即清宿主临时文件。
+        let containerItem = TimelineItem(
+            id: clip.blobHash,
+            takenAt: item.takenAt,
+            isVideo: false,
+            width: item.width,
+            height: item.height,
+            bytes: item.bytes,
+            isMine: item.isMine
+        )
+        let containerURL = try await original(containerItem, progress: { _ in })
+        defer { Self.discardShared(containerURL) }
+        return try Self.extractMotionClipSlice(from: containerURL, offset: clip.offset, length: clip.length, into: Self.shareDir)
+    }
+
+    static func extractMotionClipSlice(from sourceURL: URL, offset: Int64, length: Int64, into dir: URL) throws -> URL? {
+        guard offset >= 0, length > 0 else { return nil }
+        let values = try sourceURL.resourceValues(forKeys: [.fileSizeKey])
+        guard let fileSize = values.fileSize.map(Int64.init), offset + length <= fileSize else {
+            return nil
+        }
+        let fm = FileManager.default
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let raw = dir.appendingPathComponent("clip-\(UUID().uuidString).part")
+        guard fm.createFile(atPath: raw.path, contents: nil) else { return nil }
+        do {
+            let reader = try FileHandle(forReadingFrom: sourceURL)
+            defer { try? reader.close() }
+            let writer = try FileHandle(forWritingTo: raw)
+            defer { try? writer.close() }
+            try reader.seek(toOffset: UInt64(offset))
+            var remaining = length
+            let chunkSize = 64 * 1024
+            while remaining > 0 {
+                let toRead = Int(min(Int64(chunkSize), remaining))
+                guard let data = try reader.read(upToCount: toRead), !data.isEmpty else {
+                    throw Failure.placeholder
+                }
+                try writer.write(contentsOf: data)
+                remaining -= Int64(data.count)
+            }
+            let ext = fileExtension(of: raw, isVideo: true)
+            let named = dir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+            try? fm.removeItem(at: named)
+            try fm.moveItem(at: raw, to: named)
+            return named
+        } catch {
+            try? fm.removeItem(at: raw)
+            throw error
+        }
     }
 
     /// 取回临时仓库 + 导出缓存各占一份，按声明大小 2 倍 + 64 MiB 余量校验。

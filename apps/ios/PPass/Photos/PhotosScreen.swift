@@ -62,7 +62,13 @@ struct PhotosScreen: View {
             multiSelect = multiSelect.retainingVisible(Set(shown.map(\.id)))
         }
         .fullScreenCover(item: $viewer) { session in
-            MediaViewer(session: session, timeline: app.backend.timeline, media: app.backend.media)
+            MediaViewer(
+                session: session,
+                timeline: app.backend.timeline,
+                media: app.backend.media,
+                rangeLoopback: app.backend.rangeLoopback,
+                livePhotoViewing: app.backend.livePhotoViewing
+            )
         }
         .sheet(item: $sharePayload, onDismiss: {
             sharePayload?.discardable.forEach(LiveTimeline.discardShared)
@@ -361,6 +367,13 @@ struct ViewerSession: Identifiable {
 }
 
 struct Thumb: View {
+    enum Badge: Equatable {
+        case none
+        case live(String)
+        case videoDuration(String)
+        case videoPlay
+    }
+
     let item: TimelineItem
     let timeline: TimelineSource
     var selectionMode: Bool = false
@@ -370,6 +383,23 @@ struct Thumb: View {
 
     private var durationText: String? {
         item.isVideo ? VideoDurationFormatter.format(durationMs: item.durationMs) : nil
+    }
+
+    static func badge(for item: TimelineItem) -> Badge {
+        if item.isVideo {
+            if let text = VideoDurationFormatter.format(durationMs: item.durationMs) {
+                return .videoDuration(text)
+            }
+            return .videoPlay
+        }
+        if item.isLivePhoto {
+            return .live(L.s("ios_live_photo_badge"))
+        }
+        return .none
+    }
+
+    static func accessibilityLabel(for item: TimelineItem) -> String {
+        L.s(item.isVideo ? "a11y_thumb_video" : (item.isLivePhoto ? "a11y_thumb_live_photo" : "a11y_thumb_photo"))
     }
 
     /// 固定列数照片网格统一使用 1:1 正方形单元格裁切填充，避免同行横竖图高矮参差。
@@ -404,6 +434,23 @@ struct Thumb: View {
                         .accessibilityHidden(true)
                 }
             }
+            .overlay(alignment: .bottomLeading) {
+                if item.isLivePhoto {
+                    HStack(spacing: 3) {
+                        Image(systemName: "livephoto")
+                            .font(PPFont.iconBadge)
+                        Text(L.s("ios_live_photo_badge"))
+                            .font(PPFont.captionBold)
+                    }
+                    .foregroundStyle(PPColor.paper)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
+                    .padding(6)
+                    .accessibilityHidden(true)
+                    .accessibilityIdentifier("thumbLiveBadge_\(item.id)")
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if item.isVideo {
                     if let durationText {
@@ -427,7 +474,7 @@ struct Thumb: View {
             }
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(L.s(item.isVideo ? "a11y_thumb_video" : "a11y_thumb_photo"))
+            .accessibilityLabel(Self.accessibilityLabel(for: item))
             .accessibilityAddTraits(.isButton)
             .task(id: item.id) {
                 if placeholder == nil, let th = item.thumbhash {

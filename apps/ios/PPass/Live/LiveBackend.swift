@@ -49,6 +49,7 @@ final class LiveBackend: @unchecked Sendable {
     let network = NetworkState()
     let engineModel: LiveEngineModel
     let mediaWatcher: MediaChangeWatcher
+    let livePhotoBackfill: LivePhotoBackfillCoordinator
     private(set) var rejectedCleanup: RejectedPairingCleanup!
     private let timelineLock = NSLock()
     private var liveTimeline: LiveTimeline?
@@ -338,6 +339,33 @@ final class LiveBackend: @unchecked Sendable {
                 return PhotoLibraryChangeSource.unavailableReason(level: PhotoKitAuthorization().currentLevel())
             },
             onChange: { Task { await change.handle() } }, logger: logger)
+        let controlStore = self.control
+        let ruleStore = self.autoRule
+        let autoBackupPrefs = self.autoPrefs
+        let settingsStore = self.settings
+        let netState = self.network
+        let pairingRef = self.pairingStore
+        livePhotoBackfill = LivePhotoBackfillCoordinator(
+            store: orders,
+            fetcher: OriginalFetcher(tempRoot: fm.temporaryDirectory.appendingPathComponent("ppass-originals", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: NoopCompanionClipUploader(),
+            conditions: { isForeground in
+                let level = PhotoKitAuthorization().currentLevel()
+                return LivePhotoBackfillConditions(
+                    paired: pairingRef.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false,
+                    pausedByUser: controlStore.paused(),
+                    autoRuleEnabled: ruleStore.stored() ?? false,
+                    backgroundBackupEnabled: autoBackupPrefs.enabled(),
+                    isForeground: isForeground,
+                    wifiOnly: settingsStore.wifiOnly(),
+                    onUnmetered: !netState.isExpensive,
+                    batteryLow: BatteryState.isLow,
+                    hasPhotoAccess: level == .full || level == .limited
+                )
+            },
+            logger: logger
+        )
         scheduler.ensureScheduled()
         scheduler.ensureShortScheduled()
         network.onUpdate = { [weak self] update in self?.networkPathChanged(update) }
@@ -590,7 +618,9 @@ final class LiveBackend: @unchecked Sendable {
                        pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice),
                        cacheStorage: cacheStorage,
                        albums: albums,
-                       reviewPrompt: LiveReviewPromptService(prefs: reviewPromptPrefs, logger: logger))
+                       reviewPrompt: LiveReviewPromptService(prefs: reviewPromptPrefs, logger: logger),
+                       rangeLoopback: NoopVideoRangeLoopbackProvider(),
+                       livePhotoViewing: LivePhotoViewBridge())
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
@@ -614,6 +644,7 @@ final class LiveBackend: @unchecked Sendable {
 
     /// 本地断开：停引擎后按断开清单清理（保留身份、范围、账本与已引导桌面列表）。
     func disconnect() async {
+        await livePhotoBackfill.cancelForUserStop()
         continuedBackup.cancelAll()
         await engine.stopForDisconnect()
         picked.clearAll()
@@ -672,7 +703,11 @@ final class LiveBackend: @unchecked Sendable {
         if active {
             scheduler.ensureScheduled()
             scheduler.ensureShortScheduled()
-            Task { _ = await catchup.appDidBecomeActive(); await refreshFacts() }
+            Task {
+                _ = await catchup.appDidBecomeActive()
+                await refreshFacts()
+                _ = await livePhotoBackfill.runIfAllowed(isForeground: true)
+            }
         }
     }
 
@@ -867,8 +902,10 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         if view.state == .paused {
             if await backend.engine.resume() {
                 backend.requestContinuedBackup(origin: .foregroundUserAction)
+                Task { _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive) }
             }
         } else {
+            await backend.livePhotoBackfill.cancelForUserStop()
             _ = await backend.engine.pause()
         }
         await backend.refreshFacts()
@@ -981,12 +1018,16 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func wake() async {
         _ = await backend.engine.trigger(.scopeAdded)
         await backend.refreshFacts()
+        _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive)
     }
 
     func autoRule() -> Bool { backend.autoRule.stored() ?? false }
     func setAutoRule(_ on: Bool) throws {
         try backend.autoRule.set(on)
         backend.logger.log("auto-rule: saved enabled=\(on)")
+        if !on {
+            Task { await backend.livePhotoBackfill.cancelForUserStop() }
+        }
     }
 
     func sendAllowedPhotos() async -> Int {

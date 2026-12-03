@@ -22,6 +22,35 @@ struct TimelinePageV2: Decodable, Equatable, Sendable {
     }
 }
 
+struct MotionClipWireV2: Decodable, Equatable, Sendable {
+    let blobHash: String
+    let offset: Int64
+    let length: Int64
+    let kind: String
+
+    enum CodingKeys: String, CodingKey {
+        case blobHash = "blob_hash"
+        case offset
+        case length
+        case kind
+    }
+
+    init(blobHash: String = "", offset: Int64 = 0, length: Int64 = 0, kind: String = "") {
+        self.blobHash = blobHash
+        self.offset = offset
+        self.length = length
+        self.kind = kind
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        blobHash = try c.decodeIfPresent(String.self, forKey: .blobHash) ?? ""
+        offset = try c.decodeIfPresent(Int64.self, forKey: .offset) ?? 0
+        length = try c.decodeIfPresent(Int64.self, forKey: .length) ?? 0
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+    }
+}
+
 struct AssetMetaV2: Decodable, Equatable, Sendable {
     let hash: String
     let takenAt: Int64
@@ -33,6 +62,7 @@ struct AssetMetaV2: Decodable, Equatable, Sendable {
     let durationMs: UInt64?
     let thumbhash: String?
     let sourceCount: UInt32?
+    let motionClip: MotionClipWireV2?
 
     enum CodingKeys: String, CodingKey {
         case hash
@@ -43,11 +73,12 @@ struct AssetMetaV2: Decodable, Equatable, Sendable {
         case durationMs = "duration_ms"
         case thumbhash
         case sourceCount = "source_count"
+        case motionClip = "motion_clip"
     }
 
     init(hash: String = "", takenAt: Int64 = 0, mediaType: String = "", width: UInt32 = 0, height: UInt32 = 0,
          bytes: UInt64 = 0, srcDevice: String? = nil, durationMs: UInt64? = nil, thumbhash: String? = nil,
-         sourceCount: UInt32? = nil) {
+         sourceCount: UInt32? = nil, motionClip: MotionClipWireV2? = nil) {
         self.hash = hash
         self.takenAt = takenAt
         self.mediaType = mediaType
@@ -58,6 +89,7 @@ struct AssetMetaV2: Decodable, Equatable, Sendable {
         self.durationMs = durationMs
         self.thumbhash = thumbhash
         self.sourceCount = sourceCount
+        self.motionClip = motionClip
     }
 
     init(from decoder: Decoder) throws {
@@ -72,6 +104,7 @@ struct AssetMetaV2: Decodable, Equatable, Sendable {
         durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs)
         thumbhash = try c.decodeIfPresent(String.self, forKey: .thumbhash)
         sourceCount = try c.decodeIfPresent(UInt32.self, forKey: .sourceCount)
+        motionClip = try c.decodeIfPresent(MotionClipWireV2.self, forKey: .motionClip)
     }
 }
 

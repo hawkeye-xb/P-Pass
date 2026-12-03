@@ -432,7 +432,13 @@ struct AlbumDetailScreen: View {
         }
         .task { await loadItems() }
         .fullScreenCover(item: $viewer) { session in
-            MediaViewer(session: session, timeline: app.backend.timeline, media: app.backend.media)
+            MediaViewer(
+                session: session,
+                timeline: app.backend.timeline,
+                media: app.backend.media,
+                rangeLoopback: app.backend.rangeLoopback,
+                livePhotoViewing: app.backend.livePhotoViewing
+            )
         }
         .sheet(item: $sharePayload, onDismiss: {
             sharePayload?.discardable.forEach(LiveTimeline.discardShared)
