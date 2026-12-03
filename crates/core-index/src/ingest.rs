@@ -10,12 +10,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use storage::{Asset, AssetSource, AuditEntry, Db};
+use storage::{Asset, AssetPair, AssetSource, AuditEntry, Db, PairKind};
 use time::OffsetDateTime;
 
 use crate::{
     albums_snapshot::{sync_albums_snapshot, sync_albums_snapshot_if_behind},
-    dedup, IndexError, Result,
+    dedup, motion, IndexError, Result,
 };
 
 /// 设备交图时的来源分类与来源相册提示（0016 / #2149）。
@@ -25,6 +25,18 @@ pub struct SourceHint {
     pub source_kind: Option<String>,
     /// 设备侧相册名或目录标识；非空时同事务建/更 `kind='source'` 相册并同步 `.ppf/albums.json`。
     pub source_album: Option<String>,
+}
+
+/// 入库时由调用方显式提供的 Live / Motion Photo 配对线索（#2264）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairHint {
+    /// 可选显式主键；`None` 时按 `(primary_hash, companion_hash)` 推导确定性 `live:<hex>`。
+    pub pair_id: Option<String>,
+    pub pair_kind: PairKind,
+    /// 配对另一半资产的 32 字节内容哈希。
+    pub peer_hash: Vec<u8>,
+    /// `true` 表示当前入库文件为 companion（如 `.MOV`），`false` 表示主静图。
+    pub self_is_companion: bool,
 }
 
 /// A file handed to ingest — bytes already fully on local disk (landed by
@@ -160,7 +172,18 @@ impl Ingestor {
         f: &IncomingFile,
         hint: &SourceHint,
     ) -> Result<IngestOutcome> {
-        self.ingest_inner(f, hint, AuditPolicy::Full).await
+        self.ingest_with_pair(f, hint, None).await
+    }
+
+    /// 携带可选显式配对线索 `pair_hint` 的全量审计入库入口（#2264）。
+    pub async fn ingest_with_pair(
+        &self,
+        f: &IncomingFile,
+        hint: &SourceHint,
+        pair_hint: Option<&PairHint>,
+    ) -> Result<IngestOutcome> {
+        self.ingest_inner(f, hint, pair_hint, AuditPolicy::Full)
+            .await
     }
 
     /// AUDIT-01（#1044 B1）：Flow 逐张入库不写长期审计——一轮只有一条
@@ -179,7 +202,17 @@ impl Ingestor {
         f: &IncomingFile,
         hint: &SourceHint,
     ) -> Result<IngestOutcome> {
-        self.ingest_inner(f, hint, AuditPolicy::ExceptionsOnly)
+        self.ingest_flow_with_pair(f, hint, None).await
+    }
+
+    /// 携带可选显式配对线索 `pair_hint` 的 Flow 例外审计入库入口（#2264）。
+    pub async fn ingest_flow_with_pair(
+        &self,
+        f: &IncomingFile,
+        hint: &SourceHint,
+        pair_hint: Option<&PairHint>,
+    ) -> Result<IngestOutcome> {
+        self.ingest_inner(f, hint, pair_hint, AuditPolicy::ExceptionsOnly)
             .await
     }
 
@@ -192,6 +225,19 @@ impl Ingestor {
         src_device: &[u8],
         file_name: &str,
         hint: &SourceHint,
+    ) -> Result<bool> {
+        self.record_duplicate_source_with_pair(hash, src_device, file_name, hint, None)
+            .await
+    }
+
+    /// 去重命中时一并幂等补全 Live / Motion 配对登记，绝不在磁盘写第二份文件（#2264）。
+    pub async fn record_duplicate_source_with_pair(
+        &self,
+        hash: &[u8; 32],
+        src_device: &[u8],
+        file_name: &str,
+        hint: &SourceHint,
+        pair_hint: Option<&PairHint>,
     ) -> Result<bool> {
         let existing = match self.db.get_asset(hash).await? {
             Some(existing) => existing,
@@ -206,13 +252,23 @@ impl Ingestor {
         if !self.library_root.join(&existing.rel_path).exists() {
             return Ok(false);
         }
+        let now_ms = unix_ms_now();
         self.record_delivery_and_sync(
             &existing.hash,
             &existing.rel_path,
             src_device,
             file_name,
             hint,
-            unix_ms_now(),
+            now_ms,
+        )
+        .await?;
+        self.register_pairing_for_asset(
+            &existing.hash,
+            &existing.rel_path,
+            &existing.media_type,
+            src_device,
+            now_ms,
+            pair_hint,
         )
         .await?;
         Ok(true)
@@ -298,10 +354,96 @@ impl Ingestor {
         Ok(())
     }
 
+    async fn resolve_peer_hash(&self, peer_hash: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.db.get_asset(peer_hash).await?.is_some() {
+            return Ok(Some(peer_hash.to_vec()));
+        }
+        if let Some(target) = self.db.alias_target(peer_hash).await? {
+            if self.db.get_asset(&target).await?.is_some() {
+                return Ok(Some(target));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn register_pairing_for_asset(
+        &self,
+        hash: &[u8],
+        rel_path: &str,
+        media_type: &str,
+        src_device: &[u8],
+        now_ms: i64,
+        pair_hint: Option<&PairHint>,
+    ) -> Result<()> {
+        if let Some(hint) = pair_hint {
+            let Some(peer_hash) = self.resolve_peer_hash(&hint.peer_hash).await? else {
+                return Ok(());
+            };
+            let (primary_hash, companion_hash) = if hint.self_is_companion {
+                (peer_hash, hash.to_vec())
+            } else {
+                (hash.to_vec(), peer_hash)
+            };
+            let pair_id = hint.pair_id.clone().unwrap_or_else(|| {
+                motion::deterministic_live_pair_id(&primary_hash, &companion_hash)
+            });
+            let pair = AssetPair {
+                pair_id,
+                pair_kind: hint.pair_kind,
+                primary_hash,
+                companion_hash,
+                src_device: src_device.to_vec(),
+                created_at: now_ms,
+            };
+            return motion::upsert_pair_and_sync(&self.db, &self.library_root, &pair).await;
+        }
+        motion::pair_same_dir_stem_for_asset(
+            &self.db,
+            &self.library_root,
+            hash,
+            rel_path,
+            media_type,
+            src_device,
+            now_ms,
+        )
+        .await
+    }
+
+    async fn clear_detached_live_pair_on_move(&self, hash: &[u8], new_rel: &str) -> Result<()> {
+        let mut removed = false;
+        if let Some(pair) = self.db.get_pair_by_primary(hash).await? {
+            if pair.pair_kind == PairKind::LivePhoto && pair.pair_id.starts_with("live:") {
+                if let Some(comp) = self.db.get_asset(&pair.companion_hash).await? {
+                    if !motion::same_dir_same_stem(new_rel, &comp.rel_path)
+                        && self.db.delete_asset_pair(&pair.pair_id).await? > 0
+                    {
+                        removed = true;
+                    }
+                }
+            }
+        }
+        if let Some(pair) = self.db.get_pair_by_companion(hash).await? {
+            if pair.pair_kind == PairKind::LivePhoto && pair.pair_id.starts_with("live:") {
+                if let Some(prim) = self.db.get_asset(&pair.primary_hash).await? {
+                    if !motion::same_dir_same_stem(&prim.rel_path, new_rel)
+                        && self.db.delete_asset_pair(&pair.pair_id).await? > 0
+                    {
+                        removed = true;
+                    }
+                }
+            }
+        }
+        if removed {
+            sync_albums_snapshot(&self.db, &self.library_root).await?;
+        }
+        Ok(())
+    }
+
     async fn ingest_inner(
         &self,
         f: &IncomingFile,
         hint: &SourceHint,
+        pair_hint: Option<&PairHint>,
         policy: AuditPolicy,
     ) -> Result<IngestOutcome> {
         let audited = policy == AuditPolicy::Full;
@@ -322,9 +464,10 @@ impl Ingestor {
         if let Some(existing) = self.db.get_asset(&hash).await? {
             if self.library_root.join(&existing.rel_path).exists() {
                 let same_file = self.is_recorded_file(&f.src_path, &existing.rel_path);
-                if same_file && hint.source_album.is_none() {
+                let pair_dev: &[u8] = if same_file && hint.source_album.is_none() {
                     // WATCH-07：目录监听对刚落位的主文件本身的复检，不将本机监听身份混入 `asset_source`。
                     sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
+                    &existing.src_device
                 } else {
                     // 如果源文件已在 originals/ 树内且是不同于主路径的第二份物理副本，
                     // 按其真实物理 rel_path 登记进 asset_source（供主路径删除时存活晋升）；
@@ -342,7 +485,17 @@ impl Ingestor {
                         now_ms,
                     )
                     .await?;
-                }
+                    &f.src_device
+                };
+                self.register_pairing_for_asset(
+                    &hash,
+                    &existing.rel_path,
+                    &existing.media_type,
+                    pair_dev,
+                    now_ms,
+                    pair_hint,
+                )
+                .await?;
                 if audited && !same_file {
                     self.audit(
                         now_ms,
@@ -369,7 +522,7 @@ impl Ingestor {
             self.db
                 .promote_asset_path(&hash, &existing.rel_path, &new_rel)
                 .await?;
-            if in_tree_move && hint.source_album.is_none() {
+            let pair_dev: &[u8] = if in_tree_move && hint.source_album.is_none() {
                 // Finder 库内搬家：`promote_asset_path` 已把原设备来源迁至 `new_rel`，
                 // 仅用原资产 `src_device` 幂等兜底物理路径记录，不混入 watcher 本机身份。
                 self.db
@@ -384,6 +537,7 @@ impl Ingestor {
                     })
                     .await?;
                 sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
+                &existing.src_device
             } else {
                 self.record_delivery_and_sync(
                     &hash,
@@ -394,7 +548,30 @@ impl Ingestor {
                     now_ms,
                 )
                 .await?;
+                &f.src_device
+            };
+            if existing.media_type.starts_with("image/")
+                && self.db.get_asset_motion(&hash).await?.is_none()
+            {
+                let abs = self.library_root.join(&new_rel);
+                let detected = tokio::task::block_in_place(|| {
+                    motion::detect_asset_motion(&abs, &existing.media_type)
+                });
+                if detected.is_some() {
+                    self.db.set_asset_motion(&hash, detected.as_ref()).await?;
+                }
             }
+            self.clear_detached_live_pair_on_move(&hash, &new_rel)
+                .await?;
+            self.register_pairing_for_asset(
+                &hash,
+                &new_rel,
+                &existing.media_type,
+                pair_dev,
+                now_ms,
+                pair_hint,
+            )
+            .await?;
             self.audit(now_ms, f, &hash, "asset.relocated", Some(new_rel.clone()))
                 .await?;
             return Ok(IngestOutcome::Moved(new_rel));
@@ -410,6 +587,8 @@ impl Ingestor {
         // M1 #2150: 按内容魔数与容器头提取旋转修正后的宽高与视频毫秒时长，
         // 消除 staging 无扩展名文件（flow_delivery 暂存路径）宽高恒为 NULL 的盲区。
         let probed = core_media::probe_media(&f.src_path);
+        let motion =
+            tokio::task::block_in_place(|| motion::detect_asset_motion(&f.src_path, &f.media_type));
         let width = probed.width.map(i64::from);
         let height = probed.height.map(i64::from);
         let duration_ms = probed.duration_ms.and_then(|d| i64::try_from(d).ok());
@@ -437,7 +616,11 @@ impl Ingestor {
         // 无任何产品路径引用它，惰性无害。
         if let Some(evicted) = self.db.hash_at_rel_path(&rel_path).await? {
             if evicted != hash {
+                let evicted_had_pairs = self.db.delete_pairs_for_hash(&evicted).await? > 0;
                 self.db.delete_asset(&evicted).await?;
+                if evicted_had_pairs {
+                    sync_albums_snapshot(&self.db, &self.library_root).await?;
+                }
                 self.audit(
                     now_ms,
                     f,
@@ -464,7 +647,11 @@ impl Ingestor {
             thumbhash: None,
             meta_state: 0,
         };
-        if let Err(e) = self.db.insert_asset(&asset).await {
+        if let Err(e) = self
+            .db
+            .insert_asset_with_motion(&asset, motion.as_ref())
+            .await
+        {
             // 只回滚**我们自己搬进来的**文件（来自库外）。就地采纳的文件是
             // 用户放在那儿的，入库失败绝不能把它删掉——那是删用户数据。
             if we_moved_it {
@@ -487,6 +674,15 @@ impl Ingestor {
                         now_ms,
                     )
                     .await?;
+                    self.register_pairing_for_asset(
+                        &hash,
+                        &winner_rel,
+                        &winner.media_type,
+                        &f.src_device,
+                        now_ms,
+                        pair_hint,
+                    )
+                    .await?;
                 }
                 if audited {
                     self.audit(now_ms, f, &hash, "ingest.duplicate", None)
@@ -499,6 +695,15 @@ impl Ingestor {
 
         self.record_delivery_and_sync(&hash, &rel_path, &f.src_device, &f.file_name, hint, now_ms)
             .await?;
+        self.register_pairing_for_asset(
+            &hash,
+            &rel_path,
+            &f.media_type,
+            &f.src_device,
+            now_ms,
+            pair_hint,
+        )
+        .await?;
 
         if audited {
             self.audit(now_ms, f, &hash, "ingest.new", Some(rel_path.clone()))

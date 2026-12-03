@@ -23,11 +23,12 @@
 //! 同源备忘）。identity 文件被删场景：daemon 重启后 load_or_mint_identity
 //! 会铸造新身份（老设备失去访问权）——属既有行为，不在本卡范围。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use storage::{AuditEntry, Db};
+use storage::{AuditEntry, Db, PairKind};
 
 use crate::events::{self, EventBus};
 
@@ -149,6 +150,14 @@ impl Reconcile {
         // 索引的筛选查询。
         self.purge_non_media_rows().await;
 
+        // #2264：在 `adopt_orphans` 原地晋升路径前拍下现存 `asset_pair` 路径快照，
+        // 以便本轮结束后识别「伴随 `.MOV` 被外部移出原配对目录/词干」的失效配对并降级回普通静图。
+        let before_pairs = self
+            .db
+            .list_asset_pairs_with_paths()
+            .await
+            .unwrap_or_default();
+
         // IDX-01 / #2149: 先跑孤儿收编与路径原地晋升，再跑缺失路径对账：
         // - 若用户在 Finder 里将照片从目录 X 移到目录 Y，先跑 `adopt_orphans` 会识别出
         //   旧 `rel_path` 已消失且 Y 的 BLAKE3 哈希匹配既有资产，当场 `promote_asset_path`
@@ -192,10 +201,63 @@ impl Reconcile {
             }
         }
 
+        self.reconcile_stale_pairs(&before_pairs).await;
+
         if let Some(bus) = &self.events {
             events::emit(bus, events::TIMELINE_INVALIDATED, serde_json::json!({}));
         }
         report
+    }
+
+    /// 清理因伴随 `.MOV` 外部删除/失联或被移离原静图所在目录与词干而失效的 `asset_pair`，
+    /// 让主静图干净降级为普通静态照片；若双端成对迁往同一新目录则保留配对（#2264）。
+    async fn reconcile_stale_pairs(&self, before_pairs: &[storage::AssetPairWithPaths]) {
+        let Ok(current_pairs) = self.db.list_asset_pairs_with_paths().await else {
+            return;
+        };
+        if current_pairs.is_empty() {
+            return;
+        }
+        let before_by_id: HashMap<&str, (&str, &str)> = before_pairs
+            .iter()
+            .map(|p| {
+                (
+                    p.pair.pair_id.as_str(),
+                    (p.primary_rel_path.as_str(), p.companion_rel_path.as_str()),
+                )
+            })
+            .collect();
+
+        let mut deleted = 0u64;
+        for cur in current_pairs {
+            let primary_missing = !self.library_root.join(&cur.primary_rel_path).exists();
+            let companion_missing = !self.library_root.join(&cur.companion_rel_path).exists();
+            let same_dir_stem =
+                core_index::same_dir_same_stem(&cur.primary_rel_path, &cur.companion_rel_path);
+            let moved_apart =
+                before_by_id
+                    .get(cur.pair.pair_id.as_str())
+                    .is_some_and(|(old_p, old_c)| {
+                        (cur.primary_rel_path != *old_p || cur.companion_rel_path != *old_c)
+                            && !same_dir_stem
+                    });
+            let detached_live = cur.pair.pair_kind == PairKind::LivePhoto
+                && cur.pair.pair_id.starts_with("live:")
+                && !same_dir_stem;
+
+            if primary_missing || companion_missing || moved_apart || detached_live {
+                match self.db.delete_asset_pair(&cur.pair.pair_id).await {
+                    Ok(n) => deleted += n,
+                    Err(e) => tracing::warn!(
+                        "#2264: 清理失效 Live Photo 配对 {} 失败：{e}",
+                        cur.pair.pair_id
+                    ),
+                }
+            }
+        }
+        if deleted > 0 {
+            let _ = core_index::sync_albums_snapshot(&self.db, &self.library_root).await;
+        }
     }
 
     /// #1044 B3：清掉「存的 MIME 不是图/视频、按扩展名也不是媒体」的行。
@@ -351,8 +413,13 @@ impl Reconcile {
     /// `asset_ref` column is intentionally not a foreign key.
     pub(crate) async fn remove_asset(&self, hash: &[u8], rel_path: &str) -> storage::Result<()> {
         self.remove_thumbs(hash);
+        // #2264：先清理并感知受影响的 Live Photo 配对，再删资产行，确保失效配对同步反映到 `.ppf/albums.json`。
+        let deleted_pairs = self.db.delete_pairs_for_hash(hash).await?;
         // asset 行（索引是派生数据，文件没了行就没意义）。
         self.db.delete_asset(hash).await?;
+        if deleted_pairs > 0 {
+            let _ = core_index::sync_albums_snapshot(&self.db, &self.library_root).await;
+        }
         // AUDIT-04: tombstone first — this is the case-matrix "外部删除"
         // fact, unattributable by design (filesystem cannot say who).
         self.db
@@ -955,5 +1022,228 @@ mod tests {
         assert_eq!(stale_outcome, MissingAssetOutcome::ConcurrentChanged);
         let asset_now = db.get_asset(&hash).await.unwrap().unwrap();
         assert_eq!(asset_now.rel_path, "originals/c/fresh.jpg");
+    }
+
+    /// #2264 反证场景 1：伴随 `.MOV` 被用户在库外直接删除后，`Reconcile` 清理失效 `asset_pair`，
+    /// 主静图降级为普通静图（`motion_clips_for_assets` 返回空，时间线仅保留主静图本身）。
+    ///
+    /// 反证：若 `remove_asset` / `asset_pair` 级联清理或 `reconcile_stale_pairs` 被注释，
+    /// 下方的 `get_pair_by_primary().is_none()` 与 `motion_clips_for_assets().is_empty()` 立即变红。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn external_mov_deletion_clears_stale_pair_and_degrades_primary_to_still() {
+        let dir = library_dir();
+        let db = Db::open_in_memory().await.unwrap();
+        let orig = dir.path().join("originals/dev/2026/12");
+        std::fs::create_dir_all(&orig).unwrap();
+
+        let still_path = orig.join("IMG_5001.JPG");
+        let mov_path = orig.join("IMG_5001.MOV");
+        std::fs::write(&still_path, b"still-bytes").unwrap();
+        std::fs::write(&mov_path, b"mov-bytes-for-live").unwrap();
+        let still_hash = core_index::hash_file(&still_path).unwrap().to_vec();
+        let mov_hash = core_index::hash_file(&mov_path).unwrap().to_vec();
+
+        let insert_one = |hash: Vec<u8>, rel: &str, mime: &str, len: i64| storage::Asset {
+            hash,
+            rel_path: rel.into(),
+            media_type: mime.into(),
+            bytes: len,
+            taken_at: Some(1_783_000_000_000),
+            width: Some(12),
+            height: Some(8),
+            src_device: vec![0x11; 32],
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        };
+        db.insert_asset(&insert_one(
+            still_hash.clone(),
+            "originals/dev/2026/12/IMG_5001.JPG",
+            "image/jpeg",
+            11,
+        ))
+        .await
+        .unwrap();
+        db.insert_asset(&insert_one(
+            mov_hash.clone(),
+            "originals/dev/2026/12/IMG_5001.MOV",
+            "video/quicktime",
+            18,
+        ))
+        .await
+        .unwrap();
+        db.upsert_asset_pair(&storage::AssetPair {
+            pair_id: "live:delete-check".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: still_hash.clone(),
+            companion_hash: mov_hash.clone(),
+            src_device: vec![0x11; 32],
+            created_at: 100,
+        })
+        .await
+        .unwrap();
+        core_index::sync_albums_snapshot(&db, dir.path())
+            .await
+            .unwrap();
+
+        // 用户在 Finder 中只删除伴随 .MOV，保留主静图
+        std::fs::remove_file(&mov_path).unwrap();
+
+        let reconcile = Reconcile::new(db.clone(), dir.path());
+        let report = reconcile.run_once().await;
+        assert_eq!(report.removed, 1);
+
+        assert!(db.get_asset(&still_hash).await.unwrap().is_some());
+        assert!(db.get_asset(&mov_hash).await.unwrap().is_none());
+        assert!(
+            db.get_pair_by_primary(&still_hash).await.unwrap().is_none(),
+            "伴随 .MOV 外部删除后必须清理失效配对"
+        );
+        assert!(db
+            .motion_clips_for_assets(std::slice::from_ref(&still_hash))
+            .await
+            .unwrap()
+            .is_empty());
+
+        let snap = core_index::read_albums_snapshot(dir.path())
+            .unwrap()
+            .unwrap();
+        assert!(
+            snap.pairs.is_empty(),
+            "失效配对清理后 `.ppf/albums.json` 同步归零，防后续重建复活幽灵配对"
+        );
+    }
+
+    /// #2264 反证场景 2：伴随 `.MOV` 被用户在库内移离原目录后，`adopt_orphans` 保住视频本身，
+    /// `reconcile_stale_pairs` 清除失效 `asset_pair` 让原静图降级为普通照片、移出的视频独立显现；
+    /// 若静图与 `.MOV` 双端成对迁入同一新目录，则必须保留配对关系。
+    ///
+    /// 反证：若把 `run_once` 里的 `self.reconcile_stale_pairs(&before_pairs).await;` 注释掉，
+    /// 下方单侧移走 `.MOV` 后的 `get_pair_by_primary(&s1_hash).is_none()` 与独立视频时间线数量断言必红。
+    #[tokio::test(flavor = "multi_thread")]
+    async fn external_mov_move_away_clears_stale_pair_while_joint_move_keeps_pair() {
+        let dir = library_dir();
+        let db = Db::open_in_memory().await.unwrap();
+        let dev = vec![0x33; 32];
+        let orig_a = dir.path().join("originals/a");
+        let orig_b = dir.path().join("originals/b");
+        let moved_clips = dir.path().join("originals/moved_clips");
+        let vacation = dir.path().join("originals/vacation");
+        std::fs::create_dir_all(&orig_a).unwrap();
+        std::fs::create_dir_all(&orig_b).unwrap();
+        std::fs::create_dir_all(&moved_clips).unwrap();
+        std::fs::create_dir_all(&vacation).unwrap();
+
+        // 组 1：稍后仅把 MOV 单独移到 `originals/moved_clips/`
+        let s1_p = orig_a.join("IMG_6001.JPG");
+        let m1_p = orig_a.join("IMG_6001.MOV");
+        std::fs::write(&s1_p, b"still-one-unique").unwrap();
+        std::fs::write(&m1_p, b"mov-one-unique-bytes").unwrap();
+        let s1_hash = core_index::hash_file(&s1_p).unwrap().to_vec();
+        let m1_hash = core_index::hash_file(&m1_p).unwrap().to_vec();
+
+        // 组 2：稍后把 JPG 与 MOV 双端同时移入 `originals/vacation/`
+        let s2_p = orig_b.join("IMG_6002.JPG");
+        let m2_p = orig_b.join("IMG_6002.MOV");
+        std::fs::write(&s2_p, b"still-two-unique").unwrap();
+        std::fs::write(&m2_p, b"mov-two-unique-bytes").unwrap();
+        let s2_hash = core_index::hash_file(&s2_p).unwrap().to_vec();
+        let m2_hash = core_index::hash_file(&m2_p).unwrap().to_vec();
+
+        let seed = |hash: Vec<u8>, rel: &str, mime: &str| storage::Asset {
+            hash,
+            rel_path: rel.into(),
+            media_type: mime.into(),
+            bytes: 20,
+            taken_at: Some(1_783_000_000_000),
+            width: Some(12),
+            height: Some(8),
+            src_device: dev.clone(),
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        };
+        for (h, r, m) in [
+            (s1_hash.clone(), "originals/a/IMG_6001.JPG", "image/jpeg"),
+            (
+                m1_hash.clone(),
+                "originals/a/IMG_6001.MOV",
+                "video/quicktime",
+            ),
+            (s2_hash.clone(), "originals/b/IMG_6002.JPG", "image/jpeg"),
+            (
+                m2_hash.clone(),
+                "originals/b/IMG_6002.MOV",
+                "video/quicktime",
+            ),
+        ] {
+            db.insert_asset(&seed(h, r, m)).await.unwrap();
+        }
+        db.upsert_asset_pair(&storage::AssetPair {
+            pair_id: "live:move-check-1".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: s1_hash.clone(),
+            companion_hash: m1_hash.clone(),
+            src_device: dev.clone(),
+            created_at: 100,
+        })
+        .await
+        .unwrap();
+        db.upsert_asset_pair(&storage::AssetPair {
+            pair_id: "live:move-check-2".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: s2_hash.clone(),
+            companion_hash: m2_hash.clone(),
+            src_device: dev.clone(),
+            created_at: 101,
+        })
+        .await
+        .unwrap();
+
+        // 执行外部移动：组 1 单侧移走 MOV；组 2 双端成对迁入 vacation/
+        std::fs::rename(&m1_p, moved_clips.join("IMG_6001.MOV")).unwrap();
+        std::fs::rename(&s2_p, vacation.join("IMG_6002.JPG")).unwrap();
+        std::fs::rename(&m2_p, vacation.join("IMG_6002.MOV")).unwrap();
+
+        let reconcile = Reconcile::new(db.clone(), dir.path()).with_local_node_id(dev);
+        let report = reconcile.run_once().await;
+        assert_eq!(
+            report.removed, 0,
+            "所有文件仍在库内不同路径，不应误删资产行"
+        );
+
+        // 组 1 配对已解除：主图降级为普通静图，移走的 MOV 在主时间线中独立呈现
+        assert!(
+            db.get_pair_by_primary(&s1_hash).await.unwrap().is_none(),
+            "单侧移出伴随 .MOV 后必须清除失效 asset_pair"
+        );
+        assert!(db
+            .motion_clips_for_assets(std::slice::from_ref(&s1_hash))
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 组 2 双端同迁保留配对，companion 继续折叠
+        assert_eq!(
+            db.get_pair_by_primary(&s2_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .companion_hash,
+            m2_hash
+        );
+        let timeline = db
+            .timeline_page_filtered(None, 20, &storage::TimelineFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            timeline.assets.len(),
+            3,
+            "组1静图 + 组1已拆出的MOV + 组2静图 共 3 条主网格条目（组2 MOV 仍折叠）"
+        );
     }
 }

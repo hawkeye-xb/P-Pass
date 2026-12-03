@@ -30,14 +30,17 @@
 //! `added_at` is the rebuild time — both are index metadata, not content
 //! truth.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use storage::{Asset, AssetSource, AuditEntry, Db};
+use storage::{Asset, AssetPair, AssetSource, AuditEntry, Db, PairKind};
 
 use crate::{
-    albums_snapshot::restore_albums_from_snapshot_if_empty, ingest, IndexError, ResidueSweep,
-    Result,
+    albums_snapshot::{
+        restore_albums_from_snapshot_if_empty, restore_pairs_from_snapshot, sync_albums_snapshot,
+    },
+    ingest, motion, IndexError, ResidueSweep, Result,
 };
 
 /// What a rebuild did. `duplicates` counts extra on-disk copies of content
@@ -79,6 +82,11 @@ pub async fn rebuild(db: &Db, library_root: &Path, local_node_id: &[u8]) -> Resu
     // 自动恢复相册、条目与 albums_rev；若只是原地 rebuild，album_item 未设外键级联本就保留，
     // count_albums > 0 时此步 O(1) 幂等跳过。
     restore_albums_from_snapshot_if_empty(db, library_root).await?;
+    // #2264：优先从 `.ppf/albums.json` 恢复 Live Photo 配对，再对未配对资产按
+    // Apple ContentIdentifier 与同目录同词干规则兜底重建（Android Motion Photo 的
+    // `motion_*` 列已在 `index_missing_files` 扫描阶段通过容器头/XMP 重算入库）。
+    restore_pairs_from_snapshot(db, library_root).await?;
+    rebuild_fallback_pairings(db, library_root).await?;
 
     let report = RebuildReport {
         indexed: scan.inserted,
@@ -123,6 +131,19 @@ pub async fn adopt_orphans(
     local_node_id: &[u8],
 ) -> Result<AdoptReport> {
     let scan = index_missing_files(db, library_root, local_node_id).await?;
+    let now_ms = unix_ms_now();
+    for (hash, rel_path, media_type, src_device) in &scan.newly_inserted {
+        motion::pair_same_dir_stem_for_asset(
+            db,
+            library_root,
+            hash,
+            rel_path,
+            media_type,
+            src_device,
+            now_ms,
+        )
+        .await?;
+    }
     let report = AdoptReport {
         adopted: scan.inserted,
         already_indexed: scan.skipped,
@@ -155,6 +176,7 @@ struct ScanOutcome {
     inserted: u64,
     skipped: u64,
     empty: u64,
+    newly_inserted: Vec<(Vec<u8>, String, String, Vec<u8>)>,
 }
 
 /// The scan shared by [`rebuild`] and [`adopt_orphans`]: walk
@@ -176,6 +198,7 @@ async fn index_missing_files(
     let mut inserted = 0u64;
     let mut skipped = 0u64;
     let mut empty = 0u64;
+    let mut newly_inserted = Vec::new();
     for (path, media_type) in &files {
         // #1047: 0 字节文件不是照片，不收编。入库被杀在「占位」与「写完」之间
         // 的老版本会留下占着最终文件名的 0 字节文件，旧逻辑把它按空内容的
@@ -251,28 +274,40 @@ async fn index_missing_files(
         // M1 #2150: 与 `ingest.rs` 统一走 `core_media::probe_media`（内容魔数 +
         // 方向修正宽高 + MP4/MOV 时长），零像素解码；确实无头部尺寸的异体编码仍诚实记 None。
         let probed = core_media::probe_media(path);
+        let motion_path = path.clone();
+        let motion_mime = (*media_type).to_string();
+        let motion = tokio::task::spawn_blocking(move || {
+            motion::detect_asset_motion(&motion_path, &motion_mime)
+        })
+        .await
+        .expect("motion photo probe panicked");
         let width = probed.width.map(i64::from);
         let height = probed.height.map(i64::from);
         let duration_ms = probed.duration_ms.and_then(|d| i64::try_from(d).ok());
         let insert = db
-            .insert_asset(&Asset {
-                hash: hash.to_vec(),
-                rel_path: rel_path.clone(),
-                media_type: (*media_type).into(),
-                bytes: meta.len() as i64,
-                taken_at: Some(ingest::taken_at_ms(path, None)?),
-                width,
-                height,
-                src_device: src_device.clone(),
-                added_at: now_ms,
-                thumb_state: 0,
-                duration_ms,
-                thumbhash: None,
-                meta_state: 0,
-            })
+            .insert_asset_with_motion(
+                &Asset {
+                    hash: hash.to_vec(),
+                    rel_path: rel_path.clone(),
+                    media_type: (*media_type).into(),
+                    bytes: meta.len() as i64,
+                    taken_at: Some(ingest::taken_at_ms(path, None)?),
+                    width,
+                    height,
+                    src_device: src_device.clone(),
+                    added_at: now_ms,
+                    thumb_state: 0,
+                    duration_ms,
+                    thumbhash: None,
+                    meta_state: 0,
+                },
+                motion.as_ref(),
+            )
             .await;
         match insert {
             Ok(()) => {
+                let inserted_rel = rel_path.clone();
+                let inserted_dev = src_device.clone();
                 db.upsert_asset_source(&AssetSource {
                     hash: hash.to_vec(),
                     rel_path,
@@ -283,6 +318,12 @@ async fn index_missing_files(
                     added_at: now_ms,
                 })
                 .await?;
+                newly_inserted.push((
+                    hash.to_vec(),
+                    inserted_rel,
+                    (*media_type).into(),
+                    inserted_dev,
+                ));
                 inserted += 1;
             }
             // IDX-01: `insert_asset` 撞主键就报错（它的契约是"重复 = 逻辑
@@ -310,7 +351,160 @@ async fn index_missing_files(
         inserted,
         skipped,
         empty,
+        newly_inserted,
     })
+}
+
+#[derive(Clone)]
+struct FallbackCandidate {
+    hash: Vec<u8>,
+    rel_path: String,
+    src_device: Vec<u8>,
+    content_id: Option<String>,
+}
+
+/// 当 `.ppf/albums.json` 缺失或未覆盖全部 Live Photo 时，按以下顺序为剩余未配对资产重建 `asset_pair`：
+/// 1. 读取 Apple QuickTime / EXIF `ContentIdentifier` 精确匹配（即便文件被跨目录移动或重命名也能配回）；
+/// 2. 对两端均无 `ContentIdentifier` 的剩余文件，按同目录同词干（`HEIC/JPG` + `.MOV`）匹配。
+async fn rebuild_fallback_pairings(db: &Db, library_root: &Path) -> Result<()> {
+    let existing = db.list_asset_pairs().await?;
+    let mut paired_hashes: HashSet<Vec<u8>> = HashSet::with_capacity(existing.len() * 2);
+    for p in existing {
+        paired_hashes.insert(p.primary_hash);
+        paired_hashes.insert(p.companion_hash);
+    }
+
+    let raw = db.list_asset_pairing_candidates().await?;
+    let mut still_specs = Vec::new();
+    let mut mov_specs = Vec::new();
+    for (hash, rel_path, media_type, src_device) in raw {
+        if paired_hashes.contains(&hash) {
+            continue;
+        }
+        if motion::is_live_still_candidate(&rel_path, &media_type) {
+            still_specs.push((hash, rel_path, src_device));
+        } else if motion::is_mov_companion_candidate(&rel_path, &media_type) {
+            mov_specs.push((hash, rel_path, src_device));
+        }
+    }
+    if still_specs.is_empty() || mov_specs.is_empty() {
+        return Ok(());
+    }
+
+    let root = library_root.to_path_buf();
+    let (stills, movs) = tokio::task::spawn_blocking(move || {
+        let load = |specs: Vec<(Vec<u8>, String, Vec<u8>)>| -> Vec<FallbackCandidate> {
+            specs
+                .into_iter()
+                .map(|(hash, rel_path, src_device)| {
+                    let abs = root.join(&rel_path);
+                    let content_id = core_media::read_content_identifier(&abs);
+                    FallbackCandidate {
+                        hash,
+                        rel_path,
+                        src_device,
+                        content_id,
+                    }
+                })
+                .collect()
+        };
+        (load(still_specs), load(mov_specs))
+    })
+    .await
+    .expect("rebuild content_id scan panicked");
+
+    let mut movs_by_cid: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, m) in movs.iter().enumerate() {
+        if let Some(cid) = &m.content_id {
+            movs_by_cid
+                .entry(cid.to_ascii_lowercase())
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut used_stills = HashSet::new();
+    let mut used_movs = HashSet::new();
+    let mut to_insert = Vec::new();
+    let now_ms = unix_ms_now();
+
+    // Pass 1: Apple ContentIdentifier 精确匹配（优先选同目录同词干，否则取首个命中）
+    for (s_idx, still) in stills.iter().enumerate() {
+        let Some(cid) = &still.content_id else {
+            continue;
+        };
+        let Some(candidates) = movs_by_cid.get(&cid.to_ascii_lowercase()) else {
+            continue;
+        };
+        let picked = candidates
+            .iter()
+            .copied()
+            .filter(|m_idx| !used_movs.contains(m_idx))
+            .max_by_key(|m_idx| {
+                motion::same_dir_same_stem(&still.rel_path, &movs[*m_idx].rel_path)
+            });
+        if let Some(m_idx) = picked {
+            used_stills.insert(s_idx);
+            used_movs.insert(m_idx);
+            let mov = &movs[m_idx];
+            to_insert.push(AssetPair {
+                pair_id: motion::deterministic_live_pair_id(&still.hash, &mov.hash),
+                pair_kind: PairKind::LivePhoto,
+                primary_hash: still.hash.clone(),
+                companion_hash: mov.hash.clone(),
+                src_device: still.src_device.clone(),
+                created_at: now_ms,
+            });
+        }
+    }
+
+    // Pass 2: 无 ContentIdentifier 的剩余候选按同目录同词干兜底
+    let mut movs_by_dir_stem: HashMap<(String, String), Vec<usize>> = HashMap::new();
+    for (m_idx, m) in movs.iter().enumerate() {
+        if used_movs.contains(&m_idx) || m.content_id.is_some() {
+            continue;
+        }
+        let (dir, stem, _) = motion::split_rel_dir_stem_ext(&m.rel_path);
+        movs_by_dir_stem
+            .entry((dir.to_string(), stem.to_ascii_lowercase()))
+            .or_default()
+            .push(m_idx);
+    }
+    for (s_idx, still) in stills.iter().enumerate() {
+        if used_stills.contains(&s_idx) || still.content_id.is_some() {
+            continue;
+        }
+        let (dir, stem, _) = motion::split_rel_dir_stem_ext(&still.rel_path);
+        let Some(candidates) = movs_by_dir_stem.get(&(dir.to_string(), stem.to_ascii_lowercase()))
+        else {
+            continue;
+        };
+        if let Some(m_idx) = candidates
+            .iter()
+            .copied()
+            .find(|m_idx| !used_movs.contains(m_idx))
+        {
+            used_stills.insert(s_idx);
+            used_movs.insert(m_idx);
+            let mov = &movs[m_idx];
+            to_insert.push(AssetPair {
+                pair_id: motion::deterministic_live_pair_id(&still.hash, &mov.hash),
+                pair_kind: PairKind::LivePhoto,
+                primary_hash: still.hash.clone(),
+                companion_hash: mov.hash.clone(),
+                src_device: still.src_device.clone(),
+                created_at: now_ms,
+            });
+        }
+    }
+
+    if !to_insert.is_empty() {
+        for pair in &to_insert {
+            db.upsert_asset_pair(pair).await?;
+        }
+        sync_albums_snapshot(db, library_root).await?;
+    }
+    Ok(())
 }
 
 /// #1047 / #1183: 清掉入库被打断留下的临时文件。运行期随时可跑（#1183 起在后台跑）。

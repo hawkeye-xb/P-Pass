@@ -22,11 +22,20 @@ impl Db {
         now_ms: i64,
     ) -> Result<()> {
         let mut tx = self.pool().begin().await?;
+        let old_motion: Option<(Option<i64>, Option<i64>, Option<String>)> = sqlx::query_as(
+            "SELECT motion_offset, motion_bytes, motion_kind FROM asset WHERE hash = ?1",
+        )
+        .bind(old_hash)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (motion_offset, motion_bytes, motion_kind) = old_motion.unwrap_or((None, None, None));
+
         sqlx::query(
             "INSERT INTO asset (
                  hash, rel_path, media_type, bytes, taken_at, width, height,
-                 src_device, added_at, thumb_state, duration_ms, thumbhash, meta_state
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 src_device, added_at, thumb_state, duration_ms, thumbhash, meta_state,
+                 motion_offset, motion_bytes, motion_kind
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&new.hash)
         .bind(&new.rel_path)
@@ -41,6 +50,9 @@ impl Db {
         .bind(new.duration_ms)
         .bind(&new.thumbhash)
         .bind(new.meta_state)
+        .bind(motion_offset)
+        .bind(motion_bytes)
+        .bind(motion_kind)
         .execute(&mut *tx)
         .await?;
 

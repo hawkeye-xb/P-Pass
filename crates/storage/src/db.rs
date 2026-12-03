@@ -333,4 +333,143 @@ mod tests {
         assert_eq!(db_again.list_asset_sources(&h1).await.unwrap().len(), 1);
         assert_eq!(db_again.list_asset_sources(&h2).await.unwrap().len(), 1);
     }
+
+    /// #2264：验证 0017 迁移对存量 0016 老库的平滑升级——保留全部 M1 字段与 `asset_pair` 语义，
+    /// 新增的 `motion_offset` / `motion_bytes` / `motion_kind` 初始均为 `NULL`，可读写且二次打开幂等。
+    #[tokio::test]
+    async fn migration_0017_upgrades_0016_db_preserving_rows_and_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let opts = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+
+        let pre_0017 = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(
+                MIGRATOR
+                    .migrations
+                    .iter()
+                    .filter(|m| m.version < 17)
+                    .cloned()
+                    .collect(),
+            ),
+            ignore_missing: MIGRATOR.ignore_missing,
+            locking: MIGRATOR.locking,
+            no_tx: MIGRATOR.no_tx,
+        };
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+            pre_0017.run(&mut *conn).await.unwrap();
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await
+                .unwrap();
+        }
+
+        let still_hash = vec![0x31u8; 32];
+        let mov_hash = vec![0x32u8; 32];
+        let android_hash = vec![0x33u8; 32];
+        let dev = vec![0xA1u8; 32];
+        for (h, rel, mime, bytes, dur) in [
+            (
+                &still_hash,
+                "originals/a/IMG_001.HEIC",
+                "image/heic",
+                10_000i64,
+                None::<i64>,
+            ),
+            (
+                &mov_hash,
+                "originals/a/IMG_001.MOV",
+                "video/quicktime",
+                25_000i64,
+                Some(1800i64),
+            ),
+            (
+                &android_hash,
+                "originals/a/MVIMG_002.jpg",
+                "image/jpeg",
+                50_000i64,
+                None::<i64>,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO asset (
+                     hash, rel_path, media_type, bytes, taken_at, width, height,
+                     src_device, added_at, thumb_state, duration_ms, meta_state
+                 ) VALUES (?, ?, ?, ?, 1750000000000, 4032, 3024, ?, 1750000000000, 1, ?, 1)",
+            )
+            .bind(h)
+            .bind(rel)
+            .bind(mime)
+            .bind(bytes)
+            .bind(&dev)
+            .bind(dur)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO asset_pair (
+                 pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             ) VALUES ('legacy-live', 'live_photo', ?, ?, ?, 1750000000000)",
+        )
+        .bind(&still_hash)
+        .bind(&mov_hash)
+        .bind(&dev)
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let db = Db::open(&path).await.expect("upgrade 0016 -> 0017");
+        let a_still = db.get_asset(&still_hash).await.unwrap().unwrap();
+        assert_eq!(a_still.thumb_state, 1);
+        assert_eq!(a_still.meta_state, 1);
+        assert_eq!(db.get_asset_motion(&android_hash).await.unwrap(), None);
+        let pair = db
+            .get_pair_by_primary(&still_hash)
+            .await
+            .unwrap()
+            .expect("existing asset_pair preserved");
+        assert_eq!(pair.companion_hash, mov_hash);
+
+        let motion = crate::AssetMotion {
+            offset: 30_000,
+            bytes: 20_000,
+            kind: crate::PairKind::MotionPhoto,
+        };
+        assert_eq!(
+            db.set_asset_motion(&android_hash, Some(&motion))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.get_asset_motion(&android_hash).await.unwrap(),
+            Some(motion.clone())
+        );
+        db.close().await;
+
+        let db_again = Db::open(&path).await.expect("reopen migrated 0017 db");
+        assert_eq!(
+            db_again.get_asset_motion(&android_hash).await.unwrap(),
+            Some(motion)
+        );
+        assert_eq!(
+            db_again.get_pair_by_primary(&still_hash).await.unwrap(),
+            Some(pair)
+        );
+    }
 }

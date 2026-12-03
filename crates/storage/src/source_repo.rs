@@ -14,12 +14,36 @@ use sqlx::Row;
 
 use crate::{album_repo::ensure_source_album_item_tx, Db, Result, StorageError};
 
-/// 供 `AssetMeta` 批量回填的来源数量与 Live/Motion 配对信息。
+/// 统一动态照片只读描述符，供 `daemon::query` 批量水合 `AssetMeta.motion_clip`（#2264 / M2.5 §3）。
+///
+/// 两种物理来源统一映射到相同结构：
+/// - iPhone Live Photo（`asset_pair` + companion `.MOV`）：
+///   `blob_hash = companion_hash`, `offset = 0`, `length = companion.bytes`, `kind = LivePhoto`
+/// - Android Motion Photo（单文件 `asset.motion_*`）：
+///   `blob_hash = primary_hash`, `offset = motion_offset`, `length = motion_bytes`, `kind = MotionPhoto`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MotionClipInfo {
+    pub blob_hash: Vec<u8>,
+    pub offset: u64,
+    pub length: u64,
+    pub kind: PairKind,
+}
+
+/// 供 `AssetMeta` 批量回填的来源数量、Live/Motion 配对信息与统一动图区间。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AssetMetaExtra {
     pub source_count: Option<u32>,
     pub pair_id: Option<String>,
     pub pair_role: Option<String>,
+    pub motion_clip: Option<MotionClipInfo>,
+}
+
+/// 携带主/伴随资产当前 `rel_path` 的配对行，供 `Reconcile` 判定伴随 `.MOV` 是否已被删/移。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetPairWithPaths {
+    pub pair: AssetPair,
+    pub primary_rel_path: String,
+    pub companion_rel_path: String,
 }
 
 /// 一条设备交图或物理副本来源记录（映射 `asset_source` 表）。
@@ -274,8 +298,158 @@ impl Db {
             .rows_affected())
     }
 
-    /// 批量查询一组资产的 `source_count`（`asset_source` 不同 `src_device` 数）与
-    /// `pair_id` / `pair_role`（`asset_pair` 主/伴随角色），避免时间线页 N+1 查询。
+    pub async fn delete_pairs_for_hash(&self, hash: &[u8]) -> Result<u64> {
+        Ok(
+            sqlx::query("DELETE FROM asset_pair WHERE primary_hash = ?1 OR companion_hash = ?1")
+                .bind(hash)
+                .execute(self.pool())
+                .await?
+                .rows_affected(),
+        )
+    }
+
+    pub async fn count_asset_pairs(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COUNT(*) FROM asset_pair")
+            .fetch_one(self.pool())
+            .await?)
+    }
+
+    pub async fn list_asset_pairs(&self) -> Result<Vec<AssetPair>> {
+        let rows = sqlx::query(
+            "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             FROM asset_pair
+             ORDER BY created_at ASC, pair_id ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter().map(pair_from_row).collect()
+    }
+
+    pub async fn list_asset_pairs_with_paths(&self) -> Result<Vec<AssetPairWithPaths>> {
+        let rows = sqlx::query(
+            "SELECT ap.pair_id, ap.pair_kind, ap.primary_hash, ap.companion_hash,
+                    ap.src_device, ap.created_at,
+                    p.rel_path AS primary_rel_path,
+                    c.rel_path AS companion_rel_path
+             FROM asset_pair ap
+             INNER JOIN asset p ON p.hash = ap.primary_hash
+             INNER JOIN asset c ON c.hash = ap.companion_hash
+             ORDER BY ap.created_at ASC, ap.pair_id ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(AssetPairWithPaths {
+                    pair: pair_from_row(r)?,
+                    primary_rel_path: r.get("primary_rel_path"),
+                    companion_rel_path: r.get("companion_rel_path"),
+                })
+            })
+            .collect()
+    }
+
+    /// 批量查询一组主资产对应的统一动态照片描述符 `MotionClipInfo`，供 `daemon::query`
+    /// 直接水合 `AssetMeta.motion_clip`（避免 N+1 查询）：
+    /// - `asset_pair` 命中的 Live Photo 映射到 `{ blob_hash: companion_hash, offset: 0, length: companion.bytes, kind: LivePhoto }`
+    /// - 单文件 `asset.motion_*` 命中的 Motion Photo 映射到 `{ blob_hash: primary_hash, offset: motion_offset, length: motion_bytes, kind: MotionPhoto }`
+    pub async fn motion_clips_for_assets(
+        &self,
+        hashes: &[Vec<u8>],
+    ) -> Result<HashMap<Vec<u8>, MotionClipInfo>> {
+        let mut out: HashMap<Vec<u8>, MotionClipInfo> = HashMap::new();
+        if hashes.is_empty() {
+            return Ok(out);
+        }
+
+        for chunk in hashes.chunks(200) {
+            let mut pqb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT ap.primary_hash, ap.companion_hash, ap.pair_kind, comp.bytes AS companion_bytes
+                 FROM asset_pair ap
+                 INNER JOIN asset comp ON comp.hash = ap.companion_hash
+                 WHERE ap.primary_hash IN (",
+            );
+            {
+                let mut sep = pqb.separated(", ");
+                for h in chunk {
+                    sep.push_bind(h);
+                }
+            }
+            pqb.push(") ORDER BY ap.created_at ASC, ap.pair_id ASC");
+            let pair_rows = pqb.build().fetch_all(self.pool()).await?;
+            for r in pair_rows {
+                let primary_hash: Vec<u8> = r.get("primary_hash");
+                if out.contains_key(&primary_hash) {
+                    continue;
+                }
+                let companion_bytes: i64 = r.get("companion_bytes");
+                if companion_bytes <= 0 {
+                    continue;
+                }
+                let companion_hash: Vec<u8> = r.get("companion_hash");
+                let kind_str: String = r.get("pair_kind");
+                out.insert(
+                    primary_hash,
+                    MotionClipInfo {
+                        blob_hash: companion_hash,
+                        offset: 0,
+                        length: companion_bytes as u64,
+                        kind: PairKind::parse(&kind_str)?,
+                    },
+                );
+            }
+
+            let mut mqb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT hash, bytes, motion_offset, motion_bytes, motion_kind
+                 FROM asset
+                 WHERE motion_offset IS NOT NULL
+                   AND motion_bytes IS NOT NULL
+                   AND motion_kind IS NOT NULL
+                   AND hash IN (",
+            );
+            {
+                let mut sep = mqb.separated(", ");
+                for h in chunk {
+                    sep.push_bind(h);
+                }
+            }
+            mqb.push(")");
+            let motion_rows = mqb.build().fetch_all(self.pool()).await?;
+            for r in motion_rows {
+                let hash: Vec<u8> = r.get("hash");
+                if out.contains_key(&hash) {
+                    continue;
+                }
+                let total_bytes: i64 = r.get("bytes");
+                let off: i64 = r.get("motion_offset");
+                let len: i64 = r.get("motion_bytes");
+                let kind_str: String = r.get("motion_kind");
+                if off <= 0 || len <= 0 || total_bytes <= 0 {
+                    continue;
+                }
+                let Some(end) = off.checked_add(len) else {
+                    continue;
+                };
+                if end > total_bytes {
+                    continue;
+                }
+                out.insert(
+                    hash.clone(),
+                    MotionClipInfo {
+                        blob_hash: hash,
+                        offset: off as u64,
+                        length: len as u64,
+                        kind: PairKind::parse(&kind_str)?,
+                    },
+                );
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// 批量查询一组资产的 `source_count`（`asset_source` 不同 `src_device` 数）、
+    /// `pair_id` / `pair_role`（`asset_pair` 主/伴随角色）与 `motion_clip`，避免时间线页 N+1 查询。
     pub async fn asset_meta_extras(
         &self,
         hashes: &[Vec<u8>],
@@ -338,6 +512,11 @@ impl Db {
                     }
                 }
             }
+        }
+
+        let clips = self.motion_clips_for_assets(hashes).await?;
+        for (hash, clip) in clips {
+            out.entry(hash).or_default().motion_clip = Some(clip);
         }
 
         Ok(out)
@@ -697,5 +876,114 @@ mod tests {
         assert_eq!(sources.len(), 1, "并发改路径绝不能留下旧路径残影");
         assert_eq!(sources[0].rel_path, final_rel);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn motion_clips_for_assets_hydrates_live_photo_and_motion_photo_in_batch() {
+        let db = Db::open_in_memory().await.unwrap();
+
+        // 1. iPhone Live Photo（asset_pair）
+        let live_still = make_asset(30, "originals/dev/IMG_1030.HEIC", 0x11);
+        let mut live_mov = make_asset(31, "originals/dev/IMG_1030.MOV", 0x11);
+        live_mov.media_type = "video/quicktime".into();
+        live_mov.bytes = 123_456;
+        db.insert_asset(&live_still).await.unwrap();
+        db.insert_asset(&live_mov).await.unwrap();
+        db.upsert_asset_pair(&AssetPair {
+            pair_id: "live-30".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: live_still.hash.clone(),
+            companion_hash: live_mov.hash.clone(),
+            src_device: vec![0x11; 32],
+            created_at: 100,
+        })
+        .await
+        .unwrap();
+
+        // 2. Android Motion Photo（单文件内嵌偏移）
+        let mut android_mp = make_asset(32, "originals/dev/MVIMG_1032.jpg", 0x22);
+        android_mp.bytes = 50_000;
+        db.insert_asset_with_motion(
+            &android_mp,
+            Some(&crate::AssetMotion {
+                offset: 30_000,
+                bytes: 20_000,
+                kind: PairKind::MotionPhoto,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // 3. 普通静图 + 越界异常行（offset + bytes > file_size 时必须忽略，不出假 MotionClip）
+        let plain = make_asset(33, "originals/dev/IMG_1033.jpg", 0x22);
+        db.insert_asset(&plain).await.unwrap();
+        let mut corrupt = make_asset(34, "originals/dev/CORRUPT.jpg", 0x22);
+        corrupt.bytes = 1000;
+        db.insert_asset_with_motion(
+            &corrupt,
+            Some(&crate::AssetMotion {
+                offset: 800,
+                bytes: 400,
+                kind: PairKind::MotionPhoto,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let hashes = vec![
+            live_still.hash.clone(),
+            live_mov.hash.clone(),
+            android_mp.hash.clone(),
+            plain.hash.clone(),
+            corrupt.hash.clone(),
+        ];
+        let clips = db.motion_clips_for_assets(&hashes).await.unwrap();
+        assert_eq!(
+            clips.get(&live_still.hash),
+            Some(&MotionClipInfo {
+                blob_hash: live_mov.hash.clone(),
+                offset: 0,
+                length: 123_456,
+                kind: PairKind::LivePhoto,
+            })
+        );
+        assert_eq!(clips.get(&live_mov.hash), None);
+        assert_eq!(
+            clips.get(&android_mp.hash),
+            Some(&MotionClipInfo {
+                blob_hash: android_mp.hash.clone(),
+                offset: 30_000,
+                length: 20_000,
+                kind: PairKind::MotionPhoto,
+            })
+        );
+        assert_eq!(clips.get(&plain.hash), None);
+        assert_eq!(clips.get(&corrupt.hash), None);
+
+        let extras = db.asset_meta_extras(&hashes).await.unwrap();
+        assert_eq!(
+            extras
+                .get(&live_still.hash)
+                .and_then(|e| e.motion_clip.as_ref()),
+            clips.get(&live_still.hash)
+        );
+        assert_eq!(
+            extras
+                .get(&android_mp.hash)
+                .and_then(|e| e.motion_clip.as_ref()),
+            clips.get(&android_mp.hash)
+        );
+        assert_eq!(
+            extras
+                .get(&live_mov.hash)
+                .and_then(|e| e.pair_role.as_deref()),
+            Some("companion")
+        );
+        assert_eq!(
+            extras
+                .get(&live_mov.hash)
+                .and_then(|e| e.motion_clip.as_ref()),
+            None
+        );
     }
 }

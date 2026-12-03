@@ -4,7 +4,16 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sqlx::Row;
 
-use crate::{Db, Result, StorageError};
+use crate::{Db, PairKind, Result, StorageError};
+
+/// 单文件内嵌动态照片的 MP4 字节区间元数据（映射 `asset` 表 `0017` 新增三列）。
+/// 严格维持 1x 占盘，绝不在磁盘拆出第二份 MP4。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetMotion {
+    pub offset: u64,
+    pub bytes: u64,
+    pub kind: PairKind,
+}
 
 /// One indexed photo/video. Mirrors the `asset` table (§5 v1.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,11 +86,22 @@ impl Db {
     /// Insert a new asset row. Duplicate hash is an error — dedup decisions
     /// (T-011) check `get_asset` first; a violation here means a logic bug.
     pub async fn insert_asset(&self, a: &Asset) -> Result<()> {
+        self.insert_asset_with_motion(a, None).await
+    }
+
+    /// 插入资产行并可选写入 `0017` 动态照片字节区间（`motion_offset` / `motion_bytes` / `motion_kind`）。
+    pub async fn insert_asset_with_motion(
+        &self,
+        a: &Asset,
+        motion: Option<&AssetMotion>,
+    ) -> Result<()> {
+        let (motion_offset, motion_bytes, motion_kind) = validate_asset_motion(motion)?;
         sqlx::query(
             "INSERT INTO asset (
                  hash, rel_path, media_type, bytes, taken_at, width, height,
-                 src_device, added_at, thumb_state, duration_ms, thumbhash, meta_state
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 src_device, added_at, thumb_state, duration_ms, thumbhash, meta_state,
+                 motion_offset, motion_bytes, motion_kind
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&a.hash)
         .bind(&a.rel_path)
@@ -96,9 +116,98 @@ impl Db {
         .bind(a.duration_ms)
         .bind(&a.thumbhash)
         .bind(a.meta_state)
+        .bind(motion_offset)
+        .bind(motion_bytes)
+        .bind(motion_kind)
         .execute(self.pool())
         .await?;
         Ok(())
+    }
+
+    /// 写入或清空资产的 `0017` 动态照片三列（`None` 清回 `NULL`）。返回受影响行数。
+    pub async fn set_asset_motion(&self, hash: &[u8], motion: Option<&AssetMotion>) -> Result<u64> {
+        let (motion_offset, motion_bytes, motion_kind) = validate_asset_motion(motion)?;
+        let res = sqlx::query(
+            "UPDATE asset
+             SET motion_offset = ?1,
+                 motion_bytes = ?2,
+                 motion_kind = ?3
+             WHERE hash = ?4",
+        )
+        .bind(motion_offset)
+        .bind(motion_bytes)
+        .bind(motion_kind)
+        .bind(hash)
+        .execute(self.pool())
+        .await?;
+        Ok(res.rows_affected())
+    }
+
+    /// 读取资产的 `0017` 动态照片三列；任一列为 `NULL` 或非正整数时返回 `None`。
+    pub async fn get_asset_motion(&self, hash: &[u8]) -> Result<Option<AssetMotion>> {
+        let row = sqlx::query(
+            "SELECT motion_offset, motion_bytes, motion_kind
+             FROM asset WHERE hash = ?1",
+        )
+        .bind(hash)
+        .fetch_optional(self.pool())
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let off: Option<i64> = row.get("motion_offset");
+        let len: Option<i64> = row.get("motion_bytes");
+        let kind: Option<String> = row.get("motion_kind");
+        match (off, len, kind) {
+            (Some(o), Some(l), Some(k)) if o > 0 && l > 0 => Ok(Some(AssetMotion {
+                offset: o as u64,
+                bytes: l as u64,
+                kind: PairKind::parse(&k)?,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// 列出指定目录（精确一层子文件，不递归子目录）内的资产，用于同目录同词干 Live Photo 配对。
+    pub async fn list_assets_in_dir(&self, dir_rel: &str) -> Result<Vec<Asset>> {
+        let dir_rel = dir_rel.trim_end_matches('/');
+        let escaped = escape_like(dir_rel);
+        let rows = if dir_rel.is_empty() {
+            sqlx::query(
+                "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
+                        src_device, added_at, thumb_state,
+                        duration_ms, thumbhash, meta_state
+                 FROM asset
+                 WHERE rel_path NOT LIKE '%/%'
+                 ORDER BY rel_path ASC",
+            )
+            .fetch_all(self.pool())
+            .await?
+        } else {
+            let direct = format!("{escaped}/%");
+            let nested = format!("{escaped}/%/%");
+            sqlx::query(
+                "SELECT hash, rel_path, media_type, bytes, taken_at, width, height,
+                        src_device, added_at, thumb_state,
+                        duration_ms, thumbhash, meta_state
+                 FROM asset
+                 WHERE rel_path LIKE ?1 ESCAPE '\\'
+                   AND rel_path NOT LIKE ?2 ESCAPE '\\'
+                 ORDER BY rel_path ASC",
+            )
+            .bind(direct)
+            .bind(nested)
+            .fetch_all(self.pool())
+            .await?
+        };
+        Ok(rows
+            .iter()
+            .map(asset_from_row)
+            .filter(|a| {
+                let parent = a.rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+                parent == dir_rel
+            })
+            .collect())
     }
 
     /// Wipe every asset row. Only the index rebuild (T-012, ADR-006) may
@@ -119,6 +228,28 @@ impl Db {
         Ok(rows
             .iter()
             .map(|r| (r.get("hash"), r.get("rel_path")))
+            .collect())
+    }
+
+    /// 供 `rebuild` 回退配对使用的轻量全量资产摘要 `(hash, rel_path, media_type, src_device)`。
+    pub async fn list_asset_pairing_candidates(
+        &self,
+    ) -> Result<Vec<(Vec<u8>, String, String, Vec<u8>)>> {
+        let rows = sqlx::query(
+            "SELECT hash, rel_path, media_type, src_device FROM asset ORDER BY rel_path ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    r.get("hash"),
+                    r.get("rel_path"),
+                    r.get("media_type"),
+                    r.get("src_device"),
+                )
+            })
             .collect())
     }
 
@@ -519,6 +650,11 @@ impl Db {
             };
         }
 
+        // #2264 M2.5：时间线主网格与各筛选视图折叠 `asset_pair.companion_hash`，
+        // 配对的伴随 `.MOV` 不再作为独立网格项暴露。
+        push_cond(&mut qb);
+        qb.push("NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)");
+
         qb.push(" ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC LIMIT ");
         qb.push_bind(probe);
 
@@ -537,6 +673,40 @@ impl Db {
             next_cursor,
         })
     }
+}
+
+pub(crate) fn validate_asset_motion(
+    motion: Option<&AssetMotion>,
+) -> Result<(Option<i64>, Option<i64>, Option<&'static str>)> {
+    let Some(m) = motion else {
+        return Ok((None, None, None));
+    };
+    if m.offset == 0 || m.bytes == 0 {
+        return Err(StorageError::InvalidEnum {
+            field: "asset.motion_offset",
+            value: format!("{}:{}", m.offset, m.bytes),
+        });
+    }
+    let off = i64::try_from(m.offset).map_err(|_| StorageError::InvalidEnum {
+        field: "asset.motion_offset",
+        value: m.offset.to_string(),
+    })?;
+    let len = i64::try_from(m.bytes).map_err(|_| StorageError::InvalidEnum {
+        field: "asset.motion_bytes",
+        value: m.bytes.to_string(),
+    })?;
+    Ok((Some(off), Some(len), Some(m.kind.as_str())))
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub(crate) fn asset_from_row(r: &sqlx::sqlite::SqliteRow) -> Asset {
@@ -900,5 +1070,130 @@ mod tests {
             db.timeline_page(Some("AAAA"), 10).await,
             Err(StorageError::InvalidCursor)
         ));
+    }
+
+    #[tokio::test]
+    async fn motion_columns_roundtrip_update_clear_and_reject_invalid() {
+        let db = Db::open_in_memory().await.unwrap();
+        let mut a = asset(1, Some(1_750_000_000_000));
+        a.bytes = 4096;
+        let motion = AssetMotion {
+            offset: 2048,
+            bytes: 2048,
+            kind: PairKind::MotionPhoto,
+        };
+        db.insert_asset_with_motion(&a, Some(&motion))
+            .await
+            .unwrap();
+        assert_eq!(db.get_asset_motion(&a.hash).await.unwrap(), Some(motion));
+
+        // 无效区间（0 偏移或 0 字节）必须拒绝，不能把半截假记录写进库。
+        assert!(db
+            .set_asset_motion(
+                &a.hash,
+                Some(&AssetMotion {
+                    offset: 0,
+                    bytes: 100,
+                    kind: PairKind::MotionPhoto,
+                }),
+            )
+            .await
+            .is_err());
+
+        // 清空退化为普通静图。
+        assert_eq!(db.set_asset_motion(&a.hash, None).await.unwrap(), 1);
+        assert_eq!(db.get_asset_motion(&a.hash).await.unwrap(), None);
+    }
+
+    // #2264 M2.5 反证：时间线主网格与筛选视图必须折叠 `asset_pair.companion_hash`。
+    // 撤销 `timeline_page_filtered` 中的 `NOT EXISTS (... companion_hash = a.hash)` 条件，
+    // 本用例主网格、video 筛选与 device 筛选断言立刻全部变红。
+    #[tokio::test]
+    async fn timeline_collapses_paired_companion_assets_across_filters() {
+        let db = Db::open_in_memory().await.unwrap();
+        let still = asset(1, Some(1_750_000_001_000));
+        let mut mov = asset(2, Some(1_750_000_002_000));
+        mov.rel_path = "originals/dev/2026/07/IMG_001.MOV".into();
+        mov.media_type = "video/quicktime".into();
+        mov.duration_ms = Some(1800);
+        let mut standalone_vid = asset(3, Some(1_750_000_003_000));
+        standalone_vid.rel_path = "originals/dev/2026/07/VID_003.MP4".into();
+        standalone_vid.media_type = "video/mp4".into();
+        standalone_vid.duration_ms = Some(9000);
+
+        db.insert_asset(&still).await.unwrap();
+        db.insert_asset(&mov).await.unwrap();
+        db.insert_asset(&standalone_vid).await.unwrap();
+        db.upsert_asset_pair(&crate::AssetPair {
+            pair_id: "live-001".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: still.hash.clone(),
+            companion_hash: mov.hash.clone(),
+            src_device: still.src_device.clone(),
+            created_at: 1_750_000_002_000,
+        })
+        .await
+        .unwrap();
+
+        let main_page = db.timeline_page(None, 20).await.unwrap();
+        let main_hashes: Vec<Vec<u8>> = main_page.assets.iter().map(|a| a.hash.clone()).collect();
+        assert_eq!(
+            main_hashes,
+            vec![standalone_vid.hash.clone(), still.hash.clone()]
+        );
+
+        let video_page = db
+            .timeline_page_filtered(
+                None,
+                20,
+                &TimelineFilter {
+                    media_kind: Some(TimelineMediaKind::Video),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let video_hashes: Vec<Vec<u8>> = video_page.assets.iter().map(|a| a.hash.clone()).collect();
+        assert_eq!(video_hashes, vec![standalone_vid.hash.clone()]);
+
+        let dev_page = db
+            .timeline_page_filtered(
+                None,
+                20,
+                &TimelineFilter {
+                    device_id: Some(still.src_device.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let dev_hashes: Vec<Vec<u8>> = dev_page.assets.iter().map(|a| a.hash.clone()).collect();
+        assert_eq!(
+            dev_hashes,
+            vec![standalone_vid.hash.clone(), still.hash.clone()]
+        );
+
+        // 一旦解除配对，原伴随视频平滑恢复可见，不丢数据。
+        assert_eq!(db.delete_asset_pair("live-001").await.unwrap(), 1);
+        let after_unpair = db.timeline_page(None, 20).await.unwrap();
+        assert_eq!(after_unpair.assets.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn list_assets_in_dir_matches_exact_directory_only() {
+        let db = Db::open_in_memory().await.unwrap();
+        let mut a1 = asset(1, Some(10));
+        a1.rel_path = "originals/100%_dir/IMG_1.HEIC".into();
+        let mut a2 = asset(2, Some(11));
+        a2.rel_path = "originals/100%_dir/sub/IMG_2.MOV".into();
+        let mut a3 = asset(3, Some(12));
+        a3.rel_path = "originals/100X_dir/IMG_3.MOV".into();
+        db.insert_asset(&a1).await.unwrap();
+        db.insert_asset(&a2).await.unwrap();
+        db.insert_asset(&a3).await.unwrap();
+
+        let listed = db.list_assets_in_dir("originals/100%_dir").await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].hash, a1.hash);
     }
 }
