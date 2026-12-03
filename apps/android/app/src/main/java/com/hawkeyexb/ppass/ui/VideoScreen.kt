@@ -96,6 +96,7 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -167,16 +168,34 @@ internal fun hasUnsupportedVideoTrackOnly(
     hasSupportedVideoTrack: Boolean,
 ): Boolean = hasVideoTrack && !hasSupportedVideoTrack
 
+/**
+ * 判断视频轨是否可由本机解码器播放：
+ * - Media3 `isTypeSupported(type)` 默认 `allowExceedsCapabilities = false`，对 4K60 / 10-bit HEVC / HDR
+ *   等标为 `FORMAT_EXCEEDS_CAPABILITIES` 但本机实际可硬解播放的视频会误返 `false`；
+ * - 因此显式传 `allowExceedsCapabilities = true` 并兼容已选中的视频轨，确保仅对 ProRes 等
+ *   `FORMAT_UNSUPPORTED_TYPE`（无解码器）切入不支持引导，绝不误伤 4K / HDR 视频。
+ */
+internal fun isVideoTrackPlayable(tracks: Tracks): Boolean =
+    tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, /* allowExceedsCapabilities = */ true) ||
+        tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+
 internal fun classifyTracksChangeError(tracks: Tracks): VideoPlaybackErrorKind? =
     if (hasUnsupportedVideoTrackOnly(
             hasVideoTrack = tracks.containsType(C.TRACK_TYPE_VIDEO),
-            hasSupportedVideoTrack = tracks.isTypeSupported(C.TRACK_TYPE_VIDEO),
+            hasSupportedVideoTrack = isVideoTrackPlayable(tracks),
         )
     ) {
         VideoPlaybackErrorKind.UnsupportedCodec
     } else {
         null
     }
+
+/** 在后台 IO 线程池关闭远端 Range 流，确保 Compose `onDispose` 在主线程零阻塞。 */
+internal fun closeRangeReaderOffMainThread(reader: VideoRangeReader) {
+    Dispatchers.IO.asExecutor().execute {
+        runCatching { reader.close() }
+    }
+}
 
 /** `STATE_READY` 仅清除可恢复的网络/流中断错误，绝不擦除已确认的 [VideoPlaybackErrorKind.UnsupportedCodec] 引导。 */
 internal fun shouldClearPlaybackErrorOnReady(
@@ -800,7 +819,7 @@ private fun VideoPlayer(
                     val pos = player.currentPosition.coerceAtLeast(0L)
                     recoveryState = recoveryState.onPlaybackError(trackError, pos, player.playWhenReady)
                     playbackError = trackError
-                } else if (tracks.isTypeSupported(C.TRACK_TYPE_VIDEO) && playbackError == VideoPlaybackErrorKind.UnsupportedCodec) {
+                } else if (isVideoTrackPlayable(tracks) && playbackError == VideoPlaybackErrorKind.UnsupportedCodec) {
                     playbackError = null
                 }
             }
@@ -883,7 +902,7 @@ private fun VideoPlayer(
             }
             player.release()
             if (reader != null) {
-                runCatching { reader.close() }
+                closeRangeReaderOffMainThread(reader)
             }
             if (headerSegKey != null) {
                 mediaCache.unprotect(headerSegKey)

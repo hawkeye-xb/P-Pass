@@ -25,10 +25,13 @@ import com.hawkeyexb.ppass.proto.ProtoJson
 import com.hawkeyexb.ppass.proto.Resp
 import com.hawkeyexb.ppass.proto.versionChecked
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -435,54 +438,69 @@ class DaemonClient internal constructor(
         hash: String,
         scratchDir: java.io.File,
         declaredBytes: Long,
-    ): VideoRangeReader = withContext(Dispatchers.IO) {
+    ): VideoRangeReader {
         require(declaredBytes > 0L) { "declaredBytes must be positive: $declaredBytes" }
-        inFlight.incrementAndGet()
-        var leaseTransferred = false
+        var createdReader: VideoRangeReader? = null
         try {
-            val p = requirePlane()
-            val resp = call(
-                peer, Methods.ASSET_BLOB_TICKET,
-                ProtoJson.encodeToJsonElement(BlobTicketRequest.serializer(), BlobTicketRequest(hash)),
-            )
-            check(resp.ok) { "asset.blob_ticket $hash rejected: ${resp.error?.reason}" }
-            val ticket = ProtoJson.decodeFromJsonElement(BlobTicketResponse.serializer(), checkNotNull(resp.result)).ticket
-            scratchDir.mkdirs()
-            val stream = try {
-                p.openVideoRangeStream(
-                    ticket = ticket,
-                    scratchDir = scratchDir.path,
-                    declaredSize = declaredBytes.toULong(),
-                    stallMs = ORIGINAL_BYTE_STALL_MS.toULong(),
-                )
-            } catch (e: FfiException) {
-                throw mapFfi(e, "open video range stream $hash")
+            return withContext(Dispatchers.IO) {
+                inFlight.incrementAndGet()
+                var leaseTransferred = false
+                try {
+                    val p = requirePlane()
+                    val resp = call(
+                        peer, Methods.ASSET_BLOB_TICKET,
+                        ProtoJson.encodeToJsonElement(BlobTicketRequest.serializer(), BlobTicketRequest(hash)),
+                    )
+                    check(resp.ok) { "asset.blob_ticket $hash rejected: ${resp.error?.reason}" }
+                    val ticket = ProtoJson.decodeFromJsonElement(BlobTicketResponse.serializer(), checkNotNull(resp.result)).ticket
+                    scratchDir.mkdirs()
+                    val stream = try {
+                        p.openVideoRangeStream(
+                            ticket = ticket,
+                            scratchDir = scratchDir.path,
+                            declaredSize = declaredBytes.toULong(),
+                            stallMs = ORIGINAL_BYTE_STALL_MS.toULong(),
+                        )
+                    } catch (e: FfiException) {
+                        throw mapFfi(e, "open video range stream $hash")
+                    }
+                    val actualHash = runCatching { stream.contentHash() }.getOrElse { t ->
+                        runCatching { stream.shutdown() }
+                        runCatching { stream.close() }
+                        throw t
+                    }
+                    if (!actualHash.equals(hash, ignoreCase = true)) {
+                        runCatching { stream.shutdown() }
+                        runCatching { stream.close() }
+                        throw OriginalHashMismatchException(hash, actualHash)
+                    }
+                    val handle = if (createRangeCancel != null) {
+                        LiveFfiVideoRangeStreamHandle(stream, cancelFactory = createRangeCancel)
+                    } else {
+                        LiveFfiVideoRangeStreamHandle(stream)
+                    }
+                    val reader = FfiVideoRangeReader(
+                        handle = handle,
+                        onClose = { inFlight.decrementAndGet() },
+                    )
+                    createdReader = reader
+                    leaseTransferred = true
+                    ensureActive()
+                    reader
+                } finally {
+                    if (!leaseTransferred) {
+                        inFlight.decrementAndGet()
+                    }
+                }
             }
-            val actualHash = runCatching { stream.contentHash() }.getOrElse { t ->
-                runCatching { stream.shutdown() }
-                runCatching { stream.close() }
-                throw t
+        } catch (e: CancellationException) {
+            val orphan = createdReader
+            if (orphan != null) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { orphan.close() }
+                }
             }
-            if (!actualHash.equals(hash, ignoreCase = true)) {
-                runCatching { stream.shutdown() }
-                runCatching { stream.close() }
-                throw OriginalHashMismatchException(hash, actualHash)
-            }
-            val handle = if (createRangeCancel != null) {
-                LiveFfiVideoRangeStreamHandle(stream, cancelFactory = createRangeCancel)
-            } else {
-                LiveFfiVideoRangeStreamHandle(stream)
-            }
-            val reader = FfiVideoRangeReader(
-                handle = handle,
-                onClose = { inFlight.decrementAndGet() },
-            )
-            leaseTransferred = true
-            reader
-        } finally {
-            if (!leaseTransferred) {
-                inFlight.decrementAndGet()
-            }
+            throw e
         }
     }
 

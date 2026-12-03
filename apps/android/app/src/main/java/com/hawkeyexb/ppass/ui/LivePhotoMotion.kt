@@ -135,6 +135,9 @@ internal fun motionClipSliceSpec(clip: MotionClipRef): RangeSliceSpec =
  * - iPhone 配对 Live Photo（`clip.blobHash == companion_hash`）：`offset == 0`，总长即 `clip.length`。
  */
 internal fun motionClipBlobDeclaredBytes(asset: AssetMeta, clip: MotionClipRef): Long {
+    if (clip.offset < 0L || clip.length <= 0L || clip.offset > Long.MAX_VALUE - clip.length) {
+        return 0L
+    }
     val sliceEnd = clip.offset + clip.length
     return if (clip.blobHash == asset.hash && asset.bytes > 0L) {
         maxOf(asset.bytes, sliceEnd)
@@ -573,7 +576,7 @@ internal fun LivePhotoPlayer(
             }
             player.release()
             if (reader != null) {
-                runCatching { reader.close() }
+                closeRangeReaderOffMainThread(reader)
             }
             if (headerSegKey != null) {
                 mediaCache.unprotect(headerSegKey)

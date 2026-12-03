@@ -350,6 +350,30 @@ class LivePhotoMotionTest {
         val plainStill = AssetMeta(hash = "44".repeat(32), mediaType = "photo", bytes = 12_634L, motionClip = null)
         assertNull(resolveMotionClip(plainStill))
         assertFalse(shouldShowLiveBadge(plainStill, null))
+
+        // 4) motionClipBlobDeclaredBytes 防御性溢出与非法边界检查
+        assertEquals(
+            "offset + length 溢出 Long.MAX_VALUE 时必须安全返回 0L",
+            0L,
+            motionClipBlobDeclaredBytes(
+                androidMotionAsset,
+                MotionClipRef(blobHash = motionHash, offset = Long.MAX_VALUE - 5L, length = 10L, kind = "motion_photo"),
+            ),
+        )
+        assertEquals(
+            0L,
+            motionClipBlobDeclaredBytes(
+                androidMotionAsset,
+                MotionClipRef(blobHash = motionHash, offset = -1L, length = 100L, kind = "motion_photo"),
+            ),
+        )
+        assertEquals(
+            0L,
+            motionClipBlobDeclaredBytes(
+                androidMotionAsset,
+                MotionClipRef(blobHash = motionHash, offset = 100L, length = 0L, kind = "motion_photo"),
+            ),
+        )
     }
 
     @OptIn(UnstableApi::class)

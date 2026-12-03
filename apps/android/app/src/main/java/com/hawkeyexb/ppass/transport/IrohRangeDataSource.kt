@@ -16,6 +16,9 @@ import com.hawkeyexb.ppass.log.PLog
 import java.io.EOFException
 import java.io.File
 import java.io.IOException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 
 /** 桶 3 扁平视频分片默认粒度：1 MiB（64 × 16 KiB iroh-blobs 校验块组）。 */
 internal const val DEFAULT_VIDEO_SEGMENT_SIZE_BYTES: Int = 1024 * 1024
@@ -217,20 +220,24 @@ class IrohRangeDataSource(
     private fun protectSegmentKey(segKey: String) {
         synchronized(protectionLock) {
             if (protectionClosed) return
-            val existingIdx = protectedSegmentKeys.indexOf(segKey)
-            if (existingIdx >= 0) {
-                if (existingIdx != protectedSegmentKeys.lastIndex) {
-                    protectedSegmentKeys.removeAt(existingIdx)
-                    protectedSegmentKeys.addLast(segKey)
-                }
-                return
+            protectSegmentKeyLocked(segKey)
+        }
+    }
+
+    private fun protectSegmentKeyLocked(segKey: String) {
+        val existingIdx = protectedSegmentKeys.indexOf(segKey)
+        if (existingIdx >= 0) {
+            if (existingIdx != protectedSegmentKeys.lastIndex) {
+                protectedSegmentKeys.removeAt(existingIdx)
+                protectedSegmentKeys.addLast(segKey)
             }
-            cache.protect(segKey)
-            protectedSegmentKeys.addLast(segKey)
-            while (protectedSegmentKeys.size > effectiveMaxProtectedSegments) {
-                val evicted = protectedSegmentKeys.removeFirst()
-                cache.unprotect(evicted)
-            }
+            return
+        }
+        cache.protect(segKey)
+        protectedSegmentKeys.addLast(segKey)
+        while (protectedSegmentKeys.size > effectiveMaxProtectedSegments) {
+            val evicted = protectedSegmentKeys.removeFirst()
+            cache.unprotect(evicted)
         }
     }
 
@@ -336,23 +343,39 @@ class IrohRangeDataSource(
         }
     }
 
-    private fun writeSegmentToBucket(segKey: String, bytes: ByteArray) {
+    internal fun writeSegmentToBucket(segKey: String, bytes: ByteArray) {
         val target = cache.fileForExternalWrite(cacheBucket, segKey) ?: return
-        val tmp = File(target.parentFile, "${target.name}.tmp")
+        val parent = target.parentFile ?: return
+        var tmp: File? = null
         try {
+            tmp = File.createTempFile("${target.name}.", ".tmp", parent)
             tmp.writeBytes(bytes)
-            if (target.exists() && !target.delete()) {
-                tmp.delete()
-                return
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
             }
-            if (!tmp.renameTo(target)) {
-                tmp.delete()
-                return
+            tmp = null
+            // 统一单向锁序（protectionLock -> cache.lock）：协调窗口保护与外部写入登记，杜绝并发裁剪竞态。
+            synchronized(protectionLock) {
+                if (!protectionClosed) {
+                    protectSegmentKeyLocked(segKey)
+                }
+                cache.registerExternalWrite(cacheBucket, segKey)
             }
-            cache.registerExternalWrite(cacheBucket, segKey)
         } catch (e: IOException) {
-            tmp.delete()
             log("${cacheBucket.dirName} segment cache write skipped for $segKey: ${e.message}")
+        } finally {
+            tmp?.delete()
         }
     }
 

@@ -77,6 +77,7 @@ internal class FfiVideoRangeReader(
     private val handle: RawVideoRangeStreamHandle,
     private val onClose: () -> Unit = {},
     private val onQueuedForTest: (() -> Unit)? = null,
+    private val onPromotedForTest: (() -> Unit)? = null,
 ) : VideoRangeReader {
 
     private class ReadWaiter(
@@ -89,13 +90,17 @@ internal class FfiVideoRangeReader(
 
     override val totalSize: Long = handle.totalSize
 
-    private val lock = ReentrantLock()
+    // 使用公平锁保证 FIFO 排程与锁交接顺序确定性。
+    private val lock = ReentrantLock(true)
     private val waitQueue = ArrayDeque<ReadWaiter>()
     private var activeWaiter: ReadWaiter? = null
     private var closed: Boolean = false
     private var shutdownStarted: Boolean = false
+    private var shutdownDone: Boolean = false
     private var destroyed: Boolean = false
     private var onCloseFired: Boolean = false
+
+    internal fun hasQueuedLockWaitersForTest(): Boolean = lock.hasQueuedThreads()
 
     override fun readRange(offset: Long, length: Int): ByteArray {
         if (offset < 0L || length <= 0) return ByteArray(0)
@@ -103,7 +108,7 @@ internal class FfiVideoRangeReader(
         try {
             acquireTurn(waiter)
             try {
-                if (waiter.cancelled || lock.withLock { closed }) {
+                if (lock.withLock { closed || waiter.cancelled }) {
                     throw IOException("video range read cancelled")
                 }
                 return handle.readRange(offset, length.toLong(), waiter.cancelHandle)
@@ -115,6 +120,7 @@ internal class FfiVideoRangeReader(
         }
     }
 
+    /** 严格非阻塞：仅唤醒排队者并触发在飞 `CancellationToken`，可安全在主线程调用。 */
     override fun cancel() {
         val activeToCancel: RawRangeCancel? = lock.withLock {
             while (waitQueue.isNotEmpty()) {
@@ -133,7 +139,6 @@ internal class FfiVideoRangeReader(
     override fun close() {
         var activeToCancel: RawRangeCancel? = null
         var shouldShutdown = false
-        var shouldDestroyNow = false
         var shouldFireOnClose = false
 
         lock.withLock {
@@ -151,10 +156,6 @@ internal class FfiVideoRangeReader(
                 active.cancelled = true
                 active.cancelHandle
             }
-            if (activeWaiter == null && !destroyed) {
-                destroyed = true
-                shouldDestroyNow = true
-            }
             if (!onCloseFired) {
                 onCloseFired = true
                 shouldFireOnClose = true
@@ -163,10 +164,21 @@ internal class FfiVideoRangeReader(
 
         activeToCancel?.cancel()
         if (shouldShutdown) {
-            handle.shutdown()
-        }
-        if (shouldDestroyNow) {
-            handle.destroy()
+            var shouldDestroyNow = false
+            try {
+                handle.shutdown()
+            } finally {
+                lock.withLock {
+                    shutdownDone = true
+                    if (activeWaiter == null && !destroyed) {
+                        destroyed = true
+                        shouldDestroyNow = true
+                    }
+                }
+            }
+            if (shouldDestroyNow) {
+                handle.destroy()
+            }
         }
         if (shouldFireOnClose) {
             runCatching { onClose() }
@@ -190,42 +202,59 @@ internal class FfiVideoRangeReader(
         if (notifyQueued) {
             onQueuedForTest?.invoke()
         }
+        var shouldDestroyAfterRelease = false
+        var errorToThrow: IOException? = null
         lock.withLock {
             while (!waiter.running) {
                 if (closed || waiter.cancelled) {
                     waitQueue.remove(waiter)
-                    throw IOException("video range read cancelled")
+                    errorToThrow = IOException("video range read cancelled")
+                    break
                 }
                 try {
                     waiter.ready.await()
                 } catch (ie: InterruptedException) {
-                    // 仅取消当前排队者，绝不触碰或误杀当前正在执行的 activeWaiter。
-                    waitQueue.remove(waiter)
-                    waiter.cancelled = true
                     Thread.currentThread().interrupt()
-                    throw IOException("video range read interrupted while queued", ie)
+                    waiter.cancelled = true
+                    if (waiter.running) {
+                        // 已被前任提升为 activeWaiter 的同时撞上中断：必须释放队首、推进后继并检查延迟销毁，避免死锁或泄漏。
+                        shouldDestroyAfterRelease = releaseTurnAndCheckDestroyLocked(waiter)
+                    } else {
+                        // 仍在排队：仅取消当前排队者，绝不触碰或误杀正在执行的 activeWaiter。
+                        waitQueue.remove(waiter)
+                    }
+                    errorToThrow = IOException("video range read interrupted while queued", ie)
+                    break
                 }
             }
-            if (closed || waiter.cancelled) {
-                // 极罕见竞态：刚被提升为队首的同时收到 close/cancel，释放队首并推进下一位。
-                releaseTurnLocked(waiter)
-                throw IOException("video range read cancelled")
+            if (errorToThrow == null && (closed || waiter.cancelled)) {
+                // 极罕见竞态：已被提升为队首的同时收到 close()/cancel()，释放队首并走延迟销毁门闩。
+                shouldDestroyAfterRelease = releaseTurnAndCheckDestroyLocked(waiter)
+                errorToThrow = IOException("video range read cancelled")
             }
         }
+        if (shouldDestroyAfterRelease) {
+            handle.destroy()
+        }
+        errorToThrow?.let { throw it }
     }
 
     private fun releaseTurnAndMaybeDestroy(waiter: ReadWaiter) {
         val shouldDestroy = lock.withLock {
-            releaseTurnLocked(waiter)
-            if (closed && activeWaiter == null && !destroyed) {
-                destroyed = true
-                true
-            } else {
-                false
-            }
+            releaseTurnAndCheckDestroyLocked(waiter)
         }
         if (shouldDestroy) {
             handle.destroy()
+        }
+    }
+
+    private fun releaseTurnAndCheckDestroyLocked(waiter: ReadWaiter): Boolean {
+        releaseTurnLocked(waiter)
+        return if (closed && activeWaiter == null && shutdownDone && !destroyed) {
+            destroyed = true
+            true
+        } else {
+            false
         }
     }
 
@@ -242,6 +271,7 @@ internal class FfiVideoRangeReader(
             }
             next.running = true
             activeWaiter = next
+            onPromotedForTest?.invoke()
             next.ready.signal()
             return
         }

@@ -177,14 +177,27 @@ class VideoScreenTest {
 
     @Test
     fun onTracksChangedClassifiesUnsupportedVideoTrackWithoutFalsePositives() {
-        fun fakeTracks(hasVideo: Boolean, supportedVideo: Boolean): Tracks = mockk {
+        fun fakeTracks(
+            hasVideo: Boolean,
+            supportedWithinCaps: Boolean = false,
+            supportedExceedingCaps: Boolean = supportedWithinCaps,
+            selected: Boolean = false,
+        ): Tracks = mockk {
             every { containsType(C.TRACK_TYPE_VIDEO) } returns hasVideo
-            every { isTypeSupported(C.TRACK_TYPE_VIDEO) } returns supportedVideo
+            every { isTypeSupported(C.TRACK_TYPE_VIDEO) } returns supportedWithinCaps
+            every { isTypeSupported(C.TRACK_TYPE_VIDEO, true) } returns supportedExceedingCaps
+            every { isTypeSupported(C.TRACK_TYPE_VIDEO, false) } returns supportedWithinCaps
+            every { isTypeSelected(C.TRACK_TYPE_VIDEO) } returns selected
         }
 
         // 1) ProRes 等容器可解封装但无视频解码器（FORMAT_UNSUPPORTED_TYPE）：Media3 不抛 PlaybackException，
         //    必须由 onTracksChanged 识别并切入 UnsupportedCodec 引导态
-        val unsupportedVideoTracks = fakeTracks(hasVideo = true, supportedVideo = false)
+        val unsupportedVideoTracks = fakeTracks(
+            hasVideo = true,
+            supportedWithinCaps = false,
+            supportedExceedingCaps = false,
+            selected = false,
+        )
         assertTrue(hasUnsupportedVideoTrackOnly(hasVideoTrack = true, hasSupportedVideoTrack = false))
         assertEquals(
             VideoPlaybackErrorKind.UnsupportedCodec,
@@ -198,8 +211,28 @@ class VideoScreenTest {
             ),
         )
 
-        // 2) 正常可播 H.264 / HEVC 视频轨：不得误报 UnsupportedCodec
-        val supportedVideoTracks = fakeTracks(hasVideo = true, supportedVideo = true)
+        // 2) 4K60 / 10-bit HEVC / HDR（FORMAT_EXCEEDS_CAPABILITIES）：
+        //    isTypeSupported(VIDEO, false) 为 false，但 allowExceedsCapabilities=true 或 isTypeSelected 为 true，绝不能误报
+        val exceedsCaps4kHdrTracks = fakeTracks(
+            hasVideo = true,
+            supportedWithinCaps = false,
+            supportedExceedingCaps = true,
+            selected = false,
+        )
+        assertTrue(isVideoTrackPlayable(exceedsCaps4kHdrTracks))
+        assertNull("4K/HDR FORMAT_EXCEEDS_CAPABILITIES 不得误报 UnsupportedCodec", classifyTracksChangeError(exceedsCaps4kHdrTracks))
+
+        val selectedOnlyTracks = fakeTracks(
+            hasVideo = true,
+            supportedWithinCaps = false,
+            supportedExceedingCaps = false,
+            selected = true,
+        )
+        assertTrue(isVideoTrackPlayable(selectedOnlyTracks))
+        assertNull("已被 TrackSelector 选中的视频轨不得误报 UnsupportedCodec", classifyTracksChangeError(selectedOnlyTracks))
+
+        // 3) 正常可播 H.264 / HEVC 视频轨：不得误报 UnsupportedCodec
+        val supportedVideoTracks = fakeTracks(hasVideo = true, supportedWithinCaps = true)
         assertFalse(hasUnsupportedVideoTrackOnly(hasVideoTrack = true, hasSupportedVideoTrack = true))
         assertNull("正常可播视频轨不得误报", classifyTracksChangeError(supportedVideoTracks))
         assertTrue(
@@ -210,9 +243,9 @@ class VideoScreenTest {
             ),
         )
 
-        // 3) 空轨（加载初期）与纯音频轨（无视频轨）：不得误报 UnsupportedCodec
+        // 4) 空轨（加载初期）与纯音频轨（无视频轨）：不得误报 UnsupportedCodec
         assertNull("空轨加载过渡期不得误报", classifyTracksChangeError(Tracks.EMPTY))
-        val audioOnlyTracks = fakeTracks(hasVideo = false, supportedVideo = false)
+        val audioOnlyTracks = fakeTracks(hasVideo = false)
         assertFalse(hasUnsupportedVideoTrackOnly(hasVideoTrack = false, hasSupportedVideoTrack = false))
         assertNull("无视频轨的纯音频媒体不得误报", classifyTracksChangeError(audioOnlyTracks))
     }
