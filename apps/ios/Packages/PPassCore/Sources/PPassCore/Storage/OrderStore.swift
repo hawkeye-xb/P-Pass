@@ -61,10 +61,31 @@ public protocol OrderStore: AnyObject, Sendable, OrderCountReading {
     /// 同一事务里补发终态并清掉未闭合标记（[audit] = nil 只清标记）。
     func closeRound(_ audit: AuditRecord?) throws
 
-    /// 换桌面（#415 裁决 6）：[ownerKey] 与记着的不一样时清空 order、游标、审计 outbox，并把新 id 的起点抬到 [idFloor] 之上。
+    /// 换桌面（#415 裁决 6）：[ownerKey] 与记着的不一样时清空 order、companion_orders、游标、审计 outbox，并把新 id 的起点抬到 [idFloor] 之上。
     /// **跳过名单保留**（用户意图，与哪台桌面无关）。返回是否清了。
     @discardableResult
     func claimOwner(_ ownerKey: String, idFloor: Int64) throws -> Bool
+
+    // MARK: Live Photo 配对视频补传（companion_orders）
+
+    /// 若 `(order.mediaId, order.primaryHash)` 尚无记录则插入，否则保持现有记录不变并返回（幂等，不覆盖已确认/已跳过状态）。
+    @discardableResult
+    func upsertCompanionOrder(_ order: NewCompanionOrder) throws -> CompanionOrder
+    func companionOrder(_ id: Int64) throws -> CompanionOrder?
+    func companionOrder(mediaId: String, primaryHash: String) throws -> CompanionOrder?
+    func companionOrders(forMedia mediaId: String) throws -> [CompanionOrder]
+    func companionOrders(inStates states: Set<CompanionOrderState>, afterId: Int64, limit: Int) throws -> [CompanionOrder]
+    func pendingCompanionOrders(afterId: Int64, limit: Int) throws -> [CompanionOrder]
+    /// 比较并转换：只有当前状态在 [expected] 里时才改成 [to]。切到 `confirmed` 时必须已有或同时传入非空 `companionHash`。
+    @discardableResult
+    func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, countAttempt: Bool, companionHash: String?) throws -> Bool
+    /// 把失败次数未达上限的 `failed` 伴随记录改回 `pending`（失败次数保留）。
+    @discardableResult
+    func retryFailedCompanionOrders(maxAttempts: Int) throws -> Int
+    /// 把遗留 `uploading`（如进程中断）改回 `pending`。
+    @discardableResult
+    func requeueUploadingCompanionOrders() throws -> Int
+    func countCompanionOrdersByState() throws -> [CompanionOrderState: Int64]
 }
 
 extension OrderStore {
@@ -78,6 +99,38 @@ extension OrderStore {
 
     public func currentInStates(_ states: Set<OrderState>) throws -> [Order] {
         try currentInStates(states, afterId: 0, limit: Int.max)
+    }
+
+    public func companionOrders(inStates states: Set<CompanionOrderState>) throws -> [CompanionOrder] {
+        try companionOrders(inStates: states, afterId: 0, limit: Int.max)
+    }
+
+    public func pendingCompanionOrders() throws -> [CompanionOrder] {
+        try pendingCompanionOrders(afterId: 0, limit: Int.max)
+    }
+
+    public func pendingCompanionOrders(limit: Int) throws -> [CompanionOrder] {
+        try pendingCompanionOrders(afterId: 0, limit: limit)
+    }
+
+    @discardableResult
+    public func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState) throws -> Bool {
+        try transitionCompanionOrder(id, expected: expected, to: to, countAttempt: false, companionHash: nil)
+    }
+
+    @discardableResult
+    public func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, countAttempt: Bool) throws -> Bool {
+        try transitionCompanionOrder(id, expected: expected, to: to, countAttempt: countAttempt, companionHash: nil)
+    }
+
+    @discardableResult
+    public func transitionCompanionOrder(_ id: Int64, expected: Set<CompanionOrderState>, to: CompanionOrderState, companionHash: String?) throws -> Bool {
+        try transitionCompanionOrder(id, expected: expected, to: to, countAttempt: false, companionHash: companionHash)
+    }
+
+    @discardableResult
+    public func retryFailedCompanionOrders() throws -> Int {
+        try retryFailedCompanionOrders(maxAttempts: Int.max)
     }
 }
 
@@ -129,8 +182,9 @@ public final class PagedCursor<Element> {
 public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     public static let fileName = "backup-orders.db"
     static let pageSize = 256
-    /// v2（#1117）：订单列 `pairing_epoch` 改名 `pairing_id`，旧库按「不认识的版本」删表重建，不搬旧数据。v1：iOS 首版 schema（字段与 Android v4 对齐，去掉 location_redacted；媒体 / 相册 id 为 TEXT；单库发现游标）。
-    static let schemaVersion: Int64 = 2
+    /// v3（#2264）：新增 `companion_orders` 表跟踪 Live Photo 配对 MOV 补传状态（iOS 无对外用户，直接删表重建不搬旧数据）。
+    /// v2（#1117）：订单列 `pairing_epoch` 改名 `pairing_id`。v1：iOS 首版 schema。
+    static let schemaVersion: Int64 = 3
 
     private let db: SQLiteDatabase
     private let lock = NSRecursiveLock()
@@ -146,12 +200,14 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     private static let auditOncePrefix = "audit_once:"
 
     private static let columns = "id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing"
+    private static let companionColumns = "id, media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms"
     private static let isCurrent = "o.id = (SELECT MAX(id) FROM orders WHERE media_id = o.media_id)"
     private static let allStates = OrderState.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")
+    private static let allCompanionStates = CompanionOrderState.allCases.map { "'\($0.rawValue)'" }.joined(separator: ",")
 
     private static let schema: [String] = [
         """
-        CREATE TABLE orders (
+        CREATE TABLE IF NOT EXISTS orders (
             id              INTEGER PRIMARY KEY AUTOINCREMENT,
             media_id        TEXT    NOT NULL,
             source_version  TEXT    NOT NULL,
@@ -165,18 +221,35 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             source_missing  INTEGER NOT NULL DEFAULT 0
         )
         """,
-        "CREATE INDEX orders_media_id ON orders (media_id, id)",
-        "CREATE INDEX orders_content_hash ON orders (content_hash)",
-        "CREATE INDEX orders_state ON orders (state, id)",
+        "CREATE INDEX IF NOT EXISTS orders_media_id ON orders (media_id, id)",
+        "CREATE INDEX IF NOT EXISTS orders_content_hash ON orders (content_hash)",
+        "CREATE INDEX IF NOT EXISTS orders_state ON orders (state, id)",
         """
-        CREATE TABLE discovery_state (
+        CREATE TABLE IF NOT EXISTS companion_orders (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_id        TEXT    NOT NULL,
+            primary_hash    TEXT    NOT NULL,
+            companion_hash  TEXT,
+            state           TEXT    NOT NULL CHECK (state IN (\(allCompanionStates))),
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            pairing_id      TEXT    NOT NULL DEFAULT '',
+            created_at_ms   INTEGER NOT NULL,
+            updated_at_ms   INTEGER NOT NULL,
+            UNIQUE(media_id, primary_hash),
+            CHECK (state != 'confirmed' OR (companion_hash IS NOT NULL AND length(trim(companion_hash)) > 0))
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS companion_orders_state ON companion_orders (state, id)",
+        "CREATE INDEX IF NOT EXISTS companion_orders_media ON companion_orders (media_id, id)",
+        """
+        CREATE TABLE IF NOT EXISTS discovery_state (
             singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
             position          BLOB    NOT NULL,
             library_identity  TEXT
         )
         """,
         """
-        CREATE TABLE skip_list (
+        CREATE TABLE IF NOT EXISTS skip_list (
             media_id        TEXT    PRIMARY KEY,
             bucket_id       TEXT    NOT NULL,
             source_version  TEXT    NOT NULL,
@@ -184,7 +257,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         )
         """,
         """
-        CREATE TABLE audit_outbox (
+        CREATE TABLE IF NOT EXISTS audit_outbox (
             seq            INTEGER PRIMARY KEY AUTOINCREMENT,
             event_id       TEXT    NOT NULL UNIQUE,
             kind           TEXT    NOT NULL,
@@ -193,9 +266,9 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             payload        TEXT    NOT NULL
         )
         """,
-        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     ]
-    private static let tables = ["orders", "discovery_state", "skip_list", "audit_outbox", "meta"]
+    private static let tables = ["orders", "companion_orders", "discovery_state", "skip_list", "audit_outbox", "meta"]
 
     /// 打开（不存在则建）。[directory] 是存储根。
     public convenience init(directory: URL, logger: CoreLogger = NoopLogger(), clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) throws {
@@ -264,6 +337,14 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         }
     }
 
+    private func queryRows<T>(_ sql: String, _ args: [SQLiteValue] = [], _ map: (SQLiteRow) -> T) throws -> [T] {
+        try locked {
+            var out: [T] = []
+            try db.query(sql, args) { out.append(map($0)) }
+            return out
+        }
+    }
+
     private func readOrder(_ r: SQLiteRow) -> Order {
         Order(
             id: r.int(0), mediaId: r.text(1), sourceVersion: r.text(2), bucketId: r.text(3), contentHash: r.optText(4),
@@ -273,11 +354,19 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     }
 
     private func orders(_ sql: String, _ args: [SQLiteValue] = []) throws -> [Order] {
-        try locked {
-            var out: [Order] = []
-            try db.query(sql, args) { out.append(readOrder($0)) }
-            return out
-        }
+        try queryRows(sql, args, readOrder)
+    }
+
+    private func readCompanionOrder(_ r: SQLiteRow) -> CompanionOrder {
+        CompanionOrder(
+            id: r.int(0), mediaId: r.text(1), primaryHash: r.text(2), companionHash: r.optText(3),
+            state: CompanionOrderState(rawValue: r.text(4)) ?? .failed, attempts: Int(r.int(5)), pairingId: r.text(6),
+            createdAtMs: r.int(7), updatedAtMs: r.int(8)
+        )
+    }
+
+    private func companionOrders(_ sql: String, _ args: [SQLiteValue] = []) throws -> [CompanionOrder] {
+        try queryRows(sql, args, readCompanionOrder)
     }
 
     // MARK: 写入原语（只在事务里调用）
@@ -627,6 +716,13 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
 
     // MARK: 换桌面
 
+    private func resetSequenceFloor(table: String, idFloor: Int64) throws {
+        try db.run("DELETE FROM sqlite_sequence WHERE name = ?", [.text(table)])
+        var maxId: Int64 = 0
+        try db.query("SELECT IFNULL(MAX(id), 0) FROM \(table)") { maxId = $0.int(0) }
+        try db.run("INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", [.text(table), .int(max(idFloor, maxId))])
+    }
+
     @discardableResult
     public func claimOwner(_ ownerKey: String, idFloor: Int64) throws -> Bool {
         try inTransaction {
@@ -636,6 +732,7 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
             if cleared {
                 // 跳过名单保留：用户意图与哪台桌面无关（#413 裁定 9）。
                 try db.run("DELETE FROM orders")
+                try db.run("DELETE FROM companion_orders")
                 try db.run("DELETE FROM discovery_state")
                 try db.run("DELETE FROM audit_outbox")
                 // 未闭合的那一轮属于旧桌面那套账（AUDIT-07），一起作废。
@@ -643,13 +740,143 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
                 try writeScan(ScanState(dirty: true, cursor: nil))
             }
             // 桌面按 (node_id, pairing_id, queue_sequence) 记账：id 从 1 开始会撞上旧账本已完成的行。
-            try db.run("DELETE FROM sqlite_sequence WHERE name = 'orders'")
-            var maxId: Int64 = 0
-            try db.query("SELECT IFNULL(MAX(id), 0) FROM orders") { maxId = $0.int(0) }
-            try db.run("INSERT INTO sqlite_sequence (name, seq) VALUES ('orders', ?)", [.int(max(idFloor, maxId))])
+            try resetSequenceFloor(table: "orders", idFloor: idFloor)
+            try resetSequenceFloor(table: "companion_orders", idFloor: idFloor)
             try metaPut(Self.ownerKey, ownerKey)
             return cleared
         }
+    }
+
+    // MARK: Live Photo 配对视频补传（companion_orders）
+
+    @discardableResult
+    public func upsertCompanionOrder(_ order: NewCompanionOrder) throws -> CompanionOrder {
+        if order.state == .confirmed && (order.companionHash?.isBlank ?? true) {
+            throw SQLiteError(code: SQLITE_CONSTRAINT, message: "confirmed companion order requires non-blank companionHash")
+        }
+        return try inTransaction {
+            let now = clock()
+            try db.run(
+                "INSERT OR IGNORE INTO companion_orders (media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 0, ?, ?, ?)",
+                [.text(order.mediaId), .text(order.primaryHash), .optText(order.companionHash), .text(order.state.rawValue), .text(order.pairingId), .int(now), .int(now)]
+            )
+            var found: CompanionOrder?
+            try db.query(
+                "SELECT \(Self.companionColumns) FROM companion_orders WHERE media_id = ? AND primary_hash = ?",
+                [.text(order.mediaId), .text(order.primaryHash)]
+            ) { found = readCompanionOrder($0) }
+            guard let row = found else {
+                throw SQLiteError(code: SQLITE_INTERNAL, message: "upserted companion order not readable")
+            }
+            return row
+        }
+    }
+
+    public func companionOrder(_ id: Int64) throws -> CompanionOrder? {
+        try companionOrders("SELECT \(Self.companionColumns) FROM companion_orders WHERE id = ?", [.int(id)]).first
+    }
+
+    public func companionOrder(mediaId: String, primaryHash: String) throws -> CompanionOrder? {
+        try companionOrders(
+            "SELECT \(Self.companionColumns) FROM companion_orders WHERE media_id = ? AND primary_hash = ?",
+            [.text(mediaId), .text(primaryHash)]
+        ).first
+    }
+
+    public func companionOrders(forMedia mediaId: String) throws -> [CompanionOrder] {
+        try companionOrders(
+            "SELECT \(Self.companionColumns) FROM companion_orders WHERE media_id = ? ORDER BY id ASC",
+            [.text(mediaId)]
+        )
+    }
+
+    public func companionOrders(inStates states: Set<CompanionOrderState>, afterId: Int64, limit: Int) throws -> [CompanionOrder] {
+        guard !states.isEmpty, limit > 0 else { return [] }
+        let list = states.map { "'\($0.rawValue)'" }.sorted().joined(separator: ",")
+        let lim = limit == Int.max ? -1 : limit
+        return try companionOrders(
+            "SELECT \(Self.companionColumns) FROM companion_orders WHERE state IN (\(list)) AND id > ? ORDER BY id ASC LIMIT \(lim)",
+            [.int(afterId)]
+        )
+    }
+
+    public func pendingCompanionOrders(afterId: Int64, limit: Int) throws -> [CompanionOrder] {
+        try companionOrders(inStates: [.pending], afterId: afterId, limit: limit)
+    }
+
+    @discardableResult
+    public func transitionCompanionOrder(
+        _ id: Int64,
+        expected: Set<CompanionOrderState>,
+        to: CompanionOrderState,
+        countAttempt: Bool,
+        companionHash: String?
+    ) throws -> Bool {
+        guard !expected.isEmpty else { return false }
+        if let companionHash, companionHash.isBlank {
+            throw SQLiteError(code: SQLITE_CONSTRAINT, message: "companionHash must not be blank")
+        }
+        return try inTransaction {
+            var current: (state: CompanionOrderState, hash: String?)?
+            try db.query("SELECT state, companion_hash FROM companion_orders WHERE id = ?", [.int(id)]) {
+                current = (CompanionOrderState(rawValue: $0.text(0)) ?? .failed, $0.optText(1))
+            }
+            guard let current, expected.contains(current.state) else { return false }
+            if to == .confirmed {
+                let effectiveHash = companionHash ?? current.hash
+                guard let effectiveHash, !effectiveHash.isBlank else {
+                    throw SQLiteError(code: SQLITE_CONSTRAINT, message: "cannot mark companion order confirmed without companionHash")
+                }
+            }
+            var args: [SQLiteValue] = [.text(to.rawValue), .int(clock())]
+            var sql = "UPDATE companion_orders SET state = ?, updated_at_ms = ?"
+            if countAttempt { sql += ", attempts = attempts + 1" }
+            if let companionHash {
+                sql += ", companion_hash = ?"
+                args.append(.text(companionHash))
+            }
+            sql += " WHERE id = ? AND state IN (\(expected.map { _ in "?" }.joined(separator: ",")))"
+            args.append(.int(id))
+            args += expected.map { .text($0.rawValue) }
+            return try db.run(sql, args) == 1
+        }
+    }
+
+    @discardableResult
+    public func retryFailedCompanionOrders(maxAttempts: Int) throws -> Int {
+        guard maxAttempts > 0 else { return 0 }
+        return try inTransaction {
+            if maxAttempts == Int.max {
+                return try db.run(
+                    "UPDATE companion_orders SET state = 'pending', updated_at_ms = ? WHERE state = 'failed'",
+                    [.int(clock())]
+                )
+            }
+            return try db.run(
+                "UPDATE companion_orders SET state = 'pending', updated_at_ms = ? WHERE state = 'failed' AND attempts < ?",
+                [.int(clock()), .int(Int64(maxAttempts))]
+            )
+        }
+    }
+
+    @discardableResult
+    public func requeueUploadingCompanionOrders() throws -> Int {
+        try inTransaction {
+            try db.run(
+                "UPDATE companion_orders SET state = 'pending', updated_at_ms = ? WHERE state = 'uploading'",
+                [.int(clock())]
+            )
+        }
+    }
+
+    public func countCompanionOrdersByState() throws -> [CompanionOrderState: Int64] {
+        var out: [CompanionOrderState: Int64] = [:]
+        try locked {
+            try db.query("SELECT state, COUNT(*) FROM companion_orders GROUP BY state") {
+                if let s = CompanionOrderState(rawValue: $0.text(0)) { out[s] = $0.int(1) }
+            }
+        }
+        return out
     }
 }
 

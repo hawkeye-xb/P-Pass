@@ -168,3 +168,89 @@ public struct SequencedAudit: Equatable, Sendable {
 
 /// 一张照片的版本由内容是否变化决定。
 public func sourceVersionOf(modifiedAtMs: Int64, size: Int64) -> String { "\(modifiedAtMs):\(size)" }
+
+// MARK: - Live Photo 配对视频补传（companion_orders）
+
+/// Live Photo 配对视频（MOV）补传订单状态。持久化存 rawValue。
+public enum CompanionOrderState: String, CaseIterable, Codable, Sendable {
+    /// 待提取/补传配对 MOV。
+    case pending = "pending"
+    /// 正在提取/算哈希/上传配对 MOV。
+    case uploading = "uploading"
+    /// 已取得真实 `.pairedVideo` 字节并经桌面确认落盘。
+    case confirmed = "confirmed"
+    /// 资产已被编辑成非实况静图（不再含 `.pairedVideo`），跳过以免阻塞队列。
+    case skippedEdited = "skipped_edited"
+    /// 单次提取或上传失败，保留尝试次数待重试。
+    case failed = "failed"
+
+    /// 仍可被调度或转换的开放态。
+    public var isOpen: Bool { self == .pending || self == .uploading || self == .failed }
+
+    /// 已有终局（不再继续补传）。
+    public var isSettled: Bool { self == .confirmed || self == .skippedEdited }
+
+    public static let open: Set<CompanionOrderState> = Set(allCases.filter(\.isOpen))
+}
+
+/// 一条 Live Photo 配对视频补传订单。按 `(mediaId, primaryHash)` 唯一标识一次主图快照的伴随补传。
+public struct CompanionOrder: Equatable, Sendable {
+    public let id: Int64
+    public let mediaId: String
+    public let primaryHash: String
+    /// 配对 MOV 的 BLAKE3 hex；未提取前为 nil，进入 `confirmed` 时必须非空。
+    public var companionHash: String?
+    public let state: CompanionOrderState
+    public let attempts: Int
+    public let pairingId: String
+    public let createdAtMs: Int64
+    public let updatedAtMs: Int64
+
+    public init(
+        id: Int64,
+        mediaId: String,
+        primaryHash: String,
+        companionHash: String?,
+        state: CompanionOrderState,
+        attempts: Int,
+        pairingId: String,
+        createdAtMs: Int64,
+        updatedAtMs: Int64
+    ) {
+        self.id = id
+        self.mediaId = mediaId
+        self.primaryHash = primaryHash
+        self.companionHash = companionHash
+        self.state = state
+        self.attempts = attempts
+        self.pairingId = pairingId
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+/// 建/登记一条 Live Photo 配对视频补传记录的入参。
+public struct NewCompanionOrder: Equatable, Sendable {
+    public let mediaId: String
+    public let primaryHash: String
+    public let companionHash: String?
+    public let state: CompanionOrderState
+    public let pairingId: String
+
+    public init(
+        mediaId: String,
+        primaryHash: String,
+        companionHash: String? = nil,
+        state: CompanionOrderState = .pending,
+        pairingId: String = ""
+    ) {
+        precondition(!mediaId.isEmpty, "mediaId must not be empty")
+        precondition(!primaryHash.isBlank, "primaryHash must not be blank")
+        precondition(companionHash == nil || !companionHash!.isBlank, "companionHash must not be nil or non-blank")
+        self.mediaId = mediaId
+        self.primaryHash = primaryHash
+        self.companionHash = companionHash
+        self.state = state
+        self.pairingId = pairingId
+    }
+}
