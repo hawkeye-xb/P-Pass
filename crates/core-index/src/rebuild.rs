@@ -38,10 +38,13 @@ use storage::{Asset, AssetPair, AssetSource, AuditEntry, Db, PairKind};
 
 use crate::{
     albums_snapshot::{
-        restore_albums_from_snapshot_if_empty, restore_pairs_from_snapshot, sync_albums_snapshot,
+        restore_albums_from_snapshot_if_empty, restore_pairs_from_snapshot,
+        sync_albums_snapshot_preserving_pairs,
     },
     ingest, motion, IndexError, ResidueSweep, Result,
 };
+
+const MOTION_BACKFILL_META_KEY: &str = "m25_motion_backfill_v1";
 
 /// What a rebuild did. `duplicates` counts extra on-disk copies of content
 /// already indexed this run — the first path (lexicographic) wins the row.
@@ -87,6 +90,7 @@ pub async fn rebuild(db: &Db, library_root: &Path, local_node_id: &[u8]) -> Resu
     // `motion_*` 列已在 `index_missing_files` 扫描阶段通过容器头/XMP 重算入库）。
     restore_pairs_from_snapshot(db, library_root).await?;
     rebuild_fallback_pairings(db, library_root).await?;
+    db.set_library_meta(MOTION_BACKFILL_META_KEY, "1").await?;
 
     let report = RebuildReport {
         indexed: scan.inserted,
@@ -131,18 +135,23 @@ pub async fn adopt_orphans(
     local_node_id: &[u8],
 ) -> Result<AdoptReport> {
     let scan = index_missing_files(db, library_root, local_node_id).await?;
-    let now_ms = unix_ms_now();
-    for (hash, rel_path, media_type, src_device) in &scan.newly_inserted {
-        motion::pair_same_dir_stem_for_asset(
-            db,
-            library_root,
-            hash,
-            rel_path,
-            media_type,
-            src_device,
-            now_ms,
-        )
-        .await?;
+    let backfill_done = db
+        .get_library_meta(MOTION_BACKFILL_META_KEY)
+        .await?
+        .as_deref()
+        == Some("1");
+    if !backfill_done {
+        backfill_missing_motion_columns(db, library_root).await?;
+    }
+    if !backfill_done || scan.inserted > 0 {
+        // #2264：生产侧删库重建/升级恢复实际走 `Reconcile::run_once -> adopt_orphans`；
+        // 必须先从 `.ppf/albums.json` 恢复既有配对，再做 ContentIdentifier / 同目录同词干兜底，
+        // 绝不能在未恢复前就回写覆盖快照。
+        restore_pairs_from_snapshot(db, library_root).await?;
+        rebuild_fallback_pairings(db, library_root).await?;
+    }
+    if !backfill_done {
+        db.set_library_meta(MOTION_BACKFILL_META_KEY, "1").await?;
     }
     let report = AdoptReport {
         adopted: scan.inserted,
@@ -176,7 +185,6 @@ struct ScanOutcome {
     inserted: u64,
     skipped: u64,
     empty: u64,
-    newly_inserted: Vec<(Vec<u8>, String, String, Vec<u8>)>,
 }
 
 /// The scan shared by [`rebuild`] and [`adopt_orphans`]: walk
@@ -198,7 +206,6 @@ async fn index_missing_files(
     let mut inserted = 0u64;
     let mut skipped = 0u64;
     let mut empty = 0u64;
-    let mut newly_inserted = Vec::new();
     for (path, media_type) in &files {
         // #1047: 0 字节文件不是照片，不收编。入库被杀在「占位」与「写完」之间
         // 的老版本会留下占着最终文件名的 0 字节文件，旧逻辑把它按空内容的
@@ -306,8 +313,6 @@ async fn index_missing_files(
             .await;
         match insert {
             Ok(()) => {
-                let inserted_rel = rel_path.clone();
-                let inserted_dev = src_device.clone();
                 db.upsert_asset_source(&AssetSource {
                     hash: hash.to_vec(),
                     rel_path,
@@ -318,12 +323,6 @@ async fn index_missing_files(
                     added_at: now_ms,
                 })
                 .await?;
-                newly_inserted.push((
-                    hash.to_vec(),
-                    inserted_rel,
-                    (*media_type).into(),
-                    inserted_dev,
-                ));
                 inserted += 1;
             }
             // IDX-01: `insert_asset` 撞主键就报错（它的契约是"重复 = 逻辑
@@ -351,8 +350,33 @@ async fn index_missing_files(
         inserted,
         skipped,
         empty,
-        newly_inserted,
     })
+}
+
+async fn backfill_missing_motion_columns(db: &Db, library_root: &Path) -> Result<()> {
+    let missing = db.list_images_missing_motion().await?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let root = library_root.to_path_buf();
+    let detected = tokio::task::spawn_blocking(move || {
+        let mut updates = Vec::new();
+        for (hash, rel_path, media_type) in missing {
+            let abs = root.join(&rel_path);
+            if abs.is_file() {
+                if let Some(m) = motion::detect_asset_motion(&abs, &media_type) {
+                    updates.push((hash, m));
+                }
+            }
+        }
+        updates
+    })
+    .await
+    .expect("motion backfill probe panicked");
+    for (hash, m) in detected {
+        db.set_asset_motion(&hash, Some(&m)).await?;
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -502,7 +526,7 @@ async fn rebuild_fallback_pairings(db: &Db, library_root: &Path) -> Result<()> {
         for pair in &to_insert {
             db.upsert_asset_pair(pair).await?;
         }
-        sync_albums_snapshot(db, library_root).await?;
+        sync_albums_snapshot_preserving_pairs(db, library_root).await?;
     }
     Ok(())
 }

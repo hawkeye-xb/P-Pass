@@ -6,8 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use core_index::{
-    hash_file, rebuild, sync_albums_snapshot, IncomingFile, IngestOutcome, Ingestor, PairHint,
-    SourceHint, ALBUMS_SNAPSHOT_REL,
+    adopt_orphans, decode_albums_snapshot, hash_file, rebuild, sync_albums_snapshot, IncomingFile,
+    IngestOutcome, Ingestor, PairHint, SourceHint, ALBUMS_SNAPSHOT_REL,
 };
 use storage::{AssetPair, Db, PairKind, TimelineFilter};
 
@@ -589,4 +589,355 @@ async fn rebuild_prefers_snapshot_pairs_then_falls_back_to_cid_and_stem_and_resc
     assert_eq!(rebuilt_motion.offset, and_offset);
     assert_eq!(rebuilt_motion.bytes, mp4.len() as u64);
     assert_eq!(rebuilt_motion.kind, PairKind::MotionPhoto);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adopt_orphans_production_recovery_restores_snapshot_cid_stem_and_legacy_0016_motion() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib");
+    std::fs::create_dir_all(lib.join(".ppf")).unwrap();
+    let orig = lib.join("originals");
+    std::fs::create_dir_all(orig.join("snap_a")).unwrap();
+    std::fs::create_dir_all(orig.join("snap_b")).unwrap();
+    std::fs::create_dir_all(orig.join("cid_a")).unwrap();
+    std::fs::create_dir_all(orig.join("cid_b")).unwrap();
+    std::fs::create_dir_all(orig.join("stem")).unwrap();
+    std::fs::create_dir_all(orig.join("android")).unwrap();
+
+    // 1. 快照跨目录配对
+    let snap_s_p = orig.join("snap_a/SNAP_STILL.jpg");
+    let snap_m_p = orig.join("snap_b/SNAP_CLIP.mov");
+    std::fs::write(
+        &snap_s_p,
+        apple_exif_jpeg("EEEEEEEE-0001-0001-0001-000000000001"),
+    )
+    .unwrap();
+    std::fs::write(&snap_m_p, minimal_quicktime_mov(None, b"adopt-snap")).unwrap();
+    let snap_s_h = hash_file(&snap_s_p).unwrap();
+    let snap_m_h = hash_file(&snap_m_p).unwrap();
+
+    // 2. 跨目录改名 Apple CID 配对（无快照兜底）
+    let cid = "FFFFFFFF-0002-0002-0002-000000000002";
+    let cid_s_p = orig.join("cid_a/PHOTO_NEWNAME.jpg");
+    let cid_m_p = orig.join("cid_b/VIDEO_RENAMED.mov");
+    std::fs::write(&cid_s_p, apple_exif_jpeg(cid)).unwrap();
+    std::fs::write(&cid_m_p, minimal_quicktime_mov(Some(cid), b"adopt-cid")).unwrap();
+    let cid_s_h = hash_file(&cid_s_p).unwrap();
+    let cid_m_h = hash_file(&cid_m_p).unwrap();
+
+    // 3. 同目录同词干无 CID 配对
+    let stem_s_p = orig.join("stem/PAIR_1.jpg");
+    let stem_m_p = orig.join("stem/PAIR_1.mov");
+    std::fs::write(
+        &stem_s_p,
+        jpeg_with_app1_and_tail(b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0", &[]),
+    )
+    .unwrap();
+    std::fs::write(&stem_m_p, minimal_quicktime_mov(None, b"adopt-stem")).unwrap();
+    let stem_s_h = hash_file(&stem_s_p).unwrap();
+    let stem_m_h = hash_file(&stem_m_p).unwrap();
+
+    // 4. Android Motion Photo
+    let mp4 = minimal_mp4_clip(72);
+    let (and_bytes, and_offset) = motion_photo_1_0_jpeg(&mp4, mp4.len());
+    let and_p = orig.join("android/PXL_ADOPT.jpg");
+    std::fs::write(&and_p, &and_bytes).unwrap();
+    let and_h = hash_file(&and_p).unwrap();
+
+    let local_dev = vec![0xDD; 32];
+    {
+        let seed_db = Db::open(&tmp.path().join("seed.sqlite")).await.unwrap();
+        let seed_asset = |h: &[u8; 32], rel: &str, mime: &str| storage::Asset {
+            hash: h.to_vec(),
+            rel_path: rel.into(),
+            media_type: mime.into(),
+            bytes: 120,
+            taken_at: Some(1_700_000_000_000),
+            width: Some(4),
+            height: Some(2),
+            src_device: local_dev.clone(),
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        };
+        seed_db
+            .insert_asset(&seed_asset(
+                &snap_s_h,
+                "originals/snap_a/SNAP_STILL.jpg",
+                "image/jpeg",
+            ))
+            .await
+            .unwrap();
+        seed_db
+            .insert_asset(&seed_asset(
+                &snap_m_h,
+                "originals/snap_b/SNAP_CLIP.mov",
+                "video/quicktime",
+            ))
+            .await
+            .unwrap();
+        seed_db
+            .upsert_asset_pair(&AssetPair {
+                pair_id: "pair-snap-adopt".into(),
+                pair_kind: PairKind::LivePhoto,
+                primary_hash: snap_s_h.to_vec(),
+                companion_hash: snap_m_h.to_vec(),
+                src_device: local_dev.clone(),
+                created_at: 100,
+            })
+            .await
+            .unwrap();
+        assert!(sync_albums_snapshot(&seed_db, &lib).await.unwrap());
+    }
+
+    // 模拟删库后仅走生产入口 `adopt_orphans`（而非手动直调 `rebuild()`）
+    let fresh_db = Db::open(&tmp.path().join("fresh.sqlite")).await.unwrap();
+    let rep = adopt_orphans(&fresh_db, &lib, &local_dev).await.unwrap();
+    assert_eq!(rep.adopted, 7);
+
+    assert_eq!(
+        fresh_db
+            .get_pair_by_primary(&snap_s_h)
+            .await
+            .unwrap()
+            .expect("adopt_orphans 必须从 .ppf/albums.json 恢复快照配对")
+            .pair_id,
+        "pair-snap-adopt"
+    );
+    assert_eq!(
+        fresh_db
+            .get_pair_by_primary(&cid_s_h)
+            .await
+            .unwrap()
+            .expect("adopt_orphans 必须兜底配回跨目录/改名 CID 配对")
+            .companion_hash,
+        cid_m_h.to_vec()
+    );
+    assert_eq!(
+        fresh_db
+            .get_pair_by_primary(&stem_s_h)
+            .await
+            .unwrap()
+            .expect("adopt_orphans 必须配回同目录同词干配对")
+            .companion_hash,
+        stem_m_h.to_vec()
+    );
+    let adopted_motion = fresh_db.get_asset_motion(&and_h).await.unwrap().unwrap();
+    assert_eq!(adopted_motion.offset, and_offset);
+    assert_eq!(adopted_motion.bytes, mp4.len() as u64);
+
+    // 验证写回 .ppf/albums.json 后所有配对均完整保留、未被局部配对覆盖抹掉
+    let snap =
+        decode_albums_snapshot(&std::fs::read(lib.join(ALBUMS_SNAPSHOT_REL)).unwrap()).unwrap();
+    assert!(
+        snap.pairs.iter().any(|p| p.pair_id == "pair-snap-adopt"),
+        "snapshots pairs 必须完整保留在 .ppf/albums.json"
+    );
+    assert_eq!(snap.pairs.len(), 3);
+
+    // 路径 B：模拟 0016 -> 0017 存量升级库（资产行已在库但 motion_kind IS NULL 且未跑过回填标记）
+    let upgraded_db = Db::open(&tmp.path().join("upgraded.sqlite")).await.unwrap();
+    let legacy_row = |h: &[u8; 32], rel: &str, mime: &str| storage::Asset {
+        hash: h.to_vec(),
+        rel_path: rel.into(),
+        media_type: mime.into(),
+        bytes: 120,
+        taken_at: Some(1_700_000_000_000),
+        width: Some(800),
+        height: Some(600),
+        src_device: local_dev.clone(),
+        added_at: 7777,
+        thumb_state: 1,
+        duration_ms: None,
+        thumbhash: None,
+        meta_state: 1,
+    };
+    upgraded_db
+        .insert_asset(&legacy_row(
+            &and_h,
+            "originals/android/PXL_ADOPT.jpg",
+            "image/jpeg",
+        ))
+        .await
+        .unwrap();
+    upgraded_db
+        .insert_asset(&legacy_row(
+            &cid_s_h,
+            "originals/cid_a/PHOTO_NEWNAME.jpg",
+            "image/jpeg",
+        ))
+        .await
+        .unwrap();
+    upgraded_db
+        .insert_asset(&legacy_row(
+            &cid_m_h,
+            "originals/cid_b/VIDEO_RENAMED.mov",
+            "video/quicktime",
+        ))
+        .await
+        .unwrap();
+    assert!(upgraded_db
+        .get_asset_motion(&and_h)
+        .await
+        .unwrap()
+        .is_none());
+
+    let up_rep = adopt_orphans(&upgraded_db, &lib, &local_dev).await.unwrap();
+    assert_eq!(up_rep.adopted, 4);
+    let backfilled = upgraded_db
+        .get_asset_motion(&and_h)
+        .await
+        .unwrap()
+        .expect("0016 存量 Android 动图必须在首次 adopt_orphans 后完成回填");
+    assert_eq!(backfilled.offset, and_offset);
+    assert_eq!(backfilled.bytes, mp4.len() as u64);
+    // 原有行元字段保持不动（不违背 adopt 不碰已在册行字段的不变量）
+    let kept_row = upgraded_db.get_asset(&and_h).await.unwrap().unwrap();
+    assert_eq!(kept_row.added_at, 7777);
+    assert_eq!(kept_row.thumb_state, 1);
+    assert_eq!(
+        upgraded_db
+            .get_pair_by_primary(&cid_s_h)
+            .await
+            .unwrap()
+            .expect("0016 升级后首次 adopt_orphans 同样补全跨目录 CID 配对")
+            .companion_hash,
+        cid_m_h.to_vec()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_move_keeps_matching_cid_pair_and_clears_detached_non_cid_pair() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(lib.join(".ppf")).unwrap();
+    std::fs::create_dir_all(lib.join("originals/other")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    let db = Db::open(&tmp.path().join("index.sqlite")).await.unwrap();
+    let ingestor = Ingestor::new(db.clone(), &lib);
+    let dev = vec![0x55; 32];
+    let ts = 1_783_100_000_000;
+
+    // 1. 含相同 CID 的 Live Photo：把 .MOV 移出原目录后仍保留配对
+    let cid = "12121212-3434-5656-7878-909090909090";
+    let s1 = stage.join("IMG_CID.JPG");
+    let m1 = stage.join("IMG_CID.MOV");
+    std::fs::write(&s1, apple_exif_jpeg(cid)).unwrap();
+    std::fs::write(&m1, minimal_quicktime_mov(Some(cid), b"cid-move")).unwrap();
+    let s1_h = hash_file(&s1).unwrap();
+    let m1_h = hash_file(&m1).unwrap();
+
+    let IngestOutcome::New(_) = ingestor
+        .ingest(&IncomingFile {
+            src_path: s1,
+            file_name: "IMG_CID.JPG".into(),
+            media_type: "image/jpeg".into(),
+            src_device: dev.clone(),
+            capture_at_ms_hint: Some(ts),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected New")
+    };
+    let IngestOutcome::New(m1_rel) = ingestor
+        .ingest(&IncomingFile {
+            src_path: m1,
+            file_name: "IMG_CID.MOV".into(),
+            media_type: "video/quicktime".into(),
+            src_device: dev.clone(),
+            capture_at_ms_hint: Some(ts),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected New")
+    };
+    assert!(db.get_pair_by_primary(&s1_h).await.unwrap().is_some());
+
+    let moved_m1 = lib.join("originals/other/MOVED_CID_CLIP.MOV");
+    std::fs::rename(lib.join(&m1_rel), &moved_m1).unwrap();
+    let out = ingestor
+        .ingest(&IncomingFile {
+            src_path: moved_m1,
+            file_name: "MOVED_CID_CLIP.MOV".into(),
+            media_type: "video/quicktime".into(),
+            src_device: dev.clone(),
+            capture_at_ms_hint: Some(ts),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        IngestOutcome::Moved("originals/other/MOVED_CID_CLIP.MOV".into())
+    );
+    assert_eq!(
+        db.get_pair_by_primary(&s1_h)
+            .await
+            .unwrap()
+            .expect("ContentIdentifier 匹配的 Live Photo 即使伴随视频移目录改名也必须保留配对")
+            .companion_hash,
+        m1_h.to_vec()
+    );
+
+    // 2. 无 CID 的普通配对：单侧移走并改名到别的目录后清除配对
+    let s2 = stage.join("PLAIN_2.JPG");
+    let m2 = stage.join("PLAIN_2.MOV");
+    std::fs::write(
+        &s2,
+        jpeg_with_app1_and_tail(b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0", &[]),
+    )
+    .unwrap();
+    std::fs::write(&m2, minimal_quicktime_mov(None, b"plain-move")).unwrap();
+    let s2_h = hash_file(&s2).unwrap();
+
+    ingestor
+        .ingest(&IncomingFile {
+            src_path: s2,
+            file_name: "PLAIN_2.JPG".into(),
+            media_type: "image/jpeg".into(),
+            src_device: dev.clone(),
+            capture_at_ms_hint: Some(ts + 5000),
+        })
+        .await
+        .unwrap();
+    let IngestOutcome::New(m2_rel) = ingestor
+        .ingest(&IncomingFile {
+            src_path: m2,
+            file_name: "PLAIN_2.MOV".into(),
+            media_type: "video/quicktime".into(),
+            src_device: dev.clone(),
+            capture_at_ms_hint: Some(ts + 5000),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected New")
+    };
+    assert!(db.get_pair_by_primary(&s2_h).await.unwrap().is_some());
+
+    let moved_m2 = lib.join("originals/other/DETACHED_2.MOV");
+    std::fs::rename(lib.join(&m2_rel), &moved_m2).unwrap();
+    let out2 = ingestor
+        .ingest(&IncomingFile {
+            src_path: moved_m2,
+            file_name: "DETACHED_2.MOV".into(),
+            media_type: "video/quicktime".into(),
+            src_device: dev,
+            capture_at_ms_hint: Some(ts + 5000),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        out2,
+        IngestOutcome::Moved("originals/other/DETACHED_2.MOV".into())
+    );
+    assert!(
+        db.get_pair_by_primary(&s2_h).await.unwrap().is_none(),
+        "无 ContentIdentifier 的配对在伴随视频移出原目录与词干后应解除配对"
+    );
 }

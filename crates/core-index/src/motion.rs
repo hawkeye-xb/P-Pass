@@ -4,7 +4,7 @@ use std::path::Path;
 
 use storage::{AssetMotion, AssetPair, Db, PairKind};
 
-use crate::{albums_snapshot::sync_albums_snapshot, Result};
+use crate::{albums_snapshot::sync_albums_snapshot_preserving_pairs, Result};
 
 /// 拆分 `rel_path` 为 `(dir, stem, ext)`（`dir` 不带尾斜杠）。
 pub(crate) fn split_rel_dir_stem_ext(rel_path: &str) -> (&str, &str, Option<&str>) {
@@ -88,9 +88,49 @@ pub(crate) async fn upsert_pair_and_sync(
         });
     db.upsert_asset_pair(pair).await?;
     if !already {
-        sync_albums_snapshot(db, library_root).await?;
+        sync_albums_snapshot_preserving_pairs(db, library_root).await?;
     }
     Ok(())
+}
+
+/// 核验一组已有 `asset_pair` 在当前磁盘路径上是否仍然有效（#2264）：
+/// - 双侧物理文件均必须存在；
+/// - 若双侧文件均带有同一 Apple `ContentIdentifier`，即便跨目录或已改名也视为有效；
+/// - 否则若同目录同词干且未出现单侧缺失/CID 冲突则视为有效；
+/// - 未发生位移的非 `live:` 显式/快照配对予以保留（除非双侧 CID 明确冲突）。
+pub async fn is_live_pair_still_valid(
+    library_root: &Path,
+    pair_id: &str,
+    pair_kind: PairKind,
+    primary_rel: &str,
+    companion_rel: &str,
+    moved_apart: bool,
+) -> bool {
+    let root = library_root.to_path_buf();
+    let p_rel = primary_rel.to_string();
+    let c_rel = companion_rel.to_string();
+    let pid = pair_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let p_abs = root.join(&p_rel);
+        let c_abs = root.join(&c_rel);
+        if !p_abs.exists() || !c_abs.exists() {
+            return false;
+        }
+        if pair_kind != PairKind::LivePhoto {
+            return true;
+        }
+        let same_stem = same_dir_same_stem(&p_rel, &c_rel);
+        let p_cid = core_media::read_content_identifier(&p_abs);
+        let c_cid = core_media::read_content_identifier(&c_abs);
+        match (p_cid.as_deref(), c_cid.as_deref()) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ if same_stem && p_cid.is_none() && c_cid.is_none() => true,
+            _ if !moved_apart && !pid.starts_with("live:") => true,
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// 针对单个已入库资产，尝试在同目录同词干范围内查找另一半并注册 Live Photo 配对。

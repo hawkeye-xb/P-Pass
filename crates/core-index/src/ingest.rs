@@ -412,22 +412,36 @@ impl Ingestor {
     async fn clear_detached_live_pair_on_move(&self, hash: &[u8], new_rel: &str) -> Result<()> {
         let mut removed = false;
         if let Some(pair) = self.db.get_pair_by_primary(hash).await? {
-            if pair.pair_kind == PairKind::LivePhoto && pair.pair_id.starts_with("live:") {
+            if pair.pair_kind == PairKind::LivePhoto {
                 if let Some(comp) = self.db.get_asset(&pair.companion_hash).await? {
-                    if !motion::same_dir_same_stem(new_rel, &comp.rel_path)
-                        && self.db.delete_asset_pair(&pair.pair_id).await? > 0
-                    {
+                    let valid = motion::is_live_pair_still_valid(
+                        &self.library_root,
+                        &pair.pair_id,
+                        pair.pair_kind,
+                        new_rel,
+                        &comp.rel_path,
+                        true,
+                    )
+                    .await;
+                    if !valid && self.db.delete_asset_pair(&pair.pair_id).await? > 0 {
                         removed = true;
                     }
                 }
             }
         }
         if let Some(pair) = self.db.get_pair_by_companion(hash).await? {
-            if pair.pair_kind == PairKind::LivePhoto && pair.pair_id.starts_with("live:") {
+            if pair.pair_kind == PairKind::LivePhoto {
                 if let Some(prim) = self.db.get_asset(&pair.primary_hash).await? {
-                    if !motion::same_dir_same_stem(&prim.rel_path, new_rel)
-                        && self.db.delete_asset_pair(&pair.pair_id).await? > 0
-                    {
+                    let valid = motion::is_live_pair_still_valid(
+                        &self.library_root,
+                        &pair.pair_id,
+                        pair.pair_kind,
+                        &prim.rel_path,
+                        new_rel,
+                        true,
+                    )
+                    .await;
+                    if !valid && self.db.delete_asset_pair(&pair.pair_id).await? > 0 {
                         removed = true;
                     }
                 }

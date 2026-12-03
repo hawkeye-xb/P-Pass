@@ -403,3 +403,124 @@ fn reads_matching_apple_content_identifier_from_jpeg_heic_and_quicktime_mov() {
         Some(uuid)
     );
 }
+
+#[test]
+fn reads_apple_content_identifier_from_real_heic_exif_items() {
+    let uuid = "E8B3D24A-7F1C-4A9E-8C21-5123456789AB";
+
+    let mut mn = Vec::new();
+    mn.extend_from_slice(b"Apple iOS\0");
+    mn.extend_from_slice(&[0x00, 0x01]);
+    mn.extend_from_slice(b"MM");
+    mn.extend_from_slice(&1u16.to_be_bytes());
+    mn.extend_from_slice(&0x0011u16.to_be_bytes());
+    mn.extend_from_slice(&2u16.to_be_bytes());
+    mn.extend_from_slice(&((uuid.len() + 1) as u32).to_be_bytes());
+    mn.extend_from_slice(&32u32.to_be_bytes());
+    mn.extend_from_slice(&0u32.to_be_bytes());
+    mn.extend_from_slice(uuid.as_bytes());
+    mn.push(0);
+
+    let mut tiff = Vec::new();
+    tiff.extend_from_slice(b"MM\0*");
+    tiff.extend_from_slice(&8u32.to_be_bytes());
+    tiff.extend_from_slice(&1u16.to_be_bytes());
+    tiff.extend_from_slice(&0x8769u16.to_be_bytes());
+    tiff.extend_from_slice(&4u16.to_be_bytes());
+    tiff.extend_from_slice(&1u32.to_be_bytes());
+    tiff.extend_from_slice(&26u32.to_be_bytes());
+    tiff.extend_from_slice(&0u32.to_be_bytes());
+    tiff.extend_from_slice(&1u16.to_be_bytes());
+    tiff.extend_from_slice(&0x927Cu16.to_be_bytes());
+    tiff.extend_from_slice(&7u16.to_be_bytes());
+    tiff.extend_from_slice(&(mn.len() as u32).to_be_bytes());
+    tiff.extend_from_slice(&44u32.to_be_bytes());
+    tiff.extend_from_slice(&0u32.to_be_bytes());
+    tiff.extend_from_slice(&mn);
+
+    fn box4(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8 + payload.len());
+        b.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+        b.extend_from_slice(typ);
+        b.extend_from_slice(payload);
+        b
+    }
+
+    let mut iso_exif_item = 6u32.to_be_bytes().to_vec();
+    iso_exif_item.extend_from_slice(b"Exif\0\0");
+    iso_exif_item.extend_from_slice(&tiff);
+
+    let mut ftyp_payload = b"heic".to_vec();
+    ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_payload.extend_from_slice(b"mif1heic");
+    let ftyp = box4(b"ftyp", &ftyp_payload);
+
+    let mut infe = vec![2u8, 0, 0, 0];
+    infe.extend_from_slice(&1u16.to_be_bytes());
+    infe.extend_from_slice(&0u16.to_be_bytes());
+    infe.extend_from_slice(b"Exif");
+    infe.extend_from_slice(b"Exif\0");
+    let infe_box = box4(b"infe", &infe);
+
+    let mut iinf_body = vec![0u8, 0, 0, 0];
+    iinf_body.extend_from_slice(&1u16.to_be_bytes());
+    iinf_body.extend_from_slice(&infe_box);
+    let iinf = box4(b"iinf", &iinf_body);
+
+    let mut iloc_body = vec![1u8, 0, 0, 0, 0x44, 0x00];
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    iloc_body.extend_from_slice(&0u16.to_be_bytes());
+    iloc_body.extend_from_slice(&0u16.to_be_bytes());
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    let off_patch = iloc_body.len();
+    iloc_body.extend_from_slice(&0u32.to_be_bytes());
+    iloc_body.extend_from_slice(&(iso_exif_item.len() as u32).to_be_bytes());
+
+    let placeholder_meta = {
+        let mut m = vec![0u8; 4];
+        m.extend_from_slice(&box4(b"hdlr", &[0u8; 24]));
+        m.extend_from_slice(&iinf);
+        m.extend_from_slice(&box4(b"iloc", &iloc_body));
+        box4(b"meta", &m)
+    };
+    let mdat_payload_offset = (ftyp.len() + placeholder_meta.len() + 8) as u32;
+    iloc_body[off_patch..off_patch + 4].copy_from_slice(&mdat_payload_offset.to_be_bytes());
+
+    let mut meta_body = vec![0u8; 4];
+    meta_body.extend_from_slice(&box4(b"hdlr", &[0u8; 24]));
+    meta_body.extend_from_slice(&iinf);
+    meta_body.extend_from_slice(&box4(b"iloc", &iloc_body));
+    let mut heic_mdat = ftyp.clone();
+    heic_mdat.extend_from_slice(&box4(b"meta", &meta_body));
+    heic_mdat.extend_from_slice(&box4(b"mdat", &iso_exif_item));
+
+    let dir = tempfile::tempdir().unwrap();
+    let heic_path = dir.path().join("IMG_HEIC_01.HEIC");
+    std::fs::write(&heic_path, &heic_mdat).unwrap();
+    assert_eq!(read_content_identifier(&heic_path).as_deref(), Some(uuid));
+
+    let mut bare_exif_item = 0u32.to_be_bytes().to_vec();
+    bare_exif_item.extend_from_slice(&tiff);
+    let mut iloc_idat = vec![1u8, 0, 0, 0, 0x44, 0x00];
+    iloc_idat.extend_from_slice(&1u16.to_be_bytes());
+    iloc_idat.extend_from_slice(&1u16.to_be_bytes());
+    iloc_idat.extend_from_slice(&1u16.to_be_bytes());
+    iloc_idat.extend_from_slice(&0u16.to_be_bytes());
+    iloc_idat.extend_from_slice(&1u16.to_be_bytes());
+    iloc_idat.extend_from_slice(&0u32.to_be_bytes());
+    iloc_idat.extend_from_slice(&(bare_exif_item.len() as u32).to_be_bytes());
+
+    let mut meta2 = vec![0u8; 4];
+    meta2.extend_from_slice(&box4(b"hdlr", &[0u8; 24]));
+    meta2.extend_from_slice(&iinf);
+    meta2.extend_from_slice(&box4(b"iloc", &iloc_idat));
+    meta2.extend_from_slice(&box4(b"idat", &bare_exif_item));
+    let mut heic_idat = ftyp;
+    heic_idat.extend_from_slice(&box4(b"meta", &meta2));
+
+    assert_eq!(
+        read_content_identifier_reader(&mut Cursor::new(heic_idat)).as_deref(),
+        Some(uuid)
+    );
+}

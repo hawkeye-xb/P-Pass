@@ -1119,6 +1119,29 @@ impl Db {
         tx.commit().await?;
         Ok(true)
     }
+
+    /// 读取 `library_meta` 中的单键值标记（用于升级回填幂等位等内部元信息）。
+    pub async fn get_library_meta(&self, key: &str) -> Result<Option<String>> {
+        let row: Option<(String,)> =
+            sqlx::query_as("SELECT value FROM library_meta WHERE key = ?1")
+                .bind(key)
+                .fetch_optional(self.pool())
+                .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    /// 写入或更新 `library_meta` 中的单键值标记。
+    pub async fn set_library_meta(&self, key: &str, value: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO library_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

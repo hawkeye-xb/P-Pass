@@ -9,7 +9,7 @@
 //! - `rebuild` 或新机首次开库检测到 `album` 表为空且 `.ppf/albums.json` 存在时，自动导入恢复
 //!   `album`、`album_item` 与 `albums_rev`（含当时磁盘暂缺哈希的引用）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -383,6 +383,58 @@ pub async fn sync_albums_snapshot(db: &Db, library_root: &Path) -> Result<bool> 
         .expect("albums snapshot write task panicked")
 }
 
+/// 增量同步相册与实况配对快照：写盘前先把 `.ppf/albums.json` 里尚未写入当前 `db` 的有效配对恢复/并入，
+/// 避免局部入库或恢复中途回写快照时抹除尚未收编的跨目录配对（#2264）。
+pub(crate) async fn sync_albums_snapshot_preserving_pairs(
+    db: &Db,
+    library_root: &Path,
+) -> Result<bool> {
+    restore_pairs_from_snapshot(db, library_root).await?;
+    let lock = snapshot_sync_lock_for(library_root);
+    let _guard = lock.lock().await;
+    let mut snap = db.export_albums_snapshot().await?;
+    let root = library_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        merge_unrestored_snapshot_pairs(&root, &mut snap);
+        write_albums_snapshot_atomically(&root, &snap)
+    })
+    .await
+    .expect("albums snapshot write task panicked")
+}
+
+fn merge_unrestored_snapshot_pairs(library_root: &Path, snap: &mut AlbumsSnapshot) {
+    let Ok(Some(existing)) = read_albums_snapshot(library_root) else {
+        return;
+    };
+    if existing.pairs.is_empty() {
+        return;
+    }
+    let mut seen_ids: HashSet<String> = snap.pairs.iter().map(|p| p.pair_id.clone()).collect();
+    let mut seen_edges: HashSet<(Vec<u8>, Vec<u8>)> = snap
+        .pairs
+        .iter()
+        .map(|p| (p.primary_hash.clone(), p.companion_hash.clone()))
+        .collect();
+    let mut merged = false;
+    for p in existing.pairs {
+        let edge = (p.primary_hash.clone(), p.companion_hash.clone());
+        if seen_ids.contains(&p.pair_id) || seen_edges.contains(&edge) {
+            continue;
+        }
+        seen_ids.insert(p.pair_id.clone());
+        seen_edges.insert(edge);
+        snap.pairs.push(p);
+        merged = true;
+    }
+    if merged {
+        snap.pairs.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.pair_id.cmp(&b.pair_id))
+        });
+    }
+}
+
 /// 当 `db.albums_rev() > 0` 且磁盘 `<library_root>/.ppf/albums.json` 缺失、损坏或修订号落后时，
 /// 在同库互斥锁内重新导出并原子追平快照（供失败后幂等重试、`supersede` 恢复等路径自愈）。
 pub async fn sync_albums_snapshot_if_behind(db: &Db, library_root: &Path) -> Result<bool> {
@@ -411,11 +463,14 @@ pub async fn sync_albums_snapshot_if_behind(db: &Db, library_root: &Path) -> Res
     if !needs_sync {
         return Ok(false);
     }
-    let snap = db.export_albums_snapshot().await?;
+    let mut snap = db.export_albums_snapshot().await?;
     let root = library_root.to_path_buf();
-    tokio::task::spawn_blocking(move || write_albums_snapshot_atomically(&root, &snap))
-        .await
-        .expect("albums snapshot write task panicked")
+    tokio::task::spawn_blocking(move || {
+        merge_unrestored_snapshot_pairs(&root, &mut snap);
+        write_albums_snapshot_atomically(&root, &snap)
+    })
+    .await
+    .expect("albums snapshot write task panicked")
 }
 
 /// 若 `db` 中 `album` 表为空且 `<library_root>/.ppf/albums.json` 存在，则导入恢复相册、条目与 `albums_rev`。
@@ -454,8 +509,20 @@ pub async fn restore_pairs_from_snapshot(db: &Db, library_root: &Path) -> Result
     else {
         return Ok(0);
     };
+    if snap.pairs.is_empty() {
+        return Ok(0);
+    }
+    let existing: HashSet<(Vec<u8>, Vec<u8>)> = db
+        .list_asset_pairs()
+        .await?
+        .into_iter()
+        .map(|p| (p.primary_hash, p.companion_hash))
+        .collect();
     let mut restored = 0u64;
     for p in snap.pairs {
+        if existing.contains(&(p.primary_hash.clone(), p.companion_hash.clone())) {
+            continue;
+        }
         if db.get_asset(&p.primary_hash).await?.is_none()
             || db.get_asset(&p.companion_hash).await?.is_none()
         {

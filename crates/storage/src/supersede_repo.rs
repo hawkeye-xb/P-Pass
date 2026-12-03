@@ -1,5 +1,7 @@
 //! #851: 用原图替换旧副本——索引侧的原子一步与别名查询。
 
+use sqlx::Row;
+
 use crate::{album_repo::bump_albums_rev_tx, Asset, Db, Result};
 
 /// 一次尚未换完文件的替换（见 migrations/0011）。
@@ -101,10 +103,56 @@ impl Db {
             bump_albums_rev_tx(&mut tx).await?;
         }
 
+        // #2264：0016 外键 `ON DELETE CASCADE` 会在删旧 `asset` 行时级联清理 `asset_pair`。
+        // 先读取全部关联配对，删除旧行后再重映射到 `new.hash`（无论旧 hash 是主静图还是伴随视频）。
+        let old_pair_rows = sqlx::query(
+            "SELECT pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+             FROM asset_pair
+             WHERE primary_hash = ?1 OR companion_hash = ?1",
+        )
+        .bind(old_hash)
+        .fetch_all(&mut *tx)
+        .await?;
+
         sqlx::query("DELETE FROM asset WHERE hash = ?")
             .bind(old_hash)
             .execute(&mut *tx)
             .await?;
+
+        for row in old_pair_rows {
+            let pair_id: String = row.get("pair_id");
+            let pair_kind: String = row.get("pair_kind");
+            let primary_hash: Vec<u8> = row.get("primary_hash");
+            let companion_hash: Vec<u8> = row.get("companion_hash");
+            let src_device: Vec<u8> = row.get("src_device");
+            let created_at: i64 = row.get("created_at");
+            let next_primary = if primary_hash.as_slice() == old_hash {
+                new.hash.clone()
+            } else {
+                primary_hash
+            };
+            let next_companion = if companion_hash.as_slice() == old_hash {
+                new.hash.clone()
+            } else {
+                companion_hash
+            };
+            if next_primary == next_companion {
+                continue;
+            }
+            sqlx::query(
+                "INSERT OR IGNORE INTO asset_pair (
+                     pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )
+            .bind(&pair_id)
+            .bind(&pair_kind)
+            .bind(&next_primary)
+            .bind(&next_companion)
+            .bind(&src_device)
+            .bind(created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("UPDATE asset_alias SET new_hash = ? WHERE new_hash = ?")
             .bind(&new.hash)
             .bind(old_hash)
@@ -157,5 +205,124 @@ impl Db {
             .execute(self.pool())
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{AssetMotion, AssetPair, PairKind};
+
+    fn test_asset(hash_byte: u8, rel: &str, mime: &str, bytes: i64) -> Asset {
+        Asset {
+            hash: vec![hash_byte; 32],
+            rel_path: rel.into(),
+            media_type: mime.into(),
+            bytes,
+            taken_at: Some(1_700_000_000_000),
+            width: Some(4032),
+            height: Some(3024),
+            src_device: vec![0x11; 32],
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        }
+    }
+
+    /// #2264 反证：抹地点原图替换（`supersede_asset`）无论是换掉主静图还是换掉伴随 `.MOV`，
+    /// 都必须把 `asset_pair` 迁移指向新指纹并保留 Android `motion_*`，不得因外键级联导致实况降级成静图。
+    ///
+    /// 反证：若去掉 `supersede_asset` 中删除 `old_hash` 后的 `asset_pair` 重建循环，
+    /// `get_pair_by_primary` / `motion_clips_for_assets` 立即断言变红。
+    #[tokio::test]
+    async fn supersede_preserves_asset_pair_and_motion_clip_for_primary_and_companion() {
+        let db = Db::open_in_memory().await.unwrap();
+
+        // 1. Live Photo 主静图被原图替换：old_still -> new_still，仍与 companion_mov 配对
+        let old_still = test_asset(0x11, "originals/IMG_1.HEIC", "image/heic", 1000);
+        let mov = test_asset(0x12, "originals/IMG_1.MOV", "video/quicktime", 2500);
+        db.insert_asset(&old_still).await.unwrap();
+        db.insert_asset(&mov).await.unwrap();
+        db.upsert_asset_pair(&AssetPair {
+            pair_id: "live:sup-1".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: old_still.hash.clone(),
+            companion_hash: mov.hash.clone(),
+            src_device: vec![0x11; 32],
+            created_at: 200,
+        })
+        .await
+        .unwrap();
+
+        let new_still = test_asset(0x21, "originals/IMG_1.HEIC", "image/heic", 1000);
+        db.supersede_asset(
+            &old_still.hash,
+            &new_still,
+            ".ppf/supersede-staging/21.tmp",
+            300,
+        )
+        .await
+        .unwrap();
+
+        let kept = db
+            .get_pair_by_primary(&new_still.hash)
+            .await
+            .unwrap()
+            .expect("主静图替换原图后 Live Photo 配对不得丢失");
+        assert_eq!(kept.pair_id, "live:sup-1");
+        assert_eq!(kept.companion_hash, mov.hash);
+
+        // 2. 伴随 .MOV 同样被原图替换：old_mov -> new_mov，主静图指向 new_mov 且长度更新
+        let new_mov = test_asset(0x22, "originals/IMG_1.MOV", "video/quicktime", 3200);
+        db.supersede_asset(&mov.hash, &new_mov, ".ppf/supersede-staging/22.tmp", 400)
+            .await
+            .unwrap();
+
+        let updated = db
+            .get_pair_by_primary(&new_still.hash)
+            .await
+            .unwrap()
+            .expect("伴随视频替换原图后配对不得丢失");
+        assert_eq!(updated.companion_hash, new_mov.hash);
+
+        let clips = db
+            .motion_clips_for_assets(std::slice::from_ref(&new_still.hash))
+            .await
+            .unwrap();
+        let clip = clips.get(&new_still.hash).expect("MotionClip 必须继续水合");
+        assert_eq!(clip.blob_hash, new_mov.hash);
+        assert_eq!(clip.length, 3200);
+        assert_eq!(clip.kind, PairKind::LivePhoto);
+
+        // 3. 时间线继续折叠伴随视频 new_mov
+        let timeline = db.timeline_page(None, 20).await.unwrap();
+        let hashes: Vec<Vec<u8>> = timeline.assets.into_iter().map(|a| a.hash).collect();
+        assert_eq!(hashes, vec![new_still.hash.clone()]);
+
+        // 4. Android Motion Photo 替换原图同样保留 motion_* 列
+        let old_and = test_asset(0x31, "originals/PXL_1.jpg", "image/jpeg", 4000);
+        let motion = AssetMotion {
+            offset: 1024,
+            bytes: 2976,
+            kind: PairKind::MotionPhoto,
+        };
+        db.insert_asset_with_motion(&old_and, Some(&motion))
+            .await
+            .unwrap();
+        let new_and = test_asset(0x32, "originals/PXL_1.jpg", "image/jpeg", 4000);
+        db.supersede_asset(
+            &old_and.hash,
+            &new_and,
+            ".ppf/supersede-staging/32.tmp",
+            500,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db.get_asset_motion(&new_and.hash).await.unwrap(),
+            Some(motion)
+        );
     }
 }

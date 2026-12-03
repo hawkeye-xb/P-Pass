@@ -253,6 +253,21 @@ impl Db {
             .collect())
     }
 
+    /// 列出 `motion_kind IS NULL` 的存量图片资产 `(hash, rel_path, media_type)`，供升级后首次 `adopt_orphans` 补扫 Android Motion Photo。
+    pub async fn list_images_missing_motion(&self) -> Result<Vec<(Vec<u8>, String, String)>> {
+        let rows = sqlx::query(
+            "SELECT hash, rel_path, media_type FROM asset
+             WHERE media_type LIKE 'image/%' AND motion_kind IS NULL
+             ORDER BY rel_path ASC",
+        )
+        .fetch_all(self.pool())
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("hash"), r.get("rel_path"), r.get("media_type")))
+            .collect())
+    }
+
     /// (hash, rel_path) of rows whose stored MIME is neither `image/*` nor
     /// `video/*`, or is one of `also_non_media` — #1044 B3 存量清理的候选集
     /// （旧版 adopt/rebuild 把非媒体文件收成过 octet-stream 行，旧监听收过
