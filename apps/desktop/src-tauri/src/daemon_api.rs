@@ -17,7 +17,9 @@ use std::task::{Context, Poll, Waker};
 
 use serde_json::{json, Value};
 
-use crate::{ipc, thumb_protocol::ThumbDirState, ServiceStateManager};
+use crate::{
+    ipc, motion_protocol::MotionLibraryState, thumb_protocol::ThumbDirState, ServiceStateManager,
+};
 use tauri::Manager;
 
 /// #2112：`thumb.get` 并发上限（ADR 约定 4–6 路）。
@@ -194,6 +196,9 @@ where
     let res = fetch(app.clone()).await;
     if let Ok(ref value) = res {
         if let Some(state) = app.try_state::<ThumbDirState>() {
+            state.sync_from_status(value);
+        }
+        if let Some(state) = app.try_state::<MotionLibraryState>() {
             state.sync_from_status(value);
         }
     }
@@ -843,6 +848,68 @@ mod tests {
             .await;
             assert!(r_missing.is_ok());
             assert_eq!(app.state::<super::ThumbDirState>().get(), None);
+        });
+    }
+
+    /// #2265 wiring：`daemon_status` 的响应同步入口必须刷新托管在 Tauri App 上的
+    /// `MotionLibraryState`（正常写入、换库更新、报错不误清、不可用态清空）。
+    /// 反证：去掉 `daemon_status_with` 里的 `app.try_state::<MotionLibraryState>()` 同步 ⇒ 红。
+    #[test]
+    fn daemon_status_syncs_managed_motion_library_state() {
+        use std::path::PathBuf;
+        use tauri::Manager as _;
+
+        let app = mock_builder()
+            .manage(super::MotionLibraryState::default())
+            .build(mock_context(noop_assets()))
+            .expect("mock app");
+        let handle = app.handle().clone();
+
+        tauri::async_runtime::block_on(async {
+            assert_eq!(
+                app.state::<super::MotionLibraryState>().library_root(),
+                None
+            );
+
+            let r1 = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "library_dir": "/tmp/lib-a" }))
+            })
+            .await;
+            assert!(r1.is_ok());
+            assert_eq!(
+                app.state::<super::MotionLibraryState>().library_root(),
+                Some(PathBuf::from("/tmp/lib-a"))
+            );
+
+            let r2 = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "library_dir": "/tmp/lib-b" }))
+            })
+            .await;
+            assert!(r2.is_ok());
+            assert_eq!(
+                app.state::<super::MotionLibraryState>().library_root(),
+                Some(PathBuf::from("/tmp/lib-b"))
+            );
+
+            let r_err = super::daemon_status_with(handle.clone(), |_| async {
+                Err("transient ipc error".into())
+            })
+            .await;
+            assert!(r_err.is_err());
+            assert_eq!(
+                app.state::<super::MotionLibraryState>().library_root(),
+                Some(PathBuf::from("/tmp/lib-b"))
+            );
+
+            let r_reloc = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "relocating": true, "library_dir": "/tmp/lib-b" }))
+            })
+            .await;
+            assert!(r_reloc.is_ok());
+            assert_eq!(
+                app.state::<super::MotionLibraryState>().library_root(),
+                None
+            );
         });
     }
 

@@ -4,10 +4,12 @@ import * as viewerVideo from "./viewerVideo.js";
 const {
   VIDEO_ERROR_KIND,
   classifyVideoError,
+  directMotionUrl,
   loadMotionClipViewer,
   loadVideoViewer,
   loadVideoThumbnail,
   handleVideoError,
+  resolveMotionClipProtocolSrc,
 } = viewerVideo;
 
 /** 立即成功/失败的假 invoke/convertFileSrc/call。 */
@@ -380,5 +382,84 @@ describe("MediaError 分类与动图解析（classifyVideoError / loadMotionClip
       { motionClip },
     );
     expect(cancelledRes).toEqual({ kind: "cancelled" });
+  });
+
+  // 反证：若 directMotionUrl 丢失 Windows `http://ppf-motion.localhost/` 兼容或允许非法偏移/大写 hash，本条红。
+  it("directMotionUrl 与 resolveMotionClipProtocolSrc：统一支持 macOS/Windows ppf-motion 协议与边界校验", async () => {
+    const sampleHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const movHash = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    const macStyle = (file, protocol) => `${protocol}://localhost/${file}`;
+    const winStyle = (file, protocol) => `http://${protocol}.localhost/${file}`;
+
+    const motionClip = { blob_hash: sampleHash, offset: 12345, length: 67890, kind: "motion_photo" };
+    const liveClip = { blob_hash: movHash, offset: 0, length: 40960, kind: "live_photo" };
+
+    expect(directMotionUrl(macStyle, motionClip)).toBe(
+      `ppf-motion://localhost/${sampleHash}.12345.67890.mp4`,
+    );
+    expect(directMotionUrl(winStyle, motionClip)).toBe(
+      `http://ppf-motion.localhost/${sampleHash}.12345.67890.mp4`,
+    );
+    expect(directMotionUrl(macStyle, liveClip)).toBe(
+      `ppf-motion://localhost/${movHash}.0.40960.mp4`,
+    );
+    expect(directMotionUrl(winStyle, liveClip)).toBe(
+      `http://ppf-motion.localhost/${movHash}.0.40960.mp4`,
+    );
+
+    // 非法参数或未实现 ppf-motion 协议的 convertFileSrc 一律返回 null
+    expect(directMotionUrl(macStyle, { blob_hash: "short", offset: 0, length: 100, kind: "motion_photo" })).toBeNull();
+    expect(directMotionUrl(macStyle, { blob_hash: sampleHash.toUpperCase(), offset: 0, length: 100, kind: "motion_photo" })).toBeNull();
+    expect(directMotionUrl(macStyle, { blob_hash: sampleHash, offset: -1, length: 100, kind: "motion_photo" })).toBeNull();
+    expect(directMotionUrl(macStyle, { blob_hash: sampleHash, offset: 0, length: 0, kind: "motion_photo" })).toBeNull();
+    expect(directMotionUrl(macStyle, { blob_hash: sampleHash, offset: Number.MAX_SAFE_INTEGER, length: 10, kind: "motion_photo" })).toBeNull();
+    expect(directMotionUrl((p) => p, motionClip)).toBeNull();
+    expect(directMotionUrl(null, motionClip)).toBeNull();
+
+    // resolveMotionClipProtocolSrc 经 loadMotionClipViewer 统一解析 live_photo 与 motion_photo
+    const seen = [];
+    const invoke = async (cmd, args) => {
+      seen.push({ cmd, args });
+      return `/library/originals/${args.hash}.mov`;
+    };
+    const motionLoaded = await loadMotionClipViewer(
+      { invoke, convertFileSrc: winStyle, resolveMotionClipSrc: resolveMotionClipProtocolSrc },
+      { motionClip },
+    );
+    expect(motionLoaded).toEqual({
+      kind: "clip",
+      src: `http://ppf-motion.localhost/${sampleHash}.12345.67890.mp4`,
+      path: null,
+      motionClip,
+    });
+    const liveLoaded = await loadMotionClipViewer(
+      { invoke, convertFileSrc: macStyle, resolveMotionClipSrc: resolveMotionClipProtocolSrc },
+      { motionClip: liveClip },
+    );
+    expect(liveLoaded).toEqual({
+      kind: "clip",
+      src: `ppf-motion://localhost/${movHash}.0.40960.mp4`,
+      path: null,
+      motionClip: liveClip,
+    });
+    expect(seen).toEqual([]);
+
+    // 仅在旧式单参 asset convertFileSrc 环境下，live_photo 才回退 allow_media_scope，motion_photo 安全返回 unavailable
+    const fallbackLive = await loadMotionClipViewer(
+      { invoke, convertFileSrc: convert, resolveMotionClipSrc: resolveMotionClipProtocolSrc },
+      { motionClip: liveClip },
+    );
+    expect(fallbackLive).toEqual({
+      kind: "clip",
+      src: `asset://localhost/library/originals/${movHash}.mov`,
+      path: `/library/originals/${movHash}.mov`,
+      motionClip: liveClip,
+    });
+    expect(
+      await loadMotionClipViewer(
+        { invoke, convertFileSrc: convert, resolveMotionClipSrc: resolveMotionClipProtocolSrc },
+        { motionClip },
+      ),
+    ).toEqual({ kind: "unavailable" });
   });
 });

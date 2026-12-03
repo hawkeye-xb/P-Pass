@@ -14,6 +14,7 @@ mod daemon_api;
 mod daemon_cli;
 mod distribution;
 mod ipc;
+mod motion_protocol;
 mod pair_qr;
 mod service_state;
 mod thumb_protocol;
@@ -2276,6 +2277,20 @@ pub fn run() {
                 responder.respond(resp);
             });
         })
+        // #2265：注册只读动图原位切片自定义协议 `ppf-motion`（由 status 同步库根，支持 Range/HEAD/GET），
+        // 读盘走阻塞线程池，不落任何临时文件，严守 1x 占盘。
+        .manage(motion_protocol::MotionLibraryState::default())
+        .register_asynchronous_uri_scheme_protocol("ppf-motion", |ctx, req, responder| {
+            let state = ctx
+                .app_handle()
+                .state::<motion_protocol::MotionLibraryState>()
+                .inner()
+                .clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let resp = motion_protocol::serve_motion_request(&state, &req);
+                responder.respond(resp);
+            });
+        })
         .invoke_handler(tauri::generate_handler![
             daemon_api::daemon_status,
             daemon_api::daemon_low_space_ack,
@@ -2749,6 +2764,11 @@ mod tests {
                 csp["img-src"],
                 "'self' data: asset: http://asset.localhost ppf-thumb: http://ppf-thumb.localhost",
                 "{key}：图片源白名单只放本地、data、asset 与只读 ppf-thumb 协议（#2112）"
+            );
+            assert_eq!(
+                csp["media-src"],
+                "'self' asset: http://asset.localhost ppf-motion: http://ppf-motion.localhost",
+                "{key}：媒体源白名单只放本地、asset 与只读 ppf-motion 协议（#2265）"
             );
             assert!(
                 csp["connect-src"]
