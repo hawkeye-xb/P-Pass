@@ -27,7 +27,7 @@ use iroh_blobs::store::fs::FsStore;
 use iroh_blobs::{BlobFormat, Hash, HashAndFormat};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::blobs::{drive_with_stall, GROUP_BYTES};
@@ -39,11 +39,85 @@ pub const MIN_VIDEO_LOOKAHEAD_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_VIDEO_LOOKAHEAD_BYTES: u64 = MIN_VIDEO_LOOKAHEAD_BYTES;
 /// Maximum forward lookahead fetched on a cache miss (512 KiB).
 pub const MAX_VIDEO_LOOKAHEAD_BYTES: u64 = 512 * 1024;
+/// Maximum byte length accepted by a single `VideoRangeStream::read_range` call (8 MiB).
+pub const MAX_VIDEO_RANGE_READ_BYTES: usize = 8 * 1024 * 1024;
+
+/// Observer notified when [`LoopbackRangeServer`] encounters a non-cancelled [`TransportError`].
+pub type ErrorObserver = Arc<dyn Fn(&TransportError) + Send + Sync>;
 
 /// Chunk size used by [`LoopbackRangeServer`] when streaming a `200`/`206` body.
 const HTTP_STREAM_CHUNK_BYTES: u64 = 256 * 1024;
 /// Maximum HTTP request header block accepted by [`LoopbackRangeServer`].
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Maximum concurrent client TCP connections accepted by [`LoopbackRangeServer`].
+const MAX_HTTP_CONCURRENT_CONNECTIONS: usize = 32;
+/// Maximum time allowed to receive a complete HTTP request header block once reading begins.
+const HTTP_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum idle time waiting for the next HTTP/1.1 keep-alive request line on an existing socket.
+const HTTP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct OpenCleanupGuard {
+    stream_dir: PathBuf,
+    store: Option<FsStore>,
+    conn: Option<Connection>,
+    armed: bool,
+}
+
+impl OpenCleanupGuard {
+    fn new(stream_dir: PathBuf) -> Self {
+        Self {
+            stream_dir,
+            store: None,
+            conn: None,
+            armed: true,
+        }
+    }
+
+    async fn cleanup_async(mut self) {
+        self.armed = false;
+        if let Some(conn) = self.conn.take() {
+            conn.close(0u32.into(), b"video stream open failed");
+        }
+        if let Some(store) = self.store.take() {
+            let _ = store.shutdown().await;
+        }
+        let _ = std::fs::remove_dir_all(&self.stream_dir);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.store = None;
+        self.conn = None;
+    }
+}
+
+impl Drop for OpenCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let conn = self.conn.take();
+        let store = self.store.take();
+        let dir = self.stream_dir.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Some(c) = conn {
+                    c.close(0u32.into(), b"video stream open dropped");
+                }
+                if let Some(s) = store {
+                    let _ = s.shutdown().await;
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+            });
+        } else {
+            if let Some(c) = conn {
+                c.close(0u32.into(), b"video stream open dropped");
+            }
+            drop(store);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
 
 struct InFlightSeek {
     generation: u64,
@@ -114,9 +188,8 @@ impl VideoRangeStreamInner {
         let peer = self.provider.node_id();
         let conn = self
             .transport
-            .connect_raw(peer, Some(&self.provider), crate::ALPN_BLOBS)
-            .await
-            .map_err(|e| TransportError::Io(format!("connect for video range stream: {e}")))?;
+            .dial_dedicated(peer, Some(&self.provider), crate::ALPN_BLOBS)
+            .await?;
         *slot = Some(conn.clone());
         Ok(conn)
     }
@@ -191,13 +264,15 @@ impl VideoRangeStream {
         }
         let (provider, hash) = Blobs::parse_blob_ticket(ticket)?;
         let stream_dir = scratch_dir.join(format!("video-stream-{}", random_hex_128()?));
+        let mut cleanup = OpenCleanupGuard::new(stream_dir.clone());
         std::fs::create_dir_all(&stream_dir)
             .map_err(|e| TransportError::Io(format!("create scratch dir {stream_dir:?}: {e}")))?;
 
-        let init = async {
+        let init: Result<Self> = async {
             let store = FsStore::load(&stream_dir)
                 .await
                 .map_err(|e| TransportError::Io(format!("open video stream store: {e}")))?;
+            cleanup.store = Some(store.clone());
             let h = Hash::from_bytes(hash);
             let tag = store
                 .tags()
@@ -210,14 +285,16 @@ impl VideoRangeStream {
 
             let peer = provider.node_id();
             let conn = transport
-                .connect_raw(peer, Some(&provider), crate::ALPN_BLOBS)
-                .await
-                .map_err(|e| TransportError::Io(format!("connect for video header check: {e}")))?;
+                .dial_dedicated(peer, Some(&provider), crate::ALPN_BLOBS)
+                .await?;
+            cleanup.conn = Some(conn.clone());
             let req = GetRequest::builder()
                 .root(ChunkRanges::last_chunk())
                 .build(h);
             let progress = store.remote().execute_get(conn.clone(), req);
-            drive_with_stall(progress, &conn, peer, byte_stall, |_| {}).await?;
+            drive_with_stall(progress, &conn, peer, byte_stall, |_| {})
+                .await
+                .map_err(|e| preserve_peer_closed(&conn, e))?;
 
             let verified_size = match store
                 .blobs()
@@ -227,21 +304,18 @@ impl VideoRangeStream {
             {
                 BlobStatus::Complete { size } | BlobStatus::Partial { size: Some(size) } => size,
                 other => {
-                    conn.close(0u32.into(), b"size unverified");
-                    let _ = store.shutdown().await;
                     return Err(TransportError::Io(format!(
                         "video size not verified from last chunk ({other:?})"
                     )));
                 }
             };
             if verified_size != declared_size {
-                conn.close(0u32.into(), b"size mismatch");
-                let _ = store.shutdown().await;
                 return Err(TransportError::Io(format!(
                     "verified video size {verified_size} does not match declared size {declared_size}"
                 )));
             }
 
+            cleanup.disarm();
             Ok(Self {
                 inner: Arc::new(VideoRangeStreamInner {
                     transport: transport.clone(),
@@ -266,10 +340,13 @@ impl VideoRangeStream {
         }
         .await;
 
-        if init.is_err() {
-            let _ = std::fs::remove_dir_all(&stream_dir);
+        match init {
+            Ok(stream) => Ok(stream),
+            Err(err) => {
+                cleanup.cleanup_async().await;
+                Err(err)
+            }
         }
-        init
     }
 
     /// Verified total length of the video in bytes.
@@ -310,33 +387,52 @@ impl VideoRangeStream {
         len: usize,
         cancel: &CancellationToken,
     ) -> Result<Vec<u8>> {
+        self.read_range_inner(offset, len, cancel, true).await
+    }
+
+    pub(crate) async fn read_range_non_preempting(
+        &self,
+        offset: u64,
+        len: usize,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        self.read_range_inner(offset, len, cancel, false).await
+    }
+
+    async fn read_range_inner(
+        &self,
+        offset: u64,
+        len: usize,
+        cancel: &CancellationToken,
+        preempt: bool,
+    ) -> Result<Vec<u8>> {
+        // Validate closed/cancelled/bounds/empty BEFORE preempting any active seek.
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(TransportError::Io("video stream closed".into()));
         }
-
-        let my_gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
-        let op_cancel = CancellationToken::new();
-        {
-            let mut slot = self
-                .inner
-                .in_flight
-                .lock()
-                .expect("video stream in_flight lock");
-            if let Some(prev) = slot.replace(InFlightSeek {
-                generation: my_gen,
-                caller_cancel: cancel.clone(),
-                op_cancel: op_cancel.clone(),
-            }) {
-                prev.caller_cancel.cancel();
-                prev.op_cancel.cancel();
-            }
+        if cancel.is_cancelled() {
+            return Err(cancelled_error());
         }
+        if len > MAX_VIDEO_RANGE_READ_BYTES {
+            return Err(TransportError::Io(format!(
+                "video range read {len} bytes exceeds {MAX_VIDEO_RANGE_READ_BYTES} byte limit"
+            )));
+        }
+        if offset >= self.inner.total_size || len == 0 {
+            return Ok(Vec::new());
+        }
+
+        let op_cancel = CancellationToken::new();
         struct InFlightGuard<'a> {
             inner: &'a VideoRangeStreamInner,
             generation: u64,
+            armed: bool,
         }
         impl Drop for InFlightGuard<'_> {
             fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
                 let mut slot = self
                     .inner
                     .in_flight
@@ -350,17 +446,33 @@ impl VideoRangeStream {
                 }
             }
         }
-        let _in_flight_guard = InFlightGuard {
-            inner: &self.inner,
-            generation: my_gen,
+        let _in_flight_guard = if preempt {
+            let my_gen = self.inner.next_gen.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut slot = self
+                .inner
+                .in_flight
+                .lock()
+                .expect("video stream in_flight lock");
+            if let Some(prev) = slot.replace(InFlightSeek {
+                generation: my_gen,
+                caller_cancel: cancel.clone(),
+                op_cancel: op_cancel.clone(),
+            }) {
+                prev.caller_cancel.cancel();
+                prev.op_cancel.cancel();
+            }
+            InFlightGuard {
+                inner: &self.inner,
+                generation: my_gen,
+                armed: true,
+            }
+        } else {
+            InFlightGuard {
+                inner: &self.inner,
+                generation: 0,
+                armed: false,
+            }
         };
-
-        if is_cancelled(cancel, &op_cancel) {
-            return Err(cancelled_error());
-        }
-        if offset >= self.inner.total_size || len == 0 {
-            return Ok(Vec::new());
-        }
 
         let req_end = offset.saturating_add(len as u64).min(self.inner.total_size);
         let req_aligned_start = (offset / GROUP_BYTES) * GROUP_BYTES;
@@ -448,12 +560,14 @@ impl VideoRangeStream {
                     self.inner.provider.node_id(),
                     self.inner.byte_stall,
                     |_| {},
-                ) => res,
+                ) => res.map_err(|e| preserve_peer_closed(&conn, e)),
             };
             if let Err(err) = fetch_res {
-                self.inner
-                    .reset_connection_if(&conn, b"fetch aborted")
-                    .await;
+                if !is_cancelled(cancel, &op_cancel) {
+                    self.inner
+                        .reset_connection_if(&conn, b"fetch aborted")
+                        .await;
+                }
                 return Err(err);
             }
         }
@@ -470,7 +584,19 @@ impl VideoRangeStream {
             .blobs()
             .export_ranges(h, req_aligned_start..req_aligned_end);
         let mut items = std::pin::pin!(export.stream());
-        while let Some(item) = std::future::poll_fn(|cx| items.as_mut().poll_next(cx)).await {
+        loop {
+            let item = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(cancelled_error()),
+                _ = op_cancel.cancelled() => return Err(cancelled_error()),
+                next = std::future::poll_fn(|cx| items.as_mut().poll_next(cx)) => match next {
+                    Some(item) => item,
+                    None => break,
+                },
+            };
+            if is_cancelled(cancel, &op_cancel) {
+                return Err(cancelled_error());
+            }
             match item {
                 ExportRangesItem::Size(_) => {}
                 ExportRangesItem::Data(leaf) => {
@@ -498,6 +624,9 @@ impl VideoRangeStream {
                     )));
                 }
             }
+        }
+        if is_cancelled(cancel, &op_cancel) {
+            return Err(cancelled_error());
         }
         if cursor != req_end || out.len() != want_len {
             return Err(TransportError::Io(format!(
@@ -552,11 +681,22 @@ pub struct LoopbackRangeServer {
     stream: VideoRangeStream,
     shutdown: CancellationToken,
     join: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    handlers: Arc<StdMutex<HashMap<u64, tokio::task::JoinHandle<()>>>>,
 }
 
 impl LoopbackRangeServer {
     /// Bind on `127.0.0.1:0` with a fresh 128-bit CSPRNG path token and start serving `stream`.
     pub async fn start(stream: VideoRangeStream, content_type: impl Into<String>) -> Result<Self> {
+        Self::start_with_observer(stream, content_type, None).await
+    }
+
+    /// [`Self::start`] with an observer notified when an upstream [`TransportError`] (such as
+    /// `PeerClosed`) aborts a non-cancelled loopback range read.
+    pub async fn start_with_observer(
+        stream: VideoRangeStream,
+        content_type: impl Into<String>,
+        error_observer: Option<ErrorObserver>,
+    ) -> Result<Self> {
         let content_type = sanitize_content_type(content_type.into());
         let token = random_hex_128()?;
         let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -568,35 +708,68 @@ impl LoopbackRangeServer {
             .port();
         let url = format!("http://127.0.0.1:{port}/{token}");
         let shutdown = CancellationToken::new();
+        let handlers: Arc<StdMutex<HashMap<u64, tokio::task::JoinHandle<()>>>> = Arc::default();
+        let conn_sem = Arc::new(Semaphore::new(MAX_HTTP_CONCURRENT_CONNECTIONS));
 
         let accept_shutdown = shutdown.clone();
         let accept_stream = stream.clone();
         let accept_token = token.clone();
+        let accept_handlers = Arc::clone(&handlers);
         let join = tokio::spawn(async move {
+            let mut next_conn_id = 0u64;
             loop {
-                tokio::select! {
+                let permit = tokio::select! {
                     biased;
                     _ = accept_shutdown.cancelled() => break,
-                    accepted = listener.accept() => {
-                        let Ok((socket, _addr)) = accepted else {
-                            break;
-                        };
-                        let conn_stream = accept_stream.clone();
-                        let conn_token = accept_token.clone();
-                        let conn_type = content_type.clone();
-                        let conn_shutdown = accept_shutdown.clone();
-                        tokio::spawn(async move {
-                            let _ = handle_http_connection(
-                                socket,
-                                conn_stream,
-                                &conn_token,
-                                &conn_type,
-                                conn_shutdown,
-                            )
-                            .await;
-                        });
+                    permit = Arc::clone(&conn_sem).acquire_owned() => match permit {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                let accepted = tokio::select! {
+                    biased;
+                    _ = accept_shutdown.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((socket, _addr)) = accepted else {
+                    break;
+                };
+                next_conn_id += 1;
+                let conn_id = next_conn_id;
+                let conn_stream = accept_stream.clone();
+                let conn_token = accept_token.clone();
+                let conn_type = content_type.clone();
+                let conn_shutdown = accept_shutdown.clone();
+                let conn_observer = error_observer.clone();
+                let cleanup_handlers = Arc::clone(&accept_handlers);
+                let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+                let task = tokio::spawn(async move {
+                    let _permit = permit;
+                    let _ = ready_rx.await;
+                    let _ = handle_http_connection(
+                        socket,
+                        conn_stream,
+                        &conn_token,
+                        &conn_type,
+                        conn_shutdown,
+                        conn_observer,
+                    )
+                    .await;
+                    cleanup_handlers
+                        .lock()
+                        .expect("loopback handlers lock")
+                        .remove(&conn_id);
+                });
+                {
+                    let mut map = accept_handlers.lock().expect("loopback handlers lock");
+                    if accept_shutdown.is_cancelled() {
+                        task.abort();
+                        drop(ready_tx);
+                        continue;
                     }
+                    map.insert(conn_id, task);
                 }
+                let _ = ready_tx.send(());
             }
         });
 
@@ -607,6 +780,7 @@ impl LoopbackRangeServer {
             stream,
             shutdown,
             join: StdMutex::new(Some(join)),
+            handlers,
         })
     }
 
@@ -625,11 +799,18 @@ impl LoopbackRangeServer {
         &self.url
     }
 
-    /// Stop accepting new connections, abort active handlers, and wait for the listener task.
+    /// Stop accepting new connections, cancel & drain active HTTP handlers, then close the stream.
     pub async fn shutdown(&self) {
         self.shutdown.cancel();
         let handle = self.join.lock().expect("loopback join lock").take();
         if let Some(h) = handle {
+            let _ = h.await;
+        }
+        let active: Vec<_> = {
+            let mut map = self.handlers.lock().expect("loopback handlers lock");
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for h in active {
             let _ = h.await;
         }
         self.stream.close().await;
@@ -640,6 +821,10 @@ impl Drop for LoopbackRangeServer {
     fn drop(&mut self) {
         self.shutdown.cancel();
         if let Some(h) = self.join.lock().expect("loopback join lock").take() {
+            h.abort();
+        }
+        let mut map = self.handlers.lock().expect("loopback handlers lock");
+        for (_, h) in map.drain() {
             h.abort();
         }
     }
@@ -665,12 +850,12 @@ fn parse_byte_range(
         return Err(RangeParseError::Unsatisfiable);
     }
     let trimmed = header.trim();
-    let Some(spec) = trimmed
-        .strip_prefix("bytes=")
-        .or_else(|| trimmed.strip_prefix("BYTES="))
-    else {
+    let Some((unit, spec)) = trimmed.split_once('=') else {
         return Err(RangeParseError::BadSyntax);
     };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return Err(RangeParseError::BadSyntax);
+    }
     let spec = spec.trim();
     if spec.is_empty() || spec.contains(',') {
         return Err(RangeParseError::Unsatisfiable);
@@ -713,27 +898,60 @@ async fn handle_http_connection(
     expected_token: &str,
     content_type: &str,
     shutdown: CancellationToken,
+    error_observer: Option<ErrorObserver>,
 ) -> Result<()> {
     let (read_half, mut write_half) = socket.into_split();
     let mut reader = BufReader::new(read_half);
+    let expected_path = format!("/{expected_token}");
+    let mut request_idx = 0u64;
 
     loop {
-        let req_opt = tokio::select! {
-            biased;
-            _ = shutdown.cancelled() => return Ok(()),
-            res = read_http_request(&mut reader) => res?,
+        let read_outcome = read_http_request(&mut reader, &shutdown, request_idx > 0).await?;
+        let req = match read_outcome {
+            HttpReadOutcome::Request(r) => r,
+            HttpReadOutcome::Eof | HttpReadOutcome::IdleTimeout | HttpReadOutcome::Cancelled => {
+                return Ok(())
+            }
+            HttpReadOutcome::HeaderTimeout => {
+                let _ = write_simple_response_cancellable(
+                    &mut write_half,
+                    "408 Request Timeout",
+                    &[("Connection", "close"), ("Cache-Control", "no-store")],
+                    &shutdown,
+                )
+                .await;
+                return Ok(());
+            }
+            HttpReadOutcome::TooLarge => {
+                let _ = write_simple_response_cancellable(
+                    &mut write_half,
+                    "431 Request Header Fields Too Large",
+                    &[("Connection", "close"), ("Cache-Control", "no-store")],
+                    &shutdown,
+                )
+                .await;
+                return Ok(());
+            }
+            HttpReadOutcome::BadRequest => {
+                let _ = write_simple_response_cancellable(
+                    &mut write_half,
+                    "400 Bad Request",
+                    &[("Connection", "close"), ("Cache-Control", "no-store")],
+                    &shutdown,
+                )
+                .await;
+                return Ok(());
+            }
         };
-        let Some(req) = req_opt else {
-            return Ok(());
-        };
+        request_idx += 1;
 
-        let expected_path = format!("/{expected_token}");
         let req_path = req.target.split('?').next().unwrap_or(&req.target);
         if !constant_time_eq(req_path.as_bytes(), expected_path.as_bytes()) {
-            write_simple_response(
+            write_simple_response_cancellable(
                 &mut write_half,
                 "403 Forbidden",
                 &[("Connection", "close"), ("Cache-Control", "no-store")],
+                &shutdown,
             )
             .await?;
             return Ok(());
@@ -743,7 +961,7 @@ async fn handle_http_connection(
             "GET" => false,
             "HEAD" => true,
             _ => {
-                write_simple_response(
+                write_simple_response_cancellable(
                     &mut write_half,
                     "405 Method Not Allowed",
                     &[
@@ -751,33 +969,11 @@ async fn handle_http_connection(
                         ("Connection", "close"),
                         ("Cache-Control", "no-store"),
                     ],
+                    &shutdown,
                 )
                 .await?;
                 return Ok(());
             }
-        };
-
-        let total_size = stream.total_size();
-        let range = match req.headers.get("range") {
-            Some(raw) => match parse_byte_range(raw, total_size) {
-                Ok(r) => r,
-                Err(_) => {
-                    let cr = format!("bytes */{total_size}");
-                    write_simple_response(
-                        &mut write_half,
-                        "416 Range Not Satisfiable",
-                        &[
-                            ("Accept-Ranges", "bytes"),
-                            ("Content-Range", &cr),
-                            ("Connection", "close"),
-                            ("Cache-Control", "no-store"),
-                        ],
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            },
-            None => HttpRange::All,
         };
 
         let close_after = req
@@ -787,22 +983,19 @@ async fn handle_http_connection(
             || req.version == "HTTP/1.0";
         let conn_hdr = if close_after { "close" } else { "keep-alive" };
 
-        let (start, end, is_partial) = match range {
-            HttpRange::All => (0u64, total_size - 1, false),
-            HttpRange::Partial { start, end } => (start, end, true),
-        };
-        let body_len = end - start + 1;
-
+        let total_size = stream.total_size();
+        // RFC 9110: `HEAD` returns full representation metadata (`200 OK`) and ignores `Range`.
         if is_head {
-            write_range_headers(
+            write_range_headers_cancellable(
                 &mut write_half,
-                is_partial,
-                start,
-                end,
+                false,
+                0,
+                total_size.saturating_sub(1),
                 total_size,
-                body_len,
+                total_size,
                 content_type,
                 conn_hdr,
+                &shutdown,
             )
             .await?;
             if close_after {
@@ -811,24 +1004,63 @@ async fn handle_http_connection(
             continue;
         }
 
-        // Fetch first chunk BEFORE committing status 200/206 so upstream/BLAKE3 failure can report 502 cleanly.
+        let range = match req.headers.get("range") {
+            Some(raw) => match parse_byte_range(raw, total_size) {
+                Ok(r) => r,
+                Err(_) => {
+                    let cr = format!("bytes */{total_size}");
+                    write_simple_response_cancellable(
+                        &mut write_half,
+                        "416 Range Not Satisfiable",
+                        &[
+                            ("Accept-Ranges", "bytes"),
+                            ("Content-Range", &cr),
+                            ("Connection", "close"),
+                            ("Cache-Control", "no-store"),
+                        ],
+                        &shutdown,
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            },
+            None => HttpRange::All,
+        };
+
+        let (start, end, is_partial) = match range {
+            HttpRange::All => (0u64, total_size - 1, false),
+            HttpRange::Partial { start, end } => (start, end, true),
+        };
+        let body_len = end - start + 1;
+
+        // Fetch first chunk non-preemptively BEFORE committing 200/206 so concurrent GETs do not
+        // cancel each other and upstream/BLAKE3 failures can still return 502 cleanly.
         let req_cancel = shutdown.child_token();
         let first_len = usize::try_from(body_len.min(HTTP_STREAM_CHUNK_BYTES))
             .map_err(|_| TransportError::Io("chunk size overflow".into()))?;
-        let first_chunk = match stream.read_range(start, first_len, &req_cancel).await {
+        let first_chunk = match stream
+            .read_range_non_preempting(start, first_len, &req_cancel)
+            .await
+        {
             Ok(bytes) => bytes,
-            Err(_) => {
-                write_simple_response(
-                    &mut write_half,
-                    "502 Bad Gateway",
-                    &[("Connection", "close"), ("Cache-Control", "no-store")],
-                )
-                .await?;
+            Err(err) => {
+                if !req_cancel.is_cancelled() {
+                    if let Some(obs) = error_observer.as_ref() {
+                        obs(&err);
+                    }
+                    let _ = write_simple_response_cancellable(
+                        &mut write_half,
+                        "502 Bad Gateway",
+                        &[("Connection", "close"), ("Cache-Control", "no-store")],
+                        &shutdown,
+                    )
+                    .await;
+                }
                 return Ok(());
             }
         };
 
-        write_range_headers(
+        write_range_headers_cancellable(
             &mut write_half,
             is_partial,
             start,
@@ -837,12 +1069,10 @@ async fn handle_http_connection(
             body_len,
             content_type,
             conn_hdr,
+            &shutdown,
         )
         .await?;
-        write_half
-            .write_all(&first_chunk)
-            .await
-            .map_err(|e| TransportError::Io(format!("write loopback chunk: {e}")))?;
+        write_all_cancellable(&mut write_half, &first_chunk, &shutdown, "chunk").await?;
 
         let mut cursor = start + first_chunk.len() as u64;
         while cursor <= end {
@@ -852,22 +1082,33 @@ async fn handle_http_connection(
             let remaining = end - cursor + 1;
             let next_len = usize::try_from(remaining.min(HTTP_STREAM_CHUNK_BYTES))
                 .map_err(|_| TransportError::Io("chunk size overflow".into()))?;
-            let chunk = stream.read_range(cursor, next_len, &req_cancel).await?;
+            let chunk = match stream
+                .read_range_non_preempting(cursor, next_len, &req_cancel)
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    if !req_cancel.is_cancelled() {
+                        if let Some(obs) = error_observer.as_ref() {
+                            obs(&err);
+                        }
+                    }
+                    return Err(err);
+                }
+            };
             if chunk.is_empty() {
                 return Err(TransportError::Io(
                     "unexpected empty chunk while streaming video range".into(),
                 ));
             }
-            write_half
-                .write_all(&chunk)
-                .await
-                .map_err(|e| TransportError::Io(format!("write loopback chunk: {e}")))?;
+            write_all_cancellable(&mut write_half, &chunk, &shutdown, "chunk").await?;
             cursor += chunk.len() as u64;
         }
-        write_half
-            .flush()
-            .await
-            .map_err(|e| TransportError::Io(format!("flush loopback socket: {e}")))?;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return Ok(()),
+            res = write_half.flush() => res.map_err(|e| TransportError::Io(format!("flush loopback socket: {e}")))?,
+        }
 
         if close_after {
             return Ok(());
@@ -882,42 +1123,146 @@ struct ParsedHttpRequest {
     headers: HashMap<String, String>,
 }
 
+enum HttpReadOutcome {
+    Request(ParsedHttpRequest),
+    Eof,
+    IdleTimeout,
+    HeaderTimeout,
+    TooLarge,
+    BadRequest,
+    Cancelled,
+}
+
+enum BoundedLineOutcome {
+    Line(String),
+    Eof,
+    TooLarge,
+    BadUtf8,
+    Cancelled,
+}
+
+async fn read_bounded_line<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    remaining: &mut usize,
+    shutdown: &CancellationToken,
+) -> Result<BoundedLineOutcome> {
+    let mut line_bytes = Vec::new();
+    loop {
+        let buf_len = {
+            let chunk = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => return Ok(BoundedLineOutcome::Cancelled),
+                res = reader.fill_buf() => res.map_err(|e| TransportError::Io(format!("read HTTP request: {e}")))?,
+            };
+            if chunk.is_empty() {
+                if line_bytes.is_empty() {
+                    return Ok(BoundedLineOutcome::Eof);
+                }
+                return match String::from_utf8(line_bytes) {
+                    Ok(s) => Ok(BoundedLineOutcome::Line(s)),
+                    Err(_) => Ok(BoundedLineOutcome::BadUtf8),
+                };
+            }
+            let scan_limit = chunk.len().min((*remaining).saturating_add(1));
+            if let Some(nl_pos) = chunk[..scan_limit].iter().position(|&b| b == b'\n') {
+                let take = nl_pos + 1;
+                if take > *remaining {
+                    return Ok(BoundedLineOutcome::TooLarge);
+                }
+                line_bytes.extend_from_slice(&chunk[..take]);
+                *remaining -= take;
+                reader.consume(take);
+                return match String::from_utf8(line_bytes) {
+                    Ok(s) => Ok(BoundedLineOutcome::Line(s)),
+                    Err(_) => Ok(BoundedLineOutcome::BadUtf8),
+                };
+            }
+            if chunk.len() > *remaining {
+                return Ok(BoundedLineOutcome::TooLarge);
+            }
+            line_bytes.extend_from_slice(chunk);
+            *remaining -= chunk.len();
+            chunk.len()
+        };
+        reader.consume(buf_len);
+    }
+}
+
 async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
-) -> Result<Option<ParsedHttpRequest>> {
+    shutdown: &CancellationToken,
+    is_keepalive_idle: bool,
+) -> Result<HttpReadOutcome> {
     let mut lines = Vec::new();
-    let mut total_bytes = 0usize;
+    let mut remaining = MAX_HTTP_HEADER_BYTES;
+    let first_timeout = if is_keepalive_idle {
+        HTTP_KEEPALIVE_IDLE_TIMEOUT
+    } else {
+        HTTP_HEADER_READ_TIMEOUT
+    };
+
+    // Wait for first non-empty request line under first_timeout (idle vs fresh header timeout).
+    let first_line = loop {
+        match tokio::time::timeout(
+            first_timeout,
+            read_bounded_line(reader, &mut remaining, shutdown),
+        )
+        .await
+        {
+            Err(_) => {
+                return Ok(if is_keepalive_idle {
+                    HttpReadOutcome::IdleTimeout
+                } else {
+                    HttpReadOutcome::HeaderTimeout
+                });
+            }
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(BoundedLineOutcome::Cancelled)) => return Ok(HttpReadOutcome::Cancelled),
+            Ok(Ok(BoundedLineOutcome::Eof)) => return Ok(HttpReadOutcome::Eof),
+            Ok(Ok(BoundedLineOutcome::TooLarge)) => return Ok(HttpReadOutcome::TooLarge),
+            Ok(Ok(BoundedLineOutcome::BadUtf8)) => return Ok(HttpReadOutcome::BadRequest),
+            Ok(Ok(BoundedLineOutcome::Line(line))) => {
+                if line == "\r\n" || line == "\n" {
+                    continue;
+                }
+                break line;
+            }
+        }
+    };
+    lines.push(first_line.trim_end_matches(['\r', '\n']).to_owned());
+
+    // Remaining header lines must finish within HTTP_HEADER_READ_TIMEOUT from header start.
+    let header_deadline = tokio::time::Instant::now() + HTTP_HEADER_READ_TIMEOUT;
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| TransportError::Io(format!("read HTTP request: {e}")))?;
-        if n == 0 {
-            if lines.is_empty() {
-                return Ok(None);
+        match tokio::time::timeout_at(
+            header_deadline,
+            read_bounded_line(reader, &mut remaining, shutdown),
+        )
+        .await
+        {
+            Err(_) => return Ok(HttpReadOutcome::HeaderTimeout),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(BoundedLineOutcome::Cancelled)) => return Ok(HttpReadOutcome::Cancelled),
+            Ok(Ok(BoundedLineOutcome::Eof)) => {
+                return Err(TransportError::Io("truncated HTTP request".into()))
             }
-            return Err(TransportError::Io("truncated HTTP request".into()));
-        }
-        total_bytes += n;
-        if total_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err(TransportError::Io("HTTP headers exceed limit".into()));
-        }
-        if line == "\r\n" || line == "\n" {
-            if lines.is_empty() {
-                continue;
+            Ok(Ok(BoundedLineOutcome::TooLarge)) => return Ok(HttpReadOutcome::TooLarge),
+            Ok(Ok(BoundedLineOutcome::BadUtf8)) => return Ok(HttpReadOutcome::BadRequest),
+            Ok(Ok(BoundedLineOutcome::Line(line))) => {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                lines.push(line.trim_end_matches(['\r', '\n']).to_owned());
             }
-            break;
         }
-        lines.push(line.trim_end_matches(['\r', '\n']).to_owned());
     }
 
     let mut req_parts = lines[0].split_whitespace();
     let Some(method) = req_parts.next() else {
-        return Err(TransportError::Io("missing HTTP method".into()));
+        return Ok(HttpReadOutcome::BadRequest);
     };
     let Some(target) = req_parts.next() else {
-        return Err(TransportError::Io("missing HTTP target".into()));
+        return Ok(HttpReadOutcome::BadRequest);
     };
     let version = req_parts.next().unwrap_or("HTTP/1.1");
 
@@ -928,7 +1273,7 @@ async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
         }
     }
 
-    Ok(Some(ParsedHttpRequest {
+    Ok(HttpReadOutcome::Request(ParsedHttpRequest {
         method: method.to_ascii_uppercase(),
         target: target.to_owned(),
         version: version.to_owned(),
@@ -936,8 +1281,23 @@ async fn read_http_request<R: tokio::io::AsyncRead + Unpin>(
     }))
 }
 
+async fn write_all_cancellable<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    shutdown: &CancellationToken,
+    what: &str,
+) -> Result<()> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(cancelled_error()),
+        res = writer.write_all(bytes) => {
+            res.map_err(|e| TransportError::Io(format!("write loopback {what}: {e}")))
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn write_range_headers<W: tokio::io::AsyncWrite + Unpin>(
+async fn write_range_headers_cancellable<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     is_partial: bool,
     start: u64,
@@ -946,6 +1306,7 @@ async fn write_range_headers<W: tokio::io::AsyncWrite + Unpin>(
     content_length: u64,
     content_type: &str,
     connection: &str,
+    shutdown: &CancellationToken,
 ) -> Result<()> {
     let mut buf = String::new();
     if is_partial {
@@ -961,34 +1322,35 @@ async fn write_range_headers<W: tokio::io::AsyncWrite + Unpin>(
     buf.push_str(&format!("Content-Type: {content_type}\r\n"));
     buf.push_str("Cache-Control: no-store\r\n");
     buf.push_str(&format!("Connection: {connection}\r\n\r\n"));
-    writer
-        .write_all(buf.as_bytes())
-        .await
-        .map_err(|e| TransportError::Io(format!("write loopback headers: {e}")))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| TransportError::Io(format!("flush loopback headers: {e}")))
+    write_all_cancellable(writer, buf.as_bytes(), shutdown, "headers").await?;
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(cancelled_error()),
+        res = writer.flush() => {
+            res.map_err(|e| TransportError::Io(format!("flush loopback headers: {e}")))
+        }
+    }
 }
 
-async fn write_simple_response<W: tokio::io::AsyncWrite + Unpin>(
+async fn write_simple_response_cancellable<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut W,
     status: &str,
     headers: &[(&str, &str)],
+    shutdown: &CancellationToken,
 ) -> Result<()> {
     let mut buf = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n");
     for (k, v) in headers {
         buf.push_str(&format!("{k}: {v}\r\n"));
     }
     buf.push_str("\r\n");
-    writer
-        .write_all(buf.as_bytes())
-        .await
-        .map_err(|e| TransportError::Io(format!("write loopback response: {e}")))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| TransportError::Io(format!("flush loopback response: {e}")))
+    write_all_cancellable(writer, buf.as_bytes(), shutdown, "response").await?;
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(cancelled_error()),
+        res = writer.flush() => {
+            res.map_err(|e| TransportError::Io(format!("flush loopback response: {e}")))
+        }
+    }
 }
 
 fn sanitize_content_type(raw: String) -> String {
@@ -1021,6 +1383,13 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+fn preserve_peer_closed(conn: &Connection, err: TransportError) -> TransportError {
+    if matches!(err, TransportError::PeerClosed { .. }) {
+        return err;
+    }
+    crate::iroh_impl::peer_closed(conn).unwrap_or(err)
 }
 
 fn is_cancelled(caller: &CancellationToken, internal: &CancellationToken) -> bool {
@@ -1059,6 +1428,17 @@ mod tests {
         data
     }
 
+    async fn wait_local_addrs(tp: &IrohTransport) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tp.local_addr().into_endpoint_addr().addrs.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "loopback endpoint never published a local address"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     async fn setup_provider(
         dir: &Path,
         payload: &[u8],
@@ -1071,6 +1451,7 @@ mod tests {
         ))
         .await
         .unwrap();
+        wait_local_addrs(&tp).await;
         let mut blobs = Blobs::open(&tp, &dir.join("provider-store")).await.unwrap();
         blobs.serve();
         let ticket = blobs.push(hash, &src).await.unwrap();
@@ -1155,6 +1536,22 @@ mod tests {
         pblobs.close().await;
     }
 
+    async fn await_entered_or_fail<T: std::fmt::Debug>(
+        entered: &Notify,
+        handle: &mut tokio::task::JoinHandle<T>,
+    ) {
+        tokio::select! {
+            biased;
+            _ = entered.notified() => {}
+            res = &mut *handle => {
+                panic!("seek task finished before entering fetch pause hook: {res:?}");
+            }
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {
+                panic!("timed out waiting for seek task to enter fetch pause hook");
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn rapid_seeks_preemptively_cancel_older_tokens_and_serve_only_last() {
         const TOTAL: usize = 2 * 1024 * 1024;
@@ -1204,25 +1601,25 @@ mod tests {
 
         let s1 = stream.clone();
         let c1 = t1.clone();
-        let h1 = tokio::spawn(async move { s1.read_range(0, 4096, &c1).await });
-        entered_notify.notified().await;
+        let mut h1 = tokio::spawn(async move { s1.read_range(0, 4096, &c1).await });
+        await_entered_or_fail(&entered_notify, &mut h1).await;
 
         let s2 = stream.clone();
         let c2 = t2.clone();
-        let h2 = tokio::spawn(async move { s2.read_range(262_144, 4096, &c2).await });
-        entered_notify.notified().await;
+        let mut h2 = tokio::spawn(async move { s2.read_range(262_144, 4096, &c2).await });
+        await_entered_or_fail(&entered_notify, &mut h2).await;
         assert!(t1.is_cancelled(), "seek 2 must preempt seek 1's token");
 
         let s3 = stream.clone();
         let c3 = t3.clone();
-        let h3 = tokio::spawn(async move { s3.read_range(524_288, 4096, &c3).await });
-        entered_notify.notified().await;
+        let mut h3 = tokio::spawn(async move { s3.read_range(524_288, 4096, &c3).await });
+        await_entered_or_fail(&entered_notify, &mut h3).await;
         assert!(t2.is_cancelled(), "seek 3 must preempt seek 2's token");
 
         let s4 = stream.clone();
         let c4 = t4.clone();
-        let h4 = tokio::spawn(async move { s4.read_range(786_432, 4096, &c4).await });
-        entered_notify.notified().await;
+        let mut h4 = tokio::spawn(async move { s4.read_range(786_432, 4096, &c4).await });
+        await_entered_or_fail(&entered_notify, &mut h4).await;
         assert!(t3.is_cancelled(), "seek 4 must preempt seek 3's token");
 
         let s5 = stream.clone();
@@ -1450,7 +1847,439 @@ mod tests {
         .await;
         assert_eq!(code, 416);
 
+        // Case-insensitive `Range: Bytes=...` & `BYTES=...` unit parsing (RFC 9110).
+        let (code, _, body) = send_http_and_read(
+            server.port(),
+            &format!(
+                "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: Bytes=128-191\r\nConnection: close\r\n\r\n",
+                server.token()
+            ),
+        )
+        .await;
+        assert_eq!(code, 206);
+        assert_eq!(body, payload[128..192]);
+
+        // `HEAD` ignores `Range` and always returns `200 OK` with full representation length.
+        let (code, hdrs, body) = send_http_and_read(
+            server.port(),
+            &format!(
+                "HEAD /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n",
+                server.token()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            hdrs.get("content-length").map(String::as_str),
+            Some(TOTAL.to_string().as_str())
+        );
+        assert!(!hdrs.contains_key("content-range"));
+        assert!(body.is_empty());
+
+        let (code, hdrs, body) = send_http_and_read(
+            server.port(),
+            &format!(
+                "HEAD /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes={TOTAL}-\r\nConnection: close\r\n\r\n",
+                server.token()
+            ),
+        )
+        .await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            hdrs.get("content-length").map(String::as_str),
+            Some(TOTAL.to_string().as_str())
+        );
+        assert!(body.is_empty());
+
+        // Oversized header request line (> 16 KiB without newline) is rejected with 431 incrementally.
+        let mut oversize = String::from("GET /");
+        oversize.push_str(&"a".repeat(MAX_HTTP_HEADER_BYTES + 1024));
+        let (code, _, _) = send_http_and_read(server.port(), &oversize).await;
+        assert_eq!(code, 431);
+
         server.shutdown().await;
         pblobs.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_loopback_gets_complete_without_truncating_each_other() {
+        const TOTAL: usize = 768 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let payload = deterministic_video(TOTAL, 0x2263_0005);
+        let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
+
+        let ctp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        let stream = VideoRangeStream::open(
+            &ctp,
+            &dir.path().join("concurrent-http"),
+            &ticket,
+            TOTAL as u64,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        let server = LoopbackRangeServer::start(stream, "video/mp4")
+            .await
+            .unwrap();
+        let port = server.port();
+        let tok = server.token().to_owned();
+
+        let r1 = tokio::spawn(async move {
+            send_http_and_read(
+                port,
+                &format!(
+                    "GET /{tok} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-327679\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await
+        });
+        let tok2 = server.token().to_owned();
+        let r2 = tokio::spawn(async move {
+            send_http_and_read(
+                port,
+                &format!(
+                    "GET /{tok2} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=327680-655359\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await
+        });
+
+        let (c1, _, b1) = r1.await.unwrap();
+        let (c2, _, b2) = r2.await.unwrap();
+        assert_eq!(c1, 206);
+        assert_eq!(c2, 206);
+        assert_eq!(b1, payload[..327_680]);
+        assert_eq!(b2, payload[327_680..655_360]);
+
+        server.shutdown().await;
+        pblobs.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn independent_streams_close_isolated_and_validation_precedes_preemption() {
+        const TOTAL: usize = 512 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let payload = deterministic_video(TOTAL, 0x2263_0006);
+        let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
+
+        let ctp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        let stream_a = VideoRangeStream::open(
+            &ctp,
+            &dir.path().join("stream-a"),
+            &ticket,
+            TOTAL as u64,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let stream_b = VideoRangeStream::open(
+            &ctp,
+            &dir.path().join("stream-b"),
+            &ticket,
+            TOTAL as u64,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        let tok = CancellationToken::new();
+        assert_eq!(
+            stream_a.read_range(0, 4096, &tok).await.unwrap(),
+            payload[..4096]
+        );
+        assert_eq!(
+            stream_b.read_range(0, 4096, &tok).await.unwrap(),
+            payload[..4096]
+        );
+
+        // Closing stream A must NOT disrupt stream B's dedicated connection to the same peer.
+        stream_a.close().await;
+        let tail_b = stream_b.read_range(384 * 1024, 4096, &tok).await.unwrap();
+        assert_eq!(tail_b, payload[384 * 1024..384 * 1024 + 4096]);
+
+        // Validation errors (oversized, empty, already-cancelled) must NOT preempt active seek.
+        let hold_gate = Arc::new(Notify::new());
+        let entered_notify = Arc::new(Notify::new());
+        let en = Arc::clone(&entered_notify);
+        let hg = Arc::clone(&hold_gate);
+        stream_b.set_fetch_pause_hook(Some(Arc::new(move |_| {
+            let en = Arc::clone(&en);
+            let hg = Arc::clone(&hg);
+            Box::pin(async move {
+                en.notify_one();
+                hg.notified().await;
+            })
+        })));
+        let active_tok = CancellationToken::new();
+        let sb = stream_b.clone();
+        let at = active_tok.clone();
+        // Offset 262_144 (256 KiB) is uncached because the head probe cached [0..256 KiB) and tail_b cached [384 KiB..512 KiB).
+        let mut active_handle =
+            tokio::spawn(async move { sb.read_range(262_144, 4096, &at).await });
+        await_entered_or_fail(&entered_notify, &mut active_handle).await;
+
+        assert!(stream_b
+            .read_range(0, MAX_VIDEO_RANGE_READ_BYTES + 1, &CancellationToken::new())
+            .await
+            .is_err());
+        assert!(stream_b
+            .read_range(0, 0, &CancellationToken::new())
+            .await
+            .unwrap()
+            .is_empty());
+        let cancelled_tok = CancellationToken::new();
+        cancelled_tok.cancel();
+        assert!(stream_b.read_range(0, 4096, &cancelled_tok).await.is_err());
+        assert!(
+            !active_tok.is_cancelled(),
+            "rejected/no-op reads must not cancel active seek token"
+        );
+
+        hold_gate.notify_waiters();
+        assert_eq!(
+            active_handle.await.unwrap().unwrap(),
+            payload[262_144..266_240]
+        );
+        stream_b.close().await;
+        pblobs.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dropping_open_future_cleans_up_temp_scratch_dir() {
+        #[derive(Debug)]
+        struct HoldOpenBlobs {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl iroh::protocol::ProtocolHandler for HoldOpenBlobs {
+            async fn accept(
+                &self,
+                _connection: iroh::endpoint::Connection,
+            ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+                self.entered.notify_one();
+                self.release.notified().await;
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("drop-scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let ptp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        wait_local_addrs(&ptp).await;
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let router = iroh::protocol::Router::builder(ptp.endpoint().clone())
+            .accept(
+                crate::ALPN_BLOBS.as_bytes(),
+                HoldOpenBlobs {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                },
+            )
+            .spawn();
+        let hash = [0xAA; 32];
+        let ticket = iroh_blobs::ticket::BlobTicket::new(
+            ptp.local_addr().into_endpoint_addr(),
+            Hash::from_bytes(hash),
+            BlobFormat::Raw,
+        )
+        .to_string();
+
+        let ctp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        {
+            let mut open_fut = Box::pin(VideoRangeStream::open(
+                &ctp,
+                &scratch,
+                &ticket,
+                4096,
+                Duration::from_secs(10),
+            ));
+            tokio::select! {
+                _ = &mut open_fut => panic!("open should block on HoldOpenBlobs"),
+                _ = entered.notified() => {}
+            }
+            assert_eq!(
+                std::fs::read_dir(&scratch).unwrap().count(),
+                1,
+                "temp scratch dir should exist while open is active"
+            );
+        }
+
+        release.notify_waiters();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while std::fs::read_dir(&scratch).unwrap().count() > 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "dropping open() future did not clean up temp scratch directory"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = router.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_closed_is_preserved_across_stream_and_notifies_loopback_observer() {
+        #[derive(Debug)]
+        struct RejectAfterOpenBlobs {
+            close_code: u32,
+        }
+        impl iroh::protocol::ProtocolHandler for RejectAfterOpenBlobs {
+            async fn accept(
+                &self,
+                connection: iroh::endpoint::Connection,
+            ) -> std::result::Result<(), iroh::protocol::AcceptError> {
+                connection.close(self.close_code.into(), b"revoked");
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hash = [0x55; 32];
+        let ptp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        wait_local_addrs(&ptp).await;
+        let router = iroh::protocol::Router::builder(ptp.endpoint().clone())
+            .accept(
+                crate::ALPN_BLOBS.as_bytes(),
+                RejectAfterOpenBlobs { close_code: 401 },
+            )
+            .spawn();
+        let ticket = iroh_blobs::ticket::BlobTicket::new(
+            ptp.local_addr().into_endpoint_addr(),
+            Hash::from_bytes(hash),
+            BlobFormat::Raw,
+        )
+        .to_string();
+
+        let ctp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        let err = VideoRangeStream::open(
+            &ctp,
+            &dir.path().join("peer-close-open"),
+            &ticket,
+            4096,
+            Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("rejected open must fail");
+        assert!(
+            matches!(err, TransportError::PeerClosed { code: 401, .. }),
+            "expected PeerClosed(401) from open, got {err:?}"
+        );
+        let _ = router.shutdown().await;
+
+        use crate::Transport as _;
+        use futures_core::Stream as _;
+
+        // Also verify mid-playback PeerClosed triggers LoopbackRangeServer observer.
+        const TOTAL: usize = 512 * 1024;
+        let payload = deterministic_video(TOTAL, 0x2263_0007);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let allowed_gate = Arc::clone(&allowed);
+        let gate: crate::PeerGate = Arc::new(move |_| {
+            let ok = allowed_gate.load(Ordering::Acquire);
+            Box::pin(async move { ok })
+        });
+        let ptp2 = IrohTransport::bind(TransportConfig::loopback(vec![
+            crate::ALPN_CTRL.to_owned(),
+            crate::ALPN_BLOBS.to_owned(),
+        ]))
+        .await
+        .unwrap();
+        let src = dir.path().join("gated-video.mp4");
+        std::fs::write(&src, &payload).unwrap();
+        let hash2 = *blake3::hash(&payload).as_bytes();
+        let blobs2 = Blobs::open(&ptp2, &dir.path().join("gated-store"))
+            .await
+            .unwrap();
+        blobs2.attach_to_listener(gate);
+        let listener = ptp2.clone();
+        let listen_task = tokio::spawn(async move {
+            let incoming = listener.listen().await;
+            tokio::pin!(incoming);
+            while std::future::poll_fn(|cx| incoming.as_mut().poll_next(cx))
+                .await
+                .is_some()
+            {}
+        });
+        wait_local_addrs(&ptp2).await;
+        let ticket2 = blobs2.push(hash2, &src).await.unwrap();
+
+        let ctp2 =
+            IrohTransport::bind(TransportConfig::loopback(
+                vec![crate::ALPN_BLOBS.to_owned()],
+            ))
+            .await
+            .unwrap();
+        let stream2 = VideoRangeStream::open(
+            &ctp2,
+            &dir.path().join("gated-client"),
+            &ticket2,
+            TOTAL as u64,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+
+        let observed_codes = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let obs_clone = Arc::clone(&observed_codes);
+        let observer: ErrorObserver = Arc::new(move |err| {
+            if let TransportError::PeerClosed { code, .. } = err {
+                obs_clone.lock().unwrap().push(*code);
+            }
+        });
+        let server = LoopbackRangeServer::start_with_observer(stream2, "video/mp4", Some(observer))
+            .await
+            .unwrap();
+
+        // Revoke authorization mid-playback -> provider closes with DENIED_CLOSE_CODE (403).
+        allowed.store(false, Ordering::Release);
+        let (code, _, _) = send_http_and_read(
+            server.port(),
+            &format!(
+                "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n",
+                server.token()
+            ),
+        )
+        .await;
+        assert_eq!(code, 502);
+        assert!(
+            observed_codes
+                .lock()
+                .unwrap()
+                .contains(&(crate::blobs::DENIED_CLOSE_CODE as u64)),
+            "expected DENIED_CLOSE_CODE in loopback observer, got {:?}",
+            *observed_codes.lock().unwrap()
+        );
+
+        server.shutdown().await;
+        listen_task.abort();
+        blobs2.close().await;
     }
 }

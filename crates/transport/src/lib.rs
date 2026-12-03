@@ -22,9 +22,9 @@ pub mod redact;
 mod video_stream;
 
 pub use blobs::{
-    export_temp_path, BlobHold, Blobs, PeerGate, PlaybackGcConfig, DEFAULT_PLAYBACK_GC_INTERVAL,
-    DEFAULT_PLAYBACK_MAX_OUTBOARD_BYTES, DEFAULT_PLAYBACK_MAX_TAGS, DEFAULT_PLAYBACK_TAG_TTL,
-    EXPORT_TEMP_SUFFIX,
+    export_temp_path, BlobHold, Blobs, PeerGate, PlaybackGcConfig, PlaybackLease,
+    DEFAULT_PLAYBACK_GC_INTERVAL, DEFAULT_PLAYBACK_MAX_OUTBOARD_BYTES, DEFAULT_PLAYBACK_MAX_TAGS,
+    DEFAULT_PLAYBACK_TAG_TTL, EXPORT_TEMP_SUFFIX,
 };
 pub use conninfo::{ConnInfo, ConnectionStatus, PathKind};
 pub use iroh_impl::{
@@ -39,8 +39,8 @@ pub use provider::{
     ActiveTransferStatus, BlobsProvider, ImportFallback, MediaImport, ServeError, SourceFault,
 };
 pub use video_stream::{
-    LoopbackRangeServer, VideoRangeStream, DEFAULT_VIDEO_LOOKAHEAD_BYTES,
-    MAX_VIDEO_LOOKAHEAD_BYTES, MIN_VIDEO_LOOKAHEAD_BYTES,
+    ErrorObserver, LoopbackRangeServer, VideoRangeStream, DEFAULT_VIDEO_LOOKAHEAD_BYTES,
+    MAX_VIDEO_LOOKAHEAD_BYTES, MAX_VIDEO_RANGE_READ_BYTES, MIN_VIDEO_LOOKAHEAD_BYTES,
 };
 
 use std::fmt;

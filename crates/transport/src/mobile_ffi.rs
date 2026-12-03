@@ -810,6 +810,12 @@ impl VideoRangeStream {
     ) -> Result<Vec<u8>, FfiError> {
         let want =
             usize::try_from(len).map_err(|_| invalid("video range length overflows usize"))?;
+        if want > crate::MAX_VIDEO_RANGE_READ_BYTES {
+            return Err(invalid(format!(
+                "video range read {want} bytes exceeds {} byte limit",
+                crate::MAX_VIDEO_RANGE_READ_BYTES
+            )));
+        }
         let token = cancel
             .as_ref()
             .map_or_else(tokio_util::sync::CancellationToken::new, |c| {
@@ -830,11 +836,22 @@ impl VideoRangeStream {
         &self,
         content_type: String,
     ) -> Result<Arc<LoopbackRangeServer>, FfiError> {
+        let close_listener = Arc::clone(&self.close_listener);
+        let observer: crate::ErrorObserver = Arc::new(move |err| {
+            if let TransportError::PeerClosed { peer, code } = err {
+                let ffi_err = FfiError::PeerClosed {
+                    node_id: peer.to_string(),
+                    code: *code,
+                };
+                notify_peer_closed(&close_listener, &ffi_err);
+            }
+        });
         let server = self
             .runtime
-            .block_on(crate::LoopbackRangeServer::start(
+            .block_on(crate::LoopbackRangeServer::start_with_observer(
                 self.inner.clone(),
                 content_type,
+                Some(observer),
             ))
             .map_err(FfiError::from)?;
         Ok(Arc::new(LoopbackRangeServer {
@@ -2294,6 +2311,132 @@ mod tests {
 
         server.shutdown();
         client.shutdown();
+        provider_rt.block_on(pblobs.close());
+    }
+
+    #[test]
+    fn loopback_server_notifies_peer_close_listener_only_on_peer_closed() {
+        use crate::{Blobs, Transport as _};
+        use futures_core::Stream as _;
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct SpyCloseListener(Mutex<Vec<(String, u64)>>);
+        impl PeerCloseListener for SpyCloseListener {
+            fn on_peer_closed(&self, node_id: String, code: u64) {
+                self.0.lock().unwrap().push((node_id, code));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut payload = vec![0u8; 512 * 1024];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(13) & 0xFF) as u8;
+        }
+        let src = dir.path().join("ffi-loopback-close.mp4");
+        std::fs::write(&src, &payload).unwrap();
+        let hash = *blake3::hash(&payload).as_bytes();
+
+        let allowed = Arc::new(AtomicBool::new(true));
+        let allowed_gate = Arc::clone(&allowed);
+        let provider_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (ptp, pblobs, ticket, listen_task) = provider_rt.block_on(async {
+            let tp = IrohTransport::bind(TransportConfig::loopback(vec![
+                crate::ALPN_CTRL.to_owned(),
+                crate::ALPN_BLOBS.to_owned(),
+            ]))
+            .await
+            .unwrap();
+            let blobs = Blobs::open(&tp, &dir.path().join("provider-store"))
+                .await
+                .unwrap();
+            blobs.attach_to_listener(Arc::new(move |_| {
+                let ok = allowed_gate.load(Ordering::Acquire);
+                Box::pin(async move { ok })
+            }));
+            let listener = tp.clone();
+            let listen_task = tokio::spawn(async move {
+                let incoming = listener.listen().await;
+                tokio::pin!(incoming);
+                while std::future::poll_fn(|cx| incoming.as_mut().poll_next(cx))
+                    .await
+                    .is_some()
+                {}
+            });
+            let addr_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !tp.local_addr().has_addrs() {
+                assert!(
+                    tokio::time::Instant::now() < addr_deadline,
+                    "loopback provider never published a local address"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let ticket = blobs.push(hash, &src).await.unwrap();
+            (tp, blobs, ticket, listen_task)
+        });
+
+        let spy = Arc::new(SpyCloseListener(Mutex::new(Vec::new())));
+        let client = offline_client();
+        client.set_peer_close_listener(Some(spy.clone()));
+        let stream = client
+            .open_video_range_stream(
+                ticket,
+                dir.path()
+                    .join("client-scratch")
+                    .to_string_lossy()
+                    .into_owned(),
+                payload.len() as u64,
+                10_000,
+            )
+            .unwrap();
+
+        // FFI range read cap check must reject > MAX_VIDEO_RANGE_READ_BYTES without calling listener.
+        assert!(stream
+            .read_range(0, (crate::MAX_VIDEO_RANGE_READ_BYTES + 1) as u64, None)
+            .is_err());
+        assert!(spy.0.lock().unwrap().is_empty());
+
+        let server = stream.start_loopback_server("video/mp4".into()).unwrap();
+
+        // 403 / 416 HTTP errors and local client errors must not notify close listener.
+        {
+            let mut tcp = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            let bad_req =
+                "GET /wrongtoken HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            tcp.write_all(bad_req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).unwrap();
+            assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 403"));
+        }
+        assert!(spy.0.lock().unwrap().is_empty());
+
+        // Revoke authorization mid-playback -> provider rejects with DENIED_CLOSE_CODE (403).
+        allowed.store(false, Ordering::Release);
+        {
+            let mut tcp = std::net::TcpStream::connect(("127.0.0.1", server.port())).unwrap();
+            let req = format!(
+                "GET /{} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-63\r\nConnection: close\r\n\r\n",
+                server.token()
+            );
+            tcp.write_all(req.as_bytes()).unwrap();
+            let mut raw = Vec::new();
+            tcp.read_to_end(&mut raw).unwrap();
+            assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 502"));
+        }
+        assert_eq!(
+            *spy.0.lock().unwrap(),
+            vec![(
+                ptp.node_id().to_string(),
+                crate::blobs::DENIED_CLOSE_CODE as u64
+            )]
+        );
+
+        server.shutdown();
+        client.shutdown();
+        listen_task.abort();
         provider_rt.block_on(pblobs.close());
     }
 

@@ -25,7 +25,7 @@ use iroh_blobs::api::blobs::{AddPathOptions, ImportMode};
 use iroh_blobs::api::TempTag;
 use iroh_blobs::provider::events::{
     AbortReason, ConnectMode, EventMask, EventResult, EventSender, ObserveMode, ProviderMessage,
-    RequestMode, ThrottleMode,
+    RequestMode, RequestUpdate, ThrottleMode,
 };
 use iroh_blobs::store::fs::{options::Options, FsStore};
 use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
@@ -42,7 +42,7 @@ use crate::{NodeId, Result, TransportError};
 pub type PeerGate = Arc<dyn Fn(NodeId) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
 /// QUIC application close code for a gate denial (0 is the normal close).
-const DENIED_CLOSE_CODE: u32 = 403;
+pub(crate) const DENIED_CLOSE_CODE: u32 = 403;
 
 /// #546: the daemon's blobs handler. Two checkpoints, both the same
 /// [`PeerGate`]:
@@ -74,9 +74,9 @@ impl std::fmt::Debug for GatedBlobs {
 }
 
 impl GatedBlobs {
-    fn new(store: &FsStore, gate: PeerGate) -> Self {
+    fn new(store: &FsStore, gate: PeerGate, playback_tags: Arc<PlaybackTagPool>) -> Self {
         let live: LiveConnections = Arc::default();
-        let events = spawn_request_gate(Arc::clone(&gate), Arc::clone(&live));
+        let events = spawn_request_gate(Arc::clone(&gate), Arc::clone(&live), playback_tags);
         Self {
             inner: BlobsProtocol::new(store, Some(events)),
             gate,
@@ -128,7 +128,40 @@ impl ProtocolHandler for GatedBlobs {
 /// request mode, so `get: Intercept` is what makes all of them arrive here;
 /// each is answered on its own task so one slow lookup never serializes
 /// other connections.
-fn spawn_request_gate(gate: PeerGate, live: LiveConnections) -> EventSender {
+macro_rules! spawn_playback_tracker {
+    ($pool:expr, $updates:expr) => {{
+        let pool = Arc::clone(&$pool);
+        let mut updates = $updates;
+        tokio::spawn(async move {
+            let mut lease: Option<PlaybackLease> = None;
+            let mut current_hash: Option<[u8; 32]> = None;
+            while let Ok(Some(update)) = updates.recv().await {
+                match update {
+                    RequestUpdate::Started(started) => {
+                        let hash = *started.hash.as_bytes();
+                        current_hash = Some(hash);
+                        lease = Some(pool.acquire_lease(hash));
+                    }
+                    RequestUpdate::Progress(_) => {
+                        if let Some(hash) = current_hash {
+                            pool.touch(hash);
+                        }
+                    }
+                    RequestUpdate::Completed(_) | RequestUpdate::Aborted(_) => {
+                        lease.take();
+                    }
+                }
+            }
+            drop(lease);
+        })
+    }};
+}
+
+fn spawn_request_gate(
+    gate: PeerGate,
+    live: LiveConnections,
+    playback_tags: Arc<PlaybackTagPool>,
+) -> EventSender {
     let mask = EventMask {
         connected: ConnectMode::None,
         get: RequestMode::Intercept,
@@ -142,12 +175,20 @@ fn spawn_request_gate(gate: PeerGate, live: LiveConnections) -> EventSender {
         while let Some(message) = rx.recv().await {
             let gate = Arc::clone(&gate);
             let live = Arc::clone(&live);
+            let playback_tags = Arc::clone(&playback_tags);
             match message {
                 ProviderMessage::GetRequestReceived(msg) => {
                     let id = msg.inner.connection_id;
+                    let hash = *msg.inner.request.hash.as_bytes();
+                    let updates = msg.rx;
                     tokio::spawn(async move {
                         let verdict = request_verdict(&gate, &live, id, true).await;
+                        let allowed = verdict.is_ok();
                         msg.tx.send(verdict).await.ok();
+                        if allowed {
+                            playback_tags.touch(hash);
+                            let _ = spawn_playback_tracker!(playback_tags, updates).await;
+                        }
                     });
                 }
                 ProviderMessage::GetManyRequestReceived(msg) => {
@@ -246,16 +287,22 @@ struct PlaybackTagEntry {
     last_used_at: tokio::time::Instant,
 }
 
+#[derive(Default)]
+struct PlaybackPoolState {
+    entries: VecDeque<PlaybackTagEntry>,
+    active_counts: HashMap<[u8; 32], usize>,
+}
+
 struct PlaybackTagPool {
     config: PlaybackGcConfig,
-    entries: Mutex<VecDeque<PlaybackTagEntry>>,
+    state: Mutex<PlaybackPoolState>,
 }
 
 impl PlaybackTagPool {
     fn new(config: PlaybackGcConfig) -> Self {
         Self {
             config,
-            entries: Mutex::new(VecDeque::new()),
+            state: Mutex::new(PlaybackPoolState::default()),
         }
     }
 
@@ -267,64 +314,173 @@ impl PlaybackTagPool {
         }
     }
 
-    fn prune_expired_locked(
+    fn is_active_locked(active_counts: &HashMap<[u8; 32], usize>, hash: &[u8; 32]) -> bool {
+        active_counts.get(hash).copied().unwrap_or(0) > 0
+    }
+
+    fn touch_locked(
         entries: &mut VecDeque<PlaybackTagEntry>,
+        hash: &[u8; 32],
+        now: tokio::time::Instant,
+    ) {
+        if let Some(pos) = entries.iter().position(|e| &e.hash == hash) {
+            if let Some(mut entry) = entries.remove(pos) {
+                entry.last_used_at = now;
+                entries.push_back(entry);
+            }
+        }
+    }
+
+    fn prune_expired_locked(
+        state: &mut PlaybackPoolState,
         ttl: Duration,
         now: tokio::time::Instant,
     ) -> usize {
-        let before = entries.len();
-        entries.retain(|entry| now.saturating_duration_since(entry.last_used_at) < ttl);
-        before.saturating_sub(entries.len())
+        let before = state.entries.len();
+        let active_counts = &state.active_counts;
+        state.entries.retain(|entry| {
+            Self::is_active_locked(active_counts, &entry.hash)
+                || now.saturating_duration_since(entry.last_used_at) < ttl
+        });
+        before.saturating_sub(state.entries.len())
     }
 
     fn retain(&self, hash: [u8; 32], tag: TempTag, file_bytes: u64) {
         let now = tokio::time::Instant::now();
-        let mut entries = self.entries.lock().expect("playback tag pool lock");
-        Self::prune_expired_locked(&mut entries, self.config.tag_ttl, now);
-        entries.retain(|entry| entry.hash != hash);
-        if self.config.max_tags == 0 {
+        let mut state = self.state.lock().expect("playback tag pool lock");
+        Self::prune_expired_locked(&mut state, self.config.tag_ttl, now);
+        state.entries.retain(|entry| entry.hash != hash);
+        if self.config.max_tags == 0 && !Self::is_active_locked(&state.active_counts, &hash) {
             return;
         }
         let outboard_bytes = Self::estimated_outboard_bytes(file_bytes);
-        entries.push_back(PlaybackTagEntry {
+        state.entries.push_back(PlaybackTagEntry {
             hash,
             _tag: tag,
             outboard_bytes,
             last_used_at: now,
         });
-        let mut total_outboard: u64 = entries.iter().map(|entry| entry.outboard_bytes).sum();
-        while entries.len() > 1
-            && (entries.len() > self.config.max_tags
+        let mut total_outboard: u64 = state.entries.iter().map(|entry| entry.outboard_bytes).sum();
+        // Evict only idle entries (never an entry with an active playback lease), keeping
+        // at least the freshly pushed tag so immediate ticket reads never lose protection.
+        while state.entries.len() > 1
+            && (state.entries.len() > self.config.max_tags
                 || total_outboard > self.config.max_outboard_bytes)
         {
-            if let Some(evicted) = entries.pop_front() {
+            let evict_idx = state
+                .entries
+                .iter()
+                .enumerate()
+                .take(state.entries.len().saturating_sub(1))
+                .find(|(_, entry)| !Self::is_active_locked(&state.active_counts, &entry.hash))
+                .map(|(idx, _)| idx);
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            if let Some(evicted) = state.entries.remove(idx) {
                 total_outboard = total_outboard.saturating_sub(evicted.outboard_bytes);
             }
         }
     }
 
+    fn touch(&self, hash: [u8; 32]) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock().expect("playback tag pool lock");
+        Self::touch_locked(&mut state.entries, &hash, now);
+    }
+
+    fn acquire_lease(self: &Arc<Self>, hash: [u8; 32]) -> PlaybackLease {
+        let now = tokio::time::Instant::now();
+        {
+            let mut state = self.state.lock().expect("playback tag pool lock");
+            *state.active_counts.entry(hash).or_insert(0) += 1;
+            Self::touch_locked(&mut state.entries, &hash, now);
+        }
+        PlaybackLease {
+            pool: Arc::clone(self),
+            hash,
+        }
+    }
+
+    fn release_lease(&self, hash: [u8; 32]) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock().expect("playback tag pool lock");
+        if let Some(count) = state.active_counts.get_mut(&hash) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                state.active_counts.remove(&hash);
+            }
+        }
+        // Reset idle TTL window starting from when active playback stopped.
+        Self::touch_locked(&mut state.entries, &hash, now);
+    }
+
     fn prune_expired(&self) -> usize {
         let now = tokio::time::Instant::now();
-        let mut entries = self.entries.lock().expect("playback tag pool lock");
-        Self::prune_expired_locked(&mut entries, self.config.tag_ttl, now)
+        let mut state = self.state.lock().expect("playback tag pool lock");
+        Self::prune_expired_locked(&mut state, self.config.tag_ttl, now)
     }
 
     fn len(&self) -> usize {
-        self.entries.lock().expect("playback tag pool lock").len()
+        self.state
+            .lock()
+            .expect("playback tag pool lock")
+            .entries
+            .len()
     }
 
     fn total_outboard_bytes(&self) -> u64 {
-        self.entries
+        self.state
             .lock()
             .expect("playback tag pool lock")
+            .entries
             .iter()
             .map(|entry| entry.outboard_bytes)
             .sum()
     }
 
     fn clear(&self) {
-        self.entries.lock().expect("playback tag pool lock").clear();
+        self.state
+            .lock()
+            .expect("playback tag pool lock")
+            .entries
+            .clear();
     }
+}
+
+/// Active playback lease pinning a transient playback tag against TTL/LRU GC while
+/// chunks are being served or streamed. Dropping it refreshes `last_used_at` so idle
+/// expiration starts after playback finishes.
+pub struct PlaybackLease {
+    pool: Arc<PlaybackTagPool>,
+    hash: [u8; 32],
+}
+
+impl Drop for PlaybackLease {
+    fn drop(&mut self) {
+        self.pool.release_lease(self.hash);
+    }
+}
+
+fn spawn_playback_activity_sink(pool: Arc<PlaybackTagPool>) -> EventSender {
+    let mask = EventMask {
+        connected: ConnectMode::None,
+        get: RequestMode::NotifyLog,
+        get_many: RequestMode::None,
+        push: RequestMode::Disabled,
+        observe: ObserveMode::None,
+        throttle: ThrottleMode::None,
+    };
+    let (tx, mut rx) = EventSender::channel(64, mask);
+    tokio::spawn(async move {
+        while let Some(message) = rx.recv().await {
+            if let ProviderMessage::GetRequestReceivedNotify(msg) = message {
+                drop(spawn_playback_tracker!(pool, msg.rx));
+            }
+        }
+    });
+    tx
 }
 
 /// Keeps a blob alive in the store against periodic GC while an active
@@ -511,7 +667,8 @@ impl Blobs {
         if self.router.is_some() {
             return;
         }
-        let proto = BlobsProtocol::new(&self.store, None);
+        let events = spawn_playback_activity_sink(Arc::clone(&self.playback_tags));
+        let proto = BlobsProtocol::new(&self.store, Some(events));
         let router = Router::builder(self.transport.endpoint().clone())
             .accept(crate::ALPN_BLOBS.as_bytes(), proto)
             .spawn();
@@ -527,8 +684,11 @@ impl Blobs {
     /// enforce. There is deliberately no ungated variant: a daemon cannot
     /// attach its store to the network without saying who may read it.
     pub fn attach_to_listener(&self, gate: PeerGate) {
-        self.transport
-            .set_blobs_handler(GatedBlobs::new(&self.store, gate));
+        self.transport.set_blobs_handler(GatedBlobs::new(
+            &self.store,
+            gate,
+            Arc::clone(&self.playback_tags),
+        ));
     }
 
     /// Reference `path` in-place via `ImportMode::TryReference` and return a
@@ -606,6 +766,16 @@ impl Blobs {
     /// Drop all retained transient playback tags immediately so the next GC run reclaims them.
     pub fn clear_playback_tags(&self) {
         self.playback_tags.clear();
+    }
+
+    /// Pin a pushed playback hash against TTL/LRU eviction while streaming/playback is active.
+    pub fn acquire_playback_lease(&self, hash: [u8; 32]) -> PlaybackLease {
+        self.playback_tags.acquire_lease(hash)
+    }
+
+    /// Refresh idle TTL & LRU recency for `hash` when playback requests continue.
+    pub fn touch_playback(&self, hash: [u8; 32]) {
+        self.playback_tags.touch(hash);
     }
 
     /// Fetch the blob a ticket points at and export it to `dest`.
@@ -1107,30 +1277,19 @@ mod try_reference_and_gc_tests {
     use super::*;
     use crate::{IrohTransport, TransportConfig};
     use std::io::{BufWriter, Write};
-    use std::process::Command;
 
-    #[allow(clippy::disallowed_methods)]
-    fn du_kib(dir: &Path) -> u64 {
-        let out = Command::new("du")
-            .arg("-sk")
-            .arg(dir)
-            .output()
-            .expect("run du -sk");
-        assert!(
-            out.status.success(),
-            "du -sk failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        text.split_whitespace()
-            .next()
-            .and_then(|n| n.parse::<u64>().ok())
-            .expect("parse du -sk KiB")
+    struct StoreDiskUsage {
+        data_bytes: u64,
+        outboard_bytes: u64,
+        total_bytes: u64,
     }
 
-    fn walk_store_bytes(dir: &Path) -> (u64, u64) {
-        let mut data_bytes = 0u64;
-        let mut outboard_bytes = 0u64;
+    fn walk_store_bytes(dir: &Path) -> StoreDiskUsage {
+        let mut usage = StoreDiskUsage {
+            data_bytes: 0,
+            outboard_bytes: 0,
+            total_bytes: 0,
+        };
         let mut stack = vec![dir.to_path_buf()];
         while let Some(cur) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&cur) else {
@@ -1140,17 +1299,20 @@ mod try_reference_and_gc_tests {
                 let path = entry.path();
                 if path.is_dir() {
                     stack.push(path);
-                } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                } else {
                     let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if ext == "data" {
-                        data_bytes += len;
-                    } else if ext == "obao4" {
-                        outboard_bytes += len;
+                    usage.total_bytes += len;
+                    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                        if ext == "data" {
+                            usage.data_bytes += len;
+                        } else if ext == "obao4" {
+                            usage.outboard_bytes += len;
+                        }
                     }
                 }
             }
         }
-        (data_bytes, outboard_bytes)
+        usage
     }
 
     fn write_non_sparse_file(path: &Path, total_bytes: u64, seed: u64) -> [u8; 32] {
@@ -1202,19 +1364,20 @@ mod try_reference_and_gc_tests {
         assert_eq!(ticket_hash, hash);
         blobs.wait_idle().await;
 
-        let (ref_data_bytes, ref_outboard_bytes) = walk_store_bytes(&ref_store_dir);
-        let ref_kib = du_kib(&ref_store_dir);
+        let ref_usage = walk_store_bytes(&ref_store_dir);
         assert_eq!(
-            ref_data_bytes, 0,
+            ref_usage.data_bytes, 0,
             "TryReference must store zero copied .data payload bytes"
         );
         assert!(
-            ref_outboard_bytes > 0 && ref_outboard_bytes < 8 * 1024 * 1024,
-            "expected ~4 MiB .obao4 outboard for 1 GiB video, got {ref_outboard_bytes}"
+            ref_usage.outboard_bytes > 0 && ref_usage.outboard_bytes < 8 * 1024 * 1024,
+            "expected ~4 MiB .obao4 outboard for 1 GiB video, got {}",
+            ref_usage.outboard_bytes
         );
         assert!(
-            ref_kib < 32 * 1024,
-            "TryReference blob store du -sk must stay < 32 MiB, got {ref_kib} KiB"
+            ref_usage.total_bytes < 32 * 1024 * 1024,
+            "TryReference blob store total bytes must stay < 32 MiB, got {} bytes",
+            ref_usage.total_bytes
         );
         blobs.close().await;
 
@@ -1233,15 +1396,16 @@ mod try_reference_and_gc_tests {
             .unwrap();
         let _ = copy_store.wait_idle().await;
 
-        let (copy_data_bytes, _) = walk_store_bytes(&copy_store_dir);
-        let copy_kib = du_kib(&copy_store_dir);
+        let copy_usage = walk_store_bytes(&copy_store_dir);
         assert!(
-            copy_data_bytes >= ONE_GIB,
-            "counter-proof ImportMode::Copy must create >= 1 GiB payload copy in store (got {copy_data_bytes})"
+            copy_usage.data_bytes >= ONE_GIB,
+            "counter-proof ImportMode::Copy must create >= 1 GiB payload copy in store (got {})",
+            copy_usage.data_bytes
         );
         assert!(
-            copy_kib >= ONE_GIB / 1024,
-            "counter-proof ImportMode::Copy du -sk must report >= 1 GiB growth (got {copy_kib} KiB)"
+            copy_usage.total_bytes >= ONE_GIB,
+            "counter-proof ImportMode::Copy total store bytes must grow >= 1 GiB (got {})",
+            copy_usage.total_bytes
         );
         let _ = copy_store.shutdown().await;
     }
@@ -1334,5 +1498,68 @@ mod try_reference_and_gc_tests {
             "originals/v1.mp4 must stay intact after TTL GC"
         );
         ttl_blobs.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn active_playback_lease_prevents_ttl_and_lru_gc_until_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let originals = dir.path().join("originals");
+        std::fs::create_dir_all(&originals).unwrap();
+        let p1 = originals.join("long_play.mp4");
+        let p2 = originals.join("other.mp4");
+        let h1 = write_non_sparse_file(&p1, 512 * 1024, 0x44);
+        let h2 = write_non_sparse_file(&p2, 512 * 1024, 0x55);
+
+        let tp = IrohTransport::bind(TransportConfig::loopback(
+            vec![crate::ALPN_BLOBS.to_owned()],
+        ))
+        .await
+        .unwrap();
+        let store_dir = dir.path().join("active-gc-blobs");
+        let blobs = Blobs::open_with_playback_gc(
+            &tp,
+            &store_dir,
+            PlaybackGcConfig {
+                gc_interval: Duration::from_millis(40),
+                tag_ttl: Duration::from_millis(120),
+                max_tags: 1,
+                max_outboard_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+
+        blobs.push(h1, &p1).await.unwrap();
+        let lease = blobs.acquire_playback_lease(h1);
+        // Pushing h2 with max_tags=1 must NOT evict h1 while playback is active.
+        blobs.push(h2, &p2).await.unwrap();
+        assert_eq!(blobs.playback_tag_count(), 2);
+
+        // Wait well past 3x tag_ttl and multiple GC sweeps: h1 must remain pinned.
+        tokio::time::sleep(Duration::from_millis(380)).await;
+        assert!(
+            blobs.local_bytes(h1).await.unwrap() > 0,
+            "actively played blob must not be evicted past TTL during playback"
+        );
+        assert!(
+            blobs.playback_tag_count() >= 1,
+            "active playback lease must stay retained"
+        );
+
+        // Once playback stops (lease dropped), idle TTL expires and GC reclaims h1.
+        drop(lease);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if blobs.playback_tag_count() == 0 && blobs.local_bytes(h1).await.unwrap() == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "idle playback blob was not reclaimed after playback ended"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(p1.exists(), "originals/long_play.mp4 must stay intact");
+        blobs.close().await;
     }
 }

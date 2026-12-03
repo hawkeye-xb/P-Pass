@@ -740,6 +740,17 @@ impl IrohTransport {
     ) -> Result<Connection> {
         self.get_or_connect_at(peer, hint, alpn).await
     }
+
+    /// Crate-internal uncached dedicated connection so closing one stream
+    /// never closes another active stream to the same peer.
+    pub(crate) async fn dial_dedicated(
+        &self,
+        peer: NodeId,
+        hint: Option<&PeerAddr>,
+        alpn: &str,
+    ) -> Result<Connection> {
+        self.dial(peer, hint, alpn).await
+    }
 }
 
 impl Transport for IrohTransport {
