@@ -198,79 +198,79 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
     }
 
     func readRangeAsync(offset: UInt64, length: UInt64, token: RangeReadToken) async throws -> Data {
-        let waiter = AsyncWaiter(token: token)
-        let enteredRunning: Bool? = lock.withLock {
-            if closed || token.isCancelled { return nil }
-            if runningWaiter == nil {
-                waiter.isRunning = true
-                runningWaiter = waiter
-                return true
+        try await withTaskCancellationHandler {
+            let waiter = AsyncWaiter(token: token)
+            let enteredRunning: Bool? = lock.withLock {
+                if closed || token.isCancelled || Task.isCancelled { return nil }
+                if runningWaiter == nil {
+                    waiter.isRunning = true
+                    runningWaiter = waiter
+                    return true
+                }
+                waitQueue.append(waiter)
+                return false
             }
-            waitQueue.append(waiter)
-            return false
-        }
-        guard let startedImmediately = enteredRunning else {
-            throw CancellationError()
-        }
-
-        if !startedImmediately {
-            let bound = token.bind { [weak self] in
-                guard let self else { return }
-                let contToResume: CheckedContinuation<Bool, Never>? = self.lock.withLock {
-                    guard !waiter.isRunning, !waiter.removed else { return nil }
-                    waiter.removed = true
-                    self.waitQueue.removeAll { $0 === waiter }
-                    let cont = waiter.continuation
-                    waiter.continuation = nil
-                    return cont
-                }
-                contToResume?.resume(returning: false)
-            }
-            if !bound {
-                let needsAdvance: Bool = lock.withLock {
-                    if waiter.isRunning { return true }
-                    if !waiter.removed {
-                        waiter.removed = true
-                        waitQueue.removeAll { $0 === waiter }
-                    }
-                    return false
-                }
-                if needsAdvance {
-                    advanceQueue(finishing: waiter)
-                }
+            guard let startedImmediately = enteredRunning else {
                 throw CancellationError()
             }
 
-            let promoted: Bool = await withCheckedContinuation { cont in
-                let immediateResult: Bool? = lock.withLock {
-                    if waiter.isRunning { return true }
-                    if waiter.removed || closed || token.isCancelled {
+            if !startedImmediately {
+                let bound = token.bind { [weak self] in
+                    guard let self else { return }
+                    let contToResume: CheckedContinuation<Bool, Never>? = self.lock.withLock {
+                        guard !waiter.isRunning, !waiter.removed else { return nil }
                         waiter.removed = true
-                        waitQueue.removeAll { $0 === waiter }
+                        self.waitQueue.removeAll { $0 === waiter }
+                        let cont = waiter.continuation
+                        waiter.continuation = nil
+                        return cont
+                    }
+                    contToResume?.resume(returning: false)
+                }
+                if !bound {
+                    let needsAdvance: Bool = lock.withLock {
+                        if waiter.isRunning { return true }
+                        if !waiter.removed {
+                            waiter.removed = true
+                            waitQueue.removeAll { $0 === waiter }
+                        }
                         return false
                     }
-                    waiter.continuation = cont
-                    return nil
+                    if needsAdvance {
+                        advanceQueue(finishing: waiter)
+                    }
+                    throw CancellationError()
                 }
-                if let immediateResult {
-                    cont.resume(returning: immediateResult)
-                } else {
-                    onEnqueued?()
+
+                let promoted: Bool = await withCheckedContinuation { cont in
+                    let immediateResult: Bool? = lock.withLock {
+                        if waiter.isRunning { return true }
+                        if waiter.removed || closed || token.isCancelled {
+                            waiter.removed = true
+                            waitQueue.removeAll { $0 === waiter }
+                            return false
+                        }
+                        waiter.continuation = cont
+                        return nil
+                    }
+                    if let immediateResult {
+                        cont.resume(returning: immediateResult)
+                    } else {
+                        onEnqueued?()
+                    }
+                }
+                token.unbind()
+                guard promoted else {
+                    throw CancellationError()
                 }
             }
-            token.unbind()
-            guard promoted else {
+
+            defer { advanceQueue(finishing: waiter) }
+            if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
                 throw CancellationError()
             }
-        }
 
-        defer { advanceQueue(finishing: waiter) }
-        if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
-            throw CancellationError()
-        }
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
+            return try await withCheckedThrowingContinuation { cont in
                 ioQueue.async { [weak self, rawStream] in
                     guard let self else {
                         cont.resume(throwing: CancellationError())

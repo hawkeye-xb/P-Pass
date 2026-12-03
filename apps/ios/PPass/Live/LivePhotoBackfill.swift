@@ -319,6 +319,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private let logger: CoreLogger
     private let sleepMs: @Sendable (Int64) async throws -> Void
     private let clockMs: @Sendable () -> Int64
+    private let onAwaitingPendingSuspend: (@Sendable () -> Void)?
     private let pollIntervalMs: Int64
     private let noProgressTimeoutMs: Int64
     private let capabilityLock = NSLock()
@@ -339,7 +340,8 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         pollIntervalMs: Int64 = FlowCompanionClipUploader.defaultPollIntervalMs,
         noProgressTimeoutMs: Int64 = FlowCompanionClipUploader.defaultNoProgressTimeoutMs,
         clockMs: @escaping @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
-        sleepMs: (@Sendable (Int64) async throws -> Void)? = nil
+        sleepMs: (@Sendable (Int64) async throws -> Void)? = nil,
+        onAwaitingPendingSuspend: (@Sendable () -> Void)? = nil
     ) {
         self.importer = importer
         self.blobProvider = blobProvider
@@ -354,6 +356,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         self.sleepMs = sleepMs ?? { ms in
             try await Task.sleep(nanoseconds: UInt64(max(0, ms)) * 1_000_000)
         }
+        self.onAwaitingPendingSuspend = onAwaitingPendingSuspend
     }
 
     static func queueSequence(for companionOrderId: Int64) -> Int64 {
@@ -623,6 +626,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         while true {
             let pending = suspendLock.withLock { pendingSuspends[tupleKey]?.task }
             guard let pending else { return }
+            onAwaitingPendingSuspend?()
             await pending.value
             if Task.isCancelled { return }
         }
@@ -638,24 +642,28 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         // 保证主引擎与其它订单零等待，同时同一 tuple 的重试在发新 offer 前会等待本次 suspendFetch 完成。
         blobProvider.pause(lease)
         let desktop = self.desktop
-        let (suspendId, suspendTask): (UInt64, Task<Void, Never>) = suspendLock.withLock {
+        let suspendTask: Task<Void, Never> = suspendLock.withLock {
             nextSuspendId &+= 1
             let myId = nextSuspendId
             let previous = pendingSuspends[tupleKey]?.task
-            let task = Task.detached(priority: .utility) {
+            let task = Task.detached(priority: .utility) { [weak self] in
+                defer {
+                    if let self {
+                        self.suspendLock.withLock {
+                            if self.pendingSuspends[tupleKey]?.id == myId {
+                                self.pendingSuspends.removeValue(forKey: tupleKey)
+                            }
+                        }
+                    }
+                }
                 if let previous { await previous.value }
                 try? await desktop.suspendFetch(tuple)
             }
             pendingSuspends[tupleKey] = (id: myId, task: task)
-            return (myId, task)
+            return task
         }
         leaseCoordinator.releaseBackfill(backfillToken)
         await suspendTask.value
-        suspendLock.withLock {
-            if pendingSuspends[tupleKey]?.id == suspendId {
-                pendingSuspends.removeValue(forKey: tupleKey)
-            }
-        }
     }
 }
 

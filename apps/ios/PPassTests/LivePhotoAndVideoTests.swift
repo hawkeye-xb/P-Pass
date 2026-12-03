@@ -2071,12 +2071,15 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 }
             }
 
-            func waitEntered(slot: Int) async throws {
+            func waitEntered(slot: Int, onTimeout: @escaping @Sendable () -> Void = {}) async throws {
                 let stream = lock.withLock { enteredStreams[slot] }
                 try await awaitBoundedEvent(
                     stream: stream,
                     message: "openSession slot \(slot) 未按时进入",
-                    onTimeout: { self.resolve(slot: slot, with: .fail(CancellationError())) }
+                    onTimeout: {
+                        self.resolve(slot: slot, with: .fail(CancellationError()))
+                        onTimeout()
+                    }
                 )
             }
 
@@ -2134,7 +2137,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
         let slot1 = provider.enqueueSlot()
         let s1 = FakeRangeSession(url: URL(string: "ppass-range://stream/s1")!)
         let staleRecover = Task { await model.recoverStream(resumeAtSeconds: 15) }
-        try await provider.waitEntered(slot: slot1)
+        try await provider.waitEntered(slot: slot1) { staleRecover.cancel() }
         model.stop()
         XCTAssertEqual(model.phase, .cover)
         provider.resolve(slot: slot1, with: .succeed(s1))
@@ -2150,9 +2153,13 @@ final class LivePhotoAndVideoTests: XCTestCase {
         let slot3 = provider.enqueueSlot()
         let s3 = FakeRangeSession(url: URL(string: "ppass-range://stream/s3")!)
         let recover2 = Task { await model.recoverStream(resumeAtSeconds: 20) }
-        try await provider.waitEntered(slot: slot2)
+        try await provider.waitEntered(slot: slot2) { recover2.cancel() }
         let recover3 = Task { await model.recoverStream(resumeAtSeconds: 25) }
-        try await provider.waitEntered(slot: slot3)
+        try await provider.waitEntered(slot: slot3) {
+            provider.resolve(slot: slot2, with: .fail(CancellationError()))
+            recover2.cancel()
+            recover3.cancel()
+        }
         provider.resolve(slot: slot3, with: .succeed(s3))
         let r3 = await recover3.value
         XCTAssertTrue(r3)
@@ -2512,7 +2519,15 @@ final class LivePhotoAndVideoTests: XCTestCase {
             ),
             availableBytes: { 10 * 1024 * 1024 * 1024 }
         )
-        let opener = SpyRemoteVideoRangeStreamOpener(payload: payload)
+        var evictionReadEnteredCont: AsyncStream<Void>.Continuation!
+        let evictionReadEntered = AsyncStream<Void> { evictionReadEnteredCont = $0 }
+        let evictionReadContinuation = evictionReadEnteredCont!
+        let opener = SpyRemoteVideoRangeStreamOpener(payload: payload) { offset in
+            if offset >= UInt64(segSize * 2) {
+                evictionReadContinuation.yield()
+                evictionReadContinuation.finish()
+            }
+        }
         let handle = try await opener.openStream(hash: hash, declaredSize: Int64(payload.count))
         let reader = BucketCachedVideoRangeReader(
             videoHash: hash,
@@ -2530,16 +2545,20 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertTrue(cache.isProtected(key: VideoSegmentCacheKey.key(for: hash, segmentIndex: 0)))
         XCTAssertTrue(cache.isProtected(key: VideoSegmentCacheKey.key(for: hash, segmentIndex: 1)))
 
-        // 再启动触发滑窗淘汰的并发读取并与 reader.close() 交错执行。
-        await withTaskGroup(of: Void.self) { group in
+        // 再启动触发滑窗淘汰的并发读取，用有界门闩先确认淘汰读取已进入底层流再交错调用 reader.close()。
+        try await withThrowingTaskGroup(of: Void.self) { group in
             for idx in 2..<segCount {
                 group.addTask {
                     _ = try? await reader.readRange(offset: Int64(idx * segSize), length: segSize)
                 }
             }
-            group.addTask {
-                reader.close()
-            }
+            try await awaitBoundedEvent(
+                stream: evictionReadEntered,
+                message: "触发滑窗淘汰的分片读取未按时进入底层流",
+                onTimeout: { reader.close() }
+            )
+            reader.close()
+            try await group.waitForAll()
         }
         reader.close()
 
@@ -2644,13 +2663,46 @@ final class LivePhotoAndVideoTests: XCTestCase {
         for idx in 0..<4 {
             payload.append(Data(repeating: UInt8(idx + 1), count: segSize))
         }
-        var enqueuedCont: AsyncStream<Void>.Continuation!
-        let enqueuedStream = AsyncStream<Void> { enqueuedCont = $0 }
-        let enqueuedContinuation = enqueuedCont!
+        final class EnqueuedSignalSequence: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuations: [AsyncStream<Void>.Continuation] = []
+            let streams: [AsyncStream<Void>]
+            private var cursor = 0
+
+            init(count: Int) {
+                var s: [AsyncStream<Void>] = []
+                var c: [AsyncStream<Void>.Continuation] = []
+                for _ in 0..<count {
+                    var cont: AsyncStream<Void>.Continuation!
+                    s.append(AsyncStream<Void> { cont = $0 })
+                    c.append(cont)
+                }
+                self.streams = s
+                self.continuations = c
+            }
+
+            func fireNext() {
+                let cont: AsyncStream<Void>.Continuation? = lock.withLock {
+                    guard cursor < continuations.count else { return nil }
+                    let current = continuations[cursor]
+                    cursor += 1
+                    return current
+                }
+                cont?.yield()
+                cont?.finish()
+            }
+
+            func finishAll() {
+                let all = lock.withLock { continuations }
+                for c in all { c.finish() }
+            }
+        }
+
+        let enqueued = EnqueuedSignalSequence(count: 4)
         let raw = FaithfulPreemptiveRawStream(payload: payload)
-        let handle = FfiVideoRangeStreamHandle(rawStream: raw, onEnqueued: { enqueuedContinuation.yield() })
+        let handle = FfiVideoRangeStreamHandle(rawStream: raw, onEnqueued: { enqueued.fireNext() })
         defer {
-            enqueuedContinuation.finish()
+            enqueued.finishAll()
             handle.shutdown()
         }
 
@@ -2668,12 +2720,26 @@ final class LivePhotoAndVideoTests: XCTestCase {
         )
         defer { reader.close() }
 
-        var enqueuedIter = enqueuedStream.makeAsyncIterator()
         let gate0 = raw.armGate(forOffset: 0)
         let t0 = Task { try await reader.readRange(offset: 0, length: segSize) }
-        for await _ in gate0.entered { break }
+        try await awaitBoundedEvent(
+            stream: gate0.entered,
+            message: "t0 未按时进入底层读取",
+            onTimeout: {
+                t0.cancel()
+                gate0.release.signal()
+            }
+        )
         let t1 = Task { try await reader.readRange(offset: Int64(segSize), length: segSize) }
-        _ = await enqueuedIter.next()
+        try await awaitBoundedEvent(
+            stream: enqueued.streams[0],
+            message: "t1 未按时进入 FIFO 排队",
+            onTimeout: {
+                t0.cancel()
+                t1.cancel()
+                gate0.release.signal()
+            }
+        )
         gate0.release.signal()
         let (seg0Data, seg1Data) = try await (t0.value, t1.value)
         XCTAssertEqual(seg0Data, Data(repeating: 1, count: segSize))
@@ -2681,7 +2747,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(raw.maxConcurrency, 1, "FfiVideoRangeStreamHandle 必须将底层 FFI 并发度严格限制在 <= 1")
         XCTAssertEqual(raw.preemptedCount, 0, "串行调度后底层不得发生任何抢占取消")
 
-        // 2. 取消排队中的读取不会中断正在执行的读取（验证异步 FIFO 挂起队列）。
+        // 2. 取消排队中的读取不会中断正在执行的读取（验证 token.cancel 与 Task.cancel 两种路径对异步 FIFO 挂起队列均自足）。
         let gate2 = raw.armGate(forOffset: UInt64(segSize * 2))
         let tokActive = RangeReadToken()
         let tokQueued = RangeReadToken()
@@ -2699,7 +2765,15 @@ final class LivePhotoAndVideoTests: XCTestCase {
         let queuedRead = Task {
             try await handle.readRangeAsync(offset: UInt64(segSize * 3), length: UInt64(segSize), token: tokQueued)
         }
-        _ = await enqueuedIter.next()
+        try await awaitBoundedEvent(
+            stream: enqueued.streams[1],
+            message: "queuedRead 未按时进入 FIFO 排队",
+            onTimeout: {
+                tokActive.cancel()
+                tokQueued.cancel()
+                gate2.release.signal()
+            }
+        )
         tokQueued.cancel()
         do {
             _ = try await awaitBoundedValue(
@@ -2714,6 +2788,37 @@ final class LivePhotoAndVideoTests: XCTestCase {
         } catch is CancellationError {
             // expected
         }
+
+        // 2b. 直接取消调用方 Task（不手调 token.cancel()）：readRangeAsync 自身在排队阶段即须响应 Task 取消。
+        let taskCancelToken = RangeReadToken()
+        let taskCancelledQueuedRead = Task {
+            try await handle.readRangeAsync(offset: UInt64(segSize * 3), length: UInt64(segSize), token: taskCancelToken)
+        }
+        try await awaitBoundedEvent(
+            stream: enqueued.streams[2],
+            message: "taskCancelledQueuedRead 未按时进入 FIFO 排队",
+            onTimeout: {
+                tokActive.cancel()
+                taskCancelledQueuedRead.cancel()
+                gate2.release.signal()
+            }
+        )
+        taskCancelledQueuedRead.cancel()
+        do {
+            _ = try await awaitBoundedValue(
+                message: "仅 Task.cancel() 排队请求未在期限内退出",
+                onTimeout: {
+                    tokActive.cancel()
+                    taskCancelToken.cancel()
+                    gate2.release.signal()
+                },
+                operation: { try await taskCancelledQueuedRead.value }
+            )
+            XCTFail("仅 Task.cancel() 的排队请求必须抛出 CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertTrue(taskCancelToken.isCancelled, "readRangeAsync 的 withTaskCancellationHandler 必须同步取消绑定 token")
         XCTAssertEqual(raw.activeCancelledCount, 0, "取消排队请求绝不能误杀正在执行的底层读取")
         gate2.release.signal()
         let activeBytes = try await activeRead.value
@@ -2737,7 +2842,15 @@ final class LivePhotoAndVideoTests: XCTestCase {
         let followerRead = Task {
             try await handle.readRangeAsync(offset: UInt64(segSize * 3), length: UInt64(segSize), token: tokFollower)
         }
-        _ = await enqueuedIter.next()
+        try await awaitBoundedEvent(
+            stream: enqueued.streams[3],
+            message: "followerRead 未按时进入 FIFO 排队",
+            onTimeout: {
+                tokRunning.cancel()
+                tokFollower.cancel()
+                gate3.release.signal()
+            }
+        )
         tokRunning.cancel()
         do {
             _ = try await awaitBoundedValue(
@@ -2862,12 +2975,28 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertNotEqual(tokenA, tokenB)
         coord.releaseBackfill(tokenA)
         XCTAssertTrue(coord.hasActiveBackfillHolder, "旧 tokenA 二次释放绝不能清除新持有者 tokenB 的槽位")
-        // 同时验证主图等待期间被取消：回填释放后主图不调用 inner.serve 且释放 primaryActive。
+        // 同时验证主图等待期间被取消：先通过 setOnPrimaryPreempt 确认主图已进入等待状态，再取消并释放回填，
+        // 确认主图绝不调用 inner.serve 且释放 primaryActive。
         let primaryInner = CountingProvider()
         let primaryCoordinated = PrimaryCoordinatedBlobProvider(inner: primaryInner, coordinator: coord)
+        var primaryWaitingCont: AsyncStream<Void>.Continuation!
+        let primaryWaiting = AsyncStream<Void> { primaryWaitingCont = $0 }
+        let primaryWaitingContinuation = primaryWaitingCont!
+        coord.setOnPrimaryPreempt {
+            primaryWaitingContinuation.yield()
+            primaryWaitingContinuation.finish()
+        }
         let cancelledPrimary = Task {
             try await primaryCoordinated.serve(ProviderLease(orderId: 9, leaseToken: "p-9", contentHash: primaryHash))
         }
+        try await awaitBoundedEvent(
+            stream: primaryWaiting,
+            message: "主图 serve 未按时进入 acquireForPrimary 等待状态",
+            onTimeout: {
+                cancelledPrimary.cancel()
+                coord.releaseBackfill(tokenB)
+            }
+        )
         cancelledPrimary.cancel()
         coord.releaseBackfill(tokenB)
         do {
@@ -2876,12 +3005,16 @@ final class LivePhotoAndVideoTests: XCTestCase {
         } catch is CancellationError {
             // expected
         }
+        coord.setOnPrimaryPreempt {}
         XCTAssertEqual(primaryInner.serveCalls, 0, "已取消的主图请求绝不能调用原生 serve")
         XCTAssertFalse(coord.isPrimaryPreempting, "取消异常必须清理 primaryActive")
 
         // B. 同一订单取消后 suspendFetch 在途期间：
         //    - 不同订单（order 2）立刻可用且不被阻塞；
         //    - 同一订单（order 1）重试必须等待 suspendFetch 完成后才发新 offer。
+        var awaitingSuspendCont: AsyncStream<Void>.Continuation!
+        let awaitingSuspend = AsyncStream<Void> { awaitingSuspendCont = $0 }
+        let awaitingSuspendContinuation = awaitingSuspendCont!
         let desktop = SuspendBarrierDesktop()
         let provider = CountingProvider()
         let uploader = FlowCompanionClipUploader(
@@ -2892,7 +3025,11 @@ final class LivePhotoAndVideoTests: XCTestCase {
             leaseCoordinator: coord,
             pollIntervalMs: 10,
             noProgressTimeoutMs: 60_000,
-            sleepMs: { _ in try await Task.sleep(nanoseconds: 5_000_000) }
+            sleepMs: { _ in try await Task.sleep(nanoseconds: 5_000_000) },
+            onAwaitingPendingSuspend: {
+                awaitingSuspendContinuation.yield()
+                awaitingSuspendContinuation.finish()
+            }
         )
         let order1 = CompanionOrder(
             id: 1, mediaId: "m1", primaryHash: primaryHash, companionHash: nil,
@@ -2925,8 +3062,22 @@ final class LivePhotoAndVideoTests: XCTestCase {
         )
         XCTAssertEqual(outcome2, .uploaded)
 
-        // 启动同一订单 order1 的重试，随后放行旧 suspendFetch：新 offer 必须严格发生在 suspend_done 之后。
+        // 启动同一订单 order1 的重试：必须先确认 retryTask1 已抵达 waitForPendingSuspend 等待点且未发第二次 offer，
+        // 再放行旧 suspendFetch；若去掉 waitForPendingSuspend 屏障，本门闩将必然超时/提前出现第二次 offer 而标红。
         let retryTask1 = Task { await uploader.uploadCompanionClip(order: order1, fileURL: movURL, companionHash: movHash, metadata: meta) }
+        try await awaitBoundedEvent(
+            stream: awaitingSuspend,
+            message: "order1 重试未按时抵达 waitForPendingSuspend 等待点",
+            onTimeout: {
+                retryTask1.cancel()
+                desktop.releaseSuspend()
+            }
+        )
+        XCTAssertEqual(
+            desktop.events.filter { $0 == "offer:companion-1" }.count,
+            1,
+            "放行旧 suspendFetch 前绝不能对同一 tuple 发出第二次 offer"
+        )
         desktop.releaseSuspend()
         let outcomeA = await taskA.value
         let outcomeRetry1 = await retryTask1.value
@@ -3060,6 +3211,123 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(rangeCalled.value, 0, "本机原图命中时绝不能先调远端 fetchRange 导致离线失败")
         let key = VideoSegmentCacheKey.motionClipKey(hash: hash, offset: Int64(stillPrefix.count), length: Int64(clipPayload.count), ext: "mp4")
         XCTAssertNotNil(cache.existingFileURL(bucket: .large1440, key: key), "本机切片后也应同步写入桶 2 缓存")
+
+        // 2. 并发未命中 + replaceItemAt 原子覆盖验证：
+        //    安排两个并发未命中请求同时进入 fetchRange；先放行第 1 个落盘桶 2，再在并发读者高频读桶 2 时放行第 2 个触发 replaceItemAt 覆盖，
+        //    确认所有并发写/读全部成功且返回精确字节，零 ENOENT 中断。
+        let hash2 = String(repeating: "3f", count: 32)
+        let clipPayload2 = Data([0x00, 0x00, 0x00, 0x18] + Array("ftypmp42".utf8)) + Data(repeating: 0x7D, count: 2048 - 12)
+        final class TwoMissRangeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _count = 0
+            private let firstEnteredCont: AsyncStream<Void>.Continuation
+            let firstEntered: AsyncStream<Void>
+            private let secondEnteredCont: AsyncStream<Void>.Continuation
+            let secondEntered: AsyncStream<Void>
+            private let releaseFirstSem = DispatchSemaphore(value: 0)
+            private let releaseSecondSem = DispatchSemaphore(value: 0)
+
+            init() {
+                var c1: AsyncStream<Void>.Continuation!
+                self.firstEntered = AsyncStream<Void> { c1 = $0 }
+                self.firstEnteredCont = c1
+                var c2: AsyncStream<Void>.Continuation!
+                self.secondEntered = AsyncStream<Void> { c2 = $0 }
+                self.secondEnteredCont = c2
+            }
+
+            var fetchCount: Int { lock.withLock { _count } }
+
+            func enter() async {
+                let idx = lock.withLock { () -> Int in
+                    _count += 1
+                    return _count
+                }
+                if idx == 1 {
+                    firstEnteredCont.yield()
+                    firstEnteredCont.finish()
+                    await Task.detached(priority: .userInitiated) { self.releaseFirstSem.wait() }.value
+                } else if idx == 2 {
+                    secondEnteredCont.yield()
+                    secondEnteredCont.finish()
+                    await Task.detached(priority: .userInitiated) { self.releaseSecondSem.wait() }.value
+                }
+            }
+
+            func releaseFirst() { releaseFirstSem.signal() }
+            func releaseSecond() { releaseSecondSem.signal() }
+        }
+
+        let rangeGate = TwoMissRangeGate()
+        let tlReplace = LiveTimeline(
+            client: { nil },
+            myNodeId: { nil },
+            fetchBlob: { _, _, _ in throw LiveTimeline.Failure.notPaired },
+            logger: OSLogger(),
+            localOriginals: nil,
+            diskCache: cache,
+            fetchRange: { _, _, _, _ in
+                await rangeGate.enter()
+                return clipPayload2
+            }
+        )
+        let item2 = TimelineItem(
+            id: hash2, takenAt: Date(), isVideo: false, width: 4032, height: 3024,
+            bytes: Int64(4096 + clipPayload2.count), isMine: false,
+            motionClip: LivePhotoMotionClipRef(blobHash: hash2, offset: 4096, length: Int64(clipPayload2.count), kind: "motion_photo")
+        )
+        let missA = Task { try await tlReplace.motionClipFile(item2) }
+        try await awaitBoundedEvent(
+            stream: rangeGate.firstEntered,
+            message: "第一个并发未命中请求 missA 未按时进入 fetchRange",
+            onTimeout: {
+                missA.cancel()
+                rangeGate.releaseFirst()
+            }
+        )
+        let missB = Task { try await tlReplace.motionClipFile(item2) }
+        try await awaitBoundedEvent(
+            stream: rangeGate.secondEntered,
+            message: "第二个并发未命中请求 missB 未按时进入 fetchRange",
+            onTimeout: {
+                missA.cancel()
+                missB.cancel()
+                rangeGate.releaseFirst()
+                rangeGate.releaseSecond()
+            }
+        )
+
+        // 先放行 missA 首次落盘桶 2。
+        rangeGate.releaseFirst()
+        let maybeURLA = try await missA.value
+        let urlA = try XCTUnwrap(maybeURLA)
+        defer { LiveTimeline.discardShared(urlA) }
+        XCTAssertEqual(try Data(contentsOf: urlA), clipPayload2)
+        let key2 = VideoSegmentCacheKey.motionClipKey(hash: hash2, offset: 4096, length: Int64(clipPayload2.count), ext: "mp4")
+        XCTAssertNotNil(cache.existingFileURL(bucket: .large1440, key: key2), "missA 完成后桶 2 必须已存在目标文件")
+
+        // 并发读者读桶 2 的同时放行 missB，触发 writeBucket2Atomically 的 replaceItemAt 覆盖分支。
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    let readURL = try await tlReplace.motionClipFile(item2)
+                    let unwrapped = try XCTUnwrap(readURL)
+                    defer { LiveTimeline.discardShared(unwrapped) }
+                    XCTAssertEqual(try Data(contentsOf: unwrapped), clipPayload2)
+                }
+            }
+            group.addTask {
+                rangeGate.releaseSecond()
+                let urlB = try await missB.value
+                let unwrapped = try XCTUnwrap(urlB)
+                defer { LiveTimeline.discardShared(unwrapped) }
+                XCTAssertEqual(try Data(contentsOf: unwrapped), clipPayload2)
+            }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(rangeGate.fetchCount, 2, "replaceItemAt 原子替换期间并发读者必须全部命中桶 2 缓存，零 ENOENT 回退远端")
+        let cachedFinalURL = try XCTUnwrap(cache.existingFileURL(bucket: .large1440, key: key2))
+        XCTAssertEqual(try Data(contentsOf: cachedFinalURL), clipPayload2)
     }
 
     /// 追评 4784929418 & PRRT_kwDOTiNAK86_J-EP：
@@ -3163,6 +3431,143 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertFalse(controller.isMuted, "同条视频切网恢复继续保留用户已开的静音状态")
     }
 
+    /// 阻断 #1（CodeRabbit 4785448738 on 4783843618）：
+    /// 真实 `offset == 0` iPhone Live Photo 通过 `LiveTimeline.original` + `LiveTimeline.motionClipFile` 合成期间快速取消并立即重播：
+    /// - 每次 `LiveTimeline.original` 对非视频照片产出独立 `shareDir` 文件路径（`stillURL1 != stillURL2`）；
+    /// - 旧代次取消清理只删除旧代次自己的 `localStillURL` / `localClipURL`，绝不误删新代次正在使用的静图文件；
+    /// - 新代次合成与播放完整成功；最终 `stop()` 后 `shareDir` 零残留。
+    @MainActor
+    func test_live_photo_offset_zero_cancel_and_replay_isolates_still_files_and_cleans_share_dir() async throws {
+        LiveTimeline.clearShareDir()
+        let stillBytes = Data([0xFF, 0xD8, 0xFF, 0xE0]) + Data(repeating: 0x41, count: 1024)
+        let movBytes = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8)) + Data(repeating: 0x52, count: 1024)
+        let stillHash = String(repeating: "8a", count: 32)
+        let movHash = String(repeating: "8b", count: 32)
+
+        struct TicketTransport: CtrlTransport {
+            func call(method: String, paramsJSON: Data, timeoutMs: UInt64?) async throws -> Data {
+                let req = try JSONDecoder().decode(BlobTicketRequest.self, from: paramsJSON)
+                let result = try JSONValue.parse(Data(#"{"ticket":"\#(req.hash)"}"#.utf8))
+                return try ProtoJSON.encode(Resp(id: "1", ok: true, result: result))
+            }
+        }
+
+        final class GatedLivePhotoViewing: LivePhotoViewing, @unchecked Sendable {
+            private let lock = NSLock()
+            private var callCount = 0
+            private var _calls: [(still: URL, clip: URL)] = []
+            private let entered1Cont: AsyncStream<Void>.Continuation
+            let entered1: AsyncStream<Void>
+            private let release1Sem = DispatchSemaphore(value: 0)
+            let token1 = NSObject()
+            let token2 = NSObject()
+
+            init() {
+                var c: AsyncStream<Void>.Continuation!
+                self.entered1 = AsyncStream<Void> { c = $0 }
+                self.entered1Cont = c
+            }
+
+            var calls: [(still: URL, clip: URL)] { lock.withLock { _calls } }
+            func release1() { release1Sem.signal() }
+
+            @MainActor
+            func synthesizeLivePhoto(stillImageURL: URL, pairedVideoURL: URL, placeholderImage: UIImage?) async -> AnyObject? {
+                let n = lock.withLock { () -> Int in
+                    callCount += 1
+                    _calls.append((still: stillImageURL, clip: pairedVideoURL))
+                    return callCount
+                }
+                if n == 1 {
+                    entered1Cont.yield()
+                    entered1Cont.finish()
+                    await Task.detached(priority: .userInitiated) { self.release1Sem.wait() }.value
+                    return token1
+                }
+                return token2
+            }
+
+            @MainActor
+            func makeLivePhotoView(livePhoto: AnyObject, muted: Bool, onEnded: @escaping () -> Void) -> AnyView {
+                AnyView(Color.clear)
+            }
+        }
+
+        let cache = ThreeBucketCache(
+            cachesRoot: tmpDir.appendingPathComponent("offset-zero-replay-b2", isDirectory: true),
+            availableBytes: { 10 * 1024 * 1024 * 1024 }
+        )
+        let client = ProtoClient(transport: TicketTransport())
+        let tl = LiveTimeline(
+            client: { client },
+            myNodeId: { nil },
+            fetchBlob: { ticket, dest, progress in
+                let data = ticket == stillHash ? stillBytes : movBytes
+                try data.write(to: dest, options: .atomic)
+                progress(UInt64(data.count))
+                return ticket
+            },
+            logger: OSLogger(),
+            localOriginals: nil,
+            diskCache: cache
+        )
+        let item = TimelineItem(
+            id: stillHash,
+            takenAt: Date(),
+            isVideo: false,
+            width: 4032,
+            height: 3024,
+            bytes: Int64(stillBytes.count),
+            isMine: false,
+            motionClip: LivePhotoMotionClipRef(blobHash: movHash, offset: 0, length: Int64(movBytes.count), kind: "live_photo")
+        )
+        let viewing = GatedLivePhotoViewing()
+        let liveModel = LivePhotoPlaybackModel(item: item, timeline: tl, livePhotoViewing: viewing)
+
+        // 1. 发起第 1 次真实 offset == 0 播放，卡在 synthesizeLivePhoto（此时已拿回 clipURL1 与 stillURL1）。
+        let play1 = Task { await liveModel.playAndWait(stillImage: nil, muted: true) }
+        try await awaitBoundedEvent(
+            stream: viewing.entered1,
+            message: "第 1 次 offset == 0 Live Photo 播放未按时进入 synthesizeLivePhoto",
+            onTimeout: {
+                play1.cancel()
+                viewing.release1()
+            }
+        )
+
+        // 2. 取消第 1 次并立即重播第 2 次：真实走 LiveTimeline.original + motionClipFile + synthesizeLivePhoto。
+        await liveModel.playAndWait(stillImage: nil, muted: true)
+        XCTAssertEqual(liveModel.phase, .playingSynthesized, "第 2 次播放必须成功进入原生实况合成播放态")
+        XCTAssertTrue(liveModel.synthesizedLivePhoto === viewing.token2)
+
+        let recorded = viewing.calls
+        XCTAssertEqual(recorded.count, 2)
+        let stillURL1 = recorded[0].still
+        let clipURL1 = recorded[0].clip
+        let stillURL2 = recorded[1].still
+        let clipURL2 = recorded[1].clip
+        XCTAssertNotEqual(stillURL1, stillURL2, "LiveTimeline.original 对非视频照片每次必须产出独立 shareDir 文件名，防止跨代次互删")
+        XCTAssertNotEqual(clipURL1, clipURL2)
+
+        // 3. 放行旧代次退出触发 cleanupLocalIfUncommitted -> discardShared(stillURL1/clipURL1)：
+        //    必须仅删旧代次文件，新代次静图与伴随视频文件必须完好存活且字节完整。
+        viewing.release1()
+        await play1.value
+        XCTAssertEqual(liveModel.phase, .playingSynthesized, "旧代次退出绝不能中断新代次播放")
+        XCTAssertTrue(liveModel.synthesizedLivePhoto === viewing.token2)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stillURL1.path), "旧代次取消清理必须删除旧代次静图文件")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: clipURL1.path), "旧代次取消清理必须删除旧代次视频片段文件")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stillURL2.path), "新代次正在使用的静图文件绝不能被旧代次误删")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clipURL2.path), "新代次正在使用的视频片段文件绝不能被旧代次误删")
+        XCTAssertEqual(try Data(contentsOf: stillURL2), stillBytes)
+        XCTAssertEqual(try Data(contentsOf: clipURL2), movBytes)
+
+        // 4. 最终关闭播放：shareDir 必须清理干净零残留。
+        liveModel.stop()
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: LiveTimeline.shareDir.path)) ?? []
+        XCTAssertEqual(leftovers, [], "关闭实况播放后 shareDir 必须完全清零无残留")
+    }
+
     // MARK: - Helpers
 }
 
@@ -3247,6 +3652,7 @@ private final class LockedBool: @unchecked Sendable {
 
 private final class SpyRemoteVideoRangeStreamOpener: RemoteVideoRangeStreamOpening, @unchecked Sendable {
     let payload: Data
+    let onRead: (@Sendable (UInt64) -> Void)?
     private let lock = NSLock()
     private var _openCount = 0
     private var _readCount = 0
@@ -3255,7 +3661,10 @@ private final class SpyRemoteVideoRangeStreamOpener: RemoteVideoRangeStreamOpeni
     private var _reads: [(UInt64, UInt64)] = []
     private var _declaredSizes: [Int64] = []
 
-    init(payload: Data) { self.payload = payload }
+    init(payload: Data, onRead: (@Sendable (UInt64) -> Void)? = nil) {
+        self.payload = payload
+        self.onRead = onRead
+    }
 
     var openCount: Int { lock.withLock { _openCount } }
     var totalReadCount: Int { lock.withLock { _readCount } }
@@ -3285,6 +3694,7 @@ private final class SpyRemoteVideoRangeStreamOpener: RemoteVideoRangeStreamOpeni
         }
 
         func readRange(offset: UInt64, length: UInt64) throws -> Data {
+            owner.onRead?(offset)
             owner.lock.withLock {
                 owner._readCount += 1
                 owner._reads.append((offset, length))

@@ -302,9 +302,10 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return Self.completeCached(item, in: Self.videoCacheDir)
     }
 
-    /// 照片即用即清（`tmp/ppass-share/`）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
+    /// 照片即用即清（`tmp/ppass-share/`，每次导出独立文件名避免并发播放/保存/分享互删）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
-        try await fetchOriginal(item, filenameStem: item.id, progress: progress)
+        let stem = item.isVideo ? item.id : "\(item.id)-\(UUID().uuidString)"
+        return try await fetchOriginal(item, filenameStem: stem, progress: progress)
     }
 
     private func fetchOriginal(
