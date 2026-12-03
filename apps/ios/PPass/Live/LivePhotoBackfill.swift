@@ -163,6 +163,124 @@ struct PhotoKitLivePhotoChecker: LivePhotoAssetChecking {
     }
 }
 
+/// 主图 `FlowEngine` 与 Live Photo 伴随回填共用单租约 `NativeProvider` 的交接互斥门控：
+/// - 伴随回填进入 `serve` / `setActive` / `pause` 前必须非阻塞取得回填槽位；
+/// - 主引擎进入 `serve` 时若回填正持有槽位，立即触发回填取消并等待回填完成 `pause` 释放槽位后主引擎才进入 `serve`；
+/// - 回填永不阻塞等待主引擎，主引擎仅等待回填的本地同步 `pause` 收尾，不存在环形等待或死锁风险。
+final class ProviderLeaseCoordinator: @unchecked Sendable {
+    private let lock = NSLock()
+    private let isEngineBusy: @Sendable () -> Bool
+    private var primaryActive = false
+    private var primaryWaiters = 0
+    private var backfillActive = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var onPrimaryPreempt: (@Sendable () -> Void)?
+
+    init(isEngineBusy: @escaping @Sendable () -> Bool = { false }) {
+        self.isEngineBusy = isEngineBusy
+    }
+
+    func setOnPrimaryPreempt(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { onPrimaryPreempt = handler }
+    }
+
+    var isPrimaryPreempting: Bool {
+        lock.withLock { primaryActive || primaryWaiters > 0 || isEngineBusy() }
+    }
+
+    func tryAcquireForBackfill() -> Bool {
+        lock.withLock {
+            if primaryActive || primaryWaiters > 0 || backfillActive || isEngineBusy() {
+                return false
+            }
+            backfillActive = true
+            return true
+        }
+    }
+
+    func releaseBackfill() {
+        let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
+            guard backfillActive else { return [] }
+            backfillActive = false
+            let current = waiters
+            waiters.removeAll()
+            return current
+        }
+        for cont in toResume {
+            cont.resume()
+        }
+    }
+
+    func acquireForPrimary() async {
+        let (needWait, preempt): (Bool, (@Sendable () -> Void)?) = lock.withLock {
+            if !backfillActive {
+                primaryActive = true
+                return (false, nil)
+            }
+            primaryWaiters += 1
+            return (true, onPrimaryPreempt)
+        }
+        guard needWait else { return }
+        preempt?()
+        while true {
+            let acquired: Bool = lock.withLock {
+                if !backfillActive {
+                    primaryWaiters = max(primaryWaiters - 1, 0)
+                    primaryActive = true
+                    return true
+                }
+                return false
+            }
+            if acquired { return }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let resumeImmediately: Bool = lock.withLock {
+                    if !backfillActive { return true }
+                    waiters.append(cont)
+                    return false
+                }
+                if resumeImmediately {
+                    cont.resume()
+                }
+            }
+        }
+    }
+
+    func releasePrimary() {
+        lock.withLock { primaryActive = false }
+    }
+}
+
+/// 主图 `FlowEngine` 使用的 `BlobProvider` 协调包装：进入 `serve` 前经 `ProviderLeaseCoordinator`
+/// 触发并等待在途伴随回填完成 `pause` 收尾，保证单租约 `NativeProvider` 零并发 `serve` 重叠。
+struct PrimaryCoordinatedBlobProvider: BlobProvider {
+    let inner: any BlobProvider
+    let coordinator: ProviderLeaseCoordinator
+
+    func serve(_ lease: ProviderLease) async throws -> String {
+        await coordinator.acquireForPrimary()
+        do {
+            return try await inner.serve(lease)
+        } catch {
+            coordinator.releasePrimary()
+            throw error
+        }
+    }
+
+    func transferStatus() -> PPassCore.TransferStatus {
+        inner.transferStatus()
+    }
+
+    func pause(_ lease: ProviderLease) {
+        inner.pause(lease)
+        coordinator.releasePrimary()
+    }
+
+    func releaseRetention(_ lease: ProviderLease) {
+        inner.releaseRetention(lease)
+        coordinator.releasePrimary()
+    }
+}
+
 /// #2264: Live Photo 配对 `.MOV` 生产上传器（复用原生 `Provider` + `flow.offer` 通道）：
 /// - 握手校验桌面支持 `livephoto.v1`（老桌面不传且不误标完成/失败）；
 /// - 使用独立 `queue_sequence` 命名空间（`1 << 46 + order.id`）与 `companion-<id>` 租约，绝不与主图或手选序列冲突；
@@ -180,7 +298,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private let blobProvider: any BlobProvider
     private let desktop: any FlowDesktop
     private let currentPairingId: @Sendable () -> String?
-    private let isEngineBusy: @Sendable () -> Bool
+    private let leaseCoordinator: ProviderLeaseCoordinator
     private let pairingLoss: PairingLoss
     private let logger: CoreLogger
     private let sleepMs: @Sendable (Int64) async throws -> Void
@@ -196,6 +314,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         desktop: any FlowDesktop,
         currentPairingId: @escaping @Sendable () -> String?,
         isEngineBusy: @escaping @Sendable () -> Bool = { false },
+        leaseCoordinator: ProviderLeaseCoordinator? = nil,
         pairingLoss: PairingLoss = PairingLoss(),
         logger: CoreLogger = NoopLogger(),
         pollIntervalMs: Int64 = FlowCompanionClipUploader.defaultPollIntervalMs,
@@ -207,7 +326,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         self.blobProvider = blobProvider
         self.desktop = desktop
         self.currentPairingId = currentPairingId
-        self.isEngineBusy = isEngineBusy
+        self.leaseCoordinator = leaseCoordinator ?? ProviderLeaseCoordinator(isEngineBusy: isEngineBusy)
         self.pairingLoss = pairingLoss
         self.logger = logger
         self.pollIntervalMs = max(pollIntervalMs, 1)
@@ -237,7 +356,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         guard let pairingId = currentPairingId(), !pairingId.isEmpty else {
             return .networkUnavailable
         }
-        if isEngineBusy() {
+        if leaseCoordinator.isPrimaryPreempting {
             return .networkUnavailable
         }
         guard LiveTimeline.isContentHash(companionHash), LiveTimeline.isContentHash(order.primaryHash) else {
@@ -255,7 +374,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return .networkUnavailable
         }
 
-        if Task.isCancelled || isEngineBusy() { return .networkUnavailable }
+        if Task.isCancelled || leaseCoordinator.isPrimaryPreempting { return .networkUnavailable }
 
         // 2. 通过 Rust Provider FFI 导入临时 MOV 并核对 BLAKE3 哈希与字节数。
         let imported: (hash: String, sizeBytes: Int64)
@@ -274,16 +393,27 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return .failed("imported companion hash mismatch")
         }
 
-        // 导入等待期间主 FlowEngine 可能已抢占单租约 NativeProvider，serve 前必须重检。
-        if Task.isCancelled || isEngineBusy() { return .networkUnavailable }
+        // 3. 在进入单租约 NativeProvider serve 前原子取得交接门控，彻底消除与主 FlowEngine 的 TOCTOU 竞态。
+        if Task.isCancelled || !leaseCoordinator.tryAcquireForBackfill() {
+            return .networkUnavailable
+        }
 
         let seq = Self.queueSequence(for: order.id)
         let leaseToken = Self.leaseToken(for: order.id)
         let lease = ProviderLease(orderId: seq, leaseToken: leaseToken, contentHash: imported.hash)
+        var leaseStarted = false
+        var leaseSettled = false
+        defer {
+            if leaseStarted && !leaseSettled {
+                blobProvider.pause(lease)
+            }
+            leaseCoordinator.releaseBackfill()
+        }
 
         let ticket: String
         do {
             ticket = try await blobProvider.serve(lease)
+            leaseStarted = true
         } catch is CancellationError {
             return .networkUnavailable
         } catch let failure as ProviderFailure {
@@ -298,8 +428,9 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return .networkUnavailable
         }
 
-        if Task.isCancelled || isEngineBusy() {
+        if Task.isCancelled || leaseCoordinator.isPrimaryPreempting {
             blobProvider.pause(lease)
+            leaseSettled = true
             return .networkUnavailable
         }
 
@@ -332,14 +463,19 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         do {
             let reply = try await desktop.offer(fetch)
             if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+                leaseSettled = true
                 return done
             }
-            return try await pollUntilSettled(fetch: fetch, tuple: tuple, lease: lease, pairingId: pairingId)
+            let polled = try await pollUntilSettled(fetch: fetch, tuple: tuple, lease: lease, pairingId: pairingId)
+            leaseSettled = true
+            return polled
         } catch is CancellationError {
+            leaseSettled = true
             await suspendAfterCancel(tuple: tuple, lease: lease)
             return .networkUnavailable
         } catch let rejected as DesktopRejected {
             blobProvider.pause(lease)
+            leaseSettled = true
             pairingLoss.record(pairingId: pairingId, failure: rejected)
             if rejected.reasonClass == .itemFailure {
                 return .failed("desktop rejected companion: \(rejected.reason)")
@@ -347,10 +483,12 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return .networkUnavailable
         } catch {
             if Task.isCancelled {
+                leaseSettled = true
                 await suspendAfterCancel(tuple: tuple, lease: lease)
                 return .networkUnavailable
             }
             blobProvider.pause(lease)
+            leaseSettled = true
             logger.log("live-backfill: companion offer/poll error: \(error)")
             return .networkUnavailable
         }
@@ -409,7 +547,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
 
         while true {
             try Task.checkCancellation()
-            if currentPairingId() != pairingId || isEngineBusy() {
+            if currentPairingId() != pairingId || leaseCoordinator.isPrimaryPreempting {
                 blobProvider.pause(lease)
                 return .networkUnavailable
             }
@@ -442,7 +580,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
 
             try await sleepMs(pollIntervalMs)
             try Task.checkCancellation()
-            if currentPairingId() != pairingId || isEngineBusy() {
+            if currentPairingId() != pairingId || leaseCoordinator.isPrimaryPreempting {
                 blobProvider.pause(lease)
                 return .networkUnavailable
             }
@@ -454,7 +592,9 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     }
 
     private func suspendAfterCancel(tuple: FlowTupleRef, lease: ProviderLease) async {
+        // 先同步 pause 释放本机 NativeProvider 租约并立刻交还门控给主引擎，再在后台发远端 flow.suspend。
         blobProvider.pause(lease)
+        leaseCoordinator.releaseBackfill()
         let desktop = self.desktop
         _ = await Task.detached(priority: .utility) {
             try? await desktop.suspendFetch(tuple)
@@ -486,6 +626,9 @@ actor LivePhotoBackfillCoordinator {
     private let isEngineBusy: @Sendable () -> Bool
     private let logger: CoreLogger
     private var activeTask: Task<LivePhotoBackfillRunResult, Never>?
+    private var activeTaskGeneration: UInt64 = 0
+
+    var hasActiveTask: Bool { activeTask != nil }
 
     init(
         store: OrderStore,
@@ -530,18 +673,23 @@ actor LivePhotoBackfillCoordinator {
         if let activeTask {
             return await activeTask.value
         }
+        activeTaskGeneration &+= 1
+        let myGeneration = activeTaskGeneration
         let task = Task { [weak self] () -> LivePhotoBackfillRunResult in
             guard let self else { return .empty }
             return await self.executeBatch(isForeground: isForeground)
         }
         activeTask = task
         let result = await task.value
-        activeTask = nil
+        if activeTaskGeneration == myGeneration {
+            activeTask = nil
+        }
         return result
     }
 
     /// 用户手动暂停或关掉自动备份时调用，立即中止在途回填。
     func cancelForUserStop() {
+        activeTaskGeneration &+= 1
         activeTask?.cancel()
         activeTask = nil
     }

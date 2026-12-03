@@ -90,19 +90,73 @@ extension ControlPlane {
     }
 }
 
-/// `#2270` Rust `VideoRangeStream` 的 Swift 生产封装：
-/// - 每条并发 `readRange` 绑定独立 `RangeReadToken` / `FetchCancel`，同会话并发分片读取互不抢占；
-/// - `cancelInFlight()`（seek / 切后台 / 停止）与 `shutdown()` 统一取消所有在飞读取并幂等释放底层连接。
-final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked Sendable {
-    let totalSize: UInt64
+/// 抽象底层 FFI `VideoRangeStream`（生产 = `PPassTransport.VideoRangeStream`；
+/// 单测可注入忠实复刻 Rust 抢占式 `read_range` 语义的替身直接验证 `FfiVideoRangeStreamHandle` FIFO 串行调度）。
+protocol RawVideoRangeStream: AnyObject, Sendable {
+    func totalSize() -> UInt64
+    func readRange(offset: UInt64, len: UInt64, token: RangeReadToken) throws -> Data
+    func shutdown()
+}
+
+private final class LiveRawVideoRangeStream: RawVideoRangeStream, @unchecked Sendable {
     private let stream: PPassTransport.VideoRangeStream
-    private let lock = NSLock()
-    private var activeReads: [ObjectIdentifier: RangeReadToken] = [:]
-    private var closed = false
 
     init(stream: PPassTransport.VideoRangeStream) {
         self.stream = stream
-        self.totalSize = stream.totalSize()
+    }
+
+    func totalSize() -> UInt64 {
+        stream.totalSize()
+    }
+
+    func readRange(offset: UInt64, len: UInt64, token: RangeReadToken) throws -> Data {
+        let cancel = FetchCancel()
+        defer { token.unbind() }
+        guard token.bind({ cancel.cancel() }) else {
+            throw CancellationError()
+        }
+        return try stream.readRange(offset: offset, len: len, cancel: cancel)
+    }
+
+    func shutdown() {
+        stream.shutdown()
+    }
+}
+
+/// `#2270` Rust `VideoRangeStream` 的 Swift 生产封装：
+/// - Rust `VideoRangeStream::read_range` 对重叠调用采用抢占式取消；因此本句柄对底层 FFI 读取按 FIFO 严格串行化
+///   （保证底层原始并发度严格 `<= 1`），防止同会话内并发未缓存分片读取互相抢占导致播放中断；
+/// - 每条请求持有独立 `RangeReadToken`：取消排队中请求仅立即中止该排队请求，绝不误杀正在执行的读取；
+///   取消正在执行的请求仅取消当次 FFI 读取（Rust 侧流保持健康可继续服务后续排队读取）；
+/// - `cancelInFlight()`（seek / 切后台 / 停止）与 `shutdown()` 统一取消当前与排队中的所有读取并幂等释放底层连接。
+final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked Sendable {
+    private final class QueueEntry {
+        let token: RangeReadToken
+        let gate = DispatchSemaphore(value: 0)
+        var isRunning = false
+        var removed = false
+
+        init(token: RangeReadToken) {
+            self.token = token
+        }
+    }
+
+    let totalSize: UInt64
+    private let rawStream: any RawVideoRangeStream
+    private let onEnqueued: (@Sendable () -> Void)?
+    private let lock = NSLock()
+    private var runningEntry: QueueEntry?
+    private var waitQueue: [QueueEntry] = []
+    private var closed = false
+
+    convenience init(stream: PPassTransport.VideoRangeStream) {
+        self.init(rawStream: LiveRawVideoRangeStream(stream: stream))
+    }
+
+    init(rawStream: any RawVideoRangeStream, onEnqueued: (@Sendable () -> Void)? = nil) {
+        self.rawStream = rawStream
+        self.onEnqueued = onEnqueued
+        self.totalSize = rawStream.totalSize()
     }
 
     func readRange(offset: UInt64, length: UInt64) throws -> Data {
@@ -110,25 +164,64 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
     }
 
     func readRange(offset: UInt64, length: UInt64, token: RangeReadToken) throws -> Data {
-        let key = ObjectIdentifier(token)
-        let shouldAbort: Bool = lock.withLock {
-            if closed || token.isCancelled { return true }
-            activeReads[key] = token
+        let entry = QueueEntry(token: token)
+        let enteredRunning: Bool? = lock.withLock {
+            if closed || token.isCancelled { return nil }
+            if runningEntry == nil {
+                entry.isRunning = true
+                runningEntry = entry
+                return true
+            }
+            waitQueue.append(entry)
             return false
         }
-        if shouldAbort { throw CancellationError() }
-
-        let cancel = FetchCancel()
-        defer {
-            token.unbind()
-            lock.withLock { _ = activeReads.removeValue(forKey: key) }
+        guard let startedImmediately = enteredRunning else {
+            throw CancellationError()
         }
-        guard token.bind({ cancel.cancel() }) else {
+
+        if !startedImmediately {
+            let bound = token.bind { [weak self] in
+                guard let self else { return }
+                let shouldSignal: Bool = self.lock.withLock {
+                    guard !entry.isRunning, !entry.removed else { return false }
+                    entry.removed = true
+                    self.waitQueue.removeAll { $0 === entry }
+                    return true
+                }
+                if shouldSignal {
+                    entry.gate.signal()
+                }
+            }
+            if !bound {
+                let needsAdvance: Bool = lock.withLock {
+                    if entry.isRunning { return true }
+                    if !entry.removed {
+                        entry.removed = true
+                        waitQueue.removeAll { $0 === entry }
+                    }
+                    return false
+                }
+                if needsAdvance {
+                    advanceQueue(finishing: entry)
+                }
+                throw CancellationError()
+            }
+            onEnqueued?()
+            entry.gate.wait()
+            token.unbind()
+            let promoted: Bool = lock.withLock { entry.isRunning }
+            guard promoted else {
+                throw CancellationError()
+            }
+        }
+
+        defer { advanceQueue(finishing: entry) }
+        if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
             throw CancellationError()
         }
 
         do {
-            return try stream.readRange(offset: offset, len: length, cancel: cancel)
+            return try rawStream.readRange(offset: offset, len: length, token: token)
         } catch {
             if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
                 throw CancellationError()
@@ -137,11 +230,35 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
         }
     }
 
+    private func advanceQueue(finishing entry: QueueEntry) {
+        let nextToRun: QueueEntry? = lock.withLock {
+            guard runningEntry === entry else { return nil }
+            entry.isRunning = false
+            while !waitQueue.isEmpty {
+                let candidate = waitQueue.removeFirst()
+                if candidate.removed || closed || candidate.token.isCancelled {
+                    if !candidate.removed {
+                        candidate.removed = true
+                        candidate.gate.signal()
+                    }
+                    continue
+                }
+                candidate.isRunning = true
+                runningEntry = candidate
+                return candidate
+            }
+            runningEntry = nil
+            return nil
+        }
+        nextToRun?.gate.signal()
+    }
+
     func cancelInFlight() {
         let tokens: [RangeReadToken] = lock.withLock {
-            let current = Array(activeReads.values)
-            activeReads.removeAll()
-            return current
+            var all: [RangeReadToken] = []
+            if let runningEntry { all.append(runningEntry.token) }
+            all.append(contentsOf: waitQueue.map(\.token))
+            return all
         }
         for token in tokens {
             token.cancel()
@@ -152,17 +269,18 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
         let (shouldShutdown, tokens): (Bool, [RangeReadToken]) = lock.withLock {
             if closed { return (false, []) }
             closed = true
-            let current = Array(activeReads.values)
-            activeReads.removeAll()
-            return (true, current)
+            var all: [RangeReadToken] = []
+            if let runningEntry { all.append(runningEntry.token) }
+            all.append(contentsOf: waitQueue.map(\.token))
+            return (true, all)
         }
         for token in tokens {
             token.cancel()
         }
         guard shouldShutdown else { return }
-        let stream = self.stream
+        let rawStream = self.rawStream
         Task.detached(priority: .utility) {
-            stream.shutdown()
+            rawStream.shutdown()
         }
     }
 
@@ -316,40 +434,37 @@ final class BucketCachedVideoRangeReader: VideoByteRangeReading, @unchecked Send
     }
 
     func close() {
-        let keysToRelease: [String] = lock.withLock {
-            if closed { return [] }
+        // 统一单向锁序（reader.lock -> cache.lock；ThreeBucketCache 内部无回调重入 reader），
+        // 杜绝 protect/unprotect 与 close 交错导致桶 3 保护计数永久泄漏。
+        let didClose: Bool = lock.withLock {
+            if closed { return false }
             closed = true
             let current = protectedSegmentKeys
             protectedSegmentKeys.removeAll()
-            return current
+            for key in current {
+                cache.unprotect(prefix: key)
+            }
+            return true
         }
+        guard didClose else { return }
         handle.cancelInFlight()
         handle.shutdown()
-        for key in keysToRelease {
-            cache.unprotect(prefix: key)
-        }
     }
 
     private func protectSegmentKey(_ segKey: String) {
-        let (shouldProtect, evictedKeys): (Bool, [String]) = lock.withLock {
-            if closed { return (false, []) }
+        lock.withLock {
+            if closed { return }
             if let existing = protectedSegmentKeys.firstIndex(of: segKey) {
                 protectedSegmentKeys.remove(at: existing)
                 protectedSegmentKeys.append(segKey)
-                return (false, [])
+                return
             }
             protectedSegmentKeys.append(segKey)
-            var evicted: [String] = []
-            while protectedSegmentKeys.count > maxProtectedSegments {
-                evicted.append(protectedSegmentKeys.removeFirst())
-            }
-            return (true, evicted)
-        }
-        if shouldProtect {
             cache.protect(prefix: segKey)
-        }
-        for evicted in evictedKeys {
-            cache.unprotect(prefix: evicted)
+            while protectedSegmentKeys.count > maxProtectedSegments {
+                let evicted = protectedSegmentKeys.removeFirst()
+                cache.unprotect(prefix: evicted)
+            }
         }
     }
 

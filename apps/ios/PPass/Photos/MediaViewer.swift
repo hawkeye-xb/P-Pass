@@ -611,7 +611,10 @@ final class LivePhotoPlaybackModel: ObservableObject {
             //    - offset == 0（iPhone 实况双文件）：拿配对 MOV 并配合 PHLivePhotoView 合成原生实况回放；
             //    - offset > 0（Android 嵌入式动态照片，#2265 决策 D1）：仅走 Range 直拉片段入桶 2，绝不下载整份宿主原图。
             if let clipURL = try await timeline.motionClipFile(item) {
-                try Task.checkCancellation()
+                if Task.isCancelled {
+                    LiveTimeline.discardShared(clipURL)
+                    throw CancellationError()
+                }
                 tempClipURL = clipURL
                 if clip.offset == 0, let stillURL = try? await timeline.original(item, progress: { _ in }) {
                     if Task.isCancelled {
@@ -647,7 +650,11 @@ final class LivePhotoPlaybackModel: ObservableObject {
                 kind: clip.kind
             )
             if let session = try await rangeLoopback.openSession(target: target) {
-                try Task.checkCancellation()
+                if Task.isCancelled {
+                    session.cancelInFlight()
+                    session.close()
+                    throw CancellationError()
+                }
                 let asset = AVURLAsset(url: session.playbackURL)
                 if let delegate = session.resourceLoaderDelegate {
                     asset.resourceLoader.setDelegate(delegate, queue: loaderQueue)

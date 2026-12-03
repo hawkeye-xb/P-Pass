@@ -49,6 +49,7 @@ final class LiveBackend: @unchecked Sendable {
     let network = NetworkState()
     let engineModel: LiveEngineModel
     let mediaWatcher: MediaChangeWatcher
+    let providerLeaseCoordinator: ProviderLeaseCoordinator
     let livePhotoBackfill: LivePhotoBackfillCoordinator
     private(set) var rejectedCleanup: RejectedPairingCleanup!
     private let timelineLock = NSLock()
@@ -245,7 +246,14 @@ final class LiveBackend: @unchecked Sendable {
             },
             resolver: sourceAlbumResolver
         )
-        let delivery = FlowDeliveryPort(provider: FfiBlobProvider(provider: provider), currentPairingId: pairingId, desktop: offerDesktop,
+        let window = self.window
+        let leaseCoordinator = ProviderLeaseCoordinator(isEngineBusy: { window.isHeld() })
+        providerLeaseCoordinator = leaseCoordinator
+        let primaryProvider = PrimaryCoordinatedBlobProvider(
+            inner: FfiBlobProvider(provider: provider),
+            coordinator: leaseCoordinator
+        )
+        let delivery = FlowDeliveryPort(provider: primaryProvider, currentPairingId: pairingId, desktop: offerDesktop,
                                         push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss)
         let scope: @Sendable () -> Set<String> = {
             do {
@@ -289,13 +297,13 @@ final class LiveBackend: @unchecked Sendable {
         let settingsStore = self.settings
         let netState = self.network
         let pairingRef = self.pairingStore
-        let window = self.window
         let companionUploader = FlowCompanionClipUploader(
             importer: FfiCompanionBlobImporter(provider: provider),
             blobProvider: FfiBlobProvider(provider: provider),
             desktop: desktop,
             currentPairingId: pairingId,
             isEngineBusy: { window.isHeld() },
+            leaseCoordinator: leaseCoordinator,
             pairingLoss: pairingLoss,
             logger: logger
         )
@@ -324,9 +332,12 @@ final class LiveBackend: @unchecked Sendable {
             sourceAlbumResolver: { order in
                 sourceAlbumResolver.resolve(source: nil, bucketId: order.bucketId)
             },
-            isEngineBusy: { window.isHeld() },
+            isEngineBusy: { leaseCoordinator.isPrimaryPreempting },
             logger: logger
         )
+        leaseCoordinator.setOnPrimaryPreempt {
+            Task { await backfill.cancelForUserStop() }
+        }
         livePhotoBackfill = backfill
         engine = FlowEngine(
             store: orders, media: assembled.media,
@@ -724,11 +735,14 @@ final class LiveBackend: @unchecked Sendable {
     func start() {
         let parker = providerParker
         let backfill = livePhotoBackfill
+        let leaseCoordinator = providerLeaseCoordinator
         window.observeLease { held in
             parker.setEngineBusy(held)
             if held {
                 // 主图 FlowEngine 获取执行租约时立即中止在途伴随 MOV 回填，避免抢占单租约 NativeProvider。
                 Task { await backfill.cancelForUserStop() }
+            } else {
+                leaseCoordinator.releasePrimary()
             }
         }
         Task {
