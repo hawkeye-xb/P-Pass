@@ -238,12 +238,19 @@ final class VideoPlaybackModel: ObservableObject {
     @Published private(set) var phase: Phase = .cover
     @Published private(set) var streamAsset: AVURLAsset?
     @Published private(set) var errorKind: VideoPlaybackErrorKind?
+    @Published private(set) var streamGeneration: UInt64 = 0
+    @Published private(set) var resumeAtSeconds: Double?
+
+    var isStreaming: Bool { streamSession != nil }
+
     private let item: TimelineItem
     private let timeline: TimelineSource
     private let rangeLoopback: any VideoRangeLoopbackProviding
     private let loaderQueue = DispatchQueue(label: "com.ppass.ios.video-range-loader")
     private var task: Task<Void, Never>?
     private var streamSession: (any VideoRangeStreamSession)?
+    private var wasStreaming = false
+    private var pendingRecoverySeconds: Double?
 
     init(
         item: TimelineItem,
@@ -260,7 +267,10 @@ final class VideoPlaybackModel: ObservableObject {
         if case .ready = phase { return }
         AppLog.log("viewer video play tapped")
         errorKind = nil
+        resumeAtSeconds = nil
+        pendingRecoverySeconds = nil
         if let cached = timeline.cachedOriginal(item) {
+            wasStreaming = false
             streamAsset = nil
             phase = .ready(cached)
             return
@@ -269,11 +279,22 @@ final class VideoPlaybackModel: ObservableObject {
         task = Task { await startPlayback() }
     }
 
+    /// 供需要确定性等待起播结果的调用方/单测使用（避免任何 sleep 轮询）。
+    func playAndWait() async {
+        play()
+        if let running = task {
+            await running.value
+        }
+    }
+
     func retry() {
         closeStreamSession()
         task?.cancel()
         task = nil
         errorKind = nil
+        resumeAtSeconds = nil
+        pendingRecoverySeconds = nil
+        wasStreaming = false
         phase = .cover
         play()
     }
@@ -283,11 +304,103 @@ final class VideoPlaybackModel: ObservableObject {
         task = nil
         let hadStream = streamSession != nil
         closeStreamSession()
+        wasStreaming = false
+        resumeAtSeconds = nil
+        pendingRecoverySeconds = nil
         if case .fetching = phase {
             phase = .cover
         } else if hadStream, case .ready = phase {
             phase = .cover
         }
+    }
+
+    /// 切后台时记下当前播放秒数并中止在飞分片拉取，回前台时自动重建流并 seek 回原秒数（复用桶 3 分片）。
+    func handleDidEnterBackground(currentSeconds: Double?) {
+        guard isStreaming || (wasStreaming && errorKind == .network) else { return }
+        let saved = Self.sanitizedSeconds(currentSeconds) ?? pendingRecoverySeconds ?? resumeAtSeconds ?? 0
+        pendingRecoverySeconds = saved
+        streamSession?.cancelInFlight()
+        AppLog.log("viewer video backgrounded at \(Int(saved))s; marked for stream recovery")
+    }
+
+    /// 切回前台时若此前处于流式播放或后台期间切网，自动重建 Range 流并 seek 回原秒数。
+    @discardableResult
+    func handleDidBecomeActive() async -> Bool {
+        guard wasStreaming, let targetSeconds = pendingRecoverySeconds else { return false }
+        pendingRecoverySeconds = nil
+        return await recoverStream(resumeAtSeconds: targetSeconds)
+    }
+
+    /// 切网（如 Wi-Fi ↔ 蜂窝或断网恢复）时：前台立即重建流并 seek 回当前秒数；后台先登记待恢复秒数。
+    @discardableResult
+    func handleNetworkChanged(currentSeconds: Double?, isForeground: Bool) async -> Bool {
+        guard isStreaming || (wasStreaming && errorKind == .network) else { return false }
+        let saved = Self.sanitizedSeconds(currentSeconds) ?? pendingRecoverySeconds ?? resumeAtSeconds ?? 0
+        guard isForeground else {
+            pendingRecoverySeconds = saved
+            streamSession?.cancelInFlight()
+            return false
+        }
+        pendingRecoverySeconds = nil
+        return await recoverStream(resumeAtSeconds: saved)
+    }
+
+    /// 重建 Range 流会话：先打开新会话（维持桶 3 活跃保护计数 >= 1 不被淘汰），再关闭旧会话并驱动播放器 seek。
+    @discardableResult
+    func recoverStream(resumeAtSeconds seconds: Double) async -> Bool {
+        task?.cancel()
+        task = nil
+        let clampedSeconds = Self.sanitizedSeconds(seconds) ?? 0
+        let oldSession = streamSession
+        oldSession?.cancelInFlight()
+        errorKind = nil
+        do {
+            let target = VideoRangeStreamTarget.video(hash: item.id, totalBytes: item.bytes ?? 0)
+            guard let newSession = try await rangeLoopback.openSession(target: target) else {
+                oldSession?.close()
+                streamSession = nil
+                streamAsset = nil
+                wasStreaming = false
+                phase = .cover
+                return false
+            }
+            if Task.isCancelled {
+                newSession.cancelInFlight()
+                newSession.close()
+                return false
+            }
+            let asset = AVURLAsset(url: newSession.playbackURL)
+            if let delegate = newSession.resourceLoaderDelegate {
+                asset.resourceLoader.setDelegate(delegate, queue: loaderQueue)
+            }
+            streamSession = newSession
+            streamAsset = asset
+            wasStreaming = true
+            resumeAtSeconds = clampedSeconds
+            streamGeneration &+= 1
+            phase = .ready(newSession.playbackURL)
+            // 新会话已持有桶 3 protect 计数后再释放旧会话，全程不留无保护窗口。
+            oldSession?.close()
+            AppLog.log("viewer video stream recovered at \(Int(clampedSeconds))s (gen=\(streamGeneration))")
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            oldSession?.close()
+            streamSession = nil
+            streamAsset = nil
+            pendingRecoverySeconds = clampedSeconds
+            let kind = VideoPlaybackErrorClassifier.classify(error)
+            errorKind = (kind == .unknown || kind == .cancelled) ? .network : kind
+            AppLog.log("viewer video stream recovery failed: \(LiveTimeline.category(error))")
+            phase = .failed
+            return false
+        }
+    }
+
+    private static func sanitizedSeconds(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return value
     }
 
     private func closeStreamSession() {
@@ -309,6 +422,9 @@ final class VideoPlaybackModel: ObservableObject {
                 }
                 streamSession = session
                 streamAsset = asset
+                wasStreaming = true
+                resumeAtSeconds = nil
+                streamGeneration &+= 1
                 phase = .ready(session.playbackURL)
                 AppLog.log("viewer video loopback stream ready")
                 return
@@ -321,6 +437,7 @@ final class VideoPlaybackModel: ObservableObject {
                 }
             }
             try Task.checkCancellation()
+            wasStreaming = false
             streamAsset = nil
             phase = .ready(url)
             AppLog.log("viewer video fetched, playing")
@@ -399,6 +516,14 @@ final class LivePhotoPlaybackModel: ObservableObject {
         task = Task { await loadAndPlay(stillImage: stillImage) }
     }
 
+    /// 供需要确定性等待实况/动图加载完成的调用方/单测使用（避免任何 sleep 轮询）。
+    func playAndWait(stillImage: UIImage?, muted: Bool = true) async {
+        play(stillImage: stillImage, muted: muted)
+        if let running = task {
+            await running.value
+        }
+    }
+
     func stop(clearNotice: Bool = true) {
         task?.cancel()
         task = nil
@@ -437,11 +562,13 @@ final class LivePhotoPlaybackModel: ObservableObject {
             return
         }
         do {
-            // 1. 优先尝试通过本地/远端提取片段文件，配合 PHLivePhotoView 合成原生实况回放。
+            // 1. 优先尝试通过本地/远端提取片段文件：
+            //    - offset == 0（iPhone 实况双文件）：拿配对 MOV 并配合 PHLivePhotoView 合成原生实况回放；
+            //    - offset > 0（Android 嵌入式动态照片，#2265 决策 D1）：仅走 Range 直拉片段入桶 2，绝不下载整份宿主原图。
             if let clipURL = try await timeline.motionClipFile(item) {
                 try Task.checkCancellation()
                 tempClipURL = clipURL
-                if let stillURL = try? await timeline.original(item, progress: { _ in }) {
+                if clip.offset == 0, let stillURL = try? await timeline.original(item, progress: { _ in }) {
                     if Task.isCancelled {
                         LiveTimeline.discardShared(stillURL)
                         throw CancellationError()
@@ -458,7 +585,7 @@ final class LivePhotoPlaybackModel: ObservableObject {
                         return
                     }
                 }
-                // 无法合成 PHLivePhoto（如嵌入式 Motion Photo MP4 或模拟环境）时，无缝退回静音片段层叠回放。
+                // 无法合成 PHLivePhoto（或 offset > 0 嵌入式 Motion Photo）时，无缝退回静音片段层叠回放。
                 try Task.checkCancellation()
                 clipAsset = AVURLAsset(url: clipURL)
                 phase = .playingClip(clipURL)
@@ -494,6 +621,20 @@ final class LivePhotoPlaybackModel: ObservableObject {
     }
 }
 
+@MainActor
+final class PlaybackPositionRef {
+    var readCurrentSeconds: (() -> Double)?
+    var lastRecordedSeconds: Double = 0
+
+    func currentSeconds() -> Double {
+        if let value = readCurrentSeconds?(), value.isFinite, value >= 0 {
+            lastRecordedSeconds = value
+            return value
+        }
+        return lastRecordedSeconds
+    }
+}
+
 private struct ViewerPage: View {
     let item: TimelineItem
     let timeline: TimelineSource
@@ -501,9 +642,11 @@ private struct ViewerPage: View {
     var active = true
     var onZoom: (Bool) -> Void = { _ in }
     var onShareOriginal: () -> Void = {}
+    @Environment(\.scenePhase) private var scenePhase
     @State private var image: UIImage?
     @State private var photoError: String?
     @State private var photoRejected = false
+    @State private var positionRef = PlaybackPositionRef()
     @StateObject private var video: VideoPlaybackModel
     @StateObject private var livePhoto: LivePhotoPlaybackModel
 
@@ -542,6 +685,23 @@ private struct ViewerPage: View {
                 video.stop()
                 livePhoto.stop()
             }
+        }
+        .onChange(of: scenePhase) { phase in
+            guard item.isVideo, active else { return }
+            switch phase {
+            case .background:
+                video.handleDidEnterBackground(currentSeconds: positionRef.currentSeconds())
+            case .active:
+                Task { _ = await video.handleDidBecomeActive() }
+            default:
+                break
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .ppassNetworkPathChanged)) { _ in
+            guard item.isVideo, active else { return }
+            let isForeground = (scenePhase == .active)
+            let seconds = positionRef.currentSeconds()
+            Task { _ = await video.handleNetworkChanged(currentSeconds: seconds, isForeground: isForeground) }
         }
     }
 
@@ -645,6 +805,9 @@ private struct ViewerPage: View {
                 asset: video.streamAsset,
                 itemId: item.id,
                 active: active,
+                streamGeneration: video.streamGeneration,
+                resumeAtSeconds: video.resumeAtSeconds,
+                positionRef: positionRef,
                 onRetry: video.retry,
                 onShareOriginal: onShareOriginal
             )
@@ -712,19 +875,30 @@ struct VideoCover: View {
     }
 }
 
-/// #156 / #847: 视频播放器状态控制器（强默认静音 + 错误分类 + 防卡死转圈）。
+/// #156 / #847: 视频播放器状态控制器（强默认静音 + 错误分类 + 防卡死转圈 + 断流/回前台续播 seek）。
 @MainActor
 final class InlineVideoPlayerController: ObservableObject {
     @Published private(set) var player: AVPlayer?
     @Published private(set) var isMuted: Bool = true
     @Published private(set) var isBuffering: Bool = false
     @Published private(set) var playbackFailure: VideoPlaybackErrorKind?
+    private(set) var lastSeekedSeconds: Double?
 
     private var loadedSignature: String?
+    private var loadedItemId: String?
+    private var loadedStreamGeneration: UInt64 = 0
+    private var pendingSeekSeconds: Double?
     private var statusCancellable: AnyCancellable?
     private var timeControlCancellable: AnyCancellable?
     private var muteCancellable: AnyCancellable?
     private var failedObserver: NSObjectProtocol?
+
+    var currentPlaybackSeconds: Double {
+        if let time = player?.currentTime(), time.isValid, !time.isIndefinite, time.seconds.isFinite, time.seconds >= 0 {
+            return time.seconds
+        }
+        return pendingSeekSeconds ?? lastSeekedSeconds ?? 0
+    }
 
     deinit {
         if let failedObserver {
@@ -732,9 +906,17 @@ final class InlineVideoPlayerController: ObservableObject {
         }
     }
 
-    func prepare(url: URL, asset: AVURLAsset?, itemId: String, active: Bool) {
-        let sig = "\(itemId)|\(url.absoluteString)|\(asset.map { ObjectIdentifier($0).hashValue } ?? 0)"
+    func prepare(
+        url: URL,
+        asset: AVURLAsset?,
+        itemId: String,
+        active: Bool,
+        streamGeneration: UInt64 = 0,
+        resumeAtSeconds: Double? = nil
+    ) {
+        let sig = "\(itemId)|\(url.absoluteString)|\(asset.map { ObjectIdentifier($0).hashValue } ?? 0)|gen=\(streamGeneration)"
         let itemChanged = loadedSignature != sig
+        let isSameItemStreamRecovery = itemChanged && loadedItemId == itemId && streamGeneration != loadedStreamGeneration && streamGeneration > 0
 
         if player == nil {
             let p = AVPlayer()
@@ -746,12 +928,23 @@ final class InlineVideoPlayerController: ObservableObject {
 
         if itemChanged {
             loadedSignature = sig
-            // 每次进入或切到新视频条目时强制从静音起播，禁止跨条目延续未静音状态。
-            resetMute()
+            loadedItemId = itemId
+            loadedStreamGeneration = streamGeneration
+            // 每次进入或切到新视频条目时强制从静音起播，禁止跨条目延续未静音状态；
+            // 同条视频的后台/切网自动重连续播保持用户当前的静音选择。
+            if !isSameItemStreamRecovery {
+                resetMute()
+            }
             playbackFailure = nil
             let playerItem = AVPlayerItem(asset: asset ?? AVURLAsset(url: url))
             observeItem(playerItem)
             player?.replaceCurrentItem(with: playerItem)
+            if let target = resumeAtSeconds, target.isFinite, target > 0 {
+                pendingSeekSeconds = target
+                applySeek(to: target)
+            } else {
+                pendingSeekSeconds = nil
+            }
         } else if active {
             resetMute()
         }
@@ -792,6 +985,16 @@ final class InlineVideoPlayerController: ObservableObject {
         resetMute()
     }
 
+    func pauseForBackground() {
+        player?.pause()
+    }
+
+    private func applySeek(to seconds: Double) {
+        lastSeekedSeconds = seconds
+        let target = CMTime(seconds: seconds, preferredTimescale: 600)
+        player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
     private func observePlayer(_ p: AVPlayer) {
         timeControlCancellable = p.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
@@ -824,6 +1027,10 @@ final class InlineVideoPlayerController: ObservableObject {
                     self.handleItemError(item.error)
                 } else if status == .readyToPlay {
                     self.isBuffering = false
+                    if let target = self.pendingSeekSeconds {
+                        self.pendingSeekSeconds = nil
+                        self.applySeek(to: target)
+                    }
                 }
             }
         failedObserver = NotificationCenter.default.addObserver(
@@ -855,8 +1062,12 @@ struct InlineVideo: View {
     var asset: AVURLAsset? = nil
     var itemId: String = ""
     var active: Bool = true
+    var streamGeneration: UInt64 = 0
+    var resumeAtSeconds: Double? = nil
+    var positionRef: PlaybackPositionRef? = nil
     var onRetry: (() -> Void)? = nil
     var onShareOriginal: (() -> Void)? = nil
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controller = InlineVideoPlayerController()
 
     var body: some View {
@@ -896,10 +1107,35 @@ struct InlineVideo: View {
             }
         }
         .onAppear {
-            controller.prepare(url: url, asset: asset, itemId: itemId, active: active)
+            positionRef?.readCurrentSeconds = { [weak controller] in controller?.currentPlaybackSeconds ?? 0 }
+            controller.prepare(
+                url: url,
+                asset: asset,
+                itemId: itemId,
+                active: active,
+                streamGeneration: streamGeneration,
+                resumeAtSeconds: resumeAtSeconds
+            )
         }
         .onChange(of: url) { newURL in
-            controller.prepare(url: newURL, asset: asset, itemId: itemId, active: active)
+            controller.prepare(
+                url: newURL,
+                asset: asset,
+                itemId: itemId,
+                active: active,
+                streamGeneration: streamGeneration,
+                resumeAtSeconds: resumeAtSeconds
+            )
+        }
+        .onChange(of: streamGeneration) { newGen in
+            controller.prepare(
+                url: url,
+                asset: asset,
+                itemId: itemId,
+                active: active,
+                streamGeneration: newGen,
+                resumeAtSeconds: resumeAtSeconds
+            )
         }
         .onChange(of: itemId) { _ in
             controller.resetMute()
@@ -907,7 +1143,15 @@ struct InlineVideo: View {
         .onChange(of: active) { now in
             controller.handleActiveChange(now)
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .background {
+                _ = positionRef?.currentSeconds()
+                controller.pauseForBackground()
+            }
+        }
         .onDisappear {
+            _ = positionRef?.currentSeconds()
+            positionRef?.readCurrentSeconds = nil
             controller.pause()
         }
     }

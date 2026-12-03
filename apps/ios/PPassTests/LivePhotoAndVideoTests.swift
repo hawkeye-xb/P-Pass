@@ -898,7 +898,663 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(leftovers, [], "回填完成后必须立即删掉临时配对 MOV")
     }
 
+    // MARK: - 6. #847 生产 Range FFI 接线、桶 3 登记/保护与切后台/切网自动续播
+
+    func test_bucket_cached_video_range_reader_registers_bucket3_protects_and_reuses_segments() async throws {
+        let hash = String(repeating: "a7", count: 32)
+        // 构造带 QuickTime ftyp 头的 40 KiB 测试视频，分片粒度 16 KiB（3 片：16K + 16K + 8K）。
+        var payload = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8))
+        payload.append(Data((0..<(40 * 1024 - payload.count)).map { UInt8($0 & 0xFF) }))
+
+        let cacheDir = tmpDir.appendingPathComponent("three-bucket-847", isDirectory: true)
+        let quota = ThreeBucketQuota(totalBytes: 256 * 1024, thumb256Bytes: 64 * 1024, large1440Bytes: 64 * 1024, videoSegmentsBytes: 64 * 1024)
+        let cache = ThreeBucketCache(
+            cachesRoot: cacheDir,
+            quota: quota,
+            availableBytes: { 10 * 1024 * 1024 * 1024 }
+        )
+        // 先在桶 3 写入一份无关旧分片，验证低空间淘汰只删未保护分片而保留活跃视频分片。
+        XCTAssertTrue(cache.write(bucket: .videoSegments, key: "stale_000000.seg", data: Data(repeating: 0xEE, count: 16 * 1024)))
+
+        let opener = SpyRemoteVideoRangeStreamOpener(payload: payload)
+        let provider = LiveVideoRangeLoopbackProvider(opener: opener, cache: cache, segmentSize: 16 * 1024)
+
+        let handle1 = try await opener.openStream(hash: hash, declaredSize: Int64(payload.count))
+        let reader1 = BucketCachedVideoRangeReader(
+            videoHash: hash,
+            handle: handle1,
+            cache: cache,
+            contentTypeUTI: BucketCachedVideoRangeReader.sniffContentTypeUTI(header: payload.prefix(16)),
+            segmentSize: 16 * 1024
+        )
+        XCTAssertEqual(reader1.contentTypeUTI, "com.apple.quicktime-movie")
+        XCTAssertTrue(cache.isProtected(key: VideoSegmentCacheKey.key(for: hash, segmentIndex: 0)), "播放期间必须调用 protect(prefix:) 保护当前视频分片")
+
+        // 首次读分片 0：触发远端读 1 次，并经 registerExternalWrite 登记进桶 3。
+        let slice0 = try await reader1.readRange(offset: 0, length: 64)
+        XCTAssertEqual(slice0, payload.subdata(in: 0..<64))
+        XCTAssertEqual(opener.totalReadCount, 1)
+        let seg0Key = VideoSegmentCacheKey.key(for: hash, segmentIndex: 0)
+        XCTAssertTrue(cache.contains(bucket: .videoSegments, key: seg0Key), "远端拉回的分片必须扁平写入桶 3 并登记")
+        XCTAssertEqual(cache.usedBytes(for: .large1440), 0, "长视频分片不得占用桶 2")
+
+        // 同分片二次读：命中桶 3，0 字节远端读取。
+        let slice0Again = try await reader1.readRange(offset: 128, length: 256)
+        XCTAssertEqual(slice0Again, payload.subdata(in: 128..<384))
+        XCTAssertEqual(opener.totalReadCount, 1, "同分片二次读取必须命中桶 3 缓存")
+
+        // 低空间淘汰只能清理未保护的 stale_000000.seg，绝不能删受保护的活跃视频分片。
+        let reclaimed = cache.evictForLowSpace(targetReclaimBytes: 32 * 1024)
+        XCTAssertEqual(reclaimed, 16 * 1024)
+        XCTAssertFalse(cache.contains(bucket: .videoSegments, key: "stale_000000.seg"))
+        XCTAssertTrue(cache.contains(bucket: .videoSegments, key: seg0Key))
+
+        // 关闭会话：解除活跃保护并关闭底层流句柄。
+        reader1.close()
+        XCTAssertFalse(cache.isProtected(key: seg0Key), "退出播放后必须 unprotect")
+        XCTAssertEqual(opener.shutdownCount, 1)
+
+        // 重建新会话（模拟切后台/切网回前台）：直接复用桶 3 已落分片 0，0 次远端分片拉取！
+        let openedSession2 = try await provider.openSession(target: .video(hash: hash, totalBytes: Int64(payload.count)))
+        let session2 = try XCTUnwrap(openedSession2)
+        let readsBeforeReuse = opener.totalReadCount
+        let handle2 = try await opener.openStream(hash: hash, declaredSize: Int64(payload.count))
+        let reader2 = BucketCachedVideoRangeReader(videoHash: hash, handle: handle2, cache: cache, segmentSize: 16 * 1024)
+        let reusedSlice = try await reader2.readRange(offset: 256, length: 512)
+        XCTAssertEqual(reusedSlice, payload.subdata(in: 256..<768))
+        XCTAssertEqual(opener.totalReadCount, readsBeforeReuse, "重建流后读取已缓存分片不得发起任何远端请求")
+        reader2.close()
+        session2.close()
+        XCTAssertFalse(cache.isProtected(key: seg0Key))
+    }
+
+    func test_video_playback_recovers_stream_and_seeks_after_background_and_network_switch() async throws {
+        let hash = String(repeating: "c8", count: 32)
+        let payload = Data([0x00, 0x00, 0x00, 0x18] + Array("ftypmp42".utf8)) + Data(repeating: 0x3C, count: 32 * 1024 - 12)
+        let cacheDir = tmpDir.appendingPathComponent("three-bucket-recover", isDirectory: true)
+        let cache = ThreeBucketCache(cachesRoot: cacheDir, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        // 预落分片 0 进桶 3，验证重连全程保持 protect 不被淘汰且复用分片 0。
+        let seg0Key = VideoSegmentCacheKey.key(for: hash, segmentIndex: 0)
+        XCTAssertTrue(cache.write(bucket: .videoSegments, key: seg0Key, data: payload.subdata(in: 0..<(16 * 1024))))
+
+        let opener = SpyRemoteVideoRangeStreamOpener(payload: payload)
+        let provider = LiveVideoRangeLoopbackProvider(opener: opener, cache: cache, segmentSize: 16 * 1024)
+        let item = TimelineItem(
+            id: hash,
+            takenAt: Date(),
+            isVideo: true,
+            width: 1920,
+            height: 1080,
+            bytes: Int64(payload.count),
+            isMine: false
+        )
+
+        let model = VideoPlaybackModel(item: item, timeline: DummyTimelineSource(), rangeLoopback: provider)
+        let playerController = InlineVideoPlayerController()
+
+        // 1. 首次起播（确定性 await，禁止 sleep）
+        await model.playAndWait()
+        guard case .ready(let url1) = model.phase else {
+            return XCTFail("expected ready phase, got \(model.phase)")
+        }
+        XCTAssertEqual(opener.openCount, 1)
+        XCTAssertEqual(model.streamGeneration, 1)
+        XCTAssertTrue(cache.isProtected(key: seg0Key))
+
+        playerController.prepare(
+            url: url1,
+            asset: model.streamAsset,
+            itemId: item.id,
+            active: true,
+            streamGeneration: model.streamGeneration,
+            resumeAtSeconds: model.resumeAtSeconds
+        )
+        XCTAssertTrue(playerController.isMuted, "首次起播默认静音")
+        playerController.toggleMute()
+        XCTAssertFalse(playerController.isMuted)
+
+        // 2. 切后台（记录 42.5 秒）→ 回前台自动重建流并 seek 回 42.5 秒
+        model.handleDidEnterBackground(currentSeconds: 42.5)
+        XCTAssertEqual(opener.cancelCount, 1, "切后台应中止在飞分片请求")
+
+        let bgRecovered = await model.handleDidBecomeActive()
+        XCTAssertTrue(bgRecovered)
+        guard case .ready(let url2) = model.phase else {
+            return XCTFail("expected ready after foreground recovery, got \(model.phase)")
+        }
+        XCTAssertEqual(opener.openCount, 2, "回前台必须重建 Range 流会话")
+        XCTAssertEqual(opener.shutdownCount, 1, "旧流会话必须在切换后关闭")
+        XCTAssertEqual(model.streamGeneration, 2)
+        XCTAssertEqual(model.resumeAtSeconds, 42.5)
+        XCTAssertTrue(cache.isProtected(key: seg0Key), "新流会话必须继续保护桶 3 分片")
+        XCTAssertEqual(opener.totalReadCount, 0, "分片 0 已在桶 3 中，建流嗅探与恢复不得发起远端读取")
+
+        playerController.prepare(
+            url: url2,
+            asset: model.streamAsset,
+            itemId: item.id,
+            active: true,
+            streamGeneration: model.streamGeneration,
+            resumeAtSeconds: model.resumeAtSeconds
+        )
+        XCTAssertEqual(playerController.lastSeekedSeconds, 42.5, "回前台恢复流必须 seek 回切后台前秒数")
+        XCTAssertFalse(playerController.isMuted, "同条视频断流续播保持用户已选的开声状态")
+
+        // 3. 前台切网（88.25 秒）→ 立即重建流并 seek 回 88.25 秒
+        let netRecovered = await model.handleNetworkChanged(currentSeconds: 88.25, isForeground: true)
+        XCTAssertTrue(netRecovered)
+        XCTAssertEqual(opener.openCount, 3)
+        XCTAssertEqual(model.streamGeneration, 3)
+        XCTAssertEqual(model.resumeAtSeconds, 88.25)
+        if case .ready(let url3) = model.phase {
+            playerController.prepare(
+                url: url3,
+                asset: model.streamAsset,
+                itemId: item.id,
+                active: true,
+                streamGeneration: model.streamGeneration,
+                resumeAtSeconds: model.resumeAtSeconds
+            )
+        }
+        XCTAssertEqual(playerController.lastSeekedSeconds, 88.25)
+
+        // 4. 后台切网不得抢先建流；待真正回前台才恢复并 seek 回 95.0 秒
+        let bgNet = await model.handleNetworkChanged(currentSeconds: 95.0, isForeground: false)
+        XCTAssertFalse(bgNet, "后台态收到切网只记恢复位点，不得在后台开流")
+        XCTAssertEqual(opener.openCount, 3)
+
+        let fgAfterBgNet = await model.handleDidBecomeActive()
+        XCTAssertTrue(fgAfterBgNet)
+        XCTAssertEqual(opener.openCount, 4)
+        XCTAssertEqual(model.resumeAtSeconds, 95.0)
+
+        // 5. 切到另一条视频仍必须按 #156 强制复位为静音
+        playerController.prepare(url: tmpDir.appendingPathComponent("other.mp4"), asset: nil, itemId: "other-video", active: true)
+        XCTAssertTrue(playerController.isMuted)
+
+        model.stop()
+        XCTAssertFalse(cache.isProtected(key: seg0Key))
+    }
+
+    // MARK: - 7. #2265（决策 D1）offset > 0 远端动态照片走 Range 直拉入桶 2 与重复回放命中
+
+    func test_embedded_motion_photo_fetches_only_range_into_bucket2_hits_cache_and_preserves_save() async throws {
+        struct EchoTicketTransport: CtrlTransport {
+            func call(method: String, paramsJSON: Data, timeoutMs: UInt64?) async throws -> Data {
+                let req = try JSONDecoder().decode(BlobTicketRequest.self, from: paramsJSON)
+                let result = try JSONValue.parse(Data(#"{"ticket":"\#(req.hash)"}"#.utf8))
+                return try ProtoJSON.encode(Resp(id: "1", ok: true, result: result))
+            }
+        }
+
+        let hash = String(repeating: "d9", count: 32)
+        let stillPrefix = Data([0xFF, 0xD8, 0xFF, 0xE0]) + Data(repeating: 0x41, count: 64 * 1024 - 4)
+        let clipPayload = Data([0x00, 0x00, 0x00, 0x18] + Array("ftypmp42".utf8)) + Data(repeating: 0x5B, count: 4096 - 12)
+        let fullHostBytes = stillPrefix + clipPayload
+
+        let cacheDir = tmpDir.appendingPathComponent("three-bucket-2265", isDirectory: true)
+        let cache = ThreeBucketCache(cachesRoot: cacheDir, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let opener = SpyRemoteVideoRangeStreamOpener(payload: fullHostBytes)
+        let rangeProvider = LiveVideoRangeLoopbackProvider(opener: opener, cache: cache)
+
+        let fullDownloadCount = LockedCounter()
+        let tl = LiveTimeline(
+            client: { ProtoClient(transport: EchoTicketTransport()) },
+            myNodeId: { nil },
+            fetchBlob: { ticket, dest, _ in
+                fullDownloadCount.increment()
+                try fullHostBytes.write(to: dest)
+                return ticket
+            },
+            logger: OSLogger(),
+            diskCache: cache,
+            fetchRange: { h, declared, offset, length in
+                try await rangeProvider.fetchRangeBytes(hash: h, declaredSize: declared, offset: offset, length: length)
+            }
+        )
+
+        let item = TimelineItem(
+            id: hash,
+            takenAt: Date(),
+            isVideo: false,
+            width: 4032,
+            height: 3024,
+            bytes: Int64(fullHostBytes.count),
+            isMine: false,
+            motionClip: LivePhotoMotionClipRef(
+                blobHash: hash,
+                offset: Int64(stillPrefix.count),
+                length: Int64(clipPayload.count),
+                kind: "motion_photo"
+            )
+        )
+
+        // 1. 首次观看 offset > 0 动态照片：只走 Range 拉 [offset, offset + length)，绝不下载整份 original，落桶 2、不占桶 3。
+        let playback = LivePhotoPlaybackModel(
+            item: item,
+            timeline: tl,
+            rangeLoopback: rangeProvider,
+            livePhotoViewing: FakeLivePhotoViewing(synthesized: nil)
+        )
+        await playback.playAndWait(stillImage: UIImage(), muted: true)
+        guard case .playingClip(let clipURL1) = playback.phase else {
+            return XCTFail("expected playingClip for offset > 0 motion photo, got \(playback.phase)")
+        }
+        XCTAssertEqual(fullDownloadCount.value, 0, "观看 offset > 0 动态照片绝不能触发整份 original 下载")
+        XCTAssertEqual(opener.openCount, 1)
+        XCTAssertEqual(opener.recordedReads.count, 1, "必须仅拉取一次 MotionClip 字节范围")
+        XCTAssertEqual(opener.recordedReads.first?.0, UInt64(stillPrefix.count))
+        XCTAssertEqual(opener.recordedReads.first?.1, UInt64(clipPayload.count))
+        XCTAssertEqual(try Data(contentsOf: clipURL1), clipPayload)
+        XCTAssertTrue(ThreeBucketCache.isManagedCacheFile(clipURL1), "动图片段必须落盘入三桶缓存桶 2")
+        XCTAssertEqual(cache.usedBytes(for: .large1440), Int64(clipPayload.count), "桶 2 必须计量动图片段")
+        XCTAssertEqual(cache.usedBytes(for: .videoSegments), 0, "动图片段绝不能抢占桶 3")
+
+        // 2. 播完/停止后桶 2 缓存保留，重复回放 0 网络命中桶 2。
+        playback.onPlaybackEnded()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: clipURL1.path), "退出观看后桶 2 动图片段必须保留供重复回放")
+
+        await playback.playAndWait(stillImage: UIImage(), muted: true)
+        guard case .playingClip(let clipURL2) = playback.phase else {
+            return XCTFail("expected cached playingClip on replay, got \(playback.phase)")
+        }
+        XCTAssertEqual(clipURL2, clipURL1)
+        XCTAssertEqual(opener.openCount, 1, "重复回放必须命中桶 2 缓存，0 次远端 Range 打开")
+        XCTAssertEqual(fullDownloadCount.value, 0)
+        playback.stop()
+
+        // 3. 保存相册（单张 + 批量）：完整拿静图 + 命中桶 2 的动图，不误删静图、shareDir 清零。
+        final class StrictSaver: @unchecked Sendable {
+            private let lock = NSLock()
+            var saved: [(still: Data, mov: Data)] = []
+            var ids = Set<String>()
+            func save(still: URL, mov: URL) throws -> String {
+                let s = try Data(contentsOf: still)
+                let m = try Data(contentsOf: mov)
+                return lock.withLock {
+                    saved.append((s, m))
+                    let id = "saved-\(saved.count)"
+                    ids.insert(id)
+                    return id
+                }
+            }
+            func exists(_ id: String) -> Bool { lock.withLock { ids.contains(id) } }
+            var snapshot: [(still: Data, mov: Data)] { lock.withLock { saved } }
+        }
+
+        let saver = StrictSaver()
+        let savedStore = SavedToGalleryStore(directory: tmpDir.appendingPathComponent("saved-2265", isDirectory: true))
+        let media = LiveMediaLibrary(
+            scopeStore: { BackupScopeStore(directory: self.tmpDir, daemonNodeId: nil, logger: NoopLogger()) },
+            savedStore: { savedStore },
+            livePhotoSaver: { still, mov in try saver.save(still: still, mov: mov) },
+            assetExists: { saver.exists($0) }
+        )
+
+        let summary = await BatchMediaActions.saveBatch(items: [item], timeline: tl, media: media)
+        XCTAssertEqual(summary.saved, 1)
+        XCTAssertEqual(summary.failed, 0)
+        XCTAssertEqual(saver.snapshot.count, 1)
+        XCTAssertEqual(saver.snapshot[0].still, fullHostBytes)
+        XCTAssertEqual(saver.snapshot[0].mov, clipPayload)
+        XCTAssertEqual(opener.openCount, 1, "保存时动图片段同样复用桶 2 缓存")
+        XCTAssertEqual(fullDownloadCount.value, 1, "只有真正保存到相册时才下载一次完整原图")
+        let shareLeftovers = (try? FileManager.default.contentsOfDirectory(atPath: LiveTimeline.shareDir.path)) ?? []
+        XCTAssertEqual(shareLeftovers, [], "保存结束后 shareDir 必须完全清零")
+    }
+
+    // MARK: - 8. #2264 iOS Live Photo 配对 MOV 上传 FFI 生产接线、能力门禁与停备反证
+
+    func test_flow_companion_clip_uploader_wires_real_ffi_provider_pair_fields_dedup_and_capability_gate() async throws {
+        let providerRoot = tmpDir.appendingPathComponent("ffi-provider-2264", isDirectory: true)
+        try FileManager.default.createDirectory(at: providerRoot, withIntermediateDirectories: true)
+        let nativeProvider = try NativeProvider(root: providerRoot)
+        defer { nativeProvider.ffi.shutdown() }
+
+        let movBytes = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("REAL_LIVE_MOV_2264".utf8))
+        let movURL = tmpDir.appendingPathComponent("IMG_2264.MOV")
+        try movBytes.write(to: movURL)
+        let realMovHash = try FfiHasher().blake3Hex(ofFileAt: movURL)
+        let primaryHash = String(repeating: "f4", count: 32)
+        let order = CompanionOrder(
+            id: 7,
+            mediaId: "asset-live-2264",
+            primaryHash: primaryHash,
+            companionHash: nil,
+            state: .uploading,
+            attempts: 0,
+            pairingId: "pair-2264",
+            createdAtMs: 1_000,
+            updatedAtMs: 1_000
+        )
+
+        // A. 老桌面未声明 livephoto.v1：必须延后（.networkUnavailable），零 offer 外发。
+        let legacyDesktop = FakeCompanionFlowDesktop(capabilities: ["thumbnail.v1"], offerCompletesImmediately: true)
+        let legacyUploader = FlowCompanionClipUploader(
+            importer: FfiCompanionBlobImporter(provider: nativeProvider),
+            blobProvider: FfiBlobProvider(provider: nativeProvider),
+            desktop: legacyDesktop,
+            currentPairingId: { "pair-2264" },
+            pollIntervalMs: 1,
+            sleepMs: { _ in }
+        )
+        let legacyOutcome = await legacyUploader.uploadCompanionClip(
+            order: order,
+            fileURL: movURL,
+            companionHash: realMovHash,
+            metadata: CompanionUploadMetadata(fileName: "IMG_2264.MOV", mimeType: "video/quicktime", sizeBytes: Int64(movBytes.count), captureAtMs: 1_700_000_000_000, sourceAlbum: "Camera")
+        )
+        XCTAssertEqual(legacyOutcome, .networkUnavailable)
+        XCTAssertEqual(legacyDesktop.offeredRequests.count, 0, "桌面未声明 livephoto.v1 时绝不发起 flow.offer")
+
+        // B. 现代桌面声明 livephoto.v1 + 去重快路（offer 即回 completed 回执）：
+        let dedupDesktop = FakeCompanionFlowDesktop(capabilities: [Capabilities.livephoto, Capabilities.videoRange], offerCompletesImmediately: true)
+        let dedupUploader = FlowCompanionClipUploader(
+            importer: FfiCompanionBlobImporter(provider: nativeProvider),
+            blobProvider: FfiBlobProvider(provider: nativeProvider),
+            desktop: dedupDesktop,
+            currentPairingId: { "pair-2264" },
+            pollIntervalMs: 1,
+            sleepMs: { _ in }
+        )
+        let dedupOutcome = await dedupUploader.uploadCompanionClip(
+            order: order,
+            fileURL: movURL,
+            companionHash: realMovHash,
+            metadata: CompanionUploadMetadata(fileName: "IMG_2264.MOV", mimeType: "video/quicktime", sizeBytes: Int64(movBytes.count), captureAtMs: 1_700_000_000_000, sourceAlbum: "Camera")
+        )
+        XCTAssertEqual(dedupOutcome, .uploaded)
+        XCTAssertEqual(dedupDesktop.offeredRequests.count, 1)
+        let req = try XCTUnwrap(dedupDesktop.offeredRequests.first)
+        XCTAssertEqual(req.queueSequence, UInt64(FlowCompanionClipUploader.queueSequence(for: 7)))
+        XCTAssertEqual(req.leaseToken, "companion-7")
+        XCTAssertEqual(req.contentHash, realMovHash)
+        XCTAssertEqual(req.fileName, "IMG_2264.MOV")
+        XCTAssertEqual(req.mediaType, "video/quicktime")
+        XCTAssertEqual(req.sizeBytes, Int64(movBytes.count))
+        XCTAssertEqual(req.sourceAlbum, "Camera")
+        XCTAssertEqual(req.pairRole, "companion")
+        XCTAssertEqual(req.pairKind, "live_photo")
+        XCTAssertEqual(req.pairPrimaryHash, primaryHash)
+        XCTAssertFalse(req.provider.isEmpty, "必须由原生 Rust Provider FFI 生成真实 ticket")
+
+        // C. 异步拉取路径（offer 回 active → status 回 completed 回执）同样端到端通过。
+        let asyncDesktop = FakeCompanionFlowDesktop(capabilities: [Capabilities.livephoto], offerCompletesImmediately: false)
+        let asyncUploader = FlowCompanionClipUploader(
+            importer: FfiCompanionBlobImporter(provider: nativeProvider),
+            blobProvider: FfiBlobProvider(provider: nativeProvider),
+            desktop: asyncDesktop,
+            currentPairingId: { "pair-2264" },
+            pollIntervalMs: 1,
+            sleepMs: { _ in }
+        )
+        let asyncOutcome = await asyncUploader.uploadCompanionClip(
+            order: order,
+            fileURL: movURL,
+            companionHash: realMovHash,
+            metadata: CompanionUploadMetadata(fileName: "IMG_2264.MOV", mimeType: "video/quicktime", sizeBytes: Int64(movBytes.count))
+        )
+        XCTAssertEqual(asyncOutcome, .uploaded)
+        XCTAssertEqual(asyncDesktop.statusCalls, 1)
+    }
+
+    func test_live_photo_backfill_seeds_only_confirmed_primary_skips_edited_and_respects_stop_gate() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("seed-db", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+        let primaryLiveHash = String(repeating: "1a", count: 32)
+        let primaryEditedHash = String(repeating: "2b", count: 32)
+        let primaryStillHash = String(repeating: "3c", count: 32)
+        let pendingLiveHash = String(repeating: "4d", count: 32)
+
+        _ = try store.insert(NewOrder(mediaId: "live-confirmed", sourceVersion: "v1", bucketId: "cam", contentHash: primaryLiveHash, state: .confirmed, pairingId: "pair-1"))
+        _ = try store.insert(NewOrder(mediaId: "live-edited", sourceVersion: "v1", bucketId: "cam", contentHash: primaryEditedHash, state: .confirmed, pairingId: "pair-1"))
+        _ = try store.insert(NewOrder(mediaId: "still-confirmed", sourceVersion: "v1", bucketId: "cam", contentHash: primaryStillHash, state: .confirmed, pairingId: "pair-1"))
+        _ = try store.insert(NewOrder(mediaId: "live-still-pending", sourceVersion: "v1", bucketId: "cam", contentHash: pendingLiveHash, state: .pending, pairingId: "pair-1"))
+
+        final class SpyChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            private let lock = NSLock()
+            var checkCalls = 0
+            let liveIds: Set<String>
+            init(liveIds: Set<String>) { self.liveIds = liveIds }
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> {
+                lock.withLock { checkCalls += 1 }
+                return liveIds.intersection(mediaIds)
+            }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_700_000_000_000 }
+        }
+
+        final class MultiAssetSource: OriginalResourceSource, @unchecked Sendable {
+            private let lock = NSLock()
+            var resolveCalls = 0
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                lock.withLock { resolveCalls += 1 }
+                if assetId == "live-edited" {
+                    return .noPairedVideo
+                }
+                return .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "IMG_LIVE.MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("MOV_DATA".utf8)))
+            }
+        }
+
+        let providerRoot = tmpDir.appendingPathComponent("seed-provider", isDirectory: true)
+        try FileManager.default.createDirectory(at: providerRoot, withIntermediateDirectories: true)
+        let nativeProvider = try NativeProvider(root: providerRoot)
+        defer { nativeProvider.ffi.shutdown() }
+
+        let desktop = FakeCompanionFlowDesktop(capabilities: [Capabilities.livephoto], offerCompletesImmediately: true)
+        let uploader = FlowCompanionClipUploader(
+            importer: FfiCompanionBlobImporter(provider: nativeProvider),
+            blobProvider: FfiBlobProvider(provider: nativeProvider),
+            desktop: desktop,
+            currentPairingId: { "pair-1" },
+            pollIntervalMs: 1,
+            sleepMs: { _ in }
+        )
+        let checker = SpyChecker(liveIds: ["live-confirmed", "live-edited", "live-still-pending"])
+        let source = MultiAssetSource()
+        let tempRoot = tmpDir.appendingPathComponent("seed-tmp", isDirectory: true)
+        let fetcher = OriginalFetcher(source: source, tempRoot: tempRoot)
+
+        let pausedFlag = LockedBool(true)
+        let coordinator = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: fetcher,
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true,
+                    pausedByUser: pausedFlag.value,
+                    autoRuleEnabled: true,
+                    backgroundBackupEnabled: true,
+                    isForeground: fg,
+                    wifiOnly: true,
+                    onUnmetered: true,
+                    batteryLow: false,
+                    hasPhotoAccess: true
+                )
+            },
+            livePhotoChecker: checker,
+            logger: NoopLogger()
+        )
+
+        // 反证：用户停备时 0 PhotoKit 扫描、0 字节网络外发、0 companion_orders 写入。
+        let stoppedResult = await coordinator.runIfAllowed(isForeground: true)
+        XCTAssertEqual(stoppedResult, .skipped(.pausedByUser))
+        XCTAssertEqual(checker.checkCalls, 0)
+        XCTAssertEqual(source.resolveCalls, 0)
+        XCTAssertEqual(desktop.helloCalls, 0)
+        XCTAssertEqual(desktop.offeredRequests.count, 0)
+
+        // 恢复后：仅登记已确认的 Live Photo（未确认主图的 live-still-pending 绝不抢跑），
+        // 完整实况确认落盘，已编辑成静图的标 skipped_edited 且不阻塞同批实况，临时 MOV 清零。
+        pausedFlag.set(false)
+        let activeResult = await coordinator.runIfAllowed(isForeground: true)
+        XCTAssertEqual(activeResult, .processed(confirmed: 1, skippedEdited: 1, failed: 0, deferred: 0))
+        XCTAssertNil(try store.companionOrder(mediaId: "live-still-pending", primaryHash: pendingLiveHash), "主静图未确认前绝不得提前登记配对 MOV")
+        XCTAssertNil(try store.companionOrder(mediaId: "still-confirmed", primaryHash: primaryStillHash), "普通静图不建 companion_orders")
+        XCTAssertEqual(try store.companionOrder(mediaId: "live-confirmed", primaryHash: primaryLiveHash)?.state, .confirmed)
+        XCTAssertEqual(try store.companionOrder(mediaId: "live-edited", primaryHash: primaryEditedHash)?.state, .skippedEdited)
+        XCTAssertEqual(desktop.offeredRequests.count, 1)
+        XCTAssertEqual(desktop.offeredRequests[0].pairPrimaryHash, primaryLiveHash)
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: tempRoot.path)) ?? []
+        XCTAssertEqual(leftovers, [], "上传结束后必须立即删除临时 MOV 文件")
+    }
+
     // MARK: - Helpers
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
+}
+
+private final class LockedBool: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag: Bool
+    init(_ initial: Bool) { flag = initial }
+    var value: Bool { lock.withLock { flag } }
+    func set(_ next: Bool) { lock.withLock { flag = next } }
+}
+
+private final class SpyRemoteVideoRangeStreamOpener: RemoteVideoRangeStreamOpening, @unchecked Sendable {
+    let payload: Data
+    private let lock = NSLock()
+    private var _openCount = 0
+    private var _readCount = 0
+    private var _cancelCount = 0
+    private var _shutdownCount = 0
+    private var _reads: [(UInt64, UInt64)] = []
+
+    init(payload: Data) { self.payload = payload }
+
+    var openCount: Int { lock.withLock { _openCount } }
+    var totalReadCount: Int { lock.withLock { _readCount } }
+    var cancelCount: Int { lock.withLock { _cancelCount } }
+    var shutdownCount: Int { lock.withLock { _shutdownCount } }
+    var recordedReads: [(UInt64, UInt64)] { lock.withLock { _reads } }
+
+    func openStream(hash: String, declaredSize: Int64) async throws -> any RemoteVideoRangeStreamHandle {
+        lock.withLock { _openCount += 1 }
+        return Handle(owner: self, payload: payload)
+    }
+
+    private final class Handle: RemoteVideoRangeStreamHandle, @unchecked Sendable {
+        let owner: SpyRemoteVideoRangeStreamOpener
+        let payload: Data
+        var totalSize: UInt64 { UInt64(payload.count) }
+        private let lock = NSLock()
+        private var closed = false
+
+        init(owner: SpyRemoteVideoRangeStreamOpener, payload: Data) {
+            self.owner = owner
+            self.payload = payload
+        }
+
+        func readRange(offset: UInt64, length: UInt64) throws -> Data {
+            owner.lock.withLock {
+                owner._readCount += 1
+                owner._reads.append((offset, length))
+            }
+            let start = Int(offset)
+            guard start < payload.count else { return Data() }
+            let end = min(start + Int(length), payload.count)
+            return payload.subdata(in: start..<end)
+        }
+
+        func cancelInFlight() {
+            owner.lock.withLock { owner._cancelCount += 1 }
+        }
+
+        func shutdown() {
+            let shouldCount = lock.withLock { () -> Bool in
+                if closed { return false }
+                closed = true
+                return true
+            }
+            if shouldCount {
+                owner.lock.withLock { owner._shutdownCount += 1 }
+            }
+        }
+    }
+}
+
+private final class FakeCompanionFlowDesktop: FlowDesktop, @unchecked Sendable {
+    let capabilities: [String]
+    let offerCompletesImmediately: Bool
+    private let lock = NSLock()
+    private var _helloCalls = 0
+    private var _statusCalls = 0
+    private var _offers: [FlowFetchRequest] = []
+    private var _offeredBySeq: [UInt64: FlowFetchRequest] = [:]
+
+    init(capabilities: [String], offerCompletesImmediately: Bool) {
+        self.capabilities = capabilities
+        self.offerCompletesImmediately = offerCompletesImmediately
+    }
+
+    var helloCalls: Int { lock.withLock { _helloCalls } }
+    var statusCalls: Int { lock.withLock { _statusCalls } }
+    var offeredRequests: [FlowFetchRequest] { lock.withLock { _offers } }
+
+    func hello() async throws -> Hello {
+        lock.withLock { _helloCalls += 1 }
+        return Hello(protoVer: ProtoVersion.current, capabilities: capabilities, deviceName: "TestMac", pairingId: "pair-2264")
+    }
+
+    func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply {
+        lock.withLock {
+            _offers.append(request)
+            _offeredBySeq[request.queueSequence] = request
+        }
+        if offerCompletesImmediately {
+            return FlowStatusReply(
+                state: "completed",
+                receipt: FlowCompletionReceipt(
+                    queueSequence: request.queueSequence,
+                    receiptId: "rcpt-\(request.queueSequence)",
+                    pairingId: request.pairingId,
+                    leaseToken: request.leaseToken,
+                    contentHash: request.contentHash
+                ),
+                taskRunning: false
+            )
+        }
+        return FlowStatusReply(state: "active", receipt: nil, taskRunning: true)
+    }
+
+    func status(_ tuple: FlowTupleRef) async throws -> FlowStatusReply {
+        let req = lock.withLock { () -> FlowFetchRequest? in
+            _statusCalls += 1
+            return _offeredBySeq[tuple.queueSequence]
+        }
+        return FlowStatusReply(
+            state: "completed",
+            receipt: FlowCompletionReceipt(
+                queueSequence: tuple.queueSequence,
+                receiptId: "rcpt-\(tuple.queueSequence)",
+                pairingId: tuple.pairingId,
+                leaseToken: tuple.leaseToken,
+                contentHash: req?.contentHash ?? ""
+            ),
+            taskRunning: false
+        )
+    }
+
+    func suspendFetch(_ tuple: FlowTupleRef) async throws {}
+    func cancelTuple(_ tuple: FlowTupleRef) async throws {}
+    func auditSubmit(_ events: [FlowAuditEvent]) async throws -> FlowAuditAccepted { FlowAuditAccepted(eventIds: []) }
+    func presence(_ query: BackupPresenceQuery) async throws -> BackupMissing { BackupMissing(hashes: []) }
 }
 
 private final class FakeRangeSession: NSObject, VideoRangeStreamSession, @unchecked Sendable {

@@ -3410,3 +3410,163 @@ async fn flow_offer_propagates_source_album_into_source_albums_for_fresh_and_dup
         "duplicate fast-path must also propagate source_album; got {names:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn flow_offer_companion_live_photo_pairs_fresh_and_dedup_hit_without_duplicate_file() {
+    let root = tempdir().unwrap();
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_blobs = Arc::new(provider_blobs);
+
+    let still_a = root.path().join("IMG_2264_A.HEIC");
+    let still_b = root.path().join("IMG_2264_B.HEIC");
+    let mov_src = root.path().join("IMG_2264_A.MOV");
+    let still_a_bytes = b"live-photo-primary-still-a-2264";
+    let still_b_bytes = b"live-photo-primary-still-b-2264";
+    let mov_bytes = b"\x00\x00\x00\x14ftypqt  live-photo-companion-mov-2264";
+    std::fs::write(&still_a, still_a_bytes).unwrap();
+    std::fs::write(&still_b, still_b_bytes).unwrap();
+    std::fs::write(&mov_src, mov_bytes).unwrap();
+
+    let hash_still_a = *blake3::hash(still_a_bytes).as_bytes();
+    let hash_still_b = *blake3::hash(still_b_bytes).as_bytes();
+    let hash_mov = *blake3::hash(mov_bytes).as_bytes();
+    provider_blobs.import(hash_still_a, &still_a).await.unwrap();
+    provider_blobs.import(hash_still_b, &still_b).await.unwrap();
+    provider_blobs.import(hash_mov, &mov_src).await.unwrap();
+
+    let receiver_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs = Arc::new(
+        Blobs::open(&receiver_transport, &root.path().join("receiver-store"))
+            .await
+            .unwrap(),
+    );
+    let db = paired_db("epoch-2264", provider_transport.node_id()).await;
+    let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
+    let ticket = provider_transport.local_addr().to_string();
+
+    async fn wait_complete(
+        delivery: &FlowDelivery,
+        peer: transport::NodeId,
+        lease: &str,
+        seq: u64,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let reply = delivery
+                .status(peer, &tuple_ref("epoch-2264", lease, seq))
+                .await
+                .unwrap();
+            if reply.state == "completed" {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "flow offer seq={seq} never completed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    // 1. 先上传主静图 A
+    let mut req_a = request("epoch-2264", "lease-a", hash_still_a, ticket.clone());
+    req_a.queue_sequence = 101;
+    req_a.file_name = "IMG_2264_A.HEIC".into();
+    req_a.media_type = "image/heic".into();
+    delivery
+        .offer(provider_transport.node_id(), &req_a)
+        .await
+        .unwrap();
+    wait_complete(&delivery, provider_transport.node_id(), "lease-a", 101).await;
+
+    // 2. 紧跟上传配对 MOV（显式携带 pair_role / pair_kind / pair_primary_hash，独立高段 queue_sequence）
+    let mut req_mov_a = request("epoch-2264", "companion-1", hash_mov, ticket.clone());
+    req_mov_a.queue_sequence = (1u64 << 46) + 1;
+    req_mov_a.file_name = "COMPANION_DIFFERENT_STEM.MOV".into();
+    req_mov_a.media_type = "video/quicktime".into();
+    req_mov_a.pair_role = Some("companion".into());
+    req_mov_a.pair_kind = Some("live_photo".into());
+    req_mov_a.pair_primary_hash = Some(blake3::Hash::from_bytes(hash_still_a).to_hex().to_string());
+    delivery
+        .offer(provider_transport.node_id(), &req_mov_a)
+        .await
+        .unwrap();
+    wait_complete(
+        &delivery,
+        provider_transport.node_id(),
+        "companion-1",
+        (1u64 << 46) + 1,
+    )
+    .await;
+
+    let pair_a = db
+        .get_pair_by_primary(&hash_still_a)
+        .await
+        .unwrap()
+        .expect("fresh companion flow.offer must persist asset_pair");
+    assert_eq!(pair_a.companion_hash, hash_mov);
+    assert_eq!(pair_a.pair_kind, storage::PairKind::LivePhoto);
+
+    // 3. 再上传主静图 B，然后以相同 MOV 字节走去重快路：必须单次 offer 即完成、幂等写 asset_pair 且不写第二份 MOV 文件。
+    let mut req_b = request("epoch-2264", "lease-b", hash_still_b, ticket.clone());
+    req_b.queue_sequence = 102;
+    req_b.file_name = "IMG_2264_B.HEIC".into();
+    req_b.media_type = "image/heic".into();
+    delivery
+        .offer(provider_transport.node_id(), &req_b)
+        .await
+        .unwrap();
+    wait_complete(&delivery, provider_transport.node_id(), "lease-b", 102).await;
+
+    let mut req_mov_b = request("epoch-2264", "companion-2", hash_mov, ticket);
+    req_mov_b.queue_sequence = (1u64 << 46) + 2;
+    req_mov_b.file_name = "IMG_2264_B.MOV".into();
+    req_mov_b.media_type = "video/quicktime".into();
+    req_mov_b.pair_role = Some("companion".into());
+    req_mov_b.pair_kind = Some("live_photo".into());
+    req_mov_b.pair_primary_hash = Some(blake3::Hash::from_bytes(hash_still_b).to_hex().to_string());
+    let dup_reply = delivery
+        .offer(provider_transport.node_id(), &req_mov_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_reply.state, "completed",
+        "duplicate companion MOV must resolve immediately without re-fetching"
+    );
+
+    let pair_b = db
+        .get_pair_by_primary(&hash_still_b)
+        .await
+        .unwrap()
+        .expect("dedup companion flow.offer must idempotently write asset_pair");
+    assert_eq!(pair_b.companion_hash, hash_mov);
+    assert_eq!(pair_b.pair_kind, storage::PairKind::LivePhoto);
+
+    // 统计 originals/ 下所有物理文件：只能有 2 张静图 + 1 份 MOV（共 3 份，严格 1x 占盘）。
+    fn count_files(dir: &std::path::Path) -> usize {
+        let mut n = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                n += count_files(&p);
+            } else {
+                n += 1;
+            }
+        }
+        n
+    }
+    assert_eq!(
+        count_files(&root.path().join("originals")),
+        3,
+        "companion MOV dedup hit must not write a second MOV copy on disk"
+    );
+}

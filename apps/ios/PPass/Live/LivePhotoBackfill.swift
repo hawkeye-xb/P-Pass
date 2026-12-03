@@ -1,6 +1,8 @@
 import Foundation
+import Photos
 import PPassCore
 import PPassMedia
+import PPassTransport
 
 /// Live Photo 配对视频（`.pairedVideo`）回填前置条件快照。
 struct LivePhotoBackfillConditions: Equatable, Sendable {
@@ -52,13 +54,377 @@ enum CompanionUploadOutcome: Equatable, Sendable {
     case failed(String)
 }
 
+/// 单次伴随 MOV 上传元数据（用于构造 `flow.offer` 的文件名、MIME、拍摄时间与来源相册线索）。
+struct CompanionUploadMetadata: Equatable, Sendable {
+    let fileName: String
+    let mimeType: String
+    let sizeBytes: Int64
+    let captureAtMs: Int64
+    let sourceAlbum: String?
+
+    init(
+        fileName: String,
+        mimeType: String = "video/quicktime",
+        sizeBytes: Int64,
+        captureAtMs: Int64 = 0,
+        sourceAlbum: String? = nil
+    ) {
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.captureAtMs = captureAtMs
+        self.sourceAlbum = sourceAlbum
+    }
+}
+
 protocol CompanionClipUploading: AnyObject, Sendable {
+    func uploadCompanionClip(
+        order: CompanionOrder,
+        fileURL: URL,
+        companionHash: String,
+        metadata: CompanionUploadMetadata
+    ) async -> CompanionUploadOutcome
+
     func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome
+}
+
+extension CompanionClipUploading {
+    func uploadCompanionClip(
+        order: CompanionOrder,
+        fileURL: URL,
+        companionHash: String,
+        metadata: CompanionUploadMetadata
+    ) async -> CompanionUploadOutcome {
+        await uploadCompanionClip(order: order, fileURL: fileURL, companionHash: companionHash)
+    }
+
+    func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        let name = fileURL.lastPathComponent.isEmpty ? "IMG_LIVE.MOV" : fileURL.lastPathComponent
+        return await uploadCompanionClip(
+            order: order,
+            fileURL: fileURL,
+            companionHash: companionHash,
+            metadata: CompanionUploadMetadata(fileName: name, mimeType: "video/quicktime", sizeBytes: size)
+        )
+    }
 }
 
 final class NoopCompanionClipUploader: CompanionClipUploading, @unchecked Sendable {
     func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
         .failed("companion upload bridge not yet wired")
+    }
+}
+
+/// #2264: 将 `.MOV` 临时文件导入本机 iroh-blobs provider 的最小端口（生产 = `NativeProvider` FFI；单测可注入假实现）。
+protocol CompanionBlobImporting: Sendable {
+    func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64)
+    func releaseCompanionBlob(hash: String)
+}
+
+struct FfiCompanionBlobImporter: CompanionBlobImporting {
+    let provider: NativeProvider
+
+    func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) {
+        let path = url.path
+        let imported = try await provider.run { try $0.importFile(path: path) }
+        return (hash: imported.hash, sizeBytes: Int64(imported.size))
+    }
+
+    func releaseCompanionBlob(hash: String) {
+        try? provider.ffi.release(hash: hash)
+    }
+}
+
+/// #2264: 元数据级 Live Photo 探测（只读 PHAsset 元数据，绝不触发 iCloud 下载或读文件字节）。
+protocol LivePhotoAssetChecking: Sendable {
+    func livePhotoMediaIds(among mediaIds: [String]) -> Set<String>
+    func captureAtMs(for mediaId: String) -> Int64
+}
+
+struct PhotoKitLivePhotoChecker: LivePhotoAssetChecking {
+    func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> {
+        guard !mediaIds.isEmpty else { return [] }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: mediaIds, options: nil)
+        var result = Set<String>()
+        fetched.enumerateObjects { asset, _, _ in
+            if asset.mediaType == .image, asset.mediaSubtypes.contains(.photoLive) {
+                result.insert(asset.localIdentifier)
+            }
+        }
+        return result
+    }
+
+    func captureAtMs(for mediaId: String) -> Int64 {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [mediaId], options: nil).firstObject else {
+            return 0
+        }
+        return PhotoMediaSource.capturedAtMs(asset) ?? 0
+    }
+}
+
+/// #2264: Live Photo 配对 `.MOV` 生产上传器（复用原生 `Provider` + `flow.offer` 通道）：
+/// - 握手校验桌面支持 `livephoto.v1`（老桌面不传且不误标完成/失败）；
+/// - 使用独立 `queue_sequence` 命名空间（`1 << 46 + order.id`）与 `companion-<id>` 租约，绝不与主图或手选序列冲突；
+/// - 携带 `pair_role = "companion"`、`pair_kind = "live_photo"`、`pair_primary_hash = order.primaryHash`；
+/// - 桌面去重命中时单次往返即收四字段回执完成并幂等登记 `asset_pair`，零重复落盘；
+/// - 取消（用户暂停 / 关自动备份 / 退后台）立即停本地传输并发有界 `flow.suspend`。
+final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendable {
+    /// 与普通 `orders`（含 `adoptDesktop` `nowMs`）及 `PickedQueue`（`1 << 40`）完全隔离的 `queue_sequence` 基址。
+    static let queueSequenceBase: Int64 = 1 << 46
+    static let maxPollAttempts = 120
+    static let defaultPollIntervalMs: Int64 = 250
+
+    private let importer: any CompanionBlobImporting
+    private let blobProvider: any BlobProvider
+    private let desktop: any FlowDesktop
+    private let currentPairingId: @Sendable () -> String?
+    private let pairingLoss: PairingLoss
+    private let logger: CoreLogger
+    private let sleepMs: @Sendable (Int64) async throws -> Void
+    private let pollIntervalMs: Int64
+    private let capabilityLock = NSLock()
+    private var verifiedLivePhotoPairingId: String?
+
+    init(
+        importer: any CompanionBlobImporting,
+        blobProvider: any BlobProvider,
+        desktop: any FlowDesktop,
+        currentPairingId: @escaping @Sendable () -> String?,
+        pairingLoss: PairingLoss = PairingLoss(),
+        logger: CoreLogger = NoopLogger(),
+        pollIntervalMs: Int64 = FlowCompanionClipUploader.defaultPollIntervalMs,
+        sleepMs: (@Sendable (Int64) async throws -> Void)? = nil
+    ) {
+        self.importer = importer
+        self.blobProvider = blobProvider
+        self.desktop = desktop
+        self.currentPairingId = currentPairingId
+        self.pairingLoss = pairingLoss
+        self.logger = logger
+        self.pollIntervalMs = max(pollIntervalMs, 1)
+        self.sleepMs = sleepMs ?? { ms in
+            try await Task.sleep(nanoseconds: UInt64(max(0, ms)) * 1_000_000)
+        }
+    }
+
+    static func queueSequence(for companionOrderId: Int64) -> Int64 {
+        queueSequenceBase + companionOrderId
+    }
+
+    static func leaseToken(for companionOrderId: Int64) -> String {
+        "companion-\(companionOrderId)"
+    }
+
+    func uploadCompanionClip(
+        order: CompanionOrder,
+        fileURL: URL,
+        companionHash: String,
+        metadata: CompanionUploadMetadata
+    ) async -> CompanionUploadOutcome {
+        guard let pairingId = currentPairingId(), !pairingId.isEmpty else {
+            return .networkUnavailable
+        }
+        if !order.pairingId.isEmpty, order.pairingId != pairingId {
+            return .networkUnavailable
+        }
+        guard LiveTimeline.isContentHash(companionHash), LiveTimeline.isContentHash(order.primaryHash) else {
+            return .failed("invalid companion or primary content hash")
+        }
+        guard metadata.sizeBytes > 0 else {
+            return .failed("companion mov has zero bytes")
+        }
+
+        // 1. 核对桌面声明 livephoto.v1 能力（老桌面跳过不消耗重试次数、不标完成）。
+        switch await ensureLivePhotoCapability(pairingId: pairingId) {
+        case .supported:
+            break
+        case .unsupported, .unreachable:
+            return .networkUnavailable
+        }
+
+        if Task.isCancelled { return .networkUnavailable }
+
+        // 2. 通过 Rust Provider FFI 导入临时 MOV 并核对 BLAKE3 哈希与字节数。
+        let imported: (hash: String, sizeBytes: Int64)
+        do {
+            imported = try await importer.importCompanionFile(at: fileURL)
+        } catch is CancellationError {
+            return .networkUnavailable
+        } catch {
+            logger.log("live-backfill: import companion failed: \(error)")
+            return .failed("import failed: \(error)")
+        }
+        defer { importer.releaseCompanionBlob(hash: imported.hash) }
+
+        guard imported.sizeBytes > 0, imported.hash.lowercased() == companionHash.lowercased() else {
+            logger.log("live-backfill: imported companion hash/size mismatch")
+            return .failed("imported companion hash mismatch")
+        }
+
+        let seq = Self.queueSequence(for: order.id)
+        let leaseToken = Self.leaseToken(for: order.id)
+        let lease = ProviderLease(orderId: seq, leaseToken: leaseToken, contentHash: imported.hash)
+
+        let ticket: String
+        do {
+            ticket = try await blobProvider.serve(lease)
+        } catch is CancellationError {
+            return .networkUnavailable
+        } catch let failure as ProviderFailure {
+            switch failure {
+            case .offline:
+                return .networkUnavailable
+            case .sourceMissing, .sourceChanged:
+                return .failed("companion temp source unavailable")
+            }
+        } catch {
+            logger.log("live-backfill: serve companion failed: \(error)")
+            return .networkUnavailable
+        }
+
+        if Task.isCancelled {
+            blobProvider.pause(lease)
+            return .networkUnavailable
+        }
+
+        let fileName = metadata.fileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "IMG_\(order.primaryHash.prefix(8)).MOV"
+            : metadata.fileName
+        let mimeType = metadata.mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "video/quicktime"
+            : metadata.mimeType
+        let fetch = FlowFetchRequest(
+            queueSequence: UInt64(seq),
+            pairingId: pairingId,
+            leaseToken: leaseToken,
+            contentHash: imported.hash,
+            fileName: fileName,
+            mediaType: mimeType,
+            provider: ticket,
+            captureAtMs: metadata.captureAtMs,
+            sizeBytes: imported.sizeBytes,
+            source: nil,
+            sourceAlbum: metadata.sourceAlbum,
+            sourceKind: "library",
+            pairGroupId: nil,
+            pairRole: "companion",
+            pairKind: "live_photo",
+            pairPrimaryHash: order.primaryHash
+        )
+        let tuple = FlowTupleRef(queueSequence: fetch.queueSequence, pairingId: fetch.pairingId, leaseToken: fetch.leaseToken)
+
+        do {
+            let reply = try await desktop.offer(fetch)
+            if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+                return done
+            }
+            return try await pollUntilSettled(fetch: fetch, tuple: tuple, lease: lease, pairingId: pairingId)
+        } catch is CancellationError {
+            await suspendAfterCancel(tuple: tuple, lease: lease)
+            return .networkUnavailable
+        } catch let rejected as DesktopRejected {
+            blobProvider.pause(lease)
+            pairingLoss.record(pairingId: pairingId, failure: rejected)
+            if rejected.reasonClass == .itemFailure {
+                return .failed("desktop rejected companion: \(rejected.reason)")
+            }
+            return .networkUnavailable
+        } catch {
+            if Task.isCancelled {
+                await suspendAfterCancel(tuple: tuple, lease: lease)
+                return .networkUnavailable
+            }
+            blobProvider.pause(lease)
+            logger.log("live-backfill: companion offer/poll error: \(error)")
+            return .networkUnavailable
+        }
+    }
+
+    private enum CapabilityCheck {
+        case supported, unsupported, unreachable
+    }
+
+    private func ensureLivePhotoCapability(pairingId: String) async -> CapabilityCheck {
+        if capabilityLock.withLock({ verifiedLivePhotoPairingId == pairingId }) {
+            return .supported
+        }
+        do {
+            let hello = try await desktop.hello()
+            if hello.capabilities.contains(Capabilities.livephoto) {
+                capabilityLock.withLock { verifiedLivePhotoPairingId = pairingId }
+                return .supported
+            }
+            logger.log("live-backfill: desktop does not advertise \(Capabilities.livephoto); deferring")
+            return .unsupported
+        } catch let rejected as DesktopRejected {
+            pairingLoss.record(pairingId: pairingId, failure: rejected)
+            return .unreachable
+        } catch {
+            return .unreachable
+        }
+    }
+
+    private func acceptIfCompleted(
+        _ reply: FlowStatusReply,
+        fetch: FlowFetchRequest,
+        lease: ProviderLease
+    ) throws -> CompanionUploadOutcome? {
+        switch try flowStatusPollOutcome(reply) {
+        case let .completed(receipt):
+            _ = try relayFlowCompletion(receipt, fetch)
+            blobProvider.releaseRetention(lease)
+            return .uploaded
+        case .cancelled:
+            blobProvider.pause(lease)
+            return .networkUnavailable
+        case .keepPolling:
+            return nil
+        }
+    }
+
+    private func pollUntilSettled(
+        fetch: FlowFetchRequest,
+        tuple: FlowTupleRef,
+        lease: ProviderLease,
+        pairingId: String
+    ) async throws -> CompanionUploadOutcome {
+        for _ in 0..<Self.maxPollAttempts {
+            try Task.checkCancellation()
+            if currentPairingId() != pairingId {
+                blobProvider.pause(lease)
+                return .networkUnavailable
+            }
+            let local = blobProvider.transferStatus()
+            if case let .aborted(_, source) = local {
+                if source != nil {
+                    blobProvider.pause(lease)
+                    return .failed("companion source fault while serving")
+                }
+                let reply = try await desktop.status(tuple)
+                if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+                    return done
+                }
+                blobProvider.pause(lease)
+                return .networkUnavailable
+            }
+            try await sleepMs(pollIntervalMs)
+            try Task.checkCancellation()
+            let reply = try await desktop.status(tuple)
+            if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+                return done
+            }
+        }
+        blobProvider.pause(lease)
+        return .networkUnavailable
+    }
+
+    private func suspendAfterCancel(tuple: FlowTupleRef, lease: ProviderLease) async {
+        blobProvider.pause(lease)
+        let desktop = self.desktop
+        _ = await Task.detached(priority: .utility) {
+            try? await desktop.suspendFetch(tuple)
+        }.value
     }
 }
 
@@ -72,12 +438,16 @@ enum LivePhotoBackfillRunResult: Equatable, Sendable {
 /// Live Photo 配对 MOV 低扰回填调度器（复用 PR #2268 的 `companion_orders` 与 `OriginalFetcher.fetchPairedVideoAndHash`）。
 actor LivePhotoBackfillCoordinator {
     static let batchSize = 8
+    static let seedScanPageSize = 128
 
     private let store: OrderStore
     private let fetcher: OriginalFetcher
     private let hasher: ContentHasher
     private let uploader: CompanionClipUploading
     private let conditionsProvider: @Sendable (_ isForeground: Bool) -> LivePhotoBackfillConditions
+    private let livePhotoChecker: (any LivePhotoAssetChecking)?
+    private let sourceAlbumResolver: (@Sendable (Order) -> String?)?
+    private let isEngineBusy: @Sendable () -> Bool
     private let logger: CoreLogger
     private var activeTask: Task<LivePhotoBackfillRunResult, Never>?
 
@@ -87,6 +457,9 @@ actor LivePhotoBackfillCoordinator {
         hasher: ContentHasher,
         uploader: CompanionClipUploading,
         conditions: @escaping @Sendable (_ isForeground: Bool) -> LivePhotoBackfillConditions,
+        livePhotoChecker: (any LivePhotoAssetChecking)? = nil,
+        sourceAlbumResolver: (@Sendable (Order) -> String?)? = nil,
+        isEngineBusy: @escaping @Sendable () -> Bool = { false },
         logger: CoreLogger
     ) {
         self.store = store
@@ -94,6 +467,9 @@ actor LivePhotoBackfillCoordinator {
         self.hasher = hasher
         self.uploader = uploader
         self.conditionsProvider = conditions
+        self.livePhotoChecker = livePhotoChecker
+        self.sourceAlbumResolver = sourceAlbumResolver
+        self.isEngineBusy = isEngineBusy
         self.logger = logger
     }
 
@@ -126,9 +502,64 @@ actor LivePhotoBackfillCoordinator {
         activeTask = nil
     }
 
+    /// 扫描已确认（先静图后配对 MOV）的 PhotoKit 订单，将尚未登记的 `.photoLive` 资产幂等写入 `companion_orders`。
+    private func seedConfirmedLivePhotoOrders(isForeground: Bool) -> LivePhotoBackfillSkipReason? {
+        guard let checker = livePhotoChecker else { return nil }
+        var afterId: Int64 = 0
+        while true {
+            if Task.isCancelled { return nil }
+            if let skip = LivePhotoBackfillGate.evaluate(conditionsProvider(isForeground)) {
+                return skip
+            }
+            let page: [Order]
+            do {
+                page = try store.confirmedWithHashAfter(afterId, limit: Self.seedScanPageSize)
+            } catch {
+                logger.log("live-backfill: seed scan failed: \(error)")
+                return nil
+            }
+            guard !page.isEmpty else { return nil }
+            afterId = page.last?.id ?? afterId
+
+            var unrecorded: [(order: Order, primaryHash: String)] = []
+            for order in page {
+                guard !order.mediaId.hasPrefix("folder:"),
+                      let hash = order.contentHash,
+                      !hash.isEmpty
+                else { continue }
+                if (try? store.companionOrder(mediaId: order.mediaId, primaryHash: hash)) != nil {
+                    continue
+                }
+                unrecorded.append((order: order, primaryHash: hash))
+            }
+            guard !unrecorded.isEmpty else { continue }
+            let liveIds = checker.livePhotoMediaIds(among: unrecorded.map(\.order.mediaId))
+            for item in unrecorded where liveIds.contains(item.order.mediaId) {
+                do {
+                    _ = try store.upsertCompanionOrder(
+                        NewCompanionOrder(
+                            mediaId: item.order.mediaId,
+                            primaryHash: item.primaryHash,
+                            pairingId: item.order.pairingId
+                        )
+                    )
+                } catch {
+                    logger.log("live-backfill: seed upsert failed: \(error)")
+                }
+            }
+        }
+    }
+
     private func executeBatch(isForeground: Bool) async -> LivePhotoBackfillRunResult {
         if let skip = LivePhotoBackfillGate.evaluate(conditionsProvider(isForeground)) {
             return .skipped(skip)
+        }
+        // 不与主图 FlowEngine 抢单租约 NativeProvider；主图轮结束后由 afterCycle 自动续跑。
+        if isEngineBusy() {
+            return .empty
+        }
+        if let skip = seedConfirmedLivePhotoOrders(isForeground: isForeground) {
+            return .stoppedMidRun(skip)
         }
         do {
             _ = try store.requeueUploadingCompanionOrders()
@@ -154,9 +585,13 @@ actor LivePhotoBackfillCoordinator {
 
         for order in batch {
             if Task.isCancelled { break }
-            // 每处理一条前都重检用户停服务/条件门禁，确保中途暂停立刻收手。
+            // 每处理一条前都重检用户停服务/条件门禁与主引擎忙态，确保中途暂停立刻收手且不抢租约。
             if let skip = LivePhotoBackfillGate.evaluate(conditionsProvider(isForeground)) {
                 return .stoppedMidRun(skip)
+            }
+            if isEngineBusy() {
+                deferred += 1
+                break
             }
             guard (try? store.transitionCompanionOrder(order.id, expected: [.pending], to: .uploading)) == true else {
                 continue
@@ -176,7 +611,27 @@ actor LivePhotoBackfillCoordinator {
                         _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
                         return .stoppedMidRun(skip)
                     }
-                    switch await uploader.uploadCompanionClip(order: order, fileURL: original.fileURL, companionHash: companionHash) {
+                    if isEngineBusy() {
+                        _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
+                        deferred += 1
+                        break
+                    }
+                    let primaryOrder = try? store.currentForMedia(order.mediaId)
+                    let sourceAlbum = primaryOrder.flatMap { sourceAlbumResolver?($0) }
+                    let captureAtMs = livePhotoChecker?.captureAtMs(for: order.mediaId) ?? 0
+                    let metadata = CompanionUploadMetadata(
+                        fileName: original.info.originalFilename,
+                        mimeType: original.info.mimeType,
+                        sizeBytes: original.sizeBytes,
+                        captureAtMs: captureAtMs,
+                        sourceAlbum: sourceAlbum
+                    )
+                    switch await uploader.uploadCompanionClip(
+                        order: order,
+                        fileURL: original.fileURL,
+                        companionHash: companionHash,
+                        metadata: metadata
+                    ) {
                     case .uploaded:
                         _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .confirmed, companionHash: companionHash)
                         confirmed += 1
