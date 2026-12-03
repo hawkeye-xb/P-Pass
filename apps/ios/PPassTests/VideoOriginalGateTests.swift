@@ -160,7 +160,7 @@ final class VideoOriginalGateTests: XCTestCase {
     func test_viewer_page_only_fetches_original_from_play_button() throws {
         let src = try String(contentsOf: RepoPaths.root.appendingPathComponent("apps/ios/PPass/Photos/MediaViewer.swift"), encoding: .utf8)
         let page = try XCTUnwrap(src.range(of: "private struct ViewerPage")).lowerBound
-        let pageEnd = try XCTUnwrap(src.range(of: "private struct VideoCover")).lowerBound
+        let pageEnd = try XCTUnwrap(src.range(of: "struct VideoCover")).lowerBound
         XCTAssertFalse(src[page..<pageEnd].contains("timeline.original("), "ViewerPage must not fetch originals itself")
         XCTAssertTrue(src[page..<pageEnd].contains("onPlay: video.play"))
     }

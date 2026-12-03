@@ -1063,6 +1063,7 @@ fun PPassApp() {
                         connection = connection,
                         onViewerOpenChange = { photoViewerOpen = it },
                         onDetailOpenChange = { albumDetailOpen = it },
+                        onOpenBackupScope = { enterBucketPicker(s.pairing, firstTime = false) },
                         onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
                     )
                 },

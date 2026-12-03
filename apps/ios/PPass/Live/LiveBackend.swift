@@ -39,6 +39,7 @@ final class LiveBackend: @unchecked Sendable {
     let pendingAccessPrefs: PendingFullPhotoAccessPrefs
     let noticeStore: DefinitiveNoticeStore
     let pairingRemovedNotice: PairingRemovedNoticeStore
+    let reviewPromptPrefs: ReviewPromptPrefs
     let picked: PickedQueue
     let autoRule: AutoBackupRulePrefs
     let pairingLoss = PairingLoss()
@@ -193,6 +194,7 @@ final class LiveBackend: @unchecked Sendable {
         pendingAccessPrefs = PendingFullPhotoAccessPrefs(directory: dir, logger: logger)
         noticeStore = DefinitiveNoticeStore(directory: dir, logger: logger)
         pairingRemovedNotice = PairingRemovedNoticeStore(directory: dir)
+        reviewPromptPrefs = ReviewPromptPrefs(directory: dir, logger: logger)
         picked = PickedQueue(directory: dir, logger: logger)
         autoRule = AutoBackupRulePrefs(directory: dir, logger: logger)
         // 须在任何 markOnboarded 前定老用户通知开关默认值
@@ -587,7 +589,8 @@ final class LiveBackend: @unchecked Sendable {
                        engine: LiveEngineAdapter(backend: self),
                        pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice),
                        cacheStorage: cacheStorage,
-                       albums: albums)
+                       albums: albums,
+                       reviewPrompt: LiveReviewPromptService(prefs: reviewPromptPrefs, logger: logger))
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
@@ -1104,6 +1107,49 @@ struct LivePairingRemovedNotice: PairingRemovedNoticeService {
     let store: PairingRemovedNoticeStore
     func pending() -> Bool { store.pending() }
     func dismiss() { store.clear() }
+}
+
+/// 评分提示条终身交互状态落盘端口（#2246）。
+final class LiveReviewPromptService: ReviewPromptService, @unchecked Sendable {
+    private let prefs: ReviewPromptPrefs
+    private let logger: CoreLogger
+
+    init(prefs: ReviewPromptPrefs, logger: CoreLogger) {
+        self.prefs = prefs
+        self.logger = logger
+    }
+
+    func state() -> ReviewPromptState { prefs.state() }
+
+    func recordBannerRated() throws {
+        do {
+            try prefs.markBannerRated()
+            logger.log("review-prompt: banner rate persisted")
+        } catch {
+            logger.log("review-prompt: write failed (bannerRated): \(error)")
+            throw error
+        }
+    }
+
+    func recordBannerDismissed() throws {
+        do {
+            try prefs.markBannerDismissed()
+            logger.log("review-prompt: banner dismiss persisted")
+        } catch {
+            logger.log("review-prompt: write failed (bannerDismissed): \(error)")
+            throw error
+        }
+    }
+
+    func recordMoreEntryTapped() throws {
+        do {
+            try prefs.markMoreEntryTapped()
+            logger.log("review-prompt: more entry persisted")
+        } catch {
+            logger.log("review-prompt: write failed (moreEntryTapped): \(error)")
+            throw error
+        }
+    }
 }
 
 /// 设置页三桶缓存只读统计与清理（只清三桶文件与内存缩略图，绝不动离线索引与备份账本）。

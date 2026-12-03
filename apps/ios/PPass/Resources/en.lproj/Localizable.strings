@@ -212,3 +212,4 @@
 "source_selected" = "Selected";
 "source_unselected" = "Not selected";
 "source_more_actions" = "More actions";
+"albums_mine_readonly_hint" = "Generated automatically from your phone's backup range. Add or remove albums in Backup range.";

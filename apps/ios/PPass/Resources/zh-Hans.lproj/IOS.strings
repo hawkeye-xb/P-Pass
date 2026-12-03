@@ -125,7 +125,6 @@
 "albums_op_failed" = "操作未完成，请稍后重试";
 "albums_added_notice" = "已加入相册（%ld 张）";
 "albums_removed_notice" = "已从相册移出（%ld 张）";
-"albums_mine_readonly_hint" = "来自备份范围映射，传完后由 P-Pass 独立托管";
 "batch_select_action" = "选择";
 "batch_cancel_action" = "取消";
 "batch_selected_count" = "已选 %ld 张";
@@ -149,3 +148,9 @@
 /* #2204：iOS 26+ BGContinuedProcessingTask 灵动岛与锁屏进度文案（仅通用标题与计数/百分比，不含文件名、相册名、电脑名或节点 ID）。 */
 "continued_backup_title" = "正在备份照片";
 "continued_backup_subtitle" = "正在备份第 %1$ld/%2$ld 项 · %3$ld%%";
+
+/* #2246：iOS 独有 App Store 静默评分轻提示条与「更多」页常驻评分入口（零主动弹窗，不进 Android）。 */
+"review_prompt_banner_body" = "已备份 %ld 张照片，如果帮上了忙，欢迎在 App Store 留个评价。";
+"review_prompt_banner_action" = "去评价";
+"review_prompt_banner_close" = "关闭评分提示";
+"setting_rate_app" = "在 App Store 评价";

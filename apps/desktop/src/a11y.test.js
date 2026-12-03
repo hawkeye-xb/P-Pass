@@ -462,6 +462,15 @@ describe("#1132 axe 扫描零 violation", () => {
     vi.useRealTimers();
     const nav = document.querySelector("aside.sidebar nav");
     await fireEvent.click(nav.querySelectorAll("button")[2]);
+    expect(await screen.findByTestId("album-source-subtitle")).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+    await fireEvent.click(await screen.findByRole("button", { name: /^相机/ }));
+    const sourceMore = await screen.findByTestId("album-detail-more");
+    await fireEvent.pointerDown(sourceMore, { button: 0, ctrlKey: false });
+    expect(await screen.findByTestId("album-source-readonly-note")).toBeTruthy();
+    expect((await scan()).map(fmt)).toEqual([]);
+    await fireEvent.keyDown(document, { key: "Escape" });
+    await fireEvent.click(screen.getByRole("button", { name: "返回相册列表" }));
     await fireEvent.click(await screen.findByRole("button", { name: /^周末相册/ }));
     await fireEvent.click(await screen.findByRole("button", { name: "添加照片" }));
     expect(await screen.findByTestId("album-photo-picker-grid")).toBeTruthy();

@@ -123,7 +123,6 @@
 "albums_op_failed" = "Action failed. Please try again.";
 "albums_added_notice" = "Added %ld items to album";
 "albums_removed_notice" = "Removed %ld items from album";
-"albums_mine_readonly_hint" = "Mapped from your backup scope and managed by P-Pass after upload.";
 "batch_select_action" = "Select";
 "batch_cancel_action" = "Cancel";
 "batch_selected_count" = "%ld selected";
@@ -147,3 +146,9 @@
 /* #2204: iOS 26+ BGContinuedProcessingTask Dynamic Island / Lock Screen copy (generic title + item count/percent only; no file name, album name, computer name, or node ID). */
 "continued_backup_title" = "Backing up photos";
 "continued_backup_subtitle" = "Backing up item %1$ld of %2$ld · %3$ld%%";
+
+/* #2246: iOS-only quiet review prompt banner and persistent More screen App Store rating entry (no StoreKit modal popup). */
+"review_prompt_banner_body" = "%ld photos backed up. If P-Pass helps, please leave a review.";
+"review_prompt_banner_action" = "Review";
+"review_prompt_banner_close" = "Dismiss rating prompt";
+"setting_rate_app" = "Review on the App Store";

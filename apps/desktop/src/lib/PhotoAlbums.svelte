@@ -9,6 +9,7 @@
   import ImagesIcon from "@lucide/svelte/icons/images";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PlusIcon from "@lucide/svelte/icons/plus";
+  import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
   import Trash2Icon from "@lucide/svelte/icons/trash-2";
   import XIcon from "@lucide/svelte/icons/x";
   import AlbumPhotoPickerDialog from "./AlbumPhotoPickerDialog.svelte";
@@ -316,23 +317,25 @@
           >
             {t("ui.photos_select")}
           </Button>
-          {#if album.kind === "shared"}
-            <DropdownMenu.Root>
-              <DropdownMenu.Trigger
-                class="inline-flex size-10 cursor-pointer items-center justify-center rounded-md border-[1.5px] border-border-strong bg-transparent text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=open]:bg-linen"
-                aria-label={t("ui.photo_more_actions")}
-                title={t("ui.photo_more_actions")}
-                disabled={busy}
-                data-testid="album-detail-more"
-              >
-                <EllipsisIcon class="size-5" aria-hidden="true" />
-              </DropdownMenu.Trigger>
-              <DropdownMenu.Content
-                align="end"
-                sideOffset={6}
-                portalProps={{ disabled: true }}
-                class="z-50 w-auto min-w-[180px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"
-              >
+          <DropdownMenu.Root>
+            <DropdownMenu.Trigger
+              class="inline-flex size-10 cursor-pointer items-center justify-center rounded-md border-[1.5px] border-border-strong bg-transparent text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=open]:bg-linen"
+              aria-label={t("ui.photo_more_actions")}
+              title={t("ui.photo_more_actions")}
+              disabled={busy}
+              data-testid="album-detail-more"
+            >
+              <EllipsisIcon class="size-5" aria-hidden="true" />
+            </DropdownMenu.Trigger>
+            <DropdownMenu.Content
+              align="end"
+              sideOffset={6}
+              portalProps={{ disabled: true }}
+              class={album.kind === "shared"
+                ? "z-50 w-auto min-w-[180px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"
+                : "z-50 w-auto min-w-[208px] max-w-[260px] rounded-md border border-border bg-paper p-1 text-ink shadow-lg"}
+            >
+              {#if album.kind === "shared"}
                 <DropdownMenu.Item class="cursor-pointer py-2" onSelect={() => startEdit(album)}>
                   <PencilIcon class="size-4" aria-hidden="true" />
                   <span>{t("ui.rename")}</span>
@@ -346,9 +349,26 @@
                   <Trash2Icon class="size-4" aria-hidden="true" />
                   <span>{t("ui.album_delete")}</span>
                 </DropdownMenu.Item>
-              </DropdownMenu.Content>
-            </DropdownMenu.Root>
-          {/if}
+              {:else}
+                <DropdownMenu.Item
+                  class="cursor-pointer py-2"
+                  disabled={view.loading}
+                  onSelect={() => browser.refresh()}
+                >
+                  <RefreshCwIcon class="size-4" aria-hidden="true" />
+                  <span>{view.loading ? t("ui.photos_refreshing") : t("ui.photos_refresh")}</span>
+                </DropdownMenu.Item>
+                <DropdownMenu.Separator />
+                <DropdownMenu.Label
+                  role="presentation"
+                  class="px-2 py-1.5 text-[12px] leading-[1.45] font-normal whitespace-normal text-ink-40"
+                  data-testid="album-source-readonly-note"
+                >
+                  {t("ui.album_source_readonly_note")}
+                </DropdownMenu.Label>
+              {/if}
+            </DropdownMenu.Content>
+          </DropdownMenu.Root>
         </div>
       {/if}
     </header>
@@ -427,9 +447,19 @@
       {/if}
     {:else}
       <div class="flex flex-col gap-7 pb-4">
-        {#each [["shared", "ui.album_shared", groups.shared], ["source", "ui.album_source", groups.source]] as [groupKey, title, albums] (groupKey)}
+        {#each [["shared", "ui.album_shared", null, groups.shared], ["source", "ui.album_source", "ui.album_source_subtitle", groups.source]] as [groupKey, title, subtitleKey, albums] (groupKey)}
           <section data-testid={`album-section-${groupKey}`}>
-            <h3 class="m-0 mb-3 text-[15px] font-semibold text-ink">{t(title)}</h3>
+            <div class="mb-3">
+              <h3 class="m-0 text-[15px] font-semibold text-ink">{t(title)}</h3>
+              {#if subtitleKey}
+                <p
+                  class="m-0 mt-1 text-[13px] leading-[1.45] text-ink-40"
+                  data-testid="album-source-subtitle"
+                >
+                  {t(subtitleKey)}
+                </p>
+              {/if}
+            </div>
             {#if !albums.length}
               <p class="m-0 text-[13.5px] text-ink-40">{t("ui.album_group_empty")}</p>
             {:else}

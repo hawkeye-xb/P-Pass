@@ -221,6 +221,8 @@ msg_keys! {
     UI_ALBUM_SHARED => "ui.album_shared",
     UI_ALBUM_SHARED_LABEL => "ui.album_shared_label",
     UI_ALBUM_SOURCE => "ui.album_source",
+    UI_ALBUM_SOURCE_SUBTITLE => "ui.album_source_subtitle",
+    UI_ALBUM_SOURCE_READONLY_NOTE => "ui.album_source_readonly_note",
     UI_ALBUM_COUNT => "ui.album_count",
     UI_ALBUM_THIS_COMPUTER => "ui.album_this_computer",
     UI_ALBUM_SOURCE_DEVICE => "ui.album_source_device",
@@ -480,6 +482,13 @@ msg_keys! {
     UI_CLOSE => "ui.close",
     UI_PAIR_GENERATING => "ui.pair_generating",
     UI_VIDEO_LOAD_FAILED => "ui.video_load_failed",
+    UI_VIDEO_CONTROLS => "ui.video_controls",
+    UI_VIDEO_PLAY => "ui.video_play",
+    UI_VIDEO_PAUSE => "ui.video_pause",
+    UI_VIDEO_SEEK => "ui.video_seek",
+    UI_VIDEO_MUTE => "ui.video_mute",
+    UI_VIDEO_UNMUTE => "ui.video_unmute",
+    UI_VIDEO_VOLUME => "ui.video_volume",
     UI_TRAY_OPEN => "ui.tray_open",
     /// #550: tray menu entry that exports the diagnostics bundle.
     UI_TRAY_EXPORT_LOGS => "ui.tray_export_logs",
@@ -1011,10 +1020,19 @@ mod tests {
             UI_ABOUT_PRIVACY,
             UI_ABOUT_OPEN_FAILED,
             UI_LANGUAGE,
+            UI_VIDEO_CONTROLS,
+            UI_VIDEO_PLAY,
+            UI_VIDEO_PAUSE,
+            UI_VIDEO_SEEK,
+            UI_VIDEO_MUTE,
+            UI_VIDEO_UNMUTE,
+            UI_VIDEO_VOLUME,
+            UI_ALBUM_SOURCE_SUBTITLE,
+            UI_ALBUM_SOURCE_READONLY_NOTE,
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 445);
+        assert_eq!(ALL.len(), 454);
     }
 
     #[test]
