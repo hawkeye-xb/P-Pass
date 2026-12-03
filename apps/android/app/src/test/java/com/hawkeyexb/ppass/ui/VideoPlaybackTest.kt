@@ -3,6 +3,7 @@ package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.transport.OriginalExceedsDeclaredSizeException
+import com.hawkeyexb.ppass.transport.VideoRangeReader
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.CompletableDeferred
@@ -213,5 +214,77 @@ class VideoPlaybackTest {
         assertEquals(first.await(), second.await())
         assertEquals(1, downloads)
         assertEquals(VideoPhase.Cover, p.phase.value)
+    }
+
+    @Test
+    fun tappingPlayUsesStreamSourceWithoutFullDownloadAndPrepareOriginalStillDownloadsFullFile() = runBlocking {
+        val fakeReader = object : VideoRangeReader {
+            override val totalSize: Long = 500L * 1024 * 1024
+            override fun readRange(offset: Long, length: Int): ByteArray = ByteArray(0)
+            override fun cancel() = Unit
+            override fun close() = Unit
+        }
+        val p = VideoPlayback(
+            tag = "t",
+            declared = 500L * 1024 * 1024,
+            cache = File(dir, "v.mp4"),
+            freeBytes = { 0L }, // 流式播控不受全片 2x 空间检查阻塞
+            download = { dest, onProgress ->
+                downloads++
+                dest.writeBytes(ByteArray(128))
+                onProgress(128, 128)
+            },
+            streamHash = "a1".repeat(32),
+            openStreamReader = { fakeReader },
+            log = { logs += it },
+        )
+
+        // 1) 点播放立即进入 Stream 就绪态，不触发全片下载
+        p.play()
+        val ready = p.phase.value as VideoPhase.Ready
+        assertTrue(ready.source is VideoSource.Stream)
+        assertEquals(0, downloads)
+
+        // 2) 流式播放期间点保存/分享（prepareOriginal）仍必须走完整原片下载，且不打断 Ready(Stream) 播放状态
+        val p2 = VideoPlayback(
+            tag = "t2",
+            declared = 128L,
+            cache = File(dir, "v2.mp4"),
+            freeBytes = { videoSpaceNeeded(128L) },
+            download = { dest, onProgress ->
+                downloads++
+                dest.writeBytes(ByteArray(128))
+                onProgress(128, 128)
+            },
+            streamHash = "b2".repeat(32),
+            openStreamReader = { fakeReader },
+            log = { logs += it },
+        )
+        p2.play()
+        assertTrue((p2.phase.value as VideoPhase.Ready).source is VideoSource.Stream)
+        val original = p2.prepareOriginal()
+        assertTrue("保存/分享必须取完整原片而非流式对象", original is VideoSource.CachedFile)
+        assertEquals(1, downloads)
+        assertTrue("下载原片过程中不得打断正在进行的流式播放态", (p2.phase.value as VideoPhase.Ready).source is VideoSource.Stream)
+    }
+
+    @Test
+    fun tappingPlayFallsBackToDownloadWhenRangeStreamUnavailable() = runBlocking {
+        val p = VideoPlayback(
+            tag = "fallback",
+            declared = 1_000L,
+            cache = File(dir, "v-fb.mp4"),
+            freeBytes = { videoSpaceNeeded(1_000L) },
+            download = { dest, onProgress ->
+                downloads++
+                dest.writeBytes(ByteArray(1_000))
+                onProgress(1_000, 1_000)
+            },
+            openStreamReader = { null },
+            log = { logs += it },
+        )
+        p.play()
+        assertEquals(1, downloads)
+        assertTrue((p.phase.value as VideoPhase.Ready).source is VideoSource.CachedFile)
     }
 }
