@@ -20,11 +20,13 @@ use interprocess::local_socket::tokio::prelude::*;
 use interprocess::local_socket::GenericNamespaced;
 use proto::{
     capabilities, methods, AlbumAddItemsReply, AlbumCreateReply, AlbumDeleteReply, AlbumItemsReply,
-    AlbumListReply, AlbumRemoveItemsReply, AlbumRenameReply, AssetMeta, Hello, Reason, Req, Resp,
-    ThumbData, ThumbGet, ThumbSize, TimelinePage, TimelineQuery, PROTO_VER,
+    AlbumListReply, AlbumRemoveItemsReply, AlbumRenameReply, AssetMeta, Hello, MotionClip, Reason,
+    Req, Resp, ThumbData, ThumbGet, ThumbSize, TimelinePage, TimelineQuery, PROTO_VER,
 };
 use serde_json::{json, Value};
-use storage::{Asset, AssetPair, AssetSource, Db, PairKind, Pairing as PairingRow, Role};
+use storage::{
+    Asset, AssetMotion, AssetPair, AssetSource, Db, PairKind, Pairing as PairingRow, Role,
+};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use transport::{Blobs, IrohTransport, Transport, TransportConfig};
 
@@ -1288,4 +1290,273 @@ async fn committed_write_reports_pending_snapshot_and_noop_repairs_it() {
     );
     let event = events.try_recv().expect("repaired revision announced");
     assert_eq!(event["data"]["albums_rev"], created["albums_rev"]);
+}
+
+/// M2.5 (#2264 / #2265) 回归：
+/// - `timeline.page`、`asset.meta`、`album.items` 全链路水合 `motion_clip`：
+///   iPhone Live Photo (`offset == 0`, `blob_hash == companion`)、
+///   Android Motion Photo (`offset > 0`, `blob_hash == primary`)、
+///   普通静图与非 `ftyp` 假 `LIVE` 图为 `None`；
+/// - `asset_pair.companion_hash` 同时从 `timeline.page`、`album.items` 与 `album.list` 计数/封面中折叠隐藏。
+#[tokio::test(flavor = "multi_thread")]
+async fn motion_clip_projection_and_companion_folding_across_timeline_asset_and_albums() {
+    let h = setup_full_harness().await;
+    let member = endpoint().await;
+    member.add_peer(h.storage_addr.clone());
+    pair_device(&h.db, &member.node_id().0, "Member Phone", Role::Member).await;
+
+    let live_primary = [0xA1u8; 32];
+    let live_companion = [0xA2u8; 32];
+    let android_motion = [0xB1u8; 32];
+    let fake_live_still = [0xC1u8; 32];
+
+    for (hash, rel, media_type, bytes, taken_at) in [
+        (
+            live_primary,
+            "originals/IMG_LIVE.HEIC",
+            "image/heic",
+            400_000i64,
+            1_700_000_400_000i64,
+        ),
+        (
+            live_companion,
+            "originals/IMG_LIVE.MOV",
+            "video/quicktime",
+            1_800_000i64,
+            1_700_000_400_000i64,
+        ),
+        (
+            android_motion,
+            "originals/PXL_MOTION.jpg",
+            "image/jpeg",
+            684_382i64,
+            1_700_000_300_000i64,
+        ),
+        (
+            fake_live_still,
+            "originals/PXL_FAKE_TRUNCATED.jpg",
+            "image/jpeg",
+            12_634i64,
+            1_700_000_200_000i64,
+        ),
+    ] {
+        h.db.insert_asset(&Asset {
+            hash: hash.to_vec(),
+            rel_path: rel.into(),
+            media_type: media_type.into(),
+            bytes,
+            taken_at: Some(taken_at),
+            width: Some(1280),
+            height: Some(960),
+            src_device: member.node_id().0.to_vec(),
+            added_at: taken_at,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+    }
+
+    // iPhone Live Photo pair: primary HEIC + companion MOV.
+    h.db.upsert_asset_pair(&AssetPair {
+        pair_id: "live-pair-01".into(),
+        pair_kind: PairKind::LivePhoto,
+        primary_hash: live_primary.to_vec(),
+        companion_hash: live_companion.to_vec(),
+        src_device: member.node_id().0.to_vec(),
+        created_at: 1_700_000_400_000,
+    })
+    .await
+    .unwrap();
+
+    // Android Motion Photo single-file offset metadata (fake_live_still intentionally stays None).
+    h.db.set_asset_motion(
+        &android_motion,
+        Some(&AssetMotion {
+            offset: 8_524,
+            bytes: 675_858,
+            kind: PairKind::MotionPhoto,
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Put ALL four assets (including companion MOV) into a shared album to verify companion folding in albums too.
+    let (mut ipc_r, mut ipc_w) = connect_ipc(&h.ipc_socket, &h.ipc_token).await;
+    let created: AlbumCreateReply = serde_json::from_value(
+        ipc_call(
+            &mut ipc_r,
+            &mut ipc_w,
+            methods::ALBUM_CREATE,
+            json!({"name": "Motion Album"}),
+        )
+        .await
+        .result
+        .unwrap(),
+    )
+    .unwrap();
+    let album_id = created.album.album_id;
+    let added = ipc_call(
+        &mut ipc_r,
+        &mut ipc_w,
+        methods::ALBUM_ADD_ITEMS,
+        json!({
+            "album_id": album_id,
+            "hashes": [
+                hex32(&live_companion),
+                hex32(&live_primary),
+                hex32(&android_motion),
+                hex32(&fake_live_still),
+            ],
+        }),
+    )
+    .await;
+    assert!(added.ok, "album.add_items failed: {added:?}");
+
+    let expected_live_clip = MotionClip {
+        blob_hash: hex32(&live_companion),
+        offset: 0,
+        length: 1_800_000,
+        kind: "live_photo".into(),
+    };
+    let expected_android_clip = MotionClip {
+        blob_hash: hex32(&android_motion),
+        offset: 8_524,
+        length: 675_858,
+        kind: "motion_photo".into(),
+    };
+
+    // 1. timeline.page over QUIC: companion MOV folded out; Live + Android Motion carry motion_clip; fake still has None.
+    let page_resp = quic_call(
+        &member,
+        h.storage_tp.node_id(),
+        methods::TIMELINE_PAGE,
+        serde_json::to_value(TimelineQuery {
+            cursor: None,
+            limit: 20,
+            device_id: None,
+            album_id: None,
+            media_kind: None,
+        })
+        .unwrap(),
+    )
+    .await;
+    assert!(page_resp.ok, "timeline.page failed: {page_resp:?}");
+    let page: TimelinePage = serde_json::from_value(page_resp.result.unwrap()).unwrap();
+    let hashes: Vec<&str> = page.items.iter().map(|i| i.hash.as_str()).collect();
+    assert_eq!(
+        hashes.len(),
+        3,
+        "companion MOV must be folded out: {hashes:?}"
+    );
+    assert!(
+        !hashes.contains(&hex32(&live_companion).as_str()),
+        "companion MOV leaked into timeline.page"
+    );
+    let item_by_hash = |target: &[u8; 32]| -> &AssetMeta {
+        let want = hex32(target);
+        page.items
+            .iter()
+            .find(|i| i.hash == want)
+            .unwrap_or_else(|| panic!("missing {want} in timeline.page"))
+    };
+    assert_eq!(
+        item_by_hash(&live_primary).motion_clip.as_ref(),
+        Some(&expected_live_clip)
+    );
+    assert_eq!(
+        item_by_hash(&android_motion).motion_clip.as_ref(),
+        Some(&expected_android_clip)
+    );
+    assert_eq!(item_by_hash(&fake_live_still).motion_clip, None);
+
+    // 2. asset.meta over QUIC and IPC: returns identical motion_clip hydration.
+    for (target, expected) in [
+        (&live_primary, Some(expected_live_clip.clone())),
+        (&android_motion, Some(expected_android_clip.clone())),
+        (&fake_live_still, None),
+    ] {
+        let meta_resp = quic_call(
+            &member,
+            h.storage_tp.node_id(),
+            methods::ASSET_META,
+            json!({ "hash": hex32(target) }),
+        )
+        .await;
+        assert!(meta_resp.ok, "asset.meta failed: {meta_resp:?}");
+        let meta: AssetMeta = serde_json::from_value(meta_resp.result.unwrap()).unwrap();
+        assert_eq!(meta.motion_clip, expected);
+    }
+
+    // 3. album.list + album.items over QUIC: companion MOV folded from count, cover, and page; motion_clip hydrated.
+    let list_resp = quic_call(
+        &member,
+        h.storage_tp.node_id(),
+        methods::ALBUM_LIST,
+        json!({}),
+    )
+    .await;
+    let list: AlbumListReply = serde_json::from_value(list_resp.result.unwrap()).unwrap();
+    let album_summary = list
+        .albums
+        .iter()
+        .find(|a| a.album_id == album_id)
+        .expect("album present in album.list");
+    assert_eq!(
+        album_summary.item_count, 3,
+        "album.list item_count must exclude folded companion MOV"
+    );
+    assert_ne!(
+        album_summary.cover_hash.as_deref(),
+        Some(hex32(&live_companion).as_str()),
+        "album cover must never resolve to a folded companion MOV"
+    );
+
+    let items_resp = quic_call(
+        &member,
+        h.storage_tp.node_id(),
+        methods::ALBUM_ITEMS,
+        json!({ "album_id": album_id, "limit": 20 }),
+    )
+    .await;
+    assert!(items_resp.ok, "album.items failed: {items_resp:?}");
+    let album_page: AlbumItemsReply = serde_json::from_value(items_resp.result.unwrap()).unwrap();
+    assert_eq!(
+        album_page.items.len(),
+        3,
+        "companion MOV must be folded out of album.items"
+    );
+    assert!(
+        album_page
+            .items
+            .iter()
+            .all(|it| it.asset.hash != hex32(&live_companion)),
+        "companion MOV leaked into album.items"
+    );
+    let album_live = album_page
+        .items
+        .iter()
+        .find(|it| it.asset.hash == hex32(&live_primary))
+        .unwrap();
+    let album_android = album_page
+        .items
+        .iter()
+        .find(|it| it.asset.hash == hex32(&android_motion))
+        .unwrap();
+    let album_fake = album_page
+        .items
+        .iter()
+        .find(|it| it.asset.hash == hex32(&fake_live_still))
+        .unwrap();
+    assert_eq!(
+        album_live.asset.motion_clip.as_ref(),
+        Some(&expected_live_clip)
+    );
+    assert_eq!(
+        album_android.asset.motion_clip.as_ref(),
+        Some(&expected_android_clip)
+    );
+    assert_eq!(album_fake.asset.motion_clip, None);
 }

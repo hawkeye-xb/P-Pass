@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use proto::{AssetMeta, BlobTicketResponse, ThumbGet, ThumbSize, TimelineQuery};
+use proto::{AssetMeta, BlobTicketResponse, MotionClip, ThumbGet, ThumbSize, TimelineQuery};
 use storage::{AssetMetaExtra, Db, TimelineFilter, TimelineMediaKind};
 use transport::Blobs;
 
@@ -865,7 +865,7 @@ impl QueryEngine {
 }
 
 /// storage 行 → 线上元数据: taken_at ms→s, MIME → "photo"/"video" 粗类，
-/// 同时回填可选的 `duration_ms`、`thumbhash`、`source_count`、`pair_id`、`pair_role`。
+/// 同时回填可选的 `duration_ms`、`thumbhash`、`source_count`、`pair_id`、`pair_role`、`motion_clip`。
 pub(crate) fn asset_meta_with_extra(
     a: &storage::Asset,
     extra: Option<&AssetMetaExtra>,
@@ -892,7 +892,14 @@ pub(crate) fn asset_meta_with_extra(
         source_count: extra.and_then(|e| e.source_count),
         pair_id: extra.and_then(|e| e.pair_id.clone()),
         pair_role: extra.and_then(|e| e.pair_role.clone()),
-        motion_clip: None,
+        motion_clip: extra
+            .and_then(|e| e.motion_clip.as_ref())
+            .map(|clip| MotionClip {
+                blob_hash: clip.blob_hash.iter().map(|b| format!("{b:02x}")).collect(),
+                offset: clip.offset,
+                length: clip.length,
+                kind: clip.kind.as_str().to_owned(),
+            }),
     }
 }
 
@@ -948,6 +955,174 @@ mod tests {
             Some("ab".repeat(32))
         );
         assert_eq!(asset_meta(&asset(vec![])).src_device, None);
+    }
+
+    #[tokio::test]
+    async fn timeline_and_asset_meta_hydrate_motion_clip_and_fold_companion_mov() {
+        let root = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().await.unwrap();
+        let live_primary = vec![0xA1u8; 32];
+        let live_companion = vec![0xA2u8; 32];
+        let android_motion = vec![0xB1u8; 32];
+        let fake_live_still = vec![0xC1u8; 32];
+
+        for (hash, rel, media_type, bytes, taken_at) in [
+            (
+                &live_primary,
+                "originals/IMG_LIVE.HEIC",
+                "image/heic",
+                400_000i64,
+                1_700_000_400_000i64,
+            ),
+            (
+                &live_companion,
+                "originals/IMG_LIVE.MOV",
+                "video/quicktime",
+                1_800_000i64,
+                1_700_000_400_000i64,
+            ),
+            (
+                &android_motion,
+                "originals/PXL_MOTION.jpg",
+                "image/jpeg",
+                684_382i64,
+                1_700_000_300_000i64,
+            ),
+            (
+                &fake_live_still,
+                "originals/PXL_FAKE_TRUNCATED.jpg",
+                "image/jpeg",
+                12_634i64,
+                1_700_000_200_000i64,
+            ),
+        ] {
+            db.insert_asset(&storage::Asset {
+                hash: hash.clone(),
+                rel_path: rel.into(),
+                media_type: media_type.into(),
+                bytes,
+                taken_at: Some(taken_at),
+                width: Some(1280),
+                height: Some(960),
+                src_device: vec![0x09; 32],
+                added_at: taken_at,
+                thumb_state: 0,
+                duration_ms: None,
+                thumbhash: None,
+                meta_state: 0,
+            })
+            .await
+            .unwrap();
+        }
+        db.upsert_asset_pair(&storage::AssetPair {
+            pair_id: "live-pair-query".into(),
+            pair_kind: storage::PairKind::LivePhoto,
+            primary_hash: live_primary.clone(),
+            companion_hash: live_companion.clone(),
+            src_device: vec![0x09; 32],
+            created_at: 1_700_000_400_000,
+        })
+        .await
+        .unwrap();
+        db.set_asset_motion(
+            &android_motion,
+            Some(&storage::AssetMotion {
+                offset: 8_524,
+                bytes: 675_858,
+                kind: storage::PairKind::MotionPhoto,
+            }),
+        )
+        .await
+        .unwrap();
+
+        let transport = transport::IrohTransport::bind(transport::TransportConfig::loopback(vec![
+            "ppf/blobs/1".into(),
+        ]))
+        .await
+        .unwrap();
+        let blobs = Arc::new(
+            Blobs::open(&transport, &root.path().join("blobs"))
+                .await
+                .unwrap(),
+        );
+        let engine = QueryEngine::new(db, blobs, root.path());
+
+        let expected_live = MotionClip {
+            blob_hash: "a2".repeat(32),
+            offset: 0,
+            length: 1_800_000,
+            kind: "live_photo".into(),
+        };
+        let expected_android = MotionClip {
+            blob_hash: "b1".repeat(32),
+            offset: 8_524,
+            length: 675_858,
+            kind: "motion_photo".into(),
+        };
+
+        let page = engine
+            .timeline(&TimelineQuery {
+                cursor: None,
+                limit: 20,
+                device_id: None,
+                album_id: None,
+                media_kind: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 3, "companion MOV must be folded out");
+        assert!(page.items.iter().all(|it| it.hash != "a2".repeat(32)));
+        assert_eq!(
+            page.items
+                .iter()
+                .find(|it| it.hash == "a1".repeat(32))
+                .unwrap()
+                .motion_clip
+                .as_ref(),
+            Some(&expected_live)
+        );
+        assert_eq!(
+            page.items
+                .iter()
+                .find(|it| it.hash == "b1".repeat(32))
+                .unwrap()
+                .motion_clip
+                .as_ref(),
+            Some(&expected_android)
+        );
+        assert_eq!(
+            page.items
+                .iter()
+                .find(|it| it.hash == "c1".repeat(32))
+                .unwrap()
+                .motion_clip,
+            None
+        );
+
+        assert_eq!(
+            engine
+                .asset_meta(&"a1".repeat(32))
+                .await
+                .unwrap()
+                .motion_clip,
+            Some(expected_live)
+        );
+        assert_eq!(
+            engine
+                .asset_meta(&"b1".repeat(32))
+                .await
+                .unwrap()
+                .motion_clip,
+            Some(expected_android)
+        );
+        assert_eq!(
+            engine
+                .asset_meta(&"c1".repeat(32))
+                .await
+                .unwrap()
+                .motion_clip,
+            None
+        );
     }
 
     // ── DESK-34 (#428): thumb.get gate contract ───────────────────────────

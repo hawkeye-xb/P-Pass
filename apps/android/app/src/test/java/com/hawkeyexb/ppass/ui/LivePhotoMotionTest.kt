@@ -13,6 +13,8 @@ import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.cache.ThreeBucketQuota
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.proto.AssetMeta
+import com.hawkeyexb.ppass.proto.MotionClip
+import com.hawkeyexb.ppass.transport.RangeSliceSpec
 import com.hawkeyexb.ppass.transport.VideoRangeReader
 import io.mockk.mockk
 import java.io.ByteArrayOutputStream
@@ -292,5 +294,144 @@ class LivePhotoMotionTest {
         job.join()
         assertEquals("切页后迟到的结果不得重新进入 Playing", LivePhotoPhase.Still, lateCtrl.phase.value)
         assertTrue("切页后迟到的 reader 必须立即关闭释放", isLateClosed())
+    }
+
+    @Test
+    fun defaultProtoResolverHydratesMotionClipDegradesNullAndComputesDeclaredBlobSize() {
+        val motionHash = "11".repeat(32)
+        val livePrimaryHash = "22".repeat(32)
+        val liveMovHash = "33".repeat(32)
+
+        // 1) Android Motion Photo：默认 resolver 必须直接从 AssetMeta.motionClip 投影，不依赖外部传参
+        val androidMotionAsset = AssetMeta(
+            hash = motionHash,
+            mediaType = "photo",
+            bytes = 700_000L, // 包含 MP4 尾部之外的 15,618 B padding/GainMap
+            motionClip = MotionClip(
+                blobHash = motionHash,
+                offset = 8_524L,
+                length = 675_858L,
+                kind = "motion_photo",
+            ),
+        )
+        val resolvedAndroid = resolveMotionClip(androidMotionAsset)
+        assertEquals(
+            MotionClipRef(blobHash = motionHash, offset = 8_524L, length = 675_858L, kind = "motion_photo"),
+            resolvedAndroid,
+        )
+        assertTrue(shouldShowLiveBadge(androidMotionAsset, resolvedAndroid))
+        assertEquals(
+            "Android 单文件动图打开 Range 流必须传完整原文件大小 asset.bytes",
+            700_000L,
+            motionClipBlobDeclaredBytes(androidMotionAsset, resolvedAndroid!!),
+        )
+
+        // 2) iPhone Live Photo：blobHash 指向独立 companion MOV，声明长度取 offset + length (= mov_len)
+        val iphoneLiveAsset = AssetMeta(
+            hash = livePrimaryHash,
+            mediaType = "photo",
+            bytes = 420_000L,
+            motionClip = MotionClip(
+                blobHash = liveMovHash,
+                offset = 0L,
+                length = 1_800_000L,
+                kind = "live_photo",
+            ),
+        )
+        val resolvedLive = resolveMotionClip(iphoneLiveAsset)
+        assertEquals(
+            MotionClipRef(blobHash = liveMovHash, offset = 0L, length = 1_800_000L, kind = "live_photo"),
+            resolvedLive,
+        )
+        assertTrue(shouldShowLiveBadge(iphoneLiveAsset, resolvedLive))
+        assertEquals(1_800_000L, motionClipBlobDeclaredBytes(iphoneLiveAsset, resolvedLive!!))
+
+        // 3) motionClip == null（普通静图 / 假 LIVE 图）：平滑降级为 null，不挂 LIVE 角标
+        val plainStill = AssetMeta(hash = "44".repeat(32), mediaType = "photo", bytes = 12_634L, motionClip = null)
+        assertNull(resolveMotionClip(plainStill))
+        assertFalse(shouldShowLiveBadge(plainStill, null))
+
+        // 4) motionClipBlobDeclaredBytes 防御性溢出与非法边界检查
+        assertEquals(
+            "offset + length 溢出 Long.MAX_VALUE 时必须安全返回 0L",
+            0L,
+            motionClipBlobDeclaredBytes(
+                androidMotionAsset,
+                MotionClipRef(blobHash = motionHash, offset = Long.MAX_VALUE - 5L, length = 10L, kind = "motion_photo"),
+            ),
+        )
+        assertEquals(
+            0L,
+            motionClipBlobDeclaredBytes(
+                androidMotionAsset,
+                MotionClipRef(blobHash = motionHash, offset = -1L, length = 100L, kind = "motion_photo"),
+            ),
+        )
+        assertEquals(
+            0L,
+            motionClipBlobDeclaredBytes(
+                androidMotionAsset,
+                MotionClipRef(blobHash = motionHash, offset = 100L, length = 0L, kind = "motion_photo"),
+            ),
+        )
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun remoteMotionClipSlicesWriteStrictlyToBucket2WithoutTouchingBucket3() {
+        val motionHash = "55".repeat(32)
+        val jpegPrefix = ByteArray(1024) { 0x11 }
+        val mp4Body = ByteArray(3072) { i -> ((i + 5) % 251).toByte() }
+        val wholeBlob = jpegPrefix + mp4Body
+
+        val cache = ThreeBucketCache(
+            cacheRoot = tmp.newFolder("motion-bucket2-only"),
+            quota = ThreeBucketQuota(
+                totalBytes = 256_000L,
+                thumb256Bytes = 64_000L,
+                preview1440Bytes = 96_000L,
+                videoSegmentBytes = 96_000L,
+            ),
+            log = {},
+        )
+        val reader = object : VideoRangeReader {
+            override val totalSize: Long = wholeBlob.size.toLong()
+            override fun readRange(offset: Long, length: Int): ByteArray {
+                val start = offset.toInt()
+                val end = minOf(wholeBlob.size, start + length)
+                return wholeBlob.copyOfRange(start, end)
+            }
+            override fun cancel() = Unit
+            override fun close() = Unit
+        }
+        val source = LivePhotoSource.Stream(
+            hash = motionHash,
+            slice = RangeSliceSpec(offset = jpegPrefix.size.toLong(), length = mp4Body.size.toLong()),
+            initialReader = reader,
+        )
+        val factory = buildLivePhotoDataSourceFactory(
+            source = source,
+            mediaCache = cache,
+            localUpstreamFactory = mockk<DataSource.Factory>(relaxed = true),
+            activeReaderRef = AtomicReference(reader),
+        )
+        val ds = factory.createDataSource()
+        val uri = mockk<Uri>(relaxed = true)
+        assertEquals(mp4Body.size.toLong(), ds.open(DataSpec.Builder().setUri(uri).setPosition(0L).build()))
+
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(1024)
+        while (true) {
+            val n = ds.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        assertArrayEquals("切片读取必须精准还原尾部 MP4 字节", mp4Body, out.toByteArray())
+        assertTrue("动图片段必须落入桶 2 (PREVIEW_1440)", cache.keys(CacheBucket.PREVIEW_1440).isNotEmpty())
+        assertEquals("动图片段绝不能占用桶 3 (VIDEO_SEGMENT)", 0L, cache.bucketUsageBytes(CacheBucket.VIDEO_SEGMENT))
+        assertTrue(cache.keys(CacheBucket.VIDEO_SEGMENT).isEmpty())
+
+        ds.close()
+        assertFalse(cache.isProtected("${motionHash}_000000.seg"))
     }
 }

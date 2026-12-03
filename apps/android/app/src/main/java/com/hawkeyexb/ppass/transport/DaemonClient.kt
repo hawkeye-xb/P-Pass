@@ -25,10 +25,13 @@ import com.hawkeyexb.ppass.proto.ProtoJson
 import com.hawkeyexb.ppass.proto.Resp
 import com.hawkeyexb.ppass.proto.versionChecked
 import java.io.IOException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
@@ -124,6 +127,7 @@ class DaemonClient internal constructor(
     /** #434: the device's persistent identity. When set, every method binds on demand, so the
      *  endpoint can be closed while idle ([closeIfIdle]) and come back on the next use. */
     private val secretKey: (() -> ByteArray)? = null,
+    private val createRangeCancel: (() -> RawRangeCancel)? = null,
 ) {
     /** [bindLog] receives one line per bind attempt (duration, outcome) —
      *  NET-28 asks for real-device bind timings to be observable. */
@@ -423,6 +427,82 @@ class DaemonClient internal constructor(
         }
         dest.length()
     } }
+
+    /**
+     * #847 / #2265: open a chunk-verified remote Range stream (`CtrlClient::open_video_range_stream`)
+     * for [hash] via `asset.blob_ticket`. Holds an [inFlight] lease for the lifetime of the returned
+     * [VideoRangeReader] so the #434 idle reaper never tears down the endpoint mid-playback.
+     */
+    suspend fun openVideoRangeStream(
+        peer: PeerAddrParts,
+        hash: String,
+        scratchDir: java.io.File,
+        declaredBytes: Long,
+    ): VideoRangeReader {
+        require(declaredBytes > 0L) { "declaredBytes must be positive: $declaredBytes" }
+        var createdReader: VideoRangeReader? = null
+        try {
+            return withContext(Dispatchers.IO) {
+                inFlight.incrementAndGet()
+                var leaseTransferred = false
+                try {
+                    val p = requirePlane()
+                    val resp = call(
+                        peer, Methods.ASSET_BLOB_TICKET,
+                        ProtoJson.encodeToJsonElement(BlobTicketRequest.serializer(), BlobTicketRequest(hash)),
+                    )
+                    check(resp.ok) { "asset.blob_ticket $hash rejected: ${resp.error?.reason}" }
+                    val ticket = ProtoJson.decodeFromJsonElement(BlobTicketResponse.serializer(), checkNotNull(resp.result)).ticket
+                    scratchDir.mkdirs()
+                    val stream = try {
+                        p.openVideoRangeStream(
+                            ticket = ticket,
+                            scratchDir = scratchDir.path,
+                            declaredSize = declaredBytes.toULong(),
+                            stallMs = ORIGINAL_BYTE_STALL_MS.toULong(),
+                        )
+                    } catch (e: FfiException) {
+                        throw mapFfi(e, "open video range stream $hash")
+                    }
+                    val actualHash = runCatching { stream.contentHash() }.getOrElse { t ->
+                        runCatching { stream.shutdown() }
+                        runCatching { stream.close() }
+                        throw t
+                    }
+                    if (!actualHash.equals(hash, ignoreCase = true)) {
+                        runCatching { stream.shutdown() }
+                        runCatching { stream.close() }
+                        throw OriginalHashMismatchException(hash, actualHash)
+                    }
+                    val handle = if (createRangeCancel != null) {
+                        LiveFfiVideoRangeStreamHandle(stream, cancelFactory = createRangeCancel)
+                    } else {
+                        LiveFfiVideoRangeStreamHandle(stream)
+                    }
+                    val reader = FfiVideoRangeReader(
+                        handle = handle,
+                        onClose = { inFlight.decrementAndGet() },
+                    )
+                    createdReader = reader
+                    leaseTransferred = true
+                    ensureActive()
+                    reader
+                } finally {
+                    if (!leaseTransferred) {
+                        inFlight.decrementAndGet()
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            val orphan = createdReader
+            if (orphan != null) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { orphan.close() }
+                }
+            }
+            throw e
+        }
+    }
 
     /**
      * #434: close the endpoint if nothing is using it, so an idle process stops pinging relays.

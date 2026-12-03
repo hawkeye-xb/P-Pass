@@ -98,7 +98,7 @@ internal fun AlbumsScreen(
     onDetailOpenChange: (Boolean) -> Unit = {},
     onOpenBackupScope: () -> Unit = {},
     onShowNotice: (String) -> Unit = {},
-    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -435,7 +435,7 @@ private fun AlbumDetailScreen(
     onBack: () -> Unit,
     onViewerOpenChange: (Boolean) -> Unit,
     onShowNotice: (String) -> Unit,
-    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -943,7 +943,7 @@ private fun AddPhotosToAlbumDialog(
     existingHashes: Set<String>,
     localMedia: LocalFirstLoader<Bitmap>,
     localNodeId: String?,
-    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit,
 ) {
