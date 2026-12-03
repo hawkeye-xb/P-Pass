@@ -265,6 +265,21 @@ struct NoPairingRemovedNotice: PairingRemovedNoticeService {
     func dismiss() {}
 }
 
+/// 首页静默评分轻提示条与「更多」页评分入口的终身交互状态端口（#2246）。
+protocol ReviewPromptService: AnyObject {
+    func state() -> ReviewPromptState
+    func recordBannerRated() throws
+    func recordBannerDismissed() throws
+    func recordMoreEntryTapped() throws
+}
+
+final class NoopReviewPromptService: ReviewPromptService {
+    func state() -> ReviewPromptState { ReviewPromptState() }
+    func recordBannerRated() throws {}
+    func recordBannerDismissed() throws {}
+    func recordMoreEntryTapped() throws {}
+}
+
 extension PairingService {
     func pair(code: String) async -> PairOutcome { await pair(code: code, onCode: { _ in }) }
 }
@@ -344,6 +359,7 @@ struct Backend {
     var pairingRemovedNotice: PairingRemovedNoticeService = NoPairingRemovedNotice()
     var cacheStorage: CacheStorageService = NoopCacheStorage()
     var albums: AlbumService = NoopAlbumService()
+    var reviewPrompt: ReviewPromptService = NoopReviewPromptService()
 }
 
 enum PairCode {

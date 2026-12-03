@@ -2,6 +2,7 @@ import PPassCore
 import SwiftUI
 
 struct PhotosScreen: View {
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject var app: AppModel
     @StateObject private var model = TimelineModel()
     @State private var viewer: ViewerSession?
@@ -23,6 +24,7 @@ struct PhotosScreen: View {
             VStack(spacing: 0) {
                 if conn.needsRepair { lostCard }
                 if guideShown { guideCard(app.photosGuide) }
+                if let banner = reviewPromptBanner { reviewPromptCard(banner) }
                 if multiSelect.active {
                     multiSelectHeader
                 } else {
@@ -99,6 +101,47 @@ struct PhotosScreen: View {
         .id(guide)
     }
 
+    struct ReviewPromptBannerModel: Equatable {
+        let text: String
+        let actionTitle: String
+        let closeLabel: String
+        let writeURL: URL
+        let accessibilityID: String
+    }
+
+    static func reviewPromptBannerModel(app: AppModel, connection: ConnectionState) -> ReviewPromptBannerModel? {
+        guard !connection.needsRepair, app.photosGuide == .none, app.showsReviewPromptBanner else { return nil }
+        return ReviewPromptBannerModel(
+            text: L.f("review_prompt_banner_body", Int(app.facts.confirmed)),
+            actionTitle: L.s("review_prompt_banner_action"),
+            closeLabel: L.s("review_prompt_banner_close"),
+            writeURL: app.reviewPromptWriteURL,
+            accessibilityID: "photosReviewPromptBanner"
+        )
+    }
+
+    static func performReviewBannerRate(app: AppModel, openURL: (URL) -> Void) {
+        app.recordReviewBannerRateTapped()
+        openURL(app.reviewPromptWriteURL)
+    }
+
+    private func reviewPromptCard(_ banner: ReviewPromptBannerModel) -> some View {
+        NoticeRow(
+            text: banner.text,
+            action: (banner.actionTitle, {
+                Self.performReviewBannerRate(app: app) { openURL($0) }
+            }),
+            close: (banner.closeLabel, {
+                app.dismissReviewPromptBanner()
+            }),
+            standalone: true
+        )
+        .padding(.horizontal, PPUI.Layout.photosGutter).padding(.top, 8).padding(.bottom, 12)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier(banner.accessibilityID)
+        .onAppear { AppLog.log("review-prompt: banner shown confirmed=\(app.facts.confirmed)") }
+    }
+
     private func scopeEmptyLine(_ hint: String) -> some View {
         Text(hint).font(PPFont.sans(13)).foregroundStyle(PPColor.ink40)
             .fixedSize(horizontal: false, vertical: true)
@@ -123,7 +166,7 @@ struct PhotosScreen: View {
             .accessibilityIdentifier("photosBatchCancel")
         }
         .padding(.horizontal, PPUI.Layout.photosGutter)
-        .padding(.top, conn.needsRepair || guideShown ? 0 : 8)
+        .padding(.top, topBannerShown ? 0 : 8)
         .padding(.bottom, 12)
         .background(PPColor.paper)
     }
@@ -150,11 +193,13 @@ struct PhotosScreen: View {
                 .accessibilityIdentifier("photosSelectButton")
             }
         }
-        .padding(.horizontal, PPUI.Layout.photosGutter).padding(.top, conn.needsRepair || guideShown ? 0 : 8).padding(.bottom, 12)
+        .padding(.horizontal, PPUI.Layout.photosGutter).padding(.top, topBannerShown ? 0 : 8).padding(.bottom, 12)
         .background(PPColor.paper)
     }
 
     private var guideShown: Bool { !conn.needsRepair && app.photosGuide != .none }
+    private var reviewPromptBanner: ReviewPromptBannerModel? { Self.reviewPromptBannerModel(app: app, connection: conn) }
+    private var topBannerShown: Bool { conn.needsRepair || guideShown || reviewPromptBanner != nil }
 
     @ViewBuilder private var disconnected: some View {
         let chrome = TimelineLiveChrome(connection: conn)

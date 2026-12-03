@@ -94,6 +94,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var wifiOnly = true
     @Published private(set) var autoBackup = false
     @Published private(set) var backgroundCardDismissed = false
+    @Published private(set) var reviewPromptState = ReviewPromptState()
     @Published private(set) var backgroundRefresh: BackgroundRefreshAvailability = .available
     @Published private(set) var notifyOnFailure = true
     @Published private(set) var notificationAuthorization: NotificationAuthorization = .notDetermined
@@ -110,6 +111,7 @@ final class AppModel: ObservableObject {
     }
 
     var cameraAuthorized: () -> Bool = { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
+    var nowMsProvider: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     @Published var resumeToScan = false
 
     init(backend: Backend, languageStore: AppLanguageStore = AppLanguageStore()) {
@@ -180,6 +182,7 @@ final class AppModel: ObservableObject {
         wifiOnly = backend.engine.wifiOnly()
         autoBackup = backend.engine.autoBackup()
         backgroundCardDismissed = backend.engine.backgroundCardDismissed()
+        reviewPromptState = backend.reviewPrompt.state()
         notifyOnFailure = backend.engine.notifyOnFailure()
         backgroundRefresh = backend.engine.backgroundRefresh()
         backgroundNotice = Self.backgroundNotice(backgroundRefresh, backgroundRequested: autoBackup)
@@ -412,6 +415,65 @@ extension AppModel {
     func openScopeEditor() {
         tab = .settings
         wantsScopeEditor = true
+    }
+
+    var reviewPromptWriteURL: URL { ReviewPromptPolicy.writeReviewURL }
+
+    var showsReviewPromptBanner: Bool {
+        let isTrouble: Bool
+        if case .trouble = uiState { isTrouble = true } else { isTrouble = false }
+        let activePairedAtMs: Int64?
+        if case .paired = pairing { activePairedAtMs = pairedAtMs } else { activePairedAtMs = nil }
+        return ReviewPromptPolicy.shouldShowBanner(
+            ReviewPromptPolicy.Input(
+                isDemo: backend.isDemo,
+                pairedAtMs: activePairedAtMs,
+                needsRepair: connection.needsRepair,
+                nowMs: nowMsProvider(),
+                confirmed: facts.confirmed,
+                lastSuccessAt: facts.lastSuccessAt,
+                countsReadable: facts.countsReadable,
+                failed: facts.failed,
+                unfinished: facts.unfinished,
+                isRunning: uiState.isRunning || facts.state == .running,
+                isPaused: uiState == .paused || facts.paused,
+                isTrouble: isTrouble,
+                state: reviewPromptState
+            )
+        )
+    }
+
+    func recordReviewBannerRateTapped() {
+        reviewPromptState.bannerRated = true
+        do {
+            try backend.reviewPrompt.recordBannerRated()
+            reviewPromptState = backend.reviewPrompt.state()
+            AppLog.log("review-prompt: banner rate tapped")
+        } catch {
+            AppLog.log("review-prompt: banner rate persist failed: \(error)")
+        }
+    }
+
+    func dismissReviewPromptBanner() {
+        reviewPromptState.bannerDismissed = true
+        do {
+            try backend.reviewPrompt.recordBannerDismissed()
+            reviewPromptState = backend.reviewPrompt.state()
+            AppLog.log("review-prompt: banner dismissed")
+        } catch {
+            AppLog.log("review-prompt: banner dismiss persist failed: \(error)")
+        }
+    }
+
+    func recordRateAppEntryTapped() {
+        reviewPromptState.moreEntryTapped = true
+        do {
+            try backend.reviewPrompt.recordMoreEntryTapped()
+            reviewPromptState = backend.reviewPrompt.state()
+            AppLog.log("review-prompt: more entry tapped")
+        } catch {
+            AppLog.log("review-prompt: more entry persist failed: \(error)")
+        }
     }
 }
 

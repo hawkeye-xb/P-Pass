@@ -3,6 +3,7 @@ import PhotosUI
 import SwiftUI
 
 struct SettingsScreen: View {
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject var app: AppModel
     @State private var showDetails = false
     @State private var cancelSnapshot: RemainingSnapshot?
@@ -268,6 +269,24 @@ struct SettingsScreen: View {
                         row(L.s("setting_version"), value: AppVersion.current.displayLine, route: .diagnostics)
                     case .about:
                         row(L.s("about_label"), value: "", route: .about)
+                    case .rateApp:
+                        let rateRow = Self.rateAppRowModel(app: app)
+                        Button {
+                            Self.performRateAppTap(app: app) { openURL($0) }
+                        } label: {
+                            LabeledContent {
+                                Image(systemName: "arrow.up.right")
+                                    .font(PPFont.iconBadge)
+                                    .foregroundStyle(PPColor.ink40)
+                                    .accessibilityHidden(true)
+                            } label: {
+                                Text(rateRow.title)
+                                    .font(Self.labelFont)
+                                    .foregroundStyle(PPColor.ink)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier(rateRow.accessibilityID)
                     }
                 }
             }
@@ -303,6 +322,25 @@ struct SettingsScreen: View {
 
     static func languageRowTexts(for language: AppLanguage) -> (title: String, value: String) {
         (L.s("setting_language"), L.s(language.labelKey))
+    }
+
+    struct RateAppRowModel: Equatable {
+        let title: String
+        let writeURL: URL
+        let accessibilityID: String
+    }
+
+    static func rateAppRowModel(app: AppModel) -> RateAppRowModel {
+        RateAppRowModel(
+            title: L.s("setting_rate_app"),
+            writeURL: app.reviewPromptWriteURL,
+            accessibilityID: "settingsRateAppButton"
+        )
+    }
+
+    static func performRateAppTap(app: AppModel, openURL: (URL) -> Void) {
+        app.recordRateAppEntryTapped()
+        openURL(app.reviewPromptWriteURL)
     }
 
     private static let labelFont = PPFont.sans(PPUI.TextSize.rowLabel)
@@ -350,12 +388,44 @@ struct SettingsScreen: View {
     }
 }
 
+struct NoticeRowLayoutSnapshot: Equatable {
+    var card: CGRect?
+    var text: CGRect?
+    var action: CGRect?
+    var close: CGRect?
+    var renderedText: String?
+    var renderedActionTitle: String?
+    var renderedCloseLabel: String?
+}
+
+struct NoticeRowFramePreferenceKey: PreferenceKey {
+    static var defaultValue = NoticeRowLayoutSnapshot()
+    static func reduce(value: inout NoticeRowLayoutSnapshot, nextValue: () -> NoticeRowLayoutSnapshot) {
+        let next = nextValue()
+        value = NoticeRowLayoutSnapshot(
+            card: next.card ?? value.card,
+            text: next.text ?? value.text,
+            action: next.action ?? value.action,
+            close: next.close ?? value.close,
+            renderedText: next.renderedText ?? value.renderedText,
+            renderedActionTitle: next.renderedActionTitle ?? value.renderedActionTitle,
+            renderedCloseLabel: next.renderedCloseLabel ?? value.renderedCloseLabel
+        )
+    }
+}
+
 struct NoticeRow: View {
     let text: String
     var action: (String, () -> Void)? = nil
     var dismiss: (String, () -> Void)? = nil
     var close: (String, () -> Void)? = nil
     var standalone = false
+
+    private func captureFrame(_ make: @escaping (CGRect) -> NoticeRowLayoutSnapshot) -> some View {
+        GeometryReader { g in
+            Color.clear.preference(key: NoticeRowFramePreferenceKey.self, value: make(g.frame(in: .global)))
+        }
+    }
 
     var body: some View {
         if let c = close {
@@ -364,12 +434,14 @@ struct NoticeRow: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, standalone ? 10 : 0)
+                    .background(captureFrame { NoticeRowLayoutSnapshot(text: $0, renderedText: text) })
                 if let a = action {
                     Button(action: a.1) { Text(a.0).underline() }
                         .font(PPFont.subheadlineBold).foregroundStyle(PPColor.ink)
                         .buttonStyle(.borderless)
                         .fixedSize()
                         .padding(.horizontal, standalone ? 8 : 0)
+                        .background(captureFrame { NoticeRowLayoutSnapshot(action: $0, renderedActionTitle: a.0) })
                         .accessibilityIdentifier("noticeAction")
                 }
                 Button(action: c.1) {
@@ -378,10 +450,12 @@ struct NoticeRow: View {
                 }
                 .buttonStyle(.borderless)
                 .padding(.trailing, standalone ? 0 : -12)
+                .background(captureFrame { NoticeRowLayoutSnapshot(close: $0, renderedCloseLabel: c.0) })
                 .accessibilityLabel(c.0)
                 .accessibilityIdentifier("noticeClose")
             }
             .padding(.leading, standalone ? 16 : 0).padding(.vertical, standalone ? 2 : 0)
+            .background(captureFrame { NoticeRowLayoutSnapshot(card: $0) })
             .background(standalone ? PPColor.waitingBg : .clear, in: RoundedRectangle(cornerRadius: PPRadius.control, style: .continuous))
             .ppTinted(PPColor.waitingBg)
         } else {
