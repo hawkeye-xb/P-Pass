@@ -172,7 +172,8 @@ final class ProviderLeaseCoordinator: @unchecked Sendable {
     private let isEngineBusy: @Sendable () -> Bool
     private var primaryActive = false
     private var primaryWaiters = 0
-    private var backfillActive = false
+    private var nextBackfillToken: UInt64 = 0
+    private var activeBackfillToken: UInt64?
     private var waiters: [CheckedContinuation<Void, Never>] = []
     private var onPrimaryPreempt: (@Sendable () -> Void)?
 
@@ -188,20 +189,27 @@ final class ProviderLeaseCoordinator: @unchecked Sendable {
         lock.withLock { primaryActive || primaryWaiters > 0 || isEngineBusy() }
     }
 
-    func tryAcquireForBackfill() -> Bool {
+    var hasActiveBackfillHolder: Bool {
+        lock.withLock { activeBackfillToken != nil }
+    }
+
+    /// 原子获取唯一单调递增值作为本次回填租约标识；仅匹配该标识的持有者可以释放，防止旧任务 `defer` 误清后续持有者。
+    func tryAcquireForBackfill() -> UInt64? {
         lock.withLock {
-            if primaryActive || primaryWaiters > 0 || backfillActive || isEngineBusy() {
-                return false
+            if primaryActive || primaryWaiters > 0 || activeBackfillToken != nil || isEngineBusy() {
+                return nil
             }
-            backfillActive = true
-            return true
+            nextBackfillToken &+= 1
+            let token = nextBackfillToken
+            activeBackfillToken = token
+            return token
         }
     }
 
-    func releaseBackfill() {
+    func releaseBackfill(_ token: UInt64) {
         let toResume: [CheckedContinuation<Void, Never>] = lock.withLock {
-            guard backfillActive else { return [] }
-            backfillActive = false
+            guard activeBackfillToken == token else { return [] }
+            activeBackfillToken = nil
             let current = waiters
             waiters.removeAll()
             return current
@@ -213,7 +221,7 @@ final class ProviderLeaseCoordinator: @unchecked Sendable {
 
     func acquireForPrimary() async {
         let (needWait, preempt): (Bool, (@Sendable () -> Void)?) = lock.withLock {
-            if !backfillActive {
+            if activeBackfillToken == nil {
                 primaryActive = true
                 return (false, nil)
             }
@@ -224,7 +232,7 @@ final class ProviderLeaseCoordinator: @unchecked Sendable {
         preempt?()
         while true {
             let acquired: Bool = lock.withLock {
-                if !backfillActive {
+                if activeBackfillToken == nil {
                     primaryWaiters = max(primaryWaiters - 1, 0)
                     primaryActive = true
                     return true
@@ -234,7 +242,7 @@ final class ProviderLeaseCoordinator: @unchecked Sendable {
             if acquired { return }
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 let resumeImmediately: Bool = lock.withLock {
-                    if !backfillActive { return true }
+                    if activeBackfillToken == nil { return true }
                     waiters.append(cont)
                     return false
                 }
@@ -259,6 +267,8 @@ struct PrimaryCoordinatedBlobProvider: BlobProvider {
     func serve(_ lease: ProviderLease) async throws -> String {
         await coordinator.acquireForPrimary()
         do {
+            // 等待回填释放期间若主图任务已被取消，立刻释放 primaryActive 并中止，绝不调用原生 serve。
+            try Task.checkCancellation()
             return try await inner.serve(lease)
         } catch {
             coordinator.releasePrimary()
@@ -294,6 +304,12 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     static let defaultNoProgressTimeoutMs: Int64 = 30_000
     static let defaultPollIntervalMs: Int64 = 250
 
+    private struct FlowTupleKey: Hashable, Sendable {
+        let queueSequence: UInt64
+        let pairingId: String
+        let leaseToken: String
+    }
+
     private let importer: any CompanionBlobImporting
     private let blobProvider: any BlobProvider
     private let desktop: any FlowDesktop
@@ -307,6 +323,9 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private let noProgressTimeoutMs: Int64
     private let capabilityLock = NSLock()
     private var verifiedLivePhotoPairingId: String?
+    private let suspendLock = NSLock()
+    private var nextSuspendId: UInt64 = 0
+    private var pendingSuspends: [FlowTupleKey: (id: UInt64, task: Task<Void, Never>)] = [:]
 
     init(
         importer: any CompanionBlobImporting,
@@ -319,7 +338,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         logger: CoreLogger = NoopLogger(),
         pollIntervalMs: Int64 = FlowCompanionClipUploader.defaultPollIntervalMs,
         noProgressTimeoutMs: Int64 = FlowCompanionClipUploader.defaultNoProgressTimeoutMs,
-        clockMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        clockMs: @escaping @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
         sleepMs: (@Sendable (Int64) async throws -> Void)? = nil
     ) {
         self.importer = importer
@@ -393,13 +412,22 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return .failed("imported companion hash mismatch")
         }
 
-        // 3. 在进入单租约 NativeProvider serve 前原子取得交接门控，彻底消除与主 FlowEngine 的 TOCTOU 竞态。
-        if Task.isCancelled || !leaseCoordinator.tryAcquireForBackfill() {
+        let seq = Self.queueSequence(for: order.id)
+        let leaseToken = Self.leaseToken(for: order.id)
+        let tupleKey = FlowTupleKey(queueSequence: UInt64(seq), pairingId: pairingId, leaseToken: leaseToken)
+
+        // 若同一 tuple 前一次取消的远端 suspendFetch 仍在途，必须等待其结束再重发 offer，
+        // 防止迟到的 suspendFetch 把新一次重试上传在桌面端误暂停（不同订单与主引擎不受阻塞）。
+        await waitForPendingSuspend(for: tupleKey)
+        if Task.isCancelled || leaseCoordinator.isPrimaryPreempting {
             return .networkUnavailable
         }
 
-        let seq = Self.queueSequence(for: order.id)
-        let leaseToken = Self.leaseToken(for: order.id)
+        // 3. 在进入单租约 NativeProvider serve 前原子取得带唯一标识的交接门控，彻底消除与主 FlowEngine 的 TOCTOU 竞态。
+        guard let backfillToken = leaseCoordinator.tryAcquireForBackfill() else {
+            return .networkUnavailable
+        }
+
         let lease = ProviderLease(orderId: seq, leaseToken: leaseToken, contentHash: imported.hash)
         var leaseStarted = false
         var leaseSettled = false
@@ -407,7 +435,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             if leaseStarted && !leaseSettled {
                 blobProvider.pause(lease)
             }
-            leaseCoordinator.releaseBackfill()
+            leaseCoordinator.releaseBackfill(backfillToken)
         }
 
         let ticket: String
@@ -471,7 +499,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return polled
         } catch is CancellationError {
             leaseSettled = true
-            await suspendAfterCancel(tuple: tuple, lease: lease)
+            await suspendAfterCancel(tuple: tuple, tupleKey: tupleKey, lease: lease, backfillToken: backfillToken)
             return .networkUnavailable
         } catch let rejected as DesktopRejected {
             blobProvider.pause(lease)
@@ -484,7 +512,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         } catch {
             if Task.isCancelled {
                 leaseSettled = true
-                await suspendAfterCancel(tuple: tuple, lease: lease)
+                await suspendAfterCancel(tuple: tuple, tupleKey: tupleKey, lease: lease, backfillToken: backfillToken)
                 return .networkUnavailable
             }
             blobProvider.pause(lease)
@@ -591,14 +619,43 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         }
     }
 
-    private func suspendAfterCancel(tuple: FlowTupleRef, lease: ProviderLease) async {
-        // 先同步 pause 释放本机 NativeProvider 租约并立刻交还门控给主引擎，再在后台发远端 flow.suspend。
+    private func waitForPendingSuspend(for tupleKey: FlowTupleKey) async {
+        while true {
+            let pending = suspendLock.withLock { pendingSuspends[tupleKey]?.task }
+            guard let pending else { return }
+            await pending.value
+            if Task.isCancelled { return }
+        }
+    }
+
+    private func suspendAfterCancel(
+        tuple: FlowTupleRef,
+        tupleKey: FlowTupleKey,
+        lease: ProviderLease,
+        backfillToken: UInt64
+    ) async {
+        // 先同步 pause 释放本机 NativeProvider 租约，并登记该 tuple 的在途 suspendTask 后立刻交还自己的槽位标识，
+        // 保证主引擎与其它订单零等待，同时同一 tuple 的重试在发新 offer 前会等待本次 suspendFetch 完成。
         blobProvider.pause(lease)
-        leaseCoordinator.releaseBackfill()
         let desktop = self.desktop
-        _ = await Task.detached(priority: .utility) {
-            try? await desktop.suspendFetch(tuple)
-        }.value
+        let (suspendId, suspendTask): (UInt64, Task<Void, Never>) = suspendLock.withLock {
+            nextSuspendId &+= 1
+            let myId = nextSuspendId
+            let previous = pendingSuspends[tupleKey]?.task
+            let task = Task.detached(priority: .utility) {
+                if let previous { await previous.value }
+                try? await desktop.suspendFetch(tuple)
+            }
+            pendingSuspends[tupleKey] = (id: myId, task: task)
+            return (myId, task)
+        }
+        leaseCoordinator.releaseBackfill(backfillToken)
+        await suspendTask.value
+        suspendLock.withLock {
+            if pendingSuspends[tupleKey]?.id == suspendId {
+                pendingSuspends.removeValue(forKey: tupleKey)
+            }
+        }
     }
 }
 
@@ -627,6 +684,10 @@ actor LivePhotoBackfillCoordinator {
     private let logger: CoreLogger
     private var activeTask: Task<LivePhotoBackfillRunResult, Never>?
     private var activeTaskGeneration: UInt64 = 0
+    /// 上一个已取消但尚未完成退出清理的批次屏障：新批次在重领订单前先等待其完成订单退回，避免跨批次争抢同一订单。
+    private var drainingTask: Task<LivePhotoBackfillRunResult, Never>?
+    /// 每个 `.uploading` 订单当前归属的批次代次（防止旧取消批次把新批次重新认领的订单退回 `.pending`）。
+    private var claimedOrderOwners: [Int64: UInt64] = [:]
 
     var hasActiveTask: Bool { activeTask != nil }
 
@@ -675,9 +736,15 @@ actor LivePhotoBackfillCoordinator {
         }
         activeTaskGeneration &+= 1
         let myGeneration = activeTaskGeneration
+        let previousDraining = drainingTask
+        drainingTask = nil
         let task = Task { [weak self] () -> LivePhotoBackfillRunResult in
             guard let self else { return .empty }
-            return await self.executeBatch(isForeground: isForeground)
+            if let previousDraining {
+                _ = await previousDraining.value
+            }
+            if Task.isCancelled { return .empty }
+            return await self.executeBatch(isForeground: isForeground, batchGeneration: myGeneration)
         }
         activeTask = task
         let result = await task.value
@@ -687,11 +754,14 @@ actor LivePhotoBackfillCoordinator {
         return result
     }
 
-    /// 用户手动暂停或关掉自动备份时调用，立即中止在途回填。
+    /// 用户手动暂停或关掉自动备份时调用，立即中止在途回填，并保留退出屏障供下一批次串行接手。
     func cancelForUserStop() {
         activeTaskGeneration &+= 1
-        activeTask?.cancel()
-        activeTask = nil
+        if let running = activeTask {
+            running.cancel()
+            drainingTask = running
+            activeTask = nil
+        }
     }
 
     /// App 退入后台时重检实时前后台门禁：若后台备份关闭则立即中止在途回填，开启时保持运行。
@@ -751,7 +821,30 @@ actor LivePhotoBackfillCoordinator {
         }
     }
 
-    private func executeBatch(isForeground: Bool) async -> LivePhotoBackfillRunResult {
+    /// 仅当订单仍归属当前批次 `batchGeneration` 时才迁移状态并释放归属，
+    /// 彻底防止已取消旧批次退出时把新批次重新认领并正在 `.uploading` 的同一订单抹回 `.pending`。
+    @discardableResult
+    private func releaseClaimAndTransition(
+        orderId: Int64,
+        batchGeneration: UInt64,
+        to nextState: CompanionOrderState,
+        companionHash: String? = nil,
+        countAttempt: Bool = false
+    ) -> Bool {
+        guard claimedOrderOwners[orderId] == batchGeneration else {
+            return false
+        }
+        claimedOrderOwners.removeValue(forKey: orderId)
+        return (try? store.transitionCompanionOrder(
+            orderId,
+            expected: [.uploading],
+            to: nextState,
+            countAttempt: countAttempt,
+            companionHash: companionHash
+        )) == true
+    }
+
+    private func executeBatch(isForeground: Bool, batchGeneration: UInt64) async -> LivePhotoBackfillRunResult {
         if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground)) {
             return .skipped(skip)
         }
@@ -763,7 +856,11 @@ actor LivePhotoBackfillCoordinator {
             return .stoppedMidRun(skip)
         }
         do {
-            _ = try store.requeueUploadingCompanionOrders()
+            // 仅在进程内无任何存活批次认领订单时才回收崩溃遗留的 .uploading 订单，
+            // 避免正在取消收尾的旧批次被强行回收后被新批次重复认领。
+            if claimedOrderOwners.isEmpty {
+                _ = try store.requeueUploadingCompanionOrders()
+            }
             _ = try store.retryFailedCompanionOrders(maxAttempts: OrderStoreLimits.maxFailures)
         } catch {
             logger.log("live-backfill: queue recovery failed: \(error)")
@@ -794,26 +891,32 @@ actor LivePhotoBackfillCoordinator {
                 deferred += 1
                 break
             }
+            // 若旧取消批次仍持有该订单归属，绝不并发抢领。
+            if let existingOwner = claimedOrderOwners[order.id], existingOwner != batchGeneration {
+                continue
+            }
             guard (try? store.transitionCompanionOrder(order.id, expected: [.pending], to: .uploading)) == true else {
                 continue
             }
+            claimedOrderOwners[order.id] = batchGeneration
             do {
                 let result = try await fetcher.fetchPairedVideoAndHash(assetId: order.mediaId) { url in
                     try self.hasher.blake3Hex(ofFileAt: url)
                 }
                 switch result {
                 case .noPairedVideo:
-                    _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .skippedEdited)
-                    skippedEdited += 1
+                    if releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .skippedEdited) {
+                        skippedEdited += 1
+                    }
                 case let .fetched(original, companionHash):
                     defer { original.discard() }
                     try Task.checkCancellation()
                     if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground)) {
-                        _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
+                        _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
                         return .stoppedMidRun(skip)
                     }
                     if isEngineBusy() {
-                        _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
+                        _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
                         deferred += 1
                         break batchLoop
                     }
@@ -834,36 +937,61 @@ actor LivePhotoBackfillCoordinator {
                         metadata: metadata
                     ) {
                     case .uploaded:
-                        _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .confirmed, companionHash: companionHash)
-                        confirmed += 1
+                        if releaseClaimAndTransition(
+                            orderId: order.id,
+                            batchGeneration: batchGeneration,
+                            to: .confirmed,
+                            companionHash: companionHash
+                        ) {
+                            confirmed += 1
+                        }
                     case .networkUnavailable:
-                        _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
+                        _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
                         deferred += 1
                         // 桌面离线 / 未声明 livephoto.v1 / 主引擎已抢占：立即终止本批，不再无意义拉取并哈希剩余 MOV。
                         break batchLoop
                     case .failed:
-                        _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .failed, countAttempt: true)
-                        failed += 1
+                        if releaseClaimAndTransition(
+                            orderId: order.id,
+                            batchGeneration: batchGeneration,
+                            to: .failed,
+                            countAttempt: true
+                        ) {
+                            failed += 1
+                        }
                     }
                 }
             } catch is CancellationError {
-                _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
+                _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
                 break
             } catch let failure as OriginalFetchFailure {
                 switch failure {
                 case .sourceMissing:
-                    _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .skippedEdited)
-                    skippedEdited += 1
+                    if releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .skippedEdited) {
+                        skippedEdited += 1
+                    }
                 case .network, .localStorageFull:
-                    _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .pending)
+                    _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
                     deferred += 1
                 case .unavailable:
-                    _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .failed, countAttempt: true)
-                    failed += 1
+                    if releaseClaimAndTransition(
+                        orderId: order.id,
+                        batchGeneration: batchGeneration,
+                        to: .failed,
+                        countAttempt: true
+                    ) {
+                        failed += 1
+                    }
                 }
             } catch {
-                _ = try? store.transitionCompanionOrder(order.id, expected: [.uploading], to: .failed, countAttempt: true)
-                failed += 1
+                if releaseClaimAndTransition(
+                    orderId: order.id,
+                    batchGeneration: batchGeneration,
+                    to: .failed,
+                    countAttempt: true
+                ) {
+                    failed += 1
+                }
             }
         }
         return .processed(confirmed: confirmed, skippedEdited: skippedEdited, failed: failed, deferred: deferred)

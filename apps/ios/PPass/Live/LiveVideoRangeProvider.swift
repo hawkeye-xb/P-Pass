@@ -54,6 +54,7 @@ protocol RemoteVideoRangeStreamHandle: AnyObject, Sendable {
     var totalSize: UInt64 { get }
     func readRange(offset: UInt64, length: UInt64) throws -> Data
     func readRange(offset: UInt64, length: UInt64, token: RangeReadToken) throws -> Data
+    func readRangeAsync(offset: UInt64, length: UInt64, token: RangeReadToken) async throws -> Data
     func cancelInFlight()
     func shutdown()
 }
@@ -62,6 +63,17 @@ extension RemoteVideoRangeStreamHandle {
     func readRange(offset: UInt64, length: UInt64, token: RangeReadToken) throws -> Data {
         if token.isCancelled { throw CancellationError() }
         return try readRange(offset: offset, length: length)
+    }
+
+    func readRangeAsync(offset: UInt64, length: UInt64, token: RangeReadToken) async throws -> Data {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await Task.detached(priority: .userInitiated) {
+                try self.readRange(offset: offset, length: length, token: token)
+            }.value
+        } onCancel: {
+            token.cancel()
+        }
     }
 }
 
@@ -126,13 +138,15 @@ private final class LiveRawVideoRangeStream: RawVideoRangeStream, @unchecked Sen
 /// `#2270` Rust `VideoRangeStream` 的 Swift 生产封装：
 /// - Rust `VideoRangeStream::read_range` 对重叠调用采用抢占式取消；因此本句柄对底层 FFI 读取按 FIFO 严格串行化
 ///   （保证底层原始并发度严格 `<= 1`），防止同会话内并发未缓存分片读取互相抢占导致播放中断；
+/// - 异步等待路径使用 `CheckedContinuation` 挂起（零 Swift 协作线程池占用），仅当轮到队首时把单次阻塞 FFI 读取
+///   派发到专用 GCD 工作队列执行；保持严格单向锁序 `handle.lock -> token.lock`；
 /// - 每条请求持有独立 `RangeReadToken`：取消排队中请求仅立即中止该排队请求，绝不误杀正在执行的读取；
 ///   取消正在执行的请求仅取消当次 FFI 读取（Rust 侧流保持健康可继续服务后续排队读取）；
 /// - `cancelInFlight()`（seek / 切后台 / 停止）与 `shutdown()` 统一取消当前与排队中的所有读取并幂等释放底层连接。
 final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked Sendable {
-    private final class QueueEntry {
+    private final class AsyncWaiter: @unchecked Sendable {
         let token: RangeReadToken
-        let gate = DispatchSemaphore(value: 0)
+        var continuation: CheckedContinuation<Bool, Never>?
         var isRunning = false
         var removed = false
 
@@ -144,9 +158,10 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
     let totalSize: UInt64
     private let rawStream: any RawVideoRangeStream
     private let onEnqueued: (@Sendable () -> Void)?
+    private let ioQueue = DispatchQueue(label: "com.ppass.ios.video-range-ffi", qos: .userInitiated)
     private let lock = NSLock()
-    private var runningEntry: QueueEntry?
-    private var waitQueue: [QueueEntry] = []
+    private var runningWaiter: AsyncWaiter?
+    private var waitQueue: [AsyncWaiter] = []
     private var closed = false
 
     convenience init(stream: PPassTransport.VideoRangeStream) {
@@ -164,15 +179,34 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
     }
 
     func readRange(offset: UInt64, length: UInt64, token: RangeReadToken) throws -> Data {
-        let entry = QueueEntry(token: token)
+        if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
+            throw CancellationError()
+        }
+        return try ioQueue.sync {
+            if token.isCancelled || lock.withLock({ closed }) {
+                throw CancellationError()
+            }
+            do {
+                return try rawStream.readRange(offset: offset, len: length, token: token)
+            } catch {
+                if token.isCancelled || lock.withLock({ closed }) {
+                    throw CancellationError()
+                }
+                throw error
+            }
+        }
+    }
+
+    func readRangeAsync(offset: UInt64, length: UInt64, token: RangeReadToken) async throws -> Data {
+        let waiter = AsyncWaiter(token: token)
         let enteredRunning: Bool? = lock.withLock {
             if closed || token.isCancelled { return nil }
-            if runningEntry == nil {
-                entry.isRunning = true
-                runningEntry = entry
+            if runningWaiter == nil {
+                waiter.isRunning = true
+                runningWaiter = waiter
                 return true
             }
-            waitQueue.append(entry)
+            waitQueue.append(waiter)
             return false
         }
         guard let startedImmediately = enteredRunning else {
@@ -182,83 +216,135 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
         if !startedImmediately {
             let bound = token.bind { [weak self] in
                 guard let self else { return }
-                let shouldSignal: Bool = self.lock.withLock {
-                    guard !entry.isRunning, !entry.removed else { return false }
-                    entry.removed = true
-                    self.waitQueue.removeAll { $0 === entry }
-                    return true
+                let contToResume: CheckedContinuation<Bool, Never>? = self.lock.withLock {
+                    guard !waiter.isRunning, !waiter.removed else { return nil }
+                    waiter.removed = true
+                    self.waitQueue.removeAll { $0 === waiter }
+                    let cont = waiter.continuation
+                    waiter.continuation = nil
+                    return cont
                 }
-                if shouldSignal {
-                    entry.gate.signal()
-                }
+                contToResume?.resume(returning: false)
             }
             if !bound {
                 let needsAdvance: Bool = lock.withLock {
-                    if entry.isRunning { return true }
-                    if !entry.removed {
-                        entry.removed = true
-                        waitQueue.removeAll { $0 === entry }
+                    if waiter.isRunning { return true }
+                    if !waiter.removed {
+                        waiter.removed = true
+                        waitQueue.removeAll { $0 === waiter }
                     }
                     return false
                 }
                 if needsAdvance {
-                    advanceQueue(finishing: entry)
+                    advanceQueue(finishing: waiter)
                 }
                 throw CancellationError()
             }
-            onEnqueued?()
-            entry.gate.wait()
+
+            let promoted: Bool = await withCheckedContinuation { cont in
+                let immediateResult: Bool? = lock.withLock {
+                    if waiter.isRunning { return true }
+                    if waiter.removed || closed || token.isCancelled {
+                        waiter.removed = true
+                        waitQueue.removeAll { $0 === waiter }
+                        return false
+                    }
+                    waiter.continuation = cont
+                    return nil
+                }
+                if let immediateResult {
+                    cont.resume(returning: immediateResult)
+                } else {
+                    onEnqueued?()
+                }
+            }
             token.unbind()
-            let promoted: Bool = lock.withLock { entry.isRunning }
             guard promoted else {
                 throw CancellationError()
             }
         }
 
-        defer { advanceQueue(finishing: entry) }
+        defer { advanceQueue(finishing: waiter) }
         if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
             throw CancellationError()
         }
 
-        do {
-            return try rawStream.readRange(offset: offset, len: length, token: token)
-        } catch {
-            if token.isCancelled || lock.withLock({ closed }) || Task.isCancelled {
-                throw CancellationError()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                ioQueue.async { [weak self, rawStream] in
+                    guard let self else {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    if token.isCancelled || self.lock.withLock({ self.closed }) {
+                        cont.resume(throwing: CancellationError())
+                        return
+                    }
+                    do {
+                        let data = try rawStream.readRange(offset: offset, len: length, token: token)
+                        cont.resume(returning: data)
+                    } catch {
+                        if token.isCancelled || self.lock.withLock({ self.closed }) {
+                            cont.resume(throwing: CancellationError())
+                        } else {
+                            cont.resume(throwing: error)
+                        }
+                    }
+                }
             }
-            throw error
+        } onCancel: {
+            token.cancel()
         }
     }
 
-    private func advanceQueue(finishing entry: QueueEntry) {
-        let nextToRun: QueueEntry? = lock.withLock {
-            guard runningEntry === entry else { return nil }
-            entry.isRunning = false
+    private func advanceQueue(finishing waiter: AsyncWaiter) {
+        let (promoted, cancelledContinuations): (CheckedContinuation<Bool, Never>?, [CheckedContinuation<Bool, Never>]) = lock.withLock {
+            guard runningWaiter === waiter else { return (nil, []) }
+            waiter.isRunning = false
+            var cancelled: [CheckedContinuation<Bool, Never>] = []
             while !waitQueue.isEmpty {
                 let candidate = waitQueue.removeFirst()
                 if candidate.removed || closed || candidate.token.isCancelled {
-                    if !candidate.removed {
-                        candidate.removed = true
-                        candidate.gate.signal()
+                    candidate.removed = true
+                    if let c = candidate.continuation {
+                        candidate.continuation = nil
+                        cancelled.append(c)
                     }
                     continue
                 }
                 candidate.isRunning = true
-                runningEntry = candidate
-                return candidate
+                runningWaiter = candidate
+                let c = candidate.continuation
+                candidate.continuation = nil
+                return (c, cancelled)
             }
-            runningEntry = nil
-            return nil
+            runningWaiter = nil
+            return (nil, cancelled)
         }
-        nextToRun?.gate.signal()
+        for c in cancelledContinuations {
+            c.resume(returning: false)
+        }
+        promoted?.resume(returning: true)
     }
 
     func cancelInFlight() {
-        let tokens: [RangeReadToken] = lock.withLock {
-            var all: [RangeReadToken] = []
-            if let runningEntry { all.append(runningEntry.token) }
-            all.append(contentsOf: waitQueue.map(\.token))
-            return all
+        let (tokens, cancelledContinuations): ([RangeReadToken], [CheckedContinuation<Bool, Never>]) = lock.withLock {
+            var allTokens: [RangeReadToken] = []
+            var allConts: [CheckedContinuation<Bool, Never>] = []
+            if let runningWaiter { allTokens.append(runningWaiter.token) }
+            for waiter in waitQueue {
+                allTokens.append(waiter.token)
+                waiter.removed = true
+                if let c = waiter.continuation {
+                    waiter.continuation = nil
+                    allConts.append(c)
+                }
+            }
+            waitQueue.removeAll()
+            return (allTokens, allConts)
+        }
+        for c in cancelledContinuations {
+            c.resume(returning: false)
         }
         for token in tokens {
             token.cancel()
@@ -266,20 +352,32 @@ final class FfiVideoRangeStreamHandle: RemoteVideoRangeStreamHandle, @unchecked 
     }
 
     func shutdown() {
-        let (shouldShutdown, tokens): (Bool, [RangeReadToken]) = lock.withLock {
-            if closed { return (false, []) }
+        let (shouldShutdown, tokens, cancelledContinuations): (Bool, [RangeReadToken], [CheckedContinuation<Bool, Never>]) = lock.withLock {
+            if closed { return (false, [], []) }
             closed = true
-            var all: [RangeReadToken] = []
-            if let runningEntry { all.append(runningEntry.token) }
-            all.append(contentsOf: waitQueue.map(\.token))
-            return (true, all)
+            var allTokens: [RangeReadToken] = []
+            var allConts: [CheckedContinuation<Bool, Never>] = []
+            if let runningWaiter { allTokens.append(runningWaiter.token) }
+            for waiter in waitQueue {
+                allTokens.append(waiter.token)
+                waiter.removed = true
+                if let c = waiter.continuation {
+                    waiter.continuation = nil
+                    allConts.append(c)
+                }
+            }
+            waitQueue.removeAll()
+            return (true, allTokens, allConts)
+        }
+        for c in cancelledContinuations {
+            c.resume(returning: false)
         }
         for token in tokens {
             token.cancel()
         }
         guard shouldShutdown else { return }
         let rawStream = self.rawStream
-        Task.detached(priority: .utility) {
+        ioQueue.async {
             rawStream.shutdown()
         }
     }
@@ -482,9 +580,7 @@ final class BucketCachedVideoRangeReader: VideoByteRangeReading, @unchecked Send
         let token = RangeReadToken()
         let fetched: Data = try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await Task.detached(priority: .userInitiated) {
-                try Self.readExact(from: handle, offset: UInt64(start), length: expectedLength, token: token)
-            }.value
+            return try await Self.readExactAsync(from: handle, offset: UInt64(start), length: expectedLength, token: token)
         } onCancel: {
             token.cancel()
         }
@@ -503,14 +599,44 @@ final class BucketCachedVideoRangeReader: VideoByteRangeReading, @unchecked Send
         do {
             try data.write(to: tmp, options: .atomic)
             if fm.fileExists(atPath: dest.path) {
-                try? fm.removeItem(at: dest)
+                _ = try fm.replaceItemAt(dest, withItemAt: tmp)
+            } else {
+                try fm.moveItem(at: tmp, to: dest)
             }
-            try fm.moveItem(at: tmp, to: dest)
             _ = cache.registerExternalWrite(bucket: .videoSegments, key: key)
         } catch {
             try? fm.removeItem(at: tmp)
             logger.log("video-range: bucket 3 segment write skipped (\(error))")
         }
+    }
+
+    static func readExactAsync(
+        from handle: any RemoteVideoRangeStreamHandle,
+        offset: UInt64,
+        length: Int,
+        token: RangeReadToken = RangeReadToken()
+    ) async throws -> Data {
+        var result = Data()
+        result.reserveCapacity(length)
+        var cursor = offset
+        var remaining = length
+        while remaining > 0 {
+            if token.isCancelled || Task.isCancelled { throw CancellationError() }
+            let step = min(remaining, VideoSegmentCacheKey.maxSingleReadBytes)
+            let chunk = try await handle.readRangeAsync(offset: cursor, length: UInt64(step), token: token)
+            if chunk.isEmpty {
+                throw NSError(
+                    domain: NSURLErrorDomain,
+                    code: NSURLErrorNetworkConnectionLost,
+                    userInfo: [NSLocalizedDescriptionKey: "unexpected EOF reading range at \(cursor)"]
+                )
+            }
+            let take = min(chunk.count, remaining)
+            result.append(chunk.prefix(take))
+            cursor += UInt64(take)
+            remaining -= take
+        }
+        return result
     }
 
     static func readExact(
@@ -639,9 +765,12 @@ final class LiveVideoRangeLoopbackProvider: VideoRangeLoopbackProviding, @unchec
         let token = RangeReadToken()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await Task.detached(priority: .userInitiated) {
-                try BucketCachedVideoRangeReader.readExact(from: handle, offset: UInt64(offset), length: exactLen, token: token)
-            }.value
+            return try await BucketCachedVideoRangeReader.readExactAsync(
+                from: handle,
+                offset: UInt64(offset),
+                length: exactLen,
+                token: token
+            )
         } onCancel: {
             token.cancel()
         }
@@ -660,9 +789,7 @@ final class LiveVideoRangeLoopbackProvider: VideoRangeLoopbackProviding, @unchec
         let token = RangeReadToken()
         let head: Data? = await withTaskCancellationHandler {
             if Task.isCancelled { return nil }
-            return await Task.detached(priority: .userInitiated) {
-                try? handle.readRange(offset: 0, length: peekLen, token: token)
-            }.value
+            return try? await handle.readRangeAsync(offset: 0, length: peekLen, token: token)
         } onCancel: {
             token.cancel()
         }

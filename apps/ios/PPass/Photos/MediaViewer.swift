@@ -522,9 +522,12 @@ final class LivePhotoPlaybackModel: ObservableObject {
     private let livePhotoViewing: any LivePhotoViewing
     private let loaderQueue = DispatchQueue(label: "com.ppass.ios.live-photo-loader")
     private var task: Task<Void, Never>?
+    private var playGeneration: UInt64 = 0
     private var streamSession: (any VideoRangeStreamSession)?
     private var tempStillURL: URL?
     private var tempClipURL: URL?
+
+    var hasActiveTask: Bool { task != nil }
 
     var isPlaying: Bool {
         switch phase {
@@ -557,8 +560,9 @@ final class LivePhotoPlaybackModel: ObservableObject {
         _ = muted // 实况与长按回放默认强制静音
         guard item.isLivePhoto else { return }
         stop(clearNotice: true)
+        let myGeneration = playGeneration
         phase = .loading
-        task = Task { await loadAndPlay(stillImage: stillImage) }
+        task = Task { await loadAndPlay(stillImage: stillImage, generation: myGeneration) }
     }
 
     /// 供需要确定性等待实况/动图加载完成的调用方/单测使用（避免任何 sleep 轮询）。
@@ -570,6 +574,7 @@ final class LivePhotoPlaybackModel: ObservableObject {
     }
 
     func stop(clearNotice: Bool = true) {
+        playGeneration &+= 1
         task?.cancel()
         task = nil
         closeResources()
@@ -600,45 +605,84 @@ final class LivePhotoPlaybackModel: ObservableObject {
         tempClipURL = nil
     }
 
-    private func loadAndPlay(stillImage: UIImage?) async {
-        defer { task = nil }
+    private func loadAndPlay(stillImage: UIImage?, generation myGeneration: UInt64) async {
+        var localClipURL: URL?
+        var localStillURL: URL?
+        var localSession: (any VideoRangeStreamSession)?
+        var committed = false
+
+        func cleanupLocalIfUncommitted() {
+            guard !committed else { return }
+            if let localStillURL { LiveTimeline.discardShared(localStillURL) }
+            if let localClipURL { LiveTimeline.discardShared(localClipURL) }
+            if let localSession {
+                localSession.cancelInFlight()
+                localSession.close()
+            }
+            localStillURL = nil
+            localClipURL = nil
+            localSession = nil
+        }
+
+        defer {
+            cleanupLocalIfUncommitted()
+            if playGeneration == myGeneration {
+                task = nil
+            }
+        }
+
         guard let clip = item.motionClip else {
-            onPlaybackFailed(showNotice: true)
+            if playGeneration == myGeneration {
+                onPlaybackFailed(showNotice: true)
+            }
             return
         }
         do {
             // 1. 优先尝试通过本地/远端提取片段文件：
             //    - offset == 0（iPhone 实况双文件）：拿配对 MOV 并配合 PHLivePhotoView 合成原生实况回放；
-            //    - offset > 0（Android 嵌入式动态照片，#2265 决策 D1）：仅走 Range 直拉片段入桶 2，绝不下载整份宿主原图。
+            //    - offset > 0（Android 嵌入式动态照片，#2265 决策 D1）：优先本机原图切片，否则仅走 Range 直拉片段入桶 2，绝不下载整份宿主原图。
             if let clipURL = try await timeline.motionClipFile(item) {
-                if Task.isCancelled {
-                    LiveTimeline.discardShared(clipURL)
-                    throw CancellationError()
+                localClipURL = clipURL
+                guard playGeneration == myGeneration, !Task.isCancelled else {
+                    return
                 }
-                tempClipURL = clipURL
                 if clip.offset == 0, let stillURL = try? await timeline.original(item, progress: { _ in }) {
-                    if Task.isCancelled {
-                        LiveTimeline.discardShared(stillURL)
-                        throw CancellationError()
+                    localStillURL = stillURL
+                    guard playGeneration == myGeneration, !Task.isCancelled else {
+                        return
                     }
-                    tempStillURL = stillURL
                     if let synthesized = await livePhotoViewing.synthesizeLivePhoto(
                         stillImageURL: stillURL,
                         pairedVideoURL: clipURL,
                         placeholderImage: stillImage
                     ) {
-                        try Task.checkCancellation()
+                        guard playGeneration == myGeneration, !Task.isCancelled else {
+                            return
+                        }
+                        committed = true
+                        tempClipURL = clipURL
+                        tempStillURL = stillURL
                         synthesizedLivePhoto = synthesized
                         phase = .playingSynthesized
                         return
                     }
                 }
                 // 无法合成 PHLivePhoto（或 offset > 0 嵌入式 Motion Photo）时，无缝退回静音片段层叠回放。
-                try Task.checkCancellation()
+                guard playGeneration == myGeneration, !Task.isCancelled else {
+                    return
+                }
+                if let unusedStill = localStillURL {
+                    LiveTimeline.discardShared(unusedStill)
+                    localStillURL = nil
+                }
+                committed = true
+                tempClipURL = clipURL
                 clipAsset = AVURLAsset(url: clipURL)
                 phase = .playingClip(clipURL)
                 return
             }
+
+            guard playGeneration == myGeneration, !Task.isCancelled else { return }
 
             // 2. 未实现文件直提时，回退到 Range 回环流式会话播放动图片段。
             //    offset == 0 为独立 MOV blob（总长即 clip.length）；offset > 0 为嵌入式动态照片（总长为宿主原图 item.bytes）。
@@ -650,25 +694,32 @@ final class LivePhotoPlaybackModel: ObservableObject {
                 kind: clip.kind
             )
             if let session = try await rangeLoopback.openSession(target: target) {
-                if Task.isCancelled {
-                    session.cancelInFlight()
-                    session.close()
-                    throw CancellationError()
+                localSession = session
+                guard playGeneration == myGeneration, !Task.isCancelled else {
+                    return
                 }
                 let asset = AVURLAsset(url: session.playbackURL)
                 if let delegate = session.resourceLoaderDelegate {
                     asset.resourceLoader.setDelegate(delegate, queue: loaderQueue)
                 }
+                committed = true
                 streamSession = session
                 clipAsset = asset
                 phase = .playingClip(session.playbackURL)
                 return
             }
 
-            onPlaybackFailed(showNotice: true)
+            if playGeneration == myGeneration {
+                onPlaybackFailed(showNotice: true)
+            }
         } catch is CancellationError {
-            stop(clearNotice: true)
+            cleanupLocalIfUncommitted()
+            if playGeneration == myGeneration {
+                stop(clearNotice: true)
+            }
         } catch {
+            cleanupLocalIfUncommitted()
+            guard playGeneration == myGeneration else { return }
             AppLog.log("viewer live photo failed: \(LiveTimeline.category(error))")
             onPlaybackFailed(showNotice: true)
         }
@@ -1122,13 +1173,44 @@ struct InlineVideo: View {
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var controller = InlineVideoPlayerController()
 
-    private struct StreamPresentationKey: Equatable {
+    struct StreamPresentationSnapshot: Equatable {
         let url: URL
+        let asset: AVURLAsset?
+        let itemId: String
+        let active: Bool
         let streamGeneration: UInt64
+        let resumeAtSeconds: Double?
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.url == rhs.url &&
+            lhs.asset === rhs.asset &&
+            lhs.itemId == rhs.itemId &&
+            lhs.streamGeneration == rhs.streamGeneration &&
+            lhs.resumeAtSeconds == rhs.resumeAtSeconds
+        }
     }
 
-    private var presentationKey: StreamPresentationKey {
-        StreamPresentationKey(url: url, streamGeneration: streamGeneration)
+    var presentationSnapshot: StreamPresentationSnapshot {
+        StreamPresentationSnapshot(
+            url: url,
+            asset: asset,
+            itemId: itemId,
+            active: active,
+            streamGeneration: streamGeneration,
+            resumeAtSeconds: resumeAtSeconds
+        )
+    }
+
+    @MainActor
+    static func applyPresentation(_ snapshot: StreamPresentationSnapshot, to controller: InlineVideoPlayerController) {
+        controller.prepare(
+            url: snapshot.url,
+            asset: snapshot.asset,
+            itemId: snapshot.itemId,
+            active: snapshot.active,
+            streamGeneration: snapshot.streamGeneration,
+            resumeAtSeconds: snapshot.resumeAtSeconds
+        )
     }
 
     var body: some View {
@@ -1169,24 +1251,12 @@ struct InlineVideo: View {
         }
         .onAppear {
             positionRef?.readCurrentSeconds = { [weak controller] in controller?.currentPlaybackSeconds ?? 0 }
-            controller.prepare(
-                url: url,
-                asset: asset,
-                itemId: itemId,
-                active: active,
-                streamGeneration: streamGeneration,
-                resumeAtSeconds: resumeAtSeconds
-            )
+            Self.applyPresentation(presentationSnapshot, to: controller)
         }
-        .onChange(of: presentationKey) { next in
-            controller.prepare(
-                url: next.url,
-                asset: asset,
-                itemId: itemId,
-                active: active,
-                streamGeneration: next.streamGeneration,
-                resumeAtSeconds: resumeAtSeconds
-            )
+        .onChange(of: presentationSnapshot) { next in
+            // 仅从同一会话快照 `next` 读取 url / asset / itemId / active / streamGeneration / resumeAtSeconds，
+            // 彻底避免单参数 onChange 捕获切网前的旧 asset 或旧 seek 位置。
+            Self.applyPresentation(next, to: controller)
         }
         .onChange(of: itemId) { _ in
             controller.resetMute()

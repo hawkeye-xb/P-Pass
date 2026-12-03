@@ -452,7 +452,31 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             return named
         }
 
-        // 内嵌动态照片（offset > 0，#2265 决策 D1）：优先走 Range 直拉 [offset, offset + length) 写入桶 2，不拉宿主整图。
+        // 内嵌动态照片（offset > 0，#2265 决策 D1）：
+        // 1) 若宿主原图已在本机备份索引中（isMine == true），优先走本机原图切片并写桶 2，
+        //    与 fetchOriginal 本机优先导出保持一致，桌面离线时仍可播放与保存；
+        if item.isMine == true, let localOriginals {
+            let localHost = Self.shareDir.appendingPathComponent("motion-local-\(UUID().uuidString).part")
+            let copied = await localOriginals.copy(hash: clip.blobHash, isVideo: false, dest: localHost) { _ in }
+            defer { try? fm.removeItem(at: localHost) }
+            if copied, !Task.isCancelled {
+                let actualSize = (try? localHost.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                let sizeMatches = (item.bytes == nil || (item.bytes ?? 0) <= 0 || actualSize == item.bytes)
+                if sizeMatches,
+                   let slicedURL = try? Self.extractMotionClipSlice(
+                       from: localHost,
+                       offset: clip.offset,
+                       length: clip.length,
+                       into: Self.shareDir
+                   ) {
+                    _ = storeMotionClipFileCopyInBucket2(from: slicedURL, clip: clip, ext: slicedURL.pathExtension)
+                    return slicedURL
+                }
+            }
+            try Task.checkCancellation()
+        }
+
+        // 2) 本机未命中时走远端 Range 直拉 [offset, offset + length) 写入桶 2，不拉宿主整图。
         if let fetchRange, let declaredSize = item.bytes,
            Self.isValidByteRange(offset: clip.offset, length: clip.length, totalSize: declaredSize) {
             let sliceData = try await fetchRange(clip.blobHash, declaredSize, clip.offset, clip.length)
@@ -512,8 +536,12 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     @discardableResult
     private func storeMotionClipDataInBucket2(_ data: Data, clip: LivePhotoMotionClipRef, ext: String) -> Bool {
         guard let diskCache else { return false }
+        let size = Int64(data.count)
+        guard size > 0, size <= diskCache.quota.limit(for: .large1440) else { return false }
         let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
-        return diskCache.write(bucket: .large1440, key: key, data: data)
+        return writeBucket2Atomically(key: key) { staging in
+            try data.write(to: staging, options: .atomic)
+        }
     }
 
     @discardableResult
@@ -522,13 +550,26 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         let size = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
         guard size > 0, size <= diskCache.quota.limit(for: .large1440) else { return false }
         let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
-        guard let dest = diskCache.fileURLForExternalWrite(bucket: .large1440, key: key) else { return false }
+        return writeBucket2Atomically(key: key) { staging in
+            try FileManager.default.copyItem(at: tempURL, to: staging)
+        }
+    }
+
+    /// 桶 2 统一原子写入/替换：目标已存在时使用同目录 `replaceItemAt` 原子替换（绝不先 `removeItem` 造成并发读者短暂找不到文件），
+    /// 首次写入直接 `moveItem`。
+    private func writeBucket2Atomically(key: String, populateStaging: (URL) throws -> Void) -> Bool {
+        guard let diskCache,
+              let dest = diskCache.fileURLForExternalWrite(bucket: .large1440, key: key)
+        else { return false }
         let fm = FileManager.default
         let staging = dest.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
         do {
-            try fm.copyItem(at: tempURL, to: staging)
-            if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
-            try fm.moveItem(at: staging, to: dest)
+            try populateStaging(staging)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: dest)
+            }
             return diskCache.registerExternalWrite(bucket: .large1440, key: key)
         } catch {
             try? fm.removeItem(at: staging)
