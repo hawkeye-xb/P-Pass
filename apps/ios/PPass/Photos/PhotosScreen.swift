@@ -381,10 +381,6 @@ struct Thumb: View {
     @State private var image: UIImage?
     @State private var placeholder: UIImage?
 
-    private var durationText: String? {
-        item.isVideo ? VideoDurationFormatter.format(durationMs: item.durationMs) : nil
-    }
-
     static func badge(for item: TimelineItem) -> Badge {
         if item.isVideo {
             if let text = VideoDurationFormatter.format(durationMs: item.durationMs) {
@@ -398,6 +394,25 @@ struct Thumb: View {
         return .none
     }
 
+    @ViewBuilder
+    static func liveBadgeOverlay(for item: TimelineItem) -> some View {
+        if case .live(let label) = badge(for: item) {
+            HStack(spacing: 3) {
+                Image(systemName: "livephoto")
+                    .font(PPFont.iconBadge)
+                Text(label)
+                    .font(PPFont.captionBold)
+            }
+            .foregroundStyle(PPColor.paper)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
+            .padding(6)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("thumbLiveBadge_\(item.id)")
+        }
+    }
+
     static func accessibilityLabel(for item: TimelineItem) -> String {
         L.s(item.isVideo ? "a11y_thumb_video" : (item.isLivePhoto ? "a11y_thumb_live_photo" : "a11y_thumb_photo"))
     }
@@ -409,6 +424,7 @@ struct Thumb: View {
 
     var body: some View {
         let ratio = Self.tileAspectRatio(width: item.width, height: item.height)
+        let badge = Self.badge(for: item)
         PPColor.linen
             .aspectRatio(ratio, contentMode: .fit)
             .overlay {
@@ -435,41 +451,28 @@ struct Thumb: View {
                 }
             }
             .overlay(alignment: .bottomLeading) {
-                if item.isLivePhoto {
-                    HStack(spacing: 3) {
-                        Image(systemName: "livephoto")
-                            .font(PPFont.iconBadge)
-                        Text(L.s("ios_live_photo_badge"))
-                            .font(PPFont.captionBold)
-                    }
-                    .foregroundStyle(PPColor.paper)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
-                    .padding(6)
-                    .accessibilityHidden(true)
-                    .accessibilityIdentifier("thumbLiveBadge_\(item.id)")
-                }
+                Self.liveBadgeOverlay(for: item)
             }
             .overlay(alignment: .bottomTrailing) {
-                if item.isVideo {
-                    if let durationText {
-                        Text(durationText)
-                            .font(PPFont.captionBold)
-                            .foregroundStyle(PPColor.paper)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
-                            .padding(6)
-                            .accessibilityHidden(true)
-                    } else {
-                        Image(systemName: "play.fill").font(PPFont.iconPlay)
-                            .foregroundStyle(PPColor.paper)
-                            .frame(width: 22, height: 22)
-                            .background(PPColor.surfaceDark.opacity(0.62), in: Circle())
-                            .padding(6)
-                            .accessibilityHidden(true)
-                    }
+                switch badge {
+                case .videoDuration(let text):
+                    Text(text)
+                        .font(PPFont.captionBold)
+                        .foregroundStyle(PPColor.paper)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
+                        .padding(6)
+                        .accessibilityHidden(true)
+                case .videoPlay:
+                    Image(systemName: "play.fill").font(PPFont.iconPlay)
+                        .foregroundStyle(PPColor.paper)
+                        .frame(width: 22, height: 22)
+                        .background(PPColor.surfaceDark.opacity(0.62), in: Circle())
+                        .padding(6)
+                        .accessibilityHidden(true)
+                case .live, .none:
+                    EmptyView()
                 }
             }
             .contentShape(Rectangle())

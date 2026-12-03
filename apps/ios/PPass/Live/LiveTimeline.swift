@@ -301,6 +301,14 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
 
     /// 照片即用即清（`tmp/ppass-share/`）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
+        try await fetchOriginal(item, filenameStem: item.id, progress: progress)
+    }
+
+    private func fetchOriginal(
+        _ item: TimelineItem,
+        filenameStem: String,
+        progress: @escaping (Double) -> Void
+    ) async throws -> URL {
         guard Self.isContentHash(item.id) else { throw Failure.invalidContentHash }
         let fm = FileManager.default
         let dir = item.isVideo ? Self.videoCacheDir : Self.shareDir
@@ -319,7 +327,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                 let actualSize = (try? localRaw.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                 let sizeMatches = (item.bytes == nil || (item.bytes ?? 0) <= 0 || actualSize == item.bytes)
                 if sizeMatches {
-                    let named = localDir.appendingPathComponent(item.id).appendingPathExtension(Self.fileExtension(of: localRaw, isVideo: item.isVideo))
+                    let named = localDir.appendingPathComponent(filenameStem).appendingPathExtension(Self.fileExtension(of: localRaw, isVideo: item.isVideo))
                     try? fm.removeItem(at: named)
                     if (try? fm.moveItem(at: localRaw, to: named)) != nil {
                         return named
@@ -360,7 +368,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             throw error
         }
         // 线上仅传内容哈希无文件名，按文件头补全扩展名供分享与存相册识别
-        let named = dir.appendingPathComponent(item.id).appendingPathExtension(Self.fileExtension(of: raw, isVideo: item.isVideo))
+        let named = dir.appendingPathComponent(filenameStem).appendingPathExtension(Self.fileExtension(of: raw, isVideo: item.isVideo))
         try? fm.removeItem(at: named)
         try fm.moveItem(at: raw, to: named)
         return named
@@ -416,7 +424,8 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             return named
         }
 
-        // 内嵌动态照片（offset > 0）：取回宿主原图并在本地按字节范围切片提取，用完立即清宿主临时文件。
+        // 内嵌动态照片（offset > 0）：取回宿主原图到独立 UUID 临时路径并在本地按字节范围切片提取，
+        // 不复用也不清理调用方持有的 shareDir/<item.id>.<ext>，用完立即清宿主临时文件。
         let containerItem = TimelineItem(
             id: clip.blobHash,
             takenAt: item.takenAt,
@@ -426,7 +435,11 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             bytes: item.bytes,
             isMine: item.isMine
         )
-        let containerURL = try await original(containerItem, progress: { _ in })
+        let containerURL = try await fetchOriginal(
+            containerItem,
+            filenameStem: "motion-container-\(UUID().uuidString)",
+            progress: { _ in }
+        )
         defer { Self.discardShared(containerURL) }
         return try Self.extractMotionClipSlice(from: containerURL, offset: clip.offset, length: clip.length, into: Self.shareDir)
     }

@@ -184,14 +184,27 @@ final class ByteRangeLoopbackSession: NSObject, VideoRangeStreamSession, AVAsset
                     if got < Int64(step) { break }
                 }
                 try Task.checkCancellation()
-                loadingRequest.finishLoading()
+                if !loadingRequest.isFinished, !loadingRequest.isCancelled {
+                    loadingRequest.finishLoading()
+                }
             } catch is CancellationError {
-                loadingRequest.finishLoading(with: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+                if !loadingRequest.isFinished, !loadingRequest.isCancelled {
+                    loadingRequest.finishLoading(with: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+                }
             } catch {
-                loadingRequest.finishLoading(with: error)
+                if !loadingRequest.isFinished, !loadingRequest.isCancelled {
+                    loadingRequest.finishLoading(with: error)
+                }
             }
         }
-        lock.withLock { tasks[key] = task }
+        let shouldCancel = lock.withLock { () -> Bool in
+            if closed { return true }
+            tasks[key] = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
         return true
     }
 

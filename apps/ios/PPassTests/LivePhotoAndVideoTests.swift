@@ -226,6 +226,136 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(reader.closed, 1)
     }
 
+    func test_byte_range_loopback_session_cancels_inflight_read_on_resource_loader_didCancel() async throws {
+        let readStarted = expectation(description: "AVAssetResourceLoader entered readRange")
+        let readTaskCancelled = expectation(description: "in-flight readRange task cancelled")
+
+        final class BlockingByteReader: VideoByteRangeReading, @unchecked Sendable {
+            let totalBytes: Int64 = 1024 * 1024
+            let contentTypeUTI = "public.mpeg-4"
+            private let lock = NSLock()
+            private var startedFulfilled = false
+            private var taskCancelledFulfilled = false
+            private let onStart: @Sendable () -> Void
+            private let onTaskCancel: @Sendable () -> Void
+            private var _cancelCalls = 0
+            private var _readTaskCancelCount = 0
+            var cancelCalls: Int { lock.withLock { _cancelCalls } }
+            var readTaskCancelCount: Int { lock.withLock { _readTaskCancelCount } }
+
+            init(onStart: @escaping @Sendable () -> Void, onTaskCancel: @escaping @Sendable () -> Void) {
+                self.onStart = onStart
+                self.onTaskCancel = onTaskCancel
+            }
+
+            func readRange(offset: Int64, length: Int) async throws -> Data {
+                // 放行首个 2 字节探针请求，让 AVPlayer 进入正文分片拉取并阻塞在在途 readRange。
+                if length <= 2 {
+                    return Data(repeating: 0x00, count: length)
+                }
+                let fireStart = lock.withLock { () -> Bool in
+                    guard !startedFulfilled else { return false }
+                    startedFulfilled = true
+                    return true
+                }
+                if fireStart { onStart() }
+
+                return try await withTaskCancellationHandler {
+                    try await Task.sleep(nanoseconds: 30_000_000_000)
+                    return Data(repeating: 0x22, count: length)
+                } onCancel: {
+                    let fireCancel = self.lock.withLock { () -> Bool in
+                        self._readTaskCancelCount += 1
+                        guard !self.taskCancelledFulfilled else { return false }
+                        self.taskCancelledFulfilled = true
+                        return true
+                    }
+                    if fireCancel { self.onTaskCancel() }
+                }
+            }
+
+            func cancel() { lock.withLock { _cancelCalls += 1 } }
+            func close() {}
+        }
+
+        final class SpyResourceLoaderDelegate: NSObject, AVAssetResourceLoaderDelegate, @unchecked Sendable {
+            let session: ByteRangeLoopbackSession
+            private let lock = NSLock()
+            private var _shouldWaitCount = 0
+            private var _didCancelCount = 0
+            var shouldWaitCount: Int { lock.withLock { _shouldWaitCount } }
+            var didCancelCount: Int { lock.withLock { _didCancelCount } }
+            private var lastLoader: AVAssetResourceLoader?
+            private var lastBlockedRequest: AVAssetResourceLoadingRequest?
+
+            init(session: ByteRangeLoopbackSession) {
+                self.session = session
+            }
+
+            func resourceLoader(
+                _ resourceLoader: AVAssetResourceLoader,
+                shouldWaitForLoadingOfRequestedResource loadingRequest: AVAssetResourceLoadingRequest
+            ) -> Bool {
+                lock.withLock {
+                    _shouldWaitCount += 1
+                    lastLoader = resourceLoader
+                    if let dr = loadingRequest.dataRequest, dr.requestedLength > 2 {
+                        lastBlockedRequest = loadingRequest
+                    }
+                }
+                return session.resourceLoader(resourceLoader, shouldWaitForLoadingOfRequestedResource: loadingRequest)
+            }
+
+            func resourceLoader(
+                _ resourceLoader: AVAssetResourceLoader,
+                didCancel loadingRequest: AVAssetResourceLoadingRequest
+            ) {
+                lock.withLock { _didCancelCount += 1 }
+                session.resourceLoader(resourceLoader, didCancel: loadingRequest)
+            }
+
+            func snapshotBlocked() -> (AVAssetResourceLoader, AVAssetResourceLoadingRequest)? {
+                lock.withLock {
+                    guard let l = lastLoader, let r = lastBlockedRequest else { return nil }
+                    return (l, r)
+                }
+            }
+        }
+
+        let reader = BlockingByteReader(
+            onStart: { readStarted.fulfill() },
+            onTaskCancel: { readTaskCancelled.fulfill() }
+        )
+        let session = ByteRangeLoopbackSession(reader: reader)
+        let spy = SpyResourceLoaderDelegate(session: session)
+        let queue = DispatchQueue(label: "com.ppass.tests.resource-loader-cancel")
+        let asset = AVURLAsset(url: session.playbackURL)
+        asset.resourceLoader.setDelegate(spy, queue: queue)
+
+        let playerItem = AVPlayerItem(asset: asset)
+        let player = AVPlayer(playerItem: playerItem)
+        player.play()
+
+        await fulfillment(of: [readStarted], timeout: 5.0)
+        let (loader, activeRequest) = try XCTUnwrap(spy.snapshotBlocked(), "AVPlayer 必须发出真实的正文 AVAssetResourceLoadingRequest")
+
+        // 先尝试通过 AVPlayer 切走触发系统 didCancel；若模拟器 AVPlayer 未主动回调 didCancel，则直接对真实在途请求驱动 resourceLoader(_:didCancel:)。
+        player.replaceCurrentItem(with: nil)
+        asset.cancelLoading()
+        if spy.didCancelCount == 0 {
+            queue.sync {
+                spy.resourceLoader(loader, didCancel: activeRequest)
+            }
+        }
+
+        await fulfillment(of: [readTaskCancelled], timeout: 5.0)
+        XCTAssertGreaterThanOrEqual(spy.shouldWaitCount, 1)
+        XCTAssertGreaterThanOrEqual(spy.didCancelCount, 1, "必须经过 resourceLoader(_:didCancel:) 路径取消")
+        XCTAssertGreaterThanOrEqual(reader.cancelCalls, 1, "didCancel 必须立即通知 reader.cancel()")
+        XCTAssertGreaterThanOrEqual(reader.readTaskCancelCount, 1, "didCancel 必须取消在飞的 readRange 协程任务")
+        session.close()
+    }
+
     // MARK: - 3. Live Photo 元数据、角标与退回静图（#2264 / #2265）
 
     func test_asset_meta_v2_decodes_motion_clip_and_ignores_it_for_videos() throws {
@@ -362,6 +492,30 @@ final class LivePhotoAndVideoTests: XCTestCase {
             bytes: 100,
             isMine: true
         )
+        let videoItem = TimelineItem(
+            id: String(repeating: "f2", count: 32),
+            takenAt: Date(),
+            isVideo: true,
+            width: 1920,
+            height: 1080,
+            bytes: 4_000,
+            isMine: true,
+            durationMs: 12_000
+        )
+
+        func viewTreeContainsString(_ value: Any, _ target: String) -> Bool {
+            if let s = value as? String, s == target { return true }
+            if let key = value as? LocalizedStringKey {
+                let mirror = Mirror(reflecting: key)
+                if let k = mirror.children.first(where: { $0.label == "key" })?.value as? String, k == target {
+                    return true
+                }
+            }
+            for child in Mirror(reflecting: value).children {
+                if viewTreeContainsString(child.value, target) { return true }
+            }
+            return false
+        }
 
         func renderThumbPNG(_ item: TimelineItem) -> Data? {
             let renderer = ImageRenderer(
@@ -372,12 +526,44 @@ final class LivePhotoAndVideoTests: XCTestCase {
             return renderer.uiImage?.pngData()
         }
 
+        // 1. 直接验证 Thumb.body 实际渲染出的视图树（复用 Thumb.badge(for:)），包含 thumbLiveBadge_<id> 与 LIVE 文案。
+        let liveThumbBody = Thumb(item: liveItem, timeline: DummyTimelineSource()).body
+        XCTAssertTrue(
+            viewTreeContainsString(liveThumbBody, "thumbLiveBadge_\(liveItem.id)"),
+            "实况照片 Thumb.body 必须包含 thumbLiveBadge_<id>"
+        )
+        XCTAssertTrue(
+            viewTreeContainsString(liveThumbBody, L.s("ios_live_photo_badge")),
+            "实况照片 Thumb.body 必须渲染 LIVE 文案"
+        )
+        XCTAssertTrue(
+            viewTreeContainsString(liveThumbBody, "livephoto"),
+            "实况照片 Thumb.body 必须渲染 livephoto 图标"
+        )
+        XCTAssertTrue(
+            viewTreeContainsString(liveThumbBody, L.s("a11y_thumb_live_photo")),
+            "实况照片 Thumb.body 必须设置实况无障碍标签"
+        )
+
+        // 2. 普通静态照片与视频条目绝不渲染 thumbLiveBadge_<id> 或 LIVE 文案。
+        let stillThumbBody = Thumb(item: stillItem, timeline: DummyTimelineSource()).body
+        XCTAssertFalse(viewTreeContainsString(stillThumbBody, "thumbLiveBadge_\(stillItem.id)"))
+        XCTAssertFalse(viewTreeContainsString(stillThumbBody, L.s("ios_live_photo_badge")))
+        XCTAssertTrue(viewTreeContainsString(stillThumbBody, L.s("a11y_thumb_photo")))
+
+        let videoThumbBody = Thumb(item: videoItem, timeline: DummyTimelineSource()).body
+        XCTAssertFalse(viewTreeContainsString(videoThumbBody, "thumbLiveBadge_\(videoItem.id)"))
+        XCTAssertFalse(viewTreeContainsString(videoThumbBody, L.s("ios_live_photo_badge")))
+        XCTAssertTrue(viewTreeContainsString(videoThumbBody, "0:12"), "视频条目应通过 Thumb.badge(for:) 渲染时长角标")
+
+        // 3. 真实离屏像素渲染验证 LIVE 角标在画布上可见。
         let livePNG = try XCTUnwrap(renderThumbPNG(liveItem))
         let stillPNG = try XCTUnwrap(renderThumbPNG(stillItem))
         XCTAssertTrue(liveItem.isLivePhoto)
         XCTAssertFalse(stillItem.isLivePhoto)
         XCTAssertEqual(Thumb.badge(for: liveItem), .live(L.s("ios_live_photo_badge")))
         XCTAssertEqual(Thumb.badge(for: stillItem), .none)
+        XCTAssertEqual(Thumb.badge(for: videoItem), .videoDuration("0:12"))
         XCTAssertEqual(Thumb.accessibilityLabel(for: liveItem), L.s("a11y_thumb_live_photo"))
         XCTAssertEqual(Thumb.accessibilityLabel(for: stillItem), L.s("a11y_thumb_photo"))
         XCTAssertNotEqual(livePNG, stillPNG, "实况照片缩略图必须真实渲染 LIVE 角标")
@@ -452,6 +638,133 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(extracted.pathExtension, "mov")
         LiveTimeline.discardShared(extracted)
         XCTAssertFalse(FileManager.default.fileExists(atPath: extracted.path))
+    }
+
+    func test_embedded_motion_photo_save_preserves_still_file_and_cleans_temp_files() async throws {
+        struct EchoHashTicketTransport: CtrlTransport {
+            func call(method: String, paramsJSON: Data, timeoutMs: UInt64?) async throws -> Data {
+                let req = try JSONDecoder().decode(BlobTicketRequest.self, from: paramsJSON)
+                let result = try JSONValue.parse(Data(#"{"ticket":"\#(req.hash)"}"#.utf8))
+                return try ProtoJSON.encode(Resp(id: "1", ok: true, result: result))
+            }
+        }
+
+        final class StrictLivePhotoSaver: @unchecked Sendable {
+            private let lock = NSLock()
+            var savedPayloads: [(still: Data, mov: Data)] = []
+            var existingIDs: Set<String> = []
+
+            func save(still: URL, mov: URL) throws -> String {
+                guard FileManager.default.fileExists(atPath: still.path) else {
+                    throw NSError(
+                        domain: "LivePhotoAndVideoTests",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "still file was deleted before save: \(still.path)"]
+                    )
+                }
+                guard FileManager.default.fileExists(atPath: mov.path) else {
+                    throw NSError(
+                        domain: "LivePhotoAndVideoTests",
+                        code: 2,
+                        userInfo: [NSLocalizedDescriptionKey: "paired video file missing before save: \(mov.path)"]
+                    )
+                }
+                let stillData = try Data(contentsOf: still)
+                let movData = try Data(contentsOf: mov)
+                return lock.withLock {
+                    savedPayloads.append((stillData, movData))
+                    let id = "asset-motion-\(savedPayloads.count)"
+                    existingIDs.insert(id)
+                    return id
+                }
+            }
+
+            func exists(_ id: String) -> Bool {
+                lock.withLock { existingIDs.contains(id) }
+            }
+
+            var payloads: [(still: Data, mov: Data)] { lock.withLock { savedPayloads } }
+        }
+
+        let stillPrefix = Data([0xFF, 0xD8, 0xFF, 0xE0]) + Data("EMBEDDED_JPEG_STILL_PAYLOAD".utf8)
+        let clipPayload = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("MOTION_CLIP".utf8))
+        let containerBytes = stillPrefix + clipPayload
+
+        let tl = LiveTimeline(
+            client: { ProtoClient(transport: EchoHashTicketTransport()) },
+            myNodeId: { nil },
+            fetchBlob: { ticket, dest, _ in
+                try containerBytes.write(to: dest)
+                return ticket
+            },
+            logger: OSLogger()
+        )
+        let savedStore = SavedToGalleryStore(directory: tmpDir)
+        let saver = StrictLivePhotoSaver()
+        let media = LiveMediaLibrary(
+            scopeStore: { BackupScopeStore(directory: self.tmpDir, daemonNodeId: nil, logger: NoopLogger()) },
+            savedStore: { savedStore },
+            livePhotoSaver: { still, mov in
+                try saver.save(still: still, mov: mov)
+            },
+            assetExists: { saver.exists($0) }
+        )
+
+        func makeEmbeddedMotionItem(hash: String) -> TimelineItem {
+            TimelineItem(
+                id: hash,
+                takenAt: Date(),
+                isVideo: false,
+                width: 4032,
+                height: 3024,
+                bytes: Int64(containerBytes.count),
+                isMine: false,
+                motionClip: LivePhotoMotionClipRef(
+                    blobHash: hash,
+                    offset: Int64(stillPrefix.count),
+                    length: Int64(clipPayload.count),
+                    kind: "motion_photo"
+                )
+            )
+        }
+
+        // 1. 单张保存路径（与 MediaViewer.save() 一致）：先取 original(item)，再取 motionClipFile(item)，最后保存。
+        let singleItem = makeEmbeddedMotionItem(hash: String(repeating: "a1", count: 32))
+        do {
+            let stillURL = try await tl.original(singleItem, progress: { _ in })
+            defer { LiveTimeline.discardShared(stillURL) }
+            let maybeClipURL = try await tl.motionClipFile(singleItem)
+            let clipURL = try XCTUnwrap(maybeClipURL)
+            defer { LiveTimeline.discardShared(clipURL) }
+
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: stillURL.path),
+                "offset > 0 且 blob_hash == item.id 时，motionClipFile 绝不能误删调用方持有的静图临时文件"
+            )
+            XCTAssertTrue(FileManager.default.fileExists(atPath: clipURL.path))
+            let outcome = try await media.saveLivePhotoToGallery(
+                stillImageURL: stillURL,
+                pairedVideoURL: clipURL,
+                hash: singleItem.id
+            )
+            XCTAssertEqual(outcome, .saved)
+        }
+
+        // 2. 批量保存路径（BatchMediaActions.saveBatch）：必须成功保存且 failed == 0。
+        let batchItem = makeEmbeddedMotionItem(hash: String(repeating: "b2", count: 32))
+        let summary = await BatchMediaActions.saveBatch(items: [batchItem], timeline: tl, media: media)
+        XCTAssertEqual(summary.saved, 1, "批量保存 offset > 0 动态照片必须成功")
+        XCTAssertEqual(summary.failed, 0, "批量保存 offset > 0 动态照片不得因静图被误删而计 failed")
+        XCTAssertEqual(summary.alreadyExisted, 0)
+
+        XCTAssertEqual(saver.payloads.count, 2)
+        for payload in saver.payloads {
+            XCTAssertEqual(payload.still, containerBytes)
+            XCTAssertEqual(payload.mov, clipPayload)
+        }
+
+        let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: LiveTimeline.shareDir.path)) ?? []
+        XCTAssertEqual(leftovers, [], "保存结束后 shareDir 必须全部清零，不残留宿主容器或切片临时文件")
     }
 
     // MARK: - 5. 停备状态下 Live Photo 回填绝不偷偷拉起（#2264 / #2265）
