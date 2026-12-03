@@ -483,6 +483,11 @@ fn serve_motion_request_with_resolver(
         return error_response(StatusCode::BAD_REQUEST);
     }
 
+    // RFC 9110 §14.2：Range 仅对 GET 生效，HEAD 一律忽略 Range 返回 200 OK + 完整 Content-Length + 空响应体。
+    if is_head {
+        return video_response(StatusCode::OK, params.length, None, Vec::new());
+    }
+
     if let Some(range_val) = req.headers().get(header::RANGE) {
         let Ok(range_str) = range_val.to_str() else {
             return range_not_satisfiable_response(params.length);
@@ -490,14 +495,6 @@ fn serve_motion_request_with_resolver(
         let Ok((rel_start, rel_end)) = parse_http_range(range_str, params.length) else {
             return range_not_satisfiable_response(params.length);
         };
-        if is_head {
-            return video_response(
-                StatusCode::PARTIAL_CONTENT,
-                params.length,
-                Some((rel_start, rel_end)),
-                Vec::new(),
-            );
-        }
         let Some(phys_start) = params.offset.checked_add(rel_start) else {
             return error_response(StatusCode::BAD_REQUEST);
         };
@@ -511,10 +508,6 @@ fn serve_motion_request_with_resolver(
             Some((rel_start, rel_end)),
             bytes,
         );
-    }
-
-    if is_head {
-        return video_response(StatusCode::OK, params.length, None, Vec::new());
     }
 
     let Ok(bytes) = read_exact_slice_chunked(&mut file, params.offset, params.length) else {
@@ -664,20 +657,14 @@ mod tests {
             &make_req(Method::HEAD, &win_uri, Some("bytes=0-15")),
             |_| Ok(file_path.clone()),
         );
-        assert_eq!(head_range.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            head_range
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .and_then(|v| v.to_str().ok()),
-            Some(format!("bytes 0-15/{length}").as_str())
-        );
+        assert_eq!(head_range.status(), StatusCode::OK);
+        assert!(head_range.headers().get(header::CONTENT_RANGE).is_none());
         assert_eq!(
             head_range
                 .headers()
                 .get(header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok()),
-            Some("16")
+            Some(length.to_string().as_str())
         );
         assert!(head_range.body().is_empty());
 
@@ -1010,6 +997,61 @@ mod tests {
             state.sync_from_status(&status);
             assert_eq!(state.library_root(), None, "{status}");
             assert!(state.cached_path(&lib_b, SAMPLE_HASH).is_none(), "{status}");
+        }
+    }
+
+    /// RFC 9110 §14.2：`HEAD` 请求即使携带 `Range` 头也必须忽略之，
+    /// 始终返回 `200 OK`、完整切片 `Content-Length`、`Accept-Ranges: bytes` 且响应体为空。
+    /// 反证：若把 `is_head` 判断放回 `Range` 解析分支之后 ⇒ `bytes=0-63` 返 `206`、越界 `Range` 返 `416`，本条红。
+    #[test]
+    fn head_ignores_range_per_rfc_9110() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+
+        let offset = 256u64;
+        let length = 2048u64;
+        let container = build_motion_photo_container(offset as usize, length as usize, 128);
+        let file_path = lib.join("MVIMG_HEAD.jpg");
+        std::fs::write(&file_path, &container).unwrap();
+
+        let state = MotionLibraryState::default();
+        state.sync_from_status(&json!({ "library_dir": lib.to_string_lossy() }));
+
+        let uri = format!("ppf-motion://localhost/{SAMPLE_HASH}.{offset}.{length}.mp4");
+        for range_hdr in ["bytes=0-63", "bytes=999999-"] {
+            let resp = serve_motion_request_with_resolver(
+                &state,
+                &make_req(Method::HEAD, &uri, Some(range_hdr)),
+                |_| Ok(file_path.clone()),
+            );
+            assert_eq!(resp.status(), StatusCode::OK, "{range_hdr}");
+            assert!(
+                resp.headers().get(header::CONTENT_RANGE).is_none(),
+                "{range_hdr}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok()),
+                Some("bytes"),
+                "{range_hdr}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok()),
+                Some("2048"),
+                "{range_hdr}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("video/mp4"),
+                "{range_hdr}"
+            );
+            assert!(resp.body().is_empty(), "{range_hdr}");
         }
     }
 }
