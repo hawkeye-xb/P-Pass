@@ -10,9 +10,9 @@
 | 谁 | 做什么 |
 |---|---|
 | 产品负责人（人） | 定方向（说「要做」才开卡）；结对（直接进会话带时 owner 不插手）；拍板产品取向（二选一加推荐与最坏失效）；真机验收；发版（体验 test 包、Publish 正式版草稿与 App Store 提审/发布）。凭据与付费。**不做**：等 CI、批 PR、答技术问题、盯进度、处理环境问题 |
-| owner（单主会话） | 统筹，不当传声筒：拆功能、定技术方案、按「影响×时间性」排 P0–P3、分配会话与设备、核原始证据验子会话回报、处理卡点、出 test 包、触发正式版 Release 草稿；耗时 >1 分钟长任务一律下沉给子会话/subagent；通知只报「能验了 / 要拍板 / 结果出来或长任务 4 节点」 |
+| owner（全天候唯一主会话） | 跨桌面端与 Mobile Relay 的全天候唯一 Owner，统筹不当传声筒：拆功能、定技术方案、按「影响×时间性」排 P0–P3、分配会话与设备、核原始证据验子会话回报、处理卡点、出 test 包、触发正式版 Release 草稿；耗时 >1 分钟长任务一律下沉给子会话/subagent；通知只报「能验了 / 要拍板 / 结果出来或长任务 4 节点」 |
 | 干活的会话 | 领卡、写代码、本地测试、装手机、开 PR、修到 CI 全绿；卡内技术问题自定并记在卡上，跨卡/扩范围/碰核心找 owner；产品取向打 `needs:product` 交 owner 汇总后转做别的，不干等 |
-| 独立评审（`review/agent`） | 没参与写代码的 CI job 全量审 `origin/main...HEAD` diff、对照卡范围与验收查正确性；只有误放行、安全、越界判 `[阻断]` |
+| 独立评审 | 由未参与写代码的独立评审（CI `review/agent` job，或在暂停 `CI Review` 期间依 #2277 由 Owner 派独立只读评审 worker 沿用 `tools/flow/review-prompt.md`）全量审 `origin/main...HEAD` diff、对照卡范围与验收查正确性；只有误放行、安全、越界判 `[阻断]` |
 | 回归（发版前） | 按 `docs/runbook/full-regression-sop.md` 走全流程出报告，不改代码 |
 | CI | 判定能不能合入：格式、lint、四端快检、核心方案引用（`acceptance gate`）、网络出口、占盘与自启适应度 |
 
@@ -20,9 +20,9 @@
 
 | 级别 | 什么卡（由 `tools/flow/acceptance-gate.sh` 判） | 人在哪里介入 | 合入与发版条件 |
 |---|---|---|---|
-| 自动 | 文档、内部重构、测试、工具、用户看不到的非核心修复 | 不介入 | CI 全绿 + `review/agent` 通过即 squash 合入 |
-| 盯梢 | 用户可见行为：界面、文案、备份行为、权限流程 | 不在 PR 上介入；随版本进 `[验收] <正式 tag>` 台账验 | CI 全绿 + `review/agent` 通过即合；正式发版前 `just release-acceptance` 台账清零 |
-| 人控 | `.github/core-paths.txt`（配对、加密、协议、存储迁移、更新链）及点名卡 | 开工前先在 issue 写方案（做法+两选项+最坏失效/反证），产品负责人点头才写代码 | PR 正文引用 `origin/main` 已采纳方案（`docs/decisions/`）+ 看不见的带反证测试 + CI 与评审全绿；可见改动发版前台账清零 |
+| 自动 | 文档、内部重构、测试、工具、用户看不到的非核心修复 | 不介入 | CI 全绿 + 独立评审通过（CI `review/agent`，或暂停期间依 #2277 由本地独立只读评审通过）即 squash 合入 |
+| 盯梢 | 用户可见行为：界面、文案、备份行为、权限流程 | 不在 PR 上介入；随版本进 `[验收] <正式 tag>` 台账验 | CI 全绿 + 独立评审通过（CI `review/agent`，或暂停期间依 #2277 由本地独立只读评审通过）即合；正式发版前 `just release-acceptance` 台账清零 |
+| 人控 | `.github/core-paths.txt`（配对、加密、协议、存储迁移、更新链）及点名卡 | 开工前先在 issue 写方案（做法+两选项+最坏失效/反证），产品负责人点头才写代码 | PR 正文引用 `origin/main` 已采纳方案（`docs/decisions/`）+ 看不见的带反证测试 + CI 与独立评审（CI `review/agent` 或依 #2277 本地独立只读评审）全绿；可见改动发版前台账清零 |
 
 - **级别与核心豁免**：产品负责人可调高级别，agent 不能调低；只改 `tools/bump-version.sh` 产生的版本号行不算核心改动。
 - **定案权限**：规矩原文、产品负责人 issue 评论原话（`**产品定案**` 引用链接）或行业标准（WAI-ARIA、Android 权限规范、NN/g、Google/Microsoft 写作指南，写 `**标准依据**`）已能定的，由 owner 直接定并打 `decided:owner`；涉及隐私、数据去留、新功能取舍的仍交产品负责人。
@@ -39,10 +39,10 @@ just done                     交卡：过基线核心校验与改动模块门�
 just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无已采纳核心方案、无可用验收场景、同处连红 3 次必停）
 ```
 
-- **开 PR 与推进合入**：执行者照 `just done` 打印的 `gh pr create …` 单独直接运行开正式 PR（正文 `closes #N`、证据与等级），立刻开启 PR 监控与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程（`just pr-status <PR号>`）。
+- **开 PR 与推进合入**：执行者照 `just done` 打印的 `gh pr create …` 单独直接运行开正式 PR（正文 `closes #N`、证据与等级），立刻开启 PR 监控（支持 Orca 原生 PR 事件监听 `watch-pr` 或 `just pr-status <PR号>`）与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程。
 - **评审意见闭环**：
-  - **等齐一次推**：开 PR 后等本轮快检 + CodeRabbit + `review/agent` 全部出完，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次。
-  - **0 阻断止损**：若 `review/agent` 已通过（0 阻断）且无真 bug 或安全缺陷，禁止为纯风格或可选建议再次推提交掐断 CI；用 `just pr-thread <线程ID> "<理由>"` 回复并关闭线程。超出本卡范围的真实独立问题记入后续卡后关线程，不为它重推。
+  - **等齐一次推**：开 PR 后等本轮快检 + CodeRabbit + 独立评审全部出完，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次。
+  - **0 阻断止损**：若独立评审已通过（0 阻断）且无真 bug 或安全缺陷，禁止为纯风格或可选建议再次推提交掐断 CI；用 `just pr-thread <线程ID> "<理由>"` 回复并关闭线程。超出本卡范围的真实独立问题记入后续卡后关线程，不为它重推。
 - **压缩提交与身份**：每个提交带 `-s`（DCO）且身份在 `.github/allowed-identities.txt` 内；压缩提交只能 `reset --soft $(git merge-base HEAD origin/main)`，严禁 `reset --soft origin/main`。
 
 ## 红线（违反 = 事故）
