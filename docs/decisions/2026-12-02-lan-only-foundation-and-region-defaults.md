@@ -1,6 +1,6 @@
 # 0.13.1 纯局域网底座（mDNS + 直连 IP 兜底）与地区默认传输模式分流
 
-- 状态：提议（待产品负责人拍板）
+- 状态：提议（暂缓实现：2026-12-03 产品负责人决定优先完成核心体验闭环，暂不拆卡开发；重启时再拍板转为「已采纳」）
 - 日期：2026-12-02
 - 关联：#2248（0.13.1 追踪卡）、#535（手机双通道自建中继同步）、#1144（官方中继 SLO）、#1180（`provider.rs` 15s `online()` 阻塞）
 
@@ -70,10 +70,11 @@
 
 ### 4. 平台底层细节（已从真实 crate 源码核实）
 
-1. **iOS（`apps/ios/PPass/Info.plist` & `PPass.entitlements`）**：
+1. **iOS（`apps/ios/PPass/Info.plist` & `Network.framework`）**：
    - **真实 Bonjour 服务类型**：经核实 `iroh-mdns-address-lookup 0.6.1`（`src/lib.rs:83`）硬编码默认 `const N0_SERVICE_NAME: &str = "irohv1"`，`swarm-discovery 0.6.6`（`src/lib.rs:384`）拼装为 `_{name}._udp.local.`，因此准确 Bonjour 服务类型字符串为 **`_irohv1._udp`**（**不是** `_iroh._udp`）。
    - **`Info.plist` 核对**：现有 `Info.plist:75-76` 已配置 `NSLocalNetworkUsageDescription`（及中英 `InfoPlist.strings`），**缺失 `NSBonjourServices`**；落地时须补充 `<key>NSBonjourServices</key><array><string>_irohv1._udp</string></array>`。
-   - **Multicast Entitlement 关键门禁**：`swarm-discovery 0.6.6`（`src/socket.rs:101-282`）直接使用 BSD raw UDP 组播套接字（`224.0.0.251:5353` / `ff02::fb:5353`）。iOS 14+ 对 raw UDP 组播要求 Apple 审批的 **`com.apple.developer.networking.multicast`** entitlement（当前 `PPass.entitlements` 仅有 `application-groups`）。须**并行向 Apple Developer 申请 Multicast Networking 权限**；审批通过前（或用户拒绝本地网络权限时），mDNS 静默降级，由二维码 `&ip=` + 持久化 `lastLanAddrs` 兜底保证可用。若审批长期受阻，备选在 iOS 侧通过 `Network.framework`（`NWBrowser`/`NWListener` 仅需 `NSBonjourServices`）做 Bonjour 桥接。
+   - **首选路径（第一性原理推荐）：Apple 原生 `Network.framework`（`NWBrowser`）**：iOS 端由 Swift 侧调用 `NWBrowser` 监听 `_irohv1._udp`，配合 `Info.plist` 的 `NSBonjourServices` 将发现的对端地址经地址提示注入连接（桌面常驻 `iroh-mdns-address-lookup` 持续广播，手机作为主动发起连接的客户端无需常驻广播）。该路径**零 Apple Multicast entitlement 审批门槛**，且与 PhotoKit/MediaStore 一样把局域网广播能力交由 OS 原生托管；用户拒绝本地网络权限或处于受限网络环境时，静默降级至二维码 `&ip=` + 持久化 `lastLanAddrs` 兜底。
+   - **备选路径：Rust `swarm-discovery` raw UDP 组播 + Multicast Entitlement**：`swarm-discovery 0.6.6`（`src/socket.rs:101-282`）直接使用 BSD raw UDP 组播套接字（`224.0.0.251:5353` / `ff02::fb:5353`），在 iOS 14+ 须申请 Apple 审批的 **`com.apple.developer.networking.multicast`** entitlement（当前 `PPass.entitlements` 仅有 `application-groups`）。仅当需要 iOS 侧与 Rust 发现实现完全同构且已完成 Apple entitlement 审批时作为备选启用。
 2. **Android（`apps/android/app/src/main/AndroidManifest.xml` & `MulticastLock`）**：
    - `AndroidManifest.xml` 当前缺失 `android.permission.CHANGE_WIFI_MULTICAST_STATE`（普通权限，安装即授、无弹窗），须新增声明。
    - 封装 `MulticastLockGuard`（`WifiManager.createMulticastLock("ppass-mdns")`、`setReferenceCounted(false)`）：**仅在扫码配对页、前台活跃探测/建连窗口及 `FlowTransferForegroundService` 建连阶段持有**，建连进入数据流或退后台/`closeIfIdle`/`park` 时立即 `release()`，避免阻塞 Wi-Fi 省电滤包。
@@ -83,13 +84,14 @@
 ## 理由
 
 - **本质保证**：桌面端是照片库与配对锚点，由桌面端作为唯一地区初值判定与中继配置源头、手机端纯跟随，天然消除「电脑与手机判出不同模式导致连不上」的裂脑问题，并让未配对手机做到真正零外联；同时覆盖国内纯局域网开箱、海外 `PublicN0` 兜底、自建中继双通道零 n0（#535）及存量用户无感升级。
-- **行业标准对齐**：mDNS/DNS-SD 对齐 RFC 6762 / RFC 6763；iOS 本地网络权限与 Bonjour 声明对齐 Apple TN3179；Android 组播锁按需持放对齐 AOSP 省电指引；仅桌面端本机读 OS Region（不看语言、不发 GeoIP），严守 P-Pass 零遥测、零多余外联红线（`AGENTS.md` 红线 2）。
+- **iOS 局域网发现的第一性原理选型**：iOS 把局域网组播与 mDNS 服务发现视作 OS 级受控能力（类似媒体库归属 PhotoKit/MediaStore），App 只应消费系统提供的服务发现能力而非在沙箱内自建 raw UDP 5353 组播收发栈。优先采用 `Network.framework`（`NWBrowser` 监听 `_irohv1._udp` + `Info.plist` 声明 `NSBonjourServices`）即可满足「发现桌面 `_irohv1._udp` 服务」的本质需求，彻底免除 `com.apple.developer.networking.multicast` 额外审批阻塞，并把 Rust `swarm-discovery` + Multicast entitlement 降为备选方案。
+- **行业标准对齐**：mDNS/DNS-SD 对齐 RFC 6762 / RFC 6763；iOS 本地网络权限、Bonjour 声明与 `NWBrowser` 使用对齐 Apple TN3179；Android 组播锁按需持放对齐 AOSP 省电指引；仅桌面端本机读 OS Region（不看语言、不发 GeoIP），严守 P-Pass 零遥测、零多余外联红线（`AGENTS.md` 红线 2）。
 
 ## 后果
 
 ### 1. 核心路径与适应度门禁影响
 
-- **命中 `.github/core-paths.txt`（人控）**：`crates/transport/**`、`crates/proto/**`、`crates/daemon/src/{pairing.rs,pairing_store.rs}`、`crates/storage/**`（若 `lastLanAddrs` 持久化进配对表）、`crates/platform/src/{macos.rs,windows.rs}`（若系统 Region 探测落在这两文件；新建独立 `region.rs` 则不触碰既有文件）、`apps/ios/PPass/{Info.plist,PPass.entitlements,Live/{LiveTransport,LivePairing,PairingRecord}.swift}`、`apps/ios/Packages/PPassCore/Sources/PPassCore/Proto/**`、`apps/android/app/src/main/{AndroidManifest.xml,java/com/hawkeyexb/ppass/transport/{DaemonClient,PairFlow,PeerAddrToken,Stores}.kt}`。
+- **命中 `.github/core-paths.txt`（人控）**：`crates/transport/**`、`crates/proto/**`、`crates/daemon/src/{pairing.rs,pairing_store.rs}`、`crates/storage/**`（若 `lastLanAddrs` 持久化进配对表）、`crates/platform/src/{macos.rs,windows.rs}`（若系统 Region 探测落在这两文件；新建独立 `region.rs` 则不触碰既有文件）、`apps/ios/PPass/{Info.plist,Live/{LiveTransport,LivePairing,PairingRecord}.swift}`（仅备选 raw UDP 方案时涉及 `PPass.entitlements`）、`apps/ios/Packages/PPassCore/Sources/PPassCore/Proto/**`、`apps/android/app/src/main/{AndroidManifest.xml,java/com/hawkeyexb/ppass/transport/{DaemonClient,PairFlow,PeerAddrToken,Stores}.kt}`。
 - **`tools/check-egress.py`**：`iroh-mdns-address-lookup` / `swarm-discovery` 非 `HTTP_DEPS` 亦非 `BANNED_DEPS`；`crates/transport/src/iroh_impl.rs` 已登记在 `tools/egress-allowlist.txt`（仅更新用途说明）；手机端无地区/StoreKit 探测且未配对 0 外联；**零新增外联白名单条目**。
 - **`tools/check-autostart.py` 与 `tools/check-disk-growth.py`**：无新增自启/后台拉起点；模式与 `lastLanAddrs` 复用既有 `config.toml` / `pairing.json`，**不新增落盘目录**，严守 1x 占盘。
 - **`deny.toml` 许可证**：新增依赖 `iroh-mdns-address-lookup 0.6.1`（MIT OR Apache-2.0）、`swarm-discovery 0.6.6`（Apache-2.0）、`acto 0.8.2`（Apache-2.0 OR MIT）、`hickory-proto 0.26.4`（MIT OR Apache-2.0）全部在 `allow` 白名单内。
@@ -97,7 +99,7 @@
 ### 2. 代价、风险与回滚
 
 - **已知限制**：处于 `LanOnly` 且路由器开启 AP 隔离（禁用组播）时，若电脑 DHCP 更换了局域网 IP，需在手机端重新扫码刷新 `&ip=`；若电脑在手机离线期间更换了自建中继域名，用户可通过手机「更多 → 连接方式」手动修改或重扫二维码解除死锁。
-- **iOS 审批前置**：`com.apple.developer.networking.multicast` 需由产品负责人用 Apple Developer 账号提交审批；审批完成前 iOS 仍可通过二维码 `&ip=` + `lastLanAddrs` 完成纯局域网配对与备份。
+- **iOS 组播审批与降级**：默认采用 `Network.framework`（`NWBrowser` + `NSBonjourServices`），无需申请 Apple `com.apple.developer.networking.multicast` 审批；仅当启用备选 Rust `swarm-discovery` raw UDP 方案时才需额外提交该 entitlement 审批。若用户拒绝本地网络权限，iOS 仍可通过二维码 `&ip=` + `lastLanAddrs` 完成纯局域网配对与备份。
 - **回滚策略**：手机端 `pairing.json`（`ignoreUnknownKeys` / `Codable` 默认值）与 `Hello.transport_config` 可选字段均可安全回滚；桌面端因旧版 `crates/daemon/src/config.rs` 的 `Overlay` 启用了 `#[serde(deny_unknown_fields)]`，若需从 0.13.1 降级回旧版 daemon，须先从 `config.toml` 移除 `transport_mode` 行（否则旧版 daemon 会因未知字段拒启）。线上无需降级时，亦可随时切回默认配置或停用 mDNS 挂载而不影响已有配对数据。
 
 ## 备选
@@ -129,6 +131,11 @@
      test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
      ```
    - 结论：用例 A 证明两节点仅配 `presets::Minimal` + `RelayMode::Disabled` + `MdnsAddressLookup`（`home_relay_status` 为空），仅凭 bare `EndpointId` 即可在 ~0.78s 内完成 mDNS 发现、QUIC 建连与自定义 ALPN `ppf/ctrl/1` 双向流收发；用例 B 先反证无 mDNS/无地址提示时必报 `No addressing information available`，再验证显式直连 `SocketAddr` 在 ~24ms 内稳定建连收发。
+3. **本次实证未覆盖边界（重启实现时必须补齐为强制 E3 验收项）**：
+   - 本次 `/tmp/ppass-mdns-spike` 仅为单机 macOS 实证，**未覆盖**以下三类真实场景，重启拆卡时全部列为强制 E3 真机验收项：
+     1. **无 Multicast entitlement 的 iPhone 真机**：实测 `Info.plist` 声明 `NSBonjourServices: [_irohv1._udp]` + `NWBrowser` 桥接（及用户首次授予/拒绝本地网络权限）下的 mDNS 发现与 `&ip=` 降级行为。
+     2. **Windows Defender 首次运行防火墙弹窗**：实测 Windows 首次绑定 UDP 5353 / 41145 时系统防火墙放行与拒绝场景下的发现及直连表现。
+     3. **路由器开启 AP 隔离（Client Isolation）场景**：实测局域网组播被路由器隔离时，由二维码 `&ip=` 与持久化 `lastLanAddrs` 兜底完成建连及回连的真实表现。
 
 ## 拆卡建议（拍板后按序推进）
 
@@ -136,4 +143,4 @@
 2. **卡 2（核心 · 桌面地区初值、配对串与 `hello` 同步协议）**：`crates/platform/`（桌面 OS Region 读取，缺失按 CN 兜底）、`crates/proto/src/msgs.rs`（`Hello.transport_config`）、`crates/daemon/src/{config.rs,pairing.rs,pairing_store.rs,main.rs}`、`crates/storage/**`（若扩展配对表）与 `crates/transport/src/pair_link.rs` 支持 `transport_mode`（含存量无迁移推导与 `main.rs` 跳过 `LanOnly` 中继等待）、二维码 `&m=&r=&ip=`（实际监听端口）编解码及桌面 `lastLanAddrs` 持久化（含 E2 合同测试：旧 `config.toml` 无迁移推导、未知地区保守回退 `LanOnly`、`&m=&r=&ip=` 往返与非法参数反证、`Hello.transport_config` 仅向已配对成员下发）。
 3. **卡 3（核心 · 手机纯跟随与双通道 UniFFI 同步，关闭 #535）**：`crates/transport/src/mobile_ffi.rs`、`apps/ios/Packages/PPassCore/Sources/PPassCore/Proto/**`、`apps/ios/PPass/Live/{LiveTransport,LivePairing,LiveFlowPorts,PairingRecord}.swift`、`apps/android/.../{proto,transport/{DaemonClient,PeerAddrToken,Stores,PairFlow},backup/flow/AndroidNativeIrohBlobsProvider}.kt` 实现未配对 0 外联、扫码跟随 `mode + lan_addrs + relay_urls`、配对后 `hello` 自动同步（含应急手动覆盖优先级）、`CtrlClient`/`BlobsProvider` 双通道重建及 `lastLanAddrs` 刷新（含 E2 合同测试：未配对 0 外联、旧 `pairing.json` 解码兼容、`CustomRelay` 零 n0 双通道同步与手动覆盖不静默回滚）。
 4. **卡 4（盯梢 · 桌面引导/FAQ 与手机防死锁入口 UI）**：CN Desktop Onboarding 出码页零拦截直接出码 + 轻量提示「同一 Wi-Fi 下扫码直连」；出码页与设置页自建中继（`CustomRelay`）配置入口 + 轻量 FAQ 链接（保存实时刷新二维码），CN 界面不主动推荐或显眼暴露 `PublicN0` 开关（仅高级配置/自定义中继可自行填写或开启）；手机端「更多 → 连接方式」低调展示当前模式 + 应急手动修改 / 重扫二维码刷新入口及三端 i18n 同步（无手机端地区判定）。
-5. **卡 5（核心 · 平台组播权限与 E3 真机验收）**：iOS `Info.plist` 补 `NSBonjourServices: [_irohv1._udp]` 与 `PPass.entitlements` 接 Apple Multicast entitlement（并行提审）；Android `AndroidManifest.xml` 补 `CHANGE_WIFI_MULTICAST_STATE` 与 `MulticastLockGuard` 生命周期；四端断外网局域网配对/传输、配对后改自建中继 `hello` 同步与 AP 隔离回退真机实证。
+5. **卡 5（核心 · 平台局域网发现接入与 E3 真机验收）**：iOS `Info.plist` 补 `NSBonjourServices: [_irohv1._udp]` 并优先接入 `Network.framework` `NWBrowser` 发现桥接（无须 Multicast entitlement 审批，仅备选 raw UDP 方案时接 `PPass.entitlements`）；Android `AndroidManifest.xml` 补 `CHANGE_WIFI_MULTICAST_STATE` 与 `MulticastLockGuard` 生命周期；四端断外网局域网配对/传输、配对后改自建中继 `hello` 同步与 AP 隔离回退真机实证。
