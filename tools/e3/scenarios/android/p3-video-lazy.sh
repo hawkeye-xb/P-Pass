@@ -10,15 +10,51 @@ source "$E3_LIB/android-video.sh"
 
 setup() { setup_video; }
 
-out_bytes() { nettop -p "$(cat "$EPH_STATE/pid")" -P -L 1 -J bytes_out -x 2>/dev/null | awk -F, 'NR==2{print $2+0}'; }
+# 读取桩进程当前 nettop 累计 bytes_out；进程此刻无活跃 socket 时 nettop 仅打印表头无第 2 行，
+# 返回空串而非 0，便于调用方区分「采样缺失」与「真实为 0」，避免 $((0 - prev)) 算出负差值。
+out_bytes_raw() {
+  local pid raw
+  pid="$(cat "$EPH_STATE/pid" 2>/dev/null || true)"
+  [ -n "$pid" ] || return 0
+  raw="$(nettop -p "$pid" -P -L 1 -J bytes_out -x 2>/dev/null | awk -F, 'NR==2 && $2 ~ /^[0-9]+$/ {print $2; exit}')"
+  if [ -n "$raw" ]; then
+    printf '%s\n' "$raw"
+  fi
+}
+
+# 带兜底的累计字节采样：优先取实时 nettop 读数；无活跃 socket 导致空行时保留上次有效值（或 0），不回退成负差值。
+out_bytes() {
+  local fallback="${1:-0}" cur
+  cur="$(out_bytes_raw)"
+  if [ -n "$cur" ] && [ "$cur" -ge "$fallback" ]; then
+    printf '%s\n' "$cur"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+PLAY_BYTES_AFTER=""
+sample_play_bytes() {
+  # 在按 BACK 退出播放器前（Range 流仍活跃）采样，避免退回列表后 socket 关闭导致 nettop 仅输出表头。
+  local attempt raw
+  PLAY_BYTES_AFTER=""
+  for attempt in 1 2 3; do
+    raw="$(out_bytes_raw)"
+    if [ -n "$raw" ]; then
+      PLAY_BYTES_AFTER="$raw"
+      return 0
+    fi
+    sleep 1
+  done
+}
 
 run_once() { # <浏览期间是否点播放 0|1>
-  local b0 b1 b2 r
+  local b0 b1 b2 b3 r
   app_stop
   runas rm -rf cache
   logcat_clear
   open_video browse || { echo "没进视频页"; return 1; }
-  b0=$(out_bytes)
+  b0=$(out_bytes 0)
   [ "$1" = 1 ] && fg_guard && tap_xy "$(ui_find '播放')" && sleep 8
   for r in 1 2 3; do
     fg_guard && A shell input swipe 900 1200 150 1200 250
@@ -26,14 +62,26 @@ run_once() { # <浏览期间是否点播放 0|1>
     fg_guard && A shell input swipe 150 1200 900 1200 250
     sleep 5
   done
-  b1=$(out_bytes)
+  b1=$(out_bytes "$b0")
   A logcat -d -v threadtime >"$OUT/logcat-browse.txt"
   open_video play || { echo "没回到视频页"; return 1; }
-  b2=$(out_bytes)
-  tap_play play
-  sleep 3
+  b2=$(out_bytes "$b1")
+  PLAY_BYTES_AFTER=""
+  tap_play play sample_play_bytes
+  b3="$PLAY_BYTES_AFTER"
+  if [ -z "$b3" ]; then
+    b3="$(out_bytes_raw)"
+  fi
   echo $((b1 - b0)) >"$OUT/browse-bytes.txt"
-  echo $(($(out_bytes) - b2)) >"$OUT/play-bytes.txt"
+  if [ -n "$b3" ] && [ "$b3" -ge "$b2" ]; then
+    echo $((b3 - b2)) >"$OUT/play-bytes.txt"
+  elif [ -n "$b3" ]; then
+    printf 'b2=%s b3=%s\n' "$b2" "$b3" >"$OUT/play-nettop-raw.txt"
+    echo "$b3" >"$OUT/play-bytes.txt"
+  else
+    printf 'b2=%s b3=<empty>\n' "$b2" >"$OUT/play-nettop-raw.txt"
+    echo 0 >"$OUT/play-bytes.txt"
+  fi
   echo "$VSZ" >"$OUT/video-bytes.txt"
   runas ls -1 cache/cache-video-segments >"$OUT/bucket3-files.txt" 2>/dev/null || true
   A logcat -d -v threadtime >"$OUT/logcat-play.txt"

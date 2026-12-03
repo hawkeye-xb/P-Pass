@@ -4,7 +4,9 @@ package com.hawkeyexb.ppass.ui
 
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.Tracks
+import com.google.common.collect.ImmutableList
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.transport.DaemonUnreachableException
 import io.mockk.every
@@ -182,26 +184,38 @@ class VideoScreenTest {
             supportedWithinCaps: Boolean = false,
             supportedExceedingCaps: Boolean = supportedWithinCaps,
             selected: Boolean = false,
-        ): Tracks = mockk {
-            every { containsType(C.TRACK_TYPE_VIDEO) } returns hasVideo
-            every { isTypeSupported(C.TRACK_TYPE_VIDEO) } returns supportedWithinCaps
-            every { isTypeSupported(C.TRACK_TYPE_VIDEO, true) } returns supportedExceedingCaps
-            every { isTypeSupported(C.TRACK_TYPE_VIDEO, false) } returns supportedWithinCaps
-            every { isTypeSelected(C.TRACK_TYPE_VIDEO) } returns selected
+            empty: Boolean = false,
+        ): Tracks {
+            val mockGroups = if (empty) {
+                ImmutableList.of()
+            } else {
+                ImmutableList.of(mockk<Tracks.Group>(relaxed = true))
+            }
+            return mockk {
+                every { groups } returns mockGroups
+                every { isEmpty } returns empty
+                every { containsType(C.TRACK_TYPE_VIDEO) } returns hasVideo
+                every { isTypeSupported(C.TRACK_TYPE_VIDEO) } returns supportedWithinCaps
+                every { isTypeSupported(C.TRACK_TYPE_VIDEO, true) } returns supportedExceedingCaps
+                every { isTypeSupported(C.TRACK_TYPE_VIDEO, false) } returns supportedWithinCaps
+                every { isTypeSelected(C.TRACK_TYPE_VIDEO) } returns selected
+            }
         }
 
-        // 1) ProRes 等容器可解封装但无视频解码器（FORMAT_UNSUPPORTED_TYPE）：Media3 不抛 PlaybackException，
-        //    必须由 onTracksChanged 识别并切入 UnsupportedCodec 引导态
+        // 1) 视频轨存在但无本机解码器（FORMAT_UNSUPPORTED_TYPE）：切入 UnsupportedCodec 引导态
         val unsupportedVideoTracks = fakeTracks(
             hasVideo = true,
             supportedWithinCaps = false,
             supportedExceedingCaps = false,
             selected = false,
         )
-        assertTrue(hasUnsupportedVideoTrackOnly(hasVideoTrack = true, hasSupportedVideoTrack = false))
         assertEquals(
             VideoPlaybackErrorKind.UnsupportedCodec,
-            classifyTracksChangeError(unsupportedVideoTracks),
+            classifyTracksChangeError(unsupportedVideoTracks, Player.STATE_BUFFERING),
+        )
+        assertEquals(
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(unsupportedVideoTracks, Player.STATE_READY),
         )
         assertFalse(
             "STATE_READY 绝不能擦除已判定的 UnsupportedCodec 引导",
@@ -211,8 +225,55 @@ class VideoScreenTest {
             ),
         )
 
-        // 2) 4K60 / 10-bit HEVC / HDR（FORMAT_EXCEEDS_CAPABILITIES）：
-        //    isTypeSupported(VIDEO, false) 为 false，但 allowExceedsCapabilities=true 或 isTypeSelected 为 true，绝不能误报
+        // 2) 非空纯音轨（模拟 ProRes+PCM，Mp4Extractor 丢弃视频轨后 containsType(VIDEO) == false）：
+        //    VideoScreen 仅播视频，必须在 onTracksChanged 即切入 UnsupportedCodec，避免音频播完视频黑屏
+        val audioOnlyDroppedProResTracks = fakeTracks(
+            hasVideo = false,
+            supportedWithinCaps = false,
+            supportedExceedingCaps = false,
+            selected = false,
+            empty = false,
+        )
+        assertEquals(
+            "ProRes+PCM 视频轨被丢弃仅剩音轨时必须判 UnsupportedCodec",
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(audioOnlyDroppedProResTracks, Player.STATE_BUFFERING),
+        )
+        assertEquals(
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(audioOnlyDroppedProResTracks, Player.STATE_READY),
+        )
+        assertEquals(
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(audioOnlyDroppedProResTracks, Player.STATE_ENDED),
+        )
+
+        // 3) 纯视频 ProRes 轨被解封装器丢弃（Tracks.EMPTY）：
+        //    加载过渡期（STATE_IDLE / STATE_BUFFERING）绝不误报；进入 STATE_READY / STATE_ENDED 必须判 UnsupportedCodec
+        assertNull(
+            "STATE_IDLE + Tracks.EMPTY 不得误报",
+            classifyTracksChangeError(Tracks.EMPTY, Player.STATE_IDLE),
+        )
+        assertNull(
+            "STATE_BUFFERING + Tracks.EMPTY 不得误报",
+            classifyTracksChangeError(Tracks.EMPTY, Player.STATE_BUFFERING),
+        )
+        assertNull(
+            "默认加载态 + Tracks.EMPTY 不得误报",
+            classifyTracksChangeError(Tracks.EMPTY),
+        )
+        assertEquals(
+            "STATE_READY + Tracks.EMPTY（纯视频 ProRes 轨被丢弃）必须判 UnsupportedCodec",
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(Tracks.EMPTY, Player.STATE_READY),
+        )
+        assertEquals(
+            "STATE_ENDED + Tracks.EMPTY（纯视频 ProRes 轨被丢弃）必须判 UnsupportedCodec",
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(Tracks.EMPTY, Player.STATE_ENDED),
+        )
+
+        // 4) 4K60 / 10-bit HEVC / HDR（FORMAT_EXCEEDS_CAPABILITIES）与 isTypeSelected(VIDEO)：绝不误报
         val exceedsCaps4kHdrTracks = fakeTracks(
             hasVideo = true,
             supportedWithinCaps = false,
@@ -220,7 +281,10 @@ class VideoScreenTest {
             selected = false,
         )
         assertTrue(isVideoTrackPlayable(exceedsCaps4kHdrTracks))
-        assertNull("4K/HDR FORMAT_EXCEEDS_CAPABILITIES 不得误报 UnsupportedCodec", classifyTracksChangeError(exceedsCaps4kHdrTracks))
+        assertNull(
+            "4K/HDR FORMAT_EXCEEDS_CAPABILITIES 不得误报 UnsupportedCodec",
+            classifyTracksChangeError(exceedsCaps4kHdrTracks, Player.STATE_READY),
+        )
 
         val selectedOnlyTracks = fakeTracks(
             hasVideo = true,
@@ -229,12 +293,16 @@ class VideoScreenTest {
             selected = true,
         )
         assertTrue(isVideoTrackPlayable(selectedOnlyTracks))
-        assertNull("已被 TrackSelector 选中的视频轨不得误报 UnsupportedCodec", classifyTracksChangeError(selectedOnlyTracks))
+        assertNull(
+            "已被 TrackSelector 选中的视频轨不得误报 UnsupportedCodec",
+            classifyTracksChangeError(selectedOnlyTracks, Player.STATE_READY),
+        )
 
-        // 3) 正常可播 H.264 / HEVC 视频轨：不得误报 UnsupportedCodec
+        // 5) 正常可播 H.264 / HEVC 视频轨：任意状态下均不得误报 UnsupportedCodec
         val supportedVideoTracks = fakeTracks(hasVideo = true, supportedWithinCaps = true)
-        assertFalse(hasUnsupportedVideoTrackOnly(hasVideoTrack = true, hasSupportedVideoTrack = true))
-        assertNull("正常可播视频轨不得误报", classifyTracksChangeError(supportedVideoTracks))
+        assertNull("正常可播视频轨在 BUFFERING 不得误报", classifyTracksChangeError(supportedVideoTracks, Player.STATE_BUFFERING))
+        assertNull("正常可播视频轨在 READY 不得误报", classifyTracksChangeError(supportedVideoTracks, Player.STATE_READY))
+        assertNull("正常可播视频轨在 ENDED 不得误报", classifyTracksChangeError(supportedVideoTracks, Player.STATE_ENDED))
         assertTrue(
             "网络抖动恢复到 STATE_READY 且视频轨正常时应清除错误卡片",
             shouldClearPlaybackErrorOnReady(
@@ -242,11 +310,5 @@ class VideoScreenTest {
                 tracksError = null,
             ),
         )
-
-        // 4) 空轨（加载初期）与纯音频轨（无视频轨）：不得误报 UnsupportedCodec
-        assertNull("空轨加载过渡期不得误报", classifyTracksChangeError(Tracks.EMPTY))
-        val audioOnlyTracks = fakeTracks(hasVideo = false)
-        assertFalse(hasUnsupportedVideoTrackOnly(hasVideoTrack = false, hasSupportedVideoTrack = false))
-        assertNull("无视频轨的纯音频媒体不得误报", classifyTracksChangeError(audioOnlyTracks))
     }
 }

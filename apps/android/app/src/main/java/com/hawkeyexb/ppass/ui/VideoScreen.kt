@@ -159,36 +159,37 @@ internal fun videoErrorMessageRes(kind: VideoPlaybackErrorKind): Int = when (kin
 }
 
 /**
- * Media3 `DefaultTrackSelector` 遇到容器可解封装但无解码器的视频轨（如 Apple ProRes）时不会抛
- * [PlaybackException]，只会静默忽略视频轨并停在黑屏 `00:00`；此处判定视频轨全数不支持时切入
- * [VideoPlaybackErrorKind.UnsupportedCodec] 引导态，对纯音频或正常可播视频绝不误报。
- */
-internal fun hasUnsupportedVideoTrackOnly(
-    hasVideoTrack: Boolean,
-    hasSupportedVideoTrack: Boolean,
-): Boolean = hasVideoTrack && !hasSupportedVideoTrack
-
-/**
  * 判断视频轨是否可由本机解码器播放：
  * - Media3 `isTypeSupported(type)` 默认 `allowExceedsCapabilities = false`，对 4K60 / 10-bit HEVC / HDR
  *   等标为 `FORMAT_EXCEEDS_CAPABILITIES` 但本机实际可硬解播放的视频会误返 `false`；
- * - 因此显式传 `allowExceedsCapabilities = true` 并兼容已选中的视频轨，确保仅对 ProRes 等
- *   `FORMAT_UNSUPPORTED_TYPE`（无解码器）切入不支持引导，绝不误伤 4K / HDR 视频。
+ * - 因此显式传 `allowExceedsCapabilities = true` 并兼容已选中的视频轨，确保仅对无可用视频解码器或
+ *   解封装器丢弃视频轨的场景切入不支持引导，绝不误伤 4K / HDR 视频。
  */
 internal fun isVideoTrackPlayable(tracks: Tracks): Boolean =
     tracks.isTypeSupported(C.TRACK_TYPE_VIDEO, /* allowExceedsCapabilities = */ true) ||
         tracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
 
-internal fun classifyTracksChangeError(tracks: Tracks): VideoPlaybackErrorKind? =
-    if (hasUnsupportedVideoTrackOnly(
-            hasVideoTrack = tracks.containsType(C.TRACK_TYPE_VIDEO),
-            hasSupportedVideoTrack = isVideoTrackPlayable(tracks),
-        )
-    ) {
+/**
+ * 识别 Media3 未抛 [PlaybackException] 但无法渲染视频画面的静默黑屏场景（#847）：
+ * 1. 视频轨存在但无本机解码器（`FORMAT_UNSUPPORTED_TYPE`）；
+ * 2. Media3 `Mp4Extractor` 遇到未知 FourCC（如 Apple ProRes `apcn`/`apch`/`apcs`/`ap4h`）直接丢弃视频轨：
+ *    - ProRes+PCM 仅剩音轨：`!tracks.groups.isEmpty() && !isVideoTrackPlayable(tracks)`；
+ *    - 纯视频 ProRes 轨全丢：`tracks.groups.isEmpty()` 且播放器已进入 `STATE_READY` / `STATE_ENDED`。
+ * 在 `STATE_IDLE` / `STATE_BUFFERING` 且 `tracks` 为空时返回 `null`，绝不在加载过渡期误报。
+ */
+internal fun classifyTracksChangeError(
+    tracks: Tracks,
+    playbackState: Int = Player.STATE_BUFFERING,
+): VideoPlaybackErrorKind? {
+    if (isVideoTrackPlayable(tracks)) return null
+    val hasNonEmptyTracks = tracks.groups.isNotEmpty()
+    val isReadyOrEnded = playbackState == Player.STATE_READY || playbackState == Player.STATE_ENDED
+    return if (hasNonEmptyTracks || isReadyOrEnded) {
         VideoPlaybackErrorKind.UnsupportedCodec
     } else {
         null
     }
+}
 
 /** 在后台 IO 线程池关闭远端 Range 流，确保 Compose `onDispose` 在主线程零阻塞。 */
 internal fun closeRangeReaderOffMainThread(reader: VideoRangeReader) {
@@ -812,21 +813,37 @@ private fun VideoPlayer(
                 playbackError = kind
             }
 
+            fun markUnsupportedCodec(reason: String) {
+                if (playbackError == VideoPlaybackErrorKind.UnsupportedCodec) {
+                    player.pause()
+                    return
+                }
+                PLog.w("PPassVideo", reason)
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                recoveryState = recoveryState.onPlaybackError(
+                    VideoPlaybackErrorKind.UnsupportedCodec,
+                    pos,
+                    player.playWhenReady,
+                )
+                playbackError = VideoPlaybackErrorKind.UnsupportedCodec
+                player.pause()
+            }
+
             override fun onTracksChanged(tracks: Tracks) {
-                val trackError = classifyTracksChangeError(tracks)
+                val trackError = classifyTracksChangeError(tracks, player.playbackState)
                 if (trackError == VideoPlaybackErrorKind.UnsupportedCodec) {
-                    PLog.w("PPassVideo", "video track unsupported by device decoders; showing codec guidance")
-                    val pos = player.currentPosition.coerceAtLeast(0L)
-                    recoveryState = recoveryState.onPlaybackError(trackError, pos, player.playWhenReady)
-                    playbackError = trackError
+                    markUnsupportedCodec("video track unsupported or dropped by extractor; showing codec guidance")
                 } else if (isVideoTrackPlayable(tracks) && playbackError == VideoPlaybackErrorKind.UnsupportedCodec) {
                     playbackError = null
                 }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY &&
-                    shouldClearPlaybackErrorOnReady(playbackError, classifyTracksChangeError(player.currentTracks))
+                val trackError = classifyTracksChangeError(player.currentTracks, playbackState)
+                if (trackError == VideoPlaybackErrorKind.UnsupportedCodec) {
+                    markUnsupportedCodec("no playable video track in state=$playbackState; showing codec guidance")
+                } else if (playbackState == Player.STATE_READY &&
+                    shouldClearPlaybackErrorOnReady(playbackError, trackError)
                 ) {
                     playbackError = null
                 }
