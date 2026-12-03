@@ -49,6 +49,7 @@ final class LiveBackend: @unchecked Sendable {
     let network = NetworkState()
     let engineModel: LiveEngineModel
     let mediaWatcher: MediaChangeWatcher
+    let providerLeaseCoordinator: ProviderLeaseCoordinator
     let livePhotoBackfill: LivePhotoBackfillCoordinator
     private(set) var rejectedCleanup: RejectedPairingCleanup!
     private let timelineLock = NSLock()
@@ -245,7 +246,14 @@ final class LiveBackend: @unchecked Sendable {
             },
             resolver: sourceAlbumResolver
         )
-        let delivery = FlowDeliveryPort(provider: FfiBlobProvider(provider: provider), currentPairingId: pairingId, desktop: offerDesktop,
+        let window = self.window
+        let leaseCoordinator = ProviderLeaseCoordinator(isEngineBusy: { window.isHeld() })
+        providerLeaseCoordinator = leaseCoordinator
+        let primaryProvider = PrimaryCoordinatedBlobProvider(
+            inner: FfiBlobProvider(provider: provider),
+            coordinator: leaseCoordinator
+        )
+        let delivery = FlowDeliveryPort(provider: primaryProvider, currentPairingId: pairingId, desktop: offerDesktop,
                                         push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss)
         let scope: @Sendable () -> Set<String> = {
             do {
@@ -283,6 +291,54 @@ final class LiveBackend: @unchecked Sendable {
         let continuedBackup = self.continuedBackup
         let viewBox = self.latestViewBox
         let pickedStore = self.picked
+        let controlStore = self.control
+        let ruleStore = self.autoRule
+        let autoBackupPrefs = self.autoPrefs
+        let settingsStore = self.settings
+        let netState = self.network
+        let pairingRef = self.pairingStore
+        let companionUploader = FlowCompanionClipUploader(
+            importer: FfiCompanionBlobImporter(provider: provider),
+            blobProvider: FfiBlobProvider(provider: provider),
+            desktop: desktop,
+            currentPairingId: pairingId,
+            isEngineBusy: { window.isHeld() },
+            leaseCoordinator: leaseCoordinator,
+            pairingLoss: pairingLoss,
+            logger: logger
+        )
+        let backfill = LivePhotoBackfillCoordinator(
+            store: orders,
+            fetcher: OriginalFetcher(tempRoot: fm.temporaryDirectory.appendingPathComponent("ppass-originals", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: companionUploader,
+            conditions: { isForeground in
+                let level = PhotoKitAuthorization().currentLevel()
+                return LivePhotoBackfillConditions(
+                    paired: pairingRef.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false,
+                    pausedByUser: controlStore.paused(),
+                    autoRuleEnabled: ruleStore.stored() ?? false,
+                    backgroundBackupEnabled: autoBackupPrefs.enabled(),
+                    isForeground: isForeground,
+                    wifiOnly: settingsStore.wifiOnly(),
+                    onUnmetered: !netState.isExpensive,
+                    batteryLow: BatteryState.isLow,
+                    hasPhotoAccess: level == .full || level == .limited
+                )
+            },
+            isForegroundProvider: { window.isAppActive },
+            currentPairingId: pairingId,
+            livePhotoChecker: PhotoKitLivePhotoChecker(),
+            sourceAlbumResolver: { order in
+                sourceAlbumResolver.resolve(source: nil, bucketId: order.bucketId)
+            },
+            isEngineBusy: { leaseCoordinator.isPrimaryPreempting },
+            logger: logger
+        )
+        leaseCoordinator.setOnPrimaryPreempt {
+            Task { await backfill.cancelForUserStop() }
+        }
+        livePhotoBackfill = backfill
         engine = FlowEngine(
             store: orders, media: assembled.media,
             importer: assembled.importer,
@@ -297,7 +353,13 @@ final class LiveBackend: @unchecked Sendable {
             },
             inScope: { LiveBackend.engineInScope($0, selected: scope(), since: since()) },
             pairingId: pairingId, logger: logger,
-            afterCycle: FlowWiring.afterCycle(dispatcher: audit),
+            afterCycle: {
+                await FlowWiring.afterCycle(dispatcher: audit)()
+                // 主图轮结束后补传/跟进已确认 Live Photo 的配对 MOV（仍受停备与自动备份总开关硬门禁约束）。
+                Task.detached(priority: .utility) {
+                    _ = await backfill.runIfAllowed(isForeground: window.isAppActive)
+                }
+            },
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
             onView: { view in
                 viewBox.set(view)
@@ -328,7 +390,6 @@ final class LiveBackend: @unchecked Sendable {
                 await model.refresh?()
             },
             logger: logger)
-        let window = self.window
         let engine = self.engine
         let change = ForegroundMediaChange(isForeground: { window.isAppActive }, recount: { await model.refresh?() },
                                            trigger: { _ = await engine.trigger($0) }, logger: logger)
@@ -339,33 +400,6 @@ final class LiveBackend: @unchecked Sendable {
                 return PhotoLibraryChangeSource.unavailableReason(level: PhotoKitAuthorization().currentLevel())
             },
             onChange: { Task { await change.handle() } }, logger: logger)
-        let controlStore = self.control
-        let ruleStore = self.autoRule
-        let autoBackupPrefs = self.autoPrefs
-        let settingsStore = self.settings
-        let netState = self.network
-        let pairingRef = self.pairingStore
-        livePhotoBackfill = LivePhotoBackfillCoordinator(
-            store: orders,
-            fetcher: OriginalFetcher(tempRoot: fm.temporaryDirectory.appendingPathComponent("ppass-originals", isDirectory: true)),
-            hasher: FfiHasher(),
-            uploader: NoopCompanionClipUploader(),
-            conditions: { isForeground in
-                let level = PhotoKitAuthorization().currentLevel()
-                return LivePhotoBackfillConditions(
-                    paired: pairingRef.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false,
-                    pausedByUser: controlStore.paused(),
-                    autoRuleEnabled: ruleStore.stored() ?? false,
-                    backgroundBackupEnabled: autoBackupPrefs.enabled(),
-                    isForeground: isForeground,
-                    wifiOnly: settingsStore.wifiOnly(),
-                    onUnmetered: !netState.isExpensive,
-                    batteryLow: BatteryState.isLow,
-                    hasPhotoAccess: level == .full || level == .limited
-                )
-            },
-            logger: logger
-        )
         scheduler.ensureScheduled()
         scheduler.ensureShortScheduled()
         network.onUpdate = { [weak self] update in self?.networkPathChanged(update) }
@@ -392,6 +426,11 @@ final class LiveBackend: @unchecked Sendable {
 
     func networkPathChanged(_ update: NetworkPathTracker.Update) {
         let provider = self.provider, engine = self.engine
+        if update.action == .changed {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .ppassNetworkPathChanged, object: nil)
+            }
+        }
         Task {
             await dispatchNetworkPath(update, providerNetworkChange: { provider.ffi.networkChange() },
                                       engineLost: { await engine.onNetworkLost() },
@@ -591,15 +630,23 @@ final class LiveBackend: @unchecked Sendable {
             reader: IOSOriginalReader(folders: folders, logger: logger),
             loadIndex: { [orders] in LocalSourceIndex.read(from: orders) }
         )
-        let clientProvider: () -> ProtoClient? = { [pairingStore, plane] in
+        let clientProvider: @Sendable () -> ProtoClient? = { [pairingStore, plane] in
             guard let r = pairingStore.load() else { return nil }
             return ProtoClient(transport: PeerCtrlTransport(plane: plane, peerToken: r.peerToken))
         }
+        let rangeLoopback = LiveVideoRangeLoopbackProvider(
+            opener: FfiVideoRangeStreamOpener(clientProvider: clientProvider, plane: plane),
+            cache: threeBucketCache,
+            logger: logger
+        )
         let timeline = LiveTimeline(client: clientProvider, myNodeId: { [plane] in try? plane.nodeId() },
         fetchBlob: { [plane] ticket, dest, progress in
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.fetchScratchDirName)
             return try await plane.fetchBlob(ticket: ticket, scratch: scratch, dest: dest, progress: progress)
-        }, logger: logger, localOriginals: localOriginals, diskCache: threeBucketCache, offlineIndex: offlineIndex)
+        }, logger: logger, localOriginals: localOriginals, diskCache: threeBucketCache, offlineIndex: offlineIndex,
+        fetchRange: { hash, declaredSize, offset, length in
+            try await rangeLoopback.fetchRangeBytes(hash: hash, declaredSize: declaredSize, offset: offset, length: length)
+        })
         timelineLock.lock(); liveTimeline = timeline; timelineLock.unlock()
         let cacheStorage = LiveCacheStorage(cache: threeBucketCache, clearMemory: { [weak self] in
             self?.clearThumbnailMemoryCache()
@@ -619,7 +666,7 @@ final class LiveBackend: @unchecked Sendable {
                        cacheStorage: cacheStorage,
                        albums: albums,
                        reviewPrompt: LiveReviewPromptService(prefs: reviewPromptPrefs, logger: logger),
-                       rangeLoopback: NoopVideoRangeLoopbackProvider(),
+                       rangeLoopback: rangeLoopback,
                        livePhotoViewing: LivePhotoViewBridge())
     }
 
@@ -687,7 +734,17 @@ final class LiveBackend: @unchecked Sendable {
 
     func start() {
         let parker = providerParker
-        window.observeLease { held in parker.setEngineBusy(held) }
+        let backfill = livePhotoBackfill
+        let leaseCoordinator = providerLeaseCoordinator
+        window.observeLease { held in
+            parker.setEngineBusy(held)
+            if held {
+                // 主图 FlowEngine 获取执行租约时立即中止在途伴随 MOV 回填，避免抢占单租约 NativeProvider。
+                Task { await backfill.cancelForUserStop() }
+            } else {
+                leaseCoordinator.releasePrimary()
+            }
+        }
         Task {
             await engine.start()
             await refreshFacts()
@@ -696,7 +753,10 @@ final class LiveBackend: @unchecked Sendable {
 
     func setActive(_ active: Bool) {
         window.setAppActive(active)
-        if !active { Task { [engine] in await engine.onAppBackground() } }
+        if !active {
+            Task { [engine] in await engine.onAppBackground() }
+            Task { [livePhotoBackfill] in await livePhotoBackfill.handleAppDidEnterBackground() }
+        }
         providerParker.setForeground(active)
         // 心跳与实时订阅只在前台跑
         if active { heartbeat.start(); timelineLive.session.start() } else { heartbeat.stop(); timelineLive.session.stop() }

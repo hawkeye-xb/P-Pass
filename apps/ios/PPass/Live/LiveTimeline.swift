@@ -7,6 +7,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     private let client: () -> ProtoClient?
     private let myNodeId: () -> String?
     private let fetchBlob: (String, URL, @escaping @Sendable (UInt64) -> Void) async throws -> String
+    private let fetchRange: ((_ hash: String, _ declaredSize: Int64, _ offset: Int64, _ length: Int64) async throws -> Data)?
     private let cache = NSCache<NSString, UIImage>()
     /// 代次隔离：`clearMemoryCache()` 递增代次，读取途中返回的结果不再塞回已清空的缓存。
     private let cacheLock = NSLock()
@@ -22,10 +23,12 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
          logger: CoreLogger, freeBytes: @escaping () -> Int64? = LiveTimeline.systemFreeBytes,
          localOriginals: LocalFirstOriginals? = nil,
          diskCache: ThreeBucketCache? = nil,
-         offlineIndex: OfflineMetadataIndex? = nil) {
+         offlineIndex: OfflineMetadataIndex? = nil,
+         fetchRange: ((_ hash: String, _ declaredSize: Int64, _ offset: Int64, _ length: Int64) async throws -> Data)? = nil) {
         self.client = client
         self.myNodeId = myNodeId
         self.fetchBlob = fetchBlob
+        self.fetchRange = fetchRange
         self.logger = logger
         self.freeBytes = freeBytes
         self.localOriginals = localOriginals
@@ -299,9 +302,10 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return Self.completeCached(item, in: Self.videoCacheDir)
     }
 
-    /// 照片即用即清（`tmp/ppass-share/`）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
+    /// 照片即用即清（`tmp/ppass-share/`，每次导出独立文件名避免并发播放/保存/分享互删）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
-        try await fetchOriginal(item, filenameStem: item.id, progress: progress)
+        let stem = item.isVideo ? item.id : "\(item.id)-\(UUID().uuidString)"
+        return try await fetchOriginal(item, filenameStem: stem, progress: progress)
     }
 
     private func fetchOriginal(
@@ -374,14 +378,38 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return named
     }
 
-    /// 提取实况/动态照片的伴随视频临时文件（`shareDir` 内，调用方用完须清理）。
-    /// - `offset == 0`：拉取独立配对 `.MOV` blob（校验 `clip.blobHash`）。
-    /// - `offset > 0`：拉取宿主原图后流式切出 `[offset, offset + length)` 动态视频片段。
+    /// 防溢出字节范围校验：`offset >= 0 && length > 0 && offset + length <= totalSize`。
+    static func isValidByteRange(offset: Int64, length: Int64, totalSize: Int64) -> Bool {
+        guard offset >= 0, length > 0, totalSize >= 0 else { return false }
+        let (end, overflow) = offset.addingReportingOverflow(length)
+        return !overflow && end <= totalSize
+    }
+
+    /// 提取实况/动态照片的伴随视频文件：
+    /// - 优先命中三桶缓存**桶 2**（`.large1440`，决策 D1：动图短片段归桶 2，不抢桶 3），命中即 0 网络返回；
+    /// - 向调用方交付位于 `shareDir` 的独立隔离副本（`clip-<UUID>.<ext>`），播放或保存期间不受桶 2 LRU / 低空间淘汰影响，
+    ///   且调用方结束后由 `discardShared` 清理临时副本，不删桶 2 缓存、不破坏 PR #2278 保存隔离且 0 泄漏；
+    /// - `offset == 0`：先查本机 Live Photo 配对视频，否则拉取独立配对 `.MOV` blob 并写入桶 2；
+    /// - `offset > 0`：先用防溢出算术校验 `[offset, offset + length)`，通过 Range 能力仅拉取片段字节并写入桶 2，绝不整份下载宿主原图；
+    ///   若未注入 Range 能力（如旧调用方/降级场景），回退到隔离 UUID 宿主路径切片提取，不误删静图且清零 `shareDir`。
     func motionClipFile(_ item: TimelineItem) async throws -> URL? {
         guard !item.isVideo, let clip = item.motionClip else { return nil }
         guard Self.isContentHash(clip.blobHash) else { throw Failure.invalidContentHash }
+        guard clip.offset >= 0, clip.length > 0 else { throw Failure.placeholder }
+        let (_, endOverflow) = clip.offset.addingReportingOverflow(clip.length)
+        guard !endOverflow else { throw Failure.placeholder }
+        if let declaredSize = item.bytes, declaredSize > 0, clip.offset > 0 {
+            guard Self.isValidByteRange(offset: clip.offset, length: clip.length, totalSize: declaredSize) else {
+                throw Failure.placeholder
+            }
+        }
         let fm = FileManager.default
         try fm.createDirectory(at: Self.shareDir, withIntermediateDirectories: true)
+
+        // 0. 重复回放 / 保存优先命中桶 2（.large1440），加短暂键保护拷贝到独立隔离副本后交付。
+        if let isolatedCopy = copyCachedMotionClipFromBucket2(clip) {
+            return isolatedCopy
+        }
 
         if clip.offset == 0 {
             let clipItem = TimelineItem(
@@ -418,13 +446,52 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                 throw error
             }
             let ext = Self.fileExtension(of: raw, isVideo: true)
+            _ = storeMotionClipFileCopyInBucket2(from: raw, clip: clip, ext: ext)
             let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
             try? fm.removeItem(at: named)
             try fm.moveItem(at: raw, to: named)
             return named
         }
 
-        // 内嵌动态照片（offset > 0）：取回宿主原图到独立 UUID 临时路径并在本地按字节范围切片提取，
+        // 内嵌动态照片（offset > 0，#2265 决策 D1）：
+        // 1) 若宿主原图已在本机备份索引中（isMine == true），优先走本机原图切片并写桶 2，
+        //    与 fetchOriginal 本机优先导出保持一致，桌面离线时仍可播放与保存；
+        if item.isMine == true, let localOriginals {
+            let localHost = Self.shareDir.appendingPathComponent("motion-local-\(UUID().uuidString).part")
+            let copied = await localOriginals.copy(hash: clip.blobHash, isVideo: false, dest: localHost) { _ in }
+            defer { try? fm.removeItem(at: localHost) }
+            if copied, !Task.isCancelled {
+                let actualSize = (try? localHost.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+                let sizeMatches = (item.bytes == nil || (item.bytes ?? 0) <= 0 || actualSize == item.bytes)
+                if sizeMatches,
+                   let slicedURL = try? Self.extractMotionClipSlice(
+                       from: localHost,
+                       offset: clip.offset,
+                       length: clip.length,
+                       into: Self.shareDir
+                   ) {
+                    _ = storeMotionClipFileCopyInBucket2(from: slicedURL, clip: clip, ext: slicedURL.pathExtension)
+                    return slicedURL
+                }
+            }
+            try Task.checkCancellation()
+        }
+
+        // 2) 本机未命中时走远端 Range 直拉 [offset, offset + length) 写入桶 2，不拉宿主整图。
+        if let fetchRange, let declaredSize = item.bytes,
+           Self.isValidByteRange(offset: clip.offset, length: clip.length, totalSize: declaredSize) {
+            let sliceData = try await fetchRange(clip.blobHash, declaredSize, clip.offset, clip.length)
+            try Task.checkCancellation()
+            guard Int64(sliceData.count) == clip.length else { throw Failure.placeholder }
+            let ext = Self.fileExtension(ofHeader: sliceData, isVideo: true)
+            _ = storeMotionClipDataInBucket2(sliceData, clip: clip, ext: ext)
+            let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+            try? fm.removeItem(at: named)
+            try sliceData.write(to: named, options: .atomic)
+            return named
+        }
+
+        // 兜底（无 Range 注入或宿主大小未知）：取回宿主原图到独立 UUID 临时路径并在本地按字节范围切片提取，
         // 不复用也不清理调用方持有的 shareDir/<item.id>.<ext>，用完立即清宿主临时文件。
         let containerItem = TimelineItem(
             id: clip.blobHash,
@@ -444,10 +511,78 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return try Self.extractMotionClipSlice(from: containerURL, offset: clip.offset, length: clip.length, into: Self.shareDir)
     }
 
+    /// 命中桶 2 时在短保护期内拷贝为调用方自持的 `shareDir` 独立副本，防止后续 LRU / 低空间淘汰删除在播或在存文件。
+    private func copyCachedMotionClipFromBucket2(_ clip: LivePhotoMotionClipRef) -> URL? {
+        guard let diskCache else { return nil }
+        let fm = FileManager.default
+        for ext in ["mp4", "mov"] {
+            let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
+            diskCache.protect(prefix: key)
+            defer { diskCache.unprotect(prefix: key) }
+            guard let url = diskCache.existingFileURL(bucket: .large1440, key: key) else { continue }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+            guard size == clip.length else { continue }
+            let copyURL = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+            try? fm.removeItem(at: copyURL)
+            do {
+                try fm.copyItem(at: url, to: copyURL)
+                return copyURL
+            } catch {
+                try? fm.removeItem(at: copyURL)
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    private func storeMotionClipDataInBucket2(_ data: Data, clip: LivePhotoMotionClipRef, ext: String) -> Bool {
+        guard let diskCache else { return false }
+        let size = Int64(data.count)
+        guard size > 0, size <= diskCache.quota.limit(for: .large1440) else { return false }
+        let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
+        return writeBucket2Atomically(key: key) { staging in
+            try data.write(to: staging, options: .atomic)
+        }
+    }
+
+    @discardableResult
+    private func storeMotionClipFileCopyInBucket2(from tempURL: URL, clip: LivePhotoMotionClipRef, ext: String) -> Bool {
+        guard let diskCache else { return false }
+        let size = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        guard size > 0, size <= diskCache.quota.limit(for: .large1440) else { return false }
+        let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
+        return writeBucket2Atomically(key: key) { staging in
+            try FileManager.default.copyItem(at: tempURL, to: staging)
+        }
+    }
+
+    /// 桶 2 统一原子写入/替换：目标已存在时使用同目录 `replaceItemAt` 原子替换（绝不先 `removeItem` 造成并发读者短暂找不到文件），
+    /// 首次写入直接 `moveItem`。
+    private func writeBucket2Atomically(key: String, populateStaging: (URL) throws -> Void) -> Bool {
+        guard let diskCache,
+              let dest = diskCache.fileURLForExternalWrite(bucket: .large1440, key: key)
+        else { return false }
+        let fm = FileManager.default
+        let staging = dest.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
+        do {
+            try populateStaging(staging)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: staging)
+            } else {
+                try fm.moveItem(at: staging, to: dest)
+            }
+            return diskCache.registerExternalWrite(bucket: .large1440, key: key)
+        } catch {
+            try? fm.removeItem(at: staging)
+            return false
+        }
+    }
+
     static func extractMotionClipSlice(from sourceURL: URL, offset: Int64, length: Int64, into dir: URL) throws -> URL? {
         guard offset >= 0, length > 0 else { return nil }
         let values = try sourceURL.resourceValues(forKeys: [.fileSizeKey])
-        guard let fileSize = values.fileSize.map(Int64.init), offset + length <= fileSize else {
+        guard let fileSize = values.fileSize.map(Int64.init),
+              isValidByteRange(offset: offset, length: length, totalSize: fileSize) else {
             return nil
         }
         let fm = FileManager.default
@@ -505,7 +640,11 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
 
     static var shareDir: URL { FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.shareDirName, isDirectory: true) }
 
-    static func discardShared(_ url: URL) { try? FileManager.default.removeItem(at: url) }
+    static func discardShared(_ url: URL) {
+        // 三桶缓存目录内的文件归 LRU 缓存管理，绝不随单次播放/保存结束误删。
+        guard !ThreeBucketCache.isManagedCacheFile(url) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
 
     /// 启动时清理上次崩溃残留：整删 shareDir，只清视频缓存目录的 `.part` 暂存（已完成视频留作复用）。
     static func clearShareDir() {
@@ -532,7 +671,11 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     static func fileExtension(of url: URL, isVideo: Bool) -> String {
         guard let h = try? FileHandle(forReadingFrom: url), let head = try? h.read(upToCount: 16) else { return isVideo ? "mov" : "jpg" }
         try? h.close()
-        let b = [UInt8](head)
+        return fileExtension(ofHeader: head, isVideo: isVideo)
+    }
+
+    static func fileExtension(ofHeader head: Data, isVideo: Bool) -> String {
+        let b = [UInt8](head.prefix(16))
         if b.starts(with: [0xFF, 0xD8]) { return "jpg" }
         if b.starts(with: [0x89, 0x50, 0x4E, 0x47]) { return "png" }
         if b.starts(with: [0x47, 0x49, 0x46]) { return "gif" }

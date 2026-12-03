@@ -216,7 +216,7 @@ extension MediaLibrary {
 /// #847: 视频 / 动图片段回环流式播放目标。
 enum VideoRangeStreamTarget: Equatable, Sendable {
     case video(hash: String, totalBytes: Int64)
-    case motionClip(hash: String, offset: Int64, length: Int64, kind: String)
+    case motionClip(hash: String, offset: Int64, length: Int64, totalBytes: Int64, kind: String)
 }
 
 /// #847: 一次回环流式读取会话。

@@ -163,6 +163,24 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
+    /// 若缓存命中且文件为普通文件，刷新 LRU 访问序并返回其磁盘 URL（适用于流式分片与动图片段，避免整份拷进内存）。
+    public func existingFileURL(bucket: CacheBucket, key: String) -> URL? {
+        lock.withLock {
+            guard let url = fileURL(bucket: bucket, key: key),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  (attrs[.type] as? FileAttributeType) == .typeRegular
+            else { return nil }
+            touchUnlocked(url: url, bucket: bucket, key: key)
+            return url
+        }
+    }
+
+    /// 判断给定文件路径是否位于三桶缓存托管目录内（防止临时文件清理误删三桶缓存）。
+    public static func isManagedCacheFile(_ url: URL) -> Bool {
+        let parent = url.deletingLastPathComponent().lastPathComponent
+        return CacheBucket.allCases.contains { $0.dirName == parent }
+    }
+
     /// 检查某条目是否在缓存中（不刷新 LRU）。
     public func contains(bucket: CacheBucket, key: String) -> Bool {
         lock.withLock {

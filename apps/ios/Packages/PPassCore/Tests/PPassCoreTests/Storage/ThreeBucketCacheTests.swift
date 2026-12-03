@@ -312,4 +312,35 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertFalse(cache.contains(bucket: .videoSegments, key: "active_1.seg"))
         XCTAssertTrue(cache.contains(bucket: .thumb256, key: "t1.jpg"))
     }
+
+    func testExistingFileURLTouchesLRUAndManagedCacheFileDetection() throws {
+        let tmp = TempDir()
+        let clock = LockedBox(Date(timeIntervalSince1970: 1_700_000_000))
+        let quota = ThreeBucketQuota(totalBytes: 300, thumb256Bytes: 100, large1440Bytes: 100, videoSegmentsBytes: 100)
+        let cache = ThreeBucketCache(
+            cachesRoot: tmp.url,
+            quota: quota,
+            availableBytes: { 10 * 1024 * 1024 * 1024 },
+            now: {
+                clock.update { c in
+                    c = c.addingTimeInterval(1)
+                    return c
+                }
+            }
+        )
+
+        XCTAssertNil(cache.existingFileURL(bucket: .large1440, key: "missing.mp4"))
+        XCTAssertTrue(cache.write(bucket: .large1440, key: "a.mp4", data: Data(repeating: 1, count: 50)))
+        XCTAssertTrue(cache.write(bucket: .large1440, key: "b.mp4", data: Data(repeating: 2, count: 50)))
+
+        // 命中 existingFileURL 必须刷新 a.mp4 的 LRU 访问序，使随后超配额时淘汰 b.mp4 而保留 a.mp4。
+        let urlA = try XCTUnwrap(cache.existingFileURL(bucket: .large1440, key: "a.mp4"))
+        XCTAssertTrue(ThreeBucketCache.isManagedCacheFile(urlA))
+        XCTAssertFalse(ThreeBucketCache.isManagedCacheFile(tmp.url.appendingPathComponent("ppass-share/temp.mp4")))
+
+        XCTAssertTrue(cache.write(bucket: .large1440, key: "c.mp4", data: Data(repeating: 3, count: 50)))
+        XCTAssertTrue(cache.contains(bucket: .large1440, key: "a.mp4"))
+        XCTAssertFalse(cache.contains(bucket: .large1440, key: "b.mp4"))
+        XCTAssertTrue(cache.contains(bucket: .large1440, key: "c.mp4"))
+    }
 }

@@ -1073,13 +1073,15 @@ impl FlowDelivery {
             // the daemon had known about the entire time).
             let rebound = self.matching_grant(&grant).await?;
             let hash = array32(&rebound.content_hash).expect("validated by checked_request");
+            let pair_hint = pair_hint_for_request(request);
             let recorded = self
                 .ingestor
-                .record_duplicate_source(
+                .record_duplicate_source_with_pair(
                     &hash,
                     &rebound.node_id,
                     &rebound.file_name,
                     &source_hint_for_grant(&rebound, request.source_album.as_deref()),
+                    pair_hint.as_ref(),
                 )
                 .await
                 .map_err(|e| self.ingest_failure(&e))?;
@@ -1129,8 +1131,14 @@ impl FlowDelivery {
         // completed item at the same queue sequence.
         let stored = self.matching_grant(&grant).await?;
         if durable {
+            let pair_hint = pair_hint_for_request(request);
             if let Some(reply) = self
-                .try_complete_without_fetch(peer, &stored, request.source_album.as_deref())
+                .try_complete_without_fetch(
+                    peer,
+                    &stored,
+                    request.source_album.as_deref(),
+                    pair_hint.as_ref(),
+                )
                 .await?
             {
                 return Ok(reply);
@@ -1178,19 +1186,22 @@ impl FlowDelivery {
         peer: NodeId,
         grant: &FlowGrant,
         source_album: Option<&str>,
+        pair_hint: Option<&core_index::PairHint>,
     ) -> Result<Option<FlowStatusReply>, DeliveryError> {
         let receipt_id = receipt_id()?;
+        let source_hint = source_hint_for_grant(grant, source_album);
         match self
             .ingestor
-            .complete_duplicate_flow_grant(
-                grant,
-                &receipt_id,
-                &source_hint_for_grant(grant, source_album),
-            )
+            .complete_duplicate_flow_grant_with_pair(grant, &receipt_id, &source_hint, pair_hint)
             .await
             .map_err(|e| self.ingest_failure(&e))?
         {
-            storage::FlowDuplicateCompleteOutcome::Completed { .. } => {
+            storage::FlowDuplicateCompleteOutcome::Completed { pair_changed, .. } => {
+                if pair_changed {
+                    if let Some(throttle) = &self.throttle {
+                        throttle.signal();
+                    }
+                }
                 let receipt = receipt_from(grant, receipt_id);
                 // NET-24: push kept as the acceleration path; the reply below is
                 // the guaranteed one.
@@ -1335,6 +1346,7 @@ impl FlowDelivery {
                                 peer,
                                 grant,
                                 request.source_album.as_deref(),
+                                pair_hint_for_request(request).as_ref(),
                             )
                             .await?
                             .is_some()
@@ -1490,9 +1502,10 @@ impl FlowDelivery {
 
         // #1044 B1（AUDIT-01）：Flow 一轮只有一条 `flow.round.finished`；
         // 逐张入库只在两种例外写审计（见 `Ingestor::ingest_flow`）。
+        let pair_hint = pair_hint_for_request(request);
         match self
             .ingestor
-            .ingest_flow_with_source(
+            .ingest_flow_with_pair(
                 &IncomingFile {
                     src_path: staged.clone(),
                     file_name: grant.file_name.clone(),
@@ -1505,6 +1518,7 @@ impl FlowDelivery {
                     capture_at_ms_hint: Some(request.capture_at_ms),
                 },
                 &source_hint_for_grant(grant, request.source_album.as_deref()),
+                pair_hint.as_ref(),
             )
             .await
         {
@@ -1914,6 +1928,11 @@ impl FlowDelivery {
             receipt_id: None,
             // #1272: recorded as the phone reported it; an old phone reports nothing → auto.
             source: request.source.as_str().into(),
+            // #2264: persist optional companion pair metadata so daemon restart respawn restores pairing.
+            pair_group_id: request.pair_group_id.clone(),
+            pair_role: request.pair_role.clone(),
+            pair_kind: request.pair_kind.clone(),
+            pair_primary_hash: request.pair_primary_hash.clone(),
         })
     }
 
@@ -2130,6 +2149,10 @@ fn resume_request(grant: &FlowGrant) -> FlowFetchRequest {
         // Only the offer-time precheck reads it; a respawn is past that.
         size_bytes: 0,
         source: proto::FlowItemSource::from_wire(&grant.source),
+        pair_group_id: grant.pair_group_id.clone(),
+        pair_role: grant.pair_role.clone(),
+        pair_kind: grant.pair_kind.clone(),
+        pair_primary_hash: grant.pair_primary_hash.clone(),
         ..Default::default()
     }
 }
@@ -2358,6 +2381,32 @@ fn source_hint_for_grant(grant: &FlowGrant, source_album: Option<&str>) -> core_
         source_kind: Some(kind.to_string()),
         source_album: album,
     }
+}
+
+fn pair_hint_for_request(request: &FlowFetchRequest) -> Option<core_index::PairHint> {
+    let primary_hex = request.pair_primary_hash.as_deref()?.trim();
+    let peer_hash = parse_hash(primary_hex)?;
+    let self_is_companion = match request.pair_role.as_deref().map(str::trim) {
+        Some("companion") | None | Some("") => true,
+        Some("primary") => false,
+        Some(_) => return None,
+    };
+    let pair_kind = match request.pair_kind.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => storage::PairKind::parse(raw).ok()?,
+        _ => storage::PairKind::LivePhoto,
+    };
+    let pair_id = request
+        .pair_group_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(core_index::PairHint {
+        pair_id,
+        pair_kind,
+        peer_hash: peer_hash.to_vec(),
+        self_is_companion,
+    })
 }
 
 #[cfg(test)]
