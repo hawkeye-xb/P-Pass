@@ -1,10 +1,19 @@
-// 播放器守卫：VideoScreen 使用 Media3 ExoPlayer/PlayerView（不再引用 VideoView），并在 DisposableEffect onDispose 释放。
+// 播放器守卫：VideoScreen 使用 Media3 ExoPlayer/PlayerView（不再引用 VideoView），并在 DisposableEffect onDispose 释放；
+// 并验证 #156 默认静音与切换、不支持编码错误引导（不误报网络失败）、切后台/切网恢复重连与 seek。
 package com.hawkeyexb.ppass.ui
 
+import androidx.media3.common.PlaybackException
+import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.transport.DaemonUnreachableException
 import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
 
 class VideoScreenTest {
 
@@ -14,6 +23,19 @@ class VideoScreenTest {
         val f = File("src/main/java/com/hawkeyexb/ppass/ui/VideoScreen.kt")
         assertTrue("找不到 VideoScreen.kt：${File(".").absolutePath}", f.isFile)
         return f.readText()
+    }
+
+    private fun androidOnlyStringValue(localeDir: String, name: String): String {
+        val f = File("src/main/res/$localeDir/strings_android_only.xml")
+        assertTrue("找不到 $f", f.isFile)
+        val nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+            .parse(f)
+            .getElementsByTagName("string")
+        for (i in 0 until nodes.length) {
+            val element = nodes.item(i) as Element
+            if (element.getAttribute("name") == name) return element.textContent.trim()
+        }
+        error("string/$name missing from $localeDir/strings_android_only.xml")
     }
 
     @Test
@@ -40,5 +62,112 @@ class VideoScreenTest {
         // 本测试红——退出查看器必须释放播放器，杜绝 MediaCodec/ExoPlayer 泄漏。
         assertTrue("缺少 DisposableEffect", src.contains("DisposableEffect"))
         assertTrue("缺少 player.release() 释放", src.contains("player.release()"))
+    }
+
+    @Test
+    fun defaultMutedAndUnmuteToggleTransitions() {
+        // #156：进入播放器默认静音（player.volume = 0f），切换静音开关在 0f 与 1f 间正确转换。
+        assertTrue("视频预览必须默认静音", DEFAULT_VIDEO_MUTED)
+        assertEquals(0f, videoVolumeForMuteState(DEFAULT_VIDEO_MUTED), 0f)
+        assertEquals(R.string.video_unmute, videoMuteToggleLabelRes(true))
+
+        val unmuted = toggleVideoMuted(DEFAULT_VIDEO_MUTED)
+        assertFalse(unmuted)
+        assertEquals(1f, videoVolumeForMuteState(unmuted), 0f)
+        assertEquals(R.string.video_mute, videoMuteToggleLabelRes(unmuted))
+
+        val remuted = toggleVideoMuted(unmuted)
+        assertTrue(remuted)
+        assertEquals(0f, videoVolumeForMuteState(remuted), 0f)
+
+        val src = videoScreenSource()
+        assertTrue("VideoPlayer 必须通过 videoVolumeForMuteState 设置音量", src.contains("volume = videoVolumeForMuteState(muted)"))
+        assertTrue("顶部操作栏必须接入静音切换按钮", src.contains("toggleVideoMuted(muted)"))
+    }
+
+    @Test
+    fun unsupportedCodecShowsFormatGuidanceInsteadOfNetworkError() {
+        val codecCodes = listOf(
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FAILED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        )
+        for (code in codecCodes) {
+            val ex = PlaybackException("codec unsupported", null, code)
+            val kind = classifyPlaybackError(ex)
+            assertEquals("编码错误码 $code 不得误报网络失败", VideoPlaybackErrorKind.UnsupportedCodec, kind)
+            assertEquals(R.string.video_unsupported_codec, videoErrorMessageRes(kind))
+        }
+
+        val networkErrors = listOf(
+            PlaybackException("conn failed", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED),
+            PlaybackException("timeout", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT),
+            PlaybackException("iroh unreachable", DaemonUnreachableException("timeout"), PlaybackException.ERROR_CODE_IO_UNSPECIFIED),
+        )
+        for (ex in networkErrors) {
+            val kind = classifyPlaybackError(ex)
+            assertEquals(VideoPlaybackErrorKind.NetworkOrStream, kind)
+            assertEquals(R.string.video_stream_interrupted, videoErrorMessageRes(kind))
+        }
+
+        assertEquals(
+            "当前设备不支持直接播放该视频格式，可保存原文件后用系统播放器打开",
+            androidOnlyStringValue("values-zh", "video_unsupported_codec"),
+        )
+    }
+
+    @Test
+    fun backgroundResumeAndNetworkSwitchTriggerStreamRecoveryWithSeekPosition() {
+        var state = StreamRecoveryState()
+
+        // 未曾进后台或断网时回到前台，不触发无意义重建
+        val (noOpState, noOpPlan) = state.onResume(currentPositionMs = 1_500L)
+        assertNull(noOpPlan)
+        assertEquals(0, noOpState.recoveryGeneration)
+
+        // 1) 切后台暂停记录播放位置 -> 回前台触发重建并 seek 回 42,500ms
+        state = state.onStop(currentPositionMs = 42_500L, playWhenReady = true)
+        val (resumedState, resumePlan) = state.onResume(currentPositionMs = 0L)
+        assertNotNull("切后台回前台必须触发流恢复计划", resumePlan)
+        assertEquals(42_500L, resumePlan!!.seekPositionMs)
+        assertTrue(resumePlan.playWhenReady)
+        assertEquals(1, resumedState.recoveryGeneration)
+        state = resumedState
+
+        // 2) 前台首次注册默认网络回调仅登记当前网络 ID，不误重建健康流
+        val (initNetState, initNetPlan) = state.onNetworkAvailable("wifi-home", currentPositionMs = 43_000L, playWhenReady = true)
+        assertNull(initNetPlan)
+        state = initNetState
+
+        // 3) 切换网络（Wi-Fi -> 蜂窝/另一网络）时触发重建流会话并 seek 回当前位置
+        val (switchedState, switchPlan) = state.onNetworkAvailable("cell-5g", currentPositionMs = 58_000L, playWhenReady = true)
+        assertNotNull("切网必须重建流会话", switchPlan)
+        assertEquals(58_000L, switchPlan!!.seekPositionMs)
+        assertTrue(switchPlan.playWhenReady)
+        assertEquals(2, switchedState.recoveryGeneration)
+        state = switchedState
+
+        // 4) 断网丢连接并暂停后重新联网，按暂停前状态恢复
+        state = state.onNetworkLost("cell-5g", currentPositionMs = 61_000L, playWhenReady = false)
+        val (reconnectedState, reconnectPlan) = state.onNetworkAvailable("cell-5g", currentPositionMs = 61_000L, playWhenReady = true)
+        assertNotNull(reconnectPlan)
+        assertEquals(61_000L, reconnectPlan!!.seekPositionMs)
+        assertFalse(reconnectPlan.playWhenReady)
+        assertEquals(3, reconnectedState.recoveryGeneration)
+
+        // 5) 编码不支持错误后，切后台/切网不得自动死循环重连
+        val codecBlocked = reconnectedState
+            .onPlaybackError(VideoPlaybackErrorKind.UnsupportedCodec, currentPositionMs = 61_000L)
+            .onStop(currentPositionMs = 61_000L, playWhenReady = true)
+        val (_, blockedPlan) = codecBlocked.onResume(currentPositionMs = 61_000L)
+        assertNull("不支持的编码错误不应在回前台时死循环重试", blockedPlan)
+
+        val src = videoScreenSource()
+        assertTrue("VideoScreen 必须监听生命周期恢复流会话", src.contains("Lifecycle.Event.ON_RESUME"))
+        assertTrue("VideoScreen 必须在恢复后 seekTo 原位置", src.contains("player.seekTo(plan.seekPositionMs)"))
+        assertTrue("VideoScreen 必须接入 IrohRangeDataSource.Factory", src.contains("IrohRangeDataSource.Factory"))
     }
 }

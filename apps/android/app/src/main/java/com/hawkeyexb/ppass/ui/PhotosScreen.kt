@@ -285,6 +285,15 @@ class TimelineLoader(
         return client.downloadAsset(daemon, hash, dest, expectedBytes, onProgress)
     }
 
+    /**
+     * #847: 为视频边下边播打开按字节范围拉取会话；待 Card 1 FFI
+     * （`CtrlClient::open_video_range_stream`）并入 `DaemonClient` 前返回 `null`，由播放器平滑回退至下载路径。
+     */
+    internal suspend fun openVideoRangeReader(
+        @Suppress("UNUSED_PARAMETER") hash: String,
+        @Suppress("UNUSED_PARAMETER") declaredBytes: Long,
+    ): com.hawkeyexb.ppass.transport.VideoRangeReader? = null
+
     suspend fun thumb(hash: String, size: ThumbSize): Bitmap? {
         val effectiveSize = if (size == ThumbSize.S1440 && !supports1440) ThumbSize.S1024 else size
         val key = "$hash/${effectiveSize.px}"
