@@ -260,9 +260,9 @@ internal data class StreamRecoveryState(
     }
 }
 
-private fun streamMediaUri(hash: String): String = "ppass-stream://$hash"
+internal fun streamMediaUri(hash: String): String = "ppass-stream://$hash"
 
-private class NonClosingSessionRangeReader(
+internal class NonClosingSessionRangeReader(
     private val delegate: VideoRangeReader,
 ) : VideoRangeReader {
     override val totalSize: Long get() = delegate.totalSize

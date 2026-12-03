@@ -154,4 +154,10 @@
     <string name="video_unmute">取消静音</string>
     <string name="video_unsupported_codec">当前设备不支持直接播放该视频格式，可保存原文件后用系统播放器打开</string>
     <string name="video_stream_interrupted">视频播放连接中断，请重连电脑或重试。</string>
+    <!-- #2265：Android 实况 / 动态照片角标、开关与退回静图提示 -->
+    <string name="live_photo_badge">LIVE</string>
+    <string name="live_photo_play">LIVE · 播放实况</string>
+    <string name="live_photo_stop">LIVE · 停止实况</string>
+    <string name="live_photo_unavailable">暂无法播放动态片段，已保留清晰静图。</string>
+    <string name="live_photo_failed">动态片段播放失败，已恢复清晰静图。</string>
 </resources>

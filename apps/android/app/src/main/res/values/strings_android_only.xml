@@ -162,4 +162,10 @@
     <string name="video_unmute">Unmute</string>
     <string name="video_unsupported_codec">This device can\'t play this video format directly. Save the original file and open it with your system player.</string>
     <string name="video_stream_interrupted">Video playback connection was interrupted. Reconnect to your computer or try again.</string>
+    <!-- #2265: Android LIVE motion/live photo badge, toggle, and fallback guidance -->
+    <string name="live_photo_badge">LIVE</string>
+    <string name="live_photo_play">LIVE · Play motion</string>
+    <string name="live_photo_stop">LIVE · Stop motion</string>
+    <string name="live_photo_unavailable">Motion clip isn\'t available to play right now; showing still photo.</string>
+    <string name="live_photo_failed">Couldn\'t play this motion clip; showing still photo.</string>
 </resources>

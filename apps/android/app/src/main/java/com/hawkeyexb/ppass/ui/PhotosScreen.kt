@@ -49,8 +49,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -83,6 +85,7 @@ import com.hawkeyexb.ppass.backup.LocalFirstOriginals
 import com.hawkeyexb.ppass.backup.MediaAccess
 import com.hawkeyexb.ppass.backup.readLocalSourceIndex
 import com.hawkeyexb.ppass.backup.resolveLocalMediaUri
+import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.log.PLog
@@ -111,6 +114,7 @@ import com.hawkeyexb.ppass.proto.TimelinePage
 import com.hawkeyexb.ppass.proto.TimelineQuery
 import com.hawkeyexb.ppass.transport.DaemonClient
 import com.hawkeyexb.ppass.transport.PeerAddrParts
+import com.hawkeyexb.ppass.transport.VideoRangeReader
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -415,6 +419,7 @@ internal fun PhotosScreen(
     onGuideDismiss: () -> Unit = {},
     scopeEmptyHint: String? = null,
     onShowNotice: (String) -> Unit = {},
+    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -461,7 +466,13 @@ internal fun PhotosScreen(
         ) {
             updateViewer(null)
         }
-        MediaViewer(loader, localMedia, currentViewer, localNodeId) { updateViewer(null) }
+        MediaViewer(
+            loader = loader,
+            localMedia = localMedia,
+            session = currentViewer,
+            localNodeId = localNodeId,
+            motionClipResolver = motionClipResolver,
+        ) { updateViewer(null) }
         return
     }
     if (multiSelect.active) {
@@ -680,6 +691,7 @@ internal fun PhotosScreen(
                             selectionActive = multiSelect.active,
                             selected = asset.hash in multiSelect.selectedHashes,
                             refreshGeneration = refreshGeneration,
+                            motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                             onClick = {
                                 if (multiSelect.active) {
                                     multiSelect = multiSelect.toggle(asset.hash)
@@ -895,6 +907,8 @@ internal fun MediaViewer(
     localMedia: LocalFirstLoader<Bitmap>,
     session: MediaViewerSession,
     localNodeId: String?,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
+    openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
     onClose: () -> Unit,
 ) {
     val pagerState = rememberPagerState(
@@ -908,10 +922,20 @@ internal fun MediaViewer(
     ) { page ->
         val asset = session.assets[page]
         val isMine = localNodeId?.let { asset.sourceDeviceOrNull() == it } == true
+        val isActivePage = pagerState.currentPage == page
         if (asset.mediaType.startsWith("video")) {
             VideoScreen(loader, localMedia, asset, isMine = isMine, onClose = onClose)
         } else {
-            PhotoViewer(localMedia, asset, isMine = isMine, onClose = onClose)
+            PhotoViewer(
+                localMedia = localMedia,
+                asset = asset,
+                isMine = isMine,
+                motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
+                isActivePage = isActivePage,
+                openMotionClipReader = openMotionClipReader
+                    ?: { clip -> loader.openVideoRangeReader(clip.blobHash, clip.offset + clip.length) },
+                onClose = onClose,
+            )
         }
     }
 }
@@ -921,6 +945,9 @@ private fun PhotoViewer(
     localMedia: LocalFirstLoader<Bitmap>,
     asset: AssetMeta,
     isMine: Boolean,
+    motionClip: MotionClipRef? = null,
+    isActivePage: Boolean = true,
+    openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
     onClose: () -> Unit,
 ) {
     // 大图查看优先请求 S1440（老服务端自动降级 S1024）并缓存进桶 2，未加载前先展示 256 缓存或 thumbhash 占位。
@@ -972,6 +999,35 @@ private fun PhotoViewer(
     }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val mediaCache = remember(context) { AppMediaCache.get(context) }
+    val resolvedClip = remember(asset.hash, asset.mediaType, motionClip) {
+        resolveMotionClip(asset, rawMotionClip = motionClip)
+    }
+    val liveController = remember(asset.hash, resolvedClip, openMotionClipReader) {
+        LivePhotoPlaybackController(
+            clip = resolvedClip,
+            openSource = { clip ->
+                val readerOpener = openMotionClipReader ?: { null }
+                openMotionClipSource(
+                    asset = asset,
+                    clip = clip,
+                    isMine = isMine,
+                    localMedia = localMedia,
+                    openRangeReader = readerOpener,
+                )
+            },
+        )
+    }
+    val livePhase by liveController.phase.collectAsState()
+    val liveNoticeRes by liveController.noticeRes.collectAsState()
+    DisposableEffect(liveController) {
+        onDispose { liveController.dispose() }
+    }
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage) {
+            liveController.onPageInactive()
+        }
+    }
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     val share = remember { shareDir(context) }
@@ -1037,11 +1093,23 @@ private fun PhotoViewer(
                             tint = PPColor.Paper,
                         )
                     }
-                    dimensionsText(asset.width, asset.height)?.let {
-                        Text(
-                            it, fontSize = 14.sp,
-                            color = PPColor.PaperDim, modifier = Modifier.padding(10.dp),
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (resolvedClip != null) {
+                            LivePhotoViewerToggle(
+                                phase = livePhase,
+                                onToggle = {
+                                    notice = null
+                                    liveController.toggle(scope)
+                                },
+                                modifier = Modifier.padding(end = 6.dp),
+                            )
+                        }
+                        dimensionsText(asset.width, asset.height)?.let {
+                            Text(
+                                it, fontSize = 14.sp,
+                                color = PPColor.PaperDim, modifier = Modifier.padding(10.dp),
+                            )
+                        }
                     }
                 }
                 Text(
@@ -1054,15 +1122,45 @@ private fun PhotoViewer(
             stage = {
                 val b = bmp
                 if (b != null) {
-                    Image(
-                        bitmap = b.asImageBitmap(), contentDescription = null,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { translationY = pullDownPx }
-                            .then(pullToDismissModifier)
-                            .zoomable(zoomableState),
-                        contentScale = ContentScale.Fit,
-                    )
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Image(
+                            bitmap = b.asImageBitmap(), contentDescription = null,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer { translationY = pullDownPx }
+                                .then(pullToDismissModifier)
+                                .zoomable(
+                                    state = zoomableState,
+                                    onClick = if (livePhase != LivePhotoPhase.Still) {
+                                        { liveController.stop() }
+                                    } else {
+                                        null
+                                    },
+                                    onLongClick = if (resolvedClip != null) {
+                                        {
+                                            notice = null
+                                            liveController.start(scope)
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                ),
+                            contentScale = ContentScale.Fit,
+                        )
+                        val activePlay = livePhase as? LivePhotoPhase.Playing
+                        if (activePlay != null) {
+                            LivePhotoPlayer(
+                                source = activePlay.source,
+                                muted = activePlay.muted,
+                                mediaCache = mediaCache,
+                                firstFrameRendered = activePlay.firstFrameRendered,
+                                onFirstFrameRendered = { w, h -> liveController.onFirstFrameRendered(w, h) },
+                                onEnded = { liveController.onPlaybackEnded() },
+                                onError = { kind -> liveController.onPlaybackError(kind) },
+                                onStopTap = { liveController.stop() },
+                            )
+                        }
+                    }
                 } else {
                     Text(
                         stringResource(if (previewMissing) R.string.preview_unavailable else R.string.photos_loading),
@@ -1071,7 +1169,8 @@ private fun PhotoViewer(
                 }
             },
             bottomChrome = {
-                notice?.let { ViewerNoticeText(it) }
+                val activeNotice = notice ?: liveNoticeRes?.let { stringResource(it) }
+                activeNotice?.let { ViewerNoticeText(it) }
                 Row(
                     Modifier.fillMaxWidth().padding(top = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),

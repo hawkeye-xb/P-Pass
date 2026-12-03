@@ -98,6 +98,7 @@ internal fun AlbumsScreen(
     onDetailOpenChange: (Boolean) -> Unit = {},
     onOpenBackupScope: () -> Unit = {},
     onShowNotice: (String) -> Unit = {},
+    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -161,6 +162,7 @@ internal fun AlbumsScreen(
             onBack = { openedAlbumId = null },
             onViewerOpenChange = onViewerOpenChange,
             onShowNotice = onShowNotice,
+            motionClipResolver = motionClipResolver,
         )
         return
     }
@@ -433,6 +435,7 @@ private fun AlbumDetailScreen(
     onBack: () -> Unit,
     onViewerOpenChange: (Boolean) -> Unit,
     onShowNotice: (String) -> Unit,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -489,7 +492,13 @@ private fun AlbumDetailScreen(
     val currentViewer = viewer
     if (currentViewer != null && loader != null) {
         BackHandler { updateViewer(null) }
-        MediaViewer(loader, localMedia, currentViewer, localNodeId) { updateViewer(null) }
+        MediaViewer(
+            loader = loader,
+            localMedia = localMedia,
+            session = currentViewer,
+            localNodeId = localNodeId,
+            motionClipResolver = motionClipResolver,
+        ) { updateViewer(null) }
         return
     }
 
@@ -577,6 +586,7 @@ private fun AlbumDetailScreen(
             existingHashes = remember(albumItems) { albumItems.map { it.asset.hash }.toSet() },
             localMedia = localMedia,
             localNodeId = localNodeId,
+            motionClipResolver = motionClipResolver,
             onDismiss = { showAddPhotosDialog = false },
             onConfirm = { pickedHashes ->
                 showAddPhotosDialog = false
@@ -854,6 +864,7 @@ private fun AlbumDetailScreen(
                                 isMine = localNodeId?.let { asset.srcDevice == it } == true,
                                 selectionActive = multiSelect.active,
                                 selected = selected,
+                                motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                                 onClick = {
                                     if (multiSelect.active) {
                                         multiSelect = multiSelect.toggle(asset.hash)
@@ -932,6 +943,7 @@ private fun AddPhotosToAlbumDialog(
     existingHashes: Set<String>,
     localMedia: LocalFirstLoader<Bitmap>,
     localNodeId: String?,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit,
 ) {
@@ -969,6 +981,7 @@ private fun AddPhotosToAlbumDialog(
                             isMine = localNodeId?.let { asset.srcDevice == it } == true,
                             selectionActive = true,
                             selected = isSelected,
+                            motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                             onClick = {
                                 picked = if (isSelected) picked - asset.hash else picked + asset.hash
                             },
@@ -1013,6 +1026,7 @@ internal fun SelectableThumbCell(
     selectionActive: Boolean,
     selected: Boolean,
     refreshGeneration: Int = 0,
+    motionClip: MotionClipRef? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -1063,6 +1077,8 @@ internal fun SelectableThumbCell(
                     )
                 }
             }
+        } else if (shouldShowLiveBadge(asset, motionClip)) {
+            LivePhotoGridBadge(Modifier.align(Alignment.BottomStart).padding(6.dp))
         }
         if (selectionActive) {
             Box(

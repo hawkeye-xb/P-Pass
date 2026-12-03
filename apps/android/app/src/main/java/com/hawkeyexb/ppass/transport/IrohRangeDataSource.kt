@@ -9,6 +9,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSourceException
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.log.PLog
@@ -309,6 +310,148 @@ class IrohRangeDataSource(
             readerFactory = readerFactory,
             segmentSizeBytes = segmentSizeBytes,
             log = log,
+        )
+    }
+}
+
+/**
+ * #2265：动态照片切片的只读字节区间 `[offset, offset + length)`。
+ * - `offset > 0`：Android 嵌入式 `motion_photo`（JPEG 尾部的 MP4 段）；
+ * - `offset == 0`：iPhone 独立配对的 `live_photo` `.MOV` 文件。
+ */
+data class RangeSliceSpec(
+    val offset: Long,
+    val length: Long,
+) {
+    init {
+        require(offset >= 0L) { "slice offset must be non-negative: $offset" }
+        require(length > 0L) { "slice length must be positive: $length" }
+        require(offset <= Long.MAX_VALUE - length) { "slice range overflows Long: offset=$offset, length=$length" }
+    }
+
+    val endExclusive: Long get() = offset + length
+}
+
+/**
+ * #2265：将任意底层 [DataSource]（如 [IrohRangeDataSource] 或本机内容源）映射到字节区间 `[sliceOffset, sliceOffset + sliceLength)`。
+ * Media3 的 `ClippingMediaSource` 按播放时间戳裁剪，无法跳过 JPEG 前导字节；此处在 `DataSource` 层做字节切片，
+ * 确保 `Mp4Extractor` 从偏移 0 起读到的始终是完整独立的动态片段流，同时复用桶 3 分片缓存。
+ */
+@OptIn(UnstableApi::class)
+class RangeSliceDataSource(
+    private val upstream: DataSource,
+    private val sliceOffset: Long,
+    private val sliceLength: Long,
+) : DataSource {
+
+    constructor(upstream: DataSource, spec: RangeSliceSpec) : this(
+        upstream = upstream,
+        sliceOffset = spec.offset,
+        sliceLength = spec.length,
+    )
+
+    init {
+        require(sliceOffset >= 0L) { "sliceOffset must be non-negative: $sliceOffset" }
+        require(sliceLength > 0L) { "sliceLength must be positive: $sliceLength" }
+        require(sliceOffset <= Long.MAX_VALUE - sliceLength) {
+            "slice range overflows Long: offset=$sliceOffset, length=$sliceLength"
+        }
+    }
+
+    private var opened = false
+    private var bytesRemaining = 0L
+
+    override fun addTransferListener(transferListener: TransferListener) {
+        upstream.addTransferListener(transferListener)
+    }
+
+    override fun open(dataSpec: DataSpec): Long {
+        if (dataSpec.position < 0L || dataSpec.position > sliceLength) {
+            throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
+        }
+        val remainingInSlice = sliceLength - dataSpec.position
+        val requestedLen = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+            minOf(dataSpec.length.coerceAtLeast(0L), remainingInSlice)
+        } else {
+            remainingInSlice
+        }
+        val upstreamPosition = sliceOffset + dataSpec.position
+        // Media3 DataSpec 要求 length > 0 或 C.LENGTH_UNSET；当恰好位于切片末尾（requestedLen == 0）时
+        // 用 C.LENGTH_UNSET 探活底层位置并把对外 bytesRemaining 钳为 0。
+        val upstreamSpecLength = if (requestedLen > 0L) requestedLen else C.LENGTH_UNSET.toLong()
+        val upstreamSpec = dataSpec.buildUpon()
+            .setPosition(upstreamPosition)
+            .setLength(upstreamSpecLength)
+            .build()
+
+        val openedBytes = try {
+            upstream.open(upstreamSpec)
+        } catch (t: Throwable) {
+            runCatching { upstream.close() }
+            throw t
+        }
+
+        if (openedBytes != C.LENGTH_UNSET.toLong() && openedBytes < requestedLen) {
+            runCatching { upstream.close() }
+            throw EOFException(
+                "motion clip slice [$sliceOffset, ${sliceOffset + sliceLength}) truncated at $upstreamPosition: " +
+                    "expected $requestedLen, available $openedBytes",
+            )
+        }
+
+        bytesRemaining = if (openedBytes == C.LENGTH_UNSET.toLong()) {
+            requestedLen
+        } else {
+            minOf(openedBytes, requestedLen)
+        }
+        opened = true
+        return bytesRemaining
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+        if (length == 0) return 0
+        if (!opened) throw IOException("RangeSliceDataSource is not open")
+        if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
+        val want = minOf(length.toLong(), bytesRemaining).toInt()
+        val n = upstream.read(buffer, offset, want)
+        if (n == C.RESULT_END_OF_INPUT) return C.RESULT_END_OF_INPUT
+        if (n > 0) bytesRemaining -= n
+        return n
+    }
+
+    override fun getUri(): Uri? = upstream.uri
+
+    override fun close() {
+        opened = false
+        bytesRemaining = 0L
+        upstream.close()
+    }
+
+    @OptIn(UnstableApi::class)
+    class Factory(
+        private val upstreamFactory: DataSource.Factory,
+        private val sliceOffset: Long,
+        private val sliceLength: Long,
+    ) : DataSource.Factory {
+
+        constructor(upstreamFactory: DataSource.Factory, spec: RangeSliceSpec) : this(
+            upstreamFactory = upstreamFactory,
+            sliceOffset = spec.offset,
+            sliceLength = spec.length,
+        )
+
+        init {
+            require(sliceOffset >= 0L) { "sliceOffset must be non-negative: $sliceOffset" }
+            require(sliceLength > 0L) { "sliceLength must be positive: $sliceLength" }
+            require(sliceOffset <= Long.MAX_VALUE - sliceLength) {
+                "slice range overflows Long: offset=$sliceOffset, length=$sliceLength"
+            }
+        }
+
+        override fun createDataSource(): DataSource = RangeSliceDataSource(
+            upstream = upstreamFactory.createDataSource(),
+            sliceOffset = sliceOffset,
+            sliceLength = sliceLength,
         )
     }
 }
