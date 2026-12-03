@@ -20,6 +20,19 @@ import java.io.IOException
 /** 桶 3 扁平视频分片默认粒度：1 MiB（64 × 16 KiB iroh-blobs 校验块组）。 */
 internal const val DEFAULT_VIDEO_SEGMENT_SIZE_BYTES: Int = 1024 * 1024
 
+/** 单次活跃播放保护滑动窗口上限（64 MiB，对齐 iOS `BucketCachedVideoRangeReader.defaultMaxProtectedBytes`）。 */
+internal const val DEFAULT_MAX_PROTECTED_BYTES: Long = 64L * 1024L * 1024L
+
+internal fun computeMaxProtectedSegments(bucketLimitBytes: Long, segmentSizeBytes: Int): Int {
+    val safeSeg = segmentSizeBytes.coerceAtLeast(1).toLong()
+    val effectiveCap = if (bucketLimitBytes >= safeSeg * 8L) {
+        minOf(DEFAULT_MAX_PROTECTED_BYTES, bucketLimitBytes / 2L).coerceAtLeast(safeSeg)
+    } else {
+        maxOf(safeSeg * 4L, bucketLimitBytes)
+    }
+    return (effectiveCap / safeSeg).toInt().coerceAtLeast(1)
+}
+
 internal fun videoSegmentPrefix(videoHash: String): String = "${videoHash}_"
 
 internal fun videoSegmentKey(videoHash: String, segmentIndex: Long): String =
@@ -30,7 +43,8 @@ internal fun videoSegmentKey(videoHash: String, segmentIndex: Long): String =
  * 并把拉回的固定粒度分片（`<hash>_<seg>.seg`）扁平写入 [ThreeBucketCache] 桶 3。
  *
  * - 任意 `DataSpec.position` / `length`（含 `C.LENGTH_UNSET` 与 MP4 尾部 `moov` 索引 seek）按需只拉命中分片，绝不预拉全片；
- * - [open] 时登记活跃播放前缀保护，[close] 时解除保护并触发桶 3 配额裁剪；
+ * - 在内部锁 `protectionLock` 下按单向锁序（`protectionLock -> cache.lock`）原子维护有界滑动窗口保护名单，
+ *   超出窗口的旧分片即时 `unprotect` 交还 LRU，[close] 时全量清零绝不泄漏；
  * - 若读取过程中外部调用 [close] 或 [cancel]，立即抢占取消在飞 [VideoRangeReader.readRange]。
  */
 @OptIn(UnstableApi::class)
@@ -41,6 +55,7 @@ class IrohRangeDataSource(
     private val segmentSizeBytes: Int = DEFAULT_VIDEO_SEGMENT_SIZE_BYTES,
     private val log: (String) -> Unit = { PLog.i("PPassStream", it) },
     private val cacheBucket: CacheBucket = CacheBucket.VIDEO_SEGMENT,
+    maxProtectedSegments: Int? = null,
 ) : BaseDataSource(/* isNetwork = */ true) {
 
     constructor(
@@ -50,6 +65,7 @@ class IrohRangeDataSource(
         segmentSizeBytes: Int = DEFAULT_VIDEO_SEGMENT_SIZE_BYTES,
         log: (String) -> Unit = { PLog.i("PPassStream", it) },
         cacheBucket: CacheBucket = CacheBucket.VIDEO_SEGMENT,
+        maxProtectedSegments: Int? = null,
     ) : this(
         videoHash = videoHash,
         cache = cache,
@@ -57,9 +73,13 @@ class IrohRangeDataSource(
         segmentSizeBytes = segmentSizeBytes,
         log = log,
         cacheBucket = cacheBucket,
+        maxProtectedSegments = maxProtectedSegments,
     )
 
     private val segmentPrefix = videoSegmentPrefix(videoHash)
+    private val effectiveMaxProtectedSegments: Int =
+        (maxProtectedSegments ?: computeMaxProtectedSegments(cache.quota.limitFor(cacheBucket), segmentSizeBytes))
+            .coerceAtLeast(1)
 
     init {
         require(segmentSizeBytes > 0) { "segmentSizeBytes must be positive: $segmentSizeBytes" }
@@ -69,10 +89,13 @@ class IrohRangeDataSource(
         }
     }
 
+    private val protectionLock = Any()
+    private val protectedSegmentKeys = ArrayDeque<String>()
+    private var protectionClosed = false
+
     private var currentUri: Uri? = null
     private var activeReader: VideoRangeReader? = null
     private var opened = false
-    private var prefixProtected = false
     private var totalSize = 0L
     private var readPosition = 0L
     private var bytesRemaining = 0L
@@ -99,10 +122,15 @@ class IrohRangeDataSource(
             if (dataSpec.position > size) {
                 throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
             }
-            if (!prefixProtected) {
-                cache.protect(segmentPrefix)
-                prefixProtected = true
+            val initialSeg = if (dataSpec.position == size) {
+                ((size - 1L).coerceAtLeast(0L)) / segmentSizeBytes
+            } else {
+                dataSpec.position / segmentSizeBytes
             }
+            synchronized(protectionLock) {
+                protectionClosed = false
+            }
+            protectSegmentKey(videoSegmentKey(videoHash, initialSeg))
             totalSize = size
             readPosition = dataSpec.position
             val available = size - dataSpec.position
@@ -166,10 +194,7 @@ class IrohRangeDataSource(
             }
             runCatching { reader.close() }
         }
-        if (prefixProtected) {
-            cache.unprotect(segmentPrefix)
-            prefixProtected = false
-        }
+        releaseAllProtectedSegments(markClosed = true)
         if (opened) {
             opened = false
             transferEnded()
@@ -185,14 +210,46 @@ class IrohRangeDataSource(
         if (reader != null) {
             runCatching { reader.close() }
         }
-        if (prefixProtected) {
-            cache.unprotect(segmentPrefix)
-            prefixProtected = false
+        releaseAllProtectedSegments(markClosed = true)
+    }
+
+    /** 原子维护活跃播放有界滑动窗口（严格单向锁序 `protectionLock -> cache.lock`），绝不在锁外失衡。 */
+    private fun protectSegmentKey(segKey: String) {
+        synchronized(protectionLock) {
+            if (protectionClosed) return
+            val existingIdx = protectedSegmentKeys.indexOf(segKey)
+            if (existingIdx >= 0) {
+                if (existingIdx != protectedSegmentKeys.lastIndex) {
+                    protectedSegmentKeys.removeAt(existingIdx)
+                    protectedSegmentKeys.addLast(segKey)
+                }
+                return
+            }
+            cache.protect(segKey)
+            protectedSegmentKeys.addLast(segKey)
+            while (protectedSegmentKeys.size > effectiveMaxProtectedSegments) {
+                val evicted = protectedSegmentKeys.removeFirst()
+                cache.unprotect(evicted)
+            }
+        }
+    }
+
+    private fun releaseAllProtectedSegments(markClosed: Boolean) {
+        synchronized(protectionLock) {
+            if (markClosed) {
+                protectionClosed = true
+            }
+            while (protectedSegmentKeys.isNotEmpty()) {
+                val key = protectedSegmentKeys.removeFirst()
+                cache.unprotect(key)
+            }
         }
     }
 
     private fun loadSegmentForPosition(position: Long): ByteArray {
         val segIndex = position / segmentSizeBytes
+        val segKey = videoSegmentKey(videoHash, segIndex)
+        protectSegmentKey(segKey)
         val cachedInMem = cachedSegmentBytes
         if (cachedSegmentIndex == segIndex && cachedInMem != null) {
             return cachedInMem
@@ -200,7 +257,6 @@ class IrohRangeDataSource(
 
         val segStart = segIndex * segmentSizeBytes
         val expectedLen = minOf(segmentSizeBytes.toLong(), totalSize - segStart).toInt()
-        val segKey = videoSegmentKey(videoHash, segIndex)
 
         val diskFile = cache.getFileIfPresent(cacheBucket, segKey)
         if (diskFile != null) {
@@ -214,6 +270,7 @@ class IrohRangeDataSource(
 
         val reader = activeReader ?: throw IOException("IrohRangeDataSource reader unavailable")
         val fetched = fetchExactSegment(reader, segStart, expectedLen)
+        log("range segment fetched bucket=${cacheBucket.dirName} key=$segKey offset=$segStart bytes=${fetched.size}")
         writeSegmentToBucket(segKey, fetched)
         cachedSegmentIndex = segIndex
         cachedSegmentBytes = fetched
@@ -307,6 +364,7 @@ class IrohRangeDataSource(
         private val segmentSizeBytes: Int = DEFAULT_VIDEO_SEGMENT_SIZE_BYTES,
         private val log: (String) -> Unit = { PLog.i("PPassStream", it) },
         private val cacheBucket: CacheBucket = CacheBucket.VIDEO_SEGMENT,
+        private val maxProtectedSegments: Int? = null,
     ) : DataSource.Factory {
         override fun createDataSource(): DataSource = IrohRangeDataSource(
             videoHash = videoHash,
@@ -315,6 +373,7 @@ class IrohRangeDataSource(
             segmentSizeBytes = segmentSizeBytes,
             log = log,
             cacheBucket = cacheBucket,
+            maxProtectedSegments = maxProtectedSegments,
         )
     }
 }

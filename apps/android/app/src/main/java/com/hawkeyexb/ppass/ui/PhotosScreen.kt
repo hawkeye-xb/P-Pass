@@ -291,13 +291,19 @@ class TimelineLoader(
     }
 
     /**
-     * #847: 为视频边下边播打开按字节范围拉取会话；待 Card 1 FFI
-     * （`CtrlClient::open_video_range_stream`）并入 `DaemonClient` 前返回 `null`，由播放器平滑回退至下载路径。
+     * #847 / #2265: 通过 `asset.blob_ticket` + Rust UniFFI `CtrlClient::open_video_range_stream`
+     * 打开按字节范围拉取会话；供长视频边下边播（桶 3）与仅电脑态动图片段（桶 2）复用。
      */
     internal suspend fun openVideoRangeReader(
-        @Suppress("UNUSED_PARAMETER") hash: String,
-        @Suppress("UNUSED_PARAMETER") declaredBytes: Long,
-    ): com.hawkeyexb.ppass.transport.VideoRangeReader? = null
+        hash: String,
+        declaredBytes: Long,
+    ): com.hawkeyexb.ppass.transport.VideoRangeReader? {
+        if (declaredBytes <= 0L) return null
+        val cache = diskCache ?: return null
+        ensureBound()
+        val scratch = File(cache.bucketDir(CacheBucket.VIDEO_SEGMENT), ".fetch")
+        return client.openVideoRangeStream(daemon, hash, scratch, declaredBytes)
+    }
 
     suspend fun thumb(hash: String, size: ThumbSize): Bitmap? {
         val effectiveSize = if (size == ThumbSize.S1440 && !supports1440) ThumbSize.S1024 else size
@@ -420,7 +426,7 @@ internal fun PhotosScreen(
     onGuideDismiss: () -> Unit = {},
     scopeEmptyHint: String? = null,
     onShowNotice: (String) -> Unit = {},
-    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -908,7 +914,7 @@ internal fun MediaViewer(
     localMedia: LocalFirstLoader<Bitmap>,
     session: MediaViewerSession,
     localNodeId: String?,
-    motionClipResolver: MotionClipResolver = MotionClipResolver.None,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
     onClose: () -> Unit,
 ) {
@@ -916,10 +922,6 @@ internal fun MediaViewer(
         initialPage = session.initialPage,
         pageCount = { session.assets.size },
     )
-    val defaultMotionClipReader: suspend (MotionClipRef) -> VideoRangeReader? = remember(loader) {
-        { clip -> loader.openVideoRangeReader(clip.blobHash, clip.offset + clip.length) }
-    }
-    val stableMotionClipReader = openMotionClipReader ?: defaultMotionClipReader
     HorizontalPager(
         state = pagerState,
         modifier = Modifier.fillMaxSize(),
@@ -931,13 +933,19 @@ internal fun MediaViewer(
         if (asset.mediaType.startsWith("video")) {
             VideoScreen(loader, localMedia, asset, isMine = isMine, onClose = onClose)
         } else {
+            val pageMotionClipReader: suspend (MotionClipRef) -> VideoRangeReader? = remember(loader, asset.hash, asset.bytes, openMotionClipReader) {
+                openMotionClipReader ?: { clip ->
+                    val declared = motionClipBlobDeclaredBytes(asset, clip)
+                    loader.openVideoRangeReader(clip.blobHash, declared)
+                }
+            }
             PhotoViewer(
                 localMedia = localMedia,
                 asset = asset,
                 isMine = isMine,
                 motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                 isActivePage = isActivePage,
-                openMotionClipReader = stableMotionClipReader,
+                openMotionClipReader = pageMotionClipReader,
                 onClose = onClose,
             )
         }

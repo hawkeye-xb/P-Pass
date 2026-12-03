@@ -272,12 +272,17 @@ const ALBUM_SUMMARIES: &str = "
            al.rev, al.created_at, al.updated_at,
            COALESCE(
                (SELECT ai.hash FROM album_item ai JOIN asset a ON a.hash = ai.hash
-                WHERE ai.album_id = al.album_id AND ai.hash = al.cover_hash),
+                WHERE ai.album_id = al.album_id
+                  AND ai.hash = al.cover_hash
+                  AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)),
                (SELECT ai.hash FROM album_item ai JOIN asset a ON a.hash = ai.hash
-                WHERE ai.album_id = al.album_id ORDER BY ai.added_at, ai.hash LIMIT 1)
+                WHERE ai.album_id = al.album_id
+                  AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)
+                ORDER BY ai.added_at, ai.hash LIMIT 1)
            ) AS cover_hash,
            (SELECT COUNT(*) FROM album_item ai JOIN asset a ON a.hash = ai.hash
-            WHERE ai.album_id = al.album_id) AS item_count
+            WHERE ai.album_id = al.album_id
+              AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)) AS item_count
     FROM album al";
 
 fn album_summary_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AlbumWithCount> {
@@ -536,7 +541,8 @@ impl Db {
             .collect())
     }
 
-    /// 列出相册内当前存活的资产（`INNER JOIN asset`，按拍摄时间倒序、同刻按 hash 升序）。
+    /// 列出相册内当前存活且可见的资产（`INNER JOIN asset`，折叠 `asset_pair.companion_hash`，
+    /// 按拍摄时间倒序、同刻按 hash 升序）。
     pub async fn list_album_assets(&self, album_id: &str) -> Result<Vec<Asset>> {
         let rows = sqlx::query(
             "SELECT a.hash, a.rel_path, a.media_type, a.bytes, a.taken_at, a.width, a.height,
@@ -545,6 +551,7 @@ impl Db {
              FROM album_item ai
              INNER JOIN asset a ON a.hash = ai.hash
              WHERE ai.album_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)
              ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC",
         )
         .bind(album_id)
@@ -615,6 +622,7 @@ impl Db {
                      FROM album_item ai
                      INNER JOIN asset a ON a.hash = ai.hash
                      WHERE ai.album_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)
                      ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC
                      LIMIT ?2",
             )
@@ -631,6 +639,7 @@ impl Db {
                      FROM album_item ai
                      INNER JOIN asset a ON a.hash = ai.hash
                      WHERE ai.album_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)
                        AND (COALESCE(a.taken_at, 0) < ?2
                             OR (COALESCE(a.taken_at, 0) = ?2 AND a.hash > ?3))
                      ORDER BY COALESCE(a.taken_at, 0) DESC, a.hash ASC
@@ -1291,5 +1300,81 @@ mod tests {
             db2.get_album(&shared.album_id).await.unwrap().unwrap().name,
             "宝宝成长 2026"
         );
+    }
+
+    #[tokio::test]
+    async fn album_queries_fold_companion_mov_from_counts_cover_and_pages() {
+        let db = Db::open_in_memory().await.unwrap();
+        let primary = sample_asset(21, 1_700_000_500_000);
+        let mut companion = sample_asset(22, 1_700_000_500_000);
+        companion.media_type = "video/quicktime".into();
+        companion.rel_path = "originals/dev/2026/07/IMG_021.MOV".into();
+        let plain = sample_asset(23, 1_700_000_400_000);
+        for a in [&primary, &companion, &plain] {
+            db.insert_asset(a).await.unwrap();
+        }
+        db.upsert_asset_pair(&crate::AssetPair {
+            pair_id: "live-album-fold".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: primary.hash.clone(),
+            companion_hash: companion.hash.clone(),
+            src_device: vec![9u8; 32],
+            created_at: 1_700_000_500_000,
+        })
+        .await
+        .unwrap();
+
+        let shared = db
+            .create_shared_album("Live Fold", None, 1_700_000_600_000)
+            .await
+            .unwrap();
+        // Put companion first so it would become cover_hash if companion folding were missing.
+        db.add_album_items(
+            &shared.album_id,
+            &[
+                companion.hash.clone(),
+                primary.hash.clone(),
+                plain.hash.clone(),
+            ],
+            None,
+            1_700_000_601_000,
+        )
+        .await
+        .unwrap();
+
+        let (_, summaries) = db.list_albums_with_counts().await.unwrap();
+        let summary = summaries
+            .iter()
+            .find(|s| s.album.album_id == shared.album_id)
+            .unwrap();
+        assert_eq!(
+            summary.item_count, 2,
+            "item_count must exclude companion MOV"
+        );
+        assert_ne!(
+            summary.album.cover_hash.as_deref(),
+            Some(companion.hash.as_slice()),
+            "cover_hash must not select folded companion MOV"
+        );
+
+        let visible = db.list_album_assets(&shared.album_id).await.unwrap();
+        assert_eq!(visible.len(), 2);
+        assert!(visible.iter().all(|a| a.hash != companion.hash));
+
+        let page1 = db
+            .album_items_page(&shared.album_id, None, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page1.items.len(), 1);
+        assert_eq!(page1.items[0].asset.hash, primary.hash);
+        let page2 = db
+            .album_items_page(&shared.album_id, page1.next_cursor.as_deref(), 10)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(page2.items.len(), 1);
+        assert_eq!(page2.items[0].asset.hash, plain.hash);
+        assert!(page2.next_cursor.is_none());
     }
 }

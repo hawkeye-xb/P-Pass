@@ -39,9 +39,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DefaultDataSource
@@ -56,11 +58,12 @@ import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.proto.AssetMeta
+import com.hawkeyexb.ppass.transport.DEFAULT_VIDEO_SEGMENT_SIZE_BYTES
 import com.hawkeyexb.ppass.transport.IrohRangeDataSource
 import com.hawkeyexb.ppass.transport.RangeSliceDataSource
 import com.hawkeyexb.ppass.transport.RangeSliceSpec
 import com.hawkeyexb.ppass.transport.VideoRangeReader
-import com.hawkeyexb.ppass.transport.videoSegmentPrefix
+import com.hawkeyexb.ppass.transport.videoSegmentKey
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -72,8 +75,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
- * #2265：实况照片 / 动态照片的 UI 层切片引用模型（与 `Proto.kt` 解耦）。
- * 后续 `AssetMeta.motionClip` 并入 `Proto.kt` 后，仅需在默认 [MotionClipResolver] 接线一行即可。
+ * #2265：实况照片 / 动态照片的 UI 层切片引用模型。
+ * 默认通过 [MotionClipResolver.FromProto] 直接消费 `Proto.kt` 反序列化的 `AssetMeta.motionClip`。
  */
 internal data class MotionClipRef(
     val blobHash: String,
@@ -82,12 +85,22 @@ internal data class MotionClipRef(
     val kind: String,
 )
 
-/** 纯抽象解析接口：默认返回 `null`，确保 UI 分支独立编译并可按需注入或接 Proto。 */
+/** 纯抽象解析接口：默认 [FromProto] 读取 `AssetMeta.motionClip`；[None] 供单测显式关闭动图解析。 */
 internal fun interface MotionClipResolver {
     fun resolve(asset: AssetMeta): MotionClipRef?
 
     companion object {
         val None = MotionClipResolver { null }
+        val FromProto = MotionClipResolver { asset ->
+            asset.motionClip?.let { clip ->
+                MotionClipRef(
+                    blobHash = clip.blobHash,
+                    offset = clip.offset,
+                    length = clip.length,
+                    kind = clip.kind,
+                )
+            }
+        }
     }
 }
 
@@ -103,7 +116,7 @@ internal fun normalizeMotionClipRef(raw: MotionClipRef?): MotionClipRef? {
 internal fun resolveMotionClip(
     asset: AssetMeta?,
     rawMotionClip: MotionClipRef? = null,
-    resolver: MotionClipResolver = MotionClipResolver.None,
+    resolver: MotionClipResolver = MotionClipResolver.FromProto,
 ): MotionClipRef? {
     if (asset == null || asset.mediaType.startsWith("video")) return null
     return normalizeMotionClipRef(rawMotionClip ?: resolver.resolve(asset))
@@ -114,6 +127,21 @@ internal fun shouldShowLiveBadge(asset: AssetMeta?, motionClip: MotionClipRef?):
 
 internal fun motionClipSliceSpec(clip: MotionClipRef): RangeSliceSpec =
     RangeSliceSpec(offset = clip.offset, length = clip.length)
+
+/**
+ * 计算打开远端 Range 流时须传给 `VideoRangeStream::open` 的底层完整 blob 声明字节数：
+ * - Android 单文件 Motion Photo（`clip.blobHash == asset.hash`）：以原文件总长 `asset.bytes` 为准
+ *   （兼容 MP4 之后仍有 GainMap / padding 尾部字节的情形，避免 `DeclaredSizeMismatch`）；
+ * - iPhone 配对 Live Photo（`clip.blobHash == companion_hash`）：`offset == 0`，总长即 `clip.length`。
+ */
+internal fun motionClipBlobDeclaredBytes(asset: AssetMeta, clip: MotionClipRef): Long {
+    val sliceEnd = clip.offset + clip.length
+    return if (clip.blobHash == asset.hash && asset.bytes > 0L) {
+        maxOf(asset.bytes, sliceEnd)
+    } else {
+        sliceEnd
+    }
+}
 
 internal sealed interface LivePhotoSource {
     val slice: RangeSliceSpec
@@ -489,13 +517,23 @@ internal fun LivePhotoPlayer(
     }
 
     DisposableEffect(player, source) {
-        if (source is LivePhotoSource.Stream) {
-            mediaCache.protect(videoSegmentPrefix(source.hash))
+        val headerSegKey = (source as? LivePhotoSource.Stream)?.let {
+            videoSegmentKey(it.hash, it.slice.offset / DEFAULT_VIDEO_SEGMENT_SIZE_BYTES)
+        }
+        if (headerSegKey != null) {
+            mediaCache.protect(headerSegKey)
         }
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
                 val size: VideoSize = player.videoSize
                 onFirstFrameRendered(size.width, size.height)
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (classifyTracksChangeError(tracks) == VideoPlaybackErrorKind.UnsupportedCodec) {
+                    PLog.w("PPassLive", "motion clip video track unsupported by device decoders")
+                    onError(VideoPlaybackErrorKind.UnsupportedCodec)
+                }
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -537,8 +575,8 @@ internal fun LivePhotoPlayer(
             if (reader != null) {
                 runCatching { reader.close() }
             }
-            if (source is LivePhotoSource.Stream) {
-                mediaCache.unprotect(videoSegmentPrefix(source.hash))
+            if (headerSegKey != null) {
+                mediaCache.unprotect(headerSegKey)
             }
         }
     }

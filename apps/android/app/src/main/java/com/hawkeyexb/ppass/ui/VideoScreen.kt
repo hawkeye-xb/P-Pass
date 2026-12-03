@@ -70,9 +70,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -88,7 +90,7 @@ import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
 import com.hawkeyexb.ppass.transport.IrohRangeDataSource
 import com.hawkeyexb.ppass.transport.VideoRangeReader
-import com.hawkeyexb.ppass.transport.videoSegmentPrefix
+import com.hawkeyexb.ppass.transport.videoSegmentKey
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
@@ -154,6 +156,35 @@ internal fun videoErrorMessageRes(kind: VideoPlaybackErrorKind): Int = when (kin
     VideoPlaybackErrorKind.UnsupportedCodec -> R.string.video_unsupported_codec
     VideoPlaybackErrorKind.NetworkOrStream, VideoPlaybackErrorKind.Other -> R.string.video_stream_interrupted
 }
+
+/**
+ * Media3 `DefaultTrackSelector` 遇到容器可解封装但无解码器的视频轨（如 Apple ProRes）时不会抛
+ * [PlaybackException]，只会静默忽略视频轨并停在黑屏 `00:00`；此处判定视频轨全数不支持时切入
+ * [VideoPlaybackErrorKind.UnsupportedCodec] 引导态，对纯音频或正常可播视频绝不误报。
+ */
+internal fun hasUnsupportedVideoTrackOnly(
+    hasVideoTrack: Boolean,
+    hasSupportedVideoTrack: Boolean,
+): Boolean = hasVideoTrack && !hasSupportedVideoTrack
+
+internal fun classifyTracksChangeError(tracks: Tracks): VideoPlaybackErrorKind? =
+    if (hasUnsupportedVideoTrackOnly(
+            hasVideoTrack = tracks.containsType(C.TRACK_TYPE_VIDEO),
+            hasSupportedVideoTrack = tracks.isTypeSupported(C.TRACK_TYPE_VIDEO),
+        )
+    ) {
+        VideoPlaybackErrorKind.UnsupportedCodec
+    } else {
+        null
+    }
+
+/** `STATE_READY` 仅清除可恢复的网络/流中断错误，绝不擦除已确认的 [VideoPlaybackErrorKind.UnsupportedCodec] 引导。 */
+internal fun shouldClearPlaybackErrorOnReady(
+    currentError: VideoPlaybackErrorKind?,
+    tracksError: VideoPlaybackErrorKind?,
+): Boolean = currentError != null &&
+    currentError != VideoPlaybackErrorKind.UnsupportedCodec &&
+    tracksError == null
 
 internal data class StreamRecoveryPlan(
     val seekPositionMs: Long,
@@ -749,8 +780,9 @@ private fun VideoPlayer(
     }
 
     DisposableEffect(player, source) {
-        if (source is VideoSource.Stream) {
-            mediaCache.protect(videoSegmentPrefix(source.hash))
+        val headerSegKey = (source as? VideoSource.Stream)?.let { videoSegmentKey(it.hash, 0L) }
+        if (headerSegKey != null) {
+            mediaCache.protect(headerSegKey)
         }
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
@@ -761,8 +793,22 @@ private fun VideoPlayer(
                 playbackError = kind
             }
 
+            override fun onTracksChanged(tracks: Tracks) {
+                val trackError = classifyTracksChangeError(tracks)
+                if (trackError == VideoPlaybackErrorKind.UnsupportedCodec) {
+                    PLog.w("PPassVideo", "video track unsupported by device decoders; showing codec guidance")
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    recoveryState = recoveryState.onPlaybackError(trackError, pos, player.playWhenReady)
+                    playbackError = trackError
+                } else if (tracks.isTypeSupported(C.TRACK_TYPE_VIDEO) && playbackError == VideoPlaybackErrorKind.UnsupportedCodec) {
+                    playbackError = null
+                }
+            }
+
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (playbackState == Player.STATE_READY && playbackError != null) {
+                if (playbackState == Player.STATE_READY &&
+                    shouldClearPlaybackErrorOnReady(playbackError, classifyTracksChangeError(player.currentTracks))
+                ) {
                     playbackError = null
                 }
             }
@@ -839,8 +885,8 @@ private fun VideoPlayer(
             if (reader != null) {
                 runCatching { reader.close() }
             }
-            if (source is VideoSource.Stream) {
-                mediaCache.unprotect(videoSegmentPrefix(source.hash))
+            if (headerSegKey != null) {
+                mediaCache.unprotect(headerSegKey)
             }
         }
     }

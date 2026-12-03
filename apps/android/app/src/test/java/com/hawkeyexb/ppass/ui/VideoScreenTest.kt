@@ -2,9 +2,13 @@
 // 并验证 #156 默认静音与切换、不支持编码错误引导（不误报网络失败）、切后台/切网恢复重连与 seek。
 package com.hawkeyexb.ppass.ui
 
+import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.Tracks
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.transport.DaemonUnreachableException
+import io.mockk.every
+import io.mockk.mockk
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 import org.junit.Assert.assertEquals
@@ -169,5 +173,47 @@ class VideoScreenTest {
         assertTrue("VideoScreen 必须监听生命周期恢复流会话", src.contains("Lifecycle.Event.ON_RESUME"))
         assertTrue("VideoScreen 必须在恢复后 seekTo 原位置", src.contains("player.seekTo(plan.seekPositionMs)"))
         assertTrue("VideoScreen 必须接入 IrohRangeDataSource.Factory", src.contains("IrohRangeDataSource.Factory"))
+    }
+
+    @Test
+    fun onTracksChangedClassifiesUnsupportedVideoTrackWithoutFalsePositives() {
+        fun fakeTracks(hasVideo: Boolean, supportedVideo: Boolean): Tracks = mockk {
+            every { containsType(C.TRACK_TYPE_VIDEO) } returns hasVideo
+            every { isTypeSupported(C.TRACK_TYPE_VIDEO) } returns supportedVideo
+        }
+
+        // 1) ProRes 等容器可解封装但无视频解码器（FORMAT_UNSUPPORTED_TYPE）：Media3 不抛 PlaybackException，
+        //    必须由 onTracksChanged 识别并切入 UnsupportedCodec 引导态
+        val unsupportedVideoTracks = fakeTracks(hasVideo = true, supportedVideo = false)
+        assertTrue(hasUnsupportedVideoTrackOnly(hasVideoTrack = true, hasSupportedVideoTrack = false))
+        assertEquals(
+            VideoPlaybackErrorKind.UnsupportedCodec,
+            classifyTracksChangeError(unsupportedVideoTracks),
+        )
+        assertFalse(
+            "STATE_READY 绝不能擦除已判定的 UnsupportedCodec 引导",
+            shouldClearPlaybackErrorOnReady(
+                currentError = VideoPlaybackErrorKind.UnsupportedCodec,
+                tracksError = VideoPlaybackErrorKind.UnsupportedCodec,
+            ),
+        )
+
+        // 2) 正常可播 H.264 / HEVC 视频轨：不得误报 UnsupportedCodec
+        val supportedVideoTracks = fakeTracks(hasVideo = true, supportedVideo = true)
+        assertFalse(hasUnsupportedVideoTrackOnly(hasVideoTrack = true, hasSupportedVideoTrack = true))
+        assertNull("正常可播视频轨不得误报", classifyTracksChangeError(supportedVideoTracks))
+        assertTrue(
+            "网络抖动恢复到 STATE_READY 且视频轨正常时应清除错误卡片",
+            shouldClearPlaybackErrorOnReady(
+                currentError = VideoPlaybackErrorKind.NetworkOrStream,
+                tracksError = null,
+            ),
+        )
+
+        // 3) 空轨（加载初期）与纯音频轨（无视频轨）：不得误报 UnsupportedCodec
+        assertNull("空轨加载过渡期不得误报", classifyTracksChangeError(Tracks.EMPTY))
+        val audioOnlyTracks = fakeTracks(hasVideo = false, supportedVideo = false)
+        assertFalse(hasUnsupportedVideoTrackOnly(hasVideoTrack = false, hasSupportedVideoTrack = false))
+        assertNull("无视频轨的纯音频媒体不得误报", classifyTracksChangeError(audioOnlyTracks))
     }
 }
