@@ -36,11 +36,34 @@ public func selectOriginalResource(types: [PHAssetResourceType], mediaType: PHAs
     return types.firstIndex(of: edited) ?? types.firstIndex(of: unedited)
 }
 
+/// 从实况照片（`.photoLive`）中选择配对视频资源：仅当资产仍为图片且包含 `.photoLive` 子类型时有效；
+/// 编辑过且仍为实况的优先取 `.fullSizePairedVideo`，未编辑取 `.pairedVideo`。
+/// 资产已被编辑成普通静图（不含 `.photoLive`）或找不到配对视频时返回 nil。
+public func selectPairedVideoResource(
+    types: [PHAssetResourceType],
+    mediaType: PHAssetMediaType,
+    mediaSubtypes: PHAssetMediaSubtype
+) -> Int? {
+    guard mediaType == .image, mediaSubtypes.contains(.photoLive) else { return nil }
+    return types.firstIndex(of: .fullSizePairedVideo) ?? types.firstIndex(of: .pairedVideo)
+}
+
+/// 解析实况照片配对视频（`.fullSizePairedVideo` / `.pairedVideo`）的结果。
+public enum PairedVideoResolution: Equatable, Sendable {
+    case resource(OriginalResourceInfo)
+    /// 资产仍在相册中，但已无可用的配对视频资源（例如被编辑成普通静图）。
+    case noPairedVideo
+}
+
 /// 原图字节的来源。生产实现是 ``PhotoKitOriginalSource``，单测用 fake。
 public protocol OriginalResourceSource: Sendable {
     /// 找到这张照片的原图资源。照片已不存在时抛 ``OriginalFetchFailure/sourceMissing``；
     /// 照片还在、但找不到原图资源时抛 ``OriginalFetchFailure/unavailable(reason:)``。
     func resolveOriginal(assetId: String) throws -> OriginalResourceInfo
+
+    /// 找到实况照片的配对视频资源；照片已不存在时抛 ``OriginalFetchFailure/sourceMissing``，
+    /// 照片仍在但已无 `.pairedVideo`（例如已编辑成普通静图）时返回 ``PairedVideoResolution/noPairedVideo``。
+    func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution
 
     /// 流式读出资源的字节，逐块交给 `chunk`。允许走网络（iCloud）。
     /// `chunk` 抛错时必须停止读取，并把这个错误原样抛出。Task 被取消时必须尽快停止（PhotoKit 实现会调 `cancelDataRequest`）。
@@ -56,12 +79,23 @@ public protocol OriginalResourceSource: Sendable {
 
 public extension OriginalResourceSource {
     func isLocal(_ resource: OriginalResourceInfo) async -> Bool? { nil }
+    func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution { .noPairedVideo }
 }
 
 /// ``OriginalResourceSource`` 的 PhotoKit 实现：`PHAssetResourceManager.requestData`（`isNetworkAccessAllowed = true`）。
 /// 按块回调边下边写边计数，内存占用与文件大小无关且可在写盘失败时中途取消（仅在受 Wi-Fi/电量约束的备份轮内调用）。
 public struct PhotoKitOriginalSource: OriginalResourceSource {
     public init() {}
+
+    /// 构造带 `isNetworkAccessAllowed = true` 的资源读取选项（原图与配对 MOV 共用，确保 iCloud 优化存储也能拉取真文件）。
+    public static func makeResourceRequestOptions(
+        progress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) -> PHAssetResourceRequestOptions {
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true
+        options.progressHandler = { value in progress(value) }
+        return options
+    }
 
     public func resolveOriginal(assetId: String) throws -> OriginalResourceInfo {
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
@@ -74,6 +108,22 @@ public struct PhotoKitOriginalSource: OriginalResourceSource {
         }
         let r = resources[index]
         return OriginalResourceInfo(assetId: assetId, originalFilename: r.originalFilename, uniformTypeIdentifier: r.uniformTypeIdentifier, resourceType: r.type)
+    }
+
+    public func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
+            throw OriginalFetchFailure.sourceMissing
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let index = selectPairedVideoResource(
+            types: resources.map { r in r.type },
+            mediaType: asset.mediaType,
+            mediaSubtypes: asset.mediaSubtypes
+        ) else {
+            return .noPairedVideo
+        }
+        let r = resources[index]
+        return .resource(OriginalResourceInfo(assetId: assetId, originalFilename: r.originalFilename, uniformTypeIdentifier: r.uniformTypeIdentifier, resourceType: r.type))
     }
 
     public func streamData(
@@ -90,9 +140,7 @@ public struct PhotoKitOriginalSource: OriginalResourceSource {
             throw OriginalFetchFailure.sourceMissing
         }
         let manager = PHAssetResourceManager.default()
-        let options = PHAssetResourceRequestOptions()
-        options.isNetworkAccessAllowed = true
-        options.progressHandler = { value in progress(value) }
+        let options = Self.makeResourceRequestOptions(progress: progress)
         let request = RequestBox()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in

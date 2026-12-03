@@ -7,15 +7,23 @@ final class FakeOriginalSource: OriginalResourceSource, @unchecked Sendable {
     enum Step { case chunk(Data), fail(Error), hangUntilCancelled }
 
     var resolveResult: Result<OriginalResourceInfo, OriginalFetchFailure>
+    var resolvePairedVideoResult: Result<PairedVideoResolution, OriginalFetchFailure>
     var steps: [Step]
     private(set) var progressReported: [Double] = []
 
-    init(filename: String = "IMG_0001.HEIC", steps: [Step]) {
+    init(
+        filename: String = "IMG_0001.HEIC",
+        pairedVideoResult: Result<PairedVideoResolution, OriginalFetchFailure> = .success(.noPairedVideo),
+        steps: [Step]
+    ) {
         resolveResult = .success(OriginalResourceInfo(assetId: "asset-1", originalFilename: filename, uniformTypeIdentifier: "public.heic", resourceType: .photo))
+        resolvePairedVideoResult = pairedVideoResult
         self.steps = steps
     }
 
     func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { try resolveResult.get() }
+
+    func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution { try resolvePairedVideoResult.get() }
 
     /// nil = 不实现判定（走协议默认）。
     var local: Bool?
@@ -304,6 +312,232 @@ final class OriginalFetcherTests: XCTestCase {
         XCTAssertNil(selectOriginalResource(types: [.adjustmentData], mediaType: .image), "没有任何图片资源：不可得")
         XCTAssertNil(selectOriginalResource(types: [.photo], mediaType: .video), "类型不匹配：不可得")
         XCTAssertNil(selectOriginalResource(types: [.audio], mediaType: .audio))
+    }
+
+    // MARK: Live Photo 配对视频（.pairedVideo）提取
+
+    func testPairedVideoResourceSelection() {
+        XCTAssertEqual(
+            selectPairedVideoResource(types: [.photo, .pairedVideo], mediaType: .image, mediaSubtypes: [.photoLive]),
+            1,
+            "未编辑实况取 .pairedVideo"
+        )
+        XCTAssertEqual(
+            selectPairedVideoResource(
+                types: [.photo, .pairedVideo, .adjustmentData, .fullSizePhoto, .fullSizePairedVideo],
+                mediaType: .image,
+                mediaSubtypes: [.photoLive]
+            ),
+            4,
+            "编辑后仍为实况的取 .fullSizePairedVideo"
+        )
+        XCTAssertEqual(
+            selectPairedVideoResource(
+                types: [.photo, .pairedVideo, .adjustmentData, .fullSizePhoto],
+                mediaType: .image,
+                mediaSubtypes: [.photoLive]
+            ),
+            1,
+            "仍含 .photoLive 但未单另渲染视频时回退取 .pairedVideo"
+        )
+        XCTAssertNil(
+            selectPairedVideoResource(
+                types: [.photo, .pairedVideo, .adjustmentData, .fullSizePhoto],
+                mediaType: .image,
+                mediaSubtypes: []
+            ),
+            "反证：被编辑成静图（关闭实况，无 .photoLive）即使库里留着回退底座 .pairedVideo 也必须返回 nil"
+        )
+        XCTAssertNil(
+            selectPairedVideoResource(types: [.photo], mediaType: .image, mediaSubtypes: [.photoLive]),
+            "标记实况但缺配对视频资源时返回 nil"
+        )
+        XCTAssertNil(
+            selectPairedVideoResource(types: [.photo], mediaType: .image, mediaSubtypes: []),
+            "普通静图返回 nil"
+        )
+        XCTAssertNil(
+            selectPairedVideoResource(types: [.video, .pairedVideo], mediaType: .video, mediaSubtypes: []),
+            "纯视频返回 nil"
+        )
+    }
+
+    func testPhotoKitResourceRequestOptionsAllowNetworkAccess() {
+        let options = PhotoKitOriginalSource.makeResourceRequestOptions()
+        XCTAssertTrue(options.isNetworkAccessAllowed, "iCloud 优化存储下的实况 MOV 必须允许走网络拉取")
+    }
+
+    func testFetchPairedVideoStreamsMovAndHashAndCleansUpTempFile() async throws {
+        let movInfo = OriginalResourceInfo(
+            assetId: "live-1",
+            originalFilename: "IMG_0001.MOV",
+            uniformTypeIdentifier: "com.apple.quicktime-movie",
+            resourceType: .pairedVideo
+        )
+        let source = FakeOriginalSource(
+            pairedVideoResult: .success(.resource(movInfo)),
+            steps: [.chunk(Data("ftypqt  ".utf8)), .chunk(Data("moovdata".utf8))]
+        )
+        source.local = false
+        let fetcher = OriginalFetcher(source: source, tempRoot: root)
+        let localities = LockedValues()
+
+        let result = try await fetcher.fetchPairedVideoAndHash(
+            assetId: "live-1",
+            onLocality: { localities.append($0) },
+            hashFile: { url in "blake3:\(try Data(contentsOf: url).count)" }
+        )
+        guard case let .fetched(original, hash) = result else {
+            return XCTFail("expected .fetched, got \(result)")
+        }
+        XCTAssertEqual(try Data(contentsOf: original.fileURL), Data("ftypqt  moovdata".utf8))
+        XCTAssertEqual(original.sizeBytes, 16)
+        XCTAssertEqual(original.fileURL.pathExtension, "MOV")
+        XCTAssertEqual(original.info.resourceType, .pairedVideo)
+        XCTAssertEqual(original.info.mimeType, "video/quicktime")
+        XCTAssertEqual(hash, "blake3:16")
+        XCTAssertEqual(localities.values, [false])
+        XCTAssertEqual(leftovers().count, 1)
+
+        original.discard()
+        XCTAssertEqual(leftovers(), [], "上传/哈希后立即清理临时 MOV 文件（1x temp 不变量）")
+    }
+
+    func testFetchPairedVideoReturnsNoPairedVideoWhenEditedToStillAndLeavesZeroTempFiles() async throws {
+        let source = FakeOriginalSource(pairedVideoResult: .success(.noPairedVideo), steps: [])
+        let fetcher = OriginalFetcher(source: source, tempRoot: root)
+
+        let rawResult = try await fetcher.fetchPairedVideo(assetId: "edited-still-1")
+        guard case .noPairedVideo = rawResult else {
+            return XCTFail("expected .noPairedVideo")
+        }
+        let hashedResult = try await fetcher.fetchPairedVideoAndHash(assetId: "edited-still-1") { _ in
+            XCTFail("noPairedVideo 不应调用哈希函数")
+            return "never"
+        }
+        guard case .noPairedVideo = hashedResult else {
+            return XCTFail("expected .noPairedVideo")
+        }
+        XCTAssertEqual(leftovers(), [], "无配对视频时不落任何临时文件")
+    }
+
+    func testFetchPairedVideoRejectsZeroByteStreamAndNonPairedResourceType() async {
+        // 0 字节返回绝不允许当作真实 MOV 放行，且临时目录必须立即删除。
+        let movInfo = OriginalResourceInfo(
+            assetId: "live-empty",
+            originalFilename: "IMG_0002.MOV",
+            uniformTypeIdentifier: "com.apple.quicktime-movie",
+            resourceType: .pairedVideo
+        )
+        let emptyFetcher = OriginalFetcher(
+            source: FakeOriginalSource(pairedVideoResult: .success(.resource(movInfo)), steps: []),
+            tempRoot: root
+        )
+        do {
+            _ = try await emptyFetcher.fetchPairedVideo(assetId: "live-empty")
+            XCTFail("expected unavailable failure for zero-byte paired video")
+        } catch let failure as OriginalFetchFailure {
+            guard case .unavailable = failure else { return XCTFail("got \(failure)") }
+            XCTAssertTrue(failure.countsAgainstFailureBudget)
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertEqual(leftovers(), [])
+
+        // 资源类型不是 .pairedVideo / .fullSizePairedVideo 也绝不允许放行。
+        let wrongInfo = OriginalResourceInfo(
+            assetId: "live-wrong",
+            originalFilename: "IMG_0002.HEIC",
+            uniformTypeIdentifier: "public.heic",
+            resourceType: .photo
+        )
+        let wrongFetcher = OriginalFetcher(
+            source: FakeOriginalSource(pairedVideoResult: .success(.resource(wrongInfo)), steps: [.chunk(Data([1, 2, 3]))]),
+            tempRoot: root
+        )
+        do {
+            _ = try await wrongFetcher.fetchPairedVideo(assetId: "live-wrong")
+            XCTFail("expected unavailable failure for non-pairedVideo resource")
+        } catch let failure as OriginalFetchFailure {
+            guard case .unavailable = failure else { return XCTFail("got \(failure)") }
+        } catch {
+            XCTFail("unexpected \(error)")
+        }
+        XCTAssertEqual(leftovers(), [])
+    }
+
+    func testFetchPairedVideoPropagatesSourceMissingNetworkHashFailureAndCancellationWithCleanup() async throws {
+        // sourceMissing
+        let missingSource = FakeOriginalSource(pairedVideoResult: .failure(.sourceMissing), steps: [])
+        do {
+            _ = try await OriginalFetcher(source: missingSource, tempRoot: root).fetchPairedVideo(assetId: "deleted")
+            XCTFail("expected sourceMissing")
+        } catch {
+            XCTAssertEqual(error as? OriginalFetchFailure, .sourceMissing)
+        }
+
+        // 中途断网 → network（不扣失败预算）且删掉半截临时文件
+        let movInfo = OriginalResourceInfo(
+            assetId: "live-net",
+            originalFilename: "IMG_0003.MOV",
+            uniformTypeIdentifier: "com.apple.quicktime-movie",
+            resourceType: .fullSizePairedVideo
+        )
+        let offline = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        let netSource = FakeOriginalSource(
+            pairedVideoResult: .success(.resource(movInfo)),
+            steps: [.chunk(Data(repeating: 9, count: 512)), .fail(offline)]
+        )
+        do {
+            _ = try await OriginalFetcher(source: netSource, tempRoot: root).fetchPairedVideo(assetId: "live-net")
+            XCTFail("expected network failure")
+        } catch let failure as OriginalFetchFailure {
+            guard case .network = failure else { return XCTFail("got \(failure)") }
+            XCTAssertFalse(failure.countsAgainstFailureBudget)
+        }
+        XCTAssertEqual(leftovers(), [])
+
+        // 哈希失败或返回空白哈希 → 立即删临时文件
+        let okSource = FakeOriginalSource(pairedVideoResult: .success(.resource(movInfo)), steps: [.chunk(Data("mov".utf8))])
+        struct HashBoom: Error {}
+        do {
+            _ = try await OriginalFetcher(source: okSource, tempRoot: root).fetchPairedVideoAndHash(assetId: "live-net") { _ in
+                throw HashBoom()
+            }
+            XCTFail("expected HashBoom")
+        } catch is HashBoom {}
+        XCTAssertEqual(leftovers(), [])
+
+        do {
+            _ = try await OriginalFetcher(source: okSource, tempRoot: root).fetchPairedVideoAndHash(assetId: "live-net") { _ in
+                "   "
+            }
+            XCTFail("expected unavailable for blank hash")
+        } catch let failure as OriginalFetchFailure {
+            guard case .unavailable = failure else { return XCTFail("got \(failure)") }
+        }
+        XCTAssertEqual(leftovers(), [])
+
+        // 取消时立刻清理半截临时文件
+        let hangSource = FakeOriginalSource(
+            pairedVideoResult: .success(.resource(movInfo)),
+            steps: [.chunk(Data(repeating: 1, count: 1024)), .hangUntilCancelled]
+        )
+        let (chunkStream, chunkContinuation) = AsyncStream<Void>.makeStream()
+        let fetcher = OriginalFetcher(source: hangSource, tempRoot: root)
+        let task = Task {
+            try await fetcher.fetchPairedVideo(assetId: "live-net", progress: { _ in
+                chunkContinuation.yield()
+            })
+        }
+        for await _ in chunkStream { break }
+        XCTAssertEqual(leftovers().count, 1)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("expected CancellationError")
+        } catch is CancellationError {}
+        XCTAssertEqual(leftovers(), [])
     }
 }
 
