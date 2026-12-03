@@ -66,6 +66,19 @@ describe("三向合并", () => {
     expect(r.updated).toBe(0);
     expect(r.items[0]).toBe(same);
   });
+
+  it("②-b motion_clip 补全或变更时必须刷新，未变时保留原引用", () => {
+    const clip = { blob_hash: "c".repeat(64), offset: 0, length: 1024, kind: "live_photo" };
+    const still = p("a", 100);
+    const r1 = reconcilePhotoWall([still], [p("a", 100, { motion_clip: clip })], true);
+    expect(r1.updated).toBe(1);
+    expect(r1.items[0].motion_clip).toEqual(clip);
+
+    const withClip = p("a", 100, { motion_clip: clip });
+    const r2 = reconcilePhotoWall([withClip], [p("a", 100, { motion_clip: { ...clip } })], true);
+    expect(r2.updated).toBe(0);
+    expect(r2.items[0]).toBe(withClip);
+  });
 });
 
 describe("移除的边界（最容易误删用户照片的地方）", () => {

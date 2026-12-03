@@ -162,6 +162,7 @@
               {serviceEpoch}
               mediaType={item.media_type}
               durationMs={item.duration_ms}
+              motionClip={item.motion_clip}
               label={photoName(item)}
               {selected}
               selectMode={true}

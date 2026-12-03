@@ -110,3 +110,49 @@ export function resolveSourceDeviceNames(item, sourceDevices, devices = []) {
   }
   return names;
 }
+
+/**
+ * 规范化可选动态照片元数据 `motion_clip`（`{ blob_hash, offset, length, kind }`）。
+ * 缺失、非对象或字段非法时安全返回 `null`，确保非动图条目行为零变化。
+ *
+ * @param {unknown} raw
+ * @returns {{ blob_hash: string, offset: number, length: number, kind: string } | null}
+ */
+export function normalizeMotionClip(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const blobHash = typeof raw.blob_hash === "string" ? raw.blob_hash.trim() : "";
+  const offset = raw.offset;
+  const length = raw.length;
+  const kind = typeof raw.kind === "string" ? raw.kind.trim() : "";
+  if (
+    !blobHash ||
+    !kind ||
+    typeof offset !== "number" ||
+    !Number.isFinite(offset) ||
+    offset < 0 ||
+    !Number.isInteger(offset) ||
+    typeof length !== "number" ||
+    !Number.isFinite(length) ||
+    length <= 0 ||
+    !Number.isInteger(length)
+  ) {
+    return null;
+  }
+  return {
+    blob_hash: blobHash,
+    offset,
+    length,
+    kind,
+  };
+}
+
+/**
+ * 从资产条目提取有效的 `motion_clip` 元数据；视频条目或缺失时返回 `null`。
+ *
+ * @param {{ media_type?: string | null, motion_clip?: unknown } | null | undefined} asset
+ * @returns {{ blob_hash: string, offset: number, length: number, kind: string } | null}
+ */
+export function resolveMotionClip(asset) {
+  if (!asset || String(asset.media_type || "").startsWith("video")) return null;
+  return normalizeMotionClip(asset.motion_clip);
+}

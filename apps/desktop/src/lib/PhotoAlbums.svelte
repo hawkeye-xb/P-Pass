@@ -427,6 +427,7 @@
                 {serviceEpoch}
                 mediaType={item.asset.media_type}
                 durationMs={item.asset.duration_ms}
+                motionClip={item.asset.motion_clip}
                 label={photoName(item.asset)}
                 {selected}
                 {selectMode}
