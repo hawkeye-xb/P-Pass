@@ -31,7 +31,7 @@ setup_video() {
   [ -n "$VH" ] || { echo "视频没进桩"; return 1; }
   VSZ=$(eph_sql "select bytes from asset where lower(hex(hash))='$VH'")
   remove_local_video
-  echo "视频 hash=${VH:0:16} bytes=$VSZ（手机本地副本已清除，仅在电脑态）"
+  echo "视频 hash=${VH:0:16} bytes=${VSZ}（手机本地副本已清除，仅在电脑态）"
 }
 
 # open_video <证据前缀>：重开 App → 网格里点这段视频 → 进视频页；成功返回 0

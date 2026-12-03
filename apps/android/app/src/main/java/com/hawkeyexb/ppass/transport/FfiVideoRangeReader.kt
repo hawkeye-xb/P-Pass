@@ -186,7 +186,8 @@ internal class FfiVideoRangeReader(
     }
 
     private fun acquireTurn(waiter: ReadWaiter) {
-        var notifyQueued = false
+        var shouldDestroyAfterRelease = false
+        var errorToThrow: IOException? = null
         lock.withLock {
             if (closed || waiter.cancelled) {
                 throw IOException("video range stream is closed")
@@ -197,14 +198,9 @@ internal class FfiVideoRangeReader(
                 return
             }
             waitQueue.addLast(waiter)
-            notifyQueued = true
-        }
-        if (notifyQueued) {
+            // 持锁触发测试回调后立刻进入 waiter.ready.await() 原子释放锁并入条件队列，
+            // 消除原先两段 lock.withLock 之间释放锁导致的提前提升竞态（#2284）。
             onQueuedForTest?.invoke()
-        }
-        var shouldDestroyAfterRelease = false
-        var errorToThrow: IOException? = null
-        lock.withLock {
             while (!waiter.running) {
                 if (closed || waiter.cancelled) {
                     waitQueue.remove(waiter)
@@ -227,10 +223,19 @@ internal class FfiVideoRangeReader(
                     break
                 }
             }
-            if (errorToThrow == null && (closed || waiter.cancelled)) {
-                // 极罕见竞态：已被提升为队首的同时收到 close()/cancel()，释放队首并走延迟销毁门闩。
+            if (errorToThrow == null && (closed || waiter.cancelled || Thread.currentThread().isInterrupted)) {
+                // 竞态兜底（#2284）：
+                // 1) 已被提升为队首的同时收到 close()/cancel()；
+                // 2) Condition.await() 同时撞上 signal() 与 interrupt() 时按 JDK AQS 语义走 REINTERRUPT 正常返回，
+                //    线程中断标志已置位但未抛 InterruptedException，必须同样释放队首、推进后继并按中断取消退出。
+                val interrupted = Thread.currentThread().isInterrupted
+                waiter.cancelled = true
                 shouldDestroyAfterRelease = releaseTurnAndCheckDestroyLocked(waiter)
-                errorToThrow = IOException("video range read cancelled")
+                errorToThrow = if (interrupted && !closed) {
+                    IOException("video range read interrupted while queued")
+                } else {
+                    IOException("video range read cancelled")
+                }
             }
         }
         if (shouldDestroyAfterRelease) {
