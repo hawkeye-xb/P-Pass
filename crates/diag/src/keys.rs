@@ -214,6 +214,7 @@ msg_keys! {
     UI_PHOTO_DETAILS_TAKEN => "ui.photo_details_taken",
     UI_PHOTO_DETAILS_TYPE => "ui.photo_details_type",
     UI_PHOTO_DETAILS_PHOTO => "ui.photo_details_photo",
+    UI_PHOTO_DETAILS_LIVE_PHOTO => "ui.photo_details_live_photo",
     UI_PHOTO_DETAILS_VIDEO => "ui.photo_details_video",
     UI_PHOTO_DETAILS_DURATION => "ui.photo_details_duration",
     UI_PHOTO_DETAILS_PATH => "ui.photo_details_path",
@@ -482,6 +483,12 @@ msg_keys! {
     UI_CLOSE => "ui.close",
     UI_PAIR_GENERATING => "ui.pair_generating",
     UI_VIDEO_LOAD_FAILED => "ui.video_load_failed",
+    UI_VIDEO_UNSUPPORTED_CODEC => "ui.video_unsupported_codec",
+    UI_VIDEO_NETWORK_FAILED => "ui.video_network_failed",
+    UI_LIVE_PHOTO_BADGE => "ui.live_photo_badge",
+    UI_LIVE_PHOTO_PLAY => "ui.live_photo_play",
+    UI_LIVE_PHOTO_STOP => "ui.live_photo_stop",
+    UI_LIVE_PHOTO_UNAVAILABLE => "ui.live_photo_unavailable",
     UI_VIDEO_CONTROLS => "ui.video_controls",
     UI_VIDEO_PLAY => "ui.video_play",
     UI_VIDEO_PAUSE => "ui.video_pause",
@@ -1029,10 +1036,17 @@ mod tests {
             UI_VIDEO_VOLUME,
             UI_ALBUM_SOURCE_SUBTITLE,
             UI_ALBUM_SOURCE_READONLY_NOTE,
+            UI_PHOTO_DETAILS_LIVE_PHOTO,
+            UI_VIDEO_UNSUPPORTED_CODEC,
+            UI_VIDEO_NETWORK_FAILED,
+            UI_LIVE_PHOTO_BADGE,
+            UI_LIVE_PHOTO_PLAY,
+            UI_LIVE_PHOTO_STOP,
+            UI_LIVE_PHOTO_UNAVAILABLE,
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 454);
+        assert_eq!(ALL.len(), 461);
     }
 
     #[test]

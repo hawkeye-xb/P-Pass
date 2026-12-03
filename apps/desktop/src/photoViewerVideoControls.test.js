@@ -743,4 +743,34 @@ describe("#2265 / #156 跨视频默认静音、不支持编码播放指引与 LI
     expect(await within(dialog).findByTestId("motion-clip-guidance")).toBeTruthy();
     expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
   });
+
+  // 反证：若 motionClipEl.play() 返回的 Promise reject 后未复位 motionClipPlaying = false，
+  // 查看器会卡在空白 <video> 帧而无法回到静图，本条红。
+  it("motionClipEl.play() reject 后立即复位 motionClipPlaying 并恢复显示静态照片", async () => {
+    const resolveMotionClipSrc = vi.fn(async (_item, clip) => `http://127.0.0.1:4321/clip/${clip.blob_hash}`);
+    const playSpy = vi
+      .spyOn(HTMLMediaElement.prototype, "play")
+      .mockRejectedValueOnce(new Error("autoplay rejected"));
+    try {
+      renderVideoViewer({
+        item: MOTION_PHOTO_ITEM,
+        list: [MOTION_PHOTO_ITEM],
+        resolveMotionClipSrc,
+      });
+      const dialog = await screen.findByRole("dialog");
+      const liveBtn = within(dialog).getByTestId("photo-viewer-live-toggle");
+      expect(within(dialog).getByRole("img", { name: /clip-/ })).toBeTruthy();
+
+      await fireEvent.click(liveBtn);
+
+      await waitFor(() => {
+        expect(playSpy).toHaveBeenCalledTimes(1);
+        expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
+        expect(liveBtn.getAttribute("aria-pressed")).toBe("false");
+        expect(within(dialog).getByRole("img", { name: /clip-/ })).toBeTruthy();
+      });
+    } finally {
+      playSpy.mockRestore();
+    }
+  });
 });

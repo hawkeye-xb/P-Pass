@@ -274,16 +274,26 @@
   $effect(() => {
     const el = motionClipEl;
     if (!el || !motionClipPlaying) return;
+    let active = true;
     el.muted = true;
     try {
       if (el.ended) el.currentTime = 0;
       const res = el.play?.();
       if (res && typeof res.catch === "function") {
-        res.catch(() => {});
+        res.catch(() => {
+          if (active && motionClipEl === el) {
+            motionClipPlaying = false;
+          }
+        });
       }
     } catch {
-      // 不可用媒体上下文下忽略
+      if (active && motionClipEl === el) {
+        motionClipPlaying = false;
+      }
     }
+    return () => {
+      active = false;
+    };
   });
 
   $effect(() => {
