@@ -184,12 +184,15 @@ class FfiVideoRangeReaderTest {
         val secondQueued = CountDownLatch(1)
         val t2Ref = AtomicReference<Thread?>()
 
+        val secondEnteredRawRead = AtomicBoolean(false)
         val handle = FakeRawHandle(
             payload = payload,
             onRead = { offset, _, _ ->
                 if (offset == 0L) {
                     firstEntered.countDown()
                     assertTrue(releaseFirst.await(5, TimeUnit.SECONDS))
+                } else if (offset == 4096L) {
+                    secondEnteredRawRead.set(true)
                 }
             },
         )
@@ -198,7 +201,7 @@ class FfiVideoRangeReaderTest {
             onQueuedForTest = { secondQueued.countDown() },
             onPromotedForTest = {
                 // 在 t1 持有锁把 t2 提升为 activeWaiter 后、signal 前立刻中断 t2，
-                // 稳定复现「提升后撞 InterruptedException」场景。
+                // 覆盖「提升后撞 InterruptedException / AQS REINTERRUPT」两条路径。
                 t2Ref.get()?.interrupt()
             },
         )
@@ -208,8 +211,12 @@ class FfiVideoRangeReaderTest {
         assertTrue(firstEntered.await(5, TimeUnit.SECONDS))
 
         val t2Err = AtomicReference<Throwable?>()
+        val t2InterruptedAfterThrow = AtomicBoolean(false)
         val t2 = Thread {
-            runCatching { reader.readRange(4096L, 4096) }.onFailure { t2Err.set(it) }
+            runCatching { reader.readRange(4096L, 4096) }.onFailure {
+                t2Err.set(it)
+                t2InterruptedAfterThrow.set(Thread.currentThread().isInterrupted)
+            }
         }
         t2Ref.set(t2)
         t2.start()
@@ -218,7 +225,11 @@ class FfiVideoRangeReaderTest {
         releaseFirst.countDown()
         t1.join(5_000)
         t2.join(5_000)
+        assertFalse("t1 不得挂死", t1.isAlive)
+        assertFalse("t2 不得挂死", t2.isAlive)
         assertTrue("被提升同时被中断的 t2 应抛出 IOException", t2Err.get() is IOException)
+        assertTrue("t2 抛 IOException 后应保留中断标志", t2InterruptedAfterThrow.get())
+        assertFalse("被中断取消的 t2 不得进入底层 FFI readRange", secondEnteredRawRead.get())
 
         // 若未释放 activeWaiter，下一条读取会永久死锁；此处必须成功返回
         val t3Out = AtomicReference<ByteArray?>()

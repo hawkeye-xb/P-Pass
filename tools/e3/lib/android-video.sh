@@ -31,7 +31,7 @@ setup_video() {
   [ -n "$VH" ] || { echo "视频没进桩"; return 1; }
   VSZ=$(eph_sql "select bytes from asset where lower(hex(hash))='$VH'")
   remove_local_video
-  echo "视频 hash=${VH:0:16} bytes=$VSZ（手机本地副本已清除，仅在电脑态）"
+  echo "视频 hash=${VH:0:16} bytes=${VSZ}（手机本地副本已清除，仅在电脑态）"
 }
 
 # open_video <证据前缀>：重开 App → 网格里点这段视频 → 进视频页；成功返回 0
@@ -46,18 +46,22 @@ open_video() {
   ui_texts "$OUT/$1-cover.xml" >"$OUT/$1-cover.txt"
   shot "$OUT/$1-cover.png"
 }
-# tap_play <证据前缀>：点「播放」，等手机出结论日志（兼容 Range 流式起播与错误/下载回退），采集
+# tap_play <证据前缀> [退回前回调]：点「播放」，等手机出结论日志（兼容 Range 流式起播与错误/下载回退），采集；
+# 若传入退回前回调（如 p3-video-lazy 在流仍活跃时采样 nettop），在按 BACK 退出播放器前执行。
 tap_play() {
-  local i
+  local i prefix="$1" before_back="${2:-}"
   fg_guard && tap_xy "$(ui_find '播放')"
   for i in $(seq 1 40); do
     sleep 1
     A logcat -d | grep -q 'PPassVideo.*\(range stream ready\|stream open failed\|stream rejected\|fetched in\|fetch failed\|fetch stopped\|not fetched\|more data than declared\|grew past\)' && break
   done
   sleep 3
-  ui_dump "$OUT/$1-after.xml"
-  ui_texts "$OUT/$1-after.xml" >"$OUT/$1-after.txt"
-  shot "$OUT/$1-after.png"
+  ui_dump "$OUT/${prefix}-after.xml"
+  ui_texts "$OUT/${prefix}-after.xml" >"$OUT/${prefix}-after.txt"
+  shot "$OUT/${prefix}-after.png"
+  if [ -n "$before_back" ]; then
+    "$before_back"
+  fi
   fg_guard && A shell input keyevent BACK
   sleep 1
 }
