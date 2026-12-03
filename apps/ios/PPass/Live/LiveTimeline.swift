@@ -377,22 +377,38 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return named
     }
 
+    /// 防溢出字节范围校验：`offset >= 0 && length > 0 && offset + length <= totalSize`。
+    static func isValidByteRange(offset: Int64, length: Int64, totalSize: Int64) -> Bool {
+        guard offset >= 0, length > 0, totalSize >= 0 else { return false }
+        let (end, overflow) = offset.addingReportingOverflow(length)
+        return !overflow && end <= totalSize
+    }
+
     /// 提取实况/动态照片的伴随视频文件：
     /// - 优先命中三桶缓存**桶 2**（`.large1440`，决策 D1：动图短片段归桶 2，不抢桶 3），命中即 0 网络返回；
-    /// - `offset == 0`：先查本机 Live Photo 配对视频，否则拉取独立配对 `.MOV` blob 并写入桶 2（或 `shareDir`）；
-    /// - `offset > 0`：通过 Range 能力仅拉取 `[offset, offset + length)` 字节并写入桶 2，绝不整份下载宿主原图；
+    /// - 向调用方交付位于 `shareDir` 的独立隔离副本（`clip-<UUID>.<ext>`），播放或保存期间不受桶 2 LRU / 低空间淘汰影响，
+    ///   且调用方结束后由 `discardShared` 清理临时副本，不删桶 2 缓存、不破坏 PR #2278 保存隔离且 0 泄漏；
+    /// - `offset == 0`：先查本机 Live Photo 配对视频，否则拉取独立配对 `.MOV` blob 并写入桶 2；
+    /// - `offset > 0`：先用防溢出算术校验 `[offset, offset + length)`，通过 Range 能力仅拉取片段字节并写入桶 2，绝不整份下载宿主原图；
     ///   若未注入 Range 能力（如旧调用方/降级场景），回退到隔离 UUID 宿主路径切片提取，不误删静图且清零 `shareDir`。
     func motionClipFile(_ item: TimelineItem) async throws -> URL? {
         guard !item.isVideo, let clip = item.motionClip else { return nil }
         guard Self.isContentHash(clip.blobHash) else { throw Failure.invalidContentHash }
-        let fm = FileManager.default
-
-        // 0. 重复回放 / 保存优先命中桶 2（.large1440），避免重复网络拉取。
-        if let hit = cachedMotionClipInBucket2(clip) {
-            return hit
+        guard clip.offset >= 0, clip.length > 0 else { throw Failure.placeholder }
+        let (_, endOverflow) = clip.offset.addingReportingOverflow(clip.length)
+        guard !endOverflow else { throw Failure.placeholder }
+        if let declaredSize = item.bytes, declaredSize > 0, clip.offset > 0 {
+            guard Self.isValidByteRange(offset: clip.offset, length: clip.length, totalSize: declaredSize) else {
+                throw Failure.placeholder
+            }
         }
-
+        let fm = FileManager.default
         try fm.createDirectory(at: Self.shareDir, withIntermediateDirectories: true)
+
+        // 0. 重复回放 / 保存优先命中桶 2（.large1440），加短暂键保护拷贝到独立隔离副本后交付。
+        if let isolatedCopy = copyCachedMotionClipFromBucket2(clip) {
+            return isolatedCopy
+        }
 
         if clip.offset == 0 {
             let clipItem = TimelineItem(
@@ -429,9 +445,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                 throw error
             }
             let ext = Self.fileExtension(of: raw, isVideo: true)
-            if let cachedURL = storeMotionClipFileInBucket2(from: raw, clip: clip, ext: ext) {
-                return cachedURL
-            }
+            _ = storeMotionClipFileCopyInBucket2(from: raw, clip: clip, ext: ext)
             let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
             try? fm.removeItem(at: named)
             try fm.moveItem(at: raw, to: named)
@@ -439,14 +453,13 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         }
 
         // 内嵌动态照片（offset > 0，#2265 决策 D1）：优先走 Range 直拉 [offset, offset + length) 写入桶 2，不拉宿主整图。
-        if let fetchRange, let declaredSize = item.bytes, declaredSize >= clip.offset + clip.length {
+        if let fetchRange, let declaredSize = item.bytes,
+           Self.isValidByteRange(offset: clip.offset, length: clip.length, totalSize: declaredSize) {
             let sliceData = try await fetchRange(clip.blobHash, declaredSize, clip.offset, clip.length)
             try Task.checkCancellation()
             guard Int64(sliceData.count) == clip.length else { throw Failure.placeholder }
             let ext = Self.fileExtension(ofHeader: sliceData, isVideo: true)
-            if let cachedURL = storeMotionClipDataInBucket2(sliceData, clip: clip, ext: ext) {
-                return cachedURL
-            }
+            _ = storeMotionClipDataInBucket2(sliceData, clip: clip, ext: ext)
             let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
             try? fm.removeItem(at: named)
             try sliceData.write(to: named, options: .atomic)
@@ -473,48 +486,61 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         return try Self.extractMotionClipSlice(from: containerURL, offset: clip.offset, length: clip.length, into: Self.shareDir)
     }
 
-    private func cachedMotionClipInBucket2(_ clip: LivePhotoMotionClipRef) -> URL? {
+    /// 命中桶 2 时在短保护期内拷贝为调用方自持的 `shareDir` 独立副本，防止后续 LRU / 低空间淘汰删除在播或在存文件。
+    private func copyCachedMotionClipFromBucket2(_ clip: LivePhotoMotionClipRef) -> URL? {
         guard let diskCache else { return nil }
+        let fm = FileManager.default
         for ext in ["mp4", "mov"] {
             let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
-            if let url = diskCache.existingFileURL(bucket: .large1440, key: key) {
-                let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
-                if size == clip.length {
-                    return url
-                }
+            diskCache.protect(prefix: key)
+            defer { diskCache.unprotect(prefix: key) }
+            guard let url = diskCache.existingFileURL(bucket: .large1440, key: key) else { continue }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+            guard size == clip.length else { continue }
+            let copyURL = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+            try? fm.removeItem(at: copyURL)
+            do {
+                try fm.copyItem(at: url, to: copyURL)
+                return copyURL
+            } catch {
+                try? fm.removeItem(at: copyURL)
             }
         }
         return nil
     }
 
-    private func storeMotionClipDataInBucket2(_ data: Data, clip: LivePhotoMotionClipRef, ext: String) -> URL? {
-        guard let diskCache else { return nil }
+    @discardableResult
+    private func storeMotionClipDataInBucket2(_ data: Data, clip: LivePhotoMotionClipRef, ext: String) -> Bool {
+        guard let diskCache else { return false }
         let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
-        guard diskCache.write(bucket: .large1440, key: key, data: data) else { return nil }
-        return diskCache.existingFileURL(bucket: .large1440, key: key)
+        return diskCache.write(bucket: .large1440, key: key, data: data)
     }
 
-    private func storeMotionClipFileInBucket2(from tempURL: URL, clip: LivePhotoMotionClipRef, ext: String) -> URL? {
-        guard let diskCache else { return nil }
+    @discardableResult
+    private func storeMotionClipFileCopyInBucket2(from tempURL: URL, clip: LivePhotoMotionClipRef, ext: String) -> Bool {
+        guard let diskCache else { return false }
         let size = (try? tempURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-        guard size > 0, size <= diskCache.quota.limit(for: .large1440) else { return nil }
+        guard size > 0, size <= diskCache.quota.limit(for: .large1440) else { return false }
         let key = VideoSegmentCacheKey.motionClipKey(hash: clip.blobHash, offset: clip.offset, length: clip.length, ext: ext)
-        guard let dest = diskCache.fileURLForExternalWrite(bucket: .large1440, key: key) else { return nil }
+        guard let dest = diskCache.fileURLForExternalWrite(bucket: .large1440, key: key) else { return false }
         let fm = FileManager.default
+        let staging = dest.deletingLastPathComponent().appendingPathComponent(".tmp-\(UUID().uuidString)")
         do {
+            try fm.copyItem(at: tempURL, to: staging)
             if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
-            try fm.moveItem(at: tempURL, to: dest)
-            guard diskCache.registerExternalWrite(bucket: .large1440, key: key) else { return nil }
-            return diskCache.existingFileURL(bucket: .large1440, key: key) ?? dest
+            try fm.moveItem(at: staging, to: dest)
+            return diskCache.registerExternalWrite(bucket: .large1440, key: key)
         } catch {
-            return nil
+            try? fm.removeItem(at: staging)
+            return false
         }
     }
 
     static func extractMotionClipSlice(from sourceURL: URL, offset: Int64, length: Int64, into dir: URL) throws -> URL? {
         guard offset >= 0, length > 0 else { return nil }
         let values = try sourceURL.resourceValues(forKeys: [.fileSizeKey])
-        guard let fileSize = values.fileSize.map(Int64.init), offset + length <= fileSize else {
+        guard let fileSize = values.fileSize.map(Int64.init),
+              isValidByteRange(offset: offset, length: length, totalSize: fileSize) else {
             return nil
         }
         let fm = FileManager.default

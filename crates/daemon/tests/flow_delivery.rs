@@ -3570,3 +3570,149 @@ async fn flow_offer_companion_live_photo_pairs_fresh_and_dedup_hit_without_dupli
         "companion MOV dedup hit must not write a second MOV copy on disk"
     );
 }
+
+/// #2264：daemon 重启恢复回归测试（`COMPANION_DIFFERENT_STEM.MOV`）。
+/// 持久化 active `FlowGrant`（含 `pair_role` / `pair_kind` / `pair_primary_hash`）后重启 `FlowDelivery`，
+/// 通过 `status()` 走 `resume_request(&grant)` 拉取并入库，验证不依赖文件名词干也能恢复 `asset_pair`。
+#[tokio::test(flavor = "multi_thread")]
+async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_daemon_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let provider_transport =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+        .await
+        .unwrap();
+    provider_blobs.serve();
+    let provider_blobs = Arc::new(provider_blobs);
+
+    let still_bytes = {
+        let mut buf = Vec::new();
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb([11, 22, 33]));
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut buf),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        buf
+    };
+    let mov_bytes = b"\x00\x00\x00\x14ftypqt  MOV_RESTART_BODY".to_vec();
+
+    let still_src = root.path().join("IMG_PRIMARY_999.JPG");
+    let mov_src = root.path().join("COMPANION_DIFFERENT_STEM.MOV");
+    std::fs::write(&still_src, &still_bytes).unwrap();
+    std::fs::write(&mov_src, &mov_bytes).unwrap();
+    let hash_still = *blake3::hash(&still_bytes).as_bytes();
+    let hash_mov = *blake3::hash(&mov_bytes).as_bytes();
+    provider_blobs.import(hash_still, &still_src).await.unwrap();
+    provider_blobs.import(hash_mov, &mov_src).await.unwrap();
+    let db = paired_db("epoch-2264-restart", provider_transport.node_id()).await;
+    let ticket_still = provider_transport.local_addr().to_string();
+    let ticket_mov = ticket_still.clone();
+
+    // 第一阶段（重启前）：主图完成入库；companion 的 active FlowGrant 已落盘（模拟拉取前崩溃）。
+    let receiver_transport_1 =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs_1 = Arc::new(
+        Blobs::open(&receiver_transport_1, &root.path().join("receiver-store-1"))
+            .await
+            .unwrap(),
+    );
+    let delivery_1 = FlowDelivery::new(db.clone(), receiver_blobs_1, root.path());
+
+    let mut req_still = request(
+        "epoch-2264-restart",
+        "lease-still",
+        hash_still,
+        ticket_still,
+    );
+    req_still.queue_sequence = 301;
+    req_still.file_name = "IMG_PRIMARY_999.JPG".into();
+    req_still.media_type = "image/jpeg".into();
+    delivery_1
+        .offer(provider_transport.node_id(), &req_still)
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let reply = delivery_1
+            .status(
+                provider_transport.node_id(),
+                &tuple_ref("epoch-2264-restart", "lease-still", 301),
+            )
+            .await
+            .unwrap();
+        if reply.state == "completed" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let companion_seq = (1i64 << 46) + 99;
+    let primary_hex = blake3::Hash::from_bytes(hash_still).to_hex().to_string();
+    db.upsert_flow_grant(&storage::FlowGrant {
+        node_id: provider_transport.node_id().0.to_vec(),
+        queue_sequence: companion_seq,
+        pairing_id: "epoch-2264-restart".into(),
+        lease_token: "companion-99".into(),
+        content_hash: hash_mov.to_vec(),
+        file_name: "COMPANION_DIFFERENT_STEM.MOV".into(),
+        media_type: "video/quicktime".into(),
+        provider: ticket_mov,
+        state: storage::FlowGrantState::Active,
+        receipt_id: None,
+        source: "auto".into(),
+        pair_group_id: Some("group-restart-99".into()),
+        pair_role: Some("companion".into()),
+        pair_kind: Some("live_photo".into()),
+        pair_primary_hash: Some(primary_hex),
+    })
+    .await
+    .unwrap();
+    drop(delivery_1);
+
+    // 第二阶段（模拟 daemon 重启后的全新 FlowDelivery 实例，内存无任何原始 offer）：
+    // 手机轮询 status() 触发 resume_request(&grant) 重建拉取并入库，必须恢复配对关系。
+    let receiver_transport_2 =
+        IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+            .await
+            .unwrap();
+    let receiver_blobs_2 = Arc::new(
+        Blobs::open(&receiver_transport_2, &root.path().join("receiver-store-2"))
+            .await
+            .unwrap(),
+    );
+    let restarted_delivery = FlowDelivery::new(db.clone(), receiver_blobs_2, root.path());
+    let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let reply = restarted_delivery
+            .status(
+                provider_transport.node_id(),
+                &tuple_ref("epoch-2264-restart", "companion-99", companion_seq as u64),
+            )
+            .await
+            .unwrap();
+        if reply.state == "completed" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < restart_deadline,
+            "restarted companion grant never completed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let restored_pair = db
+        .get_pair_by_primary(&hash_still)
+        .await
+        .unwrap()
+        .expect("daemon restart via resume_request(&grant) must restore asset_pair even with different filename stem");
+    assert_eq!(restored_pair.companion_hash, hash_mov);
+    assert_eq!(restored_pair.pair_kind, storage::PairKind::LivePhoto);
+    assert_eq!(restored_pair.pair_id, "group-restart-99");
+}

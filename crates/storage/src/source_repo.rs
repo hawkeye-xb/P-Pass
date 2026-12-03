@@ -243,22 +243,9 @@ impl Db {
 
     /// 幂等写入或更新一条 Live Photo / Motion Photo 配对关系。
     pub async fn upsert_asset_pair(&self, pair: &AssetPair) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO asset_pair (
-                 pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(primary_hash, companion_hash) DO UPDATE
-               SET pair_kind = excluded.pair_kind,
-                   src_device = excluded.src_device",
-        )
-        .bind(&pair.pair_id)
-        .bind(pair.pair_kind.as_str())
-        .bind(&pair.primary_hash)
-        .bind(&pair.companion_hash)
-        .bind(&pair.src_device)
-        .bind(pair.created_at)
-        .execute(self.pool())
-        .await?;
+        let mut tx = self.begin_immediate().await?;
+        let _ = upsert_asset_pair_tx(&mut tx, pair).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -521,6 +508,42 @@ impl Db {
 
         Ok(out)
     }
+}
+
+/// 在调用方持有的写事务内幂等写入或更新 `asset_pair`（供去重快路单事务原子绑定）。
+/// 返回 `Ok(true)` 表示本次事务新增或变更了配对关系。
+pub(crate) async fn upsert_asset_pair_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    pair: &AssetPair,
+) -> Result<bool> {
+    let existing: Option<(String,)> = sqlx::query_as(
+        "SELECT pair_kind FROM asset_pair WHERE primary_hash = ?1 AND companion_hash = ?2 LIMIT 1",
+    )
+    .bind(&pair.primary_hash)
+    .bind(&pair.companion_hash)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let already_same = existing
+        .as_ref()
+        .is_some_and(|(kind,)| kind == pair.pair_kind.as_str());
+
+    sqlx::query(
+        "INSERT INTO asset_pair (
+             pair_id, pair_kind, primary_hash, companion_hash, src_device, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(primary_hash, companion_hash) DO UPDATE
+           SET pair_kind = excluded.pair_kind,
+               src_device = excluded.src_device",
+    )
+    .bind(&pair.pair_id)
+    .bind(pair.pair_kind.as_str())
+    .bind(&pair.primary_hash)
+    .bind(&pair.companion_hash)
+    .bind(&pair.src_device)
+    .bind(pair.created_at)
+    .execute(&mut **tx)
+    .await?;
+    Ok(!already_same)
 }
 
 pub(crate) async fn record_source_delivery_tx(

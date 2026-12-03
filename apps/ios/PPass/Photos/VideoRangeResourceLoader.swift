@@ -213,9 +213,15 @@ final class ByteRangeLoopbackSession: NSObject, VideoRangeStreamSession, AVAsset
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
         let key = ObjectIdentifier(loadingRequest)
-        let task = lock.withLock { tasks.removeValue(forKey: key) }
+        let (task, remainingEmpty): (Task<Void, Never>?, Bool) = lock.withLock {
+            let removed = tasks.removeValue(forKey: key)
+            return (removed, tasks.isEmpty)
+        }
         task?.cancel()
-        reader.cancel()
+        // 仅当会话内不再有其他并发加载请求时才广播 reader.cancel()，避免取消单条请求时误杀同会话其余并发分片读取。
+        if remainingEmpty {
+            reader.cancel()
+        }
     }
 
     func cancelInFlight() {

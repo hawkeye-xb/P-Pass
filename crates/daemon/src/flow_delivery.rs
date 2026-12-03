@@ -1192,23 +1192,12 @@ impl FlowDelivery {
         let source_hint = source_hint_for_grant(grant, source_album);
         match self
             .ingestor
-            .complete_duplicate_flow_grant(grant, &receipt_id, &source_hint)
+            .complete_duplicate_flow_grant_with_pair(grant, &receipt_id, &source_hint, pair_hint)
             .await
             .map_err(|e| self.ingest_failure(&e))?
         {
-            storage::FlowDuplicateCompleteOutcome::Completed { .. } => {
-                if let (Some(hint), Some(hash)) = (pair_hint, array32(&grant.content_hash)) {
-                    let _ = self
-                        .ingestor
-                        .record_duplicate_source_with_pair(
-                            &hash,
-                            &grant.node_id,
-                            &grant.file_name,
-                            &source_hint,
-                            Some(hint),
-                        )
-                        .await
-                        .map_err(|e| self.ingest_failure(&e))?;
+            storage::FlowDuplicateCompleteOutcome::Completed { pair_changed, .. } => {
+                if pair_changed {
                     if let Some(throttle) = &self.throttle {
                         throttle.signal();
                     }
@@ -1939,6 +1928,11 @@ impl FlowDelivery {
             receipt_id: None,
             // #1272: recorded as the phone reported it; an old phone reports nothing → auto.
             source: request.source.as_str().into(),
+            // #2264: persist optional companion pair metadata so daemon restart respawn restores pairing.
+            pair_group_id: request.pair_group_id.clone(),
+            pair_role: request.pair_role.clone(),
+            pair_kind: request.pair_kind.clone(),
+            pair_primary_hash: request.pair_primary_hash.clone(),
         })
     }
 
@@ -2155,6 +2149,10 @@ fn resume_request(grant: &FlowGrant) -> FlowFetchRequest {
         // Only the offer-time precheck reads it; a respawn is past that.
         size_bytes: 0,
         source: proto::FlowItemSource::from_wire(&grant.source),
+        pair_group_id: grant.pair_group_id.clone(),
+        pair_role: grant.pair_role.clone(),
+        pair_kind: grant.pair_kind.clone(),
+        pair_primary_hash: grant.pair_primary_hash.clone(),
         ..Default::default()
     }
 }

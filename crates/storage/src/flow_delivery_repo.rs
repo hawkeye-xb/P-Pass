@@ -29,6 +29,11 @@ pub struct FlowGrant {
     pub receipt_id: Option<String>,
     /// #1272: `"auto"`（自动备份）或 `"picked"`（手机上手动挑选）。手机不报时是 `"auto"`。
     pub source: String,
+    /// #2264: 可选伴随配对元数据（随 grant 持久化，确保 daemon 重启后 `resume_request` 无损恢复配对）。
+    pub pair_group_id: Option<String>,
+    pub pair_role: Option<String>,
+    pub pair_kind: Option<String>,
+    pub pair_primary_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,12 +70,15 @@ pub struct FlowReceipt {
     pub content_hash: Vec<u8>,
 }
 
-/// 去重快路在单事务内完成交付记录并写入 `asset_source` 的三态结果（#2149）。
+/// 去重快路在单事务内完成交付记录并写入 `asset_source`（及可选 `asset_pair`）的三态结果（#2149 / #2264）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowDuplicateCompleteOutcome {
-    /// 已在同一事务内将 `flow_delivery` 置为 `completed` 并记录 `asset_source`（及可选来源相册）。
-    Completed { albums_changed: bool },
-    /// `flow_delivery` 已不在 `active` 状态（输给并发 cancel/完成），未写入任何 `asset_source`。
+    /// 已在同一事务内将 `flow_delivery` 置为 `completed` 并记录 `asset_source`（及可选来源相册 / `asset_pair`）。
+    Completed {
+        albums_changed: bool,
+        pair_changed: bool,
+    },
+    /// `flow_delivery` 已不在 `active` 状态（输给并发 cancel/完成），未写入任何 `asset_source` 或 `asset_pair`。
     GrantNotActive,
     /// `content_hash`（及其 `asset_alias` 指向的新哈希）在 `asset` 表中已不存在，事务未提交，`grant` 保持原状。
     AssetMissing,
@@ -96,7 +104,8 @@ pub async fn completed_picked_count_at(path: &std::path::Path) -> Option<i64> {
 
 /// 读出交付记录时 join 配对记录取回设备 NodeId。
 const GRANT_SELECT: &str = "SELECT p.node_id, f.queue_sequence, f.pairing_id, f.lease_token,
-            f.content_hash, f.file_name, f.media_type, f.provider, f.state, f.receipt_id, f.source
+            f.content_hash, f.file_name, f.media_type, f.provider, f.state, f.receipt_id, f.source,
+            f.pair_group_id, f.pair_role, f.pair_kind, f.pair_primary_hash
      FROM flow_delivery f JOIN pairing p ON p.id = f.pairing_id";
 
 impl Db {
@@ -114,8 +123,9 @@ impl Db {
     pub async fn upsert_flow_grant_at(&self, grant: &FlowGrant, now_ms: i64) -> Result<()> {
         sqlx::query(
             "INSERT INTO flow_delivery
-                (pairing_id, queue_sequence, lease_token, content_hash, file_name, media_type, provider, state, receipt_id, last_resumed_ms, source)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                (pairing_id, queue_sequence, lease_token, content_hash, file_name, media_type, provider, state, receipt_id, last_resumed_ms, source,
+                 pair_group_id, pair_role, pair_kind, pair_primary_hash)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(pairing_id, queue_sequence) DO UPDATE SET
                 lease_token = excluded.lease_token,
                 content_hash = excluded.content_hash,
@@ -125,7 +135,11 @@ impl Db {
                 state = excluded.state,
                 receipt_id = NULL,
                 last_resumed_ms = excluded.last_resumed_ms,
-                source = excluded.source
+                source = excluded.source,
+                pair_group_id = excluded.pair_group_id,
+                pair_role = excluded.pair_role,
+                pair_kind = excluded.pair_kind,
+                pair_primary_hash = excluded.pair_primary_hash
              WHERE flow_delivery.state != 'completed'",
         )
         .bind(&grant.pairing_id)
@@ -138,6 +152,10 @@ impl Db {
         .bind(grant.state.as_str())
         .bind(now_ms)
         .bind(&grant.source)
+        .bind(&grant.pair_group_id)
+        .bind(&grant.pair_role)
+        .bind(&grant.pair_kind)
+        .bind(&grant.pair_primary_hash)
         .execute(self.pool())
         .await?;
         Ok(())
@@ -276,12 +294,7 @@ impl Db {
         Ok(result.rows_affected() == 1)
     }
 
-    /// 去重快路（NET-20 / #2149）单事务完成：
-    /// 1. 在同一写事务内确认 `grant.content_hash`（或 `asset_alias` 替换后的目标资产）仍在 `asset` 表；
-    ///    若资产已被并发删除，不改写 `flow_delivery`、返回 [`FlowDuplicateCompleteOutcome::AssetMissing`]；
-    /// 2. 在同一写事务内将 `state = 'active'` 跃迁为 `'completed'`；若已被取消/完成则返回
-    ///    [`FlowDuplicateCompleteOutcome::GrantNotActive`] 且不触碰 `asset_source`；
-    /// 3. 在同一写事务内把本次设备交图写入 `asset_source`（及可选来源相册），杜绝回执与来源账本脱节。
+    /// 去重快路（NET-20 / #2149 / #2264）单事务完成（无配对写入的兼容入口）。
     pub async fn complete_flow_grant_with_source(
         &self,
         grant: &FlowGrant,
@@ -289,6 +302,36 @@ impl Db {
         file_name: &str,
         source_kind: &str,
         source_album: Option<String>,
+        now_ms: i64,
+    ) -> Result<FlowDuplicateCompleteOutcome> {
+        self.complete_flow_grant_with_source_and_pair(
+            grant,
+            receipt_id,
+            file_name,
+            source_kind,
+            source_album,
+            None,
+            now_ms,
+        )
+        .await
+    }
+
+    /// 去重快路（NET-20 / #2149 / #2264）单事务完成：
+    /// 1. 在同一写事务内确认 `grant.content_hash`（或 `asset_alias` 替换后的目标资产）仍在 `asset` 表；
+    ///    若资产已被并发删除，不改写 `flow_delivery`、返回 [`FlowDuplicateCompleteOutcome::AssetMissing`]；
+    /// 2. 在同一写事务内将 `state = 'active'` 跃迁为 `'completed'`；若已被取消/完成则返回
+    ///    [`FlowDuplicateCompleteOutcome::GrantNotActive`] 且不触碰 `asset_source` / `asset_pair`；
+    /// 3. 在同一写事务内把本次设备交图写入 `asset_source`（及可选来源相册），并在携带 `pair` 时同事务写入 `asset_pair`；
+    ///    任意写入失败整笔事务回滚，`flow_delivery` 保持 `active` 可安全重试，杜绝「回执已成但配对缺失」。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_flow_grant_with_source_and_pair(
+        &self,
+        grant: &FlowGrant,
+        receipt_id: &str,
+        file_name: &str,
+        source_kind: &str,
+        source_album: Option<String>,
+        pair: Option<&crate::AssetPair>,
         now_ms: i64,
     ) -> Result<FlowDuplicateCompleteOutcome> {
         let mut tx = self.begin_immediate().await?;
@@ -351,8 +394,16 @@ impl Db {
         )
         .await?;
 
+        let pair_changed = match pair {
+            Some(p) => crate::source_repo::upsert_asset_pair_tx(&mut tx, p).await?,
+            None => false,
+        };
+
         tx.commit().await?;
-        Ok(FlowDuplicateCompleteOutcome::Completed { albums_changed })
+        Ok(FlowDuplicateCompleteOutcome::Completed {
+            albums_changed,
+            pair_changed,
+        })
     }
 
     /// The receipt adapter reads only completed rows; active/cancelled work
@@ -403,6 +454,10 @@ fn flow_grant_from_row(row: sqlx::sqlite::SqliteRow) -> FlowGrant {
         state: FlowGrantState::from_db(row.get::<String, _>("state").as_str()),
         receipt_id: row.get("receipt_id"),
         source: row.get("source"),
+        pair_group_id: row.get("pair_group_id"),
+        pair_role: row.get("pair_role"),
+        pair_kind: row.get("pair_kind"),
+        pair_primary_hash: row.get("pair_primary_hash"),
     }
 }
 
@@ -442,6 +497,10 @@ mod tests {
             state,
             receipt_id: None,
             source: "auto".into(),
+            pair_group_id: None,
+            pair_role: None,
+            pair_kind: None,
+            pair_primary_hash: None,
         }
     }
 
@@ -744,7 +803,8 @@ mod tests {
             .await
             .unwrap(),
             FlowDuplicateCompleteOutcome::Completed {
-                albums_changed: true
+                albums_changed: true,
+                pair_changed: false,
             }
         );
         assert_eq!(
@@ -759,5 +819,158 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].src_device, vec![9; 32]);
         assert_eq!(sources[0].source_album.as_deref(), Some("Trip"));
+    }
+
+    /// #2264：去重快路同事务原子写入 `asset_pair`（失败回滚保 `active` 可重试；成功则回执与配对同事务落地），
+    /// 且 `FlowGrant` 完整持久化/还原 `pair_*` 字段。
+    #[tokio::test]
+    async fn complete_flow_grant_with_pair_is_atomic_and_grant_persists_pair_fields() {
+        use super::FlowDuplicateCompleteOutcome;
+        use crate::{Asset, AssetPair, PairKind};
+
+        let db = paired_db("pairing").await;
+        let primary_hash = vec![0xA1; 32];
+        let companion_hash = vec![0xB2; 32];
+        let missing_primary_hash = vec![0xCC; 32];
+
+        db.insert_asset(&Asset {
+            hash: primary_hash.clone(),
+            rel_path: "originals/dev/IMG_1.HEIC".into(),
+            media_type: "image/heic".into(),
+            bytes: 2048,
+            taken_at: Some(100),
+            width: Some(4032),
+            height: Some(3024),
+            src_device: vec![9; 32],
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+        db.insert_asset(&Asset {
+            hash: companion_hash.clone(),
+            rel_path: "originals/dev/EXISTING_CLIP.MOV".into(),
+            media_type: "video/quicktime".into(),
+            bytes: 4096,
+            taken_at: Some(100),
+            width: None,
+            height: None,
+            src_device: vec![9; 32],
+            added_at: 101,
+            thumb_state: 0,
+            duration_ms: Some(1500),
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+
+        let mut g = grant(0xB2, FlowGrantState::Active, 42);
+        g.file_name = "DIFFERENT_STEM.MOV".into();
+        g.media_type = "video/quicktime".into();
+        g.pair_group_id = Some("group-42".into());
+        g.pair_role = Some("companion".into());
+        g.pair_kind = Some("live_photo".into());
+        g.pair_primary_hash = Some("a1".repeat(32));
+        db.upsert_flow_grant(&g).await.unwrap();
+
+        let reloaded = db
+            .flow_grant(&[9; 32], "pairing", 42)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.pair_group_id.as_deref(), Some("group-42"));
+        assert_eq!(reloaded.pair_role.as_deref(), Some("companion"));
+        assert_eq!(reloaded.pair_kind.as_deref(), Some("live_photo"));
+        assert_eq!(reloaded.pair_primary_hash, Some("a1".repeat(32)));
+
+        // 反证：若 pair 引用不存在的主图哈希（触发外键约束失败），整笔事务回滚：
+        // flow_delivery 必须保持 active，不得出现「grant 已 completed 但 asset_pair 缺失」。
+        let bad_pair = AssetPair {
+            pair_id: "live:bad".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: missing_primary_hash,
+            companion_hash: companion_hash.clone(),
+            src_device: vec![9; 32],
+            created_at: 2000,
+        };
+        assert!(
+            db.complete_flow_grant_with_source_and_pair(
+                &g,
+                "rcpt-bad",
+                "DIFFERENT_STEM.MOV",
+                "library",
+                None,
+                Some(&bad_pair),
+                2000,
+            )
+            .await
+            .is_err(),
+            "asset_pair 写入失败必须触发事务报错"
+        );
+        let after_err = db
+            .flow_grant(&[9; 32], "pairing", 42)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after_err.state,
+            FlowGrantState::Active,
+            "失败回滚后 grant 必须保持 active 以便重试"
+        );
+        assert!(db
+            .flow_receipt(&[9; 32], "pairing", 42)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .list_asset_sources(&companion_hash)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 正证：合法 pair 在同一事务内把 grant 置为 completed、登记 asset_source 并写入 asset_pair。
+        let ok_pair = AssetPair {
+            pair_id: "live:ok".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: primary_hash.clone(),
+            companion_hash: companion_hash.clone(),
+            src_device: vec![9; 32],
+            created_at: 2001,
+        };
+        assert_eq!(
+            db.complete_flow_grant_with_source_and_pair(
+                &g,
+                "rcpt-ok-42",
+                "DIFFERENT_STEM.MOV",
+                "library",
+                None,
+                Some(&ok_pair),
+                2001,
+            )
+            .await
+            .unwrap(),
+            FlowDuplicateCompleteOutcome::Completed {
+                albums_changed: false,
+                pair_changed: true,
+            }
+        );
+        assert_eq!(
+            db.flow_receipt(&[9; 32], "pairing", 42)
+                .await
+                .unwrap()
+                .unwrap()
+                .receipt_id,
+            "rcpt-ok-42"
+        );
+        let stored_pair = db
+            .get_pair_by_primary(&primary_hash)
+            .await
+            .unwrap()
+            .expect("asset_pair must be written atomically");
+        assert_eq!(stored_pair.companion_hash, companion_hash);
     }
 }

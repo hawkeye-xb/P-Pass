@@ -225,6 +225,10 @@ fn grant(d: &Desk) -> FlowGrant {
         state: FlowGrantState::Active,
         receipt_id: None,
         source: "auto".into(),
+        pair_group_id: None,
+        pair_role: None,
+        pair_kind: None,
+        pair_primary_hash: None,
     }
 }
 

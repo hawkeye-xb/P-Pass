@@ -14,7 +14,9 @@ use storage::{Asset, AssetPair, AssetSource, AuditEntry, Db, PairKind};
 use time::OffsetDateTime;
 
 use crate::{
-    albums_snapshot::{sync_albums_snapshot, sync_albums_snapshot_if_behind},
+    albums_snapshot::{
+        sync_albums_snapshot, sync_albums_snapshot_if_behind, sync_albums_snapshot_preserving_pairs,
+    },
     dedup, motion, IndexError, Result,
 };
 
@@ -274,15 +276,28 @@ impl Ingestor {
         Ok(true)
     }
 
-    /// Flow 去重快路（NET-20 / #2149）单事务完成与来源登记：
-    /// 1. 复核磁盘物理原图仍在；若在 `has_durable_copy` 后已被外部删除则返回 `AssetMissing`（不标完成，供调用方回退拉取）；
-    /// 2. 在单个 SQLite 写事务内同时完成 `flow_delivery` 状态跃迁与 `asset_source`（及来源相册）写入；
-    /// 3. 提交后同步或追平 `.ppf/albums.json`。
+    /// Flow 去重快路（NET-20 / #2149）单事务完成与来源登记（无显式配对线索）。
     pub async fn complete_duplicate_flow_grant(
         &self,
         grant: &storage::FlowGrant,
         receipt_id: &str,
         hint: &SourceHint,
+    ) -> Result<storage::FlowDuplicateCompleteOutcome> {
+        self.complete_duplicate_flow_grant_with_pair(grant, receipt_id, hint, None)
+            .await
+    }
+
+    /// Flow 去重快路（NET-20 / #2149 / #2264）单事务完成与来源/配对登记：
+    /// 1. 复核磁盘物理原图仍在；若在 `has_durable_copy` 后已被外部删除则返回 `AssetMissing`（不标完成，供调用方回退拉取）；
+    /// 2. 在单个 SQLite 写事务内同时完成 `flow_delivery` 状态跃迁、`asset_source`（及来源相册）与可选 `asset_pair` 写入，
+    ///    杜绝「grant 已标 `completed` 但 `asset_pair` 缺失」；
+    /// 3. 提交后同步或追平 `.ppf/albums.json`。
+    pub async fn complete_duplicate_flow_grant_with_pair(
+        &self,
+        grant: &storage::FlowGrant,
+        receipt_id: &str,
+        hint: &SourceHint,
+        pair_hint: Option<&PairHint>,
     ) -> Result<storage::FlowDuplicateCompleteOutcome> {
         let Ok(hash) = <[u8; 32]>::try_from(grant.content_hash.as_slice()) else {
             return Ok(storage::FlowDuplicateCompleteOutcome::AssetMissing);
@@ -290,6 +305,34 @@ impl Ingestor {
         if !self.has_durable_copy(&hash).await? {
             return Ok(storage::FlowDuplicateCompleteOutcome::AssetMissing);
         }
+        let now_ms = unix_ms_now();
+        let resolved_pair = match pair_hint {
+            Some(ph) => match (
+                self.resolve_peer_hash(&hash).await?,
+                self.resolve_peer_hash(&ph.peer_hash).await?,
+            ) {
+                (Some(self_hash), Some(peer_hash)) => {
+                    let (primary_hash, companion_hash) = if ph.self_is_companion {
+                        (peer_hash, self_hash)
+                    } else {
+                        (self_hash, peer_hash)
+                    };
+                    let pair_id = ph.pair_id.clone().unwrap_or_else(|| {
+                        motion::deterministic_live_pair_id(&primary_hash, &companion_hash)
+                    });
+                    Some(AssetPair {
+                        pair_id,
+                        pair_kind: ph.pair_kind,
+                        primary_hash,
+                        companion_hash,
+                        src_device: grant.node_id.clone(),
+                        created_at: now_ms,
+                    })
+                }
+                _ => None,
+            },
+            None => None,
+        };
         let clean_name = sanitize_file_name(&grant.file_name);
         let kind = hint
             .source_kind
@@ -299,18 +342,25 @@ impl Ingestor {
             .unwrap_or("library");
         let outcome = self
             .db
-            .complete_flow_grant_with_source(
+            .complete_flow_grant_with_source_and_pair(
                 grant,
                 receipt_id,
                 &clean_name,
                 kind,
                 hint.source_album.clone(),
-                unix_ms_now(),
+                resolved_pair.as_ref(),
+                now_ms,
             )
             .await?;
-        if let storage::FlowDuplicateCompleteOutcome::Completed { albums_changed } = outcome {
+        if let storage::FlowDuplicateCompleteOutcome::Completed {
+            albums_changed,
+            pair_changed,
+        } = outcome
+        {
             if albums_changed {
                 sync_albums_snapshot(&self.db, &self.library_root).await?;
+            } else if pair_changed {
+                sync_albums_snapshot_preserving_pairs(&self.db, &self.library_root).await?;
             } else {
                 sync_albums_snapshot_if_behind(&self.db, &self.library_root).await?;
             }

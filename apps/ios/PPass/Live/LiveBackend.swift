@@ -295,6 +295,7 @@ final class LiveBackend: @unchecked Sendable {
             blobProvider: FfiBlobProvider(provider: provider),
             desktop: desktop,
             currentPairingId: pairingId,
+            isEngineBusy: { window.isHeld() },
             pairingLoss: pairingLoss,
             logger: logger
         )
@@ -317,6 +318,8 @@ final class LiveBackend: @unchecked Sendable {
                     hasPhotoAccess: level == .full || level == .limited
                 )
             },
+            isForegroundProvider: { window.isAppActive },
+            currentPairingId: pairingId,
             livePhotoChecker: PhotoKitLivePhotoChecker(),
             sourceAlbumResolver: { order in
                 sourceAlbumResolver.resolve(source: nil, bucketId: order.bucketId)
@@ -720,7 +723,14 @@ final class LiveBackend: @unchecked Sendable {
 
     func start() {
         let parker = providerParker
-        window.observeLease { held in parker.setEngineBusy(held) }
+        let backfill = livePhotoBackfill
+        window.observeLease { held in
+            parker.setEngineBusy(held)
+            if held {
+                // 主图 FlowEngine 获取执行租约时立即中止在途伴随 MOV 回填，避免抢占单租约 NativeProvider。
+                Task { await backfill.cancelForUserStop() }
+            }
+        }
         Task {
             await engine.start()
             await refreshFacts()
@@ -729,7 +739,10 @@ final class LiveBackend: @unchecked Sendable {
 
     func setActive(_ active: Bool) {
         window.setAppActive(active)
-        if !active { Task { [engine] in await engine.onAppBackground() } }
+        if !active {
+            Task { [engine] in await engine.onAppBackground() }
+            Task { [livePhotoBackfill] in await livePhotoBackfill.handleAppDidEnterBackground() }
+        }
         providerParker.setForeground(active)
         // 心跳与实时订阅只在前台跑
         if active { heartbeat.start(); timelineLive.session.start() } else { heartbeat.stop(); timelineLive.session.stop() }
