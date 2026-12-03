@@ -980,7 +980,35 @@ struct VideoCover: View {
     }
 }
 
-/// #156 / #847: 视频播放器状态控制器（强默认静音 + 错误分类 + 防卡死转圈 + 断流/回前台续播 seek）。
+/// #847: 视频轨可解码性探测结果。
+enum VideoTrackCodecSupport: Equatable, Sendable {
+    /// 至少存在一条可解码且可播放的视频轨，或当前素材不含视频轨（如纯音频流）。
+    case supported
+    /// 存在至少一条视频轨，但全部视频轨均不可解码或不可播放（如合法 MP4 容器内的 VP9 / MPEG-2）。
+    case unsupported
+}
+
+/// #847: 异步探测 `AVAsset` 视频轨在当前设备是否可解码/可播放。
+protocol VideoTrackCodecProbing: Sendable {
+    func probeVideoTrackSupport(for asset: AVAsset) async throws -> VideoTrackCodecSupport
+}
+
+struct AVFoundationVideoTrackCodecProbe: VideoTrackCodecProbing {
+    func probeVideoTrackSupport(for asset: AVAsset) async throws -> VideoTrackCodecSupport {
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard !videoTracks.isEmpty else { return .supported }
+        for track in videoTracks {
+            try Task.checkCancellation()
+            let (isDecodable, isPlayable) = try await track.load(.isDecodable, .isPlayable)
+            if isDecodable && isPlayable {
+                return .supported
+            }
+        }
+        return .unsupported
+    }
+}
+
+/// #156 / #847: 视频播放器状态控制器（强默认静音 + 错误分类 + 视频轨编码探测 + 防卡死转圈 + 断流/回前台续播 seek）。
 @MainActor
 final class InlineVideoPlayerController: ObservableObject {
     @Published private(set) var player: AVPlayer?
@@ -989,14 +1017,25 @@ final class InlineVideoPlayerController: ObservableObject {
     @Published private(set) var playbackFailure: VideoPlaybackErrorKind?
     private(set) var lastSeekedSeconds: Double?
 
+    private let trackCodecProbe: any VideoTrackCodecProbing
     private var loadedSignature: String?
     private var loadedItemId: String?
     private var loadedStreamGeneration: UInt64 = 0
+    private var isPlaybackActive: Bool = false
     private var pendingSeekSeconds: Double?
     private var statusCancellable: AnyCancellable?
     private var timeControlCancellable: AnyCancellable?
     private var muteCancellable: AnyCancellable?
     private var failedObserver: NSObjectProtocol?
+    private var codecProbeToken: UInt64 = 0
+    private var lastCodecProbeTaskToken: UInt64 = 0
+    private var codecProbeTask: Task<Void, Never>?
+    private weak var probingItem: AVPlayerItem?
+    private weak var verifiedSupportedItem: AVPlayerItem?
+
+    init(trackCodecProbe: any VideoTrackCodecProbing = AVFoundationVideoTrackCodecProbe()) {
+        self.trackCodecProbe = trackCodecProbe
+    }
 
     var currentPlaybackSeconds: Double {
         if let time = player?.currentTime(), time.isValid, !time.isIndefinite, time.seconds.isFinite, time.seconds >= 0 {
@@ -1006,6 +1045,7 @@ final class InlineVideoPlayerController: ObservableObject {
     }
 
     deinit {
+        codecProbeTask?.cancel()
         if let failedObserver {
             NotificationCenter.default.removeObserver(failedObserver)
         }
@@ -1031,7 +1071,11 @@ final class InlineVideoPlayerController: ObservableObject {
             player = p
         }
 
+        isPlaybackActive = active
+
         if itemChanged {
+            cancelCodecProbe()
+            verifiedSupportedItem = nil
             loadedSignature = sig
             loadedItemId = itemId
             loadedStreamGeneration = streamGeneration
@@ -1053,14 +1097,22 @@ final class InlineVideoPlayerController: ObservableObject {
         }
 
         if active {
-            player?.play()
+            if playbackFailure == nil {
+                player?.play()
+                if !itemChanged, let currentItem = player?.currentItem, currentItem.status == .readyToPlay {
+                    startCodecProbeIfNeeded(for: currentItem)
+                }
+            }
         } else {
+            cancelCodecProbe()
             player?.pause()
         }
     }
 
     func handleActiveChange(_ active: Bool) {
+        isPlaybackActive = active
         if !active {
+            cancelCodecProbe()
             player?.pause()
             resetMute()
         } else {
@@ -1068,6 +1120,9 @@ final class InlineVideoPlayerController: ObservableObject {
             resetMute()
             if playbackFailure == nil {
                 player?.play()
+                if let currentItem = player?.currentItem, currentItem.status == .readyToPlay {
+                    startCodecProbeIfNeeded(for: currentItem)
+                }
             }
         }
     }
@@ -1084,18 +1139,125 @@ final class InlineVideoPlayerController: ObservableObject {
     }
 
     func pause() {
+        isPlaybackActive = false
+        cancelCodecProbe()
         player?.pause()
         resetMute()
     }
 
     func pauseForBackground() {
+        isPlaybackActive = false
+        cancelCodecProbe()
         player?.pause()
+    }
+
+    func handleDidBecomeActive(isPageActive: Bool) {
+        isPlaybackActive = isPageActive
+        guard isPageActive, playbackFailure == nil,
+              let currentItem = player?.currentItem, currentItem.status == .readyToPlay else {
+            return
+        }
+        startCodecProbeIfNeeded(for: currentItem)
+    }
+
+    /// 供单测确定性等待在途视频轨编码探测结束（避免 sleep 轮询）。
+    func waitForPendingCodecProbe() async {
+        if let running = codecProbeTask {
+            await running.value
+        }
+    }
+
+    func handleItemStatusChange(_ status: AVPlayerItem.Status, for item: AVPlayerItem) {
+        guard player?.currentItem === item else { return }
+        if status == .failed {
+            handleItemError(item.error)
+        } else if status == .readyToPlay {
+            isBuffering = false
+            if let target = pendingSeekSeconds {
+                pendingSeekSeconds = nil
+                applySeek(to: target)
+            }
+            startCodecProbeIfNeeded(for: item)
+        }
     }
 
     private func applySeek(to seconds: Double) {
         lastSeekedSeconds = seconds
         let target = CMTime(seconds: seconds, preferredTimescale: 600)
         player?.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    private func cancelCodecProbe() {
+        codecProbeToken &+= 1
+        codecProbeTask?.cancel()
+        probingItem = nil
+    }
+
+    private func startCodecProbeIfNeeded(for item: AVPlayerItem) {
+        guard isPlaybackActive,
+              playbackFailure == nil,
+              player?.currentItem === item,
+              verifiedSupportedItem !== item else {
+            return
+        }
+        if probingItem === item, codecProbeTask != nil {
+            return
+        }
+
+        cancelCodecProbe()
+        let token = codecProbeToken
+        let asset = item.asset
+        let probe = trackCodecProbe
+        probingItem = item
+        lastCodecProbeTaskToken = token
+
+        codecProbeTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.lastCodecProbeTaskToken == token {
+                    self.codecProbeTask = nil
+                }
+                if self.codecProbeToken == token {
+                    self.probingItem = nil
+                }
+            }
+            do {
+                let support = try await probe.probeVideoTrackSupport(for: asset)
+                guard !Task.isCancelled,
+                      self.codecProbeToken == token,
+                      self.isPlaybackActive,
+                      self.player?.currentItem === item,
+                      self.playbackFailure == nil else {
+                    return
+                }
+                switch support {
+                case .supported:
+                    self.verifiedSupportedItem = item
+                case .unsupported:
+                    self.markUnsupportedTrackCodec()
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.codecProbeToken == token,
+                      self.isPlaybackActive,
+                      self.player?.currentItem === item,
+                      self.playbackFailure == nil else {
+                    return
+                }
+                if VideoPlaybackErrorClassifier.classify(error) == .unsupportedCodec {
+                    self.markUnsupportedTrackCodec()
+                }
+            }
+        }
+    }
+
+    private func markUnsupportedTrackCodec() {
+        isBuffering = false
+        playbackFailure = .unsupportedCodec
+        player?.pause()
+        AppLog.log("viewer video unsupported track codec")
     }
 
     private func observePlayer(_ p: AVPlayer) {
@@ -1125,16 +1287,7 @@ final class InlineVideoPlayerController: ObservableObject {
         statusCancellable = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in
-                guard let self else { return }
-                if status == .failed {
-                    self.handleItemError(item.error)
-                } else if status == .readyToPlay {
-                    self.isBuffering = false
-                    if let target = self.pendingSeekSeconds {
-                        self.pendingSeekSeconds = nil
-                        self.applySeek(to: target)
-                    }
-                }
+                self?.handleItemStatusChange(status, for: item)
             }
         failedObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime,
@@ -1143,7 +1296,8 @@ final class InlineVideoPlayerController: ObservableObject {
         ) { [weak self] note in
             let err = note.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
             Task { @MainActor [weak self] in
-                self?.handleItemError(err ?? item.error)
+                guard let self, self.player?.currentItem === item else { return }
+                self.handleItemError(err ?? item.error)
             }
         }
     }
@@ -1152,15 +1306,33 @@ final class InlineVideoPlayerController: ObservableObject {
         isBuffering = false
         let kind = VideoPlaybackErrorClassifier.classify(error)
         guard kind != .cancelled else { return }
+        cancelCodecProbe()
         playbackFailure = kind
         player?.pause()
         AppLog.log("viewer video item failed kind=\(kind)")
     }
 }
 
+/// 供布局回归测试读取真实托管渲染出的 `#viewerVideoMuteButton` 全局坐标。
+struct InlineVideoMuteButtonFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
 /// 系统播放器；播放器实例只建一次（直接在 body 里 `AVPlayer(url:)` 会在每次刷新时重建），
 /// 显式使用 `.resizeAspect` 铺满可用画幅，避免竖屏视频被限制在固定横框内。
 struct InlineVideo: View {
+    /// 避让 `AVPlayerViewController` 顶部系统控制栏（左上全屏/隔空播放 + 右上系统音量/静音圆形控件，
+    /// 实测在 390×844 上占顶栏内约 6–52pt 高度），避免控制栏展开时 `#viewerVideoMuteButton` 与系统控件重叠。
+    static let muteButtonTopInset: CGFloat = 68
+
+    static func muteButtonAccessibilityLabel(isMuted: Bool) -> String {
+        L.s(isMuted ? "ios_video_unmute" : "ios_video_mute")
+    }
+
     let url: URL
     var asset: AVURLAsset? = nil
     var itemId: String = ""
@@ -1171,7 +1343,31 @@ struct InlineVideo: View {
     var onRetry: (() -> Void)? = nil
     var onShareOriginal: (() -> Void)? = nil
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var controller = InlineVideoPlayerController()
+    @StateObject private var controller: InlineVideoPlayerController
+
+    init(
+        url: URL,
+        asset: AVURLAsset? = nil,
+        itemId: String = "",
+        active: Bool = true,
+        streamGeneration: UInt64 = 0,
+        resumeAtSeconds: Double? = nil,
+        positionRef: PlaybackPositionRef? = nil,
+        onRetry: (() -> Void)? = nil,
+        onShareOriginal: (() -> Void)? = nil,
+        trackCodecProbe: any VideoTrackCodecProbing = AVFoundationVideoTrackCodecProbe()
+    ) {
+        self.url = url
+        self.asset = asset
+        self.itemId = itemId
+        self.active = active
+        self.streamGeneration = streamGeneration
+        self.resumeAtSeconds = resumeAtSeconds
+        self.positionRef = positionRef
+        self.onRetry = onRetry
+        self.onShareOriginal = onShareOriginal
+        _controller = StateObject(wrappedValue: InlineVideoPlayerController(trackCodecProbe: trackCodecProbe))
+    }
 
     struct StreamPresentationSnapshot: Equatable {
         let url: URL
@@ -1243,9 +1439,14 @@ struct InlineVideo: View {
                         .overlay(Circle().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(key: InlineVideoMuteButtonFrameKey.self, value: geo.frame(in: .global))
+                    }
+                )
                 .padding(.trailing, PPUI.Layout.photosGutter)
-                .padding(.top, 12)
-                .accessibilityLabel(L.s(controller.isMuted ? "ios_video_unmute" : "ios_video_mute"))
+                .padding(.top, Self.muteButtonTopInset)
+                .accessibilityLabel(Self.muteButtonAccessibilityLabel(isMuted: controller.isMuted))
                 .accessibilityIdentifier("viewerVideoMuteButton")
             }
         }
@@ -1268,6 +1469,8 @@ struct InlineVideo: View {
             if phase == .background {
                 _ = positionRef?.currentSeconds()
                 controller.pauseForBackground()
+            } else if phase == .active {
+                controller.handleDidBecomeActive(isPageActive: active)
             }
         }
         .onDisappear {
