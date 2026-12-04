@@ -489,6 +489,7 @@ class Scenario:
         self.sha, self.key = sha, key
         self.jobs: dict = {}
         self.verify_fail: set = set()  # #1187：模拟哪些发版前验证 job 红了
+        self.verify_overrides: dict[str, str] = {}  # #2288：模拟指定 verify-* 的真实结果（如 abandoned / cancelled / skipped）
 
     def release(self, wf: dict, tag: str, jobs=RELEASE_JOBS):
         self.tag = tag
@@ -553,24 +554,33 @@ class Scenario:
                               capture_output=True, text=True).stdout.strip()
 
     def build_result(self, job: str) -> str:
-        """构建 job 不在 dry-run 里跑：#838 之后它跑不跑取决于 plan-builds 的判定。"""
+        """构建 job 不在 dry-run 里跑：#838 之后它跑不跑取决于 plan-builds（以及 ios 的 create-draft / verify-*）判定。"""
         plan = self.jobs.get("plan-builds")
         if job in ("android", "macos-arm64", "windows-x64", "ios") and plan is not None:
-            # #852：跑不跑由 release.yml 里该构建 job 自己的 if: 决定（按 plan-builds 的真实结果求值），
+            # #852 / #2288：跑不跑由 release.yml 里该构建 job 自己的 if: 决定（按真实 needs 求值），
             # 不在这里另写一份规则——job 的步骤换成空表，只看它被不被跳过。
             stub = {**self.wf, "jobs": {job: {**self.wf["jobs"][job], "steps": []}}}
-            needs = {"plan-builds": {"result": plan.result, "outputs": plan.outputs}}
+            needs = {}
+            for n in self.wf["jobs"][job].get("needs") or []:
+                if n in self.jobs:
+                    needs[n] = {"result": self.jobs[n].result, "outputs": self.jobs[n].outputs}
+                elif "uses" in self.wf["jobs"].get(n, {}):
+                    needs[n] = {"result": self.verify_result(n), "outputs": {}}
+                else:
+                    raise SimError(f"{job} needs {n}，dry-run 尚无它的结果")
             return self.runner.run_job(stub, job, github=self.github, inputs=release_inputs(self.tag), secrets={}, needs=needs).result
         return BUILD_RESULTS[job]
 
     def verify_result(self, job: str) -> str:
-        """#1187：发版前验证 job 调用外部 workflow，dry-run 不跑它。跑不跑由它自己的 if: 按
-        plan-builds 的真实结果求值（同 build_result）；跑了就按 self.verify_fail 给结论。"""
+        """#1187 / #2288：发版前验证 job 调用外部 workflow，dry-run 不跑它。跑不跑由它自己的 if: 按
+        plan-builds 的真实结果求值（同 build_result）；跑了就按 self.verify_overrides / self.verify_fail 给结论。"""
         plan = self.jobs["plan-builds"]
         stub = {**self.wf, "jobs": {job: {**{k: v for k, v in self.wf["jobs"][job].items() if k != "uses"},
                                           "runs-on": "ubuntu-latest", "steps": []}}}
         needs = {"plan-builds": {"result": plan.result, "outputs": plan.outputs}}
         r = self.runner.run_job(stub, job, github=self.github, inputs=release_inputs(self.tag), secrets={}, needs=needs).result
+        if job in self.verify_overrides:
+            return self.verify_overrides[job]
         return "failure" if r == "success" and job in self.verify_fail else r
 
     def rebuild_artifacts(self, wf: dict, android_ver: str, desktop_ver: str):
@@ -832,19 +842,34 @@ def test_tag(ck: Check, base: Path, key: dict, pub: Path, rel: dict, mirror: dic
 
 
 def verify_gate(ck: Check, base: Path, key: dict, rel: dict):
-    """#1187：发版前验证任一条红 ⇒ 不建草稿，下游上传与清单定稿都不跑，什么都发不出去。"""
-    print(f"\n== #1187 发版前验证挡发布（正式 tag {FORMAL_TAG}）")
+    """#1187 / #2288：发版前验证任一条失败/取消/abandoned ⇒ 不建草稿，ios (TestFlight) 与全部下游都不跑，什么都发不出去。"""
+    print(f"\n== #1187 / #2288 发版前验证挡发布（正式 tag {FORMAL_TAG}，含 abandoned / cancelled）")
     av, dv = CUR_VERSIONS["android"], CUR_VERSIONS["desktop"]
-    for failing in ("verify-e2e", "verify-android", "verify-rust"):
-        origin, sha = make_origin(base, f"verify-{failing}",
-                                  [(PREV_VERSIONS, {}, [PREV_TAG]), (CUR_VERSIONS, good_notes(), [FORMAL_TAG])])
-        sc = Scenario(base, f"verify-{failing}", origin, sha, key, av, dv, rel)
-        sc.verify_fail = {failing}
+    cur_with_ios = {**CUR_VERSIONS, "ios": "9.8.2"}
+    cases = (
+        ("verify-e2e", "failure"),
+        ("verify-android", "failure"),
+        ("verify-rust", "failure"),
+        ("verify-docs", "failure"),
+        ("verify-desktop", "cancelled"),
+        ("verify-ios", "abandoned"),  # #2288：复现 run 47194592484，iOS 门禁 abandoned 必须阻断
+    )
+    for failing, status in cases:
+        origin, sha = make_origin(base, f"verify-{failing}-{status}",
+                                  [(PREV_VERSIONS, {}, [PREV_TAG]), (cur_with_ios, good_notes(), [FORMAL_TAG])])
+        sc = Scenario(base, f"verify-{failing}-{status}", origin, sha, key, av, dv, rel)
+        sc.verify_overrides = {failing: status}
         jobs = sc.release(rel, FORMAL_TAG)
-        for j in ("create-draft", "upload-android", "upload-macos", "finalize-manifest"):
+        sc.cleanup(rel)
+        for j in ("create-draft", "upload-android", "upload-macos", "upload-windows",
+                  "finalize-manifest", "finalize-manifest-windows", "finalize-ios",
+                  "finalize-notes", "cleanup-test-channel"):
             job_ok(ck, jobs, j, "skipped")
-        ck(sc.meta(FORMAL_TAG) is None, f"{failing} 红 ⇒ 没有建出 Release（连草稿都没有）")
-        ck(sc.tag_commit(FORMAL_TAG) == "", f"#1349：{failing} 红 ⇒ 也没有建出 tag {FORMAL_TAG}（验证先于 tag）")
+        ck(sc.build_result("ios") == "skipped",
+           f"#2288：{failing}={status} ⇒ iOS (TestFlight) 必须跳过（不绕过发版前验证）",
+           f"实际 {sc.build_result('ios')}")
+        ck(sc.meta(FORMAL_TAG) is None, f"{failing}={status} ⇒ 没有建出 Release（连草稿都没有）")
+        ck(sc.tag_commit(FORMAL_TAG) == "", f"#1349：{failing}={status} ⇒ 也没有建出 tag {FORMAL_TAG}（验证先于 tag）")
 
 
 def draft_changelog_gate(ck: Check, base: Path, key: dict, rel: dict):
@@ -967,7 +992,10 @@ def test_per_end(ck: Check, base: Path, key: str, pub: Path, rel: dict):
         # iOS job 不在 dry-run 里跑（要 macOS + ASC 密钥）；它成功后的 finalize-ios 照 release.yml 真跑
         # （写 test-channel/manifest-ios.json），本次判 build 才有（#348）。
         if jobs["plan-builds"].outputs.get("ios") == "build":
-            needs = {"ios": {"result": "success", "outputs": {"uploaded": "yes", "version": v, "build": "1"}}}
+            needs = {
+                "create-draft": {"result": jobs["create-draft"].result, "outputs": jobs["create-draft"].outputs},
+                "ios": {"result": "success", "outputs": {"uploaded": "yes", "version": v, "build": "1"}},
+            }
             r = sc.runner.run_job(sc.wf, "finalize-ios", github=sc.github, inputs=release_inputs(sc.tag), secrets={}, needs=needs)
             jobs["finalize-ios"] = r
             job_ok(ck, jobs, "finalize-ios")

@@ -1144,17 +1144,31 @@ jobs:
   # 与 Android / macOS 同一套「谁改了才构建谁」：判定在 plan-builds（ios = build | skip）。
   # TestFlight 没有可复用的安装包、也不接受重复的构建号，所以 iOS 只有 build / skip，没有 reuse。
   # 产物不进 GitHub Release（TestFlight 内测包由 App Store Connect 分发，不是下载文件），
-  # 所以也不挂 create-draft / upload-* 链；成败只体现在 finalize-notes 的一行与 finalize-ios 的 test-channel 基线上。
+  # 但仍须挂在 create-draft 之后并显式白名单核验全部发版前验证（#2288）：既防可复用 workflow 内含
+  # abandoned job 穿透黑名单（run 47194592484），也防 create-draft 失败时 TestFlight 抢跑上传（run 42778561799）；
+  # 成败体现在 finalize-notes 的一行与 finalize-ios 的 test-channel 基线上。
   # 凭据：ASC_KEY_ID / ASC_ISSUER_ID / ASC_KEY_P8（App Store Connect API 密钥，App Manager 角色；
   # 云托管签名，不导出 p12；归档无签名、签名只在导出，runner 上绝不新建证书）。任一缺失 ⇒ 干净跳过，notes 标注「iOS 未上传 TestFlight（无凭据）」。
   # secret 值不进 job env（T-071b 模式）：只放布尔，值只在上传步骤的 env 里。
   # 手动单独验证 iOS 上传见 ci-ios.yml 的 testflight job（共用 .github/actions/ios-testflight）。
   ios:
     name: "iOS (TestFlight)"
-    # #1187：本 job 自己上传 TestFlight，不经过 create-draft，所以发版前验证必须挡在它前面
-    # （其余端构建与验证并行，挡在 create-draft；只有 iOS 要先等验证）。
-    needs: [plan-builds, verify-rust, verify-docs, verify-e2e, verify-desktop, verify-android, verify-ios]
-    if: ${{ !cancelled() && needs.plan-builds.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && (github.event_name != 'workflow_dispatch' || contains(format('{0},', inputs.platforms || 'all'), 'ios') || (inputs.platforms == '' || inputs.platforms == 'all')) && needs.plan-builds.outputs.ios == 'build' }}
+    # #1187 / #2288：必须等 create-draft 成功，且显式白名单逐项核验全部 verify-*（不用 !contains(needs.*.result, ...)）。
+    needs: [plan-builds, create-draft, verify-rust, verify-docs, verify-e2e, verify-desktop, verify-android, verify-ios]
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan-builds.result == 'success' &&
+        needs.create-draft.result == 'success' &&
+        (needs.verify-rust.result == 'success' || (!inputs.release && needs.verify-rust.result == 'skipped')) &&
+        (needs.verify-docs.result == 'success' || (!inputs.release && needs.verify-docs.result == 'skipped')) &&
+        (needs.verify-e2e.result == 'success' || (!inputs.release && needs.verify-e2e.result == 'skipped')) &&
+        (needs.verify-desktop.result == 'success' || (needs.verify-desktop.result == 'skipped' && (!inputs.release || (needs.plan-builds.outputs.macos != 'build' && needs.plan-builds.outputs.windows != 'build')))) &&
+        (needs.verify-android.result == 'success' || (needs.verify-android.result == 'skipped' && (!inputs.release || needs.plan-builds.outputs.android != 'build'))) &&
+        (needs.verify-ios.result == 'success' || (needs.verify-ios.result == 'skipped' && (!inputs.release || needs.plan-builds.outputs.ios != 'build'))) &&
+        (github.event_name != 'workflow_dispatch' || contains(format('{0},', inputs.platforms || 'all'), 'ios') || (inputs.platforms == '' || inputs.platforms == 'all')) &&
+        needs.plan-builds.outputs.ios == 'build'
+      }}
     runs-on: xcode-27 # 统一 xcode-27，见 docs/decisions/2026-11-25-macos-runner-xcode-27.md
     # 冷缓存要编两个 iOS 切片（release）+ 归档 + 上传 + 等 ASC 出现，同 ci-ios 放宽到 70。
     timeout-minutes: 70
@@ -1248,9 +1262,23 @@ jobs:
     name: "建 Release 草稿（骨架）"
     # 不 needs 任何构建 job（见上 ①）——三条 lane 之后只管上传。
     # #838：等 plan-builds 判完（秒级）：两端都没有新版本时判定失败，不建空草稿。
-    # #1187：等发版前验证全部通过（跳过 = 该端不需要验证，算通过；failure / cancelled 一律不发）。
+    # #1187 / #2288：严格白名单 fail-closed 逐项核验全部发版前验证（禁用黑名单 !contains(needs.*.result, ...)，
+    # 防止可复用 workflow 内含 abandoned job 时放行，见 run 47194592484）：
+    #   - verify-rust / verify-docs / verify-e2e 在 inputs.release=true 时必为 success（仅补跑 release=false 允许 skipped）；
+    #   - verify-desktop / verify-android / verify-ios 仅在对应端不构建或补跑时允许 skipped，否则必为 success；
+    #   - 任一 failure / cancelled / abandoned / 未知值一律阻断。
     needs: [plan-builds, verify-rust, verify-docs, verify-e2e, verify-desktop, verify-android, verify-ios]
-    if: ${{ !cancelled() && needs.plan-builds.result == 'success' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.plan-builds.result == 'success' &&
+        (needs.verify-rust.result == 'success' || (!inputs.release && needs.verify-rust.result == 'skipped')) &&
+        (needs.verify-docs.result == 'success' || (!inputs.release && needs.verify-docs.result == 'skipped')) &&
+        (needs.verify-e2e.result == 'success' || (!inputs.release && needs.verify-e2e.result == 'skipped')) &&
+        (needs.verify-desktop.result == 'success' || (needs.verify-desktop.result == 'skipped' && (!inputs.release || (needs.plan-builds.outputs.macos != 'build' && needs.plan-builds.outputs.windows != 'build')))) &&
+        (needs.verify-android.result == 'success' || (needs.verify-android.result == 'skipped' && (!inputs.release || needs.plan-builds.outputs.android != 'build'))) &&
+        (needs.verify-ios.result == 'success' || (needs.verify-ios.result == 'skipped' && (!inputs.release || needs.plan-builds.outputs.ios != 'build')))
+      }}
     runs-on: ubuntu-latest
     # #772：以往每次都在 1 分钟内结束（只上传/改清单/改正文），10 分钟足够且挂住时不会拖 6 小时。
     timeout-minutes: 10
@@ -1769,8 +1797,8 @@ jobs:
   # 正式 tag 的 iOS 基线是 Latest 那个 tag 里的 release/versions.json.ios（见 plan-builds.sh）。
   finalize-ios:
     name: "记录 iOS test 基线（#348）"
-    needs: [ios]
-    if: ${{ !cancelled() && needs.ios.result == 'success' && needs.ios.outputs.uploaded == 'yes' && contains(needs.ios.outputs.version, '-test.') }}
+    needs: [create-draft, ios]
+    if: ${{ !cancelled() && needs.create-draft.result == 'success' && needs.ios.result == 'success' && needs.ios.outputs.uploaded == 'yes' && contains(needs.ios.outputs.version, '-test.') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1804,9 +1832,18 @@ jobs:
   cleanup-test-channel:
     name: "收敛 test-channel（清理旧包与旧草稿）"
     needs: [create-draft, upload-android, finalize-manifest, finalize-manifest-windows, finalize-ios]
-    # 逐项判 != 'failure' 而不是 !failure()：被判 skip 的端（#852 按端发布）是正常情况，
-    # 不能让收敛整段不跑；任一 writer 真失败时本 job 跳过，失败不会被一次成功的清理盖住。
-    if: ${{ !cancelled() && needs.create-draft.result == 'success' && needs.upload-android.result != 'failure' && needs.finalize-manifest.result != 'failure' && needs.finalize-manifest-windows.result != 'failure' && needs.finalize-ios.result != 'failure' }}
+    # 逐项白名单判 success / skipped（#2288：不用 != 'failure'，防止 writer cancelled / abandoned 误放行）：
+    # 被判 skip 的端（#852 按端发布）是正常情况，不能让收敛整段不跑；任一 writer 失败/取消/掉线时本 job 跳过，
+    # 失败不会被一次成功的清理盖住。
+    if: >-
+      ${{
+        !cancelled() &&
+        needs.create-draft.result == 'success' &&
+        (needs.upload-android.result == 'success' || needs.upload-android.result == 'skipped') &&
+        (needs.finalize-manifest.result == 'success' || needs.finalize-manifest.result == 'skipped') &&
+        (needs.finalize-manifest-windows.result == 'success' || needs.finalize-manifest-windows.result == 'skipped') &&
+        (needs.finalize-ios.result == 'success' || needs.finalize-ios.result == 'skipped')
+      }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     continue-on-error: true
