@@ -1439,6 +1439,16 @@ mod tests {
         }
     }
 
+    fn loopback_v4_with_alpns(alpns: Vec<String>) -> TransportConfig {
+        let mut cfg = TransportConfig::loopback(alpns);
+        cfg.bind_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg
+    }
+
+    fn loopback_v4() -> TransportConfig {
+        loopback_v4_with_alpns(vec![crate::ALPN_BLOBS.to_owned()])
+    }
+
     async fn setup_provider(
         dir: &Path,
         payload: &[u8],
@@ -1446,11 +1456,7 @@ mod tests {
         let src = dir.join("video.mp4");
         std::fs::write(&src, payload).unwrap();
         let hash = *blake3::hash(payload).as_bytes();
-        let tp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let tp = IrohTransport::bind(loopback_v4()).await.unwrap();
         wait_local_addrs(&tp).await;
         let mut blobs = Blobs::open(&tp, &dir.join("provider-store")).await.unwrap();
         blobs.serve();
@@ -1494,11 +1500,7 @@ mod tests {
         let payload = deterministic_video(TOTAL, 0x2263_0001);
         let (_ptp, pblobs, _src, hash, ticket) = setup_provider(dir.path(), &payload).await;
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         let scratch = dir.path().join("client-scratch");
         let stream = VideoRangeStream::open(
             &ctp,
@@ -1559,11 +1561,7 @@ mod tests {
         let payload = deterministic_video(TOTAL, 0x2263_0002);
         let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         let stream = VideoRangeStream::open(
             &ctp,
             &dir.path().join("client-scratch"),
@@ -1574,21 +1572,21 @@ mod tests {
         .await
         .unwrap();
 
-        let hold_gate = Arc::new(Notify::new());
+        let hold_gate = CancellationToken::new();
         let entered_notify = Arc::new(Notify::new());
         let entered_offsets = Arc::new(StdMutex::new(Vec::<u64>::new()));
         let en = Arc::clone(&entered_notify);
         let eo = Arc::clone(&entered_offsets);
-        let hg = Arc::clone(&hold_gate);
+        let hg = hold_gate.clone();
         stream.set_fetch_pause_hook(Some(Arc::new(move |offset| {
             let en = Arc::clone(&en);
             let eo = Arc::clone(&eo);
-            let hg = Arc::clone(&hg);
+            let hg = hg.clone();
             Box::pin(async move {
                 if offset < 1_024 * 1024 {
                     eo.lock().unwrap().push(offset);
                     en.notify_one();
-                    hg.notified().await;
+                    hg.cancelled().await;
                 }
             })
         })));
@@ -1627,7 +1625,7 @@ mod tests {
         let last_offset = 1_310_720u64;
         let h5 = tokio::spawn(async move { s5.read_range(last_offset, 4096, &c5).await });
         let r5 = h5.await.unwrap().unwrap();
-        hold_gate.notify_waiters();
+        hold_gate.cancel();
 
         assert!(t1.is_cancelled() && t2.is_cancelled() && t3.is_cancelled() && t4.is_cancelled());
         assert!(!t5.is_cancelled());
@@ -1655,11 +1653,7 @@ mod tests {
         let payload = deterministic_video(TOTAL, 0x2263_0003);
         let (_ptp, pblobs, src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
 
         // Counter-proof 1: wrong declared_size is rejected at open() time.
         let wrong_size = VideoRangeStream::open(
@@ -1720,11 +1714,7 @@ mod tests {
         let payload = deterministic_video(TOTAL, 0x2263_0004);
         let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         let stream = VideoRangeStream::open(
             &ctp,
             &dir.path().join("http-scratch"),
@@ -1908,11 +1898,7 @@ mod tests {
         let payload = deterministic_video(TOTAL, 0x2263_0005);
         let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         let stream = VideoRangeStream::open(
             &ctp,
             &dir.path().join("concurrent-http"),
@@ -1967,11 +1953,7 @@ mod tests {
         let payload = deterministic_video(TOTAL, 0x2263_0006);
         let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         let stream_a = VideoRangeStream::open(
             &ctp,
             &dir.path().join("stream-a"),
@@ -2007,16 +1989,16 @@ mod tests {
         assert_eq!(tail_b, payload[384 * 1024..384 * 1024 + 4096]);
 
         // Validation errors (oversized, empty, already-cancelled) must NOT preempt active seek.
-        let hold_gate = Arc::new(Notify::new());
+        let hold_gate = CancellationToken::new();
         let entered_notify = Arc::new(Notify::new());
         let en = Arc::clone(&entered_notify);
-        let hg = Arc::clone(&hold_gate);
+        let hg = hold_gate.clone();
         stream_b.set_fetch_pause_hook(Some(Arc::new(move |_| {
             let en = Arc::clone(&en);
-            let hg = Arc::clone(&hg);
+            let hg = hg.clone();
             Box::pin(async move {
                 en.notify_one();
-                hg.notified().await;
+                hg.cancelled().await;
             })
         })));
         let active_tok = CancellationToken::new();
@@ -2044,7 +2026,7 @@ mod tests {
             "rejected/no-op reads must not cancel active seek token"
         );
 
-        hold_gate.notify_waiters();
+        hold_gate.cancel();
         assert_eq!(
             active_handle.await.unwrap().unwrap(),
             payload[262_144..266_240]
@@ -2058,7 +2040,7 @@ mod tests {
         #[derive(Debug)]
         struct HoldOpenBlobs {
             entered: Arc<Notify>,
-            release: Arc<Notify>,
+            release: CancellationToken,
         }
         impl iroh::protocol::ProtocolHandler for HoldOpenBlobs {
             async fn accept(
@@ -2066,7 +2048,7 @@ mod tests {
                 _connection: iroh::endpoint::Connection,
             ) -> std::result::Result<(), iroh::protocol::AcceptError> {
                 self.entered.notify_one();
-                self.release.notified().await;
+                self.release.cancelled().await;
                 Ok(())
             }
         }
@@ -2075,20 +2057,16 @@ mod tests {
         let scratch = dir.path().join("drop-scratch");
         std::fs::create_dir_all(&scratch).unwrap();
 
-        let ptp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ptp = IrohTransport::bind(loopback_v4()).await.unwrap();
         wait_local_addrs(&ptp).await;
         let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+        let release = CancellationToken::new();
         let router = iroh::protocol::Router::builder(ptp.endpoint().clone())
             .accept(
                 crate::ALPN_BLOBS.as_bytes(),
                 HoldOpenBlobs {
                     entered: Arc::clone(&entered),
-                    release: Arc::clone(&release),
+                    release: release.clone(),
                 },
             )
             .spawn();
@@ -2100,11 +2078,7 @@ mod tests {
         )
         .to_string();
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         {
             let mut open_fut = Box::pin(VideoRangeStream::open(
                 &ctp,
@@ -2124,7 +2098,7 @@ mod tests {
             );
         }
 
-        release.notify_waiters();
+        release.cancel();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while std::fs::read_dir(&scratch).unwrap().count() > 0 {
             assert!(
@@ -2154,11 +2128,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let hash = [0x55; 32];
-        let ptp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ptp = IrohTransport::bind(loopback_v4()).await.unwrap();
         wait_local_addrs(&ptp).await;
         let router = iroh::protocol::Router::builder(ptp.endpoint().clone())
             .accept(
@@ -2173,11 +2143,7 @@ mod tests {
         )
         .to_string();
 
-        let ctp = IrohTransport::bind(TransportConfig::loopback(
-            vec![crate::ALPN_BLOBS.to_owned()],
-        ))
-        .await
-        .unwrap();
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
         let err = VideoRangeStream::open(
             &ctp,
             &dir.path().join("peer-close-open"),
@@ -2206,7 +2172,7 @@ mod tests {
             let ok = allowed_gate.load(Ordering::Acquire);
             Box::pin(async move { ok })
         });
-        let ptp2 = IrohTransport::bind(TransportConfig::loopback(vec![
+        let ptp2 = IrohTransport::bind(loopback_v4_with_alpns(vec![
             crate::ALPN_CTRL.to_owned(),
             crate::ALPN_BLOBS.to_owned(),
         ]))
@@ -2231,12 +2197,7 @@ mod tests {
         wait_local_addrs(&ptp2).await;
         let ticket2 = blobs2.push(hash2, &src).await.unwrap();
 
-        let ctp2 =
-            IrohTransport::bind(TransportConfig::loopback(
-                vec![crate::ALPN_BLOBS.to_owned()],
-            ))
-            .await
-            .unwrap();
+        let ctp2 = IrohTransport::bind(loopback_v4()).await.unwrap();
         let stream2 = VideoRangeStream::open(
             &ctp2,
             &dir.path().join("gated-client"),
@@ -2281,5 +2242,60 @@ mod tests {
         server.shutdown().await;
         listen_task.abort();
         blobs2.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pre_signaled_release_gate_never_loses_wakeup() {
+        const TOTAL: usize = 512 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let payload = deterministic_video(TOTAL, 0x2298_0001);
+        let (_ptp, pblobs, _src, _hash, ticket) = setup_provider(dir.path(), &payload).await;
+
+        let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
+        let stream = VideoRangeStream::open(
+            &ctp,
+            &dir.path().join("client-scratch"),
+            &ticket,
+            TOTAL as u64,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        let hold_gate = CancellationToken::new();
+        let entered_notify = Arc::new(Notify::new());
+        let release_dispatched = CancellationToken::new();
+        let en = Arc::clone(&entered_notify);
+        let rd = release_dispatched.clone();
+        let hg = hold_gate.clone();
+        stream.set_fetch_pause_hook(Some(Arc::new(move |_| {
+            let en = Arc::clone(&en);
+            let rd = rd.clone();
+            let hg = hg.clone();
+            Box::pin(async move {
+                en.notify_one();
+                rd.cancelled().await;
+                hg.cancelled().await;
+            })
+        })));
+
+        let tok = CancellationToken::new();
+        let s = stream.clone();
+        let c = tok.clone();
+        let mut h = tokio::spawn(async move { s.read_range(0, 4096, &c).await });
+        await_entered_or_fail(&entered_notify, &mut h).await;
+
+        hold_gate.cancel();
+        release_dispatched.cancel();
+
+        let res = tokio::time::timeout(Duration::from_secs(3), h)
+            .await
+            .expect("pre-signaled release gate must not lose wakeup and deadlock")
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, payload[..4096]);
+
+        stream.close().await;
+        pblobs.close().await;
     }
 }
