@@ -1,0 +1,3 @@
+Play Live & Motion Photos in place with clean muted video UI.
+Stream videos with zero extra disk copy & codec guidance.
+Refine compact window layout, selection bar & My Albums.

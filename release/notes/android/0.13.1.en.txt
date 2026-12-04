@@ -1,0 +1,3 @@
+Stream desktop videos on demand with mute & codec guidance.
+Play Live & Motion Photos in place and save natively.
+Fill screen for portrait videos & add Backup range entry.
