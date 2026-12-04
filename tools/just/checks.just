@@ -442,10 +442,14 @@ doc-anchors-test:
 changelog-section-test:
   @bash tools/test-changelog-section.sh
 
-flow-tests: doc-anchors-test changelog-section-test hooks-test flow-engine-test flow-ci-review-test flow-gate-status-test macos-runner-test main-red-test ci-lane-invariants-test ui-regress-judge-test ci-download-resilience-test bump-version-test version-bump-i18n-test clean-local-builds-test e3-test dead-i18n-test desktop-dead-components-test pr-watch-test
+flow-tests: doc-anchors-test changelog-section-test hooks-test flow-engine-test flow-ci-review-test flow-gate-status-test macos-runner-test main-red-test ci-lane-invariants-test release-verify-gate-test ui-regress-judge-test ci-download-resilience-test bump-version-test version-bump-i18n-test clean-local-builds-test e3-test dead-i18n-test desktop-dead-components-test pr-watch-test
   @bash tools/test-ci-paths.sh
   @python3 -B -I tools/test-ci-impact.py
   @echo "==> flow-tests: green ✅"
+
+# #2288：release.yml 发版前验证门禁（verify-* → create-draft / ios / 全下游必须严格白名单 fail-closed，带变异反证）。
+release-verify-gate-test:
+  @python3 -B tools/release/test-verify-gate.py --self-test
 
 # #1468 的 lane 不变量：五条 lane 有 push: branches [main]、push 上 cancel-in-progress 为 false、
 # 四端 PR 对称门禁（Windows 3 job 不跳过 pull_request）；读 workflow YAML（缺 PyYAML 判红，不 SKIP），带变异反证。
