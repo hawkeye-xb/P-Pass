@@ -1846,7 +1846,11 @@
                         title={d.node_id}
                       >#{d.node_id.slice(0, 8)}</span>
                       <span class="device-row-sub w-[132px] min-w-0 shrink-0 text-[13.5px] leading-[1.35] {row.alert ? 'text-act' : 'text-ink-40'}">{row.sub}</span>
-                      <span class="device-row-right w-[138px] min-w-0 shrink-0 text-[13.5px] leading-[1.35] {row.alert ? 'text-act' : 'text-ink-40'}">{row.right}</span>
+                      <!-- 配对行的最近备份必须单行：#2293 英文 "Last backup Wed 16:27" 在 920×600 下
+                           被 138px 固定列折成两行。min-w 让列至少 168px（对齐基线），nowrap 禁折行，
+                           更长文案可继续撑开；名称列仍用 flex-1 截断。已断开行右侧是「重新扫码」
+                           长提示，保留固定窄列换行。 -->
+                      <span class="device-row-right {group.key === 'paired' ? 'min-w-[168px] shrink-0 whitespace-nowrap' : 'w-[138px] min-w-0 shrink-0'} text-[13.5px] leading-[1.35] {row.alert ? 'text-act' : 'text-ink-40'}">{row.right}</span>
                       <Button
                         variant="link"
                         class="h-auto min-h-0 shrink-0 whitespace-nowrap rounded-sm border-0 border-none px-[4px] py-[8px] text-[13.5px] font-medium text-ink-60 no-underline hover:bg-linen hover:text-ink"
@@ -2767,7 +2771,7 @@
   }
   }
 
-  /* 放在 @layer components 外（unlayered），优先级高于 Tailwind @layer utilities 默认值（flex-nowrap、gap-x-[10px]、w-[132px]、w-[138px] 等）。 */
+  /* 放在 @layer components 外（unlayered），优先级高于 Tailwind @layer utilities 默认值（flex-nowrap、gap-x-[10px]、w-[132px]、min-w-[168px] 等）。 */
   @container (max-width: 699px) {
     .device-row {
       flex-wrap: wrap;
@@ -2785,7 +2789,8 @@
       width: 168px;
     }
     .device-row-right {
-      width: 140px;
+      /* 配对行由 min-w-[168px] 兜底；这里同步放宽，避免宽栏反而比窄栏更挤。 */
+      width: 168px;
     }
   }
 </style>
