@@ -48,8 +48,9 @@ import App from "./App.svelte";
 import { daemonMethodOf } from "./lib/daemonApi.js";
 import { setLocale } from "./lib/i18n.js";
 
-// 2026-12-06 是周日：周三/周二/周四都落在 humanTime 的「一周内」分支。
+// 2026-12-06 是周日：周六为昨天，周三/周二/周四落在「一周内」分支。
 const NOW = new Date(2026, 11, 6, 10, 0, 0).getTime();
+const AT_YESTERDAY = new Date(2026, 11, 5, 16, 27, 0).getTime();
 const AT_WED = new Date(2026, 11, 2, 16, 27, 0).getTime();
 const AT_TUE = new Date(2026, 11, 1, 15, 13, 0).getTime();
 const AT_THU = new Date(2026, 11, 3, 23, 59, 0).getTime();
@@ -74,11 +75,19 @@ const DEVICES = [
   device("b", "Tue Phone"),
   device("c", "Thu Phone"),
   device("d", "Fresh Phone"),
+  device("e", "Yesterday Phone"),
+  device("f", "Old Phone", {
+    removal: "disconnected",
+    row_state: "disconnected",
+    departed_at: AT_YESTERDAY,
+    departed_by: "phone",
+  }),
 ];
 const WATERMARKS = [
   { node_id: "a".repeat(64), last_backup_at: AT_WED },
   { node_id: "b".repeat(64), last_backup_at: AT_TUE },
   { node_id: "c".repeat(64), last_backup_at: AT_THU },
+  { node_id: "e".repeat(64), last_backup_at: AT_YESTERDAY },
 ];
 
 function daemon() {
@@ -112,8 +121,8 @@ function daemon() {
               pending_pairs: 0,
               photo_sources: 0,
               photo_count: 0,
-              paired_devices: DEVICES.length,
-              disconnected_devices: 0,
+              paired_devices: DEVICES.filter((d) => d.removal === "none").length,
+              disconnected_devices: DEVICES.filter((d) => d.removal !== "none").length,
               removed_devices: 0,
             };
           case "devices.list":
@@ -211,14 +220,26 @@ describe("#2293 最近备份列在 920×600 英文/中文下保持单行", () =>
       // 文案整体留在同一元素里（不是 "Last backup Wed" + "16:27" 两个块）。
       expect(right.textContent).toBe(expected);
       expect(right.querySelector("br")).toBeNull();
-      // CSS 明确禁止换行；truncate / overflow-hidden 会把内容裁掉，也不允许。
+      // CSS 明确禁止换行且不锁定固定 width（允许 Yesterday 等更长文案继续撑开）；truncate / overflow-hidden 不允许。
       const classes = classesOf(right);
       expect(classes.has("whitespace-nowrap")).toBe(true);
       expect(classes.has("truncate")).toBe(false);
       expect(classes.has("overflow-hidden")).toBe(false);
-      // 右列最小宽度必须覆盖最长英文文案的实际排版需求。
+      expect([...classes].some((c) => /^w-\[/.test(c))).toBe(false);
+      // 右列最小宽度必须覆盖常见英文星期文案的实际排版需求。
       expect(pxToken(classes, "min-w-[")).toBeGreaterThanOrEqual(textDemandPx(expected));
     }
+
+    // 更长文案（如 Last backup Yesterday 16:27）须继续保持 nowrap 且不被固定 width / max-w 锁死或截断。
+    const yesterdayRight = rightOf("Yesterday Phone");
+    expect(yesterdayRight.textContent).toBe("Last backup Yesterday 16:27");
+    expect(yesterdayRight.querySelector("br")).toBeNull();
+    const yesterdayClasses = classesOf(yesterdayRight);
+    expect(yesterdayClasses.has("whitespace-nowrap")).toBe(true);
+    expect(yesterdayClasses.has("min-w-[168px]")).toBe(true);
+    expect(yesterdayClasses.has("truncate")).toBe(false);
+    expect(yesterdayClasses.has("overflow-hidden")).toBe(false);
+    expect([...yesterdayClasses].some((c) => /^w-\[|^max-w-/.test(c))).toBe(false);
 
     // 固定列宽度预算：920×600 下名称列仍留有可读宽度，整行无横向溢出。
     const rightMin = pxToken(classesOf(rightOf("Wed Phone")), "min-w-[");
@@ -240,6 +261,7 @@ describe("#2293 最近备份列在 920×600 英文/中文下保持单行", () =>
 
     const cases = [
       ["Wed Phone", "最近备份 周三 16:27"],
+      ["Yesterday Phone", "最近备份 昨天 16:27"],
       ["Fresh Phone", "还没备份过"],
     ];
 
@@ -249,8 +271,23 @@ describe("#2293 最近备份列在 920×600 英文/中文下保持单行", () =>
       expect(right.querySelector("br")).toBeNull();
       const classes = classesOf(right);
       expect(classes.has("whitespace-nowrap")).toBe(true);
+      expect([...classes].some((c) => /^w-\[/.test(c))).toBe(false);
       expect(pxToken(classes, "min-w-[")).toBeGreaterThanOrEqual(textDemandPx(expected));
     }
+  });
+
+  it("已断开设备行保留在已断开分组，且右列提示保留固定窄列允许换行不被误改", async () => {
+    setLocale("en");
+    daemon();
+    await open();
+
+    const disconnectedHeading = screen.getByTestId("device-group-disconnected");
+    expect(disconnectedHeading.textContent).toBe("Disconnected");
+    const discRight = rightOf("Old Phone");
+    expect(discRight.textContent).toBe("Scan the QR code again to restore");
+    const discClasses = classesOf(discRight);
+    expect(discClasses.has("w-[138px]")).toBe(true);
+    expect(discClasses.has("whitespace-nowrap")).toBe(false);
   });
 
   it("设备名仍在剩余宽度内截断，行保持 flex-nowrap 且不裁切焦点环", async () => {

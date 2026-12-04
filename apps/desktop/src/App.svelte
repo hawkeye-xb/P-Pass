@@ -2789,8 +2789,8 @@
       width: 168px;
     }
     .device-row-right {
-      /* 配对行由 min-w-[168px] 兜底；这里同步放宽，避免宽栏反而比窄栏更挤。 */
-      width: 168px;
+      /* 配对行用 min-width 兜底，宽窗下允许 Yesterday 等更长文案继续撑开而不重叠；已断开行 w-[138px] 也同步保底到 168px。 */
+      min-width: 168px;
     }
   }
 </style>
