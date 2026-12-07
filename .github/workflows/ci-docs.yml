@@ -83,7 +83,7 @@ jobs:
       - name: md-check（docs/ 的 Markdown 表格不许被空行截断）
         run: python3 tools/check-markdown-tables.py
       - name: Install just for document command validation
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just@1.45.0
       - name: doc-anchors-check（#1991：现行规范与历史决策文档分层锚点校验）
@@ -253,7 +253,7 @@ jobs:
       # （2026-11-11 PR #1681 / #1682）。install-action 取 GitHub Releases 的预编译包，下载自带 10 次重试；
       # just 钉 1.45.0，即此前 apt 装的那个版本。装完 --version 自检，装错当场在日志里看见。
       - name: 装 just（install-action，不走 apt）
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
           tool: just@1.45.0
       - name: just --version（自检）
