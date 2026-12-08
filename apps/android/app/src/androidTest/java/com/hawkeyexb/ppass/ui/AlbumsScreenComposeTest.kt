@@ -231,10 +231,9 @@ class AlbumsScreenComposeTest {
     }
 
     @Test
-    fun add_photos_sheet_blocks_confirm_on_incomplete_hashes_and_shows_retry_on_load_more_failure() {
+    fun add_photos_sheet_blocks_confirm_and_shows_retry_on_incomplete_hashes() {
         val candidate = AssetMeta(hash = "cand-1".padEnd(64, 'd'), mediaType = "image/jpeg", width = 1000, height = 1000)
         var retryExistingCalls = 0
-        var retryMoreCalls = 0
 
         compose.setContent {
             PPTheme {
@@ -256,8 +255,14 @@ class AlbumsScreenComposeTest {
             }
         }
         compose.onNodeWithTag("add_photos_confirm_btn").assertIsNotEnabled()
-        compose.onNodeWithTag("add_photos_retry_existing_btn").performClick()
+        compose.onNodeWithTag("add_photos_retry_existing_btn").assertIsDisplayed().performClick()
         assertEquals(1, retryExistingCalls)
+    }
+
+    @Test
+    fun add_photos_sheet_shows_retry_on_load_more_failure() {
+        val candidate = AssetMeta(hash = "cand-1".padEnd(64, 'd'), mediaType = "image/jpeg", width = 1000, height = 1000)
+        var retryMoreCalls = 0
 
         compose.setContent {
             PPTheme {
@@ -277,7 +282,7 @@ class AlbumsScreenComposeTest {
         }
         compose.onAllNodesWithText(ctx.getString(R.string.albums_add_photos_all_added)).assertCountEquals(0)
         assertEquals(0, retryMoreCalls)
-        compose.onNodeWithTag("add_photos_retry_more_btn").performClick()
+        compose.onNodeWithTag("add_photos_retry_more_btn").assertIsDisplayed().performClick()
         assertEquals(1, retryMoreCalls)
     }
 }
