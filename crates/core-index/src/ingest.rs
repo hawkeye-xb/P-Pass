@@ -578,10 +578,12 @@ impl Ingestor {
             // 用户）；来自库外（staging）= 按 canonical 布局落位。
             let (new_rel, in_tree_move) = match self.rel_inside_originals(&f.src_path) {
                 Some(rel) => (rel, true),
-                None => (
-                    self.place(f, taken_at_ms(&f.src_path, f.capture_at_ms_hint)?)?,
-                    false,
-                ),
+                None => {
+                    let companion_target =
+                        self.resolve_companion_placement_target(pair_hint).await?;
+                    let taken_at = taken_at_ms(&f.src_path, f.capture_at_ms_hint)?;
+                    (self.place(f, taken_at, companion_target.as_ref())?, false)
+                }
             };
             self.db
                 .promote_asset_path(&hash, &existing.rel_path, &new_rel)
@@ -668,7 +670,10 @@ impl Ingestor {
         // 严格入库 + 宽容重建 = 重建一次库的语义就变了。
         let (rel_path, we_moved_it) = match self.rel_inside_originals(&f.src_path) {
             Some(rel) => (rel, false),
-            None => (self.place(f, taken_at)?, true),
+            None => {
+                let companion_target = self.resolve_companion_placement_target(pair_hint).await?;
+                (self.place(f, taken_at, companion_target.as_ref())?, true)
+            }
         };
 
         // 「一个路径只能被一条索引行占用」：用户编辑了一张我们收到的照片，
@@ -798,7 +803,36 @@ impl Ingestor {
         Some(parts.join("/"))
     }
 
-    /// Move the source file to `originals/<device>/<yyyy>/<mm>/<name>`,
+    /// 当入库文件为 companion（如 `.MOV`）且通过 `peer_hash` 能查到已落盘主静图时，
+    /// 解析主图所在目录与已落盘词干（#2307：优先落主图同目录并沿用 `FullSizeRender-2` 词干）。
+    async fn resolve_companion_placement_target(
+        &self,
+        pair_hint: Option<&PairHint>,
+    ) -> Result<Option<(String, String)>> {
+        let Some(ph) = pair_hint else {
+            return Ok(None);
+        };
+        if !ph.self_is_companion {
+            return Ok(None);
+        }
+        let Some(primary_hash) = self.resolve_peer_hash(&ph.peer_hash).await? else {
+            return Ok(None);
+        };
+        let Some(primary) = self.db.get_asset(&primary_hash).await? else {
+            return Ok(None);
+        };
+        if !self.library_root.join(&primary.rel_path).exists() {
+            return Ok(None);
+        }
+        let (dir, stem, _) = motion::split_rel_dir_stem_ext(&primary.rel_path);
+        if !is_safe_originals_dir(dir) || !is_safe_stem(stem) {
+            return Ok(None);
+        }
+        Ok(Some((dir.to_string(), stem.to_string())))
+    }
+
+    /// Move the source file to `originals/<device>/<yyyy>/<mm>/<name>`
+    /// (or aligned to `companion_target` `(dir_rel, primary_stem)`),
     /// suffixing `-1`, `-2`, … on name collisions. Returns the rel path.
     ///
     /// `block_in_place`: a cross-volume move falls back to a full-file copy
@@ -806,22 +840,47 @@ impl Ingestor {
     /// seconds, and without this it runs inline on the async runtime the
     /// same way the hash above did (2026-09-07 real-device symptom: desktop
     /// UI froze for the duration).
-    fn place(&self, f: &IncomingFile, taken_at_ms: i64) -> Result<String> {
-        tokio::task::block_in_place(|| self.place_blocking(f, taken_at_ms))
+    fn place(
+        &self,
+        f: &IncomingFile,
+        taken_at_ms: i64,
+        companion_target: Option<&(String, String)>,
+    ) -> Result<String> {
+        tokio::task::block_in_place(|| self.place_blocking(f, taken_at_ms, companion_target))
     }
 
-    fn place_blocking(&self, f: &IncomingFile, taken_at_ms: i64) -> Result<String> {
+    fn place_blocking(
+        &self,
+        f: &IncomingFile,
+        taken_at_ms: i64,
+        companion_target: Option<&(String, String)>,
+    ) -> Result<String> {
         // IDX-08 (#1010): traversal cleanup first (last component, `.`/`..`,
         // empty → unnamed.bin), then the target OS's legality policy. The
         // policy never sees a path; POSIX runs with no policy and keeps the
         // old names byte-for-byte.
         let cleaned = sanitize_file_name(&f.file_name);
-        let name = match self.file_name_sanitizer {
-            Some(sanitize) => sanitize(&cleaned),
-            None => cleaned,
+        let (dir_rel, raw_name) = match companion_target {
+            Some((primary_dir, primary_stem)) => {
+                let (_, ext) = split_name(&cleaned);
+                let aligned = match ext {
+                    Some(ext) => format!("{primary_stem}.{ext}"),
+                    None => primary_stem.clone(),
+                };
+                (primary_dir.clone(), sanitize_file_name(&aligned))
+            }
+            None => {
+                let (yyyy, mm) = year_month(taken_at_ms);
+                (
+                    format!("originals/{}/{yyyy:04}/{mm:02}", device_dir(&f.src_device)),
+                    cleaned,
+                )
+            }
         };
-        let (yyyy, mm) = year_month(taken_at_ms);
-        let dir_rel = format!("originals/{}/{yyyy:04}/{mm:02}", device_dir(&f.src_device));
+        let name = match self.file_name_sanitizer {
+            Some(sanitize) => sanitize(&raw_name),
+            None => raw_name,
+        };
         let dir_abs = self.library_root.join(&dir_rel);
         fs::create_dir_all(&dir_abs).map_err(|source| IndexError::Io {
             path: dir_abs.clone(),
@@ -916,6 +975,18 @@ fn year_month(unix_ms: i64) -> (i32, u8) {
     let dt = OffsetDateTime::from_unix_timestamp(unix_ms.div_euclid(1000))
         .unwrap_or(OffsetDateTime::UNIX_EPOCH);
     (dt.year(), u8::from(dt.month()))
+}
+
+fn is_safe_originals_dir(dir: &str) -> bool {
+    if dir.is_empty() || dir.contains('\\') {
+        return false;
+    }
+    let mut parts = dir.split('/');
+    parts.next() == Some("originals") && parts.all(|p| !p.is_empty() && p != "." && p != "..")
+}
+
+fn is_safe_stem(stem: &str) -> bool {
+    !stem.is_empty() && stem != "." && stem != ".." && !stem.contains(['/', '\\'])
 }
 
 /// Final path component only; `.`/`..`/empty become a safe placeholder.

@@ -4055,7 +4055,554 @@ final class LivePhotoAndVideoTests: XCTestCase {
         if let err = writer.error { throw err }
     }
 
+    // MARK: - 10. #2307 Live Photo 新拍随主流程直传、蜂窝放行、失败不回滚与存量老图仅 Wi-Fi 新→旧回填
+
+    func test_live_photo_new_shot_inline_and_cellular_priority_over_20_backfill_orders() async throws {
+        let dbDir = tmpDir.appendingPathComponent("live-2307-db", isDirectory: true)
+        let store = try SQLiteOrderStore(directory: dbDir, logger: NoopLogger())
+        defer { store.close() }
+
+        // 1. 预置 25 条存量老图（origin = .backfill），验证即使存在大量历史积压，新拍也不会被堵死。
+        for idx in 1...25 {
+            let mediaId = String(format: "old-%02d", idx)
+            let primaryHash = String(format: "a%063d", idx)
+            _ = try store.insert(
+                NewOrder(mediaId: mediaId, sourceVersion: "v1", bucketId: "cam", contentHash: primaryHash, state: .confirmed, pairingId: "pair-2307")
+            )
+            let row = try store.upsertCompanionOrder(
+                NewCompanionOrder(mediaId: mediaId, primaryHash: primaryHash, pairingId: "pair-2307", origin: .backfill)
+            )
+            XCTAssertEqual(row.origin, .backfill)
+        }
+
+        let movURL = tmpDir.appendingPathComponent("live-inline-2307.mov")
+        let movBytes = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("LIVE_2307_MOV".utf8))
+        try movBytes.write(to: movURL)
+        let movHash = try FfiHasher().blake3Hex(ofFileAt: movURL)
+
+        final class StaticMovImporter: CompanionBlobImporting, @unchecked Sendable {
+            let hash: String
+            let size: Int64
+            init(hash: String, size: Int64) { self.hash = hash; self.size = size }
+            func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) { (hash, size) }
+            func releaseCompanionBlob(hash: String) {}
+        }
+
+        final class StrictSerializedBlobProvider: BlobProvider, @unchecked Sendable {
+            private let lock = NSLock()
+            private var inServe = 0
+            private var _maxConcurrent = 0
+            var maxConcurrent: Int { lock.withLock { _maxConcurrent } }
+
+            func serve(_ lease: ProviderLease) async throws -> String {
+                lock.withLock {
+                    inServe += 1
+                    _maxConcurrent = max(_maxConcurrent, inServe)
+                }
+                return "ticket-\(lease.leaseToken)"
+            }
+            func transferStatus() -> PPassCore.TransferStatus { .completed(hash: "done") }
+            func pause(_ lease: ProviderLease) { lock.withLock { inServe = max(inServe - 1, 0) } }
+            func releaseRetention(_ lease: ProviderLease) { lock.withLock { inServe = max(inServe - 1, 0) } }
+        }
+
+        final class ControllableCompanionDesktop: FlowDesktop, @unchecked Sendable {
+            private let lock = NSLock()
+            var failFirstForMedia: Set<String> = []
+            var recordedOffers: [FlowFetchRequest] = []
+            private var failedOncePrimaryHashes: Set<String> = []
+
+            func hello() async throws -> Hello {
+                Hello(protoVer: ProtoVersion.current, capabilities: [Capabilities.livephoto], deviceName: "TestMac", pairingId: "pair-2307")
+            }
+            func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply {
+                let shouldFailTransient = lock.withLock { () -> Bool in
+                    recordedOffers.append(request)
+                    if let p = request.pairPrimaryHash, failFirstForMedia.contains(p), !failedOncePrimaryHashes.contains(p) {
+                        failedOncePrimaryHashes.insert(p)
+                        return true
+                    }
+                    return false
+                }
+                if shouldFailTransient {
+                    throw URLError(.networkConnectionLost)
+                }
+                return FlowStatusReply(
+                    state: "completed",
+                    receipt: FlowCompletionReceipt(
+                        queueSequence: request.queueSequence,
+                        receiptId: "rcpt-\(request.queueSequence)",
+                        pairingId: request.pairingId,
+                        leaseToken: request.leaseToken,
+                        contentHash: request.contentHash
+                    ),
+                    taskRunning: false
+                )
+            }
+            func status(_ tuple: FlowTupleRef) async throws -> FlowStatusReply {
+                FlowStatusReply(state: "cancelled", receipt: nil, taskRunning: false)
+            }
+            func suspendFetch(_ tuple: FlowTupleRef) async throws {}
+            func cancelTuple(_ tuple: FlowTupleRef) async throws {}
+            func auditSubmit(_ events: [FlowAuditEvent]) async throws -> FlowAuditAccepted { FlowAuditAccepted(eventIds: []) }
+            func presence(_ query: BackupPresenceQuery) async throws -> BackupMissing { BackupMissing(hashes: []) }
+        }
+
+        final class FakeFlowMediaSource: MediaSource, @unchecked Sendable {
+            private let lock = NSLock()
+            private var snapshots: [MediaSnapshot] = []
+            private var detailsById: [String: MediaDetails] = [:]
+
+            func addPhoto(mediaId: String, seq: Int64) {
+                let pos = DiscoveryPosition(raw: Data("\(seq)".utf8))
+                let snap = MediaSnapshot(mediaId: mediaId, sourceVersion: "v1", bucketId: "cam", position: pos)
+                let details = MediaDetails(snapshot: snap, fileName: "\(mediaId).HEIC", mimeType: "image/heic", sizeBytes: 1024, captureAtMs: 1_780_000_000_000 + seq)
+                lock.withLock {
+                    snapshots.append(snap)
+                    detailsById[mediaId] = details
+                }
+            }
+
+            func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
+                lock.withLock {
+                    let sorted = snapshots.sorted { MediaOrder.precedes($0.mediaId, $1.mediaId) }
+                    let filtered = after.map { a in sorted.filter { MediaOrder.precedes(a, $0.mediaId) } } ?? sorted
+                    return Array(filtered.prefix(limit))
+                }
+            }
+            func changes(after position: DiscoveryPosition, limit: Int) async throws -> [MediaSnapshot] {
+                let afterSeq = Int64(String(decoding: position.raw, as: UTF8.self)) ?? 0
+                return lock.withLock {
+                    let filtered = snapshots.filter {
+                        guard let raw = $0.position?.raw, let s = Int64(String(decoding: raw, as: UTF8.self)) else { return false }
+                        return s > afterSeq
+                    }
+                    return Array(filtered.prefix(limit))
+                }
+            }
+            func currentPosition() async throws -> DiscoveryPosition {
+                let maxSeq = lock.withLock {
+                    snapshots.compactMap { $0.position.flatMap { Int64(String(decoding: $0.raw, as: UTF8.self)) } }.max() ?? 0
+                }
+                return DiscoveryPosition(raw: Data("\(maxSeq)".utf8))
+            }
+            func libraryIdentity() async throws -> String? { "lib-2307" }
+            func lookup(_ mediaId: String) async throws -> MediaDetails? { lock.withLock { detailsById[mediaId] } }
+            func existingIds(_ mediaIds: [String]) async throws -> Set<String>? {
+                lock.withLock { Set(mediaIds.filter { detailsById[$0] != nil }) }
+            }
+        }
+
+        final class DeterministicImporter: MediaImporter, @unchecked Sendable {
+            let hashByMediaId: [String: String]
+            init(hashByMediaId: [String: String]) { self.hashByMediaId = hashByMediaId }
+            func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+                let hash = hashByMediaId[details.snapshot.mediaId] ?? String(repeating: "cc", count: 32)
+                return .imported(contentHash: hash, sizeBytes: 1024)
+            }
+            func release(_ contentHash: String) {}
+        }
+
+        final class RecordingPrimaryDelivery: ItemDelivery, @unchecked Sendable {
+            let primaryProvider: PrimaryCoordinatedBlobProvider
+            let events = LockedArray<String>()
+            init(primaryProvider: PrimaryCoordinatedBlobProvider) { self.primaryProvider = primaryProvider }
+            func deliver(_ request: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
+                let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, contentHash: request.contentHash)
+                _ = try await primaryProvider.serve(lease)
+                events.append("still:\(request.details.snapshot.mediaId)")
+                onProgress(request.details.sizeBytes)
+                primaryProvider.releaseRetention(lease)
+                return .confirmed(CompletionReceipt(
+                    queueSequence: request.orderId,
+                    receiptId: "still-rcpt-\(request.orderId)",
+                    pairingId: request.pairingId,
+                    contentHash: request.contentHash,
+                    leaseToken: request.leaseToken
+                ))
+            }
+            func discardPartial(orderId: Int64, pairingId: String) async {}
+        }
+
+        final class StaticReachableProbe: DesktopProbe, @unchecked Sendable {
+            func probe() async -> ProbeResult {
+                .reachable(advertisedPairingId: "pair-2307", health: nil, capabilities: [Capabilities.livephoto])
+            }
+        }
+        final class EmptyPresence: RemotePresence, @unchecked Sendable {
+            func missing(_ hashes: [String]) async throws -> Set<String> { [] }
+        }
+        final class BusyTrackingLease: ExecutionLease, @unchecked Sendable {
+            let held = LockedBool(false)
+            func acquire() async -> Bool { held.set(true); return true }
+            func isHeld() -> Bool { held.value }
+            var hasExecutionTime: Bool { true }
+            func renew() {}
+            func update(_ status: LoopStatus) {}
+            func release() { held.set(false) }
+        }
+        final class NoopWakeScheduler: WakeScheduler, @unchecked Sendable {
+            func scheduleUnreachableProbes() {}
+            func cancelUnreachableProbes() {}
+            func scheduleWhenConditionsMet(_ reason: WaitReason) {}
+            func setBacklog(_ hasBacklog: Bool) {}
+        }
+        final class MultiLiveMovSource: OriginalResourceSource, @unchecked Sendable {
+            let payload: Data
+            init(payload: Data) { self.payload = payload }
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(payload)
+            }
+        }
+        final class SetLivePhotoChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            let liveIds: Set<String>
+            init(liveIds: Set<String>) { self.liveIds = liveIds }
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> { liveIds.intersection(mediaIds) }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_780_000_000_000 }
+        }
+
+        // 门禁反证：蜂窝网络且主开关 wifiOnly = false 时，live 放行而 backfill 被 .wifiRequired 拦截。
+        let cellularWifiOnlyFalse = LivePhotoBackfillConditions(
+            paired: true,
+            pausedByUser: false,
+            autoRuleEnabled: true,
+            backgroundBackupEnabled: true,
+            isForeground: true,
+            wifiOnly: false,
+            onUnmetered: false,
+            batteryLow: false,
+            hasPhotoAccess: true
+        )
+        XCTAssertNil(LivePhotoBackfillGate.evaluate(cellularWifiOnlyFalse, origin: .live), "蜂窝 + 主开关关仅 Wi-Fi 时，新拍 live 必须放行")
+        XCTAssertEqual(LivePhotoBackfillGate.evaluate(cellularWifiOnlyFalse, origin: .backfill), .wifiRequired, "蜂窝下即使主开关关仅 Wi-Fi，存量老图 backfill 也必须被 .wifiRequired 拦截")
+
+        // 准备 10 张超过 batchSize(8) 的新拍 Live Photo，外加 1 张瞬态失败后待优先补传的新拍 Live Photo。
+        let mediaSource = FakeFlowMediaSource()
+        try store.saveDiscoveryState(DiscoveryState(position: DiscoveryPosition(raw: Data("0".utf8)), libraryIdentity: "lib-2307"))
+        var hashMap: [String: String] = [:]
+        var liveIds = Set<String>()
+        for i in 1...10 {
+            let id = String(format: "new-live-%02d", i)
+            let h = String(format: "b%063d", i)
+            hashMap[id] = h
+            liveIds.insert(id)
+            mediaSource.addPhoto(mediaId: id, seq: Int64(i))
+        }
+        let retryId = "new-live-retry"
+        let retryHash = String(format: "c%063d", 99)
+        hashMap[retryId] = retryHash
+        liveIds.insert(retryId)
+
+        let executionLease = BusyTrackingLease()
+        let leaseCoordinator = ProviderLeaseCoordinator(isEngineBusy: { executionLease.isHeld() })
+        let sharedBlobProvider = StrictSerializedBlobProvider()
+        let primaryProvider = PrimaryCoordinatedBlobProvider(inner: sharedBlobProvider, coordinator: leaseCoordinator)
+        let primaryDelivery = RecordingPrimaryDelivery(primaryProvider: primaryProvider)
+        let companionDesktop = ControllableCompanionDesktop()
+        companionDesktop.failFirstForMedia = [retryHash]
+
+        let uploader = FlowCompanionClipUploader(
+            importer: StaticMovImporter(hash: movHash, size: Int64(movBytes.count)),
+            blobProvider: sharedBlobProvider,
+            desktop: companionDesktop,
+            currentPairingId: { "pair-2307" },
+            isEngineBusy: { executionLease.isHeld() },
+            leaseCoordinator: leaseCoordinator,
+            pollIntervalMs: 1,
+            sleepMs: { _ in }
+        )
+        let coordinator = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: MultiLiveMovSource(payload: movBytes), tempRoot: tmpDir.appendingPathComponent("live-2307-tmp", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { _ in cellularWifiOnlyFalse },
+            isForegroundProvider: { true },
+            currentPairingId: { "pair-2307" },
+            livePhotoChecker: SetLivePhotoChecker(liveIds: liveIds),
+            isEngineBusy: { leaseCoordinator.isPrimaryPreempting },
+            logger: NoopLogger()
+        )
+
+        let flowControl = FlowControlStore(directory: tmpDir.appendingPathComponent("live-2307-ctrl", isDirectory: true))
+        let engine = FlowEngine(
+            store: store,
+            media: mediaSource,
+            importer: DeterministicImporter(hashByMediaId: hashMap),
+            delivery: primaryDelivery,
+            probe: StaticReachableProbe(),
+            presence: EmptyPresence(),
+            lease: executionLease,
+            scheduler: NoopWakeScheduler(),
+            control: flowControl,
+            conditions: { Conditions(paired: true, autoBackupEnabled: true, wifiOnly: false, onUnmetered: false, batteryLow: false) },
+            inScope: { _ in true },
+            pairingId: { "pair-2307" },
+            logger: NoopLogger(),
+            afterCycle: {},
+            onOrderConfirmed: { item in
+                primaryDelivery.events.append("inline-hook:\(item.mediaId)")
+                _ = await coordinator.handlePrimaryConfirmed(item)
+            },
+            onPairingIdAdvertised: { _ in }
+        )
+
+        await engine.start()
+        await engine.trigger(.mediaChange)
+        await engine.awaitIdle()
+
+        // 验证：10 张新拍在蜂窝下同一轮紧跟主静图顺序直传完配对 .MOV（不受 batchSize = 8 限制），且 25 条存量老图全部 untouched。
+        XCTAssertEqual(sharedBlobProvider.maxConcurrent, 1, "单租约 NativeProvider 绝不允许并发重叠 serve")
+        XCTAssertEqual(companionDesktop.recordedOffers.count, 10)
+        for i in 1...10 {
+            let id = String(format: "new-live-%02d", i)
+            let h = hashMap[id]!
+            XCTAssertEqual(try store.currentForMedia(id)?.state, .confirmed)
+            let comp = try XCTUnwrap(store.companionOrder(mediaId: id, primaryHash: h))
+            XCTAssertEqual(comp.origin, .live)
+            XCTAssertEqual(comp.state, .confirmed)
+            XCTAssertEqual(comp.companionHash, movHash)
+        }
+        // 验证同一轮中每张新拍静图确认后立刻紧跟上传其配对 .MOV。
+        XCTAssertEqual(
+            companionDesktop.recordedOffers.map(\.fileName),
+            (1...10).map { String(format: "new-live-%02d.MOV", $0) }
+        )
+        for idx in 1...25 {
+            let oldId = String(format: "old-%02d", idx)
+            let oldHash = String(format: "a%063d", idx)
+            XCTAssertEqual(try store.companionOrder(mediaId: oldId, primaryHash: oldHash)?.state, .pending)
+        }
+
+        // 2. 新拍第 11 张时 .MOV 临时上传失败：绝不回滚已确认静图，且保留在 origin = .live 高优队中，下次重连即使在蜂窝也先于全部 25 条老图秒补。
+        mediaSource.addPhoto(mediaId: retryId, seq: 11)
+        await engine.trigger(.mediaChange)
+        await engine.awaitIdle()
+
+        XCTAssertEqual(try store.currentForMedia(retryId)?.state, .confirmed, "伴随 MOV 上传失败绝不得回滚已确认静图")
+        let pendingRetry = try XCTUnwrap(store.companionOrder(mediaId: retryId, primaryHash: retryHash))
+        XCTAssertEqual(pendingRetry.origin, .live)
+        XCTAssertEqual(pendingRetry.state, .pending)
+
+        // 重连后仍处于蜂窝网络（wifiOnly = false）：协调器仅排空遗留 live 订单，随后被 .wifiRequired 拦住不碰 25 条老图。
+        let retryRun = await coordinator.runIfAllowed(isForeground: true)
+        XCTAssertEqual(retryRun, .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0))
+        XCTAssertEqual(try store.companionOrder(mediaId: retryId, primaryHash: retryHash)?.state, .confirmed)
+
+        let cellularBackfillOnly = await coordinator.runIfAllowed(isForeground: true)
+        XCTAssertEqual(cellularBackfillOnly, .skipped(.wifiRequired))
+        for idx in 1...25 {
+            let oldId = String(format: "old-%02d", idx)
+            let oldHash = String(format: "a%063d", idx)
+            XCTAssertEqual(try store.companionOrder(mediaId: oldId, primaryHash: oldHash)?.state, .pending, "蜂窝下绝不允许偷跑存量老图回填")
+        }
+    }
+
+    func test_live_photo_backfill_consumes_newest_to_oldest_on_wifi_only_and_never_wedges_on_oldest() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("backfill-order-2307", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+
+        for idx in 1...25 {
+            let mediaId = String(format: "old-%02d", idx)
+            let primaryHash = String(format: "d%063d", idx)
+            _ = try store.upsertCompanionOrder(
+                NewCompanionOrder(mediaId: mediaId, primaryHash: primaryHash, pairingId: "pair-2307", origin: .backfill)
+            )
+        }
+
+        let movBytes = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("BACKFILL_2307".utf8))
+        final class BatchMovSource: OriginalResourceSource, @unchecked Sendable {
+            let payload: Data
+            init(payload: Data) { self.payload = payload }
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(payload)
+            }
+        }
+
+        final class RecordingUploader: CompanionClipUploading, @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedMediaIds: [String] = []
+            private var holdMediaId: String?
+            private var enteredCont: AsyncStream<Void>.Continuation?
+            private var releaseSem: DispatchSemaphore?
+
+            func armHold(for mediaId: String) -> AsyncStream<Void> {
+                var c: AsyncStream<Void>.Continuation!
+                let stream = AsyncStream<Void> { c = $0 }
+                lock.withLock {
+                    holdMediaId = mediaId
+                    enteredCont = c
+                    releaseSem = DispatchSemaphore(value: 0)
+                }
+                return stream
+            }
+
+            func releaseHold() {
+                lock.withLock { releaseSem }?.signal()
+            }
+
+            func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+                let semToWait: DispatchSemaphore? = lock.withLock {
+                    if holdMediaId == order.mediaId {
+                        enteredCont?.yield()
+                        enteredCont?.finish()
+                        enteredCont = nil
+                        holdMediaId = nil
+                        return releaseSem
+                    }
+                    return nil
+                }
+                if let semToWait {
+                    await Task.detached(priority: .userInitiated) { semToWait.wait() }.value
+                    if Task.isCancelled {
+                        return .networkUnavailable
+                    }
+                }
+                lock.withLock { uploadedMediaIds.append(order.mediaId) }
+                return .uploaded
+            }
+        }
+
+        final class InlineLiveChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            let liveIds: Set<String>
+            init(liveIds: Set<String>) { self.liveIds = liveIds }
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> { liveIds.intersection(mediaIds) }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_780_000_000_000 }
+        }
+
+        let onUnmetered = LockedBool(false)
+        let uploader = RecordingUploader()
+        let inlineHash = String(repeating: "e", count: 64)
+        let coord = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: BatchMovSource(payload: movBytes), tempRoot: tmpDir.appendingPathComponent("backfill-tmp-2307", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true,
+                    pausedByUser: false,
+                    autoRuleEnabled: true,
+                    backgroundBackupEnabled: true,
+                    isForeground: fg,
+                    wifiOnly: false,
+                    onUnmetered: onUnmetered.value,
+                    batteryLow: false,
+                    hasPhotoAccess: true
+                )
+            },
+            isForegroundProvider: { true },
+            currentPairingId: { "pair-2307" },
+            livePhotoChecker: InlineLiveChecker(liveIds: ["inline-cancel-live"]),
+            logger: NoopLogger()
+        )
+
+        // 1. 蜂窝下（即便 wifiOnly = false）老图回填必须被 .wifiRequired 拦住，0 上传。
+        let cellularSkip = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(cellularSkip, .skipped(.wifiRequired))
+        XCTAssertEqual(uploader.uploadedMediaIds, [])
+
+        // 2. 连上 Wi-Fi：每批 8 张，严格按新→旧顺序消费（old-25..old-18，再 old-17..old-10）。
+        onUnmetered.set(true)
+        let batch1 = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(batch1, .processed(confirmed: 8, skippedEdited: 0, failed: 0, deferred: 0))
+        XCTAssertEqual(
+            uploader.uploadedMediaIds,
+            (18...25).reversed().map { String(format: "old-%02d", $0) }
+        )
+
+        let batch2 = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(batch2, .processed(confirmed: 8, skippedEdited: 0, failed: 0, deferred: 0))
+        XCTAssertEqual(
+            Array(uploader.uploadedMediaIds.dropFirst(8)),
+            (10...17).reversed().map { String(format: "old-%02d", $0) }
+        )
+
+        // 3. 存量回填途中 Wi-Fi 掉回蜂窝（onUnmetered -> false + handleConditionsChanged）：立刻中止在途老图回填并退回 pending。
+        let entered = uploader.armHold(for: "old-09")
+        let batch3Task = Task { await coord.runIfAllowed(isForeground: true) }
+        try await awaitBoundedEvent(
+            stream: entered,
+            message: "old-09 未按时进入回填上传",
+            onTimeout: {
+                batch3Task.cancel()
+                uploader.releaseHold()
+            }
+        )
+        onUnmetered.set(false)
+        await coord.handleConditionsChanged()
+        uploader.releaseHold()
+        _ = await batch3Task.value
+        XCTAssertEqual(
+            try store.companionOrder(mediaId: "old-09", primaryHash: String(format: "d%063d", 9))?.state,
+            .pending,
+            "回填途中 Wi-Fi 切到蜂窝时必须立即取消并把在途老图退回 pending"
+        )
+
+        // 4. 用户停备取消正在进行的当轮直传（handlePrimaryConfirmed）后，inlineLiveTask 不得泄漏，后续恢复仍可正常接手补传。
+        onUnmetered.set(true)
+        let inlineEntered = uploader.armHold(for: "inline-cancel-live")
+        let inlineTask = Task {
+            await coord.handlePrimaryConfirmed(
+                ConfirmedPrimaryItem(
+                    orderId: 901,
+                    mediaId: "inline-cancel-live",
+                    bucketId: "cam",
+                    primaryHash: inlineHash,
+                    captureAtMs: 1_780_000_000_901,
+                    pairingId: "pair-2307"
+                )
+            )
+        }
+        try await awaitBoundedEvent(
+            stream: inlineEntered,
+            message: "inline-cancel-live 未按时进入直传上传",
+            onTimeout: {
+                inlineTask.cancel()
+                uploader.releaseHold()
+            }
+        )
+        await coord.cancelForUserStop()
+        uploader.releaseHold()
+        _ = await inlineTask.value
+        XCTAssertEqual(
+            try store.companionOrder(mediaId: "inline-cancel-live", primaryHash: inlineHash)?.state,
+            .pending
+        )
+        let resumed = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(resumed, .processed(confirmed: 9, skippedEdited: 0, failed: 0, deferred: 0))
+        XCTAssertEqual(
+            try store.companionOrder(mediaId: "inline-cancel-live", primaryHash: inlineHash)?.state,
+            .confirmed
+        )
+    }
+
     // MARK: - Helpers
+}
+
+private final class LockedArray<Element>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Element] = []
+    func append(_ element: Element) { lock.withLock { storage.append(element) } }
+    var values: [Element] { lock.withLock { storage } }
 }
 
 private struct TestWaitTimeoutError: Error, CustomStringConvertible {

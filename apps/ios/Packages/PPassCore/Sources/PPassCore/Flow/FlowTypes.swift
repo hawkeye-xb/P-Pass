@@ -189,6 +189,25 @@ public struct CompletionReceipt: Equatable, Sendable {
     }
 }
 
+/// 主图落库 `CONFIRMED` 后的只读事实（#2307：供同轮紧跟扩展如 iOS Live Photo 配对 `.MOV` 直传使用）。
+public struct ConfirmedPrimaryItem: Equatable, Sendable {
+    public let orderId: Int64
+    public let mediaId: String
+    public let bucketId: String
+    public let primaryHash: String
+    public let captureAtMs: Int64
+    public let pairingId: String
+
+    public init(orderId: Int64, mediaId: String, bucketId: String, primaryHash: String, captureAtMs: Int64, pairingId: String) {
+        self.orderId = orderId
+        self.mediaId = mediaId
+        self.bucketId = bucketId
+        self.primaryHash = primaryHash
+        self.captureAtMs = captureAtMs
+        self.pairingId = pairingId
+    }
+}
+
 // MARK: - 媒体源
 
 /// 照片库里的一张（只读元数据）。
