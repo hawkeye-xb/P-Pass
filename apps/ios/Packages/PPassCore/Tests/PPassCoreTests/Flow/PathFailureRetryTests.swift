@@ -481,12 +481,70 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         await eventually("expiration completed handle") { handle.completions.get().count == 1 }
 
         XCTAssertEqual(handle.completions.get(), [false])
+        XCTAssertFalse(window.hasContinuedTask, "expirationHandler 收口后必须关闭 continuedTask 窗口位")
         XCTAssertFalse(control.paused(), "expirationHandler 严禁将 paused 置为 true")
         XCTAssertFalse(FlowControlStore(directory: dir.url).paused())
         await eventually("engine settled to executionBlocked") { await rig.engine.view.waitReason == .executionBlocked }
         let view = await rig.engine.view
+        XCTAssertEqual(view.state, .waiting)
         XCTAssertEqual(view.waitReason, .executionBlocked)
         XCTAssertEqual(rig.delivery.requests.get().count, 1)
+        XCTAssertEqual(rig.probe.calls.get(), 1, "expirationHandler 触发后不得再触发多余的后台探测")
+    }
+
+    // 回归护栏：`stopCycle(.executionBlocked)` 收敛期间 `FlowEngine` 不得发布瞬时 `.idle` 视图，且并发 `awaitIdle()` 返回时必须已见 `.waiting(.executionBlocked)`。
+    func testStopCycleNeverPublishesPhantomIdleAndAwaitIdleSeesExecutionBlocked() async throws {
+        let dir = TempDir()
+        let control = FlowControlStore(directory: dir.url)
+        let window = ExecutionWindow()
+        let rig = try Rig(control: control, directory: dir, lease: window)
+        rig.photo(1, generation: 1)
+        let gate = Gate()
+        defer { gate.open() }
+        rig.sleepHook.set { _ in try await gate.wait() }
+        rig.delivery.script.update { $0.append { _ in .pathFailure("fetch_failed") } }
+        await rig.start()
+
+        window.setContinuedTask(true)
+        await rig.engine.trigger(.userContinue)
+        await eventually("entered backoff") { rig.sleeps.get() == [2_000] }
+        XCTAssertTrue(window.isAcquired)
+
+        rig.views.set([])
+        rig.afterCycleHold.set(true)
+        defer { rig.afterCycleGate.open() }
+
+        let expireTask = Task {
+            await BackgroundRun.expireContinued(engine: rig.engine, window: window)
+        }
+        await eventually("cycle released lease before afterCycle") { !window.isAcquired }
+
+        let idleStarted = Locked(false)
+        let idleViewTask = Task<EngineView, Never> {
+            idleStarted.set(true)
+            await rig.engine.awaitIdle()
+            return await rig.engine.view
+        }
+        await eventually("idleViewTask started") { idleStarted.get() }
+        _ = await rig.engine.view
+        XCTAssertEqual(rig.afterCycles.get(), 0)
+        rig.afterCycleGate.open()
+
+        await expireTask.value
+        let viewAtIdle = await idleViewTask.value
+
+        XCTAssertFalse(
+            rig.views.get().contains(where: { $0.state == .idle }),
+            "stopCycle 收敛期间严禁发布瞬时 .idle 视图"
+        )
+        XCTAssertEqual(rig.views.get().last?.state, .waiting)
+        XCTAssertEqual(rig.views.get().last?.waitReason, .executionBlocked)
+        XCTAssertEqual(
+            viewAtIdle.state,
+            .waiting,
+            "并发 awaitIdle 返回时必须已经看到 .waiting(.executionBlocked)，绝不能读到瞬时 .idle"
+        )
+        XCTAssertEqual(viewAtIdle.waitReason, .executionBlocked)
     }
 }
 #endif

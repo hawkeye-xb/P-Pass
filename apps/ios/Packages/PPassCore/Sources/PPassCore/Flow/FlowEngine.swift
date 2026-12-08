@@ -55,6 +55,10 @@ public actor FlowEngine {
     private var cycleTask: Task<Void, Never>?
     private var cycleActive = false
     private var pendingTriggers: [TriggerReason] = []
+    /// `stopCycle(_:)` 取消并等待当前循环收敛期间登记的目标等待原因：
+    /// 由 `drain()` 退出前原子落地 `enterWait`，消除 `drain()` 与 `stopCycle` 之间的瞬时 `.idle` 窗口，
+    /// 并保证并发 `awaitIdle()` 返回时 `view.waitReason` 已经就位。
+    private var pendingStopReason: WaitReason?
     private var started = false
     /// 当前正在传的是手选照片（退后台时据此打断本轮）。
     private var processingPicked = false
@@ -291,6 +295,7 @@ public actor FlowEngine {
     }
 
     private func startCycle() {
+        pendingStopReason = nil
         cycleActive = true
         cycleTask = Task { await self.drain() }
     }
@@ -320,6 +325,7 @@ public actor FlowEngine {
         let interrupted = (try? store.openRoundId()) ?? nil
         setPausedFlag(true)
         pendingTriggers.removeAll()
+        pendingStopReason = nil
         await cancelAndJoinCycle()
         do { try store.appendAudit(audit(AuditKinds.roundControlled, ["action": "pause"], roundId: .some(interrupted))) } catch { log("pause: audit failed (\(error))") }
         setStatus(LoopStatus(phase: .idle))
@@ -330,9 +336,13 @@ public actor FlowEngine {
     /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
         pendingTriggers.removeAll()
+        pendingStopReason = nil
         await cancelAndJoinCycle()
-        setStatus(LoopStatus(phase: .idle))
-        setWait(nil)
+        control.setWaitReason(nil)
+        waitReason = nil
+        paused = control.paused()
+        status = LoopStatus(phase: .idle)
+        publish()
         bump()
     }
 
@@ -368,6 +378,7 @@ public actor FlowEngine {
             return nil
         }
         pendingTriggers.removeAll()
+        pendingStopReason = nil
         await cancelAndJoinCycle()
         let boundary = Set(snapshot.targets.map { MediaOrder.key($0.mediaId) })
         let inFlight = try store.currentInStates([.transferring]).filter { boundary.contains(MediaOrder.key($0.mediaId)) }
@@ -471,8 +482,17 @@ public actor FlowEngine {
 
     private func stopCycle(_ reason: WaitReason) async {
         pendingTriggers.removeAll()
+        guard cycleTask != nil else {
+            pendingStopReason = nil
+            enterWait(reason)
+            return
+        }
+        pendingStopReason = reason
         await cancelAndJoinCycle()
-        enterWait(reason)
+        if let remaining = pendingStopReason {
+            pendingStopReason = nil
+            enterWait(remaining)
+        }
     }
 
     // MARK: 等待与唤醒
@@ -505,18 +525,25 @@ public actor FlowEngine {
     }
 
     private func enterWait(_ reason: WaitReason) {
-        setStatus(LoopStatus(phase: .idle, waitReason: reason))
-        setWait(reason)
+        control.setWaitReason(reason)
+        waitReason = reason
+        paused = control.paused()
+        status = LoopStatus(phase: .idle, waitReason: reason)
+        publish()
         registerWake(reason)
     }
 
     /// 一轮的检查 / 传输结束。[wait] 非 nil = 进「等待中」。
     private func settle(_ wait: WaitReason?) {
+        if pendingStopReason != nil { return }
         if let wait {
             enterWait(wait)
         } else {
-            setStatus(LoopStatus(phase: .idle))
-            setWait(nil)
+            control.setWaitReason(nil)
+            waitReason = nil
+            paused = control.paused()
+            status = LoopStatus(phase: .idle)
+            publish()
         }
     }
 
@@ -524,7 +551,7 @@ public actor FlowEngine {
 
     private func drain() async {
         while true {
-            while !pendingTriggers.isEmpty {
+            while !pendingTriggers.isEmpty && !Task.isCancelled {
                 let reasons = pendingTriggers
                 pendingTriggers.removeAll()
                 do {
@@ -538,11 +565,15 @@ public actor FlowEngine {
                     settle(.unexpectedError)
                 }
             }
-            if status.phase != .idle { setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason)) }
+            if status.phase != .idle && pendingStopReason == nil { setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason)) }
             // 非结构化 Task 不继承取消，保证收尾完成；再检查期间新到达的触发以免丢失。
             await Task { await self.refreshPending(); await self.afterCycle() }.value
             if pendingTriggers.isEmpty || Task.isCancelled { break }
             log("triggers \(pendingTriggers.map(\.rawValue)) arrived while the cycle was finishing; running again")
+        }
+        if let stopReason = pendingStopReason {
+            pendingStopReason = nil
+            enterWait(stopReason)
         }
         cycleActive = false
         cycleTask = nil
@@ -658,7 +689,7 @@ public actor FlowEngine {
             throw error
         }
         if !control.paused() { settle(exit) } else { setStatus(LoopStatus(phase: .idle)) }
-        if exit == nil && !control.paused() { recovered("round finished") }
+        if exit == nil && !control.paused() && pendingStopReason == nil { recovered("round finished") }
     }
 
     /// 关闭轮次；若本轮一张未碰则不发送终态。
@@ -688,6 +719,7 @@ public actor FlowEngine {
         }
         log("app left the foreground while a picked photo was in flight: stopping the loop; it resumes on the next foreground")
         pendingTriggers.removeAll()
+        pendingStopReason = nil
         await cancelAndJoinCycle()
         setStatus(LoopStatus(phase: .idle))
         bump()
