@@ -131,7 +131,15 @@ async fn clock_jump_expires_inflight_pairing_tokens() {
     // 保留此语义（对合法用户友好——网络抖动/时钟误差不惩罚配对），不改为
     // "过期即消耗"（那会让时钟误差直接杀掉一次配对尝试）。若未来要提高
     // 安全性，选项是 pairing.rs 消费时检查过期并销毁令牌。
+    //
+    // 重试必须换一条新连接：第一次过期令牌被拒时，服务端回包后以 401 关闭这条连接
+    // （router.rs `close_not_paired`）。远端关闭帧可能仍在途，此时 `ConnectionCache`
+    // 会让下一次 `connect` 复用这条将死的连接——`open_bi` 在本地成功，随后
+    // `recv_frame` 收到 `PeerClosed { code: 401 }`，把传输层关闭竞态误报成本剧本失败。
+    // 清掉本地缓存的 daemon 连接，下一次 connect 重新拨号，让本剧本只考察
+    // 「过期令牌按请求时评估」这一业务语义。
     clock.store(T0, Ordering::Relaxed);
+    phone.close_peer(dtp.node_id());
     let resp = send_pair(&phone, dtp.node_id(), &token_hex, "跳钟设备重试").await;
     assert!(resp.ok, "expiry is evaluated per-request; a never-consumed token revives after the clock normalizes: {resp:?}");
 
