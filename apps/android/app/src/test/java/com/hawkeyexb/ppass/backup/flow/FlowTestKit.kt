@@ -343,6 +343,9 @@ internal class Rig(
 
     /** 目录来源是否全部可读（控制 SOURCE_UNAVAILABLE 自愈检查）。 */
     var sourcesReadable = true
+    /** 引擎请求退避等待的记录与可选挂起钩子。 */
+    val sleeps = mutableListOf<Long>()
+    var sleepHook: (suspend (Long) -> Unit)? = null
 
     init {
         foreground.bootNow = { boot }
@@ -410,6 +413,10 @@ internal class Rig(
                 netEvents += "route"
                 return routeOk
             }
+        },
+        delayMs = { ms ->
+            sleeps += ms
+            sleepHook?.invoke(ms) ?: kotlinx.coroutines.delay(ms)
         },
     ).also { it.start() }
 

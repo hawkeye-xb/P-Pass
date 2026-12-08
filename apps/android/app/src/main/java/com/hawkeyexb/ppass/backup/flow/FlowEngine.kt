@@ -29,6 +29,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -87,6 +89,8 @@ internal class FlowEngine(
     private val folderDiscovery: (() -> Sequence<MediaSnapshot>)? = null,
     /** 检查已登记目录来源是否均可读，用于前台恢复时清除 [WaitReason.SOURCE_UNAVAILABLE]。 */
     private val sourcesReadable: () -> Boolean = { true },
+    /** 可注入退避等待（单测用虚拟时间驱动）。 */
+    private val delayMs: suspend (Long) -> Unit = { delay(it) },
 ) {
     // 写 `_status` 就是写原始运行态；要不要刷新通知 / 首页由 [LoopStatusCell] 按「值变了 + 节流」决定。
     private val _status = LoopStatusCell(scope, publish = { foreground.update(it) }, now = monotonicClock)
@@ -807,7 +811,7 @@ internal class FlowEngine(
                 log.log("order ${item.order.id} picked twice in one round; stopping to avoid a spin")
                 return null
             }
-            when (val step = process(item, pid)) {
+            when (val step = process(item, round, pid)) {
                 StepResult.Next -> Unit
                 is StepResult.Exit -> return step.reason
             }
@@ -835,7 +839,18 @@ internal class FlowEngine(
 
     private sealed interface StepResult {
         data object Next : StepResult
-        data class Exit(val reason: WaitReason) : StepResult
+        data class Exit(val reason: WaitReason?) : StepResult
+    }
+
+    private sealed interface DeliveryAttemptResult {
+        data class Outcome(val outcome: DeliveryOutcome) : DeliveryAttemptResult
+        data class Stop(val reason: WaitReason?) : DeliveryAttemptResult
+    }
+
+    private sealed interface RetryDecision {
+        data object Retry : RetryDecision
+        data object AbortRetry : RetryDecision
+        data class Stop(val reason: WaitReason?) : RetryDecision
     }
 
     /** 取件固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试 / 桌面缺失）。 */
@@ -963,18 +978,18 @@ internal class FlowEngine(
         scanTo?.let(store::advanceScan)
     }
 
-    private suspend fun process(item: WorkItem, pid: PairingId): StepResult = when (item) {
-        is WorkItem.Existing -> processExisting(item.order, pid)
-        is WorkItem.Fresh -> processFresh(item.snapshot, item.origin, pid)
+    private suspend fun process(item: WorkItem, round: Round, pid: PairingId): StepResult = when (item) {
+        is WorkItem.Existing -> processExisting(item.order, round, pid)
+        is WorkItem.Fresh -> processFresh(item.snapshot, item.origin, round, pid)
         is WorkItem.Upgrade -> processUpgrade(item.order, pid)
-        is WorkItem.Picked -> processPicked(item.item, pid)
+        is WorkItem.Picked -> processPicked(item.item, round, pid)
     }
 
     /**
      * 传输一张手选照片（复用导入 → provider → offer 链路），不查 MediaStore、不建 order、不推进游标。
      * 桌面哈希命中时直接记「已有」。
      */
-    private suspend fun processPicked(item: PickedItem, pid: PairingId): StepResult {
+    private suspend fun processPicked(item: PickedItem, round: Round, pid: PairingId): StepResult {
         val store = checkNotNull(picked)
         fun settle(state: PickedState): StepResult {
             store.mark(item.id, state)
@@ -1004,8 +1019,13 @@ internal class FlowEngine(
         val request = DeliveryRequest(item.queueSequence, pid, hash, details, source = FLOW_SOURCE_PICKED)
         return releasingOnAbort(hash) {
             _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(item.queueSequence, item.fileName, 0L, imported.sizeBytes))
-            var outcome = deliverOnce(request)
-            if (outcome is DeliveryOutcome.ItemFailure) outcome = deliverOnce(request)
+            val outcome = when (val attempt = deliverWithRetries(request, round, logItemRetry = false)) {
+                is DeliveryAttemptResult.Outcome -> attempt.outcome
+                is DeliveryAttemptResult.Stop -> {
+                    importer.release(hash)
+                    return@releasingOnAbort StepResult.Exit(attempt.reason)
+                }
+            }
             when (outcome) {
                 is DeliveryOutcome.Confirmed -> {
                     val receipt = outcome.receipt
@@ -1128,7 +1148,7 @@ internal class FlowEngine(
         return null to reason
     }
 
-    private suspend fun processFresh(snapshot: MediaSnapshot, origin: Origin, pid: PairingId): StepResult {
+    private suspend fun processFresh(snapshot: MediaSnapshot, origin: Origin, round: Round, pid: PairingId): StepResult {
         val progress = progressOf(snapshot, origin)
         val details = withContext(io) { media.lookup(snapshot.mediaId) }
         if (details == null || !inScope(details.snapshot.bucketId, details.snapshot.dateAddedSec, details.snapshot.mediaId)) {
@@ -1167,7 +1187,7 @@ internal class FlowEngine(
                         NewOrder(snapshot.mediaId, version, bucket, imported.contentHash, OrderState.TRANSFERRING, pid.value, imported.locationRedacted, added),
                     )
                     bump()
-                    deliverAndCommit(row, imported.contentHash, details, progress, pid)
+                    deliverAndCommit(row, imported.contentHash, details, progress, round, pid)
                 }
             }
         }
@@ -1177,7 +1197,7 @@ internal class FlowEngine(
      * 已有 order（遗留续传 / 对账补传）：开始前按原图、版本、范围重检；重新导入（暂停 / revoke 会放掉全部导入）
      * 拿 hash 与行里记的比对，通过后置为传输中。已有 order 提交时**不推进任何游标**。
      */
-    private suspend fun processExisting(order: Order, pid: PairingId): StepResult {
+    private suspend fun processExisting(order: Order, round: Round, pid: PairingId): StepResult {
         val transferring = order.state == OrderState.TRANSFERRING
         val details = withContext(io) { media.lookup(order.mediaId) }
         if (details == null || details.snapshot.sourceVersion != order.sourceVersion) {
@@ -1219,14 +1239,14 @@ internal class FlowEngine(
                     NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.TRANSFERRING, pid.value, current.locationRedacted, details.snapshot.dateAddedSec),
                 )
                 bump()
-                return@releasingOnAbort deliverAndCommit(row, hash, details, Progress(), pid)
+                return@releasingOnAbort deliverAndCommit(row, hash, details, Progress(), round, pid)
             }
             if (!store.transition(order.id, OPEN, OrderState.TRANSFERRING, contentHash = hash)) {
                 importer.release(hash)
                 return@releasingOnAbort StepResult.Next
             }
             val row = store.get(order.id)!!.copy(contentHash = hash)
-            deliverAndCommit(row, hash, details, Progress(), pid)
+            deliverAndCommit(row, hash, details, Progress(), round, pid)
         }
     }
 
@@ -1253,14 +1273,15 @@ internal class FlowEngine(
         return settled
     }
 
-    private suspend fun deliverAndCommit(order: Order, hash: String, details: MediaDetails, progress: Progress, pid: PairingId): StepResult {
+    private suspend fun deliverAndCommit(order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pid: PairingId): StepResult {
         val request = DeliveryRequest(order.id, pid, hash, details)
         _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(order.id, details.fileName, 0L, details.sizeBytes))
-        var outcome = deliverOnce(request)
-        if (outcome is DeliveryOutcome.ItemFailure) {
-            // 单张失败立即重试 1 次。
-            log.log("order ${order.id}: item failure (${outcome.reason}); retrying once")
-            outcome = deliverOnce(request)
+        val outcome = when (val attempt = deliverWithRetries(request, round)) {
+            is DeliveryAttemptResult.Outcome -> attempt.outcome
+            is DeliveryAttemptResult.Stop -> {
+                importer.release(hash)
+                return StepResult.Exit(attempt.reason)
+            }
         }
         return when (outcome) {
             is DeliveryOutcome.Confirmed -> {
@@ -1339,6 +1360,66 @@ internal class FlowEngine(
                 // 版本不兼容兜底（握手时兼容但途中对端变更）：不计次数，order 保持可续传。
                 log.log("order ${order.id}: version mismatch (${outcome.side} outdated); leaving it resumable")
                 StepResult.Exit(waitReasonOf(outcome.side))
+            }
+        }
+    }
+
+    private fun retryDecision(round: Round, requestPairingId: PairingId): RetryDecision {
+        if (control.paused()) return RetryDecision.Stop(null)
+        waitReasonOf(conditions(), round.userPresent)?.let { return RetryDecision.Stop(it) }
+        if (!foreground.isHeld()) return RetryDecision.Stop(WaitReason.FGS_BLOCKED)
+        val currentPid = pairingId() ?: return RetryDecision.Stop(WaitReason.NOT_PAIRED)
+        if (currentPid != requestPairingId) return RetryDecision.AbortRetry
+        return RetryDecision.Retry
+    }
+
+    /**
+     * 传输单张并根据结果执行有限重试：
+     * - [DeliveryOutcome.ItemFailure]：维持既有语义，立即重试 1 次（独立计数，不占 `PathFailure` 预算）；
+     * - [DeliveryOutcome.PathFailure]（非 `pairing_changed`）：仅在网络条件、FGS 租约与未暂停均满足时，
+     *   同轮最多短退避原地重试 2 次（2s / 4s）。
+     */
+    private suspend fun deliverWithRetries(
+        request: DeliveryRequest,
+        round: Round,
+        logItemRetry: Boolean = true,
+    ): DeliveryAttemptResult {
+        var itemRetries = 0
+        var pathRetries = 0
+        while (true) {
+            val outcome = deliverOnce(request)
+            when {
+                outcome is DeliveryOutcome.ItemFailure && itemRetries == 0 -> {
+                    itemRetries++
+                    if (logItemRetry) {
+                        log.log("order ${request.orderId}: item failure (${outcome.reason}); retrying once")
+                    }
+                }
+                outcome is DeliveryOutcome.PathFailure &&
+                    outcome.reason != "pairing_changed" &&
+                    pathRetries < PATH_FAILURE_RETRY_DELAYS_MS.size -> {
+                    currentCoroutineContext().ensureActive()
+                    when (val pre = retryDecision(round, request.pairingId)) {
+                        RetryDecision.Retry -> Unit
+                        RetryDecision.AbortRetry -> return DeliveryAttemptResult.Outcome(outcome)
+                        is RetryDecision.Stop -> return DeliveryAttemptResult.Stop(pre.reason)
+                    }
+                    val backoffMs = PATH_FAILURE_RETRY_DELAYS_MS[pathRetries]
+                    pathRetries++
+                    log.log(
+                        "flow path_failure retry: orderId=${request.orderId} " +
+                            "attempt=$pathRetries/${PATH_FAILURE_RETRY_DELAYS_MS.size} " +
+                            "reason=${outcome.reason} backoffMs=$backoffMs",
+                    )
+                    delayMs(backoffMs)
+                    currentCoroutineContext().ensureActive()
+                    when (val post = retryDecision(round, request.pairingId)) {
+                        RetryDecision.Retry -> Unit
+                        RetryDecision.AbortRetry -> return DeliveryAttemptResult.Outcome(outcome)
+                        is RetryDecision.Stop -> return DeliveryAttemptResult.Stop(post.reason)
+                    }
+                }
+                else -> return DeliveryAttemptResult.Outcome(outcome)
             }
         }
     }
@@ -1583,6 +1664,8 @@ internal class FlowEngine(
     companion object {
         private const val SOURCE_BATCH = 64
         private const val RETRY_BATCH = 32
+        /** 同轮 `pathFailure` 短退避等待序列（2s / 4s，总额外退避封顶 6s）。 */
+        internal val PATH_FAILURE_RETRY_DELAYS_MS = listOf(2_000L, 4_000L)
 
         /**
          * `fetch_failed` 与 `pairing_mismatch` 属于暂时性拒绝，下轮再试；其余拒绝对该照片持久记下不再尝试。

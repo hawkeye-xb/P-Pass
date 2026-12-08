@@ -90,12 +90,12 @@ final class FlowEngineTests: XCTestCase {
         let rig = try Rig()
         rig.photo(1, generation: 7)
         rig.photo(2, generation: 7)
-        rig.delivery.script.update { $0.append { _ in .pathFailure("fetch_failed") } }
+        rig.delivery.script.update { s in for _ in 0..<(FlowEngine.pathFailureRetryDelaysMs.count + 1) { s.append { _ in .pathFailure("fetch_failed") } } }
         await rig.start()
         await rig.trigger()
         XCTAssertEqual(try rig.state(1), .transferring)
         await rig.trigger()
-        XCTAssertEqual(rig.delivery.deliveredIds, [1, 1, 2])
+        XCTAssertEqual(rig.delivery.deliveredIds, [1, 1, 1, 1, 2])
         XCTAssertEqual(try rig.state(2), .confirmed)
     }
 
@@ -397,7 +397,7 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(view.state, .waiting)
         XCTAssertEqual(rig.scheduler.unreachableProbes.get(), 1, "#652：对端失败同样登记探测梯")
 
-        rig.delivery.script.update { $0.append { _ in .pathFailure("fetch_failed") } }
+        rig.delivery.script.update { s in for _ in 0..<(FlowEngine.pathFailureRetryDelaysMs.count + 1) { s.append { _ in .pathFailure("fetch_failed") } } }
         await rig.trigger()
         XCTAssertEqual(try rig.state(1), .transferring)
         view = await rig.engine.view
