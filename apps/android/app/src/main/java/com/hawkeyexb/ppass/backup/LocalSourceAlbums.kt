@@ -35,6 +35,18 @@ internal fun collectLocalBackupBucketNames(
     folderRecords: Iterable<FolderRecord>,
     mediaBuckets: Iterable<MediaScanner.Bucket>,
     unnamedName: String,
+): Map<Long, String> = collectLocalBackupBucketNames(
+    selectedBucketIds = selectedBucketIds,
+    folderRecords = folderRecords,
+    mediaBucketNames = mediaBuckets.associate { it.id to it.name },
+    unnamedName = unnamedName,
+)
+
+internal fun collectLocalBackupBucketNames(
+    selectedBucketIds: Set<Long>,
+    folderRecords: Iterable<FolderRecord>,
+    mediaBucketNames: Map<Long, String?>,
+    unnamedName: String,
 ): Map<Long, String> {
     val names = HashMap<Long, String>()
     for (record in folderRecords) {
@@ -42,13 +54,63 @@ internal fun collectLocalBackupBucketNames(
             resolveAlbumDisplayName(record.displayName, unnamedName)?.let { names[record.bucketId] = it }
         }
     }
-    for (bucket in mediaBuckets) {
-        if (bucket.id in selectedBucketIds) {
-            resolveAlbumDisplayName(bucket.name, unnamedName)?.let { names[bucket.id] = it }
+    for ((bucketId, rawName) in mediaBucketNames) {
+        if (bucketId in selectedBucketIds) {
+            resolveAlbumDisplayName(rawName, unnamedName)?.let { names[bucketId] = it }
         }
     }
     return names
 }
+
+/** 按目标 `bucketId` 缓存 `BUCKET_DISPLAY_NAME`（避免每次打开相册页触发全表扫描）。 */
+internal class MediaBucketNameCache(
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val ttlMs: Long = 60_000L,
+) {
+    private data class Entry(val exists: Boolean, val name: String?, val loadedAtMs: Long)
+
+    private val lock = Any()
+    private val cacheEntries = HashMap<Long, Entry>()
+
+    fun resolve(
+        bucketIds: Set<Long>,
+        fetch: (Set<Long>) -> Map<Long, String?>,
+    ): Map<Long, String?> {
+        if (bucketIds.isEmpty()) return emptyMap()
+        val now = clockMs()
+        val missing = synchronized(lock) {
+            bucketIds.filter { id ->
+                val e = cacheEntries[id]
+                e == null || now - e.loadedAtMs >= ttlMs
+            }.toSet()
+        }
+        val fetched = if (missing.isEmpty()) {
+            null
+        } else {
+            runCatching { fetch(missing) }.getOrNull()
+        }
+        return synchronized(lock) {
+            if (fetched != null) {
+                val loadedAt = clockMs()
+                for (id in missing) {
+                    cacheEntries[id] = Entry(exists = id in fetched, name = fetched[id], loadedAtMs = loadedAt)
+                }
+            }
+            buildMap {
+                for (id in bucketIds) {
+                    val e = cacheEntries[id]
+                    if (e != null && e.exists) put(id, e.name)
+                }
+            }
+        }
+    }
+
+    fun clear() = synchronized(lock) { cacheEntries.clear() }
+}
+
+private val localSourceBucketNameCache = MediaBucketNameCache()
+
+internal fun clearLocalSourceBucketNameCache() = localSourceBucketNameCache.clear()
 
 /**
  * 结合「已选 bucketIds + bucket 名称映射 + 本机已确认 orders」构建各来源相册的镜像快照：
@@ -101,13 +163,15 @@ internal fun loadLocalBackupAlbumSnapshots(context: Context): List<LocalBackupAl
     val unnamedName = app.getString(R.string.bucket_unnamed)
 
     val folderRecords = FolderAccess.registry(app).allRecords()
-    val mediaBuckets = if (selected.any { !isFolderId(it) }) {
-        runCatching { MediaScanner(app.contentResolver).listBuckets() }
-            .getOrDefault(emptyList())
+    val selectedMediaIds = selected.filterNot(::isFolderId).toSet()
+    val mediaBucketNames = if (selectedMediaIds.isNotEmpty()) {
+        localSourceBucketNameCache.resolve(selectedMediaIds) { missing ->
+            MediaScanner(app.contentResolver).bucketDisplayNames(missing)
+        }
     } else {
-        emptyList()
+        emptyMap()
     }
-    val names = collectLocalBackupBucketNames(selected, folderRecords, mediaBuckets, unnamedName)
+    val names = collectLocalBackupBucketNames(selected, folderRecords, mediaBucketNames, unnamedName)
     if (names.isEmpty()) return emptyList()
     val snapshots = liveFlowRuntime()?.store?.readCurrentOrders { seq ->
         buildLocalBackupAlbumSnapshots(selected, names, seq, sinceSec, unnamedName = unnamedName)

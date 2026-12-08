@@ -746,6 +746,14 @@ fun PPassApp() {
             DisposableEffect(holder) {
                 onDispose { holder.dispose() }
             }
+            DisposableEffect(holder, lifecycleOwner) {
+                val observer = holder.lifecycleObserver()
+                lifecycleOwner.lifecycle.addObserver(observer)
+                onDispose {
+                    lifecycleOwner.lifecycle.removeObserver(observer)
+                    holder.onStop()
+                }
+            }
             LaunchedEffect(holder) {
                 holder.notices.collect { snackbarHostState.showSnackbar(context.getString(it)) }
             }
@@ -945,37 +953,58 @@ fun PPassApp() {
             var scopeUnreadable by remember { mutableStateOf(false) }
             var scopeSince by remember { mutableStateOf(BackupScopeStore(context).sinceSec()) }
             val scopeOn = ruleOn && (scopeUnreadable || (selectedBucketCount ?: 0) > 0)
+            val existingMediaBuckets by holder.existingMediaBuckets
+            var effectiveSelectedBuckets by remember { mutableStateOf<Set<Long>?>(null) }
+            var existingFolderIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+            var effectiveScopeLoaded by remember { mutableStateOf(false) }
             LaunchedEffect(mediaAccess, resumeCount) {
-                scopeUnreadable = withContext(Dispatchers.IO) { BackupScopeStore(context).readScope() is ScopeRead.Unreadable }
-                scopeSince = withContext(Dispatchers.IO) { BackupScopeStore(context).sinceSec() }
-                val listed = withContext(Dispatchers.IO) {
-                    if (mediaAccess == MediaAccess.FULL) {
-                        runCatching { MediaScanner(context.contentResolver).listBuckets() }.getOrNull()
-                    } else {
-                        null
-                    }
-                }
-                val effectiveSelected = withContext(Dispatchers.IO) {
+                val snapshot = withContext(Dispatchers.IO) {
                     val store = BackupScopeStore(context)
                     val folderIds = com.hawkeyexb.ppass.backup.folder.FolderAccess.registry(context).allRecords()
                         .mapTo(HashSet()) { it.bucketId }
-                    com.hawkeyexb.ppass.backup.effectiveBackupScope(store.scope(), store.knownBucketIds(), folderIds, store.sinceSec())?.buckets
-                }
-                hasUsableFolder = withContext(Dispatchers.IO) {
-                    val store = BackupScopeStore(context)
-                    val folderIds = com.hawkeyexb.ppass.backup.folder.FolderAccess.registry(context).allRecords()
-                        .mapTo(HashSet()) { it.bucketId }
-                    com.hawkeyexb.ppass.backup.SourceAvailability.hasUsableFolder(
+                    val since = store.sinceSec()
+                    val savedScope = store.scope()
+                    val known = store.knownBucketIds()
+                    val effectiveSelected = com.hawkeyexb.ppass.backup.effectiveBackupScope(
+                        savedScope, known, folderIds, since,
+                    )?.buckets
+                    val usableFolder = com.hawkeyexb.ppass.backup.SourceAvailability.hasUsableFolder(
                         selected = store.selectedBucketIds(),
-                        known = store.knownBucketIds() ?: emptySet(),
+                        known = known ?: emptySet(),
                         existingFolders = folderIds,
                     )
+                    ScopeHomeSnapshot(
+                        unreadable = store.readScope() is ScopeRead.Unreadable,
+                        sinceSec = since,
+                        effectiveSelected = effectiveSelected,
+                        folderIds = folderIds,
+                        hasUsableFolder = usableFolder,
+                    )
                 }
-                val folderIds = withContext(Dispatchers.IO) {
-                    com.hawkeyexb.ppass.backup.folder.FolderAccess.registry(context).allRecords().mapTo(HashSet()) { it.bucketId }
+                scopeUnreadable = snapshot.unreadable
+                scopeSince = snapshot.sinceSec
+                effectiveSelectedBuckets = snapshot.effectiveSelected
+                existingFolderIds = snapshot.folderIds
+                hasUsableFolder = snapshot.hasUsableFolder
+                effectiveScopeLoaded = true
+                selectedFolderCount = snapshot.effectiveSelected?.count {
+                    com.hawkeyexb.ppass.backup.folder.isFolderId(it) && it in snapshot.folderIds
+                } ?: 0
+                val existing = if (mediaAccess == MediaAccess.FULL) {
+                    existingMediaBuckets?.plus(snapshot.folderIds)
+                } else {
+                    null
                 }
-                selectedFolderCount = effectiveSelected?.count { com.hawkeyexb.ppass.backup.folder.isFolderId(it) && it in folderIds } ?: 0
-                selectedBucketCount = selectedExistingCount(effectiveSelected, listed?.map { it.id }?.toSet()?.plus(folderIds))
+                selectedBucketCount = selectedExistingCount(snapshot.effectiveSelected, existing)
+            }
+            LaunchedEffect(existingMediaBuckets, effectiveScopeLoaded, effectiveSelectedBuckets, existingFolderIds, mediaAccess) {
+                if (!effectiveScopeLoaded) return@LaunchedEffect
+                val existing = if (mediaAccess == MediaAccess.FULL) {
+                    existingMediaBuckets?.plus(existingFolderIds)
+                } else {
+                    null
+                }
+                selectedBucketCount = selectedExistingCount(effectiveSelectedBuckets, existing)
             }
             val scope = rememberCoroutineScope()
             LaunchedEffect(Unit) {
@@ -1611,3 +1640,11 @@ private fun clearLocalPairing(
         }
     }
 }
+
+private data class ScopeHomeSnapshot(
+    val unreadable: Boolean,
+    val sinceSec: Long?,
+    val effectiveSelected: Set<Long>?,
+    val folderIds: Set<Long>,
+    val hasUsableFolder: Boolean,
+)

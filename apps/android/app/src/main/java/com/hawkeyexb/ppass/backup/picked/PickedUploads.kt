@@ -1,5 +1,6 @@
 package com.hawkeyexb.ppass.backup.picked
 
+import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -48,23 +49,55 @@ object PickedUploads {
         return items.size
     }
 
-    /** 有限访问下将系统当前可见照片按手选链路传一次（不进备份范围，不跟传后续新增）。 */
+    private val ALLOWED_IMAGES_PROJECTION = arrayOf(
+        MediaStore.Images.Media._ID,
+        MediaStore.MediaColumns.DISPLAY_NAME,
+        MediaStore.MediaColumns.SIZE,
+        MediaStore.MediaColumns.DATE_TAKEN,
+        MediaStore.MediaColumns.MIME_TYPE,
+    )
+
+    /** 有限访问下将系统当前可见照片按手选链路单次批量投影入队（不进备份范围，不逐张二次查库）。 */
     fun enqueueAllowedImages(context: Context): Int {
         val app = context.applicationContext
-        val uris = runCatching {
+        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val items = runCatching {
             app.contentResolver.query(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                arrayOf(MediaStore.Images.Media._ID),
+                collection,
+                ALLOWED_IMAGES_PROJECTION,
                 null,
                 null,
                 "${MediaStore.Images.Media._ID} ASC",
             )?.use { c ->
+                val idIdx = c.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idIdx < 0) return@use emptyList()
+                val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                val takenIdx = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
+                val mimeIdx = c.getColumnIndex(MediaStore.MediaColumns.MIME_TYPE)
                 buildList {
-                    while (c.moveToNext()) add(android.content.ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0)))
+                    while (c.moveToNext()) {
+                        val id = c.getLong(idIdx)
+                        val rawName = if (nameIdx >= 0 && !c.isNull(nameIdx)) c.getString(nameIdx).orEmpty() else ""
+                        val size = if (sizeIdx >= 0 && !c.isNull(sizeIdx)) c.getLong(sizeIdx) else 0L
+                        val taken = if (takenIdx >= 0 && !c.isNull(takenIdx)) c.getLong(takenIdx) else 0L
+                        val rawMime = if (mimeIdx >= 0 && !c.isNull(mimeIdx)) c.getString(mimeIdx).orEmpty() else ""
+                        add(
+                            NewPicked(
+                                uri = ContentUris.withAppendedId(collection, id).toString(),
+                                fileName = rawName.ifBlank { id.toString() },
+                                mimeType = rawMime.ifBlank { "image/*" },
+                                sizeBytes = size,
+                                captureAtMs = taken,
+                            )
+                        )
+                    }
                 }
             }
         }.getOrNull().orEmpty()
-        return enqueue(app, uris)
+        if (items.isEmpty()) return 0
+        store(app).addBatch(items)
+        return items.size
     }
 
     /** 这张传完（不论结局）：放掉持久授权。系统对每个 App 最多保留 5000 个，不放会越攒越多。 */

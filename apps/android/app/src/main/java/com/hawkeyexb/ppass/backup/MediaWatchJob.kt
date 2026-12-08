@@ -16,7 +16,6 @@ import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.transport.PairingStore
-import com.hawkeyexb.ppass.backup.flow.requestFlowWake
 import kotlin.concurrent.thread
 
 /** 必须保持稳定常量：系统按 job ID 转交运行期间的变更，改值会清空旧队列。 */
@@ -129,13 +128,16 @@ class MediaWatchJob : JobService() {
                 val paired = PairingStore(ctx.filesDir).load() != null
                 if (paired && autoEnabled) {
                     dispatchWatchBackup(ctx)
-                    requestFlowWake(ctx, com.hawkeyexb.ppass.backup.flow.TriggerReason.MEDIA_CHANGE)
                 }
             } catch (t: Throwable) {
                 PLog.w(TAG, "dispatch failed", t)
             } finally {
-                // 无论派活成败都要重挂，避免监听永久丢失；释放前重读开关以防与关闭操作竞态。
-                if (AutoBackupPrefs(ctx.filesDir).enabled()) scheduleMediaWatchNow(ctx)
+                // 无论派活成败都要重挂，避免监听永久丢失；释放前重读开关以防与关闭操作竞态，关闭时补齐 jobFinished。
+                if (AutoBackupPrefs(ctx.filesDir).enabled()) {
+                    scheduleMediaWatchNow(ctx)
+                } else {
+                    jobFinished(params, false)
+                }
             }
         }
         return true

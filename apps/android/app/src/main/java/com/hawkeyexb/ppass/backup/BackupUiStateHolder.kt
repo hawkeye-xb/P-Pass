@@ -3,11 +3,14 @@ package com.hawkeyexb.ppass.backup
 import android.content.ContentResolver
 import android.content.Context
 import android.database.ContentObserver
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableStateOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.flow.AndroidFlowRuntime
 import com.hawkeyexb.ppass.backup.flow.EngineView
@@ -48,6 +51,7 @@ import com.hawkeyexb.ppass.ui.ConnectionState
 import com.hawkeyexb.ppass.ui.TimelineSubscriptionHolder
 import com.hawkeyexb.ppass.ui.selectedExistingCount
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -66,14 +70,76 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class BackupUiStateHolder(
+internal const val MEDIA_CHANGE_DEBOUNCE_MS = 500L
+
+internal interface MediaChangeRegistrar {
+    fun register(uris: List<Uri?>, onChange: () -> Unit): Boolean
+    fun unregister()
+}
+
+private class AndroidMediaChangeRegistrar(
+    private val resolver: ContentResolver,
+) : MediaChangeRegistrar {
+    private var observer: ContentObserver? = null
+
+    override fun register(uris: List<Uri?>, onChange: () -> Unit): Boolean {
+        if (observer != null) return true
+        val created = runCatching {
+            object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    onChange()
+                }
+            }
+        }.getOrNull() ?: return false
+        var anyRegistered = false
+        for (uri in uris) {
+            if (uri == null) continue
+            runCatching {
+                resolver.registerContentObserver(uri, true, created)
+                anyRegistered = true
+            }
+        }
+        if (!anyRegistered) return false
+        observer = created
+        return true
+    }
+
+    override fun unregister() {
+        val current = observer ?: return
+        observer = null
+        runCatching { resolver.unregisterContentObserver(current) }
+    }
+}
+
+internal fun mediaStoreObserverUris(): List<Uri?> = listOf(
+    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+)
+
+class BackupUiStateHolder internal constructor(
     private val context: Context,
     private val client: DaemonClient,
     @Suppress("UNUSED_PARAMETER") identity: IdentityStore,
     private val pairing: Pairing,
     private val scopeStore: BackupScopeStore = BackupScopeStore(context),
+    mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mediaRegistrar: MediaChangeRegistrar = AndroidMediaChangeRegistrar(context.contentResolver),
+    private val observedUris: () -> List<Uri?> = ::mediaStoreObserverUris,
+    private val mediaChangeDebounceMs: Long = MEDIA_CHANGE_DEBOUNCE_MS,
+    private val gatewayProvider: suspend () -> EngineGateway? = { runtimeFor(context)?.let(::engineGatewayFor) },
+    private val scannerFactory: () -> MediaScanner = { MediaScanner(context.contentResolver) },
+    private val mediaAccessProvider: () -> MediaAccess = { currentMediaAccess(context) },
+    private val folderBucketsOverride: (() -> Set<Long>)? = null,
+    private val mergedDuplicatesProvider: (Set<Long>?, Long?) -> Int = { bucketIds, sinceSec ->
+        runCatching {
+            com.hawkeyexb.ppass.backup.flow.liveFlowRuntime()?.store?.readCurrentOrders { seq ->
+                com.hawkeyexb.ppass.ui.mergedDuplicateCountOf(seq, bucketIds, sinceSec)
+            } ?: 0
+        }.getOrDefault(0)
+    },
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val scope = CoroutineScope(SupervisorJob() + mainDispatcher)
     private val _state = mutableStateOf<BackupUiState>(BackupUiState.Idle)
     val state: State<BackupUiState> get() = _state
 
@@ -131,35 +197,35 @@ class BackupUiStateHolder(
     private val _mergedDuplicates = mutableStateOf(0)
     val mergedDuplicates: State<Int> get() = _mergedDuplicates
 
-    private val mediaObserver: ContentObserver
+    /** 供首页复用轻量定向校验后的已存在 MediaStore 相册 ID，避免重复调用 `listBuckets()`。 */
+    private val _existingMediaBuckets = mutableStateOf<Set<Long>?>(null)
+    val existingMediaBuckets: State<Set<Long>?> get() = _existingMediaBuckets
+
     private val refreshPending = AtomicBoolean(false)
+    private val pendingRecount = AtomicBoolean(false)
+    @Volatile private var foregroundActive = false
     @Volatile private var inScopeTotal: Long? = null
     @Volatile private var existingBuckets: Set<Long>? = null
     @Volatile private var folderBuckets: Set<Long> = emptySet()
     @Volatile private var gateway: EngineGateway? = null
+    private var observerRegistered = false
+    private var dirtyWhileStopped = false
+    private var resumedOnce = false
+    private var stoppedSinceStart = false
+    private var mediaDebounceJob: Job? = null
+    private var lastScopeLoaded = false
     private var lastBucketIds: Set<Long>? = null
+    private var lastSinceSec: Long? = null
     private var lastNoAlbums = false
     private var countsUnreadableLogged = false
     private val accessGate = MediaAccessRecountGate()
 
     init {
-        scope.launch {
-            refresh(recount = true)
-        }
         scope.launch { subscribe() }
         scope.launch {
             flowDeliveryPairingLoss.changes.collect {
                 pairingLostState.syncFrom(flowDeliveryPairingLoss, PairingId(pairing.pairingId))
             }
-        }
-        mediaObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
-            override fun onChange(selfChange: Boolean) {
-                gateway?.onMediaChanged()
-                scheduleRefresh(recount = true)
-            }
-        }
-        runCatching {
-            context.contentResolver.registerContentObserver(MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL), true, mediaObserver)
         }
     }
 
@@ -173,14 +239,26 @@ class BackupUiStateHolder(
 
     @OptIn(FlowPreview::class)
     private suspend fun subscribe() {
-        var runtime = withContext(Dispatchers.IO) { runtimeFor(context) }
-        while (runtime == null) {
+        var g = withContext(ioDispatcher) { gatewayProvider() }
+        while (g == null) {
             delay(RUNTIME_RETRY_MS)
-            runtime = withContext(Dispatchers.IO) { runtimeFor(context) }
+            g = withContext(ioDispatcher) { gatewayProvider() }
         }
-        val g = engineGatewayFor(runtime).also { gateway = it }
-        refresh(recount = false)
-        scope.launch { g.revision.debounce(UI_DEBOUNCE_MS).collect { refresh(recount = false) } }
+        gateway = g
+        if (foregroundActive) {
+            scheduleRefresh(recount = false)
+        } else {
+            dirtyWhileStopped = true
+        }
+        scope.launch {
+            g.revision.debounce(UI_DEBOUNCE_MS).collect {
+                if (foregroundActive) {
+                    scheduleRefresh(recount = false)
+                } else {
+                    dirtyWhileStopped = true
+                }
+            }
+        }
         g.view.collect { view ->
             pairingLostState.syncFrom(flowDeliveryPairingLoss, PairingId(pairing.pairingId))
             accessGate.onEngineView()
@@ -189,13 +267,67 @@ class BackupUiStateHolder(
     }
 
     private fun scheduleRefresh(recount: Boolean) {
+        if (recount) pendingRecount.set(true)
+        if (!foregroundActive) {
+            dirtyWhileStopped = true
+            return
+        }
         if (!refreshPending.compareAndSet(false, true)) return
         scope.launch {
             try {
-                refresh(recount)
+                while (foregroundActive) {
+                    val needRecount = pendingRecount.getAndSet(false)
+                    refresh(recount = needRecount)
+                    if (!pendingRecount.get()) break
+                }
             } finally {
                 refreshPending.set(false)
+                if (foregroundActive && pendingRecount.get()) {
+                    scheduleRefresh(recount = false)
+                }
             }
+        }
+    }
+
+    private fun onMediaObserverChanged() {
+        if (!foregroundActive) return
+        mediaDebounceJob?.cancel()
+        mediaDebounceJob = scope.launch {
+            delay(mediaChangeDebounceMs)
+            if (!foregroundActive) return@launch
+            gateway?.onMediaChanged()
+            scheduleRefresh(recount = true)
+        }
+    }
+
+    fun onStart() {
+        foregroundActive = true
+        if (!observerRegistered) {
+            observerRegistered = mediaRegistrar.register(observedUris(), ::onMediaObserverChanged)
+        }
+        if (dirtyWhileStopped || pendingRecount.get() || inScopeTotal == null) {
+            val needRecount = pendingRecount.get() || inScopeTotal == null
+            dirtyWhileStopped = false
+            scheduleRefresh(recount = needRecount)
+        }
+    }
+
+    fun onStop() {
+        foregroundActive = false
+        stoppedSinceStart = true
+        mediaDebounceJob?.cancel()
+        mediaDebounceJob = null
+        if (observerRegistered) {
+            observerRegistered = false
+            mediaRegistrar.unregister()
+        }
+    }
+
+    fun lifecycleObserver(): LifecycleEventObserver = LifecycleEventObserver { _, event ->
+        when (event) {
+            Lifecycle.Event.ON_START -> onStart()
+            Lifecycle.Event.ON_STOP -> onStop()
+            else -> Unit
         }
     }
 
@@ -203,14 +335,21 @@ class BackupUiStateHolder(
     fun onMediaAccess(access: MediaAccess) {
         if (!accessGate.onAccess(access)) return
         inScopeTotal = null
+        existingBuckets = null
         gateway?.onMediaChanged()
         scope.launch { refresh(recount = true) }
     }
 
-    fun onResume() = scheduleRefresh(recount = false)
+    fun onResume() {
+        if (!foregroundActive) return
+        val isReturn = resumedOnce || stoppedSinceStart
+        resumedOnce = true
+        stoppedSinceStart = false
+        scheduleRefresh(recount = isReturn)
+    }
 
     fun dispose() {
-        runCatching { context.contentResolver.unregisterContentObserver(mediaObserver) }
+        onStop()
         gateway?.close()
         scope.cancel()
     }
@@ -225,11 +364,15 @@ class BackupUiStateHolder(
         _commandPending.value = true
         scope.launch {
             try {
-                withContext(Dispatchers.IO) { attemptUserCommand(what) { block() } }
+                withContext(ioDispatcher) { attemptUserCommand(what) { block() } }
                     .onFailure { _notices.tryEmit(R.string.command_failed) }
             } finally {
                 _commandPending.value = false
-                refresh(recount = false)
+                if (foregroundActive) {
+                    refresh(recount = false)
+                } else {
+                    dirtyWhileStopped = true
+                }
             }
         }
     }
@@ -247,7 +390,7 @@ class BackupUiStateHolder(
         _commandPending.value = true
         scope.launch {
             try {
-                val snapshot = withContext(Dispatchers.IO) { attemptUserCommand("remaining-snapshot") { g.remainingSnapshot() } }
+                val snapshot = withContext(ioDispatcher) { attemptUserCommand("remaining-snapshot") { g.remainingSnapshot() } }
                     .getOrElse {
                         _notices.tryEmit(R.string.command_failed)
                         return@launch
@@ -276,19 +419,26 @@ class BackupUiStateHolder(
 
     private fun currentFacts(recount: Boolean, bucketIds: Set<Long>?, sinceSec: Long?): FlowProjection? {
         val g = gateway ?: return null
-        folderBuckets = try {
+        folderBuckets = folderBucketsOverride?.invoke() ?: try {
             FolderAccess.registry(context).allRecords().mapTo(HashSet()) { it.bucketId }
         } catch (_: Throwable) {
             emptySet()
         }
         if (recount || inScopeTotal == null) {
+            val scanner = scannerFactory()
             inScopeTotal = try {
-                bucketIds?.let { MediaScanner(context.contentResolver).countAll(it, sinceSec) }
+                bucketIds?.let { scanner.countAll(it, sinceSec) }
             } catch (_: Throwable) {
                 null
             }
             existingBuckets = try {
-                MediaScanner(context.contentResolver).listBuckets().map { it.id }.toSet()
+                val selectedMediaIds = bucketIds?.filterNot(::isFolderId)?.toSet()
+                when {
+                    selectedMediaIds == null -> null
+                    selectedMediaIds.isEmpty() -> emptySet()
+                    mediaAccessProvider() != MediaAccess.FULL -> null
+                    else -> scanner.existingBucketIds(selectedMediaIds)
+                }
             } catch (_: Throwable) {
                 null
             }
@@ -304,21 +454,29 @@ class BackupUiStateHolder(
     }
 
     private suspend fun refresh(recount: Boolean) {
+        if (!foregroundActive) {
+            if (recount) pendingRecount.set(true)
+            dirtyWhileStopped = true
+            return
+        }
         pairingLostState.syncFrom(flowDeliveryPairingLoss, PairingId(pairing.pairingId))
-        val (bucketIds, knownSources) = withContext(Dispatchers.IO) {
+        val (bucketIds, knownSources) = withContext(ioDispatcher) {
             (scopeStore.readScope() as? ScopeRead.Saved)?.ids to scopeStore.knownBucketIds()
         }
-        val sinceSec = withContext(Dispatchers.IO) { scopeStore.sinceSec() }
-        val p = withContext(Dispatchers.IO) { currentFacts(recount, bucketIds, sinceSec) } ?: return
-        val merged = withContext(Dispatchers.IO) {
-            runCatching {
-                com.hawkeyexb.ppass.backup.flow.liveFlowRuntime()?.store?.readCurrentOrders { seq ->
-                    com.hawkeyexb.ppass.ui.mergedDuplicateCountOf(seq, bucketIds, sinceSec)
-                } ?: 0
-            }.getOrDefault(0)
+        val sinceSec = withContext(ioDispatcher) { scopeStore.sinceSec() }
+        if (!foregroundActive) {
+            if (recount) pendingRecount.set(true)
+            dirtyWhileStopped = true
+            return
         }
+        val scopeChanged = lastScopeLoaded && (bucketIds != lastBucketIds || sinceSec != lastSinceSec)
+        val p = withContext(ioDispatcher) { currentFacts(recount || scopeChanged, bucketIds, sinceSec) } ?: return
+        val merged = withContext(ioDispatcher) { mergedDuplicatesProvider(bucketIds, sinceSec) }
+        lastScopeLoaded = true
         lastBucketIds = bucketIds
+        lastSinceSec = sinceSec
         lastNoAlbums = noAlbumsOf(bucketIds, existingBuckets, folderBuckets, knownSources)
+        _existingMediaBuckets.value = existingBuckets
         _mergedDuplicates.value = merged
         publish(p)
     }
