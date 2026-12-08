@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 internal enum class TabIconRenderMode {
@@ -77,10 +78,11 @@ fun PhotosTabIcon(
     selected: Boolean,
     modifier: Modifier = Modifier,
     detailColor: Color = PPColor.Paper,
+    size: Dp = 22.dp,
 ) {
     val spec = photosTabIconSpec(selected = selected, detailColor = detailColor)
-    Canvas(modifier.size(22.dp)) {
-        val s = size.width / 24f
+    Canvas(modifier.size(size)) {
+        val s = this.size.width / 24f
         val frameTopLeft = Offset(3f * s, 4f * s)
         val frameSize = Size(18f * s, 16f * s)
         val cornerRadius = CornerRadius(2.5f * s, 2.5f * s)
@@ -171,10 +173,11 @@ fun AlbumsTabIcon(
     selected: Boolean,
     modifier: Modifier = Modifier,
     detailColor: Color = PPColor.Paper,
+    size: Dp = 22.dp,
 ) {
     val spec = albumsTabIconSpec(selected = selected, detailColor = detailColor)
-    Canvas(modifier.size(22.dp)) {
-        val s = size.width / 24f
+    Canvas(modifier.size(size)) {
+        val s = this.size.width / 24f
         val stroke = Stroke(
             width = (if (spec.strokeWidthUnits > 0f) spec.strokeWidthUnits else 1.8f) * s,
             cap = StrokeCap.Round,

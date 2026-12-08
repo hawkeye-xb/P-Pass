@@ -2,6 +2,7 @@ package com.hawkeyexb.ppass.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -10,31 +11,58 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.SaveResult
+import com.hawkeyexb.ppass.cache.AppMediaCache
+import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+
+internal const val BATCH_MAX_CONCURRENCY = 3
 
 /**
  * 网格多选底部批量操作栏（图库与相册详情共用）：
@@ -48,6 +76,7 @@ internal fun BatchActionBar(
     addToAlbumEnabled: Boolean,
     showRemoveFromAlbum: Boolean = false,
     removeEnabled: Boolean = false,
+    busyStatus: BatchBusyStatus? = null,
     onSave: () -> Unit,
     onShare: () -> Unit,
     onAddToAlbum: () -> Unit = {},
@@ -55,12 +84,76 @@ internal fun BatchActionBar(
     modifier: Modifier = Modifier,
 ) {
     val enabled = selectedCount > 0 && !busy
+    val statusText = if (busy) {
+        when (busyStatus) {
+            is BatchBusyStatus.Saving -> stringResource(
+                R.string.batch_saving_progress,
+                busyStatus.completed,
+                busyStatus.total,
+            )
+            is BatchBusyStatus.Sharing -> stringResource(
+                R.string.batch_sharing_progress,
+                busyStatus.completed,
+                busyStatus.total,
+            )
+            BatchBusyStatus.AddingToAlbum -> stringResource(R.string.batch_adding_to_album)
+            BatchBusyStatus.RemovingFromAlbum -> stringResource(R.string.batch_removing_from_album)
+            null -> stringResource(R.string.photos_loading)
+        }
+    } else {
+        null
+    }
     Surface(
         color = PPColor.Paper,
         modifier = modifier.fillMaxWidth().testTag("batch_action_bar"),
     ) {
         Column(Modifier.fillMaxWidth()) {
             HorizontalDivider(color = PPColor.Border)
+            if (busy && statusText != null) {
+                val progressFraction = when (busyStatus) {
+                    is BatchBusyStatus.Saving -> if (busyStatus.total > 0) {
+                        (busyStatus.completed.toFloat() / busyStatus.total).coerceIn(0f, 1f)
+                    } else null
+                    is BatchBusyStatus.Sharing -> if (busyStatus.total > 0) {
+                        (busyStatus.completed.toFloat() / busyStatus.total).coerceIn(0f, 1f)
+                    } else null
+                    else -> null
+                }
+                if (progressFraction != null) {
+                    LinearProgressIndicator(
+                        progress = { progressFraction },
+                        modifier = Modifier.fillMaxWidth().height(2.dp),
+                        color = PPColor.Ink,
+                        trackColor = PPColor.Hairline,
+                        gapSize = 0.dp,
+                        drawStopIndicator = {},
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = PPSize.PageGutter, vertical = 6.dp)
+                        .semantics { liveRegion = LiveRegionMode.Polite }
+                        .testTag("batch_busy_status"),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp).testTag("batch_busy_indicator"),
+                        strokeWidth = 2.dp,
+                        color = PPColor.Ink,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PPColor.Ink60,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("batch_busy_text"),
+                    )
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -131,101 +224,249 @@ private fun BatchBarButton(
 }
 
 /**
- * 选择目标公共相册的弹窗（将选中照片加入某个公共相册）。
+ * 选择目标公共相册的 BottomSheet（限高约 58% 屏幕高度、可内部滚动、无多余取消按钮）。
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SharedAlbumPickerDialog(
     sharedAlbums: List<AlbumSummary>,
     onPick: (AlbumSummary) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val maxHeightDp = sharedAlbumPickerMaxHeightDp(LocalConfiguration.current.screenHeightDp)
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = stringResource(R.string.albums_picker_title),
-                style = MaterialTheme.typography.titleMedium,
-            )
+        sheetState = sheetState,
+        containerColor = PPColor.Paper,
+        contentColor = PPColor.Ink,
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = PPColor.Ink40.copy(alpha = 0.4f))
         },
-        text = {
-            if (sharedAlbums.isEmpty()) {
-                Text(
-                    text = stringResource(R.string.albums_picker_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = PPColor.Ink60,
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().background(PPColor.Paper),
-                ) {
-                    items(sharedAlbums, key = { it.albumId }) { album ->
-                        ListItem(
-                            headlineContent = {
-                                Text(
-                                    text = album.name,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = PPColor.Ink,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
-                            supportingContent = {
-                                Text(
-                                    text = stringResource(R.string.albums_item_count, album.itemCount.toInt()),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = PPColor.Ink40,
-                                )
-                            },
-                            colors = ListItemDefaults.colors(containerColor = PPColor.Paper),
-                            modifier = Modifier.clickable { onPick(album) },
-                        )
-                        HorizontalDivider(color = PPColor.Border)
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    text = stringResource(R.string.batch_cancel_action),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = PPColor.Ink,
-                )
-            }
-        },
-    )
+    ) {
+        SharedAlbumPickerSheetContent(
+            sharedAlbums = sharedAlbums,
+            maxHeightDp = maxHeightDp,
+            onPick = onPick,
+        )
+    }
 }
 
-/** 批量存回系统相册的执行器（逐张拉取原图并写入系统相册，汇总结果）。 */
+@Composable
+internal fun SharedAlbumPickerSheetContent(
+    sharedAlbums: List<AlbumSummary>,
+    maxHeightDp: Int,
+    onPick: (AlbumSummary) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = maxHeightDp.dp)
+            .padding(bottom = 16.dp)
+            .testTag("shared_album_picker_sheet"),
+    ) {
+        Text(
+            text = stringResource(R.string.albums_picker_title),
+            style = MaterialTheme.typography.titleMedium,
+            color = PPColor.Ink,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = PPSize.PageGutter, vertical = 12.dp),
+        )
+        HorizontalDivider(color = PPColor.Border)
+        if (sharedAlbums.isEmpty()) {
+            Text(
+                text = stringResource(R.string.albums_picker_empty),
+                style = MaterialTheme.typography.bodyMedium,
+                color = PPColor.Ink60,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PPSize.PageGutter, vertical = 20.dp),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .background(PPColor.Paper)
+                    .testTag("shared_album_picker_list"),
+            ) {
+                items(sharedAlbums, key = { it.albumId }) { album ->
+                    ListItem(
+                        headlineContent = {
+                            Text(
+                                text = album.name,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = PPColor.Ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        supportingContent = {
+                            Text(
+                                text = stringResource(R.string.albums_item_count, album.itemCount.toInt()),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = PPColor.Ink40,
+                            )
+                        },
+                        colors = ListItemDefaults.colors(containerColor = PPColor.Paper),
+                        modifier = Modifier
+                            .clickable { onPick(album) }
+                            .testTag("shared_album_picker_item_${album.albumId}"),
+                    )
+                    HorizontalDivider(color = PPColor.Border)
+                }
+            }
+        }
+    }
+}
+
+private enum class BatchSaveItemOutcome {
+    SAVED,
+    ALREADY_EXISTED,
+    FAILED,
+}
+
+/** 只读查找本地桶 3 已完整缓存的视频文件（长度 == asset.bytes），不主动删除或修改既有缓存。 */
+internal fun findCompleteCachedVideoFile(context: Context, asset: AssetMeta): File? {
+    if (!asset.mediaType.startsWith("video") || asset.bytes <= 0L) return null
+    val key = "video-${asset.hash.take(16)}.mp4"
+    val file = AppMediaCache.get(context).getFileIfPresent(CacheBucket.VIDEO_SEGMENT, key) ?: return null
+    return file.takeIf { it.isFile && it.length() == asset.bytes }
+}
+
+internal suspend fun executeBatchSave(
+    assets: List<AssetMeta>,
+    localNodeId: String?,
+    stagingDir: File,
+    maxConcurrency: Int = BATCH_MAX_CONCURRENCY,
+    isAlreadySaved: suspend (AssetMeta) -> Boolean,
+    resolveLocalUri: suspend (AssetMeta, Boolean) -> String?,
+    saveLocalUri: suspend (String, AssetMeta) -> SaveResult,
+    findCachedVideo: (AssetMeta) -> File?,
+    fetchToTemp: suspend (AssetMeta, Boolean, File) -> File,
+    saveFile: suspend (File, AssetMeta) -> SaveResult,
+    onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
+): BatchSaveSummary {
+    if (assets.isEmpty()) return BatchSaveSummary()
+    stagingDir.mkdirs()
+    val total = assets.size
+    val completed = AtomicInteger(0)
+    val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
+    val outcomes = try {
+        coroutineScope {
+            assets.mapIndexed { index, asset ->
+                async {
+                    semaphore.withPermit {
+                        val isMine = localNodeId?.let { asset.srcDevice == it } == true
+                        val outcome = try {
+                            if (isAlreadySaved(asset)) {
+                                BatchSaveItemOutcome.ALREADY_EXISTED
+                            } else {
+                                var directOutcome: BatchSaveItemOutcome? = null
+                                val localUri = if (isMine) {
+                                    runCatching { resolveLocalUri(asset, true) }.getOrNull()
+                                } else {
+                                    null
+                                }
+                                if (!localUri.isNullOrBlank()) {
+                                    try {
+                                        val res = saveLocalUri(localUri, asset)
+                                        directOutcome = if (res.alreadyExisted) {
+                                            BatchSaveItemOutcome.ALREADY_EXISTED
+                                        } else {
+                                            BatchSaveItemOutcome.SAVED
+                                        }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Throwable) {
+                                        // 本机读取失效或权限受限，安全回退到缓存或远端下载。
+                                    }
+                                }
+                                if (directOutcome == null) {
+                                    val cachedVideo = findCachedVideo(asset)
+                                    if (cachedVideo != null) {
+                                        try {
+                                            val res = saveFile(cachedVideo, asset)
+                                            directOutcome = if (res.alreadyExisted) {
+                                                BatchSaveItemOutcome.ALREADY_EXISTED
+                                            } else {
+                                                BatchSaveItemOutcome.SAVED
+                                            }
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (_: Throwable) {
+                                        }
+                                    }
+                                }
+                                directOutcome ?: run {
+                                    val tempFile = File(stagingDir, "save-$index-${asset.hash.take(16)}-${System.nanoTime()}")
+                                    try {
+                                        val fetched = fetchToTemp(asset, isMine, tempFile)
+                                        val res = saveFile(fetched, asset)
+                                        if (res.alreadyExisted) {
+                                            BatchSaveItemOutcome.ALREADY_EXISTED
+                                        } else {
+                                            BatchSaveItemOutcome.SAVED
+                                        }
+                                    } finally {
+                                        runCatching { tempFile.delete() }
+                                    }
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            BatchSaveItemOutcome.FAILED
+                        }
+                        val doneCount = completed.incrementAndGet()
+                        onProgress(doneCount, total)
+                        outcome
+                    }
+                }
+            }.awaitAll()
+        }
+    } finally {
+        runCatching {
+            stagingDir.listFiles()?.forEach { it.delete() }
+            stagingDir.delete()
+        }
+    }
+    var saved = 0
+    var existing = 0
+    var failed = 0
+    for (outcome in outcomes) {
+        when (outcome) {
+            BatchSaveItemOutcome.SAVED -> saved++
+            BatchSaveItemOutcome.ALREADY_EXISTED -> existing++
+            BatchSaveItemOutcome.FAILED -> failed++
+        }
+    }
+    return BatchSaveSummary(saved = saved, alreadyExisted = existing, failed = failed)
+}
+
+/** 批量存回系统相册的执行器（3 路受限并发、MediaStore 预判重、本机直存、已完整缓存视频复用）。 */
 internal suspend fun runBatchSaveToGallery(
     context: Context,
     localMedia: LocalFirstLoader<Bitmap>,
     assets: List<AssetMeta>,
     localNodeId: String?,
+    onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
 ): BatchSaveSummary {
-    val stagingDir = File(shareDir(context), "batch-save").apply { mkdirs() }
-    var saved = 0
-    var existing = 0
-    var failed = 0
-    try {
-        for (asset in assets) {
-            val isMine = localNodeId?.let { asset.srcDevice == it } == true
-            val tempFile = File(stagingDir, "save-${asset.hash.take(16)}")
-            try {
-                val file = localMedia.fetchOriginal(asset, isMine, tempFile)
-                val result = saveToGallery(context, file, asset)
-                if (result.alreadyExisted) existing++ else saved++
-            } catch (_: Throwable) {
-                failed++
-            } finally {
-                runCatching { tempFile.delete() }
-            }
-        }
-    } finally {
-        runCatching { stagingDir.listFiles()?.forEach { it.delete() } }
-    }
-    return BatchSaveSummary(saved = saved, alreadyExisted = existing, failed = failed)
+    val stagingDir = File(shareDir(context), "batch-save")
+    return executeBatchSave(
+        assets = assets,
+        localNodeId = localNodeId,
+        stagingDir = stagingDir,
+        maxConcurrency = BATCH_MAX_CONCURRENCY,
+        isAlreadySaved = { asset -> isAssetSavedInGallery(context, asset) },
+        resolveLocalUri = { asset, isMine -> localMedia.localOriginalUri(asset, isMine) },
+        saveLocalUri = { uri, asset -> saveUriToGallery(context, Uri.parse(uri), asset) },
+        findCachedVideo = { asset -> findCompleteCachedVideoFile(context, asset) },
+        fetchToTemp = { asset, isMine, dest -> localMedia.fetchOriginal(asset, isMine, dest) },
+        saveFile = { file, asset -> saveToGallery(context, file, asset) },
+        onProgress = onProgress,
+    )
 }
 
 /** 批量存回的提示文案格式化。 */
@@ -240,21 +481,79 @@ internal fun formatBatchSaveNotice(context: Context, summary: BatchSaveSummary):
         context.getString(R.string.batch_save_done, summary.saved)
 }
 
-/** 批量分享准备：逐张准备本地文件后打包为 `ACTION_SEND_MULTIPLE`（单张退化为 `ACTION_SEND`）。 */
+internal suspend fun executeBatchPrepareShare(
+    assets: List<AssetMeta>,
+    localNodeId: String?,
+    shareDirectory: File,
+    maxConcurrency: Int = BATCH_MAX_CONCURRENCY,
+    findCachedVideo: (AssetMeta) -> File?,
+    fetchToTemp: suspend (AssetMeta, Boolean, File) -> File,
+    onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
+): List<Pair<File, AssetMeta>> {
+    shareDirectory.mkdirs()
+    shareDirectory.listFiles()?.forEach { if (it.isFile) it.delete() }
+    if (assets.isEmpty()) return emptyList()
+    val total = assets.size
+    val completed = AtomicInteger(0)
+    val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
+    val createdFiles = Collections.synchronizedList(ArrayList<File>(total))
+    return try {
+        coroutineScope {
+            assets.mapIndexed { index, asset ->
+                async {
+                    semaphore.withPermit {
+                        val isMine = localNodeId?.let { asset.srcDevice == it } == true
+                        val dest = File(shareDirectory, "share-$index-${asset.hash.take(16)}")
+                        createdFiles.add(dest)
+                        val cachedVideo = findCachedVideo(asset)
+                        val preparedFile = if (cachedVideo != null) {
+                            runCatching {
+                                withContext(Dispatchers.IO) {
+                                    cachedVideo.copyTo(dest, overwrite = true)
+                                    dest
+                                }
+                            }.getOrElse {
+                                fetchToTemp(asset, isMine, dest)
+                            }
+                        } else {
+                            fetchToTemp(asset, isMine, dest)
+                        }
+                        if (preparedFile != dest) {
+                            createdFiles.add(preparedFile)
+                        }
+                        val doneCount = completed.incrementAndGet()
+                        onProgress(doneCount, total)
+                        preparedFile to asset
+                    }
+                }
+            }.awaitAll()
+        }
+    } catch (t: Throwable) {
+        synchronized(createdFiles) {
+            for (file in createdFiles) {
+                runCatching { file.delete() }
+            }
+        }
+        throw t
+    }
+}
+
+/** 批量分享准备：3 路受限并发准备本地文件并严格保序打包为 `ACTION_SEND_MULTIPLE`。 */
 internal suspend fun prepareBatchShareFiles(
     context: Context,
     localMedia: LocalFirstLoader<Bitmap>,
     assets: List<AssetMeta>,
     localNodeId: String?,
+    onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
 ): List<Pair<File, AssetMeta>> {
     val dir = shareDir(context)
-    dir.listFiles()?.forEach { if (it.isFile) it.delete() }
-    val out = ArrayList<Pair<File, AssetMeta>>(assets.size)
-    for ((index, asset) in assets.withIndex()) {
-        val isMine = localNodeId?.let { asset.srcDevice == it } == true
-        val dest = File(dir, "share-$index-${asset.hash.take(16)}")
-        val fetched = localMedia.fetchOriginal(asset, isMine, dest)
-        out.add(fetched to asset)
-    }
-    return out
+    return executeBatchPrepareShare(
+        assets = assets,
+        localNodeId = localNodeId,
+        shareDirectory = dir,
+        maxConcurrency = BATCH_MAX_CONCURRENCY,
+        findCachedVideo = { asset -> findCompleteCachedVideoFile(context, asset) },
+        fetchToTemp = { asset, isMine, dest -> localMedia.fetchOriginal(asset, isMine, dest) },
+        onProgress = onProgress,
+    )
 }

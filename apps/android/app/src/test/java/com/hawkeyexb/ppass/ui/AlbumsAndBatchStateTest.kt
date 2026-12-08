@@ -17,6 +17,7 @@ import com.hawkeyexb.ppass.backup.order.MediaSnapshot
 import com.hawkeyexb.ppass.backup.order.Order
 import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
+import com.hawkeyexb.ppass.proto.AlbumItemsReply
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.FLOW_SOURCE_AUTO
@@ -588,6 +589,214 @@ class AlbumsAndBatchStateTest {
         )
         assertEquals("备份范围", readXmlString("values-zh", "strings.xml", "backup_scope"))
         assertEquals("Backup range", readXmlString("values", "strings.xml", "backup_scope"))
+    }
+
+    // ── #2310 INV-1..4 & INV-6：相册占位图标、顶栏收拢、BottomSheet 限高、忙碌文案与完整去重分页 ──
+
+    @Test
+    fun empty_album_cover_placeholder_distinguishes_shared_and_source() {
+        val shared = AlbumSummary(albumId = "s1", kind = ALBUM_KIND_SHARED, ownerDevice = me, name = "Trip")
+        val source = AlbumSummary(albumId = "m1", kind = ALBUM_KIND_SOURCE, ownerDevice = me, name = "Camera")
+        val mirror = LocalSourceAlbumMirror(bucketId = 10L, name = "DCIM").toAlbumSummary(me)
+
+        val sharedSpec = albumCoverPlaceholderSpecOf(shared)
+        val sourceSpec = albumCoverPlaceholderSpecOf(source)
+        val mirrorSpec = albumCoverPlaceholderSpecOf(mirror)
+
+        assertEquals(AlbumCoverPlaceholderKind.SHARED, sharedSpec.kind)
+        assertEquals(AlbumCoverPlaceholderKind.SOURCE, sourceSpec.kind)
+        assertEquals(AlbumCoverPlaceholderKind.SOURCE, mirrorSpec.kind)
+        // INV-1 颜色约束：占位与底色必须取 PPColor token，不得漂出品牌色盘
+        assertEquals(PPColor.Ink40, sharedSpec.iconTint)
+        assertEquals(PPColor.Linen, sharedSpec.background)
+        assertEquals(PPColor.Ink40, sourceSpec.iconTint)
+        assertEquals(PPColor.Linen, sourceSpec.background)
+    }
+
+    @Test
+    fun album_detail_top_bar_actions_follow_inv2_truth_table() {
+        val sharedCreator = albumPermissionsOf(
+            AlbumSummary(albumId = "s1", kind = ALBUM_KIND_SHARED, ownerDevice = me, name = "Trip"),
+            localNodeId = me,
+            isOnline = true,
+        )
+        val sharedMember = albumPermissionsOf(
+            AlbumSummary(albumId = "s2", kind = ALBUM_KIND_SHARED, ownerDevice = other, name = "Family"),
+            localNodeId = me,
+            isOnline = true,
+        )
+        val sourceOnline = albumPermissionsOf(
+            AlbumSummary(albumId = "m1", kind = ALBUM_KIND_SOURCE, ownerDevice = me, name = "Camera"),
+            localNodeId = me,
+            isOnline = true,
+        )
+
+        // 1. 公共相册创建者·非空·非多选：顶栏露 + 与 ...；更多菜单含 多选/重命名/删除
+        val creatorWithItems = albumDetailTopBarActionsOf(sharedCreator, hasItems = true, multiSelectActive = false)
+        assertTrue(creatorWithItems.showAddPhotos)
+        assertTrue(creatorWithItems.showMoreMenu)
+        assertTrue(creatorWithItems.menuShowSelect)
+        assertTrue(creatorWithItems.menuShowRename)
+        assertTrue(creatorWithItems.menuShowDelete)
+
+        // 2. 公共相册创建者·空相册：顶栏仍露 + 与 ...；更多菜单不含「多选」，保留 重命名/删除
+        val creatorEmpty = albumDetailTopBarActionsOf(sharedCreator, hasItems = false, multiSelectActive = false)
+        assertTrue(creatorEmpty.showAddPhotos)
+        assertTrue(creatorEmpty.showMoreMenu)
+        assertFalse(creatorEmpty.menuShowSelect)
+        assertTrue(creatorEmpty.menuShowRename)
+        assertTrue(creatorEmpty.menuShowDelete)
+
+        // 3. 公共相册非创建者·非空：顶栏露 + 与 ...；更多菜单只含「多选」
+        val memberWithItems = albumDetailTopBarActionsOf(sharedMember, hasItems = true, multiSelectActive = false)
+        assertTrue(memberWithItems.showAddPhotos)
+        assertTrue(memberWithItems.showMoreMenu)
+        assertTrue(memberWithItems.menuShowSelect)
+        assertFalse(memberWithItems.menuShowRename)
+        assertFalse(memberWithItems.menuShowDelete)
+
+        // 4. 公共相册非创建者·空相册：仅露 +，无更多菜单项
+        val memberEmpty = albumDetailTopBarActionsOf(sharedMember, hasItems = false, multiSelectActive = false)
+        assertTrue(memberEmpty.showAddPhotos)
+        assertFalse(memberEmpty.showMoreMenu)
+
+        // 5. 来源相册（我的相册）·非空：不露 +，只露 ... 含「多选」
+        val sourceWithItems = albumDetailTopBarActionsOf(sourceOnline, hasItems = true, multiSelectActive = false)
+        assertFalse(sourceWithItems.showAddPhotos)
+        assertTrue(sourceWithItems.showMoreMenu)
+        assertTrue(sourceWithItems.menuShowSelect)
+        assertFalse(sourceWithItems.menuShowRename)
+        assertFalse(sourceWithItems.menuShowDelete)
+
+        // 6. 来源相册·空相册：既无 + 也无 ...
+        val sourceEmpty = albumDetailTopBarActionsOf(sourceOnline, hasItems = false, multiSelectActive = false)
+        assertFalse(sourceEmpty.showAddPhotos)
+        assertFalse(sourceEmpty.showMoreMenu)
+
+        // 7. 多选态：收起全部普通动作
+        val multi = albumDetailTopBarActionsOf(sharedCreator, hasItems = true, multiSelectActive = true)
+        assertFalse(multi.showAddPhotos)
+        assertFalse(multi.showMoreMenu)
+    }
+
+    @Test
+    fun shared_album_picker_height_is_bounded_around_58_percent_of_screen() {
+        assertEquals(464, sharedAlbumPickerMaxHeightDp(800))
+        assertEquals(493, sharedAlbumPickerMaxHeightDp(850))
+        assertEquals(240, sharedAlbumPickerMaxHeightDp(300))
+    }
+
+    @Test
+    fun batch_busy_status_and_shared_bilingual_strings_match_inv4_and_inv6() {
+        val root = repoRoot()
+        fun readXmlString(localeDir: String, fileName: String, key: String): String? {
+            val xml = File(root, "apps/android/app/src/main/res/$localeDir/$fileName")
+            val nodes = DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                .parse(xml)
+                .getElementsByTagName("string")
+            for (i in 0 until nodes.length) {
+                val el = nodes.item(i) as Element
+                if (el.getAttribute("name") == key) {
+                    return el.textContent.trim().replace("\\'", "'")
+                }
+            }
+            return null
+        }
+
+        val expectedZh = mapOf(
+            "batch_saving_progress" to "正在存回 %1\$d/%2\$d",
+            "batch_sharing_progress" to "正在准备分享 %1\$d/%2\$d",
+            "batch_adding_to_album" to "正在加入相册…",
+            "batch_removing_from_album" to "正在移出…",
+            "albums_add_photos_all_added" to "所有照片都已在这个相册里",
+        )
+        val expectedEn = mapOf(
+            "batch_saving_progress" to "Saving %1\$d/%2\$d",
+            "batch_sharing_progress" to "Preparing to share %1\$d/%2\$d",
+            "batch_adding_to_album" to "Adding to album…",
+            "batch_removing_from_album" to "Removing…",
+            "albums_add_photos_all_added" to "All photos are already in this album",
+        )
+        for ((key, zhVal) in expectedZh) {
+            assertEquals(zhVal, readXmlString("values-zh", "strings.xml", key))
+            assertEquals(expectedEn.getValue(key), readXmlString("values", "strings.xml", key))
+            assertNull(readXmlString("values-zh", "strings_android_only.xml", key))
+            assertNull(readXmlString("values", "strings_android_only.xml", key))
+        }
+
+        val zhResolver: (Int, Array<out Any>) -> String = { resId, args ->
+            val fmt = when (resId) {
+                R.string.batch_saving_progress -> expectedZh.getValue("batch_saving_progress")
+                R.string.batch_sharing_progress -> expectedZh.getValue("batch_sharing_progress")
+                R.string.batch_adding_to_album -> expectedZh.getValue("batch_adding_to_album")
+                R.string.batch_removing_from_album -> expectedZh.getValue("batch_removing_from_album")
+                else -> error("unexpected resId $resId")
+            }
+            if (args.isEmpty()) fmt else String.format(fmt, *args)
+        }
+        assertEquals("正在存回 2/10", formatBatchBusyStatus(BatchBusyStatus.Saving(2, 10), zhResolver))
+        assertEquals("正在准备分享 3/8", formatBatchBusyStatus(BatchBusyStatus.Sharing(3, 8), zhResolver))
+        assertEquals("正在加入相册…", formatBatchBusyStatus(BatchBusyStatus.AddingToAlbum, zhResolver))
+        assertEquals("正在移出…", formatBatchBusyStatus(BatchBusyStatus.RemovingFromAlbum, zhResolver))
+    }
+
+    @Test
+    fun collect_all_album_item_hashes_paginates_past_200_and_filters_candidates() = runBlocking {
+        // 模拟老相册共有 450 张照片（跨越 3 页，突破首屏 limit=200 限制），第 250 张、第 450 张必须被彻底去重过滤。
+        val page1 = (1..200).map { idx -> AlbumItemMeta(asset = AssetMeta(hash = "h-$idx")) }
+        val page2 = (201..400).map { idx -> AlbumItemMeta(asset = AssetMeta(hash = "h-$idx")) }
+        val page3 = (401..450).map { idx -> AlbumItemMeta(asset = AssetMeta(hash = "h-$idx")) }
+        val fetchedCursors = mutableListOf<String?>()
+
+        val allExisting = collectAllAlbumItemHashes(
+            initialHashes = page1.map { it.asset.hash }.toSet(),
+            initialNextCursor = "c2",
+            hasInitialPage = true,
+        ) { cursor ->
+            fetchedCursors += cursor
+            when (cursor) {
+                "c2" -> AlbumItemsReply(albumId = "s1", items = page2, next = "c3")
+                "c3" -> AlbumItemsReply(albumId = "s1", items = page3, next = null)
+                else -> error("unexpected cursor: $cursor")
+            }
+        }
+        assertEquals(listOf("c2", "c3"), fetchedCursors)
+        assertEquals(450, allExisting.size)
+        assertTrue("h-250" in allExisting)
+        assertTrue("h-450" in allExisting)
+
+        val timelineCandidates = listOf(
+            AssetMeta(hash = "h-1"),
+            AssetMeta(hash = "h-250"),
+            AssetMeta(hash = "h-450"),
+            AssetMeta(hash = "h-new-1"),
+            AssetMeta(hash = "h-new-1"), // 重复候选同步去重
+            AssetMeta(hash = "h-new-2"),
+        )
+        val filtered = filterAvailableAlbumCandidates(timelineCandidates, allExisting)
+        assertEquals(listOf("h-new-1", "h-new-2"), filtered.map { it.hash })
+
+        // 若首屏已拉全（next == null），零额外 RPC 直接返回
+        var rpcCalls = 0
+        val alreadyComplete = collectAllAlbumItemHashes(
+            initialHashes = setOf("h-1", "h-2"),
+            initialNextCursor = null,
+            hasInitialPage = true,
+        ) {
+            rpcCalls++
+            null
+        }
+        assertEquals(0, rpcCalls)
+        assertEquals(setOf("h-1", "h-2"), alreadyComplete)
+
+        // 游标自环保护（若服务端返回相同游标必须终止不死循环）
+        var loopCalls = 0
+        val cycleSafe = collectAllAlbumItemHashes { cursor ->
+            loopCalls++
+            AlbumItemsReply(albumId = "s1", items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-loop-$loopCalls"))), next = "same")
+        }
+        assertEquals(2, loopCalls)
+        assertEquals(setOf("h-loop-1", "h-loop-2"), cycleSafe)
     }
 
     private fun repoRoot(): File {

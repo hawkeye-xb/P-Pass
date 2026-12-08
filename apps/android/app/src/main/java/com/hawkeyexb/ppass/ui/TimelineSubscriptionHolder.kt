@@ -166,6 +166,7 @@ internal class TimelineSubscriptionHolder(
     private var sessionJob: Job? = null
     private var pollerJob: Job? = null
     private var refreshJob: Job? = null
+    private var inFlightAppendCursor: String? = null
     private var active = false
     private var targetPairing: Pairing? = null
     private var channel: TimelineChannel? = null
@@ -378,22 +379,32 @@ internal class TimelineSubscriptionHolder(
     }
 
     suspend fun appendNextPage(cursor: String) {
+        if (inFlightAppendCursor == cursor) return
         val ch = channel ?: run {
             next = null
             return
         }
+        inFlightAppendCursor = cursor
         try {
             val page = ch.loadPage(cursor)
-            items = items + page.items
-            next = page.next
-            targetPairing?.daemonNodeId?.let { daemonId ->
-                runCatching { offlineIndex?.upsertAssets(daemonId, page.items) }
+            val seen = items.mapTo(HashSet(items.size)) { it.hash }
+            val fresh = page.items.filter { seen.add(it.hash) }
+            if (fresh.isNotEmpty()) {
+                items = items + fresh
+                targetPairing?.daemonNodeId?.let { daemonId ->
+                    runCatching { offlineIndex?.upsertAssets(daemonId, fresh) }
+                }
+                ch.onAppended(fresh.map { it.hash }.toSet())
             }
-            ch.onAppended(page.items.map { it.hash }.toSet())
+            next = if (page.next == cursor) null else page.next
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
             next = null
+        } finally {
+            if (inFlightAppendCursor == cursor) {
+                inFlightAppendCursor = null
+            }
         }
     }
 

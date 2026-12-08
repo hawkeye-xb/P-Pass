@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,13 +34,18 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -47,6 +53,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -79,7 +86,9 @@ import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -358,9 +367,9 @@ internal fun MyAlbumsSectionHeader(
     }
 }
 
-/** 无框圆角封面图 + 下方标题与张数副标题。 */
+/** 无框圆角封面图 + 下方标题与张数副标题（空白相册按公共/来源区分展示居中占位小图标）。 */
 @Composable
-private fun AlbumCoverTile(
+internal fun AlbumCoverTile(
     album: AlbumSummary,
     loader: TimelineLoader?,
     onClick: () -> Unit,
@@ -386,12 +395,13 @@ private fun AlbumCoverTile(
             .clickable(onClick = onClick)
             .testTag("album_tile_${album.albumId}"),
     ) {
+        val placeholderSpec = albumCoverPlaceholderSpecOf(album)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(4f / 3f)
                 .clip(RoundedCornerShape(14.dp))
-                .background(PPColor.Linen),
+                .background(placeholderSpec.background),
             contentAlignment = Alignment.Center,
         ) {
             val bmp = coverBmp
@@ -402,6 +412,8 @@ private fun AlbumCoverTile(
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
                 )
+            } else {
+                AlbumCoverPlaceholderIcon(spec = placeholderSpec)
             }
         }
         Spacer(Modifier.height(6.dp))
@@ -417,6 +429,24 @@ private fun AlbumCoverTile(
             style = MaterialTheme.typography.bodySmall,
             color = PPColor.Ink40,
             maxLines = 1,
+        )
+    }
+}
+
+@Composable
+internal fun AlbumCoverPlaceholderIcon(spec: AlbumCoverPlaceholderSpec) {
+    when (spec.kind) {
+        AlbumCoverPlaceholderKind.SHARED -> AlbumsTabIcon(
+            tint = spec.iconTint,
+            selected = false,
+            size = 28.dp,
+            modifier = Modifier.testTag("album_cover_placeholder_shared"),
+        )
+        AlbumCoverPlaceholderKind.SOURCE -> PhotosTabIcon(
+            tint = spec.iconTint,
+            selected = false,
+            size = 28.dp,
+            modifier = Modifier.testTag("album_cover_placeholder_source"),
         )
     }
 }
@@ -444,14 +474,18 @@ private fun AlbumDetailScreen(
     }
 
     var albumItems by remember(album.albumId) { mutableStateOf<List<AlbumItemMeta>>(emptyList()) }
+    var albumItemsNextCursor by remember(album.albumId) { mutableStateOf<String?>(null) }
+    var albumFirstPageLoaded by remember(album.albumId) { mutableStateOf(false) }
     var loading by remember(album.albumId) { mutableStateOf(true) }
     var reloadTick by remember(album.albumId) { mutableIntStateOf(0) }
     var viewer by remember(album.albumId) { mutableStateOf<MediaViewerSession?>(null) }
     var multiSelect by remember(album.albumId) { mutableStateOf(MultiSelectState()) }
     var batchBusy by remember { mutableStateOf(false) }
+    var batchStatus by remember { mutableStateOf<BatchBusyStatus?>(null) }
+    var batchJob by remember { mutableStateOf<Job?>(null) }
     var showRenameDialog by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
-    var showAddPhotosDialog by remember { mutableStateOf(false) }
+    var showAddPhotosSheet by remember { mutableStateOf(false) }
     var showTargetAlbumPicker by remember { mutableStateOf(false) }
 
     val shareLauncher = rememberLauncherForActivityResult(
@@ -465,6 +499,8 @@ private fun AlbumDetailScreen(
             albumItems = localMirror?.let {
                 resolveLocalMirrorAlbumItems(it, holder.items, localNodeId)
             }.orEmpty()
+            albumItemsNextCursor = null
+            albumFirstPageLoaded = true
             loading = false
             return@LaunchedEffect
         }
@@ -476,8 +512,15 @@ private fun AlbumDetailScreen(
             } else {
                 reply.items
             }
+            albumItemsNextCursor = reply.next?.takeIf { it.isNotBlank() }
+            albumFirstPageLoaded = true
         } else if (album.kind == ALBUM_KIND_SOURCE && localMirror != null) {
             albumItems = resolveLocalMirrorAlbumItems(localMirror, holder.items, localNodeId)
+            albumItemsNextCursor = null
+            albumFirstPageLoaded = true
+        } else {
+            albumItemsNextCursor = null
+            albumFirstPageLoaded = false
         }
         loading = false
     }
@@ -580,29 +623,44 @@ private fun AlbumDetailScreen(
         )
     }
 
-    if (showAddPhotosDialog) {
-        AddPhotosToAlbumDialog(
-            candidates = holder.items,
-            existingHashes = remember(albumItems) { albumItems.map { it.asset.hash }.toSet() },
+    if (showAddPhotosSheet) {
+        AddPhotosToAlbumSheet(
+            album = album,
+            initialAlbumItems = albumItems,
+            initialAlbumNextCursor = albumItemsNextCursor,
+            firstPageLoaded = albumFirstPageLoaded,
+            holder = holder,
+            loader = loader,
             localMedia = localMedia,
             localNodeId = localNodeId,
             motionClipResolver = motionClipResolver,
-            onDismiss = { showAddPhotosDialog = false },
+            onDismiss = { showAddPhotosSheet = false },
             onConfirm = { pickedHashes ->
-                showAddPhotosDialog = false
+                showAddPhotosSheet = false
                 if (!perms.canAddItems) {
                     onShowNotice(context.getString(R.string.albums_offline_write_blocked))
-                    return@AddPhotosToAlbumDialog
+                    return@AddPhotosToAlbumSheet
                 }
-                if (pickedHashes.isEmpty()) return@AddPhotosToAlbumDialog
-                scope.launch {
-                    val reply = runCatching { loader?.addAlbumItems(album.albumId, pickedHashes) }.getOrNull()
-                    if (reply != null) {
-                        holder.refreshAlbums()
-                        reloadTick++
-                        onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
-                    } else {
+                if (pickedHashes.isEmpty() || batchBusy) return@AddPhotosToAlbumSheet
+                batchBusy = true
+                batchStatus = BatchBusyStatus.AddingToAlbum
+                batchJob = scope.launch {
+                    try {
+                        val reply = loader?.addAlbumItems(album.albumId, pickedHashes)
+                        if (reply != null) {
+                            holder.refreshAlbums()
+                            reloadTick++
+                            onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
+                        } else {
+                            onShowNotice(context.getString(R.string.albums_op_failed))
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                         onShowNotice(context.getString(R.string.albums_op_failed))
+                    } finally {
+                        batchBusy = false
+                        batchStatus = null
                     }
                 }
             },
@@ -616,18 +674,30 @@ private fun AlbumDetailScreen(
             onPick = { target ->
                 showTargetAlbumPicker = false
                 val hashes = multiSelect.selectedHashes.toList()
+                if (hashes.isEmpty() || batchBusy) return@SharedAlbumPickerDialog
                 if (!isOnline) {
                     onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     return@SharedAlbumPickerDialog
                 }
-                scope.launch {
-                    val reply = runCatching { loader?.addAlbumItems(target.albumId, hashes) }.getOrNull()
-                    if (reply != null) {
-                        holder.refreshAlbums()
-                        multiSelect = multiSelect.clear()
-                        onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
-                    } else {
+                batchBusy = true
+                batchStatus = BatchBusyStatus.AddingToAlbum
+                batchJob = scope.launch {
+                    try {
+                        val reply = loader?.addAlbumItems(target.albumId, hashes)
+                        if (reply != null) {
+                            holder.refreshAlbums()
+                            multiSelect = multiSelect.clear()
+                            onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
+                        } else {
+                            onShowNotice(context.getString(R.string.albums_op_failed))
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                         onShowNotice(context.getString(R.string.albums_op_failed))
+                    } finally {
+                        batchBusy = false
+                        batchStatus = null
                     }
                 }
             },
@@ -637,104 +707,49 @@ private fun AlbumDetailScreen(
     Scaffold(
         containerColor = PPColor.Paper,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = PPColor.Paper,
-                    titleContentColor = PPColor.Ink,
-                ),
-                navigationIcon = {
-                    IconButton(
-                        onClick = {
-                            if (multiSelect.active) multiSelect = multiSelect.clear() else onBack()
-                        },
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.back),
-                            tint = PPColor.Ink,
-                        )
+            AlbumDetailTopBar(
+                title = if (multiSelect.active) {
+                    stringResource(R.string.batch_selected_count, multiSelect.count)
+                } else {
+                    album.name
+                },
+                perms = perms,
+                hasItems = assets.isNotEmpty(),
+                multiSelectActive = multiSelect.active,
+                onBackOrCancel = {
+                    if (multiSelect.active) {
+                        batchJob?.cancel()
+                        multiSelect = multiSelect.clear()
+                    } else {
+                        onBack()
                     }
                 },
-                title = {
-                    Text(
-                        text = if (multiSelect.active) {
-                            stringResource(R.string.batch_selected_count, multiSelect.count)
-                        } else {
-                            album.name
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                onCancelMultiSelect = {
+                    batchJob?.cancel()
+                    multiSelect = multiSelect.clear()
                 },
-                actions = {
-                    if (multiSelect.active) {
-                        TextButton(onClick = { multiSelect = multiSelect.clear() }) {
-                            Text(
-                                text = stringResource(R.string.batch_cancel_action),
-                                style = MaterialTheme.typography.labelLarge,
-                                color = PPColor.Ink,
-                            )
+                onEnterMultiSelect = { multiSelect = multiSelect.enterEmpty() },
+                onAddPhotos = {
+                    if (!batchBusy) {
+                        if (!perms.canAddItems) {
+                            onShowNotice(context.getString(R.string.albums_offline_write_blocked))
+                        } else {
+                            showAddPhotosSheet = true
                         }
+                    }
+                },
+                onRename = {
+                    if (!perms.canRename) {
+                        onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     } else {
-                        if (assets.isNotEmpty()) {
-                            TextButton(onClick = { multiSelect = multiSelect.enterEmpty() }) {
-                                Text(
-                                    text = stringResource(R.string.batch_select_action),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = PPColor.Ink,
-                                )
-                            }
-                        }
-                        if (perms.isShared) {
-                            IconButton(
-                                onClick = {
-                                    if (!perms.canAddItems) {
-                                        onShowNotice(context.getString(R.string.albums_offline_write_blocked))
-                                    } else {
-                                        showAddPhotosDialog = true
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Add,
-                                    contentDescription = stringResource(R.string.albums_add_photos_action),
-                                    tint = if (perms.canAddItems) PPColor.Ink else PPColor.Ink40,
-                                )
-                            }
-                        }
-                        if (perms.isCreator) {
-                            IconButton(
-                                onClick = {
-                                    if (!perms.canRename) {
-                                        onShowNotice(context.getString(R.string.albums_offline_write_blocked))
-                                    } else {
-                                        showRenameDialog = true
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Edit,
-                                    contentDescription = stringResource(R.string.albums_rename_action),
-                                    tint = if (perms.canRename) PPColor.Ink else PPColor.Ink40,
-                                )
-                            }
-                            IconButton(
-                                onClick = {
-                                    if (!perms.canDelete) {
-                                        onShowNotice(context.getString(R.string.albums_offline_write_blocked))
-                                    } else {
-                                        showDeleteConfirm = true
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Delete,
-                                    contentDescription = stringResource(R.string.albums_delete_action),
-                                    tint = if (perms.canDelete) PPColor.Act else PPColor.Ink40,
-                                )
-                            }
-                        }
+                        showRenameDialog = true
+                    }
+                },
+                onDelete = {
+                    if (!perms.canDelete) {
+                        onShowNotice(context.getString(R.string.albums_offline_write_blocked))
+                    } else {
+                        showDeleteConfirm = true
                     }
                 },
             )
@@ -747,6 +762,7 @@ private fun AlbumDetailScreen(
                 BatchActionBar(
                     selectedCount = multiSelect.count,
                     busy = batchBusy,
+                    busyStatus = batchStatus,
                     showAddToAlbum = !perms.isShared,
                     addToAlbumEnabled = isOnline && sharedAlbums.isNotEmpty(),
                     showRemoveFromAlbum = perms.isShared,
@@ -755,13 +771,25 @@ private fun AlbumDetailScreen(
                         val targets = assets.filter { it.hash in multiSelect.selectedHashes }
                         if (targets.isEmpty() || batchBusy) return@BatchActionBar
                         batchBusy = true
-                        scope.launch {
+                        batchStatus = BatchBusyStatus.Saving(0, targets.size)
+                        batchJob = scope.launch {
                             try {
-                                val summary = runBatchSaveToGallery(context, localMedia, targets, localNodeId)
+                                val summary = runBatchSaveToGallery(
+                                    context = context,
+                                    localMedia = localMedia,
+                                    assets = targets,
+                                    localNodeId = localNodeId,
+                                    onProgress = { done, total ->
+                                        batchStatus = BatchBusyStatus.Saving(done, total)
+                                    },
+                                )
                                 onShowNotice(formatBatchSaveNotice(context, summary))
                                 multiSelect = multiSelect.clear()
+                            } catch (e: CancellationException) {
+                                throw e
                             } finally {
                                 batchBusy = false
+                                batchStatus = null
                             }
                         }
                     },
@@ -769,9 +797,18 @@ private fun AlbumDetailScreen(
                         val targets = assets.filter { it.hash in multiSelect.selectedHashes }
                         if (targets.isEmpty() || batchBusy) return@BatchActionBar
                         batchBusy = true
-                        scope.launch {
+                        batchStatus = BatchBusyStatus.Sharing(0, targets.size)
+                        batchJob = scope.launch {
                             try {
-                                val prepared = prepareBatchShareFiles(context, localMedia, targets, localNodeId)
+                                val prepared = prepareBatchShareFiles(
+                                    context = context,
+                                    localMedia = localMedia,
+                                    assets = targets,
+                                    localNodeId = localNodeId,
+                                    onProgress = { done, total ->
+                                        batchStatus = BatchBusyStatus.Sharing(done, total)
+                                    },
+                                )
                                 shareLauncher.launch(
                                     shareMultipleIntent(
                                         context,
@@ -780,20 +817,26 @@ private fun AlbumDetailScreen(
                                     ),
                                 )
                                 multiSelect = multiSelect.clear()
+                            } catch (e: CancellationException) {
+                                throw e
                             } catch (_: Throwable) {
                                 onShowNotice(context.getString(R.string.batch_share_failed))
                             } finally {
                                 batchBusy = false
+                                batchStatus = null
                             }
                         }
                     },
-                    onAddToAlbum = { showTargetAlbumPicker = true },
+                    onAddToAlbum = {
+                        if (!batchBusy) showTargetAlbumPicker = true
+                    },
                     onRemoveFromAlbum = {
                         if (removableHashes.isEmpty() || batchBusy) return@BatchActionBar
                         batchBusy = true
-                        scope.launch {
+                        batchStatus = BatchBusyStatus.RemovingFromAlbum
+                        batchJob = scope.launch {
                             try {
-                                val reply = runCatching { loader?.removeAlbumItems(album.albumId, removableHashes) }.getOrNull()
+                                val reply = loader?.removeAlbumItems(album.albumId, removableHashes)
                                 if (reply != null) {
                                     holder.refreshAlbums()
                                     reloadTick++
@@ -802,8 +845,13 @@ private fun AlbumDetailScreen(
                                 } else {
                                     onShowNotice(context.getString(R.string.albums_op_failed))
                                 }
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                onShowNotice(context.getString(R.string.albums_op_failed))
                             } finally {
                                 batchBusy = false
+                                batchStatus = null
                             }
                         }
                     },
@@ -884,6 +932,146 @@ private fun AlbumDetailScreen(
     }
 }
 
+/** INV-2：相册详情统一顶栏：非多选时只露 `[+ 添加]` 与 `[... 更多]`，多选/重命名/删除统一进更多菜单。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun AlbumDetailTopBar(
+    title: String,
+    perms: AlbumPermissions,
+    hasItems: Boolean,
+    multiSelectActive: Boolean,
+    onBackOrCancel: () -> Unit,
+    onCancelMultiSelect: () -> Unit,
+    onEnterMultiSelect: () -> Unit,
+    onAddPhotos: () -> Unit,
+    onRename: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val actions = remember(perms, hasItems, multiSelectActive) {
+        albumDetailTopBarActionsOf(perms = perms, hasItems = hasItems, multiSelectActive = multiSelectActive)
+    }
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    TopAppBar(
+        colors = TopAppBarDefaults.topAppBarColors(
+            containerColor = PPColor.Paper,
+            titleContentColor = PPColor.Ink,
+        ),
+        navigationIcon = {
+            IconButton(onClick = onBackOrCancel) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = stringResource(R.string.back),
+                    tint = PPColor.Ink,
+                )
+            }
+        },
+        title = {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        },
+        actions = {
+            if (multiSelectActive) {
+                TextButton(
+                    onClick = onCancelMultiSelect,
+                    modifier = Modifier.testTag("album_detail_cancel_btn"),
+                ) {
+                    Text(
+                        text = stringResource(R.string.batch_cancel_action),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = PPColor.Ink,
+                    )
+                }
+            } else {
+                if (actions.showAddPhotos) {
+                    IconButton(
+                        onClick = onAddPhotos,
+                        modifier = Modifier.testTag("album_detail_add_btn"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Add,
+                            contentDescription = stringResource(R.string.albums_add_photos_action),
+                            tint = if (perms.canAddItems) PPColor.Ink else PPColor.Ink40,
+                        )
+                    }
+                }
+                if (actions.showMoreMenu) {
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            modifier = Modifier.testTag("album_detail_more_btn"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = stringResource(R.string.source_more_actions),
+                                tint = PPColor.Ink,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                            containerColor = PPColor.Paper,
+                        ) {
+                            if (actions.menuShowSelect) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.batch_select_action),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = PPColor.Ink,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onEnterMultiSelect()
+                                    },
+                                    modifier = Modifier.testTag("album_detail_menu_select"),
+                                )
+                            }
+                            if (actions.menuShowRename) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.albums_rename_action),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = if (perms.canRename) PPColor.Ink else PPColor.Ink40,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onRename()
+                                    },
+                                    modifier = Modifier.testTag("album_detail_menu_rename"),
+                                )
+                            }
+                            if (actions.menuShowDelete) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.albums_delete_action),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = if (perms.canDelete) PPColor.Act else PPColor.Ink40,
+                                        )
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onDelete()
+                                    },
+                                    modifier = Modifier.testTag("album_detail_menu_delete"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    )
+}
+
 @Composable
 private fun AlbumNameDialog(
     title: String,
@@ -936,67 +1124,179 @@ private fun AlbumNameDialog(
     )
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun AddPhotosToAlbumDialog(
-    candidates: List<AssetMeta>,
-    existingHashes: Set<String>,
+private fun AddPhotosToAlbumSheet(
+    album: AlbumSummary,
+    initialAlbumItems: List<AlbumItemMeta>,
+    initialAlbumNextCursor: String?,
+    firstPageLoaded: Boolean,
+    holder: TimelineSubscriptionHolder,
+    loader: TimelineLoader?,
     localMedia: LocalFirstLoader<Bitmap>,
     localNodeId: String?,
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit,
 ) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val initialHashes = remember(album.albumId, initialAlbumItems) {
+        initialAlbumItems.mapTo(HashSet(initialAlbumItems.size)) { it.asset.hash }
+    }
+    val initialAlreadyComplete = firstPageLoaded &&
+        initialAlbumNextCursor == null &&
+        initialAlbumItems.size.toLong() >= album.itemCount
+    var allExistingHashes by remember(album.albumId, album.rev, initialHashes) {
+        mutableStateOf<Set<String>>(initialHashes)
+    }
+    var loadingExisting by remember(album.albumId, album.rev) {
+        mutableStateOf(!initialAlreadyComplete)
+    }
+    var loadingMore by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(album.albumId, album.rev, firstPageLoaded, initialAlbumNextCursor, loader) {
+        if (initialAlreadyComplete) {
+            allExistingHashes = initialHashes
+            loadingExisting = false
+            return@LaunchedEffect
+        }
+        val activeLoader = loader
+        if (activeLoader == null) {
+            loadingExisting = false
+            return@LaunchedEffect
+        }
+        loadingExisting = true
+        try {
+            val collected = collectAllAlbumItemHashes(
+                initialHashes = if (firstPageLoaded) initialHashes else emptySet(),
+                initialNextCursor = if (firstPageLoaded) initialAlbumNextCursor else null,
+                hasInitialPage = firstPageLoaded,
+            ) { cursor ->
+                runCatching { activeLoader.albumItems(album.albumId, cursor = cursor, limit = 200) }.getOrNull()
+            }
+            allExistingHashes = collected
+        } finally {
+            loadingExisting = false
+        }
+    }
+
+    val available = remember(holder.items, allExistingHashes) {
+        filterAvailableAlbumCandidates(holder.items, allExistingHashes)
+    }
+
+    fun triggerLoadMore() {
+        val cursor = holder.next ?: return
+        if (loadingMore) return
+        loadingMore = true
+        scope.launch {
+            try {
+                holder.appendNextPage(cursor)
+            } finally {
+                loadingMore = false
+            }
+        }
+    }
+
+    // 若当前已拉到的时间线照片全部都在本相册里，且时间线还有下一页，自动续拉直到出现候选或见底。
+    LaunchedEffect(available.size, holder.next, loadingExisting, loadingMore) {
+        if (!loadingExisting && available.isEmpty() && holder.next != null && !loadingMore) {
+            triggerLoadMore()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = PPColor.Paper,
+        contentColor = PPColor.Ink,
+        dragHandle = {
+            BottomSheetDefaults.DragHandle(color = PPColor.Ink40.copy(alpha = 0.4f))
+        },
+    ) {
+        AddPhotosToAlbumSheetContent(
+            candidates = holder.items,
+            existingHashes = allExistingHashes,
+            loadingExisting = loadingExisting,
+            loadingMore = loadingMore,
+            hasMoreCandidates = holder.next != null,
+            localMedia = localMedia,
+            localNodeId = localNodeId,
+            motionClipResolver = motionClipResolver,
+            onLoadMore = { triggerLoadMore() },
+            onDismiss = onDismiss,
+            onConfirm = onConfirm,
+        )
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun AddPhotosToAlbumSheetContent(
+    candidates: List<AssetMeta>,
+    existingHashes: Set<String>,
+    loadingExisting: Boolean,
+    loadingMore: Boolean,
+    hasMoreCandidates: Boolean,
+    localMedia: LocalFirstLoader<Bitmap>,
+    localNodeId: String?,
+    motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
+    onLoadMore: () -> Unit,
+    onDismiss: () -> Unit,
+    onConfirm: (List<String>) -> Unit,
+) {
     val available = remember(candidates, existingHashes) {
-        candidates.filter { it.hash !in existingHashes }
+        filterAvailableAlbumCandidates(candidates, existingHashes)
     }
     var picked by remember { mutableStateOf<Set<String>>(emptySet()) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = stringResource(R.string.albums_add_photos_title),
-                style = MaterialTheme.typography.titleMedium,
-            )
-        },
-        text = {
-            if (available.isEmpty()) {
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .fillMaxHeight(0.92f)
+            .background(PPColor.Paper)
+            .testTag("add_photos_sheet"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.testTag("add_photos_cancel_btn"),
+            ) {
                 Text(
-                    text = stringResource(R.string.albums_detail_empty),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = PPColor.Ink40,
+                    text = stringResource(R.string.batch_cancel_action),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = PPColor.Ink,
                 )
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier.fillMaxWidth().height(320.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(available, key = { it.hash }) { asset ->
-                        val isSelected = asset.hash in picked
-                        SelectableThumbCell(
-                            localMedia = localMedia,
-                            asset = asset,
-                            isMine = localNodeId?.let { asset.srcDevice == it } == true,
-                            selectionActive = true,
-                            selected = isSelected,
-                            motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
-                            onClick = {
-                                picked = if (isSelected) picked - asset.hash else picked + asset.hash
-                            },
-                            onLongClick = {
-                                picked = if (isSelected) picked - asset.hash else picked + asset.hash
-                            },
-                        )
-                    }
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = stringResource(R.string.albums_add_photos_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = PPColor.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (picked.isNotEmpty()) {
+                    Text(
+                        text = stringResource(R.string.batch_selected_count, picked.size),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PPColor.Ink60,
+                    )
                 }
             }
-        },
-        confirmButton = {
             TextButton(
                 enabled = picked.isNotEmpty(),
                 onClick = { onConfirm(picked.toList()) },
+                modifier = Modifier.testTag("add_photos_confirm_btn"),
             ) {
                 Text(
                     text = stringResource(R.string.confirm_action),
@@ -1004,17 +1304,96 @@ private fun AddPhotosToAlbumDialog(
                     color = if (picked.isNotEmpty()) PPColor.Ink else PPColor.Ink40,
                 )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    text = stringResource(R.string.batch_cancel_action),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = PPColor.Ink,
-                )
+        }
+        HorizontalDivider(color = PPColor.Border)
+        Box(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                loadingExisting || (available.isEmpty() && hasMoreCandidates) -> {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp,
+                            color = PPColor.Ink,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = stringResource(R.string.photos_loading),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink40,
+                        )
+                    }
+                }
+                available.isEmpty() -> {
+                    Text(
+                        text = stringResource(
+                            if (candidates.isEmpty()) R.string.home_empty_albums
+                            else R.string.albums_add_photos_all_added,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PPColor.Ink40,
+                        modifier = Modifier.padding(horizontal = PPSize.PageGutter),
+                    )
+                }
+                else -> {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(3),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = PPSize.PageGutter)
+                            .testTag("add_photos_grid"),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        contentPadding = PaddingValues(top = 8.dp, bottom = 24.dp),
+                    ) {
+                        items(available, key = { it.hash }) { asset ->
+                            val isSelected = asset.hash in picked
+                            SelectableThumbCell(
+                                localMedia = localMedia,
+                                asset = asset,
+                                isMine = localNodeId?.let { asset.srcDevice == it } == true,
+                                selectionActive = true,
+                                selected = isSelected,
+                                motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
+                                onClick = {
+                                    picked = if (isSelected) picked - asset.hash else picked + asset.hash
+                                },
+                                onLongClick = {
+                                    picked = if (isSelected) picked - asset.hash else picked + asset.hash
+                                },
+                            )
+                        }
+                        if (hasMoreCandidates) {
+                            item(key = "add-photos-pager", span = { GridItemSpan(3) }) {
+                                LaunchedEffect(available.size, hasMoreCandidates, loadingMore) {
+                                    if (!loadingMore) {
+                                        onLoadMore()
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 12.dp)
+                                        .testTag("add_photos_pager"),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (loadingMore) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(20.dp),
+                                            strokeWidth = 2.dp,
+                                            color = PPColor.Ink,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        },
-    )
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1048,6 +1427,7 @@ internal fun SelectableThumbCell(
             .aspectRatio(1f)
             .clip(RoundedCornerShape(10.dp))
             .background(PPColor.Linen)
+            .testTag("selectable_thumb_${asset.hash.take(12)}")
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center,
     ) {

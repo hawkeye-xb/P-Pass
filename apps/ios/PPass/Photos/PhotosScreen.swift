@@ -8,9 +8,9 @@ struct PhotosScreen: View {
     @State private var viewer: ViewerSession?
     @State private var multiSelect = MultiSelectState()
     @State private var batchBusy = false
+    @State private var batchStatus: BatchBusyStatus?
     @State private var sharePayload: BatchMediaActions.PreparedSharePayload?
-    @State private var showAlbumPicker = false
-    @State private var sharedAlbumsForPicker: [AlbumSummaryV2] = []
+    @StateObject private var albumPicker = SharedAlbumPickerController()
     @State private var toast: String?
 
     private var conn: ConnectionState { app.connection }
@@ -37,11 +37,12 @@ struct PhotosScreen: View {
                     BatchActionBar(
                         selectedCount: multiSelect.count,
                         busy: batchBusy,
+                        busyStatus: batchStatus,
                         canAddToShared: isOnline,
                         canRemoveFromAlbum: false,
                         onSave: { Task { await runBatchSave() } },
                         onShare: { Task { await runBatchShare() } },
-                        onAddToShared: { Task { await openSharedAlbumPicker() } },
+                        onAddToShared: { openSharedAlbumPicker() },
                         onRemoveFromAlbum: nil
                     )
                 }
@@ -76,8 +77,13 @@ struct PhotosScreen: View {
         }) { payload in
             ShareSheet(items: payload.urls)
         }
-        .sheet(isPresented: $showAlbumPicker) {
-            SharedAlbumPickerSheet(sharedAlbums: sharedAlbumsForPicker) { album in
+        .sheet(isPresented: $albumPicker.isPresented, onDismiss: {
+            albumPicker.dismiss()
+        }) {
+            SharedAlbumPickerSheet(
+                sharedAlbums: albumPicker.sharedAlbums,
+                loading: albumPicker.refreshing
+            ) { album in
                 Task { await addSelectedToSharedAlbum(album) }
             }
         }
@@ -299,9 +305,21 @@ struct PhotosScreen: View {
 
     private func runBatchSave() async {
         guard !batchBusy else { return }
+        let items = selectedItems
+        guard !items.isEmpty else { return }
         batchBusy = true
-        defer { batchBusy = false }
-        let summary = await BatchMediaActions.saveBatch(items: selectedItems, timeline: app.backend.timeline, media: app.backend.media)
+        batchStatus = .saving(completed: 0, total: items.count)
+        defer {
+            batchBusy = false
+            batchStatus = nil
+        }
+        let summary = await BatchMediaActions.saveBatch(
+            items: items,
+            timeline: app.backend.timeline,
+            media: app.backend.media
+        ) { done, total in
+            batchStatus = .saving(completed: done, total: total)
+        }
         toast = BatchMediaActions.saveSummaryText(summary)
         if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }
         multiSelect = multiSelect.cleared()
@@ -309,9 +327,20 @@ struct PhotosScreen: View {
 
     private func runBatchShare() async {
         guard !batchBusy else { return }
+        let items = selectedItems
+        guard !items.isEmpty else { return }
         batchBusy = true
-        defer { batchBusy = false }
-        if let payload = await BatchMediaActions.prepareShare(items: selectedItems, timeline: app.backend.timeline) {
+        batchStatus = .sharing(completed: 0, total: items.count)
+        defer {
+            batchBusy = false
+            batchStatus = nil
+        }
+        if let payload = await BatchMediaActions.prepareShare(
+            items: items,
+            timeline: app.backend.timeline
+        ) { done, total in
+            batchStatus = .sharing(completed: done, total: total)
+        } {
             sharePayload = payload
             multiSelect = multiSelect.cleared()
         } else {
@@ -320,21 +349,26 @@ struct PhotosScreen: View {
         }
     }
 
-    private func openSharedAlbumPicker() async {
-        guard isOnline else {
-            toast = L.s("albums_offline_write_blocked")
-            return
+    private func openSharedAlbumPicker() {
+        guard !batchBusy else { return }
+        if let blocked = albumPicker.open(
+            albums: app.backend.albums,
+            localNodeId: app.backend.timeline.localNodeId(),
+            isOnline: isOnline
+        ) {
+            toast = blocked
         }
-        let all = (try? await app.backend.albums.listAlbums()) ?? app.backend.albums.cachedAlbums()
-        sharedAlbumsForPicker = AlbumProjection.partitionAlbums(all, localNodeId: app.backend.timeline.localNodeId()).shared
-        showAlbumPicker = true
     }
 
     private func addSelectedToSharedAlbum(_ album: AlbumSummaryV2) async {
         let hashes = Array(multiSelect.selectedHashes)
         guard !hashes.isEmpty, !batchBusy else { return }
         batchBusy = true
-        defer { batchBusy = false }
+        batchStatus = .addingToAlbum
+        defer {
+            batchBusy = false
+            batchStatus = nil
+        }
         do {
             let added = try await app.backend.albums.addItems(albumId: album.albumId, hashes: hashes)
             toast = L.f("albums_added_notice", added)

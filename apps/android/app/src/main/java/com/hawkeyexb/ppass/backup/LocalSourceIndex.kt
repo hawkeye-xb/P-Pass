@@ -118,10 +118,13 @@ internal class LocalFirstLoader<T>(
         return dest
     }
 
-    suspend fun localVideoUri(asset: AssetMeta, isMine: Boolean): String? {
+    suspend fun localOriginalUri(asset: AssetMeta, isMine: Boolean): String? {
         if (!isMine) return null
         return runCatching { local.playableUri(asset) }.getOrNull()
     }
+
+    suspend fun localVideoUri(asset: AssetMeta, isMine: Boolean): String? =
+        localOriginalUri(asset, isMine)
 }
 
 internal class AndroidOriginalReader(private val context: Context) : OriginalReader<Bitmap> {

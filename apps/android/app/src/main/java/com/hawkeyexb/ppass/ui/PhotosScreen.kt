@@ -444,6 +444,8 @@ internal fun PhotosScreen(
     var filter by remember { mutableStateOf(TimelineFilter.All) }
     var multiSelect by remember { mutableStateOf(MultiSelectState()) }
     var batchBusy by remember { mutableStateOf(false) }
+    var batchStatus by remember { mutableStateOf<BatchBusyStatus?>(null) }
+    var batchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var showAlbumPicker by remember { mutableStateOf(false) }
     val localNodeId = loader?.localNodeIdHex()
     val shown = filterAssetsBySource(items, filter, localNodeId)
@@ -483,7 +485,10 @@ internal fun PhotosScreen(
         return
     }
     if (multiSelect.active) {
-        BackHandler { multiSelect = multiSelect.clear() }
+        BackHandler {
+            batchJob?.cancel()
+            multiSelect = multiSelect.clear()
+        }
     }
     if (showAlbumPicker) {
         SharedAlbumPickerDialog(
@@ -492,18 +497,30 @@ internal fun PhotosScreen(
             onPick = { target ->
                 showAlbumPicker = false
                 val hashes = multiSelect.selectedHashes.toList()
+                if (hashes.isEmpty() || batchBusy) return@SharedAlbumPickerDialog
                 if (!connection.isConnected) {
                     onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     return@SharedAlbumPickerDialog
                 }
-                scope.launch {
-                    val reply = runCatching { loader?.addAlbumItems(target.albumId, hashes) }.getOrNull()
-                    if (reply != null) {
-                        holder.refreshAlbums()
-                        multiSelect = multiSelect.clear()
-                        onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
-                    } else {
+                batchBusy = true
+                batchStatus = BatchBusyStatus.AddingToAlbum
+                batchJob = scope.launch {
+                    try {
+                        val reply = loader?.addAlbumItems(target.albumId, hashes)
+                        if (reply != null) {
+                            holder.refreshAlbums()
+                            multiSelect = multiSelect.clear()
+                            onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
+                        } else {
+                            onShowNotice(context.getString(R.string.albums_op_failed))
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                         onShowNotice(context.getString(R.string.albums_op_failed))
+                    } finally {
+                        batchBusy = false
+                        batchStatus = null
                     }
                 }
             },
@@ -581,7 +598,10 @@ internal fun PhotosScreen(
                     style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
                     color = PPColor.Ink,
                 )
-                androidx.compose.material3.TextButton(onClick = { multiSelect = multiSelect.clear() }) {
+                androidx.compose.material3.TextButton(onClick = {
+                    batchJob?.cancel()
+                    multiSelect = multiSelect.clear()
+                }) {
                     Text(
                         stringResource(R.string.batch_cancel_action),
                         style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
@@ -726,19 +746,32 @@ internal fun PhotosScreen(
             BatchActionBar(
                 selectedCount = multiSelect.count,
                 busy = batchBusy,
+                busyStatus = batchStatus,
                 showAddToAlbum = true,
                 addToAlbumEnabled = connection.isConnected,
                 onSave = {
                     val targets = shown.filter { it.hash in multiSelect.selectedHashes }
                     if (targets.isEmpty() || batchBusy) return@BatchActionBar
                     batchBusy = true
-                    scope.launch {
+                    batchStatus = BatchBusyStatus.Saving(0, targets.size)
+                    batchJob = scope.launch {
                         try {
-                            val summary = runBatchSaveToGallery(context, localMedia, targets, localNodeId)
+                            val summary = runBatchSaveToGallery(
+                                context = context,
+                                localMedia = localMedia,
+                                assets = targets,
+                                localNodeId = localNodeId,
+                                onProgress = { done, total ->
+                                    batchStatus = BatchBusyStatus.Saving(done, total)
+                                },
+                            )
                             onShowNotice(formatBatchSaveNotice(context, summary))
                             multiSelect = multiSelect.clear()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } finally {
                             batchBusy = false
+                            batchStatus = null
                         }
                     }
                 },
@@ -746,9 +779,18 @@ internal fun PhotosScreen(
                     val targets = shown.filter { it.hash in multiSelect.selectedHashes }
                     if (targets.isEmpty() || batchBusy) return@BatchActionBar
                     batchBusy = true
-                    scope.launch {
+                    batchStatus = BatchBusyStatus.Sharing(0, targets.size)
+                    batchJob = scope.launch {
                         try {
-                            val prepared = prepareBatchShareFiles(context, localMedia, targets, localNodeId)
+                            val prepared = prepareBatchShareFiles(
+                                context = context,
+                                localMedia = localMedia,
+                                assets = targets,
+                                localNodeId = localNodeId,
+                                onProgress = { done, total ->
+                                    batchStatus = BatchBusyStatus.Sharing(done, total)
+                                },
+                            )
                             batchShareLauncher.launch(
                                 shareMultipleIntent(
                                     context,
@@ -757,14 +799,18 @@ internal fun PhotosScreen(
                                 ),
                             )
                             multiSelect = multiSelect.clear()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (_: Throwable) {
                             onShowNotice(context.getString(R.string.batch_share_failed))
                         } finally {
                             batchBusy = false
+                            batchStatus = null
                         }
                     }
                 },
                 onAddToAlbum = {
+                    if (batchBusy) return@BatchActionBar
                     if (!connection.isConnected) {
                         onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     } else {

@@ -320,6 +320,7 @@ struct AlbumDetailScreen: View {
     @State private var viewer: ViewerSession?
     @State private var multiSelect = MultiSelectState()
     @State private var batchBusy = false
+    @State private var batchStatus: BatchBusyStatus?
     @State private var sharePayload: BatchMediaActions.PreparedSharePayload?
     @State private var showAddPhotosSheet = false
     @State private var showRenameAlert = false
@@ -370,6 +371,7 @@ struct AlbumDetailScreen: View {
                 BatchActionBar(
                     selectedCount: multiSelect.count,
                     busy: batchBusy,
+                    busyStatus: batchStatus,
                     canAddToShared: false,
                     canRemoveFromAlbum: !removableSelected.isEmpty,
                     onSave: { Task { await runBatchSave() } },
@@ -384,50 +386,35 @@ struct AlbumDetailScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if multiSelect.active {
-                    Button(L.s("batch_cancel_action")) { multiSelect = multiSelect.cleared() }
-                } else {
-                    if !entries.isEmpty {
-                        Button(L.s("batch_select_action")) { multiSelect = multiSelect.enteringEmpty() }
-                    }
-                    if permissions.isShared {
-                        Menu {
-                            Button {
-                                if permissions.canAddItems {
-                                    showAddPhotosSheet = true
-                                } else {
-                                    toast = L.s("albums_offline_write_blocked")
-                                }
-                            } label: {
-                                Label(L.s("albums_add_photos_action"), systemImage: "photo.badge.plus")
-                            }
-                            if permissions.isCreator {
-                                Button {
-                                    if permissions.canRename {
-                                        renameText = album.name
-                                        showRenameAlert = true
-                                    } else {
-                                        toast = L.s("albums_offline_write_blocked")
-                                    }
-                                } label: {
-                                    Label(L.s("albums_rename_action"), systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    if permissions.canDelete {
-                                        showDeleteConfirm = true
-                                    } else {
-                                        toast = L.s("albums_offline_write_blocked")
-                                    }
-                                } label: {
-                                    Label(L.s("albums_delete_action"), systemImage: "trash")
-                                }
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
+                AlbumDetailToolbarActions(
+                    permissions: permissions,
+                    hasItems: !entries.isEmpty,
+                    multiSelectActive: multiSelect.active,
+                    onCancelMultiSelect: { multiSelect = multiSelect.cleared() },
+                    onAddPhotos: {
+                        if permissions.canAddItems {
+                            showAddPhotosSheet = true
+                        } else {
+                            toast = L.s("albums_offline_write_blocked")
                         }
-                        .accessibilityIdentifier("albumDetailMenu")
+                    },
+                    onEnterMultiSelect: { multiSelect = multiSelect.enteringEmpty() },
+                    onRename: {
+                        if permissions.canRename {
+                            renameText = album.name
+                            showRenameAlert = true
+                        } else {
+                            toast = L.s("albums_offline_write_blocked")
+                        }
+                    },
+                    onDelete: {
+                        if permissions.canDelete {
+                            showDeleteConfirm = true
+                        } else {
+                            toast = L.s("albums_offline_write_blocked")
+                        }
                     }
-                }
+                )
             }
         }
         .task { await loadItems() }
@@ -565,7 +552,11 @@ struct AlbumDetailScreen: View {
         let hashes = removableSelected
         guard !hashes.isEmpty, !batchBusy else { return }
         batchBusy = true
-        defer { batchBusy = false }
+        batchStatus = .removingFromAlbum
+        defer {
+            batchBusy = false
+            batchStatus = nil
+        }
         do {
             let removed = try await app.backend.albums.removeItems(albumId: album.albumId, hashes: hashes)
             toast = L.f("albums_removed_notice", removed)
@@ -581,9 +572,21 @@ struct AlbumDetailScreen: View {
 
     private func runBatchSave() async {
         guard !batchBusy else { return }
+        let items = selectedItems
+        guard !items.isEmpty else { return }
         batchBusy = true
-        defer { batchBusy = false }
-        let summary = await BatchMediaActions.saveBatch(items: selectedItems, timeline: app.backend.timeline, media: app.backend.media)
+        batchStatus = .saving(completed: 0, total: items.count)
+        defer {
+            batchBusy = false
+            batchStatus = nil
+        }
+        let summary = await BatchMediaActions.saveBatch(
+            items: items,
+            timeline: app.backend.timeline,
+            media: app.backend.media
+        ) { done, total in
+            batchStatus = .saving(completed: done, total: total)
+        }
         toast = BatchMediaActions.saveSummaryText(summary)
         if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }
         multiSelect = multiSelect.cleared()
@@ -591,14 +594,84 @@ struct AlbumDetailScreen: View {
 
     private func runBatchShare() async {
         guard !batchBusy else { return }
+        let items = selectedItems
+        guard !items.isEmpty else { return }
         batchBusy = true
-        defer { batchBusy = false }
-        if let payload = await BatchMediaActions.prepareShare(items: selectedItems, timeline: app.backend.timeline) {
+        batchStatus = .sharing(completed: 0, total: items.count)
+        defer {
+            batchBusy = false
+            batchStatus = nil
+        }
+        if let payload = await BatchMediaActions.prepareShare(
+            items: items,
+            timeline: app.backend.timeline
+        ) { done, total in
+            batchStatus = .sharing(completed: done, total: total)
+        } {
             sharePayload = payload
             multiSelect = multiSelect.cleared()
         } else {
             toast = L.s("batch_share_failed")
             Haptics.failure()
+        }
+    }
+}
+
+/// INV-2：相册详情顶栏动作组（非多选态只露 `[+ 添加]` 与 `[... 更多]`，将多选/重命名/删除收进更多菜单）。
+struct AlbumDetailToolbarActions: View {
+    let permissions: AlbumPermissions
+    let hasItems: Bool
+    let multiSelectActive: Bool
+    let onCancelMultiSelect: () -> Void
+    let onAddPhotos: () -> Void
+    let onEnterMultiSelect: () -> Void
+    let onRename: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        let actions = AlbumProjection.detailTopBarActions(
+            permissions: permissions,
+            hasItems: hasItems,
+            multiSelectActive: multiSelectActive
+        )
+        if multiSelectActive {
+            Button(L.s("batch_cancel_action"), action: onCancelMultiSelect)
+                .accessibilityIdentifier("albumDetailCancelButton")
+        } else {
+            HStack(spacing: 12) {
+                if actions.showAddPhotos {
+                    Button(action: onAddPhotos) {
+                        Image(systemName: "plus")
+                            .foregroundStyle(permissions.canAddItems ? PPColor.ink : PPColor.ink40)
+                    }
+                    .accessibilityLabel(L.s("albums_add_photos_action"))
+                    .accessibilityIdentifier("albumDetailAddButton")
+                }
+                if actions.showMoreMenu {
+                    Menu {
+                        if actions.menuShowSelect {
+                            Button(action: onEnterMultiSelect) {
+                                Label(L.s("batch_select_action"), systemImage: "checkmark.circle")
+                            }
+                        }
+                        if actions.menuShowRename {
+                            Button(action: onRename) {
+                                Label(L.s("albums_rename_action"), systemImage: "pencil")
+                            }
+                        }
+                        if actions.menuShowDelete {
+                            Button(role: .destructive, action: onDelete) {
+                                Label(L.s("albums_delete_action"), systemImage: "trash")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .foregroundStyle(PPColor.ink)
+                    }
+                    .accessibilityLabel(L.s("source_more_actions"))
+                    .accessibilityIdentifier("albumDetailMenu")
+                }
+            }
         }
     }
 }
@@ -620,7 +693,10 @@ private struct AddPhotosToAlbumSheet: View {
                 if loading && candidates.isEmpty {
                     PPStateMessage(text: L.s("photos_loading"), loading: true)
                 } else if candidates.isEmpty {
-                    PPStateMessage(text: L.s("home_empty_albums"), symbol: "photo.on.rectangle")
+                    PPStateMessage(
+                        text: L.s(existingHashes.isEmpty ? "home_empty_albums" : "albums_add_photos_all_added"),
+                        symbol: "photo.on.rectangle"
+                    )
                 } else {
                     ScrollView {
                         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 3), spacing: 4) {
