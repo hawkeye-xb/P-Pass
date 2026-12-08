@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Size
 import com.hawkeyexb.ppass.io.atomicReplace
@@ -47,11 +48,108 @@ fun decodeBucketCover(
     }
 }.getOrNull()
 
-class MediaScanner(private val resolver: ContentResolver?) {
+class MediaScanner(
+    private val resolver: ContentResolver?,
+    private val mediaCollections: () -> List<Uri> = DEFAULT_MEDIA_COLLECTIONS,
+) {
     // resolver 可空以便空集分支在不触碰 ContentResolver 的 JVM 单测下早退；真实查询先 checkNotNull。
 
     private fun requireResolver(): ContentResolver =
         checkNotNull(resolver) { "MediaScanner requires a ContentResolver" }
+
+    /** 查询单个 [bucketId] 的至多一行记录（优先用系统 LIMIT 1 减少游标与 Binder 开销）。 */
+    private fun queryOneBucketRow(
+        collection: Uri,
+        projection: Array<String>,
+        bucketId: Long,
+    ): android.database.Cursor? {
+        val selection = "${MediaStore.MediaColumns.BUCKET_ID} = ?"
+        val selectionArgs = arrayOf(bucketId.toString())
+        val currentResolver = requireResolver()
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                val queryArgs = Bundle().apply {
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                    putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+                }
+                currentResolver.query(collection, projection, queryArgs, null)
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> {
+                val limited = collection.buildUpon().appendQueryParameter("limit", "1").build()
+                currentResolver.query(limited, projection, selection, selectionArgs, null)
+            }
+            else -> currentResolver.query(collection, projection, selection, selectionArgs, null)
+        }
+    }
+
+    /**
+     * 仅校验 [bucketIds] 中哪些相册在 MediaStore 仍存在（不扫描全机照片、不取封面/相机标记）。
+     * 空集直接返回 `emptySet()`；若存在未命中项且对应查询返回 null 游标，返回 null 表示当前不可判定。
+     */
+    fun existingBucketIds(bucketIds: Set<Long>): Set<Long>? {
+        if (bucketIds.isEmpty()) return emptySet()
+        val collections = mediaCollections()
+        val projection = arrayOf(MediaStore.MediaColumns._ID)
+        val existing = HashSet<Long>(bucketIds.size)
+        for (bucketId in bucketIds) {
+            var found = false
+            var sawNullCursor = false
+            for (collection in collections) {
+                val cursor = queryOneBucketRow(collection, projection, bucketId)
+                if (cursor == null) {
+                    sawNullCursor = true
+                    continue
+                }
+                found = cursor.use { it.moveToFirst() }
+                if (found) break
+            }
+            if (found) {
+                existing += bucketId
+            } else if (sawNullCursor) {
+                return null
+            }
+        }
+        return existing
+    }
+
+    /**
+     * 按目标 [bucketIds] 定向查询 `BUCKET_DISPLAY_NAME`（0 全表扫）。
+     * 返回映射中仅包含实际存在于 MediaStore 的 bucketId；空白/缺失名称保留为 null。
+     * 若存在未命中项且对应查询返回 null 游标（临时失败），返回 null 表示当前不可判定，防止调用方误写入负缓存。
+     */
+    fun bucketDisplayNames(bucketIds: Set<Long>): Map<Long, String?>? {
+        if (bucketIds.isEmpty()) return emptyMap()
+        val collections = mediaCollections()
+        val projection = arrayOf(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+        val result = LinkedHashMap<Long, String?>(bucketIds.size)
+        for (bucketId in bucketIds) {
+            var matched = false
+            var resolvedName: String? = null
+            var sawNullCursor = false
+            for (collection in collections) {
+                val cursor = queryOneBucketRow(collection, projection, bucketId)
+                if (cursor == null) {
+                    sawNullCursor = true
+                    continue
+                }
+                cursor.use { cur ->
+                    if (cur.moveToFirst()) {
+                        matched = true
+                        val idx = cur.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
+                        resolvedName = idx.takeIf { it >= 0 && !cur.isNull(it) }?.let { bucketNameOrNull(cur.getString(it)) }
+                    }
+                }
+                if (matched) break
+            }
+            if (matched) {
+                result[bucketId] = resolvedName
+            } else if (sawNullCursor) {
+                return null
+            }
+        }
+        return result
+    }
 
     /** A photo/video album (MediaStore bucket) with its item count and latest cover URI. */
     data class Bucket(
@@ -72,10 +170,7 @@ class MediaScanner(private val resolver: ContentResolver?) {
         // RELATIVE_PATH 自 API 29 引入（minSdk 26），更早系统回退读 `_data`。
         @Suppress("DEPRECATION")
         val pathColumn = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
-        for ((collection, _) in listOf(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI to false,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI to true,
-        )) {
+        for (collection in mediaCollections()) {
             val projection = arrayOf(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.BUCKET_ID,
@@ -241,10 +336,7 @@ class MediaScanner(private val resolver: ContentResolver?) {
     fun countAll(bucketIds: Set<Long>? = null, sinceSec: Long? = null): Long {
         if (bucketIds != null && bucketIds.isEmpty()) return 0L
         var total = 0L
-        for (collection in listOf(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-        )) {
+        for (collection in mediaCollections()) {
             // 与引擎同一条范围时间：拍摄时间优先，缺失才回退 DATE_MODIFIED。
             val where = listOfNotNull(
                 bucketIds?.takeIf { it.isNotEmpty() }?.let { "${MediaStore.MediaColumns.BUCKET_ID} IN (${it.joinToString(",")})" },
@@ -340,6 +432,15 @@ class MediaScanner(private val resolver: ContentResolver?) {
             }
         }
         return items
+    }
+
+    private companion object {
+        val DEFAULT_MEDIA_COLLECTIONS: () -> List<Uri> = {
+            listOf(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            )
+        }
     }
 }
 
