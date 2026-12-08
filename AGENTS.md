@@ -39,7 +39,7 @@ just done                     交卡：过基线核心校验与改动模块门�
 just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无已采纳核心方案、无可用验收场景、同处连红 3 次必停）
 ```
 
-- **开 PR 与推进合入**：执行者照 `just done` 打印的 `gh pr create …` 单独直接运行开正式 PR（1 卡 1 个 `closes #N` 为原则，分多 PR 时末个收口 PR 必写 `closes #N` 做整卡核销；正文附 `INV→测试` 1 对 1 对照表、证据与等级），立刻开启 PR 监控（支持 Orca 原生 PR 事件监听 `watch-pr` 或 `just pr-status <PR号>`）与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程。
+- **开 PR 与推进合入**：执行者以 `just done` 生成的命令与正文为底稿补全后开正式 PR（1 卡 1 个 `closes #N` 为原则，分多 PR 时中间 PR 改 `refs #N`、末个收口 PR 写 `closes #N` 做整卡核销；带 `INV` 的卡在正文附 `INV→测试` 1 对 1 对照表、证据与等级），立刻开启 PR 监控（支持 Orca 原生 PR 事件监听 `watch-pr` 或 `just pr-status <PR号>`）与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程。
 - **评审意见闭环**：
   - **等齐一次推**：开 PR 后等本轮快检 + CodeRabbit + 独立评审全部出完，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次。
   - **0 阻断止损**：若独立评审已通过（0 阻断）且无真 bug 或安全缺陷，禁止为纯风格或可选建议再次推提交掐断 CI；用 `just pr-thread <线程ID> "<理由>"` 回复并关闭线程。超出本卡范围的真实独立问题记入后续卡后关线程，不为它重推。

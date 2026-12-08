@@ -657,10 +657,12 @@ class CleanFlowEngineTests(unittest.TestCase):
         self.assertIn("INV-1..N", agents)
         self.assertIn("竖切", agents)
         self.assertIn("closes #N", agents)
+        self.assertIn("refs #N", agents)
         self.assertIn("出考卷", agents)
         self.assertIn("做题", agents)
 
         card_tpl = (ROOT / ".github/ISSUE_TEMPLATE/task-card.md").read_text(encoding="utf-8")
+        self.assertIn("验收场景逐条回应", card_tpl)
         self.assertIn("INV-1..N", card_tpl)
         self.assertIn("竖切", card_tpl)
         self.assertIn("closes #N", card_tpl)
@@ -670,6 +672,12 @@ class CleanFlowEngineTests(unittest.TestCase):
         self.assertIn("docs/decisions/", prompt)
         self.assertIn("closes", prompt)
         self.assertIn("偷换", prompt)
+        blocking_lines = [line for line in prompt.splitlines() if line.startswith("- `[阻断]`")]
+        self.assertEqual(len(blocking_lines), 1)
+        blocking_line = blocking_lines[0]
+        self.assertIn("INV-1..N → 测试函数", blocking_line)
+        self.assertIn("偷换", blocking_line)
+        self.assertIn("mode=verify", blocking_line)
 
         owner_doc = (ROOT / "docs/runbook/owner.md").read_text(encoding="utf-8")
         self.assertIn("INV-1..N", owner_doc)
