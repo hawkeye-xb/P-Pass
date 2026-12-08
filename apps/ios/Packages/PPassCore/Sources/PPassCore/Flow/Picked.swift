@@ -3,7 +3,15 @@
 import Foundation
 
 /// 手选一张的来源句柄（App 侧是 NSItemProvider 的包装）。PPassCore 不认识它的内容，只原样交给导入器。
-public protocol PickedPayload: Sendable {}
+public protocol PickedPayload: Sendable {
+    func resolveMetadata(fallbackFileName: String, fallbackMimeType: String) async -> (fileName: String, mimeType: String)
+}
+
+public extension PickedPayload {
+    func resolveMetadata(fallbackFileName: String, fallbackMimeType: String) async -> (fileName: String, mimeType: String) {
+        (fallbackFileName, fallbackMimeType)
+    }
+}
 
 /// 能逐项取原文件的手选句柄。`nil` 数量上限只用于系统文件选择；系统相册选择器仍由 `maxPick` 限制。
 public protocol PickedFilePayload: PickedPayload {
@@ -27,6 +35,14 @@ public struct PickedItem: Sendable {
 
     /// 交给传输层的 queue_sequence，与 order 行 id 隔离。
     public var queueSequence: Int64 { PickedQueue.sequenceBase + id }
+
+    public func resolvedMetadata() async -> (fileName: String, mimeType: String) {
+        await payload.resolveMetadata(fallbackFileName: fileName, fallbackMimeType: mimeType)
+    }
+
+    public func withMetadata(fileName: String, mimeType: String) -> PickedItem {
+        PickedItem(id: id, fileName: fileName, mimeType: mimeType, payload: payload)
+    }
 }
 
 /// 一批手选的汇总：结果句、进度行、「被杀后提示」都读它。

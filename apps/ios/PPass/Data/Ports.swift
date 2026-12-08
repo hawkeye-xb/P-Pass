@@ -197,6 +197,7 @@ protocol MediaLibrary: AnyObject {
     func access() -> MediaAccess
     func requestAccess() async -> MediaAccess
     func albums() async throws -> [AlbumBucket]
+    func albumNames() async -> [String: String]
     func cover(_ album: AlbumBucket, side: CGFloat) async -> UIImage?
     func savedScope() throws -> Set<String>?
     func savedSince() throws -> BackupSince?
@@ -208,6 +209,17 @@ protocol MediaLibrary: AnyObject {
 }
 
 extension MediaLibrary {
+    func albumNames() async -> [String: String] {
+        guard let list = try? await albums() else { return [:] }
+        var map: [String: String] = [:]
+        for album in list {
+            if let name = album.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                map[album.id] = name
+            }
+        }
+        return map
+    }
+
     func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome {
         try await saveToGallery(fileURL: stillImageURL, isVideo: false, hash: hash)
     }
