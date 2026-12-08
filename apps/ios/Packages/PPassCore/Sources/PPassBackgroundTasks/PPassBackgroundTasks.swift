@@ -251,10 +251,13 @@ private final class LiveContinuedTaskHandle: ContinuedProcessingTaskHandle, @unc
     }
 }
 
-/// 保证持续后台任务的 `setTaskCompleted(success:)` 与关闭 `continuedTask` 窗口位仅执行一次。
+/// 保证持续后台任务的 `setTaskCompleted(success:)` 与关闭 `continuedTask` 窗口位仅执行一次，
+/// 并在过期发生时同步阻断并发监视 Task 抢跑或误报 `success: true`。
 private final class ContinuedCompletionOnce: @unchecked Sendable {
     private let lock = NSLock()
     private var done = false
+    private var expired = false
+    private var monitorTask: Task<Void, Never>?
     private let handle: any ContinuedProcessingTaskHandle
     private let window: ExecutionWindow
     private let onClose: @Sendable (String) -> Void
@@ -265,12 +268,39 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         self.onClose = onClose
     }
 
-    func complete(success: Bool) {
+    var isExpired: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return expired
+    }
+
+    func attachMonitor(_ task: Task<Void, Never>) {
         lock.lock()
-        let first = !done
-        done = true
+        let shouldCancel = expired || done
+        if !shouldCancel { monitorTask = task }
         lock.unlock()
-        guard first else { return }
+        if shouldCancel { task.cancel() }
+    }
+
+    func markExpired() {
+        lock.lock()
+        expired = true
+        let task = monitorTask
+        monitorTask = nil
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func complete(success: Bool, allowWhenExpired: Bool = false) {
+        lock.lock()
+        guard !done, allowWhenExpired || !expired else {
+            lock.unlock()
+            return
+        }
+        done = true
+        let task = monitorTask
+        monitorTask = nil
+        lock.unlock()
+        task?.cancel()
         window.setContinuedTask(false)
         onClose(handle.identifier)
         handle.setTaskCompleted(success: success)
@@ -443,7 +473,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             logger.log("continued task: cancelled pending (\(p.identifier))")
         }
         if let a {
-            a.completion.complete(success: false)
+            a.completion.complete(success: false, allowWhenExpired: true)
             logger.log("continued task: completed active as cancelled (\(a.identifier))")
         }
     }
@@ -496,11 +526,13 @@ public final class ContinuedBackupController: @unchecked Sendable {
         logger.log("continued task: launched (\(handle.identifier))")
 
         handle.setExpirationHandler { [weak self] in
+            completion.markExpired()
+            t.window.setContinuedTask(false)
             self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
             Task {
                 // 严禁调用 engine.pause()：只关闭 continuedTask 窗口位并交由 onLeaseExpired 发 flow.suspend → EXECUTION_BLOCKED。
                 await BackgroundRun.expireContinued(engine: t.engine, window: t.window)
-                completion.complete(success: false)
+                completion.complete(success: false, allowWhenExpired: true)
             }
         }
 
@@ -508,17 +540,22 @@ public final class ContinuedBackupController: @unchecked Sendable {
             applyProgress(session: session, view: snapshotView, picked: snapshotPicked, now: Date())
         }
 
-        Task { [weak self] in
+        let monitor = Task { [weak self] in
+            guard !completion.isExpired, !Task.isCancelled else { return }
             // 若用户发起传输后立刻锁屏/切后台，`onAppBackground()` 可能早于 `handleLaunch` 打断在飞手选，
             // 或宽限期先到期转 `EXECUTION_BLOCKED`。此刻 `continuedTask` 窗口已打开（`allowsPickedInBackground == true`），
             // 补发触发无缝接力；若原轮次仍在跑，`FlowEngine.trigger` 会幂等合并，且若用户已主动暂停则不重启。
             if t.hasOpenPicked() {
                 _ = await t.engine.trigger(.pickedAdded)
             } else if await t.engine.view.waitReason == .executionBlocked {
+                guard !completion.isExpired, !Task.isCancelled else { return }
                 _ = await t.engine.trigger(.userContinue)
             }
+            guard !completion.isExpired, !Task.isCancelled else { return }
             await t.engine.awaitIdle()
+            guard !completion.isExpired, !Task.isCancelled else { return }
             let finalView = await t.engine.view
+            guard !completion.isExpired, !Task.isCancelled else { return }
             let ok = finalView.state == .idle
             if ok {
                 let done = tracker.completeAll()
@@ -528,6 +565,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             self?.logger.log("continued task: finished (\(handle.identifier) state=\(finalView.state.rawValue) ok=\(ok))")
             completion.complete(success: ok)
         }
+        completion.attachMonitor(monitor)
     }
 
     private func applyProgress(session: ActiveSession, view: EngineView, picked: PickedBatchSummary?, now: Date) {

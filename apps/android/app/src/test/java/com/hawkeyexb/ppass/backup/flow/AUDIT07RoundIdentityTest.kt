@@ -45,8 +45,10 @@ class AUDIT07RoundIdentityTest {
     fun `a round that produced no item fact emits no terminal fact`() = runTest {
         val rig = Rig(this)
         rig.photo(1, generation = 1)
-        // 路径失败：这一轮刚开跑就断网——那张照片还挂着「可续传」，本轮没有任何逐张事实。
-        rig.delivery.script += { DeliveryOutcome.PathFailure("net_down") }
+        // 路径失败（短重试耗尽）：这一轮刚开跑就断网——那张照片还挂着「可续传」，本轮没有任何逐张事实。
+        repeat(FlowEngine.PATH_FAILURE_RETRY_DELAYS_MS.size + 1) {
+            rig.delivery.script += { DeliveryOutcome.PathFailure("net_down") }
+        }
         rig.trigger()
 
         assertEquals("这一轮确实申请到 FGS、真的开跑了（不是压根没开轮）", 1, rig.foreground.acquires)

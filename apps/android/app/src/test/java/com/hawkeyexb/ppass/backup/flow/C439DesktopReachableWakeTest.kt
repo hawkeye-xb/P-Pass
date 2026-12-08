@@ -18,17 +18,20 @@ class C439DesktopReachableWakeTest {
     fun `a reachable heartbeat while waiting for the desktop resumes the in-flight photo`() = runTest {
         val rig = Rig(this)
         rig.photo(1, generation = 1)
-        rig.delivery.script += { DeliveryOutcome.PathFailure("desktop_unreachable:local_aborted") }
+        val attemptsPerRound = FlowEngine.PATH_FAILURE_RETRY_DELAYS_MS.size + 1
+        repeat(attemptsPerRound) {
+            rig.delivery.script += { DeliveryOutcome.PathFailure("desktop_unreachable:local_aborted") }
+        }
         rig.trigger()
         assertEquals(OrderState.TRANSFERRING, rig.state(1))
         assertEquals(WaitReason.DESKTOP_UNREACHABLE, rig.control.wait)
-        assertEquals(1, rig.delivery.requests.size)
+        assertEquals(attemptsPerRound, rig.delivery.requests.size)
 
         rig.engine.onDesktopReachable()
         rig.settle()
 
-        assertEquals("the same order resumes on the heartbeat, not a new one", 2, rig.delivery.requests.size)
-        assertEquals(rig.delivery.requests[0].orderId, rig.delivery.requests[1].orderId)
+        assertEquals("the same order resumes on the heartbeat, not a new one", attemptsPerRound + 1, rig.delivery.requests.size)
+        assertEquals(rig.delivery.requests[0].orderId, rig.delivery.requests[attemptsPerRound].orderId)
         assertEquals(OrderState.CONFIRMED, rig.state(1))
         assertNull(rig.control.wait)
         rig.close()

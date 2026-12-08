@@ -111,11 +111,13 @@ class C413EngineTest {
         val rig = Rig(this)
         rig.photo(1, generation = 7)
         rig.photo(2, generation = 7)
-        rig.delivery.script += { DeliveryOutcome.PathFailure("fetch_failed") }
+        repeat(FlowEngine.PATH_FAILURE_RETRY_DELAYS_MS.size + 1) {
+            rig.delivery.script += { DeliveryOutcome.PathFailure("fetch_failed") }
+        }
         rig.trigger()
         assertEquals(OrderState.TRANSFERRING, rig.state(1))
         rig.trigger()
-        assertEquals(listOf(1L, 1L, 2L), rig.delivery.deliveredMediaIds)
+        assertEquals(listOf(1L, 1L, 1L, 1L, 2L), rig.delivery.deliveredMediaIds)
         assertEquals(OrderState.CONFIRMED, rig.state(2))
         rig.close()
     }
@@ -389,7 +391,9 @@ class C413EngineTest {
         assertEquals(GlobalState.WAITING, rig.engine.view.value.state)
         assertEquals("#652：对端失败（桌面不健康）同样登记探测梯", 1, rig.scheduler.unreachableProbes)
 
-        rig.delivery.script += { DeliveryOutcome.PathFailure("fetch_failed") }
+        repeat(FlowEngine.PATH_FAILURE_RETRY_DELAYS_MS.size + 1) {
+            rig.delivery.script += { DeliveryOutcome.PathFailure("fetch_failed") }
+        }
         rig.trigger()
         assertEquals(OrderState.TRANSFERRING, rig.state(1))
         assertEquals(WaitReason.DESKTOP_UNREACHABLE, rig.engine.view.value.waitReason)

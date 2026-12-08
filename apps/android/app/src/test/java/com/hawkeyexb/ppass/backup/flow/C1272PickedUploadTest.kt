@@ -105,7 +105,9 @@ class C1272PickedUploadTest {
     @Test
     fun `an unreachable desktop leaves the picked photo resumable`() = runTest {
         val rig = Rig(this)
-        rig.delivery.script += { DeliveryOutcome.PathFailure("unreachable") }
+        repeat(FlowEngine.PATH_FAILURE_RETRY_DELAYS_MS.size + 1) {
+            rig.delivery.script += { DeliveryOutcome.PathFailure("unreachable") }
+        }
         rig.picked.addBatch(listOf(pick("content://picker/1")))
         rig.trigger(TriggerReason.PICKED_ADDED)
 
