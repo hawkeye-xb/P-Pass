@@ -77,14 +77,7 @@ final class LiveAlbumService: AlbumService, @unchecked Sendable {
         }
         guard !hashesBySource.isEmpty else { return [] }
 
-        var nameBySourceId: [String: String] = [:]
-        if let albums = try? await media.albums() {
-            for bucket in albums {
-                if let name = bucket.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-                    nameBySourceId[bucket.id] = name
-                }
-            }
-        }
+        var nameBySourceId = await media.albumNames()
         for record in folderRecords where record.status != FolderMediaSource.pendingScopeStatus {
             let key = FolderMediaSource.bucketId(sourceId: record.id)
             let name = record.displayName.trimmingCharacters(in: .whitespacesAndNewlines)

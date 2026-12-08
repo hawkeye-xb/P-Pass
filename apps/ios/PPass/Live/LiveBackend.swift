@@ -52,9 +52,106 @@ final class LiveBackend: @unchecked Sendable {
     let providerLeaseCoordinator: ProviderLeaseCoordinator
     let livePhotoBackfill: LivePhotoBackfillCoordinator
     private(set) var rejectedCleanup: RejectedPairingCleanup!
+    fileprivate let photoSource: PhotoMediaSource
+    private let sourceAlbumResolver: SourceAlbumResolver
+    private(set) var factsCoordinator: FactsCoordinator!
     private let timelineLock = NSLock()
     private var liveTimeline: LiveTimeline?
     private let latestViewBox = EngineViewBox()
+
+    /// 拆分引擎态快刷新（0 次 PhotoKit 查询）与媒体事实重算（仅相册变更、改范围、回前台、授权变更、启动时触发）。
+    final class FactsCoordinator: @unchecked Sendable {
+        private let startMediaWatcher: @Sendable () -> Void
+        private let readEngineView: @Sendable () async -> (known: Bool, view: EngineView)
+        private let readOrderCounts: @Sendable (_ nowMs: Int64) -> Result<OrderCounts, Error>
+        private let readMergedDuplicates: @Sendable () -> Int
+        private let readLastReachableAt: @Sendable () -> Int64
+        private let syncPairingLost: @Sendable () -> Void
+        private let fetchInScopeTotal: @Sendable () async -> Int64?
+        private let readBackgroundRefresh: @Sendable () async -> BackgroundRefreshAvailability
+        private let publishFacts: @Sendable (FlowFacts, BackgroundRefreshAvailability) async -> Void
+        private let evaluateNotices: @Sendable (_ useCachedAlbumsOnly: Bool) async -> Void
+        private let nowMs: @Sendable () -> Int64
+
+        private let cacheLock = NSLock()
+        private var cachedInScopeTotal: Int64?
+        private var mediaRefreshGeneration: UInt64 = 0
+
+        init(
+            startMediaWatcher: @escaping @Sendable () -> Void,
+            readEngineView: @escaping @Sendable () async -> (known: Bool, view: EngineView),
+            readOrderCounts: @escaping @Sendable (_ nowMs: Int64) -> Result<OrderCounts, Error>,
+            readMergedDuplicates: @escaping @Sendable () -> Int,
+            readLastReachableAt: @escaping @Sendable () -> Int64,
+            syncPairingLost: @escaping @Sendable () -> Void,
+            fetchInScopeTotal: @escaping @Sendable () async -> Int64?,
+            readBackgroundRefresh: @escaping @Sendable () async -> BackgroundRefreshAvailability,
+            publishFacts: @escaping @Sendable (FlowFacts, BackgroundRefreshAvailability) async -> Void,
+            evaluateNotices: @escaping @Sendable (_ useCachedAlbumsOnly: Bool) async -> Void,
+            nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+        ) {
+            self.startMediaWatcher = startMediaWatcher
+            self.readEngineView = readEngineView
+            self.readOrderCounts = readOrderCounts
+            self.readMergedDuplicates = readMergedDuplicates
+            self.readLastReachableAt = readLastReachableAt
+            self.syncPairingLost = syncPairingLost
+            self.fetchInScopeTotal = fetchInScopeTotal
+            self.readBackgroundRefresh = readBackgroundRefresh
+            self.publishFacts = publishFacts
+            self.evaluateNotices = evaluateNotices
+            self.nowMs = nowMs
+        }
+
+        func refreshEngineState() async {
+            let (known, view) = await readEngineView()
+            let counts = readOrderCounts(nowMs())
+            let mergedDuplicates = readMergedDuplicates()
+            let backgroundRefresh = await readBackgroundRefresh()
+            let cachedTotal = cacheLock.withLock { cachedInScopeTotal }
+            var facts = FlowFacts(
+                view: known ? EngineSnapshot(view) : nil,
+                inScopeTotal: cachedTotal,
+                lastReachableAt: readLastReachableAt()
+            ).applying(counts: counts)
+            facts.mergedDuplicates = mergedDuplicates
+            syncPairingLost()
+            await publishFacts(facts, backgroundRefresh)
+        }
+
+        func refreshMediaFacts() async {
+            startMediaWatcher()
+            let generation = cacheLock.withLock { () -> UInt64 in
+                mediaRefreshGeneration &+= 1
+                return mediaRefreshGeneration
+            }
+            let (known, view) = await readEngineView()
+            let counts = readOrderCounts(nowMs())
+            let inScopeTotal = await fetchInScopeTotal()
+            cacheLock.withLock {
+                if mediaRefreshGeneration == generation {
+                    cachedInScopeTotal = inScopeTotal
+                }
+            }
+            let mergedDuplicates = readMergedDuplicates()
+            var facts = FlowFacts(
+                view: known ? EngineSnapshot(view) : nil,
+                inScopeTotal: inScopeTotal,
+                lastReachableAt: readLastReachableAt()
+            ).applying(counts: counts)
+            facts.mergedDuplicates = mergedDuplicates
+            syncPairingLost()
+            await publishFacts(facts, await readBackgroundRefresh())
+            await evaluateNotices(false)
+        }
+
+        func clearCachedMedia() {
+            cacheLock.withLock {
+                mediaRefreshGeneration &+= 1
+                cachedInScopeTotal = nil
+            }
+        }
+    }
     #if DEBUG
     let identityFingerprint: String
     #endif
@@ -231,13 +328,9 @@ final class LiveBackend: @unchecked Sendable {
         let folderRegistry = FolderRegistry(directory: dir, logger: logger)
         let sourceAlbumResolver = SourceAlbumResolver(
             lookupFolderName: { sourceId in folderRegistry.record(id: sourceId)?.displayName },
-            listAlbumNames: {
-                AlbumCatalog(library: PhotoKitLibrary()).listAlbums().compactMap { album in
-                    guard let name = album.title?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
-                    return (id: album.id, name: name, isCameraAlbum: album.kind == .library)
-                }
-            }
+            listAlbumNames: { media.sourceAlbumEntries() }
         )
+        self.sourceAlbumResolver = sourceAlbumResolver
         let offerDesktop = SourceAlbumAwareDesktop(
             inner: desktop,
             resolveBucketId: { [orders] seq in
@@ -280,6 +373,7 @@ final class LiveBackend: @unchecked Sendable {
             store: orders, desktop: FlowWiring.auditDesktop(store: pairingStore, desktop: desktop),
             acknowledge: { ids in await engineBox.engine?.acknowledgeAudit(ids) })
         let photoSource = PhotoMediaSource(selected: scope, since: since, inbox: inbox, log: { logger.log($0) })
+        self.photoSource = photoSource
         let photoImporter = PhotoImporter(provider: provider, tempRoot: fm.temporaryDirectory.appendingPathComponent("ppass-originals"),
                                           pickedRoot: fm.temporaryDirectory.appendingPathComponent(OriginalCachePaths.pickedScratchDirName))
         let assembled = Self.assembleMedia(folderSources: folderRegistry.allRecords(), registry: folderRegistry, directory: dir,
@@ -354,6 +448,7 @@ final class LiveBackend: @unchecked Sendable {
             inScope: { LiveBackend.engineInScope($0, selected: scope(), since: since()) },
             pairingId: pairingId, logger: logger,
             afterCycle: {
+                photoSource.invalidateScopeCache()
                 await FlowWiring.afterCycle(dispatcher: audit)()
                 // 主图轮结束后补传/跟进已确认 Live Photo 的配对 MOV（仍受停备与自动备份总开关硬门禁约束）。
                 Task.detached(priority: .utility) {
@@ -386,15 +481,15 @@ final class LiveBackend: @unchecked Sendable {
             onReachable: { [engine = self.engine] in
                 await engine.onDesktopReachable()
                 liveFeed.session.onDesktopReachable()
-                await model.refresh?()
+                await model.triggerEngineRefresh()
             },
             onPairingLost: { pairingId, failure in
                 loss.record(pairingId: pairingId, failure: failure)
-                await model.refresh?()
+                await model.triggerEngineRefresh()
             },
             logger: logger)
         let engine = self.engine
-        let change = ForegroundMediaChange(isForeground: { window.isAppActive }, recount: { await model.refresh?() },
+        let change = ForegroundMediaChange(isForeground: { window.isAppActive }, recount: { await model.triggerMediaRefresh() },
                                            trigger: { _ = await engine.trigger($0) }, logger: logger)
         mediaWatcher = MediaChangeWatcher(
             source: PhotoLibraryChangeSource(),
@@ -402,7 +497,13 @@ final class LiveBackend: @unchecked Sendable {
                 guard pairingStore.load() != nil else { return "not paired" }
                 return PhotoLibraryChangeSource.unavailableReason(level: PhotoKitAuthorization().currentLevel())
             },
-            onChange: { Task { await change.handle() } }, logger: logger)
+            onChange: {
+                media.invalidateCaches()
+                photoSource.invalidateScopeCache()
+                sourceAlbumResolver.invalidateCache()
+                Task { await change.handle() }
+            },
+            logger: logger)
         scheduler.ensureScheduled()
         scheduler.ensureShortScheduled()
         network.onUpdate = { [weak self] update in self?.networkPathChanged(update) }
@@ -415,6 +516,53 @@ final class LiveBackend: @unchecked Sendable {
                 do { try self?.pairingRemovedNotice.record() } catch { self?.logger.log("pairing-removed-notice: record failed: \(error)") }
             },
             logger: logger)
+        factsCoordinator = FactsCoordinator(
+            startMediaWatcher: { [weak self] in self?.mediaWatcher.start() },
+            readEngineView: { [engine] in (await engine.pendingKnown, await engine.view) },
+            readOrderCounts: { [orders = self.orders, control = self.control, logger] nowMs in
+                let counts = Result { try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs) }
+                if case .failure(let error) = counts { logger.log("home-facts: order counts unreadable: \(error)") }
+                return counts
+            },
+            readMergedDuplicates: { [orders = self.orders, media, folders = folderRegistry] in
+                let savedScope = try? media.savedScope()
+                let effectiveScope = savedScope.map {
+                    Self.engineSelectedScope(saved: $0, known: media.knownAlbums(), records: folders.allRecords())
+                }
+                let savedSince = (try? media.savedSince()) ?? .all
+                return AssetDetailProjection.readMergedDuplicateCount(from: orders, selectedScope: effectiveScope, since: savedSince)
+            },
+            readLastReachableAt: { [sentinel = self.sentinel] in sentinel.load().lastReachableAt },
+            syncPairingLost: { [loss, pairingStore, logger] in
+                if loss.changeCount > 0, let e = pairingStore.load()?.pairingId, loss.isLost(pairingId: e) {
+                    do { try pairingStore.markLost() } catch { logger.log("pairing lost: cannot persist (\(error))") }
+                }
+            },
+            fetchInScopeTotal: { [media, folders = folderRegistry, root = self.root, logger] in
+                let folderCount: (Set<String>, BackupSince) async -> Int64? = { selected, since in
+                    await Self.folderInScopeCount(selected: selected, since: since, known: media.knownAlbums(),
+                                                  registry: folders, directory: root.url, logger: logger)
+                }
+                return await media.inScopeTotal(folderCount: folderCount)
+            },
+            readBackgroundRefresh: { await Self.currentBackgroundRefresh() },
+            publishFacts: { [model] facts, refresh in await model.publish(facts, refresh) },
+            evaluateNotices: { [weak self] useCachedOnly in
+                await self?.evaluateNotices(useCachedAlbumsOnly: useCachedOnly)
+            }
+        )
+        media.setOnScopeSaved { [weak self] in
+            media.invalidateCaches()
+            photoSource.invalidateScopeCache()
+            sourceAlbumResolver.invalidateCache()
+            Task { await self?.refreshMediaFacts() }
+        }
+        media.setOnAccessChanged { [weak self] in
+            media.invalidateCaches()
+            photoSource.invalidateScopeCache()
+            sourceAlbumResolver.invalidateCache()
+            Task { await self?.refreshMediaFacts() }
+        }
         pairingLoss.setOnLost { [weak self] id in
             guard let self else { return }
             Task { await self.rejectedCleanup.handle(rejectedPairingId: id) }
@@ -707,7 +855,10 @@ final class LiveBackend: @unchecked Sendable {
             logger.log("disconnect manifest failed: \(error)")
         }
         timelineLive.session.pairingChanged()
-        await refreshFacts()
+        invalidateMediaCaches()
+        factsCoordinator.clearCachedMedia()
+        await refreshEngineState()
+        await evaluateNotices(useCachedAlbumsOnly: true)
     }
 
     /// 严格前台路径申请 iOS 26+ 持续后台任务（纯后台静默唤醒恒被策略拒绝；iOS 16–25 自动回退 beginBackgroundTask）。
@@ -750,8 +901,11 @@ final class LiveBackend: @unchecked Sendable {
             }
         }
         Task {
+            await engineModel.setRefresh { [weak self] in await self?.refreshEngineState() }
+            await engineModel.setRefreshMedia { [weak self] in await self?.handleMediaLibraryChanged() }
             await engine.start()
-            await refreshFacts()
+            photoSource.invalidateScopeCache()
+            await refreshMediaFacts()
         }
     }
 
@@ -765,11 +919,12 @@ final class LiveBackend: @unchecked Sendable {
         // 心跳与实时订阅只在前台跑
         if active { heartbeat.start(); timelineLive.session.start() } else { heartbeat.stop(); timelineLive.session.stop() }
         if active {
+            invalidateMediaCaches()
             scheduler.ensureScheduled()
             scheduler.ensureShortScheduled()
             Task {
                 _ = await catchup.appDidBecomeActive()
-                await refreshFacts()
+                await refreshMediaFacts()
                 _ = await livePhotoBackfill.runIfAllowed(isForeground: true)
             }
         }
@@ -796,34 +951,23 @@ final class LiveBackend: @unchecked Sendable {
         return total
     }
 
-    func refreshFacts() async {
-        mediaWatcher.start()
-        let known = await engine.pendingKnown
-        let view = await engine.view
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        // 账本读失败保留 Failure，不得落成 0 误判完成
-        let counts = Result { try OrderCounts.read(from: orders, missingSourceAckAt: control.missingSourceAckAt(), nowMs: nowMs) }
-        if case .failure(let error) = counts { logger.log("home-facts: order counts unreadable: \(error)") }
-        let folderCount: (Set<String>, BackupSince) async -> Int64? = { [media, folders, root, logger] selected, since in
-            await Self.folderInScopeCount(selected: selected, since: since, known: media.knownAlbums(),
-                                          registry: folders, directory: root.url, logger: logger)
-        }
-        let inScopeTotal = await media.inScopeTotal(folderCount: folderCount)
-        let savedScope = try? media.savedScope()
-        let effectiveScope = savedScope.map { Self.engineSelectedScope(saved: $0, known: media.knownAlbums(), records: folders.allRecords()) }
-        let savedSince = (try? media.savedSince()) ?? .all
-        let mergedDuplicates = AssetDetailProjection.readMergedDuplicateCount(from: orders, selectedScope: effectiveScope, since: savedSince)
-        var facts = FlowFacts(
-            view: known ? EngineSnapshot(view) : nil,
-            inScopeTotal: inScopeTotal,
-            lastReachableAt: sentinel.load().lastReachableAt
-        ).applying(counts: counts)
-        facts.mergedDuplicates = mergedDuplicates
-        if pairingLoss.changeCount > 0, let e = pairingStore.load()?.pairingId, pairingLoss.isLost(pairingId: e) {
-            do { try pairingStore.markLost() } catch { logger.log("pairing lost: cannot persist (\(error))") }
-        }
-        await engineModel.publish(facts, await Self.currentBackgroundRefresh())
-        await evaluateNotices()
+    func invalidateMediaCaches() {
+        media.invalidateCaches()
+        photoSource.invalidateScopeCache()
+        sourceAlbumResolver.invalidateCache()
+    }
+
+    func refreshEngineState() async {
+        await factsCoordinator.refreshEngineState()
+    }
+
+    func refreshMediaFacts() async {
+        await factsCoordinator.refreshMediaFacts()
+    }
+
+    func handleMediaLibraryChanged() async {
+        invalidateMediaCaches()
+        await factsCoordinator.refreshMediaFacts()
     }
 
     @MainActor private static func backgroundRefreshOnMain() -> BackgroundRefreshAvailability {
@@ -839,13 +983,14 @@ final class LiveBackend: @unchecked Sendable {
     }
 
     /// 评估三类确定性失败通知；`assumeLostPairingId` 供被拒清理在删记录前发提示。
-    func evaluateNotices(assumeLostPairingId: String? = nil) async {
+    func evaluateNotices(assumeLostPairingId: String? = nil, useCachedAlbumsOnly: Bool = false) async {
         let record = pairingStore.load()
         let pairingId = record.map(\.pairingId).flatMap { $0.isEmpty ? nil : $0 }
         let level = PhotoKitAuthorization().currentLevel()
         let hasUsableSource = await Self.noticeUsableSource(
             readScope: { try media.savedScope() }, knownAlbums: media.knownAlbums(), folderRecords: folders.allRecords(),
-            photoAccess: LiveMediaLibrary.map(level), existingAlbumIds: { _ in await media.existingAlbumIds() },
+            photoAccess: LiveMediaLibrary.map(level),
+            existingAlbumIds: { _ in useCachedAlbumsOnly ? media.cachedExistingAlbumIds() : await media.existingAlbumIds() },
             logger: logger)
         let facts = DefinitiveFacts(
             pairingId: pairingId,
@@ -904,10 +1049,14 @@ actor LiveEngineModel {
     private(set) var backgroundRefresh: BackgroundRefreshAvailability = .available
     private var listeners: [@Sendable () -> Void] = []
     var refresh: (@Sendable () async -> Void)?
+    private var refreshMedia: (@Sendable () async -> Void)?
 
     func setRefresh(_ r: @escaping @Sendable () async -> Void) { refresh = r }
+    func setRefreshMedia(_ r: @escaping @Sendable () async -> Void) { refreshMedia = r }
     func add(_ l: @escaping @Sendable () -> Void) { listeners.append(l) }
     func engineChanged(_ view: EngineView) async { await refresh?() }
+    func triggerEngineRefresh() async { await refresh?() }
+    func triggerMediaRefresh() async { await refreshMedia?() }
 
     func publish(_ f: FlowFacts, _ r: BackgroundRefreshAvailability) {
         facts = f
@@ -937,7 +1086,8 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     init(backend: LiveBackend) {
         self.backend = backend
         Task {
-            await backend.engineModel.setRefresh { [weak backend] in await backend?.refreshFacts() }
+            await backend.engineModel.setRefresh { [weak backend] in await backend?.refreshEngineState() }
+            await backend.engineModel.setRefreshMedia { [weak backend] in await backend?.handleMediaLibraryChanged() }
             await backend.engineModel.add { [weak self] in self?.pull() }
         }
         backend.picked.setOnChange { [weak self] in self?.pull() }
@@ -972,7 +1122,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             await backend.livePhotoBackfill.cancelForUserStop()
             _ = await backend.engine.pause()
         }
-        await backend.refreshFacts()
+        await backend.refreshEngineState()
     }
 
     func autoBackup() -> Bool { backend.autoPrefs.enabled() }
@@ -993,25 +1143,39 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             backend.logger.log("auto-backup prefs: write failed (on=\(on)): \(error)")
             throw error
         }
-        Task { await backend.refreshFacts() }
+        Task {
+            await backend.refreshEngineState()
+            await backend.evaluateNotices(useCachedAlbumsOnly: true)
+        }
     }
 
     /// 失败记日志后抛给界面，成功与否都刷新首页事实；nil 表示状态不允许。
-    private func command<T>(_ name: String, _ body: () async throws -> T) async throws -> T {
+    private func command<T>(_ name: String, refreshMedia: Bool = false, _ body: () async throws -> T) async throws -> T {
         do {
             let result = try await body()
             backend.logger.log("command \(name) ok")
-            await backend.refreshFacts()
+            if refreshMedia {
+                backend.invalidateMediaCaches()
+                await backend.refreshMediaFacts()
+            } else {
+                await backend.refreshEngineState()
+            }
             return result
         } catch {
             backend.logger.log("command \(name) failed: \(error)")
-            await backend.refreshFacts()
+            if refreshMedia {
+                await backend.refreshMediaFacts()
+            } else {
+                await backend.refreshEngineState()
+            }
             throw error
         }
     }
 
     func remainingSnapshot() async throws -> RemainingSnapshot {
-        try await command("remainingSnapshot") { try await backend.engine.remainingSnapshot() }
+        let snapshot = try await command("remainingSnapshot") { try await backend.engine.remainingSnapshot() }
+        backend.photoSource.invalidateScopeCache()
+        return snapshot
     }
 
     func cancelRemaining(_ snapshot: RemainingSnapshot) async throws -> Int? {
@@ -1023,7 +1187,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func acknowledgeMissingSource() {
-        Task { await backend.engine.acknowledgeMissingSource(); await backend.refreshFacts() }
+        Task { await backend.engine.acknowledgeMissingSource(); await backend.refreshEngineState() }
     }
 
     func notifyOnFailure() -> Bool { backend.notifyPrefs.enabled() }
@@ -1082,7 +1246,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             } else {
                 triggeredPrimary = false
             }
-            await backend.refreshFacts()
+            await backend.refreshEngineState()
             if !on && !triggeredPrimary {
                 _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive)
             }
@@ -1091,7 +1255,8 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     func wake() async {
         _ = await backend.engine.trigger(.scopeAdded)
-        await backend.refreshFacts()
+        backend.invalidateMediaCaches()
+        await backend.refreshMediaFacts()
         _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive)
     }
 
@@ -1110,7 +1275,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         let n = backend.picked.summary()?.total ?? 0
         _ = await backend.engine.trigger(.pickedAdded)
         backend.requestContinuedBackup(origin: .foregroundPicked)
-        await backend.refreshFacts()
+        await backend.refreshEngineState()
         return n
     }
 
@@ -1121,7 +1286,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         guard added > 0 else { return 0 }
         _ = await backend.engine.trigger(.pickedAdded)
         backend.requestContinuedBackup(origin: .foregroundPicked)
-        await backend.refreshFacts()
+        await backend.refreshEngineState()
         return added
     }
 
@@ -1137,14 +1302,18 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func folderSourceCount() -> Int { LiveBackend.activeFolderCount(records: backend.folders.allRecords()) }
     func folderSources() async -> [FolderSourceInfo] { await backend.folderSourceInfos() }
     func addFolderSource(at url: URL, displayName: String) async throws {
-        try await command("addFolderSource") { try backend.addFolderSource(at: url, displayName: displayName) }
+        try await command("addFolderSource", refreshMedia: true) { try backend.addFolderSource(at: url, displayName: displayName) }
     }
     func reauthorizeFolderSource(id: String, at url: URL) async throws {
-        try await command("reauthorizeFolderSource") { try backend.reauthorizeFolderSource(id: id, at: url) }
+        try await command("reauthorizeFolderSource", refreshMedia: true) { try backend.reauthorizeFolderSource(id: id, at: url) }
     }
     func removeFolderSource(id: String) throws {
         try backend.removeFolderSource(id: id)
         backend.logger.log("command removeFolderSource ok")
+        Task {
+            backend.invalidateMediaCaches()
+            await backend.refreshMediaFacts()
+        }
     }
 }
 

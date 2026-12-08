@@ -11,8 +11,10 @@ public struct AlbumMembership {
     /// 全图库：assetId → 所属可选相册（升序）。不在任何可选相册里的照片不出现。
     public func all() -> [String: [String]] {
         var out: [String: [String]] = [:]
-        for album in AlbumCatalog(library: library).listAlbums() {
-            for id in library.assetIdentifiers(inCollection: album.id) ?? [] { out[id, default: []].append(album.id) }
+        for collection in AlbumCatalog(library: library).selectableCollections() {
+            for id in library.assetIdentifiers(inCollection: collection.id) ?? [] {
+                out[id, default: []].append(collection.id)
+            }
         }
         for key in out.keys { out[key]?.sort() }
         return out

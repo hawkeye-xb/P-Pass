@@ -951,30 +951,33 @@ public actor FlowEngine {
             return .next
         }
         picked.mark(item.id, .transferring)
-        let pickedMediaId = "picked-\(item.id)"
-        let generation = beginFetch(mediaId: pickedMediaId, fileName: item.fileName, processingPicked: true)
+        let resolvedMeta = await item.resolvedMetadata()
+        try Task.checkCancellation()
+        let resolvedItem = item.withMetadata(fileName: resolvedMeta.fileName, mimeType: resolvedMeta.mimeType)
+        let pickedMediaId = "picked-\(resolvedItem.id)"
+        let generation = beginFetch(mediaId: pickedMediaId, fileName: resolvedItem.fileName, processingPicked: true)
         let imported: ImportResult
         do {
             defer { fetchEnded(pickedMediaId, generation: generation) }
-            imported = try await importer.importPicked(item) { [weak self] update in
+            imported = try await importer.importPicked(resolvedItem) { [weak self] update in
                 Task { await self?.fetchUpdated(pickedMediaId, generation: generation, update) }
             }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             if Task.isCancelled { throw CancellationError() }
-            log("picked \(item.id): import failed (\(type(of: error)))")
+            log("picked \(resolvedItem.id): import failed (\(type(of: error)))")
             return settle(.failed)
         }
         // 取不到原图（临时文件没了 / 空间不足 / 不可得）：这张记没传成，让用户重新挑；不当整体等待。
         guard case let .imported(hash, size) = imported else { return settle(.failed) }
         let details = MediaDetails(
-            snapshot: MediaSnapshot(mediaId: "picked-\(item.id)", sourceVersion: "", bucketId: ""),
-            fileName: item.fileName, mimeType: item.mimeType, sizeBytes: size, captureAtMs: 0)
-        let request = DeliveryRequest(orderId: item.queueSequence, pairingId: pid, contentHash: hash, details: details, source: "picked")
+            snapshot: MediaSnapshot(mediaId: "picked-\(resolvedItem.id)", sourceVersion: "", bucketId: ""),
+            fileName: resolvedItem.fileName, mimeType: resolvedItem.mimeType, sizeBytes: size, captureAtMs: 0)
+        let request = DeliveryRequest(orderId: resolvedItem.queueSequence, pairingId: pid, contentHash: hash, details: details, source: "picked")
         let sent = SentBytes()
         return try await releasingOnAbort(hash) {
-            self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: item.fileName, bytesSent: 0, totalBytes: size), processingPicked: true))
+            self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: resolvedItem.fileName, bytesSent: 0, totalBytes: size), processingPicked: true))
             var outcome = try await self.deliverOnce(request, observed: sent)
             if case .itemFailure = outcome { outcome = try await self.deliverOnce(request, observed: sent) }
             switch outcome {

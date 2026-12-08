@@ -85,4 +85,64 @@ final class AlbumMembershipTests: XCTestCase {
         let listed = Set(AlbumCatalog(library: lib).listAlbums().map(\.id))
         XCTAssertEqual(selectable, listed.union(["shots-empty"]), "差别只在「智能相册须非空」这一条")
     }
+
+    /// INV-2/INV-3: 全量相册归属 `all()` 必须走轻量 `selectableCollections()`，
+    /// 绝不调用会触发每个相册 3 次照片统计与封面查询的 `listAlbums()` / `collectionSummaries` / `summary`。
+    func testAllUsesSelectableCollectionsWithoutListAlbumsOrSummaries() {
+        final class CountingSpy: PhotoLibraryReading {
+            let base: FakePhotoLibrary
+            var collectionsCalls = 0
+            var collectionSummariesCalls = 0
+            var summaryCalls = 0
+            var wholeListCalls = 0
+
+            init(_ base: FakePhotoLibrary) { self.base = base }
+
+            func collections() -> [LibraryCollection] {
+                collectionsCalls += 1
+                return base.collections()
+            }
+
+            func collectionSummaries(
+                matching isIncluded: (LibraryCollection) -> Bool
+            ) -> [(collection: LibraryCollection, summary: CollectionSummary)] {
+                collectionSummariesCalls += 1
+                return base.collections().compactMap { c in
+                    guard isIncluded(c), let s = base.summary(ofCollection: c.id) else { return nil }
+                    return (c, s)
+                }
+            }
+
+            func summary(ofCollection id: String) -> CollectionSummary? {
+                summaryCalls += 1
+                return base.summary(ofCollection: id)
+            }
+
+            func assetIdentifiers(inCollection id: String) -> [String]? {
+                wholeListCalls += 1
+                return base.assetIdentifiers(inCollection: id)
+            }
+
+            func assetIdentifiers(inCollection id: String, among assetIds: [String]) -> [String]? {
+                base.assetIdentifiers(inCollection: id, among: assetIds)
+            }
+
+            func userAlbumIdentifiers(containing assetIds: [String]) -> [String: [String]] {
+                base.userAlbumIdentifiers(containing: assetIds)
+            }
+        }
+
+        let lib = library()
+        let spy = CountingSpy(lib)
+        let all = AlbumMembership(library: spy).all()
+        let expected = AlbumMembership(library: lib).of(everyone)
+
+        XCTAssertEqual(spy.collectionsCalls, 1, "all() 必须通过 selectableCollections() 枚举集合 1 次")
+        XCTAssertEqual(spy.collectionSummariesCalls, 0, "all() 绝不能调用会触发统计/封面的 collectionSummaries")
+        XCTAssertEqual(spy.summaryCalls, 0, "all() 绝不能调用 summary(ofCollection:)")
+        XCTAssertEqual(Set(all.keys), Set(expected.keys))
+        for id in everyone {
+            XCTAssertEqual(AlbumMembership.key(all[id]), AlbumMembership.key(expected[id]), "归属口径必须与 of(_:) 严格一致：\(id)")
+        }
+    }
 }
