@@ -683,3 +683,225 @@ fn a_locally_closed_connection_does_not_fire_the_close_hook() {
         desktop.0.close().await;
     });
 }
+
+// ------------------------------------------------------------------ #1180 short probe
+
+/// #1180: start a plain-HTTP iroh relay on loopback. `Endpoint::online()`
+/// never resolves for a relay-less loopback config, so this is the minimal
+/// real relay that makes the probe path observable. Plain HTTP keeps the test
+/// self-contained (no TLS trust configuration).
+fn start_plain_relay(runtime: &tokio::runtime::Runtime) -> (String, iroh_relay::server::Server) {
+    runtime.block_on(async {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .expect("bind relay listener");
+        let addr = listener.local_addr().expect("relay listener addr");
+        let mut relay = iroh_relay::server::RelayConfig::from_http_listener(listener)
+            .expect("relay config from listener");
+        relay.relay_urls = Some(
+            iroh_relay::server::RelayUrls::new([format!("http://{addr}")
+                .parse()
+                .expect("valid relay url")])
+            .expect("relay urls"),
+        );
+        let mut config = iroh_relay::server::ServerConfig::default();
+        config.relay = Some(relay);
+        let server = iroh_relay::server::Server::spawn(config)
+            .await
+            .expect("spawn relay server");
+        (format!("http://{addr}"), server)
+    })
+}
+
+fn relay_config(relay_url: &str) -> TransportConfig {
+    TransportConfig {
+        relay_urls: vec![relay_url.to_owned()],
+        n0_services: false,
+        secret_key: None,
+        alpns: vec![ALPN_BLOBS.into()],
+        bind_addr: None,
+    }
+}
+
+/// #1180 RED→GREEN: the already-bound endpoint stays offline past the short
+/// probe, so it is replaced early; the replacement comes online and the SAME
+/// serve succeeds well inside the 15 s budget (instead of failing after the
+/// full deadline). The returned ticket is then pulled for real.
+#[test]
+fn a_stuck_endpoint_is_replaced_after_the_probe_and_the_replacement_serves() {
+    let dir = tempdir().unwrap();
+    let contents = b"#1180 replacement endpoint serves";
+    let source = dir.path().join("source.jpg");
+    fs::write(&source, contents).unwrap();
+    let hash = blake3_of(contents);
+
+    let provider = AndroidBlobsProvider::with_endpoint_factory_and_probe(
+        dir.path(),
+        |generation| match generation {
+            0 => {
+                // Same shape as the #467 captures: the only relay is a closed
+                // local port, so `online()` never resolves.
+                TransportConfig {
+                    relay_urls: vec!["http://127.0.0.1:1".into()],
+                    n0_services: false,
+                    secret_key: None,
+                    alpns: vec![ALPN_BLOBS.into()],
+                    bind_addr: None,
+                }
+            }
+            _ => TransportConfig::loopback(vec![ALPN_BLOBS.into()]),
+        },
+        Duration::from_secs(15),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let import = provider
+        .import_media(None, fs::File::open(&source).unwrap())
+        .unwrap();
+    assert_eq!(import.hash, hash);
+    let stuck = provider.endpoint_node_id().expect("bind stuck endpoint");
+
+    let started = std::time::Instant::now();
+    let ticket = provider
+        .serve(hash)
+        .expect("the replacement endpoint must serve inside the deadline");
+    let elapsed = started.elapsed();
+    assert_eq!(provider.endpoint_generation(), 1);
+    assert_ne!(
+        provider.endpoint_node_id().expect("bind fresh endpoint"),
+        stuck,
+        "the ticket must come from a replacement endpoint"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(1),
+        "the stuck endpoint must get the short probe first: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "the serve must succeed inside the single deadline, not after it: {elapsed:?}"
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (receiver, blobs) = receiver_at(dir.path(), "receiver-store").await;
+        provider.set_allowed_peer(Some(receiver.node_id()));
+        let destination = dir.path().join("received.jpg");
+        assert_eq!(blobs.pull(&ticket, &destination).await.unwrap(), hash);
+        assert_eq!(fs::read(&destination).unwrap(), contents);
+        blobs.close().await;
+        receiver.close().await;
+    });
+}
+
+/// #1180: an endpoint that comes online within the probe window must be kept
+/// — no replacement, no interrupted transfer. A real local relay makes
+/// `online()` resolve on the production (non-loopback) path. The window is
+/// wider than the 3 s production probe because a *cold* local relay
+/// connection takes about 3 s here; the production case this protects is a
+/// warm reconnection after a brief flap, which is faster.
+#[test]
+fn an_endpoint_that_is_online_within_the_probe_window_is_not_replaced() {
+    let dir = tempdir().unwrap();
+    let contents = b"#1180 endpoint online inside probe";
+    let source = dir.path().join("source.jpg");
+    fs::write(&source, contents).unwrap();
+    let hash = blake3_of(contents);
+
+    let relay_runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (relay_url, _relay) = start_plain_relay(&relay_runtime);
+    let provider = AndroidBlobsProvider::with_endpoint_factory_and_probe(
+        dir.path(),
+        move |_| relay_config(&relay_url),
+        Duration::from_secs(15),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let import = provider
+        .import_media(None, fs::File::open(&source).unwrap())
+        .unwrap();
+    assert_eq!(import.hash, hash);
+
+    let started = std::time::Instant::now();
+    let ticket = provider
+        .serve(hash)
+        .expect("an endpoint that is online inside the probe must serve");
+    let elapsed = started.elapsed();
+    assert!(!ticket.is_empty());
+    assert_eq!(
+        provider.endpoint_generation(),
+        0,
+        "an endpoint that came online inside the probe must not be replaced"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the serve must return inside the probe window: {elapsed:?}"
+    );
+}
+
+/// #1180: when the old endpoint AND its replacement stay offline, the serve
+/// fails after exactly one `online_timeout` (probe + remaining budget), never
+/// probe + a second full deadline. The error keeps the `did not become online
+/// before {stage}` wording the Android caller classifies as `provider_offline`.
+#[test]
+fn old_and_replacement_endpoints_that_stay_offline_fail_within_one_deadline() {
+    let dir = tempdir().unwrap();
+    let contents = b"#1180 both endpoints offline";
+    let source = dir.path().join("source.jpg");
+    fs::write(&source, contents).unwrap();
+    let hash = blake3_of(contents);
+
+    let provider = AndroidBlobsProvider::with_endpoint_factory_and_probe(
+        dir.path(),
+        |_| TransportConfig {
+            relay_urls: vec!["http://127.0.0.1:1".into()],
+            n0_services: false,
+            secret_key: None,
+            alpns: vec![ALPN_BLOBS.into()],
+            bind_addr: None,
+        },
+        Duration::from_secs(6),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let import = provider
+        .import_media(None, fs::File::open(&source).unwrap())
+        .unwrap();
+    assert_eq!(import.hash, hash);
+
+    let started = std::time::Instant::now();
+    let error = provider.serve(hash).unwrap_err().to_string();
+    let elapsed = started.elapsed();
+
+    assert!(
+        error.contains("did not become online before serving"),
+        "{error}"
+    );
+    assert!(
+        error.contains("homeRelay=["),
+        "diagnostics missing: {error}"
+    );
+    assert!(
+        error.contains("ms of 6000ms deadline"),
+        "the configured deadline must be the one used: {error}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(5500),
+        "the full single deadline must be spent before failing: {elapsed:?}"
+    );
+    // A naive probe + a second full deadline would take ~9 s; the real-clock
+    // upper bound leaves scheduling slack (the virtual-clock test above is
+    // the exact `== online_timeout` proof).
+    assert!(
+        elapsed < Duration::from_millis(8500),
+        "probe + replacement must stay inside one deadline: {elapsed:?}"
+    );
+    // NET-29 leaves a fresh endpoint behind: initial bind → early replacement
+    // → final failure replacement.
+    assert_eq!(provider.endpoint_generation(), 2);
+    assert!(provider.is_held(hash));
+}

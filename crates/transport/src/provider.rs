@@ -70,6 +70,10 @@ pub struct BlobsProvider {
     generation: AtomicU64,
     /// Serve / register deadline for the endpoint to come online.
     online_timeout: Duration,
+    /// #1180: how long the current endpoint gets to come online before it is
+    /// replaced early. `>= online_timeout` disables the early replacement and
+    /// restores the pre-#1180 single-deadline path.
+    online_probe_timeout: Duration,
     dispatch: Arc<Mutex<Option<StopAwareBlobsProtocol>>>,
     active: Mutex<Option<ActiveProvider>>,
     /// #413 §3: contents imported by [`Self::import_media`] and not yet
@@ -134,6 +138,13 @@ type EndpointConfigFactory = Box<dyn Fn(u64) -> TransportConfig + Send + Sync>;
 /// ticket is handed out (iroh recommends a timeout close to its net report
 /// timeout, so at least one net report has been attempted).
 pub const PROVIDER_ONLINE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// #1180: short probe window inside [`PROVIDER_ONLINE_TIMEOUT`]. The endpoint
+/// that is already bound gets this long to recover from a brief network flap;
+/// if it is still offline after that, it is replaced early and the replacement
+/// spends whatever budget is left. One serve therefore still waits at most one
+/// `online_timeout` — the probe is a slice of it, never an extra wait.
+pub const PROVIDER_ONLINE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// #584: upper bound on a retired endpoint's graceful router shutdown. iroh's
 /// own close-wait is bounded (~3 s worst case by QUIC config), but a
@@ -741,7 +752,32 @@ impl BlobsProvider {
         config_for: impl Fn(u64) -> TransportConfig + Send + Sync + 'static,
         online_timeout: Duration,
     ) -> Result<Self> {
-        Self::build(root, Box::new(config_for), None, online_timeout)
+        Self::build(
+            root,
+            Box::new(config_for),
+            None,
+            online_timeout,
+            PROVIDER_ONLINE_PROBE_TIMEOUT,
+        )
+    }
+
+    /// #1180 test constructor: like [`Self::with_endpoint_factory`] but with an
+    /// explicit probe window, so a test can observe the early replacement
+    /// without changing production timing. `online_probe_timeout >=
+    /// online_timeout` keeps the old single-deadline behaviour.
+    pub fn with_endpoint_factory_and_probe(
+        root: impl AsRef<Path>,
+        config_for: impl Fn(u64) -> TransportConfig + Send + Sync + 'static,
+        online_timeout: Duration,
+        online_probe_timeout: Duration,
+    ) -> Result<Self> {
+        Self::build(
+            root,
+            Box::new(config_for),
+            None,
+            online_timeout,
+            online_probe_timeout,
+        )
     }
 
     /// Loopback-only constructor for native-provider protocol verification.
@@ -773,6 +809,7 @@ impl BlobsProvider {
             Box::new(move |_| config.clone()),
             gc_interval,
             PROVIDER_ONLINE_TIMEOUT,
+            PROVIDER_ONLINE_PROBE_TIMEOUT,
         )
     }
 
@@ -781,6 +818,7 @@ impl BlobsProvider {
         endpoint_config: EndpointConfigFactory,
         gc_interval: Option<Duration>,
         online_timeout: Duration,
+        online_probe_timeout: Duration,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
@@ -850,6 +888,7 @@ impl BlobsProvider {
             endpoint_config,
             generation: AtomicU64::new(0),
             online_timeout,
+            online_probe_timeout,
             dispatch,
             active: Mutex::default(),
             imports: Mutex::default(),
@@ -1145,17 +1184,67 @@ impl BlobsProvider {
     /// Returns the current endpoint once it is online (or needs no relay).
     ///
     /// NET-29: an endpoint that stays offline for the whole deadline is
-    /// replaced by a freshly bound one BEFORE the failure is returned — the
-    /// deadline itself is unchanged and nothing is retried here. The next
-    /// serve then waits on the new endpoint. The error keeps the
-    /// "did not become online" wording the Android caller classifies as
-    /// `provider_offline`, and carries the stuck endpoint's diagnostics.
+    /// replaced by a freshly bound one BEFORE the failure is returned. The
+    /// error keeps the "did not become online" wording the Android caller
+    /// classifies as `provider_offline`, and carries the stuck endpoint's
+    /// diagnostics.
+    ///
+    /// #1180 (ADR 2026-12-08-0132): the wait is split into a short probe and
+    /// the rest of the same deadline. The already-bound endpoint gets
+    /// `online_probe_timeout` first, so a brief flap that reconnects on its own
+    /// keeps the endpoint and any in-flight transfer. If it is still offline
+    /// after the probe, the endpoint is replaced *early*; the replacement then
+    /// gets only `online_timeout - elapsed`, so one serve still waits at most
+    /// one deadline. A replacement that comes online inside that remainder
+    /// succeeds in this serve. Only if it stays offline too does the NET-29
+    /// failure path run (replace, then return the compatible error).
     async fn online_endpoint(&self, stage: &str) -> Result<Arc<ProviderEndpoint>> {
-        let endpoint = self.bound_endpoint().await?;
-        let wait_started = std::time::Instant::now();
-        if !endpoint.waits_for_online() || endpoint.transport.wait_online(self.online_timeout).await
-        {
+        let mut endpoint = self.bound_endpoint().await?;
+        if !endpoint.waits_for_online() {
             return Ok(endpoint);
+        }
+        let wait_started = tokio::time::Instant::now();
+        // `min` keeps the probe inside the deadline. When it equals the
+        // deadline there is no budget left to try a replacement, so this is
+        // exactly the pre-#1180 single-deadline path.
+        let probe_window = self.online_probe_timeout.min(self.online_timeout);
+        let probe_enabled = probe_window < self.online_timeout;
+        if endpoint.transport.wait_online(probe_window).await {
+            return Ok(endpoint);
+        }
+        if probe_enabled {
+            // The current endpoint did not reconnect inside the probe: this is
+            // the #1180 case (stuck old endpoint, not a brief flap). Record its
+            // diagnostics before retiring it, then swap it right away instead
+            // of spending the whole deadline on it.
+            let diagnostics = endpoint.online_diagnostics();
+            let replaced = self.replace_endpoint(&endpoint).await;
+            tracing::warn!(
+                "NET-29: Android provider endpoint still offline after the {}ms probe before {stage} ({diagnostics}); {replaced}",
+                probe_window.as_millis()
+            );
+            // `replace_endpoint` keeps the old endpoint when the rebind fails;
+            // waiting on whatever is current preserves the contract either way.
+            endpoint = self.current_endpoint().unwrap_or(endpoint);
+            if !endpoint.waits_for_online() {
+                tracing::info!(
+                    "NET-29: replacement endpoint is online for {stage} after {}ms of {}ms deadline",
+                    wait_started.elapsed().as_millis(),
+                    self.online_timeout.as_millis()
+                );
+                return Ok(endpoint);
+            }
+            // Only the budget left after the probe (and the rebind) is spent on
+            // the replacement: probe + remainder can never exceed one deadline.
+            let remaining = self.online_timeout.saturating_sub(wait_started.elapsed());
+            if endpoint.transport.wait_online(remaining).await {
+                tracing::info!(
+                    "NET-29: replacement endpoint came online before {stage} after {}ms of {}ms deadline",
+                    wait_started.elapsed().as_millis(),
+                    self.online_timeout.as_millis()
+                );
+                return Ok(endpoint);
+            }
         }
         // QA-20 (#570)：记下**实际**等了多久，在换 endpoint（bind 没有上限）之前取值，
         // 写进日志和返回的错误。原先日志里只有配置的 deadline，证明不了「真的只等了一个
@@ -1542,6 +1631,122 @@ mod net29_tests {
             );
             seen.push(id);
         }
+        assert!(provider.is_held(import.hash));
+    }
+
+    /// #1180: production-shaped probe and deadline. The virtual clock makes
+    /// 3 s / 15 s exact without a real sleep.
+    const NET29_PROBE: Duration = Duration::from_secs(3);
+    const NET29_FULL_DEADLINE: Duration = Duration::from_secs(15);
+
+    /// #1180 RED→GREEN: the bound endpoint is still offline after the short
+    /// probe, so it is replaced early; the replacement comes online and THIS
+    /// serve succeeds inside the one 15 s budget. Before the fix the same
+    /// serve spent the full deadline on the stuck endpoint and failed.
+    #[test]
+    fn a_stuck_endpoint_is_replaced_after_the_probe_and_the_replacement_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        std::fs::write(&source, photo_bytes(20 * 1024, 1180)).unwrap();
+        let provider = BlobsProvider::with_endpoint_factory_and_probe(
+            dir.path(),
+            |generation| match generation {
+                0 => never_online(),
+                _ => TransportConfig::loopback(vec![ALPN_BLOBS.into()]),
+            },
+            NET29_FULL_DEADLINE,
+            NET29_PROBE,
+        )
+        .unwrap();
+        let import = provider
+            .import_media(None, File::open(&source).unwrap())
+            .unwrap();
+        let stuck = provider.endpoint_node_id().expect("bind provider endpoint");
+        let virtual_clock = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        let (ticket, waited) = virtual_clock.block_on(async {
+            let started = tokio::time::Instant::now();
+            let ticket = provider
+                .serve_async(Hash::from_bytes(import.hash))
+                .await
+                .expect("the replacement endpoint must serve inside the deadline");
+            (ticket, tokio::time::Instant::now() - started)
+        });
+
+        assert!(!ticket.is_empty());
+        assert_eq!(
+            waited, NET29_PROBE,
+            "the stuck endpoint must be replaced after exactly the probe window"
+        );
+        assert_eq!(provider.endpoint_generation(), 1);
+        assert_ne!(
+            provider.endpoint_node_id().expect("bind provider endpoint"),
+            stuck,
+            "the served ticket must come from the replacement endpoint"
+        );
+    }
+
+    /// #1180 counter-proof for the budget: when the endpoint AND its
+    /// replacement stay offline, the serve still fails after exactly ONE
+    /// `online_timeout` (probe + remaining), never probe + a full deadline.
+    /// The error wording stays the NET-29 one the Android caller classifies.
+    #[test]
+    fn persistently_offline_old_and_new_endpoints_fail_within_one_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("photo.jpg");
+        std::fs::write(&source, photo_bytes(20 * 1024, 1181)).unwrap();
+        let provider = BlobsProvider::with_endpoint_factory_and_probe(
+            dir.path(),
+            |_| never_online(),
+            NET29_FULL_DEADLINE,
+            NET29_PROBE,
+        )
+        .unwrap();
+        let import = provider
+            .import_media(None, File::open(&source).unwrap())
+            .unwrap();
+        let virtual_clock = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        let (error, waited) = virtual_clock.block_on(async {
+            let started = tokio::time::Instant::now();
+            let error = provider
+                .serve_async(Hash::from_bytes(import.hash))
+                .await
+                .unwrap_err()
+                .to_string();
+            (error, tokio::time::Instant::now() - started)
+        });
+
+        assert!(
+            error.contains("did not become online before serving"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!(
+                "ms of {}ms deadline",
+                NET29_FULL_DEADLINE.as_millis()
+            )),
+            "the configured deadline must be the one used: {error}"
+        );
+        assert!(
+            error.contains("homeRelay=["),
+            "diagnostics missing: {error}"
+        );
+        assert_eq!(
+            waited, NET29_FULL_DEADLINE,
+            "probe plus the replacement wait must not exceed one deadline"
+        );
+        // NET-29 still leaves a fresh endpoint behind for the next serve:
+        // initial bind → early replacement → final failure replacement.
+        assert_eq!(provider.endpoint_generation(), 2);
         assert!(provider.is_held(import.hash));
     }
 }
