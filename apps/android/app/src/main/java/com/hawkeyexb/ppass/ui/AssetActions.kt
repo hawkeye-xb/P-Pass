@@ -38,6 +38,9 @@ fun shareTextIntent(
 suspend fun saveUriToGallery(context: Context, uri: Uri, asset: AssetMeta): SaveResult =
     com.hawkeyexb.ppass.backup.saveUriToGallery(context, uri, asset)
 
+suspend fun isAssetSavedInGallery(context: Context, asset: AssetMeta): Boolean =
+    com.hawkeyexb.ppass.backup.isAssetSavedInGallery(context, asset)
+
 fun shareIntent(context: Context, file: File, asset: AssetMeta, chooserTitle: String?): Intent {
     val isVideo = asset.mediaType.startsWith("video")
     val mime = sniffMimeFromHeader(file, isVideo)

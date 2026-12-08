@@ -13,10 +13,79 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+private val legacyTempSeq = AtomicLong(0L)
+
 data class SaveResult(val uri: Uri, val alreadyExisted: Boolean)
+
+internal fun galleryExportDisplayNamePrefix(hash: String): String =
+    "P-Pass-${hash.take(12)}."
+
+/**
+ * 批量存回拉取原图前的 MediaStore 预判重：按 `GalleryExport` 命名约定 `P-Pass-<hash前12位>.` 检查是否已入系统相册。
+ * 权限缺失或系统查询异常时安全退回 `false`，不影响后续正常写入路径。
+ */
+suspend fun isAssetSavedInGallery(context: Context, asset: AssetMeta): Boolean =
+    isAssetSavedInGallery(
+        context = context,
+        asset = asset,
+        sdkInt = Build.VERSION.SDK_INT,
+        collectionUri = null,
+    )
+
+internal suspend fun isAssetSavedInGallery(
+    context: Context,
+    asset: AssetMeta,
+    sdkInt: Int,
+    collectionUri: Uri? = null,
+): Boolean =
+    withContext(Dispatchers.IO) {
+        val hashPrefix = asset.hash.take(12)
+        if (hashPrefix.isBlank()) return@withContext false
+        val namePrefix = galleryExportDisplayNamePrefix(asset.hash)
+        val isVideo = asset.mediaType.startsWith("video")
+        runCatching {
+            if (sdkInt >= 29) {
+                val collection = collectionUri ?: if (isVideo) {
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                } else {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                }
+                context.contentResolver.query(
+                    collection,
+                    arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.MediaColumns.IS_PENDING} = 0",
+                    arrayOf("$namePrefix%"),
+                    null,
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val displayName = c.getString(1)
+                        if (displayName != null && displayName.startsWith(namePrefix)) {
+                            return@runCatching true
+                        }
+                    }
+                    false
+                } ?: false
+            } else {
+                val canRead = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.READ_EXTERNAL_STORAGE,
+                ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!canRead) return@runCatching false
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "P-Pass",
+                )
+                dir.listFiles()?.any { it.isFile && it.name.startsWith(namePrefix) } == true
+            }
+        }.getOrDefault(false)
+    }
 
 fun sniffMimeFromHeader(file: File, isVideo: Boolean): String {
     val head = ByteArray(12)
@@ -151,13 +220,9 @@ private suspend fun saveStreamToGallery(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
                 "P-Pass",
             )
-            if (!dir.exists() && !dir.mkdirs()) error("cannot create $dir")
-            val target = File(dir, displayName)
-            if (target.isFile) {
+            val (target, existed) = writeLegacyGalleryFileAtomically(dir, displayName, openSource)
+            if (existed) {
                 return@withContext SaveResult(Uri.fromFile(target), alreadyExisted = true)
-            }
-            openSource().use { i ->
-                target.outputStream().use { o -> i.copyTo(o) }
             }
             MediaScannerConnection.scanFile(
                 context,
@@ -166,6 +231,43 @@ private suspend fun saveStreamToGallery(
                 null,
             )
             SaveResult(Uri.fromFile(target), alreadyExisted = false)
+        }
+    }
+}
+
+internal fun writeLegacyGalleryFileAtomically(
+    dir: File,
+    displayName: String,
+    openSource: () -> java.io.InputStream,
+): Pair<File, Boolean> {
+    if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) error("cannot create $dir")
+    val target = File(dir, displayName)
+    if (target.isFile) {
+        return target to true
+    }
+    val temp = File(dir, ".tmp-$displayName-${System.nanoTime()}-${legacyTempSeq.incrementAndGet()}")
+    var published = false
+    try {
+        openSource().use { i ->
+            temp.outputStream().use { o ->
+                i.copyTo(o)
+                o.fd.sync()
+            }
+        }
+        if (target.isFile) {
+            return target to true
+        }
+        if (!temp.renameTo(target)) {
+            if (target.isFile) {
+                return target to true
+            }
+            error("failed to publish gallery file $target")
+        }
+        published = true
+        return target to false
+    } finally {
+        if (!published) {
+            runCatching { temp.delete() }
         }
     }
 }

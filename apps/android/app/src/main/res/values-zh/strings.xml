@@ -323,4 +323,10 @@
     <string name="source_more_actions">更多操作</string>
     <!-- #2253 (D#2243): 我的相册来源只读提示，Android/iOS 共用 -->
     <string name="albums_mine_readonly_hint">按手机备份范围自动生成，增删请到备份范围调整</string>
+    <!-- #2310: 批量操作实时进度与加图去重后空态提示，Android/iOS 共用 -->
+    <string name="batch_saving_progress">正在存回 %1$d/%2$d</string>
+    <string name="batch_sharing_progress">正在准备分享 %1$d/%2$d</string>
+    <string name="batch_adding_to_album">正在加入相册…</string>
+    <string name="batch_removing_from_album">正在移出…</string>
+    <string name="albums_add_photos_all_added">所有照片都已在这个相册里</string>
 </resources>

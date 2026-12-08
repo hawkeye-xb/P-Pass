@@ -1,10 +1,16 @@
 package com.hawkeyexb.ppass.ui
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
+import com.hawkeyexb.ppass.proto.AlbumItemsReply
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
+import kotlinx.coroutines.CancellationException
 
 /**
  * 公共相册 / 我的相册的纯函数业务模型（权限投影、离线只读闸门、分区排序与多选状态）。
@@ -276,4 +282,261 @@ internal data class BatchSaveSummary(
     val failed: Int = 0,
 ) {
     val totalHandled: Int get() = saved + alreadyExisted + failed
+}
+
+/** INV-1：空相册封面占位小图标类型与 token 配色规格（按公共相册与来源相册区分）。 */
+internal enum class AlbumCoverPlaceholderKind {
+    SHARED,
+    SOURCE,
+}
+
+internal data class AlbumCoverPlaceholderSpec(
+    val kind: AlbumCoverPlaceholderKind,
+    val background: Color,
+    val iconTint: Color,
+)
+
+internal fun albumCoverPlaceholderKindOf(album: AlbumSummary): AlbumCoverPlaceholderKind =
+    if (album.kind == ALBUM_KIND_SHARED) AlbumCoverPlaceholderKind.SHARED else AlbumCoverPlaceholderKind.SOURCE
+
+internal fun albumCoverPlaceholderSpecOf(album: AlbumSummary): AlbumCoverPlaceholderSpec =
+    AlbumCoverPlaceholderSpec(
+        kind = albumCoverPlaceholderKindOf(album),
+        background = PPColor.Linen,
+        iconTint = PPColor.Ink40,
+    )
+
+/** INV-2：非多选状态下相册详情顶栏动作投影（顶栏仅露「+ 添加」与「... 更多」，其余收进更多菜单）。 */
+internal data class AlbumDetailTopBarActions(
+    val showAddPhotos: Boolean,
+    val showMoreMenu: Boolean,
+    val menuShowSelect: Boolean,
+    val menuShowRename: Boolean,
+    val menuShowDelete: Boolean,
+)
+
+internal fun albumDetailTopBarActionsOf(
+    perms: AlbumPermissions,
+    hasItems: Boolean,
+    multiSelectActive: Boolean,
+): AlbumDetailTopBarActions {
+    if (multiSelectActive) {
+        return AlbumDetailTopBarActions(
+            showAddPhotos = false,
+            showMoreMenu = false,
+            menuShowSelect = false,
+            menuShowRename = false,
+            menuShowDelete = false,
+        )
+    }
+    val showAdd = perms.isShared
+    val menuSelect = hasItems
+    val menuRename = perms.isCreator
+    val menuDelete = perms.isCreator
+    return AlbumDetailTopBarActions(
+        showAddPhotos = showAdd,
+        showMoreMenu = menuSelect || menuRename || menuDelete,
+        menuShowSelect = menuSelect,
+        menuShowRename = menuRename,
+        menuShowDelete = menuDelete,
+    )
+}
+
+/** INV-3：Android 目标公共相册 BottomSheet 限高（约 55%–60% 屏幕高度，下限 240dp）。 */
+internal fun sharedAlbumPickerMaxHeightDp(screenHeightDp: Int): Int =
+    (screenHeightDp * 0.58f).toInt().coerceAtLeast(240)
+
+/** INV-4：批量操作实时执行状态与文案投影。 */
+internal sealed interface BatchBusyStatus {
+    data class Saving(val completed: Int, val total: Int) : BatchBusyStatus
+    data class Sharing(val completed: Int, val total: Int) : BatchBusyStatus
+    data object AddingToAlbum : BatchBusyStatus
+    data object RemovingFromAlbum : BatchBusyStatus
+}
+
+internal fun formatBatchBusyStatus(
+    status: BatchBusyStatus,
+    resolve: (resId: Int, args: Array<out Any>) -> String,
+): String = when (status) {
+    is BatchBusyStatus.Saving -> resolve(R.string.batch_saving_progress, arrayOf(status.completed, status.total))
+    is BatchBusyStatus.Sharing -> resolve(R.string.batch_sharing_progress, arrayOf(status.completed, status.total))
+    BatchBusyStatus.AddingToAlbum -> resolve(R.string.batch_adding_to_album, emptyArray())
+    BatchBusyStatus.RemovingFromAlbum -> resolve(R.string.batch_removing_from_album, emptyArray())
+}
+
+internal enum class AlbumHashesIncompleteReason {
+    FETCH_FAILED,
+    DUPLICATE_CURSOR,
+    MAX_PAGES_REACHED,
+    REVISION_MISMATCH,
+}
+
+internal data class AlbumHashesCollectionResult(
+    val hashes: Set<String>,
+    val complete: Boolean,
+    val incompleteReason: AlbumHashesIncompleteReason? = null,
+)
+
+internal sealed interface ExistingAlbumHashesState {
+    data object Loading : ExistingAlbumHashesState
+    data class Ready(val hashes: Set<String>) : ExistingAlbumHashesState
+    data class Incomplete(
+        val partialHashes: Set<String>,
+        val reason: AlbumHashesIncompleteReason,
+    ) : ExistingAlbumHashesState
+}
+
+/**
+ * INV-6：分页拉全当前相册已存在的全部照片 hash（不受详情页首屏 limit=200 截断限制），
+ * 若首屏已一次性返回全部且 next == null，直接零额外 RPC 复用。
+ */
+internal suspend fun collectAllAlbumItemHashes(
+    initialHashes: Set<String> = emptySet(),
+    initialNextCursor: String? = null,
+    hasInitialPage: Boolean = false,
+    initialAlbumsRev: Long? = null,
+    maxPages: Int = 500,
+    fetchPage: suspend (cursor: String?) -> AlbumItemsReply?,
+): AlbumHashesCollectionResult {
+    val hashes = LinkedHashSet(initialHashes)
+    if (hasInitialPage && initialNextCursor.isNullOrBlank()) {
+        return AlbumHashesCollectionResult(hashes = hashes, complete = true)
+    }
+    val seenCursors = HashSet<String>()
+    var cursor: String? = if (hasInitialPage) initialNextCursor else null
+    var expectedRev: Long? = if (hasInitialPage) initialAlbumsRev else null
+    var pages = 0
+    while (pages < maxPages) {
+        if (cursor != null && !seenCursors.add(cursor)) {
+            return AlbumHashesCollectionResult(
+                hashes = hashes,
+                complete = false,
+                incompleteReason = AlbumHashesIncompleteReason.DUPLICATE_CURSOR,
+            )
+        }
+        val reply = try {
+            fetchPage(cursor)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return AlbumHashesCollectionResult(
+                hashes = hashes,
+                complete = false,
+                incompleteReason = AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+        } ?: return AlbumHashesCollectionResult(
+            hashes = hashes,
+            complete = false,
+            incompleteReason = AlbumHashesIncompleteReason.FETCH_FAILED,
+        )
+        if (expectedRev == null) {
+            expectedRev = reply.albumsRev
+        } else if (reply.albumsRev != expectedRev) {
+            return AlbumHashesCollectionResult(
+                hashes = hashes,
+                complete = false,
+                incompleteReason = AlbumHashesIncompleteReason.REVISION_MISMATCH,
+            )
+        }
+        pages++
+        for (item in reply.items) {
+            hashes.add(item.asset.hash)
+        }
+        val nextCursor = reply.next?.takeIf { it.isNotBlank() }
+        if (nextCursor == null) {
+            return AlbumHashesCollectionResult(hashes = hashes, complete = true)
+        }
+        cursor = nextCursor
+    }
+    return AlbumHashesCollectionResult(
+        hashes = hashes,
+        complete = false,
+        incompleteReason = AlbumHashesIncompleteReason.MAX_PAGES_REACHED,
+    )
+}
+
+internal class AlbumExistingHashesSession(private val albumId: String) {
+    var state by mutableStateOf<ExistingAlbumHashesState>(ExistingAlbumHashesState.Loading)
+        private set
+
+    private var lastSyncedKey: List<Any?>? = null
+
+    suspend fun sync(
+        rev: Long,
+        albumItemCount: Long,
+        initialHashes: Set<String>,
+        initialNextCursor: String?,
+        firstPageLoaded: Boolean,
+        hasLoader: Boolean,
+        initialAlbumsRev: Long? = null,
+        retryTick: Int = 0,
+        maxPages: Int = 500,
+        fetchPage: suspend (cursor: String?) -> AlbumItemsReply?,
+    ) {
+        val snapshotKey = listOf(
+            albumId,
+            rev,
+            albumItemCount,
+            firstPageLoaded,
+            initialHashes,
+            initialNextCursor,
+            initialAlbumsRev,
+            hasLoader,
+            retryTick,
+        )
+        if (lastSyncedKey == snapshotKey && state is ExistingAlbumHashesState.Ready) {
+            return
+        }
+        val initialComplete = firstPageLoaded &&
+            initialNextCursor.isNullOrBlank() &&
+            initialHashes.size.toLong() >= albumItemCount
+        if (initialComplete) {
+            lastSyncedKey = snapshotKey
+            state = ExistingAlbumHashesState.Ready(initialHashes)
+            return
+        }
+        if (!hasLoader) {
+            lastSyncedKey = snapshotKey
+            state = ExistingAlbumHashesState.Incomplete(
+                partialHashes = initialHashes,
+                reason = AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+            return
+        }
+        state = ExistingAlbumHashesState.Loading
+        val canResumeFromPage1 = firstPageLoaded && !initialNextCursor.isNullOrBlank()
+        val res = collectAllAlbumItemHashes(
+            initialHashes = if (canResumeFromPage1) initialHashes else emptySet(),
+            initialNextCursor = if (canResumeFromPage1) initialNextCursor else null,
+            hasInitialPage = canResumeFromPage1,
+            initialAlbumsRev = if (canResumeFromPage1) initialAlbumsRev else null,
+            maxPages = maxPages,
+            fetchPage = fetchPage,
+        )
+        lastSyncedKey = snapshotKey
+        state = if (res.complete) {
+            ExistingAlbumHashesState.Ready(res.hashes)
+        } else {
+            ExistingAlbumHashesState.Incomplete(
+                partialHashes = res.hashes,
+                reason = res.incompleteReason ?: AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+        }
+    }
+}
+
+/** INV-6：从图库候选中过滤已在本相册内的照片并按 hash 保序去重。 */
+internal fun filterAvailableAlbumCandidates(
+    candidates: List<AssetMeta>,
+    existingHashes: Set<String>,
+): List<AssetMeta> {
+    if (candidates.isEmpty()) return emptyList()
+    val seen = HashSet<String>(candidates.size)
+    val out = ArrayList<AssetMeta>(candidates.size)
+    for (asset in candidates) {
+        if (asset.hash !in existingHashes && seen.add(asset.hash)) {
+            out.add(asset)
+        }
+    }
+    return out
 }

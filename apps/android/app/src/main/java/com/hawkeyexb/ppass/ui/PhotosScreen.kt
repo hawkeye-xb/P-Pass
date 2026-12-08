@@ -45,8 +45,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -59,6 +61,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +72,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -444,16 +448,27 @@ internal fun PhotosScreen(
     var filter by remember { mutableStateOf(TimelineFilter.All) }
     var multiSelect by remember { mutableStateOf(MultiSelectState()) }
     var batchBusy by remember { mutableStateOf(false) }
+    var batchStatus by remember { mutableStateOf<BatchBusyStatus?>(null) }
+    var batchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var showAlbumPicker by remember { mutableStateOf(false) }
     val localNodeId = loader?.localNodeIdHex()
     val shown = filterAssetsBySource(items, filter, localNodeId)
     val sharedAlbums = remember(holder.albums, localNodeId) {
         partitionAlbums(holder.albums.albums, localNodeId).shared
     }
+    var activeShareBatchDirPath by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeShareBatchDirPath) {
+        activeShareBatchDirPath?.let { ActiveBatchShareRegistry.register(java.io.File(it)) }
+    }
     val batchShareLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
-        shareDir(context).listFiles()?.forEach { if (it.isFile) it.delete() }
+        activeShareBatchDirPath?.let { path ->
+            val dir = java.io.File(path)
+            ActiveBatchShareRegistry.unregister(dir)
+            deleteBatchDirectoryRecursively(dir)
+            activeShareBatchDirPath = null
+        }
     }
     val updateViewer: (MediaViewerSession?) -> Unit = { next ->
         val resolved = if (loader != null) next else null
@@ -483,7 +498,10 @@ internal fun PhotosScreen(
         return
     }
     if (multiSelect.active) {
-        BackHandler { multiSelect = multiSelect.clear() }
+        BackHandler {
+            batchJob?.cancel()
+            multiSelect = multiSelect.clear()
+        }
     }
     if (showAlbumPicker) {
         SharedAlbumPickerDialog(
@@ -492,18 +510,30 @@ internal fun PhotosScreen(
             onPick = { target ->
                 showAlbumPicker = false
                 val hashes = multiSelect.selectedHashes.toList()
+                if (hashes.isEmpty() || batchBusy) return@SharedAlbumPickerDialog
                 if (!connection.isConnected) {
                     onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     return@SharedAlbumPickerDialog
                 }
-                scope.launch {
-                    val reply = runCatching { loader?.addAlbumItems(target.albumId, hashes) }.getOrNull()
-                    if (reply != null) {
-                        holder.refreshAlbums()
-                        multiSelect = multiSelect.clear()
-                        onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
-                    } else {
+                batchBusy = true
+                batchStatus = BatchBusyStatus.AddingToAlbum
+                batchJob = scope.launch {
+                    try {
+                        val reply = loader?.addAlbumItems(target.albumId, hashes)
+                        if (reply != null) {
+                            holder.refreshAlbums()
+                            multiSelect = multiSelect.clear()
+                            onShowNotice(context.getString(R.string.albums_added_notice, reply.added.toInt()))
+                        } else {
+                            onShowNotice(context.getString(R.string.albums_op_failed))
+                        }
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
                         onShowNotice(context.getString(R.string.albums_op_failed))
+                    } finally {
+                        batchBusy = false
+                        batchStatus = null
                     }
                 }
             },
@@ -581,7 +611,10 @@ internal fun PhotosScreen(
                     style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
                     color = PPColor.Ink,
                 )
-                androidx.compose.material3.TextButton(onClick = { multiSelect = multiSelect.clear() }) {
+                androidx.compose.material3.TextButton(onClick = {
+                    batchJob?.cancel()
+                    multiSelect = multiSelect.clear()
+                }) {
                     Text(
                         stringResource(R.string.batch_cancel_action),
                         style = androidx.compose.material3.MaterialTheme.typography.labelLarge,
@@ -713,10 +746,20 @@ internal fun PhotosScreen(
                     }
                 }
                 if (next != null) {
-                    item(key = "pager") {
-                        LaunchedEffect(next) {
-                            next?.let { holder.appendNextPage(it) }
+                    item(key = "pager", span = { GridItemSpan(maxLineSpan) }) {
+                        LaunchedEffect(next, holder.appendError) {
+                            if (holder.appendError == null) {
+                                next?.let { holder.appendNextPage(it) }
+                            }
                         }
+                        PhotosPagerFooter(
+                            appendFailed = holder.appendError != null,
+                            onRetry = {
+                                scope.launch {
+                                    next?.let { holder.appendNextPage(it) }
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -726,19 +769,32 @@ internal fun PhotosScreen(
             BatchActionBar(
                 selectedCount = multiSelect.count,
                 busy = batchBusy,
+                busyStatus = batchStatus,
                 showAddToAlbum = true,
                 addToAlbumEnabled = connection.isConnected,
                 onSave = {
                     val targets = shown.filter { it.hash in multiSelect.selectedHashes }
                     if (targets.isEmpty() || batchBusy) return@BatchActionBar
                     batchBusy = true
-                    scope.launch {
+                    batchStatus = BatchBusyStatus.Saving(0, targets.size)
+                    batchJob = scope.launch {
                         try {
-                            val summary = runBatchSaveToGallery(context, localMedia, targets, localNodeId)
+                            val summary = runBatchSaveToGallery(
+                                context = context,
+                                localMedia = localMedia,
+                                assets = targets,
+                                localNodeId = localNodeId,
+                                onProgress = { done, total ->
+                                    batchStatus = BatchBusyStatus.Saving(done, total)
+                                },
+                            )
                             onShowNotice(formatBatchSaveNotice(context, summary))
                             multiSelect = multiSelect.clear()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } finally {
                             batchBusy = false
+                            batchStatus = null
                         }
                     }
                 },
@@ -746,25 +802,58 @@ internal fun PhotosScreen(
                     val targets = shown.filter { it.hash in multiSelect.selectedHashes }
                     if (targets.isEmpty() || batchBusy) return@BatchActionBar
                     batchBusy = true
-                    scope.launch {
+                    batchStatus = BatchBusyStatus.Sharing(0, targets.size)
+                    batchJob = scope.launch {
                         try {
-                            val prepared = prepareBatchShareFiles(context, localMedia, targets, localNodeId)
-                            batchShareLauncher.launch(
+                            val prepared = prepareBatchShareFiles(
+                                context = context,
+                                localMedia = localMedia,
+                                assets = targets,
+                                localNodeId = localNodeId,
+                                onProgress = { done, total ->
+                                    batchStatus = BatchBusyStatus.Sharing(done, total)
+                                },
+                            )
+                            val intent = try {
                                 shareMultipleIntent(
                                     context,
-                                    prepared,
+                                    prepared.items,
                                     context.getString(R.string.share_to),
-                                ),
-                            )
+                                )
+                            } catch (t: Throwable) {
+                                ActiveBatchShareRegistry.unregister(prepared.batchDir)
+                                deleteBatchDirectoryRecursively(prepared.batchDir)
+                                throw t
+                            }
+                            activeShareBatchDirPath?.let { previousPath ->
+                                val previous = java.io.File(previousPath)
+                                if (previous != prepared.batchDir) {
+                                    ActiveBatchShareRegistry.unregister(previous)
+                                    deleteBatchDirectoryRecursively(previous)
+                                }
+                            }
+                            activeShareBatchDirPath = prepared.batchDir.absolutePath
+                            try {
+                                batchShareLauncher.launch(intent)
+                            } catch (t: Throwable) {
+                                ActiveBatchShareRegistry.unregister(prepared.batchDir)
+                                deleteBatchDirectoryRecursively(prepared.batchDir)
+                                activeShareBatchDirPath = null
+                                throw t
+                            }
                             multiSelect = multiSelect.clear()
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (_: Throwable) {
                             onShowNotice(context.getString(R.string.batch_share_failed))
                         } finally {
                             batchBusy = false
+                            batchStatus = null
                         }
                     }
                 },
                 onAddToAlbum = {
+                    if (batchBusy) return@BatchActionBar
                     if (!connection.isConnected) {
                         onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     } else {
@@ -773,6 +862,39 @@ internal fun PhotosScreen(
                 },
             )
         }
+        }
+    }
+}
+
+@Composable
+internal fun PhotosPagerFooter(
+    appendFailed: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!appendFailed) return
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp)
+            .testTag("photos_pager_retry_row"),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.albums_op_failed),
+            style = MaterialTheme.typography.bodySmall,
+            color = PPColor.Ink40,
+        )
+        TextButton(
+            onClick = onRetry,
+            modifier = Modifier.testTag("photos_pager_retry_btn"),
+        ) {
+            Text(
+                text = stringResource(R.string.photos_live_retry),
+                style = MaterialTheme.typography.labelLarge,
+                color = PPColor.Ink,
+            )
         }
     }
 }

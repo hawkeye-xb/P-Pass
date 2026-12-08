@@ -3,35 +3,87 @@ import PPassCore
 import SwiftUI
 import UIKit
 
-/// 批量存回与分享执行器（严格遵守 1x 占盘红线：非视频原图临时文件用完立即清理）。
+/// 批量存回与分享执行器（3 路受限并发，严格遵守 1x 占盘红线：非视频原图临时文件用完立即清理）。
 enum BatchMediaActions {
+    static let maxConcurrency = 3
+
+    private enum SaveItemOutcome: Sendable {
+        case saved
+        case alreadyExists
+        case failed
+        case cancelled
+    }
+
     static func saveBatch(
         items: [TimelineItem],
         timeline: TimelineSource,
-        media: MediaLibrary
+        media: MediaLibrary,
+        maxConcurrency: Int = maxConcurrency,
+        onProgress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> BatchSaveSummary {
+        guard !items.isEmpty else { return BatchSaveSummary() }
+        let total = items.count
+        let limit = max(1, min(maxConcurrency, total))
         var summary = BatchSaveSummary()
-        for item in items {
-            if Task.isCancelled { break }
-            do {
-                let url = try await timeline.original(item, progress: { _ in })
-                defer { if !item.isVideo { LiveTimeline.discardShared(url) } }
-                let outcome: SaveToGalleryOutcome
-                if item.isLivePhoto, let clipURL = try? await timeline.motionClipFile(item) {
-                    defer { LiveTimeline.discardShared(clipURL) }
-                    outcome = try await media.saveLivePhotoToGallery(stillImageURL: url, pairedVideoURL: clipURL, hash: item.id)
-                } else {
-                    outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
+        var completed = 0
+
+        await withTaskGroup(of: SaveItemOutcome.self) { group in
+            var nextIndex = 0
+
+            func enqueue(_ item: TimelineItem) {
+                group.addTask {
+                    guard !Task.isCancelled else { return .cancelled }
+                    do {
+                        let url = try await timeline.original(item, progress: { _ in })
+                        defer { if !item.isVideo { LiveTimeline.discardShared(url) } }
+                        let outcome: SaveToGalleryOutcome
+                        if item.isLivePhoto, let clipURL = try? await timeline.motionClipFile(item) {
+                            defer { LiveTimeline.discardShared(clipURL) }
+                            outcome = try await media.saveLivePhotoToGallery(
+                                stillImageURL: url,
+                                pairedVideoURL: clipURL,
+                                hash: item.id
+                            )
+                        } else {
+                            outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
+                        }
+                        switch outcome {
+                        case .saved: return .saved
+                        case .alreadyExists: return .alreadyExists
+                        }
+                    } catch is CancellationError {
+                        return .cancelled
+                    } catch {
+                        if Task.isCancelled { return .cancelled }
+                        AppLog.log("batch save: item failed: \(error)")
+                        return .failed
+                    }
+                }
+            }
+
+            while nextIndex < limit {
+                enqueue(items[nextIndex])
+                nextIndex += 1
+            }
+
+            while let outcome = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    while await group.next() != nil {}
+                    return
                 }
                 switch outcome {
                 case .saved: summary.saved += 1
                 case .alreadyExists: summary.alreadyExisted += 1
+                case .failed: summary.failed += 1
+                case .cancelled: continue
                 }
-            } catch is CancellationError {
-                break
-            } catch {
-                AppLog.log("batch save: item failed: \(error)")
-                summary.failed += 1
+                completed += 1
+                await onProgress?(completed, total)
+                if nextIndex < total, !Task.isCancelled {
+                    enqueue(items[nextIndex])
+                    nextIndex += 1
+                }
             }
         }
         return summary
@@ -56,28 +108,90 @@ enum BatchMediaActions {
         let discardable: [URL]
     }
 
+    private struct ShareItemResult: Sendable {
+        let index: Int
+        let url: URL?
+        let discardable: Bool
+        let cancelled: Bool
+    }
+
     static func prepareShare(
         items: [TimelineItem],
-        timeline: TimelineSource
+        timeline: TimelineSource,
+        maxConcurrency: Int = maxConcurrency,
+        onProgress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> PreparedSharePayload? {
-        var urls: [URL] = []
-        var discardable: [URL] = []
-        for item in items {
-            if Task.isCancelled {
-                discardable.forEach(LiveTimeline.discardShared)
-                return nil
+        guard !items.isEmpty else { return nil }
+        let total = items.count
+        let limit = max(1, min(maxConcurrency, total))
+        var results: [ShareItemResult] = []
+        results.reserveCapacity(total)
+        var completed = 0
+        var cancelled = false
+
+        await withTaskGroup(of: ShareItemResult.self) { group in
+            var nextIndex = 0
+
+            func enqueue(index: Int, item: TimelineItem) {
+                group.addTask {
+                    guard !Task.isCancelled else {
+                        return ShareItemResult(index: index, url: nil, discardable: false, cancelled: true)
+                    }
+                    do {
+                        let url = try await timeline.original(item, progress: { _ in })
+                        if Task.isCancelled {
+                            if !item.isVideo { LiveTimeline.discardShared(url) }
+                            return ShareItemResult(index: index, url: nil, discardable: false, cancelled: true)
+                        }
+                        return ShareItemResult(index: index, url: url, discardable: !item.isVideo, cancelled: false)
+                    } catch is CancellationError {
+                        return ShareItemResult(index: index, url: nil, discardable: false, cancelled: true)
+                    } catch {
+                        AppLog.log("batch share: original failed: \(error)")
+                        return ShareItemResult(index: index, url: nil, discardable: false, cancelled: false)
+                    }
+                }
             }
-            do {
-                let url = try await timeline.original(item, progress: { _ in })
-                urls.append(url)
-                if !item.isVideo { discardable.append(url) }
-            } catch is CancellationError {
-                discardable.forEach(LiveTimeline.discardShared)
-                return nil
-            } catch {
-                AppLog.log("batch share: original failed: \(error)")
+
+            while nextIndex < limit {
+                enqueue(index: nextIndex, item: items[nextIndex])
+                nextIndex += 1
+            }
+
+            while let itemResult = await group.next() {
+                if itemResult.cancelled || Task.isCancelled {
+                    cancelled = true
+                    if itemResult.discardable, let url = itemResult.url {
+                        LiveTimeline.discardShared(url)
+                    }
+                    group.cancelAll()
+                    while let pending = await group.next() {
+                        if pending.discardable, let url = pending.url {
+                            LiveTimeline.discardShared(url)
+                        }
+                    }
+                    return
+                }
+                results.append(itemResult)
+                completed += 1
+                await onProgress?(completed, total)
+                if nextIndex < total, !Task.isCancelled {
+                    enqueue(index: nextIndex, item: items[nextIndex])
+                    nextIndex += 1
+                }
             }
         }
+
+        if cancelled || Task.isCancelled {
+            for r in results where r.discardable {
+                if let url = r.url { LiveTimeline.discardShared(url) }
+            }
+            return nil
+        }
+
+        let ordered = results.sorted { $0.index < $1.index }
+        let urls = ordered.compactMap(\.url)
+        let discardable = ordered.compactMap { $0.discardable ? $0.url : nil }
         if urls.isEmpty {
             discardable.forEach(LiveTimeline.discardShared)
             return nil
@@ -90,6 +204,7 @@ enum BatchMediaActions {
 struct BatchActionBar: View {
     let selectedCount: Int
     let busy: Bool
+    var busyStatus: BatchBusyStatus? = nil
     let canAddToShared: Bool
     let canRemoveFromAlbum: Bool
     let onSave: () -> Void
@@ -100,6 +215,30 @@ struct BatchActionBar: View {
     var body: some View {
         VStack(spacing: 0) {
             Rectangle().fill(PPColor.hairline).frame(height: 1)
+            if busy {
+                if let fraction = busyStatus?.progressFraction {
+                    ProgressView(value: fraction, total: 1)
+                        .progressViewStyle(.linear)
+                        .tint(PPColor.ink)
+                }
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(PPColor.ink)
+                        .accessibilityIdentifier("batchBusyIndicator")
+                    Text(busyStatus?.localizedText ?? L.s("photos_loading"))
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink60)
+                        .lineLimit(1)
+                        .accessibilityIdentifier("batchBusyStatusText")
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, PPUI.Layout.photosGutter)
+                .padding(.top, 8)
+                .padding(.bottom, 2)
+                .background(PPColor.paper)
+                .accessibilityIdentifier("batchBusyStatus")
+            }
             HStack(spacing: 12) {
                 actionButton(
                     title: L.s("batch_save_action"),
@@ -171,13 +310,16 @@ struct BatchActionBar: View {
 /// 选择目标公共相册弹窗（用于从图库批量加入公共相册）。
 struct SharedAlbumPickerSheet: View {
     let sharedAlbums: [AlbumSummaryV2]
+    var loading: Bool = false
     let onSelect: (AlbumSummaryV2) -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Group {
-                if sharedAlbums.isEmpty {
+                if sharedAlbums.isEmpty && loading {
+                    PPStateMessage(text: L.s("photos_loading"), loading: true)
+                } else if sharedAlbums.isEmpty {
                     PPStateMessage(text: L.s("albums_picker_empty"), symbol: "rectangle.stack")
                 } else {
                     List(sharedAlbums) { album in
@@ -214,5 +356,7 @@ struct SharedAlbumPickerSheet: View {
                 }
             }
         }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }

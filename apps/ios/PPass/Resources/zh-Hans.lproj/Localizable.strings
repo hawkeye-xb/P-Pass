@@ -213,3 +213,8 @@
 "source_unselected" = "未选择";
 "source_more_actions" = "更多操作";
 "albums_mine_readonly_hint" = "按手机备份范围自动生成，增删请到备份范围调整";
+"batch_saving_progress" = "正在存回 %1$ld/%2$ld";
+"batch_sharing_progress" = "正在准备分享 %1$ld/%2$ld";
+"batch_adding_to_album" = "正在加入相册…";
+"batch_removing_from_album" = "正在移出…";
+"albums_add_photos_all_added" = "所有照片都已在这个相册里";

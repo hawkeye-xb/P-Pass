@@ -189,3 +189,130 @@ struct BatchSaveSummary: Equatable {
 
     var totalHandled: Int { saved + alreadyExisted + failed }
 }
+
+/// INV-2：非多选状态下相册详情顶栏动作投影（对齐 Android `AlbumDetailTopBarActions`）。
+struct AlbumDetailTopBarActions: Equatable {
+    let showAddPhotos: Bool
+    let showMoreMenu: Bool
+    let menuShowSelect: Bool
+    let menuShowRename: Bool
+    let menuShowDelete: Bool
+}
+
+extension AlbumProjection {
+    static func detailTopBarActions(
+        permissions: AlbumPermissions,
+        hasItems: Bool,
+        multiSelectActive: Bool
+    ) -> AlbumDetailTopBarActions {
+        if multiSelectActive {
+            return AlbumDetailTopBarActions(
+                showAddPhotos: false,
+                showMoreMenu: false,
+                menuShowSelect: false,
+                menuShowRename: false,
+                menuShowDelete: false
+            )
+        }
+        let showAdd = permissions.isShared
+        let menuSelect = hasItems
+        let menuRename = permissions.isCreator
+        let menuDelete = permissions.isCreator
+        return AlbumDetailTopBarActions(
+            showAddPhotos: showAdd,
+            showMoreMenu: menuSelect || menuRename || menuDelete,
+            menuShowSelect: menuSelect,
+            menuShowRename: menuRename,
+            menuShowDelete: menuDelete
+        )
+    }
+}
+
+/// INV-4：批量操作实时执行状态与文案投影。
+enum BatchBusyStatus: Equatable {
+    case saving(completed: Int, total: Int)
+    case sharing(completed: Int, total: Int)
+    case addingToAlbum
+    case removingFromAlbum
+
+    var localizedText: String {
+        switch self {
+        case let .saving(completed, total):
+            return L.f("batch_saving_progress", completed, total)
+        case let .sharing(completed, total):
+            return L.f("batch_sharing_progress", completed, total)
+        case .addingToAlbum:
+            return L.s("batch_adding_to_album")
+        case .removingFromAlbum:
+            return L.s("batch_removing_from_album")
+        }
+    }
+
+    var progressFraction: Double? {
+        switch self {
+        case let .saving(completed, total), let .sharing(completed, total):
+            guard total > 0 else { return nil }
+            return min(max(Double(completed) / Double(total), 0), 1)
+        case .addingToAlbum, .removingFromAlbum:
+            return nil
+        }
+    }
+}
+
+/// INV-4：目标公共相册选择器控制器——点击「加入相册」先用 `cachedAlbums()` 秒开弹窗，再后台静默刷新。
+@MainActor
+final class SharedAlbumPickerController: ObservableObject {
+    @Published var isPresented = false
+    @Published private(set) var sharedAlbums: [AlbumSummaryV2] = []
+    @Published private(set) var refreshing = false
+
+    private var refreshTask: Task<Void, Never>?
+    private(set) var refreshGeneration: UInt64 = 0
+    private var tasksByGeneration: [UInt64: Task<Void, Never>] = [:]
+
+    @discardableResult
+    func open(albums: AlbumService, localNodeId: String?, isOnline: Bool) -> String? {
+        guard isOnline else {
+            return L.s("albums_offline_write_blocked")
+        }
+        refreshTask?.cancel()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        let cached = albums.cachedAlbums()
+        sharedAlbums = AlbumProjection.partitionAlbums(cached, localNodeId: localNodeId).shared
+        isPresented = true
+        refreshing = true
+        let task = Task { [weak self] in
+            defer {
+                if let self {
+                    if self.refreshGeneration == generation {
+                        self.refreshing = false
+                    }
+                    self.tasksByGeneration[generation] = nil
+                }
+            }
+            guard let fresh = try? await albums.listAlbums(), !Task.isCancelled else { return }
+            guard let self, self.refreshGeneration == generation else { return }
+            self.sharedAlbums = AlbumProjection.partitionAlbums(fresh, localNodeId: localNodeId).shared
+        }
+        refreshTask = task
+        tasksByGeneration[generation] = task
+        return nil
+    }
+
+    func dismiss() {
+        refreshGeneration &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        isPresented = false
+        refreshing = false
+    }
+
+    func waitForRefresh() async {
+        await refreshTask?.value
+    }
+
+    func waitForGeneration(_ generation: UInt64) async {
+        await tasksByGeneration[generation]?.value
+    }
+}

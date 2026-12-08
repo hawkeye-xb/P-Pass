@@ -160,6 +160,376 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: tempFile2.path), "重复跳过时照片临时文件也必须清理")
     }
 
+    func testBatchSaveAndShareRunConcurrentlyUpToThreeAtOnce() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-batch-conc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let items = try (0 ..< 6).map { idx -> TimelineItem in
+            let hash = String(format: "%064d", idx + 1)
+            let url = dir.appendingPathComponent("item-\(idx).jpg")
+            try Data([0xFF, 0xD8, 0xFF]).write(to: url)
+            return TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 10, height: 10, bytes: 3, isMine: false)
+        }
+        var urlMap: [String: URL] = [:]
+        for (idx, item) in items.enumerated() {
+            urlMap[item.id] = dir.appendingPathComponent("item-\(idx).jpg")
+        }
+
+        let gate = ConcurrencyProbeGate()
+        let timeline = GatedBatchTimeline(urls: urlMap, gate: gate)
+        let media = StubBatchMediaLibrary(outcomes: [:])
+
+        let saveTask = Task {
+            await BatchMediaActions.saveBatch(items: items, timeline: timeline, media: media)
+        }
+        // 等待前 3 路槽位全部进入并核验此时并发度 == 3；释放 1 路让第 4 个补位后，整个窗口最大并发度仍严守 <= 3。
+        await gate.waitUntilEntered(count: 3)
+        let firstWave = await gate.currentInFlight()
+        await gate.releaseOne()
+        await gate.waitUntilEntered(count: 4)
+        let peakAfterRefill = await gate.currentMaxObserved()
+        await gate.releaseAll()
+        let summary = await saveTask.value
+        XCTAssertEqual(summary, BatchSaveSummary(saved: 6, alreadyExisted: 0, failed: 0))
+        XCTAssertEqual(firstWave, 3, "批量存回必须 3 路并发执行，当前实测并发度=\(firstWave)")
+        XCTAssertEqual(peakAfterRefill, 3, "补位后最大并发度不得超过 3，当前实测=\(peakAfterRefill)")
+
+        // 为 prepareShare 重建临时文件并验证同样 3 路并发
+        for (idx, _) in items.enumerated() {
+            try Data([0xFF, 0xD8, 0xFF]).write(to: dir.appendingPathComponent("item-\(idx).jpg"))
+        }
+        let shareGate = ConcurrencyProbeGate()
+        let shareTimeline = GatedBatchTimeline(urls: urlMap, gate: shareGate)
+        let shareTask = Task {
+            await BatchMediaActions.prepareShare(items: items, timeline: shareTimeline)
+        }
+        await shareGate.waitUntilEntered(count: 3)
+        let shareWave = await shareGate.currentInFlight()
+        await shareGate.releaseOne()
+        await shareGate.waitUntilEntered(count: 4)
+        let sharePeak = await shareGate.currentMaxObserved()
+        await shareGate.releaseAll()
+        let shareResult = await shareTask.value
+        let payload = try XCTUnwrap(shareResult)
+        XCTAssertEqual(shareWave, 3, "批量分享准备必须 3 路并发执行，当前实测并发度=\(shareWave)")
+        XCTAssertEqual(sharePeak, 3, "批量分享补位后最大并发度不得超过 3，当前实测=\(sharePeak)")
+        XCTAssertEqual(payload.urls, items.compactMap { urlMap[$0.id] }, "并发分享必须保持原输入顺序")
+        payload.discardable.forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+
+    func testBatchSaveAndShareReportProgressPreserveReverseOrderAndCleanOnCancel() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-batch-prog-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let items = try (0 ..< 5).map { idx -> TimelineItem in
+            let hash = String(format: "%064x", idx + 10)
+            let url = dir.appendingPathComponent("p-\(idx).jpg")
+            try Data([0xFF, 0xD8, 0xFF]).write(to: url)
+            return TimelineItem(id: hash, takenAt: Date(), isVideo: idx == 2, width: idx == 2 ? 1080 : 1920, height: idx == 2 ? 1920 : 1080, bytes: 3, isMine: false)
+        }
+        let urlMap = Dictionary(uniqueKeysWithValues: items.enumerated().map { ($1.id, dir.appendingPathComponent("p-\($0).jpg")) })
+
+        // 1. SaveBatch 进度回调单调递增 1/5..5/5，图片清理而视频保留
+        let saveTimeline = StubBatchTimeline(urls: urlMap)
+        let media = StubBatchMediaLibrary(outcomes: [items[0].id: .alreadyExists])
+        var saveProgress: [(Int, Int)] = []
+        let summary = await BatchMediaActions.saveBatch(items: items, timeline: saveTimeline, media: media) { done, total in
+            saveProgress.append((done, total))
+        }
+        XCTAssertEqual(summary, BatchSaveSummary(saved: 4, alreadyExisted: 1, failed: 0))
+        XCTAssertEqual(saveProgress.map(\.0), [1, 2, 3, 4, 5])
+        XCTAssertTrue(saveProgress.allSatisfy { $0.1 == 5 })
+        for item in items where !item.isVideo {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: urlMap[item.id]!.path))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: urlMap[items[2].id]!.path), "视频原缓存文件在存回时不应被当作非视频临时文件删掉")
+
+        // 2. PrepareShare 逆序释放门仍保持原输入顺序，且视频不进 discardable
+        for idx in 0 ..< 5 {
+            try Data([0xFF, 0xD8, 0xFF]).write(to: dir.appendingPathComponent("p-\(idx).jpg"))
+        }
+        let orderGate = ReverseReleaseGate()
+        let shareTimeline = PerItemGatedTimeline(urls: urlMap, gate: orderGate)
+        var shareProgress: [(Int, Int)] = []
+        let shareTask = Task {
+            await BatchMediaActions.prepareShare(items: items, timeline: shareTimeline) { done, total in
+                shareProgress.append((done, total))
+            }
+        }
+        await orderGate.waitUntilEntered(count: 3)
+        // 逆序释放全部（保证后进先完成）
+        for item in items.reversed() {
+            await orderGate.release(id: item.id)
+        }
+        let payloadOpt = await shareTask.value
+        let payload = try XCTUnwrap(payloadOpt)
+        XCTAssertEqual(payload.urls, items.compactMap { urlMap[$0.id] }, "即使后完成也必须严格按输入顺序返回分享列表")
+        XCTAssertEqual(shareProgress.map(\.0), [1, 2, 3, 4, 5])
+        XCTAssertEqual(payload.discardable.count, 4, "只有 4 张非视频照片进入 discardable")
+        XCTAssertFalse(payload.discardable.contains(urlMap[items[2].id]!))
+        payload.discardable.forEach { try? FileManager.default.removeItem(at: $0) }
+
+        // 3. 中途取消时返回 nil 且已产出的非视频临时文件被全部清理
+        for idx in 0 ..< 5 where idx != 2 {
+            try Data([0xFF, 0xD8, 0xFF]).write(to: dir.appendingPathComponent("p-\(idx).jpg"))
+        }
+        let cancelGate = ReverseReleaseGate()
+        let cancelTimeline = PerItemGatedTimeline(urls: urlMap, gate: cancelGate)
+        let cancelTask = Task {
+            await BatchMediaActions.prepareShare(items: items, timeline: cancelTimeline)
+        }
+        await cancelGate.waitUntilEntered(id: items[0].id)
+        await cancelGate.release(id: items[0].id)
+        cancelTask.cancel()
+        await cancelGate.releaseAll()
+        let cancelledPayload = await cancelTask.value
+        XCTAssertNil(cancelledPayload, "取消批量分享准备必须返回 nil")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: urlMap[items[0].id]!.path), "取消后已生成的非视频临时文件必须立即清理")
+    }
+
+    func testAlbumDetailTopBarActionsTruthTableAndToolbarViewHierarchy() throws {
+        let creatorOnline = AlbumProjection.permissions(
+            for: AlbumSummaryV2(albumId: "s1", kind: AlbumKind.shared, ownerDevice: "dev-me", name: "Trip"),
+            localNodeId: "dev-me",
+            isOnline: true
+        )
+        let memberOnline = AlbumProjection.permissions(
+            for: AlbumSummaryV2(albumId: "s2", kind: AlbumKind.shared, ownerDevice: "dev-other", name: "Family"),
+            localNodeId: "dev-me",
+            isOnline: true
+        )
+        let sourceOnline = AlbumProjection.permissions(
+            for: AlbumSummaryV2(albumId: "m1", kind: AlbumKind.source, ownerDevice: "dev-me", name: "Camera"),
+            localNodeId: "dev-me",
+            isOnline: true
+        )
+
+        let a1 = AlbumProjection.detailTopBarActions(permissions: creatorOnline, hasItems: true, multiSelectActive: false)
+        XCTAssertEqual(a1, AlbumDetailTopBarActions(showAddPhotos: true, showMoreMenu: true, menuShowSelect: true, menuShowRename: true, menuShowDelete: true))
+
+        let a2 = AlbumProjection.detailTopBarActions(permissions: memberOnline, hasItems: true, multiSelectActive: false)
+        XCTAssertEqual(a2, AlbumDetailTopBarActions(showAddPhotos: true, showMoreMenu: true, menuShowSelect: true, menuShowRename: false, menuShowDelete: false))
+
+        let a3 = AlbumProjection.detailTopBarActions(permissions: sourceOnline, hasItems: true, multiSelectActive: false)
+        XCTAssertEqual(a3, AlbumDetailTopBarActions(showAddPhotos: false, showMoreMenu: true, menuShowSelect: true, menuShowRename: false, menuShowDelete: false))
+
+        let a4 = AlbumProjection.detailTopBarActions(permissions: creatorOnline, hasItems: true, multiSelectActive: true)
+        XCTAssertEqual(a4, AlbumDetailTopBarActions(showAddPhotos: false, showMoreMenu: false, menuShowSelect: false, menuShowRename: false, menuShowDelete: false))
+
+        let suiteName = "ppass.tests.toolbar.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            L.reset()
+        }
+        L.apply(.zh, defaults: defaults)
+
+        var addTapped = 0
+        var selectTapped = 0
+        let toolbarZh = AlbumDetailToolbarActions(
+            permissions: creatorOnline,
+            hasItems: true,
+            multiSelectActive: false,
+            onCancelMultiSelect: {},
+            onAddPhotos: { addTapped += 1 },
+            onEnterMultiSelect: { selectTapped += 1 },
+            onRename: {},
+            onDelete: {}
+        ).body
+        XCTAssertTrue(viewTreeContainsText(toolbarZh, "plus"), "顶栏必须暴露 + 添加图标")
+        XCTAssertTrue(viewTreeContainsText(toolbarZh, "ellipsis.circle"), "顶栏必须暴露 ... 更多菜单图标")
+        XCTAssertTrue(viewTreeContainsText(toolbarZh, "选择"), "更多菜单必须包含「选择」")
+        XCTAssertTrue(viewTreeContainsText(toolbarZh, "重命名"), "更多菜单必须包含「重命名」")
+        XCTAssertTrue(viewTreeContainsText(toolbarZh, "删除相册"), "更多菜单必须包含「删除相册」")
+        // 「添加照片」只作为顶栏 + 按钮的 accessibilityLabel，不应以 Menu label（Label + photo.badge.plus）重复塞进 ... 菜单
+        XCTAssertFalse(viewTreeContainsText(toolbarZh, "photo.badge.plus"), "INV-2: 「添加照片」已露到顶栏 +，不应再重复藏进 ... 菜单")
+
+        let addAction = try XCTUnwrap(findButtonAction(in: toolbarZh, labeled: "plus"))
+        addAction()
+        XCTAssertEqual(addTapped, 1)
+        let selectAction = try XCTUnwrap(findButtonAction(in: toolbarZh, labeled: "选择"))
+        selectAction()
+        XCTAssertEqual(selectTapped, 1)
+
+        L.apply(.en, defaults: defaults)
+        let toolbarEn = AlbumDetailToolbarActions(
+            permissions: creatorOnline,
+            hasItems: true,
+            multiSelectActive: false,
+            onCancelMultiSelect: {},
+            onAddPhotos: {},
+            onEnterMultiSelect: {},
+            onRename: {},
+            onDelete: {}
+        ).body
+        XCTAssertTrue(viewTreeContainsText(toolbarEn, "Select"))
+        XCTAssertTrue(viewTreeContainsText(toolbarEn, "Rename"))
+        XCTAssertTrue(viewTreeContainsText(toolbarEn, "Delete album"))
+    }
+
+    func testSharedAlbumPickerOpensImmediatelyFromCacheAndSilentlyRefreshes() async throws {
+        let cached = [
+            AlbumSummaryV2(albumId: "s1", kind: AlbumKind.shared, ownerDevice: "me", name: "Cached Trip", updatedAt: 10),
+        ]
+        let refreshed = [
+            AlbumSummaryV2(albumId: "s1", kind: AlbumKind.shared, ownerDevice: "me", name: "Cached Trip", updatedAt: 10),
+            AlbumSummaryV2(albumId: "s2", kind: AlbumKind.shared, ownerDevice: "me", name: "Fresh Album", updatedAt: 20),
+        ]
+        let gate = AsyncSuspensionGate()
+        let service = GatedAlbumService(cached: cached, remote: refreshed, gate: gate)
+        let controller = SharedAlbumPickerController()
+
+        // 1. 离线拦截：提示离线且不弹窗
+        let offlineErr = controller.open(albums: service, localNodeId: "me", isOnline: false)
+        XCTAssertNotNil(offlineErr)
+        XCTAssertFalse(controller.isPresented)
+
+        // 2. 在线点击「加入相册」：listAlbums() 尚未返回前，弹窗已秒开并展示 cachedAlbums()
+        let onlineErr = controller.open(albums: service, localNodeId: "me", isOnline: true)
+        XCTAssertNil(onlineErr)
+        XCTAssertTrue(controller.isPresented, "INV-4: 点击加入相册必须立即秒弹选择器，不能等 listAlbums() 返回")
+        XCTAssertTrue(controller.refreshing)
+        XCTAssertEqual(controller.sharedAlbums.map(\.name), ["Cached Trip"])
+
+        // 3. 放行后台 listAlbums() 后等待刷新 task 完成，验证静默更新列表并结束 refreshing
+        await gate.waitUntilWaiting()
+        await gate.release()
+        await controller.waitForRefresh()
+        XCTAssertFalse(controller.refreshing)
+        XCTAssertEqual(controller.sharedAlbums.map(\.name), ["Fresh Album", "Cached Trip"])
+    }
+
+    func testSharedAlbumPickerOlderRefreshDoesNotClearNewerRefreshingState() async throws {
+        let gateA = AsyncSuspensionGate()
+        let gateB = AsyncSuspensionGate()
+        let gateC = AsyncSuspensionGate()
+        let cachedA = [AlbumSummaryV2]()
+        let remoteA = [AlbumSummaryV2(albumId: "stale-a", kind: AlbumKind.shared, ownerDevice: "me", name: "Stale A", updatedAt: 1)]
+        let cachedB = [AlbumSummaryV2]()
+        let remoteB = [AlbumSummaryV2(albumId: "fresh-b", kind: AlbumKind.shared, ownerDevice: "me", name: "Fresh B", updatedAt: 2)]
+        let service = SequencedDualGateAlbumService(
+            batches: [
+                .init(cached: cachedA, remote: remoteA, gate: gateA, shouldFail: false),
+                .init(cached: cachedB, remote: remoteB, gate: gateB, shouldFail: false),
+                .init(cached: cachedB, remote: [], gate: gateC, shouldFail: true),
+            ]
+        )
+        let controller = SharedAlbumPickerController()
+
+        // 1. 打开第 1 代（请求 A 挂起，cache 为空）
+        XCTAssertNil(controller.open(albums: service, localNodeId: "me", isOnline: true))
+        let genA = controller.refreshGeneration
+        XCTAssertTrue(controller.refreshing)
+        await gateA.waitUntilWaiting()
+
+        // 2. 快速关闭并重新打开第 2 代（请求 B 挂起中）
+        controller.dismiss()
+        XCTAssertNil(controller.open(albums: service, localNodeId: "me", isOnline: true))
+        let genB = controller.refreshGeneration
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertTrue(controller.refreshing)
+        await gateB.waitUntilWaiting()
+
+        // 3. 放行旧请求 A 并确定性等待 A 退出（包含其 defer）：绝不可将正在加载的 B 错设为 refreshing = false，也不能覆盖列表
+        await gateA.release()
+        await controller.waitForGeneration(genA)
+        XCTAssertTrue(controller.refreshing, "旧代次刷新结束后不得清除新代次 B 的 refreshing 加载态")
+        XCTAssertTrue(controller.sharedAlbums.isEmpty, "旧代次结果不得覆盖当前代次列表")
+
+        // 4. 放行当前请求 B：正常更新列表并清掉 refreshing
+        await gateB.release()
+        await controller.waitForGeneration(genB)
+        XCTAssertFalse(controller.refreshing)
+        XCTAssertEqual(controller.sharedAlbums.map(\.name), ["Fresh B"])
+
+        // 5. 当前代次请求失败：仍须正常清除 refreshing
+        controller.dismiss()
+        XCTAssertNil(controller.open(albums: service, localNodeId: "me", isOnline: true))
+        let genC = controller.refreshGeneration
+        XCTAssertTrue(controller.refreshing)
+        await gateC.waitUntilWaiting()
+        await gateC.release()
+        await controller.waitForGeneration(genC)
+        XCTAssertFalse(controller.refreshing)
+    }
+
+    func testBatchActionBarRendersBusyIndicatorAndBilingualProgressTexts() throws {
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
+            "宿主 App 必须提供可用的 UIWindowScene"
+        )
+        let suiteName = "ppass.tests.batchbar.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            defaults.removePersistentDomain(forName: suiteName)
+            L.reset()
+        }
+
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: 240)
+        defer { window.isHidden = true }
+
+        func measureHeight(busy: Bool, status: BatchBusyStatus?, lang: AppLanguage) -> (height: CGFloat, tree: Any) {
+            L.apply(lang, defaults: defaults)
+            let view = BatchActionBar(
+                selectedCount: 5,
+                busy: busy,
+                busyStatus: status,
+                canAddToShared: true,
+                canRemoveFromAlbum: true,
+                onSave: {},
+                onShare: {},
+                onAddToShared: {},
+                onRemoveFromAlbum: {}
+            )
+            let host = UIHostingController(rootView: view)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let height = host.sizeThatFits(in: CGSize(width: 393, height: 400)).height
+            return (height, view.body)
+        }
+
+        let idle = measureHeight(busy: false, status: nil, lang: .zh)
+        XCTAssertFalse(viewTreeContainsType(idle.tree, prefix: "ProgressView"))
+
+        func assertBusyStatus(_ status: BatchBusyStatus, lang: AppLanguage, expected: String) {
+            let rendered = measureHeight(busy: true, status: status, lang: lang)
+            XCTAssertGreaterThan(
+                rendered.height,
+                idle.height,
+                "busy 态工具栏必须显式展开状态/进度行（高度应大于 idle 态）"
+            )
+            XCTAssertTrue(
+                viewTreeContainsType(rendered.tree, prefix: "ProgressView"),
+                "busy 态工具栏必须渲染 ProgressView 加载指示器"
+            )
+            XCTAssertTrue(
+                viewTreeContainsText(rendered.tree, expected),
+                "未找到预期文案 \(expected)"
+            )
+        }
+
+        assertBusyStatus(.saving(completed: 2, total: 10), lang: .zh, expected: "正在存回 2/10")
+        assertBusyStatus(.sharing(completed: 3, total: 8), lang: .zh, expected: "正在准备分享 3/8")
+        assertBusyStatus(.addingToAlbum, lang: .zh, expected: "正在加入相册…")
+        assertBusyStatus(.removingFromAlbum, lang: .zh, expected: "正在移出…")
+
+        assertBusyStatus(.saving(completed: 2, total: 10), lang: .en, expected: "Saving 2/10")
+        assertBusyStatus(.sharing(completed: 3, total: 8), lang: .en, expected: "Preparing to share 3/8")
+        assertBusyStatus(.addingToAlbum, lang: .en, expected: "Adding to album…")
+        assertBusyStatus(.removingFromAlbum, lang: .en, expected: "Removing…")
+    }
+
+    func testThumbGridKeepsSquareAspectRatioForLandscapePortraitAnd9x16Video() {
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 1920, height: 1080), 1)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 1080, height: 1440), 1)
+        XCTAssertEqual(Thumb.tileAspectRatio(width: 1080, height: 1920), 1)
+    }
+
     // MARK: - 单图详情三态落脚点与来源设备投影
 
     func testAssetDetailPresenceAndSourcesProjection() {
@@ -397,6 +767,80 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         XCTAssertTrue(enBucketTexts.contains("Backup range"), "英文推入后导航栏应渲染 Backup range，实际：\(enBucketTexts)")
     }
 
+    func testLiveAlbumServiceStaleAndCancelledRefreshDoNotOverwriteNewerOfflineCache() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-live-albums-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let index = try OfflineMetadataIndex(directory: dir)
+        let timeline = LiveTimeline(client: { nil }, myNodeId: { nil }, fetchBlob: { _, _, _ in "" }, logger: NoopLogger())
+
+        let gateOld = AsyncSuspensionGate()
+        let gateNew = AsyncSuspensionGate()
+        let gateCancel = AsyncSuspensionGate()
+        let counterLock = NSLock()
+        var callCount = 0
+
+        let oldReply = AlbumListReplyV2(
+            albumsRev: 1,
+            albums: [AlbumSummaryV2(albumId: "s-old", kind: AlbumKind.shared, ownerDevice: "dev", name: "Old", itemCount: 1)]
+        )
+        let newReply = AlbumListReplyV2(
+            albumsRev: 2,
+            albums: [AlbumSummaryV2(albumId: "s-new", kind: AlbumKind.shared, ownerDevice: "dev", name: "New", itemCount: 2)]
+        )
+        let cancelledReply = AlbumListReplyV2(
+            albumsRev: 3,
+            albums: [AlbumSummaryV2(albumId: "s-cancelled", kind: AlbumKind.shared, ownerDevice: "dev", name: "Cancelled", itemCount: 3)]
+        )
+
+        let service = LiveAlbumService(
+            client: { nil },
+            timeline: timeline,
+            offlineIndex: index,
+            logger: NoopLogger(),
+            fetchListAlbums: {
+                let idx: Int = counterLock.withLock {
+                    callCount += 1
+                    return callCount
+                }
+                switch idx {
+                case 1:
+                    await gateOld.awaitGate()
+                    return oldReply
+                case 2:
+                    await gateNew.awaitGate()
+                    return newReply
+                default:
+                    await gateCancel.awaitGate()
+                    return cancelledReply
+                }
+            }
+        )
+
+        // 1. 旧刷新先发并挂起，新刷新后发先完成写入离线缓存，再放行旧刷新——旧响应不得覆盖新版离线缓存
+        let oldTask = Task { try await service.listAlbums() }
+        await gateOld.waitUntilWaiting()
+
+        let newTask = Task { try await service.listAlbums() }
+        await gateNew.waitUntilWaiting()
+        await gateNew.release()
+        _ = try await newTask.value
+        XCTAssertEqual(try index.listAlbums().map(\.albumId), ["s-new"])
+
+        await gateOld.release()
+        _ = try await oldTask.value
+        XCTAssertEqual(try index.listAlbums().map(\.albumId), ["s-new"], "被取代的旧 listAlbums 响应不得覆写新版离线相册缓存")
+
+        // 2. 被取消的刷新在返回后也不得写入离线缓存
+        let cancelTask = Task { try await service.listAlbums() }
+        await gateCancel.waitUntilWaiting()
+        cancelTask.cancel()
+        await gateCancel.release()
+        _ = try? await cancelTask.value
+        XCTAssertEqual(try index.listAlbums().map(\.albumId), ["s-new"], "已取消的 listAlbums 任务不得写入离线相册缓存")
+    }
+
     private func findMyAlbumsHeader(in root: Any) -> MyAlbumsSectionHeaderView? {
         if let header = root as? MyAlbumsSectionHeaderView { return header }
         for child in Mirror(reflecting: root).children {
@@ -415,6 +859,14 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         }
         for child in Mirror(reflecting: value).children {
             if viewTreeContainsText(child.value, target) { return true }
+        }
+        return false
+    }
+
+    private func viewTreeContainsType(_ value: Any, prefix: String) -> Bool {
+        if String(describing: type(of: value)).hasPrefix(prefix) { return true }
+        for child in Mirror(reflecting: value).children {
+            if viewTreeContainsType(child.value, prefix: prefix) { return true }
         }
         return false
     }
@@ -493,6 +945,249 @@ private final class StubBatchTimeline: TimelineSource {
         guard let url = urls[item.id] else { throw FakeError.unreachable }
         return url
     }
+}
+
+private actor ConcurrencyProbeGate {
+    private var inFlight = 0
+    private var totalEntered = 0
+    private var maxObserved = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var enterWaiter: (Int, CheckedContinuation<Void, Never>)?
+    private var released = false
+
+    func enter() async {
+        inFlight += 1
+        totalEntered += 1
+        if inFlight > maxObserved { maxObserved = inFlight }
+        if let (target, cont) = enterWaiter, totalEntered >= target {
+            enterWaiter = nil
+            cont.resume()
+        }
+        if !released {
+            await withCheckedContinuation { cont in
+                waiters.append(cont)
+            }
+        }
+        inFlight -= 1
+    }
+
+    func waitUntilEntered(count: Int) async {
+        if totalEntered >= count { return }
+        await withCheckedContinuation { cont in
+            enterWaiter = (count, cont)
+        }
+    }
+
+    func currentInFlight() -> Int {
+        inFlight
+    }
+
+    func currentMaxObserved() -> Int {
+        maxObserved
+    }
+
+    func releaseOne() {
+        guard !waiters.isEmpty else { return }
+        let first = waiters.removeFirst()
+        first.resume()
+    }
+
+    func releaseAll() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for w in pending { w.resume() }
+    }
+}
+
+private final class GatedBatchTimeline: TimelineSource {
+    let urls: [String: URL]
+    let gate: ConcurrencyProbeGate
+    init(urls: [String: URL], gate: ConcurrencyProbeGate) {
+        self.urls = urls
+        self.gate = gate
+    }
+    func page(cursor: String?, reason: TimelinePageReason) async throws -> PPass.TimelinePage { PPass.TimelinePage(items: [], nextCursor: nil) }
+    func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { UIImage() }
+    func cachedOriginal(_ item: TimelineItem) -> URL? { nil }
+    func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
+        await gate.enter()
+        guard let url = urls[item.id] else { throw FakeError.unreachable }
+        return url
+    }
+}
+
+private actor ReverseReleaseGate {
+    private var totalEntered = 0
+    private var enteredIds: Set<String> = []
+    private var releasedIds: Set<String> = []
+    private var releaseAllFlag = false
+    private var waitersById: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var enterWaiter: (Int, CheckedContinuation<Void, Never>)?
+    private var enterIdWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    func enter(id: String) async {
+        totalEntered += 1
+        enteredIds.insert(id)
+        if let (target, cont) = enterWaiter, totalEntered >= target {
+            enterWaiter = nil
+            cont.resume()
+        }
+        if let idWaiters = enterIdWaiters.removeValue(forKey: id) {
+            for w in idWaiters { w.resume() }
+        }
+        if !releaseAllFlag && !releasedIds.contains(id) {
+            await withCheckedContinuation { cont in
+                waitersById[id, default: []].append(cont)
+            }
+        }
+    }
+
+    func waitUntilEntered(count: Int) async {
+        if totalEntered >= count { return }
+        await withCheckedContinuation { cont in
+            enterWaiter = (count, cont)
+        }
+    }
+
+    func waitUntilEntered(id: String) async {
+        if enteredIds.contains(id) { return }
+        await withCheckedContinuation { cont in
+            enterIdWaiters[id, default: []].append(cont)
+        }
+    }
+
+    func release(id: String) {
+        releasedIds.insert(id)
+        let pending = waitersById.removeValue(forKey: id) ?? []
+        for w in pending { w.resume() }
+    }
+
+    func releaseAll() {
+        releaseAllFlag = true
+        let all = waitersById.values.flatMap { $0 }
+        waitersById.removeAll()
+        for w in all { w.resume() }
+    }
+}
+
+private final class PerItemGatedTimeline: TimelineSource {
+    let urls: [String: URL]
+    let gate: ReverseReleaseGate
+    init(urls: [String: URL], gate: ReverseReleaseGate) {
+        self.urls = urls
+        self.gate = gate
+    }
+    func page(cursor: String?, reason: TimelinePageReason) async throws -> PPass.TimelinePage { PPass.TimelinePage(items: [], nextCursor: nil) }
+    func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { UIImage() }
+    func cachedOriginal(_ item: TimelineItem) -> URL? { nil }
+    func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
+        await gate.enter(id: item.id)
+        guard let url = urls[item.id] else { throw FakeError.unreachable }
+        return url
+    }
+}
+
+private actor AsyncSuspensionGate {
+    private var isWaiting = false
+    private var released = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var waitingObserver: CheckedContinuation<Void, Never>?
+
+    func awaitGate() async {
+        if released { return }
+        isWaiting = true
+        if let obs = waitingObserver {
+            waitingObserver = nil
+            obs.resume()
+        }
+        await withCheckedContinuation { cont in
+            waiter = cont
+        }
+    }
+
+    func waitUntilWaiting() async {
+        if isWaiting { return }
+        await withCheckedContinuation { cont in
+            waitingObserver = cont
+        }
+    }
+
+    func release() {
+        released = true
+        let w = waiter
+        waiter = nil
+        w?.resume()
+    }
+}
+
+private final class GatedAlbumService: AlbumService {
+    private let cached: [AlbumSummaryV2]
+    private let remote: [AlbumSummaryV2]
+    private let gate: AsyncSuspensionGate
+
+    init(cached: [AlbumSummaryV2], remote: [AlbumSummaryV2], gate: AsyncSuspensionGate) {
+        self.cached = cached
+        self.remote = remote
+        self.gate = gate
+    }
+
+    func cachedAlbums() -> [AlbumSummaryV2] { cached }
+    func listAlbums() async throws -> [AlbumSummaryV2] {
+        await gate.awaitGate()
+        return remote
+    }
+    func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage {
+        AlbumItemsPage(albumId: albumId, albumsRev: 0, entries: [], nextCursor: nil)
+    }
+    func createSharedAlbum(name: String) async throws -> AlbumSummaryV2 { AlbumSummaryV2(albumId: "new", kind: AlbumKind.shared, name: name) }
+    func renameSharedAlbum(albumId: String, name: String) async throws -> AlbumSummaryV2 { AlbumSummaryV2(albumId: albumId, kind: AlbumKind.shared, name: name) }
+    func deleteSharedAlbum(albumId: String) async throws {}
+    func addItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
+    func removeItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
+}
+
+private final class SequencedDualGateAlbumService: AlbumService {
+    struct Batch {
+        let cached: [AlbumSummaryV2]
+        let remote: [AlbumSummaryV2]
+        let gate: AsyncSuspensionGate
+        let shouldFail: Bool
+    }
+
+    private var cachedIndex = 0
+    private var remoteIndex = 0
+    private let batches: [Batch]
+
+    init(batches: [Batch]) {
+        self.batches = batches
+    }
+
+    func cachedAlbums() -> [AlbumSummaryV2] {
+        let idx = min(cachedIndex, batches.count - 1)
+        cachedIndex += 1
+        return batches[idx].cached
+    }
+
+    func listAlbums() async throws -> [AlbumSummaryV2] {
+        let idx = min(remoteIndex, batches.count - 1)
+        remoteIndex += 1
+        let batch = batches[idx]
+        await batch.gate.awaitGate()
+        if batch.shouldFail {
+            throw FakeError.unreachable
+        }
+        return batch.remote
+    }
+
+    func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage {
+        AlbumItemsPage(albumId: albumId, albumsRev: 0, entries: [], nextCursor: nil)
+    }
+    func createSharedAlbum(name: String) async throws -> AlbumSummaryV2 { AlbumSummaryV2(albumId: "new", kind: AlbumKind.shared, name: name) }
+    func renameSharedAlbum(albumId: String, name: String) async throws -> AlbumSummaryV2 { AlbumSummaryV2(albumId: albumId, kind: AlbumKind.shared, name: name) }
+    func deleteSharedAlbum(albumId: String) async throws {}
+    func addItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
+    func removeItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
 }
 
 private final class StubBatchMediaLibrary: MediaLibrary {

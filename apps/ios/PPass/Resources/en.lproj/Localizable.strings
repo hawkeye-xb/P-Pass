@@ -213,3 +213,8 @@
 "source_unselected" = "Not selected";
 "source_more_actions" = "More actions";
 "albums_mine_readonly_hint" = "Generated automatically from your phone's backup range. Add or remove albums in Backup range.";
+"batch_saving_progress" = "Saving %1$ld/%2$ld";
+"batch_sharing_progress" = "Preparing to share %1$ld/%2$ld";
+"batch_adding_to_album" = "Adding to album…";
+"batch_removing_from_album" = "Removing…";
+"albums_add_photos_all_added" = "All photos are already in this album";

@@ -125,6 +125,13 @@ internal class LoaderTimelineChannel(private val l: TimelineLoader) : TimelineCh
     override fun onAppended(hashes: Set<String>) = l.onTimelineAppended(hashes)
 }
 
+internal enum class AppendPageResult {
+    APPENDED,
+    ALREADY_IN_FLIGHT,
+    STALE_IGNORED,
+    FAILED,
+}
+
 internal class TimelineSubscriptionHolder(
     private val scope: CoroutineScope,
     private val currentPairing: () -> Pairing?,
@@ -142,6 +149,9 @@ internal class TimelineSubscriptionHolder(
         private set
 
     var next by mutableStateOf<String?>(null)
+        private set
+
+    var appendError by mutableStateOf<String?>(null)
         private set
 
     var loading by mutableStateOf(false)
@@ -166,6 +176,9 @@ internal class TimelineSubscriptionHolder(
     private var sessionJob: Job? = null
     private var pollerJob: Job? = null
     private var refreshJob: Job? = null
+    private var inFlightAppendCursor: String? = null
+    private var inFlightAppendVersion: Long = -1L
+    private var snapshotVersion: Long = 0L
     private var active = false
     private var targetPairing: Pairing? = null
     private var channel: TimelineChannel? = null
@@ -261,6 +274,10 @@ internal class TimelineSubscriptionHolder(
                 items = emptyList()
                 albums = OfflineAlbumSnapshot()
                 next = null
+                appendError = null
+                inFlightAppendCursor = null
+                inFlightAppendVersion = -1L
+                snapshotVersion++
                 error = null
                 showingOfflineIndex = false
                 state = SubscriptionSessionState()
@@ -360,8 +377,12 @@ internal class TimelineSubscriptionHolder(
 
     private suspend fun refreshFullPage(ch: TimelineChannel) {
         val page = ch.loadPage(null)
+        snapshotVersion++
+        inFlightAppendCursor = null
+        inFlightAppendVersion = -1L
         items = page.items
         next = page.next
+        appendError = null
         showingOfflineIndex = false
         targetPairing?.daemonNodeId?.let { daemonId ->
             runCatching { offlineIndex?.replaceAssets(daemonId, page.items) }
@@ -377,23 +398,53 @@ internal class TimelineSubscriptionHolder(
         refreshGeneration++
     }
 
-    suspend fun appendNextPage(cursor: String) {
-        val ch = channel ?: run {
-            next = null
-            return
+    suspend fun appendNextPage(
+        cursor: String,
+        expectedVersion: Long? = null,
+    ): AppendPageResult {
+        val capturedVersion = snapshotVersion
+        if (cursor != next || (expectedVersion != null && expectedVersion != capturedVersion)) {
+            return AppendPageResult.STALE_IGNORED
         }
+        if (inFlightAppendCursor == cursor && inFlightAppendVersion == capturedVersion) {
+            return AppendPageResult.ALREADY_IN_FLIGHT
+        }
+        val ch = channel ?: run {
+            appendError = "no active channel"
+            return AppendPageResult.FAILED
+        }
+        inFlightAppendCursor = cursor
+        inFlightAppendVersion = capturedVersion
+        appendError = null
         try {
             val page = ch.loadPage(cursor)
-            items = items + page.items
-            next = page.next
-            targetPairing?.daemonNodeId?.let { daemonId ->
-                runCatching { offlineIndex?.upsertAssets(daemonId, page.items) }
+            if (snapshotVersion != capturedVersion || channel !== ch || next != cursor) {
+                return AppendPageResult.STALE_IGNORED
             }
-            ch.onAppended(page.items.map { it.hash }.toSet())
+            val seen = items.mapTo(HashSet(items.size)) { it.hash }
+            val fresh = page.items.filter { seen.add(it.hash) }
+            if (fresh.isNotEmpty()) {
+                items = items + fresh
+                targetPairing?.daemonNodeId?.let { daemonId ->
+                    runCatching { offlineIndex?.upsertAssets(daemonId, fresh) }
+                }
+                ch.onAppended(fresh.map { it.hash }.toSet())
+            }
+            next = if (page.next == cursor) null else page.next
+            appendError = null
+            return AppendPageResult.APPENDED
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Throwable) {
-            next = null
+        } catch (t: Throwable) {
+            if (snapshotVersion == capturedVersion && channel === ch) {
+                appendError = t.message ?: t::class.simpleName ?: "append failed"
+            }
+            return AppendPageResult.FAILED
+        } finally {
+            if (inFlightAppendCursor == cursor && inFlightAppendVersion == capturedVersion) {
+                inFlightAppendCursor = null
+                inFlightAppendVersion = -1L
+            }
         }
     }
 

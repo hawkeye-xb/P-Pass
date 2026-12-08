@@ -10,6 +10,9 @@ final class LiveAlbumService: AlbumService, @unchecked Sendable {
     private let media: MediaLibrary?
     private let folders: FolderRegistry?
     private let logger: CoreLogger
+    private let listStateLock = NSLock()
+    private var listAlbumsGeneration: UInt64 = 0
+    private let fetchListAlbums: (() async throws -> AlbumListReplyV2)?
 
     init(
         client: @escaping () -> ProtoClient?,
@@ -18,7 +21,8 @@ final class LiveAlbumService: AlbumService, @unchecked Sendable {
         orders: OrderStore? = nil,
         media: MediaLibrary? = nil,
         folders: FolderRegistry? = nil,
-        logger: CoreLogger
+        logger: CoreLogger,
+        fetchListAlbums: (() async throws -> AlbumListReplyV2)? = nil
     ) {
         self.client = client
         self.timeline = timeline
@@ -27,6 +31,7 @@ final class LiveAlbumService: AlbumService, @unchecked Sendable {
         self.media = media
         self.folders = folders
         self.logger = logger
+        self.fetchListAlbums = fetchListAlbums
     }
 
     func cachedAlbums() -> [AlbumSummaryV2] {
@@ -34,9 +39,22 @@ final class LiveAlbumService: AlbumService, @unchecked Sendable {
     }
 
     func listAlbums() async throws -> [AlbumSummaryV2] {
-        guard let client = client() else { throw LiveTimeline.Failure.notPaired }
-        let reply = try await client.call(AlbumMethodsV2.list, AlbumListQueryV2(), as: AlbumListReplyV2.self)
-        if let offlineIndex {
+        let generation: UInt64 = listStateLock.withLock {
+            listAlbumsGeneration &+= 1
+            return listAlbumsGeneration
+        }
+        let reply: AlbumListReplyV2
+        if let fetchListAlbums {
+            reply = try await fetchListAlbums()
+        } else {
+            guard let client = client() else { throw LiveTimeline.Failure.notPaired }
+            reply = try await client.call(AlbumMethodsV2.list, AlbumListQueryV2(), as: AlbumListReplyV2.self)
+        }
+        try Task.checkCancellation()
+        let isLatest: Bool = listStateLock.withLock {
+            generation == listAlbumsGeneration
+        }
+        if isLatest, let offlineIndex {
             let snapshots = reply.albums.map(LiveTimeline.snapshot(from:))
             do { try offlineIndex.replaceAlbums(snapshots, rev: reply.albumsRev) } catch {
                 logger.log("offline-index: replaceAlbums failed: \(error)")
