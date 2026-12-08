@@ -86,6 +86,7 @@ import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -488,10 +489,15 @@ private fun AlbumDetailScreen(
     var showAddPhotosSheet by remember { mutableStateOf(false) }
     var showTargetAlbumPicker by remember { mutableStateOf(false) }
 
+    var activeShareBatchDir by remember(album.albumId) { mutableStateOf<File?>(null) }
+
     val shareLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
-        shareDir(context).listFiles()?.forEach { if (it.isFile) it.delete() }
+        activeShareBatchDir?.let { dir ->
+            deleteBatchDirectoryRecursively(dir)
+            activeShareBatchDir = null
+        }
     }
 
     LaunchedEffect(album.albumId, album.rev, reloadTick, localMirror, holder.items) {
@@ -809,13 +815,27 @@ private fun AlbumDetailScreen(
                                         batchStatus = BatchBusyStatus.Sharing(done, total)
                                     },
                                 )
-                                shareLauncher.launch(
+                                val intent = try {
                                     shareMultipleIntent(
                                         context,
-                                        prepared,
+                                        prepared.items,
                                         context.getString(R.string.share_to),
-                                    ),
-                                )
+                                    )
+                                } catch (t: Throwable) {
+                                    deleteBatchDirectoryRecursively(prepared.batchDir)
+                                    throw t
+                                }
+                                activeShareBatchDir?.let { previous ->
+                                    if (previous != prepared.batchDir) deleteBatchDirectoryRecursively(previous)
+                                }
+                                activeShareBatchDir = prepared.batchDir
+                                try {
+                                    shareLauncher.launch(intent)
+                                } catch (t: Throwable) {
+                                    deleteBatchDirectoryRecursively(prepared.batchDir)
+                                    activeShareBatchDir = null
+                                    throw t
+                                }
                                 multiSelect = multiSelect.clear()
                             } catch (e: CancellationException) {
                                 throw e
@@ -1143,46 +1163,32 @@ private fun AddPhotosToAlbumSheet(
     val initialHashes = remember(album.albumId, initialAlbumItems) {
         initialAlbumItems.mapTo(HashSet(initialAlbumItems.size)) { it.asset.hash }
     }
-    val initialAlreadyComplete = firstPageLoaded &&
-        initialAlbumNextCursor == null &&
-        initialAlbumItems.size.toLong() >= album.itemCount
-    var allExistingHashes by remember(album.albumId, album.rev, initialHashes) {
-        mutableStateOf<Set<String>>(initialHashes)
-    }
-    var loadingExisting by remember(album.albumId, album.rev) {
-        mutableStateOf(!initialAlreadyComplete)
+    val existingSession = remember(album.albumId) {
+        AlbumExistingHashesSession(album.albumId)
     }
     var loadingMore by remember { mutableStateOf(false) }
+    var existingRetryTick by remember(album.albumId) { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(album.albumId, album.rev, firstPageLoaded, initialAlbumNextCursor, loader) {
-        if (initialAlreadyComplete) {
-            allExistingHashes = initialHashes
-            loadingExisting = false
-            return@LaunchedEffect
-        }
+    LaunchedEffect(album.albumId, album.rev, album.itemCount, firstPageLoaded, initialHashes, initialAlbumNextCursor, loader, existingRetryTick) {
         val activeLoader = loader
-        if (activeLoader == null) {
-            loadingExisting = false
-            return@LaunchedEffect
-        }
-        loadingExisting = true
-        try {
-            val collected = collectAllAlbumItemHashes(
-                initialHashes = if (firstPageLoaded) initialHashes else emptySet(),
-                initialNextCursor = if (firstPageLoaded) initialAlbumNextCursor else null,
-                hasInitialPage = firstPageLoaded,
-            ) { cursor ->
-                runCatching { activeLoader.albumItems(album.albumId, cursor = cursor, limit = 200) }.getOrNull()
-            }
-            allExistingHashes = collected
-        } finally {
-            loadingExisting = false
+        existingSession.sync(
+            rev = album.rev,
+            albumItemCount = album.itemCount,
+            initialHashes = initialHashes,
+            initialNextCursor = initialAlbumNextCursor,
+            firstPageLoaded = firstPageLoaded,
+            hasLoader = activeLoader != null,
+            retryTick = existingRetryTick,
+        ) { cursor ->
+            requireNotNull(activeLoader).albumItems(album.albumId, cursor = cursor, limit = 200)
         }
     }
 
-    val available = remember(holder.items, allExistingHashes) {
-        filterAvailableAlbumCandidates(holder.items, allExistingHashes)
+    val existingState = existingSession.state
+    val existingReadyHashes = (existingState as? ExistingAlbumHashesState.Ready)?.hashes.orEmpty()
+    val available = remember(holder.items, existingReadyHashes) {
+        filterAvailableAlbumCandidates(holder.items, existingReadyHashes)
     }
 
     fun triggerLoadMore() {
@@ -1198,9 +1204,14 @@ private fun AddPhotosToAlbumSheet(
         }
     }
 
-    // 若当前已拉到的时间线照片全部都在本相册里，且时间线还有下一页，自动续拉直到出现候选或见底。
-    LaunchedEffect(available.size, holder.next, loadingExisting, loadingMore) {
-        if (!loadingExisting && available.isEmpty() && holder.next != null && !loadingMore) {
+    // 若当前已拉到的时间线照片全部都在本相册里，且时间线还有下一页，自动续拉直到出现候选或见底（失败时暂停自动续拉）。
+    LaunchedEffect(available.size, holder.next, existingState, loadingMore, holder.appendError) {
+        if (existingState is ExistingAlbumHashesState.Ready &&
+            available.isEmpty() &&
+            holder.next != null &&
+            !loadingMore &&
+            holder.appendError == null
+        ) {
             triggerLoadMore()
         }
     }
@@ -1216,13 +1227,14 @@ private fun AddPhotosToAlbumSheet(
     ) {
         AddPhotosToAlbumSheetContent(
             candidates = holder.items,
-            existingHashes = allExistingHashes,
-            loadingExisting = loadingExisting,
+            existingState = existingState,
             loadingMore = loadingMore,
             hasMoreCandidates = holder.next != null,
+            loadMoreFailed = holder.appendError != null,
             localMedia = localMedia,
             localNodeId = localNodeId,
             motionClipResolver = motionClipResolver,
+            onRetryExisting = { existingRetryTick++ },
             onLoadMore = { triggerLoadMore() },
             onDismiss = onDismiss,
             onConfirm = onConfirm,
@@ -1234,21 +1246,30 @@ private fun AddPhotosToAlbumSheet(
 @Composable
 internal fun AddPhotosToAlbumSheetContent(
     candidates: List<AssetMeta>,
-    existingHashes: Set<String>,
-    loadingExisting: Boolean,
+    existingState: ExistingAlbumHashesState,
     loadingMore: Boolean,
     hasMoreCandidates: Boolean,
+    loadMoreFailed: Boolean = false,
     localMedia: LocalFirstLoader<Bitmap>,
     localNodeId: String?,
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
+    onRetryExisting: () -> Unit = {},
     onLoadMore: () -> Unit,
     onDismiss: () -> Unit,
     onConfirm: (List<String>) -> Unit,
 ) {
+    val existingHashes = (existingState as? ExistingAlbumHashesState.Ready)?.hashes.orEmpty()
     val available = remember(candidates, existingHashes) {
         filterAvailableAlbumCandidates(candidates, existingHashes)
     }
     var picked by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(existingState) {
+        if (existingState is ExistingAlbumHashesState.Ready) {
+            val pruned = picked - existingState.hashes
+            if (pruned != picked) picked = pruned
+        }
+    }
+    val canConfirm = existingState is ExistingAlbumHashesState.Ready && picked.isNotEmpty()
 
     Column(
         modifier = Modifier
@@ -1294,14 +1315,14 @@ internal fun AddPhotosToAlbumSheetContent(
                 }
             }
             TextButton(
-                enabled = picked.isNotEmpty(),
+                enabled = canConfirm,
                 onClick = { onConfirm(picked.toList()) },
                 modifier = Modifier.testTag("add_photos_confirm_btn"),
             ) {
                 Text(
                     text = stringResource(R.string.confirm_action),
                     style = MaterialTheme.typography.labelLarge,
-                    color = if (picked.isNotEmpty()) PPColor.Ink else PPColor.Ink40,
+                    color = if (canConfirm) PPColor.Ink else PPColor.Ink40,
                 )
             }
         }
@@ -1311,7 +1332,68 @@ internal fun AddPhotosToAlbumSheetContent(
             contentAlignment = Alignment.Center,
         ) {
             when {
-                loadingExisting || (available.isEmpty() && hasMoreCandidates) -> {
+                existingState is ExistingAlbumHashesState.Loading -> {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp,
+                            color = PPColor.Ink,
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = stringResource(R.string.photos_loading),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink40,
+                        )
+                    }
+                }
+                existingState is ExistingAlbumHashesState.Incomplete -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(horizontal = PPSize.PageGutter),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.albums_op_failed),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink40,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = onRetryExisting,
+                            modifier = Modifier.testTag("add_photos_retry_existing_btn"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.photos_live_retry),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = PPColor.Ink,
+                            )
+                        }
+                    }
+                }
+                available.isEmpty() && hasMoreCandidates && loadMoreFailed -> {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.padding(horizontal = PPSize.PageGutter),
+                    ) {
+                        Text(
+                            text = stringResource(R.string.albums_op_failed),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink40,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = onLoadMore,
+                            modifier = Modifier.testTag("add_photos_retry_more_btn"),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.photos_live_retry),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = PPColor.Ink,
+                            )
+                        }
+                    }
+                }
+                available.isEmpty() && hasMoreCandidates -> {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(24.dp),
@@ -1367,8 +1449,8 @@ internal fun AddPhotosToAlbumSheetContent(
                         }
                         if (hasMoreCandidates) {
                             item(key = "add-photos-pager", span = { GridItemSpan(3) }) {
-                                LaunchedEffect(available.size, hasMoreCandidates, loadingMore) {
-                                    if (!loadingMore) {
+                                LaunchedEffect(available.size, hasMoreCandidates, loadingMore, loadMoreFailed) {
+                                    if (!loadingMore && !loadMoreFailed) {
                                         onLoadMore()
                                     }
                                 }
@@ -1385,6 +1467,17 @@ internal fun AddPhotosToAlbumSheetContent(
                                             strokeWidth = 2.dp,
                                             color = PPColor.Ink,
                                         )
+                                    } else if (loadMoreFailed) {
+                                        TextButton(
+                                            onClick = onLoadMore,
+                                            modifier = Modifier.testTag("add_photos_retry_more_btn"),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.photos_live_retry),
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = PPColor.Ink,
+                                            )
+                                        }
                                     }
                                 }
                             }

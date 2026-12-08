@@ -8,6 +8,8 @@ import android.provider.MediaStore
 import com.hawkeyexb.ppass.backup.SaveResult
 import com.hawkeyexb.ppass.backup.galleryExportDisplayNamePrefix
 import com.hawkeyexb.ppass.backup.isAssetSavedInGallery
+import com.hawkeyexb.ppass.backup.writeLegacyGalleryFileAtomically
+import com.hawkeyexb.ppass.cache.InMemoryOfflineIndexStore
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.TimelinePage
 import com.hawkeyexb.ppass.transport.Pairing
@@ -278,9 +280,9 @@ class AlbumBatchConcurrencyAndDedupTest {
         // 逆序释放以证明输出严格保持原输入顺序
         assets.reversed().forEach { gates.getValue(it.hash).complete(Unit) }
         val prepared = task.await()
-        assertEquals(assets.map { it.hash }, prepared.map { it.second.hash })
+        assertEquals(assets.map { it.hash }, prepared.items.map { it.second.hash })
         assertEquals((1..5).map { it to 5 }, progress.toList())
-        assertTrue("缓存视频必须复制到 shareDir", prepared[1].first.readText() == "video-cache-bytes")
+        assertTrue("缓存视频必须复制到 shareDir", prepared.items[1].first.readText() == "video-cache-bytes")
         assertTrue("原视频缓存必须保留", cachedVideo.isFile)
 
         // 失败/取消时必须清理已创建的分享临时文件
@@ -367,6 +369,292 @@ class AlbumBatchConcurrencyAndDedupTest {
         holder.appendNextPage("c2")
         assertEquals(listOf("h1", "h2", "h3"), holder.items.map { it.hash })
         assertEquals(listOf(null, "c2"), pageCalls)
+        holder.stop()
+    }
+
+    @Test
+    fun legacy_gallery_atomic_write_cleans_temp_on_failure_allows_fallback_and_protects_existing() {
+        val dir = tmp.newFolder("pics-legacy")
+        val name = "P-Pass-abcdef123456.jpg"
+        val target = File(dir, name)
+
+        // 1. 直存读流写到一半抛异常：不得留下残缺 target 或孤立临时文件
+        var threw = false
+        try {
+            writeLegacyGalleryFileAtomically(dir, name) {
+                object : java.io.InputStream() {
+                    private var count = 0
+                    override fun read(): Int {
+                        if (count++ < 4) return 'A'.code
+                        throw IllegalStateException("local uri read interrupted")
+                    }
+                }
+            }
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertFalse("失败写入不得遗留残缺目标文件", target.exists())
+        assertTrue("失败写入必须清理临时文件", dir.listFiles().orEmpty().isEmpty())
+
+        // 2. 紧接回退写入完整原图：必须真正落盘且 alreadyExisted == false
+        val (savedFile, existedAfterFail) = writeLegacyGalleryFileAtomically(dir, name) {
+            "FULL_IMAGE_BYTES".byteInputStream()
+        }
+        assertFalse(existedAfterFail)
+        assertEquals(target, savedFile)
+        assertEquals("FULL_IMAGE_BYTES", target.readText())
+
+        // 3. 真正已存在的完整文件：不得被覆盖且直接返回 alreadyExisted == true
+        val (existingFile, alreadyExisted) = writeLegacyGalleryFileAtomically(dir, name) {
+            error("should not reopen source when full file already exists")
+        }
+        assertTrue(alreadyExisted)
+        assertEquals(target, existingFile)
+        assertEquals("FULL_IMAGE_BYTES", target.readText())
+    }
+
+    @Test
+    fun concurrent_batch_saves_use_isolated_staging_dirs_and_cancel_only_cleans_own_dir() = runTest {
+        val rootShare = tmp.newFolder("share-save-root")
+        val dirA = createBatchSaveStagingDir(rootShare)
+        val dirB = createBatchSaveStagingDir(rootShare)
+        assertTrue("连续两次批量存回必须分配独立暂存子目录", dirA != dirB)
+
+        val a1 = asset(hash = "1".repeat(64))
+        val b1 = asset(hash = "2".repeat(64))
+        val gateAEntered = CompletableDeferred<Unit>()
+        val gateAHold = CompletableDeferred<Unit>()
+        val gateBEntered = CompletableDeferred<Unit>()
+        val gateBHold = CompletableDeferred<Unit>()
+        var fileBAtFetch: File? = null
+
+        val jobA = launch {
+            try {
+                executeBatchSave(
+                    assets = listOf(a1),
+                    localNodeId = me,
+                    stagingDir = dirA,
+                    isAlreadySaved = { false },
+                    resolveLocalUri = { _, _ -> null },
+                    saveLocalUri = { _, _ -> error("unused") },
+                    findCachedVideo = { null },
+                    fetchToTemp = { _, _, dest ->
+                        dest.writeText("temp-A")
+                        gateAEntered.complete(Unit)
+                        gateAHold.await()
+                        dest
+                    },
+                    saveFile = { f, _ -> SaveResult(mockk(relaxed = true), alreadyExisted = false) },
+                )
+            } catch (_: CancellationException) {
+            }
+        }
+        val jobB = async {
+            executeBatchSave(
+                assets = listOf(b1),
+                localNodeId = me,
+                stagingDir = dirB,
+                isAlreadySaved = { false },
+                resolveLocalUri = { _, _ -> null },
+                saveLocalUri = { _, _ -> error("unused") },
+                findCachedVideo = { null },
+                fetchToTemp = { _, _, dest ->
+                    dest.writeText("temp-B")
+                    fileBAtFetch = dest
+                    gateBEntered.complete(Unit)
+                    gateBHold.await()
+                    dest
+                },
+                saveFile = { f, _ ->
+                    assertTrue("B 批暂存文件不得被正在取消的 A 批误删", f.isFile && f.readText() == "temp-B")
+                    SaveResult(mockk(relaxed = true), alreadyExisted = false)
+                },
+            )
+        }
+
+        gateAEntered.await()
+        gateBEntered.await()
+        jobA.cancel()
+        jobA.join()
+        assertFalse("取消 A 批只应清理 A 自己的目录", dirA.exists())
+        assertTrue("B 批暂存文件必须完整保留", fileBAtFetch?.isFile == true)
+
+        gateBHold.complete(Unit)
+        val summaryB = jobB.await()
+        assertEquals(BatchSaveSummary(saved = 1, alreadyExisted = 0, failed = 0), summaryB)
+        assertFalse("B 批完成后应清理自己的独立目录", dirB.exists())
+    }
+
+    @Test
+    fun concurrent_batch_shares_use_isolated_dirs_and_cancel_never_deletes_other_batch_files() = runTest {
+        val rootShare = tmp.newFolder("share-batch-root")
+        val dirA = createBatchShareDir(rootShare)
+        val dirB = createBatchShareDir(rootShare)
+        assertTrue("每次分享必须分配独立子目录", dirA != dirB)
+
+        val a1 = asset(hash = "3".repeat(64))
+        val b1 = asset(hash = "4".repeat(64))
+        val preparedB = executeBatchPrepareShare(
+            assets = listOf(b1),
+            localNodeId = me,
+            shareDirectory = dirB,
+            findCachedVideo = { null },
+            fetchToTemp = { _, _, dest ->
+                dest.writeText("delivered-B")
+                dest
+            },
+        )
+        assertEquals("delivered-B", preparedB.items.single().first.readText())
+
+        // 启动 A 批并在写入后取消，验证只清 dirA、不删 dirB 中已交付文件
+        val gateAEntered = CompletableDeferred<Unit>()
+        val gateAHold = CompletableDeferred<Unit>()
+        val jobA = launch {
+            try {
+                executeBatchPrepareShare(
+                    assets = listOf(a1),
+                    localNodeId = me,
+                    shareDirectory = dirA,
+                    findCachedVideo = { null },
+                    fetchToTemp = { _, _, dest ->
+                        dest.writeText("stale-A")
+                        gateAEntered.complete(Unit)
+                        gateAHold.await()
+                        dest
+                    },
+                )
+            } catch (_: CancellationException) {
+            }
+        }
+        gateAEntered.await()
+        jobA.cancel()
+        jobA.join()
+
+        assertFalse("A 批取消后只应删自己的目录", dirA.exists())
+        assertTrue("B 批已交付的分享文件绝不能被 A 批删除", preparedB.items.single().first.isFile)
+        assertEquals("delivered-B", preparedB.items.single().first.readText())
+
+        // B 批按自己的 batchDir 清理也只删 B 目录
+        deleteBatchDirectoryRecursively(preparedB.batchDir)
+        assertFalse(dirB.exists())
+    }
+
+    @Test
+    fun timeline_holder_stale_append_after_refresh_does_not_overwrite_items_cursor_or_cache() = runTest {
+        val daemonId = "a".repeat(64)
+        val store = InMemoryOfflineIndexStore()
+        val oldAppendEntered = CompletableDeferred<Unit>()
+        val oldAppendRelease = CompletableDeferred<Unit>()
+        val refreshCount = AtomicInteger(0)
+        val appendedNotifications = CopyOnWriteArrayList<Set<String>>()
+
+        val channel = object : TimelineChannel {
+            override val loader: TimelineLoader? = null
+            override suspend fun loadPage(cursor: String?): TimelinePage = when (cursor) {
+                null -> if (refreshCount.getAndIncrement() == 0) {
+                    TimelinePage(items = listOf(asset("h1"), asset("h2")), next = "C_old")
+                } else {
+                    TimelinePage(items = listOf(asset("h_new1"), asset("h_new2")), next = "C_new")
+                }
+                "C_old" -> {
+                    oldAppendEntered.complete(Unit)
+                    oldAppendRelease.await()
+                    TimelinePage(items = listOf(asset("h_stale3")), next = "C_stale")
+                }
+                "C_new" -> TimelinePage(items = listOf(asset("h_fresh3")), next = null)
+                else -> TimelinePage()
+            }
+            override suspend fun subscribe(onConnected: suspend () -> Unit, onInvalidated: suspend () -> Unit) {
+                CompletableDeferred<Unit>().await()
+            }
+            override fun onRefreshed(hashes: Set<String>) {}
+            override fun onAppended(hashes: Set<String>) { appendedNotifications += hashes }
+        }
+
+        val holder = TimelineSubscriptionHolder(
+            scope = backgroundScope,
+            currentPairing = { Pairing(daemonId, "tok", "Mac") },
+            channelFor = { channel },
+            offlineIndex = store,
+        )
+        holder.start()
+        runCurrent()
+        assertEquals(listOf("h1", "h2"), holder.items.map { it.hash })
+        assertEquals("C_old", holder.next)
+
+        // 先发起旧游标 C_old 分页并挂起
+        val staleAppend = async { holder.appendNextPage("C_old") }
+        oldAppendEntered.await()
+
+        // 刷新替换首屏为 C_new
+        holder.refresh()
+        runCurrent()
+        assertEquals(listOf("h_new1", "h_new2"), holder.items.map { it.hash })
+        assertEquals("C_new", holder.next)
+
+        // 放行旧分页响应：必须被忽略，不能污染 items/next/缓存/onAppended
+        oldAppendRelease.complete(Unit)
+        val staleResult = staleAppend.await()
+        assertEquals(AppendPageResult.STALE_IGNORED, staleResult)
+        assertEquals(listOf("h_new1", "h_new2"), holder.items.map { it.hash })
+        assertEquals("C_new", holder.next)
+        assertFalse("h_stale3" in store.loadAssets(daemonId).map { it.hash })
+        assertTrue(appendedNotifications.isEmpty())
+
+        // 未被刷新打断的正常分页应顺利提交
+        val normalResult = holder.appendNextPage("C_new")
+        assertEquals(AppendPageResult.APPENDED, normalResult)
+        assertEquals(listOf("h_new1", "h_new2", "h_fresh3"), holder.items.map { it.hash })
+        assertEquals(null, holder.next)
+        assertTrue("h_fresh3" in store.loadAssets(daemonId).map { it.hash })
+        holder.stop()
+    }
+
+    @Test
+    fun timeline_holder_append_failure_preserves_cursor_sets_error_and_retry_succeeds() = runTest {
+        var failNextC2 = true
+        val channel = object : TimelineChannel {
+            override val loader: TimelineLoader? = null
+            override suspend fun loadPage(cursor: String?): TimelinePage = when (cursor) {
+                null -> TimelinePage(items = listOf(asset("h1"), asset("h2")), next = "c2")
+                "c2" -> {
+                    if (failNextC2) {
+                        failNextC2 = false
+                        throw IllegalStateException("page timeout")
+                    }
+                    TimelinePage(items = listOf(asset("h3")), next = null)
+                }
+                else -> TimelinePage()
+            }
+            override suspend fun subscribe(onConnected: suspend () -> Unit, onInvalidated: suspend () -> Unit) {
+                CompletableDeferred<Unit>().await()
+            }
+            override fun onRefreshed(hashes: Set<String>) {}
+            override fun onAppended(hashes: Set<String>) {}
+        }
+
+        val holder = TimelineSubscriptionHolder(
+            scope = backgroundScope,
+            currentPairing = { Pairing("a".repeat(64), "tok", "Mac") },
+            channelFor = { channel },
+        )
+        holder.start()
+        runCurrent()
+        assertEquals("c2", holder.next)
+
+        // 分页请求失败：保留游标 c2 并暴露 appendError，不能误清空为末页
+        val failRes = holder.appendNextPage("c2")
+        assertEquals(AppendPageResult.FAILED, failRes)
+        assertEquals("c2", holder.next)
+        assertTrue(!holder.appendError.isNullOrBlank())
+
+        // 重试成功后追加数据并清空游标与错误状态
+        val okRes = holder.appendNextPage("c2")
+        assertEquals(AppendPageResult.APPENDED, okRes)
+        assertEquals(listOf("h1", "h2", "h3"), holder.items.map { it.hash })
+        assertEquals(null, holder.next)
+        assertEquals(null, holder.appendError)
         holder.stop()
     }
 }

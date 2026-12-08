@@ -401,6 +401,60 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         XCTAssertEqual(controller.sharedAlbums.map(\.name), ["Fresh Album", "Cached Trip"])
     }
 
+    func testSharedAlbumPickerOlderRefreshDoesNotClearNewerRefreshingState() async throws {
+        let gateA = AsyncSuspensionGate()
+        let gateB = AsyncSuspensionGate()
+        let gateC = AsyncSuspensionGate()
+        let cachedA = [AlbumSummaryV2]()
+        let remoteA = [AlbumSummaryV2(albumId: "stale-a", kind: AlbumKind.shared, ownerDevice: "me", name: "Stale A", updatedAt: 1)]
+        let cachedB = [AlbumSummaryV2]()
+        let remoteB = [AlbumSummaryV2(albumId: "fresh-b", kind: AlbumKind.shared, ownerDevice: "me", name: "Fresh B", updatedAt: 2)]
+        let service = SequencedDualGateAlbumService(
+            batches: [
+                .init(cached: cachedA, remote: remoteA, gate: gateA, shouldFail: false),
+                .init(cached: cachedB, remote: remoteB, gate: gateB, shouldFail: false),
+                .init(cached: cachedB, remote: [], gate: gateC, shouldFail: true),
+            ]
+        )
+        let controller = SharedAlbumPickerController()
+
+        // 1. 打开第 1 代（请求 A 挂起，cache 为空）
+        XCTAssertNil(controller.open(albums: service, localNodeId: "me", isOnline: true))
+        let genA = controller.refreshGeneration
+        XCTAssertTrue(controller.refreshing)
+        await gateA.waitUntilWaiting()
+
+        // 2. 快速关闭并重新打开第 2 代（请求 B 挂起中）
+        controller.dismiss()
+        XCTAssertNil(controller.open(albums: service, localNodeId: "me", isOnline: true))
+        let genB = controller.refreshGeneration
+        XCTAssertTrue(controller.isPresented)
+        XCTAssertTrue(controller.refreshing)
+        await gateB.waitUntilWaiting()
+
+        // 3. 放行旧请求 A 并确定性等待 A 退出（包含其 defer）：绝不可将正在加载的 B 错设为 refreshing = false，也不能覆盖列表
+        await gateA.release()
+        await controller.waitForGeneration(genA)
+        XCTAssertTrue(controller.refreshing, "旧代次刷新结束后不得清除新代次 B 的 refreshing 加载态")
+        XCTAssertTrue(controller.sharedAlbums.isEmpty, "旧代次结果不得覆盖当前代次列表")
+
+        // 4. 放行当前请求 B：正常更新列表并清掉 refreshing
+        await gateB.release()
+        await controller.waitForGeneration(genB)
+        XCTAssertFalse(controller.refreshing)
+        XCTAssertEqual(controller.sharedAlbums.map(\.name), ["Fresh B"])
+
+        // 5. 当前代次请求失败：仍须正常清除 refreshing
+        controller.dismiss()
+        XCTAssertNil(controller.open(albums: service, localNodeId: "me", isOnline: true))
+        let genC = controller.refreshGeneration
+        XCTAssertTrue(controller.refreshing)
+        await gateC.waitUntilWaiting()
+        await gateC.release()
+        await controller.waitForGeneration(genC)
+        XCTAssertFalse(controller.refreshing)
+    }
+
     func testBatchActionBarRendersBusyIndicatorAndBilingualProgressTexts() throws {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
@@ -996,6 +1050,49 @@ private final class GatedAlbumService: AlbumService {
         await gate.awaitGate()
         return remote
     }
+    func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage {
+        AlbumItemsPage(albumId: albumId, albumsRev: 0, entries: [], nextCursor: nil)
+    }
+    func createSharedAlbum(name: String) async throws -> AlbumSummaryV2 { AlbumSummaryV2(albumId: "new", kind: AlbumKind.shared, name: name) }
+    func renameSharedAlbum(albumId: String, name: String) async throws -> AlbumSummaryV2 { AlbumSummaryV2(albumId: albumId, kind: AlbumKind.shared, name: name) }
+    func deleteSharedAlbum(albumId: String) async throws {}
+    func addItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
+    func removeItems(albumId: String, hashes: [String]) async throws -> Int { hashes.count }
+}
+
+private final class SequencedDualGateAlbumService: AlbumService {
+    struct Batch {
+        let cached: [AlbumSummaryV2]
+        let remote: [AlbumSummaryV2]
+        let gate: AsyncSuspensionGate
+        let shouldFail: Bool
+    }
+
+    private var cachedIndex = 0
+    private var remoteIndex = 0
+    private let batches: [Batch]
+
+    init(batches: [Batch]) {
+        self.batches = batches
+    }
+
+    func cachedAlbums() -> [AlbumSummaryV2] {
+        let idx = min(cachedIndex, batches.count - 1)
+        cachedIndex += 1
+        return batches[idx].cached
+    }
+
+    func listAlbums() async throws -> [AlbumSummaryV2] {
+        let idx = min(remoteIndex, batches.count - 1)
+        remoteIndex += 1
+        let batch = batches[idx]
+        await batch.gate.awaitGate()
+        if batch.shouldFail {
+            throw FakeError.unreachable
+        }
+        return batch.remote
+    }
+
     func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage {
         AlbumItemsPage(albumId: albumId, albumsRev: 0, entries: [], nextCursor: nil)
     }

@@ -13,8 +13,11 @@ import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+private val legacyTempSeq = AtomicLong(0L)
 
 data class SaveResult(val uri: Uri, val alreadyExisted: Boolean)
 
@@ -217,13 +220,9 @@ private suspend fun saveStreamToGallery(
                 Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
                 "P-Pass",
             )
-            if (!dir.exists() && !dir.mkdirs()) error("cannot create $dir")
-            val target = File(dir, displayName)
-            if (target.isFile) {
+            val (target, existed) = writeLegacyGalleryFileAtomically(dir, displayName, openSource)
+            if (existed) {
                 return@withContext SaveResult(Uri.fromFile(target), alreadyExisted = true)
-            }
-            openSource().use { i ->
-                target.outputStream().use { o -> i.copyTo(o) }
             }
             MediaScannerConnection.scanFile(
                 context,
@@ -232,6 +231,43 @@ private suspend fun saveStreamToGallery(
                 null,
             )
             SaveResult(Uri.fromFile(target), alreadyExisted = false)
+        }
+    }
+}
+
+internal fun writeLegacyGalleryFileAtomically(
+    dir: File,
+    displayName: String,
+    openSource: () -> java.io.InputStream,
+): Pair<File, Boolean> {
+    if (!dir.exists() && !dir.mkdirs()) error("cannot create $dir")
+    val target = File(dir, displayName)
+    if (target.isFile) {
+        return target to true
+    }
+    val temp = File(dir, ".tmp-$displayName-${System.nanoTime()}-${legacyTempSeq.incrementAndGet()}")
+    var published = false
+    try {
+        openSource().use { i ->
+            temp.outputStream().use { o ->
+                i.copyTo(o)
+                o.fd.sync()
+            }
+        }
+        if (target.isFile) {
+            return target to true
+        }
+        if (!temp.renameTo(target)) {
+            if (target.isFile) {
+                return target to true
+            }
+            error("failed to publish gallery file $target")
+        }
+        published = true
+        return target to false
+    } finally {
+        if (!published) {
+            runCatching { temp.delete() }
         }
     }
 }

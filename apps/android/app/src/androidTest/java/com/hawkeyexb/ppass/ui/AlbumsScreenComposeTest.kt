@@ -206,8 +206,7 @@ class AlbumsScreenComposeTest {
             PPTheme {
                 AddPhotosToAlbumSheetContent(
                     candidates = listOf(existingAsset, portraitVideo, landscapePhoto),
-                    existingHashes = setOf(already250th),
-                    loadingExisting = false,
+                    existingState = ExistingAlbumHashesState.Ready(setOf(already250th)),
                     loadingMore = false,
                     hasMoreCandidates = true,
                     localMedia = stubLocalMedia(),
@@ -229,5 +228,56 @@ class AlbumsScreenComposeTest {
         }
         compose.onAllNodesWithTag("add_photos_pager").assertCountEquals(1)
         assertEquals(1, loadMoreCalls)
+    }
+
+    @Test
+    fun add_photos_sheet_blocks_confirm_on_incomplete_hashes_and_shows_retry_on_load_more_failure() {
+        val candidate = AssetMeta(hash = "cand-1".padEnd(64, 'd'), mediaType = "image/jpeg", width = 1000, height = 1000)
+        var retryExistingCalls = 0
+        var retryMoreCalls = 0
+
+        compose.setContent {
+            PPTheme {
+                AddPhotosToAlbumSheetContent(
+                    candidates = listOf(candidate),
+                    existingState = ExistingAlbumHashesState.Incomplete(
+                        partialHashes = emptySet(),
+                        reason = AlbumHashesIncompleteReason.FETCH_FAILED,
+                    ),
+                    loadingMore = false,
+                    hasMoreCandidates = false,
+                    localMedia = stubLocalMedia(),
+                    localNodeId = null,
+                    onRetryExisting = { retryExistingCalls++ },
+                    onLoadMore = {},
+                    onDismiss = {},
+                    onConfirm = {},
+                )
+            }
+        }
+        compose.onNodeWithTag("add_photos_confirm_btn").assertIsNotEnabled()
+        compose.onNodeWithTag("add_photos_retry_existing_btn").performClick()
+        assertEquals(1, retryExistingCalls)
+
+        compose.setContent {
+            PPTheme {
+                AddPhotosToAlbumSheetContent(
+                    candidates = listOf(candidate),
+                    existingState = ExistingAlbumHashesState.Ready(setOf(candidate.hash)),
+                    loadingMore = false,
+                    hasMoreCandidates = true,
+                    loadMoreFailed = true,
+                    localMedia = stubLocalMedia(),
+                    localNodeId = null,
+                    onLoadMore = { retryMoreCalls++ },
+                    onDismiss = {},
+                    onConfirm = {},
+                )
+            }
+        }
+        compose.onAllNodesWithText(ctx.getString(R.string.albums_add_photos_all_added)).assertCountEquals(0)
+        assertEquals(0, retryMoreCalls)
+        compose.onNodeWithTag("add_photos_retry_more_btn").performClick()
+        assertEquals(1, retryMoreCalls)
     }
 }

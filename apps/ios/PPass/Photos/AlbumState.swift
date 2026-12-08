@@ -267,6 +267,8 @@ final class SharedAlbumPickerController: ObservableObject {
     @Published private(set) var refreshing = false
 
     private var refreshTask: Task<Void, Never>?
+    private(set) var refreshGeneration: UInt64 = 0
+    private var tasksByGeneration: [UInt64: Task<Void, Never>] = [:]
 
     @discardableResult
     func open(albums: AlbumService, localNodeId: String?, isOnline: Bool) -> String? {
@@ -274,19 +276,32 @@ final class SharedAlbumPickerController: ObservableObject {
             return L.s("albums_offline_write_blocked")
         }
         refreshTask?.cancel()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         let cached = albums.cachedAlbums()
         sharedAlbums = AlbumProjection.partitionAlbums(cached, localNodeId: localNodeId).shared
         isPresented = true
         refreshing = true
-        refreshTask = Task { [weak self] in
-            defer { self?.refreshing = false }
+        let task = Task { [weak self] in
+            defer {
+                if let self {
+                    if self.refreshGeneration == generation {
+                        self.refreshing = false
+                    }
+                    self.tasksByGeneration[generation] = nil
+                }
+            }
             guard let fresh = try? await albums.listAlbums(), !Task.isCancelled else { return }
-            self?.sharedAlbums = AlbumProjection.partitionAlbums(fresh, localNodeId: localNodeId).shared
+            guard let self, self.refreshGeneration == generation else { return }
+            self.sharedAlbums = AlbumProjection.partitionAlbums(fresh, localNodeId: localNodeId).shared
         }
+        refreshTask = task
+        tasksByGeneration[generation] = task
         return nil
     }
 
     func dismiss() {
+        refreshGeneration &+= 1
         refreshTask?.cancel()
         refreshTask = nil
         isPresented = false
@@ -295,5 +310,9 @@ final class SharedAlbumPickerController: ObservableObject {
 
     func waitForRefresh() async {
         await refreshTask?.value
+    }
+
+    func waitForGeneration(_ generation: UInt64) async {
+        await tasksByGeneration[generation]?.value
     }
 }

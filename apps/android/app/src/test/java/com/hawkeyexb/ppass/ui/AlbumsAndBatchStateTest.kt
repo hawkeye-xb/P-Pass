@@ -26,7 +26,12 @@ import com.hawkeyexb.ppass.proto.FlowFetchRequest
 import com.hawkeyexb.ppass.proto.ProtoJson
 import com.hawkeyexb.ppass.transport.readSubscriptionFrames
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -748,7 +753,7 @@ class AlbumsAndBatchStateTest {
         val page3 = (401..450).map { idx -> AlbumItemMeta(asset = AssetMeta(hash = "h-$idx")) }
         val fetchedCursors = mutableListOf<String?>()
 
-        val allExisting = collectAllAlbumItemHashes(
+        val allExistingResult = collectAllAlbumItemHashes(
             initialHashes = page1.map { it.asset.hash }.toSet(),
             initialNextCursor = "c2",
             hasInitialPage = true,
@@ -760,6 +765,8 @@ class AlbumsAndBatchStateTest {
                 else -> error("unexpected cursor: $cursor")
             }
         }
+        assertTrue(allExistingResult.complete)
+        val allExisting = allExistingResult.hashes
         assertEquals(listOf("c2", "c3"), fetchedCursors)
         assertEquals(450, allExisting.size)
         assertTrue("h-250" in allExisting)
@@ -787,16 +794,145 @@ class AlbumsAndBatchStateTest {
             null
         }
         assertEquals(0, rpcCalls)
-        assertEquals(setOf("h-1", "h-2"), alreadyComplete)
+        assertTrue(alreadyComplete.complete)
+        assertEquals(setOf("h-1", "h-2"), alreadyComplete.hashes)
 
-        // 游标自环保护（若服务端返回相同游标必须终止不死循环）
+        // 游标自环保护（若服务端返回相同游标必须终止不死循环，并标记为不完整）
         var loopCalls = 0
-        val cycleSafe = collectAllAlbumItemHashes { cursor ->
+        val cycleSafe = collectAllAlbumItemHashes { _ ->
             loopCalls++
             AlbumItemsReply(albumId = "s1", items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-loop-$loopCalls"))), next = "same")
         }
         assertEquals(2, loopCalls)
-        assertEquals(setOf("h-loop-1", "h-loop-2"), cycleSafe)
+        assertEquals(setOf("h-loop-1", "h-loop-2"), cycleSafe.hashes)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun existing_album_hashes_revalidates_completeness_when_first_page_changes_with_same_cursor() = runTest {
+        val page1V1 = (1..200).map { "h-$it" }.toSet()
+        val page2 = (201..250).map { AlbumItemMeta(asset = AssetMeta(hash = "h-$it")) }
+        val session = AlbumExistingHashesSession("s1")
+
+        // 首轮完整补齐第 2 页
+        var fetchCalls = 0
+        session.sync(
+            rev = 1L,
+            albumItemCount = 250L,
+            initialHashes = page1V1,
+            initialNextCursor = "c2",
+            firstPageLoaded = true,
+            hasLoader = true,
+        ) { cursor ->
+            fetchCalls++
+            assertEquals("c2", cursor)
+            AlbumItemsReply(albumId = "s1", items = page2, next = null)
+        }
+        val firstReady = session.state as ExistingAlbumHashesState.Ready
+        assertEquals(250, firstReady.hashes.size)
+        assertTrue("h-250" in firstReady.hashes)
+        assertEquals(1, fetchCalls)
+
+        // 首屏变化（h-1 换为 h-new-top，第 200 张未变且游标仍为 "c2"、rev 未变）
+        // 在补齐完成前不得降级为 Ready(仅首屏)，补齐完成后必须同时保留 h-new-top 与 h-250
+        val page1V2 = ((2..200).map { "h-$it" } + "h-new-top").toSet()
+        val page2Entered = CompletableDeferred<Unit>()
+        val page2Release = CompletableDeferred<Unit>()
+        val job = async {
+            session.sync(
+                rev = 1L,
+                albumItemCount = 250L,
+                initialHashes = page1V2,
+                initialNextCursor = "c2",
+                firstPageLoaded = true,
+                hasLoader = true,
+            ) { cursor ->
+                fetchCalls++
+                assertEquals("c2", cursor)
+                page2Entered.complete(Unit)
+                page2Release.await()
+                AlbumItemsReply(albumId = "s1", items = page2, next = null)
+            }
+        }
+
+        runCurrent()
+        assertTrue("首屏变化后必须重新进入第 2 页补齐请求，不能跳过补齐", page2Entered.isCompleted)
+        assertEquals(ExistingAlbumHashesState.Loading, session.state)
+        page2Release.complete(Unit)
+        job.await()
+
+        val secondReady = session.state as ExistingAlbumHashesState.Ready
+        assertEquals(250, secondReady.hashes.size)
+        assertTrue("h-new-top" in secondReady.hashes)
+        assertTrue("h-250" in secondReady.hashes)
+        assertFalse("h-1" in secondReady.hashes)
+        assertEquals(2, fetchCalls)
+    }
+
+    @Test
+    fun collect_all_album_item_hashes_marks_incomplete_on_failure_dup_cursor_max_pages_and_propagates_cancel() = runBlocking {
+        // 1. 第 2 页请求失败/超时 → 必须返回 complete = false，且 session 处于 Incomplete 供重试
+        val failed = collectAllAlbumItemHashes(
+            initialHashes = setOf("h-1"),
+            initialNextCursor = "c2",
+            hasInitialPage = true,
+        ) { _ ->
+            throw IllegalStateException("timeout")
+        }
+        assertFalse(failed.complete)
+        assertEquals(AlbumHashesIncompleteReason.FETCH_FAILED, failed.incompleteReason)
+        assertEquals(setOf("h-1"), failed.hashes)
+
+        val session = AlbumExistingHashesSession("s1")
+        session.sync(
+            rev = 1L,
+            albumItemCount = 250L,
+            initialHashes = setOf("h-1"),
+            initialNextCursor = "c2",
+            firstPageLoaded = true,
+            hasLoader = true,
+            retryTick = 0,
+        ) { _ -> null }
+        assertTrue(session.state is ExistingAlbumHashesState.Incomplete)
+
+        // 重试成功后恢复 Ready
+        session.sync(
+            rev = 1L,
+            albumItemCount = 2L,
+            initialHashes = setOf("h-1"),
+            initialNextCursor = "c2",
+            firstPageLoaded = true,
+            hasLoader = true,
+            retryTick = 1,
+        ) { _ ->
+            AlbumItemsReply(albumId = "s1", items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-250"))), next = null)
+        }
+        assertEquals(ExistingAlbumHashesState.Ready(setOf("h-1", "h-250")), session.state)
+
+        // 2. 重复游标 → complete = false (DUPLICATE_CURSOR)
+        val dup = collectAllAlbumItemHashes { _ ->
+            AlbumItemsReply(albumId = "s1", items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-dup"))), next = "same")
+        }
+        assertFalse(dup.complete)
+        assertEquals(AlbumHashesIncompleteReason.DUPLICATE_CURSOR, dup.incompleteReason)
+
+        // 3. 超过 maxPages 且游标未归 null → complete = false (MAX_PAGES_REACHED)
+        var n = 0
+        val capped = collectAllAlbumItemHashes(maxPages = 2) { _ ->
+            n++
+            AlbumItemsReply(albumId = "s1", items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-$n"))), next = "c-$n")
+        }
+        assertFalse(capped.complete)
+        assertEquals(AlbumHashesIncompleteReason.MAX_PAGES_REACHED, capped.incompleteReason)
+
+        // 4. CancellationException 必须向上传播，绝不吞成不完整或已完成
+        var cancelPropagated = false
+        try {
+            collectAllAlbumItemHashes { _ -> throw CancellationException("cancelled") }
+        } catch (_: CancellationException) {
+            cancelPropagated = true
+        }
+        assertTrue(cancelPropagated)
     }
 
     private fun repoRoot(): File {

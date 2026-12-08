@@ -452,10 +452,14 @@ internal fun PhotosScreen(
     val sharedAlbums = remember(holder.albums, localNodeId) {
         partitionAlbums(holder.albums.albums, localNodeId).shared
     }
+    var activeShareBatchDir by remember { mutableStateOf<java.io.File?>(null) }
     val batchShareLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
-        shareDir(context).listFiles()?.forEach { if (it.isFile) it.delete() }
+        activeShareBatchDir?.let { dir ->
+            deleteBatchDirectoryRecursively(dir)
+            activeShareBatchDir = null
+        }
     }
     val updateViewer: (MediaViewerSession?) -> Unit = { next ->
         val resolved = if (loader != null) next else null
@@ -734,8 +738,10 @@ internal fun PhotosScreen(
                 }
                 if (next != null) {
                     item(key = "pager") {
-                        LaunchedEffect(next) {
-                            next?.let { holder.appendNextPage(it) }
+                        LaunchedEffect(next, holder.appendError) {
+                            if (holder.appendError == null) {
+                                next?.let { holder.appendNextPage(it) }
+                            }
                         }
                     }
                 }
@@ -791,13 +797,27 @@ internal fun PhotosScreen(
                                     batchStatus = BatchBusyStatus.Sharing(done, total)
                                 },
                             )
-                            batchShareLauncher.launch(
+                            val intent = try {
                                 shareMultipleIntent(
                                     context,
-                                    prepared,
+                                    prepared.items,
                                     context.getString(R.string.share_to),
-                                ),
-                            )
+                                )
+                            } catch (t: Throwable) {
+                                deleteBatchDirectoryRecursively(prepared.batchDir)
+                                throw t
+                            }
+                            activeShareBatchDir?.let { previous ->
+                                if (previous != prepared.batchDir) deleteBatchDirectoryRecursively(previous)
+                            }
+                            activeShareBatchDir = prepared.batchDir
+                            try {
+                                batchShareLauncher.launch(intent)
+                            } catch (t: Throwable) {
+                                deleteBatchDirectoryRecursively(prepared.batchDir)
+                                activeShareBatchDir = null
+                                throw t
+                            }
                             multiSelect = multiSelect.clear()
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e

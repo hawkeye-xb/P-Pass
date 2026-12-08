@@ -319,6 +319,8 @@ class DisconnectStateManifestTest {
             "#719 更新下载产物（cacheDir/update/<身份>/），系统可随时清，不是持久状态；生命周期由更新线自己管",
         "com.hawkeyexb.ppass.backup.folder.FileFolderTree" to
             "#1762：JVM 测试用的树访问实现——构造参数里的 File 是被枚举的临时目录（源目录，不是 App 状态）；持久化全部在 FolderRegistry",
+        "com.hawkeyexb.ppass.ui.PreparedBatchShare" to
+            "#2310 批量分享单次临时目录句柄（cacheDir/share/batch-share-*，已在 SHARE_CACHE 登记），分享结束/失败/取消即删，不是持久状态",
     )
 
     private data class ClassInfo(val name: String, val superName: String?, val initDescriptors: List<String>, val utf8: Set<String>)

@@ -1,12 +1,16 @@
 package com.hawkeyexb.ppass.ui
 
 import androidx.annotation.StringRes
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumItemsReply
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
+import kotlinx.coroutines.CancellationException
 
 /**
  * 公共相册 / 我的相册的纯函数业务模型（权限投影、离线只读闸门、分区排序与多选状态）。
@@ -360,6 +364,27 @@ internal fun formatBatchBusyStatus(
     BatchBusyStatus.RemovingFromAlbum -> resolve(R.string.batch_removing_from_album, emptyArray())
 }
 
+internal enum class AlbumHashesIncompleteReason {
+    FETCH_FAILED,
+    DUPLICATE_CURSOR,
+    MAX_PAGES_REACHED,
+}
+
+internal data class AlbumHashesCollectionResult(
+    val hashes: Set<String>,
+    val complete: Boolean,
+    val incompleteReason: AlbumHashesIncompleteReason? = null,
+)
+
+internal sealed interface ExistingAlbumHashesState {
+    data object Loading : ExistingAlbumHashesState
+    data class Ready(val hashes: Set<String>) : ExistingAlbumHashesState
+    data class Incomplete(
+        val partialHashes: Set<String>,
+        val reason: AlbumHashesIncompleteReason,
+    ) : ExistingAlbumHashesState
+}
+
 /**
  * INV-6：分页拉全当前相册已存在的全部照片 hash（不受详情页首屏 limit=200 截断限制），
  * 若首屏已一次性返回全部且 next == null，直接零额外 RPC 复用。
@@ -370,24 +395,119 @@ internal suspend fun collectAllAlbumItemHashes(
     hasInitialPage: Boolean = false,
     maxPages: Int = 500,
     fetchPage: suspend (cursor: String?) -> AlbumItemsReply?,
-): Set<String> {
+): AlbumHashesCollectionResult {
     val hashes = LinkedHashSet(initialHashes)
     if (hasInitialPage && initialNextCursor.isNullOrBlank()) {
-        return hashes
+        return AlbumHashesCollectionResult(hashes = hashes, complete = true)
     }
     val seenCursors = HashSet<String>()
     var cursor: String? = if (hasInitialPage) initialNextCursor else null
     var pages = 0
     while (pages < maxPages) {
-        if (cursor != null && !seenCursors.add(cursor)) break
-        val reply = fetchPage(cursor) ?: break
+        if (cursor != null && !seenCursors.add(cursor)) {
+            return AlbumHashesCollectionResult(
+                hashes = hashes,
+                complete = false,
+                incompleteReason = AlbumHashesIncompleteReason.DUPLICATE_CURSOR,
+            )
+        }
+        val reply = try {
+            fetchPage(cursor)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return AlbumHashesCollectionResult(
+                hashes = hashes,
+                complete = false,
+                incompleteReason = AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+        } ?: return AlbumHashesCollectionResult(
+            hashes = hashes,
+            complete = false,
+            incompleteReason = AlbumHashesIncompleteReason.FETCH_FAILED,
+        )
         pages++
         for (item in reply.items) {
             hashes.add(item.asset.hash)
         }
-        cursor = reply.next?.takeIf { it.isNotBlank() } ?: break
+        val nextCursor = reply.next?.takeIf { it.isNotBlank() }
+        if (nextCursor == null) {
+            return AlbumHashesCollectionResult(hashes = hashes, complete = true)
+        }
+        cursor = nextCursor
     }
-    return hashes
+    return AlbumHashesCollectionResult(
+        hashes = hashes,
+        complete = false,
+        incompleteReason = AlbumHashesIncompleteReason.MAX_PAGES_REACHED,
+    )
+}
+
+internal class AlbumExistingHashesSession(private val albumId: String) {
+    var state by mutableStateOf<ExistingAlbumHashesState>(ExistingAlbumHashesState.Loading)
+        private set
+
+    private var lastSyncedKey: List<Any?>? = null
+
+    suspend fun sync(
+        rev: Long,
+        albumItemCount: Long,
+        initialHashes: Set<String>,
+        initialNextCursor: String?,
+        firstPageLoaded: Boolean,
+        hasLoader: Boolean,
+        retryTick: Int = 0,
+        maxPages: Int = 500,
+        fetchPage: suspend (cursor: String?) -> AlbumItemsReply?,
+    ) {
+        val snapshotKey = listOf(
+            albumId,
+            rev,
+            albumItemCount,
+            firstPageLoaded,
+            initialHashes,
+            initialNextCursor,
+            hasLoader,
+            retryTick,
+        )
+        if (lastSyncedKey == snapshotKey && state is ExistingAlbumHashesState.Ready) {
+            return
+        }
+        val initialComplete = firstPageLoaded &&
+            initialNextCursor.isNullOrBlank() &&
+            initialHashes.size.toLong() >= albumItemCount
+        if (initialComplete) {
+            lastSyncedKey = snapshotKey
+            state = ExistingAlbumHashesState.Ready(initialHashes)
+            return
+        }
+        if (!hasLoader) {
+            lastSyncedKey = snapshotKey
+            state = ExistingAlbumHashesState.Incomplete(
+                partialHashes = initialHashes,
+                reason = AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+            return
+        }
+        state = ExistingAlbumHashesState.Loading
+        val canResumeFromPage1 = firstPageLoaded && !initialNextCursor.isNullOrBlank()
+        val res = collectAllAlbumItemHashes(
+            initialHashes = if (canResumeFromPage1) initialHashes else emptySet(),
+            initialNextCursor = if (canResumeFromPage1) initialNextCursor else null,
+            hasInitialPage = canResumeFromPage1,
+            maxPages = maxPages,
+            fetchPage = fetchPage,
+        )
+        lastSyncedKey = snapshotKey
+        state = if (res.complete) {
+            ExistingAlbumHashesState.Ready(res.hashes)
+        } else {
+            ExistingAlbumHashesState.Incomplete(
+                partialHashes = res.hashes,
+                reason = res.incompleteReason ?: AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+        }
+    }
 }
 
 /** INV-6：从图库候选中过滤已在本相册内的照片并按 hash 保序去重。 */

@@ -53,6 +53,7 @@ import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -427,10 +428,7 @@ internal suspend fun executeBatchSave(
             }.awaitAll()
         }
     } finally {
-        runCatching {
-            stagingDir.listFiles()?.forEach { it.delete() }
-            stagingDir.delete()
-        }
+        deleteBatchDirectoryRecursively(stagingDir)
     }
     var saved = 0
     var existing = 0
@@ -445,6 +443,23 @@ internal suspend fun executeBatchSave(
     return BatchSaveSummary(saved = saved, alreadyExisted = existing, failed = failed)
 }
 
+private val batchDirSeq = AtomicLong(0L)
+
+internal fun createBatchSaveStagingDir(rootShareDir: File): File =
+    File(rootShareDir, "batch-save-${System.nanoTime()}-${batchDirSeq.incrementAndGet()}")
+
+internal fun createBatchShareDir(rootShareDir: File): File =
+    File(rootShareDir, "batch-share-${System.nanoTime()}-${batchDirSeq.incrementAndGet()}")
+
+internal fun deleteBatchDirectoryRecursively(dir: File) {
+    runCatching { dir.deleteRecursively() }
+}
+
+internal data class PreparedBatchShare(
+    val batchDir: File,
+    val items: List<Pair<File, AssetMeta>>,
+)
+
 /** 批量存回系统相册的执行器（3 路受限并发、MediaStore 预判重、本机直存、已完整缓存视频复用）。 */
 internal suspend fun runBatchSaveToGallery(
     context: Context,
@@ -453,7 +468,7 @@ internal suspend fun runBatchSaveToGallery(
     localNodeId: String?,
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
 ): BatchSaveSummary {
-    val stagingDir = File(shareDir(context), "batch-save")
+    val stagingDir = createBatchSaveStagingDir(shareDir(context))
     return executeBatchSave(
         assets = assets,
         localNodeId = localNodeId,
@@ -489,16 +504,18 @@ internal suspend fun executeBatchPrepareShare(
     findCachedVideo: (AssetMeta) -> File?,
     fetchToTemp: suspend (AssetMeta, Boolean, File) -> File,
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
-): List<Pair<File, AssetMeta>> {
+): PreparedBatchShare {
     shareDirectory.mkdirs()
-    shareDirectory.listFiles()?.forEach { if (it.isFile) it.delete() }
-    if (assets.isEmpty()) return emptyList()
+    if (assets.isEmpty()) {
+        deleteBatchDirectoryRecursively(shareDirectory)
+        return PreparedBatchShare(batchDir = shareDirectory, items = emptyList())
+    }
     val total = assets.size
     val completed = AtomicInteger(0)
     val semaphore = Semaphore(maxConcurrency.coerceAtLeast(1))
     val createdFiles = Collections.synchronizedList(ArrayList<File>(total))
     return try {
-        coroutineScope {
+        val items = coroutineScope {
             assets.mapIndexed { index, asset ->
                 async {
                     semaphore.withPermit {
@@ -528,12 +545,14 @@ internal suspend fun executeBatchPrepareShare(
                 }
             }.awaitAll()
         }
+        PreparedBatchShare(batchDir = shareDirectory, items = items)
     } catch (t: Throwable) {
         synchronized(createdFiles) {
             for (file in createdFiles) {
                 runCatching { file.delete() }
             }
         }
+        deleteBatchDirectoryRecursively(shareDirectory)
         throw t
     }
 }
@@ -545,8 +564,8 @@ internal suspend fun prepareBatchShareFiles(
     assets: List<AssetMeta>,
     localNodeId: String?,
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
-): List<Pair<File, AssetMeta>> {
-    val dir = shareDir(context)
+): PreparedBatchShare {
+    val dir = createBatchShareDir(shareDir(context))
     return executeBatchPrepareShare(
         assets = assets,
         localNodeId = localNodeId,
