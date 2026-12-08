@@ -39,6 +39,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-12-02 | [0.13.1 纯局域网底座（mDNS + 直连 IP 兜底）与地区默认传输模式分流](2026-12-02-lan-only-foundation-and-region-defaults.md) | 提议 |
 | 2026-12-03 | [0.13 M2.5 视频边下边播、三桶缓存补齐与统一动态照片技术方案](2026-12-03-m25-video-streaming-and-motion-photos.md) | 已采纳 |
 | 2026-12-04 | [Release 发版前验证门禁改为严格白名单 fail-closed，且 TestFlight 不得绕过草稿门禁](2026-12-04-release-verify-gate-fail-closed.md) | 已采纳 |
+| 2026-12-08 | [0.13.2 核心传输底座（iroh 1.6.0、#1180 短窗换端）与 Android MediaStore 限条查询（#2318）](2026-12-08-0132-core-transport-and-mediastore-limit.md) | 已采纳 |
 
 ## 写法
 
