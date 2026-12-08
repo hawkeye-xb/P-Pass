@@ -26,6 +26,8 @@ public actor FlowEngine {
     private let monotonic: @Sendable () -> Int64
     /// 每轮结束后（审计 outbox 冲刷等）。
     private let afterCycle: @Sendable () async -> Void
+    /// 单张主图落库 `CONFIRMED` 后的同轮紧跟钩子（#2307：如 iOS Live Photo 配对 `.MOV` 随主流程直传；为 nil 时不触发）。
+    private let onOrderConfirmed: (@Sendable (ConfirmedPrimaryItem) async -> Void)?
     /// 桌面宣布了新的配对代号（同一台桌面重新配对）：持久化它。
     private let onPairingIdAdvertised: @Sendable (String) -> Void
     /// 视图变化的出口（UI 投影订阅它）。
@@ -101,6 +103,7 @@ public actor FlowEngine {
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         monotonic: @escaping @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
         afterCycle: @escaping @Sendable () async -> Void,
+        onOrderConfirmed: (@Sendable (ConfirmedPrimaryItem) async -> Void)? = nil,
         onPairingIdAdvertised: @escaping @Sendable (String) -> Void,
         onView: @escaping @Sendable (EngineView) -> Void = { _ in },
         picked: PickedStore? = nil,
@@ -124,6 +127,7 @@ public actor FlowEngine {
         self.clock = clock
         self.monotonic = monotonic
         self.afterCycle = afterCycle
+        self.onOrderConfirmed = onOrderConfirmed
         self.onPairingIdAdvertised = onPairingIdAdvertised
         self.onView = onView
         self.picked = picked
@@ -1308,8 +1312,9 @@ public actor FlowEngine {
 
     private func deliverAndCommitBody(_ order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
         let request = DeliveryRequest(orderId: order.id, pairingId: pairingId, contentHash: hash, details: details)
+        let sent = SentBytes()
         setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
-        let attempt = try await deliverWithRetries(request, round: round)
+        let attempt = try await deliverWithRetries(request, round: round, observed: sent)
         let outcome: DeliveryOutcome
         switch attempt {
         case let .outcome(value): outcome = value
@@ -1335,9 +1340,26 @@ public actor FlowEngine {
                     importer.release(hash)
                     onSettled()
                     recovered("a photo was confirmed")
+                    bump()
+                    if let onOrderConfirmed {
+                        await onOrderConfirmed(
+                            ConfirmedPrimaryItem(
+                                orderId: order.id,
+                                mediaId: order.mediaId,
+                                sourceVersion: order.sourceVersion,
+                                bucketId: order.bucketId,
+                                primaryHash: hash,
+                                captureAtMs: details.captureAtMs,
+                                pairingId: pairingId,
+                                alreadyOnDesktop: sent.max == 0,
+                                allowsVideo: !lease.photosOnly
+                            )
+                        )
+                    }
+                } else {
+                    bump()
                 }
             }
-            bump()
             return .next
         case .sourceMissing:
             // 原图在供数期间被删 / 被改：源已删，不计失败；丢弃桌面半截、放掉导入。

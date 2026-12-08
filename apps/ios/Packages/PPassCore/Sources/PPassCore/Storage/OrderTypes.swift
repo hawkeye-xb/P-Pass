@@ -193,6 +193,14 @@ public enum CompanionOrderState: String, CaseIterable, Codable, Sendable {
     public static let open: Set<CompanionOrderState> = Set(allCases.filter(\.isOpen))
 }
 
+/// Live Photo 配对视频（MOV）补传订单来源（#2307）：
+/// - `live`：主流程新拍增量，高优紧跟主图直传，不受 `batchSize = 8` 与老图强制仅 Wi-Fi 约束；
+/// - `backfill`：存量历史老图低扰回填，仅在主流程与 `live` 队列均空闲时按新→旧、每批 8 张、强制仅 Wi-Fi 执行。
+public enum CompanionOrderOrigin: String, CaseIterable, Codable, Sendable {
+    case live = "live"
+    case backfill = "backfill"
+}
+
 /// 一条 Live Photo 配对视频补传订单。按 `(mediaId, primaryHash)` 唯一标识一次主图快照的伴随补传。
 public struct CompanionOrder: Equatable, Sendable {
     public let id: Int64
@@ -205,6 +213,7 @@ public struct CompanionOrder: Equatable, Sendable {
     public let pairingId: String
     public let createdAtMs: Int64
     public let updatedAtMs: Int64
+    public let origin: CompanionOrderOrigin
 
     public init(
         id: Int64,
@@ -215,7 +224,8 @@ public struct CompanionOrder: Equatable, Sendable {
         attempts: Int,
         pairingId: String,
         createdAtMs: Int64,
-        updatedAtMs: Int64
+        updatedAtMs: Int64,
+        origin: CompanionOrderOrigin = .backfill
     ) {
         self.id = id
         self.mediaId = mediaId
@@ -226,6 +236,7 @@ public struct CompanionOrder: Equatable, Sendable {
         self.pairingId = pairingId
         self.createdAtMs = createdAtMs
         self.updatedAtMs = updatedAtMs
+        self.origin = origin
     }
 }
 
@@ -236,13 +247,15 @@ public struct NewCompanionOrder: Equatable, Sendable {
     public let companionHash: String?
     public let state: CompanionOrderState
     public let pairingId: String
+    public let origin: CompanionOrderOrigin
 
     public init(
         mediaId: String,
         primaryHash: String,
         companionHash: String? = nil,
         state: CompanionOrderState = .pending,
-        pairingId: String = ""
+        pairingId: String = "",
+        origin: CompanionOrderOrigin = .backfill
     ) {
         precondition(!mediaId.isEmpty, "mediaId must not be empty")
         precondition(!primaryHash.isBlank, "primaryHash must not be blank")
@@ -252,5 +265,6 @@ public struct NewCompanionOrder: Equatable, Sendable {
         self.companionHash = companionHash
         self.state = state
         self.pairingId = pairingId
+        self.origin = origin
     }
 }

@@ -110,13 +110,13 @@ final class CompanionOrderStoreTests: XCTestCase {
         XCTAssertEqual(try store.companionOrder(a.id)?.attempts, 0)
         XCTAssertEqual(try store.companionOrder(a.id)?.updatedAtMs, 1_000)
 
-        // 分页读取待补传队列（只包含 pending）。
-        XCTAssertEqual(try store.pendingCompanionOrders(limit: 2).map(\.id), [a.id, b.id])
-        XCTAssertEqual(try store.pendingCompanionOrders(afterId: a.id, limit: 2).map(\.id), [b.id, c.id])
+        // 分页读取待补传队列：默认按 live 优先、同组按策略顺序（backfill 为新→旧 DESC）。
+        XCTAssertEqual(try store.pendingCompanionOrders(limit: 2).map(\.id), [c.id, b.id])
+        XCTAssertEqual(try store.companionOrders(inStates: [.pending], afterId: a.id, limit: 2).map(\.id), [b.id, c.id])
 
         // a 进入 uploading 后留在中断态；b 失败 1 次；c 失败 2 次。
         XCTAssertTrue(try store.transitionCompanionOrder(a.id, expected: [.pending], to: .uploading))
-        XCTAssertEqual(try store.pendingCompanionOrders().map(\.id), [b.id, c.id])
+        XCTAssertEqual(try store.pendingCompanionOrders().map(\.id), [c.id, b.id])
 
         XCTAssertTrue(try store.transitionCompanionOrder(b.id, expected: [.pending], to: .failed, countAttempt: true))
         XCTAssertTrue(try store.transitionCompanionOrder(c.id, expected: [.pending], to: .failed, countAttempt: true))
@@ -127,10 +127,10 @@ final class CompanionOrderStoreTests: XCTestCase {
             [.uploading: 1, .failed: 2]
         )
 
-        // 进程中断恢复：uploading 回退到 pending；失败重试按上限只恢复 b。
+        // 进程中断恢复：uploading 回退到 pending；失败重试按上限只恢复 b；默认 backfill 按新→旧取。
         XCTAssertEqual(try store.requeueUploadingCompanionOrders(), 1)
         XCTAssertEqual(try store.retryFailedCompanionOrders(maxAttempts: 2), 1)
-        XCTAssertEqual(try store.pendingCompanionOrders().map(\.id), [a.id, b.id])
+        XCTAssertEqual(try store.pendingCompanionOrders().map(\.id), [b.id, a.id])
         XCTAssertEqual(try store.companionOrder(b.id)?.attempts, 1, "重试保留已有失败次数")
         XCTAssertEqual(try store.companionOrder(c.id)?.state, .failed, "达上限的失败项不再自动回到 pending")
     }
@@ -174,7 +174,8 @@ final class CompanionOrderStoreTests: XCTestCase {
     func testCompanionOrdersSurviveReopenAndSchemaUpgradeRebuildsCleanly() throws {
         var store: SQLiteOrderStore? = try newStore()
         try store!.claimOwner("desk-a", idFloor: 10)
-        let row = try store!.upsertCompanionOrder(NewCompanionOrder(mediaId: "m1", primaryHash: "ph-1", pairingId: "p1"))
+        let row = try store!.upsertCompanionOrder(NewCompanionOrder(mediaId: "m1", primaryHash: "ph-1", pairingId: "p1", origin: .live))
+        XCTAssertEqual(row.origin, .live)
         XCTAssertTrue(try store!.transitionCompanionOrder(row.id, expected: [.pending], to: .confirmed, companionHash: "mov-1"))
         store!.close()
         store = nil
@@ -183,18 +184,221 @@ final class CompanionOrderStoreTests: XCTestCase {
         let loaded = try XCTUnwrap(reopened.companionOrder(row.id))
         XCTAssertEqual(loaded.state, .confirmed)
         XCTAssertEqual(loaded.companionHash, "mov-1")
+        XCTAssertEqual(loaded.origin, .live)
         reopened.close()
 
-        // 模拟旧版 schema（user_version = 2）：无对外用户，打开即整库干净重建到最新 schemaVersion。
+        // 模拟更早不认识的 schema（user_version = 2）：打开即整库干净重建到最新 schemaVersion = 4。
         let legacyDir = TempDir("legacy-v2")
         let legacyPath = legacyDir.file(SQLiteOrderStore.fileName).path
         var rawDb: OpaquePointer?
         XCTAssertEqual(sqlite3_open(legacyPath, &rawDb), SQLITE_OK)
-        XCTAssertEqual(sqlite3_exec(rawDb, "CREATE TABLE orders (id INTEGER PRIMARY KEY); PRAGMA user_version = 2;", nil, nil, nil), SQLITE_OK)
+        XCTAssertEqual(
+            sqlite3_exec(
+                rawDb,
+                "CREATE TABLE orders (id INTEGER PRIMARY KEY); CREATE TABLE companion_orders (id INTEGER PRIMARY KEY, media_id TEXT NOT NULL, primary_hash TEXT NOT NULL); PRAGMA user_version = 2;",
+                nil, nil, nil
+            ),
+            SQLITE_OK
+        )
         sqlite3_close(rawDb)
 
         let upgraded = try SQLiteOrderStore(directory: legacyDir.url, clock: clock.function)
-        let fresh = try upgraded.upsertCompanionOrder(NewCompanionOrder(mediaId: "m2", primaryHash: "ph-2", pairingId: "p2"))
+        let fresh = try upgraded.upsertCompanionOrder(NewCompanionOrder(mediaId: "m2", primaryHash: "ph-2", pairingId: "p2", origin: .live))
         XCTAssertEqual(fresh.state, .pending)
+        XCTAssertEqual(fresh.origin, .live)
+    }
+
+    /// PR #2316 #1A（CodeRabbit Major #3）：v3→v4 必须执行 SQLite 原地迁移，
+    /// 完整保留现有 `orders`、`companion_orders`、`meta`、游标与 `sqlite_sequence`（绝不重置 seq 撞 `grant_conflict`）。
+    func testSchemaV3MigratesInPlaceToV4PreservingOrdersSequenceAndCompanionRows() throws {
+        let v3Dir = TempDir("migrate-v3-to-v4")
+        let v3Path = v3Dir.file(SQLiteOrderStore.fileName).path
+        var rawDb: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(v3Path, &rawDb), SQLITE_OK)
+        let v3SchemaSql = """
+        CREATE TABLE orders (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_id        TEXT    NOT NULL,
+            source_version  TEXT    NOT NULL,
+            bucket_id       TEXT    NOT NULL,
+            content_hash    TEXT,
+            state           TEXT    NOT NULL,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            pairing_id      TEXT    NOT NULL,
+            created_at_ms   INTEGER NOT NULL,
+            updated_at_ms   INTEGER NOT NULL,
+            source_missing  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE companion_orders (
+            id              INTEGER PRIMARY KEY AUTOINCREMENT,
+            media_id        TEXT    NOT NULL,
+            primary_hash    TEXT    NOT NULL,
+            companion_hash  TEXT,
+            state           TEXT    NOT NULL,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            pairing_id      TEXT    NOT NULL DEFAULT '',
+            created_at_ms   INTEGER NOT NULL,
+            updated_at_ms   INTEGER NOT NULL,
+            UNIQUE(media_id, primary_hash),
+            CHECK (state != 'confirmed' OR (companion_hash IS NOT NULL AND length(trim(companion_hash)) > 0))
+        );
+        CREATE INDEX companion_orders_state ON companion_orders (state, id);
+        CREATE INDEX companion_orders_media ON companion_orders (media_id, id);
+        CREATE TABLE discovery_state (
+            singleton         INTEGER PRIMARY KEY CHECK (singleton = 1),
+            position          BLOB    NOT NULL,
+            library_identity  TEXT
+        );
+        CREATE TABLE skip_list (
+            media_id        TEXT    PRIMARY KEY,
+            bucket_id       TEXT    NOT NULL,
+            source_version  TEXT    NOT NULL,
+            created_at_ms   INTEGER NOT NULL
+        );
+        CREATE TABLE audit_outbox (
+            seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id       TEXT    NOT NULL UNIQUE,
+            kind           TEXT    NOT NULL,
+            round_id       TEXT,
+            occurred_at_ms INTEGER NOT NULL,
+            payload        TEXT    NOT NULL
+        );
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO meta (key, value) VALUES ('owner', 'desk-v3');
+        INSERT INTO discovery_state (singleton, position, library_identity) VALUES (1, X'010203', 'lib-v3');
+        INSERT INTO skip_list (media_id, bucket_id, source_version, created_at_ms) VALUES ('skip-v3', 'cam', '1:original', 500);
+        INSERT INTO orders (id, media_id, source_version, bucket_id, content_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms, source_missing)
+            VALUES (42000, 'm-v3-confirmed', '1:original', 'cam', 'h-v3-still', 'CONFIRMED', 0, 'pair-v3', 500, 600, 0);
+        INSERT INTO companion_orders (id, media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms)
+            VALUES (5000, 'v3-pending', 'ph-v3-pending', NULL, 'pending', 1, 'pair-v3', 500, 550);
+        INSERT INTO companion_orders (id, media_id, primary_hash, companion_hash, state, attempts, pairing_id, created_at_ms, updated_at_ms)
+            VALUES (5001, 'v3-confirmed', 'ph-v3-confirmed', 'mov-v3', 'confirmed', 0, 'pair-v3', 500, 700);
+        PRAGMA user_version = 3;
+        """
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let execCode = sqlite3_exec(rawDb, v3SchemaSql, nil, nil, &errMsg)
+        if execCode != SQLITE_OK {
+            let msg = errMsg.map { String(cString: $0) } ?? "unknown"
+            sqlite3_free(errMsg)
+            XCTFail("v3 fixture sqlite_exec failed: \(msg)")
+        }
+        sqlite3_close(rawDb)
+
+        let store = try SQLiteOrderStore(directory: v3Dir.url, clock: clock.function)
+        defer { store.close() }
+
+        // 1. 同一桌面 claimOwner 不得清库，游标 / 跳过名单 / 原有 orders 完整保留。
+        XCTAssertFalse(try store.claimOwner("desk-v3", idFloor: 100))
+        XCTAssertEqual(try store.discoveryState()?.position.raw, Data([0x01, 0x02, 0x03]))
+        XCTAssertTrue(try store.isSkipped("skip-v3"))
+        let existingOrder = try XCTUnwrap(store.get(42_000))
+        XCTAssertEqual(existingOrder.mediaId, "m-v3-confirmed")
+        XCTAssertEqual(existingOrder.sourceVersion, "1:original")
+        XCTAssertEqual(existingOrder.contentHash, "h-v3-still")
+        XCTAssertEqual(existingOrder.state, .confirmed)
+
+        // 2. sqlite_sequence 高水位必须保留，新插入主图订单 id > 42000，且旧确认订单可按 (mediaId, contentHash) 精确反查。
+        let nextOrder = try store.insert(
+            NewOrder(mediaId: "m-v3-confirmed", sourceVersion: "5:adj:edit1", bucketId: "cam", contentHash: nil, state: .pending, pairingId: "pair-v3")
+        )
+        XCTAssertGreaterThan(nextOrder.id, 42_000)
+        XCTAssertEqual(
+            try store.confirmedOrder(mediaId: "m-v3-confirmed", contentHash: "h-v3-still")?.sourceVersion,
+            "1:original",
+            "即使同资产已有新版在途订单，仍应按 primaryHash 精确找回原确认静图的 sourceVersion"
+        )
+
+        // 3. 原有 companion_orders 行完好保留并默认归入 origin = .backfill，新写入的 .live 行 id > 5001 且优先出队。
+        let oldPending = try XCTUnwrap(store.companionOrder(5_000))
+        XCTAssertEqual(oldPending.state, .pending)
+        XCTAssertEqual(oldPending.attempts, 1)
+        XCTAssertEqual(oldPending.origin, .backfill)
+        let oldConfirmed = try XCTUnwrap(store.companionOrder(5_001))
+        XCTAssertEqual(oldConfirmed.state, .confirmed)
+        XCTAssertEqual(oldConfirmed.companionHash, "mov-v3")
+        XCTAssertEqual(oldConfirmed.origin, .backfill)
+
+        let newLive = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: "v4-live", primaryHash: "ph-v4-live", pairingId: "pair-v3", origin: .live)
+        )
+        XCTAssertGreaterThan(newLive.id, 5_001)
+        XCTAssertEqual(try store.pendingCompanionOrders().map(\.id), [newLive.id, 5_000])
+    }
+
+    func testLiveOriginPreemptsBackfillAndBackfillConsumesNewestFirst() throws {
+        let store = try newStore()
+        for idx in 1...25 {
+            let row = try store.upsertCompanionOrder(
+                NewCompanionOrder(
+                    mediaId: String(format: "old-%02d", idx),
+                    primaryHash: String(format: "%064d", idx),
+                    pairingId: "p1",
+                    origin: .backfill
+                )
+            )
+            XCTAssertEqual(row.origin, .backfill)
+        }
+        for idx in 1...3 {
+            let row = try store.upsertCompanionOrder(
+                NewCompanionOrder(
+                    mediaId: "live-\(idx)",
+                    primaryHash: String(format: "f%063d", idx),
+                    pairingId: "p1",
+                    origin: .live
+                )
+            )
+            XCTAssertEqual(row.origin, .live)
+        }
+
+        // 总队列优先全部 live（FIFO），随后按新→旧消费 backfill。
+        XCTAssertEqual(
+            try store.pendingCompanionOrders(limit: 5).map(\.mediaId),
+            ["live-1", "live-2", "live-3", "old-25", "old-24"]
+        )
+        XCTAssertEqual(
+            try store.pendingCompanionOrders(origin: .live).map(\.mediaId),
+            ["live-1", "live-2", "live-3"]
+        )
+        XCTAssertEqual(
+            try store.pendingCompanionOrders(origin: .backfill, limit: 8).map(\.mediaId),
+            (18...25).reversed().map { String(format: "old-%02d", $0) }
+        )
+
+        // 已存在的 pending backfill 行在收到 live 信号时幂等提权为 live；live 不会被 backfill 降级；已确认行保持不变。
+        let promoted = try store.upsertCompanionOrder(
+            NewCompanionOrder(
+                mediaId: "old-10",
+                primaryHash: String(format: "%064d", 10),
+                pairingId: "p1",
+                origin: .live
+            )
+        )
+        XCTAssertEqual(promoted.origin, .live)
+        let notDowngraded = try store.upsertCompanionOrder(
+            NewCompanionOrder(
+                mediaId: "live-1",
+                primaryHash: String(format: "f%063d", 1),
+                pairingId: "p1",
+                origin: .backfill
+            )
+        )
+        XCTAssertEqual(notDowngraded.origin, .live)
+
+        let confirmedBackfill = try XCTUnwrap(store.companionOrder(mediaId: "old-25", primaryHash: String(format: "%064d", 25)))
+        XCTAssertTrue(try store.transitionCompanionOrder(confirmedBackfill.id, expected: [.pending], to: .uploading))
+        clock.now = 9_999
+        XCTAssertTrue(try store.transitionCompanionOrder(confirmedBackfill.id, expected: [.uploading], to: .confirmed, companionHash: "mov-25"))
+        clock.now = 12_000
+        let untouchedConfirmed = try store.upsertCompanionOrder(
+            NewCompanionOrder(
+                mediaId: "old-25",
+                primaryHash: String(format: "%064d", 25),
+                pairingId: "p1",
+                origin: .live
+            )
+        )
+        XCTAssertEqual(untouchedConfirmed.origin, .backfill)
+        XCTAssertEqual(untouchedConfirmed.state, .confirmed)
+        XCTAssertEqual(untouchedConfirmed.updatedAtMs, 9_999)
     }
 }

@@ -417,7 +417,8 @@ final class LiveBackend: @unchecked Sendable {
                     wifiOnly: settingsStore.wifiOnly(),
                     onUnmetered: !netState.isExpensive,
                     batteryLow: BatteryState.isLow,
-                    hasPhotoAccess: level == .full || level == .limited
+                    hasPhotoAccess: level == .full || level == .limited,
+                    allowsVideo: !window.photosOnly
                 )
             },
             isForegroundProvider: { window.isAppActive },
@@ -430,7 +431,7 @@ final class LiveBackend: @unchecked Sendable {
             logger: logger
         )
         leaseCoordinator.setOnPrimaryPreempt {
-            Task { await backfill.cancelForUserStop() }
+            Task { await backfill.cancelForPrimaryPreempt() }
         }
         livePhotoBackfill = backfill
         engine = FlowEngine(
@@ -454,6 +455,9 @@ final class LiveBackend: @unchecked Sendable {
                 Task.detached(priority: .utility) {
                     _ = await backfill.runIfAllowed(isForeground: window.isAppActive)
                 }
+            },
+            onOrderConfirmed: { item in
+                _ = await backfill.handlePrimaryConfirmed(item)
             },
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
             onView: { view in
@@ -580,6 +584,7 @@ final class LiveBackend: @unchecked Sendable {
             }
         }
         Task {
+            await livePhotoBackfill.handleConditionsChanged()
             await dispatchNetworkPath(update, providerNetworkChange: { provider.ffi.networkChange() },
                                       engineLost: { await engine.onNetworkLost() },
                                       engineChanged: { await engine.onNetworkChanged() })
@@ -890,8 +895,8 @@ final class LiveBackend: @unchecked Sendable {
         window.observeLease { held in
             parker.setEngineBusy(held)
             if held {
-                // 主图 FlowEngine 获取执行租约时立即中止在途伴随 MOV 回填，避免抢占单租约 NativeProvider。
-                Task { await backfill.cancelForUserStop() }
+                // 主图 FlowEngine 获取执行租约时立即中止空闲伴随 MOV 回填，避免抢占单租约 NativeProvider。
+                Task { await backfill.cancelForPrimaryPreempt() }
             } else {
                 leaseCoordinator.releasePrimary()
             }
@@ -1234,8 +1239,18 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             throw error
         }
         Task {
-            if !on, await backend.engine.view.waitReason == .wifi { _ = await backend.engine.trigger(.manual) }
+            await backend.livePhotoBackfill.handleConditionsChanged()
+            let triggeredPrimary: Bool
+            if !on, await backend.engine.view.waitReason == .wifi {
+                _ = await backend.engine.trigger(.manual)
+                triggeredPrimary = true
+            } else {
+                triggeredPrimary = false
+            }
             await backend.refreshEngineState()
+            if !on && !triggeredPrimary {
+                _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive)
+            }
         }
     }
 

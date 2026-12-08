@@ -6,8 +6,9 @@
 use std::path::{Path, PathBuf};
 
 use core_index::{
-    adopt_orphans, decode_albums_snapshot, hash_file, rebuild, sync_albums_snapshot, IncomingFile,
-    IngestOutcome, Ingestor, PairHint, SourceHint, ALBUMS_SNAPSHOT_REL,
+    adopt_orphans, decode_albums_snapshot, hash_file, is_live_pair_still_valid, rebuild,
+    resolve_in_library, sync_albums_snapshot, IncomingFile, IngestOutcome, Ingestor, PairHint,
+    SourceHint, ALBUMS_SNAPSHOT_REL,
 };
 use storage::{AssetPair, Db, PairKind, TimelineFilter};
 
@@ -940,4 +941,575 @@ async fn ingest_move_keeps_matching_cid_pair_and_clears_detached_non_cid_pair() 
         db.get_pair_by_primary(&s2_h).await.unwrap().is_none(),
         "无 ContentIdentifier 的配对在伴随视频移出原目录与词干后应解除配对"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_companion_mov_aligns_with_primary_dir_and_stem_on_name_collision_and_preserves_existing_pairs(
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(lib.join(".ppf")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    let db = Db::open(&tmp.path().join("index.sqlite")).await.unwrap();
+    let ingestor = Ingestor::new(db.clone(), &lib);
+
+    let dev = vec![0x77; 32];
+    let dev_hex: String = dev.iter().map(|b| format!("{b:02x}")).collect();
+    // 2018-12-11T19:58:42Z
+    let ts_2018_12: i64 = 1_544_558_322_000;
+    // 2019-01-15T12:00:00Z（验证伴随 .MOV 即使 mtime/capture_at_ms 在不同月份，也优先落主图同目录同词干）
+    let ts_2019_01: i64 = 1_547_553_600_000;
+
+    // 0. 预置存量历史不对齐配对（2018/11/Legacy-2.jpeg + Legacy-1.mov，通过 ContentIdentifier 匹配）：
+    // 验证新逻辑既能让新入库伴随 .MOV 对齐词干，也不破坏已有存量配对与 rebuild。
+    let legacy_dir = lib.join(format!("originals/{dev_hex}/2018/11"));
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_cid = "C7CD2B65-77E4-4349-B0BE-47411A92257C";
+    let legacy_still_p = legacy_dir.join("Legacy-2.jpeg");
+    let legacy_mov_p = legacy_dir.join("Legacy-1.mov");
+    std::fs::write(&legacy_still_p, apple_exif_jpeg(legacy_cid)).unwrap();
+    std::fs::write(
+        &legacy_mov_p,
+        minimal_quicktime_mov(Some(legacy_cid), b"legacy-pair"),
+    )
+    .unwrap();
+    let legacy_still_h = hash_file(&legacy_still_p).unwrap();
+    let legacy_mov_h = hash_file(&legacy_mov_p).unwrap();
+    let IngestOutcome::New(legacy_still_rel) = ingestor
+        .ingest(&IncomingFile {
+            src_path: legacy_still_p,
+            file_name: "Legacy-2.jpeg".into(),
+            media_type: "image/jpeg".into(),
+            src_device: dev.clone(),
+            capture_at_ms_hint: Some(ts_2018_12),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for legacy still");
+    };
+    let IngestOutcome::New(legacy_mov_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: legacy_mov_p,
+                file_name: "Legacy-1.mov".into(),
+                media_type: "video/quicktime".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            Some(&PairHint {
+                pair_id: None,
+                pair_kind: PairKind::LivePhoto,
+                peer_hash: legacy_still_h.to_vec(),
+                self_is_companion: true,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for legacy mov");
+    };
+    assert_eq!(
+        legacy_still_rel,
+        format!("originals/{dev_hex}/2018/11/Legacy-2.jpeg")
+    );
+    assert_eq!(
+        legacy_mov_rel,
+        format!("originals/{dev_hex}/2018/11/Legacy-1.mov")
+    );
+
+    // 1. 同目录先入库两张普通 FullSizeRender.jpeg（占去 FullSizeRender.jpeg 与 FullSizeRender-1.jpeg）
+    for idx in 0..2u8 {
+        let p = stage.join(format!("plain_{idx}.jpeg"));
+        let mut bytes = jpeg_with_app1_and_tail(b"Exif\0\0MM\0*\0\0\0\x08\0\0\0\0\0\0", &[]);
+        bytes.push(idx + 10);
+        std::fs::write(&p, bytes).unwrap();
+        let out = ingestor
+            .ingest(&IncomingFile {
+                src_path: p,
+                file_name: "FullSizeRender.jpeg".into(),
+                media_type: "image/jpeg".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            })
+            .await
+            .unwrap();
+        let expected_rel = if idx == 0 {
+            format!("originals/{dev_hex}/2018/12/FullSizeRender.jpeg")
+        } else {
+            format!("originals/{dev_hex}/2018/12/FullSizeRender-1.jpeg")
+        };
+        assert_eq!(out, IngestOutcome::New(expected_rel));
+    }
+
+    // 2. 再入库一对 Live Photo：主图因重名递增落成 FullSizeRender-2.jpeg，
+    // 伴随 .MOV 即使在空缺 FullSizeRender.mov 且拍摄提示落到 2019/01 时，也必须落成同目录 FullSizeRender-2.mov！
+    let live_cid = "A1B2C3D4-E5F6-4789-ABCD-0123456789AB";
+    let live_still = stage.join("live_2.jpeg");
+    let live_mov = stage.join("live_2.mov");
+    std::fs::write(&live_still, apple_exif_jpeg(live_cid)).unwrap();
+    std::fs::write(
+        &live_mov,
+        minimal_quicktime_mov(Some(live_cid), b"live-mov-2"),
+    )
+    .unwrap();
+    let live_still_h = hash_file(&live_still).unwrap();
+    let live_mov_h = hash_file(&live_mov).unwrap();
+
+    let IngestOutcome::New(live_still_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: live_still,
+                file_name: "FullSizeRender.jpeg".into(),
+                media_type: "image/jpeg".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for live primary");
+    };
+    assert_eq!(
+        live_still_rel,
+        format!("originals/{dev_hex}/2018/12/FullSizeRender-2.jpeg")
+    );
+
+    let IngestOutcome::New(live_mov_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: live_mov,
+                file_name: "FullSizeRender.mov".into(),
+                media_type: "video/quicktime".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2019_01),
+            },
+            &SourceHint::default(),
+            Some(&PairHint {
+                pair_id: None,
+                pair_kind: PairKind::LivePhoto,
+                peer_hash: live_still_h.to_vec(),
+                self_is_companion: true,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for live companion");
+    };
+    assert_eq!(
+        live_mov_rel,
+        format!("originals/{dev_hex}/2018/12/FullSizeRender-2.mov"),
+        "伴随 .MOV 必须优先落在主图同目录并复用主图已落盘词干 FullSizeRender-2"
+    );
+    let pair = db
+        .get_pair_by_primary(&live_still_h)
+        .await
+        .unwrap()
+        .expect("asset_pair 必须正确关联主静图与伴随 .mov");
+    assert_eq!(pair.companion_hash, live_mov_h.to_vec());
+    assert_eq!(pair.pair_kind, PairKind::LivePhoto);
+
+    // 3. 当目标对齐路径 FullSizeRender-3.mov 已被外部文件占用时，绝不覆盖，安全退回 FullSizeRender-3-1.mov 并正常配对。
+    let occupied_mov = lib.join(format!("originals/{dev_hex}/2018/12/FullSizeRender-3.mov"));
+    std::fs::write(&occupied_mov, b"existing user mov must never be clobbered").unwrap();
+
+    let live3_cid = "B2C3D4E5-F6A7-4890-BCDE-1234567890CD";
+    let live3_still = stage.join("live_3.jpeg");
+    let live3_mov = stage.join("live_3.mov");
+    std::fs::write(&live3_still, apple_exif_jpeg(live3_cid)).unwrap();
+    std::fs::write(
+        &live3_mov,
+        minimal_quicktime_mov(Some(live3_cid), b"live-mov-3"),
+    )
+    .unwrap();
+    let live3_still_h = hash_file(&live3_still).unwrap();
+    let live3_mov_h = hash_file(&live3_mov).unwrap();
+
+    let IngestOutcome::New(live3_still_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: live3_still,
+                file_name: "FullSizeRender.jpeg".into(),
+                media_type: "image/jpeg".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for live3 primary");
+    };
+    assert_eq!(
+        live3_still_rel,
+        format!("originals/{dev_hex}/2018/12/FullSizeRender-3.jpeg")
+    );
+
+    let IngestOutcome::New(live3_mov_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: live3_mov,
+                file_name: "FullSizeRender.mov".into(),
+                media_type: "video/quicktime".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            Some(&PairHint {
+                pair_id: None,
+                pair_kind: PairKind::LivePhoto,
+                peer_hash: live3_still_h.to_vec(),
+                self_is_companion: true,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for live3 companion");
+    };
+    assert_eq!(
+        live3_mov_rel,
+        format!("originals/{dev_hex}/2018/12/FullSizeRender-3-1.mov")
+    );
+    assert_eq!(
+        std::fs::read(&occupied_mov).unwrap(),
+        b"existing user mov must never be clobbered"
+    );
+    assert_eq!(
+        db.get_pair_by_primary(&live3_still_h)
+            .await
+            .unwrap()
+            .unwrap()
+            .companion_hash,
+        live3_mov_h.to_vec()
+    );
+
+    // 4. 验证存量已有配对与新对齐配对在 is_live_pair_still_valid 与 rebuild 下均完整保留。
+    let legacy_pair = db
+        .get_pair_by_primary(&legacy_still_h)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        is_live_pair_still_valid(
+            &lib,
+            &legacy_pair.pair_id,
+            legacy_pair.pair_kind,
+            &legacy_still_rel,
+            &legacy_mov_rel,
+            false,
+        )
+        .await
+    );
+    assert!(
+        is_live_pair_still_valid(
+            &lib,
+            &pair.pair_id,
+            pair.pair_kind,
+            &live_still_rel,
+            &live_mov_rel,
+            false,
+        )
+        .await
+    );
+
+    let rebuilt_db = Db::open(&tmp.path().join("rebuilt.sqlite")).await.unwrap();
+    rebuild(&rebuilt_db, &lib, &dev).await.unwrap();
+    assert_eq!(
+        rebuilt_db
+            .get_pair_by_primary(&legacy_still_h)
+            .await
+            .unwrap()
+            .expect("rebuild 必须保留存量老配对")
+            .companion_hash,
+        legacy_mov_h.to_vec()
+    );
+    assert_eq!(
+        rebuilt_db
+            .get_pair_by_primary(&live_still_h)
+            .await
+            .unwrap()
+            .expect("rebuild 必须保留同词干配对")
+            .companion_hash,
+        live_mov_h.to_vec()
+    );
+    assert_eq!(
+        rebuilt_db
+            .get_pair_by_primary(&live3_still_h)
+            .await
+            .unwrap()
+            .expect("rebuild 必须保留冲突回退配对")
+            .companion_hash,
+        live3_mov_h.to_vec()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn companion_placement_refuses_symlink_escaping_library_root_and_falls_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib");
+    let stage = tmp.path().join("stage");
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(lib.join(".ppf")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let db = Db::open(&tmp.path().join("index.sqlite")).await.unwrap();
+    let ingestor = Ingestor::new(db.clone(), &lib);
+
+    let dev = vec![0x44; 32];
+    let dev_hex: String = dev.iter().map(|b| format!("{b:02x}")).collect();
+    let cid = "C3D4E5F6-0718-49AB-CDEF-0123456789AB";
+    // 2018-12 落盘主图，2019-01 供退回默认目录与主图目录明确区分
+    let ts_2018_12 = 1_544_832_000_000i64;
+    let ts_2019_01 = 1_547_510_400_000i64;
+
+    let still = stage.join("IMG_SYM.JPG");
+    std::fs::write(&still, apple_exif_jpeg(cid)).unwrap();
+    let still_h = hash_file(&still).unwrap();
+
+    let IngestOutcome::New(still_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: still,
+                file_name: "IMG_SYM.JPG".into(),
+                media_type: "image/jpeg".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for primary");
+    };
+    let still_dir_rel = still_rel.rsplit_once('/').unwrap().0;
+    let orig_dir = lib.join(still_dir_rel);
+    let moved_dir = outside.join("relocated_dir");
+    std::fs::rename(&orig_dir, &moved_dir).unwrap();
+
+    for kind in platform::test_support::dir_link_kinds() {
+        if let Err(e) = kind.make(&moved_dir, &orig_dir) {
+            assert!(kind.may_need_privilege, "{}: {e}", kind.name);
+            continue;
+        }
+        let mov = stage.join(format!("IMG_SYM_{}.MOV", kind.name));
+        std::fs::write(&mov, minimal_quicktime_mov(Some(cid), kind.name.as_bytes())).unwrap();
+        let mov_h = hash_file(&mov).unwrap();
+
+        let IngestOutcome::New(mov_rel) = ingestor
+            .ingest_flow_with_pair(
+                &IncomingFile {
+                    src_path: mov,
+                    file_name: "IMG_SYM.MOV".into(),
+                    media_type: "video/quicktime".into(),
+                    src_device: dev.clone(),
+                    capture_at_ms_hint: Some(ts_2019_01),
+                },
+                &SourceHint::default(),
+                Some(&PairHint {
+                    pair_id: None,
+                    pair_kind: PairKind::LivePhoto,
+                    peer_hash: still_h.to_vec(),
+                    self_is_companion: true,
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected New for companion under fallback");
+        };
+
+        assert_eq!(
+            mov_rel,
+            format!("originals/{dev_hex}/2019/01/IMG_SYM.MOV"),
+            "主图目录是逃逸库外的符号链接时，伴随 MOV 必须退回库内默认目录"
+        );
+        assert!(
+            resolve_in_library(&lib, &mov_rel).is_ok(),
+            "退回后的伴随 MOV 必须严格位于库根之内"
+        );
+        let mut outside_entries = Vec::new();
+        collect_all_entries(&moved_dir, &mut outside_entries);
+        assert_eq!(
+            outside_entries.len(),
+            1,
+            "库外目录中只允许保留原主图，绝不能写入任何新 .MOV"
+        );
+        assert_eq!(
+            db.get_pair_by_primary(&still_h)
+                .await
+                .unwrap()
+                .unwrap()
+                .companion_hash,
+            mov_h.to_vec()
+        );
+        return;
+    }
+    panic!("no supported dir link kind succeeded in test environment");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn companion_placement_reserves_255_byte_budget_on_collision_without_clobber() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("lib");
+    let stage = tmp.path().join("stage");
+    std::fs::create_dir_all(lib.join(".ppf")).unwrap();
+    std::fs::create_dir_all(&stage).unwrap();
+
+    let db = Db::open(&tmp.path().join("index.sqlite")).await.unwrap();
+    let ingestor = Ingestor::new(db.clone(), &lib);
+
+    let dev = vec![0x55; 32];
+    let dev_hex: String = dev.iter().map(|b| format!("{b:02x}")).collect();
+    let ts_2018_12 = 1_544_832_000_000i64;
+
+    // A) 251 个 ASCII 'a' + ".jpg" = 255 字节，对应对齐 ".mov" 已被占用，冲突 "-1.mov" 绝不能超过 255 字节。
+    let long_stem = "a".repeat(251);
+    let long_still_name = format!("{long_stem}.jpg");
+    assert_eq!(long_still_name.len(), 255);
+    let occupied_mov = lib.join(format!("originals/{dev_hex}/2018/12/{long_stem}.mov"));
+    std::fs::create_dir_all(occupied_mov.parent().unwrap()).unwrap();
+    std::fs::write(&occupied_mov, b"occupied 255B mov must not be overwritten").unwrap();
+
+    let cid1 = "D4E5F6A7-1829-4ABC-DEF0-1234567890AB";
+    let s1 = stage.join("s255.jpg");
+    let m1 = stage.join("clip.mov");
+    std::fs::write(&s1, apple_exif_jpeg(cid1)).unwrap();
+    std::fs::write(&m1, minimal_quicktime_mov(Some(cid1), b"m-255-ascii")).unwrap();
+    let s1_h = hash_file(&s1).unwrap();
+    let m1_h = hash_file(&m1).unwrap();
+
+    let IngestOutcome::New(s1_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: s1,
+                file_name: long_still_name,
+                media_type: "image/jpeg".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for 255B primary");
+    };
+    assert_eq!(
+        s1_rel,
+        format!("originals/{dev_hex}/2018/12/{long_stem}.jpg")
+    );
+
+    let IngestOutcome::New(m1_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: m1,
+                file_name: "clip.mov".into(),
+                media_type: "video/quicktime".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            Some(&PairHint {
+                pair_id: None,
+                pair_kind: PairKind::LivePhoto,
+                peer_hash: s1_h.to_vec(),
+                self_is_companion: true,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for 255B companion collision");
+    };
+    let m1_name = m1_rel.rsplit('/').next().unwrap();
+    assert!(
+        m1_name.len() <= 255,
+        "冲突后缀落盘文件名必须 <= 255 字节，实际={} ({m1_name})",
+        m1_name.len()
+    );
+    assert!(m1_name.ends_with("-1.mov"), "actual={m1_name}");
+    assert_eq!(
+        std::fs::read(&occupied_mov).unwrap(),
+        b"occupied 255B mov must not be overwritten"
+    );
+    assert_eq!(
+        db.get_pair_by_primary(&s1_h)
+            .await
+            .unwrap()
+            .unwrap()
+            .companion_hash,
+        m1_h.to_vec()
+    );
+
+    // B) 含多字节 UTF-8 字符跨越截断边界的 255 字节主图词干冲突，必须在合法字符边界回退且 <= 255 字节。
+    let utf8_stem = format!("x{}a", "照".repeat(83)); // 1 + 83*3 + 1 = 251 bytes（第 249 字节落在第 83 个「照」字内部）
+    let utf8_still_name = format!("{utf8_stem}.jpg");
+    assert_eq!(utf8_still_name.len(), 255);
+    let utf8_occupied_mov = lib.join(format!("originals/{dev_hex}/2018/12/{utf8_stem}.mov"));
+    std::fs::write(&utf8_occupied_mov, b"utf8 occupied").unwrap();
+
+    let cid2 = "E5F6A7B8-293A-4BCD-EF01-234567890ABC";
+    let s2 = stage.join("s255_utf8.jpg");
+    let m2 = stage.join("clip_utf8.mov");
+    std::fs::write(&s2, apple_exif_jpeg(cid2)).unwrap();
+    std::fs::write(&m2, minimal_quicktime_mov(Some(cid2), b"m-255-utf8")).unwrap();
+    let s2_h = hash_file(&s2).unwrap();
+
+    let IngestOutcome::New(_) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: s2,
+                file_name: utf8_still_name,
+                media_type: "image/jpeg".into(),
+                src_device: dev.clone(),
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for utf8 255B primary");
+    };
+    let IngestOutcome::New(m2_rel) = ingestor
+        .ingest_flow_with_pair(
+            &IncomingFile {
+                src_path: m2,
+                file_name: "clip_utf8.mov".into(),
+                media_type: "video/quicktime".into(),
+                src_device: dev,
+                capture_at_ms_hint: Some(ts_2018_12),
+            },
+            &SourceHint::default(),
+            Some(&PairHint {
+                pair_id: None,
+                pair_kind: PairKind::LivePhoto,
+                peer_hash: s2_h.to_vec(),
+                self_is_companion: true,
+            }),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected New for utf8 255B companion");
+    };
+    let m2_name = m2_rel.rsplit('/').next().unwrap();
+    assert!(m2_name.len() <= 255, "len={}", m2_name.len());
+    assert!(m2_name.ends_with("-1.mov"), "actual={m2_name}");
+    assert_eq!(std::fs::read(&utf8_occupied_mov).unwrap(), b"utf8 occupied");
 }
