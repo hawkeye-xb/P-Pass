@@ -821,11 +821,28 @@ impl Ingestor {
         let Some(primary) = self.db.get_asset(&primary_hash).await? else {
             return Ok(None);
         };
-        if !self.library_root.join(&primary.rel_path).exists() {
-            return Ok(None);
-        }
         let (dir, stem, _) = motion::split_rel_dir_stem_ext(&primary.rel_path);
         if !is_safe_originals_dir(dir) || !is_safe_stem(stem) {
+            return Ok(None);
+        }
+        let Ok(canon_originals) =
+            crate::confine::resolve_in_library(&self.library_root, "originals")
+        else {
+            return Ok(None);
+        };
+        let Ok(canon_dir) = crate::confine::resolve_in_library(&self.library_root, dir) else {
+            return Ok(None);
+        };
+        let Ok(canon_primary) =
+            crate::confine::resolve_in_library(&self.library_root, &primary.rel_path)
+        else {
+            return Ok(None);
+        };
+        if !canon_dir.is_dir()
+            || !canon_dir.starts_with(&canon_originals)
+            || !canon_primary.is_file()
+            || !canon_primary.starts_with(&canon_originals)
+        {
             return Ok(None);
         }
         Ok(Some((dir.to_string(), stem.to_string())))
@@ -860,6 +877,7 @@ impl Ingestor {
         // policy never sees a path; POSIX runs with no policy and keeps the
         // old names byte-for-byte.
         let cleaned = sanitize_file_name(&f.file_name);
+        let fallback_cleaned = cleaned.clone();
         let (dir_rel, raw_name) = match companion_target {
             Some((primary_dir, primary_stem)) => {
                 let (_, ext) = split_name(&cleaned);
@@ -892,11 +910,8 @@ impl Ingestor {
         // 各候选名共用一份。**只在最终目录里**，所以与最终文件同卷。
         let mut temp: Option<PathBuf> = None;
         for i in 0..10_000u32 {
-            let candidate = match (i, ext) {
-                (0, _) => name.clone(),
-                (_, Some(ext)) => format!("{stem}-{i}.{ext}"),
-                (_, None) => format!("{stem}-{i}"),
-            };
+            let candidate =
+                fit_candidate_name(stem, ext, i, &fallback_cleaned, self.file_name_sanitizer);
             let dest = dir_abs.join(&candidate);
             match publish_no_clobber(&f.src_path, &dest, &dir_abs, &mut temp) {
                 Ok(()) => {
@@ -1005,6 +1020,88 @@ fn split_name(name: &str) -> (&str, Option<&str>) {
         Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, Some(ext)),
         _ => (name, None),
     }
+}
+
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_indexed_name(stem: &str, ext: Option<&str>, index: u32) -> String {
+    match (index, ext) {
+        (0, Some(ext)) => format!("{stem}.{ext}"),
+        (0, None) => stem.to_string(),
+        (i, Some(ext)) => format!("{stem}-{i}.{ext}"),
+        (i, None) => format!("{stem}-{i}"),
+    }
+}
+
+fn try_bounded_candidate(
+    stem: &str,
+    ext: Option<&str>,
+    index: u32,
+    sanitizer: Option<fn(&str) -> String>,
+) -> Option<String> {
+    let raw = format_indexed_name(stem, ext, index);
+    let candidate = match sanitizer {
+        Some(sanitize) => sanitize(&raw),
+        None => raw,
+    };
+    if candidate.len() <= MAX_FILE_NAME_BYTES && !matches!(candidate.as_str(), "" | "." | "..") {
+        return Some(candidate);
+    }
+    let suffix_len = if index == 0 {
+        0
+    } else {
+        1 + index.to_string().len()
+    };
+    let ext_len = ext.map_or(0, |e| 1 + e.len());
+    let stem_budget = MAX_FILE_NAME_BYTES.checked_sub(suffix_len + ext_len)?;
+    if stem_budget == 0 {
+        return None;
+    }
+    let clipped = truncate_utf8_bytes(stem, stem_budget).trim_end_matches(['.', ' ']);
+    if !is_safe_stem(clipped) {
+        return None;
+    }
+    let fitted_raw = format_indexed_name(clipped, ext, index);
+    let fitted = match sanitizer {
+        Some(sanitize) => sanitize(&fitted_raw),
+        None => fitted_raw,
+    };
+    if fitted.len() <= MAX_FILE_NAME_BYTES && !matches!(fitted.as_str(), "" | "." | "..") {
+        Some(fitted)
+    } else {
+        None
+    }
+}
+
+/// 生成单个候选落盘文件名，确保对齐名或碰撞 `-N` 后缀永不超过 255 字节，
+/// 超长时在 UTF-8 字符边界截断词干或退回上传方原安全短名。
+fn fit_candidate_name(
+    stem: &str,
+    ext: Option<&str>,
+    index: u32,
+    fallback_cleaned: &str,
+    sanitizer: Option<fn(&str) -> String>,
+) -> String {
+    if let Some(fitted) = try_bounded_candidate(stem, ext, index, sanitizer) {
+        return fitted;
+    }
+    let (fb_stem, fb_ext) = split_name(fallback_cleaned);
+    if let Some(fitted) = try_bounded_candidate(fb_stem, fb_ext, index, sanitizer) {
+        return fitted;
+    }
+    let safe_ext = ext.filter(|e| e.len() <= 32).unwrap_or("bin");
+    format_indexed_name("companion", Some(safe_ext), index)
 }
 
 /// 入库临时文件的命名特征（#1047）：`.ppf-ingest-<随机>.part`。

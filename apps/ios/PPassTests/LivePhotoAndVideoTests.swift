@@ -4128,6 +4128,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
             private let lock = NSLock()
             var failFirstForMedia: Set<String> = []
             var recordedOffers: [FlowFetchRequest] = []
+            var onOffer: (@Sendable (FlowFetchRequest) -> Void)?
             private var failedOncePrimaryHashes: Set<String> = []
 
             func hello() async throws -> Hello {
@@ -4136,6 +4137,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
             func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply {
                 let shouldFailTransient = lock.withLock { () -> Bool in
                     recordedOffers.append(request)
+                    onOffer?(request)
                     if let p = request.pairPrimaryHash, failFirstForMedia.contains(p), !failedOncePrimaryHashes.contains(p) {
                         failedOncePrimaryHashes.insert(p)
                         return true
@@ -4221,10 +4223,14 @@ final class LivePhotoAndVideoTests: XCTestCase {
             func release(_ contentHash: String) {}
         }
 
+        let sharedTimeline = LockedArray<String>()
         final class RecordingPrimaryDelivery: ItemDelivery, @unchecked Sendable {
             let primaryProvider: PrimaryCoordinatedBlobProvider
-            let events = LockedArray<String>()
-            init(primaryProvider: PrimaryCoordinatedBlobProvider) { self.primaryProvider = primaryProvider }
+            let events: LockedArray<String>
+            init(primaryProvider: PrimaryCoordinatedBlobProvider, events: LockedArray<String>) {
+                self.primaryProvider = primaryProvider
+                self.events = events
+            }
             func deliver(_ request: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
                 let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, contentHash: request.contentHash)
                 _ = try await primaryProvider.serve(lease)
@@ -4324,8 +4330,11 @@ final class LivePhotoAndVideoTests: XCTestCase {
         let leaseCoordinator = ProviderLeaseCoordinator(isEngineBusy: { executionLease.isHeld() })
         let sharedBlobProvider = StrictSerializedBlobProvider()
         let primaryProvider = PrimaryCoordinatedBlobProvider(inner: sharedBlobProvider, coordinator: leaseCoordinator)
-        let primaryDelivery = RecordingPrimaryDelivery(primaryProvider: primaryProvider)
+        let primaryDelivery = RecordingPrimaryDelivery(primaryProvider: primaryProvider, events: sharedTimeline)
         let companionDesktop = ControllableCompanionDesktop()
+        companionDesktop.onOffer = { request in
+            sharedTimeline.append("mov:\(request.fileName)")
+        }
         companionDesktop.failFirstForMedia = [retryHash]
 
         let uploader = FlowCompanionClipUploader(
@@ -4368,7 +4377,6 @@ final class LivePhotoAndVideoTests: XCTestCase {
             logger: NoopLogger(),
             afterCycle: {},
             onOrderConfirmed: { item in
-                primaryDelivery.events.append("inline-hook:\(item.mediaId)")
                 _ = await coordinator.handlePrimaryConfirmed(item)
             },
             onPairingIdAdvertised: { _ in }
@@ -4378,9 +4386,21 @@ final class LivePhotoAndVideoTests: XCTestCase {
         await engine.trigger(.mediaChange)
         await engine.awaitIdle()
 
-        // 验证：10 张新拍在蜂窝下同一轮紧跟主静图顺序直传完配对 .MOV（不受 batchSize = 8 限制），且 25 条存量老图全部 untouched。
+        // 验证：10 张新拍在蜂窝下同一轮紧跟主静图严格交错顺序直传完配对 .MOV（静图1 -> MOV1 -> 静图2 -> MOV2 ...），
+        // 不受 batchSize = 8 限制，且 25 条存量老图全部 untouched。
         XCTAssertEqual(sharedBlobProvider.maxConcurrent, 1, "单租约 NativeProvider 绝不允许并发重叠 serve")
         XCTAssertEqual(companionDesktop.recordedOffers.count, 10)
+        let expectedTimeline = (1...10).flatMap { i in
+            [
+                String(format: "still:new-live-%02d", i),
+                String(format: "mov:new-live-%02d.MOV", i),
+            ]
+        }
+        XCTAssertEqual(
+            sharedTimeline.values,
+            expectedTimeline,
+            "每张静图确认后必须在下一张静图前发出其 MOV，绝不允许先确认全部静图再滞后发出 MOV"
+        )
         for i in 1...10 {
             let id = String(format: "new-live-%02d", i)
             let h = hashMap[id]!
@@ -4617,6 +4637,667 @@ final class LivePhotoAndVideoTests: XCTestCase {
             try store.companionOrder(mediaId: "inline-cancel-live", primaryHash: inlineHash)?.state,
             .confirmed
         )
+    }
+
+    /// PR #2316 #1B（CodeRabbit Major #7）：桌面按哈希判重秒回（alreadyOnDesktop == true，如重建重扫历史静图）
+    /// 不得误登记为 `.live`，也不能触发蜂窝/当轮直传；应仅按 `.backfill` 登记并受 Wi-Fi 门禁保护。
+    func test_already_on_desktop_dedup_primary_is_recorded_as_backfill_not_live_and_respects_wifi_gate() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("dedup-backfill-db", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+
+        final class CountingMovSource: OriginalResourceSource, @unchecked Sendable {
+            private let lock = NSLock()
+            var resolveCount = 0
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                lock.withLock { resolveCount += 1 }
+                return .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("DEDUP_MOV".utf8)))
+            }
+        }
+        final class SetChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> { Set(mediaIds) }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_780_000_000_000 }
+        }
+        final class RecordingClipUploader: CompanionClipUploading, @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedIds: [String] = []
+            func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+                lock.withLock { uploadedIds.append(order.mediaId) }
+                return .uploaded
+            }
+        }
+
+        let onUnmetered = LockedBool(false)
+        let movSource = CountingMovSource()
+        let uploader = RecordingClipUploader()
+        let coord = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: movSource, tempRoot: tmpDir.appendingPathComponent("dedup-backfill-tmp", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true, pausedByUser: false, autoRuleEnabled: true,
+                    backgroundBackupEnabled: true, isForeground: fg,
+                    wifiOnly: false, onUnmetered: onUnmetered.value,
+                    batteryLow: false, hasPhotoAccess: true
+                )
+            },
+            isForegroundProvider: { true },
+            currentPairingId: { "pair-dedup" },
+            livePhotoChecker: SetChecker(),
+            logger: NoopLogger()
+        )
+
+        let dedupHash = String(repeating: "7a", count: 32)
+        let dedupResult = await coord.handlePrimaryConfirmed(
+            ConfirmedPrimaryItem(
+                orderId: 101,
+                mediaId: "rescan-old-live",
+                sourceVersion: "1:original",
+                bucketId: "cam",
+                primaryHash: dedupHash,
+                captureAtMs: 1_780_000_000_101,
+                pairingId: "pair-dedup",
+                alreadyOnDesktop: true,
+                allowsVideo: true
+            )
+        )
+        XCTAssertEqual(dedupResult, .empty)
+        XCTAssertEqual(movSource.resolveCount, 0, "桌面已有秒回的历史静图绝不能当轮提取 MOV")
+        XCTAssertEqual(uploader.uploadedIds, [], "桌面已有秒回的历史静图绝不能当轮上传 MOV")
+
+        let stored = try XCTUnwrap(store.companionOrder(mediaId: "rescan-old-live", primaryHash: dedupHash))
+        XCTAssertEqual(stored.origin, .backfill, "历史重扫静图必须记为 .backfill 而非 .live")
+        XCTAssertEqual(stored.state, .pending)
+
+        // 蜂窝下（即使 wifiOnly = false）也不得拉起该历史 .backfill 订单。
+        let cellularSkip = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(cellularSkip, .skipped(.wifiRequired))
+        XCTAssertEqual(uploader.uploadedIds, [])
+
+        // 连上 Wi-Fi 后由二阶段存量回填正常补齐。
+        onUnmetered.set(true)
+        let wifiBackfillRes = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(
+            wifiBackfillRes,
+            .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0)
+        )
+        XCTAssertEqual(uploader.uploadedIds, ["rescan-old-live"])
+        XCTAssertEqual(try store.companionOrder(mediaId: "rescan-old-live", primaryHash: dedupHash)?.state, .confirmed)
+    }
+
+    /// PR #2316 #2（CodeRabbit Major #2）：仅照片短任务窗口（photosOnly == true）下，
+    /// 新拍 `.live` 伴随单仍需持久化落库，但当轮直传与空闲调度均不得提取或上传 `.MOV`，恢复视频权限后再补传。
+    func test_photos_only_short_window_persists_live_companion_but_defers_inline_and_idle_upload() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("photos-only-db", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+
+        final class MovSource: OriginalResourceSource, @unchecked Sendable {
+            private let lock = NSLock()
+            var resolveCount = 0
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                lock.withLock { resolveCount += 1 }
+                return .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("SHORT_WIN_MOV".utf8)))
+            }
+        }
+        final class SetChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> { Set(mediaIds) }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_780_000_000_000 }
+        }
+        final class RecordingUploader: CompanionClipUploading, @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedIds: [String] = []
+            func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+                lock.withLock { uploadedIds.append(order.mediaId) }
+                return .uploaded
+            }
+        }
+
+        let allowsVideo = LockedBool(false)
+        let movSource = MovSource()
+        let uploader = RecordingUploader()
+        let coord = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: movSource, tempRoot: tmpDir.appendingPathComponent("photos-only-tmp", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true, pausedByUser: false, autoRuleEnabled: true,
+                    backgroundBackupEnabled: true, isForeground: fg,
+                    wifiOnly: false, onUnmetered: true,
+                    batteryLow: false, hasPhotoAccess: true,
+                    allowsVideo: allowsVideo.value
+                )
+            },
+            isForegroundProvider: { false },
+            currentPairingId: { "pair-short" },
+            livePhotoChecker: SetChecker(),
+            logger: NoopLogger()
+        )
+
+        let liveHash = String(repeating: "8b", count: 32)
+        let inlineSkipped = await coord.handlePrimaryConfirmed(
+            ConfirmedPrimaryItem(
+                orderId: 201,
+                mediaId: "short-win-live",
+                sourceVersion: "1:original",
+                bucketId: "cam",
+                primaryHash: liveHash,
+                captureAtMs: 1_780_000_000_201,
+                pairingId: "pair-short",
+                alreadyOnDesktop: false,
+                allowsVideo: false
+            )
+        )
+        XCTAssertEqual(inlineSkipped, .skipped(.photosOnlyWindow))
+        XCTAssertEqual(movSource.resolveCount, 0)
+        XCTAssertEqual(uploader.uploadedIds, [])
+
+        let persisted = try XCTUnwrap(store.companionOrder(mediaId: "short-win-live", primaryHash: liveHash))
+        XCTAssertEqual(persisted.origin, .live, "短任务窗口内仍应持久保留 .live 优先级记录")
+        XCTAssertEqual(persisted.state, .pending)
+
+        let idleSkipped = await coord.runIfAllowed(isForeground: false)
+        XCTAssertEqual(idleSkipped, .skipped(.photosOnlyWindow))
+        XCTAssertEqual(movSource.resolveCount, 0)
+
+        // 切到允许视频的窗口后，`.live` 伴随单立即顺利补传。
+        allowsVideo.set(true)
+        let recoveredRes = await coord.runIfAllowed(isForeground: false)
+        XCTAssertEqual(
+            recoveredRes,
+            .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0)
+        )
+        XCTAssertEqual(uploader.uploadedIds, ["short-win-live"])
+        XCTAssertEqual(try store.companionOrder(mediaId: "short-win-live", primaryHash: liveHash)?.state, .confirmed)
+    }
+
+    /// PR #2316 #3（CodeRabbit #9）：验证 `handlePrimaryConfirmed` 在等待被抢占旧批次退出的窗口期并发插入 `runIfAllowed`
+    /// 与直传交互时，绝不会错乱代次导致 `activeTask` 残留卡死后续排队执行。
+    func test_concurrent_inline_live_during_preempt_drain_never_leaks_active_task() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("preempt-leak-db", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+
+        _ = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: "old-01", primaryHash: String(repeating: "11", count: 32), pairingId: "p-race", origin: .backfill)
+        )
+        _ = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: "old-02", primaryHash: String(repeating: "22", count: 32), pairingId: "p-race", origin: .backfill)
+        )
+        _ = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: "old-03", primaryHash: String(repeating: "33", count: 32), pairingId: "p-race", origin: .backfill)
+        )
+
+        final class MovSource: OriginalResourceSource, @unchecked Sendable {
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array(resource.assetId.utf8)))
+            }
+        }
+        final class SetChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> { Set(mediaIds) }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_780_000_000_000 }
+        }
+        final class RaceGateUploader: CompanionClipUploading, @unchecked Sendable {
+            private final class HoldGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var released = false
+                private var waiters: [CheckedContinuation<Void, Never>] = []
+
+                func wait(onCancel: @escaping @Sendable () -> Void) async {
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                            let resumeNow = lock.withLock { () -> Bool in
+                                if released { return true }
+                                waiters.append(cont)
+                                return false
+                            }
+                            if resumeNow {
+                                cont.resume()
+                            }
+                        }
+                    } onCancel: {
+                        onCancel()
+                    }
+                }
+
+                func release() {
+                    let toResume = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                        released = true
+                        let list = waiters
+                        waiters.removeAll()
+                        return list
+                    }
+                    for cont in toResume {
+                        cont.resume()
+                    }
+                }
+            }
+
+            private struct HoldEntry {
+                var enteredCont: AsyncStream<Void>.Continuation?
+                var cancelledCont: AsyncStream<Void>.Continuation?
+                var gate: HoldGate
+            }
+            private let lock = NSLock()
+            var uploadedIds: [String] = []
+            private var holds: [String: HoldEntry] = [:]
+
+            func armHold(for mediaId: String) -> (entered: AsyncStream<Void>, cancelled: AsyncStream<Void>) {
+                var eCont: AsyncStream<Void>.Continuation!
+                let entered = AsyncStream<Void> { eCont = $0 }
+                var cCont: AsyncStream<Void>.Continuation!
+                let cancelled = AsyncStream<Void> { cCont = $0 }
+                lock.withLock {
+                    holds[mediaId] = HoldEntry(
+                        enteredCont: eCont,
+                        cancelledCont: cCont,
+                        gate: HoldGate()
+                    )
+                }
+                return (entered, cancelled)
+            }
+
+            func releaseHold(for mediaId: String) {
+                let gate = lock.withLock { holds[mediaId]?.gate }
+                gate?.release()
+            }
+
+            func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+                let matched: (HoldGate, AsyncStream<Void>.Continuation?)? = lock.withLock {
+                    guard let entry = holds[order.mediaId], let eCont = entry.enteredCont else { return nil }
+                    var updated = entry
+                    updated.enteredCont = nil
+                    updated.cancelledCont = nil
+                    holds[order.mediaId] = updated
+                    eCont.yield()
+                    eCont.finish()
+                    return (entry.gate, entry.cancelledCont)
+                }
+                if let (gate, cCont) = matched {
+                    await gate.wait {
+                        cCont?.yield()
+                        cCont?.finish()
+                    }
+                    lock.withLock { _ = holds.removeValue(forKey: order.mediaId) }
+                    if Task.isCancelled {
+                        return .networkUnavailable
+                    }
+                }
+                lock.withLock { uploadedIds.append(order.mediaId) }
+                return .uploaded
+            }
+        }
+
+        let uploader = RaceGateUploader()
+        let coord = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: MovSource(), tempRoot: tmpDir.appendingPathComponent("preempt-leak-tmp", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true, pausedByUser: false, autoRuleEnabled: true,
+                    backgroundBackupEnabled: true, isForeground: fg,
+                    wifiOnly: false, onUnmetered: true,
+                    batteryLow: false, hasPhotoAccess: true
+                )
+            },
+            isForegroundProvider: { true },
+            currentPairingId: { "p-race" },
+            livePhotoChecker: SetChecker(),
+            logger: NoopLogger()
+        )
+
+        // 1. batch1 在 old-03（id DESC 最先取）进入上传并持锁挂起；
+        //    inlineTask 抢占取消 batch1 后因 HoldGate 未放行而停在 drainingTask 等待；
+        //    由于 activeTask 已置 nil，立刻并发启动 batch2 = runIfAllowed() 并捕获 live-race-01（同轮先落库 Pending）；
+        //    待 batch2 真实进入 activeTask 上传后依次放行 batch1 与 batch2，确保并发交织彻底完成。
+        let batch1Gates = uploader.armHold(for: "old-03")
+        let batch2Gates = uploader.armHold(for: "live-race-01")
+        let batch1Task = Task { await coord.runIfAllowed(isForeground: true) }
+        try await awaitBoundedEvent(stream: batch1Gates.entered, message: "batch1 未按时进入 old-03") {
+            batch1Task.cancel()
+            uploader.releaseHold(for: "old-03")
+        }
+
+        let inlineHash = String(repeating: "9f", count: 32)
+        let inlineTask = Task {
+            await coord.handlePrimaryConfirmed(
+                ConfirmedPrimaryItem(
+                    orderId: 301,
+                    mediaId: "live-race-01",
+                    sourceVersion: "1:original",
+                    bucketId: "cam",
+                    primaryHash: inlineHash,
+                    captureAtMs: 1_780_000_000_301,
+                    pairingId: "p-race"
+                )
+            )
+        }
+        try await awaitBoundedEvent(stream: batch1Gates.cancelled, message: "handlePrimaryConfirmed 未按时抢占取消 batch1") {
+            uploader.releaseHold(for: "old-03")
+            inlineTask.cancel()
+        }
+
+        let batch2Task = Task { await coord.runIfAllowed(isForeground: true) }
+        try await awaitBoundedEvent(stream: batch2Gates.entered, message: "batch2 未能在 draining 窗口期启动并进入 live-race-01") {
+            uploader.releaseHold(for: "live-race-01")
+            uploader.releaseHold(for: "old-03")
+            batch2Task.cancel()
+        }
+
+        // 先放行 batch1（让 inlineTask 醒来并抢占取消正在上传的 batch2），再放行 batch2。
+        uploader.releaseHold(for: "old-03")
+        try await awaitBoundedEvent(stream: batch2Gates.cancelled, message: "inlineTask 未按时抢占取消并发启动的 batch2") {
+            uploader.releaseHold(for: "live-race-01")
+            batch2Task.cancel()
+        }
+        uploader.releaseHold(for: "live-race-01")
+
+        let inlineRes = await inlineTask.value
+        let _ = await batch1Task.value
+        let _ = await batch2Task.value
+
+        XCTAssertEqual(inlineRes, .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0))
+        XCTAssertEqual(try store.companionOrder(mediaId: "live-race-01", primaryHash: inlineHash)?.state, .confirmed)
+        let activeAfterDrain = await coord.hasActiveTask
+        XCTAssertFalse(activeAfterDrain, "直传与并发 runIfAllowed 交织后绝不可残留已完成却未清空的 activeTask")
+
+        // 2. 验证 inlineLiveTask 正在运行时调用 runIfAllowed() 同样不会破坏或泄漏 activeTask；
+        //    完成后下一次 runIfAllowed 必须实际排空全部剩余队列。
+        let inline2Hash = String(repeating: "8e", count: 32)
+        let inline2Gates = uploader.armHold(for: "live-race-02")
+        let inline2Task = Task {
+            await coord.handlePrimaryConfirmed(
+                ConfirmedPrimaryItem(
+                    orderId: 302,
+                    mediaId: "live-race-02",
+                    sourceVersion: "1:original",
+                    bucketId: "cam",
+                    primaryHash: inline2Hash,
+                    captureAtMs: 1_780_000_000_302,
+                    pairingId: "p-race"
+                )
+            )
+        }
+        try await awaitBoundedEvent(stream: inline2Gates.entered, message: "inline2 未按时进入 live-race-02") {
+            uploader.releaseHold(for: "live-race-02")
+            inline2Task.cancel()
+        }
+        let overlapRes = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(overlapRes, .empty)
+        let activeDuringInline2 = await coord.hasActiveTask
+        XCTAssertFalse(activeDuringInline2)
+        uploader.releaseHold(for: "live-race-02")
+        let inline2Res = await inline2Task.value
+        XCTAssertEqual(inline2Res, .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0))
+
+        let remainingDrain = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(remainingDrain, .processed(confirmed: 3, skippedEdited: 0, failed: 0, deferred: 0))
+        let activeFinal = await coord.hasActiveTask
+        XCTAssertFalse(activeFinal)
+        XCTAssertEqual(try store.companionOrder(mediaId: "old-01", primaryHash: String(repeating: "11", count: 32))?.state, .confirmed)
+        XCTAssertEqual(try store.companionOrder(mediaId: "old-02", primaryHash: String(repeating: "22", count: 32))?.state, .confirmed)
+        XCTAssertEqual(try store.companionOrder(mediaId: "old-03", primaryHash: String(repeating: "33", count: 32))?.state, .confirmed)
+    }
+
+    /// PR #2316 #4（CodeRabbit Major #10）：若静图确认后照片被编辑导致当前资产 `sourceVersion` 不匹配，
+    /// 绝不允许提取或将新版 `.MOV` 错配上传到旧 `primaryHash` 之下。
+    func test_edited_live_photo_version_mismatch_never_uploads_new_mov_under_stale_primary_hash() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("version-guard-db", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+
+        let oldMedia = "edited-live-asset"
+        let staleHash = String(repeating: "3a", count: 32)
+        let updatedHash = String(repeating: "4b", count: 32)
+        let toctouMedia = "toctou-edited-asset"
+        let toctouHash = String(repeating: "5c", count: 32)
+        let unreadableMedia = "unreadable-ver-asset"
+        let unreadableHash = String(repeating: "6d", count: 32)
+        let cleanMedia = "clean-ver-asset"
+        let cleanHash = String(repeating: "7e", count: 32)
+
+        _ = try store.insert(
+            NewOrder(mediaId: oldMedia, sourceVersion: "v1-old", bucketId: "cam", contentHash: staleHash, state: .confirmed, pairingId: "p-ver")
+        )
+        let staleComp = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: oldMedia, primaryHash: staleHash, pairingId: "p-ver", origin: .backfill)
+        )
+        _ = try store.insert(
+            NewOrder(mediaId: oldMedia, sourceVersion: "v2-edited", bucketId: "cam", contentHash: updatedHash, state: .confirmed, pairingId: "p-ver")
+        )
+        let updatedComp = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: oldMedia, primaryHash: updatedHash, pairingId: "p-ver", origin: .backfill)
+        )
+
+        final class MovSource: OriginalResourceSource, @unchecked Sendable {
+            private let lock = NSLock()
+            var resolvedAssets: [String] = []
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                lock.withLock { resolvedAssets.append(assetId) }
+                return .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array(resource.assetId.utf8)))
+            }
+        }
+        final class VersionScriptChecker: LivePhotoAssetChecking, @unchecked Sendable {
+            private let lock = NSLock()
+            private var scripts: [String: [LivePhotoVersionCheckResult]] = [:]
+            func setScript(_ mediaId: String, expectedVersion: String, results: [LivePhotoVersionCheckResult]) {
+                lock.withLock { scripts["\(mediaId)|\(expectedVersion)"] = results }
+            }
+            func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> { Set(mediaIds) }
+            func captureAtMs(for mediaId: String) -> Int64 { 1_780_000_000_000 }
+            func verifySourceVersion(for mediaId: String, expectedVersion: String) async -> LivePhotoVersionCheckResult {
+                lock.withLock {
+                    let key = "\(mediaId)|\(expectedVersion)"
+                    guard var list = scripts[key], !list.isEmpty else { return .matches }
+                    if list.count > 1 {
+                        let first = list.removeFirst()
+                        scripts[key] = list
+                        return first
+                    }
+                    return list[0]
+                }
+            }
+        }
+        final class RecordingUploader: CompanionClipUploading, @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedPrimaryHashes: [String] = []
+            func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+                lock.withLock { uploadedPrimaryHashes.append(order.primaryHash) }
+                return .uploaded
+            }
+        }
+
+        let checker = VersionScriptChecker()
+        checker.setScript(oldMedia, expectedVersion: "v1-old", results: [.mismatched])
+        checker.setScript(oldMedia, expectedVersion: "v2-edited", results: [.matches])
+        // 提取前版本尚匹配，提取完 MOV 后上传前被用户编辑导致版本不再匹配（TOCTOU）。
+        checker.setScript(toctouMedia, expectedVersion: "v-toctou", results: [.matches, .mismatched])
+        checker.setScript(unreadableMedia, expectedVersion: "v-unreadable", results: [.unreadable])
+
+        let movSource = MovSource()
+        let uploader = RecordingUploader()
+        let coord = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: movSource, tempRoot: tmpDir.appendingPathComponent("version-guard-tmp", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true, pausedByUser: false, autoRuleEnabled: true,
+                    backgroundBackupEnabled: true, isForeground: fg,
+                    wifiOnly: false, onUnmetered: true,
+                    batteryLow: false, hasPhotoAccess: true
+                )
+            },
+            isForegroundProvider: { true },
+            currentPairingId: { "p-ver" },
+            livePhotoChecker: checker,
+            logger: NoopLogger()
+        )
+
+        // 1. 提取前已不匹配的旧版 v1-old：跳过且绝不把当前新版 MOV 配给 staleHash；新版 v2-edited 正常上传。
+        let batchRes = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(batchRes, .processed(confirmed: 1, skippedEdited: 1, failed: 0, deferred: 0))
+        XCTAssertEqual(try store.companionOrder(staleComp.id)?.state, .skippedEdited)
+        XCTAssertEqual(try store.companionOrder(updatedComp.id)?.state, .confirmed)
+        XCTAssertEqual(uploader.uploadedPrimaryHashes, [updatedHash])
+
+        // 2. 提取 MOV 过程中被编辑（TOCTOU）：虽拉了文件但上传前二次核验拦截，绝不上送桌面。
+        let toctouRes = await coord.handlePrimaryConfirmed(
+            ConfirmedPrimaryItem(
+                orderId: 401,
+                mediaId: toctouMedia,
+                sourceVersion: "v-toctou",
+                bucketId: "cam",
+                primaryHash: toctouHash,
+                captureAtMs: 1_780_000_000_401,
+                pairingId: "p-ver"
+            )
+        )
+        XCTAssertEqual(toctouRes, .processed(confirmed: 0, skippedEdited: 1, failed: 0, deferred: 0))
+        XCTAssertEqual(try store.companionOrder(mediaId: toctouMedia, primaryHash: toctouHash)?.state, .skippedEdited)
+        XCTAssertFalse(uploader.uploadedPrimaryHashes.contains(toctouHash))
+
+        // 3. 版本临时不可读（.unreadable）：既不误配也不误标 skippedEdited，而是留待后续重试并继续同批后续订单。
+        _ = try store.insert(
+            NewOrder(mediaId: cleanMedia, sourceVersion: "v-clean", bucketId: "cam", contentHash: cleanHash, state: .confirmed, pairingId: "p-ver")
+        )
+        _ = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: cleanMedia, primaryHash: cleanHash, pairingId: "p-ver", origin: .backfill)
+        )
+        _ = try store.insert(
+            NewOrder(mediaId: unreadableMedia, sourceVersion: "v-unreadable", bucketId: "cam", contentHash: unreadableHash, state: .confirmed, pairingId: "p-ver")
+        )
+        _ = try store.upsertCompanionOrder(
+            NewCompanionOrder(mediaId: unreadableMedia, primaryHash: unreadableHash, pairingId: "p-ver", origin: .backfill)
+        )
+
+        let unreadableRes = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(unreadableRes, .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 1))
+        XCTAssertEqual(try store.companionOrder(mediaId: unreadableMedia, primaryHash: unreadableHash)?.state, .pending)
+        XCTAssertEqual(try store.companionOrder(mediaId: cleanMedia, primaryHash: cleanHash)?.state, .confirmed)
+    }
+
+    /// PR #2316 #5（CodeRabbit Major #11）：队首照片从 iCloud 拉取 MOV 返回 `.network` 失败时，
+    /// 应仅保留该单 `.pending` 并继续完成本批后续已有本地 MOV 的订单，不因单张提取失败中止整批。
+    func test_single_item_icloud_network_fetch_failure_continues_batch_for_local_items() async throws {
+        let store = try SQLiteOrderStore(directory: tmpDir.appendingPathComponent("per-item-defer-db", isDirectory: true), logger: NoopLogger())
+        defer { store.close() }
+
+        // Phase 2 backfill 按 id DESC 消费：先 old-03（iCloud 网络失败），接着 old-02、old-01（均在本地）。
+        let h1 = String(repeating: "a1", count: 32)
+        let h2 = String(repeating: "a2", count: 32)
+        let h3 = String(repeating: "a3", count: 32)
+        _ = try store.upsertCompanionOrder(NewCompanionOrder(mediaId: "old-01", primaryHash: h1, pairingId: "p-def", origin: .backfill))
+        _ = try store.upsertCompanionOrder(NewCompanionOrder(mediaId: "old-02", primaryHash: h2, pairingId: "p-def", origin: .backfill))
+        _ = try store.upsertCompanionOrder(NewCompanionOrder(mediaId: "old-03", primaryHash: h3, pairingId: "p-def", origin: .backfill))
+
+        final class PartialCloudMovSource: OriginalResourceSource, @unchecked Sendable {
+            let networkFailIds: Set<String>
+            private let lock = NSLock()
+            var attemptedIds: [String] = []
+            init(networkFailIds: Set<String>) { self.networkFailIds = networkFailIds }
+            func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
+            func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
+                lock.withLock { attemptedIds.append(assetId) }
+                if networkFailIds.contains(assetId) {
+                    throw OriginalFetchFailure.network(reason: "iCloud download offline")
+                }
+                return .resource(OriginalResourceInfo(
+                    assetId: assetId,
+                    originalFilename: "\(assetId).MOV",
+                    uniformTypeIdentifier: "com.apple.quicktime-movie",
+                    resourceType: .pairedVideo
+                ))
+            }
+            func streamData(of resource: OriginalResourceInfo, progress: @escaping @Sendable (Double) -> Void, chunk: @escaping (Data) throws -> Void) async throws {
+                try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array(resource.assetId.utf8)))
+            }
+        }
+        final class RecordingUploader: CompanionClipUploading, @unchecked Sendable {
+            private let lock = NSLock()
+            var uploadedIds: [String] = []
+            func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
+                lock.withLock { uploadedIds.append(order.mediaId) }
+                return .uploaded
+            }
+        }
+
+        let source = PartialCloudMovSource(networkFailIds: ["old-03", "live-01"])
+        let uploader = RecordingUploader()
+        let coord = LivePhotoBackfillCoordinator(
+            store: store,
+            fetcher: OriginalFetcher(source: source, tempRoot: tmpDir.appendingPathComponent("per-item-defer-tmp", isDirectory: true)),
+            hasher: FfiHasher(),
+            uploader: uploader,
+            conditions: { fg in
+                LivePhotoBackfillConditions(
+                    paired: true, pausedByUser: false, autoRuleEnabled: true,
+                    backgroundBackupEnabled: true, isForeground: fg,
+                    wifiOnly: false, onUnmetered: true,
+                    batteryLow: false, hasPhotoAccess: true
+                )
+            },
+            isForegroundProvider: { true },
+            currentPairingId: { "p-def" },
+            logger: NoopLogger()
+        )
+
+        let backfillResult = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(backfillResult, .processed(confirmed: 2, skippedEdited: 0, failed: 0, deferred: 1))
+        XCTAssertEqual(try store.companionOrder(mediaId: "old-03", primaryHash: h3)?.state, .pending)
+        XCTAssertEqual(try store.companionOrder(mediaId: "old-02", primaryHash: h2)?.state, .confirmed)
+        XCTAssertEqual(try store.companionOrder(mediaId: "old-01", primaryHash: h1)?.state, .confirmed)
+        XCTAssertEqual(uploader.uploadedIds, ["old-02", "old-01"])
+
+        // Phase 1 (.live) 同理：live-01 iCloud 提取失败时不阻塞 live-02 本地上传。
+        let lh1 = String(repeating: "b1", count: 32)
+        let lh2 = String(repeating: "b2", count: 32)
+        _ = try store.upsertCompanionOrder(NewCompanionOrder(mediaId: "live-01", primaryHash: lh1, pairingId: "p-def", origin: .live))
+        _ = try store.upsertCompanionOrder(NewCompanionOrder(mediaId: "live-02", primaryHash: lh2, pairingId: "p-def", origin: .live))
+
+        let liveResult = await coord.runIfAllowed(isForeground: true)
+        XCTAssertEqual(liveResult, .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 1))
+        XCTAssertEqual(try store.companionOrder(mediaId: "live-01", primaryHash: lh1)?.state, .pending)
+        XCTAssertEqual(try store.companionOrder(mediaId: "live-02", primaryHash: lh2)?.state, .confirmed)
     }
 
     // MARK: - Helpers

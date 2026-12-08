@@ -193,18 +193,36 @@ public struct CompletionReceipt: Equatable, Sendable {
 public struct ConfirmedPrimaryItem: Equatable, Sendable {
     public let orderId: Int64
     public let mediaId: String
+    public let sourceVersion: String
     public let bucketId: String
     public let primaryHash: String
     public let captureAtMs: Int64
     public let pairingId: String
+    /// 桌面按哈希去重直接秒回已存在（零字节传输），多为重扫历史已备份照片而非新拍增量。
+    public let alreadyOnDesktop: Bool
+    /// 当前执行窗口是否允许传输视频（仅短任务窗口时 `photosOnly == true`，该值为 `false`）。
+    public let allowsVideo: Bool
 
-    public init(orderId: Int64, mediaId: String, bucketId: String, primaryHash: String, captureAtMs: Int64, pairingId: String) {
+    public init(
+        orderId: Int64,
+        mediaId: String,
+        sourceVersion: String = "",
+        bucketId: String,
+        primaryHash: String,
+        captureAtMs: Int64,
+        pairingId: String,
+        alreadyOnDesktop: Bool = false,
+        allowsVideo: Bool = true
+    ) {
         self.orderId = orderId
         self.mediaId = mediaId
+        self.sourceVersion = sourceVersion
         self.bucketId = bucketId
         self.primaryHash = primaryHash
         self.captureAtMs = captureAtMs
         self.pairingId = pairingId
+        self.alreadyOnDesktop = alreadyOnDesktop
+        self.allowsVideo = allowsVideo
     }
 }
 

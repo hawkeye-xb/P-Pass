@@ -417,7 +417,8 @@ final class LiveBackend: @unchecked Sendable {
                     wifiOnly: settingsStore.wifiOnly(),
                     onUnmetered: !netState.isExpensive,
                     batteryLow: BatteryState.isLow,
-                    hasPhotoAccess: level == .full || level == .limited
+                    hasPhotoAccess: level == .full || level == .limited,
+                    allowsVideo: !window.photosOnly
                 )
             },
             isForegroundProvider: { window.isAppActive },

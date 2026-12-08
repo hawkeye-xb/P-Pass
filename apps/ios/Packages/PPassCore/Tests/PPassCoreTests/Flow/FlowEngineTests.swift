@@ -693,11 +693,59 @@ final class FlowEngineTests: XCTestCase {
         XCTAssertEqual(rig.presence.calls.get(), 1)
     }
 
-    // 单张主图 CONFIRMED 后同步回调 onOrderConfirmed；回调即使内部延后或报错也不影响主图 CONFIRMED 状态。
+    // 单张主图 CONFIRMED 后同步回调 onOrderConfirmed；回调执行当下 store 行已提交为 CONFIRMED 且带上版本 / 判重 / 窗口权限。
     func testOnOrderConfirmedReceivesConfirmedPrimaryItemImmediately() async throws {
         let rig = try Rig()
         let p1 = rig.photo(1, generation: 1)
         let p2 = rig.photo(2, generation: 2)
+        let observed = Locked<[(item: ConfirmedPrimaryItem, stateAtCallback: OrderState?)]>([])
+        let engine = FlowEngine(
+            store: rig.store,
+            media: rig.source,
+            importer: rig.importer,
+            delivery: rig.delivery,
+            probe: rig.probe,
+            presence: rig.presence,
+            lease: rig.lease,
+            scheduler: rig.scheduler,
+            control: rig.control,
+            conditions: { rig.conditions.get() },
+            inScope: { rig.media.isInScope($0) },
+            pairingId: { rig.pairingId.get() },
+            logger: rig.logger,
+            clock: rig.clock.function,
+            monotonic: { 0 },
+            afterCycle: {},
+            onOrderConfirmed: { item in
+                let stateAtCallback = try? rig.store.get(item.orderId)?.state
+                observed.update { $0.append((item: item, stateAtCallback: stateAtCallback)) }
+            },
+            onPairingIdAdvertised: { _ in },
+            picked: rig.picked
+        )
+        await engine.start()
+        await engine.trigger(.mediaChange)
+        await engine.awaitIdle()
+
+        let entries = observed.get()
+        XCTAssertEqual(entries.map(\.stateAtCallback), [.confirmed, .confirmed], "onOrderConfirmed 执行当下主图订单必须已经落库 CONFIRMED")
+        let got = entries.map(\.item)
+        XCTAssertEqual(got.map(\.mediaId), [p1.mediaId, p2.mediaId])
+        XCTAssertEqual(got.map(\.sourceVersion), [p1.sourceVersion, p2.sourceVersion])
+        XCTAssertEqual(got.map(\.primaryHash), [p1.hash, p2.hash])
+        XCTAssertEqual(got.map(\.pairingId), ["e1", "e1"])
+        XCTAssertEqual(got.map(\.alreadyOnDesktop), [false, false])
+        XCTAssertEqual(got.map(\.allowsVideo), [true, true])
+        XCTAssertEqual(try rig.state(1), .confirmed)
+        XCTAssertEqual(try rig.state(2), .confirmed)
+    }
+
+    func testOnOrderConfirmedReportsAlreadyOnDesktopAndPhotosOnlyWindow() async throws {
+        let rig = try Rig()
+        let p1 = rig.photo(1, generation: 1)
+        let p2 = rig.photo(2, generation: 2)
+        rig.delivery.reportsBytes.set(false)
+        rig.lease.photosOnlyFlag.set(true)
         let confirmedItems = Locked<[ConfirmedPrimaryItem]>([])
         let engine = FlowEngine(
             store: rig.store,
@@ -728,9 +776,7 @@ final class FlowEngineTests: XCTestCase {
 
         let got = confirmedItems.get()
         XCTAssertEqual(got.map(\.mediaId), [p1.mediaId, p2.mediaId])
-        XCTAssertEqual(got.map(\.primaryHash), [p1.hash, p2.hash])
-        XCTAssertEqual(got.map(\.pairingId), ["e1", "e1"])
-        XCTAssertEqual(try rig.state(1), .confirmed)
-        XCTAssertEqual(try rig.state(2), .confirmed)
+        XCTAssertEqual(got.map(\.alreadyOnDesktop), [true, true])
+        XCTAssertEqual(got.map(\.allowsVideo), [false, false])
     }
 }

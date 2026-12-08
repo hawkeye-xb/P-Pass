@@ -1312,8 +1312,9 @@ public actor FlowEngine {
 
     private func deliverAndCommitBody(_ order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
         let request = DeliveryRequest(orderId: order.id, pairingId: pairingId, contentHash: hash, details: details)
+        let sent = SentBytes()
         setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
-        let attempt = try await deliverWithRetries(request, round: round)
+        let attempt = try await deliverWithRetries(request, round: round, observed: sent)
         let outcome: DeliveryOutcome
         switch attempt {
         case let .outcome(value): outcome = value
@@ -1345,10 +1346,13 @@ public actor FlowEngine {
                             ConfirmedPrimaryItem(
                                 orderId: order.id,
                                 mediaId: order.mediaId,
+                                sourceVersion: order.sourceVersion,
                                 bucketId: order.bucketId,
                                 primaryHash: hash,
                                 captureAtMs: details.captureAtMs,
-                                pairingId: pairingId
+                                pairingId: pairingId,
+                                alreadyOnDesktop: sent.max == 0,
+                                allowsVideo: !lease.photosOnly
                             )
                         )
                     }

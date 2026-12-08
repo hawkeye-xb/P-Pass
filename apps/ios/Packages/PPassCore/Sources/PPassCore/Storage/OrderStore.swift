@@ -10,6 +10,8 @@ public protocol OrderStore: AnyObject, Sendable, OrderCountReading {
     func get(_ id: Int64) throws -> Order?
     /// 该 media_id 当前的那一行（id 最大）。
     func currentForMedia(_ mediaId: String) throws -> Order?
+    /// 查询指定 `(mediaId, contentHash)` 对应的已确认主图订单（用于校验配对 MOV 提取时的 `sourceVersion`）。
+    func confirmedOrder(mediaId: String, contentHash: String) throws -> Order?
     /// 每个 media_id 当前的那一行，按 media_id 字节序升序（分页读，不一次读进内存）。
     func currentOrders() throws -> PagedSequence<Order>
     /// 当前行里状态属于 [states]、id > [afterId] 的，按 id 升序，最多 [limit] 条。
@@ -183,7 +185,7 @@ public final class PagedCursor<Element> {
 public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
     public static let fileName = "backup-orders.db"
     static let pageSize = 256
-    /// v4（#2307）：为 `companion_orders` 增加 `origin` 列（区分 `live` 新拍增量 vs `backfill` 存量老图；iOS 无对外用户直接删表重建）。
+    /// v4（#2307）：为 `companion_orders` 增加 `origin` 列（区分 `live` 新拍增量 vs `backfill` 存量老图；v3→v4 原地迁移保留 `orders` / `companion_orders` / `sqlite_sequence`）。
     /// v3（#2264）：新增 `companion_orders` 表跟踪 Live Photo 配对 MOV 补传状态（iOS 无对外用户，直接删表重建不搬旧数据）。
     /// v2（#1117）：订单列 `pairing_epoch` 改名 `pairing_id`。v1：iOS 首版 schema。
     static let schemaVersion: Int64 = 4
@@ -303,8 +305,30 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
         try db.query("PRAGMA user_version") { version = $0.int(0) }
         try db.exec("PRAGMA journal_mode=WAL")
         try db.exec("PRAGMA foreign_keys=OFF")
-        if version != schemaVersion {
-            // 不认识的版本（含 0 = 新库）：删表重建。iOS 首版没有需要保留的旧数据。
+        if version == 3 {
+            // v3 → v4 原地迁移：补齐 companion_orders.origin 与索引，完整保留 orders / companion_orders / sqlite_sequence。
+            try db.exec("BEGIN IMMEDIATE")
+            do {
+                var hasOrigin = false
+                try db.query("PRAGMA table_info(companion_orders)") {
+                    if $0.text(1) == "origin" { hasOrigin = true }
+                }
+                if !hasOrigin {
+                    try db.exec(
+                        "ALTER TABLE companion_orders ADD COLUMN origin TEXT NOT NULL DEFAULT 'backfill' CHECK (origin IN (\(allCompanionOrigins)))"
+                    )
+                }
+                try db.exec("DROP INDEX IF EXISTS companion_orders_state")
+                try db.exec("CREATE INDEX IF NOT EXISTS companion_orders_state ON companion_orders (state, origin, id)")
+                try db.exec("CREATE INDEX IF NOT EXISTS companion_orders_media ON companion_orders (media_id, id)")
+                try db.exec("PRAGMA user_version = \(schemaVersion)")
+                try db.exec("COMMIT")
+            } catch {
+                try? db.exec("ROLLBACK")
+                throw error
+            }
+        } else if version != schemaVersion {
+            // 不认识的版本（含 0 = 新库 / v1 / v2）：删表重建。
             try db.exec("BEGIN IMMEDIATE")
             do {
                 for t in tables { try db.exec("DROP TABLE IF EXISTS \(t)") }
@@ -455,6 +479,13 @@ public final class SQLiteOrderStore: OrderStore, @unchecked Sendable {
 
     public func currentForMedia(_ mediaId: String) throws -> Order? {
         try orders("SELECT \(Self.columns) FROM orders WHERE media_id = ? ORDER BY id DESC LIMIT 1", [.text(mediaId)]).first
+    }
+
+    public func confirmedOrder(mediaId: String, contentHash: String) throws -> Order? {
+        try orders(
+            "SELECT \(Self.columns) FROM orders WHERE media_id = ? AND content_hash = ? AND state = 'CONFIRMED' ORDER BY id DESC LIMIT 1",
+            [.text(mediaId), .text(contentHash)]
+        ).first
     }
 
     public func currentOrders() throws -> PagedSequence<Order> {

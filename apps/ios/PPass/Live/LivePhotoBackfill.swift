@@ -15,6 +15,31 @@ struct LivePhotoBackfillConditions: Equatable, Sendable {
     let onUnmetered: Bool
     let batteryLow: Bool
     let hasPhotoAccess: Bool
+    let allowsVideo: Bool
+
+    init(
+        paired: Bool,
+        pausedByUser: Bool,
+        autoRuleEnabled: Bool,
+        backgroundBackupEnabled: Bool,
+        isForeground: Bool,
+        wifiOnly: Bool,
+        onUnmetered: Bool,
+        batteryLow: Bool,
+        hasPhotoAccess: Bool,
+        allowsVideo: Bool = true
+    ) {
+        self.paired = paired
+        self.pausedByUser = pausedByUser
+        self.autoRuleEnabled = autoRuleEnabled
+        self.backgroundBackupEnabled = backgroundBackupEnabled
+        self.isForeground = isForeground
+        self.wifiOnly = wifiOnly
+        self.onUnmetered = onUnmetered
+        self.batteryLow = batteryLow
+        self.hasPhotoAccess = hasPhotoAccess
+        self.allowsVideo = allowsVideo
+    }
 }
 
 enum LivePhotoBackfillSkipReason: Equatable, Sendable {
@@ -22,6 +47,7 @@ enum LivePhotoBackfillSkipReason: Equatable, Sendable {
     case pausedByUser
     case autoRuleDisabled
     case backgroundBackupDisabled
+    case photosOnlyWindow
     case wifiRequired
     case batteryLow
     case noPhotoAccess
@@ -44,6 +70,7 @@ enum LivePhotoBackfillGate {
         if !c.isForeground && !c.backgroundBackupEnabled {
             return .backgroundBackupDisabled
         }
+        guard c.allowsVideo else { return .photosOnlyWindow }
         switch origin {
         case .live:
             if c.wifiOnly && !c.onUnmetered {
@@ -180,13 +207,30 @@ struct FfiCompanionBlobImporter: CompanionBlobImporting {
     }
 }
 
+/// 提取配对 `.MOV` 前后对 `PHAsset` 最新内容版本与主图订单 `sourceVersion` 的一致性判定结果。
+enum LivePhotoVersionCheckResult: Equatable, Sendable {
+    case matches
+    case mismatched
+    case assetMissing
+    case unreadable
+}
+
 /// #2264: 元数据级 Live Photo 探测（只读 PHAsset 元数据，绝不触发 iCloud 下载或读文件字节）。
 protocol LivePhotoAssetChecking: Sendable {
     func livePhotoMediaIds(among mediaIds: [String]) -> Set<String>
     func captureAtMs(for mediaId: String) -> Int64
+    func verifySourceVersion(for mediaId: String, expectedVersion: String) async -> LivePhotoVersionCheckResult
+}
+
+extension LivePhotoAssetChecking {
+    func verifySourceVersion(for mediaId: String, expectedVersion: String) async -> LivePhotoVersionCheckResult {
+        .matches
+    }
 }
 
 struct PhotoKitLivePhotoChecker: LivePhotoAssetChecking {
+    private let contents = OriginalContentReader()
+
     func livePhotoMediaIds(among mediaIds: [String]) -> Set<String> {
         guard !mediaIds.isEmpty else { return [] }
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: mediaIds, options: nil)
@@ -204,6 +248,25 @@ struct PhotoKitLivePhotoChecker: LivePhotoAssetChecking {
             return 0
         }
         return PhotoMediaSource.capturedAtMs(asset) ?? 0
+    }
+
+    func verifySourceVersion(for mediaId: String, expectedVersion: String) async -> LivePhotoVersionCheckResult {
+        guard !expectedVersion.isEmpty else { return .matches }
+        guard PhotoMediaSource.canReadPhotoKit(PhotoKitAuthorization().currentLevel()) else {
+            return .unreadable
+        }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [mediaId], options: nil).firstObject else {
+            return .assetMissing
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let content = await contents.read(asset, resources: resources)
+        if content.version == expectedVersion {
+            return .matches
+        }
+        if content.degraded {
+            return .unreadable
+        }
+        return .mismatched
     }
 }
 
@@ -779,12 +842,15 @@ actor LivePhotoBackfillCoordinator {
     private let isEngineBusy: @Sendable () -> Bool
     private let logger: CoreLogger
     private var activeTask: Task<LivePhotoBackfillRunResult, Never>?
-    private var activeTaskGeneration: UInt64 = 0
+    /// 仅追踪空闲批次 `activeTask` 自身生命周期，绝不被直传 `inlineLiveTask` 递增。
+    private var activeTaskId: UInt64 = 0
     /// 当前后台协调器正在执行的队列阶段（`.live` 或 `.backfill`），供网络/开关实时重检门禁使用。
     private var activeOrigin: CompanionOrderOrigin?
     /// 主流程 `onOrderConfirmed` 触发的同轮直传子任务（与空闲协调器 `activeTask` 分开追踪，不被主引擎抢占信号误杀）。
     private var inlineLiveTask: Task<LivePhotoBackfillRunResult, Never>?
-    private var inlineLiveGeneration: UInt64 = 0
+    private var inlineLiveId: UInt64 = 0
+    /// 跨空闲批次与同轮直传共享的全局单调认领代次，用于 `claimedOrderOwners` 归属隔离。
+    private var nextClaimGeneration: UInt64 = 0
     /// 仅在用户/停备显式停止（`cancelForUserStop`）时递增；`cancelForPrimaryPreempt` 不递增。
     private var userStopGeneration: UInt64 = 0
     /// 上一个已取消但尚未完成退出清理的批次屏障：新批次在重领订单前先等待其完成订单退回，避免跨批次争抢同一订单。
@@ -842,6 +908,23 @@ actor LivePhotoBackfillCoordinator {
         }
         let activePairingId = currentPairingId?()
         let effectivePairingId = (activePairingId?.isEmpty == false ? activePairingId : nil) ?? item.pairingId
+        if item.alreadyOnDesktop {
+            // 桌面按哈希判重直接秒回（如重扫历史已备份静图）：仅幂等记为 `.backfill` 并遵守仅 Wi-Fi 与 8 张批次上限，
+            // 绝不误标为 `.live` 绕过蜂窝与批次门禁，也不在主流程确认轮抢占提取/上传 MOV。
+            do {
+                _ = try store.upsertCompanionOrder(
+                    NewCompanionOrder(
+                        mediaId: item.mediaId,
+                        primaryHash: item.primaryHash,
+                        pairingId: effectivePairingId,
+                        origin: .backfill
+                    )
+                )
+            } catch {
+                logger.log("live-backfill: dedup backfill upsert failed: \(error)")
+            }
+            return .empty
+        }
         let companion: CompanionOrder
         do {
             companion = try store.upsertCompanionOrder(
@@ -859,6 +942,9 @@ actor LivePhotoBackfillCoordinator {
         if companion.state.isSettled {
             return .empty
         }
+        guard item.allowsVideo else {
+            return .skipped(.photosOnlyWindow)
+        }
         let isForeground = isForegroundProvider?() ?? true
         if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground), origin: .live) {
             return .skipped(skip)
@@ -866,13 +952,20 @@ actor LivePhotoBackfillCoordinator {
         if Task.isCancelled { return .empty }
 
         let stopGenAtEntry = userStopGeneration
-        cancelForPrimaryPreempt()
-        if let previousDraining = drainingTask {
-            drainingTask = nil
-            _ = await previousDraining.value
+        while activeTask != nil || drainingTask != nil {
+            if activeTask != nil {
+                cancelForPrimaryPreempt()
+            }
+            if let previousDraining = drainingTask {
+                drainingTask = nil
+                _ = await previousDraining.value
+            }
+            if Task.isCancelled || userStopGeneration != stopGenAtEntry {
+                return .empty
+            }
         }
-        if Task.isCancelled || userStopGeneration != stopGenAtEntry {
-            return .empty
+        guard item.allowsVideo else {
+            return .skipped(.photosOnlyWindow)
         }
         if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground), origin: .live) {
             return .skipped(skip)
@@ -889,16 +982,18 @@ actor LivePhotoBackfillCoordinator {
             return .empty
         }
 
-        activeTaskGeneration &+= 1
-        let myGeneration = activeTaskGeneration
-        inlineLiveGeneration = myGeneration
+        inlineLiveId &+= 1
+        let myInlineId = inlineLiveId
+        nextClaimGeneration &+= 1
+        let myClaimGeneration = nextClaimGeneration
         let task = Task { [weak self] () -> LivePhotoBackfillRunResult in
             guard let self else { return .empty }
             return await self.runInlineLiveOrder(
                 latest,
                 isForeground: isForeground,
-                batchGeneration: myGeneration,
-                captureAtMsHint: item.captureAtMs
+                batchGeneration: myClaimGeneration,
+                captureAtMsHint: item.captureAtMs,
+                expectedSourceVersionHint: item.sourceVersion
             )
         }
         inlineLiveTask = task
@@ -907,7 +1002,7 @@ actor LivePhotoBackfillCoordinator {
         } onCancel: {
             task.cancel()
         }
-        if inlineLiveGeneration == myGeneration {
+        if inlineLiveId == myInlineId {
             inlineLiveTask = nil
         }
         return result
@@ -917,7 +1012,8 @@ actor LivePhotoBackfillCoordinator {
         _ order: CompanionOrder,
         isForeground: Bool,
         batchGeneration: UInt64,
-        captureAtMsHint: Int64
+        captureAtMsHint: Int64,
+        expectedSourceVersionHint: String = ""
     ) async -> LivePhotoBackfillRunResult {
         switch await processOrderStep(
             order,
@@ -925,7 +1021,8 @@ actor LivePhotoBackfillCoordinator {
             lane: .inlineWithPrimary,
             isForeground: isForeground,
             batchGeneration: batchGeneration,
-            captureAtMsHint: captureAtMsHint
+            captureAtMsHint: captureAtMsHint,
+            expectedSourceVersionHint: expectedSourceVersionHint
         ) {
         case .confirmed:
             return .processed(confirmed: 1, skippedEdited: 0, failed: 0, deferred: 0)
@@ -933,7 +1030,7 @@ actor LivePhotoBackfillCoordinator {
             return .processed(confirmed: 0, skippedEdited: 1, failed: 0, deferred: 0)
         case .failed:
             return .processed(confirmed: 0, skippedEdited: 0, failed: 1, deferred: 0)
-        case .deferred, .deferredByBusy, .cancelled:
+        case .deferredItem, .deferredBatch, .deferredByBusy, .cancelled:
             return .processed(confirmed: 0, skippedEdited: 0, failed: 0, deferred: 1)
         case let .stoppedMidRun(skip):
             return .stoppedMidRun(skip)
@@ -951,8 +1048,10 @@ actor LivePhotoBackfillCoordinator {
         if let activeTask {
             return await activeTask.value
         }
-        activeTaskGeneration &+= 1
-        let myGeneration = activeTaskGeneration
+        activeTaskId &+= 1
+        let myTaskId = activeTaskId
+        nextClaimGeneration &+= 1
+        let myClaimGeneration = nextClaimGeneration
         let previousDraining = drainingTask
         drainingTask = nil
         let task = Task { [weak self] () -> LivePhotoBackfillRunResult in
@@ -961,11 +1060,11 @@ actor LivePhotoBackfillCoordinator {
                 _ = await previousDraining.value
             }
             if Task.isCancelled { return .empty }
-            return await self.executeBatch(isForeground: isForeground, batchGeneration: myGeneration)
+            return await self.executeBatch(isForeground: isForeground, batchGeneration: myClaimGeneration)
         }
         activeTask = task
         let result = await task.value
-        if activeTaskGeneration == myGeneration {
+        if activeTaskId == myTaskId {
             activeTask = nil
         }
         return result
@@ -973,7 +1072,7 @@ actor LivePhotoBackfillCoordinator {
 
     /// 主引擎获取租约或抢占单租约 `NativeProvider` 时调用：只取消空闲调度批次，绝不误杀当轮随主流程直传的 `inlineLiveTask`。
     func cancelForPrimaryPreempt() {
-        activeTaskGeneration &+= 1
+        activeTaskId &+= 1
         if let running = activeTask {
             running.cancel()
             drainingTask = running
@@ -1090,7 +1189,10 @@ actor LivePhotoBackfillCoordinator {
         case confirmed
         case skippedEdited
         case failed
-        case deferred
+        /// 单张可继续的瞬态失败（如 iCloud MOV `.network` / `.localStorageFull` 或版本临时不可读）：保留本单 `.pending`，继续本批后续订单。
+        case deferredItem
+        /// 整批不可继续的失败（如桌面不可达/超限 `.networkUnavailable`）：保留 `.pending`，结束本批。
+        case deferredBatch
         case deferredByBusy
         case skippedClaim
         case cancelled
@@ -1103,7 +1205,8 @@ actor LivePhotoBackfillCoordinator {
         lane: CompanionUploadLane,
         isForeground: Bool,
         batchGeneration: UInt64,
-        captureAtMsHint: Int64 = 0
+        captureAtMsHint: Int64 = 0,
+        expectedSourceVersionHint: String = ""
     ) async -> OrderStepOutcome {
         if Task.isCancelled { return .cancelled }
         if let skip = LivePhotoBackfillGate.evaluate(currentConditions(fallbackForeground: isForeground), origin: origin) {
@@ -1120,6 +1223,42 @@ actor LivePhotoBackfillCoordinator {
             return .skippedClaim
         }
         claimedOrderOwners[order.id] = batchGeneration
+
+        let confirmedPrimary = try? store.confirmedOrder(mediaId: order.mediaId, contentHash: order.primaryHash)
+        let primaryOrder = confirmedPrimary ?? (try? store.currentForMedia(order.mediaId))
+        let expectedSourceVersion: String? = !expectedSourceVersionHint.isEmpty
+            ? expectedSourceVersionHint
+            : confirmedPrimary?.sourceVersion
+
+        func verifyCurrentAssetVersionMatches() async -> OrderStepOutcome? {
+            guard let expectedSourceVersion,
+                  !expectedSourceVersion.isEmpty,
+                  let checker = livePhotoChecker
+            else { return nil }
+            let check = await checker.verifySourceVersion(for: order.mediaId, expectedVersion: expectedSourceVersion)
+            if Task.isCancelled {
+                _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
+                return .cancelled
+            }
+            switch check {
+            case .matches:
+                return nil
+            case .mismatched, .assetMissing:
+                // 静图确认后照片被编辑：禁止把新版 MOV 配到旧 primaryHash 之下。
+                if releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .skippedEdited) {
+                    return .skippedEdited
+                }
+                return .skippedClaim
+            case .unreadable:
+                _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
+                return .deferredItem
+            }
+        }
+
+        if let mismatchOutcome = await verifyCurrentAssetVersionMatches() {
+            return mismatchOutcome
+        }
+
         do {
             let result = try await fetcher.fetchPairedVideoAndHash(assetId: order.mediaId) { url in
                 try self.hasher.blake3Hex(ofFileAt: url)
@@ -1141,7 +1280,9 @@ actor LivePhotoBackfillCoordinator {
                     _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
                     return .deferredByBusy
                 }
-                let primaryOrder = try? store.currentForMedia(order.mediaId)
+                if let mismatchOutcome = await verifyCurrentAssetVersionMatches() {
+                    return mismatchOutcome
+                }
                 let sourceAlbum = primaryOrder.flatMap { sourceAlbumResolver?($0) }
                 let captureAtMs = captureAtMsHint > 0
                     ? captureAtMsHint
@@ -1172,7 +1313,7 @@ actor LivePhotoBackfillCoordinator {
                     return .skippedClaim
                 case .networkUnavailable:
                     _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
-                    return .deferred
+                    return .deferredBatch
                 case .failed:
                     if releaseClaimAndTransition(
                         orderId: order.id,
@@ -1197,7 +1338,7 @@ actor LivePhotoBackfillCoordinator {
                 return .skippedClaim
             case .network, .localStorageFull:
                 _ = releaseClaimAndTransition(orderId: order.id, batchGeneration: batchGeneration, to: .pending)
-                return .deferred
+                return .deferredItem
             case .unavailable:
                 if releaseClaimAndTransition(
                     orderId: order.id,
@@ -1281,7 +1422,9 @@ actor LivePhotoBackfillCoordinator {
                     skippedEdited += 1
                 case .failed:
                     failed += 1
-                case .deferred, .deferredByBusy:
+                case .deferredItem:
+                    deferred += 1
+                case .deferredBatch, .deferredByBusy:
                     deferred += 1
                     liveStoppedByNetworkOrBusy = true
                     break liveDrainLoop
@@ -1350,7 +1493,9 @@ actor LivePhotoBackfillCoordinator {
                 skippedEdited += 1
             case .failed:
                 failed += 1
-            case .deferred, .deferredByBusy:
+            case .deferredItem:
+                deferred += 1
+            case .deferredBatch, .deferredByBusy:
                 deferred += 1
                 break backfillLoop
             case .skippedClaim:
