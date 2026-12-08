@@ -65,3 +65,7 @@ tempfile = "3"
 bao-tree = "0.17.0"
 iroh-blobs = { version = "0.105.0", default-features = false, features = ["fs-store"] }
 futures-core.workspace = true
+# #1180: a plain-HTTP local relay makes a real test endpoint come online
+# (`Endpoint::online()` never resolves for relay-less loopback configs), so the
+# probe-window tests exercise the production path without TLS trust setup.
+iroh-relay = { version = "1.6.0", features = ["server"] }
