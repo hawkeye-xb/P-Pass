@@ -36,6 +36,8 @@ public actor FlowEngine {
     private let isForeground: @Sendable () -> Bool
     /// 「自动备份」规则开关；关时只跑手选队列。
     private let autoRuleEnabled: @Sendable () -> Bool
+    /// 可注入退避等待（默认走 `taskSleepMs`，单测注入虚拟时间/闸门）。
+    private let sleep: @Sendable (Int64) async throws -> Void
 
     // MARK: 状态（只在 actor 上读写）
 
@@ -73,6 +75,8 @@ public actor FlowEngine {
     static let countPage = 256
     static let presencePage = 500
     static let progressRefreshMs: Int64 = 1_000
+    /// 同轮 `pathFailure` 短退避等待序列（2s / 4s，总额外退避封顶 6s）。
+    static let pathFailureRetryDelaysMs: [Int64] = [2_000, 4_000]
     /// 在跑时合并进来的这些触发意味着待办可能变了：当场重算（只读元数据），不等这一轮结束。
     static let recountWhileRunning: Set<TriggerReason> = [.mediaChange, .foregroundMediaChange, .scopeAdded, .appForeground]
 
@@ -97,7 +101,8 @@ public actor FlowEngine {
         onView: @escaping @Sendable (EngineView) -> Void = { _ in },
         picked: PickedStore? = nil,
         isForeground: @escaping @Sendable () -> Bool = { true },
-        autoRuleEnabled: @escaping @Sendable () -> Bool = { true }
+        autoRuleEnabled: @escaping @Sendable () -> Bool = { true },
+        sleep: (@Sendable (Int64) async throws -> Void)? = nil
     ) {
         self.store = store
         self.media = media
@@ -120,6 +125,7 @@ public actor FlowEngine {
         self.picked = picked
         self.isForeground = isForeground
         self.autoRuleEnabled = autoRuleEnabled
+        self.sleep = sleep ?? taskSleepMs
         paused = control.paused()
         waitReason = control.waitReason()
     }
@@ -772,7 +778,7 @@ public actor FlowEngine {
                 log("order \(order.id) picked twice in one round; stopping to avoid a spin")
                 return nil
             }
-            switch try await process(item, pairingId: pairingId) {
+            switch try await process(item, round: round, pairingId: pairingId) {
             case .next: break
             case let .exit(reason): return reason
             }
@@ -794,7 +800,18 @@ public actor FlowEngine {
 
     private enum StepResult {
         case next
-        case exit(WaitReason)
+        case exit(WaitReason?)
+    }
+
+    private enum DeliveryAttemptResult {
+        case outcome(DeliveryOutcome)
+        case stop(WaitReason?)
+    }
+
+    private enum RetryDecision {
+        case retry
+        case abortRetry
+        case stop(WaitReason?)
     }
 
     private enum DiscoveryStep {
@@ -918,16 +935,16 @@ public actor FlowEngine {
         if let s = p.scanTo { try store.advanceScan(s) }
     }
 
-    private func process(_ item: WorkItem, pairingId: String) async throws -> StepResult {
+    private func process(_ item: WorkItem, round: Round, pairingId: String) async throws -> StepResult {
         switch item {
-        case let .existing(order, _): return try await processExisting(order, pairingId: pairingId)
-        case let .fresh(snapshot, origin): return try await processFresh(snapshot, origin, pairingId: pairingId)
-        case let .picked(item): return try await processPicked(item, pairingId: pairingId)
+        case let .existing(order, _): return try await processExisting(order, round: round, pairingId: pairingId)
+        case let .fresh(snapshot, origin): return try await processFresh(snapshot, origin, round: round, pairingId: pairingId)
+        case let .picked(item): return try await processPicked(item, round: round, pairingId: pairingId)
         }
     }
 
     /// 传输手选照片：复用传输链路，但不查照片库、不建 order、不推进游标、不对账。
-    private func processPicked(_ item: PickedItem, pairingId pid: String) async throws -> StepResult {
+    private func processPicked(_ item: PickedItem, round: Round, pairingId pid: String) async throws -> StepResult {
         guard let picked else { return .next }
         processingPicked = true
         var startStatus = status
@@ -974,8 +991,14 @@ public actor FlowEngine {
         let sent = SentBytes()
         return try await releasingOnAbort(hash) {
             self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: resolvedItem.fileName, bytesSent: 0, totalBytes: size), processingPicked: true))
-            var outcome = try await self.deliverOnce(request, observed: sent)
-            if case .itemFailure = outcome { outcome = try await self.deliverOnce(request, observed: sent) }
+            let attempt = try await self.deliverWithRetries(request, round: round, isPicked: true, observed: sent)
+            let outcome: DeliveryOutcome
+            switch attempt {
+            case let .outcome(value): outcome = value
+            case let .stop(wait):
+                self.importer.release(hash)
+                return .exit(wait)
+            }
             switch outcome {
             case let .confirmed(receipt):
                 let valid = receipt.queueSequence == request.orderId && receipt.pairingId == pid && (receipt.contentHash == nil || receipt.contentHash == hash)
@@ -1046,7 +1069,7 @@ public actor FlowEngine {
         return (nil, reason)
     }
 
-    private func processFresh(_ snapshot: MediaSnapshot, _ origin: Origin, pairingId: String) async throws -> StepResult {
+    private func processFresh(_ snapshot: MediaSnapshot, _ origin: Origin, round: Round, pairingId: String) async throws -> StepResult {
         let progress = progressOf(snapshot, origin)
         let details: MediaDetails?
         do {
@@ -1114,14 +1137,14 @@ public actor FlowEngine {
             return try await releasingOnAbort(hash) {
                 let row = try self.store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: hash, state: .transferring, pairingId: pairingId))
                 self.bump()
-                return try await self.deliverAndCommit(row, hash: hash, details: details, progress: progress, pairingId: pairingId)
+                return try await self.deliverAndCommit(row, hash: hash, details: details, progress: progress, round: round, pairingId: pairingId)
             }
         }
     }
 
     /// 已有 order（遗留续传 / 对账补传）：开始前按原图、版本、范围重检；重新导入拿 hash 与行里记的比对，
     /// 通过后置为传输中。已有 order 提交时**不推进任何游标**。
-    private func processExisting(_ order: Order, pairingId: String) async throws -> StepResult {
+    private func processExisting(_ order: Order, round: Round, pairingId: String) async throws -> StepResult {
         let transferring = order.state == .transferring
         let details: MediaDetails?
         do {
@@ -1184,14 +1207,14 @@ public actor FlowEngine {
                     }
                     let row = try self.store.insert(NewOrder(mediaId: order.mediaId, sourceVersion: order.sourceVersion, bucketId: order.bucketId, contentHash: hash, state: .transferring, pairingId: pairingId))
                     self.bump()
-                    return try await self.deliverAndCommit(row, hash: hash, details: details, progress: Progress(), pairingId: pairingId)
+                    return try await self.deliverAndCommit(row, hash: hash, details: details, progress: Progress(), round: round, pairingId: pairingId)
                 }
                 guard try self.store.transition(order.id, expected: OrderState.open, to: .transferring, contentHash: hash), var row = try self.store.get(order.id) else {
                     self.importer.release(hash)
                     return .next
                 }
                 row.contentHash = hash
-                return try await self.deliverAndCommit(row, hash: hash, details: details, progress: Progress(), pairingId: pairingId)
+                return try await self.deliverAndCommit(row, hash: hash, details: details, progress: Progress(), round: round, pairingId: pairingId)
             }
         }
     }
@@ -1232,16 +1255,16 @@ public actor FlowEngine {
     }
 
     /// 每张开始/结束各打一行日志（仅 hash 前缀、字节数、耗时，不含文件名）。
-    private func deliverAndCommit(_ order: Order, hash: String, details: MediaDetails, progress: Progress, pairingId: String) async throws -> StepResult {
+    private func deliverAndCommit(_ order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
         let started = monotonic()
         let tag = "order \(order.id) hash=\(hash.prefix(8)) bytes=\(details.sizeBytes)"
         log("item start: \(tag)")
         do {
-            let result = try await deliverAndCommitBody(order, hash: hash, details: details, progress: progress, pairingId: pairingId)
+            let result = try await deliverAndCommitBody(order, hash: hash, details: details, progress: progress, round: round, pairingId: pairingId)
             let ended: String
             switch result {
             case .next: ended = "next"
-            case let .exit(reason): ended = "exit(\(reason.rawValue))"
+            case let .exit(reason): ended = "exit(\(reason?.rawValue ?? "stopped"))"
             }
             log("item end: \(tag) result=\(ended) elapsedMs=\(monotonic() - started)")
             return result
@@ -1251,14 +1274,16 @@ public actor FlowEngine {
         }
     }
 
-    private func deliverAndCommitBody(_ order: Order, hash: String, details: MediaDetails, progress: Progress, pairingId: String) async throws -> StepResult {
+    private func deliverAndCommitBody(_ order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
         let request = DeliveryRequest(orderId: order.id, pairingId: pairingId, contentHash: hash, details: details)
         setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
-        var outcome = try await deliverOnce(request)
-        if case let .itemFailure(reason) = outcome {
-            // 单张失败立即重试 1 次。
-            log("order \(order.id): item failure (\(reason)); retrying once")
-            outcome = try await deliverOnce(request)
+        let attempt = try await deliverWithRetries(request, round: round)
+        let outcome: DeliveryOutcome
+        switch attempt {
+        case let .outcome(value): outcome = value
+        case let .stop(wait):
+            importer.release(hash)
+            return .exit(wait)
         }
         switch outcome {
         case let .confirmed(receipt):
@@ -1311,6 +1336,61 @@ public actor FlowEngine {
             // 握手之后才收到版本拒绝（兜底）：同样不计次数、不动配对，order 保持可续传。
             log("order \(order.id): protocol version mismatch (\(side.rawValue) outdated); leaving it resumable")
             return .exit(waitReasonOf(side))
+        }
+    }
+
+    private func retryDecision(round: Round, requestPairingId: String, isPicked: Bool) -> RetryDecision {
+        if control.paused() { return .stop(nil) }
+        if let reason = waitReasonOf(conditions(), userPresent: round.userPresent) { return .stop(reason) }
+        if !lease.isHeld() { return .stop(.executionBlocked) }
+        guard let currentPairingId = pairingId() else { return .stop(.notPaired) }
+        if currentPairingId != requestPairingId { return .abortRetry }
+        if isPicked && !(isForeground() || lease.allowsPickedInBackground) { return .abortRetry }
+        return .retry
+    }
+
+    /// 传输单张并根据结果执行有限重试：
+    /// - `itemFailure`：维持既有语义，立即重试 1 次（独立计数，不占用 `pathFailure` 预算）；
+    /// - `pathFailure`（非 `pairing_changed`）：仅在网络条件、执行租约与未暂停均满足时，同轮最多短退避重试 2 次（2s / 4s）。
+    private func deliverWithRetries(
+        _ request: DeliveryRequest,
+        round: Round,
+        isPicked: Bool = false,
+        observed: SentBytes? = nil
+    ) async throws -> DeliveryAttemptResult {
+        var itemRetries = 0
+        var pathRetries = 0
+        while true {
+            let outcome = try await deliverOnce(request, observed: observed)
+            switch outcome {
+            case let .itemFailure(reason) where itemRetries == 0:
+                itemRetries += 1
+                if !isPicked {
+                    log("order \(request.orderId): item failure (\(reason)); retrying once")
+                }
+                continue
+            case let .pathFailure(reason)
+                where reason != "pairing_changed" && pathRetries < Self.pathFailureRetryDelaysMs.count:
+                try Task.checkCancellation()
+                switch retryDecision(round: round, requestPairingId: request.pairingId, isPicked: isPicked) {
+                case .retry: break
+                case .abortRetry: return .outcome(outcome)
+                case let .stop(wait): return .stop(wait)
+                }
+                let backoffMs = Self.pathFailureRetryDelaysMs[pathRetries]
+                pathRetries += 1
+                log("flow path_failure retry: orderId=\(request.orderId) attempt=\(pathRetries)/\(Self.pathFailureRetryDelaysMs.count) reason=\(reason) backoffMs=\(backoffMs)")
+                try await sleep(backoffMs)
+                try Task.checkCancellation()
+                switch retryDecision(round: round, requestPairingId: request.pairingId, isPicked: isPicked) {
+                case .retry: break
+                case .abortRetry: return .outcome(outcome)
+                case let .stop(wait): return .stop(wait)
+                }
+                continue
+            default:
+                return .outcome(outcome)
+            }
         }
     }
 

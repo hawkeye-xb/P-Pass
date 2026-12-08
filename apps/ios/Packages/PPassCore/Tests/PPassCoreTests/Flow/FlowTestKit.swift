@@ -465,6 +465,9 @@ final class Rig: @unchecked Sendable {
     let foreground = Locked(true)
     /// 自动备份规则开关。
     let autoRule = Locked(true)
+    /// 引擎请求退避等待的记录与可选可控闸门。
+    let sleeps = Locked<[Int64]>([])
+    let sleepHook = Locked<(@Sendable (Int64) async throws -> Void)?>(nil)
 
     /// 非 nil 时引擎用它（真实的 FlowDeliveryPort）而不是 [delivery] 这个假端口。
     let portOverride: ItemDelivery?
@@ -515,7 +518,15 @@ final class Rig: @unchecked Sendable {
             onView: { [views] v in views.update { $0.append(v) } },
             picked: picked,
             isForeground: { [foreground] in foreground.get() },
-            autoRuleEnabled: { [autoRule] in autoRule.get() }
+            autoRuleEnabled: { [autoRule] in autoRule.get() },
+            sleep: { [sleeps, sleepHook] ms in
+                try Task.checkCancellation()
+                sleeps.update { $0.append(ms) }
+                if let hook = sleepHook.get() {
+                    try await hook(ms)
+                }
+                try Task.checkCancellation()
+            }
         )
     }
 

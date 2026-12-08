@@ -19,11 +19,12 @@ class NET29ProviderOfflineRetryTest {
     fun `repeated provider_offline keeps retrying the same photo on every foreground heartbeat until it serves`() = runTest {
         val rig = Rig(this)
         rig.photo(1, generation = 1)
-        repeat(3) { rig.delivery.script += { classifyProviderFailure(IllegalStateException(offline)) } }
+        val attemptsPerRound = FlowEngine.PATH_FAILURE_RETRY_DELAYS_MS.size + 1
+        repeat(3 * attemptsPerRound) { rig.delivery.script += { classifyProviderFailure(IllegalStateException(offline)) } }
 
         rig.trigger()
         for (attempt in 1..3) {
-            assertEquals("attempt $attempt", attempt, rig.delivery.requests.size)
+            assertEquals("attempt $attempt", attempt * attemptsPerRound, rig.delivery.requests.size)
             assertEquals(OrderState.TRANSFERRING, rig.state(1))
             assertEquals(WaitReason.DESKTOP_UNREACHABLE, rig.control.wait)
             assertEquals("a path failure is never counted", 0, rig.store.currentForMedia(1)!!.attempts)
@@ -31,7 +32,7 @@ class NET29ProviderOfflineRetryTest {
             rig.settle()
         }
 
-        assertEquals(4, rig.delivery.requests.size)
+        assertEquals(3 * attemptsPerRound + 1, rig.delivery.requests.size)
         assertEquals(setOf(rig.delivery.requests[0].orderId), rig.delivery.requests.map { it.orderId }.toSet())
         assertEquals(OrderState.CONFIRMED, rig.state(1))
         assertNull(rig.control.wait)
