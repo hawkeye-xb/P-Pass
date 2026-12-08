@@ -180,6 +180,119 @@ class TargetedBucketQueryPerfTest {
         assertNull(scanner.existingBucketIds(setOf(999L)))
     }
 
+    @Test
+    fun `null_cursor_from_bucket_display_names_is_not_negatively_cached`() {
+        val registry = FolderRegistry(File(filesDir, "folder-registry.json"))
+        var simulateImagesNullCursor = true
+        var resolvedBuckets: Map<Long, String?> = emptyMap()
+        var collectionCallParity = 0
+
+        every {
+            resolver.query(any(), any(), any(), any(), any())
+        } answers {
+            val uri = firstArg<Uri?>()
+            val projection = secondArg<Array<String>?>()
+            val selection = thirdArg<String?>()
+            val args = arg<Array<String>?>(3)
+            queries += QueryCall(uri, projection?.toList(), selection, args?.toList())
+            val bucketId = args?.firstOrNull()?.toLongOrNull()
+            val callIdx = collectionCallParity++
+            if (simulateImagesNullCursor && bucketId == 42L) {
+                // 第 1 次查询（Images）返回 null 游标，第 2 次查询（Video）返回空非空游标
+                if (callIdx % 2 == 0) null else bucketRowsCursor(projection.orEmpty(), emptyList())
+            } else if (bucketId != null && bucketId in resolvedBuckets) {
+                bucketRowsCursor(projection.orEmpty(), listOf(bucketId to resolvedBuckets[bucketId]))
+            } else {
+                bucketRowsCursor(projection.orEmpty(), emptyList())
+            }
+        }
+        every {
+            resolver.query(any(), any(), any(), any())
+        } answers {
+            val uri = firstArg<Uri?>()
+            val projection = secondArg<Array<String>?>()
+            val bundle = thirdArg<Bundle?>()
+            val selection = bundle?.getString(ContentResolver.QUERY_ARG_SQL_SELECTION)
+            val args = bundle?.getStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS)
+            queries += QueryCall(uri, projection?.toList(), selection, args?.toList())
+            val bucketId = args?.firstOrNull()?.toLongOrNull()
+            val callIdx = collectionCallParity++
+            if (simulateImagesNullCursor && bucketId == 42L) {
+                if (callIdx % 2 == 0) null else bucketRowsCursor(projection.orEmpty(), emptyList())
+            } else if (bucketId != null && bucketId in resolvedBuckets) {
+                bucketRowsCursor(projection.orEmpty(), listOf(bucketId to resolvedBuckets[bucketId]))
+            } else {
+                bucketRowsCursor(projection.orEmpty(), emptyList())
+            }
+        }
+
+        // 子场景 A：SourceAlbumResolver 遇到 null 游标不得写入 60s 负缓存
+        val albumResolver = SourceAlbumResolver.forAndroid(context, registry)
+        assertNull(albumResolver.resolve(requestForBucket(42L)))
+        simulateImagesNullCursor = false
+        resolvedBuckets = mapOf(42L to "Camera")
+        assertEquals(
+            "临时 null 游标恢复后，同一 60s TTL 内再次解析必须立即拿到 Camera",
+            "Camera",
+            albumResolver.resolve(requestForBucket(42L)),
+        )
+
+        // 子场景 B：LocalSourceAlbums（MediaBucketNameCache）遇到 null 游标同样不得写入 60s 负缓存
+        clearLocalSourceBucketNameCache()
+        every { prefs.getString("bucket_ids", null) } returns "42"
+        every { prefs.getString("since_sec", null) } returns null
+        simulateImagesNullCursor = true
+        resolvedBuckets = emptyMap()
+        collectionCallParity = 0
+        assertEquals(emptyList<String>(), loadLocalBackupAlbumSnapshots(context).map { it.name })
+
+        simulateImagesNullCursor = false
+        resolvedBuckets = mapOf(42L to "Camera")
+        assertEquals(
+            "MediaBucketNameCache 不得因 null 游标写入负缓存，恢复后应立即解析到 Camera",
+            listOf("Camera"),
+            loadLocalBackupAlbumSnapshots(context).map { it.name },
+        )
+
+        // 子场景 C：两次查询都返回非空空游标时，负缓存仍保持生效
+        queries.clear()
+        assertNull(albumResolver.resolve(requestForBucket(999L)))
+        val afterMissing = queries.size
+        assertTrue(afterMissing > 0)
+        assertNull(albumResolver.resolve(requestForBucket(999L)))
+        assertEquals("全部集合均返回非空空游标时应保留 60s 负缓存", afterMissing, queries.size)
+    }
+
+    @Test
+    fun `bucket_display_names_distinguishes_null_cursor_failure_from_valid_empty_cursors`() {
+        val imagesUri = mockk<Uri>(relaxed = true)
+        val videoUri = mockk<Uri>(relaxed = true)
+        val scanner = MediaScanner(resolver, mediaCollections = { listOf(imagesUri, videoUri) })
+
+        // 1) Images 返回 null 游标、Video 返回空游标 → 未命中且含 null 游标，必须返回 null（不可判定）
+        every { resolver.query(any(), any(), any(), any(), any()) } answers {
+            val uri = firstArg<Uri?>()
+            val projection = secondArg<Array<String>?>()
+            if (uri == imagesUri) null else bucketRowsCursor(projection.orEmpty(), emptyList())
+        }
+        assertNull(scanner.bucketDisplayNames(setOf(42L)))
+
+        // 2) Images 返回 null 游标、Video 命中 42L → 命中优先，正常返回 mapOf(42L to "Movies")
+        every { resolver.query(any(), any(), any(), any(), any()) } answers {
+            val uri = firstArg<Uri?>()
+            val projection = secondArg<Array<String>?>()
+            if (uri == imagesUri) null else bucketRowsCursor(projection.orEmpty(), listOf(42L to "Movies"))
+        }
+        assertEquals(mapOf(42L to "Movies"), scanner.bucketDisplayNames(setOf(42L)))
+
+        // 3) 两个集合均返回非空空游标 → 确认不存在，返回非 null 空映射以支持负缓存
+        every { resolver.query(any(), any(), any(), any(), any()) } answers {
+            val projection = secondArg<Array<String>?>()
+            bucketRowsCursor(projection.orEmpty(), emptyList())
+        }
+        assertEquals(emptyMap<Long, String?>(), scanner.bucketDisplayNames(setOf(42L)))
+    }
+
     private fun stubResolverBuckets(buckets: Map<Long, String?>) {
         every {
             resolver.query(

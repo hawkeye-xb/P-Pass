@@ -131,7 +131,7 @@ class BackupUiStateHolder internal constructor(
     private val scannerFactory: () -> MediaScanner = { MediaScanner(context.contentResolver) },
     private val mediaAccessProvider: () -> MediaAccess = { currentMediaAccess(context) },
     private val folderBucketsOverride: (() -> Set<Long>)? = null,
-    private val mergedDuplicatesProvider: (Set<Long>?, Long?) -> Int = { bucketIds, sinceSec ->
+    private val mergedDuplicatesProvider: suspend (Set<Long>?, Long?) -> Int = { bucketIds, sinceSec ->
         runCatching {
             com.hawkeyexb.ppass.backup.flow.liveFlowRuntime()?.store?.readCurrentOrders { seq ->
                 com.hawkeyexb.ppass.ui.mergedDuplicateCountOf(seq, bucketIds, sinceSec)
@@ -202,6 +202,7 @@ class BackupUiStateHolder internal constructor(
     val existingMediaBuckets: State<Set<Long>?> get() = _existingMediaBuckets
 
     private val refreshPending = AtomicBoolean(false)
+    private val pendingRefresh = AtomicBoolean(false)
     private val pendingRecount = AtomicBoolean(false)
     @Volatile private var foregroundActive = false
     @Volatile private var inScopeTotal: Long? = null
@@ -268,22 +269,29 @@ class BackupUiStateHolder internal constructor(
 
     private fun scheduleRefresh(recount: Boolean) {
         if (recount) pendingRecount.set(true)
+        pendingRefresh.set(true)
         if (!foregroundActive) {
             dirtyWhileStopped = true
             return
         }
+        launchRefreshLoopIfIdle()
+    }
+
+    private fun launchRefreshLoopIfIdle() {
         if (!refreshPending.compareAndSet(false, true)) return
         scope.launch {
             try {
                 while (foregroundActive) {
+                    val needRefresh = pendingRefresh.getAndSet(false)
                     val needRecount = pendingRecount.getAndSet(false)
+                    if (!needRefresh && !needRecount) break
                     refresh(recount = needRecount)
-                    if (!pendingRecount.get()) break
+                    if (!pendingRefresh.get() && !pendingRecount.get()) break
                 }
             } finally {
                 refreshPending.set(false)
-                if (foregroundActive && pendingRecount.get()) {
-                    scheduleRefresh(recount = false)
+                if (foregroundActive && (pendingRefresh.get() || pendingRecount.get())) {
+                    launchRefreshLoopIfIdle()
                 }
             }
         }
@@ -305,7 +313,7 @@ class BackupUiStateHolder internal constructor(
         if (!observerRegistered) {
             observerRegistered = mediaRegistrar.register(observedUris(), ::onMediaObserverChanged)
         }
-        if (dirtyWhileStopped || pendingRecount.get() || inScopeTotal == null) {
+        if (dirtyWhileStopped || pendingRefresh.get() || pendingRecount.get() || inScopeTotal == null) {
             val needRecount = pendingRecount.get() || inScopeTotal == null
             dirtyWhileStopped = false
             scheduleRefresh(recount = needRecount)

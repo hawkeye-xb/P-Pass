@@ -17,7 +17,7 @@ import com.hawkeyexb.ppass.proto.FLOW_SOURCE_PICKED
  */
 internal class SourceAlbumResolver private constructor(
     private val lookupFolderName: (Long) -> String?,
-    private val lookupMediaBuckets: (Long) -> Map<Long, String?>,
+    private val lookupMediaBuckets: (Long) -> Map<Long, String?>?,
     private val unnamedAlbumName: () -> String? = { null },
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val cacheTtlMs: Long = 60_000L,

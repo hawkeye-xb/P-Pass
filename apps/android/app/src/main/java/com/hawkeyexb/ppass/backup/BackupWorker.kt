@@ -20,6 +20,7 @@ import com.hawkeyexb.ppass.backup.flow.WakeScheduler
 import com.hawkeyexb.ppass.backup.flow.runFlowWake
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.transport.PairingStore
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 const val BACKUP_WORK_NAME = "ppass-auto-backup"
@@ -88,8 +89,10 @@ internal fun backupWorkRequest(
     initialDelayMinutes: Long = 0L,
     initialDelayMs: Long = TimeUnit.MINUTES.toMillis(initialDelayMinutes),
     conditionWake: Boolean = false,
+    id: UUID? = null,
 ): OneTimeWorkRequest =
     OneTimeWorkRequestBuilder<BackupWorker>()
+        .apply { if (id != null) setId(id) }
         .setConstraints(constraintsOf(spec, conditionWake))
         .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
         .setInitialDelay(initialDelayMs, TimeUnit.MILLISECONDS)
@@ -245,6 +248,8 @@ fun scheduleAutoBackup(context: Context) {
 
 fun rescheduleAutoBackup(context: Context) {
     scheduleAutoBackup(context)
+    if (!AutoBackupPrefs(context.filesDir).enabled()) return
+    refreshPendingWatchBackupConstraintsAsync(context)
 }
 
 /** 重连已知桌面时按保留意图与授权决定是否恢复自动备份（新桌面由 onboarding 处理）。 */

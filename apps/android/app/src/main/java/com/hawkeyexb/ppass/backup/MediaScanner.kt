@@ -116,27 +116,36 @@ class MediaScanner(
     /**
      * 按目标 [bucketIds] 定向查询 `BUCKET_DISPLAY_NAME`（0 全表扫）。
      * 返回映射中仅包含实际存在于 MediaStore 的 bucketId；空白/缺失名称保留为 null。
+     * 若存在未命中项且对应查询返回 null 游标（临时失败），返回 null 表示当前不可判定，防止调用方误写入负缓存。
      */
-    fun bucketDisplayNames(bucketIds: Set<Long>): Map<Long, String?> {
+    fun bucketDisplayNames(bucketIds: Set<Long>): Map<Long, String?>? {
         if (bucketIds.isEmpty()) return emptyMap()
         val collections = mediaCollections()
         val projection = arrayOf(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
         val result = LinkedHashMap<Long, String?>(bucketIds.size)
         for (bucketId in bucketIds) {
+            var matched = false
+            var resolvedName: String? = null
+            var sawNullCursor = false
             for (collection in collections) {
-                var matched = false
-                var resolvedName: String? = null
-                queryOneBucketRow(collection, projection, bucketId)?.use { cur ->
+                val cursor = queryOneBucketRow(collection, projection, bucketId)
+                if (cursor == null) {
+                    sawNullCursor = true
+                    continue
+                }
+                cursor.use { cur ->
                     if (cur.moveToFirst()) {
                         matched = true
                         val idx = cur.getColumnIndex(MediaStore.MediaColumns.BUCKET_DISPLAY_NAME)
                         resolvedName = idx.takeIf { it >= 0 && !cur.isNull(it) }?.let { bucketNameOrNull(cur.getString(it)) }
                     }
                 }
-                if (matched) {
-                    result[bucketId] = resolvedName
-                    break
-                }
+                if (matched) break
+            }
+            if (matched) {
+                result[bucketId] = resolvedName
+            } else if (sawNullCursor) {
+                return null
             }
         }
         return result

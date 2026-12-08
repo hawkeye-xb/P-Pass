@@ -74,7 +74,7 @@ internal class MediaBucketNameCache(
 
     fun resolve(
         bucketIds: Set<Long>,
-        fetch: (Set<Long>) -> Map<Long, String?>,
+        fetch: (Set<Long>) -> Map<Long, String?>?,
     ): Map<Long, String?> {
         if (bucketIds.isEmpty()) return emptyMap()
         val now = clockMs()

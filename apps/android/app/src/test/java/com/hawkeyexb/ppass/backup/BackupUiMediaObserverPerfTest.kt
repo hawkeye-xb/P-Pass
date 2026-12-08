@@ -25,6 +25,7 @@ import io.mockk.mockk
 import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -302,12 +303,76 @@ class BackupUiMediaObserverPerfTest {
         holder.dispose()
     }
 
+    @Test
+    fun `in_flight_ordinary_refresh_does_not_drop_concurrent_revision_without_recounting_mediastore`() = runTest {
+        scopePrefs.put("bucket_ids", "100")
+        stubBuckets(existingBuckets = setOf(100L), countPerBucket = 4)
+        val registrar = FakeMediaChangeRegistrar()
+        val gateway = FakeEngineGateway()
+        val enteredSecondRefresh = CompletableDeferred<Unit>()
+        val releaseSecondRefresh = CompletableDeferred<Unit>()
+        var mergedCalls = 0
+        val holder = createHolder(
+            this,
+            registrar,
+            gateway,
+            mergedDuplicatesProvider = { _, _ ->
+                mergedCalls++
+                if (mergedCalls == 2) {
+                    enteredSecondRefresh.complete(Unit)
+                    releaseSecondRefresh.await()
+                }
+                0
+            },
+        )
+        val lifecycle = LifecycleRegistry.createUnsafe(mockk<LifecycleOwner>(relaxed = true))
+        lifecycle.addObserver(holder.lifecycleObserver())
+
+        lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_START)
+        runCurrent()
+        assertEquals(1, mergedCalls)
+        assertEquals(0L, holder.projection.value?.failed)
+        val queriesAfterStart = queries.size
+        assertTrue(queriesAfterStart > 0)
+
+        // 触发第一轮普通 revision（recount=false），并在读取旧 facts 后暂停于 mergedDuplicatesProvider
+        gateway.revisionFlow.tryEmit(1L)
+        advanceTimeBy(200)
+        runCurrent()
+        enteredSecondRefresh.await()
+        assertEquals(0L, holder.projection.value?.failed)
+
+        // 在途期间账本失败数变为 2，并到达第二条普通 revision（recount=false）
+        gateway.failedCount = 2L
+        gateway.revisionFlow.tryEmit(2L)
+        advanceTimeBy(200)
+        runCurrent()
+
+        // 放行第一轮刷新，确认在途期间的普通 revision 不会被丢弃，且不会重查 MediaStore
+        releaseSecondRefresh.complete(Unit)
+        runCurrent()
+
+        assertEquals(
+            "在途 refresh 期间到达的普通 revision 必须触发补跑并发布最新 failed",
+            2L,
+            holder.projection.value?.failed,
+        )
+        assertEquals(
+            "普通 revision 补跑不得重新查询 MediaStore",
+            queriesAfterStart,
+            queries.size,
+        )
+
+        holder.dispose()
+    }
+
     private fun createHolder(
         testScope: TestScope,
         registrar: MediaChangeRegistrar,
         gateway: EngineGateway,
         debounceMs: Long = 500L,
         mediaAccessProvider: () -> MediaAccess = { MediaAccess.FULL },
+        mergedDuplicatesProvider: suspend (Set<Long>?, Long?) -> Int = { _, _ -> 0 },
     ): BackupUiStateHolder {
         val dispatcher = StandardTestDispatcher(testScope.testScheduler)
         val pairing = Pairing("node-1", "tok", "Mac", pairedAt = 1L, pairingId = "pair-1")
@@ -326,7 +391,7 @@ class BackupUiMediaObserverPerfTest {
             scannerFactory = { MediaScanner(resolver, mediaCollections = { listOf(imagesUri, videoUri) }) },
             mediaAccessProvider = mediaAccessProvider,
             folderBucketsOverride = { emptySet() },
-            mergedDuplicatesProvider = { _, _ -> 0 },
+            mergedDuplicatesProvider = mergedDuplicatesProvider,
         )
     }
 
@@ -416,9 +481,10 @@ class BackupUiMediaObserverPerfTest {
         override val view = MutableStateFlow<EngineView?>(EngineView(GlobalState.IDLE, pending = 0))
         override val revision = revisionFlow
         var mediaChangedCalls = 0
+        @Volatile var failedCount = 0L
 
         override fun facts(bucketIds: Set<Long>?, inScopeTotal: Long?, sinceSec: Long?): FlowProjection =
-            FlowProjection(view = view.value, confirmed = 0L, inScopeTotal = inScopeTotal, failed = 0L)
+            FlowProjection(view = view.value, confirmed = 0L, inScopeTotal = inScopeTotal, failed = failedCount)
 
         override suspend fun pause() = Unit
         override suspend fun resume() = Unit
