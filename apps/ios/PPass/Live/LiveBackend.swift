@@ -1075,8 +1075,17 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         }
         Task {
             await backend.livePhotoBackfill.handleConditionsChanged()
-            if !on, await backend.engine.view.waitReason == .wifi { _ = await backend.engine.trigger(.manual) }
+            let triggeredPrimary: Bool
+            if !on, await backend.engine.view.waitReason == .wifi {
+                _ = await backend.engine.trigger(.manual)
+                triggeredPrimary = true
+            } else {
+                triggeredPrimary = false
+            }
             await backend.refreshFacts()
+            if !on && !triggeredPrimary {
+                _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive)
+            }
         }
     }
 

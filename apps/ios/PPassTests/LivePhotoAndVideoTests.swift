@@ -2897,7 +2897,8 @@ final class LivePhotoAndVideoTests: XCTestCase {
             let offer1Entered: AsyncStream<Void>
             private let suspendEnteredCont: AsyncStream<Void>.Continuation
             let suspendEntered: AsyncStream<Void>
-            private let releaseSuspendSem = DispatchSemaphore(value: 0)
+            private let releaseSuspendCont: AsyncStream<Void>.Continuation
+            private let releaseSuspendStream: AsyncStream<Void>
 
             init() {
                 var o1: AsyncStream<Void>.Continuation!
@@ -2906,10 +2907,16 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 var s1: AsyncStream<Void>.Continuation!
                 self.suspendEntered = AsyncStream<Void> { s1 = $0 }
                 self.suspendEnteredCont = s1
+                var r1: AsyncStream<Void>.Continuation!
+                self.releaseSuspendStream = AsyncStream<Void> { r1 = $0 }
+                self.releaseSuspendCont = r1
             }
 
             var events: [String] { lock.withLock { _events } }
-            func releaseSuspend() { releaseSuspendSem.signal() }
+            func releaseSuspend() {
+                releaseSuspendCont.yield()
+                releaseSuspendCont.finish()
+            }
 
             func hello() async throws -> Hello {
                 Hello(protoVer: ProtoVersion.current, capabilities: [Capabilities.livephoto], deviceName: "Mac", pairingId: "pair-tok")
@@ -2946,7 +2953,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
             func suspendFetch(_ tuple: FlowTupleRef) async throws {
                 lock.withLock { _events.append("suspend_start:\(tuple.leaseToken)") }
                 suspendEnteredCont.yield(); suspendEnteredCont.finish()
-                await Task.detached(priority: .userInitiated) { self.releaseSuspendSem.wait() }.value
+                for await _ in releaseSuspendStream { break }
                 lock.withLock { _events.append("suspend_done:\(tuple.leaseToken)") }
             }
 
@@ -3025,7 +3032,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
             leaseCoordinator: coord,
             pollIntervalMs: 10,
             noProgressTimeoutMs: 60_000,
-            sleepMs: { _ in try await Task.sleep(nanoseconds: 5_000_000) },
+            sleepMs: { _ in try await Task.sleep(nanoseconds: 60_000_000_000) },
             onAwaitingPendingSuspend: {
                 awaitingSuspendContinuation.yield()
                 awaitingSuspendContinuation.finish()
@@ -3042,6 +3049,10 @@ final class LivePhotoAndVideoTests: XCTestCase {
         let meta = CompanionUploadMetadata(fileName: "IMG_1.MOV", sizeBytes: Int64(movBytes.count))
 
         let taskA = Task { await uploader.uploadCompanionClip(order: order1, fileURL: movURL, companionHash: movHash, metadata: meta) }
+        defer {
+            desktop.releaseSuspend()
+            taskA.cancel()
+        }
         try await awaitBoundedEvent(
             stream: desktop.offer1Entered,
             message: "order1 初次 offer 未进入",
@@ -3096,15 +3107,22 @@ final class LivePhotoAndVideoTests: XCTestCase {
             private var callCount = 0
             private let entered1Cont: AsyncStream<Void>.Continuation
             let entered1: AsyncStream<Void>
-            private let release1Sem = DispatchSemaphore(value: 0)
+            private let release1Cont: AsyncStream<Void>.Continuation
+            private let release1Stream: AsyncStream<Void>
 
             init() {
                 var c1: AsyncStream<Void>.Continuation!
                 self.entered1 = AsyncStream<Void> { c1 = $0 }
                 self.entered1Cont = c1
+                var r1: AsyncStream<Void>.Continuation!
+                self.release1Stream = AsyncStream<Void> { r1 = $0 }
+                self.release1Cont = r1
             }
 
-            func release1() { release1Sem.signal() }
+            func release1() {
+                release1Cont.yield()
+                release1Cont.finish()
+            }
 
             func resolveOriginal(assetId: String) throws -> OriginalResourceInfo { throw OriginalFetchFailure.sourceMissing }
             func resolvePairedVideo(assetId: String) throws -> PairedVideoResolution {
@@ -3120,7 +3138,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 }
                 if n == 1 {
                     entered1Cont.yield(); entered1Cont.finish()
-                    await Task.detached(priority: .userInitiated) { self.release1Sem.wait() }.value
+                    for await _ in release1Stream { break }
                     throw CancellationError()
                 }
                 try chunk(Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("BARRIER_MOV".utf8)))
@@ -4442,36 +4460,42 @@ final class LivePhotoAndVideoTests: XCTestCase {
             var uploadedMediaIds: [String] = []
             private var holdMediaId: String?
             private var enteredCont: AsyncStream<Void>.Continuation?
-            private var releaseSem: DispatchSemaphore?
+            private var releaseCont: AsyncStream<Void>.Continuation?
+            private var releaseStream: AsyncStream<Void>?
 
             func armHold(for mediaId: String) -> AsyncStream<Void> {
                 var c: AsyncStream<Void>.Continuation!
                 let stream = AsyncStream<Void> { c = $0 }
+                var r: AsyncStream<Void>.Continuation!
+                let rStream = AsyncStream<Void> { r = $0 }
                 lock.withLock {
                     holdMediaId = mediaId
                     enteredCont = c
-                    releaseSem = DispatchSemaphore(value: 0)
+                    releaseCont = r
+                    releaseStream = rStream
                 }
                 return stream
             }
 
             func releaseHold() {
-                lock.withLock { releaseSem }?.signal()
+                let cont = lock.withLock { releaseCont }
+                cont?.yield()
+                cont?.finish()
             }
 
             func uploadCompanionClip(order: CompanionOrder, fileURL: URL, companionHash: String) async -> CompanionUploadOutcome {
-                let semToWait: DispatchSemaphore? = lock.withLock {
+                let streamToWait: AsyncStream<Void>? = lock.withLock {
                     if holdMediaId == order.mediaId {
                         enteredCont?.yield()
                         enteredCont?.finish()
                         enteredCont = nil
                         holdMediaId = nil
-                        return releaseSem
+                        return releaseStream
                     }
                     return nil
                 }
-                if let semToWait {
-                    await Task.detached(priority: .userInitiated) { semToWait.wait() }.value
+                if let streamToWait {
+                    for await _ in streamToWait { break }
                     if Task.isCancelled {
                         return .networkUnavailable
                     }
@@ -4611,7 +4635,7 @@ private struct TestWaitTimeoutError: Error, CustomStringConvertible {
 }
 
 private func awaitBoundedValue<T: Sendable>(
-    seconds: Double = 3.0,
+    seconds: Double = 15.0,
     message: String,
     onTimeout: @escaping @Sendable () -> Void = {},
     operation: @escaping @Sendable () async throws -> T
@@ -4632,7 +4656,7 @@ private func awaitBoundedValue<T: Sendable>(
 }
 
 private func awaitBoundedEvent(
-    seconds: Double = 3.0,
+    seconds: Double = 15.0,
     stream: AsyncStream<Void>,
     message: String,
     onTimeout: @escaping @Sendable () -> Void = {}

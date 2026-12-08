@@ -734,7 +734,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             nextSuspendId &+= 1
             let myId = nextSuspendId
             let previous = pendingSuspends[tupleKey]?.task
-            let task = Task.detached(priority: .utility) { [weak self] in
+            let task = Task.detached { [weak self] in
                 defer {
                     if let self {
                         self.suspendLock.withLock {
