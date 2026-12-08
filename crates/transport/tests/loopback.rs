@@ -6,7 +6,9 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures_core::Stream;
-use transport::{ConnInfo, IrohTransport, NodeId, PathKind, Transport, TransportConfig, ALPN_CTRL};
+use transport::{
+    Blobs, ConnInfo, IrohTransport, NodeId, PathKind, Transport, TransportConfig, ALPN_CTRL,
+};
 
 /// Minimal `StreamExt::next` stand-in — saves a futures-util dependency.
 async fn next<S: Stream + Unpin>(s: &mut S) -> Option<S::Item> {
@@ -303,4 +305,149 @@ async fn close_peer_closes_a_long_lived_connection_shadowed_by_a_later_short_one
         .await
         .expect("phone must observe the close of its long-lived connection");
     assert!(closed.is_err() || matches!(closed, Ok(None)), "{closed:?}");
+}
+
+/// #2321 upgrade acceptance: on one loopback endpoint pair, a real ctrl
+/// `proto` frame round-trips while the same server endpoint serves blobs
+/// through the transport's accept loop; a full push → pull → export then
+/// agrees on the BLAKE3 content hash and the byte count.
+///
+/// This exercises the upgraded iroh 1.6.0 endpoint/router and
+/// iroh-blobs 0.105.0 fetch+export paths end to end. Everything is driven
+/// by real I/O awaits — no `sleep`-based timing gates.
+#[tokio::test(flavor = "multi_thread")]
+async fn ctrl_roundtrip_and_blob_pull_agree_after_iroh_upgrade() {
+    const LEN: usize = 256 * 1024 + 37; // not a 16 KiB multiple: the tail chunk is short
+
+    fn payload() -> Vec<u8> {
+        let mut v = Vec::with_capacity(LEN);
+        let mut s: u64 = 0x2321_1600_0105_0001;
+        while v.len() < LEN {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            v.extend_from_slice(&s.to_le_bytes());
+        }
+        v.truncate(LEN);
+        v
+    }
+
+    let alpns = vec![ALPN_CTRL.to_string(), transport::ALPN_BLOBS.to_string()];
+    let server = IrohTransport::bind(TransportConfig::loopback(alpns.clone()))
+        .await
+        .expect("bind server");
+    let client = IrohTransport::bind(TransportConfig::loopback(alpns))
+        .await
+        .expect("bind client");
+    let server_id = client.add_peer(server.local_addr());
+    assert_eq!(server_id, server.node_id());
+
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // The server answers blob fetches through its own `listen` loop (the
+    // daemon shape): one endpoint carries ctrl and blobs. This test is a
+    // pure loopback fixture, so the gate admits every peer.
+    let provider = Blobs::open(&server, &dir.path().join("provider-store"))
+        .await
+        .expect("open provider store");
+    let gate: transport::PeerGate = std::sync::Arc::new(
+        |_peer: NodeId| -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            Box::pin(async { true })
+        },
+    );
+    provider.attach_to_listener(gate);
+
+    let server_for_task = server.clone();
+    let server_task = tokio::spawn(async move {
+        let mut incoming = server_for_task.listen().await;
+        while let Some(inc) = next(&mut incoming).await {
+            assert_eq!(inc.alpn(), ALPN_CTRL);
+            tokio::spawn(async move {
+                let mut bi = inc.accept_bi().await.expect("accept ctrl bi");
+                while let Some(frame) = bi.recv_frame().await.expect("recv ctrl frame") {
+                    let req: proto::Req = proto::codec::decode(&frame).expect("decode req");
+                    let resp = proto::Resp::ok(
+                        req.id,
+                        serde_json::json!({ "echo": req.params, "version": "1.6.0" }),
+                    );
+                    let out = proto::codec::encode(&resp).expect("encode resp");
+                    bi.send_frame(&out).await.expect("send resp");
+                }
+            });
+        }
+    });
+
+    // (1) Control plane: a real proto frame goes over the upgraded iroh
+    // connection and comes back correlated and decoded.
+    let mut ctrl = client
+        .connect(server_id, ALPN_CTRL)
+        .await
+        .expect("connect ctrl");
+    let req = proto::Req {
+        id: "upgrade-2321".into(),
+        method: "diag.status".into(),
+        params: serde_json::json!({ "iroh": "1.6.0", "blobs": "0.105.0" }),
+        ..Default::default()
+    };
+    ctrl.send_frame(&proto::codec::encode(&req).expect("encode req"))
+        .await
+        .expect("send ctrl req");
+    let frame = ctrl
+        .recv_frame()
+        .await
+        .expect("recv ctrl resp")
+        .expect("ctrl stream still open");
+    let resp: proto::Resp = proto::codec::decode(&frame).expect("decode resp");
+    assert!(resp.ok, "ctrl resp not ok: {resp:?}");
+    assert_eq!(resp.id, "upgrade-2321");
+    assert_eq!(
+        resp.result.as_ref().and_then(|r| r["version"].as_str()),
+        Some("1.6.0"),
+        "control round-trip must carry the upgraded endpoint's response"
+    );
+
+    // (2) Data plane: push the payload into the provider store, then a
+    // separate endpoint pulls and exports it over ALPN_BLOBS.
+    let data = payload();
+    let src = dir.path().join("original.bin");
+    std::fs::write(&src, &data).expect("write source");
+    let hash = *blake3::hash(&data).as_bytes();
+    let ticket = provider.push(hash, &src).await.expect("push blob");
+    let (provider_addr, ticket_hash) = Blobs::parse_blob_ticket(&ticket).expect("parse ticket");
+    assert_eq!(provider_addr.node_id(), server.node_id());
+    assert_eq!(ticket_hash, hash, "ticket carries the pushed hash");
+
+    let rx = Blobs::open(&client, &dir.path().join("rx-store"))
+        .await
+        .expect("open receiver store");
+    let dest = dir.path().join("pulled.bin");
+    let pulled = rx.pull(&ticket, &dest).await.expect("pull blob");
+    assert_eq!(pulled, hash, "pull returns the verified BLAKE3 hash");
+
+    let pulled_bytes = std::fs::read(&dest).expect("read exported file");
+    assert_eq!(
+        pulled_bytes.len(),
+        LEN,
+        "exported byte count must match the source"
+    );
+    assert_eq!(
+        pulled_bytes, data,
+        "exported content must be byte-identical"
+    );
+    assert_eq!(
+        *blake3::hash(&pulled_bytes).as_bytes(),
+        hash,
+        "exported bytes hash back to the ticket hash"
+    );
+    assert_eq!(
+        rx.local_bytes(hash).await.expect("receiver local bytes"),
+        LEN as u64,
+        "receiver store holds the whole verified blob"
+    );
+
+    rx.close().await;
+    provider.close().await;
+    server_task.abort();
+    client.close().await;
+    server.close().await;
 }
