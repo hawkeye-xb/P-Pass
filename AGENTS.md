@@ -30,7 +30,7 @@
 
 ## 看板、想法池与交付流程
 
-- **看板即全部状态**：issue、PR、milestone 是唯一状态源，不建仓内状态文件。状态流转：`status:inbox` → `status:ready`（含验收场景，Bug 必含复现路径）→ `status:doing` → `status:review` → 合入关闭；旁路为 `status:blocked`、`needs:product`。
+- **看板即全部状态**：issue、PR、milestone 是唯一状态源，不建仓内状态文件。状态流转：`status:inbox` → `status:ready`（按可验小功能竖切，禁只建表不接线半成品；核心/重要卡写 3–8 条 `INV-1..N` 不变量含条件/结果/反例，Bug 必含复现路径）→ `status:doing` → `status:review` → 合入关闭；旁路为 `status:blocked`、`needs:product`。
 - **想法不进 Issues**：听到新想法用 `just idea "<原话>"` 记进 Discussions Ideas，不顺手开工；明确说「要做、先定方案」加 `--discuss` 建 `status:inbox` Feature 卡，再由 `just triage <号> [--priority P0..P3] [--mode fix|feature|verify] [--needs-product]` 分流。
 
 ```
@@ -39,7 +39,7 @@ just done                     交卡：过基线核心校验与改动模块门�
 just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无已采纳核心方案、无可用验收场景、同处连红 3 次必停）
 ```
 
-- **开 PR 与推进合入**：执行者照 `just done` 打印的 `gh pr create …` 单独直接运行开正式 PR（正文 `closes #N`、证据与等级），立刻开启 PR 监控（支持 Orca 原生 PR 事件监听 `watch-pr` 或 `just pr-status <PR号>`）与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程。
+- **开 PR 与推进合入**：执行者照 `just done` 打印的 `gh pr create …` 单独直接运行开正式 PR（1 卡 1 个 `closes #N` 为原则，分多 PR 时末个收口 PR 必写 `closes #N` 做整卡核销；正文附 `INV→测试` 1 对 1 对照表、证据与等级），立刻开启 PR 监控（支持 Orca 原生 PR 事件监听 `watch-pr` 或 `just pr-status <PR号>`）与 `gh pr merge --auto --squash`，并负责修掉 CI 红、冲突与未决线程。
 - **评审意见闭环**：
   - **等齐一次推**：开 PR 后等本轮快检 + CodeRabbit + 独立评审全部出完，把真 bug 与阻断项一次修齐、本地验证后只重推 1 次。
   - **0 阻断止损**：若独立评审已通过（0 阻断）且无真 bug 或安全缺陷，禁止为纯风格或可选建议再次推提交掐断 CI；用 `just pr-thread <线程ID> "<理由>"` 回复并关闭线程。超出本卡范围的真实独立问题记入后续卡后关线程，不为它重推。
@@ -52,7 +52,7 @@ just stuck <号> "<原因>"      卡住：写评论，打 status:blocked（无�
 3. **不捏造**：报绿必附命令 + 真实输出并标证据等级（E1 编译+`just ci`｜E2 contract 测试｜E3 真机实证｜E4 legacy 参考）；故障/安全类判据必须带反证，交卡须如实声明**本次绿勾未覆盖的边界**，「CI 绿」不等于验收。
 4. **凭据只在 GitHub Secrets**：不进代码、issue、文档；凭据方案先查 `gh secret list` 复用现有 secret；本机路径与设备序列号只写不进 git 的 `local-state.md`。
 5. **红测不进 main**：必需检查红了停在分支修；合入后 main 全量红按 `[MAIN-RED]`（P0）顺手修或回滚元凶 PR，main 不冻结；发版只从全绿提交切 tag。
-6. **核心改动先讨论**：`.github/core-paths.txt` 路径无 `origin/main` 已采纳方案时，只写复现、根因和两个修法，不改代码；拍板后再实现。
+6. **核心改动先讨论与考卷分离**：`.github/core-paths.txt` 路径无 `origin/main` 已采纳方案时，只写复现、根因和两个修法，不改代码；拍板后再实现。核心/高危卡可采用「出考卷（独立角色先落红测）与做题（实现者不改考卷跑绿）分离」。
 7. **不公开的内容只进私仓**：安全细节（漏洞利用、攻击面）、商业、竞品、运营只写进主仓旁 `../private`（issue 只留「细节已存私仓」）；无 `../private` 即协作者模式，一律不写并用 `just stuck` 停下。
 8. **先复现再修**：修 bug 前必先写出红在根因上的测试/判据（故障在场红 → 修复后绿 → 撤销回红）；复现不了只许加日志/护栏，卡上写「未复现，护栏已加，等现场」，严禁写「已修复」或擅改行为。
 
