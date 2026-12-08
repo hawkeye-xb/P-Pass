@@ -368,6 +368,7 @@ internal enum class AlbumHashesIncompleteReason {
     FETCH_FAILED,
     DUPLICATE_CURSOR,
     MAX_PAGES_REACHED,
+    REVISION_MISMATCH,
 }
 
 internal data class AlbumHashesCollectionResult(
@@ -393,6 +394,7 @@ internal suspend fun collectAllAlbumItemHashes(
     initialHashes: Set<String> = emptySet(),
     initialNextCursor: String? = null,
     hasInitialPage: Boolean = false,
+    initialAlbumsRev: Long? = null,
     maxPages: Int = 500,
     fetchPage: suspend (cursor: String?) -> AlbumItemsReply?,
 ): AlbumHashesCollectionResult {
@@ -402,6 +404,7 @@ internal suspend fun collectAllAlbumItemHashes(
     }
     val seenCursors = HashSet<String>()
     var cursor: String? = if (hasInitialPage) initialNextCursor else null
+    var expectedRev: Long? = if (hasInitialPage) initialAlbumsRev else null
     var pages = 0
     while (pages < maxPages) {
         if (cursor != null && !seenCursors.add(cursor)) {
@@ -426,6 +429,15 @@ internal suspend fun collectAllAlbumItemHashes(
             complete = false,
             incompleteReason = AlbumHashesIncompleteReason.FETCH_FAILED,
         )
+        if (expectedRev == null) {
+            expectedRev = reply.albumsRev
+        } else if (reply.albumsRev != expectedRev) {
+            return AlbumHashesCollectionResult(
+                hashes = hashes,
+                complete = false,
+                incompleteReason = AlbumHashesIncompleteReason.REVISION_MISMATCH,
+            )
+        }
         pages++
         for (item in reply.items) {
             hashes.add(item.asset.hash)
@@ -456,6 +468,7 @@ internal class AlbumExistingHashesSession(private val albumId: String) {
         initialNextCursor: String?,
         firstPageLoaded: Boolean,
         hasLoader: Boolean,
+        initialAlbumsRev: Long? = null,
         retryTick: Int = 0,
         maxPages: Int = 500,
         fetchPage: suspend (cursor: String?) -> AlbumItemsReply?,
@@ -467,6 +480,7 @@ internal class AlbumExistingHashesSession(private val albumId: String) {
             firstPageLoaded,
             initialHashes,
             initialNextCursor,
+            initialAlbumsRev,
             hasLoader,
             retryTick,
         )
@@ -495,6 +509,7 @@ internal class AlbumExistingHashesSession(private val albumId: String) {
             initialHashes = if (canResumeFromPage1) initialHashes else emptySet(),
             initialNextCursor = if (canResumeFromPage1) initialNextCursor else null,
             hasInitialPage = canResumeFromPage1,
+            initialAlbumsRev = if (canResumeFromPage1) initialAlbumsRev else null,
             maxPages = maxPages,
             fetchPage = fetchPage,
         )

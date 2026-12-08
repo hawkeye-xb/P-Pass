@@ -199,14 +199,19 @@ class AlbumBatchConcurrencyAndDedupTest {
         every { ctxBlank.contentResolver } returns resolverNever
         assertFalse(isAssetSavedInGallery(ctxBlank, asset(""), sdkInt = 30, collectionUri = collectionUri))
 
-        // 1. 精确命中 P-Pass-<hash前12位>.
+        // 1. 精确命中 P-Pass-<hash前12位>.，且 selection 必须显式限定 IS_PENDING = 0（排除未提交待写条目 = 1）
         val matchingCursor = fakeDisplayNameCursor("P-Pass-abcdef123456.jpg")
+        val pendingZeroRegex = Regex("${Regex.escape(MediaStore.MediaColumns.IS_PENDING)}\\s*=\\s*0\\b")
         val resolverHit = mockk<ContentResolver>()
         every {
             resolverHit.query(
                 collectionUri,
                 any(),
-                match { it.contains(MediaStore.MediaColumns.DISPLAY_NAME) && it.contains("LIKE ?") && it.contains(MediaStore.MediaColumns.IS_PENDING) },
+                match {
+                    it.contains(MediaStore.MediaColumns.DISPLAY_NAME) &&
+                        it.contains("LIKE ?") &&
+                        pendingZeroRegex.containsMatchIn(it)
+                },
                 match { it.contentEquals(arrayOf("$prefix%")) },
                 null,
             )
@@ -341,13 +346,19 @@ class AlbumBatchConcurrencyAndDedupTest {
     @Test
     fun timeline_holder_append_next_page_deduplicates_items_and_prevents_duplicate_cursor_fetches() = runTest {
         val pageCalls = mutableListOf<String?>()
+        val c2Started = CompletableDeferred<Unit>()
+        val releaseC2 = CompletableDeferred<Unit>()
         val channel = object : TimelineChannel {
             override val loader: TimelineLoader? = null
             override suspend fun loadPage(cursor: String?): TimelinePage {
                 pageCalls += cursor
                 return when (cursor) {
                     null -> TimelinePage(items = listOf(asset("h1"), asset("h2")), next = "c2")
-                    "c2" -> TimelinePage(items = listOf(asset("h2"), asset("h3")), next = null)
+                    "c2" -> {
+                        c2Started.complete(Unit)
+                        releaseC2.await()
+                        TimelinePage(items = listOf(asset("h2"), asset("h3")), next = null)
+                    }
                     else -> TimelinePage()
                 }
             }
@@ -366,7 +377,18 @@ class AlbumBatchConcurrencyAndDedupTest {
         runCurrent()
         assertEquals(listOf("h1", "h2"), holder.items.map { it.hash })
 
-        holder.appendNextPage("c2")
+        val firstAppend = async { holder.appendNextPage("c2") }
+        runCurrent()
+        c2Started.await()
+
+        // 第一次 "c2" 在途时再次触发，必须立刻返回 ALREADY_IN_FLIGHT 且绝不重复发 RPC
+        val secondResult = holder.appendNextPage("c2")
+        assertEquals(AppendPageResult.ALREADY_IN_FLIGHT, secondResult)
+        assertEquals(listOf(null, "c2"), pageCalls)
+
+        releaseC2.complete(Unit)
+        val firstResult = firstAppend.await()
+        assertEquals(AppendPageResult.APPENDED, firstResult)
         assertEquals(listOf("h1", "h2", "h3"), holder.items.map { it.hash })
         assertEquals(listOf(null, "c2"), pageCalls)
         holder.stop()
@@ -656,5 +678,133 @@ class AlbumBatchConcurrencyAndDedupTest {
         assertEquals(null, holder.next)
         assertEquals(null, holder.appendError)
         holder.stop()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun timeline_append_rejects_stale_cursor_read_before_refresh_without_rpc() = runTest {
+        var refreshCount = 0
+        val pageCalls = CopyOnWriteArrayList<String?>()
+        val channel = object : TimelineChannel {
+            override val loader: TimelineLoader? = null
+            override suspend fun loadPage(cursor: String?): TimelinePage {
+                pageCalls += cursor
+                return when (cursor) {
+                    null -> {
+                        refreshCount++
+                        if (refreshCount == 1) {
+                            TimelinePage(items = listOf(asset("v1-h1")), next = "C_old")
+                        } else {
+                            TimelinePage(items = listOf(asset("v2-h1")), next = "C_new")
+                        }
+                    }
+                    "C_new" -> TimelinePage(items = listOf(asset("v2-h2")), next = null)
+                    else -> error("stale cursor $cursor must not trigger RPC")
+                }
+            }
+            override suspend fun subscribe(onConnected: suspend () -> Unit, onInvalidated: suspend () -> Unit) {
+                CompletableDeferred<Unit>().await()
+            }
+            override fun onRefreshed(hashes: Set<String>) {}
+            override fun onAppended(hashes: Set<String>) {}
+        }
+
+        val holder = TimelineSubscriptionHolder(
+            scope = backgroundScope,
+            currentPairing = { Pairing("a".repeat(64), "tok", "Mac") },
+            channelFor = { channel },
+        )
+        holder.start()
+        runCurrent()
+        val staleCursor = holder.next
+        assertEquals("C_old", staleCursor)
+
+        // 全量刷新后 next 变为 C_new
+        holder.refresh()
+        runCurrent()
+        assertEquals("C_new", holder.next)
+        val callsAfterRefresh = pageCalls.size
+
+        // 用刷新前读取的旧游标 C_old 调用 appendNextPage，必须在入口直接拒绝，0 次 RPC，且保留 C_new
+        val staleRes = holder.appendNextPage(staleCursor!!)
+        assertEquals(AppendPageResult.STALE_IGNORED, staleRes)
+        assertEquals(callsAfterRefresh, pageCalls.size)
+        assertEquals("C_new", holder.next)
+
+        // 传入过期 expectedVersion 时同样入口拒绝
+        val wrongVersionRes = holder.appendNextPage("C_new", expectedVersion = 0L)
+        assertEquals(AppendPageResult.STALE_IGNORED, wrongVersionRes)
+        assertEquals(callsAfterRefresh, pageCalls.size)
+
+        // 当前有效游标 C_new 正常续拉
+        val okRes = holder.appendNextPage("C_new")
+        assertEquals(AppendPageResult.APPENDED, okRes)
+        assertEquals(listOf("v2-h1", "v2-h2"), holder.items.map { it.hash })
+        assertEquals(null, holder.next)
+        holder.stop()
+    }
+
+    @Test
+    fun active_batch_share_registry_protects_live_share_and_sweeps_orphaned_dirs() {
+        ActiveBatchShareRegistry.clearForTests()
+        try {
+            val rootShareDir = tmp.newFolder("cache-share")
+            val activeDir = createBatchShareDir(rootShareDir).apply {
+                mkdirs()
+                File(this, "share-0.jpg").writeText("live")
+            }
+            val orphanedDir = createBatchShareDir(rootShareDir).apply {
+                mkdirs()
+                File(this, "share-0.jpg").writeText("orphan")
+            }
+            val unrelatedDir = File(rootShareDir, "other-temp").apply {
+                mkdirs()
+                File(this, "keep.txt").writeText("keep")
+            }
+
+            ActiveBatchShareRegistry.register(activeDir)
+            val sweptFirst = ActiveBatchShareRegistry.sweepOrphanedShareDirs(rootShareDir)
+            assertEquals(1, sweptFirst)
+            assertTrue("活跃分享目录不得被误删", activeDir.exists())
+            assertFalse("未注册的孤立 batch-share-* 目录必须被清扫", orphanedDir.exists())
+            assertTrue("非 batch-share-* 目录不受影响", unrelatedDir.exists())
+
+            ActiveBatchShareRegistry.unregister(activeDir)
+            val sweptSecond = ActiveBatchShareRegistry.sweepOrphanedShareDirs(rootShareDir)
+            assertEquals(1, sweptSecond)
+            assertFalse("注销后再次清扫应清理已结束目录", activeDir.exists())
+        } finally {
+            ActiveBatchShareRegistry.clearForTests()
+        }
+    }
+
+    @Test
+    fun legacy_gallery_atomic_write_tolerates_concurrent_mkdirs_race() {
+        val realDir = tmp.newFolder("pics-race")
+        val racingDir = object : File(realDir.absolutePath) {
+            override fun exists(): Boolean = false
+            override fun mkdirs(): Boolean = false
+            override fun isDirectory(): Boolean = true
+        }
+        val (saved, existed) = writeLegacyGalleryFileAtomically(racingDir, "P-Pass-race12345678.jpg") {
+            "RACE_BYTES".byteInputStream()
+        }
+        assertFalse(existed)
+        assertEquals("RACE_BYTES", saved.readText())
+
+        val failingDir = object : File(File(tmp.root, "not-a-dir").absolutePath) {
+            override fun exists(): Boolean = false
+            override fun mkdirs(): Boolean = false
+            override fun isDirectory(): Boolean = false
+        }
+        var failed = false
+        try {
+            writeLegacyGalleryFileAtomically(failingDir, "P-Pass-fail12345678.jpg") {
+                "BYTES".byteInputStream()
+            }
+        } catch (_: IllegalStateException) {
+            failed = true
+        }
+        assertTrue("exists/mkdirs/isDirectory 均为 false 时仍必须抛错", failed)
     }
 }

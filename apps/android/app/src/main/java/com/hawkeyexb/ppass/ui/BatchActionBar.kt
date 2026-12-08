@@ -455,6 +455,44 @@ internal fun deleteBatchDirectoryRecursively(dir: File) {
     runCatching { dir.deleteRecursively() }
 }
 
+/**
+ * 进程内活跃批量分享目录注册表：
+ * - 正在分享中的 `batch-share-*` 目录受保护不会被清扫误删；
+ * - 进程重建或前次分享异常残留的孤立 `batch-share-*` 目录会在新分享创建或安全时机被清扫，守住 1x 占盘。
+ */
+internal object ActiveBatchShareRegistry {
+    private const val SHARE_DIR_PREFIX = "batch-share-"
+    private val activePaths = Collections.synchronizedSet(HashSet<String>())
+
+    private fun keyOf(dir: File): String = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
+
+    fun register(dir: File) {
+        activePaths.add(keyOf(dir))
+    }
+
+    fun unregister(dir: File) {
+        activePaths.remove(keyOf(dir))
+    }
+
+    fun isActive(dir: File): Boolean = keyOf(dir) in activePaths
+
+    fun sweepOrphanedShareDirs(rootShareDir: File): Int {
+        val children = rootShareDir.listFiles() ?: return 0
+        var removed = 0
+        for (child in children) {
+            if (child.isDirectory && child.name.startsWith(SHARE_DIR_PREFIX) && !isActive(child)) {
+                deleteBatchDirectoryRecursively(child)
+                if (!child.exists()) removed++
+            }
+        }
+        return removed
+    }
+
+    internal fun clearForTests() {
+        activePaths.clear()
+    }
+}
+
 internal data class PreparedBatchShare(
     val batchDir: File,
     val items: List<Pair<File, AssetMeta>>,
@@ -565,14 +603,80 @@ internal suspend fun prepareBatchShareFiles(
     localNodeId: String?,
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
 ): PreparedBatchShare {
-    val dir = createBatchShareDir(shareDir(context))
-    return executeBatchPrepareShare(
-        assets = assets,
-        localNodeId = localNodeId,
-        shareDirectory = dir,
-        maxConcurrency = BATCH_MAX_CONCURRENCY,
-        findCachedVideo = { asset -> findCompleteCachedVideoFile(context, asset) },
-        fetchToTemp = { asset, isMine, dest -> localMedia.fetchOriginal(asset, isMine, dest) },
-        onProgress = onProgress,
-    )
+    val rootShareDir = shareDir(context)
+    val dir = createBatchShareDir(rootShareDir)
+    ActiveBatchShareRegistry.register(dir)
+    ActiveBatchShareRegistry.sweepOrphanedShareDirs(rootShareDir)
+    return try {
+        executeBatchPrepareShare(
+            assets = assets,
+            localNodeId = localNodeId,
+            shareDirectory = dir,
+            maxConcurrency = BATCH_MAX_CONCURRENCY,
+            findCachedVideo = { asset -> findCompleteCachedVideoFile(context, asset) },
+            fetchToTemp = { asset, isMine, dest -> localMedia.fetchOriginal(asset, isMine, dest) },
+            onProgress = onProgress,
+        ).also { prepared ->
+            if (prepared.items.isEmpty()) {
+                ActiveBatchShareRegistry.unregister(dir)
+            }
+        }
+    } catch (t: Throwable) {
+        ActiveBatchShareRegistry.unregister(dir)
+        throw t
+    }
+}
+
+/** 非多选状态下（如相册详情顶部 `+` 加图确认后）展示忙碌进度条，不阻塞返回导航。 */
+@Composable
+internal fun AlbumDetailBusyBar(
+    busyStatus: BatchBusyStatus,
+    modifier: Modifier = Modifier,
+) {
+    val statusText = when (busyStatus) {
+        is BatchBusyStatus.Saving -> stringResource(
+            R.string.batch_saving_progress,
+            busyStatus.completed,
+            busyStatus.total,
+        )
+        is BatchBusyStatus.Sharing -> stringResource(
+            R.string.batch_sharing_progress,
+            busyStatus.completed,
+            busyStatus.total,
+        )
+        BatchBusyStatus.AddingToAlbum -> stringResource(R.string.batch_adding_to_album)
+        BatchBusyStatus.RemovingFromAlbum -> stringResource(R.string.batch_removing_from_album)
+    }
+    Surface(
+        color = PPColor.Paper,
+        modifier = modifier.fillMaxWidth().testTag("album_detail_busy_bar"),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = PPColor.Border)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PPSize.PageGutter, vertical = 10.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite }
+                    .testTag("album_detail_busy_status"),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp).testTag("album_detail_busy_indicator"),
+                    strokeWidth = 2.dp,
+                    color = PPColor.Ink,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = PPColor.Ink60,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("album_detail_busy_text"),
+                )
+            }
+        }
+    }
 }

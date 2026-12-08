@@ -398,21 +398,27 @@ internal class TimelineSubscriptionHolder(
         refreshGeneration++
     }
 
-    suspend fun appendNextPage(cursor: String): AppendPageResult {
-        if (inFlightAppendCursor == cursor && inFlightAppendVersion == snapshotVersion) {
+    suspend fun appendNextPage(
+        cursor: String,
+        expectedVersion: Long? = null,
+    ): AppendPageResult {
+        val capturedVersion = snapshotVersion
+        if (cursor != next || (expectedVersion != null && expectedVersion != capturedVersion)) {
+            return AppendPageResult.STALE_IGNORED
+        }
+        if (inFlightAppendCursor == cursor && inFlightAppendVersion == capturedVersion) {
             return AppendPageResult.ALREADY_IN_FLIGHT
         }
         val ch = channel ?: run {
             appendError = "no active channel"
             return AppendPageResult.FAILED
         }
-        val capturedVersion = snapshotVersion
         inFlightAppendCursor = cursor
         inFlightAppendVersion = capturedVersion
         appendError = null
         try {
             val page = ch.loadPage(cursor)
-            if (snapshotVersion != capturedVersion || channel !== ch) {
+            if (snapshotVersion != capturedVersion || channel !== ch || next != cursor) {
                 return AppendPageResult.STALE_IGNORED
             }
             val seen = items.mapTo(HashSet(items.size)) { it.hash }

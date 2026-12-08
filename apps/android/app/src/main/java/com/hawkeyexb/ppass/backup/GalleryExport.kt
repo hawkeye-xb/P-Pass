@@ -240,7 +240,7 @@ internal fun writeLegacyGalleryFileAtomically(
     displayName: String,
     openSource: () -> java.io.InputStream,
 ): Pair<File, Boolean> {
-    if (!dir.exists() && !dir.mkdirs()) error("cannot create $dir")
+    if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) error("cannot create $dir")
     val target = File(dir, displayName)
     if (target.isFile) {
         return target to true

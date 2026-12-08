@@ -280,7 +280,7 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         let cancelTask = Task {
             await BatchMediaActions.prepareShare(items: items, timeline: cancelTimeline)
         }
-        await cancelGate.waitUntilEntered(count: 1)
+        await cancelGate.waitUntilEntered(id: items[0].id)
         await cancelGate.release(id: items[0].id)
         cancelTask.cancel()
         await cancelGate.releaseAll()
@@ -767,6 +767,80 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         XCTAssertTrue(enBucketTexts.contains("Backup range"), "英文推入后导航栏应渲染 Backup range，实际：\(enBucketTexts)")
     }
 
+    func testLiveAlbumServiceStaleAndCancelledRefreshDoNotOverwriteNewerOfflineCache() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-live-albums-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let index = try OfflineMetadataIndex(directory: dir)
+        let timeline = LiveTimeline(client: { nil }, myNodeId: { nil }, fetchBlob: { _, _, _ in "" }, logger: NoopLogger())
+
+        let gateOld = AsyncSuspensionGate()
+        let gateNew = AsyncSuspensionGate()
+        let gateCancel = AsyncSuspensionGate()
+        let counterLock = NSLock()
+        var callCount = 0
+
+        let oldReply = AlbumListReplyV2(
+            albumsRev: 1,
+            albums: [AlbumSummaryV2(albumId: "s-old", kind: AlbumKind.shared, ownerDevice: "dev", name: "Old", itemCount: 1)]
+        )
+        let newReply = AlbumListReplyV2(
+            albumsRev: 2,
+            albums: [AlbumSummaryV2(albumId: "s-new", kind: AlbumKind.shared, ownerDevice: "dev", name: "New", itemCount: 2)]
+        )
+        let cancelledReply = AlbumListReplyV2(
+            albumsRev: 3,
+            albums: [AlbumSummaryV2(albumId: "s-cancelled", kind: AlbumKind.shared, ownerDevice: "dev", name: "Cancelled", itemCount: 3)]
+        )
+
+        let service = LiveAlbumService(
+            client: { nil },
+            timeline: timeline,
+            offlineIndex: index,
+            logger: NoopLogger(),
+            fetchListAlbums: {
+                let idx: Int = counterLock.withLock {
+                    callCount += 1
+                    return callCount
+                }
+                switch idx {
+                case 1:
+                    await gateOld.awaitGate()
+                    return oldReply
+                case 2:
+                    await gateNew.awaitGate()
+                    return newReply
+                default:
+                    await gateCancel.awaitGate()
+                    return cancelledReply
+                }
+            }
+        )
+
+        // 1. 旧刷新先发并挂起，新刷新后发先完成写入离线缓存，再放行旧刷新——旧响应不得覆盖新版离线缓存
+        let oldTask = Task { try await service.listAlbums() }
+        await gateOld.waitUntilWaiting()
+
+        let newTask = Task { try await service.listAlbums() }
+        await gateNew.waitUntilWaiting()
+        await gateNew.release()
+        _ = try await newTask.value
+        XCTAssertEqual(try index.listAlbums().map(\.albumId), ["s-new"])
+
+        await gateOld.release()
+        _ = try await oldTask.value
+        XCTAssertEqual(try index.listAlbums().map(\.albumId), ["s-new"], "被取代的旧 listAlbums 响应不得覆写新版离线相册缓存")
+
+        // 2. 被取消的刷新在返回后也不得写入离线缓存
+        let cancelTask = Task { try await service.listAlbums() }
+        await gateCancel.waitUntilWaiting()
+        cancelTask.cancel()
+        await gateCancel.release()
+        _ = try? await cancelTask.value
+        XCTAssertEqual(try index.listAlbums().map(\.albumId), ["s-new"], "已取消的 listAlbums 任务不得写入离线相册缓存")
+    }
+
     private func findMyAlbumsHeader(in root: Any) -> MyAlbumsSectionHeaderView? {
         if let header = root as? MyAlbumsSectionHeaderView { return header }
         for child in Mirror(reflecting: root).children {
@@ -945,16 +1019,22 @@ private final class GatedBatchTimeline: TimelineSource {
 
 private actor ReverseReleaseGate {
     private var totalEntered = 0
+    private var enteredIds: Set<String> = []
     private var releasedIds: Set<String> = []
     private var releaseAllFlag = false
     private var waitersById: [String: [CheckedContinuation<Void, Never>]] = [:]
     private var enterWaiter: (Int, CheckedContinuation<Void, Never>)?
+    private var enterIdWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     func enter(id: String) async {
         totalEntered += 1
+        enteredIds.insert(id)
         if let (target, cont) = enterWaiter, totalEntered >= target {
             enterWaiter = nil
             cont.resume()
+        }
+        if let idWaiters = enterIdWaiters.removeValue(forKey: id) {
+            for w in idWaiters { w.resume() }
         }
         if !releaseAllFlag && !releasedIds.contains(id) {
             await withCheckedContinuation { cont in
@@ -967,6 +1047,13 @@ private actor ReverseReleaseGate {
         if totalEntered >= count { return }
         await withCheckedContinuation { cont in
             enterWaiter = (count, cont)
+        }
+    }
+
+    func waitUntilEntered(id: String) async {
+        if enteredIds.contains(id) { return }
+        await withCheckedContinuation { cont in
+            enterIdWaiters[id, default: []].append(cont)
         }
     }
 

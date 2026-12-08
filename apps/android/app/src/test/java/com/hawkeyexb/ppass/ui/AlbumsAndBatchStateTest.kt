@@ -737,7 +737,7 @@ class AlbumsAndBatchStateTest {
                 R.string.batch_removing_from_album -> expectedZh.getValue("batch_removing_from_album")
                 else -> error("unexpected resId $resId")
             }
-            if (args.isEmpty()) fmt else String.format(fmt, *args)
+            if (args.isEmpty()) fmt else String.format(java.util.Locale.SIMPLIFIED_CHINESE, fmt, *args)
         }
         assertEquals("正在存回 2/10", formatBatchBusyStatus(BatchBusyStatus.Saving(2, 10), zhResolver))
         assertEquals("正在准备分享 3/8", formatBatchBusyStatus(BatchBusyStatus.Sharing(3, 8), zhResolver))
@@ -933,6 +933,71 @@ class AlbumsAndBatchStateTest {
             cancelPropagated = true
         }
         assertTrue(cancelPropagated)
+    }
+
+    @Test
+    fun collect_all_album_item_hashes_marks_incomplete_on_albums_rev_mismatch() = runBlocking {
+        // 1. 首屏 albumsRev=10，第 2 页返回 albumsRev=11 → 不可标为 complete，必须归入 REVISION_MISMATCH
+        val driftedFromInitial = collectAllAlbumItemHashes(
+            initialHashes = setOf("h-1"),
+            initialNextCursor = "c2",
+            hasInitialPage = true,
+            initialAlbumsRev = 10L,
+        ) { cursor ->
+            assertEquals("c2", cursor)
+            AlbumItemsReply(
+                albumId = "s1",
+                albumsRev = 11L,
+                items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-2"))),
+                next = null,
+            )
+        }
+        assertFalse(driftedFromInitial.complete)
+        assertEquals(AlbumHashesIncompleteReason.REVISION_MISMATCH, driftedFromInitial.incompleteReason)
+        assertEquals(setOf("h-1"), driftedFromInitial.hashes)
+
+        // 2. 从头分页：第 1 页 albumsRev=5，第 2 页 albumsRev=6 → 同样归入 REVISION_MISMATCH
+        val driftedMidPagination = collectAllAlbumItemHashes { cursor ->
+            when (cursor) {
+                null -> AlbumItemsReply(
+                    albumId = "s1",
+                    albumsRev = 5L,
+                    items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-1"))),
+                    next = "c2",
+                )
+                "c2" -> AlbumItemsReply(
+                    albumId = "s1",
+                    albumsRev = 6L,
+                    items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-2"))),
+                    next = null,
+                )
+                else -> error("unexpected cursor: $cursor")
+            }
+        }
+        assertFalse(driftedMidPagination.complete)
+        assertEquals(AlbumHashesIncompleteReason.REVISION_MISMATCH, driftedMidPagination.incompleteReason)
+        assertEquals(setOf("h-1"), driftedMidPagination.hashes)
+
+        // 3. AlbumExistingHashesSession 透传 initialAlbumsRev：跨页版本漂移必须落入 Incomplete 阻塞确认
+        val session = AlbumExistingHashesSession("s1")
+        session.sync(
+            rev = 1L,
+            albumItemCount = 250L,
+            initialHashes = setOf("h-1"),
+            initialNextCursor = "c2",
+            firstPageLoaded = true,
+            hasLoader = true,
+            initialAlbumsRev = 10L,
+        ) {
+            AlbumItemsReply(
+                albumId = "s1",
+                albumsRev = 12L,
+                items = listOf(AlbumItemMeta(asset = AssetMeta(hash = "h-2"))),
+                next = null,
+            )
+        }
+        val state = session.state as ExistingAlbumHashesState.Incomplete
+        assertEquals(AlbumHashesIncompleteReason.REVISION_MISMATCH, state.reason)
     }
 
     private fun repoRoot(): File {

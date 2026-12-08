@@ -45,8 +45,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -59,6 +61,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +72,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -452,13 +456,18 @@ internal fun PhotosScreen(
     val sharedAlbums = remember(holder.albums, localNodeId) {
         partitionAlbums(holder.albums.albums, localNodeId).shared
     }
-    var activeShareBatchDir by remember { mutableStateOf<java.io.File?>(null) }
+    var activeShareBatchDirPath by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeShareBatchDirPath) {
+        activeShareBatchDirPath?.let { ActiveBatchShareRegistry.register(java.io.File(it)) }
+    }
     val batchShareLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
-        activeShareBatchDir?.let { dir ->
+        activeShareBatchDirPath?.let { path ->
+            val dir = java.io.File(path)
+            ActiveBatchShareRegistry.unregister(dir)
             deleteBatchDirectoryRecursively(dir)
-            activeShareBatchDir = null
+            activeShareBatchDirPath = null
         }
     }
     val updateViewer: (MediaViewerSession?) -> Unit = { next ->
@@ -737,12 +746,20 @@ internal fun PhotosScreen(
                     }
                 }
                 if (next != null) {
-                    item(key = "pager") {
+                    item(key = "pager", span = { GridItemSpan(maxLineSpan) }) {
                         LaunchedEffect(next, holder.appendError) {
                             if (holder.appendError == null) {
                                 next?.let { holder.appendNextPage(it) }
                             }
                         }
+                        PhotosPagerFooter(
+                            appendFailed = holder.appendError != null,
+                            onRetry = {
+                                scope.launch {
+                                    next?.let { holder.appendNextPage(it) }
+                                }
+                            },
+                        )
                     }
                 }
             }
@@ -804,18 +821,24 @@ internal fun PhotosScreen(
                                     context.getString(R.string.share_to),
                                 )
                             } catch (t: Throwable) {
+                                ActiveBatchShareRegistry.unregister(prepared.batchDir)
                                 deleteBatchDirectoryRecursively(prepared.batchDir)
                                 throw t
                             }
-                            activeShareBatchDir?.let { previous ->
-                                if (previous != prepared.batchDir) deleteBatchDirectoryRecursively(previous)
+                            activeShareBatchDirPath?.let { previousPath ->
+                                val previous = java.io.File(previousPath)
+                                if (previous != prepared.batchDir) {
+                                    ActiveBatchShareRegistry.unregister(previous)
+                                    deleteBatchDirectoryRecursively(previous)
+                                }
                             }
-                            activeShareBatchDir = prepared.batchDir
+                            activeShareBatchDirPath = prepared.batchDir.absolutePath
                             try {
                                 batchShareLauncher.launch(intent)
                             } catch (t: Throwable) {
+                                ActiveBatchShareRegistry.unregister(prepared.batchDir)
                                 deleteBatchDirectoryRecursively(prepared.batchDir)
-                                activeShareBatchDir = null
+                                activeShareBatchDirPath = null
                                 throw t
                             }
                             multiSelect = multiSelect.clear()
@@ -839,6 +862,39 @@ internal fun PhotosScreen(
                 },
             )
         }
+        }
+    }
+}
+
+@Composable
+internal fun PhotosPagerFooter(
+    appendFailed: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!appendFailed) return
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 12.dp)
+            .testTag("photos_pager_retry_row"),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(R.string.albums_op_failed),
+            style = MaterialTheme.typography.bodySmall,
+            color = PPColor.Ink40,
+        )
+        TextButton(
+            onClick = onRetry,
+            modifier = Modifier.testTag("photos_pager_retry_btn"),
+        ) {
+            Text(
+                text = stringResource(R.string.photos_live_retry),
+                style = MaterialTheme.typography.labelLarge,
+                color = PPColor.Ink,
+            )
         }
     }
 }

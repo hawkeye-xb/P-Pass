@@ -1,8 +1,12 @@
 package com.hawkeyexb.ppass.ui
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -233,16 +237,15 @@ class AlbumsScreenComposeTest {
     @Test
     fun add_photos_sheet_blocks_confirm_and_shows_retry_on_incomplete_hashes() {
         val candidate = AssetMeta(hash = "cand-1".padEnd(64, 'd'), mediaType = "image/jpeg", width = 1000, height = 1000)
+        var existingState by mutableStateOf<ExistingAlbumHashesState>(ExistingAlbumHashesState.Ready(emptySet()))
         var retryExistingCalls = 0
+        var confirmed: List<String> = emptyList()
 
         compose.setContent {
             PPTheme {
                 AddPhotosToAlbumSheetContent(
                     candidates = listOf(candidate),
-                    existingState = ExistingAlbumHashesState.Incomplete(
-                        partialHashes = emptySet(),
-                        reason = AlbumHashesIncompleteReason.FETCH_FAILED,
-                    ),
+                    existingState = existingState,
                     loadingMore = false,
                     hasMoreCandidates = false,
                     localMedia = stubLocalMedia(),
@@ -250,11 +253,23 @@ class AlbumsScreenComposeTest {
                     onRetryExisting = { retryExistingCalls++ },
                     onLoadMore = {},
                     onDismiss = {},
-                    onConfirm = {},
+                    onConfirm = { confirmed = it },
                 )
             }
         }
+        // 先在 Ready 态选中 1 张照片，确认「确定」按钮可用
+        compose.onNodeWithTag("selectable_thumb_${candidate.hash.take(12)}").performClick()
+        compose.onNodeWithTag("add_photos_confirm_btn").assertIsEnabled()
+
+        // 切到 Incomplete 后，即使已有选中项，「确定」按钮必须立刻变为禁用且不能提交
+        compose.runOnIdle {
+            existingState = ExistingAlbumHashesState.Incomplete(
+                partialHashes = emptySet(),
+                reason = AlbumHashesIncompleteReason.FETCH_FAILED,
+            )
+        }
         compose.onNodeWithTag("add_photos_confirm_btn").assertIsNotEnabled()
+        assertEquals(emptyList<String>(), confirmed)
         compose.onNodeWithTag("add_photos_retry_existing_btn").assertIsDisplayed().performClick()
         assertEquals(1, retryExistingCalls)
     }
@@ -284,5 +299,35 @@ class AlbumsScreenComposeTest {
         assertEquals(0, retryMoreCalls)
         compose.onNodeWithTag("add_photos_retry_more_btn").assertIsDisplayed().performClick()
         assertEquals(1, retryMoreCalls)
+    }
+
+    @Test
+    fun photos_pager_footer_shows_retry_button_and_invokes_callback_on_failure() {
+        var retryClicks = 0
+        compose.setContent {
+            PPTheme {
+                PhotosPagerFooter(
+                    appendFailed = true,
+                    onRetry = { retryClicks++ },
+                )
+            }
+        }
+        compose.onNodeWithTag("photos_pager_retry_row").assertIsDisplayed()
+        compose.onNodeWithText(ctx.getString(R.string.albums_op_failed)).assertIsDisplayed()
+        compose.onNodeWithTag("photos_pager_retry_btn").assertIsDisplayed().performClick()
+        assertEquals(1, retryClicks)
+    }
+
+    @Test
+    fun album_detail_busy_bar_displays_adding_to_album_progress_outside_multiselect() {
+        compose.setContent {
+            PPTheme {
+                AlbumDetailBusyBar(busyStatus = BatchBusyStatus.AddingToAlbum)
+            }
+        }
+        compose.onNodeWithTag("album_detail_busy_bar").assertIsDisplayed()
+        compose.onNodeWithTag("album_detail_busy_indicator").assertIsDisplayed()
+        compose.onNodeWithTag("album_detail_busy_text").assertIsDisplayed()
+        compose.onNodeWithText(ctx.getString(R.string.batch_adding_to_album)).assertIsDisplayed()
     }
 }

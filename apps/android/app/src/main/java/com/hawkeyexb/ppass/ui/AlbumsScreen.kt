@@ -63,6 +63,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -476,6 +477,7 @@ private fun AlbumDetailScreen(
 
     var albumItems by remember(album.albumId) { mutableStateOf<List<AlbumItemMeta>>(emptyList()) }
     var albumItemsNextCursor by remember(album.albumId) { mutableStateOf<String?>(null) }
+    var albumFirstPageRev by remember(album.albumId) { mutableStateOf<Long?>(null) }
     var albumFirstPageLoaded by remember(album.albumId) { mutableStateOf(false) }
     var loading by remember(album.albumId) { mutableStateOf(true) }
     var reloadTick by remember(album.albumId) { mutableIntStateOf(0) }
@@ -489,14 +491,19 @@ private fun AlbumDetailScreen(
     var showAddPhotosSheet by remember { mutableStateOf(false) }
     var showTargetAlbumPicker by remember { mutableStateOf(false) }
 
-    var activeShareBatchDir by remember(album.albumId) { mutableStateOf<File?>(null) }
+    var activeShareBatchDirPath by rememberSaveable(album.albumId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeShareBatchDirPath) {
+        activeShareBatchDirPath?.let { ActiveBatchShareRegistry.register(File(it)) }
+    }
 
     val shareLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) {
-        activeShareBatchDir?.let { dir ->
+        activeShareBatchDirPath?.let { path ->
+            val dir = File(path)
+            ActiveBatchShareRegistry.unregister(dir)
             deleteBatchDirectoryRecursively(dir)
-            activeShareBatchDir = null
+            activeShareBatchDirPath = null
         }
     }
 
@@ -506,6 +513,7 @@ private fun AlbumDetailScreen(
                 resolveLocalMirrorAlbumItems(it, holder.items, localNodeId)
             }.orEmpty()
             albumItemsNextCursor = null
+            albumFirstPageRev = null
             albumFirstPageLoaded = true
             loading = false
             return@LaunchedEffect
@@ -519,13 +527,16 @@ private fun AlbumDetailScreen(
                 reply.items
             }
             albumItemsNextCursor = reply.next?.takeIf { it.isNotBlank() }
+            albumFirstPageRev = reply.albumsRev
             albumFirstPageLoaded = true
         } else if (album.kind == ALBUM_KIND_SOURCE && localMirror != null) {
             albumItems = resolveLocalMirrorAlbumItems(localMirror, holder.items, localNodeId)
             albumItemsNextCursor = null
+            albumFirstPageRev = null
             albumFirstPageLoaded = true
         } else {
             albumItemsNextCursor = null
+            albumFirstPageRev = null
             albumFirstPageLoaded = false
         }
         loading = false
@@ -634,6 +645,7 @@ private fun AlbumDetailScreen(
             album = album,
             initialAlbumItems = albumItems,
             initialAlbumNextCursor = albumItemsNextCursor,
+            initialAlbumAlbumsRev = albumFirstPageRev,
             firstPageLoaded = albumFirstPageLoaded,
             holder = holder,
             loader = loader,
@@ -822,18 +834,24 @@ private fun AlbumDetailScreen(
                                         context.getString(R.string.share_to),
                                     )
                                 } catch (t: Throwable) {
+                                    ActiveBatchShareRegistry.unregister(prepared.batchDir)
                                     deleteBatchDirectoryRecursively(prepared.batchDir)
                                     throw t
                                 }
-                                activeShareBatchDir?.let { previous ->
-                                    if (previous != prepared.batchDir) deleteBatchDirectoryRecursively(previous)
+                                activeShareBatchDirPath?.let { previousPath ->
+                                    val previous = File(previousPath)
+                                    if (previous != prepared.batchDir) {
+                                        ActiveBatchShareRegistry.unregister(previous)
+                                        deleteBatchDirectoryRecursively(previous)
+                                    }
                                 }
-                                activeShareBatchDir = prepared.batchDir
+                                activeShareBatchDirPath = prepared.batchDir.absolutePath
                                 try {
                                     shareLauncher.launch(intent)
                                 } catch (t: Throwable) {
+                                    ActiveBatchShareRegistry.unregister(prepared.batchDir)
                                     deleteBatchDirectoryRecursively(prepared.batchDir)
-                                    activeShareBatchDir = null
+                                    activeShareBatchDirPath = null
                                     throw t
                                 }
                                 multiSelect = multiSelect.clear()
@@ -876,6 +894,10 @@ private fun AlbumDetailScreen(
                         }
                     },
                 )
+            } else if (batchBusy) {
+                batchStatus?.let { status ->
+                    AlbumDetailBusyBar(busyStatus = status)
+                }
             }
         },
     ) { innerPadding ->
@@ -1150,6 +1172,7 @@ private fun AddPhotosToAlbumSheet(
     album: AlbumSummary,
     initialAlbumItems: List<AlbumItemMeta>,
     initialAlbumNextCursor: String?,
+    initialAlbumAlbumsRev: Long?,
     firstPageLoaded: Boolean,
     holder: TimelineSubscriptionHolder,
     loader: TimelineLoader?,
@@ -1170,7 +1193,17 @@ private fun AddPhotosToAlbumSheet(
     var existingRetryTick by remember(album.albumId) { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
-    LaunchedEffect(album.albumId, album.rev, album.itemCount, firstPageLoaded, initialHashes, initialAlbumNextCursor, loader, existingRetryTick) {
+    LaunchedEffect(
+        album.albumId,
+        album.rev,
+        album.itemCount,
+        firstPageLoaded,
+        initialHashes,
+        initialAlbumNextCursor,
+        initialAlbumAlbumsRev,
+        loader,
+        existingRetryTick,
+    ) {
         val activeLoader = loader
         existingSession.sync(
             rev = album.rev,
@@ -1179,6 +1212,7 @@ private fun AddPhotosToAlbumSheet(
             initialNextCursor = initialAlbumNextCursor,
             firstPageLoaded = firstPageLoaded,
             hasLoader = activeLoader != null,
+            initialAlbumsRev = initialAlbumAlbumsRev,
             retryTick = existingRetryTick,
         ) { cursor ->
             requireNotNull(activeLoader).albumItems(album.albumId, cursor = cursor, limit = 200)
