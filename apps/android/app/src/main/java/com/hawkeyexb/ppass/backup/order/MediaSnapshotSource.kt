@@ -5,6 +5,7 @@ import android.content.ContentResolver
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.provider.MediaStore
 import com.hawkeyexb.ppass.backup.flow.mediaAbsenceTrustedNow
 import com.hawkeyexb.ppass.backup.flow.sourceVersionOf
@@ -97,6 +98,15 @@ class ContentResolverMediaSnapshotSource(
      * 默认按当前权限判（[mediaAbsenceTrustedNow]）；测试与装配点可显式注入。
      */
     private val absenceTrusted: () -> Boolean = { mediaAbsenceTrustedNow(context) },
+    private val sdkInt: Int = Build.VERSION.SDK_INT,
+    private val collectionUri: (String) -> Uri = { volumeName ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            MediaStore.Files.getContentUri(volumeName)
+        } else {
+            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
+        }
+    },
+    private val bundleFactory: () -> Bundle = ::Bundle,
 ) : MediaSnapshotSource {
 
     // 延迟到首次使用：JVM 单测里 android.jar 的 MediaStore 只是 stub，构造期调用会抛 "Stub!"，
@@ -107,15 +117,17 @@ class ContentResolverMediaSnapshotSource(
      * API ≥ 30 用 `GENERATION_MODIFIED`；API < 30 没有这一列，退回 `DATE_MODIFIED`。
      * 后者粒度是秒、而且会被改系统时间/拷入旧文件打乱——这时对账每次都扫（[preciseGeneration]）。
      */
+    @Suppress("InlinedApi")
     private val generationColumn: String =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        if (sdkInt >= Build.VERSION_CODES.R) {
             MediaStore.MediaColumns.GENERATION_MODIFIED
         } else {
             MediaStore.MediaColumns.DATE_MODIFIED
         }
 
+    @Suppress("InlinedApi")
     private val volumeColumn: String? =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.MediaColumns.VOLUME_NAME else null
+        if (sdkInt >= Build.VERSION_CODES.Q) MediaStore.MediaColumns.VOLUME_NAME else null
 
     private val projection = listOfNotNull(
         MediaStore.MediaColumns._ID,
@@ -143,7 +155,7 @@ class ContentResolverMediaSnapshotSource(
         MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO.toString(),
     )
 
-    override val preciseGeneration: Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    override val preciseGeneration: Boolean = sdkInt >= Build.VERSION_CODES.R
 
     override fun <R> readInScope(afterId: Long, block: (Sequence<MediaSnapshot>) -> R): R {
         val inScope = scopeSelection() ?: return block(emptySequence())
@@ -152,13 +164,25 @@ class ContentResolverMediaSnapshotSource(
     }
 
     override fun maxGeneration(volumeName: String): Long {
-        val cursor = resolver.query(
-            collectionOf(volumeName),
-            arrayOf(generationColumn),
-            mediaTypeSelection,
-            mediaTypeArgs,
-            "$generationColumn DESC",
-        ) ?: return 0L
+        val collection = collectionOf(volumeName)
+        val projection = arrayOf(generationColumn)
+        val cursor = if (sdkInt >= Build.VERSION_CODES.R) {
+            val queryArgs = bundleFactory().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, mediaTypeSelection)
+                putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, mediaTypeArgs)
+                putString(ContentResolver.QUERY_ARG_SQL_SORT_ORDER, "$generationColumn DESC")
+                putInt(ContentResolver.QUERY_ARG_LIMIT, 1)
+            }
+            resolver.query(collection, projection, queryArgs, null)
+        } else {
+            resolver.query(
+                collection,
+                projection,
+                mediaTypeSelection,
+                mediaTypeArgs,
+                "$generationColumn DESC",
+            )
+        } ?: return 0L
         return cursor.use { if (it.moveToFirst()) it.getLong(0) else 0L }
     }
 
@@ -240,8 +264,7 @@ class ContentResolverMediaSnapshotSource(
         return out
     }
 
-    private fun collectionOf(volumeName: String): Uri =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) MediaStore.Files.getContentUri(volumeName) else external
+    private fun collectionOf(volumeName: String): Uri = collectionUri(volumeName)
 
     private fun snapshotOf(rows: android.database.Cursor, fallbackVolume: String): MediaSnapshot {
         val volume = volumeColumn?.let { rows.getColumnIndex(it) }?.takeIf { it >= 0 }?.let { rows.getString(it) }
