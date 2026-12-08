@@ -19,6 +19,7 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     typealias AssetExistsChecker = @Sendable (_ localIdentifier: String) -> Bool
 
     private let auth: PhotoAuthorizationProviding
+    private let library: any PhotoLibraryReading
     private let catalog: AlbumCatalog
     private let albumListing: (() -> [AlbumBucket])?
     private let scopeStore: () -> BackupScopeStore
@@ -27,6 +28,14 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     private let resolveSavedStore: @Sendable () -> SavedToGalleryStore?
     private let livePhotoSaver: LivePhotoAssetSaver
     private let assetExists: AssetExistsChecker
+    private let inTimeFilter: @Sendable (Set<String>, BackupSince) -> Set<String>
+
+    private let cacheLock = NSLock()
+    private var cacheGeneration: UInt64 = 0
+    private var albumsCache: (level: PhotoAccessLevel, buckets: [AlbumBucket])?
+    private var lightweightCache: (level: PhotoAccessLevel, collections: [LibraryCollection])?
+    private var onScopeSaved: (@Sendable () -> Void)?
+    private var onAccessChanged: (@Sendable () -> Void)?
 
     init(
         scopeStore: @escaping () -> BackupScopeStore,
@@ -37,12 +46,15 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         cancelCoverImage: (@Sendable (PHImageRequestID) -> Void)? = nil,
         savedStore: (@Sendable () -> SavedToGalleryStore?)? = nil,
         livePhotoSaver: LivePhotoAssetSaver? = nil,
-        assetExists: AssetExistsChecker? = nil
+        assetExists: AssetExistsChecker? = nil,
+        inTimeFilter: @escaping @Sendable (Set<String>, BackupSince) -> Set<String> = PhotoMediaSource.inTime
     ) {
         self.scopeStore = scopeStore
         self.auth = auth
+        self.library = library
         self.catalog = AlbumCatalog(library: library)
         self.albumListing = albumListing
+        self.inTimeFilter = inTimeFilter
         self.resolveSavedStore = savedStore ?? {
             guard let root = try? LiveBackend.resolveRoot(logger: NoopLogger()) else { return nil }
             return SavedToGalleryStore(directory: root.url)
@@ -111,15 +123,125 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         }
     }
 
-    func requestAccess() async -> MediaAccess { Self.map(await auth.requestFullAccess()) }
+    func setOnScopeSaved(_ handler: @escaping @Sendable () -> Void) {
+        cacheLock.withLock { onScopeSaved = handler }
+    }
+
+    func setOnAccessChanged(_ handler: @escaping @Sendable () -> Void) {
+        cacheLock.withLock { onAccessChanged = handler }
+    }
+
+    func invalidateCaches() {
+        cacheLock.withLock {
+            cacheGeneration &+= 1
+            albumsCache = nil
+            lightweightCache = nil
+        }
+    }
+
+    private func cachedLightweightCollections(for level: PhotoAccessLevel) -> [LibraryCollection]? {
+        cacheLock.withLock {
+            guard let cached = lightweightCache, cached.level == level else { return nil }
+            return cached.collections
+        }
+    }
+
+    private func storeLightweightCollections(_ collections: [LibraryCollection], level: PhotoAccessLevel, generation: UInt64) {
+        guard auth.currentLevel() == level else { return }
+        cacheLock.withLock {
+            guard cacheGeneration == generation else { return }
+            lightweightCache = (level, collections)
+        }
+    }
+
+    private func lightweightCollectionsSync() -> [LibraryCollection] {
+        let level = auth.currentLevel()
+        switch level {
+        case .full, .limited: break
+        case .notDetermined, .denied, .restricted: return []
+        }
+        if let cached = cachedLightweightCollections(for: level) {
+            return cached
+        }
+        let generation = cacheLock.withLock { cacheGeneration }
+        let collections = catalog.selectableCollections()
+        storeLightweightCollections(collections, level: level, generation: generation)
+        return collections
+    }
+
+    private func lightweightCollectionsAsync(requireFullAccess: Bool) async -> [LibraryCollection]? {
+        guard !Task.isCancelled else { return nil }
+        let level = auth.currentLevel()
+        if requireFullAccess {
+            guard level == .full else { return nil }
+        } else {
+            switch level {
+            case .full, .limited: break
+            case .notDetermined, .denied, .restricted: return nil
+            }
+        }
+        if let cached = cachedLightweightCollections(for: level) {
+            return cached
+        }
+        let generation = cacheLock.withLock { cacheGeneration }
+        let box = AsyncCatalogBox<[LibraryCollection]?>(cancelledValue: nil)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<[LibraryCollection]?, Never>) in
+                guard box.install(continuation) else { return }
+                Self.albumCatalogQueue.async { [self] in
+                    guard !box.isCancelled else {
+                        box.complete(with: nil)
+                        return
+                    }
+                    let cols = self.catalog.selectableCollections()
+                    if !box.isCancelled {
+                        self.storeLightweightCollections(cols, level: level, generation: generation)
+                    }
+                    box.complete(with: cols)
+                }
+            }
+        } onCancel: {
+            box.cancel()
+        }
+    }
+
+    func cachedExistingAlbumIds() -> Set<String>? {
+        guard auth.currentLevel() == .full,
+              let cached = cachedLightweightCollections(for: .full) else { return nil }
+        return Set(cached.map(\.id))
+    }
+
+    func sourceAlbumEntries() -> [(id: String, name: String, isCameraAlbum: Bool)] {
+        lightweightCollectionsSync().compactMap { col in
+            guard let name = albumTitleOrNil(col.title) else { return nil }
+            let isCameraAlbum = col.type == .smartAlbum && col.subtype == .smartAlbumUserLibrary
+            return (id: col.id, name: name, isCameraAlbum: isCameraAlbum)
+        }
+    }
+
+    func requestAccess() async -> MediaAccess {
+        let before = auth.currentLevel()
+        let after = await auth.requestFullAccess()
+        if after != before {
+            invalidateCaches()
+            let handler = cacheLock.withLock { onAccessChanged }
+            handler?()
+        }
+        return Self.map(after)
+    }
 
     func albums() async throws -> [AlbumBucket] {
         guard !Task.isCancelled else { return [] }
-        switch auth.currentLevel() {
+        let level = auth.currentLevel()
+        switch level {
         case .full, .limited: break
         case .notDetermined, .denied, .restricted: return []
         }
         if let albumListing { return albumListing() }
+        if let cached = cacheLock.withLock({ albumsCache?.level == level ? albumsCache?.buckets : nil }) {
+            return cached
+        }
+        let generation = cacheLock.withLock { cacheGeneration }
         let box = AsyncCatalogBox<[AlbumBucket]>(cancelledValue: [])
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<[AlbumBucket], Never>) in
@@ -137,6 +259,12 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
                             isCameraAlbum: $0.kind == .library,
                             coverAssetId: $0.coverAssetId
                         )
+                    }
+                    if !box.isCancelled, self.auth.currentLevel() == level {
+                        self.cacheLock.withLock {
+                            guard self.cacheGeneration == generation else { return }
+                            self.albumsCache = (level, result)
+                        }
                     }
                     box.complete(with: result)
                 }
@@ -179,23 +307,18 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     }
 
     func existingAlbumIds() async -> Set<String>? {
-        guard !Task.isCancelled, access() == .full else { return nil }
-        let box = AsyncCatalogBox<Set<String>?>(cancelledValue: nil)
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Set<String>?, Never>) in
-                guard box.install(continuation) else { return }
-                Self.albumCatalogQueue.async { [self] in
-                    guard !box.isCancelled else {
-                        box.complete(with: nil)
-                        return
-                    }
-                    let ids = Set(self.catalog.listAlbums().map(\.id))
-                    box.complete(with: ids)
-                }
-            }
-        } onCancel: {
-            box.cancel()
+        guard let cols = await lightweightCollectionsAsync(requireFullAccess: true) else { return nil }
+        return Set(cols.map(\.id))
+    }
+
+    func albumNames() async -> [String: String] {
+        guard let cols = await lightweightCollectionsAsync(requireFullAccess: false) else { return [:] }
+        var out: [String: String] = [:]
+        for col in cols {
+            guard let title = albumTitleOrNil(col.title) else { continue }
+            out[col.id] = title
         }
+        return out
     }
 
     func saveScope(_ selected: Set<String>, known: Set<String>, since: BackupSince) async throws {
@@ -204,6 +327,9 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
             // 权限不可见不等于用户取消；只有当前仍可见却未勾选的相册才允许从旧范围移除。
             let invisibleSavedAlbums = previous.filter { !$0.hasPrefix("folder:") && !known.contains($0) }
             try scopeStore().saveScope(selected: selected.union(invisibleSavedAlbums), allCurrent: known.union(invisibleSavedAlbums), since: since)
+            invalidateCaches()
+            let handler = cacheLock.withLock { onScopeSaved }
+            handler?()
         } catch {
             AppLog.log("backup-scope: save failed: \(error)")
             throw error
@@ -228,8 +354,8 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         let hasSelectedFolder = selected.contains { $0.hasPrefix("folder:") }
         if hasSelectedAlbum {
             guard access() == .full else { return nil }
-            let ids = AlbumScope(library: PhotoKitLibrary()).assetIdentifiers(inAlbums: selectedAlbums)
-            let albumTotal = Int64(PhotoMediaSource.inTime(ids, since: since).count)
+            let ids = AlbumScope(library: library).assetIdentifiers(inAlbums: selectedAlbums)
+            let albumTotal = Int64(inTimeFilter(ids, since).count)
             guard let folderCount else { return albumTotal }
             guard let folderTotal = await folderCount(selected, since) else { return nil }
             return albumTotal + folderTotal
@@ -281,9 +407,18 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
     private let since: @Sendable () -> BackupSince
     private let accessDecided: @Sendable () -> Bool
     private let absenceTrusted: @Sendable () -> Bool
-    private let library = PhotoKitLibrary()
+    private let library: any PhotoLibraryReading
     private let contents = OriginalContentReader()
     private let inbox: Inbox
+    private let inTimeFilter: @Sendable (Set<String>, BackupSince) -> Set<String>
+
+    private let cacheLock = NSLock()
+    private var cacheGeneration: UInt64 = 0
+    private var albumsCache: (level: PhotoAccessLevel, buckets: [AlbumBucket])?
+    private var lightweightCache: (level: PhotoAccessLevel, collections: [LibraryCollection])?
+    private var onScopeSaved: (@Sendable () -> Void)?
+    private var onAccessChanged: (@Sendable () -> Void)?
+    private let snapshotLoader: (@Sendable ([String], [String: [String]], [DiscoveryPosition?]?) async -> [MediaSnapshot])?
     private let log: @Sendable (String) -> Void
 
     /// 仅获得可读照片权限（full / limited）才可触碰 PhotoKit：notDetermined 会抢先弹权限框，denied/restricted 调变更历史会抛错并拖垮目录来源。
@@ -296,15 +431,64 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
 
     init(selected: @escaping @Sendable () -> Set<String>, since: @escaping @Sendable () -> BackupSince, inbox: Inbox,
          auth: PhotoKitAuthorizing = PhotoKitAuthorization(),
+         library: any PhotoLibraryReading = PhotoKitLibrary(),
          accessDecided: (@Sendable () -> Bool)? = nil,
          absenceTrusted: (@Sendable () -> Bool)? = nil,
+         inTimeFilter: @escaping @Sendable (Set<String>, BackupSince) -> Set<String> = PhotoMediaSource.inTime,
+         snapshotLoader: (@Sendable ([String], [String: [String]], [DiscoveryPosition?]?) async -> [MediaSnapshot])? = nil,
          log: @escaping @Sendable (String) -> Void) {
         self.selected = selected
         self.since = since
+        self.library = library
         self.accessDecided = accessDecided ?? { PhotoMediaSource.canReadPhotoKit(auth.currentLevel()) }
         self.absenceTrusted = absenceTrusted ?? { auth.currentLevel() == .full }
+        self.inTimeFilter = inTimeFilter
+        self.snapshotLoader = snapshotLoader
         self.inbox = inbox
         self.log = log
+    }
+
+    private struct ScopeScanCache {
+        let chosen: Set<String>
+        let since: BackupSince
+        let sortedIds: [String]
+        let members: [String: [String]]
+    }
+
+    private let scopeCacheLock = NSLock()
+    private var scopeCache: ScopeScanCache?
+    private var scopeCacheGeneration: UInt64 = 0
+
+    var hasScopeCache: Bool { scopeCacheLock.withLock { scopeCache != nil } }
+
+    func invalidateScopeCache() {
+        scopeCacheLock.withLock {
+            scopeCacheGeneration &+= 1
+            scopeCache = nil
+        }
+    }
+
+    private static func sliceSortedIds(_ sortedIds: [String], after: String?, limit: Int) -> [String] {
+        guard limit > 0, !sortedIds.isEmpty else { return [] }
+        let startIndex: Int
+        if let after {
+            var lo = 0
+            var hi = sortedIds.count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if !MediaOrder.precedes(after, sortedIds[mid]) {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            startIndex = lo
+        } else {
+            startIndex = 0
+        }
+        guard startIndex < sortedIds.count else { return [] }
+        let endIndex = min(startIndex + limit, sortedIds.count)
+        return Array(sortedIds[startIndex..<endIndex])
     }
 
     static func inScope(bucketId: String, selected: Set<String>, since: BackupSince) -> Bool {
@@ -347,16 +531,60 @@ final class PhotoMediaSource: MediaSource, @unchecked Sendable {
         return out
     }
 
+    private func loadSnapshots(_ ids: [String], members: [String: [String]], positions: [DiscoveryPosition?]? = nil) async -> [MediaSnapshot] {
+        if let snapshotLoader {
+            return await snapshotLoader(ids, members, positions)
+        }
+        return await snapshots(ids, members: members, positions: positions)
+    }
+
     func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] {
         let chosen = selected().filter { !$0.hasPrefix("folder:") }
-        guard !chosen.isEmpty, accessDecided() else { return [] }
-        let members = membership.all()
-        // 时间档须在截取 limit 前过滤，防止整页被筛空导致 ScopeCursor 误判到底
-        let candidates = Set(members.filter { !chosen.isDisjoint(with: $0.value) }.keys
-            .filter { id in after.map { Array($0.utf8).lexicographicallyPrecedes(Array(id.utf8)) } ?? true })
-        let ids = Self.inTime(candidates, since: since())
-            .sorted { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }
-        return await snapshots(Array(ids.prefix(limit)), members: members)
+        guard !chosen.isEmpty, accessDecided(), limit > 0 else {
+            invalidateScopeCache()
+            return []
+        }
+        let window = since()
+        let cached: ScopeScanCache? = after == nil ? nil : scopeCacheLock.withLock {
+            guard let existing = scopeCache, existing.chosen == chosen, existing.since == window else { return nil }
+            return existing
+        }
+        let scanCache: ScopeScanCache
+        let generation: UInt64
+        if let cached {
+            scanCache = cached
+            generation = scopeCacheLock.withLock { scopeCacheGeneration }
+        } else {
+            let startGeneration = scopeCacheLock.withLock { () -> UInt64 in
+                scopeCache = nil
+                scopeCacheGeneration &+= 1
+                return scopeCacheGeneration
+            }
+            let members = membership.all()
+            // 时间档须在截取 limit 前过滤，防止整页被筛空导致 ScopeCursor 误判到底
+            let candidates = Set(members.filter { !chosen.isDisjoint(with: $0.value) }.keys)
+            let sortedIds = inTimeFilter(candidates, window)
+                .sorted { MediaOrder.precedes($0, $1) }
+            let built = ScopeScanCache(chosen: chosen, since: window, sortedIds: sortedIds, members: members)
+            generation = scopeCacheLock.withLock {
+                if scopeCacheGeneration == startGeneration, !sortedIds.isEmpty {
+                    scopeCache = built
+                }
+                return scopeCacheGeneration
+            }
+            scanCache = built
+        }
+
+        let pageIds = Self.sliceSortedIds(scanCache.sortedIds, after: after, limit: limit)
+        if pageIds.isEmpty {
+            scopeCacheLock.withLock {
+                if scopeCacheGeneration == generation {
+                    scopeCache = nil
+                }
+            }
+            return []
+        }
+        return await loadSnapshots(pageIds, members: scanCache.members)
     }
 
     /// 发现不够 limit 张时须向后翻页，防止前一页全在范围外导致后续新照片卡死。

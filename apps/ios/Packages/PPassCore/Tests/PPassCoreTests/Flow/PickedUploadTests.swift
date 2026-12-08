@@ -522,4 +522,65 @@ final class PickedUploadTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(FlowFetchRequest.self, from: auto).source)
         XCTAssertEqual(try JSONDecoder().decode(FlowFetchRequest.self, from: picked).source, "picked")
     }
+
+    /// INV-4: PickedPayload 懒解析元信息——入队 0 次解析，轮到传输该张时才解析真实文件名与 MIME。
+    func testLazyPickedPayloadDefersMetadataResolutionUntilTransfer() async throws {
+        final class CountingLazyPayload: PickedPayload, @unchecked Sendable {
+            let assetId: String
+            let tracker: Locked<[String]>
+
+            init(assetId: String, tracker: Locked<[String]>) {
+                self.assetId = assetId
+                self.tracker = tracker
+            }
+
+            func resolveMetadata(fallbackFileName: String, fallbackMimeType: String) async -> (fileName: String, mimeType: String) {
+                tracker.update { $0.append(assetId) }
+                return ("IMG_\(assetId).HEIC", "image/heic")
+            }
+        }
+
+        let rig = try Rig(source: { _ in DeniedMedia() })
+        rig.conditions.set(Conditions(autoBackupEnabled: false))
+        await rig.start()
+
+        let resolvedIds = Locked<[String]>([])
+        let batch = (1...120).map { index in
+            let id = String(format: "%04d", index)
+            return (
+                fileName: "IMG_\(index).jpg",
+                mimeType: "image/jpeg",
+                payload: CountingLazyPayload(assetId: id, tracker: resolvedIds) as PickedPayload
+            )
+        }
+        let added = rig.picked.addBatch(batch)
+        XCTAssertEqual(added, PickedQueue.maxPick, "addBatch 应按 maxPick=100 截断")
+        XCTAssertEqual(resolvedIds.get(), [], "入队前必须 0 次解析元信息")
+
+        let secondStarted = StickyGate()
+        rig.delivery.onStart.set { _ in
+            if rig.delivery.requests.get().count == 2 {
+                rig.delivery.hold.set(true)
+                secondStarted.open()
+            }
+        }
+
+        await rig.engine.trigger(.pickedAdded)
+        try await secondStarted.wait()
+
+        let startedRequests = rig.delivery.requests.get()
+        XCTAssertEqual(startedRequests.count, 2)
+        XCTAssertEqual(startedRequests[0].details.fileName, "IMG_0001.HEIC")
+        XCTAssertEqual(startedRequests[0].details.mimeType, "image/heic")
+        XCTAssertEqual(startedRequests[1].details.fileName, "IMG_0002.HEIC")
+        XCTAssertEqual(startedRequests[1].details.mimeType, "image/heic")
+        XCTAssertEqual(resolvedIds.get(), ["0001", "0002"], "轮到传输第 1、2 张时才逐张解析，未轮到的 98 张不得提前解析")
+
+        rig.foreground.set(false)
+        await rig.engine.onAppBackground()
+        rig.delivery.release()
+        await rig.engine.awaitIdle()
+
+        XCTAssertEqual(resolvedIds.get(), ["0001", "0002"], "中止后其余待传项仍保持未解析")
+    }
 }

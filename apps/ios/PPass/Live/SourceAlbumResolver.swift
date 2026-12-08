@@ -27,6 +27,13 @@ final class SourceAlbumResolver: @unchecked Sendable {
         self.cacheTtlMs = cacheTtlMs
     }
 
+    func invalidateCache() {
+        lock.lock()
+        albumInfoById = [:]
+        loadedAtMs = .min
+        lock.unlock()
+    }
+
     func resolve(source: String?, bucketId: String) -> String? {
         if source == "picked" { return nil }
         let decoded = ScopeKey.decode(bucketId)

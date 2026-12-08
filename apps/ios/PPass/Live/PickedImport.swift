@@ -1,22 +1,67 @@
 import Foundation
 import Photos
 import PPassCore
+import PPassMedia
 import UniformTypeIdentifiers
 
 /// 有限访问时用户允许的相册照片句柄，轮到传输时再取原图。
 struct PHAssetPayload: PickedPayload, @unchecked Sendable {
     let localIdentifier: String
+    private let metadataResolver: @Sendable (String) -> (fileName: String?, mimeType: String?)?
 
-    static func allowedImages() -> [(fileName: String, mimeType: String, payload: PickedPayload)] {
-        let result = PHAsset.fetchAssets(with: .image, options: nil)
-        var out: [(fileName: String, mimeType: String, payload: PickedPayload)] = []
-        result.enumerateObjects { asset, index, _ in
-            let resource = PHAssetResource.assetResources(for: asset).first { $0.type == .photo || $0.type == .fullSizePhoto }
-            let name = resource?.originalFilename ?? "IMG_\(index + 1).jpg"
-            let mime = resource.flatMap { UTType($0.uniformTypeIdentifier)?.preferredMIMEType } ?? "image/jpeg"
-            out.append((name, mime, PHAssetPayload(localIdentifier: asset.localIdentifier)))
+    init(
+        localIdentifier: String,
+        metadataResolver: @escaping @Sendable (String) -> (fileName: String?, mimeType: String?)? = PHAssetPayload.resolveResourceMetadata(for:)
+    ) {
+        self.localIdentifier = localIdentifier
+        self.metadataResolver = metadataResolver
+    }
+
+    static func fetchAllowedImageIdentifiers(limit: Int) -> [String] {
+        guard limit > 0 else { return [] }
+        let options = PHFetchOptions()
+        options.fetchLimit = limit
+        let result = PHAsset.fetchAssets(with: .image, options: options)
+        var ids: [String] = []
+        ids.reserveCapacity(min(result.count, limit))
+        result.enumerateObjects { asset, _, stop in
+            ids.append(asset.localIdentifier)
+            if ids.count >= limit { stop.pointee = true }
         }
-        return out
+        return ids
+    }
+
+    static func resolveResourceMetadata(for localIdentifier: String) -> (fileName: String?, mimeType: String?)? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject else {
+            return nil
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let index = selectOriginalResource(types: resources.map(\.type), mediaType: asset.mediaType)
+            ?? resources.firstIndex { $0.type == .photo || $0.type == .fullSizePhoto }
+        guard let resource = index.map({ resources[$0] }) else { return nil }
+        let mime = UTType(resource.uniformTypeIdentifier)?.preferredMIMEType
+        return (resource.originalFilename, mime)
+    }
+
+    static func allowedImages(
+        limit: Int = PickedQueue.maxPick,
+        fetchIdentifiers: (Int) -> [String] = PHAssetPayload.fetchAllowedImageIdentifiers(limit:),
+        metadataResolver: @escaping @Sendable (String) -> (fileName: String?, mimeType: String?)? = PHAssetPayload.resolveResourceMetadata(for:)
+    ) -> [(fileName: String, mimeType: String, payload: PickedPayload)] {
+        guard limit > 0 else { return [] }
+        let ids = Array(fetchIdentifiers(limit).prefix(limit))
+        return ids.enumerated().map { index, id in
+            ("IMG_\(index + 1).jpg", "image/jpeg", PHAssetPayload(localIdentifier: id, metadataResolver: metadataResolver))
+        }
+    }
+
+    func resolveMetadata(fallbackFileName: String, fallbackMimeType: String) async -> (fileName: String, mimeType: String) {
+        let resolved = metadataResolver(localIdentifier)
+        let rawName = resolved?.fileName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (rawName?.isEmpty == false ? rawName : nil) ?? fallbackFileName
+        let rawMime = resolved?.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mime = (rawMime?.isEmpty == false ? rawMime : nil) ?? fallbackMimeType
+        return (name, mime)
     }
 }
 
