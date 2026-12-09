@@ -381,6 +381,11 @@ final class AlbumsAndBatchStateTests: XCTestCase {
             1,
             "瑕疵 B：source 相册异步加载出 6 项后顶栏未渲染可见更多菜单（非零高度控件数=\(trailingControls.count)，renderedTexts=\(collectRenderedTexts(in: host.view))）。\n\(describeNavBar(navBar, navController: navController))"
         )
+        XCTAssertGreaterThanOrEqual(
+            trailingPlatterCount(in: navBar, window: window),
+            1,
+            "瑕疵 B：source 相册异步加载出 6 项后顶栏应渲染可见玻璃胶囊。\n\(describeNavBar(navBar, navController: navController))"
+        )
         if let menuControl = trailingControls.first {
             XCTAssertTrue(
                 menuControl.hasMenu,
@@ -469,6 +474,11 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         if let menuHeight = snap.trailing.first?.frameInWindow.height {
             XCTAssertGreaterThan(menuHeight, 10, "顶栏菜单控件高度不得塌陷为 0")
         }
+        XCTAssertGreaterThanOrEqual(
+            snap.platters,
+            1,
+            "source 非空相册顶栏应渲染可见玻璃胶囊。\n\(describeNavBar(snap.navBar, navController: snap.navController))"
+        )
 
         drive.multiSelectActive = true
         snap = try pumpAndInspect()
@@ -513,6 +523,11 @@ final class AlbumsAndBatchStateTests: XCTestCase {
             XCTAssertTrue(menuCtrl.hasMenu, "右侧第 2 个控件应为 ... 菜单")
             XCTAssertLessThan(addCtrl.frameInWindow.midX, menuCtrl.frameInWindow.midX, "+ 按钮应位于 ... 菜单左侧")
         }
+        XCTAssertGreaterThanOrEqual(
+            snap.platters,
+            1,
+            "shared 成员非空相册顶栏应渲染可见玻璃胶囊。\n\(describeNavBar(snap.navBar, navController: snap.navController))"
+        )
 
         drive.multiSelectActive = true
         snap = try pumpAndInspect()
@@ -680,6 +695,50 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         let a4 = AlbumProjection.detailTopBarActions(permissions: creatorOnline, hasItems: true, multiSelectActive: true)
         XCTAssertEqual(a4, AlbumDetailTopBarActions(showAddPhotos: false, showMoreMenu: false, menuShowSelect: false, menuShowRename: false, menuShowDelete: false))
 
+        // 离线状态下写权限均禁用，但顶栏按钮与更多菜单入口投影与在线一致（点击时触发离线提示）。
+        let creatorOffline = AlbumProjection.permissions(
+            for: AlbumSummaryV2(albumId: "s1", kind: AlbumKind.shared, ownerDevice: "dev-me", name: "Trip"),
+            localNodeId: "dev-me",
+            isOnline: false
+        )
+        let memberOffline = AlbumProjection.permissions(
+            for: AlbumSummaryV2(albumId: "s2", kind: AlbumKind.shared, ownerDevice: "dev-other", name: "Family"),
+            localNodeId: "dev-me",
+            isOnline: false
+        )
+        let sourceOffline = AlbumProjection.permissions(
+            for: AlbumSummaryV2(albumId: "m1", kind: AlbumKind.source, ownerDevice: "dev-me", name: "Camera"),
+            localNodeId: "dev-me",
+            isOnline: false
+        )
+        XCTAssertFalse(creatorOffline.canAddItems || creatorOffline.canRename || creatorOffline.canDelete)
+        XCTAssertFalse(memberOffline.canAddItems || memberOffline.canRename || memberOffline.canDelete)
+        XCTAssertFalse(sourceOffline.canAddItems || sourceOffline.canRename || sourceOffline.canDelete)
+        XCTAssertEqual(
+            AlbumProjection.detailTopBarActions(permissions: creatorOffline, hasItems: false, multiSelectActive: false),
+            AlbumDetailTopBarActions(showAddPhotos: true, showMoreMenu: true, menuShowSelect: false, menuShowRename: true, menuShowDelete: true)
+        )
+        XCTAssertEqual(
+            AlbumProjection.detailTopBarActions(permissions: creatorOffline, hasItems: true, multiSelectActive: false),
+            AlbumDetailTopBarActions(showAddPhotos: true, showMoreMenu: true, menuShowSelect: true, menuShowRename: true, menuShowDelete: true)
+        )
+        XCTAssertEqual(
+            AlbumProjection.detailTopBarActions(permissions: memberOffline, hasItems: false, multiSelectActive: false),
+            AlbumDetailTopBarActions(showAddPhotos: true, showMoreMenu: false, menuShowSelect: false, menuShowRename: false, menuShowDelete: false)
+        )
+        XCTAssertEqual(
+            AlbumProjection.detailTopBarActions(permissions: memberOffline, hasItems: true, multiSelectActive: false),
+            AlbumDetailTopBarActions(showAddPhotos: true, showMoreMenu: true, menuShowSelect: true, menuShowRename: false, menuShowDelete: false)
+        )
+        XCTAssertEqual(
+            AlbumProjection.detailTopBarActions(permissions: sourceOffline, hasItems: false, multiSelectActive: false),
+            AlbumDetailTopBarActions(showAddPhotos: false, showMoreMenu: false, menuShowSelect: false, menuShowRename: false, menuShowDelete: false)
+        )
+        XCTAssertEqual(
+            AlbumProjection.detailTopBarActions(permissions: sourceOffline, hasItems: true, multiSelectActive: false),
+            AlbumDetailTopBarActions(showAddPhotos: false, showMoreMenu: true, menuShowSelect: true, menuShowRename: false, menuShowDelete: false)
+        )
+
         let suiteName = "ppass.tests.toolbar.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer {
@@ -715,6 +774,43 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         XCTAssertTrue(viewTreeContainsText(menuEn, "Select"))
         XCTAssertTrue(viewTreeContainsText(menuEn, "Rename"))
         XCTAssertTrue(viewTreeContainsText(menuEn, "Delete album"))
+    }
+
+    func testNavBarSubtreeVisibilityAllowsNonClippingZeroSizedPassThroughAncestors() {
+        let navBar = UINavigationBar(frame: CGRect(x: 0, y: 0, width: 393, height: 54))
+        let passThrough = UIView(frame: .zero)
+        passThrough.clipsToBounds = false
+        let control = UIView(frame: CGRect(x: 333, y: 4, width: 30, height: 36))
+        navBar.addSubview(passThrough)
+        passThrough.addSubview(control)
+
+        // 1. 模拟 iOS 27 `_UIInheritedView (0x0, clipsToBounds == false)`：不得误判可见子控件不可见
+        XCTAssertTrue(
+            isNavBarSubtreeVisible(control, in: navBar),
+            "非裁剪 0x0 透传祖先不应拦截可见的 30x36 子控件"
+        )
+
+        // 2. 当 0x0 祖先开启 clipsToBounds 时，子控件应被裁剪为不可见
+        passThrough.clipsToBounds = true
+        XCTAssertFalse(
+            isNavBarSubtreeVisible(control, in: navBar),
+            "开启 clipsToBounds 的 0x0 祖先必须判定子控件不可见"
+        )
+
+        // 3. 当祖先为非零尺寸但开启 clipsToBounds 且裁剪区域与子控件（x=333）不相交时，返回 false
+        passThrough.frame = CGRect(x: 0, y: 0, width: 100, height: 44)
+        XCTAssertFalse(
+            isNavBarSubtreeVisible(control, in: navBar),
+            "被 clipsToBounds 祖先裁剪出视口的子控件必须判定不可见"
+        )
+
+        // 4. 关闭裁剪后，目标控件自身高度塌陷为 0 时仍返回 false
+        passThrough.clipsToBounds = false
+        control.frame = CGRect(x: 333, y: 4, width: 30, height: 0)
+        XCTAssertFalse(
+            isNavBarSubtreeVisible(control, in: navBar),
+            "自身高度为 0 的目标控件必须判定不可见"
+        )
     }
 
     func testSharedAlbumPickerOpensImmediatelyFromCacheAndSilentlyRefreshes() async throws {
@@ -1251,88 +1347,41 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         return nil
     }
 
-    private func renderedNavBarItems(identifier: String, in navBar: UINavigationBar, window: UIWindow) -> [CGRect] {
-        var rects: [CGRect] = []
-        var visited = Set<ObjectIdentifier>()
-
-        func isViewVisible(_ view: UIView) -> Bool {
-            var cur: UIView? = view
-            while let v = cur {
-                if v.isHidden || v.alpha <= 0.01 || v.bounds.width <= 0.5 || v.bounds.height <= 0.5 {
+    private func isNavBarSubtreeVisible(_ view: UIView, in navBar: UINavigationBar) -> Bool {
+        guard !view.isHidden, view.alpha > 0.01, view.bounds.width > 0.5, view.bounds.height > 0.5 else {
+            return false
+        }
+        var cur = view.superview
+        while let v = cur {
+            guard !v.isHidden, v.alpha > 0.01 else {
+                return false
+            }
+            if v.clipsToBounds {
+                guard v.bounds.width > 0.5, v.bounds.height > 0.5 else {
                     return false
                 }
-                if v === navBar { break }
-                cur = v.superview
+                let clipped = view.convert(view.bounds, to: v).intersection(v.bounds)
+                guard !clipped.isNull, clipped.width > 0.5, clipped.height > 0.5 else {
+                    return false
+                }
             }
-            return true
+            if v === navBar {
+                return true
+            }
+            cur = v.superview
         }
-
-        func walk(_ node: AnyObject) {
-            let oid = ObjectIdentifier(node)
-            guard visited.insert(oid).inserted else { return }
-            let nodeId = accessibilityIdentifier(of: node)
-            if nodeId == identifier {
-                if let view = node as? UIView {
-                    if isViewVisible(view) {
-                        let rect = view.convert(view.bounds, to: window)
-                        if rect.width > 0.5, rect.height > 0.5, !rect.isNull, !rect.isInfinite {
-                            rects.append(rect)
-                        }
-                    }
-                } else if let obj = node as? NSObject {
-                    let rect = obj.accessibilityFrame
-                    if rect.width > 0.5, rect.height > 0.5, !rect.isNull, !rect.isInfinite {
-                        rects.append(rect)
-                    }
-                }
-            }
-            if let view = node as? UIView {
-                for sub in view.subviews {
-                    walk(sub)
-                }
-            }
-            if let obj = node as? NSObject {
-                if let elements = obj.accessibilityElements {
-                    for child in elements {
-                        walk(child as AnyObject)
-                    }
-                }
-                let count = obj.accessibilityElementCount()
-                if count != NSNotFound && count > 0 {
-                    for i in 0 ..< count {
-                        if let child = obj.accessibilityElement(at: i) {
-                            walk(child as AnyObject)
-                        }
-                    }
-                }
-            }
-        }
-
-        walk(navBar)
-        return rects
+        return false
     }
 
     private func trailingNavBarControls(in navBar: UINavigationBar, window: UIWindow) -> [NavBarTrailingControl] {
         let navBarRect = navBar.convert(navBar.bounds, to: window)
 
-        func isChainVisible(_ view: UIView) -> Bool {
-            var cur: UIView? = view
-            while let v = cur {
-                if v.isHidden || v.alpha <= 0.01 || v.bounds.width <= 0.5 || v.bounds.height <= 0.5 {
-                    return false
-                }
-                if v === navBar { break }
-                cur = v.superview
-            }
-            return true
-        }
-
-        // 查找 NavigationBarPlatterContainer 内位于右侧且整条祖先链非零高度的真实交互控件
+        // 查找 NavigationBarPlatterContainer 内位于右侧且可见（不被裁剪或自身塌陷为 0）的真实交互控件
         var controls: [NavBarTrailingControl] = []
         func collectControls(in view: UIView) {
             if let btn = view as? UIButton {
                 let rect = btn.convert(btn.bounds, to: window)
-                if isChainVisible(btn), rect.midX > navBarRect.midX {
+                if isNavBarSubtreeVisible(btn, in: navBar), rect.midX > navBarRect.midX {
                     controls.append(NavBarTrailingControl(
                         frameInWindow: rect,
                         hasMenu: btn.menu != nil || btn.showsMenuAsPrimaryAction || String(describing: type(of: btn)).contains("HostingUIButton"),
@@ -1345,7 +1394,7 @@ final class AlbumsAndBatchStateTests: XCTestCase {
             if (typeName.contains("ScrollPocketElementInteractionRepresentable") || typeName == "_UIInteractionView"),
                view.subviews.isEmpty {
                 let rect = view.convert(view.bounds, to: window)
-                if isChainVisible(view), rect.midX > navBarRect.midX, rect.width >= 10, rect.height >= 10 {
+                if isNavBarSubtreeVisible(view, in: navBar), rect.midX > navBarRect.midX, rect.width >= 10, rect.height >= 10 {
                     controls.append(NavBarTrailingControl(
                         frameInWindow: rect,
                         hasMenu: false,
@@ -1364,24 +1413,15 @@ final class AlbumsAndBatchStateTests: XCTestCase {
 
     private func trailingPlatterCount(in navBar: UINavigationBar, window: UIWindow) -> Int {
         let navBarRect = navBar.convert(navBar.bounds, to: window)
-        func isChainVisible(_ view: UIView) -> Bool {
-            var cur: UIView? = view
-            while let v = cur {
-                if v.isHidden || v.alpha <= 0.01 || v.bounds.width <= 0.5 || v.bounds.height <= 0.5 {
-                    return false
-                }
-                if v === navBar { break }
-                cur = v.superview
-            }
-            return true
-        }
 
         var count = 0
         func walk(_ view: UIView) {
             let typeName = String(describing: type(of: view))
-            if typeName == "PlatterView" || (typeName.hasSuffix(".PlatterView")) {
+            let isIOS26Platter = typeName == "PlatterView" || typeName.hasSuffix(".PlatterView")
+            let isIOS27Glass = typeName == "UIPlatformGlassInteractionView" || typeName.hasSuffix(".UIPlatformGlassInteractionView")
+            if isIOS26Platter || isIOS27Glass {
                 let rect = view.convert(view.bounds, to: window)
-                if isChainVisible(view), view.frame.width > 1, view.frame.height > 1, rect.midX > navBarRect.midX {
+                if isNavBarSubtreeVisible(view, in: navBar), rect.width > 1, rect.height > 1, rect.midX > navBarRect.midX {
                     count += 1
                 }
                 return
@@ -1409,7 +1449,7 @@ final class AlbumsAndBatchStateTests: XCTestCase {
                 if let btn = view as? UIButton {
                     extra = " btnTitle=\(btn.currentTitle ?? "nil") hasMenu=\(btn.menu != nil) showsMenu=\(btn.showsMenuAsPrimaryAction)"
                 }
-                lines.append("\(pad)\(type(of: view)) frame=\(view.frame) hidden=\(view.isHidden) alpha=\(view.alpha) id=\(id) label=\(lbl) text=\(text)\(extra)")
+                lines.append("\(pad)\(type(of: view)) frame=\(view.frame) hidden=\(view.isHidden) alpha=\(view.alpha) clips=\(view.clipsToBounds) id=\(id) label=\(lbl) text=\(text)\(extra)")
                 for sub in view.subviews {
                     dumpNode(sub, depth: depth + 1)
                 }
