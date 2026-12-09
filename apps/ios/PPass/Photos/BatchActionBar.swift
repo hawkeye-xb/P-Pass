@@ -301,9 +301,41 @@ struct BatchActionBar: View {
             .frame(maxWidth: .infinity)
             .foregroundStyle(enabled ? (destructive ? PPColor.act : PPColor.ink) : PPColor.ink40)
             .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+    }
+}
+
+/// 公共相册选择器单行视图：全宽对齐并补齐 `.contentShape(Rectangle())`，避免中间 `Spacer()` 点击死区。
+struct SharedAlbumPickerRow: View {
+    let album: AlbumSummaryV2
+    let onSelect: (AlbumSummaryV2) -> Void
+
+    var body: some View {
+        Button {
+            onSelect(album)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(album.name)
+                        .font(PPFont.bodyMedium)
+                        .foregroundStyle(PPColor.ink)
+                    Text(L.f("albums_item_count", Int(clamping: album.itemCount)))
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink40)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(PPFont.caption)
+                    .foregroundStyle(PPColor.ink40)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sharedAlbumPickerRow_\(album.albumId)")
     }
 }
 
@@ -323,26 +355,10 @@ struct SharedAlbumPickerSheet: View {
                     PPStateMessage(text: L.s("albums_picker_empty"), symbol: "rectangle.stack")
                 } else {
                     List(sharedAlbums) { album in
-                        Button {
+                        SharedAlbumPickerRow(album: album) { picked in
                             dismiss()
-                            onSelect(album)
-                        } label: {
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(album.name)
-                                        .font(PPFont.bodyMedium)
-                                        .foregroundStyle(PPColor.ink)
-                                    Text(L.f("albums_item_count", Int(clamping: album.itemCount)))
-                                        .font(PPFont.footnote)
-                                        .foregroundStyle(PPColor.ink40)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(PPFont.caption)
-                                    .foregroundStyle(PPColor.ink40)
-                            }
+                            onSelect(picked)
                         }
-                        .buttonStyle(.plain)
                     }
                     .listStyle(.insetGrouped)
                     .ppList()
