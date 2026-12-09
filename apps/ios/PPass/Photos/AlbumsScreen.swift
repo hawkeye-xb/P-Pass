@@ -150,7 +150,6 @@ struct AlbumsScreen: View {
                     initialAlbum: album,
                     albumsModel: model
                 )
-                .toolbar(.hidden, for: .tabBar)
             }
             .alert(L.s("albums_create_title"), isPresented: $showCreateAlert) {
                 TextField(L.s("albums_name_placeholder"), text: $newAlbumName)
@@ -384,39 +383,36 @@ struct AlbumDetailScreen: View {
         .ppScreen()
         .navigationTitle(multiSelect.active ? L.f("batch_selected_count", multiSelect.count) : album.name)
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                AlbumDetailToolbarActions(
-                    permissions: permissions,
-                    hasItems: !entries.isEmpty,
-                    multiSelectActive: multiSelect.active,
-                    onCancelMultiSelect: { multiSelect = multiSelect.cleared() },
-                    onAddPhotos: {
-                        if permissions.canAddItems {
-                            showAddPhotosSheet = true
-                        } else {
-                            toast = L.s("albums_offline_write_blocked")
-                        }
-                    },
-                    onEnterMultiSelect: { multiSelect = multiSelect.enteringEmpty() },
-                    onRename: {
-                        if permissions.canRename {
-                            renameText = album.name
-                            showRenameAlert = true
-                        } else {
-                            toast = L.s("albums_offline_write_blocked")
-                        }
-                    },
-                    onDelete: {
-                        if permissions.canDelete {
-                            showDeleteConfirm = true
-                        } else {
-                            toast = L.s("albums_offline_write_blocked")
-                        }
-                    }
-                )
+        .toolbar(.hidden, for: .tabBar)
+        .ppAlbumDetailToolbar(
+            permissions: permissions,
+            hasItems: !entries.isEmpty,
+            multiSelectActive: multiSelect.active,
+            onCancelMultiSelect: { multiSelect = multiSelect.cleared() },
+            onAddPhotos: {
+                if permissions.canAddItems {
+                    showAddPhotosSheet = true
+                } else {
+                    toast = L.s("albums_offline_write_blocked")
+                }
+            },
+            onEnterMultiSelect: { multiSelect = multiSelect.enteringEmpty() },
+            onRename: {
+                if permissions.canRename {
+                    renameText = album.name
+                    showRenameAlert = true
+                } else {
+                    toast = L.s("albums_offline_write_blocked")
+                }
+            },
+            onDelete: {
+                if permissions.canDelete {
+                    showDeleteConfirm = true
+                } else {
+                    toast = L.s("albums_offline_write_blocked")
+                }
             }
-        }
+        )
         .task { await loadItems() }
         .fullScreenCover(item: $viewer) { session in
             MediaViewer(
@@ -617,59 +613,80 @@ struct AlbumDetailScreen: View {
     }
 }
 
-/// INV-2：相册详情顶栏动作组（非多选态只露 `[+ 添加]` 与 `[... 更多]`，将多选/重命名/删除收进更多菜单）。
-struct AlbumDetailToolbarActions: View {
-    let permissions: AlbumPermissions
-    let hasItems: Bool
-    let multiSelectActive: Bool
-    let onCancelMultiSelect: () -> Void
-    let onAddPhotos: () -> Void
+/// INV-2：相册详情顶栏「更多」菜单内部条目（对齐 Android `DropdownMenu`，不含已提升为顶栏 `+` 按钮的加图项）。
+struct AlbumDetailMoreMenuItems: View {
+    let actions: AlbumDetailTopBarActions
     let onEnterMultiSelect: () -> Void
     let onRename: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
+        if actions.menuShowSelect {
+            Button(action: onEnterMultiSelect) {
+                Label(L.s("batch_select_action"), systemImage: "checkmark.circle")
+            }
+        }
+        if actions.menuShowRename {
+            Button(action: onRename) {
+                Label(L.s("albums_rename_action"), systemImage: "pencil")
+            }
+        }
+        if actions.menuShowDelete {
+            Button(role: .destructive, action: onDelete) {
+                Label(L.s("albums_delete_action"), systemImage: "trash")
+            }
+        }
+    }
+}
+
+/// INV-2：相册详情顶栏动作组（非多选态只露 `[+ 添加]` 与 `[... 更多]`，将多选/重命名/删除收进更多菜单）。
+/// 直接挂载内联 `ToolbarItemGroup`（不使用外层 `HStack`，也不套自定义 `ToolbarContent` struct 避免 pushed destination
+/// 在 `@State` 异步加载出照片后漏刷导航栏胶囊）。
+extension View {
+    func ppAlbumDetailToolbar(
+        permissions: AlbumPermissions,
+        hasItems: Bool,
+        multiSelectActive: Bool,
+        onCancelMultiSelect: @escaping () -> Void,
+        onAddPhotos: @escaping () -> Void,
+        onEnterMultiSelect: @escaping () -> Void,
+        onRename: @escaping () -> Void,
+        onDelete: @escaping () -> Void
+    ) -> some View {
         let actions = AlbumProjection.detailTopBarActions(
             permissions: permissions,
             hasItems: hasItems,
             multiSelectActive: multiSelectActive
         )
-        if multiSelectActive {
-            Button(L.s("batch_cancel_action"), action: onCancelMultiSelect)
-                .accessibilityIdentifier("albumDetailCancelButton")
-        } else {
-            HStack(spacing: 12) {
-                if actions.showAddPhotos {
-                    Button(action: onAddPhotos) {
-                        Image(systemName: "plus")
-                            .foregroundStyle(permissions.canAddItems ? PPColor.ink : PPColor.ink40)
+        return self.toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if multiSelectActive {
+                    Button(L.s("batch_cancel_action"), action: onCancelMultiSelect)
+                        .accessibilityIdentifier("albumDetailCancelButton")
+                } else {
+                    if actions.showAddPhotos {
+                        Button(action: onAddPhotos) {
+                            Image(systemName: "plus")
+                                .foregroundStyle(permissions.canAddItems ? PPColor.ink : PPColor.ink40)
+                        }
+                        .accessibilityLabel(L.s("albums_add_photos_action"))
+                        .accessibilityIdentifier("albumDetailAddButton")
                     }
-                    .accessibilityLabel(L.s("albums_add_photos_action"))
-                    .accessibilityIdentifier("albumDetailAddButton")
-                }
-                if actions.showMoreMenu {
-                    Menu {
-                        if actions.menuShowSelect {
-                            Button(action: onEnterMultiSelect) {
-                                Label(L.s("batch_select_action"), systemImage: "checkmark.circle")
-                            }
+                    if actions.showMoreMenu {
+                        Menu {
+                            AlbumDetailMoreMenuItems(
+                                actions: actions,
+                                onEnterMultiSelect: onEnterMultiSelect,
+                                onRename: onRename,
+                                onDelete: onDelete
+                            )
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .foregroundStyle(PPColor.ink)
                         }
-                        if actions.menuShowRename {
-                            Button(action: onRename) {
-                                Label(L.s("albums_rename_action"), systemImage: "pencil")
-                            }
-                        }
-                        if actions.menuShowDelete {
-                            Button(role: .destructive, action: onDelete) {
-                                Label(L.s("albums_delete_action"), systemImage: "trash")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .foregroundStyle(PPColor.ink)
+                        .accessibilityLabel(L.s("source_more_actions"))
+                        .accessibilityIdentifier("albumDetailMenu")
                     }
-                    .accessibilityLabel(L.s("source_more_actions"))
-                    .accessibilityIdentifier("albumDetailMenu")
                 }
             }
         }
