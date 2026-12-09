@@ -78,6 +78,9 @@
 /* 照片页引导卡：iOS 没有「App 关闭也能备份」，靠后台 App 刷新（产品负责人 11-04）。 */
 "photos_guide_background" = "Back up in the background";
 
+/* #1207: Settings background toggle copy. iOS cannot keep backing up once force-quit and instead relies on background continuation, Dynamic Island tasks, or nightly background tasks, overriding Android's "App 关着也传" in shared Localizable.strings (keep English wording and zh-Hans/en keys aligned). */
+"auto_backup_pause" = "Send in the background";
+
 /* Folder sources and authorization actions on the unified backup scope screen. */
 "folder_sources_add" = "Add a Folder";
 "folder_sources_status_wait" = "Permission needed";

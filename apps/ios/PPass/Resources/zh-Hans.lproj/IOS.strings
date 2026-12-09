@@ -80,6 +80,9 @@
 /* 照片页引导卡：iOS 没有「App 关闭也能备份」，靠后台 App 刷新（产品负责人 11-04）。 */
 "photos_guide_background" = "App 在后台也能备份";
 
+/* #1207：设置页后台开关文案。iOS 进程被强杀后无法继续备份，实际依赖后台续传、灵动岛续传任务或夜间后台任务，因此盖过 Android 共用 Localizable.strings 的「App 关着也传」。 */
+"auto_backup_pause" = "后台继续传输";
+
 /* 统一备份范围页里的文件夹来源与授权动作。 */
 "folder_sources_add" = "添加文件夹";
 "folder_sources_status_wait" = "需要重新允许";

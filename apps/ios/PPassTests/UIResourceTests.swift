@@ -50,13 +50,32 @@ final class UIResourceTests: XCTestCase {
         }
     }
 
-    /// iOS 覆盖层真的盖住了 Android 说法（iOS 点通知只打开 App，指路要写 iOS 设置项的名字，不能说「点开后在系统设置中允许」）。
+    /// iOS 覆盖层真的盖住了 Android 说法（iOS 点通知只打开 App，指路要写 iOS 设置项的名字，不能说「点开后在系统设置中允许」；设置页后台开关也盖掉 Android 的「App 关着也传」）。
     func testIOSOverlayWinsOverAndroidWording() throws {
         let zh = try XCTUnwrap(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj").flatMap(Bundle.init(path:)))
+        let en = try XCTUnwrap(Bundle.main.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:)))
         XCTAssertEqual(zh.localizedString(forKey: "notif_media_none_body", value: nil, table: "IOS"),
                        "照片权限已关闭，自动备份已停止。可随时在「设置 › 隐私与安全性 › 照片 › P-Pass」改为「完全访问」。")
         XCTAssertEqual(zh.localizedString(forKey: "notif_media_none_body", value: nil, table: nil),
                        "照片权限已关闭，自动备份已停止。点开后在系统设置中允许访问。")
+
+        XCTAssertEqual(zh.localizedString(forKey: "auto_backup_pause", value: nil, table: "IOS"),
+                       "后台继续传输")
+        XCTAssertEqual(zh.localizedString(forKey: "auto_backup_pause", value: nil, table: nil),
+                       "App 关着也传")
+        XCTAssertEqual(en.localizedString(forKey: "auto_backup_pause", value: nil, table: "IOS"),
+                       "Send in the background")
+
+        let suiteName = "UIResourceTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        L.apply(.zh, defaults: defaults)
+        XCTAssertEqual(L.s("auto_backup_pause"), "后台继续传输")
+        L.apply(.en, defaults: defaults)
+        XCTAssertEqual(L.s("auto_backup_pause"), "Send in the background")
     }
 
     /// iOS 首页不再有 idle_auto_hint 状态行，覆盖层里也不留这两条（留着会让人以为还在用）。
