@@ -1,0 +1,3 @@
+Improved album UI and picking; faster batch save, share, and add with progress.
+Reduced large-library scan time and improved reconnect stability.
+Fixed security and compatibility issues.

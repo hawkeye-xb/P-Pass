@@ -1,0 +1,3 @@
+Faster desktop recovery and stability on network switches and drops.
+Improved Live Photo pairing and fixed Devices wrapping in compact windows.
+Fixed a security issue; update recommended.
