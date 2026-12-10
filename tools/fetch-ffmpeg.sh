@@ -151,6 +151,59 @@ if [ -z "${PPF_FFMPEG_FORCE_FETCH:-}" ] && command -v ffmpeg >/dev/null 2>&1; th
   exit 0
 fi
 
+# Windows 解压兜底：优先使用 unzip；若 runner 镜像移除 unzip（如 windows-2025-vs2026），
+# 回退到 PowerShell System.IO.Compression.ZipFile，并严格 fail-closed：
+# 仅接受恰好 1 条 */bin/ffmpeg.exe 条目且固定写往 $dest_dir/ffmpeg.exe。
+extract_win_ffmpeg() {
+  local zip_path="$1" dest_dir="$2"
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -jo "$zip_path" '*/bin/ffmpeg.exe' -d "$dest_dir"
+    return
+  fi
+
+  local ps=""
+  if command -v powershell.exe >/dev/null 2>&1; then
+    ps="powershell.exe"
+  elif command -v pwsh >/dev/null 2>&1; then
+    ps="pwsh"
+  else
+    echo "no unzip or PowerShell (powershell.exe/pwsh) available to extract $zip_path" >&2
+    return 1
+  fi
+
+  local win_zip="$zip_path" win_dest_exe="$dest_dir/ffmpeg.exe"
+  if command -v cygpath >/dev/null 2>&1; then
+    win_zip="$(cygpath -w "$zip_path")"
+    win_dest_exe="$(cygpath -w "$dest_dir/ffmpeg.exe")"
+  fi
+
+  mkdir -p "$dest_dir"
+  # shellcheck disable=SC2016
+  PPF_WIN_ZIP="$win_zip" PPF_WIN_DEST_EXE="$win_dest_exe" "$ps" -NoProfile -NonInteractive -Command '
+    $ErrorActionPreference = "Stop"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipPath = $env:PPF_WIN_ZIP
+    $destExe = $env:PPF_WIN_DEST_EXE
+    $destDir = [System.IO.Path]::GetDirectoryName($destExe)
+    if (-not [string]::IsNullOrEmpty($destDir) -and -not (Test-Path -LiteralPath $destDir)) {
+      New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+    try {
+      $matched = @($zip.Entries | Where-Object {
+        ($_.FullName -replace "\\", "/") -match "^[^/]+/bin/ffmpeg\.exe$"
+      })
+      if ($matched.Count -ne 1) {
+        [Console]::Error.WriteLine("expected exactly 1 */bin/ffmpeg.exe entry in $zipPath, found $($matched.Count)")
+        exit 1
+      }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($matched[0], $destExe, $true)
+    } finally {
+      $zip.Dispose()
+    }
+  '
+}
+
 # 这两个 override **只给测试用**：本脚本要钉三个平台的产物，而任何一台开发机
 # 只能原生跑其中一条分支。有了它们才能在一台机器上把三条分支的「下载 + 校验
 # + 解包」都验一遍（#363 的反证就是这么做的）。
@@ -185,7 +238,7 @@ case "$OS" in
   MINGW*|MSYS*|CYGWIN*)
     echo "fetching ffmpeg: $FFMPEG_WIN_ZIP (BtbN latest, branch $FFMPEG_BTBN_BRANCH)"
     fetch_btbn "$FFMPEG_WIN_ZIP" "$DEST/ffmpeg.zip"
-    unzip -jo "$DEST/ffmpeg.zip" '*/bin/ffmpeg.exe' -d "$DEST"
+    extract_win_ffmpeg "$DEST/ffmpeg.zip" "$DEST"
     rm "$DEST/ffmpeg.zip"
     ;;
   *)
