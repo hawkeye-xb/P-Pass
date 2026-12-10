@@ -68,11 +68,13 @@ struct PhotosScreen: View {
                 timeline: app.backend.timeline,
                 media: app.backend.media,
                 rangeLoopback: app.backend.rangeLoopback,
-                livePhotoViewing: app.backend.livePhotoViewing
+                livePhotoViewing: app.backend.livePhotoViewing,
+                originals: app.backend.originals,
+                isOnline: isOnline
             )
         }
         .sheet(item: $sharePayload, onDismiss: {
-            sharePayload?.discardable.forEach(LiveTimeline.discardShared)
+            sharePayload?.cleanup()
             sharePayload = nil
         }) { payload in
             ShareSheet(items: payload.urls)
@@ -316,7 +318,9 @@ struct PhotosScreen: View {
         let summary = await BatchMediaActions.saveBatch(
             items: items,
             timeline: app.backend.timeline,
-            media: app.backend.media
+            media: app.backend.media,
+            coordinator: app.backend.originals,
+            isOnline: isOnline
         ) { done, total in
             batchStatus = .saving(completed: done, total: total)
         }
@@ -335,16 +339,20 @@ struct PhotosScreen: View {
             batchBusy = false
             batchStatus = nil
         }
+        var shareErrorMessage: String?
         if let payload = await BatchMediaActions.prepareShare(
             items: items,
-            timeline: app.backend.timeline
+            timeline: app.backend.timeline,
+            coordinator: app.backend.originals,
+            isOnline: isOnline,
+            onError: { shareErrorMessage = $0 }
         ) { done, total in
             batchStatus = .sharing(completed: done, total: total)
         } {
             sharePayload = payload
             multiSelect = multiSelect.cleared()
         } else {
-            toast = L.s("batch_share_failed")
+            toast = shareErrorMessage ?? L.s("batch_share_failed")
             Haptics.failure()
         }
     }

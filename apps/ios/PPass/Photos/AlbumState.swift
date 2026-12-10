@@ -186,6 +186,19 @@ struct BatchSaveSummary: Equatable {
     var saved: Int = 0
     var alreadyExisted: Int = 0
     var failed: Int = 0
+    var firstFailure: OriginalAssetFailure? = nil
+
+    init(
+        saved: Int = 0,
+        alreadyExisted: Int = 0,
+        failed: Int = 0,
+        firstFailure: OriginalAssetFailure? = nil
+    ) {
+        self.saved = saved
+        self.alreadyExisted = alreadyExisted
+        self.failed = failed
+        self.firstFailure = firstFailure
+    }
 
     var totalHandled: Int { saved + alreadyExisted + failed }
 }

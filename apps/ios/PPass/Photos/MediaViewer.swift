@@ -10,6 +10,8 @@ struct MediaViewer: View {
     let media: MediaLibrary
     let rangeLoopback: any VideoRangeLoopbackProviding
     let livePhotoViewing: any LivePhotoViewing
+    let originals: (any OriginalAssetCoordinating)?
+    let isOnline: Bool
     @Environment(\.dismiss) private var dismiss
     @StateObject private var state: ViewerState
     @State private var toast: String?
@@ -18,20 +20,27 @@ struct MediaViewer: View {
     @State private var busy = false
     @State private var work: Task<Void, Never>?
     @State private var sharedFile: URL?
+    @State private var shareLease: OriginalAssetLease?
+    @State private var pageStates: [String: PageAssetState] = [:]
 
     init(
         session: ViewerSession,
         timeline: TimelineSource,
         media: MediaLibrary,
         rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
-        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing(),
+        originals: (any OriginalAssetCoordinating)? = nil,
+        isOnline: Bool = true,
+        state: ViewerState? = nil
     ) {
         self.session = session
         self.timeline = timeline
         self.media = media
         self.rangeLoopback = rangeLoopback
         self.livePhotoViewing = livePhotoViewing
-        _state = StateObject(wrappedValue: ViewerState(index: session.start))
+        self.originals = originals
+        self.isOnline = isOnline
+        _state = StateObject(wrappedValue: state ?? ViewerState(index: session.start, isOnline: isOnline))
     }
 
     private var current: TimelineItem { session.items[min(max(state.index, 0), session.items.count - 1)] }
@@ -71,9 +80,19 @@ struct MediaViewer: View {
             .tint(PPColor.paper)
             .ppToast($toast)
             .sheet(item: $share, onDismiss: {
+                shareLease?.release()
+                shareLease = nil
                 if let sharedFile { LiveTimeline.discardShared(sharedFile) }
                 sharedFile = nil
             }) { url in ShareSheet(items: [url]) }
+            .onAppear {
+                if state.isOnline != isOnline {
+                    state.isOnline = isOnline
+                }
+            }
+            .onChange(of: isOnline) { nextOnline in
+                state.isOnline = nextOnline
+            }
             .onDisappear { work?.cancel() }
         }
     }
@@ -88,6 +107,13 @@ struct MediaViewer: View {
                     timeline: timeline,
                     rangeLoopback: rangeLoopback,
                     livePhotoViewing: livePhotoViewing,
+                    originals: originals,
+                    onPageStateChanged: { updated in
+                        pageStates[updated.hash] = updated
+                    },
+                    onShowToast: { msg in
+                        toast = msg
+                    },
                     onShareOriginal: {
                         work?.cancel()
                         work = Task { await prepareShare() }
@@ -120,7 +146,9 @@ struct MediaViewer: View {
     }
 
     private func detailMetaStrip(_ item: TimelineItem) -> some View {
-        let onLocal = timeline.hasLocalOriginal(hash: item.id)
+        let onLocal = pageStates[item.id]?.inSystemGallery
+            ?? originals?.initialState(for: item).inSystemGallery
+            ?? timeline.hasLocalOriginal(hash: item.id)
         let info = AssetDetailProjection.detailInfo(
             item: item,
             onLocalDevice: onLocal,
@@ -182,6 +210,32 @@ struct MediaViewer: View {
         busy = true
         defer { busy = false }
         let item = current
+        if let originals {
+            do {
+                let outcome = try await originals.saveToGallery(item: item, isOnline: isOnline, progress: { _ in })
+                switch outcome {
+                case .alreadyExists:
+                    toast = L.s("already_in_gallery")
+                case .saved:
+                    toast = L.s("saved_to_gallery")
+                    Haptics.success()
+                case .savedPendingIndex:
+                    AppLog.log("viewer save: PhotoKit asset created, local index pending retry")
+                    toast = L.s("saved_to_gallery")
+                    Haptics.success()
+                }
+            } catch let failure as OriginalAssetFailure {
+                AppLog.log("viewer save: coordinator failed: \(failure)")
+                toast = failure.userMessage(forSave: true)
+                Haptics.failure()
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                AppLog.log("viewer save: coordinator failed: \(error)")
+                toast = L.s("share_download_failed")
+                Haptics.failure()
+            }
+            return
+        }
         let url: URL
         do { url = try await timeline.original(item, progress: { _ in }) } catch {
             if error is CancellationError || Task.isCancelled { return }
@@ -205,6 +259,10 @@ struct MediaViewer: View {
             case .saved:
                 toast = L.s("saved_to_gallery")
                 Haptics.success()
+            case .savedPendingIndex:
+                AppLog.log("viewer save: PhotoKit asset created, local index pending retry")
+                toast = L.s("saved_to_gallery")
+                Haptics.success()
             }
         } catch {
             AppLog.log("viewer save: media library failed: \(error)")
@@ -217,10 +275,34 @@ struct MediaViewer: View {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        let item = current
+        if let originals {
+            do {
+                let lease = try await originals.prepareSingleShare(item: item, isOnline: isOnline, progress: { _ in })
+                if Task.isCancelled {
+                    lease.release()
+                    return
+                }
+                shareLease?.release()
+                shareLease = lease
+                sharedFile = nil
+                share = lease.fileURL
+            } catch let failure as OriginalAssetFailure {
+                AppLog.log("viewer share: coordinator failed: \(failure)")
+                toast = failure.userMessage(forSave: false)
+                Haptics.failure()
+            } catch {
+                if error is CancellationError || Task.isCancelled { return }
+                AppLog.log("viewer share: coordinator failed: \(error)")
+                toast = L.s("share_download_failed")
+                Haptics.failure()
+            }
+            return
+        }
         do {
-            let url = try await timeline.original(current, progress: { _ in })
-            if Task.isCancelled { if !current.isVideo { LiveTimeline.discardShared(url) }; return }
-            sharedFile = current.isVideo ? nil : url
+            let url = try await timeline.original(item, progress: { _ in })
+            if Task.isCancelled { if !item.isVideo { LiveTimeline.discardShared(url) }; return }
+            sharedFile = item.isVideo ? nil : url
             share = url
         } catch {
             if error is CancellationError || Task.isCancelled { return }
@@ -520,11 +602,12 @@ final class LivePhotoPlaybackModel: ObservableObject {
     private let timeline: TimelineSource
     private let rangeLoopback: any VideoRangeLoopbackProviding
     private let livePhotoViewing: any LivePhotoViewing
+    private let existingLocalOriginal: (@Sendable (TimelineItem) async -> OriginalAssetLease?)?
     private let loaderQueue = DispatchQueue(label: "com.ppass.ios.live-photo-loader")
     private var task: Task<Void, Never>?
     private var playGeneration: UInt64 = 0
     private var streamSession: (any VideoRangeStreamSession)?
-    private var tempStillURL: URL?
+    private var activeStillLease: OriginalAssetLease?
     private var tempClipURL: URL?
 
     var hasActiveTask: Bool { task != nil }
@@ -540,12 +623,14 @@ final class LivePhotoPlaybackModel: ObservableObject {
         item: TimelineItem,
         timeline: TimelineSource,
         rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
-        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+        livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing(),
+        existingLocalOriginal: (@Sendable (TimelineItem) async -> OriginalAssetLease?)? = nil
     ) {
         self.item = item
         self.timeline = timeline
         self.rangeLoopback = rangeLoopback
         self.livePhotoViewing = livePhotoViewing
+        self.existingLocalOriginal = existingLocalOriginal
     }
 
     func toggle(stillImage: UIImage?) {
@@ -599,27 +684,27 @@ final class LivePhotoPlaybackModel: ObservableObject {
         streamSession = nil
         clipAsset = nil
         synthesizedLivePhoto = nil
-        if let tempStillURL { LiveTimeline.discardShared(tempStillURL) }
+        activeStillLease?.release()
+        activeStillLease = nil
         if let tempClipURL { LiveTimeline.discardShared(tempClipURL) }
-        tempStillURL = nil
         tempClipURL = nil
     }
 
     private func loadAndPlay(stillImage: UIImage?, generation myGeneration: UInt64) async {
         var localClipURL: URL?
-        var localStillURL: URL?
+        var localStillLease: OriginalAssetLease?
         var localSession: (any VideoRangeStreamSession)?
         var committed = false
 
         func cleanupLocalIfUncommitted() {
             guard !committed else { return }
-            if let localStillURL { LiveTimeline.discardShared(localStillURL) }
+            localStillLease?.release()
+            localStillLease = nil
             if let localClipURL { LiveTimeline.discardShared(localClipURL) }
             if let localSession {
                 localSession.cancelInFlight()
                 localSession.close()
             }
-            localStillURL = nil
             localClipURL = nil
             localSession = nil
         }
@@ -638,21 +723,22 @@ final class LivePhotoPlaybackModel: ObservableObject {
             return
         }
         do {
-            // 1. 优先尝试通过本地/远端提取片段文件：
-            //    - offset == 0（iPhone 实况双文件）：拿配对 MOV 并配合 PHLivePhotoView 合成原生实况回放；
-            //    - offset > 0（Android 嵌入式动态照片，#2265 决策 D1）：优先本机原图切片，否则仅走 Range 直拉片段入桶 2，绝不下载整份宿主原图。
+            // 1. 优先尝试通过本地/远端提取伴随视频片段：
+            //    - INV-9：播放实况严禁触发远端下载静态原图；若 L1/L2 已有现成静态原图（不触网）可复用合成 PHLivePhotoView，
+            //      否则直接将桶 2 `.mov` 叠在 1440 底图上经 MutedMotionClipOverlay 秒播；
+            //    - offset > 0（Android 嵌入式动态照片，#2265 决策 D1）：优先 L1/L2 本机原图切片，否则仅走 Range 直拉片段入桶 2。
             if let clipURL = try await timeline.motionClipFile(item) {
                 localClipURL = clipURL
                 guard playGeneration == myGeneration, !Task.isCancelled else {
                     return
                 }
-                if clip.offset == 0, let stillURL = try? await timeline.original(item, progress: { _ in }) {
-                    localStillURL = stillURL
+                if clip.offset == 0, let lease = await existingLocalOriginal?(item) {
+                    localStillLease = lease
                     guard playGeneration == myGeneration, !Task.isCancelled else {
                         return
                     }
                     if let synthesized = await livePhotoViewing.synthesizeLivePhoto(
-                        stillImageURL: stillURL,
+                        stillImageURL: lease.fileURL,
                         pairedVideoURL: clipURL,
                         placeholderImage: stillImage
                     ) {
@@ -661,20 +747,18 @@ final class LivePhotoPlaybackModel: ObservableObject {
                         }
                         committed = true
                         tempClipURL = clipURL
-                        tempStillURL = stillURL
+                        activeStillLease = lease
                         synthesizedLivePhoto = synthesized
                         phase = .playingSynthesized
                         return
                     }
                 }
-                // 无法合成 PHLivePhoto（或 offset > 0 嵌入式 Motion Photo）时，无缝退回静音片段层叠回放。
+                // 静图尚未在 L1/L2 或 offset > 0 时，直接以 1440 底图叠静音短片秒播，绝不偷拉远端静图。
                 guard playGeneration == myGeneration, !Task.isCancelled else {
                     return
                 }
-                if let unusedStill = localStillURL {
-                    LiveTimeline.discardShared(unusedStill)
-                    localStillURL = nil
-                }
+                localStillLease?.release()
+                localStillLease = nil
                 committed = true
                 tempClipURL = clipURL
                 clipAsset = AVURLAsset(url: clipURL)
@@ -740,43 +824,414 @@ final class PlaybackPositionRef {
     }
 }
 
+@MainActor
+final class ViewerPageAssetModel: ObservableObject {
+    @Published private(set) var state: PageAssetState
+    @Published private(set) var hdImage: UIImage?
+    @Published private(set) var lastError: String?
+
+    private let item: TimelineItem
+    private let originals: (any OriginalAssetCoordinating)?
+    private var observerToken: UUID?
+    private var activeLease: OriginalAssetLease?
+    private var loadTask: Task<Void, Never>?
+    private var isActive = false
+    private var lastDisplayMaxPx = 2560
+
+    init(item: TimelineItem, originals: (any OriginalAssetCoordinating)?) {
+        self.item = item
+        self.originals = originals
+        self.state = originals?.initialState(for: item) ?? PageAssetState(
+            hash: item.id,
+            inSystemGallery: false,
+            displaySource: .preview1440,
+            loadPhase: .idle,
+            localFileURL: nil,
+            declaredBytes: item.bytes,
+            isVideo: item.isVideo
+        )
+        let targetHash = item.id.lowercased()
+        self.observerToken = originals?.observeStateChanges { [weak self] changed in
+            guard changed.isEmpty || changed.contains(targetHash) else { return }
+            Task { @MainActor [weak self] in
+                await self?.handleObservedChange()
+            }
+        }
+    }
+
+    deinit {
+        if let token = observerToken {
+            originals?.removeStateObserver(token)
+        }
+        loadTask?.cancel()
+        activeLease?.release()
+    }
+
+    func activate(maxDisplayPixelSize: Int = 2560) async {
+        isActive = true
+        lastDisplayMaxPx = maxDisplayPixelSize
+        lastError = nil
+        await refreshFromCoordinator(maxDisplayPixelSize: maxDisplayPixelSize)
+    }
+
+    func deactivate() {
+        isActive = false
+        loadTask?.cancel()
+        loadTask = nil
+        hdImage = nil
+        activeLease?.release()
+        activeLease = nil
+    }
+
+    func requestViewOriginal(isOnline: Bool, maxDisplayPixelSize: Int = 2560) async {
+        lastDisplayMaxPx = maxDisplayPixelSize
+        lastError = nil
+        guard let originals, !item.isVideo else { return }
+        if !isOnline && !state.isShowingOriginal {
+            let msg = OriginalAssetFailure.computerOffline.userMessage(forSave: false)
+            lastError = msg
+            return
+        }
+        loadTask?.cancel()
+        state = PageAssetState(
+            hash: state.hash,
+            inSystemGallery: state.inSystemGallery,
+            displaySource: state.displaySource,
+            loadPhase: .loading(progress: 0),
+            localFileURL: state.localFileURL,
+            declaredBytes: state.declaredBytes,
+            isVideo: false
+        )
+        let targetHash = item.id.lowercased()
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let lease = try await originals.viewOriginal(for: item, isOnline: isOnline) { [weak self] progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isActive else { return }
+                        if case .loading = self.state.loadPhase {
+                            self.state = PageAssetState(
+                                hash: self.state.hash,
+                                inSystemGallery: self.state.inSystemGallery,
+                                displaySource: self.state.displaySource,
+                                loadPhase: .loading(progress: progress),
+                                localFileURL: self.state.localFileURL,
+                                declaredBytes: self.state.declaredBytes,
+                                isVideo: false
+                            )
+                        }
+                    }
+                }
+                guard !Task.isCancelled, self.isActive else {
+                    lease.release()
+                    return
+                }
+                self.replaceLease(lease)
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    OriginalImageDecoder.decodeForDisplay(url: lease.fileURL, maxPixelSize: maxDisplayPixelSize)
+                }.value
+                guard !Task.isCancelled, self.isActive else { return }
+                let nextState = PageAssetState(
+                    hash: self.item.id,
+                    inSystemGallery: self.state.inSystemGallery || lease.origin == .localLibrary,
+                    displaySource: .original(lease.origin),
+                    loadPhase: .ready(lease.origin),
+                    localFileURL: lease.fileURL,
+                    declaredBytes: self.item.bytes,
+                    isVideo: false
+                )
+                self.state = nextState
+                if let decoded {
+                    self.hdImage = decoded
+                }
+            } catch is CancellationError {
+                guard self.isActive else { return }
+                await self.refreshFromCoordinator(maxDisplayPixelSize: maxDisplayPixelSize)
+            } catch let failure as OriginalAssetFailure {
+                guard self.isActive else { return }
+                self.lastError = failure.userMessage(forSave: false)
+                self.state = PageAssetState(
+                    hash: targetHash,
+                    inSystemGallery: self.state.inSystemGallery,
+                    displaySource: .preview1440,
+                    loadPhase: .failed(failure),
+                    localFileURL: nil,
+                    declaredBytes: self.item.bytes,
+                    isVideo: false
+                )
+            } catch {
+                guard self.isActive else { return }
+                self.lastError = OriginalAssetFailure.originalUnavailable.userMessage(forSave: false)
+                self.state = PageAssetState(
+                    hash: targetHash,
+                    inSystemGallery: self.state.inSystemGallery,
+                    displaySource: .preview1440,
+                    loadPhase: .failed(.originalUnavailable),
+                    localFileURL: nil,
+                    declaredBytes: self.item.bytes,
+                    isVideo: false
+                )
+            }
+        }
+        loadTask = task
+        await task.value
+    }
+
+    private func handleObservedChange() async {
+        guard isActive else {
+            if let originals {
+                state = originals.initialState(for: item)
+            }
+            return
+        }
+        await refreshFromCoordinator(maxDisplayPixelSize: lastDisplayMaxPx)
+    }
+
+    private func refreshFromCoordinator(maxDisplayPixelSize: Int) async {
+        guard let originals else { return }
+        let (preparedState, newLease) = await originals.preparePage(for: item)
+        guard isActive, !Task.isCancelled else {
+            newLease?.release()
+            return
+        }
+        replaceLease(newLease)
+        state = preparedState
+        if let fileURL = preparedState.localFileURL {
+            let decoded = await Task.detached(priority: .userInitiated) {
+                OriginalImageDecoder.decodeForDisplay(url: fileURL, maxPixelSize: maxDisplayPixelSize)
+            }.value
+            guard isActive, !Task.isCancelled else { return }
+            hdImage = decoded
+        } else {
+            hdImage = nil
+        }
+    }
+
+    private func replaceLease(_ next: OriginalAssetLease?) {
+        let old = activeLease
+        activeLease = next
+        if old !== next {
+            old?.release()
+        }
+    }
+}
+
+struct ViewerPhotoStageView: View {
+    let item: TimelineItem
+    let active: Bool
+    let isOnline: Bool
+    let hasOriginalsCoordinator: Bool
+    let previewImage: UIImage?
+    let hdImage: UIImage?
+    let photoError: String?
+    let photoRejected: Bool
+    let pageState: PageAssetState
+    var livePhase: LivePhotoPlaybackModel.Phase = .still
+    var liveNotice: String? = nil
+    var liveIsPlaying: Bool = false
+    var synthesizedLivePhoto: AnyObject? = nil
+    var clipAsset: AVURLAsset? = nil
+    var livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+    var onZoom: (Bool) -> Void = { _ in }
+    var onLongPressBegan: (UIImage) -> Void = { _ in }
+    var onLongPressEnded: () -> Void = {}
+    var onLiveEnded: () -> Void = {}
+    var onLiveFailed: () -> Void = {}
+    var onViewOriginalTap: () -> Void = {}
+    var onLiveToggleTap: () -> Void = {}
+
+    var body: some View {
+        let displayImage = hdImage ?? previewImage
+        ZStack {
+            if let displayImage {
+                ZStack {
+                    ZoomableImage(
+                        image: displayImage,
+                        onZoom: onZoom,
+                        originalFileURL: active ? pageState.localFileURL : nil,
+                        active: active,
+                        supportsLongPressPlayback: item.isLivePhoto,
+                        onLongPressBegan: {
+                            onLongPressBegan(displayImage)
+                        },
+                        onLongPressEnded: onLongPressEnded
+                    )
+
+                    switch livePhase {
+                    case .playingSynthesized:
+                        if let synthesized = synthesizedLivePhoto {
+                            livePhotoViewing.makeLivePhotoView(
+                                livePhoto: synthesized,
+                                muted: true,
+                                onEnded: onLiveEnded
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    case .playingClip(let clipURL):
+                        MutedMotionClipOverlay(
+                            url: clipURL,
+                            asset: clipAsset,
+                            onEnded: onLiveEnded,
+                            onFailed: onLiveFailed
+                        )
+                        .allowsHitTesting(false)
+                    case .still, .loading:
+                        EmptyView()
+                    }
+                }
+            } else if photoError != nil {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo").font(.largeTitle).foregroundStyle(PPColor.paperDim)
+                    Text(L.s(photoRejected ? "preview_unavailable" : "photos_unreachable"))
+                        .font(PPFont.body)
+                        .foregroundStyle(PPColor.paperDim)
+                        .padding(.horizontal, 24)
+                }
+                .accessibilityIdentifier("viewerPreviewErrorPlaceholder")
+            } else {
+                ProgressView().tint(PPColor.paperDim)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) {
+            if item.isLivePhoto, displayImage != nil {
+                liveToggleButton
+            }
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                if let notice = liveNotice {
+                    Text(notice)
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.paper)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(PPColor.surfaceDark.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 24)
+                        .accessibilityIdentifier("viewerLivePhotoNotice")
+                }
+                if hasOriginalsCoordinator, pageState.showsViewOriginalButton {
+                    viewOriginalButton
+                }
+            }
+            .padding(.bottom, 16)
+        }
+    }
+
+    private var viewOriginalButton: some View {
+        Button {
+            onViewOriginalTap()
+        } label: {
+            HStack(spacing: 6) {
+                if pageState.isLoadingOriginal {
+                    ProgressView()
+                        .tint(PPColor.paper)
+                }
+                Text(pageState.viewOriginalButtonLabel)
+                    .font(PPFont.captionBold)
+            }
+            .foregroundStyle(PPColor.paper)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
+            .background(
+                PPColor.surfaceDark.opacity(isOnline || pageState.isLoadingOriginal ? 0.78 : 0.45),
+                in: Capsule()
+            )
+            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+            .opacity(isOnline || pageState.isLoadingOriginal ? 1.0 : 0.65)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("viewerViewOriginalButton")
+    }
+
+    private var liveToggleButton: some View {
+        Button {
+            onLiveToggleTap()
+        } label: {
+            HStack(spacing: 6) {
+                if livePhase == .loading {
+                    ProgressView()
+                        .tint(PPColor.paper)
+                } else {
+                    Image(systemName: "livephoto")
+                        .font(PPFont.iconAction)
+                }
+                Text(L.s(liveIsPlaying ? "ios_live_photo_stop" : "ios_live_photo_play"))
+                    .font(PPFont.captionBold)
+            }
+            .foregroundStyle(PPColor.paper)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(PPColor.surfaceDark.opacity(0.72), in: Capsule())
+            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, PPUI.Layout.photosGutter)
+        .padding(.top, 12)
+        .accessibilityIdentifier("viewerLivePhotoButton")
+    }
+}
+
 private struct ViewerPage: View {
     let item: TimelineItem
     let timeline: TimelineSource
     let livePhotoViewing: any LivePhotoViewing
+    let originals: (any OriginalAssetCoordinating)?
     var active = true
+    var isOnline = true
     var onZoom: (Bool) -> Void = { _ in }
+    var onPageStateChanged: (PageAssetState) -> Void = { _ in }
+    var onShowToast: (String) -> Void = { _ in }
     var onShareOriginal: () -> Void = {}
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.displayScale) private var displayScale
     @State private var image: UIImage?
     @State private var photoError: String?
     @State private var photoRejected = false
     @State private var positionRef = PlaybackPositionRef()
     @StateObject private var video: VideoPlaybackModel
     @StateObject private var livePhoto: LivePhotoPlaybackModel
+    @StateObject private var assetModel: ViewerPageAssetModel
 
     init(
         item: TimelineItem,
         timeline: TimelineSource,
         rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
         livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing(),
+        originals: (any OriginalAssetCoordinating)? = nil,
         active: Bool = true,
+        isOnline: Bool = true,
         onZoom: @escaping (Bool) -> Void = { _ in },
+        onPageStateChanged: @escaping (PageAssetState) -> Void = { _ in },
+        onShowToast: @escaping (String) -> Void = { _ in },
         onShareOriginal: @escaping () -> Void = {}
     ) {
         self.item = item
         self.timeline = timeline
         self.livePhotoViewing = livePhotoViewing
+        self.originals = originals
         self.active = active
+        self.isOnline = isOnline
         self.onZoom = onZoom
+        self.onPageStateChanged = onPageStateChanged
+        self.onShowToast = onShowToast
         self.onShareOriginal = onShareOriginal
         _video = StateObject(wrappedValue: VideoPlaybackModel(item: item, timeline: timeline, rangeLoopback: rangeLoopback))
         _livePhoto = StateObject(wrappedValue: LivePhotoPlaybackModel(
             item: item,
             timeline: timeline,
             rangeLoopback: rangeLoopback,
-            livePhotoViewing: livePhotoViewing
+            livePhotoViewing: livePhotoViewing,
+            existingLocalOriginal: originals.map { coord in
+                { target in await coord.existingLocalOriginal(for: target) }
+            }
         ))
+        _assetModel = StateObject(wrappedValue: ViewerPageAssetModel(item: item, originals: originals))
+    }
+
+    private var maxDisplayPixelSize: Int {
+        max(1440, min(Int(1200 * displayScale), OriginalImageDecoder.maxDecodeEdgeCap))
     }
 
     var body: some View {
@@ -785,11 +1240,25 @@ private struct ViewerPage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: item.id) { await load() }
+        .task(id: "\(item.id)-\(active)") {
+            if active {
+                await assetModel.activate(maxDisplayPixelSize: maxDisplayPixelSize)
+            } else {
+                assetModel.deactivate()
+            }
+        }
+        .onChange(of: assetModel.state) { newState in
+            onPageStateChanged(newState)
+        }
         .onChange(of: active) { now in
             if !now {
                 video.stop()
                 livePhoto.stop()
+                assetModel.deactivate()
             }
+        }
+        .onDisappear {
+            assetModel.deactivate()
         }
         .onChange(of: scenePhase) { phase in
             guard item.isVideo, active else { return }
@@ -811,90 +1280,58 @@ private struct ViewerPage: View {
     }
 
     @ViewBuilder private var photoBody: some View {
-        if let image {
-            ZStack {
-                ZoomableImage(image: image, onZoom: onZoom)
-                    .onLongPressGesture(minimumDuration: 0.25) {
-                        guard item.isLivePhoto else { return }
-                        livePhoto.play(stillImage: image, muted: true)
-                    }
-
-                switch livePhoto.phase {
-                case .playingSynthesized:
-                    if let synthesized = livePhoto.synthesizedLivePhoto {
-                        livePhotoViewing.makeLivePhotoView(
-                            livePhoto: synthesized,
-                            muted: true,
-                            onEnded: { livePhoto.onPlaybackEnded() }
-                        )
-                        .allowsHitTesting(false)
-                    }
-                case .playingClip(let clipURL):
-                    MutedMotionClipOverlay(
-                        url: clipURL,
-                        asset: livePhoto.clipAsset,
-                        onEnded: { livePhoto.onPlaybackEnded() },
-                        onFailed: { livePhoto.onPlaybackFailed(showNotice: true) }
-                    )
-                    .allowsHitTesting(false)
-                case .still, .loading:
-                    EmptyView()
-                }
+        ViewerPhotoStageView(
+            item: item,
+            active: active,
+            isOnline: isOnline,
+            hasOriginalsCoordinator: originals != nil,
+            previewImage: image,
+            hdImage: assetModel.hdImage,
+            photoError: photoError,
+            photoRejected: photoRejected,
+            pageState: assetModel.state,
+            livePhase: livePhoto.phase,
+            liveNotice: livePhoto.noticeText,
+            liveIsPlaying: livePhoto.isPlaying,
+            synthesizedLivePhoto: livePhoto.synthesizedLivePhoto,
+            clipAsset: livePhoto.clipAsset,
+            livePhotoViewing: livePhotoViewing,
+            onZoom: onZoom,
+            onLongPressBegan: { stillImage in
+                livePhoto.play(stillImage: stillImage, muted: true)
+            },
+            onLongPressEnded: {
+                livePhoto.stop(clearNotice: true)
+            },
+            onLiveEnded: {
+                livePhoto.onPlaybackEnded()
+            },
+            onLiveFailed: {
+                livePhoto.onPlaybackFailed(showNotice: true)
+            },
+            onViewOriginalTap: {
+                triggerViewOriginal()
+            },
+            onLiveToggleTap: {
+                livePhoto.toggle(stillImage: assetModel.hdImage ?? image)
             }
-            .overlay(alignment: .topLeading) {
-                if item.isLivePhoto {
-                    liveToggleButton
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if let notice = livePhoto.noticeText {
-                    Text(notice)
-                        .font(PPFont.footnote)
-                        .foregroundStyle(PPColor.paper)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(PPColor.surfaceDark.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 16)
-                        .accessibilityIdentifier("viewerLivePhotoNotice")
-                }
-            }
-        } else if photoError != nil {
-            VStack(spacing: 10) {
-                Image(systemName: "photo").font(.largeTitle).foregroundStyle(PPColor.paperDim)
-                Text(L.s(photoRejected ? "preview_unavailable" : "photos_unreachable")).font(PPFont.body).foregroundStyle(PPColor.paperDim).padding(.horizontal, 24)
-            }
-        } else {
-            ProgressView().tint(PPColor.paperDim)
-        }
+        )
     }
 
-    private var liveToggleButton: some View {
-        Button {
-            livePhoto.toggle(stillImage: image)
-        } label: {
-            HStack(spacing: 6) {
-                if livePhoto.phase == .loading {
-                    ProgressView()
-                        .tint(PPColor.paper)
-                } else {
-                    Image(systemName: "livephoto")
-                        .font(PPFont.iconAction)
-                }
-                Text(L.s(livePhoto.isPlaying ? "ios_live_photo_stop" : "ios_live_photo_play"))
-                    .font(PPFont.captionBold)
-            }
-            .foregroundStyle(PPColor.paper)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(PPColor.surfaceDark.opacity(0.72), in: Capsule())
-            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+    private func triggerViewOriginal() {
+        if !isOnline && !assetModel.state.isLoadingOriginal {
+            onShowToast(L.s("viewer_original_computer_offline"))
+            Haptics.failure()
+            return
         }
-        .buttonStyle(.plain)
-        .padding(.leading, PPUI.Layout.photosGutter)
-        .padding(.top, 12)
-        .accessibilityIdentifier("viewerLivePhotoButton")
+        guard !assetModel.state.isLoadingOriginal else { return }
+        Task {
+            await assetModel.requestViewOriginal(isOnline: isOnline, maxDisplayPixelSize: maxDisplayPixelSize)
+            if let err = assetModel.lastError {
+                onShowToast(err)
+                Haptics.failure()
+            }
+        }
     }
 
     @ViewBuilder private var videoBody: some View {
@@ -1698,10 +2135,24 @@ struct ShareSheet: UIViewControllerRepresentable {
 }
 
 struct ZoomableImage: UIViewRepresentable {
+    static let livePhotoLongPressDuration: TimeInterval = 0.2
+    static let livePhotoLongPressGestureName = "ppass.zoomable.livephoto.longpress"
+
+    static func fireLightImpact() {
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+    }
+
     let image: UIImage
     var onZoom: (Bool) -> Void
+    var originalFileURL: URL? = nil
+    var active: Bool = true
+    var supportsLongPressPlayback: Bool = false
+    var onLongPressBegan: () -> Void = {}
+    var onLongPressEnded: () -> Void = {}
+    var onLongPressHaptic: () -> Void = { ZoomableImage.fireLightImpact() }
 
-    func makeCoordinator() -> Coordinator { Coordinator(onZoom: onZoom) }
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
     func makeUIView(context: Context) -> UIScrollView {
         let scroll = FitScrollView()
@@ -1715,17 +2166,53 @@ struct ZoomableImage: UIViewRepresentable {
         let view = UIImageView(image: image)
         view.contentMode = .scaleAspectFit
         view.isUserInteractionEnabled = true
+        let detail = UIImageView()
+        detail.contentMode = .scaleToFill
+        detail.isUserInteractionEnabled = false
+        detail.isHidden = true
+        view.addSubview(detail)
         scroll.addSubview(view)
+        context.coordinator.scrollView = scroll
         context.coordinator.imageView = view
+        context.coordinator.detailImageView = detail
+
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap(_:)))
         tap.numberOfTapsRequired = 2
         scroll.addGestureRecognizer(tap)
+
+        let longPress = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
+        longPress.name = Self.livePhotoLongPressGestureName
+        longPress.minimumPressDuration = Self.livePhotoLongPressDuration
+        longPress.allowableMovement = 12
+        longPress.delegate = context.coordinator
+        scroll.addGestureRecognizer(longPress)
+        context.coordinator.longPressRecognizer = longPress
         return scroll
     }
 
     func updateUIView(_ scroll: UIScrollView, context: Context) {
-        context.coordinator.imageView?.image = image
-        scroll.setNeedsLayout()
+        context.coordinator.parent = self
+        if context.coordinator.imageView?.image !== image {
+            context.coordinator.imageView?.image = image
+            scroll.setNeedsLayout()
+        }
+        if !active {
+            context.coordinator.resetForInactivePage(in: scroll)
+            return
+        }
+        if !supportsLongPressPlayback {
+            let endedLongPress = context.coordinator.consumeActiveLongPressWithoutCallback()
+            if endedLongPress {
+                DispatchQueue.main.async {
+                    onLongPressEnded()
+                }
+            }
+        }
+        if originalFileURL == nil || scroll.zoomScale <= 1.05 {
+            context.coordinator.clearZoomDetail()
+        } else if context.coordinator.lastDecodedURL != originalFileURL {
+            context.coordinator.scheduleZoomDetailDecode(in: scroll)
+        }
     }
 
     /// 未缩放时让图片视图始终等于可视区（首次布局 / 旋转后才有真实尺寸，不能在 make/update 里一次性设）。
@@ -1738,16 +2225,187 @@ struct ZoomableImage: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        var parent: ZoomableImage
+        weak var scrollView: UIScrollView?
         var imageView: UIImageView?
-        let onZoom: (Bool) -> Void
-        init(onZoom: @escaping (Bool) -> Void) { self.onZoom = onZoom }
+        var detailImageView: UIImageView?
+        weak var longPressRecognizer: UILongPressGestureRecognizer?
+        var lastDecodedURL: URL?
+        private var detailTask: Task<Void, Never>?
+        private var longPressActive = false
+        private var isResetting = false
+
+        init(parent: ZoomableImage) {
+            self.parent = parent
+        }
+
+        deinit {
+            detailTask?.cancel()
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === longPressRecognizer {
+                guard parent.supportsLongPressPlayback, parent.active else { return false }
+                let scale = scrollView?.zoomScale ?? 1
+                return scale <= 1.01
+            }
+            return true
+        }
+
+        @objc func handleLongPress(_ recognizer: UILongPressGestureRecognizer) {
+            switch recognizer.state {
+            case .began:
+                guard parent.supportsLongPressPlayback,
+                      parent.active,
+                      (scrollView?.zoomScale ?? 1) <= 1.01
+                else { return }
+                longPressActive = true
+                parent.onLongPressHaptic()
+                parent.onLongPressBegan()
+            case .ended, .cancelled, .failed:
+                endLongPressIfNeeded()
+            default:
+                break
+            }
+        }
+
+        func endLongPressIfNeeded() {
+            guard longPressActive else { return }
+            longPressActive = false
+            parent.onLongPressEnded()
+        }
+
+        func consumeActiveLongPressWithoutCallback() -> Bool {
+            guard longPressActive else { return false }
+            longPressActive = false
+            return true
+        }
+
+        func resetForInactivePage(in scroll: UIScrollView) {
+            let hadLongPress = consumeActiveLongPressWithoutCallback()
+            if let lp = longPressRecognizer, lp.state == .began || lp.state == .changed {
+                lp.isEnabled = false
+                lp.isEnabled = true
+            }
+            clearZoomDetail()
+            let wasZoomed = scroll.zoomScale > 1.01
+            if scroll.zoomScale != 1 || scroll.isScrollEnabled || scroll.contentOffset != .zero {
+                isResetting = true
+                defer { isResetting = false }
+                scroll.setZoomScale(1, animated: false)
+                scroll.contentOffset = .zero
+                scroll.isScrollEnabled = false
+            }
+            if hadLongPress || wasZoomed {
+                DispatchQueue.main.async { [parent] in
+                    if hadLongPress { parent.onLongPressEnded() }
+                    if wasZoomed { parent.onZoom(false) }
+                }
+            }
+        }
+
+        func clearZoomDetail() {
+            detailTask?.cancel()
+            detailTask = nil
+            lastDecodedURL = nil
+            detailImageView?.image = nil
+            detailImageView?.isHidden = true
+        }
+
+        func scheduleZoomDetailDecode(in scroll: UIScrollView) {
+            guard parent.active,
+                  scroll.zoomScale > 1.05,
+                  let fileURL = parent.originalFileURL,
+                  let imageView,
+                  let baseImage = imageView.image,
+                  baseImage.size.width > 0,
+                  baseImage.size.height > 0,
+                  imageView.bounds.width > 0,
+                  imageView.bounds.height > 0
+            else {
+                clearZoomDetail()
+                return
+            }
+
+            let imageRect = AVMakeRect(aspectRatio: baseImage.size, insideRect: imageView.bounds)
+            guard imageRect.width > 0, imageRect.height > 0 else { return }
+            let visibleInView = scroll.convert(scroll.bounds, to: imageView).intersection(imageRect)
+            guard !visibleInView.isNull, visibleInView.width > 1, visibleInView.height > 1 else { return }
+
+            let normalized = CGRect(
+                x: (visibleInView.minX - imageRect.minX) / imageRect.width,
+                y: (visibleInView.minY - imageRect.minY) / imageRect.height,
+                width: visibleInView.width / imageRect.width,
+                height: visibleInView.height / imageRect.height
+            )
+            let screenScale = scroll.window?.windowScene?.screen.scale ?? UIScreen.main.scale
+            let viewportPx = CGSize(
+                width: scroll.bounds.width * screenScale,
+                height: scroll.bounds.height * screenScale
+            )
+
+            detailTask?.cancel()
+            lastDecodedURL = fileURL
+            detailTask = Task { @MainActor [weak self, weak scroll] in
+                let decoded = await Task.detached(priority: .userInitiated) {
+                    OriginalImageDecoder.decodeVisibleRegion(
+                        url: fileURL,
+                        normalizedRect: normalized,
+                        targetViewportPixelSize: viewportPx
+                    )
+                }.value
+                guard !Task.isCancelled,
+                      let self,
+                      let scroll,
+                      self.parent.active,
+                      scroll.zoomScale > 1.05,
+                      self.parent.originalFileURL == fileURL,
+                      let detail = self.detailImageView
+                else { return }
+                if let decoded {
+                    detail.frame = visibleInView
+                    detail.image = decoded
+                    detail.isHidden = false
+                }
+            }
+        }
+
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
             let zoomed = scrollView.zoomScale > 1.01
             // 未放大时关掉内部平移：否则 UIScrollView 的手势会吞掉横向拖动，外层翻页就跟不上手指。
             scrollView.isScrollEnabled = zoomed
-            onZoom(zoomed)
+            if zoomed {
+                endLongPressIfNeeded()
+            }
+            if scrollView.zoomScale <= 1.05 {
+                clearZoomDetail()
+            }
+            if !isResetting {
+                parent.onZoom(zoomed)
+            }
         }
+
+        func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
+            if scale > 1.05 {
+                scheduleZoomDetailDecode(in: scrollView)
+            } else {
+                clearZoomDetail()
+            }
+        }
+
+        func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+            if !decelerate && scrollView.zoomScale > 1.05 {
+                scheduleZoomDetailDecode(in: scrollView)
+            }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            if scrollView.zoomScale > 1.05 {
+                scheduleZoomDetailDecode(in: scrollView)
+            }
+        }
+
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
 
         @objc func doubleTap(_ g: UITapGestureRecognizer) {
@@ -1766,7 +2424,11 @@ struct ZoomableImage: UIViewRepresentable {
 final class ViewerState: ObservableObject {
     @Published var index: Int
     @Published var zoomed = false
-    init(index: Int) { self.index = index }
+    @Published var isOnline: Bool
+    init(index: Int, isOnline: Bool = true) {
+        self.index = index
+        self.isOnline = isOnline
+    }
 }
 
 private struct PageSlot: View {
@@ -1776,6 +2438,9 @@ private struct PageSlot: View {
     let timeline: TimelineSource
     let rangeLoopback: any VideoRangeLoopbackProviding
     let livePhotoViewing: any LivePhotoViewing
+    let originals: (any OriginalAssetCoordinating)?
+    let onPageStateChanged: (PageAssetState) -> Void
+    let onShowToast: (String) -> Void
     let onShareOriginal: () -> Void
 
     var body: some View {
@@ -1784,8 +2449,12 @@ private struct PageSlot: View {
             timeline: timeline,
             rangeLoopback: rangeLoopback,
             livePhotoViewing: livePhotoViewing,
+            originals: originals,
             active: state.index == index,
+            isOnline: state.isOnline,
             onZoom: { if state.index == index { state.zoomed = $0 } },
+            onPageStateChanged: onPageStateChanged,
+            onShowToast: onShowToast,
             onShareOriginal: onShareOriginal
         )
     }

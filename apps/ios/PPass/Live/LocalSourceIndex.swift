@@ -15,39 +15,76 @@ struct LocalOriginal: Equatable, Sendable {
 }
 
 struct LocalSourceIndex: Sendable {
-    static let empty = LocalSourceIndex(byHash: [:])
+    static let empty = LocalSourceIndex(byHash: [:], orderIdsByHash: [:])
 
     private let byHash: [String: LocalOriginal]
+    private let orderIdsByHash: [String: Int64]
+
+    init(byHash: [String: LocalOriginal], orderIdsByHash: [String: Int64] = [:]) {
+        self.byHash = byHash
+        self.orderIdsByHash = orderIdsByHash
+    }
 
     var hasEntries: Bool { !byHash.isEmpty }
+    var allHashes: Set<String> { Set(byHash.keys) }
 
     func find(_ hash: String) -> LocalOriginal? {
         byHash[hash.lowercased()]
     }
 
+    func orderId(_ hash: String) -> Int64? {
+        orderIdsByHash[hash.lowercased()]
+    }
+
+    func inserting(hash: String, original: LocalOriginal, orderId: Int64?) -> LocalSourceIndex {
+        let key = hash.lowercased()
+        var next = byHash
+        var nextIds = orderIdsByHash
+        if let existing = next[key], !MediaOrder.precedes(existing.mediaId, original.mediaId) && existing.mediaId != original.mediaId {
+            return self
+        }
+        next[key] = original
+        if let orderId { nextIds[key] = orderId }
+        return LocalSourceIndex(byHash: next, orderIdsByHash: nextIds)
+    }
+
+    func removing(hashes: Set<String>) -> LocalSourceIndex {
+        guard !hashes.isEmpty, !byHash.isEmpty else { return self }
+        let normalized = Set(hashes.map { $0.lowercased() })
+        var next = byHash
+        var nextIds = orderIdsByHash
+        for key in normalized {
+            next.removeValue(forKey: key)
+            nextIds.removeValue(forKey: key)
+        }
+        return next.isEmpty ? .empty : LocalSourceIndex(byHash: next, orderIdsByHash: nextIds)
+    }
+
     /// 同一指纹对应多条 mediaId 时按 UTF-8 字节序取最大以保证确定性；读取前仍须核对版本，不符则回退远端。
     static func of(_ orders: [Order]) -> LocalSourceIndex {
         var out: [String: LocalOriginal] = [:]
+        var outIds: [String: Int64] = [:]
         for order in orders {
-            accumulate(&out, order)
+            accumulate(&out, &outIds, order)
         }
-        return out.isEmpty ? .empty : LocalSourceIndex(byHash: out)
+        return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds)
     }
 
     static func read(from store: OrderStore) -> LocalSourceIndex {
         do {
             let cursor = try store.currentOrders().cursor()
             var out: [String: LocalOriginal] = [:]
+            var outIds: [String: Int64] = [:]
             while let order = try cursor.next() {
-                accumulate(&out, order)
+                accumulate(&out, &outIds, order)
             }
-            return out.isEmpty ? .empty : LocalSourceIndex(byHash: out)
+            return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds)
         } catch {
             return .empty
         }
     }
 
-    private static func accumulate(_ out: inout [String: LocalOriginal], _ order: Order) {
+    private static func accumulate(_ out: inout [String: LocalOriginal], _ outIds: inout [String: Int64], _ order: Order) {
         guard order.state == .confirmed, !order.sourceMissing, !order.sourceVersion.isEmpty else { return }
         guard let rawHash = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHash.isEmpty else { return }
         let key = rawHash.lowercased()
@@ -55,78 +92,509 @@ struct LocalSourceIndex: Sendable {
             return
         }
         out[key] = LocalOriginal(mediaId: order.mediaId, sourceVersion: order.sourceVersion)
+        outIds[key] = order.id
     }
-}
-
-let localIndexEmptyRetryMs: Int64 = 5_000
-let localIndexRefreshMs: Int64 = 60_000
-
-func localIndexReloadDue(nowMs: Int64, loadedAtMs: Int64?, hasEntries: Bool) -> Bool {
-    guard let loadedAtMs else { return true }
-    // 时钟回拨时直接判到期，避免窗口差值恒负导致索引卡死不再刷新
-    if nowMs < loadedAtMs { return true }
-    let window = hasEntries ? localIndexRefreshMs : localIndexEmptyRetryMs
-    return nowMs - loadedAtMs >= window
 }
 
 protocol LocalOriginalReading: Sendable {
+    func currentPhotoAccess() -> LocalPhotoLibraryAccess
     func thumb(mediaId: String, sourceVersion: String, isVideo: Bool, maxPx: Int) async -> UIImage?
     func copy(mediaId: String, sourceVersion: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
     func copyPairedVideo(mediaId: String, sourceVersion: String, dest: URL) async -> Bool
+    func verifyBackedUp(mediaId: String, sourceVersion: String, isVideo: Bool) async -> LocalVerifyResult
+    func verifySavedGalleryAsset(localIdentifier: String, isVideo: Bool) async -> LocalVerifyResult
+    func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage?
+    func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
+    func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool
 }
 
 extension LocalOriginalReading {
+    func currentPhotoAccess() -> LocalPhotoLibraryAccess { .full }
     func copyPairedVideo(mediaId: String, sourceVersion: String, dest: URL) async -> Bool { false }
+    func verifyBackedUp(mediaId: String, sourceVersion: String, isVideo: Bool) async -> LocalVerifyResult { .ready }
+    func verifySavedGalleryAsset(localIdentifier: String, isVideo: Bool) async -> LocalVerifyResult { .invalidOrEdited }
+    func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage? { nil }
+    func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool { false }
+    func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool { false }
 }
 
-final class LocalFirstOriginals: @unchecked Sendable {
+final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     private let reader: LocalOriginalReading
     private let loadIndex: @Sendable () -> LocalSourceIndex
-    private let clock: @Sendable () -> Int64
+    private let orderStore: OrderStore?
+    private let savedStore: SavedToGalleryStore?
+    private let mutationLock = NSLock()
     private let lock = NSLock()
-    private var index: LocalSourceIndex = .empty
-    private var loadedAtMs: Int64?
+    private var backedUpIndex: LocalSourceIndex = .empty
+    private var savedByHash: [String: String] = [:]
+    private var hasLoaded = false
+    private var observers: [UUID: @Sendable (Set<String>) -> Void] = [:]
 
     init(reader: LocalOriginalReading,
          loadIndex: @escaping @Sendable () -> LocalSourceIndex,
-         clock: @escaping @Sendable () -> Int64 = { Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) }) {
+         orderStore: OrderStore? = nil,
+         savedStore: SavedToGalleryStore? = nil) {
         self.reader = reader
         self.loadIndex = loadIndex
-        self.clock = clock
+        self.orderStore = orderStore
+        self.savedStore = savedStore
+    }
+
+    static func parseFolderMediaId(_ mediaId: String) -> (sourceId: String, opaqueId: String)? {
+        IOSOriginalReader.parseFolderMediaId(mediaId)
+    }
+
+    private func ensureLoadedUnlocked() {
+        guard !hasLoaded else { return }
+        backedUpIndex = loadIndex()
+        savedByHash = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+        hasLoaded = true
     }
 
     func currentIndex() -> LocalSourceIndex {
-        lock.lock()
-        defer { lock.unlock() }
-        let now = clock()
-        if localIndexReloadDue(nowMs: now, loadedAtMs: loadedAtMs, hasEntries: index.hasEntries) {
-            index = loadIndex()
-            loadedAtMs = now
+        lock.withLock {
+            ensureLoadedUnlocked()
+            return backedUpIndex
         }
-        return index
+    }
+
+    func currentPhotoAccess() -> LocalPhotoLibraryAccess {
+        reader.currentPhotoAccess()
+    }
+
+    func hasIndexedEntry(hash: String) -> Bool {
+        let key = hash.lowercased()
+        return lock.withLock {
+            ensureLoadedUnlocked()
+            return backedUpIndex.find(key) != nil || savedByHash[key] != nil
+        }
+    }
+
+    func hasSystemGalleryEntry(hash: String) -> Bool {
+        let key = hash.lowercased()
+        return lock.withLock {
+            ensureLoadedUnlocked()
+            if let backedUp = backedUpIndex.find(key), Self.parseFolderMediaId(backedUp.mediaId) == nil {
+                return true
+            }
+            return savedByHash[key] != nil
+        }
+    }
+
+    func verifyLocalAsset(hash: String, isVideo: Bool) async -> LocalAssetLiveness {
+        let key = hash.lowercased()
+        let (backedUp, backedUpOrderId, savedId) = lock.withLock { () -> (LocalOriginal?, Int64?, String?) in
+            ensureLoadedUnlocked()
+            return (backedUpIndex.find(key), backedUpIndex.orderId(key), savedByHash[key])
+        }
+
+        let canReadPhotos = reader.currentPhotoAccess().canReadPhotos
+        var blocked = false
+        var offloaded = false
+        var sawInvalid = false
+
+        let isFolderBackedUp = backedUp.map { Self.parseFolderMediaId($0.mediaId) != nil } ?? false
+
+        // 1. 先检查系统相册候选（系统相册备份 + 已存回系统相册），避免同哈希目录副本掩盖已保存的系统相册条目
+        if let backedUp, !isFolderBackedUp {
+            if canReadPhotos {
+                switch await reader.verifyBackedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, isVideo: isVideo) {
+                case .ready:
+                    return .localReady(.backedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, orderId: backedUpOrderId))
+                case .permissionBlocked:
+                    blocked = true
+                case .offloadedToICloud:
+                    offloaded = true
+                case .invalidOrEdited:
+                    sawInvalid = true
+                }
+            } else {
+                blocked = true
+            }
+        }
+
+        if let savedId {
+            if canReadPhotos {
+                switch await reader.verifySavedGalleryAsset(localIdentifier: savedId, isVideo: isVideo) {
+                case .ready:
+                    return .localReady(.savedToGallery(localIdentifier: savedId))
+                case .permissionBlocked:
+                    blocked = true
+                case .offloadedToICloud:
+                    offloaded = true
+                case .invalidOrEdited:
+                    healInvalidSavedRecord(hash: key, expectedLocalIdentifier: savedId)
+                    sawInvalid = true
+                }
+            } else {
+                blocked = true
+            }
+        }
+
+        // 2. 系统相册未命中时，再将已验证的授权目录副本作为离线回退来源
+        if let backedUp, isFolderBackedUp {
+            switch await reader.verifyBackedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, isVideo: isVideo) {
+            case .ready:
+                return .localReady(.backedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, orderId: backedUpOrderId))
+            case .permissionBlocked:
+                blocked = true
+            case .offloadedToICloud:
+                offloaded = true
+            case .invalidOrEdited:
+                sawInvalid = true
+            }
+        }
+
+        if blocked { return .permissionBlocked }
+        if offloaded { return .offloadedToICloud }
+        if sawInvalid { return .invalidOrEdited }
+        return .notIndexed
+    }
+
+    func exportOriginal(
+        hash: String,
+        isVideo: Bool,
+        expectedBytes: Int64?,
+        to dest: URL,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async -> Bool {
+        let key = hash.lowercased()
+        let (backedUp, savedId) = lock.withLock { () -> (LocalOriginal?, String?) in
+            ensureLoadedUnlocked()
+            return (backedUpIndex.find(key), savedByHash[key])
+        }
+
+        let canReadPhotos = reader.currentPhotoAccess().canReadPhotos
+        let isFolderBackedUp = backedUp.map { Self.parseFolderMediaId($0.mediaId) != nil } ?? false
+
+        if let backedUp, !isFolderBackedUp, canReadPhotos {
+            let copied = await reader.copy(
+                mediaId: backedUp.mediaId,
+                sourceVersion: backedUp.sourceVersion,
+                isVideo: isVideo,
+                dest: dest,
+                progress: progress
+            )
+            if copied, !Task.isCancelled, Self.matchesExpectedBytes(dest: dest, expectedBytes: expectedBytes) {
+                return true
+            }
+            try? FileManager.default.removeItem(at: dest)
+            if Task.isCancelled { return false }
+        }
+
+        if let savedId, canReadPhotos {
+            let copied = await reader.copySavedGalleryAsset(
+                localIdentifier: savedId,
+                isVideo: isVideo,
+                dest: dest,
+                progress: progress
+            )
+            if copied, !Task.isCancelled, Self.matchesExpectedBytes(dest: dest, expectedBytes: expectedBytes) {
+                return true
+            }
+            try? FileManager.default.removeItem(at: dest)
+            if !Task.isCancelled {
+                let status = await reader.verifySavedGalleryAsset(localIdentifier: savedId, isVideo: isVideo)
+                if status == .invalidOrEdited {
+                    healInvalidSavedRecord(hash: key, expectedLocalIdentifier: savedId)
+                }
+            } else {
+                return false
+            }
+        }
+
+        if let backedUp, isFolderBackedUp {
+            let copied = await reader.copy(
+                mediaId: backedUp.mediaId,
+                sourceVersion: backedUp.sourceVersion,
+                isVideo: isVideo,
+                dest: dest,
+                progress: progress
+            )
+            if copied, !Task.isCancelled, Self.matchesExpectedBytes(dest: dest, expectedBytes: expectedBytes) {
+                return true
+            }
+            try? FileManager.default.removeItem(at: dest)
+        }
+        return false
+    }
+
+    func exportPairedVideo(hash: String, to dest: URL) async -> Bool {
+        let key = hash.lowercased()
+        let (backedUp, savedId) = lock.withLock { () -> (LocalOriginal?, String?) in
+            ensureLoadedUnlocked()
+            return (backedUpIndex.find(key), savedByHash[key])
+        }
+
+        let canReadPhotos = reader.currentPhotoAccess().canReadPhotos
+
+        if let backedUp, canReadPhotos, await reader.copyPairedVideo(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, dest: dest) {
+            return true
+        }
+        try? FileManager.default.removeItem(at: dest)
+        if Task.isCancelled { return false }
+
+        if let savedId, canReadPhotos {
+            if await reader.copySavedGalleryPairedVideo(localIdentifier: savedId, dest: dest) {
+                return true
+            }
+            try? FileManager.default.removeItem(at: dest)
+            if !Task.isCancelled {
+                let status = await reader.verifySavedGalleryAsset(localIdentifier: savedId, isVideo: false)
+                if status == .invalidOrEdited {
+                    healInvalidSavedRecord(hash: key, expectedLocalIdentifier: savedId)
+                }
+            }
+        }
+        return false
     }
 
     /// 断开配对或换电脑时清空内存快照，避免沿用旧账映射。
     func invalidate() {
-        lock.lock()
-        index = .empty
-        loadedAtMs = nil
-        lock.unlock()
+        invalidateAll()
+    }
+
+    func invalidateAll() {
+        let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            lock.withLock {
+                backedUpIndex = .empty
+                savedByHash = [:]
+                hasLoaded = false
+                return Array(observers.values)
+            }
+        }
+        for handler in handlers {
+            handler([])
+        }
+    }
+
+    func notifyLibraryChanged() {
+        let (changedHashes, handlers) = mutationLock.withLock { () -> (Set<String>, [@Sendable (Set<String>) -> Void]) in
+            let nextBackedUp = loadIndex()
+            let nextSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+            return lock.withLock {
+                backedUpIndex = nextBackedUp
+                savedByHash = nextSaved
+                hasLoaded = true
+                let all = backedUpIndex.allHashes.union(savedByHash.keys)
+                return (all, Array(observers.values))
+            }
+        }
+        for handler in handlers {
+            handler(changedHashes)
+        }
+    }
+
+    func invalidate(hashes: Set<String>) throws {
+        let targets = Set(hashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        guard !targets.isEmpty else {
+            notifyLibraryChanged()
+            return
+        }
+        let handlers = try mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            _ = try savedStore?.remove(hashes: targets)
+            let nextBackedUp = loadIndex().removing(hashes: targets)
+            var refreshedSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+            for key in targets {
+                refreshedSaved.removeValue(forKey: key)
+            }
+            return lock.withLock {
+                backedUpIndex = nextBackedUp
+                savedByHash = refreshedSaved
+                hasLoaded = true
+                return Array(observers.values)
+            }
+        }
+        for handler in handlers {
+            handler(targets)
+        }
+    }
+
+    func recordSavedToGallery(hash: String, localIdentifier: String) throws {
+        let key = hash.lowercased()
+        let handlers = try mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            try savedStore?.remember(hash: key, localIdentifier: localIdentifier)
+            return lock.withLock {
+                ensureLoadedUnlocked()
+                savedByHash[key] = localIdentifier
+                return Array(observers.values)
+            }
+        }
+        for handler in handlers {
+            handler([key])
+        }
+    }
+
+    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?) {
+        let key = hash.lowercased()
+        guard !key.isEmpty, !mediaId.isEmpty, !sourceVersion.isEmpty else { return }
+        let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            lock.withLock {
+                ensureLoadedUnlocked()
+                backedUpIndex = backedUpIndex.inserting(
+                    hash: key,
+                    original: LocalOriginal(mediaId: mediaId, sourceVersion: sourceVersion),
+                    orderId: orderId
+                )
+                return Array(observers.values)
+            }
+        }
+        for handler in handlers {
+            handler([key])
+        }
+    }
+
+    @discardableResult
+    func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool = true) throws -> LocalLibraryUnbindResult {
+        let targets = Set(hashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        guard !targets.isEmpty else {
+            return LocalLibraryUnbindResult(removedFromSavedStore: 0, markedOrdersMissing: 0, invalidatedHashes: [])
+        }
+        let (removedFromSaved, markedMissing, handlers) = try mutationLock.withLock {
+            () -> (Int, Int, [@Sendable (Set<String>) -> Void]) in
+            let savedBackup = savedStore?.allEntries()
+            let removed = (try savedStore?.remove(hashes: targets)) ?? 0
+            var marked = 0
+            do {
+                if markOrdersSourceMissing, let orderStore {
+                    let cursor = try orderStore.currentOrders().cursor()
+                    while let order = try cursor.next() {
+                        guard order.state == .confirmed, !order.sourceMissing,
+                              let h = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                              targets.contains(h)
+                        else { continue }
+                        if try orderStore.setSourceMissing(order.id, missing: true, audit: nil) {
+                            marked += 1
+                        }
+                    }
+                }
+            } catch {
+                if let savedBackup, removed > 0 {
+                    for (k, v) in savedBackup where targets.contains(k.lowercased()) {
+                        try? savedStore?.remember(hash: k, localIdentifier: v.localIdentifier, savedAtEpochMs: v.savedAtEpochMs)
+                    }
+                }
+                let nextBackedUp = loadIndex()
+                let nextSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+                lock.withLock {
+                    backedUpIndex = nextBackedUp
+                    savedByHash = nextSaved
+                    hasLoaded = true
+                }
+                throw error
+            }
+            let obs = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+                ensureLoadedUnlocked()
+                for key in targets {
+                    savedByHash.removeValue(forKey: key)
+                }
+                backedUpIndex = backedUpIndex.removing(hashes: targets)
+                return Array(observers.values)
+            }
+            return (removed, marked, obs)
+        }
+        for handler in handlers {
+            handler(targets)
+        }
+        return LocalLibraryUnbindResult(
+            removedFromSavedStore: removedFromSaved,
+            markedOrdersMissing: markedMissing,
+            invalidatedHashes: targets
+        )
+    }
+
+    @discardableResult
+    func observeChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock {
+            observers[token] = handler
+        }
+        return token
+    }
+
+    func removeObserver(_ token: UUID) {
+        lock.withLock {
+            observers.removeValue(forKey: token)
+        }
     }
 
     func thumb(hash: String, isVideo: Bool, maxPx: Int) async -> UIImage? {
-        guard let hit = currentIndex().find(hash) else { return nil }
-        return await reader.thumb(mediaId: hit.mediaId, sourceVersion: hit.sourceVersion, isVideo: isVideo, maxPx: maxPx)
+        await thumbnail(hash: hash, isVideo: isVideo, maxPx: maxPx)
+    }
+
+    func thumbnail(hash: String, isVideo: Bool, maxPx: Int) async -> UIImage? {
+        let key = hash.lowercased()
+        let (backedUp, savedId) = lock.withLock { () -> (LocalOriginal?, String?) in
+            ensureLoadedUnlocked()
+            return (backedUpIndex.find(key), savedByHash[key])
+        }
+        let canReadPhotos = reader.currentPhotoAccess().canReadPhotos
+        if let backedUp, (Self.parseFolderMediaId(backedUp.mediaId) != nil || canReadPhotos),
+           let img = await reader.thumb(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, isVideo: isVideo, maxPx: maxPx) {
+            return img
+        }
+        if !Task.isCancelled, let savedId, canReadPhotos {
+            if let img = await reader.thumbSavedGalleryAsset(localIdentifier: savedId, isVideo: isVideo, maxPx: maxPx) {
+                return img
+            }
+            if !Task.isCancelled {
+                let status = await reader.verifySavedGalleryAsset(localIdentifier: savedId, isVideo: isVideo)
+                if status == .invalidOrEdited {
+                    healInvalidSavedRecord(hash: key, expectedLocalIdentifier: savedId)
+                }
+            }
+        }
+        return nil
     }
 
     func copy(hash: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
-        guard let hit = currentIndex().find(hash) else { return false }
-        return await reader.copy(mediaId: hit.mediaId, sourceVersion: hit.sourceVersion, isVideo: isVideo, dest: dest, progress: progress)
+        await exportOriginal(hash: hash, isVideo: isVideo, expectedBytes: nil, to: dest, progress: progress)
     }
 
     func copyPairedVideo(hash: String, dest: URL) async -> Bool {
-        guard let hit = currentIndex().find(hash) else { return false }
-        return await reader.copyPairedVideo(mediaId: hit.mediaId, sourceVersion: hit.sourceVersion, dest: dest)
+        await exportPairedVideo(hash: hash, to: dest)
+    }
+
+    private func healInvalidSavedRecord(hash: String, expectedLocalIdentifier: String) {
+        let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+            let shouldHeal: Bool = lock.withLock {
+                ensureLoadedUnlocked()
+                return savedByHash[hash] == expectedLocalIdentifier
+            }
+            guard shouldHeal else { return nil }
+            let removedOnDisk: Bool
+            do {
+                removedOnDisk = try savedStore?.removeIfMatching(hash: hash, expectedLocalIdentifier: expectedLocalIdentifier) ?? true
+            } catch {
+                return nil
+            }
+            if removedOnDisk {
+                return lock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+                    guard savedByHash[hash] == expectedLocalIdentifier else { return nil }
+                    savedByHash.removeValue(forKey: hash)
+                    return Array(observers.values)
+                }
+            }
+            // 磁盘已变更为新记录（或已被其他并发流程清除）：用磁盘最新快照重同步内存，绝不覆盖新映射
+            let refreshedSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+            return lock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+                guard savedByHash[hash] != refreshedSaved[hash] else { return nil }
+                savedByHash = refreshedSaved
+                hasLoaded = true
+                return Array(observers.values)
+            }
+        }
+        if let handlers {
+            for handler in handlers {
+                handler([hash])
+            }
+        }
+    }
+
+    private static func matchesExpectedBytes(dest: URL, expectedBytes: Int64?) -> Bool {
+        guard let expectedBytes, expectedBytes > 0 else { return true }
+        let actual = (try? dest.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
+        return actual == expectedBytes
     }
 }
 
@@ -135,12 +603,27 @@ final class LocalFirstOriginals: @unchecked Sendable {
 final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
     private let folders: FolderRegistry
     private let logger: CoreLogger
-    private let auth: PhotoAuthorizationProviding
+    private let localAccess: LocalPhotoAccessProviding
 
-    init(folders: FolderRegistry, logger: CoreLogger, auth: PhotoAuthorizationProviding = PhotoKitAuthorization()) {
+    init(
+        folders: FolderRegistry,
+        logger: CoreLogger,
+        auth: PhotoAuthorizationProviding = PhotoKitAuthorization(),
+        localAccess: (any LocalPhotoAccessProviding)? = nil
+    ) {
         self.folders = folders
         self.logger = logger
-        self.auth = auth
+        if let localAccess {
+            self.localAccess = localAccess
+        } else if auth is PhotoKitAuthorization {
+            self.localAccess = PhotoKitLocalAccessProvider()
+        } else {
+            self.localAccess = PhotoAuthorizationBridge(auth)
+        }
+    }
+
+    func currentPhotoAccess() -> LocalPhotoLibraryAccess {
+        localAccess.currentAccess()
     }
 
     func thumb(mediaId: String, sourceVersion: String, isVideo: Bool, maxPx: Int) async -> UIImage? {
@@ -184,14 +667,93 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         return await streamLocalResource(paired, to: dest, progress: { _ in })
     }
 
+    func verifyBackedUp(mediaId: String, sourceVersion: String, isVideo: Bool) async -> LocalVerifyResult {
+        guard !sourceVersion.isEmpty else { return .invalidOrEdited }
+        if let folder = Self.parseFolderMediaId(mediaId) {
+            let valid = await withVerifiedFolderFile(sourceId: folder.sourceId, opaqueId: folder.opaqueId, expectedVersion: sourceVersion) { _, _ in true }
+            return valid == true ? .ready : .invalidOrEdited
+        }
+        guard canReadPhotoLibrary else { return .permissionBlocked }
+        guard let (_, selected) = await verifiedPhotoAsset(mediaId: mediaId, expectedVersion: sourceVersion) else {
+            return .invalidOrEdited
+        }
+        guard await PhotoKitOriginalSource.isLocal(selected) == true else {
+            return .offloadedToICloud
+        }
+        return .ready
+    }
+
+    private enum SavedGalleryResourceState {
+        case ready(PHAsset, PHAssetResource, [PHAssetResource])
+        case permissionBlocked
+        case offloaded
+        case invalid
+    }
+
+    func verifySavedGalleryAsset(localIdentifier: String, isVideo: Bool) async -> LocalVerifyResult {
+        switch await verifiedSavedPhotoResource(localIdentifier: localIdentifier, isVideo: isVideo) {
+        case .ready: return .ready
+        case .permissionBlocked: return .permissionBlocked
+        case .offloaded: return .offloadedToICloud
+        case .invalid: return .invalidOrEdited
+        }
+    }
+
+    func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage? {
+        guard maxPx > 0, !Task.isCancelled else { return nil }
+        guard case let .ready(asset, _, _) = await verifiedSavedPhotoResource(localIdentifier: localIdentifier, isVideo: isVideo) else {
+            return nil
+        }
+        return await requestLocalThumbnail(for: asset, maxPx: maxPx)
+    }
+
+    func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard case let .ready(_, resource, _) = await verifiedSavedPhotoResource(localIdentifier: localIdentifier, isVideo: isVideo) else {
+            return false
+        }
+        return await streamLocalResource(resource, to: dest, progress: progress)
+    }
+
+    func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        guard case let .ready(asset, _, resources) = await verifiedSavedPhotoResource(localIdentifier: localIdentifier, isVideo: false) else {
+            return false
+        }
+        guard let index = selectPairedVideoResource(
+            types: resources.map(\.type),
+            mediaType: asset.mediaType,
+            mediaSubtypes: asset.mediaSubtypes
+        ) else {
+            return false
+        }
+        let paired = resources[index]
+        guard await PhotoKitOriginalSource.isLocal(paired) == true, !Task.isCancelled else { return false }
+        return await streamLocalResource(paired, to: dest, progress: { _ in })
+    }
+
     // MARK: - 相册来源（PhotoKit，纯本机离线读取）
 
-    /// 未决定（`.notDetermined`）时绝不触碰 PhotoKit，防止系统自动弹授权框；拒绝/受限也直接放弃。
+    /// 未决定（`.notDetermined`）与仅写入（`.addOnly`）时绝不触碰 PhotoKit，防止系统自动弹授权框或误判；拒绝/受限也直接放弃。
     private var canReadPhotoLibrary: Bool {
-        switch auth.currentLevel() {
-        case .full, .limited: return true
-        case .notDetermined, .denied, .restricted: return false
+        localAccess.currentAccess().canReadPhotos
+    }
+
+    private func verifiedSavedPhotoResource(localIdentifier: String, isVideo: Bool) async -> SavedGalleryResourceState {
+        guard canReadPhotoLibrary else { return .permissionBlocked }
+        guard !localIdentifier.isEmpty,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject
+        else { return .invalid }
+        let resources = PHAssetResource.assetResources(for: asset)
+        // 存回系统的照片若被用户裁剪/调色/涂改，会出现 adjustmentData 或 fullSize* 派生物 → 判失效触发自愈。
+        let hasEdits = resources.contains {
+            $0.type == .adjustmentData || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo || $0.type == .fullSizePairedVideo
         }
+        guard !hasEdits else { return .invalid }
+        let wantedType: PHAssetResourceType = isVideo ? .video : .photo
+        guard let resource = resources.first(where: { $0.type == wantedType }) else { return .invalid }
+        guard await PhotoKitOriginalSource.isLocal(resource) == true else { return .offloaded }
+        return .ready(asset, resource, resources)
     }
 
     /// 打开 `PHAsset` 并离线核对 `sourceVersion`（与 `OriginalContentReader` 同一版本规则，但禁止任何网络请求）。
@@ -230,6 +792,10 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         guard await PhotoKitOriginalSource.isLocal(selected) == true, !Task.isCancelled else {
             return nil
         }
+        return await requestLocalThumbnail(for: asset, maxPx: maxPx)
+    }
+
+    private func requestLocalThumbnail(for asset: PHAsset, maxPx: Int) async -> UIImage? {
         let options = PHImageRequestOptions()
         options.isNetworkAccessAllowed = false
         options.deliveryMode = .highQualityFormat

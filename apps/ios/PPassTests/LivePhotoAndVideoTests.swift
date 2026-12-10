@@ -430,14 +430,18 @@ final class LivePhotoAndVideoTests: XCTestCase {
             )
         )
 
-        let model = LivePhotoPlaybackModel(item: item, timeline: timeline, livePhotoViewing: bridge)
+        // INV-9：已落入 L1/L2 现成静图时复用合成 PHLivePhoto，播完立即退回清晰静图（0 远端静图下载）
+        let model = LivePhotoPlaybackModel(
+            item: item,
+            timeline: timeline,
+            livePhotoViewing: bridge,
+            existingLocalOriginal: { _ in
+                OriginalAssetLease(hash: item.id, fileURL: stillURL, origin: .cacheBucket4)
+            }
+        )
         XCTAssertEqual(model.phase, .still)
 
-        model.play(stillImage: UIImage(), muted: true)
-        let deadline = Date().addingTimeInterval(3)
-        while model.phase != .playingSynthesized, Date() < deadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await model.playAndWait(stillImage: UIImage(), muted: true)
         XCTAssertEqual(model.phase, .playingSynthesized)
         XCTAssertNotNil(model.synthesizedLivePhoto)
 
@@ -446,17 +450,12 @@ final class LivePhotoAndVideoTests: XCTestCase {
         XCTAssertEqual(model.phase, .still)
         XCTAssertNil(model.synthesizedLivePhoto)
 
-        // 若无法合成 PHLivePhoto（如嵌入式 Motion Photo），退回静音片段回放，失败时退回静图并给轻提示。
+        // 未缓存静图（existingLocalOriginal == nil）或无法合成 PHLivePhoto 时，直接以静音片段层叠 1440 秒播，失败时退回静图并给轻提示。
         let fallbackBridge = FakeLivePhotoViewing(synthesized: nil)
         let fallbackModel = LivePhotoPlaybackModel(item: item, timeline: timeline, livePhotoViewing: fallbackBridge)
-        fallbackModel.play(stillImage: UIImage(), muted: true)
-        let clipDeadline = Date().addingTimeInterval(3)
-        while Date() < clipDeadline {
-            if case .playingClip = fallbackModel.phase { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await fallbackModel.playAndWait(stillImage: UIImage(), muted: true)
         guard case .playingClip(let playedURL) = fallbackModel.phase else {
-            return XCTFail("无法合成 PHLivePhoto 时应退回片段回放，实测 \(fallbackModel.phase)")
+            return XCTFail("无法合成或未缓存静图时应退回片段回放，实测 \(fallbackModel.phase)")
         }
         XCTAssertEqual(playedURL, clipURL)
 
@@ -3515,11 +3514,16 @@ final class LivePhotoAndVideoTests: XCTestCase {
             cachesRoot: tmpDir.appendingPathComponent("offset-zero-replay-b2", isDirectory: true),
             availableBytes: { 10 * 1024 * 1024 * 1024 }
         )
+        let fetchLock = NSLock()
+        var stillFetchCount = 0
         let client = ProtoClient(transport: TicketTransport())
         let tl = LiveTimeline(
             client: { client },
             myNodeId: { nil },
             fetchBlob: { ticket, dest, progress in
+                if ticket == stillHash {
+                    fetchLock.withLock { stillFetchCount += 1 }
+                }
                 let data = ticket == stillHash ? stillBytes : movBytes
                 try data.write(to: dest, options: .atomic)
                 progress(UInt64(data.count))
@@ -3540,9 +3544,21 @@ final class LivePhotoAndVideoTests: XCTestCase {
             motionClip: LivePhotoMotionClipRef(blobHash: movHash, offset: 0, length: Int64(movBytes.count), kind: "live_photo")
         )
         let viewing = GatedLivePhotoViewing()
-        let liveModel = LivePhotoPlaybackModel(item: item, timeline: tl, livePhotoViewing: viewing)
+        let liveModel = LivePhotoPlaybackModel(
+            item: item,
+            timeline: tl,
+            livePhotoViewing: viewing,
+            existingLocalOriginal: { target in
+                try? FileManager.default.createDirectory(at: LiveTimeline.shareDir, withIntermediateDirectories: true)
+                let stillCopy = LiveTimeline.shareDir.appendingPathComponent("still-\(UUID().uuidString).jpg")
+                try? stillBytes.write(to: stillCopy, options: .atomic)
+                return OriginalAssetLease(hash: target.id, fileURL: stillCopy, origin: .localLibrary) {
+                    try? FileManager.default.removeItem(at: stillCopy)
+                }
+            }
+        )
 
-        // 1. 发起第 1 次真实 offset == 0 播放，卡在 synthesizeLivePhoto（此时已拿回 clipURL1 与 stillURL1）。
+        // 1. 发起第 1 次真实 offset == 0 播放，卡在 synthesizeLivePhoto（已复用独立 shareDir 静图与桶 2 提取的 clipURL1，0 远端静图下载）。
         let play1 = Task { await liveModel.playAndWait(stillImage: nil, muted: true) }
         try await awaitBoundedEvent(
             stream: viewing.entered1,
@@ -3552,11 +3568,13 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 viewing.release1()
             }
         )
+        XCTAssertEqual(fetchLock.withLock { stillFetchCount }, 0, "INV-9：实况播放不得向远端下载静图")
 
-        // 2. 取消第 1 次并立即重播第 2 次：真实走 LiveTimeline.original + motionClipFile + synthesizeLivePhoto。
+        // 2. 取消第 1 次并立即重播第 2 次：独立静图租约 + motionClipFile + synthesizeLivePhoto。
         await liveModel.playAndWait(stillImage: nil, muted: true)
         XCTAssertEqual(liveModel.phase, .playingSynthesized, "第 2 次播放必须成功进入原生实况合成播放态")
         XCTAssertTrue(liveModel.synthesizedLivePhoto === viewing.token2)
+        XCTAssertEqual(fetchLock.withLock { stillFetchCount }, 0, "INV-9：重播实况同样不得向远端下载静图")
 
         let recorded = viewing.calls
         XCTAssertEqual(recorded.count, 2)

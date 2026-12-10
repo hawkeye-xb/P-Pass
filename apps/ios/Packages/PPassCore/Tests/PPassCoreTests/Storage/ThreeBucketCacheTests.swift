@@ -6,36 +6,39 @@ final class ThreeBucketCacheTests: XCTestCase {
     private let mb: Int64 = 1024 * 1024
     private let gb: Int64 = 1024 * 1024 * 1024
 
-    func testQuotaClampsToFloorAndCeilingAndSplits40_30_30() {
-        // 可用空间极小（1 GB * 5% = 51 MB < 150 MB）→ 夹紧到 150 MB
+    func testQuotaClampsToFloorAndCeilingAndSplits35_25_20_20() {
+        // 可用空间极小（1 GB * 5% = 51 MB < 150 MiB）→ 夹紧到 150 MiB（52.5 / 37.5 / 30 / 30 MiB）
         let low = ThreeBucketQuota.compute(availableBytes: 1 * gb)
         XCTAssertEqual(low.totalBytes, 150 * mb)
-        XCTAssertEqual(low.thumb256Bytes, 60 * mb)
-        XCTAssertEqual(low.large1440Bytes, 45 * mb)
-        XCTAssertEqual(low.videoSegmentsBytes, 45 * mb)
+        XCTAssertEqual(low.thumb256Bytes, (150 * mb * 35) / 100)
+        XCTAssertEqual(low.large1440Bytes, (150 * mb * 25) / 100)
+        XCTAssertEqual(low.videoSegmentsBytes, 30 * mb)
+        XCTAssertEqual(low.originalsBytes, 30 * mb)
 
-        // 中间值（10 GB * 5% = 512 MB）→ 40% / 30% / 30%
+        // 中间值（10 GB * 5% = 512 MB）→ 35% / 25% / 20% / 20%
         let mid = ThreeBucketQuota.compute(availableBytes: 10 * gb)
         XCTAssertEqual(mid.totalBytes, 512 * mb)
-        XCTAssertEqual(mid.thumb256Bytes, (512 * mb * 40) / 100)
-        XCTAssertEqual(mid.large1440Bytes, (512 * mb * 30) / 100)
-        XCTAssertEqual(mid.videoSegmentsBytes, (512 * mb * 30) / 100)
+        XCTAssertEqual(mid.thumb256Bytes, (512 * mb * 35) / 100)
+        XCTAssertEqual(mid.large1440Bytes, (512 * mb * 25) / 100)
+        XCTAssertEqual(mid.videoSegmentsBytes, (512 * mb * 20) / 100)
+        XCTAssertEqual(mid.originalsBytes, (512 * mb * 20) / 100)
 
-        // 超大可用空间（200 GB * 5% = 10 GB > 1.5 GB）→ 夹紧到 1.5 GB 且单桶封顶 600 / 450 / 450 MB
+        // 超大可用空间（200 GB * 5% = 10 GB > 1.5 GB）→ 夹紧到 1.5 GB 且四桶封顶 525 / 375 / 300 / 300 MB
         let high = ThreeBucketQuota.compute(availableBytes: 200 * gb)
         XCTAssertEqual(high.totalBytes, 1_536 * mb)
-        XCTAssertEqual(high.thumb256Bytes, 600 * mb)
-        XCTAssertEqual(high.large1440Bytes, 450 * mb)
-        XCTAssertEqual(high.videoSegmentsBytes, 450 * mb)
+        XCTAssertEqual(high.thumb256Bytes, 525 * mb)
+        XCTAssertEqual(high.large1440Bytes, 375 * mb)
+        XCTAssertEqual(high.videoSegmentsBytes, 300 * mb)
+        XCTAssertEqual(high.originalsBytes, 300 * mb)
 
-        // 可用空间不可读（nil）→ 兜底下限 150 MB
+        // 可用空间不可读（nil）→ 兜底下限 150 MiB
         let unknown = ThreeBucketQuota.compute(availableBytes: nil)
         XCTAssertEqual(unknown.totalBytes, 150 * mb)
     }
 
     func testBucketsArePhysicallyIsolatedAndLargeBucketNeverEvictsThumbBucket() {
         let tmp = TempDir()
-        let quota = ThreeBucketQuota(totalBytes: 300, thumb256Bytes: 120, large1440Bytes: 90, videoSegmentsBytes: 90)
+        let quota = ThreeBucketQuota(totalBytes: 360, thumb256Bytes: 120, large1440Bytes: 90, videoSegmentsBytes: 75, originalsBytes: 75)
         var clock = Date(timeIntervalSince1970: 1_700_000_000)
         let cache = ThreeBucketCache(
             cachesRoot: tmp.url,
@@ -63,9 +66,9 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertEqual(cache.usedBytes(for: .thumb256), 100)
     }
 
-    func testLowSpaceEvictsStrictlyInBucket3Then2Then1Order() {
+    func testLowSpaceEvictsStrictlyInBucket4Then3Then2Then1Order() {
         let tmp = TempDir()
-        let quota = ThreeBucketQuota(totalBytes: 1_000, thumb256Bytes: 400, large1440Bytes: 300, videoSegmentsBytes: 300)
+        let quota = ThreeBucketQuota(totalBytes: 1_000, thumb256Bytes: 350, large1440Bytes: 250, videoSegmentsBytes: 200, originalsBytes: 200)
         var clock = Date(timeIntervalSince1970: 1_700_000_000)
         let cache = ThreeBucketCache(
             cachesRoot: tmp.url,
@@ -80,22 +83,31 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertTrue(cache.write(bucket: .thumb256, key: "b1.jpg", data: Data(repeating: 1, count: 100)))
         XCTAssertTrue(cache.write(bucket: .large1440, key: "b2.jpg", data: Data(repeating: 2, count: 100)))
         XCTAssertTrue(cache.write(bucket: .videoSegments, key: "b3.seg", data: Data(repeating: 3, count: 100)))
-        XCTAssertEqual(cache.totalUsedBytes(), 300)
+        XCTAssertTrue(cache.write(bucket: .originals, key: "b4.heic", data: Data(repeating: 4, count: 100)))
+        XCTAssertEqual(cache.totalUsedBytes(), 400)
 
-        // 第 1 次低空间腾出 100B：只淘汰桶 3
+        // 第 1 次低空间腾出 100B：最先淘汰桶 4
+        let r0 = cache.evictForLowSpace(targetReclaimBytes: 100)
+        XCTAssertEqual(r0, 100)
+        XCTAssertFalse(cache.contains(bucket: .originals, key: "b4.heic"))
+        XCTAssertTrue(cache.contains(bucket: .videoSegments, key: "b3.seg"))
+        XCTAssertTrue(cache.contains(bucket: .large1440, key: "b2.jpg"))
+        XCTAssertTrue(cache.contains(bucket: .thumb256, key: "b1.jpg"))
+
+        // 第 2 次低空间腾出 100B：桶 4 已空，淘汰桶 3
         let r1 = cache.evictForLowSpace(targetReclaimBytes: 100)
         XCTAssertEqual(r1, 100)
         XCTAssertFalse(cache.contains(bucket: .videoSegments, key: "b3.seg"))
         XCTAssertTrue(cache.contains(bucket: .large1440, key: "b2.jpg"))
         XCTAssertTrue(cache.contains(bucket: .thumb256, key: "b1.jpg"))
 
-        // 第 2 次低空间腾出 100B：桶 3 已空，淘汰桶 2，保留桶 1
+        // 第 3 次低空间腾出 100B：桶 3 已空，淘汰桶 2，保留桶 1
         let r2 = cache.evictForLowSpace(targetReclaimBytes: 100)
         XCTAssertEqual(r2, 100)
         XCTAssertFalse(cache.contains(bucket: .large1440, key: "b2.jpg"))
         XCTAssertTrue(cache.contains(bucket: .thumb256, key: "b1.jpg"))
 
-        // 第 3 次低空间腾出 100B：最后才淘汰桶 1
+        // 第 4 次低空间腾出 100B：最后才淘汰桶 1
         let r3 = cache.evictForLowSpace(targetReclaimBytes: 100)
         XCTAssertEqual(r3, 100)
         XCTAssertFalse(cache.contains(bucket: .thumb256, key: "b1.jpg"))
@@ -113,7 +125,8 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertTrue(cache.write(bucket: .thumb256, key: "a.jpg", data: Data(repeating: 1, count: 64)))
         XCTAssertTrue(cache.write(bucket: .large1440, key: "b.jpg", data: Data(repeating: 2, count: 128)))
         XCTAssertTrue(cache.write(bucket: .videoSegments, key: "c.seg", data: Data(repeating: 3, count: 256)))
-        XCTAssertEqual(cache.totalUsedBytes(), 448)
+        XCTAssertTrue(cache.write(bucket: .originals, key: "d.heic", data: Data(repeating: 4, count: 512)))
+        XCTAssertEqual(cache.totalUsedBytes(), 960)
 
         let hash = String(repeating: "aa", count: 32)
         try index.upsertAssets([
@@ -342,5 +355,62 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertTrue(cache.contains(bucket: .large1440, key: "a.mp4"))
         XCTAssertFalse(cache.contains(bucket: .large1440, key: "b.mp4"))
         XCTAssertTrue(cache.contains(bucket: .large1440, key: "c.mp4"))
+    }
+
+    func testBucket4PrefixLookupDeferredRemovalAndInflightSweep() throws {
+        let tmp = TempDir()
+        let quota = ThreeBucketQuota(totalBytes: 1_000, thumb256Bytes: 350, large1440Bytes: 250, videoSegmentsBytes: 200, originalsBytes: 200)
+        let tenGb: Int64 = 10 * 1024 * 1024 * 1024
+        let cache = ThreeBucketCache(cachesRoot: tmp.url, quota: quota, availableBytes: { tenGb })
+
+        let h1 = String(repeating: "aa", count: 32)
+        let h2 = String(repeating: "bb", count: 32)
+        XCTAssertTrue(cache.write(bucket: .originals, key: "\(h1).heic", data: Data(repeating: 1, count: 80)))
+        XCTAssertTrue(cache.write(bucket: .originals, key: "\(h2).jpg", data: Data(repeating: 2, count: 80)))
+        XCTAssertEqual(cache.existingFileURL(bucket: .originals, matchingPrefix: "\(h1).")?.key, "\(h1).heic")
+
+        // 活跃保护期间调用 respectProtection: true 删除 → 推迟到最后一个 unprotect 立即删除
+        cache.protect(prefix: "\(h1).")
+        cache.protect(prefix: "\(h1).")
+        XCTAssertEqual(cache.removeEntries(bucket: .originals, matchingPrefix: "\(h1).", respectProtection: true), 0)
+        XCTAssertTrue(cache.contains(bucket: .originals, key: "\(h1).heic"))
+        cache.unprotect(prefix: "\(h1).")
+        XCTAssertTrue(cache.contains(bucket: .originals, key: "\(h1).heic"))
+        cache.unprotect(prefix: "\(h1).")
+        XCTAssertFalse(cache.contains(bucket: .originals, key: "\(h1).heic"), "最后一个 protect 释放后必须立即清理延迟删除条目")
+
+        // 冷启动清扫残留 .inflight-*.part，不影响正式文件
+        let dir4 = cache.directory(for: .originals)
+        let leftoverPart = dir4.appendingPathComponent(".inflight-\(UUID().uuidString).part")
+        try Data(repeating: 9, count: 32).write(to: leftoverPart)
+        cache.sweepInflightParts(in: .originals)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: leftoverPart.path))
+        XCTAssertTrue(cache.contains(bucket: .originals, key: "\(h2).jpg"))
+    }
+
+    func testEvictForLowSpaceAllowedBucketsPreservesPreviewAndThumbBuckets() throws {
+        let tmp = TempDir()
+        let quota = ThreeBucketQuota(
+            totalBytes: 1_000,
+            thumb256Bytes: 350,
+            large1440Bytes: 250,
+            videoSegmentsBytes: 200,
+            originalsBytes: 200
+        )
+        let cache = ThreeBucketCache(cachesRoot: tmp.url, quota: quota, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        XCTAssertTrue(cache.write(bucket: .thumb256, key: "t1", data: Data(repeating: 1, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .large1440, key: "p1", data: Data(repeating: 2, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .videoSegments, key: "v1", data: Data(repeating: 3, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .originals, key: "o1.jpg", data: Data(repeating: 4, count: 100)))
+
+        let reclaimed = cache.evictForLowSpace(
+            targetReclaimBytes: 350,
+            allowedBuckets: [.originals, .videoSegments]
+        )
+        XCTAssertEqual(reclaimed, 200, "限制回收桶时只能回收桶 4 与桶 3")
+        XCTAssertFalse(cache.contains(bucket: .originals, key: "o1.jpg"))
+        XCTAssertFalse(cache.contains(bucket: .videoSegments, key: "v1"))
+        XCTAssertTrue(cache.contains(bucket: .large1440, key: "p1"), "桶 2 预览绝不可被跨桶淘汰")
+        XCTAssertTrue(cache.contains(bucket: .thumb256, key: "t1"), "桶 1 缩略图绝不可被跨桶淘汰")
     }
 }

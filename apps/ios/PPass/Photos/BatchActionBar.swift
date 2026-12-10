@@ -18,10 +18,30 @@ enum BatchMediaActions {
         items: [TimelineItem],
         timeline: TimelineSource,
         media: MediaLibrary,
+        coordinator: (any OriginalAssetCoordinating)? = nil,
+        isOnline: Bool = true,
         maxConcurrency: Int = maxConcurrency,
         onProgress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> BatchSaveSummary {
         guard !items.isEmpty else { return BatchSaveSummary() }
+        if let coordinator {
+            let result = await coordinator.saveBatch(
+                items: items,
+                isOnline: isOnline,
+                maxConcurrency: maxConcurrency,
+                onProgress: { done, total in
+                    Task { @MainActor in
+                        onProgress?(done, total)
+                    }
+                }
+            )
+            return BatchSaveSummary(
+                saved: result.saved,
+                alreadyExisted: result.alreadyExisted,
+                failed: result.failed,
+                firstFailure: result.firstFailure
+            )
+        }
         let total = items.count
         let limit = max(1, min(maxConcurrency, total))
         var summary = BatchSaveSummary()
@@ -48,7 +68,7 @@ enum BatchMediaActions {
                             outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
                         }
                         switch outcome {
-                        case .saved: return .saved
+                        case .saved, .savedPendingIndex: return .saved
                         case .alreadyExists: return .alreadyExists
                         }
                     } catch is CancellationError {
@@ -91,6 +111,12 @@ enum BatchMediaActions {
 
     static func saveSummaryText(_ summary: BatchSaveSummary) -> String {
         if summary.failed > 0 {
+            if summary.saved == 0,
+               summary.alreadyExisted == 0,
+               let failure = summary.firstFailure,
+               failure == .storageLowForSave || failure == .storageLowForView || failure == .computerOffline {
+                return failure.userMessage(forSave: true)
+            }
             return L.f("batch_save_partial_failed", summary.saved, summary.failed)
         }
         if summary.saved == 0, summary.alreadyExisted > 0 {
@@ -106,6 +132,30 @@ enum BatchMediaActions {
         let id = UUID()
         let urls: [URL]
         let discardable: [URL]
+        let leases: [OriginalAssetLease]
+        let sessionDirectory: URL?
+
+        init(
+            urls: [URL],
+            discardable: [URL] = [],
+            leases: [OriginalAssetLease] = [],
+            sessionDirectory: URL? = nil
+        ) {
+            self.urls = urls
+            self.discardable = discardable
+            self.leases = leases
+            self.sessionDirectory = sessionDirectory
+        }
+
+        func cleanup() {
+            for lease in leases {
+                lease.release()
+            }
+            discardable.forEach(LiveTimeline.discardShared)
+            if let sessionDirectory {
+                try? FileManager.default.removeItem(at: sessionDirectory)
+            }
+        }
     }
 
     private struct ShareItemResult: Sendable {
@@ -118,10 +168,38 @@ enum BatchMediaActions {
     static func prepareShare(
         items: [TimelineItem],
         timeline: TimelineSource,
+        coordinator: (any OriginalAssetCoordinating)? = nil,
+        isOnline: Bool = true,
         maxConcurrency: Int = maxConcurrency,
+        onError: (@MainActor (String) -> Void)? = nil,
         onProgress: (@MainActor (_ completed: Int, _ total: Int) -> Void)? = nil
     ) async -> PreparedSharePayload? {
         guard !items.isEmpty else { return nil }
+        if let coordinator {
+            do {
+                let prepared = try await coordinator.prepareBatchShare(
+                    items: items,
+                    isOnline: isOnline,
+                    maxConcurrency: maxConcurrency,
+                    onProgress: { done, total in
+                        Task { @MainActor in
+                            onProgress?(done, total)
+                        }
+                    }
+                )
+                return PreparedSharePayload(
+                    urls: prepared.urls,
+                    discardable: [],
+                    leases: prepared.leases,
+                    sessionDirectory: prepared.sessionDirectory
+                )
+            } catch let failure as OriginalAssetFailure {
+                await onError?(failure.userMessage(forSave: false))
+                return nil
+            } catch {
+                return nil
+            }
+        }
         let total = items.count
         let limit = max(1, min(maxConcurrency, total))
         var results: [ShareItemResult] = []

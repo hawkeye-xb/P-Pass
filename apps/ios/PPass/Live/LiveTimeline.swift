@@ -17,6 +17,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     private let localOriginals: LocalFirstOriginals?
     private let diskCache: ThreeBucketCache?
     private let offlineIndex: OfflineMetadataIndex?
+    private let verifyFileHash: @Sendable (URL) throws -> String
 
     init(client: @escaping () -> ProtoClient?, myNodeId: @escaping () -> String?,
          fetchBlob: @escaping (String, URL, @escaping @Sendable (UInt64) -> Void) async throws -> String,
@@ -24,6 +25,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
          localOriginals: LocalFirstOriginals? = nil,
          diskCache: ThreeBucketCache? = nil,
          offlineIndex: OfflineMetadataIndex? = nil,
+         verifyFileHash: @escaping @Sendable (URL) throws -> String = { try FfiHasher().blake3Hex(ofFileAt: $0) },
          fetchRange: ((_ hash: String, _ declaredSize: Int64, _ offset: Int64, _ length: Int64) async throws -> Data)? = nil) {
         self.client = client
         self.myNodeId = myNodeId
@@ -34,6 +36,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         self.localOriginals = localOriginals
         self.diskCache = diskCache
         self.offlineIndex = offlineIndex
+        self.verifyFileHash = verifyFileHash
     }
 
     /// 仅记录方法、结果类别与耗时，不记录哈希、文件名或照片内容。
@@ -63,6 +66,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         case unknownSize
         case noRoom(needed: Int64, free: Int64)
         case exceedsDeclaredSize(declared: Int64, got: Int64)
+        case sizeMismatch(declared: Int64, got: Int64)
         var description: String {
             switch self {
             case .notPaired: return "not paired"
@@ -73,6 +77,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             case .unknownSize: return "video size unknown"
             case let .noRoom(needed, free): return "not enough free storage: needs \(needed) bytes, \(free) free"
             case let .exceedsDeclaredSize(declared, got): return "more data than declared: \(got) > \(declared) bytes; fetch stopped"
+            case let .sizeMismatch(declared, got): return "fetched size \(got) does not match declared \(declared) bytes"
             }
         }
     }
@@ -113,7 +118,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     }
 
     func hasLocalOriginal(hash: String) -> Bool {
-        localOriginals?.currentIndex().find(hash) != nil
+        localOriginals?.hasIndexedEntry(hash: hash) ?? false
     }
 
     func localNodeId() -> String? {
@@ -233,7 +238,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                 return decoded
             }
         }
-        if item.isMine == true, let local = await localOriginals?.thumb(hash: item.id, isVideo: item.isVideo, maxPx: Int(targetPx)) {
+        if let local = await localOriginals?.thumb(hash: item.id, isVideo: item.isVideo, maxPx: Int(targetPx)) {
             storeIfCurrentGeneration(local, forKey: key, generation: generation)
             return local
         }
@@ -305,6 +310,12 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     /// 照片即用即清（`tmp/ppass-share/`，每次导出独立文件名避免并发播放/保存/分享互删）；视频进 `Caches/ppass-videos/` 按字节数校验复用。
     func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
         let stem = item.isVideo ? item.id : "\(item.id)-\(UUID().uuidString)"
+        return try await fetchOriginal(item, filenameStem: stem, progress: progress).url
+    }
+
+    /// 供协调器区分可复用视频缓存与需用后清理的临时视频导出（`shareDir` 内的未知大小导出）。
+    func originalVideo(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> FetchedVideoFile {
+        let stem = item.isVideo ? item.id : "\(item.id)-\(UUID().uuidString)"
         return try await fetchOriginal(item, filenameStem: stem, progress: progress)
     }
 
@@ -312,29 +323,34 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         _ item: TimelineItem,
         filenameStem: String,
         progress: @escaping (Double) -> Void
-    ) async throws -> URL {
+    ) async throws -> FetchedVideoFile {
         guard Self.isContentHash(item.id) else { throw Failure.invalidContentHash }
         let fm = FileManager.default
         let dir = item.isVideo ? Self.videoCacheDir : Self.shareDir
         try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        if item.isVideo, let hit = Self.completeCached(item, in: dir) { return hit }
+        if item.isVideo, let hit = Self.completeCached(item, in: dir) {
+            return FetchedVideoFile(url: hit, isTemporary: false)
+        }
 
-        // 本机来源先查内存映射并核对版本，命中则直接导出，失败回退远端
-        if item.isMine == true, let localOriginals {
+        // 本机来源先查统一 L1 本机图库端口（含自拍备份与已存回本机的共享原图），命中则直接导出，失败回退远端
+        if let localOriginals {
             // 无正数 bytes 的本机视频无从校字节复用，落 shareDir 即用即清（1x 占盘）
-            let localDir = (item.isVideo && (item.bytes ?? 0) <= 0) ? Self.shareDir : dir
+            let useShareTemp = item.isVideo && (item.bytes ?? 0) <= 0
+            let localDir = useShareTemp ? Self.shareDir : dir
+            let effectiveStem = useShareTemp ? "\(filenameStem)-\(UUID().uuidString)" : filenameStem
             try fm.createDirectory(at: localDir, withIntermediateDirectories: true)
             // 暂存名不以 item.id 开头，避免并发取回时被 completeCached 误删
             let localRaw = localDir.appendingPathComponent("inflight-\(UUID().uuidString).part")
-            let copied = await localOriginals.copy(hash: item.id, isVideo: item.isVideo, dest: localRaw) { p in progress(p) }
+            let expectedBytes = (item.bytes ?? 0) > 0 ? item.bytes : nil
+            let copied = await localOriginals.exportOriginal(hash: item.id, isVideo: item.isVideo, expectedBytes: expectedBytes, to: localRaw) { p in progress(p) }
             if copied, !Task.isCancelled {
                 let actualSize = (try? localRaw.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
                 let sizeMatches = (item.bytes == nil || (item.bytes ?? 0) <= 0 || actualSize == item.bytes)
                 if sizeMatches {
-                    let named = localDir.appendingPathComponent(filenameStem).appendingPathExtension(Self.fileExtension(of: localRaw, isVideo: item.isVideo))
+                    let named = localDir.appendingPathComponent(effectiveStem).appendingPathExtension(Self.fileExtension(of: localRaw, isVideo: item.isVideo))
                     try? fm.removeItem(at: named)
                     if (try? fm.moveItem(at: localRaw, to: named)) != nil {
-                        return named
+                        return FetchedVideoFile(url: named, isTemporary: !item.isVideo || useShareTemp)
                     }
                 }
             }
@@ -347,8 +363,9 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         let ticket = try await client.call(Methods.assetBlobTicket, BlobTicketRequest(hash: item.id), as: BlobTicketResponse.self).ticket
         let raw = dir.appendingPathComponent("inflight-\(UUID().uuidString).part")
         try? fm.removeItem(at: raw)
-        let total = Double(max(item.bytes ?? 0, 1))
-        let limit = SizeGuard(declared: item.isVideo ? (item.bytes ?? 0) : 0)
+        let declaredBytes = (item.bytes ?? 0) > 0 ? (item.bytes ?? 0) : 0
+        let total = Double(max(declaredBytes, 1))
+        let limit = SizeGuard(declared: declaredBytes)
         let fetchBlob = self.fetchBlob
         do {
             let fetch = Task {
@@ -359,15 +376,21 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             }
             limit.attach(fetch)
             let got = try await withTaskCancellationHandler { try await fetch.value } onCancel: { fetch.cancel() }
-            if let over = limit.exceededAt { throw Failure.exceedsDeclaredSize(declared: item.bytes ?? 0, got: over) }
+            if let over = limit.exceededAt { throw Failure.exceedsDeclaredSize(declared: declaredBytes, got: over) }
+            if declaredBytes > 0 {
+                let actualSize = (try? raw.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
+                if actualSize != declaredBytes {
+                    throw Failure.sizeMismatch(declared: declaredBytes, got: actualSize)
+                }
+            }
             guard got.lowercased() == item.id.lowercased() else { throw Failure.hashMismatch }
             try Task.checkCancellation()
         } catch {
             try? fm.removeItem(at: raw)
             if let over = limit.exceededAt, !(error is Failure) {
                 // 自发中止按超声明大小上报，不误报为用户取消
-                logger.log("original video stopped: more data than declared (\(over) > \(item.bytes ?? 0) bytes)")
-                throw Failure.exceedsDeclaredSize(declared: item.bytes ?? 0, got: over)
+                logger.log("original fetch stopped: more data than declared (\(over) > \(declaredBytes) bytes)")
+                throw Failure.exceedsDeclaredSize(declared: declaredBytes, got: over)
             }
             throw error
         }
@@ -375,7 +398,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         let named = dir.appendingPathComponent(filenameStem).appendingPathExtension(Self.fileExtension(of: raw, isVideo: item.isVideo))
         try? fm.removeItem(at: named)
         try fm.moveItem(at: raw, to: named)
-        return named
+        return FetchedVideoFile(url: named, isTemporary: !item.isVideo)
     }
 
     /// 防溢出字节范围校验：`offset >= 0 && length > 0 && offset + length <= totalSize`。
@@ -421,17 +444,24 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                 bytes: clip.length,
                 isMine: item.isMine
             )
-            // 先查本机（若主图是本机 Live Photo），再回退远端 blob 拉取。
-            if item.isMine == true, let localOriginals {
+            // 先查 L1 本机图库（无论是否本人拍摄，含已存回本机的共享实况照片），并严格核对配对视频长度与 BLAKE3 哈希；不符则清暂存回退远端。
+            if let localOriginals {
                 let raw = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString).part")
-                if await localOriginals.copyPairedVideo(hash: item.id, dest: raw) {
-                    let ext = Self.fileExtension(of: raw, isVideo: true)
-                    let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
-                    try? fm.removeItem(at: named)
-                    try fm.moveItem(at: raw, to: named)
-                    return named
+                if await localOriginals.exportPairedVideo(hash: item.id, to: raw) {
+                    let actualSize = (try? raw.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
+                    let verifiedHash = try? verifyFileHash(raw)
+                    if !Task.isCancelled,
+                       actualSize == clip.length,
+                       verifiedHash?.lowercased() == clip.blobHash.lowercased() {
+                        let ext = Self.fileExtension(of: raw, isVideo: true)
+                        let named = Self.shareDir.appendingPathComponent("clip-\(UUID().uuidString)").appendingPathExtension(ext)
+                        try? fm.removeItem(at: named)
+                        try fm.moveItem(at: raw, to: named)
+                        return named
+                    }
                 }
                 try? fm.removeItem(at: raw)
+                try Task.checkCancellation()
             }
             guard let client = client() else { throw Failure.notPaired }
             let ticket = try await client.call(Methods.assetBlobTicket, BlobTicketRequest(hash: clipItem.id), as: BlobTicketResponse.self).ticket
@@ -454,11 +484,11 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         }
 
         // 内嵌动态照片（offset > 0，#2265 决策 D1）：
-        // 1) 若宿主原图已在本机备份索引中（isMine == true），优先走本机原图切片并写桶 2，
-        //    与 fetchOriginal 本机优先导出保持一致，桌面离线时仍可播放与保存；
-        if item.isMine == true, let localOriginals {
+        // 1) 先查 L1 本机原图（含已存回本机的共享照片），就地切片并写桶 2，桌面离线时仍可播放与保存；
+        if let localOriginals {
             let localHost = Self.shareDir.appendingPathComponent("motion-local-\(UUID().uuidString).part")
-            let copied = await localOriginals.copy(hash: clip.blobHash, isVideo: false, dest: localHost) { _ in }
+            let expectedBytes = (item.bytes ?? 0) > 0 ? item.bytes : nil
+            let copied = await localOriginals.exportOriginal(hash: clip.blobHash, isVideo: false, expectedBytes: expectedBytes, to: localHost) { _ in }
             defer { try? fm.removeItem(at: localHost) }
             if copied, !Task.isCancelled {
                 let actualSize = (try? localHost.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init)
@@ -475,6 +505,23 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                 }
             }
             try Task.checkCancellation()
+        }
+
+        // 1.5) 若静态原图已落在桶 4（originals），在短保护期内直接本地切片写入桶 2（0 网络）。
+        if let diskCache {
+            let prefix = "\(clip.blobHash.lowercased())."
+            diskCache.protect(prefix: clip.blobHash.lowercased())
+            defer { diskCache.unprotect(prefix: clip.blobHash.lowercased()) }
+            if let (_, hostURL) = diskCache.existingFileURL(bucket: .originals, matchingPrefix: prefix),
+               let slicedURL = try? Self.extractMotionClipSlice(
+                   from: hostURL,
+                   offset: clip.offset,
+                   length: clip.length,
+                   into: Self.shareDir
+               ) {
+                _ = storeMotionClipFileCopyInBucket2(from: slicedURL, clip: clip, ext: slicedURL.pathExtension)
+                return slicedURL
+            }
         }
 
         // 2) 本机未命中时走远端 Range 直拉 [offset, offset + length) 写入桶 2，不拉宿主整图。
@@ -506,7 +553,7 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             containerItem,
             filenameStem: "motion-container-\(UUID().uuidString)",
             progress: { _ in }
-        )
+        ).url
         defer { Self.discardShared(containerURL) }
         return try Self.extractMotionClipSlice(from: containerURL, offset: clip.offset, length: clip.length, into: Self.shareDir)
     }
@@ -639,20 +686,27 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
     }
 
     static var shareDir: URL { FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.shareDirName, isDirectory: true) }
+    static var batchShareDir: URL { FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.batchShareDirName, isDirectory: true) }
 
     static func discardShared(_ url: URL) {
-        // 三桶缓存目录内的文件归 LRU 缓存管理，绝不随单次播放/保存结束误删。
+        // 四桶缓存目录内的文件归 LRU 缓存管理，绝不随单次播放/保存结束误删。
         guard !ThreeBucketCache.isManagedCacheFile(url) else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// 启动时清理上次崩溃残留：整删 shareDir，只清视频缓存目录的 `.part` 暂存（已完成视频留作复用）。
-    static func clearShareDir() {
+    /// 启动时清理上次崩溃残留：整删 shareDir 与 batchShareDir，并清除视频缓存目录与桶 4 原图缓存的 `.inflight-*.part`/`.tmp-*` 暂存。
+    static func clearShareDir(cachesRoot: URL? = nil) {
         let fm = FileManager.default
         try? fm.removeItem(at: shareDir)
+        try? fm.removeItem(at: batchShareDir)
         let leftovers = (try? fm.contentsOfDirectory(at: videoCacheDir, includingPropertiesForKeys: nil)) ?? []
         for f in leftovers where f.pathExtension == "part" {
             try? fm.removeItem(at: f)
+        }
+        let resolvedCaches = cachesRoot ?? fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+        if let resolvedCaches {
+            let originalsDir = resolvedCaches.appendingPathComponent(OriginalCachePaths.originalsBucketDirName, isDirectory: true)
+            ThreeBucketCache.sweepInflightParts(inDirectory: originalsDir)
         }
     }
 
