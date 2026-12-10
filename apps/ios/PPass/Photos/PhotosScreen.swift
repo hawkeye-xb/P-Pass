@@ -11,7 +11,15 @@ struct PhotosScreen: View {
     @State private var batchStatus: BatchBusyStatus?
     @State private var sharePayload: BatchMediaActions.PreparedSharePayload?
     @StateObject private var albumPicker = SharedAlbumPickerController()
+    @State private var cleanupMonthTarget: CleanupMonthTarget?
     @State private var toast: String?
+
+    private struct CleanupMonthTarget: Identifiable, Equatable {
+        let title: String
+        let year: Int
+        let month: Int
+        var id: String { title }
+    }
 
     private var conn: ConnectionState { app.connection }
     private var isOnline: Bool { conn.status == .connected }
@@ -88,6 +96,9 @@ struct PhotosScreen: View {
             ) { album in
                 Task { await addSelectedToSharedAlbum(album) }
             }
+        }
+        .sheet(item: $cleanupMonthTarget) { target in
+            SafeCleanupSheet(scope: .month(year: target.year, month: target.month), scopeTitle: target.title)
         }
     }
 
@@ -289,9 +300,28 @@ struct PhotosScreen: View {
                             .onAppear { if item == model.shown.last { Task { await model.loadMore() } } }
                         }
                     } header: {
-                        Text(section.title).font(PPFont.serif(18, .regular, relativeTo: .title3))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.init(top: 16, leading: 0, bottom: 6, trailing: 0))
+                        HStack(spacing: 8) {
+                            Text(section.title)
+                                .font(PPFont.serif(18, .regular, relativeTo: .title3))
+                                .foregroundStyle(PPColor.ink)
+                            Spacer(minLength: 8)
+                            if app.safeCleanupEntryState.isActionable, section.year > 0, section.month > 0 {
+                                Button {
+                                    cleanupMonthTarget = CleanupMonthTarget(title: section.title, year: section.year, month: section.month)
+                                } label: {
+                                    Text(L.s("ios_cleanup_entry_inline_action"))
+                                        .font(PPFont.footnote)
+                                        .foregroundStyle(PPColor.ink60)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(Capsule().fill(PPColor.linen))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("safeCleanupMonthButton_\(section.title)")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.init(top: 16, leading: 0, bottom: 6, trailing: 0))
                     }
                 }
             }

@@ -37,6 +37,10 @@ public final class ReviewPromptPrefs: @unchecked Sendable {
         try update { $0.moreEntryTapped = true }
     }
 
+    public func markCleanupReviewRequested() throws {
+        try update { $0.cleanupReviewRequested = true }
+    }
+
     private func update(_ change: (inout ReviewPromptState) -> Void) throws {
         JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
         let loaded = loadLocked()
@@ -57,7 +61,8 @@ public final class ReviewPromptPrefs: @unchecked Sendable {
             ReviewPromptState(
                 bannerRated: fields.bool("bannerRated") ?? false,
                 bannerDismissed: fields.bool("bannerDismissed") ?? false,
-                moreEntryTapped: fields.bool("moreEntryTapped") ?? false
+                moreEntryTapped: fields.bool("moreEntryTapped") ?? false,
+                cleanupReviewRequested: fields.bool("cleanupReviewRequested") ?? false
             ),
             false
         )

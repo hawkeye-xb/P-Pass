@@ -105,6 +105,40 @@ public struct SavedToGalleryStore: Sendable {
         return removed
     }
 
+    /// 精准解绑（`INV-7` / Item 11）：仅删除 `(hash, localIdentifier)` 同时匹配的存回记录；
+    /// 若磁盘映射指向同哈希的另一存活系统相册副本，完整保留该映射。
+    @discardableResult
+    public func removeMatching(entries: [(hash: String, localIdentifier: String)]) throws -> Int {
+        guard !entries.isEmpty else { return 0 }
+        var idsByHash: [String: Set<String>] = [:]
+        for item in entries {
+            let h = item.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let id = item.localIdentifier
+            guard !h.isEmpty, !id.isEmpty else { continue }
+            idsByHash[h, default: []].insert(id)
+        }
+        guard !idsByHash.isEmpty else { return 0 }
+
+        JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
+        guard var map = JSONFile.read([String: SavedToGalleryEntry].self, url, logger: logger), !map.isEmpty else {
+            return 0
+        }
+        var removed = 0
+        for existing in Array(map.keys) {
+            let lower = existing.lowercased()
+            guard let targetIds = idsByHash[lower],
+                  let entry = map[existing],
+                  targetIds.contains(entry.localIdentifier) else {
+                continue
+            }
+            map.removeValue(forKey: existing)
+            removed += 1
+        }
+        guard removed > 0 else { return 0 }
+        try JSONFile.write(map, url)
+        return removed
+    }
+
     /// 原子条件删除：仅当磁盘记录仍存在且全部匹配预期 `localIdentifier` 时才执行抹除，避免并发重存竞态覆盖新映射。
     @discardableResult
     public func removeIfMatching(hash: String, expectedLocalIdentifier: String) throws -> Bool {

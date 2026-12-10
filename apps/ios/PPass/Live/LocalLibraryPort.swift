@@ -130,6 +130,7 @@ protocol LocalLibraryPort: AnyObject, Sendable {
     @discardableResult
     func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool) throws -> LocalLibraryUnbindResult
     func invalidate(hashes: Set<String>) throws
+    func invalidateDeletedAssets(_ deleted: [(hash: String, localIdentifier: String)]) throws
     func notifyLibraryChanged()
     func invalidateAll()
     @discardableResult
@@ -140,5 +141,10 @@ protocol LocalLibraryPort: AnyObject, Sendable {
 extension LocalLibraryPort {
     var canReadBackFromGallery: Bool {
         currentPhotoAccess().canReadPhotos
+    }
+
+    func invalidateDeletedAssets(_ deleted: [(hash: String, localIdentifier: String)]) throws {
+        let hashes = Set(deleted.map { $0.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        try invalidate(hashes: hashes)
     }
 }

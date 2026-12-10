@@ -1,6 +1,7 @@
 import AVFoundation
 import Foundation
 import PPassCore
+import StoreKit
 import SwiftUI
 import UIKit
 
@@ -102,8 +103,15 @@ final class AppModel: ObservableObject {
     private(set) var transferMark: (orderId: Int64, bytes: Int64, at: Date)?
     @Published private(set) var folderCount = 0
     @Published private(set) var cacheBytes: Int64 = 0
+    @Published private(set) var safeCleanupEstimatedBytes: Int64 = 0
+    @Published private(set) var safeCleanupDesktopCapability: CleanupDesktopCapability = .unknown
+    @Published private(set) var safeCleanupPeerRole: CleanupPeerRole = .unknown
     @Published private var liveState = TimelineLiveState()
     private var liveToken: UUID?
+    private var cleanupReviewTask: Task<Void, Never>?
+    private var cleanupReviewScheduled = false
+
+    var hasPendingCleanupReviewTask: Bool { cleanupReviewScheduled }
 
     var settingsOpener: @MainActor () -> Void = {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
@@ -112,6 +120,15 @@ final class AppModel: ObservableObject {
 
     var cameraAuthorized: () -> Bool = { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
     var nowMsProvider: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+    var cleanupReviewDelayNs: UInt64 = UInt64(ReviewPromptPolicy.cleanupReviewDelayMs) * 1_000_000
+    var cleanupReviewSleep: (@Sendable (UInt64) async throws -> Void)?
+    var cleanupReviewRequester: @MainActor () -> Void = {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return
+        }
+        AppStore.requestReview(in: scene)
+    }
     @Published var resumeToScan = false
 
     init(backend: Backend, languageStore: AppLanguageStore = AppLanguageStore()) {
@@ -129,8 +146,12 @@ final class AppModel: ObservableObject {
         refreshNotificationAuthorization()
         backend.engine.observe { [weak self] in Task { @MainActor in self?.refresh() } }
         liveToken = backend.live.observe { [weak self] event in
-            guard case .state(let s) = event else { return }
-            self?.liveState = s
+            guard case .state(let s) = event, let self else { return }
+            let becameConnected = !self.liveState.connected && s.connected
+            self.liveState = s
+            if becameConnected {
+                self.refreshSafeCleanupSummary()
+            }
         }
     }
 
@@ -188,6 +209,8 @@ final class AppModel: ObservableObject {
         backgroundNotice = Self.backgroundNotice(backgroundRefresh, backgroundRequested: autoBackup)
         folderCount = backend.engine.folderSourceCount()
         cacheBytes = backend.cacheStorage.totalCacheBytes()
+        safeCleanupPeerRole = backend.safeCleanup.peerRole
+        safeCleanupDesktopCapability = backend.safeCleanup.desktopCapability
     }
 
     var effectiveLocale: Locale { L.currentLocale }
@@ -475,6 +498,121 @@ extension AppModel {
             AppLog.log("review-prompt: more entry persist failed: \(error)")
         }
     }
+
+    private var isActivelyPaired: Bool {
+        if case .paired = pairing { return true }
+        return false
+    }
+
+    var safeCleanupEntryState: SafeCleanupEntryState {
+        SafeCleanupEntryProjection.globalEntryState(
+            isDemo: backend.isDemo,
+            isPaired: isActivelyPaired,
+            role: safeCleanupPeerRole,
+            desktopCapability: safeCleanupDesktopCapability,
+            isOnline: connection.status == .connected,
+            estimatedBytes: safeCleanupEstimatedBytes
+        )
+    }
+
+    func resolvedSourceAlbumId(for album: AlbumSummaryV2) -> String {
+        if album.albumId.hasPrefix(AlbumKind.localMirrorPrefix) {
+            return String(album.albumId.dropFirst(AlbumKind.localMirrorPrefix.count))
+        }
+        if let sourceKey = album.sourceKey, !sourceKey.isEmpty {
+            return sourceKey
+        }
+        return album.albumId
+    }
+
+    func albumCleanupEntryKind(for album: AlbumSummaryV2, localNodeId: String?) -> AlbumCleanupEntryKind {
+        let resolvedId = resolvedSourceAlbumId(for: album)
+        let isLocalDevice = AlbumProjection.matchesLocalDevice(album.ownerDevice, localNodeId: localNodeId)
+        return SafeCleanupEntryProjection.albumDetailEntryKind(
+            isDemo: backend.isDemo,
+            isPaired: isActivelyPaired,
+            role: safeCleanupPeerRole,
+            albumId: resolvedId,
+            albumKind: album.kind,
+            isLocalDeviceAlbum: isLocalDevice,
+            desktopCapability: safeCleanupDesktopCapability,
+            isOnline: connection.status == .connected,
+            estimatedBytes: safeCleanupEstimatedBytes
+        )
+    }
+
+    func refreshSafeCleanupSummary() {
+        safeCleanupPeerRole = backend.safeCleanup.peerRole
+        safeCleanupDesktopCapability = backend.safeCleanup.desktopCapability
+        guard !backend.isDemo, isActivelyPaired else {
+            safeCleanupEstimatedBytes = 0
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if self.connection.status == .connected {
+                await self.backend.safeCleanup.refreshDesktopCapability()
+            }
+            self.safeCleanupPeerRole = self.backend.safeCleanup.peerRole
+            self.safeCleanupDesktopCapability = self.backend.safeCleanup.desktopCapability
+            let snapshot = await self.backend.safeCleanup.scan(
+                scope: .allInBackupScope,
+                options: CleanupFilterOptions()
+            )
+            self.safeCleanupEstimatedBytes = snapshot.estimatedBytes
+        }
+    }
+
+    func shouldRequestCleanupReview(for result: SafeCleanupExecutionResult, hadError: Bool = false) -> Bool {
+        ReviewPromptPolicy.shouldRequestCleanupReview(
+            ReviewPromptPolicy.CleanupReviewInput(
+                isDemo: backend.isDemo,
+                deletedCount: result.deletedCount,
+                hadError: hadError,
+                cancelled: result.cancelledMidWay,
+                state: reviewPromptState
+            )
+        )
+    }
+
+    func scheduleCleanupReviewIfEligible(for result: SafeCleanupExecutionResult, hadError: Bool = false) {
+        guard !cleanupReviewScheduled else { return }
+        guard shouldRequestCleanupReview(for: result, hadError: hadError) else { return }
+        // Item 10：先仅置位瞬态待执行标记；仅在延迟结束后真正发起原生请求时才持久化终生标记。
+        cleanupReviewScheduled = true
+        let delayNs = cleanupReviewDelayNs
+        let sleepFn = cleanupReviewSleep ?? { ns in try await Task.sleep(nanoseconds: ns) }
+        cleanupReviewTask?.cancel()
+        cleanupReviewTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if delayNs > 0 {
+                    try await sleepFn(delayNs)
+                }
+            } catch {
+                self.cleanupReviewScheduled = false
+                self.cleanupReviewTask = nil
+                return
+            }
+            guard !Task.isCancelled else {
+                self.cleanupReviewScheduled = false
+                self.cleanupReviewTask = nil
+                return
+            }
+            self.cleanupReviewScheduled = false
+            self.cleanupReviewTask = nil
+            guard self.shouldRequestCleanupReview(for: result, hadError: hadError) else { return }
+            self.reviewPromptState.cleanupReviewRequested = true
+            do {
+                try self.backend.reviewPrompt.recordCleanupReviewRequested()
+                self.reviewPromptState = self.backend.reviewPrompt.state()
+            } catch {
+                AppLog.log("review-prompt: cleanup review persist failed: \(error)")
+            }
+            self.cleanupReviewRequester()
+            AppLog.log("review-prompt: native review requested after safe cleanup")
+        }
+    }
 }
 
 // MARK: - 用户操作与引导流程
@@ -755,8 +893,12 @@ extension AppModel {
     }
 
     func disconnect() async {
+        cleanupReviewTask?.cancel()
+        cleanupReviewTask = nil
+        cleanupReviewScheduled = false
         await backend.pairing.disconnect()
         refresh()
+        safeCleanupEstimatedBytes = 0
         tab = .photos
         phase = .onboarding
     }
@@ -774,9 +916,13 @@ extension AppModel {
     func consumeResumeToScan() { resumeToScan = false }
 
     func startOver() {
+        cleanupReviewTask?.cancel()
+        cleanupReviewTask = nil
+        cleanupReviewScheduled = false
         Task {
             await backend.pairing.clearLocal()
             refresh()
+            safeCleanupEstimatedBytes = 0
             tab = .photos
             resumeToScan = cameraAuthorized()
             phase = .onboarding

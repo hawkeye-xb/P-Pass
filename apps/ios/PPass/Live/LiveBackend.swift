@@ -60,6 +60,7 @@ final class LiveBackend: @unchecked Sendable {
     private let timelineLock = NSLock()
     private var liveTimeline: LiveTimeline?
     private var originalsCoordinator: OriginalAssetCoordinator?
+    private var safeCleanupService: LiveSafeCleanupService?
     private let latestViewBox = EngineViewBox()
 
     /// 拆分引擎态快刷新（0 次 PhotoKit 查询）与媒体事实重算（仅相册变更、改范围、回前台、授权变更、启动时触发）。
@@ -847,12 +848,28 @@ final class LiveBackend: @unchecked Sendable {
             folders: folders,
             logger: logger
         )
+        let safeCleanup = LiveSafeCleanupService(
+            clientProvider: clientProvider,
+            pairingStore: pairingStore,
+            pairingLoss: pairingLoss,
+            orders: orders,
+            savedToGalleryStore: savedToGalleryStore,
+            offlineIndex: offlineIndex,
+            localLibrary: localOriginals,
+            media: media,
+            folders: folders,
+            logger: logger
+        )
+        timelineLock.lock()
+        safeCleanupService = safeCleanup
+        timelineLock.unlock()
         return Backend(isDemo: false, timeline: timeline, live: timelineLive, media: media, pairing: pairing,
                        engine: LiveEngineAdapter(backend: self),
                        pairingRemovedNotice: LivePairingRemovedNotice(store: pairingRemovedNotice),
                        cacheStorage: cacheStorage,
                        albums: albums,
                        reviewPrompt: LiveReviewPromptService(prefs: reviewPromptPrefs, logger: logger),
+                       safeCleanup: safeCleanup,
                        rangeLoopback: rangeLoopback,
                        livePhotoViewing: LivePhotoViewBridge(),
                        originals: coordinator)
@@ -867,6 +884,8 @@ final class LiveBackend: @unchecked Sendable {
             self.timelineLive.session.pairingChanged()
             Task { _ = await self.engine.trigger(.pairingRepaired) }
         }
+        let existingCleanup: LiveSafeCleanupService? = timelineLock.withLock { safeCleanupService }
+        existingCleanup?.resetSessionState()
         // 换电脑清旧账；同一台重配不动
         do {
             let switched = try adoptDesktop(orders, daemonNodeId: record.daemonNodeId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
@@ -945,6 +964,8 @@ final class LiveBackend: @unchecked Sendable {
         } else {
             await isolatedCleanup()
         }
+        let existingCleanup: LiveSafeCleanupService? = timelineLock.withLock { safeCleanupService }
+        existingCleanup?.resetSessionState()
         timelineLive.session.pairingChanged()
         invalidateMediaCaches()
         factsCoordinator.clearCachedMedia()
@@ -1522,6 +1543,16 @@ final class LiveReviewPromptService: ReviewPromptService, @unchecked Sendable {
             logger.log("review-prompt: more entry persisted")
         } catch {
             logger.log("review-prompt: write failed (moreEntryTapped): \(error)")
+            throw error
+        }
+    }
+
+    func recordCleanupReviewRequested() throws {
+        do {
+            try prefs.markCleanupReviewRequested()
+            logger.log("review-prompt: cleanup review persisted")
+        } catch {
+            logger.log("review-prompt: write failed (cleanupReviewRequested): \(error)")
             throw error
         }
     }

@@ -3,7 +3,7 @@ import PPassCore
 
 @MainActor
 final class TimelineModel: ObservableObject {
-    struct MonthSection { let title: String; let items: [TimelineItem] }
+    struct MonthSection { let title: String; let year: Int; let month: Int; let items: [TimelineItem] }
 
     @Published private(set) var items: [TimelineItem] = []
     @Published private(set) var loading = false
@@ -85,13 +85,22 @@ final class TimelineModel: ObservableObject {
     var sections: [MonthSection] {
         let f = DateFormatter()
         f.dateFormat = "yyyy.MM"
+        let calendar = Calendar.current
         var out: [MonthSection] = []
         for item in shown {
             let title = f.string(from: item.takenAt)
+            let comps = calendar.dateComponents([.year, .month], from: item.takenAt)
+            let year = comps.year ?? 0
+            let month = comps.month ?? 0
             if out.last?.title == title {
-                out[out.count - 1] = MonthSection(title: title, items: out[out.count - 1].items + [item])
+                out[out.count - 1] = MonthSection(
+                    title: title,
+                    year: year,
+                    month: month,
+                    items: out[out.count - 1].items + [item]
+                )
             } else {
-                out.append(MonthSection(title: title, items: [item]))
+                out.append(MonthSection(title: title, year: year, month: month, items: [item]))
             }
         }
         return out

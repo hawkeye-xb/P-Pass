@@ -222,6 +222,21 @@ public final class OfflineMetadataIndex: @unchecked Sendable {
         }
     }
 
+    /// 返回本地离线索引中每个已记录内容摘要对应的字节大小（供清理体积估算，无记录则返回空）。
+    public func allBytesByHash() throws -> [String: Int64] {
+        try lock.withLock {
+            var map: [String: Int64] = [:]
+            try db.query("SELECT hash, bytes FROM offline_assets WHERE bytes > 0") { row in
+                let hash = row.text(0)
+                let bytes = row.int(1)
+                if !hash.isEmpty, bytes > 0 {
+                    map[hash] = bytes
+                }
+            }
+            return map
+        }
+    }
+
     /// 整体替换相册快照（支持 `album` / `rev` 离线读）。
     public func replaceAlbums(_ albums: [OfflineAlbumSnapshot], rev: Int64? = nil) throws {
         try lock.withLock {

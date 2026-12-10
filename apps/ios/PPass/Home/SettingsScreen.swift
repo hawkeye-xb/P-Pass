@@ -10,6 +10,7 @@ struct SettingsScreen: View {
     @State private var asking = false
     @State private var askingLanguage = false
     @State private var showFilePicker = false
+    @State private var showCleanupSheet = false
     @State private var cacheToast: String?
 
     enum Route: CaseIterable, Hashable { case bucket, storage, diagnostics, more, about }
@@ -18,6 +19,7 @@ struct SettingsScreen: View {
         NavigationStack(path: $app.settingsPath) {
             List {
                 HeroCard()
+                safeCleanupEntrySection
                 if let n = app.backgroundNotice {
                     Section {
                         NoticeRow(text: n.body,
@@ -65,9 +67,15 @@ struct SettingsScreen: View {
             .ppList()
             .ppCardSpacing()
             .ppToast($cacheToast)
-            .onAppear { app.refreshCacheBytes() }
+            .onAppear {
+                app.refreshCacheBytes()
+                app.refreshSafeCleanupSummary()
+            }
             .sheet(isPresented: $showFilePicker) {
                 SingleTransferFilePicker { items in app.pickedChosen(items) }
+            }
+            .sheet(isPresented: $showCleanupSheet) {
+                SafeCleanupSheet(scope: .allInBackupScope, scopeTitle: L.s("ios_cleanup_nav_title"))
             }
             .toolbar(.hidden, for: .navigationBar)
             .alert(cancelSnapshot.map { L.p("cancel_remaining_confirm_title", $0.count) } ?? "",
@@ -110,6 +118,114 @@ struct SettingsScreen: View {
         case .diagnostics: DiagnosticsScreen()
         case .more: moreScreen
         case .about: AboutScreen()
+        }
+    }
+
+    @ViewBuilder private var safeCleanupEntrySection: some View {
+        switch app.safeCleanupEntryState {
+        case .hidden:
+            EmptyView()
+        case .enabled(let estimatedBytes):
+            Section {
+                Button {
+                    showCleanupSheet = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "sparkles")
+                            .font(PPFont.cardTitle)
+                            .foregroundStyle(PPColor.ink)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L.s("ios_cleanup_entry_title"))
+                                .font(PPFont.cardBody)
+                                .foregroundStyle(PPColor.ink)
+                            Text(L.f("ios_cleanup_entry_estimate", SafeCleanupFormat.bytesText(estimatedBytes)))
+                                .font(PPFont.footnote)
+                                .foregroundStyle(PPColor.ink40)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(PPFont.footnote)
+                            .foregroundStyle(PPColor.ink40)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("safeCleanupSettingsEntry")
+            }
+            .ppTinted(PPUI.Surface.settingsCard)
+        case .disabledPendingCapability(let estimatedBytes):
+            Section {
+                Button {
+                    app.refreshSafeCleanupSummary()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(PPFont.cardTitle)
+                            .foregroundStyle(PPColor.ink40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L.s("ios_cleanup_entry_title"))
+                                .font(PPFont.cardBody)
+                                .foregroundStyle(PPColor.ink40)
+                            Text(
+                                estimatedBytes > 0
+                                    ? "\(L.s("ios_cleanup_pending_capability_hint")) · \(L.f("ios_cleanup_entry_estimate", SafeCleanupFormat.bytesText(estimatedBytes)))"
+                                    : L.s("ios_cleanup_pending_capability_hint")
+                            )
+                            .font(PPFont.footnote)
+                            .foregroundStyle(PPColor.ink40)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("safeCleanupSettingsPendingHint")
+            }
+            .ppTinted(PPUI.Surface.settingsCard)
+        case .disabledUpgradeDesktop:
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.up.circle")
+                        .font(PPFont.cardTitle)
+                        .foregroundStyle(PPColor.ink40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L.s("ios_cleanup_entry_title"))
+                            .font(PPFont.cardBody)
+                            .foregroundStyle(PPColor.ink40)
+                        Text(L.s("ios_cleanup_upgrade_desktop_hint"))
+                            .font(PPFont.footnote)
+                            .foregroundStyle(PPColor.ink40)
+                    }
+                }
+                .padding(.vertical, 4)
+                .accessibilityIdentifier("safeCleanupSettingsUpgradeHint")
+            }
+            .ppTinted(PPUI.Surface.settingsCard)
+        case .disabledOffline(let estimatedBytes):
+            Section {
+                HStack(spacing: 12) {
+                    Image(systemName: "wifi.slash")
+                        .font(PPFont.cardTitle)
+                        .foregroundStyle(PPColor.ink40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L.s("ios_cleanup_entry_title"))
+                            .font(PPFont.cardBody)
+                            .foregroundStyle(PPColor.ink40)
+                        Text(
+                            estimatedBytes > 0
+                                ? "\(L.s("ios_cleanup_offline_hint")) · \(L.f("ios_cleanup_entry_estimate", SafeCleanupFormat.bytesText(estimatedBytes)))"
+                                : L.s("ios_cleanup_offline_hint")
+                        )
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink40)
+                    }
+                }
+                .padding(.vertical, 4)
+                .accessibilityIdentifier("safeCleanupSettingsOfflineHint")
+            }
+            .ppTinted(PPUI.Surface.settingsCard)
         }
     }
 
