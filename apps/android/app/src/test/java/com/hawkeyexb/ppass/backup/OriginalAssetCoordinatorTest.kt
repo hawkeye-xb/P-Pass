@@ -19,11 +19,18 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -100,7 +107,7 @@ class OriginalAssetCoordinatorTest {
         val localLibrary = DefaultLocalLibraryPort(
             savedStore = savedStore,
             localOriginals = localOriginals,
-            verifySavedUri = { uri, _ -> uri in validGalleryUris },
+            verifySavedUri = { uri, _, _ -> uri in validGalleryUris },
             findSavedByDisplayName = { null },
             copyUriToFile = { uri, dest ->
                 val bytes = gallerySavedCopies[uri] ?: return@DefaultLocalLibraryPort false
@@ -184,7 +191,7 @@ class OriginalAssetCoordinatorTest {
             freeSpaceBytes = env.getSimFree,
             shareRootDir = { env.shareDir },
             coordinatorScope = backgroundScope,
-            verifySavedReadable = { uri, _ -> uri in env.validGalleryUris },
+            verifySavedReadable = { _, uri, _ -> uri in env.validGalleryUris },
         )
 
         // 1) 并发触发 View + Save + Share，底层远端下载恒为 1
@@ -373,7 +380,7 @@ class OriginalAssetCoordinatorTest {
             freeSpaceBytes = env.getSimFree,
             shareRootDir = { env.shareDir },
             coordinatorScope = backgroundScope,
-            verifySavedReadable = { uri, _ -> uri in env.validGalleryUris },
+            verifySavedReadable = { _, uri, _ -> uri in env.validGalleryUris },
         )
         assertEquals(
             OriginalAcquireResult.Failed(OriginalFailureReason.COMPUTER_OFFLINE),
@@ -665,5 +672,292 @@ class OriginalAssetCoordinatorTest {
         assertNull("桶 3 应次之被回收", env.cache.getFileIfPresent(CacheBucket.VIDEO_SEGMENT, "evict-video.mp4"))
         assertNotNull("空间够用后不得继续误伤桶 2 预览", env.cache.getFileIfPresent(CacheBucket.PREVIEW_1440, "keep-preview.jpg"))
         assertNotNull("空间够用后不得继续误伤桶 1 缩略图", env.cache.getFileIfPresent(CacheBucket.THUMB_256, "keep-thumb.jpg"))
+    }
+
+    @Test
+    fun oversizedSlotCleanedUpAfterBackgroundSaveFinishesWhenViewerAlreadyReleasedLease() = runTest {
+        val env = buildTestEnvironment(
+            quota = ThreeBucketQuota(
+                totalBytes = 10_000L,
+                thumb256Bytes = 3_500L,
+                preview1440Bytes = 2_500L,
+                videoSegmentBytes = 2_000L,
+                originalsBytes = 2_000L,
+            ),
+        )
+        val payload = jpegPayload(4_000, seed = 41) // > 2000B 桶 4 上限 -> 走巨图槽
+        val hash = blake3Hex(payload)
+        val asset = AssetMeta(hash = hash, mediaType = "photo", bytes = payload.size.toLong())
+
+        val saveStarted = CompletableDeferred<Unit>()
+        val saveGate = CompletableDeferred<Unit>()
+        val coord = OriginalAssetCoordinator(
+            localLibrary = env.localLibrary,
+            cache = env.cache,
+            remotePort = object : RemoteBlobPort {
+                override fun isComputerOnline(): Boolean = true
+                override suspend fun downloadOriginal(
+                    hash: String,
+                    dest: File,
+                    declaredBytes: Long,
+                    onProgress: (Long, Long) -> Unit,
+                ): Long {
+                    dest.writeBytes(payload)
+                    onProgress(payload.size.toLong(), declaredBytes)
+                    return payload.size.toLong()
+                }
+            },
+            saveFileToGallery = { _, a ->
+                saveStarted.complete(Unit)
+                saveGate.await()
+                val uriStr = "content://media/external/images/media/${a.hash.take(6)}"
+                env.validGalleryUris.add(uriStr)
+                SaveResult(fakeUri(uriStr), alreadyExisted = false)
+            },
+            saveUriToGallery = { u, _ -> SaveResult(fakeUri(u), alreadyExisted = true) },
+            freeSpaceBytes = env.getSimFree,
+            shareRootDir = { env.shareDir },
+            coordinatorScope = backgroundScope,
+            verifySavedReadable = { _, uri, _ -> uri in env.validGalleryUris },
+            ioDispatcher = Dispatchers.Unconfined,
+        )
+
+        val viewRes = coord.ensureOriginalForView(asset) as OriginalAcquireResult.Ready
+        assertTrue(viewRes.isOversizedSlot)
+        val slotFile = File(viewRes.filePath)
+        assertTrue(slotFile.isFile)
+        coord.acquireLease(hash)
+
+        val saveJob = async { coord.saveOriginalToGallery(asset) }
+        saveStarted.await()
+        // 用户在保存完成前退出查看器释放看图器租约：此时 save 仍持有 lease，之后 save 在 finalize 中从 activeSaveJobs 退出
+        coord.releaseLease(hash)
+        runCurrent()
+        assertTrue("保存期间巨图槽文件仍在保护", slotFile.isFile)
+
+        saveGate.complete(Unit)
+        assertTrue(saveJob.await() is SaveOriginalResult.Saved)
+        assertFalse("保存退出 activeSaveJobs 后无人引用的巨图槽必须立即被清理", slotFile.exists())
+        assertEquals(
+            "session-oversized-* 目录必须清零不留占盘",
+            emptyList<String>(),
+            env.shareDir.listFiles()?.filter { it.name.startsWith("session-oversized-") }.orEmpty().map { it.name },
+        )
+    }
+
+    @Test
+    fun mirroredAlbumZeroBytesEntriesSaveAndShareWithDeclaredResolutionAndFallback() = runTest {
+        val env = buildTestEnvironment()
+        val payloadA = jpegPayload(1200, seed = 51)
+        val hashA = blake3Hex(payloadA)
+        val payloadB = jpegPayload(900, seed = 52)
+        val hashB = blake3Hex(payloadB)
+
+        val coord = OriginalAssetCoordinator(
+            localLibrary = env.localLibrary,
+            cache = env.cache,
+            remotePort = object : RemoteBlobPort {
+                override fun isComputerOnline(): Boolean = true
+                override suspend fun downloadOriginal(
+                    hash: String,
+                    dest: File,
+                    declaredBytes: Long,
+                    onProgress: (Long, Long) -> Unit,
+                ): Long {
+                    val data = if (hash == hashA) payloadA else payloadB
+                    dest.writeBytes(data)
+                    onProgress(data.size.toLong(), declaredBytes)
+                    return data.size.toLong()
+                }
+            },
+            saveFileToGallery = { _, a -> SaveResult(fakeUri("content://gallery/${a.hash.take(6)}"), false) },
+            saveUriToGallery = { u, _ -> SaveResult(fakeUri(u), true) },
+            freeSpaceBytes = env.getSimFree,
+            shareRootDir = { env.shareDir },
+            coordinatorScope = backgroundScope,
+            resolveDeclaredBytes = { a -> if (a.hash == hashA) payloadA.size.toLong() else null },
+        )
+
+        // 1) hashA 补齐权威字节数；hashB 补齐失败仍允许未知长度安全下载并走 BLAKE3 校验
+        val staging = File(env.shareDir, "mirror-batch").apply { mkdirs() }
+        val fileA = coord.downloadToIsolatedStaging(
+            asset = AssetMeta(hash = hashA, mediaType = "image/jpeg", bytes = 0L),
+            dest = File(staging, "a.jpg"),
+            isForSave = true,
+        )
+        assertEquals(payloadA.size.toLong(), fileA.length())
+
+        val fileB = coord.downloadToIsolatedStaging(
+            asset = AssetMeta(hash = hashB, mediaType = "image/jpeg", bytes = 0L),
+            dest = File(staging, "b.jpg"),
+            isForSave = true,
+        )
+        assertEquals(payloadB.size.toLong(), fileB.length())
+
+        // 2) 单张查看/分享未知长度条目也可成功（进 session-oversized 槽且过 BLAKE3）
+        val viewB = coord.ensureOriginalForView(AssetMeta(hash = hashB, mediaType = "image/jpeg", bytes = 0L))
+        assertTrue(viewB is OriginalAcquireResult.Ready && viewB.isOversizedSlot)
+        val shareB = coord.prepareSingleShare(AssetMeta(hash = hashB, mediaType = "image/jpeg", bytes = 0L))
+        assertTrue(shareB is SingleShareResult.TempFile)
+
+        // 3) 若内容 BLAKE3 与 hash 不符，即使 bytes==0L 也必须严格拦截
+        var badFailed = false
+        try {
+            coord.downloadToIsolatedStaging(
+                asset = AssetMeta(hash = "cc".repeat(32), mediaType = "image/jpeg", bytes = 0L),
+                dest = File(staging, "bad.jpg"),
+            )
+        } catch (_: OriginalFetchFailureException) {
+            badFailed = true
+        }
+        assertTrue(badFailed)
+    }
+
+    @Test
+    fun isolatedStagingAndOversizedReclaimNeverEvictsThumb256OrPreview1440() = runTest {
+        val env = buildTestEnvironment(
+            quota = ThreeBucketQuota(
+                totalBytes = 10_000L,
+                thumb256Bytes = 3_500L,
+                preview1440Bytes = 2_500L,
+                videoSegmentBytes = 2_000L,
+                originalsBytes = 2_000L,
+            ),
+        )
+        env.cache.putBytes(CacheBucket.THUMB_256, "keep-thumb.jpg", ByteArray(400) { 1 })
+        env.cache.putBytes(CacheBucket.PREVIEW_1440, "keep-preview.jpg", ByteArray(400) { 2 })
+        env.cache.putBytes(CacheBucket.VIDEO_SEGMENT, "evict-vid.mp4", ByteArray(400) { 3 })
+        env.cache.putBytes(CacheBucket.ORIGINALS, "${"33".repeat(32)}.jpg", ByteArray(400) { 4 })
+        // 写入基线缓存后再进入极低可用空间，即便清空全部四桶仍不足 32 MiB 余量
+        env.setSimFree(1L * CACHE_MIB)
+
+        val coord = OriginalAssetCoordinator(
+            localLibrary = env.localLibrary,
+            cache = env.cache,
+            remotePort = object : RemoteBlobPort {
+                override fun isComputerOnline(): Boolean = true
+                override suspend fun downloadOriginal(hash: String, dest: File, declaredBytes: Long, onProgress: (Long, Long) -> Unit): Long =
+                    error("should fail headroom")
+            },
+            saveFileToGallery = { _, _ -> error("unused") },
+            saveUriToGallery = { _, _ -> error("unused") },
+            freeSpaceBytes = env.getSimFree,
+            shareRootDir = { env.shareDir },
+            coordinatorScope = backgroundScope,
+        )
+
+        // 批量暂存拒绝时只能回收桶 4/3，绝不可触碰桶 1/2
+        var stagingThrew = false
+        try {
+            coord.downloadToIsolatedStaging(
+                asset = AssetMeta(hash = "44".repeat(32), mediaType = "photo", bytes = 1000L),
+                dest = File(env.shareDir, "low-space.jpg"),
+            )
+        } catch (e: OriginalFetchFailureException) {
+            stagingThrew = e.reason == OriginalFailureReason.STORAGE_LOW_FOR_VIEW
+        }
+        assertTrue(stagingThrew)
+        assertNull(env.cache.getFileIfPresent(CacheBucket.ORIGINALS, "${"33".repeat(32)}.jpg"))
+        assertNull(env.cache.getFileIfPresent(CacheBucket.VIDEO_SEGMENT, "evict-vid.mp4"))
+        assertNotNull(env.cache.getFileIfPresent(CacheBucket.PREVIEW_1440, "keep-preview.jpg"))
+        assertNotNull(env.cache.getFileIfPresent(CacheBucket.THUMB_256, "keep-thumb.jpg"))
+
+        // 巨图单张拉取空间不足同样不得碰桶 1/2
+        val oversizedRes = coord.ensureOriginalForView(AssetMeta(hash = "55".repeat(32), mediaType = "photo", bytes = 5000L))
+        assertEquals(OriginalAcquireResult.Failed(OriginalFailureReason.STORAGE_LOW_FOR_VIEW), oversizedRes)
+        assertNotNull(env.cache.getFileIfPresent(CacheBucket.PREVIEW_1440, "keep-preview.jpg"))
+        assertNotNull(env.cache.getFileIfPresent(CacheBucket.THUMB_256, "keep-thumb.jpg"))
+    }
+
+    @Test
+    fun prepareSingleShareRunsOnIoDispatcherUnderLeaseAndCancelAllDrainsInFlightWriter() = runBlocking {
+        val env = buildTestEnvironment()
+        val payload = jpegPayload(1024, seed = 61)
+        val hash = blake3Hex(payload)
+        val asset = AssetMeta(hash = hash, mediaType = "photo", bytes = payload.size.toLong())
+        env.cache.putBytes(CacheBucket.ORIGINALS, "$hash.jpg", payload)
+
+        // 1) prepareSingleShare 切换到 ioDispatcher 执行准备并在完成后释放 lease
+        val ioDispatches = AtomicInteger(0)
+        val trackingIoDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                ioDispatches.incrementAndGet()
+                Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        val coord = OriginalAssetCoordinator(
+            localLibrary = env.localLibrary,
+            cache = env.cache,
+            remotePort = object : RemoteBlobPort {
+                override fun isComputerOnline(): Boolean = true
+                override suspend fun downloadOriginal(hash: String, dest: File, declaredBytes: Long, onProgress: (Long, Long) -> Unit): Long =
+                    error("should hit bucket 4")
+            },
+            saveFileToGallery = { _, _ -> error("unused") },
+            saveUriToGallery = { _, _ -> error("unused") },
+            freeSpaceBytes = env.getSimFree,
+            shareRootDir = { env.shareDir },
+            ioDispatcher = trackingIoDispatcher,
+            log = {},
+        )
+        val res = coord.prepareSingleShare(asset)
+        assertTrue(res is SingleShareResult.TempFile)
+        assertTrue("单张分享文件准备必须切到 ioDispatcher", ioDispatches.get() >= 1)
+        assertEquals(0, coord.activeLeaseCount(hash))
+        assertEquals(payload.size.toLong(), File((res as SingleShareResult.TempFile).filePath).length())
+
+        // 2) content:// L1 图库 URI 直接返回 DirectUri，不走 ioDispatcher 复制
+        val contentHash = "77".repeat(32)
+        env.validGalleryUris.add("content://media/external/images/media/777")
+        env.localLibrary.recordSavedToGallery(contentHash, "content://media/external/images/media/777", 1024L)
+        val beforeContentDispatches = ioDispatches.get()
+        val contentRes = coord.prepareSingleShare(AssetMeta(hash = contentHash, mediaType = "photo", bytes = 1024L))
+        assertEquals(SingleShareResult.DirectUri("content://media/external/images/media/777"), contentRes)
+        assertEquals(beforeContentDispatches, ioDispatches.get())
+
+        // 3) cancelAll 先关闭新入口并等待在途写入退出后再返回
+        val hash2 = "66".repeat(32)
+        val asset2 = AssetMeta(hash = hash2, mediaType = "photo", bytes = 2048L)
+        val writerEntered = CompletableDeferred<Unit>()
+        val writerExited = AtomicInteger(0)
+        val coordScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val coord2 = OriginalAssetCoordinator(
+            localLibrary = env.localLibrary,
+            cache = env.cache,
+            remotePort = object : RemoteBlobPort {
+                override fun isComputerOnline(): Boolean = true
+                override suspend fun downloadOriginal(hash: String, dest: File, declaredBytes: Long, onProgress: (Long, Long) -> Unit): Long {
+                    writerEntered.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            // 模拟磁盘流关闭收尾延迟，cancelAll 必须等此 finally 跑完后才返回
+                            delay(30L)
+                            writerExited.incrementAndGet()
+                        }
+                    }
+                }
+            },
+            saveFileToGallery = { _, _ -> error("unused") },
+            saveUriToGallery = { _, _ -> error("unused") },
+            freeSpaceBytes = env.getSimFree,
+            shareRootDir = { env.shareDir },
+            coordinatorScope = coordScope,
+            ioDispatcher = trackingIoDispatcher,
+            log = {},
+        )
+        val dlJob = launch(Dispatchers.Default) {
+            coord2.ensureOriginalForView(asset2)
+        }
+        writerEntered.await()
+        coord2.cancelAll()
+        assertEquals("cancelAll 返回时在途写入协程必须已完全退出", 1, writerExited.get())
+        assertEquals(
+            "关闭后发起新任务必须直接拒绝",
+            OriginalAcquireResult.Failed(OriginalFailureReason.FAILED),
+            coord2.ensureOriginalForView(asset2),
+        )
+        dlJob.cancel()
     }
 }

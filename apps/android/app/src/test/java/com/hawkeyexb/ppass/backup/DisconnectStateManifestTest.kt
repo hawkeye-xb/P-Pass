@@ -442,4 +442,35 @@ class DisconnectStateManifestTest {
         val inits = members().filter { it.first == "<init>" }.map { it.second }
         ClassInfo(thisName, superName, inits, utf8.filterNotNull().toSet())
     }
+
+    @Test
+    fun runDisconnectCleanupStepsStopsOriginalServicesFirstAndIsolatesManifestFailure() {
+        val log = mutableListOf<String>()
+        var capturedError: Throwable? = null
+        try {
+            runDisconnectCleanupSteps(
+                stopOriginalServices = { log += "original_services" },
+                applyManifest = {
+                    log += "manifest_start"
+                    throw IllegalStateException("AUTO_BACKUP_PREFS write failed")
+                },
+                discardPickedUploads = { log += "picked_uploads" },
+                clearOfflineIndex = { log += "offline_index" },
+                onStepFailure = { step, _ -> log += "failed:$step" },
+            )
+        } catch (t: Throwable) {
+            capturedError = t
+        }
+        assertTrue(capturedError is IllegalStateException)
+        assertEquals(
+            listOf(
+                "original_services",
+                "manifest_start",
+                "failed:disconnect_manifest",
+                "picked_uploads",
+                "offline_index",
+            ),
+            log,
+        )
+    }
 }

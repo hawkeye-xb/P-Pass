@@ -43,6 +43,12 @@ enum class CacheBucket(
             PREVIEW_1440,
             THUMB_256,
         )
+
+        /** 隔离操作（批量暂存/分享、超大单图）允许回收的桶范围：仅限桶 4 → 桶 3，绝不触及桶 2 预览与桶 1 缩略图（INV-2）。 */
+        val ISOLATED_RECLAIM_ORDER: List<CacheBucket> = listOf(
+            ORIGINALS,
+            VIDEO_SEGMENT,
+        )
     }
 }
 
@@ -291,13 +297,16 @@ class ThreeBucketCache(
         evictForLowSpaceIfNeeded(extraNeededBytes)
     }
 
-    /** 按跨桶优先级（桶 4 → 桶 3 → 桶 2 → 桶 1）回收至少 [targetFreeBytes] 空间（跳过受保护条目）。 */
-    fun reclaimBytes(targetFreeBytes: Long): Long = synchronized(lock) {
+    /** 按指定桶优先级回收至少 [targetFreeBytes] 空间（跳过受保护条目）；默认按全四桶 `4 → 3 → 2 → 1`。 */
+    fun reclaimBytes(
+        targetFreeBytes: Long,
+        allowedBuckets: List<CacheBucket> = CacheBucket.LOW_SPACE_EVICTION_ORDER,
+    ): Long = synchronized(lock) {
         if (targetFreeBytes <= 0L) return 0L
-        evictAcrossBuckets(targetFreeBytes)
+        evictAcrossBuckets(targetFreeBytes, allowedBuckets = allowedBuckets)
     }
 
-    /** 清扫指定桶内残余的 `.inflight-*.part` / `.part` / `.tmp` 暂存文件。 */
+    /** 清扫指定桶内残余的 `.inflight-*.part` / `.part` / `.tmp` 暂存文件以及 `.fetch` 原生下载暂存目录。 */
     fun sweepInflightTempFiles(bucket: CacheBucket): Int = synchronized(lock) {
         val dir = bucketDir(bucket)
         if (!dir.isDirectory) return 0
@@ -306,6 +315,8 @@ class ThreeBucketCache(
             val name = child.name
             if (child.isFile && (name.endsWith(".part") || name.endsWith(".tmp"))) {
                 if (child.delete()) removed++
+            } else if (child.isDirectory && name == ".fetch") {
+                if (child.deleteRecursively()) removed++
             }
         }
         removed
@@ -374,11 +385,15 @@ class ThreeBucketCache(
         return evictAcrossBuckets(deficit, protectedFile)
     }
 
-    private fun evictAcrossBuckets(targetFreeBytes: Long, protectedFile: File? = null): Long {
+    private fun evictAcrossBuckets(
+        targetFreeBytes: Long,
+        protectedFile: File? = null,
+        allowedBuckets: List<CacheBucket> = CacheBucket.LOW_SPACE_EVICTION_ORDER,
+    ): Long {
         if (targetFreeBytes <= 0L) return 0L
         var freed = 0L
         val protectedPath = protectedFile?.let { runCatching { it.canonicalPath }.getOrNull() }
-        for (bucket in CacheBucket.LOW_SPACE_EVICTION_ORDER) {
+        for (bucket in allowedBuckets) {
             if (freed >= targetFreeBytes) break
             for (entry in sortedOldestFirst(bucket)) {
                 if (freed >= targetFreeBytes) break

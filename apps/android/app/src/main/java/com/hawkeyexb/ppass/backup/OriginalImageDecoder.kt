@@ -12,6 +12,14 @@ import com.hawkeyexb.ppass.ui.OriginalHandle
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.coroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 internal const val ORIGINAL_BASE_MAX_EDGE_PX: Int = 2048
 internal const val MAX_DECODED_BITMAP_BYTES: Long = 16L * 1024L * 1024L
@@ -432,4 +440,37 @@ internal fun rotateBitmapIfNeeded(bitmap: Bitmap, rotationDegrees: Int): Bitmap 
         bitmap.recycle()
     }
     return rotated
+}
+
+/**
+ * 取消安全的所有权交接加载器：
+ * 创建方在 `withContext(ioDispatcher)` 内先把资源写入原子引用；即便在切换回调用方调度器的窗口期被取消，
+ * `finally` 也会在 `NonCancellable` 下回收未交接资源，消除 Bitmap / FileDescriptor 泄漏窗口。
+ */
+internal suspend fun <R : Any> loadAndAttachResourceSafely(
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    create: suspend () -> R?,
+    onAttach: (R) -> Unit,
+    onDispose: (R) -> Unit,
+): R? {
+    val unowned = AtomicReference<R?>(null)
+    try {
+        withContext(ioDispatcher) {
+            val resource = create()
+            if (resource != null) {
+                unowned.set(resource)
+            }
+        }
+        coroutineContext.ensureActive()
+        val resource = unowned.getAndSet(null) ?: return null
+        onAttach(resource)
+        return resource
+    } finally {
+        val orphan = unowned.getAndSet(null)
+        if (orphan != null) {
+            withContext(NonCancellable + ioDispatcher) {
+                runCatching { onDispose(orphan) }
+            }
+        }
+    }
 }

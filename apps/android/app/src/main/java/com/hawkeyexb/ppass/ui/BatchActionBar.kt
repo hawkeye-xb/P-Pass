@@ -434,8 +434,9 @@ internal suspend fun executeBatchSave(
                                     val tempFile = File(stagingDir, "save-$index-${asset.hash.take(16)}-${System.nanoTime()}")
                                     try {
                                         val fetched = fetchToTemp(asset, isMine, tempFile)
-                                        val res = saveFile(fetched, asset)
-                                        runPostSaveCallbackSafely(asset, res, onSavedToGallery)
+                                        val effectiveAsset = if (asset.bytes > 0L) asset else asset.copy(bytes = fetched.length())
+                                        val res = saveFile(fetched, effectiveAsset)
+                                        runPostSaveCallbackSafely(effectiveAsset, res, onSavedToGallery)
                                         res.toBatchOutcome()
                                     } finally {
                                         runCatching { tempFile.delete() }
@@ -569,6 +570,7 @@ internal suspend fun runBatchSaveToGallery(
                     asset = asset,
                     dest = dest,
                     requiredFreeBytes = requiredFreeBytesForSave(asset.bytes),
+                    isForSave = true,
                 )
             } else {
                 localMedia.fetchOriginal(asset, isMine, dest)

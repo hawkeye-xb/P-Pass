@@ -383,10 +383,15 @@ class ThreeBucketCacheTest {
         val fileA = cache.putBytes(CacheBucket.ORIGINALS, "${hashA}.jpg", ByteArray(60) { 1 })!!
         val fileB = cache.putBytes(CacheBucket.ORIGINALS, "${hashB}.heic", ByteArray(80) { 2 })!!
         val part = File(cache.bucketDir(CacheBucket.ORIGINALS), ".inflight-dead.part").apply { writeText("partial") }
+        val nativeFetchDir = File(cache.bucketDir(CacheBucket.ORIGINALS), ".fetch/fetch-1").apply {
+            mkdirs()
+            File(this, "chunk.tmp").writeText("native-fetch")
+        }
 
         assertEquals(fileA.absolutePath, cache.findByPrefix(CacheBucket.ORIGINALS, "$hashA.")?.absolutePath)
-        assertEquals(1, cache.sweepInflightTempFiles(CacheBucket.ORIGINALS))
+        assertEquals(2, cache.sweepInflightTempFiles(CacheBucket.ORIGINALS))
         assertFalse(part.exists())
+        assertFalse("冷启动 sweepInflightTempFiles 必须清扫桶 4 遗留 .fetch 目录", nativeFetchDir.parentFile.exists())
         assertEquals(140L, cache.bucketUsageBytes(CacheBucket.ORIGINALS))
 
         // 受保护期间 removeByPrefixIfUnprotected 不得删；解除保护后立即清除
@@ -400,5 +405,33 @@ class ThreeBucketCacheTest {
         // reclaimBytes 按 4->3->2->1 回收
         assertEquals(80L, cache.reclaimBytes(50L))
         assertFalse(fileB.exists())
+    }
+
+    @Test
+    fun reclaimBytesWithIsolatedOrderNeverTouchesThumb256OrPreview1440() {
+        val root = tmp.newFolder("cache-isolated-reclaim")
+        val quota = ThreeBucketQuota(
+            totalBytes = 10_000L,
+            thumb256Bytes = 3_500L,
+            preview1440Bytes = 2_500L,
+            videoSegmentBytes = 2_000L,
+            originalsBytes = 2_000L,
+        )
+        val cache = ThreeBucketCache(
+            cacheRoot = root,
+            quota = quota,
+            freeSpaceBytes = { 10L * CACHE_LOW_SPACE_THRESHOLD_BYTES },
+        )
+        cache.putBytes(CacheBucket.THUMB_256, "t.jpg", ByteArray(200) { 1 })
+        cache.putBytes(CacheBucket.PREVIEW_1440, "p.jpg", ByteArray(200) { 2 })
+        cache.putBytes(CacheBucket.VIDEO_SEGMENT, "v.mp4", ByteArray(150) { 3 })
+        cache.putBytes(CacheBucket.ORIGINALS, "${"11".repeat(32)}.jpg", ByteArray(100) { 4 })
+
+        val freed = cache.reclaimBytes(500L, CacheBucket.ISOLATED_RECLAIM_ORDER)
+        assertEquals(250L, freed)
+        assertNull(cache.getFileIfPresent(CacheBucket.ORIGINALS, "${"11".repeat(32)}.jpg"))
+        assertNull(cache.getFileIfPresent(CacheBucket.VIDEO_SEGMENT, "v.mp4"))
+        assertNotNull("隔离回收绝不可删除桶 2 预览", cache.getFileIfPresent(CacheBucket.PREVIEW_1440, "p.jpg"))
+        assertNotNull("隔离回收绝不可删除桶 1 缩略图", cache.getFileIfPresent(CacheBucket.THUMB_256, "t.jpg"))
     }
 }

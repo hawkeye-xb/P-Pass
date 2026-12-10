@@ -344,6 +344,38 @@ fun applyDisconnectManifest(
     firstError?.let { throw it }
 }
 
+/**
+ * 断开本地配对的多步骤编排器：
+ * 1. 先独立停掉原图服务（关闭新任务入口、等待在途写入退出、清空进程内图库账本），绝不依赖清单写入成功；
+ * 2. 再执行断开清理清单（此时桶 4 / share 目录不再有在途写入竞争重建）；
+ * 3. 接着独立清理手选队列与离线索引，任意单步异常都不短路其余清理步骤。
+ */
+internal fun runDisconnectCleanupSteps(
+    stopOriginalServices: () -> Unit,
+    applyManifest: () -> Unit,
+    discardPickedUploads: () -> Unit,
+    clearOfflineIndex: () -> Unit,
+    onStepFailure: (step: String, error: Throwable) -> Unit = { _, _ -> },
+) {
+    val steps = listOf(
+        "original_services" to stopOriginalServices,
+        "disconnect_manifest" to applyManifest,
+        "picked_uploads" to discardPickedUploads,
+        "offline_index" to clearOfflineIndex,
+    )
+    var firstError: Exception? = null
+    for ((name, action) in steps) {
+        try {
+            action()
+        } catch (t: Throwable) {
+            onStepFailure(name, t)
+            val err = t as? Exception ?: RuntimeException("$name cleanup failed", t)
+            if (firstError == null) firstError = err else firstError.addSuppressed(err)
+        }
+    }
+    firstError?.let { throw it }
+}
+
 private fun applyDisconnectRow(filesDir: File, cacheDir: File, runtime: DisconnectRuntime, state: DisconnectState) {
     when (state.disposition) {
         DisconnectDisposition.KEEP, DisconnectDisposition.RETIRED -> Unit

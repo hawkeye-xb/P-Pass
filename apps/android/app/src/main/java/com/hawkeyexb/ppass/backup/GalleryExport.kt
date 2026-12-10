@@ -26,6 +26,42 @@ internal data class SavedGalleryMatch(
     val bytes: Long,
 )
 
+internal data class GalleryFileVersionKey(
+    val uriString: String,
+    val sizeBytes: Long,
+    val versionToken: String,
+)
+
+/**
+ * 线程安全的有界版本化 BLAKE3 校验缓存：
+ * 以 `(uri, size, dateModified/generationModified)` 为键，文件元数据与版本未变时复用既有哈希，避免翻页重复全文件哈希；
+ * 一旦系统相册内修改元数据/内容导致大小、修改时间或代次变化即自动失配重算。
+ */
+internal class VerifiedGalleryHashCache(
+    private val maxEntries: Int = 512,
+) {
+    private val map = object : LinkedHashMap<GalleryFileVersionKey, String>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<GalleryFileVersionKey, String>?): Boolean =
+            size > maxEntries
+    }
+
+    @Synchronized
+    fun get(key: GalleryFileVersionKey): String? = map[key]
+
+    @Synchronized
+    fun put(key: GalleryFileVersionKey, blake3Hex: String) {
+        if (blake3Hex.isBlank()) return
+        map[key] = blake3Hex.lowercase()
+    }
+
+    @Synchronized
+    fun clear() {
+        map.clear()
+    }
+}
+
+internal val DefaultVerifiedGalleryHashCache = VerifiedGalleryHashCache()
+
 internal fun galleryExportDisplayNamePrefix(hash: String): String =
     "P-Pass-${hash.take(12)}."
 
@@ -105,25 +141,72 @@ internal suspend fun isAssetSavedInGallery(
         }.getOrDefault(false)
     }
 
+private data class GalleryRowProbe(
+    val size: Long,
+    val versionKey: GalleryFileVersionKey?,
+)
+
+private fun verifyCandidateContentHash(
+    expectedHash: String?,
+    versionKey: GalleryFileVersionKey?,
+    hashCache: VerifiedGalleryHashCache,
+    computeBlake3: () -> String?,
+): Boolean {
+    val wanted = expectedHash?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+    val cached = versionKey?.let { hashCache.get(it) }
+    if (cached != null) {
+        return cached.equals(wanted, ignoreCase = true)
+    }
+    val actual = runCatching { computeBlake3() }
+        .getOrNull()
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: return false
+    if (versionKey != null) {
+        hashCache.put(versionKey, actual)
+    }
+    return actual.equals(wanted, ignoreCase = true)
+}
+
 /**
  * 读时单条惰性验活：校验存回相册的精确 URI 仍存在、非 pending、非系统回收站（API 30+）、
- * 字节长度未遭篡改且本 App 实际可读。Android 10+ 写入 `Pictures/P-Pass` 的 owner URI 免全局权限可直读。
+ * 字节长度未遭篡改、本 App 实际可读，且内容 BLAKE3 与请求哈希一致（带版本化缓存防重复计算）。
  */
+@android.annotation.SuppressLint("InlinedApi")
 internal fun verifySavedGalleryUri(
     context: Context,
     uriString: String,
     expectedBytes: Long,
+    expectedHash: String? = null,
     sdkInt: Int = Build.VERSION.SDK_INT,
+    hashCache: VerifiedGalleryHashCache = DefaultVerifiedGalleryHashCache,
     parseUri: (String) -> Uri = Uri::parse,
     canOpen: (Uri) -> Boolean = { u ->
         context.contentResolver.openAssetFileDescriptor(u, "r")?.use { true } ?: false
+    },
+    computeUriBlake3: (Uri) -> String? = { u ->
+        context.contentResolver.openInputStream(u)?.buffered()?.use(::blake3Hex)
+    },
+    computeFileBlake3: (File) -> String? = { f ->
+        f.inputStream().buffered().use(::blake3Hex)
     },
 ): Boolean = runCatching {
     if (uriString.isBlank()) return@runCatching false
     if (uriString.startsWith("file://")) {
         val path = parseUri(uriString).path ?: uriString.removePrefix("file://")
         val f = File(path)
-        return@runCatching f.isFile && (expectedBytes <= 0L || f.length() == expectedBytes)
+        if (!f.isFile) return@runCatching false
+        val len = f.length()
+        if (expectedBytes > 0L && len != expectedBytes) return@runCatching false
+        val modified = f.lastModified()
+        val versionKey = if (modified > 0L) {
+            GalleryFileVersionKey(uriString, len, "file:$modified")
+        } else {
+            null
+        }
+        return@runCatching verifyCandidateContentHash(expectedHash, versionKey, hashCache) {
+            computeFileBlake3(f)
+        }
     }
     val uri = parseUri(uriString)
     val projection = when {
@@ -131,38 +214,71 @@ internal fun verifySavedGalleryUri(
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.IS_PENDING,
             MediaStore.MediaColumns.IS_TRASHED,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.GENERATION_MODIFIED,
         )
         sdkInt >= 29 -> arrayOf(
             MediaStore.MediaColumns.SIZE,
             MediaStore.MediaColumns.IS_PENDING,
+            MediaStore.MediaColumns.DATE_MODIFIED,
         )
-        else -> arrayOf(MediaStore.MediaColumns.SIZE)
+        else -> arrayOf(
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+        )
     }
-    val rowOk = context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
-        if (!c.moveToFirst()) return@use false
+    val rowProbe = context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+        if (!c.moveToFirst()) return@use null
         val size = c.getLong(0)
-        if (expectedBytes > 0L && size != expectedBytes) return@use false
-        if (sdkInt >= 29 && c.getInt(1) != 0) return@use false
-        if (sdkInt >= 30 && c.getInt(2) != 0) return@use false
-        true
-    } ?: false
-    rowOk && canOpen(uri)
+        if (expectedBytes > 0L && size != expectedBytes) return@use null
+        if (sdkInt >= 29 && c.getInt(1) != 0) return@use null
+        if (sdkInt >= 30 && c.getInt(2) != 0) return@use null
+        val dateMod = when {
+            sdkInt >= 30 && c.columnCount > 3 -> c.getLong(3)
+            sdkInt == 29 && c.columnCount > 2 -> c.getLong(2)
+            sdkInt < 29 && c.columnCount > 1 -> c.getLong(1)
+            else -> 0L
+        }
+        val genMod = if (sdkInt >= 30 && c.columnCount > 4) c.getLong(4) else 0L
+        val versionKey = if (dateMod > 0L || genMod > 0L) {
+            GalleryFileVersionKey(
+                uriString = uriString,
+                sizeBytes = size,
+                versionToken = if (sdkInt >= 30) "dm=$dateMod;gm=$genMod" else "dm=$dateMod",
+            )
+        } else {
+            null
+        }
+        GalleryRowProbe(size = size, versionKey = versionKey)
+    } ?: return@runCatching false
+    if (!canOpen(uri)) return@runCatching false
+    verifyCandidateContentHash(expectedHash, rowProbe.versionKey, hashCache) {
+        computeUriBlake3(uri)
+    }
 }.getOrDefault(false)
 
 /**
- * 未命中 `SavedToGalleryStore` 时的 `P-Pass-<hash前12位>.` 兜底查询，满足有效条件时返回可回填的匹配结果。
+ * 未命中 `SavedToGalleryStore` 时的 `P-Pass-<hash前12位>.` 兜底查询，满足有效条件且 BLAKE3 一致时返回可回填的匹配结果。
  */
+@android.annotation.SuppressLint("InlinedApi")
 internal fun findSavedGalleryUriByDisplayName(
     context: Context,
     asset: AssetMeta,
     sdkInt: Int = Build.VERSION.SDK_INT,
     collectionUri: Uri? = null,
+    hashCache: VerifiedGalleryHashCache = DefaultVerifiedGalleryHashCache,
     buildContentUri: (Uri, Long) -> String = { collection, id ->
         ContentUris.withAppendedId(collection, id).toString()
     },
     buildFileUri: (File) -> String = { file -> file.toURI().toString() },
     canOpen: (String) -> Boolean = { uriStr ->
         context.contentResolver.openAssetFileDescriptor(Uri.parse(uriStr), "r")?.use { true } ?: false
+    },
+    computeUriBlake3: (String) -> String? = { uriStr ->
+        context.contentResolver.openInputStream(Uri.parse(uriStr))?.buffered()?.use(::blake3Hex)
+    },
+    computeFileBlake3: (File) -> String? = { f ->
+        f.inputStream().buffered().use(::blake3Hex)
     },
 ): SavedGalleryMatch? = runCatching {
     val hashPrefix = asset.hash.take(12)
@@ -175,13 +291,25 @@ internal fun findSavedGalleryUriByDisplayName(
         } else {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
-        context.contentResolver.query(
-            collection,
+        val projection = if (sdkInt >= 30) {
             arrayOf(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.SIZE,
-            ),
+                MediaStore.MediaColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.GENERATION_MODIFIED,
+            )
+        } else {
+            arrayOf(
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED,
+            )
+        }
+        context.contentResolver.query(
+            collection,
+            projection,
             galleryMediaSelection(sdkInt = sdkInt, exactDisplayName = false),
             arrayOf("$namePrefix%"),
             null,
@@ -193,7 +321,23 @@ internal fun findSavedGalleryUriByDisplayName(
                 if (!displayName.startsWith(namePrefix)) continue
                 if (asset.bytes > 0L && rowSize != asset.bytes) continue
                 val uriStr = buildContentUri(collection, id)
-                if (canOpen(uriStr)) {
+                if (!canOpen(uriStr)) continue
+                val dateMod = if (c.columnCount > 3) c.getLong(3) else 0L
+                val genMod = if (sdkInt >= 30 && c.columnCount > 4) c.getLong(4) else 0L
+                val versionKey = if (dateMod > 0L || genMod > 0L) {
+                    GalleryFileVersionKey(
+                        uriString = uriStr,
+                        sizeBytes = rowSize,
+                        versionToken = if (sdkInt >= 30) "dm=$dateMod;gm=$genMod" else "dm=$dateMod",
+                    )
+                } else {
+                    null
+                }
+                if (
+                    verifyCandidateContentHash(asset.hash, versionKey, hashCache) {
+                        computeUriBlake3(uriStr)
+                    }
+                ) {
                     return@runCatching SavedGalleryMatch(
                         uri = uriStr,
                         bytes = if (rowSize > 0L) rowSize else asset.bytes,
@@ -215,15 +359,25 @@ internal fun findSavedGalleryUriByDisplayName(
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
             "P-Pass",
         )
-        val match = dir.listFiles()?.firstOrNull { file ->
-            file.isFile &&
-                file.name.startsWith(namePrefix) &&
-                (asset.bytes <= 0L || file.length() == asset.bytes)
-        } ?: return@runCatching null
-        SavedGalleryMatch(
-            uri = buildFileUri(match),
-            bytes = match.length(),
-        )
+        for (file in dir.listFiles().orEmpty()) {
+            if (!file.isFile || !file.name.startsWith(namePrefix)) continue
+            val len = file.length()
+            if (asset.bytes > 0L && len != asset.bytes) continue
+            val uriStr = buildFileUri(file)
+            val modified = file.lastModified()
+            val versionKey = if (modified > 0L) {
+                GalleryFileVersionKey(uriStr, len, "file:$modified")
+            } else {
+                null
+            }
+            if (verifyCandidateContentHash(asset.hash, versionKey, hashCache) { computeFileBlake3(file) }) {
+                return@runCatching SavedGalleryMatch(
+                    uri = uriStr,
+                    bytes = len,
+                )
+            }
+        }
+        null
     }
 }.getOrNull()
 

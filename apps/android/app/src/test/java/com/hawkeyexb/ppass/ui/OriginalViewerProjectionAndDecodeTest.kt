@@ -5,7 +5,14 @@ import com.hawkeyexb.ppass.backup.OriginalTextureLifecycle
 import com.hawkeyexb.ppass.backup.RegionDecodeSession
 import com.hawkeyexb.ppass.backup.computeBaseDecodePlan
 import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
+import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
 import com.hawkeyexb.ppass.backup.mapDisplayRectToRawSensorRect
+import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -189,5 +196,63 @@ class OriginalViewerProjectionAndDecodeTest {
         assertNull(page1.session)
         assertEquals(2, recycledCount)
         assertEquals(1, closedCount)
+    }
+
+    @Test
+    fun loadAndAttachResourceSafelyDisposesWhenCancelledBeforeMainThreadHandoff() = runBlocking {
+        var attachedCount = 0
+        var disposedCount = 0
+        val queue = java.util.concurrent.ConcurrentLinkedQueue<Runnable>()
+        val ioReturnedToCaller = CompletableDeferred<Unit>()
+        val initialStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val controlledMainDispatcher = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                queue.add(block)
+                if (initialStarted.get() && !ioReturnedToCaller.isCompleted) {
+                    ioReturnedToCaller.complete(Unit)
+                }
+            }
+        }
+        val scope = kotlinx.coroutines.CoroutineScope(controlledMainDispatcher + kotlinx.coroutines.Job())
+        val job = scope.launch(start = CoroutineStart.DEFAULT) {
+            loadAndAttachResourceSafely(
+                ioDispatcher = Dispatchers.IO,
+                create = { java.io.Closeable { disposedCount++ } },
+                onAttach = { attachedCount++ },
+                onDispose = { it.close() },
+            )
+        }
+        // 启动协程进入 withContext(Dispatchers.IO) 并等待 IO 结果派发回主线程队列的那一刻（取消窗口）
+        initialStarted.set(true)
+        queue.poll()!!.run()
+        ioReturnedToCaller.await()
+
+        // 在主线程接收前取消：finally 必须在 NonCancellable+IO 下主动关闭已创建的 Closeable，且不调用 onAttach
+        job.cancel()
+        while (!job.isCompleted) {
+            val next = queue.poll()
+            if (next != null) {
+                next.run()
+            } else {
+                kotlinx.coroutines.delay(5L)
+            }
+        }
+
+        assertEquals(0, attachedCount)
+        assertEquals(1, disposedCount)
+    }
+
+    @Test
+    fun photosScreenMeasuresStageUnconditionallyAndReprobesOnPageReactivation() {
+        val src = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt").readText()
+        val stageBlock = src.substringAfter("stage = {").substringBefore("bottomChrome = {")
+        val sizeChangedIdx = stageBlock.indexOf(".onSizeChanged { stageSizePx = it }")
+        val bmpCheckIdx = stageBlock.indexOf("if (b != null)")
+        assertTrue(sizeChangedIdx >= 0 && bmpCheckIdx > sizeChangedIdx)
+
+        val probeEffect = src.substringAfter("var lastLeaseReleaseJob").substringBefore("val hasCachedHandle")
+        assertTrue(probeEffect.contains("LaunchedEffect(asset.hash, asset.bytes, localRevision, coordinator, isActivePage)"))
+        assertTrue(probeEffect.contains("lastLeaseReleaseJob?.join()"))
     }
 }

@@ -2,6 +2,7 @@ package com.hawkeyexb.ppass.backup
 
 import android.content.Context
 import android.net.Uri
+import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
 import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
@@ -26,19 +27,25 @@ import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal const val ORIGINAL_STORAGE_MARGIN_BYTES: Long = 32L * 1024L * 1024L
 
@@ -122,8 +129,10 @@ internal class OriginalAssetCoordinator(
     private val freeSpaceBytes: () -> Long,
     private val shareRootDir: () -> File,
     private val coordinatorScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val verifySavedReadable: suspend (uri: String, bytes: Long) -> Boolean = { _, _ -> true },
+    private val verifySavedReadable: suspend (hash: String, uri: String, bytes: Long) -> Boolean = { _, _, _ -> true },
     private val verifyBlake3: (File) -> String = { file -> file.inputStream().buffered().use(::blake3Hex) },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val resolveDeclaredBytes: suspend (AssetMeta) -> Long? = { null },
     private val log: (String) -> Unit = { runCatching { PLog.i("PPassOriginals", it) } },
 ) {
     private data class Subscriber(
@@ -137,6 +146,7 @@ internal class OriginalAssetCoordinator(
         val subscribers: MutableList<Subscriber> = mutableListOf(),
         @Volatile var job: Job? = null,
         @Volatile var partFilePath: String? = null,
+        @Volatile var slotDirPath: String? = null,
     )
 
     private data class OversizedSlot(
@@ -146,11 +156,14 @@ internal class OriginalAssetCoordinator(
     )
 
     private val mutex = Mutex()
+    @Volatile
+    private var closed = false
     private val inFlight = HashMap<String, InFlightTask>()
     private val oversizedSlots = ConcurrentHashMap<String, OversizedSlot>()
     private val leaseCounts = HashMap<String, Int>()
     private val pendingPromoteEvictions = HashSet<String>()
-    private val activeSaveJobs = ConcurrentHashMap<String, Job>()
+    private val activeSaveJobs = HashMap<String, MutableSet<Job>>()
+    private val activeStagingJobs = HashSet<Job>()
     private val subscriberSeq = AtomicLong(0L)
 
     fun isOversizedForBucket4(bytes: Long): Boolean {
@@ -158,12 +171,19 @@ internal class OriginalAssetCoordinator(
         return bucket4Limit <= 0L || bytes > bucket4Limit
     }
 
+    private suspend fun resolveEffectiveAsset(asset: AssetMeta): AssetMeta {
+        if (asset.bytes > 0L) return asset
+        val resolved = runCatching { resolveDeclaredBytes(asset) }.getOrNull()?.takeIf { it > 0L }
+        return if (resolved != null) asset.copy(bytes = resolved) else asset
+    }
+
     /**
      * 探测单张照片当前物理真态并投射 [PageAssetState]。
      * 严格只返回本地文件路径/URI 句柄与状态，不解码位图。
      */
     suspend fun probeAsset(asset: AssetMeta): PageAssetState {
-        val hash = asset.hash.trim()
+        val effective = resolveEffectiveAsset(asset)
+        val hash = effective.hash.trim()
         if (hash.isEmpty()) {
             return PageAssetState(
                 assetHash = asset.hash,
@@ -171,7 +191,7 @@ internal class OriginalAssetCoordinator(
                 displaySource = ViewerDisplaySource.PREVIEW_1440,
             )
         }
-        val localHit = runCatching { localLibrary.resolveValidLocalOriginal(asset) }.getOrNull()
+        val localHit = runCatching { localLibrary.resolveValidLocalOriginal(effective) }.getOrNull()
         if (localHit != null) {
             return PageAssetState(
                 assetHash = asset.hash,
@@ -181,7 +201,7 @@ internal class OriginalAssetCoordinator(
                 loadPhase = OriginalLoadPhase.READY,
             )
         }
-        val cached = findAvailableLocalFile(asset)
+        val cached = findAvailableLocalFile(effective)
         if (cached != null) {
             return PageAssetState(
                 assetHash = asset.hash,
@@ -205,12 +225,15 @@ internal class OriginalAssetCoordinator(
 
     /** 只读查找本地已就绪的桶 4 文件或巨图会话槽（供看图器、动图本地切片、批量复用）。 */
     fun findAvailableLocalFile(asset: AssetMeta): Pair<File, Boolean>? {
-        if (asset.bytes <= 0L || asset.hash.isBlank()) return null
-        val bucketFile = findCompleteOriginalInBucket(cache, asset.hash, asset.bytes)
-        if (bucketFile != null) return bucketFile to false
+        if (asset.hash.isBlank()) return null
+        if (asset.bytes > 0L) {
+            val bucketFile = findCompleteOriginalInBucket(cache, asset.hash, asset.bytes)
+            if (bucketFile != null) return bucketFile to false
+        }
         val slot = oversizedSlots[normKey(asset.hash)] ?: return null
         val slotFile = File(slot.filePath)
-        return if (slotFile.isFile && slotFile.length() == asset.bytes) {
+        val expected = if (asset.bytes > 0L) asset.bytes else slot.declaredBytes
+        return if (slotFile.isFile && expected > 0L && slotFile.length() == expected) {
             slotFile to true
         } else {
             null
@@ -252,7 +275,7 @@ internal class OriginalAssetCoordinator(
                 if (pendingPromoteEvictions.remove(key)) {
                     shouldEvictBucket4 = true
                 }
-                val stillInFlight = inFlight.containsKey(key) || activeSaveJobs.containsKey(key)
+                val stillInFlight = inFlight.containsKey(key) || !activeSaveJobs[key].isNullOrEmpty()
                 if (!stillInFlight) {
                     slotToRemove = oversizedSlots.remove(key)
                 }
@@ -271,6 +294,26 @@ internal class OriginalAssetCoordinator(
         }
     }
 
+    private suspend fun finishSaveJobAndCleanupSlot(key: String, job: Job) {
+        var slotToRemove: OversizedSlot? = null
+        mutex.withLock {
+            activeSaveJobs[key]?.let { jobs ->
+                jobs.remove(job)
+                if (jobs.isEmpty()) {
+                    activeSaveJobs.remove(key)
+                }
+            }
+            val leaseCount = leaseCounts[key] ?: 0
+            val stillInFlight = inFlight.containsKey(key) || !activeSaveJobs[key].isNullOrEmpty()
+            if (leaseCount == 0 && !stillInFlight) {
+                slotToRemove = oversizedSlots.remove(key)
+            }
+        }
+        slotToRemove?.let { slot ->
+            cleanupSlotDir(File(slot.dirPath))
+        }
+    }
+
     /** 供 UI `onDispose` 在独立协程作用域等待对应获取完成后安全释放引用锁。 */
     fun releaseLeaseAfter(acquireJob: Job, hash: String): Job = coordinatorScope.launch {
         runCatching { acquireJob.join() }
@@ -282,7 +325,8 @@ internal class OriginalAssetCoordinator(
      * 查看协程取消时自动递减 `VIEW` 订阅；无其他 `SAVE`/`SHARE` 订阅时取消网络流并销毁 `.part`。
      */
     suspend fun ensureOriginalForView(asset: AssetMeta): OriginalAcquireResult {
-        val probed = probeAsset(asset)
+        val effective = resolveEffectiveAsset(asset)
+        val probed = probeAsset(effective)
         when (val handle = probed.originalHandle) {
             is OriginalHandle.CachedFile -> {
                 return OriginalAcquireResult.Ready(handle.filePath, handle.isOversizedSlot)
@@ -292,7 +336,7 @@ internal class OriginalAssetCoordinator(
             }
             null -> Unit
         }
-        return fetchSingleFlight(asset, SubscriberPurpose.VIEW)
+        return fetchSingleFlight(effective, SubscriberPurpose.VIEW)
     }
 
     /**
@@ -302,52 +346,78 @@ internal class OriginalAssetCoordinator(
     suspend fun saveOriginalToGallery(asset: AssetMeta): SaveOriginalResult {
         val key = normKey(asset.hash)
         if (key.isEmpty()) return SaveOriginalResult.Failed(OriginalFailureReason.UNAVAILABLE)
+        if (closed) return SaveOriginalResult.Failed(OriginalFailureReason.FAILED)
 
-        val saveDeferred = coordinatorScope.async {
-            executeSaveOriginal(asset, key)
+        val bodyEntered = AtomicBoolean(false)
+        lateinit var selfRef: Deferred<SaveOriginalResult>
+        val saveDeferred = mutex.withLock {
+            if (closed) return SaveOriginalResult.Failed(OriginalFailureReason.FAILED)
+            val deferred = coordinatorScope.async(start = CoroutineStart.LAZY) {
+                bodyEntered.set(true)
+                try {
+                    executeSaveOriginal(asset, key)
+                } finally {
+                    withContext(NonCancellable) {
+                        finishSaveJobAndCleanupSlot(key, selfRef)
+                    }
+                }
+            }
+            selfRef = deferred
+            activeSaveJobs.getOrPut(key) { HashSet() }.add(deferred)
+            deferred.invokeOnCompletion {
+                if (!bodyEntered.get()) {
+                    coordinatorScope.launch(NonCancellable) {
+                        finishSaveJobAndCleanupSlot(key, deferred)
+                    }
+                }
+            }
+            deferred
         }
-        val job = saveDeferred
-        activeSaveJobs[key] = job
-        saveDeferred.invokeOnCompletion {
-            activeSaveJobs.remove(key, job)
-        }
+        saveDeferred.start()
         return saveDeferred.await()
     }
 
     @Suppress("UNUSED_VARIABLE")
     private suspend fun executeSaveOriginal(asset: AssetMeta, key: String): SaveOriginalResult {
+        val effective = resolveEffectiveAsset(asset)
         // 1. L1 本机图库命中（原拍未删或已存回且未删改）：幂等轻提示「已在相册」，不重写；并清理残留桶 4 副本。
-        val localHit = runCatching { localLibrary.resolveValidLocalOriginal(asset) }.getOrNull()
+        val localHit = runCatching { localLibrary.resolveValidLocalOriginal(effective) }.getOrNull()
         if (localHit != null) {
-            val bytes = asset.bytes.coerceAtLeast(localHit.bytes)
+            val bytes = effective.bytes.coerceAtLeast(localHit.bytes)
             promoteAndEvictBucket4IfReadable(key, localHit.uri, bytes)
             return SaveOriginalResult.Saved(localHit.uri, alreadyExisted = true)
         }
 
         // 2. L2 桶 4 或巨图槽命中：0 网络写入相册并触发「晋升即清桶」。
-        val cached = findAvailableLocalFile(asset)
+        val cached = findAvailableLocalFile(effective)
         if (cached != null) {
-            acquireLease(asset.hash)
+            acquireLease(effective.hash)
             try {
-                if (!ensureStorageHeadroom(requiredFreeBytesForViewOrShare(asset.bytes))) {
+                val allowedBuckets = if (cached.second) {
+                    CacheBucket.ISOLATED_RECLAIM_ORDER
+                } else {
+                    CacheBucket.LOW_SPACE_EVICTION_ORDER
+                }
+                val neededBytes = effective.bytes.takeIf { it > 0L } ?: cached.first.length()
+                if (!ensureStorageHeadroom(requiredFreeBytesForViewOrShare(neededBytes), allowedBuckets)) {
                     return SaveOriginalResult.Failed(OriginalFailureReason.STORAGE_LOW_FOR_SAVE)
                 }
-                val saved = runCatching { saveFileToGallery(cached.first, asset) }
+                val saved = runCatching { saveFileToGallery(cached.first, effective) }
                     .getOrElse {
                         return SaveOriginalResult.Failed(OriginalFailureReason.FAILED)
                     }
                 val uriStr = saved.uri.toString()
-                val savedBytes = asset.bytes.coerceAtLeast(cached.first.length())
-                localLibrary.recordSavedToGallery(asset.hash, uriStr, savedBytes)
+                val savedBytes = effective.bytes.coerceAtLeast(cached.first.length())
+                localLibrary.recordSavedToGallery(effective.hash, uriStr, savedBytes)
                 promoteAndEvictBucket4IfReadable(key, uriStr, savedBytes)
                 return SaveOriginalResult.Saved(uriStr, alreadyExisted = saved.alreadyExisted)
             } finally {
-                releaseLease(asset.hash)
+                releaseLease(effective.hash)
             }
         }
 
         // 3. L3 单行道拉入桶 4（或巨图槽），再写入系统相册与「晋升即清桶」。
-        return when (val fetched = fetchSingleFlight(asset, SubscriberPurpose.SAVE)) {
+        return when (val fetched = fetchSingleFlight(effective, SubscriberPurpose.SAVE)) {
             is OriginalAcquireResult.LocalUriReady -> {
                 SaveOriginalResult.Saved(fetched.uri, alreadyExisted = true)
             }
@@ -359,28 +429,29 @@ internal class OriginalAssetCoordinator(
                 },
             )
             is OriginalAcquireResult.Ready -> {
-                acquireLease(asset.hash)
+                acquireLease(effective.hash)
                 try {
                     val file = File(fetched.filePath)
-                    val saved = runCatching { saveFileToGallery(file, asset) }
+                    val saved = runCatching { saveFileToGallery(file, effective) }
                         .getOrElse {
                             return SaveOriginalResult.Failed(OriginalFailureReason.FAILED)
                         }
                     val uriStr = saved.uri.toString()
-                    val savedBytes = asset.bytes.coerceAtLeast(file.length())
-                    localLibrary.recordSavedToGallery(asset.hash, uriStr, savedBytes)
+                    val savedBytes = effective.bytes.coerceAtLeast(file.length())
+                    localLibrary.recordSavedToGallery(effective.hash, uriStr, savedBytes)
                     promoteAndEvictBucket4IfReadable(key, uriStr, savedBytes)
                     SaveOriginalResult.Saved(uriStr, alreadyExisted = saved.alreadyExisted)
                 } finally {
-                    releaseLease(asset.hash)
+                    releaseLease(effective.hash)
                 }
             }
         }
     }
 
-    /** 单张分享准备（`L1 -> L2 -> L3` 单行道；桶 4 文件经 `cacheDir/share/single-share-*` 硬链/拷贝满足 FileProvider）。 */
+    /** 单张分享准备（`L1 -> L2 -> L3` 单行道；桶 4 文件经 `Dispatchers.IO` 硬链/拷贝满足 FileProvider 并保持租约至复制结束）。 */
     suspend fun prepareSingleShare(asset: AssetMeta): SingleShareResult {
-        val localHit = runCatching { localLibrary.resolveValidLocalOriginal(asset) }.getOrNull()
+        val effective = resolveEffectiveAsset(asset)
+        val localHit = runCatching { localLibrary.resolveValidLocalOriginal(effective) }.getOrNull()
         if (localHit != null) {
             if (localHit.uri.startsWith("content://")) {
                 return SingleShareResult.DirectUri(localHit.uri)
@@ -390,37 +461,37 @@ internal class OriginalAssetCoordinator(
                     ?: localHit.uri.removePrefix("file://")
                 val file = File(path)
                 if (file.isFile) {
-                    return materializeShareTempFile(file, asset)
+                    return materializeShareTempFile(file, effective)
                 }
             }
         }
 
-        val cached = findAvailableLocalFile(asset)
+        val cached = findAvailableLocalFile(effective)
         if (cached != null) {
-            acquireLease(asset.hash)
+            acquireLease(effective.hash)
             return try {
-                materializeShareTempFile(cached.first, asset)
+                materializeShareTempFile(cached.first, effective)
             } finally {
-                releaseLease(asset.hash)
+                releaseLease(effective.hash)
             }
         }
 
-        return when (val fetched = fetchSingleFlight(asset, SubscriberPurpose.SHARE)) {
+        return when (val fetched = fetchSingleFlight(effective, SubscriberPurpose.SHARE)) {
             is OriginalAcquireResult.LocalUriReady -> {
                 val uri = fetched.uri
                 if (uri.startsWith("file://")) {
-                    materializeShareTempFile(File(java.net.URI(uri)), asset)
+                    materializeShareTempFile(File(java.net.URI(uri)), effective)
                 } else {
                     SingleShareResult.DirectUri(uri)
                 }
             }
             is OriginalAcquireResult.Failed -> SingleShareResult.Failed(fetched.reason)
             is OriginalAcquireResult.Ready -> {
-                acquireLease(asset.hash)
+                acquireLease(effective.hash)
                 try {
-                    materializeShareTempFile(File(fetched.filePath), asset)
+                    materializeShareTempFile(File(fetched.filePath), effective)
                 } finally {
-                    releaseLease(asset.hash)
+                    releaseLease(effective.hash)
                 }
             }
         }
@@ -428,36 +499,52 @@ internal class OriginalAssetCoordinator(
 
     /**
      * 批量保存/批量分享未命中时使用的隔离下载入口：
-     * - 校验离线与空间余量；
-     * - 经同目录 `.inflight-<UUID>.part` + `OriginalSizeGuard` + `BLAKE3` 双校验落盘至指定 `dest`；
-     * - **绝不写入桶 4**，严防批量/巨图冲刷日常缓存。
+     * - 允许未知长度（`bytes == 0`，如镜像相册补齐前）先补齐权威字节数，补齐不到时按未知长度直写且严格校验 `BLAKE3`；
+     * - 校验离线与空间余量（**仅允许回收桶 4 / 桶 3**，严禁触及桶 1 缩略图与桶 2 预览图）；
+     * - 经同目录 `.inflight-<UUID>.part` + `OriginalSizeGuard` + `BLAKE3` 校验落盘至指定 `dest`。
      */
     suspend fun downloadToIsolatedStaging(
         asset: AssetMeta,
         dest: File,
         requiredFreeBytes: Long = requiredFreeBytesForViewOrShare(asset.bytes),
+        isForSave: Boolean = false,
     ): File {
         val hash = asset.hash.trim()
-        if (hash.isEmpty() || asset.bytes <= 0L) {
+        if (hash.isEmpty()) {
             throw OriginalFetchFailureException(OriginalFailureReason.UNAVAILABLE, "invalid asset metadata")
         }
-        if (!remotePort.isComputerOnline()) {
-            throw OriginalFetchFailureException(OriginalFailureReason.COMPUTER_OFFLINE, "computer offline")
-        }
-        if (!ensureStorageHeadroom(requiredFreeBytes)) {
-            throw OriginalFetchFailureException(OriginalFailureReason.STORAGE_LOW_FOR_VIEW, "insufficient phone storage")
+        val effective = resolveEffectiveAsset(asset)
+        val callersJob = currentCoroutineContext()[Job]
+        mutex.withLock {
+            if (closed) {
+                throw CancellationException("coordinator closed")
+            }
+            if (callersJob != null) {
+                activeStagingJobs.add(callersJob)
+            }
         }
         val parent = dest.absoluteFile.parentFile ?: shareRootDir()
         val partFile = createInflightPartFile(parent)
-        val dlJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
-        val guard = OriginalSizeGuard(asset.bytes) {
-            dlJob.get()?.cancel()
-            runCatching { partFile.delete() }
-        }
         try {
+            if (!remotePort.isComputerOnline()) {
+                throw OriginalFetchFailureException(OriginalFailureReason.COMPUTER_OFFLINE, "computer offline")
+            }
+            val effectiveRequired = when {
+                isForSave && effective.bytes > 0L -> requiredFreeBytesForSave(effective.bytes)
+                asset.bytes <= 0L && effective.bytes > 0L -> maxOf(requiredFreeBytes, requiredFreeBytesForViewOrShare(effective.bytes))
+                else -> requiredFreeBytes.coerceAtLeast(ORIGINAL_STORAGE_MARGIN_BYTES)
+            }
+            if (!ensureStorageHeadroom(effectiveRequired, CacheBucket.ISOLATED_RECLAIM_ORDER)) {
+                throw OriginalFetchFailureException(OriginalFailureReason.STORAGE_LOW_FOR_VIEW, "insufficient phone storage")
+            }
+            val dlJob = java.util.concurrent.atomic.AtomicReference<Job?>(null)
+            val guard = OriginalSizeGuard(effective.bytes) {
+                dlJob.get()?.cancel()
+                runCatching { partFile.delete() }
+            }
             kotlinx.coroutines.coroutineScope {
                 val job = launch {
-                    remotePort.downloadOriginal(hash, partFile, asset.bytes) { received, _ ->
+                    remotePort.downloadOriginal(hash, partFile, effective.bytes) { received, _ ->
                         guard.onBytes(received)
                     }
                 }
@@ -465,16 +552,24 @@ internal class OriginalAssetCoordinator(
                 job.join()
             }
             if (guard.exceededAt >= 0L) {
-                throw RemoteBlobException.ExceedsDeclaredSize(asset.bytes, guard.exceededAt)
+                throw RemoteBlobException.ExceedsDeclaredSize(effective.bytes, guard.exceededAt)
+            }
+            if (closed) {
+                throw CancellationException("coordinator closed")
             }
             val committed = atomicCommitOriginalToDirectory(
                 targetDir = parent,
                 partFile = partFile,
                 hash = hash,
-                declaredBytes = asset.bytes,
-                isVideo = asset.mediaType.startsWith("video"),
+                declaredBytes = effective.bytes,
+                isVideo = effective.mediaType.startsWith("video"),
+                allowUnknownDeclaredBytes = effective.bytes <= 0L,
                 verifyBlake3 = verifyBlake3,
             )
+            if (closed) {
+                runCatching { committed.delete() }
+                throw CancellationException("coordinator closed")
+            }
             if (committed != dest) {
                 if (!committed.renameTo(dest)) {
                     committed.copyTo(dest, overwrite = true)
@@ -491,6 +586,14 @@ internal class OriginalAssetCoordinator(
             runCatching { dest.delete() }
             if (t is OriginalFetchFailureException) throw t
             throw OriginalFetchFailureException(mapRemoteExceptionToReason(t), t.message ?: "staging fetch failed")
+        } finally {
+            if (callersJob != null) {
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        activeStagingJobs.remove(callersJob)
+                    }
+                }
+            }
         }
     }
 
@@ -506,50 +609,92 @@ internal class OriginalAssetCoordinator(
         leaseCounts[normKey(hash)] ?: 0
     }
 
-    /** 断开配对或清理时取消所有在途任务与后台保存，清扫全部巨图会话槽。 */
+    /** 断开配对或清理时关闭新任务入口、取消所有在途任务并等待写入协程退出，再清扫全部巨图会话槽。 */
     suspend fun cancelAll() {
-        val tasks = mutex.withLock {
-            val copy = inFlight.values.toList()
+        val snapshot = mutex.withLock {
+            closed = true
+            val tasksCopy = inFlight.values.toList()
             inFlight.clear()
             pendingPromoteEvictions.clear()
             leaseCounts.clear()
-            copy
+            val saveJobsCopy = activeSaveJobs.values.flatten()
+            activeSaveJobs.clear()
+            val stagingJobsCopy = activeStagingJobs.toList()
+            activeStagingJobs.clear()
+            val slotsCopy = oversizedSlots.values.toList()
+            oversizedSlots.clear()
+            CancelSnapshot(tasksCopy, saveJobsCopy, stagingJobsCopy, slotsCopy)
         }
-        for (task in tasks) {
+        for (task in snapshot.tasks) {
             task.job?.cancel()
-            task.partFilePath?.let { runCatching { File(it).delete() } }
             task.deferred.cancel()
         }
-        for (job in activeSaveJobs.values.toList()) {
+        for (job in snapshot.saveJobs) {
             job.cancel()
         }
-        activeSaveJobs.clear()
-        for ((_, slot) in oversizedSlots.entries.toList()) {
+        for (job in snapshot.stagingJobs) {
+            job.cancel()
+        }
+        val allJobs = snapshot.tasks.mapNotNull { it.job } + snapshot.saveJobs + snapshot.stagingJobs
+        withTimeoutOrNull(3_000L) {
+            for (job in allJobs) {
+                runCatching { job.join() }
+            }
+        }
+        for (task in snapshot.tasks) {
+            task.partFilePath?.let { runCatching { File(it).delete() } }
+            task.slotDirPath?.let { cleanupSlotDir(File(it)) }
+        }
+        val trailingSlots = mutex.withLock {
+            val copy = oversizedSlots.values.toList()
+            oversizedSlots.clear()
+            copy
+        }
+        for (slot in snapshot.slots + trailingSlots) {
             cleanupSlotDir(File(slot.dirPath))
         }
-        oversizedSlots.clear()
     }
+
+    private data class CancelSnapshot(
+        val tasks: List<InFlightTask>,
+        val saveJobs: List<Job>,
+        val stagingJobs: List<Job>,
+        val slots: List<OversizedSlot>,
+    )
 
     private suspend fun fetchSingleFlight(
         asset: AssetMeta,
         purpose: SubscriberPurpose,
     ): OriginalAcquireResult {
-        val key = normKey(asset.hash)
-        if (key.isEmpty() || asset.bytes <= 0L) {
+        val effective = resolveEffectiveAsset(asset)
+        val key = normKey(effective.hash)
+        if (key.isEmpty()) {
             return OriginalAcquireResult.Failed(OriginalFailureReason.UNAVAILABLE)
         }
+        if (closed) {
+            return OriginalAcquireResult.Failed(OriginalFailureReason.FAILED)
+        }
         val subscriber = Subscriber(subscriberSeq.incrementAndGet(), purpose)
+        val oversized = effective.bytes <= 0L || isOversizedForBucket4(effective.bytes)
+        val allowedBuckets = if (oversized) {
+            CacheBucket.ISOLATED_RECLAIM_ORDER
+        } else {
+            CacheBucket.LOW_SPACE_EVICTION_ORDER
+        }
 
         var createdNewTask = false
         lateinit var task: InFlightTask
         mutex.withLock {
+            if (closed) {
+                return OriginalAcquireResult.Failed(OriginalFailureReason.FAILED)
+            }
             val existing = inFlight[key]
             if (existing != null && !existing.deferred.isCompleted) {
                 task = existing
                 existing.subscribers.add(subscriber)
             } else {
                 // 启动新任务前先复查本地缓存与前置条件。
-                val localReady = findAvailableLocalFile(asset)
+                val localReady = findAvailableLocalFile(effective)
                 if (localReady != null) {
                     return OriginalAcquireResult.Ready(localReady.first.absolutePath, localReady.second)
                 }
@@ -557,11 +702,11 @@ internal class OriginalAssetCoordinator(
                     return OriginalAcquireResult.Failed(OriginalFailureReason.COMPUTER_OFFLINE)
                 }
                 val required = if (purpose == SubscriberPurpose.SAVE) {
-                    requiredFreeBytesForSave(asset.bytes)
+                    requiredFreeBytesForSave(effective.bytes)
                 } else {
-                    requiredFreeBytesForViewOrShare(asset.bytes)
+                    requiredFreeBytesForViewOrShare(effective.bytes)
                 }
-                if (!ensureStorageHeadroom(required)) {
+                if (!ensureStorageHeadroom(required, allowedBuckets)) {
                     return OriginalAcquireResult.Failed(
                         if (purpose == SubscriberPurpose.SAVE) {
                             OriginalFailureReason.STORAGE_LOW_FOR_SAVE
@@ -581,8 +726,8 @@ internal class OriginalAssetCoordinator(
         }
 
         if (!createdNewTask && purpose == SubscriberPurpose.SAVE) {
-            // 已有查看任务在飞时追加保存订阅：预先核对保存空间余量。
-            if (!ensureStorageHeadroom(requiredFreeBytesForViewOrShare(asset.bytes))) {
+            // 已有查看任务在飞时追加保存订阅：预先核对保存空间余量，超大单图严禁回收桶 1 / 桶 2。
+            if (!ensureStorageHeadroom(requiredFreeBytesForViewOrShare(effective.bytes), allowedBuckets)) {
                 withContext(NonCancellable) {
                     removeSubscriberAndCancelIfEmpty(key, subscriber)
                 }
@@ -591,9 +736,10 @@ internal class OriginalAssetCoordinator(
         }
 
         if (createdNewTask) {
-            task.job = coordinatorScope.launch {
-                runSingleFlightDownload(asset, key, task)
+            val job = coordinatorScope.launch {
+                runSingleFlightDownload(effective, key, task, oversized)
             }
+            task.job = job
         }
 
         return try {
@@ -614,16 +760,18 @@ internal class OriginalAssetCoordinator(
         asset: AssetMeta,
         key: String,
         task: InFlightTask,
+        oversized: Boolean,
     ) {
-        val oversized = isOversizedForBucket4(asset.bytes)
         val targetDir = if (oversized) {
             val dir = File(shareRootDir(), "session-oversized-${key.take(16)}-${UUID.randomUUID().toString().take(8)}")
             ActiveBatchShareRegistry.register(dir)
+            task.slotDirPath = dir.absolutePath
             dir
         } else {
             cache.bucketDir(CacheBucket.ORIGINALS)
         }
         val partFile = try {
+            if (closed) throw CancellationException("coordinator closed")
             createInflightPartFile(targetDir)
         } catch (t: Throwable) {
             if (oversized) cleanupSlotDir(targetDir)
@@ -646,6 +794,9 @@ internal class OriginalAssetCoordinator(
             if (guard.exceededAt >= 0L) {
                 throw RemoteBlobException.ExceedsDeclaredSize(asset.bytes, guard.exceededAt)
             }
+            if (closed) {
+                throw CancellationException("coordinator closed")
+            }
             val committed = if (oversized) {
                 val file = atomicCommitOriginalToDirectory(
                     targetDir = targetDir,
@@ -653,16 +804,29 @@ internal class OriginalAssetCoordinator(
                     hash = asset.hash,
                     declaredBytes = asset.bytes,
                     isVideo = asset.mediaType.startsWith("video"),
+                    allowUnknownDeclaredBytes = asset.bytes <= 0L,
                     verifyBlake3 = verifyBlake3,
                 )
-                oversizedSlots[key] = OversizedSlot(
-                    filePath = file.absolutePath,
-                    dirPath = targetDir.absolutePath,
-                    declaredBytes = asset.bytes,
-                )
+                val aborted = mutex.withLock {
+                    if (closed) {
+                        true
+                    } else {
+                        oversizedSlots[key] = OversizedSlot(
+                            filePath = file.absolutePath,
+                            dirPath = targetDir.absolutePath,
+                            declaredBytes = file.length(),
+                        )
+                        false
+                    }
+                }
+                if (aborted) {
+                    runCatching { file.delete() }
+                    cleanupSlotDir(targetDir)
+                    throw CancellationException("coordinator closed")
+                }
                 file
             } else {
-                atomicCommitOriginalToBucket(
+                val file = atomicCommitOriginalToBucket(
                     cache = cache,
                     partFile = partFile,
                     hash = asset.hash,
@@ -670,6 +834,12 @@ internal class OriginalAssetCoordinator(
                     isVideo = asset.mediaType.startsWith("video"),
                     verifyBlake3 = verifyBlake3,
                 )
+                if (closed) {
+                    cache.unprotect(protectPrefix)
+                    cache.removeByPrefixIfUnprotected(CacheBucket.ORIGINALS, protectPrefix)
+                    throw CancellationException("coordinator closed")
+                }
+                file
             }
             completeTask(key, task, OriginalAcquireResult.Ready(committed.absolutePath, oversized))
         } catch (e: CancellationException) {
@@ -728,7 +898,7 @@ internal class OriginalAssetCoordinator(
     }
 
     private suspend fun promoteAndEvictBucket4IfReadable(key: String, uri: String, bytes: Long) {
-        val readable = runCatching { verifySavedReadable(uri, bytes) }.getOrDefault(false)
+        val readable = runCatching { verifySavedReadable(key, uri, bytes) }.getOrDefault(false)
         if (!readable) return
         val protectPrefix = originalBucketPrefix(key)
         var evictNow = false
@@ -745,39 +915,43 @@ internal class OriginalAssetCoordinator(
         }
     }
 
-    private fun ensureStorageHeadroom(requiredFreeBytes: Long): Boolean {
+    private fun ensureStorageHeadroom(
+        requiredFreeBytes: Long,
+        allowedBuckets: List<CacheBucket> = CacheBucket.LOW_SPACE_EVICTION_ORDER,
+    ): Boolean {
         if (requiredFreeBytes <= 0L) return true
         val initialFree = freeSpaceBytes()
         if (initialFree >= requiredFreeBytes) return true
         val deficit = requiredFreeBytes - initialFree
-        cache.reclaimBytes(deficit)
+        cache.reclaimBytes(deficit, allowedBuckets)
         return freeSpaceBytes() >= requiredFreeBytes
     }
 
-    private fun materializeShareTempFile(source: File, asset: AssetMeta): SingleShareResult {
-        val root = shareRootDir().apply { mkdirs() }
-        val sessionDir = File(root, "single-share-${System.nanoTime()}-${UUID.randomUUID().toString().take(8)}")
-        sessionDir.mkdirs()
-        ActiveBatchShareRegistry.register(sessionDir)
-        val isVideo = asset.mediaType.startsWith("video")
-        val ext = mimeExtension(sniffMimeFromHeader(source, isVideo))
-        val target = File(sessionDir, "share-${asset.hash.take(16)}.$ext")
-        return try {
+    private suspend fun materializeShareTempFile(source: File, asset: AssetMeta): SingleShareResult =
+        withContext(ioDispatcher) {
+            val root = shareRootDir().apply { mkdirs() }
+            val sessionDir = File(root, "single-share-${System.nanoTime()}-${UUID.randomUUID().toString().take(8)}")
+            sessionDir.mkdirs()
+            ActiveBatchShareRegistry.register(sessionDir)
+            val isVideo = asset.mediaType.startsWith("video")
+            val ext = mimeExtension(sniffMimeFromHeader(source, isVideo))
+            val target = File(sessionDir, "share-${asset.hash.take(16)}.$ext")
             try {
-                Files.createLink(target.toPath(), source.toPath())
+                try {
+                    Files.createLink(target.toPath(), source.toPath())
+                } catch (_: Throwable) {
+                    source.copyTo(target, overwrite = true)
+                }
+                SingleShareResult.TempFile(
+                    filePath = target.absolutePath,
+                    sessionDirPath = sessionDir.absolutePath,
+                )
             } catch (_: Throwable) {
-                source.copyTo(target, overwrite = true)
+                ActiveBatchShareRegistry.unregister(sessionDir)
+                runCatching { sessionDir.deleteRecursively() }
+                SingleShareResult.Failed(OriginalFailureReason.FAILED)
             }
-            SingleShareResult.TempFile(
-                filePath = target.absolutePath,
-                sessionDirPath = sessionDir.absolutePath,
-            )
-        } catch (t: Throwable) {
-            ActiveBatchShareRegistry.unregister(sessionDir)
-            runCatching { sessionDir.deleteRecursively() }
-            SingleShareResult.Failed(OriginalFailureReason.FAILED)
         }
-    }
 
     private fun cleanupSlotDir(dir: File) {
         ActiveBatchShareRegistry.unregister(dir)
@@ -875,13 +1049,32 @@ internal object AppOriginalServices {
                 saveUriToGallery = { uri, asset -> saveUriToGallery(app, Uri.parse(uri), asset) },
                 freeSpaceBytes = { allocatableCacheBytes(app) },
                 shareRootDir = { File(app.cacheDir, "share") },
-                verifySavedReadable = { uri, bytes ->
-                    withContext(Dispatchers.IO) { verifySavedGalleryUri(app, uri, bytes) }
+                verifySavedReadable = { hash, uri, bytes ->
+                    withContext(Dispatchers.IO) {
+                        verifySavedGalleryUri(app, uri, bytes, expectedHash = hash)
+                    }
+                },
+                resolveDeclaredBytes = { target ->
+                    withContext(Dispatchers.IO) {
+                        resolveConfirmedOrderBytesForHash(target.hash)
+                    }
                 },
             )
             coordinator = created
             coordinatorLoader = loader
             return created
+        }
+    }
+
+    private fun resolveConfirmedOrderBytesForHash(hash: String): Long? {
+        val target = hash.trim()
+        if (target.isEmpty()) return null
+        val store = liveFlowRuntime()?.store ?: return null
+        return store.readCurrentOrders { orders ->
+            orders.firstOrNull { order ->
+                order.state == com.hawkeyexb.ppass.backup.order.OrderState.CONFIRMED &&
+                    order.contentHash.equals(target, ignoreCase = true)
+            }?.sourceVersion?.substringAfterLast(':')?.toLongOrNull()?.takeIf { it > 0L }
         }
     }
 
@@ -894,6 +1087,7 @@ internal object AppOriginalServices {
             onlineFlag = false
             c to l
         }
+        runCatching { DefaultVerifiedGalleryHashCache.clear() }
         runCatching { coord?.cancelAll() }
         runCatching { lib?.onDisconnect() }
     }

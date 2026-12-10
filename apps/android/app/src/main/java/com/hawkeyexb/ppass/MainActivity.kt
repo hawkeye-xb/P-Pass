@@ -1624,23 +1624,28 @@ private fun clearLocalPairing(
     pairing: Pairing,
 ) {
     val work = WorkManager.getInstance(context)
-    applyDisconnectManifest(
-        context.filesDir,
-        context.cacheDir,
-        object : DisconnectRuntime {
-            override fun stopFlowRuntime() = clearFlowRuntime(context, pairing.daemonNodeId)
-            override fun cancelUniqueWork(name: String) {
-                work.cancelUniqueWork(name)
-            }
-            override fun cancelMediaWatch() = com.hawkeyexb.ppass.backup.cancelMediaWatch(context)
-            override fun clearPreviewCache() = evictPhotoPreviews()
+    com.hawkeyexb.ppass.backup.runDisconnectCleanupSteps(
+        stopOriginalServices = {
+            kotlinx.coroutines.runBlocking { com.hawkeyexb.ppass.backup.AppOriginalServices.onDisconnect() }
         },
+        applyManifest = {
+            applyDisconnectManifest(
+                context.filesDir,
+                context.cacheDir,
+                object : DisconnectRuntime {
+                    override fun stopFlowRuntime() = clearFlowRuntime(context, pairing.daemonNodeId)
+                    override fun cancelUniqueWork(name: String) {
+                        work.cancelUniqueWork(name)
+                    }
+                    override fun cancelMediaWatch() = com.hawkeyexb.ppass.backup.cancelMediaWatch(context)
+                    override fun clearPreviewCache() = evictPhotoPreviews()
+                },
+            )
+        },
+        discardPickedUploads = { com.hawkeyexb.ppass.backup.picked.PickedUploads.discardAll(context) },
+        clearOfflineIndex = { com.hawkeyexb.ppass.cache.SqliteOfflineIndexStore.get(context).clearForDaemon(pairing.daemonNodeId) },
+        onStepFailure = { step, err -> PLog.w("PPassDisconnect", "disconnect cleanup step=$step failed", err) },
     )
-    com.hawkeyexb.ppass.backup.picked.PickedUploads.discardAll(context)
-    runCatching { kotlinx.coroutines.runBlocking { com.hawkeyexb.ppass.backup.AppOriginalServices.onDisconnect() } }
-        .onFailure { PLog.w("PPassDisconnect", "original services disconnect cleanup failed", it) }
-    runCatching { com.hawkeyexb.ppass.cache.SqliteOfflineIndexStore.get(context).clearForDaemon(pairing.daemonNodeId) }
-        .onFailure { PLog.w("PPassDisconnect", "offline index clear failed", it) }
     context.filesDir.parentFile?.let { dataDir ->
         unregisteredStatePaths(dataDir).takeIf { it.isNotEmpty() }?.let {
             PLog.w("PPassDisconnect", "unregistered app state (register in DisconnectState): $it")

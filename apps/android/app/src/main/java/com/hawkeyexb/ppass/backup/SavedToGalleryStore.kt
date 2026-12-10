@@ -66,27 +66,36 @@ class SavedToGalleryStore(private val dir: File) {
         if (existing != null && existing.mediaStoreUri == next.mediaStoreUri && existing.bytes == next.bytes && existing.savedAtEpochMs == next.savedAtEpochMs) {
             return
         }
-        map[key] = next
-        persistLocked(map)
+        val updated = HashMap(map)
+        updated[key] = next
+        persistLocked(updated)
+        cache = updated
     }
 
     fun remove(hash: String): Boolean = synchronized(lock) {
         val key = normalizeHash(hash) ?: return false
         val map = ensureLoadedLocked()
-        val removed = map.remove(key) != null
-        if (removed) persistLocked(map)
-        removed
+        if (!map.containsKey(key)) return false
+        val updated = HashMap(map)
+        updated.remove(key)
+        persistLocked(updated)
+        cache = updated
+        true
     }
 
     fun remove(hashes: Collection<String>): Int = synchronized(lock) {
         if (hashes.isEmpty()) return 0
         val map = ensureLoadedLocked()
+        val updated = HashMap(map)
         var removed = 0
         for (h in hashes) {
             val key = normalizeHash(h) ?: continue
-            if (map.remove(key) != null) removed++
+            if (updated.remove(key) != null) removed++
         }
-        if (removed > 0) persistLocked(map)
+        if (removed > 0) {
+            persistLocked(updated)
+            cache = updated
+        }
         removed
     }
 
@@ -126,8 +135,13 @@ class SavedToGalleryStore(private val dir: File) {
     private fun persistLocked(map: Map<String, SavedGalleryEntry>) {
         dir.mkdirs()
         val tmp = File(dir, "$FILE_NAME.tmp")
-        tmp.writeText(json.encodeToString(SavedToGalleryData.serializer(), SavedToGalleryData(map)))
-        check(atomicReplace(tmp, file)) { "cannot persist $FILE_NAME" }
+        try {
+            tmp.writeText(json.encodeToString(SavedToGalleryData.serializer(), SavedToGalleryData(map)))
+            check(atomicReplace(tmp, file)) { "cannot persist $FILE_NAME" }
+        } catch (t: Throwable) {
+            if (tmp.isFile) runCatching { tmp.delete() }
+            throw t
+        }
     }
 
     companion object {

@@ -110,6 +110,7 @@ import com.hawkeyexb.ppass.backup.SaveOriginalResult
 import com.hawkeyexb.ppass.backup.SingleShareResult
 import com.hawkeyexb.ppass.backup.VisibleRegionTilePlan
 import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
+import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
 import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
@@ -143,6 +144,7 @@ import com.hawkeyexb.ppass.transport.PeerAddrParts
 import com.hawkeyexb.ppass.transport.VideoRangeReader
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.saket.telephoto.zoomable.rememberZoomableState
@@ -1148,15 +1150,18 @@ private fun PhotoViewer(
         )
     }
 
-    LaunchedEffect(asset.hash, asset.bytes, localRevision, coordinator) {
-        val c = coordinator
-        if (c != null) {
-            val probed = c.probeAsset(asset)
-            pageState = if (pageState.loadPhase == OriginalLoadPhase.LOADING) {
-                pageState.copy(inSystemGallery = probed.inSystemGallery)
-            } else {
-                probed.copy(lastFailure = pageState.lastFailure.takeIf { !probed.inSystemGallery && probed.originalHandle == null })
-            }
+    var lastLeaseReleaseJob by remember(asset.hash) { mutableStateOf<Job?>(null) }
+    LaunchedEffect(asset.hash, asset.bytes, localRevision, coordinator, isActivePage) {
+        val c = coordinator ?: return@LaunchedEffect
+        if (isActivePage) {
+            // 等待失活时排队的 lease 释放 + 巨图槽清理完成，避免滑回时读到已删文件或过期句柄。
+            lastLeaseReleaseJob?.join()
+        }
+        val probed = c.probeAsset(asset)
+        pageState = if (pageState.loadPhase == OriginalLoadPhase.LOADING) {
+            pageState.copy(inSystemGallery = probed.inSystemGallery)
+        } else {
+            probed.copy(lastFailure = pageState.lastFailure.takeIf { !probed.inSystemGallery && probed.originalHandle == null })
         }
     }
 
@@ -1180,7 +1185,7 @@ private fun PhotoViewer(
         }
         onDispose {
             if (c != null && leaseJob != null) {
-                c.releaseLeaseAfter(leaseJob, asset.hash)
+                lastLeaseReleaseJob = c.releaseLeaseAfter(leaseJob, asset.hash)
             }
         }
     }
@@ -1234,19 +1239,32 @@ private fun PhotoViewer(
         if (stageSizePx.width <= 0 || stageSizePx.height <= 0) return@LaunchedEffect
         textureLifecycle.setActive(true)
         val handle = pageState.originalHandle ?: return@LaunchedEffect
-        val decoded = withContext(Dispatchers.IO) {
-            imageDecoder.decodeScreenSizedBitmap(handle, stageSizePx.width, stageSizePx.height)
-        }
-        if (decoded != null) {
-            textureLifecycle.attachBase(decoded.bitmap)
-            baseOriginalBmp = decoded.bitmap
-            headerInfo = decoded.header
-            val session = withContext(Dispatchers.IO) {
-                imageDecoder.openRegionSession(handle, decoded.header)
+        val decoded = loadAndAttachResourceSafely(
+            create = { imageDecoder.decodeScreenSizedBitmap(handle, stageSizePx.width, stageSizePx.height) },
+            onAttach = { res ->
+                textureLifecycle.attachBase(res.bitmap)
+                baseOriginalBmp = res.bitmap
+                headerInfo = res.header
+            },
+            onDispose = { res -> res.bitmap.recycle() },
+        )
+        if (decoded == null) {
+            if (handle is OriginalHandle.CachedFile && coordinator != null) {
+                val reProbed = coordinator.probeAsset(asset)
+                if (reProbed.originalHandle == null) {
+                    pageState = reProbed
+                }
             }
-            textureLifecycle.attachSession(session)
-            regionSession = session
+            return@LaunchedEffect
         }
+        loadAndAttachResourceSafely(
+            create = { imageDecoder.openRegionSession(handle, decoded.header) },
+            onAttach = { session ->
+                textureLifecycle.attachSession(session)
+                regionSession = session
+            },
+            onDispose = { session -> session.close() },
+        )
     }
 
     val userZoom = zoomableState.contentTransformation.scaleMetadata.userZoom
@@ -1287,18 +1305,19 @@ private fun PhotoViewer(
             return@LaunchedEffect
         }
         kotlinx.coroutines.delay(50L)
-        val tile = withContext(Dispatchers.IO) {
-            session.decodeTile(plan)
-        }
-        if (tile != null) {
-            textureLifecycle.attachTile(tile)
-            tileOverlay = DecodedTileOverlay(
-                bitmap = tile,
-                plan = plan,
-                displayWidth = session.header.displayWidth,
-                displayHeight = session.header.displayHeight,
-            )
-        }
+        loadAndAttachResourceSafely(
+            create = { session.decodeTile(plan) },
+            onAttach = { tile ->
+                textureLifecycle.attachTile(tile)
+                tileOverlay = DecodedTileOverlay(
+                    bitmap = tile,
+                    plan = plan,
+                    displayWidth = session.header.displayWidth,
+                    displayHeight = session.header.displayHeight,
+                )
+            },
+            onDispose = { tile -> tile.recycle() },
+        )
     }
 
     var pullDownPx by remember(asset.hash) { mutableStateOf(0f) }
@@ -1574,14 +1593,14 @@ private fun PhotoViewer(
             },
             stage = {
                 val b = if (isActivePage) (baseOriginalBmp ?: bmp) else bmp
-                if (b != null) {
-                    Box(
-                        Modifier
-                            .fillMaxSize()
-                            .clipToBounds()
-                            .onSizeChanged { stageSizePx = it },
-                        contentAlignment = Alignment.Center,
-                    ) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .clipToBounds()
+                        .onSizeChanged { stageSizePx = it },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (b != null) {
                         Image(
                             bitmap = b.asImageBitmap(), contentDescription = null,
                             modifier = Modifier
@@ -1648,12 +1667,12 @@ private fun PhotoViewer(
                                 onStopTap = { liveController.stop() },
                             )
                         }
+                    } else {
+                        Text(
+                            stringResource(if (previewMissing) R.string.preview_unavailable else R.string.photos_loading),
+                            color = PPColor.PaperDim, fontSize = 16.sp,
+                        )
                     }
-                } else {
-                    Text(
-                        stringResource(if (previewMissing) R.string.preview_unavailable else R.string.photos_loading),
-                        color = PPColor.PaperDim, fontSize = 16.sp,
-                    )
                 }
             },
             bottomChrome = {

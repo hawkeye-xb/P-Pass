@@ -93,11 +93,20 @@ class SavedToGalleryAndLocalLibraryTest {
         val uri = mockk<Uri>(relaxed = true)
         val uriStr = "content://media/external/images/media/55"
 
-        fun rowCursor(size: Long, pending: Int, trashed: Int): Cursor = mockk(relaxed = true) {
+        fun rowCursor(
+            size: Long,
+            pending: Int,
+            trashed: Int,
+            dateModified: Long = 1_700_000_000L,
+            generationModified: Long = 7L,
+        ): Cursor = mockk(relaxed = true) {
+            every { columnCount } returns 5
             every { moveToFirst() } returns true
             every { getLong(0) } returns size
             every { getInt(1) } returns pending
             every { getInt(2) } returns trashed
+            every { getLong(3) } returns dateModified
+            every { getLong(4) } returns generationModified
         }
 
         // 1) 正常有效的本包名 owner URI：SIZE 匹配、IS_PENDING=0、IS_TRASHED=0 且可打开
@@ -108,6 +117,8 @@ class SavedToGalleryAndLocalLibraryTest {
                     MediaStore.MediaColumns.SIZE,
                     MediaStore.MediaColumns.IS_PENDING,
                     MediaStore.MediaColumns.IS_TRASHED,
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                    MediaStore.MediaColumns.GENERATION_MODIFIED,
                 ),
                 null,
                 null,
@@ -185,7 +196,7 @@ class SavedToGalleryAndLocalLibraryTest {
         val port = DefaultLocalLibraryPort(
             savedStore = savedStore,
             localOriginals = localOriginals,
-            verifySavedUri = { uri, expectedBytes -> uri in validUris && expectedBytes == 4096L },
+            verifySavedUri = { uri, expectedBytes, _ -> uri in validUris && expectedBytes == 4096L },
             findSavedByDisplayName = { displayNameMatch },
             copyUriToFile = { _, dest -> dest.writeText("copied"); true },
             openInputStreamFn = { null },
@@ -266,7 +277,7 @@ class SavedToGalleryAndLocalLibraryTest {
         val port = DefaultLocalLibraryPort(
             savedStore = savedStore,
             localOriginals = localOriginals,
-            verifySavedUri = { _, _ -> true },
+            verifySavedUri = { _, _, _ -> true },
             findSavedByDisplayName = { null },
             copyUriToFile = { _, _ -> false },
             openInputStreamFn = { null },
@@ -287,5 +298,252 @@ class SavedToGalleryAndLocalLibraryTest {
         assertFalse(port.peekKnownInGallery(hashB))
         assertFalse(hashA in port.knownLocalHashesSnapshot())
         assertFalse(hashB in port.knownLocalHashesSnapshot())
+    }
+
+    @Test
+    fun verifySavedGalleryUriAndDisplayNameRejectSameLengthTamperedFilesAndCacheByVersion() {
+        val context = mockk<Context>()
+        val resolver = mockk<ContentResolver>()
+        every { context.contentResolver } returns resolver
+        val uri = mockk<Uri>(relaxed = true)
+        val uriStr = "content://media/external/images/media/701"
+        val cache = VerifiedGalleryHashCache()
+        val originalHash = "ab".repeat(32)
+        val tamperedHash = "cd".repeat(32)
+
+        var dateMod = 100L
+        var genMod = 1L
+        var currentFileHash = tamperedHash
+        var computeCalls = 0
+        every { resolver.query(uri, any(), null, null, null) } answers {
+            mockk<Cursor>(relaxed = true) {
+                every { columnCount } returns 5
+                every { moveToFirst() } returns true
+                every { getLong(0) } returns 4096L
+                every { getInt(1) } returns 0
+                every { getInt(2) } returns 0
+                every { getLong(3) } returns dateMod
+                every { getLong(4) } returns genMod
+            }
+        }
+
+        // 1) 同名同长度但内容已被外部改写：必须拒绝
+        assertFalse(
+            verifySavedGalleryUri(
+                context = context,
+                uriString = uriStr,
+                expectedBytes = 4096L,
+                expectedHash = originalHash,
+                sdkInt = 30,
+                hashCache = cache,
+                parseUri = { uri },
+                canOpen = { true },
+                computeUriBlake3 = {
+                    computeCalls++
+                    currentFileHash
+                },
+            ),
+        )
+        assertEquals(1, computeCalls)
+
+        // 2) 元数据版本未变时复用缓存（不重复全文件哈希）；版本变更后触发重算并接受匹配内容
+        currentFileHash = originalHash
+        assertFalse(
+            "版本未变时直接复用缓存的 tamperedHash 拒绝结果",
+            verifySavedGalleryUri(
+                context = context,
+                uriString = uriStr,
+                expectedBytes = 4096L,
+                expectedHash = originalHash,
+                sdkInt = 30,
+                hashCache = cache,
+                parseUri = { uri },
+                canOpen = { true },
+                computeUriBlake3 = {
+                    computeCalls++
+                    currentFileHash
+                },
+            ),
+        )
+        assertEquals(1, computeCalls)
+
+        genMod = 2L
+        assertTrue(
+            "generationModified 变化必须失效缓存并重新验哈希通过",
+            verifySavedGalleryUri(
+                context = context,
+                uriString = uriStr,
+                expectedBytes = 4096L,
+                expectedHash = originalHash,
+                sdkInt = 30,
+                hashCache = cache,
+                parseUri = { uri },
+                canOpen = { true },
+                computeUriBlake3 = {
+                    computeCalls++
+                    currentFileHash
+                },
+            ),
+        )
+        assertEquals(2, computeCalls)
+        assertTrue(
+            verifySavedGalleryUri(
+                context = context,
+                uriString = uriStr,
+                expectedBytes = 4096L,
+                expectedHash = originalHash,
+                sdkInt = 30,
+                hashCache = cache,
+                parseUri = { uri },
+                canOpen = { true },
+                computeUriBlake3 = {
+                    computeCalls++
+                    currentFileHash
+                },
+            ),
+        )
+        assertEquals("版本未变二次查看必须命中缓存不再重算哈希", 2, computeCalls)
+
+        // 3) 兜底按 P-Pass-<hash12>. 查询同样拦截同名同长度篡改文件，仅接纳内容哈希一致行
+        val collectionUri = mockk<Uri>(relaxed = true)
+        var rowIdx = -1
+        val matchCursor = mockk<Cursor>(relaxed = true) {
+            every { columnCount } returns 5
+            every { moveToNext() } answers {
+                rowIdx++
+                rowIdx < 2
+            }
+            every { getLong(0) } answers { if (rowIdx == 0) 801L else 802L }
+            every { getString(1) } answers { "P-Pass-${originalHash.take(12)}.jpg" }
+            every { getLong(2) } returns 4096L
+            every { getLong(3) } returns 200L
+            every { getLong(4) } returns 5L
+        }
+        every { resolver.query(collectionUri, any(), any(), any(), null) } returns matchCursor
+        val found = findSavedGalleryUriByDisplayName(
+            context = context,
+            asset = asset(originalHash, bytes = 4096L),
+            sdkInt = 30,
+            collectionUri = collectionUri,
+            hashCache = cache,
+            buildContentUri = { _, id -> "content://media/external/images/media/$id" },
+            canOpen = { true },
+            computeUriBlake3 = { uriArg ->
+                if (uriArg.endsWith("/801")) tamperedHash else originalHash
+            },
+        )
+        assertEquals("content://media/external/images/media/802", found?.uri)
+    }
+
+    @Test
+    fun savedToGalleryStoreDiskFailurePreservesMemoryMapForRetry() {
+        val blockerFile = File(tmp.root, "blocker-not-a-dir").apply { writeText("file-blocks-mkdir") }
+        val store = SavedToGalleryStore(blockerFile)
+
+        // put 落盘失败不得污染内存缓存
+        var putThrew = false
+        try {
+            store.put(hashA, "content://media/1", 100L)
+        } catch (_: Throwable) {
+            putThrew = true
+        }
+        assertTrue(putThrew)
+        assertNull("落盘失败后内存不得提前写入记录", store.entry(hashA))
+
+        // 清除阻塞后重试同一 put 必须成功落盘
+        assertTrue(blockerFile.delete())
+        store.put(hashA, "content://media/1", 100L)
+        assertEquals("content://media/1", SavedToGalleryStore(blockerFile).entry(hashA)?.uri)
+
+        // remove 落盘失败（用非空同名 .tmp 目录阻塞写入与 delete()）时，内存也不得先删导致后续重试返回 false
+        store.put(hashB, "content://media/2", 200L)
+        val tmpBlocker = File(blockerFile, "${SavedToGalleryStore.FILE_NAME}.tmp").apply {
+            mkdirs()
+            File(this, "lock").writeText("x")
+        }
+        var removeThrew = false
+        try {
+            store.remove(hashA)
+        } catch (_: Throwable) {
+            removeThrew = true
+        }
+        assertTrue(removeThrew)
+        assertNotNull("remove 落盘失败时内存仍必须保留 hashA，允许立即重试", store.entry(hashA))
+
+        var batchRemoveThrew = false
+        try {
+            store.remove(listOf(hashA, hashB))
+        } catch (_: Throwable) {
+            batchRemoveThrew = true
+        }
+        assertTrue(batchRemoveThrew)
+        assertEquals(setOf(hashA, hashB), store.allEntries().keys)
+
+        assertTrue(tmpBlocker.deleteRecursively())
+        assertTrue(store.remove(hashA))
+        assertNull(SavedToGalleryStore(blockerFile).entry(hashA))
+        assertEquals(1, store.remove(listOf(hashB)))
+        assertTrue(SavedToGalleryStore(blockerFile).allEntries().isEmpty())
+    }
+
+    @Test
+    fun unbindReleasedAssetsFailureDoesNotMaskUnboundOrdersAndRetriesCleanly() = runBlocking {
+        val dir = tmp.newFolder("lib-unbind-retry")
+        val savedStore = SavedToGalleryStore(dir)
+        val reader = MemoryOriginalReader().apply {
+            validUris.add("content://media/external/images/media/90")
+        }
+        var orders = listOf(
+            Order(
+                id = 301L,
+                mediaId = 90L,
+                sourceVersion = "1:4096",
+                bucketId = 1L,
+                contentHash = hashB,
+                state = OrderState.CONFIRMED,
+                attempts = 0,
+                pairingId = "pair",
+                createdAtMs = 0L,
+                updatedAtMs = 0L,
+                sourceMissing = false,
+            ),
+        )
+        val localOriginals = LocalFirstOriginals(
+            reader = reader,
+            loadIndex = { LocalSourceIndex.of(orders.asSequence()) },
+        )
+        var orderWriteHealthy = false
+        val port = DefaultLocalLibraryPort(
+            savedStore = savedStore,
+            localOriginals = localOriginals,
+            verifySavedUri = { _, _, _ -> true },
+            findSavedByDisplayName = { null },
+            copyUriToFile = { _, _ -> false },
+            openInputStreamFn = { null },
+            openFileDescriptorFn = { null },
+            markOrdersSourceMissing = { hashes ->
+                if (!orderWriteHealthy) error("backup flow runtime unavailable")
+                orders = orders.map {
+                    if (it.contentHash in hashes) it.copy(sourceMissing = true) else it
+                }
+            },
+        )
+        port.recordSavedToGallery(hashA, "content://media/external/images/media/80", 4096L)
+        assertNotNull(port.resolveValidLocalOriginal(asset(hashB)))
+
+        // 运行时不可用/写盘异常时返回 RetryRequired，保留待解绑集合且不假清本地态
+        val failedRes = port.unbindReleasedAssets(listOf(hashA, hashB))
+        assertTrue(failedRes is UnbindReleasedResult.RetryRequired)
+        assertEquals(setOf(hashA, hashB), port.pendingUnbindHashesSnapshot())
+        assertNotNull("解绑未完成前不得提前丢失 savedStore", savedStore.entry(hashA))
+
+        // 恢复后重试即使不再传参也应自动补完待解绑列表
+        orderWriteHealthy = true
+        val retryRes = port.unbindReleasedAssets(emptyList())
+        assertEquals(UnbindReleasedResult.Completed, retryRes)
+        assertTrue(port.pendingUnbindHashesSnapshot().isEmpty())
+        assertNull(savedStore.entry(hashA))
+        assertNull(localOriginals.peekFind(hashB))
+        assertNull(port.resolveValidLocalOriginal(asset(hashB)))
     }
 }

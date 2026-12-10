@@ -62,9 +62,10 @@ internal fun atomicCommitOriginalToDirectory(
     hash: String,
     declaredBytes: Long,
     isVideo: Boolean = false,
+    allowUnknownDeclaredBytes: Boolean = false,
     verifyBlake3: (File) -> String = { file -> file.inputStream().buffered().use(::blake3Hex) },
 ): File {
-    if (declaredBytes <= 0L) {
+    if (declaredBytes <= 0L && !allowUnknownDeclaredBytes) {
         runCatching { partFile.delete() }
         throw IOException("cannot commit original $hash with non-positive declaredBytes=$declaredBytes")
     }
@@ -72,12 +73,17 @@ internal fun atomicCommitOriginalToDirectory(
         throw IOException("missing inflight part file for $hash: ${partFile.name}")
     }
     val actualSize = partFile.length()
-    if (actualSize != declaredBytes) {
-        runCatching { partFile.delete() }
-        if (actualSize > declaredBytes) {
-            throw OriginalExceedsDeclaredSizeException(declaredBytes, actualSize)
+    if (declaredBytes > 0L) {
+        if (actualSize != declaredBytes) {
+            runCatching { partFile.delete() }
+            if (actualSize > declaredBytes) {
+                throw OriginalExceedsDeclaredSizeException(declaredBytes, actualSize)
+            }
+            throw IOException("original $hash size mismatch: expected=$declaredBytes actual=$actualSize")
         }
-        throw IOException("original $hash size mismatch: expected=$declaredBytes actual=$actualSize")
+    } else if (actualSize <= 0L) {
+        runCatching { partFile.delete() }
+        throw IOException("original $hash empty downloaded file")
     }
     val actualHash = try {
         verifyBlake3(partFile)
