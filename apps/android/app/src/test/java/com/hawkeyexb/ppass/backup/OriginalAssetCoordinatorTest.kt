@@ -16,6 +16,9 @@ import io.mockk.every
 import io.mockk.mockk
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -23,14 +26,20 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -877,7 +886,7 @@ class OriginalAssetCoordinatorTest {
         val asset = AssetMeta(hash = hash, mediaType = "photo", bytes = payload.size.toLong())
         env.cache.putBytes(CacheBucket.ORIGINALS, "$hash.jpg", payload)
 
-        // 1) prepareSingleShare 切换到 ioDispatcher 执行准备并在完成后释放 lease
+        // 1) prepareSingleShare 切换到 ioDispatcher 执行准备、复制期间严格持有 lease、完成后释放 lease
         val ioDispatches = AtomicInteger(0)
         val trackingIoDispatcher = object : CoroutineDispatcher() {
             override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
@@ -885,6 +894,9 @@ class OriginalAssetCoordinatorTest {
                 Dispatchers.IO.dispatch(context, block)
             }
         }
+        val ioEntered = CompletableDeferred<Unit>()
+        val ioProceed = CountDownLatch(1)
+        val gateFirstShareRoot = AtomicBoolean(true)
         val coord = OriginalAssetCoordinator(
             localLibrary = env.localLibrary,
             cache = env.cache,
@@ -896,11 +908,23 @@ class OriginalAssetCoordinatorTest {
             saveFileToGallery = { _, _ -> error("unused") },
             saveUriToGallery = { _, _ -> error("unused") },
             freeSpaceBytes = env.getSimFree,
-            shareRootDir = { env.shareDir },
+            shareRootDir = {
+                if (gateFirstShareRoot.compareAndSet(true, false)) {
+                    ioEntered.complete(Unit)
+                    ioProceed.await(5, TimeUnit.SECONDS)
+                }
+                env.shareDir
+            },
             ioDispatcher = trackingIoDispatcher,
             log = {},
         )
-        val res = coord.prepareSingleShare(asset)
+        val shareDeferred = async(Dispatchers.Default) {
+            coord.prepareSingleShare(asset)
+        }
+        ioEntered.await()
+        assertEquals("ioDispatcher 复制期间必须持续持有桶 4 lease", 1, coord.activeLeaseCount(hash))
+        ioProceed.countDown()
+        val res = shareDeferred.await()
         assertTrue(res is SingleShareResult.TempFile)
         assertTrue("单张分享文件准备必须切到 ioDispatcher", ioDispatches.get() >= 1)
         assertEquals(0, coord.activeLeaseCount(hash))
@@ -915,49 +939,110 @@ class OriginalAssetCoordinatorTest {
         assertEquals(SingleShareResult.DirectUri("content://media/external/images/media/777"), contentRes)
         assertEquals(beforeContentDispatches, ioDispatches.get())
 
-        // 3) cancelAll 先关闭新入口并等待在途写入退出后再返回
+        // 3) cancelAll 先关闭新入口并等待在途写入退出后再返回（连续 20 轮零竞态压测）
         val hash2 = "66".repeat(32)
         val asset2 = AssetMeta(hash = hash2, mediaType = "photo", bytes = 2048L)
-        val writerEntered = CompletableDeferred<Unit>()
-        val writerExited = AtomicInteger(0)
-        val coordScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val coord2 = OriginalAssetCoordinator(
-            localLibrary = env.localLibrary,
-            cache = env.cache,
-            remotePort = object : RemoteBlobPort {
-                override fun isComputerOnline(): Boolean = true
-                override suspend fun downloadOriginal(hash: String, dest: File, declaredBytes: Long, onProgress: (Long, Long) -> Unit): Long {
-                    writerEntered.complete(Unit)
-                    try {
-                        awaitCancellation()
-                    } finally {
-                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
-                            // 模拟磁盘流关闭收尾延迟，cancelAll 必须等此 finally 跑完后才返回
-                            delay(30L)
-                            writerExited.incrementAndGet()
+        repeat(20) { round ->
+            val writerEntered = CompletableDeferred<Unit>()
+            val writerExited = AtomicInteger(0)
+            val coordScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val coord2 = OriginalAssetCoordinator(
+                localLibrary = env.localLibrary,
+                cache = env.cache,
+                remotePort = object : RemoteBlobPort {
+                    override fun isComputerOnline(): Boolean = true
+                    override suspend fun downloadOriginal(hash: String, dest: File, declaredBytes: Long, onProgress: (Long, Long) -> Unit): Long {
+                        writerEntered.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) {
+                                // 模拟磁盘流关闭收尾延迟，cancelAll 必须等此 finally 跑完后才返回
+                                yield()
+                                delay(15L)
+                                writerExited.incrementAndGet()
+                            }
                         }
                     }
-                }
-            },
-            saveFileToGallery = { _, _ -> error("unused") },
-            saveUriToGallery = { _, _ -> error("unused") },
-            freeSpaceBytes = env.getSimFree,
-            shareRootDir = { env.shareDir },
-            coordinatorScope = coordScope,
-            ioDispatcher = trackingIoDispatcher,
-            log = {},
-        )
-        val dlJob = launch(Dispatchers.Default) {
-            coord2.ensureOriginalForView(asset2)
+                },
+                saveFileToGallery = { _, _ -> error("unused") },
+                saveUriToGallery = { _, _ -> error("unused") },
+                freeSpaceBytes = env.getSimFree,
+                shareRootDir = { env.shareDir },
+                coordinatorScope = coordScope,
+                ioDispatcher = trackingIoDispatcher,
+                log = {},
+            )
+            val dlJob = launch(Dispatchers.Default) {
+                coord2.ensureOriginalForView(asset2)
+            }
+            writerEntered.await()
+            coord2.cancelAll()
+            assertEquals("第 $round 轮 cancelAll 返回时在途写入协程必须已完全退出", 1, writerExited.get())
+            assertEquals(
+                "第 $round 轮关闭后发起新任务必须直接拒绝",
+                OriginalAcquireResult.Failed(OriginalFailureReason.FAILED),
+                coord2.ensureOriginalForView(asset2),
+            )
+            dlJob.cancelAndJoin()
+            coordScope.cancel()
         }
-        writerEntered.await()
-        coord2.cancelAll()
-        assertEquals("cancelAll 返回时在途写入协程必须已完全退出", 1, writerExited.get())
-        assertEquals(
-            "关闭后发起新任务必须直接拒绝",
-            OriginalAcquireResult.Failed(OriginalFailureReason.FAILED),
-            coord2.ensureOriginalForView(asset2),
-        )
-        dlJob.cancel()
+    }
+
+    @Test
+    fun cancelAllConcurrentlyWithLaunchNeverMissesUnpublishedInFlightJob() = runBlocking {
+        val env = buildTestEnvironment()
+        val asset = AssetMeta(hash = "68".repeat(32), mediaType = "photo", bytes = 2048L)
+        repeat(30) { round ->
+            val writerEntered = AtomicInteger(0)
+            val writerExited = AtomicInteger(0)
+            val coordScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+            val coord = OriginalAssetCoordinator(
+                localLibrary = env.localLibrary,
+                cache = env.cache,
+                remotePort = object : RemoteBlobPort {
+                    override fun isComputerOnline(): Boolean = true
+                    override suspend fun downloadOriginal(hash: String, dest: File, declaredBytes: Long, onProgress: (Long, Long) -> Unit): Long {
+                        writerEntered.incrementAndGet()
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            withContext(NonCancellable) {
+                                yield()
+                                delay(10L)
+                                writerExited.incrementAndGet()
+                            }
+                        }
+                    }
+                },
+                saveFileToGallery = { _, _ -> error("unused") },
+                saveUriToGallery = { _, _ -> error("unused") },
+                freeSpaceBytes = env.getSimFree,
+                shareRootDir = { env.shareDir },
+                coordinatorScope = coordScope,
+                log = {},
+            )
+            val dlJob = launch(Dispatchers.Default) {
+                coord.ensureOriginalForView(asset)
+            }
+            if (round % 2 == 1) {
+                yield()
+            }
+            coord.cancelAll()
+            val enteredAtCancelReturn = writerEntered.get()
+            assertEquals(
+                "第 $round 轮并发 cancelAll 返回前，凡已进入的写入任务必须全部退出 (entered=$enteredAtCancelReturn)",
+                enteredAtCancelReturn,
+                writerExited.get(),
+            )
+            dlJob.cancelAndJoin()
+            coordScope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
+            assertEquals(
+                "第 $round 轮 cancelAll 返回后绝不应延迟启动曾竞态的任务",
+                enteredAtCancelReturn,
+                writerEntered.get(),
+            )
+            coordScope.cancel()
+        }
     }
 }

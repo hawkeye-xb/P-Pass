@@ -164,7 +164,13 @@ internal class OriginalAssetCoordinator(
     private val pendingPromoteEvictions = HashSet<String>()
     private val activeSaveJobs = HashMap<String, MutableSet<Job>>()
     private val activeStagingJobs = HashSet<Job>()
+    private val activeWriterJobs = ConcurrentHashMap.newKeySet<Job>()
     private val subscriberSeq = AtomicLong(0L)
+
+    private fun trackWriterJob(job: Job) {
+        activeWriterJobs.add(job)
+        job.invokeOnCompletion { activeWriterJobs.remove(job) }
+    }
 
     fun isOversizedForBucket4(bytes: Long): Boolean {
         val bucket4Limit = cache.quota.limitFor(CacheBucket.ORIGINALS)
@@ -364,6 +370,7 @@ internal class OriginalAssetCoordinator(
             }
             selfRef = deferred
             activeSaveJobs.getOrPut(key) { HashSet() }.add(deferred)
+            trackWriterJob(deferred)
             deferred.invokeOnCompletion {
                 if (!bodyEntered.get()) {
                     coordinatorScope.launch(NonCancellable) {
@@ -521,6 +528,7 @@ internal class OriginalAssetCoordinator(
             }
             if (callersJob != null) {
                 activeStagingJobs.add(callersJob)
+                activeWriterJobs.add(callersJob)
             }
         }
         val parent = dest.absoluteFile.parentFile ?: shareRootDir()
@@ -543,12 +551,13 @@ internal class OriginalAssetCoordinator(
                 runCatching { partFile.delete() }
             }
             kotlinx.coroutines.coroutineScope {
-                val job = launch {
+                val job = launch(start = CoroutineStart.LAZY) {
                     remotePort.downloadOriginal(hash, partFile, effective.bytes) { received, _ ->
                         guard.onBytes(received)
                     }
                 }
                 dlJob.set(job)
+                job.start()
                 job.join()
             }
             if (guard.exceededAt >= 0L) {
@@ -588,6 +597,7 @@ internal class OriginalAssetCoordinator(
             throw OriginalFetchFailureException(mapRemoteExceptionToReason(t), t.message ?: "staging fetch failed")
         } finally {
             if (callersJob != null) {
+                activeWriterJobs.remove(callersJob)
                 withContext(NonCancellable) {
                     mutex.withLock {
                         activeStagingJobs.remove(callersJob)
@@ -621,9 +631,10 @@ internal class OriginalAssetCoordinator(
             activeSaveJobs.clear()
             val stagingJobsCopy = activeStagingJobs.toList()
             activeStagingJobs.clear()
+            val writerJobsCopy = activeWriterJobs.toList()
             val slotsCopy = oversizedSlots.values.toList()
             oversizedSlots.clear()
-            CancelSnapshot(tasksCopy, saveJobsCopy, stagingJobsCopy, slotsCopy)
+            CancelSnapshot(tasksCopy, saveJobsCopy, stagingJobsCopy, writerJobsCopy, slotsCopy)
         }
         for (task in snapshot.tasks) {
             task.job?.cancel()
@@ -635,7 +646,15 @@ internal class OriginalAssetCoordinator(
         for (job in snapshot.stagingJobs) {
             job.cancel()
         }
-        val allJobs = snapshot.tasks.mapNotNull { it.job } + snapshot.saveJobs + snapshot.stagingJobs
+        for (job in snapshot.writerJobs) {
+            job.cancel()
+        }
+        val allJobs = (
+            snapshot.tasks.mapNotNull { it.job } +
+                snapshot.saveJobs +
+                snapshot.stagingJobs +
+                snapshot.writerJobs
+            ).distinct()
         withTimeoutOrNull(3_000L) {
             for (job in allJobs) {
                 runCatching { job.join() }
@@ -659,6 +678,7 @@ internal class OriginalAssetCoordinator(
         val tasks: List<InFlightTask>,
         val saveJobs: List<Job>,
         val stagingJobs: List<Job>,
+        val writerJobs: List<Job>,
         val slots: List<OversizedSlot>,
     )
 
@@ -682,7 +702,7 @@ internal class OriginalAssetCoordinator(
             CacheBucket.LOW_SPACE_EVICTION_ORDER
         }
 
-        var createdNewTask = false
+        var jobToStart: Job? = null
         lateinit var task: InFlightTask
         mutex.withLock {
             if (closed) {
@@ -720,12 +740,17 @@ internal class OriginalAssetCoordinator(
                     deferred = CompletableDeferred(),
                     subscribers = mutableListOf(subscriber),
                 )
+                val lazyJob = coordinatorScope.launch(start = CoroutineStart.LAZY) {
+                    runSingleFlightDownload(effective, key, task, oversized)
+                }
+                task.job = lazyJob
                 inFlight[key] = task
-                createdNewTask = true
+                trackWriterJob(lazyJob)
+                jobToStart = lazyJob
             }
         }
 
-        if (!createdNewTask && purpose == SubscriberPurpose.SAVE) {
+        if (jobToStart == null && purpose == SubscriberPurpose.SAVE) {
             // 已有查看任务在飞时追加保存订阅：预先核对保存空间余量，超大单图严禁回收桶 1 / 桶 2。
             if (!ensureStorageHeadroom(requiredFreeBytesForViewOrShare(effective.bytes), allowedBuckets)) {
                 withContext(NonCancellable) {
@@ -735,12 +760,7 @@ internal class OriginalAssetCoordinator(
             }
         }
 
-        if (createdNewTask) {
-            val job = coordinatorScope.launch {
-                runSingleFlightDownload(effective, key, task, oversized)
-            }
-            task.job = job
-        }
+        jobToStart?.start()
 
         return try {
             task.deferred.await()
@@ -775,13 +795,17 @@ internal class OriginalAssetCoordinator(
             createInflightPartFile(targetDir)
         } catch (t: Throwable) {
             if (oversized) cleanupSlotDir(targetDir)
-            completeTask(key, task, OriginalAcquireResult.Failed(OriginalFailureReason.FAILED))
+            withContext(NonCancellable) {
+                completeTask(key, task, OriginalAcquireResult.Failed(OriginalFailureReason.FAILED))
+            }
             return
         }
         task.partFilePath = partFile.absolutePath
         val protectPrefix = originalBucketPrefix(key)
+        var bucket4Protected = false
         if (!oversized) {
             cache.protect(protectPrefix)
+            bucket4Protected = true
         }
         val guard = OriginalSizeGuard(asset.bytes) {
             task.job?.cancel()
@@ -835,7 +859,10 @@ internal class OriginalAssetCoordinator(
                     verifyBlake3 = verifyBlake3,
                 )
                 if (closed) {
-                    cache.unprotect(protectPrefix)
+                    if (bucket4Protected) {
+                        bucket4Protected = false
+                        cache.unprotect(protectPrefix)
+                    }
                     cache.removeByPrefixIfUnprotected(CacheBucket.ORIGINALS, protectPrefix)
                     throw CancellationException("coordinator closed")
                 }
@@ -845,7 +872,9 @@ internal class OriginalAssetCoordinator(
         } catch (e: CancellationException) {
             runCatching { partFile.delete() }
             if (oversized) cleanupSlotDir(targetDir)
-            completeTask(key, task, OriginalAcquireResult.Failed(OriginalFailureReason.FAILED))
+            withContext(NonCancellable) {
+                completeTask(key, task, OriginalAcquireResult.Failed(OriginalFailureReason.FAILED))
+            }
         } catch (t: Throwable) {
             runCatching { partFile.delete() }
             if (oversized) cleanupSlotDir(targetDir)
@@ -854,7 +883,8 @@ internal class OriginalAssetCoordinator(
             // Reason::NotFound 等远端失败绝不删桶 1 / 桶 2 已缓存的 256 / 1440 底图。
             completeTask(key, task, OriginalAcquireResult.Failed(reason))
         } finally {
-            if (!oversized) {
+            if (bucket4Protected) {
+                bucket4Protected = false
                 cache.unprotect(protectPrefix)
             }
         }
@@ -929,6 +959,20 @@ internal class OriginalAssetCoordinator(
 
     private suspend fun materializeShareTempFile(source: File, asset: AssetMeta): SingleShareResult =
         withContext(ioDispatcher) {
+            val writerJob = currentCoroutineContext()[Job]
+            val rejected = mutex.withLock {
+                if (closed) {
+                    true
+                } else {
+                    if (writerJob != null) {
+                        activeWriterJobs.add(writerJob)
+                    }
+                    false
+                }
+            }
+            if (rejected) {
+                return@withContext SingleShareResult.Failed(OriginalFailureReason.FAILED)
+            }
             val root = shareRootDir().apply { mkdirs() }
             val sessionDir = File(root, "single-share-${System.nanoTime()}-${UUID.randomUUID().toString().take(8)}")
             sessionDir.mkdirs()
@@ -937,19 +981,37 @@ internal class OriginalAssetCoordinator(
             val ext = mimeExtension(sniffMimeFromHeader(source, isVideo))
             val target = File(sessionDir, "share-${asset.hash.take(16)}.$ext")
             try {
+                if (closed) {
+                    ActiveBatchShareRegistry.unregister(sessionDir)
+                    runCatching { sessionDir.deleteRecursively() }
+                    return@withContext SingleShareResult.Failed(OriginalFailureReason.FAILED)
+                }
                 try {
                     Files.createLink(target.toPath(), source.toPath())
                 } catch (_: Throwable) {
                     source.copyTo(target, overwrite = true)
                 }
+                if (closed) {
+                    ActiveBatchShareRegistry.unregister(sessionDir)
+                    runCatching { sessionDir.deleteRecursively() }
+                    return@withContext SingleShareResult.Failed(OriginalFailureReason.FAILED)
+                }
                 SingleShareResult.TempFile(
                     filePath = target.absolutePath,
                     sessionDirPath = sessionDir.absolutePath,
                 )
+            } catch (e: CancellationException) {
+                ActiveBatchShareRegistry.unregister(sessionDir)
+                runCatching { sessionDir.deleteRecursively() }
+                throw e
             } catch (_: Throwable) {
                 ActiveBatchShareRegistry.unregister(sessionDir)
                 runCatching { sessionDir.deleteRecursively() }
                 SingleShareResult.Failed(OriginalFailureReason.FAILED)
+            } finally {
+                if (writerJob != null) {
+                    activeWriterJobs.remove(writerJob)
+                }
             }
         }
 
