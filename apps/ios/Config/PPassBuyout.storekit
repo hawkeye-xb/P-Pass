@@ -1,0 +1,107 @@
+{
+  "identifier" : "E4C3B2A1-8F7E-4D6C-9B5A-2C1D0E9F8A7B",
+  "nonRenewingSubscriptions" : [
+
+  ],
+  "products" : [
+    {
+      "displayPrice" : "1.00",
+      "familyShareable" : false,
+      "internalID" : "10000001",
+      "localizations" : [
+        {
+          "description" : "One-time lifetime access on this device.",
+          "displayName" : "Personal Lifetime",
+          "locale" : "en_US"
+        },
+        {
+          "description" : "本设备一次买断终身完整版。",
+          "displayName" : "个人终身版",
+          "locale" : "zh_CN"
+        }
+      ],
+      "productID" : "com.hawkeyexb.ppass.lifetime.personal",
+      "referenceName" : "Personal Lifetime",
+      "type" : "NonConsumable"
+    },
+    {
+      "displayPrice" : "2.00",
+      "familyShareable" : true,
+      "internalID" : "10000002",
+      "localizations" : [
+        {
+          "description" : "One-time lifetime access with Apple Family Sharing.",
+          "displayName" : "Family Lifetime",
+          "locale" : "en_US"
+        },
+        {
+          "description" : "一次买断终身完整版，支持苹果家庭共享。",
+          "displayName" : "家庭终身版",
+          "locale" : "zh_CN"
+        }
+      ],
+      "productID" : "com.hawkeyexb.ppass.lifetime.family",
+      "referenceName" : "Family Lifetime",
+      "type" : "NonConsumable"
+    }
+  ],
+  "settings" : {
+    "_failTransactionsEnabled" : false,
+    "_locale" : "en_US",
+    "_storefront" : "USA",
+    "_storeKitErrors" : [
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Load Products"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Purchase"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Verification"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "App Store Sync"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Subscription Status"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "App Transaction"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Manage Subscriptions Sheet"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Refund Request Sheet"
+      },
+      {
+        "current" : null,
+        "enabled" : false,
+        "name" : "Offer Code Redeem Sheet"
+      }
+    ]
+  },
+  "subscriptionGroups" : [
+
+  ],
+  "version" : {
+    "major" : 4,
+    "minor" : 0
+  }
+}

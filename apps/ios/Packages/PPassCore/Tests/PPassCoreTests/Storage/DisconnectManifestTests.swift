@@ -194,6 +194,20 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertEqual(DisconnectState.pairingRemovedNotice.disposition, .keep)
     }
 
+    /// Keychain 试用账本必须在断开清单登记为 `.keep`（`.keychain` 域），且不污染文件系统门禁检查。
+    func testTrialLedgerIsRegisteredAsKeychainKeepAndSurvivesDisconnect() throws {
+        XCTAssertEqual(DisconnectState.trialLedger.base, .keychain)
+        XCTAssertEqual(DisconnectState.trialLedger.disposition, .keep)
+        XCTAssertEqual(DisconnectState.trialLedger.path, EntitlementConstants.trialLedgerKeychainIdentifier)
+
+        let tmp = TempDir()
+        try populate(tmp.url)
+        try applyDisconnectManifest(root: tmp.url, runtime: RecordingRuntime())
+        XCTAssertEqual(unregisteredStatePaths(root: tmp.url), [])
+        tmp.write("unregistered-entitlement-cache.json", "{}")
+        XCTAssertEqual(unregisteredStatePaths(root: tmp.url), ["unregistered-entitlement-cache.json"])
+    }
+
     /// 每一行都有依据，CLEAR / RESET / STOP 只出现在定过语义的行上。
     func testEveryRowHasABasis() {
         for row in DisconnectState.allCases {
