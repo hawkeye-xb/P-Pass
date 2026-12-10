@@ -109,7 +109,16 @@ enum class DisconnectState(
     ),
     VIDEO_SEGMENT_BUCKET_CACHE(
         StateLocation.CACHE, "cache-video-segments", DisconnectDisposition.CLEAR,
-        "#2174：三桶有界缓存桶 3（视频分片 / 视频缓存），属于当前配对电脑的内容，断开后清空",
+        "#2174：四桶有界缓存桶 3（视频分片 / 视频缓存），属于当前配对电脑的内容，断开后清空",
+    ),
+    ORIGINALS_BUCKET_CACHE(
+        StateLocation.CACHE, "cache-originals", DisconnectDisposition.CLEAR,
+        "#1732 0.13.3：四桶有界缓存桶 4（按需拉取静态原图），属于当前配对电脑的内容，断开后清空",
+    ),
+    SAVED_TO_GALLERY(
+        StateLocation.FILES, SavedToGalleryStore.FILE_NAME, DisconnectDisposition.CLEAR,
+        "#1732 0.13.3：本机存回系统相册 URI 加速映射，与当前配对电脑时间线对应，断开后清空",
+        owners = listOf("com.hawkeyexb.ppass.backup.SavedToGalleryStore"),
     ),
     SHARE_CACHE(
         StateLocation.CACHE, "share", DisconnectDisposition.CLEAR,

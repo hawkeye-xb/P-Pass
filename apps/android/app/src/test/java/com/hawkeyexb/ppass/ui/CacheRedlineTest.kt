@@ -42,16 +42,21 @@ class CacheRedlineTest {
         assertEquals(emptyList<String>(), staleThumbKeys(emptyList(), setOf("aaa")))
     }
 
-    // ── 三桶有界与物理隔离守卫（替代旧 MOB-04 禁止落盘规则） ──
+    // ── 四桶有界与物理隔离守卫（替代旧 MOB-04 禁止落盘规则） ──
 
     @Test
-    fun threeBucketQuotaIsAlwaysBoundedAndIsolated() {
+    fun fourBucketQuotaIsAlwaysBoundedAndIsolated() {
         val buckets = CacheBucket.entries
-        assertEquals(3, buckets.size)
-        assertEquals(3, buckets.map { it.dirName }.toSet().size)
+        assertEquals(4, buckets.size)
+        assertEquals(4, buckets.map { it.dirName }.toSet().size)
         assertEquals(100, buckets.sumOf { it.ratioPercent })
         assertEquals(
-            listOf(CacheBucket.VIDEO_SEGMENT, CacheBucket.PREVIEW_1440, CacheBucket.THUMB_256),
+            listOf(
+                CacheBucket.ORIGINALS,
+                CacheBucket.VIDEO_SEGMENT,
+                CacheBucket.PREVIEW_1440,
+                CacheBucket.THUMB_256,
+            ),
             CacheBucket.LOW_SPACE_EVICTION_ORDER,
         )
 
@@ -62,6 +67,7 @@ class CacheRedlineTest {
         assertTrue(high.thumb256Bytes <= CacheBucket.THUMB_256.maxBytes)
         assertTrue(high.preview1440Bytes <= CacheBucket.PREVIEW_1440.maxBytes)
         assertTrue(high.videoSegmentBytes <= CacheBucket.VIDEO_SEGMENT.maxBytes)
+        assertTrue(high.originalsBytes <= CacheBucket.ORIGINALS.maxBytes)
     }
 
     @Test

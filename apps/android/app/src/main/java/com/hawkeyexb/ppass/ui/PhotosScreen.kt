@@ -2,11 +2,15 @@ package com.hawkeyexb.ppass.ui
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
+import android.text.format.Formatter
 import android.util.Base64
 import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -46,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -66,10 +71,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -80,19 +88,32 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.hawkeyexb.ppass.R
-import com.hawkeyexb.ppass.backup.AndroidOriginalReader
+import com.hawkeyexb.ppass.backup.AndroidOriginalImageDecoder
+import com.hawkeyexb.ppass.backup.AppOriginalServices
+import com.hawkeyexb.ppass.backup.ImageHeaderInfo
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
-import com.hawkeyexb.ppass.backup.LocalFirstOriginals
 import com.hawkeyexb.ppass.backup.MediaAccess
-import com.hawkeyexb.ppass.backup.readLocalSourceIndex
-import com.hawkeyexb.ppass.backup.resolveLocalMediaUri
+import com.hawkeyexb.ppass.backup.OriginalAcquireResult
+import com.hawkeyexb.ppass.backup.OriginalTextureLifecycle
+import com.hawkeyexb.ppass.backup.REGION_ZOOM_THRESHOLD
+import com.hawkeyexb.ppass.backup.RegionDecodeSession
+import com.hawkeyexb.ppass.backup.SaveOriginalResult
+import com.hawkeyexb.ppass.backup.SingleShareResult
+import com.hawkeyexb.ppass.backup.VisibleRegionTilePlan
+import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
 import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
+import com.hawkeyexb.ppass.cache.originalBucketPrefix
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.proto.AlbumAddItemsReply
 import com.hawkeyexb.ppass.proto.AlbumAddItemsRequest
@@ -384,11 +405,17 @@ internal fun filterAssetsBySource(
     assets: List<AssetMeta>,
     filter: TimelineFilter,
     localNodeId: String?,
+    localGalleryHashes: Set<String> = emptySet(),
 ): List<AssetMeta> = when (filter) {
     TimelineFilter.All -> assets
-    TimelineFilter.LocalOnly -> localNodeId?.let { local ->
-        assets.filter { it.sourceDeviceOrNull() == local }
-    } ?: emptyList()
+    TimelineFilter.LocalOnly -> if (localNodeId == null && localGalleryHashes.isEmpty()) {
+        emptyList()
+    } else {
+        assets.filter {
+            (localNodeId != null && it.sourceDeviceOrNull() == localNodeId) ||
+                it.hash.lowercase() in localGalleryHashes
+        }
+    }
     TimelineFilter.Family -> localNodeId?.let { local ->
         assets.filter { it.sourceDeviceOrNull()?.let { source -> source != local } == true }
     } ?: emptyList()
@@ -435,6 +462,8 @@ internal fun PhotosScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val loader = holder.loader
+    val localLibrary = remember(context) { AppOriginalServices.localLibrary(context) }
+    val localRevision by localLibrary.revisions.collectAsState()
     val localMedia = rememberLocalSourceLoader(loader, context)
     val items = holder.items
     val next = holder.next
@@ -452,7 +481,8 @@ internal fun PhotosScreen(
     var batchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var showAlbumPicker by remember { mutableStateOf(false) }
     val localNodeId = loader?.localNodeIdHex()
-    val shown = filterAssetsBySource(items, filter, localNodeId)
+    val localGalleryHashes = remember(localRevision, items.size) { localLibrary.knownLocalHashesSnapshot() }
+    val shown = filterAssetsBySource(items, filter, localNodeId, localGalleryHashes = localGalleryHashes)
     val sharedAlbums = remember(holder.albums, localNodeId) {
         partitionAlbums(holder.albums.albums, localNodeId).shared
     }
@@ -494,6 +524,7 @@ internal fun PhotosScreen(
             session = currentViewer,
             localNodeId = localNodeId,
             motionClipResolver = motionClipResolver,
+            isOnline = connection.isConnected,
         ) { updateViewer(null) }
         return
     }
@@ -784,6 +815,8 @@ internal fun PhotosScreen(
                                 localMedia = localMedia,
                                 assets = targets,
                                 localNodeId = localNodeId,
+                                coordinator = loader?.let { AppOriginalServices.coordinator(context, it, connection.isConnected) },
+                                localLibrary = localLibrary,
                                 onProgress = { done, total ->
                                     batchStatus = BatchBusyStatus.Saving(done, total)
                                 },
@@ -810,6 +843,8 @@ internal fun PhotosScreen(
                                 localMedia = localMedia,
                                 assets = targets,
                                 localNodeId = localNodeId,
+                                coordinator = loader?.let { AppOriginalServices.coordinator(context, it, connection.isConnected) },
+                                localLibrary = localLibrary,
                                 onProgress = { done, total ->
                                     batchStatus = BatchBusyStatus.Sharing(done, total)
                                 },
@@ -905,18 +940,14 @@ internal fun rememberLocalSourceLoader(
     context: Context,
 ): LocalFirstLoader<Bitmap> {
     val app = context.applicationContext
-    val originals = remember(app) {
-        LocalFirstOriginals(
-            reader = AndroidOriginalReader(app),
-            loadIndex = { withContext(Dispatchers.IO) { readLocalSourceIndex() } },
-            resolveUri = { mediaType, mediaId -> resolveLocalMediaUri(app, mediaType, mediaId) },
-        )
-    }
-    return remember(loader, originals) {
+    val originals = remember(app) { AppOriginalServices.localOriginals(app) }
+    val localLibrary = remember(app) { AppOriginalServices.localLibrary(app) }
+    return remember(loader, originals, localLibrary) {
         LocalFirstLoader(
             local = originals,
             remoteThumb = { hash, size -> loader?.thumb(hash, size) },
             remoteDownload = { hash, dest -> loader?.download(hash, dest) { _, _ -> } },
+            localLibrary = localLibrary,
         )
     }
 }
@@ -1038,6 +1069,7 @@ internal fun MediaViewer(
     localNodeId: String?,
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
+    isOnline: Boolean = true,
     onClose: () -> Unit,
 ) {
     val pagerState = rememberPagerState(
@@ -1068,11 +1100,20 @@ internal fun MediaViewer(
                 motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                 isActivePage = isActivePage,
                 openMotionClipReader = pageMotionClipReader,
+                loader = loader,
+                isOnline = isOnline,
                 onClose = onClose,
             )
         }
     }
 }
+
+private data class DecodedTileOverlay(
+    val bitmap: Bitmap,
+    val plan: VisibleRegionTilePlan,
+    val displayWidth: Int,
+    val displayHeight: Int,
+)
 
 @Composable
 private fun PhotoViewer(
@@ -1082,8 +1123,68 @@ private fun PhotoViewer(
     motionClip: MotionClipRef? = null,
     isActivePage: Boolean = true,
     openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
+    loader: TimelineLoader? = null,
+    isOnline: Boolean = true,
     onClose: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val mediaCache = remember(context) { AppMediaCache.get(context) }
+    val localLibrary = remember(context) { AppOriginalServices.localLibrary(context) }
+    val localRevision by localLibrary.revisions.collectAsState()
+    val coordinator = remember(context, loader, isOnline) {
+        loader?.let { AppOriginalServices.coordinator(context, it, isOnline) }
+    }
+    val imageDecoder = remember(localLibrary) { AndroidOriginalImageDecoder(localLibrary) }
+
+    var pageState by remember(asset.hash) {
+        mutableStateOf(
+            PageAssetState(
+                assetHash = asset.hash,
+                inSystemGallery = localLibrary.peekKnownInGallery(asset.hash),
+                displaySource = ViewerDisplaySource.PREVIEW_1440,
+            ),
+        )
+    }
+
+    LaunchedEffect(asset.hash, asset.bytes, localRevision, coordinator) {
+        val c = coordinator
+        if (c != null) {
+            val probed = c.probeAsset(asset)
+            pageState = if (pageState.loadPhase == OriginalLoadPhase.LOADING) {
+                pageState.copy(inSystemGallery = probed.inSystemGallery)
+            } else {
+                probed.copy(lastFailure = pageState.lastFailure.takeIf { !probed.inSystemGallery && probed.originalHandle == null })
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, localLibrary) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch { localLibrary.invalidate() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val hasCachedHandle = pageState.originalHandle is OriginalHandle.CachedFile
+    DisposableEffect(coordinator, asset.hash, hasCachedHandle, isActivePage) {
+        val c = coordinator
+        val leaseJob = if (c != null && hasCachedHandle && isActivePage) {
+            c.acquireLeaseAsync(asset.hash)
+        } else {
+            null
+        }
+        onDispose {
+            if (c != null && leaseJob != null) {
+                c.releaseLeaseAfter(leaseJob, asset.hash)
+            }
+        }
+    }
+
     // 大图查看优先请求 S1440（老服务端自动降级 S1024）并缓存进桶 2，未加载前先展示 256 缓存或 thumbhash 占位。
     var previewMissing by remember(asset.hash) { mutableStateOf(false) }
     val initialPreview = remember(asset.hash, asset.thumbhash) {
@@ -1103,6 +1204,103 @@ private fun PhotoViewer(
         previewMissing = value == null
     }
     val zoomableState = rememberZoomableState()
+    var stageSizePx by remember(asset.hash) { mutableStateOf(IntSize.Zero) }
+    val textureLifecycle = remember(asset.hash) { OriginalTextureLifecycle<Bitmap, RegionDecodeSession>() }
+    var baseOriginalBmp by remember(asset.hash) { mutableStateOf<Bitmap?>(null) }
+    var headerInfo by remember(asset.hash) { mutableStateOf<ImageHeaderInfo?>(null) }
+    var regionSession by remember(asset.hash) { mutableStateOf<RegionDecodeSession?>(null) }
+    var tileOverlay by remember(asset.hash) { mutableStateOf<DecodedTileOverlay?>(null) }
+
+    DisposableEffect(textureLifecycle) {
+        onDispose {
+            tileOverlay = null
+            baseOriginalBmp = null
+            headerInfo = null
+            regionSession = null
+            textureLifecycle.releaseAll()
+        }
+    }
+
+    LaunchedEffect(isActivePage, pageState.originalHandle, stageSizePx) {
+        if (!isActivePage || pageState.originalHandle == null) {
+            tileOverlay = null
+            baseOriginalBmp = null
+            headerInfo = null
+            regionSession?.close()
+            regionSession = null
+            textureLifecycle.setActive(false)
+            return@LaunchedEffect
+        }
+        if (stageSizePx.width <= 0 || stageSizePx.height <= 0) return@LaunchedEffect
+        textureLifecycle.setActive(true)
+        val handle = pageState.originalHandle ?: return@LaunchedEffect
+        val decoded = withContext(Dispatchers.IO) {
+            imageDecoder.decodeScreenSizedBitmap(handle, stageSizePx.width, stageSizePx.height)
+        }
+        if (decoded != null) {
+            textureLifecycle.attachBase(decoded.bitmap)
+            baseOriginalBmp = decoded.bitmap
+            headerInfo = decoded.header
+            val session = withContext(Dispatchers.IO) {
+                imageDecoder.openRegionSession(handle, decoded.header)
+            }
+            textureLifecycle.attachSession(session)
+            regionSession = session
+        }
+    }
+
+    val userZoom = zoomableState.contentTransformation.scaleMetadata.userZoom
+    val transformedBounds = zoomableState.transformedContentBounds
+    val currentTilePlan = remember(
+        isActivePage,
+        userZoom,
+        headerInfo,
+        stageSizePx,
+        transformedBounds.left,
+        transformedBounds.top,
+        transformedBounds.right,
+        transformedBounds.bottom,
+    ) {
+        val h = headerInfo
+        if (!isActivePage || h == null || userZoom <= REGION_ZOOM_THRESHOLD) {
+            null
+        } else {
+            computeVisibleRegionTilePlan(
+                displayWidth = h.displayWidth,
+                displayHeight = h.displayHeight,
+                viewportWidthPx = stageSizePx.width,
+                viewportHeightPx = stageSizePx.height,
+                boundsLeft = transformedBounds.left,
+                boundsTop = transformedBounds.top,
+                boundsRight = transformedBounds.right,
+                boundsBottom = transformedBounds.bottom,
+            )
+        }
+    }
+
+    LaunchedEffect(isActivePage, regionSession, currentTilePlan) {
+        val session = regionSession
+        val plan = currentTilePlan
+        if (!isActivePage || session == null || plan == null) {
+            tileOverlay = null
+            textureLifecycle.clearTile()
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(50L)
+        val tile = withContext(Dispatchers.IO) {
+            session.decodeTile(plan)
+        }
+        if (tile != null) {
+            textureLifecycle.attachTile(tile)
+            tileOverlay = DecodedTileOverlay(
+                bitmap = tile,
+                plan = plan,
+                displayWidth = session.header.displayWidth,
+                displayHeight = session.header.displayHeight,
+            )
+        }
+    }
+
     var pullDownPx by remember(asset.hash) { mutableStateOf(0f) }
     val pullThresholdPx = with(LocalDensity.current) { 96.dp.toPx() }
     val atMinimumZoom = (zoomableState.zoomFraction ?: 0f) <= 0f
@@ -1131,15 +1329,13 @@ private fun PhotoViewer(
             )
         }
     }
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val mediaCache = remember(context) { AppMediaCache.get(context) }
     val resolvedClip = remember(asset.hash, asset.mediaType, motionClip) {
         resolveMotionClip(asset, rawMotionClip = motionClip)
     }
     val currentOpenMotionClipReader by rememberUpdatedState(openMotionClipReader)
     val currentIsMine by rememberUpdatedState(isMine)
     val currentLocalMedia by rememberUpdatedState(localMedia)
+    val currentCoordinator by rememberUpdatedState(coordinator)
     val liveController = remember(asset.hash, resolvedClip) {
         LivePhotoPlaybackController(
             clip = resolvedClip,
@@ -1151,6 +1347,15 @@ private fun PhotoViewer(
                     isMine = currentIsMine,
                     localMedia = currentLocalMedia,
                     openRangeReader = readerOpener,
+                    localCachedOriginal = { targetAsset ->
+                        val hit = currentCoordinator?.findAvailableLocalFile(targetAsset)
+                        if (hit != null) {
+                            val protectPrefix = if (!hit.second) originalBucketPrefix(targetAsset.hash) else null
+                            hit.first to protectPrefix
+                        } else {
+                            null
+                        }
+                    },
                 )
             },
         )
@@ -1168,11 +1373,52 @@ private fun PhotoViewer(
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
     val share = remember { shareDir(context) }
+    var activeSingleShareDirPath by rememberSaveable(asset.hash) { mutableStateOf<String?>(null) }
 
     val openLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
-        share.listFiles()?.forEach { it.delete() }
+        activeSingleShareDirPath?.let { path ->
+            val dir = File(path)
+            ActiveBatchShareRegistry.unregister(dir)
+            deleteBatchDirectoryRecursively(dir)
+            activeSingleShareDirPath = null
+        }
+        share.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+    }
+
+    fun runViewOriginal() {
+        val c = coordinator ?: return
+        if (busy || pageState.loadPhase == OriginalLoadPhase.LOADING) return
+        notice = null
+        pageState = pageState.copy(loadPhase = OriginalLoadPhase.LOADING, lastFailure = null)
+        scope.launch {
+            when (val res = c.ensureOriginalForView(asset)) {
+                is OriginalAcquireResult.Ready -> {
+                    pageState = pageState.copy(
+                        displaySource = ViewerDisplaySource.LOCAL_ORIGINAL,
+                        originalHandle = OriginalHandle.CachedFile(res.filePath, res.isOversizedSlot),
+                        loadPhase = OriginalLoadPhase.READY,
+                        lastFailure = null,
+                    )
+                }
+                is OriginalAcquireResult.LocalUriReady -> {
+                    pageState = pageState.copy(
+                        inSystemGallery = true,
+                        displaySource = ViewerDisplaySource.LOCAL_ORIGINAL,
+                        originalHandle = OriginalHandle.LocalUri(res.uri),
+                        loadPhase = OriginalLoadPhase.READY,
+                        lastFailure = null,
+                    )
+                }
+                is OriginalAcquireResult.Failed -> {
+                    pageState = pageState.copy(
+                        loadPhase = OriginalLoadPhase.IDLE,
+                        lastFailure = res.reason,
+                    )
+                }
+            }
+        }
     }
 
     fun runAssetAction(op: ViewerOp) {
@@ -1181,24 +1427,88 @@ private fun PhotoViewer(
         notice = null
         scope.launch {
             try {
-                share.listFiles()?.forEach { it.delete() }
-                val file = localMedia.fetchOriginal(asset, isMine, File(share, "asset-${asset.hash.take(16)}"))
-                when (op) {
-                    ViewerOp.Save -> {
-                        val saved = saveToGallery(context, file, asset)
-                        file.delete()
-                        notice = context.getString(
-                            if (saved.alreadyExisted) R.string.already_in_gallery
-                            else R.string.saved_to_gallery
-                        )
+                val c = coordinator
+                if (c != null) {
+                    when (op) {
+                        ViewerOp.Save -> {
+                            when (val res = c.saveOriginalToGallery(asset)) {
+                                is SaveOriginalResult.Saved -> {
+                                    pageState = c.probeAsset(asset).copy(lastFailure = null)
+                                    notice = context.getString(
+                                        if (res.alreadyExisted) R.string.already_in_gallery
+                                        else R.string.saved_to_gallery,
+                                    )
+                                }
+                                is SaveOriginalResult.Failed -> {
+                                    notice = context.getString(originalFailureMessageRes(res.reason))
+                                }
+                            }
+                        }
+                        ViewerOp.Share -> {
+                            when (val res = c.prepareSingleShare(asset)) {
+                                is SingleShareResult.DirectUri -> {
+                                    openLauncher.launch(
+                                        shareUriIntent(
+                                            context,
+                                            Uri.parse(res.uri),
+                                            asset,
+                                            context.getString(R.string.share_to),
+                                        ),
+                                    )
+                                }
+                                is SingleShareResult.TempFile -> {
+                                    activeSingleShareDirPath?.let { prevPath ->
+                                        val prevDir = File(prevPath)
+                                        if (prevDir.absolutePath != res.sessionDirPath) {
+                                            ActiveBatchShareRegistry.unregister(prevDir)
+                                            deleteBatchDirectoryRecursively(prevDir)
+                                        }
+                                    }
+                                    activeSingleShareDirPath = res.sessionDirPath
+                                    val shareFile = File(res.filePath)
+                                    try {
+                                        openLauncher.launch(
+                                            shareIntent(
+                                                context,
+                                                shareFile,
+                                                asset,
+                                                context.getString(R.string.share_to),
+                                            ),
+                                        )
+                                    } catch (t: Throwable) {
+                                        val dir = File(res.sessionDirPath)
+                                        ActiveBatchShareRegistry.unregister(dir)
+                                        deleteBatchDirectoryRecursively(dir)
+                                        activeSingleShareDirPath = null
+                                        throw t
+                                    }
+                                }
+                                is SingleShareResult.Failed -> {
+                                    notice = context.getString(originalFailureMessageRes(res.reason))
+                                }
+                            }
+                        }
                     }
-                    ViewerOp.Share -> {
-                        openLauncher.launch(
-                            shareIntent(
-                                context, file, asset,
-                                context.getString(R.string.share_to),
-                            ),
-                        )
+                } else {
+                    share.listFiles()?.filter { it.isFile }?.forEach { it.delete() }
+                    val file = localMedia.fetchOriginal(asset, isMine, File(share, "asset-${asset.hash.take(16)}"))
+                    when (op) {
+                        ViewerOp.Save -> {
+                            val saved = saveToGallery(context, file, asset)
+                            file.delete()
+                            notice = context.getString(
+                                if (saved.alreadyExisted) R.string.already_in_gallery
+                                else R.string.saved_to_gallery
+                            )
+                        }
+                        ViewerOp.Share -> {
+                            openLauncher.launch(
+                                shareIntent(
+                                    context, file, asset,
+                                    context.getString(R.string.share_to),
+                                ),
+                            )
+                        }
                     }
                 }
             } catch (_: android.content.ActivityNotFoundException) {
@@ -1215,6 +1525,7 @@ private fun PhotoViewer(
         androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
     ) {
         val chromeSpec = viewerChromeSpecOf(busy = busy)
+        val projection = projectViewerOriginalState(pageState, actionBusy = busy)
         ViewerStageScaffold(
             stageTopGapDp = 8,
             topChrome = {
@@ -1254,12 +1565,23 @@ private fun PhotoViewer(
                     fontSize = 13.sp, color = PPColor.PaperDim,
                     modifier = Modifier.padding(horizontal = 10.dp),
                 )
-                ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
+                ViewerDetailMetaRow(
+                    asset = asset,
+                    isMine = isMine,
+                    onLocalDevice = projection.inSystemGallery,
+                    overrideInSystemGallery = projection.inSystemGallery,
+                )
             },
             stage = {
-                val b = bmp
+                val b = if (isActivePage) (baseOriginalBmp ?: bmp) else bmp
                 if (b != null) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .onSizeChanged { stageSizePx = it },
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Image(
                             bitmap = b.asImageBitmap(), contentDescription = null,
                             modifier = Modifier
@@ -1284,6 +1606,35 @@ private fun PhotoViewer(
                                 ),
                             contentScale = ContentScale.Fit,
                         )
+                        val activeTile = tileOverlay
+                        if (isActivePage && activeTile != null && userZoom > REGION_ZOOM_THRESHOLD &&
+                            transformedBounds.width > 1f && transformedBounds.height > 1f
+                        ) {
+                            Canvas(Modifier.fillMaxSize().clipToBounds()) {
+                                val dstLeft = kotlin.math.round(
+                                    transformedBounds.left +
+                                        (activeTile.plan.leftPx.toFloat() / activeTile.displayWidth) * transformedBounds.width,
+                                ).toInt()
+                                val dstTop = kotlin.math.round(
+                                    transformedBounds.top +
+                                        (activeTile.plan.topPx.toFloat() / activeTile.displayHeight) * transformedBounds.height,
+                                ).toInt()
+                                val dstW = kotlin.math.round(
+                                    ((activeTile.plan.rightPx - activeTile.plan.leftPx).toFloat() / activeTile.displayWidth) *
+                                        transformedBounds.width,
+                                ).toInt().coerceAtLeast(1)
+                                val dstH = kotlin.math.round(
+                                    ((activeTile.plan.bottomPx - activeTile.plan.topPx).toFloat() / activeTile.displayHeight) *
+                                        transformedBounds.height,
+                                ).toInt().coerceAtLeast(1)
+                                drawImage(
+                                    image = activeTile.bitmap.asImageBitmap(),
+                                    dstOffset = IntOffset(dstLeft, dstTop),
+                                    dstSize = IntSize(dstW, dstH),
+                                    filterQuality = FilterQuality.Medium,
+                                )
+                            }
+                        }
                         val activePlay = livePhase as? LivePhotoPhase.Playing
                         if (activePlay != null) {
                             LivePhotoPlayer(
@@ -1306,8 +1657,42 @@ private fun PhotoViewer(
                 }
             },
             bottomChrome = {
-                val activeNotice = notice ?: liveNoticeRes?.let { stringResource(it) }
+                val activeNotice = notice
+                    ?: liveNoticeRes?.let { stringResource(it) }
+                    ?: projection.statusNoticeRes?.let { stringResource(it) }
                 activeNotice?.let { ViewerNoticeText(it) }
+                if (projection.showViewOriginalButton) {
+                    val viewLabel = when {
+                        projection.isLoadingOriginal -> stringResource(R.string.viewer_loading_original)
+                        asset.bytes > 0L -> stringResource(
+                            viewOriginalButtonTextRes(hasKnownBytes = true),
+                            Formatter.formatShortFileSize(context, asset.bytes),
+                        )
+                        else -> stringResource(viewOriginalButtonTextRes(hasKnownBytes = false))
+                    }
+                    OutlinedButton(
+                        onClick = { runViewOriginal() },
+                        enabled = projection.viewOriginalEnabled,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 6.dp)
+                            .heightIn(min = 40.dp)
+                            .testTag("viewer_btn_view_original"),
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(1.dp, PPColor.PaperDim.copy(alpha = 0.55f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = PPColor.Paper,
+                            disabledContentColor = PPColor.PaperDim,
+                        ),
+                    ) {
+                        Text(
+                            text = viewLabel,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LocalContentColor.current,
+                        )
+                    }
+                }
                 Row(
                     Modifier.fillMaxWidth().padding(top = 10.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1441,12 +1826,20 @@ internal fun ViewerDetailMetaRow(
     asset: AssetMeta,
     isMine: Boolean,
     onLocalDevice: Boolean,
+    overrideInSystemGallery: Boolean? = null,
 ) {
+    val context = LocalContext.current
+    val localLibrary = remember(context) { AppOriginalServices.localLibrary(context) }
+    val localRevision by localLibrary.revisions.collectAsState()
     @Suppress("ProduceStateDoesNotAssignValue")
-    val onLocal by produceState(initialValue = onLocalDevice, asset.hash) {
-        val localIdx = withContext(Dispatchers.IO) { runCatching { readLocalSourceIndex() }.getOrNull() }
-        value = localIdx?.find(asset.hash) != null
+    val resolvedLocal by produceState(initialValue = onLocalDevice, asset.hash, localRevision, overrideInSystemGallery) {
+        if (overrideInSystemGallery != null) {
+            value = overrideInSystemGallery
+        } else {
+            value = localLibrary.resolveValidLocalOriginal(asset) != null
+        }
     }
+    val onLocal = overrideInSystemGallery ?: resolvedLocal
     val thisDeviceLabel = stringResource(R.string.detail_source_this_device)
     val otherDeviceLabel = stringResource(R.string.detail_source_other_device)
     val info = remember(asset, isMine, onLocal, thisDeviceLabel, otherDeviceLabel) {

@@ -57,3 +57,84 @@ internal data class ViewerStageLayoutSpec(
 }
 
 internal val VIEWER_STAGE_LAYOUT = ViewerStageLayoutSpec()
+
+/** 第 2 层协调器向第 3 层 UI 交付的原图句柄（绝不跨层传递全尺寸解码位图）。 */
+internal sealed interface OriginalHandle {
+    data class LocalUri(val uri: String) : OriginalHandle
+    data class CachedFile(val filePath: String, val isOversizedSlot: Boolean = false) : OriginalHandle
+}
+
+internal enum class ViewerDisplaySource {
+    PREVIEW_1440,
+    LOCAL_ORIGINAL,
+}
+
+internal enum class OriginalLoadPhase {
+    IDLE,
+    LOADING,
+    READY,
+}
+
+internal enum class OriginalFailureReason {
+    COMPUTER_OFFLINE,
+    UNAVAILABLE,
+    STORAGE_LOW_FOR_VIEW,
+    STORAGE_LOW_FOR_SAVE,
+    FAILED,
+}
+
+internal data class PageAssetState(
+    val assetHash: String,
+    val inSystemGallery: Boolean,
+    val displaySource: ViewerDisplaySource,
+    val originalHandle: OriginalHandle? = null,
+    val loadPhase: OriginalLoadPhase = OriginalLoadPhase.IDLE,
+    val lastFailure: OriginalFailureReason? = null,
+)
+
+internal data class ViewerOriginalUiProjection(
+    val inSystemGallery: Boolean,
+    val displaySource: ViewerDisplaySource,
+    val showViewOriginalButton: Boolean,
+    val isLoadingOriginal: Boolean,
+    val viewOriginalEnabled: Boolean,
+    val statusNoticeRes: Int?,
+)
+
+internal fun originalFailureMessageRes(reason: OriginalFailureReason): Int = when (reason) {
+    OriginalFailureReason.COMPUTER_OFFLINE -> R.string.viewer_original_computer_offline
+    OriginalFailureReason.UNAVAILABLE -> R.string.viewer_original_unavailable
+    OriginalFailureReason.STORAGE_LOW_FOR_VIEW -> R.string.viewer_original_storage_low
+    OriginalFailureReason.STORAGE_LOW_FOR_SAVE -> R.string.save_storage_low
+    OriginalFailureReason.FAILED -> R.string.share_download_failed
+}
+
+internal fun viewOriginalButtonTextRes(hasKnownBytes: Boolean): Int =
+    if (hasKnownBytes) R.string.viewer_view_original else R.string.viewer_view_original_plain
+
+/**
+ * 双状态正交四态纯投影：
+ * 1. 相册有效持有 (`inSystemGallery=true`, `LOCAL_ORIGINAL`) -> 徽章「本机与电脑」、自动高清、隐藏「查看原图」；
+ * 2. 相册无但桶 4 命中 (`inSystemGallery=false`, `LOCAL_ORIGINAL`) -> 徽章「仅在电脑」、自动高清、隐藏「查看原图」；
+ * 3. 相册与桶 4 均未命中 (`inSystemGallery=false`, `PREVIEW_1440`) -> 徽章「仅在电脑」、1440 底图、显示「查看原图」；
+ * 4. 曾存回后被删/进回收站/涂改 -> `inSystemGallery` 自动回落 `false`，命中桶 4 走态 2、未命中走态 3。
+ */
+internal fun projectViewerOriginalState(
+    state: PageAssetState,
+    actionBusy: Boolean = false,
+): ViewerOriginalUiProjection {
+    val isLoading = state.loadPhase == OriginalLoadPhase.LOADING
+    val showViewButton = !state.inSystemGallery && state.displaySource == ViewerDisplaySource.PREVIEW_1440
+    return ViewerOriginalUiProjection(
+        inSystemGallery = state.inSystemGallery,
+        displaySource = state.displaySource,
+        showViewOriginalButton = showViewButton,
+        isLoadingOriginal = isLoading,
+        viewOriginalEnabled = !actionBusy && !isLoading,
+        statusNoticeRes = when {
+            isLoading -> R.string.viewer_loading_original
+            state.lastFailure != null -> originalFailureMessageRes(state.lastFailure)
+            else -> null
+        },
+    )
+}

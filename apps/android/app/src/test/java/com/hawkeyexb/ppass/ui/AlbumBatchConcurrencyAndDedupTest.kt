@@ -119,6 +119,7 @@ class AlbumBatchConcurrencyAndDedupTest {
 
         val alreadySavedItem = asset(hash = "1".repeat(64), isMine = true)
         val localMineItem = asset(hash = "2".repeat(64), isMine = true)
+        val localFamilySavedItem = asset(hash = "6".repeat(64), isMine = false)
         val localBrokenFallbackItem = asset(hash = "3".repeat(64), isMine = true)
         val cachedVideoItem = asset(hash = "4".repeat(64), isMine = false, mediaType = "video/mp4", bytes = 256L)
         val remoteItem = asset(hash = "5".repeat(64), isMine = false)
@@ -129,14 +130,24 @@ class AlbumBatchConcurrencyAndDedupTest {
         val fileSavedItems = mutableListOf<Pair<String, File>>()
 
         val summary = executeBatchSave(
-            assets = listOf(alreadySavedItem, localMineItem, localBrokenFallbackItem, cachedVideoItem, remoteItem),
+            assets = listOf(
+                alreadySavedItem,
+                localMineItem,
+                localFamilySavedItem,
+                localBrokenFallbackItem,
+                cachedVideoItem,
+                remoteItem,
+            ),
             localNodeId = me,
             stagingDir = staging,
             isAlreadySaved = { it.hash == alreadySavedItem.hash },
-            resolveLocalUri = { a, isMine ->
-                assertTrue(isMine)
+            resolveLocalUri = { a, _ ->
                 resolvedUriForHashes += a.hash
-                "content://media/external/images/media/${a.hash.take(4)}"
+                when (a.hash) {
+                    localMineItem.hash, localFamilySavedItem.hash, localBrokenFallbackItem.hash ->
+                        "content://media/external/images/media/${a.hash.take(4)}"
+                    else -> null
+                }
             },
             saveLocalUri = { uri, a ->
                 if (a.hash == localBrokenFallbackItem.hash) {
@@ -157,14 +168,18 @@ class AlbumBatchConcurrencyAndDedupTest {
             },
         )
 
-        assertEquals(BatchSaveSummary(saved = 4, alreadyExisted = 1, failed = 0), summary)
+        assertEquals(BatchSaveSummary(saved = 5, alreadyExisted = 1, failed = 0), summary)
         assertFalse("已存在相册的照片绝不能查本地或下载", alreadySavedItem.hash in resolvedUriForHashes)
         assertFalse("已存在相册的照片绝不能下载", alreadySavedItem.hash in fetchedHashes)
         assertEquals(
-            listOf("content://media/external/images/media/2222:${localMineItem.hash}"),
+            listOf(
+                "content://media/external/images/media/2222:${localMineItem.hash}",
+                "content://media/external/images/media/6666:${localFamilySavedItem.hash}",
+            ),
             directUriSavedHashes,
         )
         assertFalse("本机直存成功绝不能拉取或拷临时文件", localMineItem.hash in fetchedHashes)
+        assertFalse("跨设备已存回本机的照片移除 isMine 门控后同样零网络直存", localFamilySavedItem.hash in fetchedHashes)
         assertFalse("已完整命中的本地缓存视频绝不能重复下载", cachedVideoItem.hash in fetchedHashes)
         assertTrue("本地缓存视频直接复用且不得删除原缓存文件", cacheVideoFile.isFile)
         assertEquals(
@@ -199,9 +214,10 @@ class AlbumBatchConcurrencyAndDedupTest {
         every { ctxBlank.contentResolver } returns resolverNever
         assertFalse(isAssetSavedInGallery(ctxBlank, asset(""), sdkInt = 30, collectionUri = collectionUri))
 
-        // 1. 精确命中 P-Pass-<hash前12位>.，且 selection 必须显式限定 IS_PENDING = 0（排除未提交待写条目 = 1）
+        // 1. 精确命中 P-Pass-<hash前12位>.，且 API 30+ selection 必须显式限定 IS_PENDING = 0 AND IS_TRASHED = 0
         val matchingCursor = fakeDisplayNameCursor("P-Pass-abcdef123456.jpg")
         val pendingZeroRegex = Regex("${Regex.escape(MediaStore.MediaColumns.IS_PENDING)}\\s*=\\s*0\\b")
+        val trashedZeroRegex = Regex("${Regex.escape(MediaStore.MediaColumns.IS_TRASHED)}\\s*=\\s*0\\b")
         val resolverHit = mockk<ContentResolver>()
         every {
             resolverHit.query(
@@ -210,7 +226,8 @@ class AlbumBatchConcurrencyAndDedupTest {
                 match {
                     it.contains(MediaStore.MediaColumns.DISPLAY_NAME) &&
                         it.contains("LIKE ?") &&
-                        pendingZeroRegex.containsMatchIn(it)
+                        pendingZeroRegex.containsMatchIn(it) &&
+                        trashedZeroRegex.containsMatchIn(it)
                 },
                 match { it.contentEquals(arrayOf("$prefix%")) },
                 null,
@@ -219,6 +236,25 @@ class AlbumBatchConcurrencyAndDedupTest {
         val ctxHit = mockk<Context>()
         every { ctxHit.contentResolver } returns resolverHit
         assertTrue(isAssetSavedInGallery(ctxHit, asset(hash), sdkInt = 30, collectionUri = collectionUri))
+
+        // 1b. API 29 不带 IS_TRASHED 列（向后兼容 Android 10）
+        val resolverApi29 = mockk<ContentResolver>()
+        every {
+            resolverApi29.query(
+                collectionUri,
+                any(),
+                match {
+                    it.contains(MediaStore.MediaColumns.DISPLAY_NAME) &&
+                        pendingZeroRegex.containsMatchIn(it) &&
+                        !it.contains(MediaStore.MediaColumns.IS_TRASHED)
+                },
+                match { it.contentEquals(arrayOf("$prefix%")) },
+                null,
+            )
+        } returns fakeDisplayNameCursor("P-Pass-abcdef123456.jpg")
+        val ctxApi29 = mockk<Context>()
+        every { ctxApi29.contentResolver } returns resolverApi29
+        assertTrue(isAssetSavedInGallery(ctxApi29, asset(hash), sdkInt = 29, collectionUri = collectionUri))
 
         // 2. 通配符防误判：若 LIKE 命中其它前缀文件名，客户端前缀比对必须返回 false
         val falseLikeCursor = fakeDisplayNameCursor("P-Pass-otherfile.jpg")

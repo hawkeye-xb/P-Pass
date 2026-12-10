@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
@@ -18,6 +19,9 @@ import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,7 +29,22 @@ import kotlinx.coroutines.withContext
 internal data class LocalOriginal(val mediaId: Long, val sourceVersion: String)
 
 internal class LocalSourceIndex private constructor(private val byHash: Map<String, LocalOriginal>) {
-    fun find(hash: String): LocalOriginal? = byHash[hash]
+    fun find(hash: String): LocalOriginal? = byHash[hash] ?: byHash[hash.lowercase()]
+
+    fun hashes(): Set<String> = byHash.keys
+
+    fun without(hashes: Collection<String>): LocalSourceIndex {
+        if (hashes.isEmpty() || byHash.isEmpty()) return this
+        val drop = HashSet<String>(hashes.size * 2)
+        for (h in hashes) {
+            drop.add(h)
+            drop.add(h.lowercase())
+        }
+        val filtered = byHash.filterKeys { k -> k !in drop && k.lowercase() !in drop }
+        return if (filtered.size == byHash.size) this
+        else if (filtered.isEmpty()) EMPTY
+        else LocalSourceIndex(filtered)
+    }
 
     val hasEntries: Boolean get() = byHash.isNotEmpty()
 
@@ -63,6 +82,7 @@ internal interface OriginalReader<T> {
     suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): T?
     suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean
     suspend fun playableUri(uri: String, sourceVersion: String): String? = null
+    suspend fun thumbUnchecked(uri: String, maxPx: Int): T? = null
 }
 
 internal class LocalFirstOriginals<T>(
@@ -75,19 +95,52 @@ internal class LocalFirstOriginals<T>(
 ) {
     private val mutex = Mutex()
     private var index: LocalSourceIndex = LocalSourceIndex.EMPTY
+    @Volatile
+    private var indexSnapshot: LocalSourceIndex = LocalSourceIndex.EMPTY
     private var loadedAtMs: Long? = null
+    private val _revisions = MutableStateFlow(0L)
+    val revisions: StateFlow<Long> = _revisions.asStateFlow()
+    @Volatile
+    internal var onMutation: (() -> Unit)? = null
 
     suspend fun currentIndex(): LocalSourceIndex = mutex.withLock {
         val now = clock()
         if (localIndexReloadDue(now, loadedAtMs, index.hasEntries)) {
             index = runCatching { loadIndex() }.getOrDefault(LocalSourceIndex.EMPTY)
+            indexSnapshot = index
             loadedAtMs = now
         }
         index
     }
 
+    fun peekFind(hash: String): LocalOriginal? = indexSnapshot.find(hash)
+
+    fun knownHashesSnapshot(): Set<String> = indexSnapshot.hashes()
+
+    suspend fun invalidate() {
+        mutex.withLock {
+            loadedAtMs = null
+        }
+        _revisions.value += 1L
+        onMutation?.invoke()
+    }
+
+    suspend fun markSourceMissing(hashes: Collection<String>) {
+        if (hashes.isEmpty()) return
+        mutex.withLock {
+            index = index.without(hashes)
+            indexSnapshot = index
+            loadedAtMs = null
+        }
+        _revisions.value += 1L
+        onMutation?.invoke()
+    }
+
     suspend fun thumb(asset: AssetMeta, maxPx: Int): T? =
         withLocal(asset) { uri, version -> reader.thumb(uri, version, maxPx) }
+
+    suspend fun thumbFromUri(uri: String, maxPx: Int): T? =
+        reader.thumbUnchecked(uri, maxPx)
 
     suspend fun copy(asset: AssetMeta, dest: File): Boolean =
         withLocal(asset) { uri, version -> reader.copy(uri, version, dest) } ?: false
@@ -102,32 +155,60 @@ internal class LocalFirstOriginals<T>(
     }
 }
 
+/**
+ * 本机优先加载器：彻底移除 `isMine` 硬门控，跨设备存回本机或本机原拍照片均享 O(1) 直读。
+ */
 internal class LocalFirstLoader<T>(
     private val local: LocalFirstOriginals<T>,
     private val remoteThumb: suspend (hash: String, size: ThumbSize) -> T?,
     private val remoteDownload: suspend (hash: String, dest: File) -> Unit,
+    private val localLibrary: LocalLibraryPort? = null,
 ) {
-    suspend fun thumb(asset: AssetMeta, size: ThumbSize, isMine: Boolean): T? {
-        if (isMine) runCatching { local.thumb(asset, size.px) }.getOrNull()?.let { return it }
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun thumb(asset: AssetMeta, size: ThumbSize, isMine: Boolean = false): T? {
+        runCatching { local.thumb(asset, size.px) }.getOrNull()?.let { return it }
+        val lib = localLibrary
+        if (lib != null) {
+            val hit = runCatching { lib.resolveValidLocalOriginal(asset) }.getOrNull()
+            if (hit != null) {
+                runCatching { local.thumbFromUri(hit.uri, size.px) }.getOrNull()?.let { return it }
+            }
+        }
         return remoteThumb(asset.hash, size)
     }
 
-    suspend fun fetchOriginal(asset: AssetMeta, isMine: Boolean, dest: File): File {
-        if (isMine && runCatching { local.copy(asset, dest) }.getOrDefault(false)) return dest
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun fetchOriginal(asset: AssetMeta, isMine: Boolean = false, dest: File): File {
+        val lib = localLibrary
+        if (lib != null) {
+            val hit = runCatching { lib.resolveValidLocalOriginal(asset) }.getOrNull()
+            if (hit != null && runCatching { lib.copyLocalOriginal(hit, dest) }.getOrDefault(false)) {
+                return dest
+            }
+        } else if (runCatching { local.copy(asset, dest) }.getOrDefault(false)) {
+            return dest
+        }
         remoteDownload(asset.hash, dest)
         return dest
     }
 
-    suspend fun localOriginalUri(asset: AssetMeta, isMine: Boolean): String? {
-        if (!isMine) return null
+    @Suppress("UNUSED_PARAMETER")
+    suspend fun localOriginalUri(asset: AssetMeta, isMine: Boolean = false): String? {
+        val lib = localLibrary
+        if (lib != null) {
+            return runCatching { lib.resolveValidLocalOriginal(asset)?.uri }.getOrNull()
+        }
         return runCatching { local.playableUri(asset) }.getOrNull()
     }
 
-    suspend fun localVideoUri(asset: AssetMeta, isMine: Boolean): String? =
+    suspend fun localVideoUri(asset: AssetMeta, isMine: Boolean = false): String? =
         localOriginalUri(asset, isMine)
 }
 
-internal class AndroidOriginalReader(private val context: Context) : OriginalReader<Bitmap> {
+internal class AndroidOriginalReader(
+    private val context: Context,
+    private val sdkInt: Int = Build.VERSION.SDK_INT,
+) : OriginalReader<Bitmap> {
     private val resolver: ContentResolver get() = context.contentResolver
 
     override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? =
@@ -137,6 +218,11 @@ internal class AndroidOriginalReader(private val context: Context) : OriginalRea
                 if (!versionMatches(target, sourceVersion)) return@runCatching null
                 decodeDownscaled(target, maxPx)
             }.getOrNull()
+        }
+
+    override suspend fun thumbUnchecked(uri: String, maxPx: Int): Bitmap? =
+        withContext(Dispatchers.IO) {
+            runCatching { decodeDownscaled(Uri.parse(uri), maxPx) }.getOrNull()
         }
 
     override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean =
@@ -177,14 +263,32 @@ internal class AndroidOriginalReader(private val context: Context) : OriginalRea
                 row.moveToFirst() && sourceVersionOf(row.getLong(0) / 1000L, row.getLong(1)) == expected
             } ?: false
         } else {
+            val projection = when {
+                sdkInt >= 30 -> arrayOf(
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.IS_PENDING,
+                    MediaStore.MediaColumns.IS_TRASHED,
+                )
+                sdkInt >= 29 -> arrayOf(
+                    MediaStore.MediaColumns.DATE_MODIFIED,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.IS_PENDING,
+                )
+                else -> arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE)
+            }
             resolver.query(
                 uri,
-                arrayOf(MediaStore.MediaColumns.DATE_MODIFIED, MediaStore.MediaColumns.SIZE),
+                projection,
                 null,
                 null,
                 null,
             )?.use { row ->
-                row.moveToFirst() && sourceVersionOf(row.getLong(0), row.getLong(1)) == expected
+                if (!row.moveToFirst()) return@use false
+                if (sourceVersionOf(row.getLong(0), row.getLong(1)) != expected) return@use false
+                if (sdkInt >= 29 && row.getInt(2) != 0) return@use false
+                if (sdkInt >= 30 && row.getInt(3) != 0) return@use false
+                true
             } ?: false
         }
     }.getOrDefault(false)

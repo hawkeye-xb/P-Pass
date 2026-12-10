@@ -6,11 +6,13 @@ import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.FileDataSource
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
 import com.hawkeyexb.ppass.cache.ThreeBucketQuota
+import com.hawkeyexb.ppass.cache.originalBucketPrefix
 import com.hawkeyexb.ppass.log.PLog
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.MotionClip
@@ -433,5 +435,116 @@ class LivePhotoMotionTest {
 
         ds.close()
         assertFalse(cache.isProtected("${motionHash}_000000.seg"))
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun embeddedMotionPhotoReadsLocalBucket4OrL1SliceWithoutRemoteRangeWhenOriginalReady() = runBlocking {
+        val motionHash = "77".repeat(32)
+        val jpegPrefix = ByteArray(1_536) { 0x22 }
+        val mp4Body = ByteArray(2_560) { i -> ((i * 7 + 3) % 251).toByte() }
+        val fullMotionFileBytes = jpegPrefix + mp4Body
+
+        val asset = AssetMeta(
+            hash = motionHash,
+            mediaType = "photo",
+            bytes = fullMotionFileBytes.size.toLong(),
+        )
+        val motionClip = MotionClipRef(
+            blobHash = motionHash,
+            offset = jpegPrefix.size.toLong(),
+            length = mp4Body.size.toLong(),
+            kind = "motion_photo",
+        )
+
+        // 1) isMine == false 命中 L1（如存回相册的家人动态图）：0 远端 Range 请求
+        val l1Res = openMotionClipSource(
+            asset = asset,
+            clip = motionClip,
+            isMine = false,
+            localVideoUri = { _, _ -> "content://media/external/images/media/501" },
+            openRangeReader = { error("L1 命中时绝不得发远端 Range 请求") },
+        )
+        assertTrue(l1Res is LivePhotoOpenResult.Ready)
+        val l1Src = (l1Res as LivePhotoOpenResult.Ready).source as LivePhotoSource.LocalUri
+        assertEquals("content://media/external/images/media/501", l1Src.uri)
+        assertEquals(jpegPrefix.size.toLong(), l1Src.slice.offset)
+        assertEquals(mp4Body.size.toLong(), l1Src.slice.length)
+
+        // 2) L1 未命中但 L2 桶 4 已缓存原图：直读桶 4 本地文件 [offset, offset + length) 切片，0 远端请求
+        val cache = ThreeBucketCache(
+            cacheRoot = tmp.newFolder("motion-bucket4-local"),
+            quota = ThreeBucketQuota(
+                totalBytes = 256_000L,
+                thumb256Bytes = 64_000L,
+                preview1440Bytes = 64_000L,
+                videoSegmentBytes = 64_000L,
+                originalsBytes = 64_000L,
+            ),
+            log = {},
+        )
+        val bucket4File = cache.putBytes(CacheBucket.ORIGINALS, "$motionHash.jpg", fullMotionFileBytes)!!
+        val protectPrefix = originalBucketPrefix(motionHash)
+
+        var remoteCalls = 0
+        val l2Res = openMotionClipSource(
+            asset = asset,
+            clip = motionClip,
+            isMine = false,
+            localVideoUri = { _, _ -> null },
+            openRangeReader = {
+                remoteCalls++
+                error("桶 4 已缓存原图时绝不得发远端 Range 请求")
+            },
+            localCachedOriginal = { bucket4File to protectPrefix },
+        )
+        assertEquals(0, remoteCalls)
+        assertTrue(l2Res is LivePhotoOpenResult.Ready)
+        val l2Src = (l2Res as LivePhotoOpenResult.Ready).source as LivePhotoSource.LocalUri
+        assertEquals(protectPrefix, l2Src.bucketProtectPrefix)
+        assertEquals(bucket4File.toURI().toString(), l2Src.uri)
+
+        // 用真实 FileDataSource + RangeSliceDataSource 从本地桶 4 文件按 [offset, offset + length) 精确读出尾部 MP4 字节
+        val factory = buildLivePhotoDataSourceFactory(
+            source = l2Src,
+            mediaCache = cache,
+            localUpstreamFactory = DataSource.Factory { FileDataSource() },
+            activeReaderRef = AtomicReference(null),
+        )
+        val ds = factory.createDataSource()
+        val uri = mockk<Uri>(relaxed = true)
+        everyUri(uri, l2Src.uri)
+        assertEquals(mp4Body.size.toLong(), ds.open(DataSpec.Builder().setUri(uri).setPosition(0L).build()))
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(512)
+        while (true) {
+            val n = ds.read(buf, 0, buf.size)
+            if (n == C.RESULT_END_OF_INPUT) break
+            out.write(buf, 0, n)
+        }
+        ds.close()
+        assertArrayEquals("桶 4 本地切片必须精准还原 [offset, offset + length) MP4 字节", mp4Body, out.toByteArray())
+
+        // 3) 桶 4 文件截断小于 offset + length 时不得返回本地坏切片，安全回退到远端 RangeReader
+        val truncatedFile = tmp.newFolder("truncated").resolve("bad.jpg").apply {
+            writeBytes(ByteArray(1_000))
+        }
+        val (fallbackReader, _) = fakeReader(fullMotionFileBytes.size.toLong())
+        val fallbackRes = openMotionClipSource(
+            asset = asset,
+            clip = motionClip,
+            isMine = false,
+            localVideoUri = { _, _ -> null },
+            openRangeReader = { fallbackReader },
+            localCachedOriginal = { truncatedFile to null },
+        )
+        assertTrue(fallbackRes is LivePhotoOpenResult.Ready)
+        assertTrue((fallbackRes as LivePhotoOpenResult.Ready).source is LivePhotoSource.Stream)
+    }
+
+    private fun everyUri(uri: Uri, targetUri: String) {
+        io.mockk.every { uri.toString() } returns targetUri
+        io.mockk.every { uri.path } returns java.net.URI(targetUri).path
+        io.mockk.every { uri.scheme } returns "file"
     }
 }

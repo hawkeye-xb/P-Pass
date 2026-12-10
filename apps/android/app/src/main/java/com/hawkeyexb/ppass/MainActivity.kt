@@ -1030,6 +1030,11 @@ fun PPassApp() {
             }
             val outdatedSide = ProtocolVersionGate.outdated.collectAsState().value
             val connection = holder.connectionState(timeline, daysUnreachable)
+            LaunchedEffect(tab, photoViewerOpen) {
+                if (tab == com.hawkeyexb.ppass.ui.MainTab.Backup.index || !photoViewerOpen) {
+                    refreshCacheUsage()
+                }
+            }
             TwoTabs(
                 tab = tab,
                 onTab = { tab = it },
@@ -1632,6 +1637,8 @@ private fun clearLocalPairing(
         },
     )
     com.hawkeyexb.ppass.backup.picked.PickedUploads.discardAll(context)
+    runCatching { kotlinx.coroutines.runBlocking { com.hawkeyexb.ppass.backup.AppOriginalServices.onDisconnect() } }
+        .onFailure { PLog.w("PPassDisconnect", "original services disconnect cleanup failed", it) }
     runCatching { com.hawkeyexb.ppass.cache.SqliteOfflineIndexStore.get(context).clearForDaemon(pairing.daemonNodeId) }
         .onFailure { PLog.w("PPassDisconnect", "offline index clear failed", it) }
     context.filesDir.parentFile?.let { dataDir ->

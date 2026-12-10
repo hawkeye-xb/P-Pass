@@ -195,29 +195,55 @@ class LocalSourceFirstTest {
         assertEquals("local", dest.readText())
         assertEquals("本机视频（MediaStore + SAF）直读与导出均不走远端下载", 0, remote.downloadCalls)
 
-        // 反证：非本机来源或版本校验失败必须退回 null（走远端）。
-        assertNull(media.localVideoUri(safVideo, isMine = false))
+        // 移除 isMine 硬门控：即使 isMine = false，命中 L1 本机源同样直读，仅版本校验失败退回 null。
+        assertEquals(safUri, media.localVideoUri(safVideo, isMine = false))
         reader.playableAvailable = false
         assertNull(media.localVideoUri(mediaStoreVideo, isMine = true))
     }
 
-    // ── ② 取不到就走老路：全部只回退远端，不展示成别的照片 ──
+    // ── ② 取不到就走老路：缺失或版本不符才回退远端，不展示成别的照片 ──
 
     @Test
-    fun notFromThisPhoneFallsBackToRemote() = runBlocking {
+    fun savedOrBackedUpAssetReadsLocallyEvenWhenIsMineIsFalse() = runBlocking {
         val reader = FakeReader()
         val remote = Remote()
         val media = loader(hitIndex(), reader, remote)
         val asset = photo()
 
-        assertEquals("remote", media.thumb(asset, ThumbSize.S256, isMine = false))
+        assertEquals("local-256", media.thumb(asset, ThumbSize.S256, isMine = false))
         val dest = File(tmp.root, "asset-hashA")
         media.fetchOriginal(asset, isMine = false, dest = dest)
 
-        assertEquals(1, remote.thumbCalls)
-        assertEquals(1, remote.downloadCalls)
-        assertEquals("remote", dest.readText())
-        assertTrue("来源不是本机时连账本都不查", reader.thumbed.isEmpty() && reader.copied.isEmpty())
+        assertEquals(0, remote.thumbCalls)
+        assertEquals(0, remote.downloadCalls)
+        assertEquals("local", dest.readText())
+        assertEquals(listOf(imageUri), reader.thumbed.map { it.first })
+        assertEquals(listOf(imageUri), reader.copied)
+    }
+
+    @Test
+    fun invalidateAndMarkSourceMissingTakeEffectImmediatelyWithoutWaiting60Seconds() = runBlocking {
+        var now = 1_000L
+        var currentIndex = hitIndex()
+        var loads = 0
+        val originals = LocalFirstOriginals(
+            reader = FakeReader(),
+            loadIndex = { loads++; currentIndex },
+            clock = { now },
+        )
+        val asset = photo()
+        assertEquals("local-256", originals.thumb(asset, 256))
+        assertEquals(1, loads)
+
+        // 即使未过 60 秒窗口，调用 markSourceMissing 后立即屏蔽缺失条目（0ms 生效）
+        originals.markSourceMissing(listOf(asset.hash))
+        assertNull("markSourceMissing 后立即不命中旧条目", originals.peekFind(asset.hash))
+
+        // 重新刷新账本后，invalidate 绕过 60 秒盲区立即触发重读
+        currentIndex = LocalSourceIndex.of(sequenceOf(order(99, "hashB")))
+        originals.invalidate()
+        assertEquals("local-256", originals.thumb(photo(hash = "hashB"), 256))
+        assertEquals(2, loads)
     }
 
     @Test

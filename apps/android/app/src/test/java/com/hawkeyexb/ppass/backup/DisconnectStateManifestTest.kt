@@ -124,6 +124,12 @@ class DisconnectStateManifestTest {
             DisconnectState.THUMB_256_BUCKET_CACHE -> fake("cache/cache-thumb-256/a_256.jpg")
             DisconnectState.PREVIEW_1440_BUCKET_CACHE -> fake("cache/cache-preview-1440/a_1440.jpg")
             DisconnectState.VIDEO_SEGMENT_BUCKET_CACHE -> fake("cache/cache-video-segments/video-a.mp4")
+            DisconnectState.ORIGINALS_BUCKET_CACHE -> fake("cache/cache-originals/${"a".repeat(64)}.jpg")
+            DisconnectState.SAVED_TO_GALLERY -> SavedToGalleryStore(filesDir).put(
+                hash = "a".repeat(64),
+                mediaStoreUri = "content://media/external/images/media/99",
+                bytes = 1234L,
+            )
             DisconnectState.SHARE_CACHE -> fake("cache/share/video-0123456789abcdef.mp4")
             DisconnectState.UPDATE_ARTIFACTS -> fake("cache/update/k1/app.apk")
             DisconnectState.FLOW_RUNTIME,
