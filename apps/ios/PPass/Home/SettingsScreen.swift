@@ -154,6 +154,36 @@ struct SettingsScreen: View {
                 .accessibilityIdentifier("safeCleanupSettingsEntry")
             }
             .ppTinted(PPUI.Surface.settingsCard)
+        case .disabledPendingCapability(let estimatedBytes):
+            Section {
+                Button {
+                    app.refreshSafeCleanupSummary()
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(PPFont.cardTitle)
+                            .foregroundStyle(PPColor.ink40)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(L.s("ios_cleanup_entry_title"))
+                                .font(PPFont.cardBody)
+                                .foregroundStyle(PPColor.ink40)
+                            Text(
+                                estimatedBytes > 0
+                                    ? "\(L.s("ios_cleanup_pending_capability_hint")) · \(L.f("ios_cleanup_entry_estimate", SafeCleanupFormat.bytesText(estimatedBytes)))"
+                                    : L.s("ios_cleanup_pending_capability_hint")
+                            )
+                            .font(PPFont.footnote)
+                            .foregroundStyle(PPColor.ink40)
+                        }
+                        Spacer(minLength: 8)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("safeCleanupSettingsPendingHint")
+            }
+            .ppTinted(PPUI.Surface.settingsCard)
         case .disabledUpgradeDesktop:
             Section {
                 HStack(spacing: 12) {

@@ -64,6 +64,8 @@ public struct SafeCleanupRawCandidate: Equatable, Sendable {
     public let canDelete: Bool
     public let estimatedBytes: Int64
     public let isFolderSource: Bool
+    public let expectedSourceVersion: String?
+    public let requiresUneditedAsset: Bool
 
     public init(
         localIdentifier: String,
@@ -87,7 +89,9 @@ public struct SafeCleanupRawCandidate: Equatable, Sendable {
         locallyAvailable: Bool = true,
         canDelete: Bool = true,
         estimatedBytes: Int64 = 0,
-        isFolderSource: Bool = false
+        isFolderSource: Bool = false,
+        expectedSourceVersion: String? = nil,
+        requiresUneditedAsset: Bool = false
     ) {
         self.localIdentifier = localIdentifier
         self.sourceIdentifier = sourceIdentifier ?? localIdentifier
@@ -111,6 +115,8 @@ public struct SafeCleanupRawCandidate: Equatable, Sendable {
         self.canDelete = canDelete
         self.estimatedBytes = max(0, estimatedBytes)
         self.isFolderSource = isFolderSource
+        self.expectedSourceVersion = expectedSourceVersion
+        self.requiresUneditedAsset = requiresUneditedAsset
     }
 }
 
@@ -127,6 +133,8 @@ public struct SafeCleanupCandidate: Equatable, Sendable {
     public let isFavorite: Bool
     public let locallyAvailable: Bool
     public let estimatedBytes: Int64
+    public let expectedSourceVersion: String?
+    public let requiresUneditedAsset: Bool
 
     public init(
         localIdentifier: String,
@@ -139,7 +147,9 @@ public struct SafeCleanupCandidate: Equatable, Sendable {
         protectAnchorTimeMs: Int64 = 0,
         isFavorite: Bool = false,
         locallyAvailable: Bool = true,
-        estimatedBytes: Int64 = 0
+        estimatedBytes: Int64 = 0,
+        expectedSourceVersion: String? = nil,
+        requiresUneditedAsset: Bool = false
     ) {
         self.localIdentifier = localIdentifier
         self.orderIds = orderIds
@@ -157,6 +167,8 @@ public struct SafeCleanupCandidate: Equatable, Sendable {
         self.isFavorite = isFavorite
         self.locallyAvailable = locallyAvailable
         self.estimatedBytes = max(0, estimatedBytes)
+        self.expectedSourceVersion = expectedSourceVersion
+        self.requiresUneditedAsset = requiresUneditedAsset
     }
 
     public var hashesToVerify: [String] {
@@ -288,31 +300,38 @@ public enum SafeCleanupFilter {
         }
 
         for item in merged {
-            // 1. 来源至少存在一条已确认且未标失、源版本匹配、hash 有效的记录
-            guard let primaryHash = item.primaryHash,
-                  SafeCleanupProto.isValidLowerHex64(primaryHash),
-                  item.hasEligibleSource else {
+            // 1. 仅接纳单条完全合规（已确认/未丢失/版本未变更/有效主图 hash）的来源记录；
+            // 严禁跨记录混拼主图与版本状态或实况伴随视频确认态（Items 5, 6, 15）。
+            guard !item.eligibleRecords.isEmpty else {
                 unconfirmedExcluded += 1
                 continue
             }
 
-            // 2. INV-M3-9 可删除权限硬门禁（注意：从不跳过 locallyAvailable == false 的 iCloud 优化照片）
+            // 2. INV-M3-9 可删除权限硬门禁（从不跳过 locallyAvailable == false 的 iCloud 优化照片）
             guard item.canDelete else {
                 cannotDeleteExcluded += 1
                 continue
             }
 
-            // 3. INV-5 实况照片必须主图 + 配对视频均已 CONFIRMED 且配对 hash 有效
+            // 3. 原子挑选主记录：若为实况照片，必须由同一条合规记录同时提供主图 hash 与已确认有效 companionHash
+            let winningRecord: RawRecordView
             let validatedCompanionHash: String?
             if item.isLivePhoto {
-                guard item.companionConfirmed,
-                      let companionHash = item.companionHash,
-                      SafeCleanupProto.isValidLowerHex64(companionHash) else {
+                let completeLiveRecords = item.eligibleRecords.filter { rec in
+                    rec.companionConfirmed && (rec.validCompanionHash != nil)
+                }
+                guard let liveWinner = completeLiveRecords.first(where: { $0.source != .savedToGallery }) ?? completeLiveRecords.first else {
                     incompleteLiveExcluded += 1
                     continue
                 }
-                validatedCompanionHash = companionHash
+                winningRecord = liveWinner
+                validatedCompanionHash = liveWinner.validCompanionHash
             } else {
+                guard let stillWinner = item.eligibleRecords.first(where: { $0.source != .savedToGallery }) ?? item.eligibleRecords.first else {
+                    unconfirmedExcluded += 1
+                    continue
+                }
+                winningRecord = stillWinner
                 validatedCompanionHash = nil
             }
 
@@ -336,24 +355,40 @@ public enum SafeCleanupFilter {
                 }
             }
 
-            var unbind = Set(item.extraSavedHashes.filter(SafeCleanupProto.isValidLowerHex64))
-            unbind.insert(primaryHash)
+            var unbind: Set<String> = [winningRecord.validPrimaryHash]
             if let validatedCompanionHash {
                 unbind.insert(validatedCompanionHash)
             }
+            for rec in item.eligibleRecords {
+                unbind.insert(rec.validPrimaryHash)
+                if let c = rec.validCompanionHash {
+                    unbind.insert(c)
+                }
+                for extra in rec.extraSavedHashes where SafeCleanupProto.isValidLowerHex64(extra) {
+                    unbind.insert(extra)
+                }
+            }
+
+            let hasOrder = item.eligibleRecords.contains { $0.source == .backedUpOrder || $0.source == .both }
+            let hasSaved = item.eligibleRecords.contains { $0.source == .savedToGallery || $0.source == .both }
+            let orderIds = item.eligibleRecords.compactMap(\.orderId)
+            let dedupedOrderIds = Array(NSOrderedSet(array: orderIds).compactMap { $0 as? Int64 })
+            let estimatedBytes = item.eligibleRecords.map(\.estimatedBytes).max() ?? winningRecord.estimatedBytes
 
             let candidate = SafeCleanupCandidate(
                 localIdentifier: item.localIdentifier,
-                orderIds: item.orderIds,
-                source: combinedSource(hasOrder: item.hasOrderSource, hasSaved: item.hasSavedSource),
-                primaryHash: primaryHash,
+                orderIds: dedupedOrderIds,
+                source: combinedSource(hasOrder: hasOrder, hasSaved: hasSaved),
+                primaryHash: winningRecord.validPrimaryHash,
                 hashesToUnbind: unbind,
                 isLivePhoto: item.isLivePhoto,
                 companionHash: validatedCompanionHash,
                 protectAnchorTimeMs: anchorMs,
                 isFavorite: item.isFavorite,
                 locallyAvailable: item.locallyAvailable,
-                estimatedBytes: item.estimatedBytes
+                estimatedBytes: estimatedBytes,
+                expectedSourceVersion: winningRecord.expectedSourceVersion,
+                requiresUneditedAsset: winningRecord.requiresUneditedAsset
             )
             eligible.append(candidate)
             totalBytes += candidate.estimatedBytes
@@ -412,17 +447,22 @@ public enum SafeCleanupFilter {
         }
     }
 
+    private struct RawRecordView {
+        let orderId: Int64?
+        let source: SafeCleanupCandidateSource
+        let validPrimaryHash: String
+        let extraSavedHashes: [String]
+        let companionConfirmed: Bool
+        let validCompanionHash: String?
+        let estimatedBytes: Int64
+        let expectedSourceVersion: String?
+        let requiresUneditedAsset: Bool
+    }
+
     private struct MergedRaw {
         let localIdentifier: String
-        var orderIds: [Int64]
-        var hasOrderSource: Bool
-        var hasSavedSource: Bool
-        var primaryHash: String?
-        var extraSavedHashes: [String]
-        var hasEligibleSource: Bool
+        var eligibleRecords: [RawRecordView]
         var isLivePhoto: Bool
-        var companionConfirmed: Bool
-        var companionHash: String?
         var creationDateMs: Int64?
         var savedAtMs: Int64?
         var hasAdjustmentData: Bool
@@ -430,7 +470,6 @@ public enum SafeCleanupFilter {
         var isFavorite: Bool
         var locallyAvailable: Bool
         var canDelete: Bool
-        var estimatedBytes: Int64
     }
 
     private static func mergeByLocalIdentifier(_ items: [SafeCleanupRawCandidate]) -> [MergedRaw] {
@@ -438,34 +477,31 @@ public enum SafeCleanupFilter {
         var map: [String: MergedRaw] = [:]
 
         for raw in items {
-            let rawValidHash = raw.primaryHash.flatMap { SafeCleanupProto.isValidLowerHex64($0) ? $0 : nil }
-            let rawEligible = raw.orderConfirmed && !raw.sourceMissing && raw.sourceVersionMatches && rawValidHash != nil
-            let hasOrder = raw.source == .backedUpOrder || raw.source == .both
-            let hasSaved = raw.source == .savedToGallery || raw.source == .both
+            let validPrimary = raw.primaryHash.flatMap { SafeCleanupProto.isValidLowerHex64($0) ? $0 : nil }
+            let validCompanion = raw.companionHash.flatMap { SafeCleanupProto.isValidLowerHex64($0) ? $0 : nil }
+            let savedUneditedOK = (raw.source != .savedToGallery) || !raw.hasAdjustmentData
+            let rawEligible = raw.orderConfirmed && !raw.sourceMissing && raw.sourceVersionMatches && savedUneditedOK && validPrimary != nil
+
+            let eligibleRecord: RawRecordView? = validPrimary.flatMap { pHash in
+                guard rawEligible else { return nil }
+                return RawRecordView(
+                    orderId: raw.orderId,
+                    source: raw.source,
+                    validPrimaryHash: pHash,
+                    extraSavedHashes: raw.extraSavedHashes,
+                    companionConfirmed: raw.companionConfirmed,
+                    validCompanionHash: validCompanion,
+                    estimatedBytes: raw.estimatedBytes,
+                    expectedSourceVersion: raw.expectedSourceVersion,
+                    requiresUneditedAsset: raw.requiresUneditedAsset || (raw.source == .savedToGallery)
+                )
+            }
 
             if var existing = map[raw.localIdentifier] {
-                if let oid = raw.orderId, !existing.orderIds.contains(oid) {
-                    existing.orderIds.append(oid)
+                if let eligibleRecord {
+                    existing.eligibleRecords.append(eligibleRecord)
                 }
-                existing.hasOrderSource = existing.hasOrderSource || hasOrder
-                existing.hasSavedSource = existing.hasSavedSource || hasSaved
-
-                if let validHash = rawValidHash, rawEligible {
-                    if existing.primaryHash == nil {
-                        existing.primaryHash = validHash
-                    } else if existing.primaryHash != validHash {
-                        existing.extraSavedHashes.append(validHash)
-                    }
-                } else if existing.primaryHash == nil, let rawPrimary = raw.primaryHash {
-                    existing.primaryHash = rawPrimary
-                }
-                existing.extraSavedHashes.append(contentsOf: raw.extraSavedHashes)
-                existing.hasEligibleSource = existing.hasEligibleSource || rawEligible
                 existing.isLivePhoto = existing.isLivePhoto || raw.isLivePhoto
-                existing.companionConfirmed = existing.companionConfirmed || raw.companionConfirmed
-                if existing.companionHash == nil, let comp = raw.companionHash, SafeCleanupProto.isValidLowerHex64(comp) {
-                    existing.companionHash = comp
-                }
                 existing.creationDateMs = maxOptional(existing.creationDateMs, raw.creationDateMs)
                 existing.savedAtMs = maxOptional(existing.savedAtMs, raw.savedAtMs)
                 existing.hasAdjustmentData = existing.hasAdjustmentData || raw.hasAdjustmentData
@@ -473,33 +509,20 @@ public enum SafeCleanupFilter {
                 existing.isFavorite = existing.isFavorite || raw.isFavorite
                 existing.locallyAvailable = existing.locallyAvailable && raw.locallyAvailable
                 existing.canDelete = existing.canDelete && raw.canDelete
-                existing.estimatedBytes = max(existing.estimatedBytes, raw.estimatedBytes)
                 map[raw.localIdentifier] = existing
             } else {
                 orderKeys.append(raw.localIdentifier)
-                var extras = raw.extraSavedHashes
-                if let validHash = rawValidHash {
-                    extras.append(validHash)
-                }
                 map[raw.localIdentifier] = MergedRaw(
                     localIdentifier: raw.localIdentifier,
-                    orderIds: raw.orderId.map { [$0] } ?? [],
-                    hasOrderSource: hasOrder,
-                    hasSavedSource: hasSaved,
-                    primaryHash: rawValidHash ?? raw.primaryHash,
-                    extraSavedHashes: extras,
-                    hasEligibleSource: rawEligible,
+                    eligibleRecords: eligibleRecord.map { [$0] } ?? [],
                     isLivePhoto: raw.isLivePhoto,
-                    companionConfirmed: raw.companionConfirmed,
-                    companionHash: raw.companionHash,
                     creationDateMs: raw.creationDateMs,
                     savedAtMs: raw.savedAtMs,
                     hasAdjustmentData: raw.hasAdjustmentData,
                     modificationDateMs: raw.modificationDateMs,
                     isFavorite: raw.isFavorite,
                     locallyAvailable: raw.locallyAvailable,
-                    canDelete: raw.canDelete,
-                    estimatedBytes: raw.estimatedBytes
+                    canDelete: raw.canDelete
                 )
             }
         }

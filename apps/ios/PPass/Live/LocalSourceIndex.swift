@@ -410,6 +410,57 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
     }
 
+    /// 精准解绑已删除本机资产（Item 11）：按 `(hash, localIdentifier)` 核对，仅删除指向已删照片的映射，
+    /// 保留同哈希在其他相册或另一本机 `localIdentifier` 的存活记录与索引。
+    func invalidateDeletedAssets(_ deleted: [(hash: String, localIdentifier: String)]) throws {
+        guard !deleted.isEmpty else {
+            notifyLibraryChanged()
+            return
+        }
+        var deletedIdsByHash: [String: Set<String>] = [:]
+        for item in deleted {
+            let hash = item.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let id = item.localIdentifier
+            guard !hash.isEmpty, !id.isEmpty else { continue }
+            deletedIdsByHash[hash, default: []].insert(id)
+        }
+        guard !deletedIdsByHash.isEmpty else {
+            notifyLibraryChanged()
+            return
+        }
+
+        let affectedHashes = Set(deletedIdsByHash.keys)
+        let handlers = try mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            _ = try savedStore?.removeMatching(entries: deleted)
+            var nextBackedUp = loadIndex()
+            var hashesToStripFromOrderIndex: Set<String> = []
+            for (hash, deletedIds) in deletedIdsByHash {
+                if let existing = nextBackedUp.find(hash), deletedIds.contains(existing.mediaId) {
+                    hashesToStripFromOrderIndex.insert(hash)
+                }
+            }
+            if !hashesToStripFromOrderIndex.isEmpty {
+                nextBackedUp = nextBackedUp.removing(hashes: hashesToStripFromOrderIndex)
+            }
+
+            var refreshedSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+            for (hash, deletedIds) in deletedIdsByHash {
+                if let survivingId = refreshedSaved[hash], deletedIds.contains(survivingId) {
+                    refreshedSaved.removeValue(forKey: hash)
+                }
+            }
+            return lock.withLock {
+                backedUpIndex = nextBackedUp
+                savedByHash = refreshedSaved
+                hasLoaded = true
+                return Array(observers.values)
+            }
+        }
+        for handler in handlers {
+            handler(affectedHashes)
+        }
+    }
+
     func recordSavedToGallery(hash: String, localIdentifier: String) throws {
         let key = hash.lowercased()
         let handlers = try mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in

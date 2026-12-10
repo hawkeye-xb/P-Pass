@@ -109,6 +109,9 @@ final class AppModel: ObservableObject {
     @Published private var liveState = TimelineLiveState()
     private var liveToken: UUID?
     private var cleanupReviewTask: Task<Void, Never>?
+    private var cleanupReviewScheduled = false
+
+    var hasPendingCleanupReviewTask: Bool { cleanupReviewScheduled }
 
     var settingsOpener: @MainActor () -> Void = {
         guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
@@ -118,6 +121,7 @@ final class AppModel: ObservableObject {
     var cameraAuthorized: () -> Bool = { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
     var nowMsProvider: () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
     var cleanupReviewDelayNs: UInt64 = UInt64(ReviewPromptPolicy.cleanupReviewDelayMs) * 1_000_000
+    var cleanupReviewSleep: (@Sendable (UInt64) async throws -> Void)?
     var cleanupReviewRequester: @MainActor () -> Void = {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
@@ -572,22 +576,39 @@ extension AppModel {
     }
 
     func scheduleCleanupReviewIfEligible(for result: SafeCleanupExecutionResult, hadError: Bool = false) {
+        guard !cleanupReviewScheduled else { return }
         guard shouldRequestCleanupReview(for: result, hadError: hadError) else { return }
-        reviewPromptState.cleanupReviewRequested = true
-        do {
-            try backend.reviewPrompt.recordCleanupReviewRequested()
-            reviewPromptState = backend.reviewPrompt.state()
-        } catch {
-            AppLog.log("review-prompt: cleanup review persist failed: \(error)")
-        }
+        // Item 10：先仅置位瞬态待执行标记；仅在延迟结束后真正发起原生请求时才持久化终生标记。
+        cleanupReviewScheduled = true
         let delayNs = cleanupReviewDelayNs
+        let sleepFn = cleanupReviewSleep ?? { ns in try await Task.sleep(nanoseconds: ns) }
         cleanupReviewTask?.cancel()
         cleanupReviewTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            if delayNs > 0 {
-                try? await Task.sleep(nanoseconds: delayNs)
+            do {
+                if delayNs > 0 {
+                    try await sleepFn(delayNs)
+                }
+            } catch {
+                self.cleanupReviewScheduled = false
+                self.cleanupReviewTask = nil
+                return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else {
+                self.cleanupReviewScheduled = false
+                self.cleanupReviewTask = nil
+                return
+            }
+            self.cleanupReviewScheduled = false
+            self.cleanupReviewTask = nil
+            guard self.shouldRequestCleanupReview(for: result, hadError: hadError) else { return }
+            self.reviewPromptState.cleanupReviewRequested = true
+            do {
+                try self.backend.reviewPrompt.recordCleanupReviewRequested()
+                self.reviewPromptState = self.backend.reviewPrompt.state()
+            } catch {
+                AppLog.log("review-prompt: cleanup review persist failed: \(error)")
+            }
             self.cleanupReviewRequester()
             AppLog.log("review-prompt: native review requested after safe cleanup")
         }
@@ -874,6 +895,7 @@ extension AppModel {
     func disconnect() async {
         cleanupReviewTask?.cancel()
         cleanupReviewTask = nil
+        cleanupReviewScheduled = false
         await backend.pairing.disconnect()
         refresh()
         safeCleanupEstimatedBytes = 0
@@ -896,6 +918,7 @@ extension AppModel {
     func startOver() {
         cleanupReviewTask?.cancel()
         cleanupReviewTask = nil
+        cleanupReviewScheduled = false
         Task {
             await backend.pairing.clearLocal()
             refresh()

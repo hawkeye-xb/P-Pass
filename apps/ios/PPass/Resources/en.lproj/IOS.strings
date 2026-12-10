@@ -195,11 +195,11 @@
 "ios_cleanup_excluded_cannot_delete" = "Protected by Photos (non-deletable): %d";
 "ios_cleanup_excluded_unconfirmed" = "Not yet confirmed or already missing: %d";
 "ios_cleanup_notice_icloud_standard_title" = "iCloud Photos sync";
-"ios_cleanup_notice_icloud_standard_body" = "Items moved to Recently Deleted here will also move to Recently Deleted on other devices using the same Apple ID with iCloud Photos enabled.";
+"ios_cleanup_notice_icloud_standard_body" = "When iCloud Photos is enabled, moving items to Recently Deleted removes them from iCloud and other devices. To keep cloud copies without deleting them, use Optimize iPhone Storage in iOS Settings instead.";
 "ios_cleanup_notice_icloud_warning_title" = "Contains %d iCloud-optimized items";
-"ios_cleanup_notice_icloud_warning_body" = "Removing iCloud-optimized items deletes them across every device signed into this Apple ID. Your full-resolution originals remain safely stored on your computer.";
+"ios_cleanup_notice_icloud_warning_body" = "Removing iCloud-optimized items deletes them from iCloud and across every device signed into this Apple ID. To keep cloud copies, use Optimize iPhone Storage in iOS Settings instead; desktop originals remain intact.";
 "ios_cleanup_notice_recently_deleted_title" = "Kept in Recently Deleted for 30 days";
-"ios_cleanup_notice_recently_deleted_body" = "Photos stay in Apple Photos Recently Deleted for about 30 days. Local phone storage is fully reclaimed after Photos clears them or you empty Recently Deleted, while desktop originals remain intact.";
+"ios_cleanup_notice_recently_deleted_body" = "Photos move to Apple Photos Recently Deleted for 30 days. Empty Recently Deleted in Apple Photos to reclaim phone storage immediately, while desktop originals remain intact.";
 "ios_cleanup_confirm_action" = "Verify with Computer & Free %@";
 "ios_cleanup_empty_eligible" = "No eligible items match these filters.";
 "ios_cleanup_verifying_status" = "Verifying originals on your computer...";
@@ -224,3 +224,11 @@
 "ios_cleanup_error_timeout_or_connection" = "Connection lost or timed out while verifying with your computer. Zero items were deleted.";
 "ios_cleanup_error_nothing_verified" = "All %d items were skipped because desktop copies could not be confirmed.";
 "ios_cleanup_retry_button" = "Retry";
+"ios_cleanup_pending_capability_hint" = "Confirming desktop support… Tap to retry";
+"ios_cleanup_result_version_changed_note" = "Skipped %d items because they were modified on this phone during verification.";
+"ios_cleanup_error_partial_title" = "Cleanup Stopped Early";
+"ios_cleanup_partial_error_completed" = "%d items moved to Recently Deleted (%@) were recorded; remaining batches stopped due to the error below.";
+"ios_cleanup_grid_selected_header" = "Selected %d of %d";
+"ios_cleanup_grid_select_all" = "Select All";
+"ios_cleanup_grid_deselect_all" = "Deselect All";
+"ios_cleanup_none_selected_hint" = "Select at least one photo to free up space.";

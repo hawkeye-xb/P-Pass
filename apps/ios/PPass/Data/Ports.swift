@@ -418,6 +418,7 @@ protocol SafeCleanupService: AnyObject {
     var desktopCapability: CleanupDesktopCapability { get }
     func refreshDesktopCapability() async
     func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot
+    func thumbnail(for candidate: SafeCleanupCandidate, targetPx: Int) async -> UIImage?
     func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome
     func executeDeletion(
         plan: SafeCleanupVerifiedPlan,
@@ -433,6 +434,10 @@ final class NoopSafeCleanupService: SafeCleanupService {
 
     func scan(scope _: SafeCleanupScope, options _: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
         .empty
+    }
+
+    func thumbnail(for _: SafeCleanupCandidate, targetPx _: Int) async -> UIImage? {
+        nil
     }
 
     func verify(candidates _: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {

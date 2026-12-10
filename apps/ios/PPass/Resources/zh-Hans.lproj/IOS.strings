@@ -197,11 +197,11 @@
 "ios_cleanup_excluded_cannot_delete" = "系统限制不可删除：%d 项";
 "ios_cleanup_excluded_unconfirmed" = "未完成备份确认或已移除：%d 项";
 "ios_cleanup_notice_icloud_standard_title" = "关于 iCloud 照片同步";
-"ios_cleanup_notice_icloud_standard_body" = "从本机照片库移至「最近删除」后，若开启了 iCloud 照片，同一 Apple ID 下的其他设备也会同步移入「最近删除」。";
+"ios_cleanup_notice_icloud_standard_body" = "开启 iCloud 照片时，移入「最近删除」会同步从 iCloud 及其他设备移除（若需保留云端副本，建议改用系统设置中的「优化 iPhone 储存空间」而非在此清理）。";
 "ios_cleanup_notice_icloud_warning_title" = "警告：包含 %d 项仅存放在 iCloud 中的照片/视频";
-"ios_cleanup_notice_icloud_warning_body" = "这些照片目前仅在 iCloud 中保留高画质副本；移入「最近删除」将通过 iCloud 照片同步影响同一 Apple ID 的其他设备，电脑端原图仍完整保存。";
+"ios_cleanup_notice_icloud_warning_body" = "这些仅存放在 iCloud 中的照片移入「最近删除」后，会同步从 iCloud 及同一 Apple ID 的其他设备移除（若需保留云端副本，建议改用系统设置中的「优化 iPhone 储存空间」而非在此清理）；电脑端原图仍完整保存。";
 "ios_cleanup_notice_recently_deleted_title" = "「最近删除」保留约 30 天";
-"ios_cleanup_notice_recently_deleted_body" = "照片会先进入系统相册「最近删除」保留约 30 天（到期彻底清除或手动清空后彻底释放本机占用），同时电脑端原图与完整画质不受影响。";
+"ios_cleanup_notice_recently_deleted_body" = "照片将移入系统 30 天「最近删除」；如需立即腾出手机可用存储空间，请前往系统相册清空「最近删除」（同时电脑端原图保持完整）。";
 "ios_cleanup_confirm_action" = "电脑核验并释放 %@";
 "ios_cleanup_empty_eligible" = "当前筛选条件下没有可释放的照片或视频。";
 "ios_cleanup_verifying_status" = "正在向电脑端核验原图完整…";
@@ -226,3 +226,11 @@
 "ios_cleanup_error_timeout_or_connection" = "与电脑端核验连接超时或中断，本次未删除任何手机照片。";
 "ios_cleanup_error_nothing_verified" = "由于电脑端未确认原图存在，已跳过全部 %d 项，本次未删除任何照片。";
 "ios_cleanup_retry_button" = "重试";
+"ios_cleanup_pending_capability_hint" = "正在确认电脑端能力，轻点重试";
+"ios_cleanup_result_version_changed_note" = "另有 %d 张照片在核验期间于本机发生修改，已自动跳过。";
+"ios_cleanup_error_partial_title" = "清理未全部完成";
+"ios_cleanup_partial_error_completed" = "已完成前 %d 项移入「最近删除」（共 %@）并记录，剩余批次因下方错误中止。";
+"ios_cleanup_grid_selected_header" = "已选 %d / %d 张";
+"ios_cleanup_grid_select_all" = "全选";
+"ios_cleanup_grid_deselect_all" = "全不选";
+"ios_cleanup_none_selected_hint" = "请至少保留 1 张待释放的照片。";

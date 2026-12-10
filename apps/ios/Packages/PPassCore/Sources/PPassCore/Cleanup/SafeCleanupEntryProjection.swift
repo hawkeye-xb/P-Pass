@@ -1,10 +1,28 @@
 import Foundation
 
-/// 对端成员角色（对齐 `Role::Member` / `Role::Guest`）。
+/// 对端成员角色（严格区分 `member` 与 `viewer` / `guest` / `unknown`）。
 public enum CleanupPeerRole: Equatable, Sendable {
     case member
+    case viewer
     case guest
     case unknown
+
+    public static func fromWireRole(_ raw: String?) -> CleanupPeerRole {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return .unknown
+        }
+        switch normalized {
+        case "member":
+            return .member
+        case "viewer":
+            return .viewer
+        case "guest":
+            return .guest
+        default:
+            return .unknown
+        }
+    }
 }
 
 /// 桌面端实盘验证能力状态。
@@ -18,6 +36,7 @@ public enum CleanupDesktopCapability: Equatable, Sendable {
 public enum SafeCleanupEntryState: Equatable, Sendable {
     case hidden
     case disabledUpgradeDesktop
+    case disabledPendingCapability(estimatedBytes: Int64)
     case disabledOffline(estimatedBytes: Int64)
     case enabled(estimatedBytes: Int64)
 
@@ -80,10 +99,14 @@ public enum SafeCleanupEntryProjection {
         guard isOnline else {
             return .disabledOffline(estimatedBytes: max(0, estimatedBytes))
         }
-        guard desktopCapability == .supported else {
+        switch desktopCapability {
+        case .supported:
+            return .enabled(estimatedBytes: max(0, estimatedBytes))
+        case .unknown:
+            return .disabledPendingCapability(estimatedBytes: max(0, estimatedBytes))
+        case .unsupported:
             return .disabledUpgradeDesktop
         }
-        return .enabled(estimatedBytes: max(0, estimatedBytes))
     }
 
     public static func albumDetailEntryKind(

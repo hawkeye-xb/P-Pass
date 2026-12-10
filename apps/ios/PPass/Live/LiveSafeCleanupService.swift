@@ -2,9 +2,63 @@ import Foundation
 import Photos
 import PPassCore
 import PPassMedia
+import UIKit
+
+/// 本机 PhotoKit 资产版本、未编辑核查与实况组合体积计算辅助（与 `IOSOriginalReader` 规则一致，纯离线读取）。
+enum PhotoKitAssetVersionChecker {
+    static func isUneditedSavedAsset(asset: PHAsset, resources: [PHAssetResource]) -> Bool {
+        let hasEdits = resources.contains {
+            $0.type == .adjustmentData || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo || $0.type == .fullSizePairedVideo
+        }
+        guard !hasEdits else { return false }
+        let wantedType: PHAssetResourceType = (asset.mediaType == .video) ? .video : .photo
+        return resources.contains { $0.type == wantedType }
+    }
+
+    static func currentSourceVersion(asset: PHAsset, resources: [PHAssetResource]) async -> String? {
+        let types = resources.map(\.type)
+        guard let selectedIndex = selectOriginalResource(types: types, mediaType: asset.mediaType) else {
+            return nil
+        }
+        let selectedResource = resources[selectedIndex]
+        var digest: String?
+        if selectedResource.type == .fullSizePhoto || selectedResource.type == .fullSizeVideo {
+            guard let adjustment = resources.first(where: { $0.type == .adjustmentData }),
+                  let data = await IOSOriginalReader.readLocalData(of: adjustment) else {
+                return nil
+            }
+            digest = IOSOriginalReader.adjustmentDigestHex(of: data)
+        }
+        let modMs = Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
+        let content = originalContent(types: types, mediaType: asset.mediaType, adjustmentDigest: digest, modifiedAtMs: modMs)
+        return content.degraded ? nil : content.version
+    }
+
+    static func localResourceBytes(_ resource: PHAssetResource?) -> Int64 {
+        guard let resource else { return 0 }
+        if let number = resource.value(forKey: "fileSize") as? NSNumber {
+            return max(0, number.int64Value)
+        }
+        return max(0, (resource.value(forKey: "fileSize") as? Int64) ?? 0)
+    }
+
+    /// 实况照片需合并计算主静图 + 配对 MOV 视频的本机占用体积（`docs/decisions/2026-12-10-013-m3-safe-cleanup.md:89`）。
+    static func combinedEstimatedBytes(
+        primaryIndexedBytes: Int64,
+        primaryResourceBytes: Int64,
+        isLivePhoto: Bool,
+        companionIndexedBytes: Int64,
+        pairedVideoResourceBytes: Int64
+    ) -> Int64 {
+        let primary = max(0, max(primaryIndexedBytes, primaryResourceBytes))
+        guard isLivePhoto else { return primary }
+        let paired = max(0, max(companionIndexedBytes, pairedVideoResourceBytes))
+        return primary + paired
+    }
+}
 
 /// 系统相册删除端口的 PhotoKit 生产实现：仅使用 `PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(...) }`，
-/// 并严格在每批删除前的最后瞬间硬过滤 `asset.canPerform(.delete)`（`INV-4`、`INV-M3-9`）。
+/// 并在每批提交前实时复核 `asset.canPerform(.delete) == true` 与来源版本 / 未编辑状态未变（`INV-4`、`INV-5`、`INV-M3-9`）。
 final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable {
     private let localLibrary: any LocalLibraryPort
 
@@ -12,50 +66,97 @@ final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable
         self.localLibrary = localLibrary
     }
 
-    func filterDeletableIdentifiers(_ identifiers: [String]) async -> Set<String> {
-        guard !identifiers.isEmpty, localLibrary.currentPhotoAccess().canReadPhotos else {
-            return []
+    func validateDeletableCandidates(_ candidates: [SafeCleanupCandidate]) async -> PreDeleteValidationResult {
+        guard !candidates.isEmpty, localLibrary.currentPhotoAccess().canReadPhotos else {
+            return PreDeleteValidationResult(
+                deletableIdentifiers: [],
+                skippedCannotDeleteCount: candidates.count,
+                skippedVersionChangedCount: 0
+            )
         }
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+
+        let assetsById = Self.fetchAssetsById(candidates.map(\.localIdentifier))
         var allowed: Set<String> = []
-        allowed.reserveCapacity(fetched.count)
-        fetched.enumerateObjects { asset, _, _ in
-            if asset.canPerform(.delete) {
-                allowed.insert(asset.localIdentifier)
+        var cannotDeleteCount = 0
+        var versionChangedCount = 0
+
+        for candidate in candidates {
+            guard let asset = assetsById[candidate.localIdentifier], asset.canPerform(.delete) else {
+                cannotDeleteCount += 1
+                continue
+            }
+            if await Self.matchesExpectedVersion(asset: asset, candidate: candidate) {
+                allowed.insert(candidate.localIdentifier)
+            } else {
+                versionChangedCount += 1
             }
         }
-        return allowed
+
+        return PreDeleteValidationResult(
+            deletableIdentifiers: allowed,
+            skippedCannotDeleteCount: cannotDeleteCount,
+            skippedVersionChangedCount: versionChangedCount
+        )
     }
 
-    func deleteAssets(localIdentifiers: [String]) async throws -> SystemDeleteBatchOutcome {
+    func deleteAssets(candidates: [SafeCleanupCandidate]) async throws -> SystemDeleteBatchOutcome {
         guard localLibrary.currentPhotoAccess().canReadPhotos else {
             throw SafeCleanupError.photoLibraryPermissionDenied
         }
-        guard !localIdentifiers.isEmpty else {
-            return .deleted
+        guard !candidates.isEmpty else {
+            return .deleted(deletedIdentifiers: [])
         }
-        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: localIdentifiers, options: nil)
+        let assetsById = Self.fetchAssetsById(candidates.map(\.localIdentifier))
         var toDelete: [PHAsset] = []
-        toDelete.reserveCapacity(fetched.count)
-        fetched.enumerateObjects { asset, _, _ in
-            if asset.canPerform(.delete) {
+        toDelete.reserveCapacity(candidates.count)
+        for candidate in candidates {
+            guard let asset = assetsById[candidate.localIdentifier], asset.canPerform(.delete) else {
+                continue
+            }
+            if await Self.matchesExpectedVersion(asset: asset, candidate: candidate) {
                 toDelete.append(asset)
             }
         }
         guard !toDelete.isEmpty else {
-            return .deleted
+            return .deleted(deletedIdentifiers: [])
         }
+        let submittedIds = Set(toDelete.map(\.localIdentifier))
         do {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.deleteAssets(toDelete as NSArray)
             }
-            return .deleted
+            return .deleted(deletedIdentifiers: submittedIds)
         } catch {
             if Self.isUserCancelledError(error) {
                 return .cancelled
             }
             throw SafeCleanupError.deletionFailed(error.localizedDescription)
         }
+    }
+
+    private static func fetchAssetsById(_ identifiers: [String]) -> [String: PHAsset] {
+        guard !identifiers.isEmpty else { return [:] }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        var map: [String: PHAsset] = [:]
+        map.reserveCapacity(fetched.count)
+        fetched.enumerateObjects { asset, _, _ in
+            map[asset.localIdentifier] = asset
+        }
+        return map
+    }
+
+    private static func matchesExpectedVersion(asset: PHAsset, candidate: SafeCleanupCandidate) async -> Bool {
+        let resources = PHAssetResource.assetResources(for: asset)
+        if candidate.requiresUneditedAsset {
+            guard PhotoKitAssetVersionChecker.isUneditedSavedAsset(asset: asset, resources: resources) else {
+                return false
+            }
+        }
+        if let expectedVersion = candidate.expectedSourceVersion, !expectedVersion.isEmpty {
+            let current = await PhotoKitAssetVersionChecker.currentSourceVersion(asset: asset, resources: resources)
+            return current == expectedVersion
+        }
+        return true
     }
 
     private static func isUserCancelledError(_ error: Error) -> Bool {
@@ -78,8 +179,8 @@ final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable
 
 /// 每批系统删除成功后的立即持久化落账器（`INV-7`）：
 /// 1) `OrderStore.setSourceMissing(true)`；
-/// 2) `SavedToGalleryStore.remove(hashes:)`；
-/// 3) `LocalLibraryPort.invalidate(hashes:)`（防旧原图句柄回退与零重新上传）。
+/// 2) 按实际被删 `(hash, localIdentifier)` 精准移除 `SavedToGalleryStore` 映射；
+/// 3) 按实际被删 `(hash, localIdentifier)` 精准失效 `LocalLibraryPort`（保留同哈希另一存活副本）。
 final class LiveSafeCleanupLedgerCommitter: SafeCleanupLedgerCommitting, @unchecked Sendable {
     private let orders: OrderStore
     private let savedToGalleryStore: SavedToGalleryStore
@@ -98,7 +199,7 @@ final class LiveSafeCleanupLedgerCommitter: SafeCleanupLedgerCommitting, @unchec
     func commitDeletedBatch(_ batch: [SafeCleanupCandidate]) throws {
         guard !batch.isEmpty else { return }
         var seenOrderIds: Set<Int64> = []
-        var hashesToUnbind: Set<String> = []
+        var deletedEntries: [(hash: String, localIdentifier: String)] = []
         for item in batch {
             for orderId in item.orderIds where seenOrderIds.insert(orderId).inserted {
                 _ = try orders.setSourceMissing(orderId, missing: true, audit: nil)
@@ -106,13 +207,13 @@ final class LiveSafeCleanupLedgerCommitter: SafeCleanupLedgerCommitting, @unchec
             for hash in item.hashesToUnbind {
                 let normalized = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !normalized.isEmpty {
-                    hashesToUnbind.insert(normalized)
+                    deletedEntries.append((hash: normalized, localIdentifier: item.localIdentifier))
                 }
             }
         }
-        if !hashesToUnbind.isEmpty {
-            _ = try savedToGalleryStore.remove(hashes: hashesToUnbind)
-            try localLibrary.invalidate(hashes: hashesToUnbind)
+        if !deletedEntries.isEmpty {
+            _ = try savedToGalleryStore.removeMatching(entries: deletedEntries)
+            try localLibrary.invalidateDeletedAssets(deletedEntries)
         }
     }
 }
@@ -136,7 +237,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
 
     private let lock = NSLock()
     private var cachedCapabilities: [String]?
-    private var cachedRoleForbidden = false
+    private var cachedRole: CleanupPeerRole?
 
     init(
         clientProvider: @escaping @Sendable () -> ProtoClient?,
@@ -171,10 +272,13 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     }
 
     var peerRole: CleanupPeerRole {
-        guard let record = pairingStore.load(), !record.lost, !record.pairingId.isEmpty else {
+        guard let record = pairingStore.load(),
+              !record.lost,
+              !record.pairingId.isEmpty,
+              !pairingLoss.isLost(pairingId: record.pairingId) else {
             return .unknown
         }
-        return lock.withLock { cachedRoleForbidden ? .guest : .member }
+        return lock.withLock { cachedRole ?? .member }
     }
 
     var desktopCapability: CleanupDesktopCapability {
@@ -187,33 +291,88 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     func resetSessionState() {
         lock.withLock {
             cachedCapabilities = nil
-            cachedRoleForbidden = false
+            cachedRole = nil
+        }
+    }
+
+    /// 备份范围红线校验（Items 12 & 13）：
+    /// 空范围 `[]` 与读取范围失败 `nil` 均匹配 0 个 OrderStore 候选；且对 `.allInBackupScope`、`.month`、`.album` 全部强制适用。
+    static func isOrderInActiveBackupScope(
+        orderBucketAlbums: Set<String>,
+        assetAlbums: Set<String>,
+        creationDateMs: Int64?,
+        activePhotoScope: Set<String>?,
+        activeSince: BackupSince
+    ) -> Bool {
+        guard let activePhotoScope, !activePhotoScope.isEmpty else {
+            return false
+        }
+        let matchesAlbums = !orderBucketAlbums.isDisjoint(with: activePhotoScope) || !assetAlbums.isDisjoint(with: activePhotoScope)
+        guard matchesAlbums else {
+            return false
+        }
+        return ScopeKey.inTime(capturedAtMs: creationDateMs, since: activeSince)
+    }
+
+    private struct SafeCleanupHelloWire: Decodable, Sendable {
+        let capabilities: [String]
+        let pairingId: String?
+        let role: String?
+
+        enum CodingKeys: String, CodingKey {
+            case capabilities
+            case pairingId = "pairing_id"
+            case role
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.capabilities = (try? container.decodeIfPresent([String].self, forKey: .capabilities)) ?? []
+            self.pairingId = try? container.decodeIfPresent(String.self, forKey: .pairingId)
+            self.role = try? container.decodeIfPresent(String.self, forKey: .role)
         }
     }
 
     func refreshDesktopCapability() async {
-        guard let record = pairingStore.load(), !record.lost, !record.pairingId.isEmpty,
+        guard let record = pairingStore.load(),
+              !record.lost,
+              !record.pairingId.isEmpty,
+              !pairingLoss.isLost(pairingId: record.pairingId),
               let client = clientProvider() else {
             return
         }
         do {
-            let hello = try await client.call(Methods.hello, EmptyParams(), as: Hello.self)
+            let hello = try await ProtoSafeCleanupVerifier.runBounded(
+                timeoutMs: SafeCleanupProto.verifyTimeoutMs,
+                sleep: nil
+            ) {
+                try await client.call(Methods.hello, EmptyParams(), as: SafeCleanupHelloWire.self)
+            }
             if helloUnpairedRejection(advertised: hello.pairingId, local: record.pairingId) != nil {
                 pairingLoss.markLost(pairingId: record.pairingId)
-                lock.withLock { cachedCapabilities = nil }
+                lock.withLock {
+                    cachedCapabilities = nil
+                    cachedRole = .unknown
+                }
                 return
             }
             lock.withLock {
                 cachedCapabilities = hello.capabilities
+                if let rawRole = hello.role {
+                    cachedRole = CleanupPeerRole.fromWireRole(rawRole)
+                }
             }
         } catch let rejection as ProtoRejection {
             if let error = rejection.error {
                 switch error.reasonKind {
                 case .roleForbidden:
-                    lock.withLock { cachedRoleForbidden = true }
+                    lock.withLock { cachedRole = .viewer }
                 case .notPaired:
                     pairingLoss.markLost(pairingId: record.pairingId)
-                    lock.withLock { cachedCapabilities = nil }
+                    lock.withLock {
+                        cachedCapabilities = nil
+                        cachedRole = .unknown
+                    }
                 default:
                     break
                 }
@@ -281,19 +440,27 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             )
         }
 
-        let savedScope = (try? media.savedScope()) ?? nil
-        let effectiveScope = LiveBackend.engineSelectedScope(
-            saved: savedScope,
-            known: media.knownAlbums(),
-            records: folderRecords
-        )
-        let savedSince = (try? media.savedSince()) ?? .all
+        // Item 12：读取范围失败或空范围 [] 严格关闭 OrderStore 扫描，绝不放宽为全部相册
+        let (activePhotoScope, savedSince): (Set<String>?, BackupSince) = {
+            do {
+                let savedScope = try media.savedScope()
+                let since = (try media.savedSince()) ?? .all
+                let savedPhotoIds = Set((savedScope ?? []).filter { !$0.hasPrefix("folder:") && !$0.isEmpty })
+                return (savedPhotoIds, since)
+            } catch {
+                logger.log("safe-cleanup: backup scope unreadable, skipping OrderStore scan: \(error)")
+                return (nil, .all)
+            }
+        }()
+
         let savedEntries = savedToGalleryStore.allEntries()
         let bytesByHash = (try? offlineIndex.allBytesByHash()) ?? [:]
 
         var photoIds: Set<String> = []
-        for order in confirmedPhotoOrders where !order.mediaId.isEmpty {
-            photoIds.insert(order.mediaId)
+        if let activePhotoScope, !activePhotoScope.isEmpty {
+            for order in confirmedPhotoOrders where !order.mediaId.isEmpty {
+                photoIds.insert(order.mediaId)
+            }
         }
         for (_, entry) in savedEntries where !entry.localIdentifier.isEmpty {
             photoIds.insert(entry.localIdentifier)
@@ -322,17 +489,18 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         let existingIds = Array(assetsById.keys)
         let membershipByAsset = AlbumMembership(library: PhotoKitLibrary()).of(existingIds)
 
-        // 预先查出每张 PhotoKit 资源是否本地可得、当前 sourceVersion 与调整信息
         struct AssetFacts {
             let creationDateMs: Int64?
             let modificationDateMs: Int64?
             let hasAdjustmentData: Bool
+            let isUneditedSavedAsset: Bool
             let isFavorite: Bool
             let canDelete: Bool
             let isLivePhoto: Bool
             let locallyAvailable: Bool
             let currentSourceVersion: String?
-            let estimatedBytes: Int64
+            let primaryResourceBytes: Int64
+            let pairedVideoResourceBytes: Int64
             let albumIds: [String]
         }
 
@@ -354,42 +522,29 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 isLocal = false
             }
 
-            var currentVersion: String?
-            if selectedResource != nil {
-                var digest: String?
-                if selectedResource?.type == .fullSizePhoto || selectedResource?.type == .fullSizeVideo {
-                    if let adj = resources.first(where: { $0.type == .adjustmentData }),
-                       let data = await IOSOriginalReader.readLocalData(of: adj) {
-                        digest = IOSOriginalReader.adjustmentDigestHex(of: data)
-                    } else {
-                        currentVersion = nil
-                    }
-                }
-                if selectedResource?.type != .fullSizePhoto && selectedResource?.type != .fullSizeVideo || digest != nil {
-                    let modMs = Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
-                    let content = originalContent(types: types, mediaType: asset.mediaType, adjustmentDigest: digest, modifiedAtMs: modMs)
-                    if !content.degraded {
-                        currentVersion = content.version
-                    }
-                }
-            }
+            let isLivePhoto = asset.mediaSubtypes.contains(.photoLive)
+            let pairedVideoResource = selectPairedVideoResource(
+                types: types,
+                mediaType: asset.mediaType,
+                mediaSubtypes: asset.mediaSubtypes
+            ).map { resources[$0] }
 
-            let fileBytes = (selectedResource?.value(forKey: "fileSize") as? Int64) ?? 0
-            let creationMs = PhotoMediaSource.capturedAtMs(asset)
-            let modificationMs = asset.modificationDate.map { Int64($0.timeIntervalSince1970 * 1000) }
-            let albums = membershipByAsset[assetId] ?? []
+            let currentVersion = await PhotoKitAssetVersionChecker.currentSourceVersion(asset: asset, resources: resources)
+            let isUneditedSaved = PhotoKitAssetVersionChecker.isUneditedSavedAsset(asset: asset, resources: resources)
 
             factsById[assetId] = AssetFacts(
-                creationDateMs: creationMs,
-                modificationDateMs: modificationMs,
+                creationDateMs: PhotoMediaSource.capturedAtMs(asset),
+                modificationDateMs: asset.modificationDate.map { Int64($0.timeIntervalSince1970 * 1000) },
                 hasAdjustmentData: hasAdjustment,
+                isUneditedSavedAsset: isUneditedSaved,
                 isFavorite: asset.isFavorite,
                 canDelete: asset.canPerform(.delete),
-                isLivePhoto: asset.mediaSubtypes.contains(.photoLive),
+                isLivePhoto: isLivePhoto,
                 locallyAvailable: isLocal,
                 currentSourceVersion: currentVersion,
-                estimatedBytes: max(0, fileBytes),
-                albumIds: albums
+                primaryResourceBytes: PhotoKitAssetVersionChecker.localResourceBytes(selectedResource),
+                pairedVideoResourceBytes: PhotoKitAssetVersionChecker.localResourceBytes(pairedVideoResource),
+                albumIds: membershipByAsset[assetId] ?? []
             )
         }
 
@@ -400,12 +555,16 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                   let hash = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
                 continue
             }
-            // 当前选定备份范围内的 OrderStore 检查
+            // Items 12 & 13：对所有入口（全局 / 月份 / 相册）强制先按当前备份范围过滤 OrderStore 候选
             let orderBucketAlbums = Set(ScopeKey.decode(order.bucketId).albums)
             let assetAlbums = Set(facts.albumIds)
-            let matchesBackupAlbums = effectiveScope.isEmpty || !orderBucketAlbums.isDisjoint(with: effectiveScope) || !assetAlbums.isDisjoint(with: effectiveScope)
-            let matchesBackupSince = ScopeKey.inTime(capturedAtMs: facts.creationDateMs, since: savedSince)
-            if scope == .allInBackupScope && (!matchesBackupAlbums || !matchesBackupSince) {
+            guard Self.isOrderInActiveBackupScope(
+                orderBucketAlbums: orderBucketAlbums,
+                assetAlbums: assetAlbums,
+                creationDateMs: facts.creationDateMs,
+                activePhotoScope: activePhotoScope,
+                activeSince: savedSince
+            ) else {
                 continue
             }
 
@@ -417,7 +576,13 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 companionHash = companion.companionHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }
 
-            let estimatedBytes = max(bytesByHash[hash] ?? 0, facts.estimatedBytes)
+            let estimatedBytes = PhotoKitAssetVersionChecker.combinedEstimatedBytes(
+                primaryIndexedBytes: bytesByHash[hash] ?? 0,
+                primaryResourceBytes: facts.primaryResourceBytes,
+                isLivePhoto: facts.isLivePhoto,
+                companionIndexedBytes: companionHash.flatMap { bytesByHash[$0] } ?? 0,
+                pairedVideoResourceBytes: facts.pairedVideoResourceBytes
+            )
             rawCandidates.append(
                 SafeCleanupRawCandidate(
                     localIdentifier: order.mediaId,
@@ -440,7 +605,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     locallyAvailable: facts.locallyAvailable,
                     canDelete: facts.canDelete,
                     estimatedBytes: estimatedBytes,
-                    isFolderSource: false
+                    isFolderSource: false,
+                    expectedSourceVersion: order.sourceVersion,
+                    requiresUneditedAsset: false
                 )
             )
         }
@@ -457,7 +624,14 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 companionConfirmed = (companion.state == .confirmed)
                 companionHash = companion.companionHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             }
-            let estimatedBytes = max(bytesByHash[hash] ?? 0, facts.estimatedBytes)
+            let estimatedBytes = PhotoKitAssetVersionChecker.combinedEstimatedBytes(
+                primaryIndexedBytes: bytesByHash[hash] ?? 0,
+                primaryResourceBytes: facts.primaryResourceBytes,
+                isLivePhoto: facts.isLivePhoto,
+                companionIndexedBytes: companionHash.flatMap { bytesByHash[$0] } ?? 0,
+                pairedVideoResourceBytes: facts.pairedVideoResourceBytes
+            )
+            // Item 15：绝不硬编码 sourceVersionMatches: true；必须通过本机未编辑/来源版本核查
             rawCandidates.append(
                 SafeCleanupRawCandidate(
                     localIdentifier: entry.localIdentifier,
@@ -468,7 +642,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     primaryHash: hash,
                     orderConfirmed: true,
                     sourceMissing: false,
-                    sourceVersionMatches: true,
+                    sourceVersionMatches: facts.isUneditedSavedAsset,
                     isLivePhoto: facts.isLivePhoto,
                     companionConfirmed: companionConfirmed,
                     companionHash: companionHash,
@@ -480,7 +654,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     locallyAvailable: facts.locallyAvailable,
                     canDelete: facts.canDelete,
                     estimatedBytes: estimatedBytes,
-                    isFolderSource: false
+                    isFolderSource: false,
+                    expectedSourceVersion: nil,
+                    requiresUneditedAsset: true
                 )
             )
         }
@@ -498,10 +674,24 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         )
     }
 
+    func thumbnail(for candidate: SafeCleanupCandidate, targetPx: Int) async -> UIImage? {
+        if let local = await localLibrary.thumbnail(hash: candidate.primaryHash, isVideo: false, maxPx: targetPx) {
+            return local
+        }
+        guard targetPx > 0,
+              localLibrary.currentPhotoAccess().canReadPhotos,
+              let asset = PHAsset.fetchAssets(withLocalIdentifiers: [candidate.localIdentifier], options: nil).firstObject else {
+            return nil
+        }
+        return await Self.requestFastLocalThumbnail(for: asset, maxPx: targetPx)
+    }
+
     func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {
+        try Task.checkCancellation()
         if lock.withLock({ cachedCapabilities == nil }) {
             await refreshDesktopCapability()
         }
+        try Task.checkCancellation()
         guard clientProvider() != nil else {
             throw SafeCleanupError.disconnected
         }
@@ -510,7 +700,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             return try await executor.verify(candidates: candidates)
         } catch let error as SafeCleanupError {
             if error == .roleForbidden {
-                lock.withLock { cachedRoleForbidden = true }
+                lock.withLock { cachedRole = .viewer }
             }
             throw error
         }
@@ -543,9 +733,13 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             capabilitiesProvider: { [weak self] in
                 self?.lock.withLock { self?.cachedCapabilities }
             },
-            onPairingRejected: { error in
+            onPairingRejected: { [weak self] error in
                 if error == .notPaired, let record = pairingStore.load(), !record.pairingId.isEmpty {
                     pairingLoss.markLost(pairingId: record.pairingId)
+                    self?.lock.withLock {
+                        self?.cachedCapabilities = nil
+                        self?.cachedRole = .unknown
+                    }
                 }
             }
         )
@@ -554,5 +748,70 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             deleter: deleter,
             ledgerCommitter: ledgerCommitter
         )
+    }
+
+    private static func requestFastLocalThumbnail(for asset: PHAsset, maxPx: Int) async -> UIImage? {
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+        let size = CGSize(width: maxPx, height: maxPx)
+        let box = PreviewThumbBox()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<UIImage?, Never>) in
+                let reqId = PHImageManager.default().requestImage(
+                    for: asset,
+                    targetSize: size,
+                    contentMode: .aspectFill,
+                    options: options
+                ) { image, info in
+                    let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) == true
+                    let cancelled = (info?[PHImageCancelledKey] as? Bool) == true
+                    let hasError = info?[PHImageErrorKey] != nil
+                    if degraded && !cancelled && !hasError {
+                        return
+                    }
+                    let valid = (!cancelled && !hasError) ? image : nil
+                    if box.finish() {
+                        continuation.resume(returning: valid)
+                    }
+                }
+                box.setId(reqId)
+            }
+        } onCancel: {
+            if let reqId = box.cancel() {
+                PHImageManager.default().cancelImageRequest(reqId)
+            }
+        }
+    }
+}
+
+private final class PreviewThumbBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var requestId: PHImageRequestID?
+    private var cancelled = false
+    private var finished = false
+
+    func setId(_ id: PHImageRequestID) {
+        let shouldCancel: Bool = lock.withLock {
+            requestId = id
+            return cancelled && !finished
+        }
+        if shouldCancel { PHImageManager.default().cancelImageRequest(id) }
+    }
+
+    func cancel() -> PHImageRequestID? {
+        lock.withLock {
+            cancelled = true
+            return finished ? nil : requestId
+        }
+    }
+
+    func finish() -> Bool {
+        lock.withLock {
+            guard !finished else { return false }
+            finished = true
+            return true
+        }
     }
 }

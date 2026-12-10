@@ -1,17 +1,34 @@
 import Foundation
 
-/// 系统相册分批删除结果。
+/// 系统相册分批删除结果（返回实际提交进系统回收站的标识集合，防止消失未删项误落账）。
 public enum SystemDeleteBatchOutcome: Equatable, Sendable {
-    case deleted
+    case deleted(deletedIdentifiers: Set<String>)
     case cancelled
 }
 
-/// 系统相册删除端口（抽象系统 `PHPhotoLibrary` 交互与删除前置权限实时复核）。
+/// 删除前实时复核（权限 + 版本/编辑未变）筛选结果。
+public struct PreDeleteValidationResult: Equatable, Sendable {
+    public let deletableIdentifiers: Set<String>
+    public let skippedCannotDeleteCount: Int
+    public let skippedVersionChangedCount: Int
+
+    public init(
+        deletableIdentifiers: Set<String>,
+        skippedCannotDeleteCount: Int = 0,
+        skippedVersionChangedCount: Int = 0
+    ) {
+        self.deletableIdentifiers = deletableIdentifiers
+        self.skippedCannotDeleteCount = skippedCannotDeleteCount
+        self.skippedVersionChangedCount = skippedVersionChangedCount
+    }
+}
+
+/// 系统相册删除端口（抽象系统 `PHPhotoLibrary` 交互与删除前置权限及版本实时复核）。
 public protocol SystemPhotoDeleting: Sendable {
-    /// 删除每批前的最后瞬间硬过滤 `asset.canPerform(.delete) == true` 的本机标识集合。
-    func filterDeletableIdentifiers(_ identifiers: [String]) async -> Set<String>
-    /// 调用系统回收站删除接口（严禁绕过系统「最近删除」）。
-    func deleteAssets(localIdentifiers: [String]) async throws -> SystemDeleteBatchOutcome
+    /// 删除每批前的最后瞬间硬过滤 `asset.canPerform(.delete) == true` 且版本/未编辑状态未变的候选子集。
+    func validateDeletableCandidates(_ candidates: [SafeCleanupCandidate]) async -> PreDeleteValidationResult
+    /// 调用系统回收站删除接口（严禁绕过系统「最近删除」），并返回本次实际提交删除的本机标识集合。
+    func deleteAssets(candidates: [SafeCleanupCandidate]) async throws -> SystemDeleteBatchOutcome
 }
 
 /// 每批系统删除成功后的立即持久化落账端口（`INV-7`）。
@@ -64,6 +81,7 @@ public struct SafeCleanupExecutionResult: Equatable, Sendable {
     public let totalBatches: Int
     public let skippedMissingCount: Int
     public let skippedCannotDeleteCount: Int
+    public let skippedVersionChangedCount: Int
     public let cancelledMidWay: Bool
     public let includesCloudOptimizedItems: Bool
 
@@ -74,6 +92,7 @@ public struct SafeCleanupExecutionResult: Equatable, Sendable {
         totalBatches: Int,
         skippedMissingCount: Int,
         skippedCannotDeleteCount: Int,
+        skippedVersionChangedCount: Int = 0,
         cancelledMidWay: Bool,
         includesCloudOptimizedItems: Bool
     ) {
@@ -83,6 +102,7 @@ public struct SafeCleanupExecutionResult: Equatable, Sendable {
         self.totalBatches = totalBatches
         self.skippedMissingCount = skippedMissingCount
         self.skippedCannotDeleteCount = skippedCannotDeleteCount
+        self.skippedVersionChangedCount = skippedVersionChangedCount
         self.cancelledMidWay = cancelledMidWay
         self.includesCloudOptimizedItems = includesCloudOptimizedItems
     }
@@ -112,6 +132,7 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
 
     /// 第一阶段：严格串行调用 `asset.verify_present` 实盘核验。任一失败或协议/配对/实况缺组件立即 Fail-Closed。
     public func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {
+        try Task.checkCancellation()
         try await verifier.checkDesktopCapability()
 
         var structurallyValid: [SafeCleanupCandidate] = []
@@ -146,12 +167,15 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
 
         // 严格按 verifyBatchMax 串行发批，不并发打爆桌面盘。
         for start in stride(from: 0, to: orderedHashes.count, by: verifyBatchMax) {
+            try Task.checkCancellation()
             let end = min(start + verifyBatchMax, orderedHashes.count)
             let chunk = Array(orderedHashes[start..<end])
             let reply = try await verifier.verifyPresent(hashes: chunk)
             verifiedSet.formUnion(reply.verified)
             missingSet.formUnion(reply.missing)
         }
+
+        try Task.checkCancellation()
 
         var verifiedCandidates: [SafeCleanupCandidate] = []
         for candidate in structurallyValid {
@@ -214,56 +238,96 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
         var freedBytes: Int64 = 0
         var committedBatches = 0
         var skippedCannotDelete = 0
+        var skippedVersionChanged = 0
         var includesCloudOptimized = false
 
+        func snapshotResult(cancelledMidWay: Bool) -> SafeCleanupExecutionResult {
+            SafeCleanupExecutionResult(
+                deletedCount: deletedCount,
+                freedBytes: freedBytes,
+                committedBatches: committedBatches,
+                totalBatches: batches.count,
+                skippedMissingCount: plan.skippedMissingCount,
+                skippedCannotDeleteCount: skippedCannotDelete,
+                skippedVersionChangedCount: skippedVersionChanged,
+                cancelledMidWay: cancelledMidWay,
+                includesCloudOptimizedItems: includesCloudOptimized
+            )
+        }
+
         for (index, batch) in batches.enumerated() {
+            if Task.isCancelled {
+                return snapshotResult(cancelledMidWay: true)
+            }
             onProgress?(SafeCleanupBatchProgress(currentBatch: index + 1, totalBatches: batches.count))
 
-            // INV-M3-9：每批发起系统删除前的最后瞬间硬过滤 canPerform(.delete) == true
-            let rawIds = batch.map(\.localIdentifier)
-            let deletableIdsSet = await deleter.filterDeletableIdentifiers(rawIds)
-            let deletableBatch = batch.filter { deletableIdsSet.contains($0.localIdentifier) }
-            skippedCannotDelete += (batch.count - deletableBatch.count)
+            // INV-M3-9 + Item 2：每批发起系统删除前的最后瞬间复核 canPerform(.delete) 与来源版本/编辑未变
+            let validation = await deleter.validateDeletableCandidates(batch)
+            skippedCannotDelete += validation.skippedCannotDeleteCount
+            skippedVersionChanged += validation.skippedVersionChangedCount
+            let deletableBatch = batch.filter { validation.deletableIdentifiers.contains($0.localIdentifier) }
 
             guard !deletableBatch.isEmpty else {
                 continue
             }
+            if Task.isCancelled {
+                return snapshotResult(cancelledMidWay: true)
+            }
 
-            let outcome = try await deleter.deleteAssets(localIdentifiers: deletableBatch.map(\.localIdentifier))
+            let outcome: SystemDeleteBatchOutcome
+            do {
+                outcome = try await deleter.deleteAssets(candidates: deletableBatch)
+            } catch {
+                let reason = (error as? SafeCleanupError).map { "\($0)" } ?? error.localizedDescription
+                if deletedCount > 0 {
+                    throw SafeCleanupError.partialDeletionFailed(
+                        completed: snapshotResult(cancelledMidWay: false),
+                        reason: reason
+                    )
+                }
+                if let cleanupError = error as? SafeCleanupError {
+                    throw cleanupError
+                }
+                throw SafeCleanupError.deletionFailed(reason)
+            }
+
             switch outcome {
             case .cancelled:
                 // 第 k+1 批取消：保留前 1..k 批落账成果，立刻停止剩余批次
-                return SafeCleanupExecutionResult(
-                    deletedCount: deletedCount,
-                    freedBytes: freedBytes,
-                    committedBatches: committedBatches,
-                    totalBatches: batches.count,
-                    skippedMissingCount: plan.skippedMissingCount,
-                    skippedCannotDeleteCount: skippedCannotDelete,
-                    cancelledMidWay: true,
-                    includesCloudOptimizedItems: includesCloudOptimized
-                )
-            case .deleted:
-                // INV-7：每批成功后立即持久化 setSourceMissing(true) + SavedToGalleryStore.remove + invalidate
-                try ledgerCommitter.commitDeletedBatch(deletableBatch)
-                committedBatches += 1
-                deletedCount += deletableBatch.count
-                freedBytes += deletableBatch.reduce(0) { $0 + $1.estimatedBytes }
-                if deletableBatch.contains(where: { !$0.locallyAvailable }) {
-                    includesCloudOptimized = true
+                return snapshotResult(cancelledMidWay: true)
+            case .deleted(let deletedIdentifiers):
+                // Item 4：仅对本次系统删除实际提交的本机标识落账，未出现在 deletedIdentifiers 中的资产计入跳过
+                let actuallyDeleted = deletableBatch.filter { deletedIdentifiers.contains($0.localIdentifier) }
+                let unsubmittedCount = deletableBatch.count - actuallyDeleted.count
+                if unsubmittedCount > 0 {
+                    skippedCannotDelete += unsubmittedCount
+                }
+                if !actuallyDeleted.isEmpty {
+                    // INV-7 / Item 17：即使在系统弹窗期间用户关闭面板，本批已完成删除仍必须无条件完成落账
+                    do {
+                        try ledgerCommitter.commitDeletedBatch(actuallyDeleted)
+                    } catch {
+                        if deletedCount > 0 {
+                            throw SafeCleanupError.partialDeletionFailed(
+                                completed: snapshotResult(cancelledMidWay: false),
+                                reason: error.localizedDescription
+                            )
+                        }
+                        throw error
+                    }
+                    committedBatches += 1
+                    deletedCount += actuallyDeleted.count
+                    freedBytes += actuallyDeleted.reduce(0) { $0 + $1.estimatedBytes }
+                    if actuallyDeleted.contains(where: { !$0.locallyAvailable }) {
+                        includesCloudOptimized = true
+                    }
+                }
+                if Task.isCancelled {
+                    return snapshotResult(cancelledMidWay: true)
                 }
             }
         }
 
-        return SafeCleanupExecutionResult(
-            deletedCount: deletedCount,
-            freedBytes: freedBytes,
-            committedBatches: committedBatches,
-            totalBatches: batches.count,
-            skippedMissingCount: plan.skippedMissingCount,
-            skippedCannotDeleteCount: skippedCannotDelete,
-            cancelledMidWay: false,
-            includesCloudOptimizedItems: includesCloudOptimized
-        )
+        return snapshotResult(cancelledMidWay: false)
     }
 }

@@ -371,9 +371,15 @@ struct AlbumDetailScreen: View {
             case .folderReadOnlySummary:
                 SafeCleanupFolderReadOnlyBanner()
             case .cleanupEntry(let entryState):
-                SafeCleanupAlbumInlineBanner(entryState: entryState) {
-                    showCleanupSheet = true
-                }
+                SafeCleanupAlbumInlineBanner(
+                    entryState: entryState,
+                    onTapCleanup: {
+                        showCleanupSheet = true
+                    },
+                    onRetryCapability: {
+                        app.refreshSafeCleanupSummary()
+                    }
+                )
             }
 
             content

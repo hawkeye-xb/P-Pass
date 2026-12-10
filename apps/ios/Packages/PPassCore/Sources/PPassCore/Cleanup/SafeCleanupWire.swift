@@ -69,6 +69,7 @@ public enum SafeCleanupError: Error, Equatable, Sendable {
     case transportFailed(String)
     case photoLibraryPermissionDenied
     case deletionFailed(String)
+    case partialDeletionFailed(completed: SafeCleanupExecutionResult, reason: String)
 }
 
 /// 实盘存在性校验客户端边界（便于注入 mock 做确定性/反证测试）。
@@ -174,6 +175,9 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
         } catch let malformed as ProtoMalformed {
             throw SafeCleanupError.invalidReply(malformed.detail)
         } catch is CancellationError {
+            if Task.isCancelled {
+                throw CancellationError()
+            }
             throw SafeCleanupError.disconnected
         } catch {
             throw SafeCleanupError.transportFailed(error.localizedDescription)
@@ -208,20 +212,42 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
         timeoutMs: UInt64,
         operation: @escaping @Sendable () async throws -> AssetVerifyPresentReply
     ) async throws -> AssetVerifyPresentReply {
+        try await Self.runBounded(timeoutMs: timeoutMs, sleep: sleep, operation: operation)
+    }
+
+    /// 非阻塞总截止时间控制器：统一覆盖前置连接/绑定等待与 RPC 执行；
+    /// 定时器触发或外层取消时立即恢复调用方并向底层发取消信号，不等待不响应取消的分离任务退出，迟到返回安全丢弃。
+    public static func runBounded<T: Sendable>(
+        timeoutMs: UInt64,
+        sleep: SleepFn? = nil,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let sleepFn = sleep ?? { ns in try await Task.sleep(nanoseconds: ns) }
         let delayNs = timeoutMs.saturatingMultiply(1_000_000)
-        return try await withThrowingTaskGroup(of: AssetVerifyPresentReply.self) { group in
-            group.addTask {
-                try await operation()
+        let race = BoundedRaceState<T>()
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                let worker = Task {
+                    do {
+                        let value = try await operation()
+                        race.finish(.success(value))
+                    } catch {
+                        race.finish(.failure(error))
+                    }
+                }
+                let timer = Task {
+                    do {
+                        try await sleepFn(delayNs)
+                        race.finish(.failure(SafeCleanupError.timedOut))
+                    } catch {
+                        // 被主结果/外层取消时静默退出
+                    }
+                }
+                race.start(continuation: continuation, worker: worker, timer: timer)
             }
-            group.addTask { [sleep] in
-                try await sleep(delayNs)
-                throw SafeCleanupError.timedOut
-            }
-            defer { group.cancelAll() }
-            guard let first = try await group.next() else {
-                throw SafeCleanupError.timedOut
-            }
-            return first
+        } onCancel: {
+            race.finish(.failure(CancellationError()))
         }
     }
 
@@ -244,6 +270,60 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
             return .phoneOutdated
         default:
             return .transportFailed("\(error.code):\(error.reason)")
+        }
+    }
+}
+
+private final class BoundedRaceState<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<T, Error>?
+    private var pendingResult: Result<T, Error>?
+    private var completed = false
+    private var worker: Task<Void, Never>?
+    private var timer: Task<Void, Never>?
+
+    func start(
+        continuation: CheckedContinuation<T, Error>,
+        worker: Task<Void, Never>,
+        timer: Task<Void, Never>
+    ) {
+        lock.lock()
+        if completed, let pending = pendingResult {
+            pendingResult = nil
+            lock.unlock()
+            worker.cancel()
+            timer.cancel()
+            continuation.resume(with: pending)
+            return
+        }
+        self.continuation = continuation
+        self.worker = worker
+        self.timer = timer
+        lock.unlock()
+    }
+
+    func finish(_ result: Result<T, Error>) {
+        lock.lock()
+        guard !completed else {
+            lock.unlock()
+            return
+        }
+        completed = true
+        let cont = continuation
+        continuation = nil
+        if cont == nil {
+            pendingResult = result
+        }
+        let w = worker
+        let t = timer
+        worker = nil
+        timer = nil
+        lock.unlock()
+
+        w?.cancel()
+        t?.cancel()
+        if let cont {
+            cont.resume(with: result)
         }
     }
 }
