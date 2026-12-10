@@ -263,8 +263,46 @@ enum HomeProjection {
         return (allSafeAllowed && hasConfirmedOrAllSafe) ? .safe : .neutral
     }
 
-    static func settingsAlert(connection: ConnectionState, hasBackgroundNotice: Bool) -> Bool {
-        connection.needsRepair || hasBackgroundNotice
+    static func settingsAlert(
+        connection: ConnectionState,
+        hasBackgroundNotice: Bool,
+        entitlement: EntitlementState = .notStarted
+    ) -> Bool {
+        connection.needsRepair || hasBackgroundNotice || !entitlement.canWriteAndCleanup
+    }
+
+    struct EntitlementHeroCardProjection: Equatable {
+        let titleKey: String
+        let bodyKey: String
+        let primaryActionKey: String
+        let secondaryGraceActionKey: String?
+        let surfaceTone: HeroSurfaceTone
+        let isLedgerUnavailable: Bool
+    }
+
+    static func entitlementHeroCard(_ entitlement: EntitlementState) -> EntitlementHeroCardProjection? {
+        switch entitlement {
+        case let .expiredReadOnly(canExtendGrace):
+            return EntitlementHeroCardProjection(
+                titleKey: "ios_buyout_hero_expired_title",
+                bodyKey: "ios_buyout_hero_expired_body",
+                primaryActionKey: "ios_buyout_hero_unlock_action",
+                secondaryGraceActionKey: canExtendGrace ? "ios_buyout_hero_extend_grace_action" : nil,
+                surfaceTone: .waiting,
+                isLedgerUnavailable: false
+            )
+        case .ledgerUnavailable:
+            return EntitlementHeroCardProjection(
+                titleKey: "ios_buyout_hero_ledger_title",
+                bodyKey: "ios_buyout_hero_ledger_body",
+                primaryActionKey: "ios_buyout_hero_ledger_retry",
+                secondaryGraceActionKey: nil,
+                surfaceTone: .waiting,
+                isLedgerUnavailable: true
+            )
+        case .unlocked, .notStarted, .trial, .grace:
+            return nil
+        }
     }
 
     static func waitTextKey(_ r: WaitReason) -> String {

@@ -231,6 +231,8 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     private let folders: FolderRegistry
     private let logger: CoreLogger
     private let nowMs: @Sendable () -> Int64
+    private let canWriteAndCleanup: @Sendable () -> Bool
+    private let onBatchFreedBytes: (@Sendable (Int64) -> Void)?
 
     private let deleter: PhotoKitSafeCleanupDeleter
     private let ledgerCommitter: LiveSafeCleanupLedgerCommitter
@@ -250,7 +252,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         media: LiveMediaLibrary,
         folders: FolderRegistry,
         logger: CoreLogger,
-        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }
+        nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
+        canWriteAndCleanup: @escaping @Sendable () -> Bool = { true },
+        onBatchFreedBytes: (@Sendable (Int64) -> Void)? = nil
     ) {
         self.clientProvider = clientProvider
         self.pairingStore = pairingStore
@@ -263,6 +267,8 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         self.folders = folders
         self.logger = logger
         self.nowMs = nowMs
+        self.canWriteAndCleanup = canWriteAndCleanup
+        self.onBatchFreedBytes = onBatchFreedBytes
         self.deleter = PhotoKitSafeCleanupDeleter(localLibrary: localLibrary)
         self.ledgerCommitter = LiveSafeCleanupLedgerCommitter(
             orders: orders,
@@ -688,6 +694,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
 
     func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {
         try Task.checkCancellation()
+        guard canWriteAndCleanup() else {
+            throw EntitlementGateError.readOnlyBlocked
+        }
         if lock.withLock({ cachedCapabilities == nil }) {
             await refreshDesktopCapability()
         }
@@ -710,6 +719,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         plan: SafeCleanupVerifiedPlan,
         onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
     ) async throws -> SafeCleanupExecutionResult {
+        guard canWriteAndCleanup() else {
+            throw EntitlementGateError.readOnlyBlocked
+        }
         let executor = makeExecutor()
         return try await executor.executeDeletion(plan: plan, onProgress: onProgress)
     }
@@ -746,7 +758,8 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         return SafeCleanupExecutor(
             verifier: verifier,
             deleter: deleter,
-            ledgerCommitter: ledgerCommitter
+            ledgerCommitter: ledgerCommitter,
+            onBatchCommitted: onBatchFreedBytes
         )
     }
 

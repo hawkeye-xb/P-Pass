@@ -38,6 +38,10 @@ public actor FlowEngine {
     private let isForeground: @Sendable () -> Bool
     /// 「自动备份」规则开关；关时只跑手选队列。
     private let autoRuleEnabled: @Sendable () -> Bool
+    /// 买断/试用权限门禁；false 时中止并抑制全部写入传输，同时保留用户的开关与备份范围偏好。
+    private let writeAllowed: @Sendable () -> Bool
+    /// 手选传输收到桌面确认时的回调（参数 `newlyTransferred` 为 true 表示本次真传而非桌面判重已有）。
+    private let onPickedConfirmed: (@Sendable (Bool) async -> Void)?
     /// 可注入退避等待（默认走 `taskSleepMs`，单测注入虚拟时间/闸门）。
     private let sleep: @Sendable (Int64) async throws -> Void
 
@@ -109,6 +113,8 @@ public actor FlowEngine {
         picked: PickedStore? = nil,
         isForeground: @escaping @Sendable () -> Bool = { true },
         autoRuleEnabled: @escaping @Sendable () -> Bool = { true },
+        writeAllowed: @escaping @Sendable () -> Bool = { true },
+        onPickedConfirmed: (@Sendable (Bool) async -> Void)? = nil,
         sleep: (@Sendable (Int64) async throws -> Void)? = nil
     ) {
         self.store = store
@@ -133,6 +139,8 @@ public actor FlowEngine {
         self.picked = picked
         self.isForeground = isForeground
         self.autoRuleEnabled = autoRuleEnabled
+        self.writeAllowed = writeAllowed
+        self.onPickedConfirmed = onPickedConfirmed
         self.sleep = sleep ?? taskSleepMs
         paused = control.paused()
         waitReason = control.waitReason()
@@ -218,7 +226,7 @@ public actor FlowEngine {
     }
 
     private func syncBacklog() {
-        scheduler.setBacklog(pending > 0 && !paused)
+        scheduler.setBacklog(pending > 0 && !paused && writeAllowed())
     }
 
     private func globalState() -> GlobalState {
@@ -282,6 +290,11 @@ public actor FlowEngine {
     public func trigger(_ reason: TriggerReason) async -> Bool {
         if reason == .scopeAdded {
             do { try store.markScanDirty() } catch { log("trigger \(reason): mark scan dirty failed (\(error))") }
+        }
+        guard writeAllowed() else {
+            log("trigger \(reason.rawValue): blocked by entitlement read-only mode (prefs preserved)")
+            await suspendForReadOnlyEntitlement()
+            return false
         }
         if control.paused() {
             log("trigger \(reason.rawValue): paused by user, only intent recorded")
@@ -350,9 +363,27 @@ public actor FlowEngine {
         bump()
     }
 
+    /// 试用到期 / 账本只读时中止当前轮次并抑制后台唤醒，但绝不改写用户的自动备份与暂停偏好。
+    public func suspendForReadOnlyEntitlement() async {
+        pendingTriggers.removeAll()
+        pendingStopReason = nil
+        await cancelAndJoinCycle()
+        control.setWaitReason(nil)
+        waitReason = nil
+        paused = control.paused()
+        status = LoopStatus(phase: .idle)
+        if pendingKnown { syncBacklog() }
+        publish()
+        bump()
+    }
+
     /// 继续只在「已暂停」有效；回到入口（续传 + 对账：暂停期间只改了意图，待办现算）。
     @discardableResult
     public func resume() async -> Bool {
+        guard writeAllowed() else {
+            log("resume ignored: entitlement read-only")
+            return false
+        }
         guard control.paused() else {
             log("resume ignored: not paused")
             return false
@@ -589,6 +620,10 @@ public actor FlowEngine {
         let names = reasons.map(\.rawValue)
         setStatus(LoopStatus(phase: .checking))
         if control.paused() { return settle(nil) }
+        guard writeAllowed() else {
+            log("cycle \(names): stopped by entitlement read-only mode")
+            return settle(nil)
+        }
         guard pairingId() != nil else { return settle(.notPaired) }
 
         // ---- 入口：不持有执行租约，只读元数据 ----
@@ -1044,7 +1079,11 @@ public actor FlowEngine {
                 }
                 self.importer.release(hash)
                 // 桌面按哈希判重已有：offer 直接给完成，没有任何字节进度；真传过的完成时必有进度回报。
-                return settle(sent.max == 0 ? .alreadyThere : .delivered)
+                let newlyTransferred = sent.max > 0
+                if let onPickedConfirmed {
+                    await onPickedConfirmed(newlyTransferred)
+                }
+                return settle(newlyTransferred ? .delivered : .alreadyThere)
             case .sourceMissing:
                 self.importer.release(hash)
                 await self.delivery.discardPartial(orderId: request.orderId, pairingId: pid)

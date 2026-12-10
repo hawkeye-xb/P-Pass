@@ -106,6 +106,12 @@ final class AppModel: ObservableObject {
     @Published private(set) var safeCleanupEstimatedBytes: Int64 = 0
     @Published private(set) var safeCleanupDesktopCapability: CleanupDesktopCapability = .unknown
     @Published private(set) var safeCleanupPeerRole: CleanupPeerRole = .unknown
+    @Published private(set) var entitlementState: EntitlementState = .notStarted
+    @Published private(set) var buyoutProducts: [BuyoutProduct] = []
+    @Published private(set) var entitlementLedger = TrialLedgerRecord()
+    @Published private(set) var entitlementError: String?
+    @Published var buyoutPresentation: BuyoutPresentation?
+    @Published var buyoutToast: String?
     @Published private var liveState = TimelineLiveState()
     private var liveToken: UUID?
     private var cleanupReviewTask: Task<Void, Never>?
@@ -140,11 +146,13 @@ final class AppModel: ObservableObject {
         let status = backend.pairing.status()
         phase = Self.launchPhase(status, onboarded: status != .notPaired && backend.engine.onboardedCurrent())
         refresh()
+        syncEntitlement()
         // iOS 修改系统照片权限会终止进程，回到 App 时可能是冷启动
         resumeAutoRuleAfterSettings()
         refreshExistingAlbums()
         refreshNotificationAuthorization()
         backend.engine.observe { [weak self] in Task { @MainActor in self?.refresh() } }
+        backend.entitlement?.observe { [weak self] in self?.syncEntitlement() }
         liveToken = backend.live.observe { [weak self] event in
             guard case .state(let s) = event, let self else { return }
             let becameConnected = !self.liveState.connected && s.connected
@@ -163,6 +171,12 @@ final class AppModel: ObservableObject {
 
     func sceneBecameActive() {
         refresh()
+        if let entitlement = backend.entitlement {
+            Task {
+                await entitlement.refresh()
+                syncEntitlement()
+            }
+        }
         resumeAutoRuleAfterSettings()
         refreshExistingAlbums()
         refreshNotificationAuthorization()
@@ -211,6 +225,83 @@ final class AppModel: ObservableObject {
         cacheBytes = backend.cacheStorage.totalCacheBytes()
         safeCleanupPeerRole = backend.safeCleanup.peerRole
         safeCleanupDesktopCapability = backend.safeCleanup.desktopCapability
+        syncEntitlement()
+    }
+
+    func syncEntitlement() {
+        guard let entitlement = backend.entitlement else { return }
+        entitlementState = entitlement.state
+        buyoutProducts = entitlement.products
+        entitlementLedger = entitlement.ledgerSnapshot
+        entitlementError = entitlement.lastError
+    }
+
+    func presentBuyout(trigger: BuyoutPresentationTrigger) {
+        buyoutPresentation = BuyoutPresentation(trigger: trigger)
+    }
+
+    @discardableResult
+    func requireWriteOrPresentBuyout() -> Bool {
+        syncEntitlement()
+        guard entitlementState.canWriteAndCleanup else {
+            presentBuyout(trigger: .expiredGate)
+            return false
+        }
+        return true
+    }
+
+    func requestPickPhotos() {
+        guard requireWriteOrPresentBuyout() else { return }
+        pickerRequested = true
+    }
+
+    func requestPickFiles() {
+        guard requireWriteOrPresentBuyout() else { return }
+        filePickerRequested = true
+    }
+
+    func refreshEntitlement() async {
+        guard let entitlement = backend.entitlement else { return }
+        await entitlement.refresh()
+        syncEntitlement()
+    }
+
+    func reloadBuyoutProducts() async throws -> [BuyoutProduct] {
+        guard let entitlement = backend.entitlement else { return [] }
+        let loaded = try await entitlement.reloadProducts()
+        syncEntitlement()
+        return loaded
+    }
+
+    func purchaseBuyout(productId: String) async throws -> BuyoutPurchaseOutcome {
+        guard let entitlement = backend.entitlement else { return .userCancelled }
+        let outcome = try await entitlement.purchase(productId: productId)
+        syncEntitlement()
+        return outcome
+    }
+
+    func restoreBuyoutPurchases() async throws {
+        guard let entitlement = backend.entitlement else { return }
+        try await entitlement.restorePurchases()
+        syncEntitlement()
+    }
+
+    func activateOneTimeGrace() throws {
+        guard let entitlement = backend.entitlement else { throw TrialLedgerError.graceNotEligible }
+        try entitlement.activateOneTimeGrace()
+        syncEntitlement()
+    }
+
+    func extendGraceFromHero() {
+        do {
+            try activateOneTimeGrace()
+            buyoutToast = L.s("ios_buyout_grace_activated_toast")
+            Haptics.success()
+        } catch {
+            AppLog.log("entitlement: hero grace activation failed: \(error)")
+            notice = UserNotice(message: error.localizedDescription)
+            Haptics.failure()
+        }
     }
 
     var effectiveLocale: Locale { L.currentLocale }
@@ -254,12 +345,21 @@ final class AppModel: ObservableObject {
     }
 
     private func settingWriteFailed(_ what: String, _ error: Error) {
+        if case EntitlementGateError.readOnlyBlocked = error {
+            refresh()
+            presentBuyout(trigger: .expiredGate)
+            return
+        }
         AppLog.log("settings: write failed (\(what)): \(error)")
         refresh()
         notice = UserNotice(message: L.s("setting_save_failed"))
     }
 
     private func commandFailed(_ what: String, _ error: Error) {
+        if case EntitlementGateError.readOnlyBlocked = error {
+            presentBuyout(trigger: .expiredGate)
+            return
+        }
         AppLog.log("command failed (\(what)): \(error)")
         notice = UserNotice(message: L.s("command_failed"))
     }
@@ -297,7 +397,11 @@ extension AppModel {
     }
 
     var settingsAlert: Bool {
-        HomeProjection.settingsAlert(connection: connection, hasBackgroundNotice: backgroundNotice != nil)
+        HomeProjection.settingsAlert(
+            connection: connection,
+            hasBackgroundNotice: backgroundNotice != nil,
+            entitlement: entitlementState
+        )
     }
 
     var desktopName: String? {
@@ -443,6 +547,7 @@ extension AppModel {
     var reviewPromptWriteURL: URL { ReviewPromptPolicy.writeReviewURL }
 
     var showsReviewPromptBanner: Bool {
+        guard entitlementState.canWriteAndCleanup else { return false }
         let isTrouble: Bool
         if case .trouble = uiState { isTrouble = true } else { isTrouble = false }
         let activePairedAtMs: Int64?
@@ -677,6 +782,7 @@ extension AppModel {
             } catch { settingWriteFailed("auto-rule", error) }
             return
         }
+        guard requireWriteOrPresentBuyout() else { return }
         if backend.media.access() == .partial && !sourceAvailability.hasUsableFolder {
             do { try backend.engine.setPendingFullPhotoAccess(true) } catch { AppLog.log("auto-rule: pending mark write failed: \(error)") }
             AppLog.log("auto-rule: partial photo access, opening system settings for full access")
@@ -696,6 +802,7 @@ extension AppModel {
     }
 
     private func applyAutoRuleAccess(_ granted: MediaAccess) async {
+        guard requireWriteOrPresentBuyout() else { return }
         access = granted
         AppLog.log("settings: auto-rule photo access after prompt=\(granted)")
         switch granted {
@@ -734,6 +841,10 @@ extension AppModel {
             }
             return
         }
+        guard requireWriteOrPresentBuyout() else {
+            if phase == .decision { decisionBusy = false }
+            return
+        }
         AppLog.log("picked: \(items.count) chosen")
         if phase == .decision { decisionBusy = true }
         Task {
@@ -756,7 +867,7 @@ extension AppModel {
     }
 
     func decisionChooseScope() {
-        guard phase == .decision, !decisionBusy else { return }
+        guard phase == .decision, !decisionBusy, requireWriteOrPresentBuyout() else { return }
         do {
             try backend.engine.setAutoRule(true)
         } catch {
@@ -769,13 +880,13 @@ extension AppModel {
     }
 
     func decisionPickPhotos() {
-        guard !decisionBusy else { return }
+        guard !decisionBusy, requireWriteOrPresentBuyout() else { return }
         decisionBusy = true
         pickerRequested = true
     }
 
     func decisionPickFiles() {
-        guard phase == .decision, !decisionBusy else { return }
+        guard phase == .decision, !decisionBusy, requireWriteOrPresentBuyout() else { return }
         decisionBusy = true
         filePickerRequested = true
     }
@@ -800,10 +911,14 @@ extension AppModel {
         runCommand("cancel-remaining") { _ = try await self.backend.engine.cancelRemaining(snapshot) }
     }
 
-    func restoreSkipped() { runCommand("restore-skipped") { try await self.backend.engine.restoreSkipped() } }
+    func restoreSkipped() {
+        guard requireWriteOrPresentBuyout() else { return }
+        runCommand("restore-skipped") { try await self.backend.engine.restoreSkipped() }
+    }
     func acknowledgeMissingSource() { backend.engine.acknowledgeMissingSource(); refresh() }
 
     func setAutoBackup(_ on: Bool) {
+        if on, !requireWriteOrPresentBuyout() { return }
         do { try backend.engine.setAutoBackup(on); autoBackup = on } catch { settingWriteFailed("auto-backup", error) }
     }
 
@@ -828,6 +943,9 @@ extension AppModel {
     @MainActor func openAppSettings() { settingsOpener() }
 
     func pauseOrResume() {
+        if uiState == .paused || facts.paused {
+            guard requireWriteOrPresentBuyout() else { return }
+        }
         commandInFlight = true
         Task {
             await backend.engine.pauseOrResume()
@@ -836,7 +954,10 @@ extension AppModel {
         }
     }
 
-    func retry() { runCommand("retry-failed") { try await self.backend.engine.retryFailed() } }
+    func retry() {
+        guard requireWriteOrPresentBuyout() else { return }
+        runCommand("retry-failed") { try await self.backend.engine.retryFailed() }
+    }
 
     func paired(firstTime: Bool, settingSaveFailed: Bool) {
         if settingSaveFailed {
@@ -878,8 +999,10 @@ extension AppModel {
             refreshExistingAlbums()
             onSaved?()
             if !added.isEmpty || widened {
-                await backend.engine.wake()
-                refresh()
+                if requireWriteOrPresentBuyout() {
+                    await backend.engine.wake()
+                    refresh()
+                }
             }
         }
     }

@@ -751,4 +751,62 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(rig.delivery.requests.get().map(\.contentHash), ["blake3:decomposed"])
         XCTAssertEqual(try rig.store.currentOrders().collect().filter { $0.state == .confirmed }.count, 2)
     }
+
+    private struct PickedNoopPayload: PickedPayload {}
+
+    /// 权限门禁（writeAllowed=false）拦截自动与手选触发、保留用户 paused 偏好、拒收 resume，且恢复可写后能回调真实手选落库数。
+    func testEntitlementReadOnlySuspendsTriggersPreservingPrefsAndReportsPickedDelivery() async throws {
+        let rig = try Rig()
+        rig.photo(1, generation: 1)
+        let writeAllowed = Locked(false)
+        let pickedCallbacks = Locked<[Bool]>([])
+        let engine = FlowEngine(
+            store: rig.store,
+            media: rig.source,
+            importer: rig.importer,
+            delivery: rig.delivery,
+            probe: rig.probe,
+            presence: rig.presence,
+            lease: rig.lease,
+            scheduler: rig.scheduler,
+            control: rig.control,
+            conditions: { rig.conditions.get() },
+            inScope: { rig.media.isInScope($0) },
+            pairingId: { rig.pairingId.get() },
+            logger: rig.logger,
+            clock: rig.clock.function,
+            monotonic: { 0 },
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in },
+            picked: rig.picked,
+            isForeground: { true },
+            autoRuleEnabled: { rig.autoRule.get() },
+            writeAllowed: { writeAllowed.get() },
+            onPickedConfirmed: { newlyTransferred in
+                pickedCallbacks.update { $0.append(newlyTransferred) }
+            }
+        )
+        await engine.start()
+
+        // 1. 只读状态下触发自动/恢复均被拦截，且用户原有 paused=false 偏好不被覆写
+        let triggered = await engine.trigger(.appForeground)
+        XCTAssertFalse(triggered)
+        XCTAssertEqual(rig.delivery.requests.get().count, 0)
+        XCTAssertFalse(rig.control.paused(), "只读暂停绝不改写用户的暂停开关偏好")
+
+        rig.fakeControl!.pausedFlag = true
+        let resumedBlocked = await engine.resume()
+        XCTAssertFalse(resumedBlocked)
+        XCTAssertTrue(rig.control.paused(), "只读期间拒绝 resume，保留已有 paused 状态")
+
+        // 2. 恢复可写状态并解锁后，原有队列与手选正常恢复并准确回调 newlyTransferred=true
+        rig.fakeControl!.pausedFlag = false
+        writeAllowed.set(true)
+        rig.picked.addBatch([(fileName: "picked-live.jpg", mimeType: "image/jpeg", payload: PickedNoopPayload())])
+        let triggeredAfterUnlock = await engine.trigger(.pickedAdded)
+        XCTAssertTrue(triggeredAfterUnlock)
+        await engine.awaitIdle()
+        XCTAssertEqual(pickedCallbacks.get(), [true])
+        XCTAssertEqual(rig.delivery.requests.get().count, 1)
+    }
 }

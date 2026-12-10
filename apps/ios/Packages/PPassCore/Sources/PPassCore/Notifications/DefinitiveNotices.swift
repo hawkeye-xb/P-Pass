@@ -2,13 +2,21 @@
 // 单张/整体失败不发通知（易误报或自愈）。状态落盘以便后台新进程去重；未授权或关开关时照常推进状态但不补发。
 import Foundation
 
-/// 三类确定事件；每类一个通知标识（后发的替换先发的，恢复时按它撤）。
+/// 确定事件；每类一个固定通知标识（后发的替换先发的，恢复时按它撤）。
 public enum NoticeEvent: String, CaseIterable, Sendable {
     case pairingLost = "pairing_lost"
     case mediaAccessRevoked = "media_access_revoked"
     case backgroundStopped = "background_stopped"
+    case trialExpired = "trial_expired"
 
-    public var notificationIdentifier: String { "ppass.\(rawValue)" }
+    public var notificationIdentifier: String {
+        switch self {
+        case .trialExpired:
+            return "ppass.notice.trialExpired"
+        case .pairingLost, .mediaAccessRevoked, .backgroundStopped:
+            return "ppass.\(rawValue)"
+        }
+    }
 }
 
 /// 相册权限三档。denied / restricted / notDetermined 均归 `.none`，与首页同口径。
@@ -31,12 +39,15 @@ public enum NoticeKind: Equatable, Sendable {
     case mediaAccessRevoked(now: MediaAccessTier)
     /// [restricted]：被屏幕使用时间 / 设备管理限制，用户自己打不开（文案不同）。
     case backgroundRefreshOff(restricted: Bool)
+    /// 免费试用或宽限期结束进入只读态（纯状态通知，不含任何价格或促销词）。
+    case trialExpired
 
     public var event: NoticeEvent {
         switch self {
         case .pairingLost: return .pairingLost
         case .mediaAccessRevoked: return .mediaAccessRevoked
         case .backgroundRefreshOff: return .backgroundStopped
+        case .trialExpired: return .trialExpired
         }
     }
 }
@@ -55,10 +66,16 @@ public struct DefinitiveFacts: Equatable, Sendable {
     public var autoRuleOn: Bool
     /// 还有可用来源（可用目录或有效已选相册）时，照片权限变差不触发通知。
     public var hasUsableSource: Bool
+    /// StoreKit 已核验后若处于 `.expiredReadOnly`，为对应周期 key（如 `"base"` / `"grace"`）；否则为 `nil`。
+    public var trialExpiredCycle: String?
+    /// 当前是否具备写入/清理权限（开启 7 天宽限或买断解锁恢复为 `true` 时自动撤回试用到期通知）。
+    public var entitlementWritable: Bool
 
-    public init(pairingId: String?, pairingLost: Bool, mediaAccess: MediaAccessTier, backgroundRequested: Bool, backgroundRefresh: BackgroundRefreshAvailability, autoRuleOn: Bool = true, hasUsableSource: Bool = false) {
+    public init(pairingId: String?, pairingLost: Bool, mediaAccess: MediaAccessTier, backgroundRequested: Bool, backgroundRefresh: BackgroundRefreshAvailability, autoRuleOn: Bool = true, hasUsableSource: Bool = false, trialExpiredCycle: String? = nil, entitlementWritable: Bool = true) {
         self.autoRuleOn = autoRuleOn
         self.hasUsableSource = hasUsableSource
+        self.trialExpiredCycle = trialExpiredCycle
+        self.entitlementWritable = entitlementWritable
         self.pairingId = pairingId
         self.pairingLost = pairingLost
         self.mediaAccess = mediaAccess
@@ -75,11 +92,40 @@ public struct DefinitiveNoticeState: Codable, Equatable, Sendable {
     public var lastMediaAccess: String?
     /// 上次看到的「后台 App 刷新」是否可用；nil = 从没记过。
     public var lastBackgroundRefreshAvailable: Bool?
+    /// 已发过试用到期通知的周期键集合（防前后台或重复 refresh 轰炸）。
+    public var notifiedTrialExpiredCycles: [String]
+    /// 当前是否曾实际投递过未撤回的试用到期通知。
+    public var trialExpiredNoticeActive: Bool
 
-    public init(notifiedLostPairingId: String? = nil, lastMediaAccess: String? = nil, lastBackgroundRefreshAvailable: Bool? = nil) {
+    public init(
+        notifiedLostPairingId: String? = nil,
+        lastMediaAccess: String? = nil,
+        lastBackgroundRefreshAvailable: Bool? = nil,
+        notifiedTrialExpiredCycles: [String] = [],
+        trialExpiredNoticeActive: Bool = false
+    ) {
         self.notifiedLostPairingId = notifiedLostPairingId
         self.lastMediaAccess = lastMediaAccess
         self.lastBackgroundRefreshAvailable = lastBackgroundRefreshAvailable
+        self.notifiedTrialExpiredCycles = notifiedTrialExpiredCycles
+        self.trialExpiredNoticeActive = trialExpiredNoticeActive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case notifiedLostPairingId
+        case lastMediaAccess
+        case lastBackgroundRefreshAvailable
+        case notifiedTrialExpiredCycles
+        case trialExpiredNoticeActive
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        notifiedLostPairingId = try container.decodeIfPresent(String.self, forKey: .notifiedLostPairingId)
+        lastMediaAccess = try container.decodeIfPresent(String.self, forKey: .lastMediaAccess)
+        lastBackgroundRefreshAvailable = try container.decodeIfPresent(Bool.self, forKey: .lastBackgroundRefreshAvailable)
+        notifiedTrialExpiredCycles = try container.decodeIfPresent([String].self, forKey: .notifiedTrialExpiredCycles) ?? []
+        trialExpiredNoticeActive = try container.decodeIfPresent(Bool.self, forKey: .trialExpiredNoticeActive) ?? false
     }
 }
 
@@ -128,8 +174,30 @@ public func decideDefinitiveNotices(prev: DefinitiveNoticeState, facts: Definiti
     let isStopped = !available && facts.backgroundRequested
     if wasStopped, !isStopped { cancel.insert(.backgroundStopped) }
 
-    let next = DefinitiveNoticeState(notifiedLostPairingId: notifiedLostPairingId, lastMediaAccess: facts.mediaAccess.rawValue,
-                                     lastBackgroundRefreshAvailable: available)
+    // 4. 试用到期 / 宽限到期：每轮最多投递 1 次；恢复可写（7 天宽限或买断解锁）立即撤回。
+    var notifiedTrialExpiredCycles = prev.notifiedTrialExpiredCycles
+    var trialExpiredNoticeActive = prev.trialExpiredNoticeActive
+    if facts.entitlementWritable {
+        if trialExpiredNoticeActive {
+            cancel.insert(.trialExpired)
+            trialExpiredNoticeActive = false
+        }
+    } else if let cycle = facts.trialExpiredCycle, !notifiedTrialExpiredCycles.contains(cycle) {
+        post.append(.trialExpired)
+        notifiedTrialExpiredCycles.append(cycle)
+        if deliverable {
+            trialExpiredNoticeActive = true
+        }
+        cancel.remove(.trialExpired)
+    }
+
+    let next = DefinitiveNoticeState(
+        notifiedLostPairingId: notifiedLostPairingId,
+        lastMediaAccess: facts.mediaAccess.rawValue,
+        lastBackgroundRefreshAvailable: available,
+        notifiedTrialExpiredCycles: notifiedTrialExpiredCycles,
+        trialExpiredNoticeActive: trialExpiredNoticeActive
+    )
 
     // 发不出去（开关关 / 系统未授权）：只是不发，状态照常推进，之后打开也不补发。
     var undeliverable: [NoticeEvent] = []

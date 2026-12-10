@@ -976,6 +976,11 @@ struct SafeCleanupSheet: View {
                 showPartialConfirm = true
                 stage = .preview(fallbackSnapshot)
             }
+        } catch EntitlementGateError.readOnlyBlocked {
+            app.refreshSafeCleanupSummary()
+            guard !Task.isCancelled else { return }
+            dismiss()
+            app.presentBuyout(trigger: .expiredGate)
         } catch is CancellationError {
             return
         } catch let error as SafeCleanupError {
@@ -1005,6 +1010,11 @@ struct SafeCleanupSheet: View {
             app.refreshSafeCleanupSummary()
             guard !Task.isCancelled else { return }
             stage = .result(result)
+        } catch EntitlementGateError.readOnlyBlocked {
+            app.refreshSafeCleanupSummary()
+            guard !Task.isCancelled else { return }
+            dismiss()
+            app.presentBuyout(trigger: .expiredGate)
         } catch is CancellationError {
             app.refreshSafeCleanupSummary()
             return

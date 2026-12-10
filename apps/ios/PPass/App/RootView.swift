@@ -52,6 +52,10 @@ struct RootView: View {
         .sheet(isPresented: $app.filePickerRequested) {
             SingleTransferFilePicker { items in app.pickedChosen(items) }
         }
+        .sheet(item: $app.buyoutPresentation) { presentation in
+            BuyoutSummaryView(trigger: presentation.trigger, showsCloseButton: true)
+        }
+        .ppToast($app.buyoutToast)
         .alert(L.s("notice_title"), isPresented: Binding(get: { app.notice != nil }, set: { if !$0 { app.notice = nil } })) {
             Button(L.s("ok_got_it")) {}
         } message: { Text(app.notice?.message ?? "") }

@@ -276,7 +276,7 @@ final class ReviewPromptTests: XCTestCase {
         app.tab = .settings
         app.settingsPath = [.more]
 
-        XCTAssertEqual(SettingsLayout.moreRows, [.storage, .cache, .language, .version, .about, .rateApp])
+        XCTAssertEqual(SettingsLayout.moreRows, [.buyout, .storage, .cache, .language, .version, .about, .rateApp])
         let zhRow = SettingsScreen.rateAppRowModel(app: app)
         XCTAssertEqual(zhRow.title, "在 App Store 评价")
         XCTAssertEqual(zhRow.accessibilityID, "settingsRateAppButton")

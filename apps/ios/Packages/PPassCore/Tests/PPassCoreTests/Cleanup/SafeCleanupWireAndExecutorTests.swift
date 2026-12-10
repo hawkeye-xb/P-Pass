@@ -1024,4 +1024,22 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         XCTAssertEqual(store.localIdentifier(for: sharedHash), "ph-surviving-B")
         XCTAssertNil(store.localIdentifier(for: deletedHash))
     }
+
+    func testSafeCleanupExecutorReportsCommittedBatchFreedBytes() async throws {
+        let batchBytes = Locked<[Int64]>([])
+        let c1 = SafeCleanupCandidate(localIdentifier: "id-10", orderIds: [1], source: .backedUpOrder, primaryHash: makeHash(0x91), estimatedBytes: 120)
+        let c2 = SafeCleanupCandidate(localIdentifier: "id-11", orderIds: [2], source: .backedUpOrder, primaryHash: makeHash(0x92), estimatedBytes: 380)
+        let c3 = SafeCleanupCandidate(localIdentifier: "id-12", orderIds: [3], source: .backedUpOrder, primaryHash: makeHash(0x93), estimatedBytes: 250)
+        let exec = SafeCleanupExecutor(
+            verifier: MockVerifier(),
+            deleter: MockDeleter(),
+            ledgerCommitter: MockCommitter(),
+            deleteBatchMax: 2,
+            onBatchCommitted: { freed in batchBytes.update { $0.append(freed) } }
+        )
+        let plan = SafeCleanupVerifiedPlan(verifiedCandidates: [c1, c2, c3], skippedMissingCount: 0)
+        let result = try await exec.executeDeletion(plan: plan)
+        XCTAssertEqual(result.freedBytes, 750)
+        XCTAssertEqual(batchBytes.get(), [500, 250])
+    }
 }

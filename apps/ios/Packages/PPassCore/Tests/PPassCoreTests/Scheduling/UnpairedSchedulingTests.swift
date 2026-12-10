@@ -53,4 +53,44 @@ final class UnpairedSchedulingTests: XCTestCase {
         XCTAssertEqual(submitter.submitted.get().count, 2, "取消之后不再有新的提交（含 nightly）")
         XCTAssertEqual(submitter.shorts.get().count, 1)
     }
+
+    /// 试用到期或账本不可读（allowsScheduling=false）时取消待执行后台请求、保留唤醒计划，恢复可写后无需重配自动续挂。
+    func testEntitlementSuspensionCancelsSystemRequestsWithoutDeletingPlanAndResumesWhenAllowed() {
+        let dir = TempDir()
+        let submitter = RecordingSubmitter()
+        let allowed = Locked(true)
+        let s = PlannedWakeScheduler(
+            directory: dir.url,
+            submitter: submitter,
+            logger: NoopLogger(),
+            isPaired: { true },
+            allowsScheduling: { allowed.get() }
+        )
+
+        s.setBacklog(true)
+        s.ensureShortScheduled()
+        XCTAssertEqual(submitter.submitted.get().count, 1)
+        XCTAssertEqual(submitter.shorts.get().count, 1)
+        let planURL = dir.file(PlannedWakeScheduler.fileName)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: planURL.path))
+        let savedPlanBefore = s.plan
+
+        allowed.set(false)
+        s.cancelPendingRequests()
+        XCTAssertEqual(submitter.cancels.get(), 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: planURL.path), "试用到期不得删除后台唤醒计划文件")
+        XCTAssertEqual(s.plan, savedPlanBefore)
+
+        s.ensureScheduled()
+        s.ensureShortScheduled()
+        s.setBacklog(true)
+        XCTAssertEqual(submitter.submitted.get().count, 1, "只读门禁期间禁止新增提交")
+        XCTAssertEqual(submitter.shorts.get().count, 1)
+
+        allowed.set(true)
+        s.ensureScheduled()
+        s.ensureShortScheduled()
+        XCTAssertEqual(submitter.submitted.get().count, 3, "解锁或宽限激活后按既有计划无缝恢复提交")
+        XCTAssertEqual(submitter.shorts.get().count, 2)
+    }
 }

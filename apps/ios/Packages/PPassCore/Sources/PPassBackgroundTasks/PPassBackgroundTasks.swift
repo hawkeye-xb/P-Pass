@@ -61,12 +61,20 @@ public struct BackgroundTarget: Sendable {
     public let engine: FlowEngine
     public let window: ExecutionWindow
     public let scheduler: PlannedWakeScheduler
+    public let beforeRun: @Sendable () async -> Void
     public let afterRun: @Sendable () async -> Void
 
-    public init(engine: FlowEngine, window: ExecutionWindow, scheduler: PlannedWakeScheduler, afterRun: @escaping @Sendable () async -> Void = {}) {
+    public init(
+        engine: FlowEngine,
+        window: ExecutionWindow,
+        scheduler: PlannedWakeScheduler,
+        beforeRun: @escaping @Sendable () async -> Void = {},
+        afterRun: @escaping @Sendable () async -> Void = {}
+    ) {
         self.engine = engine
         self.window = window
         self.scheduler = scheduler
+        self.beforeRun = beforeRun
         self.afterRun = afterRun
     }
 }
@@ -114,10 +122,11 @@ public enum PPassBackgroundTasks {
                 task.setTaskCompleted(success: false)
                 return
             }
-            t.scheduler.ensureShortScheduled()
-            let engine = t.engine, window = t.window, afterRun = t.afterRun
+            let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
             let completed = CompletionOnce(task)
             let work = Task {
+                await beforeRun()
+                scheduler.ensureShortScheduled()
                 let ok = await BackgroundRun.runShort(engine: engine, window: window, logger: logger)
                 await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
                 completed.complete(success: ok)
@@ -153,11 +162,12 @@ public enum PPassBackgroundTasks {
                 task.setTaskCompleted(success: false)
                 return
             }
-            let engine = t.engine, window = t.window, scheduler = t.scheduler, afterRun = t.afterRun
+            let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
             let reason = BackgroundWakePlanner.next(scheduler.plan, now: Date()).reason
             logger.log("background task launched (\(reason.rawValue))")
             let completed = CompletionOnce(task)
             let work = Task {
+                await beforeRun()
                 let ok = await BackgroundRun.run(engine: engine, window: window, scheduler: scheduler, reason: reason)
                 await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
                 completed.complete(success: ok)
@@ -185,10 +195,11 @@ public enum PPassBackgroundTasks {
                 task.setTaskCompleted(success: false)
                 return
             }
-            let engine = t.engine, window = t.window, scheduler = t.scheduler, afterRun = t.afterRun
+            let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
             logger.log("nightly background task launched")
             let completed = CompletionOnce(task)
             let work = Task {
+                await beforeRun()
                 let ok = await BackgroundRun.runNightly(engine: engine, window: window, scheduler: scheduler)
                 await afterRun()
                 completed.complete(success: ok)

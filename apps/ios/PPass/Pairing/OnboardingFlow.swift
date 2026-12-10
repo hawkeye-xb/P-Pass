@@ -14,6 +14,7 @@ struct OnboardingFlow: View {
 
     final class FlowModel: ObservableObject {
         @Published var step: Step
+        @Published var showUnpairedSettings = false
 
         init(step: Step = .welcome) {
             self.step = step
@@ -26,6 +27,10 @@ struct OnboardingFlow: View {
         func openManual(fromScan: Bool = false) {
             step = OnboardingFlow.welcomeTarget(.manual)
             if fromScan { step = .manual(fromScan: true) }
+        }
+
+        func openSettings() {
+            showUnpairedSettings = true
         }
     }
 
@@ -52,6 +57,10 @@ struct OnboardingFlow: View {
             }
         }
         .onAppear(perform: applyRoute)
+        .sheet(isPresented: $flowModel.showUnpairedSettings) {
+            UnpairedSettingsView()
+                .environmentObject(app)
+        }
         .alert(L.s("pairing_lost_title"), isPresented: $app.showPairingRemovedNotice) {
             Button(L.s("missing_source_notice_dismiss")) { app.dismissPairingRemovedNotice() }
         } message: {
@@ -75,7 +84,8 @@ struct OnboardingFlow: View {
     static func makeWelcomeScreen(flowModel: FlowModel) -> WelcomeScreen {
         WelcomeScreen(
             onScan: { flowModel.openScan() },
-            onManual: { flowModel.openManual() }
+            onManual: { flowModel.openManual() },
+            onSettings: { flowModel.openSettings() }
         )
     }
 
@@ -163,6 +173,7 @@ struct WelcomeScreen: View {
     var bundle: Bundle = L.currentBundle
     let onScan: () -> Void
     let onManual: () -> Void
+    var onSettings: (() -> Void)? = nil
 
     private func captureFrame(_ assign: @escaping (CGRect) -> WelcomeMeasuredFrames) -> some View {
         GeometryReader { g in
@@ -172,8 +183,23 @@ struct WelcomeScreen: View {
 
     func welcomeContent(minHeight: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(verbatim: "P-PASS").font(PPFont.sans(14, .bold, relativeTo: .subheadline)).kerning(2.5)
-                .foregroundStyle(PPColor.ink60).accessibilityHidden(true)
+            HStack(alignment: .center, spacing: 12) {
+                Text(verbatim: "P-PASS").font(PPFont.sans(14, .bold, relativeTo: .subheadline)).kerning(2.5)
+                    .foregroundStyle(PPColor.ink60).accessibilityHidden(true)
+                Spacer()
+                if let onSettings {
+                    Button(action: onSettings) {
+                        Label(L.s("ios_buyout_unpaired_settings_title", bundle: bundle), systemImage: "gearshape")
+                            .font(PPFont.subheadline)
+                            .foregroundStyle(PPColor.ink60)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("welcomeSettingsButton")
+                }
+            }
             Spacer(minLength: 32)
             Text(L.s("welcome_headline", bundle: bundle)).font(PPFont.serif(36, .regular, relativeTo: .largeTitle))
                 .lineSpacing(6).fixedSize(horizontal: false, vertical: true)
@@ -384,5 +410,90 @@ struct PairCodeView: View {
                 .padding(.top, 6)
                 .accessibilityIdentifier("pairFingerprint")
         }
+    }
+}
+
+/// 未配对时的两步设置入口（App Review 2.1：无需配对电脑即可直达买断、恢复购买与兑换代码）。
+struct UnpairedSettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var app: AppModel
+    @State private var askingLanguage = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    NavigationLink {
+                        BuyoutSummaryView(trigger: .manual, showsCloseButton: false)
+                    } label: {
+                        BuyoutStatusRowView(state: app.entitlementState)
+                    }
+                    .accessibilityIdentifier("unpairedBuyoutRow")
+                }
+                .ppTinted(PPUI.Surface.settingsCard)
+
+                Section {
+                    languageRow
+                    aboutRow
+                }
+                .ppTinted(PPUI.Surface.settingsCard)
+            }
+            .listStyle(.insetGrouped)
+            .ppList()
+            .ppCardSpacing()
+            .ppNavBar()
+            .navigationTitle(L.s("ios_buyout_unpaired_settings_title"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(L.s("ios_buyout_unpaired_close")) {
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("unpairedSettingsCloseButton")
+                }
+            }
+            .confirmationDialog(L.s("setting_language"), isPresented: $askingLanguage, titleVisibility: .visible) {
+                ForEach(AppLanguage.allCases, id: \.self) { option in
+                    Button(languageOptionLabel(option)) {
+                        app.setLanguage(option)
+                    }
+                }
+                Button(L.s("cancel"), role: .cancel) {}
+            }
+        }
+    }
+
+    private var languageRow: some View {
+        let rowText = SettingsScreen.languageRowTexts(for: app.language)
+        return Button {
+            askingLanguage = true
+        } label: {
+            LabeledContent {
+                Text(rowText.value)
+                    .font(PPFont.sans(PPUI.TextSize.rowValue, relativeTo: .subheadline))
+                    .foregroundStyle(PPColor.ink40)
+            } label: {
+                Text(rowText.title)
+                    .font(PPFont.sans(PPUI.TextSize.rowLabel))
+                    .foregroundStyle(PPColor.ink)
+            }
+        }
+        .accessibilityIdentifier("unpairedLanguageButton")
+    }
+
+    private var aboutRow: some View {
+        NavigationLink {
+            AboutScreen()
+        } label: {
+            Text(L.s("about_label"))
+                .font(PPFont.sans(PPUI.TextSize.rowLabel))
+                .foregroundStyle(PPColor.ink)
+        }
+        .accessibilityIdentifier("unpairedAboutRow")
+    }
+
+    private func languageOptionLabel(_ option: AppLanguage) -> String {
+        let title = L.s(option.labelKey)
+        return option == app.language ? "✓ \(title)" : title
     }
 }
