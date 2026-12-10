@@ -301,10 +301,6 @@ struct SafeCleanupPreviewTile: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isSelected ? PPColor.ink : PPColor.borderStrong, lineWidth: isSelected ? 2 : 1)
-            )
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("safeCleanupTile_\(candidate.localIdentifier)")
