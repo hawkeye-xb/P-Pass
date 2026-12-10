@@ -280,6 +280,65 @@ async fn inv2_in_library_move_needs_reconcile_or_a_surviving_source_path() {
     assert!(via_fallback.missing.is_empty());
 }
 
+/// 反证：主路径真实存在但触发 `StatOutcome::Refused`（截断 / 换成同名目录）时，
+/// 即使 `asset_source` 里另有一条字节数完整、内容正确的存活路径，也绝不允许
+/// 走回退放行——必须 `verified` 判空、该 hash 归 `missing`。若把 `Refused` 错误地
+/// 继续走回退，这条变红。
+#[tokio::test]
+async fn inv2_primary_refused_never_falls_back_to_a_surviving_source_path() {
+    // A) 主路径被截断：大小不符 ⇒ Refused。
+    let e = Engine::new(true, false).await;
+    let content = b"truncated-primary-bytes";
+    let (hash, rel) = e.seed("primary.jpg", content).await;
+    fs::write(e.root.join(&rel), &content[..content.len() - 1]).unwrap();
+    let alt_rel = "originals/alt-complete.jpg";
+    fs::write(e.root.join(alt_rel), content).unwrap();
+    e.db.record_source_delivery(&AssetSource {
+        hash: hash.to_vec(),
+        rel_path: alt_rel.into(),
+        src_device: vec![9u8; 32],
+        file_name: "alt-complete.jpg".into(),
+        source_kind: "library".into(),
+        source_album: None,
+        added_at: 1,
+    })
+    .await
+    .unwrap();
+    let reply = e.verify(vec![hex32(&hash)]).await.unwrap();
+    assert!(
+        reply.verified.is_empty(),
+        "主路径 Refused 时不能用其他登记路径放行：{:?}",
+        reply.verified
+    );
+    assert_eq!(reply.missing, vec![hex32(&hash)]);
+
+    // B) 主路径被替换为同名目录 ⇒ Refused。
+    let content = b"directory-primary-bytes";
+    let (hash, rel) = e.seed("dir-primary.jpg", content).await;
+    fs::remove_file(e.root.join(&rel)).unwrap();
+    fs::create_dir(e.root.join(&rel)).unwrap();
+    let alt_rel = "originals/alt2-complete.jpg";
+    fs::write(e.root.join(alt_rel), content).unwrap();
+    e.db.record_source_delivery(&AssetSource {
+        hash: hash.to_vec(),
+        rel_path: alt_rel.into(),
+        src_device: vec![9u8; 32],
+        file_name: "alt2-complete.jpg".into(),
+        source_kind: "library".into(),
+        source_album: None,
+        added_at: 1,
+    })
+    .await
+    .unwrap();
+    let reply = e.verify(vec![hex32(&hash)]).await.unwrap();
+    assert!(
+        reply.verified.is_empty(),
+        "主路径是目录时不能用其他登记路径放行：{:?}",
+        reply.verified
+    );
+    assert_eq!(reply.missing, vec![hex32(&hash)]);
+}
+
 // ── INV-3 ────────────────────────────────────────────
 
 #[tokio::test]
@@ -312,6 +371,28 @@ async fn inv3_library_gate_requires_marker_library_id_and_no_relocation() {
         no_marker.verify(vec![hex]).await,
         Err(QueryError::LibraryUnavailable)
     ));
+}
+
+/// 反证：`.ppf/library-id` 存在但内容为空 / 非 32 位 hex 时，必须整批
+/// `library_unavailable`（`layout::read_library_id` 的格式校验拦住）。
+/// 若退回「只要文件可读就算」的判定，这条变红。
+#[tokio::test]
+async fn inv3_empty_or_corrupt_library_id_is_unavailable() {
+    let content = b"gate-photo";
+    let hash = *blake3::hash(content).as_bytes();
+    for bad in [&b""[..], &b"corrupted-library-id"[..]] {
+        let e = Engine::new(true, false).await;
+        e.seed("gate.jpg", content).await;
+        fs::write(e.root.join(".ppf/library-id"), bad).unwrap();
+        assert!(
+            matches!(
+                e.verify(vec![hex32(&hash)]).await,
+                Err(QueryError::LibraryUnavailable)
+            ),
+            "library-id 内容 {:?} 必须整批拒答",
+            String::from_utf8_lossy(bad)
+        );
+    }
 }
 
 #[tokio::test]

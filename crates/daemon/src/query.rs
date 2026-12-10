@@ -848,7 +848,7 @@ impl QueryEngine {
         req: &AssetVerifyPresentRequest,
     ) -> Result<AssetVerifyPresentReply, QueryError> {
         // 库不可用时整批拒答，绝不靠索引行数猜「还在」。
-        if !self.library_ready_for_verification() {
+        if !self.library_ready_for_verification().await {
             return Err(QueryError::LibraryUnavailable);
         }
         if req.hashes.is_empty() {
@@ -884,25 +884,33 @@ impl QueryEngine {
         Ok(AssetVerifyPresentReply { verified, missing })
     }
 
-    /// #1732 前置闸：库标记在、`.ppf/library-id` 存在且可读、且不在换库搬迁中。
-    fn library_ready_for_verification(&self) -> bool {
-        if !crate::library_location::library_marker_present(&self.library_root) {
-            return false;
-        }
-        // `library_marker_present` 只看 `.ppf` 目录，检出不了 library-id 缺失。
-        let id = self
-            .library_root
-            .join(crate::library_location::LIBRARY_MARKER)
-            .join(crate::layout::LIBRARY_ID_FILE);
-        if !id.is_file() || std::fs::read_to_string(&id).is_err() {
-            return false;
-        }
-        !self.relocating.as_ref().is_some_and(|probe| probe())
+    /// #1732 前置闸：库标记在、`.ppf/library-id` 合法（`layout::read_library_id`
+    /// 校验 32 位 hex，空/损坏文件 ⇒ `None`）、且不在换库搬迁中。全部阻塞 I/O
+    /// 下沉 `spawn_blocking`；任务 JoinError 时 fail-closed。
+    async fn library_ready_for_verification(&self) -> bool {
+        let root = self.library_root.clone();
+        let relocating = self.relocating.clone();
+        tokio::task::spawn_blocking(move || {
+            if !crate::library_location::library_marker_present(&root) {
+                return false;
+            }
+            // `library_marker_present` 只看 `.ppf` 目录，检出不了 library-id
+            // 缺失/为空/损坏；统一走 layout 的格式校验。
+            if crate::layout::read_library_id(&root).is_none() {
+                return false;
+            }
+            !relocating.as_ref().is_some_and(|probe| probe())
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// #1732：一个 hash 的限域实盘核对。索引里没有记录或字节数非正 ⇒ missing。
     /// 主路径「确实不存在」时顺查 `asset_source` 里其余已登记路径（库内移动/重命名
     /// 在 watcher 落库前的兜底）；其余错误不拿别的路径翻案。
+    ///
+    /// 磁盘 I/O 全部下沉 `spawn_blocking`，且逐 hash 顺序执行（不为 200 个 hash
+    /// 一次性塞满 blocking 线程池）；任何 `JoinError` 一律 fail-closed。
     async fn asset_present_on_disk(&self, hash: &[u8]) -> bool {
         let Ok(Some(asset)) = self.db.get_asset(hash).await else {
             return false;
@@ -911,19 +919,39 @@ impl QueryEngine {
             return false;
         }
         let expected = asset.bytes as u64;
-        match stat_confined(&self.library_root, &asset.rel_path, expected) {
+        let primary_rel = asset.rel_path.clone();
+        let root = self.library_root.clone();
+        let primary = {
+            let root = root.clone();
+            let rel = primary_rel.clone();
+            tokio::task::spawn_blocking(move || stat_confined(&root, &rel, expected))
+                .await
+                .unwrap_or(StatOutcome::Refused)
+        };
+        match primary {
             StatOutcome::Verified => return true,
-            // 目录、大小不符、权限拒绝、越界/逃逸、瞬态 I/O 错：fail-closed。
+            // 目录、大小不符、权限拒绝、越界/逃逸、瞬态 I/O 错：fail-closed，
+            // 绝不用其他登记路径翻案。
             StatOutcome::Refused => return false,
             StatOutcome::NotFound => {}
         }
         let Ok(paths) = self.db.list_distinct_source_rel_paths(hash).await else {
             return false;
         };
-        paths.iter().any(|rel| {
-            rel != &asset.rel_path
-                && stat_confined(&self.library_root, rel, expected) == StatOutcome::Verified
+        let candidates: Vec<String> = paths
+            .into_iter()
+            .filter(|rel| rel != &primary_rel)
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        tokio::task::spawn_blocking(move || {
+            candidates
+                .iter()
+                .any(|rel| stat_confined(&root, rel, expected) == StatOutcome::Verified)
         })
+        .await
+        .unwrap_or(false)
     }
 
     /// `asset.blob_ticket`: make the original fetchable and hand out a
