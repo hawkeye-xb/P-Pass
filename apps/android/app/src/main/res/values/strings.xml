@@ -270,6 +270,14 @@
     <string name="share_download_failed">Couldn\'t get the original. Try again.</string>
     <!-- MOB-06: 右上角分享（ACTION_SEND 系统分享面板） -->
     <string name="share">Share</string>
+    <!-- #1732 0.13.3: 手机端看图原图加载与保存空间不足提示 -->
+    <string name="viewer_view_original">View original (%1$s)</string>
+    <string name="viewer_view_original_plain">View original</string>
+    <string name="viewer_loading_original">Loading original…</string>
+    <string name="viewer_original_computer_offline">Computer is offline</string>
+    <string name="viewer_original_unavailable">Original file unavailable</string>
+    <string name="viewer_original_storage_low">Not enough phone storage to load original</string>
+    <string name="save_storage_low">Not enough phone storage to save to gallery</string>
 
     <!-- Tabs -->
     <string name="tab_photos">Photos</string>
