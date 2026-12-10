@@ -268,4 +268,29 @@ final class DefinitiveNoticesTests: XCTestCase {
         XCTAssertTrue(decoded.notifiedTrialExpiredCycles.isEmpty)
         XCTAssertFalse(decoded.trialExpiredNoticeActive)
     }
+
+    /// CodeRabbit #7（Core 门禁）：`evaluateIfCurrent` 在快照代次已过期（`isCurrent() == false`）时直接丢弃且绝不改写磁盘状态。
+    func testEvaluateIfCurrentDropsStaleEvaluationWithoutPersistingState() throws {
+        let tmp = TempDir()
+        let store = DefinitiveNoticeStore(directory: tmp.url)
+        let staleFacts = facts(trialExpiredCycle: "base", entitlementWritable: false)
+
+        let dropped = try DefinitiveEventMonitor.evaluateIfCurrent(
+            store: store,
+            facts: staleFacts,
+            deliverable: true,
+            isCurrent: { false }
+        )
+        XCTAssertNil(dropped, "过期代次评估必须被直接丢弃")
+        XCTAssertEqual(store.load(), DefinitiveNoticeState(), "过期评估绝不能落盘周期或置位 active 标志")
+
+        let current = try DefinitiveEventMonitor.evaluateIfCurrent(
+            store: store,
+            facts: staleFacts,
+            deliverable: true,
+            isCurrent: { true }
+        )
+        XCTAssertEqual(current?.post, [.trialExpired])
+        XCTAssertEqual(store.load().notifiedTrialExpiredCycles, ["base"])
+    }
 }

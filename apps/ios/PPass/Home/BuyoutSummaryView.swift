@@ -45,66 +45,16 @@ struct BuyoutStatusRowView: View {
     }
 }
 
-struct BuyoutSummaryView: View {
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject var app: AppModel
+@MainActor
+final class BuyoutViewModel: ObservableObject {
+    @Published var busy = false
+    @Published var loadingProducts = false
+    @Published var statusMessage: String?
+    @Published var errorMessage: String?
 
-    let trigger: BuyoutPresentationTrigger
-    var showsCloseButton: Bool = true
-
-    @State private var busy = false
-    @State private var loadingProducts = false
-    @State private var showOfferCodeRedemption = false
-    @State private var showWhyOneTimePricing = false
-    @State private var statusMessage: String?
-    @State private var errorMessage: String?
-
-    var body: some View {
-        let model = BuyoutProjection.summary(
-            state: app.entitlementState,
-            ledger: app.entitlementLedger,
-            products: app.buyoutProducts,
-            trigger: trigger
-        )
-        let content = BuyoutSummaryContent(
-            model: model,
-            showsCloseButton: showsCloseButton,
-            busy: busy,
-            loadingProducts: loadingProducts,
-            statusMessage: statusMessage,
-            errorMessage: errorMessage,
-            showWhyOneTimePricing: $showWhyOneTimePricing,
-            onRetryVerification: { Task { await retryEntitlementVerification() } },
-            onReloadProducts: { Task { await reloadProductsIfNeeded(force: true) } },
-            onPurchase: { productId in Task { await purchase(productId: productId) } },
-            onActivateGrace: { activateGrace() },
-            onRestore: { Task { await restorePurchases() } },
-            onRedeem: { showOfferCodeRedemption = true },
-            onClose: { dismiss() }
-        )
-        Group {
-            if showsCloseButton {
-                NavigationStack {
-                    content
-                }
-            } else {
-                content
-            }
-        }
-        .offerCodeRedemption(isPresented: $showOfferCodeRedemption) { result in
-            handleOfferCodeRedemption(result)
-        }
-        .task {
-            if app.buyoutProducts.isEmpty && !app.entitlementState.isUnlocked {
-                await reloadProductsIfNeeded()
-            }
-        }
-    }
-
-    @MainActor
-    private func reloadProductsIfNeeded(force: Bool = false) async {
+    func reloadProductsIfNeeded(app: AppModel, force: Bool = false) async {
         guard !loadingProducts else { return }
-        if !force, !app.buyoutProducts.isEmpty { return }
+        if !force, !BuyoutProjection.hasMissingProducts(app.buyoutProducts) { return }
         loadingProducts = true
         if force {
             errorMessage = nil
@@ -117,8 +67,7 @@ struct BuyoutSummaryView: View {
         }
     }
 
-    @MainActor
-    private func retryEntitlementVerification() async {
+    func retryEntitlementVerification(app: AppModel) async {
         guard !busy else { return }
         busy = true
         errorMessage = nil
@@ -130,8 +79,7 @@ struct BuyoutSummaryView: View {
         }
     }
 
-    @MainActor
-    private func purchase(productId: String) async {
+    func purchase(productId: String, app: AppModel) async {
         guard !busy else { return }
         busy = true
         errorMessage = nil
@@ -159,8 +107,7 @@ struct BuyoutSummaryView: View {
         }
     }
 
-    @MainActor
-    private func activateGrace() {
+    func activateGrace(app: AppModel) {
         guard !busy else { return }
         busy = true
         errorMessage = nil
@@ -178,8 +125,7 @@ struct BuyoutSummaryView: View {
         }
     }
 
-    @MainActor
-    private func restorePurchases() async {
+    func restorePurchases(app: AppModel) async {
         guard !busy else { return }
         busy = true
         errorMessage = nil
@@ -201,24 +147,87 @@ struct BuyoutSummaryView: View {
         }
     }
 
-    @MainActor
-    private func handleOfferCodeRedemption(_ result: Result<Void, any Error>) {
+    @discardableResult
+    func handleOfferCodeRedemption(_ result: Result<Void, any Error>, app: AppModel) -> Task<Void, Never>? {
         switch result {
         case .success:
-            Task {
+            return Task { @MainActor [weak self, weak app] in
+                guard let self, let app else { return }
                 await app.refreshEntitlement()
                 if app.entitlementState.isUnlocked {
+                    self.errorMessage = nil
                     let msg = L.s("ios_buyout_purchase_unlocked_toast")
-                    statusMessage = msg
+                    self.statusMessage = msg
                     app.buyoutToast = msg
                     Haptics.success()
                 }
             }
         case let .failure(error):
-            if error is CancellationError { return }
-            if let skError = error as? StoreKitError, case .userCancelled = skError { return }
+            if error is CancellationError { return nil }
+            if let skError = error as? StoreKitError, case .userCancelled = skError { return nil }
             errorMessage = error.localizedDescription
             Haptics.failure()
+            return nil
+        }
+    }
+}
+
+struct BuyoutSummaryView: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @EnvironmentObject var app: AppModel
+
+    let trigger: BuyoutPresentationTrigger
+    var showsCloseButton: Bool = true
+
+    @StateObject private var viewModel = BuyoutViewModel()
+    @State private var showOfferCodeRedemption = false
+    @State private var showWhyOneTimePricing = false
+
+    var body: some View {
+        let model = BuyoutProjection.summary(
+            state: app.entitlementState,
+            ledger: app.entitlementLedger,
+            products: app.buyoutProducts,
+            trigger: trigger
+        )
+        let content = BuyoutSummaryContent(
+            model: model,
+            showsCloseButton: showsCloseButton,
+            busy: viewModel.busy,
+            loadingProducts: viewModel.loadingProducts,
+            statusMessage: viewModel.statusMessage,
+            errorMessage: viewModel.errorMessage,
+            showWhyOneTimePricing: $showWhyOneTimePricing,
+            onRetryVerification: { Task { await viewModel.retryEntitlementVerification(app: app) } },
+            onReloadProducts: { Task { await viewModel.reloadProductsIfNeeded(app: app, force: true) } },
+            onPurchase: { productId in Task { await viewModel.purchase(productId: productId, app: app) } },
+            onActivateGrace: { viewModel.activateGrace(app: app) },
+            onRestore: { Task { await viewModel.restorePurchases(app: app) } },
+            onRedeem: { showOfferCodeRedemption = true },
+            onClose: { dismiss() }
+        )
+        Group {
+            if showsCloseButton {
+                NavigationStack {
+                    content
+                }
+            } else {
+                content
+            }
+        }
+        .offerCodeRedemption(isPresented: $showOfferCodeRedemption) { result in
+            viewModel.handleOfferCodeRedemption(result, app: app)
+        }
+        .task {
+            if !app.entitlementState.isUnlocked && BuyoutProjection.hasMissingProducts(app.buyoutProducts) {
+                await viewModel.reloadProductsIfNeeded(app: app)
+            }
+        }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active, !app.entitlementState.isUnlocked, BuyoutProjection.hasMissingProducts(app.buyoutProducts) {
+                Task { await viewModel.reloadProductsIfNeeded(app: app) }
+            }
         }
     }
 }
@@ -398,8 +407,23 @@ struct BuyoutSummaryContent: View {
     @ViewBuilder
     private var purchaseSection: some View {
         Section {
-            if model.personalButton == nil && model.familyButton == nil {
-                VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
+                if let personal = model.personalButton {
+                    PPButton(title: personal.title, kind: .main, enabled: !busy) {
+                        onPurchase(personal.id)
+                    }
+                    .accessibilityIdentifier(personal.accessibilityIdentifier)
+                }
+                if let family = model.familyButton {
+                    PPButton(title: family.title, kind: .quiet, enabled: !busy) {
+                        onPurchase(family.id)
+                    }
+                    .accessibilityIdentifier(family.accessibilityIdentifier)
+                }
+                if model.hasMissingProducts {
+                    if model.personalButton != nil || model.familyButton != nil {
+                        PPDivider()
+                    }
                     if loadingProducts {
                         HStack(spacing: 10) {
                             ProgressView()
@@ -417,24 +441,8 @@ struct BuyoutSummaryContent: View {
                             .accessibilityIdentifier("buyoutReloadProductsButton")
                     }
                 }
-                .padding(.vertical, 6)
-            } else {
-                VStack(spacing: 12) {
-                    if let personal = model.personalButton {
-                        PPButton(title: personal.title, kind: .main, enabled: !busy) {
-                            onPurchase(personal.id)
-                        }
-                        .accessibilityIdentifier(personal.accessibilityIdentifier)
-                    }
-                    if let family = model.familyButton {
-                        PPButton(title: family.title, kind: .quiet, enabled: !busy) {
-                            onPurchase(family.id)
-                        }
-                        .accessibilityIdentifier(family.accessibilityIdentifier)
-                    }
-                }
-                .padding(.vertical, 6)
             }
+            .padding(.vertical, 6)
         }
         .ppTinted(PPUI.Surface.settingsCard)
     }

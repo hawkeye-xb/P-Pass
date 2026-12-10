@@ -52,6 +52,7 @@ struct BuyoutSummaryModel: Equatable {
     let zeroCloudLine: String
     let personalButton: BuyoutProductButtonModel?
     let familyButton: BuyoutProductButtonModel?
+    let hasMissingProducts: Bool
     let showsOneTimeGraceButton: Bool
     let oneTimeGraceTitle: String
 }
@@ -116,6 +117,11 @@ enum BuyoutProjection {
         case .earlyAdopter:
             return L.s("ios_buyout_source_early_adopter", bundle: bundle)
         }
+    }
+
+    static func hasMissingProducts(_ products: [BuyoutProduct]) -> Bool {
+        let loadedIds = Set(products.map(\.id))
+        return !EntitlementConstants.allProductIdSet.isSubset(of: loadedIds)
     }
 
     static func summary(
@@ -207,6 +213,7 @@ enum BuyoutProjection {
             zeroCloudLine: zeroCloudLine,
             personalButton: personalButton,
             familyButton: familyButton,
+            hasMissingProducts: personalButton == nil || familyButton == nil,
             showsOneTimeGraceButton: showsOneTimeGraceButton,
             oneTimeGraceTitle: L.s("ios_buyout_button_grace", bundle: bundle)
         )

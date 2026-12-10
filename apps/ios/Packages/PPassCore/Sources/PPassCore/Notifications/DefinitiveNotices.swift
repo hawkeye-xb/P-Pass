@@ -241,5 +241,19 @@ public enum DefinitiveEventMonitor {
         return decision
     }
 
+    /// 进程内串行校验快照是否仍为最新（[isCurrent]），未过期再判定并落盘；已过期返回 nil 且不改写磁盘。
+    public static func evaluateIfCurrent(
+        store: DefinitiveNoticeStore,
+        facts: DefinitiveFacts,
+        deliverable: Bool,
+        isCurrent: () -> Bool
+    ) throws -> DefinitiveDecision? {
+        lock.lock(); defer { lock.unlock() }
+        guard isCurrent() else { return nil }
+        let decision = decideDefinitiveNotices(prev: store.load(), facts: facts, deliverable: deliverable)
+        try store.save(decision.next)
+        return decision
+    }
+
     private static let lock = NSLock()
 }

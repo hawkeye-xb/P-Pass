@@ -116,6 +116,7 @@ final class AppModel: ObservableObject {
     private var liveToken: UUID?
     private var cleanupReviewTask: Task<Void, Never>?
     private var cleanupReviewScheduled = false
+    private var pendingCommandTasks: [UUID: Task<Void, Never>] = [:]
 
     var hasPendingCleanupReviewTask: Bool { cleanupReviewScheduled }
 
@@ -364,13 +365,29 @@ final class AppModel: ObservableObject {
         notice = UserNotice(message: L.s("command_failed"))
     }
 
+    private func launchCommandTask(_ body: @escaping @MainActor (AppModel) async -> Void) {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.pendingCommandTasks.removeValue(forKey: id) }
+            guard let self else { return }
+            await body(self)
+        }
+        pendingCommandTasks[id] = task
+    }
+
+    func waitForPendingCommands() async {
+        while let next = pendingCommandTasks.values.first {
+            await next.value
+        }
+    }
+
     private func runCommand(_ what: String, _ op: @escaping () async throws -> Void) {
         guard !commandInFlight else { return }
         commandInFlight = true
-        Task {
-            do { try await op() } catch { commandFailed(what, error) }
-            commandInFlight = false
-            refresh()
+        launchCommandTask { model in
+            do { try await op() } catch { model.commandFailed(what, error) }
+            model.commandInFlight = false
+            model.refresh()
         }
     }
 }
@@ -522,8 +539,10 @@ extension AppModel {
     func guideAction(_ guide: PhotosGuide) {
         switch guide {
         case .enableScope:
+            guard requireWriteOrPresentBuyout() else { return }
             if autoRule { openScopeEditor() } else { setAutoRule(true) }
         case .enableBackground:
+            guard requireWriteOrPresentBuyout() else { return }
             if !autoBackup { setAutoBackup(true) }
             if backgroundRefresh != .available { openAppSettings() }
         case .none:
@@ -789,7 +808,9 @@ extension AppModel {
             openAppSettings()
             return
         }
-        Task { await enableAutoRuleWithoutPhotoGate() }
+        launchCommandTask { model in
+            await model.enableAutoRuleWithoutPhotoGate()
+        }
     }
 
     private func enableAutoRuleWithoutPhotoGate() async {
@@ -827,7 +848,9 @@ extension AppModel {
         guard phase == .main else { AppLog.log("auto-rule: back from settings outside main (\(phase)); dropped"); return }
         let now = backend.media.access()
         AppLog.log("auto-rule: back from settings, photo access=\(now)")
-        Task { await applyAutoRuleAccess(now) }
+        launchCommandTask { model in
+            await model.applyAutoRuleAccess(now)
+        }
     }
 
     func pickedChosen(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) {
@@ -847,18 +870,18 @@ extension AppModel {
         }
         AppLog.log("picked: \(items.count) chosen")
         if phase == .decision { decisionBusy = true }
-        Task {
-            let added = await backend.engine.addPicked(items)
+        launchCommandTask { model in
+            let added = await model.backend.engine.addPicked(items)
             if added > 0 { AppLog.log("picked: \(added) registered") }
-            refresh()
-            guard phase == .decision else { return }
+            model.refresh()
+            guard model.phase == .decision else { return }
             guard added > 0 else {
                 AppLog.log("onboarding: pick registered nothing, staying on decision")
-                decisionBusy = false
+                model.decisionBusy = false
                 return
             }
-            markDecided(via: "pick")
-            phase = .main
+            model.markDecided(via: "pick")
+            model.phase = .main
         }
     }
 
@@ -947,10 +970,10 @@ extension AppModel {
             guard requireWriteOrPresentBuyout() else { return }
         }
         commandInFlight = true
-        Task {
-            await backend.engine.pauseOrResume()
-            commandInFlight = false
-            refresh()
+        launchCommandTask { model in
+            await model.backend.engine.pauseOrResume()
+            model.commandInFlight = false
+            model.refresh()
         }
     }
 

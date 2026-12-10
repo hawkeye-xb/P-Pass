@@ -508,7 +508,7 @@ final class LiveBackend: @unchecked Sendable {
                     sourceVersion: item.sourceVersion,
                     orderId: item.orderId
                 )
-                entitlementService.recordBackupSuccessAsync(count: 1)
+                await entitlementService.recordConfirmedOrder(item)
                 _ = await backfill.handlePrimaryConfirmed(item)
             },
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
@@ -522,9 +522,7 @@ final class LiveBackend: @unchecked Sendable {
             autoRuleEnabled: { [rule = self.autoRule] in rule.stored() ?? false },
             writeAllowed: { entitlementBox.canWriteAndCleanup },
             onPickedConfirmed: { [entitlementService = self.entitlementService] newlyTransferred in
-                if newlyTransferred {
-                    entitlementService.recordBackupSuccessAsync(count: 1)
-                }
+                await entitlementService.recordPickedConfirmed(newlyTransferred: newlyTransferred)
             }
         )
         engineBox.engine = engine
@@ -1171,13 +1169,14 @@ final class LiveBackend: @unchecked Sendable {
             photoAccess: LiveMediaLibrary.map(level),
             existingAlbumIds: { _ in useCachedAlbumsOnly ? media.cachedExistingAlbumIds() : await media.existingAlbumIds() },
             logger: logger)
-        let (entitlementState, storeKitVerified) = entitlementAccess.snapshot()
+        let backgroundRefresh = await Self.currentBackgroundRefresh()
+        let (entitlementState, storeKitVerified, noticeVersion) = entitlementAccess.snapshot()
         let facts = DefinitiveFacts(
             pairingId: pairingId,
             pairingLost: record?.lost == true || (assumeLostPairingId != nil && assumeLostPairingId == pairingId),
             mediaAccess: LiveMediaLibrary.tier(level),
             backgroundRequested: autoPrefs.requested(),
-            backgroundRefresh: await Self.currentBackgroundRefresh(),
+            backgroundRefresh: backgroundRefresh,
             autoRuleOn: autoRule.stored() ?? false,
             hasUsableSource: hasUsableSource,
             trialExpiredCycle: storeKitVerified ? entitlementState.trialExpiredNoticeCycle : nil,
@@ -1188,7 +1187,9 @@ final class LiveBackend: @unchecked Sendable {
             notifyEnabled: notifyPrefs.enabled(),
             store: noticeStore,
             logger: logger,
-            center: notificationCenter
+            center: notificationCenter,
+            entitlementVersion: noticeVersion,
+            currentEntitlementVersion: { [entitlementAccess] in entitlementAccess.noticeVersion }
         )
     }
 

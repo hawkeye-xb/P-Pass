@@ -84,15 +84,41 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         welcome.onSettings?()
         XCTAssertTrue(flowModel.showUnpairedSettings, "未配对首页 Settings 按钮必须立即打开设置页")
 
-        // 托管渲染 UnpairedSettingsView，验证真实 UIWindow + UICollectionView 实例化与双语视觉像素变化，并用真实 SwiftUI 视图树验证双语文案
+        // 托管渲染 UnpairedSettingsView，验证真实 UIWindow + UICollectionView 实例化与双语视觉像素变化，
+        // 并真正触发第 1 行（unpairedBuyoutRow）完成第二步导航推入 BuyoutSummaryView（CodeRabbit #8）。
         var enUnpairedPNG: Data?
         try withHostedView(UnpairedSettingsView().environmentObject(app)) { window, pump in
             pump()
+            let rootVC = try XCTUnwrap(window.rootViewController)
+            let nav = try XCTUnwrap(findNavigationController(in: rootVC))
+            XCTAssertEqual(nav.viewControllers.count, 1)
             let cv = try XCTUnwrap(firstCollectionView(in: window))
             XCTAssertGreaterThan(cv.numberOfSections, 0)
             XCTAssertEqual(cv.numberOfItems(inSection: 0), 1)
             XCTAssertTrue(renderedTexts(in: window).contains("Settings"))
             enUnpairedPNG = renderPNG(of: window)
+
+            // 步骤 2：在托管的 UnpairedSettingsView 上真实选中 unpairedBuyoutRow 触发第二步 push。
+            let indexPath = IndexPath(item: 0, section: 0)
+            cv.selectItem(at: indexPath, animated: false, scrollPosition: .top)
+            cv.delegate?.collectionView?(cv, didSelectItemAt: indexPath)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+            layoutAllCollectionViews(in: window)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+            XCTAssertEqual(
+                nav.viewControllers.count,
+                2,
+                "选中 unpairedBuyoutRow 后必须真实通过 NavigationLink push 到第二页 BuyoutSummaryView"
+            )
+            let pushedTopView = try XCTUnwrap(nav.topViewController?.view)
+            let pushedCV = try XCTUnwrap(firstCollectionView(in: pushedTopView))
+            XCTAssertGreaterThanOrEqual(pushedCV.numberOfSections, 3)
+            XCTAssertTrue(
+                renderedTexts(in: window).contains("One-Time Unlock. Zero Monthly Fees."),
+                "第二步 push 落地后导航栏与视图必须显示买断页标题，实际文案: \(renderedTexts(in: window))"
+            )
+            XCTAssertNotEqual(enUnpairedPNG, renderPNG(of: window), "导航至第二步买断页后画面像素必须变化")
         }
         let enRowTexts = extractRenderedSwiftUITexts(in: BuyoutStatusRowView(state: app.entitlementState))
         XCTAssertTrue(enRowTexts.contains("Lifetime Full Access (30-day free trial)"), "实际文案: \(enRowTexts)")
@@ -110,14 +136,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(zhRowTexts.contains("终身完整版（享 30 天免费试用）"), "实际文案: \(zhRowTexts)")
         XCTAssertTrue(zhRowTexts.contains("一次买断"), "实际文案: \(zhRowTexts)")
 
-        // 步骤 2：在未配对设置中点开 BuyoutSummaryView（主动打开）核验动态价格、零月费、合规操作行
         app.setLanguage(.en)
-        try withHostedView(NavigationStack { BuyoutSummaryView(trigger: .manual, showsCloseButton: false).environmentObject(app) }) { window, pump in
-            pump()
-            let cv = try XCTUnwrap(firstCollectionView(in: window))
-            XCTAssertGreaterThanOrEqual(cv.numberOfSections, 3)
-            XCTAssertTrue(renderedTexts(in: window).contains("One-Time Unlock. Zero Monthly Fees."))
-        }
         var whyExpanded = false
         let summaryView = BuyoutSummaryContent(
             model: BuyoutProjection.summary(
@@ -214,6 +233,164 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertEqual(restoreCount, 1)
         XCTAssertEqual(app.entitlementState, .unlocked(.personal))
         XCTAssertEqual(BuyoutProjection.statusRow(state: app.entitlementState).trailingText, "Personal")
+    }
+
+    /// CodeRabbit #5：兑换 Offer Code 确认解锁后必须清除此前购买失败残留的 `errorMessage`；取消静默，失败如实报错。
+    func testBuyoutOfferCodeRedemptionClearsPriorErrorWhenUnlockedAndPreservesFailures() async throws {
+        let fakeEnt = FakeEntitlementService(state: .expiredReadOnly(canExtendGrace: true))
+        fakeEnt.purchaseHandler = { _ in .unverified("receipt signature invalid") }
+        fakeEnt.refreshHandler = {
+            fakeEnt.state = .unlocked(.personal)
+        }
+        let app = AppModel(
+            backend: FakeBackend.make(.normal, entitlement: fakeEnt),
+            languageStore: AppLanguageStore(userDefaults: defaults)
+        )
+        app.setLanguage(.en)
+
+        let viewModel = BuyoutViewModel()
+        await viewModel.purchase(productId: EntitlementConstants.personalProductId, app: app)
+        XCTAssertNotNil(viewModel.errorMessage)
+
+        await viewModel.handleOfferCodeRedemption(.success(()), app: app)?.value
+        XCTAssertEqual(app.entitlementState, .unlocked(.personal))
+        XCTAssertNil(viewModel.errorMessage, "兑换解锁后必须清除此前遗留的 errorMessage")
+        XCTAssertEqual(viewModel.statusMessage, L.s("ios_buyout_purchase_unlocked_toast"))
+
+        let unlockedView = BuyoutSummaryContent(
+            model: BuyoutProjection.summary(
+                state: app.entitlementState,
+                ledger: app.entitlementLedger,
+                products: app.buyoutProducts,
+                trigger: .expiredGate
+            ),
+            showsCloseButton: true,
+            busy: viewModel.busy,
+            loadingProducts: viewModel.loadingProducts,
+            statusMessage: viewModel.statusMessage,
+            errorMessage: viewModel.errorMessage,
+            showWhyOneTimePricing: .constant(false),
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: {},
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let texts = extractRenderedSwiftUITexts(in: unlockedView)
+        XCTAssertTrue(texts.contains("Unlocked · Personal"))
+        XCTAssertFalse(texts.contains { $0.contains("receipt signature invalid") })
+
+        // 取消静默、真实失败保留错误展示
+        viewModel.errorMessage = nil
+        _ = viewModel.handleOfferCodeRedemption(.failure(CancellationError()), app: app)
+        XCTAssertNil(viewModel.errorMessage)
+        _ = viewModel.handleOfferCodeRedemption(.failure(StoreKitError.userCancelled), app: app)
+        XCTAssertNil(viewModel.errorMessage)
+        _ = viewModel.handleOfferCodeRedemption(.failure(LedgerSaveError.diskDenied), app: app)
+        XCTAssertNotNil(viewModel.errorMessage)
+    }
+
+    /// CodeRabbit #6：仅加载到部分商品（例如只有个人版、缺家庭版）时保留重载入口并允许非强制重试补齐全部商品。
+    func testBuyoutSummaryRetainsReloadActionWhenOnlyOneProductIsLoadedAndRefetchesMissing() async throws {
+        let personalProduct = BuyoutProduct(
+            id: EntitlementConstants.personalProductId,
+            displayName: "Personal Lifetime",
+            description: "One-time personal unlock",
+            displayPrice: "1.00",
+            price: Decimal(string: "1.00")!,
+            isFamilyShareable: false
+        )
+        let familyProduct = BuyoutProduct(
+            id: EntitlementConstants.familyProductId,
+            displayName: "Family Lifetime",
+            description: "One-time family unlock",
+            displayPrice: "2.00",
+            price: Decimal(string: "2.00")!,
+            isFamilyShareable: true
+        )
+
+        var reloadCalls = 0
+        let fakeEnt = FakeEntitlementService(
+            state: .expiredReadOnly(canExtendGrace: true),
+            products: [personalProduct]
+        )
+        fakeEnt.reloadProductsHandler = {
+            reloadCalls += 1
+            return [personalProduct, familyProduct]
+        }
+
+        let app = AppModel(
+            backend: FakeBackend.make(.normal, entitlement: fakeEnt),
+            languageStore: AppLanguageStore(userDefaults: defaults)
+        )
+        app.setLanguage(.en)
+
+        XCTAssertTrue(BuyoutProjection.hasMissingProducts(app.buyoutProducts))
+        let partialModel = BuyoutProjection.summary(
+            state: app.entitlementState,
+            ledger: app.entitlementLedger,
+            products: app.buyoutProducts,
+            trigger: .manual
+        )
+        XCTAssertTrue(partialModel.hasMissingProducts)
+        XCTAssertNotNil(partialModel.personalButton)
+        XCTAssertNil(partialModel.familyButton)
+
+        let partialView = BuyoutSummaryContent(
+            model: partialModel,
+            showsCloseButton: true,
+            busy: false,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            showWhyOneTimePricing: .constant(false),
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: {},
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let partialTexts = extractRenderedSwiftUITexts(in: partialView)
+        XCTAssertTrue(partialTexts.contains("Personal Lifetime — 1.00 (One-time)"), "已加载商品必须可购: \(partialTexts)")
+        XCTAssertTrue(partialTexts.contains("Reload Purchase Options"), "缺家庭版时必须保留重载按钮: \(partialTexts)")
+
+        let viewModel = BuyoutViewModel()
+        await viewModel.reloadProductsIfNeeded(app: app)
+        XCTAssertEqual(reloadCalls, 1, "缺失任一商品时重开/回前台非强制刷新必须允许重拉")
+        XCTAssertFalse(BuyoutProjection.hasMissingProducts(app.buyoutProducts))
+
+        let fullView = BuyoutSummaryContent(
+            model: BuyoutProjection.summary(
+                state: app.entitlementState,
+                ledger: app.entitlementLedger,
+                products: app.buyoutProducts,
+                trigger: .manual
+            ),
+            showsCloseButton: true,
+            busy: false,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            showWhyOneTimePricing: .constant(false),
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: {},
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let fullTexts = extractRenderedSwiftUITexts(in: fullView)
+        XCTAssertTrue(fullTexts.contains("Personal Lifetime — 1.00 (One-time)"))
+        XCTAssertTrue(fullTexts.contains("Family Lifetime — 2.00 (Apple Family Sharing, up to 6)"))
+        XCTAssertFalse(fullTexts.contains("Reload Purchase Options"), "全部商品就绪后应隐藏重载按钮")
+
+        await viewModel.reloadProductsIfNeeded(app: app)
+        XCTAssertEqual(reloadCalls, 1, "全部商品就绪后非强制刷新不再重复请求")
     }
 
     func testBuyoutStringsHaveZeroRealPricingLiteralsExceptZeroMonthlyCaption() throws {
@@ -345,6 +522,54 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         failingService.recordFreedBytesAsync(512)
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertTrue(serviceLogger.lines.contains { $0.contains("recordBackupSuccess failed") || $0.contains("recordFreedBytes failed") })
+    }
+
+    /// `claude` R1 建议 #2：主图回执若带有 `alreadyOnDesktop: true` 必须跳过备份统计累加，仅对真实新增传输与 `newlyTransferred: true` 手选计数。
+    func testConfirmedOrderExcludesAlreadyOnDesktopAndCountsNewPickedTransfers() async throws {
+        let ledger = InMemoryTrialLedger()
+        let store = EntitlementStore(
+            ledger: ledger,
+            storeKit: StubStoreKit2Client(),
+            earlyAdopterDetector: NoHistoryDetector(),
+            nowMs: { 1_700_000_000_000 }
+        )
+        let service = LiveEntitlementService(store: store, logger: CapturingLogger())
+
+        await service.recordConfirmedOrder(
+            ConfirmedPrimaryItem(
+                orderId: 1,
+                mediaId: "m-dup",
+                sourceVersion: "v1",
+                bucketId: "b1",
+                primaryHash: "h-dup",
+                captureAtMs: 1_700_000_000_000,
+                pairingId: "pair-1",
+                alreadyOnDesktop: true
+            )
+        )
+        XCTAssertEqual(service.ledgerSnapshot.cumulativeBackedUpCount, 0)
+        XCTAssertEqual(service.state, .notStarted)
+
+        await service.recordConfirmedOrder(
+            ConfirmedPrimaryItem(
+                orderId: 2,
+                mediaId: "m-new",
+                sourceVersion: "v1",
+                bucketId: "b1",
+                primaryHash: "h-new",
+                captureAtMs: 1_700_000_001_000,
+                pairingId: "pair-1",
+                alreadyOnDesktop: false
+            )
+        )
+        XCTAssertEqual(service.ledgerSnapshot.cumulativeBackedUpCount, 1)
+        XCTAssertEqual(service.state, .trial(daysRemaining: 30))
+
+        await service.recordPickedConfirmed(newlyTransferred: false)
+        XCTAssertEqual(service.ledgerSnapshot.cumulativeBackedUpCount, 1)
+
+        await service.recordPickedConfirmed(newlyTransferred: true)
+        XCTAssertEqual(service.ledgerSnapshot.cumulativeBackedUpCount, 2)
     }
 
     // MARK: - INV-IAP-4: Home HeroCard Projection + Single Pure-Status Local Notification
@@ -514,6 +739,109 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertEqual(unauthCenter.added.count, 0, "未授权期间错过的周期后开权限不得补发")
     }
 
+    /// CodeRabbit #7：当只读到期评估正异步等待系统授权查询时，若期间激活 7 天宽限或买断使权益代次推进为可写，
+    /// 陈旧只读评估恢复后必须立即丢弃，绝不倒挂写入到期周期或投递“自动备份已暂停”。
+    func testStaleReadOnlyNoticeEvaluationDroppedWhenEntitlementBecomesWritable() async throws {
+        let dir = try makeTempDir()
+        let noticeStore = DefinitiveNoticeStore(directory: dir)
+        let accessBox = EntitlementAccessBox()
+
+        let readOnlyVersion = accessBox.update(
+            state: .expiredReadOnly(canExtendGrace: true),
+            hasCompletedStoreKitCheck: true
+        )
+
+        let staleFacts = DefinitiveFacts(
+            pairingId: "pair-1",
+            pairingLost: false,
+            mediaAccess: .full,
+            backgroundRequested: true,
+            backgroundRefresh: .available,
+            autoRuleOn: true,
+            hasUsableSource: true,
+            trialExpiredCycle: "base",
+            entitlementWritable: false
+        )
+        let writableFacts = DefinitiveFacts(
+            pairingId: "pair-1",
+            pairingLost: false,
+            mediaAccess: .full,
+            backgroundRequested: true,
+            backgroundRefresh: .available,
+            autoRuleOn: true,
+            hasUsableSource: true,
+            trialExpiredCycle: nil,
+            entitlementWritable: true
+        )
+
+        let gatedCenter = GatedMockNotificationCenter(auth: .authorized)
+        let logger = CapturingLogger()
+        let staleTask = Task {
+            await FailureNotifier.evaluate(
+                facts: staleFacts,
+                notifyEnabled: true,
+                store: noticeStore,
+                logger: logger,
+                center: gatedCenter,
+                entitlementVersion: readOnlyVersion,
+                currentEntitlementVersion: { accessBox.noticeVersion }
+            )
+        }
+
+        await gatedCenter.firstAuthGate.waitUntilEntered()
+
+        // 期间激活 7 天宽限并完成新代次可写评估
+        let writableVersion = accessBox.update(
+            state: .grace(daysRemaining: 7),
+            hasCompletedStoreKitCheck: true
+        )
+        XCTAssertGreaterThan(writableVersion, readOnlyVersion)
+
+        await FailureNotifier.evaluate(
+            facts: writableFacts,
+            notifyEnabled: true,
+            store: noticeStore,
+            logger: logger,
+            center: gatedCenter,
+            entitlementVersion: writableVersion,
+            currentEntitlementVersion: { accessBox.noticeVersion }
+        )
+
+        gatedCenter.firstAuthGate.release()
+        await staleTask.value
+
+        XCTAssertTrue(gatedCenter.added.isEmpty, "过期只读评估在恢复可写后恢复时绝不得补发“自动备份已暂停”")
+        XCTAssertTrue(noticeStore.load().notifiedTrialExpiredCycles.isEmpty, "过期评估不得落盘污染到期周期表")
+        XCTAssertFalse(noticeStore.load().trialExpiredNoticeActive)
+
+        // 确认新版本再次到期（如宽限结束）时仍可正常投递一次
+        let nextExpiredVersion = accessBox.update(
+            state: .expiredReadOnly(canExtendGrace: false),
+            hasCompletedStoreKitCheck: true
+        )
+        let nextExpiredFacts = DefinitiveFacts(
+            pairingId: "pair-1",
+            pairingLost: false,
+            mediaAccess: .full,
+            backgroundRequested: true,
+            backgroundRefresh: .available,
+            autoRuleOn: true,
+            hasUsableSource: true,
+            trialExpiredCycle: "grace",
+            entitlementWritable: false
+        )
+        await FailureNotifier.evaluate(
+            facts: nextExpiredFacts,
+            notifyEnabled: true,
+            store: noticeStore,
+            logger: logger,
+            center: gatedCenter,
+            entitlementVersion: nextExpiredVersion,
+            currentEntitlementVersion: { accessBox.noticeVersion }
+        )
+        XCTAssertEqual(gatedCenter.added.count, 1)
+    }
+
     // MARK: - INV-IAP-5: All 4 Write/Cleanup Gates vs Read-Only Freedom
 
     func testAllFourWriteAndCleanupCategoriesBlockedWhileReadOnlyOperationsAllowed() async throws {
@@ -542,6 +870,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             // 1. 开启自动备份 / 自动规则：拦截并弹出买断页，偏好绝不被改写
             app.buyoutPresentation = nil
             app.setAutoRule(true)
+            await app.waitForPendingCommands()
             XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
             XCTAssertFalse(app.autoRule)
             XCTAssertEqual(engineSpy.setAutoRuleTrueCalls, 0)
@@ -552,19 +881,22 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             XCTAssertFalse(app.autoBackup)
             XCTAssertEqual(engineSpy.setAutoBackupTrueCalls, 0)
 
-            // 2. 立即备份 / 恢复 / 重试 / 恢复已跳过
+            // 2. 立即备份 / 恢复 / 重试 / 恢复已跳过（CodeRabbit #9：等待异步命令任务完成后再断言后端调用计数仍为 0）
             app.buyoutPresentation = nil
             app.pauseOrResume()
+            await app.waitForPendingCommands()
             XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
             XCTAssertEqual(engineSpy.pauseOrResumeCalls, 0)
 
             app.buyoutPresentation = nil
             app.retry()
+            await app.waitForPendingCommands()
             XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
             XCTAssertEqual(engineSpy.retryFailedCalls, 0)
 
             app.buyoutPresentation = nil
             app.restoreSkipped()
+            await app.waitForPendingCommands()
             XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
             XCTAssertEqual(engineSpy.restoreSkippedCalls, 0)
 
@@ -597,6 +929,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
             app.buyoutPresentation = nil
             app.pickedChosen([(fileName: "test.jpg", mimeType: "image/jpeg", payload: TestPickedPayload())])
+            await app.waitForPendingCommands()
             XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
             XCTAssertEqual(engineSpy.addPickedCalls, 0)
 
@@ -612,6 +945,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             app.buyoutPresentation = nil
             app.setAutoBackup(false)
             app.setAutoRule(false)
+            await app.waitForPendingCommands()
             XCTAssertNil(app.buyoutPresentation, "关闭自动备份/规则属只读停用，绝不拦截")
             XCTAssertEqual(engineSpy.setAutoBackupFalseCalls, 1)
             XCTAssertEqual(engineSpy.setAutoRuleFalseCalls, 1)
@@ -627,6 +961,38 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             await app.disconnect()
             XCTAssertNil(app.buyoutPresentation)
         }
+
+        // 正例对照：可写状态下 waitForPendingCommands() 确能等待 4 类异步命令真正执行到计数 +1（证明非同步错位假绿）
+        let writableEngine = SpyBackupEngine(autoBackupOn: false, autoRuleOn: false, isPaused: true)
+        let writableEnt = FakeEntitlementService(state: .grace(daysRemaining: 7))
+        let writableBackend = Backend(
+            isDemo: false,
+            timeline: FakeBackend.make(.normal).timeline,
+            live: FakeBackend.make(.normal).live,
+            media: FakeBackend.make(.normal).media,
+            pairing: FakeBackend.make(.normal).pairing,
+            engine: writableEngine,
+            pairingRemovedNotice: FakePairingRemovedNotice(),
+            reviewPrompt: FakeReviewPromptService(),
+            safeCleanup: cleanupSpy,
+            entitlement: writableEnt
+        )
+        let writableApp = AppModel(backend: writableBackend, languageStore: AppLanguageStore(userDefaults: defaults))
+        writableApp.pauseOrResume()
+        await writableApp.waitForPendingCommands()
+        XCTAssertEqual(writableEngine.pauseOrResumeCalls, 1)
+
+        writableApp.retry()
+        await writableApp.waitForPendingCommands()
+        XCTAssertEqual(writableEngine.retryFailedCalls, 1)
+
+        writableApp.restoreSkipped()
+        await writableApp.waitForPendingCommands()
+        XCTAssertEqual(writableEngine.restoreSkippedCalls, 1)
+
+        writableApp.pickedChosen([(fileName: "ok.jpg", mimeType: "image/jpeg", payload: TestPickedPayload())])
+        await writableApp.waitForPendingCommands()
+        XCTAssertEqual(writableEngine.addPickedCalls, 1)
 
         // 后端实装 SafeCleanup 服务层同样直接抛出 readOnlyBlocked
         let scopeDir = try makeTempDir()
@@ -656,6 +1022,52 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             )
             XCTFail("只读态 executeDeletion 必须被门禁拦截")
         } catch EntitlementGateError.readOnlyBlocked {}
+    }
+
+    /// `claude` R1 建议 #1：在试用到期只读态下点击引导条（含后台刷新未开时），被只读门禁拦截并弹出买断页后立即返回，绝不打开系统设置页或范围页。
+    func testGuideActionRespectsReadOnlyGateWithoutOpeningSystemSettings() async throws {
+        let engineSpy = SpyBackupEngine(autoBackupOn: false, autoRuleOn: true, isPaused: false)
+        engineSpy.backgroundRefreshValue = .denied
+        let fakeEnt = FakeEntitlementService(state: .expiredReadOnly(canExtendGrace: true))
+        let backend = Backend(
+            isDemo: false,
+            timeline: FakeBackend.make(.normal).timeline,
+            live: FakeBackend.make(.normal).live,
+            media: FakeBackend.make(.normal).media,
+            pairing: FakeBackend.make(.normal).pairing,
+            engine: engineSpy,
+            pairingRemovedNotice: FakePairingRemovedNotice(),
+            reviewPrompt: FakeReviewPromptService(),
+            entitlement: fakeEnt
+        )
+        let app = AppModel(backend: backend, languageStore: AppLanguageStore(userDefaults: defaults))
+        var openSettingsCalls = 0
+        app.settingsOpener = { openSettingsCalls += 1 }
+
+        app.guideAction(.enableBackground)
+        XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
+        XCTAssertEqual(openSettingsCalls, 0, "被只读门禁拦截后绝不能再调 openAppSettings()")
+        XCTAssertEqual(engineSpy.setAutoBackupTrueCalls, 0)
+
+        // 即使本地自动备份意图早已开启，点击开启后台刷新引导也应先拦截去买断而不是直接跳系统设置
+        engineSpy.setAutoBackupValue = true
+        app.refresh()
+        app.buyoutPresentation = nil
+        app.guideAction(.enableBackground)
+        XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
+        XCTAssertEqual(openSettingsCalls, 0)
+
+        app.buyoutPresentation = nil
+        app.wantsScopeEditor = false
+        app.guideAction(.enableScope)
+        XCTAssertEqual(app.buyoutPresentation?.trigger, .expiredGate)
+        XCTAssertFalse(app.wantsScopeEditor)
+
+        // 解锁恢复可写后引导动作恢复正常打开系统设置
+        fakeEnt.state = .unlocked(.personal)
+        app.syncEntitlement()
+        app.guideAction(.enableBackground)
+        XCTAssertEqual(openSettingsCalls, 1)
     }
 
     // MARK: - INV-IAP-6: One-time 7-Day Grace Strict Visibility & Single Use
@@ -850,6 +1262,14 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         return nil
     }
 
+    private func findNavigationController(in vc: UIViewController) -> UINavigationController? {
+        if let nav = vc as? UINavigationController { return nav }
+        for child in vc.children {
+            if let found = findNavigationController(in: child) { return found }
+        }
+        return nil
+    }
+
     private func renderPNG(of view: UIView) -> Data? {
         let renderer = UIGraphicsImageRenderer(size: view.bounds.size)
         let image = renderer.image { _ in
@@ -1033,12 +1453,99 @@ private final class MockNotificationCenter: LocalNotificationCenterPort, @unchec
     }
 }
 
+private final class TestLockedAsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var released = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        let shouldWait: Bool = lock.withLock {
+            entered = true
+            let waiters = enterWaiters
+            enterWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+            return !released
+        }
+        guard shouldWait else { return }
+        await withCheckedContinuation { cont in
+            let resumeNow: Bool = lock.withLock {
+                if released { return true }
+                releaseWaiters.append(cont)
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    func waitUntilEntered() async {
+        let alreadyEntered: Bool = lock.withLock { entered }
+        if alreadyEntered { return }
+        await withCheckedContinuation { cont in
+            let resumeNow: Bool = lock.withLock {
+                if entered { return true }
+                enterWaiters.append(cont)
+                return false
+            }
+            if resumeNow { cont.resume() }
+        }
+    }
+
+    func release() {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            released = true
+            let w = releaseWaiters
+            releaseWaiters.removeAll()
+            return w
+        }
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private final class GatedMockNotificationCenter: LocalNotificationCenterPort, @unchecked Sendable {
+    private let lock = NSLock()
+    private let _auth: NotificationAuthorization
+    private var authCalls = 0
+    private var _added: [LocalNotificationPayload] = []
+    private var _withdrawn: [[String]] = []
+    let firstAuthGate = TestLockedAsyncGate()
+
+    init(auth: NotificationAuthorization) {
+        self._auth = auth
+    }
+
+    var added: [LocalNotificationPayload] { lock.withLock { _added } }
+    var withdrawn: [[String]] { lock.withLock { _withdrawn } }
+
+    func authorizationStatus() async -> NotificationAuthorization {
+        let isFirst: Bool = lock.withLock {
+            authCalls += 1
+            return authCalls == 1
+        }
+        if isFirst {
+            await firstAuthGate.enterAndWait()
+        }
+        return _auth
+    }
+
+    func add(_ payload: LocalNotificationPayload, completion: @escaping @Sendable (Error?) -> Void) {
+        lock.withLock { _added.append(payload) }
+        completion(nil)
+    }
+
+    func removeDeliveredAndPending(identifiers: [String]) {
+        lock.withLock { _withdrawn.append(identifiers) }
+    }
+}
+
 private struct TestPickedPayload: PickedPayload {}
 
 private final class SpyBackupEngine: BackupEngine, @unchecked Sendable {
     var setAutoBackupValue = false
     var setAutoRuleValue = false
     var pausedFlag: Bool
+    var backgroundRefreshValue: BackgroundRefreshAvailability = .available
 
     var setAutoBackupTrueCalls = 0
     var setAutoBackupFalseCalls = 0
@@ -1095,7 +1602,7 @@ private final class SpyBackupEngine: BackupEngine, @unchecked Sendable {
     @MainActor func openNotificationSettings() {}
     func finishOnboarding() throws {}
     func onboardedCurrent() -> Bool { true }
-    func backgroundRefresh() -> BackgroundRefreshAvailability { .available }
+    func backgroundRefresh() -> BackgroundRefreshAvailability { backgroundRefreshValue }
     func folderSourceCount() -> Int { 0 }
     func folderSources() async -> [FolderSourceInfo] { [] }
     func addFolderSource(at url: URL, displayName: String) async throws {}

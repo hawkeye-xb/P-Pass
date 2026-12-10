@@ -27,24 +27,46 @@ private final class UpdatesTaskHandle: @unchecked Sendable {
     }
 }
 
-/// 线程安全的权限状态读取盒子：供非 `@MainActor` 后端组件查询实时只读门禁，由 `EntitlementStore` 单向同步写入。
+/// 线程安全的权限状态读取盒子：供非 `@MainActor` 后端组件查询实时只读门禁与单调通知评估代次，由 `EntitlementStore` 单向同步写入。
 final class EntitlementAccessBox: @unchecked Sendable {
+    private struct NoticeProjection: Equatable {
+        let writable: Bool
+        let expiredCycle: String?
+
+        init(state: EntitlementState, hasCompletedStoreKitCheck: Bool) {
+            self.writable = state.canWriteAndCleanup
+            self.expiredCycle = hasCompletedStoreKitCheck ? state.trialExpiredNoticeCycle : nil
+        }
+    }
+
     private let lock = NSLock()
     private var _state: EntitlementState = .notStarted
     private var _hasCompletedStoreKitCheck = false
+    private var _noticeVersion: UInt64 = 0
 
     var canWriteAndCleanup: Bool {
         lock.withLock { _state.canWriteAndCleanup }
     }
 
-    func snapshot() -> (state: EntitlementState, hasCompletedStoreKitCheck: Bool) {
-        lock.withLock { (_state, _hasCompletedStoreKitCheck) }
+    var noticeVersion: UInt64 {
+        lock.withLock { _noticeVersion }
     }
 
-    func update(state: EntitlementState, hasCompletedStoreKitCheck: Bool) {
+    func snapshot() -> (state: EntitlementState, hasCompletedStoreKitCheck: Bool, noticeVersion: UInt64) {
+        lock.withLock { (_state, _hasCompletedStoreKitCheck, _noticeVersion) }
+    }
+
+    @discardableResult
+    func update(state: EntitlementState, hasCompletedStoreKitCheck: Bool) -> UInt64 {
         lock.withLock {
+            let previous = NoticeProjection(state: _state, hasCompletedStoreKitCheck: _hasCompletedStoreKitCheck)
+            let updated = NoticeProjection(state: state, hasCompletedStoreKitCheck: hasCompletedStoreKitCheck)
+            if previous != updated {
+                _noticeVersion &+= 1
+            }
             _state = state
             _hasCompletedStoreKitCheck = hasCompletedStoreKitCheck
+            return _noticeVersion
         }
     }
 }
@@ -459,14 +481,29 @@ final class LiveEntitlementService: EntitlementService {
         try store.activateOneTimeGrace()
     }
 
+    func recordBackupSuccessSafely(count: Int64) {
+        guard count > 0 else { return }
+        do {
+            try store.recordBackupSuccess(count: count)
+        } catch {
+            logger.log("entitlement: recordBackupSuccess failed (\(error))")
+        }
+    }
+
+    nonisolated func recordConfirmedOrder(_ item: ConfirmedPrimaryItem) async {
+        guard !item.alreadyOnDesktop else { return }
+        await recordBackupSuccessSafely(count: 1)
+    }
+
+    nonisolated func recordPickedConfirmed(newlyTransferred: Bool) async {
+        guard newlyTransferred else { return }
+        await recordBackupSuccessSafely(count: 1)
+    }
+
     nonisolated func recordBackupSuccessAsync(count: Int64) {
         guard count > 0 else { return }
-        Task { @MainActor [store, logger] in
-            do {
-                try store.recordBackupSuccess(count: count)
-            } catch {
-                logger.log("entitlement: recordBackupSuccess failed (\(error))")
-            }
+        Task { @MainActor [weak self] in
+            self?.recordBackupSuccessSafely(count: count)
         }
     }
 

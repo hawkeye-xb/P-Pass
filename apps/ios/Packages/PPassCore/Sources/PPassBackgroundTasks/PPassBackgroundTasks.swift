@@ -107,39 +107,52 @@ public enum PPassBackgroundTasks {
         return shortOK && longOK && nightlyOK
     }
 
-    /// 短任务（BGAppRefreshTask）。每次被叫醒先挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
+    /// 短任务（BGAppRefreshTask）。每次被叫醒先按缓存权限门禁挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
     private static func registerShortTask(
         registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
         logger: CoreLogger,
         target: @escaping @Sendable () -> BackgroundTarget?
     ) -> Bool {
         registerHandler(BackgroundWakePlanner.shortTaskIdentifier) { task in
-            LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.shortTaskIdentifier, logger: logger)
-            // 未配对不再续挂（门禁在 scheduler）；App 尚未就绪拿不到 scheduler 时先续挂，下次由 scheduler 收口。
-            guard let t = target() else {
-                ensureShortScheduled(logger: logger)
-                logger.log("short task: app not ready (identity locked or unavailable); finishing without a run")
-                task.setTaskCompleted(success: false)
-                return
-            }
-            let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
-            let completed = CompletionOnce(task)
-            let work = Task {
-                await beforeRun()
-                scheduler.ensureShortScheduled()
-                let ok = await BackgroundRun.runShort(engine: engine, window: window, logger: logger)
-                await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
-                completed.complete(success: ok)
-            }
-            task.expirationHandler = {
-                logger.log("short task: expired by the system (finish=system_expired)")
-                work.cancel()
-                Task {
-                    await BackgroundRun.expireShort(engine: engine, window: window)
-                    completed.complete(success: true)
-                }
+            _ = handleShortTask(LiveBGTaskHandle(task), logger: logger, target: target)
+        }
+    }
+
+    @discardableResult
+    static func handleShortTask(
+        _ task: ScheduledBackgroundTaskHandle,
+        logger: CoreLogger,
+        target: () -> BackgroundTarget?
+    ) -> Task<Void, Never>? {
+        LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.shortTaskIdentifier, logger: logger)
+        // 未配对不再续挂（门禁在 scheduler）；App 尚未就绪拿不到 scheduler 时先续挂，下次由 scheduler 收口。
+        guard let t = target() else {
+            ensureShortScheduled(logger: logger)
+            logger.log("short task: app not ready (identity locked or unavailable); finishing without a run")
+            task.setTaskCompleted(success: false)
+            return nil
+        }
+        let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
+        // 先依现有缓存权限门禁在异步刷新启动前提交下一条短唤醒，避免等待 beforeRun() 期间系统挂起打断短唤醒链；
+        // 若刷新后进入只读态，由只读处理主动撤销系统待执行请求。
+        scheduler.ensureShortScheduled()
+        let completed = CompletionOnce(task)
+        let work = Task {
+            await beforeRun()
+            guard !Task.isCancelled else { return }
+            let ok = await BackgroundRun.runShort(engine: engine, window: window, logger: logger)
+            await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
+            completed.complete(success: ok)
+        }
+        task.setExpirationHandler {
+            logger.log("short task: expired by the system (finish=system_expired)")
+            work.cancel()
+            Task {
+                await BackgroundRun.expireShort(engine: engine, window: window)
+                completed.complete(success: true)
             }
         }
+        return work
     }
 
     /// 只给「App 起不来、拿不到 scheduler」的那一次唤醒用；其余地方一律走 `PlannedWakeScheduler.ensureShortScheduled()`（带未配对门禁）。
@@ -155,32 +168,43 @@ public enum PPassBackgroundTasks {
         target: @escaping @Sendable () -> BackgroundTarget?
     ) -> Bool {
         registerHandler(BackgroundWakePlanner.identifier) { task in
-            LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.identifier, logger: logger)
-            guard let t = target() else {
-                // 唤醒计划在存储根里，此刻读不到；短任务已挂着，App 起来后 scheduler.ensureScheduled() 会补挂长任务。
-                logger.log("background task: app not ready (identity locked or unavailable); finishing without a run")
-                task.setTaskCompleted(success: false)
-                return
-            }
-            let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
-            let reason = BackgroundWakePlanner.next(scheduler.plan, now: Date()).reason
-            logger.log("background task launched (\(reason.rawValue))")
-            let completed = CompletionOnce(task)
-            let work = Task {
-                await beforeRun()
-                let ok = await BackgroundRun.run(engine: engine, window: window, scheduler: scheduler, reason: reason)
-                await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
-                completed.complete(success: ok)
-            }
-            task.expirationHandler = {
-                logger.log("background task expired")
-                work.cancel()
-                Task {
-                    await BackgroundRun.expire(engine: engine, window: window)
-                    completed.complete(success: false)
-                }
+            _ = handleLongTask(LiveBGTaskHandle(task), logger: logger, target: target)
+        }
+    }
+
+    @discardableResult
+    static func handleLongTask(
+        _ task: ScheduledBackgroundTaskHandle,
+        logger: CoreLogger,
+        target: () -> BackgroundTarget?
+    ) -> Task<Void, Never>? {
+        LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.identifier, logger: logger)
+        guard let t = target() else {
+            // 唤醒计划在存储根里，此刻读不到；短任务已挂着，App 起来后 scheduler.ensureScheduled() 会补挂长任务。
+            logger.log("background task: app not ready (identity locked or unavailable); finishing without a run")
+            task.setTaskCompleted(success: false)
+            return nil
+        }
+        let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
+        let reason = BackgroundWakePlanner.next(scheduler.plan, now: Date()).reason
+        logger.log("background task launched (\(reason.rawValue))")
+        let completed = CompletionOnce(task)
+        let work = Task {
+            await beforeRun()
+            guard !Task.isCancelled else { return }
+            let ok = await BackgroundRun.run(engine: engine, window: window, scheduler: scheduler, reason: reason)
+            await afterRun() // 先评估再交还系统：完成之后进程随时会被挂起
+            completed.complete(success: ok)
+        }
+        task.setExpirationHandler {
+            logger.log("background task expired")
+            work.cancel()
+            Task {
+                await BackgroundRun.expire(engine: engine, window: window)
+                completed.complete(success: false)
             }
         }
+        return work
     }
 
     private static func registerNightlyTask(
@@ -189,41 +213,64 @@ public enum PPassBackgroundTasks {
         target: @escaping @Sendable () -> BackgroundTarget?
     ) -> Bool {
         registerHandler(BackgroundWakePlanner.nightlyIdentifier) { task in
-            LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.nightlyIdentifier, logger: logger)
-            guard let t = target() else {
-                logger.log("nightly background task: app not ready (identity locked or unavailable); finishing without a run")
-                task.setTaskCompleted(success: false)
-                return
-            }
-            let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
-            logger.log("nightly background task launched")
-            let completed = CompletionOnce(task)
-            let work = Task {
-                await beforeRun()
-                let ok = await BackgroundRun.runNightly(engine: engine, window: window, scheduler: scheduler)
-                await afterRun()
-                completed.complete(success: ok)
-            }
-            task.expirationHandler = {
-                logger.log("nightly background task expired")
-                work.cancel()
-                Task {
-                    await BackgroundRun.expireNightly(engine: engine, window: window)
-                    scheduler.didRun(.periodic)
-                    completed.complete(success: false)
-                }
-            }
+            _ = handleNightlyTask(LiveBGTaskHandle(task), logger: logger, target: target)
         }
     }
+
+    @discardableResult
+    static func handleNightlyTask(
+        _ task: ScheduledBackgroundTaskHandle,
+        logger: CoreLogger,
+        target: () -> BackgroundTarget?
+    ) -> Task<Void, Never>? {
+        LaunchOriginRecorder.shared.backgroundTaskReached(identifier: BackgroundWakePlanner.nightlyIdentifier, logger: logger)
+        guard let t = target() else {
+            logger.log("nightly background task: app not ready (identity locked or unavailable); finishing without a run")
+            task.setTaskCompleted(success: false)
+            return nil
+        }
+        let engine = t.engine, window = t.window, scheduler = t.scheduler, beforeRun = t.beforeRun, afterRun = t.afterRun
+        logger.log("nightly background task launched")
+        let completed = CompletionOnce(task)
+        let work = Task {
+            await beforeRun()
+            guard !Task.isCancelled else { return }
+            let ok = await BackgroundRun.runNightly(engine: engine, window: window, scheduler: scheduler)
+            await afterRun()
+            completed.complete(success: ok)
+        }
+        task.setExpirationHandler {
+            logger.log("nightly background task expired")
+            work.cancel()
+            Task {
+                await BackgroundRun.expireNightly(engine: engine, window: window)
+                scheduler.didRun(.periodic)
+                completed.complete(success: false)
+            }
+        }
+        return work
+    }
+}
+
+protocol ScheduledBackgroundTaskHandle: AnyObject, Sendable {
+    func setExpirationHandler(_ handler: (@Sendable () -> Void)?)
+    func setTaskCompleted(success: Bool)
+}
+
+private final class LiveBGTaskHandle: ScheduledBackgroundTaskHandle, @unchecked Sendable {
+    private let task: BGTask
+    init(_ task: BGTask) { self.task = task }
+    func setExpirationHandler(_ handler: (@Sendable () -> Void)?) { task.expirationHandler = handler }
+    func setTaskCompleted(success: Bool) { task.setTaskCompleted(success: success) }
 }
 
 /// `setTaskCompleted` 只能调一次（到期收尾与正常完成会竞争）。
 private final class CompletionOnce: @unchecked Sendable {
     private let lock = NSLock()
     private var done = false
-    private let task: BGTask
+    private let task: ScheduledBackgroundTaskHandle
 
-    init(_ task: BGTask) { self.task = task }
+    init(_ task: ScheduledBackgroundTaskHandle) { self.task = task }
 
     func complete(success: Bool) {
         lock.lock()

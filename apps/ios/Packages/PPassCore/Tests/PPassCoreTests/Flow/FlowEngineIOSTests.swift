@@ -809,4 +809,181 @@ final class FlowEngineIOSTests: XCTestCase {
         XCTAssertEqual(pickedCallbacks.get(), [true])
         XCTAssertEqual(rig.delivery.requests.get().count, 1)
     }
+
+    private final class LockedAsyncGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var released = false
+        private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+        func enterAndWait() async {
+            let shouldWait: Bool = lock.withLock {
+                entered = true
+                let waiters = enterWaiters
+                enterWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                return !released
+            }
+            guard shouldWait else { return }
+            await withCheckedContinuation { cont in
+                let resumeNow: Bool = lock.withLock {
+                    if released { return true }
+                    releaseWaiters.append(cont)
+                    return false
+                }
+                if resumeNow { cont.resume() }
+            }
+        }
+
+        func waitUntilEntered() async {
+            let alreadyEntered: Bool = lock.withLock { entered }
+            if alreadyEntered { return }
+            await withCheckedContinuation { cont in
+                let resumeNow: Bool = lock.withLock {
+                    if entered { return true }
+                    enterWaiters.append(cont)
+                    return false
+                }
+                if resumeNow { cont.resume() }
+            }
+        }
+
+        func release() {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                released = true
+                let w = releaseWaiters
+                releaseWaiters.removeAll()
+                return w
+            }
+            waiters.forEach { $0.resume() }
+        }
+    }
+
+    /// CodeRabbit #3（PRRT_kwDOTiNAK87Cg2jQ）：只读暂停绝不把 `background-wakes.json` 中的真实 `hasBacklog` 篡改为 `false`；
+    /// 自动规则关闭时解锁/宽限恢复可写后，无需重算待办即可按原有积压重新提交夜间长任务。
+    func testSuspendForReadOnlyEntitlementPreservesPersistedBacklogForNightlyResumeWhenAutoRuleOff() async throws {
+        let dir = TempDir()
+        let rig = try Rig(directory: dir)
+        rig.photo(1, generation: 1)
+
+        let submitter = RecordingSubmitter()
+        let allowed = Locked(true)
+        let scheduler = PlannedWakeScheduler(
+            directory: dir.url,
+            submitter: submitter,
+            logger: rig.logger,
+            isPaired: { true },
+            allowsScheduling: { allowed.get() }
+        )
+
+        let engine = FlowEngine(
+            store: rig.store,
+            media: rig.source,
+            importer: rig.importer,
+            delivery: rig.delivery,
+            probe: rig.probe,
+            presence: rig.presence,
+            lease: rig.lease,
+            scheduler: scheduler,
+            control: rig.control,
+            conditions: { rig.conditions.get() },
+            inScope: { rig.media.isInScope($0) },
+            pairingId: { rig.pairingId.get() },
+            logger: rig.logger,
+            clock: rig.clock.function,
+            monotonic: { 0 },
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in },
+            picked: rig.picked,
+            isForeground: { true },
+            autoRuleEnabled: { false },
+            writeAllowed: { allowed.get() }
+        )
+        await engine.start()
+
+        XCTAssertTrue(scheduler.plan.hasBacklog, "存在未传输照片且未暂停时 hasBacklog 应为 true")
+        XCTAssertTrue(submitter.submitted.get().contains { $0.identifier == BackgroundWakePlanner.nightlyIdentifier })
+
+        allowed.set(false)
+        await engine.suspendForReadOnlyEntitlement()
+        scheduler.cancelPendingRequests()
+
+        XCTAssertTrue(scheduler.plan.hasBacklog, "权益到期绝不改写 background-wakes.json 的真实 hasBacklog")
+
+        submitter.submitted.set([])
+        allowed.set(true)
+        scheduler.ensureScheduled()
+        XCTAssertTrue(
+            submitter.submitted.get().contains { $0.identifier == BackgroundWakePlanner.nightlyIdentifier },
+            "自动规则关闭时恢复可写，应直接按保留的 hasBacklog 续挂夜间长任务"
+        )
+    }
+
+    /// CodeRabbit #4（PRRT_kwDOTiNAK87Cg2jV）：在 `suspendForReadOnlyEntitlement()` join 旧循环期间，
+    /// 若用户激活宽限恢复可写并投入 `.appForeground`（因 `cycleActive == true` 先入 `pendingTriggers`），
+    /// join 完成后必须立即启动新循环消费触发，绝不卡在空闲态。
+    func testSuspendForReadOnlyEntitlementResumesPendingTriggerArrivedDuringCycleJoin() async throws {
+        let rig = try Rig()
+        rig.photo(1, generation: 1)
+        let writeAllowed = Locked(true)
+        let afterCycleGate = LockedAsyncGate()
+        let cycleCount = Locked(0)
+
+        let engine = FlowEngine(
+            store: rig.store,
+            media: rig.source,
+            importer: rig.importer,
+            delivery: rig.delivery,
+            probe: rig.probe,
+            presence: rig.presence,
+            lease: rig.lease,
+            scheduler: rig.scheduler,
+            control: rig.control,
+            conditions: { rig.conditions.get() },
+            inScope: { rig.media.isInScope($0) },
+            pairingId: { rig.pairingId.get() },
+            logger: rig.logger,
+            clock: rig.clock.function,
+            monotonic: { 0 },
+            afterCycle: {
+                let round = cycleCount.update { $0 += 1; return $0 }
+                if round == 1 {
+                    await afterCycleGate.enterAndWait()
+                }
+            },
+            onPairingIdAdvertised: { _ in },
+            picked: rig.picked,
+            isForeground: { true },
+            autoRuleEnabled: { rig.autoRule.get() },
+            writeAllowed: { writeAllowed.get() }
+        )
+        await engine.start()
+
+        // 阻塞第 1 轮传完主图后的 afterCycle，确保 suspendTask 调用 cancelAndJoinCycle() 且 cycleActive 仍为 true。
+        rig.delivery.hold.set(true)
+        let startedRound1 = await engine.trigger(.appForeground)
+        XCTAssertTrue(startedRound1)
+        await eventually("cycle 1 delivery started") { rig.delivery.requests.get().count == 1 }
+
+        // 先放行第 1 轮在飞交付还是先 suspend？让第 1 轮进入 afterCycle 再由 suspendTask join。
+        // 注意第 1 轮 delivery 在取消时会保持 transferring 并直接进入 afterCycleGate。
+        writeAllowed.set(false)
+        let suspendTask = Task { await engine.suspendForReadOnlyEntitlement() }
+        await afterCycleGate.waitUntilEntered()
+
+        // 此时旧循环已收到 cancel 且正在 afterCycle 阻塞等待 join，期间用户开启 7 天宽限并触发 .appForeground：
+        // 因为旧循环 cycleActive 仍为 true，trigger 返回 false 并合并进 pendingTriggers。
+        rig.delivery.hold.set(false)
+        writeAllowed.set(true)
+        let startedImmediately = await engine.trigger(.appForeground)
+        XCTAssertFalse(startedImmediately, "旧循环未退出前新触发应先合并进 pendingTriggers")
+
+        afterCycleGate.release()
+        await suspendTask.value
+        await engine.awaitIdle()
+
+        XCTAssertGreaterThanOrEqual(cycleCount.get(), 2, "join 结束后检测到已恢复可写与 pendingTriggers，必须重启新循环消费")
+        XCTAssertEqual(try rig.state(1), .confirmed, "新循环必须把照片真正传完确认")
+    }
 }

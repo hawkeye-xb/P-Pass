@@ -226,7 +226,7 @@ public actor FlowEngine {
     }
 
     private func syncBacklog() {
-        scheduler.setBacklog(pending > 0 && !paused && writeAllowed())
+        scheduler.setBacklog(pending > 0 && !paused)
     }
 
     private func globalState() -> GlobalState {
@@ -363,16 +363,26 @@ public actor FlowEngine {
         bump()
     }
 
-    /// 试用到期 / 账本只读时中止当前轮次并抑制后台唤醒，但绝不改写用户的自动备份与暂停偏好。
+    /// 试用到期 / 账本只读时中止当前轮次并抑制后台唤醒，但绝不改写用户的自动备份、暂停偏好或 `hasBacklog` 磁盘事实；
+    /// 若暂停 join 期间已恢复可写（如用户激活 7 天宽限）且收到新触发，立即续起新循环避免触发遗留在空转队列。
     public func suspendForReadOnlyEntitlement() async {
         pendingTriggers.removeAll()
         pendingStopReason = nil
         await cancelAndJoinCycle()
+        // 若 await 期间已有新循环被 trigger() 拉起，保持新循环状态不予覆盖。
+        guard !cycleActive else { return }
         control.setWaitReason(nil)
         waitReason = nil
         paused = control.paused()
         status = LoopStatus(phase: .idle)
-        if pendingKnown { syncBacklog() }
+        if writeAllowed() {
+            if !control.paused() && !pendingTriggers.isEmpty {
+                log("suspendForReadOnlyEntitlement: entitlement restored while stopping; resuming pending triggers \(pendingTriggers.map(\.rawValue))")
+                startCycle()
+            }
+        } else {
+            pendingTriggers.removeAll()
+        }
         publish()
         bump()
     }
