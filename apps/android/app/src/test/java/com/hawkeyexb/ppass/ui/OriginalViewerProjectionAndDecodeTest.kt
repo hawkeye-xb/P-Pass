@@ -1,26 +1,45 @@
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.DefaultLocalLibraryPort
+import com.hawkeyexb.ppass.backup.LocalFirstOriginals
+import com.hawkeyexb.ppass.backup.LocalSourceIndex
+import com.hawkeyexb.ppass.backup.OriginalAcquireResult
+import com.hawkeyexb.ppass.backup.OriginalAssetCoordinator
+import com.hawkeyexb.ppass.backup.OriginalReader
 import com.hawkeyexb.ppass.backup.OriginalTextureLifecycle
 import com.hawkeyexb.ppass.backup.RegionDecodeSession
+import com.hawkeyexb.ppass.backup.RemoteBlobPort
+import com.hawkeyexb.ppass.backup.SavedToGalleryStore
+import com.hawkeyexb.ppass.backup.blake3Hex
 import com.hawkeyexb.ppass.backup.computeBaseDecodePlan
 import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
 import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
 import com.hawkeyexb.ppass.backup.mapDisplayRectToRawSensorRect
+import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
+import com.hawkeyexb.ppass.cache.ThreeBucketCache
+import com.hawkeyexb.ppass.cache.ThreeBucketQuota
+import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class OriginalViewerProjectionAndDecodeTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     @Test
     fun orthogonalFourStateProjectionCoversAllStatesAndAllSevenI18nKeys() {
@@ -244,15 +263,114 @@ class OriginalViewerProjectionAndDecodeTest {
     }
 
     @Test
-    fun photosScreenMeasuresStageUnconditionallyAndReprobesOnPageReactivation() {
-        val src = File("src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt").readText()
-        val stageBlock = src.substringAfter("stage = {").substringBefore("bottomChrome = {")
-        val sizeChangedIdx = stageBlock.indexOf(".onSizeChanged { stageSizePx = it }")
-        val bmpCheckIdx = stageBlock.indexOf("if (b != null)")
-        assertTrue(sizeChangedIdx >= 0 && bmpCheckIdx > sizeChangedIdx)
+    fun reactivatingPageAfterOversizedSlotReleaseClearsStaleHandleRestoresButtonAndGatesBaseDecode() = runTest {
+        val filesDir = tmp.newFolder("files")
+        val cacheDir = tmp.newFolder("cache")
+        val shareDir = tmp.newFolder("share")
+        val payload = ByteArray(4_000) { (it % 251).toByte() }.also {
+            it[0] = 0xFF.toByte()
+            it[1] = 0xD8.toByte()
+            it[2] = 0xFF.toByte()
+        }
+        val hash = blake3Hex(payload)
+        val asset = AssetMeta(hash = hash, mediaType = "photo", bytes = payload.size.toLong())
 
-        val probeEffect = src.substringAfter("var lastLeaseReleaseJob").substringBefore("val hasCachedHandle")
-        assertTrue(probeEffect.contains("LaunchedEffect(asset.hash, asset.bytes, localRevision, coordinator, isActivePage)"))
-        assertTrue(probeEffect.contains("lastLeaseReleaseJob?.join()"))
+        val cache = ThreeBucketCache(
+            cacheRoot = cacheDir,
+            quota = ThreeBucketQuota(
+                totalBytes = 10_000L,
+                thumb256Bytes = 3_500L,
+                preview1440Bytes = 2_500L,
+                videoSegmentBytes = 2_000L,
+                originalsBytes = 2_000L, // < 4_000B -> 走巨图会话槽
+            ),
+            freeSpaceBytes = { 10L * CACHE_LOW_SPACE_THRESHOLD_BYTES },
+            log = {},
+        )
+        val localLibrary = DefaultLocalLibraryPort(
+            savedStore = SavedToGalleryStore(filesDir),
+            localOriginals = LocalFirstOriginals(
+                reader = object : OriginalReader<String> {
+                    override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): String? = null
+                    override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+                    override suspend fun playableUri(uri: String, sourceVersion: String): String? = null
+                },
+                loadIndex = { LocalSourceIndex.EMPTY },
+            ),
+            verifySavedUri = { _, _, _ -> false },
+            findSavedByDisplayName = { null },
+            copyUriToFile = { _, _ -> false },
+            openInputStreamFn = { null },
+            openFileDescriptorFn = { null },
+        )
+        val coordinator = OriginalAssetCoordinator(
+            localLibrary = localLibrary,
+            cache = cache,
+            remotePort = object : RemoteBlobPort {
+                override fun isComputerOnline(): Boolean = true
+                override suspend fun downloadOriginal(
+                    hash: String,
+                    dest: File,
+                    declaredBytes: Long,
+                    onProgress: (Long, Long) -> Unit,
+                ): Long {
+                    dest.writeBytes(payload)
+                    onProgress(payload.size.toLong(), declaredBytes)
+                    return payload.size.toLong()
+                }
+            },
+            saveFileToGallery = { _, _ -> error("unused") },
+            saveUriToGallery = { _, _ -> error("unused") },
+            freeSpaceBytes = { 10L * CACHE_LOW_SPACE_THRESHOLD_BYTES },
+            shareRootDir = { shareDir },
+            coordinatorScope = backgroundScope,
+            ioDispatcher = Dispatchers.Unconfined,
+            log = {},
+        )
+
+        // 1) 下载巨图后获取活跃租约：合并探测状态，按钮隐藏，未测得舞台尺寸前阻断解码、测得有效尺寸即放行
+        val acquired = coordinator.ensureOriginalForView(asset) as OriginalAcquireResult.Ready
+        assertTrue(acquired.isOversizedSlot)
+        val slotFile = File(acquired.filePath)
+        assertTrue(slotFile.isFile)
+
+        val leaseJob = coordinator.acquireLeaseAsync(hash)
+        leaseJob.join()
+        val staleActiveState = mergeProbedPageAssetState(
+            current = PageAssetState(
+                assetHash = hash,
+                inSystemGallery = false,
+                displaySource = ViewerDisplaySource.PREVIEW_1440,
+                lastFailure = OriginalFailureReason.FAILED,
+            ),
+            probed = coordinator.probeAsset(asset),
+        )
+        assertFalse(projectViewerOriginalState(staleActiveState).showViewOriginalButton)
+        assertTrue(staleActiveState.originalHandle is OriginalHandle.CachedFile)
+        assertNull(staleActiveState.lastFailure)
+        assertFalse(shouldDecodeOriginalBase(isActivePage = true, originalHandle = staleActiveState.originalHandle, stageWidthPx = 0, stageHeightPx = 0))
+        assertTrue(shouldDecodeOriginalBase(isActivePage = true, originalHandle = staleActiveState.originalHandle, stageWidthPx = 1080, stageHeightPx = 2400))
+        assertFalse(shouldDecodeOriginalBase(isActivePage = false, originalHandle = staleActiveState.originalHandle, stageWidthPx = 1080, stageHeightPx = 2400))
+
+        // 2) 模拟滑离失活释放租约删除巨图槽文件，再滑回激活等待释放后重探：清除旧句柄并恢复「查看原图」按钮
+        val releaseJob = coordinator.releaseLeaseAfter(leaseJob, hash)
+        releaseJob.join()
+        assertFalse("失活释放后巨图槽文件必须已被物理删除", slotFile.exists())
+
+        val reactivated = mergeProbedPageAssetState(
+            current = staleActiveState,
+            probed = coordinator.probeAsset(asset),
+        )
+        assertNull(reactivated.originalHandle)
+        assertEquals(ViewerDisplaySource.PREVIEW_1440, reactivated.displaySource)
+        assertTrue(projectViewerOriginalState(reactivated).showViewOriginalButton)
+
+        // 3) 正在加载原图期间触发重探：保留 LOADING 态同时同步更新 inSystemGallery
+        val whileLoading = mergeProbedPageAssetState(
+            current = reactivated.copy(loadPhase = OriginalLoadPhase.LOADING),
+            probed = reactivated.copy(inSystemGallery = true, displaySource = ViewerDisplaySource.LOCAL_ORIGINAL),
+        )
+        assertEquals(OriginalLoadPhase.LOADING, whileLoading.loadPhase)
+        assertTrue(whileLoading.inSystemGallery)
     }
 }

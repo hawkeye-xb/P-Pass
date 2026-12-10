@@ -1158,11 +1158,7 @@ private fun PhotoViewer(
             lastLeaseReleaseJob?.join()
         }
         val probed = c.probeAsset(asset)
-        pageState = if (pageState.loadPhase == OriginalLoadPhase.LOADING) {
-            pageState.copy(inSystemGallery = probed.inSystemGallery)
-        } else {
-            probed.copy(lastFailure = pageState.lastFailure.takeIf { !probed.inSystemGallery && probed.originalHandle == null })
-        }
+        pageState = mergeProbedPageAssetState(pageState, probed)
     }
 
     DisposableEffect(lifecycleOwner, localLibrary) {
@@ -1236,7 +1232,9 @@ private fun PhotoViewer(
             textureLifecycle.setActive(false)
             return@LaunchedEffect
         }
-        if (stageSizePx.width <= 0 || stageSizePx.height <= 0) return@LaunchedEffect
+        if (!shouldDecodeOriginalBase(isActivePage, pageState.originalHandle, stageSizePx.width, stageSizePx.height)) {
+            return@LaunchedEffect
+        }
         textureLifecycle.setActive(true)
         val handle = pageState.originalHandle ?: return@LaunchedEffect
         val decoded = loadAndAttachResourceSafely(

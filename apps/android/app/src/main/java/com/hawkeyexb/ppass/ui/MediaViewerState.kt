@@ -138,3 +138,21 @@ internal fun projectViewerOriginalState(
         },
     )
 }
+
+internal fun mergeProbedPageAssetState(
+    current: PageAssetState,
+    probed: PageAssetState,
+): PageAssetState = if (current.loadPhase == OriginalLoadPhase.LOADING) {
+    current.copy(inSystemGallery = probed.inSystemGallery)
+} else {
+    probed.copy(
+        lastFailure = current.lastFailure.takeIf { !probed.inSystemGallery && probed.originalHandle == null },
+    )
+}
+
+internal fun shouldDecodeOriginalBase(
+    isActivePage: Boolean,
+    originalHandle: OriginalHandle?,
+    stageWidthPx: Int,
+    stageHeightPx: Int,
+): Boolean = isActivePage && originalHandle != null && stageWidthPx > 0 && stageHeightPx > 0
