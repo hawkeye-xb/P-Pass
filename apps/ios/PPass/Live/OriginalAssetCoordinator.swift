@@ -103,7 +103,11 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         private let lock = NSLock()
         private var continuation: CheckedContinuation<OriginalAssetLease, Error>?
         private var pendingResult: Result<OriginalAssetLease, Error>?
-        private(set) var isCancelled = false
+        private var cancelledFlag = false
+
+        var isCancelled: Bool {
+            lock.withLock { cancelledFlag }
+        }
 
         init(kind: SubscriberKind, onProgress: @escaping @Sendable (Double) -> Void) {
             self.kind = kind
@@ -116,7 +120,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 case resumeNow(Result<OriginalAssetLease, Error>)
             }
             let action: Action = lock.withLock {
-                if isCancelled {
+                if cancelledFlag {
                     return .resumeNow(.failure(CancellationError()))
                 }
                 if let pending = pendingResult {
@@ -133,8 +137,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         func cancel() {
             let cont: CheckedContinuation<OriginalAssetLease, Error>? = lock.withLock {
-                guard !isCancelled else { return nil }
-                isCancelled = true
+                guard !cancelledFlag else { return nil }
+                cancelledFlag = true
                 let c = continuation
                 continuation = nil
                 return c
@@ -149,7 +153,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 case storedPending
             }
             let action: Action = lock.withLock {
-                if isCancelled {
+                if cancelledFlag {
                     return .dropLeaseIfNeeded
                 }
                 if let c = continuation {
@@ -193,6 +197,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         func join(
             hash: String,
             waiter: FlightWaiter,
+            reuseExisting: @escaping @Sendable () -> OriginalAssetLease?,
             startDownload: @escaping @Sendable () async -> Result<FlightDownloadOutcome, Error>
         ) {
             guard !waiter.isCancelled else {
@@ -200,6 +205,10 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return
             }
             var entry = flights[hash] ?? Entry()
+            if entry.task == nil, let existingLease = reuseExisting() {
+                waiter.resolve(with: .success(existingLease))
+                return
+            }
             entry.waiters[waiter.id] = waiter
             if entry.latestProgress > 0 {
                 waiter.onProgress(entry.latestProgress)
@@ -379,6 +388,18 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
         }
 
+        func invalidateIfUnused() {
+            let shouldRemove: Bool = lock.withLock {
+                guard refCount == 0, !cleaned else { return false }
+                cleaned = true
+                return true
+            }
+            if shouldRemove {
+                onEvicted()
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+        }
+
         func forceInvalidate() {
             let shouldRemove: Bool = lock.withLock {
                 guard !cleaned else { return false }
@@ -397,7 +418,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     private let remote: any RemoteBlobPort
     private let media: MediaLibrary
     private let fetchMotionClip: @Sendable (TimelineItem) async throws -> URL?
-    private let fetchVideoOriginal: @Sendable (TimelineItem, @escaping @Sendable (Double) -> Void) async throws -> URL
+    private let fetchVideoOriginal: @Sendable (TimelineItem, @escaping @Sendable (Double) -> Void) async throws -> FetchedVideoFile
     private let freeBytes: @Sendable () -> Int64?
     private let shareRoot: URL
     private let batchShareRoot: URL
@@ -422,7 +443,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         remote: any RemoteBlobPort,
         media: MediaLibrary,
         fetchMotionClip: @escaping @Sendable (TimelineItem) async throws -> URL?,
-        fetchVideoOriginal: @escaping @Sendable (TimelineItem, @escaping @Sendable (Double) -> Void) async throws -> URL,
+        fetchVideoOriginal: @escaping @Sendable (TimelineItem, @escaping @Sendable (Double) -> Void) async throws -> FetchedVideoFile,
         freeBytes: (@Sendable () -> Int64?)? = nil,
         shareRoot: URL = LiveTimeline.shareDir,
         batchShareRoot: URL = LiveTimeline.batchShareDir,
@@ -613,11 +634,16 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         return (doubleCopyForSave ? size * 2 : size) + storageHeadroomBytes
     }
 
-    private func ensureFreeSpace(neededBytes: Int64, forSave: Bool) throws {
+    private func isOversizedStaticItem(_ item: TimelineItem) -> Bool {
+        !item.isVideo && (item.bytes ?? 0) > cache.quota.limit(for: .originals)
+    }
+
+    private func ensureFreeSpace(neededBytes: Int64, forSave: Bool, preservePreviewBuckets: Bool = false) throws {
         guard let currentFree = freeBytes() else { return }
         if currentFree >= neededBytes { return }
         let deficit = neededBytes - currentFree
-        let reclaimed = cache.evictForLowSpace(targetReclaimBytes: deficit)
+        let allowedBuckets: Set<CacheBucket>? = preservePreviewBuckets ? [.originals, .videoSegments] : nil
+        let reclaimed = cache.evictForLowSpace(targetReclaimBytes: deficit, allowedBuckets: allowedBuckets)
         let afterFree = max(freeBytes() ?? 0, currentFree + reclaimed)
         guard afterFree >= neededBytes else {
             throw forSave ? OriginalAssetFailure.storageLowForSave : OriginalAssetFailure.storageLowForView
@@ -860,9 +886,27 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             guard isOnline || hasCachedVideoFile(item) else {
                 throw OriginalAssetFailure.computerOffline
             }
-            let url = try await fetchVideoWithMappedErrors(item, progress: progress)
-            try ensureGeneration(op.generation)
-            return OriginalAssetLease(hash: item.id.lowercased(), fileURL: url, origin: .cacheBucket4)
+            let video = try await fetchVideoWithMappedErrors(item, progress: progress)
+            do {
+                try ensureGeneration(op.generation)
+            } catch {
+                if video.isTemporary { LiveTimeline.discardShared(video.url) }
+                throw error
+            }
+            let tempURL = video.url
+            if video.isTemporary {
+                return OriginalAssetLease(
+                    hash: item.id.lowercased(),
+                    fileURL: tempURL,
+                    origin: .sessionBypass,
+                    onRelease: { LiveTimeline.discardShared(tempURL) }
+                )
+            }
+            return OriginalAssetLease(
+                hash: item.id.lowercased(),
+                fileURL: tempURL,
+                origin: .cacheBucket4
+            )
         }
 
         return try await obtainStaticOriginalLease(
@@ -974,7 +1018,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                         break
                     }
                     switch outcome {
-                    case .success(.saved):
+                    case .success(.saved), .success(.savedPendingIndex):
                         result.saved += 1
                     case .success(.alreadyExists):
                         result.alreadyExisted += 1
@@ -1132,7 +1176,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     }
 
     func removeStateObserver(_ token: UUID) {
-        stateLock.withLock { observers.removeValue(forKey: token) }
+        _ = stateLock.withLock { observers.removeValue(forKey: token) }
     }
 
     // MARK: - 内部核心流程
@@ -1192,7 +1236,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
         try ensureFreeSpace(
             neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: doubleCopyForSave),
-            forSave: doubleCopyForSave
+            forSave: doubleCopyForSave,
+            preservePreviewBuckets: isOversizedStaticItem(item)
         )
 
         return try await joinFlight(
@@ -1213,9 +1258,17 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     ) async throws -> OriginalAssetLease {
         let waiter = FlightWaiter(kind: kind, onProgress: progress)
         return try await withTaskCancellationHandler {
-            await flightHub.join(hash: hash, waiter: waiter) { [self] in
-                await downloadVerifiedOriginal(item: item, expectedGeneration: expectedGeneration)
-            }
+            await flightHub.join(
+                hash: hash,
+                waiter: waiter,
+                reuseExisting: { [self] in
+                    guard (try? ensureGeneration(expectedGeneration)) != nil else { return nil }
+                    return mintBucket4Lease(hash: hash, expectedBytes: item.bytes) ?? tryAcquireSessionSlotLease(hash: hash)
+                },
+                startDownload: { [self] in
+                    await downloadVerifiedOriginal(item: item, expectedGeneration: expectedGeneration)
+                }
+            )
             return try await withCheckedThrowingContinuation { continuation in
                 waiter.attach(continuation)
             }
@@ -1298,9 +1351,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 let slotURL = shareRoot.appendingPathComponent("session-\(hash.prefix(12))-\(UUID().uuidString)").appendingPathExtension(ext)
                 try? fm.removeItem(at: slotURL)
                 try fm.moveItem(at: partURL, to: slotURL)
-                guard let slot = registerSessionSlot(hash: hash, fileURL: slotURL, expectedGeneration: expectedGeneration),
-                      let buildLease = slot.makeLease()
-                else {
+                guard let (slot, buildLease) = registerSessionSlot(hash: hash, fileURL: slotURL, expectedGeneration: expectedGeneration) else {
                     try? fm.removeItem(at: slotURL)
                     return .failure(CancellationError())
                 }
@@ -1315,15 +1366,14 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
             let cacheKey = "\(hash).\(ext)"
             cache.protect(prefix: hash)
-            do {
-                try ensureGeneration(expectedGeneration)
-            } catch {
-                cache.unprotect(prefix: hash)
-                try? fm.removeItem(at: partURL)
-                throw error
+            var buildProtectionTransferred = false
+            defer {
+                if !buildProtectionTransferred {
+                    cache.unprotect(prefix: hash)
+                }
             }
+            try ensureGeneration(expectedGeneration)
             guard let destURL = cache.fileURLForExternalWrite(bucket: .originals, key: cacheKey) else {
-                cache.unprotect(prefix: hash)
                 try? fm.removeItem(at: partURL)
                 return .failure(OriginalAssetFailure.invalidContent)
             }
@@ -1333,11 +1383,11 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 try fm.moveItem(at: partURL, to: destURL)
             }
             guard cache.registerExternalWrite(bucket: .originals, key: cacheKey) else {
-                cache.unprotect(prefix: hash)
                 try? fm.removeItem(at: destURL)
                 return .failure(OriginalAssetFailure.storageLowForView)
             }
             let cacheRef = self.cache
+            buildProtectionTransferred = true
             return .success(FlightDownloadOutcome(
                 mintLease: {
                     cacheRef.protect(prefix: hash)
@@ -1382,6 +1432,19 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         try ensureGeneration(expectedGeneration)
 
+        // 若上次 PhotoKit 已创建资源但本地索引写盘失败：直接补写索引，绝不重复下载或重复创建相册条目
+        if let pendingOutcome = media.retryPendingSavedIndex(hash: hash) {
+            try ensureGeneration(expectedGeneration)
+            switch pendingOutcome {
+            case .saved, .alreadyExists:
+                promoteAndEvictBucket4(hash: hash)
+                emitStateChanges([hash])
+                return pendingOutcome
+            case .savedPendingIndex:
+                return pendingOutcome
+            }
+        }
+
         if item.isVideo {
             guard isOnline || hasCachedVideoFile(item) || localLibrary.hasIndexedEntry(hash: hash) else {
                 throw OriginalAssetFailure.computerOffline
@@ -1390,9 +1453,17 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: true),
                 forSave: true
             )
-            let url = try await fetchVideoWithMappedErrors(item, progress: progress)
+            let video = try await fetchVideoWithMappedErrors(item, progress: progress)
+            defer {
+                if video.isTemporary {
+                    LiveTimeline.discardShared(video.url)
+                }
+            }
             try ensureGeneration(expectedGeneration)
-            let outcome = try await media.saveToGallery(fileURL: url, isVideo: true, hash: item.id)
+            let outcome = try await media.saveToGallery(fileURL: video.url, isVideo: true, hash: item.id)
+            if case .savedPendingIndex = outcome {
+                return outcome
+            }
             emitStateChanges([hash])
             return outcome
         }
@@ -1405,7 +1476,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 try ensureGeneration(expectedGeneration)
                 try ensureFreeSpace(
                     neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
-                    forSave: true
+                    forSave: true,
+                    preservePreviewBuckets: isOversizedStaticItem(item)
                 )
             } catch {
                 lease.release()
@@ -1417,7 +1489,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
             try ensureFreeSpace(
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: true),
-                forSave: true
+                forSave: true,
+                preservePreviewBuckets: isOversizedStaticItem(item)
             )
             lease = try await obtainStaticOriginalLeaseForSave(
                 item: item,
@@ -1437,22 +1510,18 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         try ensureGeneration(expectedGeneration)
 
-        let outcome: SaveToGalleryOutcome
-        if item.isLivePhoto, let clipURL = try? await fetchMotionClip(item) {
-            defer { LiveTimeline.discardShared(clipURL) }
-            try ensureGeneration(expectedGeneration)
-            outcome = try await media.saveLivePhotoToGallery(
-                stillImageURL: lease.fileURL,
-                pairedVideoURL: clipURL,
-                hash: item.id
-            )
-        } else {
-            outcome = try await media.saveToGallery(fileURL: lease.fileURL, isVideo: false, hash: item.id)
-        }
+        let outcome = try await saveStaticOrLiveAsset(
+            item: item,
+            stillURL: lease.fileURL,
+            expectedGeneration: expectedGeneration
+        )
 
         // Suggestion #6：必须严格先释放活跃租约（降 protect 计数），再晋升清桶，最后再 emitStateChanges！
         releaseLeaseOnce()
         try ensureGeneration(expectedGeneration)
+        if case .savedPendingIndex = outcome {
+            return outcome
+        }
         promoteAndEvictBucket4(hash: hash)
         emitStateChanges([hash])
         return outcome
@@ -1494,17 +1563,38 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         try ensureGeneration(expectedGeneration)
 
+        if let pendingOutcome = media.retryPendingSavedIndex(hash: hash) {
+            try ensureGeneration(expectedGeneration)
+            switch pendingOutcome {
+            case .saved, .alreadyExists:
+                promoteAndEvictBucket4(hash: hash)
+                emitStateChanges([hash])
+                return pendingOutcome
+            case .savedPendingIndex:
+                return pendingOutcome
+            }
+        }
+
         if item.isVideo {
             guard isOnline || hasCachedVideoFile(item) || localLibrary.hasIndexedEntry(hash: hash) else {
                 throw OriginalAssetFailure.computerOffline
             }
             try ensureFreeSpace(
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: true),
-                forSave: true
+                forSave: true,
+                preservePreviewBuckets: true
             )
-            let url = try await fetchVideoWithMappedErrors(item, progress: { _ in })
+            let video = try await fetchVideoWithMappedErrors(item, progress: { _ in })
+            defer {
+                if video.isTemporary {
+                    LiveTimeline.discardShared(video.url)
+                }
+            }
             try ensureGeneration(expectedGeneration)
-            let outcome = try await media.saveToGallery(fileURL: url, isVideo: true, hash: item.id)
+            let outcome = try await media.saveToGallery(fileURL: video.url, isVideo: true, hash: item.id)
+            if case .savedPendingIndex = outcome {
+                return outcome
+            }
             emitStateChanges([hash])
             return outcome
         }
@@ -1521,11 +1611,15 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             try ensureGeneration(expectedGeneration)
             try ensureFreeSpace(
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
-                forSave: true
+                forSave: true,
+                preservePreviewBuckets: true
             )
             let outcome = try await saveStaticOrLiveAsset(item: item, stillURL: localLease.fileURL, expectedGeneration: expectedGeneration)
             releaseOnce()
             try ensureGeneration(expectedGeneration)
+            if case .savedPendingIndex = outcome {
+                return outcome
+            }
             promoteAndEvictBucket4(hash: hash)
             emitStateChanges([hash])
             return outcome
@@ -1535,7 +1629,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         guard isOnline else { throw OriginalAssetFailure.computerOffline }
         try ensureFreeSpace(
             neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: true),
-            forSave: true
+            forSave: true,
+            preservePreviewBuckets: true
         )
         let fm = FileManager.default
         try fm.createDirectory(at: shareRoot, withIntermediateDirectories: true)
@@ -1549,6 +1644,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         try ensureGeneration(expectedGeneration)
         let outcome = try await saveStaticOrLiveAsset(item: item, stillURL: stagingURL, expectedGeneration: expectedGeneration)
         try ensureGeneration(expectedGeneration)
+        if case .savedPendingIndex = outcome {
+            return outcome
+        }
         promoteAndEvictBucket4(hash: hash)
         emitStateChanges([hash])
         return outcome
@@ -1580,11 +1678,23 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
             try ensureFreeSpace(
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
-                forSave: false
+                forSave: false,
+                preservePreviewBuckets: true
             )
-            let url = try await fetchVideoWithMappedErrors(item, progress: { _ in })
-            try ensureGeneration(expectedGeneration)
-            return (url, nil)
+            let video = try await fetchVideoWithMappedErrors(item, progress: { _ in })
+            do {
+                try ensureGeneration(expectedGeneration)
+            } catch {
+                if video.isTemporary { LiveTimeline.discardShared(video.url) }
+                throw error
+            }
+            if video.isTemporary {
+                let lease = OriginalAssetLease(hash: hash, fileURL: video.url, origin: .sessionBypass) {
+                    LiveTimeline.discardShared(video.url)
+                }
+                return (video.url, lease)
+            }
+            return (video.url, nil)
         }
 
         // L1
@@ -1619,7 +1729,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
         try ensureFreeSpace(
             neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
-            forSave: false
+            forSave: false,
+            preservePreviewBuckets: true
         )
         let url = try await downloadVerifiedStagingFile(
             item: item,
@@ -1635,16 +1746,32 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         stillURL: URL,
         expectedGeneration: UInt64
     ) async throws -> SaveToGalleryOutcome {
+        try Task.checkCancellation()
         try ensureGeneration(expectedGeneration)
-        if item.isLivePhoto, let clipURL = try? await fetchMotionClip(item) {
-            defer { LiveTimeline.discardShared(clipURL) }
-            try ensureGeneration(expectedGeneration)
-            return try await media.saveLivePhotoToGallery(
-                stillImageURL: stillURL,
-                pairedVideoURL: clipURL,
-                hash: item.id
-            )
+        if item.isLivePhoto {
+            let clipURL: URL?
+            do {
+                clipURL = try await fetchMotionClip(item)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                try ensureGeneration(expectedGeneration)
+                clipURL = nil
+            }
+            if let clipURL {
+                defer { LiveTimeline.discardShared(clipURL) }
+                try Task.checkCancellation()
+                try ensureGeneration(expectedGeneration)
+                return try await media.saveLivePhotoToGallery(
+                    stillImageURL: stillURL,
+                    pairedVideoURL: clipURL,
+                    hash: item.id
+                )
+            }
         }
+        try Task.checkCancellation()
+        try ensureGeneration(expectedGeneration)
         return try await media.saveToGallery(fileURL: stillURL, isVideo: false, hash: item.id)
     }
 
@@ -1789,28 +1916,54 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         return slot?.makeLease()
     }
 
-    private func registerSessionSlot(hash: String, fileURL: URL, expectedGeneration: UInt64) -> SessionBypassSlot? {
-        let slot = SessionBypassSlot(hash: hash, fileURL: fileURL) { [weak self] in
+    private func registerSessionSlot(
+        hash: String,
+        fileURL: URL,
+        expectedGeneration: UInt64
+    ) -> (slot: SessionBypassSlot, buildLease: OriginalAssetLease)? {
+        let candidate = SessionBypassSlot(hash: hash, fileURL: fileURL) { [weak self] in
             self?.stateLock.withLock {
                 if self?.sessionSlots[hash]?.fileURL == fileURL {
                     self?.sessionSlots.removeValue(forKey: hash)
                 }
             }
         }
-        let result: (accepted: Bool, previous: SessionBypassSlot?) = stateLock.withLock {
+        enum Decision {
+            case rejected
+            case reused(slot: SessionBypassSlot, lease: OriginalAssetLease)
+            case registered(slot: SessionBypassSlot, lease: OriginalAssetLease, previous: SessionBypassSlot?)
+        }
+        let fm = FileManager.default
+        let decision: Decision = stateLock.withLock {
             guard shutdownDepth == 0, generation == expectedGeneration else {
-                return (false, nil)
+                return .rejected
+            }
+            if let existing = sessionSlots[hash],
+               existing.hasActiveLeases(),
+               fm.fileExists(atPath: existing.fileURL.path),
+               let reusedLease = existing.makeLease() {
+                return .reused(slot: existing, lease: reusedLease)
+            }
+            guard let buildLease = candidate.makeLease() else {
+                return .rejected
             }
             let old = sessionSlots[hash]
-            sessionSlots[hash] = slot
-            return (true, old)
+            sessionSlots[hash] = candidate
+            return .registered(slot: candidate, lease: buildLease, previous: old)
         }
-        guard result.accepted else {
-            slot.forceInvalidate()
+        switch decision {
+        case .rejected:
+            candidate.invalidateIfUnused()
             return nil
+        case let .reused(slot, lease):
+            if slot.fileURL != fileURL {
+                try? fm.removeItem(at: fileURL)
+            }
+            return (slot, lease)
+        case let .registered(slot, lease, previous):
+            previous?.invalidateIfUnused()
+            return (slot, lease)
         }
-        result.previous?.forceInvalidate()
-        return slot
     }
 
     /// 后台保存任务退出时复核超桶巨图槽：若无活跃租约、且无其他在途保存/下载任务，则回收无人引用的巨图文件（Blocking #3）。
@@ -1830,7 +1983,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             sessionSlots.removeValue(forKey: normalized)
             return slot
         }
-        orphan?.forceInvalidate()
+        orphan?.invalidateIfUnused()
     }
 
     private func hasCachedVideoFile(_ item: TimelineItem) -> Bool {
@@ -1844,7 +1997,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
     }
 
-    private func fetchVideoWithMappedErrors(_ item: TimelineItem, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+    private func fetchVideoWithMappedErrors(_ item: TimelineItem, progress: @escaping @Sendable (Double) -> Void) async throws -> FetchedVideoFile {
         do {
             return try await fetchVideoOriginal(item, progress)
         } catch let failure as OriginalAssetFailure {

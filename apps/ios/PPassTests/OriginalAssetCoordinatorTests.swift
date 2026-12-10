@@ -524,7 +524,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
                 let url = shareDir.appendingPathComponent("\(item.id).mp4")
                 try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
                 try Data("video".utf8).write(to: url)
-                return url
+                return FetchedVideoFile(url: url, isTemporary: true)
             },
             freeBytes: effectiveFree,
             shareRoot: shareDir,
@@ -626,7 +626,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
             remote: remote,
             media: media,
             fetchMotionClip: { _ in nil },
-            fetchVideoOriginal: { _, _ in shareDir },
+            fetchVideoOriginal: { _, _ in FetchedVideoFile(url: shareDir, isTemporary: false) },
             freeBytes: { 10 * 1024 * 1024 * 1024 },
             shareRoot: shareDir,
             batchShareRoot: batchShareDir
@@ -1092,7 +1092,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
             remote: liveRemote,
             media: h.media,
             fetchMotionClip: { _ in nil },
-            fetchVideoOriginal: { _, _ in dir }
+            fetchVideoOriginal: { _, _ in FetchedVideoFile(url: dir, isTemporary: false) }
         )
         do {
             _ = try await nfCoordinator.viewOriginal(for: item, isOnline: true) { _ in }
@@ -1734,6 +1734,845 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 2.0) {
             endedCount == 1
         }, "实况长按播放中途切离当前页必须触发一次 onLongPressEnded 收起播片")
+    }
+
+    // MARK: - PR #2353 12 条 CodeRabbit 意见回归测试
+
+    private struct StubPhotoAuth: PhotoAuthorizationProviding {
+        let level: PhotoAccessLevel
+        func currentLevel() -> PhotoAccessLevel { level }
+        func requestFullAccess() async -> PhotoAccessLevel { level }
+    }
+
+    private struct EmptyPhotoLibraryReader: PhotoLibraryReading {
+        func collections() -> [LibraryCollection] { [] }
+        func summary(ofCollection id: String) -> CollectionSummary? { nil }
+        func assetIdentifiers(inCollection id: String) -> [String]? { [] }
+        func assetIdentifiers(inCollection id: String, among assetIds: [String]) -> [String]? { [] }
+        func userAlbumIdentifiers(containing assetIds: [String]) -> [String: [String]] { [:] }
+    }
+
+    func test_thread1_live_media_separates_photokit_failure_from_index_failure_without_duplicate_creation() async throws {
+        guard geteuid() != 0 else {
+            throw XCTSkip("root 进程忽略 POSIX 0o555 目录只读权限限制")
+        }
+        let dir = try Self.makeTempDir()
+        let savedDir = dir.appendingPathComponent("saved-readonly", isDirectory: true)
+        let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
+        let cachesRoot = dir.appendingPathComponent("caches", isDirectory: true)
+        let shareDir = dir.appendingPathComponent("share", isDirectory: true)
+        let batchShareDir = dir.appendingPathComponent("batch", isDirectory: true)
+        try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cachesRoot, withIntermediateDirectories: true)
+        let orderStore = try makeOrderStore(at: storageDir)
+        defer {
+            _ = try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: savedDir.path)
+            orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let cache = ThreeBucketCache(cachesRoot: cachesRoot, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let savedStore = SavedToGalleryStore(directory: savedDir)
+        let reader = MockLocalReader()
+        reader.access = .full
+        let localLibrary = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: orderStore) },
+            orderStore: orderStore,
+            savedStore: savedStore
+        )
+
+        let photoCalls = LockBox(0)
+        let liveCalls = LockBox(0)
+        let failPhotoKit = LockBox(false)
+        let existingIds = LockBox<Set<String>>([])
+        let nextCounter = LockBox(0)
+
+        let media = LiveMediaLibrary(
+            scopeStore: { BackupScopeStore(directory: storageDir, daemonNodeId: nil, logger: NoopLogger()) },
+            auth: StubPhotoAuth(level: .full),
+            library: EmptyPhotoLibraryReader(),
+            savedStore: { savedStore },
+            photoSaver: { url, _ in
+                if failPhotoKit.get() {
+                    throw NSError(domain: "PhotoKit", code: 42)
+                }
+                let data = try Data(contentsOf: url)
+                let newIndex = nextCounter.withLock { c -> Int in c += 1; return c }
+                let newId = photoCalls.withLock { count -> String in
+                    count += 1
+                    return "ph-\(newIndex)"
+                }
+                reader.setVerifySaved(newId, .ready)
+                reader.setSavedData(newId, data)
+                _ = existingIds.withLock { $0.insert(newId) }
+                return newId
+            },
+            livePhotoSaver: { stillURL, _ in
+                if failPhotoKit.get() {
+                    throw NSError(domain: "PhotoKit", code: 43)
+                }
+                let data = try Data(contentsOf: stillURL)
+                let newIndex = nextCounter.withLock { c -> Int in c += 1; return c }
+                let newId = liveCalls.withLock { count -> String in
+                    count += 1
+                    return "ph-live-\(newIndex)"
+                }
+                reader.setVerifySaved(newId, .ready)
+                reader.setSavedData(newId, data)
+                _ = existingIds.withLock { $0.insert(newId) }
+                return newId
+            },
+            assetExists: { id in existingIds.get().contains(id) },
+            localLibrary: localLibrary
+        )
+
+        let remote = MockRemoteBlobPort()
+        let coord = OriginalAssetCoordinator(
+            localLibrary: localLibrary,
+            cache: cache,
+            remote: remote,
+            media: media,
+            fetchMotionClip: { _ in nil },
+            fetchVideoOriginal: { _, _ in FetchedVideoFile(url: dir, isTemporary: false) },
+            freeBytes: { 10 * 1024 * 1024 * 1024 },
+            shareRoot: shareDir,
+            batchShareRoot: batchShareDir
+        )
+
+        let imgA = try Self.makeJpegData(width: 48, height: 48, payloadPad: 4_000)
+        let hashA = try FfiHasher().blake3Hex(of: imgA)
+        let itemA = TimelineItem(id: hashA, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(imgA.count), isMine: false)
+        remote.setBehavior(hash: hashA, .init(data: imgA))
+
+        // 1. PhotoKit 本身失败 -> 向上抛错，不留 pending 标识
+        failPhotoKit.set(true)
+        do {
+            _ = try await coord.saveToGallery(item: itemA, isOnline: true) { _ in }
+            XCTFail("PhotoKit 写入失败时必须上报保存失败")
+        } catch {
+            // 预期抛出错误
+        }
+        failPhotoKit.set(false)
+
+        // 2. PhotoKit 成功但 saved_to_gallery.json 目录只读 -> 返回 .savedPendingIndex 且不淘汰桶 4
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: savedDir.path)
+        let firstOutcome = try await coord.saveToGallery(item: itemA, isOnline: true) { _ in }
+        XCTAssertEqual(firstOutcome, .savedPendingIndex(localIdentifier: "ph-1"))
+        XCTAssertEqual(photoCalls.get(), 1)
+        XCTAssertTrue(cache.contains(bucket: .originals, key: "\(hashA).jpg"), "索引未落盘前绝不能提前删除桶 4 原图")
+
+        // 再次点击保存（索引仍只读）-> 严禁再调用 photoSaver 建重复资产
+        let secondRetry = try await coord.saveToGallery(item: itemA, isOnline: true) { _ in }
+        XCTAssertEqual(secondRetry, .savedPendingIndex(localIdentifier: "ph-1"))
+        XCTAssertEqual(photoCalls.get(), 1, "补写索引阶段绝不能再次创建 PhotoKit 资源")
+
+        // 3. 恢复可写并重试保存 -> 补写索引、0 次 PhotoKit 创建、完成晋升清桶
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: savedDir.path)
+        let committedOutcome = try await coord.saveToGallery(item: itemA, isOnline: true) { _ in }
+        XCTAssertEqual(committedOutcome, .alreadyExists)
+        XCTAssertEqual(photoCalls.get(), 1, "重试只应补写本地索引，不得再次调用 PhotoKit")
+        XCTAssertEqual(savedStore.localIdentifier(for: hashA), "ph-1")
+        XCTAssertFalse(cache.contains(bucket: .originals, key: "\(hashA).jpg"))
+
+        // 4. 若用户从系统相册删掉了 pending 资源 -> 重试会检测到不再存在并重建一次
+        let imgB = try Self.makeJpegData(width: 52, height: 52, payloadPad: 4_200)
+        let hashB = try FfiHasher().blake3Hex(of: imgB)
+        let itemB = TimelineItem(id: hashB, takenAt: Date(), isVideo: false, width: 52, height: 52, bytes: Int64(imgB.count), isMine: false)
+        let fileB = dir.appendingPathComponent("b.jpg")
+        try imgB.write(to: fileB)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: savedDir.path)
+        let livePending = try await media.saveLivePhotoToGallery(stillImageURL: fileB, pairedVideoURL: fileB, hash: itemB.id)
+        XCTAssertEqual(livePending, .savedPendingIndex(localIdentifier: "ph-live-2"))
+        XCTAssertEqual(liveCalls.get(), 1)
+
+        _ = existingIds.withLock { $0.remove("ph-live-2") }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: savedDir.path)
+        let recreated = try await media.saveLivePhotoToGallery(stillImageURL: fileB, pairedVideoURL: fileB, hash: itemB.id)
+        XCTAssertEqual(recreated, .saved)
+        XCTAssertEqual(liveCalls.get(), 2)
+        XCTAssertEqual(savedStore.localIdentifier(for: hashB), "ph-live-3")
+    }
+
+    func test_thread2_live_timeline_motion_clip_verifies_paired_video_size_and_blake3_before_offline_hit() async throws {
+        LiveTimeline.clearShareDir()
+        let dir = try Self.makeTempDir()
+        defer {
+            LiveTimeline.clearShareDir()
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
+        let cachesRoot = dir.appendingPathComponent("caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cachesRoot, withIntermediateDirectories: true)
+        let orderStore = try makeOrderStore(at: storageDir)
+        defer { orderStore.close() }
+
+        let movHeader = Data([0x00, 0x00, 0x00, 0x18] + Array("ftypqt  ".utf8))
+        let movA = movHeader + Data(repeating: 0xAA, count: 600)
+        let movWrong = movHeader + Data(repeating: 0xBB, count: 600) // 等长但内容哈希不同
+        let hashStill = Self.hashHex(0xC1)
+        let hashMovA = try FfiHasher().blake3Hex(of: movA)
+
+        let row = try orderStore.insert(NewOrder(
+            mediaId: "PH-LIVE-HOST",
+            sourceVersion: "v1",
+            bucketId: "camera",
+            contentHash: hashStill,
+            state: .transferring,
+            pairingId: "pair-1"
+        ))
+        XCTAssertTrue(try orderStore.transition(row.id, expected: [.transferring], to: .confirmed))
+
+        let reader = MockLocalReader()
+        reader.access = .full
+        reader.setPairedVideo("PH-LIVE-HOST", movWrong)
+        let localOriginals = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: orderStore) },
+            orderStore: orderStore,
+            savedStore: SavedToGalleryStore(directory: storageDir)
+        )
+        let diskCache = ThreeBucketCache(cachesRoot: cachesRoot, availableBytes: { 10 * 1024 * 1024 * 1024 })
+
+        let onlineBox = LockBox(false)
+        let remoteFetchCount = LockBox(0)
+        let timeline = LiveTimeline(
+            client: {
+                onlineBox.get() ? ProtoClient(transport: FakeCtrlTransport { _, _ in
+                    try ProtoJSON.encode(Resp(id: "1", ok: true, result: try JSONValue.parse(Data(#"{"ticket":"clip-a"}"#.utf8))))
+                }) : nil
+            },
+            myNodeId: { "me" },
+            fetchBlob: { _, dest, progress in
+                remoteFetchCount.withLock { $0 += 1 }
+                try movA.write(to: dest)
+                progress(UInt64(movA.count))
+                return hashMovA
+            },
+            logger: NoopLogger(),
+            localOriginals: localOriginals,
+            diskCache: diskCache
+        )
+
+        let item = TimelineItem(
+            id: hashStill,
+            takenAt: Date(),
+            isVideo: false,
+            width: 1200,
+            height: 900,
+            bytes: 10_000,
+            isMine: false,
+            motionClip: LivePhotoMotionClipRef(blobHash: hashMovA, offset: 0, length: Int64(movA.count), kind: "live_photo")
+        )
+
+        // 1. 本机 MOV B 哈希不符时，离线状态下必须拒绝并返回 notPaired，且不残留暂存 .part
+        do {
+            _ = try await timeline.motionClipFile(item)
+            XCTFail("本机配对视频与 clip.blobHash 不一致时绝不可误返回错误视频")
+        } catch let failure as LiveTimeline.Failure {
+            if case .notPaired = failure {
+                // 预期行为
+            } else {
+                XCTFail("期望 .notPaired，实际为 \(failure)")
+            }
+        }
+        let shareResidue = (try? FileManager.default.contentsOfDirectory(at: LiveTimeline.shareDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(shareResidue.isEmpty, "哈希不匹配的本地 .part 必须立即清理")
+
+        // 2. 连线时回退远端拉取指定的 MOV A
+        onlineBox.set(true)
+        let fetchedURLRaw = try await timeline.motionClipFile(item)
+        let fetchedURL = try XCTUnwrap(fetchedURLRaw)
+        XCTAssertEqual(try Data(contentsOf: fetchedURL), movA)
+        XCTAssertEqual(remoteFetchCount.get(), 1)
+        LiveTimeline.discardShared(fetchedURL)
+
+        // 3. 清空桶 2 缓存并将本机 MOV 替换为正确的 MOV A -> 再次断网依然 0 网络离线直读
+        diskCache.clearAll()
+        reader.setPairedVideo("PH-LIVE-HOST", movA)
+        onlineBox.set(false)
+        let localMatchedURLRaw = try await timeline.motionClipFile(item)
+        let localMatchedURL = try XCTUnwrap(localMatchedURLRaw)
+        XCTAssertEqual(try Data(contentsOf: localMatchedURL), movA)
+        XCTAssertEqual(remoteFetchCount.get(), 1, "哈希与长度一致时应 0 网络走本机")
+        LiveTimeline.discardShared(localMatchedURL)
+    }
+
+    func test_thread3_folder_backup_does_not_mask_saved_system_gallery_entry() async throws {
+        let dir = try Self.makeTempDir()
+        let h = try makeHarness(at: dir)
+        defer {
+            h.orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let imgData = try Self.makeJpegData(width: 48, height: 48, payloadPad: 3_600)
+        let hash = try FfiHasher().blake3Hex(of: imgData)
+        let folderId = "folder:src-main:img-9"
+        let row = try h.orderStore.insert(NewOrder(
+            mediaId: folderId,
+            sourceVersion: "v1",
+            bucketId: "folder",
+            contentHash: hash,
+            state: .transferring,
+            pairingId: "pair-1"
+        ))
+        XCTAssertTrue(try h.orderStore.transition(row.id, expected: [.transferring], to: .confirmed))
+        h.reader.backedUpVerifyStates[folderId] = .ready
+        h.reader.backedUpData[folderId] = imgData
+        h.reader.access = .full
+        h.localLibrary.notifyLibraryChanged()
+
+        // 同时登记系统相册已保存映射：验证时不得被 folder 掩盖
+        try h.localLibrary.recordSavedToGallery(hash: hash, localIdentifier: "ph-saved-9")
+        h.reader.setVerifySaved("ph-saved-9", .ready)
+        h.reader.setSavedData("ph-saved-9", imgData)
+
+        let liveness = await h.localLibrary.verifyLocalAsset(hash: hash, isVideo: false)
+        XCTAssertEqual(liveness, .localReady(.savedToGallery(localIdentifier: "ph-saved-9")))
+
+        let item = TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(imgData.count), isMine: true)
+        let (state, lease) = await h.coordinator.preparePage(for: item)
+        lease?.release()
+        XCTAssertTrue(state.inSystemGallery, "同时存在目录备份与系统相册已存记录时，必须识别为已在系统相册")
+        XCTAssertEqual(state.displaySource, .original(.localLibrary))
+
+        let duplicateSaveOutcome = try await h.coordinator.saveToGallery(item: item, isOnline: false) { _ in }
+        XCTAssertEqual(duplicateSaveOutcome, .alreadyExists)
+        XCTAssertEqual(h.media.saveCalls, 0, "已存在系统相册副本时不可重复保存")
+
+        // 系统相册记录被移除后，依然可以回退到离线授权目录直读
+        try h.localLibrary.invalidate(hashes: [hash])
+        h.localLibrary.notifyLibraryChanged()
+        let fallbackLiveness = await h.localLibrary.verifyLocalAsset(hash: hash, isVideo: false)
+        XCTAssertEqual(fallbackLiveness, .localReady(.backedUp(mediaId: folderId, sourceVersion: "v1", orderId: row.id)))
+    }
+
+    func test_thread4_and_5_concurrent_saved_store_and_atomic_conditional_heal() async throws {
+        let dir = try Self.makeTempDir()
+        let h = try makeHarness(at: dir)
+        defer {
+            h.orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let hash = Self.hashHex(0xD4)
+        h.reader.access = .full
+
+        // 1. 并发提交同一 hash 的两个相册标识，磁盘与内存最终必须收敛到同一标识（绝不磁盘 B / 内存 A）
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 1...12 {
+                group.addTask {
+                    try? h.localLibrary.recordSavedToGallery(hash: hash, localIdentifier: "id-\(idx)")
+                }
+            }
+        }
+        let diskId = try XCTUnwrap(h.savedStore.localIdentifier(for: hash))
+        h.reader.setVerifySaved(diskId, .ready)
+        let verified = await h.localLibrary.verifyLocalAsset(hash: hash, isVideo: false)
+        XCTAssertEqual(verified, .localReady(.savedToGallery(localIdentifier: diskId)), "并发提交后内存与磁盘映射必须严格一致")
+
+        // 2. 原子条件自愈：内存滞后持有 id-old 触发自愈删除时，若磁盘已并发现行更新为 id-new，绝不删掉 id-new
+        let hashRace = Self.hashHex(0xD5)
+        try h.localLibrary.recordSavedToGallery(hash: hashRace, localIdentifier: "id-old")
+        h.reader.setVerifySaved("id-old", .invalidOrEdited)
+        h.reader.setVerifySaved("id-new", .ready)
+        // 模拟另一并发路径已完成对磁盘 saved_to_gallery.json 的更新
+        try h.savedStore.remember(hash: hashRace, localIdentifier: "id-new")
+
+        _ = await h.localLibrary.verifyLocalAsset(hash: hashRace, isVideo: false)
+        XCTAssertEqual(h.savedStore.localIdentifier(for: hashRace), "id-new", "旧预期标识的自愈绝不可抹除磁盘上的新记录")
+        let resynced = await h.localLibrary.verifyLocalAsset(hash: hashRace, isVideo: false)
+        XCTAssertEqual(resynced, .localReady(.savedToGallery(localIdentifier: "id-new")))
+    }
+
+    func test_thread6_and_8_flight_waiter_concurrent_cancel_and_bucket4_unprotect_on_replace_failure() async throws {
+        guard geteuid() != 0 else {
+            throw XCTSkip("root 进程忽略 POSIX 0o555 目录只读权限限制")
+        }
+        let dir = try Self.makeTempDir()
+        var originalsDirToRestore: URL?
+        let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
+        let cachesRoot = dir.appendingPathComponent("caches", isDirectory: true)
+        let shareDir = dir.appendingPathComponent("share", isDirectory: true)
+        let batchShareDir = dir.appendingPathComponent("batch", isDirectory: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cachesRoot, withIntermediateDirectories: true)
+        let orderStore = try makeOrderStore(at: storageDir)
+        defer {
+            if let origDir = originalsDirToRestore {
+                _ = try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: origDir.path)
+            }
+            orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let cache = ThreeBucketCache(cachesRoot: cachesRoot, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let savedStore = SavedToGalleryStore(directory: storageDir)
+        let reader = MockLocalReader()
+        let localLibrary = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: orderStore) },
+            orderStore: orderStore,
+            savedStore: savedStore
+        )
+        let media = MockMediaLibrary(reader: reader, localLibrary: localLibrary)
+        let remote = MockRemoteBlobPort()
+
+        let imgData = try Self.makeJpegData(width: 48, height: 48, payloadPad: 3_000)
+        let hash = try FfiHasher().blake3Hex(of: imgData)
+        let item = TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(imgData.count), isMine: false)
+        remote.setBehavior(hash: hash, .init(data: imgData))
+
+        let shouldLockBucket4Dir = LockBox(true)
+        originalsDirToRestore = cache.directory(for: .originals)
+        let coord = OriginalAssetCoordinator(
+            localLibrary: localLibrary,
+            cache: cache,
+            remote: remote,
+            media: media,
+            fetchMotionClip: { _ in nil },
+            fetchVideoOriginal: { _, _ in FetchedVideoFile(url: dir, isTemporary: false) },
+            freeBytes: { 10 * 1024 * 1024 * 1024 },
+            shareRoot: shareDir,
+            batchShareRoot: batchShareDir,
+            verifyFileHash: { url in
+                let digest = try FfiHasher().blake3Hex(ofFileAt: url)
+                if shouldLockBucket4Dir.get() {
+                    // 在 .part 已落盘后锁死桶 4 目录，精确制造 moveItem / replaceItemAt 失败（Thread #8）
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: cache.directory(for: .originals).path)
+                }
+                return digest
+            }
+        )
+
+        do {
+            _ = try await coord.viewOriginal(for: item, isOnline: true) { _ in }
+            XCTFail("只读桶 4 目录写入必须失败")
+        } catch {
+            // 预期因权限错误抛错
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cache.directory(for: .originals).path)
+        XCTAssertFalse(cache.isProtected(key: "\(hash).jpg"), "入桶失败必须通过 defer 释放保护计数，否则后续配额/低空间回收永久卡死")
+
+        // 恢复后再次拉取应正常入桶并可被低空间清理（且同步压测 Thread #6 并发取消与订阅读锁）
+        shouldLockBucket4Dir.set(false)
+        let okLease = try await coord.viewOriginal(for: item, isOnline: true) { _ in }
+        okLease.release()
+        XCTAssertFalse(cache.isProtected(key: "\(hash).jpg"))
+        XCTAssertGreaterThan(cache.evictForLowSpace(targetReclaimBytes: 1_000), 0)
+
+        let raceImg = try Self.makeJpegData(width: 40, height: 40, payloadPad: 2_000)
+        let raceHash = try FfiHasher().blake3Hex(of: raceImg)
+        let raceItem = TimelineItem(id: raceHash, takenAt: Date(), isVideo: false, width: 40, height: 40, bytes: Int64(raceImg.count), isMine: false)
+        let barrier = AsyncBarrier()
+        remote.setBehavior(hash: raceHash, .init(data: raceImg, barrier: barrier))
+        let concurrentTasks = (0..<6).map { _ in
+            Task { try await coord.viewOriginal(for: raceItem, isOnline: true) { _ in } }
+        }
+        await coord.waitForSubscribers(hash: raceHash, atLeast: 6)
+        await barrier.waitEntered()
+        for idx in 0..<4 {
+            concurrentTasks[idx].cancel()
+        }
+        await barrier.release()
+        for idx in 4..<6 {
+            let lease = try await concurrentTasks[idx].value
+            lease.release()
+        }
+        for idx in 0..<4 {
+            if let lease = try? await concurrentTasks[idx].value {
+                lease.release()
+            }
+        }
+    }
+
+    func test_thread7_batch_and_oversized_preflight_never_evict_preview_buckets() async throws {
+        let dir = try Self.makeTempDir()
+        let quota = ThreeBucketQuota(
+            totalBytes: 1_600,
+            thumb256Bytes: 500,
+            large1440Bytes: 500,
+            videoSegmentsBytes: 300,
+            originalsBytes: 300
+        )
+        let currentFree = LockBox<Int64>(10 * 1024 * 1024 * 1024)
+        let h = try makeHarness(at: dir, quota: quota, freeBytes: { currentFree.get() })
+        defer {
+            h.orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        XCTAssertTrue(h.cache.write(bucket: .thumb256, key: "keep_thumb_1", data: Data(repeating: 1, count: 300)))
+        XCTAssertTrue(h.cache.write(bucket: .large1440, key: "keep_1440_1", data: Data(repeating: 2, count: 300)))
+        XCTAssertTrue(h.cache.write(bucket: .videoSegments, key: "evict_vid_1", data: Data(repeating: 3, count: 150)))
+        XCTAssertTrue(h.cache.write(bucket: .originals, key: "old1.jpg", data: Data(repeating: 4, count: 150)))
+
+        let headroom = OriginalAssetCoordinator.storageHeadroomBytes
+        let smallImg = try Self.makeJpegData(width: 32, height: 32, payloadPad: 200)
+        let smallHash = try FfiHasher().blake3Hex(of: smallImg)
+        let smallItem = TimelineItem(id: smallHash, takenAt: Date(), isVideo: false, width: 32, height: 32, bytes: Int64(smallImg.count), isMine: false)
+        h.remote.setBehavior(hash: smallHash, .init(data: smallImg))
+
+        // 可用空间极度吃紧（缺口超过桶4+桶3总量 300B），批量保存/分享与巨图查看绝对不允许淘汰桶1与桶2
+        let batchNeeded = OriginalAssetCoordinator.requiredFreeBytes(for: smallItem.bytes, doubleCopyForSave: true)
+        currentFree.set(batchNeeded - 500)
+
+        let batchSaveRes = await h.coordinator.saveBatch(items: [smallItem], isOnline: true, maxConcurrency: 1) { _, _ in }
+        XCTAssertEqual(batchSaveRes.failed, 1)
+        XCTAssertEqual(batchSaveRes.firstFailure, .storageLowForSave)
+        XCTAssertFalse(h.cache.contains(bucket: .videoSegments, key: "evict_vid_1"))
+        XCTAssertFalse(h.cache.contains(bucket: .originals, key: "old1.jpg"))
+        XCTAssertTrue(h.cache.contains(bucket: .thumb256, key: "keep_thumb_1"), "批量保存预检绝不能删桶 1")
+        XCTAssertTrue(h.cache.contains(bucket: .large1440, key: "keep_1440_1"), "批量保存预检绝不能删桶 2")
+
+        let shareNeeded = OriginalAssetCoordinator.requiredFreeBytes(for: smallItem.bytes, doubleCopyForSave: false)
+        currentFree.set(shareNeeded - 500)
+        do {
+            _ = try await h.coordinator.prepareBatchShare(items: [smallItem], isOnline: true, maxConcurrency: 1) { _, _ in }
+            XCTFail("仅桶 4 + 桶 3 回收仍不足时批量分享必须失败并保护预览")
+        } catch let err as OriginalAssetFailure {
+            XCTAssertEqual(err, .storageLowForView)
+        }
+        XCTAssertTrue(h.cache.contains(bucket: .thumb256, key: "keep_thumb_1"))
+        XCTAssertTrue(h.cache.contains(bucket: .large1440, key: "keep_1440_1"))
+
+        let oversizedImg = try Self.makeJpegData(width: 48, height: 48, payloadPad: 450)
+        let oversizedHash = try FfiHasher().blake3Hex(of: oversizedImg)
+        let oversizedItem = TimelineItem(id: oversizedHash, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(oversizedImg.count), isMine: false)
+        h.remote.setBehavior(hash: oversizedHash, .init(data: oversizedImg))
+        currentFree.set(headroom + Int64(oversizedImg.count) - 500)
+
+        do {
+            _ = try await h.coordinator.viewOriginal(for: oversizedItem, isOnline: true) { _ in }
+            XCTFail("超桶巨图预检绝不能靠删桶 1/2 预览腾空间")
+        } catch let err as OriginalAssetFailure {
+            XCTAssertEqual(err, .storageLowForView)
+        }
+        XCTAssertTrue(h.cache.contains(bucket: .thumb256, key: "keep_thumb_1"), "巨图预检绝不能删桶 1")
+        XCTAssertTrue(h.cache.contains(bucket: .large1440, key: "keep_1440_1"), "巨图预检绝不能删桶 2")
+    }
+
+    func test_thread9_temporary_video_export_cleaned_up_while_reusable_cache_preserved() async throws {
+        let dir = try Self.makeTempDir()
+        let cachesRoot = dir.appendingPathComponent("caches", isDirectory: true)
+        let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
+        let shareDir = dir.appendingPathComponent("share", isDirectory: true)
+        let batchShareDir = dir.appendingPathComponent("batch", isDirectory: true)
+        let videoCacheDir = dir.appendingPathComponent("video-cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: cachesRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: shareDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: videoCacheDir, withIntermediateDirectories: true)
+        let orderStore = try makeOrderStore(at: storageDir)
+        defer {
+            orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let cache = ThreeBucketCache(cachesRoot: cachesRoot, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let savedStore = SavedToGalleryStore(directory: storageDir)
+        let reader = MockLocalReader()
+        let localLibrary = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: orderStore) },
+            orderStore: orderStore,
+            savedStore: savedStore
+        )
+
+        let failPhotoKit = LockBox(false)
+        let media = LiveMediaLibrary(
+            scopeStore: { BackupScopeStore(directory: storageDir, daemonNodeId: nil, logger: NoopLogger()) },
+            auth: StubPhotoAuth(level: .full),
+            library: EmptyPhotoLibraryReader(),
+            savedStore: { savedStore },
+            photoSaver: { url, _ in
+                if failPhotoKit.get() {
+                    throw NSError(domain: "PhotoKit", code: 99)
+                }
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+                return "ph-vid-\(UUID().uuidString)"
+            },
+            assetExists: { _ in false },
+            localLibrary: localLibrary
+        )
+
+        let tempFileBox = LockBox<URL?>(nil)
+        let cachedVideoURL = videoCacheDir.appendingPathComponent("\(Self.hashHex(0xF1)).mp4")
+        try Data("cached-video".utf8).write(to: cachedVideoURL)
+
+        let coord = OriginalAssetCoordinator(
+            localLibrary: localLibrary,
+            cache: cache,
+            remote: MockRemoteBlobPort(),
+            media: media,
+            fetchMotionClip: { _ in nil },
+            fetchVideoOriginal: { item, _ in
+                if item.bytes == nil {
+                    let tempURL = shareDir.appendingPathComponent("\(item.id)-unknown-\(UUID().uuidString).mp4")
+                    try Data("temp-video".utf8).write(to: tempURL)
+                    tempFileBox.set(tempURL)
+                    return FetchedVideoFile(url: tempURL, isTemporary: true)
+                }
+                return FetchedVideoFile(url: cachedVideoURL, isTemporary: false)
+            },
+            freeBytes: { 10 * 1024 * 1024 * 1024 },
+            shareRoot: shareDir,
+            batchShareRoot: batchShareDir
+        )
+
+        // 1. 未知大小临时导出：保存成功、保存抛错、以及单张分享租约释放后均必须删除临时文件
+        let tempHash1 = Self.hashHex(0xF2)
+        let tempItem1 = TimelineItem(id: tempHash1, takenAt: Date(), isVideo: true, width: 1080, height: 1920, bytes: nil, isMine: true)
+        _ = try await coord.saveToGallery(item: tempItem1, isOnline: true) { _ in }
+        let tempPathAfterSuccess = try XCTUnwrap(tempFileBox.get())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempPathAfterSuccess.path), "临时视频保存成功后必须立即删文件")
+
+        let tempHash2 = Self.hashHex(0xF3)
+        let tempItem2 = TimelineItem(id: tempHash2, takenAt: Date(), isVideo: true, width: 1080, height: 1920, bytes: nil, isMine: true)
+        failPhotoKit.set(true)
+        do {
+            _ = try await coord.saveToGallery(item: tempItem2, isOnline: true) { _ in }
+            XCTFail("PhotoKit 抛错应上抛")
+        } catch {}
+        let tempPathAfterFailure = try XCTUnwrap(tempFileBox.get())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempPathAfterFailure.path), "PhotoKit 抛错路径同样必须清掉临时视频")
+        failPhotoKit.set(false)
+
+        let tempHash3 = Self.hashHex(0xF4)
+        let tempItem3 = TimelineItem(id: tempHash3, takenAt: Date(), isVideo: true, width: 1080, height: 1920, bytes: nil, isMine: true)
+        let shareLease = try await coord.prepareSingleShare(item: tempItem3, isOnline: true) { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: shareLease.fileURL.path))
+        shareLease.release()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: shareLease.fileURL.path), "临时视频分享租约释放后必须立即清除")
+
+        // 2. 可复用的正式视频缓存：保存完成后必须保留
+        let cachedHash = Self.hashHex(0xF1)
+        let cachedItem = TimelineItem(id: cachedHash, takenAt: Date(), isVideo: true, width: 1080, height: 1920, bytes: 12, isMine: false)
+        _ = try await coord.saveToGallery(item: cachedItem, isOnline: true) { _ in }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cachedVideoURL.path), "正式视频缓存绝不可随单次保存误删")
+    }
+
+    func test_thread10_disconnect_while_fetching_paired_video_does_not_downgrade_to_still_save() async throws {
+        let dir = try Self.makeTempDir()
+        let cachesRoot = dir.appendingPathComponent("caches", isDirectory: true)
+        let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
+        let shareDir = dir.appendingPathComponent("share", isDirectory: true)
+        let batchShareDir = dir.appendingPathComponent("batch", isDirectory: true)
+        try FileManager.default.createDirectory(at: cachesRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        let orderStore = try makeOrderStore(at: storageDir)
+        defer {
+            orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let cache = ThreeBucketCache(cachesRoot: cachesRoot, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let savedStore = SavedToGalleryStore(directory: storageDir)
+        let reader = MockLocalReader()
+        let localLibrary = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: orderStore) },
+            orderStore: orderStore,
+            savedStore: savedStore
+        )
+        let media = MockMediaLibrary(reader: reader, localLibrary: localLibrary)
+        let remote = MockRemoteBlobPort()
+
+        let stillData = try Self.makeJpegData(width: 48, height: 48, payloadPad: 3_500)
+        let stillHash = try FfiHasher().blake3Hex(of: stillData)
+        let clipHash = Self.hashHex(0xE8)
+        let liveItem = TimelineItem(
+            id: stillHash,
+            takenAt: Date(),
+            isVideo: false,
+            width: 48,
+            height: 48,
+            bytes: Int64(stillData.count),
+            isMine: false,
+            motionClip: LivePhotoMotionClipRef(blobHash: clipHash, offset: 0, length: 512, kind: "live_photo")
+        )
+        remote.setBehavior(hash: stillHash, .init(data: stillData))
+
+        let clipBarrier = AsyncBarrier()
+        let shouldThrowNonCancel = LockBox(false)
+        let coord = OriginalAssetCoordinator(
+            localLibrary: localLibrary,
+            cache: cache,
+            remote: remote,
+            media: media,
+            fetchMotionClip: { _ in
+                if shouldThrowNonCancel.get() {
+                    throw LiveTimeline.Failure.originalUnsupported
+                }
+                try await clipBarrier.hitAndWait()
+                return nil
+            },
+            fetchVideoOriginal: { _, _ in FetchedVideoFile(url: dir, isTemporary: false) },
+            freeBytes: { 10 * 1024 * 1024 * 1024 },
+            shareRoot: shareDir,
+            batchShareRoot: batchShareDir
+        )
+
+        let saveTask = Task {
+            try await coord.saveToGallery(item: liveItem, isOnline: true) { _ in }
+        }
+        await clipBarrier.waitEntered()
+
+        await coord.shutdownAndDrainForDisconnect {}
+        do {
+            _ = try await saveTask.value
+            XCTFail("断连取消配对视频获取后绝不能降级成静图继续写系统相册")
+        } catch is CancellationError {
+            // 预期行为
+        }
+        XCTAssertEqual(media.saveCalls, 0)
+        XCTAssertEqual(media.liveSaveCalls, 0)
+
+        // 非取消且确无配对视频时仍保留静图回退
+        shouldThrowNonCancel.set(true)
+        let stillFallbackOutcome = try await coord.saveToGallery(item: liveItem, isOnline: true) { _ in }
+        XCTAssertEqual(stillFallbackOutcome, .saved)
+        XCTAssertEqual(media.saveCalls, 1)
+    }
+
+    func test_thread11_oversized_slot_handoff_reuse_and_active_lease_preservation() async throws {
+        let dir = try Self.makeTempDir()
+        let tinyQuota = ThreeBucketQuota(
+            totalBytes: 1_000,
+            thumb256Bytes: 350,
+            large1440Bytes: 250,
+            videoSegmentsBytes: 200,
+            originalsBytes: 200
+        )
+        let bigData = try Self.makeJpegData(width: 48, height: 48, payloadPad: 500)
+        let bigHash = try FfiHasher().blake3Hex(of: bigData)
+        let bigItem = TimelineItem(id: bigHash, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(bigData.count), isMine: false)
+
+        let enteredVerify = DispatchSemaphore(value: 0)
+        let proceedVerify = DispatchSemaphore(value: 0)
+        let verifyRuns = LockBox(0)
+        let h = try makeHarness(at: dir, quota: tinyQuota, verifyHash: { url in
+            let count = verifyRuns.withLock { c -> Int in c += 1; return c }
+            let digest = try FfiHasher().blake3Hex(ofFileAt: url)
+            if count == 1 {
+                enteredVerify.signal()
+                _ = proceedVerify.wait(timeout: .now() + 5)
+            }
+            return digest
+        })
+        defer {
+            h.orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+        h.remote.setBehavior(hash: bigHash, .init(data: bigData))
+
+        // 1. 第一次查看进入校验并准备收尾
+        let viewTask = Task {
+            try await h.coordinator.viewOriginal(for: bigItem, isOnline: true) { _ in }
+        }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                enteredVerify.wait()
+                cont.resume()
+            }
+        }
+        proceedVerify.signal()
+        let lease1 = try await viewTask.value
+        XCTAssertEqual(lease1.origin, .sessionBypass)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lease1.fileURL.path))
+
+        // 2. 请求 2 随后发起分享（经 FlightHub.join 入口复用已就绪巨图槽，不启动第二次下载、也不删旧租约文件）
+        let shareLease = try await h.coordinator.prepareSingleShare(item: bigItem, isOnline: true) { _ in }
+        XCTAssertEqual(h.remote.downloadCount(for: bigHash), 1, "交接入口复用应避免第二次下载")
+        XCTAssertEqual(shareLease.fileURL, lease1.fileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lease1.fileURL.path))
+
+        // 释放 shareLease 时，因为 lease1 仍有效，文件依然留在盘上；直到 lease1 也释放后才删
+        shareLease.release()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lease1.fileURL.path), "仍有活跃租约时文件绝不可被删")
+        lease1.release()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: lease1.fileURL.path), "最后一个活跃租约释放后应立即清除巨图")
+    }
+
+    @MainActor
+    func test_thread12_media_viewer_updates_is_online_on_cached_page_without_recreating_host() throws {
+        let dir = try Self.makeTempDir()
+        let h = try makeHarness(at: dir)
+        defer {
+            h.orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let jpegData = try Self.makeJpegData(width: 64, height: 64, payloadPad: 3_000)
+        let hash = try FfiHasher().blake3Hex(of: jpegData)
+        h.remote.setBehavior(hash: hash, .init(data: jpegData))
+        let item = TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 64, height: 64, bytes: Int64(jpegData.count), isMine: false)
+
+        let timeline = MockTimeline()
+        let viewerState = ViewerState(index: 0, isOnline: false)
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
+            "宿主 App 必须提供可用的 UIWindowScene"
+        )
+        let offlineViewer = MediaViewer(
+            session: ViewerSession(items: [item], start: 0),
+            timeline: timeline,
+            media: h.media,
+            originals: h.coordinator,
+            isOnline: false,
+            state: viewerState
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let host = UIHostingController(rootView: offlineViewer)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        defer {
+            host.willMove(toParent: nil)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        var pageVC: UIPageViewController?
+        func findPageVC(in vc: UIViewController) -> UIPageViewController? {
+            if let pvc = vc as? UIPageViewController { return pvc }
+            for child in vc.children {
+                if let hit = findPageVC(in: child) { return hit }
+            }
+            return nil
+        }
+
+        XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 3.0) {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            pageVC = findPageVC(in: host)
+            return pageVC?.viewControllers?.first != nil
+        }, "MediaViewer 必须挂载 UIPageViewController 宿主页")
+        let initialHostedPageVC = try XCTUnwrap(pageVC?.viewControllers?.first)
+        XCTAssertFalse(viewerState.isOnline)
+
+        // 重连恢复在线：更新 rootView 的 isOnline = true，已缓存宿主页必须同步接收 true 且保持实例身份不变
+        host.rootView = MediaViewer(
+            session: ViewerSession(items: [item], start: 0),
+            timeline: timeline,
+            media: h.media,
+            originals: h.coordinator,
+            isOnline: true,
+            state: viewerState
+        )
+        XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 3.0) {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            return viewerState.isOnline
+        }, "外层 isOnline 变化后，ViewerState 必须实时同步到已缓存页面")
+
+        XCTAssertTrue(pageVC?.viewControllers?.first === initialHostedPageVC, "重连更新连接状态时不得销毁并重建已缓存的宿主页实例")
     }
 }
 

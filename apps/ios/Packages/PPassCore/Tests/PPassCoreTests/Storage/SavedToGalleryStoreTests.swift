@@ -77,4 +77,19 @@ final class SavedToGalleryStoreTests: XCTestCase {
         SavedToGalleryStore.removeLegacyDefaults(defaults)
         XCTAssertNil(defaults.object(forKey: SavedToGalleryStore.legacyDefaultsKey))
     }
+
+    func testRemoveIfMatchingDeletesOnlyWhenIdentifierMatches() throws {
+        let tmp = TempDir()
+        let store = SavedToGalleryStore(directory: tmp.url)
+        let hash = String(repeating: "ab", count: 32)
+        try store.remember(hash: hash, localIdentifier: "id_v1")
+
+        XCTAssertFalse(try store.removeIfMatching(hash: hash, expectedLocalIdentifier: "id_other"))
+        XCTAssertEqual(store.localIdentifier(for: hash), "id_v1", "标识不匹配时绝不可误删磁盘记录")
+
+        XCTAssertTrue(try store.removeIfMatching(hash: hash.uppercased(), expectedLocalIdentifier: "id_v1"))
+        XCTAssertNil(store.entry(for: hash), "标识精确匹配时应原子删除")
+
+        XCTAssertFalse(try store.removeIfMatching(hash: hash, expectedLocalIdentifier: "id_v1"))
+    }
 }

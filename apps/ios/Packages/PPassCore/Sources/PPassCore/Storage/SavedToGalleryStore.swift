@@ -105,6 +105,26 @@ public struct SavedToGalleryStore: Sendable {
         return removed
     }
 
+    /// 原子条件删除：仅当磁盘记录仍存在且全部匹配预期 `localIdentifier` 时才执行抹除，避免并发重存竞态覆盖新映射。
+    @discardableResult
+    public func removeIfMatching(hash: String, expectedLocalIdentifier: String) throws -> Bool {
+        let normalizedTarget = hash.lowercased()
+        JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
+        guard var map = JSONFile.read([String: SavedToGalleryEntry].self, url, logger: logger), !map.isEmpty else {
+            return false
+        }
+        let matchingKeys = map.keys.filter { $0.lowercased() == normalizedTarget }
+        guard !matchingKeys.isEmpty else { return false }
+        guard matchingKeys.allSatisfy({ map[$0]?.localIdentifier == expectedLocalIdentifier }) else {
+            return false
+        }
+        for key in matchingKeys {
+            map.removeValue(forKey: key)
+        }
+        try JSONFile.write(map, url)
+        return true
+    }
+
     /// 删旧版本留在 UserDefaults 里的那份。
     public static func removeLegacyDefaults(_ defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: legacyDefaultsKey)

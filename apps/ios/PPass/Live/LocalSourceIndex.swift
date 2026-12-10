@@ -123,6 +123,7 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     private let loadIndex: @Sendable () -> LocalSourceIndex
     private let orderStore: OrderStore?
     private let savedStore: SavedToGalleryStore?
+    private let mutationLock = NSLock()
     private let lock = NSLock()
     private var backedUpIndex: LocalSourceIndex = .empty
     private var savedByHash: [String: String] = [:]
@@ -192,9 +193,11 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         var offloaded = false
         var sawInvalid = false
 
-        if let backedUp {
-            let isFolderAsset = (Self.parseFolderMediaId(backedUp.mediaId) != nil)
-            if isFolderAsset || canReadPhotos {
+        let isFolderBackedUp = backedUp.map { Self.parseFolderMediaId($0.mediaId) != nil } ?? false
+
+        // 1. 先检查系统相册候选（系统相册备份 + 已存回系统相册），避免同哈希目录副本掩盖已保存的系统相册条目
+        if let backedUp, !isFolderBackedUp {
+            if canReadPhotos {
                 switch await reader.verifyBackedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, isVideo: isVideo) {
                 case .ready:
                     return .localReady(.backedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, orderId: backedUpOrderId))
@@ -228,6 +231,20 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
             }
         }
 
+        // 2. 系统相册未命中时，再将已验证的授权目录副本作为离线回退来源
+        if let backedUp, isFolderBackedUp {
+            switch await reader.verifyBackedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, isVideo: isVideo) {
+            case .ready:
+                return .localReady(.backedUp(mediaId: backedUp.mediaId, sourceVersion: backedUp.sourceVersion, orderId: backedUpOrderId))
+            case .permissionBlocked:
+                blocked = true
+            case .offloadedToICloud:
+                offloaded = true
+            case .invalidOrEdited:
+                sawInvalid = true
+            }
+        }
+
         if blocked { return .permissionBlocked }
         if offloaded { return .offloadedToICloud }
         if sawInvalid { return .invalidOrEdited }
@@ -248,8 +265,9 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
 
         let canReadPhotos = reader.currentPhotoAccess().canReadPhotos
+        let isFolderBackedUp = backedUp.map { Self.parseFolderMediaId($0.mediaId) != nil } ?? false
 
-        if let backedUp, (Self.parseFolderMediaId(backedUp.mediaId) != nil || canReadPhotos) {
+        if let backedUp, !isFolderBackedUp, canReadPhotos {
             let copied = await reader.copy(
                 mediaId: backedUp.mediaId,
                 sourceVersion: backedUp.sourceVersion,
@@ -280,7 +298,23 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
                 if status == .invalidOrEdited {
                     healInvalidSavedRecord(hash: key, expectedLocalIdentifier: savedId)
                 }
+            } else {
+                return false
             }
+        }
+
+        if let backedUp, isFolderBackedUp {
+            let copied = await reader.copy(
+                mediaId: backedUp.mediaId,
+                sourceVersion: backedUp.sourceVersion,
+                isVideo: isVideo,
+                dest: dest,
+                progress: progress
+            )
+            if copied, !Task.isCancelled, Self.matchesExpectedBytes(dest: dest, expectedBytes: expectedBytes) {
+                return true
+            }
+            try? FileManager.default.removeItem(at: dest)
         }
         return false
     }
@@ -321,11 +355,13 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     }
 
     func invalidateAll() {
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
-            backedUpIndex = .empty
-            savedByHash = [:]
-            hasLoaded = false
-            return Array(observers.values)
+        let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            lock.withLock {
+                backedUpIndex = .empty
+                savedByHash = [:]
+                hasLoaded = false
+                return Array(observers.values)
+            }
         }
         for handler in handlers {
             handler([])
@@ -333,12 +369,16 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     }
 
     func notifyLibraryChanged() {
-        let (changedHashes, handlers) = lock.withLock { () -> (Set<String>, [@Sendable (Set<String>) -> Void]) in
-            backedUpIndex = loadIndex()
-            savedByHash = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
-            hasLoaded = true
-            let all = backedUpIndex.allHashes.union(savedByHash.keys)
-            return (all, Array(observers.values))
+        let (changedHashes, handlers) = mutationLock.withLock { () -> (Set<String>, [@Sendable (Set<String>) -> Void]) in
+            let nextBackedUp = loadIndex()
+            let nextSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+            return lock.withLock {
+                backedUpIndex = nextBackedUp
+                savedByHash = nextSaved
+                hasLoaded = true
+                let all = backedUpIndex.allHashes.union(savedByHash.keys)
+                return (all, Array(observers.values))
+            }
         }
         for handler in handlers {
             handler(changedHashes)
@@ -351,16 +391,19 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
             notifyLibraryChanged()
             return
         }
-        _ = try savedStore?.remove(hashes: targets)
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
-            backedUpIndex = loadIndex().removing(hashes: targets)
+        let handlers = try mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            _ = try savedStore?.remove(hashes: targets)
+            let nextBackedUp = loadIndex().removing(hashes: targets)
             var refreshedSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
             for key in targets {
                 refreshedSaved.removeValue(forKey: key)
             }
-            savedByHash = refreshedSaved
-            hasLoaded = true
-            return Array(observers.values)
+            return lock.withLock {
+                backedUpIndex = nextBackedUp
+                savedByHash = refreshedSaved
+                hasLoaded = true
+                return Array(observers.values)
+            }
         }
         for handler in handlers {
             handler(targets)
@@ -369,11 +412,13 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
 
     func recordSavedToGallery(hash: String, localIdentifier: String) throws {
         let key = hash.lowercased()
-        try savedStore?.remember(hash: key, localIdentifier: localIdentifier)
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
-            ensureLoadedUnlocked()
-            savedByHash[key] = localIdentifier
-            return Array(observers.values)
+        let handlers = try mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            try savedStore?.remember(hash: key, localIdentifier: localIdentifier)
+            return lock.withLock {
+                ensureLoadedUnlocked()
+                savedByHash[key] = localIdentifier
+                return Array(observers.values)
+            }
         }
         for handler in handlers {
             handler([key])
@@ -383,14 +428,16 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?) {
         let key = hash.lowercased()
         guard !key.isEmpty, !mediaId.isEmpty, !sourceVersion.isEmpty else { return }
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
-            ensureLoadedUnlocked()
-            backedUpIndex = backedUpIndex.inserting(
-                hash: key,
-                original: LocalOriginal(mediaId: mediaId, sourceVersion: sourceVersion),
-                orderId: orderId
-            )
-            return Array(observers.values)
+        let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+            lock.withLock {
+                ensureLoadedUnlocked()
+                backedUpIndex = backedUpIndex.inserting(
+                    hash: key,
+                    original: LocalOriginal(mediaId: mediaId, sourceVersion: sourceVersion),
+                    orderId: orderId
+                )
+                return Array(observers.values)
+            }
         }
         for handler in handlers {
             handler([key])
@@ -403,42 +450,48 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         guard !targets.isEmpty else {
             return LocalLibraryUnbindResult(removedFromSavedStore: 0, markedOrdersMissing: 0, invalidatedHashes: [])
         }
-        let savedBackup = savedStore?.allEntries()
-        let removedFromSaved = (try savedStore?.remove(hashes: targets)) ?? 0
-        var markedMissing = 0
-        do {
-            if markOrdersSourceMissing, let orderStore {
-                let cursor = try orderStore.currentOrders().cursor()
-                while let order = try cursor.next() {
-                    guard order.state == .confirmed, !order.sourceMissing,
-                          let h = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                          targets.contains(h)
-                    else { continue }
-                    if try orderStore.setSourceMissing(order.id, missing: true, audit: nil) {
-                        markedMissing += 1
+        let (removedFromSaved, markedMissing, handlers) = try mutationLock.withLock {
+            () -> (Int, Int, [@Sendable (Set<String>) -> Void]) in
+            let savedBackup = savedStore?.allEntries()
+            let removed = (try savedStore?.remove(hashes: targets)) ?? 0
+            var marked = 0
+            do {
+                if markOrdersSourceMissing, let orderStore {
+                    let cursor = try orderStore.currentOrders().cursor()
+                    while let order = try cursor.next() {
+                        guard order.state == .confirmed, !order.sourceMissing,
+                              let h = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                              targets.contains(h)
+                        else { continue }
+                        if try orderStore.setSourceMissing(order.id, missing: true, audit: nil) {
+                            marked += 1
+                        }
                     }
                 }
-            }
-        } catch {
-            if let savedBackup, removedFromSaved > 0 {
-                for (k, v) in savedBackup where targets.contains(k.lowercased()) {
-                    try? savedStore?.remember(hash: k, localIdentifier: v.localIdentifier, savedAtEpochMs: v.savedAtEpochMs)
+            } catch {
+                if let savedBackup, removed > 0 {
+                    for (k, v) in savedBackup where targets.contains(k.lowercased()) {
+                        try? savedStore?.remember(hash: k, localIdentifier: v.localIdentifier, savedAtEpochMs: v.savedAtEpochMs)
+                    }
                 }
+                let nextBackedUp = loadIndex()
+                let nextSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+                lock.withLock {
+                    backedUpIndex = nextBackedUp
+                    savedByHash = nextSaved
+                    hasLoaded = true
+                }
+                throw error
             }
-            lock.withLock {
-                backedUpIndex = loadIndex()
-                savedByHash = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
-                hasLoaded = true
+            let obs = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
+                ensureLoadedUnlocked()
+                for key in targets {
+                    savedByHash.removeValue(forKey: key)
+                }
+                backedUpIndex = backedUpIndex.removing(hashes: targets)
+                return Array(observers.values)
             }
-            throw error
-        }
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
-            ensureLoadedUnlocked()
-            for key in targets {
-                savedByHash.removeValue(forKey: key)
-            }
-            backedUpIndex = backedUpIndex.removing(hashes: targets)
-            return Array(observers.values)
+            return (removed, marked, obs)
         }
         for handler in handlers {
             handler(targets)
@@ -503,20 +556,33 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     }
 
     private func healInvalidSavedRecord(hash: String, expectedLocalIdentifier: String) {
-        let shouldHeal: Bool = lock.withLock {
-            ensureLoadedUnlocked()
-            return savedByHash[hash] == expectedLocalIdentifier
-        }
-        guard shouldHeal else { return }
-        do {
-            _ = try savedStore?.remove(hash: hash)
-        } catch {
-            return
-        }
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
-            guard savedByHash[hash] == expectedLocalIdentifier else { return nil }
-            savedByHash.removeValue(forKey: hash)
-            return Array(observers.values)
+        let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+            let shouldHeal: Bool = lock.withLock {
+                ensureLoadedUnlocked()
+                return savedByHash[hash] == expectedLocalIdentifier
+            }
+            guard shouldHeal else { return nil }
+            let removedOnDisk: Bool
+            do {
+                removedOnDisk = try savedStore?.removeIfMatching(hash: hash, expectedLocalIdentifier: expectedLocalIdentifier) ?? true
+            } catch {
+                return nil
+            }
+            if removedOnDisk {
+                return lock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+                    guard savedByHash[hash] == expectedLocalIdentifier else { return nil }
+                    savedByHash.removeValue(forKey: hash)
+                    return Array(observers.values)
+                }
+            }
+            // 磁盘已变更为新记录（或已被其他并发流程清除）：用磁盘最新快照重同步内存，绝不覆盖新映射
+            let refreshedSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+            return lock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+                guard savedByHash[hash] != refreshedSaved[hash] else { return nil }
+                savedByHash = refreshedSaved
+                hasLoaded = true
+                return Array(observers.values)
+            }
         }
         if let handlers {
             for handler in handlers {

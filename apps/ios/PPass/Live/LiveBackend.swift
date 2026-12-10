@@ -828,7 +828,7 @@ final class LiveBackend: @unchecked Sendable {
             remote: remotePort,
             media: media,
             fetchMotionClip: { item in try await timeline.motionClipFile(item) },
-            fetchVideoOriginal: { item, progress in try await timeline.original(item, progress: progress) },
+            fetchVideoOriginal: { item, progress in try await timeline.originalVideo(item, progress: progress) },
             logger: logger
         )
         timelineLock.lock()
@@ -876,6 +876,7 @@ final class LiveBackend: @unchecked Sendable {
                 let bucketCache = self.threeBucketCache
                 let localLib = self.localLibrary
                 let clearThumbs: @Sendable () -> Void = { [weak self] in self?.clearThumbnailMemoryCache() }
+                let mediaLib = self.media
                 if let existingCoord {
                     existingCoord.resetForDesktopSwitch(
                         cleanup: {
@@ -883,6 +884,7 @@ final class LiveBackend: @unchecked Sendable {
                             bucketCache.clearAll()
                             LiveTimeline.clearShareDir()
                             localLib.invalidateAll()
+                            mediaLib.clearPendingSavedIndices()
                             clearThumbs()
                         },
                         afterReset: startWatchersAndEngine
@@ -893,6 +895,7 @@ final class LiveBackend: @unchecked Sendable {
                     bucketCache.clearAll()
                     LiveTimeline.clearShareDir()
                     localLib.invalidateAll()
+                    mediaLib.clearPendingSavedIndices()
                 }
             }
         }
@@ -915,6 +918,7 @@ final class LiveBackend: @unchecked Sendable {
         let clearThumbs: @Sendable () -> Void = { [weak self] in self?.clearThumbnailMemoryCache() }
         let bucketCache = self.threeBucketCache
         let localLib = self.localLibrary
+        let mediaLib = self.media
 
         let isolatedCleanup: @Sendable () async -> Void = {
             let actions = DisconnectActions(
@@ -933,6 +937,7 @@ final class LiveBackend: @unchecked Sendable {
             bucketCache.clearAll()
             LiveTimeline.clearShareDir()
             localLib.invalidateAll()
+            mediaLib.clearPendingSavedIndices()
         }
 
         if let existingCoord {

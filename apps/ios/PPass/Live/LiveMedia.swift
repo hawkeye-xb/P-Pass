@@ -35,6 +35,7 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
 
     private let cacheLock = NSLock()
     private var localLibraryStorage: (any LocalLibraryPort)?
+    private var pendingSavedIdentifiers: [String: String] = [:]
     private var cacheGeneration: UInt64 = 0
     private var albumsCache: (level: PhotoAccessLevel, buckets: [AlbumBucket])?
     private var lightweightCache: (level: PhotoAccessLevel, collections: [LibraryCollection])?
@@ -397,33 +398,92 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         cacheLock.withLock { localLibraryStorage }
     }
 
+    func clearPendingSavedIndices() {
+        cacheLock.withLock { pendingSavedIdentifiers.removeAll() }
+    }
+
+    private func canVerifyGalleryAssetExistence() -> Bool {
+        if hasCustomAssetExists { return true }
+        if let local = currentLocalLibrary() {
+            return local.canReadBackFromGallery
+        }
+        let level = auth.currentLevel()
+        return level == .full || level == .limited
+    }
+
+    private func persistSavedRecord(hash: String, localIdentifier: String) throws {
+        if let local = currentLocalLibrary() {
+            try local.recordSavedToGallery(hash: hash, localIdentifier: localIdentifier)
+        } else {
+            try resolveSavedStore()?.remember(hash: hash, localIdentifier: localIdentifier)
+        }
+    }
+
+    func retryPendingSavedIndex(hash: String) -> SaveToGalleryOutcome? {
+        let key = hash.lowercased()
+        guard let pendingId = cacheLock.withLock({ pendingSavedIdentifiers[key] }) else {
+            return nil
+        }
+        if canVerifyGalleryAssetExistence(), !assetExists(pendingId) {
+            cacheLock.withLock {
+                if pendingSavedIdentifiers[key] == pendingId {
+                    pendingSavedIdentifiers.removeValue(forKey: key)
+                }
+            }
+            return nil
+        }
+        do {
+            try persistSavedRecord(hash: key, localIdentifier: pendingId)
+            cacheLock.withLock {
+                if pendingSavedIdentifiers[key] == pendingId {
+                    pendingSavedIdentifiers.removeValue(forKey: key)
+                }
+            }
+            return .alreadyExists
+        } catch {
+            AppLog.log("save retry index persist failed: \(error)")
+            return .savedPendingIndex(localIdentifier: pendingId)
+        }
+    }
+
+    private func commitCreatedPlaceholder(_ placeholder: String?, for hash: String) -> SaveToGalleryOutcome {
+        let key = hash.lowercased()
+        guard let placeholder else { return .saved }
+        do {
+            try persistSavedRecord(hash: key, localIdentifier: placeholder)
+            cacheLock.withLock {
+                if pendingSavedIdentifiers[key] == placeholder {
+                    pendingSavedIdentifiers.removeValue(forKey: key)
+                }
+            }
+            return .saved
+        } catch {
+            AppLog.log("save created PhotoKit asset but failed to persist index: \(error)")
+            cacheLock.withLock { pendingSavedIdentifiers[key] = placeholder }
+            return .savedPendingIndex(localIdentifier: placeholder)
+        }
+    }
+
     func saveToGallery(fileURL: URL, isVideo: Bool, hash: String) async throws -> SaveToGalleryOutcome {
+        if let pendingOutcome = retryPendingSavedIndex(hash: hash) {
+            return pendingOutcome
+        }
         if await stillExistsInGallery(hash: hash, isVideo: isVideo) {
             return .alreadyExists
         }
         let placeholder = try await photoSaver(fileURL, isVideo)
-        if let placeholder {
-            if let local = currentLocalLibrary() {
-                try local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
-            } else {
-                try resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
-            }
-        }
-        return .saved
+        return commitCreatedPlaceholder(placeholder, for: hash)
     }
 
     func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome {
+        if let pendingOutcome = retryPendingSavedIndex(hash: hash) {
+            return pendingOutcome
+        }
         if await stillExistsInGallery(hash: hash, isVideo: false) {
             return .alreadyExists
         }
-        if let placeholder = try await livePhotoSaver(stillImageURL, pairedVideoURL) {
-            if let local = currentLocalLibrary() {
-                try local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
-            } else {
-                try resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
-            }
-        }
-        return .saved
+        let placeholder = try await livePhotoSaver(stillImageURL, pairedVideoURL)
+        return commitCreatedPlaceholder(placeholder, for: hash)
     }
 
     private func stillExistsInGallery(hash: String, isVideo: Bool) async -> Bool {

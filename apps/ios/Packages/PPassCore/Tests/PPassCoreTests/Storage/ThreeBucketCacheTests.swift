@@ -387,4 +387,30 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: leftoverPart.path))
         XCTAssertTrue(cache.contains(bucket: .originals, key: "\(h2).jpg"))
     }
+
+    func testEvictForLowSpaceAllowedBucketsPreservesPreviewAndThumbBuckets() throws {
+        let tmp = TempDir()
+        let quota = ThreeBucketQuota(
+            totalBytes: 1_000,
+            thumb256Bytes: 350,
+            large1440Bytes: 250,
+            videoSegmentsBytes: 200,
+            originalsBytes: 200
+        )
+        let cache = ThreeBucketCache(cachesRoot: tmp.url, quota: quota, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        XCTAssertTrue(cache.write(bucket: .thumb256, key: "t1", data: Data(repeating: 1, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .large1440, key: "p1", data: Data(repeating: 2, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .videoSegments, key: "v1", data: Data(repeating: 3, count: 100)))
+        XCTAssertTrue(cache.write(bucket: .originals, key: "o1.jpg", data: Data(repeating: 4, count: 100)))
+
+        let reclaimed = cache.evictForLowSpace(
+            targetReclaimBytes: 350,
+            allowedBuckets: [.originals, .videoSegments]
+        )
+        XCTAssertEqual(reclaimed, 200, "限制回收桶时只能回收桶 4 与桶 3")
+        XCTAssertFalse(cache.contains(bucket: .originals, key: "o1.jpg"))
+        XCTAssertFalse(cache.contains(bucket: .videoSegments, key: "v1"))
+        XCTAssertTrue(cache.contains(bucket: .large1440, key: "p1"), "桶 2 预览绝不可被跨桶淘汰")
+        XCTAssertTrue(cache.contains(bucket: .thumb256, key: "t1"), "桶 1 缩略图绝不可被跨桶淘汰")
+    }
 }

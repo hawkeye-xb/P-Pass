@@ -30,7 +30,8 @@ struct MediaViewer: View {
         rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider(),
         livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing(),
         originals: (any OriginalAssetCoordinating)? = nil,
-        isOnline: Bool = true
+        isOnline: Bool = true,
+        state: ViewerState? = nil
     ) {
         self.session = session
         self.timeline = timeline
@@ -39,7 +40,7 @@ struct MediaViewer: View {
         self.livePhotoViewing = livePhotoViewing
         self.originals = originals
         self.isOnline = isOnline
-        _state = StateObject(wrappedValue: ViewerState(index: session.start))
+        _state = StateObject(wrappedValue: state ?? ViewerState(index: session.start, isOnline: isOnline))
     }
 
     private var current: TimelineItem { session.items[min(max(state.index, 0), session.items.count - 1)] }
@@ -84,6 +85,14 @@ struct MediaViewer: View {
                 if let sharedFile { LiveTimeline.discardShared(sharedFile) }
                 sharedFile = nil
             }) { url in ShareSheet(items: [url]) }
+            .onAppear {
+                if state.isOnline != isOnline {
+                    state.isOnline = isOnline
+                }
+            }
+            .onChange(of: isOnline) { nextOnline in
+                state.isOnline = nextOnline
+            }
             .onDisappear { work?.cancel() }
         }
     }
@@ -99,7 +108,6 @@ struct MediaViewer: View {
                     rangeLoopback: rangeLoopback,
                     livePhotoViewing: livePhotoViewing,
                     originals: originals,
-                    isOnline: isOnline,
                     onPageStateChanged: { updated in
                         pageStates[updated.hash] = updated
                     },
@@ -211,6 +219,10 @@ struct MediaViewer: View {
                 case .saved:
                     toast = L.s("saved_to_gallery")
                     Haptics.success()
+                case .savedPendingIndex:
+                    AppLog.log("viewer save: PhotoKit asset created, local index pending retry")
+                    toast = L.s("saved_to_gallery")
+                    Haptics.success()
                 }
             } catch let failure as OriginalAssetFailure {
                 AppLog.log("viewer save: coordinator failed: \(failure)")
@@ -245,6 +257,10 @@ struct MediaViewer: View {
             case .alreadyExists:
                 toast = L.s("already_in_gallery")
             case .saved:
+                toast = L.s("saved_to_gallery")
+                Haptics.success()
+            case .savedPendingIndex:
+                AppLog.log("viewer save: PhotoKit asset created, local index pending retry")
                 toast = L.s("saved_to_gallery")
                 Haptics.success()
             }
@@ -2408,7 +2424,11 @@ struct ZoomableImage: UIViewRepresentable {
 final class ViewerState: ObservableObject {
     @Published var index: Int
     @Published var zoomed = false
-    init(index: Int) { self.index = index }
+    @Published var isOnline: Bool
+    init(index: Int, isOnline: Bool = true) {
+        self.index = index
+        self.isOnline = isOnline
+    }
 }
 
 private struct PageSlot: View {
@@ -2419,7 +2439,6 @@ private struct PageSlot: View {
     let rangeLoopback: any VideoRangeLoopbackProviding
     let livePhotoViewing: any LivePhotoViewing
     let originals: (any OriginalAssetCoordinating)?
-    let isOnline: Bool
     let onPageStateChanged: (PageAssetState) -> Void
     let onShowToast: (String) -> Void
     let onShareOriginal: () -> Void
@@ -2432,7 +2451,7 @@ private struct PageSlot: View {
             livePhotoViewing: livePhotoViewing,
             originals: originals,
             active: state.index == index,
-            isOnline: isOnline,
+            isOnline: state.isOnline,
             onZoom: { if state.index == index { state.zoomed = $0 } },
             onPageStateChanged: onPageStateChanged,
             onShowToast: onShowToast,

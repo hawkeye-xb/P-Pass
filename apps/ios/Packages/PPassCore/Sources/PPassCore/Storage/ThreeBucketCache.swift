@@ -416,11 +416,11 @@ public final class ThreeBucketCache: @unchecked Sendable {
         lock.withLock { isProtectedUnlocked(key) }
     }
 
-    /// 显式触发低空间淘汰（按 桶 4 → 桶 3 → 桶 2 → 桶 1 顺序，至少腾出 `targetReclaimBytes` 字节；返回实际腾出字节数）。
+    /// 显式触发低空间淘汰（按 桶 4 → 桶 3 → 桶 2 → 桶 1 顺序，至少腾出 `targetReclaimBytes` 字节；可限缩只从指定桶回收，返回实际腾出字节数）。
     @discardableResult
-    public func evictForLowSpace(targetReclaimBytes: Int64) -> Int64 {
+    public func evictForLowSpace(targetReclaimBytes: Int64, allowedBuckets: Set<CacheBucket>? = nil) -> Int64 {
         lock.withLock {
-            evictLowSpaceUnlocked(targetReclaimBytes: targetReclaimBytes, excludingBucket: nil)
+            evictLowSpaceUnlocked(targetReclaimBytes: targetReclaimBytes, excludingBucket: nil, allowedBuckets: allowedBuckets)
         }
     }
 
@@ -551,13 +551,15 @@ public final class ThreeBucketCache: @unchecked Sendable {
     private func evictLowSpaceUnlocked(
         targetReclaimBytes: Int64,
         excludingBucket: CacheBucket?,
-        excludingKey: String? = nil
+        excludingKey: String? = nil,
+        allowedBuckets: Set<CacheBucket>? = nil
     ) -> Int64 {
         guard targetReclaimBytes > 0 else { return 0 }
         var reclaimed: Int64 = 0
         let fm = FileManager.default
         for bucket in CacheBucket.lowSpaceEvictionOrder {
             if bucket == excludingBucket { continue }
+            if let allowedBuckets, !allowedBuckets.contains(bucket) { continue }
             guard reclaimed < targetReclaimBytes else { break }
             for entry in sortedOldestFirst(bucketEntriesUnlocked(bucket)) {
                 guard reclaimed < targetReclaimBytes else { break }

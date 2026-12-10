@@ -68,7 +68,7 @@ enum BatchMediaActions {
                             outcome = try await media.saveToGallery(fileURL: url, isVideo: item.isVideo, hash: item.id)
                         }
                         switch outcome {
-                        case .saved: return .saved
+                        case .saved, .savedPendingIndex: return .saved
                         case .alreadyExists: return .alreadyExists
                         }
                     } catch is CancellationError {

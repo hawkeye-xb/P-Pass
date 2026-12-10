@@ -190,6 +190,14 @@ struct AlbumBucket: Identifiable, Equatable, Sendable {
 enum SaveToGalleryOutcome: Equatable, Sendable {
     case saved
     case alreadyExists
+    /// 相册资源已创建且保留了 `PHAsset.localIdentifier`，但本地索引写盘失败，等待无感补写索引（绝不再建重复相册资源）。
+    case savedPendingIndex(localIdentifier: String)
+}
+
+/// 时间线取回的视频原件句柄：区分需由协调器用后即删的临时导出与持久复用的视频缓存。
+struct FetchedVideoFile: Equatable, Sendable {
+    let url: URL
+    let isTemporary: Bool
 }
 
 /// 手机相册：授权、列表、范围与写回。
@@ -206,6 +214,8 @@ protocol MediaLibrary: AnyObject {
     func saveScope(_ selected: Set<String>, known: Set<String>, since: BackupSince) async throws
     func saveToGallery(fileURL: URL, isVideo: Bool, hash: String) async throws -> SaveToGalleryOutcome
     func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome
+    func retryPendingSavedIndex(hash: String) -> SaveToGalleryOutcome?
+    func clearPendingSavedIndices()
 }
 
 extension MediaLibrary {
@@ -223,6 +233,9 @@ extension MediaLibrary {
     func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome {
         try await saveToGallery(fileURL: stillImageURL, isVideo: false, hash: hash)
     }
+
+    func retryPendingSavedIndex(hash: String) -> SaveToGalleryOutcome? { nil }
+    func clearPendingSavedIndices() {}
 }
 
 /// #847: 视频 / 动图片段回环流式播放目标。
