@@ -16,12 +16,123 @@ enum FakeScenario: String, CaseIterable {
 }
 
 enum FakeBackend {
-    static func make(_ s: FakeScenario = .current) -> Backend {
+    static func make(_ s: FakeScenario = .current, entitlement: FakeEntitlementService = FakeEntitlementService()) -> Backend {
         let media = FakeMediaLibrary(scenario: s)
         return Backend(isDemo: true, timeline: FakeTimeline(scenario: s), live: FakeTimelineLive(), media: media,
                        pairing: FakePairing(scenario: s), engine: FakeEngine(scenario: s, media: media),
                        pairingRemovedNotice: FakePairingRemovedNotice(),
-                       reviewPrompt: FakeReviewPromptService())
+                       reviewPrompt: FakeReviewPromptService(),
+                       entitlement: entitlement)
+    }
+}
+
+@MainActor
+final class FakeEntitlementService: EntitlementService {
+    var state: EntitlementState {
+        didSet { notify() }
+    }
+    var products: [BuyoutProduct] {
+        didSet { notify() }
+    }
+    var ledgerSnapshot: TrialLedgerRecord {
+        didSet { notify() }
+    }
+    var lastError: String? {
+        didSet { notify() }
+    }
+    var hasCompletedStoreKitCheck: Bool {
+        didSet { notify() }
+    }
+
+    var startHandler: (() async -> Void)?
+    var refreshHandler: (() async -> Void)?
+    var reloadProductsHandler: (() async throws -> [BuyoutProduct])?
+    var purchaseHandler: ((String) async throws -> BuyoutPurchaseOutcome)?
+    var restoreHandler: (() async throws -> Void)?
+    var graceHandler: (() throws -> Void)?
+
+    private var observers: [@MainActor () -> Void] = []
+
+    nonisolated init(
+        state: EntitlementState = .notStarted,
+        products: [BuyoutProduct] = [],
+        ledgerSnapshot: TrialLedgerRecord = TrialLedgerRecord(),
+        lastError: String? = nil,
+        hasCompletedStoreKitCheck: Bool = true
+    ) {
+        self.state = state
+        self.products = products
+        self.ledgerSnapshot = ledgerSnapshot
+        self.lastError = lastError
+        self.hasCompletedStoreKitCheck = hasCompletedStoreKitCheck
+    }
+
+    func observe(_ onChange: @escaping @MainActor () -> Void) {
+        observers.append(onChange)
+    }
+
+    func notify() {
+        for observer in observers {
+            observer()
+        }
+    }
+
+    func start() async {
+        await startHandler?()
+        notify()
+    }
+
+    func refresh() async {
+        await refreshHandler?()
+        notify()
+    }
+
+    func reloadProducts() async throws -> [BuyoutProduct] {
+        if let reloadProductsHandler {
+            let loaded = try await reloadProductsHandler()
+            products = loaded
+            lastError = nil
+            return loaded
+        }
+        notify()
+        return products
+    }
+
+    func purchase(productId: String) async throws -> BuyoutPurchaseOutcome {
+        if let purchaseHandler {
+            let outcome = try await purchaseHandler(productId)
+            notify()
+            return outcome
+        }
+        return .userCancelled
+    }
+
+    func restorePurchases() async throws {
+        if let restoreHandler {
+            try await restoreHandler()
+            notify()
+            return
+        }
+        notify()
+    }
+
+    func activateOneTimeGrace() throws {
+        if let graceHandler {
+            try graceHandler()
+            notify()
+            return
+        }
+        guard case .expiredReadOnly(canExtendGrace: true) = state else {
+            if ledgerSnapshot.graceStartAtMs != nil {
+                throw TrialLedgerError.graceAlreadyUsed
+            }
+            throw TrialLedgerError.graceNotEligible
+        }
+        let now = max(ledgerSnapshot.lastObservedNowMs, 1_700_000_000_000)
+        var updated = ledgerSnapshot
+        updated.graceStartAtMs = now
+        ledgerSnapshot = updated
+        state = .grace(daysRemaining: 7)
     }
 }
 

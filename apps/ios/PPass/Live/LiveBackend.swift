@@ -53,6 +53,10 @@ final class LiveBackend: @unchecked Sendable {
     let mediaWatcher: MediaChangeWatcher
     let providerLeaseCoordinator: ProviderLeaseCoordinator
     let livePhotoBackfill: LivePhotoBackfillCoordinator
+    let entitlementAccess = EntitlementAccessBox()
+    let entitlementStore: EntitlementStore
+    let entitlementService: LiveEntitlementService
+    private let notificationCenter: LocalNotificationCenterPort
     private(set) var rejectedCleanup: RejectedPairingCleanup!
     fileprivate let photoSource: PhotoMediaSource
     private let sourceAlbumResolver: SourceAlbumResolver
@@ -260,9 +264,16 @@ final class LiveBackend: @unchecked Sendable {
     }
 
     /// 先取钥匙串身份再碰存储：首次解锁前抛 `IdentityStoreError.locked` 供 AppBoot 等待。
-    init(identityStore: IdentitySecretStore = KeychainIdentityStore()) throws {
+    @MainActor
+    init(
+        identityStore: IdentitySecretStore = KeychainIdentityStore(),
+        trialLedger: TrialKeychainLedger = TrialKeychainStore(),
+        storeKit: StoreKit2Client = LiveStoreKit2Client(),
+        notificationCenter: LocalNotificationCenterPort = LiveLocalNotificationCenter()
+    ) throws {
         let fm = FileManager.default
         let logger = self.logger
+        self.notificationCenter = notificationCenter
         root = try Self.resolveRoot(logger: logger)
         let dir = root.url
         let identity = try DeviceIdentity.load(root: dir, store: identityStore,
@@ -314,8 +325,25 @@ final class LiveBackend: @unchecked Sendable {
                 logger.log("onboarding: backfilled desktop=\(LogRedact.id(launchNode ?? "")) at init")
             }
         } catch { logger.log("onboarding: init backfill failed: \(error)") }
-        // 未配对时不向系统注册任何后台唤醒任务
-        scheduler = PlannedWakeScheduler(directory: dir, submitter: BGTaskSubmitter(), logger: logger, isPaired: { pairingStore.load() != nil })
+        let entitlementStore = EntitlementStore(
+            storageRoot: dir,
+            ledger: trialLedger,
+            storeKit: storeKit,
+            logger: logger
+        )
+        self.entitlementStore = entitlementStore
+        self.entitlementService = LiveEntitlementService(store: entitlementStore, logger: logger)
+        entitlementStore.primeFromLocalLedgerIfNeeded()
+        entitlementAccess.update(state: entitlementStore.state, hasCompletedStoreKitCheck: entitlementStore.hasCompletedStoreKitCheck)
+        let entitlementBox = self.entitlementAccess
+        // 未配对或试用到期只读时不向系统注册任何后台唤醒任务，同时保留唤醒计划以便宽限/买断后无缝恢复
+        scheduler = PlannedWakeScheduler(
+            directory: dir,
+            submitter: BGTaskSubmitter(),
+            logger: logger,
+            isPaired: { pairingStore.load() != nil },
+            allowsScheduling: { entitlementBox.canWriteAndCleanup }
+        )
         continuedBackup = ContinuedBackupController(
             logger: logger,
             formatCopy: { display in
@@ -428,8 +456,8 @@ final class LiveBackend: @unchecked Sendable {
                 return LivePhotoBackfillConditions(
                     paired: pairingRef.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false,
                     pausedByUser: controlStore.paused(),
-                    autoRuleEnabled: ruleStore.stored() ?? false,
-                    backgroundBackupEnabled: autoBackupPrefs.enabled(),
+                    autoRuleEnabled: (ruleStore.stored() ?? false) && entitlementBox.canWriteAndCleanup,
+                    backgroundBackupEnabled: autoBackupPrefs.enabled() && entitlementBox.canWriteAndCleanup,
                     isForeground: isForeground,
                     wifiOnly: settingsStore.wifiOnly(),
                     onUnmetered: !netState.isExpensive,
@@ -473,13 +501,14 @@ final class LiveBackend: @unchecked Sendable {
                     _ = await backfill.runIfAllowed(isForeground: window.isAppActive)
                 }
             },
-            onOrderConfirmed: { item in
+            onOrderConfirmed: { [entitlementService = self.entitlementService] item in
                 local.recordOrderConfirmed(
                     hash: item.primaryHash,
                     mediaId: item.mediaId,
                     sourceVersion: item.sourceVersion,
                     orderId: item.orderId
                 )
+                await entitlementService.recordConfirmedOrder(item)
                 _ = await backfill.handlePrimaryConfirmed(item)
             },
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
@@ -490,7 +519,11 @@ final class LiveBackend: @unchecked Sendable {
             },
             picked: picked,
             isForeground: { [window = self.window] in window.isAppActive },
-            autoRuleEnabled: { [rule = self.autoRule] in rule.stored() ?? false }
+            autoRuleEnabled: { [rule = self.autoRule] in rule.stored() ?? false },
+            writeAllowed: { entitlementBox.canWriteAndCleanup },
+            onPickedConfirmed: { [entitlementService = self.entitlementService] newlyTransferred in
+                await entitlementService.recordPickedConfirmed(newlyTransferred: newlyTransferred)
+            }
         )
         engineBox.engine = engine
         continuedBackup.setTarget(engine: engine, window: window, hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() })
@@ -592,6 +625,17 @@ final class LiveBackend: @unchecked Sendable {
             guard let self else { return }
             Task { await self.rejectedCleanup.handle(rejectedPairingId: id) }
         }
+        entitlementStore.onStateEvaluated = { [weak self] newState, storeKitVerified in
+            guard let self else { return }
+            let previous = self.entitlementAccess.snapshot()
+            self.entitlementAccess.update(state: newState, hasCompletedStoreKitCheck: storeKitVerified)
+            self.handleEntitlementEvaluated(
+                previousWritable: previous.state.canWriteAndCleanup,
+                previousStoreKitVerified: previous.hasCompletedStoreKitCheck,
+                newState: newState,
+                storeKitVerified: storeKitVerified
+            )
+        }
     }
 
     private func clearThumbnailMemoryCache() {
@@ -616,7 +660,16 @@ final class LiveBackend: @unchecked Sendable {
     }
 
     func backgroundTarget() -> BackgroundTarget {
-        BackgroundTarget(engine: engine, window: window, scheduler: scheduler, afterRun: { [weak self] in await self?.evaluateNotices() })
+        BackgroundTarget(
+            engine: engine,
+            window: window,
+            scheduler: scheduler,
+            beforeRun: { [weak self] in
+                guard let self else { return }
+                await self.entitlementStore.refresh()
+            },
+            afterRun: { [weak self] in await self?.evaluateNotices() }
+        )
     }
 
     // MARK: 素材文件夹
@@ -858,7 +911,9 @@ final class LiveBackend: @unchecked Sendable {
             localLibrary: localOriginals,
             media: media,
             folders: folders,
-            logger: logger
+            logger: logger,
+            canWriteAndCleanup: { [entitlementAccess] in entitlementAccess.canWriteAndCleanup },
+            onBatchFreedBytes: { [entitlementService] freed in entitlementService.recordFreedBytesAsync(freed) }
         )
         timelineLock.lock()
         safeCleanupService = safeCleanup
@@ -872,7 +927,8 @@ final class LiveBackend: @unchecked Sendable {
                        safeCleanup: safeCleanup,
                        rangeLoopback: rangeLoopback,
                        livePhotoViewing: LivePhotoViewBridge(),
-                       originals: coordinator)
+                       originals: coordinator,
+                       entitlement: entitlementService)
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
@@ -975,6 +1031,7 @@ final class LiveBackend: @unchecked Sendable {
 
     /// 严格前台路径申请 iOS 26+ 持续后台任务（纯后台静默唤醒恒被策略拒绝；iOS 16–25 自动回退 beginBackgroundTask）。
     func requestContinuedBackup(origin: ContinuedBackupOrigin) {
+        guard entitlementAccess.canWriteAndCleanup else { return }
         let view = latestViewBox.get()
         let summary = picked.summary()
         let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
@@ -1019,6 +1076,9 @@ final class LiveBackend: @unchecked Sendable {
             photoSource.invalidateScopeCache()
             await refreshMediaFacts()
         }
+        Task { @MainActor [entitlementStore] in
+            await entitlementStore.start()
+        }
     }
 
     func setActive(_ active: Bool) {
@@ -1032,12 +1092,17 @@ final class LiveBackend: @unchecked Sendable {
         if active { heartbeat.start(); timelineLive.session.start() } else { heartbeat.stop(); timelineLive.session.stop() }
         if active {
             invalidateMediaCaches()
-            scheduler.ensureScheduled()
-            scheduler.ensureShortScheduled()
             Task {
+                await entitlementStore.refresh()
+                if self.entitlementAccess.canWriteAndCleanup {
+                    self.scheduler.ensureScheduled()
+                    self.scheduler.ensureShortScheduled()
+                }
                 _ = await catchup.appDidBecomeActive()
                 await refreshMediaFacts()
-                _ = await livePhotoBackfill.runIfAllowed(isForeground: true)
+                if self.entitlementAccess.canWriteAndCleanup {
+                    _ = await livePhotoBackfill.runIfAllowed(isForeground: true)
+                }
             }
         }
     }
@@ -1094,7 +1159,7 @@ final class LiveBackend: @unchecked Sendable {
         await MainActor.run { backgroundRefreshOnMain() }
     }
 
-    /// 评估三类确定性失败通知；`assumeLostPairingId` 供被拒清理在删记录前发提示。
+    /// 评估四类确定性本地通知；`assumeLostPairingId` 供被拒清理在删记录前发提示。
     func evaluateNotices(assumeLostPairingId: String? = nil, useCachedAlbumsOnly: Bool = false) async {
         let record = pairingStore.load()
         let pairingId = record.map(\.pairingId).flatMap { $0.isEmpty ? nil : $0 }
@@ -1104,15 +1169,63 @@ final class LiveBackend: @unchecked Sendable {
             photoAccess: LiveMediaLibrary.map(level),
             existingAlbumIds: { _ in useCachedAlbumsOnly ? media.cachedExistingAlbumIds() : await media.existingAlbumIds() },
             logger: logger)
+        let backgroundRefresh = await Self.currentBackgroundRefresh()
+        let (entitlementState, storeKitVerified, noticeVersion) = entitlementAccess.snapshot()
         let facts = DefinitiveFacts(
             pairingId: pairingId,
             pairingLost: record?.lost == true || (assumeLostPairingId != nil && assumeLostPairingId == pairingId),
             mediaAccess: LiveMediaLibrary.tier(level),
             backgroundRequested: autoPrefs.requested(),
-            backgroundRefresh: await Self.currentBackgroundRefresh(),
+            backgroundRefresh: backgroundRefresh,
             autoRuleOn: autoRule.stored() ?? false,
-            hasUsableSource: hasUsableSource)
-        await FailureNotifier.evaluate(facts: facts, notifyEnabled: notifyPrefs.enabled(), store: noticeStore, logger: logger)
+            hasUsableSource: hasUsableSource,
+            trialExpiredCycle: storeKitVerified ? entitlementState.trialExpiredNoticeCycle : nil,
+            entitlementWritable: entitlementState.canWriteAndCleanup
+        )
+        await FailureNotifier.evaluate(
+            facts: facts,
+            notifyEnabled: notifyPrefs.enabled(),
+            store: noticeStore,
+            logger: logger,
+            center: notificationCenter,
+            entitlementVersion: noticeVersion,
+            currentEntitlementVersion: { [entitlementAccess] in entitlementAccess.noticeVersion }
+        )
+    }
+
+    @MainActor
+    private func handleEntitlementEvaluated(
+        previousWritable: Bool,
+        previousStoreKitVerified: Bool,
+        newState: EntitlementState,
+        storeKitVerified: Bool
+    ) {
+        if !newState.canWriteAndCleanup {
+            scheduler.cancelPendingRequests()
+            Task { [weak self] in
+                guard let self else { return }
+                await self.engine.suspendForReadOnlyEntitlement()
+                await self.livePhotoBackfill.cancelForUserStop()
+                await self.evaluateNotices(useCachedAlbumsOnly: true)
+                await self.refreshEngineState()
+            }
+        } else if !previousWritable && newState.canWriteAndCleanup {
+            scheduler.ensureScheduled()
+            scheduler.ensureShortScheduled()
+            Task { [weak self] in
+                guard let self else { return }
+                if self.autoRule.stored() == true && !self.control.paused() {
+                    _ = await self.engine.trigger(.appForeground)
+                    _ = await self.livePhotoBackfill.runIfAllowed(isForeground: self.window.isAppActive)
+                }
+                await self.evaluateNotices(useCachedAlbumsOnly: true)
+                await self.refreshEngineState()
+            }
+        } else if !previousStoreKitVerified && storeKitVerified {
+            Task { [weak self] in
+                await self?.evaluateNotices(useCachedAlbumsOnly: true)
+            }
+        }
     }
 }
 
@@ -1226,6 +1339,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func pauseOrResume() async {
         let view = await backend.engine.view
         if view.state == .paused {
+            guard backend.entitlementAccess.canWriteAndCleanup else { return }
             if await backend.engine.resume() {
                 backend.requestContinuedBackup(origin: .foregroundUserAction)
                 Task { _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive) }
@@ -1248,6 +1362,9 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         }
     }
     func setAutoBackup(_ on: Bool) throws {
+        if on, !backend.entitlementAccess.canWriteAndCleanup {
+            throw EntitlementGateError.readOnlyBlocked
+        }
         do {
             try backend.autoPrefs.setUserChoice(on)
             backend.logger.log("auto-backup prefs: saved on=\(on)")
@@ -1295,6 +1412,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func restoreSkipped() async throws {
+        guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
         _ = try await command("restoreSkipped") { try await backend.engine.restoreSkipped() }
     }
 
@@ -1366,6 +1484,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func wake() async {
+        guard backend.entitlementAccess.canWriteAndCleanup else { return }
         _ = await backend.engine.trigger(.scopeAdded)
         backend.invalidateMediaCaches()
         await backend.refreshMediaFacts()
@@ -1374,6 +1493,9 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     func autoRule() -> Bool { backend.autoRule.stored() ?? false }
     func setAutoRule(_ on: Bool) throws {
+        if on, !backend.entitlementAccess.canWriteAndCleanup {
+            throw EntitlementGateError.readOnlyBlocked
+        }
         try backend.autoRule.set(on)
         backend.logger.log("auto-rule: saved enabled=\(on)")
         if !on {
@@ -1382,6 +1504,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func sendAllowedPhotos() async -> Int {
+        guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
         let items = await Task.detached { PHAssetPayload.allowedImages() }.value
         guard backend.picked.addBatch(items) > 0 else { return 0 }
         let n = backend.picked.summary()?.total ?? 0
@@ -1394,6 +1517,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func pickedSummary() -> PickedBatchSummary? { backend.picked.summary() }
 
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int {
+        guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
         let added = backend.picked.addBatch(items)
         guard added > 0 else { return 0 }
         _ = await backend.engine.trigger(.pickedAdded)
@@ -1403,6 +1527,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func retryFailed() async throws {
+        guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
         let retried = try await command("retryFailed") { try await backend.engine.retryFailed() }
         if retried > 0 {
             backend.requestContinuedBackup(origin: .foregroundUserAction)
@@ -1414,9 +1539,11 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func folderSourceCount() -> Int { LiveBackend.activeFolderCount(records: backend.folders.allRecords()) }
     func folderSources() async -> [FolderSourceInfo] { await backend.folderSourceInfos() }
     func addFolderSource(at url: URL, displayName: String) async throws {
+        guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
         try await command("addFolderSource", refreshMedia: true) { try backend.addFolderSource(at: url, displayName: displayName) }
     }
     func reauthorizeFolderSource(id: String, at url: URL) async throws {
+        guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
         try await command("reauthorizeFolderSource", refreshMedia: true) { try backend.reauthorizeFolderSource(id: id, at: url) }
     }
     func removeFolderSource(id: String) throws {

@@ -6,6 +6,24 @@ struct HeroCard: View {
     @EnvironmentObject var app: AppModel
 
     var body: some View {
+        if let entitlementCard = HomeProjection.entitlementHeroCard(app.entitlementState) {
+            entitlementHeroSection(entitlementCard)
+        } else {
+            standardHeroSection
+        }
+    }
+
+    private func entitlementHeroSection(_ card: HomeProjection.EntitlementHeroCardProjection) -> some View {
+        EntitlementHeroSectionView(
+            card: card,
+            onRefreshEntitlement: { Task { await app.refreshEntitlement() } },
+            onPresentBuyout: { app.presentBuyout(trigger: .expiredBanner) },
+            onExtendGrace: { app.extendGraceFromHero() }
+        )
+    }
+
+    @ViewBuilder
+    private var standardHeroSection: some View {
         let triplet = app.triplet
         let render = HomeProjection.heroRender(app.access, triplet, countsReadable: app.facts.countsReadable, scopeSaved: !app.noAlbums,
                                                hasUsableSource: app.backupAvailability.hasUsableSource,
@@ -315,6 +333,43 @@ private extension View {
             })
         } else {
             self
+        }
+    }
+}
+
+struct EntitlementHeroSectionView: View {
+    let card: HomeProjection.EntitlementHeroCardProjection
+    let onRefreshEntitlement: () -> Void
+    let onPresentBuyout: () -> Void
+    let onExtendGrace: () -> Void
+
+    var body: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L.s(card.titleKey))
+                    .font(PPFont.cardTitle)
+                    .foregroundStyle(PPColor.waiting)
+                    .accessibilityIdentifier("entitlementHeroTitle")
+                Text(L.s(card.bodyKey))
+                    .font(PPFont.cardBody)
+                    .foregroundStyle(PPColor.ink60)
+                    .accessibilityIdentifier("entitlementHeroBody")
+                if card.isLedgerUnavailable {
+                    PPButton(title: L.s(card.primaryActionKey), action: onRefreshEntitlement)
+                        .accessibilityIdentifier("entitlementHeroRetryButton")
+                    PPButton(title: L.s("ios_buyout_hero_unlock_action"), kind: .quiet, action: onPresentBuyout)
+                        .accessibilityIdentifier("entitlementHeroUnlockButton")
+                } else {
+                    PPButton(title: L.s(card.primaryActionKey), action: onPresentBuyout)
+                        .accessibilityIdentifier("entitlementHeroUnlockButton")
+                    if let graceKey = card.secondaryGraceActionKey {
+                        PPButton(title: L.s(graceKey), kind: .quiet, action: onExtendGrace)
+                            .accessibilityIdentifier("entitlementHeroExtendGraceButton")
+                    }
+                }
+            }
+            .padding(.vertical, 6)
+            .ppTinted(HeroCard.surfaceBackground(card.surfaceTone))
         }
     }
 }

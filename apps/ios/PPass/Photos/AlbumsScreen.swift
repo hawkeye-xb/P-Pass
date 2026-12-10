@@ -374,7 +374,9 @@ struct AlbumDetailScreen: View {
                 SafeCleanupAlbumInlineBanner(
                     entryState: entryState,
                     onTapCleanup: {
-                        showCleanupSheet = true
+                        if app.requireWriteOrPresentBuyout() {
+                            showCleanupSheet = true
+                        }
                     },
                     onRetryCapability: {
                         app.refreshSafeCleanupSummary()

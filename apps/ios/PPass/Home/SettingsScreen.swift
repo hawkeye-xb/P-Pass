@@ -128,7 +128,9 @@ struct SettingsScreen: View {
         case .enabled(let estimatedBytes):
             Section {
                 Button {
-                    showCleanupSheet = true
+                    if app.requireWriteOrPresentBuyout() {
+                        showCleanupSheet = true
+                    }
                 } label: {
                     HStack(spacing: 12) {
                         Image(systemName: "sparkles")
@@ -257,7 +259,14 @@ struct SettingsScreen: View {
                     horizontalPadding: 0,
                     minHeight: nil
                 ) {
-                    entry.request(photos: { app.pickerRequested = true }, files: { showFilePicker = true })
+                    entry.request(
+                        photos: { app.requestPickPhotos() },
+                        files: {
+                            if app.requireWriteOrPresentBuyout() {
+                                showFilePicker = true
+                            }
+                        }
+                    )
                 }
                 .accessibilityIdentifier(entry.accessibilityID)
             }
@@ -343,6 +352,13 @@ struct SettingsScreen: View {
             Section {
                 ForEach(SettingsLayout.moreRows, id: \.self) { item in
                     switch item {
+                    case .buyout:
+                        Button {
+                            app.presentBuyout(trigger: .manual)
+                        } label: {
+                            BuyoutStatusRowView(state: app.entitlementState)
+                        }
+                        .accessibilityIdentifier("settingsBuyoutRow")
                     case .storage:
                         row(L.s("storage_computer"), value: "", route: .storage)
                     case .cache:

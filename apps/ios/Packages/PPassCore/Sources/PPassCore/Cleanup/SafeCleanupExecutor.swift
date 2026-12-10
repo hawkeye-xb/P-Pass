@@ -115,19 +115,22 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
     private let ledgerCommitter: SafeCleanupLedgerCommitting
     private let verifyBatchMax: Int
     private let deleteBatchMax: Int
+    private let onBatchCommitted: (@Sendable (Int64) -> Void)?
 
     public init(
         verifier: SafeCleanupCapabilityVerifying,
         deleter: SystemPhotoDeleting,
         ledgerCommitter: SafeCleanupLedgerCommitting,
         verifyBatchMax: Int = SafeCleanupProto.verifyBatchMax,
-        deleteBatchMax: Int = SafeCleanupProto.deleteBatchMax
+        deleteBatchMax: Int = SafeCleanupProto.deleteBatchMax,
+        onBatchCommitted: (@Sendable (Int64) -> Void)? = nil
     ) {
         self.verifier = verifier
         self.deleter = deleter
         self.ledgerCommitter = ledgerCommitter
         self.verifyBatchMax = max(1, min(SafeCleanupProto.verifyBatchMax, verifyBatchMax))
         self.deleteBatchMax = max(1, min(SafeCleanupProto.deleteBatchMax, deleteBatchMax))
+        self.onBatchCommitted = onBatchCommitted
     }
 
     /// 第一阶段：严格串行调用 `asset.verify_present` 实盘核验。任一失败或协议/配对/实况缺组件立即 Fail-Closed。
@@ -317,7 +320,11 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
                     }
                     committedBatches += 1
                     deletedCount += actuallyDeleted.count
-                    freedBytes += actuallyDeleted.reduce(0) { $0 + $1.estimatedBytes }
+                    let batchFreedBytes = actuallyDeleted.reduce(0) { $0 + $1.estimatedBytes }
+                    freedBytes += batchFreedBytes
+                    if batchFreedBytes > 0 {
+                        onBatchCommitted?(batchFreedBytes)
+                    }
                     if actuallyDeleted.contains(where: { !$0.locallyAvailable }) {
                         includesCloudOptimized = true
                     }

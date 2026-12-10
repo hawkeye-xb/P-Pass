@@ -307,7 +307,9 @@ struct PhotosScreen: View {
                             Spacer(minLength: 8)
                             if app.safeCleanupEntryState.isActionable, section.year > 0, section.month > 0 {
                                 Button {
-                                    cleanupMonthTarget = CleanupMonthTarget(title: section.title, year: section.year, month: section.month)
+                                    if app.requireWriteOrPresentBuyout() {
+                                        cleanupMonthTarget = CleanupMonthTarget(title: section.title, year: section.year, month: section.month)
+                                    }
                                 } label: {
                                     Text(L.s("ios_cleanup_entry_inline_action"))
                                         .font(PPFont.footnote)

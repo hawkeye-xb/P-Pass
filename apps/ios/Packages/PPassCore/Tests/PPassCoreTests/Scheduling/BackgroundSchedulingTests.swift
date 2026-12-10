@@ -824,6 +824,169 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(handle.progress.completedUnitCount, handle.progress.totalUnitCount)
         XCTAssertFalse(window.hasContinuedTask)
     }
+
+    private final class FakeScheduledTaskHandle: ScheduledBackgroundTaskHandle, @unchecked Sendable {
+        let expiration = Locked<(@Sendable () -> Void)?>(nil)
+        let completions = Locked<[Bool]>([])
+
+        func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {
+            expiration.set(handler)
+        }
+
+        func setTaskCompleted(success: Bool) {
+            completions.update { $0.append(success) }
+        }
+
+        func fireExpiration() {
+            expiration.get()?()
+        }
+    }
+
+    private final class LockedAsyncGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entered = false
+        private var released = false
+        private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+        private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+        func enterAndWait() async {
+            let shouldWait: Bool = lock.withLock {
+                entered = true
+                let waiters = enterWaiters
+                enterWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+                return !released
+            }
+            guard shouldWait else { return }
+            await withCheckedContinuation { cont in
+                let resumeNow: Bool = lock.withLock {
+                    if released { return true }
+                    releaseWaiters.append(cont)
+                    return false
+                }
+                if resumeNow { cont.resume() }
+            }
+        }
+
+        func waitUntilEntered() async {
+            let alreadyEntered: Bool = lock.withLock { entered }
+            if alreadyEntered { return }
+            await withCheckedContinuation { cont in
+                let resumeNow: Bool = lock.withLock {
+                    if entered { return true }
+                    enterWaiters.append(cont)
+                    return false
+                }
+                if resumeNow { cont.resume() }
+            }
+        }
+
+        func release() {
+            let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+                released = true
+                let w = releaseWaiters
+                releaseWaiters.removeAll()
+                return w
+            }
+            waiters.forEach { $0.resume() }
+        }
+    }
+
+    /// CodeRabbit #2（PRRT_kwDOTiNAK87Cg2jM）：短任务必须在 `beforeRun()` 异步刷新启动前先依据缓存门禁续挂下一次短唤醒；
+    /// 若 `beforeRun()` 刷新进入只读态，由 `cancelPendingRequests()` 撤销。
+    func testShortTaskSchedulesNextWakeBeforeBeforeRunCompletesAndCancelsWhenReadOnly() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        await rig.start()
+
+        let submitter = RecordingSubmitter()
+        let allowed = Locked(true)
+        let scheduler = PlannedWakeScheduler(
+            directory: dir.url,
+            submitter: submitter,
+            logger: NoopLogger(),
+            isPaired: { true },
+            allowsScheduling: { allowed.get() }
+        )
+
+        let gate = LockedAsyncGate()
+        let handle = FakeScheduledTaskHandle()
+        let afterRunCount = Locked(0)
+        let target = BackgroundTarget(
+            engine: rig.engine,
+            window: window,
+            scheduler: scheduler,
+            beforeRun: {
+                await gate.enterAndWait()
+                allowed.set(false)
+                scheduler.cancelPendingRequests()
+            },
+            afterRun: {
+                afterRunCount.update { $0 += 1 }
+            }
+        )
+
+        let work = PPassBackgroundTasks.handleShortTask(handle, logger: rig.logger, target: { target })
+        await gate.waitUntilEntered()
+        XCTAssertEqual(submitter.shorts.get().count, 1, "beforeRun 返回前必须已提交下一次短唤醒，避免挂起断链")
+        XCTAssertEqual(submitter.cancels.get(), 0)
+
+        gate.release()
+        await work?.value
+        XCTAssertEqual(submitter.cancels.get(), 1, "刷新转只读后必须撤销待执行后台请求")
+        XCTAssertEqual(afterRunCount.get(), 1)
+        XCTAssertEqual(handle.completions.get().count, 1)
+    }
+
+    /// CodeRabbit #1（PRRT_kwDOTiNAK87Cg2jD）：short / long / nightly 三类后台任务在 `beforeRun()` 期间被系统取消后，
+    /// 绝不启动 `BackgroundRun` 重开执行窗口或触达 `afterRun()`。
+    func testBackgroundTasksDoNotStartBackgroundRunWhenCancelledDuringBeforeRun() async throws {
+        enum Kind: CaseIterable { case short, long, nightly }
+
+        for kind in Kind.allCases {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)-\(kind)", directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            await rig.start()
+
+            let submitter = RecordingSubmitter()
+            let scheduler = PlannedWakeScheduler(directory: dir.url, submitter: submitter, logger: NoopLogger(), isPaired: { true })
+            let gate = LockedAsyncGate()
+            let handle = FakeScheduledTaskHandle()
+            let afterRunCount = Locked(0)
+            let target = BackgroundTarget(
+                engine: rig.engine,
+                window: window,
+                scheduler: scheduler,
+                beforeRun: { await gate.enterAndWait() },
+                afterRun: { afterRunCount.update { $0 += 1 } }
+            )
+
+            let work: Task<Void, Never>?
+            switch kind {
+            case .short:
+                work = PPassBackgroundTasks.handleShortTask(handle, logger: rig.logger, target: { target })
+            case .long:
+                work = PPassBackgroundTasks.handleLongTask(handle, logger: rig.logger, target: { target })
+            case .nightly:
+                work = PPassBackgroundTasks.handleNightlyTask(handle, logger: rig.logger, target: { target })
+            }
+
+            await gate.waitUntilEntered()
+            handle.fireExpiration()
+            await eventually("\(kind) expiration completed") { handle.completions.get().count == 1 }
+
+            gate.release()
+            await work?.value
+
+            XCTAssertEqual(rig.delivery.requests.get().count, 0, "\(kind) 在 beforeRun 期间已取消时绝不能启动 BackgroundRun")
+            XCTAssertEqual(afterRunCount.get(), 0, "\(kind) 取消后绝不能执行 afterRun")
+            XCTAssertFalse(window.hasExecutionTime, "\(kind) 取消后绝不能重开执行窗口")
+            XCTAssertEqual(handle.completions.get().count, 1)
+        }
+    }
 }
 #endif
 

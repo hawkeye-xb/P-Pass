@@ -719,6 +719,41 @@ extension OriginalAssetCoordinating {
     }
 }
 
+@MainActor
+protocol EntitlementService: AnyObject {
+    var state: EntitlementState { get }
+    var products: [BuyoutProduct] { get }
+    var ledgerSnapshot: TrialLedgerRecord { get }
+    var lastError: String? { get }
+    var hasCompletedStoreKitCheck: Bool { get }
+    func observe(_ onChange: @escaping @MainActor () -> Void)
+    func start() async
+    func refresh() async
+    func reloadProducts() async throws -> [BuyoutProduct]
+    func purchase(productId: String) async throws -> BuyoutPurchaseOutcome
+    func restorePurchases() async throws
+    func activateOneTimeGrace() throws
+}
+
+@MainActor
+final class NoopEntitlementService: EntitlementService {
+    var state: EntitlementState = .notStarted
+    var products: [BuyoutProduct] = []
+    var ledgerSnapshot = TrialLedgerRecord()
+    var lastError: String? = nil
+    var hasCompletedStoreKitCheck = false
+
+    nonisolated init() {}
+
+    func observe(_ onChange: @escaping @MainActor () -> Void) {}
+    func start() async {}
+    func refresh() async {}
+    func reloadProducts() async throws -> [BuyoutProduct] { [] }
+    func purchase(productId: String) async throws -> BuyoutPurchaseOutcome { .userCancelled }
+    func restorePurchases() async throws {}
+    func activateOneTimeGrace() throws { throw TrialLedgerError.graceNotEligible }
+}
+
 struct Backend {
     let isDemo: Bool
     let timeline: TimelineSource
@@ -734,6 +769,7 @@ struct Backend {
     var rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider()
     var livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
     var originals: (any OriginalAssetCoordinating)? = nil
+    var entitlement: (any EntitlementService)? = nil
 }
 
 enum PairCode {

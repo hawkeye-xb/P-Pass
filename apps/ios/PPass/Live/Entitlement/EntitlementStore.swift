@@ -27,6 +27,50 @@ private final class UpdatesTaskHandle: @unchecked Sendable {
     }
 }
 
+/// 线程安全的权限状态读取盒子：供非 `@MainActor` 后端组件查询实时只读门禁与单调通知评估代次，由 `EntitlementStore` 单向同步写入。
+final class EntitlementAccessBox: @unchecked Sendable {
+    private struct NoticeProjection: Equatable {
+        let writable: Bool
+        let expiredCycle: String?
+
+        init(state: EntitlementState, hasCompletedStoreKitCheck: Bool) {
+            self.writable = state.canWriteAndCleanup
+            self.expiredCycle = hasCompletedStoreKitCheck ? state.trialExpiredNoticeCycle : nil
+        }
+    }
+
+    private let lock = NSLock()
+    private var _state: EntitlementState = .notStarted
+    private var _hasCompletedStoreKitCheck = false
+    private var _noticeVersion: UInt64 = 0
+
+    var canWriteAndCleanup: Bool {
+        lock.withLock { _state.canWriteAndCleanup }
+    }
+
+    var noticeVersion: UInt64 {
+        lock.withLock { _noticeVersion }
+    }
+
+    func snapshot() -> (state: EntitlementState, hasCompletedStoreKitCheck: Bool, noticeVersion: UInt64) {
+        lock.withLock { (_state, _hasCompletedStoreKitCheck, _noticeVersion) }
+    }
+
+    @discardableResult
+    func update(state: EntitlementState, hasCompletedStoreKitCheck: Bool) -> UInt64 {
+        lock.withLock {
+            let previous = NoticeProjection(state: _state, hasCompletedStoreKitCheck: _hasCompletedStoreKitCheck)
+            let updated = NoticeProjection(state: state, hasCompletedStoreKitCheck: hasCompletedStoreKitCheck)
+            if previous != updated {
+                _noticeVersion &+= 1
+            }
+            _state = state
+            _hasCompletedStoreKitCheck = hasCompletedStoreKitCheck
+            return _noticeVersion
+        }
+    }
+}
+
 /// iOS 买断与 30+7 试用状态单一真相源：统一聚合 Keychain 账本、StoreKit 2 与老用户检测。
 @MainActor
 final class EntitlementStore: ObservableObject {
@@ -34,6 +78,10 @@ final class EntitlementStore: ObservableObject {
     @Published private(set) var products: [BuyoutProduct] = []
     @Published private(set) var ledgerSnapshot: TrialLedgerRecord = TrialLedgerRecord()
     @Published private(set) var lastError: String?
+    @Published private(set) var hasCompletedStoreKitCheck = false
+
+    var onStateEvaluated: (@MainActor (EntitlementState, Bool) -> Void)?
+    private var changeObservers: [@MainActor () -> Void] = []
 
     var canWriteAndCleanup: Bool {
         state.canWriteAndCleanup
@@ -113,9 +161,35 @@ final class EntitlementStore: ObservableObject {
         do {
             let loaded = try await storeKit.loadProducts()
             products = loaded
+            notifyObservers()
         } catch {
             logger.log("entitlement: failed to load products: \(error)")
             lastError = String(describing: error)
+            notifyObservers()
+        }
+    }
+
+    func observe(_ onChange: @escaping @MainActor () -> Void) {
+        changeObservers.append(onChange)
+    }
+
+    /// 启动早期的同步本地 Keychain 预热（仅读本地账本，不标记 StoreKit 已核验；Keychain 失败保持 fail-closed `.ledgerUnavailable`）。
+    func primeFromLocalLedgerIfNeeded() {
+        let now = max(0, nowMs())
+        do {
+            try ensureLedgerLoaded(nowMs: now)
+            lastError = nil
+            let evaluated = EntitlementEvaluator.evaluate(
+                ledger: ledgerSnapshot,
+                purchases: latestPurchases,
+                nowMs: now,
+                firstPaidBuildNumber: firstPaidBuildNumber
+            )
+            applyEvaluatedState(evaluated, storeKitVerified: hasCompletedStoreKitCheck)
+        } catch {
+            logger.log("entitlement: prime ledger load failed: \(error)")
+            lastError = String(describing: error)
+            applyEvaluatedState(.ledgerUnavailable, storeKitVerified: hasCompletedStoreKitCheck)
         }
     }
 
@@ -130,6 +204,7 @@ final class EntitlementStore: ObservableObject {
         let loaded = try await storeKit.loadProducts()
         products = loaded
         lastError = nil
+        notifyObservers()
         return loaded
     }
 
@@ -189,12 +264,13 @@ final class EntitlementStore: ObservableObject {
             }
 
             lastError = ledgerErrorMessage
-            state = EntitlementEvaluator.evaluate(
+            let evaluated = EntitlementEvaluator.evaluate(
                 ledger: ledgerSnapshot,
                 purchases: latestPurchases,
                 nowMs: postAwaitNow,
                 firstPaidBuildNumber: firstPaidBuildNumber
             )
+            applyEvaluatedState(evaluated, storeKitVerified: true)
             return
         }
 
@@ -207,9 +283,9 @@ final class EntitlementStore: ObservableObject {
         )
         lastError = ledgerErrorMessage
         if case .unlocked = storeKitOnlyState {
-            state = storeKitOnlyState
+            applyEvaluatedState(storeKitOnlyState, storeKitVerified: true)
         } else {
-            state = .ledgerUnavailable
+            applyEvaluatedState(.ledgerUnavailable, storeKitVerified: true)
         }
     }
 
@@ -287,12 +363,13 @@ final class EntitlementStore: ObservableObject {
         }
         latestPurchases = snapshot
         lastError = nil
-        state = EntitlementEvaluator.evaluate(
+        let evaluated = EntitlementEvaluator.evaluate(
             ledger: ledgerSnapshot,
             purchases: latestPurchases,
             nowMs: now,
             firstPaidBuildNumber: firstPaidBuildNumber
         )
+        applyEvaluatedState(evaluated, storeKitVerified: true)
     }
 
     private func persistLedgerProgressIfNeeded(originalVersion: Int64?, nowMs: Int64) throws {
@@ -334,11 +411,110 @@ final class EntitlementStore: ObservableObject {
         }
         ledgerSnapshot = updated
         lastError = nil
-        state = EntitlementEvaluator.evaluate(
+        let evaluated = EntitlementEvaluator.evaluate(
             ledger: updated,
             purchases: latestPurchases,
             nowMs: nowMs,
             firstPaidBuildNumber: firstPaidBuildNumber
         )
+        applyEvaluatedState(evaluated, storeKitVerified: hasCompletedStoreKitCheck)
+    }
+
+    private func applyEvaluatedState(_ newState: EntitlementState, storeKitVerified: Bool) {
+        if storeKitVerified {
+            hasCompletedStoreKitCheck = true
+        }
+        state = newState
+        onStateEvaluated?(newState, hasCompletedStoreKitCheck)
+        notifyObservers()
+    }
+
+    private func notifyObservers() {
+        for observer in changeObservers {
+            observer()
+        }
+    }
+}
+
+/// 实装权益端口适配：衔接 `@MainActor EntitlementStore` 与跨层端口/统计记账，记账失败只记日志不拖垮已成功的备份或删除。
+@MainActor
+final class LiveEntitlementService: EntitlementService {
+    private let store: EntitlementStore
+    private let logger: CoreLogger
+
+    init(store: EntitlementStore, logger: CoreLogger = NoopLogger()) {
+        self.store = store
+        self.logger = logger
+    }
+
+    var state: EntitlementState { store.state }
+    var products: [BuyoutProduct] { store.products }
+    var ledgerSnapshot: TrialLedgerRecord { store.ledgerSnapshot }
+    var lastError: String? { store.lastError }
+    var hasCompletedStoreKitCheck: Bool { store.hasCompletedStoreKitCheck }
+
+    func observe(_ onChange: @escaping @MainActor () -> Void) {
+        store.observe(onChange)
+    }
+
+    func start() async {
+        await store.start()
+    }
+
+    func refresh() async {
+        await store.refresh()
+    }
+
+    func reloadProducts() async throws -> [BuyoutProduct] {
+        try await store.loadProducts()
+    }
+
+    func purchase(productId: String) async throws -> BuyoutPurchaseOutcome {
+        try await store.purchase(productId: productId)
+    }
+
+    func restorePurchases() async throws {
+        try await store.restorePurchases()
+    }
+
+    func activateOneTimeGrace() throws {
+        try store.activateOneTimeGrace()
+    }
+
+    func recordBackupSuccessSafely(count: Int64) {
+        guard count > 0 else { return }
+        do {
+            try store.recordBackupSuccess(count: count)
+        } catch {
+            logger.log("entitlement: recordBackupSuccess failed (\(error))")
+        }
+    }
+
+    nonisolated func recordConfirmedOrder(_ item: ConfirmedPrimaryItem) async {
+        guard !item.alreadyOnDesktop else { return }
+        await recordBackupSuccessSafely(count: 1)
+    }
+
+    nonisolated func recordPickedConfirmed(newlyTransferred: Bool) async {
+        guard newlyTransferred else { return }
+        await recordBackupSuccessSafely(count: 1)
+    }
+
+    nonisolated func recordBackupSuccessAsync(count: Int64) {
+        guard count > 0 else { return }
+        Task { @MainActor [weak self] in
+            self?.recordBackupSuccessSafely(count: count)
+        }
+    }
+
+    nonisolated func recordFreedBytesAsync(_ bytes: Int64) {
+        guard bytes > 0 else { return }
+        Task { @MainActor [store, logger] in
+            do {
+                try store.recordFreedBytes(bytes)
+            } catch {
+                logger.log("entitlement: recordFreedBytes failed (\(error))")
+            }
+        }
     }
 }

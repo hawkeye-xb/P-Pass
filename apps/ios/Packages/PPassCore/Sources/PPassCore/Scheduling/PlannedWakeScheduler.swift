@@ -19,16 +19,19 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
     private let logger: CoreLogger
     private let now: @Sendable () -> Date
     private let isPaired: @Sendable () -> Bool
+    private let allowsScheduling: @Sendable () -> Bool
     private let lock = NSLock()
 
-    /// [isPaired] 为 false 时不向系统提交任何后台任务，避免未配对时白白唤醒 App。
+    /// [isPaired] 或 [allowsScheduling] 为 false 时不向系统提交任何后台任务，同时保留磁盘唤醒计划以便解锁/宽限后无缝恢复。
     public init(directory: URL, submitter: BackgroundTaskSubmitter, logger: CoreLogger, now: @escaping @Sendable () -> Date = { Date() },
-                isPaired: @escaping @Sendable () -> Bool = { true }) {
+                isPaired: @escaping @Sendable () -> Bool = { true },
+                allowsScheduling: @escaping @Sendable () -> Bool = { true }) {
         url = directory.appendingPathComponent(Self.fileName)
         self.submitter = submitter
         self.logger = logger
         self.now = now
         self.isPaired = isPaired
+        self.allowsScheduling = allowsScheduling
     }
 
     public var plan: BackgroundWakePlan {
@@ -47,8 +50,8 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
     }
 
     private func resubmit(_ p: BackgroundWakePlan) {
-        guard isPaired() else {
-            logger.log("background wakes: not paired; not submitting")
+        guard isPaired(), allowsScheduling() else {
+            logger.log("background wakes: suppressed (paired=\(isPaired()), schedulingAllowed=\(allowsScheduling()))")
             return
         }
         let at = now()
@@ -63,8 +66,8 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
     }
 
     private func resubmitNightly(_ p: BackgroundWakePlan, at: Date) {
-        guard isPaired() else {
-            logger.log("background wakes: not paired; not submitting nightly")
+        guard isPaired(), allowsScheduling() else {
+            logger.log("background wakes: nightly suppressed (paired=\(isPaired()), schedulingAllowed=\(allowsScheduling()))")
             return
         }
         guard let spec = BackgroundWakePlanner.nightlySpec(p, now: at) else {
@@ -83,15 +86,20 @@ public final class PlannedWakeScheduler: WakeScheduler, @unchecked Sendable {
         resubmit(plan)
     }
 
-    /// 确保挂着一条短任务请求（earliestBeginDate = `shortTaskEarliest` 之后）。启动、回前台、进后台、被叫醒时都调；未配对时不挂。
+    /// 确保挂着一条短任务请求（earliestBeginDate = `shortTaskEarliest` 之后）。启动、回前台、进后台、被叫醒时都调；未配对或只读门禁时不挂。
     public func ensureShortScheduled() {
-        guard isPaired() else {
-            logger.log("short task: not paired; not submitting")
+        guard isPaired(), allowsScheduling() else {
+            logger.log("short task: suppressed (paired=\(isPaired()), schedulingAllowed=\(allowsScheduling()))")
             return
         }
         do { try submitter.submitShort(earliestBeginDate: now().addingTimeInterval(BackgroundWakePlanner.shortTaskEarliest)) } catch {
             logger.log("short task: submit failed: \(error)")
         }
+    }
+
+    /// 取消系统待执行的后台任务请求，但保留磁盘唤醒计划，供试用到期开启宽限或买断解锁后原样恢复。
+    public func cancelPendingRequests() {
+        submitter.cancelAll()
     }
 
     /// 系统按 [reason] 叫醒、这一轮跑完之后调：计划往前走一步并重新挂。

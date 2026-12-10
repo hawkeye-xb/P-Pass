@@ -31,7 +31,9 @@ struct BucketScreen: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
-                        showingAddPicker = true
+                        if app.requireWriteOrPresentBuyout() {
+                            showingAddPicker = true
+                        }
                     } label: {
                         Image(systemName: "folder.badge.plus")
                     }
@@ -308,7 +310,9 @@ struct BucketScreen: View {
             .accessibilityValue(L.s(on ? "source_selected" : "source_unselected"))
 
             if needsAuth {
-                Button(L.s("folder_sources_reauth")) { reauthTarget = source }
+                Button(L.s("folder_sources_reauth")) {
+                    if app.requireWriteOrPresentBuyout() { reauthTarget = source }
+                }
                     .font(PPFont.sans(13, .bold, relativeTo: .footnote))
                     .foregroundStyle(PPColor.act)
                     .padding(.horizontal, 12)
@@ -324,7 +328,9 @@ struct BucketScreen: View {
 
             Menu {
                 if needsAuth {
-                    Button(L.s("folder_sources_reauth")) { reauthTarget = source }
+                    Button(L.s("folder_sources_reauth")) {
+                        if app.requireWriteOrPresentBuyout() { reauthTarget = source }
+                    }
                         .accessibilityIdentifier("folderSourceReauth")
                 }
                 Button(L.s("folder_sources_remove"), role: .destructive) { removeTarget = source }
@@ -346,6 +352,7 @@ struct BucketScreen: View {
     }
 
     private func addFolder(_ url: URL) async {
+        guard app.requireWriteOrPresentBuyout() else { return }
         let before = Set(folders.map(\.id))
         _ = await runFolder("folder-add", failureKey: "folder_sources_add_failed", operation: {
             try await app.backend.engine.addFolderSource(at: url, displayName: url.lastPathComponent)
@@ -357,6 +364,7 @@ struct BucketScreen: View {
     }
 
     private func reauthorize(_ target: FolderSourceInfo, at url: URL) async {
+        guard app.requireWriteOrPresentBuyout() else { return }
         _ = await runFolder("folder-reauth", failureKey: "folder_sources_reauth_failed") {
             try await app.backend.engine.reauthorizeFolderSource(id: target.id, at: url)
         }
@@ -378,6 +386,9 @@ struct BucketScreen: View {
         do {
             try await operation()
             AppLog.log("\(what): ok")
+        } catch EntitlementGateError.readOnlyBlocked {
+            app.presentBuyout(trigger: .expiredGate)
+            return false
         } catch {
             AppLog.log("\(what): failed: \(error)")
             app.notice = UserNotice(message: L.s(failureKey))

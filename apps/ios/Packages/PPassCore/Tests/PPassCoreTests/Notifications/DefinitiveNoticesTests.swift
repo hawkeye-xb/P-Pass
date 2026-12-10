@@ -6,9 +6,10 @@ import XCTest
 final class DefinitiveNoticesTests: XCTestCase {
     private func facts(pairingId: String? = "e1", lost: Bool = false, media: MediaAccessTier = .full,
                        requested: Bool = true, refresh: BackgroundRefreshAvailability = .available,
-                       hasUsableSource: Bool = false) -> DefinitiveFacts {
+                       hasUsableSource: Bool = false, trialExpiredCycle: String? = nil, entitlementWritable: Bool = true) -> DefinitiveFacts {
         DefinitiveFacts(pairingId: pairingId, pairingLost: lost, mediaAccess: media, backgroundRequested: requested,
-                        backgroundRefresh: refresh, hasUsableSource: hasUsableSource)
+                        backgroundRefresh: refresh, hasUsableSource: hasUsableSource,
+                        trialExpiredCycle: trialExpiredCycle, entitlementWritable: entitlementWritable)
     }
 
     private func decide(_ prev: DefinitiveNoticeState, _ f: DefinitiveFacts, deliverable: Bool = true) -> DefinitiveDecision {
@@ -17,8 +18,9 @@ final class DefinitiveNoticesTests: XCTestCase {
 
     // MARK: 触发集合
 
-    func testOnlyTheThreeDefinitiveEventsExist() {
-        XCTAssertEqual(Set(NoticeEvent.allCases), [.pairingLost, .mediaAccessRevoked, .backgroundStopped])
+    func testDefinitiveEventsSetAndIdentifiers() {
+        XCTAssertEqual(Set(NoticeEvent.allCases), [.pairingLost, .mediaAccessRevoked, .backgroundStopped, .trialExpired])
+        XCTAssertEqual(NoticeEvent.trialExpired.notificationIdentifier, "ppass.notice.trialExpired")
     }
 
     // MARK: 配对失效（去重键 = pairingId）
@@ -209,5 +211,86 @@ final class DefinitiveNoticesTests: XCTestCase {
         let blocker = tmp.url.appendingPathComponent("blocked")
         try! Data().write(to: blocker)
         XCTAssertThrowsError(try DefinitiveNoticeStore(directory: blocker).save(DefinitiveNoticeState()))
+    }
+
+    // MARK: 试用到期（每轮最多投递一次、宽限/买断自动撤回、旧 JSON 向后兼容）
+
+    func testTrialExpiredPostsOncePerCycleCancelsOnGraceOrUnlockAndDoesNotBackfillWhenUndeliverable() throws {
+        // 1. 基础试用到期：首次投递 1 条，重复刷新不再重发
+        let baseExpired = facts(trialExpiredCycle: "base", entitlementWritable: false)
+        let d1 = decide(DefinitiveNoticeState(), baseExpired, deliverable: true)
+        XCTAssertEqual(d1.post, [.trialExpired])
+        XCTAssertTrue(d1.cancel.isEmpty)
+        XCTAssertTrue(d1.next.trialExpiredNoticeActive)
+        XCTAssertEqual(d1.next.notifiedTrialExpiredCycles, ["base"])
+
+        let d2 = decide(d1.next, baseExpired, deliverable: true)
+        XCTAssertTrue(d2.post.isEmpty, "同一到期周期反复刷新绝不重发")
+        XCTAssertTrue(d2.next.trialExpiredNoticeActive)
+
+        // 2. 开启 7 天宽限后恢复可写：立即撤回通知，且保留已发周期键
+        let graceActive = facts(trialExpiredCycle: nil, entitlementWritable: true)
+        let d3 = decide(d2.next, graceActive, deliverable: true)
+        XCTAssertTrue(d3.post.isEmpty)
+        XCTAssertEqual(d3.cancel, [.trialExpired])
+        XCTAssertFalse(d3.next.trialExpiredNoticeActive)
+        XCTAssertEqual(d3.next.notifiedTrialExpiredCycles, ["base"])
+
+        // 3. 宽限期再次到期：进入 grace 周期只投递 1 次；买断解锁立即撤回
+        let graceExpired = facts(trialExpiredCycle: "grace", entitlementWritable: false)
+        let d4 = decide(d3.next, graceExpired, deliverable: true)
+        XCTAssertEqual(d4.post, [.trialExpired])
+        XCTAssertEqual(d4.next.notifiedTrialExpiredCycles, ["base", "grace"])
+        let d5 = decide(d4.next, graceExpired, deliverable: true)
+        XCTAssertTrue(d5.post.isEmpty)
+        let unlocked = decide(d5.next, facts(trialExpiredCycle: nil, entitlementWritable: true), deliverable: true)
+        XCTAssertEqual(unlocked.cancel, [.trialExpired])
+        XCTAssertFalse(unlocked.next.trialExpiredNoticeActive)
+
+        // 4. 权限关闭或开关关闭时：记录周期但不投递，之后打开也不补发
+        let blocked = decide(DefinitiveNoticeState(), baseExpired, deliverable: false)
+        XCTAssertTrue(blocked.post.isEmpty)
+        XCTAssertEqual(blocked.undeliverable, [.trialExpired])
+        XCTAssertEqual(blocked.next.notifiedTrialExpiredCycles, ["base"])
+        XCTAssertFalse(blocked.next.trialExpiredNoticeActive)
+        let openedLater = decide(blocked.next, baseExpired, deliverable: true)
+        XCTAssertTrue(openedLater.post.isEmpty, "未获授权期间错过的周期之后不得补发")
+
+        // 5. 旧版落盘 JSON 缺少新字段时必须平滑解码不丢原有基线
+        let tmp = TempDir()
+        tmp.write(DefinitiveNoticeStore.fileName, #"{"notifiedLostPairingId":"e9","lastMediaAccess":"partial","lastBackgroundRefreshAvailable":false}"#)
+        let logger = RecordingLogger()
+        let decoded = DefinitiveNoticeStore(directory: tmp.url, logger: logger).load()
+        XCTAssertTrue(logger.lines.isEmpty, "兼容解码旧版 definitive_notices.json 不得记损坏日志")
+        XCTAssertEqual(decoded.notifiedLostPairingId, "e9")
+        XCTAssertEqual(decoded.lastMediaAccess, "partial")
+        XCTAssertEqual(decoded.lastBackgroundRefreshAvailable, false)
+        XCTAssertTrue(decoded.notifiedTrialExpiredCycles.isEmpty)
+        XCTAssertFalse(decoded.trialExpiredNoticeActive)
+    }
+
+    /// CodeRabbit #7（Core 门禁）：`evaluateIfCurrent` 在快照代次已过期（`isCurrent() == false`）时直接丢弃且绝不改写磁盘状态。
+    func testEvaluateIfCurrentDropsStaleEvaluationWithoutPersistingState() throws {
+        let tmp = TempDir()
+        let store = DefinitiveNoticeStore(directory: tmp.url)
+        let staleFacts = facts(trialExpiredCycle: "base", entitlementWritable: false)
+
+        let dropped = try DefinitiveEventMonitor.evaluateIfCurrent(
+            store: store,
+            facts: staleFacts,
+            deliverable: true,
+            isCurrent: { false }
+        )
+        XCTAssertNil(dropped, "过期代次评估必须被直接丢弃")
+        XCTAssertEqual(store.load(), DefinitiveNoticeState(), "过期评估绝不能落盘周期或置位 active 标志")
+
+        let current = try DefinitiveEventMonitor.evaluateIfCurrent(
+            store: store,
+            facts: staleFacts,
+            deliverable: true,
+            isCurrent: { true }
+        )
+        XCTAssertEqual(current?.post, [.trialExpired])
+        XCTAssertEqual(store.load().notifiedTrialExpiredCycles, ["base"])
     }
 }
