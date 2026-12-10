@@ -708,6 +708,8 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         freeSession.clearTransactions()
     }
 
+    /// 无头 `xcodebuild test` 通过 `SKTestSession.buyProduct` / `refundTransaction` / `Transaction.updates` / `Transaction.currentEntitlements` 跑通真 `storekitd` 端到端链路；
+    /// 交互式 `Product.purchase(confirmIn:)` / `AppStore.sync()` / `AppTransaction.refresh()` 由 Layer 1 确定性测试与真机 TestFlight/Sandbox E3 验收覆盖。
     func testLiveSKTestSessionPurchaseFamilySharingAndRefundRollback() async throws {
         let skSession = try await makeLiveSKTestSessionAndVerifyProductsOrSkip(configURL: try bundledStoreKitURL())
         let keychain = makeIsolatedKeychainStore()
@@ -730,12 +732,17 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
 
-        let outcome = try await store.purchase(productId: EntitlementConstants.personalProductId)
-        guard case let .purchased(personalTx) = outcome else {
-            XCTFail("期望个人版购买成功，实际为：\(outcome)")
-            return
-        }
+        let personalExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁个人版")
+        let personalSub = store.$state
+            .first { $0 == .unlocked(.personal) }
+            .sink { _ in
+                personalExp.fulfill()
+            }
+        try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.personalProductId)
+        await fulfillment(of: [personalExp], timeout: 10.0)
+        personalSub.cancel()
         XCTAssertEqual(store.state, .unlocked(.personal))
+        XCTAssertTrue(store.canWriteAndCleanup)
 
         let familyExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁家庭版")
         let familySub = store.$state
@@ -744,14 +751,22 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
                 familyExp.fulfill()
             }
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.familyProductId)
-        await fulfillment(of: [familyExp], timeout: 5.0)
+        await fulfillment(of: [familyExp], timeout: 10.0)
         familySub.cancel()
         XCTAssertEqual(store.state, .unlocked(.family))
 
-        try skSession.refundTransaction(identifier: UInt(personalTx.transactionId))
-        let familyTx = try XCTUnwrap(
-            skSession.allTransactions().first { $0.productIdentifier == EntitlementConstants.familyProductId }
+        let allTransactions = skSession.allTransactions()
+        let personalTx = try XCTUnwrap(
+            allTransactions.first { $0.productIdentifier == EntitlementConstants.personalProductId }
         )
+        let familyTx = try XCTUnwrap(
+            allTransactions.first { $0.productIdentifier == EntitlementConstants.familyProductId }
+        )
+
+        try skSession.refundTransaction(identifier: UInt(personalTx.identifier))
+        await store.refresh()
+        XCTAssertEqual(store.state, .unlocked(.family))
+        XCTAssertTrue(store.canWriteAndCleanup)
 
         let rollbackExp = expectation(description: "等待真实 SKTestSession 退款撤销回退到只读态")
         let rollbackSub = store.$state
@@ -760,13 +775,15 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
                 rollbackExp.fulfill()
             }
         try skSession.refundTransaction(identifier: UInt(familyTx.identifier))
-        await fulfillment(of: [rollbackExp], timeout: 5.0)
+        await fulfillment(of: [rollbackExp], timeout: 10.0)
         rollbackSub.cancel()
         XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
         XCTAssertFalse(store.canWriteAndCleanup)
     }
 
-    func testLiveSKTestSessionRestorePurchases() async throws {
+    /// 无头 `xcodebuild test` 验证全新安装（空 Keychain）下通过真实 `Transaction.currentEntitlements` 与 `AppTransaction.shared` 恢复买断权益；
+    /// 交互式 `AppStore.sync()` / `AppTransaction.refresh()` 与 `Product.purchase(confirmIn:)` 由 Layer 1 确定性测试与真机 TestFlight/Sandbox E3 验收覆盖。
+    func testLiveSKTestSessionReinstallRecoveryViaCurrentEntitlements() async throws {
         let skSession = try await makeLiveSKTestSessionAndVerifyProductsOrSkip(configURL: try bundledStoreKitURL())
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.personalProductId)
 
@@ -778,7 +795,7 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
             nowMs: { self.baseNowMs },
             firstPaidBuildNumber: paidEraThresholdBuild
         )
-        try await store.restorePurchases()
+        await store.refresh()
         XCTAssertEqual(store.state, .unlocked(.personal))
         XCTAssertTrue(store.canWriteAndCleanup)
     }

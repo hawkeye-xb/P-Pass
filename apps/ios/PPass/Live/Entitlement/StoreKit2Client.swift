@@ -1,6 +1,7 @@
 import Foundation
 import PPassCore
 import StoreKit
+import UIKit
 
 /// StoreKit 2 买断商品元数据（价格由系统 `Product.displayPrice` 动态提供）。
 public struct BuyoutProduct: Equatable, Identifiable, Sendable {
@@ -117,7 +118,12 @@ struct LiveStoreKit2Client: StoreKit2Client {
         guard let product = products.first else {
             throw StoreKit2ClientError.productNotFound(productId)
         }
-        let result = try await product.purchase()
+        let result: Product.PurchaseResult
+        if #available(iOS 18.2, *) {
+            result = try await Self.purchaseOnMainActor(product)
+        } else {
+            result = try await product.purchase()
+        }
         switch result {
         case let .success(.verified(transaction)):
             let mapped = Self.mapTransaction(transaction)
@@ -149,7 +155,7 @@ struct LiveStoreKit2Client: StoreKit2Client {
 
     func transactionUpdates() -> AsyncStream<VerifiedBuyoutTransaction> {
         AsyncStream { continuation in
-            let task = Task.detached(priority: .utility) {
+            let task = Task(priority: .userInitiated) {
                 for await verification in Transaction.updates {
                     if Task.isCancelled { break }
                     guard case let .verified(transaction) = verification else { continue }
@@ -199,6 +205,18 @@ struct LiveStoreKit2Client: StoreKit2Client {
             activeProductIds: activeIds,
             originalAppVersion: originalVersion
         )
+    }
+
+    @available(iOS 18.2, *)
+    @MainActor
+    private static func purchaseOnMainActor(_ product: Product) async throws -> Product.PurchaseResult {
+        let activeScene = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive }
+        if let activeScene {
+            return try await product.purchase(confirmIn: activeScene)
+        }
+        return try await product.purchase()
     }
 
     private static func mapTransaction(_ transaction: StoreKit.Transaction) -> VerifiedBuyoutTransaction {
