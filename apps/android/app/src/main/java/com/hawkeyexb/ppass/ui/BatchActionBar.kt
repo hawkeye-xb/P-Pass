@@ -348,6 +348,23 @@ internal fun findCompleteCachedVideoFile(context: Context, asset: AssetMeta): Fi
     return findCompleteOriginalInBucket(cache, asset.hash, asset.bytes)
 }
 
+private fun SaveResult.toBatchOutcome(): BatchSaveItemOutcome =
+    if (alreadyExisted) BatchSaveItemOutcome.ALREADY_EXISTED else BatchSaveItemOutcome.SAVED
+
+private suspend inline fun runPostSaveCallbackSafely(
+    asset: AssetMeta,
+    result: SaveResult,
+    onSavedToGallery: suspend (AssetMeta, SaveResult) -> Unit,
+) {
+    try {
+        onSavedToGallery(asset, result)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // 相册已写入成功；后置登记或晋升清桶异常不得触发重复回退保存或误报失败。
+    }
+}
+
 internal suspend fun executeBatchSave(
     assets: List<AssetMeta>,
     localNodeId: String?,
@@ -382,36 +399,34 @@ internal suspend fun executeBatchSave(
                                 // 移除 isMine 硬门控：家人设备照片存回本机后同样走 L1 直读免重下。
                                 val localUri = runCatching { resolveLocalUri(asset, isMine) }.getOrNull()
                                 if (!localUri.isNullOrBlank()) {
-                                    try {
-                                        val res = saveLocalUri(localUri, asset)
-                                        onSavedToGallery(asset, res)
-                                        directOutcome = if (res.alreadyExisted) {
-                                            BatchSaveItemOutcome.ALREADY_EXISTED
-                                        } else {
-                                            BatchSaveItemOutcome.SAVED
-                                        }
+                                    val savedResult = try {
+                                        saveLocalUri(localUri, asset)
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (_: Throwable) {
                                         // 本机读取失效或权限受限，安全回退到缓存或远端下载。
+                                        null
+                                    }
+                                    if (savedResult != null) {
+                                        directOutcome = savedResult.toBatchOutcome()
+                                        runPostSaveCallbackSafely(asset, savedResult, onSavedToGallery)
                                     }
                                 }
                                 if (directOutcome == null) {
                                     val cachedFile = findCachedVideo(asset)
                                     if (cachedFile != null) {
-                                        try {
-                                            val res = saveFile(cachedFile, asset)
-                                            onSavedToGallery(asset, res)
-                                            directOutcome = if (res.alreadyExisted) {
-                                                BatchSaveItemOutcome.ALREADY_EXISTED
-                                            } else {
-                                                BatchSaveItemOutcome.SAVED
-                                            }
+                                        val savedResult = try {
+                                            saveFile(cachedFile, asset)
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (_: Throwable) {
+                                            null
                                         } finally {
                                             releaseCachedHandle(asset)
+                                        }
+                                        if (savedResult != null) {
+                                            directOutcome = savedResult.toBatchOutcome()
+                                            runPostSaveCallbackSafely(asset, savedResult, onSavedToGallery)
                                         }
                                     }
                                 }
@@ -420,12 +435,8 @@ internal suspend fun executeBatchSave(
                                     try {
                                         val fetched = fetchToTemp(asset, isMine, tempFile)
                                         val res = saveFile(fetched, asset)
-                                        onSavedToGallery(asset, res)
-                                        if (res.alreadyExisted) {
-                                            BatchSaveItemOutcome.ALREADY_EXISTED
-                                        } else {
-                                            BatchSaveItemOutcome.SAVED
-                                        }
+                                        runPostSaveCallbackSafely(asset, res, onSavedToGallery)
+                                        res.toBatchOutcome()
                                     } finally {
                                         runCatching { tempFile.delete() }
                                     }

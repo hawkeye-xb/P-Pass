@@ -9,7 +9,13 @@ import com.hawkeyexb.ppass.backup.SaveResult
 import com.hawkeyexb.ppass.backup.galleryExportDisplayNamePrefix
 import com.hawkeyexb.ppass.backup.isAssetSavedInGallery
 import com.hawkeyexb.ppass.backup.writeLegacyGalleryFileAtomically
+import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
+import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.InMemoryOfflineIndexStore
+import com.hawkeyexb.ppass.cache.ThreeBucketCache
+import com.hawkeyexb.ppass.cache.ThreeBucketQuota
+import com.hawkeyexb.ppass.cache.findCompleteOriginalInBucket
+import com.hawkeyexb.ppass.cache.originalBucketPrefix
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.TimelinePage
 import com.hawkeyexb.ppass.transport.Pairing
@@ -28,6 +34,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -842,5 +849,130 @@ class AlbumBatchConcurrencyAndDedupTest {
             failed = true
         }
         assertTrue("exists/mkdirs/isDirectory 均为 false 时仍必须抛错", failed)
+    }
+
+    @Test
+    fun batch_save_releases_bucket4_protect_before_promotion_eviction_and_does_not_fallback_on_callback_error() = runBlocking {
+        val cacheDir = tmp.newFolder("bucket4-promote-cache")
+        val cache = ThreeBucketCache(
+            cacheRoot = cacheDir,
+            quota = ThreeBucketQuota(
+                totalBytes = 100_000L,
+                thumb256Bytes = 35_000L,
+                preview1440Bytes = 25_000L,
+                videoSegmentBytes = 20_000L,
+                originalsBytes = 20_000L,
+            ),
+            freeSpaceBytes = { 10L * CACHE_LOW_SPACE_THRESHOLD_BYTES },
+            log = {},
+        )
+
+        // 1) 桶 4 已缓存原图且 findCachedVideo 加锁 protect：必须先 finally unprotect 再晋升删桶 4
+        val hash1 = "c1".repeat(32)
+        val payload1 = ByteArray(1024) { 7 }
+        val key1 = "$hash1.jpg"
+        cache.putBytes(CacheBucket.ORIGINALS, key1, payload1)
+        val photo1 = asset(hash = hash1, isMine = false, mediaType = "image/jpeg", bytes = payload1.size.toLong())
+
+        var protectedDuringSave = false
+        var protectedDuringCallback = true
+        val summary1 = executeBatchSave(
+            assets = listOf(photo1),
+            localNodeId = me,
+            stagingDir = tmp.newFolder("staging-case1"),
+            isAlreadySaved = { false },
+            resolveLocalUri = { _, _ -> null },
+            saveLocalUri = { _, _ -> error("unused") },
+            findCachedVideo = { a ->
+                val f = findCompleteOriginalInBucket(cache, a.hash, a.bytes)
+                if (f != null && !a.mediaType.startsWith("video")) {
+                    cache.protect(originalBucketPrefix(a.hash))
+                }
+                f
+            },
+            fetchToTemp = { _, _, _ -> error("桶 4 命中不得重新下载") },
+            saveFile = { _, _ ->
+                protectedDuringSave = cache.isProtected(key1)
+                SaveResult(mockk(relaxed = true), alreadyExisted = false)
+            },
+            onSavedToGallery = { a, _ ->
+                protectedDuringCallback = cache.isProtected(key1)
+                cache.removeByPrefixIfUnprotected(CacheBucket.ORIGINALS, originalBucketPrefix(a.hash))
+            },
+            releaseCachedHandle = { a ->
+                if (!a.mediaType.startsWith("video")) {
+                    cache.unprotect(originalBucketPrefix(a.hash))
+                }
+            },
+        )
+        assertTrue("写入相册期间必须持有桶 4 保护锁", protectedDuringSave)
+        assertFalse("执行晋升淘汰回调前必须已释放 protect 锁", protectedDuringCallback)
+        assertEquals(BatchSaveSummary(saved = 1, alreadyExisted = 0, failed = 0), summary1)
+        assertFalse("存回完成后保护锁必须已归零", cache.isProtected(key1))
+        assertNull("晋升后桶 4 重复副本必须被立即删除", findCompleteOriginalInBucket(cache, hash1, payload1.size.toLong()))
+        assertEquals(0L, cache.bucketUsageBytes(CacheBucket.ORIGINALS))
+
+        // 2) saveFile 成功但 onSavedToGallery 抛异常：绝不得误回退重新下载重复保存，且保护锁必须释放
+        val hash2 = "d2".repeat(32)
+        val payload2 = ByteArray(512) { 9 }
+        val key2 = "$hash2.jpg"
+        cache.putBytes(CacheBucket.ORIGINALS, key2, payload2)
+        val photo2 = asset(hash = hash2, isMine = false, mediaType = "image/jpeg", bytes = payload2.size.toLong())
+        var saveFileCalls2 = 0
+        var fetchCalls2 = 0
+        val summary2 = executeBatchSave(
+            assets = listOf(photo2),
+            localNodeId = me,
+            stagingDir = tmp.newFolder("staging-case2"),
+            isAlreadySaved = { false },
+            resolveLocalUri = { _, _ -> null },
+            saveLocalUri = { _, _ -> error("unused") },
+            findCachedVideo = { a ->
+                findCompleteOriginalInBucket(cache, a.hash, a.bytes)?.also {
+                    cache.protect(originalBucketPrefix(a.hash))
+                }
+            },
+            fetchToTemp = { _, _, dest ->
+                fetchCalls2++
+                dest
+            },
+            saveFile = { _, _ ->
+                saveFileCalls2++
+                SaveResult(mockk(relaxed = true), alreadyExisted = false)
+            },
+            onSavedToGallery = { _, _ -> throw IllegalStateException("post-save hook boom") },
+            releaseCachedHandle = { a -> cache.unprotect(originalBucketPrefix(a.hash)) },
+        )
+        assertEquals(BatchSaveSummary(saved = 1, alreadyExisted = 0, failed = 0), summary2)
+        assertEquals(1, saveFileCalls2)
+        assertEquals(0, fetchCalls2)
+        assertFalse(cache.isProtected(key2))
+
+        // 3) saveLocalUri 成功但 onSavedToGallery 抛异常：同样不得误回退重新下载保存
+        val hash3 = "e3".repeat(32)
+        val photo3 = asset(hash = hash3, isMine = false, mediaType = "image/jpeg", bytes = 256L)
+        var saveLocalUriCalls3 = 0
+        var fetchCalls3 = 0
+        val summary3 = executeBatchSave(
+            assets = listOf(photo3),
+            localNodeId = me,
+            stagingDir = tmp.newFolder("staging-case3"),
+            isAlreadySaved = { false },
+            resolveLocalUri = { _, _ -> "content://media/external/images/media/3333" },
+            saveLocalUri = { _, _ ->
+                saveLocalUriCalls3++
+                SaveResult(mockk(relaxed = true), alreadyExisted = false)
+            },
+            findCachedVideo = { null },
+            fetchToTemp = { _, _, dest ->
+                fetchCalls3++
+                dest
+            },
+            saveFile = { _, _ -> error("不应回退至 saveFile") },
+            onSavedToGallery = { _, _ -> throw IllegalStateException("post-save hook boom") },
+        )
+        assertEquals(BatchSaveSummary(saved = 1, alreadyExisted = 0, failed = 0), summary3)
+        assertEquals(1, saveLocalUriCalls3)
+        assertEquals(0, fetchCalls3)
     }
 }
