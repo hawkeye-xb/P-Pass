@@ -176,26 +176,8 @@ async fn inv1_deleted_truncated_directory_and_escaped_files_are_all_missing() {
     assert_eq!(reply.missing.len(), 5);
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn inv1_symlink_escape_is_missing() {
-    use std::os::unix::fs::symlink;
-
-    let e = Engine::new(true, false).await;
-    let content = b"outside-via-symlink";
-    let outside = e.root.parent().unwrap().join("link-target.jpg");
-    fs::write(&outside, content).unwrap();
-    let hash = *blake3::hash(content).as_bytes();
-    let rel = "originals/escape.jpg";
-    symlink(&outside, e.root.join(rel)).unwrap();
-    e.insert_row(&hash, rel, content.len() as i64).await;
-
-    let reply = e.verify(vec![hex32(&hash)]).await.unwrap();
-    assert!(reply.verified.is_empty(), "库外软链必须归 missing");
-    assert_eq!(reply.missing, vec![hex32(&hash)]);
-}
-
-#[cfg(windows)]
+/// 跨平台造文件符号链接：没有建链接的权限（Windows 未开开发者模式）就跳过并说明，
+/// 其余错误一律判红，绝不吞掉。做法同 `library_confinement.rs`。
 #[tokio::test]
 async fn inv1_symlink_escape_is_missing() {
     let e = Engine::new(true, false).await;
@@ -204,10 +186,12 @@ async fn inv1_symlink_escape_is_missing() {
     fs::write(&outside, content).unwrap();
     let hash = *blake3::hash(content).as_bytes();
     let rel = "originals/escape.jpg";
-    // 普通用户未开开发者模式时创建符号链接会被系统拒绝；此时跳过该子用例
-    // （`..` / 绝对路径越界已由上面的跨平台用例覆盖）。
-    if std::os::windows::fs::symlink_file(&outside, e.root.join(rel)).is_err() {
-        return;
+    if let Err(err) = platform::test_support::file_symlink(&outside, &e.root.join(rel)) {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            eprintln!("跳过：没有建符号链接的权限（{err}）");
+            return;
+        }
+        panic!("建符号链接失败：{err}");
     }
     e.insert_row(&hash, rel, content.len() as i64).await;
 
