@@ -12,11 +12,16 @@ final class EntitlementEvaluatorTests: XCTestCase {
     func testOriginalAppVersionParsingAndFirstPaidBuildThreshold() {
         XCTAssertEqual(EntitlementEvaluator.parseOriginalAppVersion("13002999"), 13_002_999)
         XCTAssertEqual(EntitlementEvaluator.parseOriginalAppVersion(" 13003000 \n"), 13_003_000)
+        XCTAssertEqual(EntitlementEvaluator.parseOriginalAppVersion("13003001"), 13_003_001)
         XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion(nil))
         XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion(""))
         XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion("0"))
         XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion("-100"))
+        // Sandbox 环境常见的 "1.0" 与营销版本号字符串均不得误判为老用户终身豁免。
+        XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion("1.0"))
+        XCTAssertFalse(EntitlementEvaluator.isEarlyAdopterBuild(EntitlementEvaluator.parseOriginalAppVersion("1.0")))
         XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion("0.13.2"))
+        XCTAssertNil(EntitlementEvaluator.parseOriginalAppVersion("0.13.3"))
 
         XCTAssertTrue(EntitlementEvaluator.isEarlyAdopterBuild(13_002_999))
         XCTAssertTrue(EntitlementEvaluator.isEarlyAdopterBuild(1))
@@ -104,6 +109,56 @@ final class EntitlementEvaluatorTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: lockedRoot.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: lockedRoot.path) }
         XCTAssertThrowsError(try StorageRootEarlyAdopterDetector(root: lockedRoot).hasPreExistingLocalHistory())
+    }
+
+    func testStorageRootEarlyAdopterDetectorHistoricalVersionsAndCorruptionSafety() throws {
+        // 1. 同一 mediaId 在 v1 confirmed、v2 变为 SKIPPED_BY_USER（当前有效视图为 0）时，仍必须检出全历史订单并返回 true。
+        let historicalDir = TempDir()
+        let historicalOrders = try SQLiteOrderStore(directory: historicalDir.url)
+        try historicalOrders.insert(
+            NewOrder(
+                mediaId: "asset-v1-v2",
+                sourceVersion: "v1",
+                bucketId: "camera",
+                contentHash: "hash-v1",
+                state: .confirmed,
+                pairingId: "pair-1"
+            )
+        )
+        try historicalOrders.insert(
+            NewOrder(
+                mediaId: "asset-v1-v2",
+                sourceVersion: "v2",
+                bucketId: "camera",
+                contentHash: nil,
+                state: .skippedByUser,
+                pairingId: "pair-1"
+            )
+        )
+        XCTAssertTrue(try historicalOrders.countCurrentByState(bucketIds: nil).isEmpty)
+        historicalOrders.close()
+        XCTAssertTrue(try StorageRootEarlyAdopterDetector(root: historicalDir.url).hasPreExistingLocalHistory())
+
+        // 2. 合法 SQLite 占位库尚无 orders 表时返回 false，不误报。
+        let schemaLessDir = TempDir()
+        let schemaLessDB = try SQLiteDatabase(path: schemaLessDir.file(SQLiteOrderStore.fileName).path)
+        try schemaLessDB.exec("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+        schemaLessDB.close()
+        XCTAssertFalse(try StorageRootEarlyAdopterDetector(root: schemaLessDir.url).hasPreExistingLocalHistory())
+
+        // 3. 损坏字节的 backup-orders.db 必须真实抛出 SQLiteError，且原文件字节与长度保持完好（绝不删库重建）。
+        let corruptDir = TempDir()
+        let corruptURL = corruptDir.file(SQLiteOrderStore.fileName)
+        let corruptBytes = Data("not-a-valid-sqlite-database-file-0123456789".utf8)
+        try corruptBytes.write(to: corruptURL)
+        XCTAssertThrowsError(try StorageRootEarlyAdopterDetector(root: corruptDir.url).hasPreExistingLocalHistory()) { error in
+            XCTAssertTrue(error is SQLiteError, "期望抛出 SQLiteError，实际为：\(error)")
+        }
+        XCTAssertEqual(try Data(contentsOf: corruptURL), corruptBytes)
+        XCTAssertEqual(
+            (try FileManager.default.attributesOfItem(atPath: corruptURL.path)[.size] as? NSNumber)?.intValue,
+            corruptBytes.count
+        )
     }
 
     // MARK: - INV-IAP-3: 真实备份起算、30 天 + 3 活跃日与时钟防回拨
@@ -261,6 +316,51 @@ final class EntitlementEvaluatorTests: XCTestCase {
     }
 
     // MARK: - INV-IAP-6: 一次性 7 天宽限不可重入
+
+    func testOneTimeGraceCannotBeActivatedBeforeTrialExpires() throws {
+        // .notStarted 状态调用 activateGrace 必须抛 .graceNotEligible 且不改写账本。
+        XCTAssertThrowsError(try EntitlementEvaluator.activateGrace(record: TrialLedgerRecord(), nowMs: baseNowMs)) { error in
+            XCTAssertEqual(error as? TrialLedgerError, .graceNotEligible)
+        }
+
+        // 活跃试用期（未满 30 天或不足 3 活跃日）调用 activateGrace 同样抛 .graceNotEligible。
+        var activeTrial = TrialLedgerRecord()
+        activeTrial = EntitlementEvaluator.recordBackupSuccess(record: activeTrial, count: 1, nowMs: baseNowMs, dayKey: "2026-12-01")
+        activeTrial = EntitlementEvaluator.recordBackupSuccess(record: activeTrial, count: 1, nowMs: baseNowMs + dayMs, dayKey: "2026-12-02")
+        XCTAssertThrowsError(
+            try EntitlementEvaluator.activateGrace(record: activeTrial, nowMs: baseNowMs + 30 * dayMs)
+        ) { error in
+            XCTAssertEqual(error as? TrialLedgerError, .graceNotEligible)
+        }
+
+        activeTrial = EntitlementEvaluator.recordBackupSuccess(record: activeTrial, count: 1, nowMs: baseNowMs + 2 * dayMs, dayKey: "2026-12-03")
+        XCTAssertThrowsError(
+            try EntitlementEvaluator.activateGrace(record: activeTrial, nowMs: baseNowMs + 10 * dayMs)
+        ) { error in
+            XCTAssertEqual(error as? TrialLedgerError, .graceNotEligible)
+        }
+
+        // 已永久解锁状态（已购或老用户）同样不可误消耗宽限。
+        let unlockedLedger = TrialLedgerRecord(
+            firstBackupAtMs: baseNowMs,
+            activeBackupDays: ["2026-12-01", "2026-12-02", "2026-12-03"],
+            lastObservedNowMs: baseNowMs + 30 * dayMs
+        )
+        XCTAssertThrowsError(
+            try EntitlementEvaluator.activateGrace(
+                record: unlockedLedger,
+                nowMs: baseNowMs + 30 * dayMs,
+                purchases: VerifiedPurchaseSnapshot(activeProductIds: [EntitlementConstants.personalProductId])
+            )
+        ) { error in
+            XCTAssertEqual(error as? TrialLedgerError, .graceNotEligible)
+        }
+
+        // 满 30 天且满足 3 活跃日到期后方可正常激活，且 ledgerUnavailable 始终不可写。
+        XCTAssertFalse(EntitlementState.ledgerUnavailable.canWriteAndCleanup)
+        let graced = try EntitlementEvaluator.activateGrace(record: unlockedLedger, nowMs: baseNowMs + 30 * dayMs)
+        XCTAssertEqual(graced.graceStartAtMs, baseNowMs + 30 * dayMs)
+    }
 
     func testOneTimeGraceCannotBeReenteredAndExpiresToPermanentReadOnly() throws {
         var ledger = TrialLedgerRecord()

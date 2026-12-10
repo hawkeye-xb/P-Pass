@@ -69,7 +69,13 @@ else
   fi
   echo "模拟器：${UDID}（运行前状态 ${STATE}）"
 
-  if ! xcodebuild test \
+  # 本机非 CI 无头 xcodebuild 模拟器显式标记（CI 与 Xcode IDE 下不注入，防止 SKTestSession 误跳过）。
+  SIM_ENV=()
+  if [ "${CI:-}" != "true" ] && [ -z "${GITHUB_ACTIONS:-}" ]; then
+    SIM_ENV+=(TEST_RUNNER_PPASS_IOS_HEADLESS_XCODEBUILD=1)
+  fi
+
+  if ! env ${SIM_ENV[@]+"${SIM_ENV[@]}"} xcodebuild test \
     -project "$IOS/PPass.xcodeproj" \
     -scheme PPass \
     -destination "id=${UDID}" \

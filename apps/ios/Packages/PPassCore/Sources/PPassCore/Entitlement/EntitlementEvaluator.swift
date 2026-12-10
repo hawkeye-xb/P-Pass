@@ -162,10 +162,24 @@ public enum EntitlementEvaluator {
         return updated
     }
 
-    /// 激活一次性 7 天宽限；已激活过时抛出 `TrialLedgerError.graceAlreadyUsed`（`INV-IAP-6`）。
-    public static func activateGrace(record: TrialLedgerRecord, nowMs: Int64) throws -> TrialLedgerRecord {
+    /// 激活一次性 7 天宽限；已激活过时抛出 `TrialLedgerError.graceAlreadyUsed`，未到可延长只读期时抛出 `TrialLedgerError.graceNotEligible`（`INV-IAP-6`）。
+    public static func activateGrace(
+        record: TrialLedgerRecord,
+        nowMs: Int64,
+        purchases: VerifiedPurchaseSnapshot = VerifiedPurchaseSnapshot(),
+        firstPaidBuildNumber: Int64 = EntitlementConstants.firstPaidBuildNumber
+    ) throws -> TrialLedgerRecord {
         guard record.graceStartAtMs == nil else {
             throw TrialLedgerError.graceAlreadyUsed
+        }
+        let current = evaluate(
+            ledger: record,
+            purchases: purchases,
+            nowMs: nowMs,
+            firstPaidBuildNumber: firstPaidBuildNumber
+        )
+        guard current == .expiredReadOnly(canExtendGrace: true) else {
+            throw TrialLedgerError.graceNotEligible
         }
         var updated = observeClock(record: record, nowMs: nowMs)
         updated.graceStartAtMs = effectiveNowMs(observedNowMs: nowMs, lastObservedNowMs: record.lastObservedNowMs)

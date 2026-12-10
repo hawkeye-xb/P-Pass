@@ -50,6 +50,7 @@ final class EntitlementStore: ObservableObject {
     private let updatesHandle = UpdatesTaskHandle()
     private var latestPurchases = VerifiedPurchaseSnapshot()
     private var hasLoadedLedger = false
+    private var purchaseMutationGeneration: UInt64 = 0
     private var inFlightRefreshTask: Task<Void, Never>?
     private var needsAnotherRefresh = false
 
@@ -83,7 +84,7 @@ final class EntitlementStore: ObservableObject {
         self.init(
             ledger: ledger,
             storeKit: storeKit,
-            earlyAdopterDetector: StorageRootEarlyAdopterDetector(root: storageRoot, logger: logger),
+            earlyAdopterDetector: StorageRootEarlyAdopterDetector(root: storageRoot),
             nowMs: nowMs,
             timeZone: timeZone,
             firstPaidBuildNumber: firstPaidBuildNumber,
@@ -142,6 +143,7 @@ final class EntitlementStore: ObservableObject {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.inFlightRefreshTask = nil }
             repeat {
                 self.needsAnotherRefresh = false
                 await self.performRefreshOnce()
@@ -149,10 +151,10 @@ final class EntitlementStore: ObservableObject {
         }
         inFlightRefreshTask = task
         await task.value
-        inFlightRefreshTask = nil
     }
 
     private func performRefreshOnce() async {
+        let startGen = purchaseMutationGeneration
         let now = max(0, nowMs())
 
         var ledgerErrorMessage: String?
@@ -166,6 +168,12 @@ final class EntitlementStore: ObservableObject {
         let activeProductIds = await storeKit.currentVerifiedEntitlements()
         let originalVersion = await storeKit.cachedOriginalAppVersion()
 
+        // 若并发窗口内 restorePurchases/purchase 已原子提交新买断快照，放弃本次过期结果并用最新代次重跑。
+        if purchaseMutationGeneration != startGen {
+            needsAnotherRefresh = true
+            return
+        }
+
         latestPurchases = VerifiedPurchaseSnapshot(
             activeProductIds: activeProductIds,
             originalAppVersion: originalVersion
@@ -173,36 +181,36 @@ final class EntitlementStore: ObservableObject {
 
         let postAwaitNow = max(now, max(0, nowMs()))
         if hasLoadedLedger {
-            if EntitlementEvaluator.isEarlyAdopterBuild(originalVersion, firstPaidBuildNumber: firstPaidBuildNumber),
-               !ledgerSnapshot.grandfatheredEarlyAdopter
-            {
-                let promoted = EntitlementEvaluator.markEarlyAdopter(record: ledgerSnapshot, nowMs: postAwaitNow)
-                do {
-                    try ledger.save(promoted)
-                    ledgerSnapshot = promoted
-                } catch {
-                    logger.log("entitlement: failed to persist early adopter flag: \(error)")
-                    ledgerErrorMessage = String(describing: error)
-                }
-            } else if postAwaitNow > ledgerSnapshot.lastObservedNowMs {
-                let advanced = EntitlementEvaluator.observeClock(record: ledgerSnapshot, nowMs: postAwaitNow)
-                do {
-                    try ledger.save(advanced)
-                    ledgerSnapshot = advanced
-                } catch {
-                    logger.log("entitlement: failed to advance monotonic clock: \(error)")
-                    ledgerErrorMessage = String(describing: error)
-                }
+            do {
+                try persistLedgerProgressIfNeeded(originalVersion: originalVersion, nowMs: postAwaitNow)
+            } catch {
+                logger.log("entitlement: failed to persist ledger progress: \(error)")
+                ledgerErrorMessage = String(describing: error)
             }
+
+            lastError = ledgerErrorMessage
+            state = EntitlementEvaluator.evaluate(
+                ledger: ledgerSnapshot,
+                purchases: latestPurchases,
+                nowMs: postAwaitNow,
+                firstPaidBuildNumber: firstPaidBuildNumber
+            )
+            return
         }
 
-        lastError = ledgerErrorMessage
-        state = EntitlementEvaluator.evaluate(
-            ledger: ledgerSnapshot,
+        // Fail-closed：Keychain/历史检测未加载成功且 StoreKit 无法独立证明终身解锁时，禁止退化为可写 .notStarted。
+        let storeKitOnlyState = EntitlementEvaluator.evaluate(
+            ledger: TrialLedgerRecord(),
             purchases: latestPurchases,
             nowMs: postAwaitNow,
             firstPaidBuildNumber: firstPaidBuildNumber
         )
+        lastError = ledgerErrorMessage
+        if case .unlocked = storeKitOnlyState {
+            state = storeKitOnlyState
+        } else {
+            state = .ledgerUnavailable
+        }
     }
 
     /// 记录成功备份入库数量；持久化失败时原样抛出且不改写内存生效态。
@@ -237,11 +245,16 @@ final class EntitlementStore: ObservableObject {
         commitLedgerMutation(updated, nowMs: now)
     }
 
-    /// 激活一次性 7 天宽限；已使用过时抛出 `TrialLedgerError.graceAlreadyUsed`，写盘失败时不改写内存生效态。
+    /// 激活一次性 7 天宽限；已使用过抛出 `.graceAlreadyUsed`，未到可延长只读期抛出 `.graceNotEligible`，写盘失败不改写内存生效态。
     func activateOneTimeGrace(nowMs explicitNowMs: Int64? = nil) throws {
         let now = max(0, explicitNowMs ?? nowMs())
         try ensureLedgerLoaded(nowMs: now)
-        let updated = try EntitlementEvaluator.activateGrace(record: ledgerSnapshot, nowMs: now)
+        let updated = try EntitlementEvaluator.activateGrace(
+            record: ledgerSnapshot,
+            nowMs: now,
+            purchases: latestPurchases,
+            firstPaidBuildNumber: firstPaidBuildNumber
+        )
         try ledger.save(updated)
         commitLedgerMutation(updated, nowMs: now)
     }
@@ -250,30 +263,29 @@ final class EntitlementStore: ObservableObject {
     func purchase(productId: String) async throws -> BuyoutPurchaseOutcome {
         let outcome = try await storeKit.purchase(productId: productId)
         if case .purchased = outcome {
+            purchaseMutationGeneration &+= 1
+            if inFlightRefreshTask != nil {
+                needsAnotherRefresh = true
+            }
             await refresh()
         }
         return outcome
     }
 
-    /// 用户主动触发恢复购买：先 `AppStore.sync()` 与 `AppTransaction.refresh()`，再重评权益。
+    /// 用户主动触发恢复购买：先 `AppStore.sync()` 与 `AppTransaction.refresh()`，再先落盘账本并原子提交权益快照。
     func restorePurchases() async throws {
         let snapshot = try await storeKit.restorePurchases()
+        let now = max(0, nowMs())
+
+        // 先完成全部可能抛错的账本加载与持久化，全部成功后再原子提交 latestPurchases 与 state。
+        try ensureLedgerLoaded(nowMs: now)
+        try persistLedgerProgressIfNeeded(originalVersion: snapshot.originalAppVersion, nowMs: now)
+
+        purchaseMutationGeneration &+= 1
         if inFlightRefreshTask != nil {
             needsAnotherRefresh = true
         }
-        let now = max(0, nowMs())
-
         latestPurchases = snapshot
-        try ensureLedgerLoaded(nowMs: now)
-
-        if EntitlementEvaluator.isEarlyAdopterBuild(snapshot.originalAppVersion, firstPaidBuildNumber: firstPaidBuildNumber),
-           !ledgerSnapshot.grandfatheredEarlyAdopter
-        {
-            let promoted = EntitlementEvaluator.markEarlyAdopter(record: ledgerSnapshot, nowMs: now)
-            try ledger.save(promoted)
-            ledgerSnapshot = promoted
-        }
-
         lastError = nil
         state = EntitlementEvaluator.evaluate(
             ledger: ledgerSnapshot,
@@ -281,6 +293,21 @@ final class EntitlementStore: ObservableObject {
             nowMs: now,
             firstPaidBuildNumber: firstPaidBuildNumber
         )
+    }
+
+    private func persistLedgerProgressIfNeeded(originalVersion: Int64?, nowMs: Int64) throws {
+        guard hasLoadedLedger else { return }
+        if EntitlementEvaluator.isEarlyAdopterBuild(originalVersion, firstPaidBuildNumber: firstPaidBuildNumber),
+           !ledgerSnapshot.grandfatheredEarlyAdopter
+        {
+            let promoted = EntitlementEvaluator.markEarlyAdopter(record: ledgerSnapshot, nowMs: nowMs)
+            try ledger.save(promoted)
+            ledgerSnapshot = promoted
+        } else if nowMs > ledgerSnapshot.lastObservedNowMs {
+            let advanced = EntitlementEvaluator.observeClock(record: ledgerSnapshot, nowMs: nowMs)
+            try ledger.save(advanced)
+            ledgerSnapshot = advanced
+        }
     }
 
     private func ensureLedgerLoaded(nowMs: Int64) throws {

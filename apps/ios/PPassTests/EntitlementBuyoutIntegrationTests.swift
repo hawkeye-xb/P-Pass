@@ -180,10 +180,9 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         // 4. 家庭共享授权经 Transaction.updates 到达：展示优先级高于个人版
         let familyExp = expectation(description: "等待家庭共享授权经 Transaction.updates 解锁")
         let familySub = store.$state
-            .sink { newState in
-                if newState == .unlocked(.family) {
-                    familyExp.fulfill()
-                }
+            .first { $0 == .unlocked(.family) }
+            .sink { _ in
+                familyExp.fulfill()
             }
         let familyTx = simStoreKit.deliverExternalTransaction(
             productId: EntitlementConstants.familyProductId,
@@ -201,10 +200,9 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         // 6. 家庭共享撤销/退款（revocationDate != nil）经 Transaction.updates 实时回退到只读态（INV-IAP-7）
         let rollbackExp = expectation(description: "等待家庭共享撤销后回退到只读态")
         let rollbackSub = store.$state
-            .sink { newState in
-                if newState == .expiredReadOnly(canExtendGrace: true) {
-                    rollbackExp.fulfill()
-                }
+            .first { $0 == .expiredReadOnly(canExtendGrace: true) }
+            .sink { _ in
+                rollbackExp.fulfill()
             }
         simStoreKit.revokeTransaction(id: familyTx.transactionId)
         await fulfillment(of: [rollbackExp], timeout: 5.0)
@@ -389,7 +387,281 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         XCTAssertFalse(store.canWriteAndCleanup)
     }
 
-    // MARK: - Layer 2: 真实 SKTestSession 集成测试（CI xcode-27 / iOS >= 26.5 / Xcode IDE 严格硬跑；仅本机无头 iOS 26.4 FB22237318 四条件齐备时显式 XCTSkip）
+    func testLiveStoreKit2ClientParseBuildNumberRejectsSandboxAndMarketingVersions() {
+        XCTAssertNil(LiveStoreKit2Client.parseBuildNumber("1.0"))
+        XCTAssertFalse(EntitlementEvaluator.isEarlyAdopterBuild(LiveStoreKit2Client.parseBuildNumber("1.0")))
+        XCTAssertNil(LiveStoreKit2Client.parseBuildNumber("0.13.2"))
+        XCTAssertNil(LiveStoreKit2Client.parseBuildNumber("0.13.3"))
+
+        XCTAssertEqual(LiveStoreKit2Client.parseBuildNumber("13002999"), 13_002_999)
+        XCTAssertTrue(EntitlementEvaluator.isEarlyAdopterBuild(LiveStoreKit2Client.parseBuildNumber("13002999")))
+        XCTAssertEqual(LiveStoreKit2Client.parseBuildNumber("13003000"), 13_003_000)
+        XCTAssertFalse(EntitlementEvaluator.isEarlyAdopterBuild(LiveStoreKit2Client.parseBuildNumber("13003000")))
+        XCTAssertEqual(LiveStoreKit2Client.parseBuildNumber("13003001"), 13_003_001)
+        XCTAssertFalse(EntitlementEvaluator.isEarlyAdopterBuild(LiveStoreKit2Client.parseBuildNumber("13003001")))
+    }
+
+    func testCorruptOrderDBThrowsWithoutOverwritingOrPersistingNonEarlyAdopterLedger() async throws {
+        let root = try makeTempDir()
+        let dbURL = root.appendingPathComponent(SQLiteOrderStore.fileName)
+        let corruptBytes = Data("corrupt-backup-orders-database-must-stay-intact".utf8)
+        try corruptBytes.write(to: dbURL)
+
+        let keychain = makeIsolatedKeychainStore()
+        let store = EntitlementStore(
+            storageRoot: root,
+            ledger: keychain,
+            storeKit: StubStoreKit2Client(),
+            nowMs: { self.baseNowMs }
+        )
+        await store.refresh()
+
+        XCTAssertEqual(try Data(contentsOf: dbURL), corruptBytes)
+        XCTAssertNil(try keychain.load())
+        XCTAssertEqual(store.state, .ledgerUnavailable)
+        XCTAssertFalse(store.canWriteAndCleanup)
+        XCTAssertNotNil(store.lastError)
+    }
+
+    func testLockedKeychainFailsClosedUnlessUnlockedByStoreKitAndRecoversOnUnlock() async throws {
+        let ledger = ToggleableTrialLedger(
+            stored: TrialLedgerRecord(
+                firstBackupAtMs: baseNowMs,
+                activeBackupDays: ["2026-12-01"],
+                lastObservedNowMs: baseNowMs
+            ),
+            loadError: TrialLedgerError.locked
+        )
+        let storeKit = GatedStoreKit2Client()
+        let store = EntitlementStore(
+            ledger: ledger,
+            storeKit: storeKit,
+            earlyAdopterDetector: StaticEarlyAdopterDetector(hasHistory: false),
+            nowMs: { self.baseNowMs },
+            firstPaidBuildNumber: paidEraThresholdBuild
+        )
+
+        // 1. Keychain 锁死且无 StoreKit 已验签买断：必须 fail-closed 为 .ledgerUnavailable，严禁退化成可写 .notStarted。
+        await store.refresh()
+        XCTAssertEqual(store.state, .ledgerUnavailable)
+        XCTAssertFalse(store.canWriteAndCleanup)
+        XCTAssertNotNil(store.lastError)
+
+        // 2. Keychain 仍锁死但 StoreKit 已验签买断生效：允许按已验签权益解锁。
+        storeKit.setEntitlements([EntitlementConstants.personalProductId])
+        await store.refresh()
+        XCTAssertEqual(store.state, .unlocked(.personal))
+        XCTAssertTrue(store.canWriteAndCleanup)
+
+        // 3. 随后 Keychain 解锁并再次刷新：自动恢复账本对应的真实状态（active trial）。
+        storeKit.setEntitlements([])
+        ledger.setLoadError(nil)
+        await store.refresh()
+        XCTAssertEqual(store.state, .trial(daysRemaining: 30))
+        XCTAssertTrue(store.canWriteAndCleanup)
+        XCTAssertNil(store.lastError)
+    }
+
+    func testActivateOneTimeGraceRejectsNotStartedAndActiveTrialWithoutPersisting() async throws {
+        let keychain = makeIsolatedKeychainStore()
+        var now = baseNowMs
+        let store = EntitlementStore(
+            ledger: keychain,
+            storeKit: StubStoreKit2Client(),
+            earlyAdopterDetector: StaticEarlyAdopterDetector(hasHistory: false),
+            nowMs: { now },
+            timeZone: { TimeZone(secondsFromGMT: 0)! }
+        )
+        await store.refresh()
+        XCTAssertEqual(store.state, .notStarted)
+
+        XCTAssertThrowsError(try store.activateOneTimeGrace(nowMs: now)) {
+            XCTAssertEqual($0 as? TrialLedgerError, .graceNotEligible)
+        }
+        XCTAssertNil(try keychain.load()?.graceStartAtMs)
+
+        try store.recordBackupSuccess(count: 1, nowMs: now, dayKey: "2026-12-01")
+        XCTAssertEqual(store.state, .trial(daysRemaining: 30))
+        XCTAssertThrowsError(try store.activateOneTimeGrace(nowMs: now + dayMs)) {
+            XCTAssertEqual($0 as? TrialLedgerError, .graceNotEligible)
+        }
+        XCTAssertNil(try keychain.load()?.graceStartAtMs)
+
+        try store.recordBackupSuccess(count: 1, nowMs: now + dayMs, dayKey: "2026-12-02")
+        try store.recordBackupSuccess(count: 1, nowMs: now + 2 * dayMs, dayKey: "2026-12-03")
+        now += 30 * dayMs
+        await store.refresh()
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+
+        try store.activateOneTimeGrace(nowMs: now)
+        XCTAssertEqual(store.state, .grace(daysRemaining: 7))
+        XCTAssertEqual(try keychain.load()?.graceStartAtMs, now)
+    }
+
+    func testRestorePurchasesLedgerSaveFailureDoesNotPolluteLatestPurchases() async throws {
+        let expiredLedger = TrialLedgerRecord(
+            firstBackupAtMs: baseNowMs,
+            activeBackupDays: ["2026-12-01", "2026-12-02", "2026-12-03"],
+            lastObservedNowMs: baseNowMs + 30 * dayMs
+        )
+        let failingLedger = FailingWriteTrialLedger(
+            existing: expiredLedger,
+            saveError: .keychainFailed(op: "write", status: errSecIO)
+        )
+        let storeKit = GatedStoreKit2Client()
+        storeKit.setRestoreResult(
+            activeProductIds: [EntitlementConstants.personalProductId],
+            originalAppVersion: nil
+        )
+
+        let store = EntitlementStore(
+            ledger: failingLedger,
+            storeKit: storeKit,
+            earlyAdopterDetector: StaticEarlyAdopterDetector(hasHistory: false),
+            nowMs: { self.baseNowMs + 31 * self.dayMs },
+            firstPaidBuildNumber: paidEraThresholdBuild
+        )
+
+        await store.refresh()
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+
+        do {
+            try await store.restorePurchases()
+            XCTFail("期望账本写盘失败时 restorePurchases() 抛出错误")
+        } catch {
+            XCTAssertEqual(error as? TrialLedgerError, .keychainFailed(op: "write", status: errSecIO))
+        }
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+        XCTAssertFalse(store.canWriteAndCleanup)
+
+        // 若失败前已半污染 latestPurchases，后续 refresh 即使仍无 StoreKit 权益也会错露已解锁态。
+        await store.refresh()
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+    }
+
+    func testRestorePurchasesPersistsMonotonicClockAnchorAgainstRollback() async throws {
+        let keychain = makeIsolatedKeychainStore()
+        var now = baseNowMs
+        let store = EntitlementStore(
+            ledger: keychain,
+            storeKit: StubStoreKit2Client(),
+            earlyAdopterDetector: StaticEarlyAdopterDetector(hasHistory: false),
+            nowMs: { now },
+            timeZone: { TimeZone(secondsFromGMT: 0)! }
+        )
+        try store.recordBackupSuccess(count: 1, nowMs: now, dayKey: "2026-12-01")
+        try store.recordBackupSuccess(count: 1, nowMs: now + dayMs, dayKey: "2026-12-02")
+        try store.recordBackupSuccess(count: 1, nowMs: now + 2 * dayMs, dayKey: "2026-12-03")
+
+        // 推进到第 31 天并触发无买断 restorePurchases()：必须持久化单调时钟锚点。
+        now = baseNowMs + 31 * dayMs
+        try await store.restorePurchases()
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+        XCTAssertEqual(try keychain.load()?.lastObservedNowMs, baseNowMs + 31 * dayMs)
+
+        // 将系统时间大幅拨回第 21 天刷新：不得复活试用。
+        now = baseNowMs + 21 * dayMs
+        await store.refresh()
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+        XCTAssertFalse(store.canWriteAndCleanup)
+    }
+
+    func testConcurrentRefreshCoalescesAndClearsInFlightHandleCleanly() async throws {
+        let storeKit = GatedStoreKit2Client()
+        let call1Gate = storeKit.gateNextEntitlementsCall()
+        let keychain = makeIsolatedKeychainStore()
+        let store = EntitlementStore(
+            ledger: keychain,
+            storeKit: storeKit,
+            earlyAdopterDetector: StaticEarlyAdopterDetector(hasHistory: false),
+            nowMs: { self.baseNowMs },
+            firstPaidBuildNumber: paidEraThresholdBuild
+        )
+
+        let r1 = Task { @MainActor in
+            await store.refresh()
+        }
+        await call1Gate.waitUntilArrived()
+
+        let r2Started = AsyncGate()
+        let r2 = Task { @MainActor in
+            r2Started.signalArrived()
+            await store.refresh()
+        }
+        await r2Started.waitUntilArrived()
+
+        storeKit.setEntitlements([EntitlementConstants.personalProductId])
+        call1Gate.release()
+        await r1.value
+        await r2.value
+
+        XCTAssertEqual(store.state, .unlocked(.personal))
+        XCTAssertEqual(storeKit.entitlementsCallCount, 2)
+
+        // 首轮结束后句柄必须已确定性清空，下一轮 refresh 必须独立执行。
+        storeKit.setEntitlements([EntitlementConstants.familyProductId])
+        await store.refresh()
+        XCTAssertEqual(store.state, .unlocked(.family))
+        XCTAssertEqual(storeKit.entitlementsCallCount, 3)
+    }
+
+    func testConcurrentRefreshDoesNotOverwriteRestorePurchasesWithStaleState() async throws {
+        let storeKit = GatedStoreKit2Client()
+        let keychain = makeIsolatedKeychainStore()
+        try keychain.save(
+            TrialLedgerRecord(
+                firstBackupAtMs: baseNowMs,
+                activeBackupDays: ["2026-12-01", "2026-12-02", "2026-12-03"],
+                lastObservedNowMs: baseNowMs + 30 * dayMs
+            )
+        )
+        let store = EntitlementStore(
+            ledger: keychain,
+            storeKit: storeKit,
+            earlyAdopterDetector: StaticEarlyAdopterDetector(hasHistory: false),
+            nowMs: { self.baseNowMs + 30 * self.dayMs },
+            firstPaidBuildNumber: paidEraThresholdBuild
+        )
+        await store.refresh()
+        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+
+        var observedStates: [EntitlementState] = []
+        let sub = store.$state
+            .dropFirst()
+            .sink { observedStates.append($0) }
+        defer { sub.cancel() }
+
+        let callGate = storeKit.gateNextEntitlementsCall()
+        let refreshTask = Task { @MainActor in
+            await store.refresh()
+        }
+        await callGate.waitUntilArrived()
+
+        // 并发 refresh 挂起读取旧权益期间，restorePurchases 原子提交个人版买断解锁。
+        storeKit.setEntitlements([EntitlementConstants.personalProductId])
+        storeKit.setRestoreResult(
+            activeProductIds: [EntitlementConstants.personalProductId],
+            originalAppVersion: nil
+        )
+        try await store.restorePurchases()
+        XCTAssertEqual(store.state, .unlocked(.personal))
+
+        callGate.release()
+        await refreshTask.value
+
+        XCTAssertEqual(store.state, .unlocked(.personal))
+        XCTAssertEqual(storeKit.entitlementsCallCount, 3)
+        guard let firstUnlockIndex = observedStates.firstIndex(of: .unlocked(.personal)) else {
+            XCTFail("期望观测到 .unlocked(.personal)，实际发射序列：\(observedStates)")
+            return
+        }
+        XCTAssertTrue(
+            observedStates[firstUnlockIndex...].allSatisfy { $0 == .unlocked(.personal) },
+            "并发老刷新不得短暂覆盖已恢复的买断解锁态：\(observedStates)"
+        )
+    }
+
+    // MARK: - Layer 2: 真实 SKTestSession 集成测试（CI xcode-27 / iOS >= 26.5 / Xcode IDE 严格硬跑；仅本机无头 iOS 26.4 FB22237318 五条件齐备时显式 XCTSkip）
 
     func testLiveSKTestSessionLoadProductsAndZeroFreeDisplay() async throws {
         let configURL = try bundledStoreKitURL()
@@ -467,10 +739,9 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
 
         let familyExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁家庭版")
         let familySub = store.$state
-            .sink { newState in
-                if newState == .unlocked(.family) {
-                    familyExp.fulfill()
-                }
+            .first { $0 == .unlocked(.family) }
+            .sink { _ in
+                familyExp.fulfill()
             }
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.familyProductId)
         await fulfillment(of: [familyExp], timeout: 5.0)
@@ -484,10 +755,9 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
 
         let rollbackExp = expectation(description: "等待真实 SKTestSession 退款撤销回退到只读态")
         let rollbackSub = store.$state
-            .sink { newState in
-                if newState == .expiredReadOnly(canExtendGrace: true) {
-                    rollbackExp.fulfill()
-                }
+            .first { $0 == .expiredReadOnly(canExtendGrace: true) }
+            .sink { _ in
+                rollbackExp.fulfill()
             }
         try skSession.refundTransaction(identifier: UInt(familyTx.identifier))
         await fulfillment(of: [rollbackExp], timeout: 5.0)
@@ -513,7 +783,7 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         XCTAssertTrue(store.canWriteAndCleanup)
     }
 
-    // MARK: - Helpers & Strict 4-Condition SKTestSession Gate
+    // MARK: - Helpers & Strict 5-Condition SKTestSession Gate
 
     private static var isRunningOnCI: Bool {
         let env = ProcessInfo.processInfo.environment
@@ -523,6 +793,9 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
     private static var isLocalIOS264OrEarlierSimulator: Bool {
         #if targetEnvironment(simulator)
         guard !isRunningOnCI else { return false }
+        guard ProcessInfo.processInfo.environment["PPASS_IOS_HEADLESS_XCODEBUILD"] == "1" else {
+            return false
+        }
         let v = ProcessInfo.processInfo.operatingSystemVersion
         return v.majorVersion == 26 && v.minorVersion <= 4
         #else
@@ -537,9 +810,9 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         let skSession: SKTestSession
         do {
             let created = try SKTestSession(contentsOf: configURL)
-            created.disableDialogs = true
             created.resetToDefaultState()
             created.clearTransactions()
+            created.disableDialogs = true
             activeSession = created
             skSession = created
         } catch {
@@ -772,6 +1045,147 @@ private struct StubStoreKit2Client: StoreKit2Client {
     }
     func cachedOriginalAppVersion() async -> Int64? { cachedOriginalVersion }
     func restorePurchases() async throws -> VerifiedPurchaseSnapshot { refreshedSnapshot }
+}
+
+private final class AsyncGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var arrived = false
+    private var released = false
+    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func signalArrived() {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            arrived = true
+            let current = arrivalWaiters
+            arrivalWaiters.removeAll()
+            return current
+        }
+        waiters.forEach { $0.resume() }
+    }
+
+    func waitUntilArrived() async {
+        await withCheckedContinuation { cont in
+            let shouldResume = lock.withLock { () -> Bool in
+                if arrived { return true }
+                arrivalWaiters.append(cont)
+                return false
+            }
+            if shouldResume { cont.resume() }
+        }
+    }
+
+    func enterAndWaitForRelease() async {
+        signalArrived()
+        await withCheckedContinuation { cont in
+            let shouldResume = lock.withLock { () -> Bool in
+                if released { return true }
+                releaseWaiters.append(cont)
+                return false
+            }
+            if shouldResume { cont.resume() }
+        }
+    }
+
+    func release() {
+        let waiters: [CheckedContinuation<Void, Never>] = lock.withLock {
+            released = true
+            let current = releaseWaiters
+            releaseWaiters.removeAll()
+            return current
+        }
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private final class GatedStoreKit2Client: StoreKit2Client, @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeEntitlements: Set<String> = []
+    private var restoreSnapshot: VerifiedPurchaseSnapshot?
+    private var nextGate: AsyncGate?
+    private var callCount = 0
+
+    var entitlementsCallCount: Int {
+        lock.withLock { callCount }
+    }
+
+    func setEntitlements(_ ids: Set<String>) {
+        lock.withLock { activeEntitlements = ids }
+    }
+
+    func setRestoreResult(activeProductIds: Set<String>, originalAppVersion: Int64?) {
+        lock.withLock {
+            restoreSnapshot = VerifiedPurchaseSnapshot(
+                activeProductIds: activeProductIds,
+                originalAppVersion: originalAppVersion
+            )
+        }
+    }
+
+    func gateNextEntitlementsCall() -> AsyncGate {
+        let gate = AsyncGate()
+        lock.withLock { nextGate = gate }
+        return gate
+    }
+
+    func loadProducts() async throws -> [BuyoutProduct] { [] }
+    func purchase(productId: String) async throws -> BuyoutPurchaseOutcome { .userCancelled }
+
+    func currentVerifiedEntitlements() async -> Set<String> {
+        let (gate, capturedSnapshot): (AsyncGate?, Set<String>) = lock.withLock {
+            callCount += 1
+            let g = nextGate
+            nextGate = nil
+            return (g, activeEntitlements)
+        }
+        if let gate {
+            await gate.enterAndWaitForRelease()
+        }
+        return capturedSnapshot
+    }
+
+    func transactionUpdates() -> AsyncStream<VerifiedBuyoutTransaction> {
+        AsyncStream { $0.finish() }
+    }
+
+    func cachedOriginalAppVersion() async -> Int64? { nil }
+
+    func restorePurchases() async throws -> VerifiedPurchaseSnapshot {
+        if let override = lock.withLock({ restoreSnapshot }) {
+            return override
+        }
+        return VerifiedPurchaseSnapshot(activeProductIds: lock.withLock { activeEntitlements })
+    }
+}
+
+private final class ToggleableTrialLedger: TrialKeychainLedger, @unchecked Sendable {
+    private let lock = NSLock()
+    private var loadError: Error?
+    private var stored: TrialLedgerRecord?
+
+    init(stored: TrialLedgerRecord? = nil, loadError: Error? = nil) {
+        self.stored = stored
+        self.loadError = loadError
+    }
+
+    func setLoadError(_ error: Error?) {
+        lock.withLock { loadError = error }
+    }
+
+    func load() throws -> TrialLedgerRecord? {
+        try lock.withLock {
+            if let loadError { throw loadError }
+            return stored
+        }
+    }
+
+    func save(_ record: TrialLedgerRecord) throws {
+        lock.withLock { stored = record }
+    }
+
+    func delete() throws {
+        lock.withLock { stored = nil }
+    }
 }
 
 private final class FailingWriteTrialLedger: TrialKeychainLedger, @unchecked Sendable {

@@ -204,8 +204,24 @@ final class DisconnectManifestTests: XCTestCase {
         try populate(tmp.url)
         try applyDisconnectManifest(root: tmp.url, runtime: RecordingRuntime())
         XCTAssertEqual(unregisteredStatePaths(root: tmp.url), [])
+
+        // 负向门禁：.keychain 行绝不能误匹配存储根下同名的文件系统路径。
+        let keychainLookalikePath = tmp.file(EntitlementConstants.trialLedgerKeychainIdentifier)
+        try FileManager.default.createDirectory(
+            at: keychainLookalikePath.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try Data("{}".utf8).write(to: keychainLookalikePath)
+        XCTAssertEqual(
+            unregisteredStatePaths(root: tmp.url),
+            [EntitlementConstants.trialLedgerKeychainIdentifier]
+        )
+
         tmp.write("unregistered-entitlement-cache.json", "{}")
-        XCTAssertEqual(unregisteredStatePaths(root: tmp.url), ["unregistered-entitlement-cache.json"])
+        XCTAssertEqual(
+            unregisteredStatePaths(root: tmp.url),
+            [EntitlementConstants.trialLedgerKeychainIdentifier, "unregistered-entitlement-cache.json"]
+        )
     }
 
     /// 每一行都有依据，CLEAR / RESET / STOP 只出现在定过语义的行上。

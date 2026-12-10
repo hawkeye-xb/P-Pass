@@ -168,6 +168,11 @@ struct LiveStoreKit2Client: StoreKit2Client {
         }
     }
 
+    /// 解析签名收据中的构建号（复用纯逻辑 `parseOriginalAppVersion`，Sandbox `"1.0"` 与营销版本号返回 `nil`）。
+    static func parseBuildNumber(_ raw: String?) -> Int64? {
+        EntitlementEvaluator.parseOriginalAppVersion(raw)
+    }
+
     func cachedOriginalAppVersion() async -> Int64? {
         // 仅读系统缓存签名收据，启动期绝不弹 Apple ID 登录框。
         guard let verification = try? await AppTransaction.shared else {
@@ -176,7 +181,7 @@ struct LiveStoreKit2Client: StoreKit2Client {
         guard case let .verified(appTransaction) = verification else {
             return nil
         }
-        return EntitlementEvaluator.parseOriginalAppVersion(appTransaction.originalAppVersion)
+        return Self.parseBuildNumber(appTransaction.originalAppVersion)
     }
 
     func restorePurchases() async throws -> VerifiedPurchaseSnapshot {
@@ -185,7 +190,7 @@ struct LiveStoreKit2Client: StoreKit2Client {
         if let refreshed = try? await AppTransaction.refresh(),
            case let .verified(appTransaction) = refreshed
         {
-            originalVersion = EntitlementEvaluator.parseOriginalAppVersion(appTransaction.originalAppVersion)
+            originalVersion = Self.parseBuildNumber(appTransaction.originalAppVersion)
         } else {
             originalVersion = await cachedOriginalAppVersion()
         }

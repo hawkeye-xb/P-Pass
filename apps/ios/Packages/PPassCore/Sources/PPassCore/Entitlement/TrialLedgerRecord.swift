@@ -7,6 +7,7 @@ public enum TrialLedgerError: Error, Equatable, CustomStringConvertible, Sendabl
     case corruptData(String)
     case readBackMismatch
     case graceAlreadyUsed
+    case graceNotEligible
 
     public var description: String {
         switch self {
@@ -20,6 +21,8 @@ public enum TrialLedgerError: Error, Equatable, CustomStringConvertible, Sendabl
             return "trial ledger keychain read-back mismatch"
         case .graceAlreadyUsed:
             return "one-time grace period has already been used"
+        case .graceNotEligible:
+            return "one-time grace period can only be activated after trial expires"
         }
     }
 }

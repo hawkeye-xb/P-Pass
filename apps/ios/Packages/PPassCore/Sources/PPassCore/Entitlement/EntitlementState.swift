@@ -25,12 +25,13 @@ public enum EntitlementState: Equatable, Sendable {
     case trial(daysRemaining: Int)
     case grace(daysRemaining: Int)
     case expiredReadOnly(canExtendGrace: Bool)
+    case ledgerUnavailable
 
     public var canWriteAndCleanup: Bool {
         switch self {
         case .unlocked, .notStarted, .trial, .grace:
             return true
-        case .expiredReadOnly:
+        case .expiredReadOnly, .ledgerUnavailable:
             return false
         }
     }
