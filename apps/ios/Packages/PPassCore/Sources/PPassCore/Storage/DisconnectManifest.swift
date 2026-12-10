@@ -7,6 +7,7 @@ public enum DisconnectBase: Equatable, Sendable {
     case storageRoot
     case caches
     case tmp
+    case keychain
 }
 
 /// 存储根之外的两个根。生产用 [system]；测试注入临时目录——**不传就不碰这两个根**（包测试跑在开发机上，不许误删真缓存）。
@@ -105,12 +106,14 @@ public enum DisconnectState: CaseIterable, Sendable {
     case savedToGallery
     case pairingRemovedNotice
     case reviewPrompt
+    case trialLedger
 
     /// 路径相对哪个根。运行时行没有路径，按存储根算。
     public var base: DisconnectBase {
         switch self {
         case .originalVideoCache, .thumb256BucketCache, .large1440BucketCache, .videoSegmentsBucketCache, .originalsBucketCache: return .caches
         case .originalShareTemp, .batchShareTemp, .fetchScratch, .importScratch, .pickedScratch: return .tmp
+        case .trialLedger: return .keychain
         default: return .storageRoot
         }
     }
@@ -153,6 +156,7 @@ public enum DisconnectState: CaseIterable, Sendable {
         case .savedToGallery: return SavedToGalleryStore.fileName
         case .pairingRemovedNotice: return PairingRemovedNoticeStore.fileName
         case .reviewPrompt: return ReviewPromptPrefs.fileName
+        case .trialLedger: return EntitlementConstants.trialLedgerKeychainIdentifier
         }
     }
 
@@ -210,6 +214,7 @@ public enum DisconnectState: CaseIterable, Sendable {
         case .savedToGallery: return "#1152：「保存到相册」的去重记录（内容哈希 → 相册 localIdentifier），记着这台电脑的哪些照片存进过本机相册，断开清掉；原先在 UserDefaults（清不掉、进备份），现在是存储根里的文件（整个存储根不进备份）。iOS 独有（Android 的「已保存」是 MediaStore 里的现成条目，没有这份记录）"
         case .pairingRemovedNotice: return "#1964：被电脑端移除配对、「被拒即清理」删掉本地配对后的一次性说明标记（对位 Android PairingRemovedNoticeStore，#1219）。标记在清理**之后**写入，必须活过这次清理，用户在下一次未配对页看到说明后由界面清掉；重新配对成功也会顺手清。断开清单本身不碰它"
         case .reviewPrompt: return "#2246（iOS 独有）：首页静默评分轻提示条与「更多」页评分入口的终身仅一次交互记录（review_prompt_prefs.json，KEEP）。同一用户终身最多触达一次，断开与换电脑不重置"
+        case .trialLedger: return "#2356（iOS 独有）：本机 Keychain 30+7 试用账本（kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly，KEEP）。断开配对、换电脑与同设备重装均不清除"
         }
     }
 
@@ -247,6 +252,8 @@ public func applyDisconnectManifest(root: URL, runtime: DisconnectRuntime, logge
                 case .caches, .tmp:
                     guard let external else { logger.log("disconnect: row \(state) skipped (no external roots given)"); continue }
                     try deleteMatching(state.base == .caches ? external.caches : external.tmp, state)
+                case .keychain:
+                    preconditionFailure("\(state): keychain items cannot be deleted via filesystem clear")
                 }
             case .reset:
                 switch state {

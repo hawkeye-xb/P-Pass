@@ -53,6 +53,7 @@ targets:
       - sdk: Network.framework
       - sdk: SystemConfiguration.framework
       - sdk: Security.framework
+      - sdk: StoreKit.framework
       - sdk: libresolv.tbd
     settings:
       base:
@@ -94,6 +95,8 @@ targets:
     platform: iOS
     sources:
       - path: PPassTests
+      - path: Config/PPassBuyout.storekit
+        buildPhase: resources
     dependencies:
       - target: PPass
       # 只为 import PPassCore 的值类型；代码已链进宿主 App，测试 bundle 不再链一份。
@@ -134,6 +137,11 @@ schemes:
     build:
       targets:
         PPass: all
+    run:
+      storeKitConfiguration: Config/PPassBuyout.storekit
     test:
+      environmentVariables:
+        CI: $(CI)
+        GITHUB_ACTIONS: $(GITHUB_ACTIONS)
       targets:
         - PPassTests
