@@ -325,6 +325,7 @@ struct AlbumDetailScreen: View {
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var showDeleteConfirm = false
+    @State private var showCleanupSheet = false
     @State private var toast: String?
 
     init(initialAlbum: AlbumSummaryV2, albumsModel: AlbumsModel) {
@@ -362,6 +363,17 @@ struct AlbumDetailScreen: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, PPUI.Layout.photosGutter)
                     .padding(.vertical, 8)
+            }
+
+            switch app.albumCleanupEntryKind(for: album, localNodeId: localNodeId) {
+            case .hidden:
+                EmptyView()
+            case .folderReadOnlySummary:
+                SafeCleanupFolderReadOnlyBanner()
+            case .cleanupEntry(let entryState):
+                SafeCleanupAlbumInlineBanner(entryState: entryState) {
+                    showCleanupSheet = true
+                }
             }
 
             content
@@ -456,6 +468,12 @@ struct AlbumDetailScreen: View {
                 }
             }
             Button(L.s("batch_cancel_action"), role: .cancel) {}
+        }
+        .sheet(isPresented: $showCleanupSheet) {
+            SafeCleanupSheet(
+                scope: .album(id: app.resolvedSourceAlbumId(for: album)),
+                scopeTitle: album.name
+            )
         }
         .alert(L.f("albums_delete_confirm_title", album.name), isPresented: $showDeleteConfirm) {
             Button(L.s("albums_delete_action"), role: .destructive) {

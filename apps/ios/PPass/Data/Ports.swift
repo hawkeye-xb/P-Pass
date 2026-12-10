@@ -367,12 +367,13 @@ struct NoPairingRemovedNotice: PairingRemovedNoticeService {
     func dismiss() {}
 }
 
-/// 首页静默评分轻提示条与「更多」页评分入口的终身交互状态端口（#2246）。
+/// 首页静默评分轻提示条、「更多」页评分入口与安全释放首次好评状态的终身交互状态端口（#2246、#2355）。
 protocol ReviewPromptService: AnyObject {
     func state() -> ReviewPromptState
     func recordBannerRated() throws
     func recordBannerDismissed() throws
     func recordMoreEntryTapped() throws
+    func recordCleanupReviewRequested() throws
 }
 
 final class NoopReviewPromptService: ReviewPromptService {
@@ -380,6 +381,79 @@ final class NoopReviewPromptService: ReviewPromptService {
     func recordBannerRated() throws {}
     func recordBannerDismissed() throws {}
     func recordMoreEntryTapped() throws {}
+    func recordCleanupReviewRequested() throws {}
+}
+
+/// 安全释放空间本地扫描快照（用于入口估算体积与预览页面展示）。
+struct SafeCleanupScanSnapshot: Equatable, Sendable {
+    let filterResult: SafeCleanupFilterResult
+    let photoAccessDenied: Bool
+    let folderSummary: FolderCleanupSummary?
+
+    static let empty = SafeCleanupScanSnapshot(
+        filterResult: SafeCleanupFilterResult(
+            eligible: [],
+            totalEstimatedBytes: 0,
+            cloudOptimizedCount: 0,
+            favoriteIncludedCount: 0,
+            excludedByTimeWindowCount: 0,
+            excludedByFavoriteCount: 0,
+            excludedByCannotDeleteCount: 0,
+            excludedByIncompleteLivePhotoCount: 0,
+            excludedByUnconfirmedOrMissingCount: 0,
+            excludedByFolderSourceCount: 0
+        ),
+        photoAccessDenied: false,
+        folderSummary: nil
+    )
+
+    var eligibleCount: Int { filterResult.eligible.count }
+    var estimatedBytes: Int64 { filterResult.totalEstimatedBytes }
+    var hasCloudOptimizedItems: Bool { filterResult.hasCloudOptimizedItems }
+}
+
+/// 手机端安全释放空间服务端口（#2355）。
+protocol SafeCleanupService: AnyObject {
+    var peerRole: CleanupPeerRole { get }
+    var desktopCapability: CleanupDesktopCapability { get }
+    func refreshDesktopCapability() async
+    func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot
+    func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome
+    func executeDeletion(
+        plan: SafeCleanupVerifiedPlan,
+        onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
+    ) async throws -> SafeCleanupExecutionResult
+}
+
+final class NoopSafeCleanupService: SafeCleanupService {
+    var peerRole: CleanupPeerRole { .unknown }
+    var desktopCapability: CleanupDesktopCapability { .unknown }
+
+    func refreshDesktopCapability() async {}
+
+    func scan(scope _: SafeCleanupScope, options _: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
+        .empty
+    }
+
+    func verify(candidates _: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {
+        .nothingToDelete(skippedMissingCount: 0)
+    }
+
+    func executeDeletion(
+        plan _: SafeCleanupVerifiedPlan,
+        onProgress _: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
+    ) async throws -> SafeCleanupExecutionResult {
+        SafeCleanupExecutionResult(
+            deletedCount: 0,
+            freedBytes: 0,
+            committedBatches: 0,
+            totalBatches: 0,
+            skippedMissingCount: 0,
+            skippedCannotDeleteCount: 0,
+            cancelledMidWay: false,
+            includesCloudOptimizedItems: false
+        )
+    }
 }
 
 extension PairingService {
@@ -651,6 +725,7 @@ struct Backend {
     var cacheStorage: CacheStorageService = NoopCacheStorage()
     var albums: AlbumService = NoopAlbumService()
     var reviewPrompt: ReviewPromptService = NoopReviewPromptService()
+    var safeCleanup: SafeCleanupService = NoopSafeCleanupService()
     var rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider()
     var livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
     var originals: (any OriginalAssetCoordinating)? = nil

@@ -877,7 +877,7 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         return false
     }
 
-    private static func readLocalData(of resource: PHAssetResource) async -> Data? {
+    static func readLocalData(of resource: PHAssetResource) async -> Data? {
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = false
         return await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in

@@ -128,6 +128,7 @@ final class FakeReviewPromptService: ReviewPromptService {
     func recordBannerRated() throws { current.bannerRated = true }
     func recordBannerDismissed() throws { current.bannerDismissed = true }
     func recordMoreEntryTapped() throws { current.moreEntryTapped = true }
+    func recordCleanupReviewRequested() throws { current.cleanupReviewRequested = true }
 }
 
 final class FakeEngine: BackupEngine {

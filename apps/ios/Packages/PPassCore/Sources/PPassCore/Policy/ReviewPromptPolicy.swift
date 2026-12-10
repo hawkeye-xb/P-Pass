@@ -6,16 +6,38 @@ public struct ReviewPromptState: Codable, Equatable, Sendable {
     public var bannerRated: Bool
     public var bannerDismissed: Bool
     public var moreEntryTapped: Bool
+    public var cleanupReviewRequested: Bool
 
-    public init(bannerRated: Bool = false, bannerDismissed: Bool = false, moreEntryTapped: Bool = false) {
+    enum CodingKeys: String, CodingKey {
+        case bannerRated
+        case bannerDismissed
+        case moreEntryTapped
+        case cleanupReviewRequested
+    }
+
+    public init(
+        bannerRated: Bool = false,
+        bannerDismissed: Bool = false,
+        moreEntryTapped: Bool = false,
+        cleanupReviewRequested: Bool = false
+    ) {
         self.bannerRated = bannerRated
         self.bannerDismissed = bannerDismissed
         self.moreEntryTapped = moreEntryTapped
+        self.cleanupReviewRequested = cleanupReviewRequested
     }
 
-    /// 任一交互（首页点去评分、首页点关闭、更多页点评分）发生过，即终身不再展示首页轻提示条。
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.bannerRated = try c.decodeIfPresent(Bool.self, forKey: .bannerRated) ?? false
+        self.bannerDismissed = try c.decodeIfPresent(Bool.self, forKey: .bannerDismissed) ?? false
+        self.moreEntryTapped = try c.decodeIfPresent(Bool.self, forKey: .moreEntryTapped) ?? false
+        self.cleanupReviewRequested = try c.decodeIfPresent(Bool.self, forKey: .cleanupReviewRequested) ?? false
+    }
+
+    /// 任一交互（首页点去评分、首页点关闭、更多页点评分、首次安全释放后好评请求）发生过，即终身共享抑制。
     public var isSuppressed: Bool {
-        bannerRated || bannerDismissed || moreEntryTapped
+        bannerRated || bannerDismissed || moreEntryTapped || cleanupReviewRequested
     }
 }
 
@@ -101,6 +123,41 @@ public enum ReviewPromptPolicy {
         guard input.failed == 0, input.unfinished == 0 else { return false }
         guard !input.isRunning, !input.isPaused, !input.isTrouble else { return false }
         guard !input.state.isSuppressed else { return false }
+        return true
+    }
+
+    /// 首次安全释放空间完成后的原生好评延时（1.5–2.0s 窗口内，取 1.8s）。
+    public static let cleanupReviewDelayMs: Int64 = 1_800
+
+    /// 首次安全释放后触发系统原生 `AppStore.requestReview` 的门禁输入（`INV-8`）。
+    public struct CleanupReviewInput: Equatable, Sendable {
+        public let isDemo: Bool
+        public let deletedCount: Int
+        public let hadError: Bool
+        public let cancelled: Bool
+        public let state: ReviewPromptState
+
+        public init(
+            isDemo: Bool,
+            deletedCount: Int,
+            hadError: Bool,
+            cancelled: Bool,
+            state: ReviewPromptState
+        ) {
+            self.isDemo = isDemo
+            self.deletedCount = deletedCount
+            self.hadError = hadError
+            self.cancelled = cancelled
+            self.state = state
+        }
+    }
+
+    /// 仅首次非 Demo 真实完成安全释放（已删 >= 1 项、无错、未中途取消，且未与既有好评终身抑制冲突）时返回 true。
+    public static func shouldRequestCleanupReview(_ input: CleanupReviewInput) -> Bool {
+        guard !input.isDemo else { return false }
+        guard !input.hadError, !input.cancelled else { return false }
+        guard input.deletedCount >= 1 else { return false }
+        guard !input.state.cleanupReviewRequested, !input.state.isSuppressed else { return false }
         return true
     }
 }
