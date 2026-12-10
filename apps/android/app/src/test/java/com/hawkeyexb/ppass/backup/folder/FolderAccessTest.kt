@@ -213,4 +213,45 @@ class FolderAccessTest {
         assertEquals(rawNew, registry.record(sourceA)?.treeUri)
         assertEquals(rawB, registry.record(sourceB)?.treeUri)
     }
+
+    @Test
+    fun backed_up_count_is_the_intersection_of_current_folder_items_and_live_confirmed_orders() {
+        val record = FolderRecord(
+            id = "src",
+            displayName = "Camera",
+            treeUri = "content://tree/primary%3ADCIM",
+            bucketId = 77L,
+            items = mapOf(
+                "a" to FolderItem("DCIM/a.jpg", 101L),
+                "b" to FolderItem("DCIM/b.jpg", 102L),
+                // 已移出目录的旧项不在 record.items 里，即使账本里还有同 bucket 的旧订单也不得计数。
+                "c" to FolderItem("DCIM/c.jpg", 103L),
+            ),
+        )
+        fun order(id: Long, mediaId: Long, missing: Boolean = false, hash: String? = "h".repeat(64)) =
+            com.hawkeyexb.ppass.backup.order.Order(
+                id = id,
+                mediaId = mediaId,
+                sourceVersion = "1:4096",
+                bucketId = 77L,
+                contentHash = hash,
+                state = com.hawkeyexb.ppass.backup.order.OrderState.CONFIRMED,
+                attempts = 0,
+                pairingId = "pair",
+                createdAtMs = 0L,
+                updatedAtMs = 0L,
+                sourceMissing = missing,
+            )
+
+        val orders = listOf(
+            order(1, 101L),
+            order(2, 102L, missing = true),
+            order(3, 103L),
+            // 旧订单：同 bucket 但当前目录已无该 mediaId。
+            order(4, 999L),
+            // 当前目录内但没有 hash（未完成入库）不计数。
+            order(5, 101L, hash = null),
+        )
+        assertEquals(2, backedUpCountFor(record, orders))
+    }
 }

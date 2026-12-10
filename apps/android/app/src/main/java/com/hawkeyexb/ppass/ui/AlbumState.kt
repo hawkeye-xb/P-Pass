@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.folder.isFolderId
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumItemsReply
 import com.hawkeyexb.ppass.proto.AlbumSummary
@@ -26,8 +27,13 @@ internal data class LocalSourceAlbumMirror(
     val name: String,
     val confirmedHashes: List<String> = emptyList(),
     val coverHash: String? = confirmedHashes.firstOrNull(),
+    /** 同名来源相册合并后对应的全部 bucket；单目录时即 `{bucketId}`。 */
+    val bucketIds: Set<Long> = setOf(bucketId),
 ) {
     val albumId: String get() = "$LOCAL_MIRROR_ALBUM_PREFIX$bucketId"
+
+    /** 合并镜像必须保留完整 bucket 集合，释放范围不能只取第一个目录。 */
+    val allBucketIds: Set<Long> get() = bucketIds.ifEmpty { setOf(bucketId) }
 
     fun toAlbumSummary(localNodeId: String?): AlbumSummary = AlbumSummary(
         albumId = albumId,
@@ -110,6 +116,32 @@ internal fun findMatchingLocalMirror(
         name = first.name,
         confirmedHashes = mergedHashes,
         coverHash = matched.firstNotNullOfOrNull { it.coverHash } ?: mergedHashes.firstOrNull(),
+        bucketIds = matched.flatMapTo(LinkedHashSet()) { it.allBucketIds },
+    )
+}
+
+/**
+ * 来源相册详情的释放范围：单目录相册按原 bucket 限域；同名合并相册保留完整 bucket 集合，
+ * 并与合并后的 hash 集求交集。素材文件夹（`isFolderId`）永不提供释放入口。
+ */
+internal fun cleanupFilterForSourceAlbum(
+    album: AlbumSummary,
+    mirror: LocalSourceAlbumMirror?,
+): com.hawkeyexb.ppass.backup.cleanup.CleanupFilter? {
+    if (album.kind != ALBUM_KIND_SOURCE) return null
+    val hashes = mirror?.confirmedHashes
+        ?.mapNotNull { it.trim().takeIf { h -> h.isNotEmpty() } }
+        ?.toSet()
+        ?.takeIf { it.isNotEmpty() }
+    val rawBuckets = mirror?.allBucketIds
+        ?: album.albumId.removePrefix(LOCAL_MIRROR_ALBUM_PREFIX).toLongOrNull()?.let { setOf(it) }
+        ?: emptySet()
+    if (rawBuckets.isNotEmpty() && rawBuckets.all(::isFolderId)) return null
+    val buckets = rawBuckets.filterNot(::isFolderId).toSet()
+    if (buckets.isEmpty() && hashes == null) return null
+    return com.hawkeyexb.ppass.backup.cleanup.CleanupFilter(
+        bucketIds = buckets.takeIf { it.isNotEmpty() },
+        hashes = hashes,
     )
 }
 

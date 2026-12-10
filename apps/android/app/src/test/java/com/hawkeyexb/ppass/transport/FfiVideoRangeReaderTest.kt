@@ -505,11 +505,27 @@ class FfiVideoRangeReaderTest {
                 }
             }
         }
+        val successfulReads = AtomicInteger(0)
         val readerThread = Thread {
             try {
                 assertTrue(startGate.await(5, TimeUnit.SECONDS))
                 while (writersDone.count > 0) {
-                    val bytes = targetFile.readBytes()
+                    // Windows：读取方打开目标文件的瞬间可能正好撞上 ATOMIC_MOVE 替换，
+                    // 系统可能报可识别的共享冲突（“另一个程序正在使用此文件”）。这不是分片损坏：
+                    // 替换要么保留旧的完整文件，要么发布新的完整文件；仅这类共享冲突允许重试。
+                    // FileNotFoundException（目标短暂消失）与其余 IOException 必须让测试失败。
+                    val bytes = try {
+                        targetFile.readBytes()
+                    } catch (missing: java.io.FileNotFoundException) {
+                        if (isWindowsSharingConflict(missing)) continue
+                        throw AssertionError("原子替换期间目标文件不得短暂消失", missing)
+                    } catch (missing: java.nio.file.NoSuchFileException) {
+                        throw AssertionError("原子替换期间目标文件不得短暂消失", missing)
+                    } catch (io: IOException) {
+                        if (isWindowsSharingConflict(io)) continue
+                        throw io
+                    }
+                    successfulReads.incrementAndGet()
                     if (!bytes.contentEquals(payload)) {
                         throw AssertionError("并发原子替换期间读到损坏分片：size=${bytes.size}")
                     }
@@ -526,6 +542,7 @@ class FfiVideoRangeReaderTest {
         readerThread.join(10_000)
 
         assertNull("并发覆写与读取不得出现文件短暂消失或损坏", failure.get())
+        assertTrue("并发读取必须至少成功执行一次，不能全部被异常跳过", successfulReads.get() > 0)
         assertArrayEquals(payload, targetFile.readBytes())
         val leftoverTmp = cache.bucketDir(CacheBucket.VIDEO_SEGMENT).listFiles()
             ?.filter { it.name.endsWith(".tmp") }
@@ -705,5 +722,20 @@ class FfiVideoRangeReaderTest {
         assertEquals("协程取消时必须关闭已打开的 Rust VideoRangeStream", 1, streamShutdowns.get())
         assertEquals("协程取消时必须销毁已打开的 Rust VideoRangeStream 句柄", 1, streamCloses.get())
         assertTrue("协程取消后 #434 inFlight 租约必须归零", client.closeIfIdle())
+    }
+
+    /** 只识别 Windows 的“文件正被另一进程使用”共享冲突；其余 IOException 一律不吞。 */
+    private fun isWindowsSharingConflict(error: IOException): Boolean {
+        val messages = mutableListOf<String>()
+        var current: Throwable? = error
+        while (current != null) {
+            current.message?.let { messages += it }
+            current = current.cause
+        }
+        val text = messages.joinToString(" ").lowercase()
+        return text.contains("being used by another process") ||
+            text.contains("另一个程序正在使用此文件") ||
+            text.contains("sharing violation") ||
+            text.contains("sharing conflict")
     }
 }

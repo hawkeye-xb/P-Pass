@@ -6,10 +6,39 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import com.hawkeyexb.ppass.backup.flow.SourceUnavailableException
+import com.hawkeyexb.ppass.backup.order.Order
+import com.hawkeyexb.ppass.backup.order.OrderState
 import java.io.File
 
-/** 二级页展示用的一条目录来源（[com.hawkeyexb.ppass.ui.FolderUi] 的装配侧形状）。 */
-data class FolderEntry(val sourceId: String, val name: String, val needsPermission: Boolean)
+/**
+ * 二级页展示用的一条目录来源（[com.hawkeyexb.ppass.ui.FolderUi] 的装配侧形状）。
+ * [localCount] = 本机该目录已枚举到的文件数；[backedUpCount] = 其中已确认备份（有 contentHash）的张数。
+ * 素材文件夹没有系统回收站语义，只做核对视图，永不纳入一键代删（#1732 M3）。
+ */
+data class FolderEntry(
+    val sourceId: String,
+    val name: String,
+    val needsPermission: Boolean,
+    val localCount: Int = 0,
+    /** null = 运行时尚未就绪/读取失败（未知），绝不伪装成真实的 0。 */
+    val backedUpCount: Int? = null,
+)
+
+/** 只统计当前目录项目（mediaId 交集）里已确认、有 hash 且本机仍在的订单，避免移出目录后继续计数。 */
+internal fun backedUpCountFor(
+    record: FolderRecord,
+    orders: List<Order>,
+): Int {
+    val mediaIds = record.items.values.mapTo(HashSet(record.items.size)) { it.mediaId }
+    val backedUp = HashSet<Long>(mediaIds.size)
+    for (order in orders) {
+        if (order.mediaId !in mediaIds) continue
+        if (order.state != OrderState.CONFIRMED) continue
+        if (order.sourceMissing || order.contentHash.isNullOrBlank()) continue
+        backedUp += order.mediaId
+    }
+    return backedUp.size
+}
 
 object FolderAccess {
 
@@ -23,21 +52,45 @@ object FolderAccess {
                 .also { instance = it }
         }
 
-    /** 二级页列表：名称 + 授权状态。状态按真实 SAF 可用性判（每个来源一层 query，不递归）。 */
+    /** 二级页列表：名称 + 授权状态 + 本机/已备份核对数。状态按真实 SAF 可用性判（每个来源一层 query，不递归）。 */
     fun listEntries(context: Context): List<FolderEntry> {
         val app = context.applicationContext
-        return registry(app).allRecords().map { record ->
-            val tree = treeFor(app, record)
-            val ok = try {
-                tree.checkReadable()
-                true
-            } catch (_: SourceUnavailableException) {
-                false
-            } catch (_: Exception) {
-                false
-            }
-            FolderEntry(record.id, record.displayName, needsPermission = !ok)
+        // 运行时未构造或读取异常 → null（未知）；只有真正读到账本才可能是 0。
+        val orders: List<Order>? = try {
+            val runtime = com.hawkeyexb.ppass.backup.flow.liveFlowRuntime()
+            runtime?.store?.readCurrentOrders { seq -> seq.toList() }
+        } catch (_: Exception) {
+            null
         }
+        if (orders == null) {
+            return registry(app).allRecords().map { record ->
+                FolderEntry(
+                    sourceId = record.id,
+                    name = record.displayName,
+                    needsPermission = !isReadable(app, record),
+                    localCount = record.items.size,
+                    backedUpCount = null,
+                )
+            }
+        }
+        return registry(app).allRecords().map { record ->
+            FolderEntry(
+                sourceId = record.id,
+                name = record.displayName,
+                needsPermission = !isReadable(app, record),
+                localCount = record.items.size,
+                backedUpCount = backedUpCountFor(record, orders),
+            )
+        }
+    }
+
+    private fun isReadable(app: Context, record: FolderRecord): Boolean = try {
+        treeFor(app, record).checkReadable()
+        true
+    } catch (_: SourceUnavailableException) {
+        false
+    } catch (_: Exception) {
+        false
     }
 
     /** 所有已登记的素材文件夹当前是否都可读（用于 SOURCE_UNAVAILABLE 自愈判定）。 */

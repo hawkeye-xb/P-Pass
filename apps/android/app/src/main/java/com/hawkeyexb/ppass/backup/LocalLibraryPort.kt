@@ -29,6 +29,14 @@ internal data class LocalGalleryHit(
     val source: LocalGallerySource,
 )
 
+/** 实际被移入系统回收站的一条本机资产（按 mediaId + 版本 + URI 精确落账，禁止只按 hash 连坐）。 */
+internal data class ReleasedLocalAsset(
+    val mediaId: Long,
+    val sourceVersion: String,
+    val mediaStoreUri: String,
+    val contentHash: String,
+)
+
 internal sealed interface UnbindReleasedResult {
     data object Completed : UnbindReleasedResult
     data class RetryRequired(val reason: String, val cause: Throwable? = null) : UnbindReleasedResult
@@ -63,9 +71,9 @@ internal interface LocalLibraryPort {
      * 仅当 OrderStore `sourceMissing` 与 `SavedToGalleryStore` 持久更新完成后才确认解绑；
      * 若订单写入失败或备份运行时未就绪，保留待解绑集合并返回 [UnbindReleasedResult.RetryRequired] 以便重试。
      */
-    suspend fun unbindReleasedAssets(hashes: Collection<String>): UnbindReleasedResult
+    suspend fun unbindReleasedAssets(released: Collection<ReleasedLocalAsset>): UnbindReleasedResult
 
-    fun pendingUnbindHashesSnapshot(): Set<String> = emptySet()
+    fun pendingUnbindAssetsSnapshot(): Set<ReleasedLocalAsset> = emptySet()
 
     /** 批量移除 `SavedToGalleryStore` 并立即刷新内存索引与修订版本号。 */
     suspend fun invalidate(hashes: Collection<String>)
@@ -83,12 +91,13 @@ internal class DefaultLocalLibraryPort(
     private val copyUriToFile: suspend (uri: String, dest: File) -> Boolean,
     private val openInputStreamFn: (uri: String) -> InputStream?,
     private val openFileDescriptorFn: (uri: String) -> ParcelFileDescriptor?,
-    private val markOrdersSourceMissing: suspend (Set<String>) -> Unit = ::markConfirmedOrdersSourceMissing,
+    private val markOrdersSourceMissing: suspend (Collection<ReleasedLocalAsset>) -> Unit =
+        ::markReleasedOrdersSourceMissing,
 ) : LocalLibraryPort {
     private val mutex = Mutex()
-    private val pendingUnbindHashes = HashSet<String>()
+    private val pendingUnbindAssets = LinkedHashSet<ReleasedLocalAsset>()
     @Volatile
-    private var pendingUnbindSnapshot: Set<String> = emptySet()
+    private var pendingUnbindSnapshot: Set<ReleasedLocalAsset> = emptySet()
     private val _revisions = MutableStateFlow(0L)
     override val revisions: StateFlow<Long> = _revisions.asStateFlow()
 
@@ -104,9 +113,15 @@ internal class DefaultLocalLibraryPort(
         if (savedEntry != null) {
             val bytesMismatch = asset.bytes > 0L && savedEntry.bytes > 0L && savedEntry.bytes != asset.bytes
             val expectedBytes = if (asset.bytes > 0L) asset.bytes else savedEntry.bytes
-            val valid = !bytesMismatch && runCatching {
+            // 验活是挂起调用：取消必须向上传播，绝不能把 CancellationException 当成「文件无效」
+            // 而把仍然有效的 SavedToGalleryStore 记录删掉。
+            val valid = !bytesMismatch && try {
                 verifySavedUri(savedEntry.uri, expectedBytes, hash)
-            }.getOrDefault(false)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
             if (valid) {
                 return LocalGalleryHit(
                     uri = savedEntry.uri,
@@ -122,7 +137,13 @@ internal class DefaultLocalLibraryPort(
             }
         }
 
-        val backupUri = runCatching { localOriginals.playableUri(asset) }.getOrNull()
+        val backupUri = try {
+            localOriginals.playableUri(asset)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
         if (!backupUri.isNullOrBlank()) {
             return LocalGalleryHit(
                 uri = backupUri,
@@ -131,7 +152,13 @@ internal class DefaultLocalLibraryPort(
             )
         }
 
-        val matched = runCatching { findSavedByDisplayName(asset) }.getOrNull()
+        val matched = try {
+            findSavedByDisplayName(asset)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
         if (matched != null) {
             mutex.withLock {
                 savedStore.put(hash, matched.uri, matched.bytes)
@@ -160,7 +187,13 @@ internal class DefaultLocalLibraryPort(
     }
 
     override suspend fun copyLocalOriginal(hit: LocalGalleryHit, dest: File): Boolean {
-        val copied = runCatching { copyUriToFile(hit.uri, dest) }.getOrDefault(false)
+        val copied = try {
+            copyUriToFile(hit.uri, dest)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
         if (!copied) {
             runCatching { dest.delete() }
             return false
@@ -185,18 +218,19 @@ internal class DefaultLocalLibraryPort(
         bumpRevision()
     }
 
-    override suspend fun unbindReleasedAssets(hashes: Collection<String>): UnbindReleasedResult {
-        val normalized = hashes.mapNotNull { h -> h.trim().takeIf { it.isNotEmpty() } }
-        val normalizedLower = normalized.map { it.lowercase() }
+    override suspend fun unbindReleasedAssets(released: Collection<ReleasedLocalAsset>): UnbindReleasedResult {
+        val normalized = released
+            .filter { it.mediaId > 0L && it.contentHash.isNotBlank() }
+            .map { it.copy(contentHash = it.contentHash.trim().lowercase()) }
         val allPending = mutex.withLock {
-            pendingUnbindHashes.addAll(normalizedLower)
-            pendingUnbindSnapshot = pendingUnbindHashes.toSet()
-            pendingUnbindHashes.toList()
+            pendingUnbindAssets.addAll(normalized)
+            pendingUnbindSnapshot = pendingUnbindAssets.toSet()
+            pendingUnbindAssets.toList()
         }
         if (allPending.isEmpty()) return UnbindReleasedResult.Completed
-        val targetSet = allPending.flatMapTo(HashSet(allPending.size * 2)) { listOf(it, it.uppercase()) }
         try {
-            markOrdersSourceMissing(targetSet)
+            // 只标记/删除本批实际移入回收站的条目；同 hash 的其他存活副本保持不动。
+            markOrdersSourceMissing(allPending)
         } catch (e: CancellationException) {
             throw e
         } catch (t: Throwable) {
@@ -207,9 +241,9 @@ internal class DefaultLocalLibraryPort(
         }
         try {
             mutex.withLock {
-                savedStore.remove(targetSet)
-                pendingUnbindHashes.removeAll(allPending.toSet())
-                pendingUnbindSnapshot = pendingUnbindHashes.toSet()
+                removeSavedEntriesFor(allPending)
+                pendingUnbindAssets.removeAll(allPending.toSet())
+                pendingUnbindSnapshot = pendingUnbindAssets.toSet()
             }
         } catch (e: CancellationException) {
             throw e
@@ -219,12 +253,25 @@ internal class DefaultLocalLibraryPort(
                 cause = t,
             )
         }
-        localOriginals.markSourceMissing(targetSet)
+        // 重新从 OrderStore 构建索引（而不是按 hash 整段删除）：同 hash 下仍有存活副本时
+        // B 会立即回到 LocalSourceIndex，不会被 A 的释放连坐。
+        localOriginals.invalidate()
+        localOriginals.currentIndex()
         bumpRevision()
         return UnbindReleasedResult.Completed
     }
 
-    override fun pendingUnbindHashesSnapshot(): Set<String> = pendingUnbindSnapshot
+    /** 只移除 URI 与本次实际释放条目重合的存回记录；hash 相同但 URI 不同的存活副本必须保留。 */
+    private fun removeSavedEntriesFor(released: Collection<ReleasedLocalAsset>) {
+        val releasedUris = released.mapNotNull { it.mediaStoreUri.takeIf(String::isNotBlank) }.toSet()
+        if (releasedUris.isEmpty()) return
+        val targets = savedStore.allEntries()
+            .filterValues { it.mediaStoreUri in releasedUris }
+            .keys
+        if (targets.isNotEmpty()) savedStore.remove(targets)
+    }
+
+    override fun pendingUnbindAssetsSnapshot(): Set<ReleasedLocalAsset> = pendingUnbindSnapshot
 
     override suspend fun invalidate(hashes: Collection<String>) {
         if (hashes.isEmpty()) return
@@ -245,7 +292,7 @@ internal class DefaultLocalLibraryPort(
 
     override suspend fun onDisconnect() {
         mutex.withLock {
-            pendingUnbindHashes.clear()
+            pendingUnbindAssets.clear()
             pendingUnbindSnapshot = emptySet()
             savedStore.clear()
         }
@@ -258,15 +305,22 @@ internal class DefaultLocalLibraryPort(
     }
 }
 
-internal fun markConfirmedOrdersSourceMissing(hashes: Set<String>) {
-    if (hashes.isEmpty()) return
+internal fun markReleasedOrdersSourceMissing(released: Collection<ReleasedLocalAsset>) {
+    if (released.isEmpty()) return
     val store = liveFlowRuntime()?.store
         ?: error("backup flow runtime unavailable for order unbind")
+    val refs = released.map {
+        Triple(it.mediaId, it.sourceVersion, it.contentHash.trim().lowercase())
+    }
     val orderIds = store.readCurrentOrders { orders ->
         orders.filter { order ->
-            order.state == OrderState.CONFIRMED &&
-                !order.sourceMissing &&
-                order.contentHash?.let { h -> h in hashes || h.lowercase() in hashes } == true
+            if (order.state != OrderState.CONFIRMED || order.sourceMissing) return@filter false
+            val hash = order.contentHash?.trim()?.lowercase() ?: return@filter false
+            refs.any { (mediaId, version, releasedHash) ->
+                order.mediaId == mediaId &&
+                    order.sourceVersion == version &&
+                    hash == releasedHash
+            }
         }.map { it.id }.toList()
     }
     for (id in orderIds) {

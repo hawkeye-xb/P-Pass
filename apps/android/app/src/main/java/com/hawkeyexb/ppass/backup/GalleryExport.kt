@@ -15,6 +15,7 @@ import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 private val legacyTempSeq = AtomicLong(0L)
@@ -445,6 +446,7 @@ suspend fun saveToGallery(context: Context, file: File, asset: AssetMeta): SaveR
     val isVideo = asset.mediaType.startsWith("video")
     val mime = sniffMimeFromHeader(file, isVideo)
     return saveStreamToGallery(context, asset, isVideo, mime) { file.inputStream() }
+        .also { recordSavedHashForResult(context, asset.hash, it) }
 }
 
 suspend fun saveUriToGallery(context: Context, sourceUri: Uri, asset: AssetMeta): SaveResult =
@@ -453,8 +455,114 @@ suspend fun saveUriToGallery(context: Context, sourceUri: Uri, asset: AssetMeta)
         val mime = sniffMimeFromUri(context, sourceUri, isVideo)
         saveStreamToGallery(context, asset, isVideo, mime) {
             context.contentResolver.openInputStream(sourceUri) ?: error("openInputStream returned null")
+        }.also { recordSavedHashForResult(context, asset.hash, it) }
+    }
+
+/**
+ * 存回新 `uri` 后把 `uri → 已知 hash` 回写 [HashCache]（#1732 M3 INV-7）：
+ * 下次扫描命中已知内容 hash，经 `flow.offer` 内容去重秒确认，0 字节重传。
+ */
+internal suspend fun recordSavedHashForResult(context: Context, hash: String, result: SaveResult) {
+    // 整个「读缓存快照 → 合并新映射 → 落盘」必须在同一把进程级锁内完成，否则并发存回会互相覆盖。
+    // 照片已经落盘成功；缓存写回不能因为调用方随后取消而把一次成功的存回报成失败。
+    withContext(NonCancellable) {
+        HashCache.withProcessWriteLock {
+            runCatching {
+                val uri = result.uri.toString()
+                if (uri.startsWith("file://")) {
+                    val path = Uri.parse(uri).path ?: uri.removePrefix("file://")
+                    val file = File(path)
+                    if (!file.isFile) return@runCatching
+                    recordSavedHashForResult(
+                        cacheFile = hashCacheFile(context),
+                        hash = hash,
+                        uri = uri,
+                        sdkInt = Build.VERSION.SDK_INT,
+                        generationModified = 0L,
+                        dateModified = file.lastModified() / 1000L,
+                        size = file.length(),
+                    )
+                } else {
+                    val projection = if (Build.VERSION.SDK_INT >= 30) {
+                        arrayOf(
+                            MediaStore.MediaColumns.SIZE,
+                            MediaStore.MediaColumns.DATE_MODIFIED,
+                            MediaStore.MediaColumns.GENERATION_MODIFIED,
+                        )
+                    } else {
+                        arrayOf(MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.DATE_MODIFIED)
+                    }
+                    context.contentResolver.query(result.uri, projection, null, null, null)?.use { row ->
+                        if (!row.moveToFirst()) return@use
+                        val size = row.getLong(0)
+                        val dateModified = row.getLong(1)
+                        val generationModified =
+                            if (Build.VERSION.SDK_INT >= 30 && row.columnCount > 2) row.getLong(2) else 0L
+                        recordSavedHashForResult(
+                            cacheFile = hashCacheFile(context),
+                            hash = hash,
+                            uri = uri,
+                            sdkInt = Build.VERSION.SDK_INT,
+                            generationModified = generationModified,
+                            dateModified = dateModified,
+                            size = size,
+                        )
+                    }
+                }
+            }
         }
     }
+}
+
+/**
+ * 生产写回的可测入口：从磁盘重新加载缓存、写入映射并立即 flush。
+ * 调用方必须已持有 [HashCache.withProcessWriteLock]（或本身就是唯一写者）。
+ */
+internal fun recordSavedHashForResult(
+    cacheFile: File,
+    hash: String,
+    uri: String,
+    sdkInt: Int,
+    generationModified: Long,
+    dateModified: Long,
+    size: Long,
+) {
+    val cache = HashCache(cacheFile)
+    recordSavedHashInCache(
+        cache = cache,
+        hash = hash,
+        uri = uri,
+        sdkInt = sdkInt,
+        generationModified = generationModified,
+        dateModified = dateModified,
+        size = size,
+    )
+    cache.flush()
+}
+
+/** 纯函数形式：与扫描侧 `hashCacheKey` 使用同一 key 口径，供单测反证「不再重算哈希」。 */
+internal fun recordSavedHashInCache(
+    cache: HashCache,
+    hash: String,
+    uri: String,
+    sdkInt: Int,
+    generationModified: Long,
+    dateModified: Long,
+    size: Long,
+) {
+    val clean = hash.trim().lowercase().takeIf { it.isNotEmpty() } ?: return
+    if (uri.isBlank()) return
+    cache.put(
+        hashCacheKey(
+            uri = uri,
+            generation = generationModified,
+            dateModified = dateModified,
+            bytes = size,
+            api30Plus = sdkInt >= 30,
+        ),
+        clean,
+    )
+}
 
 private suspend fun saveStreamToGallery(
     context: Context,

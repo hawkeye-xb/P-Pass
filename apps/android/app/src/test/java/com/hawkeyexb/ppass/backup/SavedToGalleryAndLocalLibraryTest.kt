@@ -191,7 +191,7 @@ class SavedToGalleryAndLocalLibraryTest {
         )
         val validUris = mutableSetOf("content://media/external/images/media/88")
         var displayNameMatch: SavedGalleryMatch? = null
-        val markedMissingHashes = mutableListOf<Set<String>>()
+        val releasedRefs = mutableListOf<Collection<ReleasedLocalAsset>>()
 
         val port = DefaultLocalLibraryPort(
             savedStore = savedStore,
@@ -201,10 +201,19 @@ class SavedToGalleryAndLocalLibraryTest {
             copyUriToFile = { _, dest -> dest.writeText("copied"); true },
             openInputStreamFn = { null },
             openFileDescriptorFn = { null },
-            markOrdersSourceMissing = { hashes ->
-                markedMissingHashes += hashes
-                currentOrders = currentOrders.map {
-                    if (it.contentHash in hashes) it.copy(sourceMissing = true) else it
+            markOrdersSourceMissing = { released ->
+                releasedRefs += released
+                currentOrders = currentOrders.map { order ->
+                    if (released.any {
+                            it.mediaId == order.mediaId &&
+                                it.sourceVersion == order.sourceVersion &&
+                                it.contentHash.equals(order.contentHash, ignoreCase = true)
+                        }
+                    ) {
+                        order.copy(sourceMissing = true)
+                    } else {
+                        order
+                    }
                 }
             },
         )
@@ -238,9 +247,16 @@ class SavedToGalleryAndLocalLibraryTest {
         assertEquals(LocalGallerySource.BACKUP_LEDGER, hitB!!.source)
 
         val revBeforeUnbind = port.revisions.value
-        port.unbindReleasedAssets(listOf(hashA, hashB))
+        port.unbindReleasedAssets(
+            listOf(
+                // 步骤 3 回填后 hashA 的实际存回记录已指向 uri 99。
+                ReleasedLocalAsset(99L, "1:4096", "content://media/external/images/media/99", hashA),
+                ReleasedLocalAsset(77L, "1:4096", "content://media/external/images/media/77", hashB),
+            ),
+        )
         assertTrue(port.revisions.value > revBeforeUnbind)
-        assertTrue(markedMissingHashes.any { hashA in it && hashB in it })
+        assertEquals(1, releasedRefs.size)
+        assertEquals(2, releasedRefs.single().size)
         assertNull("解绑后 SavedToGalleryStore 必须立即清掉 hashA", savedStore.get(hashA))
         assertNull("解绑后 LocalFirstOriginals 内存索引必须立即屏蔽 hashB", localOriginals.peekFind(hashB))
 
@@ -521,29 +537,130 @@ class SavedToGalleryAndLocalLibraryTest {
             copyUriToFile = { _, _ -> false },
             openInputStreamFn = { null },
             openFileDescriptorFn = { null },
-            markOrdersSourceMissing = { hashes ->
+            markOrdersSourceMissing = { released ->
                 if (!orderWriteHealthy) error("backup flow runtime unavailable")
-                orders = orders.map {
-                    if (it.contentHash in hashes) it.copy(sourceMissing = true) else it
+                orders = orders.map { order ->
+                    if (released.any {
+                            it.mediaId == order.mediaId &&
+                                it.sourceVersion == order.sourceVersion &&
+                                it.contentHash.equals(order.contentHash, ignoreCase = true)
+                        }
+                    ) {
+                        order.copy(sourceMissing = true)
+                    } else {
+                        order
+                    }
                 }
             },
         )
         port.recordSavedToGallery(hashA, "content://media/external/images/media/80", 4096L)
         assertNotNull(port.resolveValidLocalOriginal(asset(hashB)))
 
+        val released = listOf(
+            ReleasedLocalAsset(90L, "1:4096", "content://media/external/images/media/90", hashB),
+            ReleasedLocalAsset(80L, "1:4096", "content://media/external/images/media/80", hashA),
+        )
         // 运行时不可用/写盘异常时返回 RetryRequired，保留待解绑集合且不假清本地态
-        val failedRes = port.unbindReleasedAssets(listOf(hashA, hashB))
+        val failedRes = port.unbindReleasedAssets(released)
         assertTrue(failedRes is UnbindReleasedResult.RetryRequired)
-        assertEquals(setOf(hashA, hashB), port.pendingUnbindHashesSnapshot())
+        assertEquals(released.toSet(), port.pendingUnbindAssetsSnapshot())
         assertNotNull("解绑未完成前不得提前丢失 savedStore", savedStore.entry(hashA))
 
         // 恢复后重试即使不再传参也应自动补完待解绑列表
         orderWriteHealthy = true
         val retryRes = port.unbindReleasedAssets(emptyList())
         assertEquals(UnbindReleasedResult.Completed, retryRes)
-        assertTrue(port.pendingUnbindHashesSnapshot().isEmpty())
+        assertTrue(port.pendingUnbindAssetsSnapshot().isEmpty())
         assertNull(savedStore.entry(hashA))
         assertNull(localOriginals.peekFind(hashB))
         assertNull(port.resolveValidLocalOriginal(asset(hashB)))
+    }
+
+    @Test
+    fun sameHashSurvivingCopyKeepsItsOrderIndexAndSavedRecordWhenTheOtherCopyIsReleased() = runBlocking {
+        val dir = tmp.newFolder("lib-same-hash")
+        val savedStore = SavedToGalleryStore(dir)
+        val reader = MemoryOriginalReader().apply {
+            validUris += "content://media/external/images/media/91"
+            validUris += "content://media/external/images/media/92"
+        }
+        // A（本批释放）与 B（同 hash、仍存活且不在本批）都是 CONFIRMED。
+        var orders = listOf(
+            Order(
+                id = 401L,
+                mediaId = 91L,
+                sourceVersion = "1:4096",
+                bucketId = 1L,
+                contentHash = hashB,
+                state = OrderState.CONFIRMED,
+                attempts = 0,
+                pairingId = "pair",
+                createdAtMs = 0L,
+                updatedAtMs = 0L,
+                sourceMissing = false,
+            ),
+            Order(
+                id = 402L,
+                mediaId = 92L,
+                sourceVersion = "1:4096",
+                bucketId = 1L,
+                contentHash = hashB,
+                state = OrderState.CONFIRMED,
+                attempts = 0,
+                pairingId = "pair",
+                createdAtMs = 0L,
+                updatedAtMs = 0L,
+                sourceMissing = false,
+            ),
+        )
+        val localOriginals = LocalFirstOriginals(
+            reader = reader,
+            loadIndex = { LocalSourceIndex.of(orders.asSequence()) },
+        )
+        val port = DefaultLocalLibraryPort(
+            savedStore = savedStore,
+            localOriginals = localOriginals,
+            verifySavedUri = { _, _, _ -> true },
+            findSavedByDisplayName = { null },
+            copyUriToFile = { _, _ -> false },
+            openInputStreamFn = { null },
+            openFileDescriptorFn = { null },
+            markOrdersSourceMissing = { released ->
+                orders = orders.map { order ->
+                    if (released.any {
+                            it.mediaId == order.mediaId &&
+                                it.sourceVersion == order.sourceVersion &&
+                                it.contentHash.equals(order.contentHash, ignoreCase = true)
+                        }
+                    ) {
+                        order.copy(sourceMissing = true)
+                    } else {
+                        order
+                    }
+                }
+            },
+        )
+        // B 的存回记录指向另一份仍存活副本（uri 92），不得被 A 的释放连坐删除。
+        savedStore.put(hashB, "content://media/external/images/media/92", 4096L)
+
+        port.unbindReleasedAssets(
+            listOf(
+                ReleasedLocalAsset(
+                    mediaId = 91L,
+                    sourceVersion = "1:4096",
+                    mediaStoreUri = "content://media/external/images/media/91",
+                    contentHash = hashB,
+                ),
+            ),
+        )
+
+        assertTrue("A 必须被标记 sourceMissing", orders.single { it.mediaId == 91L }.sourceMissing)
+        assertFalse("B 仍存活，绝不能被同 hash 连坐", orders.single { it.mediaId == 92L }.sourceMissing)
+        assertNotNull("B 的存回记录必须保留", savedStore.entry(hashB))
+        assertEquals(
+            "重建后的本地索引仍应指向存活的 B",
+            92L,
+            localOriginals.currentIndex().find(hashB)?.mediaId,
+        )
     }
 }

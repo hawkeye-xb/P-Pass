@@ -4,6 +4,10 @@ import android.content.Context
 import com.hawkeyexb.ppass.io.atomicReplace
 import java.io.File
 import java.io.InputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
@@ -71,12 +75,18 @@ class HashCache(private val file: File) {
             .filter { it.value in hashes }
             .mapTo(mutableSetOf()) { it.key.substringBefore('|') }
 
-    /** 通过 tmp+rename 落盘（通常在哈希阶段末调用一次以持久化命中）。 */
+    /** 通过唯一 tmp + 原子 rename 落盘（通常在哈希阶段末调用一次以持久化命中）。 */
     fun flush() {
-        file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(json.encodeToString(HashCacheState.serializer(), HashCacheState(memory)))
-        check(atomicReplace(tmp, file)) { "cannot persist hash cache" }
+        val dir = file.absoluteFile.parentFile ?: return
+        dir.mkdirs()
+        // 固定 `${file.name}.tmp` 会让两个并发 flush 互删/互覆盖；每次用独立临时文件。
+        val tmp = File.createTempFile("${file.name}.", ".tmp", dir)
+        try {
+            tmp.writeText(json.encodeToString(HashCacheState.serializer(), HashCacheState(memory)))
+            check(atomicReplace(tmp, file)) { "cannot persist hash cache" }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
     }
 
     /** 仅保留 uri 前缀位于 [validUris] 内的条目；集合未变化时不写盘。 */
@@ -86,5 +96,16 @@ class HashCache(private val file: File) {
             memory = kept
             flush()
         }
+    }
+
+    companion object {
+        /**
+         * 进程级写锁：缓存是「读文件 → 更新映射 → flush」的读改写，只锁 flush 仍会让旧快照
+         * 覆盖并发写入的新条目。所有存回写回必须在同一把锁内、且在 IO 调度器上完成。
+         */
+        private val processWriteMutex = Mutex()
+
+        internal suspend fun <T> withProcessWriteLock(block: () -> T): T =
+            processWriteMutex.withLock { withContext(Dispatchers.IO) { block() } }
     }
 }

@@ -205,6 +205,40 @@ class AlbumsAndBatchStateTest {
         assertEquals("h1", withServer.mine[0].coverHash)
         val matched = findMatchingLocalMirror(withServer.mine[0], listOf(cam1, cam2))
         assertEquals(listOf("h1", "h2", "h3"), matched?.confirmedHashes)
+        assertEquals(
+            "合并镜像必须保留完整 bucket 集合，释放范围不能只取第一个目录",
+            setOf(101L, 102L),
+            matched?.allBucketIds,
+        )
+
+        val filter = cleanupFilterForSourceAlbum(withServer.mine[0], matched)
+        assertEquals(setOf(101L, 102L), filter?.bucketIds)
+        assertEquals(listOf("h1", "h2", "h3"), filter?.hashes?.sorted())
+    }
+
+    @Test
+    fun folder_mirror_albums_never_offer_a_cleanup_entry() {
+        val folderBucket = com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG or 7L
+        val folderMirror = LocalSourceAlbumMirror(
+            bucketId = folderBucket,
+            name = "Camera",
+            confirmedHashes = listOf("h1"),
+            bucketIds = setOf(folderBucket),
+        )
+        assertNull(cleanupFilterForSourceAlbum(folderMirror.toAlbumSummary(me), folderMirror))
+        assertNull(
+            "没有本地镜像、只有 folder bucket 的服务端来源相册也不得提供入口",
+            cleanupFilterForSourceAlbum(
+                AlbumSummary(
+                    albumId = "local-mirror:$folderBucket",
+                    kind = ALBUM_KIND_SOURCE,
+                    ownerDevice = me,
+                    sourceKey = "Camera",
+                    name = "Camera",
+                ),
+                null,
+            ),
+        )
     }
 
     @Test

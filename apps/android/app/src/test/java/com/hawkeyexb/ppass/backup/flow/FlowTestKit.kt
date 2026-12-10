@@ -40,6 +40,10 @@ class FakeDelivery : ItemDelivery {
     /** 桌面上已有的内容 hash。 */
     val alreadyOnDesktop = mutableSetOf<String>()
 
+    /** 数据面实际发送的字节数（命中桌面去重时不增加）。 */
+    var sentBytes: Long = 0L
+        private set
+
     val deliveredMediaIds get() = requests.map { it.details.snapshot.mediaId }
 
     override suspend fun deliver(request: DeliveryRequest, onProgress: (Long) -> Unit): DeliveryOutcome {
@@ -53,7 +57,10 @@ class FakeDelivery : ItemDelivery {
         }
         progress(request, onProgress)
         // 桌面哈希命中时 offer 回复直接完成（零字节传输）。
-        if (request.contentHash !in alreadyOnDesktop) onProgress(request.details.sizeBytes)
+        if (request.contentHash !in alreadyOnDesktop) {
+            sentBytes += request.details.sizeBytes
+            onProgress(request.details.sizeBytes)
+        }
         val next = script.removeFirstOrNull() ?: { r -> confirmed(r) }
         return next(request)
     }
