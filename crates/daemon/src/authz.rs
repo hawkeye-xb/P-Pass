@@ -85,6 +85,9 @@ fn role_allows(role: Role, method: &str) -> bool {
     // （device.unpair 只作用于调用者自身，无需 owner 在场）。
     let self_unpair = method == methods::DEVICE_UNPAIR;
     let member_delivery = method.starts_with("backup.") || method.starts_with("flow.");
+    // #1732：实盘 `stat` 验真是释放手机原图的唯一依据——只许 member；
+    // viewer 一律 RoleForbidden，未配对一律 NotPaired（见 [`check`]）。
+    let member_verify_present = method == methods::ASSET_VERIFY_PRESENT;
     // 公共相册写入口：Viewer 一律在此拦截（RoleForbidden），Member 放行到
     // SQLite 单写者事务内按「创建者归属 + 电脑端兜底」矩阵做细粒度鉴权。
     let member_albums = matches!(
@@ -104,7 +107,9 @@ fn role_allows(role: Role, method: &str) -> bool {
     }
     match role {
         Role::Viewer => viewer_ok || self_unpair,
-        Role::Member => viewer_ok || self_unpair || member_delivery || member_albums,
+        Role::Member => {
+            viewer_ok || self_unpair || member_delivery || member_albums || member_verify_present
+        }
     }
 }
 
@@ -249,6 +254,30 @@ mod tests {
             );
         }
         assert!(!allowed(Some(&d), methods::PAIR_REQUEST));
+    }
+
+    /// #1732：实盘验真只放行 member。反证：把 `member_verify_present` 挪进
+    /// `viewer_ok`，viewer 那一条立刻变红。
+    #[test]
+    fn asset_verify_present_is_member_only() {
+        assert!(allowed(
+            Some(&device(Role::Member)),
+            methods::ASSET_VERIFY_PRESENT
+        ));
+        assert_eq!(
+            check(Some(&device(Role::Viewer)), methods::ASSET_VERIFY_PRESENT),
+            Decision::Deny {
+                reason: Reason::RoleForbidden
+            },
+            "viewer must get RoleForbidden"
+        );
+        assert_eq!(
+            check(None, methods::ASSET_VERIFY_PRESENT),
+            Decision::Deny {
+                reason: Reason::NotPaired
+            },
+            "unpaired must get NotPaired"
+        );
     }
 
     /// NET-10: the phone polls pair.status across its own state change —

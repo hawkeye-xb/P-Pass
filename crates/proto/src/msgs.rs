@@ -841,6 +841,30 @@ pub struct BackupMissing {
     pub hashes: Vec<String>,
 }
 
+// ── Asset presence verification (#1732) ────────────
+
+/// `asset.verify_present` 单批上限：与 Android `createTrashRequest` 的单批 URI
+/// 上限一致，兼顾响应时延与 Binder 事务预算。
+pub const VERIFY_PRESENT_BATCH_MAX: usize = 200;
+
+/// 核对一批 BLAKE3 原图此刻是否仍在电脑库盘上完整存活（索引 + 限域实盘 `stat`，
+/// 不重算 hash）。`hashes` 为 64 位小写 hex 列表。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AssetVerifyPresentRequest {
+    pub hashes: Vec<String>,
+}
+
+/// 对去重后的合法输入严格互斥完备：`verified ∩ missing = ∅`、
+/// `verified ∪ missing = unique(hashes)`。其余情况整批以 `library_unavailable`
+/// 或 `bad_request` 拒答。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AssetVerifyPresentReply {
+    pub verified: Vec<String>,
+    pub missing: Vec<String>,
+}
+
 /// Commit a backup batch — the client confirms that all missing
 /// blobs from this batch are available for transfer.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1069,6 +1093,8 @@ pub mod capabilities {
     pub const VIDEO_RANGE_V1: &str = "video.range.v1";
     /// Live Photo / Motion Photo companion & embedded clip metadata (`MotionClip`, `pair_*`).
     pub const LIVEPHOTO_V1: &str = "livephoto.v1";
+    /// 电脑端实盘 `stat` 验真 RPC（`asset.verify_present`，#1732）。
+    pub const ASSET_VERIFY_PRESENT_V1: &str = "asset.verify_present.v1";
 }
 
 /// Well-known push event names shared between QUIC subscriptions and Desktop IPC.
@@ -1148,6 +1174,10 @@ pub mod methods {
     pub const BACKUP_MANIFEST: &str = "backup.manifest";
     pub const BACKUP_PRESENCE: &str = "backup.presence";
     pub const BACKUP_COMMIT: &str = "backup.commit";
+    /// #1732：电脑端实盘 `stat` 验真（参数 [`super::AssetVerifyPresentRequest`]，
+    /// 应答 [`super::AssetVerifyPresentReply`]）。member 专用；不查 SQLite 就算数，
+    /// 而是核对库内限域磁盘上的文件存在且字节数等于 `asset.bytes`。
+    pub const ASSET_VERIFY_PRESENT: &str = "asset.verify_present";
     pub const DIAG_STATUS: &str = "diag.status";
     /// UX-06: a paired device revokes ITSELF (unilateral stop, product
     /// file §二双端共通「任一端可单方停止」). The daemon marks the
@@ -1893,5 +1923,42 @@ mod tests {
         let s1440: ThumbSize = serde_json::from_str("1440").unwrap();
         assert_eq!(s1440, ThumbSize::S1440);
         assert!(serde_json::from_str::<ThumbSize>("512").is_err());
+    }
+
+    /// #1732：`asset.verify_present` 的契约常量与消息体。空对象必须可解析
+    /// （`#[serde(default)]` 向后兼容），正常消息往返不变。
+    #[test]
+    fn asset_verify_present_contract_constants_and_roundtrip() {
+        assert_eq!(crate::PROTO_VER, 3);
+        assert_eq!(
+            capabilities::ASSET_VERIFY_PRESENT_V1,
+            "asset.verify_present.v1"
+        );
+        assert_eq!(methods::ASSET_VERIFY_PRESENT, "asset.verify_present");
+        assert_eq!(VERIFY_PRESENT_BATCH_MAX, 200);
+
+        let empty_req: AssetVerifyPresentRequest = serde_json::from_str("{}").unwrap();
+        assert!(empty_req.hashes.is_empty());
+        let empty_reply: AssetVerifyPresentReply = serde_json::from_str("{}").unwrap();
+        assert!(empty_reply.verified.is_empty() && empty_reply.missing.is_empty());
+
+        let req = AssetVerifyPresentRequest {
+            hashes: vec!["ab".repeat(32)],
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AssetVerifyPresentRequest>(&json).unwrap(),
+            req
+        );
+
+        let reply = AssetVerifyPresentReply {
+            verified: vec!["ab".repeat(32)],
+            missing: vec!["cd".repeat(32)],
+        };
+        let json = serde_json::to_string(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AssetVerifyPresentReply>(&json).unwrap(),
+            reply
+        );
     }
 }

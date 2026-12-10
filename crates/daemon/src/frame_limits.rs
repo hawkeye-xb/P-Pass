@@ -20,6 +20,8 @@ pub const PAIRING_FRAME_MAX: u32 = 8 * 1024;
 /// 已配对设备的默认请求上限。
 pub const METHOD_FRAME_DEFAULT: u32 = 64 * 1024;
 /// `backup.presence`：至多 500 个 hash（`backup.rs` 的上限），约 35 KB。
+/// `asset.verify_present`（#1732）：至多 `VERIFY_PRESENT_BATCH_MAX` = 200 个 hash，
+/// 约 14 KiB——共用这个上限。
 pub const PRESENCE_FRAME_MAX: u32 = 128 * 1024;
 /// `flow.audit_submit`：手机一批至多 200 条审计事件（Android `AUDIT_BATCH`）。
 pub const AUDIT_SUBMIT_FRAME_MAX: u32 = 1024 * 1024;
@@ -40,7 +42,7 @@ pub fn method_cap(method: &str) -> u32 {
     match method {
         methods::BACKUP_MANIFEST => MANIFEST_FRAME_MAX,
         methods::FLOW_AUDIT_SUBMIT => AUDIT_SUBMIT_FRAME_MAX,
-        methods::BACKUP_PRESENCE => PRESENCE_FRAME_MAX,
+        methods::BACKUP_PRESENCE | methods::ASSET_VERIFY_PRESENT => PRESENCE_FRAME_MAX,
         _ => METHOD_FRAME_DEFAULT,
     }
 }
@@ -190,6 +192,11 @@ mod tests {
             AUDIT_SUBMIT_FRAME_MAX
         );
         assert_eq!(method_cap(methods::BACKUP_MANIFEST), MANIFEST_FRAME_MAX);
+        assert_eq!(
+            method_cap(methods::ASSET_VERIFY_PRESENT),
+            PRESENCE_FRAME_MAX,
+            "#1732: 验真批次共用 presence 帧上限"
+        );
         for m in [
             methods::HELLO,
             methods::PAIR_REQUEST,
@@ -203,6 +210,7 @@ mod tests {
             methods::BACKUP_MANIFEST,
             methods::FLOW_AUDIT_SUBMIT,
             methods::BACKUP_PRESENCE,
+            methods::ASSET_VERIFY_PRESENT,
         ] {
             assert!(method_cap(m) <= pre_read_cap(Some(&paired(Role::Member))));
         }
