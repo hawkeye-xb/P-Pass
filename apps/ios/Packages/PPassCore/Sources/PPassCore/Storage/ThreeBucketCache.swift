@@ -1,17 +1,19 @@
-// 三桶有界 LRU 缓存（#2175 / #1732）：
-// 位于 Library/Caches 下 3 个独立子目录：
-//   - 桶 1 · 缩略图（256px，保底桶）：占 40%（封顶 600 MB，绝不被大图/视频挤出）
-//   - 桶 2 · 1440 大图 / 临时原图（LRU）：占 30%（封顶 450 MB）
-//   - 桶 3 · 视频流分片（LRU，预留给 M2.5）：占 30%（封顶 450 MB）
-// 冷启动初始化时读一次设备可用空间，按 clamp(可用空间 × 5%, 150 MB, 1.5 GB) 计算定额并物理隔离。
-// 低空间兜底（写入空间不足或可用空间 < 1 GB）：按「桶 3 → 桶 2 → 桶 1」优先级淘汰。
+// 四桶有界 LRU 缓存（#2175 / #1732）：
+// 位于 Library/Caches 下 4 个独立物理子目录（总配额维持 clamp(可用空间 × 5%, 150 MiB, 1.5 GB)）：
+//   - 桶 1 · 缩略图（256px，保底桶）：占 35%（封顶 525 MB / 低配 52.5 MiB）
+//   - 桶 2 · 1440 预览大图 + 实况/动态伴随短片（LRU）：占 25%（封顶 375 MB / 低配 37.5 MiB）
+//   - 桶 3 · 视频流分片（LRU）：占 20%（封顶 300 MB / 低配 30 MiB）
+//   - 桶 4 · 按需拉取静态原图（LRU）：占 20%（封顶 300 MB / 低配 30 MiB）
+// 冷启动初始化时读一次设备可用空间，按配额物理隔离；每个桶保持零业务前缀感知的纯字节 LRU 与 protect(prefix) 引用计数锁。
+// 低空间兜底（写入空间不足或可用空间 < 1 GB）：严格按「桶 4 → 桶 3 → 桶 2 → 桶 1」优先级淘汰。
 import Foundation
 
-/// 三个物理隔离的缓存桶。
+/// 四个物理隔离的缓存桶。
 public enum CacheBucket: String, CaseIterable, Sendable {
     case thumb256
     case large1440
     case videoSegments
+    case originals
 
     /// 对应 `Library/Caches` 下的子目录名（与 DisconnectManifest 共用）。
     public var dirName: String {
@@ -19,43 +21,62 @@ public enum CacheBucket: String, CaseIterable, Sendable {
         case .thumb256: return OriginalCachePaths.thumbBucketDirName
         case .large1440: return OriginalCachePaths.largeBucketDirName
         case .videoSegments: return OriginalCachePaths.videoSegmentsBucketDirName
+        case .originals: return OriginalCachePaths.originalsBucketDirName
         }
     }
 
-    /// 低空间兜底时的淘汰优先级：桶 3 → 桶 2 → 桶 1。
-    public static let lowSpaceEvictionOrder: [CacheBucket] = [.videoSegments, .large1440, .thumb256]
+    /// 低空间兜底时的淘汰优先级：桶 4 → 桶 3 → 桶 2 → 桶 1。
+    public static let lowSpaceEvictionOrder: [CacheBucket] = [.originals, .videoSegments, .large1440, .thumb256]
 }
 
-/// 三桶容量配额（字节）。
+/// 四桶容量配额（字节）。保持 `ThreeBucketQuota` 命名兼容既有调用方，同时提供 `FourBucketQuota` 别名。
+public typealias FourBucketQuota = ThreeBucketQuota
+
 public struct ThreeBucketQuota: Equatable, Sendable {
-    public static let minTotalBytes: Int64 = 150 * 1024 * 1024        // 150 MB
-    public static let maxTotalBytes: Int64 = 1_536 * 1024 * 1024      // 1.5 GB
+    public static let minTotalBytes: Int64 = 150 * 1024 * 1024        // 150 MiB
+    public static let maxTotalBytes: Int64 = 1_536 * 1024 * 1024      // 1.5 GB (1536 MiB)
     public static let lowSpaceThresholdBytes: Int64 = 1_024 * 1024 * 1024 // 1 GB
 
-    public static let maxThumb256Bytes: Int64 = 600 * 1024 * 1024     // 600 MB
-    public static let maxLarge1440Bytes: Int64 = 450 * 1024 * 1024    // 450 MB
-    public static let maxVideoSegmentsBytes: Int64 = 450 * 1024 * 1024 // 450 MB
+    public static let maxThumb256Bytes: Int64 = 525 * 1024 * 1024     // 525 MB (35%)
+    public static let maxLarge1440Bytes: Int64 = 375 * 1024 * 1024    // 375 MB (25%)
+    public static let maxVideoSegmentsBytes: Int64 = 300 * 1024 * 1024 // 300 MB (20%)
+    public static let maxOriginalsBytes: Int64 = 300 * 1024 * 1024     // 300 MB (20%)
 
     public let totalBytes: Int64
     public let thumb256Bytes: Int64
     public let large1440Bytes: Int64
     public let videoSegmentsBytes: Int64
+    public let originalsBytes: Int64
 
-    /// 按 `clamp(availableBytes × 5%, 150 MB, 1.5 GB)` 计算三桶定额。
+    /// 按 `clamp(availableBytes × 5%, 150 MiB, 1.5 GB)` 计算四桶定额（35% / 25% / 20% / 20%）。
     public static func compute(availableBytes: Int64?) -> ThreeBucketQuota {
         let raw = max(availableBytes ?? 0, 0) / 20
         let total = min(max(raw, minTotalBytes), maxTotalBytes)
-        let b1 = min((total * 40) / 100, maxThumb256Bytes)
-        let b2 = min((total * 30) / 100, maxLarge1440Bytes)
-        let b3 = min((total * 30) / 100, maxVideoSegmentsBytes)
-        return ThreeBucketQuota(totalBytes: total, thumb256Bytes: b1, large1440Bytes: b2, videoSegmentsBytes: b3)
+        let b1 = min((total * 35) / 100, maxThumb256Bytes)
+        let b2 = min((total * 25) / 100, maxLarge1440Bytes)
+        let b3 = min((total * 20) / 100, maxVideoSegmentsBytes)
+        let b4 = min((total * 20) / 100, maxOriginalsBytes)
+        return ThreeBucketQuota(
+            totalBytes: total,
+            thumb256Bytes: b1,
+            large1440Bytes: b2,
+            videoSegmentsBytes: b3,
+            originalsBytes: b4
+        )
     }
 
-    public init(totalBytes: Int64, thumb256Bytes: Int64, large1440Bytes: Int64, videoSegmentsBytes: Int64) {
+    public init(
+        totalBytes: Int64,
+        thumb256Bytes: Int64,
+        large1440Bytes: Int64,
+        videoSegmentsBytes: Int64,
+        originalsBytes: Int64 = 0
+    ) {
         self.totalBytes = totalBytes
         self.thumb256Bytes = thumb256Bytes
         self.large1440Bytes = large1440Bytes
         self.videoSegmentsBytes = videoSegmentsBytes
+        self.originalsBytes = originalsBytes
     }
 
     public func limit(for bucket: CacheBucket) -> Int64 {
@@ -63,12 +84,20 @@ public struct ThreeBucketQuota: Equatable, Sendable {
         case .thumb256: return thumb256Bytes
         case .large1440: return large1440Bytes
         case .videoSegments: return videoSegmentsBytes
+        case .originals: return originalsBytes
         }
     }
 }
 
-/// 三桶有界磁盘 LRU 缓存。每个桶独立目录、独立配额，互不挤占。
+/// 四桶有界磁盘 LRU 缓存。每个桶独立目录、独立配额，互不挤占。
+public typealias FourBucketCache = ThreeBucketCache
+
 public final class ThreeBucketCache: @unchecked Sendable {
+    private struct BucketEntryKey: Hashable {
+        let bucket: CacheBucket
+        let key: String
+    }
+
     public let cachesRoot: URL
     public let quota: ThreeBucketQuota
     private let availableBytesProvider: @Sendable () -> Int64?
@@ -78,8 +107,10 @@ public final class ThreeBucketCache: @unchecked Sendable {
     /// 同秒内多次写入/读取时递增序号，保证 LRU 顺序确定性（不依赖文件系统时间戳粗粒度）。
     private var accessCounter: Int64 = 0
     private var accessOrder: [String: Int64] = [:]
-    /// 活跃播放保护前缀计数（支持同一前缀多次 protect/unprotect 配对不提前失效）。
+    /// 活跃引用保护前缀计数（支持同一前缀多次 protect/unprotect 配对不提前失效）。
     private var protectedPrefixCounts: [String: Int] = [:]
+    /// 「晋升即清桶」若触发时仍有活跃保护锁，记账并在最后一个 protect 释放后立即清理。
+    private var deferredRemovals: Set<BucketEntryKey> = []
 
     public init(cachesRoot: URL = ThreeBucketCache.defaultCachesRoot(),
                 quota: ThreeBucketQuota? = nil,
@@ -163,7 +194,11 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    /// 若缓存命中且文件为普通文件，刷新 LRU 访问序并返回其磁盘 URL（适用于流式分片与动图片段，避免整份拷进内存）。
+    public func availableBytes() -> Int64? {
+        availableBytesProvider()
+    }
+
+    /// 若缓存命中且文件为普通文件，刷新 LRU 访问序并返回其磁盘 URL（适用于流式分片、动图片段与静态原图，避免整份拷进内存）。
     public func existingFileURL(bucket: CacheBucket, key: String) -> URL? {
         lock.withLock {
             guard let url = fileURL(bucket: bucket, key: key),
@@ -175,7 +210,86 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    /// 判断给定文件路径是否位于三桶缓存托管目录内（防止临时文件清理误删三桶缓存）。
+    /// 按安全前缀在指定桶中查找已落盘普通文件（跳过隐藏暂存与 `.part`/`.tmp`），命中时刷新 LRU 访问序并返回 `(key, url)`。
+    public func existingFileURL(bucket: CacheBucket, matchingPrefix prefix: String) -> (key: String, url: URL)? {
+        guard Self.isSafePrefix(prefix) else { return nil }
+        return lock.withLock {
+            let candidates = bucketEntriesUnlocked(bucket).filter {
+                $0.name.hasPrefix(prefix) && Self.isSafeKey($0.name) && !$0.name.hasSuffix(".part")
+            }
+            guard let matched = candidates.sorted(by: { a, b in
+                if a.mtime != b.mtime { return a.mtime > b.mtime }
+                if a.order != b.order { return a.order > b.order }
+                return a.name < b.name
+            }).first else {
+                return nil
+            }
+            touchUnlocked(url: matched.url, bucket: bucket, key: matched.name)
+            return (matched.name, matched.url)
+        }
+    }
+
+    /// 从指定桶删除单个条目；若 `respectProtection` 为真且条目正被活跃查看/分享保护，则记入延迟清理队列，待最后一个 `unprotect` 时立即删除。
+    @discardableResult
+    public func remove(bucket: CacheBucket, key: String, respectProtection: Bool = false) -> Bool {
+        lock.withLock {
+            guard let url = fileURL(bucket: bucket, key: key) else { return false }
+            let entryKey = BucketEntryKey(bucket: bucket, key: key)
+            if respectProtection, isProtectedUnlocked(key) {
+                deferredRemovals.insert(entryKey)
+                return false
+            }
+            deferredRemovals.remove(entryKey)
+            accessOrder.removeValue(forKey: orderKey(bucket, key))
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            return (try? FileManager.default.removeItem(at: url)) != nil
+        }
+    }
+
+    /// 按安全前缀清理指定桶条目（供「晋升即清桶」删除 `<hash>.<ext>`）；受活跃保护锁持有的条目将在释放保护后自动删除。
+    @discardableResult
+    public func removeEntries(bucket: CacheBucket, matchingPrefix prefix: String, respectProtection: Bool = false) -> Int {
+        guard Self.isSafePrefix(prefix) else { return 0 }
+        return lock.withLock {
+            let entries = bucketEntriesUnlocked(bucket).filter { $0.name.hasPrefix(prefix) }
+            var removed = 0
+            let fm = FileManager.default
+            for entry in entries {
+                let entryKey = BucketEntryKey(bucket: bucket, key: entry.name)
+                if respectProtection, isProtectedUnlocked(entry.name) {
+                    deferredRemovals.insert(entryKey)
+                    continue
+                }
+                deferredRemovals.remove(entryKey)
+                accessOrder.removeValue(forKey: orderKey(bucket, entry.name))
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    removed += 1
+                }
+            }
+            return removed
+        }
+    }
+
+    /// 清扫指定桶内残留的隐藏 `.inflight-*.part` / `.tmp-*` 暂存文件（不影响正式落盘文件）。
+    public func sweepInflightParts(in bucket: CacheBucket) {
+        lock.withLock {
+            Self.sweepInflightParts(inDirectory: directory(for: bucket))
+        }
+    }
+
+    /// 清扫任意目录内残留的隐藏 `.inflight-*.part` / `.tmp-*` / `*.part` 暂存文件（不影响正式落盘文件）。
+    public static func sweepInflightParts(inDirectory dir: URL) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: []) else { return }
+        for url in items {
+            let name = url.lastPathComponent
+            if name.hasPrefix(".inflight-") || name.hasPrefix(".tmp-") || url.pathExtension == "part" {
+                try? fm.removeItem(at: url)
+            }
+        }
+    }
+
+    /// 判断给定文件路径是否位于四桶缓存托管目录内（防止临时文件清理误删四桶缓存）。
     public static func isManagedCacheFile(_ url: URL) -> Bool {
         let parent = url.deletingLastPathComponent().lastPathComponent
         return CacheBucket.allCases.contains { $0.dirName == parent }
@@ -189,7 +303,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    /// 写入缓存字节：单条超过本桶上限直接跳过；低空间先按「桶 3 → 桶 2 → 桶 1」淘汰，再按本桶上限执行 LRU 淘汰。
+    /// 写入缓存字节：单条超过本桶上限直接跳过；低空间先按「桶 4 → 桶 3 → 桶 2 → 桶 1」淘汰，再按本桶上限执行 LRU 淘汰。
     @discardableResult
     public func write(bucket: CacheBucket, key: String, data: Data) -> Bool {
         lock.withLock {
@@ -198,7 +312,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
             let size = Int64(data.count)
             guard size > 0, size <= limit else { return false }
 
-            // 低空间检查（< 1 GB 时先按 桶 3 → 桶 2 → 桶 1 淘汰）
+            // 低空间检查（< 1 GB 时先按 桶 4 → 桶 3 → 桶 2 → 桶 1 淘汰）
             if let free = availableBytesProvider(), free < ThreeBucketQuota.lowSpaceThresholdBytes {
                 let targetReclaim = max(size, ThreeBucketQuota.lowSpaceThresholdBytes - free)
                 _ = evictLowSpaceUnlocked(targetReclaimBytes: targetReclaim, excludingBucket: nil)
@@ -240,12 +354,13 @@ public final class ThreeBucketCache: @unchecked Sendable {
                 return false
             }
             touchUnlocked(url: url, bucket: bucket, key: key)
+            deferredRemovals.remove(BucketEntryKey(bucket: bucket, key: key))
             enforceBucketLimitUnlocked(bucket)
             return true
         }
     }
 
-    /// 登记外部写入方（如 Rust）落盘的文件：更新确定性 LRU 访问序、检查 `< 1 GB` 低空间并按配额裁剪（保留活跃播放保护条目）。
+    /// 登记外部写入方（如 Rust 或协调器原子替换）落盘的文件：更新确定性 LRU 访问序、检查 `< 1 GB` 低空间并按配额裁剪（保留活跃保护条目）。
     @discardableResult
     public func registerExternalWrite(bucket: CacheBucket, key: String) -> Bool {
         lock.withLock {
@@ -255,6 +370,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
             else { return false }
 
             touchUnlocked(url: url, bucket: bucket, key: key)
+            deferredRemovals.remove(BucketEntryKey(bucket: bucket, key: key))
 
             if let free = availableBytesProvider(), free < ThreeBucketQuota.lowSpaceThresholdBytes {
                 let targetReclaim = ThreeBucketQuota.lowSpaceThresholdBytes - free
@@ -278,13 +394,14 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    /// 解除对指定前缀的活跃播放保护；若对应桶当前超过配额，立即按 LRU 回收至配额上限。
+    /// 解除对指定前缀的活跃保护；若存在已晋升待删条目或对应桶当前超过配额，立即执行清理与 LRU 回收。
     public func unprotect(prefix: String) {
         guard Self.isSafePrefix(prefix) else { return }
         lock.withLock {
             guard let count = protectedPrefixCounts[prefix] else { return }
             if count <= 1 {
                 protectedPrefixCounts.removeValue(forKey: prefix)
+                flushDeferredRemovalsUnlocked()
                 for bucket in CacheBucket.allCases {
                     enforceBucketLimitUnlocked(bucket)
                 }
@@ -299,7 +416,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
         lock.withLock { isProtectedUnlocked(key) }
     }
 
-    /// 显式触发低空间淘汰（按 桶 3 → 桶 2 → 桶 1 顺序，至少腾出 `targetReclaimBytes` 字节；返回实际腾出字节数）。
+    /// 显式触发低空间淘汰（按 桶 4 → 桶 3 → 桶 2 → 桶 1 顺序，至少腾出 `targetReclaimBytes` 字节；返回实际腾出字节数）。
     @discardableResult
     public func evictForLowSpace(targetReclaimBytes: Int64) -> Int64 {
         lock.withLock {
@@ -312,7 +429,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
         lock.withLock { bucketEntriesUnlocked(bucket).reduce(0) { $0 + $1.size } }
     }
 
-    /// 三桶当前总占用字节数（设置页只读展示用）。
+    /// 四桶当前总占用字节数（设置页只读展示用）。
     public func totalUsedBytes() -> Int64 {
         lock.withLock {
             CacheBucket.allCases.reduce(0) { sum, b in
@@ -321,7 +438,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    /// 清空三桶所有缓存文件（只清三桶目录，绝不动离线索引与备份账本）。
+    /// 清空四桶所有缓存文件（只清四桶目录，绝不动离线索引与备份账本）。
     public func clearAll() {
         lock.withLock {
             let fm = FileManager.default
@@ -334,6 +451,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
                 }
             }
             accessOrder.removeAll()
+            deferredRemovals.removeAll()
         }
     }
 
@@ -358,6 +476,23 @@ public final class ThreeBucketCache: @unchecked Sendable {
 
     private func isProtectedUnlocked(_ name: String) -> Bool {
         protectedPrefixCounts.keys.contains { name.hasPrefix($0) }
+    }
+
+    private func flushDeferredRemovalsUnlocked() {
+        guard !deferredRemovals.isEmpty else { return }
+        let fm = FileManager.default
+        var remaining: Set<BucketEntryKey> = []
+        for entryKey in deferredRemovals {
+            if isProtectedUnlocked(entryKey.key) {
+                remaining.insert(entryKey)
+                continue
+            }
+            if let url = fileURL(bucket: entryKey.bucket, key: entryKey.key) {
+                try? fm.removeItem(at: url)
+            }
+            accessOrder.removeValue(forKey: orderKey(entryKey.bucket, entryKey.key))
+        }
+        deferredRemovals = remaining
     }
 
     private func touchUnlocked(url: URL, bucket: CacheBucket, key: String) {

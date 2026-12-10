@@ -300,11 +300,9 @@ final class LocalSourceFirstTests: XCTestCase {
         let remoteJpeg = try makeJpeg(width: 20, height: 20, color: .systemBlue)
         let remoteBlob = try makeJpeg(width: 32, height: 32, color: .systemOrange)
         let remoteSpy = RemoteSpy(remoteJpeg: remoteJpeg, remoteBlob: remoteBlob)
-        let reader = FakeLocalReader(copyBytes: Data("wrong-local".utf8))
-        let index = LocalSourceIndex.of(try seedOrders([
-            (mediaId: photoMediaId, hash: photoHash, state: .confirmed, sourceMissing: false, sourceVersion: photoVersion),
-        ]))
-        let originals = LocalFirstOriginals(reader: reader, loadIndex: { index })
+        let reader = FakeLocalReader(copyBytes: Data("local-copy".utf8))
+        // 1. 未纳入本机索引的非自拍照片（isMine == false / nil）不触碰本机读取器，直接回退远端
+        let unindexedOriginals = LocalFirstOriginals(reader: reader, loadIndex: { .empty })
 
         let timeline = LiveTimeline(
             client: { ProtoClient(transport: remoteSpy) },
@@ -313,10 +311,9 @@ final class LocalSourceFirstTests: XCTestCase {
                 try await remoteSpy.fetchBlob(hash: photoHash, ticket: ticket, dest: dest, progress: progress)
             },
             logger: LogCapture(),
-            localOriginals: originals
+            localOriginals: unindexedOriginals
         )
 
-        // isMine == false（家人的照片）与 isMine == nil（未知归属）都不读本机
         for mine in [false as Bool?, nil as Bool?] {
             timeline.clearMemoryCache()
             let target = item(hash: photoHash, isVideo: false, bytes: Int64(remoteBlob.count), isMine: mine)
@@ -326,9 +323,33 @@ final class LocalSourceFirstTests: XCTestCase {
             LiveTimeline.discardShared(url)
         }
 
-        XCTAssertTrue(reader.thumbCalls.isEmpty && reader.copyCalls.isEmpty, "非本机来源连本机读取器都不应触碰")
+        XCTAssertTrue(reader.thumbCalls.isEmpty && reader.copyCalls.isEmpty, "未进本机索引的条目不应触碰本机读取器")
         XCTAssertEqual(remoteSpy.thumbCalls, 2)
         XCTAssertEqual(remoteSpy.ticketCalls, 2)
+        XCTAssertEqual(remoteSpy.fetchBlobCalls, 2)
+
+        // 2. 移除 isMine 硬门控后（0.13.3 INV-4）：家人拍摄的照片（isMine == false）只要本机索引已记录即 0 网络直读
+        let indexed = LocalSourceIndex.of(try seedOrders([
+            (mediaId: photoMediaId, hash: photoHash, state: .confirmed, sourceMissing: false, sourceVersion: photoVersion),
+        ]))
+        let indexedOriginals = LocalFirstOriginals(
+            reader: FakeLocalReader(copyBytes: remoteBlob),
+            loadIndex: { indexed }
+        )
+        let localTimeline = LiveTimeline(
+            client: { ProtoClient(transport: remoteSpy) },
+            myNodeId: { "me" },
+            fetchBlob: { [photoHash] ticket, dest, progress in
+                try await remoteSpy.fetchBlob(hash: photoHash, ticket: ticket, dest: dest, progress: progress)
+            },
+            logger: LogCapture(),
+            localOriginals: indexedOriginals
+        )
+        let familyItem = item(hash: photoHash, isVideo: false, bytes: Int64(remoteBlob.count), isMine: false)
+        let localURL = try await localTimeline.original(familyItem, progress: { _ in })
+        XCTAssertEqual(try Data(contentsOf: localURL), remoteBlob)
+        LiveTimeline.discardShared(localURL)
+        XCTAssertEqual(remoteSpy.ticketCalls, 2, "isMine == false 命中 L1 时同样 0 远端请求")
         XCTAssertEqual(remoteSpy.fetchBlobCalls, 2)
     }
 
@@ -522,43 +543,36 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertEqual(index.find(photoHash.uppercased()), LocalOriginal(mediaId: "id-z", sourceVersion: "v2"))
     }
 
-    func test_reload_schedule_retries_empty_after_5s_and_refreshes_non_empty_after_60s() throws {
-        XCTAssertTrue(localIndexReloadDue(nowMs: 0, loadedAtMs: nil, hasEntries: false))
-        XCTAssertFalse(localIndexReloadDue(nowMs: localIndexEmptyRetryMs - 1, loadedAtMs: 0, hasEntries: false))
-        XCTAssertTrue(localIndexReloadDue(nowMs: localIndexEmptyRetryMs, loadedAtMs: 0, hasEntries: false))
-        XCTAssertFalse(localIndexReloadDue(nowMs: localIndexRefreshMs - 1, loadedAtMs: 0, hasEntries: true))
-        XCTAssertTrue(localIndexReloadDue(nowMs: localIndexRefreshMs, loadedAtMs: 0, hasEntries: true))
-
-        var now: Int64 = 1_000
+    func test_event_driven_refresh_replaces_polling_and_updates_immediately() throws {
         var loads = 0
         var rows: [Order] = []
         let originals = LocalFirstOriginals(
             reader: FakeLocalReader(),
-            loadIndex: { loads += 1; return LocalSourceIndex.of(rows) },
-            clock: { now }
+            loadIndex: { loads += 1; return LocalSourceIndex.of(rows) }
         )
 
+        XCTAssertNil(originals.currentIndex().find(photoHash))
         _ = originals.currentIndex()
-        _ = originals.currentIndex()
-        XCTAssertEqual(loads, 1, "5s 窗口内空索引只读一次")
+        XCTAssertEqual(loads, 1, "首次读取只加载一次，后续不轮询重扫")
 
-        now += localIndexEmptyRetryMs
         rows = try seedOrders([(mediaId: photoMediaId, hash: photoHash, state: .confirmed, sourceMissing: false, sourceVersion: photoVersion)])
-        _ = originals.currentIndex()
-        XCTAssertEqual(loads, 2, "5s 到期后重读并拿到新备份条目")
+        XCTAssertNil(originals.currentIndex().find(photoHash), "未收到变更事件时不主动轮询")
+        XCTAssertEqual(loads, 1)
 
-        now += 10_000
-        _ = originals.currentIndex()
-        XCTAssertEqual(loads, 2, "非空索引 60s 内不重读")
+        originals.notifyLibraryChanged()
+        XCTAssertNotNil(originals.currentIndex().find(photoHash), "notifyLibraryChanged 后 0 延迟立即可读")
+        XCTAssertEqual(loads, 2)
 
-        now += localIndexRefreshMs
-        _ = originals.currentIndex()
-        XCTAssertEqual(loads, 3, "60s 到期后刷新")
+        // 记录新增单条确认原图：直接更新内存索引并广播变更，无需全量重读 OrderStore
+        let extraHash = String(repeating: "c", count: 64)
+        originals.recordOrderConfirmed(hash: extraHash, mediaId: "id-extra", sourceVersion: "v-extra", orderId: 99)
+        XCTAssertEqual(originals.currentIndex().find(extraHash), LocalOriginal(mediaId: "id-extra", sourceVersion: "v-extra"))
+        XCTAssertEqual(loads, 2)
 
-        // 断开配对或换电脑调用 invalidate() 后，立即触发重读
+        // 断开配对或换电脑调用 invalidate() 后，立即清内存并在下次读取重扫
         originals.invalidate()
         _ = originals.currentIndex()
-        XCTAssertEqual(loads, 4, "invalidate 后立即重读")
+        XCTAssertEqual(loads, 3, "invalidate 后立即重读")
     }
 
     // MARK: ④ 取消后快速退出 / 拷贝途中改写必须拒绝
@@ -778,20 +792,40 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertEqual(remoteSpy.fetchBlobCalls, 0, "本机命中，不走远端下载")
     }
 
-    /// 注入时钟发生回拨时 `localIndexReloadDue` 必须判到期，避免索引卡死不再刷新；默认时钟用单调时钟能正常加载。
-    func test_reload_due_when_clock_rewinds_and_default_monotonic_clock_loads() throws {
-        XCTAssertTrue(localIndexReloadDue(nowMs: 500, loadedAtMs: 1_000, hasEntries: true), "时钟回拨必须判到期")
-        XCTAssertTrue(localIndexReloadDue(nowMs: 0, loadedAtMs: 1_000, hasEntries: false), "空索引回拨同样判到期")
-
+    /// 批量解绑（M3 释放空间 / 系统回收站）：调用 `invalidate(hashes:)` 与 `unbindDeletedAssets` 后立即清库并刷新内存索引。
+    func test_batch_invalidate_hashes_updates_index_and_notifies_immediately() throws {
         var loads = 0
         let rows = try seedOrders([
             (mediaId: photoMediaId, hash: photoHash, state: .confirmed, sourceMissing: false, sourceVersion: photoVersion),
         ])
-        // 不传 clock → 走默认单调时钟；连续两次在 60s 窗口内只读一次。
-        let originals = LocalFirstOriginals(reader: FakeLocalReader(), loadIndex: { loads += 1; return LocalSourceIndex.of(rows) })
-        XCTAssertNotNil(originals.currentIndex().find(photoHash), "默认单调时钟能正常加载索引")
-        _ = originals.currentIndex()
-        XCTAssertEqual(loads, 1, "默认单调时钟下，60s 窗口内非空索引只读一次")
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("local-invalidate-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let savedStore = SavedToGalleryStore(directory: tmpDir)
+        let savedHash = String(repeating: "d", count: 64)
+        try savedStore.remember(hash: savedHash, localIdentifier: "ph-saved-1")
+
+        let originals = LocalFirstOriginals(
+            reader: FakeLocalReader(),
+            loadIndex: { loads += 1; return LocalSourceIndex.of(rows) },
+            savedStore: savedStore
+        )
+        let notifiedLock = NSLock()
+        var notifiedBatches: [Set<String>] = []
+        _ = originals.observeChanges { changed in
+            notifiedLock.withLock { notifiedBatches.append(changed) }
+        }
+
+        XCTAssertTrue(originals.hasIndexedEntry(hash: photoHash))
+        XCTAssertTrue(originals.hasIndexedEntry(hash: savedHash))
+        XCTAssertEqual(loads, 1)
+
+        originals.invalidate(hashes: [savedHash.uppercased()])
+        XCTAssertFalse(originals.hasIndexedEntry(hash: savedHash), "invalidate(hashes:) 必须同步删 SavedToGalleryStore 与内存索引")
+        XCTAssertNil(savedStore.entry(for: savedHash))
+        XCTAssertEqual(loads, 2)
+        let batches = notifiedLock.withLock { notifiedBatches }
+        XCTAssertEqual(batches.last, [savedHash])
     }
 }
 

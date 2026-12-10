@@ -28,14 +28,18 @@ public struct DisconnectExternalRoots: Sendable {
 public enum OriginalCachePaths {
     /// `Caches/ppass-videos/`：时间线视频原图（含 `.part`）。
     public static let videosDirName = "ppass-videos"
-    /// `Caches/ppass-cache-thumb256/`：三桶缓存 · 桶 1（256px 缩略图保底桶，#2175）。
+    /// `Caches/ppass-cache-thumb256/`：四桶缓存 · 桶 1（256px 缩略图保底桶，#2175 / #1732）。
     public static let thumbBucketDirName = "ppass-cache-thumb256"
-    /// `Caches/ppass-cache-large1440/`：三桶缓存 · 桶 2（1440 大图 / 临时原图，#2175）。
+    /// `Caches/ppass-cache-large1440/`：四桶缓存 · 桶 2（1440 预览与实况/动态伴随短片，#2175 / #1732）。
     public static let largeBucketDirName = "ppass-cache-large1440"
-    /// `Caches/ppass-cache-video-segments/`：三桶缓存 · 桶 3（视频流分片，预留给 M2.5，#2175）。
+    /// `Caches/ppass-cache-video-segments/`：四桶缓存 · 桶 3（视频流分片，#2175 / #1732）。
     public static let videoSegmentsBucketDirName = "ppass-cache-video-segments"
-    /// `tmp/ppass-share/`：照片原图即用即清。
+    /// `Caches/ppass-cache-originals/`：四桶缓存 · 桶 4（按需拉取静态原图 `<hash>.<ext>`，#1732）。
+    public static let originalsBucketDirName = "ppass-cache-originals"
+    /// `tmp/ppass-share/`：单张照片/巨图临时槽即用即清。
     public static let shareDirName = "ppass-share"
+    /// `tmp/ppass-batch-share/`：多选批量分享专属会话目录（`batch-share-<id>/`），关闭或冷启动即清（#1732）。
+    public static let batchShareDirName = "ppass-batch-share"
     /// `tmp/ppass-blobstore/`：取电脑原图时 iroh-blobs 的临时仓库。
     public static let fetchScratchDirName = "ppass-blobstore"
     /// `tmp/ppass-originals/`：备份导入器的临时目录（手机自己的照片，不是电脑的原图缓存）。
@@ -73,8 +77,10 @@ public enum DisconnectState: CaseIterable, Sendable {
     case thumb256BucketCache
     case large1440BucketCache
     case videoSegmentsBucketCache
+    case originalsBucketCache
     case offlineMetadataIndex
     case originalShareTemp
+    case batchShareTemp
     case fetchScratch
     case thumbnailMemoryCache
     case importScratch
@@ -103,8 +109,8 @@ public enum DisconnectState: CaseIterable, Sendable {
     /// 路径相对哪个根。运行时行没有路径，按存储根算。
     public var base: DisconnectBase {
         switch self {
-        case .originalVideoCache, .thumb256BucketCache, .large1440BucketCache, .videoSegmentsBucketCache: return .caches
-        case .originalShareTemp, .fetchScratch, .importScratch, .pickedScratch: return .tmp
+        case .originalVideoCache, .thumb256BucketCache, .large1440BucketCache, .videoSegmentsBucketCache, .originalsBucketCache: return .caches
+        case .originalShareTemp, .batchShareTemp, .fetchScratch, .importScratch, .pickedScratch: return .tmp
         default: return .storageRoot
         }
     }
@@ -119,8 +125,10 @@ public enum DisconnectState: CaseIterable, Sendable {
         case .thumb256BucketCache: return OriginalCachePaths.thumbBucketDirName
         case .large1440BucketCache: return OriginalCachePaths.largeBucketDirName
         case .videoSegmentsBucketCache: return OriginalCachePaths.videoSegmentsBucketDirName
+        case .originalsBucketCache: return OriginalCachePaths.originalsBucketDirName
         case .offlineMetadataIndex: return OfflineMetadataIndex.fileName
         case .originalShareTemp: return OriginalCachePaths.shareDirName
+        case .batchShareTemp: return OriginalCachePaths.batchShareDirName
         case .fetchScratch: return OriginalCachePaths.fetchScratchDirName
         case .importScratch: return OriginalCachePaths.importScratchDirName
         case .autoBackupRule: return AutoBackupRulePrefs.fileName
@@ -151,8 +159,8 @@ public enum DisconnectState: CaseIterable, Sendable {
     public var disposition: DisconnectDisposition {
         switch self {
         case .pairing, .legacyUnpairOutbox, .backgroundWakePlan, .legacyPlaintextIdentity,
-             .originalVideoCache, .thumb256BucketCache, .large1440BucketCache, .videoSegmentsBucketCache,
-             .offlineMetadataIndex, .originalShareTemp, .fetchScratch, .savedToGallery, .pickedBatch, .pickedScratch,
+             .originalVideoCache, .thumb256BucketCache, .large1440BucketCache, .videoSegmentsBucketCache, .originalsBucketCache,
+             .offlineMetadataIndex, .originalShareTemp, .batchShareTemp, .fetchScratch, .savedToGallery, .pickedBatch, .pickedScratch,
              .pendingFullPhotoAccess: return .clear
         case .flowRuntime, .scheduledWakes, .mediaChangeObserver, .thumbnailMemoryCache: return .stop
         case .autoBackupPrefs: return .reset
@@ -167,11 +175,13 @@ public enum DisconnectState: CaseIterable, Sendable {
         case .legacyUnpairOutbox: return "#956 撤销（2026-10-22 裁决：主动断开只尽力通知一次）：老版本的断开发件箱，存着旧电脑的 peerToken、已无读写者；断开清掉，启动也删一次"
         case .flowRuntime: return "#264/MOB-91：同一 NodeId 重连不许复活旧的运行时；#974：provider 撤销（掐在飞传输 + revoke + 清允许对端），对位 Android clearFlowRuntime"
         case .originalVideoCache: return "#1119：断开后不许留这台电脑的原图；视频原图缓存（含 .part）整目录清掉，对位 Android cacheDir/video-*.mp4"
-        case .thumb256BucketCache: return "#2175：三桶缓存桶 1（256px 缩略图），属于这台电脑的图库缓存，断开清掉"
-        case .large1440BucketCache: return "#2175：三桶缓存桶 2（1440 大图 / 临时原图），属于这台电脑的图库缓存，断开清掉"
-        case .videoSegmentsBucketCache: return "#2175：三桶缓存桶 3（视频流分片），属于这台电脑的图库缓存，断开清掉"
+        case .thumb256BucketCache: return "#2175/#1732：四桶缓存桶 1（256px 缩略图），属于这台电脑的图库缓存，断开清掉"
+        case .large1440BucketCache: return "#2175/#1732：四桶缓存桶 2（1440 预览与实况/动态伴随短片），属于这台电脑的图库缓存，断开清掉"
+        case .videoSegmentsBucketCache: return "#2175/#1732：四桶缓存桶 3（视频流分片），属于这台电脑的图库缓存，断开清掉"
+        case .originalsBucketCache: return "#1732：四桶缓存桶 4（按需拉取静态原图），属于这台电脑的图库缓存，断开清掉"
         case .offlineMetadataIndex: return "#2175：离线元数据索引（offline-index.db），存着这台电脑的图库元数据与相册快照，断开清掉"
-        case .originalShareTemp: return "#1119：照片原图即用即清的目录，断开时清掉可能的残留，对位 Android cacheDir/share/"
+        case .originalShareTemp: return "#1119/#1732：单张照片/超桶巨图即用即清的临时槽，断开时清掉可能的残留，对位 Android cacheDir/share/"
+        case .batchShareTemp: return "#1732：多选批量分享专属会话临时目录（batch-share-<id>/），断开时清掉可能的残留"
         case .fetchScratch: return "#1119：取电脑原图时的 iroh-blobs 临时仓库，里面是取回的原图字节，断开清掉（待确认是否算「原图缓存」，见汇报）"
         case .thumbnailMemoryCache: return "#1119：时间线缩略图的内存缓存（NSCache），断开清空，对位 Android LruCache"
         case .importScratch: return "\(undecidedBasis)：备份导入器的临时目录，装的是手机自己的照片而非电脑的原图；引擎停止时自己收拾，断开不碰"

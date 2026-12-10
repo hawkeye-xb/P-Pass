@@ -106,11 +106,23 @@ final class DisconnectManifestTests: XCTestCase {
 
     private func populateOriginalCaches(_ r: Roots) throws {
         let fm = FileManager.default
-        for rel in ["ppass-videos/abc.mov", "ppass-videos/def.mov.part"] {
+        for rel in [
+            "ppass-videos/abc.mov",
+            "ppass-videos/def.mov.part",
+            "ppass-cache-thumb256/t.jpg",
+            "ppass-cache-large1440/l.jpg",
+            "ppass-cache-video-segments/v.seg",
+            "ppass-cache-originals/o.heic",
+        ] {
             try fm.createDirectory(at: r.caches.file(rel).deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data([1]).write(to: r.caches.file(rel))
         }
-        for rel in ["ppass-share/p.jpg", "ppass-blobstore/data/blob", "ppass-originals/mine.heic"] {
+        for rel in [
+            "ppass-share/p.jpg",
+            "ppass-batch-share/batch-share-1/b.jpg",
+            "ppass-blobstore/data/blob",
+            "ppass-originals/mine.heic",
+        ] {
             try fm.createDirectory(at: r.tmp.file(rel).deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data([1]).write(to: r.tmp.file(rel))
         }
@@ -124,7 +136,12 @@ final class DisconnectManifestTests: XCTestCase {
         try populateOriginalCaches(r)
         try applyDisconnectManifest(root: r.root.url, runtime: RecordingRuntime(), external: r.external)
         XCTAssertFalse(r.exists(r.caches, "ppass-videos"), "视频原图缓存整目录清掉（含 .part）")
+        XCTAssertFalse(r.exists(r.caches, "ppass-cache-thumb256"))
+        XCTAssertFalse(r.exists(r.caches, "ppass-cache-large1440"))
+        XCTAssertFalse(r.exists(r.caches, "ppass-cache-video-segments"))
+        XCTAssertFalse(r.exists(r.caches, "ppass-cache-originals"), "桶 4 原图缓存断开必清")
         XCTAssertFalse(r.exists(r.tmp, "ppass-share"))
+        XCTAssertFalse(r.exists(r.tmp, "ppass-batch-share"), "批量分享会话目录断开必清")
         XCTAssertFalse(r.exists(r.tmp, "ppass-blobstore"))
         XCTAssertTrue(r.exists(r.tmp, "ppass-originals/mine.heic"), "导入器临时目录是手机自己的照片，不碰")
         XCTAssertTrue(r.exists(r.caches, "system-owned.db"))
@@ -150,6 +167,8 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertEqual(unregisteredStatePaths(root: r.root.url, external: r.external), ["caches:ppass-new-cache", "tmp:ppass-new-temp"])
         let without = DisconnectState.allCases.filter { $0 != .originalVideoCache }
         XCTAssertTrue(unregisteredStatePaths(root: r.root.url, manifest: without, external: r.external).contains("caches:ppass-videos"))
+        let withoutBucket4 = DisconnectState.allCases.filter { $0 != .originalsBucketCache }
+        XCTAssertTrue(unregisteredStatePaths(root: r.root.url, manifest: withoutBucket4, external: r.external).contains("caches:ppass-cache-originals"))
     }
 
     func testRowMatchingCoversCompanionsButNotLookalikes() {

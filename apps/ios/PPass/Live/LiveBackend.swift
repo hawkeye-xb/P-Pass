@@ -24,7 +24,9 @@ final class LiveBackend: @unchecked Sendable {
     let providerParker: ProviderIdleParker
     let orders: SQLiteOrderStore
     let offlineIndex: OfflineMetadataIndex
+    let savedToGalleryStore: SavedToGalleryStore
     let threeBucketCache: ThreeBucketCache
+    let localLibrary: LocalFirstOriginals
     let control: FlowControlStore
     /// 目录来源注册表（单进程唯一实例）及运行时替换 Composite 集合的落点。
     let folders: FolderRegistry
@@ -57,6 +59,7 @@ final class LiveBackend: @unchecked Sendable {
     private(set) var factsCoordinator: FactsCoordinator!
     private let timelineLock = NSLock()
     private var liveTimeline: LiveTimeline?
+    private var originalsCoordinator: OriginalAssetCoordinator?
     private let latestViewBox = EngineViewBox()
 
     /// 拆分引擎态快刷新（0 次 PhotoKit 查询）与媒体事实重算（仅相册变更、改范围、回前台、授权变更、启动时触发）。
@@ -275,7 +278,12 @@ final class LiveBackend: @unchecked Sendable {
         let onClosed = desktopCloseHandler(pairingStore: pairingStore, loss: pairingLoss, logger: logger)
         plane.setOnPeerClosed(onClosed)
         UnpairNotice.removeLegacyOutbox(root: dir, logger: logger)
-        media = LiveMediaLibrary { BackupScopeStore(directory: dir, daemonNodeId: pairingStore.load()?.daemonNodeId, logger: logger) }
+        let savedStore = SavedToGalleryStore(directory: dir, logger: logger)
+        savedToGalleryStore = savedStore
+        media = LiveMediaLibrary(
+            scopeStore: { BackupScopeStore(directory: dir, daemonNodeId: pairingStore.load()?.daemonNodeId, logger: logger) },
+            savedStore: { savedStore }
+        )
         provider = try NativeProvider(root: dir, onPeerClosed: onClosed)
         provider.applyAllowedPeer(pairingStore.load()?.daemonNodeId, context: "startup", logger: logger)
         let parker = ProviderIdleParker(provider: provider, logger: logger)
@@ -380,6 +388,14 @@ final class LiveBackend: @unchecked Sendable {
                                            photoSource: photoSource, photoImporter: photoImporter, provider: provider, logger: logger,
                                            folderScope: Self.folderScopeProvider(media: media, logger: logger))
         folders = folderRegistry
+        let local = LocalFirstOriginals(
+            reader: IOSOriginalReader(folders: folderRegistry, logger: logger),
+            loadIndex: { [orders] in LocalSourceIndex.read(from: orders) },
+            orderStore: orders,
+            savedStore: savedStore
+        )
+        localLibrary = local
+        media.setLocalLibrary(local)
         compositeMedia = assembled.media
         compositeImporter = assembled.importer
         let continuedBackup = self.continuedBackup
@@ -457,6 +473,12 @@ final class LiveBackend: @unchecked Sendable {
                 }
             },
             onOrderConfirmed: { item in
+                local.recordOrderConfirmed(
+                    hash: item.primaryHash,
+                    mediaId: item.mediaId,
+                    sourceVersion: item.sourceVersion,
+                    orderId: item.orderId
+                )
                 _ = await backfill.handlePrimaryConfirmed(item)
             },
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
@@ -500,6 +522,7 @@ final class LiveBackend: @unchecked Sendable {
             },
             onChange: {
                 media.invalidateCaches()
+                local.notifyLibraryChanged()
                 photoSource.invalidateScopeCache()
                 sourceAlbumResolver.invalidateCache()
                 Task { await change.handle() }
@@ -779,10 +802,7 @@ final class LiveBackend: @unchecked Sendable {
                                   onPaired: { [weak self] record, known in self?.paired(record, knownDesktop: known) ?? false },
                                   onDisconnect: { [weak self] in await self?.disconnect() }, logger: logger,
                                   localNodeId: { [plane] in try plane.nodeId() })
-        let localOriginals = LocalFirstOriginals(
-            reader: IOSOriginalReader(folders: folders, logger: logger),
-            loadIndex: { [orders] in LocalSourceIndex.read(from: orders) }
-        )
+        let localOriginals = self.localLibrary
         let clientProvider: @Sendable () -> ProtoClient? = { [pairingStore, plane] in
             guard let r = pairingStore.load() else { return nil }
             return ProtoClient(transport: PeerCtrlTransport(plane: plane, peerToken: r.peerToken))
@@ -792,15 +812,29 @@ final class LiveBackend: @unchecked Sendable {
             cache: threeBucketCache,
             logger: logger
         )
-        let timeline = LiveTimeline(client: clientProvider, myNodeId: { [plane] in try? plane.nodeId() },
-        fetchBlob: { [plane] ticket, dest, progress in
+        let fetchBlob: @Sendable (String, URL, @escaping @Sendable (UInt64) -> Void) async throws -> String = { [plane] ticket, dest, progress in
             let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(OriginalCachePaths.fetchScratchDirName)
             return try await plane.fetchBlob(ticket: ticket, scratch: scratch, dest: dest, progress: progress)
-        }, logger: logger, localOriginals: localOriginals, diskCache: threeBucketCache, offlineIndex: offlineIndex,
+        }
+        let timeline = LiveTimeline(client: clientProvider, myNodeId: { [plane] in try? plane.nodeId() },
+        fetchBlob: fetchBlob, logger: logger, localOriginals: localOriginals, diskCache: threeBucketCache, offlineIndex: offlineIndex,
         fetchRange: { hash, declaredSize, offset, length in
             try await rangeLoopback.fetchRangeBytes(hash: hash, declaredSize: declaredSize, offset: offset, length: length)
         })
-        timelineLock.lock(); liveTimeline = timeline; timelineLock.unlock()
+        let remotePort = LiveRemoteBlobPort(client: clientProvider, fetchBlob: fetchBlob)
+        let coordinator = OriginalAssetCoordinator(
+            localLibrary: localOriginals,
+            cache: threeBucketCache,
+            remote: remotePort,
+            media: media,
+            fetchMotionClip: { item in try await timeline.motionClipFile(item) },
+            fetchVideoOriginal: { item, progress in try await timeline.original(item, progress: progress) },
+            logger: logger
+        )
+        timelineLock.lock()
+        liveTimeline = timeline
+        originalsCoordinator = coordinator
+        timelineLock.unlock()
         let cacheStorage = LiveCacheStorage(cache: threeBucketCache, clearMemory: { [weak self] in
             self?.clearThumbnailMemoryCache()
         })
@@ -820,7 +854,8 @@ final class LiveBackend: @unchecked Sendable {
                        albums: albums,
                        reviewPrompt: LiveReviewPromptService(prefs: reviewPromptPrefs, logger: logger),
                        rangeLoopback: rangeLoopback,
-                       livePhotoViewing: LivePhotoViewBridge())
+                       livePhotoViewing: LivePhotoViewBridge(),
+                       originals: coordinator)
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
@@ -829,6 +864,9 @@ final class LiveBackend: @unchecked Sendable {
         do {
             let switched = try adoptDesktop(orders, daemonNodeId: record.daemonNodeId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
             if switched {
+                let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }
+                existingCoord?.cancelAllForDisconnect()
+                localLibrary.invalidateAll()
                 try? offlineIndex.clearAll()
                 threeBucketCache.clearAll()
             }
@@ -846,6 +884,9 @@ final class LiveBackend: @unchecked Sendable {
     func disconnect() async {
         await livePhotoBackfill.cancelForUserStop()
         continuedBackup.cancelAll()
+        let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }
+        existingCoord?.cancelAllForDisconnect()
+        localLibrary.invalidateAll()
         await engine.stopForDisconnect()
         picked.clearAll()
         let provider = self.provider, scheduler = self.scheduler, watcher = mediaWatcher, logger = self.logger
@@ -1437,7 +1478,7 @@ final class LiveReviewPromptService: ReviewPromptService, @unchecked Sendable {
     }
 }
 
-/// 设置页三桶缓存只读统计与清理（只清三桶文件与内存缩略图，绝不动离线索引与备份账本）。
+/// 设置页四桶缓存只读统计与清理（只清四桶文件与内存缩略图，绝不动离线索引与备份账本）。
 final class LiveCacheStorage: CacheStorageService, @unchecked Sendable {
     private let cache: ThreeBucketCache
     private let clearMemory: () -> Void

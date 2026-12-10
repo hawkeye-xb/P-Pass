@@ -438,6 +438,186 @@ struct FolderSourceInfo: Equatable, Identifiable {
     }
 }
 
+/// 原图本地文件的物理来源。
+enum OriginalFileOrigin: Equatable, Sendable {
+    case localLibrary
+    case cacheBucket4
+    case sessionBypass
+}
+
+/// 详情页当前展示的静态数据源（§2.1 `inSystemGallery × displaySource` 第二正交轴）。
+enum OriginalDisplaySource: Equatable, Sendable {
+    case preview1440
+    case original(OriginalFileOrigin)
+}
+
+/// 原图查看 / 保存 / 分享统一错误分类（保留 1440 预览底图，不误清缓存）。
+enum OriginalAssetFailure: Error, Equatable, Sendable {
+    case computerOffline
+    case originalUnavailable
+    case storageLowForView
+    case storageLowForSave
+    case invalidContent
+    case networkFailed(String)
+
+    func userMessage(forSave: Bool) -> String {
+        switch self {
+        case .computerOffline:
+            return L.s("viewer_original_computer_offline")
+        case .originalUnavailable:
+            return L.s("viewer_original_unavailable")
+        case .storageLowForView:
+            return L.s(forSave ? "save_storage_low" : "viewer_original_storage_low")
+        case .storageLowForSave:
+            return L.s("save_storage_low")
+        case .invalidContent:
+            return L.s("viewer_original_unavailable")
+        case .networkFailed:
+            return L.s(forSave ? "share_download_failed" : "viewer_original_unavailable")
+        }
+    }
+}
+
+/// 单张原图加载阶段（§3.1 单行道状态机）。
+enum OriginalLoadPhase: Equatable, Sendable {
+    case idle
+    case loading(progress: Double)
+    case ready(OriginalFileOrigin)
+    case failed(OriginalAssetFailure)
+}
+
+/// UI 纯状态投影条目（第 2 层交付给第 3 层 `MediaViewer` 唯一事实源）。
+struct PageAssetState: Equatable, Sendable {
+    let hash: String
+    let inSystemGallery: Bool
+    let displaySource: OriginalDisplaySource
+    let loadPhase: OriginalLoadPhase
+    let localFileURL: URL?
+    let declaredBytes: Int64?
+    let isVideo: Bool
+
+    var isShowingOriginal: Bool {
+        if case .original = displaySource { return true }
+        return false
+    }
+
+    var showsViewOriginalButton: Bool {
+        !isVideo && !inSystemGallery && displaySource == .preview1440
+    }
+
+    var isLoadingOriginal: Bool {
+        if case .loading = loadPhase { return true }
+        return false
+    }
+
+    var viewOriginalButtonLabel: String {
+        if isLoadingOriginal {
+            return L.s("viewer_loading_original")
+        }
+        if let bytes = declaredBytes, bytes > 0 {
+            let sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            return L.f("viewer_view_original", sizeText)
+        }
+        return L.s("viewer_view_original_plain")
+    }
+}
+
+/// 原图句柄租约：持有期间保护桶 4（`protect`）或超桶会话临时槽，退出页面/关闭分享即一次性释放。
+final class OriginalAssetLease: @unchecked Sendable {
+    let hash: String
+    let fileURL: URL
+    let origin: OriginalFileOrigin
+    private let lock = NSLock()
+    private var released = false
+    private let onRelease: (@Sendable () -> Void)?
+
+    init(
+        hash: String,
+        fileURL: URL,
+        origin: OriginalFileOrigin,
+        onRelease: (@Sendable () -> Void)? = nil
+    ) {
+        self.hash = hash
+        self.fileURL = fileURL
+        self.origin = origin
+        self.onRelease = onRelease
+    }
+
+    func release() {
+        let cleanup: (@Sendable () -> Void)? = lock.withLock {
+            guard !released else { return nil }
+            released = true
+            return onRelease
+        }
+        cleanup?()
+    }
+
+    deinit {
+        release()
+    }
+}
+
+/// 批量分享会话产物（独立会话临时目录 + 受保护租约）。
+struct BatchSharePreparedPayload: @unchecked Sendable {
+    let urls: [URL]
+    let leases: [OriginalAssetLease]
+    let sessionDirectory: URL?
+
+    func cleanup() {
+        for lease in leases {
+            lease.release()
+        }
+        if let sessionDirectory {
+            try? FileManager.default.removeItem(at: sessionDirectory)
+        }
+    }
+}
+
+struct CoordinatorBatchSaveResult: Equatable, Sendable {
+    var saved: Int = 0
+    var alreadyExisted: Int = 0
+    var failed: Int = 0
+    var firstFailure: OriginalAssetFailure?
+}
+
+/// 第 2 层 · 统一原图协调器端口（唯一编排 L1 本机图库 → L2 桶 4 磁盘缓存 → L3 远端传输）。
+protocol OriginalAssetCoordinating: AnyObject, Sendable {
+    func initialState(for item: TimelineItem) -> PageAssetState
+    func preparePage(for item: TimelineItem) async -> (PageAssetState, OriginalAssetLease?)
+    func existingLocalOriginal(for item: TimelineItem) async -> OriginalAssetLease?
+    func viewOriginal(
+        for item: TimelineItem,
+        isOnline: Bool,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> OriginalAssetLease
+    func saveToGallery(
+        item: TimelineItem,
+        isOnline: Bool,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> SaveToGalleryOutcome
+    func prepareSingleShare(
+        item: TimelineItem,
+        isOnline: Bool,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> OriginalAssetLease
+    func saveBatch(
+        items: [TimelineItem],
+        isOnline: Bool,
+        maxConcurrency: Int,
+        onProgress: @escaping @Sendable (_ completed: Int, _ total: Int) -> Void
+    ) async -> CoordinatorBatchSaveResult
+    func prepareBatchShare(
+        items: [TimelineItem],
+        isOnline: Bool,
+        maxConcurrency: Int,
+        onProgress: @escaping @Sendable (_ completed: Int, _ total: Int) -> Void
+    ) async throws -> BatchSharePreparedPayload
+    @discardableResult
+    func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID
+    func removeStateObserver(_ token: UUID)
+    func cancelAllForDisconnect()
+}
+
 struct Backend {
     let isDemo: Bool
     let timeline: TimelineSource
@@ -451,6 +631,7 @@ struct Backend {
     var reviewPrompt: ReviewPromptService = NoopReviewPromptService()
     var rangeLoopback: any VideoRangeLoopbackProviding = NoopVideoRangeLoopbackProvider()
     var livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+    var originals: (any OriginalAssetCoordinating)? = nil
 }
 
 enum PairCode {

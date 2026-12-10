@@ -15,6 +15,7 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         _ resultHandler: @escaping CoverImageCompletion
     ) -> PHImageRequestID?
 
+    typealias PhotoAssetSaver = @Sendable (_ fileURL: URL, _ isVideo: Bool) async throws -> String?
     typealias LivePhotoAssetSaver = @Sendable (_ stillImageURL: URL, _ pairedVideoURL: URL) async throws -> String?
     typealias AssetExistsChecker = @Sendable (_ localIdentifier: String) -> Bool
 
@@ -26,11 +27,14 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
     private let requestCoverImage: CoverImageRequester
     private let cancelCoverImage: @Sendable (PHImageRequestID) -> Void
     private let resolveSavedStore: @Sendable () -> SavedToGalleryStore?
+    private let photoSaver: PhotoAssetSaver
     private let livePhotoSaver: LivePhotoAssetSaver
     private let assetExists: AssetExistsChecker
+    private let hasCustomAssetExists: Bool
     private let inTimeFilter: @Sendable (Set<String>, BackupSince) -> Set<String>
 
     private let cacheLock = NSLock()
+    private var localLibraryStorage: (any LocalLibraryPort)?
     private var cacheGeneration: UInt64 = 0
     private var albumsCache: (level: PhotoAccessLevel, buckets: [AlbumBucket])?
     private var lightweightCache: (level: PhotoAccessLevel, collections: [LibraryCollection])?
@@ -45,8 +49,10 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         requestCoverImage: CoverImageRequester? = nil,
         cancelCoverImage: (@Sendable (PHImageRequestID) -> Void)? = nil,
         savedStore: (@Sendable () -> SavedToGalleryStore?)? = nil,
+        photoSaver: PhotoAssetSaver? = nil,
         livePhotoSaver: LivePhotoAssetSaver? = nil,
         assetExists: AssetExistsChecker? = nil,
+        localLibrary: (any LocalLibraryPort)? = nil,
         inTimeFilter: @escaping @Sendable (Set<String>, BackupSince) -> Set<String> = PhotoMediaSource.inTime
     ) {
         self.scopeStore = scopeStore
@@ -55,9 +61,21 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         self.catalog = AlbumCatalog(library: library)
         self.albumListing = albumListing
         self.inTimeFilter = inTimeFilter
+        self.localLibraryStorage = localLibrary
+        self.hasCustomAssetExists = (assetExists != nil)
         self.resolveSavedStore = savedStore ?? {
             guard let root = try? LiveBackend.resolveRoot(logger: NoopLogger()) else { return nil }
             return SavedToGalleryStore(directory: root.url)
+        }
+        self.photoSaver = photoSaver ?? { fileURL, isVideo in
+            var placeholder: String?
+            try await PHPhotoLibrary.shared().performChanges {
+                let request = isVideo
+                    ? PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
+                    : PHAssetCreationRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
+                placeholder = request?.placeholderForCreatedAsset?.localIdentifier
+            }
+            return placeholder
         }
         self.livePhotoSaver = livePhotoSaver ?? { stillImageURL, pairedVideoURL in
             var placeholder: String?
@@ -74,7 +92,9 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
             return placeholder
         }
         self.assetExists = assetExists ?? { id in
-            PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).count > 0
+            let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard status == .authorized || status == .limited else { return false }
+            return PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil).count > 0
         }
         self.requestCoverImage = requestCoverImage ?? { assetId, targetSize, contentMode, options, resultHandler in
             guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [assetId], options: nil).firstObject else {
@@ -367,36 +387,60 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         return 0
     }
 
+    func setLocalLibrary(_ port: (any LocalLibraryPort)?) {
+        cacheLock.withLock {
+            localLibraryStorage = port
+        }
+    }
+
+    private func currentLocalLibrary() -> (any LocalLibraryPort)? {
+        cacheLock.withLock { localLibraryStorage }
+    }
+
     func saveToGallery(fileURL: URL, isVideo: Bool, hash: String) async throws -> SaveToGalleryOutcome {
-        if stillExistsInGallery(hash: hash) {
+        if await stillExistsInGallery(hash: hash, isVideo: isVideo) {
             return .alreadyExists
         }
-        var placeholder: String?
-        try await PHPhotoLibrary.shared().performChanges {
-            let request = isVideo
-                ? PHAssetCreationRequest.creationRequestForAssetFromVideo(atFileURL: fileURL)
-                : PHAssetCreationRequest.creationRequestForAssetFromImage(atFileURL: fileURL)
-            placeholder = request?.placeholderForCreatedAsset?.localIdentifier
-        }
+        let placeholder = try await photoSaver(fileURL, isVideo)
         if let placeholder {
-            try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+            if let local = currentLocalLibrary() {
+                local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
+            } else {
+                try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+            }
         }
         return .saved
     }
 
     func saveLivePhotoToGallery(stillImageURL: URL, pairedVideoURL: URL, hash: String) async throws -> SaveToGalleryOutcome {
-        if stillExistsInGallery(hash: hash) {
+        if await stillExistsInGallery(hash: hash, isVideo: false) {
             return .alreadyExists
         }
         if let placeholder = try await livePhotoSaver(stillImageURL, pairedVideoURL) {
-            try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+            if let local = currentLocalLibrary() {
+                local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
+            } else {
+                try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+            }
         }
         return .saved
     }
 
-    private func stillExistsInGallery(hash: String) -> Bool {
+    private func stillExistsInGallery(hash: String, isVideo: Bool) async -> Bool {
+        if !hasCustomAssetExists, let local = currentLocalLibrary() {
+            switch await local.verifyLocalAsset(hash: hash, isVideo: isVideo) {
+            case let .localReady(entry):
+                return entry.isSystemPhotosAsset
+            case .permissionBlocked, .offloadedToICloud, .invalidOrEdited, .notIndexed:
+                return false
+            }
+        }
         guard let id = resolveSavedStore()?.localIdentifier(for: hash) else { return false }
-        return assetExists(id)
+        if assetExists(id) {
+            return true
+        }
+        _ = try? resolveSavedStore()?.remove(hash: hash)
+        return false
     }
 }
 
