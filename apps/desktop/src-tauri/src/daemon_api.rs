@@ -18,7 +18,8 @@ use std::task::{Context, Poll, Waker};
 use serde_json::{json, Value};
 
 use crate::{
-    ipc, motion_protocol::MotionLibraryState, thumb_protocol::ThumbDirState, ServiceStateManager,
+    ipc, motion_protocol::MotionLibraryState, original_protocol::OriginalState,
+    thumb_protocol::ThumbDirState, ServiceStateManager,
 };
 use tauri::Manager;
 
@@ -199,6 +200,9 @@ where
             state.sync_from_status(value);
         }
         if let Some(state) = app.try_state::<MotionLibraryState>() {
+            state.sync_from_status(value);
+        }
+        if let Some(state) = app.try_state::<OriginalState>() {
             state.sync_from_status(value);
         }
     }
@@ -910,6 +914,62 @@ mod tests {
                 app.state::<super::MotionLibraryState>().library_root(),
                 None
             );
+        });
+    }
+
+    /// 0.13.3 Track C wiring：`daemon_status` 的响应同步入口必须刷新托管在 Tauri App 上的
+    /// `OriginalState`（正常写入、换库作废旧库内存解码结果、报错不误清、不可用态清空）。
+    /// 反证：去掉 `daemon_status_with` 里的 `app.try_state::<OriginalState>()` 同步 ⇒ 红。
+    #[test]
+    fn daemon_status_syncs_managed_original_state() {
+        use std::path::PathBuf;
+        use tauri::Manager as _;
+
+        let app = mock_builder()
+            .manage(super::OriginalState::default())
+            .build(mock_context(noop_assets()))
+            .expect("mock app");
+        let handle = app.handle().clone();
+
+        tauri::async_runtime::block_on(async {
+            assert_eq!(app.state::<super::OriginalState>().library_root(), None);
+
+            let r1 = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "library_dir": "/tmp/lib-a" }))
+            })
+            .await;
+            assert!(r1.is_ok());
+            assert_eq!(
+                app.state::<super::OriginalState>().library_root(),
+                Some(PathBuf::from("/tmp/lib-a"))
+            );
+
+            let r2 = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "library_dir": "/tmp/lib-b" }))
+            })
+            .await;
+            assert!(r2.is_ok());
+            assert_eq!(
+                app.state::<super::OriginalState>().library_root(),
+                Some(PathBuf::from("/tmp/lib-b"))
+            );
+
+            let r_err = super::daemon_status_with(handle.clone(), |_| async {
+                Err("transient ipc error".into())
+            })
+            .await;
+            assert!(r_err.is_err());
+            assert_eq!(
+                app.state::<super::OriginalState>().library_root(),
+                Some(PathBuf::from("/tmp/lib-b"))
+            );
+
+            let r_missing = super::daemon_status_with(handle.clone(), |_| async {
+                Ok(json!({ "library_missing": true, "library_dir": "/tmp/lib-b" }))
+            })
+            .await;
+            assert!(r_missing.is_ok());
+            assert_eq!(app.state::<super::OriginalState>().library_root(), None);
         });
     }
 

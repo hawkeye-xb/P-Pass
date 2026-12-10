@@ -1,5 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { createImageViewer } from "./viewerImage.js";
+import {
+  createImageViewer,
+  decodedImageUrl,
+  originalImageUrl,
+  releaseOriginalCache,
+  releaseOriginalsUrl,
+} from "./viewerImage.js";
 
 const hash = "a".repeat(64);
 const url = (size) => `ppf-thumb://localhost/${hash}.${size}.jpg`;
@@ -74,5 +80,41 @@ describe("大图预览", () => {
     await v.onError(old);
     expect(v.current().src).toBe("data:image/jpeg;base64,/9j/2Q==");
     expect(v.call).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("0.13.3 Track C：放大原盘与 ppf-decoder 内存回退 URL", () => {
+  const cf = (file, protocol = "asset") => `${protocol}://localhost/${file}`;
+
+  it("原盘与解码结果走既有 ppf-thumb scheme，非法 hash/协议源返回 null", () => {
+    expect(originalImageUrl(cf, hash)).toBe(`ppf-thumb://localhost/${hash}.original`);
+    expect(decodedImageUrl(cf, hash)).toBe(`ppf-thumb://localhost/${hash}.decoded`);
+    expect(releaseOriginalsUrl(cf)).toBe("ppf-thumb://localhost/release");
+
+    expect(originalImageUrl(cf, "../escape")).toBeNull();
+    expect(originalImageUrl(cf, "A".repeat(64))).toBeNull();
+    expect(decodedImageUrl(cf, hash.slice(1))).toBeNull();
+    // convertFileSrc 返回别的 scheme（例如旧版 asset）时绝不把原盘地址交出去。
+    expect(originalImageUrl((file) => `asset://localhost/${file}`, hash)).toBeNull();
+    expect(originalImageUrl(null, hash)).toBeNull();
+  });
+
+  it("关闭看图器用 img 探针触发 /release（不占 connect-src、不新增命令）", () => {
+    const OriginalImage = globalThis.Image;
+    let probe = null;
+    class ProbeImage {
+      constructor() {
+        probe = this;
+      }
+    }
+    globalThis.Image = ProbeImage;
+    try {
+      const created = releaseOriginalCache(cf);
+      expect(created).toBe(probe);
+      expect(probe.src).toBe("ppf-thumb://localhost/release");
+      expect(releaseOriginalCache((file) => `asset://localhost/${file}`)).toBeNull();
+    } finally {
+      globalThis.Image = OriginalImage;
+    }
   });
 });

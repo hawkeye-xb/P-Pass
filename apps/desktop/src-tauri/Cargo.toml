@@ -59,6 +59,9 @@ version-cmp = { path = "../../../crates/version-cmp" }
 tauri-plugin-single-instance = "2"
 # 配对二维码在壳里生成（见 src/pair_qr.rs）：只要 SVG 渲染，不拉 image。
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# 0.13.3 Track C：`ppf-decoder` 回传 RGBA 像素后在内存里编码成 JPEG（只开 jpeg，
+# 不链 libheif/rawler；原盘解码仍只发生在沙箱 `ppf-decoder` 子进程里）。
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [lib]
 name = "p_pass_desktop_lib"
