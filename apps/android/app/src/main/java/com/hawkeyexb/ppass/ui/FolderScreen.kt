@@ -49,8 +49,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
 
-/** 二级页展示用的一条目录来源。状态不内部猜：needsPermission 由调用方按真实 SAF 可用性给。 */
-data class FolderUi(val id: String, val name: String, val needsPermission: Boolean)
+/**
+ * 二级页展示用的一条目录来源。状态不内部猜：needsPermission 由调用方按真实 SAF 可用性给。
+ * [localCount]/[backedUpCount] 是素材文件夹的核对视图（#1732 M3：永不纳入一键代删）。
+ */
+data class FolderUi(
+    val id: String,
+    val name: String,
+    val needsPermission: Boolean,
+    val localCount: Int = 0,
+    val backedUpCount: Int = 0,
+)
 
 internal fun folderStatusRes(needsPermission: Boolean): Int =
     if (needsPermission) R.string.folder_status_needs_permission else R.string.folder_status_ok
@@ -166,6 +175,16 @@ fun FolderScreen(
                         },
                         supportingContent = {
                             Column {
+                                Text(
+                                    stringResource(
+                                        R.string.cleanup_folder_reconcile,
+                                        folder.localCount,
+                                        folder.backedUpCount,
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = PPColor.Ink60,
+                                )
+                                Spacer(Modifier.height(2.dp))
                                 Text(
                                     stringResource(folderStatusRes(folder.needsPermission)),
                                     style = MaterialTheme.typography.labelMedium,

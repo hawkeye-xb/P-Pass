@@ -8,8 +8,18 @@ import android.provider.DocumentsContract
 import com.hawkeyexb.ppass.backup.flow.SourceUnavailableException
 import java.io.File
 
-/** 二级页展示用的一条目录来源（[com.hawkeyexb.ppass.ui.FolderUi] 的装配侧形状）。 */
-data class FolderEntry(val sourceId: String, val name: String, val needsPermission: Boolean)
+/**
+ * 二级页展示用的一条目录来源（[com.hawkeyexb.ppass.ui.FolderUi] 的装配侧形状）。
+ * [localCount] = 本机该目录已枚举到的文件数；[backedUpCount] = 其中已确认备份（有 contentHash）的张数。
+ * 素材文件夹没有系统回收站语义，只做核对视图，永不纳入一键代删（#1732 M3）。
+ */
+data class FolderEntry(
+    val sourceId: String,
+    val name: String,
+    val needsPermission: Boolean,
+    val localCount: Int = 0,
+    val backedUpCount: Int = 0,
+)
 
 object FolderAccess {
 
@@ -23,9 +33,18 @@ object FolderAccess {
                 .also { instance = it }
         }
 
-    /** 二级页列表：名称 + 授权状态。状态按真实 SAF 可用性判（每个来源一层 query，不递归）。 */
+    /** 二级页列表：名称 + 授权状态 + 本机/已备份核对数。状态按真实 SAF 可用性判（每个来源一层 query，不递归）。 */
     fun listEntries(context: Context): List<FolderEntry> {
         val app = context.applicationContext
+        // 一次读出当前 order，按目录 bucket 汇总「已确认且有内容 hash」的张数（O(1) 每次查库）。
+        val backedUpByBucket: Map<Long, Int> = runCatching {
+            com.hawkeyexb.ppass.backup.flow.liveFlowRuntime()?.store?.readCurrentOrders { orders ->
+                orders.filter {
+                    it.state == com.hawkeyexb.ppass.backup.order.OrderState.CONFIRMED &&
+                        !it.contentHash.isNullOrBlank()
+                }.groupingBy { it.bucketId }.eachCount()
+            }.orEmpty()
+        }.getOrDefault(emptyMap())
         return registry(app).allRecords().map { record ->
             val tree = treeFor(app, record)
             val ok = try {
@@ -36,7 +55,13 @@ object FolderAccess {
             } catch (_: Exception) {
                 false
             }
-            FolderEntry(record.id, record.displayName, needsPermission = !ok)
+            FolderEntry(
+                sourceId = record.id,
+                name = record.displayName,
+                needsPermission = !ok,
+                localCount = record.items.size,
+                backedUpCount = backedUpByBucket[record.bucketId] ?: 0,
+            )
         }
     }
 

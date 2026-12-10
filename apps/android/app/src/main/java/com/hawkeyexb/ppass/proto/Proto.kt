@@ -546,6 +546,28 @@ data class BackupCommit(
     val generation: Long? = null,
 )
 
+// ── Asset presence verification (#1732 M3 PR-1) ─────
+
+/** Control-plane batch cap for `asset.verify_present` (mirror of Rust `VERIFY_PRESENT_BATCH_MAX`). */
+const val VERIFY_PRESENT_BATCH_MAX: Int = 200
+
+/** Kotlin mirror of `proto::AssetVerifyPresentRequest`; `hashes` are 64-char lowercase hex BLAKE3. */
+@Serializable
+data class AssetVerifyPresentRequest(
+    val hashes: List<String> = emptyList(),
+)
+
+/**
+ * Kotlin mirror of `proto::AssetVerifyPresentReply`.
+ * For the deduplicated legal input the two lists are strictly disjoint and complete:
+ * `verified ∩ missing = ∅` and `verified ∪ missing = unique(hashes)`.
+ */
+@Serializable
+data class AssetVerifyPresentReply(
+    val verified: List<String> = emptyList(),
+    val missing: List<String> = emptyList(),
+)
+
 // ── Diagnostics ─────────────────────────────────────
 
 @Serializable
@@ -587,6 +609,8 @@ object Methods {
     const val BACKUP_MANIFEST = "backup.manifest"
     const val BACKUP_PRESENCE = "backup.presence"
     const val BACKUP_COMMIT = "backup.commit"
+    /** #1732：电脑端实盘 `stat` 验真（member-only，控制面，`LibraryUnavailable` fail-closed）。 */
+    const val ASSET_VERIFY_PRESENT = "asset.verify_present"
     const val DIAG_STATUS = "diag.status"
     /** Foreground-only persistent timeline subscription. */
     const val TIMELINE_SUBSCRIBE = "timeline.subscribe"
@@ -614,6 +638,9 @@ const val VIDEO_RANGE_CAPABILITY = "video.range.v1"
 
 /** Capability advertised by desktops supporting Live Photo / Motion Photo metadata (`MotionClip`, `pair_*`). */
 const val LIVEPHOTO_CAPABILITY = "livephoto.v1"
+
+/** Capability advertised by desktops supporting the real on-disk `asset.verify_present` check. */
+const val ASSET_VERIFY_PRESENT_V1 = "asset.verify_present.v1"
 
 object Codes {
     const val NOT_AUTHORIZED = "NOT_AUTHORIZED"

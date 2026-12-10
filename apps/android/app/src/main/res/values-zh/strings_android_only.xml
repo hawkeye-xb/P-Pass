@@ -160,4 +160,63 @@
     <string name="live_photo_stop">LIVE · 停止实况</string>
     <string name="live_photo_unavailable">暂无法播放动态片段，已保留清晰静图。</string>
     <string name="live_photo_failed">动态片段播放失败，已恢复清晰静图。</string>
+
+    <!-- #1732 / 0.13 M3 PR-3：手机端安全释放空间（Android 专属，不改 iOS 文案）。 -->
+    <string name="cleanup_title">释放手机空间</string>
+    <string name="cleanup_loading">正在核对可释放的照片…</string>
+    <string name="cleanup_failed_title">释放空间没有完成</string>
+    <string name="cleanup_retry">重试</string>
+    <string name="cleanup_close">完成</string>
+    <string name="cleanup_empty_title">暂时没有可释放的空间</string>
+    <string name="cleanup_empty_body">只有已备份到电脑、且本机未变更的照片可以释放。最近和收藏的照片默认保留。</string>
+    <string name="cleanup_retention_title">保留最近的照片</string>
+    <string name="cleanup_retention_hint">保留最近 30 天（可切 7 / 30 / 90 天 / 全部）</string>
+    <string name="cleanup_retention_7">7 天</string>
+    <string name="cleanup_retention_30">30 天</string>
+    <string name="cleanup_retention_90">90 天</string>
+    <string name="cleanup_retention_all">全部</string>
+    <string name="cleanup_protect_favorites">跳过收藏</string>
+    <string name="cleanup_select_hint">点按照片可将其保留在本机。</string>
+    <string name="cleanup_scope_hint">这里只显示已备份到电脑、且本机未变更的照片。素材文件夹永不纳入。</string>
+    <string name="cleanup_verifying">正在与电脑核验… %1$d/%2$d</string>
+    <string name="cleanup_action_release">移入回收站</string>
+    <string name="cleanup_recycle_notice">照片将移入系统 30 天回收站；如需立即腾出手机可用存储空间，请前往系统相册清空「回收站」。</string>
+    <string name="cleanup_partial_title">部分照片未通过核验</string>
+    <string name="cleanup_partial_confirm">释放其余照片</string>
+    <string name="cleanup_releasing_title">正在移入回收站</string>
+    <string name="cleanup_releasing_simple">请在系统确认框中确认将这些照片移入回收站。</string>
+    <string name="cleanup_releasing_progress">共 %1$d 张，因系统限制需分 %2$d 次确认（当前第 %3$d/%4$d 批）。</string>
+    <string name="cleanup_done_title">已释放 %1$s</string>
+    <string name="cleanup_favorite_badge">收藏</string>
+    <string name="cleanup_entry_title">释放手机空间</string>
+    <string name="cleanup_entry_size">可释放 %1$s</string>
+    <string name="cleanup_month_action">释放已备份照片</string>
+    <string name="cleanup_album_action">释放已备份照片</string>
+    <string name="cleanup_folder_reconcile">本机 %1$d 个 · 已备份至电脑 %2$d 个</string>
+    <string name="cleanup_failure_unsupported">当前系统版本不支持回收站，为防误删暂不提供一键释放。未删除任何手机照片。</string>
+    <string name="cleanup_failure_capability">请升级电脑端 P-Pass 后再使用此功能。未删除任何手机照片。</string>
+    <string name="cleanup_failure_disconnected">与电脑的连接已断开。未删除任何手机照片。</string>
+    <string name="cleanup_failure_timeout">电脑没有响应。未删除任何手机照片。</string>
+    <string name="cleanup_failure_library">电脑上的照片库当前不可用。未删除任何手机照片。</string>
+    <string name="cleanup_failure_not_paired">本机与电脑的配对已失效，请重新配对后再试。未删除任何手机照片。</string>
+    <string name="cleanup_failure_role">本机无权释放空间。未删除任何手机照片。</string>
+    <string name="cleanup_failure_protocol">无法识别电脑的应答。未删除任何手机照片。</string>
+    <string name="cleanup_failure_nothing_verified">照片未在电脑上核验通过，未删除任何手机照片。</string>
+    <string name="cleanup_failure_ledger">照片已移入系统回收站，但备份记录未能更新。请重新打开 App 后再试。</string>
+    <string name="cleanup_failure_launch">无法打开系统确认框。未删除任何手机照片。</string>
+    <plurals name="cleanup_summary_n">
+        <item quantity="other">%1$d 张照片 · %2$s</item>
+    </plurals>
+    <plurals name="cleanup_protected_n">
+        <item quantity="other">默认保留 %1$d 张最近或收藏的照片。</item>
+    </plurals>
+    <plurals name="cleanup_partial_body">
+        <item quantity="other">有 %1$d 张未在电脑核验通过已自动保留，本次仅释放其余 %2$d 张（共 %3$s）。</item>
+    </plurals>
+    <plurals name="cleanup_done_body_n">
+        <item quantity="other">%1$d 张照片已移入系统回收站。如需立即腾出空间，请前往系统相册清空「回收站」。</item>
+    </plurals>
+    <plurals name="cleanup_done_remaining_n">
+        <item quantity="other">另有 %1$d 张照片保留在原位。</item>
+    </plurals>
 </resources>

@@ -168,4 +168,68 @@
     <string name="live_photo_stop">LIVE · Stop motion</string>
     <string name="live_photo_unavailable">Motion clip isn\'t available to play right now; showing still photo.</string>
     <string name="live_photo_failed">Couldn\'t play this motion clip; showing still photo.</string>
+
+    <!-- #1732 / 0.13 M3 PR-3: safe phone-space cleanup (Android-only; iOS wording is not touched). -->
+    <string name="cleanup_title">Free up phone space</string>
+    <string name="cleanup_loading">Checking what can be freed…</string>
+    <string name="cleanup_failed_title">Couldn\'t free up space</string>
+    <string name="cleanup_retry">Try again</string>
+    <string name="cleanup_close">Done</string>
+    <string name="cleanup_empty_title">Nothing to free up right now</string>
+    <string name="cleanup_empty_body">Only photos already backed up to the computer and unchanged on this phone can be freed. Recent and favorite photos stay by default.</string>
+    <string name="cleanup_retention_title">Keep recent photos</string>
+    <string name="cleanup_retention_hint">Keep recent 30 days by default (switch 7 / 30 / 90 days / all)</string>
+    <string name="cleanup_retention_7">7 days</string>
+    <string name="cleanup_retention_30">30 days</string>
+    <string name="cleanup_retention_90">90 days</string>
+    <string name="cleanup_retention_all">All</string>
+    <string name="cleanup_protect_favorites">Skip favorites</string>
+    <string name="cleanup_select_hint">Tap a photo to keep it on this phone.</string>
+    <string name="cleanup_scope_hint">Only photos already backed up and unchanged on this phone are shown. Folders are never included.</string>
+    <string name="cleanup_verifying">Verifying with the computer… %1$d/%2$d</string>
+    <string name="cleanup_action_release">Move to trash</string>
+    <string name="cleanup_recycle_notice">Photos will move to the system 30-day trash. To free up phone storage immediately, empty \"Trash\" in your phone\'s gallery.</string>
+    <string name="cleanup_partial_title">Some photos weren\'t verified</string>
+    <string name="cleanup_partial_confirm">Release the rest</string>
+    <string name="cleanup_releasing_title">Moving to trash</string>
+    <string name="cleanup_releasing_simple">Confirm in the system dialog to move these photos to the trash.</string>
+    <string name="cleanup_releasing_progress">%1$d photos in total; the system needs %2$d separate confirmations (batch %3$d of %4$d).</string>
+    <string name="cleanup_done_title">Freed %1$s</string>
+    <string name="cleanup_favorite_badge">Favorite</string>
+    <string name="cleanup_entry_title">Free up phone space</string>
+    <string name="cleanup_entry_size">%1$s freeable</string>
+    <string name="cleanup_month_action">Free backed-up photos</string>
+    <string name="cleanup_album_action">Free backed-up photos</string>
+    <string name="cleanup_folder_reconcile">On this phone: %1$d · Backed up to computer: %2$d</string>
+    <string name="cleanup_failure_unsupported">This Android version has no system trash, so one-tap release isn\'t available. Nothing was deleted.</string>
+    <string name="cleanup_failure_capability">Update P-Pass on the computer to use this feature. Nothing was deleted.</string>
+    <string name="cleanup_failure_disconnected">Lost the connection to the computer. Nothing was deleted.</string>
+    <string name="cleanup_failure_timeout">The computer didn\'t respond. Nothing was deleted.</string>
+    <string name="cleanup_failure_library">The photo library on the computer isn\'t available. Nothing was deleted.</string>
+    <string name="cleanup_failure_not_paired">This phone is no longer paired with the computer. Pair again, then try again. Nothing was deleted.</string>
+    <string name="cleanup_failure_role">This phone isn\'t allowed to free up space. Nothing was deleted.</string>
+    <string name="cleanup_failure_protocol">The computer\'s reply wasn\'t understood. Nothing was deleted.</string>
+    <string name="cleanup_failure_nothing_verified">Photos weren\'t verified on the computer. No photos were deleted.</string>
+    <string name="cleanup_failure_ledger">Photos were moved to the system trash, but the backup record couldn\'t be updated. Reopen the app and try again.</string>
+    <string name="cleanup_failure_launch">Couldn\'t open the system confirmation. Nothing was deleted.</string>
+    <plurals name="cleanup_summary_n">
+        <item quantity="one">%1$d photo · %2$s</item>
+        <item quantity="other">%1$d photos · %2$s</item>
+    </plurals>
+    <plurals name="cleanup_protected_n">
+        <item quantity="one">%1$d recent or favorite photo is kept by default.</item>
+        <item quantity="other">%1$d recent or favorite photos are kept by default.</item>
+    </plurals>
+    <plurals name="cleanup_partial_body">
+        <item quantity="one">%1$d photo is kept because it wasn\'t verified on the computer. This will release the remaining %2$d (%3$s).</item>
+        <item quantity="other">%1$d photos are kept because they weren\'t verified on the computer. This will release the remaining %2$d (%3$s).</item>
+    </plurals>
+    <plurals name="cleanup_done_body_n">
+        <item quantity="one">%1$d photo moved to the system trash. To free up space now, empty \"Trash\" in your phone\'s gallery.</item>
+        <item quantity="other">%1$d photos moved to the system trash. To free up space now, empty \"Trash\" in your phone\'s gallery.</item>
+    </plurals>
+    <plurals name="cleanup_done_remaining_n">
+        <item quantity="one">%1$d photo was left in place.</item>
+        <item quantity="other">%1$d photos were left in place.</item>
+    </plurals>
 </resources>

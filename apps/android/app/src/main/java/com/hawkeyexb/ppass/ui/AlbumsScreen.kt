@@ -83,6 +83,7 @@ import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.AppOriginalServices
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.cleanup.CleanupFilter
 import com.hawkeyexb.ppass.backup.loadLocalBackupAlbumSnapshots
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
@@ -111,6 +112,8 @@ internal fun AlbumsScreen(
     onOpenBackupScope: () -> Unit = {},
     onShowNotice: (String) -> Unit = {},
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
+    /** #1732 M3：来源相册详情页顶部的内联释放入口；公共相册不传。 */
+    onOpenCleanup: ((CleanupFilter) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -162,6 +165,17 @@ internal fun AlbumsScreen(
 
     if (openedAlbum != null) {
         BackHandler { openedAlbumId = null }
+        // 仅来源相册（我的相册）提供内联释放；公共相册不开放全册一键释放。
+        val cleanupFilter: (() -> Unit)? = onOpenCleanup?.let { callback ->
+            if (openedAlbum.kind == ALBUM_KIND_SOURCE) {
+                val bucketId = openedLocalMirror?.bucketId
+                    ?: openedAlbum.albumId.removePrefix(LOCAL_MIRROR_ALBUM_PREFIX).toLongOrNull()
+                val hashes = openedLocalMirror?.confirmedHashes?.toSet()?.takeIf { it.isNotEmpty() }
+                if (bucketId != null || hashes != null) {
+                    { callback(CleanupFilter(bucketId = bucketId, hashes = hashes)) }
+                } else null
+            } else null
+        }
         AlbumDetailScreen(
             album = openedAlbum,
             localMirror = openedLocalMirror,
@@ -175,6 +189,7 @@ internal fun AlbumsScreen(
             onViewerOpenChange = onViewerOpenChange,
             onShowNotice = onShowNotice,
             motionClipResolver = motionClipResolver,
+            onOpenCleanup = cleanupFilter?.takeIf { android.os.Build.VERSION.SDK_INT >= 30 },
         )
         return
     }
@@ -469,6 +484,8 @@ private fun AlbumDetailScreen(
     onViewerOpenChange: (Boolean) -> Unit,
     onShowNotice: (String) -> Unit,
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
+    /** #1732 M3：非空时在网格顶部展示「释放已备份照片」内联入口（仅来源相册）。 */
+    onOpenCleanup: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -952,6 +969,15 @@ private fun AlbumDetailScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
                     ) {
+                        if (onOpenCleanup != null && !multiSelect.active) {
+                            item(key = "cleanup-inline", span = { GridItemSpan(3) }) {
+                                CleanupInlineEntry(
+                                    onClick = onOpenCleanup,
+                                    labelRes = R.string.cleanup_album_action,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        }
                         items(assets, key = { it.hash }) { asset ->
                             val selected = asset.hash in multiSelect.selectedHashes
                             SelectableThumbCell(

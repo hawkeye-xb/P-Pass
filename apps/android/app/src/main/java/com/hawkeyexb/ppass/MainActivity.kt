@@ -65,6 +65,8 @@ import com.hawkeyexb.ppass.backup.flow.isOnUnmetered
 import com.hawkeyexb.ppass.backup.flow.requestFlowScopeBackfillAndWake
 import com.hawkeyexb.ppass.backup.flow.requestFlowWake
 import com.hawkeyexb.ppass.backup.flow.requestFlowWakeAfterRepair
+import com.hawkeyexb.ppass.backup.cleanup.CleanupFilter
+import com.hawkeyexb.ppass.backup.cleanup.estimateCleanupBytes
 import com.hawkeyexb.ppass.backup.initialScopeTime
 import com.hawkeyexb.ppass.backup.initialSelection
 import com.hawkeyexb.ppass.backup.isKnownDesktop
@@ -95,6 +97,7 @@ import com.hawkeyexb.ppass.transport.pairWithQr
 import com.hawkeyexb.ppass.transport.parsePeerAddrToken
 import com.hawkeyexb.ppass.transport.sendUnpairNoticeOnce
 import com.hawkeyexb.ppass.ui.BucketScreen
+import com.hawkeyexb.ppass.ui.CleanupRoute
 import com.hawkeyexb.ppass.ui.DESKTOP_DOWNLOAD_URL
 import com.hawkeyexb.ppass.ui.DecisionScreen
 import com.hawkeyexb.ppass.ui.FolderUi
@@ -251,6 +254,11 @@ fun PPassApp() {
     }
     var resumeCount by remember { mutableStateOf(0) }
     var tab by remember { mutableStateOf(0) }
+    // #1732 M3：非空时全屏展示释放空间流程（不新增一级导航）。
+    var cleanupFilter by remember { mutableStateOf<CleanupFilter?>(null) }
+    LaunchedEffect(screen) {
+        if (screen !is Screen.Home) cleanupFilter = null
+    }
     val activity = context as? android.app.Activity
     var appLanguage by remember { mutableStateOf(AppLanguagePrefs.current(context)) }
     var backupInterrupted by remember {
@@ -778,7 +786,9 @@ fun PPassApp() {
                 val entries = withContext(Dispatchers.IO) {
                     com.hawkeyexb.ppass.backup.folder.FolderAccess.listEntries(context)
                 }
-                mediaFolders = entries.map { FolderUi(it.sourceId, it.name, it.needsPermission) }
+                mediaFolders = entries.map {
+                    FolderUi(it.sourceId, it.name, it.needsPermission, it.localCount, it.backedUpCount)
+                }
                 if (entries.none { it.needsPermission }) {
                     com.hawkeyexb.ppass.backup.flow.healFlowSourceUnavailableIfReadable(context)
                 }
@@ -1030,6 +1040,26 @@ fun PPassApp() {
             }
             val outdatedSide = ProtocolVersionGate.outdated.collectAsState().value
             val connection = holder.connectionState(timeline, daysUnreachable)
+            // #1732 M3：API 30+ 才暴露一键释放；估算只读元数据，不联网。
+            val cleanupApiSupported = Build.VERSION.SDK_INT >= 30
+            var cleanupSizeLabel by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(resumeCount, mediaAccess, cleanupFilter, cleanupApiSupported) {
+                cleanupSizeLabel = if (!cleanupApiSupported) {
+                    null
+                } else {
+                    withContext(Dispatchers.IO) {
+                        val bytes = runCatching { estimateCleanupBytes(context) }.getOrDefault(0L)
+                        if (bytes > 0L) {
+                            context.getString(
+                                R.string.cleanup_entry_size,
+                                com.hawkeyexb.ppass.ui.formatCacheSizeBytes(bytes),
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                }
+            }
             LaunchedEffect(tab, photoViewerOpen) {
                 if (tab == com.hawkeyexb.ppass.ui.MainTab.Backup.index || !photoViewerOpen) {
                     refreshCacheUsage()
@@ -1039,7 +1069,7 @@ fun PPassApp() {
                 tab = tab,
                 onTab = { tab = it },
                 background = twoTabsBackground(viewerOpen = photoViewerOpen),
-                showTabBar = !photoViewerOpen && !storageDetailOpen && !albumDetailOpen,
+                showTabBar = !photoViewerOpen && !storageDetailOpen && !albumDetailOpen && cleanupFilter == null,
                 settingsAlert = connection.needsRepair ||
                     backgroundBackupState == BackgroundBackupState.NeedsSystemAuthorization ||
                     backgroundBackupState == BackgroundBackupState.SystemStoppedWatcher,
@@ -1089,6 +1119,9 @@ fun PPassApp() {
                             } ?: context.getString(R.string.photos_scope_empty_all, s.pairing.storageDeviceName)
                         } else null,
                         onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                        onOpenCleanup = if (cleanupApiSupported) {
+                            { hashes -> cleanupFilter = CleanupFilter(hashes = hashes) }
+                        } else null,
                     )
                 },
                 albums = {
@@ -1099,6 +1132,9 @@ fun PPassApp() {
                         onDetailOpenChange = { albumDetailOpen = it },
                         onOpenBackupScope = { enterBucketPicker(s.pairing, firstTime = false) },
                         onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
+                        onOpenCleanup = if (cleanupApiSupported) {
+                            { filter -> cleanupFilter = filter }
+                        } else null,
                     )
                 },
                 backup = {
@@ -1224,6 +1260,11 @@ fun PPassApp() {
                                 snackbarHostState.showSnackbar(context.getString(R.string.settings_cache_cleared_notice))
                             }
                         },
+                        cleanupAvailable = cleanupApiSupported,
+                        cleanupSizeLabel = cleanupSizeLabel,
+                        onOpenCleanup = if (cleanupApiSupported) {
+                            { cleanupFilter = CleanupFilter() }
+                        } else null,
                         currentLanguage = appLanguage,
                         onSelectLanguage = { selected ->
                             AppLanguagePrefs.setLanguage(context, selected, activity)
@@ -1294,6 +1335,21 @@ fun PPassApp() {
                     )
                 },
             )
+            // #1732 M3：释放流程覆盖在当前页之上（不增一级导航）；系统回收站确认框由 Route 内拉起。
+            cleanupFilter?.let { filter ->
+                CleanupRoute(
+                    context = context,
+                    client = client,
+                    pairing = s.pairing,
+                    filter = filter,
+                    loader = timeline.loader,
+                    onClose = { cleanupFilter = null },
+                    onReleased = {
+                        refreshCacheUsage()
+                        cleanupSizeLabel = null
+                    },
+                )
+            }
             if (pendingWifiOff) {
                 AlertDialog(
                     onDismissRequest = { pendingWifiOff = false },

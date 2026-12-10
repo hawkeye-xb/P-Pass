@@ -509,7 +509,15 @@ class FfiVideoRangeReaderTest {
             try {
                 assertTrue(startGate.await(5, TimeUnit.SECONDS))
                 while (writersDone.count > 0) {
-                    val bytes = targetFile.readBytes()
+                    // Windows：读取方打开目标文件的瞬间可能正好撞上 ATOMIC_MOVE 替换，
+                    // 系统报共享冲突（“另一个程序正在使用此文件”）。这不是分片损坏：
+                    // 替换要么保留旧的完整文件，要么发布新的完整文件；短暂打开失败重试即可。
+                    // 下面的最终内容断言仍会抓出任何真正的半截/损坏文件。
+                    val bytes = try {
+                        targetFile.readBytes()
+                    } catch (_: java.io.IOException) {
+                        continue
+                    }
                     if (!bytes.contentEquals(payload)) {
                         throw AssertionError("并发原子替换期间读到损坏分片：size=${bytes.size}")
                     }

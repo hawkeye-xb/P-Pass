@@ -460,6 +460,8 @@ internal fun PhotosScreen(
     scopeEmptyHint: String? = null,
     onShowNotice: (String) -> Unit = {},
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
+    /** #1732 M3：月份分组头的内联「释放已备份照片」入口（传该月可见 hash 集）；null 或 API < 30 时不显示。 */
+    onOpenCleanup: ((monthHashes: Set<String>) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -749,12 +751,26 @@ internal fun PhotosScreen(
             ) {
                 for ((month, group) in groupByMonth(shown)) {
                     item(key = "hdr-$month", span = { GridItemSpan(3) }) {
-                        Text(
-                            month,
-                            fontSize = 18.sp, fontFamily = PPFont.Serif,
-                            color = PPColor.Ink,
-                            modifier = Modifier.padding(0.dp, 16.dp, 0.dp, 6.dp),
-                        )
+                        Row(
+                            Modifier.fillMaxWidth().padding(0.dp, 16.dp, 0.dp, 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                month,
+                                fontSize = 18.sp, fontFamily = PPFont.Serif,
+                                color = PPColor.Ink,
+                            )
+                            // INV-4: Android 8–10 没有系统回收站，内联入口一律不渲染。
+                            if (onOpenCleanup != null && android.os.Build.VERSION.SDK_INT >= 30) {
+                                CleanupInlineEntry(
+                                    onClick = {
+                                        onOpenCleanup.invoke(group.mapTo(HashSet()) { it.hash })
+                                    },
+                                    labelRes = R.string.cleanup_month_action,
+                                )
+                            }
+                        }
                     }
                     items(group, key = { it.hash }) { asset ->
                         SelectableThumbCell(

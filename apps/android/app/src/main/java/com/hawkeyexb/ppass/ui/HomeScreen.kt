@@ -163,6 +163,10 @@ internal fun HomeScreen(
     currentLanguage: AppLanguage = AppLanguage.SYSTEM,
     onSelectLanguage: (AppLanguage) -> Unit = {},
     mergedDuplicates: Int = 0,
+    /** #1732 M3：全局「释放手机空间」入口（仅已配对且 API 30+，有候选时带估算大小）。 */
+    cleanupAvailable: Boolean = false,
+    cleanupSizeLabel: String? = null,
+    onOpenCleanup: (() -> Unit)? = null,
     notice: (@Composable () -> Unit)? = null,
 ) {
     val line = statusLineOf(state, triplet?.k ?: 0L)
@@ -710,6 +714,23 @@ internal fun HomeScreen(
                         ),
                     )
                 }
+            }
+        }
+
+        // #1732 M3：全局释放入口。未配对时 Home 不会出现；API < 30 时 MainActivity 不置 available。
+        if (cleanupAvailable && onOpenCleanup != null) {
+            Spacer(Modifier.height(18.dp))
+            Surface(
+                color = PPColor.Paper,
+                shape = RoundedCornerShape(PPSize.RadiusCard),
+                border = androidx.compose.foundation.BorderStroke(1.dp, PPColor.Border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                CellRow(
+                    label = stringResource(R.string.cleanup_entry_title),
+                    value = cleanupSizeLabel,
+                    onClick = onOpenCleanup,
+                )
             }
         }
 
