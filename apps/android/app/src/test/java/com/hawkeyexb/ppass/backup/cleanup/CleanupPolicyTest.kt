@@ -25,6 +25,7 @@ class CleanupPolicyTest {
         state: OrderState = OrderState.CONFIRMED,
         sourceMissing: Boolean = false,
         version: String = "100:4096",
+        locationRedacted: Boolean = false,
     ) = Order(
         id = id,
         mediaId = mediaId,
@@ -37,6 +38,7 @@ class CleanupPolicyTest {
         createdAtMs = 0L,
         updatedAtMs = 0L,
         sourceMissing = sourceMissing,
+        locationRedacted = locationRedacted,
     )
 
     private fun media(
@@ -107,6 +109,21 @@ class CleanupPolicyTest {
             scope = setOf(10L),
         )
         assertEquals(listOf(1L), result.releasable.map { it.mediaId })
+    }
+
+    @Test
+    fun `location redacted orders are excluded until the original replacement completes`() {
+        val redacted = order(id = 1, mediaId = 1, locationRedacted = true)
+        val replaced = order(id = 2, mediaId = 2, locationRedacted = false)
+        val result = select(
+            orders = listOf(redacted, replaced),
+            orderMedia = mapOf(1L to media(1), 2L to media(2)),
+        )
+        assertEquals(
+            "电脑仍只有去位置副本时绝不能释放手机原图",
+            listOf(2L),
+            result.releasable.map { it.mediaId },
+        )
     }
 
     @Test
@@ -224,6 +241,27 @@ class CleanupPolicyTest {
             savedMedia = mapOf(uri to media(11)),
         )
         assertEquals(listOf(11L), result.releasable.map { it.mediaId })
+    }
+
+    @Test
+    fun `submitting a batch requires the exact same local version`() {
+        val candidate = CleanupCandidate(
+            mediaId = 5,
+            bucketId = 10,
+            uri = "content://media/external/images/media/5",
+            contentHash = hash('a'),
+            bytes = 4096,
+            sourceVersion = "100:4096",
+            protectAnchorMs = now,
+            takenAtMs = now,
+            isFavorite = false,
+            origin = CleanupOrigin.BACKUP_LEDGER,
+            mimeType = "image/jpeg",
+        )
+        assertTrue(isSameLocalVersion(candidate, media(5)))
+        assertFalse("原位编辑后 sourceVersion 变化 → 必须跳过", isSameLocalVersion(candidate, media(5, version = "200:4096")))
+        assertFalse("字节数变化 → 必须跳过", isSameLocalVersion(candidate, media(5, bytes = 8192)))
+        assertFalse("行已不在相册 → 必须跳过", isSameLocalVersion(candidate, null))
     }
 
     @Test

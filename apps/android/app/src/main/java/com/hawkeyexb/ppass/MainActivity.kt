@@ -133,8 +133,13 @@ import com.hawkeyexb.ppass.ui.shareTextIntent
 import com.hawkeyexb.ppass.ui.twoTabsBackground
 import com.hawkeyexb.ppass.update.UpdateUiController
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** 冷启动时目录「已备份数」等待运行时就绪的有限重读（40 × 250ms ≈ 10s）。 */
+private const val FOLDER_COUNT_RETRY_MS = 250L
+private const val FOLDER_COUNT_RETRIES = 40
 
 internal fun scopeSinceOptionLabel(context: Context, sinceSec: Long?, nowMs: Long = System.currentTimeMillis()): String =
     context.getString(R.string.scope_time_since_date, scopeSinceDate(sinceSec, nowMs))
@@ -783,11 +788,19 @@ fun PPassApp() {
             var foldersError by remember { mutableStateOf<Int?>(null) }
             var folderToReauthorize by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
             LaunchedEffect(folderRevision, resumeCount) {
-                val entries = withContext(Dispatchers.IO) {
-                    com.hawkeyexb.ppass.backup.folder.FolderAccess.listEntries(context)
-                }
-                mediaFolders = entries.map {
-                    FolderUi(it.sourceId, it.name, it.needsPermission, it.localCount, it.backedUpCount)
+                // 冷启动时备份运行时可能还在后台构造：先如实显示「未知」，等运行时就绪后自动重读，
+                // 绝不把「尚未初始化」伪装成「已备份 0 个」。
+                var entries = emptyList<com.hawkeyexb.ppass.backup.folder.FolderEntry>()
+                var attempts = 0
+                while (true) {
+                    entries = withContext(Dispatchers.IO) {
+                        com.hawkeyexb.ppass.backup.folder.FolderAccess.listEntries(context)
+                    }
+                    mediaFolders = entries.map {
+                        FolderUi(it.sourceId, it.name, it.needsPermission, it.localCount, it.backedUpCount)
+                    }
+                    if (entries.none { it.backedUpCount == null } || attempts++ >= FOLDER_COUNT_RETRIES) break
+                    delay(FOLDER_COUNT_RETRY_MS)
                 }
                 if (entries.none { it.needsPermission }) {
                     com.hawkeyexb.ppass.backup.flow.healFlowSourceUnavailableIfReadable(context)

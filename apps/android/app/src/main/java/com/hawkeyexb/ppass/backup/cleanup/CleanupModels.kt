@@ -120,6 +120,8 @@ internal fun selectCleanupCandidates(
     if (scope != null) {
         for (order in orders) {
             if (order.state != OrderState.CONFIRMED || order.sourceMissing) continue
+            // 电脑手里可能仍是抹掉拍摄地点的副本（#843/#851），原图替换完成前绝不释放手机原图。
+            if (order.locationRedacted) continue
             val hash = order.contentHash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: continue
             if (isFolder(order.mediaId) || isFolder(order.bucketId)) continue
             if (order.bucketId !in scope) continue

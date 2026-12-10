@@ -58,7 +58,8 @@ data class FolderUi(
     val name: String,
     val needsPermission: Boolean,
     val localCount: Int = 0,
-    val backedUpCount: Int = 0,
+    /** null = 运行时尚未就绪/读取失败（未知），界面不得显示成 0。 */
+    val backedUpCount: Int? = null,
 )
 
 internal fun folderStatusRes(needsPermission: Boolean): Int =
@@ -176,10 +177,15 @@ fun FolderScreen(
                         supportingContent = {
                             Column {
                                 Text(
-                                    stringResource(
-                                        R.string.cleanup_folder_reconcile,
+                                    folder.backedUpCount?.let { backedUp ->
+                                        stringResource(
+                                            R.string.cleanup_folder_reconcile,
+                                            folder.localCount,
+                                            backedUp,
+                                        )
+                                    } ?: stringResource(
+                                        R.string.cleanup_folder_reconcile_pending,
                                         folder.localCount,
-                                        folder.backedUpCount,
                                     ),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = PPColor.Ink60,

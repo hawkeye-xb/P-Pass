@@ -4,6 +4,10 @@ package com.hawkeyexb.ppass.backup
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -169,5 +173,40 @@ class HashCacheTest {
             k1,
             hashCacheKey(uri, generation = 0, dateModified = 1000, bytes = 100, api30Plus = false),
         )
+    }
+
+    @Test
+    fun concurrent_write_backs_under_the_process_lock_never_lose_entries() = runBlocking {
+        val dir = tempDir("concurrent-writeback")
+        val cacheFile = File(dir, "hash-cache.json")
+        val total = 32
+
+        coroutineScope {
+            repeat(total) { index ->
+                launch(Dispatchers.Default) {
+                    // 生产写回同款：整段「重新加载 → 合并 → flush」在同一把进程级锁内完成。
+                    HashCache.withProcessWriteLock {
+                        val cache = HashCache(cacheFile)
+                        cache.put("content://media/external/images/media/$index|g1", "hash-$index")
+                        cache.flush()
+                    }
+                }
+            }
+        }
+
+        val reloaded = HashCache(cacheFile)
+        repeat(total) { index ->
+            assertEquals(
+                "并发写回不得互相覆盖：第 $index 条必须仍在",
+                "hash-$index",
+                reloaded.get("content://media/external/images/media/$index|g1"),
+            )
+        }
+        assertTrue(
+            "唯一临时文件名不得残留",
+            dir.listFiles().orEmpty().none { it.name.endsWith(".tmp") },
+        )
+        dir.deleteRecursively()
+        Unit
     }
 }

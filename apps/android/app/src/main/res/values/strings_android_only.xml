@@ -109,54 +109,7 @@
     <string name="settings_cache_clear_action">Clear cache</string>
     <string name="settings_cache_cleared_notice">Cache cleared</string>
     <!-- #2177 3 Tab, shared & my albums, batch save/share, detail presence/sources & #248 dedup hint -->
-    <string name="tab_gallery">Gallery</string>
-    <string name="tab_albums">Albums</string>
-    <string name="albums_section_shared">Shared albums</string>
-    <string name="albums_section_mine">My albums</string>
-    <string name="albums_shared_empty">No shared albums yet. Create one to share with family.</string>
-    <string name="albums_mine_empty">Source albums from your backup scope will appear here.</string>
-    <string name="albums_create_action">New album</string>
-    <string name="albums_create_title">New shared album</string>
-    <string name="albums_rename_action">Rename</string>
-    <string name="albums_rename_title">Rename album</string>
-    <string name="albums_name_placeholder">Album name</string>
-    <string name="albums_delete_action">Delete album</string>
-    <string name="albums_delete_confirm_title">Delete \"%1$s\"?</string>
-    <string name="albums_delete_confirm_body">This only removes the album and its references. Original photos will not be deleted.</string>
-    <string name="albums_add_photos_action">Add photos</string>
-    <string name="albums_add_to_shared_action">Add to album</string>
-    <string name="albums_remove_from_album_action">Remove</string>
-    <string name="albums_offline_readonly_hint">Computer is offline. Albums are read-only until reconnected.</string>
-    <string name="albums_offline_write_blocked">Computer is offline. Reconnect to make changes.</string>
-    <string name="albums_item_count">%1$d items</string>
-    <string name="albums_detail_empty">No photos in this album yet</string>
-    <string name="albums_detail_offline_empty">Computer is offline. Reconnect to load this album.</string>
-    <string name="albums_picker_title">Choose shared album</string>
-    <string name="albums_picker_empty">No shared albums yet. Create one in the Albums tab first.</string>
-    <string name="albums_add_photos_title">Select photos to add</string>
-    <string name="albums_op_failed">Action failed. Please try again.</string>
-    <string name="albums_added_notice">Added %1$d items to album</string>
-    <string name="albums_removed_notice">Removed %1$d items from album</string>
     <string name="albums_deleted_notice">Album deleted</string>
-    <string name="batch_select_action">Select</string>
-    <string name="batch_cancel_action">Cancel</string>
-    <string name="batch_selected_count">%1$d selected</string>
-    <string name="batch_save_action">Save</string>
-    <string name="batch_share_action">Share</string>
-    <string name="batch_save_done">Saved %1$d items</string>
-    <string name="batch_save_done_with_existing">Saved %1$d (%2$d already in gallery)</string>
-    <string name="batch_save_all_existing">All selected items are already in your gallery</string>
-    <string name="batch_save_partial_failed">Saved %1$d, %2$d failed</string>
-    <string name="batch_share_failed">Couldn\'t prepare items to share. Try again.</string>
-    <string name="detail_presence_local_only">On this phone only</string>
-    <string name="detail_presence_local_and_desktop">On phone and computer</string>
-    <string name="detail_presence_desktop_only">On computer only</string>
-    <string name="detail_sources_label">Backed up from: %1$s</string>
-    <string name="detail_source_this_device">This phone</string>
-    <string name="detail_source_other_device">Family device</string>
-    <string name="detail_sources_more">and %1$d more</string>
-    <string name="backup_merged_duplicates_hint">%1$d duplicate copies merged</string>
-    <string name="confirm_action">Confirm</string>
     <!-- #847 / #156: video streaming player mute toggle, codec error guidance, and connection recovery -->
     <string name="video_mute">Mute</string>
     <string name="video_unmute">Unmute</string>
@@ -177,6 +130,7 @@
     <string name="cleanup_close">Done</string>
     <string name="cleanup_empty_title">Nothing to free up right now</string>
     <string name="cleanup_empty_body">Only photos already backed up to the computer and unchanged on this phone can be freed. Recent and favorite photos stay by default.</string>
+    <string name="cleanup_empty_policy_hint">All eligible photos are kept by the current policy. Change it below to release them.</string>
     <string name="cleanup_retention_title">Keep recent photos</string>
     <string name="cleanup_retention_hint">Keep recent 30 days by default (switch 7 / 30 / 90 days / all)</string>
     <string name="cleanup_retention_7">7 days</string>
@@ -201,6 +155,7 @@
     <string name="cleanup_month_action">Free backed-up photos</string>
     <string name="cleanup_album_action">Free backed-up photos</string>
     <string name="cleanup_folder_reconcile">On this phone: %1$d · Backed up to computer: %2$d</string>
+    <string name="cleanup_folder_reconcile_pending">On this phone: %1$d · Backed up to computer: …</string>
     <string name="cleanup_failure_unsupported">This Android version has no system trash, so one-tap release isn\'t available. Nothing was deleted.</string>
     <string name="cleanup_failure_capability">Update P-Pass on the computer to use this feature. Nothing was deleted.</string>
     <string name="cleanup_failure_disconnected">Lost the connection to the computer. Nothing was deleted.</string>
@@ -211,7 +166,7 @@
     <string name="cleanup_failure_protocol">The computer\'s reply wasn\'t understood. Nothing was deleted.</string>
     <string name="cleanup_failure_nothing_verified">Photos weren\'t verified on the computer. No photos were deleted.</string>
     <string name="cleanup_failure_ledger">Photos were moved to the system trash, but the backup record couldn\'t be updated. Reopen the app and try again.</string>
-    <string name="cleanup_failure_launch">Couldn\'t open the system confirmation. Nothing was deleted.</string>
+    <string name="cleanup_failure_launch">Couldn\'t finish the system confirmation. No further photos were released.</string>
     <plurals name="cleanup_summary_n">
         <item quantity="one">%1$d photo · %2$s</item>
         <item quantity="other">%1$d photos · %2$s</item>
@@ -231,5 +186,13 @@
     <plurals name="cleanup_done_remaining_n">
         <item quantity="one">%1$d photo was left in place.</item>
         <item quantity="other">%1$d photos were left in place.</item>
+    </plurals>
+    <plurals name="cleanup_done_skipped_n">
+        <item quantity="one">%1$d photo changed on this phone and was left untouched. Back it up again before releasing it.</item>
+        <item quantity="other">%1$d photos changed on this phone and were left untouched. Back them up again before releasing them.</item>
+    </plurals>
+    <plurals name="cleanup_failed_partial_n">
+        <item quantity="one">%1$d photo (%2$s) was already moved to the system trash before the failure.</item>
+        <item quantity="other">%1$d photos (%2$s) were already moved to the system trash before the failure.</item>
     </plurals>
 </resources>

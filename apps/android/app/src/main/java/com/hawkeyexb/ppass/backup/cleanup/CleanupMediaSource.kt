@@ -18,8 +18,12 @@ internal interface CleanupMediaSource {
 internal fun isMediaStoreUri(uri: String): Boolean = uri.startsWith("content://media/")
 
 /** 从 MediaStore content URI 末段取 `_ID`；解析不了返回 null。 */
-internal fun mediaIdOfUri(uri: String): Long? =
-    runCatching { Uri.parse(uri).lastPathSegment?.toLongOrNull() }.getOrNull()?.takeIf { it > 0L }
+internal fun mediaIdOfUri(uri: String): Long? {
+    val parsed = runCatching { Uri.parse(uri).lastPathSegment?.toLongOrNull() }.getOrNull()
+    // JVM 单测里 android.net.Uri 是桩；字符串口径与 content URI 完全一致，作为等价兜底。
+    val raw = parsed ?: uri.substringAfterLast('/').toLongOrNull()
+    return raw?.takeIf { it > 0L }
+}
 
 @SuppressLint("InlinedApi")
 internal class AndroidCleanupMediaSource(

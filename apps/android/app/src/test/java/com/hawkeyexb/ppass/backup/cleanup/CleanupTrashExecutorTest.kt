@@ -113,7 +113,7 @@ class CleanupTrashExecutorTest {
     }
 
     @Test
-    fun `ledger failure after a confirmed trash is surfaced without rolling the system action back`() = runBlocking {
+    fun `ledger failure after a confirmed trash keeps the completed system action in the result`() = runBlocking {
         var submitted = 0
         var released = 0
         val executor = CleanupTrashExecutor(
@@ -125,14 +125,72 @@ class CleanupTrashExecutorTest {
                 released += batch.size
             },
         )
-        try {
-            executor.run(candidates)
-            fail("ledger failure must surface")
-        } catch (failure: IllegalStateException) {
-            assertEquals("ledger write failed", failure.message)
-        }
+        val result = executor.run(candidates)
+
+        assertTrue("账本失败必须如实返回失败结果", result is TrashRunResult.Failed)
+        val failed = result as TrashRunResult.Failed
+        assertEquals("ledger write failed", failed.cause.message)
         assertEquals(2, submitted)
         assertEquals("第 1 批已确认并落账，不得回滚", 500, released)
+        assertEquals("第 2 批已确认进回收站，界面必须显示部分完成", 1000, failed.released.size)
+        assertEquals(200, failed.remaining.size)
+        assertEquals(2, failed.failedBatch)
+    }
+
+    @Test
+    fun `revalidation runs immediately before every submit and drops changed candidates`() = runBlocking {
+        val submitted = mutableListOf<List<String>>()
+        var revalidated = 0
+        val executor = CleanupTrashExecutor(
+            sdkInt = 30,
+            submit = { uris -> submitted += uris; "sender-${submitted.size}" },
+            launch = { true },
+            release = { },
+            revalidate = { batch ->
+                revalidated++
+                if (revalidated == 1) {
+                    // 第一批里 #1 在本机被原位编辑：必须剔除，只提交其余 499 张。
+                    batch.filter { it.mediaId != 1L }
+                } else {
+                    batch
+                }
+            },
+        )
+
+        val result = executor.run(candidates) as TrashRunResult.Completed
+
+        assertEquals(3, revalidated)
+        assertEquals(499, submitted.first().size)
+        assertTrue(submitted.first().none { it.endsWith("/1") })
+        assertEquals(1, result.skipped.size)
+        assertEquals(1L, result.skipped.single().mediaId)
+        assertEquals(1199, result.released.size)
+    }
+
+    @Test
+    fun `stop signal between batches keeps the confirmed batch and never submits later batches`() = runBlocking {
+        var continueBatches = true
+        var releaseCalls = 0
+        val executor = CleanupTrashExecutor(
+            sdkInt = 30,
+            submit = { uris -> "sender-${uris.size}" },
+            launch = {
+                // 第一批确认后用户退出页面。
+                continueBatches = false
+                true
+            },
+            release = { releaseCalls++ },
+            shouldContinue = { continueBatches },
+        )
+
+        val result = executor.run(candidates)
+
+        assertTrue(result is TrashRunResult.Cancelled)
+        val cancelled = result as TrashRunResult.Cancelled
+        assertEquals(1, releaseCalls)
+        assertEquals("已确认的第一批仍完成落账", 500, cancelled.released.size)
+        assertEquals(700, cancelled.remaining.size)
+        assertEquals(2, cancelled.cancelledBatch)
     }
 
     @Test

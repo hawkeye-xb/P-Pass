@@ -209,7 +209,11 @@ internal fun CleanupScreen(
 
                 is CleanupUiState.Failed -> CleanupFailed(state, onRetry, onClose)
 
-                is CleanupUiState.Empty -> CleanupEmpty(state)
+                is CleanupUiState.Empty -> CleanupEmpty(
+                    state = state,
+                    onRetention = onRetention,
+                    onToggleFavorites = onToggleFavorites,
+                )
 
                 is CleanupUiState.Preview -> CleanupPreview(
                     state = state,
@@ -272,6 +276,8 @@ private fun CleanupFailed(
         state.failure != CleanupFailure.NOT_PAIRED &&
         state.failure != CleanupFailure.ROLE_FORBIDDEN &&
         state.failure != CleanupFailure.LEDGER_FAILED
+    val hadPartial = state.releasedCount > 0
+    val context = LocalContext.current
     Column(
         Modifier.fillMaxSize().padding(PPSize.PageGutter),
         verticalArrangement = Arrangement.Center,
@@ -284,21 +290,28 @@ private fun CleanupFailed(
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
         Spacer(Modifier.height(8.dp))
+        if (hadPartial) {
+            // 已确认进回收站的批次绝不误报成 0；先如实展示部分完成，再说明失败原因。
+            Text(
+                text = pluralStringResource(
+                    R.plurals.cleanup_failed_partial_n,
+                    state.releasedCount,
+                    state.releasedCount,
+                    Formatter.formatShortFileSize(context, state.releasedBytes),
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = PPColor.Ink60,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
         Text(
             text = stringResource(cleanupFailureTextRes(state.failure)),
             style = MaterialTheme.typography.bodyMedium,
             color = PPColor.Ink60,
             textAlign = TextAlign.Center,
         )
-        state.detail?.takeIf { it.isNotBlank() }?.let {
-            Spacer(Modifier.height(14.dp))
-            Text(
-                text = it,
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-                textAlign = TextAlign.Center,
-            )
-        }
         Spacer(Modifier.height(20.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             if (retryable) {
@@ -313,8 +326,14 @@ private fun CleanupFailed(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun CleanupEmpty(state: CleanupUiState.Empty) {
+private fun CleanupEmpty(
+    state: CleanupUiState.Empty,
+    onRetention: (CleanupRetention) -> Unit,
+    onToggleFavorites: (Boolean) -> Unit,
+) {
+    val protected = state.protectedByAge + state.protectedByFavorite
     Column(
         Modifier.fillMaxSize().padding(PPSize.PageGutter),
         verticalArrangement = Arrangement.Center,
@@ -332,7 +351,6 @@ private fun CleanupEmpty(state: CleanupUiState.Empty) {
             color = PPColor.Ink60,
             textAlign = TextAlign.Center,
         )
-        val protected = state.protectedByAge + state.protectedByFavorite
         if (protected > 0) {
             Spacer(Modifier.height(12.dp))
             Text(
@@ -340,6 +358,83 @@ private fun CleanupEmpty(state: CleanupUiState.Empty) {
                 style = MaterialTheme.typography.bodySmall,
                 color = PPColor.Ink40,
                 textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = stringResource(R.string.cleanup_empty_policy_hint),
+                style = MaterialTheme.typography.bodySmall,
+                color = PPColor.Ink40,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(Modifier.height(16.dp))
+            // 被保护期 / 收藏规则全部过滤掉时仍保留策略控件，用户可直接放行后继续（INV-6 / INV-M3-11）。
+            CleanupPolicyControls(
+                retention = state.retention,
+                protectFavorites = state.protectFavorites,
+                protectedCount = protected,
+                onRetention = onRetention,
+                onToggleFavorites = onToggleFavorites,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CleanupPolicyControls(
+    retention: CleanupRetention,
+    protectFavorites: Boolean,
+    protectedCount: Int,
+    onRetention: (CleanupRetention) -> Unit,
+    onToggleFavorites: (Boolean) -> Unit,
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(
+            text = stringResource(R.string.cleanup_retention_title),
+            style = MaterialTheme.typography.titleSmall,
+            color = PPColor.Ink,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = stringResource(R.string.cleanup_retention_hint),
+            style = MaterialTheme.typography.bodySmall,
+            color = PPColor.Ink40,
+        )
+        Spacer(Modifier.height(8.dp))
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            CleanupRetention.entries.forEach { option ->
+                PhotoFilterChip(
+                    label = stringResource(cleanupRetentionLabelRes(option)),
+                    selected = retention == option,
+                    onClick = { onRetention(option) },
+                )
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = PPSize.TapMin),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.cleanup_protect_favorites),
+                style = MaterialTheme.typography.bodyLarge,
+                color = PPColor.Ink,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = protectFavorites,
+                onCheckedChange = onToggleFavorites,
+                modifier = Modifier.testTag("cleanup_favorites_switch"),
+            )
+        }
+        if (protectedCount > 0) {
+            Text(
+                text = pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount),
+                style = MaterialTheme.typography.bodySmall,
+                color = PPColor.Ink40,
             )
         }
     }
@@ -362,54 +457,13 @@ private fun CleanupPreview(
     val protectedCount = state.protectedByAge + state.protectedByFavorite
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().padding(horizontal = PPSize.PageGutter)) {
-            Text(
-                text = stringResource(R.string.cleanup_retention_title),
-                style = MaterialTheme.typography.titleSmall,
-                color = PPColor.Ink,
+            CleanupPolicyControls(
+                retention = state.retention,
+                protectFavorites = state.protectFavorites,
+                protectedCount = protectedCount,
+                onRetention = onRetention,
+                onToggleFavorites = onToggleFavorites,
             )
-            Spacer(Modifier.height(2.dp))
-            Text(
-                text = stringResource(R.string.cleanup_retention_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-            )
-            Spacer(Modifier.height(8.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                CleanupRetention.entries.forEach { option ->
-                    PhotoFilterChip(
-                        label = stringResource(cleanupRetentionLabelRes(option)),
-                        selected = state.retention == option,
-                        onClick = { onRetention(option) },
-                    )
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Row(
-                Modifier.fillMaxWidth().heightIn(min = PPSize.TapMin),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = stringResource(R.string.cleanup_protect_favorites),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = PPColor.Ink,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(
-                    checked = state.protectFavorites,
-                    onCheckedChange = onToggleFavorites,
-                    modifier = Modifier.testTag("cleanup_favorites_switch"),
-                )
-            }
-            if (protectedCount > 0) {
-                Text(
-                    text = pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = PPColor.Ink40,
-                )
-            }
             Spacer(Modifier.height(8.dp))
             Text(
                 text = pluralStringResource(
@@ -639,6 +693,19 @@ private fun CleanupDone(state: CleanupUiState.Done, onClose: () -> Unit) {
                     R.plurals.cleanup_done_remaining_n,
                     state.cancelledRemaining,
                     state.cancelledRemaining,
+                ),
+                style = MaterialTheme.typography.bodySmall,
+                color = PPColor.Ink40,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (state.skippedChanged > 0) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = pluralStringResource(
+                    R.plurals.cleanup_done_skipped_n,
+                    state.skippedChanged,
+                    state.skippedChanged,
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = PPColor.Ink40,

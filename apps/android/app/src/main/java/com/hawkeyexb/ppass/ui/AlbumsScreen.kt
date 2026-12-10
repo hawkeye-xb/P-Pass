@@ -165,16 +165,11 @@ internal fun AlbumsScreen(
 
     if (openedAlbum != null) {
         BackHandler { openedAlbumId = null }
-        // 仅来源相册（我的相册）提供内联释放；公共相册不开放全册一键释放。
+        // 仅来源相册（我的相册）提供内联释放；公共相册不开放全册一键释放，素材文件夹镜像绝不提供。
         val cleanupFilter: (() -> Unit)? = onOpenCleanup?.let { callback ->
-            if (openedAlbum.kind == ALBUM_KIND_SOURCE) {
-                val bucketId = openedLocalMirror?.bucketId
-                    ?: openedAlbum.albumId.removePrefix(LOCAL_MIRROR_ALBUM_PREFIX).toLongOrNull()
-                val hashes = openedLocalMirror?.confirmedHashes?.toSet()?.takeIf { it.isNotEmpty() }
-                if (bucketId != null || hashes != null) {
-                    { callback(CleanupFilter(bucketId = bucketId, hashes = hashes)) }
-                } else null
-            } else null
+            cleanupFilterForSourceAlbum(openedAlbum, openedLocalMirror)?.let { filter ->
+                { callback(filter) }
+            }
         }
         AlbumDetailScreen(
             album = openedAlbum,

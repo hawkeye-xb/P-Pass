@@ -8,8 +8,11 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import com.hawkeyexb.ppass.backup.BackupScopeStore
+import com.hawkeyexb.ppass.backup.LocalGalleryHit
 import com.hawkeyexb.ppass.backup.LocalGallerySource
 import com.hawkeyexb.ppass.backup.LocalLibraryPort
+import com.hawkeyexb.ppass.backup.ReleasedLocalAsset
+import com.hawkeyexb.ppass.backup.SavedGalleryEntry
 import com.hawkeyexb.ppass.backup.SavedToGalleryStore
 import com.hawkeyexb.ppass.backup.UnbindReleasedResult
 import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
@@ -51,7 +54,7 @@ internal class CleanupService(
     },
     private val mediaSource: CleanupMediaSource = AndroidCleanupMediaSource(context, sdkInt),
     private val nowMs: () -> Long = System::currentTimeMillis,
-) {
+) : CleanupSession {
     private val appContext = context.applicationContext
 
     private val peer: PeerAddrParts? by lazy {
@@ -62,7 +65,7 @@ internal class CleanupService(
         peer ?: throw CleanupAbort(CleanupFailure.DISCONNECTED, "pairing has no readable address")
 
     /** 能力前置检查：旧版桌面缺 `asset.verify_present.v1` 时禁用提交并提示升级电脑端（方案 §1.3-1）。 */
-    suspend fun checkCapability() {
+    override suspend fun checkCapability() {
         requireTrashSupported(sdkInt)
         val hello = try {
             client.hello(requirePeer())
@@ -83,32 +86,39 @@ internal class CleanupService(
      * 读取并筛选当前候选：范围相册内已确认且本机未变更的备份项 ∪ 经 LocalLibraryPort 验活仍存活的存回项。
      * 任何读取失败按「没有候选」处理，绝不因为读不到而放宽来源边界。
      */
-    suspend fun loadSelection(
+    override suspend fun loadSelection(
         retention: CleanupRetention,
         protectFavorites: Boolean,
     ): CleanupSelection = withContext(Dispatchers.IO) {
         requireTrashSupported(sdkInt)
 
-        val orders = runCatching {
+        val orders = try {
             orderStoreProvider()?.readCurrentOrders { sequence ->
                 sequence.filter {
                     it.state == OrderState.CONFIRMED &&
                         !it.sourceMissing &&
+                        !it.locationRedacted &&
                         !it.contentHash.isNullOrBlank()
                 }.toList()
             }.orEmpty()
-        }.getOrDefault(emptyList())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
 
         val savedEntries = runCatching { savedStore.allEntries() }.getOrDefault(emptyMap())
-        val validatedSaved = LinkedHashMap<String, com.hawkeyexb.ppass.backup.SavedGalleryEntry>()
-        for ((hash, entry) in savedEntries) {
-            if (!isMediaStoreUri(entry.mediaStoreUri)) continue
-            val hit = runCatching {
+        // 键必须是真实 BLAKE3 hash：存回项单独进入候选时，contentHash 会被原样送进
+        // asset.verify_present，写 content:// URI 会被电脑端直接拒绝。
+        val validatedSaved = validatedSavedEntries(savedEntries) { hash, entry ->
+            val hit = try {
                 localLibrary.resolveValidLocalOriginal(AssetMeta(hash = hash, bytes = entry.bytes))
-            }.getOrNull() ?: continue
-            if (hit.source == LocalGallerySource.SAVED_GALLERY && hit.uri == entry.mediaStoreUri) {
-                validatedSaved[entry.mediaStoreUri] = entry
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
             }
+            isSavedEntryStillValid(entry, hit)
         }
 
         val ids = ArrayList<Long>(orders.size + validatedSaved.size)
@@ -117,10 +127,8 @@ internal class CleanupService(
         val mediaById = runCatching { mediaSource.queryByIds(ids) }.getOrDefault(emptyMap())
 
         val orderMedia = orders.mapNotNull { mediaById[it.mediaId] }.associateBy { it.mediaId }
-        val savedMediaByUri = validatedSaved.entries.mapNotNull { (uri, _) ->
-            val id = mediaIdOfUri(uri) ?: return@mapNotNull null
-            mediaById[id]?.let { uri to it }
-        }.toMap()
+        // URI 索引从 entry.mediaStoreUri 构建，绝不从 validatedSaved 的键（hash）取 URI。
+        val savedMediaByUri = buildSavedMediaByUri(validatedSaved, mediaById)
 
         selectCleanupCandidates(
             nowMs = nowMs(),
@@ -135,9 +143,9 @@ internal class CleanupService(
     }
 
     /** 全量串行验真；任一批失败抛 [CleanupAbort]，此时回收站调用次数必须为 0（INV-3）。 */
-    suspend fun verify(
+    override suspend fun verify(
         candidates: List<CleanupCandidate>,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        onProgress: (done: Int, total: Int) -> Unit,
     ): VerifyOutcome {
         val verifier = CleanupVerifier(
             verifyBatch = { chunk ->
@@ -155,33 +163,70 @@ internal class CleanupService(
     }
 
     /** 逐批系统回收站 + 即时落账。 */
-    suspend fun release(
+    override suspend fun release(
         candidates: List<CleanupCandidate>,
         submit: suspend (List<String>) -> IntentSender,
         launch: suspend (IntentSender) -> Boolean,
-        onProgress: (index: Int, batchCount: Int, batchSize: Int, total: Int) -> Unit =
-            { _, _, _, _ -> },
+        shouldContinue: () -> Boolean,
+        onProgress: (index: Int, batchCount: Int, batchSize: Int, total: Int) -> Unit,
     ): TrashRunResult = CleanupTrashExecutor(
         sdkInt = sdkInt,
         submit = submit,
         launch = launch,
         release = { batch -> releaseWithRetry(batch) },
+        revalidate = { batch -> revalidateBeforeSubmit(batch) },
+        shouldContinue = shouldContinue,
         onProgress = onProgress,
     ).run(candidates)
 
     /** 拉起系统 30 天回收站确认框（API 30+）。绝不调用 `contentResolver.delete`。 */
     @SuppressLint("NewApi")
-    fun createTrashRequest(uris: List<String>): IntentSender {
+    override fun createTrashRequest(uris: List<String>): IntentSender {
         requireTrashSupported(sdkInt)
         val parsed: List<Uri> = uris.map(Uri::parse)
         return MediaStore.createTrashRequest(appContext.contentResolver, parsed, true).intentSender
     }
 
+    /**
+     * 每批提交系统回收站前重新读取本机元数据：版本被原位编辑（sourceVersion 变化）或存回项已失效的
+     * 条目必须剔除。电脑对旧哈希的验真不能证明手机侧仍是同一份内容。
+     */
+    private suspend fun revalidateBeforeSubmit(batch: List<CleanupCandidate>): List<CleanupCandidate> =
+        withContext(Dispatchers.IO) {
+            if (batch.isEmpty()) return@withContext emptyList()
+            val rows = runCatching { mediaSource.queryByIds(batch.map { it.mediaId }) }
+                .getOrDefault(emptyMap())
+            batch.filter { candidate ->
+                val current = rows[candidate.mediaId]
+                if (!isSameLocalVersion(candidate, current)) return@filter false
+                if (candidate.origin != CleanupOrigin.SAVED_TO_GALLERY) return@filter true
+                val hit = try {
+                    localLibrary.resolveValidLocalOriginal(
+                        AssetMeta(hash = candidate.contentHash, bytes = candidate.bytes),
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    null
+                }
+                hit?.source == LocalGallerySource.SAVED_GALLERY && hit.uri == candidate.uri
+            }
+        }
+
     private suspend fun releaseWithRetry(batch: List<CleanupCandidate>) {
         var last: Throwable? = null
         repeat(RELEASE_ATTEMPTS) { attempt ->
             try {
-                when (val result = localLibrary.unbindReleasedAssets(batch.map { it.contentHash })) {
+                // 按实际移入回收站的 mediaId/版本/URI 精确落账：同一 hash 下的其他存活副本不受影响。
+                val released = batch.map {
+                    ReleasedLocalAsset(
+                        mediaId = it.mediaId,
+                        sourceVersion = it.sourceVersion,
+                        mediaStoreUri = it.uri,
+                        contentHash = it.contentHash,
+                    )
+                }
+                when (val result = localLibrary.unbindReleasedAssets(released)) {
                     UnbindReleasedResult.Completed -> return
                     is UnbindReleasedResult.RetryRequired -> {
                         last = result.cause ?: IllegalStateException(result.reason)
@@ -234,6 +279,42 @@ internal class CleanupService(
         const val RELEASE_RETRY_DELAY_MS = 200L
     }
 }
+
+/**
+ * 存回项验活结果 → 以**真实 hash 为键**的合法映射。
+ * 调用方后续把键写进候选的 contentHash 并送去 `asset.verify_present`，因此键绝不能是 URI。
+ */
+internal suspend fun validatedSavedEntries(
+    savedEntries: Map<String, SavedGalleryEntry>,
+    isValid: suspend (String, SavedGalleryEntry) -> Boolean,
+): LinkedHashMap<String, SavedGalleryEntry> {
+    val out = LinkedHashMap<String, SavedGalleryEntry>(savedEntries.size)
+    for ((hash, entry) in savedEntries) {
+        if (!isMediaStoreUri(entry.mediaStoreUri)) continue
+        if (isValid(hash, entry)) out[hash] = entry
+    }
+    return out
+}
+
+internal fun isSavedEntryStillValid(entry: SavedGalleryEntry, hit: LocalGalleryHit?): Boolean =
+    hit != null && hit.source == LocalGallerySource.SAVED_GALLERY && hit.uri == entry.mediaStoreUri
+
+/** URI → MediaStore 行；键必须来自 `entry.mediaStoreUri`（不是 hash 映射的键）。 */
+internal fun buildSavedMediaByUri(
+    entries: Map<String, SavedGalleryEntry>,
+    mediaById: Map<Long, CleanupMedia>,
+): Map<String, CleanupMedia> = entries.values.mapNotNull { entry ->
+    val uri = entry.mediaStoreUri
+    val id = mediaIdOfUri(uri) ?: return@mapNotNull null
+    mediaById[id]?.let { uri to it }
+}.toMap()
+
+/** 提交回收站前的最低口径：同一 mediaId、同一 sourceVersion、同一字节数。 */
+internal fun isSameLocalVersion(candidate: CleanupCandidate, current: CleanupMedia?): Boolean =
+    current != null &&
+        current.mediaId == candidate.mediaId &&
+        current.sourceVersion == candidate.sourceVersion &&
+        current.bytes == candidate.bytes
 
 /**
  * 首页入口的轻量估算：只读账本元数据 + MediaStore，不联网、不重算 BLAKE3。
