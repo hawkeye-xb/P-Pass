@@ -13,7 +13,12 @@
   import XIcon from "@lucide/svelte/icons/x";
   import ZoomInIcon from "@lucide/svelte/icons/zoom-in";
   import ZoomOutIcon from "@lucide/svelte/icons/zoom-out";
-  import { createImageViewer } from "./viewerImage.js";
+  import {
+    createImageViewer,
+    decodedImageUrl,
+    originalImageUrl,
+    releaseOriginalCache,
+  } from "./viewerImage.js";
   import VideoControlBar from "./VideoControlBar.svelte";
   import {
     VIDEO_ERROR_KIND,
@@ -87,6 +92,13 @@
   let viewerZoom = null;
   let menuOpen = $state(false);
   let detailsOpen = $state(false);
+  // 0.13.3 Track C：翻页始终先贴 1440；只有放大（zoom > 1x）才叠加原盘高清层。
+  // 原盘 WebView 解不开时保留下面的 1440，再换后端 `ppf-decoder` 内存解码结果。
+  let viewerOriginalSrc = $state(null);
+  let viewerOriginalReady = $state(false);
+  let viewerOriginalStage = $state(null);
+  let viewerOriginalFailed = $state(false);
+  let viewerHadItem = false;
 
   const viewerIndex = $derived(
     item ? list.findIndex((it) => it.hash === item.hash) : -1,
@@ -100,6 +112,16 @@
   const motionClip = $derived(!isVideoItem ? resolveMotionClip(item) : null);
   const viewerImageActive = $derived(
     Boolean(item && !viewerVideoSrc && !motionClipPlaying && (imageFrame?.src || viewerSrc)),
+  );
+  // 能干放大看原图的条件：静态照片、库内确有原文件、底层 1440 已上屏。
+  const viewerOriginalEligible = $derived(
+    Boolean(
+      item &&
+        !isVideoItem &&
+        !motionClipPlaying &&
+        viewerHasOriginal &&
+        (imageFrame?.src || viewerSrc),
+    ),
   );
   const takenLabel = $derived(
     item && typeof item.taken_at === "number" && item.taken_at > 0
@@ -160,6 +182,10 @@
     viewerOriginalPath = null;
     viewerSourceDevices = null;
     viewerZoomScale = VIEWER_MIN_SCALE;
+    viewerOriginalSrc = null;
+    viewerOriginalReady = false;
+    viewerOriginalStage = null;
+    viewerOriginalFailed = false;
     viewerVideoSrc = null;
     viewerVideoEl = null;
     viewerVideoToken = null;
@@ -183,8 +209,14 @@
     menuOpen = false;
     if (!v) {
       detailsOpen = false;
+      // 关闭看图器：发一次 `/release` 探针，立即清空后端 `ppf-decoder` 内存 LRU。
+      if (viewerHadItem) {
+        viewerHadItem = false;
+        releaseOriginalCache(convertFileSrc);
+      }
       return;
     }
+    viewerHadItem = true;
     let cancelled = false;
     const isCancelled = () => cancelled;
     const isVideo = String(v.media_type || "").startsWith("video");
@@ -263,6 +295,55 @@
       if (viewerZoom === ctrl) viewerZoom = null;
     };
   });
+
+  // 放大（Zoom > 1x）才请求高清原盘：先直读 WebView 原生硬解；切回 1x 立即撤掉高清层，
+  // 1440 底图始终在下面，任何失败都不会白屏。
+  $effect(() => {
+    const zoomed = viewerZoomScale > VIEWER_MIN_SCALE + 0.01;
+    if (!zoomed || !viewerOriginalEligible) {
+      viewerOriginalSrc = null;
+      viewerOriginalReady = false;
+      viewerOriginalStage = null;
+      viewerOriginalFailed = false;
+      return;
+    }
+    if (viewerOriginalFailed || viewerOriginalSrc) return;
+    const url = originalImageUrl(convertFileSrc, item.hash);
+    if (url) {
+      viewerOriginalStage = "raw";
+      viewerOriginalSrc = url;
+    } else {
+      viewerOriginalFailed = true;
+    }
+  });
+
+  // 1440 本身换帧（如直读缺档 → 本次生成）时，高清层先隐藏到新图载入，避免闪旧内容。
+  $effect(() => {
+    imageFrame;
+    viewerOriginalReady = false;
+  });
+
+  function onOriginalImageLoad() {
+    viewerOriginalReady = true;
+  }
+
+  function onOriginalImageError() {
+    if (viewerOriginalStage === "raw" && item) {
+      // Windows 看 HEIC / 双端看 RAW：原盘 WebView 解不开，保留下面的 1440，
+      // 改请求后端 `ppf-decoder` 内存解码结果（0 字节写盘）。
+      const decoded = decodedImageUrl(convertFileSrc, item.hash);
+      if (decoded) {
+        viewerOriginalStage = "decoded";
+        viewerOriginalReady = false;
+        viewerOriginalSrc = decoded;
+        return;
+      }
+    }
+    // 连解码器也解不开：稳停在 1440；极端 RAW 继续走右上角「系统应用打开」。
+    viewerOriginalFailed = true;
+    viewerOriginalReady = false;
+    viewerOriginalSrc = null;
+  }
 
   $effect(() => {
     const el = viewerVideoEl;
@@ -771,13 +852,32 @@
           <div class="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
             {#key imageFrame}
               {@const frame = imageFrame}
-              <img
-                class="max-h-full max-w-full object-contain select-none"
-                src={frame.src}
-                alt={photoName(item)}
+              <!-- 1440 底图与高清原图叠在同一缩放层里：底图始终在，原图失败只是撤掉上层，绝不白屏。 -->
+              <div
+                class="relative flex h-full w-full items-center justify-center"
                 bind:this={viewerImgEl}
-                onerror={() => imageViewer?.onError(frame)}
-              />
+                data-testid="photo-viewer-image-layer"
+              >
+                <img
+                  class="max-h-full max-w-full object-contain select-none"
+                  src={frame.src}
+                  alt={photoName(item)}
+                  data-testid="photo-viewer-base-image"
+                  onerror={() => imageViewer?.onError(frame)}
+                />
+                {#if viewerOriginalSrc}
+                  <img
+                    class="pointer-events-none absolute inset-0 h-full w-full object-contain select-none transition-opacity duration-150 {viewerOriginalReady ? 'opacity-100' : 'opacity-0'}"
+                    src={viewerOriginalSrc}
+                    alt=""
+                    aria-hidden="true"
+                    data-testid="viewer-original-image"
+                    data-original-stage={viewerOriginalStage}
+                    onload={onOriginalImageLoad}
+                    onerror={onOriginalImageError}
+                  />
+                {/if}
+              </div>
             {/key}
           </div>
           {#if motionClipError}

@@ -15,6 +15,7 @@ mod daemon_cli;
 mod distribution;
 mod ipc;
 mod motion_protocol;
+mod original_protocol;
 mod pair_qr;
 mod service_state;
 mod thumb_protocol;
@@ -2266,13 +2267,25 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         // #2112：注册只读缩略图自定义协议 `ppf-thumb`（仅由后台可信 status 同步根目录），
         // 读盘走阻塞线程池，不阻塞 WebView 线程。
+        // 0.13.3 Track C：同一 scheme 下扩展 `<hash>.original` / `<hash>.decoded` / `release`
+        // 原图通道（复用既有 img-src 放行，不改 CSP/capabilities）；非原图路径原样交回缩略图。
         .manage(thumb_protocol::ThumbDirState::default())
+        .manage(original_protocol::OriginalState::default())
         .register_asynchronous_uri_scheme_protocol("ppf-thumb", |ctx, req, responder| {
             let thumbs_dir = ctx
                 .app_handle()
                 .state::<thumb_protocol::ThumbDirState>()
                 .get();
+            let originals = ctx
+                .app_handle()
+                .state::<original_protocol::OriginalState>()
+                .inner()
+                .clone();
             tauri::async_runtime::spawn_blocking(move || {
+                if let Some(resp) = original_protocol::try_serve_original(&originals, &req) {
+                    responder.respond(resp);
+                    return;
+                }
                 let resp = thumb_protocol::serve_thumb_request(thumbs_dir.as_deref(), &req);
                 responder.respond(resp);
             });
