@@ -345,13 +345,13 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
     }
 
-    func invalidate(hashes: Set<String>) {
+    func invalidate(hashes: Set<String>) throws {
         let targets = Set(hashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         guard !targets.isEmpty else {
             notifyLibraryChanged()
             return
         }
-        _ = try? savedStore?.remove(hashes: targets)
+        _ = try savedStore?.remove(hashes: targets)
         let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
             backedUpIndex = loadIndex().removing(hashes: targets)
             var refreshedSaved = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
@@ -367,9 +367,9 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
     }
 
-    func recordSavedToGallery(hash: String, localIdentifier: String) {
+    func recordSavedToGallery(hash: String, localIdentifier: String) throws {
         let key = hash.lowercased()
-        try? savedStore?.remember(hash: key, localIdentifier: localIdentifier)
+        try savedStore?.remember(hash: key, localIdentifier: localIdentifier)
         let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
             ensureLoadedUnlocked()
             savedByHash[key] = localIdentifier
@@ -398,23 +398,39 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     }
 
     @discardableResult
-    func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool = true) -> LocalLibraryUnbindResult {
+    func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool = true) throws -> LocalLibraryUnbindResult {
         let targets = Set(hashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
         guard !targets.isEmpty else {
             return LocalLibraryUnbindResult(removedFromSavedStore: 0, markedOrdersMissing: 0, invalidatedHashes: [])
         }
-        let removedFromSaved = (try? savedStore?.remove(hashes: targets)) ?? 0
+        let savedBackup = savedStore?.allEntries()
+        let removedFromSaved = (try savedStore?.remove(hashes: targets)) ?? 0
         var markedMissing = 0
-        if markOrdersSourceMissing, let orderStore, let cursor = try? orderStore.currentOrders().cursor() {
-            while let order = try? cursor.next() {
-                guard order.state == .confirmed, !order.sourceMissing,
-                      let h = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-                      targets.contains(h)
-                else { continue }
-                if (try? orderStore.setSourceMissing(order.id, missing: true, audit: nil)) == true {
-                    markedMissing += 1
+        do {
+            if markOrdersSourceMissing, let orderStore {
+                let cursor = try orderStore.currentOrders().cursor()
+                while let order = try cursor.next() {
+                    guard order.state == .confirmed, !order.sourceMissing,
+                          let h = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                          targets.contains(h)
+                    else { continue }
+                    if try orderStore.setSourceMissing(order.id, missing: true, audit: nil) {
+                        markedMissing += 1
+                    }
                 }
             }
+        } catch {
+            if let savedBackup, removedFromSaved > 0 {
+                for (k, v) in savedBackup where targets.contains(k.lowercased()) {
+                    try? savedStore?.remember(hash: k, localIdentifier: v.localIdentifier, savedAtEpochMs: v.savedAtEpochMs)
+                }
+            }
+            lock.withLock {
+                backedUpIndex = loadIndex()
+                savedByHash = savedStore?.allEntries().mapValues(\.localIdentifier) ?? [:]
+                hasLoaded = true
+            }
+            throw error
         }
         let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
             ensureLoadedUnlocked()
@@ -487,16 +503,22 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
     }
 
     private func healInvalidSavedRecord(hash: String, expectedLocalIdentifier: String) {
-        var didRemove = false
-        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void] in
-            if savedByHash[hash] == expectedLocalIdentifier {
-                savedByHash.removeValue(forKey: hash)
-                didRemove = true
-            }
+        let shouldHeal: Bool = lock.withLock {
+            ensureLoadedUnlocked()
+            return savedByHash[hash] == expectedLocalIdentifier
+        }
+        guard shouldHeal else { return }
+        do {
+            _ = try savedStore?.remove(hash: hash)
+        } catch {
+            return
+        }
+        let handlers = lock.withLock { () -> [@Sendable (Set<String>) -> Void]? in
+            guard savedByHash[hash] == expectedLocalIdentifier else { return nil }
+            savedByHash.removeValue(forKey: hash)
             return Array(observers.values)
         }
-        if didRemove {
-            _ = try? savedStore?.remove(hash: hash)
+        if let handlers {
             for handler in handlers {
                 handler([hash])
             }

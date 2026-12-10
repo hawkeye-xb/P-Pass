@@ -125,11 +125,11 @@ protocol LocalLibraryPort: AnyObject, Sendable {
     ) async -> Bool
     func exportPairedVideo(hash: String, to dest: URL) async -> Bool
     func thumbnail(hash: String, isVideo: Bool, maxPx: Int) async -> UIImage?
-    func recordSavedToGallery(hash: String, localIdentifier: String)
+    func recordSavedToGallery(hash: String, localIdentifier: String) throws
     func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?)
     @discardableResult
-    func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool) -> LocalLibraryUnbindResult
-    func invalidate(hashes: Set<String>)
+    func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool) throws -> LocalLibraryUnbindResult
+    func invalidate(hashes: Set<String>) throws
     func notifyLibraryChanged()
     func invalidateAll()
     @discardableResult

@@ -820,7 +820,7 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertTrue(originals.hasIndexedEntry(hash: savedHash))
         XCTAssertEqual(loads, 1)
 
-        originals.invalidate(hashes: [savedHash.uppercased()])
+        try originals.invalidate(hashes: [savedHash.uppercased()])
         XCTAssertFalse(originals.hasIndexedEntry(hash: savedHash), "invalidate(hashes:) 必须同步删 SavedToGalleryStore 与内存索引")
         XCTAssertNil(savedStore.entry(for: savedHash))
         XCTAssertEqual(loads, 2)

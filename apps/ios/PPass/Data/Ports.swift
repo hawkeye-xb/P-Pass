@@ -441,6 +441,7 @@ struct FolderSourceInfo: Equatable, Identifiable {
 /// 原图本地文件的物理来源。
 enum OriginalFileOrigin: Equatable, Sendable {
     case localLibrary
+    case localFolder
     case cacheBucket4
     case sessionBypass
 }
@@ -616,6 +617,14 @@ protocol OriginalAssetCoordinating: AnyObject, Sendable {
     func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID
     func removeStateObserver(_ token: UUID)
     func cancelAllForDisconnect()
+    func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async
+}
+
+extension OriginalAssetCoordinating {
+    func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async {
+        cancelAllForDisconnect()
+        await cleanup()
+    }
 }
 
 struct Backend {

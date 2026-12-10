@@ -404,9 +404,9 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         let placeholder = try await photoSaver(fileURL, isVideo)
         if let placeholder {
             if let local = currentLocalLibrary() {
-                local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
+                try local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
             } else {
-                try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+                try resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
             }
         }
         return .saved
@@ -418,9 +418,9 @@ final class LiveMediaLibrary: MediaLibrary, @unchecked Sendable {
         }
         if let placeholder = try await livePhotoSaver(stillImageURL, pairedVideoURL) {
             if let local = currentLocalLibrary() {
-                local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
+                try local.recordSavedToGallery(hash: hash, localIdentifier: placeholder)
             } else {
-                try? resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
+                try resolveSavedStore()?.remember(hash: hash, localIdentifier: placeholder)
             }
         }
         return .saved

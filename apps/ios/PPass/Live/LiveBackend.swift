@@ -860,41 +860,85 @@ final class LiveBackend: @unchecked Sendable {
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
         provider.applyAllowedPeer(record.daemonNodeId, context: "paired", logger: logger)
+        let settingSaveFailed = applyAutoBackupOnPairing(autoPrefs, knownDesktop: knownDesktop, logger: logger)
+        let startWatchersAndEngine: @Sendable () -> Void = { [weak self] in
+            guard let self else { return }
+            self.mediaWatcher.start()
+            self.timelineLive.session.pairingChanged()
+            Task { _ = await self.engine.trigger(.pairingRepaired) }
+        }
         // 换电脑清旧账；同一台重配不动
         do {
             let switched = try adoptDesktop(orders, daemonNodeId: record.daemonNodeId, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
             if switched {
                 let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }
-                existingCoord?.cancelAllForDisconnect()
-                localLibrary.invalidateAll()
-                try? offlineIndex.clearAll()
-                threeBucketCache.clearAll()
+                let offlineIdx = self.offlineIndex
+                let bucketCache = self.threeBucketCache
+                let localLib = self.localLibrary
+                let clearThumbs: @Sendable () -> Void = { [weak self] in self?.clearThumbnailMemoryCache() }
+                if let existingCoord {
+                    existingCoord.resetForDesktopSwitch(
+                        cleanup: {
+                            try? offlineIdx.clearAll()
+                            bucketCache.clearAll()
+                            LiveTimeline.clearShareDir()
+                            localLib.invalidateAll()
+                            clearThumbs()
+                        },
+                        afterReset: startWatchersAndEngine
+                    )
+                    return settingSaveFailed
+                } else {
+                    try? offlineIdx.clearAll()
+                    bucketCache.clearAll()
+                    LiveTimeline.clearShareDir()
+                    localLib.invalidateAll()
+                }
             }
         }
         catch { logger.log("adoptDesktop failed: \(error)") }
         clearThumbnailMemoryCache()
-        let settingSaveFailed = applyAutoBackupOnPairing(autoPrefs, knownDesktop: knownDesktop, logger: logger)
-        mediaWatcher.start()
-        timelineLive.session.pairingChanged()
-        Task { _ = await engine.trigger(.pairingRepaired) }
+        startWatchersAndEngine()
         return settingSaveFailed
     }
 
-    /// 本地断开：停引擎后按断开清单清理（保留身份、范围、账本与已引导桌面列表）。
+    /// 本地断开：先互斥封口与排空全部原图在途单图/批量任务，再按断开清单清理（独立兜底清缓存/tmp/内存账本）。
     func disconnect() async {
         await livePhotoBackfill.cancelForUserStop()
         continuedBackup.cancelAll()
-        let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }
-        existingCoord?.cancelAllForDisconnect()
-        localLibrary.invalidateAll()
         await engine.stopForDisconnect()
         picked.clearAll()
+
+        let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }
+        let rootURL = root.url
         let provider = self.provider, scheduler = self.scheduler, watcher = mediaWatcher, logger = self.logger
-        let actions = DisconnectActions(stopFlow: { provider.teardownForDisconnect(logger: logger) },
-                                        cancelWakes: { scheduler.stop() }, stopMedia: { watcher.stop() },
-                                        clearThumbs: { [weak self] in self?.clearThumbnailMemoryCache() })
-        do { try applyDisconnectManifest(root: root.url, runtime: actions, logger: logger, external: .system) } catch {
-            logger.log("disconnect manifest failed: \(error)")
+        let clearThumbs: @Sendable () -> Void = { [weak self] in self?.clearThumbnailMemoryCache() }
+        let bucketCache = self.threeBucketCache
+        let localLib = self.localLibrary
+
+        let isolatedCleanup: @Sendable () async -> Void = {
+            let actions = DisconnectActions(
+                stopFlow: { provider.teardownForDisconnect(logger: logger) },
+                cancelWakes: { scheduler.stop() },
+                stopMedia: { watcher.stop() },
+                clearThumbs: clearThumbs
+            )
+            do {
+                try applyDisconnectManifest(root: rootURL, runtime: actions, logger: logger, external: .system)
+            } catch {
+                logger.log("disconnect manifest failed: \(error)")
+            }
+            // 独立清理四桶缓存、saved_to_gallery.json、临时目录与内存本机索引，绝不因清单某步骤抛错而漏清
+            try? FileManager.default.removeItem(at: rootURL.appendingPathComponent(SavedToGalleryStore.fileName))
+            bucketCache.clearAll()
+            LiveTimeline.clearShareDir()
+            localLib.invalidateAll()
+        }
+
+        if let existingCoord {
+            await existingCoord.shutdownAndDrainForDisconnect(cleanup: isolatedCleanup)
+        } else {
+            await isolatedCleanup()
         }
         timelineLive.session.pairingChanged()
         invalidateMediaCaches()

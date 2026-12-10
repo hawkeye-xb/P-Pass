@@ -148,20 +148,29 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
             let overrideReportedHash: String?
             let overrideError: Error?
             let barrier: AsyncBarrier?
+            let onStarted: (@Sendable () -> Void)?
             let onCancel: (@Sendable () -> Void)?
+            let postCancelExitBarrier: AsyncBarrier?
+            let finishIgnoringCancel: Bool
 
             init(
                 data: Data = Data(),
                 overrideReportedHash: String? = nil,
                 overrideError: Error? = nil,
                 barrier: AsyncBarrier? = nil,
-                onCancel: (@Sendable () -> Void)? = nil
+                onStarted: (@Sendable () -> Void)? = nil,
+                onCancel: (@Sendable () -> Void)? = nil,
+                postCancelExitBarrier: AsyncBarrier? = nil,
+                finishIgnoringCancel: Bool = false
             ) {
                 self.data = data
                 self.overrideReportedHash = overrideReportedHash
                 self.overrideError = overrideError
                 self.barrier = barrier
+                self.onStarted = onStarted
                 self.onCancel = onCancel
+                self.postCancelExitBarrier = postCancelExitBarrier
+                self.finishIgnoringCancel = finishIgnoringCancel
             }
         }
 
@@ -208,6 +217,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
             if let err = behavior.overrideError {
                 throw err
             }
+            behavior.onStarted?()
             if !behavior.data.isEmpty {
                 let half = max(1, behavior.data.count / 2)
                 try behavior.data.prefix(half).write(to: partURL, options: .atomic)
@@ -219,12 +229,24 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
                 } catch is CancellationError {
                     lock.withLock { cancelledHashes.append(key) }
                     behavior.onCancel?()
-                    throw CancellationError()
+                    if let postExit = behavior.postCancelExitBarrier {
+                        try? await Task.detached {
+                            try await postExit.hitAndWait()
+                        }.value
+                    }
+                    if !behavior.finishIgnoringCancel {
+                        throw CancellationError()
+                    }
                 }
             }
-            if Task.isCancelled {
+            if Task.isCancelled && !behavior.finishIgnoringCancel {
                 lock.withLock { cancelledHashes.append(key) }
                 behavior.onCancel?()
+                if let postExit = behavior.postCancelExitBarrier {
+                    try? await Task.detached {
+                        try await postExit.hitAndWait()
+                    }.value
+                }
                 throw CancellationError()
             }
             try behavior.data.write(to: partURL, options: .atomic)
@@ -330,6 +352,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         private var savedIdsByHash: [String: String] = [:]
         var saveCalls = 0
         var liveSaveCalls = 0
+        var saveBarrier: AsyncBarrier?
 
         init(reader: MockLocalReader, localLibrary: LocalFirstOriginals) {
             self.reader = reader
@@ -349,6 +372,9 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         func saveScope(_ selected: Set<String>, known: Set<String>, since: BackupSince) async throws {}
 
         func saveToGallery(fileURL: URL, isVideo: Bool, hash: String) async throws -> SaveToGalleryOutcome {
+            if let barrier = lock.withLock({ saveBarrier }) {
+                try await barrier.hitAndWait()
+            }
             let data = try Data(contentsOf: fileURL)
             let key = hash.lowercased()
             let (existingId, nextId) = lock.withLock { () -> (String?, String) in
@@ -373,7 +399,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
                 savedHashes.insert(key)
                 savedIdsByHash[key] = finalId
             }
-            localLibrary.recordSavedToGallery(hash: key, localIdentifier: finalId)
+            try localLibrary.recordSavedToGallery(hash: key, localIdentifier: finalId)
             return .saved
         }
 
@@ -394,11 +420,18 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         var motionClipCalls = 0
         var nextClipURL: URL?
         var nextOriginalURL: URL?
+        var thumbnailError: Error?
+        var onThumbnailCalled: (@Sendable () -> Void)?
 
         func page(cursor: String?, reason: TimelinePageReason) async throws -> PPass.TimelinePage {
             PPass.TimelinePage(items: [], nextCursor: nil)
         }
-        func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { UIImage() }
+        func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage {
+            let (err, cb) = lock.withLock { (thumbnailError, onThumbnailCalled) }
+            cb?()
+            if let err { throw err }
+            return UIImage()
+        }
         func cachedOriginal(_ item: TimelineItem) -> URL? { nil }
         func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
             lock.withLock { originalCalls += 1 }
@@ -1078,6 +1111,629 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         XCTAssertFalse(sizedState.viewOriginalButtonLabel.isEmpty)
         XCTAssertEqual(plainState.viewOriginalButtonLabel, L.s("viewer_view_original_plain"))
         XCTAssertEqual(loadingState.viewOriginalButtonLabel, L.s("viewer_loading_original"))
+    }
+
+    // MARK: - 独立评审回归测试（4 项阻断 + 3 项建议）
+
+    private final class LockBox<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage: Value
+        init(_ initial: Value) { self.storage = initial }
+        func get() -> Value { lock.withLock { storage } }
+        func set(_ value: Value) { lock.withLock { storage = value } }
+        func withLock<R>(_ body: (inout Value) -> R) -> R { lock.withLock { body(&storage) } }
+    }
+
+    @MainActor
+    private static func pumpMainRunLoopUntil(timeoutSeconds: TimeInterval = 5.0, condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while !condition(), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        return condition()
+    }
+
+    private static func viewTreeContainsText(_ value: Any, _ target: String) -> Bool {
+        if let s = value as? String, s == target { return true }
+        if let key = value as? LocalizedStringKey {
+            let mirror = Mirror(reflecting: key)
+            if let k = mirror.children.first(where: { $0.label == "key" })?.value as? String, k == target {
+                return true
+            }
+        }
+        for child in Mirror(reflecting: value).children {
+            if viewTreeContainsText(child.value, target) { return true }
+        }
+        return false
+    }
+
+    private static func findButtonAction(in root: Any, labeled expectedLabel: String) -> (() -> Void)? {
+        let typeName = String(describing: type(of: root))
+        let mirror = Mirror(reflecting: root)
+        if typeName.hasPrefix("Button<"),
+           viewTreeContainsText(root, expectedLabel),
+           let actionObj = mirror.children.first(where: { $0.label == "action" })?.value {
+            let closureVal = Mirror(reflecting: actionObj).children.first(where: { $0.label == "closure" })?.value
+            if let fn = closureVal as? (@MainActor () -> Void) {
+                return { MainActor.assumeIsolated { fn() } }
+            }
+            if let fn = closureVal as? (() -> Void) {
+                return fn
+            }
+        }
+        for child in mirror.children {
+            if let found = findButtonAction(in: child.value, labeled: expectedLabel) {
+                return found
+            }
+        }
+        return nil
+    }
+
+    func test_block1_disconnect_blocks_new_tasks_drains_single_and_batch_before_disk_cleanup() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try makeHarness(at: dir)
+
+        let singleData = try Self.makeJpegData(width: 40, height: 40, payloadPad: 3_000)
+        let singleHash = try FfiHasher().blake3Hex(of: singleData)
+        let singleItem = TimelineItem(id: singleHash, takenAt: Date(), isVideo: false, width: 40, height: 40, bytes: Int64(singleData.count), isMine: false)
+
+        let batchData = try Self.makeJpegData(width: 44, height: 44, payloadPad: 3_200)
+        let batchHash = try FfiHasher().blake3Hex(of: batchData)
+        let batchItem = TimelineItem(id: batchHash, takenAt: Date(), isVideo: false, width: 44, height: 44, bytes: Int64(batchData.count), isMine: false)
+
+        let blockedData = try Self.makeJpegData(width: 48, height: 48, payloadPad: 3_400)
+        let blockedHash = try FfiHasher().blake3Hex(of: blockedData)
+        let blockedItem = TimelineItem(id: blockedHash, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(blockedData.count), isMine: false)
+
+        let singleBarrier = AsyncBarrier()
+        let singlePostCancel = AsyncBarrier()
+        let batchBarrier = AsyncBarrier()
+        let batchPostCancel = AsyncBarrier()
+
+        // 即使被取消后的单图下载仍继续吐出字节（finishIgnoringCancel: true），generation 锁也必须拦截写入桶 4
+        h.remote.setBehavior(
+            hash: singleHash,
+            .init(data: singleData, barrier: singleBarrier, postCancelExitBarrier: singlePostCancel, finishIgnoringCancel: true)
+        )
+        h.remote.setBehavior(
+            hash: batchHash,
+            .init(data: batchData, barrier: batchBarrier, postCancelExitBarrier: batchPostCancel)
+        )
+        h.remote.setBehavior(hash: blockedHash, .init(data: blockedData))
+
+        try h.savedStore.remember(hash: "0000old", localIdentifier: "old-gallery-id")
+        XCTAssertTrue(h.cache.write(bucket: .originals, key: "stale_old.jpg", data: Data(repeating: 0x22, count: 128)))
+
+        let singleTask = Task {
+            try await h.coordinator.viewOriginal(for: singleItem, isOnline: true) { _ in }
+        }
+        let batchTask = Task {
+            await h.coordinator.saveBatch(items: [batchItem], isOnline: true, maxConcurrency: 1) { _, _ in }
+        }
+
+        await singleBarrier.waitEntered()
+        await batchBarrier.waitEntered()
+
+        let cleanupRan = LockBox(false)
+        let savedFileURL = dir.appendingPathComponent("storage", isDirectory: true).appendingPathComponent(SavedToGalleryStore.fileName)
+        let disconnectTask = Task {
+            await h.coordinator.shutdownAndDrainForDisconnect {
+                cleanupRan.set(true)
+                h.cache.clearAll()
+                try? FileManager.default.removeItem(at: savedFileURL)
+                h.localLibrary.invalidateAll()
+            }
+        }
+
+        // 等待两条在途任务真正收到取消并进入收尾退出门闩
+        await singlePostCancel.waitEntered()
+        await batchPostCancel.waitEntered()
+
+        XCTAssertFalse(cleanupRan.get(), "在途单图与批量任务未完全退出前，绝不可提前执行磁盘删除与账本清理")
+
+        // 关停窗口内新提交的单图与批量请求必须被互斥拦截且 0 远端请求
+        do {
+            _ = try await h.coordinator.viewOriginal(for: blockedItem, isOnline: true) { _ in }
+            XCTFail("关停窗口内新单图请求必须立即失败")
+        } catch is CancellationError {
+            // 预期路径
+        }
+        let blockedBatch = await h.coordinator.saveBatch(items: [blockedItem], isOnline: true, maxConcurrency: 1) { _, _ in }
+        XCTAssertEqual(blockedBatch.saved, 0)
+        XCTAssertEqual(blockedBatch.failed, 1)
+        XCTAssertEqual(h.remote.downloadCount(for: blockedHash), 0, "关停窗口内绝不可放行新的远端拉取")
+
+        await singlePostCancel.release()
+        await batchPostCancel.release()
+
+        await disconnectTask.value
+        _ = await singleTask.result
+        _ = await batchTask.value
+
+        XCTAssertTrue(cleanupRan.get(), "在途任务排空退出后必须执行独立清理闭包")
+        XCTAssertTrue(h.cache.keys(in: .originals).isEmpty, "断连后旧电脑收尾写回绝不可回灌桶 4")
+        XCTAssertTrue(h.savedStore.allEntries().isEmpty, "断连清理必须清空 saved_to_gallery.json")
+
+        // 关停完成后重置可用，下一轮可正常拉新电脑原图
+        let freshLease = try await h.coordinator.viewOriginal(for: blockedItem, isOnline: true) { _ in }
+        XCTAssertEqual(freshLease.origin, .cacheBucket4)
+        freshLease.release()
+    }
+
+    func test_block2_local_library_persist_failure_does_not_diverge_memory_from_disk() async throws {
+        guard geteuid() != 0 else {
+            throw XCTSkip("root 进程忽略 POSIX 0o555 目录只读权限限制")
+        }
+        let dir = try Self.makeTempDir()
+        let savedDir = dir.appendingPathComponent("saved-readonly", isDirectory: true)
+        let storageDir = dir.appendingPathComponent("storage", isDirectory: true)
+        try FileManager.default.createDirectory(at: savedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: storageDir, withIntermediateDirectories: true)
+        defer {
+            _ = try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: savedDir.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let orderStore = try makeOrderStore(at: storageDir)
+        let savedStore = SavedToGalleryStore(directory: savedDir)
+        let reader = MockLocalReader()
+        reader.access = .full
+        let localLibrary = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: orderStore) },
+            orderStore: orderStore,
+            savedStore: savedStore
+        )
+
+        let hashA = Self.hashHex(0xB1)
+        let hashB = Self.hashHex(0xB2)
+
+        // 1. 写盘失败时 recordSavedToGallery 必须抛错，且内存索引保持未污染
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: savedDir.path)
+        XCTAssertThrowsError(try localLibrary.recordSavedToGallery(hash: hashA, localIdentifier: "id-fail"))
+        XCTAssertNil(savedStore.entry(for: hashA))
+        XCTAssertFalse(localLibrary.hasIndexedEntry(hash: hashA))
+        let livenessFail = await localLibrary.verifyLocalAsset(hash: hashA, isVideo: false)
+        XCTAssertEqual(livenessFail, .notIndexed)
+
+        // 2. 恢复写权限并成功落盘一条有效记录
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: savedDir.path)
+        try localLibrary.recordSavedToGallery(hash: hashB, localIdentifier: "id-ok")
+        reader.setVerifySaved("id-ok", .ready)
+        XCTAssertEqual(savedStore.localIdentifier(for: hashB), "id-ok")
+        let livenessReady = await localLibrary.verifyLocalAsset(hash: hashB, isVideo: false)
+        XCTAssertEqual(livenessReady, .localReady(.savedToGallery(localIdentifier: "id-ok")))
+
+        // 3. 再次锁只读：invalidate / unbindDeletedAssets / healInvalidSavedRecord 写盘失败都不可先改内存造成分叉
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: savedDir.path)
+        XCTAssertThrowsError(try localLibrary.invalidate(hashes: [hashB]))
+        XCTAssertEqual(savedStore.localIdentifier(for: hashB), "id-ok")
+        XCTAssertTrue(localLibrary.hasIndexedEntry(hash: hashB))
+        let stillReadyAfterInvalidateFail = await localLibrary.verifyLocalAsset(hash: hashB, isVideo: false)
+        XCTAssertEqual(stillReadyAfterInvalidateFail, .localReady(.savedToGallery(localIdentifier: "id-ok")))
+
+        XCTAssertThrowsError(try localLibrary.unbindDeletedAssets(hashes: [hashB], markOrdersSourceMissing: true))
+        XCTAssertEqual(savedStore.localIdentifier(for: hashB), "id-ok")
+        XCTAssertTrue(localLibrary.hasIndexedEntry(hash: hashB))
+
+        // 自愈写盘失败时同样保留内存记录，等待后续恢复写权限后重试抹除
+        reader.setVerifySaved("id-ok", .invalidOrEdited)
+        let firstVerify = await localLibrary.verifyLocalAsset(hash: hashB, isVideo: false)
+        XCTAssertEqual(firstVerify, .invalidOrEdited)
+        XCTAssertEqual(savedStore.localIdentifier(for: hashB), "id-ok")
+        XCTAssertTrue(localLibrary.hasIndexedEntry(hash: hashB), "磁盘抹除失败时绝不可提前丢失内存去重索引")
+
+        // 4. 恢复写权限后再次验证/解绑 -> 磁盘与内存同步一致性清除
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: savedDir.path)
+        let retryHeal = await localLibrary.verifyLocalAsset(hash: hashB, isVideo: false)
+        XCTAssertEqual(retryHeal, .invalidOrEdited)
+        XCTAssertNil(savedStore.entry(for: hashB))
+        XCTAssertFalse(localLibrary.hasIndexedEntry(hash: hashB))
+    }
+
+    func test_block3_oversized_all_subscribers_cancelled_and_save_exit_reclaim_session_slot() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let tinyQuota = ThreeBucketQuota(
+            totalBytes: 1_000,
+            thumb256Bytes: 350,
+            large1440Bytes: 250,
+            videoSegmentsBytes: 200,
+            originalsBytes: 200
+        )
+        let h = try makeHarness(at: dir, quota: tinyQuota)
+
+        // Part A: 超桶巨图全订阅者取消（即使流本身完成并写出超大文件）必须由 buildLease 立即回收 sessionSlot 与 shareRoot 文件
+        let bigA = try Self.makeJpegData(width: 48, height: 48, payloadPad: 500)
+        XCTAssertGreaterThan(Int64(bigA.count), tinyQuota.originalsBytes)
+        let hashA = try FfiHasher().blake3Hex(of: bigA)
+        let itemA = TimelineItem(id: hashA, takenAt: Date(), isVideo: false, width: 48, height: 48, bytes: Int64(bigA.count), isMine: false)
+
+        let dlBarrier = AsyncBarrier()
+        let postCancel = AsyncBarrier()
+        h.remote.setBehavior(
+            hash: hashA,
+            .init(data: bigA, barrier: dlBarrier, postCancelExitBarrier: postCancel, finishIgnoringCancel: true)
+        )
+
+        let cancelledViewer = Task {
+            try await h.coordinator.viewOriginal(for: itemA, isOnline: true) { _ in }
+        }
+        await dlBarrier.waitEntered()
+        cancelledViewer.cancel()
+        await postCancel.waitEntered()
+        await postCancel.release()
+
+        do {
+            let lease = try await cancelledViewer.value
+            lease.release()
+            XCTFail("取消的订阅者不应拿到可用租约")
+        } catch is CancellationError {
+            // 预期路径
+        }
+        await h.coordinator.awaitFlightCleanup(hash: hashA)
+
+        let shareFilesAfterCancel = (try? FileManager.default.contentsOfDirectory(at: h.shareDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(shareFilesAfterCancel.isEmpty, "全订阅者取消后超桶巨图 buildLease 释放必须立即清理 shareRoot 文件，实际残留: \(shareFilesAfterCancel)")
+        XCTAssertNil(h.coordinator.initialState(for: itemA).localFileURL)
+
+        // Part B: 巨图被 viewer 与后台保存共享；当 viewer 提前退场且保存最终结束退出后，必须立刻核对并回收无人引用巨图槽
+        let bigB = try Self.makeJpegData(width: 52, height: 52, payloadPad: 540)
+        let hashB = try FfiHasher().blake3Hex(of: bigB)
+        let itemB = TimelineItem(id: hashB, takenAt: Date(), isVideo: false, width: 52, height: 52, bytes: Int64(bigB.count), isMine: false)
+        h.remote.setBehavior(hash: hashB, .init(data: bigB))
+
+        var viewerLease: OriginalAssetLease? = try await h.coordinator.viewOriginal(for: itemB, isOnline: true) { _ in }
+        XCTAssertEqual(viewerLease?.origin, .sessionBypass)
+
+        let saveBarrier = AsyncBarrier()
+        h.media.saveBarrier = saveBarrier
+        h.reader.access = .addOnly
+        let saveTask = Task {
+            try await h.coordinator.saveToGallery(item: itemB, isOnline: true) { _ in }
+        }
+        await saveBarrier.waitEntered()
+
+        // 在后台保存仍在进行时释放 viewer 租约：此时 saveTask 仍持有巨图，不可提前误删磁盘文件
+        viewerLease?.release()
+        viewerLease = nil
+        let duringSaveFiles = (try? FileManager.default.contentsOfDirectory(at: h.shareDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertEqual(duringSaveFiles.count, 1, "保存仍在使用巨图槽时绝不可提前删除文件")
+
+        await saveBarrier.release()
+        let saveOutcome = try await saveTask.value
+        XCTAssertEqual(saveOutcome, .saved)
+
+        let afterSaveFiles = (try? FileManager.default.contentsOfDirectory(at: h.shareDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(afterSaveFiles.isEmpty, "保存任务退出后必须立即回收无人引用的超桶巨图文件，实际残留: \(afterSaveFiles)")
+        XCTAssertNil(h.coordinator.initialState(for: itemB).localFileURL)
+
+        // Part C: 通过 `verifyFileHash` 在 `Task.checkCancellation()` 之后停住窗口，精确复现全部订阅者取消但流已完成落位 `registerSessionSlot` 的竞态：
+        // 若缺少构建期 `buildLease`，`deliveredCount == 0` 后 `sessionSlot` 与磁盘文件将永久泄漏
+        let dirC = dir.appendingPathComponent("race-c", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirC, withIntermediateDirectories: true)
+        let bigC = try Self.makeJpegData(width: 56, height: 56, payloadPad: 560)
+        let hashC = try FfiHasher().blake3Hex(of: bigC)
+        let itemC = TimelineItem(id: hashC, takenAt: Date(), isVideo: false, width: 56, height: 56, bytes: Int64(bigC.count), isMine: false)
+        let enteredVerifySem = DispatchSemaphore(value: 0)
+        let proceedVerifySem = DispatchSemaphore(value: 0)
+        let hC = try makeHarness(at: dirC, quota: tinyQuota, verifyHash: { url in
+            let digest = try FfiHasher().blake3Hex(ofFileAt: url)
+            if digest.lowercased() == hashC.lowercased() {
+                enteredVerifySem.signal()
+                _ = proceedVerifySem.wait(timeout: .now() + 5)
+            }
+            return digest
+        })
+        defer { hC.orderStore.close() }
+        hC.remote.setBehavior(hash: hashC, .init(data: bigC))
+
+        let raceViewer = Task {
+            try await hC.coordinator.viewOriginal(for: itemC, isOnline: true) { _ in }
+        }
+        await withCheckedContinuation { cont in
+            DispatchQueue.global().async {
+                enteredVerifySem.wait()
+                cont.resume()
+            }
+        }
+        raceViewer.cancel()
+        _ = await raceViewer.result
+        proceedVerifySem.signal()
+        await hC.coordinator.awaitFlightCleanup(hash: hashC)
+
+        let shareFilesAfterRace = (try? FileManager.default.contentsOfDirectory(at: hC.shareDir, includingPropertiesForKeys: nil)) ?? []
+        XCTAssertTrue(shareFilesAfterRace.isEmpty, "流完成瞬间全订阅者已取消时，buildLease 必须立即回收超桶巨图，实际残留: \(shareFilesAfterRace)")
+        XCTAssertNil(hC.coordinator.initialState(for: itemC).localFileURL)
+    }
+
+    @MainActor
+    func test_block4_preview_failure_still_mounts_view_original_button_and_loads_original() async throws {
+        let dir = try Self.makeTempDir()
+        let h = try makeHarness(at: dir)
+        defer {
+            h.orderStore.close()
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let jpegData = try Self.makeJpegData(width: 96, height: 72, payloadPad: 4_000)
+        let hash = try FfiHasher().blake3Hex(of: jpegData)
+        h.remote.setBehavior(hash: hash, .init(data: jpegData))
+        let item = TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 96, height: 72, bytes: Int64(jpegData.count), isMine: false)
+
+        let timeline = MockTimeline()
+        timeline.thumbnailError = NSError(domain: "test", code: 500)
+        let thumbFailedExp = expectation(description: "缩略图/预览加载触发并失败")
+        thumbFailedExp.assertForOverFulfill = false
+        timeline.onThumbnailCalled = { thumbFailedExp.fulfill() }
+
+        let viewer = MediaViewer(
+            session: ViewerSession(items: [item], start: 0),
+            timeline: timeline,
+            media: h.media,
+            originals: h.coordinator,
+            isOnline: true
+        )
+
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
+            "宿主 App 必须提供可用的 UIWindowScene"
+        )
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
+        let host = UIHostingController(rootView: AnyView(viewer))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.frame = window.bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        defer {
+            host.willMove(toParent: nil)
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+
+        await fulfillment(of: [thumbFailedExp], timeout: 5.0)
+        XCTAssertNil(host.view.findFirstSubview(of: ZoomableImage.FitScrollView.self), "缩略图失败且未加载原图前不应挂载 ZoomableImage 舞台")
+
+        let assetModel = ViewerPageAssetModel(item: item, originals: h.coordinator)
+        await assetModel.activate(maxDisplayPixelSize: 2560)
+        XCTAssertEqual(assetModel.state.displaySource, .preview1440)
+        XCTAssertTrue(assetModel.state.showsViewOriginalButton)
+
+        let expectedErrorText = L.s("photos_unreachable")
+        let expectedButtonText = assetModel.state.viewOriginalButtonLabel
+        let loadedExp = expectation(description: "点击查看原图并加载完成")
+
+        let stageWhenPreviewFailed = ViewerPhotoStageView(
+            item: item,
+            active: true,
+            isOnline: true,
+            hasOriginalsCoordinator: true,
+            previewImage: nil,
+            hdImage: assetModel.hdImage,
+            photoError: "preview failed",
+            photoRejected: false,
+            pageState: assetModel.state,
+            onViewOriginalTap: {
+                Task { @MainActor in
+                    await assetModel.requestViewOriginal(isOnline: true, maxDisplayPixelSize: 2560)
+                    loadedExp.fulfill()
+                }
+            }
+        )
+
+        XCTAssertTrue(Self.viewTreeContainsText(stageWhenPreviewFailed.body, expectedErrorText), "缩略图失败时仍必须渲染错误占位文案")
+        let tapViewOriginal = try XCTUnwrap(
+            Self.findButtonAction(in: stageWhenPreviewFailed.body, labeled: expectedButtonText),
+            "缩略图/预览加载失败时必须依然挂载并激活查看原图按钮"
+        )
+        tapViewOriginal()
+
+        await fulfillment(of: [loadedExp], timeout: 5.0)
+        XCTAssertEqual(assetModel.state.displaySource, .original(.cacheBucket4))
+        XCTAssertNotNil(assetModel.hdImage)
+        XCTAssertEqual(h.remote.downloadCount(for: hash), 1)
+
+        let stageAfterLoaded = ViewerPhotoStageView(
+            item: item,
+            active: true,
+            isOnline: true,
+            hasOriginalsCoordinator: true,
+            previewImage: nil,
+            hdImage: assetModel.hdImage,
+            photoError: "preview failed",
+            photoRejected: false,
+            pageState: assetModel.state
+        )
+        XCTAssertFalse(Self.viewTreeContainsText(stageAfterLoaded.body, expectedErrorText), "原图就绪后必须撤下错误占位")
+        XCTAssertNil(Self.findButtonAction(in: stageAfterLoaded.body, labeled: expectedButtonText), "原图已展示后必须隐藏查看原图按钮")
+
+        host.rootView = AnyView(stageAfterLoaded.frame(width: 390, height: 844))
+        XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 3.0) {
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            return host.view.findFirstSubview(of: ZoomableImage.FitScrollView.self)?.findFirstSubview(of: UIImageView.self)?.image != nil
+        }, "即使缩略图失败，加载原图后也必须在 ZoomableImage 舞台真实渲染高清原图")
+    }
+
+    func test_suggestion5_authorized_folder_origin_does_not_mark_in_system_gallery() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try makeHarness(at: dir)
+
+        let data = try Self.makeJpegData(width: 64, height: 64, payloadPad: 3_600)
+        let hash = try FfiHasher().blake3Hex(of: data)
+        let folderMediaId = "folder:folder-src-1:opaque-item-9"
+        let row = try h.orderStore.insert(NewOrder(
+            mediaId: folderMediaId,
+            sourceVersion: "v1",
+            bucketId: "folder",
+            contentHash: hash,
+            state: .transferring,
+            pairingId: "pair-1"
+        ))
+        XCTAssertTrue(try h.orderStore.transition(row.id, expected: [.transferring], to: .confirmed))
+
+        h.reader.backedUpVerifyStates[folderMediaId] = .ready
+        h.reader.backedUpData[folderMediaId] = data
+        // 即使系统相册权限为 .notDetermined，已授权目录原图也应直读且标记为 .localFolder（非系统相册）
+        h.reader.access = .notDetermined
+        h.localLibrary.notifyLibraryChanged()
+
+        XCTAssertTrue(h.localLibrary.hasIndexedEntry(hash: hash))
+        XCTAssertFalse(h.localLibrary.hasSystemGalleryEntry(hash: hash), "授权目录来源绝不可误标 hasSystemGalleryEntry")
+
+        let item = TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 64, height: 64, bytes: Int64(data.count), isMine: true)
+        let initState = h.coordinator.initialState(for: item)
+        XCTAssertFalse(initState.inSystemGallery)
+
+        let (preparedState, lease) = await h.coordinator.preparePage(for: item)
+        XCTAssertFalse(preparedState.inSystemGallery, "授权目录原图展示时 inSystemGallery 必须为 false")
+        XCTAssertEqual(preparedState.displaySource, .original(.localFolder))
+        XCTAssertEqual(preparedState.loadPhase, .ready(.localFolder))
+        XCTAssertFalse(preparedState.showsViewOriginalButton)
+        XCTAssertEqual(lease?.origin, .localFolder)
+        lease?.release()
+
+        let reuseLease = await h.coordinator.existingLocalOriginal(for: item)
+        XCTAssertEqual(reuseLease?.origin, .localFolder)
+        reuseLease?.release()
+
+        let shareLease = try await h.coordinator.prepareSingleShare(item: item, isOnline: false) { _ in }
+        XCTAssertEqual(shareLease.origin, .localFolder)
+        shareLease.release()
+
+        XCTAssertEqual(h.remote.totalDownloads(), 0)
+    }
+
+    func test_suggestion6_emit_state_changes_fires_after_lease_release_and_bucket4_eviction() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try makeHarness(at: dir)
+
+        let data = try Self.makeJpegData(width: 56, height: 56, payloadPad: 4_500)
+        let hash = try FfiHasher().blake3Hex(of: data)
+        let item = TimelineItem(id: hash, takenAt: Date(), isVideo: false, width: 56, height: 56, bytes: Int64(data.count), isMine: false)
+        h.remote.setBehavior(hash: hash, .init(data: data))
+
+        let viewLease = try await h.coordinator.viewOriginal(for: item, isOnline: true) { _ in }
+        XCTAssertEqual(viewLease.origin, .cacheBucket4)
+        viewLease.release()
+        XCTAssertFalse(h.cache.keys(in: .originals).isEmpty)
+
+        let snapshots = LockBox<[[String]]>([])
+        let token = h.coordinator.observeStateChanges { [cache = h.cache] changed in
+            if changed.contains(hash) {
+                snapshots.withLock { $0.append(cache.keys(in: .originals)) }
+            }
+        }
+        defer { h.coordinator.removeStateObserver(token) }
+
+        let outcome = try await h.coordinator.saveToGallery(item: item, isOnline: false) { _ in }
+        XCTAssertEqual(outcome, .saved)
+
+        let observed = snapshots.get()
+        XCTAssertFalse(observed.isEmpty, "保存完成后必须触发状态变更通知")
+        XCTAssertEqual(observed.last, [], "INV-3：emitStateChanges 必须在 lease.release + promoteAndEvictBucket4 之后触发，确保观察者触发瞬间桶 4 已清")
+        XCTAssertTrue(h.cache.keys(in: .originals).isEmpty)
+    }
+
+    @MainActor
+    func test_suggestion7_zoomable_image_resets_zoom_and_long_press_on_inactive() throws {
+        var beganCount = 0
+        var endedCount = 0
+        var zoomCallbacks: [Bool] = []
+        let img = UIImage(systemName: "photo") ?? UIImage()
+
+        let activeView = ZoomableImage(
+            image: img,
+            onZoom: { zoomCallbacks.append($0) },
+            active: true,
+            supportsLongPressPlayback: true,
+            onLongPressBegan: { beganCount += 1 },
+            onLongPressEnded: { endedCount += 1 },
+            onLongPressHaptic: {}
+        )
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let host = UIHostingController(rootView: activeView.frame(width: 390, height: 844))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        let scroll = try XCTUnwrap(host.view.findFirstSubview(of: UIScrollView.self))
+        let coordinator = try XCTUnwrap(scroll.delegate as? ZoomableImage.Coordinator)
+        let longPress = try XCTUnwrap(
+            scroll.gestureRecognizers?
+                .compactMap { $0 as? UILongPressGestureRecognizer }
+                .first { $0.name == ZoomableImage.livePhotoLongPressGestureName }
+        )
+
+        // 1. 激活状态起播长按并切换到放大偏移
+        let fakeRecognizer = FakeLongPressRecognizer()
+        fakeRecognizer.state = .began
+        coordinator.handleLongPress(fakeRecognizer)
+        XCTAssertEqual(beganCount, 1)
+
+        // 直接离开当前页（active: false）须清理正在进行的缩放与长按状态
+        scroll.setZoomScale(2.5, animated: false)
+        scroll.contentOffset = CGPoint(x: 36, y: 48)
+        scroll.isScrollEnabled = true
+        zoomCallbacks.removeAll()
+
+        let inactiveView = ZoomableImage(
+            image: img,
+            onZoom: { zoomCallbacks.append($0) },
+            active: false,
+            supportsLongPressPlayback: true,
+            onLongPressBegan: { beganCount += 1 },
+            onLongPressEnded: { endedCount += 1 },
+            onLongPressHaptic: {}
+        )
+        host.rootView = inactiveView.frame(width: 390, height: 844)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 2.0) {
+            zoomCallbacks.contains(false)
+        }, "切离当前页必须派发一次 onZoom(false) 重置信号")
+
+        XCTAssertEqual(scroll.zoomScale, 1.0, accuracy: 0.001, "切离当前页必须归零 zoomScale")
+        XCTAssertEqual(scroll.contentOffset, .zero, "切离当前页必须归零 contentOffset")
+        XCTAssertFalse(scroll.isScrollEnabled, "切离当前页后须关闭 UIScrollView 内部滚动")
+        XCTAssertEqual(zoomCallbacks, [false], "重设过程中不可重复触发多余的 onZoom 回调")
+
+        // 重新切回放大前的激活页，确认长按播放重置后无残留锁死可再次起播
+        endedCount = 0
+        host.rootView = ZoomableImage(
+            image: img,
+            onZoom: { zoomCallbacks.append($0) },
+            active: true,
+            supportsLongPressPlayback: true,
+            onLongPressBegan: { beganCount += 1 },
+            onLongPressEnded: { endedCount += 1 },
+            onLongPressHaptic: {}
+        ).frame(width: 390, height: 844)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        fakeRecognizer.state = .began
+        coordinator.handleLongPress(fakeRecognizer)
+        XCTAssertEqual(beganCount, 2, "重新切回激活页后长按实况必须可正常重新起播")
+        // 再次置为 inactive 验证在未放大仅长按中切页同样能触发 onLongPressEnded
+        host.rootView = inactiveView.frame(width: 390, height: 844)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 2.0) {
+            endedCount == 1
+        }, "实况长按播放中途切离当前页必须触发一次 onLongPressEnded 收起播片")
     }
 }
 

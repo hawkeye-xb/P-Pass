@@ -86,7 +86,7 @@ struct LiveRemoteBlobPort: RemoteBlobPort {
 /// 唯一编排 `L1（LocalLibraryPort） → L2（桶 4 originals） → L3（RemoteBlobPort）`，
 /// 统一承接查看原图 / 保存回本地 / 单张分享 / 批量保存与批量分享，
 /// 并负责 Single-Flight 去重、引用计数取消、`.inflight-<UUID>.part` 双校验原子入桶、
-/// 「晋升即清桶」、极低空间余量预检、离线感知与 `NotFound` 护栏。
+/// 「晋升即清桶」、极低空间余量预检、离线感知、`NotFound` 护栏及断连/换电脑互斥排空关停。
 final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Sendable {
     static let storageHeadroomBytes: Int64 = 32 * 1024 * 1024
 
@@ -173,19 +173,21 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     }
 
     private struct FlightDownloadOutcome: Sendable {
-        let mintLease: @Sendable () -> OriginalAssetLease
+        let mintLease: @Sendable () -> OriginalAssetLease?
         let releaseBuildLock: @Sendable () -> Void
+        let commitNotification: (@Sendable () -> Void)?
     }
 
     private actor FlightHub {
         struct Entry {
+            var runId: UUID?
             var task: Task<Void, Never>?
             var waiters: [UUID: FlightWaiter] = [:]
             var latestProgress: Double = 0
         }
 
         private var flights: [String: Entry] = [:]
-        private var runningTasks: [String: Task<Void, Never>] = [:]
+        private var runningTasks: [UUID: (hash: String, task: Task<Void, Never>)] = [:]
         private var subscriberWaiters: [String: [(target: Int, cont: CheckedContinuation<Void, Never>)]] = [:]
 
         func join(
@@ -208,11 +210,16 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                     let result = await startDownload()
                     await self?.finish(hash: hash, runId: runId, result: result)
                 }
+                entry.runId = runId
                 entry.task = task
-                runningTasks[hash] = task
+                runningTasks[runId] = (hash: hash, task: task)
             }
             flights[hash] = entry
             notifySubscriberWaiters(hash: hash, count: entry.waiters.count)
+        }
+
+        func hasActiveFlight(hash: String) -> Bool {
+            flights[hash] != nil || runningTasks.values.contains { $0.hash == hash }
         }
 
         func waitForSubscribers(hash: String, atLeast target: Int) async {
@@ -264,7 +271,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
         }
 
-        func cancelAll() {
+        func cancelAllAndDrain() async {
             let current = flights
             flights.removeAll()
             let pendingWaiters = subscriberWaiters
@@ -278,18 +285,27 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                     waiter.cancel()
                 }
             }
+            while !runningTasks.isEmpty {
+                let running = Array(runningTasks.values.map(\.task))
+                for task in running {
+                    task.cancel()
+                }
+                for task in running {
+                    await task.value
+                }
+            }
         }
 
         func awaitDrain(hash: String) async {
-            while let task = runningTasks[hash] {
+            while let task = runningTasks.values.first(where: { $0.hash == hash })?.task {
                 await task.value
             }
         }
 
         private func finish(hash: String, runId: UUID, result: Result<FlightDownloadOutcome, Error>) {
-            _ = runId
-            runningTasks.removeValue(forKey: hash)
-            guard let entry = flights.removeValue(forKey: hash) else {
+            runningTasks.removeValue(forKey: runId)
+            guard flights[hash]?.runId == runId,
+                  let entry = flights.removeValue(forKey: hash) else {
                 if case let .success(outcome) = result {
                     outcome.releaseBuildLock()
                 }
@@ -297,14 +313,21 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
             switch result {
             case let .success(outcome):
+                var deliveredCount = 0
                 for waiter in entry.waiters.values {
                     if waiter.isCancelled {
                         waiter.resolve(with: .failure(CancellationError()))
+                    } else if let lease = outcome.mintLease() {
+                        deliveredCount += 1
+                        waiter.resolve(with: .success(lease))
                     } else {
-                        waiter.resolve(with: .success(outcome.mintLease()))
+                        waiter.resolve(with: .failure(CancellationError()))
                     }
                 }
                 outcome.releaseBuildLock()
+                if deliveredCount > 0 {
+                    outcome.commitNotification?()
+                }
             case let .failure(error):
                 for waiter in entry.waiters.values {
                     waiter.resolve(with: .failure(error))
@@ -327,11 +350,20 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             self.onEvicted = onEvicted
         }
 
-        func makeLease() -> OriginalAssetLease {
-            lock.withLock { refCount += 1 }
+        func makeLease() -> OriginalAssetLease? {
+            let acquired: Bool = lock.withLock {
+                guard !cleaned else { return false }
+                refCount += 1
+                return true
+            }
+            guard acquired else { return nil }
             return OriginalAssetLease(hash: hash, fileURL: fileURL, origin: .sessionBypass) { [weak self] in
                 self?.releaseOne()
             }
+        }
+
+        func hasActiveLeases() -> Bool {
+            lock.withLock { refCount > 0 && !cleaned }
         }
 
         private func releaseOne() {
@@ -354,6 +386,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return true
             }
             if shouldRemove {
+                onEvicted()
                 try? FileManager.default.removeItem(at: fileURL)
             }
         }
@@ -373,9 +406,14 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
     private let flightHub = FlightHub()
     private let stateLock = NSLock()
+    private var generation: UInt64 = 0
+    private var shutdownDepth = 0
+    private var activeOperations: Set<UUID> = []
+    private var operationCancels: [UUID: @Sendable () -> Void] = [:]
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    private var activeSaveTasks: [UUID: (hash: String, task: Task<SaveToGalleryOutcome, Error>)] = [:]
     private var observers: [UUID: @Sendable (Set<String>) -> Void] = [:]
     private var sessionSlots: [String: SessionBypassSlot] = [:]
-    private var activeSaveTasks: [UUID: Task<SaveToGalleryOutcome, Error>] = [:]
     private var localObserverToken: UUID?
 
     init(
@@ -414,6 +452,160 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
     }
 
+    // MARK: - 生命周期代次与互斥排空（Blocking #1）
+
+    private func beginOperation(onCancel: (@Sendable () -> Void)? = nil) throws -> (id: UUID, generation: UInt64) {
+        try stateLock.withLock {
+            guard shutdownDepth == 0 else { throw CancellationError() }
+            let opId = UUID()
+            activeOperations.insert(opId)
+            if let onCancel {
+                operationCancels[opId] = onCancel
+            }
+            return (opId, generation)
+        }
+    }
+
+    private func registerOperationCancel(_ opId: UUID, onCancel: @escaping @Sendable () -> Void) {
+        let shouldCancelNow: Bool = stateLock.withLock {
+            guard shutdownDepth == 0, activeOperations.contains(opId) else { return true }
+            operationCancels[opId] = onCancel
+            return false
+        }
+        if shouldCancelNow {
+            onCancel()
+        }
+    }
+
+    private func finishOperation(_ opId: UUID) {
+        let waiters: [CheckedContinuation<Void, Never>] = stateLock.withLock {
+            activeOperations.remove(opId)
+            operationCancels.removeValue(forKey: opId)
+            guard activeOperations.isEmpty else { return [] }
+            let w = drainWaiters
+            drainWaiters.removeAll()
+            return w
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func ensureGeneration(_ expected: UInt64) throws {
+        try stateLock.withLock {
+            guard shutdownDepth == 0, generation == expected else {
+                throw CancellationError()
+            }
+        }
+    }
+
+    private func waitForActiveOperationsToDrain() async {
+        let alreadyEmpty: Bool = stateLock.withLock { activeOperations.isEmpty }
+        if alreadyEmpty { return }
+        await withCheckedContinuation { cont in
+            let resumeNow: Bool = stateLock.withLock {
+                if activeOperations.isEmpty {
+                    return true
+                }
+                drainWaiters.append(cont)
+                return false
+            }
+            if resumeNow {
+                cont.resume()
+            }
+        }
+    }
+
+    func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async {
+        let (saves, cancels, slots) = stateLock.withLock {
+            () -> ([Task<SaveToGalleryOutcome, Error>], [@Sendable () -> Void], [SessionBypassSlot]) in
+            shutdownDepth += 1
+            generation &+= 1
+            let s = activeSaveTasks.values.map(\.task)
+            activeSaveTasks.removeAll()
+            let c = Array(operationCancels.values)
+            operationCancels.removeAll()
+            let sl = Array(sessionSlots.values)
+            sessionSlots.removeAll()
+            return (s, c, sl)
+        }
+
+        for save in saves { save.cancel() }
+        for cancelOp in cancels { cancelOp() }
+        for slot in slots { slot.forceInvalidate() }
+
+        await flightHub.cancelAllAndDrain()
+        await waitForActiveOperationsToDrain()
+
+        // 在阻塞新入口锁保持生效的窗口期再扫一次残留会话槽并执行磁盘/账本清理
+        let residualSlots = stateLock.withLock { () -> [SessionBypassSlot] in
+            let remaining = Array(sessionSlots.values)
+            sessionSlots.removeAll()
+            return remaining
+        }
+        for slot in residualSlots { slot.forceInvalidate() }
+
+        await cleanup()
+
+        stateLock.withLock {
+            shutdownDepth = max(0, shutdownDepth - 1)
+        }
+        emitStateChanges([])
+    }
+
+    func resetForDesktopSwitch(
+        cleanup: @escaping @Sendable () async -> Void,
+        afterReset: (@Sendable () -> Void)? = nil
+    ) {
+        let (saves, cancels, slots) = stateLock.withLock {
+            () -> ([Task<SaveToGalleryOutcome, Error>], [@Sendable () -> Void], [SessionBypassSlot]) in
+            shutdownDepth += 1
+            generation &+= 1
+            let s = activeSaveTasks.values.map(\.task)
+            activeSaveTasks.removeAll()
+            let c = Array(operationCancels.values)
+            operationCancels.removeAll()
+            let sl = Array(sessionSlots.values)
+            sessionSlots.removeAll()
+            return (s, c, sl)
+        }
+        for save in saves { save.cancel() }
+        for cancelOp in cancels { cancelOp() }
+        for slot in slots { slot.forceInvalidate() }
+
+        Task.detached(priority: .userInitiated) { [self] in
+            await flightHub.cancelAllAndDrain()
+            await waitForActiveOperationsToDrain()
+            let residualSlots = stateLock.withLock { () -> [SessionBypassSlot] in
+                let remaining = Array(sessionSlots.values)
+                sessionSlots.removeAll()
+                return remaining
+            }
+            for slot in residualSlots { slot.forceInvalidate() }
+            await cleanup()
+            let shouldFinishReset = stateLock.withLock { () -> Bool in
+                shutdownDepth = max(0, shutdownDepth - 1)
+                return shutdownDepth == 0
+            }
+            emitStateChanges([])
+            if shouldFinishReset {
+                afterReset?()
+            }
+        }
+    }
+
+    func cancelAllForDisconnect() {
+        resetForDesktopSwitch {}
+    }
+
+    func awaitFlightCleanup(hash: String) async {
+        await flightHub.awaitDrain(hash: hash.lowercased())
+    }
+
+    func waitForSubscribers(hash: String, atLeast count: Int) async {
+        await flightHub.waitForSubscribers(hash: hash.lowercased(), atLeast: count)
+    }
+
     // MARK: - 空间余量预检（§4.3）
 
     static func requiredFreeBytes(for itemBytes: Int64?, doubleCopyForSave: Bool) -> Int64 {
@@ -435,6 +627,18 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     // MARK: - 第 3 层纯状态投影（L1 -> L2）
 
     func initialState(for item: TimelineItem) -> PageAssetState {
+        let isShuttingDown = stateLock.withLock { shutdownDepth > 0 }
+        guard !isShuttingDown else {
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: false,
+                displaySource: .preview1440,
+                loadPhase: .idle,
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        }
         let hash = item.id.lowercased()
         let inGallery = localLibrary.hasSystemGalleryEntry(hash: hash)
         if !item.isVideo {
@@ -473,15 +677,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     }
 
     func preparePage(for item: TimelineItem) async -> (PageAssetState, OriginalAssetLease?) {
-        let hash = item.id.lowercased()
-        let liveness = await localLibrary.verifyLocalAsset(hash: hash, isVideo: item.isVideo)
-
-        if item.isVideo {
-            let inGallery: Bool = {
-                if case let .localReady(entry) = liveness { return entry.isSystemPhotosAsset }
-                return false
-            }()
-            return (
+        func fallbackIdle(inGallery: Bool = false) -> (PageAssetState, OriginalAssetLease?) {
+            (
                 PageAssetState(
                     hash: item.id,
                     inSystemGallery: inGallery,
@@ -489,21 +686,46 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                     loadPhase: .idle,
                     localFileURL: nil,
                     declaredBytes: item.bytes,
-                    isVideo: true
+                    isVideo: item.isVideo
                 ),
                 nil
             )
         }
 
-        // L1：本机相册或本机文件夹原图已验活就绪（含 isMine == false 存回项）
+        let op: (id: UUID, generation: UInt64)
+        do {
+            op = try beginOperation()
+        } catch {
+            return fallbackIdle()
+        }
+        defer { finishOperation(op.id) }
+
+        let hash = item.id.lowercased()
+        let liveness = await localLibrary.verifyLocalAsset(hash: hash, isVideo: item.isVideo)
+        guard (try? ensureGeneration(op.generation)) != nil else { return fallbackIdle() }
+
+        if item.isVideo {
+            let inGallery: Bool = {
+                if case let .localReady(entry) = liveness { return entry.isSystemPhotosAsset }
+                return false
+            }()
+            return fallbackIdle(inGallery: inGallery)
+        }
+
+        // L1：系统相册原图或授权目录原图已验活就绪（授权目录对应 `.localFolder`，绝不误标 `inSystemGallery`）
         if case let .localReady(entry) = liveness {
-            if let lease = await exportL1Lease(item: item, prefix: "local-view") {
+            let origin: OriginalFileOrigin = entry.isSystemPhotosAsset ? .localLibrary : .localFolder
+            if let lease = await exportL1Lease(item: item, origin: origin, prefix: "local-view") {
+                if (try? ensureGeneration(op.generation)) == nil {
+                    lease.release()
+                    return fallbackIdle()
+                }
                 return (
                     PageAssetState(
                         hash: item.id,
                         inSystemGallery: entry.isSystemPhotosAsset,
-                        displaySource: .original(.localLibrary),
-                        loadPhase: .ready(.localLibrary),
+                        displaySource: .original(origin),
+                        loadPhase: .ready(origin),
                         localFileURL: lease.fileURL,
                         declaredBytes: item.bytes,
                         isVideo: false
@@ -513,8 +735,14 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
         }
 
-        // L2：桶 4（originals）受保护命中（inSystemGallery 保持 false，以精确反映「相册无但缓存有」）
+        guard (try? ensureGeneration(op.generation)) != nil else { return fallbackIdle() }
+
+        // L2：桶 4（originals）受保护命中（inSystemGallery 保持 false）
         if let lease = mintBucket4Lease(hash: hash, expectedBytes: item.bytes) {
+            if (try? ensureGeneration(op.generation)) == nil {
+                lease.release()
+                return fallbackIdle()
+            }
             return (
                 PageAssetState(
                     hash: item.id,
@@ -530,7 +758,11 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
 
         // 会话级超桶巨图槽
-        if let lease = activeSessionSlot(hash: hash)?.makeLease() {
+        if let lease = tryAcquireSessionSlotLease(hash: hash) {
+            if (try? ensureGeneration(op.generation)) == nil {
+                lease.release()
+                return fallbackIdle()
+            }
             return (
                 PageAssetState(
                     hash: item.id,
@@ -545,36 +777,36 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             )
         }
 
-        // Row 3 / 4：退回 1440 预览底图并露出「查看原图」
-        return (
-            PageAssetState(
-                hash: item.id,
-                inSystemGallery: false,
-                displaySource: .preview1440,
-                loadPhase: .idle,
-                localFileURL: nil,
-                declaredBytes: item.bytes,
-                isVideo: false
-            ),
-            nil
-        )
+        return fallbackIdle()
     }
 
     /// 供 `LivePhotoPlaybackModel` 只读复用 L1/L2 已就绪静态原图，严禁触发 L3 远端下载（INV-9）。
     func existingLocalOriginal(for item: TimelineItem) async -> OriginalAssetLease? {
         guard !item.isVideo else { return nil }
+        guard let op = try? beginOperation() else { return nil }
+        defer { finishOperation(op.id) }
+
         let hash = item.id.lowercased()
-        if case .localReady = await localLibrary.verifyLocalAsset(hash: hash, isVideo: false),
-           let lease = await exportL1Lease(item: item, prefix: "live-still") {
-            return lease
+        if case let .localReady(entry) = await localLibrary.verifyLocalAsset(hash: hash, isVideo: false) {
+            let origin: OriginalFileOrigin = entry.isSystemPhotosAsset ? .localLibrary : .localFolder
+            if (try? ensureGeneration(op.generation)) != nil,
+               let lease = await exportL1Lease(item: item, origin: origin, prefix: "live-still") {
+                if (try? ensureGeneration(op.generation)) == nil {
+                    lease.release()
+                    return nil
+                }
+                return lease
+            }
         }
+        guard (try? ensureGeneration(op.generation)) != nil else { return nil }
         if let lease = mintBucket4Lease(hash: hash, expectedBytes: item.bytes) {
+            if (try? ensureGeneration(op.generation)) == nil {
+                lease.release()
+                return nil
+            }
             return lease
         }
-        if let lease = activeSessionSlot(hash: hash)?.makeLease() {
-            return lease
-        }
-        return nil
+        return tryAcquireSessionSlotLease(hash: hash)
     }
 
     // MARK: - 查看 / 保存 / 分享（统一 L1 -> L2 -> L3）
@@ -587,11 +819,14 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         guard LiveTimeline.isContentHash(item.id) else {
             throw OriginalAssetFailure.invalidContent
         }
+        let op = try beginOperation()
+        defer { finishOperation(op.id) }
         return try await obtainStaticOriginalLease(
             item: item,
             isOnline: isOnline,
             kind: .view,
             doubleCopyForSave: false,
+            expectedGeneration: op.generation,
             progress: progress
         )
     }
@@ -604,15 +839,29 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         guard LiveTimeline.isContentHash(item.id) else {
             throw OriginalAssetFailure.invalidContent
         }
+        let op = try beginOperation()
+        defer { finishOperation(op.id) }
+
         if item.isVideo {
-            if case .localReady = await localLibrary.verifyLocalAsset(hash: item.id, isVideo: true),
-               let lease = await exportL1Lease(item: item, prefix: "share-video") {
-                return lease
+            if case let .localReady(entry) = await localLibrary.verifyLocalAsset(hash: item.id, isVideo: true) {
+                try ensureGeneration(op.generation)
+                let origin: OriginalFileOrigin = entry.isSystemPhotosAsset ? .localLibrary : .localFolder
+                if let lease = await exportL1Lease(item: item, origin: origin, prefix: "share-video") {
+                    do {
+                        try ensureGeneration(op.generation)
+                    } catch {
+                        lease.release()
+                        throw error
+                    }
+                    return lease
+                }
             }
+            try ensureGeneration(op.generation)
             guard isOnline || hasCachedVideoFile(item) else {
                 throw OriginalAssetFailure.computerOffline
             }
             let url = try await fetchVideoWithMappedErrors(item, progress: progress)
+            try ensureGeneration(op.generation)
             return OriginalAssetLease(hash: item.id.lowercased(), fileURL: url, origin: .cacheBucket4)
         }
 
@@ -621,6 +870,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             isOnline: isOnline,
             kind: .share,
             doubleCopyForSave: false,
+            expectedGeneration: op.generation,
             progress: progress
         )
     }
@@ -633,21 +883,43 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         guard LiveTimeline.isContentHash(item.id) else {
             throw OriginalAssetFailure.invalidContent
         }
-        // 单张「保存回本地」挂载于协调器生命周期，切出详情页后仍继续完成写相册与晋升清桶（§3.1）。
+        let hash = item.id.lowercased()
         let taskId = UUID()
-        let detached = Task<SaveToGalleryOutcome, Error> { [self] in
-            defer { removeActiveSaveTask(taskId) }
-            return try await performSingleSave(item: item, isOnline: isOnline, progress: progress)
+        let detached: Task<SaveToGalleryOutcome, Error> = try stateLock.withLock {
+            guard shutdownDepth == 0 else { throw CancellationError() }
+            let opId = UUID()
+            let currentGen = generation
+            activeOperations.insert(opId)
+            let task = Task<SaveToGalleryOutcome, Error> { [self] in
+                defer { finishOperation(opId) }
+                do {
+                    let result = try await performSingleSave(
+                        item: item,
+                        isOnline: isOnline,
+                        expectedGeneration: currentGen,
+                        progress: progress
+                    )
+                    removeActiveSaveTask(taskId)
+                    await reclaimUnusedSessionSlotIfNeededAsync(hash: hash)
+                    return result
+                } catch {
+                    removeActiveSaveTask(taskId)
+                    await reclaimUnusedSessionSlotIfNeededAsync(hash: hash)
+                    throw error
+                }
+            }
+            operationCancels[opId] = { task.cancel() }
+            activeSaveTasks[taskId] = (hash: hash, task: task)
+            return task
         }
-        recordActiveSaveTask(taskId, task: detached)
         return try await withTaskCancellationHandler {
             try await detached.value
         } onCancel: {
-            // 调用方页面销毁仅停止等待 UI 更新，不取消协调器内的保存任务
+            // 调用方页面销毁仅停止等待 UI 更新，不取消协调器内的保存任务（除非整机断连）
         }
     }
 
-    // MARK: - 批量保存 / 批量分享（§1.2 旁路，零冲刷桶 1–4）
+    // MARK: - 批量保存 / 批量分享（§1.2 旁路，零冲刷桶 1–4，纳入关停排空）
 
     func saveBatch(
         items: [TimelineItem],
@@ -656,58 +928,79 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         onProgress: @escaping @Sendable (_ completed: Int, _ total: Int) -> Void
     ) async -> CoordinatorBatchSaveResult {
         guard !items.isEmpty else { return CoordinatorBatchSaveResult() }
-        let total = items.count
-        let limit = max(1, min(maxConcurrency, total))
-        var result = CoordinatorBatchSaveResult()
-        var completed = 0
+        let op: (id: UUID, generation: UInt64)
+        do {
+            op = try beginOperation()
+        } catch {
+            return CoordinatorBatchSaveResult(saved: 0, alreadyExisted: 0, failed: items.count, firstFailure: .computerOffline)
+        }
 
-        await withTaskGroup(of: Result<SaveToGalleryOutcome, Error>.self) { group in
-            var nextIndex = 0
+        let batchTask = Task<CoordinatorBatchSaveResult, Never> { [self] in
+            defer { finishOperation(op.id) }
+            let total = items.count
+            let limit = max(1, min(maxConcurrency, total))
+            var result = CoordinatorBatchSaveResult()
+            var completed = 0
 
-            func enqueue(_ item: TimelineItem) {
-                group.addTask { [self] in
-                    guard !Task.isCancelled else { return .failure(CancellationError()) }
-                    do {
-                        let outcome = try await performBatchSingleSave(item: item, isOnline: isOnline)
-                        return .success(outcome)
-                    } catch {
-                        return .failure(error)
+            await withTaskGroup(of: Result<SaveToGalleryOutcome, Error>.self) { group in
+                var nextIndex = 0
+
+                func enqueue(_ item: TimelineItem) {
+                    group.addTask { [self] in
+                        guard !Task.isCancelled else { return .failure(CancellationError()) }
+                        do {
+                            try ensureGeneration(op.generation)
+                            let outcome = try await performBatchSingleSave(
+                                item: item,
+                                isOnline: isOnline,
+                                expectedGeneration: op.generation
+                            )
+                            return .success(outcome)
+                        } catch {
+                            return .failure(error)
+                        }
                     }
                 }
-            }
 
-            while nextIndex < limit {
-                enqueue(items[nextIndex])
-                nextIndex += 1
-            }
-
-            while let outcome = await group.next() {
-                if Task.isCancelled {
-                    group.cancelAll()
-                    while await group.next() != nil {}
-                    return
-                }
-                switch outcome {
-                case .success(.saved):
-                    result.saved += 1
-                case .success(.alreadyExists):
-                    result.alreadyExisted += 1
-                case let .failure(err):
-                    if err is CancellationError { continue }
-                    result.failed += 1
-                    if result.firstFailure == nil {
-                        result.firstFailure = Self.mapFailure(err, forSave: true)
-                    }
-                }
-                completed += 1
-                onProgress(completed, total)
-                if nextIndex < total, !Task.isCancelled {
+                while nextIndex < limit {
                     enqueue(items[nextIndex])
                     nextIndex += 1
                 }
+
+                while let outcome = await group.next() {
+                    if Task.isCancelled || (try? ensureGeneration(op.generation)) == nil {
+                        group.cancelAll()
+                        while await group.next() != nil {}
+                        break
+                    }
+                    switch outcome {
+                    case .success(.saved):
+                        result.saved += 1
+                    case .success(.alreadyExists):
+                        result.alreadyExisted += 1
+                    case let .failure(err):
+                        if err is CancellationError { continue }
+                        result.failed += 1
+                        if result.firstFailure == nil {
+                            result.firstFailure = Self.mapFailure(err, forSave: true)
+                        }
+                    }
+                    completed += 1
+                    onProgress(completed, total)
+                    if nextIndex < total, !Task.isCancelled {
+                        enqueue(items[nextIndex])
+                        nextIndex += 1
+                    }
+                }
             }
+            return result
         }
-        return result
+        registerOperationCancel(op.id) { batchTask.cancel() }
+        return await withTaskCancellationHandler {
+            await batchTask.value
+        } onCancel: {
+            batchTask.cancel()
+        }
     }
 
     func prepareBatchShare(
@@ -719,102 +1012,117 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         guard !items.isEmpty else {
             return BatchSharePreparedPayload(urls: [], leases: [], sessionDirectory: nil)
         }
+        let op = try beginOperation()
         let fm = FileManager.default
         let sessionDir = batchShareRoot.appendingPathComponent("batch-share-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
 
-        struct IndexedOutcome: Sendable {
-            let index: Int
-            let url: URL?
-            let lease: OriginalAssetLease?
-            let failure: OriginalAssetFailure?
-            let cancelled: Bool
-        }
+        let shareTask = Task<BatchSharePreparedPayload, Error> { [self] in
+            defer { finishOperation(op.id) }
+            try ensureGeneration(op.generation)
+            try fm.createDirectory(at: sessionDir, withIntermediateDirectories: true)
 
-        let total = items.count
-        let limit = max(1, min(maxConcurrency, total))
-        var outcomes: [IndexedOutcome] = []
-        outcomes.reserveCapacity(total)
-        var completed = 0
-        var cancelled = false
+            struct IndexedOutcome: Sendable {
+                let index: Int
+                let url: URL?
+                let lease: OriginalAssetLease?
+                let failure: OriginalAssetFailure?
+                let cancelled: Bool
+            }
 
-        await withTaskGroup(of: IndexedOutcome.self) { group in
-            var nextIndex = 0
+            let total = items.count
+            let limit = max(1, min(maxConcurrency, total))
+            var outcomes: [IndexedOutcome] = []
+            outcomes.reserveCapacity(total)
+            var completed = 0
+            var cancelled = false
 
-            func enqueue(index: Int, item: TimelineItem) {
-                group.addTask { [self] in
-                    guard !Task.isCancelled else {
-                        return IndexedOutcome(index: index, url: nil, lease: nil, failure: nil, cancelled: true)
-                    }
-                    do {
-                        let (url, lease) = try await prepareBatchShareItem(
-                            index: index,
-                            item: item,
-                            sessionDir: sessionDir,
-                            isOnline: isOnline
-                        )
-                        if Task.isCancelled {
-                            lease?.release()
+            await withTaskGroup(of: IndexedOutcome.self) { group in
+                var nextIndex = 0
+
+                func enqueue(index: Int, item: TimelineItem) {
+                    group.addTask { [self] in
+                        guard !Task.isCancelled else {
                             return IndexedOutcome(index: index, url: nil, lease: nil, failure: nil, cancelled: true)
                         }
-                        return IndexedOutcome(index: index, url: url, lease: lease, failure: nil, cancelled: false)
-                    } catch is CancellationError {
-                        return IndexedOutcome(index: index, url: nil, lease: nil, failure: nil, cancelled: true)
-                    } catch {
-                        return IndexedOutcome(
-                            index: index,
-                            url: nil,
-                            lease: nil,
-                            failure: Self.mapFailure(error, forSave: false),
-                            cancelled: false
-                        )
+                        do {
+                            try ensureGeneration(op.generation)
+                            let (url, lease) = try await prepareBatchShareItem(
+                                index: index,
+                                item: item,
+                                sessionDir: sessionDir,
+                                isOnline: isOnline,
+                                expectedGeneration: op.generation
+                            )
+                            if Task.isCancelled || (try? ensureGeneration(op.generation)) == nil {
+                                lease?.release()
+                                return IndexedOutcome(index: index, url: nil, lease: nil, failure: nil, cancelled: true)
+                            }
+                            return IndexedOutcome(index: index, url: url, lease: lease, failure: nil, cancelled: false)
+                        } catch is CancellationError {
+                            return IndexedOutcome(index: index, url: nil, lease: nil, failure: nil, cancelled: true)
+                        } catch {
+                            return IndexedOutcome(
+                                index: index,
+                                url: nil,
+                                lease: nil,
+                                failure: Self.mapFailure(error, forSave: false),
+                                cancelled: false
+                            )
+                        }
                     }
                 }
-            }
 
-            while nextIndex < limit {
-                enqueue(index: nextIndex, item: items[nextIndex])
-                nextIndex += 1
-            }
-
-            while let outcome = await group.next() {
-                if outcome.cancelled || Task.isCancelled {
-                    cancelled = true
-                    outcome.lease?.release()
-                    group.cancelAll()
-                    while let leftover = await group.next() {
-                        leftover.lease?.release()
-                    }
-                    break
-                }
-                outcomes.append(outcome)
-                completed += 1
-                onProgress(completed, total)
-                if nextIndex < total, !Task.isCancelled {
+                while nextIndex < limit {
                     enqueue(index: nextIndex, item: items[nextIndex])
                     nextIndex += 1
                 }
+
+                while let outcome = await group.next() {
+                    if outcome.cancelled || Task.isCancelled || (try? ensureGeneration(op.generation)) == nil {
+                        cancelled = true
+                        outcome.lease?.release()
+                        group.cancelAll()
+                        while let leftover = await group.next() {
+                            leftover.lease?.release()
+                        }
+                        break
+                    }
+                    outcomes.append(outcome)
+                    completed += 1
+                    onProgress(completed, total)
+                    if nextIndex < total, !Task.isCancelled {
+                        enqueue(index: nextIndex, item: items[nextIndex])
+                        nextIndex += 1
+                    }
+                }
             }
+
+            if cancelled || (try? ensureGeneration(op.generation)) == nil {
+                for item in outcomes { item.lease?.release() }
+                try? fm.removeItem(at: sessionDir)
+                throw CancellationError()
+            }
+
+            let sorted = outcomes.sorted { $0.index < $1.index }
+            let urls = sorted.compactMap(\.url)
+            let leases = sorted.compactMap(\.lease)
+            if urls.isEmpty {
+                for lease in leases { lease.release() }
+                try? fm.removeItem(at: sessionDir)
+                throw sorted.compactMap(\.failure).first ?? OriginalAssetFailure.originalUnavailable
+            }
+            return BatchSharePreparedPayload(urls: urls, leases: leases, sessionDirectory: sessionDir)
         }
 
-        if cancelled {
-            for item in outcomes { item.lease?.release() }
-            try? fm.removeItem(at: sessionDir)
-            throw CancellationError()
+        registerOperationCancel(op.id) { shareTask.cancel() }
+        return try await withTaskCancellationHandler {
+            try await shareTask.value
+        } onCancel: {
+            shareTask.cancel()
         }
-
-        let sorted = outcomes.sorted { $0.index < $1.index }
-        let urls = sorted.compactMap(\.url)
-        let leases = sorted.compactMap(\.lease)
-        if urls.isEmpty {
-            for lease in leases { lease.release() }
-            try? fm.removeItem(at: sessionDir)
-            throw sorted.compactMap(\.failure).first ?? OriginalAssetFailure.originalUnavailable
-        }
-        return BatchSharePreparedPayload(urls: urls, leases: leases, sessionDirectory: sessionDir)
     }
 
-    // MARK: - 观察与断开
+    // MARK: - 观察
 
     @discardableResult
     func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID {
@@ -827,28 +1135,6 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         stateLock.withLock { observers.removeValue(forKey: token) }
     }
 
-    func cancelAllForDisconnect() {
-        let (saves, slots) = stateLock.withLock { () -> ([Task<SaveToGalleryOutcome, Error>], [SessionBypassSlot]) in
-            let s = Array(activeSaveTasks.values)
-            activeSaveTasks.removeAll()
-            let sl = Array(sessionSlots.values)
-            sessionSlots.removeAll()
-            return (s, sl)
-        }
-        for save in saves { save.cancel() }
-        for slot in slots { slot.forceInvalidate() }
-        Task { await flightHub.cancelAll() }
-        emitStateChanges([])
-    }
-
-    func awaitFlightCleanup(hash: String) async {
-        await flightHub.awaitDrain(hash: hash.lowercased())
-    }
-
-    func waitForSubscribers(hash: String, atLeast count: Int) async {
-        await flightHub.waitForSubscribers(hash: hash.lowercased(), atLeast: count)
-    }
-
     // MARK: - 内部核心流程
 
     private func obtainStaticOriginalLease(
@@ -856,25 +1142,46 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         isOnline: Bool,
         kind: SubscriberKind,
         doubleCopyForSave: Bool,
+        expectedGeneration: UInt64,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> OriginalAssetLease {
         let hash = item.id.lowercased()
+        try ensureGeneration(expectedGeneration)
 
-        // L1：本机相册或本机文件夹直读
-        if case .localReady = await localLibrary.verifyLocalAsset(hash: hash, isVideo: false),
-           let lease = await exportL1Lease(item: item, prefix: "l1-export") {
-            progress(1.0)
-            return lease
+        // L1：系统相册或本机授权文件夹直读
+        if case let .localReady(entry) = await localLibrary.verifyLocalAsset(hash: hash, isVideo: false) {
+            try ensureGeneration(expectedGeneration)
+            let origin: OriginalFileOrigin = entry.isSystemPhotosAsset ? .localLibrary : .localFolder
+            if let lease = await exportL1Lease(item: item, origin: origin, prefix: "l1-export") {
+                do {
+                    try ensureGeneration(expectedGeneration)
+                } catch {
+                    lease.release()
+                    throw error
+                }
+                progress(1.0)
+                return lease
+            }
         }
+
+        try ensureGeneration(expectedGeneration)
 
         // L2：桶 4 命中（加保护锁）
         if let lease = mintBucket4Lease(hash: hash, expectedBytes: item.bytes) {
+            if (try? ensureGeneration(expectedGeneration)) == nil {
+                lease.release()
+                throw CancellationError()
+            }
             progress(1.0)
             return lease
         }
 
         // 会话级超桶巨图槽命中
-        if let lease = activeSessionSlot(hash: hash)?.makeLease() {
+        if let lease = tryAcquireSessionSlotLease(hash: hash) {
+            if (try? ensureGeneration(expectedGeneration)) == nil {
+                lease.release()
+                throw CancellationError()
+            }
             progress(1.0)
             return lease
         }
@@ -888,19 +1195,26 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             forSave: doubleCopyForSave
         )
 
-        return try await joinFlight(hash: hash, item: item, kind: kind, progress: progress)
+        return try await joinFlight(
+            hash: hash,
+            item: item,
+            kind: kind,
+            expectedGeneration: expectedGeneration,
+            progress: progress
+        )
     }
 
     private func joinFlight(
         hash: String,
         item: TimelineItem,
         kind: SubscriberKind,
+        expectedGeneration: UInt64,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> OriginalAssetLease {
         let waiter = FlightWaiter(kind: kind, onProgress: progress)
         return try await withTaskCancellationHandler {
             await flightHub.join(hash: hash, waiter: waiter) { [self] in
-                await downloadVerifiedOriginal(item: item)
+                await downloadVerifiedOriginal(item: item, expectedGeneration: expectedGeneration)
             }
             return try await withCheckedThrowingContinuation { continuation in
                 waiter.attach(continuation)
@@ -912,7 +1226,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
     }
 
-    private func downloadVerifiedOriginal(item: TimelineItem) async -> Result<FlightDownloadOutcome, Error> {
+    private func downloadVerifiedOriginal(item: TimelineItem, expectedGeneration: UInt64) async -> Result<FlightDownloadOutcome, Error> {
         let hash = item.id.lowercased()
         let declaredBytes = max(item.bytes ?? 0, 0)
         let bucket4Limit = cache.quota.limit(for: .originals)
@@ -930,6 +1244,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         let hub = self.flightHub
 
         do {
+            try ensureGeneration(expectedGeneration)
             let fetchTask = Task {
                 try await remote.downloadBlob(
                     hash: hash,
@@ -954,6 +1269,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return .failure(OriginalAssetFailure.invalidContent)
             }
             try Task.checkCancellation()
+            try ensureGeneration(expectedGeneration)
 
             let actualSize = (try? partURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
             guard actualSize > 0 else {
@@ -975,22 +1291,37 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return .failure(OriginalAssetFailure.invalidContent)
             }
 
+            try ensureGeneration(expectedGeneration)
             let ext = LiveTimeline.fileExtension(of: partURL, isVideo: false)
             if actualSize > bucket4Limit || preknownOversized {
                 try fm.createDirectory(at: shareRoot, withIntermediateDirectories: true)
                 let slotURL = shareRoot.appendingPathComponent("session-\(hash.prefix(12))-\(UUID().uuidString)").appendingPathExtension(ext)
                 try? fm.removeItem(at: slotURL)
                 try fm.moveItem(at: partURL, to: slotURL)
-                let slot = registerSessionSlot(hash: hash, fileURL: slotURL)
-                emitStateChanges([hash])
+                guard let slot = registerSessionSlot(hash: hash, fileURL: slotURL, expectedGeneration: expectedGeneration),
+                      let buildLease = slot.makeLease()
+                else {
+                    try? fm.removeItem(at: slotURL)
+                    return .failure(CancellationError())
+                }
+                // 注意：持有 buildLease（refCount == 1）直到 finish 分发所有等待租约后才 release，
+                // 若全部订阅者取消（deliveredCount == 0），releaseBuildLock 立即触发回收并删除磁盘巨图（Blocking #3）
                 return .success(FlightDownloadOutcome(
                     mintLease: { slot.makeLease() },
-                    releaseBuildLock: {}
+                    releaseBuildLock: { buildLease.release() },
+                    commitNotification: { [weak self] in self?.emitStateChanges([hash]) }
                 ))
             }
 
             let cacheKey = "\(hash).\(ext)"
             cache.protect(prefix: hash)
+            do {
+                try ensureGeneration(expectedGeneration)
+            } catch {
+                cache.unprotect(prefix: hash)
+                try? fm.removeItem(at: partURL)
+                throw error
+            }
             guard let destURL = cache.fileURLForExternalWrite(bucket: .originals, key: cacheKey) else {
                 cache.unprotect(prefix: hash)
                 try? fm.removeItem(at: partURL)
@@ -1006,7 +1337,6 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 try? fm.removeItem(at: destURL)
                 return .failure(OriginalAssetFailure.storageLowForView)
             }
-            emitStateChanges([hash])
             let cacheRef = self.cache
             return .success(FlightDownloadOutcome(
                 mintLease: {
@@ -1017,7 +1347,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 },
                 releaseBuildLock: {
                     cacheRef.unprotect(prefix: hash)
-                }
+                },
+                commitNotification: { [weak self] in self?.emitStateChanges([hash]) }
             ))
         } catch is CancellationError {
             try? fm.removeItem(at: partURL)
@@ -1034,16 +1365,22 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     private func performSingleSave(
         item: TimelineItem,
         isOnline: Bool,
+        expectedGeneration: UInt64,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> SaveToGalleryOutcome {
         let hash = item.id.lowercased()
+        try ensureGeneration(expectedGeneration)
 
         // L1 幂等检验（系统相册有效持有时 0 网络秒回）
         if case let .localReady(entry) = await localLibrary.verifyLocalAsset(hash: hash, isVideo: item.isVideo),
            entry.isSystemPhotosAsset {
+            try ensureGeneration(expectedGeneration)
             promoteAndEvictBucket4(hash: hash)
+            emitStateChanges([hash])
             return .alreadyExists
         }
+
+        try ensureGeneration(expectedGeneration)
 
         if item.isVideo {
             guard isOnline || hasCachedVideoFile(item) || localLibrary.hasIndexedEntry(hash: hash) else {
@@ -1054,6 +1391,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 forSave: true
             )
             let url = try await fetchVideoWithMappedErrors(item, progress: progress)
+            try ensureGeneration(expectedGeneration)
             let outcome = try await media.saveToGallery(fileURL: url, isVideo: true, hash: item.id)
             emitStateChanges([hash])
             return outcome
@@ -1063,10 +1401,16 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         let lease: OriginalAssetLease
         if let localLease = await existingLocalOriginal(for: item) {
             lease = localLease
-            try ensureFreeSpace(
-                neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
-                forSave: true
-            )
+            do {
+                try ensureGeneration(expectedGeneration)
+                try ensureFreeSpace(
+                    neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
+                    forSave: true
+                )
+            } catch {
+                lease.release()
+                throw error
+            }
         } else {
             guard isOnline else {
                 throw OriginalAssetFailure.computerOffline
@@ -1075,17 +1419,28 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: true),
                 forSave: true
             )
-            // 使用 persistentSave，保证查看取消时单张保存仍完成；注意 mint 出来的保护锁随 lease 释放
-            lease = try await obtainStaticOriginalLeaseForSave(item: item, isOnline: isOnline, progress: progress)
+            lease = try await obtainStaticOriginalLeaseForSave(
+                item: item,
+                isOnline: isOnline,
+                expectedGeneration: expectedGeneration,
+                progress: progress
+            )
         }
 
-        // 上文 downloadVerifiedOriginal 对首个成功桶 4 入口持有一把构建保护锁：由于上面 obtainStaticOriginalLease* 已分发租约，
-        // 若由桶 4 下载刚完成（在 releaseFlightConstructionLockIfNeeded 前），我们在 Bucket4 下只在 download 完成后由 wrap 处理。
-        defer { lease.release() }
+        var leaseReleased = false
+        func releaseLeaseOnce() {
+            guard !leaseReleased else { return }
+            leaseReleased = true
+            lease.release()
+        }
+        defer { releaseLeaseOnce() }
+
+        try ensureGeneration(expectedGeneration)
 
         let outcome: SaveToGalleryOutcome
         if item.isLivePhoto, let clipURL = try? await fetchMotionClip(item) {
             defer { LiveTimeline.discardShared(clipURL) }
+            try ensureGeneration(expectedGeneration)
             outcome = try await media.saveLivePhotoToGallery(
                 stillImageURL: lease.fileURL,
                 pairedVideoURL: clipURL,
@@ -1095,6 +1450,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             outcome = try await media.saveToGallery(fileURL: lease.fileURL, isVideo: false, hash: item.id)
         }
 
+        // Suggestion #6：必须严格先释放活跃租约（降 protect 计数），再晋升清桶，最后再 emitStateChanges！
+        releaseLeaseOnce()
+        try ensureGeneration(expectedGeneration)
         promoteAndEvictBucket4(hash: hash)
         emitStateChanges([hash])
         return outcome
@@ -1103,26 +1461,38 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     private func obtainStaticOriginalLeaseForSave(
         item: TimelineItem,
         isOnline: Bool,
+        expectedGeneration: UInt64,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> OriginalAssetLease {
         guard isOnline else { throw OriginalAssetFailure.computerOffline }
+        try ensureGeneration(expectedGeneration)
         return try await joinFlight(
             hash: item.id.lowercased(),
             item: item,
             kind: .persistentSave,
+            expectedGeneration: expectedGeneration,
             progress: progress
         )
     }
 
-    private func performBatchSingleSave(item: TimelineItem, isOnline: Bool) async throws -> SaveToGalleryOutcome {
+    private func performBatchSingleSave(
+        item: TimelineItem,
+        isOnline: Bool,
+        expectedGeneration: UInt64
+    ) async throws -> SaveToGalleryOutcome {
         let hash = item.id.lowercased()
+        try ensureGeneration(expectedGeneration)
 
         // L1 已存在且属于系统相册 -> 晋升清桶（防旧残留）并跳过
         if case let .localReady(entry) = await localLibrary.verifyLocalAsset(hash: hash, isVideo: item.isVideo),
            entry.isSystemPhotosAsset {
+            try ensureGeneration(expectedGeneration)
             promoteAndEvictBucket4(hash: hash)
+            emitStateChanges([hash])
             return .alreadyExists
         }
+
+        try ensureGeneration(expectedGeneration)
 
         if item.isVideo {
             guard isOnline || hasCachedVideoFile(item) || localLibrary.hasIndexedEntry(hash: hash) else {
@@ -1133,19 +1503,29 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 forSave: true
             )
             let url = try await fetchVideoWithMappedErrors(item, progress: { _ in })
+            try ensureGeneration(expectedGeneration)
             let outcome = try await media.saveToGallery(fileURL: url, isVideo: true, hash: item.id)
             emitStateChanges([hash])
             return outcome
         }
 
-        // L2 桶 4 已有或 L1 本机文件夹已有：零网络存回后释放保护锁并晋升清桶
+        // L2 桶 4 已有或 L1 本机文件夹已有：零网络存回后先释放保护锁，再晋升清桶，再通知观察者
         if let localLease = await existingLocalOriginal(for: item) {
-            defer { localLease.release() }
+            var released = false
+            func releaseOnce() {
+                guard !released else { return }
+                released = true
+                localLease.release()
+            }
+            defer { releaseOnce() }
+            try ensureGeneration(expectedGeneration)
             try ensureFreeSpace(
                 neededBytes: Self.requiredFreeBytes(for: item.bytes, doubleCopyForSave: false),
                 forSave: true
             )
-            let outcome = try await saveStaticOrLiveAsset(item: item, stillURL: localLease.fileURL)
+            let outcome = try await saveStaticOrLiveAsset(item: item, stillURL: localLease.fileURL, expectedGeneration: expectedGeneration)
+            releaseOnce()
+            try ensureGeneration(expectedGeneration)
             promoteAndEvictBucket4(hash: hash)
             emitStateChanges([hash])
             return outcome
@@ -1162,10 +1542,13 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         let stagingURL = try await downloadVerifiedStagingFile(
             item: item,
             into: shareRoot,
-            finalFilenameStem: "batch-save-\(UUID().uuidString)"
+            finalFilenameStem: "batch-save-\(UUID().uuidString)",
+            expectedGeneration: expectedGeneration
         )
         defer { try? fm.removeItem(at: stagingURL) }
-        let outcome = try await saveStaticOrLiveAsset(item: item, stillURL: stagingURL)
+        try ensureGeneration(expectedGeneration)
+        let outcome = try await saveStaticOrLiveAsset(item: item, stillURL: stagingURL, expectedGeneration: expectedGeneration)
+        try ensureGeneration(expectedGeneration)
         promoteAndEvictBucket4(hash: hash)
         emitStateChanges([hash])
         return outcome
@@ -1175,18 +1558,23 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         index: Int,
         item: TimelineItem,
         sessionDir: URL,
-        isOnline: Bool
+        isOnline: Bool,
+        expectedGeneration: UInt64
     ) async throws -> (URL, OriginalAssetLease?) {
         let hash = item.id.lowercased()
         let stem = String(format: "%04d-%@", index, String(hash.prefix(12)))
+        try ensureGeneration(expectedGeneration)
 
         if item.isVideo {
             if case .localReady = await localLibrary.verifyLocalAsset(hash: hash, isVideo: true) {
+                try ensureGeneration(expectedGeneration)
                 let dest = sessionDir.appendingPathComponent("\(stem).mp4")
                 if await localLibrary.exportOriginal(hash: hash, isVideo: true, expectedBytes: item.bytes, to: dest, progress: { _ in }) {
+                    try ensureGeneration(expectedGeneration)
                     return (dest, nil)
                 }
             }
+            try ensureGeneration(expectedGeneration)
             guard isOnline || hasCachedVideoFile(item) else {
                 throw OriginalAssetFailure.computerOffline
             }
@@ -1195,13 +1583,16 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 forSave: false
             )
             let url = try await fetchVideoWithMappedErrors(item, progress: { _ in })
+            try ensureGeneration(expectedGeneration)
             return (url, nil)
         }
 
         // L1
         if case .localReady = await localLibrary.verifyLocalAsset(hash: hash, isVideo: false) {
+            try ensureGeneration(expectedGeneration)
             let tmp = sessionDir.appendingPathComponent(".export-\(UUID().uuidString).part")
             if await localLibrary.exportOriginal(hash: hash, isVideo: false, expectedBytes: item.bytes, to: tmp, progress: { _ in }) {
+                try ensureGeneration(expectedGeneration)
                 let ext = LiveTimeline.fileExtension(of: tmp, isVideo: false)
                 let finalURL = sessionDir.appendingPathComponent(stem).appendingPathExtension(ext)
                 try? FileManager.default.removeItem(at: finalURL)
@@ -1211,8 +1602,14 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             try? FileManager.default.removeItem(at: tmp)
         }
 
+        try ensureGeneration(expectedGeneration)
+
         // L2 桶 4：直接持受保护租约共享，无需额外拷贝也不易被逐出
         if let lease = mintBucket4Lease(hash: hash, expectedBytes: item.bytes) {
+            if (try? ensureGeneration(expectedGeneration)) == nil {
+                lease.release()
+                throw CancellationError()
+            }
             return (lease.fileURL, lease)
         }
 
@@ -1227,14 +1624,21 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         let url = try await downloadVerifiedStagingFile(
             item: item,
             into: sessionDir,
-            finalFilenameStem: stem
+            finalFilenameStem: stem,
+            expectedGeneration: expectedGeneration
         )
         return (url, nil)
     }
 
-    private func saveStaticOrLiveAsset(item: TimelineItem, stillURL: URL) async throws -> SaveToGalleryOutcome {
+    private func saveStaticOrLiveAsset(
+        item: TimelineItem,
+        stillURL: URL,
+        expectedGeneration: UInt64
+    ) async throws -> SaveToGalleryOutcome {
+        try ensureGeneration(expectedGeneration)
         if item.isLivePhoto, let clipURL = try? await fetchMotionClip(item) {
             defer { LiveTimeline.discardShared(clipURL) }
+            try ensureGeneration(expectedGeneration)
             return try await media.saveLivePhotoToGallery(
                 stillImageURL: stillURL,
                 pairedVideoURL: clipURL,
@@ -1247,11 +1651,13 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     private func downloadVerifiedStagingFile(
         item: TimelineItem,
         into directory: URL,
-        finalFilenameStem: String
+        finalFilenameStem: String,
+        expectedGeneration: UInt64
     ) async throws -> URL {
         let hash = item.id.lowercased()
         let declaredBytes = max(item.bytes ?? 0, 0)
         let fm = FileManager.default
+        try ensureGeneration(expectedGeneration)
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
         let partURL = directory.appendingPathComponent(".inflight-\(UUID().uuidString).part")
         try? fm.removeItem(at: partURL)
@@ -1281,6 +1687,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 throw OriginalAssetFailure.invalidContent
             }
             try Task.checkCancellation()
+            try ensureGeneration(expectedGeneration)
 
             let actualSize = (try? partURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
             guard actualSize > 0 else {
@@ -1296,6 +1703,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 try? fm.removeItem(at: partURL)
                 throw OriginalAssetFailure.invalidContent
             }
+            try ensureGeneration(expectedGeneration)
             let ext = LiveTimeline.fileExtension(of: partURL, isVideo: false)
             let finalURL = directory.appendingPathComponent(finalFilenameStem).appendingPathExtension(ext)
             try? fm.removeItem(at: finalURL)
@@ -1305,6 +1713,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             try? fm.removeItem(at: partURL)
             if guardLimit.exceededAt != nil {
                 throw OriginalAssetFailure.invalidContent
+            }
+            if error is CancellationError {
+                throw CancellationError()
             }
             throw Self.mapFailure(error, forSave: false)
         }
@@ -1317,7 +1728,11 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         _ = cache.removeEntries(bucket: .originals, matchingPrefix: "\(hash.lowercased()).", respectProtection: true)
     }
 
-    private func exportL1Lease(item: TimelineItem, prefix: String) async -> OriginalAssetLease? {
+    private func exportL1Lease(
+        item: TimelineItem,
+        origin: OriginalFileOrigin,
+        prefix: String
+    ) async -> OriginalAssetLease? {
         let hash = item.id.lowercased()
         let fm = FileManager.default
         try? fm.createDirectory(at: shareRoot, withIntermediateDirectories: true)
@@ -1335,7 +1750,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             try? fm.removeItem(at: raw)
             return nil
         }
-        return OriginalAssetLease(hash: hash, fileURL: named, origin: .localLibrary) {
+        return OriginalAssetLease(hash: hash, fileURL: named, origin: origin) {
             try? FileManager.default.removeItem(at: named)
         }
     }
@@ -1369,7 +1784,12 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         stateLock.withLock { sessionSlots[hash] }
     }
 
-    private func registerSessionSlot(hash: String, fileURL: URL) -> SessionBypassSlot {
+    private func tryAcquireSessionSlotLease(hash: String) -> OriginalAssetLease? {
+        let slot = stateLock.withLock { sessionSlots[hash] }
+        return slot?.makeLease()
+    }
+
+    private func registerSessionSlot(hash: String, fileURL: URL, expectedGeneration: UInt64) -> SessionBypassSlot? {
         let slot = SessionBypassSlot(hash: hash, fileURL: fileURL) { [weak self] in
             self?.stateLock.withLock {
                 if self?.sessionSlots[hash]?.fileURL == fileURL {
@@ -1377,13 +1797,40 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 }
             }
         }
-        let previous: SessionBypassSlot? = stateLock.withLock {
+        let result: (accepted: Bool, previous: SessionBypassSlot?) = stateLock.withLock {
+            guard shutdownDepth == 0, generation == expectedGeneration else {
+                return (false, nil)
+            }
             let old = sessionSlots[hash]
             sessionSlots[hash] = slot
-            return old
+            return (true, old)
         }
-        previous?.forceInvalidate()
+        guard result.accepted else {
+            slot.forceInvalidate()
+            return nil
+        }
+        result.previous?.forceInvalidate()
         return slot
+    }
+
+    /// 后台保存任务退出时复核超桶巨图槽：若无活跃租约、且无其他在途保存/下载任务，则回收无人引用的巨图文件（Blocking #3）。
+    private func reclaimUnusedSessionSlotIfNeededAsync(hash: String) async {
+        let normalized = hash.lowercased()
+        let hasCandidate: Bool = stateLock.withLock {
+            guard let slot = sessionSlots[normalized], !slot.hasActiveLeases() else { return false }
+            return !activeSaveTasks.values.contains { $0.hash == normalized }
+        }
+        guard hasCandidate else { return }
+        guard await !flightHub.hasActiveFlight(hash: normalized) else { return }
+        let orphan: SessionBypassSlot? = stateLock.withLock {
+            guard let slot = sessionSlots[normalized],
+                  !slot.hasActiveLeases(),
+                  !activeSaveTasks.values.contains(where: { $0.hash == normalized })
+            else { return nil }
+            sessionSlots.removeValue(forKey: normalized)
+            return slot
+        }
+        orphan?.forceInvalidate()
     }
 
     private func hasCachedVideoFile(_ item: TimelineItem) -> Bool {
@@ -1419,12 +1866,8 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
     }
 
-    private func recordActiveSaveTask(_ id: UUID, task: Task<SaveToGalleryOutcome, Error>) {
-        stateLock.withLock { activeSaveTasks[id] = task }
-    }
-
     private func removeActiveSaveTask(_ id: UUID) {
-        stateLock.withLock { activeSaveTasks.removeValue(forKey: id) }
+        stateLock.withLock { _ = activeSaveTasks.removeValue(forKey: id) }
     }
 
     private func emitStateChanges(_ hashes: Set<String>) {

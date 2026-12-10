@@ -1000,6 +1000,163 @@ final class ViewerPageAssetModel: ObservableObject {
     }
 }
 
+struct ViewerPhotoStageView: View {
+    let item: TimelineItem
+    let active: Bool
+    let isOnline: Bool
+    let hasOriginalsCoordinator: Bool
+    let previewImage: UIImage?
+    let hdImage: UIImage?
+    let photoError: String?
+    let photoRejected: Bool
+    let pageState: PageAssetState
+    var livePhase: LivePhotoPlaybackModel.Phase = .still
+    var liveNotice: String? = nil
+    var liveIsPlaying: Bool = false
+    var synthesizedLivePhoto: AnyObject? = nil
+    var clipAsset: AVURLAsset? = nil
+    var livePhotoViewing: any LivePhotoViewing = NoopLivePhotoViewing()
+    var onZoom: (Bool) -> Void = { _ in }
+    var onLongPressBegan: (UIImage) -> Void = { _ in }
+    var onLongPressEnded: () -> Void = {}
+    var onLiveEnded: () -> Void = {}
+    var onLiveFailed: () -> Void = {}
+    var onViewOriginalTap: () -> Void = {}
+    var onLiveToggleTap: () -> Void = {}
+
+    var body: some View {
+        let displayImage = hdImage ?? previewImage
+        ZStack {
+            if let displayImage {
+                ZStack {
+                    ZoomableImage(
+                        image: displayImage,
+                        onZoom: onZoom,
+                        originalFileURL: active ? pageState.localFileURL : nil,
+                        active: active,
+                        supportsLongPressPlayback: item.isLivePhoto,
+                        onLongPressBegan: {
+                            onLongPressBegan(displayImage)
+                        },
+                        onLongPressEnded: onLongPressEnded
+                    )
+
+                    switch livePhase {
+                    case .playingSynthesized:
+                        if let synthesized = synthesizedLivePhoto {
+                            livePhotoViewing.makeLivePhotoView(
+                                livePhoto: synthesized,
+                                muted: true,
+                                onEnded: onLiveEnded
+                            )
+                            .allowsHitTesting(false)
+                        }
+                    case .playingClip(let clipURL):
+                        MutedMotionClipOverlay(
+                            url: clipURL,
+                            asset: clipAsset,
+                            onEnded: onLiveEnded,
+                            onFailed: onLiveFailed
+                        )
+                        .allowsHitTesting(false)
+                    case .still, .loading:
+                        EmptyView()
+                    }
+                }
+            } else if photoError != nil {
+                VStack(spacing: 10) {
+                    Image(systemName: "photo").font(.largeTitle).foregroundStyle(PPColor.paperDim)
+                    Text(L.s(photoRejected ? "preview_unavailable" : "photos_unreachable"))
+                        .font(PPFont.body)
+                        .foregroundStyle(PPColor.paperDim)
+                        .padding(.horizontal, 24)
+                }
+                .accessibilityIdentifier("viewerPreviewErrorPlaceholder")
+            } else {
+                ProgressView().tint(PPColor.paperDim)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay(alignment: .topLeading) {
+            if item.isLivePhoto, displayImage != nil {
+                liveToggleButton
+            }
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                if let notice = liveNotice {
+                    Text(notice)
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.paper)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(PPColor.surfaceDark.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .padding(.horizontal, 24)
+                        .accessibilityIdentifier("viewerLivePhotoNotice")
+                }
+                if hasOriginalsCoordinator, pageState.showsViewOriginalButton {
+                    viewOriginalButton
+                }
+            }
+            .padding(.bottom, 16)
+        }
+    }
+
+    private var viewOriginalButton: some View {
+        Button {
+            onViewOriginalTap()
+        } label: {
+            HStack(spacing: 6) {
+                if pageState.isLoadingOriginal {
+                    ProgressView()
+                        .tint(PPColor.paper)
+                }
+                Text(pageState.viewOriginalButtonLabel)
+                    .font(PPFont.captionBold)
+            }
+            .foregroundStyle(PPColor.paper)
+            .padding(.horizontal, 14)
+            .frame(minHeight: 38)
+            .background(
+                PPColor.surfaceDark.opacity(isOnline || pageState.isLoadingOriginal ? 0.78 : 0.45),
+                in: Capsule()
+            )
+            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+            .opacity(isOnline || pageState.isLoadingOriginal ? 1.0 : 0.65)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("viewerViewOriginalButton")
+    }
+
+    private var liveToggleButton: some View {
+        Button {
+            onLiveToggleTap()
+        } label: {
+            HStack(spacing: 6) {
+                if livePhase == .loading {
+                    ProgressView()
+                        .tint(PPColor.paper)
+                } else {
+                    Image(systemName: "livephoto")
+                        .font(PPFont.iconAction)
+                }
+                Text(L.s(liveIsPlaying ? "ios_live_photo_stop" : "ios_live_photo_play"))
+                    .font(PPFont.captionBold)
+            }
+            .foregroundStyle(PPColor.paper)
+            .padding(.horizontal, 12)
+            .frame(minHeight: 44)
+            .background(PPColor.surfaceDark.opacity(0.72), in: Capsule())
+            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, PPUI.Layout.photosGutter)
+        .padding(.top, 12)
+        .accessibilityIdentifier("viewerLivePhotoButton")
+    }
+}
+
 private struct ViewerPage: View {
     let item: TimelineItem
     let timeline: TimelineSource
@@ -1107,141 +1264,58 @@ private struct ViewerPage: View {
     }
 
     @ViewBuilder private var photoBody: some View {
-        if let displayImage = assetModel.hdImage ?? image {
-            ZStack {
-                ZoomableImage(
-                    image: displayImage,
-                    onZoom: onZoom,
-                    originalFileURL: active ? assetModel.state.localFileURL : nil,
-                    active: active,
-                    supportsLongPressPlayback: item.isLivePhoto,
-                    onLongPressBegan: {
-                        livePhoto.play(stillImage: displayImage, muted: true)
-                    },
-                    onLongPressEnded: {
-                        livePhoto.stop(clearNotice: true)
-                    }
-                )
-
-                switch livePhoto.phase {
-                case .playingSynthesized:
-                    if let synthesized = livePhoto.synthesizedLivePhoto {
-                        livePhotoViewing.makeLivePhotoView(
-                            livePhoto: synthesized,
-                            muted: true,
-                            onEnded: { livePhoto.onPlaybackEnded() }
-                        )
-                        .allowsHitTesting(false)
-                    }
-                case .playingClip(let clipURL):
-                    MutedMotionClipOverlay(
-                        url: clipURL,
-                        asset: livePhoto.clipAsset,
-                        onEnded: { livePhoto.onPlaybackEnded() },
-                        onFailed: { livePhoto.onPlaybackFailed(showNotice: true) }
-                    )
-                    .allowsHitTesting(false)
-                case .still, .loading:
-                    EmptyView()
-                }
+        ViewerPhotoStageView(
+            item: item,
+            active: active,
+            isOnline: isOnline,
+            hasOriginalsCoordinator: originals != nil,
+            previewImage: image,
+            hdImage: assetModel.hdImage,
+            photoError: photoError,
+            photoRejected: photoRejected,
+            pageState: assetModel.state,
+            livePhase: livePhoto.phase,
+            liveNotice: livePhoto.noticeText,
+            liveIsPlaying: livePhoto.isPlaying,
+            synthesizedLivePhoto: livePhoto.synthesizedLivePhoto,
+            clipAsset: livePhoto.clipAsset,
+            livePhotoViewing: livePhotoViewing,
+            onZoom: onZoom,
+            onLongPressBegan: { stillImage in
+                livePhoto.play(stillImage: stillImage, muted: true)
+            },
+            onLongPressEnded: {
+                livePhoto.stop(clearNotice: true)
+            },
+            onLiveEnded: {
+                livePhoto.onPlaybackEnded()
+            },
+            onLiveFailed: {
+                livePhoto.onPlaybackFailed(showNotice: true)
+            },
+            onViewOriginalTap: {
+                triggerViewOriginal()
+            },
+            onLiveToggleTap: {
+                livePhoto.toggle(stillImage: assetModel.hdImage ?? image)
             }
-            .overlay(alignment: .topLeading) {
-                if item.isLivePhoto {
-                    liveToggleButton
-                }
-            }
-            .overlay(alignment: .bottom) {
-                VStack(spacing: 8) {
-                    if let notice = livePhoto.noticeText {
-                        Text(notice)
-                            .font(PPFont.footnote)
-                            .foregroundStyle(PPColor.paper)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .background(PPColor.surfaceDark.opacity(0.84), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .padding(.horizontal, 24)
-                            .accessibilityIdentifier("viewerLivePhotoNotice")
-                    }
-                    if originals != nil, assetModel.state.showsViewOriginalButton {
-                        viewOriginalButton
-                    }
-                }
-                .padding(.bottom, 16)
-            }
-        } else if photoError != nil {
-            VStack(spacing: 10) {
-                Image(systemName: "photo").font(.largeTitle).foregroundStyle(PPColor.paperDim)
-                Text(L.s(photoRejected ? "preview_unavailable" : "photos_unreachable")).font(PPFont.body).foregroundStyle(PPColor.paperDim).padding(.horizontal, 24)
-            }
-        } else {
-            ProgressView().tint(PPColor.paperDim)
-        }
+        )
     }
 
-    private var viewOriginalButton: some View {
-        Button {
-            if !isOnline && !assetModel.state.isLoadingOriginal {
-                onShowToast(L.s("viewer_original_computer_offline"))
+    private func triggerViewOriginal() {
+        if !isOnline && !assetModel.state.isLoadingOriginal {
+            onShowToast(L.s("viewer_original_computer_offline"))
+            Haptics.failure()
+            return
+        }
+        guard !assetModel.state.isLoadingOriginal else { return }
+        Task {
+            await assetModel.requestViewOriginal(isOnline: isOnline, maxDisplayPixelSize: maxDisplayPixelSize)
+            if let err = assetModel.lastError {
+                onShowToast(err)
                 Haptics.failure()
-                return
             }
-            guard !assetModel.state.isLoadingOriginal else { return }
-            Task {
-                await assetModel.requestViewOriginal(isOnline: isOnline, maxDisplayPixelSize: maxDisplayPixelSize)
-                if let err = assetModel.lastError {
-                    onShowToast(err)
-                    Haptics.failure()
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                if assetModel.state.isLoadingOriginal {
-                    ProgressView()
-                        .tint(PPColor.paper)
-                }
-                Text(assetModel.state.viewOriginalButtonLabel)
-                    .font(PPFont.captionBold)
-            }
-            .foregroundStyle(PPColor.paper)
-            .padding(.horizontal, 14)
-            .frame(minHeight: 38)
-            .background(
-                PPColor.surfaceDark.opacity(isOnline || assetModel.state.isLoadingOriginal ? 0.78 : 0.45),
-                in: Capsule()
-            )
-            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
-            .opacity(isOnline || assetModel.state.isLoadingOriginal ? 1.0 : 0.65)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("viewerViewOriginalButton")
-    }
-
-    private var liveToggleButton: some View {
-        Button {
-            livePhoto.toggle(stillImage: image)
-        } label: {
-            HStack(spacing: 6) {
-                if livePhoto.phase == .loading {
-                    ProgressView()
-                        .tint(PPColor.paper)
-                } else {
-                    Image(systemName: "livephoto")
-                        .font(PPFont.iconAction)
-                }
-                Text(L.s(livePhoto.isPlaying ? "ios_live_photo_stop" : "ios_live_photo_play"))
-                    .font(PPFont.captionBold)
-            }
-            .foregroundStyle(PPColor.paper)
-            .padding(.horizontal, 12)
-            .frame(minHeight: 44)
-            .background(PPColor.surfaceDark.opacity(0.72), in: Capsule())
-            .overlay(Capsule().stroke(PPColor.paper.opacity(0.24), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .padding(.leading, PPUI.Layout.photosGutter)
-        .padding(.top, 12)
-        .accessibilityIdentifier("viewerLivePhotoButton")
     }
 
     @ViewBuilder private var videoBody: some View {
@@ -2106,7 +2180,19 @@ struct ZoomableImage: UIViewRepresentable {
             context.coordinator.imageView?.image = image
             scroll.setNeedsLayout()
         }
-        if !active || originalFileURL == nil || scroll.zoomScale <= 1.05 {
+        if !active {
+            context.coordinator.resetForInactivePage(in: scroll)
+            return
+        }
+        if !supportsLongPressPlayback {
+            let endedLongPress = context.coordinator.consumeActiveLongPressWithoutCallback()
+            if endedLongPress {
+                DispatchQueue.main.async {
+                    onLongPressEnded()
+                }
+            }
+        }
+        if originalFileURL == nil || scroll.zoomScale <= 1.05 {
             context.coordinator.clearZoomDetail()
         } else if context.coordinator.lastDecodedURL != originalFileURL {
             context.coordinator.scheduleZoomDetailDecode(in: scroll)
@@ -2132,6 +2218,7 @@ struct ZoomableImage: UIViewRepresentable {
         var lastDecodedURL: URL?
         private var detailTask: Task<Void, Never>?
         private var longPressActive = false
+        private var isResetting = false
 
         init(parent: ZoomableImage) {
             self.parent = parent
@@ -2167,10 +2254,39 @@ struct ZoomableImage: UIViewRepresentable {
             }
         }
 
-        private func endLongPressIfNeeded() {
+        func endLongPressIfNeeded() {
             guard longPressActive else { return }
             longPressActive = false
             parent.onLongPressEnded()
+        }
+
+        func consumeActiveLongPressWithoutCallback() -> Bool {
+            guard longPressActive else { return false }
+            longPressActive = false
+            return true
+        }
+
+        func resetForInactivePage(in scroll: UIScrollView) {
+            let hadLongPress = consumeActiveLongPressWithoutCallback()
+            if let lp = longPressRecognizer, lp.state == .began || lp.state == .changed {
+                lp.isEnabled = false
+                lp.isEnabled = true
+            }
+            clearZoomDetail()
+            let wasZoomed = scroll.zoomScale > 1.01
+            if scroll.zoomScale != 1 || scroll.isScrollEnabled || scroll.contentOffset != .zero {
+                isResetting = true
+                defer { isResetting = false }
+                scroll.setZoomScale(1, animated: false)
+                scroll.contentOffset = .zero
+                scroll.isScrollEnabled = false
+            }
+            if hadLongPress || wasZoomed {
+                DispatchQueue.main.async { [parent] in
+                    if hadLongPress { parent.onLongPressEnded() }
+                    if wasZoomed { parent.onZoom(false) }
+                }
+            }
         }
 
         func clearZoomDetail() {
@@ -2249,7 +2365,9 @@ struct ZoomableImage: UIViewRepresentable {
             if scrollView.zoomScale <= 1.05 {
                 clearZoomDetail()
             }
-            parent.onZoom(zoomed)
+            if !isResetting {
+                parent.onZoom(zoomed)
+            }
         }
 
         func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
