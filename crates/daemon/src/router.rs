@@ -35,6 +35,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     proto::capabilities::ALBUMS_V1,
     proto::capabilities::VIDEO_RANGE_V1,
     proto::capabilities::LIVEPHOTO_V1,
+    proto::capabilities::ASSET_VERIFY_PRESENT_V1,
     PAIR_STATUS_CAPABILITY,
     PAIR_CANCEL_CAPABILITY,
     FLOW_SUPERSEDE_CAPABILITY,
@@ -756,7 +757,8 @@ impl Router {
             methods::TIMELINE_PAGE
             | methods::ASSET_META
             | methods::THUMB_GET
-            | methods::ASSET_BLOB_TICKET => self.handle_query(req).await,
+            | methods::ASSET_BLOB_TICKET
+            | methods::ASSET_VERIFY_PRESENT => self.handle_query(req).await,
             methods::ALBUM_LIST
             | methods::ALBUM_ITEMS
             | methods::ALBUM_CREATE
@@ -872,6 +874,23 @@ impl Router {
                 match query.thumb_reply(&t).await {
                     Ok(reply) => ok_or(&req.id, serde_json::to_value(reply.into_wire())),
                     Err(_) => not_found(),
+                }
+            }
+            // #1732: 显式透传 library_unavailable / bad_request——绝不能落进下面
+            // 的 blob_ticket 默认分支被吞成 not_found（手机据此中止整次释放）。
+            methods::ASSET_VERIFY_PRESENT => {
+                let Ok(q) =
+                    serde_json::from_value::<proto::AssetVerifyPresentRequest>(req.params.clone())
+                else {
+                    return bad_request();
+                };
+                match query.verify_present(&q).await {
+                    Ok(reply) => ok_or(&req.id, serde_json::to_value(&reply)),
+                    Err(crate::query::QueryError::BadRequest) => bad_request(),
+                    Err(crate::query::QueryError::LibraryUnavailable) => {
+                        Resp::err(req.id.clone(), RespError::new(Reason::LibraryUnavailable))
+                    }
+                    Err(_) => Resp::err(req.id.clone(), RespError::new(Reason::Internal)),
                 }
             }
             _ => {

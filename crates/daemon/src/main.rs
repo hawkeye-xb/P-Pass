@@ -927,8 +927,11 @@ async fn run() -> anyhow::Result<()> {
         )
         .await?,
     );
+    // #1732：换库搬迁计划一旦落盘，验真整批 library_unavailable（fail-closed）。
+    let relocation_base = local_base.clone();
     let query = daemon::QueryEngine::new(db.clone(), blobs.clone(), &data_dir)
-        .with_thumbs_root(layout.thumbs());
+        .with_thumbs_root(layout.thumbs())
+        .with_relocating_probe(move || daemon::relocate::pending(&relocation_base).is_some());
     // IDX-06 (#442): 入库后的缩略图预生成——低优先级线程池，与 thumb.get
     // 共用同一个 gate（同一 hash 只生成一次）。三条入库路径（Flow 交付、
     // 旧备份管线的 upload/commit、目录监听）都接同一个句柄；adopt 收编的

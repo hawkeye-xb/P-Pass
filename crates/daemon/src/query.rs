@@ -22,7 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use proto::{AssetMeta, BlobTicketResponse, MotionClip, ThumbGet, ThumbSize, TimelineQuery};
+use proto::{
+    AssetMeta, AssetVerifyPresentReply, AssetVerifyPresentRequest, BlobTicketResponse, MotionClip,
+    ThumbGet, ThumbSize, TimelineQuery, VERIFY_PRESENT_BATCH_MAX,
+};
 use storage::{AssetMetaExtra, Db, TimelineFilter, TimelineMediaKind};
 use transport::Blobs;
 
@@ -71,6 +74,10 @@ pub enum QueryError {
     Storage(#[from] storage::StorageError),
     #[error("bad request")]
     BadRequest,
+    /// #1732：库不可用——库标记缺失、`.ppf/library-id` 缺失/不可读，或正在换库搬迁。
+    /// 验真入口据此整批拒答（fail-closed），绝不逐项猜测。
+    #[error("library unavailable")]
+    LibraryUnavailable,
     #[error("unknown asset")]
     NotFound,
     #[error("blob ticket: {0}")]
@@ -92,6 +99,9 @@ pub struct QueryEngine {
     pub(crate) generator: ThumbGen,
     pub(crate) budget: Duration,
     pub(crate) retry_after: Duration,
+    /// #1732：换库搬迁中的判据。生产注入 `relocate::pending(local_base)`；未注入
+    /// （测试 / 单组件构造）视为不在搬迁中。
+    pub(crate) relocating: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 /// One hash's generation bookkeeping.
@@ -490,12 +500,23 @@ impl QueryEngine {
             }),
             budget: THUMB_BUDGET,
             retry_after: THUMB_RETRY_AFTER,
+            relocating: None,
         }
     }
 
     /// #1260：缩略图放本机（`LibraryLayout::thumbs`）；不调时沿用库盘 `.ppf/thumbs`（老布局）。
     pub fn with_thumbs_root(mut self, thumbs_root: impl Into<PathBuf>) -> Self {
         self.thumbs_root = thumbs_root.into();
+        self
+    }
+
+    /// #1732：换库搬迁中的判据（生产 = `relocate::pending(local_base).is_some()`）。
+    /// 搬迁 daemon 本身不开库、不起传输，这里再兜一层：命中即 `LibraryUnavailable`。
+    pub fn with_relocating_probe(
+        mut self,
+        probe: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.relocating = Some(Arc::new(probe));
         self
     }
 
@@ -814,6 +835,97 @@ impl QueryEngine {
         })
     }
 
+    /// #1732：`asset.verify_present` —— 对每个 hash 核对 SQLite 索引 + 库内限域实盘
+    /// `stat`（普通文件存在且字节数等于 `asset.bytes`），不重算 BLAKE3。
+    ///
+    /// 前置闸：库标记、`.ppf/library-id` 存在且可读、当前不在换库搬迁中——任一
+    /// 不满足整批拒答 [`QueryError::LibraryUnavailable`]。入参非法或超过
+    /// [`VERIFY_PRESENT_BATCH_MAX`] 返 [`QueryError::BadRequest`]。逐项任何异常
+    /// （权限、目录、损坏软链、大小不符、路径越界、瞬态 I/O 错）一律 fail-closed
+    /// 归 `missing`——宁可让手机保留原图，也不放行删除。
+    pub async fn verify_present(
+        &self,
+        req: &AssetVerifyPresentRequest,
+    ) -> Result<AssetVerifyPresentReply, QueryError> {
+        // 库不可用时整批拒答，绝不靠索引行数猜「还在」。
+        if !self.library_ready_for_verification() {
+            return Err(QueryError::LibraryUnavailable);
+        }
+        if req.hashes.is_empty() {
+            return Ok(AssetVerifyPresentReply::default());
+        }
+        if req.hashes.len() > VERIFY_PRESENT_BATCH_MAX {
+            return Err(QueryError::BadRequest);
+        }
+        // 先去重（保持首次出现顺序）并严格校验 64 位小写 hex；任何一条不合法整批拒。
+        let mut unique: Vec<&str> = Vec::with_capacity(req.hashes.len());
+        let mut seen = std::collections::HashSet::with_capacity(req.hashes.len());
+        for hex in &req.hashes {
+            if !is_lower_hex_32(hex) {
+                return Err(QueryError::BadRequest);
+            }
+            if seen.insert(hex.as_str()) {
+                unique.push(hex.as_str());
+            }
+        }
+
+        let mut verified = Vec::with_capacity(unique.len());
+        let mut missing = Vec::with_capacity(unique.len());
+        for hex in unique {
+            let hash = parse_hex_32(hex).expect("validated 64 lowercase hex");
+            if self.asset_present_on_disk(&hash).await {
+                verified.push(hex.to_string());
+            } else {
+                missing.push(hex.to_string());
+            }
+        }
+        // verified ∩ missing = ∅、verified ∪ missing = unique(hashes) 由上面的
+        // 「每个 unique hash 恰好进一个桶」保证。
+        Ok(AssetVerifyPresentReply { verified, missing })
+    }
+
+    /// #1732 前置闸：库标记在、`.ppf/library-id` 存在且可读、且不在换库搬迁中。
+    fn library_ready_for_verification(&self) -> bool {
+        if !crate::library_location::library_marker_present(&self.library_root) {
+            return false;
+        }
+        // `library_marker_present` 只看 `.ppf` 目录，检出不了 library-id 缺失。
+        let id = self
+            .library_root
+            .join(crate::library_location::LIBRARY_MARKER)
+            .join(crate::layout::LIBRARY_ID_FILE);
+        if !id.is_file() || std::fs::read_to_string(&id).is_err() {
+            return false;
+        }
+        !self.relocating.as_ref().is_some_and(|probe| probe())
+    }
+
+    /// #1732：一个 hash 的限域实盘核对。索引里没有记录或字节数非正 ⇒ missing。
+    /// 主路径「确实不存在」时顺查 `asset_source` 里其余已登记路径（库内移动/重命名
+    /// 在 watcher 落库前的兜底）；其余错误不拿别的路径翻案。
+    async fn asset_present_on_disk(&self, hash: &[u8]) -> bool {
+        let Ok(Some(asset)) = self.db.get_asset(hash).await else {
+            return false;
+        };
+        if asset.bytes <= 0 {
+            return false;
+        }
+        let expected = asset.bytes as u64;
+        match stat_confined(&self.library_root, &asset.rel_path, expected) {
+            StatOutcome::Verified => return true,
+            // 目录、大小不符、权限拒绝、越界/逃逸、瞬态 I/O 错：fail-closed。
+            StatOutcome::Refused => return false,
+            StatOutcome::NotFound => {}
+        }
+        let Ok(paths) = self.db.list_distinct_source_rel_paths(hash).await else {
+            return false;
+        };
+        paths.iter().any(|rel| {
+            rel != &asset.rel_path
+                && stat_confined(&self.library_root, rel, expected) == StatOutcome::Verified
+        })
+    }
+
     /// `asset.blob_ticket`: make the original fetchable and hand out a
     /// ticket. Import is idempotent (content-addressed store).
     pub async fn blob_ticket(&self, hash_hex: &str) -> Result<BlobTicketResponse, QueryError> {
@@ -906,6 +1018,49 @@ pub(crate) fn asset_meta_with_extra(
 #[cfg(test)]
 fn asset_meta(a: &storage::Asset) -> AssetMeta {
     asset_meta_with_extra(a, None)
+}
+
+/// #1732：严格 64 位**小写** hex（BLAKE3 的规范线格式）。大写、`0x` 前缀、
+/// 空白、长度不符一律不合法——批内一条不合法整批 `bad_request`。
+fn is_lower_hex_32(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// #1732：单个路径的限域实盘核对结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatOutcome {
+    /// 限域解析成功，且是普通文件、字节数与索引一致。
+    Verified,
+    /// 路径确实不存在（可以顺查其他已登记路径）。
+    NotFound,
+    /// 其余一切（目录、大小不符、权限拒绝、越界/逃逸、损坏软链、I/O 错）：fail-closed。
+    Refused,
+}
+
+/// #1732：把库内相对路径解析到库根之内，再 `stat` 核对「普通文件 + 字节数一致」。
+/// 不读文件内容、不重算 BLAKE3。
+fn stat_confined(root: &Path, rel: &str, expected: u64) -> StatOutcome {
+    let abs = match core_index::resolve_in_library(root, rel) {
+        Ok(abs) => abs,
+        // 解析不出来：只有「确实不存在」才允许调用方走多路径兜底；权限、坏链、
+        // 越界均 fail-closed。`resolve_in_library_or_missing` 的 `Ok` 恰好只在
+        // 最终组件 NotFound 时出现（见 core-index confine.rs）。
+        Err(core_index::ConfineError::Unresolvable(_)) => {
+            return match core_index::resolve_in_library_or_missing(root, rel) {
+                Ok(_) => StatOutcome::NotFound,
+                Err(_) => StatOutcome::Refused,
+            };
+        }
+        Err(_) => return StatOutcome::Refused,
+    };
+    match std::fs::metadata(&abs) {
+        Ok(meta) if meta.is_file() && meta.len() == expected => StatOutcome::Verified,
+        Ok(_) => StatOutcome::Refused,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StatOutcome::NotFound,
+        Err(_) => StatOutcome::Refused,
+    }
 }
 
 pub(crate) fn parse_hex_32(hex: &str) -> Option<[u8; 32]> {
