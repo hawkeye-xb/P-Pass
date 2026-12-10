@@ -1,7 +1,9 @@
-// 原片（视频）长期缓存命中判据：仅检查文件长度 == 元数据 bytes（写入时已校验 BLAKE3，避免打开时重算全文件哈希）。
-// 不符或期望长度未知则删除残留文件重下。
+// 原片长期缓存命中判据（桶 3 视频 & 桶 4 静态原图）：写入时已完成长度 + BLAKE3 双校验，
+// 打开时仅做 O(1) 文件长度 == 元数据 bytes 核对；不符或期望长度未知则删除残留文件重下。
 package com.hawkeyexb.ppass.ui
 
+import com.hawkeyexb.ppass.cache.ThreeBucketCache
+import com.hawkeyexb.ppass.cache.findCompleteOriginalInBucket
 import java.io.File
 
 /** [file] 是否是一份完整的缓存；不是则删掉（含同名 `.part` 残留）并返回 false。 */
@@ -25,3 +27,10 @@ internal suspend fun fetchOriginalCached(
     download(file)
     return file
 }
+
+/** 桶 4（`ORIGINALS`）静态原图 O(1) 命中入口。 */
+internal fun findCompleteBucketOriginal(
+    cache: ThreeBucketCache,
+    hash: String,
+    expectedBytes: Long,
+): File? = findCompleteOriginalInBucket(cache, hash, expectedBytes)

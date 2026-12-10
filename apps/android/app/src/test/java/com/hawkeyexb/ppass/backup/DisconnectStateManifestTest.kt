@@ -124,6 +124,12 @@ class DisconnectStateManifestTest {
             DisconnectState.THUMB_256_BUCKET_CACHE -> fake("cache/cache-thumb-256/a_256.jpg")
             DisconnectState.PREVIEW_1440_BUCKET_CACHE -> fake("cache/cache-preview-1440/a_1440.jpg")
             DisconnectState.VIDEO_SEGMENT_BUCKET_CACHE -> fake("cache/cache-video-segments/video-a.mp4")
+            DisconnectState.ORIGINALS_BUCKET_CACHE -> fake("cache/cache-originals/${"a".repeat(64)}.jpg")
+            DisconnectState.SAVED_TO_GALLERY -> SavedToGalleryStore(filesDir).put(
+                hash = "a".repeat(64),
+                mediaStoreUri = "content://media/external/images/media/99",
+                bytes = 1234L,
+            )
             DisconnectState.SHARE_CACHE -> fake("cache/share/video-0123456789abcdef.mp4")
             DisconnectState.UPDATE_ARTIFACTS -> fake("cache/update/k1/app.apk")
             DisconnectState.FLOW_RUNTIME,
@@ -435,5 +441,36 @@ class DisconnectStateManifestTest {
         members()
         val inits = members().filter { it.first == "<init>" }.map { it.second }
         ClassInfo(thisName, superName, inits, utf8.filterNotNull().toSet())
+    }
+
+    @Test
+    fun runDisconnectCleanupStepsStopsOriginalServicesFirstAndIsolatesManifestFailure() {
+        val log = mutableListOf<String>()
+        var capturedError: Throwable? = null
+        try {
+            runDisconnectCleanupSteps(
+                stopOriginalServices = { log += "original_services" },
+                applyManifest = {
+                    log += "manifest_start"
+                    throw IllegalStateException("AUTO_BACKUP_PREFS write failed")
+                },
+                discardPickedUploads = { log += "picked_uploads" },
+                clearOfflineIndex = { log += "offline_index" },
+                onStepFailure = { step, _ -> log += "failed:$step" },
+            )
+        } catch (t: Throwable) {
+            capturedError = t
+        }
+        assertTrue(capturedError is IllegalStateException)
+        assertEquals(
+            listOf(
+                "original_services",
+                "manifest_start",
+                "failed:disconnect_manifest",
+                "picked_uploads",
+                "offline_index",
+            ),
+            log,
+        )
     }
 }

@@ -262,6 +262,14 @@
     <string name="share_download_failed">无法获取原图，请重试。</string>
     <!-- MOB-06: 右上角分享（ACTION_SEND 系统分享面板） -->
     <string name="share">分享</string>
+    <!-- #1732 0.13.3: 手机端看图原图加载与保存空间不足提示 -->
+    <string name="viewer_view_original">查看原图 (%1$s)</string>
+    <string name="viewer_view_original_plain">查看原图</string>
+    <string name="viewer_loading_original">正在加载原图…</string>
+    <string name="viewer_original_computer_offline">电脑当前未连接</string>
+    <string name="viewer_original_unavailable">原文件暂不可用</string>
+    <string name="viewer_original_storage_low">手机存储空间不足，无法加载原图</string>
+    <string name="save_storage_low">手机存储空间不足，无法保存到相册</string>
 
     <string name="tab_photos">照片</string>
     <!-- #2082：第二 Tab 对齐 tokens.json（Photos / Backup）。 -->

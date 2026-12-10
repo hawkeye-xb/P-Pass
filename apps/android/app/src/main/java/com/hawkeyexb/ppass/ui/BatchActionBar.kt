@@ -44,10 +44,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.AppOriginalServices
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.LocalGallerySource
+import com.hawkeyexb.ppass.backup.LocalLibraryPort
+import com.hawkeyexb.ppass.backup.OriginalAssetCoordinator
 import com.hawkeyexb.ppass.backup.SaveResult
+import com.hawkeyexb.ppass.backup.requiredFreeBytesForSave
+import com.hawkeyexb.ppass.backup.requiredFreeBytesForViewOrShare
 import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
+import com.hawkeyexb.ppass.cache.findCompleteOriginalInBucket
+import com.hawkeyexb.ppass.cache.originalBucketPrefix
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import java.io.File
@@ -328,12 +336,33 @@ private enum class BatchSaveItemOutcome {
     FAILED,
 }
 
-/** 只读查找本地桶 3 已完整缓存的视频文件（长度 == asset.bytes），不主动删除或修改既有缓存。 */
+/** 只读查找本地已完整缓存的原片（视频查桶 3，静态图查桶 4），不回灌、不修改既有缓存。 */
 internal fun findCompleteCachedVideoFile(context: Context, asset: AssetMeta): File? {
-    if (!asset.mediaType.startsWith("video") || asset.bytes <= 0L) return null
-    val key = "video-${asset.hash.take(16)}.mp4"
-    val file = AppMediaCache.get(context).getFileIfPresent(CacheBucket.VIDEO_SEGMENT, key) ?: return null
-    return file.takeIf { it.isFile && it.length() == asset.bytes }
+    if (asset.bytes <= 0L) return null
+    val cache = AppMediaCache.get(context)
+    if (asset.mediaType.startsWith("video")) {
+        val key = "video-${asset.hash.take(16)}.mp4"
+        val file = cache.getFileIfPresent(CacheBucket.VIDEO_SEGMENT, key) ?: return null
+        return file.takeIf { it.isFile && it.length() == asset.bytes }
+    }
+    return findCompleteOriginalInBucket(cache, asset.hash, asset.bytes)
+}
+
+private fun SaveResult.toBatchOutcome(): BatchSaveItemOutcome =
+    if (alreadyExisted) BatchSaveItemOutcome.ALREADY_EXISTED else BatchSaveItemOutcome.SAVED
+
+private suspend inline fun runPostSaveCallbackSafely(
+    asset: AssetMeta,
+    result: SaveResult,
+    onSavedToGallery: suspend (AssetMeta, SaveResult) -> Unit,
+) {
+    try {
+        onSavedToGallery(asset, result)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Throwable) {
+        // 相册已写入成功；后置登记或晋升清桶异常不得触发重复回退保存或误报失败。
+    }
 }
 
 internal suspend fun executeBatchSave(
@@ -348,6 +377,8 @@ internal suspend fun executeBatchSave(
     fetchToTemp: suspend (AssetMeta, Boolean, File) -> File,
     saveFile: suspend (File, AssetMeta) -> SaveResult,
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
+    onSavedToGallery: suspend (AssetMeta, SaveResult) -> Unit = { _, _ -> },
+    releaseCachedHandle: (AssetMeta) -> Unit = {},
 ): BatchSaveSummary {
     if (assets.isEmpty()) return BatchSaveSummary()
     stagingDir.mkdirs()
@@ -365,38 +396,37 @@ internal suspend fun executeBatchSave(
                                 BatchSaveItemOutcome.ALREADY_EXISTED
                             } else {
                                 var directOutcome: BatchSaveItemOutcome? = null
-                                val localUri = if (isMine) {
-                                    runCatching { resolveLocalUri(asset, true) }.getOrNull()
-                                } else {
-                                    null
-                                }
+                                // 移除 isMine 硬门控：家人设备照片存回本机后同样走 L1 直读免重下。
+                                val localUri = runCatching { resolveLocalUri(asset, isMine) }.getOrNull()
                                 if (!localUri.isNullOrBlank()) {
-                                    try {
-                                        val res = saveLocalUri(localUri, asset)
-                                        directOutcome = if (res.alreadyExisted) {
-                                            BatchSaveItemOutcome.ALREADY_EXISTED
-                                        } else {
-                                            BatchSaveItemOutcome.SAVED
-                                        }
+                                    val savedResult = try {
+                                        saveLocalUri(localUri, asset)
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (_: Throwable) {
                                         // 本机读取失效或权限受限，安全回退到缓存或远端下载。
+                                        null
+                                    }
+                                    if (savedResult != null) {
+                                        directOutcome = savedResult.toBatchOutcome()
+                                        runPostSaveCallbackSafely(asset, savedResult, onSavedToGallery)
                                     }
                                 }
                                 if (directOutcome == null) {
-                                    val cachedVideo = findCachedVideo(asset)
-                                    if (cachedVideo != null) {
-                                        try {
-                                            val res = saveFile(cachedVideo, asset)
-                                            directOutcome = if (res.alreadyExisted) {
-                                                BatchSaveItemOutcome.ALREADY_EXISTED
-                                            } else {
-                                                BatchSaveItemOutcome.SAVED
-                                            }
+                                    val cachedFile = findCachedVideo(asset)
+                                    if (cachedFile != null) {
+                                        val savedResult = try {
+                                            saveFile(cachedFile, asset)
                                         } catch (e: CancellationException) {
                                             throw e
                                         } catch (_: Throwable) {
+                                            null
+                                        } finally {
+                                            releaseCachedHandle(asset)
+                                        }
+                                        if (savedResult != null) {
+                                            directOutcome = savedResult.toBatchOutcome()
+                                            runPostSaveCallbackSafely(asset, savedResult, onSavedToGallery)
                                         }
                                     }
                                 }
@@ -404,12 +434,10 @@ internal suspend fun executeBatchSave(
                                     val tempFile = File(stagingDir, "save-$index-${asset.hash.take(16)}-${System.nanoTime()}")
                                     try {
                                         val fetched = fetchToTemp(asset, isMine, tempFile)
-                                        val res = saveFile(fetched, asset)
-                                        if (res.alreadyExisted) {
-                                            BatchSaveItemOutcome.ALREADY_EXISTED
-                                        } else {
-                                            BatchSaveItemOutcome.SAVED
-                                        }
+                                        val effectiveAsset = if (asset.bytes > 0L) asset else asset.copy(bytes = fetched.length())
+                                        val res = saveFile(fetched, effectiveAsset)
+                                        runPostSaveCallbackSafely(effectiveAsset, res, onSavedToGallery)
+                                        res.toBatchOutcome()
                                     } finally {
                                         runCatching { tempFile.delete() }
                                     }
@@ -461,7 +489,12 @@ internal fun deleteBatchDirectoryRecursively(dir: File) {
  * - 进程重建或前次分享异常残留的孤立 `batch-share-*` 目录会在新分享创建或安全时机被清扫，守住 1x 占盘。
  */
 internal object ActiveBatchShareRegistry {
-    private const val SHARE_DIR_PREFIX = "batch-share-"
+    private val transientPrefixes = listOf(
+        "batch-share-",
+        "batch-save-",
+        "single-share-",
+        "session-oversized-",
+    )
     private val activePaths = Collections.synchronizedSet(HashSet<String>())
 
     private fun keyOf(dir: File): String = runCatching { dir.canonicalPath }.getOrElse { dir.absolutePath }
@@ -480,7 +513,8 @@ internal object ActiveBatchShareRegistry {
         val children = rootShareDir.listFiles() ?: return 0
         var removed = 0
         for (child in children) {
-            if (child.isDirectory && child.name.startsWith(SHARE_DIR_PREFIX) && !isActive(child)) {
+            val isTransient = child.isDirectory && transientPrefixes.any { child.name.startsWith(it) }
+            if (isTransient && !isActive(child)) {
                 deleteBatchDirectoryRecursively(child)
                 if (!child.exists()) removed++
             }
@@ -498,27 +532,68 @@ internal data class PreparedBatchShare(
     val items: List<Pair<File, AssetMeta>>,
 )
 
-/** 批量存回系统相册的执行器（3 路受限并发、MediaStore 预判重、本机直存、已完整缓存视频复用）。 */
+/** 批量存回系统相册的执行器（3 路受限并发、L1 验活预判重、L2 桶 3/桶 4 零网络复用、隔离单张 staging 不回灌桶 4、晋升即清桶）。 */
 internal suspend fun runBatchSaveToGallery(
     context: Context,
     localMedia: LocalFirstLoader<Bitmap>,
     assets: List<AssetMeta>,
     localNodeId: String?,
+    coordinator: OriginalAssetCoordinator? = null,
+    localLibrary: LocalLibraryPort = AppOriginalServices.localLibrary(context),
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
 ): BatchSaveSummary {
+    val cache = AppMediaCache.get(context)
     val stagingDir = createBatchSaveStagingDir(shareDir(context))
     return executeBatchSave(
         assets = assets,
         localNodeId = localNodeId,
         stagingDir = stagingDir,
         maxConcurrency = BATCH_MAX_CONCURRENCY,
-        isAlreadySaved = { asset -> isAssetSavedInGallery(context, asset) },
-        resolveLocalUri = { asset, isMine -> localMedia.localOriginalUri(asset, isMine) },
+        isAlreadySaved = { asset ->
+            val hit = runCatching { localLibrary.resolveValidLocalOriginal(asset) }.getOrNull()
+            hit?.source == LocalGallerySource.SAVED_GALLERY
+        },
+        resolveLocalUri = { asset, isMine ->
+            localLibrary.resolveValidLocalOriginal(asset)?.uri ?: localMedia.localOriginalUri(asset, isMine)
+        },
         saveLocalUri = { uri, asset -> saveUriToGallery(context, Uri.parse(uri), asset) },
-        findCachedVideo = { asset -> findCompleteCachedVideoFile(context, asset) },
-        fetchToTemp = { asset, isMine, dest -> localMedia.fetchOriginal(asset, isMine, dest) },
+        findCachedVideo = { asset ->
+            val file = findCompleteCachedVideoFile(context, asset)
+            if (file != null && !asset.mediaType.startsWith("video")) {
+                cache.protect(originalBucketPrefix(asset.hash))
+            }
+            file
+        },
+        fetchToTemp = { asset, isMine, dest ->
+            if (coordinator != null) {
+                coordinator.downloadToIsolatedStaging(
+                    asset = asset,
+                    dest = dest,
+                    requiredFreeBytes = requiredFreeBytesForSave(asset.bytes),
+                    isForSave = true,
+                )
+            } else {
+                localMedia.fetchOriginal(asset, isMine, dest)
+            }
+        },
         saveFile = { file, asset -> saveToGallery(context, file, asset) },
         onProgress = onProgress,
+        onSavedToGallery = { asset, res ->
+            val uriStr = res.uri.toString()
+            localLibrary.recordSavedToGallery(asset.hash, uriStr, asset.bytes)
+            if (!asset.mediaType.startsWith("video")) {
+                if (coordinator != null) {
+                    coordinator.evictBucket4OnGalleryPromotion(asset.hash, uriStr, asset.bytes)
+                } else {
+                    cache.removeByPrefixIfUnprotected(CacheBucket.ORIGINALS, originalBucketPrefix(asset.hash))
+                }
+            }
+        },
+        releaseCachedHandle = { asset ->
+            if (!asset.mediaType.startsWith("video")) {
+                cache.unprotect(originalBucketPrefix(asset.hash))
+            }
+        },
     )
 }
 
@@ -542,6 +617,8 @@ internal suspend fun executeBatchPrepareShare(
     findCachedVideo: (AssetMeta) -> File?,
     fetchToTemp: suspend (AssetMeta, Boolean, File) -> File,
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
+    copyLocalHitToTemp: suspend (AssetMeta, File) -> Boolean = { _, _ -> false },
+    releaseCachedHandle: (AssetMeta) -> Unit = {},
 ): PreparedBatchShare {
     shareDirectory.mkdirs()
     if (assets.isEmpty()) {
@@ -560,18 +637,26 @@ internal suspend fun executeBatchPrepareShare(
                         val isMine = localNodeId?.let { asset.srcDevice == it } == true
                         val dest = File(shareDirectory, "share-$index-${asset.hash.take(16)}")
                         createdFiles.add(dest)
-                        val cachedVideo = findCachedVideo(asset)
-                        val preparedFile = if (cachedVideo != null) {
-                            runCatching {
-                                withContext(Dispatchers.IO) {
-                                    cachedVideo.copyTo(dest, overwrite = true)
-                                    dest
+                        val preparedFile = if (runCatching { copyLocalHitToTemp(asset, dest) }.getOrDefault(false)) {
+                            dest
+                        } else {
+                            val cachedFile = findCachedVideo(asset)
+                            if (cachedFile != null) {
+                                try {
+                                    runCatching {
+                                        withContext(Dispatchers.IO) {
+                                            cachedFile.copyTo(dest, overwrite = true)
+                                            dest
+                                        }
+                                    }.getOrElse {
+                                        fetchToTemp(asset, isMine, dest)
+                                    }
+                                } finally {
+                                    releaseCachedHandle(asset)
                                 }
-                            }.getOrElse {
+                            } else {
                                 fetchToTemp(asset, isMine, dest)
                             }
-                        } else {
-                            fetchToTemp(asset, isMine, dest)
                         }
                         if (preparedFile != dest) {
                             createdFiles.add(preparedFile)
@@ -595,14 +680,17 @@ internal suspend fun executeBatchPrepareShare(
     }
 }
 
-/** 批量分享准备：3 路受限并发准备本地文件并严格保序打包为 `ACTION_SEND_MULTIPLE`。 */
+/** 批量分享准备：3 路受限并发，按 `L1 -> L2 桶 3/桶 4 -> 独立会话目录 batch-share-<id>/` 隔离准备（不受桶 4 配额驱逐）。 */
 internal suspend fun prepareBatchShareFiles(
     context: Context,
     localMedia: LocalFirstLoader<Bitmap>,
     assets: List<AssetMeta>,
     localNodeId: String?,
+    coordinator: OriginalAssetCoordinator? = null,
+    localLibrary: LocalLibraryPort = AppOriginalServices.localLibrary(context),
     onProgress: suspend (completed: Int, total: Int) -> Unit = { _, _ -> },
 ): PreparedBatchShare {
+    val cache = AppMediaCache.get(context)
     val rootShareDir = shareDir(context)
     val dir = createBatchShareDir(rootShareDir)
     ActiveBatchShareRegistry.register(dir)
@@ -613,9 +701,34 @@ internal suspend fun prepareBatchShareFiles(
             localNodeId = localNodeId,
             shareDirectory = dir,
             maxConcurrency = BATCH_MAX_CONCURRENCY,
-            findCachedVideo = { asset -> findCompleteCachedVideoFile(context, asset) },
-            fetchToTemp = { asset, isMine, dest -> localMedia.fetchOriginal(asset, isMine, dest) },
+            findCachedVideo = { asset ->
+                val file = findCompleteCachedVideoFile(context, asset)
+                if (file != null && !asset.mediaType.startsWith("video")) {
+                    cache.protect(originalBucketPrefix(asset.hash))
+                }
+                file
+            },
+            fetchToTemp = { asset, isMine, dest ->
+                if (coordinator != null) {
+                    coordinator.downloadToIsolatedStaging(
+                        asset = asset,
+                        dest = dest,
+                        requiredFreeBytes = requiredFreeBytesForViewOrShare(asset.bytes),
+                    )
+                } else {
+                    localMedia.fetchOriginal(asset, isMine, dest)
+                }
+            },
             onProgress = onProgress,
+            copyLocalHitToTemp = { asset, dest ->
+                val hit = runCatching { localLibrary.resolveValidLocalOriginal(asset) }.getOrNull()
+                hit != null && localLibrary.copyLocalOriginal(hit, dest)
+            },
+            releaseCachedHandle = { asset ->
+                if (!asset.mediaType.startsWith("video")) {
+                    cache.unprotect(originalBucketPrefix(asset.hash))
+                }
+            },
         ).also { prepared ->
             if (prepared.items.isEmpty()) {
                 ActiveBatchShareRegistry.unregister(dir)

@@ -64,6 +64,7 @@ import com.hawkeyexb.ppass.transport.RangeSliceDataSource
 import com.hawkeyexb.ppass.transport.RangeSliceSpec
 import com.hawkeyexb.ppass.transport.VideoRangeReader
 import com.hawkeyexb.ppass.transport.videoSegmentKey
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
@@ -152,6 +153,7 @@ internal sealed interface LivePhotoSource {
     data class LocalUri(
         val uri: String,
         override val slice: RangeSliceSpec,
+        val bucketProtectPrefix: String? = null,
     ) : LivePhotoSource
 
     data class Stream(
@@ -200,13 +202,27 @@ internal suspend fun openMotionClipSource(
     isMine: Boolean,
     localVideoUri: suspend (AssetMeta, Boolean) -> String?,
     openRangeReader: suspend (MotionClipRef) -> VideoRangeReader?,
+    localCachedOriginal: suspend (AssetMeta) -> Pair<File, String?>? = { null },
 ): LivePhotoOpenResult {
     val normalized = normalizeMotionClipRef(clip) ?: return LivePhotoOpenResult.Unavailable
     val slice = motionClipSliceSpec(normalized)
-    if (isMine && normalized.blobHash == asset.hash) {
+    if (normalized.blobHash == asset.hash) {
         val localUri = runCatching { localVideoUri(asset, isMine) }.getOrNull()
         if (!localUri.isNullOrBlank()) {
             return LivePhotoOpenResult.Ready(LivePhotoSource.LocalUri(uri = localUri, slice = slice))
+        }
+        val cachedHit = runCatching { localCachedOriginal(asset) }.getOrNull()
+        if (cachedHit != null) {
+            val (file, protectPrefix) = cachedHit
+            if (file.isFile && file.length() >= slice.endExclusive) {
+                return LivePhotoOpenResult.Ready(
+                    LivePhotoSource.LocalUri(
+                        uri = file.toURI().toString(),
+                        slice = slice,
+                        bucketProtectPrefix = protectPrefix,
+                    ),
+                )
+            }
         }
     }
     val reader = try {
@@ -241,12 +257,14 @@ internal suspend fun openMotionClipSource(
     isMine: Boolean,
     localMedia: LocalFirstLoader<*>,
     openRangeReader: suspend (MotionClipRef) -> VideoRangeReader?,
+    localCachedOriginal: suspend (AssetMeta) -> Pair<File, String?>? = { null },
 ): LivePhotoOpenResult = openMotionClipSource(
     asset = asset,
     clip = clip,
     isMine = isMine,
     localVideoUri = { a, mine -> localMedia.localVideoUri(a, mine) },
     openRangeReader = openRangeReader,
+    localCachedOriginal = localCachedOriginal,
 )
 
 /**
@@ -523,8 +541,12 @@ internal fun LivePhotoPlayer(
         val headerSegKey = (source as? LivePhotoSource.Stream)?.let {
             videoSegmentKey(it.hash, it.slice.offset / DEFAULT_VIDEO_SEGMENT_SIZE_BYTES)
         }
+        val localProtectPrefix = (source as? LivePhotoSource.LocalUri)?.bucketProtectPrefix
         if (headerSegKey != null) {
             mediaCache.protect(headerSegKey)
+        }
+        if (localProtectPrefix != null) {
+            mediaCache.protect(localProtectPrefix)
         }
         val listener = object : Player.Listener {
             override fun onRenderedFirstFrame() {
@@ -580,6 +602,9 @@ internal fun LivePhotoPlayer(
             }
             if (headerSegKey != null) {
                 mediaCache.unprotect(headerSegKey)
+            }
+            if (localProtectPrefix != null) {
+                mediaCache.unprotect(localProtectPrefix)
             }
         }
     }

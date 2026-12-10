@@ -81,6 +81,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.AppOriginalServices
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
 import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
@@ -400,6 +401,8 @@ internal fun VideoScreen(
                             is VideoSource.LocalUri -> saveUriToGallery(context, Uri.parse(source.uri), asset)
                             is VideoSource.CachedFile -> saveToGallery(context, source.file, asset)
                         }
+                        AppOriginalServices.localLibrary(context)
+                            .recordSavedToGallery(asset.hash, saved.uri.toString(), asset.bytes)
                         // 存过直接提示，避免重复点击。
                         notice = context.getString(
                             if (saved.alreadyExisted) R.string.already_in_gallery

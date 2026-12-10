@@ -81,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.AppOriginalServices
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
 import com.hawkeyexb.ppass.backup.loadLocalBackupAlbumSnapshots
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
@@ -558,6 +559,7 @@ private fun AlbumDetailScreen(
             session = currentViewer,
             localNodeId = localNodeId,
             motionClipResolver = motionClipResolver,
+            isOnline = isOnline,
         ) { updateViewer(null) }
         return
     }
@@ -797,6 +799,8 @@ private fun AlbumDetailScreen(
                                     localMedia = localMedia,
                                     assets = targets,
                                     localNodeId = localNodeId,
+                                    coordinator = loader?.let { AppOriginalServices.coordinator(context, it, isOnline) },
+                                    localLibrary = AppOriginalServices.localLibrary(context),
                                     onProgress = { done, total ->
                                         batchStatus = BatchBusyStatus.Saving(done, total)
                                     },
@@ -823,6 +827,8 @@ private fun AlbumDetailScreen(
                                     localMedia = localMedia,
                                     assets = targets,
                                     localNodeId = localNodeId,
+                                    coordinator = loader?.let { AppOriginalServices.coordinator(context, it, isOnline) },
+                                    localLibrary = AppOriginalServices.localLibrary(context),
                                     onProgress = { done, total ->
                                         batchStatus = BatchBusyStatus.Sharing(done, total)
                                     },

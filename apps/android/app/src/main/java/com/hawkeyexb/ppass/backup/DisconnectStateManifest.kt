@@ -109,7 +109,16 @@ enum class DisconnectState(
     ),
     VIDEO_SEGMENT_BUCKET_CACHE(
         StateLocation.CACHE, "cache-video-segments", DisconnectDisposition.CLEAR,
-        "#2174：三桶有界缓存桶 3（视频分片 / 视频缓存），属于当前配对电脑的内容，断开后清空",
+        "#2174：四桶有界缓存桶 3（视频分片 / 视频缓存），属于当前配对电脑的内容，断开后清空",
+    ),
+    ORIGINALS_BUCKET_CACHE(
+        StateLocation.CACHE, "cache-originals", DisconnectDisposition.CLEAR,
+        "#1732 0.13.3：四桶有界缓存桶 4（按需拉取静态原图），属于当前配对电脑的内容，断开后清空",
+    ),
+    SAVED_TO_GALLERY(
+        StateLocation.FILES, SavedToGalleryStore.FILE_NAME, DisconnectDisposition.CLEAR,
+        "#1732 0.13.3：本机存回系统相册 URI 加速映射，与当前配对电脑时间线对应，断开后清空",
+        owners = listOf("com.hawkeyexb.ppass.backup.SavedToGalleryStore"),
     ),
     SHARE_CACHE(
         StateLocation.CACHE, "share", DisconnectDisposition.CLEAR,
@@ -330,6 +339,38 @@ fun applyDisconnectManifest(
             applyDisconnectRow(filesDir, cacheDir, runtime, state)
         } catch (e: Exception) {
             if (firstError == null) firstError = e else firstError.addSuppressed(e)
+        }
+    }
+    firstError?.let { throw it }
+}
+
+/**
+ * 断开本地配对的多步骤编排器：
+ * 1. 先独立停掉原图服务（关闭新任务入口、等待在途写入退出、清空进程内图库账本），绝不依赖清单写入成功；
+ * 2. 再执行断开清理清单（此时桶 4 / share 目录不再有在途写入竞争重建）；
+ * 3. 接着独立清理手选队列与离线索引，任意单步异常都不短路其余清理步骤。
+ */
+internal fun runDisconnectCleanupSteps(
+    stopOriginalServices: () -> Unit,
+    applyManifest: () -> Unit,
+    discardPickedUploads: () -> Unit,
+    clearOfflineIndex: () -> Unit,
+    onStepFailure: (step: String, error: Throwable) -> Unit = { _, _ -> },
+) {
+    val steps = listOf(
+        "original_services" to stopOriginalServices,
+        "disconnect_manifest" to applyManifest,
+        "picked_uploads" to discardPickedUploads,
+        "offline_index" to clearOfflineIndex,
+    )
+    var firstError: Exception? = null
+    for ((name, action) in steps) {
+        try {
+            action()
+        } catch (t: Throwable) {
+            onStepFailure(name, t)
+            val err = t as? Exception ?: RuntimeException("$name cleanup failed", t)
+            if (firstError == null) firstError = err else firstError.addSuppressed(err)
         }
     }
     firstError?.let { throw it }

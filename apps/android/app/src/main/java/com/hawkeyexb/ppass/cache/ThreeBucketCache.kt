@@ -13,31 +13,41 @@ internal const val CACHE_MAX_TOTAL_BYTES: Long = 1500L * CACHE_MIB
 internal const val CACHE_LOW_SPACE_THRESHOLD_BYTES: Long = 1024L * CACHE_MIB
 
 /**
- * 三桶物理隔离缓存目录（位于 `context.cacheDir` 下）。
- * 配额比例 40% / 30% / 30%，封顶 600 MiB / 450 MiB / 450 MiB；
- * 正常写入只在当前桶内 LRU 淘汰，低空间兜底时按 桶 3 → 桶 2 → 桶 1 优先级跨桶淘汰。
+ * 四桶物理隔离缓存目录（位于 `context.cacheDir` 下）。
+ * 配额比例 35% / 25% / 20% / 20%，封顶 525 / 375 / 300 / 300 MiB（低配 150 MiB 下 52.5 / 37.5 / 30 / 30 MiB）；
+ * 正常写入只在当前桶内纯字节 LRU 淘汰，低空间兜底时按 桶 4 → 桶 3 → 桶 2 → 桶 1 优先级跨桶淘汰。
  */
 enum class CacheBucket(
     val dirName: String,
     val ratioPercent: Int,
     val maxBytes: Long,
 ) {
-    /** 桶 1 · 256px 缩略图保底桶（40%，封顶 600 MiB，正常写入不被大图/视频挤出）。 */
-    THUMB_256("cache-thumb-256", 40, 600L * CACHE_MIB),
+    /** 桶 1 · 256px 缩略图保底桶（35%，封顶 525 MiB，正常写入不被大图/视频/原图挤出）。 */
+    THUMB_256("cache-thumb-256", 35, 525L * CACHE_MIB),
 
-    /** 桶 2 · 1440 大图预览与临时原图（30%，封顶 450 MiB）。 */
-    PREVIEW_1440("cache-preview-1440", 30, 450L * CACHE_MIB),
+    /** 桶 2 · 1440 大图预览与实况/动态伴随短片（25%，封顶 375 MiB）。 */
+    PREVIEW_1440("cache-preview-1440", 25, 375L * CACHE_MIB),
 
-    /** 桶 3 · 视频分片 / 视频缓存（30%，封顶 450 MiB，预留给 M2.5）。 */
-    VIDEO_SEGMENT("cache-video-segments", 30, 450L * CACHE_MIB),
+    /** 桶 3 · 视频流式分片 / 视频缓存（20%，封顶 300 MiB）。 */
+    VIDEO_SEGMENT("cache-video-segments", 20, 300L * CACHE_MIB),
+
+    /** 桶 4 · 按需拉取静态原图（20%，封顶 300 MiB，`<hash>.<ext>`）。 */
+    ORIGINALS("cache-originals", 20, 300L * CACHE_MIB),
     ;
 
     companion object {
-        /** 低空间跨桶淘汰优先级：桶 3 → 桶 2 → 桶 1。 */
+        /** 低空间跨桶淘汰优先级：桶 4 → 桶 3 → 桶 2 → 桶 1。 */
         val LOW_SPACE_EVICTION_ORDER: List<CacheBucket> = listOf(
+            ORIGINALS,
             VIDEO_SEGMENT,
             PREVIEW_1440,
             THUMB_256,
+        )
+
+        /** 隔离操作（批量暂存/分享、超大单图）允许回收的桶范围：仅限桶 4 → 桶 3，绝不触及桶 2 预览与桶 1 缩略图（INV-2）。 */
+        val ISOLATED_RECLAIM_ORDER: List<CacheBucket> = listOf(
+            ORIGINALS,
+            VIDEO_SEGMENT,
         )
     }
 }
@@ -47,17 +57,19 @@ data class ThreeBucketQuota(
     val thumb256Bytes: Long,
     val preview1440Bytes: Long,
     val videoSegmentBytes: Long,
+    val originalsBytes: Long = 0L,
 ) {
     fun limitFor(bucket: CacheBucket): Long = when (bucket) {
         CacheBucket.THUMB_256 -> thumb256Bytes
         CacheBucket.PREVIEW_1440 -> preview1440Bytes
         CacheBucket.VIDEO_SEGMENT -> videoSegmentBytes
+        CacheBucket.ORIGINALS -> originalsBytes
     }
 }
 
 /**
  * 冷启动配额公式：`clamp(availableBytes * 5%, 150 MiB, 1500 MiB)`，
- * 再按 40% / 30% / 30% 分配到三桶（各受 600 / 450 / 450 MiB 封顶约束）。
+ * 再按 35% / 25% / 20% / 20% 分配到四桶（各受 525 / 375 / 300 / 300 MiB 封顶约束）。
  */
 internal fun computeThreeBucketQuota(availableBytes: Long): ThreeBucketQuota {
     val safeAvailable = availableBytes.coerceAtLeast(0L)
@@ -67,20 +79,23 @@ internal fun computeThreeBucketQuota(availableBytes: Long): ThreeBucketQuota {
         .coerceAtMost(CacheBucket.THUMB_256.maxBytes)
     val preview = (total * CacheBucket.PREVIEW_1440.ratioPercent / 100L)
         .coerceAtMost(CacheBucket.PREVIEW_1440.maxBytes)
-    val video = (total - thumb - preview)
+    val video = (total * CacheBucket.VIDEO_SEGMENT.ratioPercent / 100L)
         .coerceAtMost(CacheBucket.VIDEO_SEGMENT.maxBytes)
+    val originals = (total - thumb - preview - video)
+        .coerceAtMost(CacheBucket.ORIGINALS.maxBytes)
         .coerceAtLeast(0L)
     return ThreeBucketQuota(
-        totalBytes = thumb + preview + video,
+        totalBytes = thumb + preview + video + originals,
         thumb256Bytes = thumb,
         preview1440Bytes = preview,
         videoSegmentBytes = video,
+        originalsBytes = originals,
     )
 }
 
 /**
- * 三桶有界磁盘 LRU 缓存。
- * 离线元数据 SQLite 与备份账本不在此类管理范围内，[clearAll] 仅删除三桶缓存文件与内存缩略图缓存。
+ * 四桶有界磁盘 LRU 缓存。
+ * 离线元数据 SQLite 与备份账本不在此类管理范围内，[clearAll] 仅删除四桶缓存文件与内存缩略图缓存。
  */
 class ThreeBucketCache(
     private val cacheRoot: File,
@@ -142,6 +157,45 @@ class ThreeBucketCache(
         if (!file.isFile) return null
         touchLocked(bucket, file)
         file
+    }
+
+    /** 按安全前缀查找桶内最新文件（0 业务前缀语义感知，命中即更新 LRU 访问序）。 */
+    fun findByPrefix(bucket: CacheBucket, prefix: String): File? = synchronized(lock) {
+        if (!isSafePrefix(prefix)) return null
+        val hit = bucketFiles(bucket)
+            .filter { it.name.startsWith(prefix) }
+            .maxByOrNull { it.lastModified() }
+            ?: return null
+        touchLocked(bucket, hit)
+        hit
+    }
+
+    /** 未受活跃引用保护时删除匹配前缀的全部条目（用于晋升即清桶或损坏清理），返回释放字节数。 */
+    fun removeByPrefixIfUnprotected(bucket: CacheBucket, prefix: String): Long = synchronized(lock) {
+        if (!isSafePrefix(prefix)) return 0L
+        var freed = 0L
+        for (file in bucketFiles(bucket)) {
+            if (!file.name.startsWith(prefix)) continue
+            if (isProtectedLocked(file.name)) continue
+            val len = file.length()
+            if (file.delete()) {
+                freed += len
+                accessOrder.remove(orderKey(bucket, file.name))
+            }
+        }
+        freed
+    }
+
+    /** 未受保护时删除单个缓存条目（如长度不匹配清理），返回是否已删除。 */
+    fun removeIfUnprotected(bucket: CacheBucket, key: String): Boolean = synchronized(lock) {
+        if (!isSafeKey(key)) return false
+        val file = File(bucketDir(bucket), key)
+        if (!file.isFile || isProtectedLocked(file.name)) return false
+        val deleted = file.delete()
+        if (deleted) {
+            accessOrder.remove(orderKey(bucket, file.name))
+        }
+        deleted
     }
 
     fun putBytes(bucket: CacheBucket, key: String, data: ByteArray): File? = synchronized(lock) {
@@ -238,9 +292,34 @@ class ThreeBucketCache(
         bucketFiles(bucket).map { it.name }
     }
 
-    /** 主动触发一次低空间检查与按「桶 3 → 桶 2 → 桶 1」优先级淘汰。 */
+    /** 主动触发一次低空间检查与按「桶 4 → 桶 3 → 桶 2 → 桶 1」优先级淘汰。 */
     fun enforceLowSpacePolicy(extraNeededBytes: Long = 0L): Long = synchronized(lock) {
         evictForLowSpaceIfNeeded(extraNeededBytes)
+    }
+
+    /** 按指定桶优先级回收至少 [targetFreeBytes] 空间（跳过受保护条目）；默认按全四桶 `4 → 3 → 2 → 1`。 */
+    fun reclaimBytes(
+        targetFreeBytes: Long,
+        allowedBuckets: List<CacheBucket> = CacheBucket.LOW_SPACE_EVICTION_ORDER,
+    ): Long = synchronized(lock) {
+        if (targetFreeBytes <= 0L) return 0L
+        evictAcrossBuckets(targetFreeBytes, allowedBuckets = allowedBuckets)
+    }
+
+    /** 清扫指定桶内残余的 `.inflight-*.part` / `.part` / `.tmp` 暂存文件以及 `.fetch` 原生下载暂存目录。 */
+    fun sweepInflightTempFiles(bucket: CacheBucket): Int = synchronized(lock) {
+        val dir = bucketDir(bucket)
+        if (!dir.isDirectory) return 0
+        var removed = 0
+        for (child in dir.listFiles().orEmpty()) {
+            val name = child.name
+            if (child.isFile && (name.endsWith(".part") || name.endsWith(".tmp"))) {
+                if (child.delete()) removed++
+            } else if (child.isDirectory && name == ".fetch") {
+                if (child.deleteRecursively()) removed++
+            }
+        }
+        removed
     }
 
     fun bucketUsageBytes(bucket: CacheBucket): Long = synchronized(lock) {
@@ -306,11 +385,15 @@ class ThreeBucketCache(
         return evictAcrossBuckets(deficit, protectedFile)
     }
 
-    private fun evictAcrossBuckets(targetFreeBytes: Long, protectedFile: File? = null): Long {
+    private fun evictAcrossBuckets(
+        targetFreeBytes: Long,
+        protectedFile: File? = null,
+        allowedBuckets: List<CacheBucket> = CacheBucket.LOW_SPACE_EVICTION_ORDER,
+    ): Long {
         if (targetFreeBytes <= 0L) return 0L
         var freed = 0L
         val protectedPath = protectedFile?.let { runCatching { it.canonicalPath }.getOrNull() }
-        for (bucket in CacheBucket.LOW_SPACE_EVICTION_ORDER) {
+        for (bucket in allowedBuckets) {
             if (freed >= targetFreeBytes) break
             for (entry in sortedOldestFirst(bucket)) {
                 if (freed >= targetFreeBytes) break
@@ -390,7 +473,7 @@ internal object AppMediaCache {
     @Volatile
     private var instance: ThreeBucketCache? = null
 
-    /** App 冷启动调用一次，按当时可用空间冻结本次运行的三桶定额。 */
+    /** App 冷启动调用一次，按当时可用空间冻结本次运行的四桶定额并清扫孤立暂存。 */
     fun initOnColdStart(context: Context): ThreeBucketCache {
         instance?.let { return it }
         synchronized(this) {
@@ -404,12 +487,14 @@ internal object AppMediaCache {
                 freeSpaceBytes = { allocatableCacheBytes(appContext) },
                 onMemoryClear = { evictPhotoPreviews() },
             )
+            runCatching { created.sweepInflightTempFiles(CacheBucket.ORIGINALS) }
+            runCatching { com.hawkeyexb.ppass.ui.ActiveBatchShareRegistry.sweepOrphanedShareDirs(File(appContext.cacheDir, "share")) }
             instance = created
             PLog.i(
                 "PPassCache",
                 "cold-start quota: avail=${available / CACHE_MIB}MiB total=${quota.totalBytes / CACHE_MIB}MiB " +
                     "(t256=${quota.thumb256Bytes / CACHE_MIB}MiB p1440=${quota.preview1440Bytes / CACHE_MIB}MiB " +
-                    "vid=${quota.videoSegmentBytes / CACHE_MIB}MiB)",
+                    "vid=${quota.videoSegmentBytes / CACHE_MIB}MiB orig=${quota.originalsBytes / CACHE_MIB}MiB)",
             )
             return created
         }

@@ -162,6 +162,13 @@
 "saved_to_gallery" = "Saved to Photos";
 "share_download_failed" = "Couldn't get the original. Try again.";
 "share" = "Share";
+"viewer_view_original" = "View original (%1$@)";
+"viewer_view_original_plain" = "View original";
+"viewer_loading_original" = "Loading original…";
+"viewer_original_computer_offline" = "Computer is offline";
+"viewer_original_unavailable" = "Original file unavailable";
+"viewer_original_storage_low" = "Not enough phone storage to load original";
+"save_storage_low" = "Not enough phone storage to save to gallery";
 "tab_photos" = "Photos";
 "tab_settings" = "Backup";
 "settings_section_single_transfer" = "Send once";
