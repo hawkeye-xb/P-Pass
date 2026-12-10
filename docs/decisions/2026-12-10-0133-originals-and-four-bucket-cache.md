@@ -83,7 +83,7 @@ flowchart TB
 ```
 
 - **第 1 层 · `L1` 本机图库端口（`LocalLibraryPort`，拟新增抽象）**：
-  - 内部合并既有备份账本 `OrderStore` 与存回账本 `SavedToGalleryStore`（iOS 复用并扩展既有 `apps/ios/Packages/PPassCore/Sources/PPassCore/Storage/SavedToGalleryStore.swift`，补充单条/批量剔除方法；Android **拟新增**轻量 `SavedToGalleryStore` 落盘 `saved_to_gallery.json` 存 `hash -> mediaStoreUri, bytes`，随 `DisconnectStateManifest` 断开即清，纯本机加速态不跨端同步）。
+  - 内部合并既有备份账本 `OrderStore` 与存回账本 `SavedToGalleryStore`（iOS 复用并扩展既有 `apps/ios/Packages/PPassCore/Sources/PPassCore/Storage/SavedToGalleryStore.swift`，持久化条目含 `localIdentifier` 与可选 `savedAt`（`savedAtEpochMs`，向后兼容旧版 `[String: String]` 格式解码，供 M3 `protectAnchorTime` 计算）并补充单条/批量剔除方法；Android **拟新增**轻量 `SavedToGalleryStore` 落盘 `saved_to_gallery.json` 同步持久化 `mediaStoreUri`、`bytes`、`savedAt`（`savedAtEpochMs`）并提供批量 `remove`/`invalidate` 接口，随 `DisconnectStateManifest` 断开即清，纯本机加速态不跨端同步）。
   - **彻底移除上层 `isMine` 硬门控**：拆除 iOS `LiveTimeline.swift` 与 Android `LocalSourceIndex.kt`（`LocalFirstLoader`）中按 `isMine` 跳过本机直读的分支，家人设备拍摄的照片存回本机后同享 `O(1)` 直读。
   - **零后台轮询 + 读时单条惰性验活与自愈**：
     - **iOS 有效判据**：权限为 `.full` 或 `.limited`（`.notDetermined` 严禁调 `PhotoKit` 防抢弹系统授权框；`.addOnly` / `.denied` 只写不读直接跳 `L2`）→ `PHAsset` 存在且未失效 → 无新增编辑 `adjustmentData`（防系统相册内裁剪涂改后张冠李戴）→ `PHAssetResource` 在本机磁盘（锁死 `isNetworkAccessAllowed = false`，被 iCloud 优化存储卸载到云端判未命中，绝不偷跑流量拉 iCloud）。
