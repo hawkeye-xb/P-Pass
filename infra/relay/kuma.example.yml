@@ -1,6 +1,6 @@
 # Uptime Kuma 探针配置模板（T-064 / T-063b，占位符）
 # 导入：Kuma → Add New Monitor → HTTP(s) 类型。真实域名由 H-07 替换。
-# 告警 webhook 配置在私有仓 ppf-ops/monitoring/。
+# 在监控实例中配置告警 Webhook。
 # T-063b：relay 探针 URL 用 /healthz（真机实测 200 端点）。
 
 monitors:
