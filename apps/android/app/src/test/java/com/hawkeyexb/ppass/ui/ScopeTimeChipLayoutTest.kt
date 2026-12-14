@@ -8,9 +8,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * #1886 / #1882 / #2387：照片页顶栏筛选已统一升级为 Material 3 原生分段控件
- * （`SingleChoiceSegmentedButtonRow` + `heightIn(min = ...)` + `zIndex(1f)`），
- * 防止网格滚动触控区外溢遮挡，同时保留查看页按钮自适应最小高度。
+ * #1886 / #1882 / #2370：照片页顶栏 3 项筛选已折叠为 Material 3 原生 `DropdownMenu`
+ * （触发器保留 `heightIn(min = 40.dp)` 与 `zIndex(1f)` 防止网格滚动触控区外溢遮挡），
+ * 同时保留 `ViewerAction` 自适应最小高度。
  */
 class ScopeTimeChipLayoutTest {
 
@@ -22,21 +22,21 @@ class ScopeTimeChipLayoutTest {
         return File(dir, "apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/$rel").readText()
     }
 
-    /** 反证：把照片页分段按钮高度改回固定高度本条即红。 */
+    /** 反证：把照片页筛选下拉触发器改回固定高度本条即红。 */
     @Test
-    fun segmented_button_height_is_a_minimum_not_a_fixed_height() {
+    fun filter_dropdown_height_is_a_minimum_not_a_fixed_height() {
         val photos = source("PhotosScreen.kt")
-        assertTrue("分段按钮必须使用最小高度", photos.contains("heightIn(min = 40.dp)"))
+        assertTrue("筛选下拉触发器必须使用最小高度", photos.contains("heightIn(min = 40.dp)"))
         assertFalse("写死固定高度会让大字号标签被裁掉", photos.contains("Modifier.height(36.dp)"))
     }
 
-    /** 反证：把照片页筛选条改回手搓无边框胶囊、或把 ViewerAction 改回固定高度，本条即红。 */
+    /** 反证：删掉筛选下拉菜单中的三项或把 ViewerAction 改回固定高度，本条即红。 */
     @Test
-    fun photos_timeline_uses_native_segmented_buttons_and_viewer_actions_grow() {
+    fun photos_timeline_uses_native_dropdown_menu_and_viewer_actions_grow() {
         val photos = source("PhotosScreen.kt")
-        val body = segmentedRowLambdaBody(photos)
+        assertTrue("照片页筛选必须使用原生 DropdownMenu", photos.contains("DropdownMenu("))
         for (chip in listOf("chip_all", "chip_local", "chip_family")) {
-            assertTrue("照片页筛选选项 $chip 必须在 SingleChoiceSegmentedButtonRow 里", body.contains("R.string.$chip"))
+            assertTrue("照片页筛选必须包含 $chip", photos.contains("R.string.$chip"))
         }
         assertTrue(
             "查看页按钮要只有最小高度（换行时自己长高）",
@@ -49,7 +49,7 @@ class ScopeTimeChipLayoutTest {
     }
 
     /**
-     * #1882：筛选条必须压在下方的滚动网格之上，否则网格向上滚动时，顶边被裁剩 1px 的
+     * #1882：筛选入口必须压在下方的滚动网格之上，否则网格向上滚动时，顶边被裁剩 1px 的
      * 可点卡片会把自己的虚拟触控框外扩 24dp，遮住上面的筛选控件。
      */
     @Test
@@ -72,40 +72,18 @@ class ScopeTimeChipLayoutTest {
         assertEquals("完整触控区仍是 48dp", 135.0, chipBottomPx - chipTopPx, 0.01)
     }
 
-    /** 反证：删掉照片页 `SingleChoiceSegmentedButtonRow(` 头部的 `.zIndex(1f)`，本条即红。 */
+    /** 反证：删掉照片页筛选下拉触发器的 `.zIndex(1f)` 或重新套回手搓胶囊边框，本条即红。 */
     @Test
     fun photos_filter_row_is_stacked_above_the_scrolling_grid() {
         val photos = source("PhotosScreen.kt")
-        assertTrue(
-            "照片页筛选分段条要抬到网格之上：${segmentedRowHeader(photos)}",
-            segmentedRowHeader(photos).contains(".zIndex(1f)"),
-        )
-        assertTrue("分段按钮仍要保留最小高度", photos.contains("heightIn(min = 40.dp)"))
-    }
-
-    private fun segmentedRowHeader(source: String): String {
-        val call = source.indexOf("SingleChoiceSegmentedButtonRow(")
-        require(call >= 0) { "源码里找不到 SingleChoiceSegmentedButtonRow(" }
-        val open = source.indexOf('{', call)
-        require(open >= 0) { "SingleChoiceSegmentedButtonRow 没有 lambda" }
-        return source.substring(call, open)
-    }
-
-    private fun segmentedRowLambdaBody(source: String): String {
-        val call = source.indexOf("SingleChoiceSegmentedButtonRow(")
-        require(call >= 0) { "源码里找不到 SingleChoiceSegmentedButtonRow(" }
-        val open = source.indexOf('{', call)
-        require(open >= 0) { "SingleChoiceSegmentedButtonRow 没有 lambda" }
-        var depth = 0
-        for (i in open until source.length) {
-            when (source[i]) {
-                '{' -> depth++
-                '}' -> {
-                    depth--
-                    if (depth == 0) return source.substring(open + 1, i)
-                }
-            }
-        }
-        error("SingleChoiceSegmentedButtonRow 的 lambda 没有闭合")
+        val idx = photos.indexOf("photos_filter_dropdown")
+        assertTrue("找不到 photos_filter_dropdown", idx > 0)
+        val window = photos.substring((idx - 350).coerceAtLeast(0), (idx + 600).coerceAtMost(photos.length))
+        assertTrue("筛选下拉触发器必须抬到网格之上", window.contains(".zIndex(1f)"))
+        assertTrue("筛选下拉触发器必须保留最小高度", window.contains("heightIn(min = 40.dp)"))
+        assertTrue("筛选下拉触发器必须使用原生 TextButton", window.contains("TextButton("))
+        assertFalse("筛选下拉触发器不得手搓胶囊框", window.contains("RoundedCornerShape(999.dp)"))
+        assertFalse("筛选下拉触发器不得按 isFiltered 切换字号或边框", window.contains("isFiltered"))
+        assertTrue("筛选下拉触发器 3 态必须统一使用 titleMedium", window.contains("MaterialTheme.typography.titleMedium"))
     }
 }

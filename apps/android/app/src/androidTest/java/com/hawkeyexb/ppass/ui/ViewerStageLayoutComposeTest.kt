@@ -13,6 +13,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -28,6 +31,7 @@ import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.proto.AssetMeta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -132,5 +136,150 @@ class ViewerStageLayoutComposeTest {
         compose.onNodeWithText(ctx.getString(R.string.video_play_size, sizeLabel)).assertIsDisplayed()
         compose.onNodeWithText(ctx.getString(R.string.save_to_gallery)).assertIsDisplayed()
         compose.onNodeWithText(ctx.getString(R.string.share)).assertIsDisplayed()
+    }
+
+    @Test
+    fun bottomInfoBarKeepsIdenticalHeightAndTextBoundsWhenOriginalButtonToggles() {
+        var showOriginal by mutableStateOf(true)
+        val asset = AssetMeta(
+            hash = "a".repeat(64),
+            mediaType = "image/jpeg",
+            width = 4032,
+            height = 3024,
+            bytes = 4_200_000L,
+            srcDevice = "dev-family",
+            sourceCount = 1,
+        )
+
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(390.dp).height(120.dp)) {
+                    ViewerCompactBottomInfoBar(
+                        asset = asset,
+                        isMine = false,
+                        onLocalDevice = false,
+                        showCompactOriginal = showOriginal,
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("viewer_btn_view_original").assertIsDisplayed()
+        compose.onNodeWithTag("viewer_bottom_info_text").assertIsDisplayed()
+        val barWithButton = compose.onNodeWithTag("viewer_bottom_info_bar").getBoundsInRoot()
+        val textWithButton = compose.onNodeWithTag("viewer_bottom_info_text").getBoundsInRoot()
+
+        showOriginal = false
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("viewer_btn_view_original").assertDoesNotExist()
+        compose.onNodeWithTag("viewer_bottom_info_text").assertIsDisplayed()
+        val barWithoutButton = compose.onNodeWithTag("viewer_bottom_info_bar").getBoundsInRoot()
+        val textWithoutButton = compose.onNodeWithTag("viewer_bottom_info_text").getBoundsInRoot()
+
+        assertEquals(
+            "有原图按钮时底栏必须锁死在 ${VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP}dp",
+            VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP.toFloat(),
+            barWithButton.height.value,
+            0.5f,
+        )
+        assertEquals(
+            "无原图按钮时底栏高度必须与有按钮时严格一致",
+            barWithButton.height.value,
+            barWithoutButton.height.value,
+            0.5f,
+        )
+        assertEquals(
+            "原图按钮消失后左侧信息文字顶边不得上下抖动",
+            textWithButton.top.value,
+            textWithoutButton.top.value,
+            0.5f,
+        )
+        assertEquals(
+            "原图按钮消失后左侧信息文字左边不得左右跳动",
+            textWithButton.left.value,
+            textWithoutButton.left.value,
+            0.5f,
+        )
+    }
+
+    @Test
+    fun activeVideoPlaybackHidesBottomChromeAndKeepsTopChromeVisibleWithoutOverlap() {
+        val videoChrome = projectVideoViewerChrome(chromeVisible = false, isVideoReady = true)
+
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(390.dp).height(844.dp)) {
+                    ViewerStageScaffold(
+                        chromeVisible = false,
+                        topChromeVisible = videoChrome.topChromeVisible,
+                        bottomChromeVisible = videoChrome.bottomChromeVisible,
+                        stageTopPadding = videoChrome.stageTopPaddingDp.dp,
+                        topChrome = {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(onClick = {}) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = stringResource(R.string.back),
+                                        tint = PPColor.Paper,
+                                    )
+                                }
+                            }
+                        },
+                        stage = {
+                            Box(Modifier.fillMaxWidth().height(600.dp))
+                        },
+                        bottomChrome = {},
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithContentDescription(ctx.getString(R.string.back)).assertIsDisplayed()
+        compose.onNodeWithTag("viewer_top_chrome").assertIsDisplayed()
+        compose.onNodeWithTag("viewer_bottom_chrome").assertDoesNotExist()
+
+        val topBounds = compose.onNodeWithTag("viewer_top_chrome").getBoundsInRoot()
+        val stageBounds = compose.onNodeWithTag("viewer_media_stage").getBoundsInRoot()
+        assertTrue(
+            "视频舞台顶边 (${stageBounds.top}) 必须位于顶栏底边 (${topBounds.bottom}) 之下，零重叠",
+            stageBounds.top.value >= topBounds.bottom.value - 0.5f,
+        )
+    }
+
+    @Test
+    fun batchActionBarFitsFourButtonsWithin360DpWithoutOverflow() {
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(360.dp)) {
+                    BatchActionBar(
+                        selectedCount = 12,
+                        busy = false,
+                        showAddToAlbum = true,
+                        addToAlbumEnabled = true,
+                        showRemoveFromPhone = true,
+                        removableOnPhoneCount = 12,
+                        onSave = {},
+                        onShare = {},
+                        onAddToAlbum = {},
+                        onRemoveFromPhone = {},
+                    )
+                }
+            }
+        }
+
+        val saveBounds = compose.onNodeWithTag("batch_btn_save").assertIsDisplayed().getBoundsInRoot()
+        val shareBounds = compose.onNodeWithTag("batch_btn_share").assertIsDisplayed().getBoundsInRoot()
+        val addBounds = compose.onNodeWithTag("batch_btn_add_album").assertIsDisplayed().getBoundsInRoot()
+        val removeBounds = compose.onNodeWithTag("batch_btn_remove_phone").assertIsDisplayed().getBoundsInRoot()
+
+        assertTrue("存回按钮必须在 360dp 内", saveBounds.left.value >= 0f && saveBounds.right.value <= 360.5f)
+        assertTrue("分享按钮必须在 360dp 内", shareBounds.left.value >= saveBounds.right.value - 0.5f)
+        assertTrue("加入相册按钮必须在 360dp 内", addBounds.left.value >= shareBounds.right.value - 0.5f)
+        assertTrue("从手机移除按钮必须在 360dp 内且无越界", removeBounds.left.value >= addBounds.right.value - 0.5f && removeBounds.right.value <= 360.5f)
     }
 }

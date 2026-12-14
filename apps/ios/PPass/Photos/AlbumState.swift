@@ -247,6 +247,7 @@ enum BatchBusyStatus: Equatable {
     case sharing(completed: Int, total: Int)
     case addingToAlbum
     case removingFromAlbum
+    case removingFromPhone
 
     var localizedText: String {
         switch self {
@@ -258,6 +259,8 @@ enum BatchBusyStatus: Equatable {
             return L.s("batch_adding_to_album")
         case .removingFromAlbum:
             return L.s("batch_removing_from_album")
+        case .removingFromPhone:
+            return L.s("batch_removing_from_phone")
         }
     }
 
@@ -266,7 +269,7 @@ enum BatchBusyStatus: Equatable {
         case let .saving(completed, total), let .sharing(completed, total):
             guard total > 0 else { return nil }
             return min(max(Double(completed) / Double(total), 0), 1)
-        case .addingToAlbum, .removingFromAlbum:
+        case .addingToAlbum, .removingFromAlbum, .removingFromPhone:
             return nil
         }
     }

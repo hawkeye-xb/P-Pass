@@ -343,6 +343,7 @@ struct AlbumDetailScreen: View {
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var showDeleteConfirm = false
+    @StateObject private var deviceRemoval = DeviceRemovalController()
     @State private var toast: String?
 
     init(
@@ -374,6 +375,11 @@ struct AlbumDetailScreen: View {
 
     private var selectedItems: [TimelineItem] {
         entries.map(\.item).filter { multiSelect.selectedHashes.contains($0.id) }
+    }
+
+    private var removableOnPhoneCount: Int {
+        guard multiSelect.active, !multiSelect.selectedHashes.isEmpty, !app.backend.isDemo else { return 0 }
+        return app.cleanupProjection.batchEligibility(forHashes: Array(multiSelect.selectedHashes)).eligibleCandidates.count
     }
 
     var body: some View {
@@ -411,14 +417,23 @@ struct AlbumDetailScreen: View {
             if multiSelect.active {
                 BatchActionBar(
                     selectedCount: multiSelect.count,
-                    busy: batchBusy,
-                    busyStatus: batchStatus,
+                    busy: batchBusy || deviceRemoval.isBusy,
+                    busyStatus: deviceRemoval.isBusy ? .removingFromPhone : batchStatus,
                     canAddToShared: false,
                     canRemoveFromAlbum: !removableSelected.isEmpty,
+                    removableOnPhoneCount: removableOnPhoneCount,
                     onSave: { Task { await runBatchSave() } },
                     onShare: { Task { await runBatchShare() } },
                     onAddToShared: nil,
-                    onRemoveFromAlbum: permissions.isShared ? { Task { await runBatchRemove() } } : nil
+                    onRemoveFromAlbum: permissions.isShared ? { Task { await runBatchRemove() } } : nil,
+                    onRemoveFromPhone: app.backend.isDemo ? nil : {
+                        _ = deviceRemoval.requestBatchRemoval(
+                            selectedHashes: Array(multiSelect.selectedHashes),
+                            projection: app.cleanupProjection,
+                            isOnline: isOnline,
+                            requireWrite: { app.requireWriteOrPresentBuyout() }
+                        )
+                    }
                 )
             }
         }
@@ -456,6 +471,18 @@ struct AlbumDetailScreen: View {
             }
         )
         .task { await loadItems() }
+        .onChange(of: multiSelect.active) { active in
+            if active { app.refreshCleanupProjection() }
+        }
+        .onChange(of: deviceRemoval.toast) { nextToast in
+            if let nextToast {
+                toast = nextToast
+                deviceRemoval.toast = nil
+            }
+        }
+        .onDisappear {
+            deviceRemoval.cancelActiveWork()
+        }
         .fullScreenCover(item: $viewer) { session in
             MediaViewer(
                 session: session,
@@ -464,7 +491,17 @@ struct AlbumDetailScreen: View {
                 rangeLoopback: app.backend.rangeLoopback,
                 livePhotoViewing: app.backend.livePhotoViewing,
                 originals: app.backend.originals,
-                isOnline: isOnline
+                safeCleanup: app.backend.isDemo ? nil : app.backend.safeCleanup,
+                cleanupProjection: app.cleanupProjection,
+                isOnline: isOnline,
+                requireWriteOrPresentBuyout: { app.requireWriteOrPresentBuyout() },
+                onPresentBuyout: { app.presentBuyout(trigger: .expiredGate) },
+                onRemovedFromPhone: { removedIds in
+                    app.applyRemovedFromPhone(localIdentifiers: removedIds)
+                },
+                onSavedToGallery: {
+                    await app.reloadCleanupProjection(forceReload: false)
+                }
             )
         }
         .sheet(item: $sharePayload, onDismiss: {
@@ -516,6 +553,18 @@ struct AlbumDetailScreen: View {
         } message: {
             Text(L.s("albums_delete_confirm_body"))
         }
+        .ppDeviceRemovalAlerts(
+            controller: deviceRemoval,
+            service: app.backend.safeCleanup,
+            onEntitlementBlocked: {
+                app.presentBuyout(trigger: .expiredGate)
+            },
+            onRemoved: { removedIds, _ in
+                app.applyRemovedFromPhone(localIdentifiers: removedIds)
+                multiSelect = multiSelect.cleared()
+                Haptics.success()
+            }
+        )
         .ppToast($toast)
     }
 
@@ -536,13 +585,17 @@ struct AlbumDetailScreen: View {
                             item: entry.item,
                             timeline: app.backend.timeline,
                             selectionMode: multiSelect.active,
-                            isSelected: selected
+                            isSelected: selected,
+                            showOnDeviceRemovableBadge: multiSelect.active
+                                && !app.backend.isDemo
+                                && app.cleanupProjection.eligibility(forHash: entry.item.id).isEligible
                         )
                         .onTapGesture {
                             if multiSelect.active {
                                 multiSelect = multiSelect.toggling(entry.item.id)
                                 Haptics.selection()
                             } else if let idx = entries.firstIndex(where: { $0.id == entry.id }) {
+                                app.refreshCleanupProjection()
                                 viewer = ViewerSession(items: entries.map(\.item), start: idx)
                             }
                         }
@@ -628,6 +681,9 @@ struct AlbumDetailScreen: View {
             isOnline: isOnline
         ) { done, total in
             batchStatus = .saving(completed: done, total: total)
+        }
+        if summary.saved > 0 || summary.alreadyExisted > 0 {
+            await app.reloadCleanupProjection(forceReload: true)
         }
         toast = BatchMediaActions.saveSummaryText(summary)
         if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }

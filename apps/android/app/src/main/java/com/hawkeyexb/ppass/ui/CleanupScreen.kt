@@ -986,12 +986,12 @@ private fun CleanupDone(state: CleanupUiState.Done, onClose: () -> Unit) {
     }
 }
 
-/** 图库月份分组头 / 来源相册详情顶部共用的内联入口。 */
+/** 来源相册详情顶部内联释放入口。 */
 @Composable
 internal fun CleanupInlineEntry(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    @StringRes labelRes: Int = R.string.cleanup_month_action,
+    @StringRes labelRes: Int = R.string.cleanup_album_action,
 ) {
     TextButton(
         onClick = onClick,

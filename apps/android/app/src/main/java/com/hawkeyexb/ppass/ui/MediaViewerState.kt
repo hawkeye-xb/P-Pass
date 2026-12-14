@@ -1,7 +1,11 @@
 package com.hawkeyexb.ppass.ui
 
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.cleanup.CleanupAssetEligibility
 import com.hawkeyexb.ppass.proto.AssetMeta
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 internal data class MediaViewerSession(
     val assets: List<AssetMeta>,
@@ -156,3 +160,109 @@ internal fun shouldDecodeOriginalBase(
     stageWidthPx: Int,
     stageHeightPx: Int,
 ): Boolean = isActivePage && originalHandle != null && stageWidthPx > 0 && stageHeightPx > 0
+
+/** `#2369` 精简日期（单行顶栏仅展示如 `12-09`，不再重复写「来自家人的手机」）。 */
+internal fun viewerCompactDateText(takenAtSeconds: Long, locale: Locale = Locale.getDefault()): String =
+    SimpleDateFormat("MM-dd", locale).format(Date(takenAtSeconds * 1000L))
+
+/** `#2369` 单击照片一键切换沉浸显隐状态。 */
+internal fun toggleViewerChrome(chromeVisible: Boolean): Boolean = !chromeVisible
+
+/** 顶栏单行 48dp IconButton + 上下各 6dp 内边距 = 60dp，活跃视频播放态为播放器顶部留出等高安全内边距，避免与原生播控重叠。 */
+internal const val VIEWER_TOP_CHROME_HEIGHT_DP = 60
+
+/** 视频查看页在不同播放阶段下的顶栏/底栏可见性与播放器顶部安全内边距投影。 */
+internal data class VideoViewerChromeState(
+    val topChromeVisible: Boolean,
+    val bottomChromeVisible: Boolean,
+    val stageTopPaddingDp: Int,
+)
+
+/**
+ * 活跃视频播放态（`VideoPhase.Ready`）规则：
+ * 1. 自动隐藏底栏信息条（`bottomChromeVisible = false`），把底部空间 100% 让给原生 `PlayerView` 播控与进度条；
+ * 2. 强制保持顶栏可见（`topChromeVisible = true`），防止从沉浸隐藏态进入播放后因播放器吞掉点击而丢失返回键与静音/`···` 菜单；
+ * 3. 舞台顶部留出与顶栏等高的 `VIEWER_TOP_CHROME_HEIGHT_DP` 安全内边距，确保顶栏与播放器画面/控件零重叠。
+ * 封面态/加载态保持原有单击切换沉浸态与底部信息条展示。
+ */
+internal fun projectVideoViewerChrome(
+    chromeVisible: Boolean,
+    isVideoReady: Boolean,
+): VideoViewerChromeState = if (isVideoReady) {
+    VideoViewerChromeState(
+        topChromeVisible = true,
+        bottomChromeVisible = false,
+        stageTopPaddingDp = VIEWER_TOP_CHROME_HEIGHT_DP,
+    )
+} else {
+    VideoViewerChromeState(
+        topChromeVisible = chromeVisible,
+        bottomChromeVisible = chromeVisible,
+        stageTopPaddingDp = 0,
+    )
+}
+
+/** `#2369` / `#2370` 全屏看图页「···」菜单互斥主动作投影。 */
+internal sealed interface ViewerPrimaryMenuAction {
+    data object SaveToGallery : ViewerPrimaryMenuAction
+    data class RemoveFromPhone(val releasableBytes: Long) : ViewerPrimaryMenuAction
+    data object None : ViewerPrimaryMenuAction
+}
+
+internal fun projectViewerPrimaryMenuAction(
+    onLocalDevice: Boolean,
+    eligibility: CleanupAssetEligibility,
+    osSupported: Boolean = true,
+): ViewerPrimaryMenuAction = when {
+    !onLocalDevice -> ViewerPrimaryMenuAction.SaveToGallery
+    osSupported && eligibility.isEligible -> ViewerPrimaryMenuAction.RemoveFromPhone(eligibility.releasableBytes)
+    else -> ViewerPrimaryMenuAction.None
+}
+
+/** `#2370` 网格多选期极简「手机小图标」可见性投影：仅多选期 + 支持回收站 + L2 判定可安全移除时显示。 */
+internal fun shouldShowOnDeviceRemovableBadge(
+    selectionActive: Boolean,
+    osSupported: Boolean,
+    eligibility: CleanupAssetEligibility,
+): Boolean = selectionActive && osSupported && eligibility.isEligible
+
+/** `#2369` / `#2370` 底部 1 行极轻半透明信息条文案投影（去重占用状态 + 单一备份来源 + 轻小分辨率）。 */
+internal fun buildViewerBottomInfoText(
+    asset: AssetMeta,
+    isMine: Boolean,
+    onLocalDevice: Boolean,
+    releasableBytes: Long,
+    thisDeviceLabel: String,
+    otherDeviceLabel: String,
+    formatBytes: (Long) -> String,
+    formatOnPhone: (String) -> String,
+    onPhonePlain: String,
+    notOnPhone: String,
+    formatMoreSources: (Int) -> String,
+): String {
+    val statusPart = if (onLocalDevice) {
+        val effectiveBytes = if (releasableBytes > 0L) releasableBytes else asset.bytes.coerceAtLeast(0L)
+        if (effectiveBytes > 0L) formatOnPhone(formatBytes(effectiveBytes)) else onPhonePlain
+    } else {
+        notOnPhone
+    }
+    val detail = assetDetailInfoOf(
+        asset = asset,
+        isMine = isMine,
+        onLocalDevice = onLocalDevice,
+        thisDeviceLabel = thisDeviceLabel,
+        otherDeviceLabel = otherDeviceLabel,
+    )
+    val parts = ArrayList<String>(3)
+    parts += statusPart
+    if (detail.backupSources.isNotEmpty()) {
+        val joined = detail.backupSources.joinToString(" / ")
+        parts += if (detail.extraSourceCount > 0) {
+            "$joined ${formatMoreSources(detail.backupSources.size + detail.extraSourceCount)}"
+        } else {
+            joined
+        }
+    }
+    dimensionsText(asset.width, asset.height)?.let { parts += it }
+    return parts.joinToString(" · ")
+}

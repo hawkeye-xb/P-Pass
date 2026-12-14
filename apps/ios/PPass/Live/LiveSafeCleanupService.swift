@@ -269,6 +269,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     private var cachedCapabilities: [String]?
     private var cachedRole: CleanupPeerRole?
     private var cachedPool: SafeCleanupSnapshotPool?
+    private var poolGeneration: UInt64 = 0
     private var libraryObserver: SafeCleanupPhotoLibraryObserver?
 
     init(
@@ -335,12 +336,14 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             cachedCapabilities = nil
             cachedRole = nil
             cachedPool = nil
+            poolGeneration &+= 1
         }
     }
 
     func invalidatePool() {
         lock.withLock {
             cachedPool = nil
+            poolGeneration &+= 1
         }
     }
 
@@ -444,7 +447,10 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     }
 
     func loadPool() async -> SafeCleanupSnapshotPool {
-        if let cached = lock.withLock({ cachedPool }) {
+        let (cached, loadGen): (SafeCleanupSnapshotPool?, UInt64) = lock.withLock {
+            (cachedPool, poolGeneration)
+        }
+        if let cached {
             return cached
         }
         let folderRecords = folders.allRecords().filter { $0.status != FolderMediaSource.pendingScopeStatus }
@@ -536,7 +542,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 folderSummary: folderSummary,
                 capturedAtMs: capturedAtMs
             )
-            lock.withLock { cachedPool = pool }
+            lock.withLock {
+                if poolGeneration == loadGen { cachedPool = pool }
+            }
             return pool
         }
 
@@ -724,7 +732,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             folderSummary: folderSummary,
             capturedAtMs: capturedAtMs
         )
-        lock.withLock { cachedPool = pool }
+        lock.withLock {
+            if poolGeneration == loadGen { cachedPool = pool }
+        }
         return pool
     }
 

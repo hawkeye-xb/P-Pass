@@ -39,18 +39,16 @@ class ViewerChromeTest {
     }
 
     @Test
-    fun videoViewerCloseAndShareAreMaterialIconButtons() {
+    fun videoViewerCloseAndMoreMenuAreMaterialIconButtons() {
         val screen = source("VideoScreen.kt")
         assertTrue(
             "关闭必须是 Material3 IconButton",
             screen.contains("IconButton(onClick = onClose)"),
         )
         assertTrue(
-            "分享必须是 Material3 IconButton，且只在可取回后可点",
-            Regex("IconButton\\(\\s*onClick = \\{ runAssetAction\\(VideoOp\\.Share\\) \\},\\s*enabled = [^)]*\\)")
-                .containsMatchIn(screen),
+            "更多菜单触发器必须是 Material3 IconButton 并配合原生 DropdownMenu",
+            screen.contains("viewer_more_menu_btn") && screen.contains("DropdownMenu("),
         )
-        // 反证：把分享改回 Icon(...).clickable(enabled = ...)，第二条红。
         assertFalse(
             "分享/关闭还留着自绘热区",
             hasHandRolledClickable(screen),

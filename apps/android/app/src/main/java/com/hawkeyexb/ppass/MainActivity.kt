@@ -1132,9 +1132,8 @@ fun PPassApp() {
                             } ?: context.getString(R.string.photos_scope_empty_all, s.pairing.storageDeviceName)
                         } else null,
                         onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
-                        onOpenCleanup = if (cleanupApiSupported) {
-                            { hashes -> cleanupFilter = CleanupFilter(hashes = hashes) }
-                        } else null,
+                        client = client,
+                        pairing = s.pairing,
                     )
                 },
                 albums = {
@@ -1148,6 +1147,8 @@ fun PPassApp() {
                         onOpenCleanup = if (cleanupApiSupported) {
                             { filter -> cleanupFilter = filter }
                         } else null,
+                        client = client,
+                        pairing = s.pairing,
                     )
                 },
                 backup = {

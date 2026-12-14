@@ -60,11 +60,6 @@
     <string name="scan_again">Scan again</string>
     <string name="not_a_code">Not a P-Pass pairing code</string>
     <string name="storage_device_default">Computer</string>
-    <!-- Full-image viewer attribution line (grid stays unlabeled; only
-         the full view shows this). src_device is not yet on the wire
-         (SYNC-05), so non-own photos say "family" rather than a name. -->
-    <string name="attribution_mine">From your phone · %1$s</string>
-    <string name="attribution_family">From a family member\'s phone · %1$s</string>
 
     <!-- Home / backup -->
     <string name="state_sending">Backing up %1$d/%2$d</string>
@@ -264,8 +259,8 @@
     <string name="video_play_size">Play (%1$s)</string>
     <string name="video_no_space">Not enough free storage on this phone to download this video.</string>
     <string name="preview_unavailable">Preview not available</string>
-    <!-- RET-01: 单张取回 = 使用动作（保存到相册 / 用其他应用打开） -->
-    <string name="save_to_gallery">Save to Photos</string>
+    <!-- RET-01: 单张取回 = 使用动作（存回手机相册 / 用其他应用打开） -->
+    <string name="save_to_gallery">Save to phone</string>
     <string name="saved_to_gallery">Saved to Photos</string>
     <string name="share_download_failed">Couldn\'t get the original. Try again.</string>
     <!-- MOB-06: 右上角分享（ACTION_SEND 系统分享面板） -->
@@ -346,4 +341,31 @@
     <string name="batch_adding_to_album">Adding to album…</string>
     <string name="batch_removing_from_album">Removing…</string>
     <string name="albums_add_photos_all_added">All photos are already in this album</string>
+    <!-- #2369 / #2370: Immersive viewer info strip, menu actions, filter dropdown, and manual remove from phone -->
+    <string name="viewer_status_saved_on_phone">Saved on computer · %1$s on phone</string>
+    <string name="viewer_status_saved_on_phone_plain">Saved on computer · Copy on phone</string>
+    <string name="viewer_status_saved_not_on_phone">Saved on computer · Not on phone</string>
+    <string name="viewer_original_compact">Original</string>
+    <string name="viewer_remove_from_phone_size">Remove from phone only (free %1$s)</string>
+    <string name="viewer_remove_from_phone_plain">Remove from phone only</string>
+    <string name="batch_remove_from_phone_count">Remove (%1$d)</string>
+    <string name="batch_remove_from_phone">Remove from phone</string>
+    <string name="batch_removing_from_phone">Removing from phone…</string>
+    <string name="remove_from_phone_confirm_title">Remove from phone only</string>
+    <string name="remove_from_phone_confirm_single">Moves this item to system trash for 30 days (frees %1$s). The original stays on your computer.</string>
+    <string name="remove_from_phone_confirm_single_plain">Moves this item to system trash for 30 days. The original stays on your computer.</string>
+    <string name="remove_from_phone_confirm_mixed">%2$d of %1$d selected items are on this phone and verified safe to remove (frees %3$s). They move to system trash for 30 days; originals stay on your computer.</string>
+    <string name="remove_from_phone_confirm_all">Moves %1$d items to system trash for 30 days (frees %2$s). Originals stay on your computer.</string>
+    <string name="remove_from_phone_confirm_action">Remove from phone</string>
+    <string name="remove_from_phone_done_single">Removed from phone (freed %1$s). Original kept on computer.</string>
+    <string name="remove_from_phone_done_batch">Removed %1$d from phone (freed %2$s). Originals kept on computer.</string>
+    <string name="remove_from_phone_cancelled">Cancelled</string>
+    <string name="remove_from_phone_none_eligible">No selected items can be removed from this phone</string>
+    <string name="remove_from_phone_offline">Connect to your computer to verify originals before removing</string>
+    <string name="remove_from_phone_failed">Couldn\'t remove from phone. Nothing was changed.</string>
+    <string name="remove_from_phone_partial_title">Some items weren\'t verified</string>
+    <string name="remove_from_phone_partial_body">%1$d items weren\'t found on your computer and will be kept. Remove the other %2$d from this phone (frees %3$s)? Originals stay on your computer.</string>
+    <string name="remove_from_phone_partial_continue">Remove the rest</string>
+    <string name="a11y_on_device_removable_badge">On this phone and removable</string>
+    <string name="photos_filter_menu_a11y">Filter photos</string>
 </resources>

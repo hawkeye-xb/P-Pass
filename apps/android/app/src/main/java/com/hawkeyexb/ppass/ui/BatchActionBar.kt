@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -72,6 +73,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal const val BATCH_MAX_CONCURRENCY = 3
+internal const val BATCH_BAR_BUTTON_HORIZONTAL_PADDING_DP = 6
+internal const val BATCH_BAR_BUTTON_VERTICAL_PADDING_DP = 4
+internal const val BATCH_BAR_BUTTON_MIN_WIDTH_DP = 48
 
 /**
  * 网格多选底部批量操作栏（图库与相册详情共用）：
@@ -85,11 +89,14 @@ internal fun BatchActionBar(
     addToAlbumEnabled: Boolean,
     showRemoveFromAlbum: Boolean = false,
     removeEnabled: Boolean = false,
+    showRemoveFromPhone: Boolean = false,
+    removableOnPhoneCount: Int = 0,
     busyStatus: BatchBusyStatus? = null,
     onSave: () -> Unit,
     onShare: () -> Unit,
     onAddToAlbum: () -> Unit = {},
     onRemoveFromAlbum: () -> Unit = {},
+    onRemoveFromPhone: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val enabled = selectedCount > 0 && !busy
@@ -107,6 +114,7 @@ internal fun BatchActionBar(
             )
             BatchBusyStatus.AddingToAlbum -> stringResource(R.string.batch_adding_to_album)
             BatchBusyStatus.RemovingFromAlbum -> stringResource(R.string.batch_removing_from_album)
+            BatchBusyStatus.RemovingFromPhone -> stringResource(R.string.batch_removing_from_phone)
             null -> stringResource(R.string.photos_loading)
         }
     } else {
@@ -166,7 +174,7 @@ internal fun BatchActionBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -199,6 +207,20 @@ internal fun BatchActionBar(
                         modifier = Modifier.testTag("batch_btn_remove_album"),
                     )
                 }
+                if (showRemoveFromPhone) {
+                    val removeLabel = if (removableOnPhoneCount > 0) {
+                        stringResource(R.string.batch_remove_from_phone_count, removableOnPhoneCount)
+                    } else {
+                        stringResource(R.string.batch_remove_from_phone)
+                    }
+                    BatchBarButton(
+                        label = removeLabel,
+                        enabled = !busy && removableOnPhoneCount > 0,
+                        danger = true,
+                        onClick = onRemoveFromPhone,
+                        modifier = Modifier.testTag("batch_btn_remove_phone"),
+                    )
+                }
             }
         }
     }
@@ -215,7 +237,11 @@ private fun BatchBarButton(
     TextButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.widthIn(min = 64.dp),
+        contentPadding = PaddingValues(
+            horizontal = BATCH_BAR_BUTTON_HORIZONTAL_PADDING_DP.dp,
+            vertical = BATCH_BAR_BUTTON_VERTICAL_PADDING_DP.dp,
+        ),
+        modifier = modifier.widthIn(min = BATCH_BAR_BUTTON_MIN_WIDTH_DP.dp),
     ) {
         Text(
             text = label,
@@ -227,6 +253,7 @@ private fun BatchBarButton(
                 else -> PPColor.Ink
             },
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
     }
@@ -759,6 +786,7 @@ internal fun AlbumDetailBusyBar(
         )
         BatchBusyStatus.AddingToAlbum -> stringResource(R.string.batch_adding_to_album)
         BatchBusyStatus.RemovingFromAlbum -> stringResource(R.string.batch_removing_from_album)
+        BatchBusyStatus.RemovingFromPhone -> stringResource(R.string.batch_removing_from_phone)
     }
     Surface(
         color = PPColor.Paper,

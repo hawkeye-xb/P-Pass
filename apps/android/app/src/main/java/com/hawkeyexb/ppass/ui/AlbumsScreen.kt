@@ -1,5 +1,6 @@
 package com.hawkeyexb.ppass.ui
 
+import android.content.IntentSender
 import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -57,6 +58,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -84,11 +86,16 @@ import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.AppOriginalServices
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
 import com.hawkeyexb.ppass.backup.cleanup.CleanupFilter
+import com.hawkeyexb.ppass.backup.cleanup.CleanupLocalPool
+import com.hawkeyexb.ppass.backup.cleanup.CleanupProjection
+import com.hawkeyexb.ppass.backup.cleanup.DeviceRemovalController
 import com.hawkeyexb.ppass.backup.loadLocalBackupAlbumSnapshots
 import com.hawkeyexb.ppass.proto.AlbumItemMeta
 import com.hawkeyexb.ppass.proto.AlbumSummary
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
+import com.hawkeyexb.ppass.transport.DaemonClient
+import com.hawkeyexb.ppass.transport.Pairing
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -114,6 +121,8 @@ internal fun AlbumsScreen(
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     /** #1732 M3：来源相册详情页顶部的内联释放入口；公共相册不传。 */
     onOpenCleanup: ((CleanupFilter) -> Unit)? = null,
+    client: DaemonClient? = null,
+    pairing: Pairing? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -185,6 +194,8 @@ internal fun AlbumsScreen(
             onShowNotice = onShowNotice,
             motionClipResolver = motionClipResolver,
             onOpenCleanup = cleanupFilter?.takeIf { android.os.Build.VERSION.SDK_INT >= 30 },
+            client = client,
+            pairing = pairing,
         )
         return
     }
@@ -506,6 +517,8 @@ private fun AlbumDetailScreen(
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     /** #1732 M3：非空时在网格顶部展示「释放已备份照片」内联入口（仅来源相册）。 */
     onOpenCleanup: (() -> Unit)? = null,
+    client: DaemonClient? = null,
+    pairing: Pairing? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -528,6 +541,23 @@ private fun AlbumDetailScreen(
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showAddPhotosSheet by remember { mutableStateOf(false) }
     var showTargetAlbumPicker by remember { mutableStateOf(false) }
+    val removalController = rememberDeviceRemovalController(
+        client = client,
+        pairing = pairing,
+        onShowNotice = onShowNotice,
+        onRemoved = {
+            multiSelect = multiSelect.clear()
+        },
+    )
+    val cleanupProjection by removalController?.projection?.collectAsState()
+        ?: remember { mutableStateOf(CleanupProjection(CleanupLocalPool.EMPTY, osSupported = false)) }
+    val removalBusy by removalController?.busy?.collectAsState()
+        ?: remember { mutableStateOf(false) }
+    LaunchedEffect(multiSelect.active, viewer != null) {
+        if (multiSelect.active || viewer != null) {
+            removalController?.refreshPool()
+        }
+    }
 
     var activeShareBatchDirPath by rememberSaveable(album.albumId) { mutableStateOf<String?>(null) }
     LaunchedEffect(activeShareBatchDirPath) {
@@ -597,9 +627,12 @@ private fun AlbumDetailScreen(
             localNodeId = localNodeId,
             motionClipResolver = motionClipResolver,
             isOnline = isOnline,
+            removalController = removalController,
         ) { updateViewer(null) }
+        DeviceRemovalDialogs(removalController)
         return
     }
+    DeviceRemovalDialogs(removalController)
 
     if (showRenameDialog) {
         AlbumNameDialog(
@@ -776,6 +809,7 @@ private fun AlbumDetailScreen(
                 onBackOrCancel = {
                     if (multiSelect.active) {
                         batchJob?.cancel()
+                        removalController?.cancelPendingBeforeSystemSubmit()
                         multiSelect = multiSelect.clear()
                     } else {
                         onBack()
@@ -783,6 +817,7 @@ private fun AlbumDetailScreen(
                 },
                 onCancelMultiSelect = {
                     batchJob?.cancel()
+                    removalController?.cancelPendingBeforeSystemSubmit()
                     multiSelect = multiSelect.clear()
                 },
                 onEnterMultiSelect = { multiSelect = multiSelect.enterEmpty() },
@@ -816,14 +851,20 @@ private fun AlbumDetailScreen(
                 val removableHashes = remember(album, albumItems, multiSelect.selectedHashes, localNodeId, isOnline) {
                     removableHashesInAlbum(album, albumItems, multiSelect.selectedHashes, localNodeId, isOnline)
                 }
+                val removableOnPhoneCount = remember(multiSelect.selectedHashes, cleanupProjection) {
+                    if (multiSelect.selectedHashes.isEmpty()) 0
+                    else cleanupProjection.batchEligibilityForHashes(multiSelect.selectedHashes).eligibleCandidates.size
+                }
                 BatchActionBar(
                     selectedCount = multiSelect.count,
-                    busy = batchBusy,
-                    busyStatus = batchStatus,
+                    busy = batchBusy || removalBusy,
+                    busyStatus = if (removalBusy) BatchBusyStatus.RemovingFromPhone else batchStatus,
                     showAddToAlbum = !perms.isShared,
                     addToAlbumEnabled = isOnline && sharedAlbums.isNotEmpty(),
                     showRemoveFromAlbum = perms.isShared,
                     removeEnabled = removableHashes.isNotEmpty(),
+                    showRemoveFromPhone = removalController != null,
+                    removableOnPhoneCount = removableOnPhoneCount,
                     onSave = {
                         val targets = assets.filter { it.hash in multiSelect.selectedHashes }
                         if (targets.isEmpty() || batchBusy) return@BatchActionBar
@@ -912,7 +953,7 @@ private fun AlbumDetailScreen(
                         if (!batchBusy) showTargetAlbumPicker = true
                     },
                     onRemoveFromAlbum = {
-                        if (removableHashes.isEmpty() || batchBusy) return@BatchActionBar
+                        if (removableHashes.isEmpty() || batchBusy || removalBusy) return@BatchActionBar
                         batchBusy = true
                         batchStatus = BatchBusyStatus.RemovingFromAlbum
                         batchJob = scope.launch {
@@ -935,6 +976,13 @@ private fun AlbumDetailScreen(
                                 batchStatus = null
                             }
                         }
+                    },
+                    onRemoveFromPhone = {
+                        if (batchBusy || removalBusy) return@BatchActionBar
+                        removalController?.requestBatch(
+                            selectedHashes = multiSelect.selectedHashes,
+                            isOnline = isOnline,
+                        )
                     },
                 )
             } else if (batchBusy) {
@@ -1006,6 +1054,11 @@ private fun AlbumDetailScreen(
                                 isMine = localNodeId?.let { asset.srcDevice == it } == true,
                                 selectionActive = multiSelect.active,
                                 selected = selected,
+                                showOnDeviceRemovableBadge = shouldShowOnDeviceRemovableBadge(
+                                    selectionActive = multiSelect.active,
+                                    osSupported = removalController?.isOsSupported == true,
+                                    eligibility = cleanupProjection.eligibilityForHash(asset.hash),
+                                ),
                                 motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                                 onClick = {
                                     if (multiSelect.active) {
@@ -1583,6 +1636,7 @@ internal fun SelectableThumbCell(
     isMine: Boolean,
     selectionActive: Boolean,
     selected: Boolean,
+    showOnDeviceRemovableBadge: Boolean = false,
     refreshGeneration: Int = 0,
     motionClip: MotionClipRef? = null,
     onClick: () -> Unit,
@@ -1638,6 +1692,13 @@ internal fun SelectableThumbCell(
             }
         } else if (shouldShowLiveBadge(asset, motionClip)) {
             LivePhotoGridBadge(Modifier.align(Alignment.BottomStart).padding(6.dp))
+        }
+        if (selectionActive && showOnDeviceRemovableBadge) {
+            OnDeviceRemovableBadge(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(6.dp),
+            )
         }
         if (selectionActive) {
             Box(

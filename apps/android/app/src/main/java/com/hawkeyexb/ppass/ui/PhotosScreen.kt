@@ -1,6 +1,7 @@
 package com.hawkeyexb.ppass.ui
 
 import android.content.Context
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.net.Uri
 import android.text.format.Formatter
@@ -9,6 +10,9 @@ import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -19,18 +23,17 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -42,23 +45,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -87,12 +93,14 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -114,6 +122,9 @@ import com.hawkeyexb.ppass.backup.RegionDecodeSession
 import com.hawkeyexb.ppass.backup.SaveOriginalResult
 import com.hawkeyexb.ppass.backup.SingleShareResult
 import com.hawkeyexb.ppass.backup.VisibleRegionTilePlan
+import com.hawkeyexb.ppass.backup.cleanup.CleanupLocalPool
+import com.hawkeyexb.ppass.backup.cleanup.CleanupProjection
+import com.hawkeyexb.ppass.backup.cleanup.DeviceRemovalController
 import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
 import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
 import com.hawkeyexb.ppass.cache.AppMediaCache
@@ -145,6 +156,7 @@ import com.hawkeyexb.ppass.proto.ThumbSize
 import com.hawkeyexb.ppass.proto.TimelinePage
 import com.hawkeyexb.ppass.proto.TimelineQuery
 import com.hawkeyexb.ppass.transport.DaemonClient
+import com.hawkeyexb.ppass.transport.Pairing
 import com.hawkeyexb.ppass.transport.PeerAddrParts
 import com.hawkeyexb.ppass.transport.VideoRangeReader
 import java.io.File
@@ -465,8 +477,8 @@ internal fun PhotosScreen(
     scopeEmptyHint: String? = null,
     onShowNotice: (String) -> Unit = {},
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
-    /** #1732 M3：月份分组头的内联「释放已备份照片」入口（传该月可见 hash 集）；null 或 API < 30 时不显示。 */
-    onOpenCleanup: ((monthHashes: Set<String>) -> Unit)? = null,
+    client: DaemonClient? = null,
+    pairing: Pairing? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -484,14 +496,36 @@ internal fun PhotosScreen(
 
     var viewer by remember { mutableStateOf<MediaViewerSession?>(null) }
     var filter by remember { mutableStateOf(TimelineFilter.All) }
+    var filterMenuExpanded by remember { mutableStateOf(false) }
     var multiSelect by remember { mutableStateOf(MultiSelectState()) }
     var batchBusy by remember { mutableStateOf(false) }
     var batchStatus by remember { mutableStateOf<BatchBusyStatus?>(null) }
     var batchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var showAlbumPicker by remember { mutableStateOf(false) }
+    val removalController = rememberDeviceRemovalController(
+        client = client,
+        pairing = pairing,
+        onShowNotice = onShowNotice,
+        onRemoved = {
+            multiSelect = multiSelect.clear()
+        },
+    )
+    val cleanupProjection by removalController?.projection?.collectAsState()
+        ?: remember { mutableStateOf(CleanupProjection(CleanupLocalPool.EMPTY, osSupported = false)) }
+    val removalBusy by removalController?.busy?.collectAsState()
+        ?: remember { mutableStateOf(false) }
+    LaunchedEffect(multiSelect.active, viewer != null) {
+        if (multiSelect.active || viewer != null) {
+            removalController?.refreshPool()
+        }
+    }
     val localNodeId = loader?.localNodeIdHex()
     val localGalleryHashes = remember(localRevision, items.size) { localLibrary.knownLocalHashesSnapshot() }
     val shown = filterAssetsBySource(items, filter, localNodeId, localGalleryHashes = localGalleryHashes)
+    val removableSelectedCount = remember(multiSelect.active, multiSelect.selectedHashes, cleanupProjection) {
+        if (!multiSelect.active || multiSelect.selectedHashes.isEmpty()) 0
+        else cleanupProjection.batchEligibilityForHashes(multiSelect.selectedHashes).eligibleCandidates.size
+    }
     val sharedAlbums = remember(holder.albums, localNodeId) {
         partitionAlbums(holder.albums.albums, localNodeId).shared
     }
@@ -534,12 +568,16 @@ internal fun PhotosScreen(
             localNodeId = localNodeId,
             motionClipResolver = motionClipResolver,
             isOnline = connection.isConnected,
+            removalController = removalController,
         ) { updateViewer(null) }
+        DeviceRemovalDialogs(removalController)
         return
     }
+    DeviceRemovalDialogs(removalController)
     if (multiSelect.active) {
         BackHandler {
             batchJob?.cancel()
+            removalController?.cancelPendingBeforeSystemSubmit()
             multiSelect = multiSelect.clear()
         }
     }
@@ -653,6 +691,7 @@ internal fun PhotosScreen(
                 )
                 androidx.compose.material3.TextButton(onClick = {
                     batchJob?.cancel()
+                    removalController?.cancelPendingBeforeSystemSubmit()
                     multiSelect = multiSelect.clear()
                 }) {
                     Text(
@@ -662,48 +701,68 @@ internal fun PhotosScreen(
                     )
                 }
             } else {
-                SingleChoiceSegmentedButtonRow(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(IntrinsicSize.Min)
-                        .zIndex(1f)
-                        .testTag("photos_filter_segmented"),
-                ) {
-                    val segmentColors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = PPColor.Ink,
-                        activeContentColor = PPColor.Paper,
-                        activeBorderColor = PPColor.BorderStrong,
-                        inactiveContainerColor = PPColor.Paper,
-                        inactiveContentColor = PPColor.Ink,
-                        inactiveBorderColor = PPColor.BorderStrong,
-                    )
-                    val filters = listOf(
-                        TimelineFilter.All to R.string.chip_all,
-                        TimelineFilter.LocalOnly to R.string.chip_local,
-                        TimelineFilter.Family to R.string.chip_family,
-                    )
-                    filters.forEachIndexed { index, (item, labelRes) ->
-                        SegmentedButton(
-                            selected = filter == item,
-                            onClick = { filter = item },
-                            shape = SegmentedButtonDefaults.itemShape(index = index, count = filters.size),
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .heightIn(min = 40.dp)
-                                .testTag("photos_filter_${item.name.lowercase()}"),
-                            colors = segmentColors,
-                            icon = {},
-                            label = {
-                                Text(
-                                    text = stringResource(labelRes),
-                                    style = MaterialTheme.typography.labelLarge,
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            },
+                val filters = listOf(
+                    TimelineFilter.All to R.string.chip_all,
+                    TimelineFilter.LocalOnly to R.string.chip_local,
+                    TimelineFilter.Family to R.string.chip_family,
+                )
+                val activeLabelRes = filters.first { it.first == filter }.second
+                Box(modifier = Modifier.zIndex(1f)) {
+                    TextButton(
+                        onClick = { filterMenuExpanded = true },
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .heightIn(min = 40.dp)
+                            .zIndex(1f)
+                            .testTag("photos_filter_dropdown"),
+                    ) {
+                        Text(
+                            text = stringResource(activeLabelRes),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = PPColor.Ink,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        Icon(
+                            imageVector = Icons.Filled.ArrowDropDown,
+                            contentDescription = stringResource(R.string.photos_filter_menu_a11y),
+                            tint = PPColor.Ink60,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = filterMenuExpanded,
+                        onDismissRequest = { filterMenuExpanded = false },
+                        containerColor = PPColor.Paper,
+                    ) {
+                        filters.forEach { (item, labelRes) ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(labelRes),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = PPColor.Ink,
+                                    )
+                                },
+                                trailingIcon = if (filter == item) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Filled.Check,
+                                            contentDescription = null,
+                                            tint = PPColor.Ink,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    filter = item
+                                    filterMenuExpanded = false
+                                },
+                                modifier = Modifier.testTag("photos_filter_${item.name.lowercase()}"),
+                            )
+                        }
                     }
                 }
                 if (shown.isNotEmpty()) {
@@ -785,26 +844,12 @@ internal fun PhotosScreen(
             ) {
                 for ((month, group) in groupByMonth(shown)) {
                     item(key = "hdr-$month", span = { GridItemSpan(3) }) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(0.dp, 16.dp, 0.dp, 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                month,
-                                fontSize = 18.sp, fontFamily = PPFont.Serif,
-                                color = PPColor.Ink,
-                            )
-                            // INV-4: Android 8–10 没有系统回收站，内联入口一律不渲染。
-                            if (onOpenCleanup != null && android.os.Build.VERSION.SDK_INT >= 30) {
-                                CleanupInlineEntry(
-                                    onClick = {
-                                        onOpenCleanup.invoke(group.mapTo(HashSet()) { it.hash })
-                                    },
-                                    labelRes = R.string.cleanup_month_action,
-                                )
-                            }
-                        }
+                        Text(
+                            month,
+                            fontSize = 18.sp, fontFamily = PPFont.Serif,
+                            color = PPColor.Ink,
+                            modifier = Modifier.fillMaxWidth().padding(0.dp, 16.dp, 0.dp, 6.dp),
+                        )
                     }
                     items(group, key = { it.hash }) { asset ->
                         SelectableThumbCell(
@@ -813,6 +858,11 @@ internal fun PhotosScreen(
                             isMine = localNodeId?.let { asset.sourceDeviceOrNull() == it } == true,
                             selectionActive = multiSelect.active,
                             selected = asset.hash in multiSelect.selectedHashes,
+                            showOnDeviceRemovableBadge = shouldShowOnDeviceRemovableBadge(
+                                selectionActive = multiSelect.active,
+                                osSupported = removalController?.isOsSupported == true,
+                                eligibility = cleanupProjection.eligibilityForHash(asset.hash),
+                            ),
                             refreshGeneration = refreshGeneration,
                             motionClip = resolveMotionClip(asset, resolver = motionClipResolver),
                             onClick = {
@@ -851,10 +901,12 @@ internal fun PhotosScreen(
         if (multiSelect.active) {
             BatchActionBar(
                 selectedCount = multiSelect.count,
-                busy = batchBusy,
-                busyStatus = batchStatus,
+                busy = batchBusy || removalBusy,
+                busyStatus = if (removalBusy) BatchBusyStatus.RemovingFromPhone else batchStatus,
                 showAddToAlbum = true,
                 addToAlbumEnabled = connection.isConnected,
+                showRemoveFromPhone = removalController != null,
+                removableOnPhoneCount = removableSelectedCount,
                 onSave = {
                     val targets = shown.filter { it.hash in multiSelect.selectedHashes }
                     if (targets.isEmpty() || batchBusy) return@BatchActionBar
@@ -940,12 +992,19 @@ internal fun PhotosScreen(
                     }
                 },
                 onAddToAlbum = {
-                    if (batchBusy) return@BatchActionBar
+                    if (batchBusy || removalBusy) return@BatchActionBar
                     if (!connection.isConnected) {
                         onShowNotice(context.getString(R.string.albums_offline_write_blocked))
                     } else {
                         showAlbumPicker = true
                     }
+                },
+                onRemoveFromPhone = {
+                    if (batchBusy || removalBusy) return@BatchActionBar
+                    removalController?.requestBatch(
+                        selectedHashes = multiSelect.selectedHashes,
+                        isOnline = connection.isConnected,
+                    )
                 },
             )
         }
@@ -1098,17 +1157,6 @@ private fun VideoBadge(modifier: Modifier = Modifier) {
 
 private enum class ViewerOp { Save, Share }
 
-@Composable
-internal fun attributionText(isMine: Boolean, takenAtSeconds: Long): String {
-    val date = java.text.SimpleDateFormat("MM-dd", java.util.Locale.getDefault())
-        .format(java.util.Date(takenAtSeconds * 1000))
-    return if (isMine) {
-        stringResource(R.string.attribution_mine, date)
-    } else {
-        stringResource(R.string.attribution_family, date)
-    }
-}
-
 // 协议层 AssetMeta.width/height 用 0 表示数据库 NULL，<= 0 即未知尺寸
 internal fun dimensionsText(width: Int, height: Int): String? =
     if (width > 0 && height > 0) "$width×$height" else null
@@ -1122,12 +1170,19 @@ internal fun MediaViewer(
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
     isOnline: Boolean = true,
+    removalController: DeviceRemovalController<IntentSender>? = null,
     onClose: () -> Unit,
 ) {
     val pagerState = rememberPagerState(
         initialPage = session.initialPage,
         pageCount = { session.assets.size },
     )
+    var chromeVisible by rememberSaveable { mutableStateOf(true) }
+    val cleanupProjection by removalController?.projection?.collectAsState()
+        ?: remember { mutableStateOf(CleanupProjection(CleanupLocalPool.EMPTY, osSupported = false)) }
+    val removalBusy by removalController?.busy?.collectAsState()
+        ?: remember { mutableStateOf(false) }
+
     HorizontalPager(
         state = pagerState,
         modifier = Modifier.fillMaxSize(),
@@ -1137,7 +1192,23 @@ internal fun MediaViewer(
         val isMine = localNodeId?.let { asset.sourceDeviceOrNull() == it } == true
         val isActivePage = pagerState.currentPage == page
         if (asset.mediaType.startsWith("video")) {
-            VideoScreen(loader, localMedia, asset, isMine = isMine, onClose = onClose)
+            VideoScreen(
+                loader = loader,
+                localMedia = localMedia,
+                asset = asset,
+                isMine = isMine,
+                onClose = onClose,
+                isActivePage = isActivePage,
+                chromeVisible = chromeVisible,
+                onToggleChrome = { chromeVisible = toggleViewerChrome(chromeVisible) },
+                onEnsureChromeVisible = { chromeVisible = true },
+                cleanupProjection = cleanupProjection,
+                osTrashSupported = removalController?.isOsSupported == true,
+                removalBusy = removalBusy,
+                onRequestRemoveFromPhone = removalController?.let { ctrl ->
+                    { ctrl.requestSingle(asset.hash, isOnline) }
+                },
+            )
         } else {
             val pageMotionClipReader: suspend (MotionClipRef) -> VideoRangeReader? = remember(loader, asset.hash, asset.bytes, openMotionClipReader) {
                 openMotionClipReader ?: { clip ->
@@ -1154,6 +1225,14 @@ internal fun MediaViewer(
                 openMotionClipReader = pageMotionClipReader,
                 loader = loader,
                 isOnline = isOnline,
+                chromeVisible = chromeVisible,
+                onToggleChrome = { chromeVisible = toggleViewerChrome(chromeVisible) },
+                cleanupProjection = cleanupProjection,
+                osTrashSupported = removalController?.isOsSupported == true,
+                removalBusy = removalBusy,
+                onRequestRemoveFromPhone = removalController?.let { ctrl ->
+                    { ctrl.requestSingle(asset.hash, isOnline) }
+                },
                 onClose = onClose,
             )
         }
@@ -1177,6 +1256,12 @@ private fun PhotoViewer(
     openMotionClipReader: (suspend (MotionClipRef) -> VideoRangeReader?)? = null,
     loader: TimelineLoader? = null,
     isOnline: Boolean = true,
+    chromeVisible: Boolean = true,
+    onToggleChrome: () -> Unit = {},
+    cleanupProjection: CleanupProjection = CleanupProjection(CleanupLocalPool.EMPTY, osSupported = false),
+    osTrashSupported: Boolean = false,
+    removalBusy: Boolean = false,
+    onRequestRemoveFromPhone: (() -> Unit)? = null,
     onClose: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1591,21 +1676,42 @@ private fun PhotoViewer(
     androidx.compose.material3.ProvideTextStyle(
         androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
     ) {
-        val chromeSpec = viewerChromeSpecOf(busy = busy)
-        val projection = projectViewerOriginalState(pageState, actionBusy = busy)
+        val actionsDisabled = busy || removalBusy
+        val chromeSpec = viewerChromeSpecOf(busy = actionsDisabled)
+        val projection = projectViewerOriginalState(pageState, actionBusy = actionsDisabled)
+        val eligibility = remember(cleanupProjection, asset.hash) {
+            cleanupProjection.eligibilityForHash(asset.hash)
+        }
+        val onLocalDevice = projection.inSystemGallery || eligibility.isEligible
+        val primaryMenuAction = projectViewerPrimaryMenuAction(
+            onLocalDevice = onLocalDevice,
+            eligibility = eligibility,
+            osSupported = osTrashSupported && onRequestRemoveFromPhone != null,
+        )
+        var menuExpanded by remember { mutableStateOf(false) }
+
         ViewerStageScaffold(
-            stageTopGapDp = 8,
+            chromeVisible = chromeVisible,
             topChrome = {
                 Row(
                     Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = onClose) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(chromeSpec.closeDescriptionRes),
-                            tint = PPColor.Paper,
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = onClose) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(chromeSpec.closeDescriptionRes),
+                                tint = PPColor.Paper,
+                            )
+                        }
+                        Text(
+                            text = viewerCompactDateText(asset.takenAt),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = PPColor.Paper,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("viewer_compact_date"),
                         )
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1616,28 +1722,97 @@ private fun PhotoViewer(
                                     notice = null
                                     liveController.toggle(scope)
                                 },
-                                modifier = Modifier.padding(end = 6.dp),
+                                modifier = Modifier.padding(end = 2.dp),
                             )
                         }
-                        dimensionsText(asset.width, asset.height)?.let {
-                            Text(
-                                it, fontSize = 14.sp,
-                                color = PPColor.PaperDim, modifier = Modifier.padding(10.dp),
+                        if (actionsDisabled) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp).padding(end = 4.dp),
+                                strokeWidth = 2.dp,
+                                color = PPColor.Paper,
                             )
+                        }
+                        Box {
+                            IconButton(
+                                onClick = { menuExpanded = true },
+                                enabled = chromeSpec.actionsEnabled,
+                                modifier = Modifier.testTag("viewer_more_menu_btn"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.MoreVert,
+                                    contentDescription = stringResource(R.string.source_more_actions),
+                                    tint = PPColor.Paper,
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = menuExpanded,
+                                onDismissRequest = { menuExpanded = false },
+                                containerColor = PPColor.Paper,
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = stringResource(R.string.share),
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = PPColor.Ink,
+                                        )
+                                    },
+                                    enabled = chromeSpec.actionsEnabled,
+                                    onClick = {
+                                        menuExpanded = false
+                                        runAssetAction(ViewerOp.Share)
+                                    },
+                                    modifier = Modifier.testTag("viewer_menu_share"),
+                                )
+                                when (primaryMenuAction) {
+                                    ViewerPrimaryMenuAction.SaveToGallery -> {
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = stringResource(R.string.save_to_gallery),
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = PPColor.Ink,
+                                                )
+                                            },
+                                            enabled = chromeSpec.actionsEnabled,
+                                            onClick = {
+                                                menuExpanded = false
+                                                runAssetAction(ViewerOp.Save)
+                                            },
+                                            modifier = Modifier.testTag("viewer_menu_save"),
+                                        )
+                                    }
+                                    is ViewerPrimaryMenuAction.RemoveFromPhone -> {
+                                        val removeLabel = if (primaryMenuAction.releasableBytes > 0L) {
+                                            stringResource(
+                                                R.string.viewer_remove_from_phone_size,
+                                                Formatter.formatShortFileSize(context, primaryMenuAction.releasableBytes),
+                                            )
+                                        } else {
+                                            stringResource(R.string.viewer_remove_from_phone_plain)
+                                        }
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = removeLabel,
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    color = PPColor.Act,
+                                                )
+                                            },
+                                            enabled = chromeSpec.actionsEnabled,
+                                            onClick = {
+                                                menuExpanded = false
+                                                onRequestRemoveFromPhone?.invoke()
+                                            },
+                                            modifier = Modifier.testTag("viewer_menu_remove_phone"),
+                                        )
+                                    }
+                                    ViewerPrimaryMenuAction.None -> Unit
+                                }
+                            }
                         }
                     }
                 }
-                Text(
-                    attributionText(isMine, asset.takenAt),
-                    fontSize = 13.sp, color = PPColor.PaperDim,
-                    modifier = Modifier.padding(horizontal = 10.dp),
-                )
-                ViewerDetailMetaRow(
-                    asset = asset,
-                    isMine = isMine,
-                    onLocalDevice = projection.inSystemGallery,
-                    overrideInSystemGallery = projection.inSystemGallery,
-                )
             },
             stage = {
                 val b = if (isActivePage) (baseOriginalBmp ?: bmp) else bmp
@@ -1657,10 +1832,12 @@ private fun PhotoViewer(
                                 .then(pullToDismissModifier)
                                 .zoomable(
                                     state = zoomableState,
-                                    onClick = if (livePhase != LivePhotoPhase.Still) {
-                                        { liveController.stop() }
-                                    } else {
-                                        null
+                                    onClick = {
+                                        if (livePhase != LivePhotoPhase.Still) {
+                                            liveController.stop()
+                                        } else {
+                                            onToggleChrome()
+                                        }
                                     },
                                     onLongClick = if (resolvedClip != null) {
                                         {
@@ -1718,65 +1895,39 @@ private fun PhotoViewer(
                     } else {
                         Text(
                             stringResource(if (previewMissing) R.string.preview_unavailable else R.string.photos_loading),
-                            color = PPColor.PaperDim, fontSize = 16.sp,
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = PPColor.PaperDim,
+                            modifier = Modifier.clickable(onClick = onToggleChrome),
                         )
                     }
                 }
             },
             bottomChrome = {
+                val showCompactOriginal = coordinator != null && projection.showViewOriginalButton
+                val statusNotice = projection.statusNoticeRes
+                    ?.takeUnless { showCompactOriginal && projection.isLoadingOriginal }
+                    ?.let { stringResource(it) }
                 val activeNotice = notice
                     ?: liveNoticeRes?.let { stringResource(it) }
-                    ?: projection.statusNoticeRes?.let { stringResource(it) }
+                    ?: statusNotice
                 activeNotice?.let { ViewerNoticeText(it) }
-                if (projection.showViewOriginalButton) {
-                    val viewLabel = when {
-                        projection.isLoadingOriginal -> stringResource(R.string.viewer_loading_original)
-                        asset.bytes > 0L -> stringResource(
-                            viewOriginalButtonTextRes(hasKnownBytes = true),
-                            Formatter.formatShortFileSize(context, asset.bytes),
-                        )
-                        else -> stringResource(viewOriginalButtonTextRes(hasKnownBytes = false))
-                    }
-                    OutlinedButton(
-                        onClick = { runViewOriginal() },
-                        enabled = projection.viewOriginalEnabled,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp)
-                            .heightIn(min = 40.dp)
-                            .testTag("viewer_btn_view_original"),
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(1.dp, PPColor.PaperDim.copy(alpha = 0.55f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = PPColor.Paper,
-                            disabledContentColor = PPColor.PaperDim,
-                        ),
-                    ) {
-                        Text(
-                            text = viewLabel,
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = LocalContentColor.current,
-                        )
-                    }
-                }
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    ViewerAction(
-                        label = stringResource(R.string.save_to_gallery),
-                        enabled = chromeSpec.actionsEnabled,
-                        onClick = { runAssetAction(ViewerOp.Save) },
-                        modifier = Modifier.weight(1f),
-                    )
-                    ViewerAction(
-                        label = stringResource(R.string.share),
-                        enabled = chromeSpec.actionsEnabled,
-                        onClick = { runAssetAction(ViewerOp.Share) },
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+                ViewerCompactBottomInfoBar(
+                    asset = asset,
+                    isMine = isMine,
+                    onLocalDevice = onLocalDevice,
+                    releasableBytes = eligibility.releasableBytes,
+                    showCompactOriginal = showCompactOriginal,
+                    isLoadingOriginal = projection.isLoadingOriginal,
+                    originalEnabled = projection.viewOriginalEnabled,
+                    isOnline = isOnline,
+                    onViewOriginal = {
+                        if (!isOnline && !projection.isLoadingOriginal) {
+                            notice = context.getString(R.string.viewer_original_computer_offline)
+                        } else {
+                            runViewOriginal()
+                        }
+                    },
+                )
             },
         )
     }
@@ -1865,61 +2016,120 @@ private fun PhotosGuideCard(
     }
 }
 
+internal const val VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP = 40
+internal const val VIEWER_COMPACT_ORIGINAL_BUTTON_HEIGHT_DP = 28
+
 @Composable
-internal fun ViewerDetailMetaRow(
+internal fun ViewerCompactBottomInfoBar(
     asset: AssetMeta,
     isMine: Boolean,
     onLocalDevice: Boolean,
-    overrideInSystemGallery: Boolean? = null,
+    releasableBytes: Long = 0L,
+    showCompactOriginal: Boolean = false,
+    isLoadingOriginal: Boolean = false,
+    originalEnabled: Boolean = true,
+    isOnline: Boolean = true,
+    onViewOriginal: () -> Unit = {},
 ) {
     val context = LocalContext.current
-    val localLibrary = remember(context) { AppOriginalServices.localLibrary(context) }
-    val localRevision by localLibrary.revisions.collectAsState()
-    @Suppress("ProduceStateDoesNotAssignValue")
-    val resolvedLocal by produceState(initialValue = onLocalDevice, asset.hash, localRevision, overrideInSystemGallery) {
-        if (overrideInSystemGallery != null) {
-            value = overrideInSystemGallery
-        } else {
-            value = localLibrary.resolveValidLocalOriginal(asset) != null
-        }
-    }
-    val onLocal = overrideInSystemGallery ?: resolvedLocal
     val thisDeviceLabel = stringResource(R.string.detail_source_this_device)
     val otherDeviceLabel = stringResource(R.string.detail_source_other_device)
-    val info = remember(asset, isMine, onLocal, thisDeviceLabel, otherDeviceLabel) {
-        assetDetailInfoOf(
+    val onPhonePlain = stringResource(R.string.viewer_status_saved_on_phone_plain)
+    val notOnPhone = stringResource(R.string.viewer_status_saved_not_on_phone)
+    val infoLine = remember(
+        asset,
+        isMine,
+        onLocalDevice,
+        releasableBytes,
+        thisDeviceLabel,
+        otherDeviceLabel,
+        onPhonePlain,
+        notOnPhone,
+    ) {
+        buildViewerBottomInfoText(
             asset = asset,
             isMine = isMine,
-            onLocalDevice = onLocal,
+            onLocalDevice = onLocalDevice,
+            releasableBytes = releasableBytes,
             thisDeviceLabel = thisDeviceLabel,
             otherDeviceLabel = otherDeviceLabel,
+            formatBytes = { bytes -> Formatter.formatShortFileSize(context, bytes) },
+            formatOnPhone = { size -> context.getString(R.string.viewer_status_saved_on_phone, size) },
+            onPhonePlain = onPhonePlain,
+            notOnPhone = notOnPhone,
+            formatMoreSources = { count -> context.getString(R.string.detail_sources_more, count) },
         )
     }
-    val presenceLabel = stringResource(
-        when (info.presence) {
-            AssetPresenceState.LocalOnly -> R.string.detail_presence_local_only
-            AssetPresenceState.LocalAndDesktop -> R.string.detail_presence_local_and_desktop
-            AssetPresenceState.DesktopOnly -> R.string.detail_presence_desktop_only
-        },
-    )
-    val sourcesJoined = buildString {
-        append(info.backupSources.joinToString("、"))
-        if (info.extraSourceCount > 0) {
-            if (isNotEmpty()) append(" ")
-            append(stringResource(R.string.detail_sources_more, info.extraSourceCount))
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP.dp)
+            .testTag("viewer_bottom_info_bar"),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = infoLine,
+            style = MaterialTheme.typography.bodySmall,
+            color = PPColor.PaperDim,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .weight(1f)
+                .testTag("viewer_bottom_info_text"),
+        )
+        AnimatedVisibility(
+            visible = showCompactOriginal,
+            enter = fadeIn(),
+            exit = fadeOut(),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(10.dp))
+                val a11yLabel = when {
+                    isLoadingOriginal -> stringResource(R.string.viewer_loading_original)
+                    asset.bytes > 0L -> stringResource(
+                        viewOriginalButtonTextRes(hasKnownBytes = true),
+                        Formatter.formatShortFileSize(context, asset.bytes),
+                    )
+                    else -> stringResource(viewOriginalButtonTextRes(hasKnownBytes = false))
+                }
+                CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+                    Surface(
+                        onClick = onViewOriginal,
+                        enabled = originalEnabled,
+                        shape = RoundedCornerShape(999.dp),
+                        color = PPColor.Paper.copy(alpha = if (isOnline || isLoadingOriginal) 0.18f else 0.10f),
+                        border = BorderStroke(1.dp, PPColor.Paper.copy(alpha = 0.28f)),
+                        modifier = Modifier
+                            .height(VIEWER_COMPACT_ORIGINAL_BUTTON_HEIGHT_DP.dp)
+                            .testTag("viewer_btn_view_original")
+                            .semantics { contentDescription = a11yLabel },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (isLoadingOriginal) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = PPColor.Paper,
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.viewer_original_compact),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isOnline || isLoadingOriginal) PPColor.Paper else PPColor.PaperDim,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
-    val line = if (sourcesJoined.isNotEmpty()) {
-        "$presenceLabel · ${stringResource(R.string.detail_sources_label, sourcesJoined)}"
-    } else {
-        presenceLabel
-    }
-    Text(
-        text = line,
-        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
-        color = PPColor.PaperDim,
-        modifier = Modifier.padding(horizontal = 10.dp, vertical = 2.dp),
-    )
 }
 
 @Composable
