@@ -81,6 +81,10 @@
    drafting flow: [`docs/release-notes-rules.md`](release-notes-rules.md).
    A formal tag whose platform version went up without a notes file gets a
    `::warning::` in `create-draft` (not blocking).
+2c. **Doc sync**: verify that user-visible features added in this release are
+   synced to `README.md`, `README.zh.md`, and `site/src/pages/llms.txt.ts`
+   (`What it does` and related sections) so users, search engines, and AI
+   agents do not see an outdated capability list.
 3. **PR** → merge to main (main must be green: PR Checks).
 4. **Release (#1349 — the only entry)**: run the Release workflow by hand
    (Actions → Release → Run workflow, `tag` = the new tag name, `release` = true, on `main`;
@@ -139,7 +143,7 @@
    > `true`, `author` is `github-actions[bot]`, and all expected platform assets
    > are attached; right after publishing, verify
    > `releases/latest/download/manifest-*.json` does not return 404.
-   Two checks:
+   Three checks:
    - **the body must open with this version's user-visible changelog**;
      signing status / SHA-256 / asset list belong in later sections (§3.5).
      Since `#773` the workflow does this itself: on a formal tag the draft
@@ -149,6 +153,7 @@
      warns — check the body opens with it before publishing
    - the signing status + asset list + E2E live scenarios result (if the
      tag ran one) are consistent with the commit you tagged
+   - user-visible features added in this release are synced to `README.md` / `README.zh.md` / `site/src/pages/llms.txt.ts`
    > Local `gh` is used by `just start`, `just done`, `just triage`, and `just release-scope`.
    > `gh` inside `.github/workflows/` runs on the runner with `GITHUB_TOKEN`.
 
@@ -457,6 +462,7 @@ workflows, each gated on its own `paths` (pure docs/cards commits → zero CI):
    验收人审过合入才算数。规则、CI lint 与起草流程见
    [`docs/release-notes-rules.md`](release-notes-rules.md)。正式 tag 某端版本号涨了
    却没有说明文件 ⇒ `create-draft` 告警（不阻断）。
+2c. **文档同步**：确认本版新增的用户可见功能已同步进 `README.md`、`README.zh.md` 的功能说明以及官网 `site/src/pages/llms.txt.ts`（`What it does` 等段落），避免外部用户与搜索引擎/AI 读取到过时能力清单。
 3. **PR** → 合入 main（main 必须绿：PR Checks）。
 4. **发版（#1349，唯一入口）**：手动触发 Release workflow（Actions → Release → Run workflow，
    `tag` 填新 tag 名，`release` 勾上，在 `main` 上触发；test 版用 `just release-test <端...>`，
@@ -495,13 +501,14 @@ workflows, each gated on its own `paths` (pure docs/cards commits → zero CI):
    > `gh release view <tag> --json assets,isDraft,author`，确认 `isDraft` 为 `true`、
    > `author` 为 `github-actions[bot]` 且平台资产齐全；发布后立刻核对
    > `releases/latest/download/manifest-*.json` 不返回 404。
-   两项核对：
+   三项核对：
    - **正文必须以本版本的用户可见 changelog 开头**；签名状态 / SHA-256 / 资产清单
      放后面的段落。#773 起由流水线自动完成：正式 tag 的草稿正文以
      `## 本版更新（<批次号>）` + CHANGELOG `[<批次号>]` 小节全文开头
      （`tools/release/changelog-section.sh`），构建台账在后；test tag 不变。
      CHANGELOG 缺这一节时只告警——发布前看一眼正文开头
    - 签名状态 + 资产清单 + e2e 结果（若本次 tag 跑了）与你打的那个 commit 一致
+   - 本版新增的用户可见功能已同步进 `README.md` / `README.zh.md` / `site/src/pages/llms.txt.ts`
    > 更新清单的说明**不取自 release 正文**（UPD-03 #580 起），#741 起取自第 2b 步的
    > 手写说明文件；正文仍以用户可见 changelog 开头，是给在网页上看 Release 的人读的。
    > 所有生成清单的路径同一口径（#740）：手动补跑的 `repair-manifests.yml` 同样用

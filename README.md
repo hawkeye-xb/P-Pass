@@ -8,6 +8,18 @@ Photo backup for families: iPhone and Android phones back up automatically to a 
 
 ![P-Pass overview: phone auto-backup, home computer desktop app, and plain original folders](docs/images/overview-triptych.png)
 
+## Features
+
+- **Automatic and selective backup**: Photos and videos from your phones are end-to-end encrypted and sent straight to your computer at home; back up by album, by folder, or from a chosen start date, or pick a few photos to send anytime without granting full photo library access.
+- **Original files, no extra storage overhead**: Every photo and video is saved as a plain original file in a normal folder on your computer—never compressed, with no cloud copies—and deleting photos from your phone never deletes backups on your computer.
+- **Shared family albums and per-device filtering**: Filter the timeline by source device, or create and manage shared family albums where deleting an album removes only the references and never the original files.
+- **Live Photos and Motion Photos**: Apple Live Photos and Android Motion Photos are automatically paired and folded with a `LIVE` badge, play directly in place, and save back to your phone's library in their native format; iPhone supports instant upload for new shots and Wi-Fi-only backfill for older ones.
+- **High-res viewer and on-demand video streaming**: Desktop includes a full-screen viewer with 1440px previews, HEIC/RAW support, zoom/pan, and quick reveal in your file manager; both computer and phones stream videos on demand without taking up extra disk space.
+- **Offline mobile browsing and batch save-back**: Phones keep a local offline index and bounded cache so you can browse your backed-up library and albums even when your computer is offline, and batch-save or share multiple items back to your phone.
+- **Cross-platform background continuation**: Android backs up automatically in the background on Wi-Fi; iPhone supports overnight continuation when plugged in on Wi-Fi, and iOS 26+ keeps hand-picked transfers running in the background with progress on the Dynamic Island and lock screen.
+- **External drives and full-library relocation**: Store your photo library on an external drive (safe to eject anytime when idle, with automatic pause on disconnect to protect the index), or relocate the entire library to another folder or drive from desktop without re-pairing phones.
+- **Bilingual interface**: Switch between Follow System, 中文, and English at any time on both desktop and mobile.
+
 ## Download
 
 | Platform | Package / Channel | Notes |
@@ -43,7 +55,7 @@ Open **P-Pass** on your computer and step through the wizard:
 2. Open P-Pass on your phone and scan the QR code shown on your computer. Your phone displays a 6-digit confirmation code; type that code on the computer and click **Allow**.
 3. Choose which albums (and whether to start from today or include older photos) to back up.
    - **Android**: backups run whenever P-Pass is open. Turn on background backup from the card on the home screen to back up automatically on Wi-Fi when battery is not low.
-   - **iPhone**: backups run while P-Pass is open; background continuation after leaving the app is scheduled by iOS.
+   - **iPhone**: backups run while P-Pass is open; with **Send in the background** enabled, iOS can resume transfers overnight when plugged in on Wi-Fi, and iOS 26+ keeps hand-picked transfers running in the background with progress on the Dynamic Island and lock screen.
 4. Open the app on any paired device to browse the shared family photo timeline.
 
 <img src="docs/images/mobile-timeline.png" alt="Mobile photo timeline view" width="320" />
