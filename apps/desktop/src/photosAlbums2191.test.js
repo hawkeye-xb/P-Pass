@@ -103,7 +103,7 @@ const PHOTOS = [
   { hash: h3, media_type: "photo", taken_at: 1_700_000_100, src_device: devB },
 ];
 
-function setupDesktop({ initialAlbums = null, initialItems = null } = {}) {
+function setupDesktop({ initialAlbums = null, initialItems = null, pairedDevices = 2 } = {}) {
   let rev = 1;
   let nextId = 1;
   const albumMap = new Map(
@@ -133,13 +133,17 @@ function setupDesktop({ initialAlbums = null, initialItems = null } = {}) {
           library_dir: "/Users/demo/secret-library-path",
           photo_count: PHOTOS.length,
           photo_sources: 9,
+          paired_devices: pairedDevices,
         };
       case "daemon_devices_list":
         return {
-          devices: [
-            { node_id: devA, name: "小米手机" },
-            { node_id: devB, name: "备用 iPhone" },
-          ],
+          devices:
+            pairedDevices === 0
+              ? []
+              : [
+                  { node_id: devA, name: "小米手机", removal: "none" },
+                  { node_id: devB, name: "备用 iPhone", removal: "none" },
+                ],
         };
       case "daemon_timeline_page": {
         const list = p?.device_id ? PHOTOS.filter((x) => x.src_device === p.device_id) : PHOTOS;
@@ -674,5 +678,107 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
     // 3. 点击返回按钮正常回到相册列表页
     await fireEvent.click(backBtn);
     expect(await screen.findByTestId("albums-header")).toBeTruthy();
+  });
+
+  const expectSecondaryButton = (btn) => {
+    const cls = tokensOf(btn);
+    expect(cls.has("bg-primary")).toBe(false);
+    expect(cls.has("text-primary-foreground")).toBe(false);
+    expect(cls.has("bg-transparent")).toBe(true);
+    expect(cls.has("border-border-strong")).toBe(true);
+  };
+
+  const expectPrimaryButton = (btn) => {
+    const cls = tokensOf(btn);
+    expect(cls.has("bg-primary")).toBe(true);
+    expect(cls.has("text-primary-foreground")).toBe(true);
+    expect(cls.has("border-border-strong")).toBe(false);
+  };
+
+  // #2386 INV-1 反证说明：
+  // 1) 若相册列表顶栏「新建相册」仍使用 variant="primary"（含 bg-primary），本条断言立即判红；
+  // 2) 若非空公共相册详情顶栏「添加照片」仍使用 variant="primary"（含 bg-primary），本条断言立即判红；
+  // 3) 若总览页右上角「添加设备」偏离 secondary，本条断言立即判红。
+  it("#2386 INV-1: 各页顶栏常驻添加/新建按钮统一为 secondary（总览添加设备、相册列表新建相册、非空公共相册详情添加照片）", async () => {
+    location.hash = "#/overview";
+    setupDesktop({ pairedDevices: 2 });
+
+    // 1. 总览页（有已配对设备）：右上角「+ 添加设备」为 secondary
+    const overviewAddDeviceBtn = await screen.findByRole("button", { name: "添加设备" });
+    expectSecondaryButton(overviewAddDeviceBtn);
+
+    // 2. 相册列表页：顶栏「+ 新建相册」为 secondary，顶栏无墨黑 primary 按钮
+    const nav = document.querySelector("aside.sidebar nav");
+    await fireEvent.click(within(nav).getByRole("button", { name: "相册" }));
+    const albumsHeader = await screen.findByTestId("albums-header");
+    const newAlbumBtn = within(albumsHeader).getByRole("button", { name: "新建相册" });
+    expectSecondaryButton(newAlbumBtn);
+    expect(
+      [...albumsHeader.querySelectorAll("button")].filter((b) => tokensOf(b).has("bg-primary")),
+    ).toHaveLength(0);
+
+    // 3. 非空公共相册详情页：顶栏「+ 添加照片」为 secondary，顶栏无墨黑 primary 按钮
+    await fireEvent.click(await screen.findByRole("button", { name: /^周末出游/ }));
+    await screen.findByTestId("album-photo-wall");
+    const detailActions = screen.getByTestId("album-detail-actions");
+    const topbarAddPhotosBtn = within(detailActions).getByRole("button", { name: "添加照片" });
+    expectSecondaryButton(topbarAddPhotosBtn);
+    expect(
+      [...detailActions.querySelectorAll("button")].filter((b) => tokensOf(b).has("bg-primary")),
+    ).toHaveLength(0);
+  });
+
+  // #2386 INV-2 反证说明：
+  // 1) 若空公共相册页内「添加照片」引导仍停留在 secondary，或顶栏同时渲染 primary 导致双主按钮，本条判红；
+  // 2) 若无设备总览的「显示配对二维码」降级为 secondary，本条判红；
+  // 3) 若新建相册弹窗「创建」或添加照片弹窗「添加 N 张」最终确认按钮失去 primary 样式，本条判红。
+  it("#2386 INV-2: 仅空态主引导与弹窗最终确认提交使用墨黑 primary（无设备总览、空公共相册、新建与加图弹窗）", async () => {
+    location.hash = "#/overview";
+    setupDesktop({ pairedDevices: 0 });
+
+    // 1. 无设备总览：空态主引导「显示配对二维码」保持 primary
+    const emptyOverviewCard = await screen.findByTestId("overview-empty-add");
+    const generateQrBtn = within(emptyOverviewCard).getByRole("button", { name: "显示配对二维码" });
+    expectPrimaryButton(generateQrBtn);
+
+    // 2. 切到相册页打开新建相册弹窗：确认按钮「创建」保持 primary，取消保持 secondary
+    const nav = document.querySelector("aside.sidebar nav");
+    await fireEvent.click(within(nav).getByRole("button", { name: "相册" }));
+    const albumsHeader = await screen.findByTestId("albums-header");
+    await fireEvent.click(within(albumsHeader).getByRole("button", { name: "新建相册" }));
+    const createDlg = await screen.findByRole("dialog", { name: "新建相册" });
+    expectSecondaryButton(within(createDlg).getByRole("button", { name: "取消" }));
+    const createSubmitBtn = within(createDlg).getByRole("button", { name: "创建" });
+    expectPrimaryButton(createSubmitBtn);
+
+    // 提交新建后自动进入空公共相册详情页
+    await fireEvent.input(within(createDlg).getByLabelText("相册名称"), { target: { value: "春游" } });
+    await fireEvent.click(createSubmitBtn);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "新建相册" })).toBeNull());
+    expect(await screen.findByRole("heading", { name: "春游" })).toBeTruthy();
+
+    // 3. 空公共相册页：空态引导「添加照片」为 primary，且是空相册页内唯一 primary 按钮（顶栏添加照片保持 secondary）
+    const emptyAddBtn = await screen.findByTestId("album-empty-add-photos");
+    expectPrimaryButton(emptyAddBtn);
+    const detailActions = screen.getByTestId("album-detail-actions");
+    const topbarAddBtn = within(detailActions).getByRole("button", { name: "添加照片" });
+    expectSecondaryButton(topbarAddBtn);
+    const pageAlbums = screen.getByTestId("page-albums");
+    const primaryButtonsInEmptyAlbum = [...pageAlbums.querySelectorAll("button")].filter((b) =>
+      tokensOf(b).has("bg-primary"),
+    );
+    expect(primaryButtonsInEmptyAlbum).toEqual([emptyAddBtn]);
+
+    // 4. 添加照片选图弹窗：取消保持 secondary，最终提交按钮（「添加照片」/「添加 2 张」）保持 primary
+    await fireEvent.click(emptyAddBtn);
+    const picker = await screen.findByRole("dialog", { name: "添加照片到「春游」" });
+    expectSecondaryButton(within(picker).getByRole("button", { name: "取消" }));
+    expectPrimaryButton(within(picker).getByRole("button", { name: "添加照片" }));
+
+    const pickerTiles = await within(picker).findAllByRole("button", { name: /^查看大图/ });
+    await fireEvent.click(pickerTiles[0]);
+    await fireEvent.click(pickerTiles[1]);
+    const pickerConfirmBtn = within(picker).getByRole("button", { name: "添加 2 张" });
+    expectPrimaryButton(pickerConfirmBtn);
   });
 });
