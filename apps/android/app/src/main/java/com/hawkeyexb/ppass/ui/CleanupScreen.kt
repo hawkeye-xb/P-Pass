@@ -1,4 +1,4 @@
-// #1732 / M3 PR-3：手机端安全释放空间界面（纯状态投影；系统确认框经 ActivityResult 拉起）。
+// #1732 / #2367：手机端安全释放空间界面（L4 薄 UI 投影，暖纸大数字设计语言；系统确认框经 ActivityResult 拉起）。
 package com.hawkeyexb.ppass.ui
 
 import android.app.Activity
@@ -30,9 +30,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.AlertDialog
@@ -40,6 +43,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -50,6 +54,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -60,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -81,15 +87,19 @@ import com.hawkeyexb.ppass.backup.cleanup.CleanupFilter
 import com.hawkeyexb.ppass.backup.cleanup.CleanupRetention
 import com.hawkeyexb.ppass.backup.cleanup.CleanupService
 import com.hawkeyexb.ppass.backup.cleanup.CleanupUiState
+import com.hawkeyexb.ppass.backup.cleanup.observeMediaStoreChanges
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
 import com.hawkeyexb.ppass.transport.DaemonClient
 import com.hawkeyexb.ppass.transport.Pairing
-import kotlinx.coroutines.launch
+
+/** 主按钮统一使用 P-Pass 墨黑主色（PPColor.Ink），绝不使用报错红（PPColor.Act）。 */
+internal val CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR: Color = PPColor.Ink
+internal val CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR: Color = PPColor.Paper
 
 /**
- * 释放空间路由：负责构造服务/控制器，并把系统回收站 `IntentSender` 交给
- * `StartIntentSenderForResult`；界面本身只读 [CleanupUiState]。
+ * 释放空间路由：负责构造服务/控制器，监听系统图库变更触发增量刷新，并把系统回收站 `IntentSender`
+ * 交给 `StartIntentSenderForResult`；界面本身只做纯状态投影。
  */
 @Composable
 internal fun CleanupRoute(
@@ -114,6 +124,12 @@ internal fun CleanupRoute(
     }
     val controller = remember(service, filter) { CleanupController(service, scope, filter) }
     LaunchedEffect(controller) { controller.load() }
+    DisposableEffect(appContext, controller) {
+        val observer = observeMediaStoreChanges(appContext) {
+            controller.refreshPoolSilently()
+        }
+        onDispose { observer.close() }
+    }
 
     val state by controller.state.collectAsState()
     val pending by controller.pendingLaunch.collectAsState()
@@ -132,37 +148,59 @@ internal fun CleanupRoute(
         if (state is CleanupUiState.Done) onReleased()
     }
 
-    BackHandler {
-        controller.cancelWork()
-        onClose()
+    var showingReviewList by remember { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        if (state !is CleanupUiState.Preview) {
+            showingReviewList = false
+        }
     }
-    CleanupScreen(
-        state = state,
-        loader = loader,
-        onClose = {
+
+    BackHandler {
+        if (showingReviewList) {
+            showingReviewList = false
+        } else {
             controller.cancelWork()
             onClose()
-        },
-        onRetry = controller::load,
-        onRetention = controller::setRetention,
-        onToggleFavorites = controller::setProtectFavorites,
-        onToggleCandidate = controller::toggleSelection,
-        onStartRelease = controller::startRelease,
-        onConfirmPartial = controller::confirmPartial,
-        onDismissPartial = controller::dismissPartial,
-    )
+        }
+    }
+
+    val preview = state as? CleanupUiState.Preview
+    if (showingReviewList && preview != null) {
+        CleanupReviewListScreen(
+            state = preview,
+            loader = loader,
+            onBack = { showingReviewList = false },
+            onToggleCandidate = controller::toggleSelection,
+            onSelectAll = controller::selectAll,
+            onDeselectAll = controller::deselectAll,
+        )
+    } else {
+        CleanupScreen(
+            state = state,
+            onClose = {
+                controller.cancelWork()
+                onClose()
+            },
+            onRetry = controller::load,
+            onRetention = controller::setRetention,
+            onToggleFavorites = controller::setProtectFavorites,
+            onOpenReviewList = { showingReviewList = true },
+            onStartRelease = controller::startRelease,
+            onConfirmPartial = controller::confirmPartial,
+            onDismissPartial = controller::dismissPartial,
+        )
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CleanupScreen(
     state: CleanupUiState,
-    loader: TimelineLoader?,
     onClose: () -> Unit,
     onRetry: () -> Unit,
     onRetention: (CleanupRetention) -> Unit,
     onToggleFavorites: (Boolean) -> Unit,
-    onToggleCandidate: (Long) -> Unit,
+    onOpenReviewList: () -> Unit,
     onStartRelease: () -> Unit,
     onConfirmPartial: () -> Unit,
     onDismissPartial: () -> Unit,
@@ -209,18 +247,35 @@ internal fun CleanupScreen(
 
                 is CleanupUiState.Failed -> CleanupFailed(state, onRetry, onClose)
 
-                is CleanupUiState.Empty -> CleanupEmpty(
-                    state = state,
+                is CleanupUiState.Empty -> CleanupOverview(
+                    retention = state.retention,
+                    protectFavorites = state.protectFavorites,
+                    eligibleCount = 0,
+                    selectedCount = 0,
+                    selectedBytes = 0L,
+                    protectedCount = state.protectedByAge + state.protectedByFavorite,
+                    verifying = false,
+                    verifyDone = 0,
+                    verifyTotal = 0,
                     onRetention = onRetention,
                     onToggleFavorites = onToggleFavorites,
+                    onOpenReviewList = onOpenReviewList,
+                    onStartRelease = onStartRelease,
                 )
 
-                is CleanupUiState.Preview -> CleanupPreview(
-                    state = state,
-                    loader = loader,
+                is CleanupUiState.Preview -> CleanupOverview(
+                    retention = state.retention,
+                    protectFavorites = state.protectFavorites,
+                    eligibleCount = state.all.size,
+                    selectedCount = state.selected.size,
+                    selectedBytes = state.selectedBytes,
+                    protectedCount = state.protectedByAge + state.protectedByFavorite,
+                    verifying = state.verifying,
+                    verifyDone = state.verifyDone,
+                    verifyTotal = state.verifyTotal,
                     onRetention = onRetention,
                     onToggleFavorites = onToggleFavorites,
-                    onToggleCandidate = onToggleCandidate,
+                    onOpenReviewList = onOpenReviewList,
                     onStartRelease = onStartRelease,
                 )
 
@@ -240,12 +295,12 @@ internal fun CleanupScreen(
                     },
                     confirmButton = {
                         TextButton(onClick = onConfirmPartial, modifier = Modifier.testTag("cleanup_partial_confirm")) {
-                            Text(stringResource(R.string.cleanup_partial_confirm), color = PPColor.Act)
+                            Text(stringResource(R.string.cleanup_partial_confirm), color = PPColor.Ink)
                         }
                     },
                     dismissButton = {
                         TextButton(onClick = onDismissPartial) {
-                            Text(stringResource(R.string.cancel), color = PPColor.Ink)
+                            Text(stringResource(R.string.cancel), color = PPColor.Ink60)
                         }
                     },
                 )
@@ -253,6 +308,354 @@ internal fun CleanupScreen(
                 is CleanupUiState.Releasing -> CleanupReleasing(state)
 
                 is CleanupUiState.Done -> CleanupDone(state, onClose)
+            }
+        }
+    }
+}
+
+/** 二级可点入待释放照片清单（保留逐张取消勾选与全选/全不选，返回主页后大数字与底部按钮 0ms 更新）。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun CleanupReviewListScreen(
+    state: CleanupUiState.Preview,
+    loader: TimelineLoader?,
+    onBack: () -> Unit,
+    onToggleCandidate: (Long) -> Unit,
+    onSelectAll: () -> Unit,
+    onDeselectAll: () -> Unit,
+) {
+    val context = LocalContext.current
+    val localMedia = rememberLocalSourceLoader(loader, context)
+    val allSelected = state.all.isNotEmpty() && state.selected.size == state.all.size
+    Scaffold(
+        containerColor = PPColor.Paper,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Text(
+                        text = stringResource(R.string.cleanup_review_list_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                },
+                navigationIcon = {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("cleanup_review_back")) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.back),
+                            tint = PPColor.Ink,
+                        )
+                    }
+                },
+                actions = {
+                    TextButton(
+                        onClick = { if (allSelected) onDeselectAll() else onSelectAll() },
+                        enabled = !state.verifying,
+                        modifier = Modifier.testTag("cleanup_review_toggle_all"),
+                    ) {
+                        Text(
+                            text = stringResource(
+                                if (allSelected) R.string.cleanup_deselect_all else R.string.cleanup_select_all,
+                            ),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = PPColor.Ink,
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = PPColor.Paper,
+                    titleContentColor = PPColor.Ink,
+                    navigationIconContentColor = PPColor.Ink,
+                ),
+            )
+        },
+    ) { innerPadding ->
+        Column(Modifier.fillMaxSize().padding(innerPadding)) {
+            Text(
+                text = pluralStringResource(
+                    R.plurals.cleanup_summary_n,
+                    state.selected.size,
+                    state.selected.size,
+                    state.all.size,
+                    Formatter.formatShortFileSize(context, state.selectedBytes),
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = PPColor.Ink60,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PPSize.PageGutter, vertical = 6.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(3),
+                modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = PPSize.PageGutter),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                items(state.all, key = { it.mediaId }) { candidate ->
+                    val selected = candidate.mediaId in state.selected
+                    CleanupThumbCell(
+                        candidate = candidate,
+                        selected = selected,
+                        localMedia = localMedia,
+                        onToggle = {
+                            if (!state.verifying) {
+                                onToggleCandidate(candidate.mediaId)
+                            }
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 释放页主页（Preview 与 Empty 共用同一暖纸大数字布局，切换释放范围 0ms 原地刷新不闪屏）：
+ * 1) 顶部单一大数字结论卡（1 个结论 + 1 句白话解释）；
+ * 2) 正向「释放范围」筛选卡（30 天前 / 7 天前 / 90 天前 / 全部已备份 + 保护个人收藏开关）；
+ * 3) 二级可点入清单行（「查看将释放的 X 张照片 ›」）；
+ * 4) 克制脚注；
+ * 5) 吸底固定墨黑主按钮（「释放 X MB」）。
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CleanupOverview(
+    retention: CleanupRetention,
+    protectFavorites: Boolean,
+    eligibleCount: Int,
+    selectedCount: Int,
+    selectedBytes: Long,
+    protectedCount: Int,
+    verifying: Boolean,
+    verifyDone: Int,
+    verifyTotal: Int,
+    onRetention: (CleanupRetention) -> Unit,
+    onToggleFavorites: (Boolean) -> Unit,
+    onOpenReviewList: () -> Unit,
+    onStartRelease: () -> Unit,
+) {
+    val context = LocalContext.current
+    val formattedSize = Formatter.formatShortFileSize(context, selectedBytes)
+
+    Column(Modifier.fillMaxSize()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = PPSize.PageGutter, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(18.dp),
+        ) {
+            // 1. 顶部单一大数字结论卡
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(PPSize.RadiusCard))
+                    .background(PPColor.Linen)
+                    .padding(20.dp)
+                    .testTag("cleanup_hero_card"),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when {
+                    eligibleCount == 0 -> {
+                        Text(
+                            text = stringResource(R.string.cleanup_empty_title),
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = PPColor.Ink,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Text(
+                            text = if (protectedCount > 0) {
+                                pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount)
+                            } else {
+                                stringResource(R.string.cleanup_hero_explanation)
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink60,
+                        )
+                    }
+
+                    selectedCount == 0 -> {
+                        Text(
+                            text = stringResource(R.string.cleanup_none_selected_title),
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = PPColor.Ink,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Text(
+                            text = stringResource(R.string.cleanup_none_selected_hint),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink60,
+                        )
+                    }
+
+                    else -> {
+                        Text(
+                            text = formattedSize,
+                            style = MaterialTheme.typography.displayLarge,
+                            color = PPColor.Ink,
+                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                        )
+                        Text(
+                            text = pluralStringResource(
+                                R.plurals.cleanup_hero_conclusion_n,
+                                selectedCount,
+                                selectedCount,
+                                formattedSize,
+                            ),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = PPColor.Ink,
+                        )
+                        Text(
+                            text = stringResource(R.string.cleanup_hero_explanation),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = PPColor.Ink60,
+                        )
+                    }
+                }
+            }
+
+            // 2. 正向「释放范围」筛选卡（0ms 内存切换，空态亦保持可切换）
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(PPSize.RadiusCard))
+                    .background(PPColor.Linen)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = stringResource(R.string.cleanup_retention_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    color = PPColor.Ink,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    CleanupRetention.DISPLAY_ORDER.forEach { option ->
+                        PhotoFilterChip(
+                            label = stringResource(cleanupRetentionLabelRes(option)),
+                            selected = retention == option,
+                            onClick = { onRetention(option) },
+                        )
+                    }
+                }
+                HorizontalDivider(color = PPColor.Divider)
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = PPSize.TapMin),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = stringResource(R.string.cleanup_protect_favorites),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = PPColor.Ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = protectFavorites,
+                        onCheckedChange = onToggleFavorites,
+                        modifier = Modifier.testTag("cleanup_favorites_switch"),
+                    )
+                }
+            }
+
+            // 3. 二级可点入清单入口行
+            if (eligibleCount > 0) {
+                val entryLabel = if (selectedCount == eligibleCount) {
+                    pluralStringResource(R.plurals.cleanup_review_entry_n, selectedCount, selectedCount)
+                } else {
+                    pluralStringResource(
+                        R.plurals.cleanup_review_entry_partial_n,
+                        selectedCount,
+                        selectedCount,
+                        eligibleCount,
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(PPSize.RadiusCard))
+                        .background(PPColor.Linen)
+                        .clickable(enabled = !verifying, onClick = onOpenReviewList)
+                        .padding(horizontal = 20.dp, vertical = 14.dp)
+                        .testTag("cleanup_review_list_entry"),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = entryLabel,
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = PPColor.Ink,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = PPColor.Ink40,
+                    )
+                }
+            }
+
+            if (verifying) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        color = PPColor.Ink,
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = stringResource(R.string.cleanup_verifying, verifyDone, verifyTotal),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = PPColor.Ink60,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+
+            // 4. 克制脚注
+            Text(
+                text = stringResource(R.string.cleanup_recycle_notice),
+                style = MaterialTheme.typography.bodySmall,
+                color = PPColor.Ink40,
+                modifier = Modifier.padding(horizontal = 4.dp).testTag("cleanup_footnote"),
+            )
+        }
+
+        // 5. 底部吸底固定墨黑主按钮（直接标明可释放容量）
+        Column(Modifier.fillMaxWidth().background(PPColor.Paper)) {
+            HorizontalDivider(color = PPColor.Divider)
+            val buttonLabel = if (selectedCount > 0) {
+                stringResource(R.string.cleanup_action_release, formattedSize)
+            } else {
+                stringResource(R.string.cleanup_empty_title)
+            }
+            Button(
+                onClick = onStartRelease,
+                enabled = selectedCount > 0 && !verifying,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = PPSize.PageGutter, vertical = 12.dp)
+                    .height(PPSize.TapMin)
+                    .testTag("cleanup_release_btn"),
+                shape = RoundedCornerShape(PPSize.RadiusControl),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR,
+                    contentColor = CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR,
+                    disabledContainerColor = PPColor.Border,
+                    disabledContentColor = PPColor.Ink40,
+                ),
+            ) {
+                Text(
+                    text = buttonLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                )
             }
         }
     }
@@ -326,239 +729,6 @@ private fun CleanupFailed(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CleanupEmpty(
-    state: CleanupUiState.Empty,
-    onRetention: (CleanupRetention) -> Unit,
-    onToggleFavorites: (Boolean) -> Unit,
-) {
-    val protected = state.protectedByAge + state.protectedByFavorite
-    Column(
-        Modifier.fillMaxSize().padding(PPSize.PageGutter),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(
-            text = stringResource(R.string.cleanup_empty_title),
-            style = MaterialTheme.typography.titleMedium,
-            color = PPColor.Ink,
-        )
-        Spacer(Modifier.height(8.dp))
-        Text(
-            text = stringResource(R.string.cleanup_empty_body),
-            style = MaterialTheme.typography.bodyMedium,
-            color = PPColor.Ink60,
-            textAlign = TextAlign.Center,
-        )
-        if (protected > 0) {
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = pluralStringResource(R.plurals.cleanup_protected_n, protected, protected),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.cleanup_empty_policy_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(16.dp))
-            // 被保护期 / 收藏规则全部过滤掉时仍保留策略控件，用户可直接放行后继续（INV-6 / INV-M3-11）。
-            CleanupPolicyControls(
-                retention = state.retention,
-                protectFavorites = state.protectFavorites,
-                protectedCount = protected,
-                onRetention = onRetention,
-                onToggleFavorites = onToggleFavorites,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CleanupPolicyControls(
-    retention: CleanupRetention,
-    protectFavorites: Boolean,
-    protectedCount: Int,
-    onRetention: (CleanupRetention) -> Unit,
-    onToggleFavorites: (Boolean) -> Unit,
-) {
-    Column(Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.cleanup_retention_title),
-            style = MaterialTheme.typography.titleSmall,
-            color = PPColor.Ink,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(
-            text = stringResource(R.string.cleanup_retention_hint),
-            style = MaterialTheme.typography.bodySmall,
-            color = PPColor.Ink40,
-        )
-        Spacer(Modifier.height(8.dp))
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            CleanupRetention.entries.forEach { option ->
-                PhotoFilterChip(
-                    label = stringResource(cleanupRetentionLabelRes(option)),
-                    selected = retention == option,
-                    onClick = { onRetention(option) },
-                )
-            }
-        }
-        Spacer(Modifier.height(12.dp))
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = PPSize.TapMin),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = stringResource(R.string.cleanup_protect_favorites),
-                style = MaterialTheme.typography.bodyLarge,
-                color = PPColor.Ink,
-                modifier = Modifier.weight(1f),
-            )
-            Switch(
-                checked = protectFavorites,
-                onCheckedChange = onToggleFavorites,
-                modifier = Modifier.testTag("cleanup_favorites_switch"),
-            )
-        }
-        if (protectedCount > 0) {
-            Text(
-                text = pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun CleanupPreview(
-    state: CleanupUiState.Preview,
-    loader: TimelineLoader?,
-    onRetention: (CleanupRetention) -> Unit,
-    onToggleFavorites: (Boolean) -> Unit,
-    onToggleCandidate: (Long) -> Unit,
-    onStartRelease: () -> Unit,
-) {
-    val context = LocalContext.current
-    val localMedia = rememberLocalSourceLoader(loader, context)
-    val scope = rememberCoroutineScope()
-    val selectedCount = state.selected.size
-    val protectedCount = state.protectedByAge + state.protectedByFavorite
-    Column(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = PPSize.PageGutter)) {
-            CleanupPolicyControls(
-                retention = state.retention,
-                protectFavorites = state.protectFavorites,
-                protectedCount = protectedCount,
-                onRetention = onRetention,
-                onToggleFavorites = onToggleFavorites,
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = pluralStringResource(
-                    R.plurals.cleanup_summary_n,
-                    selectedCount,
-                    selectedCount,
-                    Formatter.formatShortFileSize(context, state.selectedBytes),
-                ),
-                style = MaterialTheme.typography.titleSmall,
-                color = PPColor.Ink,
-                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-            )
-            Text(
-                text = stringResource(R.string.cleanup_select_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-            )
-            Text(
-                text = stringResource(R.string.cleanup_scope_hint),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-            )
-        }
-
-        if (state.verifying) {
-            Row(
-                Modifier.fillMaxWidth().padding(PPSize.PageGutter),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    color = PPColor.Ink,
-                    strokeWidth = 2.dp,
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = stringResource(R.string.cleanup_verifying, state.verifyDone, state.verifyTotal),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = PPColor.Ink60,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
-            }
-        }
-
-        LazyVerticalGrid(
-            columns = GridCells.Fixed(3),
-            modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = PPSize.PageGutter),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-            contentPadding = PaddingValues(vertical = 10.dp),
-        ) {
-            items(state.all, key = { it.mediaId }) { candidate ->
-                val selected = candidate.mediaId in state.selected
-                CleanupThumbCell(
-                    candidate = candidate,
-                    selected = selected,
-                    localMedia = localMedia,
-                    onToggle = {
-                        if (!state.verifying) {
-                            scope.launch { onToggleCandidate(candidate.mediaId) }
-                        }
-                    },
-                )
-            }
-        }
-
-        Column(Modifier.fillMaxWidth().padding(PPSize.PageGutter)) {
-            Text(
-                text = stringResource(R.string.cleanup_recycle_notice),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink60,
-            )
-            Spacer(Modifier.height(10.dp))
-            Button(
-                onClick = onStartRelease,
-                enabled = selectedCount > 0 && !state.verifying,
-                modifier = Modifier.fillMaxWidth().height(PPSize.TapMin).testTag("cleanup_release_btn"),
-                shape = RoundedCornerShape(PPSize.RadiusControl),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = PPColor.Act,
-                    contentColor = PPColor.Paper,
-                    disabledContainerColor = PPColor.Border,
-                    disabledContentColor = PPColor.Ink40,
-                ),
-            ) {
-                Text(
-                    text = stringResource(R.string.cleanup_action_release),
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-    }
-}
-
 @Composable
 private fun CleanupThumbCell(
     candidate: CleanupCandidate,
@@ -616,7 +786,7 @@ private fun CleanupThumbCell(
             Icon(
                 imageVector = Icons.Filled.Favorite,
                 contentDescription = stringResource(R.string.cleanup_favorite_badge),
-                tint = PPColor.Act,
+                tint = PPColor.Waiting,
                 modifier = Modifier.align(Alignment.BottomStart).padding(3.dp).size(16.dp),
             )
         }
@@ -713,10 +883,11 @@ private fun CleanupDone(state: CleanupUiState.Done, onClose: () -> Unit) {
             )
         }
         Spacer(Modifier.height(12.dp))
+        // 精简为单句克制清空回收站提醒，不再与正文重复。
         Text(
-            text = stringResource(R.string.cleanup_recycle_notice),
+            text = stringResource(R.string.cleanup_done_recycle_tip),
             style = MaterialTheme.typography.bodySmall,
-            color = PPColor.Ink60,
+            color = PPColor.Ink40,
             textAlign = TextAlign.Center,
         )
         Spacer(Modifier.height(22.dp))
@@ -752,7 +923,7 @@ internal fun CleanupInlineEntry(
 }
 
 @StringRes
-private fun cleanupRetentionLabelRes(retention: CleanupRetention): Int = when (retention) {
+internal fun cleanupRetentionLabelRes(retention: CleanupRetention): Int = when (retention) {
     CleanupRetention.LAST_7 -> R.string.cleanup_retention_7
     CleanupRetention.LAST_30 -> R.string.cleanup_retention_30
     CleanupRetention.LAST_90 -> R.string.cleanup_retention_90

@@ -57,6 +57,9 @@ internal class CleanupService(
 ) : CleanupSession {
     private val appContext = context.applicationContext
 
+    @Volatile
+    private var capabilityVerified: Boolean = false
+
     private val peer: PeerAddrParts? by lazy {
         runCatching { parsePeerAddrToken(pairing.daemonAddrToken) }.getOrNull()
     }
@@ -80,16 +83,20 @@ internal class CleanupService(
                 "desktop does not advertise $ASSET_VERIFY_PRESENT_V1",
             )
         }
+        capabilityVerified = true
+    }
+
+    private suspend fun ensureCapabilityChecked() {
+        if (!capabilityVerified) {
+            checkCapability()
+        }
     }
 
     /**
-     * 读取并筛选当前候选：范围相册内已确认且本机未变更的备份项 ∪ 经 LocalLibraryPort 验活仍存活的存回项。
-     * 任何读取失败按「没有候选」处理，绝不因为读不到而放宽来源边界。
+     * L0 + L1 进页单次批读：读取本地账本 + 1 次 MediaStore 批量元属性查询，构建全量候选池。
+     * 严禁发网络 `hello`；任何读取失败按「没有候选」处理，绝不放宽来源边界。
      */
-    override suspend fun loadSelection(
-        retention: CleanupRetention,
-        protectFavorites: Boolean,
-    ): CleanupSelection = withContext(Dispatchers.IO) {
+    override suspend fun loadPool(): CleanupLocalPool = withContext(Dispatchers.IO) {
         requireTrashSupported(sdkInt)
 
         val orders = try {
@@ -130,10 +137,8 @@ internal class CleanupService(
         // URI 索引从 entry.mediaStoreUri 构建，绝不从 validatedSaved 的键（hash）取 URI。
         val savedMediaByUri = buildSavedMediaByUri(validatedSaved, mediaById)
 
-        selectCleanupCandidates(
+        buildCleanupLocalPool(
             nowMs = nowMs(),
-            retention = retention,
-            protectFavorites = protectFavorites,
             scopeBucketIds = runCatching { scopeProvider() }.getOrNull(),
             orders = orders,
             orderMedia = orderMedia,
@@ -142,25 +147,35 @@ internal class CleanupService(
         )
     }
 
-    /** 全量串行验真；任一批失败抛 [CleanupAbort]，此时回收站调用次数必须为 0（INV-3）。 */
+    /** 构造供 `#2367` 与 `#2370` 共用的 L3 唯一提交执行引擎。 */
+    fun createExecutor(
+        submit: suspend (List<String>) -> IntentSender = { uris -> createTrashRequest(uris) },
+        launch: suspend (IntentSender) -> Boolean,
+    ): SafeCleanupExecutor<IntentSender> = SafeCleanupExecutor(
+        sdkInt = sdkInt,
+        checkCapability = ::ensureCapabilityChecked,
+        verifyBatch = { chunk ->
+            try {
+                client.verifyPresent(requirePeer(), chunk)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                throw translate(e, "asset.verify_present")
+            }
+        },
+        submit = submit,
+        launch = launch,
+        release = { batch -> releaseWithRetry(batch) },
+        revalidate = { batch -> revalidateBeforeSubmit(batch) },
+        verifyBatchMax = com.hawkeyexb.ppass.proto.VERIFY_PRESENT_BATCH_MAX,
+        trashBatchMax = TRASH_BATCH_MAX,
+    )
+
+    /** 全量串行验真（含提交时能力前置校验）；任一批失败抛 [CleanupAbort]，此时回收站调用次数必须为 0（INV-3）。 */
     override suspend fun verify(
         candidates: List<CleanupCandidate>,
         onProgress: (done: Int, total: Int) -> Unit,
-    ): VerifyOutcome {
-        val verifier = CleanupVerifier(
-            verifyBatch = { chunk ->
-                try {
-                    client.verifyPresent(requirePeer(), chunk)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    throw translate(e, "asset.verify_present")
-                }
-            },
-            batchMax = com.hawkeyexb.ppass.proto.VERIFY_PRESENT_BATCH_MAX,
-        )
-        return verifier.verifyAll(candidates, onProgress)
-    }
+    ): VerifyOutcome = createExecutor(launch = { false }).verify(candidates, onProgress)
 
     /** 逐批系统回收站 + 即时落账。 */
     override suspend fun release(
@@ -169,15 +184,11 @@ internal class CleanupService(
         launch: suspend (IntentSender) -> Boolean,
         shouldContinue: () -> Boolean,
         onProgress: (index: Int, batchCount: Int, batchSize: Int, total: Int) -> Unit,
-    ): TrashRunResult = CleanupTrashExecutor(
-        sdkInt = sdkInt,
-        submit = submit,
-        launch = launch,
-        release = { batch -> releaseWithRetry(batch) },
-        revalidate = { batch -> revalidateBeforeSubmit(batch) },
+    ): TrashRunResult = createExecutor(submit = submit, launch = launch).executeVerified(
+        candidates = candidates,
         shouldContinue = shouldContinue,
         onProgress = onProgress,
-    ).run(candidates)
+    )
 
     /** 拉起系统 30 天回收站确认框（API 30+）。绝不调用 `contentResolver.delete`。 */
     @SuppressLint("NewApi")

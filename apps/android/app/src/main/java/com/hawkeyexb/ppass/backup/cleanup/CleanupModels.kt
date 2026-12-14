@@ -6,7 +6,7 @@ import com.hawkeyexb.ppass.backup.folder.isFolderId
 import com.hawkeyexb.ppass.backup.order.Order
 import com.hawkeyexb.ppass.backup.order.OrderState
 
-/** 界面上的「保留最近 N 天」档位；[days] 为 null 表示「全部」。 */
+/** 界面上的正向「释放范围」档位（30 天前 / 7 天前 / 90 天前 / 全部已备份）；[days] 为 null 表示「全部已备份」。 */
 internal enum class CleanupRetention(val days: Int?) {
     LAST_7(7),
     LAST_30(30),
@@ -15,8 +15,11 @@ internal enum class CleanupRetention(val days: Int?) {
     ;
 
     companion object {
-        /** 产品定案：默认保留最近 30 天。 */
+        /** 产品定案：默认释放 30 天前已备份照片（保护最近 30 天）。 */
         val DEFAULT = LAST_30
+
+        /** 界面默认展示顺序：默认 30 天前排首，随后 7 天前 / 90 天前 / 全部已备份。 */
+        val DISPLAY_ORDER: List<CleanupRetention> = listOf(LAST_30, LAST_7, LAST_90, ALL)
     }
 }
 
@@ -114,73 +117,18 @@ internal fun selectCleanupCandidates(
     savedMediaByUri: Map<String, CleanupMedia>,
     isFolder: (Long) -> Boolean = ::isFolderId,
 ): CleanupSelection {
-    val picked = LinkedHashMap<Long, CleanupCandidate>()
-    val scope = scopeBucketIds?.takeIf { it.isNotEmpty() }
-
-    if (scope != null) {
-        for (order in orders) {
-            if (order.state != OrderState.CONFIRMED || order.sourceMissing) continue
-            // 电脑手里可能仍是抹掉拍摄地点的副本（#843/#851），原图替换完成前绝不释放手机原图。
-            if (order.locationRedacted) continue
-            val hash = order.contentHash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: continue
-            if (isFolder(order.mediaId) || isFolder(order.bucketId)) continue
-            if (order.bucketId !in scope) continue
-            val media = orderMedia[order.mediaId] ?: continue
-            if (isFolder(media.mediaId)) continue
-            if (media.bytes <= 0L) continue
-            // 本机已被编辑（裁剪/涂改）→ 版本不一致，等待重新备份，绝不进入释放候选。
-            if (media.sourceVersion != order.sourceVersion) continue
-            picked[media.mediaId] = CleanupCandidate(
-                mediaId = media.mediaId,
-                bucketId = media.bucketId,
-                uri = media.uri,
-                contentHash = hash,
-                bytes = media.bytes,
-                sourceVersion = media.sourceVersion,
-                protectAnchorMs = maxOf(media.dateTakenMs, media.dateAddedMs),
-                takenAtMs = media.dateTakenMs,
-                isFavorite = media.isFavorite,
-                origin = CleanupOrigin.BACKUP_LEDGER,
-                mimeType = media.mimeType,
-            )
-        }
-    }
-
-    for ((rawHash, entry) in savedEntries) {
-        val hash = rawHash.trim().lowercase().takeIf { it.isNotEmpty() } ?: continue
-        val media = savedMediaByUri[entry.uri] ?: continue
-        if (isFolder(media.mediaId) || isFolder(media.bucketId)) continue
-        if (media.bytes <= 0L) continue
-        if (entry.bytes > 0L && media.bytes != entry.bytes) continue
-        // 同一张照片已在备份账本候选里：保留备份来源，释放时按 hash 一并解绑存回账本。
-        if (picked.containsKey(media.mediaId)) continue
-        picked[media.mediaId] = CleanupCandidate(
-            mediaId = media.mediaId,
-            bucketId = media.bucketId,
-            uri = entry.mediaStoreUri,
-            contentHash = hash,
-            bytes = media.bytes,
-            sourceVersion = media.sourceVersion,
-            protectAnchorMs = maxOf(media.dateTakenMs, media.dateAddedMs, entry.savedAtEpochMs),
-            takenAtMs = media.dateTakenMs,
-            isFavorite = media.isFavorite,
-            origin = CleanupOrigin.SAVED_TO_GALLERY,
-            mimeType = media.mimeType,
-        )
-    }
-
-    val protected = ArrayList<ProtectedCleanup>()
-    val releasable = ArrayList<CleanupCandidate>(picked.size)
-    for (candidate in picked.values) {
-        when {
-            protectFavorites && candidate.isFavorite ->
-                protected += ProtectedCleanup(candidate, CleanupProtection.FAVORITE)
-            isProtectedByAge(nowMs, retention, candidate.protectAnchorMs) ->
-                protected += ProtectedCleanup(candidate, CleanupProtection.AGE)
-            else -> releasable += candidate
-        }
-    }
-    releasable.sortWith(compareBy({ it.protectAnchorMs }, { it.mediaId }))
-    protected.sortWith(compareBy({ it.candidate.protectAnchorMs }, { it.candidate.mediaId }))
-    return CleanupSelection(releasable = releasable, protected = protected)
+    val pool = buildCleanupLocalPool(
+        nowMs = nowMs,
+        scopeBucketIds = scopeBucketIds,
+        orders = orders,
+        orderMedia = orderMedia,
+        savedEntries = savedEntries,
+        savedMediaByUri = savedMediaByUri,
+        isFolder = isFolder,
+    )
+    return CleanupProjection(pool).projectBatch(
+        retention = retention,
+        protectFavorites = protectFavorites,
+        nowMs = nowMs,
+    )
 }

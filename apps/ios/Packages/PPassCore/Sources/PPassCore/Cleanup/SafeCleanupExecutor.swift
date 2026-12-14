@@ -62,6 +62,13 @@ public enum SafeCleanupVerificationOutcome: Equatable, Sendable {
     case needsPartialConfirmation(SafeCleanupVerifiedPlan)
 }
 
+/// 统一 L3 提交入口结果（供 `#2367` 批量释放页与 `#2370` 图库单张/多选手动移除共同复用）。
+public enum SafeCleanupSubmissionOutcome: Equatable, Sendable {
+    case nothingToDelete(skippedMissingCount: Int)
+    case needsPartialConfirmation(SafeCleanupVerifiedPlan)
+    case completed(SafeCleanupExecutionResult)
+}
+
 /// 分批系统删除实时进度（`第 k/N 批`）。
 public struct SafeCleanupBatchProgress: Equatable, Sendable {
     public let currentBatch: Int
@@ -131,6 +138,26 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
         self.verifyBatchMax = max(1, min(SafeCleanupProto.verifyBatchMax, verifyBatchMax))
         self.deleteBatchMax = max(1, min(SafeCleanupProto.deleteBatchMax, deleteBatchMax))
         self.onBatchCommitted = onBatchCommitted
+    }
+
+    /// 统一 L3 提交入口（100% 可被 `#2367` 批量释放页与 `#2370` 图库单张/多选手动移除直接复用）：
+    /// 1) 电脑端 `asset.verify_present` 实盘核验（200/批，Fail-Closed）；
+    /// 2) 全量通过则直接进入删前本机复核 + 系统 30 天回收站 + 逐批即时落账；
+    /// 3) 部分缺失时绝不静默删除，返回 `.needsPartialConfirmation(plan)` 交由调用方二次确认。
+    public func submit(
+        candidates: [SafeCleanupCandidate],
+        onProgress: (@Sendable (SafeCleanupBatchProgress) -> Void)? = nil
+    ) async throws -> SafeCleanupSubmissionOutcome {
+        let outcome = try await verify(candidates: candidates)
+        switch outcome {
+        case .nothingToDelete(let skipped):
+            return .nothingToDelete(skippedMissingCount: skipped)
+        case .needsPartialConfirmation(let plan):
+            return .needsPartialConfirmation(plan)
+        case .readyToDelete(let plan):
+            let result = try await executeDeletion(plan: plan, onProgress: onProgress)
+            return .completed(result)
+        }
     }
 
     /// 第一阶段：严格串行调用 `asset.verify_present` 实盘核验。任一失败或协议/配对/实况缺组件立即 Fail-Closed。

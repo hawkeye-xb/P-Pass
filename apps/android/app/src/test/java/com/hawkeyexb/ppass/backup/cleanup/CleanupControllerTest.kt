@@ -1,4 +1,5 @@
-// 释放会话状态机反证：受保护项的策略闭环、部分确认取消、部分完成计数与独立收尾作用域。
+// 释放会话状态机反证（INV-1 / INV-3 / INV-4 / INV-M3-1..11）：
+// 进页单次批读、0ms 纯内存切换筛选不回 Loading 不发 hello、二级清单勾选联动、部分确认取消、部分完成计数与独立收尾作用域。
 package com.hawkeyexb.ppass.backup.cleanup
 
 import android.content.IntentSender
@@ -6,45 +7,67 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CleanupControllerTest {
 
-    private fun candidate(id: Long, bytes: Long = 1024L) = CleanupCandidate(
+    private val now = 1_800_000_000_000L
+    private val day = CLEANUP_DAY_MS
+
+    private fun candidate(
+        id: Long,
+        bytes: Long = 1024L,
+        ageDays: Long = 40L,
+        isFavorite: Boolean = false,
+    ) = CleanupCandidate(
         mediaId = id,
         bucketId = 10L,
         uri = "content://media/external/images/media/$id",
         contentHash = id.toString(16).padStart(64, '0'),
         bytes = bytes,
         sourceVersion = "100:$bytes",
-        protectAnchorMs = 1L,
-        takenAtMs = 1L,
-        isFavorite = false,
+        protectAnchorMs = now - ageDays * day,
+        takenAtMs = now - ageDays * day,
+        isFavorite = isFavorite,
         origin = CleanupOrigin.BACKUP_LEDGER,
         mimeType = "image/jpeg",
     )
 
-    private class FakeSession : CleanupSession {
-        var selection: CleanupSelection = CleanupSelection(emptyList(), emptyList())
+    private class FakeSession(private val capturedAtMs: Long) : CleanupSession {
+        var pool: CleanupLocalPool = CleanupLocalPool(emptyList(), emptyMap(), capturedAtMs)
         var verifyOutcome: VerifyOutcome = VerifyOutcome.Ready(emptyList())
         var releaseGate: CompletableDeferred<Unit>? = null
         var releaseAfterGate: (List<CleanupCandidate>) -> TrashRunResult = { TrashRunResult.Completed(it) }
         var releaseCompleted = false
         var lastShouldContinue: (() -> Boolean)? = null
 
-        override suspend fun checkCapability() = Unit
+        var checkCapabilityCalls = 0
+        var loadPoolCalls = 0
+        var verifyCalls = 0
 
-        override suspend fun loadSelection(retention: CleanupRetention, protectFavorites: Boolean): CleanupSelection = selection
+        override suspend fun checkCapability() {
+            checkCapabilityCalls += 1
+        }
+
+        override suspend fun loadPool(): CleanupLocalPool {
+            loadPoolCalls += 1
+            return pool
+        }
 
         override suspend fun verify(
             candidates: List<CleanupCandidate>,
             onProgress: (done: Int, total: Int) -> Unit,
-        ): VerifyOutcome = verifyOutcome
+        ): VerifyOutcome {
+            verifyCalls += 1
+            return verifyOutcome
+        }
 
         override fun createTrashRequest(uris: List<String>): IntentSender = error("not used by this fake")
 
@@ -63,16 +86,154 @@ class CleanupControllerTest {
     }
 
     @Test
+    fun `inv1 switches retention and favorites in memory with zero rescan zero hello and never returns to loading`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val session = FakeSession(now)
+        session.pool = CleanupLocalPool(
+            eligibleCandidates = listOf(
+                candidate(id = 1, bytes = 1_000L, ageDays = 3L, isFavorite = false),
+                candidate(id = 2, bytes = 2_000L, ageDays = 15L, isFavorite = false),
+                candidate(id = 3, bytes = 4_000L, ageDays = 45L, isFavorite = true),
+                candidate(id = 4, bytes = 8_000L, ageDays = 120L, isFavorite = false),
+            ),
+            capturedAtMs = now,
+        )
+        val controller = CleanupController(session, pageScope, settlementScope = settleScope)
+
+        controller.load()
+        advanceUntilIdle()
+
+        assertEquals("进页必须仅执行 1 次 L1 批读", 1, session.loadPoolCalls)
+        assertEquals("进页扫描严禁发 hello 握手", 0, session.checkCapabilityCalls)
+
+        val initial = controller.state.value as CleanupUiState.Preview
+        assertEquals(CleanupRetention.LAST_30, initial.retention)
+        assertTrue(initial.protectFavorites)
+        assertEquals(listOf(4L), initial.all.map { it.mediaId })
+        assertEquals(8_000L, initial.selectedBytes)
+
+        // 记录首次加载后的每一次状态跃迁：切换任何筛选条件绝不可退回 Loading
+        val observedAfterLoad = ArrayList<CleanupUiState>()
+        val collector = pageScope.launch {
+            controller.state.collect { observedAfterLoad += it }
+        }
+        advanceUntilIdle()
+        observedAfterLoad.clear()
+
+        // 0ms 同步切换（不调用 advanceUntilIdle，直接断言 state 已瞬时更新）
+        controller.setRetention(CleanupRetention.LAST_7)
+        val d7 = controller.state.value as CleanupUiState.Preview
+        assertEquals(setOf(2L, 4L), d7.all.map { it.mediaId }.toSet())
+        assertEquals(10_000L, d7.selectedBytes)
+
+        controller.setRetention(CleanupRetention.LAST_90)
+        val d90 = controller.state.value as CleanupUiState.Preview
+        assertEquals(listOf(4L), d90.all.map { it.mediaId })
+        assertEquals(8_000L, d90.selectedBytes)
+
+        controller.setRetention(CleanupRetention.ALL)
+        val allProtectedFav = controller.state.value as CleanupUiState.Preview
+        assertEquals(setOf(1L, 2L, 4L), allProtectedFav.all.map { it.mediaId }.toSet())
+        assertEquals(11_000L, allProtectedFav.selectedBytes)
+
+        controller.setProtectFavorites(false)
+        val allIncludingFav = controller.state.value as CleanupUiState.Preview
+        assertEquals(setOf(1L, 2L, 3L, 4L), allIncludingFav.all.map { it.mediaId }.toSet())
+        assertEquals(15_000L, allIncludingFav.selectedBytes)
+
+        advanceUntilIdle()
+        assertFalse("切换筛选条件绝不能退回 Loading 状态", observedAfterLoad.any { it is CleanupUiState.Loading })
+        assertEquals("切换筛选条件后 L1 批读次数必须恒为 1", 1, session.loadPoolCalls)
+        assertEquals("切换筛选条件绝不可发 hello 握手", 0, session.checkCapabilityCalls)
+        assertEquals("未点击释放前不得发 verify_present", 0, session.verifyCalls)
+
+        collector.cancel()
+        pageScope.cancel()
+        settleScope.cancel()
+    }
+
+    @Test
+    fun `inv1 silent pool refresh updates preview in place without flashing loading`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val session = FakeSession(now)
+        session.pool = CleanupLocalPool(listOf(candidate(1, bytes = 2_000L)), capturedAtMs = now)
+        val controller = CleanupController(session, pageScope, settlementScope = settleScope)
+
+        controller.load()
+        advanceUntilIdle()
+        assertEquals(1, (controller.state.value as CleanupUiState.Preview).all.size)
+
+        val transitions = ArrayList<CleanupUiState>()
+        val collector = pageScope.launch { controller.state.collect { transitions += it } }
+        advanceUntilIdle()
+        transitions.clear()
+
+        // 模拟系统相册新增一张旧已备份图
+        session.pool = CleanupLocalPool(
+            listOf(candidate(1, bytes = 2_000L), candidate(2, bytes = 3_000L)),
+            capturedAtMs = now,
+        )
+        controller.refreshPoolSilently()
+        advanceUntilIdle()
+
+        assertFalse("后台增量刷新不得闪回 Loading", transitions.any { it is CleanupUiState.Loading })
+        val updated = controller.state.value as CleanupUiState.Preview
+        assertEquals(2, updated.all.size)
+        assertEquals(5_000L, updated.selectedBytes)
+
+        collector.cancel()
+        pageScope.cancel()
+        settleScope.cancel()
+    }
+
+    @Test
+    fun `inv4 review list toggle selectAll and deselectAll immediately update hero bytes and selection`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val session = FakeSession(now)
+        session.pool = CleanupLocalPool(
+            listOf(candidate(1, bytes = 4_000L), candidate(2, bytes = 6_000L)),
+            capturedAtMs = now,
+        )
+        val controller = CleanupController(session, pageScope, settlementScope = settleScope)
+
+        controller.load()
+        advanceUntilIdle()
+        assertEquals(10_000L, (controller.state.value as CleanupUiState.Preview).selectedBytes)
+
+        controller.toggleSelection(1L)
+        val afterToggle = controller.state.value as CleanupUiState.Preview
+        assertEquals(setOf(2L), afterToggle.selected)
+        assertEquals(6_000L, afterToggle.selectedBytes)
+
+        controller.deselectAll()
+        val afterDeselectAll = controller.state.value as CleanupUiState.Preview
+        assertTrue(afterDeselectAll.selected.isEmpty())
+        assertEquals(0L, afterDeselectAll.selectedBytes)
+
+        controller.selectAll()
+        val afterSelectAll = controller.state.value as CleanupUiState.Preview
+        assertEquals(setOf(1L, 2L), afterSelectAll.selected)
+        assertEquals(10_000L, afterSelectAll.selectedBytes)
+
+        pageScope.cancel()
+        settleScope.cancel()
+    }
+
+    @Test
     fun `empty state keeps retention and favorite controls so protected candidates can still be released`() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession()
-        val photo = candidate(1)
-        session.selection = CleanupSelection(
-            releasable = emptyList(),
-            protected = listOf(ProtectedCleanup(photo, CleanupProtection.AGE)),
-        )
+        val session = FakeSession(now)
+        // 5 天前拍的照片：默认「30 天前」全部被保留 → 空态；切「全部已备份」→ 0ms 瞬时进入预览
+        val recentPhoto = candidate(1, ageDays = 5L)
+        session.pool = CleanupLocalPool(listOf(recentPhoto), capturedAtMs = now)
         val controller = CleanupController(session, pageScope, settlementScope = settleScope)
 
         controller.load()
@@ -82,13 +243,12 @@ class CleanupControllerTest {
         assertEquals(CleanupRetention.DEFAULT, empty.retention)
         assertTrue(empty.protectFavorites)
 
-        // 用户切到「全部」→ 不再是被保护项，进入预览继续释放。
-        session.selection = CleanupSelection(listOf(photo), emptyList())
+        // 用户切到「全部已备份」→ 0ms 纯内存投影，不再是被保护项，进入预览继续释放。
         controller.setRetention(CleanupRetention.ALL)
-        advanceUntilIdle()
         val preview = controller.state.value as CleanupUiState.Preview
         assertEquals(CleanupRetention.ALL, preview.retention)
         assertEquals(listOf(1L), preview.all.map { it.mediaId })
+        assertEquals(1, session.loadPoolCalls)
 
         pageScope.cancel()
         settleScope.cancel()
@@ -99,10 +259,10 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession()
+        val session = FakeSession(now)
         val first = candidate(1)
         val second = candidate(2)
-        session.selection = CleanupSelection(listOf(first, second), emptyList())
+        session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
         val controller = CleanupController(session, pageScope, settlementScope = settleScope)
 
         controller.load()
@@ -127,10 +287,10 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession()
+        val session = FakeSession(now)
         val first = candidate(1)
         val second = candidate(2)
-        session.selection = CleanupSelection(listOf(first, second), emptyList())
+        session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
         session.verifyOutcome = VerifyOutcome.Ready(listOf(first, second))
         session.releaseAfterGate = {
             TrashRunResult.Failed(
@@ -161,9 +321,9 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession()
+        val session = FakeSession(now)
         val photo = candidate(1)
-        session.selection = CleanupSelection(listOf(photo), emptyList())
+        session.pool = CleanupLocalPool(listOf(photo), capturedAtMs = now)
         session.verifyOutcome = VerifyOutcome.Ready(listOf(photo))
         session.releaseGate = CompletableDeferred()
         val controller = CleanupController(session, pageScope, settlementScope = settleScope)

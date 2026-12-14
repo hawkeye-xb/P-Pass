@@ -407,16 +407,35 @@ struct SafeCleanupScanSnapshot: Equatable, Sendable {
         folderSummary: nil
     )
 
+    static func project(
+        from projection: SafeCleanupProjection,
+        scope: SafeCleanupScope,
+        options: CleanupFilterOptions,
+        nowMs: Int64? = nil
+    ) -> SafeCleanupScanSnapshot {
+        SafeCleanupScanSnapshot(
+            filterResult: projection.projectBatch(scope: scope, options: options, nowMs: nowMs),
+            photoAccessDenied: projection.photoAccessDenied,
+            folderSummary: projection.folderSummary
+        )
+    }
+
     var eligibleCount: Int { filterResult.eligible.count }
     var estimatedBytes: Int64 { filterResult.totalEstimatedBytes }
     var hasCloudOptimizedItems: Bool { filterResult.hasCloudOptimizedItems }
 }
 
-/// 手机端安全释放空间服务端口（#2355）。
+/// 手机端安全释放空间服务端口（#2355 / #2367 L0-L3 分层，供 #2367 与 #2370 共用）。
 protocol SafeCleanupService: AnyObject {
     var peerRole: CleanupPeerRole { get }
     var desktopCapability: CleanupDesktopCapability { get }
     func refreshDesktopCapability() async
+    /// L0+L1 一次批读全量本地快照（严禁发 `hello` 网络握手或串行 `requestData` 读流）。
+    func loadPool() async -> SafeCleanupSnapshotPool
+    /// 通知缓存快照失效（系统图库变更或删除落账后调用）。
+    func invalidatePool()
+    /// 最终提交前对已选子集做有界、可取消的 iCloud 优化存储检测（仅当 > 0 时触发提交前确认提醒）。
+    func detectCloudOptimizedCount(for candidates: [SafeCleanupCandidate]) async -> Int
     func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot
     func thumbnail(for candidate: SafeCleanupCandidate, targetPx: Int) async -> UIImage?
     func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome
@@ -424,6 +443,36 @@ protocol SafeCleanupService: AnyObject {
         plan: SafeCleanupVerifiedPlan,
         onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
     ) async throws -> SafeCleanupExecutionResult
+    /// L3 统一提交入口（供 `#2367` 与 `#2370` 共同复用）。
+    func submit(
+        candidates: [SafeCleanupCandidate],
+        onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
+    ) async throws -> SafeCleanupSubmissionOutcome
+}
+
+extension SafeCleanupService {
+    func loadPool() async -> SafeCleanupSnapshotPool { .empty }
+    func invalidatePool() {}
+
+    func detectCloudOptimizedCount(for candidates: [SafeCleanupCandidate]) async -> Int {
+        candidates.filter { !$0.locallyAvailable }.count
+    }
+
+    func submit(
+        candidates: [SafeCleanupCandidate],
+        onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
+    ) async throws -> SafeCleanupSubmissionOutcome {
+        let outcome = try await verify(candidates: candidates)
+        switch outcome {
+        case .nothingToDelete(let skipped):
+            return .nothingToDelete(skippedMissingCount: skipped)
+        case .needsPartialConfirmation(let plan):
+            return .needsPartialConfirmation(plan)
+        case .readyToDelete(let plan):
+            let result = try await executeDeletion(plan: plan, onProgress: onProgress)
+            return .completed(result)
+        }
+    }
 }
 
 final class NoopSafeCleanupService: SafeCleanupService {
@@ -431,6 +480,8 @@ final class NoopSafeCleanupService: SafeCleanupService {
     var desktopCapability: CleanupDesktopCapability { .unknown }
 
     func refreshDesktopCapability() async {}
+
+    func loadPool() async -> SafeCleanupSnapshotPool { .empty }
 
     func scan(scope _: SafeCleanupScope, options _: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
         .empty
