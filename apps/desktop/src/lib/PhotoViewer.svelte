@@ -77,12 +77,16 @@
   let videoVolume = $state(1);
   let lastNonZeroVolume = 1;
   let videoErrorKind = $state(null);
+  const MOTION_CLIP_FADE_OUT_MS = 160;
   let motionClipSrc = $state(null);
   let motionClipEl = $state(null);
   let motionClipPlaying = $state(false);
+  let motionClipMounted = $state(false);
+  let motionClipReady = $state(false);
   let motionClipLoading = $state(false);
   let motionClipError = $state(null);
   let motionClipGen = 0;
+  let motionClipFadeTimer = null;
   let viewerFailed = $state(false);
   let viewerVideoGen = 0;
   let viewerVideoToken = $state(null);
@@ -199,10 +203,13 @@
     videoVolume = 1;
     lastNonZeroVolume = 1;
     videoErrorKind = null;
+    clearMotionClipFadeTimer();
     motionClipGen += 1;
     motionClipSrc = null;
     motionClipEl = null;
     motionClipPlaying = false;
+    motionClipMounted = false;
+    motionClipReady = false;
     motionClipLoading = false;
     motionClipError = null;
     viewerFailed = false;
@@ -271,6 +278,7 @@
     }
     return () => {
       cancelled = true;
+      clearMotionClipFadeTimer();
       imageViewer?.dispose();
       imageViewer = null;
     };
@@ -281,6 +289,7 @@
     const viewport = viewerViewportEl;
     if (!item || !img || viewerVideoSrc || motionClipPlaying) {
       viewerZoomScale = VIEWER_MIN_SCALE;
+      if (img) img.style.transform = "";
       return;
     }
     const ctrl = createViewerZoom(img, {
@@ -358,18 +367,18 @@
     let active = true;
     el.muted = true;
     try {
-      if (el.ended) el.currentTime = 0;
+      if (el.ended || el.currentTime > 0) el.currentTime = 0;
       const res = el.play?.();
       if (res && typeof res.catch === "function") {
         res.catch(() => {
           if (active && motionClipEl === el) {
-            motionClipPlaying = false;
+            resetMotionClipImmediate();
           }
         });
       }
     } catch {
       if (active && motionClipEl === el) {
-        motionClipPlaying = false;
+        resetMotionClipImmediate();
       }
     }
     return () => {
@@ -501,13 +510,59 @@
     }
   }
 
-  function stopMotionClip() {
+  function clearMotionClipFadeTimer() {
+    if (motionClipFadeTimer !== null) {
+      clearTimeout(motionClipFadeTimer);
+      motionClipFadeTimer = null;
+    }
+  }
+
+  function resetMotionClipImmediate() {
+    clearMotionClipFadeTimer();
     try {
       motionClipEl?.pause?.();
     } catch {
       // 不可用媒体上下文下忽略
     }
     motionClipPlaying = false;
+    motionClipReady = false;
+    motionClipMounted = false;
+  }
+
+  function stopMotionClip() {
+    clearMotionClipFadeTimer();
+    try {
+      motionClipEl?.pause?.();
+    } catch {
+      // 不可用媒体上下文下忽略
+    }
+    const wasReady = motionClipReady;
+    motionClipPlaying = false;
+    motionClipReady = false;
+    if (!wasReady) {
+      motionClipMounted = false;
+      return;
+    }
+    const token = motionClipGen;
+    motionClipFadeTimer = setTimeout(() => {
+      motionClipFadeTimer = null;
+      if (token === motionClipGen && !motionClipPlaying) {
+        motionClipMounted = false;
+      }
+    }, MOTION_CLIP_FADE_OUT_MS);
+  }
+
+  function onMotionClipReady() {
+    if (!motionClipPlaying || motionClipError) return;
+    motionClipReady = true;
+  }
+
+  function onMotionClipTransitionEnd(event) {
+    if (event?.propertyName && event.propertyName !== "opacity") return;
+    if (!motionClipPlaying && !motionClipReady) {
+      clearMotionClipFadeTimer();
+      motionClipMounted = false;
+    }
   }
 
   async function toggleMotionClip() {
@@ -516,8 +571,11 @@
       stopMotionClip();
       return;
     }
+    clearMotionClipFadeTimer();
     motionClipError = null;
     if (motionClipSrc) {
+      motionClipReady = false;
+      motionClipMounted = true;
       motionClipPlaying = true;
       return;
     }
@@ -539,6 +597,8 @@
     motionClipLoading = false;
     if (r.kind === "clip") {
       motionClipSrc = r.src;
+      motionClipReady = false;
+      motionClipMounted = true;
       motionClipPlaying = true;
     } else if (r.kind === "unavailable" || r.kind === "failed") {
       motionClipError = r.kind;
@@ -547,7 +607,7 @@
 
   function onMotionClipError(event) {
     const kind = classifyVideoError(event?.currentTarget?.error);
-    motionClipPlaying = false;
+    resetMotionClipImmediate();
     motionClipError =
       kind === VIDEO_ERROR_KIND.UNSUPPORTED_CODEC
         ? VIDEO_ERROR_KIND.UNSUPPORTED_CODEC
@@ -557,7 +617,7 @@
   function onMotionClipLoadedMetadata(event) {
     const el = event?.currentTarget;
     if ((Number(el?.videoWidth) || 0) <= 0 || (Number(el?.videoHeight) || 0) <= 0) {
-      motionClipPlaying = false;
+      resetMotionClipImmediate();
       motionClipError = VIDEO_ERROR_KIND.UNSUPPORTED_CODEC;
     }
   }
@@ -620,6 +680,34 @@
 </script>
 
 <svelte:window onkeydown={onViewerKeydown} />
+
+{#snippet motionClipOverlay()}
+  <!-- Live 动图以绝对定位叠层覆盖在常驻静图之上：首帧可播前透明，播完/停止淡出后清理，实现 0 黑帧平滑过渡。 -->
+  <div
+    class="absolute inset-0 flex h-full w-full items-center justify-center overflow-hidden {motionClipPlaying ? '' : 'pointer-events-none'}"
+    data-testid="photo-viewer-motion-stage"
+  >
+    {#key `${item?.hash}:${motionClipSrc}`}
+      <!-- svelte-ignore a11y_media_has_caption -->
+      <video
+        class="h-full w-full object-contain outline-none transition-opacity duration-150 {motionClipPlaying ? 'cursor-pointer' : 'pointer-events-none'} {motionClipReady ? 'opacity-100' : 'opacity-0'}"
+        src={motionClipSrc}
+        muted
+        autoplay
+        playsinline
+        data-testid="motion-clip-video"
+        bind:this={motionClipEl}
+        onclick={stopMotionClip}
+        onloadeddata={onMotionClipReady}
+        onplaying={onMotionClipReady}
+        onended={stopMotionClip}
+        onerror={onMotionClipError}
+        onloadedmetadata={onMotionClipLoadedMetadata}
+        ontransitionend={onMotionClipTransitionEnd}
+      ></video>
+    {/key}
+  </div>
+{/snippet}
 
 <Dialog
   open={!!item}
@@ -825,31 +913,9 @@
             onVolumeChange={setVideoVolume}
           />
         </div>
-      {:else if motionClipPlaying && motionClipSrc}
-        <div
-          class="flex h-full w-full items-center justify-center overflow-hidden"
-          data-testid="photo-viewer-motion-stage"
-        >
-          {#key `${item?.hash}:${motionClipSrc}`}
-            <!-- svelte-ignore a11y_media_has_caption -->
-            <video
-              class="max-h-full max-w-full cursor-pointer object-contain outline-none"
-              src={motionClipSrc}
-              muted
-              autoplay
-              playsinline
-              data-testid="motion-clip-video"
-              bind:this={motionClipEl}
-              onclick={stopMotionClip}
-              onended={stopMotionClip}
-              onerror={onMotionClipError}
-              onloadedmetadata={onMotionClipLoadedMetadata}
-            ></video>
-          {/key}
-        </div>
       {:else if imageFrame?.src}
         <div class="flex h-full w-full flex-col items-center justify-center gap-3">
-          <div class="flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
+          <div class="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden">
             {#key imageFrame}
               {@const frame = imageFrame}
               <!-- 1440 底图与高清原图叠在同一缩放层里：底图始终在，原图失败只是撤掉上层，绝不白屏。 -->
@@ -879,6 +945,9 @@
                 {/if}
               </div>
             {/key}
+            {#if motionClipMounted && motionClipSrc}
+              {@render motionClipOverlay()}
+            {/if}
           </div>
           {#if motionClipError}
             <div
@@ -935,6 +1004,10 @@
               {t("ui.video_network_failed")}
             </div>
           {/if}
+        </div>
+      {:else if motionClipMounted && motionClipSrc}
+        <div class="relative flex h-full w-full items-center justify-center overflow-hidden">
+          {@render motionClipOverlay()}
         </div>
       {:else if viewerFailed || imageFrame?.kind === "failed"}
         {#if viewerFailed && videoErrorKind === VIDEO_ERROR_KIND.UNSUPPORTED_CODEC}
