@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -72,6 +73,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 internal const val BATCH_MAX_CONCURRENCY = 3
+internal const val BATCH_BAR_BUTTON_HORIZONTAL_PADDING_DP = 6
+internal const val BATCH_BAR_BUTTON_VERTICAL_PADDING_DP = 4
+internal const val BATCH_BAR_BUTTON_MIN_WIDTH_DP = 48
 
 /**
  * 网格多选底部批量操作栏（图库与相册详情共用）：
@@ -170,7 +174,7 @@ internal fun BatchActionBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -233,7 +237,11 @@ private fun BatchBarButton(
     TextButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = modifier.widthIn(min = 64.dp),
+        contentPadding = PaddingValues(
+            horizontal = BATCH_BAR_BUTTON_HORIZONTAL_PADDING_DP.dp,
+            vertical = BATCH_BAR_BUTTON_VERTICAL_PADDING_DP.dp,
+        ),
+        modifier = modifier.widthIn(min = BATCH_BAR_BUTTON_MIN_WIDTH_DP.dp),
     ) {
         Text(
             text = label,
@@ -245,6 +253,7 @@ private fun BatchBarButton(
                 else -> PPColor.Ink
             },
             maxLines = 1,
+            softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
     }

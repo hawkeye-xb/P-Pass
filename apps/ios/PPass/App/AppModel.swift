@@ -119,6 +119,7 @@ final class AppModel: ObservableObject {
     private var liveToken: UUID?
     private var cleanupReviewTask: Task<Void, Never>?
     private var cleanupReviewScheduled = false
+    private var cleanupProjectionGeneration: UInt64 = 0
     private var pendingCommandTasks: [UUID: Task<Void, Never>] = [:]
 
     var hasPendingCleanupReviewTask: Bool { cleanupReviewScheduled }
@@ -680,19 +681,23 @@ extension AppModel {
         safeCleanupPeerRole = backend.safeCleanup.peerRole
         safeCleanupDesktopCapability = backend.safeCleanup.desktopCapability
         guard !backend.isDemo, isActivelyPaired else {
+            cleanupProjectionGeneration &+= 1
             safeCleanupEstimatedBytes = 0
             cleanupProjection = SafeCleanupProjection(pool: .empty)
             return
         }
+        let gen = cleanupProjectionGeneration
         Task { @MainActor [weak self] in
             guard let self else { return }
             let pool = await self.backend.safeCleanup.loadPool()
+            guard gen == self.cleanupProjectionGeneration else { return }
             let projection = SafeCleanupProjection(pool: pool)
             self.cleanupProjection = projection
             let snapshot = SafeCleanupScanSnapshot.project(
                 from: projection,
                 scope: .allInBackupScope,
-                options: CleanupFilterOptions()
+                options: CleanupFilterOptions(),
+                nowMs: self.nowMsProvider()
             )
             self.safeCleanupEstimatedBytes = snapshot.estimatedBytes
             if self.connection.status == .connected,
@@ -704,21 +709,52 @@ extension AppModel {
         }
     }
 
-    /// 进图库多选或打开大图查看器时按需加载 L2 移除资格投影（底层 `loadPool()` 有缓存，变更时自动失效）。
-    func refreshCleanupProjection() {
+    /// 进图库多选或打开大图查看器时按需加载 L2 移除资格投影；`forceReload` 为 `true` 时先失效缓存池再重建。
+    func refreshCleanupProjection(forceReload: Bool = false) {
         guard !backend.isDemo, isActivelyPaired else {
+            cleanupProjectionGeneration &+= 1
             cleanupProjection = SafeCleanupProjection(pool: .empty)
             return
         }
+        if forceReload {
+            cleanupProjectionGeneration &+= 1
+            backend.safeCleanup.invalidatePool()
+        }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let pool = await self.backend.safeCleanup.loadPool()
-            self.cleanupProjection = SafeCleanupProjection(pool: pool)
+            await self.reloadCleanupProjection(forceReload: false)
         }
+    }
+
+    /// 可 `await` 版本：存回系统相册后先按需失效 L2 缓存池，再重建 `cleanupProjection` 与可释放容量估算。
+    func reloadCleanupProjection(forceReload: Bool = false) async {
+        guard !backend.isDemo, isActivelyPaired else {
+            cleanupProjectionGeneration &+= 1
+            cleanupProjection = SafeCleanupProjection(pool: .empty)
+            safeCleanupEstimatedBytes = 0
+            return
+        }
+        if forceReload {
+            cleanupProjectionGeneration &+= 1
+            backend.safeCleanup.invalidatePool()
+        }
+        let gen = cleanupProjectionGeneration
+        let pool = await backend.safeCleanup.loadPool()
+        guard gen == cleanupProjectionGeneration else { return }
+        let projection = SafeCleanupProjection(pool: pool)
+        cleanupProjection = projection
+        let snapshot = SafeCleanupScanSnapshot.project(
+            from: projection,
+            scope: .allInBackupScope,
+            options: CleanupFilterOptions(),
+            nowMs: nowMsProvider()
+        )
+        safeCleanupEstimatedBytes = snapshot.estimatedBytes
     }
 
     /// 单张或多选「仅从手机移除」成功后零延迟更新 L2 投影与估算容量。
     func applyRemovedFromPhone(localIdentifiers: Set<String>) {
+        cleanupProjectionGeneration &+= 1
         if !localIdentifiers.isEmpty {
             cleanupProjection = cleanupProjection.removing(localIdentifiers: localIdentifiers)
         } else {
@@ -1084,6 +1120,7 @@ extension AppModel {
         cleanupReviewScheduled = false
         await backend.pairing.disconnect()
         refresh()
+        cleanupProjectionGeneration &+= 1
         safeCleanupEstimatedBytes = 0
         cleanupProjection = SafeCleanupProjection(pool: .empty)
         tab = .photos
@@ -1109,6 +1146,7 @@ extension AppModel {
         Task {
             await backend.pairing.clearLocal()
             refresh()
+            cleanupProjectionGeneration &+= 1
             safeCleanupEstimatedBytes = 0
             cleanupProjection = SafeCleanupProjection(pool: .empty)
             tab = .photos

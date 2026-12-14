@@ -72,6 +72,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -348,8 +349,10 @@ internal fun VideoScreen(
     isMine: Boolean,
     onClose: () -> Unit,
     openStreamReader: (suspend () -> VideoRangeReader?)? = null,
+    isActivePage: Boolean = true,
     chromeVisible: Boolean = true,
     onToggleChrome: () -> Unit = {},
+    onEnsureChromeVisible: () -> Unit = {},
     cleanupProjection: CleanupProjection = CleanupProjection(CleanupLocalPool.EMPTY, osSupported = false),
     osTrashSupported: Boolean = false,
     removalBusy: Boolean = false,
@@ -479,6 +482,16 @@ internal fun VideoScreen(
     }
 
     // 整屏底色与系统栏 appearance 由外层 TwoTabs 唯一顶层 PPScreen 控制，不再嵌套 PPScreen。
+    val isVideoReady = state is VideoPhase.Ready
+    val videoChrome = projectVideoViewerChrome(
+        chromeVisible = chromeVisible,
+        isVideoReady = isVideoReady,
+    )
+    LaunchedEffect(isActivePage, isVideoReady) {
+        if (isActivePage && isVideoReady && !chromeVisible) {
+            onEnsureChromeVisible()
+        }
+    }
     val primaryMenuAction = projectViewerPrimaryMenuAction(
         onLocalDevice = onLocalDevice,
         eligibility = eligibility,
@@ -486,6 +499,9 @@ internal fun VideoScreen(
     )
     ViewerStageScaffold(
         chromeVisible = chromeVisible,
+        topChromeVisible = videoChrome.topChromeVisible,
+        bottomChromeVisible = videoChrome.bottomChromeVisible,
+        stageTopPadding = videoChrome.stageTopPaddingDp.dp,
         topChrome = {
             Row(
                 Modifier.fillMaxWidth(),
@@ -614,11 +630,25 @@ internal fun VideoScreen(
             when (val s = state) {
                 is VideoPhase.Fetching -> VideoFetchingStatus(s.percent)
                 // ExoPlayer 生命周期绑定在 DisposableEffect 上，退出或切换时立即 release。
-                is VideoPhase.Ready -> VideoPlayer(
-                    source = s.source,
-                    mediaCache = mediaCache,
-                    muted = muted,
-                )
+                is VideoPhase.Ready -> {
+                    VideoPlayer(
+                        source = s.source,
+                        mediaCache = mediaCache,
+                        muted = muted,
+                    )
+                    notice?.let { msg ->
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 8.dp, start = 24.dp, end = 24.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(PPColor.SurfaceDark.copy(alpha = 0.82f))
+                                .padding(horizontal = 10.dp, vertical = 2.dp),
+                        ) {
+                            ViewerNoticeText(msg)
+                        }
+                    }
+                }
                 else -> VideoCover(
                     cover = cover,
                     sizeLabel = Formatter.formatShortFileSize(context, asset.bytes.coerceAtLeast(0)),
@@ -627,19 +657,24 @@ internal fun VideoScreen(
                         VideoPhase.Failed -> stringResource(R.string.video_failed)
                         else -> null
                     },
-                    onPlay = { scope.launch { playback.play() } },
+                    onPlay = {
+                        onEnsureChromeVisible()
+                        scope.launch { playback.play() }
+                    },
                     onBackgroundTap = onToggleChrome,
                 )
             }
         },
         bottomChrome = {
-            notice?.let { ViewerNoticeText(it) }
-            ViewerCompactBottomInfoBar(
-                asset = asset,
-                isMine = isMine,
-                onLocalDevice = onLocalDevice,
-                releasableBytes = eligibility.releasableBytes,
-            )
+            if (!isVideoReady) {
+                notice?.let { ViewerNoticeText(it) }
+                ViewerCompactBottomInfoBar(
+                    asset = asset,
+                    isMine = isMine,
+                    onLocalDevice = onLocalDevice,
+                    releasableBytes = eligibility.releasableBytes,
+                )
+            }
         },
     )
 }
@@ -647,7 +682,8 @@ internal fun VideoScreen(
 /**
  * 媒体查看器公共画幅骨架（视频页与照片页共用）：
  * 舞台全幅铺满 100% 屏幕（0dp 水平边距），顶栏与 1 行底部轻信息条以半透明浮层叠在上下两沿，
- * 单击照片一键沉浸隐藏时平滑淡出，进入 100% 纯图无遮挡视角。
+ * 单击照片一键沉浸隐藏时平滑淡出，进入 100% 纯图无遮挡视角；
+ * 活跃视频播放态可单独隐藏底栏（100% 让给原生播控条）并锁定顶栏可见、舞台顶部留出与顶栏等高的安全内边距。
  */
 @Composable
 internal fun ViewerStageScaffold(
@@ -656,18 +692,25 @@ internal fun ViewerStageScaffold(
     bottomChrome: @Composable ColumnScope.() -> Unit,
     spec: ViewerStageLayoutSpec = VIEWER_STAGE_LAYOUT,
     chromeVisible: Boolean = true,
+    topChromeVisible: Boolean = chromeVisible,
+    bottomChromeVisible: Boolean = chromeVisible,
+    stageTopPadding: Dp = 0.dp,
 ) {
     Box(Modifier.fillMaxSize().background(PPColor.SurfaceDark)) {
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(horizontal = spec.stageHorizontalPaddingDp.dp)
+                .padding(
+                    start = spec.stageHorizontalPaddingDp.dp,
+                    top = stageTopPadding,
+                    end = spec.stageHorizontalPaddingDp.dp,
+                )
                 .testTag("viewer_media_stage"),
             contentAlignment = Alignment.Center,
             content = stage,
         )
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = topChromeVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.TopCenter),
@@ -682,7 +725,7 @@ internal fun ViewerStageScaffold(
             )
         }
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = bottomChromeVisible,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter),

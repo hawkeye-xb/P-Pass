@@ -202,4 +202,84 @@ class ViewerStageLayoutComposeTest {
             0.5f,
         )
     }
+
+    @Test
+    fun activeVideoPlaybackHidesBottomChromeAndKeepsTopChromeVisibleWithoutOverlap() {
+        val videoChrome = projectVideoViewerChrome(chromeVisible = false, isVideoReady = true)
+
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(390.dp).height(844.dp)) {
+                    ViewerStageScaffold(
+                        chromeVisible = false,
+                        topChromeVisible = videoChrome.topChromeVisible,
+                        bottomChromeVisible = videoChrome.bottomChromeVisible,
+                        stageTopPadding = videoChrome.stageTopPaddingDp.dp,
+                        topChrome = {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(onClick = {}) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                        contentDescription = stringResource(R.string.back),
+                                        tint = PPColor.Paper,
+                                    )
+                                }
+                            }
+                        },
+                        stage = {
+                            Box(Modifier.fillMaxWidth().height(600.dp))
+                        },
+                        bottomChrome = {},
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithContentDescription(ctx.getString(R.string.back)).assertIsDisplayed()
+        compose.onNodeWithTag("viewer_top_chrome").assertIsDisplayed()
+        compose.onNodeWithTag("viewer_bottom_chrome").assertDoesNotExist()
+
+        val topBounds = compose.onNodeWithTag("viewer_top_chrome").getBoundsInRoot()
+        val stageBounds = compose.onNodeWithTag("viewer_media_stage").getBoundsInRoot()
+        assertTrue(
+            "视频舞台顶边 (${stageBounds.top}) 必须位于顶栏底边 (${topBounds.bottom}) 之下，零重叠",
+            stageBounds.top.value >= topBounds.bottom.value - 0.5f,
+        )
+    }
+
+    @Test
+    fun batchActionBarFitsFourButtonsWithin360DpWithoutOverflow() {
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(360.dp)) {
+                    BatchActionBar(
+                        selectedCount = 12,
+                        busy = false,
+                        showAddToAlbum = true,
+                        addToAlbumEnabled = true,
+                        showRemoveFromPhone = true,
+                        removableOnPhoneCount = 12,
+                        onSave = {},
+                        onShare = {},
+                        onAddToAlbum = {},
+                        onRemoveFromPhone = {},
+                    )
+                }
+            }
+        }
+
+        val saveBounds = compose.onNodeWithTag("batch_btn_save").assertIsDisplayed().getBoundsInRoot()
+        val shareBounds = compose.onNodeWithTag("batch_btn_share").assertIsDisplayed().getBoundsInRoot()
+        val addBounds = compose.onNodeWithTag("batch_btn_add_album").assertIsDisplayed().getBoundsInRoot()
+        val removeBounds = compose.onNodeWithTag("batch_btn_remove_phone").assertIsDisplayed().getBoundsInRoot()
+
+        assertTrue("存回按钮必须在 360dp 内", saveBounds.left.value >= 0f && saveBounds.right.value <= 360.5f)
+        assertTrue("分享按钮必须在 360dp 内", shareBounds.left.value >= saveBounds.right.value - 0.5f)
+        assertTrue("加入相册按钮必须在 360dp 内", addBounds.left.value >= shareBounds.right.value - 0.5f)
+        assertTrue("从手机移除按钮必须在 360dp 内且无越界", removeBounds.left.value >= addBounds.right.value - 0.5f && removeBounds.right.value <= 360.5f)
+    }
 }

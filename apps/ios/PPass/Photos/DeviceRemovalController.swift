@@ -383,23 +383,26 @@ final class DeviceRemovalController: ObservableObject {
     ) async {
         do {
             let result = try await service.executeDeletion(plan: plan) { _ in }
-            guard !Task.isCancelled else { return }
             if result.deletedCount > 0 {
-                let removedIds = result.cancelledMidWay
+                let removedIds = (result.cancelledMidWay || result.deletedCount != plan.verifiedCandidates.count)
                     ? Set<String>()
                     : Set(plan.verifiedCandidates.map(\.localIdentifier))
                 onRemoved(removedIds, result)
+                guard !Task.isCancelled else { return }
                 let sizeText = SafeCleanupFormat.bytesText(result.freedBytes)
                 toast = (isSingle && result.deletedCount == 1)
                     ? L.f("remove_from_phone_done_single", sizeText)
                     : L.f("remove_from_phone_done_batch", result.deletedCount, sizeText)
-            } else if result.cancelledMidWay {
-                // 系统回收站弹窗点取消且实际移除 0 张：轻提示「已取消」留在原页，绝不报成功
-                toast = L.s("remove_from_phone_cancelled")
-            } else if result.skippedVersionChangedCount > 0 {
-                toast = L.f("ios_cleanup_result_version_changed_note", result.skippedVersionChangedCount)
             } else {
-                toast = L.s("remove_from_phone_failed")
+                guard !Task.isCancelled else { return }
+                if result.cancelledMidWay {
+                    // 系统「最近删除」弹窗点取消且实际移除 0 张：轻提示「已取消」留在原页，绝不报成功
+                    toast = L.s("remove_from_phone_cancelled")
+                } else if result.skippedVersionChangedCount > 0 {
+                    toast = L.f("ios_cleanup_result_version_changed_note", result.skippedVersionChangedCount)
+                } else {
+                    toast = L.s("remove_from_phone_failed")
+                }
             }
         } catch EntitlementGateError.readOnlyBlocked {
             guard !Task.isCancelled else { return }
@@ -407,6 +410,9 @@ final class DeviceRemovalController: ObservableObject {
         } catch is CancellationError {
             return
         } catch let error as SafeCleanupError {
+            if case .partialDeletionFailed(let completed, _) = error, completed.deletedCount > 0 {
+                onRemoved(Set(), completed)
+            }
             guard !Task.isCancelled else { return }
             toast = SafeCleanupSheetModel.errorMessage(for: error)
         } catch {

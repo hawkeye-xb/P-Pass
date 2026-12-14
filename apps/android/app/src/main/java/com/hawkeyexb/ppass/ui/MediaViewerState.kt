@@ -168,6 +168,40 @@ internal fun viewerCompactDateText(takenAtSeconds: Long, locale: Locale = Locale
 /** `#2369` 单击照片一键切换沉浸显隐状态。 */
 internal fun toggleViewerChrome(chromeVisible: Boolean): Boolean = !chromeVisible
 
+/** 顶栏单行 48dp IconButton + 上下各 6dp 内边距 = 60dp，活跃视频播放态为播放器顶部留出等高安全内边距，避免与原生播控重叠。 */
+internal const val VIEWER_TOP_CHROME_HEIGHT_DP = 60
+
+/** 视频查看页在不同播放阶段下的顶栏/底栏可见性与播放器顶部安全内边距投影。 */
+internal data class VideoViewerChromeState(
+    val topChromeVisible: Boolean,
+    val bottomChromeVisible: Boolean,
+    val stageTopPaddingDp: Int,
+)
+
+/**
+ * 活跃视频播放态（`VideoPhase.Ready`）规则：
+ * 1. 自动隐藏底栏信息条（`bottomChromeVisible = false`），把底部空间 100% 让给原生 `PlayerView` 播控与进度条；
+ * 2. 强制保持顶栏可见（`topChromeVisible = true`），防止从沉浸隐藏态进入播放后因播放器吞掉点击而丢失返回键与静音/`···` 菜单；
+ * 3. 舞台顶部留出与顶栏等高的 `VIEWER_TOP_CHROME_HEIGHT_DP` 安全内边距，确保顶栏与播放器画面/控件零重叠。
+ * 封面态/加载态保持原有单击切换沉浸态与底部信息条展示。
+ */
+internal fun projectVideoViewerChrome(
+    chromeVisible: Boolean,
+    isVideoReady: Boolean,
+): VideoViewerChromeState = if (isVideoReady) {
+    VideoViewerChromeState(
+        topChromeVisible = true,
+        bottomChromeVisible = false,
+        stageTopPaddingDp = VIEWER_TOP_CHROME_HEIGHT_DP,
+    )
+} else {
+    VideoViewerChromeState(
+        topChromeVisible = chromeVisible,
+        bottomChromeVisible = chromeVisible,
+        stageTopPaddingDp = 0,
+    )
+}
+
 /** `#2369` / `#2370` 全屏看图页「···」菜单互斥主动作投影。 */
 internal sealed interface ViewerPrimaryMenuAction {
     data object SaveToGallery : ViewerPrimaryMenuAction

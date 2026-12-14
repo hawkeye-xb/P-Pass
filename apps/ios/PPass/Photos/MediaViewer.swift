@@ -5,6 +5,9 @@ import PPassCore
 import SwiftUI
 
 struct MediaViewer: View {
+    /// 顶栏固定视觉高度（44pt 按钮行 + 上下各 4pt 内边距 = 52pt），供活跃视频播放态顶部避让 `AVPlayerViewController` 原生控件。
+    static let topOverlayBarHeight: CGFloat = 52
+
     let session: ViewerSession
     let timeline: TimelineSource
     let media: MediaLibrary
@@ -17,6 +20,7 @@ struct MediaViewer: View {
     let requireWriteOrPresentBuyout: () -> Bool
     let onPresentBuyout: () -> Void
     let onRemovedFromPhone: (Set<String>) -> Void
+    let onSavedToGallery: () async -> Void
     @Environment(\.dismiss) private var dismiss
     @StateObject private var state: ViewerState
     @StateObject private var removal = DeviceRemovalController()
@@ -29,6 +33,7 @@ struct MediaViewer: View {
     @State private var sharedFile: URL?
     @State private var shareLease: OriginalAssetLease?
     @State private var pageStates: [String: PageAssetState] = [:]
+    @State private var pendingRemovalHash: String?
 
     init(
         session: ViewerSession,
@@ -43,6 +48,7 @@ struct MediaViewer: View {
         requireWriteOrPresentBuyout: @escaping () -> Bool = { true },
         onPresentBuyout: @escaping () -> Void = {},
         onRemovedFromPhone: @escaping (Set<String>) -> Void = { _ in },
+        onSavedToGallery: @escaping () async -> Void = {},
         state: ViewerState? = nil
     ) {
         self.session = session
@@ -57,8 +63,20 @@ struct MediaViewer: View {
         self.requireWriteOrPresentBuyout = requireWriteOrPresentBuyout
         self.onPresentBuyout = onPresentBuyout
         self.onRemovedFromPhone = onRemovedFromPhone
+        self.onSavedToGallery = onSavedToGallery
         _localProjection = State(initialValue: cleanupProjection)
         _state = StateObject(wrappedValue: state ?? ViewerState(index: session.start, isOnline: isOnline))
+    }
+
+    /// 存回系统相册后主动失效 L2 缓存池并重建投影，避免菜单落入「存回」与「移除」双空状态。
+    @MainActor
+    static func refreshProjectionAfterSave(
+        safeCleanup: (any SafeCleanupService)?
+    ) async -> SafeCleanupProjection? {
+        guard let safeCleanup else { return nil }
+        safeCleanup.invalidatePool()
+        let pool = await safeCleanup.loadPool()
+        return SafeCleanupProjection(pool: pool)
     }
 
     private var current: TimelineItem { session.items[min(max(state.index, 0), session.items.count - 1)] }
@@ -86,23 +104,31 @@ struct MediaViewer: View {
     }
 
     var body: some View {
+        let showTopChrome = state.showsTopChrome
+        let showBottomChrome = state.showsBottomChrome(isCurrentVideo: current.isVideo)
         ZStack {
             PPColor.surfaceDark.ignoresSafeArea()
 
             pager
                 .ignoresSafeArea()
 
-            if state.chromeVisible {
+            if showTopChrome || showBottomChrome {
                 VStack(spacing: 0) {
-                    topOverlayBar
+                    if showTopChrome {
+                        topOverlayBar
+                            .transition(.opacity)
+                    }
                     Spacer(minLength: 0)
-                    bottomInfoOverlayBar
+                    if showBottomChrome {
+                        bottomInfoOverlayBar
+                            .transition(.opacity)
+                    }
                 }
-                .transition(.opacity)
             }
         }
-        .animation(.easeInOut(duration: 0.2), value: state.chromeVisible)
-        .statusBarHidden(!state.chromeVisible)
+        .animation(.easeInOut(duration: 0.2), value: showTopChrome)
+        .animation(.easeInOut(duration: 0.2), value: showBottomChrome)
+        .statusBarHidden(!showTopChrome)
         .preferredColorScheme(.dark)
         .tint(PPColor.paper)
         .ppToast($toast)
@@ -143,6 +169,8 @@ struct MediaViewer: View {
         .onDisappear {
             work?.cancel()
             removal.cancelActiveWork()
+            state.toggleActiveLivePhoto = nil
+            state.requestActiveOriginal = nil
         }
     }
 
@@ -210,12 +238,15 @@ struct MediaViewer: View {
                 case .removeFromPhone(let releasableBytes):
                     if safeCleanup != nil {
                         Button(role: .destructive) {
-                            _ = removal.requestSingleRemoval(
-                                hash: current.id,
+                            let targetHash = current.id
+                            if removal.requestSingleRemoval(
+                                hash: targetHash,
                                 projection: localProjection,
                                 isOnline: isOnline,
                                 requireWrite: requireWriteOrPresentBuyout
-                            )
+                            ) {
+                                pendingRemovalHash = targetHash
+                            }
                         } label: {
                             Label(
                                 ViewerPresentationProjection.removeActionLabel(releasableBytes: releasableBytes),
@@ -237,6 +268,7 @@ struct MediaViewer: View {
             .accessibilityLabel(L.s("source_more_actions"))
             .accessibilityIdentifier("viewerMoreMenu")
         }
+        .frame(height: 44)
         .padding(.horizontal, 12)
         .padding(.vertical, 4)
         .background(PPColor.surfaceDark.opacity(0.68).ignoresSafeArea(edges: .top))
@@ -253,16 +285,18 @@ struct MediaViewer: View {
             pageState: currentPageState,
             isOnline: isOnline,
             onRequestOriginal: {
-                state.requestActiveOriginal?()
+                state.requestActiveOriginal?(isOnline)
             }
         )
     }
 
     private func handleRemovedFromPhone(removedIds: Set<String>) {
+        let targetHash = pendingRemovalHash ?? current.id
+        pendingRemovalHash = nil
         if !removedIds.isEmpty {
             localProjection = localProjection.removing(localIdentifiers: removedIds)
         }
-        let targetHash = current.id
+        let targetItem = session.items.first(where: { $0.id == targetHash }) ?? current
         if let existing = pageStates[targetHash] {
             pageStates[targetHash] = PageAssetState(
                 hash: existing.hash,
@@ -280,8 +314,8 @@ struct MediaViewer: View {
                 displaySource: .preview1440,
                 loadPhase: .idle,
                 localFileURL: nil,
-                declaredBytes: current.bytes,
-                isVideo: current.isVideo
+                declaredBytes: targetItem.bytes,
+                isVideo: targetItem.isVideo
             )
         }
         onRemovedFromPhone(removedIds)
@@ -349,6 +383,7 @@ struct MediaViewer: View {
                     toast = L.s("saved_to_gallery")
                     Haptics.success()
                 }
+                await handleSavedToGallery(item: item)
             } catch let failure as OriginalAssetFailure {
                 AppLog.log("viewer save: coordinator failed: \(failure)")
                 toast = failure.userMessage(forSave: true)
@@ -389,11 +424,31 @@ struct MediaViewer: View {
                 toast = L.s("saved_to_gallery")
                 Haptics.success()
             }
+            await handleSavedToGallery(item: item)
         } catch {
             AppLog.log("viewer save: media library failed: \(error)")
             toast = L.s("share_download_failed")
             Haptics.failure()
         }
+    }
+
+    private func handleSavedToGallery(item: TimelineItem) async {
+        if let refreshed = await Self.refreshProjectionAfterSave(safeCleanup: safeCleanup) {
+            localProjection = refreshed
+        }
+        if originals == nil {
+            let existing = currentPageState
+            pageStates[item.id] = PageAssetState(
+                hash: existing.hash,
+                inSystemGallery: true,
+                displaySource: existing.displaySource,
+                loadPhase: existing.loadPhase,
+                localFileURL: existing.localFileURL,
+                declaredBytes: existing.declaredBytes,
+                isVideo: existing.isVideo
+            )
+        }
+        await onSavedToGallery()
     }
 
     private func prepareShare() async {
@@ -1378,7 +1433,9 @@ private struct ViewerPage: View {
     var onSingleTap: () -> Void = {}
     var onPageStateChanged: (PageAssetState) -> Void = { _ in }
     var onActiveLivePhaseChanged: (LivePhotoPlaybackModel.Phase) -> Void = { _ in }
-    var onBindActiveHandlers: ((_ toggleLive: @escaping () -> Void, _ requestOriginal: @escaping () -> Void) -> Void)? = nil
+    var onActiveVideoPlayingChanged: (Bool) -> Void = { _ in }
+    var onVideoPlayRequested: () -> Void = {}
+    var onBindActiveHandlers: ((_ toggleLive: @escaping () -> Void, _ requestOriginal: @escaping (Bool) -> Void) -> Void)? = nil
     var onShowToast: (String) -> Void = { _ in }
     var onShareOriginal: () -> Void = {}
     @Environment(\.scenePhase) private var scenePhase
@@ -1403,7 +1460,9 @@ private struct ViewerPage: View {
         onSingleTap: @escaping () -> Void = {},
         onPageStateChanged: @escaping (PageAssetState) -> Void = { _ in },
         onActiveLivePhaseChanged: @escaping (LivePhotoPlaybackModel.Phase) -> Void = { _ in },
-        onBindActiveHandlers: ((_ toggleLive: @escaping () -> Void, _ requestOriginal: @escaping () -> Void) -> Void)? = nil,
+        onActiveVideoPlayingChanged: @escaping (Bool) -> Void = { _ in },
+        onVideoPlayRequested: @escaping () -> Void = {},
+        onBindActiveHandlers: ((_ toggleLive: @escaping () -> Void, _ requestOriginal: @escaping (Bool) -> Void) -> Void)? = nil,
         onShowToast: @escaping (String) -> Void = { _ in },
         onShareOriginal: @escaping () -> Void = {}
     ) {
@@ -1417,6 +1476,8 @@ private struct ViewerPage: View {
         self.onSingleTap = onSingleTap
         self.onPageStateChanged = onPageStateChanged
         self.onActiveLivePhaseChanged = onActiveLivePhaseChanged
+        self.onActiveVideoPlayingChanged = onActiveVideoPlayingChanged
+        self.onVideoPlayRequested = onVideoPlayRequested
         self.onBindActiveHandlers = onBindActiveHandlers
         self.onShowToast = onShowToast
         self.onShareOriginal = onShareOriginal
@@ -1437,12 +1498,18 @@ private struct ViewerPage: View {
         max(1440, min(Int(1200 * displayScale), OriginalImageDecoder.maxDecodeEdgeCap))
     }
 
+    private var isVideoReady: Bool {
+        if case .ready = video.phase { return true }
+        return false
+    }
+
     private func bindActivePageCallbacksIfNeeded() {
         guard active else { return }
         onActiveLivePhaseChanged(livePhoto.phase)
+        onActiveVideoPlayingChanged(item.isVideo && isVideoReady)
         onBindActiveHandlers?(
             { livePhoto.toggle(stillImage: assetModel.hdImage ?? image) },
-            { triggerViewOriginal() }
+            { liveIsOnline in triggerViewOriginal(isOnline: liveIsOnline) }
         )
     }
 
@@ -1469,6 +1536,14 @@ private struct ViewerPage: View {
         .onChange(of: livePhoto.phase) { newPhase in
             if active {
                 onActiveLivePhaseChanged(newPhase)
+            }
+        }
+        .onChange(of: video.phase) { newPhase in
+            if active {
+                if case .fetching = newPhase {
+                    onVideoPlayRequested()
+                }
+                onActiveVideoPlayingChanged(item.isVideo && isVideoReady)
             }
         }
         .onChange(of: active) { now in
@@ -1542,15 +1617,15 @@ private struct ViewerPage: View {
         )
     }
 
-    private func triggerViewOriginal() {
-        if !isOnline && !assetModel.state.isLoadingOriginal {
+    private func triggerViewOriginal(isOnline currentOnline: Bool) {
+        if !currentOnline && !assetModel.state.isLoadingOriginal {
             onShowToast(L.s("viewer_original_computer_offline"))
             Haptics.failure()
             return
         }
         guard !assetModel.state.isLoadingOriginal else { return }
         Task {
-            await assetModel.requestViewOriginal(isOnline: isOnline, maxDisplayPixelSize: maxDisplayPixelSize)
+            await assetModel.requestViewOriginal(isOnline: currentOnline, maxDisplayPixelSize: maxDisplayPixelSize)
             if let err = assetModel.lastError {
                 onShowToast(err)
                 Haptics.failure()
@@ -1577,6 +1652,7 @@ private struct ViewerPage: View {
                 onRetry: video.retry,
                 onShareOriginal: onShareOriginal
             )
+            .padding(.top, MediaViewer.topOverlayBarHeight)
         case .cover, .noRoom, .failed:
             VideoCover(
                 image: image,
@@ -2677,15 +2753,37 @@ final class ViewerState: ObservableObject {
     @Published var isOnline: Bool
     @Published var chromeVisible = true
     @Published var activeLivePhase: LivePhotoPlaybackModel.Phase = .still
+    @Published var activeVideoPlaying = false
     var toggleActiveLivePhoto: (() -> Void)?
-    var requestActiveOriginal: (() -> Void)?
+    var requestActiveOriginal: ((Bool) -> Void)?
 
     init(index: Int, isOnline: Bool = true) {
         self.index = index
         self.isOnline = isOnline
     }
 
+    /// 活跃视频播放态始终展示顶栏，避免返回键与「···」菜单被播放器吞掉点击后无法召回。
+    var showsTopChrome: Bool {
+        chromeVisible || activeVideoPlaying
+    }
+
+    /// 活跃视频播放态自动隐藏底栏信息条，把底部空间 100% 让给系统原生视频播控与进度条。
+    func showsBottomChrome(isCurrentVideo: Bool) -> Bool {
+        chromeVisible && !(isCurrentVideo && activeVideoPlaying)
+    }
+
+    func setActiveVideoPlaying(_ playing: Bool) {
+        activeVideoPlaying = playing
+        if playing, !chromeVisible {
+            chromeVisible = true
+        }
+    }
+
     func toggleChrome() {
+        guard !activeVideoPlaying else {
+            chromeVisible = true
+            return
+        }
         chromeVisible.toggle()
     }
 }
@@ -2717,6 +2815,16 @@ private struct PageSlot: View {
             onActiveLivePhaseChanged: { phase in
                 if state.index == index {
                     state.activeLivePhase = phase
+                }
+            },
+            onActiveVideoPlayingChanged: { playing in
+                if state.index == index {
+                    state.setActiveVideoPlaying(playing)
+                }
+            },
+            onVideoPlayRequested: {
+                if state.index == index {
+                    state.chromeVisible = true
                 }
             },
             onBindActiveHandlers: { toggleLive, requestOriginal in
@@ -2794,6 +2902,7 @@ private struct PageViewer: UIViewControllerRepresentable {
             guard completed, let i = (pvc.viewControllers?.first as? IndexedHost)?.pageIndex else { return }
             parent.state.zoomed = false
             parent.state.activeLivePhase = .still
+            parent.state.setActiveVideoPlaying(false)
             parent.state.index = i
             trim(around: i)
         }

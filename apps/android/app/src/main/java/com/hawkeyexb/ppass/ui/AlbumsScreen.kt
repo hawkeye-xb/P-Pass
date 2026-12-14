@@ -809,6 +809,7 @@ private fun AlbumDetailScreen(
                 onBackOrCancel = {
                     if (multiSelect.active) {
                         batchJob?.cancel()
+                        removalController?.cancelPendingBeforeSystemSubmit()
                         multiSelect = multiSelect.clear()
                     } else {
                         onBack()
@@ -816,6 +817,7 @@ private fun AlbumDetailScreen(
                 },
                 onCancelMultiSelect = {
                     batchJob?.cancel()
+                    removalController?.cancelPendingBeforeSystemSubmit()
                     multiSelect = multiSelect.clear()
                 },
                 onEnterMultiSelect = { multiSelect = multiSelect.enterEmpty() },

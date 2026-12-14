@@ -498,6 +498,9 @@ struct AlbumDetailScreen: View {
                 onPresentBuyout: { app.presentBuyout(trigger: .expiredGate) },
                 onRemovedFromPhone: { removedIds in
                     app.applyRemovedFromPhone(localIdentifiers: removedIds)
+                },
+                onSavedToGallery: {
+                    await app.reloadCleanupProjection(forceReload: false)
                 }
             )
         }
@@ -678,6 +681,9 @@ struct AlbumDetailScreen: View {
             isOnline: isOnline
         ) { done, total in
             batchStatus = .saving(completed: done, total: total)
+        }
+        if summary.saved > 0 || summary.alreadyExisted > 0 {
+            await app.reloadCleanupProjection(forceReload: true)
         }
         toast = BatchMediaActions.saveSummaryText(summary)
         if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }

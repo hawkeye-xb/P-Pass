@@ -577,6 +577,7 @@ internal fun PhotosScreen(
     if (multiSelect.active) {
         BackHandler {
             batchJob?.cancel()
+            removalController?.cancelPendingBeforeSystemSubmit()
             multiSelect = multiSelect.clear()
         }
     }
@@ -690,6 +691,7 @@ internal fun PhotosScreen(
                 )
                 androidx.compose.material3.TextButton(onClick = {
                     batchJob?.cancel()
+                    removalController?.cancelPendingBeforeSystemSubmit()
                     multiSelect = multiSelect.clear()
                 }) {
                     Text(
@@ -1196,8 +1198,10 @@ internal fun MediaViewer(
                 asset = asset,
                 isMine = isMine,
                 onClose = onClose,
+                isActivePage = isActivePage,
                 chromeVisible = chromeVisible,
                 onToggleChrome = { chromeVisible = toggleViewerChrome(chromeVisible) },
+                onEnsureChromeVisible = { chromeVisible = true },
                 cleanupProjection = cleanupProjection,
                 osTrashSupported = removalController?.isOsSupported == true,
                 removalBusy = removalBusy,

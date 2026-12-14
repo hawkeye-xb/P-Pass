@@ -491,4 +491,122 @@ class ViewerRedesignAndDeviceRemovalTest {
             VIEWER_COMPACT_ORIGINAL_BUTTON_HEIGHT_DP < VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP,
         )
     }
+
+    @Test
+    fun video_cover_supports_immersive_while_ready_playback_hides_bottom_and_locks_top_bar() {
+        // 1) 视频封面态（未点击播放）：显示底栏并支持单击切换沉浸隐藏
+        val coverVisible = projectVideoViewerChrome(chromeVisible = true, isVideoReady = false)
+        assertTrue(coverVisible.topChromeVisible)
+        assertTrue(coverVisible.bottomChromeVisible)
+        assertEquals(0, coverVisible.stageTopPaddingDp)
+
+        val coverImmersive = projectVideoViewerChrome(chromeVisible = false, isVideoReady = false)
+        assertFalse(coverImmersive.topChromeVisible)
+        assertFalse(coverImmersive.bottomChromeVisible)
+        assertEquals(0, coverImmersive.stageTopPaddingDp)
+
+        // 2) 进入活跃视频播放态（VideoPhase.Ready）：底栏强制隐藏（0 遮挡原生播控），顶栏强制可见且留出顶栏安全高度
+        val playingFromVisible = projectVideoViewerChrome(chromeVisible = true, isVideoReady = true)
+        assertTrue(playingFromVisible.topChromeVisible)
+        assertFalse(playingFromVisible.bottomChromeVisible)
+        assertEquals(VIEWER_TOP_CHROME_HEIGHT_DP, playingFromVisible.stageTopPaddingDp)
+
+        // 3) 即使从沉浸隐藏态（chromeVisible = false）进入播放，返回键所在顶栏也强制可见，绝不被困
+        val playingFromImmersive = projectVideoViewerChrome(chromeVisible = false, isVideoReady = true)
+        assertTrue("从沉浸隐藏态进入视频播放时顶栏返回键必须强制可见", playingFromImmersive.topChromeVisible)
+        assertFalse("视频播放态必须隐藏底栏信息条，防止压住原生播控条", playingFromImmersive.bottomChromeVisible)
+        assertEquals(VIEWER_TOP_CHROME_HEIGHT_DP, playingFromImmersive.stageTopPaddingDp)
+    }
+
+    @Test
+    fun batch_action_bar_narrow_screen_padding_budget_prevents_four_button_truncation() {
+        assertEquals(6, BATCH_BAR_BUTTON_HORIZONTAL_PADDING_DP)
+        assertEquals(4, BATCH_BAR_BUTTON_VERTICAL_PADDING_DP)
+        assertEquals(48, BATCH_BAR_BUTTON_MIN_WIDTH_DP)
+        // 360dp 窄屏减去左右各 8dp 边距余 344dp；4 按钮水平内边距总和仅 4 * 12 = 48dp，留足 296dp 给中英文标签
+        val availableWidthDp = 360 - 8 * 2
+        val totalHorizontalPaddingDp = 4 * (BATCH_BAR_BUTTON_HORIZONTAL_PADDING_DP * 2)
+        assertTrue(
+            "360dp 窄屏 4 按钮扣除内边距后剩余文本宽度应 >= 280dp",
+            availableWidthDp - totalHorizontalPaddingDp >= 280,
+        )
+    }
+
+    @Test
+    fun ledger_failure_after_trash_preserves_removed_count_and_flags_ledger_failed() = runTest {
+        val controller = DeviceRemovalController<List<String>>(
+            sdkInt = 34,
+            scope = this,
+            loadPool = { samplePool() },
+            executorFactory = { launch ->
+                SafeCleanupExecutor(
+                    sdkInt = 34,
+                    checkCapability = {},
+                    verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                    submit = { uris -> uris },
+                    launch = launch,
+                    release = { throw CleanupAbort(CleanupFailure.LEDGER_FAILED, "db locked") },
+                )
+            },
+            settlementScope = this,
+        )
+        controller.refreshPoolAndAwait()
+
+        assertTrue(controller.requestSingle(localHash, isOnline = true))
+        controller.confirmRemoval()
+        advanceUntilIdle()
+        controller.onTrashResult(true)
+        controller.joinActiveWork()
+        advanceUntilIdle()
+
+        val event = controller.event.value as? DeviceRemovalEvent.Removed
+        assertNotNull("已移入回收站但落账失败时必须保留 Removed 事件而非伪报未移除", event)
+        assertEquals(1, event!!.removedCount)
+        assertEquals(4_200_000L, event.freedBytes)
+        assertTrue("落账失败必须透传 ledgerFailed = true 给界面提示", event.ledgerFailed)
+        assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
+    }
+
+    @Test
+    fun cancel_pending_before_system_submit_clears_confirm_without_aborting_submitted_launch() = runTest {
+        val controller = DeviceRemovalController<List<String>>(
+            sdkInt = 34,
+            scope = this,
+            loadPool = { samplePool() },
+            executorFactory = { launch ->
+                SafeCleanupExecutor(
+                    sdkInt = 34,
+                    checkCapability = {},
+                    verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                    submit = { uris -> uris },
+                    launch = launch,
+                    release = {},
+                )
+            },
+            settlementScope = this,
+        )
+        controller.refreshPoolAndAwait()
+
+        // 未提交系统前退出多选：清理确认弹窗
+        assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
+        assertNotNull(controller.pendingConfirm.value)
+        controller.cancelPendingBeforeSystemSubmit()
+        assertNull(controller.pendingConfirm.value)
+
+        // 已交给系统回收站弹窗后退出多选：不伪造取消，继续等待系统真实结果并完成结算
+        assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
+        controller.confirmRemoval()
+        advanceUntilIdle()
+        assertNotNull(controller.pendingLaunch.value)
+
+        controller.cancelPendingBeforeSystemSubmit()
+        assertNotNull("已提交系统的请求不得被退出多选直接伪造取消", controller.pendingLaunch.value)
+        controller.onTrashResult(true)
+        controller.joinActiveWork()
+        advanceUntilIdle()
+
+        val removed = controller.event.value as? DeviceRemovalEvent.Removed
+        assertNotNull(removed)
+        assertEquals(1, removed!!.removedCount)
+    }
 }

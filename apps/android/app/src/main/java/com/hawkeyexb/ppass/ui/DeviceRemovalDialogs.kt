@@ -124,7 +124,9 @@ internal fun rememberDeviceRemovalController(
             is DeviceRemovalEvent.Removed -> {
                 currentRemoved(current)
                 val sizeText = Formatter.formatShortFileSize(context, current.freedBytes)
-                val msg = if (current.isSingle && current.removedCount == 1) {
+                val msg = if (current.ledgerFailed) {
+                    context.getString(R.string.cleanup_failure_ledger)
+                } else if (current.isSingle && current.removedCount == 1) {
                     context.getString(R.string.remove_from_phone_done_single, sizeText)
                 } else {
                     context.getString(R.string.remove_from_phone_done_batch, current.removedCount, sizeText)

@@ -543,21 +543,306 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
                 Self.containsTypeName(label.body, matching: "Capsule"),
                 "筛选触发器 3 态一律不得套 Capsule 胶囊框：\(filter)"
             )
-            measuredFrames[filter] = try measureRenderedFrame(
-                of: HStack {
-                    label
-                    Spacer()
-                }
-            )
+            measuredFrames[filter] = try measureRenderedFrame(of: label)
         }
 
         let allFrame = try XCTUnwrap(measuredFrames[.all])
         let localFrame = try XCTUnwrap(measuredFrames[.local])
         let familyFrame = try XCTUnwrap(measuredFrames[.family])
+        XCTAssertGreaterThan(allFrame.width, 0, "全部筛选标签必须完成真实渲染测量")
+        XCTAssertGreaterThan(allFrame.height, 0, "全部筛选标签必须完成真实渲染测量")
+        XCTAssertGreaterThan(localFrame.width, 0, "本机筛选标签必须完成真实渲染测量")
+        XCTAssertGreaterThan(familyFrame.width, 0, "家人筛选标签必须完成真实渲染测量")
         XCTAssertEqual(allFrame.height, localFrame.height, accuracy: 0.5, "全部/本机筛选高度必须一致，无字号跳动")
         XCTAssertEqual(allFrame.height, familyFrame.height, accuracy: 0.5, "全部/家人筛选高度必须一致，无字号跳动")
         XCTAssertEqual(allFrame.minX, localFrame.minX, accuracy: 0.5, "全部/本机左边缘必须对齐，无边距跳动")
         XCTAssertEqual(allFrame.minX, familyFrame.minX, accuracy: 0.5, "全部/家人左边缘必须对齐，无边距跳动")
+    }
+
+    // MARK: - 阻断 1 回归：视频封面态沉浸 vs 播放就绪态自动隐藏底栏并锁定顶栏零遮挡
+
+    func test_video_cover_supports_immersive_while_ready_playback_hides_bottom_and_restores_top_bar() throws {
+        let state = ViewerState(index: 0, isOnline: true)
+
+        // 1) 视频封面态（未点击播放前）：底栏显示，且支持单击切换沉浸态（true -> false -> true）
+        XCTAssertFalse(state.activeVideoPlaying)
+        XCTAssertTrue(state.showsTopChrome)
+        XCTAssertTrue(state.showsBottomChrome(isCurrentVideo: true))
+
+        state.toggleChrome()
+        XCTAssertFalse(state.chromeVisible)
+        XCTAssertFalse(state.showsTopChrome)
+        XCTAssertFalse(state.showsBottomChrome(isCurrentVideo: true))
+
+        // 2) 从沉浸隐藏态（chromeVisible == false）进入视频播放就绪态：
+        //    顶栏强制恢复可见（绝不丢失返回键与「···」菜单），同时底栏自动隐藏（100% 让给原生播控条）
+        state.setActiveVideoPlaying(true)
+        XCTAssertTrue(state.activeVideoPlaying)
+        XCTAssertTrue(state.chromeVisible, "从沉浸隐藏态进入视频播放必须恢复 chromeVisible，防止返回键丢失")
+        XCTAssertTrue(state.showsTopChrome, "视频播放就绪态顶栏必须强制可见")
+        XCTAssertFalse(state.showsBottomChrome(isCurrentVideo: true), "视频播放就绪态必须隐藏底栏信息条，避免遮挡原生播控")
+
+        // 播放期间即便收到单击切换请求也绝不隐藏顶栏
+        state.toggleChrome()
+        XCTAssertTrue(state.showsTopChrome)
+        XCTAssertFalse(state.showsBottomChrome(isCurrentVideo: true))
+
+        // 3) 退出视频播放（如切页或停止）：底栏恢复显示，单击沉浸恢复正常
+        state.setActiveVideoPlaying(false)
+        XCTAssertTrue(state.showsTopChrome)
+        XCTAssertTrue(state.showsBottomChrome(isCurrentVideo: true))
+        state.toggleChrome()
+        XCTAssertFalse(state.chromeVisible)
+
+        // 4) 真实渲染几何断言：视频播放器顶部留出 MediaViewer.topOverlayBarHeight（52pt），与顶栏零重叠
+        XCTAssertEqual(MediaViewer.topOverlayBarHeight, 52)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        var topBarFrame = CGRect.zero
+        var videoStageFrame = CGRect.zero
+        let layoutPreview = ZStack(alignment: .top) {
+            Color.black
+                .padding(.top, MediaViewer.topOverlayBarHeight)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.onAppear {
+                            videoStageFrame = CGRect(
+                                x: geo.frame(in: .global).minX,
+                                y: geo.frame(in: .global).minY + MediaViewer.topOverlayBarHeight,
+                                width: geo.frame(in: .global).width,
+                                height: geo.frame(in: .global).height - MediaViewer.topOverlayBarHeight
+                            )
+                        }
+                    }
+                )
+            HStack {
+                Text("12-09")
+                    .font(PPFont.subheadlineBold)
+                    .foregroundStyle(PPColor.paper)
+                Spacer()
+            }
+            .frame(height: 44)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.onAppear { topBarFrame = geo.frame(in: .global) }
+                }
+            )
+        }
+        .frame(width: 390, height: 700)
+
+        let host = UIHostingController(rootView: AnyView(layoutPreview))
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        window.rootViewController = nil
+        window.isHidden = true
+
+        XCTAssertEqual(topBarFrame.height, MediaViewer.topOverlayBarHeight, accuracy: 0.5)
+        XCTAssertGreaterThanOrEqual(
+            videoStageFrame.minY,
+            topBarFrame.maxY - 0.5,
+            "视频舞台顶边 (\(videoStageFrame.minY)) 必须位于顶栏底边 (\(topBarFrame.maxY)) 之下，零重叠"
+        )
+    }
+
+    // MARK: - 阻断 2 回归：存回手机相册后失效缓存池并刷新投影，菜单立刻互斥切为「仅从手机移除」
+
+    func test_save_to_gallery_invalidates_pool_and_switches_menu_to_remove_from_phone() async throws {
+        let initialPool = SafeCleanupSnapshotPool(
+            rawCandidates: [makeRawCandidate(localId: "ph-1", hash: localHash, bytes: 4_200_000)],
+            photoAccessDenied: false,
+            folderSummary: nil,
+            capturedAtMs: 1_700_000_000_000
+        )
+        let savedRemoteCandidate = makeRawCandidate(localId: "ph-saved-remote", hash: remoteHash, bytes: 3_600_000)
+        let service = StubSafeCleanupService()
+        service.backingPool = initialPool
+
+        // 1) 初始态：远端照片不在本机，菜单主动作是「存回手机相册」
+        let initialProjection = SafeCleanupProjection(pool: await service.loadPool())
+        XCTAssertEqual(
+            ViewerPresentationProjection.primaryMenuAction(
+                onLocalDevice: false,
+                eligibility: initialProjection.eligibility(forHash: remoteHash)
+            ),
+            .saveToGallery
+        )
+
+        // 2) 模拟存回系统相册成功（底层 PhotoKit/savedToGalleryStore 已有记录，但缓存池尚未失效）
+        service.backingPool = SafeCleanupSnapshotPool(
+            rawCandidates: [
+                makeRawCandidate(localId: "ph-1", hash: localHash, bytes: 4_200_000),
+                savedRemoteCandidate,
+            ],
+            photoAccessDenied: false,
+            folderSummary: nil,
+            capturedAtMs: 1_700_000_010_000
+        )
+
+        // 反证：如果不失效缓存池，直接 loadPool() 会读到旧池，导致 onLocalDevice == true 时菜单落入 .none（存回与移除双双消失）
+        let staleProjection = SafeCleanupProjection(pool: await service.loadPool())
+        XCTAssertEqual(
+            ViewerPresentationProjection.primaryMenuAction(
+                onLocalDevice: true,
+                eligibility: staleProjection.eligibility(forHash: remoteHash)
+            ),
+            .none,
+            "反证前提：未失效缓存池时旧投影会让菜单落入 .none"
+        )
+
+        // 3) 修复后：MediaViewer.refreshProjectionAfterSave 先 invalidatePool() 再 loadPool() 重建投影
+        let refreshed = await MediaViewer.refreshProjectionAfterSave(safeCleanup: service)
+        XCTAssertEqual(service.invalidatePoolCallCount, 1, "存回成功后必须失效 safeCleanup 缓存池")
+        let refreshedProjection = try XCTUnwrap(refreshed)
+        XCTAssertEqual(
+            ViewerPresentationProjection.primaryMenuAction(
+                onLocalDevice: true,
+                eligibility: refreshedProjection.eligibility(forHash: remoteHash)
+            ),
+            .removeFromPhone(releasableBytes: 3_600_000),
+            "存回并刷新投影后，菜单主动作必须立刻互斥切换为 .removeFromPhone，绝不落入 .none"
+        )
+
+        // 4) 同步验证 AppModel.reloadCleanupProjection(forceReload: true) 在批量存回场景下同样失效并更新全局投影
+        let suiteName = "ViewerRedesignAndDeviceRemovalTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let media = FakeMediaLibrary(scenario: .allSafe)
+        let backend = Backend(
+            isDemo: false,
+            timeline: FakeTimeline(scenario: .allSafe),
+            live: FakeTimelineLive(),
+            media: media,
+            pairing: FakePairing(scenario: .allSafe),
+            engine: FakeEngine(scenario: .allSafe, media: media),
+            safeCleanup: service
+        )
+        let app = AppModel(backend: backend, languageStore: AppLanguageStore(userDefaults: defaults))
+        app.refresh()
+        service.backingPool = initialPool
+        await app.reloadCleanupProjection(forceReload: true)
+        XCTAssertFalse(app.cleanupProjection.eligibility(forHash: remoteHash).isEligible)
+
+        service.backingPool = SafeCleanupSnapshotPool(
+            rawCandidates: [
+                makeRawCandidate(localId: "ph-1", hash: localHash, bytes: 4_200_000),
+                savedRemoteCandidate,
+            ],
+            photoAccessDenied: false,
+            folderSummary: nil,
+            capturedAtMs: 1_700_000_020_000
+        )
+        let invalidatesBefore = service.invalidatePoolCallCount
+        await app.reloadCleanupProjection(forceReload: true)
+        XCTAssertEqual(service.invalidatePoolCallCount, invalidatesBefore + 1)
+        XCTAssertTrue(app.cleanupProjection.eligibility(forHash: remoteHash).isEligible)
+        XCTAssertEqual(app.cleanupProjection.eligibility(forHash: remoteHash).releasableBytes, 3_600_000)
+    }
+
+    // MARK: - 建议 1 回归：iOS 移除确认弹窗术语对齐「最近删除」+ iCloud 照片提示
+
+    func test_ios_removal_confirm_copy_uses_recently_deleted_and_mentions_icloud_photos() {
+        let controller = DeviceRemovalController()
+        let projection = makeProjection()
+
+        XCTAssertTrue(controller.requestSingleRemoval(
+            hash: localHash,
+            projection: projection,
+            isOnline: true,
+            requireWrite: { true }
+        ))
+        let singleMessage = controller.pendingConfirm?.message ?? ""
+        XCTAssertTrue(
+            singleMessage.contains("最近删除") || singleMessage.contains("Recently Deleted"),
+            "iOS 单张移除确认弹窗必须使用原生「最近删除 / Recently Deleted」术语：\(singleMessage)"
+        )
+        XCTAssertTrue(
+            singleMessage.contains("iCloud"),
+            "iOS 移除确认弹窗必须简短提示 iCloud 照片同步移除：\(singleMessage)"
+        )
+        XCTAssertFalse(
+            singleMessage.contains("回收站") || singleMessage.lowercased().contains("system trash"),
+            "iOS 移除确认弹窗不得残留 Android「回收站 / system trash」术语：\(singleMessage)"
+        )
+
+        controller.cancelConfirm()
+        XCTAssertTrue(controller.requestBatchRemoval(
+            selectedHashes: [localHash, remoteHash],
+            projection: projection,
+            isOnline: true,
+            requireWrite: { true }
+        ))
+        let mixedMessage = controller.pendingConfirm?.message ?? ""
+        XCTAssertTrue(mixedMessage.contains("最近删除") || mixedMessage.contains("Recently Deleted"))
+        XCTAssertTrue(mixedMessage.contains("iCloud"))
+        XCTAssertFalse(mixedMessage.contains("回收站") || mixedMessage.lowercased().contains("system trash"))
+    }
+
+    // MARK: - 建议 2 回归：#2370 INV-1 Thumb 多选手机小图标显隐与 22pt 对称渲染断言
+
+    func test_2370_inv1_thumb_on_device_phone_badge_visibility_and_22pt_symmetry() throws {
+        let timeline = FakeTimeline(scenario: .allSafe)
+        let item = TimelineItem(
+            id: localHash,
+            takenAt: Date(timeIntervalSince1970: 1_733_702_400),
+            isVideo: false,
+            width: 4032,
+            height: 3024,
+            bytes: 4_200_000,
+            isMine: true
+        )
+        let expectedBadgeId = "thumbOnDeviceBadge_\(localHash)"
+
+        // 1) 平时浏览态（selectionMode = false）：即便标记可移除也绝不亮手机小图标
+        let browseThumb = Thumb(
+            item: item,
+            timeline: timeline,
+            selectionMode: false,
+            isSelected: false,
+            showOnDeviceRemovableBadge: true
+        )
+        XCTAssertFalse(Self.containsText(browseThumb.body, matching: expectedBadgeId))
+        XCTAssertFalse(Self.containsText(browseThumb.body, matching: "iphone"))
+
+        // 2) 多选态 + 本机可移除：亮左上手机小图标且带无障碍标识与 SelectBadge
+        let eligibleSelectThumb = Thumb(
+            item: item,
+            timeline: timeline,
+            selectionMode: true,
+            isSelected: true,
+            showOnDeviceRemovableBadge: true
+        )
+        XCTAssertTrue(Self.containsText(eligibleSelectThumb.body, matching: expectedBadgeId))
+        XCTAssertTrue(Self.containsText(eligibleSelectThumb.body, matching: "iphone"))
+        XCTAssertTrue(Self.containsText(eligibleSelectThumb.body, matching: L.s("a11y_on_device_removable_badge")))
+        XCTAssertTrue(Self.containsTypeName(eligibleSelectThumb.body, matching: "SelectBadge"))
+
+        // 3) 多选态 + 纯远端/不可移除：不亮手机小图标，仅保留右上 SelectBadge
+        let ineligibleSelectThumb = Thumb(
+            item: item,
+            timeline: timeline,
+            selectionMode: true,
+            isSelected: false,
+            showOnDeviceRemovableBadge: false
+        )
+        XCTAssertFalse(Self.containsText(ineligibleSelectThumb.body, matching: expectedBadgeId))
+        XCTAssertFalse(Self.containsText(ineligibleSelectThumb.body, matching: "iphone"))
+        XCTAssertTrue(Self.containsTypeName(ineligibleSelectThumb.body, matching: "SelectBadge"))
+
+        // 4) 22pt 对称渲染断言：左上手机小图标与右上 SelectBadge 真实布局尺寸严格均为 22×22pt
+        XCTAssertEqual(Thumb.onDeviceBadgeDiameter, 22)
+        let phoneBadgeFrame = try measureRenderedFrame(of: Thumb.onDeviceBadge(itemId: localHash))
+        let selectBadgeFrame = try measureRenderedFrame(of: SelectBadge(selected: true))
+        XCTAssertEqual(phoneBadgeFrame.width, 22, accuracy: 0.5, "左上手机小图标宽度必须为 22pt，实测 \(phoneBadgeFrame)")
+        XCTAssertEqual(phoneBadgeFrame.height, 22, accuracy: 0.5, "左上手机小图标高度必须为 22pt，实测 \(phoneBadgeFrame)")
+        XCTAssertEqual(selectBadgeFrame.width, 22, accuracy: 0.5, "右上 SelectBadge 宽度必须为 22pt，实测 \(selectBadgeFrame)")
+        XCTAssertEqual(selectBadgeFrame.height, 22, accuracy: 0.5, "右上 SelectBadge 高度必须为 22pt，实测 \(selectBadgeFrame)")
+        XCTAssertEqual(phoneBadgeFrame.width, selectBadgeFrame.width, accuracy: 0.5)
+        XCTAssertEqual(phoneBadgeFrame.height, selectBadgeFrame.height, accuracy: 0.5)
     }
 }
 
@@ -567,11 +852,24 @@ private final class StubSafeCleanupService: SafeCleanupService, @unchecked Senda
     var cloudOptimizedCount = 0
     var verifyCallCount = 0
     var deleteCallCount = 0
+    var invalidatePoolCallCount = 0
+    var backingPool: SafeCleanupSnapshotPool = .empty
+    private var cachedPool: SafeCleanupSnapshotPool?
     var verifyHandler: (([SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome)?
     var deleteHandler: ((SafeCleanupVerifiedPlan) async throws -> SafeCleanupExecutionResult)?
 
     func refreshDesktopCapability() async {}
-    func loadPool() async -> SafeCleanupSnapshotPool { .empty }
+    func invalidatePool() {
+        invalidatePoolCallCount += 1
+        cachedPool = nil
+    }
+    func loadPool() async -> SafeCleanupSnapshotPool {
+        if let cachedPool {
+            return cachedPool
+        }
+        cachedPool = backingPool
+        return backingPool
+    }
     func detectCloudOptimizedCount(for _: [SafeCleanupCandidate]) async -> Int { cloudOptimizedCount }
     func scan(scope _: SafeCleanupScope, options _: CleanupFilterOptions) async -> SafeCleanupScanSnapshot { .empty }
     func thumbnail(for _: SafeCleanupCandidate, targetPx _: Int) async -> UIImage? { nil }

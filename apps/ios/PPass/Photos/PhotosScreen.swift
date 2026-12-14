@@ -103,6 +103,9 @@ struct PhotosScreen: View {
                 onPresentBuyout: { app.presentBuyout(trigger: .expiredGate) },
                 onRemovedFromPhone: { removedIds in
                     app.applyRemovedFromPhone(localIdentifiers: removedIds)
+                },
+                onSavedToGallery: {
+                    await app.reloadCleanupProjection(forceReload: false)
                 }
             )
         }
@@ -391,6 +394,9 @@ struct PhotosScreen: View {
         ) { done, total in
             batchStatus = .saving(completed: done, total: total)
         }
+        if summary.saved > 0 || summary.alreadyExisted > 0 {
+            await app.reloadCleanupProjection(forceReload: true)
+        }
         toast = BatchMediaActions.saveSummaryText(summary)
         if summary.failed == 0 { Haptics.success() } else { Haptics.failure() }
         multiSelect = multiSelect.cleared()
@@ -552,6 +558,18 @@ struct Thumb: View {
         1
     }
 
+    static let onDeviceBadgeDiameter: CGFloat = 22
+
+    static func onDeviceBadge(itemId: String) -> some View {
+        Image(systemName: "iphone")
+            .font(PPFont.iconCheckSmall)
+            .foregroundStyle(PPColor.paper)
+            .frame(width: onDeviceBadgeDiameter, height: onDeviceBadgeDiameter)
+            .background(PPColor.surfaceDark.opacity(0.68), in: Circle())
+            .accessibilityLabel(L.s("a11y_on_device_removable_badge"))
+            .accessibilityIdentifier("thumbOnDeviceBadge_\(itemId)")
+    }
+
     var body: some View {
         let ratio = Self.tileAspectRatio(width: item.width, height: item.height)
         let badge = Self.badge(for: item)
@@ -568,14 +586,8 @@ struct Thumb: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(alignment: .topLeading) {
                 if selectionMode && showOnDeviceRemovableBadge {
-                    Image(systemName: "iphone")
-                        .font(PPFont.iconCheckSmall)
-                        .foregroundStyle(PPColor.paper)
-                        .frame(width: 22, height: 22)
-                        .background(PPColor.surfaceDark.opacity(0.68), in: Circle())
+                    Self.onDeviceBadge(itemId: item.id)
                         .padding(6)
-                        .accessibilityLabel(L.s("a11y_on_device_removable_badge"))
-                        .accessibilityIdentifier("thumbOnDeviceBadge_\(item.id)")
                 }
             }
             .overlay(alignment: .topTrailing) {

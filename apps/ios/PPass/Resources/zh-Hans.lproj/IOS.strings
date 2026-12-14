@@ -287,3 +287,9 @@
 "ios_buyout_unlocked_detail_early_adopter" = "当前账号本人已永久免费解锁全部自动备份、单次挑图与安全释放手机空间功能。";
 "ios_buyout_unlocked_detail_personal" = "当前账号本人已永久解锁全部自动备份、单次挑图与安全释放手机空间功能。";
 "ios_buyout_unlocked_detail_family" = "全部自动备份、单次挑图与安全释放手机空间功能已永久解锁，并支持苹果家庭共享（最多 6 人）。";
+
+/* #2370：iOS 移除确认弹窗对齐原生「最近删除」术语并补齐 iCloud 照片同步移除说明，盖过 Android 共用 Localizable.strings 的「系统 30 天回收站」。 */
+"remove_from_phone_confirm_single" = "将移入「最近删除」保留 30 天（腾出 %1$@），电脑原图保留。若开启 iCloud 照片将同步移除。";
+"remove_from_phone_confirm_single_plain" = "将移入「最近删除」保留 30 天，电脑原图保留。若开启 iCloud 照片将同步移除。";
+"remove_from_phone_confirm_mixed" = "所选共 %1$ld 张，其中 %2$ld 张仍在手机且已核验可移除（腾出 %3$@），仅移入「最近删除」，电脑原图保留。若开启 iCloud 照片将同步移除。";
+"remove_from_phone_confirm_all" = "将这 %1$ld 张移入「最近删除」保留 30 天（腾出 %2$@），电脑原图保留。若开启 iCloud 照片将同步移除。";

@@ -46,6 +46,7 @@ internal sealed interface DeviceRemovalEvent {
         val freedBytes: Long,
         val removedMediaIds: Set<Long>,
         val removedHashes: Set<String>,
+        val ledgerFailed: Boolean = false,
     ) : DeviceRemovalEvent
 
     data class Notice(val kind: DeviceRemovalNoticeKind) : DeviceRemovalEvent
@@ -246,6 +247,16 @@ internal class DeviceRemovalController<T>(
         _pendingLaunch.value?.result?.completeExceptionally(error)
     }
 
+    /** 退出多选或点取消时中止尚未交给系统回收站的确认弹窗与核验任务；已交给系统的批次继续等待真实结果落账。 */
+    fun cancelPendingBeforeSystemSubmit() {
+        stopRequested = true
+        _pendingConfirm.value = null
+        _pendingPartial.value = null
+        if (_pendingLaunch.value == null) {
+            activeJob?.cancel()
+        }
+    }
+
     fun cancelWork() {
         stopRequested = true
         refreshJob?.cancel()
@@ -276,10 +287,14 @@ internal class DeviceRemovalController<T>(
                 }
             }
             is TrashRunResult.Failed -> {
+                val failure = (result.cause as? CleanupAbort)?.failure
                 if (result.released.isNotEmpty()) {
-                    emitRemoved(isSingle, result.released)
+                    emitRemoved(
+                        isSingle = isSingle,
+                        released = result.released,
+                        ledgerFailed = (failure == CleanupFailure.LEDGER_FAILED),
+                    )
                 } else {
-                    val failure = (result.cause as? CleanupAbort)?.failure
                     _event.value = DeviceRemovalEvent.Notice(
                         failure?.let(::mapFailure) ?: DeviceRemovalNoticeKind.FAILED,
                     )
@@ -288,7 +303,11 @@ internal class DeviceRemovalController<T>(
         }
     }
 
-    private fun emitRemoved(isSingle: Boolean, released: List<CleanupCandidate>) {
+    private fun emitRemoved(
+        isSingle: Boolean,
+        released: List<CleanupCandidate>,
+        ledgerFailed: Boolean = false,
+    ) {
         val removedIds = released.mapTo(HashSet(released.size)) { it.mediaId }
         val removedHashes = released.mapTo(HashSet(released.size)) { it.hashKey }
         _projection.value = _projection.value.withoutMediaIds(removedIds)
@@ -298,6 +317,7 @@ internal class DeviceRemovalController<T>(
             freedBytes = released.sumOf { it.bytes },
             removedMediaIds = removedIds,
             removedHashes = removedHashes,
+            ledgerFailed = ledgerFailed,
         )
     }
 

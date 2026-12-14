@@ -285,3 +285,9 @@
 "ios_buyout_unlocked_detail_early_adopter" = "All automatic backup, selective transfer, and phone storage cleanup features are permanently unlocked free for your personal account.";
 "ios_buyout_unlocked_detail_personal" = "All automatic backup, selective transfer, and phone storage cleanup features are permanently unlocked for your personal account.";
 "ios_buyout_unlocked_detail_family" = "All automatic backup, selective transfer, and phone storage cleanup features are permanently unlocked with Apple Family Sharing (up to 6 people).";
+
+/* #2370: iOS removal confirm copy uses native "Recently Deleted" wording and mentions iCloud Photos sync removal, overriding Android's "system trash" in shared Localizable.strings. */
+"remove_from_phone_confirm_single" = "Moves this item to Recently Deleted for 30 days (frees %1$@). Original stays on your computer. Also removes from iCloud Photos if enabled.";
+"remove_from_phone_confirm_single_plain" = "Moves this item to Recently Deleted for 30 days. Original stays on your computer. Also removes from iCloud Photos if enabled.";
+"remove_from_phone_confirm_mixed" = "%2$ld of %1$ld selected items are on this phone and verified safe to remove (frees %3$@). They move to Recently Deleted; originals stay on your computer. Also removes from iCloud Photos if enabled.";
+"remove_from_phone_confirm_all" = "Moves %1$ld items to Recently Deleted for 30 days (frees %2$@). Originals stay on your computer. Also removes from iCloud Photos if enabled.";
