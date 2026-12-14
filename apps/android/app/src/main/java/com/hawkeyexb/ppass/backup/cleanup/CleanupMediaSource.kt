@@ -4,10 +4,30 @@ package com.hawkeyexb.ppass.backup.cleanup
 import android.annotation.SuppressLint
 import android.content.ContentUris
 import android.content.Context
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.MediaStore
 import com.hawkeyexb.ppass.backup.flow.sourceVersionOf
+
+/** 监听系统相册变更以触发 L1 本地快照增量刷新（封装在媒体层，UI 层保持 M.2 隔离）。 */
+internal fun observeMediaStoreChanges(context: Context, onChanged: () -> Unit): AutoCloseable {
+    val resolver = context.applicationContext.contentResolver
+    val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            onChanged()
+        }
+    }
+    runCatching {
+        resolver.registerContentObserver(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, true, observer)
+        resolver.registerContentObserver(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, true, observer)
+    }
+    return AutoCloseable {
+        runCatching { resolver.unregisterContentObserver(observer) }
+    }
+}
 
 internal interface CleanupMediaSource {
     /** 只查给定的 `_ID`；已进回收站 / pending / 非图片视频的条目不会返回。读失败返回空表（fail-closed）。 */

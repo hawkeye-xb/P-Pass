@@ -92,11 +92,11 @@ internal data class PendingTrashLaunch(
 )
 
 /**
- * 会话控制器：
- * - [load] 做能力前置检查并读取候选；
- * - 策略切换只重读候选（不再发 hello）；
- * - [startRelease] 先全量验真，部分缺失时进入 [CleanupUiState.PartialConfirm] 等二次确认；
- * - 系统确认框经 [pendingLaunch] 交给 Compose 的 ActivityResult 启动，结果经 [onTrashResult] 回来；
+ * 会话控制器（L0–L3 分层）：
+ * - [load] 进页仅执行 1 次 L0+L1 本地元数据批读（[CleanupSession.loadPool]），严禁发 `hello` 握手；
+ * - [setRetention] / [setProtectFavorites] 仅走 L2 纯内存投影（0ms 同步刷新，绝不回 Loading、绝不重扫、绝不联网）；
+ * - [refreshPoolSilently] 在系统图库变更时后台静默增量刷新快照，不闪屏回 Loading；
+ * - [startRelease] 仅最终提交时进入 L3：桌面能力校验 + `asset.verify_present` 全量验真 → 系统 30 天回收站 → 逐批落账；
  * - 已确认批次的落账与重试跑在 [settlementScope]（独立于页面生命周期），用户退出页面只停止后续
  *   未确认批次，绝不取消当前批次的收尾。
  */
@@ -112,9 +112,12 @@ internal class CleanupController(
     private val _pendingLaunch = MutableStateFlow<PendingTrashLaunch?>(null)
     val pendingLaunch: StateFlow<PendingTrashLaunch?> = _pendingLaunch.asStateFlow()
 
+    private var projection: CleanupProjection? = null
     private var retention: CleanupRetention = CleanupRetention.DEFAULT
     private var protectFavorites: Boolean = true
+    private val deselectedIds: MutableSet<Long> = LinkedHashSet()
     private var verifyJob: Job? = null
+    private var refreshJob: Job? = null
     private var partialVerified: List<CleanupCandidate> = emptyList()
     private var previewBeforeVerify: CleanupUiState.Preview? = null
 
@@ -124,21 +127,39 @@ internal class CleanupController(
 
     fun load() {
         stopRequested = false
-        scope.launch { loadInternal(checkCapability = true) }
+        scope.launch { loadInitialPool() }
     }
 
+    /** 切换「释放范围」：纯内存 L2 投影（0ms），绝不回退 Loading、绝不重扫 MediaStore、绝不发网络。 */
     fun setRetention(next: CleanupRetention) {
         if (retention == next || isVerifying()) return
         retention = next
-        stopRequested = false
-        scope.launch { loadInternal(checkCapability = false) }
+        reprojectInMemory()
     }
 
+    /** 切换「保护个人收藏」：纯内存 L2 投影（0ms），绝不回退 Loading、绝不重扫 MediaStore、绝不发网络。 */
     fun setProtectFavorites(next: Boolean) {
         if (protectFavorites == next || isVerifying()) return
         protectFavorites = next
-        stopRequested = false
-        scope.launch { loadInternal(checkCapability = false) }
+        reprojectInMemory()
+    }
+
+    /** 系统图库变更时后台增量刷新快照池（静默更新当前视图，绝不闪屏回 Loading）。 */
+    fun refreshPoolSilently() {
+        if (projection == null) return
+        val current = _state.value
+        if (current !is CleanupUiState.Preview && current !is CleanupUiState.Empty) return
+        if ((current as? CleanupUiState.Preview)?.verifying == true) return
+        refreshJob?.cancel()
+        refreshJob = scope.launch {
+            runCatching { service.loadPool() }.onSuccess { pool ->
+                projection = CleanupProjection(pool)
+                val latest = _state.value
+                if ((latest is CleanupUiState.Preview && !latest.verifying) || latest is CleanupUiState.Empty) {
+                    reprojectInMemory()
+                }
+            }
+        }
     }
 
     private fun isVerifying(): Boolean = (_state.value as? CleanupUiState.Preview)?.verifying == true
@@ -146,8 +167,28 @@ internal class CleanupController(
     fun toggleSelection(mediaId: Long) {
         val preview = _state.value as? CleanupUiState.Preview ?: return
         if (preview.verifying) return
-        val next = if (mediaId in preview.selected) preview.selected - mediaId else preview.selected + mediaId
+        val next = if (mediaId in preview.selected) {
+            deselectedIds += mediaId
+            preview.selected - mediaId
+        } else {
+            deselectedIds -= mediaId
+            preview.selected + mediaId
+        }
         _state.value = preview.copy(selected = next)
+    }
+
+    fun selectAll() {
+        val preview = _state.value as? CleanupUiState.Preview ?: return
+        if (preview.verifying) return
+        preview.all.forEach { deselectedIds -= it.mediaId }
+        _state.value = preview.copy(selected = preview.all.mapTo(LinkedHashSet()) { it.mediaId })
+    }
+
+    fun deselectAll() {
+        val preview = _state.value as? CleanupUiState.Preview ?: return
+        if (preview.verifying) return
+        preview.all.forEach { deselectedIds += it.mediaId }
+        _state.value = preview.copy(selected = emptySet())
     }
 
     fun startRelease() {
@@ -203,8 +244,10 @@ internal class CleanupController(
         partialVerified = emptyList()
         if (restore != null) {
             _state.value = restore.copy(verifying = false, verifyDone = 0, verifyTotal = 0)
+        } else if (projection != null) {
+            reprojectInMemory()
         } else {
-            scope.launch { loadInternal(checkCapability = false) }
+            scope.launch { loadInitialPool() }
         }
     }
 
@@ -223,42 +266,53 @@ internal class CleanupController(
     fun cancelWork() {
         stopRequested = true
         verifyJob?.cancel()
+        refreshJob?.cancel()
         _pendingLaunch.value?.result?.complete(false)
     }
 
-    private suspend fun loadInternal(checkCapability: Boolean) {
+    private suspend fun loadInitialPool() {
         _state.value = CleanupUiState.Loading
         try {
-            if (checkCapability) service.checkCapability()
-            val selection = service.loadSelection(retention, protectFavorites)
-            val releasable = selection.releasable.filter(filter::matches)
-            val kept = selection.protected.filter { filter.matches(it.candidate) }
-            val protectedByAge = kept.count { it.reason == CleanupProtection.AGE }
-            val protectedByFavorite = kept.count { it.reason == CleanupProtection.FAVORITE }
-            _state.value = if (releasable.isEmpty()) {
-                // 即使全是受保护项，也保留策略切换控件，用户可直接放行后继续（INV-M3-11）。
-                CleanupUiState.Empty(
-                    protectedByAge = protectedByAge,
-                    protectedByFavorite = protectedByFavorite,
-                    retention = retention,
-                    protectFavorites = protectFavorites,
-                )
-            } else {
-                CleanupUiState.Preview(
-                    all = releasable,
-                    selected = releasable.mapTo(LinkedHashSet()) { it.mediaId },
-                    protectedByAge = protectedByAge,
-                    protectedByFavorite = protectedByFavorite,
-                    retention = retention,
-                    protectFavorites = protectFavorites,
-                )
-            }
+            val pool = service.loadPool()
+            projection = CleanupProjection(pool)
+            reprojectInMemory()
         } catch (e: CancellationException) {
             throw e
         } catch (e: CleanupAbort) {
             _state.value = CleanupUiState.Failed(e.failure)
         } catch (t: Throwable) {
             _state.value = CleanupUiState.Failed(CleanupFailure.DISCONNECTED)
+        }
+    }
+
+    private fun reprojectInMemory() {
+        val currentProjection = projection ?: return
+        val selection = currentProjection.projectBatch(
+            filter = filter,
+            retention = retention,
+            protectFavorites = protectFavorites,
+        )
+        val releasable = selection.releasable
+        _state.value = if (releasable.isEmpty()) {
+            // 即使全是受保护项，也保留策略切换控件，用户可直接放行后继续（INV-M3-11）。
+            CleanupUiState.Empty(
+                protectedByAge = selection.protectedByAge,
+                protectedByFavorite = selection.protectedByFavorite,
+                retention = retention,
+                protectFavorites = protectFavorites,
+            )
+        } else {
+            val selectedIds = releasable
+                .map { it.mediaId }
+                .filterTo(LinkedHashSet()) { it !in deselectedIds }
+            CleanupUiState.Preview(
+                all = releasable,
+                selected = selectedIds,
+                protectedByAge = selection.protectedByAge,
+                protectedByFavorite = selection.protectedByFavorite,
+                retention = retention,
+                protectFavorites = protectFavorites,
+            )
         }
     }
 

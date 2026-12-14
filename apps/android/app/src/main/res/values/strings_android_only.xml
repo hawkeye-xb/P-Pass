@@ -175,21 +175,23 @@
     <string name="cleanup_failed_title">Couldn\'t free up space</string>
     <string name="cleanup_retry">Try again</string>
     <string name="cleanup_close">Done</string>
-    <string name="cleanup_empty_title">Nothing to free up right now</string>
-    <string name="cleanup_empty_body">Only photos already backed up to the computer and unchanged on this phone can be freed. Recent and favorite photos stay by default.</string>
-    <string name="cleanup_empty_policy_hint">All eligible photos are kept by the current policy. Change it below to release them.</string>
-    <string name="cleanup_retention_title">Keep recent photos</string>
-    <string name="cleanup_retention_hint">Keep recent 30 days by default (switch 7 / 30 / 90 days / all)</string>
-    <string name="cleanup_retention_7">7 days</string>
-    <string name="cleanup_retention_30">30 days</string>
-    <string name="cleanup_retention_90">90 days</string>
-    <string name="cleanup_retention_all">All</string>
-    <string name="cleanup_protect_favorites">Skip favorites</string>
-    <string name="cleanup_select_hint">Tap a photo to keep it on this phone.</string>
-    <string name="cleanup_scope_hint">Only photos already backed up and unchanged on this phone are shown. Folders are never included.</string>
+    <string name="cleanup_empty_title">No photos to free up</string>
+    <string name="cleanup_hero_explanation">Moves to 30-day system trash. Originals stay on your computer.</string>
+    <string name="cleanup_none_selected_title">No photos selected</string>
+    <string name="cleanup_none_selected_hint">Select photos in the list below to free up space.</string>
+    <string name="cleanup_retention_title">Release range</string>
+    <string name="cleanup_retention_7">7+ days ago</string>
+    <string name="cleanup_retention_30">30+ days ago</string>
+    <string name="cleanup_retention_90">90+ days ago</string>
+    <string name="cleanup_retention_all">All backed up</string>
+    <string name="cleanup_protect_favorites">Protect favorites</string>
+    <string name="cleanup_review_list_title">Photos to free</string>
+    <string name="cleanup_select_all">Select All</string>
+    <string name="cleanup_deselect_all">Deselect All</string>
     <string name="cleanup_verifying">Verifying with the computer… %1$d/%2$d</string>
-    <string name="cleanup_action_release">Move to trash</string>
-    <string name="cleanup_recycle_notice">Photos will move to the system 30-day trash. To free up phone storage immediately, empty \"Trash\" in your phone\'s gallery.</string>
+    <string name="cleanup_action_release">Free up %1$s</string>
+    <string name="cleanup_recycle_notice">Photos move to 30-day system trash; empty Trash in your gallery to reclaim space right away.</string>
+    <string name="cleanup_done_recycle_tip">To reclaim phone space right away, empty \"Trash\" in your gallery.</string>
     <string name="cleanup_partial_title">Some photos weren\'t verified</string>
     <string name="cleanup_partial_confirm">Release the rest</string>
     <string name="cleanup_releasing_title">Moving to trash</string>
@@ -214,21 +216,33 @@
     <string name="cleanup_failure_nothing_verified">Photos weren\'t verified on the computer. No photos were deleted.</string>
     <string name="cleanup_failure_ledger">Photos were moved to the system trash, but the backup record couldn\'t be updated. Reopen the app and try again.</string>
     <string name="cleanup_failure_launch">Couldn\'t finish the system confirmation. No further photos were released.</string>
+    <plurals name="cleanup_hero_conclusion_n">
+        <item quantity="one">Free up %2$s · %1$d backed-up photo</item>
+        <item quantity="other">Free up %2$s · %1$d backed-up photos</item>
+    </plurals>
+    <plurals name="cleanup_review_entry_n">
+        <item quantity="one">Review %1$d photo to free</item>
+        <item quantity="other">Review %1$d photos to free</item>
+    </plurals>
+    <plurals name="cleanup_review_entry_partial_n">
+        <item quantity="one">Review %1$d of %2$d photo to free</item>
+        <item quantity="other">Review %1$d of %2$d photos to free</item>
+    </plurals>
     <plurals name="cleanup_summary_n">
-        <item quantity="one">%1$d photo · %2$s</item>
-        <item quantity="other">%1$d photos · %2$s</item>
+        <item quantity="one">Selected %1$d of %2$d · %3$s</item>
+        <item quantity="other">Selected %1$d of %2$d · %3$s</item>
     </plurals>
     <plurals name="cleanup_protected_n">
-        <item quantity="one">%1$d recent or favorite photo is kept by default.</item>
-        <item quantity="other">%1$d recent or favorite photos are kept by default.</item>
+        <item quantity="one">%1$d photo is kept by the current filter. Adjust the release range below.</item>
+        <item quantity="other">%1$d photos are kept by the current filter. Adjust the release range below.</item>
     </plurals>
     <plurals name="cleanup_partial_body">
         <item quantity="one">%1$d photo is kept because it wasn\'t verified on the computer. This will release the remaining %2$d (%3$s).</item>
         <item quantity="other">%1$d photos are kept because they weren\'t verified on the computer. This will release the remaining %2$d (%3$s).</item>
     </plurals>
     <plurals name="cleanup_done_body_n">
-        <item quantity="one">%1$d photo moved to the system trash. To free up space now, empty \"Trash\" in your phone\'s gallery.</item>
-        <item quantity="other">%1$d photos moved to the system trash. To free up space now, empty \"Trash\" in your phone\'s gallery.</item>
+        <item quantity="one">%1$d photo moved to the 30-day system trash. Originals stay on your computer.</item>
+        <item quantity="other">%1$d photos moved to the 30-day system trash. Originals stay on your computer.</item>
     </plurals>
     <plurals name="cleanup_done_remaining_n">
         <item quantity="one">%1$d photo was left in place.</item>

@@ -1,3 +1,4 @@
+import Combine
 @testable import PPass
 @testable import PPassCore
 import Photos
@@ -67,10 +68,11 @@ extension ForEach: BodyInspectable where Content: View {
     }
 }
 
-extension SafeCleanupNoticesCard: BodyInspectable {}
+extension SafeCleanupFootnote: BodyInspectable {}
 extension SafeCleanupFolderReadOnlyBanner: BodyInspectable {}
 extension SafeCleanupAlbumInlineBanner: BodyInspectable {}
 extension SafeCleanupPreviewTile: BodyInspectable {}
+extension SafeCleanupReviewListView: BodyInspectable {}
 extension SafeCleanupConfirmationContent: BodyInspectable {}
 extension SafeCleanupResultContent: BodyInspectable {}
 extension SafeCleanupErrorContent: BodyInspectable {}
@@ -127,32 +129,61 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         var peerRole: CleanupPeerRole
         var desktopCapability: CleanupDesktopCapability
         var scanSnapshot: SafeCleanupScanSnapshot
+        var pool: SafeCleanupSnapshotPool
+        var cloudOptimizedCountOverride: Int?
+
+        private(set) var refreshCapabilityCallCount = 0
+        private(set) var loadPoolCallCount = 0
+        private(set) var scanCallCount = 0
+        private(set) var detectCloudCallCount = 0
+        private(set) var verifyCallCount = 0
+        private(set) var deleteCallCount = 0
 
         init(
             peerRole: CleanupPeerRole = .member,
             desktopCapability: CleanupDesktopCapability = .supported,
-            scanSnapshot: SafeCleanupScanSnapshot = .empty
+            scanSnapshot: SafeCleanupScanSnapshot = .empty,
+            pool: SafeCleanupSnapshotPool = .empty
         ) {
             self.peerRole = peerRole
             self.desktopCapability = desktopCapability
             self.scanSnapshot = scanSnapshot
+            self.pool = pool
         }
 
-        func refreshDesktopCapability() async {}
+        func refreshDesktopCapability() async {
+            refreshCapabilityCallCount += 1
+        }
+
+        func loadPool() async -> SafeCleanupSnapshotPool {
+            loadPoolCallCount += 1
+            return pool
+        }
+
+        func detectCloudOptimizedCount(for candidates: [SafeCleanupCandidate]) async -> Int {
+            detectCloudCallCount += 1
+            if let override = cloudOptimizedCountOverride {
+                return override
+            }
+            return candidates.filter { !$0.locallyAvailable }.count
+        }
 
         func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
-            scanSnapshot
+            scanCallCount += 1
+            return scanSnapshot
         }
 
         func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {
-            .readyToDelete(SafeCleanupVerifiedPlan(verifiedCandidates: candidates, skippedMissingCount: 0))
+            verifyCallCount += 1
+            return .readyToDelete(SafeCleanupVerifiedPlan(verifiedCandidates: candidates, skippedMissingCount: 0))
         }
 
         func executeDeletion(
             plan: SafeCleanupVerifiedPlan,
             onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
         ) async throws -> SafeCleanupExecutionResult {
-            SafeCleanupExecutionResult(
+            deleteCallCount += 1
+            return SafeCleanupExecutionResult(
                 deletedCount: plan.verifiedCandidates.count,
                 freedBytes: plan.totalEstimatedBytes,
                 committedBatches: 1,
@@ -884,7 +915,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         )
     }
 
-    // MARK: - Items 1, 2, 3, 16, 19, 21: 真实 SwiftUI 文本元素检查、预览网格逐项勾选及布局实测
+    // MARK: - INV-4: 暖纸大数字视觉对齐、正向释放范围、二级可点入列表、吸底墨黑主按钮与克制脚注
     func testRenderedConfirmationResultPartialErrorAndPreviewGrid() throws {
         L.apply(.zh, defaults: defaults)
 
@@ -934,37 +965,44 @@ final class SafeCleanupIntegrationTests: XCTestCase {
 
         let confirmTextsFull = extractRenderedSwiftUITexts(in: confirmViewFull)
         let joinedConfirmFull = confirmTextsFull.joined(separator: "\n")
-        XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_notice_icloud_warning_title", 1)))
-        XCTAssertTrue(joinedConfirmFull.contains("优化 iPhone 储存空间"))
-        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_notice_recently_deleted_title")))
-        XCTAssertTrue(joinedConfirmFull.contains("清空「最近删除」"))
-        XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_grid_selected_header", 2, 2)))
-        XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_favorites_badge", 1)))
-        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_window_7d")))
+        // 顶部单一大数字结论卡 + 1 句白话解释
+        XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_hero_conclusion", SafeCleanupFormat.bytesText(12_288), 2)))
+        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_hero_explanation")))
+        // 正向「释放范围」筛选文案（30 天前 / 7 天前 / 90 天前 / 全部已备份）与保护个人收藏开关
+        XCTAssertEqual(L.s("ios_cleanup_window_label"), "释放范围")
+        XCTAssertEqual(L.s("ios_cleanup_window_30d"), "30 天前")
+        XCTAssertEqual(L.s("ios_cleanup_window_7d"), "7 天前")
+        XCTAssertEqual(L.s("ios_cleanup_window_90d"), "90 天前")
+        XCTAssertEqual(L.s("ios_cleanup_window_all"), "全部已备份")
+        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_window_label")))
         XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_window_30d")))
+        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_window_7d")))
         XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_window_90d")))
         XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_window_all")))
+        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_protect_favorites_toggle")))
+        // 二级清单入口行
+        XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_review_list_entry", 2)))
+        // 克制脚注与必要摘要
+        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_footnote_summary")))
+        XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_excluded_live_incomplete", 1)))
         XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_folder_readonly_hint", 1, 3)))
+        // 吸底主按钮带可释放容量（「释放 X MB」）
+        let fullPrimaryTitle = L.f("ios_cleanup_confirm_action", SafeCleanupFormat.bytesText(12_288))
+        XCTAssertTrue(fullPrimaryTitle.hasPrefix("释放 "))
+        XCTAssertTrue(joinedConfirmFull.contains(fullPrimaryTitle))
 
-        let confirmScene = try renderInScene(confirmViewFull)
-        XCTAssertGreaterThan(confirmScene.frames["icloudTitle"]?.height ?? 0, 10)
-        XCTAssertGreaterThan(confirmScene.frames["icloudBody"]?.height ?? 0, 20)
-        XCTAssertGreaterThan(confirmScene.frames["recentlyDeletedTitle"]?.height ?? 0, 10)
-        XCTAssertGreaterThan(confirmScene.frames["recentlyDeletedBody"]?.height ?? 0, 20)
-        XCTAssertGreaterThan(confirmScene.frames["gridHeader"]?.height ?? 0, 10)
-        XCTAssertGreaterThan(confirmScene.frames["window_7"]?.height ?? 0, 10)
+        let confirmScene = try renderInScene(NavigationStack { confirmViewFull })
+        XCTAssertGreaterThan(confirmScene.frames["heroNumber"]?.height ?? 0, 20)
+        XCTAssertGreaterThan(confirmScene.frames["heroConclusion"]?.height ?? 0, 10)
+        XCTAssertGreaterThan(confirmScene.frames["heroExplanation"]?.height ?? 0, 10)
+        XCTAssertGreaterThan(confirmScene.frames["reviewListEntry"]?.height ?? 0, 10)
+        XCTAssertGreaterThan(confirmScene.frames["cleanupFootnote"]?.height ?? 0, 10)
         XCTAssertGreaterThan(confirmScene.frames["window_30"]?.height ?? 0, 10)
+        XCTAssertGreaterThan(confirmScene.frames["window_7"]?.height ?? 0, 10)
         XCTAssertGreaterThan(confirmScene.frames["window_90"]?.height ?? 0, 10)
         XCTAssertGreaterThan(confirmScene.frames["window_0"]?.height ?? 0, 10)
 
-        let accessibleConfirm = extractAccessibleTexts(from: confirmScene.rootView).joined(separator: "\n")
-        let combinedConfirmFull = joinedConfirmFull + "\n" + accessibleConfirm
-        XCTAssertTrue(combinedConfirmFull.contains(L.s("ios_cleanup_window_7d")))
-        XCTAssertTrue(combinedConfirmFull.contains(L.s("ios_cleanup_window_30d")))
-        XCTAssertTrue(combinedConfirmFull.contains(L.s("ios_cleanup_window_90d")))
-        XCTAssertTrue(combinedConfirmFull.contains(L.s("ios_cleanup_window_all")))
-
-        // 验证 Grid 内真实 SafeCleanupPreviewTile 按钮（2 个候选砖块）以及「全不选 / 全选」按钮均可直接交互生效
+        // 验证二级清单 SafeCleanupReviewListView 内缩略图勾选与标题计数
         var tileToggled = false
         let previewTile = SafeCleanupPreviewTile(
             candidate: cloudFavCand,
@@ -981,28 +1019,19 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         tileButtons.first?.action()
         XCTAssertTrue(tileToggled)
 
-        let fullButtons = extractButtonActions(in: confirmViewFull)
-        let deselectAllBtn = try XCTUnwrap(fullButtons.first(where: { $0.texts.contains(L.s("ios_cleanup_grid_deselect_all")) }))
-        deselectAllBtn.action()
-        XCTAssertEqual(deselected, Set([cloudFavCand.localIdentifier, localCand.localIdentifier]))
-
-        let confirmViewDeselectedAll = SafeCleanupConfirmationContent(
-            scopeTitle: "全部照片",
-            snapshot: snapshot,
-            options: .constant(CleanupFilterOptions(protectionWindow: .days30, includeFavorites: true)),
+        let reviewListView = SafeCleanupReviewListView(
+            eligible: [cloudFavCand, localCand],
             deselectedIds: deselectedBinding,
-            canExecute: true,
-            loadThumbnail: { _ in nil },
-            onStartCleanup: { _ in }
+            loadThumbnail: { _ in nil }
         )
-        let selectAllBtn = try XCTUnwrap(
-            extractButtonActions(in: confirmViewDeselectedAll)
-                .first(where: { $0.texts.contains(L.s("ios_cleanup_grid_select_all")) })
+        let reviewListTexts = extractRenderedSwiftUITexts(in: reviewListView).joined(separator: "\n")
+        XCTAssertTrue(
+            reviewListTexts.contains(
+                L.f("ios_cleanup_grid_selected_header", 2, 2, SafeCleanupFormat.bytesText(12_288))
+            )
         )
-        selectAllBtn.action()
-        XCTAssertTrue(deselected.isEmpty)
 
-        // Item 16: 点击全不选/取消勾选第一张后，已选数量与体积动态减少、iCloud 高亮降回标准同步提示，仅传剩余选中项给清理执行
+        // 取消勾选第一张后返回主页：大数字结论卡、入口行计数与底部主按钮金额实时更新，提交仅传剩余勾选子集
         deselected = [cloudFavCand.localIdentifier]
         let confirmViewOne = SafeCleanupConfirmationContent(
             scopeTitle: "全部照片",
@@ -1014,19 +1043,16 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             onStartCleanup: { submittedBatch = $0 }
         )
         let confirmTextsOne = extractRenderedSwiftUITexts(in: confirmViewOne).joined(separator: "\n")
-        XCTAssertTrue(confirmTextsOne.contains(L.f("ios_cleanup_grid_selected_header", 1, 2)))
-        XCTAssertTrue(confirmTextsOne.contains(L.s("ios_cleanup_notice_icloud_standard_title")))
-        XCTAssertFalse(confirmTextsOne.contains(L.f("ios_cleanup_favorites_badge", 1)))
-        XCTAssertTrue(confirmTextsOne.contains(L.f("ios_cleanup_summary_counts", 1, SafeCleanupFormat.bytesText(8_192))))
+        XCTAssertTrue(confirmTextsOne.contains(L.f("ios_cleanup_hero_conclusion", SafeCleanupFormat.bytesText(8_192), 1)))
+        XCTAssertTrue(confirmTextsOne.contains(L.f("ios_cleanup_review_list_entry_partial", 1, 2)))
 
-        // 通过真实按钮列表触发确认按钮，验证仅提交未取消勾选的 localCand
         let confirmButtons = extractButtonActions(in: confirmViewOne)
         let expectedActionTitle = L.f("ios_cleanup_confirm_action", SafeCleanupFormat.bytesText(8_192))
         let confirmBtn = try XCTUnwrap(confirmButtons.first(where: { $0.texts.contains(expectedActionTitle) }))
         confirmBtn.action()
         XCTAssertEqual(submittedBatch.map(\.localIdentifier), [localCand.localIdentifier])
 
-        // 全选/全不选按钮校验
+        // 全部取消勾选态
         deselected = [cloudFavCand.localIdentifier, localCand.localIdentifier]
         let confirmViewNone = SafeCleanupConfirmationContent(
             scopeTitle: "全部照片",
@@ -1037,9 +1063,11 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             loadThumbnail: { _ in nil },
             onStartCleanup: { _ in }
         )
-        XCTAssertTrue(extractRenderedSwiftUITexts(in: confirmViewNone).contains(L.s("ios_cleanup_none_selected_hint")))
+        let noneTexts = extractRenderedSwiftUITexts(in: confirmViewNone)
+        XCTAssertTrue(noneTexts.contains(L.s("ios_cleanup_none_selected_title")))
+        XCTAssertTrue(noneTexts.contains(L.s("ios_cleanup_none_selected_hint")))
 
-        // 当 eligible 为空时（全被 30 天保护期拦住），时间保护切换控件必须仍保留可见避免死胡同
+        // 空态清晰写「暂无可释放照片」并保持筛选条可切换
         let emptyEligibleSnap = SafeCleanupScanSnapshot(
             filterResult: SafeCleanupFilterResult(
                 eligible: [],
@@ -1066,19 +1094,11 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             onStartCleanup: { _ in }
         )
         let emptyTexts = extractRenderedSwiftUITexts(in: emptyEligibleView)
+        XCTAssertTrue(emptyTexts.contains(L.s("ios_cleanup_empty_title")))
+        XCTAssertTrue(emptyTexts.contains(L.f("ios_cleanup_empty_filtered_hint", 5)))
         XCTAssertTrue(emptyTexts.contains(L.s("ios_cleanup_window_all")))
-        XCTAssertTrue(emptyTexts.contains(L.s("ios_cleanup_empty_eligible")))
 
-        // Item 21 / 19: 含云端项高显眼警告 vs 普通同步提示真实渲染像素与文本可区分
-        let cloudNoticeView = SafeCleanupNoticesCard(hasCloudOptimizedItems: true, cloudItemCount: 2)
-        let stdNoticeView = SafeCleanupNoticesCard(hasCloudOptimizedItems: false, cloudItemCount: 0)
-        let cloudNoticeRender = try renderInScene(cloudNoticeView)
-        let stdNoticeRender = try renderInScene(stdNoticeView)
-        XCTAssertNotEqual(cloudNoticeRender.png, stdNoticeRender.png)
-        XCTAssertTrue(extractRenderedSwiftUITexts(in: cloudNoticeView).joined(separator: "\n").contains(L.f("ios_cleanup_notice_icloud_warning_title", 2)))
-        XCTAssertTrue(extractRenderedSwiftUITexts(in: stdNoticeView).joined(separator: "\n").contains(L.s("ios_cleanup_notice_icloud_standard_title")))
-
-        // Item 2: 结果页显示实际删除数量 + 版本变化跳过提示 + 两条核心提示
+        // 结果页显示实际删除数量 + 版本变化跳过提示 + 克制脚注
         let resultView = SafeCleanupResultContent(
             result: SafeCleanupExecutionResult(
                 deletedCount: 2, freedBytes: 4_096, committedBatches: 1, totalBatches: 1,
@@ -1092,10 +1112,9 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         let resultTexts = extractRenderedSwiftUITexts(in: resultView).joined(separator: "\n")
         XCTAssertTrue(resultTexts.contains(L.s("ios_cleanup_result_title")))
         XCTAssertTrue(resultTexts.contains(L.f("ios_cleanup_result_version_changed_note", 3)))
-        XCTAssertTrue(resultTexts.contains(L.s("ios_cleanup_notice_icloud_standard_body")))
-        XCTAssertTrue(resultTexts.contains(L.s("ios_cleanup_notice_recently_deleted_body")))
+        XCTAssertTrue(resultTexts.contains(L.s("ios_cleanup_footnote_summary")))
 
-        // Item 3: 第 1 批成功后第 2 批失败 -> 错误页同时呈现已完成删除成果、错误消息及两条核心提示
+        // 第 1 批成功后第 2 批失败 -> 错误页同时呈现已完成删除成果、错误消息及克制脚注
         let partialCompleted = SafeCleanupExecutionResult(
             deletedCount: 5, freedBytes: 20_480, committedBatches: 1, totalBatches: 2,
             skippedMissingCount: 0, skippedCannotDeleteCount: 0, skippedVersionChangedCount: 1,
@@ -1111,7 +1130,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         XCTAssertTrue(partialErrTexts.contains(L.s("ios_cleanup_error_partial_title")))
         XCTAssertTrue(partialErrTexts.contains(L.f("ios_cleanup_partial_error_completed", 5, SafeCleanupFormat.bytesText(20_480))))
         XCTAssertTrue(partialErrTexts.contains("disk io timeout"))
-        XCTAssertTrue(partialErrTexts.contains(L.s("ios_cleanup_notice_recently_deleted_title")))
+        XCTAssertTrue(partialErrTexts.contains(L.s("ios_cleanup_footnote_summary")))
 
         // 只读目录条
         let folderView = SafeCleanupFolderReadOnlyBanner()
@@ -1119,7 +1138,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         XCTAssertTrue(extractRenderedSwiftUITexts(in: folderView).contains(L.s("ios_cleanup_folder_album_readonly")))
         XCTAssertGreaterThan(folderRender.frames["folderReadOnlyBanner"]?.height ?? 0, 12)
 
-        // Item 1: 相册内联条处于 .disabledPendingCapability 时显示待确认重试文案，不误示升级桌面端，点击可重查
+        // 相册内联条处于 .disabledPendingCapability 时显示待确认重试文案，不误示升级桌面端，点击可重查
         var retried = false
         let pendingBanner = SafeCleanupAlbumInlineBanner(
             entryState: .disabledPendingCapability(estimatedBytes: 2_048),
@@ -1133,5 +1152,169 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         XCTAssertEqual(pendingButtons.count, 1)
         pendingButtons.first?.action()
         XCTAssertTrue(retried)
+    }
+
+    // MARK: - INV-1: 进页仅 1 次 L1 元数据批读；切换 30天前/7天前/90天前/全部已备份 与收藏保护开关走 L2 纯内存 0ms 更新，绝不回 Loading、不发 hello、不重扫
+    func testSheetModelLoadsPoolOnceAndSwitchesFiltersInMemoryWithoutRescanOrHello() async {
+        let dayMs: Int64 = 86_400_000
+        let nowMs: Int64 = 1_800_000_000_000
+        let pool = SafeCleanupSnapshotPool(
+            rawCandidates: [
+                SafeCleanupRawCandidate(
+                    localIdentifier: "ph-3d",
+                    orderId: 1,
+                    source: .backedUpOrder,
+                    primaryHash: integrationHash(0x61),
+                    orderConfirmed: true,
+                    creationDateMs: nowMs - 3 * dayMs,
+                    isFavorite: false,
+                    canDelete: true,
+                    estimatedBytes: 1_000
+                ),
+                SafeCleanupRawCandidate(
+                    localIdentifier: "ph-15d",
+                    orderId: 2,
+                    source: .backedUpOrder,
+                    primaryHash: integrationHash(0x62),
+                    orderConfirmed: true,
+                    creationDateMs: nowMs - 15 * dayMs,
+                    isFavorite: false,
+                    canDelete: true,
+                    estimatedBytes: 2_000
+                ),
+                SafeCleanupRawCandidate(
+                    localIdentifier: "ph-45d-fav",
+                    orderId: 3,
+                    source: .backedUpOrder,
+                    primaryHash: integrationHash(0x63),
+                    orderConfirmed: true,
+                    creationDateMs: nowMs - 45 * dayMs,
+                    isFavorite: true,
+                    canDelete: true,
+                    estimatedBytes: 4_000
+                ),
+                SafeCleanupRawCandidate(
+                    localIdentifier: "ph-120d",
+                    orderId: 4,
+                    source: .backedUpOrder,
+                    primaryHash: integrationHash(0x64),
+                    orderConfirmed: true,
+                    creationDateMs: nowMs - 120 * dayMs,
+                    isFavorite: false,
+                    canDelete: true,
+                    estimatedBytes: 8_000
+                ),
+            ],
+            photoAccessDenied: false,
+            folderSummary: nil,
+            capturedAtMs: nowMs
+        )
+
+        let spy = StubSafeCleanupService(pool: pool)
+        let model = SafeCleanupSheetModel(service: spy, scope: .allInBackupScope)
+
+        await model.loadInitialPoolIfNeeded()
+        XCTAssertEqual(spy.loadPoolCallCount, 1)
+        XCTAssertEqual(spy.scanCallCount, 0)
+        XCTAssertEqual(spy.refreshCapabilityCallCount, 0, "进页加载严禁触发 hello 网络握手")
+
+        guard case .preview(let initial) = model.stage else {
+            return XCTFail("expected .preview, got \(model.stage)")
+        }
+        // 默认 30 天前 + 保护个人收藏 → 仅 ph-120d
+        XCTAssertEqual(initial.filterResult.eligible.map(\.localIdentifier), ["ph-120d"])
+        XCTAssertEqual(initial.estimatedBytes, 8_000)
+
+        var sawLoadingAfterInitialLoad = false
+        let cancellable = model.$stage.dropFirst().sink { nextStage in
+            if case .loading = nextStage {
+                sawLoadingAfterInitialLoad = true
+            }
+        }
+        defer { cancellable.cancel() }
+
+        // 连续切换 7 天前 / 90 天前 / 全部已备份 / 关闭收藏保护 → 全部纯内存同步切换
+        model.applyOptions(CleanupFilterOptions(protectionWindow: .days7, includeFavorites: false))
+        guard case .preview(let d7) = model.stage else { return XCTFail("expected .preview") }
+        XCTAssertEqual(Set(d7.filterResult.eligible.map(\.localIdentifier)), ["ph-15d", "ph-120d"])
+        XCTAssertEqual(d7.estimatedBytes, 10_000)
+
+        model.applyOptions(CleanupFilterOptions(protectionWindow: .days90, includeFavorites: false))
+        guard case .preview(let d90) = model.stage else { return XCTFail("expected .preview") }
+        XCTAssertEqual(d90.filterResult.eligible.map(\.localIdentifier), ["ph-120d"])
+
+        model.applyOptions(CleanupFilterOptions(protectionWindow: .all, includeFavorites: true))
+        guard case .preview(let allFav) = model.stage else { return XCTFail("expected .preview") }
+        XCTAssertEqual(allFav.eligibleCount, 4)
+        XCTAssertEqual(allFav.estimatedBytes, 15_000)
+
+        XCTAssertFalse(sawLoadingAfterInitialLoad, "切换筛选条件绝不可退回 .loading 状态")
+        XCTAssertEqual(spy.loadPoolCallCount, 1, "切换筛选条件后 L1 批读次数必须恒为 1")
+        XCTAssertEqual(spy.scanCallCount, 0)
+        XCTAssertEqual(spy.refreshCapabilityCallCount, 0, "切换筛选条件绝不可发 hello 握手")
+        XCTAssertEqual(spy.detectCloudCallCount, 0, "浏览与切筛选阶段绝不可触发读流探测")
+    }
+
+    // MARK: - INV-4: 仅当提交前检出仅在 iCloud 优化项时弹出确认提醒；否则直接走 L3 验真与删除
+    func testSheetModelPreSubmitCloudConfirmationTriggersOnlyWhenCloudItemsDetected() async {
+        let dayMs: Int64 = 86_400_000
+        let nowMs: Int64 = 1_800_000_000_000
+        let pool = SafeCleanupSnapshotPool(
+            rawCandidates: [
+                SafeCleanupRawCandidate(
+                    localIdentifier: "ph-old-1",
+                    orderId: 1,
+                    source: .backedUpOrder,
+                    primaryHash: integrationHash(0x71),
+                    orderConfirmed: true,
+                    creationDateMs: nowMs - 40 * dayMs,
+                    canDelete: true,
+                    estimatedBytes: 4_096
+                ),
+            ],
+            capturedAtMs: nowMs
+        )
+
+        // 1) 检出 iCloud 优化项 → 暂停并弹出确认框，不提前调 verify/delete
+        let cloudSpy = StubSafeCleanupService(pool: pool)
+        cloudSpy.cloudOptimizedCountOverride = 1
+        let cloudModel = SafeCleanupSheetModel(service: cloudSpy, scope: .allInBackupScope)
+        await cloudModel.loadInitialPoolIfNeeded()
+        guard case .preview(let snap) = cloudModel.stage else { return XCTFail("expected .preview") }
+
+        let cloudAlertShown = expectation(description: "cloud confirm shown")
+        let cancellable = cloudModel.$showCloudConfirm.dropFirst().sink { shown in
+            if shown { cloudAlertShown.fulfill() }
+        }
+        cloudModel.beginSubmission(
+            candidates: snap.filterResult.eligible,
+            fallbackSnapshot: snap,
+            onEntitlementBlocked: {},
+            onRoleForbidden: {},
+            onSummaryInvalidated: {},
+            onPartialFailure: { _ in }
+        )
+        await fulfillment(of: [cloudAlertShown], timeout: 2.0)
+        cancellable.cancel()
+
+        XCTAssertEqual(cloudModel.pendingCloudConfirm?.cloudCount, 1)
+        XCTAssertEqual(cloudSpy.verifyCallCount, 0, "未确认 iCloud 提醒前严禁进入 L3 验真或删除")
+
+        // 用户确认继续 → 走 L3 verify + executeDeletion
+        let completed = expectation(description: "cleanup completed after cloud confirm")
+        let resultCancel = cloudModel.$stage.sink { stage in
+            if case .result = stage { completed.fulfill() }
+        }
+        cloudModel.confirmCloudAndSubmit(
+            onEntitlementBlocked: {},
+            onRoleForbidden: {},
+            onSummaryInvalidated: {},
+            onPartialFailure: { _ in }
+        )
+        await fulfillment(of: [completed], timeout: 2.0)
+        resultCancel.cancel()
+
+        XCTAssertEqual(cloudSpy.verifyCallCount, 1)
+        XCTAssertEqual(cloudSpy.deleteCallCount, 1)
     }
 }

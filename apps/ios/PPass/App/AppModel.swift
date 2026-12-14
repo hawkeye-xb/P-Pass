@@ -674,16 +674,17 @@ extension AppModel {
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if self.connection.status == .connected {
-                await self.backend.safeCleanup.refreshDesktopCapability()
-            }
-            self.safeCleanupPeerRole = self.backend.safeCleanup.peerRole
-            self.safeCleanupDesktopCapability = self.backend.safeCleanup.desktopCapability
             let snapshot = await self.backend.safeCleanup.scan(
                 scope: .allInBackupScope,
                 options: CleanupFilterOptions()
             )
             self.safeCleanupEstimatedBytes = snapshot.estimatedBytes
+            if self.connection.status == .connected,
+               self.backend.safeCleanup.desktopCapability == .unknown {
+                await self.backend.safeCleanup.refreshDesktopCapability()
+            }
+            self.safeCleanupPeerRole = self.backend.safeCleanup.peerRole
+            self.safeCleanupDesktopCapability = self.backend.safeCleanup.desktopCapability
         }
     }
 

@@ -15,6 +15,28 @@ enum PhotoKitAssetVersionChecker {
         return resources.contains { $0.type == wantedType }
     }
 
+    /// L1 纯同步元属性版本粗检（严禁调用 `requestData` 读文件流）：
+    /// - 未编辑原图精确比对 `"\(type):original"`；
+    /// - 已编辑原图校验所选渲染类型与 `"\(type):adj:"` 前缀匹配，精确摘要复核推迟至 L3 删前实时复核。
+    static func matchesSourceVersionSynchronously(
+        orderVersion: String,
+        asset: PHAsset,
+        resources: [PHAssetResource]
+    ) -> Bool {
+        guard !orderVersion.isEmpty else { return false }
+        let types = resources.map(\.type)
+        guard let selectedIndex = selectOriginalResource(types: types, mediaType: asset.mediaType) else {
+            return false
+        }
+        let selectedType = types[selectedIndex]
+        if selectedType == .fullSizePhoto || selectedType == .fullSizeVideo {
+            return orderVersion.hasPrefix("\(selectedType.rawValue):adj:")
+        }
+        let modMs = Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
+        let content = originalContent(types: types, mediaType: asset.mediaType, adjustmentDigest: nil, modifiedAtMs: modMs)
+        return !content.degraded && content.version == orderVersion
+    }
+
     static func currentSourceVersion(asset: PHAsset, resources: [PHAssetResource]) async -> String? {
         let types = resources.map(\.type)
         guard let selectedIndex = selectOriginalResource(types: types, mediaType: asset.mediaType) else {
@@ -23,11 +45,17 @@ enum PhotoKitAssetVersionChecker {
         let selectedResource = resources[selectedIndex]
         var digest: String?
         if selectedResource.type == .fullSizePhoto || selectedResource.type == .fullSizeVideo {
-            guard let adjustment = resources.first(where: { $0.type == .adjustmentData }),
-                  let data = await IOSOriginalReader.readLocalData(of: adjustment) else {
+            guard let adjustment = resources.first(where: { $0.type == .adjustmentData }) else {
                 return nil
             }
-            digest = IOSOriginalReader.adjustmentDigestHex(of: data)
+            let bounded = try? await ProtoSafeCleanupVerifier.runBounded(
+                timeoutMs: 2_000,
+                operation: { await IOSOriginalReader.readLocalData(of: adjustment) }
+            )
+            guard let resolvedData = bounded ?? nil else {
+                return nil
+            }
+            digest = IOSOriginalReader.adjustmentDigestHex(of: resolvedData)
         }
         let modMs = Int64((asset.modificationDate ?? asset.creationDate ?? .distantPast).timeIntervalSince1970 * 1000)
         let content = originalContent(types: types, mediaType: asset.mediaType, adjustmentDigest: digest, modifiedAtMs: modMs)
@@ -240,6 +268,8 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     private let lock = NSLock()
     private var cachedCapabilities: [String]?
     private var cachedRole: CleanupPeerRole?
+    private var cachedPool: SafeCleanupSnapshotPool?
+    private var libraryObserver: SafeCleanupPhotoLibraryObserver?
 
     init(
         clientProvider: @escaping @Sendable () -> ProtoClient?,
@@ -277,6 +307,12 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         )
     }
 
+    deinit {
+        if let observer = lock.withLock({ libraryObserver }) {
+            observer.stop()
+        }
+    }
+
     var peerRole: CleanupPeerRole {
         guard let record = pairingStore.load(),
               !record.lost,
@@ -298,7 +334,26 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         lock.withLock {
             cachedCapabilities = nil
             cachedRole = nil
+            cachedPool = nil
         }
+    }
+
+    func invalidatePool() {
+        lock.withLock {
+            cachedPool = nil
+        }
+    }
+
+    private func ensureLibraryObserverRegistered() {
+        let needsStart: SafeCleanupPhotoLibraryObserver? = lock.withLock {
+            guard libraryObserver == nil else { return nil }
+            let observer = SafeCleanupPhotoLibraryObserver { [weak self] in
+                self?.invalidatePool()
+            }
+            libraryObserver = observer
+            return observer
+        }
+        needsStart?.start()
     }
 
     /// 备份范围红线校验（Items 12 & 13）：
@@ -388,7 +443,10 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         }
     }
 
-    func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
+    func loadPool() async -> SafeCleanupSnapshotPool {
+        if let cached = lock.withLock({ cachedPool }) {
+            return cached
+        }
         let folderRecords = folders.allRecords().filter { $0.status != FolderMediaSource.pendingScopeStatus }
         var folderBackedUpCount = 0
         var confirmedFolderRaw: [SafeCleanupRawCandidate] = []
@@ -433,18 +491,17 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             )
         }
 
+        let capturedAtMs = nowMs()
         guard localLibrary.currentPhotoAccess().canReadPhotos else {
-            return SafeCleanupScanSnapshot(
-                filterResult: SafeCleanupFilter.evaluate(
-                    rawCandidates: [],
-                    scope: scope,
-                    options: options,
-                    nowMs: nowMs()
-                ),
+            return SafeCleanupSnapshotPool(
+                rawCandidates: [],
                 photoAccessDenied: true,
-                folderSummary: folderSummary
+                folderSummary: folderSummary,
+                capturedAtMs: capturedAtMs
             )
         }
+
+        ensureLibraryObserverRegistered()
 
         // Item 12：读取范围失败或空范围 [] 严格关闭 OrderStore 扫描，绝不放宽为全部相册
         let (activePhotoScope, savedSince): (Set<String>?, BackupSince) = {
@@ -473,18 +530,17 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         }
 
         guard !photoIds.isEmpty else {
-            return SafeCleanupScanSnapshot(
-                filterResult: SafeCleanupFilter.evaluate(
-                    rawCandidates: confirmedFolderRaw,
-                    scope: scope,
-                    options: options,
-                    nowMs: nowMs()
-                ),
+            let pool = SafeCleanupSnapshotPool(
+                rawCandidates: confirmedFolderRaw,
                 photoAccessDenied: false,
-                folderSummary: folderSummary
+                folderSummary: folderSummary,
+                capturedAtMs: capturedAtMs
             )
+            lock.withLock { cachedPool = pool }
+            return pool
         }
 
+        // L1 一次批量元属性读取：严禁在此处调用 PHAssetResourceManager.requestData 读流或发网络 hello！
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: Array(photoIds), options: nil)
         var assetsById: [String: PHAsset] = [:]
         assetsById.reserveCapacity(fetched.count)
@@ -496,6 +552,8 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         let membershipByAsset = AlbumMembership(library: PhotoKitLibrary()).of(existingIds)
 
         struct AssetFacts {
+            let asset: PHAsset
+            let resources: [PHAssetResource]
             let creationDateMs: Int64?
             let modificationDateMs: Int64?
             let hasAdjustmentData: Bool
@@ -503,8 +561,6 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             let isFavorite: Bool
             let canDelete: Bool
             let isLivePhoto: Bool
-            let locallyAvailable: Bool
-            let currentSourceVersion: String?
             let primaryResourceBytes: Int64
             let pairedVideoResourceBytes: Int64
             let albumIds: [String]
@@ -521,24 +577,17 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 $0.type == .adjustmentData || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo
             }
             let selectedResource = selectOriginalResource(types: types, mediaType: asset.mediaType).map { resources[$0] }
-            let isLocal: Bool
-            if let selectedResource {
-                isLocal = await PhotoKitOriginalSource.isLocal(selectedResource) == true
-            } else {
-                isLocal = false
-            }
-
             let isLivePhoto = asset.mediaSubtypes.contains(.photoLive)
             let pairedVideoResource = selectPairedVideoResource(
                 types: types,
                 mediaType: asset.mediaType,
                 mediaSubtypes: asset.mediaSubtypes
             ).map { resources[$0] }
-
-            let currentVersion = await PhotoKitAssetVersionChecker.currentSourceVersion(asset: asset, resources: resources)
             let isUneditedSaved = PhotoKitAssetVersionChecker.isUneditedSavedAsset(asset: asset, resources: resources)
 
             factsById[assetId] = AssetFacts(
+                asset: asset,
+                resources: resources,
                 creationDateMs: PhotoMediaSource.capturedAtMs(asset),
                 modificationDateMs: asset.modificationDate.map { Int64($0.timeIntervalSince1970 * 1000) },
                 hasAdjustmentData: hasAdjustment,
@@ -546,8 +595,6 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 isFavorite: asset.isFavorite,
                 canDelete: asset.canPerform(.delete),
                 isLivePhoto: isLivePhoto,
-                locallyAvailable: isLocal,
-                currentSourceVersion: currentVersion,
                 primaryResourceBytes: PhotoKitAssetVersionChecker.localResourceBytes(selectedResource),
                 pairedVideoResourceBytes: PhotoKitAssetVersionChecker.localResourceBytes(pairedVideoResource),
                 albumIds: membershipByAsset[assetId] ?? []
@@ -574,7 +621,11 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 continue
             }
 
-            let versionMatches = (!order.sourceVersion.isEmpty && facts.currentSourceVersion == order.sourceVersion)
+            let versionMatches = PhotoKitAssetVersionChecker.matchesSourceVersionSynchronously(
+                orderVersion: order.sourceVersion,
+                asset: facts.asset,
+                resources: facts.resources
+            )
             var companionConfirmed = false
             var companionHash: String?
             if facts.isLivePhoto, let companion = try? orders.companionOrder(mediaId: order.mediaId, primaryHash: hash) {
@@ -608,7 +659,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     hasAdjustmentData: facts.hasAdjustmentData,
                     modificationDateMs: facts.modificationDateMs,
                     isFavorite: facts.isFavorite,
-                    locallyAvailable: facts.locallyAvailable,
+                    locallyAvailable: true,
                     canDelete: facts.canDelete,
                     estimatedBytes: estimatedBytes,
                     isFolderSource: false,
@@ -657,7 +708,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     hasAdjustmentData: facts.hasAdjustmentData,
                     modificationDateMs: facts.modificationDateMs,
                     isFavorite: facts.isFavorite,
-                    locallyAvailable: facts.locallyAvailable,
+                    locallyAvailable: true,
                     canDelete: facts.canDelete,
                     estimatedBytes: estimatedBytes,
                     isFolderSource: false,
@@ -667,17 +718,76 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             )
         }
 
-        let filtered = SafeCleanupFilter.evaluate(
+        let pool = SafeCleanupSnapshotPool(
             rawCandidates: rawCandidates,
+            photoAccessDenied: false,
+            folderSummary: folderSummary,
+            capturedAtMs: capturedAtMs
+        )
+        lock.withLock { cachedPool = pool }
+        return pool
+    }
+
+    func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
+        let pool = await loadPool()
+        return SafeCleanupScanSnapshot.project(
+            from: SafeCleanupProjection(pool: pool),
             scope: scope,
             options: options,
             nowMs: nowMs()
         )
-        return SafeCleanupScanSnapshot(
-            filterResult: filtered,
-            photoAccessDenied: false,
-            folderSummary: folderSummary
-        )
+    }
+
+    /// 仅在用户点击最终提交前，对选定子集做有界并发、带单次超时与总预算的 iCloud 优化存储探测（绝不在扫描阶段调用）。
+    func detectCloudOptimizedCount(for candidates: [SafeCleanupCandidate]) async -> Int {
+        guard !candidates.isEmpty else { return 0 }
+        let alreadyFlagged = candidates.filter { !$0.locallyAvailable }.count
+        let toProbe = candidates.filter(\.locallyAvailable)
+        guard !toProbe.isEmpty, localLibrary.currentPhotoAccess().canReadPhotos else {
+            return alreadyFlagged
+        }
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: toProbe.map(\.localIdentifier), options: nil)
+        var resourcesToProbe: [PHAssetResource] = []
+        resourcesToProbe.reserveCapacity(fetched.count)
+        fetched.enumerateObjects { asset, _, _ in
+            let resources = PHAssetResource.assetResources(for: asset)
+            let types = resources.map(\.type)
+            if let idx = selectOriginalResource(types: types, mediaType: asset.mediaType) {
+                resourcesToProbe.append(resources[idx])
+            }
+        }
+        guard !resourcesToProbe.isEmpty else { return alreadyFlagged }
+        let probedCloudCount: Int = (try? await ProtoSafeCleanupVerifier.runBounded(timeoutMs: 2_500) {
+            await withTaskGroup(of: Bool?.self) { group in
+                let maxConcurrent = 6
+                var nextIndex = 0
+                var cloudCount = 0
+
+                func enqueueNext() {
+                    guard nextIndex < resourcesToProbe.count, !Task.isCancelled else { return }
+                    let resource = resourcesToProbe[nextIndex]
+                    nextIndex += 1
+                    group.addTask {
+                        await PhotoKitOriginalSource.isLocal(
+                            resource,
+                            timeoutNs: PhotoKitOriginalSource.defaultLocalityProbeTimeoutNs
+                        )
+                    }
+                }
+
+                for _ in 0..<min(maxConcurrent, resourcesToProbe.count) {
+                    enqueueNext()
+                }
+                for await result in group {
+                    if result == false {
+                        cloudCount += 1
+                    }
+                    enqueueNext()
+                }
+                return cloudCount
+            }
+        }) ?? 0
+        return alreadyFlagged + probedCloudCount
     }
 
     func thumbnail(for candidate: SafeCleanupCandidate, targetPx: Int) async -> UIImage? {
@@ -723,7 +833,24 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             throw EntitlementGateError.readOnlyBlocked
         }
         let executor = makeExecutor()
+        defer { invalidatePool() }
         return try await executor.executeDeletion(plan: plan, onProgress: onProgress)
+    }
+
+    func submit(
+        candidates: [SafeCleanupCandidate],
+        onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
+    ) async throws -> SafeCleanupSubmissionOutcome {
+        let outcome = try await verify(candidates: candidates)
+        switch outcome {
+        case .nothingToDelete(let skipped):
+            return .nothingToDelete(skippedMissingCount: skipped)
+        case .needsPartialConfirmation(let plan):
+            return .needsPartialConfirmation(plan)
+        case .readyToDelete(let plan):
+            let result = try await executeDeletion(plan: plan, onProgress: onProgress)
+            return .completed(result)
+        }
     }
 
     private func makeExecutor() -> SafeCleanupExecutor {
@@ -826,5 +953,26 @@ private final class PreviewThumbBox: @unchecked Sendable {
             finished = true
             return true
         }
+    }
+}
+
+/// 监听系统图库变更并在发生变更时失效 L1 本地元数据快照（确保进页只批读一次，变更时增量刷新）。
+private final class SafeCleanupPhotoLibraryObserver: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sendable {
+    private let onChange: @Sendable () -> Void
+
+    init(onChange: @escaping @Sendable () -> Void) {
+        self.onChange = onChange
+    }
+
+    func start() {
+        PHPhotoLibrary.shared().register(self)
+    }
+
+    func stop() {
+        PHPhotoLibrary.shared().unregisterChangeObserver(self)
+    }
+
+    func photoLibraryDidChange(_: PHChange) {
+        onChange()
     }
 }

@@ -1,0 +1,246 @@
+// #2367：L2 资格投影 O(1) 查询（供 #2370 复用）、L3 SafeCleanupExecutor 子集提交与 L4 视觉/文案投影反证（INV-3 / INV-4）。
+package com.hawkeyexb.ppass.backup.cleanup
+
+import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.SavedGalleryEntry
+import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
+import com.hawkeyexb.ppass.backup.order.Order
+import com.hawkeyexb.ppass.backup.order.OrderState
+import com.hawkeyexb.ppass.proto.AssetVerifyPresentReply
+import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR
+import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR
+import com.hawkeyexb.ppass.ui.PPColor
+import com.hawkeyexb.ppass.ui.cleanupRetentionLabelRes
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CleanupProjectionAndExecutorTest {
+
+    private val now = 1_800_000_000_000L
+    private val day = CLEANUP_DAY_MS
+
+    private fun hash(ch: Char): String = ch.toString().repeat(64)
+
+    private fun order(
+        id: Long,
+        mediaId: Long = id,
+        bucketId: Long = 10L,
+        contentHash: String? = hash('a'),
+        state: OrderState = OrderState.CONFIRMED,
+        sourceMissing: Boolean = false,
+        version: String = "100:4096",
+        locationRedacted: Boolean = false,
+    ) = Order(
+        id = id,
+        mediaId = mediaId,
+        sourceVersion = version,
+        bucketId = bucketId,
+        contentHash = contentHash,
+        state = state,
+        attempts = 0,
+        pairingId = "pair",
+        createdAtMs = 0L,
+        updatedAtMs = 0L,
+        sourceMissing = sourceMissing,
+        locationRedacted = locationRedacted,
+    )
+
+    private fun media(
+        id: Long,
+        bucketId: Long = 10L,
+        version: String = "100:4096",
+        bytes: Long = 4096L,
+        ageDays: Long = 40L,
+        favorite: Boolean = false,
+        uri: String = "content://media/external/images/media/$id",
+    ) = CleanupMedia(
+        mediaId = id,
+        uri = uri,
+        bucketId = bucketId,
+        sourceVersion = version,
+        bytes = bytes,
+        dateTakenMs = now - ageDays * day,
+        dateAddedMs = now - ageDays * day,
+        isFavorite = favorite,
+        mimeType = "image/jpeg",
+    )
+
+    @Test
+    fun `inv3 l2 eligibility queries filter folder unconfirmed edited remote and os version in O(1)`() {
+        val validHash = hash('1')
+        val recentFavHash = hash('2')
+        val savedHash = hash('3')
+        val folderHash = hash('4')
+        val unconfirmedHash = hash('5')
+        val editedHash = hash('6')
+        val remoteOnlyHash = hash('7')
+
+        val savedUri = "content://media/external/images/media/30"
+        val pool = buildCleanupLocalPool(
+            nowMs = now,
+            scopeBucketIds = setOf(10L),
+            orders = listOf(
+                order(id = 1, mediaId = 1, contentHash = validHash),
+                order(id = 2, mediaId = 2, contentHash = recentFavHash),
+                order(id = 4, mediaId = FOLDER_ID_FLAG or 4L, contentHash = folderHash),
+                order(id = 5, mediaId = 5, contentHash = unconfirmedHash, state = OrderState.PENDING),
+                order(id = 6, mediaId = 6, contentHash = editedHash, version = "999:4096"),
+            ),
+            orderMedia = mapOf(
+                1L to media(1, bytes = 5_000L, ageDays = 45L),
+                2L to media(2, bytes = 3_000L, ageDays = 1L, favorite = true),
+                (FOLDER_ID_FLAG or 4L) to media(FOLDER_ID_FLAG or 4L, bytes = 2_000L),
+                5L to media(5, bytes = 2_000L),
+                6L to media(6, version = "100:4096", bytes = 2_000L),
+            ),
+            savedEntries = mapOf(
+                savedHash to SavedGalleryEntry(savedUri, bytes = 6_000L, savedAtEpochMs = now - 2 * day),
+            ),
+            savedMediaByUri = mapOf(
+                savedUri to media(30, bytes = 6_000L, ageDays = 2L, uri = savedUri),
+            ),
+        )
+
+        val projection = CleanupProjection(pool, osSupported = true)
+
+        // 单张 O(1) 查询（含大小写归一化）
+        val valid = projection.eligibilityForHash(validHash.uppercase())
+        assertTrue(valid.isEligible)
+        assertEquals(1L, valid.candidate?.mediaId)
+        assertEquals(5_000L, valid.releasableBytes)
+        assertNull(valid.ineligibleReason)
+
+        // 最近收藏图 & 刚存回图：手动单张/多选（#2370）允许用户显式移除
+        val recentFav = projection.eligibilityForHash(recentFavHash)
+        assertTrue(recentFav.isEligible)
+        assertEquals(3_000L, recentFav.releasableBytes)
+
+        val saved = projection.eligibilityForHash(savedHash)
+        assertTrue(saved.isEligible)
+        assertEquals(CleanupOrigin.SAVED_TO_GALLERY, saved.candidate?.origin)
+        assertEquals(6_000L, saved.releasableBytes)
+
+        // 红线拦截：素材文件夹 / 未确认 / 已编辑 / 纯远端
+        assertEquals(CleanupIneligibleReason.FOLDER_SOURCE, projection.eligibilityForHash(folderHash).ineligibleReason)
+        assertEquals(CleanupIneligibleReason.UNCONFIRMED_OR_EDITED, projection.eligibilityForHash(unconfirmedHash).ineligibleReason)
+        assertEquals(CleanupIneligibleReason.UNCONFIRMED_OR_EDITED, projection.eligibilityForHash(editedHash).ineligibleReason)
+        assertEquals(CleanupIneligibleReason.NOT_PRESENT_ON_DEVICE, projection.eligibilityForHash(remoteOnlyHash).ineligibleReason)
+
+        // 多选混合查询：去重 + 跳过不可移除项
+        val batch = projection.batchEligibilityForHashes(
+            listOf(validHash, validHash, recentFavHash, savedHash, folderHash, editedHash, remoteOnlyHash),
+        )
+        assertEquals(7, batch.requestedCount)
+        assertEquals(listOf(1L, 2L, 30L), batch.eligibleCandidates.map { it.mediaId })
+        assertEquals(14_000L, batch.totalReleasableBytes)
+        assertEquals(3, batch.skippedCount)
+
+        // 移除已释放条目后零延迟更新内存投影
+        val updated = projection.withoutMediaIds(setOf(1L))
+        assertFalse(updated.eligibilityForHash(validHash).isEligible)
+        assertEquals(CleanupIneligibleReason.NOT_PRESENT_ON_DEVICE, updated.eligibilityForHash(validHash).ineligibleReason)
+        assertTrue(updated.eligibilityForHash(recentFavHash).isEligible)
+
+        // Android API < 30 严格屏蔽
+        val unsupported = CleanupProjection(pool, osSupported = false)
+        assertFalse(unsupported.eligibilityForHash(validHash).isEligible)
+        assertEquals(CleanupIneligibleReason.UNSUPPORTED_OS, unsupported.eligibilityForHash(validHash).ineligibleReason)
+        assertTrue(unsupported.batchEligibilityForHashes(listOf(validHash)).eligibleCandidates.isEmpty())
+    }
+
+    @Test
+    fun `inv3 l3 SafeCleanupExecutor submits subsets with fail-closed verify partial confirm and ledger commit`() = runTest {
+        val h1 = hash('a')
+        val h2 = hash('b')
+        val c1 = CleanupCandidate(1L, 10L, "content://media/external/images/media/1", h1, 4_000L, "1:4000", 1L, 1L, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg")
+        val c2 = CleanupCandidate(2L, 10L, "content://media/external/images/media/2", h2, 6_000L, "2:6000", 2L, 2L, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg")
+
+        // 1) 全量验真通过 → 能力检查 + 实盘验真 + 系统回收站 + 落账
+        var capChecks = 0
+        val committed = ArrayList<Long>()
+        val executorOk = SafeCleanupExecutor(
+            sdkInt = TRASH_MIN_API,
+            checkCapability = { capChecks += 1 },
+            verifyBatch = { chunk -> AssetVerifyPresentReply(verified = chunk, missing = emptyList()) },
+            submit = { uris -> uris },
+            launch = { true },
+            release = { batch -> batch.mapTo(committed) { it.mediaId } },
+        )
+        val okOutcome = executorOk.submit(listOf(c1, c2)) as SafeCleanupSubmissionOutcome.Finished
+        val completed = okOutcome.result as TrashRunResult.Completed
+        assertEquals(1, capChecks)
+        assertEquals(listOf(1L, 2L), completed.released.map { it.mediaId })
+        assertEquals(listOf(1L, 2L), committed)
+
+        // 2) 部分缺失 → 返回 NeedsPartialConfirmation，0 次系统回收站调用
+        var trashCallsPartial = 0
+        val executorPartial = SafeCleanupExecutor(
+            sdkInt = TRASH_MIN_API,
+            checkCapability = {},
+            verifyBatch = { AssetVerifyPresentReply(verified = listOf(h1), missing = listOf(h2)) },
+            submit = { uris -> trashCallsPartial += 1; uris },
+            launch = { true },
+            release = {},
+        )
+        val partialOutcome = executorPartial.submit(listOf(c1, c2)) as SafeCleanupSubmissionOutcome.NeedsPartialConfirmation
+        assertEquals(listOf(1L), partialOutcome.verified.map { it.mediaId })
+        assertEquals(1, partialOutcome.skipped)
+        assertEquals("部分缺失未经二次确认前绝不可调系统回收站", 0, trashCallsPartial)
+
+        // 3) 电脑离线 / 验真失败 → Fail-Closed 抛错且 0 次回收站调用
+        var trashCallsFail = 0
+        val executorOffline = SafeCleanupExecutor(
+            sdkInt = TRASH_MIN_API,
+            checkCapability = { throw CleanupAbort(CleanupFailure.DISCONNECTED, "offline") },
+            verifyBatch = { error("must not verify when capability check failed") },
+            submit = { uris -> trashCallsFail += 1; uris },
+            launch = { true },
+            release = {},
+        )
+        val offlineError = runCatching { executorOffline.submit(listOf(c1)) }.exceptionOrNull() as? CleanupAbort
+        assertEquals(CleanupFailure.DISCONNECTED, offlineError?.failure)
+        assertEquals(0, trashCallsFail)
+
+        // 4) Android API < 30 硬拒绝且 0 次验真/回收站调用
+        var verifyCallsOldOs = 0
+        val executorOldOs = SafeCleanupExecutor(
+            sdkInt = 29,
+            checkCapability = { verifyCallsOldOs += 1 },
+            verifyBatch = { error("must not call") },
+            submit = { error("must not call") },
+            launch = { error("must not call") },
+            release = { error("must not call") },
+        )
+        val oldOsError = runCatching { executorOldOs.submit(listOf(c1)) }.exceptionOrNull()
+        assertTrue(oldOsError is UnsupportedOsVersionException)
+        assertEquals(0, verifyCallsOldOs)
+    }
+
+    @Test
+    fun `inv4 ui projection enforces positive range order ink primary button and label resources`() {
+        assertEquals(
+            "释放范围展示顺序应为 30 天前 / 7 天前 / 90 天前 / 全部已备份",
+            listOf(
+                CleanupRetention.LAST_30,
+                CleanupRetention.LAST_7,
+                CleanupRetention.LAST_90,
+                CleanupRetention.ALL,
+            ),
+            CleanupRetention.DISPLAY_ORDER,
+        )
+        assertEquals(R.string.cleanup_retention_30, cleanupRetentionLabelRes(CleanupRetention.LAST_30))
+        assertEquals(R.string.cleanup_retention_7, cleanupRetentionLabelRes(CleanupRetention.LAST_7))
+        assertEquals(R.string.cleanup_retention_90, cleanupRetentionLabelRes(CleanupRetention.LAST_90))
+        assertEquals(R.string.cleanup_retention_all, cleanupRetentionLabelRes(CleanupRetention.ALL))
+
+        // 主按钮必须是墨黑 PPColor.Ink，彻底移除报错红 PPColor.Act
+        assertEquals(PPColor.Ink, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
+        assertNotEquals(PPColor.Act, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
+        assertEquals(PPColor.Paper, CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR)
+    }
+}
