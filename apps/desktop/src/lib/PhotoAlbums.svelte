@@ -244,7 +244,7 @@
       <div class="min-w-0 flex-1">
         <button
           type="button"
-          class="mb-2 inline-flex cursor-pointer items-center gap-1.5 rounded-sm border-0 bg-transparent px-1 py-0.5 text-[13.5px] font-medium text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
+          class="-ml-3 mb-1 inline-flex min-h-[44px] min-w-[44px] cursor-pointer items-center gap-1.5 rounded-md border-0 bg-transparent px-3 text-[13.5px] font-medium text-ink-60 transition-colors outline-none hover:bg-linen hover:text-ink focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50"
           aria-label={t("ui.album_back")}
           onclick={() => select(null)}
           disabled={busy}
@@ -257,7 +257,7 @@
       </div>
       {#if selectMode}
         <div
-          class="flex min-h-11 flex-none flex-wrap items-center gap-2 rounded-md bg-linen px-3"
+          class="flex min-h-[52px] flex-none flex-wrap items-center gap-2 rounded-md bg-linen px-4 py-2"
           data-testid="album-selection-bar"
         >
           <Button
@@ -271,12 +271,13 @@
           >
             <XIcon class="size-4" aria-hidden="true" />
           </Button>
-          <span class="pr-1 text-[14px] font-semibold text-ink" data-testid="album-selected-count">
+          <span class="pr-1 whitespace-nowrap text-[14px] font-semibold text-ink" data-testid="album-selected-count">
             {t("ui.album_add_selected_count", { n: selectedHashes.size })}
           </span>
           <Button
             variant="secondary"
             size="compact"
+            class="h-9 min-h-9"
             onclick={toggleSelectAll}
             disabled={busy || !detailOrderedHashes.length}
           >
@@ -286,6 +287,7 @@
             <Button
               variant="danger"
               size="compact"
+              class="h-9 min-h-9"
               onclick={() => removeSelectedItems(album)}
               disabled={busy || selectedHashes.size === 0}
             >
@@ -294,6 +296,7 @@
           {:else}
             <Button
               size="compact"
+              class="h-9 min-h-9"
               onclick={() => onAddToAlbum?.([...selectedHashes], exitSelectMode)}
               disabled={busy || selectedHashes.size === 0}
             >
@@ -302,7 +305,7 @@
           {/if}
         </div>
       {:else}
-        <div class="flex min-h-11 flex-none flex-wrap items-center gap-2" data-testid="album-detail-actions">
+        <div class="flex min-h-[52px] flex-none flex-wrap items-center gap-2" data-testid="album-detail-actions">
           {#if album.kind === "shared"}
             <Button variant="primary" size="compact" onclick={openPicker}>
               <PlusIcon class="size-4" aria-hidden="true" />

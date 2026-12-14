@@ -773,4 +773,73 @@ describe("#2265 / #156 跨视频默认静音、不支持编码播放指引与 LI
       playSpy.mockRestore();
     }
   });
+
+  // #2366 INV-1 反证说明：
+  // 1) 若播放 Live 图时走互斥分支卸载底层静图 <img>，baseImgDuring !== baseImgBefore 立即判红；
+  // 2) 若 <video> 未以绝对定位叠层挂载或首帧就绪前直接可见，opacity-0 / absolute / inset-0 断言判红；
+  // 3) 若 loadeddata / playing 后未淡入 opacity-100，或 ended / 手动停止后未淡出清理并保留原静图节点，本条判红。
+  it("#2366 INV-1: 播放 Live 图时底层静图 <img> 常驻 DOM 不卸载，<video> 绝对定位叠层首帧就绪淡入、结束淡出清理", async () => {
+    const tokensOf = (el) => new Set((el.getAttribute("class") || "").split(/\s+/).filter(Boolean));
+    const resolveMotionClipSrc = vi.fn(async (_item, clip) => `http://127.0.0.1:4321/clip/${clip.blob_hash}`);
+    renderVideoViewer({
+      item: MOTION_PHOTO_ITEM,
+      list: [MOTION_PHOTO_ITEM],
+      resolveMotionClipSrc,
+    });
+    const dialog = await screen.findByRole("dialog");
+    const liveBtn = within(dialog).getByTestId("photo-viewer-live-toggle");
+    const baseImgBefore = await within(dialog).findByTestId("photo-viewer-base-image");
+
+    // 1. 点击播放：底层静图 <img> 保持同一 DOM 节点不卸载，<video> 作为绝对定位叠层挂载且首帧前透明
+    await fireEvent.click(liveBtn);
+    const motionVideo = await within(dialog).findByTestId("motion-clip-video");
+    const motionStage = within(dialog).getByTestId("photo-viewer-motion-stage");
+    const baseImgDuring = within(dialog).getByTestId("photo-viewer-base-image");
+    expect(baseImgDuring).toBe(baseImgBefore);
+    expect(baseImgDuring.isConnected).toBe(true);
+    expect(tokensOf(motionStage).has("absolute")).toBe(true);
+    expect(tokensOf(motionStage).has("inset-0")).toBe(true);
+    expect(tokensOf(motionVideo).has("opacity-0")).toBe(true);
+    expect(tokensOf(motionVideo).has("opacity-100")).toBe(false);
+    expect(tokensOf(motionVideo).has("transition-opacity")).toBe(true);
+
+    // 2. 视频首帧可播（loadeddata）后淡入为 opacity-100，底层静图仍常驻
+    await fireEvent(motionVideo, new Event("loadeddata"));
+    await waitFor(() => {
+      expect(tokensOf(motionVideo).has("opacity-100")).toBe(true);
+      expect(tokensOf(motionVideo).has("opacity-0")).toBe(false);
+    });
+    expect(within(dialog).getByTestId("photo-viewer-base-image")).toBe(baseImgBefore);
+
+    // 3. 播放结束（ended）：立即切回 opacity-0 淡出并复位按钮态，淡出完成后清理叠层，静图全程未卸载
+    await fireEvent.ended(motionVideo);
+    expect(liveBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(within(dialog).getByTestId("photo-viewer-base-image")).toBe(baseImgBefore);
+    const fadingVideo = within(dialog).queryByTestId("motion-clip-video");
+    expect(fadingVideo).not.toBeNull();
+    expect(tokensOf(fadingVideo).has("opacity-0")).toBe(true);
+    expect(tokensOf(fadingVideo).has("opacity-100")).toBe(false);
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
+    });
+    expect(within(dialog).getByTestId("photo-viewer-base-image")).toBe(baseImgBefore);
+
+    // 4. 再次播放并经 playing 事件淡入，随后手动点击 LIVE 停止：淡出清理后底层静图仍为同一节点
+    await fireEvent.click(liveBtn);
+    const replayVideo = await within(dialog).findByTestId("motion-clip-video");
+    expect(tokensOf(replayVideo).has("opacity-0")).toBe(true);
+    await fireEvent(replayVideo, new Event("playing"));
+    await waitFor(() => {
+      expect(tokensOf(replayVideo).has("opacity-100")).toBe(true);
+      expect(tokensOf(replayVideo).has("opacity-0")).toBe(false);
+    });
+    expect(within(dialog).getByTestId("photo-viewer-base-image")).toBe(baseImgBefore);
+
+    await fireEvent.click(liveBtn);
+    expect(liveBtn.getAttribute("aria-pressed")).toBe("false");
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId("motion-clip-video")).toBeNull();
+    });
+    expect(within(dialog).getByTestId("photo-viewer-base-image")).toBe(baseImgBefore);
+  });
 });

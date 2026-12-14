@@ -36,6 +36,60 @@ vi.mock("svelte-sonner", async (importOriginal) => {
 
 import App from "./App.svelte";
 import { setLocale } from "./lib/i18n.js";
+import tokens from "../../../assets/design/tokens.json";
+
+const tokensOf = (el) => new Set((el.getAttribute("class") || "").split(/\s+/).filter(Boolean));
+const parseTwPx = (token, prefix) => {
+  if (!token.startsWith(prefix)) return null;
+  const val = token.slice(prefix.length);
+  const arb = val.match(/^\[(\d+(?:\.\d+)?)px\]$/);
+  if (arb) return Number(arb[1]);
+  if (/^\d+(?:\.\d+)?$/.test(val)) return Number(val) * 4;
+  return null;
+};
+const resolveHeightPx = (el) => {
+  const toks = [...tokensOf(el)];
+  const dataSize = el.getAttribute("data-size");
+  let h = 0;
+  for (const tok of toks) {
+    const direct =
+      parseTwPx(tok, "h-") ??
+      parseTwPx(tok, "size-") ??
+      parseTwPx(tok, "min-h-") ??
+      (dataSize ? parseTwPx(tok, `data-[size=${dataSize}]:h-`) : null);
+    if (direct !== null) h = Math.max(h, direct);
+  }
+  return h;
+};
+const resolveMinWidthPx = (el) => {
+  const toks = [...tokensOf(el)];
+  let w = 0;
+  for (const tok of toks) {
+    const direct = parseTwPx(tok, "w-") ?? parseTwPx(tok, "size-") ?? parseTwPx(tok, "min-w-");
+    if (direct !== null) w = Math.max(w, direct);
+  }
+  return w;
+};
+const resolveBarGeometry = (barEl) => {
+  const toks = [...tokensOf(barEl)];
+  let minH = 0;
+  let padX = 0;
+  let padY = 0;
+  for (const tok of toks) {
+    const mh = parseTwPx(tok, "min-h-");
+    if (mh !== null) minH = mh;
+    const px = parseTwPx(tok, "px-");
+    if (px !== null) padX = px;
+    const py = parseTwPx(tok, "py-");
+    if (py !== null) padY = py;
+  }
+  const controls = [...barEl.querySelectorAll("button")];
+  expect(controls.length).toBeGreaterThan(0);
+  const controlHeights = controls.map(resolveHeightPx);
+  const maxControlH = Math.max(...controlHeights);
+  const renderedHeight = Math.max(minH, maxControlH + padY * 2);
+  return { minH, padX, padY, controlHeights, maxControlH, renderedHeight };
+};
 
 const h1 = "1".repeat(64);
 const h2 = "2".repeat(64);
@@ -412,18 +466,20 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
     );
 
     cleanup();
-    // 2. 相册详情页：进入选择态保留 album-detail-header 并同高切换操作条，无多余圆形套壳与黑框
+    // 2. 相册详情页：进入选择态保留 album-detail-header 并同高锁定 52px 切换操作条，无多余圆形套壳与黑框（#2366）
     location.hash = "#/albums";
     setupDesktop();
     await fireEvent.click(await screen.findByRole("button", { name: /^周末出游/ }));
     const albumWall = await screen.findByTestId("album-photo-wall");
     const detailHeader = screen.getByTestId("album-detail-header");
-    expect(detailHeader.querySelector('[data-testid="album-detail-actions"]')?.className.split(/\s+/)).toContain("min-h-11");
+    expect(detailHeader.querySelector('[data-testid="album-detail-actions"]')?.className.split(/\s+/)).toContain("min-h-[52px]");
 
     await fireEvent.click(screen.getByRole("button", { name: "选择" }));
     expect(screen.getByTestId("album-detail-header")).toBeTruthy();
     const albumBar = await screen.findByTestId("album-selection-bar");
-    expect(albumBar.className.split(/\s+/)).toContain("min-h-11");
+    expect(albumBar.className.split(/\s+/)).toContain("min-h-[52px]");
+    expect(albumBar.className.split(/\s+/)).toContain("px-4");
+    expect(albumBar.className.split(/\s+/)).toContain("py-2");
     expect(albumBar.className.split(/\s+/)).not.toContain("py-2.5");
     await fireEvent.click(within(albumWall).getAllByRole("button", { name: /^查看大图/ })[0]);
     assertCleanTile(
@@ -451,50 +507,6 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
   // 3) 若 photos-selection-bar 内部按钮仍保留 h-10（40px）而未收齐到 h-9（36px），
   //    在 py-2（上下共 16px）下外框会被撑到 40 + 16 = 56px != 52px，导致 4px 跳动并判红。
   it("#2254 photos-selection-bar 恢复 px-4 py-2 留白并与 photos-header 统一锁高 52px，进出多选 0px 跳动", async () => {
-    const tokensOf = (el) => new Set((el.getAttribute("class") || "").split(/\s+/).filter(Boolean));
-    const parseTwPx = (token, prefix) => {
-      if (!token.startsWith(prefix)) return null;
-      const val = token.slice(prefix.length);
-      const arb = val.match(/^\[(\d+(?:\.\d+)?)px\]$/);
-      if (arb) return Number(arb[1]);
-      if (/^\d+(?:\.\d+)?$/.test(val)) return Number(val) * 4;
-      return null;
-    };
-    const resolveHeightPx = (el) => {
-      const toks = [...tokensOf(el)];
-      const dataSize = el.getAttribute("data-size");
-      let h = 0;
-      for (const tok of toks) {
-        const direct =
-          parseTwPx(tok, "h-") ??
-          parseTwPx(tok, "size-") ??
-          parseTwPx(tok, "min-h-") ??
-          (dataSize ? parseTwPx(tok, `data-[size=${dataSize}]:h-`) : null);
-        if (direct !== null) h = Math.max(h, direct);
-      }
-      return h;
-    };
-    const resolveBarGeometry = (barEl) => {
-      const toks = [...tokensOf(barEl)];
-      let minH = 0;
-      let padX = 0;
-      let padY = 0;
-      for (const tok of toks) {
-        const mh = parseTwPx(tok, "min-h-");
-        if (mh !== null) minH = mh;
-        const px = parseTwPx(tok, "px-");
-        if (px !== null) padX = px;
-        const py = parseTwPx(tok, "py-");
-        if (py !== null) padY = py;
-      }
-      const controls = [...barEl.querySelectorAll("button")];
-      expect(controls.length).toBeGreaterThan(0);
-      const controlHeights = controls.map(resolveHeightPx);
-      const maxControlH = Math.max(...controlHeights);
-      const renderedHeight = Math.max(minH, maxControlH + padY * 2);
-      return { minH, padX, padY, controlHeights, maxControlH, renderedHeight };
-    };
-
     setupDesktop();
     const header = await screen.findByTestId("photos-header");
     await screen.findAllByRole("button", { name: /^查看大图/ });
@@ -550,5 +562,117 @@ describe("#2191 照片页顶栏瘦身与多选批量流、相册页双向加图�
     expect(screen.queryByTestId("photos-selection-bar")).toBeNull();
     expect(resolveBarGeometry(restoredHeader).renderedHeight).toBe(52);
     expect(resolveBarGeometry(restoredHeader).renderedHeight - barGeom.renderedHeight).toBe(0);
+  });
+
+  // #2366 INV-2 反证说明：
+  // 1) 若 album-selection-bar 仍保留 min-h-11 / px-3 或缺少 py-2，留白与锁高断言立即判红；
+  // 2) 若 album-detail-actions 仍为 min-h-11（44px），进出多选模式会产生 8px 高度跳动并判红；
+  // 3) 若 album-selection-bar 内部按钮未收齐到 h-9（36px），在 py-2（上下 16px）下外框会被撑到 56px 并判红。
+  it("#2366 INV-2: 相册详情页 album-selection-bar 对齐 photos-selection-bar 留白(px-4 py-2)、锁高(52px)与按钮高度(h-9)，进出多选 0px 跳动", async () => {
+    location.hash = "#/albums";
+    setupDesktop();
+
+    const verifyAlbumSelectionBar = async (albumNamePattern, primaryActionLabel) => {
+      await fireEvent.click(await screen.findByRole("button", { name: albumNamePattern }));
+      await screen.findByTestId("album-photo-wall");
+
+      const actions = screen.getByTestId("album-detail-actions");
+      const actionsCls = tokensOf(actions);
+      expect(actionsCls.has("min-h-[52px]")).toBe(true);
+      expect(actionsCls.has("min-h-11")).toBe(false);
+      const actionsGeom = resolveBarGeometry(actions);
+      expect(actionsGeom.minH).toBe(52);
+      expect(actionsGeom.renderedHeight).toBe(52);
+
+      // 进入多选：album-selection-bar 具备与 photos-selection-bar 一致的 min-h-[52px] px-4 py-2，按钮统一 36px，总高 52px
+      await fireEvent.click(within(actions).getByRole("button", { name: "选择" }));
+      const bar = await screen.findByTestId("album-selection-bar");
+      const barCls = tokensOf(bar);
+      expect(barCls.has("min-h-[52px]")).toBe(true);
+      expect(barCls.has("min-h-11")).toBe(false);
+      expect(barCls.has("px-4")).toBe(true);
+      expect(barCls.has("px-3")).toBe(false);
+      expect(barCls.has("py-2")).toBe(true);
+      expect(barCls.has("py-2.5")).toBe(false);
+      expect(barCls.has("bg-linen")).toBe(true);
+      expect(barCls.has("items-center")).toBe(true);
+
+      const exitBtn = within(bar).getByRole("button", { name: "退出选择" });
+      const selectAllBtn = within(bar).getByRole("button", { name: "全选" });
+      const primaryBtn = within(bar).getByRole("button", { name: primaryActionLabel });
+      expect(resolveHeightPx(exitBtn)).toBe(36);
+      expect(resolveHeightPx(selectAllBtn)).toBe(36);
+      expect(resolveHeightPx(primaryBtn)).toBe(36);
+      expect(tokensOf(selectAllBtn).has("h-10")).toBe(false);
+      expect(tokensOf(primaryBtn).has("h-10")).toBe(false);
+
+      const barGeom = resolveBarGeometry(bar);
+      expect(barGeom.minH).toBe(52);
+      expect(barGeom.padX).toBe(16);
+      expect(barGeom.padY).toBe(8);
+      expect(barGeom.renderedHeight).toBe(52);
+      expect(barGeom.renderedHeight - actionsGeom.renderedHeight).toBe(0);
+
+      // 全选后文案切换且总高不变
+      await fireEvent.click(selectAllBtn);
+      expect(within(bar).getByTestId("album-selected-count").textContent).toContain("已选 2 项");
+      expect(within(bar).getByRole("button", { name: "取消全选" })).toBeTruthy();
+      expect(resolveBarGeometry(bar).renderedHeight).toBe(52);
+
+      // 退出多选后恢复正常操作栏，高度仍严格 52px（0px 跳动）
+      await fireEvent.click(exitBtn);
+      const restoredActions = await screen.findByTestId("album-detail-actions");
+      expect(screen.queryByTestId("album-selection-bar")).toBeNull();
+      expect(resolveBarGeometry(restoredActions).renderedHeight).toBe(52);
+      expect(resolveBarGeometry(restoredActions).renderedHeight - barGeom.renderedHeight).toBe(0);
+
+      await fireEvent.click(screen.getByRole("button", { name: "返回相册列表" }));
+      await screen.findByTestId("albums-header");
+    };
+
+    // 分别验证公共相册（移出相册）与来源相册（添加到公共相册）两套操作分支
+    await verifyAlbumSelectionBar(/^周末出游/, "移出相册");
+    await verifyAlbumSelectionBar(/^旅行/, "添加到公共相册");
+  });
+
+  // #2366 INV-3 反证说明：
+  // 1) 若相册详情页返回按钮仍停留在 px-1 py-0.5（热区约 22–24px），未达到 tokens.json size.desktop.tap-min (44px)，本条判红；
+  // 2) 若扩大内边距后未用负左外边距（-ml-*）抵消左侧内边距，左箭头会相对下方相册标题右偏，对齐断言判红。
+  it("#2366 INV-3: 相册详情页返回按钮点击热区达到 tokens.json desktop.tap-min (44px) 且左箭头与标题左边缘对齐", async () => {
+    const tapMinPx = Number.parseInt(tokens.size.desktop["tap-min"].value, 10);
+    expect(tapMinPx).toBe(44);
+
+    location.hash = "#/albums";
+    setupDesktop();
+    await fireEvent.click(await screen.findByRole("button", { name: /^周末出游/ }));
+    const detailHeader = await screen.findByTestId("album-detail-header");
+
+    const backBtn = within(detailHeader).getByRole("button", { name: "返回相册列表" });
+    const backCls = tokensOf(backBtn);
+
+    // 1. 热区达到桌面控件点击热区下限 44px，不再使用过小的 px-1 / py-0.5
+    expect(resolveHeightPx(backBtn)).toBeGreaterThanOrEqual(tapMinPx);
+    expect(resolveMinWidthPx(backBtn)).toBeGreaterThanOrEqual(tapMinPx);
+    expect(backCls.has("py-0.5")).toBe(false);
+    expect(backCls.has("px-1")).toBe(false);
+
+    // 2. 左侧内边距与负左外边距严格抵消，保持左箭头与同列下方相册标题左边缘整齐对齐
+    let padLeftPx = 0;
+    let negMarginLeftPx = 0;
+    for (const tok of backCls) {
+      const pl = parseTwPx(tok, "pl-") ?? parseTwPx(tok, "px-");
+      if (pl !== null) padLeftPx = pl;
+      const nml = parseTwPx(tok, "-ml-");
+      if (nml !== null) negMarginLeftPx = nml;
+    }
+    expect(padLeftPx).toBeGreaterThan(0);
+    expect(negMarginLeftPx).toBe(padLeftPx);
+
+    const heading = within(backBtn.parentElement).getByRole("heading", { name: "周末出游" });
+    expect(heading).toBeTruthy();
+
+    // 3. 点击返回按钮正常回到相册列表页
+    await fireEvent.click(backBtn);
+    expect(await screen.findByTestId("albums-header")).toBeTruthy();
   });
 });
