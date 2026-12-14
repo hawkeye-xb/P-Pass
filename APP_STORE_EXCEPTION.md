@@ -15,34 +15,47 @@ distributor to add restrictions like these. Because of this, distributing
 an app under the AGPL through such a store may be seen as a violation of
 the license, even when the distributor otherwise complies with it fully.
 
-## Our commitment
+## The exception
 
-The copyright holders of P-Pass will not enforce the AGPL against anyone
-for a violation that arises **only** from this conflict. The commitment
-applies when a person or organisation distributes P-Pass, or a work based
-on P-Pass, through an app store whose terms of service conflict with the
-AGPL.
+This exception applies solely to official builds of P-Pass published by the
+P-Pass copyright holders (Hawkeye XB) through app stores whose terms of
+service conflict with the AGPL, such as Apple's App Store.
+
+Contributors who submit changes under [CONTRIBUTING.md](CONTRIBUTING.md)
+grant the P-Pass copyright holders permission to distribute their
+contributions as part of official P-Pass releases through such app stores,
+notwithstanding the conflict described above.
 
 ## Conditions
 
-This commitment applies only if the distributor complies with the AGPL in
-every other respect. In particular, the distributor must:
+When distributing official builds through such app stores, the P-Pass
+copyright holders comply with the AGPL-3.0 in every other respect. In
+particular, official releases:
 
-- make the Corresponding Source of the distributed app available, as
-  sections 6 and 13 of the AGPL require;
-- give users the full license text and this statement, or a link to them;
-- keep the copyright and license notices intact.
+- make the Corresponding Source of the distributed official build available,
+  as sections 6 and 13 of the AGPL require;
+- provide users with the full license text and this statement, or a link to
+  them;
+- keep copyright and license notices intact.
 
 ## Scope
 
-- The commitment covers P-Pass itself and works based on it, including
-  apps published by people other than the P-Pass maintainers.
-- It covers only the conflict described above. It grants no other
-  exception to the AGPL.
-- It is given by the copyright holders of P-Pass. Contributors make the
-  same commitment for their contributions when they contribute under
-  [CONTRIBUTING.md](CONTRIBUTING.md). It does not cover third-party
-  components that are under their own licenses.
-
-This statement follows the approach of the
-[Nextcloud iOS app](https://github.com/nextcloud/ios/blob/master/COPYING.iOS).
+- **Official releases only**: This exception covers only official P-Pass
+  releases published by the P-Pass copyright holders. It does **not** grant
+  any exception or additional permission to third parties. Anyone other than
+  the P-Pass copyright holders who distributes P-Pass, or a work based on
+  P-Pass, through an app store whose terms of service conflict with the AGPL
+  receives no additional permission under this statement, and the AGPL-3.0
+  applies in full.
+- **No other exception**: This statement addresses only the app store
+  terms-of-service conflict described above. It grants no other exception to
+  the AGPL-3.0.
+- **Contributors and third-party components**: Contributors grant the P-Pass
+  copyright holders permission to distribute their contributions in official
+  P-Pass app store releases as set out in [CONTRIBUTING.md](CONTRIBUTING.md).
+  This statement does not cover third-party components that are distributed
+  under their own licenses.
+- **Effective date**: This revised statement takes effect on December 14,
+  2026 and applies to P-Pass releases published on or after that date (from
+  this revision on `main` onward). Releases published before December 14,
+  2026 remain governed by the exception statement included with them.

@@ -133,4 +133,6 @@ $env:PATH = "C:\Program Files\Git\bin;$env:PATH"   # 仅影响当前会话
 
 P-Pass 采用 **GNU Affero 通用公共许可证 v3**（AGPL-3.0），全文见 [LICENSE](LICENSE)。覆盖范围包括全部 crate、Android 应用、iOS 应用、桌面壳以及官网（`site/`）。Copyright (C) 2026 Hawkeye XB。
 
-经 Apple App Store 等应用商店分发时适用版权人的补充声明，详见 [APP_STORE_EXCEPTION.zh.md](APP_STORE_EXCEPTION.zh.md)。
+由版权持有人经 Apple App Store 等应用商店发布的官方版本适用补充声明，详见 [APP_STORE_EXCEPTION.zh.md](APP_STORE_EXCEPTION.zh.md)。
+
+P-Pass™ 名称、Logo 与应用图标不在 AGPL-3.0 授权范围内，使用规则见 [TRADEMARKS.zh.md](TRADEMARKS.zh.md)。

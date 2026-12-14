@@ -133,4 +133,6 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines, including th
 
 P-Pass is licensed under the **GNU Affero General Public License v3** (AGPL-3.0). See [LICENSE](LICENSE) for the full text. All crates, the Android app, the iOS app, the desktop shell, and the website (`site/`) are covered. Copyright (C) 2026 Hawkeye XB.
 
-Distribution through app stores such as Apple's App Store is covered by an additional statement from the copyright holders: see [APP_STORE_EXCEPTION.md](APP_STORE_EXCEPTION.md).
+Official releases distributed through app stores such as Apple's App Store are covered by an additional statement from the copyright holders: see [APP_STORE_EXCEPTION.md](APP_STORE_EXCEPTION.md).
+
+The P-Pass™ name, logos, and app icons are not covered by the AGPL-3.0 license; see [TRADEMARKS.md](TRADEMARKS.md) for usage rules.
