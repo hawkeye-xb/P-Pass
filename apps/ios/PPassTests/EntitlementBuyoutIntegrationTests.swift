@@ -175,6 +175,7 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
             return
         }
         XCTAssertEqual(store.state, .unlocked(.personal))
+        XCTAssertEqual(store.verifiedTransactionIds, [personalTx.transactionId])
         XCTAssertTrue(store.canWriteAndCleanup)
 
         // 4. 家庭共享授权经 Transaction.updates 到达：展示优先级高于个人版
@@ -191,11 +192,13 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         await fulfillment(of: [familyExp], timeout: 5.0)
         familySub.cancel()
         XCTAssertEqual(store.state, .unlocked(.family))
+        XCTAssertEqual(store.verifiedTransactionIds, [personalTx.transactionId, familyTx.transactionId])
 
         // 5. 个人版退款但仍有家庭共享：维持 .unlocked(.family)
         simStoreKit.revokeTransaction(id: personalTx.transactionId)
         await store.refresh()
         XCTAssertEqual(store.state, .unlocked(.family))
+        XCTAssertEqual(store.verifiedTransactionIds, [familyTx.transactionId])
 
         // 6. 家庭共享撤销/退款（revocationDate != nil）经 Transaction.updates 实时回退到只读态（INV-IAP-7）
         let rollbackExp = expectation(description: "等待家庭共享撤销后回退到只读态")
@@ -1021,6 +1024,11 @@ private final class SimulatedStoreKit2Client: StoreKit2Client, @unchecked Sendab
     func currentVerifiedEntitlements() async -> Set<String> {
         let snapshot = lock.withLock { transactions }
         return LiveStoreKit2Client.activeEntitlementProductIds(from: snapshot)
+    }
+
+    func currentVerifiedTransactionIds() async -> Set<UInt64> {
+        let snapshot = lock.withLock { transactions }
+        return LiveStoreKit2Client.activeEntitlementTransactionIds(from: snapshot)
     }
 
     func transactionUpdates() -> AsyncStream<VerifiedBuyoutTransaction> {

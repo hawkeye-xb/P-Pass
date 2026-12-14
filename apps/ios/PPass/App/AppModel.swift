@@ -109,6 +109,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var entitlementState: EntitlementState = .notStarted
     @Published private(set) var buyoutProducts: [BuyoutProduct] = []
     @Published private(set) var entitlementLedger = TrialLedgerRecord()
+    @Published private(set) var verifiedEntitlementTransactionIds: Set<UInt64> = []
+    @Published private(set) var buyoutFallbackBackupStats: BuyoutLocalBackupStats = .zero
     @Published private(set) var entitlementError: String?
     @Published var buyoutPresentation: BuyoutPresentation?
     @Published var buyoutToast: String?
@@ -234,6 +236,8 @@ final class AppModel: ObservableObject {
         entitlementState = entitlement.state
         buyoutProducts = entitlement.products
         entitlementLedger = entitlement.ledgerSnapshot
+        verifiedEntitlementTransactionIds = entitlement.verifiedTransactionIds
+        buyoutFallbackBackupStats = entitlement.fallbackBackupStats
         entitlementError = entitlement.lastError
     }
 
@@ -264,6 +268,12 @@ final class AppModel: ObservableObject {
     func refreshEntitlement() async {
         guard let entitlement = backend.entitlement else { return }
         await entitlement.refresh()
+        syncEntitlement()
+    }
+
+    func refreshBuyoutFallbackStats() async {
+        guard let entitlement = backend.entitlement else { return }
+        await entitlement.refreshFallbackBackupStats()
         syncEntitlement()
     }
 

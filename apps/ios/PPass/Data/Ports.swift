@@ -775,11 +775,14 @@ protocol EntitlementService: AnyObject {
     var state: EntitlementState { get }
     var products: [BuyoutProduct] { get }
     var ledgerSnapshot: TrialLedgerRecord { get }
+    var verifiedTransactionIds: Set<UInt64> { get }
+    var fallbackBackupStats: BuyoutLocalBackupStats { get }
     var lastError: String? { get }
     var hasCompletedStoreKitCheck: Bool { get }
     func observe(_ onChange: @escaping @MainActor () -> Void)
     func start() async
     func refresh() async
+    func refreshFallbackBackupStats() async
     func reloadProducts() async throws -> [BuyoutProduct]
     func purchase(productId: String) async throws -> BuyoutPurchaseOutcome
     func restorePurchases() async throws
@@ -791,6 +794,8 @@ final class NoopEntitlementService: EntitlementService {
     var state: EntitlementState = .notStarted
     var products: [BuyoutProduct] = []
     var ledgerSnapshot = TrialLedgerRecord()
+    var verifiedTransactionIds: Set<UInt64> = []
+    var fallbackBackupStats: BuyoutLocalBackupStats = .zero
     var lastError: String? = nil
     var hasCompletedStoreKitCheck = false
 
@@ -799,6 +804,7 @@ final class NoopEntitlementService: EntitlementService {
     func observe(_ onChange: @escaping @MainActor () -> Void) {}
     func start() async {}
     func refresh() async {}
+    func refreshFallbackBackupStats() async {}
     func reloadProducts() async throws -> [BuyoutProduct] { [] }
     func purchase(productId: String) async throws -> BuyoutPurchaseOutcome { .userCancelled }
     func restorePurchases() async throws {}

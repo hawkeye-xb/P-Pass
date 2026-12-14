@@ -71,12 +71,93 @@ final class EntitlementAccessBox: @unchecked Sendable {
     }
 }
 
+/// 本机已确认备份兜底统计（存量老用户 Keychain 试用账本初值为 0 时由 `OrderStore` + `OfflineMetadataIndex` 只读汇总）。
+struct BuyoutLocalBackupStats: Equatable, Sendable {
+    var confirmedCount: Int64
+    var confirmedBytes: Int64
+
+    static let zero = BuyoutLocalBackupStats(confirmedCount: 0, confirmedBytes: 0)
+
+    init(confirmedCount: Int64 = 0, confirmedBytes: Int64 = 0) {
+        self.confirmedCount = max(0, confirmedCount)
+        self.confirmedBytes = max(0, confirmedBytes)
+    }
+}
+
+enum BuyoutLocalBackupStatsReader {
+    static func read(orders: OrderStore, offlineIndex: OfflineMetadataIndex? = nil) -> BuyoutLocalBackupStats {
+        let confirmedCount: Int64
+        do {
+            let byState = try orders.countCurrentByState(bucketIds: nil)
+            confirmedCount = max(0, byState[.confirmed] ?? 0)
+        } catch {
+            return .zero
+        }
+        guard confirmedCount > 0 else {
+            return .zero
+        }
+
+        let rawBytesByHash = (try? offlineIndex?.allBytesByHash()) ?? [:]
+        var normalizedBytesByHash: [String: Int64] = [:]
+        normalizedBytesByHash.reserveCapacity(rawBytesByHash.count)
+        for (key, bytes) in rawBytesByHash where !key.isEmpty && bytes > 0 {
+            normalizedBytesByHash[key.lowercased()] = bytes
+        }
+
+        var totalBytes: Int64 = 0
+        var afterId: Int64 = 0
+        let pageSize = 500
+        while true {
+            guard let batch = try? orders.currentInStates([.confirmed], afterId: afterId, limit: pageSize),
+                  !batch.isEmpty
+            else {
+                break
+            }
+            for order in batch {
+                let itemBytes: Int64?
+                if let hash = order.contentHash,
+                   !hash.isEmpty,
+                   let knownBytes = normalizedBytesByHash[hash.lowercased()],
+                   knownBytes > 0
+                {
+                    itemBytes = knownBytes
+                } else {
+                    itemBytes = parseBytesFromSourceVersion(order.sourceVersion)
+                }
+                if let add = itemBytes, add > 0 {
+                    if Int64.max - totalBytes < add {
+                        totalBytes = Int64.max
+                    } else {
+                        totalBytes += add
+                    }
+                }
+            }
+            afterId = batch[batch.count - 1].id
+            if batch.count < pageSize { break }
+        }
+        return BuyoutLocalBackupStats(confirmedCount: confirmedCount, confirmedBytes: totalBytes)
+    }
+
+    static func parseBytesFromSourceVersion(_ sourceVersion: String) -> Int64? {
+        let parts = sourceVersion.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              Int64(parts[0]) != nil,
+              let size = Int64(parts[1]),
+              size > 0
+        else {
+            return nil
+        }
+        return size
+    }
+}
+
 /// iOS 买断与 30+7 试用状态单一真相源：统一聚合 Keychain 账本、StoreKit 2 与老用户检测。
 @MainActor
 final class EntitlementStore: ObservableObject {
     @Published private(set) var state: EntitlementState = .notStarted
     @Published private(set) var products: [BuyoutProduct] = []
     @Published private(set) var ledgerSnapshot: TrialLedgerRecord = TrialLedgerRecord()
+    @Published private(set) var verifiedTransactionIds: Set<UInt64> = []
     @Published private(set) var lastError: String?
     @Published private(set) var hasCompletedStoreKitCheck = false
 
@@ -241,6 +322,7 @@ final class EntitlementStore: ObservableObject {
         }
 
         let activeProductIds = await storeKit.currentVerifiedEntitlements()
+        let activeTransactionIds = await storeKit.currentVerifiedTransactionIds()
         let originalVersion = await storeKit.cachedOriginalAppVersion()
 
         // 若并发窗口内 restorePurchases/purchase 已原子提交新买断快照，放弃本次过期结果并用最新代次重跑。
@@ -253,6 +335,7 @@ final class EntitlementStore: ObservableObject {
             activeProductIds: activeProductIds,
             originalAppVersion: originalVersion
         )
+        verifiedTransactionIds = activeTransactionIds
 
         let postAwaitNow = max(now, max(0, nowMs()))
         if hasLoadedLedger {
@@ -351,6 +434,7 @@ final class EntitlementStore: ObservableObject {
     /// 用户主动触发恢复购买：先 `AppStore.sync()` 与 `AppTransaction.refresh()`，再先落盘账本并原子提交权益快照。
     func restorePurchases() async throws {
         let snapshot = try await storeKit.restorePurchases()
+        let activeTransactionIds = await storeKit.currentVerifiedTransactionIds()
         let now = max(0, nowMs())
 
         // 先完成全部可能抛错的账本加载与持久化，全部成功后再原子提交 latestPurchases 与 state。
@@ -362,6 +446,7 @@ final class EntitlementStore: ObservableObject {
             needsAnotherRefresh = true
         }
         latestPurchases = snapshot
+        verifiedTransactionIds = activeTransactionIds
         lastError = nil
         let evaluated = EntitlementEvaluator.evaluate(
             ledger: ledgerSnapshot,
@@ -440,29 +525,54 @@ final class EntitlementStore: ObservableObject {
 @MainActor
 final class LiveEntitlementService: EntitlementService {
     private let store: EntitlementStore
+    private let localBackupStatsProvider: (@Sendable () -> BuyoutLocalBackupStats)?
     private let logger: CoreLogger
+    private(set) var fallbackBackupStats: BuyoutLocalBackupStats = .zero
+    private var extraObservers: [@MainActor () -> Void] = []
 
-    init(store: EntitlementStore, logger: CoreLogger = NoopLogger()) {
+    init(
+        store: EntitlementStore,
+        localBackupStatsProvider: (@Sendable () -> BuyoutLocalBackupStats)? = nil,
+        logger: CoreLogger = NoopLogger()
+    ) {
         self.store = store
+        self.localBackupStatsProvider = localBackupStatsProvider
         self.logger = logger
     }
 
     var state: EntitlementState { store.state }
     var products: [BuyoutProduct] { store.products }
     var ledgerSnapshot: TrialLedgerRecord { store.ledgerSnapshot }
+    var verifiedTransactionIds: Set<UInt64> { store.verifiedTransactionIds }
     var lastError: String? { store.lastError }
     var hasCompletedStoreKitCheck: Bool { store.hasCompletedStoreKitCheck }
 
     func observe(_ onChange: @escaping @MainActor () -> Void) {
+        extraObservers.append(onChange)
         store.observe(onChange)
     }
 
     func start() async {
         await store.start()
+        await refreshFallbackBackupStats()
     }
 
     func refresh() async {
         await store.refresh()
+        await refreshFallbackBackupStats()
+    }
+
+    func refreshFallbackBackupStats() async {
+        guard let provider = localBackupStatsProvider else { return }
+        let stats = await Task.detached(priority: .utility) {
+            provider()
+        }.value
+        if stats != fallbackBackupStats {
+            fallbackBackupStats = stats
+            for observer in extraObservers {
+                observer()
+            }
+        }
     }
 
     func reloadProducts() async throws -> [BuyoutProduct] {

@@ -37,6 +37,12 @@ final class FakeEntitlementService: EntitlementService {
     var ledgerSnapshot: TrialLedgerRecord {
         didSet { notify() }
     }
+    var verifiedTransactionIds: Set<UInt64> {
+        didSet { notify() }
+    }
+    var fallbackBackupStats: BuyoutLocalBackupStats {
+        didSet { notify() }
+    }
     var lastError: String? {
         didSet { notify() }
     }
@@ -46,6 +52,7 @@ final class FakeEntitlementService: EntitlementService {
 
     var startHandler: (() async -> Void)?
     var refreshHandler: (() async -> Void)?
+    var refreshFallbackBackupStatsHandler: (() async -> Void)?
     var reloadProductsHandler: (() async throws -> [BuyoutProduct])?
     var purchaseHandler: ((String) async throws -> BuyoutPurchaseOutcome)?
     var restoreHandler: (() async throws -> Void)?
@@ -57,12 +64,16 @@ final class FakeEntitlementService: EntitlementService {
         state: EntitlementState = .notStarted,
         products: [BuyoutProduct] = [],
         ledgerSnapshot: TrialLedgerRecord = TrialLedgerRecord(),
+        verifiedTransactionIds: Set<UInt64> = [],
+        fallbackBackupStats: BuyoutLocalBackupStats = .zero,
         lastError: String? = nil,
         hasCompletedStoreKitCheck: Bool = true
     ) {
         self.state = state
         self.products = products
         self.ledgerSnapshot = ledgerSnapshot
+        self.verifiedTransactionIds = verifiedTransactionIds
+        self.fallbackBackupStats = fallbackBackupStats
         self.lastError = lastError
         self.hasCompletedStoreKitCheck = hasCompletedStoreKitCheck
     }
@@ -84,6 +95,11 @@ final class FakeEntitlementService: EntitlementService {
 
     func refresh() async {
         await refreshHandler?()
+        notify()
+    }
+
+    func refreshFallbackBackupStats() async {
+        await refreshFallbackBackupStatsHandler?()
         notify()
     }
 

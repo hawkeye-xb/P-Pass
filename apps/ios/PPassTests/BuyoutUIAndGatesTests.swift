@@ -15,6 +15,7 @@ extension BuyoutBodyInspectable where Self: View {
 
 extension BuyoutStatusRowView: BuyoutBodyInspectable {}
 extension BuyoutSummaryContent: BuyoutBodyInspectable {}
+extension BuyoutValueAnchorRow: BuyoutBodyInspectable {}
 extension EntitlementHeroSectionView: BuyoutBodyInspectable {}
 extension PPButton: BuyoutBodyInspectable {}
 extension PPDivider: BuyoutBodyInspectable {}
@@ -137,7 +138,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(zhRowTexts.contains("一次买断"), "实际文案: \(zhRowTexts)")
 
         app.setLanguage(.en)
-        var whyExpanded = false
         let summaryView = BuyoutSummaryContent(
             model: BuyoutProjection.summary(
                 state: app.entitlementState,
@@ -150,7 +150,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: Binding(get: { whyExpanded }, set: { whyExpanded = $0 }),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -165,7 +164,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(texts.contains("0 bytes uploaded to any cloud · $0 monthly fees"), "实际文案: \(texts)")
         XCTAssertTrue(texts.contains("Restore Purchases"), "实际文案: \(texts)")
         XCTAssertTrue(texts.contains("Redeem Code"), "实际文案: \(texts)")
-        XCTAssertTrue(texts.contains("Why one-time pricing?"), "实际文案: \(texts)")
+        XCTAssertFalse(texts.contains("Why one-time pricing?"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("One-time purchase, no cloud rent"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Originals go straight to your computer"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Your data is never locked"), "实际文案: \(texts)")
 
         // 免费 0.00 态同样忠实映射自 Product.displayPrice（无硬编码金额）
         let freeModel = BuyoutProjection.summary(
@@ -269,7 +271,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: viewModel.loadingProducts,
             statusMessage: viewModel.statusMessage,
             errorMessage: viewModel.errorMessage,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -345,7 +346,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -375,7 +375,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -468,7 +467,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -501,7 +499,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -1110,7 +1107,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -1144,7 +1140,6 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             loadingProducts: false,
             statusMessage: nil,
             errorMessage: nil,
-            showWhyOneTimePricing: .constant(false),
             onRetryVerification: {},
             onReloadProducts: {},
             onPurchase: { _ in },
@@ -1162,6 +1157,523 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertNotEqual(beforeGracePNG, afterGracePNG, "激活宽限后买断页渲染像素必须更新且宽限按钮永久消失")
 
         XCTAssertThrowsError(try app.activateOneTimeGrace(), "已使用过宽限不可重入")
+    }
+
+    // MARK: - Issue #2368 INV-1..4 Regression Tests
+
+    /// INV-1：兑换代码空返回（交易快照与权益等级无变化）绝不误报成功；新增交易或由早期支持者/个人升级家庭版时正确提示成功。
+    func testOfferCodeRedemptionEmptyDismissalIsSilentAndUpgradeOrNewTransactionReportsSuccess() async throws {
+        // 1. 早期支持者直接关弹窗（.success(()) 但无新增交易、无等级升级）-> 静默不误报
+        let earlyEnt = FakeEntitlementService(state: .unlocked(.earlyAdopter), verifiedTransactionIds: [])
+        let earlyApp = AppModel(
+            backend: FakeBackend.make(.normal, entitlement: earlyEnt),
+            languageStore: AppLanguageStore(userDefaults: defaults)
+        )
+        earlyApp.setLanguage(.en)
+        let earlyVM = BuyoutViewModel()
+        earlyVM.prepareOfferCodeRedemption(app: earlyApp)
+        await earlyVM.handleOfferCodeRedemption(.success(()), app: earlyApp)?.value
+        XCTAssertNil(earlyVM.statusMessage, "早期支持者空返回不得提示成功")
+        XCTAssertNil(earlyApp.buyoutToast, "早期支持者空返回不得弹出成功 toast")
+
+        // 未先调 prepareOfferCodeRedemption 的直接回调路径同样静默
+        await earlyVM.handleOfferCodeRedemption(.success(()), app: earlyApp)?.value
+        XCTAssertNil(earlyVM.statusMessage)
+        XCTAssertNil(earlyApp.buyoutToast)
+
+        // 2. 已购个人版（含既有交易 101）空返回 -> 静默不误报
+        let personalEnt = FakeEntitlementService(state: .unlocked(.personal), verifiedTransactionIds: [101])
+        let personalApp = AppModel(
+            backend: FakeBackend.make(.normal, entitlement: personalEnt),
+            languageStore: AppLanguageStore(userDefaults: defaults)
+        )
+        personalApp.setLanguage(.en)
+        let personalVM = BuyoutViewModel()
+        personalVM.prepareOfferCodeRedemption(app: personalApp)
+        await personalVM.handleOfferCodeRedemption(.success(()), app: personalApp)?.value
+        XCTAssertNil(personalVM.statusMessage)
+        XCTAssertNil(personalApp.buyoutToast)
+
+        // 3. 已购家庭版（含既有交易 201）空返回 -> 静默；收到新增已验签交易 303 -> 正确提示成功
+        let familyEnt = FakeEntitlementService(state: .unlocked(.family), verifiedTransactionIds: [201])
+        let familyApp = AppModel(
+            backend: FakeBackend.make(.normal, entitlement: familyEnt),
+            languageStore: AppLanguageStore(userDefaults: defaults)
+        )
+        familyApp.setLanguage(.en)
+        let familyVM = BuyoutViewModel()
+        familyVM.prepareOfferCodeRedemption(app: familyApp)
+        await familyVM.handleOfferCodeRedemption(.success(()), app: familyApp)?.value
+        XCTAssertNil(familyVM.statusMessage)
+        XCTAssertNil(familyApp.buyoutToast)
+
+        familyVM.prepareOfferCodeRedemption(app: familyApp)
+        familyEnt.refreshHandler = {
+            familyEnt.verifiedTransactionIds = [201, 303]
+        }
+        await familyVM.handleOfferCodeRedemption(.success(()), app: familyApp)?.value
+        XCTAssertEqual(familyVM.statusMessage, L.s("ios_buyout_purchase_unlocked_toast"))
+        XCTAssertEqual(familyApp.buyoutToast, L.s("ios_buyout_purchase_unlocked_toast"))
+
+        // 4. 未解锁态空返回 -> 静默；若刷新仅检出早期支持者（非 StoreKit 交易）-> 仍不误报为兑换码成功
+        let unpaidEnt = FakeEntitlementService(state: .notStarted, verifiedTransactionIds: [])
+        let unpaidApp = AppModel(
+            backend: FakeBackend.make(.normal, entitlement: unpaidEnt),
+            languageStore: AppLanguageStore(userDefaults: defaults)
+        )
+        unpaidApp.setLanguage(.en)
+        let unpaidVM = BuyoutViewModel()
+        unpaidVM.prepareOfferCodeRedemption(app: unpaidApp)
+        unpaidEnt.refreshHandler = {
+            unpaidEnt.state = .unlocked(.earlyAdopter)
+        }
+        await unpaidVM.handleOfferCodeRedemption(.success(()), app: unpaidApp)?.value
+        XCTAssertNil(unpaidVM.statusMessage, "无 StoreKit 交易的早期支持者识别不得误报兑换码成功")
+        XCTAssertNil(unpaidApp.buyoutToast)
+
+        // 5. 早期支持者通过兑换码升级家庭共享版（含面板尚未关闭时 Transaction.updates 已先推进状态的竞态）-> 正确报成功并清除旧错误
+        earlyVM.errorMessage = "previous error"
+        earlyVM.prepareOfferCodeRedemption(app: earlyApp)
+        earlyEnt.state = .unlocked(.family)
+        earlyEnt.verifiedTransactionIds = [505]
+        earlyApp.syncEntitlement()
+        await earlyVM.handleOfferCodeRedemption(.success(()), app: earlyApp)?.value
+        XCTAssertNil(earlyVM.errorMessage)
+        XCTAssertEqual(earlyVM.statusMessage, L.s("ios_buyout_purchase_unlocked_toast"))
+        XCTAssertEqual(earlyApp.buyoutToast, L.s("ios_buyout_purchase_unlocked_toast"))
+
+        // 6. 个人终身版升级家庭共享版 -> 正确报成功
+        personalVM.prepareOfferCodeRedemption(app: personalApp)
+        personalEnt.refreshHandler = {
+            personalEnt.state = .unlocked(.family)
+            personalEnt.verifiedTransactionIds = [101, 202]
+        }
+        await personalVM.handleOfferCodeRedemption(.success(()), app: personalApp)?.value
+        XCTAssertEqual(personalVM.statusMessage, L.s("ios_buyout_purchase_unlocked_toast"))
+        XCTAssertEqual(personalApp.buyoutToast, L.s("ios_buyout_purchase_unlocked_toast"))
+    }
+
+    /// INV-2：早期支持者明确本人永久免费解锁；早期支持者与个人版保留克制升级家庭共享版入口，仅家庭版隐藏购买区；设置行去掉重复文字。
+    func testEarlyAdopterAndPersonalRetainFamilyUpgradeEntryAndRemoveDuplicateStatusRowText() throws {
+        let personalProduct = BuyoutProduct(
+            id: EntitlementConstants.personalProductId,
+            displayName: "Personal Lifetime",
+            description: "One-time personal unlock",
+            displayPrice: "1.00",
+            price: Decimal(string: "1.00")!,
+            isFamilyShareable: false
+        )
+        let familyProduct = BuyoutProduct(
+            id: EntitlementConstants.familyProductId,
+            displayName: "Family Lifetime",
+            description: "One-time family unlock",
+            displayPrice: "2.00",
+            price: Decimal(string: "2.00")!,
+            isFamilyShareable: true
+        )
+        let promoFamilyProduct = BuyoutProduct(
+            id: EntitlementConstants.familyProductId,
+            displayName: "Family Lifetime",
+            description: "Promo family unlock",
+            displayPrice: "0.00",
+            price: .zero,
+            isFamilyShareable: true
+        )
+
+        // 1. 设置行去重（中英文全覆盖）
+        for (lang, expectedEarly, expectedPersonal, expectedFamily) in [
+            (AppLanguage.zh, "早期支持者", "个人版", "家庭共享"),
+            (AppLanguage.en, "Early Supporter", "Personal", "Family Sharing"),
+        ] {
+            L.apply(lang, defaults: defaults)
+            for (source, expectedLabel) in [
+                (EntitlementUnlockSource.earlyAdopter, expectedEarly),
+                (.personal, expectedPersonal),
+                (.family, expectedFamily),
+            ] {
+                let row = BuyoutProjection.statusRow(state: .unlocked(source))
+                XCTAssertNil(row.subtitle, "\(lang) \(source) 设置行副标题不得与右侧标签重复")
+                XCTAssertEqual(row.trailingText, expectedLabel)
+                let rowTexts = extractRenderedSwiftUITexts(in: BuyoutStatusRowView(state: .unlocked(source)))
+                XCTAssertEqual(
+                    rowTexts.filter { $0 == expectedLabel }.count,
+                    1,
+                    "\(lang) \(source) 设置行标签只能出现 1 次，实际: \(rowTexts)"
+                )
+            }
+        }
+
+        // 2. 早期支持者（中英）：明确单人永久免费口径 + 保留家庭升级按钮 + 仅需加载家庭商品
+        L.apply(.zh, defaults: defaults)
+        let zhEarlyModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [personalProduct, familyProduct],
+            trigger: .manual
+        )
+        XCTAssertTrue(zhEarlyModel.unlockedDetailText?.contains("当前账号本人已永久免费解锁") == true)
+        XCTAssertTrue(zhEarlyModel.showsPurchaseSection)
+        XCTAssertNil(zhEarlyModel.personalButton)
+        XCTAssertEqual(zhEarlyModel.familyButton?.title, "升级家庭共享版（最多 6 人）— 2.00")
+        XCTAssertFalse(BuyoutProjection.hasMissingProducts([familyProduct], for: .unlocked(.earlyAdopter)))
+        XCTAssertTrue(BuyoutProjection.hasMissingProducts([personalProduct], for: .unlocked(.earlyAdopter)))
+
+        L.apply(.en, defaults: defaults)
+        let enEarlyModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [personalProduct, familyProduct],
+            trigger: .manual
+        )
+        XCTAssertTrue(enEarlyModel.unlockedDetailText?.contains("permanently unlocked free for your personal account") == true)
+        XCTAssertTrue(enEarlyModel.showsPurchaseSection)
+        XCTAssertNil(enEarlyModel.personalButton)
+        XCTAssertEqual(enEarlyModel.familyButton?.title, "Upgrade to Family Sharing (up to 6) — 2.00")
+
+        // 价格 100% 动态取自 Product.displayPrice（含 0.00）
+        let promoEarlyModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [promoFamilyProduct],
+            trigger: .manual
+        )
+        XCTAssertEqual(promoEarlyModel.familyButton?.title, "Upgrade to Family Sharing (up to 6) — 0.00")
+
+        // 点击早期支持者页的家庭升级按钮直达家庭终身版购买
+        var purchasedIds: [String] = []
+        let earlyView = BuyoutSummaryContent(
+            model: enEarlyModel,
+            showsCloseButton: true,
+            busy: false,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { purchasedIds.append($0) },
+            onActivateGrace: {},
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let earlyTexts = extractRenderedSwiftUITexts(in: earlyView)
+        XCTAssertTrue(earlyTexts.contains("Upgrade to Family Sharing (up to 6) — 2.00"), "实际文案: \(earlyTexts)")
+        XCTAssertFalse(earlyTexts.contains { $0.contains("Personal Lifetime") })
+        extractButtonActions(in: earlyView)
+            .first { $0.texts.contains("Upgrade to Family Sharing (up to 6) — 2.00") }?
+            .action()
+        XCTAssertEqual(purchasedIds, [EntitlementConstants.familyProductId])
+
+        // 3. 个人终身版：同样保留家庭升级入口，不展示个人版按钮
+        let personalModel = BuyoutProjection.summary(
+            state: .unlocked(.personal),
+            ledger: TrialLedgerRecord(),
+            products: [personalProduct, familyProduct],
+            trigger: .manual
+        )
+        XCTAssertTrue(personalModel.showsPurchaseSection)
+        XCTAssertNil(personalModel.personalButton)
+        XCTAssertEqual(personalModel.familyButton?.id, EntitlementConstants.familyProductId)
+
+        // 4. 家庭终身版：彻底隐藏购买区
+        let familyModel = BuyoutProjection.summary(
+            state: .unlocked(.family),
+            ledger: TrialLedgerRecord(),
+            products: [personalProduct, familyProduct],
+            trigger: .manual
+        )
+        XCTAssertFalse(familyModel.showsPurchaseSection)
+        XCTAssertNil(familyModel.personalButton)
+        XCTAssertNil(familyModel.familyButton)
+        XCTAssertFalse(familyModel.hasMissingProducts)
+        XCTAssertFalse(BuyoutProjection.hasMissingProducts([], for: .unlocked(.family)))
+
+        let familyView = BuyoutSummaryContent(
+            model: familyModel,
+            showsCloseButton: true,
+            busy: false,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: {},
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let familyTexts = extractRenderedSwiftUITexts(in: familyView)
+        XCTAssertFalse(familyTexts.contains { $0.contains("Upgrade to Family Sharing") })
+        XCTAssertFalse(familyTexts.contains { $0.contains("Personal Lifetime") })
+        XCTAssertFalse(familyTexts.contains("Reload Purchase Options"))
+    }
+
+    /// INV-3：已解锁老用户优先用 OrderStore（及 OfflineMetadataIndex）已确认备份记录兜底展示非零统计；仍为 0 且已解锁时隐藏空统计卡；试用/到期态照常展示。
+    func testUnlockedStatsCardFallsBackToOrderStoreRecordsAndHidesWhenZero() async throws {
+        let dir = try makeTempDir()
+        let orders = try SQLiteOrderStore(directory: dir, logger: CapturingLogger())
+        let offlineIndex = try OfflineMetadataIndex(directory: dir, logger: CapturingLogger())
+
+        // 1. 空库读取返回 0
+        XCTAssertEqual(BuyoutLocalBackupStatsReader.read(orders: orders, offlineIndex: offlineIndex), .zero)
+
+        // 2. 写入 2 条已确认订单（1 条由 offlineIndex 提供字节，1 条由文件夹 sourceVersion 提供字节）+ 1 条待传 + 1 条失败
+        let photoHash = String(repeating: "ab", count: 32)
+        _ = try orders.insert(NewOrder(
+            mediaId: "ph-confirmed-1",
+            sourceVersion: "1:original",
+            bucketId: "cam",
+            contentHash: photoHash,
+            state: .confirmed,
+            pairingId: "pair-1"
+        ))
+        try offlineIndex.upsertAssets([
+            OfflineAssetRecord(
+                hash: photoHash,
+                takenAt: 1_700_000_000_000,
+                mediaType: "image",
+                width: 4032,
+                height: 3024,
+                bytes: 3_000_000,
+                durationMs: nil,
+                thumbhash: nil,
+                srcDevice: "iphone"
+            ),
+        ])
+        _ = try orders.insert(NewOrder(
+            mediaId: "folder:s1:doc1",
+            sourceVersion: "1700000000:1500000",
+            bucketId: "folder:s1",
+            contentHash: String(repeating: "cd", count: 32),
+            state: .confirmed,
+            pairingId: "pair-1"
+        ))
+        _ = try orders.insert(NewOrder(
+            mediaId: "ph-pending",
+            sourceVersion: "1:original",
+            bucketId: "cam",
+            contentHash: nil,
+            state: .pending,
+            pairingId: "pair-1"
+        ))
+        _ = try orders.insert(NewOrder(
+            mediaId: "ph-failed",
+            sourceVersion: "1:original",
+            bucketId: "cam",
+            contentHash: nil,
+            state: .failed,
+            pairingId: "pair-1"
+        ))
+
+        let readStats = BuyoutLocalBackupStatsReader.read(orders: orders, offlineIndex: offlineIndex)
+        XCTAssertEqual(readStats.confirmedCount, 2)
+        XCTAssertEqual(readStats.confirmedBytes, 4_500_000)
+
+        // LiveEntitlementService 异步刷新兜底统计并通知观察者
+        let store = EntitlementStore(
+            ledger: InMemoryTrialLedger(),
+            storeKit: StubStoreKit2Client(),
+            earlyAdopterDetector: NoHistoryDetector(),
+            nowMs: { 1_700_000_000_000 }
+        )
+        var observerNotified = 0
+        let liveService = LiveEntitlementService(
+            store: store,
+            localBackupStatsProvider: {
+                BuyoutLocalBackupStatsReader.read(orders: orders, offlineIndex: offlineIndex)
+            },
+            logger: CapturingLogger()
+        )
+        liveService.observe { observerNotified += 1 }
+        await liveService.refreshFallbackBackupStats()
+        XCTAssertEqual(liveService.fallbackBackupStats, readStats)
+        XCTAssertGreaterThanOrEqual(observerNotified, 1)
+
+        // 3. 已解锁且无记录 -> 隐藏空统计卡（中英文均不展示 0 项 / Zero KB）
+        L.apply(.en, defaults: defaults)
+        let zeroUnlockedModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [],
+            trigger: .manual,
+            fallbackStats: .zero
+        )
+        XCTAssertFalse(zeroUnlockedModel.showsStatsCard)
+        let zeroUnlockedView = BuyoutSummaryContent(
+            model: zeroUnlockedModel,
+            showsCloseButton: true,
+            busy: false,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: {},
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let zeroTexts = extractRenderedSwiftUITexts(in: zeroUnlockedView)
+        XCTAssertFalse(zeroTexts.contains { $0.contains("0 original photos") || $0.contains("Zero KB") }, "实际文案: \(zeroTexts)")
+
+        // 4. 已解锁有 OrderStore 兜底记录（含字节）-> 展示非零张数与总字节，绝不显示 Zero KB
+        let fallbackModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [],
+            trigger: .manual,
+            fallbackStats: readStats
+        )
+        XCTAssertTrue(fallbackModel.showsStatsCard)
+        let expectedTotalBytes = ByteCountFormatter.string(fromByteCount: 4_500_000, countStyle: .file)
+        XCTAssertEqual(fallbackModel.backedUpLine, "2 original photos & videos backed up to your computer")
+        XCTAssertEqual(fallbackModel.freedSpaceLine, "Total backed up to your computer: \(expectedTotalBytes)")
+
+        L.apply(.zh, defaults: defaults)
+        let zhFallbackModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [],
+            trigger: .manual,
+            fallbackStats: readStats
+        )
+        XCTAssertTrue(zhFallbackModel.showsStatsCard)
+        XCTAssertEqual(zhFallbackModel.backedUpLine, "已向电脑备份原图与视频：2 项")
+        XCTAssertEqual(zhFallbackModel.freedSpaceLine, "已向电脑备份原图总计：\(expectedTotalBytes)")
+
+        // 5. 已解锁有兜底张数但字节为 0 -> 仅展示张数行，省略空洞的 0 KB 行
+        let countOnlyModel = BuyoutProjection.summary(
+            state: .unlocked(.earlyAdopter),
+            ledger: TrialLedgerRecord(),
+            products: [],
+            trigger: .manual,
+            fallbackStats: BuyoutLocalBackupStats(confirmedCount: 15, confirmedBytes: 0)
+        )
+        XCTAssertTrue(countOnlyModel.showsStatsCard)
+        XCTAssertNil(countOnlyModel.freedSpaceLine)
+
+        // 6. 试用/到期成果单态即使为 0 仍照常展示统计卡
+        for nonUnlocked in [EntitlementState.trial(daysRemaining: 10), .expiredReadOnly(canExtendGrace: true)] {
+            let trialModel = BuyoutProjection.summary(
+                state: nonUnlocked,
+                ledger: TrialLedgerRecord(),
+                products: [],
+                trigger: .expiredGate,
+                fallbackStats: .zero
+            )
+            XCTAssertTrue(trialModel.showsStatsCard, "\(nonUnlocked) 下应照常展示成果统计卡")
+            XCTAssertNotNil(trialModel.freedSpaceLine)
+        }
+    }
+
+    /// INV-4：已解锁态完全隐藏原问号折叠说明；未付费/试用态移除问号自证折叠，改为直接展示 3 条中英双语正向价值锚点。
+    func testValueAnchorsReplaceWhyDisclosureOnUnpaidStatesAndHideWhenUnlocked() throws {
+        // 1. 未付费/试用态（中文与英文）
+        for unpaidState in [
+            EntitlementState.notStarted,
+            .trial(daysRemaining: 20),
+            .grace(daysRemaining: 5),
+            .expiredReadOnly(canExtendGrace: true),
+            .ledgerUnavailable,
+        ] {
+            L.apply(.zh, defaults: defaults)
+            let zhModel = BuyoutProjection.summary(
+                state: unpaidState,
+                ledger: TrialLedgerRecord(),
+                products: [],
+                trigger: .manual
+            )
+            XCTAssertEqual(zhModel.valueAnchors.count, 3)
+            let zhView = BuyoutSummaryContent(
+                model: zhModel,
+                showsCloseButton: true,
+                busy: false,
+                loadingProducts: false,
+                statusMessage: nil,
+                errorMessage: nil,
+                onRetryVerification: {},
+                onReloadProducts: {},
+                onPurchase: { _ in },
+                onActivateGrace: {},
+                onRestore: {},
+                onRedeem: {},
+                onClose: {}
+            )
+            let zhTexts = extractRenderedSwiftUITexts(in: zhView)
+            XCTAssertTrue(zhTexts.contains("一次买断，省掉云盘月租"), "实际文案: \(zhTexts)")
+            XCTAssertTrue(zhTexts.contains("无自动续费、无隐形月费。"), "实际文案: \(zhTexts)")
+            XCTAssertTrue(zhTexts.contains("原图直存你自己的电脑"), "实际文案: \(zhTexts)")
+            XCTAssertTrue(zhTexts.contains("不上传任何云盘，隐私完全归你。"), "实际文案: \(zhTexts)")
+            XCTAssertTrue(zhTexts.contains("永不锁死数据"), "实际文案: \(zhTexts)")
+            XCTAssertTrue(zhTexts.contains("即使不买断，已备份的照片也永久可看、可存回。"), "实际文案: \(zhTexts)")
+            XCTAssertFalse(zhTexts.contains("为什么是一次性买断？"))
+            XCTAssertFalse(zhTexts.contains { $0.contains("没有任何云端服务器") })
+
+            L.apply(.en, defaults: defaults)
+            let enModel = BuyoutProjection.summary(
+                state: unpaidState,
+                ledger: TrialLedgerRecord(),
+                products: [],
+                trigger: .manual
+            )
+            XCTAssertEqual(enModel.valueAnchors.count, 3)
+            let enView = BuyoutSummaryContent(
+                model: enModel,
+                showsCloseButton: true,
+                busy: false,
+                loadingProducts: false,
+                statusMessage: nil,
+                errorMessage: nil,
+                onRetryVerification: {},
+                onReloadProducts: {},
+                onPurchase: { _ in },
+                onActivateGrace: {},
+                onRestore: {},
+                onRedeem: {},
+                onClose: {}
+            )
+            let enTexts = extractRenderedSwiftUITexts(in: enView)
+            XCTAssertTrue(enTexts.contains("One-time purchase, no cloud rent"), "实际文案: \(enTexts)")
+            XCTAssertTrue(enTexts.contains("No auto-renewals and no hidden monthly fees."), "实际文案: \(enTexts)")
+            XCTAssertTrue(enTexts.contains("Originals go straight to your computer"), "实际文案: \(enTexts)")
+            XCTAssertTrue(enTexts.contains("Nothing is uploaded to any cloud drive—your privacy stays yours."), "实际文案: \(enTexts)")
+            XCTAssertTrue(enTexts.contains("Your data is never locked"), "实际文案: \(enTexts)")
+            XCTAssertTrue(enTexts.contains("Even without buying, backed-up photos stay free to view and save forever."), "实际文案: \(enTexts)")
+            XCTAssertFalse(enTexts.contains("Why one-time pricing?"))
+            XCTAssertFalse(enTexts.contains { $0.contains("zero cloud servers") })
+        }
+
+        // 2. 已解锁态完全隐藏正向价值锚点与原问号折叠说明
+        for unlockedSource in [EntitlementUnlockSource.earlyAdopter, .personal, .family] {
+            L.apply(.zh, defaults: defaults)
+            let model = BuyoutProjection.summary(
+                state: .unlocked(unlockedSource),
+                ledger: TrialLedgerRecord(),
+                products: [],
+                trigger: .manual
+            )
+            XCTAssertTrue(model.valueAnchors.isEmpty)
+            let view = BuyoutSummaryContent(
+                model: model,
+                showsCloseButton: true,
+                busy: false,
+                loadingProducts: false,
+                statusMessage: nil,
+                errorMessage: nil,
+                onRetryVerification: {},
+                onReloadProducts: {},
+                onPurchase: { _ in },
+                onActivateGrace: {},
+                onRestore: {},
+                onRedeem: {},
+                onClose: {}
+            )
+            let texts = extractRenderedSwiftUITexts(in: view)
+            XCTAssertFalse(texts.contains("为什么是一次性买断？"))
+            XCTAssertFalse(texts.contains("一次买断，省掉云盘月租"))
+        }
     }
 
     // MARK: - Helpers
@@ -1318,6 +1830,12 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             if let text = value as? Text {
                 if let str = extractTextString(text), !str.isEmpty {
                     result.append(str)
+                }
+                return
+            }
+            if let forEach = value as? ForEach<[BuyoutValueAnchorModel], String, BuyoutValueAnchorRow> {
+                for item in forEach.data {
+                    walk(forEach.content(item), depth: depth + 1)
                 }
                 return
             }
