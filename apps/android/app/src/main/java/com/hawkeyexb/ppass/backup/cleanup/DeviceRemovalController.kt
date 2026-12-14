@@ -92,32 +92,54 @@ internal class DeviceRemovalController<T>(
     private val _event = MutableStateFlow<DeviceRemovalEvent?>(null)
     val event: StateFlow<DeviceRemovalEvent?> = _event.asStateFlow()
 
+    private val projectionLock = Any()
+    private var poolGeneration: Long = 0L
     private var refreshJob: Job? = null
     private var activeJob: Job? = null
 
     @Volatile
     private var stopRequested: Boolean = false
 
+    @Volatile
+    private var systemApproved: Boolean = false
+
     fun refreshPool() {
         if (!isOsSupported) {
-            _projection.value = CleanupProjection(pool = CleanupLocalPool.EMPTY, osSupported = false)
+            synchronized(projectionLock) {
+                poolGeneration++
+                _projection.value = CleanupProjection(pool = CleanupLocalPool.EMPTY, osSupported = false)
+            }
             return
         }
+        val gen = synchronized(projectionLock) { ++poolGeneration }
         refreshJob?.cancel()
         refreshJob = scope.launch {
             runCatching { loadPool() }.onSuccess { pool ->
-                _projection.value = CleanupProjection(pool = pool, osSupported = true)
+                synchronized(projectionLock) {
+                    if (poolGeneration == gen) {
+                        _projection.value = CleanupProjection(pool = pool, osSupported = true)
+                    }
+                }
             }
         }
     }
 
     suspend fun refreshPoolAndAwait() {
         if (!isOsSupported) {
-            _projection.value = CleanupProjection(pool = CleanupLocalPool.EMPTY, osSupported = false)
+            synchronized(projectionLock) {
+                poolGeneration++
+                _projection.value = CleanupProjection(pool = CleanupLocalPool.EMPTY, osSupported = false)
+            }
             return
         }
+        val gen = synchronized(projectionLock) { ++poolGeneration }
+        refreshJob?.cancel()
         runCatching { loadPool() }.onSuccess { pool ->
-            _projection.value = CleanupProjection(pool = pool, osSupported = true)
+            synchronized(projectionLock) {
+                if (poolGeneration == gen) {
+                    _projection.value = CleanupProjection(pool = pool, osSupported = true)
+                }
+            }
         }
     }
 
@@ -180,6 +202,7 @@ internal class DeviceRemovalController<T>(
         val pending = _pendingConfirm.value ?: return
         _pendingConfirm.value = null
         stopRequested = false
+        systemApproved = false
         activeJob?.cancel()
         activeJob = settlementScope.launch {
             _busy.value = true
@@ -208,6 +231,7 @@ internal class DeviceRemovalController<T>(
             } catch (_: Throwable) {
                 _event.value = DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.FAILED)
             } finally {
+                systemApproved = false
                 _busy.value = false
             }
         }
@@ -217,6 +241,7 @@ internal class DeviceRemovalController<T>(
         val pending = _pendingPartial.value ?: return
         _pendingPartial.value = null
         stopRequested = false
+        systemApproved = false
         activeJob?.cancel()
         activeJob = settlementScope.launch {
             _busy.value = true
@@ -234,25 +259,30 @@ internal class DeviceRemovalController<T>(
             } catch (_: Throwable) {
                 _event.value = DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.FAILED)
             } finally {
+                systemApproved = false
                 _busy.value = false
             }
         }
     }
 
     fun onTrashResult(ok: Boolean) {
-        _pendingLaunch.value?.result?.complete(ok)
+        val pending = _pendingLaunch.value ?: return
+        if (ok) {
+            systemApproved = true
+        }
+        pending.result.complete(ok)
     }
 
     fun onTrashLaunchFailed(error: Throwable) {
         _pendingLaunch.value?.result?.completeExceptionally(error)
     }
 
-    /** 退出多选或点取消时中止尚未交给系统回收站的确认弹窗与核验任务；已交给系统的批次继续等待真实结果落账。 */
+    /** 退出多选或点取消时中止尚未交给系统回收站的确认弹窗与核验任务；已交给系统或已获用户批准进入落账阶段的批次继续完成结算。 */
     fun cancelPendingBeforeSystemSubmit() {
         stopRequested = true
         _pendingConfirm.value = null
         _pendingPartial.value = null
-        if (_pendingLaunch.value == null) {
+        if (_pendingLaunch.value == null && !systemApproved) {
             activeJob?.cancel()
         }
     }
@@ -310,7 +340,11 @@ internal class DeviceRemovalController<T>(
     ) {
         val removedIds = released.mapTo(HashSet(released.size)) { it.mediaId }
         val removedHashes = released.mapTo(HashSet(released.size)) { it.hashKey }
-        _projection.value = _projection.value.withoutMediaIds(removedIds)
+        refreshJob?.cancel()
+        synchronized(projectionLock) {
+            poolGeneration++
+            _projection.value = _projection.value.withoutMediaIds(removedIds)
+        }
         _event.value = DeviceRemovalEvent.Removed(
             isSingle = isSingle,
             removedCount = released.size,
@@ -339,7 +373,11 @@ internal class DeviceRemovalController<T>(
         val deferred = CompletableDeferred<Boolean>()
         _pendingLaunch.value = PendingDeviceRemovalLaunch(sender, deferred)
         return try {
-            deferred.await()
+            val approved = deferred.await()
+            if (approved) {
+                systemApproved = true
+            }
+            approved
         } finally {
             _pendingLaunch.value = null
         }

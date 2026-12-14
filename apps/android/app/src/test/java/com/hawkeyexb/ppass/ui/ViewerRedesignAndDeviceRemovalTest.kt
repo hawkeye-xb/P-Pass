@@ -14,6 +14,7 @@ import com.hawkeyexb.ppass.backup.cleanup.SafeCleanupExecutor
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.AssetVerifyPresentReply
 import java.util.Locale
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -39,7 +40,7 @@ class ViewerRedesignAndDeviceRemovalTest {
         mediaId: Long,
         hash: String,
         bytes: Long = 4_200_000L,
-    ) = CleanupCandidate(
+    ): CleanupCandidate = CleanupCandidate(
         mediaId = mediaId,
         bucketId = 100L,
         uri = "content://media/external/images/media/$mediaId",
@@ -260,226 +261,236 @@ class ViewerRedesignAndDeviceRemovalTest {
     // ── #2370 INV-2 / INV-3 / INV-4 (L2+L3 完整闭环行为测试) ──────────────
 
     @Test
-    fun inv2_inv3_mixed_selection_filters_remote_and_folder_then_executes_l3_and_unbinds() = runTest {
-        val releasedBatches = mutableListOf<List<CleanupCandidate>>()
-        var trashLaunchedCount = 0
+    fun inv2_inv3_mixed_selection_filters_remote_and_folder_then_executes_l3_and_unbinds() {
+        runTest {
+            val releasedBatches = mutableListOf<List<CleanupCandidate>>()
+            var trashLaunchedCount = 0
 
-        val controller = DeviceRemovalController(
-            sdkInt = 34,
-            scope = this,
-            loadPool = { samplePool() },
-            executorFactory = { launch ->
-                SafeCleanupExecutor(
-                    sdkInt = 34,
-                    checkCapability = {},
-                    verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
-                    submit = { uris -> uris },
-                    launch = { sender ->
-                        trashLaunchedCount++
-                        launch(sender)
-                    },
-                    release = { batch -> releasedBatches += batch },
-                )
-            },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        submit = { uris -> uris },
+                        launch = { sender ->
+                            trashLaunchedCount++
+                            launch(sender)
+                        },
+                        release = { batch -> releasedBatches += batch },
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        // 混选：1 张本机已确认 + 1 张纯远端 + 1 张素材文件夹
-        assertTrue(controller.requestBatch(listOf(localHash, remoteHash, folderHash), isOnline = true))
-        val confirm = controller.pendingConfirm.value
-        assertNotNull(confirm)
-        assertEquals(3, confirm!!.requestedCount)
-        assertEquals(1, confirm.candidates.size)
-        assertEquals(2, confirm.skippedCount)
-        assertEquals(localHash, confirm.candidates.single().contentHash)
+            // 混选：1 张本机已确认 + 1 张纯远端 + 1 张素材文件夹
+            assertTrue(controller.requestBatch(listOf(localHash, remoteHash, folderHash), isOnline = true))
+            val confirm = controller.pendingConfirm.value
+            assertNotNull(confirm)
+            assertEquals(3, confirm!!.requestedCount)
+            assertEquals(1, confirm.candidates.size)
+            assertEquals(2, confirm.skippedCount)
+            assertEquals(localHash, confirm.candidates.single().contentHash)
 
-        // 确认后等待系统弹窗挂起，再模拟用户在系统回收站弹窗点击「允许」
-        controller.confirmRemoval()
-        advanceUntilIdle()
-        assertNotNull("系统回收站弹窗应挂起等待确认", controller.pendingLaunch.value)
-        controller.onTrashResult(true)
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            // 确认后等待系统弹窗挂起，再模拟用户在系统回收站弹窗点击「允许」
+            controller.confirmRemoval()
+            advanceUntilIdle()
+            assertNotNull("系统回收站弹窗应挂起等待确认", controller.pendingLaunch.value)
+            controller.onTrashResult(true)
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        assertEquals(1, trashLaunchedCount)
-        assertEquals(1, releasedBatches.size)
-        assertEquals(listOf(localHash), releasedBatches.single().map { it.contentHash })
+            assertEquals(1, trashLaunchedCount)
+            assertEquals(1, releasedBatches.size)
+            assertEquals(listOf(localHash), releasedBatches.single().map { it.contentHash })
 
-        val event = controller.event.value as? DeviceRemovalEvent.Removed
-        assertNotNull(event)
-        assertEquals(1, event!!.removedCount)
-        assertEquals(4_200_000L, event.freedBytes)
+            val event = controller.event.value as? DeviceRemovalEvent.Removed
+            assertNotNull(event)
+            assertEquals(1, event!!.removedCount)
+            assertEquals(4_200_000L, event.freedBytes)
 
-        // 零延迟解绑后，L2 投影立即将该项标记为不可再移除，且单张菜单自动切回「存回手机相册」
-        val afterElig = controller.projection.value.eligibilityForHash(localHash)
-        assertFalse(afterElig.isEligible)
-        assertEquals(
-            ViewerPrimaryMenuAction.SaveToGallery,
-            projectViewerPrimaryMenuAction(onLocalDevice = false, eligibility = afterElig, osSupported = true),
-        )
-        // 另一张未删的本机照片不受影响
-        assertTrue(controller.projection.value.eligibilityForHash(localHash2).isEligible)
+            // 零延迟解绑后，L2 投影立即将该项标记为不可再移除，且单张菜单自动切回「存回手机相册」
+            val afterElig = controller.projection.value.eligibilityForHash(localHash)
+            assertFalse(afterElig.isEligible)
+            assertEquals(
+                ViewerPrimaryMenuAction.SaveToGallery,
+                projectViewerPrimaryMenuAction(onLocalDevice = false, eligibility = afterElig, osSupported = true),
+            )
+            // 另一张未删的本机照片不受影响
+            assertTrue(controller.projection.value.eligibilityForHash(localHash2).isEligible)
+        }
     }
 
     @Test
-    fun inv3_system_trash_cancel_with_zero_removed_emits_cancelled_without_ledger_commit() = runTest {
-        var releaseCalls = 0
-        val controller = DeviceRemovalController(
-            sdkInt = 34,
-            scope = this,
-            loadPool = { samplePool() },
-            executorFactory = { launch ->
-                SafeCleanupExecutor(
-                    sdkInt = 34,
-                    checkCapability = {},
-                    verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
-                    submit = { uris -> uris },
-                    launch = launch,
-                    release = { releaseCalls++ },
-                )
-            },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+    fun inv3_system_trash_cancel_with_zero_removed_emits_cancelled_without_ledger_commit() {
+        runTest {
+            var releaseCalls = 0
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        submit = { uris -> uris },
+                        launch = launch,
+                        release = { releaseCalls++ },
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        assertTrue(controller.requestSingle(localHash, isOnline = true))
-        controller.confirmRemoval()
-        advanceUntilIdle()
-        assertNotNull(controller.pendingLaunch.value)
+            assertTrue(controller.requestSingle(localHash, isOnline = true))
+            controller.confirmRemoval()
+            advanceUntilIdle()
+            assertNotNull(controller.pendingLaunch.value)
 
-        // 用户在系统 30 天回收站弹窗点取消
-        controller.onTrashResult(false)
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            // 用户在系统 30 天回收站弹窗点取消
+            controller.onTrashResult(false)
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        assertEquals(0, releaseCalls)
-        assertEquals(
-            DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.CANCELLED),
-            controller.event.value,
-        )
-        // 取消后照片仍保留在本机，L2 资格不变
-        assertTrue(controller.projection.value.eligibilityForHash(localHash).isEligible)
+            assertEquals(0, releaseCalls)
+            assertEquals(
+                DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.CANCELLED),
+                controller.event.value,
+            )
+            // 取消后照片仍保留在本机，L2 资格不变
+            assertTrue(controller.projection.value.eligibilityForHash(localHash).isEligible)
+        }
     }
 
     @Test
-    fun inv3_offline_or_verify_failure_is_fail_closed_with_zero_trash_calls() = runTest {
-        var trashCalls = 0
-        val controller = DeviceRemovalController(
-            sdkInt = 34,
-            scope = this,
-            loadPool = { samplePool() },
-            executorFactory = { launch ->
-                SafeCleanupExecutor(
-                    sdkInt = 34,
-                    checkCapability = {},
-                    verifyBatch = { throw CleanupAbort(CleanupFailure.DISCONNECTED, "offline") },
-                    submit = { uris -> uris },
-                    launch = { sender ->
-                        trashCalls++
-                        launch(sender)
-                    },
-                    release = {},
-                )
-            },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+    fun inv3_offline_or_verify_failure_is_fail_closed_with_zero_trash_calls() {
+        runTest {
+            var trashCalls = 0
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { throw CleanupAbort(CleanupFailure.DISCONNECTED, "offline") },
+                        submit = { uris -> uris },
+                        launch = { sender ->
+                            trashCalls++
+                            launch(sender)
+                        },
+                        release = {},
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        // 离线直接前置拦截
-        assertFalse(controller.requestSingle(localHash, isOnline = false))
-        assertEquals(DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.OFFLINE), controller.event.value)
-        controller.consumeEvent()
+            // 离线直接前置拦截
+            assertFalse(controller.requestSingle(localHash, isOnline = false))
+            assertEquals(DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.OFFLINE), controller.event.value)
+            controller.consumeEvent()
 
-        // 提交中途断连：Fail-Closed，0 次回收站调用
-        assertTrue(controller.requestSingle(localHash, isOnline = true))
-        controller.confirmRemoval()
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            // 提交中途断连：Fail-Closed，0 次回收站调用
+            assertTrue(controller.requestSingle(localHash, isOnline = true))
+            controller.confirmRemoval()
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        assertEquals(0, trashCalls)
-        assertEquals(DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.OFFLINE), controller.event.value)
-        assertTrue(controller.projection.value.eligibilityForHash(localHash).isEligible)
+            assertEquals(0, trashCalls)
+            assertEquals(DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.OFFLINE), controller.event.value)
+            assertTrue(controller.projection.value.eligibilityForHash(localHash).isEligible)
+        }
     }
 
     @Test
-    fun inv3_partial_verification_requires_second_confirmation_before_trash() = runTest {
-        var trashLaunched = 0
-        val released = mutableListOf<String>()
-        val controller = DeviceRemovalController(
-            sdkInt = 34,
-            scope = this,
-            loadPool = { samplePool() },
-            executorFactory = { launch ->
-                SafeCleanupExecutor(
-                    sdkInt = 34,
-                    checkCapability = {},
-                    verifyBatch = {
-                        // 仅 localHash 存在电脑，localHash2 缺失
-                        AssetVerifyPresentReply(verified = listOf(localHash), missing = listOf(localHash2))
-                    },
-                    submit = { uris -> uris },
-                    launch = { sender ->
-                        trashLaunched++
-                        launch(sender)
-                    },
-                    release = { batch -> released += batch.map { it.contentHash } },
-                )
-            },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+    fun inv3_partial_verification_requires_second_confirmation_before_trash() {
+        runTest {
+            var trashLaunched = 0
+            val released = mutableListOf<String>()
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = {
+                            // 仅 localHash 存在电脑，localHash2 缺失
+                            AssetVerifyPresentReply(verified = listOf(localHash), missing = listOf(localHash2))
+                        },
+                        submit = { uris -> uris },
+                        launch = { sender ->
+                            trashLaunched++
+                            launch(sender)
+                        },
+                        release = { batch -> released += batch.map { it.contentHash } },
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        assertTrue(controller.requestBatch(listOf(localHash, localHash2), isOnline = true))
-        controller.confirmRemoval()
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            assertTrue(controller.requestBatch(listOf(localHash, localHash2), isOnline = true))
+            controller.confirmRemoval()
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        // 部分缺失时绝不静默删，必须进入二次确认
-        assertEquals(0, trashLaunched)
-        val partial = controller.pendingPartial.value
-        assertNotNull(partial)
-        assertEquals(1, partial!!.skipped)
-        assertEquals(listOf(localHash), partial.verified.map { it.contentHash })
+            // 部分缺失时绝不静默删，必须进入二次确认
+            assertEquals(0, trashLaunched)
+            val partial = controller.pendingPartial.value
+            assertNotNull(partial)
+            assertEquals(1, partial!!.skipped)
+            assertEquals(listOf(localHash), partial.verified.map { it.contentHash })
 
-        // 用户确认移出其余 1 张
-        controller.confirmPartialRemoval()
-        advanceUntilIdle()
-        controller.onTrashResult(true)
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            // 用户确认移出其余 1 张
+            controller.confirmPartialRemoval()
+            advanceUntilIdle()
+            controller.onTrashResult(true)
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        assertEquals(1, trashLaunched)
-        assertEquals(listOf(localHash), released)
-        assertNull(controller.pendingPartial.value)
-        assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
-        assertTrue(controller.projection.value.eligibilityForHash(localHash2).isEligible)
+            assertEquals(1, trashLaunched)
+            assertEquals(listOf(localHash), released)
+            assertNull(controller.pendingPartial.value)
+            assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
+            assertTrue(controller.projection.value.eligibilityForHash(localHash2).isEligible)
+        }
     }
 
     @Test
-    fun inv4_android_api_below_30_strictly_blocks_all_removal_entries() = runTest {
-        var poolLoaded = 0
-        val controller = DeviceRemovalController<List<String>>(
-            sdkInt = 29,
-            scope = this,
-            loadPool = {
-                poolLoaded++
-                samplePool()
-            },
-            executorFactory = { error("API < 30 不得创建回收站执行器") },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+    fun inv4_android_api_below_30_strictly_blocks_all_removal_entries() {
+        runTest {
+            var poolLoaded = 0
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 29,
+                scope = this,
+                loadPool = {
+                    poolLoaded++
+                    samplePool()
+                },
+                executorFactory = { error("API < 30 不得创建回收站执行器") },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        assertFalse(controller.isOsSupported)
-        assertEquals(0, poolLoaded)
-        assertFalse(controller.requestSingle(localHash, isOnline = true))
-        assertFalse(controller.requestBatch(listOf(localHash), isOnline = true))
-        assertNull(controller.pendingConfirm.value)
-        assertEquals(
-            CleanupIneligibleReason.UNSUPPORTED_OS,
-            controller.projection.value.eligibilityForHash(localHash).ineligibleReason,
-        )
+            assertFalse(controller.isOsSupported)
+            assertEquals(0, poolLoaded)
+            assertFalse(controller.requestSingle(localHash, isOnline = true))
+            assertFalse(controller.requestBatch(listOf(localHash), isOnline = true))
+            assertNull(controller.pendingConfirm.value)
+            assertEquals(
+                CleanupIneligibleReason.UNSUPPORTED_OS,
+                controller.projection.value.eligibilityForHash(localHash).ineligibleReason,
+            )
+        }
     }
 
     @Test
@@ -533,80 +544,200 @@ class ViewerRedesignAndDeviceRemovalTest {
     }
 
     @Test
-    fun ledger_failure_after_trash_preserves_removed_count_and_flags_ledger_failed() = runTest {
-        val controller = DeviceRemovalController<List<String>>(
-            sdkInt = 34,
-            scope = this,
-            loadPool = { samplePool() },
-            executorFactory = { launch ->
-                SafeCleanupExecutor(
-                    sdkInt = 34,
-                    checkCapability = {},
-                    verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
-                    submit = { uris -> uris },
-                    launch = launch,
-                    release = { throw CleanupAbort(CleanupFailure.LEDGER_FAILED, "db locked") },
-                )
-            },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+    fun ledger_failure_after_trash_preserves_removed_count_and_flags_ledger_failed() {
+        runTest {
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        submit = { uris -> uris },
+                        launch = launch,
+                        release = { throw CleanupAbort(CleanupFailure.LEDGER_FAILED, "db locked") },
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        assertTrue(controller.requestSingle(localHash, isOnline = true))
-        controller.confirmRemoval()
-        advanceUntilIdle()
-        controller.onTrashResult(true)
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            assertTrue(controller.requestSingle(localHash, isOnline = true))
+            controller.confirmRemoval()
+            advanceUntilIdle()
+            controller.onTrashResult(true)
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        val event = controller.event.value as? DeviceRemovalEvent.Removed
-        assertNotNull("已移入回收站但落账失败时必须保留 Removed 事件而非伪报未移除", event)
-        assertEquals(1, event!!.removedCount)
-        assertEquals(4_200_000L, event.freedBytes)
-        assertTrue("落账失败必须透传 ledgerFailed = true 给界面提示", event.ledgerFailed)
-        assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
+            val event = controller.event.value as? DeviceRemovalEvent.Removed
+            assertNotNull("已移入回收站但落账失败时必须保留 Removed 事件而非伪报未移除", event)
+            assertEquals(1, event!!.removedCount)
+            assertEquals(4_200_000L, event.freedBytes)
+            assertTrue("落账失败必须透传 ledgerFailed = true 给界面提示", event.ledgerFailed)
+            assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
+        }
     }
 
     @Test
-    fun cancel_pending_before_system_submit_clears_confirm_without_aborting_submitted_launch() = runTest {
-        val controller = DeviceRemovalController<List<String>>(
-            sdkInt = 34,
-            scope = this,
-            loadPool = { samplePool() },
-            executorFactory = { launch ->
-                SafeCleanupExecutor(
-                    sdkInt = 34,
-                    checkCapability = {},
-                    verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
-                    submit = { uris -> uris },
-                    launch = launch,
-                    release = {},
-                )
-            },
-            settlementScope = this,
-        )
-        controller.refreshPoolAndAwait()
+    fun cancel_pending_before_system_submit_clears_confirm_without_aborting_submitted_launch() {
+        runTest {
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        submit = { uris -> uris },
+                        launch = launch,
+                        release = {},
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
 
-        // 未提交系统前退出多选：清理确认弹窗
-        assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
-        assertNotNull(controller.pendingConfirm.value)
-        controller.cancelPendingBeforeSystemSubmit()
-        assertNull(controller.pendingConfirm.value)
+            // 未提交系统前退出多选：清理确认弹窗
+            assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
+            assertNotNull(controller.pendingConfirm.value)
+            controller.cancelPendingBeforeSystemSubmit()
+            assertNull(controller.pendingConfirm.value)
 
-        // 已交给系统回收站弹窗后退出多选：不伪造取消，继续等待系统真实结果并完成结算
-        assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
-        controller.confirmRemoval()
-        advanceUntilIdle()
-        assertNotNull(controller.pendingLaunch.value)
+            // 已交给系统回收站弹窗后退出多选：不伪造取消，继续等待系统真实结果并完成结算
+            assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
+            controller.confirmRemoval()
+            advanceUntilIdle()
+            assertNotNull(controller.pendingLaunch.value)
 
-        controller.cancelPendingBeforeSystemSubmit()
-        assertNotNull("已提交系统的请求不得被退出多选直接伪造取消", controller.pendingLaunch.value)
-        controller.onTrashResult(true)
-        controller.joinActiveWork()
-        advanceUntilIdle()
+            controller.cancelPendingBeforeSystemSubmit()
+            assertNotNull("已提交系统的请求不得被退出多选直接伪造取消", controller.pendingLaunch.value)
+            controller.onTrashResult(true)
+            controller.joinActiveWork()
+            advanceUntilIdle()
 
-        val removed = controller.event.value as? DeviceRemovalEvent.Removed
-        assertNotNull(removed)
-        assertEquals(1, removed!!.removedCount)
+            val removed = controller.event.value as? DeviceRemovalEvent.Removed
+            assertNotNull(removed)
+            assertEquals(1, removed!!.removedCount)
+        }
+    }
+
+    @Test
+    fun stale_refresh_pool_started_before_removal_does_not_overwrite_post_removal_projection() {
+        runTest {
+            val stalePoolGate = CompletableDeferred<CleanupLocalPool>()
+            var loadCall = 0
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = {
+                    loadCall++
+                    if (loadCall == 1) {
+                        samplePool()
+                    } else {
+                        // 模拟不可取消的底层扫描在移除后才返回旧池
+                        try {
+                            stalePoolGate.await()
+                        } catch (_: kotlinx.coroutines.CancellationException) {
+                            samplePool()
+                        }
+                    }
+                },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        submit = { uris -> uris },
+                        launch = launch,
+                        release = {},
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
+            assertTrue(controller.projection.value.eligibilityForHash(localHash).isEligible)
+
+            // 移除前启动一次慢扫描
+            controller.refreshPool()
+            advanceUntilIdle()
+
+            // 完成移除并零延迟解绑 localHash
+            assertTrue(controller.requestSingle(localHash, isOnline = true))
+            controller.confirmRemoval()
+            advanceUntilIdle()
+            controller.onTrashResult(true)
+            controller.joinActiveWork()
+            advanceUntilIdle()
+
+            assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
+
+            // 放行移除前启动的旧扫描，旧结果绝不能覆盖刚移除后的新投影
+            stalePoolGate.complete(samplePool())
+            advanceUntilIdle()
+
+            assertFalse(
+                "移除前启动的旧扫描回写绝不得覆盖刚移除后的投影",
+                controller.projection.value.eligibilityForHash(localHash).isEligible,
+            )
+            assertTrue(controller.projection.value.eligibilityForHash(localHash2).isEligible)
+        }
+    }
+
+    @Test
+    fun cancel_pending_before_system_submit_after_system_approval_completes_ledger_settlement() {
+        runTest {
+            val releaseStarted = CompletableDeferred<Unit>()
+            val releaseFinish = CompletableDeferred<Unit>()
+            var releaseCompleted = false
+
+            val controller = DeviceRemovalController<List<String>>(
+                sdkInt = 34,
+                scope = this,
+                loadPool = { samplePool() },
+                executorFactory = { launch ->
+                    SafeCleanupExecutor<List<String>>(
+                        sdkInt = 34,
+                        checkCapability = {},
+                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        submit = { uris -> uris },
+                        launch = launch,
+                        release = {
+                            releaseStarted.complete(Unit)
+                            releaseFinish.await()
+                            releaseCompleted = true
+                        },
+                    )
+                },
+                settlementScope = this,
+            )
+            controller.refreshPoolAndAwait()
+
+            assertTrue(controller.requestSingle(localHash, isOnline = true))
+            controller.confirmRemoval()
+            advanceUntilIdle()
+            assertNotNull(controller.pendingLaunch.value)
+
+            // 用户在系统回收站弹窗点击允许 → 进入 release 落账阶段（此时 pendingLaunch 已清空）
+            controller.onTrashResult(true)
+            releaseStarted.await()
+            advanceUntilIdle()
+            assertNull("系统弹窗已返回，pendingLaunch 应已清空", controller.pendingLaunch.value)
+
+            // 落账阶段收到 cancelPendingBeforeSystemSubmit() 绝不得取消已批准的落账提交
+            controller.cancelPendingBeforeSystemSubmit()
+            releaseFinish.complete(Unit)
+            controller.joinActiveWork()
+            advanceUntilIdle()
+
+            assertTrue("系统批准后的落账提交不得被 cancelPendingBeforeSystemSubmit 误取消", releaseCompleted)
+            val removed = controller.event.value as? DeviceRemovalEvent.Removed
+            assertNotNull(removed)
+            assertEquals(1, removed!!.removedCount)
+            assertFalse(controller.projection.value.eligibilityForHash(localHash).isEligible)
+        }
     }
 }

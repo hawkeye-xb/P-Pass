@@ -716,12 +716,13 @@ extension AppModel {
             cleanupProjection = SafeCleanupProjection(pool: .empty)
             return
         }
+        cleanupProjectionGeneration &+= 1
         if forceReload {
-            cleanupProjectionGeneration &+= 1
             backend.safeCleanup.invalidatePool()
         }
+        let scheduledGen = cleanupProjectionGeneration
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.cleanupProjectionGeneration == scheduledGen else { return }
             await self.reloadCleanupProjection(forceReload: false)
         }
     }
@@ -734,8 +735,8 @@ extension AppModel {
             safeCleanupEstimatedBytes = 0
             return
         }
+        cleanupProjectionGeneration &+= 1
         if forceReload {
-            cleanupProjectionGeneration &+= 1
             backend.safeCleanup.invalidatePool()
         }
         let gen = cleanupProjectionGeneration

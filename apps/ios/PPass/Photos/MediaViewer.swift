@@ -81,18 +81,22 @@ struct MediaViewer: View {
 
     private var current: TimelineItem { session.items[min(max(state.index, 0), session.items.count - 1)] }
 
-    private var currentPageState: PageAssetState {
-        pageStates[current.id]
-            ?? originals?.initialState(for: current)
+    private func pageState(for item: TimelineItem) -> PageAssetState {
+        pageStates[item.id]
+            ?? originals?.initialState(for: item)
             ?? PageAssetState(
-                hash: current.id,
-                inSystemGallery: timeline.hasLocalOriginal(hash: current.id),
+                hash: item.id,
+                inSystemGallery: timeline.hasLocalOriginal(hash: item.id),
                 displaySource: .preview1440,
                 loadPhase: .idle,
                 localFileURL: nil,
-                declaredBytes: current.bytes,
-                isVideo: current.isVideo
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
             )
+    }
+
+    private var currentPageState: PageAssetState {
+        pageState(for: current)
     }
 
     private var currentEligibility: SafeCleanupAssetEligibility {
@@ -437,9 +441,9 @@ struct MediaViewer: View {
             localProjection = refreshed
         }
         if originals == nil {
-            let existing = currentPageState
+            let existing = pageState(for: item)
             pageStates[item.id] = PageAssetState(
-                hash: existing.hash,
+                hash: item.id,
                 inSystemGallery: true,
                 displaySource: existing.displaySource,
                 loadPhase: existing.loadPhase,

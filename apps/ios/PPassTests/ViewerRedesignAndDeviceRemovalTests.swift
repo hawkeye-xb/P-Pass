@@ -741,6 +741,49 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
         XCTAssertEqual(service.invalidatePoolCallCount, invalidatesBefore + 1)
         XCTAssertTrue(app.cleanupProjection.eligibility(forHash: remoteHash).isEligible)
         XCTAssertEqual(app.cleanupProjection.eligibility(forHash: remoteHash).releasableBytes, 3_600_000)
+
+        // 5) 代次防护回归：open(_:) 启动的旧扫描晚于 reloadCleanupProjection(forceReload: false) 返回时，绝不覆盖新投影
+        let staleStarted = AsyncStream<Void>.makeStream()
+        let staleGate = AsyncStream<SafeCleanupSnapshotPool>.makeStream()
+        var staleIter = staleGate.stream.makeAsyncIterator()
+        let freshPool = SafeCleanupSnapshotPool(
+            rawCandidates: [
+                makeRawCandidate(localId: "ph-1", hash: localHash, bytes: 4_200_000),
+                savedRemoteCandidate,
+            ],
+            photoAccessDenied: false,
+            folderSummary: nil,
+            capturedAtMs: 1_700_000_030_000
+        )
+        var loadCall = 0
+        service.loadPoolHandler = {
+            loadCall += 1
+            if loadCall == 1 {
+                staleStarted.continuation.yield(())
+                staleStarted.continuation.finish()
+                return await staleIter.next() ?? initialPool
+            }
+            return freshPool
+        }
+
+        let staleTask = Task { @MainActor in
+            await app.reloadCleanupProjection(forceReload: false)
+        }
+        for await _ in staleStarted.stream { break }
+
+        // 存回后调用 reloadCleanupProjection(forceReload: false)：无条件递增代次，加载新投影
+        await app.reloadCleanupProjection(forceReload: false)
+        XCTAssertTrue(app.cleanupProjection.eligibility(forHash: remoteHash).isEligible)
+
+        // 放行更早启动的旧扫描，必须被代次检查拦截，绝不回写覆盖新投影
+        staleGate.continuation.yield(initialPool)
+        staleGate.continuation.finish()
+        await staleTask.value
+
+        XCTAssertTrue(
+            app.cleanupProjection.eligibility(forHash: remoteHash).isEligible,
+            "旧扫描回写绝不得覆盖 reloadCleanupProjection(forceReload: false) 已写入的新投影"
+        )
     }
 
     // MARK: - 建议 1 回归：iOS 移除确认弹窗术语对齐「最近删除」+ iCloud 照片提示
@@ -855,6 +898,7 @@ private final class StubSafeCleanupService: SafeCleanupService, @unchecked Senda
     var invalidatePoolCallCount = 0
     var backingPool: SafeCleanupSnapshotPool = .empty
     private var cachedPool: SafeCleanupSnapshotPool?
+    var loadPoolHandler: (() async -> SafeCleanupSnapshotPool)?
     var verifyHandler: (([SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome)?
     var deleteHandler: ((SafeCleanupVerifiedPlan) async throws -> SafeCleanupExecutionResult)?
 
@@ -864,6 +908,9 @@ private final class StubSafeCleanupService: SafeCleanupService, @unchecked Senda
         cachedPool = nil
     }
     func loadPool() async -> SafeCleanupSnapshotPool {
+        if let loadPoolHandler {
+            return await loadPoolHandler()
+        }
         if let cachedPool {
             return cachedPool
         }
