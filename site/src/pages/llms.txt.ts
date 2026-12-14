@@ -84,8 +84,6 @@ export async function GET() {
     `- 隐私政策（中文）: ${SITE_URL}/zh/privacy/`,
     `- Terms (English): ${SITE_URL}/terms/`,
     `- 使用条款（中文）: ${SITE_URL}/zh/terms/`,
-    `- Code signing policy (English): ${SITE_URL}/code-signing-policy/`,
-    `- 代码签名政策（中文）: ${SITE_URL}/zh/code-signing-policy/`,
     '',
     '## Guides',
     '',

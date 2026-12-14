@@ -55,7 +55,6 @@ export const ui = {
     'footer.repo': 'GitHub · Open source (AGPL-3.0)',
     'footer.privacy': 'Privacy',
     'footer.terms': 'Terms',
-    'footer.signing': 'Code signing policy',
     'footer.changelog': 'Changelog',
     'blog.h1': 'Blog',
     'blog.sub':
@@ -118,7 +117,6 @@ export const ui = {
     'footer.repo': 'GitHub 仓库 · AGPL-3.0 开源',
     'footer.privacy': '隐私政策',
     'footer.terms': '使用条款',
-    'footer.signing': 'Code signing policy',
     'footer.changelog': '更新日志',
     'blog.h1': '博客',
     'blog.sub': 'P-Pass 的设计取舍与开发记录：怎样把手机照片可靠地备份到家里的电脑。',
