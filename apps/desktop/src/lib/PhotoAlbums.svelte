@@ -307,7 +307,7 @@
       {:else}
         <div class="flex min-h-[52px] flex-none flex-wrap items-center gap-2" data-testid="album-detail-actions">
           {#if album.kind === "shared"}
-            <Button variant="primary" size="compact" onclick={openPicker}>
+            <Button variant="secondary" size="compact" onclick={openPicker}>
               <PlusIcon class="size-4" aria-hidden="true" />
               <span>{t("ui.album_add_photos")}</span>
             </Button>
@@ -379,7 +379,7 @@
     <header class="flex flex-wrap items-center justify-between gap-3" data-testid="albums-header">
       <h2 class="m-0 font-serif text-[28px] font-normal leading-[1.3] text-ink">{t("ui.nav_albums")}</h2>
       <div class="flex flex-none items-center gap-2">
-        <Button variant="primary" size="compact" onclick={() => startEdit(null)} disabled={busy || !!view.error}>
+        <Button variant="secondary" size="compact" onclick={() => startEdit(null)} disabled={busy || !!view.error}>
           <PlusIcon class="size-4" aria-hidden="true" />
           <span>{t("ui.album_new")}</span>
         </Button>
@@ -409,7 +409,7 @@
           <p class="m-0 text-sm text-ink-40">{t("ui.album_items_empty")}</p>
           {#if album.kind === "shared"}
             <Button
-              variant="secondary"
+              variant="primary"
               size="compact"
               onclick={openPicker}
               data-testid="album-empty-add-photos"
