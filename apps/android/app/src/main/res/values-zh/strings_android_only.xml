@@ -140,10 +140,6 @@
     <string name="batch_save_all_existing">所选照片均已在系统相册</string>
     <string name="batch_save_partial_failed">已存回 %1$d 张，%2$d 张失败</string>
     <string name="batch_share_failed">准备分享文件失败，请稍后重试</string>
-    <string name="detail_presence_local_only">仅在本机</string>
-    <string name="detail_presence_local_and_desktop">本机与电脑</string>
-    <string name="detail_presence_desktop_only">仅在电脑</string>
-    <string name="detail_sources_label">备份来源：%1$s</string>
     <string name="detail_source_this_device">本机</string>
     <string name="detail_source_other_device">家人设备</string>
     <string name="detail_sources_more">等 %1$d 台设备</string>
@@ -195,7 +191,6 @@
     <string name="cleanup_favorite_badge">收藏</string>
     <string name="cleanup_entry_title">释放手机空间</string>
     <string name="cleanup_entry_size">可释放 %1$s</string>
-    <string name="cleanup_month_action">释放空间</string>
     <string name="cleanup_album_action">释放空间</string>
     <string name="cleanup_folder_reconcile">本机 %1$d 个 · 已备份至电脑 %2$d 个</string>
     <string name="cleanup_folder_reconcile_pending">本机 %1$d 个 · 已备份至电脑 …</string>

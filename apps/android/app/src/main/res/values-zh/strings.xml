@@ -58,11 +58,6 @@
     <string name="scan_again">重新扫码</string>
     <string name="not_a_code">不是 P-Pass 配对码</string>
     <string name="storage_device_default">电脑</string>
-    <!-- 大图页归因文案（网格不标来源，只有大图才显示）。src_device 目前
-         还没上线（SYNC-05 未做），不是自己的照片先笼统标「家人的手机」，
-         不编造具体设备名。 -->
-    <string name="attribution_mine">来自你的手机 · %1$s</string>
-    <string name="attribution_family">来自家人的手机 · %1$s</string>
 
     <string name="state_sending">正在备份 %1$d/%2$d</string>
     <!-- #250 / #251：备份中「当前这一张」的第二行：字节进度 + 第 x / y 张；字节 15 秒没动时换成「在等」。 -->
@@ -256,8 +251,8 @@
     <string name="video_play_size">播放（%1$s）</string>
     <string name="video_no_space">手机剩余存储空间不足，无法下载这段视频。</string>
     <string name="preview_unavailable">无法显示预览</string>
-    <!-- RET-01: 单张取回 = 使用动作（保存到相册 / 用其他应用打开） -->
-    <string name="save_to_gallery">保存到相册</string>
+    <!-- RET-01: 单张取回 = 使用动作（存回手机相册 / 用其他应用打开） -->
+    <string name="save_to_gallery">存回手机相册</string>
     <string name="saved_to_gallery">已保存到相册</string>
     <string name="share_download_failed">无法获取原图，请重试。</string>
     <!-- MOB-06: 右上角分享（ACTION_SEND 系统分享面板） -->
@@ -337,4 +332,31 @@
     <string name="batch_adding_to_album">正在加入相册…</string>
     <string name="batch_removing_from_album">正在移出…</string>
     <string name="albums_add_photos_all_added">所有照片都已在这个相册里</string>
+    <!-- #2369 / #2370：全屏看图页精简信息条、更多菜单、图库筛选下拉与手动仅从手机移除 -->
+    <string name="viewer_status_saved_on_phone">电脑已存好 · 仍占手机 %1$s</string>
+    <string name="viewer_status_saved_on_phone_plain">电脑已存好 · 手机有副本</string>
+    <string name="viewer_status_saved_not_on_phone">电脑已存好 · 不占手机空间</string>
+    <string name="viewer_original_compact">原图</string>
+    <string name="viewer_remove_from_phone_size">仅从手机移除（腾出 %1$s）</string>
+    <string name="viewer_remove_from_phone_plain">仅从手机移除</string>
+    <string name="batch_remove_from_phone_count">从手机移除(%1$d)</string>
+    <string name="batch_remove_from_phone">从手机移除</string>
+    <string name="batch_removing_from_phone">正在从手机移除…</string>
+    <string name="remove_from_phone_confirm_title">仅从手机移除</string>
+    <string name="remove_from_phone_confirm_single">将移入系统 30 天回收站（腾出 %1$s），电脑原图保留。</string>
+    <string name="remove_from_phone_confirm_single_plain">将移入系统 30 天回收站，电脑原图保留。</string>
+    <string name="remove_from_phone_confirm_mixed">所选共 %1$d 张，其中 %2$d 张仍在手机且已核验可移除（腾出 %3$s），仅移入系统 30 天回收站，电脑原图保留。</string>
+    <string name="remove_from_phone_confirm_all">将这 %1$d 张移入系统 30 天回收站（腾出 %2$s），电脑原图保留。</string>
+    <string name="remove_from_phone_confirm_action">仅从手机移除</string>
+    <string name="remove_from_phone_done_single">已从手机移除（腾出 %1$s），电脑原图保留</string>
+    <string name="remove_from_phone_done_batch">已从手机移除 %1$d 张（腾出 %2$s），电脑原图保留</string>
+    <string name="remove_from_phone_cancelled">已取消</string>
+    <string name="remove_from_phone_none_eligible">所选照片均不在手机上或不可移除</string>
+    <string name="remove_from_phone_offline">电脑未连接，无法核验原图并移除</string>
+    <string name="remove_from_phone_failed">未能从手机移除，手机和电脑照片均未变动</string>
+    <string name="remove_from_phone_partial_title">部分照片未在电脑确认</string>
+    <string name="remove_from_phone_partial_body">有 %1$d 张未在电脑找到原图，已自动保留。是否仅从手机移除其余 %2$d 张（腾出 %3$s）？电脑原图保留。</string>
+    <string name="remove_from_phone_partial_continue">仅从手机移除其余照片</string>
+    <string name="a11y_on_device_removable_badge">仍在手机且可移除</string>
+    <string name="photos_filter_menu_a11y">筛选照片来源</string>
 </resources>

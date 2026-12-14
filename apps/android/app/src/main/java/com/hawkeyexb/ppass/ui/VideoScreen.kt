@@ -6,9 +6,13 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.text.format.Formatter
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -25,10 +29,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -55,6 +62,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -83,6 +91,10 @@ import androidx.media3.ui.PlayerView
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.AppOriginalServices
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.cleanup.CleanupAssetEligibility
+import com.hawkeyexb.ppass.backup.cleanup.CleanupIneligibleReason
+import com.hawkeyexb.ppass.backup.cleanup.CleanupProjection
+import com.hawkeyexb.ppass.backup.cleanup.CleanupLocalPool
 import com.hawkeyexb.ppass.cache.AppMediaCache
 import com.hawkeyexb.ppass.cache.CacheBucket
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
@@ -336,12 +348,20 @@ internal fun VideoScreen(
     isMine: Boolean,
     onClose: () -> Unit,
     openStreamReader: (suspend () -> VideoRangeReader?)? = null,
+    chromeVisible: Boolean = true,
+    onToggleChrome: () -> Unit = {},
+    cleanupProjection: CleanupProjection = CleanupProjection(CleanupLocalPool.EMPTY, osSupported = false),
+    osTrashSupported: Boolean = false,
+    removalBusy: Boolean = false,
+    onRequestRemoveFromPhone: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     // 翻到这一页只建状态机、取封面，不下载；点播放走 [VideoPlayback.play]，点保存/分享走 [VideoPlayback.prepareOriginal]。
     // 优先直读本机已有视频（MediaStore 或已授权 SAF 目录），未命中再走 Range 流式分片或远端下载回退。
     // 缓存命中要求长度等于 asset.bytes（避免截断残留）。
     val mediaCache = remember(context) { AppMediaCache.get(context) }
+    val localLibrary = remember(context) { AppOriginalServices.localLibrary(context) }
+    val localRevision by localLibrary.revisions.collectAsState()
     val playback = remember(asset.hash, isMine, openStreamReader) {
         val videoFile = mediaCache.fileFor(CacheBucket.VIDEO_SEGMENT, "video-${asset.hash.take(16)}.mp4")
         VideoPlayback(
@@ -373,10 +393,24 @@ internal fun VideoScreen(
     val cover by produceState<Bitmap?>(initialValue = initialCover, asset.hash) {
         runCatching { loader.thumb(asset.hash, ThumbSize.S1440) }.getOrNull()?.let { value = it }
     }
+    @Suppress("ProduceStateDoesNotAssignValue")
+    val onLocalLibrary by produceState(
+        initialValue = localLibrary.peekKnownInGallery(asset.hash),
+        asset.hash,
+        localRevision,
+    ) {
+        value = localLibrary.resolveValidLocalOriginal(asset) != null
+    }
+    val eligibility: CleanupAssetEligibility = remember(cleanupProjection, asset.hash) {
+        cleanupProjection.eligibilityForHash(asset.hash)
+    }
+    val onLocalDevice = onLocalLibrary || eligibility.isEligible
     // 未点播放前可直接点保存/分享按需准备原片，完成后不自动起播。
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<String?>(null) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    val actionsDisabled = busy || removalBusy
 
     fun runAssetAction(op: VideoOp) {
         if (busy) return
@@ -445,19 +479,33 @@ internal fun VideoScreen(
     }
 
     // 整屏底色与系统栏 appearance 由外层 TwoTabs 唯一顶层 PPScreen 控制，不再嵌套 PPScreen。
+    val primaryMenuAction = projectViewerPrimaryMenuAction(
+        onLocalDevice = onLocalDevice,
+        eligibility = eligibility,
+        osSupported = osTrashSupported && onRequestRemoveFromPhone != null,
+    )
     ViewerStageScaffold(
+        chromeVisible = chromeVisible,
         topChrome = {
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 关闭与分享使用 IconButton 以提供标准触控区、涟漪与无障碍语义。
-                IconButton(onClick = onClose) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = stringResource(R.string.back),
-                        tint = PPColor.Paper,
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onClose) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = stringResource(R.string.back),
+                            tint = PPColor.Paper,
+                        )
+                    }
+                    Text(
+                        text = viewerCompactDateText(asset.takenAt),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = PPColor.Paper,
+                        maxLines = 1,
+                        modifier = Modifier.testTag("viewer_compact_date"),
                     )
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -473,26 +521,94 @@ internal fun VideoScreen(
                             )
                         }
                     }
-                    // 右上角分享，未点播放前同样可按需拉取原片。
-                    IconButton(
-                        onClick = { runAssetAction(VideoOp.Share) },
-                        enabled = videoActionsEnabled(busy),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Share,
-                            contentDescription = stringResource(R.string.share),
-                            tint = PPColor.Paper,
+                    if (actionsDisabled) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp).padding(end = 4.dp),
+                            strokeWidth = 2.dp,
+                            color = PPColor.Paper,
                         )
+                    }
+                    Box {
+                        IconButton(
+                            onClick = { menuExpanded = true },
+                            enabled = videoActionsEnabled(actionsDisabled),
+                            modifier = Modifier.testTag("viewer_more_menu_btn"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = stringResource(R.string.source_more_actions),
+                                tint = PPColor.Paper,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = menuExpanded,
+                            onDismissRequest = { menuExpanded = false },
+                            containerColor = PPColor.Paper,
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = stringResource(R.string.share),
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = PPColor.Ink,
+                                    )
+                                },
+                                enabled = videoActionsEnabled(actionsDisabled),
+                                onClick = {
+                                    menuExpanded = false
+                                    runAssetAction(VideoOp.Share)
+                                },
+                                modifier = Modifier.testTag("viewer_menu_share"),
+                            )
+                            when (primaryMenuAction) {
+                                ViewerPrimaryMenuAction.SaveToGallery -> {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = stringResource(R.string.save_to_gallery),
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = PPColor.Ink,
+                                            )
+                                        },
+                                        enabled = videoActionsEnabled(actionsDisabled),
+                                        onClick = {
+                                            menuExpanded = false
+                                            runAssetAction(VideoOp.Save)
+                                        },
+                                        modifier = Modifier.testTag("viewer_menu_save"),
+                                    )
+                                }
+                                is ViewerPrimaryMenuAction.RemoveFromPhone -> {
+                                    val removeLabel = if (primaryMenuAction.releasableBytes > 0L) {
+                                        stringResource(
+                                            R.string.viewer_remove_from_phone_size,
+                                            Formatter.formatShortFileSize(context, primaryMenuAction.releasableBytes),
+                                        )
+                                    } else {
+                                        stringResource(R.string.viewer_remove_from_phone_plain)
+                                    }
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = removeLabel,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                color = PPColor.Act,
+                                            )
+                                        },
+                                        enabled = videoActionsEnabled(actionsDisabled),
+                                        onClick = {
+                                            menuExpanded = false
+                                            onRequestRemoveFromPhone?.invoke()
+                                        },
+                                        modifier = Modifier.testTag("viewer_menu_remove_phone"),
+                                    )
+                                }
+                                ViewerPrimaryMenuAction.None -> Unit
+                            }
+                        }
                     }
                 }
             }
-            // 归因信息按需出现——网格不标来源，只有大图才显示。
-            Text(
-                attributionText(isMine, asset.takenAt),
-                fontSize = 13.sp, color = PPColor.PaperDim,
-                modifier = Modifier.padding(horizontal = 10.dp),
-            )
-            ViewerDetailMetaRow(asset = asset, isMine = isMine, onLocalDevice = isMine)
         },
         stage = {
             when (val s = state) {
@@ -512,35 +628,26 @@ internal fun VideoScreen(
                         else -> null
                     },
                     onPlay = { scope.launch { playback.play() } },
+                    onBackgroundTap = onToggleChrome,
                 )
             }
         },
         bottomChrome = {
             notice?.let { ViewerNoticeText(it) }
-            Row(
-                Modifier.fillMaxWidth().padding(top = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                ViewerAction(
-                    label = stringResource(R.string.save_to_gallery),
-                    enabled = videoActionsEnabled(busy),
-                    onClick = { runAssetAction(VideoOp.Save) },
-                    modifier = Modifier.weight(1f),
-                )
-                ViewerAction(
-                    label = stringResource(R.string.share),
-                    enabled = videoActionsEnabled(busy),
-                    onClick = { runAssetAction(VideoOp.Share) },
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            ViewerCompactBottomInfoBar(
+                asset = asset,
+                isMine = isMine,
+                onLocalDevice = onLocalDevice,
+                releasableBytes = eligibility.releasableBytes,
+            )
         },
     )
 }
 
 /**
  * 媒体查看器公共画幅骨架（视频页与照片页共用）：
- * 顶栏/元信息与底部操作栏各保持 `16.dp` 水平安全边距，中间媒体舞台左右贴边（`0.dp`）撑满全宽。
+ * 舞台全幅铺满 100% 屏幕（0dp 水平边距），顶栏与 1 行底部轻信息条以半透明浮层叠在上下两沿，
+ * 单击照片一键沉浸隐藏时平滑淡出，进入 100% 纯图无遮挡视角。
  */
 @Composable
 internal fun ViewerStageScaffold(
@@ -548,34 +655,43 @@ internal fun ViewerStageScaffold(
     stage: @Composable BoxScope.() -> Unit,
     bottomChrome: @Composable ColumnScope.() -> Unit,
     spec: ViewerStageLayoutSpec = VIEWER_STAGE_LAYOUT,
-    stageTopGapDp: Int = 0,
+    chromeVisible: Boolean = true,
 ) {
     Box(Modifier.fillMaxSize().background(PPColor.SurfaceDark)) {
-        Column(Modifier.fillMaxSize().padding(vertical = spec.chromeVerticalPaddingDp.dp)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(horizontal = spec.stageHorizontalPaddingDp.dp)
+                .testTag("viewer_media_stage"),
+            contentAlignment = Alignment.Center,
+            content = stage,
+        )
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.TopCenter),
+        ) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = spec.chromeHorizontalPaddingDp.dp)
+                    .background(PPColor.SurfaceDark.copy(alpha = 0.68f))
+                    .padding(horizontal = spec.chromeHorizontalPaddingDp.dp, vertical = 6.dp)
                     .testTag("viewer_top_chrome"),
                 content = topChrome,
             )
-            if (stageTopGapDp > 0) {
-                Spacer(Modifier.height(stageTopGapDp.dp))
-            }
-            // Column 里用 weight(1f) 占位，避免 fillMaxSize 把底部操作按钮顶出屏幕；舞台按 spec 贴边撑满可用宽。
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = spec.stageHorizontalPaddingDp.dp)
-                    .testTag("viewer_media_stage"),
-                contentAlignment = Alignment.Center,
-                content = stage,
-            )
+        }
+        AnimatedVisibility(
+            visible = chromeVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = spec.chromeHorizontalPaddingDp.dp)
+                    .background(PPColor.SurfaceDark.copy(alpha = 0.68f))
+                    .padding(horizontal = spec.chromeHorizontalPaddingDp.dp, vertical = 6.dp)
                     .testTag("viewer_bottom_chrome"),
                 content = bottomChrome,
             )
@@ -607,8 +723,21 @@ internal fun VideoFetchingStatus(percent: Int) {
 
 /** 视频页的初始样子：封面 + 居中的播放按钮（按钮上是原片大小）。没下载前只有这些。 */
 @Composable
-internal fun VideoCover(cover: Bitmap?, sizeLabel: String, notice: String?, onPlay: () -> Unit) {
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+internal fun VideoCover(
+    cover: Bitmap?,
+    sizeLabel: String,
+    notice: String?,
+    onPlay: () -> Unit,
+    onBackgroundTap: () -> Unit = {},
+) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { onBackgroundTap() })
+            },
+        contentAlignment = Alignment.Center,
+    ) {
         if (cover != null) {
             Image(
                 bitmap = cover.asImageBitmap(), contentDescription = null,

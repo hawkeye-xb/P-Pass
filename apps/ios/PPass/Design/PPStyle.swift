@@ -56,6 +56,7 @@ enum PPFont {
     static let iconCheckSmall: Font = icon(11, .bold)
     static let iconBadge: Font = icon(13, .semibold)
     static let iconAction: Font = icon(15, .semibold)
+    static let iconNav: Font = icon(20, .medium)
     static let iconPlaceholderPlus: Font = icon(36, .medium)
     static let iconPlaceholderFolder: Font = icon(40)
 

@@ -285,10 +285,12 @@ struct BatchActionBar: View {
     var busyStatus: BatchBusyStatus? = nil
     let canAddToShared: Bool
     let canRemoveFromAlbum: Bool
+    var removableOnPhoneCount: Int = 0
     let onSave: () -> Void
     let onShare: () -> Void
     let onAddToShared: (() -> Void)?
     let onRemoveFromAlbum: (() -> Void)?
+    var onRemoveFromPhone: (() -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -317,7 +319,7 @@ struct BatchActionBar: View {
                 .background(PPColor.paper)
                 .accessibilityIdentifier("batchBusyStatus")
             }
-            HStack(spacing: 12) {
+            HStack(spacing: 4) {
                 actionButton(
                     title: L.s("batch_save_action"),
                     systemImage: "square.and.arrow.down",
@@ -354,8 +356,22 @@ struct BatchActionBar: View {
                     )
                     .accessibilityIdentifier("batchRemoveFromAlbumAction")
                 }
+
+                if let onRemoveFromPhone {
+                    let removeLabel = removableOnPhoneCount > 0
+                        ? L.f("batch_remove_from_phone_count", removableOnPhoneCount)
+                        : L.s("batch_remove_from_phone")
+                    actionButton(
+                        title: removeLabel,
+                        systemImage: "iphone.slash",
+                        enabled: removableOnPhoneCount > 0 && !busy,
+                        destructive: true,
+                        action: onRemoveFromPhone
+                    )
+                    .accessibilityIdentifier("batchRemoveFromPhoneAction")
+                }
             }
-            .padding(.horizontal, PPUI.Layout.photosGutter)
+            .padding(.horizontal, 12)
             .padding(.vertical, 10)
             .background(PPColor.paper)
         }
@@ -371,10 +387,13 @@ struct BatchActionBar: View {
         Button(action: action) {
             VStack(spacing: 4) {
                 Image(systemName: systemImage)
-                    .font(PPFont.iconAction)
+                    .font(PPFont.iconNav)
+                    .frame(height: 24)
                 Text(title)
                     .font(PPFont.caption)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                    .allowsTightening(true)
             }
             .frame(maxWidth: .infinity)
             .foregroundStyle(enabled ? (destructive ? PPColor.act : PPColor.ink) : PPColor.ink40)

@@ -13,6 +13,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -28,6 +31,7 @@ import androidx.compose.ui.unit.width
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.proto.AssetMeta
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -132,5 +136,70 @@ class ViewerStageLayoutComposeTest {
         compose.onNodeWithText(ctx.getString(R.string.video_play_size, sizeLabel)).assertIsDisplayed()
         compose.onNodeWithText(ctx.getString(R.string.save_to_gallery)).assertIsDisplayed()
         compose.onNodeWithText(ctx.getString(R.string.share)).assertIsDisplayed()
+    }
+
+    @Test
+    fun bottomInfoBarKeepsIdenticalHeightAndTextBoundsWhenOriginalButtonToggles() {
+        var showOriginal by mutableStateOf(true)
+        val asset = AssetMeta(
+            hash = "a".repeat(64),
+            mediaType = "image/jpeg",
+            width = 4032,
+            height = 3024,
+            bytes = 4_200_000L,
+            srcDevice = "dev-family",
+            sourceCount = 1,
+        )
+
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(390.dp).height(120.dp)) {
+                    ViewerCompactBottomInfoBar(
+                        asset = asset,
+                        isMine = false,
+                        onLocalDevice = false,
+                        showCompactOriginal = showOriginal,
+                    )
+                }
+            }
+        }
+
+        compose.onNodeWithTag("viewer_btn_view_original").assertIsDisplayed()
+        compose.onNodeWithTag("viewer_bottom_info_text").assertIsDisplayed()
+        val barWithButton = compose.onNodeWithTag("viewer_bottom_info_bar").getBoundsInRoot()
+        val textWithButton = compose.onNodeWithTag("viewer_bottom_info_text").getBoundsInRoot()
+
+        showOriginal = false
+        compose.waitForIdle()
+
+        compose.onNodeWithTag("viewer_btn_view_original").assertDoesNotExist()
+        compose.onNodeWithTag("viewer_bottom_info_text").assertIsDisplayed()
+        val barWithoutButton = compose.onNodeWithTag("viewer_bottom_info_bar").getBoundsInRoot()
+        val textWithoutButton = compose.onNodeWithTag("viewer_bottom_info_text").getBoundsInRoot()
+
+        assertEquals(
+            "有原图按钮时底栏必须锁死在 ${VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP}dp",
+            VIEWER_BOTTOM_INFO_BAR_HEIGHT_DP.toFloat(),
+            barWithButton.height.value,
+            0.5f,
+        )
+        assertEquals(
+            "无原图按钮时底栏高度必须与有按钮时严格一致",
+            barWithButton.height.value,
+            barWithoutButton.height.value,
+            0.5f,
+        )
+        assertEquals(
+            "原图按钮消失后左侧信息文字顶边不得上下抖动",
+            textWithButton.top.value,
+            textWithoutButton.top.value,
+            0.5f,
+        )
+        assertEquals(
+            "原图按钮消失后左侧信息文字左边不得左右跳动",
+            textWithButton.left.value,
+            textWithoutButton.left.value,
+            0.5f,
+        )
     }
 }

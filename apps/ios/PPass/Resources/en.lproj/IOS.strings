@@ -136,10 +136,6 @@
 "batch_save_all_existing" = "All selected items are already in your gallery";
 "batch_save_partial_failed" = "Saved %1$ld, %2$ld failed";
 "batch_share_failed" = "Couldn't prepare items to share. Try again.";
-"detail_presence_local_only" = "On this phone only";
-"detail_presence_local_and_desktop" = "On phone and computer";
-"detail_presence_desktop_only" = "On computer only";
-"detail_sources_label" = "Backed up from: %@";
 "detail_source_this_device" = "This phone";
 "detail_source_other_device" = "Family device";
 "detail_sources_more" = "and %ld more";

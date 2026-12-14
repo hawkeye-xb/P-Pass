@@ -2,7 +2,9 @@
 package com.hawkeyexb.ppass.ui
 
 import android.net.Uri
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -10,8 +12,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -19,11 +21,14 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -453,12 +458,20 @@ internal fun LivePhotoViewerToggle(
     modifier: Modifier = Modifier,
 ) {
     val active = phase != LivePhotoPhase.Still
+    val isPlaying = phase is LivePhotoPhase.Playing
+    val isLoading = phase is LivePhotoPhase.Loading
+    val pulseScale by animateFloatAsState(
+        targetValue = if (isPlaying) 1.05f else 1f,
+        label = "live_badge_scale",
+    )
     val actionLabel = stringResource(if (active) R.string.live_photo_stop else R.string.live_photo_play)
     val stateLabel = stringResource(if (active) R.string.live_photo_stop else R.string.live_photo_play)
+    val contentTint = if (active) PPColor.Ink else PPColor.Paper
     Surface(
         onClick = onToggle,
         modifier = modifier
             .minimumInteractiveComponentSize()
+            .scale(pulseScale)
             .testTag("photo_viewer_live_toggle")
             .semantics {
                 role = Role.Button
@@ -466,26 +479,44 @@ internal fun LivePhotoViewerToggle(
                 stateDescription = stateLabel
             },
         shape = RoundedCornerShape(999.dp),
-        color = if (active) PPColor.Paper else PPColor.Paper.copy(alpha = 0.14f),
-        contentColor = if (active) PPColor.Ink else PPColor.Paper,
-        border = BorderStroke(1.dp, PPColor.Paper.copy(alpha = if (active) 0.9f else 0.3f)),
+        color = if (active) PPColor.Paper else PPColor.Paper.copy(alpha = 0.16f),
+        contentColor = contentTint,
+        border = BorderStroke(1.dp, PPColor.Paper.copy(alpha = if (active) 0.9f else 0.28f)),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(if (active) PPColor.Ink else PPColor.Paper),
-            )
+            if (isLoading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    strokeWidth = 1.5.dp,
+                    color = contentTint,
+                )
+            } else {
+                Canvas(modifier = Modifier.size(12.dp)) {
+                    val outerRadius = size.minDimension * 0.44f
+                    drawCircle(
+                        color = contentTint,
+                        radius = outerRadius,
+                        style = Stroke(
+                            width = 1.2.dp.toPx(),
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 3f), 0f),
+                        ),
+                    )
+                    drawCircle(
+                        color = contentTint,
+                        radius = size.minDimension * 0.22f,
+                        style = Stroke(width = 1.1.dp.toPx()),
+                    )
+                }
+            }
             Text(
                 text = stringResource(R.string.live_photo_badge),
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelSmall,
                 fontWeight = FontWeight.SemiBold,
-                color = if (active) PPColor.Ink else PPColor.Paper,
+                color = contentTint,
             )
         }
     }

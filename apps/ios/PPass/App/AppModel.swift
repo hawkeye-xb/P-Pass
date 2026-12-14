@@ -106,6 +106,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var safeCleanupEstimatedBytes: Int64 = 0
     @Published private(set) var safeCleanupDesktopCapability: CleanupDesktopCapability = .unknown
     @Published private(set) var safeCleanupPeerRole: CleanupPeerRole = .unknown
+    @Published private(set) var cleanupProjection = SafeCleanupProjection(pool: .empty)
     @Published private(set) var entitlementState: EntitlementState = .notStarted
     @Published private(set) var buyoutProducts: [BuyoutProduct] = []
     @Published private(set) var entitlementLedger = TrialLedgerRecord()
@@ -680,11 +681,16 @@ extension AppModel {
         safeCleanupDesktopCapability = backend.safeCleanup.desktopCapability
         guard !backend.isDemo, isActivelyPaired else {
             safeCleanupEstimatedBytes = 0
+            cleanupProjection = SafeCleanupProjection(pool: .empty)
             return
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let snapshot = await self.backend.safeCleanup.scan(
+            let pool = await self.backend.safeCleanup.loadPool()
+            let projection = SafeCleanupProjection(pool: pool)
+            self.cleanupProjection = projection
+            let snapshot = SafeCleanupScanSnapshot.project(
+                from: projection,
                 scope: .allInBackupScope,
                 options: CleanupFilterOptions()
             )
@@ -696,6 +702,29 @@ extension AppModel {
             self.safeCleanupPeerRole = self.backend.safeCleanup.peerRole
             self.safeCleanupDesktopCapability = self.backend.safeCleanup.desktopCapability
         }
+    }
+
+    /// 进图库多选或打开大图查看器时按需加载 L2 移除资格投影（底层 `loadPool()` 有缓存，变更时自动失效）。
+    func refreshCleanupProjection() {
+        guard !backend.isDemo, isActivelyPaired else {
+            cleanupProjection = SafeCleanupProjection(pool: .empty)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let pool = await self.backend.safeCleanup.loadPool()
+            self.cleanupProjection = SafeCleanupProjection(pool: pool)
+        }
+    }
+
+    /// 单张或多选「仅从手机移除」成功后零延迟更新 L2 投影与估算容量。
+    func applyRemovedFromPhone(localIdentifiers: Set<String>) {
+        if !localIdentifiers.isEmpty {
+            cleanupProjection = cleanupProjection.removing(localIdentifiers: localIdentifiers)
+        } else {
+            backend.safeCleanup.invalidatePool()
+        }
+        refreshSafeCleanupSummary()
     }
 
     func shouldRequestCleanupReview(for result: SafeCleanupExecutionResult, hadError: Bool = false) -> Bool {
@@ -1056,6 +1085,7 @@ extension AppModel {
         await backend.pairing.disconnect()
         refresh()
         safeCleanupEstimatedBytes = 0
+        cleanupProjection = SafeCleanupProjection(pool: .empty)
         tab = .photos
         phase = .onboarding
     }
@@ -1080,6 +1110,7 @@ extension AppModel {
             await backend.pairing.clearLocal()
             refresh()
             safeCleanupEstimatedBytes = 0
+            cleanupProjection = SafeCleanupProjection(pool: .empty)
             tab = .photos
             resumeToScan = cameraAuthorized()
             phase = .onboarding

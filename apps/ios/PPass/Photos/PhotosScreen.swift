@@ -11,20 +11,17 @@ struct PhotosScreen: View {
     @State private var batchStatus: BatchBusyStatus?
     @State private var sharePayload: BatchMediaActions.PreparedSharePayload?
     @StateObject private var albumPicker = SharedAlbumPickerController()
-    @State private var cleanupMonthTarget: CleanupMonthTarget?
+    @StateObject private var deviceRemoval = DeviceRemovalController()
     @State private var toast: String?
-
-    private struct CleanupMonthTarget: Identifiable, Equatable {
-        let title: String
-        let year: Int
-        let month: Int
-        var id: String { title }
-    }
 
     private var conn: ConnectionState { app.connection }
     private var isOnline: Bool { conn.status == .connected }
     private var selectedItems: [TimelineItem] {
         model.shown.filter { multiSelect.selectedHashes.contains($0.id) }
+    }
+    private var removableSelectedCount: Int {
+        guard multiSelect.active, !multiSelect.selectedHashes.isEmpty else { return 0 }
+        return app.cleanupProjection.batchEligibility(forHashes: Array(multiSelect.selectedHashes)).eligibleCandidates.count
     }
 
     var body: some View {
@@ -36,7 +33,7 @@ struct PhotosScreen: View {
                 if multiSelect.active {
                     multiSelectHeader
                 } else {
-                    chips
+                    filterHeader
                 }
                 disconnected
                 if let hint = app.scopeEmptyHint { scopeEmptyLine(hint) }
@@ -44,14 +41,23 @@ struct PhotosScreen: View {
                 if multiSelect.active {
                     BatchActionBar(
                         selectedCount: multiSelect.count,
-                        busy: batchBusy,
-                        busyStatus: batchStatus,
+                        busy: batchBusy || deviceRemoval.isBusy,
+                        busyStatus: deviceRemoval.isBusy ? .removingFromPhone : batchStatus,
                         canAddToShared: isOnline,
                         canRemoveFromAlbum: false,
+                        removableOnPhoneCount: removableSelectedCount,
                         onSave: { Task { await runBatchSave() } },
                         onShare: { Task { await runBatchShare() } },
                         onAddToShared: { openSharedAlbumPicker() },
-                        onRemoveFromAlbum: nil
+                        onRemoveFromAlbum: nil,
+                        onRemoveFromPhone: app.backend.isDemo ? nil : {
+                            _ = deviceRemoval.requestBatchRemoval(
+                                selectedHashes: Array(multiSelect.selectedHashes),
+                                projection: app.cleanupProjection,
+                                isOnline: isOnline,
+                                requireWrite: { app.requireWriteOrPresentBuyout() }
+                            )
+                        }
                     )
                 }
             }
@@ -60,11 +66,23 @@ struct PhotosScreen: View {
             .ppToast($toast)
         }
         .task { model.bind(app.backend.timeline); model.attach(app.backend.live); await model.loadFirst() }
-        .onDisappear { model.detach() }
+        .onDisappear {
+            model.detach()
+            deviceRemoval.cancelActiveWork()
+        }
         .onAppear { model.attach(app.backend.live) }
         .onAppear {
             if LaunchRoute.current == .viewer || LaunchRoute.current == .video { model.openOnLoad = LaunchRoute.current }
             if LaunchRoute.current == .family { model.filter = .family }
+        }
+        .onChange(of: multiSelect.active) { active in
+            if active { app.refreshCleanupProjection() }
+        }
+        .onChange(of: deviceRemoval.toast) { nextToast in
+            if let nextToast {
+                toast = nextToast
+                deviceRemoval.toast = nil
+            }
         }
         .onChange(of: model.autoOpen) { item in if let item { open(item) } }
         .onChange(of: model.shown) { shown in
@@ -78,7 +96,14 @@ struct PhotosScreen: View {
                 rangeLoopback: app.backend.rangeLoopback,
                 livePhotoViewing: app.backend.livePhotoViewing,
                 originals: app.backend.originals,
-                isOnline: isOnline
+                safeCleanup: app.backend.isDemo ? nil : app.backend.safeCleanup,
+                cleanupProjection: app.cleanupProjection,
+                isOnline: isOnline,
+                requireWriteOrPresentBuyout: { app.requireWriteOrPresentBuyout() },
+                onPresentBuyout: { app.presentBuyout(trigger: .expiredGate) },
+                onRemovedFromPhone: { removedIds in
+                    app.applyRemovedFromPhone(localIdentifiers: removedIds)
+                }
             )
         }
         .sheet(item: $sharePayload, onDismiss: {
@@ -97,9 +122,18 @@ struct PhotosScreen: View {
                 Task { await addSelectedToSharedAlbum(album) }
             }
         }
-        .fullScreenCover(item: $cleanupMonthTarget) { target in
-            SafeCleanupFullScreenView(scope: .month(year: target.year, month: target.month), scopeTitle: target.title)
-        }
+        .ppDeviceRemovalAlerts(
+            controller: deviceRemoval,
+            service: app.backend.safeCleanup,
+            onEntitlementBlocked: {
+                app.presentBuyout(trigger: .expiredGate)
+            },
+            onRemoved: { removedIds, _ in
+                app.applyRemovedFromPhone(localIdentifiers: removedIds)
+                multiSelect = multiSelect.cleared()
+                Haptics.success()
+            }
+        )
     }
 
     private var lostCard: some View {
@@ -196,15 +230,30 @@ struct PhotosScreen: View {
         .background(PPColor.paper)
     }
 
-    private var chips: some View {
+    /// 产品负责人拍板：将顶部 3 筛选折叠为原生轻量下拉菜单（`Menu`），3 态统一干净标题样式、无胶囊框与跳动，左边缘与网格对齐。
+    private var filterHeader: some View {
         HStack(spacing: 12) {
-            Picker(L.s("tab_gallery"), selection: $model.filter) {
+            Menu {
                 ForEach(TimelineFilter.allCases, id: \.self) { f in
-                    Text(L.s(f.key)).tag(f)
+                    Button {
+                        model.filter = f
+                    } label: {
+                        if model.filter == f {
+                            Label(L.s(f.key), systemImage: "checkmark")
+                        } else {
+                            Text(L.s(f.key))
+                        }
+                    }
                 }
+            } label: {
+                PhotosFilterMenuLabel(filter: model.filter)
             }
-            .pickerStyle(.segmented)
-            .accessibilityIdentifier("photosFilterPicker")
+            .id(model.filter)
+            .fixedSize()
+            .accessibilityLabel(L.s("photos_filter_menu_a11y"))
+            .accessibilityIdentifier("photosFilterMenu")
+
+            Spacer(minLength: 8)
 
             if !model.shown.isEmpty {
                 Button(L.s("batch_select_action")) {
@@ -212,11 +261,14 @@ struct PhotosScreen: View {
                 }
                 .font(PPFont.subheadline)
                 .foregroundStyle(PPColor.ink60)
+                .frame(minHeight: 36)
                 .fixedSize()
                 .accessibilityIdentifier("photosSelectButton")
             }
         }
-        .padding(.horizontal, PPUI.Layout.photosGutter).padding(.top, topBannerShown ? 0 : 8).padding(.bottom, 12)
+        .padding(.horizontal, PPUI.Layout.photosGutter)
+        .padding(.top, topBannerShown ? 0 : 8)
+        .padding(.bottom, 10)
         .background(PPColor.paper)
     }
 
@@ -279,7 +331,10 @@ struct PhotosScreen: View {
                                 item: item,
                                 timeline: app.backend.timeline,
                                 selectionMode: multiSelect.active,
-                                isSelected: multiSelect.selectedHashes.contains(item.id)
+                                isSelected: multiSelect.selectedHashes.contains(item.id),
+                                showOnDeviceRemovableBadge: multiSelect.active
+                                    && !app.backend.isDemo
+                                    && app.cleanupProjection.eligibility(forHash: item.id).isEligible
                             )
                             .onTapGesture {
                                 if multiSelect.active {
@@ -298,30 +353,11 @@ struct PhotosScreen: View {
                             .onAppear { if item == model.shown.last { Task { await model.loadMore() } } }
                         }
                     } header: {
-                        HStack(spacing: 8) {
-                            Text(section.title)
-                                .font(PPFont.serif(18, .regular, relativeTo: .title3))
-                                .foregroundStyle(PPColor.ink)
-                            Spacer(minLength: 8)
-                            if app.safeCleanupEntryState.isActionable, section.year > 0, section.month > 0 {
-                                Button {
-                                    if app.requireWriteOrPresentBuyout() {
-                                        cleanupMonthTarget = CleanupMonthTarget(title: section.title, year: section.year, month: section.month)
-                                    }
-                                } label: {
-                                    Text(L.s("ios_cleanup_entry_inline_action"))
-                                        .font(PPFont.footnote)
-                                        .foregroundStyle(PPColor.ink60)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 4)
-                                        .background(Capsule().fill(PPColor.linen))
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("safeCleanupMonthButton_\(section.title)")
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.init(top: 16, leading: 0, bottom: 6, trailing: 0))
+                        Text(section.title)
+                            .font(PPFont.serif(18, .regular, relativeTo: .title3))
+                            .foregroundStyle(PPColor.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.init(top: 16, leading: 0, bottom: 6, trailing: 0))
                     }
                 }
             }
@@ -332,6 +368,7 @@ struct PhotosScreen: View {
 
     private func open(_ item: TimelineItem) {
         guard let index = model.shown.firstIndex(of: item) else { return }
+        app.refreshCleanupProjection()
         viewer = ViewerSession(items: model.shown, start: index)
     }
 
@@ -432,6 +469,26 @@ enum TimelineFilter: CaseIterable {
     }
 }
 
+struct PhotosFilterMenuLabel: View {
+    let filter: TimelineFilter
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(L.s(filter.key))
+                .font(PPFont.headline)
+                .foregroundStyle(PPColor.ink)
+                .lineLimit(1)
+            Image(systemName: "chevron.down")
+                .font(PPFont.iconBadge)
+                .foregroundStyle(PPColor.ink60)
+        }
+        .fixedSize()
+        .padding(.vertical, 6)
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
+    }
+}
+
 struct ViewerSession: Identifiable {
     let id = UUID()
     let items: [TimelineItem]
@@ -450,6 +507,7 @@ struct Thumb: View {
     let timeline: TimelineSource
     var selectionMode: Bool = false
     var isSelected: Bool = false
+    var showOnDeviceRemovableBadge: Bool = false
     @State private var image: UIImage?
     @State private var placeholder: UIImage?
 
@@ -508,18 +566,22 @@ struct Thumb: View {
             }
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(alignment: .topLeading) {
+                if selectionMode && showOnDeviceRemovableBadge {
+                    Image(systemName: "iphone")
+                        .font(PPFont.iconCheckSmall)
+                        .foregroundStyle(PPColor.paper)
+                        .frame(width: 22, height: 22)
+                        .background(PPColor.surfaceDark.opacity(0.68), in: Circle())
+                        .padding(6)
+                        .accessibilityLabel(L.s("a11y_on_device_removable_badge"))
+                        .accessibilityIdentifier("thumbOnDeviceBadge_\(item.id)")
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if selectionMode {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(PPFont.iconAction)
-                        .foregroundStyle(isSelected ? PPColor.ink : PPColor.paper)
-                        .background(
-                            Circle()
-                                .fill(isSelected ? PPColor.paper : PPColor.surfaceDark.opacity(0.42))
-                                .padding(2)
-                        )
+                    SelectBadge(selected: isSelected)
                         .padding(6)
-                        .accessibilityHidden(true)
                 }
             }
             .overlay(alignment: .bottomLeading) {

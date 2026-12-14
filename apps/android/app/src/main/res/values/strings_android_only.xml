@@ -148,10 +148,6 @@
     <string name="batch_save_all_existing">All selected items are already in your gallery</string>
     <string name="batch_save_partial_failed">Saved %1$d, %2$d failed</string>
     <string name="batch_share_failed">Couldn\'t prepare items to share. Try again.</string>
-    <string name="detail_presence_local_only">On this phone only</string>
-    <string name="detail_presence_local_and_desktop">On phone and computer</string>
-    <string name="detail_presence_desktop_only">On computer only</string>
-    <string name="detail_sources_label">Backed up from: %1$s</string>
     <string name="detail_source_this_device">This phone</string>
     <string name="detail_source_other_device">Family device</string>
     <string name="detail_sources_more">and %1$d more</string>
@@ -203,7 +199,6 @@
     <string name="cleanup_favorite_badge">Favorite</string>
     <string name="cleanup_entry_title">Free up phone space</string>
     <string name="cleanup_entry_size">%1$s freeable</string>
-    <string name="cleanup_month_action">Free space</string>
     <string name="cleanup_album_action">Free space</string>
     <string name="cleanup_folder_reconcile">On this phone: %1$d · Backed up to computer: %2$d</string>
     <string name="cleanup_folder_reconcile_pending">On this phone: %1$d · Backed up to computer: …</string>

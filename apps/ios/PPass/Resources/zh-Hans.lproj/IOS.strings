@@ -138,10 +138,6 @@
 "batch_save_all_existing" = "所选照片均已在系统相册";
 "batch_save_partial_failed" = "已存回 %1$ld 张，%2$ld 张失败";
 "batch_share_failed" = "准备分享文件失败，请稍后重试";
-"detail_presence_local_only" = "仅在本机";
-"detail_presence_local_and_desktop" = "本机与电脑";
-"detail_presence_desktop_only" = "仅在电脑";
-"detail_sources_label" = "备份来源：%@";
 "detail_source_this_device" = "本机";
 "detail_source_other_device" = "家人设备";
 "detail_sources_more" = "等 %ld 台设备";

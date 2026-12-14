@@ -1504,7 +1504,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         XCTAssertTrue(assetModel.state.showsViewOriginalButton)
 
         let expectedErrorText = L.s("photos_unreachable")
-        let expectedButtonText = assetModel.state.viewOriginalButtonLabel
+        let expectedCompactOriginalText = L.s("viewer_original_compact")
         let loadedExp = expectation(description: "点击查看原图并加载完成")
 
         let stageWhenPreviewFailed = ViewerPhotoStageView(
@@ -1516,8 +1516,17 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
             hdImage: assetModel.hdImage,
             photoError: "preview failed",
             photoRejected: false,
+            pageState: assetModel.state
+        )
+
+        let bottomBarBeforeLoad = ViewerBottomInfoBar(
+            item: item,
+            onLocalDevice: false,
+            releasableBytes: 0,
+            hasOriginalsCoordinator: true,
             pageState: assetModel.state,
-            onViewOriginalTap: {
+            isOnline: true,
+            onRequestOriginal: {
                 Task { @MainActor in
                     await assetModel.requestViewOriginal(isOnline: true, maxDisplayPixelSize: 2560)
                     loadedExp.fulfill()
@@ -1527,8 +1536,8 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(Self.viewTreeContainsText(stageWhenPreviewFailed.body, expectedErrorText), "缩略图失败时仍必须渲染错误占位文案")
         let tapViewOriginal = try XCTUnwrap(
-            Self.findButtonAction(in: stageWhenPreviewFailed.body, labeled: expectedButtonText),
-            "缩略图/预览加载失败时必须依然挂载并激活查看原图按钮"
+            Self.findButtonAction(in: bottomBarBeforeLoad.body, labeled: expectedCompactOriginalText),
+            "缩略图/预览加载失败时底部轻信息条必须依然挂载并激活紧凑原图入口"
         )
         tapViewOriginal()
 
@@ -1548,8 +1557,17 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
             photoRejected: false,
             pageState: assetModel.state
         )
+        let bottomBarAfterLoad = ViewerBottomInfoBar(
+            item: item,
+            onLocalDevice: false,
+            releasableBytes: 0,
+            hasOriginalsCoordinator: true,
+            pageState: assetModel.state,
+            isOnline: true,
+            onRequestOriginal: {}
+        )
         XCTAssertFalse(Self.viewTreeContainsText(stageAfterLoaded.body, expectedErrorText), "原图就绪后必须撤下错误占位")
-        XCTAssertNil(Self.findButtonAction(in: stageAfterLoaded.body, labeled: expectedButtonText), "原图已展示后必须隐藏查看原图按钮")
+        XCTAssertNil(Self.findButtonAction(in: bottomBarAfterLoad.body, labeled: expectedCompactOriginalText), "原图已展示后底部轻信息条必须隐藏紧凑原图入口")
 
         host.rootView = AnyView(stageAfterLoaded.frame(width: 390, height: 844))
         XCTAssertTrue(Self.pumpMainRunLoopUntil(timeoutSeconds: 3.0) {

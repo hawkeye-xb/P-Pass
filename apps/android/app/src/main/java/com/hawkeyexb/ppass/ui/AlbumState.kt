@@ -384,6 +384,7 @@ internal sealed interface BatchBusyStatus {
     data class Sharing(val completed: Int, val total: Int) : BatchBusyStatus
     data object AddingToAlbum : BatchBusyStatus
     data object RemovingFromAlbum : BatchBusyStatus
+    data object RemovingFromPhone : BatchBusyStatus
 }
 
 internal fun formatBatchBusyStatus(
@@ -394,6 +395,7 @@ internal fun formatBatchBusyStatus(
     is BatchBusyStatus.Sharing -> resolve(R.string.batch_sharing_progress, arrayOf(status.completed, status.total))
     BatchBusyStatus.AddingToAlbum -> resolve(R.string.batch_adding_to_album, emptyArray())
     BatchBusyStatus.RemovingFromAlbum -> resolve(R.string.batch_removing_from_album, emptyArray())
+    BatchBusyStatus.RemovingFromPhone -> resolve(R.string.batch_removing_from_phone, emptyArray())
 }
 
 internal enum class AlbumHashesIncompleteReason {

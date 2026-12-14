@@ -85,11 +85,14 @@ internal fun BatchActionBar(
     addToAlbumEnabled: Boolean,
     showRemoveFromAlbum: Boolean = false,
     removeEnabled: Boolean = false,
+    showRemoveFromPhone: Boolean = false,
+    removableOnPhoneCount: Int = 0,
     busyStatus: BatchBusyStatus? = null,
     onSave: () -> Unit,
     onShare: () -> Unit,
     onAddToAlbum: () -> Unit = {},
     onRemoveFromAlbum: () -> Unit = {},
+    onRemoveFromPhone: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val enabled = selectedCount > 0 && !busy
@@ -107,6 +110,7 @@ internal fun BatchActionBar(
             )
             BatchBusyStatus.AddingToAlbum -> stringResource(R.string.batch_adding_to_album)
             BatchBusyStatus.RemovingFromAlbum -> stringResource(R.string.batch_removing_from_album)
+            BatchBusyStatus.RemovingFromPhone -> stringResource(R.string.batch_removing_from_phone)
             null -> stringResource(R.string.photos_loading)
         }
     } else {
@@ -197,6 +201,20 @@ internal fun BatchActionBar(
                         danger = true,
                         onClick = onRemoveFromAlbum,
                         modifier = Modifier.testTag("batch_btn_remove_album"),
+                    )
+                }
+                if (showRemoveFromPhone) {
+                    val removeLabel = if (removableOnPhoneCount > 0) {
+                        stringResource(R.string.batch_remove_from_phone_count, removableOnPhoneCount)
+                    } else {
+                        stringResource(R.string.batch_remove_from_phone)
+                    }
+                    BatchBarButton(
+                        label = removeLabel,
+                        enabled = !busy && removableOnPhoneCount > 0,
+                        danger = true,
+                        onClick = onRemoveFromPhone,
+                        modifier = Modifier.testTag("batch_btn_remove_phone"),
                     )
                 }
             }
@@ -759,6 +777,7 @@ internal fun AlbumDetailBusyBar(
         )
         BatchBusyStatus.AddingToAlbum -> stringResource(R.string.batch_adding_to_album)
         BatchBusyStatus.RemovingFromAlbum -> stringResource(R.string.batch_removing_from_album)
+        BatchBusyStatus.RemovingFromPhone -> stringResource(R.string.batch_removing_from_phone)
     }
     Surface(
         color = PPColor.Paper,
