@@ -6,7 +6,7 @@ import com.hawkeyexb.ppass.backup.folder.isFolderId
 import com.hawkeyexb.ppass.backup.order.Order
 import com.hawkeyexb.ppass.backup.order.OrderState
 
-/** 界面上的正向「释放范围」档位（30 天前 / 7 天前 / 90 天前 / 全部已备份）；[days] 为 null 表示「全部已备份」。 */
+/** 界面上的正向「释放范围」档位（7天前 / 30天前 / 90天前 / 全部）；[days] 为 null 表示「全部」。 */
 internal enum class CleanupRetention(val days: Int?) {
     LAST_7(7),
     LAST_30(30),
@@ -18,8 +18,8 @@ internal enum class CleanupRetention(val days: Int?) {
         /** 产品定案：默认释放 30 天前已备份照片（保护最近 30 天）。 */
         val DEFAULT = LAST_30
 
-        /** 界面默认展示顺序：默认 30 天前排首，随后 7 天前 / 90 天前 / 全部已备份。 */
-        val DISPLAY_ORDER: List<CleanupRetention> = listOf(LAST_30, LAST_7, LAST_90, ALL)
+        /** 界面分段控件展示顺序：7天前 / 30天前 / 90天前 / 全部（默认选中 30天前）。 */
+        val DISPLAY_ORDER: List<CleanupRetention> = listOf(LAST_7, LAST_30, LAST_90, ALL)
     }
 }
 

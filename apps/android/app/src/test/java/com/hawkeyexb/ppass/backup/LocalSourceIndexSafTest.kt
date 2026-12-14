@@ -4,9 +4,12 @@ import android.content.ContentResolver
 import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.database.Cursor
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.CancellationSignal
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Size
 import com.hawkeyexb.ppass.backup.flow.sourceVersionOf
 import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
 import com.hawkeyexb.ppass.backup.folder.FolderAccess
@@ -19,10 +22,18 @@ import io.mockk.mockkStatic
 import io.mockk.unmockkStatic
 import io.mockk.verify
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -301,5 +312,114 @@ class LocalSourceIndexSafTest {
             )
         } returns cursorRow(1_700_000_999_000L, 12_345L)
         assertNull(loader.localVideoUri(asset, isMine = true))
+    }
+
+    @Test
+    fun androidOriginalReaderSplitsSystemThumbnailAt512PxAndPropagatesCancellation() = runBlocking {
+        val videoRaw = "content://media/external/video/media/99"
+        val videoUri = mockUri(videoRaw)
+        val safRaw = "content://com.android.externalstorage.documents/tree/primary%3ACam/document/pic.jpg"
+        val safUri = mockUri(safRaw)
+        val sysBmp = mockk<Bitmap>(relaxed = true)
+        val decodedBmp = mockk<Bitmap>(relaxed = true)
+
+        assertTrue(shouldUseSystemThumbnail(sdkInt = 29, maxPx = 256, isDocumentUri = false))
+        assertTrue(shouldUseSystemThumbnail(sdkInt = 34, maxPx = SYSTEM_THUMBNAIL_MAX_PX, isDocumentUri = false))
+        assertFalse("超过 512px（如 1440 大图）严禁走系统缩略图", shouldUseSystemThumbnail(sdkInt = 34, maxPx = 1440, isDocumentUri = false))
+        assertFalse("SAF 文档 URI 不走 MediaProvider loadThumbnail", shouldUseSystemThumbnail(sdkInt = 34, maxPx = 256, isDocumentUri = true))
+        assertFalse("API < 29 无 loadThumbnail", shouldUseSystemThumbnail(sdkInt = 28, maxPx = 256, isDocumentUri = false))
+
+        // 1) maxPx = 256 (<= 512) + API 34 + MediaStore URI → 走系统缩略图且不触发 decodeDownscaled（支持视频）
+        var sysCalls = 0
+        var decodeCalls = 0
+        val reader256 = AndroidOriginalReader(
+            context = context,
+            sdkInt = 34,
+            isDocumentUri = { it == safUri },
+            systemThumbnailLoader = { target, _, _ ->
+                sysCalls++
+                if (target == videoUri) sysBmp else null
+            },
+            downscaledDecoder = { _, _ ->
+                decodeCalls++
+                decodedBmp
+            },
+        )
+        assertEquals(sysBmp, reader256.thumbUnchecked(videoRaw, 256))
+        assertEquals(1, sysCalls)
+        assertEquals("系统缩略图命中后不得打开原文件流", 0, decodeCalls)
+
+        // 2) maxPx = 1440 (> 512) → 绝不调系统缩略图，直走 decodeDownscaled 保清晰度
+        assertEquals(decodedBmp, reader256.thumbUnchecked(videoRaw, 1440))
+        assertEquals("1440px 大图绝不可调 loadThumbnail", 1, sysCalls)
+        assertEquals(1, decodeCalls)
+
+        // 3) SAF 文档 URI → 跳过系统缩略图，直走 decodeDownscaled
+        assertEquals(decodedBmp, reader256.thumbUnchecked(safRaw, 256))
+        assertEquals(1, sysCalls)
+        assertEquals(2, decodeCalls)
+
+        // 4) API 28 → 跳过系统缩略图，直走 decodeDownscaled
+        var sysCalls28 = 0
+        var decodeCalls28 = 0
+        val reader28 = AndroidOriginalReader(
+            context = context,
+            sdkInt = 28,
+            isDocumentUri = { false },
+            systemThumbnailLoader = { _, _, _ ->
+                sysCalls28++
+                sysBmp
+            },
+            downscaledDecoder = { _, _ ->
+                decodeCalls28++
+                decodedBmp
+            },
+        )
+        assertEquals(decodedBmp, reader28.thumbUnchecked(videoRaw, 256))
+        assertEquals(0, sysCalls28)
+        assertEquals(1, decodeCalls28)
+
+        // 5) 系统缩略图抛错或返回 null → 正常回退 decodeDownscaled
+        var fallbackDecodeCalls = 0
+        val fallbackReader = AndroidOriginalReader(
+            context = context,
+            sdkInt = 34,
+            isDocumentUri = { false },
+            systemThumbnailLoader = { _, _, _ -> error("provider busy") },
+            downscaledDecoder = { _, _ ->
+                fallbackDecodeCalls++
+                decodedBmp
+            },
+        )
+        assertEquals(decodedBmp, fallbackReader.thumbUnchecked(videoRaw, 256))
+        assertEquals(1, fallbackDecodeCalls)
+
+        // 6) 协程取消 → 立即透传给 CancellationSignal.cancel() 且绝不回退到 decodeDownscaled
+        val entered = CountDownLatch(1)
+        val signalCancelled = CountDownLatch(1)
+        val decodedAfterCancel = AtomicBoolean(false)
+        val mockSignal = mockk<CancellationSignal>(relaxed = true)
+        every { mockSignal.cancel() } answers { signalCancelled.countDown() }
+        val cancelReader = AndroidOriginalReader(
+            context = context,
+            sdkInt = 34,
+            isDocumentUri = { false },
+            cancellationSignalFactory = { mockSignal },
+            systemThumbnailLoader = { _, _, _ ->
+                entered.countDown()
+                signalCancelled.await(2, TimeUnit.SECONDS)
+                null
+            },
+            downscaledDecoder = { _, _ ->
+                decodedAfterCancel.set(true)
+                decodedBmp
+            },
+        )
+        val job = async(Dispatchers.Default) { cancelReader.thumbUnchecked(videoRaw, 256) }
+        assertTrue(entered.await(2, TimeUnit.SECONDS))
+        job.cancelAndJoin()
+        assertTrue("协程取消必须透传给 CancellationSignal.cancel()", signalCancelled.await(2, TimeUnit.SECONDS))
+        verify(exactly = 1) { mockSignal.cancel() }
+        assertFalse("取消后不得继续回退 decodeDownscaled", decodedAfterCancel.get())
     }
 }

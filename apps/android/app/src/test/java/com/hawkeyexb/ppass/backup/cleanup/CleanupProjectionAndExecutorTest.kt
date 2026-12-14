@@ -1,7 +1,12 @@
 // #2367：L2 资格投影 O(1) 查询（供 #2370 复用）、L3 SafeCleanupExecutor 子集提交与 L4 视觉/文案投影反证（INV-3 / INV-4）。
 package com.hawkeyexb.ppass.backup.cleanup
 
+import android.graphics.Bitmap
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.LocalFirstOriginals
+import com.hawkeyexb.ppass.backup.LocalSourceIndex
+import com.hawkeyexb.ppass.backup.OriginalReader
 import com.hawkeyexb.ppass.backup.SavedGalleryEntry
 import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
 import com.hawkeyexb.ppass.backup.order.Order
@@ -11,6 +16,10 @@ import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR
 import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR
 import com.hawkeyexb.ppass.ui.PPColor
 import com.hawkeyexb.ppass.ui.cleanupRetentionLabelRes
+import com.hawkeyexb.ppass.ui.loadAlbumCoverThumb
+import com.hawkeyexb.ppass.ui.loadCleanupCandidateThumb
+import io.mockk.mockk
+import java.io.File
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -222,19 +231,20 @@ class CleanupProjectionAndExecutorTest {
     }
 
     @Test
-    fun `inv4 ui projection enforces positive range order ink primary button and label resources`() {
+    fun `inv2 ui projection enforces monotonic segmented range order ink primary button and label resources`() {
         assertEquals(
-            "释放范围展示顺序应为 30 天前 / 7 天前 / 90 天前 / 全部已备份",
+            "释放范围分段顺序应为 7天前 / 30天前 / 90天前 / 全部（默认选中 30天前）",
             listOf(
-                CleanupRetention.LAST_30,
                 CleanupRetention.LAST_7,
+                CleanupRetention.LAST_30,
                 CleanupRetention.LAST_90,
                 CleanupRetention.ALL,
             ),
             CleanupRetention.DISPLAY_ORDER,
         )
-        assertEquals(R.string.cleanup_retention_30, cleanupRetentionLabelRes(CleanupRetention.LAST_30))
+        assertEquals(CleanupRetention.LAST_30, CleanupRetention.DEFAULT)
         assertEquals(R.string.cleanup_retention_7, cleanupRetentionLabelRes(CleanupRetention.LAST_7))
+        assertEquals(R.string.cleanup_retention_30, cleanupRetentionLabelRes(CleanupRetention.LAST_30))
         assertEquals(R.string.cleanup_retention_90, cleanupRetentionLabelRes(CleanupRetention.LAST_90))
         assertEquals(R.string.cleanup_retention_all, cleanupRetentionLabelRes(CleanupRetention.ALL))
 
@@ -242,5 +252,145 @@ class CleanupProjectionAndExecutorTest {
         assertEquals(PPColor.Ink, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
         assertNotEquals(PPColor.Act, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
         assertEquals(PPColor.Paper, CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR)
+    }
+
+    @Test
+    fun `inv3 cleanup thumb reads candidate uri directly populates cache and skips remote loader`() = runTest {
+        val uri = "content://media/external/video/media/77"
+        val contentHash = hash('c')
+        val candidate = CleanupCandidate(
+            mediaId = 77L,
+            bucketId = 10L,
+            uri = uri,
+            contentHash = contentHash,
+            bytes = 8_192L,
+            sourceVersion = "200:8192",
+            protectAnchorMs = now - 40 * day,
+            takenAtMs = now - 40 * day,
+            isFavorite = false,
+            origin = CleanupOrigin.BACKUP_LEDGER,
+            mimeType = "video/mp4",
+        )
+        val localBmp = mockk<Bitmap>(relaxed = true)
+        val fallbackBmp = mockk<Bitmap>(relaxed = true)
+        var directUriCalls = 0
+        var lastDirectUri: String? = null
+        var lastDirectPx = 0
+        var remoteCalls = 0
+        val cache = HashMap<String, Bitmap>()
+
+        val originals = LocalFirstOriginals(
+            reader = object : OriginalReader<Bitmap> {
+                override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? = null
+                override suspend fun thumbUnchecked(uri: String, maxPx: Int): Bitmap? {
+                    directUriCalls++
+                    lastDirectUri = uri
+                    lastDirectPx = maxPx
+                    return localBmp
+                }
+                override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+            },
+            loadIndex = { LocalSourceIndex.EMPTY },
+        )
+        val localMedia = LocalFirstLoader(
+            local = originals,
+            remoteThumb = { _, _ ->
+                remoteCalls++
+                fallbackBmp
+            },
+            remoteDownload = { _, _ -> },
+        )
+
+        val got = loadCleanupCandidateThumb(
+            candidate = candidate,
+            localOriginals = originals,
+            localMedia = localMedia,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(localBmp, got)
+        assertEquals(1, directUriCalls)
+        assertEquals(uri, lastDirectUri)
+        assertEquals(256, lastDirectPx)
+        assertEquals("直读本机 URI 命中时严禁走远端网络 loader", 0, remoteCalls)
+        assertEquals("命中缩略图必须写入内存缓存", localBmp, cache["$contentHash/256"])
+
+        // 二次读取走缓存，不重复读盘
+        val cached = loadCleanupCandidateThumb(
+            candidate = candidate,
+            localOriginals = originals,
+            localMedia = localMedia,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(localBmp, cached)
+        assertEquals(1, directUriCalls)
+
+        // 反证：直读 URI 返回 null 时才兜底回退 localMedia
+        cache.clear()
+        val missOriginals = LocalFirstOriginals(
+            reader = object : OriginalReader<Bitmap> {
+                override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? = null
+                override suspend fun thumbUnchecked(uri: String, maxPx: Int): Bitmap? = null
+                override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+            },
+            loadIndex = { LocalSourceIndex.EMPTY },
+        )
+        val missMedia = LocalFirstLoader(
+            local = missOriginals,
+            remoteThumb = { _, _ ->
+                remoteCalls++
+                fallbackBmp
+            },
+            remoteDownload = { _, _ -> },
+        )
+        val fellBack = loadCleanupCandidateThumb(
+            candidate = candidate,
+            localOriginals = missOriginals,
+            localMedia = missMedia,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(fallbackBmp, fellBack)
+        assertEquals(1, remoteCalls)
+    }
+
+    @Test
+    fun `inv3 album cover prefers localMedia before remote loader and caches result`() = runTest {
+        val coverHash = hash('d')
+        val localBmp = mockk<Bitmap>(relaxed = true)
+        var remoteCalls = 0
+        val cache = HashMap<String, Bitmap>()
+        val index = LocalSourceIndex.of(
+            sequenceOf(order(id = 1L, mediaId = 88L, contentHash = coverHash, version = "100:4096")),
+        )
+        val originals = LocalFirstOriginals(
+            reader = object : OriginalReader<Bitmap> {
+                override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? =
+                    if (uri.endsWith("/88") && maxPx == 256) localBmp else null
+                override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+            },
+            loadIndex = { index },
+            resolveUri = { _, id -> "content://media/external/images/media/$id" },
+        )
+        val localMedia = LocalFirstLoader(
+            local = originals,
+            remoteThumb = { _, _ ->
+                remoteCalls++
+                null
+            },
+            remoteDownload = { _, _ -> },
+        )
+
+        val loaded = loadAlbumCoverThumb(
+            coverHash = coverHash,
+            localMedia = localMedia,
+            loader = null,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(localBmp, loaded)
+        assertEquals("本机原图命中封面时不得回退远端请求", 0, remoteCalls)
+        assertEquals(localBmp, cache["$coverHash/256"])
     }
 }

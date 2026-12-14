@@ -59,6 +59,7 @@ internal sealed interface CleanupUiState {
         val verifying: Boolean = false,
         val verifyDone: Int = 0,
         val verifyTotal: Int = 0,
+        val cancelledNotice: Boolean = false,
     ) : CleanupUiState {
         val selectedCandidates: List<CleanupCandidate> get() = all.filter { it.mediaId in selected }
         val selectedBytes: Long get() = selectedCandidates.sumOf { it.bytes }
@@ -83,6 +84,7 @@ internal sealed interface CleanupUiState {
         val cancelledRemaining: Int = 0,
         /** 系统确认前发现本机已被原位编辑而剔除、需重新备份后再释放的张数。 */
         val skippedChanged: Int = 0,
+        val cancelledMidWay: Boolean = false,
     ) : CleanupUiState
 }
 
@@ -174,21 +176,31 @@ internal class CleanupController(
             deselectedIds -= mediaId
             preview.selected + mediaId
         }
-        _state.value = preview.copy(selected = next)
+        _state.value = preview.copy(selected = next, cancelledNotice = false)
     }
 
     fun selectAll() {
         val preview = _state.value as? CleanupUiState.Preview ?: return
         if (preview.verifying) return
         preview.all.forEach { deselectedIds -= it.mediaId }
-        _state.value = preview.copy(selected = preview.all.mapTo(LinkedHashSet()) { it.mediaId })
+        _state.value = preview.copy(
+            selected = preview.all.mapTo(LinkedHashSet()) { it.mediaId },
+            cancelledNotice = false,
+        )
     }
 
     fun deselectAll() {
         val preview = _state.value as? CleanupUiState.Preview ?: return
         if (preview.verifying) return
         preview.all.forEach { deselectedIds += it.mediaId }
-        _state.value = preview.copy(selected = emptySet())
+        _state.value = preview.copy(selected = emptySet(), cancelledNotice = false)
+    }
+
+    fun dismissCancelledNotice() {
+        val preview = _state.value as? CleanupUiState.Preview ?: return
+        if (preview.cancelledNotice) {
+            _state.value = preview.copy(cancelledNotice = false)
+        }
     }
 
     fun startRelease() {
@@ -197,13 +209,14 @@ internal class CleanupController(
         val chosen = preview.selectedCandidates
         if (chosen.isEmpty()) return
         stopRequested = false
-        previewBeforeVerify = preview
+        previewBeforeVerify = preview.copy(cancelledNotice = false)
         verifyJob?.cancel()
         verifyJob = scope.launch {
             _state.value = preview.copy(
                 verifying = true,
                 verifyDone = 0,
                 verifyTotal = chosen.size,
+                cancelledNotice = false,
             )
             try {
                 val outcome = service.verify(chosen) { done, total ->
@@ -349,17 +362,34 @@ internal class CleanupController(
                     },
                 )
                 when (result) {
-                    is TrashRunResult.Completed -> _state.value = CleanupUiState.Done(
-                        releasedCount = result.released.size,
-                        releasedBytes = result.released.sumOf { it.bytes },
-                        skippedChanged = result.skipped.size,
-                    )
-                    is TrashRunResult.Cancelled -> _state.value = CleanupUiState.Done(
-                        releasedCount = result.released.size,
-                        releasedBytes = result.released.sumOf { it.bytes },
-                        cancelledRemaining = result.remaining.size,
-                        skippedChanged = result.skipped.size,
-                    )
+                    is TrashRunResult.Completed -> {
+                        if (result.released.isEmpty()) {
+                            _state.value = CleanupUiState.Failed(CleanupFailure.NOTHING_VERIFIED)
+                        } else {
+                            projection = projection?.withoutMediaIds(result.released.mapTo(HashSet()) { it.mediaId })
+                            _state.value = CleanupUiState.Done(
+                                releasedCount = result.released.size,
+                                releasedBytes = result.released.sumOf { it.bytes },
+                                skippedChanged = result.skipped.size,
+                                cancelledMidWay = false,
+                            )
+                        }
+                    }
+                    is TrashRunResult.Cancelled -> {
+                        if (result.released.isEmpty()) {
+                            // 用户在第 1 批系统弹窗点取消（0 张移入）：留在预览确认页并带轻提示，绝不进完成页
+                            restorePreviewWithCancelledNotice()
+                        } else {
+                            projection = projection?.withoutMediaIds(result.released.mapTo(HashSet()) { it.mediaId })
+                            _state.value = CleanupUiState.Done(
+                                releasedCount = result.released.size,
+                                releasedBytes = result.released.sumOf { it.bytes },
+                                cancelledRemaining = result.remaining.size,
+                                skippedChanged = result.skipped.size,
+                                cancelledMidWay = true,
+                            )
+                        }
+                    }
                     is TrashRunResult.Failed -> _state.value = CleanupUiState.Failed(
                         failure = failureOf(result.cause),
                         releasedCount = result.released.size,
@@ -373,6 +403,24 @@ internal class CleanupController(
             } catch (t: Throwable) {
                 _state.value = CleanupUiState.Failed(CleanupFailure.LAUNCH_FAILED)
             }
+        }
+    }
+
+    private fun restorePreviewWithCancelledNotice() {
+        val restore = previewBeforeVerify
+        if (restore != null) {
+            _state.value = restore.copy(
+                verifying = false,
+                verifyDone = 0,
+                verifyTotal = 0,
+                cancelledNotice = true,
+            )
+            return
+        }
+        reprojectInMemory()
+        val current = _state.value as? CleanupUiState.Preview
+        if (current != null) {
+            _state.value = current.copy(cancelledNotice = true)
         }
     }
 
