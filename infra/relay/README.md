@@ -1,45 +1,23 @@
-# infra/relay — 官方 relay 部署模板（T-064 / T-063b）
+# P-Pass 官方中继部署说明
 
-> 供 H-07（人类任务：买 3 台 VPS + DNS）使用。**本目录只含占位符模板，
-> 无真实 IP/域名/凭据**——真实值在私有仓 `ppf-ops/deploy/relay/`
-> （服务器清单 + caddy 生产配置 + 部署脚本）。
+首期计划在现有 VPS 上运行单节点，默认中继地址拟设为 `https://p-pass-relay-us.hawkeye-xb.com:8443`。地址发现沿用 iroh 的 n0 DNS 和 pkarr。切换默认值须等手机双通道同步、回退功能和 #1144 演练验收通过。 [官方中继与手机同步方案](../../docs/decisions/2026-12-14-official-relay-and-mobile-sync.md)
 
-This directory holds placeholder deployment templates for the official
-P-Pass relays (US/EU/AP). Real values live in the private ops repo.
-
-## 文件 / Files
+## 样例
 
 | 文件 | 用途 |
 |---|---|
-| `cloud-init.example.yml` | VPS 初始化模板：装 docker + 拉仓库 + certbot 证书 + 起 relay（占位域名 `relay-{region}.example.com`） |
-| `kuma.example.yml` | Uptime Kuma 探针配置模板（3 区域 relay + rendezvous 健康检查） |
+| `cloud-init.example.yml` | 旧版独立 VPS 初始化参考。共享宿主首期使用独立的 Compose 配置。 |
+| `kuma.example.yml` | 现有 HTTP 探针格式参考。实施时更新为实际上线节点，并另接双向转发探针。 |
 
-## 区域规划 / Region plan（H-07）
+## 共享宿主配置
 
-| 区域 | 域名（规划，H-01） | 供应商（H-07 采购） |
-|---|---|---|
-| US | `relay-us.p-pass.hawkeye-xb.com` | Hetzner 或 Vultr |
-| EU | `relay-eu.p-pass.hawkeye-xb.com` | Hetzner |
-| AP | `relay-ap.p-pass.hawkeye-xb.com` | Vultr |
+- 以非 root 容器运行固定版本的 `iroh-relay 1.6.0`，校验制品，使用只读根文件系统。开放 `8443/tcp` 和 `7842/udp`，后者显式设置 `enable_quic_addr_discovery = true` 与 `tls.quic_bind_addr`。监控指标只发布到宿主机回环地址，`80/443` 保持现有用途。
+- 用 DNS-01 签发及续签证书。将证书和私钥放到容器可读的专用只读挂载中，使用 `cert_mode = "Reloading"`。续签演练检查非 root 进程可读新文件，外部握手返回新证书，并从外部验证 UDP 地址探测。
+- `[limits.client.rx]` 设置 `bytes_per_second = 1048576`（1 MiB/s），建议 `max_burst_bytes = 2097152`（2 MiB）。自动备份、手选上传、查看原图和视频播放均可经中继传输。
+- 容器设置 `logging.driver: none`，排障使用服务端聚合指标与外部探针。日志保留上限为 7 天，首期配置即时丢弃容器输出。通过可读回合成日志标记的对照容器验证零落盘判据有效。
 
-relay 无状态：每区域一个进程，客户端 `relay_urls` 列表自动故障切换。
-**注意**：daemon 默认 `relay_urls = []`（2026-07-31 用户裁决，H-07 部署前
-空列表防毒害路径协商）；H-07 上线后由用户在私有仓部署记录里把三区域 URL
-写回 `config/endpoints.default.toml`（或客户端 config 覆盖）。
+## 监控与迁移
 
-## 使用 / Usage（H-07 时）
+独立外部探针使用两端合成客户端，只经被测实例双向交换消息。双向转发成功率是主可用性指标。`/healthz` 只反映 HTTP 监听可达，演练须覆盖其仍返回 200 而转发失败时也能告警，以及恢复后解除告警。运维实施时补齐 `docs/runbook/relay-down.md`。
 
-1. 买 VPS（每台 ~$4-6/月），记下 IP
-2. DNS：`relay-{region}.p-pass.hawkeye-xb.com` → A 记录（私有仓 `ppf-ops/deploy/dns.md` 记账）
-3. 用 cloud-init 模板开机器（或手动执行其中命令）——⚠️ 替换占位符为真实域名
-4. Kuma 探针模板导入（私有仓 monitoring 配置）
-5. 客户端默认端点自动生效（无需改动 daemon 配置）
-
-> T-063b 实测（2026-08-03，Vultr SG）：cloud-init 需在 compose up 前先
-> `certbot certonly --standalone` 签 Manual 证书（relay 内置 LetsEncrypt 在
-> 80/443 被占时签不出）；ufw 必须显式 allow + enable。详见 `infra/selfhost/SELFHOST.md`。
-
-## 失败预案 / Failure（见 runbook `relay-down.md`）
-
-Kuma 告警 → ssh 看 relay 日志 → `docker compose restart relay` → 客户端自动切换
-到其他区域 relay（无状态，无需协调）。
+共享容量将达到上限或资源争用持续拖慢同机服务时，依照方案迁到独立实例。切换和回退都先验证目的实例，提前降低 DNS TTL，再更改 DNS。待 TTL 窗口结束且外部确认新解析后，主动关闭原实例的监听和仍存会话，让两端重新拨号。最后验证两端都经目的实例双向转发成功。
