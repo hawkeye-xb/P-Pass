@@ -320,7 +320,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         }
 
         func walk(_ value: Any, depth: Int) {
-            guard depth < 40 else { return }
+            guard depth < 100 else { return }
             let mirror = Mirror(reflecting: value)
             if mirror.displayStyle == .class {
                 let obj = value as AnyObject
@@ -364,7 +364,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         var visited: Set<ObjectIdentifier> = []
 
         func walk(_ value: Any, depth: Int) {
-            guard depth < 40 else { return }
+            guard depth < 100 else { return }
             let mirror = Mirror(reflecting: value)
             if mirror.displayStyle == .class {
                 let id = ObjectIdentifier(value as AnyObject)
@@ -420,7 +420,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         }
 
         func walk(_ value: Any, depth: Int) {
-            guard depth < 40 else { return }
+            guard depth < 100 else { return }
             let mirror = Mirror(reflecting: value)
             if mirror.displayStyle == .class {
                 let id = ObjectIdentifier(value as AnyObject)
@@ -975,8 +975,9 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         XCTAssertTrue(confirmTextsFull.contains(fullBytesText))
         XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_hero_subtitle", 2)))
         XCTAssertFalse(L.f("ios_cleanup_hero_subtitle", 2).contains(fullBytesText))
-        // INV-2: 原生分段控件 4 档短标签顺序（7天前 / 30天前 / 90天前 / 全部）与保护个人收藏开关
-        XCTAssertEqual(CleanupProtectionWindow.displayOrder, [.days7, .days30, .days90, .all])
+        // INV-2: 原生分段控件 4 档短标签严格单调递增顺序（90天前 / 30天前 / 7天前 / 全部，默认 30天前）与保护个人收藏开关
+        XCTAssertEqual(CleanupProtectionWindow.displayOrder, [.days90, .days30, .days7, .all])
+        XCTAssertEqual(CleanupFilterOptions().protectionWindow, .days30)
         XCTAssertEqual(L.s("ios_cleanup_window_label"), "释放范围")
         XCTAssertEqual(L.s("ios_cleanup_window_7d"), "7天前")
         XCTAssertEqual(L.s("ios_cleanup_window_30d"), "30天前")
@@ -1121,6 +1122,16 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         XCTAssertTrue(emptyTexts.contains(L.s("ios_cleanup_empty_title")))
         XCTAssertTrue(emptyTexts.contains(L.f("ios_cleanup_empty_filtered_hint", 5)))
         XCTAssertTrue(emptyTexts.contains(L.s("ios_cleanup_window_all")))
+
+        // 结论卡稳高：有图态、未勾选态、空态切换时卡片高度 0 抖动
+        let noneScene = try renderInScene(NavigationStack { confirmViewNone })
+        let emptyScene = try renderInScene(NavigationStack { emptyEligibleView })
+        let fullCardHeight = try XCTUnwrap(confirmScene.frames["heroCard"]?.height)
+        let noneCardHeight = try XCTUnwrap(noneScene.frames["heroCard"]?.height)
+        let emptyCardHeight = try XCTUnwrap(emptyScene.frames["heroCard"]?.height)
+        XCTAssertGreaterThan(fullCardHeight, 60)
+        XCTAssertEqual(fullCardHeight, emptyCardHeight, accuracy: 1.0, "有图态与空态结论卡高度必须一致以消除切换抖动")
+        XCTAssertEqual(fullCardHeight, noneCardHeight, accuracy: 1.0, "有图态与未勾选态结论卡高度必须一致以消除切换抖动")
 
         // INV-4: 全部完成结果页居中构图（绿勾 + 已释放容量 + 人话副文 + 脚注）
         let resultView = SafeCleanupResultContent(

@@ -189,11 +189,10 @@ struct SafeCleanupPreviewTile: View {
                     HStack(spacing: 4) {
                         if candidate.isFavorite {
                             Image(systemName: "heart.fill")
-                                .font(PPFont.footnote)
-                                .foregroundStyle(PPColor.waiting)
+                                .font(PPFont.iconBadge)
+                                .foregroundStyle(PPColor.paper)
                                 .padding(4)
-                                .background(Circle().fill(PPColor.waitingBg))
-                                .overlay(Circle().stroke(PPColor.waiting, lineWidth: 1))
+                                .background(PPColor.surfaceDark.opacity(0.68), in: Circle())
                                 .accessibilityIdentifier("safeCleanupTileFavorite_\(candidate.localIdentifier)")
                         }
                         Spacer()
@@ -201,21 +200,20 @@ struct SafeCleanupPreviewTile: View {
                             HStack(spacing: 3) {
                                 if candidate.isLivePhoto {
                                     Image(systemName: "livephoto")
-                                        .font(PPFont.footnote)
-                                        .foregroundStyle(PPColor.ink)
+                                        .font(PPFont.iconBadge)
                                 }
                                 if !candidate.locallyAvailable {
                                     Image(systemName: "icloud")
-                                        .font(PPFont.footnote)
-                                        .foregroundStyle(PPColor.act)
+                                        .font(PPFont.iconBadge)
                                 }
                             }
-                            .padding(.horizontal, 5)
+                            .foregroundStyle(PPColor.paper)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .background(Capsule().fill(PPColor.paper))
+                            .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
                         }
                     }
-                    .padding(5)
+                    .padding(6)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -391,7 +389,7 @@ struct SafeCleanupConfirmationContent: View {
         }
     }
 
-    /// 顶部结论卡：1 个收敛主数字 + 1 行精简副文（不重复报容量）。
+    /// 顶部结论卡：三态统一使用 `PPFont.title3`（24pt）与一致最小高度，确保切换范围时 0 抖动。
     private var heroConclusionContent: some View {
         VStack(alignment: .leading, spacing: 6) {
             if !scopeTitle.isEmpty && scopeTitle != L.s("ios_cleanup_nav_title") {
@@ -403,6 +401,9 @@ struct SafeCleanupConfirmationContent: View {
                 Text(L.s("ios_cleanup_empty_title"))
                     .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .measureCleanupFrame("heroHeadline")
                 Text(
                     protectedByFilterCount > 0
@@ -412,32 +413,42 @@ struct SafeCleanupConfirmationContent: View {
                 .font(PPFont.subheadline)
                 .foregroundStyle(PPColor.ink60)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                 .measureCleanupFrame("heroExplanation")
             } else if selectedCandidates.isEmpty {
                 Text(L.s("ios_cleanup_none_selected_title"))
                     .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .measureCleanupFrame("heroHeadline")
                 Text(L.s("ios_cleanup_none_selected_hint"))
                     .font(PPFont.subheadline)
                     .foregroundStyle(PPColor.ink60)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                     .measureCleanupFrame("heroExplanation")
             } else {
                 let bytesText = SafeCleanupFormat.bytesText(selectedEstimatedBytes)
                 Text(bytesText)
-                    .font(PPFont.title2)
+                    .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .measureCleanupFrame("heroNumber")
                 Text(L.f("ios_cleanup_hero_subtitle", selectedCandidates.count))
                     .font(PPFont.subheadline)
                     .foregroundStyle(PPColor.ink60)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                     .measureCleanupFrame("heroSubtitle")
             }
         }
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .measureCleanupFrame("heroCard")
         .accessibilityIdentifier("safeCleanupHeroCard")
     }
 
@@ -541,7 +552,7 @@ struct SafeCleanupResultContent: View {
                     : L.f("ios_cleanup_result_summary", result.deletedCount)
 
                 Text(titleText)
-                    .font(result.cancelledMidWay ? PPFont.title3 : PPFont.title2)
+                    .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
                     .multilineTextAlignment(.center)
                     .measureCleanupFrame("resultTitle")

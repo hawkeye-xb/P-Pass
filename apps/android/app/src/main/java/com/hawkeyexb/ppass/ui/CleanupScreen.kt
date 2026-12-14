@@ -204,6 +204,19 @@ internal fun CleanupRoute(
     }
 }
 
+/** 先展示取消轻提示 Snackbar，待其自然消失或协程取消后再清空状态标记（避免 1 帧重组提前取消协程）。 */
+internal suspend fun showCancelledNoticeThenDismiss(
+    snackbarHostState: SnackbarHostState,
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    try {
+        snackbarHostState.showSnackbar(message)
+    } finally {
+        onDismiss()
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CleanupScreen(
@@ -223,8 +236,11 @@ internal fun CleanupScreen(
     val showCancelledNotice = (state as? CleanupUiState.Preview)?.cancelledNotice == true
     LaunchedEffect(showCancelledNotice) {
         if (showCancelledNotice) {
-            onDismissCancelledNotice()
-            snackbarHostState.showSnackbar(cancelledMessage)
+            showCancelledNoticeThenDismiss(
+                snackbarHostState = snackbarHostState,
+                message = cancelledMessage,
+                onDismiss = onDismissCancelledNotice,
+            )
         }
     }
 
@@ -440,7 +456,7 @@ internal fun CleanupReviewListScreen(
 /**
  * 释放页主页（Preview 与 Empty 共用同一暖纸结论布局，切换释放范围 0ms 原地刷新不闪屏）：
  * 1) 顶部结论卡（1 个收敛容量数字 + 1 行精简副文，绝不重复念容量）；
- * 2) 正向「释放范围」筛选卡（Material 3 原生分段控件 7天前 / 30天前 / 90天前 / 全部 + 保护个人收藏开关）；
+ * 2) 正向「释放范围」筛选卡（Material 3 原生分段控件 90天前 / 30天前 / 7天前 / 全部 + 保护个人收藏开关）；
  * 3) 二级可点入清单行（「查看将释放的 X 张照片 ›」）；
  * 4) 克制脚注；
  * 5) 吸底固定墨黑主按钮（「释放 X MB」）。
@@ -474,7 +490,28 @@ private fun CleanupOverview(
                 .padding(horizontal = PPSize.PageGutter, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            // 1. 顶部结论卡（单数字 + 1 行精简副文，不重复报容量）
+            val heroHeadline = when {
+                eligibleCount == 0 -> stringResource(R.string.cleanup_empty_title)
+                selectedCount == 0 -> stringResource(R.string.cleanup_none_selected_title)
+                else -> formattedSize
+            }
+            val heroSubtitle = when {
+                eligibleCount == 0 -> if (protectedCount > 0) {
+                    pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount)
+                } else {
+                    stringResource(R.string.cleanup_empty_hint)
+                }
+
+                selectedCount == 0 -> stringResource(R.string.cleanup_none_selected_hint)
+
+                else -> pluralStringResource(
+                    R.plurals.cleanup_hero_subtitle_n,
+                    selectedCount,
+                    selectedCount,
+                )
+            }
+
+            // 1. 顶部结论卡（有图态 / 空态 / 未勾选态主标题统一 headlineSmall + 稳高副文，消除切换抖动）
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -484,57 +521,20 @@ private fun CleanupOverview(
                     .testTag("cleanup_hero_card"),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                when {
-                    eligibleCount == 0 -> {
-                        Text(
-                            text = stringResource(R.string.cleanup_empty_title),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Text(
-                            text = if (protectedCount > 0) {
-                                pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount)
-                            } else {
-                                stringResource(R.string.cleanup_empty_hint)
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PPColor.Ink60,
-                        )
-                    }
-
-                    selectedCount == 0 -> {
-                        Text(
-                            text = stringResource(R.string.cleanup_none_selected_title),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Text(
-                            text = stringResource(R.string.cleanup_none_selected_hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PPColor.Ink60,
-                        )
-                    }
-
-                    else -> {
-                        Text(
-                            text = formattedSize,
-                            style = MaterialTheme.typography.headlineLarge.copy(fontFamily = PPFont.Serif),
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Text(
-                            text = pluralStringResource(
-                                R.plurals.cleanup_hero_subtitle_n,
-                                selectedCount,
-                                selectedCount,
-                            ),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PPColor.Ink60,
-                        )
-                    }
-                }
+                Text(
+                    text = heroHeadline,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = PPColor.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                Text(
+                    text = heroSubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = PPColor.Ink60,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                )
             }
 
             // 2. 正向「释放范围」筛选卡（Material 3 原生分段控件，0ms 纯内存切换，空态亦保持可切换）

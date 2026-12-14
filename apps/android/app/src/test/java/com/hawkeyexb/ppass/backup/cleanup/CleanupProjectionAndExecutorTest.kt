@@ -2,6 +2,7 @@
 package com.hawkeyexb.ppass.backup.cleanup
 
 import android.graphics.Bitmap
+import androidx.compose.material3.SnackbarHostState
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.LocalFirstLoader
 import com.hawkeyexb.ppass.backup.LocalFirstOriginals
@@ -18,8 +19,12 @@ import com.hawkeyexb.ppass.ui.PPColor
 import com.hawkeyexb.ppass.ui.cleanupRetentionLabelRes
 import com.hawkeyexb.ppass.ui.loadAlbumCoverThumb
 import com.hawkeyexb.ppass.ui.loadCleanupCandidateThumb
+import com.hawkeyexb.ppass.ui.showCancelledNoticeThenDismiss
 import io.mockk.mockk
 import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -233,11 +238,11 @@ class CleanupProjectionAndExecutorTest {
     @Test
     fun `inv2 ui projection enforces monotonic segmented range order ink primary button and label resources`() {
         assertEquals(
-            "释放范围分段顺序应为 7天前 / 30天前 / 90天前 / 全部（默认选中 30天前）",
+            "释放范围分段顺序应为由远及近 90天前 / 30天前 / 7天前 / 全部（可释放容量严格单调递增，默认选中 30天前）",
             listOf(
-                CleanupRetention.LAST_7,
-                CleanupRetention.LAST_30,
                 CleanupRetention.LAST_90,
+                CleanupRetention.LAST_30,
+                CleanupRetention.LAST_7,
                 CleanupRetention.ALL,
             ),
             CleanupRetention.DISPLAY_ORDER,
@@ -248,10 +253,79 @@ class CleanupProjectionAndExecutorTest {
         assertEquals(R.string.cleanup_retention_90, cleanupRetentionLabelRes(CleanupRetention.LAST_90))
         assertEquals(R.string.cleanup_retention_all, cleanupRetentionLabelRes(CleanupRetention.ALL))
 
+        // 验证沿 DISPLAY_ORDER 切换时，可释放字节数严格单调非递减（90天前 ≤ 30天前 ≤ 7天前 ≤ 全部）
+        val pool = CleanupLocalPool(
+            eligibleCandidates = listOf(
+                CleanupCandidate(1L, 10L, "u1", hash('1'), 1_000L, "v", now - 3 * day, now - 3 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+                CleanupCandidate(2L, 10L, "u2", hash('2'), 2_000L, "v", now - 15 * day, now - 15 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+                CleanupCandidate(3L, 10L, "u3", hash('3'), 4_000L, "v", now - 45 * day, now - 45 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+                CleanupCandidate(4L, 10L, "u4", hash('4'), 8_000L, "v", now - 120 * day, now - 120 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+            ),
+            capturedAtMs = now,
+        )
+        val projection = CleanupProjection(pool)
+        val bytesAlongOrder = CleanupRetention.DISPLAY_ORDER.map { retention ->
+            projection.projectBatch(retention = retention, protectFavorites = true, nowMs = now).releasableBytes
+        }
+        assertEquals(listOf(8_000L, 12_000L, 14_000L, 15_000L), bytesAlongOrder)
+
         // 主按钮必须是墨黑 PPColor.Ink，彻底移除报错红 PPColor.Act
         assertEquals(PPColor.Ink, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
         assertNotEquals(PPColor.Act, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
         assertEquals(PPColor.Paper, CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR)
+    }
+
+    @Test
+    fun `inv4 cancelled notice snackbar dismisses state only after showSnackbar completes and never self-cancels on first frame`() = runTest {
+        val hostState = SnackbarHostState()
+        var dismissCount = 0
+        var showFlag = true
+        var effectJob: Job? = null
+
+        // 模拟 Compose LaunchedEffect(showCancelledNotice)：一旦 onDismiss 把 showFlag 翻回 false，
+        // 下一帧重组立刻取消该 effectJob。若在 showSnackbar 之前调用 onDismiss，Snackbar 会当场被取消并消失。
+        effectJob = launch {
+            showCancelledNoticeThenDismiss(
+                snackbarHostState = hostState,
+                message = "已取消释放",
+                onDismiss = {
+                    dismissCount += 1
+                    showFlag = false
+                    effectJob?.cancel()
+                },
+            )
+        }
+
+        advanceUntilIdle()
+        assertTrue("Snackbar 展示期间绝不可提前把 showCancelledNotice 翻回 false", showFlag)
+        assertEquals("Snackbar 尚未结束前不得提前触发 onDismissCancelledNotice", 0, dismissCount)
+        val activeSnackbar = hostState.currentSnackbarData
+        assertEquals("Snackbar 必须保持可见且文案准确", "已取消释放", activeSnackbar?.visuals?.message)
+
+        // 模拟 Snackbar 自然展示完毕 / 用户关闭
+        activeSnackbar!!.dismiss()
+        advanceUntilIdle()
+        assertFalse("Snackbar 结束后应清空 showCancelledNotice 标记", showFlag)
+        assertEquals("Snackbar 结束后应恰好触发 1 次 onDismissCancelledNotice", 1, dismissCount)
+        assertNull(hostState.currentSnackbarData)
+
+        // 取消路径：展示期间若页面退出取消协程，finally 仍必须清空状态避免下次进入重复弹提示
+        var cancelDismissCount = 0
+        val cancelHost = SnackbarHostState()
+        val cancelJob = launch {
+            showCancelledNoticeThenDismiss(
+                snackbarHostState = cancelHost,
+                message = "已取消释放",
+                onDismiss = { cancelDismissCount += 1 },
+            )
+        }
+        advanceUntilIdle()
+        assertEquals("取消前不得提前触发 onDismiss", 0, cancelDismissCount)
+        assertEquals("已取消释放", cancelHost.currentSnackbarData?.visuals?.message)
+        cancelJob.cancel()
+        advanceUntilIdle()
+        assertEquals("协程被外部取消时 finally 仍必须清理取消标记", 1, cancelDismissCount)
+        assertNull(cancelHost.currentSnackbarData)
     }
 
     @Test

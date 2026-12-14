@@ -108,6 +108,17 @@ final class SafeCleanupProjectionTests: XCTestCase {
         XCTAssertEqual(d90.eligible.map(\.localIdentifier), ["ph-120d"])
         XCTAssertEqual(d90.totalEstimatedBytes, 16_000)
 
+        // 验证沿 displayOrder（90天前 / 30天前 / 7天前 / 全部）切换时，可释放容量严格单调非递减且默认 30 天前
+        XCTAssertEqual(CleanupProtectionWindow.displayOrder, [.days90, .days30, .days7, .all])
+        XCTAssertEqual(CleanupFilterOptions().protectionWindow, .days30)
+        let bytesAlongOrder = CleanupProtectionWindow.displayOrder.map { window in
+            projection.projectBatch(
+                scope: .allInBackupScope,
+                options: CleanupFilterOptions(protectionWindow: window, includeFavorites: false)
+            ).totalEstimatedBytes
+        }
+        XCTAssertEqual(bytesAlongOrder, [16_000, 20_000, 22_000, 23_000])
+
         // 切至 全部已备份 + 关闭收藏保护 → 全部 5 张
         let allWithFav = projection.projectBatch(
             scope: .allInBackupScope,
