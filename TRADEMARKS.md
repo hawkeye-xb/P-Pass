@@ -42,11 +42,12 @@ following ways, provided you do not imply official status or endorsement:
 
 Without prior written permission from the trademark owner, you may **not**:
 
-- **Redistribute forks or builds under the P-Pass™ brand**: If you fork,
-  modify, or redistribute builds or packages of the software (including via
-  app stores, package managers, or download sites), you **must** choose a
-  distinct name and replace all P-Pass™ logos and app icons so users can
-  clearly distinguish your distribution from official P-Pass™ releases.
+- **Redistribute unofficial builds or modified versions under the P-Pass™
+  brand**: If you fork, modify, or redistribute unofficial builds or
+  packages of the software (including via app stores, package managers, or
+  download sites), you **must** choose a distinct name and replace all
+  P-Pass™ logos and app icons so users can clearly distinguish your
+  distribution from official P-Pass™ releases.
 - **Imply official status or endorsement**: Use the P-Pass™ name, logos, or
   app icons in a way that suggests your build, service, website, domain
   name, or social media account is official, maintained by, or endorsed by
