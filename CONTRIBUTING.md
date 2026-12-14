@@ -44,10 +44,12 @@ repository; only maintainers push branches here.
 ## License of contributions
 
 By contributing, you agree that your contribution is licensed under the
-[AGPL-3.0](LICENSE), together with the
-[App Store distribution exception](APP_STORE_EXCEPTION.md). You keep the
-copyright of your contribution. We do not ask you to sign a Contributor
-License Agreement (CLA).
+[AGPL-3.0](LICENSE), and you grant the P-Pass copyright holders permission
+to distribute your contribution as part of official P-Pass releases through
+app stores whose terms of service conflict with the AGPL, as described in
+[APP_STORE_EXCEPTION.md](APP_STORE_EXCEPTION.md). You keep the copyright of
+your contribution. We do not ask you to sign a Contributor License Agreement
+(CLA).
 
 ## Sign off your commits (DCO)
 
