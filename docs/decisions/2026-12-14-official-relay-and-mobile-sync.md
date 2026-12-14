@@ -1,108 +1,74 @@
-# 官方自建中继、手机双通道同步（#535）、三层体验与 SLO 运维方案（#1144）
+# 官方中继、手机双通道同步（#535）与运维（#1144）
 
 - 状态：提议
 - 日期：2026-12-14
-- 关联：#535（手机端双通道同步中继配置）、#1144（官方中继 SLO、监控告警与事故流程）、#1270（中继作用域过滤）
+- 关联：#535（手机双通道同步）、#1144（监控告警与事故流程）、#1270（中继作用域）
 
 ## 结论
 
-围绕官方自建中继就位、#535 手机端双通道同步及 #1144 运维保障，按以下 6 条主线落地（与暂缓中的 `2026-12-02-lan-only-foundation-and-region-defaults.md` 正交兼容）：
+保留 iroh 的 n0 地址发现（DNS + pkarr），把 P-Pass 默认中继换成 `https://p-pass-relay-us.hawkeye-xb.com:8443`。自动备份、手选上传、查看原图和视频播放均可经中继传输，客户端沿用现有网络和备份设置。官方中继统一在服务端对每个客户端连接的入站数据限速 1 MiB/s。
 
-1. **方向 A 双通道同步 + 原子建连票据（#535）**：桌面配置为唯一源头，QR `&r=` 仅携单主中继、加密 `hello`（`Hello.{relay_urls, lan_addrs}`）同步全量列表与局域网直连地址；手机侧经 Rust 单一真源重建 `peerToken` / `daemonAddrToken` 并同步落盘，同时驱动 `CtrlClient` 与 `BlobsProvider`。
-2. **局域网独立存活与真实故障暴露**：`relay_urls` 非空时切至 `presets::Minimal` + `RelayMode::custom` 并**强制配套 mDNS + `lastLanAddrs` + 局域网免卡 `wait_online`**，确保中继宕机时局域网照常备份；中继失联单独识别为 `WaitReason.RELAY_UNREACHABLE`，如实提示中继故障而非伪装电脑离线。
-3. **非传输中继定位与直连批量规则**：官方中继本意仅承载连接建立、控制信令、时间线与缩略图/1440 预览等小数据；**批量原图与视频自动备份仅在确认直连（`Lan` / `Direct`）时进行**（基于 `call_traced` 1.5s 路径升级窗判定，进 `WaitReason.RELAY_DIRECT_REQUIRED` 后由网络切换/前台/低频后台三源唤醒）；BYO 自建中继豁免。
-4. **限速定案与共享宿主容器部署**：每客户端限速已拍板 `bytes_per_second = 1048576`（1024 KB/s），建议突发 `max_burst_bytes = 2097152`（2 MiB）；限速依据为单节点机器容量（1 核 1 GB 与现有服务共用宿主）及多用户公平性。`iroh-relay v1.6.0` 以非 root 容器运行（只开自身端口、不占 443），模板落盘 `infra/relay/`，预留低 TTL 切独立实例路径。
-5. **公开文档口径同步**：Phase 2 切默认时同步更新中英文隐私政策、使用条款、FAQ / `llms.txt`、`docs/security/threat-model.md` 与双语 README，列明中继可见元数据、日志 7 天硬删除及可用性边界。
-6. **#1144 可落地运维与两阶段切换**：采用 `journald` `MaxRetentionSec=7day` 实现操作系统级 7 天硬删除，独立外部探针 + 本机 `systemd timer` 分离告警，`docs/runbook/relay-down.md` 落地并演练；先发 Phase 1 同步与应急入口，再切 Phase 2 默认端点。
+桌面是中继配置的来源。手机先用配对二维码中的单个主中继连接，再通过已认证的 `hello` 同步全量列表，让控制和照片供数通道使用同一配置。先发布同步和回退能力，再切换默认中继。
 
 ## 背景
 
-1. **第三方公共中继边界**：n0 公共中继定位为开发与测试基础设施，无可用性保证且存在动态限速，不能长期作为正式发布后的默认兜底路径。
-2. **#535 手机双通道写死默认中继**：桌面端 `crates/daemon/src/main.rs` 将 `config.relay_urls` 传入 `TransportConfig::from_endpoints`，且 `crates/transport/src/iroh_impl.rs` 的 `scoped()`（`#1270`）会丢弃非本端配置的中继 URL；但手机控制面调用点（`DaemonClient.kt:110`、`LiveTransport.swift:85`）写死传空 `relayUrls`，供数端（`AndroidNativeIrohBlobsProvider.kt:88`、`LiveFlowPorts.swift:51`）调 `Provider(root)` → `BlobsProvider::new` 传入空列表。由于照片由电脑反向拉手机（走手机端 home relay），自建或官方中继完全覆盖不到照片路径，且会因 `scoped()` 过滤导致跨网回落彻底不通。
-3. **首启配置覆盖隐患**：`crates/daemon/src/config.rs` 的 `render_first_run_config` 在首次向导时将 `relay_urls = []` 显式写入桌面 `config.toml`，覆盖内置的 `config/endpoints.default.toml`，必须在切换默认端点前收口。
-4. **#1144 运维缺口**：仓内已有 `infra/relay/kuma.example.yml` 模板，但 `infra/relay/README.md` 引用的 `docs/runbook/relay-down.md` 尚不存在，缺少 SLI/SLO、错误预算、部署模板及日志硬删除载体。
+- n0 公共中继面向开发与测试。正式发布需要由 P-Pass 维护默认中继的可用性，并保留应急回退能力。
+- #535 桌面已经读取 `relay_urls`，Android 和 iOS 的控制面及 `BlobsProvider` 仍以空列表绑定 n0。照片由桌面反向从手机拉取，手机的中继配置必须同时覆盖两个端点。`crates/transport/src/iroh_impl.rs` 中的 `scoped()` 会按本端的配置过滤对端票据中的中继（#1270）。
+- `crates/daemon/src/config.rs` 的 `render_first_run_config` 把 `relay_urls = []` 写入首启配置，覆盖 `config/endpoints.default.toml`。切默认前须修复。
 
 ## 决定
 
-### 1. 传输底座、局域网独立存活与故障暴露（#535 底座 + 阻断 1）
+### 1. 发现、中继与故障提示
 
-- **去 n0 外联与三层局域网独立存活**：在 `crates/transport/src/iroh_impl.rs` 中，当 `relay_urls` 非空时采用 `Endpoint::builder(presets::Minimal)` + `RelayMode::custom(relays)`，彻底消除对第三方 n0 DNS/Pkarr 的外联（`relay_urls` 为空时保留 `presets::N0`）。为保证中继宕机或弱网失联时局域网 100% 可用，在**同一核心底座卡内强制同步落地三层本地兜底**：
-  1. **mDNS 本地发现**：桌面端与 Android 接入兼容 `iroh 1.6.0` 的 `iroh-mdns-address-lookup 0.6.x`（配合 `AddrFilter` 剔除 CGNAT 与虚拟网卡，UDP 5353 绑定受阻记 `warn` 降级；Android 按需持放 `MulticastLock`）；iOS 优先用 Apple 原生 `Network.framework` `NWBrowser` 监听 `_irohv1._udp` 并在 `Info.plist` 声明 `NSBonjourServices`（免额外 Multicast entitlement 审批）。
-  2. **局域网直连地址同步与持久化**：`Hello` 新增选填 `lan_addrs: Option<Vec<String>>`（桌面过滤 CGNAT 与裸 link-local 的局域网 `IP:port`）；手机在 `PathKind::Lan` 建连成功或收到 `Hello` 时落盘 `lastLanAddrs` 并合并进拨号地址，覆盖 AP 隔离（禁组播）路由器场景。
-  3. **解除 `provider.rs` 强等中继阻塞**：现状 `crates/transport/src/provider.rs:261, 1201-1267` 在 `relay_urls` 非空时无条件阻塞 `wait_online(15s)` 并在超时后直接拒签 `BlobTicket`，导致中继挂掉时局域网也断。修订为为 `BlobsProvider::serve` 传入路径允许标记（控制面 `probe()` 已确认 `PathKind::Lan` 时置 `allow_direct_without_relay = true`）：当端点已有非 CGNAT 直连地址且处于局域网可用前提时，若中继未在线仅记 `warn` 并直接带本机直连地址签发 `BlobTicket`，不再阻断局域网拉取；跨网场景仍保持 15s 超时与 `did not become online` 兼容归类。
-- **真实暴露中继故障**：`CtrlClient` 与 `BlobsProvider` 经 `endpoint.home_relay_status()` 采集结构化 `RelayHealth`（`configured_urls`、`any_connected`、`last_error`）透传至 `CallTrace` / `ProbeResult` / `Provider` 报错。新增 **`WaitReason.RELAY_UNREACHABLE`**，当 `any_connected == false` 且无局域网直连可用时，区分于「电脑离线（`DESKTOP_UNREACHABLE`）」如实提示：「官方中继暂不可用，无法远程连接家中电脑；回到同一局域网后仍可直连备份」（BYO 自建中继则提示检查自建中继地址或服务）。
+- `crates/transport/src/iroh_impl.rs` 沿用 `Endpoint::builder(presets::N0)`。有效中继列表非空时调用 `RelayMode::custom`，空时沿用 n0 公共中继。设备公钥仍登记到 n0 地址目录，与现状一致。 [iroh 1.6.0 地址发现预设](https://github.com/n0-computer/iroh/blob/9432590936f1bb9b7ad6d3933d5584c0da1478fd/iroh/src/endpoint/presets.rs#L112-L132)
+- 控制面和供数端按本次操作的目标中继 URL 判断故障。将 `home_relay_status()` 中的 `RelayStatus::url()` 与对端票据、实际配置及本次尝试对应起来，区分已连接、连接中或未知、已尝试且失败。冷启动时空列表、目标尚未被选中或只有其他中继连上，都不能代替目标中继的状态。
+- 操作已失败且有证据表明所需中继不可达时（目标报告连接错误，或对该目标发起的连接达到既有截止时间且失败），才归为 `WaitReason.RELAY_UNREACHABLE`。有多个目标时，按本次操作可用的候选判定。直连或可用中继已完成本次操作时保持成功。目标中继可达但对端失联时，沿用现有电脑不可达状态。仅有通用拨号超时、无法定位到中继时，保留现有连接失败提示。确认中继不可达后可提示「当前无法连接官方中继，远程连接暂不可用」，自建中继显示对应提示。
 
-### 2. 手机双通道同步、票据重建与防死锁兼容（#535 + 阻断 2）
+### 2. 手机双通道同步与配置回退（#535）
 
-- **`&r=` 兼容规则与 `pair_link.rs` 演进**：核实 `crates/transport/src/pair_link.rs:47-114` 对 `&r=` 整串按单 URL 调用 `valid_relay()`（禁止逗号 `,` 与多余 `&`）。为不破坏老手机扫码兼容，**规定 QR `&r=` 永远只放 1 个主中继 URL（严禁拼逗号）**，Phase 1 `pairing.rs` 维持既有 QR 格式；同时把新版 `pair_link.rs` 升级为 `&` 键值解析器（认识 `&r=` 与未来可选 `&ip=`、安全忽略未知键），供 Phase 2 按需扩展「中继宕机下纯局域网首配」。
-- **`hello` 全量下发与 `peerToken` 原子同步**：`crates/proto/src/msgs.rs` 的 `Hello`（及 Android/iOS 镜像）新增选填 `relay_urls: Option<Vec<String>>` 与 `lan_addrs: Option<Vec<String>>`（维持 `PROTO_VER = 3`，遵循 `pairing_id` / `health` 同等零数据规则：仅向已配对成员或配对窗口开启期下发）。`None` = 旧桌面不改现状；`Some(urls)` = 新桌面权威下发（经 Rust `valid_relay` 逐条校验，任一非法整组拒收）。**在 `crates/transport/src/iroh_impl.rs` 与 `mobile_ffi.rs` 新增单一真源 `build_peer_token(node_id, relay_urls, direct_addrs)`**（Android `PeerAddrParts` 扩展支持 `relayUrls: List<String>` 并兼容单中继 JSON）。每次收到 `Hello` 变更或建连刷新地址时，Android `Stores.kt`（`Pairing` 新增 `relayUrls`、`lastLanAddrs`、`localRelayOverride`）与 iOS `PairingRecord.swift`（`decodeIfPresent` 默认空）**必须原子同时更新配置字段与重算 `daemonAddrToken` / `peerToken`**，防止旧 token 携带已淘汰中继在 `Minimal` 下被 `scoped()`（`iroh_impl.rs:406-420`）滤空而拨号失败。
-- **双通道绑定与热更新**：核实 `crates/transport/src/mobile_ffi.rs:730, 1020` 的 `CtrlConfig.relay_urls` **已存在且已接入** `TransportConfig::from_endpoints`，真实缺口在于手机控制面调用点（`DaemonClient.kt:110`、`LiveTransport.swift:85`）传空列表，以及 `Provider`（`mobile_ffi.rs:575`、`provider.rs:726`）缺 `relay_urls` 构造与运行期更新接口。本方案在两端接入配置列表：控制面在 `closeIfIdle` 或下一次懒绑定重建生效；`Provider` 通过 `with_relay_urls` 与 `update_relay_urls` 更新配置工厂，在 `park()` 闲置或下次 `serve()` 前换绑，绝不打断在飞传输。
-- **桌面配置修正与中继宕机防死锁入口（明确落卡）**：`crates/daemon/src/config.rs` 首启不再写 `relay_urls = []`；存量空列表解释为跟随内置默认（`config/endpoints.default.toml`），桌面设置页提供「官方中继（默认）/ 自建中继 / 应急公共中继（`use_n0_relay`）」切换与恢复默认入口。中继宕机导致 `hello` 无法送达时，在手机端「更多 → 连接与中继」提供：**① 只读展示当前生效中继与连通态；②「重新扫码刷新连接」**（校验 `node_id == daemonNodeId` 后仅原地更新 `relayUrls`/`lastLanAddrs`/`peerToken` 并重建双端点，保留原配对与备份账本）；**③「应急手动修改 / 切换中继」**（置 `localRelayOverride` 防被旧缓存回写，直至与桌面配置一致或点「跟随电脑」收敛）。
+- **首个 `hello` 前**。沿用 `crates/daemon/src/pairing.rs` 和 `crates/transport/src/pair_link.rs` 的格式。`&r=` 只携带一个 HTTPS 主中继 URL（含非默认端口），旧手机可以继续解析。新版桌面在自定义模式下优先写当前使用的主中继，尚未选出时用有效列表的第一项；在 n0 默认模式下可省略 `&r=`。Android `PairFlow` 和 iOS `LivePairing` 使用新解析出的同一份主中继配置生成票据并临时绑定控制端点，再发首个 `hello`。无 `&r=` 的新配对用 n0 默认，既有 `&a=` 兼容路径沿用。配对成功前配置只在本次配对中生效。
+- **同步全量配置**。`crates/daemon/src/router.rs` 向已认证、已配对的手机返回有效列表。`crates/proto/src/msgs.rs` 和 Android、iOS 协议镜像增加选填 `Hello.relay_urls: Option<Vec<String>>`，沿用 `PROTO_VER = 3`。缺字段（`None`）时保留当前配置，`Some([])` 明确切回 n0 公共中继并移除票据中的旧中继地址，`Some(urls)` 按顺序应用全量列表。Rust 复用中继 URL 校验，任一 URL 无效则整组拒收。
+- **原子重建并换绑**。Rust 在 `iroh_impl.rs` / `mobile_ffi.rs` 提供统一的票据构建入口。Android `Stores.kt` 的 `daemonAddrToken`、iOS `PairingRecord.swift` 的 `peerToken` 各自与中继配置在同一条配对记录中原子写入，读取旧记录时兼容无列表字段的票据。发布新配置前完成校验和落盘，`CtrlClient` 与 `BlobsProvider` 的下一次绑定读取同一份完整配置，已开始的传输照常结束。控制面把列表传给已有的 `CtrlConfig.relay_urls`，供数端补齐构造及重绑接线。配对标识和备份账本随原记录保留。
+- **桌面回退**。`crates/daemon/src/config.rs` 的首启模板省略 `relay_urls`。缺项跟随内置默认，文件或 `PPF_RELAY_URLS` 显式提供空列表则回 n0 公共中继，非空则使用指定地址。环境变量优先级照旧。桌面设置提供「跟随默认」「自建中继」「应急公共中继」，恢复默认即移除文件覆盖。升级前已写入的空列表按显式公共中继处理，界面可切回跟随默认。
+- **手机应急入口**。显示当前中继及连接状态。`hello` 无法送达时可重新扫码刷新。校验二维码中的电脑 `NodeId` 与已配对记录一致，再用二维码中的主中继（无 `&r=` 时用 n0 默认）重新建立已认证连接并原地更新。用户也可手动指定中继或切到 n0。手动覆盖持续有效，直到收到与覆盖一致的桌面配置，或用户选择「跟随电脑」取消覆盖。如果取消后仍无法收到桌面配置，用已知新地址或重新扫码恢复。两种入口都走同一套配置和票据更新流程。
 
-### 3. 三层产品承诺与「批量原图仅直连」可实现机制（阻断 3 + 产品拍板 3）
+### 3. 官方中继限速与部署
 
-| 层级 | 适用条件 | 传输定位与速率策略 | 客户端行为与状态提示 |
-|---|---|---|---|
-| **L1 核心保证** | `PathKind::Lan` 或 `PathKind::Direct` | 全速直连，无服务端限速 | 批量原图、大视频、预览与控制信令全部立即执行 |
-| **L2 尽力而为** | `PathKind::Relay` 且使用官方中继 | 服务端 `[limits.client.rx]` 定额 `1024 KB/s` | 控制信令、时间线与缩略图/1440 预览照常；**批量原图/视频自动备份进入等待直连** |
-| **L3 自主掌控** | 配置 BYO 自建中继（`relay_urls` 非默认） | 不加官方客户端约束（速率由自建端定） | 手机跟随电脑配置，批量原图/视频在中继路径照常传输 |
+- `iroh-relay 1.6.0` 的 `[limits.client.rx]` 固定 `bytes_per_second = 1048576`（1 MiB/s），建议从 `max_burst_bytes = 2097152`（2 MiB）起步，上线后用聚合限速计数和传输表现调整突发额度。限速方向是客户端到中继。建连限流在该版本尚未实现，部署模板只写实际生效的速率字段。共享令牌（`shared_token`）和访问控制留作后续选项。 [iroh-relay 1.6.0 服务端限速源码](https://github.com/n0-computer/iroh/blob/9432590936f1bb9b7ad6d3933d5584c0da1478fd/iroh-relay/src/server.rs#L571-L603)
+- 首期与现有 VPS 共用。使用固定版本、校验制品的非 root 容器，移除多余权限并以只读根文件系统运行。`infra/relay/` 提供部署模板。对外发布 `8443/tcp`（HTTPS）和 `7842/udp`（iroh 的 QUIC 地址探测），指标只发布到宿主机回环地址。证书通过 DNS-01 签发和续期，宿主机的 `80/443` 保持现有用途。
+- 容量监控连续一周表明中继将达到共享实例的预计承载上限，或确认中继持续争用 CPU、内存或带宽并拖慢同机服务，即迁独立实例。新实例沿用域名、端口和证书，切 DNS 前先降低 TTL 并验证 TLS、健康检查和跨网转发。切换后保留旧实例至连接排空和观察通过。回退时还原 DNS，客户端沿用原 URL。
 
-- **可实现的路径判定点与中途退化处理**：
-  1. 双端已有全局 `wifiOnly`（`FlowCore.kt:138`、`FlowTypes.swift:96`，默认开启），而 `LivePhotoBackfillGate`（`#2307`）仅管 iOS Live Photo `.MOV` 存量回填，主引擎尚无按路径门禁。
-  2. 为解决 `CtrlClient` 短连接初始首包可能走中继且打洞延迟的问题，双端 `probe()` 统一走 `CtrlClient::call_traced("hello")`（Android `NativeFlowDeliveryPort.kt:211` 已有，iOS `DeliveryPort.swift:608` 同步接入），扩展 `ProbeResult.Reachable` 携带 `pathKind: PathKind`。在 `crates/transport/src/mobile_ffi.rs` 的 `traced_round_trip` 中，若 `hello` 往返成功时路径仍为 `relay`，关闭连接前增加有界短观测窗（最多 **1.5 秒**监听 `conn.paths()` 升级事件并参考同 `Endpoint` `remote_info` 活跃直连状态），仅当观测窗结束仍为 `relay` 才上报告知 `PathKind::Relay`。
-  3. 供数面 `Provider`（`TransferStatus::InProgress` / `last_peer_path_kind()`）同步暴露已 accept 入站连接的 `path_facts`：若批量传输起初直连、途中退化为官方中继，当前单张完成后由引擎收口进入等待，不再续发下一张。
-- **队列门禁与三源唤醒闭环**：官方中继下 `probe()` 判 `PathKind::Relay` 时，`FlowEngine` 不申请 FGS/后台租约，进入持久化 **`WaitReason.RELAY_DIRECT_REQUIRED`**（不计失败，界面显示「当前经中继连接，原图将在直连或回到局域网后自动备份」）。恢复直连由三源协同唤醒：**① 网络切换回调**（Android `NetworkCallback` / iOS `NWPathMonitor` 触发轻量 `probe()`）；**② 前台回流**（打开 App 回前台时触发一次轻量 `probe()`）；**③ 低频后台兜底**（复用既有 Android 5h WorkManager 与 iOS 夜间 `BGProcessingTask`，不增高频心跳）。
-- **手选上传与按需查看/播放例外取舍（待复审最终确认）**：
-  - 现状核实：`VideoRangeStream`（`mobile_ffi.rs:779`）与 `fetch_blob` 当前**未暴露**连接 `PathKind` 查询接口。
-  - **推荐规则**：按需查看原图、保存相册、视频流式播放（`VideoRangeStream` 16 KiB 按需分片拉流）与手选上传（`source == "picked"`）属用户明确触发的少数高意图操作，在官方中继下**推荐例外放行**（受服务端 `1024 KB/s` 限速与客户端 `wifiOnly` 开关约束），并在 `mobile_ffi.rs` 为 `VideoRangeStream` / `fetch_blob` 补齐 `path_kind()` 暴露以展示轻量降速提示。**备选方案**：若严守「中继绝不传原图与视频」，则中继下看图仅给 1440px 预览、手选与保存排入 `RELAY_DIRECT_REQUIRED` 等直连，代价是外出时无法即时查看/救回单张原图或播放视频。
+### 4. 监控、日志与公开说明（#1144）
 
-### 4. 官方中继配置、限速依据与共享宿主迁移策略（阻断 4 + 产品拍板 1, 2, 4）
+- 更新 `infra/relay/kuma.example.yml`。独立于中继宿主的外部探针检查每个已上线节点的 `/healthz`、TLS 到期和合成客户端的建连及双向转发。主 SLI 为外部健康检查成功率，单节点月目标 99.0%，按 30 天折算错误预算 7.2 小时。另按合成探针统计建连成功率和转发成功率，结合回环指标观察限速命中，宿主监控磁盘、内存和出向流量。只采集排障所需的服务端聚合指标，手机与桌面继续零遥测。
+- 持续故障、证书临近到期和资源超限时，经独立的邮件或 Webhook 通道通知维护者。错误预算耗尽时先修稳定性。切默认前补齐 `docs/runbook/relay-down.md`，演练停服、外部告警送达、恢复转发及告警解除，记录用户通知、事故分级和复盘步骤。
+- **日志最多留 7 天，首期零落盘。** 中继容器显式设 `logging.driver: none`，禁用文件日志和日志转储。标准输出和错误输出即时丢弃，排障使用外部合成探针与聚合指标。上线前清除本服务调试留下的日志文件及副本，宿主的全局日志设置维持原状。验收用隔离测试容器向标准输出和错误输出写入唯一合成标记，核验部署配置、`docker inspect` 的实际驱动及 `LogPath`，并在容器文件、宿主采集和归档渠道确认无该标记。反证使用相同测试容器改为 `json-file`，确认检查能读回标记并判失败。 [Docker 容器日志驱动说明](https://docs.docker.com/engine/logging/configure/#supported-logging-drivers)
+- 切默认时同步更新中英文隐私政策和官网「数据路径」FAQ（含 `llms.txt`），以及使用条款、威胁模型与双语 README。说明直连及中继的实际路径、n0 地址目录仍接收设备公钥、官方中继转发端到端密文且不存照片、中继可见设备公钥、来源 IP、连接时间和流量大小、首期日志零落盘、自建入口与可用性目标。
 
-- **限速参数与立论依据**：
-  - **参数定案**：`[limits.client.rx]` 设置 **`bytes_per_second = 1048576`（1024 KB/s）**；按单节点轻量机（1 vCPU / 1 GB RAM，与既有服务共用宿主）及缩略图/信令瞬间通过需求，建议突发配 **`max_burst_bytes = 2097152`（2 MiB）**，建连限流 `accept_conn_limit = 20.0`、`accept_conn_burst = 50`，上线后依 `:9090` 聚合计数调优。
-  - **立论依据**：本机 40 天 `ppf::stats` 日志（1,307 笔 100% 直连，94.1% 小于 1 MB）与公开 5G NAT 穿透实测（干净单层 NAT+IPv6 场景 100% 直连）表明中继属于窄场景兜底；严守 `#949` 零遥测红线不采集客户端占比。限速旨在：**① 保护 1 核 1 GB 共享宿主机资源**（防止少数并发长流耗尽 CPU、内存缓冲或 NIC 带宽影响同机现有服务）；**② 保障多用户公平性**（防止单连接大流量阻塞他人的握手与缩略图响应）；**③ 辅助控制按月累计的出向总流量趋势**（云厂商按小时累积发放当月配额、未用额度当月可继续使用，无每小时独立硬线）。
-- **共用宿主容器隔离与独立实例迁移**：
-  - **公开部署模板（`infra/relay/`）**：升级 `infra/selfhost/relay/Dockerfile` 至官方 `iroh-relay v1.6.0` glibc 二进制（锁定 SHA-256 校验值）并以**非 root 专用用户**运行；新增 `infra/relay/relay-config.official.example.toml`、`infra/relay/docker-compose.official.example.yml`（`user` 非 root、`cap_drop: [ALL]`、`read_only: true`、只绑定 `8443/tcp` + `7842/udp` + `127.0.0.1:9090`，绝不触碰宿主机 `80/443`）、`infra/relay/journald-ppass-relay.conf.example` 与 `infra/relay/host-monitor.example.sh`（全部零密钥零真实 IP）。证书推荐采用独立三级域名（`p-pass-relay-us.hawkeye-xb.com` 避开子域 CNAME CAA 限制）+ certbot DNS-01 配合 `cert_mode = "Reloading"`。
-  - **防滥用双层机制**：常规靠 `[limits]` 建连限流 + `1024 KB/s` 每客户端限速兜底；若发生公网滥用，按需在 `iroh-relay` 配置中一级启用 `access.shared_token` 阻断非 P-Pass 流量，二级经评估后启用 `access.http` 对接设备准入列表仅放行已配对设备。
-  - **迁移独立实例触发条件与步骤**：满足任一条件即迁移独立主机：① 连续 7 天日均出向趋势预计触及单机月配额 70%；② 宿主 CPU 持续 >70% 或内存 >80% 影响同机服务延迟；③ 限速/并发持续高位需扩展多区域。迁移步骤：按同模板在新实例启服务、签同域名证书并验 `/healthz` 200 → 切低 TTL（300s）域名 A/AAAA 记录至新 IP → 观察旧容器连接自然排空后停机，客户端零发版。
+### 5. 兼容上线与回退
 
-### 5. 隐私政策、官网、`llms.txt`、SLO 与可落地运维载体（#1144 + 建议 1）
-
-- **公开文案同步（随 Phase 2 切默认）**：同步更新 `site/src/pages/privacy.astro`、`site/src/pages/zh/privacy.astro`、`site/src/pages/terms.astro`、`site/src/pages/zh/terms.astro`、`site/src/i18n/faq.ts`（`where-photos-go` 自动同步到 `site/src/pages/llms.txt.ts`）、`docs/security/threat-model.md`（§3/§4 TB3）及 `README.md` / `README.zh.md`，明确写清：官方中继由 P-Pass 团队运营、仅转发端到端密文不存照片、中继仅见设备公钥（`NodeId`）/ 来源 IP / 连接时间与流量大小、服务日志保留 **7 天**自动销毁、支持自建中继，以及直连核心保障与中继尽力而为的可用性边界（#1144 验收 5）。
-- **SLO 与错误预算**：SLI 为 `/healthz` 外部探针可用率、`:9090` 连接错误率与限速命中率。单区域节点阶段月可用率目标定为 **99.0%**（月错误预算 **7.2 小时**），多区域扩展后提至 99.5%；预算耗尽暂停传输新功能先修稳定性。
-- **7 天硬删除与告警可落地载体**：
-  - **日志硬删除**：中继容器禁用 `json-file`，改用 **`logging: driver: journald`**，并在宿主机写入 `/etc/systemd/journald.conf.d/ppass-relay.conf`（`MaxRetentionSec=7day`、`SystemMaxUse=200M`），由 `systemd-journald` 强制按 7 天过期销毁；`RUST_LOG=info`，零客户端上报。
-  - **外部探针与分离告警**：更新 `infra/relay/kuma.example.yml` 并在**独立于中继宿主机之外的外部实例**运行 Uptime Kuma（60s 周期 + 3 次重试测 `/healthz` 与 TLS 到期 <14d/<7d），通过 Webhook/邮件直达维护者；中继宿主机另跑轻量 `systemd timer`（15 分钟周期脚本）检查磁盘 >80%、内存 >85% 与 `:9090` 月累计出向趋势并上送外部告警通道。
-  - **事故响应与演练**：落地 `` `docs/runbook/relay-down.md` ``（SEV-1 全局不可用 / SEV-2 单区降级或限流异常、迁移独立实例 SOP、用户通知与 `docs/lessons/` 无责复盘模板），上线前完成停服恢复演练取证。
-  - **适应度登记**：Phase 2 切默认时同步更新 `tools/egress-allowlist.txt` 与三端日志脱敏白名单 `ALLOWED_HOSTS`（`redact.rs`、`Redact.kt`、`SharedRedact.swift`）。
-
-### 6. 两阶段兼容上线与回退
-
-- **Phase 1（先上同步与直连规则）**：合入 #535 双通道同步、局域网三层保底、批量直连门禁与手机应急入口；`config/endpoints.default.toml` 暂维持 `[]`（内部测试机用配置覆盖走官方 VPS 跑外网与断中继回归）。新手机收到旧桌面 `Hello.relay_urls = None` 时保持默认 n0 完全兼容。
-- **Phase 2（手机覆盖后切默认）**：切换 `config/endpoints.default.toml` 为官方三级域名，同步发布官网/隐私政策/威胁模型与脱敏白名单更新；任何节点故障均可靠低 TTL（300s）或桌面 `use_n0_relay` / 配置热更新快速回退。
+- **第一阶段**。保持内置列表为空，先发布 #535 同步、故障提示、桌面回退和手机应急入口。用配置覆盖在跨网和已有配对上验证官方、自建与公共中继，两端都覆盖控制与照片供数。
+- **第二阶段**。兼容手机版本已发布、跨网真机验收与 #1144 演练通过后，`config/endpoints.default.toml` 才写入 `https://p-pass-relay-us.hawkeye-xb.com:8443`。同步更新 `tools/egress-allowlist.txt`、三端日志脱敏的主机白名单和公开说明。尚未更新的手机可由桌面切回 n0。已更新的手机如果仅经旧中继可达且收不到新配置，走重扫或手动入口。
 
 ## 理由
 
-- **本质保证**：以桌面为唯一配置锚点并经 Rust 单一真源同步重建 `peerToken` / `daemonAddrToken`，解决控制面与供数面分裂；同时靠「mDNS + `lastLanAddrs` + 局域网免卡 `wait_online`」守住「中继再烂、局域网永远能备」的底线；再以「非传输走中继、批量原图仅直连 + 服务端 `1024 KB/s` 限流」保住 1 核 1 GB 共享机器稳定与多用户公平。
-- **标准对齐**：协议扩展遵循可选向后兼容字段约定；令牌桶对齐 RFC 2697 流量塑形；日志 7 天强销毁依赖 OS `systemd-journald` 保留策略而非软轮转；可用性管理遵循 SRE 错误预算模型。
+桌面发布有效配置，手机从同一份记录派生票据和两个端点，才能让跨网控制与反向取照片用上同一组中继。二维码解决首次拨号，协议可选字段让后续配置可更新并兼容旧版本。传输沿用 iroh 的发现和路径协商，令牌桶在服务端按客户端限制持续流量。独立探针和错误预算让共享宿主失联时也能触发告警和恢复。
 
 ## 后果
 
-- **命中 `.github/core-paths.txt`（人控）**：`crates/proto/**`、`crates/transport/**`、`crates/daemon/src/pairing.rs`、`apps/android/.../transport/{DaemonClient,PeerAddrToken,Stores,PairFlow}.kt`、`apps/ios/PPass/Live/{PairingRecord,LivePairing,LiveTransport}.swift`、`apps/ios/Packages/PPassCore/Sources/PPassCore/Proto/**`、`apps/android/app/src/main/AndroidManifest.xml`、`apps/ios/PPass/Info.plist`。
-- **适应度与红线**：`config/endpoints.default.toml` 切默认须同步更新 `tools/egress-allowlist.txt`；不新增持久目录（守 1x 占盘）；零客户端遥测。
-- **最坏失效**：手机离线且桌面更换自定义中继后无法收到 `hello`，需使用手机「更多 → 连接与中继」重扫或手动应急修改解除失联；若老版本手机未升至 Phase 1 而桌面先行切官方中继，跨网回落不互通（由两阶段切换规避）。
+- 中继不可达时，依赖该中继的远程操作会失败。已有可用直连仍由 iroh 处理，冷启动和新配对的成功取决于当时可用的发现及连接路径。
+- 未升级手机可解析新二维码，但其两个端点可能仍走 n0。最坏情况下桌面先切换中继，旧路径消失且 `hello` 无法送达，需桌面回退或使用已升级手机的应急入口。
+- 协议、传输和配对实现涉及核心路径，实施卡引用已采纳的方案，附带契约测试及反证。
 
 ## 备选
 
-1. **走官方中继时按文件体积阈值（如 `>20 MiB`）放行自动备份**：不采纳（与产品定位冲突，且在大量中小图下仍会把中继当主力备份管道并增加断点切分复杂度）。改为「批量原图仅直连，中继只跑非传输任务」。
-2. **用 Docker `json-file` 替代 `journald` 做 7 天日志保留**：不采纳（`json-file` 仅支持按大小/文件数轮转，无法保证 7 天准时删除）。
-3. **仅依赖 `presets::Minimal` 而不配套 mDNS / `lastLanAddrs` / `provider.rs` 局域网免等**：不采纳（中继故障会连带拖死局域网备份）。
+- 只通过 `hello` 下发中继。首个请求仍依赖旧配置，跨网首配可能无法拨通，因此保留二维码中的单主中继作为起点。
+- 直接部署独立实例。共享宿主可以先部署单节点并用监控确定容量需求，达到迁移条件后沿用相同的客户端地址。
 
-## 拆卡与待确认点
+## 拆卡与验收
 
-1. **卡 1（核心 · 传输底座、局域网保底与 #535 双通道同步）**：`presets::Minimal` + mDNS（`iroh-mdns-address-lookup` / iOS `NWBrowser` + `Info.plist` / Android `MulticastLock`）、`provider.rs` 局域网免卡 `wait_online`、`RelayHealth`、`Hello.{relay_urls, lan_addrs}`、`pair_link.rs` 兼容键值解析（`&r=` 单 URL）、`build_peer_token` 与 `pairing.json` 原子同步、`config.rs` 去空、`CtrlClient` + `BlobsProvider` 接线。
-2. **卡 2（核心/盯梢 · 批量直连门禁、故障提示与手机应急入口）**：双端 `probe()` 统一 `call_traced` + 1.5s 路径升级窗、`Provider` / `VideoRangeStream` 路径暴露、`WaitReason.RELAY_DIRECT_REQUIRED` + 三源唤醒、`WaitReason.RELAY_UNREACHABLE` 故障暴露、桌面中继/回退设置、手机「更多 → 连接与中继」重扫与应急覆盖。
-3. **卡 3（运维 · `infra/relay/` 模板、非 root 容器与 #1144 监控演练）**：`Dockerfile`（`v1.6.0` glibc + SHA-256 + 非 root）、官方限速配置模板（`1024 KB/s` + `2 MiB` burst）、`journald` 7 天保留配置、外部 Kuma 模板与宿主 `systemd timer` 监测脚本、`docs/runbook/relay-down.md` + 停服恢复演练。
-4. **卡 4（盯梢 · Phase 2 切默认、隐私/官网同步与双场景 E3 回归）**：`endpoints.default.toml`、`egress-allowlist` 与日志脱敏白名单、隐私政策/使用条款/FAQ/`llms.txt`/威胁模型/README 同步、蜂窝外网直连延后 + 断中继纯局域网实证。
-
-**仅剩 2 项取舍待最终确认**：① 官方中继下**手选上传（`picked`）与按需查看/视频流播放**是否例外放行（推荐放行并给降速提示，已列备选）；② 官方三级域名 `p-pass-relay-us.hawkeye-xb.com` 命名与 Phase 1→2 节奏。
+1. **#535 同步与故障提示（核心）**。覆盖 QR 首次拨号、`None` / `Some([])` / 多 URL、非法列表整组拒收、旧票据兼容和写入失败时整条记录保持原值。跨网反证分别让控制面、供数端留在旧中继，契约应能发现任一端绑定错误。故障反证覆盖冷启动、目标挂掉但其他中继或其他对端在线，以及对端不可达但目标中继健康。
+2. **桌面配置与回退（独立卡）**。修复首启模板，覆盖缺项、存量空项、非空自建列表及环境变量优先级，验证切到公共中继时同步 `Some([])`。
+3. **手机应急入口（独立卡）**。切断原中继使 `hello` 无法送达，验证同一电脑重扫和手动覆盖都能恢复控制与供数，配对和备份记录继续可用。验证异机二维码不修改原配对、覆盖期间旧配置不会回写。
+4. **#1144 部署及监控（运维）**。验证共享宿主端口隔离、速率与突发额度、日志不落盘及反证、外部告警送达、停服恢复和迁移回退。
+5. **默认切换与公开说明**。两端真机强制走官方中继验证自动备份、手选上传、查看原图和视频播放，再验已有配对跨网重连与桌面回退。公开页面、默认配置和白名单随切换更新。
