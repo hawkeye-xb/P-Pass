@@ -85,9 +85,14 @@ protocol StoreKit2Client: Sendable {
     func loadProducts() async throws -> [BuyoutProduct]
     func purchase(productId: String) async throws -> BuyoutPurchaseOutcome
     func currentVerifiedEntitlements() async -> Set<String>
+    func currentVerifiedTransactionIds() async -> Set<UInt64>
     func transactionUpdates() -> AsyncStream<VerifiedBuyoutTransaction>
     func cachedOriginalAppVersion() async -> Int64?
     func restorePurchases() async throws -> VerifiedPurchaseSnapshot
+}
+
+extension StoreKit2Client {
+    func currentVerifiedTransactionIds() async -> Set<UInt64> { [] }
 }
 
 /// iOS 16+ 原生 `StoreKit 2` 客户端（零第三方 SDK、零额外网络请求）。
@@ -144,13 +149,27 @@ struct LiveStoreKit2Client: StoreKit2Client {
         Set(transactions.filter(\.isActiveEntitlement).map(\.productId))
     }
 
-    func currentVerifiedEntitlements() async -> Set<String> {
+    static func activeEntitlementTransactionIds(from transactions: [VerifiedBuyoutTransaction]) -> Set<UInt64> {
+        Set(transactions.filter(\.isActiveEntitlement).map(\.transactionId))
+    }
+
+    private func collectCurrentVerifiedTransactions() async -> [VerifiedBuyoutTransaction] {
         var collected: [VerifiedBuyoutTransaction] = []
         for await verification in Transaction.currentEntitlements {
             guard case let .verified(transaction) = verification else { continue }
             collected.append(Self.mapTransaction(transaction))
         }
+        return collected
+    }
+
+    func currentVerifiedEntitlements() async -> Set<String> {
+        let collected = await collectCurrentVerifiedTransactions()
         return Self.activeEntitlementProductIds(from: collected)
+    }
+
+    func currentVerifiedTransactionIds() async -> Set<UInt64> {
+        let collected = await collectCurrentVerifiedTransactions()
+        return Self.activeEntitlementTransactionIds(from: collected)
     }
 
     func transactionUpdates() -> AsyncStream<VerifiedBuyoutTransaction> {

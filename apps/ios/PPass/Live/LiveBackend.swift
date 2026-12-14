@@ -332,7 +332,15 @@ final class LiveBackend: @unchecked Sendable {
             logger: logger
         )
         self.entitlementStore = entitlementStore
-        self.entitlementService = LiveEntitlementService(store: entitlementStore, logger: logger)
+        let ordersForFallback = self.orders
+        let offlineIndexForFallback = self.offlineIndex
+        self.entitlementService = LiveEntitlementService(
+            store: entitlementStore,
+            localBackupStatsProvider: {
+                BuyoutLocalBackupStatsReader.read(orders: ordersForFallback, offlineIndex: offlineIndexForFallback)
+            },
+            logger: logger
+        )
         entitlementStore.primeFromLocalLedgerIfNeeded()
         entitlementAccess.update(state: entitlementStore.state, hasCompletedStoreKitCheck: entitlementStore.hasCompletedStoreKitCheck)
         let entitlementBox = self.entitlementAccess

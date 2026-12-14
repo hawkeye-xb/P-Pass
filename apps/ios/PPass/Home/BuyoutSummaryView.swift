@@ -52,9 +52,11 @@ final class BuyoutViewModel: ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
+    private var pendingOfferCodeSnapshot: BuyoutRedemptionSnapshot?
+
     func reloadProductsIfNeeded(app: AppModel, force: Bool = false) async {
         guard !loadingProducts else { return }
-        if !force, !BuyoutProjection.hasMissingProducts(app.buyoutProducts) { return }
+        if !force, !BuyoutProjection.hasMissingProducts(app.buyoutProducts, for: app.entitlementState) { return }
         loadingProducts = true
         if force {
             errorMessage = nil
@@ -147,14 +149,31 @@ final class BuyoutViewModel: ObservableObject {
         }
     }
 
+    func prepareOfferCodeRedemption(app: AppModel) {
+        pendingOfferCodeSnapshot = BuyoutRedemptionSnapshot(
+            state: app.entitlementState,
+            verifiedTransactionIds: app.verifiedEntitlementTransactionIds
+        )
+    }
+
     @discardableResult
     func handleOfferCodeRedemption(_ result: Result<Void, any Error>, app: AppModel) -> Task<Void, Never>? {
+        let capturedBefore = pendingOfferCodeSnapshot
+        pendingOfferCodeSnapshot = nil
         switch result {
         case .success:
+            let before = capturedBefore ?? BuyoutRedemptionSnapshot(
+                state: app.entitlementState,
+                verifiedTransactionIds: app.verifiedEntitlementTransactionIds
+            )
             return Task { @MainActor [weak self, weak app] in
                 guard let self, let app else { return }
                 await app.refreshEntitlement()
-                if app.entitlementState.isUnlocked {
+                let after = BuyoutRedemptionSnapshot(
+                    state: app.entitlementState,
+                    verifiedTransactionIds: app.verifiedEntitlementTransactionIds
+                )
+                if BuyoutProjection.didOfferCodeRedemptionSucceed(before: before, after: after) {
                     self.errorMessage = nil
                     let msg = L.s("ios_buyout_purchase_unlocked_toast")
                     self.statusMessage = msg
@@ -182,14 +201,14 @@ struct BuyoutSummaryView: View {
 
     @StateObject private var viewModel = BuyoutViewModel()
     @State private var showOfferCodeRedemption = false
-    @State private var showWhyOneTimePricing = false
 
     var body: some View {
         let model = BuyoutProjection.summary(
             state: app.entitlementState,
             ledger: app.entitlementLedger,
             products: app.buyoutProducts,
-            trigger: trigger
+            trigger: trigger,
+            fallbackStats: app.buyoutFallbackBackupStats
         )
         let content = BuyoutSummaryContent(
             model: model,
@@ -198,13 +217,15 @@ struct BuyoutSummaryView: View {
             loadingProducts: viewModel.loadingProducts,
             statusMessage: viewModel.statusMessage,
             errorMessage: viewModel.errorMessage,
-            showWhyOneTimePricing: $showWhyOneTimePricing,
             onRetryVerification: { Task { await viewModel.retryEntitlementVerification(app: app) } },
             onReloadProducts: { Task { await viewModel.reloadProductsIfNeeded(app: app, force: true) } },
             onPurchase: { productId in Task { await viewModel.purchase(productId: productId, app: app) } },
             onActivateGrace: { viewModel.activateGrace(app: app) },
             onRestore: { Task { await viewModel.restorePurchases(app: app) } },
-            onRedeem: { showOfferCodeRedemption = true },
+            onRedeem: {
+                viewModel.prepareOfferCodeRedemption(app: app)
+                showOfferCodeRedemption = true
+            },
             onClose: { dismiss() }
         )
         Group {
@@ -220,12 +241,15 @@ struct BuyoutSummaryView: View {
             viewModel.handleOfferCodeRedemption(result, app: app)
         }
         .task {
-            if !app.entitlementState.isUnlocked && BuyoutProjection.hasMissingProducts(app.buyoutProducts) {
+            if app.entitlementState.isUnlocked {
+                await app.refreshBuyoutFallbackStats()
+            }
+            if BuyoutProjection.hasMissingProducts(app.buyoutProducts, for: app.entitlementState) {
                 await viewModel.reloadProductsIfNeeded(app: app)
             }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active, !app.entitlementState.isUnlocked, BuyoutProjection.hasMissingProducts(app.buyoutProducts) {
+            if phase == .active, BuyoutProjection.hasMissingProducts(app.buyoutProducts, for: app.entitlementState) {
                 Task { await viewModel.reloadProductsIfNeeded(app: app) }
             }
         }
@@ -246,7 +270,6 @@ struct BuyoutSummaryContent: View {
     let loadingProducts: Bool
     let statusMessage: String?
     let errorMessage: String?
-    @Binding var showWhyOneTimePricing: Bool
     let onRetryVerification: () -> Void
     let onReloadProducts: () -> Void
     let onPurchase: (String) -> Void
@@ -296,33 +319,41 @@ struct BuyoutSummaryContent: View {
                 .ppTinted(PPColor.waitingBg)
             }
 
-            Section {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(model.backedUpLine)
-                        .font(PPFont.cardBody)
-                        .foregroundStyle(PPColor.ink)
-                        .accessibilityIdentifier("buyoutStatsBackedUp")
-                    Text(model.freedSpaceLine)
-                        .font(PPFont.cardBody)
-                        .foregroundStyle(PPColor.ink)
-                        .accessibilityIdentifier("buyoutStatsFreedSpace")
-                    PPDivider()
-                    Text(model.zeroCloudLine)
+            if model.showsStatsCard {
+                Section {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(model.backedUpLine)
+                            .font(PPFont.cardBody)
+                            .foregroundStyle(PPColor.ink)
+                            .accessibilityIdentifier("buyoutStatsBackedUp")
+                        if let freedSpaceLine = model.freedSpaceLine {
+                            Text(freedSpaceLine)
+                                .font(PPFont.cardBody)
+                                .foregroundStyle(PPColor.ink)
+                                .accessibilityIdentifier("buyoutStatsFreedSpace")
+                        }
+                        PPDivider()
+                        Text(model.zeroCloudLine)
+                            .font(PPFont.footnote)
+                            .foregroundStyle(PPColor.ink60)
+                            .accessibilityIdentifier("buyoutStatsZeroCloud")
+                    }
+                    .padding(.vertical, 6)
+                } header: {
+                    Text(L.s("ios_buyout_stats_heading"))
                         .font(PPFont.footnote)
-                        .foregroundStyle(PPColor.ink60)
-                        .accessibilityIdentifier("buyoutStatsZeroCloud")
+                        .foregroundStyle(PPColor.ink40)
+                        .textCase(nil)
                 }
-                .padding(.vertical, 6)
-            } header: {
-                Text(L.s("ios_buyout_stats_heading"))
-                    .font(PPFont.footnote)
-                    .foregroundStyle(PPColor.ink40)
-                    .textCase(nil)
+                .ppTinted(PPUI.Surface.settingsCard)
             }
-            .ppTinted(PPUI.Surface.settingsCard)
 
-            if !model.isUnlocked {
+            if model.showsPurchaseSection {
                 purchaseSection
+            }
+
+            if !model.valueAnchors.isEmpty {
+                valueAnchorsSection
             }
 
             if model.showsOneTimeGraceButton {
@@ -369,22 +400,6 @@ struct BuyoutSummaryContent: View {
                 }
                 .disabled(busy)
                 .accessibilityIdentifier("buyoutRedeemButton")
-
-                DisclosureGroup(
-                    isExpanded: $showWhyOneTimePricing,
-                    content: {
-                        Text(L.s("ios_buyout_why_body"))
-                            .font(PPFont.footnote)
-                            .foregroundStyle(PPColor.ink60)
-                            .padding(.vertical, 4)
-                    },
-                    label: {
-                        Text(L.s("ios_buyout_why_button"))
-                            .font(PPFont.body)
-                            .foregroundStyle(PPColor.ink)
-                    }
-                )
-                .accessibilityIdentifier("buyoutWhyDisclosure")
             }
             .ppTinted(PPUI.Surface.settingsCard)
         }
@@ -441,9 +456,58 @@ struct BuyoutSummaryContent: View {
                             .accessibilityIdentifier("buyoutReloadProductsButton")
                     }
                 }
+                if let footnote = model.purchaseSectionFootnote {
+                    Text(footnote)
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink60)
+                        .accessibilityIdentifier("buyoutPurchaseFootnote")
+                }
+            }
+            .padding(.vertical, 6)
+        } header: {
+            if let header = model.purchaseSectionHeader {
+                Text(header)
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink40)
+                    .textCase(nil)
+            }
+        }
+        .ppTinted(PPUI.Surface.settingsCard)
+    }
+
+    @ViewBuilder
+    private var valueAnchorsSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 12) {
+                ForEach(model.valueAnchors) { anchor in
+                    BuyoutValueAnchorRow(anchor: anchor)
+                }
             }
             .padding(.vertical, 6)
         }
         .ppTinted(PPUI.Surface.settingsCard)
+    }
+}
+
+struct BuyoutValueAnchorRow: View {
+    let anchor: BuyoutValueAnchorModel
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: anchor.iconName)
+                .font(PPFont.subheadlineBold)
+                .foregroundStyle(PPColor.safe)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(anchor.title)
+                    .font(PPFont.subheadlineBold)
+                    .foregroundStyle(PPColor.ink)
+                Text(anchor.body)
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink60)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("buyoutValueAnchor_\(anchor.id)")
     }
 }
