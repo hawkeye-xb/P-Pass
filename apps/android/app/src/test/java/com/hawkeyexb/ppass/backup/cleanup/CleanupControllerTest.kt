@@ -347,4 +347,94 @@ class CleanupControllerTest {
 
         settleScope.cancel()
     }
+
+    @Test
+    fun `inv4 first batch system cancel with zero released stays in preview with cancelled notice and never enters done`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val session = FakeSession(now)
+        val first = candidate(1, bytes = 4_000L)
+        val second = candidate(2, bytes = 6_000L)
+        session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
+        session.verifyOutcome = VerifyOutcome.Ready(listOf(first))
+        session.releaseAfterGate = { chosen ->
+            TrashRunResult.Cancelled(
+                released = emptyList(),
+                remaining = chosen,
+                cancelledBatch = 1,
+                batchCount = 1,
+            )
+        }
+        val controller = CleanupController(session, pageScope, settlementScope = settleScope)
+
+        controller.load()
+        advanceUntilIdle()
+        controller.toggleSelection(second.mediaId)
+
+        val observed = ArrayList<CleanupUiState>()
+        val collector = pageScope.launch { controller.state.collect { observed += it } }
+        advanceUntilIdle()
+        observed.clear()
+
+        controller.startRelease()
+        advanceUntilIdle()
+
+        assertFalse("0 张被移入回收站时绝不可进入 Done 状态", observed.any { it is CleanupUiState.Done })
+        val restored = controller.state.value as CleanupUiState.Preview
+        assertTrue("应给出轻量已取消提示", restored.cancelledNotice)
+        assertFalse(restored.verifying)
+        assertEquals("取消后必须保留用户的勾选状态", setOf(first.mediaId), restored.selected)
+
+        controller.dismissCancelledNotice()
+        assertFalse((controller.state.value as CleanupUiState.Preview).cancelledNotice)
+
+        collector.cancel()
+        pageScope.cancel()
+        settleScope.cancel()
+    }
+
+    @Test
+    fun `inv4 mid-way cancel after partial release enters done with cancelledMidWay flag and zero completed fails`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
+        val session = FakeSession(now)
+        val first = candidate(1, bytes = 4_000L)
+        val second = candidate(2, bytes = 6_000L)
+        session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
+        session.verifyOutcome = VerifyOutcome.Ready(listOf(first, second))
+        session.releaseAfterGate = {
+            TrashRunResult.Cancelled(
+                released = listOf(first),
+                remaining = listOf(second),
+                cancelledBatch = 2,
+                batchCount = 2,
+            )
+        }
+        val controller = CleanupController(session, pageScope, settlementScope = settleScope)
+
+        controller.load()
+        advanceUntilIdle()
+        controller.startRelease()
+        advanceUntilIdle()
+
+        val done = controller.state.value as CleanupUiState.Done
+        assertEquals(1, done.releasedCount)
+        assertEquals(4_000L, done.releasedBytes)
+        assertEquals(1, done.cancelledRemaining)
+        assertTrue("多批中途取消必须标记 cancelledMidWay=true", done.cancelledMidWay)
+
+        // 反证：全部被删前跳过（Completed 但 released 为空）绝不进 Done(0 KB)
+        session.releaseAfterGate = { TrashRunResult.Completed(released = emptyList(), skipped = listOf(second)) }
+        controller.load()
+        advanceUntilIdle()
+        controller.startRelease()
+        advanceUntilIdle()
+        val failed = controller.state.value as CleanupUiState.Failed
+        assertEquals(CleanupFailure.NOTHING_VERIFIED, failed.failure)
+
+        pageScope.cancel()
+        settleScope.cancel()
+    }
 }

@@ -302,6 +302,7 @@ internal fun AlbumsScreen(
                         AlbumCoverTile(
                             album = album,
                             loader = loader,
+                            localMedia = localMedia,
                             onClick = { openedAlbumId = album.albumId },
                         )
                     }
@@ -324,6 +325,7 @@ internal fun AlbumsScreen(
                         AlbumCoverTile(
                             album = album,
                             loader = loader,
+                            localMedia = localMedia,
                             onClick = { openedAlbumId = album.albumId },
                         )
                     }
@@ -380,15 +382,36 @@ internal fun MyAlbumsSectionHeader(
     }
 }
 
+/** 相册封面缩略图加载：优先走 `localMedia`（查本机原图/系统缩略图与本地缓存再回退远端 `loader`），避免离线或刚连上时封面灰块。 */
+internal suspend fun loadAlbumCoverThumb(
+    coverHash: String,
+    localMedia: LocalFirstLoader<Bitmap>?,
+    loader: TimelineLoader?,
+    cacheGet: (String) -> Bitmap? = { thumbCache.get(it) },
+    cachePut: (String, Bitmap) -> Unit = { k, b -> thumbCache.put(k, b) },
+): Bitmap? {
+    val cacheKey = "$coverHash/${ThumbSize.S256.px}"
+    return resolveThumbTile(current = null, cacheKey = cacheKey, cached = cacheGet) {
+        val loaded = if (localMedia != null) {
+            val stub = AssetMeta(hash = coverHash, mediaType = "image/*")
+            runCatching { localMedia.thumb(stub, ThumbSize.S256) }.getOrNull()
+        } else {
+            runCatching { loader?.thumb(coverHash, ThumbSize.S256) }.getOrNull()
+        }
+        loaded?.also { cachePut(cacheKey, it) }
+    }
+}
+
 /** 无框圆角封面图 + 下方标题与张数副标题（空白相册按公共/来源区分展示居中占位小图标）。 */
 @Composable
 internal fun AlbumCoverTile(
     album: AlbumSummary,
     loader: TimelineLoader?,
+    localMedia: LocalFirstLoader<Bitmap>? = null,
     onClick: () -> Unit,
 ) {
     val coverHash = album.coverHash
-    val cacheKey = coverHash?.let { "$it/256" }
+    val cacheKey = coverHash?.let { "$it/${ThumbSize.S256.px}" }
     @Suppress("ProduceStateDoesNotAssignValue")
     val coverBmp by produceState<Bitmap?>(
         initialValue = cacheKey?.let { thumbCache.get(it) },
@@ -398,9 +421,11 @@ internal fun AlbumCoverTile(
             value = null
             return@produceState
         }
-        value = resolveThumbTile(current = value, cacheKey = "$coverHash/256") {
-            runCatching { loader?.thumb(coverHash, ThumbSize.S256) }.getOrNull()
-        }
+        value = value ?: loadAlbumCoverThumb(
+            coverHash = coverHash,
+            localMedia = localMedia,
+            loader = loader,
+        )
     }
     Column(
         modifier = Modifier

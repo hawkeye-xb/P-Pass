@@ -1,14 +1,14 @@
 import Foundation
 
-/// 时间保护窗口档位（默认保护最近 30 天，界面以正向释放范围展示：30 天前 / 7 天前 / 90 天前 / 全部已备份）。
+/// 时间保护窗口档位（默认保护最近 30 天，界面以正向释放范围由远及近展示：90天前 / 30天前 / 7天前 / 全部）。
 public enum CleanupProtectionWindow: Int, CaseIterable, Codable, Equatable, Sendable {
     case days7 = 7
     case days30 = 30
     case days90 = 90
     case all = 0
 
-    /// 界面默认推荐顺序：默认 30 天前排首，随后 7 天前 / 90 天前 / 全部已备份。
-    public static let displayOrder: [CleanupProtectionWindow] = [.days30, .days7, .days90, .all]
+    /// 界面分段控件顺序：90天前 / 30天前 / 7天前 / 全部（可释放范围严格单调递增，默认选中 30天前）。
+    public static let displayOrder: [CleanupProtectionWindow] = [.days90, .days30, .days7, .all]
 
     public var protectionDays: Int? {
         self == .all ? nil : rawValue

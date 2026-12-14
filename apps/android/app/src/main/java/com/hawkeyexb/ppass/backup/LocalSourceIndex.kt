@@ -6,8 +6,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.os.CancellationSignal
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Size
 import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
 import com.hawkeyexb.ppass.backup.flow.sourceVersionOf
 import com.hawkeyexb.ppass.backup.folder.FolderAccess
@@ -18,10 +20,17 @@ import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.ThumbSize
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -205,25 +214,78 @@ internal class LocalFirstLoader<T>(
         localOriginalUri(asset, isMine)
 }
 
+internal const val SYSTEM_THUMBNAIL_MAX_PX = 512
+
+internal fun shouldUseSystemThumbnail(
+    sdkInt: Int,
+    maxPx: Int,
+    isDocumentUri: Boolean,
+): Boolean = sdkInt >= 29 && maxPx in 1..SYSTEM_THUMBNAIL_MAX_PX && !isDocumentUri
+
 internal class AndroidOriginalReader(
     private val context: Context,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
+    private val isDocumentUri: (Uri) -> Boolean = { DocumentsContract.isDocumentUri(context, it) },
+    private val cancellationSignalFactory: () -> CancellationSignal = ::CancellationSignal,
+    private val systemThumbnailLoader: (Uri, Size, CancellationSignal) -> Bitmap? = { target, size, signal ->
+        @Suppress("NewApi")
+        context.contentResolver.loadThumbnail(target, size, signal)
+    },
+    private val downscaledDecoder: ((Uri, Int) -> Bitmap?)? = null,
 ) : OriginalReader<Bitmap> {
     private val resolver: ContentResolver get() = context.contentResolver
 
     override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val target = Uri.parse(uri)
-                if (!versionMatches(target, sourceVersion)) return@runCatching null
-                decodeDownscaled(target, maxPx)
-            }.getOrNull()
+            val target = runCatching { Uri.parse(uri) }.getOrNull() ?: return@withContext null
+            if (!versionMatches(target, sourceVersion)) return@withContext null
+            loadThumbnailOrDecode(target, maxPx)
         }
 
     override suspend fun thumbUnchecked(uri: String, maxPx: Int): Bitmap? =
         withContext(Dispatchers.IO) {
-            runCatching { decodeDownscaled(Uri.parse(uri), maxPx) }.getOrNull()
+            val target = runCatching { Uri.parse(uri) }.getOrNull() ?: return@withContext null
+            loadThumbnailOrDecode(target, maxPx)
         }
+
+    private suspend fun loadThumbnailOrDecode(target: Uri, maxPx: Int): Bitmap? {
+        val docUri = runCatching { isDocumentUri(target) }.getOrDefault(false)
+        if (shouldUseSystemThumbnail(sdkInt = sdkInt, maxPx = maxPx, isDocumentUri = docUri)) {
+            val signal = cancellationSignalFactory()
+            val sysBmp = runCatching {
+                runWithCancellationSignal(signal) {
+                    systemThumbnailLoader(target, Size(maxPx, maxPx), signal)
+                }
+            }.getOrNull()
+            if (sysBmp != null) return sysBmp
+            kotlin.coroutines.coroutineContext.ensureActive()
+        }
+        return runCatching {
+            downscaledDecoder?.invoke(target, maxPx) ?: decodeDownscaled(target, maxPx)
+        }.getOrNull()
+    }
+
+    private suspend fun <R> runWithCancellationSignal(
+        signal: CancellationSignal,
+        block: () -> R,
+    ): R = coroutineScope {
+        val finished = AtomicBoolean(false)
+        val watcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            suspendCancellableCoroutine<Nothing> { cont ->
+                cont.invokeOnCancellation {
+                    if (!finished.get()) {
+                        signal.cancel()
+                    }
+                }
+            }
+        }
+        try {
+            block()
+        } finally {
+            finished.set(true)
+            watcher.cancel()
+        }
+    }
 
     override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean =
         withContext(Dispatchers.IO) {

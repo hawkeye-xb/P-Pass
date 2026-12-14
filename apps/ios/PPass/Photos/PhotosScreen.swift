@@ -97,8 +97,8 @@ struct PhotosScreen: View {
                 Task { await addSelectedToSharedAlbum(album) }
             }
         }
-        .sheet(item: $cleanupMonthTarget) { target in
-            SafeCleanupSheet(scope: .month(year: target.year, month: target.month), scopeTitle: target.title)
+        .fullScreenCover(item: $cleanupMonthTarget) { target in
+            SafeCleanupFullScreenView(scope: .month(year: target.year, month: target.month), scopeTitle: target.title)
         }
     }
 
@@ -197,24 +197,22 @@ struct PhotosScreen: View {
     }
 
     private var chips: some View {
-        HStack(spacing: 8) {
-            ForEach(TimelineFilter.allCases, id: \.self) { f in
-                let on = model.filter == f
-                Button { model.filter = f } label: {
-                    Text(L.s(f.key)).font(PPFont.sans(14, .semibold, relativeTo: .subheadline))
-                        .foregroundStyle(on ? PPColor.paper : PPColor.ink60)
-                        .padding(.horizontal, 16).frame(height: 36)
-                        .background(on ? PPColor.ink : PPColor.linen, in: Capsule())
+        HStack(spacing: 12) {
+            Picker(L.s("tab_gallery"), selection: $model.filter) {
+                ForEach(TimelineFilter.allCases, id: \.self) { f in
+                    Text(L.s(f.key)).tag(f)
                 }
-                .buttonStyle(.plain)
             }
-            Spacer(minLength: 0)
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("photosFilterPicker")
+
             if !model.shown.isEmpty {
                 Button(L.s("batch_select_action")) {
                     multiSelect = multiSelect.enteringEmpty()
                 }
                 .font(PPFont.subheadline)
                 .foregroundStyle(PPColor.ink60)
+                .fixedSize()
                 .accessibilityIdentifier("photosSelectButton")
             }
         }

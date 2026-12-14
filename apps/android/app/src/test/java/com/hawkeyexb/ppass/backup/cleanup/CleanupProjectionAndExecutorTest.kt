@@ -1,7 +1,13 @@
 // #2367：L2 资格投影 O(1) 查询（供 #2370 复用）、L3 SafeCleanupExecutor 子集提交与 L4 视觉/文案投影反证（INV-3 / INV-4）。
 package com.hawkeyexb.ppass.backup.cleanup
 
+import android.graphics.Bitmap
+import androidx.compose.material3.SnackbarHostState
 import com.hawkeyexb.ppass.R
+import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.LocalFirstOriginals
+import com.hawkeyexb.ppass.backup.LocalSourceIndex
+import com.hawkeyexb.ppass.backup.OriginalReader
 import com.hawkeyexb.ppass.backup.SavedGalleryEntry
 import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
 import com.hawkeyexb.ppass.backup.order.Order
@@ -11,6 +17,14 @@ import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR
 import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR
 import com.hawkeyexb.ppass.ui.PPColor
 import com.hawkeyexb.ppass.ui.cleanupRetentionLabelRes
+import com.hawkeyexb.ppass.ui.loadAlbumCoverThumb
+import com.hawkeyexb.ppass.ui.loadCleanupCandidateThumb
+import com.hawkeyexb.ppass.ui.showCancelledNoticeThenDismiss
+import io.mockk.mockk
+import java.io.File
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -222,25 +236,235 @@ class CleanupProjectionAndExecutorTest {
     }
 
     @Test
-    fun `inv4 ui projection enforces positive range order ink primary button and label resources`() {
+    fun `inv2 ui projection enforces monotonic segmented range order ink primary button and label resources`() {
         assertEquals(
-            "释放范围展示顺序应为 30 天前 / 7 天前 / 90 天前 / 全部已备份",
+            "释放范围分段顺序应为由远及近 90天前 / 30天前 / 7天前 / 全部（可释放容量严格单调递增，默认选中 30天前）",
             listOf(
+                CleanupRetention.LAST_90,
                 CleanupRetention.LAST_30,
                 CleanupRetention.LAST_7,
-                CleanupRetention.LAST_90,
                 CleanupRetention.ALL,
             ),
             CleanupRetention.DISPLAY_ORDER,
         )
-        assertEquals(R.string.cleanup_retention_30, cleanupRetentionLabelRes(CleanupRetention.LAST_30))
+        assertEquals(CleanupRetention.LAST_30, CleanupRetention.DEFAULT)
         assertEquals(R.string.cleanup_retention_7, cleanupRetentionLabelRes(CleanupRetention.LAST_7))
+        assertEquals(R.string.cleanup_retention_30, cleanupRetentionLabelRes(CleanupRetention.LAST_30))
         assertEquals(R.string.cleanup_retention_90, cleanupRetentionLabelRes(CleanupRetention.LAST_90))
         assertEquals(R.string.cleanup_retention_all, cleanupRetentionLabelRes(CleanupRetention.ALL))
+
+        // 验证沿 DISPLAY_ORDER 切换时，可释放字节数严格单调非递减（90天前 ≤ 30天前 ≤ 7天前 ≤ 全部）
+        val pool = CleanupLocalPool(
+            eligibleCandidates = listOf(
+                CleanupCandidate(1L, 10L, "u1", hash('1'), 1_000L, "v", now - 3 * day, now - 3 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+                CleanupCandidate(2L, 10L, "u2", hash('2'), 2_000L, "v", now - 15 * day, now - 15 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+                CleanupCandidate(3L, 10L, "u3", hash('3'), 4_000L, "v", now - 45 * day, now - 45 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+                CleanupCandidate(4L, 10L, "u4", hash('4'), 8_000L, "v", now - 120 * day, now - 120 * day, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg"),
+            ),
+            capturedAtMs = now,
+        )
+        val projection = CleanupProjection(pool)
+        val bytesAlongOrder = CleanupRetention.DISPLAY_ORDER.map { retention ->
+            projection.projectBatch(retention = retention, protectFavorites = true, nowMs = now).releasableBytes
+        }
+        assertEquals(listOf(8_000L, 12_000L, 14_000L, 15_000L), bytesAlongOrder)
 
         // 主按钮必须是墨黑 PPColor.Ink，彻底移除报错红 PPColor.Act
         assertEquals(PPColor.Ink, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
         assertNotEquals(PPColor.Act, CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR)
         assertEquals(PPColor.Paper, CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR)
+    }
+
+    @Test
+    fun `inv4 cancelled notice snackbar dismisses state only after showSnackbar completes and never self-cancels on first frame`() = runTest {
+        val hostState = SnackbarHostState()
+        var dismissCount = 0
+        var showFlag = true
+        var effectJob: Job? = null
+
+        // 模拟 Compose LaunchedEffect(showCancelledNotice)：一旦 onDismiss 把 showFlag 翻回 false，
+        // 下一帧重组立刻取消该 effectJob。若在 showSnackbar 之前调用 onDismiss，Snackbar 会当场被取消并消失。
+        effectJob = launch {
+            showCancelledNoticeThenDismiss(
+                snackbarHostState = hostState,
+                message = "已取消释放",
+                onDismiss = {
+                    dismissCount += 1
+                    showFlag = false
+                    effectJob?.cancel()
+                },
+            )
+        }
+
+        advanceUntilIdle()
+        assertTrue("Snackbar 展示期间绝不可提前把 showCancelledNotice 翻回 false", showFlag)
+        assertEquals("Snackbar 尚未结束前不得提前触发 onDismissCancelledNotice", 0, dismissCount)
+        val activeSnackbar = hostState.currentSnackbarData
+        assertEquals("Snackbar 必须保持可见且文案准确", "已取消释放", activeSnackbar?.visuals?.message)
+
+        // 模拟 Snackbar 自然展示完毕 / 用户关闭
+        activeSnackbar!!.dismiss()
+        advanceUntilIdle()
+        assertFalse("Snackbar 结束后应清空 showCancelledNotice 标记", showFlag)
+        assertEquals("Snackbar 结束后应恰好触发 1 次 onDismissCancelledNotice", 1, dismissCount)
+        assertNull(hostState.currentSnackbarData)
+
+        // 取消路径：展示期间若页面退出取消协程，finally 仍必须清空状态避免下次进入重复弹提示
+        var cancelDismissCount = 0
+        val cancelHost = SnackbarHostState()
+        val cancelJob = launch {
+            showCancelledNoticeThenDismiss(
+                snackbarHostState = cancelHost,
+                message = "已取消释放",
+                onDismiss = { cancelDismissCount += 1 },
+            )
+        }
+        advanceUntilIdle()
+        assertEquals("取消前不得提前触发 onDismiss", 0, cancelDismissCount)
+        assertEquals("已取消释放", cancelHost.currentSnackbarData?.visuals?.message)
+        cancelJob.cancel()
+        advanceUntilIdle()
+        assertEquals("协程被外部取消时 finally 仍必须清理取消标记", 1, cancelDismissCount)
+        assertNull(cancelHost.currentSnackbarData)
+    }
+
+    @Test
+    fun `inv3 cleanup thumb reads candidate uri directly populates cache and skips remote loader`() = runTest {
+        val uri = "content://media/external/video/media/77"
+        val contentHash = hash('c')
+        val candidate = CleanupCandidate(
+            mediaId = 77L,
+            bucketId = 10L,
+            uri = uri,
+            contentHash = contentHash,
+            bytes = 8_192L,
+            sourceVersion = "200:8192",
+            protectAnchorMs = now - 40 * day,
+            takenAtMs = now - 40 * day,
+            isFavorite = false,
+            origin = CleanupOrigin.BACKUP_LEDGER,
+            mimeType = "video/mp4",
+        )
+        val localBmp = mockk<Bitmap>(relaxed = true)
+        val fallbackBmp = mockk<Bitmap>(relaxed = true)
+        var directUriCalls = 0
+        var lastDirectUri: String? = null
+        var lastDirectPx = 0
+        var remoteCalls = 0
+        val cache = HashMap<String, Bitmap>()
+
+        val originals = LocalFirstOriginals(
+            reader = object : OriginalReader<Bitmap> {
+                override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? = null
+                override suspend fun thumbUnchecked(uri: String, maxPx: Int): Bitmap? {
+                    directUriCalls++
+                    lastDirectUri = uri
+                    lastDirectPx = maxPx
+                    return localBmp
+                }
+                override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+            },
+            loadIndex = { LocalSourceIndex.EMPTY },
+        )
+        val localMedia = LocalFirstLoader(
+            local = originals,
+            remoteThumb = { _, _ ->
+                remoteCalls++
+                fallbackBmp
+            },
+            remoteDownload = { _, _ -> },
+        )
+
+        val got = loadCleanupCandidateThumb(
+            candidate = candidate,
+            localOriginals = originals,
+            localMedia = localMedia,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(localBmp, got)
+        assertEquals(1, directUriCalls)
+        assertEquals(uri, lastDirectUri)
+        assertEquals(256, lastDirectPx)
+        assertEquals("直读本机 URI 命中时严禁走远端网络 loader", 0, remoteCalls)
+        assertEquals("命中缩略图必须写入内存缓存", localBmp, cache["$contentHash/256"])
+
+        // 二次读取走缓存，不重复读盘
+        val cached = loadCleanupCandidateThumb(
+            candidate = candidate,
+            localOriginals = originals,
+            localMedia = localMedia,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(localBmp, cached)
+        assertEquals(1, directUriCalls)
+
+        // 反证：直读 URI 返回 null 时才兜底回退 localMedia
+        cache.clear()
+        val missOriginals = LocalFirstOriginals(
+            reader = object : OriginalReader<Bitmap> {
+                override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? = null
+                override suspend fun thumbUnchecked(uri: String, maxPx: Int): Bitmap? = null
+                override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+            },
+            loadIndex = { LocalSourceIndex.EMPTY },
+        )
+        val missMedia = LocalFirstLoader(
+            local = missOriginals,
+            remoteThumb = { _, _ ->
+                remoteCalls++
+                fallbackBmp
+            },
+            remoteDownload = { _, _ -> },
+        )
+        val fellBack = loadCleanupCandidateThumb(
+            candidate = candidate,
+            localOriginals = missOriginals,
+            localMedia = missMedia,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(fallbackBmp, fellBack)
+        assertEquals(1, remoteCalls)
+    }
+
+    @Test
+    fun `inv3 album cover prefers localMedia before remote loader and caches result`() = runTest {
+        val coverHash = hash('d')
+        val localBmp = mockk<Bitmap>(relaxed = true)
+        var remoteCalls = 0
+        val cache = HashMap<String, Bitmap>()
+        val index = LocalSourceIndex.of(
+            sequenceOf(order(id = 1L, mediaId = 88L, contentHash = coverHash, version = "100:4096")),
+        )
+        val originals = LocalFirstOriginals(
+            reader = object : OriginalReader<Bitmap> {
+                override suspend fun thumb(uri: String, sourceVersion: String, maxPx: Int): Bitmap? =
+                    if (uri.endsWith("/88") && maxPx == 256) localBmp else null
+                override suspend fun copy(uri: String, sourceVersion: String, dest: File): Boolean = false
+            },
+            loadIndex = { index },
+            resolveUri = { _, id -> "content://media/external/images/media/$id" },
+        )
+        val localMedia = LocalFirstLoader(
+            local = originals,
+            remoteThumb = { _, _ ->
+                remoteCalls++
+                null
+            },
+            remoteDownload = { _, _ -> },
+        )
+
+        val loaded = loadAlbumCoverThumb(
+            coverHash = coverHash,
+            localMedia = localMedia,
+            loader = null,
+            cacheGet = { cache[it] },
+            cachePut = { k, b -> cache[k] = b },
+        )
+        assertEquals(localBmp, loaded)
+        assertEquals("本机原图命中封面时不得回退远端请求", 0, remoteCalls)
+        assertEquals(localBmp, cache["$coverHash/256"])
     }
 }

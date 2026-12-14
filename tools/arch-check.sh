@@ -749,7 +749,7 @@ apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/HomeScreen.kt	39
 apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/IdentityGate.kt	3
 apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/Onboarding.kt	10
 apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/PairCode.kt	1
-apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt	14
+apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/PhotosScreen.kt	13
 apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/ScanScreen.kt	11
 apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/TwoTabs.kt	1
 apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/UpdateDialog.kt	3

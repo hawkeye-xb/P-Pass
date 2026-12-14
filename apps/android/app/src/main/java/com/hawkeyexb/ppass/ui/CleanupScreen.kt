@@ -3,6 +3,7 @@ package com.hawkeyexb.ppass.ui
 
 import android.app.Activity
 import android.content.Context
+import android.graphics.Bitmap
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,12 +15,12 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -37,7 +38,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,6 +51,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -77,9 +85,12 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.AppOriginalServices
+import com.hawkeyexb.ppass.backup.LocalFirstLoader
+import com.hawkeyexb.ppass.backup.LocalFirstOriginals
 import com.hawkeyexb.ppass.backup.cleanup.CleanupCandidate
 import com.hawkeyexb.ppass.backup.cleanup.CleanupController
 import com.hawkeyexb.ppass.backup.cleanup.CleanupFailure
@@ -188,7 +199,21 @@ internal fun CleanupRoute(
             onStartRelease = controller::startRelease,
             onConfirmPartial = controller::confirmPartial,
             onDismissPartial = controller::dismissPartial,
+            onDismissCancelledNotice = controller::dismissCancelledNotice,
         )
+    }
+}
+
+/** 先展示取消轻提示 Snackbar，待其自然消失或协程取消后再清空状态标记（避免 1 帧重组提前取消协程）。 */
+internal suspend fun showCancelledNoticeThenDismiss(
+    snackbarHostState: SnackbarHostState,
+    message: String,
+    onDismiss: () -> Unit,
+) {
+    try {
+        snackbarHostState.showSnackbar(message)
+    } finally {
+        onDismiss()
     }
 }
 
@@ -204,9 +229,24 @@ internal fun CleanupScreen(
     onStartRelease: () -> Unit,
     onConfirmPartial: () -> Unit,
     onDismissPartial: () -> Unit,
+    onDismissCancelledNotice: () -> Unit = {},
 ) {
+    val snackbarHostState = remember { SnackbarHostState() }
+    val cancelledMessage = stringResource(R.string.cleanup_cancelled_notice)
+    val showCancelledNotice = (state as? CleanupUiState.Preview)?.cancelledNotice == true
+    LaunchedEffect(showCancelledNotice) {
+        if (showCancelledNotice) {
+            showCancelledNoticeThenDismiss(
+                snackbarHostState = snackbarHostState,
+                message = cancelledMessage,
+                onDismiss = onDismissCancelledNotice,
+            )
+        }
+    }
+
     Scaffold(
         containerColor = PPColor.Paper,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -325,6 +365,7 @@ internal fun CleanupReviewListScreen(
     onDeselectAll: () -> Unit,
 ) {
     val context = LocalContext.current
+    val localOriginals = remember(context) { AppOriginalServices.localOriginals(context.applicationContext) }
     val localMedia = rememberLocalSourceLoader(loader, context)
     val allSelected = state.all.isNotEmpty() && state.selected.size == state.all.size
     Scaffold(
@@ -398,6 +439,7 @@ internal fun CleanupReviewListScreen(
                     CleanupThumbCell(
                         candidate = candidate,
                         selected = selected,
+                        localOriginals = localOriginals,
                         localMedia = localMedia,
                         onToggle = {
                             if (!state.verifying) {
@@ -412,14 +454,14 @@ internal fun CleanupReviewListScreen(
 }
 
 /**
- * 释放页主页（Preview 与 Empty 共用同一暖纸大数字布局，切换释放范围 0ms 原地刷新不闪屏）：
- * 1) 顶部单一大数字结论卡（1 个结论 + 1 句白话解释）；
- * 2) 正向「释放范围」筛选卡（30 天前 / 7 天前 / 90 天前 / 全部已备份 + 保护个人收藏开关）；
+ * 释放页主页（Preview 与 Empty 共用同一暖纸结论布局，切换释放范围 0ms 原地刷新不闪屏）：
+ * 1) 顶部结论卡（1 个收敛容量数字 + 1 行精简副文，绝不重复念容量）；
+ * 2) 正向「释放范围」筛选卡（Material 3 原生分段控件 90天前 / 30天前 / 7天前 / 全部 + 保护个人收藏开关）；
  * 3) 二级可点入清单行（「查看将释放的 X 张照片 ›」）；
  * 4) 克制脚注；
  * 5) 吸底固定墨黑主按钮（「释放 X MB」）。
  */
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CleanupOverview(
     retention: CleanupRetention,
@@ -448,7 +490,28 @@ private fun CleanupOverview(
                 .padding(horizontal = PPSize.PageGutter, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
-            // 1. 顶部单一大数字结论卡
+            val heroHeadline = when {
+                eligibleCount == 0 -> stringResource(R.string.cleanup_empty_title)
+                selectedCount == 0 -> stringResource(R.string.cleanup_none_selected_title)
+                else -> formattedSize
+            }
+            val heroSubtitle = when {
+                eligibleCount == 0 -> if (protectedCount > 0) {
+                    pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount)
+                } else {
+                    stringResource(R.string.cleanup_empty_hint)
+                }
+
+                selectedCount == 0 -> stringResource(R.string.cleanup_none_selected_hint)
+
+                else -> pluralStringResource(
+                    R.plurals.cleanup_hero_subtitle_n,
+                    selectedCount,
+                    selectedCount,
+                )
+            }
+
+            // 1. 顶部结论卡（有图态 / 空态 / 未勾选态主标题统一 headlineSmall + 稳高副文，消除切换抖动）
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -456,68 +519,25 @@ private fun CleanupOverview(
                     .background(PPColor.Linen)
                     .padding(20.dp)
                     .testTag("cleanup_hero_card"),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                when {
-                    eligibleCount == 0 -> {
-                        Text(
-                            text = stringResource(R.string.cleanup_empty_title),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Text(
-                            text = if (protectedCount > 0) {
-                                pluralStringResource(R.plurals.cleanup_protected_n, protectedCount, protectedCount)
-                            } else {
-                                stringResource(R.string.cleanup_hero_explanation)
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PPColor.Ink60,
-                        )
-                    }
-
-                    selectedCount == 0 -> {
-                        Text(
-                            text = stringResource(R.string.cleanup_none_selected_title),
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Text(
-                            text = stringResource(R.string.cleanup_none_selected_hint),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PPColor.Ink60,
-                        )
-                    }
-
-                    else -> {
-                        Text(
-                            text = formattedSize,
-                            style = MaterialTheme.typography.displayLarge,
-                            color = PPColor.Ink,
-                            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                        )
-                        Text(
-                            text = pluralStringResource(
-                                R.plurals.cleanup_hero_conclusion_n,
-                                selectedCount,
-                                selectedCount,
-                                formattedSize,
-                            ),
-                            style = MaterialTheme.typography.titleMedium,
-                            color = PPColor.Ink,
-                        )
-                        Text(
-                            text = stringResource(R.string.cleanup_hero_explanation),
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = PPColor.Ink60,
-                        )
-                    }
-                }
+                Text(
+                    text = heroHeadline,
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = PPColor.Ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                Text(
+                    text = heroSubtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = PPColor.Ink60,
+                    modifier = Modifier.heightIn(min = 40.dp),
+                )
             }
 
-            // 2. 正向「释放范围」筛选卡（0ms 内存切换，空态亦保持可切换）
+            // 2. 正向「释放范围」筛选卡（Material 3 原生分段控件，0ms 纯内存切换，空态亦保持可切换）
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -528,18 +548,45 @@ private fun CleanupOverview(
             ) {
                 Text(
                     text = stringResource(R.string.cleanup_retention_title),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = PPColor.Ink,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = PPColor.Ink60,
                 )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .testTag("cleanup_retention_segmented"),
                 ) {
-                    CleanupRetention.DISPLAY_ORDER.forEach { option ->
-                        PhotoFilterChip(
-                            label = stringResource(cleanupRetentionLabelRes(option)),
+                    val segmentColors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = PPColor.Ink,
+                        activeContentColor = PPColor.Paper,
+                        activeBorderColor = PPColor.BorderStrong,
+                        inactiveContainerColor = PPColor.Paper,
+                        inactiveContentColor = PPColor.Ink,
+                        inactiveBorderColor = PPColor.BorderStrong,
+                    )
+                    val options = CleanupRetention.DISPLAY_ORDER
+                    options.forEachIndexed { index, option ->
+                        SegmentedButton(
                             selected = retention == option,
                             onClick = { onRetention(option) },
+                            shape = SegmentedButtonDefaults.itemShape(index = index, count = options.size),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .heightIn(min = 44.dp)
+                                .testTag("cleanup_retention_${option.name.lowercase()}"),
+                            colors = segmentColors,
+                            icon = {},
+                            label = {
+                                Text(
+                                    text = stringResource(cleanupRetentionLabelRes(option)),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }
@@ -729,24 +776,54 @@ private fun CleanupFailed(
     }
 }
 
+/**
+ * 释放清单缩略图加载：优先直读本机 `candidate.uri` 256px 系统缩略图（含照片与视频，0 网络）并写入 `thumbCache`，
+ * 仅在失败时兜底回退 `localMedia.thumb(...)`。
+ */
+internal suspend fun loadCleanupCandidateThumb(
+    candidate: CleanupCandidate,
+    localOriginals: LocalFirstOriginals<Bitmap>,
+    localMedia: LocalFirstLoader<Bitmap>,
+    cacheGet: (String) -> Bitmap? = { thumbCache.get(it) },
+    cachePut: (String, Bitmap) -> Unit = { k, b -> thumbCache.put(k, b) },
+): Bitmap? {
+    val cacheKey = "${candidate.contentHash}/${ThumbSize.S256.px}"
+    cacheGet(cacheKey)?.let { return it }
+    val direct = runCatching {
+        localOriginals.thumbFromUri(candidate.uri, ThumbSize.S256.px)
+    }.getOrNull()
+    if (direct != null) {
+        cachePut(cacheKey, direct)
+        return direct
+    }
+    val asset = AssetMeta(
+        hash = candidate.contentHash,
+        mediaType = candidate.mimeType,
+        bytes = candidate.bytes,
+        takenAt = candidate.takenAtMs / 1000L,
+    )
+    return runCatching { localMedia.thumb(asset, ThumbSize.S256) }.getOrNull()?.also {
+        cachePut(cacheKey, it)
+    }
+}
+
 @Composable
 private fun CleanupThumbCell(
     candidate: CleanupCandidate,
     selected: Boolean,
-    localMedia: com.hawkeyexb.ppass.backup.LocalFirstLoader<android.graphics.Bitmap>,
+    localOriginals: LocalFirstOriginals<Bitmap>,
+    localMedia: LocalFirstLoader<Bitmap>,
     onToggle: () -> Unit,
 ) {
-    val cacheKey = "${candidate.contentHash}/256"
-    var bitmap by remember(candidate.contentHash) { mutableStateOf(thumbCache.get(cacheKey)) }
-    LaunchedEffect(candidate.contentHash) {
+    val cacheKey = "${candidate.contentHash}/${ThumbSize.S256.px}"
+    var bitmap by remember(candidate.contentHash, candidate.uri) { mutableStateOf(thumbCache.get(cacheKey)) }
+    LaunchedEffect(candidate.contentHash, candidate.uri) {
         if (bitmap == null) {
-            val asset = AssetMeta(
-                hash = candidate.contentHash,
-                mediaType = candidate.mimeType,
-                bytes = candidate.bytes,
-                takenAt = candidate.takenAtMs / 1000L,
+            bitmap = loadCleanupCandidateThumb(
+                candidate = candidate,
+                localOriginals = localOriginals,
+                localMedia = localMedia,
             )
-            bitmap = runCatching { localMedia.thumb(asset, ThumbSize.S256) }.getOrNull()
         }
     }
     Box(
@@ -830,45 +907,53 @@ private fun CleanupReleasing(state: CleanupUiState.Releasing) {
 
 @Composable
 private fun CleanupDone(state: CleanupUiState.Done, onClose: () -> Unit) {
+    val context = LocalContext.current
+    val formattedBytes = Formatter.formatShortFileSize(context, state.releasedBytes)
+    val isPartialCancel = state.cancelledMidWay || state.cancelledRemaining > 0
     Column(
         Modifier.fillMaxSize().padding(PPSize.PageGutter),
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        Icon(
+            imageVector = if (isPartialCancel) Icons.Outlined.Info else Icons.Filled.CheckCircle,
+            contentDescription = null,
+            tint = if (isPartialCancel) PPColor.Ink60 else PPColor.Safe,
+            modifier = Modifier
+                .size(44.dp)
+                .testTag(if (isPartialCancel) "cleanup_done_icon_partial" else "cleanup_done_icon_success"),
+        )
+        Spacer(Modifier.height(14.dp))
         Text(
-            text = stringResource(
-                R.string.cleanup_done_title,
-                Formatter.formatShortFileSize(LocalContext.current, state.releasedBytes),
-            ),
+            text = if (isPartialCancel) {
+                pluralStringResource(
+                    R.plurals.cleanup_done_partial_cancelled_title_n,
+                    state.releasedCount,
+                    state.releasedCount,
+                )
+            } else {
+                stringResource(R.string.cleanup_done_title, formattedBytes)
+            },
             style = MaterialTheme.typography.headlineSmall,
             color = PPColor.Ink,
             textAlign = TextAlign.Center,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
         Text(
-            text = pluralStringResource(
-                R.plurals.cleanup_done_body_n,
-                state.releasedCount,
-                state.releasedCount,
-            ),
+            text = if (isPartialCancel) {
+                stringResource(R.string.cleanup_done_partial_cancelled_body, formattedBytes)
+            } else {
+                pluralStringResource(
+                    R.plurals.cleanup_done_body_n,
+                    state.releasedCount,
+                    state.releasedCount,
+                )
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = PPColor.Ink60,
             textAlign = TextAlign.Center,
         )
-        if (state.cancelledRemaining > 0) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = pluralStringResource(
-                    R.plurals.cleanup_done_remaining_n,
-                    state.cancelledRemaining,
-                    state.cancelledRemaining,
-                ),
-                style = MaterialTheme.typography.bodySmall,
-                color = PPColor.Ink40,
-                textAlign = TextAlign.Center,
-            )
-        }
         if (state.skippedChanged > 0) {
             Spacer(Modifier.height(8.dp))
             Text(
@@ -883,17 +968,16 @@ private fun CleanupDone(state: CleanupUiState.Done, onClose: () -> Unit) {
             )
         }
         Spacer(Modifier.height(12.dp))
-        // 精简为单句克制清空回收站提醒，不再与正文重复。
         Text(
             text = stringResource(R.string.cleanup_done_recycle_tip),
             style = MaterialTheme.typography.bodySmall,
             color = PPColor.Ink40,
             textAlign = TextAlign.Center,
         )
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(24.dp))
         Button(
             onClick = onClose,
-            modifier = Modifier.fillMaxWidth().height(PPSize.TapMin),
+            modifier = Modifier.fillMaxWidth().height(PPSize.TapMin).testTag("cleanup_done_btn"),
             shape = RoundedCornerShape(PPSize.RadiusControl),
             colors = ButtonDefaults.buttonColors(containerColor = PPColor.Ink, contentColor = PPColor.Paper),
         ) {

@@ -182,22 +182,17 @@ struct SafeCleanupPreviewTile: View {
                 VStack {
                     HStack {
                         Spacer()
-                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                            .font(PPFont.cardTitle)
-                            .foregroundStyle(isSelected ? PPColor.ink : PPColor.ink40)
-                            .padding(4)
-                            .background(Circle().fill(PPColor.paper))
-                            .padding(5)
+                        SelectBadge(selected: isSelected)
+                            .padding(6)
                     }
                     Spacer()
                     HStack(spacing: 4) {
                         if candidate.isFavorite {
                             Image(systemName: "heart.fill")
-                                .font(PPFont.footnote)
-                                .foregroundStyle(PPColor.waiting)
+                                .font(PPFont.iconBadge)
+                                .foregroundStyle(PPColor.paper)
                                 .padding(4)
-                                .background(Circle().fill(PPColor.waitingBg))
-                                .overlay(Circle().stroke(PPColor.waiting, lineWidth: 1))
+                                .background(PPColor.surfaceDark.opacity(0.68), in: Circle())
                                 .accessibilityIdentifier("safeCleanupTileFavorite_\(candidate.localIdentifier)")
                         }
                         Spacer()
@@ -205,21 +200,20 @@ struct SafeCleanupPreviewTile: View {
                             HStack(spacing: 3) {
                                 if candidate.isLivePhoto {
                                     Image(systemName: "livephoto")
-                                        .font(PPFont.footnote)
-                                        .foregroundStyle(PPColor.ink)
+                                        .font(PPFont.iconBadge)
                                 }
                                 if !candidate.locallyAvailable {
                                     Image(systemName: "icloud")
-                                        .font(PPFont.footnote)
-                                        .foregroundStyle(PPColor.act)
+                                        .font(PPFont.iconBadge)
                                 }
                             }
-                            .padding(.horizontal, 5)
+                            .foregroundStyle(PPColor.paper)
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 3)
-                            .background(Capsule().fill(PPColor.paper))
+                            .background(PPColor.surfaceDark.opacity(0.68), in: Capsule())
                         }
                     }
-                    .padding(5)
+                    .padding(6)
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -237,6 +231,7 @@ struct SafeCleanupReviewListView: View {
     let eligible: [SafeCleanupCandidate]
     @Binding var deselectedIds: Set<String>
     let loadThumbnail: (SafeCleanupCandidate) async -> UIImage?
+    var onVisibilityChange: ((Bool) -> Void)? = nil
 
     private var selectedCandidates: [SafeCleanupCandidate] {
         eligible.filter { !deselectedIds.contains($0.localIdentifier) }
@@ -286,8 +281,11 @@ struct SafeCleanupReviewListView: View {
             .padding(.vertical, 14)
         }
         .ppScreen()
+        .ppNavBar()
         .navigationTitle(L.s("ios_cleanup_review_list_title"))
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { onVisibilityChange?(true) }
+        .onDisappear { onVisibilityChange?(false) }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -307,7 +305,7 @@ struct SafeCleanupReviewListView: View {
     }
 }
 
-/// 释放空间主预览内容（L4 薄 UI 投影：顶部单一大数字结论卡 → 正向「释放范围」筛选 → 二级清单入口 → 克制脚注 → 吸底墨黑主按钮）。
+/// 释放空间主预览内容（L4 薄 UI 投影：原生 `List(.insetGrouped)` 节奏 + 收敛结论卡 + 原生分段控件 + 原生清单入口 + 克制脚注 + 吸底主按钮）。
 struct SafeCleanupConfirmationContent: View {
     let scopeTitle: String
     let snapshot: SafeCleanupScanSnapshot
@@ -315,6 +313,7 @@ struct SafeCleanupConfirmationContent: View {
     @Binding var deselectedIds: Set<String>
     let canExecute: Bool
     let loadThumbnail: (SafeCleanupCandidate) async -> UIImage?
+    var onReviewListVisibilityChange: ((Bool) -> Void)? = nil
     let onStartCleanup: ([SafeCleanupCandidate]) -> Void
 
     private var selectedCandidates: [SafeCleanupCandidate] {
@@ -337,27 +336,62 @@ struct SafeCleanupConfirmationContent: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: PPUI.Layout.cardGap) {
-                heroConclusionCard
-                rangeFilterCard
+        List {
+            // 分组 1：顶部结论卡（单数字 + 1 行精简副文，绝不重复念容量）
+            Section {
+                heroConclusionContent
+            }
+            .ppTinted(PPUI.Surface.settingsCard)
+
+            // 分组 2：释放范围（原生分段控件置暖纸底面，清晰分界）
+            Section {
+                Picker(L.s("ios_cleanup_window_label"), selection: $options.protectionWindow) {
+                    ForEach(CleanupProtectionWindow.displayOrder, id: \.self) { window in
+                        Text(windowTitle(window)).tag(window)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                .accessibilityIdentifier("safeCleanupWindowPicker")
+                .measureCleanupFrame("windowPicker")
+            } header: {
+                Text(L.s("ios_cleanup_window_label"))
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink40)
+                    .textCase(nil)
+                    .measureCleanupFrame("rangeLabel")
+            }
+
+            // 分组 3：保护个人收藏 + 二级清单原生入口行 + Section Footer 脚注
+            Section {
+                Toggle(isOn: protectFavoritesBinding) {
+                    Text(L.s("ios_cleanup_protect_favorites_toggle"))
+                        .font(PPFont.cardBody)
+                        .foregroundStyle(PPColor.ink)
+                }
+                .tint(PPColor.safe)
+                .accessibilityIdentifier("safeCleanupProtectFavoritesToggle")
+
                 if snapshot.eligibleCount > 0 {
                     reviewListEntryRow
                 }
+            } footer: {
                 footnotesArea
             }
-            .padding(.horizontal, PPUI.Layout.photosGutter)
-            .padding(.top, PPUI.Layout.pageTop)
-            .padding(.bottom, 20)
+            .ppTinted(PPUI.Surface.settingsCard)
         }
-        .safeAreaInset(edge: .bottom) {
+        .listStyle(.insetGrouped)
+        .ppList()
+        .ppCardSpacing()
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             stickyBottomActionBar
         }
     }
 
-    /// 顶部单一大数字结论卡：1 个结论 + 1 句白话解释。
-    private var heroConclusionCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
+    /// 顶部结论卡：三态统一使用 `PPFont.title3`（24pt）与一致最小高度，确保切换范围时 0 抖动。
+    private var heroConclusionContent: some View {
+        VStack(alignment: .leading, spacing: 6) {
             if !scopeTitle.isEmpty && scopeTitle != L.s("ios_cleanup_nav_title") {
                 Text(scopeTitle)
                     .font(PPFont.footnote)
@@ -365,110 +399,60 @@ struct SafeCleanupConfirmationContent: View {
             }
             if snapshot.eligibleCount == 0 {
                 Text(L.s("ios_cleanup_empty_title"))
-                    .font(PPFont.title2)
+                    .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .measureCleanupFrame("heroHeadline")
                 Text(
                     protectedByFilterCount > 0
                         ? L.f("ios_cleanup_empty_filtered_hint", protectedByFilterCount)
-                        : L.s("ios_cleanup_hero_explanation")
+                        : L.s("ios_cleanup_empty_hint")
                 )
                 .font(PPFont.subheadline)
                 .foregroundStyle(PPColor.ink60)
                 .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                 .measureCleanupFrame("heroExplanation")
             } else if selectedCandidates.isEmpty {
                 Text(L.s("ios_cleanup_none_selected_title"))
-                    .font(PPFont.title2)
+                    .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .measureCleanupFrame("heroHeadline")
                 Text(L.s("ios_cleanup_none_selected_hint"))
                     .font(PPFont.subheadline)
                     .foregroundStyle(PPColor.ink60)
                     .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
                     .measureCleanupFrame("heroExplanation")
             } else {
                 let bytesText = SafeCleanupFormat.bytesText(selectedEstimatedBytes)
                 Text(bytesText)
-                    .font(PPFont.heroNumber)
+                    .font(PPFont.title3)
                     .foregroundStyle(PPColor.ink)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
                     .measureCleanupFrame("heroNumber")
-                Text(L.f("ios_cleanup_hero_conclusion", bytesText, selectedCandidates.count))
-                    .font(PPFont.cardTitle)
-                    .foregroundStyle(PPColor.ink)
-                    .measureCleanupFrame("heroConclusion")
-                Text(L.s("ios_cleanup_hero_explanation"))
+                Text(L.f("ios_cleanup_hero_subtitle", selectedCandidates.count))
                     .font(PPFont.subheadline)
                     .foregroundStyle(PPColor.ink60)
                     .fixedSize(horizontal: false, vertical: true)
-                    .measureCleanupFrame("heroExplanation")
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .topLeading)
+                    .measureCleanupFrame("heroSubtitle")
             }
         }
+        .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(PPUI.Layout.photosGutter)
-        .background(
-            RoundedRectangle(cornerRadius: PPRadius.card, style: .continuous)
-                .fill(PPColor.linen)
-        )
+        .measureCleanupFrame("heroCard")
         .accessibilityIdentifier("safeCleanupHeroCard")
     }
 
-    /// 正向「释放范围」筛选卡（30 天前 / 7 天前 / 90 天前 / 全部已备份 + 保护个人收藏开关，0ms 纯内存切换）。
-    private var rangeFilterCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(L.s("ios_cleanup_window_label"))
-                .font(PPFont.cardTitle)
-                .foregroundStyle(PPColor.ink)
-                .measureCleanupFrame("rangeLabel")
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(CleanupProtectionWindow.displayOrder, id: \.self) { window in
-                        let selected = options.protectionWindow == window
-                        let title = windowTitle(window)
-                        Button {
-                            options.protectionWindow = window
-                        } label: {
-                            Text(title)
-                                .font(PPFont.subheadline)
-                                .foregroundStyle(selected ? PPColor.paper : PPColor.ink)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(
-                                    Capsule().fill(selected ? PPColor.ink : PPColor.paper)
-                                )
-                                .overlay(
-                                    Capsule().stroke(selected ? PPColor.ink : PPColor.borderStrong, lineWidth: 1)
-                                )
-                                .measureCleanupFrame("window_\(window.rawValue)")
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("safeCleanupWindow_\(window.rawValue)")
-                    }
-                }
-            }
-
-            Rectangle()
-                .fill(PPColor.divider)
-                .frame(height: 1)
-
-            Toggle(isOn: protectFavoritesBinding) {
-                Text(L.s("ios_cleanup_protect_favorites_toggle"))
-                    .font(PPFont.cardBody)
-                    .foregroundStyle(PPColor.ink)
-            }
-            .tint(PPColor.ink)
-            .accessibilityIdentifier("safeCleanupProtectFavoritesToggle")
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(PPUI.Layout.photosGutter)
-        .background(
-            RoundedRectangle(cornerRadius: PPRadius.card, style: .continuous)
-                .fill(PPColor.linen)
-        )
-    }
-
-    /// 二级可点入清单入口行（「查看将释放的 X 张照片 ›」）。
+    /// 二级可点入清单原生入口行（`NavigationLink` 自带系统右箭头）。
     private var reviewListEntryRow: some View {
         let eligible = snapshot.filterResult.eligible
         let entryText = selectedCandidates.count == eligible.count
@@ -478,32 +462,19 @@ struct SafeCleanupConfirmationContent: View {
             SafeCleanupReviewListView(
                 eligible: eligible,
                 deselectedIds: $deselectedIds,
-                loadThumbnail: loadThumbnail
+                loadThumbnail: loadThumbnail,
+                onVisibilityChange: onReviewListVisibilityChange
             )
         } label: {
-            HStack(spacing: 12) {
-                Text(entryText)
-                    .font(PPFont.cardBody)
-                    .foregroundStyle(PPColor.ink)
-                    .measureCleanupFrame("reviewListEntry")
-                Spacer(minLength: 8)
-                Image(systemName: "chevron.right")
-                    .font(PPFont.footnote)
-                    .foregroundStyle(PPColor.ink40)
-            }
-            .frame(maxWidth: .infinity, minHeight: PPUI.Layout.rowMinHeight, alignment: .leading)
-            .padding(.horizontal, PPUI.Layout.photosGutter)
-            .background(
-                RoundedRectangle(cornerRadius: PPRadius.card, style: .continuous)
-                    .fill(PPColor.linen)
-            )
-            .contentShape(Rectangle())
+            Text(entryText)
+                .font(PPFont.cardBody)
+                .foregroundStyle(PPColor.ink)
+                .measureCleanupFrame("reviewListEntry")
         }
-        .buttonStyle(.plain)
         .accessibilityIdentifier("safeCleanupReviewListEntry")
     }
 
-    /// 克制脚注区（无巨型彩色/绿色描边警示框）。
+    /// Section Footer 脚注区（简洁克制）。
     private var footnotesArea: some View {
         VStack(alignment: .leading, spacing: 6) {
             SafeCleanupFootnote()
@@ -521,7 +492,7 @@ struct SafeCleanupConfirmationContent: View {
                     .measureCleanupFrame("folderSummary")
             }
         }
-        .padding(.horizontal, 4)
+        .padding(.top, 4)
     }
 
     /// 底部吸底固定墨黑主按钮（直接标明可释放容量）。
@@ -532,9 +503,7 @@ struct SafeCleanupConfirmationContent: View {
             ? L.f("ios_cleanup_confirm_action", SafeCleanupFormat.bytesText(selectedEstimatedBytes))
             : L.s("ios_cleanup_empty_title")
         return VStack(spacing: 0) {
-            Rectangle()
-                .fill(PPColor.divider)
-                .frame(height: 1)
+            PPDivider()
             PPButton(
                 title: title,
                 kind: .main,
@@ -544,10 +513,9 @@ struct SafeCleanupConfirmationContent: View {
             }
             .accessibilityIdentifier("safeCleanupPrimaryActionButton")
             .padding(.horizontal, PPUI.Layout.photosGutter)
-            .padding(.top, 12)
-            .padding(.bottom, 12)
+            .padding(.vertical, 12)
         }
-        .background(PPColor.paper)
+        .background(PPColor.paper.ignoresSafeArea(edges: .bottom))
     }
 
     private func windowTitle(_ window: CleanupProtectionWindow) -> String {
@@ -560,71 +528,76 @@ struct SafeCleanupConfirmationContent: View {
     }
 }
 
-/// 结果页纯展示主体（绿色仅用于已完成图标，提示收敛为单条克制脚注）。
+/// 结果页纯展示主体（仅 `deletedCount > 0` 进入：居中清爽构图；中途取消用中性图标，绝不打绿勾装全部成功）。
 struct SafeCleanupResultContent: View {
     let result: SafeCleanupExecutionResult
     let onDone: () -> Void
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: PPUI.Layout.cardGap) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Image(systemName: result.cancelledMidWay ? "checkmark.circle" : "checkmark.circle.fill")
-                        .font(PPFont.cardTitle)
-                        .foregroundStyle(PPColor.safe)
-                    let titleText = result.cancelledMidWay
-                        ? L.s("ios_cleanup_result_partial_cancelled_title")
-                        : L.s("ios_cleanup_result_title")
-                    let summaryText = L.f(
-                        "ios_cleanup_result_summary",
-                        result.deletedCount,
-                        SafeCleanupFormat.bytesText(result.freedBytes)
-                    )
-                    Text(titleText)
-                        .font(PPFont.title3)
-                        .foregroundStyle(PPColor.ink)
-                        .measureCleanupFrame("resultTitle")
-                    Text(summaryText)
-                        .font(PPFont.cardBody)
-                        .foregroundStyle(PPColor.ink60)
-                        .measureCleanupFrame("resultSummary")
-                    if result.cancelledMidWay {
-                        Text(
-                            L.f(
-                                "ios_cleanup_result_cancelled_note",
-                                result.committedBatches,
-                                result.totalBatches
-                            )
-                        )
+        VStack(spacing: 0) {
+            Spacer(minLength: 24)
+
+            VStack(spacing: 12) {
+                Image(systemName: result.cancelledMidWay ? "info.circle" : "checkmark.circle.fill")
+                    .font(PPFont.largeTitle)
+                    .foregroundStyle(result.cancelledMidWay ? PPColor.ink60 : PPColor.safe)
+                    .accessibilityHidden(true)
+
+                let bytesText = SafeCleanupFormat.bytesText(result.freedBytes)
+                let titleText = result.cancelledMidWay
+                    ? L.f("ios_cleanup_result_partial_cancelled_title", result.deletedCount)
+                    : L.f("ios_cleanup_result_title", bytesText)
+                let summaryText = result.cancelledMidWay
+                    ? L.f("ios_cleanup_result_partial_cancelled_summary", bytesText)
+                    : L.f("ios_cleanup_result_summary", result.deletedCount)
+
+                Text(titleText)
+                    .font(PPFont.title3)
+                    .foregroundStyle(PPColor.ink)
+                    .multilineTextAlignment(.center)
+                    .measureCleanupFrame("resultTitle")
+
+                Text(summaryText)
+                    .font(PPFont.subheadline)
+                    .foregroundStyle(PPColor.ink60)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .measureCleanupFrame("resultSummary")
+
+                let totalSkipped = result.skippedMissingCount + result.skippedCannotDeleteCount
+                if totalSkipped > 0 {
+                    Text(L.f("ios_cleanup_result_skipped_note", totalSkipped))
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.ink40)
+                        .multilineTextAlignment(.center)
+                }
+                if result.skippedVersionChangedCount > 0 {
+                    Text(L.f("ios_cleanup_result_version_changed_note", result.skippedVersionChangedCount))
                         .font(PPFont.footnote)
                         .foregroundStyle(PPColor.waiting)
-                    }
-                    let totalSkipped = result.skippedMissingCount + result.skippedCannotDeleteCount
-                    if totalSkipped > 0 {
-                        Text(L.f("ios_cleanup_result_skipped_note", totalSkipped))
-                            .font(PPFont.footnote)
-                            .foregroundStyle(PPColor.ink40)
-                    }
-                    if result.skippedVersionChangedCount > 0 {
-                        Text(L.f("ios_cleanup_result_version_changed_note", result.skippedVersionChangedCount))
-                            .font(PPFont.footnote)
-                            .foregroundStyle(PPColor.waiting)
-                    }
+                        .multilineTextAlignment(.center)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(PPUI.Layout.photosGutter)
-                .background(RoundedRectangle(cornerRadius: PPRadius.card, style: .continuous).fill(PPColor.linen))
 
-                SafeCleanupFootnote()
-                    .padding(.horizontal, 4)
-
-                PPButton(title: L.s("ios_cleanup_done_button")) {
-                    onDone()
-                }
+                Text(L.s("ios_cleanup_footnote_summary"))
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink40)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
+                    .measureCleanupFrame("cleanupFootnote")
             }
             .padding(.horizontal, PPUI.Layout.photosGutter)
-            .padding(.vertical, 14)
+
+            Spacer(minLength: 24)
+
+            PPButton(title: L.s("ios_cleanup_done_button")) {
+                onDone()
+            }
+            .accessibilityIdentifier("safeCleanupDoneButton")
+            .padding(.horizontal, PPUI.Layout.photosGutter)
+            .padding(.bottom, 16)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -734,6 +707,7 @@ final class SafeCleanupSheetModel: ObservableObject {
     @Published var pendingPartialPlan: SafeCleanupVerifiedPlan?
     @Published var showCloudConfirm = false
     @Published var showPartialConfirm = false
+    @Published var toastMessage: String?
 
     private let service: any SafeCleanupService
     private let scope: SafeCleanupScope
@@ -943,11 +917,29 @@ final class SafeCleanupSheetModel: ObservableObject {
                 }
             }
             if result.deletedCount > 0 {
-                projection = projection?.removing(localIdentifiers: Set(plan.verifiedCandidates.map(\.localIdentifier)))
+                if !result.cancelledMidWay {
+                    projection = projection?.removing(localIdentifiers: Set(plan.verifiedCandidates.map(\.localIdentifier)))
+                }
+                onSummaryInvalidated()
+                guard !Task.isCancelled else { return }
+                stage = .result(result)
+            } else {
+                onSummaryInvalidated()
+                guard !Task.isCancelled else { return }
+                if result.cancelledMidWay {
+                    // 用户在第 1 批系统弹窗点取消/拒绝（0 张被删）：直接留在确认页，保留勾选态，绝不进绿勾结果页
+                    if let fallback = lastFallbackSnapshot {
+                        stage = .preview(fallback)
+                    } else if let projection {
+                        stage = .preview(SafeCleanupScanSnapshot.project(from: projection, scope: scope, options: options))
+                    }
+                    toastMessage = L.s("ios_cleanup_cancelled_toast")
+                } else if result.skippedVersionChangedCount > 0 {
+                    stage = .failed(L.f("ios_cleanup_result_version_changed_note", result.skippedVersionChangedCount), nil)
+                } else {
+                    stage = .failed(L.f("ios_cleanup_error_nothing_verified", plan.verifiedCandidates.count), nil)
+                }
             }
-            onSummaryInvalidated()
-            guard !Task.isCancelled else { return }
-            stage = .result(result)
         } catch EntitlementGateError.readOnlyBlocked {
             onSummaryInvalidated()
             guard !Task.isCancelled else { return }
@@ -995,25 +987,32 @@ final class SafeCleanupSheetModel: ObservableObject {
     }
 }
 
-/// 手机端安全释放空间独立交互 sheet（L0–L4 分层：进页一次批读，切筛选 0ms 纯内存投影，最终提交才走 L3 实盘核验与系统回收站）。
-struct SafeCleanupSheet: View {
+/// 手机端安全释放空间标准二级页（直接在已有 `NavigationStack` 内 push 使用，绝不嵌套双 `NavigationStack`）。
+struct SafeCleanupScreen: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject var app: AppModel
 
     let scope: SafeCleanupScope
     let scopeTitle: String
+    var showsCloseButton: Bool = false
+    var onDismissOverride: (() -> Void)? = nil
 
     @State private var model: SafeCleanupSheetModel?
 
     var body: some View {
         Group {
             if let model {
-                SafeCleanupSheetBody(
+                SafeCleanupScreenBody(
                     model: model,
                     scopeTitle: scopeTitle,
+                    showsCloseButton: showsCloseButton,
                     onDismiss: {
                         model.cancelActiveWork()
-                        dismiss()
+                        if let onDismissOverride {
+                            onDismissOverride()
+                        } else {
+                            dismiss()
+                        }
                     }
                 )
             } else {
@@ -1027,6 +1026,9 @@ struct SafeCleanupSheet: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ppScreen()
+                .ppNavBar()
+                .navigationTitle(L.s("ios_cleanup_nav_title"))
+                .navigationBarTitleDisplayMode(.inline)
             }
         }
         .onAppear {
@@ -1041,144 +1043,174 @@ struct SafeCleanupSheet: View {
     }
 }
 
-private struct SafeCleanupSheetBody: View {
-    @EnvironmentObject var app: AppModel
-    @ObservedObject var model: SafeCleanupSheetModel
+/// 供 `.fullScreenCover` 独立全屏展示的包装（自带唯一外层 `NavigationStack` 与顶栏关闭按钮）。
+struct SafeCleanupFullScreenView: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let scope: SafeCleanupScope
     let scopeTitle: String
-    let onDismiss: () -> Void
 
     var body: some View {
         NavigationStack {
-            Group {
-                switch model.stage {
-                case .loading:
-                    loadingView(status: L.s("ios_cleanup_scanning"), subtitle: nil)
-                case .photoAccessRequired:
-                    photoAccessView
-                case .preview(let snapshot):
-                    SafeCleanupConfirmationContent(
-                        scopeTitle: scopeTitle,
-                        snapshot: snapshot,
-                        options: Binding(
-                            get: { model.options },
-                            set: { model.applyOptions($0) }
-                        ),
-                        deselectedIds: $model.deselectedIds,
-                        canExecute: app.safeCleanupEntryState != .disabledUpgradeDesktop,
-                        loadThumbnail: { candidate in
-                            await app.backend.safeCleanup.thumbnail(for: candidate, targetPx: 220)
-                        }
-                    ) { selectedCandidates in
-                        model.beginSubmission(
-                            candidates: selectedCandidates,
-                            fallbackSnapshot: snapshot,
-                            onEntitlementBlocked: {
-                                onDismiss()
-                                app.presentBuyout(trigger: .expiredGate)
-                            },
-                            onRoleForbidden: { app.refresh() },
-                            onSummaryInvalidated: { app.refreshSafeCleanupSummary() },
-                            onPartialFailure: { completed in
-                                app.scheduleCleanupReviewIfEligible(for: completed, hadError: true)
-                            }
-                        )
+            SafeCleanupScreen(
+                scope: scope,
+                scopeTitle: scopeTitle,
+                showsCloseButton: true,
+                onDismissOverride: { dismiss() }
+            )
+        }
+    }
+}
+
+private struct SafeCleanupScreenBody: View {
+    @EnvironmentObject var app: AppModel
+    @ObservedObject var model: SafeCleanupSheetModel
+    let scopeTitle: String
+    let showsCloseButton: Bool
+    let onDismiss: () -> Void
+
+    @State private var isReviewListVisible = false
+
+    var body: some View {
+        Group {
+            switch model.stage {
+            case .loading:
+                loadingView(status: L.s("ios_cleanup_scanning"), subtitle: nil)
+            case .photoAccessRequired:
+                photoAccessView
+            case .preview(let snapshot):
+                SafeCleanupConfirmationContent(
+                    scopeTitle: scopeTitle,
+                    snapshot: snapshot,
+                    options: Binding(
+                        get: { model.options },
+                        set: { model.applyOptions($0) }
+                    ),
+                    deselectedIds: $model.deselectedIds,
+                    canExecute: app.safeCleanupEntryState != .disabledUpgradeDesktop,
+                    loadThumbnail: { candidate in
+                        await app.backend.safeCleanup.thumbnail(for: candidate, targetPx: 220)
+                    },
+                    onReviewListVisibilityChange: { visible in
+                        isReviewListVisible = visible
                     }
-                case .verifying:
-                    loadingView(status: L.s("ios_cleanup_verifying_status"), subtitle: nil)
-                case .deleting(let progress):
-                    loadingView(
-                        status: L.s("ios_cleanup_deleting_status"),
-                        subtitle: L.f("ios_cleanup_batch_progress", progress.currentBatch, progress.totalBatches)
-                    )
-                case .result(let result):
-                    SafeCleanupResultContent(result: result) {
-                        onDismiss()
-                    }
-                    .onAppear {
-                        app.scheduleCleanupReviewIfEligible(for: result, hadError: false)
-                        app.refreshSafeCleanupSummary()
-                    }
-                case .failed(let message, let partialCompleted):
-                    SafeCleanupErrorContent(
-                        message: message,
-                        partialCompleted: partialCompleted,
-                        onRetry: {
-                            app.backend.safeCleanup.invalidatePool()
-                            model.startTrackedTask { await model.reloadPool() }
-                        },
-                        onClose: {
+                ) { selectedCandidates in
+                    model.beginSubmission(
+                        candidates: selectedCandidates,
+                        fallbackSnapshot: snapshot,
+                        onEntitlementBlocked: {
                             onDismiss()
+                            app.presentBuyout(trigger: .expiredGate)
+                        },
+                        onRoleForbidden: { app.refresh() },
+                        onSummaryInvalidated: { app.refreshSafeCleanupSummary() },
+                        onPartialFailure: { completed in
+                            app.scheduleCleanupReviewIfEligible(for: completed, hadError: true)
                         }
                     )
                 }
+            case .verifying:
+                loadingView(status: L.s("ios_cleanup_verifying_status"), subtitle: nil)
+            case .deleting(let progress):
+                loadingView(
+                    status: L.s("ios_cleanup_deleting_status"),
+                    subtitle: L.f("ios_cleanup_batch_progress", progress.currentBatch, progress.totalBatches)
+                )
+            case .result(let result):
+                SafeCleanupResultContent(result: result) {
+                    onDismiss()
+                }
+                .onAppear {
+                    app.scheduleCleanupReviewIfEligible(for: result, hadError: false)
+                    app.refreshSafeCleanupSummary()
+                }
+            case .failed(let message, let partialCompleted):
+                SafeCleanupErrorContent(
+                    message: message,
+                    partialCompleted: partialCompleted,
+                    onRetry: {
+                        app.backend.safeCleanup.invalidatePool()
+                        model.startTrackedTask { await model.reloadPool() }
+                    },
+                    onClose: {
+                        onDismiss()
+                    }
+                )
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .ppScreen()
-            .navigationTitle(L.s("ios_cleanup_nav_title"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ppScreen()
+        .ppNavBar()
+        .ppToast($model.toastMessage)
+        .navigationTitle(L.s("ios_cleanup_nav_title"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if showsCloseButton {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L.s("ios_cleanup_close_button")) {
                         onDismiss()
                     }
                     .foregroundStyle(PPColor.ink)
-                }
-            }
-            .alert(
-                model.pendingCloudConfirm.map { L.f("ios_cleanup_icloud_confirm_title", $0.cloudCount) } ?? "",
-                isPresented: $model.showCloudConfirm
-            ) {
-                Button(L.s("ios_cleanup_icloud_confirm_continue"), role: .destructive) {
-                    model.confirmCloudAndSubmit(
-                        onEntitlementBlocked: {
-                            onDismiss()
-                            app.presentBuyout(trigger: .expiredGate)
-                        },
-                        onRoleForbidden: { app.refresh() },
-                        onSummaryInvalidated: { app.refreshSafeCleanupSummary() },
-                        onPartialFailure: { completed in
-                            app.scheduleCleanupReviewIfEligible(for: completed, hadError: true)
-                        }
-                    )
-                }
-                Button(L.s("ios_cleanup_cancel_button"), role: .cancel) {
-                    model.cancelCloudConfirm()
-                }
-            } message: {
-                Text(L.s("ios_cleanup_icloud_confirm_body"))
-            }
-            .alert(L.s("ios_cleanup_partial_confirm_title"), isPresented: $model.showPartialConfirm) {
-                Button(L.s("ios_cleanup_partial_continue"), role: .destructive) {
-                    model.confirmPartialPlan(
-                        onEntitlementBlocked: {
-                            onDismiss()
-                            app.presentBuyout(trigger: .expiredGate)
-                        },
-                        onRoleForbidden: { app.refresh() },
-                        onSummaryInvalidated: { app.refreshSafeCleanupSummary() },
-                        onPartialFailure: { completed in
-                            app.scheduleCleanupReviewIfEligible(for: completed, hadError: true)
-                        }
-                    )
-                }
-                Button(L.s("ios_cleanup_cancel_button"), role: .cancel) {
-                    model.cancelPartialPlan()
-                }
-            } message: {
-                if let plan = model.pendingPartialPlan {
-                    Text(
-                        L.f(
-                            "ios_cleanup_partial_confirm_body",
-                            plan.skippedMissingCount,
-                            plan.verifiedCandidates.count,
-                            SafeCleanupFormat.bytesText(plan.totalEstimatedBytes)
-                        )
-                    )
+                    .accessibilityIdentifier("safeCleanupCloseButton")
                 }
             }
         }
+        .alert(
+            model.pendingCloudConfirm.map { L.f("ios_cleanup_icloud_confirm_title", $0.cloudCount) } ?? "",
+            isPresented: $model.showCloudConfirm
+        ) {
+            Button(L.s("ios_cleanup_icloud_confirm_continue"), role: .destructive) {
+                model.confirmCloudAndSubmit(
+                    onEntitlementBlocked: {
+                        onDismiss()
+                        app.presentBuyout(trigger: .expiredGate)
+                    },
+                    onRoleForbidden: { app.refresh() },
+                    onSummaryInvalidated: { app.refreshSafeCleanupSummary() },
+                    onPartialFailure: { completed in
+                        app.scheduleCleanupReviewIfEligible(for: completed, hadError: true)
+                    }
+                )
+            }
+            Button(L.s("ios_cleanup_cancel_button"), role: .cancel) {
+                model.cancelCloudConfirm()
+            }
+        } message: {
+            Text(L.s("ios_cleanup_icloud_confirm_body"))
+        }
+        .alert(L.s("ios_cleanup_partial_confirm_title"), isPresented: $model.showPartialConfirm) {
+            Button(L.s("ios_cleanup_partial_continue"), role: .destructive) {
+                model.confirmPartialPlan(
+                    onEntitlementBlocked: {
+                        onDismiss()
+                        app.presentBuyout(trigger: .expiredGate)
+                    },
+                    onRoleForbidden: { app.refresh() },
+                    onSummaryInvalidated: { app.refreshSafeCleanupSummary() },
+                    onPartialFailure: { completed in
+                        app.scheduleCleanupReviewIfEligible(for: completed, hadError: true)
+                    }
+                )
+            }
+            Button(L.s("ios_cleanup_cancel_button"), role: .cancel) {
+                model.cancelPartialPlan()
+            }
+        } message: {
+            if let plan = model.pendingPartialPlan {
+                Text(
+                    L.f(
+                        "ios_cleanup_partial_confirm_body",
+                        plan.skippedMissingCount,
+                        plan.verifiedCandidates.count,
+                        SafeCleanupFormat.bytesText(plan.totalEstimatedBytes)
+                    )
+                )
+            }
+        }
         .onDisappear {
-            model.cancelActiveWork()
+            if !isReviewListVisible {
+                model.cancelActiveWork()
+            }
         }
     }
 

@@ -19,12 +19,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -51,6 +51,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -88,6 +91,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -445,7 +450,7 @@ internal fun photosTimelineChrome(
         )
     }
 
-@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PhotosScreen(
     holder: TimelineSubscriptionHolder,
@@ -657,19 +662,48 @@ internal fun PhotosScreen(
                     )
                 }
             } else {
-                FlowRow(
-                    modifier = Modifier.weight(1f).zIndex(1f),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                SingleChoiceSegmentedButtonRow(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(IntrinsicSize.Min)
+                        .zIndex(1f)
+                        .testTag("photos_filter_segmented"),
                 ) {
-                    PhotoFilterChip(stringResource(R.string.chip_all), filter == TimelineFilter.All) {
-                        filter = TimelineFilter.All
-                    }
-                    PhotoFilterChip(stringResource(R.string.chip_local), filter == TimelineFilter.LocalOnly) {
-                        filter = TimelineFilter.LocalOnly
-                    }
-                    PhotoFilterChip(stringResource(R.string.chip_family), filter == TimelineFilter.Family) {
-                        filter = TimelineFilter.Family
+                    val segmentColors = SegmentedButtonDefaults.colors(
+                        activeContainerColor = PPColor.Ink,
+                        activeContentColor = PPColor.Paper,
+                        activeBorderColor = PPColor.BorderStrong,
+                        inactiveContainerColor = PPColor.Paper,
+                        inactiveContentColor = PPColor.Ink,
+                        inactiveBorderColor = PPColor.BorderStrong,
+                    )
+                    val filters = listOf(
+                        TimelineFilter.All to R.string.chip_all,
+                        TimelineFilter.LocalOnly to R.string.chip_local,
+                        TimelineFilter.Family to R.string.chip_family,
+                    )
+                    filters.forEachIndexed { index, (item, labelRes) ->
+                        SegmentedButton(
+                            selected = filter == item,
+                            onClick = { filter = item },
+                            shape = SegmentedButtonDefaults.itemShape(index = index, count = filters.size),
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .heightIn(min = 40.dp)
+                                .testTag("photos_filter_${item.name.lowercase()}"),
+                            colors = segmentColors,
+                            icon = {},
+                            label = {
+                                Text(
+                                    text = stringResource(labelRes),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
                     }
                 }
                 if (shown.isNotEmpty()) {
@@ -1781,29 +1815,6 @@ internal fun ViewerAction(
             color = LocalContentColor.current,
         )
     }
-}
-
-@Composable
-internal fun PhotoFilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
-    androidx.compose.material3.FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = {
-            Text(
-                label, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                color = if (selected) PPColor.Paper else PPColor.Ink60,
-            )
-        },
-        shape = RoundedCornerShape(999.dp),
-        colors = androidx.compose.material3.FilterChipDefaults.filterChipColors(
-            containerColor = PPColor.Linen,
-            selectedContainerColor = PPColor.Ink,
-            labelColor = PPColor.Ink60,
-            selectedLabelColor = PPColor.Paper,
-        ),
-        border = null,
-        modifier = Modifier.heightIn(min = 36.dp),
-    )
 }
 
 internal enum class PhotosGuide(val logName: String) {

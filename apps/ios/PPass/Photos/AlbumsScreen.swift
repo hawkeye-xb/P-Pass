@@ -98,9 +98,14 @@ final class AlbumsModel: ObservableObject {
 
 /// 独立「相册」一级页：无框圆角封面网格，分区展示「公共相册」与「我的相册」。
 struct AlbumsScreen: View {
+    enum Route: Hashable {
+        case detail(AlbumSummaryV2)
+        case cleanup(albumId: String, title: String)
+    }
+
     @EnvironmentObject var app: AppModel
     @StateObject private var model = AlbumsModel()
-    @State private var path: [AlbumSummaryV2] = []
+    @State private var path: [Route] = []
     @State private var showCreateAlert = false
     @State private var newAlbumName = ""
     @State private var toast: String?
@@ -145,11 +150,23 @@ struct AlbumsScreen: View {
                     .accessibilityIdentifier("albumsCreateButton")
                 }
             }
-            .navigationDestination(for: AlbumSummaryV2.self) { album in
-                AlbumDetailScreen(
-                    initialAlbum: album,
-                    albumsModel: model
-                )
+            .navigationDestination(for: Route.self) { route in
+                switch route {
+                case .detail(let album):
+                    AlbumDetailScreen(
+                        initialAlbum: album,
+                        albumsModel: model,
+                        onOpenCleanup: { albumId, title in
+                            path.append(.cleanup(albumId: albumId, title: title))
+                        }
+                    )
+                case .cleanup(let albumId, let title):
+                    SafeCleanupScreen(
+                        scope: .album(id: albumId),
+                        scopeTitle: title
+                    )
+                    .toolbar(.hidden, for: .tabBar)
+                }
             }
             .alert(L.s("albums_create_title"), isPresented: $showCreateAlert) {
                 TextField(L.s("albums_name_placeholder"), text: $newAlbumName)
@@ -218,7 +235,7 @@ struct AlbumsScreen: View {
             } else {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 16) {
                     ForEach(albums) { album in
-                        Button { path.append(album) } label: {
+                        Button { path.append(.detail(album)) } label: {
                             AlbumCoverTile(album: album, timeline: app.backend.timeline)
                         }
                         .buttonStyle(.plain)
@@ -311,6 +328,7 @@ struct AlbumDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
     let initialAlbum: AlbumSummaryV2
     @ObservedObject var albumsModel: AlbumsModel
+    var onOpenCleanup: ((String, String) -> Void)? = nil
 
     @State private var album: AlbumSummaryV2
     @State private var entries: [AlbumEntry] = []
@@ -325,12 +343,16 @@ struct AlbumDetailScreen: View {
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var showDeleteConfirm = false
-    @State private var showCleanupSheet = false
     @State private var toast: String?
 
-    init(initialAlbum: AlbumSummaryV2, albumsModel: AlbumsModel) {
+    init(
+        initialAlbum: AlbumSummaryV2,
+        albumsModel: AlbumsModel,
+        onOpenCleanup: ((String, String) -> Void)? = nil
+    ) {
         self.initialAlbum = initialAlbum
         self.albumsModel = albumsModel
+        self.onOpenCleanup = onOpenCleanup
         _album = State(initialValue: initialAlbum)
     }
 
@@ -375,7 +397,7 @@ struct AlbumDetailScreen: View {
                     entryState: entryState,
                     onTapCleanup: {
                         if app.requireWriteOrPresentBuyout() {
-                            showCleanupSheet = true
+                            onOpenCleanup?(app.resolvedSourceAlbumId(for: album), album.name)
                         }
                     },
                     onRetryCapability: {
@@ -476,12 +498,6 @@ struct AlbumDetailScreen: View {
                 }
             }
             Button(L.s("batch_cancel_action"), role: .cancel) {}
-        }
-        .sheet(isPresented: $showCleanupSheet) {
-            SafeCleanupSheet(
-                scope: .album(id: app.resolvedSourceAlbumId(for: album)),
-                scopeTitle: album.name
-            )
         }
         .alert(L.f("albums_delete_confirm_title", album.name), isPresented: $showDeleteConfirm) {
             Button(L.s("albums_delete_action"), role: .destructive) {

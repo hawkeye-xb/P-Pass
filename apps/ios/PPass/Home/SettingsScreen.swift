@@ -10,10 +10,9 @@ struct SettingsScreen: View {
     @State private var asking = false
     @State private var askingLanguage = false
     @State private var showFilePicker = false
-    @State private var showCleanupSheet = false
     @State private var cacheToast: String?
 
-    enum Route: CaseIterable, Hashable { case bucket, storage, diagnostics, more, about }
+    enum Route: CaseIterable, Hashable { case bucket, cleanup, storage, diagnostics, more, about }
 
     var body: some View {
         NavigationStack(path: $app.settingsPath) {
@@ -74,9 +73,6 @@ struct SettingsScreen: View {
             .sheet(isPresented: $showFilePicker) {
                 SingleTransferFilePicker { items in app.pickedChosen(items) }
             }
-            .sheet(isPresented: $showCleanupSheet) {
-                SafeCleanupSheet(scope: .allInBackupScope, scopeTitle: L.s("ios_cleanup_nav_title"))
-            }
             .toolbar(.hidden, for: .navigationBar)
             .alert(cancelSnapshot.map { L.p("cancel_remaining_confirm_title", $0.count) } ?? "",
                    isPresented: $asking) {
@@ -114,6 +110,8 @@ struct SettingsScreen: View {
                     app.settingsPath.removeAll()
                 }
             }
+        case .cleanup:
+            SafeCleanupScreen(scope: .allInBackupScope, scopeTitle: L.s("ios_cleanup_nav_title"))
         case .storage: StorageDetailScreen()
         case .diagnostics: DiagnosticsScreen()
         case .more: moreScreen
@@ -129,7 +127,7 @@ struct SettingsScreen: View {
             Section {
                 Button {
                     if app.requireWriteOrPresentBuyout() {
-                        showCleanupSheet = true
+                        app.settingsPath.append(.cleanup)
                     }
                 } label: {
                     HStack(spacing: 12) {
