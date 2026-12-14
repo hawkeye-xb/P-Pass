@@ -81,6 +81,10 @@
    drafting flow: [`docs/release-notes-rules.md`](release-notes-rules.md).
    A formal tag whose platform version went up without a notes file gets a
    `::warning::` in `create-draft` (not blocking).
+2c. **Doc sync**: verify that user-visible features added in this release are
+   synced to `README.md`, `README.zh.md`, and `site/src/pages/llms.txt.ts`
+   (`What it does` and related sections) so users, search engines, and AI
+   agents do not see an outdated capability list.
 3. **PR** → merge to main (main must be green: PR Checks).
 4. **Release (#1349 — the only entry)**: run the Release workflow by hand
    (Actions → Release → Run workflow, `tag` = the new tag name, `release` = true, on `main`;
@@ -139,7 +143,7 @@
    > `true`, `author` is `github-actions[bot]`, and all expected platform assets
    > are attached; right after publishing, verify
    > `releases/latest/download/manifest-*.json` does not return 404.
-   Two checks:
+   Three checks:
    - **the body must open with this version's user-visible changelog**;
      signing status / SHA-256 / asset list belong in later sections (§3.5).
      Since `#773` the workflow does this itself: on a formal tag the draft
@@ -149,6 +153,7 @@
      warns — check the body opens with it before publishing
    - the signing status + asset list + E2E live scenarios result (if the
      tag ran one) are consistent with the commit you tagged
+   - user-visible features added in this release are synced to `README.md` / `README.zh.md` / `site/src/pages/llms.txt.ts`
    > Local `gh` is used by `just start`, `just done`, `just triage`, and `just release-scope`.
    > `gh` inside `.github/workflows/` runs on the runner with `GITHUB_TOKEN`.
 

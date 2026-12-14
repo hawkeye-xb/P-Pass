@@ -55,7 +55,7 @@ Open **P-Pass** on your computer and step through the wizard:
 2. Open P-Pass on your phone and scan the QR code shown on your computer. Your phone displays a 6-digit confirmation code; type that code on the computer and click **Allow**.
 3. Choose which albums (and whether to start from today or include older photos) to back up.
    - **Android**: backups run whenever P-Pass is open. Turn on background backup from the card on the home screen to back up automatically on Wi-Fi when battery is not low.
-   - **iPhone**: backups run while P-Pass is open; with **Continue in Background** enabled, iOS can resume transfers overnight when plugged in on Wi-Fi, and iOS 26+ keeps hand-picked transfers running in the background with progress on the Dynamic Island and lock screen.
+   - **iPhone**: backups run while P-Pass is open; with **Send in the background** enabled, iOS can resume transfers overnight when plugged in on Wi-Fi, and iOS 26+ keeps hand-picked transfers running in the background with progress on the Dynamic Island and lock screen.
 4. Open the app on any paired device to browse the shared family photo timeline.
 
 <img src="docs/images/mobile-timeline.png" alt="Mobile photo timeline view" width="320" />
