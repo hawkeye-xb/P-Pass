@@ -50,6 +50,13 @@ struct BuyoutRedemptionSnapshot: Equatable, Sendable {
     let verifiedTransactionIds: Set<UInt64>
 }
 
+struct BuyoutStatMetricModel: Equatable, Identifiable {
+    let id: String
+    let value: String
+    let label: String
+    let accessibilityIdentifier: String
+}
+
 struct BuyoutSummaryModel: Equatable {
     let navigationTitle: String
     let isUnlocked: Bool
@@ -60,9 +67,7 @@ struct BuyoutSummaryModel: Equatable {
     let ledgerUnavailableBody: String?
     let ledgerUnavailableRetryTitle: String
     let showsStatsCard: Bool
-    let backedUpLine: String
-    let freedSpaceLine: String?
-    let zeroCloudLine: String
+    let statMetrics: [BuyoutStatMetricModel]
     let showsPurchaseSection: Bool
     let purchaseSectionHeader: String?
     let purchaseSectionFootnote: String?
@@ -72,6 +77,7 @@ struct BuyoutSummaryModel: Equatable {
     let valueAnchors: [BuyoutValueAnchorModel]
     let showsOneTimeGraceButton: Bool
     let oneTimeGraceTitle: String
+    let oneTimeGraceFootnote: String
 }
 
 enum BuyoutProjection {
@@ -176,6 +182,10 @@ enum BuyoutProjection {
         }
     }
 
+    static func formatDisplayPrice(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"^([A-Za-z]+)\$(?=\d)"#, with: "$1 $", options: .regularExpression)
+    }
+
     static func summary(
         state: EntitlementState,
         ledger: TrialLedgerRecord,
@@ -224,45 +234,47 @@ enum BuyoutProjection {
         let ledgerFreed = max(0, ledger.cumulativeFreedBytes)
         let showsStatsCard: Bool
         let backedUpCount: Int
-        let freedSpaceLine: String?
+        let effectiveConfirmedBytes: Int64
         if isUnlocked {
             let effectiveBackedUp = max(ledgerBackedUp, fallbackStats.confirmedCount)
-            let effectiveConfirmedBytes = fallbackStats.confirmedBytes
+            effectiveConfirmedBytes = fallbackStats.confirmedBytes
             showsStatsCard = (effectiveBackedUp > 0 || ledgerFreed > 0 || effectiveConfirmedBytes > 0)
             backedUpCount = Int(clamping: effectiveBackedUp)
-            if ledgerFreed > 0 {
-                let freedFormatted = ByteCountFormatter.string(fromByteCount: ledgerFreed, countStyle: .file)
-                freedSpaceLine = String(
-                    format: L.s("ios_buyout_stats_freed_space", bundle: bundle),
-                    locale: resolvedLocale,
-                    freedFormatted
-                )
-            } else if effectiveConfirmedBytes > 0 {
-                let confirmedFormatted = ByteCountFormatter.string(fromByteCount: effectiveConfirmedBytes, countStyle: .file)
-                freedSpaceLine = String(
-                    format: L.s("ios_buyout_stats_confirmed_bytes", bundle: bundle),
-                    locale: resolvedLocale,
-                    confirmedFormatted
-                )
-            } else {
-                freedSpaceLine = nil
-            }
         } else {
             showsStatsCard = true
             backedUpCount = Int(clamping: ledgerBackedUp)
-            let freedFormatted = ByteCountFormatter.string(fromByteCount: ledgerFreed, countStyle: .file)
-            freedSpaceLine = String(
-                format: L.s("ios_buyout_stats_freed_space", bundle: bundle),
-                locale: resolvedLocale,
-                freedFormatted
-            )
+            effectiveConfirmedBytes = 0
         }
-        let backedUpLine = String(
-            format: L.s("ios_buyout_stats_backed_up", bundle: bundle),
-            locale: resolvedLocale,
-            backedUpCount
-        )
-        let zeroCloudLine = L.s("ios_buyout_stats_zero_cloud", bundle: bundle)
+        var statMetrics: [BuyoutStatMetricModel] = []
+        if showsStatsCard {
+            statMetrics.append(
+                BuyoutStatMetricModel(
+                    id: "backedUp",
+                    value: backedUpCount.formatted(.number.locale(resolvedLocale)),
+                    label: L.s("ios_buyout_stat_backed_up_label", bundle: bundle),
+                    accessibilityIdentifier: "buyoutStatsBackedUp"
+                )
+            )
+            if ledgerFreed > 0 || !isUnlocked {
+                statMetrics.append(
+                    BuyoutStatMetricModel(
+                        id: "freedSpace",
+                        value: ByteCountFormatter.string(fromByteCount: ledgerFreed, countStyle: .file),
+                        label: L.s("ios_buyout_stat_freed_label", bundle: bundle),
+                        accessibilityIdentifier: "buyoutStatsFreedSpace"
+                    )
+                )
+            } else if effectiveConfirmedBytes > 0 {
+                statMetrics.append(
+                    BuyoutStatMetricModel(
+                        id: "confirmedBytes",
+                        value: ByteCountFormatter.string(fromByteCount: effectiveConfirmedBytes, countStyle: .file),
+                        label: L.s("ios_buyout_stat_total_bytes_label", bundle: bundle),
+                        accessibilityIdentifier: "buyoutStatsFreedSpace"
+                    )
+                )
+            }
+        }
 
         let personalProduct = products.first { $0.id == EntitlementConstants.personalProductId }
         let familyProduct = products.first { $0.id == EntitlementConstants.familyProductId }
@@ -291,7 +303,7 @@ enum BuyoutProjection {
                 BuyoutProductButtonModel(
                     id: product.id,
                     kind: .family,
-                    title: String(format: L.s("ios_buyout_button_upgrade_family", bundle: bundle), locale: resolvedLocale, product.displayPrice),
+                    title: String(format: L.s("ios_buyout_button_upgrade_family", bundle: bundle), locale: resolvedLocale, formatDisplayPrice(product.displayPrice)),
                     accessibilityIdentifier: "buyoutFamilyButton"
                 )
             }
@@ -299,12 +311,12 @@ enum BuyoutProjection {
         case nil:
             showsPurchaseSection = true
             purchaseSectionHeader = nil
-            purchaseSectionFootnote = nil
+            purchaseSectionFootnote = L.s("ios_buyout_unpaid_purchase_footnote", bundle: bundle)
             personalButton = personalProduct.map { product in
                 BuyoutProductButtonModel(
                     id: product.id,
                     kind: .personal,
-                    title: String(format: L.s("ios_buyout_button_personal", bundle: bundle), locale: resolvedLocale, product.displayPrice),
+                    title: String(format: L.s("ios_buyout_button_personal", bundle: bundle), locale: resolvedLocale, formatDisplayPrice(product.displayPrice)),
                     accessibilityIdentifier: "buyoutPersonalButton"
                 )
             }
@@ -312,7 +324,7 @@ enum BuyoutProjection {
                 BuyoutProductButtonModel(
                     id: product.id,
                     kind: .family,
-                    title: String(format: L.s("ios_buyout_button_family", bundle: bundle), locale: resolvedLocale, product.displayPrice),
+                    title: String(format: L.s("ios_buyout_button_family", bundle: bundle), locale: resolvedLocale, formatDisplayPrice(product.displayPrice)),
                     accessibilityIdentifier: "buyoutFamilyButton"
                 )
             }
@@ -353,9 +365,7 @@ enum BuyoutProjection {
             ledgerUnavailableBody: isLedgerUnavailable ? L.s("ios_buyout_hero_ledger_body", bundle: bundle) : nil,
             ledgerUnavailableRetryTitle: L.s("ios_buyout_hero_ledger_retry", bundle: bundle),
             showsStatsCard: showsStatsCard,
-            backedUpLine: backedUpLine,
-            freedSpaceLine: freedSpaceLine,
-            zeroCloudLine: zeroCloudLine,
+            statMetrics: statMetrics,
             showsPurchaseSection: showsPurchaseSection,
             purchaseSectionHeader: purchaseSectionHeader,
             purchaseSectionFootnote: purchaseSectionFootnote,
@@ -364,7 +374,8 @@ enum BuyoutProjection {
             hasMissingProducts: hasMissingProducts,
             valueAnchors: valueAnchors,
             showsOneTimeGraceButton: showsOneTimeGraceButton,
-            oneTimeGraceTitle: L.s("ios_buyout_button_grace", bundle: bundle)
+            oneTimeGraceTitle: L.s("ios_buyout_button_grace", bundle: bundle),
+            oneTimeGraceFootnote: L.s("ios_buyout_grace_footnote", bundle: bundle)
         )
     }
 }

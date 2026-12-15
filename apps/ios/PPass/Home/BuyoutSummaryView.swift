@@ -319,31 +319,17 @@ struct BuyoutSummaryContent: View {
                 .ppTinted(PPColor.waitingBg)
             }
 
-            if model.showsStatsCard {
+            if model.showsStatsCard, !model.statMetrics.isEmpty {
                 Section {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(model.backedUpLine)
-                            .font(PPFont.cardBody)
-                            .foregroundStyle(PPColor.ink)
-                            .accessibilityIdentifier("buyoutStatsBackedUp")
-                        if let freedSpaceLine = model.freedSpaceLine {
-                            Text(freedSpaceLine)
-                                .font(PPFont.cardBody)
-                                .foregroundStyle(PPColor.ink)
-                                .accessibilityIdentifier("buyoutStatsFreedSpace")
+                    HStack(spacing: 0) {
+                        ForEach(model.statMetrics) { metric in
+                            BuyoutStatMetricColumn(
+                                metric: metric,
+                                showsLeadingDivider: metric.id != model.statMetrics.first?.id
+                            )
                         }
-                        PPDivider()
-                        Text(model.zeroCloudLine)
-                            .font(PPFont.footnote)
-                            .foregroundStyle(PPColor.ink60)
-                            .accessibilityIdentifier("buyoutStatsZeroCloud")
                     }
-                    .padding(.vertical, 6)
-                } header: {
-                    Text(L.s("ios_buyout_stats_heading"))
-                        .font(PPFont.footnote)
-                        .foregroundStyle(PPColor.ink40)
-                        .textCase(nil)
+                    .padding(.vertical, 12)
                 }
                 .ppTinted(PPUI.Surface.settingsCard)
             }
@@ -358,10 +344,26 @@ struct BuyoutSummaryContent: View {
 
             if model.showsOneTimeGraceButton {
                 Section {
-                    PPButton(title: model.oneTimeGraceTitle, kind: .quiet, enabled: !busy, action: onActivateGrace)
-                        .accessibilityIdentifier("buyoutOneTimeGraceButton")
+                    Button(action: onActivateGrace) {
+                        HStack {
+                            Text(model.oneTimeGraceTitle)
+                                .font(PPFont.bodyMedium)
+                                .foregroundStyle(PPColor.waiting)
+                            Spacer(minLength: 8)
+                            Image(systemName: "chevron.right")
+                                .font(PPFont.caption)
+                                .foregroundStyle(PPColor.ink40)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .disabled(busy)
+                    .accessibilityIdentifier("buyoutOneTimeGraceButton")
+                } footer: {
+                    Text(model.oneTimeGraceFootnote)
+                        .font(PPFont.caption)
+                        .foregroundStyle(PPColor.ink40)
                 }
-                .ppTinted(PPColor.waitingBg)
+                .ppTinted(PPUI.Surface.settingsCard)
             }
 
             if let statusMessage {
@@ -430,7 +432,12 @@ struct BuyoutSummaryContent: View {
                     .accessibilityIdentifier(personal.accessibilityIdentifier)
                 }
                 if let family = model.familyButton {
-                    PPButton(title: family.title, kind: .quiet, enabled: !busy) {
+                    PPButton(
+                        title: family.title,
+                        kind: model.personalButton == nil ? .upgrade : .quiet,
+                        enabled: !busy,
+                        systemImage: model.personalButton == nil ? "person.3.fill" : nil
+                    ) {
                         onPurchase(family.id)
                     }
                     .accessibilityIdentifier(family.accessibilityIdentifier)
@@ -486,6 +493,36 @@ struct BuyoutSummaryContent: View {
             .padding(.vertical, 6)
         }
         .ppTinted(PPUI.Surface.settingsCard)
+    }
+}
+
+struct BuyoutStatMetricColumn: View {
+    let metric: BuyoutStatMetricModel
+    let showsLeadingDivider: Bool
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if showsLeadingDivider {
+                Rectangle()
+                    .fill(PPColor.divider)
+                    .frame(width: 1, height: 34)
+            }
+            VStack(spacing: 4) {
+                Text(metric.value)
+                    .font(PPFont.title2)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .foregroundStyle(PPColor.ink)
+                Text(metric.label)
+                    .font(PPFont.caption)
+                    .foregroundStyle(PPColor.ink40)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier(metric.accessibilityIdentifier)
+        }
     }
 }
 

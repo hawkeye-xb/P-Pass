@@ -15,6 +15,7 @@ extension BuyoutBodyInspectable where Self: View {
 
 extension BuyoutStatusRowView: BuyoutBodyInspectable {}
 extension BuyoutSummaryContent: BuyoutBodyInspectable {}
+extension BuyoutStatMetricColumn: BuyoutBodyInspectable {}
 extension BuyoutValueAnchorRow: BuyoutBodyInspectable {}
 extension EntitlementHeroSectionView: BuyoutBodyInspectable {}
 extension PPButton: BuyoutBodyInspectable {}
@@ -159,9 +160,14 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let texts = extractRenderedSwiftUITexts(in: summaryView)
-        XCTAssertTrue(texts.contains("Personal Lifetime — 1.00 (One-time)"), "实际文案: \(texts)")
-        XCTAssertTrue(texts.contains("Family Lifetime — 2.00 (Apple Family Sharing, up to 6)"), "实际文案: \(texts)")
-        XCTAssertTrue(texts.contains("0 bytes uploaded to any cloud · $0 monthly fees"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Personal Lifetime · 1.00"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Family Lifetime · 2.00"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("One-time purchase, no subscription. Family Lifetime shares with up to 6 people via Apple Family Sharing."), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("12"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Saved to computer"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("1 MB"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Phone space freed"), "实际文案: \(texts)")
+        XCTAssertFalse(texts.contains { $0.contains("0 bytes uploaded to any cloud") }, "实际文案: \(texts)")
         XCTAssertTrue(texts.contains("Restore Purchases"), "实际文案: \(texts)")
         XCTAssertTrue(texts.contains("Redeem Code"), "实际文案: \(texts)")
         XCTAssertFalse(texts.contains("Why one-time pricing?"), "实际文案: \(texts)")
@@ -176,7 +182,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             products: [freeProduct],
             trigger: .manual
         )
-        XCTAssertEqual(freeModel.personalButton?.title, "Personal Lifetime — 0.00 (One-time)")
+        XCTAssertEqual(freeModel.personalButton?.title, "Personal Lifetime · 0.00")
     }
 
     func testBuyoutPurchaseOutcomesReloadAndRestoreStateTransitions() async throws {
@@ -355,7 +361,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let partialTexts = extractRenderedSwiftUITexts(in: partialView)
-        XCTAssertTrue(partialTexts.contains("Personal Lifetime — 1.00 (One-time)"), "已加载商品必须可购: \(partialTexts)")
+        XCTAssertTrue(partialTexts.contains("Personal Lifetime · 1.00"), "已加载商品必须可购: \(partialTexts)")
         XCTAssertTrue(partialTexts.contains("Reload Purchase Options"), "缺家庭版时必须保留重载按钮: \(partialTexts)")
 
         let viewModel = BuyoutViewModel()
@@ -384,15 +390,15 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let fullTexts = extractRenderedSwiftUITexts(in: fullView)
-        XCTAssertTrue(fullTexts.contains("Personal Lifetime — 1.00 (One-time)"))
-        XCTAssertTrue(fullTexts.contains("Family Lifetime — 2.00 (Apple Family Sharing, up to 6)"))
+        XCTAssertTrue(fullTexts.contains("Personal Lifetime · 1.00"))
+        XCTAssertTrue(fullTexts.contains("Family Lifetime · 2.00"))
         XCTAssertFalse(fullTexts.contains("Reload Purchase Options"), "全部商品就绪后应隐藏重载按钮")
 
         await viewModel.reloadProductsIfNeeded(app: app)
         XCTAssertEqual(reloadCalls, 1, "全部商品就绪后非强制刷新不再重复请求")
     }
 
-    func testBuyoutStringsHaveZeroRealPricingLiteralsExceptZeroMonthlyCaption() throws {
+    func testBuyoutStringsHaveZeroRealPricingLiterals() throws {
         let enBundle = try XCTUnwrap(Bundle.main.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:)))
         let zhBundle = try XCTUnwrap(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj").flatMap(Bundle.init(path:)))
         let enPath = try XCTUnwrap(enBundle.url(forResource: "IOS", withExtension: "strings"))
@@ -402,16 +408,8 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         let currencyRegex = try NSRegularExpression(pattern: #"(?:\$|¥|€|£)\s*\d+(?:\.\d+)?|\d+\.\d{2}"#)
         for (lang, dict) in [("en", enDict), ("zh-Hans", zhDict)] {
+            XCTAssertNil(dict["ios_buyout_stats_zero_cloud"], "\(lang) 不应再保留冗余云端 0 字节统计行")
             for (key, value) in dict where key.hasPrefix("ios_buyout_") {
-                if key == "ios_buyout_stats_zero_cloud" {
-                    XCTAssertEqual(
-                        value,
-                        lang == "en"
-                            ? "0 bytes uploaded to any cloud · $0 monthly fees"
-                            : "上传至任何云端：0 字节 · 每月订阅费：0"
-                    )
-                    continue
-                }
                 let range = NSRange(value.startIndex..<value.endIndex, in: value)
                 XCTAssertNil(
                     currencyRegex.firstMatch(in: value, range: range),
@@ -476,8 +474,11 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let enTexts = extractRenderedSwiftUITexts(in: enSummaryView)
-        XCTAssertTrue(enTexts.contains("14 original photos & videos backed up to your computer"), "实际文案: \(enTexts)")
-        XCTAssertTrue(enTexts.contains("\(expectedBytes) freed up on this iPhone"), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains("14"), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains("Saved to computer"), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains(expectedBytes), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains("Phone space freed"), "实际文案: \(enTexts)")
+        XCTAssertFalse(enTexts.contains { $0.contains("0 bytes uploaded to any cloud") })
 
         app.setLanguage(.zh)
         var zhStatsPNG: Data?
@@ -508,8 +509,11 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let zhTexts = extractRenderedSwiftUITexts(in: zhSummaryView)
-        XCTAssertTrue(zhTexts.contains("已向电脑备份原图与视频：14 项"), "实际文案: \(zhTexts)")
-        XCTAssertTrue(zhTexts.contains("已为这台 iPhone 释放空间：\(expectedBytes)"), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains("14"), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains("已存到电脑"), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains(expectedBytes), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains("已腾出空间"), "实际文案: \(zhTexts)")
+        XCTAssertFalse(zhTexts.contains { $0.contains("上传至任何云端") })
 
         // Keychain 落盘抛错时，recordBackupSuccessAsync / recordFreedBytesAsync 仅记录日志绝不崩溃
         ledger.throwOnSave = LedgerSaveError.diskDenied
@@ -1115,7 +1119,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onRedeem: {},
             onClose: {}
         )
-        XCTAssertTrue(extractRenderedSwiftUITexts(in: beforeGraceView).contains("Need a bit more time? Extend trial by 7 days (once)"))
+        let beforeGraceTexts = extractRenderedSwiftUITexts(in: beforeGraceView)
+        XCTAssertTrue(beforeGraceTexts.contains("Extend trial by 7 days"))
+        XCTAssertTrue(beforeGraceTexts.contains("Available once"))
+        XCTAssertEqual(beforeGraceView.model.oneTimeGraceFootnote, "Available once")
         var beforeGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1123,7 +1130,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         }
 
         extractButtonActions(in: beforeGraceView)
-            .first { $0.texts.contains("Need a bit more time? Extend trial by 7 days (once)") }?
+            .first { $0.texts.contains("Extend trial by 7 days") }?
             .action()
         XCTAssertEqual(app.entitlementState, .grace(daysRemaining: 7))
         XCTAssertTrue(app.requireWriteOrPresentBuyout(), "激活宽限后应立即恢复写/删权限")
@@ -1148,7 +1155,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onRedeem: {},
             onClose: {}
         )
-        XCTAssertFalse(extractRenderedSwiftUITexts(in: afterGraceView).contains("Need a bit more time? Extend trial by 7 days (once)"))
+        XCTAssertFalse(extractRenderedSwiftUITexts(in: afterGraceView).contains("Extend trial by 7 days"))
         var afterGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1314,7 +1321,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(zhEarlyModel.unlockedDetailText?.contains("当前账号本人已永久免费解锁") == true)
         XCTAssertTrue(zhEarlyModel.showsPurchaseSection)
         XCTAssertNil(zhEarlyModel.personalButton)
-        XCTAssertEqual(zhEarlyModel.familyButton?.title, "升级家庭共享版（最多 6 人）— 2.00")
+        XCTAssertEqual(zhEarlyModel.familyButton?.title, "升级 · 2.00")
         XCTAssertFalse(BuyoutProjection.hasMissingProducts([familyProduct], for: .unlocked(.earlyAdopter)))
         XCTAssertTrue(BuyoutProjection.hasMissingProducts([personalProduct], for: .unlocked(.earlyAdopter)))
 
@@ -1328,7 +1335,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(enEarlyModel.unlockedDetailText?.contains("permanently unlocked free for your personal account") == true)
         XCTAssertTrue(enEarlyModel.showsPurchaseSection)
         XCTAssertNil(enEarlyModel.personalButton)
-        XCTAssertEqual(enEarlyModel.familyButton?.title, "Upgrade to Family Sharing (up to 6) — 2.00")
+        XCTAssertEqual(enEarlyModel.familyButton?.title, "Upgrade · 2.00")
 
         // 价格 100% 动态取自 Product.displayPrice（含 0.00）
         let promoEarlyModel = BuyoutProjection.summary(
@@ -1337,7 +1344,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             products: [promoFamilyProduct],
             trigger: .manual
         )
-        XCTAssertEqual(promoEarlyModel.familyButton?.title, "Upgrade to Family Sharing (up to 6) — 0.00")
+        XCTAssertEqual(promoEarlyModel.familyButton?.title, "Upgrade · 0.00")
 
         // 点击早期支持者页的家庭升级按钮直达家庭终身版购买
         var purchasedIds: [String] = []
@@ -1357,10 +1364,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let earlyTexts = extractRenderedSwiftUITexts(in: earlyView)
-        XCTAssertTrue(earlyTexts.contains("Upgrade to Family Sharing (up to 6) — 2.00"), "实际文案: \(earlyTexts)")
+        XCTAssertTrue(earlyTexts.contains("Upgrade · 2.00"), "实际文案: \(earlyTexts)")
         XCTAssertFalse(earlyTexts.contains { $0.contains("Personal Lifetime") })
         extractButtonActions(in: earlyView)
-            .first { $0.texts.contains("Upgrade to Family Sharing (up to 6) — 2.00") }?
+            .first { $0.texts.contains("Upgrade · 2.00") }?
             .action()
         XCTAssertEqual(purchasedIds, [EntitlementConstants.familyProductId])
 
@@ -1404,7 +1411,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let familyTexts = extractRenderedSwiftUITexts(in: familyView)
-        XCTAssertFalse(familyTexts.contains { $0.contains("Upgrade to Family Sharing") })
+        XCTAssertFalse(familyTexts.contains { $0.contains("Upgrade to Family Sharing") || $0.contains("Upgrade · ") })
         XCTAssertFalse(familyTexts.contains { $0.contains("Personal Lifetime") })
         XCTAssertFalse(familyTexts.contains("Reload Purchase Options"))
     }
@@ -1528,8 +1535,8 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         )
         XCTAssertTrue(fallbackModel.showsStatsCard)
         let expectedTotalBytes = ByteCountFormatter.string(fromByteCount: 4_500_000, countStyle: .file)
-        XCTAssertEqual(fallbackModel.backedUpLine, "2 original photos & videos backed up to your computer")
-        XCTAssertEqual(fallbackModel.freedSpaceLine, "Total backed up to your computer: \(expectedTotalBytes)")
+        XCTAssertEqual(fallbackModel.statMetrics.map(\.value), ["2", expectedTotalBytes])
+        XCTAssertEqual(fallbackModel.statMetrics.map(\.label), ["Saved to computer", "Originals backed up"])
 
         L.apply(.zh, defaults: defaults)
         let zhFallbackModel = BuyoutProjection.summary(
@@ -1540,10 +1547,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             fallbackStats: readStats
         )
         XCTAssertTrue(zhFallbackModel.showsStatsCard)
-        XCTAssertEqual(zhFallbackModel.backedUpLine, "已向电脑备份原图与视频：2 项")
-        XCTAssertEqual(zhFallbackModel.freedSpaceLine, "已向电脑备份原图总计：\(expectedTotalBytes)")
+        XCTAssertEqual(zhFallbackModel.statMetrics.map(\.value), ["2", expectedTotalBytes])
+        XCTAssertEqual(zhFallbackModel.statMetrics.map(\.label), ["已存到电脑", "原图总大小"])
 
-        // 5. 已解锁有兜底张数但字节为 0 -> 仅展示张数行，省略空洞的 0 KB 行
+        // 5. 已解锁有兜底张数但字节为 0 -> 仅展示张数指标，省略空洞的 0 KB 指标
         let countOnlyModel = BuyoutProjection.summary(
             state: .unlocked(.earlyAdopter),
             ledger: TrialLedgerRecord(),
@@ -1552,9 +1559,9 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             fallbackStats: BuyoutLocalBackupStats(confirmedCount: 15, confirmedBytes: 0)
         )
         XCTAssertTrue(countOnlyModel.showsStatsCard)
-        XCTAssertNil(countOnlyModel.freedSpaceLine)
+        XCTAssertEqual(countOnlyModel.statMetrics.map(\.id), ["backedUp"])
 
-        // 6. 试用/到期成果单态即使为 0 仍照常展示统计卡
+        // 6. 试用/到期成果单态即使为 0 仍照常展示双栏指标卡
         for nonUnlocked in [EntitlementState.trial(daysRemaining: 10), .expiredReadOnly(canExtendGrace: true)] {
             let trialModel = BuyoutProjection.summary(
                 state: nonUnlocked,
@@ -1564,7 +1571,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
                 fallbackStats: .zero
             )
             XCTAssertTrue(trialModel.showsStatsCard, "\(nonUnlocked) 下应照常展示成果统计卡")
-            XCTAssertNotNil(trialModel.freedSpaceLine)
+            XCTAssertEqual(trialModel.statMetrics.map(\.id), ["backedUp", "freedSpace"])
         }
     }
 
@@ -1839,6 +1846,12 @@ final class BuyoutUIAndGatesTests: XCTestCase {
                 }
                 return
             }
+            if let forEach = value as? ForEach<[BuyoutStatMetricModel], String, BuyoutStatMetricColumn> {
+                for item in forEach.data {
+                    walk(forEach.content(item), depth: depth + 1)
+                }
+                return
+            }
             if let inspectable = value as? BuyoutBodyInspectable {
                 for child in inspectable.erasedChildren() {
                     walk(child, depth: depth + 1)
@@ -1900,6 +1913,20 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         walk(root, depth: 0)
         return found
+    }
+
+    func testFormatDisplayPriceInsertsSpaceBetweenLetterPrefixAndDollarOnly() {
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US$1.23"), "US $1.23")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("HK$12.34"), "HK $12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("CA$12.34"), "CA $12.34")
+    }
+
+    func testFormatDisplayPricePreservesNativeSymbolsAndAlreadySpacedStrings() {
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("$1.23"), "$1.23")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("£12.34"), "£12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("€12.34"), "€12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("¥12"), "¥12")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US $1.23"), "US $1.23")
     }
 }
 
