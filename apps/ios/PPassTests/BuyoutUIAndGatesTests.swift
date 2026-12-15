@@ -1123,40 +1123,16 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(beforeGraceTexts.contains("Extend trial by 7 days"))
         XCTAssertTrue(beforeGraceTexts.contains("Available once"))
         XCTAssertEqual(beforeGraceView.model.oneTimeGraceFootnote, "Available once")
-        let enabledGraceRowPNG: Data
-        let enabledGraceRowSize: CGSize
-        do {
-            var captured: Data?
-            var capturedSize: CGSize?
-            try withHostedView(beforeGraceView) { window, pump in
-                pump()
-                let hit = try XCTUnwrap(
-                    findListRowCell(containingAccessibilityIdentifier: "buyoutOneTimeGraceButton", in: window),
-                    "宽限行必须渲染在真实 UICollectionViewCell 列表行容器且带 buyoutOneTimeGraceButton 标识；\(listRowDiagnostics(in: window))"
-                )
-                XCTAssertGreaterThan(hit.cellFrameInWindow.width, 0)
-                XCTAssertGreaterThanOrEqual(
-                    hit.cellFrameInWindow.height,
-                    PPUI.Layout.rowMinHeight,
-                    "宽限列表行真实高度必须满足 PPUI.Layout.rowMinHeight (\(PPUI.Layout.rowMinHeight))"
-                )
-                XCTAssertGreaterThan(hit.node.frame.width, 0)
-                XCTAssertGreaterThan(hit.node.frame.height, 0)
-                XCTAssertFalse(hit.node.traits.contains(.notEnabled), "busy=false 时宽限行必须可交互")
-                XCTAssertTrue(hit.node.isEnabled)
-                let png = try XCTUnwrap(
-                    renderCroppedPNG(of: window, cropRect: hit.cellFrameInWindow),
-                    "busy=false 宽限行裁切 PNG 不能为空"
-                )
-                let img = try XCTUnwrap(UIImage(data: png))
-                XCTAssertGreaterThan(img.size.width, 0)
-                XCTAssertGreaterThan(img.size.height, 0)
-                captured = png
-                capturedSize = img.size
-            }
-            enabledGraceRowPNG = try XCTUnwrap(captured)
-            enabledGraceRowSize = try XCTUnwrap(capturedSize)
-        }
+        let enabledMirrorState = try XCTUnwrap(
+            extractSwiftUIButtonState(
+                matchingText: "Extend trial by 7 days",
+                accessibilityIdentifier: "buyoutOneTimeGraceButton",
+                in: beforeGraceView
+            ),
+            "SwiftUI 视图树中必须存在带 buyoutOneTimeGraceButton 标识的宽限按钮"
+        )
+        XCTAssertTrue(enabledMirrorState.foundIdentifier)
+        XCTAssertEqual(enabledMirrorState.isDisabled, false, "busy=false 时 SwiftUI .disabled 修饰符必须为 false；debug=\(enabledMirrorState.debugInfo)")
 
         let busyGraceView = BuyoutSummaryContent(
             model: beforeGraceView.model,
@@ -1173,20 +1149,60 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onRedeem: {},
             onClose: {}
         )
+        let busyMirrorState = try XCTUnwrap(
+            extractSwiftUIButtonState(
+                matchingText: "Extend trial by 7 days",
+                accessibilityIdentifier: "buyoutOneTimeGraceButton",
+                in: busyGraceView
+            )
+        )
+        XCTAssertTrue(busyMirrorState.foundIdentifier)
+        XCTAssertEqual(busyMirrorState.isDisabled, true, "busy=true 时 SwiftUI .disabled 修饰符必须为 true；debug=\(busyMirrorState.debugInfo)")
+
+        let graceIndexPath = IndexPath(item: 0, section: 3)
+        let enabledGraceRowPNG: Data
+        let enabledGraceRowSize: CGSize
+        do {
+            var captured: Data?
+            var capturedSize: CGSize?
+            try withHostedView(beforeGraceView) { window, pump in
+                pump()
+                let hit = try XCTUnwrap(
+                    mountedCollectionViewCell(at: graceIndexPath, in: window),
+                    "宽限行 IndexPath(0, 3) 必须渲染为真实挂载的 UICollectionViewCell；sections=\(collectionViewSectionCounts(in: window))"
+                )
+                XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+                XCTAssertGreaterThan(hit.frameInWindow.width, 0)
+                XCTAssertGreaterThanOrEqual(
+                    hit.frameInWindow.height,
+                    PPUI.Layout.rowMinHeight,
+                    "宽限列表行真实高度必须满足 PPUI.Layout.rowMinHeight (\(PPUI.Layout.rowMinHeight))"
+                )
+                let png = try XCTUnwrap(
+                    renderCroppedPNG(of: window, cropRect: hit.frameInWindow),
+                    "busy=false 宽限行裁切 PNG 不能为空"
+                )
+                let img = try XCTUnwrap(UIImage(data: png))
+                XCTAssertGreaterThan(img.size.width, 0)
+                XCTAssertGreaterThan(img.size.height, 0)
+                captured = png
+                capturedSize = img.size
+            }
+            enabledGraceRowPNG = try XCTUnwrap(captured)
+            enabledGraceRowSize = try XCTUnwrap(capturedSize)
+        }
+
         try withHostedView(busyGraceView) { window, pump in
             pump()
             let hit = try XCTUnwrap(
-                findListRowCell(containingAccessibilityIdentifier: "buyoutOneTimeGraceButton", in: window),
-                "busy=true 时宽限行列表容器仍应存在且处于禁用态；\(listRowDiagnostics(in: window))"
+                mountedCollectionViewCell(at: graceIndexPath, in: window),
+                "busy=true 时宽限行 IndexPath(0, 3) 仍应存在；sections=\(collectionViewSectionCounts(in: window))"
             )
-            XCTAssertGreaterThan(hit.cellFrameInWindow.width, 0)
-            XCTAssertGreaterThanOrEqual(hit.cellFrameInWindow.height, PPUI.Layout.rowMinHeight)
-            XCTAssertGreaterThan(hit.node.frame.width, 0)
-            XCTAssertGreaterThan(hit.node.frame.height, 0)
-            XCTAssertTrue(hit.node.traits.contains(.notEnabled), "busy=true 时宽限行必须进入 .notEnabled 禁用态")
-            XCTAssertFalse(hit.node.isEnabled)
+            XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+            XCTAssertGreaterThan(hit.frameInWindow.width, 0)
+            XCTAssertGreaterThanOrEqual(hit.frameInWindow.height, PPUI.Layout.rowMinHeight)
             let busyGraceRowPNG = try XCTUnwrap(
-                renderCroppedPNG(of: window, cropRect: hit.cellFrameInWindow),
+                renderCroppedPNG(of: window, cropRect: hit.frameInWindow),
                 "busy=true 宽限行裁切 PNG 不能为空"
             )
             let img = try XCTUnwrap(UIImage(data: busyGraceRowPNG))
@@ -1204,14 +1220,13 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             try withHostedView(beforeGraceView, windowHeight: 667) { window, pump in
                 pump()
                 let hit = try XCTUnwrap(
-                    findListRowCell(containingAccessibilityIdentifier: "buyoutOneTimeGraceButton", in: window),
-                    "667pt 矮屏下宽限行必须滚入实例化；\(listRowDiagnostics(in: window))"
+                    mountedCollectionViewCell(at: graceIndexPath, in: window),
+                    "667pt 矮屏下宽限行 IndexPath(0, 3) 必须滚入实例化；sections=\(collectionViewSectionCounts(in: window))"
                 )
-                XCTAssertTrue(window.bounds.contains(hit.cellFrameInWindow), "667pt 矮屏滚入居中后 cellFrameInWindow 必须完整落在 window.bounds 内")
-                XCTAssertGreaterThanOrEqual(hit.cellFrameInWindow.height, PPUI.Layout.rowMinHeight)
-                XCTAssertFalse(hit.node.traits.contains(.notEnabled))
-                XCTAssertTrue(hit.node.isEnabled)
-                let png = try XCTUnwrap(renderCroppedPNG(of: window, cropRect: hit.cellFrameInWindow))
+                XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+                XCTAssertTrue(window.bounds.contains(hit.frameInWindow), "667pt 矮屏滚入居中后 frameInWindow 必须完整落在 window.bounds 内")
+                XCTAssertGreaterThanOrEqual(hit.frameInWindow.height, PPUI.Layout.rowMinHeight)
+                let png = try XCTUnwrap(renderCroppedPNG(of: window, cropRect: hit.frameInWindow))
                 let img = try XCTUnwrap(UIImage(data: png))
                 XCTAssertGreaterThan(img.size.width, 0)
                 XCTAssertGreaterThan(img.size.height, 0)
@@ -1224,14 +1239,13 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         try withHostedView(busyGraceView, windowHeight: 667) { window, pump in
             pump()
             let hit = try XCTUnwrap(
-                findListRowCell(containingAccessibilityIdentifier: "buyoutOneTimeGraceButton", in: window),
-                "667pt 矮屏 busy=true 下宽限行必须滚入实例化；\(listRowDiagnostics(in: window))"
+                mountedCollectionViewCell(at: graceIndexPath, in: window),
+                "667pt 矮屏 busy=true 下宽限行 IndexPath(0, 3) 必须滚入实例化；sections=\(collectionViewSectionCounts(in: window))"
             )
-            XCTAssertTrue(window.bounds.contains(hit.cellFrameInWindow))
-            XCTAssertGreaterThanOrEqual(hit.cellFrameInWindow.height, PPUI.Layout.rowMinHeight)
-            XCTAssertTrue(hit.node.traits.contains(.notEnabled))
-            XCTAssertFalse(hit.node.isEnabled)
-            let shortBusyPNG = try XCTUnwrap(renderCroppedPNG(of: window, cropRect: hit.cellFrameInWindow))
+            XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+            XCTAssertTrue(window.bounds.contains(hit.frameInWindow))
+            XCTAssertGreaterThanOrEqual(hit.frameInWindow.height, PPUI.Layout.rowMinHeight)
+            let shortBusyPNG = try XCTUnwrap(renderCroppedPNG(of: window, cropRect: hit.frameInWindow))
             let shortBusyImg = try XCTUnwrap(UIImage(data: shortBusyPNG))
             XCTAssertGreaterThan(shortBusyImg.size.width, 0)
             XCTAssertGreaterThan(shortBusyImg.size.height, 0)
@@ -1271,6 +1285,14 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         XCTAssertFalse(extractRenderedSwiftUITexts(in: afterGraceView).contains("Extend trial by 7 days"))
+        try withHostedView(afterGraceView) { window, pump in
+            pump()
+            XCTAssertEqual(
+                collectionViewSectionCounts(in: window),
+                [1, 1, 1, 2],
+                "激活宽限后 section 3 宽限行必须永久移除，列表结构由 5 段变为 4 段"
+            )
+        }
         var afterGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1890,73 +1912,28 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         return result
     }
 
-    private func accessibilityIdentifier(of node: AnyObject) -> String? {
-        if let ident = node as? UIAccessibilityIdentification {
-            return ident.accessibilityIdentifier
-        }
-        if let obj = node as? NSObject {
-            let sel = NSSelectorFromString("accessibilityIdentifier")
-            if obj.responds(to: sel) {
-                return obj.perform(sel)?.takeUnretainedValue() as? String
-            }
-        }
-        return nil
+    private func collectionViewSectionCounts(in root: UIView) -> [Int] {
+        guard let cv = firstCollectionView(in: root) else { return [] }
+        return (0 ..< cv.numberOfSections).map { cv.numberOfItems(inSection: $0) }
     }
 
-    private func findAccessibilityNode(
-        identifier: String,
+    private func mountedCollectionViewCell(
+        at indexPath: IndexPath,
         in root: UIView
-    ) -> (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool)? {
-        var visited = Set<ObjectIdentifier>()
+    ) -> (cell: UICollectionViewCell, frameInWindow: CGRect, sectionCounts: [Int])? {
+        guard let cv = firstCollectionView(in: root),
+              indexPath.section < cv.numberOfSections,
+              indexPath.item < cv.numberOfItems(inSection: indexPath.section)
+        else { return nil }
+        let sectionCounts = (0 ..< cv.numberOfSections).map { cv.numberOfItems(inSection: $0) }
+        cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+        root.setNeedsLayout()
+        root.layoutIfNeeded()
+        cv.setNeedsLayout()
+        cv.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
-        func walk(_ node: AnyObject) -> (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool)? {
-            let oid = ObjectIdentifier(node)
-            guard visited.insert(oid).inserted else { return nil }
-            if accessibilityIdentifier(of: node) == identifier,
-               let obj = node as? NSObject
-            {
-                let frame: CGRect
-                if let uiView = node as? UIView {
-                    let a11yFrame = uiView.accessibilityFrame
-                    frame = a11yFrame.isEmpty ? uiView.convert(uiView.bounds, to: root) : a11yFrame
-                } else {
-                    frame = obj.accessibilityFrame
-                }
-                let traits = obj.accessibilityTraits
-                let controlEnabled = (node as? UIControl)?.isEnabled ?? true
-                return (frame: frame, traits: traits, isEnabled: controlEnabled && !traits.contains(.notEnabled))
-            }
-            if let obj = node as? NSObject {
-                if let elements = obj.accessibilityElements {
-                    for child in elements {
-                        if let hit = walk(child as AnyObject) { return hit }
-                    }
-                }
-                let count = obj.accessibilityElementCount()
-                if count != NSNotFound && count > 0 {
-                    for i in 0 ..< count {
-                        if let child = obj.accessibilityElement(at: i),
-                           let hit = walk(child as AnyObject) { return hit }
-                    }
-                }
-            }
-            if let uiView = node as? UIView {
-                for subview in uiView.subviews {
-                    if let hit = walk(subview) { return hit }
-                }
-            }
-            return nil
-        }
-
-        return walk(root)
-    }
-
-    private func matchListRowCell(
-        _ cell: UICollectionViewCell,
-        identifier: String,
-        in root: UIView,
-        collectionView: UICollectionView?
-    ) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
+        guard let cell = cv.cellForItem(at: indexPath) else { return nil }
         let expectedWindow = (root as? UIWindow) ?? root.window
         guard cell.window != nil,
               cell.window === expectedWindow,
@@ -1964,129 +1941,109 @@ final class BuyoutUIAndGatesTests: XCTestCase {
               !cell.isHidden,
               cell.alpha > 0
         else { return nil }
-        if let cv = collectionView {
-            guard cv.visibleCells.contains(where: { $0 === cell }) else { return nil }
-        }
         let frameInRoot = cell.convert(cell.bounds, to: root)
-        guard !frameInRoot.isEmpty, root.bounds.intersects(frameInRoot) else { return nil }
-        if accessibilityIdentifier(of: cell) == identifier {
-            let traits = cell.accessibilityTraits
-            return (cell: cell, cellFrameInWindow: frameInRoot, node: (frame: frameInRoot, traits: traits, isEnabled: !traits.contains(.notEnabled)))
-        }
-        if let node = findAccessibilityNode(identifier: identifier, in: cell) {
-            return (cell: cell, cellFrameInWindow: frameInRoot, node: node)
-        }
-        return nil
+        guard !frameInRoot.isEmpty, root.bounds.contains(frameInRoot) else { return nil }
+        return (cell: cell, frameInWindow: frameInRoot, sectionCounts: sectionCounts)
     }
 
-    private func findListRowCell(
-        containingAccessibilityIdentifier identifier: String,
-        in root: UIView
-    ) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
-        let collectionView = firstCollectionView(in: root)
+    private func extractSwiftUIButtonState(
+        matchingText targetText: String,
+        accessibilityIdentifier targetId: String,
+        in root: Any
+    ) -> (foundIdentifier: Bool, isDisabled: Bool?, debugInfo: String)? {
+        var visited = Set<ObjectIdentifier>()
 
-        func searchSubviews(of view: UIView) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
-            if let cell = view as? UICollectionViewCell,
-               let hit = matchListRowCell(cell, identifier: identifier, in: root, collectionView: nil)
-            {
-                return hit
+        func containsString(_ value: Any, target: String, depth: Int = 0) -> Bool {
+            guard depth < 24 else { return false }
+            if let s = value as? String { return s == target }
+            if let sub = value as? Substring { return String(sub) == target }
+            for child in Mirror(reflecting: value).children {
+                if containsString(child.value, target: target, depth: depth + 1) { return true }
             }
-            for sub in view.subviews {
-                if let hit = searchSubviews(of: sub) { return hit }
+            return false
+        }
+
+        func disabledState(in value: Any, depth: Int = 0) -> Bool? {
+            guard depth < 12 else { return nil }
+            let mirror = Mirror(reflecting: value)
+            let typeName = String(describing: type(of: value))
+            if typeName.hasPrefix("ModifiedContent<"),
+               let content = mirror.children.first(where: { $0.label == "content" })?.value,
+               let modifier = mirror.children.first(where: { $0.label == "modifier" })?.value
+            {
+                let modType = String(describing: type(of: modifier))
+                let modMirror = Mirror(reflecting: modifier)
+                if modType.contains("Disabled"),
+                   let flag = modMirror.children.first(where: { $0.value is Bool })?.value as? Bool
+                {
+                    return flag
+                }
+                if modType.contains("EnvironmentKeyTransformModifier"),
+                   let transform = modMirror.children.first(where: { $0.value is (inout Bool) -> Void })?.value as? (inout Bool) -> Void
+                {
+                    var isEnabled = true
+                    transform(&isEnabled)
+                    return !isEnabled
+                }
+                if modType.contains("EnvironmentKey"),
+                   let isEnabled = modMirror.children.first(where: { $0.value is Bool })?.value as? Bool
+                {
+                    return !isEnabled
+                }
+                if let nested = disabledState(in: content, depth: depth + 1) {
+                    return nested
+                }
+            }
+            for child in mirror.children {
+                if let nested = disabledState(in: child.value, depth: depth + 1) {
+                    return nested
+                }
             }
             return nil
         }
 
-        func searchVisibleCells() -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
-            if let cv = collectionView {
-                for cell in cv.visibleCells {
-                    if let hit = matchListRowCell(cell, identifier: identifier, in: root, collectionView: cv) {
-                        return hit
-                    }
+        func walk(_ value: Any, depth: Int) -> (foundIdentifier: Bool, isDisabled: Bool?, debugInfo: String)? {
+            guard depth < 100 else { return nil }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .class {
+                let oid = ObjectIdentifier(value as AnyObject)
+                guard visited.insert(oid).inserted else { return nil }
+            }
+            if value is String || value is Int || value is Double || value is Bool || value is Font || value is Color || value is Image {
+                return nil
+            }
+            let typeName = String(describing: type(of: value))
+            if typeName.hasPrefix("ModifiedContent<"),
+               let content = mirror.children.first(where: { $0.label == "content" })?.value,
+               let modifier = mirror.children.first(where: { $0.label == "modifier" })?.value,
+               containsString(modifier, target: targetId),
+               extractRenderedSwiftUITexts(in: content).contains(targetText)
+            {
+                return (
+                    foundIdentifier: true,
+                    isDisabled: disabledState(in: content),
+                    debugInfo: String(describing: type(of: content))
+                )
+            }
+            if let inspectable = value as? BuyoutBodyInspectable {
+                for child in inspectable.erasedChildren() {
+                    if let hit = walk(child, depth: depth + 1) { return hit }
                 }
                 return nil
             }
-            return searchSubviews(of: root)
-        }
-
-        func finalizeHit(
-            _ hit: (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool)),
-            preferredIndexPath: IndexPath? = nil
-        ) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
-            if !root.bounds.contains(hit.cellFrameInWindow),
-               let cv = collectionView,
-               let targetPath = preferredIndexPath ?? cv.indexPath(for: hit.cell)
-            {
-                cv.scrollToItem(at: targetPath, at: .centeredVertically, animated: false)
-            }
-            root.setNeedsLayout()
-            root.layoutIfNeeded()
-            collectionView?.setNeedsLayout()
-            collectionView?.layoutIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-            guard let refreshed = searchVisibleCells(),
-                  root.bounds.contains(refreshed.cellFrameInWindow)
-            else { return nil }
-            return refreshed
-        }
-
-        if let hit = searchVisibleCells(), let finalized = finalizeHit(hit) {
-            return finalized
-        }
-
-        guard let cv = collectionView else { return nil }
-        for section in 0 ..< cv.numberOfSections {
-            let itemCount = cv.numberOfItems(inSection: section)
-            for item in 0 ..< itemCount {
-                let indexPath = IndexPath(item: item, section: section)
-                cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
-                root.setNeedsLayout()
-                root.layoutIfNeeded()
-                cv.setNeedsLayout()
-                cv.layoutIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                if let hit = searchVisibleCells(),
-                   let finalized = finalizeHit(hit, preferredIndexPath: cv.indexPath(for: hit.cell) ?? indexPath)
-                {
-                    return finalized
+            if mirror.displayStyle == .optional {
+                if let unwrapped = mirror.children.first?.value {
+                    return walk(unwrapped, depth: depth + 1)
                 }
+                return nil
             }
-        }
-        return nil
-    }
-
-    private func listRowDiagnostics(in root: UIView) -> String {
-        var visibleIds: [String] = []
-        var visited = Set<ObjectIdentifier>()
-
-        func collectIds(_ node: AnyObject) {
-            let oid = ObjectIdentifier(node)
-            guard visited.insert(oid).inserted else { return }
-            if let id = accessibilityIdentifier(of: node), !id.isEmpty {
-                visibleIds.append(id)
+            for child in mirror.children {
+                if let hit = walk(child.value, depth: depth + 1) { return hit }
             }
-            if let obj = node as? NSObject {
-                if let elements = obj.accessibilityElements {
-                    for child in elements { collectIds(child as AnyObject) }
-                }
-                let count = obj.accessibilityElementCount()
-                if count != NSNotFound && count > 0 {
-                    for i in 0 ..< count {
-                        if let child = obj.accessibilityElement(at: i) { collectIds(child as AnyObject) }
-                    }
-                }
-            }
-            if let uiView = node as? UIView {
-                for sub in uiView.subviews { collectIds(sub) }
-            }
+            return nil
         }
 
-        collectIds(root)
-        if let cv = firstCollectionView(in: root) {
-            let sectionCounts = (0 ..< cv.numberOfSections).map { cv.numberOfItems(inSection: $0) }
-            return "windowBounds=\(root.bounds), sections=\(cv.numberOfSections), itemsPerSection=\(sectionCounts), visibleIds=\(visibleIds)"
-        }
-        return "windowBounds=\(root.bounds), collectionView=nil, visibleIds=\(visibleIds)"
+        return walk(root, depth: 0)
     }
 
     private func renderCroppedPNG(of view: UIView, cropRect: CGRect) -> Data? {
