@@ -165,7 +165,7 @@ struct PPButtonStyle: ButtonStyle {
             }
             .overlay(borderOverlay)
             .shadow(
-                color: kind == .upgrade ? PPColor.ink.opacity(configuration.isPressed ? 0.04 : 0.16) : Color.clear,
+                color: kind == .upgrade ? PPColor.ink.opacity(configuration.isPressed ? 0.04 : 0.16) : PPColor.ink.opacity(0),
                 radius: configuration.isPressed ? 2 : 6,
                 x: 0,
                 y: configuration.isPressed ? 1 : 3
@@ -187,7 +187,7 @@ struct PPButtonStyle: ButtonStyle {
                 pressed ? PPColor.inkHover : PPColor.ink
                 if !pressed {
                     LinearGradient(
-                        colors: [PPColor.paper.opacity(0.14), Color.clear],
+                        colors: [PPColor.paper.opacity(0.14), PPColor.paper.opacity(0)],
                         startPoint: .top,
                         endPoint: .center
                     )
@@ -203,7 +203,7 @@ struct PPButtonStyle: ButtonStyle {
             RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous)
                 .stroke(PPColor.borderStrong, lineWidth: 1.5)
         case .main, .danger, .upgrade:
-            Color.clear
+            EmptyView()
         }
     }
 }

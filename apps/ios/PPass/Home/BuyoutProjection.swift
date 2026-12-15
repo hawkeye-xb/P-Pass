@@ -36,6 +36,21 @@ struct BuyoutProductButtonModel: Equatable, Identifiable {
     let kind: Kind
     let title: String
     let accessibilityIdentifier: String
+    let isUpgrade: Bool
+
+    init(
+        id: String,
+        kind: Kind,
+        title: String,
+        accessibilityIdentifier: String,
+        isUpgrade: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.accessibilityIdentifier = accessibilityIdentifier
+        self.isUpgrade = isUpgrade
+    }
 }
 
 struct BuyoutValueAnchorModel: Equatable, Identifiable {
@@ -304,7 +319,8 @@ enum BuyoutProjection {
                     id: product.id,
                     kind: .family,
                     title: String(format: L.s("ios_buyout_button_upgrade_family", bundle: bundle), locale: resolvedLocale, formatDisplayPrice(product.displayPrice)),
-                    accessibilityIdentifier: "buyoutFamilyButton"
+                    accessibilityIdentifier: "buyoutFamilyButton",
+                    isUpgrade: true
                 )
             }
             hasMissingProducts = (familyButton == nil)
@@ -317,7 +333,8 @@ enum BuyoutProjection {
                     id: product.id,
                     kind: .personal,
                     title: String(format: L.s("ios_buyout_button_personal", bundle: bundle), locale: resolvedLocale, formatDisplayPrice(product.displayPrice)),
-                    accessibilityIdentifier: "buyoutPersonalButton"
+                    accessibilityIdentifier: "buyoutPersonalButton",
+                    isUpgrade: false
                 )
             }
             familyButton = familyProduct.map { product in
@@ -325,7 +342,8 @@ enum BuyoutProjection {
                     id: product.id,
                     kind: .family,
                     title: String(format: L.s("ios_buyout_button_family", bundle: bundle), locale: resolvedLocale, formatDisplayPrice(product.displayPrice)),
-                    accessibilityIdentifier: "buyoutFamilyButton"
+                    accessibilityIdentifier: "buyoutFamilyButton",
+                    isUpgrade: false
                 )
             }
             hasMissingProducts = (personalButton == nil || familyButton == nil)

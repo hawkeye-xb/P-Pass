@@ -348,13 +348,14 @@ struct BuyoutSummaryContent: View {
                         HStack {
                             Text(model.oneTimeGraceTitle)
                                 .font(PPFont.bodyMedium)
-                                .foregroundStyle(PPColor.waiting)
+                                .foregroundStyle(PPColor.ink)
                             Spacer(minLength: 8)
                             Image(systemName: "chevron.right")
                                 .font(PPFont.caption)
                                 .foregroundStyle(PPColor.ink40)
                         }
                         .contentShape(Rectangle())
+                        .opacity(busy ? 0.5 : 1)
                     }
                     .disabled(busy)
                     .accessibilityIdentifier("buyoutOneTimeGraceButton")
@@ -434,9 +435,9 @@ struct BuyoutSummaryContent: View {
                 if let family = model.familyButton {
                     PPButton(
                         title: family.title,
-                        kind: model.personalButton == nil ? .upgrade : .quiet,
+                        kind: family.isUpgrade ? .upgrade : .quiet,
                         enabled: !busy,
-                        systemImage: model.personalButton == nil ? "person.3.fill" : nil
+                        systemImage: family.isUpgrade ? "person.3.fill" : nil
                     ) {
                         onPurchase(family.id)
                     }

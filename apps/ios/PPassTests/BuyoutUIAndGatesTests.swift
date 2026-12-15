@@ -1123,6 +1123,22 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(beforeGraceTexts.contains("Extend trial by 7 days"))
         XCTAssertTrue(beforeGraceTexts.contains("Available once"))
         XCTAssertEqual(beforeGraceView.model.oneTimeGraceFootnote, "Available once")
+        let busyGraceView = BuyoutSummaryContent(
+            model: beforeGraceView.model,
+            showsCloseButton: true,
+            busy: true,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: { try? app.activateOneTimeGrace() },
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        XCTAssertTrue(busyGraceView.busy)
         var beforeGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1523,7 +1539,9 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let zeroTexts = extractRenderedSwiftUITexts(in: zeroUnlockedView)
-        XCTAssertFalse(zeroTexts.contains { $0.contains("0 original photos") || $0.contains("Zero KB") }, "实际文案: \(zeroTexts)")
+        XCTAssertTrue(zeroUnlockedModel.statMetrics.isEmpty)
+        XCTAssertFalse(zeroTexts.contains("Saved to computer") || zeroTexts.contains("Phone space freed") || zeroTexts.contains("Originals backed up"), "实际文案: \(zeroTexts)")
+        XCTAssertFalse(zeroTexts.contains { $0.contains("0 bytes uploaded") }, "实际文案: \(zeroTexts)")
 
         // 4. 已解锁有 OrderStore 兜底记录（含字节）-> 展示非零张数与总字节，绝不显示 Zero KB
         let fallbackModel = BuyoutProjection.summary(
@@ -1919,14 +1937,52 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US$1.23"), "US $1.23")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("HK$12.34"), "HK $12.34")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("CA$12.34"), "CA $12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("A$1"), "A $1")
     }
 
-    func testFormatDisplayPricePreservesNativeSymbolsAndAlreadySpacedStrings() {
+    func testFormatDisplayPricePreservesNativeSymbolsEdgeCasesAndSpaces() {
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice(""), "")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("$"), "$")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US"), "US")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US$"), "US$")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("$1.23"), "$1.23")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("£12.34"), "£12.34")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("€12.34"), "€12.34")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("¥12"), "¥12")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("￥12"), "￥12")
         XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US $1.23"), "US $1.23")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US\u{00A0}$1.23"), "US\u{00A0}$1.23")
+    }
+
+    func testFamilyOnlyProductOnUnpaidStateDoesNotTriggerUpgradeCTA() {
+        let familyOnly = BuyoutProduct(
+            id: EntitlementConstants.familyProductId,
+            displayName: "Family Lifetime",
+            description: "One-time family unlock",
+            displayPrice: "2.00",
+            price: Decimal(string: "2.00")!,
+            isFamilyShareable: true
+        )
+        for unpaidState in [EntitlementState.notStarted, .trial(daysRemaining: 12), .expiredReadOnly(canExtendGrace: true)] {
+            let model = BuyoutProjection.summary(
+                state: unpaidState,
+                ledger: TrialLedgerRecord(),
+                products: [familyOnly],
+                trigger: .manual
+            )
+            XCTAssertNil(model.personalButton)
+            XCTAssertEqual(model.familyButton?.isUpgrade, false, "\(unpaidState) 仅加载出家庭商品时绝不能误判为升级 CTA")
+        }
+        for upgradeState in [EntitlementState.unlocked(.earlyAdopter), .unlocked(.personal)] {
+            let model = BuyoutProjection.summary(
+                state: upgradeState,
+                ledger: TrialLedgerRecord(),
+                products: [familyOnly],
+                trigger: .manual
+            )
+            XCTAssertNil(model.personalButton)
+            XCTAssertEqual(model.familyButton?.isUpgrade, true, "\(upgradeState) 应显式标记为升级 CTA")
+        }
     }
 }
 
