@@ -1,0 +1,3 @@
+Full-screen viewer now supports on-demand original zoom.
+Smoother Live Photo switching and refined album bars and buttons.
+Added desktop disk checks for originals before mobile space cleanup.

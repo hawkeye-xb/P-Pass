@@ -1,0 +1,3 @@
+View full originals on demand, reading local copies first.
+Added safe space cleanup and single or batch remove from phone.
+One-tap fullscreen immersion, cleaner grid, and source filter.
