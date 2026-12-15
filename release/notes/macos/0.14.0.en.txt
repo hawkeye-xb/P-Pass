@@ -1,0 +1,3 @@
+On-demand original zoom in fullscreen viewer.
+Smoother Live Photo switching; refined album selection bar, back tap target, and top buttons.
+Checks original file presence and size before phone cleanup.
