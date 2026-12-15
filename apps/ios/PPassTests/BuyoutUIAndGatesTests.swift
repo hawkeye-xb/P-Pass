@@ -1123,18 +1123,35 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(beforeGraceTexts.contains("Extend trial by 7 days"))
         XCTAssertTrue(beforeGraceTexts.contains("Available once"))
         XCTAssertEqual(beforeGraceView.model.oneTimeGraceFootnote, "Available once")
-        var enabledGracePNG: Data?
-        try withHostedView(beforeGraceView) { window, pump in
-            pump()
-            let node = try XCTUnwrap(
-                findAccessibilityNode(identifier: "buyoutOneTimeGraceButton", in: window),
-                "宽限行必须渲染在真实视图层级且带 buyoutOneTimeGraceButton 标识"
-            )
-            XCTAssertGreaterThan(node.frame.width, 0)
-            XCTAssertGreaterThanOrEqual(node.frame.height, 20)
-            XCTAssertFalse(node.traits.contains(.notEnabled), "busy=false 时宽限行必须可交互")
-            XCTAssertTrue(node.isEnabled)
-            enabledGracePNG = renderPNG(of: window)
+        let enabledGraceRowPNG: Data
+        do {
+            var captured: Data?
+            try withHostedView(beforeGraceView) { window, pump in
+                pump()
+                let hit = try XCTUnwrap(
+                    findListRowCell(containingAccessibilityIdentifier: "buyoutOneTimeGraceButton", in: window),
+                    "宽限行必须渲染在真实 UICollectionViewCell 列表行容器且带 buyoutOneTimeGraceButton 标识"
+                )
+                XCTAssertGreaterThan(hit.cellFrameInWindow.width, 0)
+                XCTAssertGreaterThanOrEqual(
+                    hit.cellFrameInWindow.height,
+                    PPUI.Layout.rowMinHeight,
+                    "宽限列表行真实高度必须满足 PPUI.Layout.rowMinHeight (\(PPUI.Layout.rowMinHeight))"
+                )
+                XCTAssertGreaterThan(hit.node.frame.width, 0)
+                XCTAssertGreaterThan(hit.node.frame.height, 0)
+                XCTAssertFalse(hit.node.traits.contains(.notEnabled), "busy=false 时宽限行必须可交互")
+                XCTAssertTrue(hit.node.isEnabled)
+                let png = try XCTUnwrap(
+                    renderCroppedPNG(of: window, cropRect: hit.cellFrameInWindow),
+                    "busy=false 宽限行裁切 PNG 不能为空"
+                )
+                let img = try XCTUnwrap(UIImage(data: png))
+                XCTAssertGreaterThan(img.size.width, 0)
+                XCTAssertGreaterThan(img.size.height, 0)
+                captured = png
+            }
+            enabledGraceRowPNG = try XCTUnwrap(captured)
         }
 
         let busyGraceView = BuyoutSummaryContent(
@@ -1154,16 +1171,24 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         )
         try withHostedView(busyGraceView) { window, pump in
             pump()
-            let node = try XCTUnwrap(
-                findAccessibilityNode(identifier: "buyoutOneTimeGraceButton", in: window),
-                "busy=true 时宽限行仍应存在且处于禁用态"
+            let hit = try XCTUnwrap(
+                findListRowCell(containingAccessibilityIdentifier: "buyoutOneTimeGraceButton", in: window),
+                "busy=true 时宽限行列表容器仍应存在且处于禁用态"
             )
-            XCTAssertGreaterThan(node.frame.width, 0)
-            XCTAssertGreaterThanOrEqual(node.frame.height, 20)
-            XCTAssertTrue(node.traits.contains(.notEnabled), "busy=true 时宽限行必须进入 .notEnabled 禁用态")
-            XCTAssertFalse(node.isEnabled)
-            let busyGracePNG = renderPNG(of: window)
-            XCTAssertNotEqual(enabledGracePNG, busyGracePNG, "busy=true 时宽限行必须产生真实视觉禁用变化")
+            XCTAssertGreaterThan(hit.cellFrameInWindow.width, 0)
+            XCTAssertGreaterThanOrEqual(hit.cellFrameInWindow.height, PPUI.Layout.rowMinHeight)
+            XCTAssertGreaterThan(hit.node.frame.width, 0)
+            XCTAssertGreaterThan(hit.node.frame.height, 0)
+            XCTAssertTrue(hit.node.traits.contains(.notEnabled), "busy=true 时宽限行必须进入 .notEnabled 禁用态")
+            XCTAssertFalse(hit.node.isEnabled)
+            let busyGraceRowPNG = try XCTUnwrap(
+                renderCroppedPNG(of: window, cropRect: hit.cellFrameInWindow),
+                "busy=true 宽限行裁切 PNG 不能为空"
+            )
+            let img = try XCTUnwrap(UIImage(data: busyGraceRowPNG))
+            XCTAssertGreaterThan(img.size.width, 0)
+            XCTAssertGreaterThan(img.size.height, 0)
+            XCTAssertNotEqual(enabledGraceRowPNG, busyGraceRowPNG, "busy=true 时宽限行自身裁切区域必须产生真实视觉禁用变化")
         }
         var beforeGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
@@ -1876,6 +1901,39 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         }
 
         return walk(root)
+    }
+
+    private func findListRowCell(
+        containingAccessibilityIdentifier identifier: String,
+        in root: UIView
+    ) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
+        func searchSubviews(of view: UIView) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
+            if let cell = view as? UICollectionViewCell,
+               let node = findAccessibilityNode(identifier: identifier, in: cell)
+            {
+                let frameInRoot = cell.convert(cell.bounds, to: root)
+                return (cell: cell, cellFrameInWindow: frameInRoot, node: node)
+            }
+            for sub in view.subviews {
+                if let hit = searchSubviews(of: sub) { return hit }
+            }
+            return nil
+        }
+
+        return searchSubviews(of: root)
+    }
+
+    private func renderCroppedPNG(of view: UIView, cropRect: CGRect) -> Data? {
+        let clamped = cropRect.intersection(view.bounds)
+        guard !clamped.isNull, clamped.width > 0, clamped.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: clamped.size, format: format)
+        let image = renderer.image { ctx in
+            ctx.cgContext.translateBy(x: -clamped.origin.x, y: -clamped.origin.y)
+            view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
+        return image.pngData()
     }
 
     private func firstCollectionView(in root: UIView) -> UICollectionView? {
