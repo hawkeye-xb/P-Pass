@@ -120,21 +120,32 @@ enum Haptics {
 }
 
 struct PPButton: View {
-    enum Kind { case main, quiet, danger }
+    enum Kind { case main, quiet, danger, upgrade }
     let title: String
     var kind: Kind = .main
     var enabled = true
     var height: CGFloat = PPSize.tapMin
     var fontSize: CGFloat = PPSize.bodyMin
+    var systemImage: String? = nil
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(PPFont.sans(fontSize, .bold))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, PPUI.Layout.chipPaddingX)
-                .frame(maxWidth: .infinity, minHeight: height)
+            Group {
+                if let systemImage {
+                    HStack(spacing: 8) {
+                        Image(systemName: systemImage)
+                            .foregroundStyle(kind == .quiet ? PPColor.ink60 : PPColor.paper)
+                        Text(title)
+                    }
+                } else {
+                    Text(title)
+                }
+            }
+            .font(PPFont.sans(fontSize, .bold))
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, PPUI.Layout.chipPaddingX)
+            .frame(maxWidth: .infinity, minHeight: height)
         }
         .buttonStyle(PPButtonStyle(kind: kind))
         .disabled(!enabled)
@@ -148,19 +159,51 @@ struct PPButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(kind == .quiet ? PPColor.ink60 : PPColor.paper)
-            .background(background(configuration.isPressed), in: RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous)
-                    .stroke(kind == .quiet ? PPColor.borderStrong : Color.clear, lineWidth: 1.5)
+            .background {
+                background(configuration.isPressed)
+                    .clipShape(RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous))
+            }
+            .overlay(borderOverlay)
+            .shadow(
+                color: kind == .upgrade ? PPColor.ink.opacity(configuration.isPressed ? 0.04 : 0.16) : PPColor.ink.opacity(0),
+                radius: configuration.isPressed ? 2 : 6,
+                x: 0,
+                y: configuration.isPressed ? 1 : 3
             )
             .opacity(isEnabled ? 1 : 0.5)
     }
 
-    private func background(_ pressed: Bool) -> Color {
+    @ViewBuilder
+    private func background(_ pressed: Bool) -> some View {
         switch kind {
-        case .main: return pressed ? PPColor.inkHover : PPColor.ink
-        case .danger: return PPColor.act
-        case .quiet: return PPColor.paper
+        case .main:
+            pressed ? PPColor.inkHover : PPColor.ink
+        case .danger:
+            PPColor.act
+        case .quiet:
+            PPColor.paper
+        case .upgrade:
+            ZStack {
+                pressed ? PPColor.inkHover : PPColor.ink
+                if !pressed {
+                    LinearGradient(
+                        colors: [PPColor.paper.opacity(0.14), PPColor.paper.opacity(0)],
+                        startPoint: .top,
+                        endPoint: .center
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var borderOverlay: some View {
+        switch kind {
+        case .quiet:
+            RoundedRectangle(cornerRadius: PPRadius.controlMobile, style: .continuous)
+                .stroke(PPColor.borderStrong, lineWidth: 1.5)
+        case .main, .danger, .upgrade:
+            EmptyView()
         }
     }
 }

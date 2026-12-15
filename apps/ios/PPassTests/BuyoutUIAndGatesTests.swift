@@ -15,6 +15,7 @@ extension BuyoutBodyInspectable where Self: View {
 
 extension BuyoutStatusRowView: BuyoutBodyInspectable {}
 extension BuyoutSummaryContent: BuyoutBodyInspectable {}
+extension BuyoutStatMetricColumn: BuyoutBodyInspectable {}
 extension BuyoutValueAnchorRow: BuyoutBodyInspectable {}
 extension EntitlementHeroSectionView: BuyoutBodyInspectable {}
 extension PPButton: BuyoutBodyInspectable {}
@@ -159,9 +160,14 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let texts = extractRenderedSwiftUITexts(in: summaryView)
-        XCTAssertTrue(texts.contains("Personal Lifetime — 1.00 (One-time)"), "实际文案: \(texts)")
-        XCTAssertTrue(texts.contains("Family Lifetime — 2.00 (Apple Family Sharing, up to 6)"), "实际文案: \(texts)")
-        XCTAssertTrue(texts.contains("0 bytes uploaded to any cloud · $0 monthly fees"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Personal Lifetime · 1.00"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Family Lifetime · 2.00"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("One-time purchase, no subscription. Family Lifetime shares with up to 6 people via Apple Family Sharing."), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("12"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Saved to computer"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("1 MB"), "实际文案: \(texts)")
+        XCTAssertTrue(texts.contains("Phone space freed"), "实际文案: \(texts)")
+        XCTAssertFalse(texts.contains { $0.contains("0 bytes uploaded to any cloud") }, "实际文案: \(texts)")
         XCTAssertTrue(texts.contains("Restore Purchases"), "实际文案: \(texts)")
         XCTAssertTrue(texts.contains("Redeem Code"), "实际文案: \(texts)")
         XCTAssertFalse(texts.contains("Why one-time pricing?"), "实际文案: \(texts)")
@@ -176,7 +182,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             products: [freeProduct],
             trigger: .manual
         )
-        XCTAssertEqual(freeModel.personalButton?.title, "Personal Lifetime — 0.00 (One-time)")
+        XCTAssertEqual(freeModel.personalButton?.title, "Personal Lifetime · 0.00")
     }
 
     func testBuyoutPurchaseOutcomesReloadAndRestoreStateTransitions() async throws {
@@ -355,7 +361,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let partialTexts = extractRenderedSwiftUITexts(in: partialView)
-        XCTAssertTrue(partialTexts.contains("Personal Lifetime — 1.00 (One-time)"), "已加载商品必须可购: \(partialTexts)")
+        XCTAssertTrue(partialTexts.contains("Personal Lifetime · 1.00"), "已加载商品必须可购: \(partialTexts)")
         XCTAssertTrue(partialTexts.contains("Reload Purchase Options"), "缺家庭版时必须保留重载按钮: \(partialTexts)")
 
         let viewModel = BuyoutViewModel()
@@ -384,15 +390,15 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let fullTexts = extractRenderedSwiftUITexts(in: fullView)
-        XCTAssertTrue(fullTexts.contains("Personal Lifetime — 1.00 (One-time)"))
-        XCTAssertTrue(fullTexts.contains("Family Lifetime — 2.00 (Apple Family Sharing, up to 6)"))
+        XCTAssertTrue(fullTexts.contains("Personal Lifetime · 1.00"))
+        XCTAssertTrue(fullTexts.contains("Family Lifetime · 2.00"))
         XCTAssertFalse(fullTexts.contains("Reload Purchase Options"), "全部商品就绪后应隐藏重载按钮")
 
         await viewModel.reloadProductsIfNeeded(app: app)
         XCTAssertEqual(reloadCalls, 1, "全部商品就绪后非强制刷新不再重复请求")
     }
 
-    func testBuyoutStringsHaveZeroRealPricingLiteralsExceptZeroMonthlyCaption() throws {
+    func testBuyoutStringsHaveZeroRealPricingLiterals() throws {
         let enBundle = try XCTUnwrap(Bundle.main.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:)))
         let zhBundle = try XCTUnwrap(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj").flatMap(Bundle.init(path:)))
         let enPath = try XCTUnwrap(enBundle.url(forResource: "IOS", withExtension: "strings"))
@@ -402,16 +408,8 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         let currencyRegex = try NSRegularExpression(pattern: #"(?:\$|¥|€|£)\s*\d+(?:\.\d+)?|\d+\.\d{2}"#)
         for (lang, dict) in [("en", enDict), ("zh-Hans", zhDict)] {
+            XCTAssertNil(dict["ios_buyout_stats_zero_cloud"], "\(lang) 不应再保留冗余云端 0 字节统计行")
             for (key, value) in dict where key.hasPrefix("ios_buyout_") {
-                if key == "ios_buyout_stats_zero_cloud" {
-                    XCTAssertEqual(
-                        value,
-                        lang == "en"
-                            ? "0 bytes uploaded to any cloud · $0 monthly fees"
-                            : "上传至任何云端：0 字节 · 每月订阅费：0"
-                    )
-                    continue
-                }
                 let range = NSRange(value.startIndex..<value.endIndex, in: value)
                 XCTAssertNil(
                     currencyRegex.firstMatch(in: value, range: range),
@@ -476,8 +474,11 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let enTexts = extractRenderedSwiftUITexts(in: enSummaryView)
-        XCTAssertTrue(enTexts.contains("14 original photos & videos backed up to your computer"), "实际文案: \(enTexts)")
-        XCTAssertTrue(enTexts.contains("\(expectedBytes) freed up on this iPhone"), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains("14"), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains("Saved to computer"), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains(expectedBytes), "实际文案: \(enTexts)")
+        XCTAssertTrue(enTexts.contains("Phone space freed"), "实际文案: \(enTexts)")
+        XCTAssertFalse(enTexts.contains { $0.contains("0 bytes uploaded to any cloud") })
 
         app.setLanguage(.zh)
         var zhStatsPNG: Data?
@@ -508,8 +509,11 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let zhTexts = extractRenderedSwiftUITexts(in: zhSummaryView)
-        XCTAssertTrue(zhTexts.contains("已向电脑备份原图与视频：14 项"), "实际文案: \(zhTexts)")
-        XCTAssertTrue(zhTexts.contains("已为这台 iPhone 释放空间：\(expectedBytes)"), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains("14"), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains("已存到电脑"), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains(expectedBytes), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains("已腾出空间"), "实际文案: \(zhTexts)")
+        XCTAssertFalse(zhTexts.contains { $0.contains("上传至任何云端") })
 
         // Keychain 落盘抛错时，recordBackupSuccessAsync / recordFreedBytesAsync 仅记录日志绝不崩溃
         ledger.throwOnSave = LedgerSaveError.diskDenied
@@ -1115,7 +1119,139 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onRedeem: {},
             onClose: {}
         )
-        XCTAssertTrue(extractRenderedSwiftUITexts(in: beforeGraceView).contains("Need a bit more time? Extend trial by 7 days (once)"))
+        let beforeGraceTexts = extractRenderedSwiftUITexts(in: beforeGraceView)
+        XCTAssertTrue(beforeGraceTexts.contains("Extend trial by 7 days"))
+        XCTAssertTrue(beforeGraceTexts.contains("Available once"))
+        XCTAssertEqual(beforeGraceView.model.oneTimeGraceFootnote, "Available once")
+        let enabledMirrorState = try XCTUnwrap(
+            extractSwiftUIButtonState(
+                matchingText: "Extend trial by 7 days",
+                accessibilityIdentifier: "buyoutOneTimeGraceButton",
+                in: beforeGraceView
+            ),
+            "SwiftUI 视图树中必须存在带 buyoutOneTimeGraceButton 标识的宽限按钮"
+        )
+        XCTAssertTrue(enabledMirrorState.foundIdentifier)
+        XCTAssertEqual(enabledMirrorState.isDisabled, false, "busy=false 时 SwiftUI .disabled 修饰符必须为 false；debug=\(enabledMirrorState.debugInfo)")
+
+        let busyGraceView = BuyoutSummaryContent(
+            model: beforeGraceView.model,
+            showsCloseButton: true,
+            busy: true,
+            loadingProducts: false,
+            statusMessage: nil,
+            errorMessage: nil,
+            onRetryVerification: {},
+            onReloadProducts: {},
+            onPurchase: { _ in },
+            onActivateGrace: { try? app.activateOneTimeGrace() },
+            onRestore: {},
+            onRedeem: {},
+            onClose: {}
+        )
+        let busyMirrorState = try XCTUnwrap(
+            extractSwiftUIButtonState(
+                matchingText: "Extend trial by 7 days",
+                accessibilityIdentifier: "buyoutOneTimeGraceButton",
+                in: busyGraceView
+            )
+        )
+        XCTAssertTrue(busyMirrorState.foundIdentifier)
+        XCTAssertEqual(busyMirrorState.isDisabled, true, "busy=true 时 SwiftUI .disabled 修饰符必须为 true；debug=\(busyMirrorState.debugInfo)")
+
+        let graceIndexPath = IndexPath(item: 0, section: 3)
+        let enabledGraceRowPNG: Data
+        let enabledGraceRowSize: CGSize
+        do {
+            var captured: Data?
+            var capturedSize: CGSize?
+            try withHostedView(beforeGraceView) { window, pump in
+                pump()
+                let hit = try XCTUnwrap(
+                    mountedCollectionViewCell(at: graceIndexPath, in: window),
+                    "宽限行 IndexPath(0, 3) 必须渲染为真实挂载的 UICollectionViewCell；sections=\(collectionViewSectionCounts(in: window))"
+                )
+                XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+                XCTAssertGreaterThan(hit.frameInWindow.width, 0)
+                XCTAssertGreaterThanOrEqual(
+                    hit.frameInWindow.height,
+                    PPUI.Layout.rowMinHeight,
+                    "宽限列表行真实高度必须满足 PPUI.Layout.rowMinHeight (\(PPUI.Layout.rowMinHeight))"
+                )
+                let png = try XCTUnwrap(
+                    renderCroppedPNG(of: window, cropRect: hit.frameInWindow),
+                    "busy=false 宽限行裁切 PNG 不能为空"
+                )
+                let img = try XCTUnwrap(UIImage(data: png))
+                XCTAssertGreaterThan(img.size.width, 0)
+                XCTAssertGreaterThan(img.size.height, 0)
+                captured = png
+                capturedSize = img.size
+            }
+            enabledGraceRowPNG = try XCTUnwrap(captured)
+            enabledGraceRowSize = try XCTUnwrap(capturedSize)
+        }
+
+        try withHostedView(busyGraceView) { window, pump in
+            pump()
+            let hit = try XCTUnwrap(
+                mountedCollectionViewCell(at: graceIndexPath, in: window),
+                "busy=true 时宽限行 IndexPath(0, 3) 仍应存在；sections=\(collectionViewSectionCounts(in: window))"
+            )
+            XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+            XCTAssertGreaterThan(hit.frameInWindow.width, 0)
+            XCTAssertGreaterThanOrEqual(hit.frameInWindow.height, PPUI.Layout.rowMinHeight)
+            let busyGraceRowPNG = try XCTUnwrap(
+                renderCroppedPNG(of: window, cropRect: hit.frameInWindow),
+                "busy=true 宽限行裁切 PNG 不能为空"
+            )
+            let img = try XCTUnwrap(UIImage(data: busyGraceRowPNG))
+            XCTAssertGreaterThan(img.size.width, 0)
+            XCTAssertGreaterThan(img.size.height, 0)
+            XCTAssertEqual(enabledGraceRowSize, img.size, "1200pt 下 busy=false 与 busy=true 裁切图尺寸必须一致")
+            XCTAssertNotEqual(enabledGraceRowPNG, busyGraceRowPNG, "busy=true 时宽限行自身裁切区域必须产生真实视觉禁用变化")
+        }
+        // 矮屏（667pt）虚拟化列表场景下，滚入居中实例化后同样必须稳定命中并可裁切对比
+        let shortEnabledPNG: Data
+        let shortEnabledSize: CGSize
+        do {
+            var captured: Data?
+            var capturedSize: CGSize?
+            try withHostedView(beforeGraceView, windowHeight: 667) { window, pump in
+                pump()
+                let hit = try XCTUnwrap(
+                    mountedCollectionViewCell(at: graceIndexPath, in: window),
+                    "667pt 矮屏下宽限行 IndexPath(0, 3) 必须滚入实例化；sections=\(collectionViewSectionCounts(in: window))"
+                )
+                XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+                XCTAssertTrue(window.bounds.contains(hit.frameInWindow), "667pt 矮屏滚入居中后 frameInWindow 必须完整落在 window.bounds 内")
+                XCTAssertGreaterThanOrEqual(hit.frameInWindow.height, PPUI.Layout.rowMinHeight)
+                let png = try XCTUnwrap(renderCroppedPNG(of: window, cropRect: hit.frameInWindow))
+                let img = try XCTUnwrap(UIImage(data: png))
+                XCTAssertGreaterThan(img.size.width, 0)
+                XCTAssertGreaterThan(img.size.height, 0)
+                captured = png
+                capturedSize = img.size
+            }
+            shortEnabledPNG = try XCTUnwrap(captured)
+            shortEnabledSize = try XCTUnwrap(capturedSize)
+        }
+        try withHostedView(busyGraceView, windowHeight: 667) { window, pump in
+            pump()
+            let hit = try XCTUnwrap(
+                mountedCollectionViewCell(at: graceIndexPath, in: window),
+                "667pt 矮屏 busy=true 下宽限行 IndexPath(0, 3) 必须滚入实例化；sections=\(collectionViewSectionCounts(in: window))"
+            )
+            XCTAssertEqual(hit.sectionCounts, [1, 1, 1, 1, 2])
+            XCTAssertTrue(window.bounds.contains(hit.frameInWindow))
+            XCTAssertGreaterThanOrEqual(hit.frameInWindow.height, PPUI.Layout.rowMinHeight)
+            let shortBusyPNG = try XCTUnwrap(renderCroppedPNG(of: window, cropRect: hit.frameInWindow))
+            let shortBusyImg = try XCTUnwrap(UIImage(data: shortBusyPNG))
+            XCTAssertGreaterThan(shortBusyImg.size.width, 0)
+            XCTAssertGreaterThan(shortBusyImg.size.height, 0)
+            XCTAssertEqual(shortEnabledSize, shortBusyImg.size, "667pt 下 busy=false 与 busy=true 裁切图尺寸必须一致")
+            XCTAssertNotEqual(shortEnabledPNG, shortBusyPNG, "667pt 矮屏下 busy=true 宽限行自身裁切区域必须产生真实视觉禁用变化")
+        }
         var beforeGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1123,7 +1259,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         }
 
         extractButtonActions(in: beforeGraceView)
-            .first { $0.texts.contains("Need a bit more time? Extend trial by 7 days (once)") }?
+            .first { $0.texts.contains("Extend trial by 7 days") }?
             .action()
         XCTAssertEqual(app.entitlementState, .grace(daysRemaining: 7))
         XCTAssertTrue(app.requireWriteOrPresentBuyout(), "激活宽限后应立即恢复写/删权限")
@@ -1148,7 +1284,15 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onRedeem: {},
             onClose: {}
         )
-        XCTAssertFalse(extractRenderedSwiftUITexts(in: afterGraceView).contains("Need a bit more time? Extend trial by 7 days (once)"))
+        XCTAssertFalse(extractRenderedSwiftUITexts(in: afterGraceView).contains("Extend trial by 7 days"))
+        try withHostedView(afterGraceView) { window, pump in
+            pump()
+            XCTAssertEqual(
+                collectionViewSectionCounts(in: window),
+                [1, 1, 1, 2],
+                "激活宽限后 section 3 宽限行必须永久移除，列表结构由 5 段变为 4 段"
+            )
+        }
         var afterGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1314,7 +1458,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(zhEarlyModel.unlockedDetailText?.contains("当前账号本人已永久免费解锁") == true)
         XCTAssertTrue(zhEarlyModel.showsPurchaseSection)
         XCTAssertNil(zhEarlyModel.personalButton)
-        XCTAssertEqual(zhEarlyModel.familyButton?.title, "升级家庭共享版（最多 6 人）— 2.00")
+        XCTAssertEqual(zhEarlyModel.familyButton?.title, "升级 · 2.00")
         XCTAssertFalse(BuyoutProjection.hasMissingProducts([familyProduct], for: .unlocked(.earlyAdopter)))
         XCTAssertTrue(BuyoutProjection.hasMissingProducts([personalProduct], for: .unlocked(.earlyAdopter)))
 
@@ -1328,7 +1472,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(enEarlyModel.unlockedDetailText?.contains("permanently unlocked free for your personal account") == true)
         XCTAssertTrue(enEarlyModel.showsPurchaseSection)
         XCTAssertNil(enEarlyModel.personalButton)
-        XCTAssertEqual(enEarlyModel.familyButton?.title, "Upgrade to Family Sharing (up to 6) — 2.00")
+        XCTAssertEqual(enEarlyModel.familyButton?.title, "Upgrade · 2.00")
 
         // 价格 100% 动态取自 Product.displayPrice（含 0.00）
         let promoEarlyModel = BuyoutProjection.summary(
@@ -1337,7 +1481,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             products: [promoFamilyProduct],
             trigger: .manual
         )
-        XCTAssertEqual(promoEarlyModel.familyButton?.title, "Upgrade to Family Sharing (up to 6) — 0.00")
+        XCTAssertEqual(promoEarlyModel.familyButton?.title, "Upgrade · 0.00")
 
         // 点击早期支持者页的家庭升级按钮直达家庭终身版购买
         var purchasedIds: [String] = []
@@ -1357,10 +1501,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let earlyTexts = extractRenderedSwiftUITexts(in: earlyView)
-        XCTAssertTrue(earlyTexts.contains("Upgrade to Family Sharing (up to 6) — 2.00"), "实际文案: \(earlyTexts)")
+        XCTAssertTrue(earlyTexts.contains("Upgrade · 2.00"), "实际文案: \(earlyTexts)")
         XCTAssertFalse(earlyTexts.contains { $0.contains("Personal Lifetime") })
         extractButtonActions(in: earlyView)
-            .first { $0.texts.contains("Upgrade to Family Sharing (up to 6) — 2.00") }?
+            .first { $0.texts.contains("Upgrade · 2.00") }?
             .action()
         XCTAssertEqual(purchasedIds, [EntitlementConstants.familyProductId])
 
@@ -1404,7 +1548,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let familyTexts = extractRenderedSwiftUITexts(in: familyView)
-        XCTAssertFalse(familyTexts.contains { $0.contains("Upgrade to Family Sharing") })
+        XCTAssertFalse(familyTexts.contains { $0.contains("Upgrade to Family Sharing") || $0.contains("Upgrade · ") })
         XCTAssertFalse(familyTexts.contains { $0.contains("Personal Lifetime") })
         XCTAssertFalse(familyTexts.contains("Reload Purchase Options"))
     }
@@ -1516,7 +1660,9 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let zeroTexts = extractRenderedSwiftUITexts(in: zeroUnlockedView)
-        XCTAssertFalse(zeroTexts.contains { $0.contains("0 original photos") || $0.contains("Zero KB") }, "实际文案: \(zeroTexts)")
+        XCTAssertTrue(zeroUnlockedModel.statMetrics.isEmpty)
+        XCTAssertFalse(zeroTexts.contains("Saved to computer") || zeroTexts.contains("Phone space freed") || zeroTexts.contains("Originals backed up"), "实际文案: \(zeroTexts)")
+        XCTAssertFalse(zeroTexts.contains { $0.contains("0 bytes uploaded") }, "实际文案: \(zeroTexts)")
 
         // 4. 已解锁有 OrderStore 兜底记录（含字节）-> 展示非零张数与总字节，绝不显示 Zero KB
         let fallbackModel = BuyoutProjection.summary(
@@ -1528,8 +1674,8 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         )
         XCTAssertTrue(fallbackModel.showsStatsCard)
         let expectedTotalBytes = ByteCountFormatter.string(fromByteCount: 4_500_000, countStyle: .file)
-        XCTAssertEqual(fallbackModel.backedUpLine, "2 original photos & videos backed up to your computer")
-        XCTAssertEqual(fallbackModel.freedSpaceLine, "Total backed up to your computer: \(expectedTotalBytes)")
+        XCTAssertEqual(fallbackModel.statMetrics.map(\.value), ["2", expectedTotalBytes])
+        XCTAssertEqual(fallbackModel.statMetrics.map(\.label), ["Saved to computer", "Originals backed up"])
 
         L.apply(.zh, defaults: defaults)
         let zhFallbackModel = BuyoutProjection.summary(
@@ -1540,10 +1686,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             fallbackStats: readStats
         )
         XCTAssertTrue(zhFallbackModel.showsStatsCard)
-        XCTAssertEqual(zhFallbackModel.backedUpLine, "已向电脑备份原图与视频：2 项")
-        XCTAssertEqual(zhFallbackModel.freedSpaceLine, "已向电脑备份原图总计：\(expectedTotalBytes)")
+        XCTAssertEqual(zhFallbackModel.statMetrics.map(\.value), ["2", expectedTotalBytes])
+        XCTAssertEqual(zhFallbackModel.statMetrics.map(\.label), ["已存到电脑", "原图总大小"])
 
-        // 5. 已解锁有兜底张数但字节为 0 -> 仅展示张数行，省略空洞的 0 KB 行
+        // 5. 已解锁有兜底张数但字节为 0 -> 仅展示张数指标，省略空洞的 0 KB 指标
         let countOnlyModel = BuyoutProjection.summary(
             state: .unlocked(.earlyAdopter),
             ledger: TrialLedgerRecord(),
@@ -1552,9 +1698,9 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             fallbackStats: BuyoutLocalBackupStats(confirmedCount: 15, confirmedBytes: 0)
         )
         XCTAssertTrue(countOnlyModel.showsStatsCard)
-        XCTAssertNil(countOnlyModel.freedSpaceLine)
+        XCTAssertEqual(countOnlyModel.statMetrics.map(\.id), ["backedUp"])
 
-        // 6. 试用/到期成果单态即使为 0 仍照常展示统计卡
+        // 6. 试用/到期成果单态即使为 0 仍照常展示双栏指标卡
         for nonUnlocked in [EntitlementState.trial(daysRemaining: 10), .expiredReadOnly(canExtendGrace: true)] {
             let trialModel = BuyoutProjection.summary(
                 state: nonUnlocked,
@@ -1564,7 +1710,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
                 fallbackStats: .zero
             )
             XCTAssertTrue(trialModel.showsStatsCard, "\(nonUnlocked) 下应照常展示成果统计卡")
-            XCTAssertNotNil(trialModel.freedSpaceLine)
+            XCTAssertEqual(trialModel.statMetrics.map(\.id), ["backedUp", "freedSpace"])
         }
     }
 
@@ -1685,14 +1831,14 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         return dir
     }
 
-    private func withHostedView<V: View>(_ root: V, _ body: (UIWindow, () -> Void) throws -> Void) throws {
+    private func withHostedView<V: View>(_ root: V, windowHeight: CGFloat = 1200, _ body: (UIWindow, () -> Void) throws -> Void) throws {
         let scene = try XCTUnwrap(
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
             "宿主 App 必须提供可用的 UIWindowScene"
         )
         let host = UIHostingController(rootView: root)
         let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 393, height: 1200)
+        window.frame = CGRect(x: 0, y: 0, width: 393, height: windowHeight)
         window.rootViewController = host
         window.makeKeyAndVisible()
         defer {
@@ -1764,6 +1910,153 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         walk(view)
         return result
+    }
+
+    private func collectionViewSectionCounts(in root: UIView) -> [Int] {
+        guard let cv = firstCollectionView(in: root) else { return [] }
+        return (0 ..< cv.numberOfSections).map { cv.numberOfItems(inSection: $0) }
+    }
+
+    private func mountedCollectionViewCell(
+        at indexPath: IndexPath,
+        in root: UIView
+    ) -> (cell: UICollectionViewCell, frameInWindow: CGRect, sectionCounts: [Int])? {
+        guard let cv = firstCollectionView(in: root),
+              indexPath.section < cv.numberOfSections,
+              indexPath.item < cv.numberOfItems(inSection: indexPath.section)
+        else { return nil }
+        let sectionCounts = (0 ..< cv.numberOfSections).map { cv.numberOfItems(inSection: $0) }
+        cv.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+        root.setNeedsLayout()
+        root.layoutIfNeeded()
+        cv.setNeedsLayout()
+        cv.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+
+        guard let cell = cv.cellForItem(at: indexPath) else { return nil }
+        let expectedWindow = (root as? UIWindow) ?? root.window
+        guard cell.window != nil,
+              cell.window === expectedWindow,
+              cell.isDescendant(of: root),
+              !cell.isHidden,
+              cell.alpha > 0
+        else { return nil }
+        let frameInRoot = cell.convert(cell.bounds, to: root)
+        guard !frameInRoot.isEmpty, root.bounds.contains(frameInRoot) else { return nil }
+        return (cell: cell, frameInWindow: frameInRoot, sectionCounts: sectionCounts)
+    }
+
+    private func extractSwiftUIButtonState(
+        matchingText targetText: String,
+        accessibilityIdentifier targetId: String,
+        in root: Any
+    ) -> (foundIdentifier: Bool, isDisabled: Bool?, debugInfo: String)? {
+        var visited = Set<ObjectIdentifier>()
+
+        func containsString(_ value: Any, target: String, depth: Int = 0) -> Bool {
+            guard depth < 24 else { return false }
+            if let s = value as? String { return s == target }
+            if let sub = value as? Substring { return String(sub) == target }
+            for child in Mirror(reflecting: value).children {
+                if containsString(child.value, target: target, depth: depth + 1) { return true }
+            }
+            return false
+        }
+
+        func disabledState(in value: Any, depth: Int = 0) -> Bool? {
+            guard depth < 12 else { return nil }
+            let mirror = Mirror(reflecting: value)
+            let typeName = String(describing: type(of: value))
+            if typeName.hasPrefix("ModifiedContent<"),
+               let content = mirror.children.first(where: { $0.label == "content" })?.value,
+               let modifier = mirror.children.first(where: { $0.label == "modifier" })?.value
+            {
+                let modType = String(describing: type(of: modifier))
+                let modMirror = Mirror(reflecting: modifier)
+                if modType.contains("Disabled"),
+                   let flag = modMirror.children.first(where: { $0.value is Bool })?.value as? Bool
+                {
+                    return flag
+                }
+                if modType.contains("EnvironmentKeyTransformModifier"),
+                   let transform = modMirror.children.first(where: { $0.value is (inout Bool) -> Void })?.value as? (inout Bool) -> Void
+                {
+                    var isEnabled = true
+                    transform(&isEnabled)
+                    return !isEnabled
+                }
+                if modType.contains("EnvironmentKey"),
+                   let isEnabled = modMirror.children.first(where: { $0.value is Bool })?.value as? Bool
+                {
+                    return !isEnabled
+                }
+                if let nested = disabledState(in: content, depth: depth + 1) {
+                    return nested
+                }
+            }
+            for child in mirror.children {
+                if let nested = disabledState(in: child.value, depth: depth + 1) {
+                    return nested
+                }
+            }
+            return nil
+        }
+
+        func walk(_ value: Any, depth: Int) -> (foundIdentifier: Bool, isDisabled: Bool?, debugInfo: String)? {
+            guard depth < 100 else { return nil }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .class {
+                let oid = ObjectIdentifier(value as AnyObject)
+                guard visited.insert(oid).inserted else { return nil }
+            }
+            if value is String || value is Int || value is Double || value is Bool || value is Font || value is Color || value is Image {
+                return nil
+            }
+            let typeName = String(describing: type(of: value))
+            if typeName.hasPrefix("ModifiedContent<"),
+               let content = mirror.children.first(where: { $0.label == "content" })?.value,
+               let modifier = mirror.children.first(where: { $0.label == "modifier" })?.value,
+               containsString(modifier, target: targetId),
+               extractRenderedSwiftUITexts(in: content).contains(targetText)
+            {
+                return (
+                    foundIdentifier: true,
+                    isDisabled: disabledState(in: content),
+                    debugInfo: String(describing: type(of: content))
+                )
+            }
+            if let inspectable = value as? BuyoutBodyInspectable {
+                for child in inspectable.erasedChildren() {
+                    if let hit = walk(child, depth: depth + 1) { return hit }
+                }
+                return nil
+            }
+            if mirror.displayStyle == .optional {
+                if let unwrapped = mirror.children.first?.value {
+                    return walk(unwrapped, depth: depth + 1)
+                }
+                return nil
+            }
+            for child in mirror.children {
+                if let hit = walk(child.value, depth: depth + 1) { return hit }
+            }
+            return nil
+        }
+
+        return walk(root, depth: 0)
+    }
+
+    private func renderCroppedPNG(of view: UIView, cropRect: CGRect) -> Data? {
+        let clamped = cropRect.intersection(view.bounds)
+        guard !clamped.isNull, clamped.width > 0, clamped.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let renderer = UIGraphicsImageRenderer(size: clamped.size, format: format)
+        let image = renderer.image { ctx in
+            ctx.cgContext.translateBy(x: -clamped.origin.x, y: -clamped.origin.y)
+            view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
+        return image.pngData()
     }
 
     private func firstCollectionView(in root: UIView) -> UICollectionView? {
@@ -1839,6 +2132,12 @@ final class BuyoutUIAndGatesTests: XCTestCase {
                 }
                 return
             }
+            if let forEach = value as? ForEach<[BuyoutStatMetricModel], String, BuyoutStatMetricColumn> {
+                for item in forEach.data {
+                    walk(forEach.content(item), depth: depth + 1)
+                }
+                return
+            }
             if let inspectable = value as? BuyoutBodyInspectable {
                 for child in inspectable.erasedChildren() {
                     walk(child, depth: depth + 1)
@@ -1900,6 +2199,58 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         walk(root, depth: 0)
         return found
+    }
+
+    func testFormatDisplayPriceInsertsSpaceBetweenLetterPrefixAndDollarOnly() {
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US$1.23"), "US $1.23")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("HK$12.34"), "HK $12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("CA$12.34"), "CA $12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("A$1"), "A $1")
+    }
+
+    func testFormatDisplayPricePreservesNativeSymbolsEdgeCasesAndSpaces() {
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice(""), "")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("$"), "$")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US"), "US")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US$"), "US$")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("$1.23"), "$1.23")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("£12.34"), "£12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("€12.34"), "€12.34")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("¥12"), "¥12")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("￥12"), "￥12")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US $1.23"), "US $1.23")
+        XCTAssertEqual(BuyoutProjection.formatDisplayPrice("US\u{00A0}$1.23"), "US\u{00A0}$1.23")
+    }
+
+    func testFamilyOnlyProductOnUnpaidStateDoesNotTriggerUpgradeCTA() {
+        let familyOnly = BuyoutProduct(
+            id: EntitlementConstants.familyProductId,
+            displayName: "Family Lifetime",
+            description: "One-time family unlock",
+            displayPrice: "2.00",
+            price: Decimal(string: "2.00")!,
+            isFamilyShareable: true
+        )
+        for unpaidState in [EntitlementState.notStarted, .trial(daysRemaining: 12), .expiredReadOnly(canExtendGrace: true)] {
+            let model = BuyoutProjection.summary(
+                state: unpaidState,
+                ledger: TrialLedgerRecord(),
+                products: [familyOnly],
+                trigger: .manual
+            )
+            XCTAssertNil(model.personalButton)
+            XCTAssertEqual(model.familyButton?.isUpgrade, false, "\(unpaidState) 仅加载出家庭商品时绝不能误判为升级 CTA")
+        }
+        for upgradeState in [EntitlementState.unlocked(.earlyAdopter), .unlocked(.personal)] {
+            let model = BuyoutProjection.summary(
+                state: upgradeState,
+                ledger: TrialLedgerRecord(),
+                products: [familyOnly],
+                trigger: .manual
+            )
+            XCTAssertNil(model.personalButton)
+            XCTAssertEqual(model.familyButton?.isUpgrade, true, "\(upgradeState) 应显式标记为升级 CTA")
+        }
     }
 }
 
