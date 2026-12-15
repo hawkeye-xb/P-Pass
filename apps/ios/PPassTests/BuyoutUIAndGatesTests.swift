@@ -1954,15 +1954,26 @@ final class BuyoutUIAndGatesTests: XCTestCase {
     private func matchListRowCell(
         _ cell: UICollectionViewCell,
         identifier: String,
-        in root: UIView
+        in root: UIView,
+        collectionView: UICollectionView?
     ) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
+        let expectedWindow = (root as? UIWindow) ?? root.window
+        guard cell.window != nil,
+              cell.window === expectedWindow,
+              cell.isDescendant(of: root),
+              !cell.isHidden,
+              cell.alpha > 0
+        else { return nil }
+        if let cv = collectionView {
+            guard cv.visibleCells.contains(where: { $0 === cell }) else { return nil }
+        }
+        let frameInRoot = cell.convert(cell.bounds, to: root)
+        guard !frameInRoot.isEmpty, root.bounds.intersects(frameInRoot) else { return nil }
         if accessibilityIdentifier(of: cell) == identifier {
-            let frameInRoot = cell.convert(cell.bounds, to: root)
             let traits = cell.accessibilityTraits
             return (cell: cell, cellFrameInWindow: frameInRoot, node: (frame: frameInRoot, traits: traits, isEnabled: !traits.contains(.notEnabled)))
         }
         if let node = findAccessibilityNode(identifier: identifier, in: cell) {
-            let frameInRoot = cell.convert(cell.bounds, to: root)
             return (cell: cell, cellFrameInWindow: frameInRoot, node: node)
         }
         return nil
@@ -1976,7 +1987,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         func searchSubviews(of view: UIView) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
             if let cell = view as? UICollectionViewCell,
-               let hit = matchListRowCell(cell, identifier: identifier, in: root)
+               let hit = matchListRowCell(cell, identifier: identifier, in: root, collectionView: nil)
             {
                 return hit
             }
@@ -1986,12 +1997,26 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             return nil
         }
 
+        func searchVisibleCells() -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
+            if let cv = collectionView {
+                for cell in cv.visibleCells {
+                    if let hit = matchListRowCell(cell, identifier: identifier, in: root, collectionView: cv) {
+                        return hit
+                    }
+                }
+                return nil
+            }
+            return searchSubviews(of: root)
+        }
+
         func finalizeHit(
             _ hit: (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool)),
             preferredIndexPath: IndexPath? = nil
         ) -> (cell: UICollectionViewCell, cellFrameInWindow: CGRect, node: (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool))? {
-            let targetPath = preferredIndexPath ?? collectionView?.indexPath(for: hit.cell)
-            if !root.bounds.contains(hit.cellFrameInWindow), let cv = collectionView, let targetPath {
+            if !root.bounds.contains(hit.cellFrameInWindow),
+               let cv = collectionView,
+               let targetPath = preferredIndexPath ?? cv.indexPath(for: hit.cell)
+            {
                 cv.scrollToItem(at: targetPath, at: .centeredVertically, animated: false)
             }
             root.setNeedsLayout()
@@ -1999,22 +2024,13 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             collectionView?.setNeedsLayout()
             collectionView?.layoutIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-            if let refreshed = matchListRowCell(hit.cell, identifier: identifier, in: root) {
-                return refreshed
-            }
-            if let targetPath,
-               let currentCell = collectionView?.cellForItem(at: targetPath),
-               let refreshed = matchListRowCell(currentCell, identifier: identifier, in: root)
-            {
-                return refreshed
-            }
-            if let refreshed = searchSubviews(of: root) {
-                return refreshed
-            }
-            return nil
+            guard let refreshed = searchVisibleCells(),
+                  root.bounds.contains(refreshed.cellFrameInWindow)
+            else { return nil }
+            return refreshed
         }
 
-        if let hit = searchSubviews(of: root), let finalized = finalizeHit(hit) {
+        if let hit = searchVisibleCells(), let finalized = finalizeHit(hit) {
             return finalized
         }
 
@@ -2029,18 +2045,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
                 cv.setNeedsLayout()
                 cv.layoutIfNeeded()
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                if let cell = cv.cellForItem(at: indexPath),
-                   let hit = matchListRowCell(cell, identifier: identifier, in: root),
-                   let finalized = finalizeHit(hit, preferredIndexPath: indexPath)
+                if let hit = searchVisibleCells(),
+                   let finalized = finalizeHit(hit, preferredIndexPath: cv.indexPath(for: hit.cell) ?? indexPath)
                 {
                     return finalized
-                }
-                for cell in cv.visibleCells {
-                    if let hit = matchListRowCell(cell, identifier: identifier, in: root),
-                       let finalized = finalizeHit(hit, preferredIndexPath: cv.indexPath(for: cell))
-                    {
-                        return finalized
-                    }
                 }
             }
         }
