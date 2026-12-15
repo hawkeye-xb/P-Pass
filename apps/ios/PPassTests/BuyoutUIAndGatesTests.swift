@@ -1123,6 +1123,20 @@ final class BuyoutUIAndGatesTests: XCTestCase {
         XCTAssertTrue(beforeGraceTexts.contains("Extend trial by 7 days"))
         XCTAssertTrue(beforeGraceTexts.contains("Available once"))
         XCTAssertEqual(beforeGraceView.model.oneTimeGraceFootnote, "Available once")
+        var enabledGracePNG: Data?
+        try withHostedView(beforeGraceView) { window, pump in
+            pump()
+            let node = try XCTUnwrap(
+                findAccessibilityNode(identifier: "buyoutOneTimeGraceButton", in: window),
+                "宽限行必须渲染在真实视图层级且带 buyoutOneTimeGraceButton 标识"
+            )
+            XCTAssertGreaterThan(node.frame.width, 0)
+            XCTAssertGreaterThanOrEqual(node.frame.height, 20)
+            XCTAssertFalse(node.traits.contains(.notEnabled), "busy=false 时宽限行必须可交互")
+            XCTAssertTrue(node.isEnabled)
+            enabledGracePNG = renderPNG(of: window)
+        }
+
         let busyGraceView = BuyoutSummaryContent(
             model: beforeGraceView.model,
             showsCloseButton: true,
@@ -1138,7 +1152,19 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onRedeem: {},
             onClose: {}
         )
-        XCTAssertTrue(busyGraceView.busy)
+        try withHostedView(busyGraceView) { window, pump in
+            pump()
+            let node = try XCTUnwrap(
+                findAccessibilityNode(identifier: "buyoutOneTimeGraceButton", in: window),
+                "busy=true 时宽限行仍应存在且处于禁用态"
+            )
+            XCTAssertGreaterThan(node.frame.width, 0)
+            XCTAssertGreaterThanOrEqual(node.frame.height, 20)
+            XCTAssertTrue(node.traits.contains(.notEnabled), "busy=true 时宽限行必须进入 .notEnabled 禁用态")
+            XCTAssertFalse(node.isEnabled)
+            let busyGracePNG = renderPNG(of: window)
+            XCTAssertNotEqual(enabledGracePNG, busyGracePNG, "busy=true 时宽限行必须产生真实视觉禁用变化")
+        }
         var beforeGracePNG: Data?
         try withHostedView(BuyoutSummaryView(trigger: .expiredGate, showsCloseButton: true).environmentObject(app)) { window, pump in
             pump()
@@ -1789,6 +1815,67 @@ final class BuyoutUIAndGatesTests: XCTestCase {
 
         walk(view)
         return result
+    }
+
+    private func accessibilityIdentifier(of node: AnyObject) -> String? {
+        if let ident = node as? UIAccessibilityIdentification {
+            return ident.accessibilityIdentifier
+        }
+        if let obj = node as? NSObject {
+            let sel = NSSelectorFromString("accessibilityIdentifier")
+            if obj.responds(to: sel) {
+                return obj.perform(sel)?.takeUnretainedValue() as? String
+            }
+        }
+        return nil
+    }
+
+    private func findAccessibilityNode(
+        identifier: String,
+        in root: UIView
+    ) -> (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool)? {
+        var visited = Set<ObjectIdentifier>()
+
+        func walk(_ node: AnyObject) -> (frame: CGRect, traits: UIAccessibilityTraits, isEnabled: Bool)? {
+            let oid = ObjectIdentifier(node)
+            guard visited.insert(oid).inserted else { return nil }
+            if accessibilityIdentifier(of: node) == identifier,
+               let obj = node as? NSObject
+            {
+                let frame: CGRect
+                if let uiView = node as? UIView {
+                    let a11yFrame = uiView.accessibilityFrame
+                    frame = a11yFrame.isEmpty ? uiView.convert(uiView.bounds, to: root) : a11yFrame
+                } else {
+                    frame = obj.accessibilityFrame
+                }
+                let traits = obj.accessibilityTraits
+                let controlEnabled = (node as? UIControl)?.isEnabled ?? true
+                return (frame: frame, traits: traits, isEnabled: controlEnabled && !traits.contains(.notEnabled))
+            }
+            if let obj = node as? NSObject {
+                if let elements = obj.accessibilityElements {
+                    for child in elements {
+                        if let hit = walk(child as AnyObject) { return hit }
+                    }
+                }
+                let count = obj.accessibilityElementCount()
+                if count != NSNotFound && count > 0 {
+                    for i in 0 ..< count {
+                        if let child = obj.accessibilityElement(at: i),
+                           let hit = walk(child as AnyObject) { return hit }
+                    }
+                }
+            }
+            if let uiView = node as? UIView {
+                for subview in uiView.subviews {
+                    if let hit = walk(subview) { return hit }
+                }
+            }
+            return nil
+        }
+
+        return walk(root)
     }
 
     private func firstCollectionView(in root: UIView) -> UICollectionView? {
