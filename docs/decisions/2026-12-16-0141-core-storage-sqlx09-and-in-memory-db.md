@@ -45,7 +45,7 @@
   - `INV-1`（`E1`）：`deny.toml` 无 `RUSTSEC-2026-0459` 且 `libsqlite3-sys >= 0.39.0`，`cargo deny check` 全绿；**反证**：退回 `sqlx 0.8.6` 时 `cargo deny check advisories` 必须退出非 0 并命中 `RUSTSEC-2026-0459`。
   - `INV-2`（`E1`）：`cargo clippy --all-targets -- -D warnings`（及 CI `--all-features`）、`cargo fmt --check`、`just lockfile-check` 全绿。
   - `INV-3`（`E1`）：6 处静态拼装转为编译期 `&'static str`，动态拼接均经 `QueryBuilder` / 显式绑定与双引号转义保护，无未审计拼接入口。
-  - `INV-4`（`E2`）：`0.8.6` 存量样式建库（或前置迁移 0015/0016/0017）升级与重开幂等、SHA-384 校验和一致、`VACUUM INTO` 与高版本拒开全部通过。
+  - `INV-4`（`E2`）：在新增集成测试 `crates/storage/tests/sqlx_09_migration_compat.rs` 中，先由真实 `sqlx 0.8.6` 建库并跑完 `0001`–`0018` 全部 18 条迁移、写入业务样本数据（`asset` / `device_profile` / `pairing` / `flow_delivery`），再切至 `sqlx 0.9.1` `Db::open` 打开同一文件，逐条核对升级前后 18 条 `_sqlx_migrations` SHA-384 校验和 100% 一致，并验证原有数据读取、新数据写入、`copy::vacuum_into`、`copy::table_counts` 及 `a_library_from_a_newer_version_is_recognised` 全部通过（不得以「前置迁移 / 新建库」替代真实 `0.8.6` 存量库夹具）。
   - `INV-5`（`E2`）：本地 `cargo test -p storage`（73/73）与 `core-index`（112/112）全绿；`daemon` 全量集成测试因 macOS 本机运行会逐二进制触发防火墙弹窗，交由 PR 的 Linux CI `test (nextest + windows cross-check)` 全量覆盖。
 
 ### Step 2（PR-2 `#1505`）：在 `db.rs` 根治两个内存库入口
@@ -54,10 +54,10 @@
   - `Db::open_in_memory()` 与 `Db::open_in_memory_with_vault()` 统一配置 `.max_connections(1).test_before_acquire(false).idle_timeout(None).max_lifetime(None)`，并在代码注释写明严禁添加 `before_acquire` / `after_connect`（否则重新引入可取消 `.await` 点）。
   - 生产入口 `Db::open()` 与 `Db::open_with_vault()` 保持默认设置与文件库行为，零改动。
 - **`#1505` 验收不变量（`INV-1..4`）**：
-  - `INV-1`（`E2`）：`open_in_memory` 与 `open_in_memory_with_vault` 在连接空闲后经 50 轮 `tokio::select!` 取消 `acquire()` 均不报 `no such table`；**反证**：撤销 `test_before_acquire(false)` 后第 0–1 轮内稳定复现 `no such table`（红→绿→撤销回红）。
+  - `INV-1`（`E2`）：在 `crates/storage/tests/in_memory_cancellation.rs` 中，对 `Db::open_in_memory()` 与 `Db::open_in_memory_with_vault()` 两个入口均执行连续 50 轮空闲连接 `acquire()` 阶段 `tokio::select!` 取消压测后，必须同时断言数据库表结构与预先写入的种子数据完好返回（不能只测不报错）；**反证**：撤销 `test_before_acquire(false)` 后，上述两个入口的取消测试必须在第 0–1 轮内稳定复现 `no such table`（红 → 绿 → 撤销回红）。
   - `INV-2`（`E2`）：50 轮并发写事务 `abort()` 与查询取消后，表结构与既有数据完好且无连接泄漏/死锁。
   - `INV-3`（`E1`）：`Db::open` 与 `Db::open_with_vault` 保持默认配置不变，非测试代码 0 处调用 `open_in_memory*`。
-  - `INV-4`（`E2`）：显式调用 `db.close().await` 仍正常关闭连接池。
+  - `INV-4`（`E2`）：显式调用 `db.close().await` 仍正常关闭连接池，且 PR 及合入前全量 CI 测试（含 Linux CI `test (nextest + windows cross-check)` 中全部 `daemon` 集成测试实际执行）必须全部通过。
 
 ## 理由
 
