@@ -7,10 +7,10 @@ import { GITHUB_URL } from '../../consts';
 <Base
   lang="zh"
   title="使用条款 — P-Pass"
-  description="P-Pass 使用条款：说明 AGPL-3.0 开源许可、Beta 阶段注意事项、用户责任与第三方中继服务边界。"
+  description="P-Pass 使用条款：说明 AGPL-3.0 开源许可、单副本与本地备份提醒、用户责任与第三方中继服务边界。"
   mirror="/terms/"
 >
-  <Legal title="使用条款" updated="2026-12-14" updatedLabel="最后更新：">
+  <Legal title="使用条款" updated="2026-12-16" updatedLabel="最后更新：">
     <p>下载、安装或使用 P-Pass，即表示你同意以下条款。</p>
 
     <h2>软件说明</h2>
@@ -31,9 +31,12 @@ import { GITHUB_URL } from '../../consts';
       <a href={`${GITHUB_URL}/blob/main/TRADEMARKS.zh.md`} rel="external">商标政策</a>。
     </p>
 
-    <h2>Beta 阶段</h2>
+    <h2>单副本与本地备份提醒</h2>
     <p>
-      P-Pass 目前处于 Beta 阶段，可能存在缺陷，版本更新会比较频繁。在此期间，建议为重要照片保留至少一份其他备份，不要把 P-Pass 作为唯一的备份手段。
+      P-Pass 只会把手机照片备份到你选定的那一台电脑上，没有额外的云端副本。建议为重要照片保留至少一份其他备份（例如把照片文件夹拷到另一块移动硬盘），不要只依赖单一电脑或硬盘。
+    </p>
+    <p>
+      Windows 安装包目前未做代码签名。安装时如果系统弹出「Windows 已保护你的电脑」，点「更多信息」，再点「仍要运行」；更多放行说明见<a href="/zh/faq/#install-blocked">常见问题</a>。
     </p>
 
     <h2>你的责任</h2>

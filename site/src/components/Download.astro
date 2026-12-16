@@ -48,10 +48,7 @@ const platforms = [
     {
       platforms.map((p) => (
         <a class="cta" data-os={p.os} href={p.href} rel="external">
-          <span class="cta-main">
-            {t(lang, p.label)}
-            <span class="cta-badge">{t(lang, 'hero.cta.badge')}</span>
-          </span>
+          <span class="cta-main">{t(lang, p.label)}</span>
           <span class="cta-sub">{t(lang, p.sub)}</span>
           <span class="cta-short">{p.short}</span>
         </a>
@@ -60,10 +57,7 @@ const platforms = [
   </div>
   <div class="cta-ios">
     <a class="cta is-primary" href={iphoneUrl} rel="external">
-      <span class="cta-main">
-        {t(lang, 'hero.cta.ios')}
-        <span class="cta-badge">{t(lang, 'hero.cta.badge')}</span>
-      </span>
+      <span class="cta-main">{t(lang, 'hero.cta.ios')}</span>
       <span class="cta-sub">{t(lang, 'hero.cta.ios.sub')}</span>
     </a>
   </div>
@@ -144,7 +138,6 @@ const platforms = [
     border-color: var(--border-strong);
     color: var(--text);
   }
-  .dl:is([data-detected='mac'], [data-detected='win'], [data-detected='android'], [data-detected='ios']) .cta-row .cta:not(.is-primary) .cta-badge,
   .dl:is([data-detected='mac'], [data-detected='win'], [data-detected='android'], [data-detected='ios']) .cta-row .cta:not(.is-primary) .cta-sub {
     display: none;
   }
@@ -212,18 +205,6 @@ const platforms = [
     display: inline-flex;
     align-items: center;
     gap: 0.5rem;
-  }
-  /* Beta badge: amber = waiting (token meaning color). Green is reserved
-     for "photos safely stored" and never appears on this page. */
-  .cta-badge {
-    padding: 0.1rem 0.5rem;
-    border-radius: var(--radius-pill);
-    background: var(--waiting-bg);
-    color: var(--waiting);
-    font-size: 0.72rem;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    line-height: 1.4;
   }
   .cta-sub {
     font-size: 0.8rem;
