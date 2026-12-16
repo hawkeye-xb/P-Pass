@@ -123,7 +123,9 @@
     go("devices");
   }
   function onHashChange() {
-    page = pageFromHash();
+    const next = pageFromHash();
+    if (next !== page || next !== "settings") relocateExpanded = false;
+    page = next;
   }
 
   // 向导是否显示由 Rust 侧 wizard_state 裁决；platformUx 为 null 时向导延后渲染。
