@@ -2,6 +2,7 @@
 //
 // 设置页「更改照片库位置」折叠降权入口与整库搬迁完整真实 DOM 流程回归（#639 / #2391）。
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, handlers } = vi.hoisted(() => {
@@ -248,6 +249,27 @@ describe("#639 / #2391: 设置页「更改照片库位置」折叠降权与整�
     window.location.hash = "#/settings";
     window.dispatchEvent(new HashChangeEvent("hashchange"));
     await vi.advanceTimersByTimeAsync(0);
+    const resetToggle = await screen.findByTestId("change-library-toggle");
+    expect(resetToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("change-library-panel")).toBeNull();
+    expect(screen.queryByTestId("change-library")).toBeNull();
+  });
+
+  it("同一事件循环内连续切换 hash（#/overview → #/settings）时，排队 hashchange 仍将折叠面板复位", async () => {
+    setupRelocateMocks();
+    await openSettingsPage();
+
+    const toggle = screen.getByTestId("change-library-toggle");
+    await fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByTestId("change-library")).toBeTruthy();
+
+    // 同一事件循环 tick 内连续改写 hash，不手动同步 dispatchEvent
+    window.location.hash = "#/overview";
+    window.location.hash = "#/settings";
+    await vi.advanceTimersByTimeAsync(0);
+    await tick();
+
     const resetToggle = await screen.findByTestId("change-library-toggle");
     expect(resetToggle.getAttribute("aria-expanded")).toBe("false");
     expect(screen.queryByTestId("change-library-panel")).toBeNull();

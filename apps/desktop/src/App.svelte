@@ -102,9 +102,14 @@
     { id: "log", label: t("ui.nav_log"), icon: ClockIcon },
     { id: "settings", label: t("ui.settings"), icon: SettingsIcon },
   ];
-  const pageFromHash = () => {
-    const m = (location.hash || "").match(/^#\/(overview|photos|albums|devices|log|settings)$/);
+  const pageFromHash = (rawHash = location.hash) => {
+    const m = (rawHash || "").match(/^#\/(overview|photos|albums|devices|log|settings)$/);
     return m ? m[1] : "overview";
+  };
+  const hashFromUrl = (url) => {
+    if (typeof url !== "string") return "";
+    const idx = url.indexOf("#");
+    return idx >= 0 ? url.slice(idx) : "";
   };
   let page = $state(pageFromHash());
   let relocateExpanded = $state(false);
@@ -122,9 +127,15 @@
     focusedDeviceId = nodeId;
     go("devices");
   }
-  function onHashChange() {
+  function onHashChange(e) {
     const next = pageFromHash();
-    if (next !== page || next !== "settings") relocateExpanded = false;
+    const eventTarget =
+      typeof e?.newURL === "string" && e.newURL.length > 0
+        ? pageFromHash(hashFromUrl(e.newURL))
+        : next;
+    if (next !== page || next !== "settings" || eventTarget !== "settings") {
+      relocateExpanded = false;
+    }
     page = next;
   }
 
