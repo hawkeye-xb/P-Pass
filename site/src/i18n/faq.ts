@@ -117,8 +117,8 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'cost',
           q: 'Does it cost anything?',
           a: [
-            'The desktop apps (macOS and Windows), the Android app, and the AGPL-3.0 source code are free to use and build yourself. On iPhone, the official App Store app includes a 30-day free trial starting from your first backed-up photo and a one-time manual 7-day free grace extension afterward; once the trial or grace period ends, only new backups and phone space cleanup pause until you enable grace or make an optional one-time Personal or Family lifetime unlock.',
-            'Your photos sit on your own computer, so capacity depends only on that disk. Exact iOS unlock prices are shown in your local App Store. Early supporters who already have pre-existing local pairing or backup history from before the unlock model launched—or a verified App Store original download before that cutoff—keep full access at no charge.',
+            'The desktop apps (macOS and Windows), the Android app, and the AGPL-3.0 source code are free to use and build yourself. On iPhone, the official App Store app includes a 30-day base free trial starting from your first backed-up photo: when the base trial ends, only new backups and phone space cleanup pause, and you can manually activate a one-time 7-day free grace extension or make an optional one-time Personal or Family lifetime unlock to resume them; once the 7-day grace period also ends, resuming new backups and cleanup requires a one-time Personal or Family lifetime unlock.',
+            'Your photos sit on your own computer, so capacity depends only on that disk. Exact iOS unlock prices are shown in your local App Store. Early supporters keep full access at no charge on a device with pre-existing local pairing or backup history from before the unlock model launched, or with a verified App Store original download before that cutoff.',
             'Even if you do not unlock on iOS, photos already backed up to your computer always remain free to view and save back to your phone.',
           ],
           more: [{ label: 'iOS trial and one-time unlock details', href: '/faq/#ios-unlock' }],
@@ -127,13 +127,13 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'ios-unlock',
           q: 'How do the iOS trial, grace period, and one-time unlock work?',
           a: [
-            'On iOS, the 30-day free trial starts only after your first backed-up photo (and requires at least 3 active backup days before it ends). When the base trial ends, new backups and phone space cleanup pause; if you have not used it yet, you can manually activate a one-time 7-day free grace extension or unlock a one-time lifetime license to resume them immediately.',
+            'On iOS, the 30-day base free trial starts only after your first backed-up photo (and requires at least 3 active backup days before it ends). When the base trial ends, only new backups and phone space cleanup pause; if you have not used it yet, you can manually activate a one-time 7-day free grace extension or unlock a one-time lifetime license to resume them immediately. Once the 7-day grace period also ends, resuming new backups and cleanup requires a one-time lifetime unlock.',
             {
               list: [
                 'Personal vs. Family: both are one-time lifetime purchases via Apple StoreKit (check your local App Store for the exact price). Family Lifetime uses Apple Family Sharing for up to 6 people, and Personal buyers can upgrade to Family later.',
-                'When the base trial or grace period ends: only new backups (automatic backup and manual send) and phone space cleanup pause, while your backup range settings stay saved; activating the 7-day grace extension or unlocking resumes them. Photos already backed up to your computer always remain free to browse, play, and save back to your phone.',
-                'Early supporters: iPhone users with pre-existing local pairing or backup history from before the unlock model launched, or a verified App Store original download before that cutoff, keep full access automatically and can restore that eligibility with the same Apple ID via Restore Purchases.',
-                'Restore Purchases and Redeem Code: open Backup → More on iPhone and tap the trial/unlock status row at the top (shown as "Free Trial", "Grace Period", "Trial Ended (Read-Only)", or "Lifetime Full Access Unlocked" depending on your state) to restore prior purchases or early-supporter eligibility on the same Apple ID, or redeem an Apple offer code.',
+                'When the base trial or 7-day grace ends: only new backups (automatic backup and manual send) and phone space cleanup pause, while your backup range settings stay saved. After the base trial ends, you can resume by activating the one-time 7-day grace extension (if unused) or unlocking; after the 7-day grace also ends, only an active Personal or Family lifetime unlock resumes them. In both read-only states, photos already backed up to your computer always remain free to browse, play, and save back to your phone.',
+                'Early supporters: pre-existing local pairing or backup history from before the unlock model launched keeps full access on that original device only; after reinstalling or switching to another device, tapping Restore Purchases with the same Apple ID restores only a prior lifetime purchase or a verified App Store original download from before that cutoff.',
+                'Restore Purchases and Redeem Code: open Backup → More on iPhone and tap the trial/unlock status row at the top (shown as "Free Trial", "Grace Period", "Trial Ended (Read-Only)", or "Lifetime Full Access Unlocked" depending on your state) to restore a prior lifetime purchase or verified pre-cutoff App Store original download on the same Apple ID, or redeem an Apple offer code.',
               ],
             },
           ],
@@ -410,8 +410,8 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'cost',
           q: '需要付费吗？',
           a: [
-            '电脑端（macOS 和 Windows）、Android 端以及 AGPL-3.0 开源代码都可以免费使用和自建。iOS 官方 App Store 版从第一张照片成功备份起算 30 天免费试用，到期后仅暂停新增备份与手机空间清理，可手动启用一次 7 天免费宽限或一次性买断个人/家庭终身版恢复。',
-            '照片存在你自己的电脑硬盘上，能存多少取决于硬盘剩余空间。iOS 买断具体价格以你所在区的 App Store 显示为准；在买断机制上线前已有本机历史配对/备份记录，或 App Store 已验签首次下载记录早于该上线截止版本的早期支持者，保持免买断资格。',
+            '电脑端（macOS 和 Windows）、Android 端以及 AGPL-3.0 开源代码都可以免费使用和自建。iOS 官方 App Store 版从第一张照片成功备份起算 30 天基础免费试用；基础试用到期后仅暂停新增备份与手机空间清理，可手动启用尚未用过的一次 7 天免费宽限或一次性买断个人/家庭终身版恢复；7 天宽限也到期后同样暂停新增备份与清理，此时须通过个人或家庭一次性终身买断恢复。',
+            '照片存在你自己的电脑硬盘上，能存多少取决于硬盘剩余空间。iOS 买断具体价格以你所在区的 App Store 显示为准；在原设备上已有买断机制上线前本机配对/备份记录，或 App Store 已验签首次下载记录早于该上线截止版本的早期支持者，保持免买断资格。',
             '即使不买断，已经备份到电脑上的照片在手机上也始终可以免费查看和存回相册。',
           ],
           more: [{ label: 'iOS 试用与一次性买断说明', href: '/zh/faq/#ios-unlock' }],
@@ -420,13 +420,13 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'ios-unlock',
           q: 'iOS 的试用、宽限和一次性买断是怎么算的？',
           a: [
-            'iOS 的 30 天免费试用从第一张照片成功备份才开始计时，且至少累计 3 个有备份记录的自然日后才算期满。基础试用到期后，仅暂停新增备份与手机空间清理；如果你还没用过宽限，可手动启用一次 7 天免费宽限，或一次性买断终身版即可恢复。',
+            'iOS 的 30 天基础免费试用从第一张照片成功备份才开始计时，且至少累计 3 个有备份记录的自然日后才算期满。基础试用到期后，仅暂停新增备份与手机空间清理，可手动启用尚未用过的一次 7 天免费宽限，或一次性买断终身版恢复；7 天宽限也到期后，需通过有效的一次性买断恢复。',
             {
               list: [
                 '个人版与家庭共享版：均为通过 Apple StoreKit 完成的一次性终身买断（具体金额以所在区 App Store 为准）。家庭终身版支持苹果家庭共享，最多 6 人共用；先买个人版后续也可以升级家庭共享。',
-                '基础试用或宽限到期后：仅暂停新增备份（自动备份、单次挑图）与手机空间清理，你之前设好的备份范围会保留，手动开启 7 天宽限或买断后即恢复。已备份到电脑上的照片，在手机上始终可免费浏览、播放和存回系统相册。',
-                '早期支持者：本机已有买断机制上线前的历史配对或备份记录，或 App Store 已验签的首次下载记录早于该上线截止版本的用户，会自动保持免买断完整权限，重装或更换设备后可用同一 Apple ID 通过「恢复购买」恢复资格。',
-                '恢复购买与兑换代码：在 iPhone 端进入「备份 → 更多」，点顶部的试用/买断状态行（会按当前状态显示为「免费试用中」「免费延长试用中」「试用已结束（只读模式）」或「已解锁终身完整版」等），即可使用「恢复购买」（同一 Apple ID）或「兑换代码」核销 Apple 兑换码。',
+                '基础试用或 7 天宽限到期后：均仅暂停新增备份（自动备份、单次挑图）与手机空间清理，你之前设好的备份范围会保留。基础试用到期后可手动开启尚未用过的一次 7 天宽限或买断恢复；7 天宽限也到期后，只能通过个人或家庭一次性终身买断恢复。在这两个只读阶段下，已备份到电脑上的照片在手机上始终可免费浏览、播放和存回系统相册。',
+                '早期支持者：买断机制上线前的本机既有配对或备份记录仅在原设备本地有效；重装或更换设备后，使用同一 Apple ID 点击「恢复购买」可恢复已购买的一次性买断，或符合上线前首次下载条件的 App Store 已验签记录。',
+                '恢复购买与兑换代码：在 iPhone 端进入「备份 → 更多」，点顶部的试用/买断状态行（会按当前状态显示为「免费试用中」「免费延长试用中」「试用已结束（只读模式）」或「已解锁终身完整版」等），即可用同一 Apple ID 点击「恢复购买」（恢复已购买断或上线前 App Store 首次下载验签记录），或使用「兑换代码」核销 Apple 兑换码。',
               ],
             },
           ],
