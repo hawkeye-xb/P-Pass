@@ -117,8 +117,25 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'cost',
           q: 'Does it cost anything?',
           a: [
-            'Open source, and you can host it yourself.',
-            'Your photos sit on your own computer, so the only limit is the free space on that disk. The code is open source on GitHub under AGPL-3.0.',
+            'The desktop apps (macOS and Windows), the Android app, and the AGPL-3.0 source code are free to use and build yourself. On iPhone, the official App Store app includes a free trial and a one-time free grace extension, with an optional one-time purchase afterward to keep backing up and freeing phone space.',
+            'Your photos sit on your own computer, so capacity depends only on that disk. On iOS, you can choose either a Personal or Family Sharing one-time unlock (prices are shown in your local App Store). Early supporters who used P-Pass on earlier builds keep full access at no charge.',
+            'Even if you do not unlock on iOS, photos already backed up to your computer always stay viewable and saveable back to your phone.',
+          ],
+          more: [{ label: 'iOS trial and one-time unlock details', href: '/faq/#ios-unlock' }],
+        },
+        {
+          id: 'ios-unlock',
+          q: 'How do the iOS trial, grace period, and one-time unlock work?',
+          a: [
+            'On iOS, the 30-day free trial starts only after your first backed-up photo (and requires at least 3 active backup days before it ends). When the base trial ends, you can activate a one-time 7-day free grace extension before deciding whether to unlock.',
+            {
+              list: [
+                'Personal vs. Family: both are one-time purchases via Apple StoreKit (check your local App Store for the exact price). Family Lifetime uses Apple Family Sharing for up to 6 people, and Personal buyers can upgrade to Family later.',
+                'If you do not unlock: automatic backup, manual send, and phone space cleanup pause, while your backup range settings stay saved. Photos already on your computer remain browsable, playable, and saveable back to your phone at any time.',
+                'Early supporters: iPhone users who already backed up on builds prior to 0.14.0 keep full access automatically without purchasing.',
+                'Restore Purchases and Redeem Code: open Settings on iPhone and tap the Lifetime Full Access row to restore prior purchases on the same Apple ID or redeem an Apple offer code.',
+              ],
+            },
           ],
         },
         {
@@ -142,7 +159,7 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: 'Will it run on my phone and computer?',
           a: [
             'The computer can be a Mac with an M-series chip or a PC running 64-bit Windows. The phone can be any Android phone on 8.0 or newer, or an iPhone on iOS 16 or newer.',
-            'The iPhone app is on the App Store. In mainland China the App Store does not list it, so it is installed through TestFlight there. On an iPhone, backups run while P-Pass is open; whether iOS lets them continue in the background is up to the system. iOS gives third-party apps limited background time, so background backup works differently from Android.',
+            'The iPhone app is available from the App Store; in mainland China it is not listed there, so it is installed through TestFlight instead. On Android, backups run automatically in the background on Wi-Fi. On iPhone, backups run while P-Pass is open; with "Send in the background" turned on, iOS can continue transfers overnight when the phone is plugged in on Wi-Fi, and on iOS 26 or newer hand-picked transfers keep running in the background with live progress on the Dynamic Island and lock screen.',
           ],
           more: [{ label: 'How to install on an iPhone', href: '/faq/#iphone-testflight' }],
         },
@@ -259,8 +276,8 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
             {
               list: [
                 'Phone home screen: one standing line, "Phone 1,234 · backed up 1,180 · waiting 54", plus the time of the last success.',
-                "Photos on the phone: everything already on the computer is browsable there.",
-                "Photos page in the computer app: the same library as a thumbnail wall.",
+                'Photos and Albums on the phone: everything already on the computer is browsable there—even offline via the local index—with on-demand full-resolution originals, Live Photo / Motion Photo playback (marked LIVE), on-demand video streaming, and batch save-back or sharing.',
+                'Photos and Albums in the computer app: the same library with device filtering, shared family albums, full-screen original zoom (including HEIC and common RAW files), on-demand video streaming, and a shortcut to reveal the original file.',
                 'The photo folder on the computer: the original files are in it, and they open with a double-click.',
                 'Activity in the computer app: who backed up what, and when.',
               ],
@@ -278,14 +295,25 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: 'If I delete a photo on my phone, is the copy gone too?',
           a: [
             'No, it stays. Backup only ever adds.',
-            'To remove photos from the computer, delete the originals on the phone first, then delete them in the photo folder. If you delete only on the computer, photos still on the phone are sent again at the next backup.',
+            'To remove photos from the computer as well, delete them on the phone first and then delete them in the computer folder (deleting only on the computer means photos still on the phone are sent again next time). If you only want to free up phone storage while keeping the computer originals, use Free up phone space or Remove from phone inside P-Pass.',
+          ],
+          more: [{ label: 'How to safely free up phone space', href: '/faq/#free-up-space' }],
+        },
+        {
+          id: 'free-up-space',
+          q: 'How does "Free up phone space" work, and is it safe?',
+          a: [
+            'Before removing anything from your phone, P-Pass checks your computer directly to confirm each original file exists on disk with matching file size, then moves only verified phone copies to your system trash—never deleting them permanently.',
+            'On iOS, photos move to Recently Deleted for 30 days; on Android 11 or newer, they move to the system Trash for 30 days (empty the system trash if you want storage reclaimed immediately). Android 8–10 lacks a system trash API, so one-tap space cleanup is only available on iOS and Android 11+.',
+            'By default, P-Pass protects favorites and recent photos (you can choose older than 7, 30, or 90 days, or all backed-up photos), checks both the still image and motion video for Live Photos, and skips authorized folders. You can also remove individual or batch-selected backed-up photos from your phone inside Photos or Albums while the computer copy stays intact and viewable in P-Pass. On iPhone, if iCloud Photos is turned on, moving items to Recently Deleted also removes them from iCloud.',
           ],
         },
         {
           id: 'family-visibility',
           q: 'Can my family see the photos on my phone?',
           a: [
-            'Yes. Phones paired to the same computer share one library, and everyone can see what the others backed up.',
+            'Yes. Phones paired to the same computer share one library, and everyone can browse what the others backed up.',
+            'You can filter the timeline by source device, or organize highlights into shared family albums across devices. Deleting a shared album only removes the album references and never deletes the original files.',
           ],
         },
         {
@@ -293,8 +321,9 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: 'Where are the photos kept on the computer?',
           a: [
             'In the folder you chose, as ordinary original files that open with a double-click.',
-            "The app's Photos page browses the same library as thumbnails. Inside the folder each phone gets its own directory, named after a device id.",
+            'Inside that folder each phone gets its own directory named after a device id, while the SQLite index and thumbnails stay in local app data. You can put the photo library on an external drive—when idle it can be safely ejected, and unplugging pauses backup without wiping the index. To move to a bigger drive or another folder later, use Change library location in desktop Settings to relocate the whole library without re-pairing any phones.',
           ],
+          more: [{ label: 'External drives and library relocation guide', href: '/guides/photo-backup-external-drive/' }],
         },
         {
           id: 'new-phone',
@@ -381,8 +410,25 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'cost',
           q: '需要付费吗？',
           a: [
-            '开源的，可以自建。',
-            '照片存在你自己电脑的硬盘上，能存多少取决于那块硬盘还剩多少空间。代码开源在 GitHub 上（AGPL-3.0）。',
+            '电脑端（macOS 和 Windows）、Android 端以及 AGPL-3.0 开源代码都可以免费使用和自建。iOS 官方 App Store 版包含基础免费试用与到期后一次免费宽限，之后继续自动备份和安全释放手机空间需要一次性买断解锁。',
+            '照片存在你自己的电脑硬盘上，能存多少取决于硬盘剩余空间。iOS 买断分为个人版和家庭共享版，具体价格以你所在区的 App Store 显示为准；此前已使用过早期版本的老用户保持免买断资格。',
+            '即使不买断，已经备份到电脑上的照片在手机上也始终可以浏览和存回相册。',
+          ],
+          more: [{ label: 'iOS 试用与一次性买断说明', href: '/zh/faq/#ios-unlock' }],
+        },
+        {
+          id: 'ios-unlock',
+          q: 'iOS 的试用、宽限和一次性买断是怎么算的？',
+          a: [
+            'iOS 的 30 天免费试用从你首次成功备份照片才开始计时，且至少累计 3 个有备份记录的自然日后才算期满。基础试用到期后，如果你还没用过宽限，可以先开启一次 7 天免费延长试用，再决定是否买断。',
+            {
+              list: [
+                '个人版与家庭共享版：均为通过 Apple StoreKit 完成的一次性买断（具体金额以所在区 App Store 为准）。家庭终身版支持苹果家庭共享，最多 6 人共用；先买个人版后续也可以升级家庭共享。',
+                '不买断会怎样：自动备份、单次挑图和释放手机空间会暂停，你之前设好的备份范围会保留；已经备份到电脑上的照片，在手机上始终可以浏览、播放并存回系统相册。',
+                '早期支持者：在 0.14.0 之前就已使用 P-Pass 备份过的老用户会自动保持免买断完整权限，重装或更换设备后可通过「恢复购买」找回。',
+                '恢复购买与兑换代码：在 iPhone 端的「备份 → 更多」顶部进入终身完整版页面，即可使用「恢复购买」（同一 Apple ID）或「兑换代码」核销 Apple 兑换码。',
+              ],
+            },
           ],
         },
         {
@@ -406,7 +452,7 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: '我的手机和电脑能装吗？',
           a: [
             '电脑可以是 M1 及以后的 Mac，也可以是 64 位 Windows 电脑。手机可以是 Android 8.0 以上的任意牌子，也可以是 iOS 16 及以上的 iPhone。',
-            'iPhone 版在中国大陆通过 TestFlight 安装，中国大陆的 App Store 里没有 P-Pass；在中国大陆以外，可以直接从 App Store 下载。iPhone 上的备份在打开 P-Pass 时进行，离开 App 后能否在后台接着传由 iOS 决定。iOS 给第三方 App 的后台运行时间有限，后台备份体验与 Android 不同。',
+            'iPhone 版在中国大陆通过 TestFlight 安装，中国大陆的 App Store 里没有 P-Pass；在中国大陆以外，可以直接从 App Store 下载。Android 支持在 Wi-Fi 下后台自动备份；iPhone 上打开 P-Pass 即可备份，开启「后台继续传输」后可在插电并连上 Wi-Fi 时夜间自动续传，iOS 26 及以上版本还支持手选传图切到后台持续传输，并在灵动岛和锁屏显示实时进度。',
           ],
           more: [{ label: 'iPhone 怎么安装', href: '/zh/faq/#iphone-testflight' }],
         },
@@ -529,8 +575,8 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
             {
               list: [
                 '手机首页：常驻一行「手机 1,234 张 · 已备份 1,180 · 待备份 54」，以及最后一次成功的时间。',
-                '手机上的「照片」页：已经备份到电脑的照片都在这里，能翻能看。',
-                '电脑端 App 的「照片」页：同一个照片库的缩略图墙。',
+                '手机上的「图库」和「相册」页：已备份的照片都在这里，电脑暂不在线时也能靠本地索引离线浏览；连上电脑后支持按需看原图、直接播放带 LIVE 徽标的实况/动态照片、视频按需流式播放，以及多选批量存回系统相册或分享。',
+                '电脑端 App 的「照片」和「相册」页：同一个照片库的缩略图墙，支持按设备筛选、共享公共相册、全屏原图高清缩放（支持 HEIC 与常见 RAW）、视频按需流式播放以及直接定位原文件。',
                 '电脑上存放照片的文件夹：原文件就在里面，双击即可打开。',
                 '电脑端的「活动记录」：谁在什么时候备份了什么。',
               ],
@@ -548,7 +594,17 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: '手机上删了照片，电脑上那份还在吗？',
           a: [
             '还在。备份只会增加文件，手机上的删除不会同步过来。',
-            '要清掉电脑上的照片，先删手机上的原图，再删电脑文件夹里的。只在电脑上删除时，手机上还有的照片会在下次备份时重新传回来。',
+            '要连电脑上的备份一起清掉，先删手机上的原图，再删电脑文件夹里的（只在电脑上删时，手机里还在的照片会在下次备份时重传）。如果只是想保留电脑原图、腾出手机空间，可以直接用 App 里的「释放手机空间」或「从手机移除」。',
+          ],
+          more: [{ label: '怎样安全释放手机空间', href: '/zh/faq/#free-up-space' }],
+        },
+        {
+          id: 'free-up-space',
+          q: '「释放手机空间」安全吗？具体是怎么删的？',
+          a: [
+            '安全。在动手机上的任何一张照片前，P-Pass 都会先向电脑实盘核对原图文件是否存在且大小一致，全部验真通过后，只把手机上的那份移入系统回收站，绝不直接永久删除。',
+            'iOS 会移入系统 30 天「最近删除」，Android 11 及以上会移入系统 30 天「回收站」，30 天内随时可恢复，想立刻腾空间再去系统相册清空回收站即可。Android 8–10 没有系统回收站机制，为防误删不提供一键释放，该功能支持 iOS 和 Android 11 及以上。',
+            '释放时默认保护个人收藏和较近的照片（可按 7 天前、30 天前、90 天前或全部筛选），Live Photo 会同时核验静图和动态视频片段，授权的素材文件夹也不会被纳入代删。你也可以在图库、相册或大图菜单里单张或批量「从手机移除」，电脑原图不受影响，App 里仍可继续浏览和按需看原图。如果在 iPhone 上开启了 iCloud 照片，移入「最近删除」会同步从 iCloud 移除。',
           ],
         },
         {
@@ -556,6 +612,7 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: '家人能看到我手机里的照片吗？',
           a: [
             '能。连到同一台电脑的手机共用一个照片库，互相都看得到。',
+            '全家可以按来源设备筛选照片，也可以一起创建和管理「公共相册」。删除公共相册只会移除引用，不会删掉任何原始文件。',
           ],
         },
         {
@@ -563,8 +620,9 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           q: '照片在电脑上存放在哪里？',
           a: [
             '在你选择的文件夹里，是普通的原文件，双击即可打开。',
-            '电脑端 App 的「照片」页也能翻看缩略图。文件夹里按手机分开存放，目录名是设备编号。',
+            '文件夹里按手机分开存放，目录名是设备编号；索引数据库和缩略图则单独放在电脑系统盘的应用数据目录里。你可以把照片库放在外接硬盘上，空闲时随时可以安全弹出，忘插硬盘只会暂停备份、不会清空索引。以后想换更大的硬盘，在电脑端设置里用「更改照片库位置」就能整库搬迁并逐项校验，手机不用重新扫码配对。',
           ],
+          more: [{ label: '外接硬盘与整库搬迁指南', href: '/zh/guides/photo-backup-external-drive/' }],
         },
         {
           id: 'new-phone',

@@ -18,7 +18,7 @@ Download: [P-Pass on the App Store (iPhone)](https://apps.apple.com/app/id682214
 | Dimension | Mylio Photos (Dec 2026) | P-Pass (Current Release) |
 | :--- | :--- | :--- |
 | Primary scope | Cross-device photo manager, RAW catalog, AI tagging, multi-vault sync | Phone-to-home-computer backup and shared family timeline |
-| Published pricing | $240/year individual ($360 for 2 years); Pro $480/year; optional SecureCloud extra | All platforms currently free (Mac, Windows, iOS, Android APK); AGPL-3.0 open source |
+| Published pricing | $240/year individual ($360 for 2 years); Pro $480/year; optional SecureCloud extra | Mac, Windows, Android APK, and AGPL-3.0 source code are free; iOS App Store app includes a free trial and one-time grace extension, with an optional one-time Personal or Family unlock afterward (see local App Store) |
 | Storage layout | Managed Vaults and Linked Folders | Plain original folders on your Mac or external drive |
 | Account and setup | Account registration and plan selection; includes guided onboarding options | No account; install on Mac, scan QR code, pick albums |
 

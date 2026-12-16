@@ -27,7 +27,15 @@ export function softwareApplication(lang: Lang): JsonLd {
     url: lang === 'zh' ? `${SITE_URL}/zh/` : `${SITE_URL}/`,
     applicationCategory: 'MultimediaApplication',
     operatingSystem: 'macOS, Windows, Android, iOS',
-    offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+    offers: {
+      '@type': 'Offer',
+      price: '0',
+      priceCurrency: 'USD',
+      description:
+        lang === 'zh'
+          ? '桌面端（macOS、Windows）、Android 与开源代码免费使用；iOS App Store 版含免费试用与一次宽限，之后继续备份与释放空间需一次性应用内买断（具体以所在区 App Store 为准）。'
+          : 'Free for macOS, Windows, Android, and AGPL-3.0 self-building; the iOS App Store app includes a free trial and one-time grace extension, with an optional one-time in-app unlock afterward (see local App Store).',
+    },
     license: 'https://www.gnu.org/licenses/agpl-3.0.html',
     downloadUrl: RELEASES_URL,
     sameAs: lang === 'zh' ? [GITHUB_URL] : [GITHUB_URL, BLUESKY_URL, YOUTUBE_URL],

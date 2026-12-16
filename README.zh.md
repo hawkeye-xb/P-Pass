@@ -4,7 +4,7 @@
 
 家庭照片备份：iPhone 和 Android 手机上的照片自动备份到自己家的电脑，全家跨设备浏览。无云端存储，无需注册账号。原始文件即真相，索引可随时从原图重建。
 
-**里程碑与状态**：[docs/ROADMAP.md](docs/ROADMAP.md) · **官网**：[p-pass.hawkeye-xb.com](https://p-pass.hawkeye-xb.com/) · [Bluesky](https://bsky.app/profile/p-pass.hawkeye-xb.com) · [YouTube](https://www.youtube.com/@p-pass-photos)
+**里程碑与状态**：[docs/ROADMAP.md](docs/ROADMAP.md) · **官网**：[p-pass.hawkeye-xb.com](https://p-pass.hawkeye-xb.com/)（[常见问题](https://p-pass.hawkeye-xb.com/zh/faq/) · [使用指南](https://p-pass.hawkeye-xb.com/zh/guides/)） · [Bluesky](https://bsky.app/profile/p-pass.hawkeye-xb.com) · [YouTube](https://www.youtube.com/@p-pass-photos)
 
 ![P-Pass 概览：手机自动备份、家用电脑桌面端与原始文件夹](docs/images/overview-triptych.png)
 
@@ -17,7 +17,7 @@
 - **按需查看原图与视频流式播放**：电脑和手机均支持按需查看原图（桌面端全屏看图器支持原图高清缩放、1440 像素预览、HEIC/RAW 格式与直接定位原文件；手机端支持单击一键沉浸全屏看图），同时四端均支持视频按需流式播放，边下边播、不占多余空间。
 - **手机离线浏览与批量存回**：手机端内置离线索引与本地缓存，电脑暂不在线时也能流畅浏览已索引的图库与相册，并支持多选批量存回系统相册或分享。
 - **安全释放手机空间（iOS 及 Android 11 及以上）**：释放前自动检查电脑端原图文件是否存在及大小是否一致，支持按时间范围安全清理并保护个人收藏，也可在图库、相册或大图菜单中单张或批量从手机移除已备份照片，不影响电脑端原图。
-- **iOS 免费试用与一次性买断边界**：iOS 端基础试用到期后，尚未使用过免费宽限的用户可先启用一次免费宽限继续备份和释放手机空间，宽限到期后才需一次性买断解锁；即使不买断，已备份的照片也永久可浏览和存回手机。
+- **iOS 免费试用与一次性买断边界**：桌面端（macOS / Windows）、Android 与 AGPL-3.0 开源代码免费使用与自建。iOS 端基础试用到期后，尚未使用过免费宽限的用户可先启用一次免费宽限继续备份和释放手机空间，宽限到期后才需一次性买断解锁（个人版或家庭共享版，具体以所在区 App Store 为准）；即使不买断，已备份的照片也永久可浏览和存回手机。
 - **跨平台后台续传**：Android 支持 Wi-Fi 下后台自动备份；iOS 支持连接电源与网络后的夜间自动续传，iOS 26 及以上版本支持手选传图切到后台持续传输并在灵动岛与锁屏展示进度。
 - **外接硬盘与整库搬迁**：支持将照片库放在外接硬盘（空闲时可随时弹出，拔盘即停保护索引），也能在桌面端把整个照片库连同原有文件一起搬迁到新文件夹或硬盘，手机无需重新扫码。
 - **中英文界面切换**：桌面端与手机端均支持在「跟随系统 / 中文 / English」之间实时切换界面语言。
