@@ -69,3 +69,5 @@ futures-core.workspace = true
 # (`Endpoint::online()` never resolves for relay-less loopback configs), so the
 # probe-window tests exercise the production path without TLS trust setup.
 iroh-relay = { version = "1.6.0", features = ["server"] }
+# #2410 INV-3：测试用平台能力（守住 arch-check B.2，不把 target_os 写进 crates/transport）。
+platform = { path = "../platform", features = ["test-support"] }

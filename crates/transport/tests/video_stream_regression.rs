@@ -3,19 +3,12 @@
 //! invalid / empty / pre-cancelled reads fail without breaking subsequent reads.
 
 use std::fs;
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
 use transport::{
     Blobs, IrohTransport, TransportConfig, VideoRangeStream, ALPN_BLOBS, MAX_VIDEO_RANGE_READ_BYTES,
 };
-
-fn loopback_v4() -> TransportConfig {
-    let mut cfg = TransportConfig::loopback(vec![ALPN_BLOBS.to_owned()]);
-    cfg.bind_addr = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
-    cfg
-}
 
 fn deterministic_video(len: usize, seed: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(len);
@@ -43,14 +36,18 @@ async fn independent_streams_close_isolated_and_rejected_reads_preserve_stream()
     fs::write(&src, &payload).unwrap();
     let hash = *blake3::hash(&payload).as_bytes();
 
-    let ptp = IrohTransport::bind(loopback_v4()).await.unwrap();
+    let ptp = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.to_owned()]))
+        .await
+        .unwrap();
     let mut pblobs = Blobs::open(&ptp, &dir.path().join("provider-store"))
         .await
         .unwrap();
     pblobs.serve();
     let ticket = pblobs.push(hash, &src).await.unwrap();
 
-    let ctp = IrohTransport::bind(loopback_v4()).await.unwrap();
+    let ctp = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.to_owned()]))
+        .await
+        .unwrap();
     let stream_a = VideoRangeStream::open(
         &ctp,
         &dir.path().join("stream-a"),

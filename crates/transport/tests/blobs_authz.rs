@@ -167,7 +167,12 @@ async fn nobody_can_push_into_the_daemon_store() {
     let daemon_addr = ticket.parse::<BlobTicket>().unwrap().addr().clone();
 
     for paired in [false, true] {
+        // #2410：测试端直连回环 daemon，显式锁死 127.0.0.1 并禁 portmapper，避免通配监听弹 macOS 防火墙。
         let ep = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+            .clear_ip_transports()
+            .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled)
+            .bind_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .unwrap()
             .bind()
             .await
             .unwrap();

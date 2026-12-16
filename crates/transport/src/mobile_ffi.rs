@@ -1002,24 +1002,31 @@ fn ms_or(value: u64, default: u64) -> Duration {
     Duration::from_millis(if value == 0 { default } else { value })
 }
 
+fn ctrl_transport_config(config: &CtrlConfig) -> Result<TransportConfig, FfiError> {
+    let secret_key = match config.secret_key.as_deref() {
+        None => None,
+        Some(bytes) => Some(
+            <[u8; 32]>::try_from(bytes)
+                .map_err(|_| invalid(format!("secret key is {} bytes, not 32", bytes.len())))?,
+        ),
+    };
+    let alpns = vec![ALPN_CTRL.to_owned()];
+    // #2410：CtrlConfig.offline 兼用于 LAN-only 跨机直连，必须走 TransportConfig::offline
+    // 保持 bind_addr: None，绝不可用回环锁定到 127.0.0.1。
+    let mut cfg = if config.offline {
+        TransportConfig::offline(alpns)
+    } else {
+        TransportConfig::from_endpoints(config.relay_urls.clone(), alpns)
+    };
+    cfg.secret_key = secret_key;
+    Ok(cfg)
+}
+
 #[uniffi::export]
 impl CtrlClient {
     #[uniffi::constructor]
     pub fn bind(config: CtrlConfig) -> Result<Arc<Self>, FfiError> {
-        let secret_key = match config.secret_key {
-            None => None,
-            Some(bytes) => Some(
-                <[u8; 32]>::try_from(bytes.as_slice())
-                    .map_err(|_| invalid(format!("secret key is {} bytes, not 32", bytes.len())))?,
-            ),
-        };
-        let alpns = vec![ALPN_CTRL.to_owned()];
-        let mut cfg = if config.offline {
-            TransportConfig::loopback(alpns)
-        } else {
-            TransportConfig::from_endpoints(config.relay_urls, alpns)
-        };
-        cfg.secret_key = secret_key;
+        let cfg = ctrl_transport_config(&config)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
@@ -1645,6 +1652,34 @@ mod tests {
         hasher.update(b"hel".to_vec());
         hasher.update(b"lo".to_vec());
         assert_eq!(hasher.finalize_hex(), blake3_hex(b"hello".to_vec()));
+    }
+
+    /// #2410 INV-3：`CtrlConfig { offline: true, .. }` 保持 `bind_addr: None`
+    /// （供 LAN-only 跨机直连），`offline: false` 亦保持 `bind_addr: None`。
+    #[test]
+    fn ctrl_config_offline_keeps_wildcard_bind_addr() {
+        let offline_cfg = ctrl_transport_config(&CtrlConfig {
+            secret_key: Some(vec![0x11; 32]),
+            relay_urls: vec!["https://ignored-when-offline.example".into()],
+            offline: true,
+            bind_timeout_ms: 0,
+        })
+        .unwrap();
+        assert_eq!(offline_cfg.bind_addr, None);
+        assert!(!offline_cfg.n0_services);
+        assert!(offline_cfg.relay_urls.is_empty());
+        assert_eq!(offline_cfg.secret_key, Some([0x11; 32]));
+
+        let prod_cfg = ctrl_transport_config(&CtrlConfig {
+            secret_key: None,
+            relay_urls: vec!["https://relay.example".into()],
+            offline: false,
+            bind_timeout_ms: 0,
+        })
+        .unwrap();
+        assert_eq!(prod_cfg.bind_addr, None);
+        assert!(prod_cfg.n0_services);
+        assert_eq!(prod_cfg.relay_urls, vec!["https://relay.example"]);
     }
 
     /// Loopback daemon stand-in: answers every ctrl request with
