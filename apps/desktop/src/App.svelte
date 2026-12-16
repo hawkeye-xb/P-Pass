@@ -64,6 +64,7 @@
   import FolderOpenIcon from "@lucide/svelte/icons/folder-open";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import ExternalLinkIcon from "@lucide/svelte/icons/external-link";
+  import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
   import EllipsisIcon from "@lucide/svelte/icons/ellipsis";
   import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
   import XIcon from "@lucide/svelte/icons/x";
@@ -106,11 +107,13 @@
     return m ? m[1] : "overview";
   };
   let page = $state(pageFromHash());
+  let relocateExpanded = $state(false);
   let focusedDeviceId = $state(null);
   let highlightedDeviceId = $state(null);
   let highlightDeviceTimer = null;
   function go(id) {
     if (relocLock) return;
+    if (id !== "settings") relocateExpanded = false;
     page = id;
     location.hash = `#/${id}`;
   }
@@ -2104,7 +2107,6 @@
               {/if}
               <div class="mt-[12px] flex flex-wrap gap-[10px]">
                 <Button onclick={openLibrary}>{t("ui.open_library")}</Button>
-                <Button variant="secondary" onclick={chooseFolder} data-testid="change-library">{t("ui.change_library")}</Button>
               </div>
               {#if diskFree !== null && diskTotal !== null && diskPct !== null}
                 <div class="mt-[14px] flex justify-between gap-[12px] border-t border-divider pt-[14px] text-[14px] font-semibold">
@@ -2129,7 +2131,28 @@
                   <span class="text-[14px] font-normal text-ink-40">{t("ui.disk_encryption_off")}</span>
                 </div>
               {/if}
-              <p class="m-0 mt-[10px] text-[13px] leading-[1.6] text-ink-40">{t("ui.library_change_hint")}</p>
+              <div class="mt-[14px] border-t border-divider pt-[12px]" data-testid="change-library-section">
+                <button
+                  type="button"
+                  class="flex w-full cursor-pointer items-center justify-between gap-[12px] rounded-sm bg-transparent py-[2px] text-left font-sans text-[13.5px] font-medium text-ink-40 transition-colors outline-none hover:text-ink focus-visible:ring-2 focus-visible:ring-ring"
+                  aria-expanded={relocateExpanded}
+                  aria-controls="settings-relocate-panel"
+                  data-testid="change-library-toggle"
+                  onclick={() => { relocateExpanded = !relocateExpanded; }}
+                >
+                  <span>{t("ui.change_title")}</span>
+                  <ChevronRightIcon
+                    class={relocateExpanded ? "size-[15px] shrink-0 rotate-90 transition-transform" : "size-[15px] shrink-0 transition-transform"}
+                    aria-hidden="true"
+                  />
+                </button>
+                {#if relocateExpanded}
+                  <div id="settings-relocate-panel" class="mt-[10px]" data-testid="change-library-panel">
+                    <p class="m-0 text-[13px] leading-[1.6] text-ink-40">{t("ui.library_change_hint")}</p>
+                    <Button variant="link" class="mt-[8px]" onclick={chooseFolder} data-testid="change-library">{t("ui.change_library")}</Button>
+                  </div>
+                {/if}
+              </div>
             </Card>
 
             <Card size="flush" class="settings-about-card text-[16px]" data-testid="about-card">

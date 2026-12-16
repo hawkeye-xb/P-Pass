@@ -423,14 +423,22 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(tokensOf(layers.children[1]).has("settings-about-card")).toBe(true);
     expect(tokensOf(layers.children[2]).has("settings-danger-card")).toBe(true);
 
-    // ① 核心区：路径、磁盘水位、打开/搬迁交互
+    // ① 核心区：路径、磁盘水位、打开/搬迁交互（更改照片库位置默认折叠降权，展开后触发）
     const libCard = screen.getByTestId("settings-library-card");
     expect(libCard.textContent).toContain("/Users/demo/照片库");
     expect(screen.getByRole("progressbar", { name: "磁盘空间" }).getAttribute("aria-valuenow")).toBe("95");
     await fireEvent.click(screen.getByRole("button", { name: "打开照片库" }));
     await vi.advanceTimersByTimeAsync(0);
     expect(invokeMock).toHaveBeenCalledWith("reveal_library");
-    await fireEvent.click(screen.getByTestId("change-library"));
+    const relocateToggle = screen.getByTestId("change-library-toggle");
+    expect(relocateToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByTestId("change-library")).toBeNull();
+    await fireEvent.click(relocateToggle);
+    expect(relocateToggle.getAttribute("aria-expanded")).toBe("true");
+    const changeBtn = screen.getByTestId("change-library");
+    expect(tokensOf(changeBtn).has("underline")).toBe(true);
+    expect(tokensOf(changeBtn).has("bg-transparent")).toBe(true);
+    await fireEvent.click(changeBtn);
     await vi.advanceTimersByTimeAsync(0);
     expect(invokeMock).toHaveBeenCalledWith("pick_library_dir", {
       fromDefault: false,

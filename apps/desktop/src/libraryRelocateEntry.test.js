@@ -9,10 +9,13 @@ const raw = readFileSync(fileURLToPath(new URL("./App.svelte", import.meta.url))
 const code = stripSvelteComments(raw.replace(/\r\n/g, "\n"));
 
 describe("#639: 更改照片库位置 = 整库搬迁", () => {
-  it("设置页渲染更改入口与后果说明", () => {
+  it("设置页渲染更改入口与后果说明（默认折叠、低强调文字入口）", () => {
     expect(code).toContain("onclick={chooseFolder}");
     expect(code).toContain('t("ui.change_library")');
     expect(code).toContain('t("ui.library_change_hint")');
+    expect(code).toContain('data-testid="change-library-toggle"');
+    expect(code).toContain('aria-expanded={relocateExpanded}');
+    expect(code).toMatch(/<Button variant="link"[^>]*data-testid="change-library"/);
   });
 
   it("确认后走整库搬迁命令", () => {
