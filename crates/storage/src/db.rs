@@ -49,8 +49,15 @@ impl Db {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")
             .expect("static connection string")
             .foreign_keys(true);
+        // #1505：私有 `:memory:` 单连接池必须关闭 acquire 前 ping 与空闲/寿终回收，
+        // 避免外层取消 `acquire()` 时丢弃唯一连接并关闭整座内存库（`no such table`）。
+        // 严禁后续在此处添加 `before_acquire` / `after_connect` 钩子，否则会重新引入
+        // 可取消的 `.await` 窗口，导致取消后连环关闭唯一连接而丢表。
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .test_before_acquire(false)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(opts)
             .await?;
         Self::ready(pool).await
@@ -78,8 +85,14 @@ impl Db {
         let opts = SqliteConnectOptions::from_str("sqlite::memory:")
             .expect("static connection string")
             .foreign_keys(true);
+        // #1505：同 `open_in_memory`，私有 `:memory:` 单连接池禁止 acquire 前 ping 与
+        // 空闲/寿终回收；严禁后续添加 `before_acquire` / `after_connect` 钩子，否则会
+        // 重新引入可取消 `.await` 窗口导致取消后连环关闭唯一连接而丢表。
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .test_before_acquire(false)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(opts)
             .await?;
         Self::ready_with_vault(pool, vault).await
