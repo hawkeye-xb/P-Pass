@@ -1,0 +1,3 @@
+View originals on demand, reading local files first.
+Added safe cleanup and single/batch remove from phone (Android 11+).
+One-tap fullscreen immersion, trimmed grid badges, and top dropdown filter.

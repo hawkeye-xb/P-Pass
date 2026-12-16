@@ -683,32 +683,69 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         XCTAssertFalse(personal.isFree)
         XCTAssertGreaterThan(family.price, personal.price)
 
-        // 构造临时 .storekit 将个人版动态置为 "0.00" 免费展示
+        // 构造临时 .storekit 将个人版动态置为 "0.00" 免费展示，并使用独立 identifier 避免覆盖原生配置缓存。
         var rawConfig = try XCTUnwrap(
             try JSONSerialization.jsonObject(with: Data(contentsOf: configURL)) as? [String: Any]
         )
+        rawConfig["identifier"] = UUID().uuidString
         var rawProducts = try XCTUnwrap(rawConfig["products"] as? [[String: Any]])
         for i in rawProducts.indices where rawProducts[i]["productID"] as? String == EntitlementConstants.personalProductId {
             rawProducts[i]["displayPrice"] = "0.00"
         }
         rawConfig["products"] = rawProducts
         let freeData = try JSONSerialization.data(withJSONObject: rawConfig, options: [.prettyPrinted])
-        let freeURL = try makeTempDir().appendingPathComponent("FreeOffer.storekit")
+        let freeDir = try makeTempDir()
+        let freeURL = freeDir.appendingPathComponent("FreeOffer.storekit")
         try freeData.write(to: freeURL)
 
         activeSession?.clearTransactions()
         activeSession?.resetToDefaultState()
         activeSession = nil
 
-        let freeSession = try await makeLiveSKTestSessionAndVerifyProductsOrSkip(configURL: freeURL)
-        let freeProducts = try await client.loadProducts()
-        let freePersonal = try XCTUnwrap(freeProducts.first { $0.id == EntitlementConstants.personalProductId })
-        let paidFamily = try XCTUnwrap(freeProducts.first { $0.id == EntitlementConstants.familyProductId })
-        XCTAssertTrue(freePersonal.isFree)
-        XCTAssertEqual(freePersonal.price, 0)
-        XCTAssertNotEqual(freePersonal.displayPrice, personal.displayPrice)
-        XCTAssertFalse(paidFamily.isFree)
-        freeSession.clearTransactions()
+        var freeSession: SKTestSession?
+        var bodyError: Error?
+        do {
+            let createdFreeSession = try await makeLiveSKTestSessionAndVerifyProductsOrSkip(configURL: freeURL)
+            freeSession = createdFreeSession
+            let freeProducts = try await client.loadProducts()
+            let freePersonal = try XCTUnwrap(freeProducts.first { $0.id == EntitlementConstants.personalProductId })
+            let paidFamily = try XCTUnwrap(freeProducts.first { $0.id == EntitlementConstants.familyProductId })
+            XCTAssertTrue(freePersonal.isFree)
+            XCTAssertEqual(freePersonal.price, 0)
+            XCTAssertNotEqual(freePersonal.displayPrice, personal.displayPrice)
+            XCTAssertFalse(paidFamily.isFree)
+        } catch {
+            bodyError = error
+        }
+
+        // 无论正常结束还是中途抛错，均在 tearDown 删除临时目录前切回原生 PPassBuyout.storekit，
+        // 避免 storekitd 持久化残留已删除的 FreeOffer.storekit 配置污染后续测试用例。
+        if let active = activeSession, active !== freeSession {
+            active.clearTransactions()
+            active.resetToDefaultState()
+        }
+        freeSession?.clearTransactions()
+        freeSession?.resetToDefaultState()
+        freeSession = nil
+        activeSession = nil
+
+        var restoreError: Error?
+        do {
+            _ = try await makeLiveSKTestSessionAndVerifyProductsOrSkip(configURL: configURL)
+        } catch {
+            restoreError = error
+        }
+
+        if let restoreError {
+            tempDirsToClean.removeAll { $0 == freeDir }
+            XCTFail("恢复原生 PPassBuyout.storekit 失败，已保留临时配置目录避免 storekitd 悬挂引用：\(restoreError)")
+        }
+        if let bodyError {
+            throw bodyError
+        }
+        if let restoreError {
+            throw restoreError
+        }
     }
 
     /// 无头 `xcodebuild test` 通过 `SKTestSession.buyProduct` / `refundTransaction` / `Transaction.updates` / `Transaction.currentEntitlements` 跑通真 `storekitd` 端到端链路；
@@ -735,28 +772,28 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
 
-        let personalExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁个人版")
-        let personalSub = store.$state
-            .first { $0 == .unlocked(.personal) }
-            .sink { _ in
-                personalExp.fulfill()
-            }
+        // SKTestSession.buyProduct(identifier:) 写入 ASOctaneServer，无头 CI 下 storekitd 异步同步至
+        // Transaction.currentEntitlements 存在传播窗口且不保证推送 Transaction.updates，同时无头环境禁止调用 AppStore.sync()；
+        // 通过有界轮询 store.refresh() 等待传播落地，Transaction.updates 实时链路在 Layer-1 与下方家庭共享撤销监听中持续覆盖。
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.personalProductId)
-        await fulfillment(of: [personalExp], timeout: 10.0)
-        personalSub.cancel()
+        _ = await waitForEntitlementState(
+            store,
+            expected: .unlocked(.personal),
+            skSession: skSession,
+            context: "个人版购买解锁"
+        )
         XCTAssertEqual(store.state, .unlocked(.personal))
         XCTAssertTrue(store.canWriteAndCleanup)
 
-        let familyExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁家庭版")
-        let familySub = store.$state
-            .first { $0 == .unlocked(.family) }
-            .sink { _ in
-                familyExp.fulfill()
-            }
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.familyProductId)
-        await fulfillment(of: [familyExp], timeout: 10.0)
-        familySub.cancel()
+        _ = await waitForEntitlementState(
+            store,
+            expected: .unlocked(.family),
+            skSession: skSession,
+            context: "家庭版购买升级"
+        )
         XCTAssertEqual(store.state, .unlocked(.family))
+        XCTAssertTrue(store.canWriteAndCleanup)
 
         let allTransactions = skSession.allTransactions()
         let personalTx = try XCTUnwrap(
@@ -768,8 +805,14 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
 
         try skSession.refundTransaction(identifier: UInt(personalTx.identifier))
         await store.refresh()
-        XCTAssertEqual(store.state, .unlocked(.family))
-        XCTAssertTrue(store.canWriteAndCleanup)
+        if store.state != .unlocked(.family) || !store.canWriteAndCleanup {
+            let diag = await storeKitDiagnostics(store: store, skSession: skSession)
+            XCTAssertEqual(store.state, .unlocked(.family), "仅退个人版后应维持家庭版解锁。现场诊断：\(diag)")
+            XCTAssertTrue(store.canWriteAndCleanup, "仅退个人版后仍应允许写入与清理。现场诊断：\(diag)")
+        } else {
+            XCTAssertEqual(store.state, .unlocked(.family))
+            XCTAssertTrue(store.canWriteAndCleanup)
+        }
 
         let rollbackExp = expectation(description: "等待真实 SKTestSession 退款撤销回退到只读态")
         let rollbackSub = store.$state
@@ -778,10 +821,23 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
                 rollbackExp.fulfill()
             }
         try skSession.refundTransaction(identifier: UInt(familyTx.identifier))
-        await fulfillment(of: [rollbackExp], timeout: 10.0)
+        await fulfillment(of: [rollbackExp], timeout: 15.0)
         rollbackSub.cancel()
-        XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
-        XCTAssertFalse(store.canWriteAndCleanup)
+        if store.state != .expiredReadOnly(canExtendGrace: true) || store.canWriteAndCleanup {
+            let diag = await storeKitDiagnostics(store: store, skSession: skSession)
+            XCTAssertEqual(
+                store.state,
+                .expiredReadOnly(canExtendGrace: true),
+                "退掉家庭版后应通过实时 Transaction.updates 回退到只读态。现场诊断：\(diag)"
+            )
+            XCTAssertFalse(
+                store.canWriteAndCleanup,
+                "退掉家庭版后应立即禁止写入与清理。现场诊断：\(diag)"
+            )
+        } else {
+            XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
+            XCTAssertFalse(store.canWriteAndCleanup)
+        }
     }
 
     /// 无头 `xcodebuild test` 验证全新安装（空 Keychain）下通过真实 `Transaction.currentEntitlements` 与 `AppTransaction.shared` 恢复买断权益；
@@ -927,6 +983,86 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         } else {
             try skSession.buyProduct(productIdentifier: productId)
         }
+    }
+
+    private func storeKitDiagnostics(store: EntitlementStore, skSession: SKTestSession) async -> String {
+        func formatDate(_ date: Date?) -> String {
+            date?.ISO8601Format() ?? "nil"
+        }
+
+        func describe(_ result: VerificationResult<StoreKit.Transaction>) -> String {
+            switch result {
+            case let .verified(tx):
+                return "verified(productID=\(tx.productID), id=\(tx.id), ownership=\(tx.ownershipType.rawValue), revocationDate=\(formatDate(tx.revocationDate)), expirationDate=\(formatDate(tx.expirationDate)))"
+            case let .unverified(tx, error):
+                return "unverified(productID=\(tx.productID), id=\(tx.id), ownership=\(tx.ownershipType.rawValue), revocationDate=\(formatDate(tx.revocationDate)), expirationDate=\(formatDate(tx.expirationDate)), error=\(error))"
+            }
+        }
+
+        var currentEntitlementsDesc: [String] = []
+        for await result in StoreKit.Transaction.currentEntitlements {
+            currentEntitlementsDesc.append(describe(result))
+        }
+
+        var allTransactionsDesc: [String] = []
+        for await result in StoreKit.Transaction.all {
+            allTransactionsDesc.append(describe(result))
+        }
+
+        let skTxDesc = skSession.allTransactions().map { tx in
+            "skTx(id=\(tx.identifier), productID=\(tx.productIdentifier), state=\(tx.state.rawValue), cancelDate=\(formatDate(tx.cancelDate)), expirationDate=\(formatDate(tx.expirationDate)))"
+        }
+
+        return [
+            "store.state=\(store.state)",
+            "store.canWriteAndCleanup=\(store.canWriteAndCleanup)",
+            "store.verifiedTransactionIds=\(store.verifiedTransactionIds.sorted())",
+            "Transaction.currentEntitlements(\(currentEntitlementsDesc.count))=[\(currentEntitlementsDesc.joined(separator: "; "))]",
+            "Transaction.all(\(allTransactionsDesc.count))=[\(allTransactionsDesc.joined(separator: "; "))]",
+            "skSession.allTransactions(\(skTxDesc.count))=[\(skTxDesc.joined(separator: "; "))]",
+        ].joined(separator: " | ")
+    }
+
+    private func waitForEntitlementState(
+        _ store: EntitlementStore,
+        expected: EntitlementState,
+        timeout: TimeInterval = 15.0,
+        skSession: SKTestSession,
+        context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async -> Bool {
+        if store.state == expected {
+            return true
+        }
+        let exp = XCTestExpectation(description: context)
+        let sub = store.$state
+            .first { $0 == expected }
+            .sink { _ in
+                exp.fulfill()
+            }
+        let pollTask = Task { @MainActor [weak store] in
+            while !Task.isCancelled, let store {
+                await store.refresh()
+                if Task.isCancelled || store.state == expected {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        let waitResult = await XCTWaiter.fulfillment(of: [exp], timeout: timeout)
+        pollTask.cancel()
+        sub.cancel()
+        if waitResult == .completed {
+            return true
+        }
+        let diag = await storeKitDiagnostics(store: store, skSession: skSession)
+        XCTFail(
+            "\(context) 在 \(timeout)s 内未达到期望状态 \(expected)（waitResult=\(waitResult.rawValue)）。现场诊断：\(diag)",
+            file: file,
+            line: line
+        )
+        return false
     }
 }
 
