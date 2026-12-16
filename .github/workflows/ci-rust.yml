@@ -481,9 +481,10 @@ jobs:
       # video_thumbs_survive_a_machine_without_ffmpeg 守着，那条在 Windows 上
       # 本来就通过。所以装 ffmpeg 不丢任何覆盖。
       # SEC-06 (#252, 2026-09-21)：上面那句「不带版本钉死与校验和」已经修掉。
-      # 脚本的 Windows 分支现在走 BtbN/FFmpeg-Builds，下载后校验 SHA256，不符就
-      # 删文件并非零退出。#700 起改用 BtbN 的固定地址（9.0 分支 latest）+ 同一
-      # release 的官方 checksums.sha256——钉 autobuild tag 约两周就被上游删掉一次。
+      # 脚本的 Windows 分支现在走 FFmpeg-Builds/FFmpeg-Builds（原 BtbN/FFmpeg-Builds），
+      # 下载后校验 SHA256，不符就删文件并非零退出。#700 起改用 latest 固定地址 + 同一
+      # release 的官方 checksums.sha256——钉 autobuild tag 约两周就被上游删掉一次；
+      # #2420 起若撞上 latest 每日重建下线返回 404，自动回退查询近期非草稿 autobuild-* release。
       # 换源同时也是修故障：gyan.dev 对 runner 出口 IP 返 503，本 lane 在
       # `main` 与 #358 上连续三次全红在这一行（详见 #252）。
       #
@@ -500,6 +501,9 @@ jobs:
           # 「PATH 上已有就不折腾」早退会让 CI 静默改用那个**未经本仓校验**
           # 的二进制，本卡钉版本+校验和的努力当场归零且没人会发现。
           PPF_FFMPEG_FORCE_FETCH: "1"
+          # 仅在 latest 404 触发 autobuild-* 回退时用于请求 GitHub Releases API 元数据，
+          # 避免共享 runner 撞未认证 60 req/hr 限流；fetch-ffmpeg.sh 不会透传给资产/CDN 下载。
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           start=$(date +%s)
           tools/fetch-ffmpeg.sh

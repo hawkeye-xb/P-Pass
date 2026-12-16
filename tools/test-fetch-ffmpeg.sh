@@ -1,0 +1,539 @@
+#!/usr/bin/env bash
+# #2420：tools/fetch-ffmpeg.sh 纯离线行为单测与反证（纯 127.0.0.1 回环 HTTP mock，不联网）。
+#
+# 覆盖：
+#   Case A          latest 404 → 回退 autobuild-*（跳过 draft/prerelease/缺 checksums/latest），
+#                   精确选中 n9.1 非 shared lgpl 包（不被 gpl/lgpl-shared/n8.1 干扰），
+#                   API 带 Authorization 头且仅 1 次，资产/302 CDN/checksums 绝不透传 token，
+#                   校验 SHA256 后解压产出可执行的 ffmpeg.exe，无残留临时文件。
+#   Case A-py       移除 jq，仅保留 python3 → 验证跨平台 Python JSON 回退解析与点号版本（n9.1.1）。
+#   Case A-noparser 同时移除 jq/python3/python/py → fail-closed 非零退出。
+#   Case B          篡改兜底 release checksums.sha256 中 1 位十六进制字符 → fail-closed 非零退出，
+#                   删掉临时 zip 且不残留 ffmpeg.exe。
+#   Case C1         兜底 release 缺 checksums.sha256 → fail-closed 非零退出。
+#   Case C2         兜底 release 缺匹配的 n9.1 非 shared lgpl 资产 → fail-closed 非零退出。
+#   Case D          主路径 latest 正常 200 → 直接成功且 API 请求数为 0。
+#   Case D-tamper   主路径 latest 200 但校验和被篡改 → fail-closed 非零退出，不回退兜底（API 请求数为 0）。
+#
+# 用法: bash tools/test-fetch-ffmpeg.sh
+set -uo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+SUT="${PPF_FETCH_FFMPEG_SCRIPT:-$ROOT/tools/fetch-ffmpeg.sh}"
+
+if [ ! -f "$SUT" ]; then
+  echo "missing target script: $SUT" >&2
+  exit 1
+fi
+
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/ppass-fetch-ffmpeg-test.XXXXXX")"
+SERVER_PID=""
+# shellcheck disable=SC2329
+cleanup() {
+  if [ -n "$SERVER_PID" ]; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+unset GITHUB_TOKEN GH_TOKEN
+
+mkdir -p "$TMP/fixtures" "$TMP/results" "$TMP/work"
+
+# 构造本地回环 mock HTTP 服务（含 CONNECT/非本机代理拦截，确保绝不出网）。
+cat >"$TMP/mock_server.py" <<'PY'
+import hashlib
+import io
+import json
+import os
+import sys
+import threading
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+tmp_dir = sys.argv[1]
+port_file = os.path.join(tmp_dir, "port")
+log_file = os.path.join(tmp_dir, "requests.jsonl")
+log_lock = threading.Lock()
+
+
+def make_zip(top_dir: str, tag: str) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zi = zipfile.ZipInfo(f"{top_dir}/bin/ffmpeg.exe")
+        zi.external_attr = 0o755 << 16
+        body = (
+            "#!/bin/sh\n"
+            f'echo "ffmpeg version n9.1-mock-{tag}"\n'
+        ).encode("utf-8")
+        zf.writestr(zi, body)
+    return buf.getvalue()
+
+
+def flip_first_hex(hex_str: str) -> str:
+    first = "1" if hex_str[0] != "1" else "2"
+    return first + hex_str[1:]
+
+
+def sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+ROUTES = {}
+JSON_ROUTES = {}
+REDIRECTS = {}
+
+# ── Case A：latest 404 → autobuild-* 正常兜底（含干扰项与 302 CDN 重定向） ──
+A_BIN_NAME = "ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip"
+A_GPL_NAME = "ffmpeg-n9.1-53-g1234567890-win64-gpl-9.1.zip"
+A_SHARED_NAME = "ffmpeg-n9.1-53-g1234567890-win64-lgpl-shared-9.1.zip"
+A_OLD_NAME = "ffmpeg-n8.1.4-41-gabcdef1234-win64-lgpl-8.1.zip"
+A_ZIP = make_zip("ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1", "case-a")
+A_GPL_ZIP = make_zip("ffmpeg-n9.1-53-g1234567890-win64-gpl-9.1", "bad-gpl")
+A_SHARED_ZIP = make_zip("ffmpeg-n9.1-53-g1234567890-win64-lgpl-shared-9.1", "bad-shared")
+A_OLD_ZIP = make_zip("ffmpeg-n8.1.4-41-gabcdef1234-win64-lgpl-8.1", "bad-old")
+A_SUMS = (
+    f"{sha256_hex(A_GPL_ZIP)}  {A_GPL_NAME}\n"
+    f"{sha256_hex(A_SHARED_ZIP)}  {A_SHARED_NAME}\n"
+    f"{sha256_hex(A_OLD_ZIP)}  {A_OLD_NAME}\n"
+    f"{sha256_hex(A_ZIP)}  {A_BIN_NAME}\n"
+).encode("utf-8")
+ROUTES[f"/case-a/cdn/{A_BIN_NAME}"] = (200, "application/zip", A_ZIP)
+REDIRECTS[f"/case-a/dl/{A_BIN_NAME}"] = f"/case-a/cdn/{A_BIN_NAME}"
+ROUTES["/case-a/dl/checksums.sha256"] = (200, "text/plain", A_SUMS)
+
+# ── Case A-py：无 jq，python3 兜底 + 点号分支名 n9.1.1 ──
+APY_BIN_NAME = "ffmpeg-n9.1.1-5-gdeadbeef01-win64-lgpl-9.1.zip"
+APY_ZIP = make_zip("ffmpeg-n9.1.1-5-gdeadbeef01-win64-lgpl-9.1", "case-a-py")
+APY_SUMS = f"{sha256_hex(APY_ZIP)}  {APY_BIN_NAME}\n".encode("utf-8")
+ROUTES[f"/case-a-py/dl/{APY_BIN_NAME}"] = (200, "application/zip", APY_ZIP)
+ROUTES["/case-a-py/dl/checksums.sha256"] = (200, "text/plain", APY_SUMS)
+
+# ── Case B：篡改兜底 checksums.sha256 1 个十六进制字符 ──
+B_ZIP = make_zip("ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1", "case-b")
+B_BAD_HASH = flip_first_hex(sha256_hex(B_ZIP))
+B_SUMS = f"{B_BAD_HASH}  {A_BIN_NAME}\n".encode("utf-8")
+ROUTES[f"/case-b/dl/{A_BIN_NAME}"] = (200, "application/zip", B_ZIP)
+ROUTES["/case-b/dl/checksums.sha256"] = (200, "text/plain", B_SUMS)
+
+# ── Case D：主路径 latest 正常 200 ──
+D_NAME = "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip"
+D_ZIP = make_zip("ffmpeg-n9.1-latest-win64-lgpl-9.1", "case-d")
+D_SUMS = f"{sha256_hex(D_ZIP)}  {D_NAME}\n".encode("utf-8")
+ROUTES[f"/case-d/latest/{D_NAME}"] = (200, "application/zip", D_ZIP)
+ROUTES["/case-d/latest/checksums.sha256"] = (200, "text/plain", D_SUMS)
+
+# ── Case D-tamper：主路径 latest 200 但校验和被篡改 ──
+DT_ZIP = make_zip("ffmpeg-n9.1-latest-win64-lgpl-9.1", "case-d-tamper")
+DT_SUMS = f"{flip_first_hex(sha256_hex(DT_ZIP))}  {D_NAME}\n".encode("utf-8")
+ROUTES[f"/case-d-tamper/latest/{D_NAME}"] = (200, "application/zip", DT_ZIP)
+ROUTES["/case-d-tamper/latest/checksums.sha256"] = (200, "text/plain", DT_SUMS)
+
+
+def build_json_routes(port: int) -> None:
+    base = f"http://127.0.0.1:{port}"
+    JSON_ROUTES["/case-a/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-15-00",
+            "draft": True,
+            "prerelease": False,
+            "assets": [
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-a/bad/sums"},
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-a/bad/draft"},
+            ],
+        },
+        {
+            "tag_name": "autobuild-2026-12-16-14-50",
+            "draft": False,
+            "prerelease": True,
+            "assets": [
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-a/bad/sums"},
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-a/bad/pre"},
+            ],
+        },
+        {
+            "tag_name": "latest",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-a/bad/sums"},
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-a/bad/latest"},
+            ],
+        },
+        {
+            "tag_name": "autobuild-2026-12-16-14-05",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-a/bad/nosums"},
+            ],
+        },
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_GPL_NAME, "browser_download_url": f"{base}/case-a/dl/{A_GPL_NAME}"},
+                {"name": A_SHARED_NAME, "browser_download_url": f"{base}/case-a/dl/{A_SHARED_NAME}"},
+                {"name": A_OLD_NAME, "browser_download_url": f"{base}/case-a/dl/{A_OLD_NAME}"},
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-a/dl/{A_BIN_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-a/dl/checksums.sha256"},
+            ],
+        },
+    ]
+
+    JSON_ROUTES["/case-a-py/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": APY_BIN_NAME, "browser_download_url": f"{base}/case-a-py/dl/{APY_BIN_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-a-py/dl/checksums.sha256"},
+            ],
+        },
+    ]
+
+    JSON_ROUTES["/case-a-noparser/api/releases"] = JSON_ROUTES["/case-a-py/api/releases"]
+
+    JSON_ROUTES["/case-b/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-b/dl/{A_BIN_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-b/dl/checksums.sha256"},
+            ],
+        },
+    ]
+
+    JSON_ROUTES["/case-c1/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-c1/dl/{A_BIN_NAME}"},
+            ],
+        },
+    ]
+
+    JSON_ROUTES["/case-c2/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_GPL_NAME, "browser_download_url": f"{base}/case-c2/dl/{A_GPL_NAME}"},
+                {"name": A_SHARED_NAME, "browser_download_url": f"{base}/case-c2/dl/{A_SHARED_NAME}"},
+                {"name": A_OLD_NAME, "browser_download_url": f"{base}/case-c2/dl/{A_OLD_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-c2/dl/checksums.sha256"},
+            ],
+        },
+    ]
+
+    JSON_ROUTES["/case-d/api/releases"] = JSON_ROUTES["/case-a-py/api/releases"]
+    JSON_ROUTES["/case-d-tamper/api/releases"] = JSON_ROUTES["/case-a-py/api/releases"]
+
+
+def record(entry: dict) -> None:
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    with log_lock:
+        with open(log_file, "a", encoding="utf-8") as fh:
+            fh.write(line)
+
+
+class MockHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        return
+
+    def _send_bytes(self, code: int, ctype: str, data: bytes, extra_headers=None) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if data:
+            self.wfile.write(data)
+
+    def do_CONNECT(self) -> None:
+        record({"event": "proxy_blocked", "method": "CONNECT", "path": self.path})
+        self._send_bytes(403, "text/plain", b"offline test proxy blocked")
+
+    def do_GET(self) -> None:
+        auth = self.headers.get("Authorization")
+        if not self.path.startswith("/"):
+            record({"event": "proxy_blocked", "method": "GET", "path": self.path, "auth": auth})
+            self._send_bytes(403, "text/plain", b"offline test proxy blocked")
+            return
+
+        record({"event": "http", "method": "GET", "path": self.path, "auth": auth})
+
+        if self.path in REDIRECTS:
+            loc = f"http://127.0.0.1:{self.server.server_port}{REDIRECTS[self.path]}"
+            self._send_bytes(302, "text/plain", b"redirect", {"Location": loc})
+            return
+
+        if self.path in JSON_ROUTES:
+            body = json.dumps(JSON_ROUTES[self.path]).encode("utf-8")
+            self._send_bytes(200, "application/json", body)
+            return
+
+        if self.path in ROUTES:
+            code, ctype, data = ROUTES[self.path]
+            self._send_bytes(code, ctype, data)
+            return
+
+        self._send_bytes(404, "text/plain", b"not found")
+
+
+class ReusableServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+server = ReusableServer(("127.0.0.1", 0), MockHandler)
+port = server.server_address[1]
+build_json_routes(port)
+with open(port_file, "w", encoding="utf-8") as fh:
+    fh.write(f"{port}\n")
+server.serve_forever()
+PY
+
+python3 -B -I "$TMP/mock_server.py" "$TMP" &
+SERVER_PID=$!
+
+for _ in $(seq 1 50); do
+  if [ -s "$TMP/port" ]; then
+    break
+  fi
+  sleep 0.1
+done
+if [ ! -s "$TMP/port" ]; then
+  echo "mock HTTP server failed to start" >&2
+  exit 1
+fi
+PORT="$(tr -d '\r\n' <"$TMP/port")"
+
+# 构造受限 PATH 工具目录（不带 jq / 不带任何 JSON 解析器）。
+mkdir -p "$TMP/bin-no-jq" "$TMP/bin-no-parser"
+for cmd in bash sh curl unzip awk sed tr wc cut head chmod mkdir rm dirname basename uname sha256sum shasum env cat mktemp printf grep; do
+  resolved="$(command -v "$cmd" 2>/dev/null || true)"
+  if [ -n "$resolved" ] && [ -x "$resolved" ]; then
+    ln -sf "$resolved" "$TMP/bin-no-jq/$cmd"
+    ln -sf "$resolved" "$TMP/bin-no-parser/$cmd"
+  fi
+done
+PY3_BIN="$(command -v python3 2>/dev/null || true)"
+if [ -z "$PY3_BIN" ]; then
+  echo "python3 missing for Case A-py" >&2
+  exit 1
+fi
+ln -sf "$PY3_BIN" "$TMP/bin-no-jq/python3"
+
+run_case() {
+  local name="$1" token="$2" path_override="$3"
+  local dest="$TMP/work/$name/dest"
+  local out_file="$TMP/results/$name.out"
+  local rc_file="$TMP/results/$name.rc"
+  local proxy="http://127.0.0.1:${PORT}"
+
+  mkdir -p "$dest"
+  (
+    export PPF_FFMPEG_FORCE_FETCH=1
+    export PPF_FFMPEG_OS_OVERRIDE="MINGW64_NT-10.0"
+    export PPF_FFMPEG_ARCH_OVERRIDE="x86_64"
+    export PPF_FFMPEG_BTBN_BASE="http://127.0.0.1:${PORT}/${name}/latest"
+    export PPF_FFMPEG_BTBN_API_URL="http://127.0.0.1:${PORT}/${name}/api/releases"
+    export HTTP_PROXY="$proxy"
+    export HTTPS_PROXY="$proxy"
+    export ALL_PROXY="$proxy"
+    export http_proxy="$proxy"
+    export https_proxy="$proxy"
+    export all_proxy="$proxy"
+    export NO_PROXY="127.0.0.1,localhost"
+    export no_proxy="127.0.0.1,localhost"
+    if [ -n "$token" ]; then
+      export GITHUB_TOKEN="$token"
+    else
+      unset GITHUB_TOKEN GH_TOKEN
+    fi
+    if [ -n "$path_override" ]; then
+      export PATH="$path_override"
+    fi
+    rc=0
+    bash "$SUT" "$dest" >"$out_file" 2>&1 || rc=$?
+    printf '%s\n' "$rc" >"$rc_file"
+  )
+}
+
+# 并行执行全部 8 个用例（只 wait 用例 PID，不 wait mock HTTP 服务本身；单组 404 retry 约 10s）。
+CASE_PIDS=()
+run_case "case-a" "test-secret-token-case-a" "" &
+CASE_PIDS+=("$!")
+run_case "case-a-py" "" "$TMP/bin-no-jq" &
+CASE_PIDS+=("$!")
+run_case "case-a-noparser" "" "$TMP/bin-no-parser" &
+CASE_PIDS+=("$!")
+run_case "case-b" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-c1" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-c2" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-d" "test-secret-token-case-d" "" &
+CASE_PIDS+=("$!")
+run_case "case-d-tamper" "" "" &
+CASE_PIDS+=("$!")
+for pid in "${CASE_PIDS[@]}"; do
+  wait "$pid" || true
+done
+
+FAIL=0
+ok() { printf '  ✅ %s\n' "$1"; }
+ko() { printf '  ❌ %s\n' "$1"; FAIL=1; }
+
+read_rc() { tr -d '\r\n' <"$TMP/results/$1.rc"; }
+
+# ── 验证执行产物与退出码 ──────────────────────────────────────────────
+echo "==> 1. 行为断言（退出码、产物、残留清理）"
+
+rc_a="$(read_rc case-a)"
+dest_a="$TMP/work/case-a/dest"
+if [ "$rc_a" -eq 0 ] && [ -x "$dest_a/ffmpeg.exe" ] && "$dest_a/ffmpeg.exe" -version | grep -q 'n9\.1-mock-case-a'; then
+  if [ ! -e "$dest_a/ffmpeg.zip" ] && [ ! -e "$dest_a/checksums.sha256" ] && [ ! -e "$dest_a/releases.json" ]; then
+    ok "Case A：latest 404 自动回退选中唯一 n9.1 lgpl 包，校验解压成功且无残留"
+  else
+    ko "Case A：dest 存在未清理临时文件：$(find "$dest_a" -maxdepth 1 -mindepth 1 | tr '\n' ' ')"
+  fi
+else
+  ko "Case A：期望成功产出 case-a 可执行文件（rc=${rc_a}）：$(tail -n 10 "$TMP/results/case-a.out" | tr '\n' ' ')"
+fi
+
+rc_apy="$(read_rc case-a-py)"
+dest_apy="$TMP/work/case-a-py/dest"
+if [ "$rc_apy" -eq 0 ] && [ -x "$dest_apy/ffmpeg.exe" ] && "$dest_apy/ffmpeg.exe" -version | grep -q 'n9\.1-mock-case-a-py'; then
+  ok "Case A-py：无 jq 时 python3 回退解析与 n9.1.1 点号分支成功"
+else
+  ko "Case A-py：无 jq 回退解析失败（rc=${rc_apy}）：$(tail -n 10 "$TMP/results/case-a-py.out" | tr '\n' ' ')"
+fi
+
+rc_noparser="$(read_rc case-a-noparser)"
+dest_noparser="$TMP/work/case-a-noparser/dest"
+if [ "$rc_noparser" -ne 0 ] && [ ! -e "$dest_noparser/ffmpeg.exe" ] && [ ! -e "$dest_noparser/ffmpeg.zip" ]; then
+  ok "Case A-noparser：无可用 JSON 解析器时 fail-closed 非零退出（rc=${rc_noparser}）"
+else
+  ko "Case A-noparser：缺少 JSON 解析器却未安全失败（rc=${rc_noparser}）"
+fi
+
+rc_b="$(read_rc case-b)"
+dest_b="$TMP/work/case-b/dest"
+if [ "$rc_b" -ne 0 ] && grep -q 'SHA256 MISMATCH' "$TMP/results/case-b.out" && [ ! -e "$dest_b/ffmpeg.zip" ] && [ ! -e "$dest_b/ffmpeg.exe" ]; then
+  ok "Case B：校验和篡改 1 位 fail-closed 非零退出并清理临时文件（rc=${rc_b}）"
+else
+  ko "Case B：校验和篡改未正确 fail-closed（rc=${rc_b}）：$(tail -n 10 "$TMP/results/case-b.out" | tr '\n' ' ')"
+fi
+
+rc_c1="$(read_rc case-c1)"
+dest_c1="$TMP/work/case-c1/dest"
+if [ "$rc_c1" -ne 0 ] && [ ! -e "$dest_c1/ffmpeg.zip" ] && [ ! -e "$dest_c1/ffmpeg.exe" ]; then
+  ok "Case C1：兜底 release 缺 checksums.sha256 时 fail-closed 非零退出（rc=${rc_c1}）"
+else
+  ko "Case C1：缺 checksums.sha256 却未安全失败（rc=${rc_c1}）"
+fi
+
+rc_c2="$(read_rc case-c2)"
+dest_c2="$TMP/work/case-c2/dest"
+if [ "$rc_c2" -ne 0 ] && [ ! -e "$dest_c2/ffmpeg.zip" ] && [ ! -e "$dest_c2/ffmpeg.exe" ]; then
+  ok "Case C2：兜底 release 缺匹配 n9.1 lgpl 资产时 fail-closed 非零退出（rc=${rc_c2}）"
+else
+  ko "Case C2：缺匹配资产却未安全失败（rc=${rc_c2}）"
+fi
+
+rc_d="$(read_rc case-d)"
+dest_d="$TMP/work/case-d/dest"
+if [ "$rc_d" -eq 0 ] && [ -x "$dest_d/ffmpeg.exe" ] && "$dest_d/ffmpeg.exe" -version | grep -q 'n9\.1-mock-case-d'; then
+  ok "Case D：主路径 latest 200 直接成功"
+else
+  ko "Case D：主路径 latest 200 失败（rc=${rc_d}）：$(tail -n 10 "$TMP/results/case-d.out" | tr '\n' ' ')"
+fi
+
+rc_dt="$(read_rc case-d-tamper)"
+dest_dt="$TMP/work/case-d-tamper/dest"
+if [ "$rc_dt" -ne 0 ] && grep -q 'SHA256 MISMATCH' "$TMP/results/case-d-tamper.out" && [ ! -e "$dest_dt/ffmpeg.zip" ] && [ ! -e "$dest_dt/ffmpeg.exe" ]; then
+  ok "Case D-tamper：主路径 latest 校验和被篡改时直接 fail-closed，未静默降级（rc=${rc_dt}）"
+else
+  ko "Case D-tamper：主路径校验和被篡改未按预期失败（rc=${rc_dt}）"
+fi
+
+# ── 验证请求日志（API 零调用、token 隔离、无干扰项请求、无外网尝试） ──
+echo "==> 2. 请求审计（API 调用数、token 边界、无外网请求）"
+if audit_msg="$(python3 -B -I - "$TMP/requests.jsonl" <<'PY'
+import json, sys
+
+rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
+errs = []
+
+blocked = [r for r in rows if r.get("event") == "proxy_blocked"]
+if blocked:
+    errs.append(f"detected external network attempts blocked by offline proxy: {blocked[:3]}")
+
+http_rows = [r for r in rows if r.get("event") == "http"]
+
+api_a = [r for r in http_rows if r["path"] == "/case-a/api/releases"]
+if len(api_a) != 1:
+    errs.append(f"Case A API call count expected 1, got {len(api_a)}")
+elif api_a[0].get("auth") != "Bearer test-secret-token-case-a":
+    errs.append(f"Case A API missing expected Bearer token, got {api_a[0].get('auth')!r}")
+
+for r in http_rows:
+    p = r["path"]
+    if p.startswith("/case-a/") and p != "/case-a/api/releases":
+        if r.get("auth") is not None:
+            errs.append(f"Authorization header leaked to non-API URL {p}: {r.get('auth')!r}")
+    if any(bad in p for bad in ("-gpl-", "-lgpl-shared-", "n8.1", "/case-a/bad/")):
+        errs.append(f"Unexpected request to distractor/draft/prerelease asset: {p}")
+
+for must_hit in (
+    "/case-a/dl/ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip",
+    "/case-a/cdn/ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip",
+    "/case-a/dl/checksums.sha256",
+):
+    if not any(r["path"] == must_hit for r in http_rows):
+        errs.append(f"Case A expected download path not hit: {must_hit}")
+
+api_d = [r for r in http_rows if r["path"] == "/case-d/api/releases"]
+if api_d:
+    errs.append(f"Case D must make 0 API calls when latest succeeds, got {len(api_d)}")
+
+api_dt = [r for r in http_rows if r["path"] == "/case-d-tamper/api/releases"]
+if api_dt:
+    errs.append(f"Case D-tamper must make 0 API calls when latest returns 200 with mismatched sha256, got {len(api_dt)}")
+
+if errs:
+    for e in errs:
+        print(e)
+    sys.exit(1)
+print(f"verified {len(http_rows)} local HTTP requests: 0 external attempts, 0 token leaks, 0 unnecessary API calls")
+PY
+)"; then
+  ok "$audit_msg"
+else
+  ko "请求审计失败：$(printf '%s' "$audit_msg" | tr '\n' ' ')"
+fi
+
+if [ "$FAIL" -eq 0 ]; then
+  echo "== test-fetch-ffmpeg: green ✅ =="
+else
+  echo "== test-fetch-ffmpeg: RED ❌ =="
+fi
+exit "$FAIL"
