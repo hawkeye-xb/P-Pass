@@ -1256,7 +1256,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
     func test_flow_companion_clip_uploader_wires_real_ffi_provider_pair_fields_dedup_and_capability_gate() async throws {
         let providerRoot = tmpDir.appendingPathComponent("ffi-provider-2264", isDirectory: true)
         try FileManager.default.createDirectory(at: providerRoot, withIntermediateDirectories: true)
-        let nativeProvider = try NativeProvider(root: providerRoot)
+        let nativeProvider = try NativeProvider(root: providerRoot, loopback: true)
         defer { nativeProvider.ffi.shutdown() }
 
         let movBytes = Data([0x00, 0x00, 0x00, 0x14] + Array("ftypqt  ".utf8) + Array("REAL_LIVE_MOV_2264".utf8))
@@ -1394,7 +1394,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
 
         let providerRoot = tmpDir.appendingPathComponent("seed-provider", isDirectory: true)
         try FileManager.default.createDirectory(at: providerRoot, withIntermediateDirectories: true)
-        let nativeProvider = try NativeProvider(root: providerRoot)
+        let nativeProvider = try NativeProvider(root: providerRoot, loopback: true)
         defer { nativeProvider.ffi.shutdown() }
 
         let desktop = FakeCompanionFlowDesktop(capabilities: [Capabilities.livephoto], offerCompletesImmediately: true)

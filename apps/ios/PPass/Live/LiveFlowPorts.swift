@@ -45,10 +45,16 @@ final class NativeProvider: @unchecked Sendable {
     /// 入站连接被已配对电脑以关闭码（如 410）关闭时的监听；本地 revoke/关闭不触发。
     let peerCloseListener: PeerCloseListener?
 
-    init(root: URL, onPeerClosed: (@Sendable (String, UInt64) -> Void)? = nil) throws {
+    init(root: URL, loopback: Bool = false, gcIntervalMs: UInt64? = nil, onPeerClosed: (@Sendable (String, UInt64) -> Void)? = nil) throws {
         let dir = root.appendingPathComponent("blobs", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        ffi = try Provider(root: dir.path)
+        if let gcIntervalMs {
+            ffi = try loopback
+                ? Provider.newLoopbackWithGcInterval(root: dir.path, gcIntervalMs: gcIntervalMs)
+                : Provider.withGcInterval(root: dir.path, gcIntervalMs: gcIntervalMs)
+        } else {
+            ffi = try loopback ? Provider.newLoopback(root: dir.path) : Provider(root: dir.path)
+        }
         if let onPeerClosed {
             let listener = PeerCloseBridge(onPeerClosed)
             ffi.setPeerCloseListener(listener: listener)

@@ -22,7 +22,7 @@ final class FolderImporterTests: XCTestCase {
         root = dir.appendingPathComponent("library", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         sourceId = try registry.addFolder(at: root, displayName: "library")
-        native = try NativeProvider(root: dir)
+        native = try NativeProvider(root: dir, loopback: true, gcIntervalMs: 1_000)
         importer = FolderImporter(registry: registry, sourceId: sourceId, directory: dir, provider: native, logger: logger)
     }
 
@@ -82,7 +82,7 @@ final class FolderImporterTests: XCTestCase {
 
         // 模拟进程被杀：不 release，直接关掉 provider，再用同一目录重建。
         native.ffi.shutdown()
-        native = try NativeProvider(root: dir)
+        native = try NativeProvider(root: dir, loopback: true)
         importer = FolderImporter(registry: registry, sourceId: sourceId, directory: dir, provider: native, logger: logger)
 
         let second = try await importer.importMedia(details) { _ in }

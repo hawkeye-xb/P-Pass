@@ -17,7 +17,7 @@ final class DisconnectProviderTests: XCTestCase {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("disconnect-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         client = try CtrlClient.bind(config: CtrlConfig(secretKey: nil, relayUrls: [], offline: true, bindTimeoutMs: 0))
-        native = try NativeProvider(root: dir)
+        native = try NativeProvider(root: dir, loopback: true)
         try native.ffi.setAllowedPeer(nodeId: try client.nodeId())
         ports = FfiBlobProvider(provider: native)
     }
