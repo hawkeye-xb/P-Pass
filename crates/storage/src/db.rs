@@ -201,7 +201,7 @@ mod tests {
     fn embedded_migrations_have_lf_line_endings() {
         for m in MIGRATOR.iter() {
             assert!(
-                !m.sql.contains('\r'),
+                !m.sql.as_str().contains('\r'),
                 "迁移 {} ({}) 含 CR：检查 .gitattributes 的 *.sql eol=lf",
                 m.version,
                 m.description
@@ -262,6 +262,7 @@ mod tests {
             ignore_missing: MIGRATOR.ignore_missing,
             locking: MIGRATOR.locking,
             no_tx: MIGRATOR.no_tx,
+            ..sqlx::migrate::Migrator::DEFAULT
         };
         {
             let mut conn = pool.acquire().await.unwrap();
@@ -363,6 +364,7 @@ mod tests {
             ignore_missing: MIGRATOR.ignore_missing,
             locking: MIGRATOR.locking,
             no_tx: MIGRATOR.no_tx,
+            ..sqlx::migrate::Migrator::DEFAULT
         };
         {
             let mut conn = pool.acquire().await.unwrap();

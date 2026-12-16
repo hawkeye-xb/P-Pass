@@ -306,33 +306,32 @@ impl Db {
         kinds: &[&str],
         prefixes: &[&str],
     ) -> Result<Vec<AuditOperationRecord>> {
-        let mut sql = String::from(
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT id, operation_id, occurred_at, confirmed_at, actor, actor_name, kind,
                     trigger, round_id, target_hash, scope_summary, final_counts,
                     evidence_summary, causal_ref, payload
              FROM audit_operation WHERE 1 = 1",
         );
         if !kinds.is_empty() {
-            sql.push_str(" AND kind NOT IN (");
-            sql.push_str(&vec!["?"; kinds.len()].join(", "));
-            sql.push(')');
+            qb.push(" AND kind NOT IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for k in kinds {
+                    sep.push_bind(*k);
+                }
+            }
+            qb.push(")");
         }
         // substr 比较而非 LIKE：前缀里的 `_` 不该被当成通配符。
-        for _ in prefixes {
-            sql.push_str(" AND substr(kind, 1, length(?)) <> ?");
-        }
-        sql.push_str(" ORDER BY occurred_at DESC, id DESC LIMIT ?");
-        let mut q = sqlx::query(&sql);
-        for k in kinds {
-            q = q.bind(*k);
-        }
         for p in prefixes {
-            q = q.bind(*p).bind(*p);
+            qb.push(" AND substr(kind, 1, length(");
+            qb.push_bind(*p);
+            qb.push(")) <> ");
+            qb.push_bind(*p);
         }
-        let rows = q
-            .bind(i64::from(limit.clamp(1, 10_000)))
-            .fetch_all(self.pool())
-            .await?;
+        qb.push(" ORDER BY occurred_at DESC, id DESC LIMIT ");
+        qb.push_bind(i64::from(limit.clamp(1, 10_000)));
+        let rows = qb.build().fetch_all(self.pool()).await?;
         Ok(rows.iter().map(operation_from_row).collect())
     }
 

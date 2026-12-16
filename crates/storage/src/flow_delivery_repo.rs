@@ -103,10 +103,15 @@ pub async fn completed_picked_count_at(path: &std::path::Path) -> Option<i64> {
 }
 
 /// 读出交付记录时 join 配对记录取回设备 NodeId。
-const GRANT_SELECT: &str = "SELECT p.node_id, f.queue_sequence, f.pairing_id, f.lease_token,
+/// 用宏配合 `concat!` 让调用处产出编译期 `&'static str`，满足 sqlx 0.9 `SqlSafeStr`。
+macro_rules! grant_select_sql {
+    () => {
+        "SELECT p.node_id, f.queue_sequence, f.pairing_id, f.lease_token,
             f.content_hash, f.file_name, f.media_type, f.provider, f.state, f.receipt_id, f.source,
             f.pair_group_id, f.pair_role, f.pair_kind, f.pair_primary_hash
-     FROM flow_delivery f JOIN pairing p ON p.id = f.pairing_id";
+     FROM flow_delivery f JOIN pairing p ON p.id = f.pairing_id"
+    };
+}
 
 impl Db {
     /// Persist or replace a non-completed single-item grant. Completed rows
@@ -183,8 +188,9 @@ impl Db {
     /// Selection only — the caller decides (e.g. skips a still-running
     /// fetch) and cancels through the guarded [`Self::cancel_flow_grant`].
     pub async fn stale_active_flow_grants(&self, cutoff_ms: i64) -> Result<Vec<FlowGrant>> {
-        let rows = sqlx::query(&format!(
-            "{GRANT_SELECT} WHERE f.state = 'active' AND f.last_resumed_ms < ?
+        let rows = sqlx::query(concat!(
+            grant_select_sql!(),
+            " WHERE f.state = 'active' AND f.last_resumed_ms < ?
              ORDER BY f.last_resumed_ms"
         ))
         .bind(cutoff_ms)
@@ -230,8 +236,9 @@ impl Db {
         pairing_id: &str,
         queue_sequence: i64,
     ) -> Result<Option<FlowGrant>> {
-        let row = sqlx::query(&format!(
-            "{GRANT_SELECT} WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ?"
+        let row = sqlx::query(concat!(
+            grant_select_sql!(),
+            " WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ?"
         ))
         .bind(node_id)
         .bind(pairing_id)

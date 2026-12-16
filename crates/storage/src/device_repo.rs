@@ -106,8 +106,13 @@ pub struct DeviceRow {
     pub pairing: Option<Pairing>,
 }
 
-const ROW_COLUMNS: &str = "d.node_id, d.name, d.first_seen_at, d.last_seen_at, d.departed_at, \
-     d.departed_by, p.id AS pairing_id, p.role, p.paired_at";
+// 用宏配合 `concat!` 让调用处产出编译期 `&'static str`，满足 sqlx 0.9 `SqlSafeStr`。
+macro_rules! row_columns_sql {
+    () => {
+        "d.node_id, d.name, d.first_seen_at, d.last_seen_at, d.departed_at, \
+         d.departed_by, p.id AS pairing_id, p.role, p.paired_at"
+    };
+}
 
 fn row_to_device_row(r: &sqlx::sqlite::SqliteRow) -> DeviceRow {
     let node_id: Vec<u8> = r.get("node_id");
@@ -396,8 +401,10 @@ impl Db {
 
     /// 一台设备的档案与当前配对记录。
     pub async fn get_device(&self, node_id: &[u8]) -> Result<Option<DeviceRow>> {
-        let row = sqlx::query(&format!(
-            "SELECT {ROW_COLUMNS} FROM device_profile d
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            row_columns_sql!(),
+            " FROM device_profile d
              LEFT JOIN pairing p ON p.node_id = d.node_id
              WHERE d.node_id = ?"
         ))
@@ -410,8 +417,10 @@ impl Db {
     /// 全部档案（含已离开的），按首次出现排序。展示口径（哪些列在主列表）由
     /// daemon 的投影决定。
     pub async fn list_devices(&self) -> Result<Vec<DeviceRow>> {
-        let rows = sqlx::query(&format!(
-            "SELECT {ROW_COLUMNS} FROM device_profile d
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            row_columns_sql!(),
+            " FROM device_profile d
              LEFT JOIN pairing p ON p.node_id = d.node_id
              ORDER BY d.first_seen_at ASC, d.node_id ASC"
         ))
@@ -547,7 +556,7 @@ mod tests {
         p
     }
 
-    async fn count(db: &Db, sql: &str) -> i64 {
+    async fn count(db: &Db, sql: &'static str) -> i64 {
         sqlx::query_scalar(sql).fetch_one(db.pool()).await.unwrap()
     }
 
