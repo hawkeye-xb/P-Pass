@@ -547,9 +547,13 @@ final class LivePhotoAndVideoTests: XCTestCase {
             host.view.layoutIfNeeded()
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1
-            return UIGraphicsImageRenderer(size: win.bounds.size, format: format).image { _ in
-                win.drawHierarchy(in: win.bounds, afterScreenUpdates: true)
-            }.pngData()
+            var drew = false
+            let image = UIGraphicsImageRenderer(size: win.bounds.size, format: format).image { _ in
+                drew = win.drawHierarchy(in: win.bounds, afterScreenUpdates: true)
+            }
+            XCTAssertTrue(drew, "Thumb 离屏 drawHierarchy 快照必须完整绘制")
+            guard drew else { return nil }
+            return image.pngData()
         }
 
         // 1. 直接验证 Thumb.body 实际渲染出的视图树（复用 Thumb.badge(for:)），包含 thumbLiveBadge_<id> 与 LIVE 文案。
