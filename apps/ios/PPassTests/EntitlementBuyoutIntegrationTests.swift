@@ -694,7 +694,8 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         }
         rawConfig["products"] = rawProducts
         let freeData = try JSONSerialization.data(withJSONObject: rawConfig, options: [.prettyPrinted])
-        let freeURL = try makeTempDir().appendingPathComponent("FreeOffer.storekit")
+        let freeDir = try makeTempDir()
+        let freeURL = freeDir.appendingPathComponent("FreeOffer.storekit")
         try freeData.write(to: freeURL)
 
         activeSession?.clearTransactions()
@@ -735,6 +736,10 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
             restoreError = error
         }
 
+        if let restoreError {
+            tempDirsToClean.removeAll { $0 == freeDir }
+            XCTFail("恢复原生 PPassBuyout.storekit 失败，已保留临时配置目录避免 storekitd 悬挂引用：\(restoreError)")
+        }
         if let bodyError {
             throw bodyError
         }
@@ -1030,21 +1035,43 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         if store.state == expected {
             return true
         }
-        let deadline = Date().addingTimeInterval(timeout)
-        while true {
-            await store.refresh()
-            if store.state == expected {
-                return true
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(timeout))
+        let matched = await withTaskGroup(of: Bool.self) { group in
+            group.addTask { @MainActor in
+                while !Task.isCancelled && clock.now < deadline {
+                    await store.refresh()
+                    if Task.isCancelled {
+                        return false
+                    }
+                    if store.state == expected {
+                        return true
+                    }
+                    let remaining = deadline - clock.now
+                    guard remaining > .zero else {
+                        return false
+                    }
+                    do {
+                        try await Task.sleep(for: min(Duration.milliseconds(250), remaining))
+                    } catch {
+                        return false
+                    }
+                    if !Task.isCancelled && store.state == expected {
+                        return true
+                    }
+                }
+                return !Task.isCancelled && store.state == expected
             }
-            let remaining = deadline.timeIntervalSinceNow
-            if remaining <= 0 {
-                break
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeout))
+                return false
             }
-            let sleepSeconds = min(0.25, remaining)
-            try? await Task.sleep(nanoseconds: UInt64(sleepSeconds * 1_000_000_000))
-            if store.state == expected {
-                return true
-            }
+            let firstResult = await group.next() ?? false
+            group.cancelAll()
+            return firstResult
+        }
+        if matched || store.state == expected {
+            return true
         }
         let diag = await storeKitDiagnostics(store: store, skSession: skSession)
         XCTFail(
