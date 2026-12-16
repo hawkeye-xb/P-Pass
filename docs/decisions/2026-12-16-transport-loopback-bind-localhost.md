@@ -39,12 +39,13 @@
    - 将 `CtrlClient::bind`（`crates/transport/src/mobile_ffi.rs:1017-1021`）中 `if config.offline { TransportConfig::loopback(alpns) }` 改为调用 `TransportConfig::offline(alpns)`（可抽为纯映射辅助函数以支持零副作用单测）。
 3. **收口存量测试夹具与既有临时补丁**：
    - 4 处手写 `TransportConfig { bind_addr: None, .. }` 的本地离线/本地中继测试夹具（`crates/transport/src/provider.rs:1538`、`crates/transport/tests/media_import.rs:189`、`crates/transport/tests/android_provider.rs:715,743,860`、`crates/daemon/tests/provider_relay.rs:111`）改为基于 `..TransportConfig::loopback(...)` 构造，避免继续在测试中绑定 `0.0.0.0` / `[::]`；
-   - 3 处既有 `loopback_v4()` 局部补丁（`crates/transport/src/blobs.rs:1281`、`crates/transport/src/video_stream.rs:1442`、`crates/transport/tests/video_stream_regression.rs:14`）随 `loopback()` 到位后可直接化简复用 `TransportConfig::loopback(...)`。
+   - 3 处既有 `loopback_v4()` 局部补丁（`crates/transport/src/blobs.rs:1281`、`crates/transport/src/video_stream.rs:1442`、`crates/transport/tests/video_stream_regression.rs:14`）随 `loopback()` 到位后可直接化简复用 `TransportConfig::loopback(...)`；
+   - 1 处绕过 `IrohTransport::bind` 直接调用 `iroh::Endpoint::builder(iroh::endpoint::presets::Minimal).bind()` 构造的测试端点（`crates/transport/tests/blobs_authz.rs:170`），在 Step 1 代码 PR 中一并改为回环绑定（`clear_ip_transports()` + `PortmapperConfig::Disabled` + `127.0.0.1:0`），避免 `crates/transport` 残余通配套接字。
 4. **`#2410` 验收与反证矩阵（`INV-1..4`）**：
    - `INV-1`（E3，本 ADR 已完成）：Step 0A 实证单二进制仅监听 `127.0.0.1`、0 通配端口、macOS 开启防火墙 0 弹窗。
    - `INV-2`（E2）：在 `crates/transport/tests/loopback.rs` 新增集成测试，断言 `IrohTransport::bind(TransportConfig::loopback(...))` 返回的 `bound_sockets()` 非空且每项均满足 `addr.ip().is_loopback()`（覆盖无 `0.0.0.0` / `[::]` 通配）；**撤销反证**：若将 `loopback()` 退回 `bind_addr: None` 或去掉 `clear_ip_transports()`，该测试稳定变红。
    - `INV-3`（E1/E2）：单测验证 `TransportConfig::from_endpoints`、`TransportConfig::offline` 以及 `CtrlClient::bind` 在 `CtrlConfig { offline: true, .. }` 下映射出的配置均为 `bind_addr == None`（不锁 `127.0.0.1`），且绑定后 `bound_sockets()` 不受 `is_loopback()` 限制。
-   - `INV-4`（E1）：三端全量 CI（Linux / Windows / macOS）通过，`just ci-docs`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 与 `cargo nextest` 全绿。
+   - `INV-4`（E1）：三端全量 CI（Linux / Windows / macOS）通过，`just ci-docs`、`cargo clippy --workspace --all-targets --all-features -- -D warnings` 与 `cargo nextest run` 全绿（其中 Linux CI 按 `.github/workflows/ci-rust.yml:362` 运行 `cargo nextest run --all-features`，Windows / macOS 按各自平台参数运行）。
 
 ## 理由
 
