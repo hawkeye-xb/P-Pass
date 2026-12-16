@@ -63,10 +63,11 @@ pub async fn table_counts(path: &Path) -> Result<(bool, Vec<(String, i64)>)> {
     .collect();
     let mut counts = Vec::with_capacity(tables.len());
     for t in tables {
-        let n: i64 = sqlx::query(&format!(
+        // 安全边界：表名 `t` 仅来自本地 `sqlite_master` 系统表（非外部输入），且已双写转义 `"`。
+        let n: i64 = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM \"{}\"",
             t.replace('"', "\"\"")
-        ))
+        )))
         .fetch_one(&mut conn)
         .await?
         .try_get(0)?;

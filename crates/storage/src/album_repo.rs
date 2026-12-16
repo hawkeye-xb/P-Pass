@@ -267,7 +267,10 @@ pub(crate) async fn ensure_source_album_item_tx(
 }
 
 // Project visible assets without rewriting the recovery ledger.
-const ALBUM_SUMMARIES: &str = "
+// 用宏配合 `concat!` 让调用处产出编译期 `&'static str`，满足 sqlx 0.9 `SqlSafeStr`。
+macro_rules! album_summaries_sql {
+    () => {
+        "
     SELECT al.album_id, al.kind, al.owner_device, al.source_key, al.name,
            al.rev, al.created_at, al.updated_at,
            COALESCE(
@@ -283,7 +286,9 @@ const ALBUM_SUMMARIES: &str = "
            (SELECT COUNT(*) FROM album_item ai JOIN asset a ON a.hash = ai.hash
             WHERE ai.album_id = al.album_id
               AND NOT EXISTS (SELECT 1 FROM asset_pair ap WHERE ap.companion_hash = a.hash)) AS item_count
-    FROM album al";
+    FROM album al"
+    };
+}
 
 fn album_summary_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<AlbumWithCount> {
     Ok(AlbumWithCount {
@@ -570,8 +575,9 @@ impl Db {
         .await?;
         let albums_rev = rev.unwrap_or(0);
 
-        let rows = sqlx::query(&format!(
-            "{ALBUM_SUMMARIES} ORDER BY al.updated_at DESC, al.album_id ASC"
+        let rows = sqlx::query(concat!(
+            album_summaries_sql!(),
+            " ORDER BY al.updated_at DESC, al.album_id ASC"
         ))
         .fetch_all(&mut *tx)
         .await?;
@@ -761,7 +767,7 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         let albums_rev = bump_albums_rev_tx(&mut tx).await?;
-        let row = sqlx::query(&format!("{ALBUM_SUMMARIES} WHERE al.album_id = ?1"))
+        let row = sqlx::query(concat!(album_summaries_sql!(), " WHERE al.album_id = ?1"))
             .bind(album_id)
             .fetch_one(&mut *tx)
             .await?;

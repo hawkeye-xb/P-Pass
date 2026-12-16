@@ -277,20 +277,21 @@ impl Db {
         &self,
         also_non_media: &[&str],
     ) -> Result<Vec<(Vec<u8>, String)>> {
-        let mut sql = String::from(
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT hash, rel_path FROM asset
              WHERE (media_type NOT LIKE 'image/%' AND media_type NOT LIKE 'video/%')",
         );
         if !also_non_media.is_empty() {
-            sql.push_str(" OR media_type IN (");
-            sql.push_str(&vec!["?"; also_non_media.len()].join(", "));
-            sql.push(')');
+            qb.push(" OR media_type IN (");
+            {
+                let mut sep = qb.separated(", ");
+                for m in also_non_media {
+                    sep.push_bind(*m);
+                }
+            }
+            qb.push(")");
         }
-        let mut q = sqlx::query(&sql);
-        for m in also_non_media {
-            q = q.bind(*m);
-        }
-        let rows = q.fetch_all(self.pool()).await?;
+        let rows = qb.build().fetch_all(self.pool()).await?;
         Ok(rows
             .iter()
             .map(|r| (r.get("hash"), r.get("rel_path")))
@@ -621,7 +622,7 @@ impl Db {
         );
 
         let mut has_where = false;
-        let mut push_cond = |qb: &mut sqlx::QueryBuilder<'_, sqlx::Sqlite>| {
+        let mut push_cond = |qb: &mut sqlx::QueryBuilder<sqlx::Sqlite>| {
             if has_where {
                 qb.push(" AND ");
             } else {
