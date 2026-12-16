@@ -867,4 +867,67 @@ mod tests {
         let (seed_node, seed_hash) = seed_inv2_db(&db, "inv2-vault", 0x37).await;
         run_50_round_inv2_aborted_write_tx(&db, "inv2-vault", &seed_node, &seed_hash).await;
     }
+
+    async fn assert_idle_acquire_ready_on_first_poll(db: &Db, label: &str) {
+        // 先完成一次 acquire + return_to_pool().await 预热，确保 `num_idle` 递增、入队与
+        // semaphore permit 释放全部落定，避免 `pool_counts() == (1, 1)` 与 permit 释放间的瞬时差。
+        let mut warmup = db
+            .pool
+            .acquire()
+            .await
+            .unwrap_or_else(|e| panic!("{label}: initial acquire failed: {e}"));
+        warmup.return_to_pool().await;
+
+        for iter in 0..50usize {
+            assert_eq!(
+                db.pool_counts(),
+                (1, 1),
+                "{label} iter {iter}: sole connection must be idle before synchronous poll"
+            );
+            let mut fut = std::pin::pin!(db.pool.acquire());
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let mut acquired = match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(Ok(conn)) => conn,
+                std::task::Poll::Ready(Err(err)) => {
+                    panic!("{label} iter {iter}: synchronous pool.acquire() failed: {err}")
+                }
+                std::task::Poll::Pending => {
+                    panic!(
+                        "{label} iter {iter}: pool.acquire() returned Poll::Pending on idle pool \
+                         (check test_before_acquire/before_acquire/after_connect)"
+                    )
+                }
+            };
+            assert_eq!(
+                db.pool_counts(),
+                (1, 0),
+                "{label} iter {iter}: sole connection must be checked out while held"
+            );
+            acquired.return_to_pool().await;
+        }
+
+        assert_eq!(
+            db.pool_counts(),
+            (1, 1),
+            "{label}: sole connection must remain idle after 50 synchronous acquires"
+        );
+        db.index_health_check()
+            .await
+            .unwrap_or_else(|e| panic!("{label}: index_health_check failed: {e}"));
+    }
+
+    #[tokio::test]
+    async fn open_in_memory_idle_acquire_completes_synchronously_on_first_poll() {
+        let db = Db::open_in_memory().await.expect("open_in_memory");
+        assert_idle_acquire_ready_on_first_poll(&db, "open_in_memory").await;
+    }
+
+    #[tokio::test]
+    async fn open_in_memory_with_vault_idle_acquire_completes_synchronously_on_first_poll() {
+        let vault = Arc::new(crate::MemoryVault::default());
+        let (db, _) = Db::open_in_memory_with_vault(vault)
+            .await
+            .expect("open_in_memory_with_vault");
+        assert_idle_acquire_ready_on_first_poll(&db, "open_in_memory_with_vault").await;
+    }
 }

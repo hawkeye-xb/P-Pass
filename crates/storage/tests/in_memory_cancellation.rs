@@ -11,6 +11,14 @@ use std::time::Duration;
 use storage::{Asset, Db, FlowGrant, FlowGrantState, MemoryVault, Pairing, Role, StorageError};
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+const TARGET_CANCELLED_ROUNDS: usize = 50;
+const MAX_ATTEMPTS: usize = 500;
+
+enum FirstPollOutcome {
+    CompletedEarly,
+    NotCheckedOutYet,
+    CancelledWhileCheckedOut,
+}
 
 async fn wait_pool_counts(
     db: &Db,
@@ -133,7 +141,17 @@ async fn assert_seed_intact(db: &Db, tag: &str, node_id: &[u8], hash: &[u8]) {
 
 async fn run_50_round_acquire_cancel_check(db: &Db, tag: &str, node_id: &[u8], hash: &[u8]) {
     let pairing_id = format!("pair-{tag}");
-    for round in 0..50 {
+    let expected_lease = format!("lease-{tag}");
+    let mut cancelled_rounds = 0usize;
+    let mut attempts = 0usize;
+
+    while cancelled_rounds < TARGET_CANCELLED_ROUNDS {
+        assert!(
+            attempts < MAX_ATTEMPTS,
+            "{tag}: failed to observe {TARGET_CANCELLED_ROUNDS} real Pending cancellations within {MAX_ATTEMPTS} attempts (observed {cancelled_rounds})"
+        );
+        attempts += 1;
+
         let before = wait_pool_counts(
             db,
             SYNC_TIMEOUT,
@@ -143,25 +161,72 @@ async fn run_50_round_acquire_cancel_check(db: &Db, tag: &str, node_id: &[u8], h
         .await;
         assert_eq!(before, (1, 1));
 
-        let cancelled = {
+        let outcome = {
             let mut fut = Box::pin(db.flow_grant(node_id, &pairing_id, 1));
-            let cancelled = tokio::select! {
+            let first_poll = tokio::select! {
                 biased;
-                res = &mut fut => panic!(
-                    "round {round}: flow_grant unexpectedly finished on first poll before cancellation: {res:?}"
-                ),
-                _ = std::future::ready(()) => true,
+                res = &mut fut => Some(res),
+                _ = std::future::ready(()) => None,
             };
-            assert!(cancelled, "round {round}: acquire must be cancelled");
-            assert_eq!(
-                db.pool_counts(),
-                (1, 0),
-                "round {round}: sole connection must be checked out before drop(fut)"
-            );
-            drop(fut);
-            cancelled
+            match first_poll {
+                Some(res) => {
+                    // 后台 SQLite 线程极快时，内存库查询可能在首次 poll 内直接合法完成；
+                    // 验证返回值正确后重试，且不计入真实取消轮数。
+                    let grant = res
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "{tag} attempt {attempts} (cancelled {cancelled_rounds}): \
+                                 early-completed flow_grant failed: {e}"
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{tag} attempt {attempts} (cancelled {cancelled_rounds}): \
+                                 early-completed flow_grant returned None"
+                            )
+                        });
+                    assert_eq!(grant.lease_token, expected_lease);
+                    assert_eq!(grant.content_hash, hash);
+                    FirstPollOutcome::CompletedEarly
+                }
+                None => {
+                    let counts = db.pool_counts();
+                    if counts == (1, 1) {
+                        // 极少数多核窗口：`PoolInner::release()` 已递增 `num_idle` 但尚未完成
+                        // `guard.release_permit()`，导致 `acquire_permit()` 在 `pop_idle` 前先返回 Pending。
+                        drop(fut);
+                        FirstPollOutcome::NotCheckedOutYet
+                    } else {
+                        assert_eq!(
+                            counts,
+                            (1, 0),
+                            "{tag} attempt {attempts} (cancelled {cancelled_rounds}): \
+                             sole connection must be checked out before drop(fut)"
+                        );
+                        drop(fut);
+                        FirstPollOutcome::CancelledWhileCheckedOut
+                    }
+                }
+            }
         };
-        assert!(cancelled);
+
+        match outcome {
+            FirstPollOutcome::CompletedEarly => {
+                wait_pool_counts(
+                    db,
+                    SYNC_TIMEOUT,
+                    "pool_counts == (1, 1) after first-poll completion",
+                    |size, idle| size == 1 && idle == 1,
+                )
+                .await;
+                continue;
+            }
+            FirstPollOutcome::NotCheckedOutYet => {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            FirstPollOutcome::CancelledWhileCheckedOut => {}
+        }
 
         // 等待后台回收或关连接任务收敛，再由下一次查询立即检验内存库与连接状态。
         wait_pool_counts(
@@ -174,16 +239,21 @@ async fn run_50_round_acquire_cancel_check(db: &Db, tag: &str, node_id: &[u8], h
 
         let next = db.flow_grant(node_id, &pairing_id, 1).await;
         let grant = next
-            .unwrap_or_else(|e| panic!("round {round}: query after cancelled acquire failed: {e}"))
-            .unwrap_or_else(|| panic!("round {round}: seeded flow_grant disappeared"));
-        assert_eq!(grant.lease_token, format!("lease-{tag}"));
+            .unwrap_or_else(|e| {
+                panic!("round {cancelled_rounds}: query after cancelled acquire failed: {e}")
+            })
+            .unwrap_or_else(|| panic!("round {cancelled_rounds}: seeded flow_grant disappeared"));
+        assert_eq!(grant.lease_token, expected_lease);
+        assert_eq!(grant.content_hash, hash);
         assert_eq!(
             db.pool_counts().0,
             1,
-            "round {round}: pool size must remain 1 after recovery query"
+            "round {cancelled_rounds}: pool size must remain 1 after recovery query"
         );
+        cancelled_rounds += 1;
     }
 
+    assert_eq!(cancelled_rounds, TARGET_CANCELLED_ROUNDS);
     assert_seed_intact(db, tag, node_id, hash).await;
 }
 
