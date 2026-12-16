@@ -12,7 +12,7 @@ final class FolderSettingsTests: XCTestCase {
     override func setUpWithError() throws {
         dir = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: FileManager.default.temporaryDirectory, create: true)
         registry = FolderRegistry(directory: dir, logger: logger)
-        native = try NativeProvider(root: dir)
+        native = try NativeProvider(root: dir, loopback: true)
     }
 
     override func tearDownWithError() throws {

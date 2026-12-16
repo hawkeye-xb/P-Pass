@@ -15,7 +15,7 @@ final class CompositeWiringTests: XCTestCase {
     override func setUpWithError() throws {
         dir = FileManager.default.temporaryDirectory.appendingPathComponent("wiring-\(UUID().uuidString)")
         registry = FolderRegistry(directory: dir, logger: logger)
-        native = try NativeProvider(root: dir)
+        native = try NativeProvider(root: dir, loopback: true)
     }
 
     override func tearDownWithError() throws {

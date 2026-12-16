@@ -34,7 +34,7 @@ final class ProviderPeerCloseWiringTests: XCTestCase {
         let lost = Lost()
         loss.setOnLost { lost.add($0) }
         let handler = desktopCloseHandler(pairingStore: store, loss: loss, logger: NoopLogger())
-        let provider = try NativeProvider(root: dir, onPeerClosed: handler)
+        let provider = try NativeProvider(root: dir, loopback: true, onPeerClosed: handler)
         return (provider, lost)
     }
 
@@ -75,7 +75,7 @@ final class ProviderPeerCloseWiringTests: XCTestCase {
         let counter = Lost()
         let client = try CtrlClient.bind(config: CtrlConfig(secretKey: nil, relayUrls: [], offline: true, bindTimeoutMs: 0))
         defer { client.shutdown() }
-        let native = try NativeProvider(root: dir, onPeerClosed: { node, code in counter.add("\(node):\(code)") })
+        let native = try NativeProvider(root: dir, loopback: true, onPeerClosed: { node, code in counter.add("\(node):\(code)") })
         defer { native.ffi.shutdown() }
         try native.ffi.setAllowedPeer(nodeId: try client.nodeId())
         let file = dir.appendingPathComponent("a.bin")

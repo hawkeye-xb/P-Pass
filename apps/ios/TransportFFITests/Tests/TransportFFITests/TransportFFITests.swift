@@ -213,7 +213,7 @@ final class TransportFFITests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("provider-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let provider = try Provider(root: root.path)
+        let provider = try Provider.newLoopback(root: root.path)
 
         let bytes = xorshiftMiB(seed: 0x1234_5678_9ABC_DEF0)
         let file = root.appendingPathExtension("src")
@@ -244,7 +244,7 @@ final class TransportFFITests: XCTestCase {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("provider-listener-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
-        let provider = try Provider(root: root.path)
+        let provider = try Provider.newLoopback(root: root.path)
         let recorder = PeerCloseRecorder()
         provider.setPeerCloseListener(listener: recorder)
 
@@ -417,7 +417,7 @@ final class TransportFFITests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tmp) }
         let root = try StorageRoot.resolve(appPrivateDirectory: tmp.appendingPathComponent("private"), logger: PrintLogger())
         let store = root.url.appendingPathComponent("blobs", isDirectory: true)
-        let provider = try Provider.withGcInterval(root: store.path, gcIntervalMs: 1_000)
+        let provider = try Provider.newLoopbackWithGcInterval(root: store.path, gcIntervalMs: 1_000)
         defer { provider.shutdown() }
         try provider.setAllowedPeer(nodeId: link.nodeId)
 
@@ -508,6 +508,51 @@ final class TransportFFITests: XCTestCase {
         let released = listing(store)
         XCTAssertFalse(released.values.contains(Int(imported.size)), "data file gone: \(released)")
         print("G2 store (retention released, after GC): \(released.sorted { $0.key < $1.key })")
+    }
+
+    func testProviderNewLoopbackWithGcIntervalRejectsZeroAndReclaimsOffline() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("provider-loopback-gc-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+
+        XCTAssertThrowsError(try Provider.newLoopbackWithGcInterval(root: root.path, gcIntervalMs: 0)) { error in
+            guard case FfiError.InvalidArgument = error else {
+                return XCTFail("expected InvalidArgument, got \(error)")
+            }
+        }
+
+        let provider = try Provider.newLoopbackWithGcInterval(root: root.path, gcIntervalMs: 50)
+        defer { provider.shutdown() }
+
+        let client = try CtrlClient.bind(
+            config: CtrlConfig(secretKey: nil, relayUrls: [], offline: true, bindTimeoutMs: 0))
+        defer { client.shutdown() }
+        try provider.setAllowedPeer(nodeId: try client.nodeId())
+
+        let src = root.appendingPathComponent("loopback.bin")
+        let bytes = xorshiftMiB(seed: 0xCAFE_BABE_1234_5678)
+        try bytes.write(to: src)
+        let imported = try provider.importFile(path: src.path)
+        let ticket = try provider.serve(hash: imported.hash)
+
+        let scratch = root.appendingPathComponent("scratch")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let dest = root.appendingPathComponent("pulled.bin")
+        let pulledHash = try client.fetchBlob(
+            ticket: ticket,
+            scratchDir: scratch.path,
+            destPath: dest.path,
+            stallMs: 5_000,
+            progress: nil,
+            cancel: nil)
+        XCTAssertEqual(pulledHash, imported.hash)
+        XCTAssertEqual(try blake3FileHex(path: dest.path), imported.hash)
+        XCTAssertTrue(try provider.hasBlob(hash: imported.hash))
+
+        provider.releaseRetention()
+        try provider.release(hash: imported.hash)
+        try waitFor(5, "loopback GC reclaims released blob") { try !provider.hasBlob(hash: imported.hash) }
     }
 }
 

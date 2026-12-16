@@ -1057,6 +1057,24 @@ impl BlobsProvider {
             .unwrap_or_default()
     }
 
+    #[cfg(all(test, feature = "mobile-ffi"))]
+    pub(crate) fn bound_sockets(&self) -> Vec<std::net::SocketAddr> {
+        self.current_endpoint()
+            .map(|endpoint| endpoint.transport.bound_sockets())
+            .unwrap_or_default()
+    }
+
+    #[cfg(all(test, feature = "mobile-ffi"))]
+    pub(crate) fn endpoint_waits_for_online(&self) -> Option<bool> {
+        self.current_endpoint()
+            .map(|endpoint| endpoint.waits_for_online())
+    }
+
+    #[cfg(all(test, feature = "mobile-ffi"))]
+    pub(crate) fn endpoint_config_for_test(&self) -> TransportConfig {
+        (self.endpoint_config)(0)
+    }
+
     /// #434: close the endpoint while nothing is being served, so an idle
     /// process stops pinging relays. The store, held imports and the lease
     /// handler stay as they are; the next serve/register binds a fresh

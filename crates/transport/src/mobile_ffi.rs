@@ -561,6 +561,13 @@ fn duplicate_fd(fd: i32) -> Result<File, FfiError> {
     Ok(unsafe { File::from_raw_fd(duplicated) })
 }
 
+fn parse_gc_interval(gc_interval_ms: u64) -> Result<Duration, FfiError> {
+    if gc_interval_ms == 0 {
+        return Err(invalid("gc_interval_ms must be > 0"));
+    }
+    Ok(Duration::from_millis(gc_interval_ms))
+}
+
 /// The one-lease iroh-blobs provider (one long-lived endpoint, one lease at
 /// a time, `TempTag`-protected against the 60s GC). Same kernel as Android.
 #[derive(uniffi::Object)]
@@ -582,11 +589,31 @@ impl Provider {
     /// instead of every 60s. For tests and diagnostics (IOS-07 #334).
     #[uniffi::constructor]
     pub fn with_gc_interval(root: String, gc_interval_ms: u64) -> Result<Arc<Self>, FfiError> {
-        if gc_interval_ms == 0 {
-            return Err(invalid("gc_interval_ms must be > 0"));
-        }
+        let interval = parse_gc_interval(gc_interval_ms)?;
         Ok(Arc::new(Self {
-            inner: BlobsProvider::with_gc_interval(root, Duration::from_millis(gc_interval_ms))?,
+            inner: BlobsProvider::with_gc_interval(root, interval)?,
+        }))
+    }
+
+    /// Loopback-only provider for offline tests (binds `127.0.0.1:0`, disables n0 services/relays,
+    /// does not wait for online before serving).
+    #[uniffi::constructor]
+    pub fn new_loopback(root: String) -> Result<Arc<Self>, FfiError> {
+        Ok(Arc::new(Self {
+            inner: BlobsProvider::new_loopback(root)?,
+        }))
+    }
+
+    /// Loopback-only provider with an injected GC pass every [gc_interval_ms] for offline tests
+    /// that observe GC reclamation without waiting for public relays or the production 60s cycle.
+    #[uniffi::constructor]
+    pub fn new_loopback_with_gc_interval(
+        root: String,
+        gc_interval_ms: u64,
+    ) -> Result<Arc<Self>, FfiError> {
+        let interval = parse_gc_interval(gc_interval_ms)?;
+        Ok(Arc::new(Self {
+            inner: BlobsProvider::new_loopback_with_gc(root, interval)?,
         }))
     }
 
@@ -2483,5 +2510,188 @@ mod tests {
             iroh_blobs::BlobFormat::Raw,
         )
         .to_string()
+    }
+
+    fn pull_blob_loopback(
+        provider: &Provider,
+        ticket: &str,
+        dest_dir: &std::path::Path,
+    ) -> [u8; 32] {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let receiver =
+                IrohTransport::bind(TransportConfig::loopback(
+                    vec![crate::ALPN_BLOBS.to_owned()],
+                ))
+                .await
+                .unwrap();
+            provider
+                .set_allowed_peer(Some(receiver.node_id().to_string()))
+                .unwrap();
+            let blobs = crate::Blobs::open(&receiver, &dest_dir.join("receiver-store"))
+                .await
+                .unwrap();
+            let dest = dest_dir.join("pulled.bin");
+            let pulled_hash = blobs.pull(ticket, &dest).await.unwrap();
+            blobs.close().await;
+            receiver.close().await;
+            pulled_hash
+        })
+    }
+
+    #[test]
+    fn provider_new_loopback_binds_loopback_skips_online_wait_and_serves_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider =
+            Provider::new_loopback(dir.path().join("provider").display().to_string()).unwrap();
+
+        let cfg = provider.inner.endpoint_config_for_test();
+        assert!(
+            !cfg.n0_services,
+            "loopback provider must disable n0_services"
+        );
+        assert!(
+            cfg.relay_urls.is_empty(),
+            "loopback provider must have no relay URLs"
+        );
+        assert!(
+            cfg.bind_addr.is_some_and(|addr| addr.ip().is_loopback()),
+            "loopback provider must bind loopback address, got {:?}",
+            cfg.bind_addr
+        );
+
+        provider.prewarm().unwrap();
+        assert_eq!(
+            provider.inner.endpoint_waits_for_online(),
+            Some(false),
+            "loopback provider must not wait for public relay online"
+        );
+        let sockets = provider.inner.bound_sockets();
+        assert!(!sockets.is_empty(), "prewarm must bind a local socket");
+        assert!(
+            sockets.iter().all(|addr| addr.ip().is_loopback()),
+            "loopback provider must bind only loopback sockets, got {sockets:?}"
+        );
+
+        let src = dir.path().join("sample.bin");
+        let payload = b"offline-loopback-provider-payload";
+        std::fs::write(&src, payload).unwrap();
+        let expected_hash = *blake3::hash(payload).as_bytes();
+
+        let imported = provider.import_file(src.display().to_string()).unwrap();
+        let ticket = provider.serve(imported.hash.clone()).unwrap();
+
+        let parsed: iroh_blobs::ticket::BlobTicket = ticket.parse().unwrap();
+        let (addr, parsed_hash, _) = parsed.into_parts();
+        assert_eq!(parsed_hash.as_bytes(), &expected_hash);
+        assert_eq!(
+            addr.relay_urls().count(),
+            0,
+            "loopback ticket must not contain relay URLs"
+        );
+        let ip_addrs: Vec<_> = addr.ip_addrs().collect();
+        assert!(
+            !ip_addrs.is_empty(),
+            "loopback ticket must include direct loopback address"
+        );
+        assert!(
+            ip_addrs.iter().all(|sock| sock.ip().is_loopback()),
+            "loopback ticket addresses must all be loopback, got {ip_addrs:?}"
+        );
+
+        let pull_dir = dir.path().join("pull");
+        std::fs::create_dir_all(&pull_dir).unwrap();
+        let pulled_hash = pull_blob_loopback(&provider, &ticket, &pull_dir);
+        assert_eq!(pulled_hash, expected_hash);
+        assert_eq!(std::fs::read(pull_dir.join("pulled.bin")).unwrap(), payload);
+
+        provider.shutdown();
+    }
+
+    #[test]
+    fn provider_new_loopback_with_gc_interval_validates_reclaims_and_stays_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero_err = Provider::new_loopback_with_gc_interval(
+            dir.path().join("zero").display().to_string(),
+            0,
+        )
+        .err()
+        .expect("zero gc_interval_ms must fail");
+        assert!(
+            matches!(&zero_err, FfiError::InvalidArgument { msg } if msg.contains("gc_interval_ms must be > 0")),
+            "unexpected error for zero gc_interval_ms: {zero_err:?}"
+        );
+
+        let provider = Provider::new_loopback_with_gc_interval(
+            dir.path().join("gc").display().to_string(),
+            20,
+        )
+        .unwrap();
+        provider.prewarm().unwrap();
+        assert_eq!(provider.inner.endpoint_waits_for_online(), Some(false));
+        let sockets = provider.inner.bound_sockets();
+        assert!(!sockets.is_empty());
+        assert!(sockets.iter().all(|addr| addr.ip().is_loopback()));
+
+        let src = dir.path().join("gc-sample.bin");
+        let payload = b"offline-loopback-gc-payload";
+        std::fs::write(&src, payload).unwrap();
+        let expected_hash = *blake3::hash(payload).as_bytes();
+
+        let imported = provider.import_file(src.display().to_string()).unwrap();
+        let ticket = provider.serve(imported.hash.clone()).unwrap();
+
+        let pull_dir = dir.path().join("pull-gc");
+        std::fs::create_dir_all(&pull_dir).unwrap();
+        let pulled_hash = pull_blob_loopback(&provider, &ticket, &pull_dir);
+        assert_eq!(pulled_hash, expected_hash);
+        assert_eq!(std::fs::read(pull_dir.join("pulled.bin")).unwrap(), payload);
+
+        assert!(provider.has_blob(imported.hash.clone()).unwrap());
+        provider.release_retention();
+        provider.release(imported.hash.clone()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while provider.has_blob(imported.hash.clone()).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released blob was not reclaimed by loopback GC within 5s"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        provider.shutdown();
+    }
+
+    #[test]
+    fn provider_production_constructors_keep_n0_services_and_wildcard_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let zero_err = Provider::with_gc_interval(dir.path().join("zero").display().to_string(), 0)
+            .err()
+            .expect("zero gc_interval_ms must fail");
+        assert!(
+            matches!(&zero_err, FfiError::InvalidArgument { msg } if msg.contains("gc_interval_ms must be > 0")),
+            "unexpected error for zero gc_interval_ms: {zero_err:?}"
+        );
+
+        let prod = Provider::new(dir.path().join("prod").display().to_string()).unwrap();
+        let prod_cfg = prod.inner.endpoint_config_for_test();
+        assert!(prod_cfg.n0_services);
+        assert_eq!(prod_cfg.bind_addr, None);
+        assert!(prod_cfg.relay_urls.is_empty());
+
+        let prod_gc =
+            Provider::with_gc_interval(dir.path().join("prod-gc").display().to_string(), 1_000)
+                .unwrap();
+        let prod_gc_cfg = prod_gc.inner.endpoint_config_for_test();
+        assert!(prod_gc_cfg.n0_services);
+        assert_eq!(prod_gc_cfg.bind_addr, None);
+        assert!(prod_gc_cfg.relay_urls.is_empty());
+
+        prod.shutdown();
+        prod_gc.shutdown();
     }
 }
