@@ -735,28 +735,18 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.state, .expiredReadOnly(canExtendGrace: true))
 
-        let personalExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁个人版")
-        let personalSub = store.$state
-            .first { $0 == .unlocked(.personal) }
-            .sink { _ in
-                personalExp.fulfill()
-            }
+        // SKTestSession.buyProduct(identifier:) 直接返回交易且在无头 CI storekitd 下不保证即时向
+        // Transaction.updates 推送，而 Transaction.currentEntitlements 会立即反映该交易；
+        // Transaction.updates 实时链路在 Layer-1 与下方家庭共享撤销监听中持续覆盖。
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.personalProductId)
-        await fulfillment(of: [personalExp], timeout: 10.0)
-        personalSub.cancel()
+        await store.refresh()
         XCTAssertEqual(store.state, .unlocked(.personal))
         XCTAssertTrue(store.canWriteAndCleanup)
 
-        let familyExp = expectation(description: "等待真实 SKTestSession Transaction.updates 解锁家庭版")
-        let familySub = store.$state
-            .first { $0 == .unlocked(.family) }
-            .sink { _ in
-                familyExp.fulfill()
-            }
         try await triggerExternalPurchase(skSession: skSession, productId: EntitlementConstants.familyProductId)
-        await fulfillment(of: [familyExp], timeout: 10.0)
-        familySub.cancel()
+        await store.refresh()
         XCTAssertEqual(store.state, .unlocked(.family))
+        XCTAssertTrue(store.canWriteAndCleanup)
 
         let allTransactions = skSession.allTransactions()
         let personalTx = try XCTUnwrap(
