@@ -1035,47 +1035,30 @@ final class EntitlementBuyoutIntegrationTests: XCTestCase {
         if store.state == expected {
             return true
         }
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(timeout))
-        let matched = await withTaskGroup(of: Bool.self) { group in
-            group.addTask { @MainActor in
-                while !Task.isCancelled && clock.now < deadline {
-                    await store.refresh()
-                    if Task.isCancelled {
-                        return false
-                    }
-                    if store.state == expected {
-                        return true
-                    }
-                    let remaining = deadline - clock.now
-                    guard remaining > .zero else {
-                        return false
-                    }
-                    do {
-                        try await Task.sleep(for: min(Duration.milliseconds(250), remaining))
-                    } catch {
-                        return false
-                    }
-                    if !Task.isCancelled && store.state == expected {
-                        return true
-                    }
+        let exp = XCTestExpectation(description: context)
+        let sub = store.$state
+            .first { $0 == expected }
+            .sink { _ in
+                exp.fulfill()
+            }
+        let pollTask = Task { @MainActor [weak store] in
+            while !Task.isCancelled, let store {
+                await store.refresh()
+                if Task.isCancelled || store.state == expected {
+                    break
                 }
-                return !Task.isCancelled && store.state == expected
+                try? await Task.sleep(for: .milliseconds(250))
             }
-            group.addTask {
-                try? await Task.sleep(for: .seconds(timeout))
-                return false
-            }
-            let firstResult = await group.next() ?? false
-            group.cancelAll()
-            return firstResult
         }
-        if matched || store.state == expected {
+        let waitResult = await XCTWaiter.fulfillment(of: [exp], timeout: timeout)
+        pollTask.cancel()
+        sub.cancel()
+        if waitResult == .completed {
             return true
         }
         let diag = await storeKitDiagnostics(store: store, skSession: skSession)
         XCTFail(
-            "\(context) 在 \(timeout)s 内未达到期望状态 \(expected)。现场诊断：\(diag)",
+            "\(context) 在 \(timeout)s 内未达到期望状态 \(expected)（waitResult=\(waitResult.rawValue)）。现场诊断：\(diag)",
             file: file,
             line: line
         )
