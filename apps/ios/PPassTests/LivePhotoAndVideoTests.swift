@@ -516,13 +516,44 @@ final class LivePhotoAndVideoTests: XCTestCase {
             return false
         }
 
+        let scene = try XCTUnwrap(
+            UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first,
+            "宿主 App 必须提供可用的 UIWindowScene"
+        )
+
         func renderThumbPNG(_ item: TimelineItem) -> Data? {
-            let renderer = ImageRenderer(
-                content: Thumb(item: item, timeline: DummyTimelineSource())
+            let host = UIHostingController(
+                rootView: Thumb(item: item, timeline: DummyTimelineSource())
                     .frame(width: 120, height: 120)
+                    .ignoresSafeArea()
             )
-            renderer.scale = 1
-            return renderer.uiImage?.pngData()
+            if #available(iOS 16.4, *) {
+                host.safeAreaRegions = []
+            }
+            let win = UIWindow(windowScene: scene)
+            win.frame = CGRect(x: 0, y: 0, width: 120, height: 120)
+            win.rootViewController = host
+            win.makeKeyAndVisible()
+            defer {
+                host.willMove(toParent: nil)
+                win.rootViewController = nil
+                win.isHidden = true
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            host.view.frame = win.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            host.view.layoutIfNeeded()
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            var drew = false
+            let image = UIGraphicsImageRenderer(size: win.bounds.size, format: format).image { _ in
+                drew = win.drawHierarchy(in: win.bounds, afterScreenUpdates: true)
+            }
+            XCTAssertTrue(drew, "Thumb 离屏 drawHierarchy 快照必须完整绘制")
+            guard drew else { return nil }
+            return image.pngData()
         }
 
         // 1. 直接验证 Thumb.body 实际渲染出的视图树（复用 Thumb.badge(for:)），包含 thumbLiveBadge_<id> 与 LIVE 文案。
