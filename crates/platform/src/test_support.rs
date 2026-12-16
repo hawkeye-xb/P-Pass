@@ -21,6 +21,15 @@
 use std::io;
 use std::path::Path;
 
+/// #2410：本机防火墙是否会在测试二进制绑定通配地址（`0.0.0.0` / `[::]`）时弹入站放行框。
+/// 见 `docs/decisions/2026-12-16-transport-loopback-bind-localhost.md`「后果」第 2 条：
+/// `TransportConfig::offline` 故意绑定通配地址供局域网直连，macOS 本地跑 `cargo nextest run`
+/// 时跳过通配实绑验证（由 Linux / Windows CI 实测该路径），避免单条用例触发防火墙弹窗；
+/// 平台判断留在 `crates/platform` 满足架构红线 B.2。
+pub fn wildcard_bind_prompts_local_firewall() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// 扩展盘符路径及传给系统默认应用时的预期形式。
 pub fn system_opener_path_example() -> (&'static Path, &'static Path) {
     let verbatim = Path::new(r"\\?\C:\photos\a.jpg");

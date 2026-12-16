@@ -1278,10 +1278,8 @@ mod try_reference_and_gc_tests {
     use crate::{IrohTransport, TransportConfig};
     use std::io::{BufWriter, Write};
 
-    fn loopback_v4() -> TransportConfig {
-        let mut cfg = TransportConfig::loopback(vec![crate::ALPN_BLOBS.to_owned()]);
-        cfg.bind_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-        cfg
+    fn loopback_blobs() -> TransportConfig {
+        TransportConfig::loopback(vec![crate::ALPN_BLOBS.to_owned()])
     }
 
     struct StoreDiskUsage {
@@ -1358,7 +1356,7 @@ mod try_reference_and_gc_tests {
         let video_path = originals.join("clip_1gib.mp4");
         let hash = write_non_sparse_file(&video_path, ONE_GIB, 0x5EED_2263_0000_0001);
 
-        let tp = IrohTransport::bind(loopback_v4()).await.unwrap();
+        let tp = IrohTransport::bind(loopback_blobs()).await.unwrap();
         let ref_store_dir = dir.path().join("ref-blobs");
         let blobs = Blobs::open(&tp, &ref_store_dir).await.unwrap();
         let ticket = blobs.push(hash, &video_path).await.unwrap();
@@ -1424,7 +1422,7 @@ mod try_reference_and_gc_tests {
         let h2 = write_non_sparse_file(&p2, 512 * 1024, 0x22);
         let h3 = write_non_sparse_file(&p3, 512 * 1024, 0x33);
 
-        let tp = IrohTransport::bind(loopback_v4()).await.unwrap();
+        let tp = IrohTransport::bind(loopback_blobs()).await.unwrap();
         let store_dir = dir.path().join("gc-blobs");
         let blobs = Blobs::open_with_playback_gc(
             &tp,
@@ -1508,7 +1506,7 @@ mod try_reference_and_gc_tests {
         let h1 = write_non_sparse_file(&p1, 512 * 1024, 0x44);
         let h2 = write_non_sparse_file(&p2, 512 * 1024, 0x55);
 
-        let tp = IrohTransport::bind(loopback_v4()).await.unwrap();
+        let tp = IrohTransport::bind(loopback_blobs()).await.unwrap();
         let store_dir = dir.path().join("active-gc-blobs");
         let blobs = Blobs::open_with_playback_gc(
             &tp,

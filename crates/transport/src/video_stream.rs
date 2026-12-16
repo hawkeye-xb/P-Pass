@@ -1440,13 +1440,11 @@ mod tests {
     }
 
     fn loopback_v4_with_alpns(alpns: Vec<String>) -> TransportConfig {
-        let mut cfg = TransportConfig::loopback(alpns);
-        cfg.bind_addr = Some(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-        cfg
+        TransportConfig::loopback(alpns)
     }
 
     fn loopback_v4() -> TransportConfig {
-        loopback_v4_with_alpns(vec![crate::ALPN_BLOBS.to_owned()])
+        TransportConfig::loopback(vec![crate::ALPN_BLOBS.to_owned()])
     }
 
     async fn setup_provider(

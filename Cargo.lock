@@ -6540,6 +6540,7 @@ dependencies = [
  "libc",
  "lru 0.18.5",
  "pair-pake",
+ "platform",
  "proto",
  "serde_json",
  "tempfile",

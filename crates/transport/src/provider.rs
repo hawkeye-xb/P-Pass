@@ -1538,10 +1538,7 @@ mod net29_tests {
     fn never_online() -> TransportConfig {
         TransportConfig {
             relay_urls: vec!["http://127.0.0.1:1".into()],
-            n0_services: false,
-            secret_key: None,
-            alpns: vec![ALPN_BLOBS.into()],
-            bind_addr: None,
+            ..TransportConfig::loopback(vec![ALPN_BLOBS.into()])
         }
     }
 

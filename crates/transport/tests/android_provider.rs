@@ -715,10 +715,7 @@ fn start_plain_relay(runtime: &tokio::runtime::Runtime) -> (String, iroh_relay::
 fn relay_config(relay_url: &str) -> TransportConfig {
     TransportConfig {
         relay_urls: vec![relay_url.to_owned()],
-        n0_services: false,
-        secret_key: None,
-        alpns: vec![ALPN_BLOBS.into()],
-        bind_addr: None,
+        ..TransportConfig::loopback(vec![ALPN_BLOBS.into()])
     }
 }
 
@@ -742,10 +739,7 @@ fn a_stuck_endpoint_is_replaced_after_the_probe_and_the_replacement_serves() {
                 // local port, so `online()` never resolves.
                 TransportConfig {
                     relay_urls: vec!["http://127.0.0.1:1".into()],
-                    n0_services: false,
-                    secret_key: None,
-                    alpns: vec![ALPN_BLOBS.into()],
-                    bind_addr: None,
+                    ..TransportConfig::loopback(vec![ALPN_BLOBS.into()])
                 }
             }
             _ => TransportConfig::loopback(vec![ALPN_BLOBS.into()]),
@@ -859,10 +853,7 @@ fn old_and_replacement_endpoints_that_stay_offline_fail_within_one_deadline() {
         dir.path(),
         |_| TransportConfig {
             relay_urls: vec!["http://127.0.0.1:1".into()],
-            n0_services: false,
-            secret_key: None,
-            alpns: vec![ALPN_BLOBS.into()],
-            bind_addr: None,
+            ..TransportConfig::loopback(vec![ALPN_BLOBS.into()])
         },
         Duration::from_secs(6),
         Duration::from_secs(3),

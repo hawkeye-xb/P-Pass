@@ -110,10 +110,7 @@ async fn desktop_never_dials_a_reported_relay_outside_its_own_config() {
     let root = tempdir().unwrap();
     let transport = IrohTransport::bind(TransportConfig {
         relay_urls: vec![configured],
-        n0_services: false,
-        secret_key: None,
-        alpns: vec![ALPN_BLOBS.into()],
-        bind_addr: None,
+        ..TransportConfig::loopback(vec![ALPN_BLOBS.into()])
     })
     .await
     .unwrap();

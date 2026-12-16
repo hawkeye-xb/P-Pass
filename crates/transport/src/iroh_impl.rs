@@ -50,9 +50,23 @@ impl TransportConfig {
         }
     }
 
-    /// Offline loopback shape: no relays, no address lookup, random port.
-    /// Fully self-contained — CI runs this without network access.
+    /// Offline loopback shape: no relays, no address lookup, random 127.0.0.1 port.
+    /// Fully self-contained — CI runs this without network access and without
+    /// triggering macOS application firewall prompts (#2410).
     pub fn loopback(alpns: Vec<String>) -> Self {
+        Self {
+            relay_urls: Vec::new(),
+            n0_services: false,
+            secret_key: None,
+            alpns,
+            bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        }
+    }
+
+    /// Offline wildcard shape: no relays, no address lookup, OS-assigned
+    /// wildcard port (`bind_addr: None`). Used by LAN-only setups (`CtrlConfig.offline`)
+    /// that must remain reachable across devices on the local network (#2410).
+    pub fn offline(alpns: Vec<String>) -> Self {
         Self {
             relay_urls: Vec::new(),
             n0_services: false,
@@ -449,6 +463,13 @@ impl IrohTransport {
             builder = builder.secret_key(SecretKey::from_bytes(&bytes));
         }
         if let Some(addr) = cfg.bind_addr {
+            if addr.ip().is_loopback() {
+                // #2410：iroh 预设自带 `[::]:0` 与 UPnP/SSDP (`0.0.0.0:0`) portmapper，
+                // 回环绑定时必须显式清空 IP 传输并禁用 portmapper 才能做到 0 通配套接字。
+                builder = builder
+                    .clear_ip_transports()
+                    .portmapper_config(iroh::endpoint::PortmapperConfig::Disabled);
+            }
             builder = builder
                 .bind_addr(addr)
                 .map_err(|e| TransportError::Bind(e.to_string()))?;
@@ -530,6 +551,11 @@ impl IrohTransport {
     /// Gracefully close the endpoint (flushes connection close frames).
     pub async fn close(&self) {
         self.ep.close().await;
+    }
+
+    /// Local socket addresses currently bound by this endpoint (#2410).
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.ep.bound_sockets()
     }
 
     /// T-090: neutral connection status of one peer, for `devices.list`.
@@ -1121,6 +1147,29 @@ mod tests {
 
     fn ctrl_loopback() -> TransportConfig {
         TransportConfig::loopback(vec![crate::ALPN_CTRL.into()])
+    }
+
+    /// #2410 INV-2/INV-3：`loopback` 锁定 `127.0.0.1:0`，`offline` 与
+    /// `from_endpoints` 保持 `bind_addr: None`（不锁回环）。
+    #[test]
+    fn transport_config_constructors_keep_expected_bind_addrs() {
+        let lp = TransportConfig::loopback(vec![crate::ALPN_CTRL.into()]);
+        assert_eq!(lp.bind_addr, Some(SocketAddr::from(([127, 0, 0, 1], 0))));
+        assert!(!lp.n0_services);
+        assert!(lp.relay_urls.is_empty());
+
+        let off = TransportConfig::offline(vec![crate::ALPN_CTRL.into()]);
+        assert_eq!(off.bind_addr, None);
+        assert!(!off.n0_services);
+        assert!(off.relay_urls.is_empty());
+
+        let prod = TransportConfig::from_endpoints(
+            vec!["https://relay.example".into()],
+            vec![crate::ALPN_CTRL.into()],
+        );
+        assert_eq!(prod.bind_addr, None);
+        assert!(prod.n0_services);
+        assert_eq!(prod.relay_urls, vec!["https://relay.example"]);
     }
 
     /// #1270：上报地址只留本端点自己的中继，直连地址不动。三种端点形态各验一遍：自定义

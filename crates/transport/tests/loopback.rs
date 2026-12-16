@@ -451,3 +451,60 @@ async fn ctrl_roundtrip_and_blob_pull_agree_after_iroh_upgrade() {
     client.close().await;
     server.close().await;
 }
+
+/// #2410 INV-2：回环测试端点必须仅绑定回环地址（127.0.0.1，0 个 0.0.0.0 / [::] 通配监听）。
+/// 反证：将 `TransportConfig::loopback` 退回 `bind_addr: None` 或去掉
+/// `IrohTransport::bind` 的 `clear_ip_transports()` 后，本用例稳定变红（出现 `[::]` / `0.0.0.0`）。
+#[tokio::test]
+async fn loopback_binds_only_loopback_sockets() {
+    let tp = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_CTRL.to_string()]))
+        .await
+        .expect("bind loopback");
+    let bound = tp.bound_sockets();
+    assert!(
+        !bound.is_empty(),
+        "loopback endpoint must bind at least one socket"
+    );
+    assert!(
+        bound.iter().all(|addr| addr.ip().is_loopback()),
+        "loopback endpoint must bind loopback-only sockets, got {bound:?}"
+    );
+    tp.close().await;
+}
+
+/// #2410 INV-3：`TransportConfig::offline` 与 `from_endpoints` 保持 `bind_addr: None`（不锁 127.0.0.1）；
+/// 非 macOS CI 上实绑 `offline` 验证允许通配端口。macOS 本地跳过实绑避免单条用例触发防火墙弹窗
+/// （见 `docs/decisions/2026-12-16-transport-loopback-bind-localhost.md`「后果」第 2 条；平台判断通过
+/// `platform::test_support` 守住 arch-check B.2）。
+#[tokio::test]
+async fn offline_config_keeps_wildcard_bind_outside_firewall_prompt_hosts() {
+    let offline = TransportConfig::offline(vec![ALPN_CTRL.to_string()]);
+    assert_eq!(offline.bind_addr, None);
+    assert!(!offline.n0_services);
+    assert!(offline.relay_urls.is_empty());
+
+    let prod = TransportConfig::from_endpoints(Vec::new(), vec![ALPN_CTRL.to_string()]);
+    assert_eq!(prod.bind_addr, None);
+    assert!(prod.n0_services);
+
+    if platform::test_support::wildcard_bind_prompts_local_firewall() {
+        eprintln!(
+            "skipping live wildcard bind check on macOS to avoid local firewall prompt (#2410); verified in Linux/Windows CI"
+        );
+        return;
+    }
+
+    let tp = IrohTransport::bind(offline)
+        .await
+        .expect("bind offline wildcard");
+    let bound = tp.bound_sockets();
+    assert!(
+        !bound.is_empty(),
+        "offline endpoint must bind at least one socket"
+    );
+    assert!(
+        bound.iter().any(|addr| !addr.ip().is_loopback()),
+        "offline endpoint must remain reachable beyond loopback, got {bound:?}"
+    );
+    tp.close().await;
+}
