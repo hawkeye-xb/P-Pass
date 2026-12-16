@@ -175,6 +175,11 @@ impl Db {
         self.pool.close().await;
     }
 
+    /// 返回当前连接池 `(总连接数, 空闲连接数)`，用于并发取消与连接归还确定性测试同步。
+    pub fn pool_counts(&self) -> (u32, usize) {
+        (self.pool.size(), self.pool.num_idle())
+    }
+
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
