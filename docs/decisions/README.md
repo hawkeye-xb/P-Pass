@@ -19,7 +19,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-11-09 | [服务启停与自启纳入核心名单](2026-11-09-core-paths-service-lifecycle.md) | 已采纳 |
 | 2026-11-09 | [Windows 服务形态：「启动后台服务」必须真的启动](2026-11-09-windows-service-start.md) | 已采纳 |
 | 2026-11-10 | [CI 与发布链外部下载的韧性与缓存](2026-11-10-ci-download-resilience.md) | 已采纳 |
-| 2026-11-12 | [升级 sqlx 0.9 修复 bundled SQLite 的 CVE](2026-11-12-sqlx-0.9-cve.md) | 已采纳 |
+| 2026-11-12 | [升级 sqlx 0.9 修复 bundled SQLite 的 CVE](2026-11-12-sqlx-0.9-cve.md) | 已废弃 |
 | 2026-11-12 | [发版不冻结合入：删掉「main 前进就拒绝」的守卫](2026-11-12-release-no-merge-freeze.md) | 已采纳 |
 | 2026-11-12 | [两个 Release run 重叠：test 发布按 test-channel 全局串行排队](2026-11-12-release-test-channel-concurrency.md) | 已采纳 |
 | 2026-11-13 | [本地授权目录作为照片和视频备份来源](2026-11-13-local-folder-media-source.md) | 已采纳 |
@@ -44,6 +44,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-12-10 | [0.13.3 四端查看原图、物理四桶缓存与实况交互技术方案](2026-12-10-0133-originals-and-four-bucket-cache.md) | 已采纳 |
 | 2026-12-10 | [0.13 M3 iOS StoreKit 2 一次性买断与「30+7 试用 → 永久只读」技术方案](2026-12-10-013-m3-ios-storekit2-buyout.md) | 已采纳 |
 | 2026-12-14 | [官方中继、手机双通道同步（#535）与运维（#1144）](2026-12-14-official-relay-and-mobile-sync.md) | 提议 |
+| 2026-12-16 | [0.14.1 存储核心（#1629 升 sqlx 0.9.1 与 #1505 内存库丢表）](2026-12-16-0141-core-storage-sqlx09-and-in-memory-db.md) | 已采纳 |
 
 ## 写法
 
