@@ -117,9 +117,9 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'cost',
           q: 'Does it cost anything?',
           a: [
-            'The desktop apps (macOS and Windows), the Android app, and the AGPL-3.0 source code are free to use and build yourself. On iPhone, the official App Store app includes a free trial and a one-time free grace extension, with an optional one-time purchase afterward to keep backing up and freeing phone space.',
-            'Your photos sit on your own computer, so capacity depends only on that disk. On iOS, you can choose either a Personal or Family Sharing one-time unlock (prices are shown in your local App Store). Early supporters who used P-Pass on earlier builds keep full access at no charge.',
-            'Even if you do not unlock on iOS, photos already backed up to your computer always stay viewable and saveable back to your phone.',
+            'The desktop apps (macOS and Windows), the Android app, and the AGPL-3.0 source code are free to use and build yourself. On iPhone, the official App Store app includes a 30-day free trial starting from your first backed-up photo and a one-time manual 7-day free grace extension afterward; once the trial or grace period ends, only new backups and phone space cleanup pause until you enable grace or make an optional one-time Personal or Family lifetime unlock.',
+            'Your photos sit on your own computer, so capacity depends only on that disk. Exact iOS unlock prices are shown in your local App Store. Early supporters who already have pre-existing local pairing or backup history from before the unlock model launched—or a verified App Store original download before that cutoff—keep full access at no charge.',
+            'Even if you do not unlock on iOS, photos already backed up to your computer always remain free to view and save back to your phone.',
           ],
           more: [{ label: 'iOS trial and one-time unlock details', href: '/faq/#ios-unlock' }],
         },
@@ -127,13 +127,13 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'ios-unlock',
           q: 'How do the iOS trial, grace period, and one-time unlock work?',
           a: [
-            'On iOS, the 30-day free trial starts only after your first backed-up photo (and requires at least 3 active backup days before it ends). When the base trial ends, you can activate a one-time 7-day free grace extension before deciding whether to unlock.',
+            'On iOS, the 30-day free trial starts only after your first backed-up photo (and requires at least 3 active backup days before it ends). When the base trial ends, new backups and phone space cleanup pause; if you have not used it yet, you can manually activate a one-time 7-day free grace extension or unlock a one-time lifetime license to resume them immediately.',
             {
               list: [
-                'Personal vs. Family: both are one-time purchases via Apple StoreKit (check your local App Store for the exact price). Family Lifetime uses Apple Family Sharing for up to 6 people, and Personal buyers can upgrade to Family later.',
-                'If you do not unlock: automatic backup, manual send, and phone space cleanup pause, while your backup range settings stay saved. Photos already on your computer remain browsable, playable, and saveable back to your phone at any time.',
-                'Early supporters: iPhone users who already backed up on builds prior to 0.14.0 keep full access automatically without purchasing.',
-                'Restore Purchases and Redeem Code: open Settings on iPhone and tap the Lifetime Full Access row to restore prior purchases on the same Apple ID or redeem an Apple offer code.',
+                'Personal vs. Family: both are one-time lifetime purchases via Apple StoreKit (check your local App Store for the exact price). Family Lifetime uses Apple Family Sharing for up to 6 people, and Personal buyers can upgrade to Family later.',
+                'When the base trial or grace period ends: only new backups (automatic backup and manual send) and phone space cleanup pause, while your backup range settings stay saved; activating the 7-day grace extension or unlocking resumes them. Photos already backed up to your computer always remain free to browse, play, and save back to your phone.',
+                'Early supporters: iPhone users with pre-existing local pairing or backup history from before the unlock model launched, or a verified App Store original download before that cutoff, keep full access automatically and can restore that eligibility with the same Apple ID via Restore Purchases.',
+                'Restore Purchases and Redeem Code: open Backup → More on iPhone and tap the trial/unlock status row at the top (shown as "Free Trial", "Grace Period", "Trial Ended (Read-Only)", or "Lifetime Full Access Unlocked" depending on your state) to restore prior purchases or early-supporter eligibility on the same Apple ID, or redeem an Apple offer code.',
               ],
             },
           ],
@@ -175,7 +175,7 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
                 'In TestFlight, turn on automatic updates for P-Pass.',
               ],
             },
-            'Each TestFlight build stops opening 90 days after it is published; it must be updated in TestFlight. Photos already on the computer are not deleted.',
+            'Each TestFlight build stops opening 90 days after it is published; it must be updated in TestFlight. Photos already on the computer are not deleted. In TestFlight, if the buyout screen appears after the trial ends, Apple\'s purchase sheet states that it is for testing only and you will not be charged.',
           ],
           more: [
             { label: 'P-Pass on the App Store', href: APP_STORE_URL },
@@ -410,9 +410,9 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'cost',
           q: '需要付费吗？',
           a: [
-            '电脑端（macOS 和 Windows）、Android 端以及 AGPL-3.0 开源代码都可以免费使用和自建。iOS 官方 App Store 版包含基础免费试用与到期后一次免费宽限，之后继续自动备份和安全释放手机空间需要一次性买断解锁。',
-            '照片存在你自己的电脑硬盘上，能存多少取决于硬盘剩余空间。iOS 买断分为个人版和家庭共享版，具体价格以你所在区的 App Store 显示为准；此前已使用过早期版本的老用户保持免买断资格。',
-            '即使不买断，已经备份到电脑上的照片在手机上也始终可以浏览和存回相册。',
+            '电脑端（macOS 和 Windows）、Android 端以及 AGPL-3.0 开源代码都可以免费使用和自建。iOS 官方 App Store 版从第一张照片成功备份起算 30 天免费试用，到期后仅暂停新增备份与手机空间清理，可手动启用一次 7 天免费宽限或一次性买断个人/家庭终身版恢复。',
+            '照片存在你自己的电脑硬盘上，能存多少取决于硬盘剩余空间。iOS 买断具体价格以你所在区的 App Store 显示为准；在买断机制上线前已有本机历史配对/备份记录，或 App Store 已验签首次下载记录早于该上线截止版本的早期支持者，保持免买断资格。',
+            '即使不买断，已经备份到电脑上的照片在手机上也始终可以免费查看和存回相册。',
           ],
           more: [{ label: 'iOS 试用与一次性买断说明', href: '/zh/faq/#ios-unlock' }],
         },
@@ -420,13 +420,13 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
           id: 'ios-unlock',
           q: 'iOS 的试用、宽限和一次性买断是怎么算的？',
           a: [
-            'iOS 的 30 天免费试用从你首次成功备份照片才开始计时，且至少累计 3 个有备份记录的自然日后才算期满。基础试用到期后，如果你还没用过宽限，可以先开启一次 7 天免费延长试用，再决定是否买断。',
+            'iOS 的 30 天免费试用从第一张照片成功备份才开始计时，且至少累计 3 个有备份记录的自然日后才算期满。基础试用到期后，仅暂停新增备份与手机空间清理；如果你还没用过宽限，可手动启用一次 7 天免费宽限，或一次性买断终身版即可恢复。',
             {
               list: [
-                '个人版与家庭共享版：均为通过 Apple StoreKit 完成的一次性买断（具体金额以所在区 App Store 为准）。家庭终身版支持苹果家庭共享，最多 6 人共用；先买个人版后续也可以升级家庭共享。',
-                '不买断会怎样：自动备份、单次挑图和释放手机空间会暂停，你之前设好的备份范围会保留；已经备份到电脑上的照片，在手机上始终可以浏览、播放并存回系统相册。',
-                '早期支持者：在 0.14.0 之前就已使用 P-Pass 备份过的老用户会自动保持免买断完整权限，重装或更换设备后可通过「恢复购买」找回。',
-                '恢复购买与兑换代码：在 iPhone 端的「备份 → 更多」顶部进入终身完整版页面，即可使用「恢复购买」（同一 Apple ID）或「兑换代码」核销 Apple 兑换码。',
+                '个人版与家庭共享版：均为通过 Apple StoreKit 完成的一次性终身买断（具体金额以所在区 App Store 为准）。家庭终身版支持苹果家庭共享，最多 6 人共用；先买个人版后续也可以升级家庭共享。',
+                '基础试用或宽限到期后：仅暂停新增备份（自动备份、单次挑图）与手机空间清理，你之前设好的备份范围会保留，手动开启 7 天宽限或买断后即恢复。已备份到电脑上的照片，在手机上始终可免费浏览、播放和存回系统相册。',
+                '早期支持者：本机已有买断机制上线前的历史配对或备份记录，或 App Store 已验签的首次下载记录早于该上线截止版本的用户，会自动保持免买断完整权限，重装或更换设备后可用同一 Apple ID 通过「恢复购买」恢复资格。',
+                '恢复购买与兑换代码：在 iPhone 端进入「备份 → 更多」，点顶部的试用/买断状态行（会按当前状态显示为「免费试用中」「免费延长试用中」「试用已结束（只读模式）」或「已解锁终身完整版」等），即可使用「恢复购买」（同一 Apple ID）或「兑换代码」核销 Apple 兑换码。',
               ],
             },
           ],
@@ -468,7 +468,7 @@ export const FAQ: Record<Lang, FaqGroup[]> = {
                 '在 TestFlight 里为 P-Pass 打开自动更新。',
               ],
             },
-            '每个 TestFlight 版本自发布起 90 天后无法再打开，需要在 TestFlight 里更新。已经备份到电脑上的照片不会被删除。',
+            '每个 TestFlight 版本自发布起 90 天后无法再打开，需要在 TestFlight 里更新。已经备份到电脑上的照片不会被删除。在 TestFlight 中，如试用到期后触发买断页，点击购买时苹果系统会提示「仅用于测试，确认购买后系统不会收取费用」，不会产生实际扣费。',
           ],
           more: [
             { label: '在 TestFlight 中打开 P-Pass（中国大陆）', href: TESTFLIGHT_URL },

@@ -19,22 +19,37 @@ export interface JsonLd {
 }
 
 export function softwareApplication(lang: Lang): JsonLd {
+  const iosTerms =
+    lang === 'zh'
+      ? 'iOS 版通过 App Store 分发（中国大陆通过 TestFlight）：从第一张照片成功备份起算 30 天免费试用，到期后仅暂停新增备份与手机空间清理，可手动启用一次 7 天免费宽限或选择个人/家庭一次性终身买断恢复（具体价格以所在区 App Store 为准）；已备份到电脑的照片始终可免费查看和存回手机。'
+      : 'iOS app (App Store; TestFlight in mainland China): includes a 30-day free trial starting from the first backed-up photo; when the trial or a one-time manual 7-day free grace extension ends, only new backups and phone space cleanup pause until unlocked via an optional Personal or Family one-time lifetime purchase (see local App Store), while backed-up photos always remain free to view and save back to your phone.';
+
   return {
     '@context': 'https://schema.org',
     '@type': 'SoftwareApplication',
     name: 'P-Pass',
-    description: SITE_DESCRIPTION[lang],
+    description: `${SITE_DESCRIPTION[lang]} ${iosTerms}`,
     url: lang === 'zh' ? `${SITE_URL}/zh/` : `${SITE_URL}/`,
     applicationCategory: 'MultimediaApplication',
     operatingSystem: 'macOS, Windows, Android, iOS',
     offers: {
       '@type': 'Offer',
+      name:
+        lang === 'zh'
+          ? 'macOS、Windows 与 Android 免费客户端'
+          : 'Free clients for macOS, Windows, and Android',
       price: '0',
       priceCurrency: 'USD',
+      url: RELEASES_URL,
       description:
         lang === 'zh'
-          ? '桌面端（macOS、Windows）、Android 与开源代码免费使用；iOS App Store 版含免费试用与一次宽限，之后继续备份与释放空间需一次性应用内买断（具体以所在区 App Store 为准）。'
-          : 'Free for macOS, Windows, Android, and AGPL-3.0 self-building; the iOS App Store app includes a free trial and one-time grace extension, with an optional one-time in-app unlock afterward (see local App Store).',
+          ? '仅针对 macOS、Windows 桌面端、Android 客户端与 AGPL-3.0 开源代码下载及自建（不含 iOS 应用内一次性买断解锁）。'
+          : 'Applies to the macOS, Windows, and Android clients and AGPL-3.0 source code only (does not cover the optional iOS in-app lifetime unlock).',
+    },
+    additionalProperty: {
+      '@type': 'PropertyValue',
+      name: lang === 'zh' ? 'iOS 试用与买断说明' : 'iOS trial and one-time unlock',
+      value: iosTerms,
     },
     license: 'https://www.gnu.org/licenses/agpl-3.0.html',
     downloadUrl: RELEASES_URL,
