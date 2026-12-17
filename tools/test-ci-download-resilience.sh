@@ -6,7 +6,10 @@
 #      都必须接 ./.github/actions/gradle-wrapper-cache，并且有一个 actions/cache/save 步骤同时满足
 #      「if 带 success()」与「key 取 steps.gradle-dist.outputs.key」——否则每次都从 services.gradle.org
 #      现拉发行版，GitHub 抖动时把 job / 发版卡住；没有 success() 又会把半截下载存进缓存。
-#   2. tools/fetch-ffmpeg.sh 的下载必须带 `curl -fL --retry 5 --retry-delay 2 --retry-all-errors`，
+#   2. tools/fetch-ffmpeg.sh 的每次 curl 调用都必须首参传 `-q`、带 `--globoff` 与 `--` URL 分隔；
+#      官方 HTTPS 下载必须带 `curl -q -fL --globoff --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 5 --retry-delay 2 --retry-all-errors`
+#      且对 FFmpeg-Builds 校验 `%{url_effective}` 终跳域名；回环 HTTP 覆盖必须禁止 `-L` 重定向
+#      （`curl -q -f --globoff --proto '=http' --retry 5 --retry-delay 2 --retry-all-errors`）。
 #      verify_sha256 校验还在且 3 条下载路径（macOS Darwin / BtbN 主路径 / BtbN 回退路径）均有独立调用
 #      （重试或新增回退不能换来「校验被绕开」），且 FFMPEG_BTBN_BRANCH="nX.Y" 的
 #      版本号与 FFMPEG_WIN_ZIP / FFMPEG_LINUX_AMD64_TAR / FFMPEG_LINUX_ARM64_TAR 的 lgpl-X.Y 后缀、
@@ -15,8 +18,9 @@
 #      `apt-get install just` 整步红，flow-tests 与汇总它的 gate 连坐假红。走 install-action
 #      或带重试的二进制下载。
 # 反证：把 workflows 与 fetch-ffmpeg.sh 复制到临时目录做变异（删缓存 action / 去掉 success() /
-#       e2e 删缓存 action / 去掉 --retry-all-errors / --retry 5 改 0 / 原地删掉校验函数体 /
-#       原地删掉全部校验调用 / 分别单点删掉 macOS、BtbN 主路径、BtbN 回退路径的校验调用 /
+#       e2e 删缓存 action / 去掉 --retry-all-errors / --retry 5 改 0 / 去掉 curl -q /
+#       去掉 --globoff / 去掉 --proto-redir '=https' / 给回环下载加回 -L / 去掉终跳域名校验 /
+#       原地删掉校验函数体 / 原地删掉全部校验调用 / 分别单点删掉 macOS、BtbN 主路径、BtbN 回退路径的校验调用 /
 #       lgpl-9.1 漂移成 lgpl-9.0 / FFMPEG_MAC_VER 主次版本漂移 /
 #       ci-docs 装 just 改回 apt），每种都必须判红；原样必须判绿。
 #
@@ -78,8 +82,30 @@ for path in sorted(glob.glob(os.path.join(root, ".github", "workflows", "*.yml")
 
 fetch = os.path.join(root, "tools", "fetch-ffmpeg.sh")
 text = open(fetch, encoding="utf-8").read()
-if "curl -fL --retry 5 --retry-delay 2 --retry-all-errors" not in text:
-    bad.append("tools/fetch-ffmpeg.sh: 下载不是 curl -fL --retry 5 --retry-delay 2 --retry-all-errors")
+fetch_fn_m = re.search(r"(?ms)^fetch\(\)\s*\{\n(.*?)\n\}", text)
+https_curl = "curl -q -fL --globoff --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 5 --retry-delay 2 --retry-all-errors"
+loopback_curl = "curl -q -f --globoff --proto '=http' --retry 5 --retry-delay 2 --retry-all-errors"
+if not fetch_fn_m:
+    bad.append("tools/fetch-ffmpeg.sh: 缺少 fetch() 下载函数")
+else:
+    fetch_body = fetch_fn_m.group(1)
+    if https_curl not in fetch_body:
+        bad.append(f"tools/fetch-ffmpeg.sh: 官方 HTTPS 下载缺少 {https_curl}")
+    if loopback_curl not in fetch_body:
+        bad.append(f"tools/fetch-ffmpeg.sh: 回环下载缺少禁重定向命令 {loopback_curl}")
+    if "%{url_effective}" not in fetch_body or "is_allowed_official_effective_url" not in fetch_body:
+        bad.append("tools/fetch-ffmpeg.sh: fetch() 缺少终跳 url_effective 官方域名校验")
+
+curl_lines = [
+    (idx, line.strip())
+    for idx, line in enumerate(text.splitlines(), 1)
+    if not line.lstrip().startswith("#") and re.search(r"(?:^|\$\(|\s)curl\s+-", line)
+]
+if len(curl_lines) < 4:
+    bad.append(f"tools/fetch-ffmpeg.sh: 期望至少 4 处收敛后的 curl 调用（实际 {len(curl_lines)}）")
+for lineno, cline in curl_lines:
+    if "curl -q " not in cline or "--globoff" not in cline or " -- " not in cline:
+        bad.append(f"tools/fetch-ffmpeg.sh:{lineno}: curl 调用必须首参传 -q、带 --globoff 并用 -- 分隔 URL")
 # 注释里也会出现 verify_sha256 字样，所以按结构判：函数要有定义，且全部三条下载路径
 # （macOS Darwin / fetch_btbn 主路径 / fetch_btbn_fallback 回退路径）都以行首命令的形式调用它（#1632 / #2420）。
 # 只留注释、删掉函数体或删掉任一条路径的调用都必须判红。
@@ -178,9 +204,19 @@ mutant "e2e.yml 删掉缓存 action" .github/workflows/e2e.yml \
 mutant "audit-deps.yml 删掉缓存 action" .github/workflows/audit-deps.yml \
   "/gradle-wrapper-cache/d"
 mutant "fetch-ffmpeg.sh 去掉 --retry-all-errors" tools/fetch-ffmpeg.sh \
-  "s/ --retry-all-errors//"
+  "s/ --retry-all-errors//g"
 mutant "fetch-ffmpeg.sh 把 --retry 5 改成 0" tools/fetch-ffmpeg.sh \
-  "s/--retry 5/--retry 0/"
+  "s/--retry 5/--retry 0/g"
+mutant "fetch-ffmpeg.sh 去掉 curl -q（允许读取 ~/.curlrc）" tools/fetch-ffmpeg.sh \
+  "s/curl -q /curl /g"
+mutant "fetch-ffmpeg.sh 去掉 --globoff（允许 curl URL 展开）" tools/fetch-ffmpeg.sh \
+  "s/ --globoff//g"
+mutant "fetch-ffmpeg.sh 去掉 --proto-redir '=https'" tools/fetch-ffmpeg.sh \
+  "s/ --proto-redir '=https'//"
+mutant "fetch-ffmpeg.sh 给回环下载加回 -L 重定向" tools/fetch-ffmpeg.sh \
+  "s/curl -q -f --globoff --proto '=http'/curl -q -fL --globoff --proto '=http'/"
+mutant "fetch-ffmpeg.sh 去掉终跳 url_effective 域名校验" tools/fetch-ffmpeg.sh \
+  "/is_allowed_official_effective_url/d"
 mutant "fetch-ffmpeg.sh 原地删掉校验函数体（只留注释）" tools/fetch-ffmpeg.sh \
   "/^verify_sha256\(\) \{/,/^\}/d"
 mutant "fetch-ffmpeg.sh 原地删掉全部校验调用（函数还在）" tools/fetch-ffmpeg.sh \

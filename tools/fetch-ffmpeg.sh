@@ -93,6 +93,16 @@ FFMPEG_MAC_SHA256="9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a3018205
 DEST="${1:-$(dirname "$0")/ffmpeg}"
 mkdir -p "$DEST"
 
+_PPASS_TMP_RELEASES=""
+_PPASS_TMP_SUMS=""
+# shellcheck disable=SC2329
+cleanup_tmp_files() {
+  [ -n "${_PPASS_TMP_RELEASES:-}" ] && rm -f "$_PPASS_TMP_RELEASES"
+  [ -n "${_PPASS_TMP_SUMS:-}" ] && rm -f "$_PPASS_TMP_SUMS"
+  return 0
+}
+trap cleanup_tmp_files EXIT
+
 # 校验和比对。**fail-closed**：算不出、对不上，一律删文件 + 非零退出，
 # 绝不「校验不了就先用着」。
 sha256_of() {
@@ -122,11 +132,6 @@ verify_sha256() {
   echo "sha256 verified: $actual"
 }
 
-# --retry 只兜网络抖动；它兜不住校验和不符（那是 verify_sha256 的事，且不重试）。
-fetch() {
-  curl -fL --retry 5 --retry-delay 2 --retry-all-errors "$1" -o "$2"
-}
-
 is_valid_sha256() {
   local val="$1"
   [ "${#val}" -eq 64 ] || return 1
@@ -141,15 +146,35 @@ lookup_checksum() {
   awk -v f="$target" '{ sub(/\r$/, ""); if (NF == 2 && $2 == f) print tolower($1) }' "$sums_file"
 }
 
-url_has_dot_segments() {
-  local url="$1" rest="" path="" re='(^|/)\.\.?(/|$)'
-  rest="${url#*://}"
-  case "$rest" in
-    */*) path="/${rest#*/}" ;;
-    *) return 1 ;;
+url_has_unsafe_path() {
+  local url="$1" rest="" authority="" tail="" path=""
+  local dot_re='(^|/)\.\.?(/|$)'
+  local pct_re='%2[eEfF]|%5[cC]'
+  if [[ "$url" != *://* ]]; then
+    return 0
+  fi
+  case "$url" in
+    *\\*) return 0 ;;
   esac
-  path="${path%%[?#]*}"
-  [[ "$path" =~ $re ]]
+  rest="${url#*://}"
+  authority="${rest%%[/?#]*}"
+  tail="${rest#"$authority"}"
+  if [ -z "$tail" ]; then
+    return 1
+  fi
+  # 路径与查询串禁止 curl glob 字符（{ } [ ]；IPv6 的 [::1] 仅允许出现在 authority）
+  case "$tail" in
+    *'{'*|*'}'*|*'['*|*']'*) return 0 ;;
+  esac
+  # 路径与查询串禁止百分号编码的点/斜杠/反斜杠（%2e/%2f/%5c，不区分大小写）
+  if [[ "$tail" =~ $pct_re ]]; then
+    return 0
+  fi
+  path="${tail%%[?#]*}"
+  if [ -n "$path" ] && [[ "$path" =~ $dot_re ]]; then
+    return 0
+  fi
+  return 1
 }
 
 extract_loopback_origin() {
@@ -158,7 +183,7 @@ extract_loopback_origin() {
   case "$url" in
     *[[:cntrl:][:space:]]*|*#*) return 1 ;;
   esac
-  if url_has_dot_segments "$url"; then
+  if url_has_unsafe_path "$url"; then
     return 1
   fi
   if [[ "$url" =~ $re ]] && [ "${BASH_REMATCH[2]}" -le 65535 ]; then
@@ -174,7 +199,7 @@ is_official_github_api_url() {
   case "$url" in
     *[[:cntrl:][:space:]]*|*#*) return 1 ;;
   esac
-  if url_has_dot_segments "$url"; then
+  if url_has_unsafe_path "$url"; then
     return 1
   fi
   [[ "$url" =~ $re ]]
@@ -186,7 +211,7 @@ is_official_download_base_url() {
   case "$url" in
     *[[:cntrl:][:space:]]*|*#*) return 1 ;;
   esac
-  if url_has_dot_segments "$url"; then
+  if url_has_unsafe_path "$url"; then
     return 1
   fi
   [[ "$url" =~ $re ]]
@@ -198,7 +223,7 @@ is_official_download_asset_url() {
   case "$url" in
     *[[:cntrl:][:space:]]*|*#*) return 1 ;;
   esac
-  if url_has_dot_segments "$url"; then
+  if url_has_unsafe_path "$url"; then
     return 1
   fi
   [[ "$url" =~ $re ]]
@@ -209,7 +234,7 @@ is_allowed_download_asset_url() {
   case "$url" in
     *[[:cntrl:][:space:]]*|*#*) return 1 ;;
   esac
-  if url_has_dot_segments "$url"; then
+  if url_has_unsafe_path "$url"; then
     return 1
   fi
   if is_official_download_asset_url "$url"; then
@@ -221,13 +246,77 @@ is_allowed_download_asset_url() {
   return 1
 }
 
+is_allowed_official_effective_url() {
+  local url="$1"
+  local re='^https://(github\.com|release-assets\.githubusercontent\.com|objects\.githubusercontent\.com|github-releases\.githubusercontent\.com)(:443)?(/|$)'
+  case "$url" in
+    *[[:cntrl:][:space:]]*) return 1 ;;
+  esac
+  [[ "$url" =~ $re ]]
+}
+
+# --retry 只兜网络抖动；它兜不住校验和不符（那是 verify_sha256 的事，且不重试）。
+# 所有 curl 首参传 -q（忽略 ~/.curlrc）、加 --globoff（禁用 URL 展开）、用 -- 分隔 URL：
+#   - 回环 HTTP 覆盖：禁止一切重定向（不传 -L，限定 --proto '=http'），非 200（含 301/302）立即 fail-closed 退出；
+#   - 官方 HTTPS：限定 --proto '=https' --proto-redir '=https' --max-redirs 5；
+#     FFmpeg-Builds 终跳 host 必须落在 GitHub 官方发布域名白名单内，否则删文件并 fail-closed 退出。
+fetch() {
+  local url="$1" out="$2"
+  local http_code="" meta="" effective_url="" curl_rc=0
+  if extract_loopback_origin "$url" >/dev/null; then
+    http_code="$(curl -q -f --globoff --proto '=http' --retry 5 --retry-delay 2 --retry-all-errors -w '%{http_code}' -o "$out" -- "$url")" || curl_rc=$?
+    if [ "$curl_rc" -ne 0 ]; then
+      rm -f "$out"
+      return "$curl_rc"
+    fi
+    http_code="${http_code%$'\r'}"
+    if [ "$http_code" != "200" ]; then
+      rm -f "$out"
+      echo "refusing non-200 HTTP status ${http_code} (redirects disabled) for loopback URL: ${url}" >&2
+      exit 1
+    fi
+    return 0
+  fi
+
+  if [[ "$url" != https://* ]]; then
+    rm -f "$out"
+    echo "refusing non-HTTPS download URL: ${url}" >&2
+    exit 1
+  fi
+  if url_has_unsafe_path "$url"; then
+    rm -f "$out"
+    echo "refusing unsafe download URL: ${url}" >&2
+    exit 1
+  fi
+
+  meta="$(curl -q -fL --globoff --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 5 --retry-delay 2 --retry-all-errors -w '%{http_code} %{url_effective}' -o "$out" -- "$url")" || curl_rc=$?
+  if [ "$curl_rc" -ne 0 ]; then
+    rm -f "$out"
+    return "$curl_rc"
+  fi
+  meta="${meta%$'\r'}"
+  http_code="${meta%% *}"
+  effective_url="${meta#* }"
+  if [ "$http_code" != "200" ] || [ "$effective_url" = "$meta" ]; then
+    rm -f "$out"
+    echo "refusing unexpected HTTP status ${http_code} for download URL: ${url}" >&2
+    exit 1
+  fi
+  if [[ "$url" == https://github.com/FFmpeg-Builds/* ]] && ! is_allowed_official_effective_url "$effective_url"; then
+    rm -f "$out"
+    echo "refusing untrusted redirect target for FFmpeg-Builds download: ${effective_url}" >&2
+    exit 1
+  fi
+}
+
 # 仅在查询官方 api.github.com 元数据时经 stdin (`curl --config -`) 附带 Bearer 令牌（绝不进进程 argv），
 # 首参传 `-q` 忽略 ~/.curlrc 且禁用 `-L` 自动重定向，绝不向回环测试覆盖或资产/CDN 下载传递令牌。
 fetch_github_api() {
   local url="$1" out="$2" token="${_FFMPEG_API_TOKEN:-}"
-  local is_official="0"
+  local is_official="0" proto="=http" http_code="" curl_rc=0
   if is_official_github_api_url "$url"; then
     is_official="1"
+    proto="=https"
   elif ! extract_loopback_origin "$url" >/dev/null; then
     echo "refusing unsafe GitHub API URL: $url" >&2
     return 1
@@ -244,10 +333,24 @@ fetch_github_api() {
         return 1
         ;;
     esac
-    printf 'header = "Authorization: Bearer %s"\n' "$token" | \
-      curl -q -fsS --retry 3 --retry-delay 2 "${headers[@]}" --config - "$url" -o "$out"
+    http_code="$(
+      printf 'header = "Authorization: Bearer %s"\n' "$token" | \
+        curl -q -fsS --globoff --proto "$proto" --retry 3 --retry-delay 2 "${headers[@]}" --config - -w '%{http_code}' -o "$out" -- "$url"
+    )" || curl_rc=$?
   else
-    curl -q -fsS --retry 3 --retry-delay 2 "${headers[@]}" "$url" -o "$out"
+    http_code="$(
+      curl -q -fsS --globoff --proto "$proto" --retry 3 --retry-delay 2 "${headers[@]}" -w '%{http_code}' -o "$out" -- "$url"
+    )" || curl_rc=$?
+  fi
+  if [ "$curl_rc" -ne 0 ]; then
+    rm -f "$out"
+    return "$curl_rc"
+  fi
+  http_code="${http_code%$'\r'}"
+  if [ "$http_code" != "200" ]; then
+    rm -f "$out"
+    echo "refusing unexpected HTTP status ${http_code} from GitHub API: ${url}" >&2
+    return 1
   fi
 }
 
@@ -261,8 +364,13 @@ select_btbn_fallback_asset() {
     jq -r --arg re "$asset_re" --arg loopback_origin "$loopback_origin" '
       def valid_url:
         (type == "string")
-        and (test("[[:cntrl:][:space:]#]") | not)
-        and (test("(^|/)\\.\\.?(/|$)") | not)
+        and (test("[[:cntrl:][:space:]#\\\\]") | not)
+        and (
+          sub("^[^:]+://[^/?#]+"; "")
+          | (test("[{}\\[\\]]") | not)
+            and (test("%2[eEfF]|%5[cC]") | not)
+            and (split("?")[0] | test("(^|/)\\.\\.?(/|$)") | not)
+        )
         and (
           test("^https://github\\.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/[^/@?#]+/[^/@?#]+$")
           or ($loopback_origin != "" and startswith($loopback_origin + "/"))
@@ -298,13 +406,21 @@ loopback_origin = os.environ.get("PPF_LOOPBACK_ORIGIN", "")
 official_dl_re = re.compile(
     r"^https://github\.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/[^/@?#]+/[^/@?#]+$"
 )
+unsafe_tail_re = re.compile(r"[{}\[\]\\]|%2[eEfF]|%5[cC]")
 dot_seg_re = re.compile(r"(^|/)\.\.?(/|$)")
 
 def no_ctrl_or_ws(s):
     return isinstance(s, str) and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s)
 
 def valid_url(u):
-    if not no_ctrl_or_ws(u) or "#" in u or dot_seg_re.search(u):
+    if not no_ctrl_or_ws(u) or "#" in u or "\\" in u or "://" not in u:
+        return False
+    rest = u.split("://", 1)[1]
+    tail = re.sub(r"^[^/?#]+", "", rest)
+    if unsafe_tail_re.search(tail):
+        return False
+    path = tail.split("?", 1)[0]
+    if dot_seg_re.search(path):
         return False
     if official_dl_re.match(u):
         return True
@@ -397,12 +513,16 @@ fetch_btbn_fallback() {
 
   local releases_json="" sums=""
   releases_json="$(mktemp "$DEST/.ppass-ffmpeg-releases.XXXXXX")"
+  _PPASS_TMP_RELEASES="$releases_json"
   sums="$(mktemp "$DEST/.ppass-ffmpeg-checksums.XXXXXX")"
+  _PPASS_TMP_SUMS="$sums"
   local api_rc=0
   fetch_github_api "$FFMPEG_BTBN_API_URL" "$releases_json" || api_rc=$?
   _FFMPEG_API_TOKEN=""
   if [ "$api_rc" -ne 0 ]; then
     rm -f "$releases_json" "$sums"
+    _PPASS_TMP_RELEASES=""
+    _PPASS_TMP_SUMS=""
     echo "拉取 FFmpeg-Builds releases 列表失败（无法回退）" >&2
     exit 1
   fi
@@ -410,12 +530,16 @@ fetch_btbn_fallback() {
   local selected=""
   if ! selected="$(select_btbn_fallback_asset "$releases_json" "$asset_re" "$loopback_origin" | tr -d '\r')"; then
     rm -f "$releases_json" "$sums"
+    _PPASS_TMP_RELEASES=""
+    _PPASS_TMP_SUMS=""
     exit 1
   fi
   rm -f "$releases_json"
+  _PPASS_TMP_RELEASES=""
 
   if [ -z "$selected" ]; then
     rm -f "$sums"
+    _PPASS_TMP_SUMS=""
     echo "未在近期非草稿 autobuild-* release 中找到同时包含 checksums.sha256 与 ${asset_re} 的发布" >&2
     exit 1
   fi
@@ -424,11 +548,13 @@ fetch_btbn_fallback() {
   IFS=$'\t' read -r tag resolved_name bin_url sums_url extra <<< "$selected"
   if [ -z "$tag" ] || [ -z "$resolved_name" ] || [ -z "$bin_url" ] || [ -z "$sums_url" ] || [ -n "$extra" ]; then
     rm -f "$sums"
+    _PPASS_TMP_SUMS=""
     echo "回退 release 元数据格式异常，拒绝继续" >&2
     exit 1
   fi
   if ! is_allowed_download_asset_url "$bin_url" "$loopback_origin" || ! is_allowed_download_asset_url "$sums_url" "$loopback_origin"; then
     rm -f "$sums"
+    _PPASS_TMP_SUMS=""
     echo "回退 release 下载地址未通过白名单校验，拒绝继续" >&2
     exit 1
   fi
@@ -436,6 +562,7 @@ fetch_btbn_fallback() {
   echo "fallback release: $tag ($resolved_name)" >&2
   if ! fetch "$bin_url" "$out" || ! fetch "$sums_url" "$sums"; then
     rm -f "$out" "$sums"
+    _PPASS_TMP_SUMS=""
     echo "下载回退 release ${tag} 的产物或 checksums.sha256 失败" >&2
     exit 1
   fi
@@ -443,6 +570,7 @@ fetch_btbn_fallback() {
   local expected=""
   expected="$(lookup_checksum "$sums" "$resolved_name")"
   rm -f "$sums"
+  _PPASS_TMP_SUMS=""
   if ! is_valid_sha256 "$expected"; then
     echo "回退 release ${tag} 的 checksums.sha256 里没有合法的 ${resolved_name} 校验条目 —— 拒绝使用未校验的下载" >&2
     rm -f "$out"
@@ -465,20 +593,23 @@ fetch_btbn() {
       exit 1
       ;;
   esac
-  if url_has_dot_segments "$FFMPEG_BTBN_BASE" || { ! is_official_download_base_url "$FFMPEG_BTBN_BASE" && ! extract_loopback_origin "$FFMPEG_BTBN_BASE" >/dev/null; }; then
+  if url_has_unsafe_path "$FFMPEG_BTBN_BASE" || { ! is_official_download_base_url "$FFMPEG_BTBN_BASE" && ! extract_loopback_origin "$FFMPEG_BTBN_BASE" >/dev/null; }; then
     echo "refusing untrusted FFMPEG_BTBN_BASE: $FFMPEG_BTBN_BASE" >&2
     exit 1
   fi
   for attempt in 1 2; do
     sums="$(mktemp "$DEST/.ppass-ffmpeg-checksums.XXXXXX")"
+    _PPASS_TMP_SUMS="$sums"
     if ! fetch "$FFMPEG_BTBN_BASE/$asset" "$out" || ! fetch "$FFMPEG_BTBN_BASE/checksums.sha256" "$sums"; then
       rm -f "$out" "$sums"
+      _PPASS_TMP_SUMS=""
       echo "FFmpeg-Builds latest 下载失败（可能撞上每日重建 404 窗口），尝试回退到最近一个完整 autobuild-* release" >&2
       fetch_btbn_fallback "$asset" "$out"
       return
     fi
     expected="$(lookup_checksum "$sums" "$asset")"
     rm -f "$sums"
+    _PPASS_TMP_SUMS=""
     if ! is_valid_sha256 "$expected"; then
       echo "官方 checksums.sha256 里没有合法的 $asset 校验条目 —— 拒绝使用未校验的下载" >&2
       rm -f "$out"

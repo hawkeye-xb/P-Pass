@@ -4,14 +4,16 @@
 # 覆盖：
 #   Case A                 latest 404 → 回退 autobuild-*（跳过 draft/prerelease/缺 checksums/latest），
 #                          精确选中 n9.1 非 shared lgpl 包（不被 gpl/lgpl-shared/n8.1 干扰），
-#                          回环 API 绝不携带真实 GITHUB_TOKEN，资产/302 CDN/checksums 无令牌，
+#                          回环 API 与直连下载绝不携带真实令牌（禁重定向），
 #                          校验 SHA256 后解压产出可执行 ffmpeg.exe（环境中无残留 token），无临时文件残留。
 #   Case A-official-api    无 URL 覆盖走官方 api.github.com 端点（curl shim 模拟）：仅官方 API 请求带令牌，
 #                          必须通过 `curl --config -` stdin 传递（绝不进 argv）、禁用 `-L` 自动重定向，
-#                          资产与 checksums 下载不带令牌也不走 `--config`。
+#                          所有 curl 调用首参 `-q`、含 `--globoff`、含 `--`（`-o` 在 `--` 前）且子进程环境零令牌，
+#                          官方 HTTPS 下载启用 `--proto '=https' --proto-redir '=https' --max-redirs 5`
+#                          并验证 `%{url_effective}` 终跳官方域名。
 #   Case A-linux           Linux 分支（PPF_FFMPEG_OS_OVERRIDE=Linux + x86_64）latest 404 → 回退选中
 #                          linux64-lgpl-9.1.tar.xz，校验 SHA256 后解压产出可执行 ffmpeg（无 token 残留）。
-#   Case A-py              移除 jq，仅保留 python3 → 验证 Python JSON 回退解析跳过非官方资产 URL、
+#   Case A-py              移除 jq，仅保留 python3 → 验证 Python JSON 回退解析跳过非官方/glob/编码点段 URL、
 #                          命中同源点号分支（n9.1.1）并校验成功。
 #   Case A-noparser        同时移除 jq/python3/python/py → fail-closed 非零退出。
 #   Case B                 篡改兜底 release checksums.sha256 中 1 位十六进制字符 → fail-closed 非零退出，
@@ -21,9 +23,9 @@
 #   Case D                 主路径 latest 正常 200 → 直接成功且 API 请求数为 0（执行产物无 token 残留）。
 #   Case D-tamper          主路径 latest 200 但校验和被篡改 → fail-closed 非零退出，不回退兜底（API 请求数为 0）。
 #   Case A-bad-api-url     拒绝带 userinfo 的伪回环 API URL，未发任何请求。
-#   Case Sec-Custom-API    自定义 HTTPS API URL / 非目标 GitHub 仓库 API URL 均被在 curl 前拦截（0 外网/代理请求）。
-#   Case Sec-Base-Override 非法/非回环 HTTP/带 userinfo/非官方 host 的 PPF_FFMPEG_BTBN_BASE 在 curl 前拦截且不回退。
-#   Case Sec-Asset-URL     回退 JSON 含非官方资产 URL 或跨源回环端口 URL 时 fail-closed 拒错退出。
+#   Case Sec-*             验证自定义 HTTPS API、非目标仓库 API、非官方/非回环/点段/glob/百分号编码 Base/Asset URL 均在
+#                          curl 前拦截；回环 302 重定向均在本地拒止不跟随（cross-origin=0）；官方下载终跳落入非官方域名
+#                          fail-closed 删包退出。
 #
 # 用法: bash tools/test-fetch-ffmpeg.sh
 set -uo pipefail
@@ -116,7 +118,7 @@ ROUTES = {}
 JSON_ROUTES = {}
 REDIRECTS = {}
 
-# ── Case A：latest 404 → autobuild-* 正常兜底（含干扰项与 302 CDN 重定向） ──
+# ── Case A：latest 404 → autobuild-* 正常兜底（含干扰项，回环禁重定向直返 200） ──
 A_BIN_NAME = "ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip"
 A_GPL_NAME = "ffmpeg-n9.1-53-g1234567890-win64-gpl-9.1.zip"
 A_SHARED_NAME = "ffmpeg-n9.1-53-g1234567890-win64-lgpl-shared-9.1.zip"
@@ -131,8 +133,7 @@ A_SUMS = (
     f"{sha256_hex(A_OLD_ZIP)}  {A_OLD_NAME}\n"
     f"{sha256_hex(A_ZIP)}  {A_BIN_NAME}\n"
 ).encode("utf-8")
-ROUTES[f"/case-a/cdn/{A_BIN_NAME}"] = (200, "application/zip", A_ZIP)
-REDIRECTS[f"/case-a/dl/{A_BIN_NAME}"] = f"/case-a/cdn/{A_BIN_NAME}"
+ROUTES[f"/case-a/dl/{A_BIN_NAME}"] = (200, "application/zip", A_ZIP)
 ROUTES["/case-a/dl/checksums.sha256"] = (200, "text/plain", A_SUMS)
 
 # ── Case A-official-api-auth 夹具（供 curl shim 返回官方 HTTPS 下载物） ──
@@ -269,6 +270,15 @@ def build_json_routes(port: int, port2: int) -> None:
             ],
         },
         {
+            "tag_name": "autobuild-2026-12-16-14-08",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": APY_BIN_NAME, "browser_download_url": f"{base}/case-a-py/dl/{{bad}}/{APY_BIN_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-a-py/dl/%2e%2e/checksums.sha256"},
+            ],
+        },
+        {
             "tag_name": "autobuild-2026-12-16-13-58",
             "draft": False,
             "prerelease": False,
@@ -342,6 +352,34 @@ def build_json_routes(port: int, port2: int) -> None:
         },
     ]
 
+    REDIRECTS[f"/case-sec-loopback-redirect/dl/{A_BIN_NAME}"] = f"http://127.0.0.1:{port2}/escaped-fallback-redir"
+    REDIRECTS[f"/case-sec-loopback-latest-redirect/latest/{D_NAME}"] = f"http://127.0.0.1:{port2}/escaped-latest-redir"
+
+    JSON_ROUTES["/case-sec-loopback-redirect/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-sec-loopback-redirect/dl/{A_BIN_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-sec-loopback-redirect/dl/checksums.sha256"},
+            ],
+        },
+    ]
+    JSON_ROUTES["/case-sec-loopback-latest-redirect/api/releases"] = []
+
+    JSON_ROUTES["/case-sec-asset-glob/api/releases"] = [
+        {
+            "tag_name": "autobuild-2026-12-16-13-58",
+            "draft": False,
+            "prerelease": False,
+            "assets": [
+                {"name": A_BIN_NAME, "browser_download_url": f"{base}/case-sec-asset-glob/dl/{{a,b}}.zip"},
+                {"name": "checksums.sha256", "browser_download_url": f"{base}/case-sec-asset-glob/dl/checksums.sha256"},
+            ],
+        },
+    ]
+
     JSON_ROUTES["/case-d/api/releases"] = JSON_ROUTES["/case-a-py/api/releases"]
     JSON_ROUTES["/case-d-tamper/api/releases"] = JSON_ROUTES["/case-a-py/api/releases"]
 
@@ -385,7 +423,8 @@ class MockHandler(BaseHTTPRequestHandler):
         record({"event": "http", "method": "GET", "path": self.path, "auth": auth})
 
         if self.path in REDIRECTS:
-            loc = f"http://127.0.0.1:{self.server.server_port}{REDIRECTS[self.path]}"
+            target = REDIRECTS[self.path]
+            loc = target if target.startswith("http://") else f"http://127.0.0.1:{self.server.server_port}{target}"
             self._send_bytes(302, "text/plain", b"redirect", {"Location": loc})
             return
 
@@ -452,7 +491,7 @@ if [ ! -s "$TMP/port" ]; then
 fi
 PORT="$(tr -d '\r\n' <"$TMP/port")"
 
-# 构造官方 API 路径专用 curl shim（只用于 Case A-official-api-auth，绝对不联网）。
+# 构造官方 API 路径专用 curl shim（只用于官方端点离线行为与环境变量/参数审计，绝对不联网）。
 cat >"$TMP/bin-curl-shim/curl" <<'PY'
 #!/usr/bin/env python3
 import json
@@ -461,11 +500,21 @@ import sys
 
 argv = sys.argv[1:]
 out_path = None
+write_out = ""
 url = None
 has_config_stdin = False
+after_double_dash = False
 i = 0
 while i < len(argv):
     a = argv[i]
+    if after_double_dash:
+        url = a
+        i += 1
+        continue
+    if a == "--":
+        after_double_dash = True
+        i += 1
+        continue
     if a in ("-o", "--output") and i + 1 < len(argv):
         out_path = argv[i + 1]
         i += 2
@@ -475,7 +524,11 @@ while i < len(argv):
             has_config_stdin = True
         i += 2
         continue
-    if a in ("-H", "--header", "--retry", "--retry-delay") and i + 1 < len(argv):
+    if a in ("-w", "--write-out") and i + 1 < len(argv):
+        write_out = argv[i + 1]
+        i += 2
+        continue
+    if a in ("-H", "--header", "--retry", "--retry-delay", "--proto", "--proto-redir", "--max-redirs") and i + 1 < len(argv):
         i += 2
         continue
     if a.startswith("http://") or a.startswith("https://"):
@@ -483,16 +536,42 @@ while i < len(argv):
     i += 1
 
 stdin_data = sys.stdin.read() if has_config_stdin else ""
+leaked_env = {
+    k: os.environ[k]
+    for k in ("GITHUB_TOKEN", "GH_TOKEN", "_FFMPEG_API_TOKEN")
+    if k in os.environ
+}
 log_path = os.environ["PPF_CURL_SHIM_LOG"]
 with open(log_path, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"url": url, "argv": argv, "stdin": stdin_data}, ensure_ascii=False) + "\n")
+    fh.write(json.dumps({
+        "url": url,
+        "argv": argv,
+        "stdin": stdin_data,
+        "leaked_env": leaked_env,
+    }, ensure_ascii=False) + "\n")
 
 if not url or not out_path:
-    sys.exit(22)
+    sys.exit(3 if after_double_dash and not out_path else 22)
+
+
+def emit_write_out(code: int, effective_url: str) -> None:
+    if write_out:
+        rendered = (
+            write_out
+            .replace("%{http_code}", str(code))
+            .replace("%{url_effective}", effective_url)
+        )
+        sys.stdout.write(rendered)
+        sys.stdout.flush()
+
 
 official_api = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=10"
 official_bin = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip"
 official_sums = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-16-13-58/checksums.sha256"
+effective_dl = os.environ.get(
+    "PPF_CURL_SHIM_EFFECTIVE_URL",
+    "https://release-assets.githubusercontent.com/github-production-release-asset/292087234/mock?rsct=application%2Foctet-stream",
+)
 
 if url == official_api:
     payload = [
@@ -508,19 +587,23 @@ if url == official_api:
     ]
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh)
+    emit_write_out(200, official_api)
     sys.exit(0)
 
 fixtures = os.environ["PPF_CURL_SHIM_FIXTURES"]
 if url == official_bin:
     with open(os.path.join(fixtures, "official.zip"), "rb") as src, open(out_path, "wb") as dst:
         dst.write(src.read())
+    emit_write_out(200, effective_dl)
     sys.exit(0)
 
 if url == official_sums:
     with open(os.path.join(fixtures, "official.sha256"), "rb") as src, open(out_path, "wb") as dst:
         dst.write(src.read())
+    emit_write_out(200, effective_dl)
     sys.exit(0)
 
+emit_write_out(404, url)
 sys.exit(22)
 PY
 chmod +x "$TMP/bin-curl-shim/curl"
@@ -601,14 +684,38 @@ run_official_api_case() {
   env \
     -u PPF_FFMPEG_BTBN_BASE \
     -u PPF_FFMPEG_BTBN_API_URL \
-    -u GH_TOKEN \
     "PPF_FFMPEG_FORCE_FETCH=1" \
     "PPF_FFMPEG_OS_OVERRIDE=MINGW64_NT-10.0" \
     "PPF_FFMPEG_ARCH_OVERRIDE=x86_64" \
     "GITHUB_TOKEN=test-secret-official-token" \
+    "GH_TOKEN=test-secret-gh-token" \
     "_FFMPEG_API_TOKEN=pre-exported-canary" \
     "PPF_CURL_SHIM_LOG=$TMP/curl-shim-calls.jsonl" \
     "PPF_CURL_SHIM_FIXTURES=$TMP/fixtures" \
+    "PATH=$TMP/bin-curl-shim:$PATH" \
+    bash "$SUT" "$dest" >"$out_file" 2>&1 || rc=$?
+  printf '%s\n' "$rc" >"$rc_file"
+}
+
+run_official_bad_redir_case() {
+  local name="case-sec-official-bad-redir"
+  local dest="$TMP/work/$name/dest"
+  local out_file="$TMP/results/$name.out"
+  local rc_file="$TMP/results/$name.rc"
+  mkdir -p "$dest"
+  local rc=0
+  env \
+    -u PPF_FFMPEG_BTBN_BASE \
+    -u PPF_FFMPEG_BTBN_API_URL \
+    -u GH_TOKEN \
+    -u GITHUB_TOKEN \
+    -u _FFMPEG_API_TOKEN \
+    "PPF_FFMPEG_FORCE_FETCH=1" \
+    "PPF_FFMPEG_OS_OVERRIDE=MINGW64_NT-10.0" \
+    "PPF_FFMPEG_ARCH_OVERRIDE=x86_64" \
+    "PPF_CURL_SHIM_LOG=$TMP/curl-shim-bad-redir.jsonl" \
+    "PPF_CURL_SHIM_FIXTURES=$TMP/fixtures" \
+    "PPF_CURL_SHIM_EFFECTIVE_URL=https://evil.example/payload.zip" \
     "PATH=$TMP/bin-curl-shim:$PATH" \
     bash "$SUT" "$dest" >"$out_file" 2>&1 || rc=$?
   printf '%s\n' "$rc" >"$rc_file"
@@ -657,6 +764,26 @@ CASE_PIDS+=("$!")
 run_case "case-sec-untrusted-asset-url" "" "" &
 CASE_PIDS+=("$!")
 run_case "case-sec-cross-origin-asset" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-sec-loopback-redirect" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-sec-loopback-latest-redirect" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-sec-base-glob-brace" "" "" "" "http://127.0.0.1:${PORT}/{a,b}/latest" &
+CASE_PIDS+=("$!")
+run_case "case-sec-base-glob-bracket" "" "" "" "http://127.0.0.1:${PORT}/[1-2]/latest" &
+CASE_PIDS+=("$!")
+run_case "case-sec-base-pct-dot" "" "" "" "http://127.0.0.1:${PORT}/a/%2e%2e/latest" &
+CASE_PIDS+=("$!")
+run_case "case-sec-base-pct-slash" "" "" "" "http://127.0.0.1:${PORT}/a%2Fb/latest" &
+CASE_PIDS+=("$!")
+run_case "case-sec-base-backslash" "" "" "" "http://127.0.0.1:${PORT}/a\\b/latest" &
+CASE_PIDS+=("$!")
+run_case "case-sec-api-glob" "test-secret-token-api-glob" "" "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page={1,2}" &
+CASE_PIDS+=("$!")
+run_case "case-sec-asset-glob" "" "" &
+CASE_PIDS+=("$!")
+run_official_bad_redir_case &
 CASE_PIDS+=("$!")
 
 for pid in "${CASE_PIDS[@]}"; do
@@ -713,17 +840,39 @@ else:
     if f'header = "Authorization: Bearer {secret}"' not in stdin:
         errs.append(f"official API call missing Bearer header on stdin: {stdin!r}")
 
+for c in calls:
+    argv = c["argv"]
+    if not argv or argv[0] != "-q":
+        errs.append(f"curl call must pass -q as first arg: {argv}")
+    if "--globoff" not in argv:
+        errs.append(f"curl call missing --globoff: {argv}")
+    if "--" not in argv or c.get("url") not in argv:
+        errs.append(f"curl call missing -- separator before URL: {argv}")
+    elif argv.index("--") >= argv.index(c["url"]):
+        errs.append(f"URL appeared before -- separator: {argv}")
+    if "-o" not in argv or argv.index("-o") >= argv.index("--"):
+        errs.append(f"-o must precede -- separator: {argv}")
+    if c.get("leaked_env"):
+        errs.append(f"token env leaked into curl child process: {c['leaked_env']} for {c.get('url')}")
+
 if len(dl_calls) != 2:
     errs.append(f"expected 2 official autobuild download calls, got {len(dl_calls)}")
 else:
     for c in dl_calls:
-        if secret in " ".join(c["argv"]) or "--config" in c["argv"] or secret in c["stdin"]:
+        argv = c["argv"]
+        if secret in " ".join(argv) or "--config" in argv or secret in c["stdin"]:
             errs.append(f"token leaked into asset/checksum download call: {c}")
+        if "--proto" not in argv or argv[argv.index("--proto") + 1] != "=https":
+            errs.append(f"official download missing --proto '=https': {argv}")
+        if "--proto-redir" not in argv or argv[argv.index("--proto-redir") + 1] != "=https":
+            errs.append(f"official download missing --proto-redir '=https': {argv}")
+        if "--max-redirs" not in argv or argv[argv.index("--max-redirs") + 1] != "5":
+            errs.append(f"official download missing --max-redirs 5: {argv}")
 
 if errs:
     print("; ".join(errs))
     sys.exit(1)
-print("official api --config - stdin auth verified, 0 argv/redirect/asset leaks")
+print("official api --config - stdin auth, -q/--globoff/--proto-redir/--, and 0 child env/argv/redirect/asset leaks verified")
 PY
 )"; then
   ok "Case A-official-api-auth：${shim_msg}"
@@ -811,14 +960,28 @@ for sec_case in \
   "case-sec-base-host:拒绝非官方 HTTPS host 的 PPF_FFMPEG_BTBN_BASE" \
   "case-sec-base-dotseg:拒绝包含路径点段 (/../) 的 PPF_FFMPEG_BTBN_BASE" \
   "case-sec-untrusted-asset-url:拒绝回退 JSON 中的非官方资产下载地址" \
-  "case-sec-cross-origin-asset:拒绝回退 JSON 中的跨源回环端口地址"
+  "case-sec-cross-origin-asset:拒绝回退 JSON 中的跨源回环端口地址" \
+  "case-sec-loopback-redirect:拒绝回退回环下载返回 302 重定向（不跟随跳转）" \
+  "case-sec-loopback-latest-redirect:拒绝回环 latest 主路径返回 302 重定向且不回退" \
+  "case-sec-base-glob-brace:拒绝路径含 curl glob {a,b} 的 PPF_FFMPEG_BTBN_BASE" \
+  "case-sec-base-glob-bracket:拒绝路径含 curl glob [1-2] 的 PPF_FFMPEG_BTBN_BASE" \
+  "case-sec-base-pct-dot:拒绝路径含 %2e%2e 的 PPF_FFMPEG_BTBN_BASE" \
+  "case-sec-base-pct-slash:拒绝路径含 %2F 的 PPF_FFMPEG_BTBN_BASE" \
+  "case-sec-base-backslash:拒绝路径含反斜杠的 PPF_FFMPEG_BTBN_BASE" \
+  "case-sec-api-glob:拒绝查询串含 {1,2} 的 PPF_FFMPEG_BTBN_API_URL" \
+  "case-sec-asset-glob:拒绝回退 JSON 中含 {a,b} 的资产 URL" \
+  "case-sec-official-bad-redir:拒绝官方下载终跳落入非白名单域名（fail-closed）"
 do
   cname="${sec_case%%:*}"
   cdesc="${sec_case#*:}"
   crc="$(read_rc "$cname")"
   cdest="$TMP/work/$cname/dest"
-  if [ "$crc" -ne 0 ] && [ ! -e "$cdest/ffmpeg.exe" ] && [ ! -e "$cdest/ffmpeg.zip" ]; then
-    ok "${cname}：${cdesc}（rc=${crc}）"
+  if [ "$crc" -ne 0 ] && [ ! -e "$cdest/ffmpeg.exe" ] && [ ! -e "$cdest/ffmpeg.zip" ] && [ -z "$(find "$cdest" -maxdepth 1 -name '.ppass-ffmpeg-*')" ]; then
+    if [ "$cname" = "case-sec-official-bad-redir" ] && ! grep -q 'refusing untrusted redirect target' "$TMP/results/$cname.out"; then
+      ko "${cname}：${cdesc} 缺少明确的终跳域名拒绝日志（rc=${crc}）"
+    else
+      ok "${cname}：${cdesc}（rc=${crc}）"
+    fi
   else
     ko "${cname}：${cdesc} 未安全失败（rc=${crc}）"
   fi
@@ -862,18 +1025,20 @@ for r in http_rows:
         errs.append(f"Unexpected request to Case A distractor/draft/prerelease asset: {p}")
     if p.startswith("/case-a-linux/") and any(bad in p for bad in ("-gpl-", "-lgpl-shared-", "linuxarm64", "win64", "n8.1")):
         errs.append(f"Unexpected request to Case A-linux distractor asset: {p}")
-    if p.startswith(("/case-sec-base-http/", "/case-sec-base-userinfo/", "/case-sec-base-host/", "/a/", "/latest/")):
-        errs.append(f"Untrusted FFMPEG_BTBN_BASE should fail before HTTP requests, got {p}")
+    if p.startswith(("/case-sec-base-http/", "/case-sec-base-userinfo/", "/case-sec-base-host/", "/a/", "/latest/", "/{a,b}/", "/[1-2]/", "/a%2Fb/", "/a\\b/", "/case-sec-asset-glob/dl/", "/case-a-py/dl/{bad}/", "/case-a-py/dl/%2e%2e/")):
+        errs.append(f"Untrusted or glob/encoded URL should fail before HTTP requests, got {p}")
 
 for must_hit in (
     "/case-a/dl/ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip",
-    "/case-a/cdn/ffmpeg-n9.1-53-g1234567890-win64-lgpl-9.1.zip",
     "/case-a/dl/checksums.sha256",
     "/case-a-linux/dl/ffmpeg-n9.1-53-g1234567890-linux64-lgpl-9.1.tar.xz",
     "/case-a-linux/dl/checksums.sha256",
 ):
     if not any(r["path"] == must_hit for r in http_rows):
         errs.append(f"Expected download path not hit: {must_hit}")
+
+if any(r["path"] == "/case-sec-loopback-latest-redirect/api/releases" for r in http_rows):
+    errs.append("case-sec-loopback-latest-redirect must fail closed immediately without calling fallback API")
 
 api_d = [r for r in http_rows if r["path"] == "/case-d/api/releases"]
 if api_d:
