@@ -40,6 +40,11 @@
 #    checksum 那一行改错一位跑一次反证 → 本脚本必须非零退出。
 set -euo pipefail
 
+# 尽早从导出环境中摘除 GitHub 凭据，仅保留非导出变量供回退元数据 API 使用；
+# 资产下载、解压（unzip/tar/powershell）与外部 ffmpeg 二进制探针一律不再继承令牌。
+_FFMPEG_API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+unset GITHUB_TOKEN GH_TOKEN
+
 # ── Windows + Linux：FFmpeg-Builds/FFmpeg-Builds ────────────────────────
 # 2026-12 起上游已由 BtbN/FFmpeg-Builds 迁至 FFmpeg-Builds/FFmpeg-Builds。
 # `latest` 这个 release 每天重建，通常 `ffmpeg-<分支>-latest-*` 的文件名直接存在，
@@ -135,16 +140,44 @@ lookup_checksum() {
   awk -v f="$target" '{ sub(/\r$/, ""); if (NF == 2 && $2 == f) print tolower($1) }' "$sums_file"
 }
 
-# 仅在查询 GitHub API 元数据时按需附带 Bearer token；绝不向资产/CDN 下载透传 token。
-fetch_github_api() {
-  local url="$1" out="$2" token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+is_loopback_http_url() {
+  local url="$1"
+  local re='^http://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|$)'
   case "$url" in
-    https://*|http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*) ;;
+    *[[:cntrl:][:space:]]*) return 1 ;;
+  esac
+  [[ "$url" =~ $re ]]
+}
+
+is_safe_api_url() {
+  local url="$1" auth=""
+  case "$url" in
+    *[[:cntrl:][:space:]]*) return 1 ;;
+    https://*)
+      auth="${url#https://}"
+      auth="${auth%%/*}"
+      case "$auth" in
+        *@*|"") return 1 ;;
+      esac
+      return 0
+      ;;
+    http://*)
+      is_loopback_http_url "$url"
+      return
+      ;;
     *)
-      echo "refusing non-HTTPS GitHub API URL: $url" >&2
       return 1
       ;;
   esac
+}
+
+# 仅在查询 GitHub API 元数据时按需附带 Bearer token；绝不向资产/CDN 下载透传 token。
+fetch_github_api() {
+  local url="$1" out="$2" token="${_FFMPEG_API_TOKEN:-}"
+  if ! is_safe_api_url "$url"; then
+    echo "refusing unsafe GitHub API URL: $url" >&2
+    return 1
+  fi
   local -a headers=(
     -H "Accept: application/vnd.github+json"
     -H "X-GitHub-Api-Version: 2022-11-28"
@@ -279,15 +312,16 @@ fetch_btbn_fallback() {
   suffix_esc="$(printf '%s' "$suffix" | sed 's/\./\\./g')"
   asset_re="^ffmpeg-${branch_esc}(\\.[0-9]+)?(-[0-9]+-g[0-9a-f]+)?-${suffix_esc}\$"
 
-  case "$FFMPEG_BTBN_API_URL" in
-    http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*)
-      allow_local_http="1"
-      ;;
-  esac
+  if is_loopback_http_url "$FFMPEG_BTBN_API_URL"; then
+    allow_local_http="1"
+  fi
 
   local releases_json="$DEST/releases.json"
   local sums="$DEST/checksums.sha256"
-  if ! fetch_github_api "$FFMPEG_BTBN_API_URL" "$releases_json"; then
+  local api_rc=0
+  fetch_github_api "$FFMPEG_BTBN_API_URL" "$releases_json" || api_rc=$?
+  _FFMPEG_API_TOKEN=""
+  if [ "$api_rc" -ne 0 ]; then
     rm -f "$releases_json"
     echo "拉取 FFmpeg-Builds releases 列表失败（无法回退）" >&2
     exit 1
@@ -467,6 +501,7 @@ case "$OS" in
     echo "unsupported OS: $OS" >&2; exit 1 ;;
 esac
 
+_FFMPEG_API_TOKEN=""
 chmod +x "$FFMPEG_BIN" 2>/dev/null || true
-"$FFMPEG_BIN" -version | head -1
+env -u GITHUB_TOKEN -u GH_TOKEN "$FFMPEG_BIN" -version | head -1
 echo "ffmpeg installed at $DEST — set PPF_FFMPEG=$FFMPEG_BIN or add it to PATH."

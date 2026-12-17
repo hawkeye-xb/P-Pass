@@ -67,6 +67,10 @@ def make_zip(top_dir: str, tag: str) -> bytes:
         zi.external_attr = 0o755 << 16
         body = (
             "#!/bin/sh\n"
+            'if [ -n "${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then\n'
+            '  echo "LEAKED_TOKEN_ENV" >&2\n'
+            '  exit 99\n'
+            'fi\n'
             f'echo "ffmpeg version n9.1-mock-{tag}"\n'
         ).encode("utf-8")
         zf.writestr(zi, body)
@@ -353,7 +357,7 @@ run_case() {
     export PPF_FFMPEG_OS_OVERRIDE="MINGW64_NT-10.0"
     export PPF_FFMPEG_ARCH_OVERRIDE="x86_64"
     export PPF_FFMPEG_BTBN_BASE="http://127.0.0.1:${PORT}/${name}/latest"
-    export PPF_FFMPEG_BTBN_API_URL="http://127.0.0.1:${PORT}/${name}/api/releases"
+    export PPF_FFMPEG_BTBN_API_URL="${4:-http://127.0.0.1:${PORT}/${name}/api/releases}"
     export HTTP_PROXY="$proxy"
     export HTTPS_PROXY="$proxy"
     export ALL_PROXY="$proxy"
@@ -393,6 +397,8 @@ CASE_PIDS+=("$!")
 run_case "case-d" "test-secret-token-case-d" "" &
 CASE_PIDS+=("$!")
 run_case "case-d-tamper" "" "" &
+CASE_PIDS+=("$!")
+run_case "case-a-bad-api-url" "test-secret-token-bad-url" "" "http://localhost:secret@127.0.0.1:${PORT}/case-a-bad-api-url/api/releases" &
 CASE_PIDS+=("$!")
 for pid in "${CASE_PIDS[@]}"; do
   wait "$pid" || true
@@ -475,6 +481,14 @@ else
   ko "Case D-tamper：主路径校验和被篡改未按预期失败（rc=${rc_dt}）"
 fi
 
+rc_bad_url="$(read_rc case-a-bad-api-url)"
+dest_bad_url="$TMP/work/case-a-bad-api-url/dest"
+if [ "$rc_bad_url" -ne 0 ] && [ ! -e "$dest_bad_url/ffmpeg.exe" ] && [ ! -e "$dest_bad_url/ffmpeg.zip" ]; then
+  ok "Case A-bad-api-url：拒绝带 userinfo 的伪回环 API URL（rc=${rc_bad_url}）"
+else
+  ko "Case A-bad-api-url：伪回环 API URL 未被拦截（rc=${rc_bad_url}）"
+fi
+
 # ── 验证请求日志（API 零调用、token 隔离、无干扰项请求、无外网尝试） ──
 echo "==> 2. 请求审计（API 调用数、token 边界、无外网请求）"
 if audit_msg="$(python3 -B -I - "$TMP/requests.jsonl" <<'PY'
@@ -518,6 +532,10 @@ if api_d:
 api_dt = [r for r in http_rows if r["path"] == "/case-d-tamper/api/releases"]
 if api_dt:
     errs.append(f"Case D-tamper must make 0 API calls when latest returns 200 with mismatched sha256, got {len(api_dt)}")
+
+api_bad_url = [r for r in http_rows if r["path"].startswith("/case-a-bad-api-url/api/")]
+if api_bad_url:
+    errs.append(f"Case A-bad-api-url must reject userinfo URL before requesting API, got {api_bad_url}")
 
 if errs:
     for e in errs:
