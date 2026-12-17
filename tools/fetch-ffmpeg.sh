@@ -40,16 +40,28 @@
 #    checksum 那一行改错一位跑一次反证 → 本脚本必须非零退出。
 set -euo pipefail
 
-# ── Windows + Linux：BtbN/FFmpeg-Builds ───────────────────────────────
-# `latest` 这个 release 每天重建，但其中 `ffmpeg-<分支>-latest-*` 的文件名
-# **永远存在**——这就是 BtbN 给 CI 用的固定地址（口径见文件头）。
+# 尽早从导出环境中摘除 GitHub 凭据，仅保留非导出变量供回退元数据 API 使用；
+# 资产下载、解压（unzip/tar/powershell）与外部 ffmpeg 二进制探针一律不再继承令牌。
+_FFMPEG_API_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+export -n _FFMPEG_API_TOKEN 2>/dev/null || true
+unset GITHUB_TOKEN GH_TOKEN
+
+# ── Windows + Linux：FFmpeg-Builds/FFmpeg-Builds ────────────────────────
+# 2026-12 起上游已由 BtbN/FFmpeg-Builds 迁至 FFmpeg-Builds/FFmpeg-Builds。
+# `latest` 这个 release 每天重建，通常 `ffmpeg-<分支>-latest-*` 的文件名直接存在，
+# 但每日重建窗口内浮动标签 `releases/tags/latest` 会短暂下线返 404（#2420）。
+# 正常路径直走 `latest`（0 次 GitHub API 调用）；仅当 `latest` 下载失败时，再回退查询
+# 最近非草稿的 `autobuild-*` release（同 release 含 `checksums.sha256` 与严格匹配的
+# `n9.1` 非 shared lgpl 资产），仍严格 fail-closed 校验 SHA256。
 #
 # asset 由 GitHub Releases 托管，对 CI runner 出口 IP 不限流 —— gyan.dev
 # 当初正是对 runner 返 503 才暴露出这条 lane 的脆弱（#252）。
 # 选 `lgpl` 而非 `gpl`：该构建 `--disable-libx264 --disable-libx265
 # --disable-libxvid`，不含 GPL 组件，与 BUILD-08 给 libheif 选 `[core]`
 # 摘掉 x265 是同一个取舍。
-FFMPEG_BTBN_BASE="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest"
+FFMPEG_BTBN_BASE="${PPF_FFMPEG_BTBN_BASE:-https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest}"
+FFMPEG_BTBN_BASE="${FFMPEG_BTBN_BASE%/}"
+FFMPEG_BTBN_API_URL="${PPF_FFMPEG_BTBN_API_URL:-https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases?per_page=10}"
 FFMPEG_BTBN_BRANCH="n9.1"
 
 FFMPEG_WIN_ZIP="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-win64-lgpl-9.1.zip"
@@ -81,6 +93,16 @@ FFMPEG_MAC_SHA256="9962f7b3c01af9ac89673c91df9ef998343a280ac0857c295e2d2a3018205
 DEST="${1:-$(dirname "$0")/ffmpeg}"
 mkdir -p "$DEST"
 
+_PPASS_TMP_RELEASES=""
+_PPASS_TMP_SUMS=""
+# shellcheck disable=SC2329
+cleanup_tmp_files() {
+  [ -n "${_PPASS_TMP_RELEASES:-}" ] && rm -f "$_PPASS_TMP_RELEASES"
+  [ -n "${_PPASS_TMP_SUMS:-}" ] && rm -f "$_PPASS_TMP_SUMS"
+  return 0
+}
+trap cleanup_tmp_files EXIT
+
 # 校验和比对。**fail-closed**：算不出、对不上，一律删文件 + 非零退出，
 # 绝不「校验不了就先用着」。
 sha256_of() {
@@ -110,25 +132,486 @@ verify_sha256() {
   echo "sha256 verified: $actual"
 }
 
-# --retry 只兜网络抖动；它兜不住校验和不符（那是 verify_sha256 的事，且不重试）。
-fetch() {
-  curl -fL --retry 5 --retry-delay 2 --retry-all-errors "$1" -o "$2"
+is_valid_sha256() {
+  local val="$1"
+  [ "${#val}" -eq 64 ] || return 1
+  case "$val" in
+    *[!0-9a-f]*) return 1 ;;
+  esac
+  return 0
 }
 
-# BtbN：下载 asset + 同一个 release 的官方 checksums.sha256，按文件名取期望值
-# 再走 verify_sha256（fail-closed）。
-# `latest` 每天重建一次：重建窗口里可能拿到「新文件 + 旧 checksums」（或反过来），
-# 所以**两样一起重取一次**再判；第二次仍不符才算真不符。只重试这一种情况——
-# 拿不到 checksums 或里面没有这个文件名，直接失败。
-fetch_btbn() {
-  local asset="$1" out="$2" sums="$DEST/checksums.sha256" expected="" attempt
-  for attempt in 1 2; do
-    fetch "$FFMPEG_BTBN_BASE/$asset" "$out"
-    fetch "$FFMPEG_BTBN_BASE/checksums.sha256" "$sums"
-    expected="$(awk -v f="$asset" '$2 == f { print $1 }' "$sums")"
+lookup_checksum() {
+  local sums_file="$1" target="$2"
+  awk -v f="$target" '{ sub(/\r$/, ""); if (NF == 2 && $2 == f) print tolower($1) }' "$sums_file"
+}
+
+url_has_unsafe_path() {
+  local url="$1" rest="" authority="" tail="" path=""
+  local dot_re='(^|/)\.\.?(/|$)'
+  local pct_re='%2[eEfF]|%5[cC]'
+  if [[ "$url" != *://* ]]; then
+    return 0
+  fi
+  case "$url" in
+    *\\*) return 0 ;;
+  esac
+  rest="${url#*://}"
+  authority="${rest%%[/?#]*}"
+  tail="${rest#"$authority"}"
+  if [ -z "$tail" ]; then
+    return 1
+  fi
+  # 路径与查询串禁止 curl glob 字符（{ } [ ]；IPv6 的 [::1] 仅允许出现在 authority）
+  case "$tail" in
+    *'{'*|*'}'*|*'['*|*']'*) return 0 ;;
+  esac
+  # 路径与查询串禁止百分号编码的点/斜杠/反斜杠（%2e/%2f/%5c，不区分大小写）
+  if [[ "$tail" =~ $pct_re ]]; then
+    return 0
+  fi
+  path="${tail%%[?#]*}"
+  if [ -n "$path" ] && [[ "$path" =~ $dot_re ]]; then
+    return 0
+  fi
+  return 1
+}
+
+extract_loopback_origin() {
+  local url="$1"
+  local re='^http://(127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})(/|$)'
+  case "$url" in
+    *[[:cntrl:][:space:]]*|*#*) return 1 ;;
+  esac
+  if url_has_unsafe_path "$url"; then
+    return 1
+  fi
+  if [[ "$url" =~ $re ]] && [ "${BASH_REMATCH[2]}" -le 65535 ]; then
+    printf 'http://%s:%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
+is_official_github_api_url() {
+  local url="$1"
+  local re='^https://api\.github\.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases(\?[^#[:cntrl:][:space:]]*)?$'
+  case "$url" in
+    *[[:cntrl:][:space:]]*|*#*) return 1 ;;
+  esac
+  if url_has_unsafe_path "$url"; then
+    return 1
+  fi
+  [[ "$url" =~ $re ]]
+}
+
+is_official_download_base_url() {
+  local url="$1"
+  local re='^https://github\.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/[^/@?#]+$'
+  case "$url" in
+    *[[:cntrl:][:space:]]*|*#*) return 1 ;;
+  esac
+  if url_has_unsafe_path "$url"; then
+    return 1
+  fi
+  [[ "$url" =~ $re ]]
+}
+
+is_official_download_asset_url() {
+  local url="$1"
+  local re='^https://github\.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/[^/@?#]+/[^/@?#]+$'
+  case "$url" in
+    *[[:cntrl:][:space:]]*|*#*) return 1 ;;
+  esac
+  if url_has_unsafe_path "$url"; then
+    return 1
+  fi
+  [[ "$url" =~ $re ]]
+}
+
+is_allowed_download_asset_url() {
+  local url="$1" loopback_origin="$2"
+  case "$url" in
+    *[[:cntrl:][:space:]]*|*#*) return 1 ;;
+  esac
+  if url_has_unsafe_path "$url"; then
+    return 1
+  fi
+  if is_official_download_asset_url "$url"; then
+    return 0
+  fi
+  if [ -n "$loopback_origin" ] && [[ "$url" == "${loopback_origin}/"* ]]; then
+    return 0
+  fi
+  return 1
+}
+
+is_allowed_official_effective_url() {
+  local url="$1"
+  local re='^https://(github\.com|release-assets\.githubusercontent\.com|objects\.githubusercontent\.com|github-releases\.githubusercontent\.com)(:443)?(/|$)'
+  case "$url" in
+    *[[:cntrl:][:space:]]*) return 1 ;;
+  esac
+  [[ "$url" =~ $re ]]
+}
+
+# --retry 只兜网络抖动；它兜不住校验和不符（那是 verify_sha256 的事，且不重试）。
+# 所有 curl 首参传 -q（忽略 ~/.curlrc）、加 --globoff（禁用 URL 展开）、用 -- 分隔 URL：
+#   - 回环 HTTP 覆盖：禁止一切重定向（不传 -L，限定 --proto '=http'），非 200（含 301/302）立即 fail-closed 退出；
+#   - 官方 HTTPS：限定 --proto '=https' --proto-redir '=https' --max-redirs 5；
+#     FFmpeg-Builds 终跳 host 必须落在 GitHub 官方发布域名白名单内，否则删文件并 fail-closed 退出。
+fetch() {
+  local url="$1" out="$2"
+  local http_code="" meta="" effective_url="" curl_rc=0
+  if extract_loopback_origin "$url" >/dev/null; then
+    http_code="$(curl -q -f --globoff --proto '=http' --retry 5 --retry-delay 2 --retry-all-errors -w '%{http_code}' -o "$out" -- "$url")" || curl_rc=$?
+    if [ "$curl_rc" -ne 0 ]; then
+      rm -f "$out"
+      return "$curl_rc"
+    fi
+    http_code="${http_code%$'\r'}"
+    if [ "$http_code" != "200" ]; then
+      rm -f "$out"
+      echo "refusing non-200 HTTP status ${http_code} (redirects disabled) for loopback URL: ${url}" >&2
+      exit 1
+    fi
+    return 0
+  fi
+
+  if [[ "$url" != https://* ]]; then
+    rm -f "$out"
+    echo "refusing non-HTTPS download URL: ${url}" >&2
+    exit 1
+  fi
+  if url_has_unsafe_path "$url"; then
+    rm -f "$out"
+    echo "refusing unsafe download URL: ${url}" >&2
+    exit 1
+  fi
+
+  meta="$(curl -q -fL --globoff --proto '=https' --proto-redir '=https' --max-redirs 5 --retry 5 --retry-delay 2 --retry-all-errors -w '%{http_code} %{url_effective}' -o "$out" -- "$url")" || curl_rc=$?
+  if [ "$curl_rc" -ne 0 ]; then
+    rm -f "$out"
+    return "$curl_rc"
+  fi
+  meta="${meta%$'\r'}"
+  http_code="${meta%% *}"
+  effective_url="${meta#* }"
+  if [ "$http_code" != "200" ] || [ "$effective_url" = "$meta" ]; then
+    rm -f "$out"
+    echo "refusing unexpected HTTP status ${http_code} for download URL: ${url}" >&2
+    exit 1
+  fi
+  if [[ "$url" == https://github.com/FFmpeg-Builds/* ]] && ! is_allowed_official_effective_url "$effective_url"; then
+    rm -f "$out"
+    echo "refusing untrusted redirect target for FFmpeg-Builds download: ${effective_url}" >&2
+    exit 1
+  fi
+}
+
+# 仅在查询官方 api.github.com 元数据时经 stdin (`curl --config -`) 附带 Bearer 令牌（绝不进进程 argv），
+# 首参传 `-q` 忽略 ~/.curlrc 且禁用 `-L` 自动重定向，绝不向回环测试覆盖或资产/CDN 下载传递令牌。
+fetch_github_api() {
+  local url="$1" out="$2" token="${_FFMPEG_API_TOKEN:-}"
+  local is_official="0" proto="=http" http_code="" curl_rc=0
+  if is_official_github_api_url "$url"; then
+    is_official="1"
+    proto="=https"
+  elif ! extract_loopback_origin "$url" >/dev/null; then
+    echo "refusing unsafe GitHub API URL: $url" >&2
+    return 1
+  fi
+  local -a headers=(
+    -H "Accept: application/vnd.github+json"
+    -H "X-GitHub-Api-Version: 2022-11-28"
+    -H "User-Agent: P-Pass-fetch-ffmpeg"
+  )
+  if [ "$is_official" = "1" ] && [ -n "$token" ]; then
+    case "$token" in
+      *[[:cntrl:][:space:]]*|*\"*|*\\*)
+        echo "refusing malformed GitHub token" >&2
+        return 1
+        ;;
+    esac
+    http_code="$(
+      printf 'header = "Authorization: Bearer %s"\n' "$token" | \
+        curl -q -fsS --globoff --proto "$proto" --retry 3 --retry-delay 2 "${headers[@]}" --config - -w '%{http_code}' -o "$out" -- "$url"
+    )" || curl_rc=$?
+  else
+    http_code="$(
+      curl -q -fsS --globoff --proto "$proto" --retry 3 --retry-delay 2 "${headers[@]}" -w '%{http_code}' -o "$out" -- "$url"
+    )" || curl_rc=$?
+  fi
+  if [ "$curl_rc" -ne 0 ]; then
+    rm -f "$out"
+    return "$curl_rc"
+  fi
+  http_code="${http_code%$'\r'}"
+  if [ "$http_code" != "200" ]; then
+    rm -f "$out"
+    echo "refusing unexpected HTTP status ${http_code} from GitHub API: ${url}" >&2
+    return 1
+  fi
+}
+
+# 从 releases JSON 挑选最新一个同时满足下列条件的非草稿/非预发布 autobuild-* release：
+#   1. 含恰好 1 条 checksums.sha256 资产（合法官方下载 URL 或同源回环测试 URL）；
+#   2. 含恰好 1 条匹配 $asset_re 的资产（合法官方下载 URL 或同源回环测试 URL），绝不误选 -shared/-gpl/其他分支。
+# 跨 macOS / Linux / Windows Git Bash 兼容（支持 jq 与 python3/python/py；均不可用时 fail-closed）。
+select_btbn_fallback_asset() {
+  local releases_json="$1" asset_re="$2" loopback_origin="$3"
+  if command -v jq >/dev/null 2>&1 && jq --version >/dev/null 2>&1; then
+    jq -r --arg re "$asset_re" --arg loopback_origin "$loopback_origin" '
+      def valid_url:
+        (type == "string")
+        and (test("[[:cntrl:][:space:]#\\\\]") | not)
+        and (
+          sub("^[^:]+://[^/?#]+"; "")
+          | (test("[{}\\[\\]]") | not)
+            and (test("%2[eEfF]|%5[cC]") | not)
+            and (split("?")[0] | test("(^|/)\\.\\.?(/|$)") | not)
+        )
+        and (
+          test("^https://github\\.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/[^/@?#]+/[^/@?#]+$")
+          or ($loopback_origin != "" and startswith($loopback_origin + "/"))
+        );
+      if type == "array" then
+        [
+          .[]
+          | select(type == "object")
+          | select(.draft == false and .prerelease == false)
+          | select((.tag_name | type) == "string" and (.tag_name | startswith("autobuild-")) and ((.tag_name | test("[[:cntrl:][:space:]]")) | not))
+          | select((.assets | type) == "array")
+          | . as $rel
+          | ($rel.assets | map(select(type == "object" and .name == "checksums.sha256" and (.browser_download_url | valid_url)))) as $sums
+          | ($rel.assets | map(select(type == "object" and ((.name | type) == "string") and (.name | test($re)) and ((.name | test("[[:cntrl:][:space:]]")) | not) and (.browser_download_url | valid_url)))) as $bins
+          | select(($sums | length) == 1 and ($bins | length) == 1)
+          | "\($rel.tag_name)\t\($bins[0].name)\t\($bins[0].browser_download_url)\t\($sums[0].browser_download_url)"
+        ] | .[0] // empty
+      else
+        empty
+      end
+    ' < "$releases_json"
+    return
+  fi
+
+  local py
+  for py in python3 python py; do
+    if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import json, re, sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+      PPF_ASSET_RE="$asset_re" PPF_LOOPBACK_ORIGIN="$loopback_origin" "$py" -c '
+import json, os, re, sys
+
+asset_re = re.compile(os.environ["PPF_ASSET_RE"])
+loopback_origin = os.environ.get("PPF_LOOPBACK_ORIGIN", "")
+official_dl_re = re.compile(
+    r"^https://github\.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/[^/@?#]+/[^/@?#]+$"
+)
+unsafe_tail_re = re.compile(r"[{}\[\]\\]|%2[eEfF]|%5[cC]")
+dot_seg_re = re.compile(r"(^|/)\.\.?(/|$)")
+
+def no_ctrl_or_ws(s):
+    return isinstance(s, str) and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s)
+
+def valid_url(u):
+    if not no_ctrl_or_ws(u) or "#" in u or "\\" in u or "://" not in u:
+        return False
+    rest = u.split("://", 1)[1]
+    tail = re.sub(r"^[^/?#]+", "", rest)
+    if unsafe_tail_re.search(tail):
+        return False
+    path = tail.split("?", 1)[0]
+    if dot_seg_re.search(path):
+        return False
+    if official_dl_re.match(u):
+        return True
+    return bool(loopback_origin) and u.startswith(loopback_origin + "/")
+
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+
+if not isinstance(data, list):
+    sys.exit(0)
+
+for rel in data:
+    if not isinstance(rel, dict):
+        continue
+    if rel.get("draft") is not False or rel.get("prerelease") is not False:
+        continue
+    tag = rel.get("tag_name")
+    if not no_ctrl_or_ws(tag) or not tag.startswith("autobuild-"):
+        continue
+    assets = rel.get("assets")
+    if not isinstance(assets, list):
+        continue
+    sums = [
+        a for a in assets
+        if isinstance(a, dict)
+        and a.get("name") == "checksums.sha256"
+        and valid_url(a.get("browser_download_url"))
+    ]
+    bins = [
+        a for a in assets
+        if isinstance(a, dict)
+        and no_ctrl_or_ws(a.get("name"))
+        and asset_re.search(a["name"])
+        and valid_url(a.get("browser_download_url"))
+    ]
+    if len(sums) == 1 and len(bins) == 1:
+        b = bins[0]
+        s = sums[0]
+        print("\t".join((tag, b["name"], b["browser_download_url"], s["browser_download_url"])))
+        break
+' < "$releases_json"
+      return
+    fi
+  done
+
+  echo "no JSON parser (jq or python3/python/py) available for FFmpeg-Builds fallback — refusing unverified download" >&2
+  return 1
+}
+
+fetch_btbn_fallback() {
+  local asset="$1" out="$2"
+  local prefix="ffmpeg-${FFMPEG_BTBN_BRANCH}-latest-"
+  if [[ "$asset" != "${prefix}"* ]]; then
+    echo "无法从资产名 ${asset} 推导回退匹配模式" >&2
+    exit 1
+  fi
+  local suffix="${asset#"$prefix"}"
+  if [ -z "$suffix" ]; then
+    echo "资产名 ${asset} 缺少目标后缀" >&2
+    exit 1
+  fi
+  case "$FFMPEG_BTBN_BRANCH" in
+    *[!A-Za-z0-9._-]*) echo "非法分支名：${FFMPEG_BTBN_BRANCH}" >&2; exit 1 ;;
+  esac
+  case "$suffix" in
+    *[!A-Za-z0-9._-]*) echo "非法资产后缀：${suffix}" >&2; exit 1 ;;
+  esac
+
+  local branch_esc suffix_esc asset_re loopback_origin=""
+  branch_esc="$(printf '%s' "$FFMPEG_BTBN_BRANCH" | sed 's/\./\\./g')"
+  suffix_esc="$(printf '%s' "$suffix" | sed 's/\./\\./g')"
+  asset_re="^ffmpeg-${branch_esc}(\\.[0-9]+)?(-[0-9]+-g[0-9a-f]+)?-${suffix_esc}\$"
+
+  if is_official_github_api_url "$FFMPEG_BTBN_API_URL"; then
+    loopback_origin=""
+  elif loopback_origin="$(extract_loopback_origin "$FFMPEG_BTBN_API_URL")"; then
+    local base_origin=""
+    if base_origin="$(extract_loopback_origin "$FFMPEG_BTBN_BASE")"; then
+      if [ "$base_origin" != "$loopback_origin" ]; then
+        echo "refusing cross-origin loopback override (base=${base_origin}, api=${loopback_origin})" >&2
+        exit 1
+      fi
+    fi
+  else
+    echo "refusing untrusted FFMPEG_BTBN_API_URL: $FFMPEG_BTBN_API_URL" >&2
+    exit 1
+  fi
+
+  local releases_json="" sums=""
+  releases_json="$(mktemp "$DEST/.ppass-ffmpeg-releases.XXXXXX")"
+  _PPASS_TMP_RELEASES="$releases_json"
+  sums="$(mktemp "$DEST/.ppass-ffmpeg-checksums.XXXXXX")"
+  _PPASS_TMP_SUMS="$sums"
+  local api_rc=0
+  fetch_github_api "$FFMPEG_BTBN_API_URL" "$releases_json" || api_rc=$?
+  _FFMPEG_API_TOKEN=""
+  if [ "$api_rc" -ne 0 ]; then
+    rm -f "$releases_json" "$sums"
+    _PPASS_TMP_RELEASES=""
+    _PPASS_TMP_SUMS=""
+    echo "拉取 FFmpeg-Builds releases 列表失败（无法回退）" >&2
+    exit 1
+  fi
+
+  local selected=""
+  if ! selected="$(select_btbn_fallback_asset "$releases_json" "$asset_re" "$loopback_origin" | tr -d '\r')"; then
+    rm -f "$releases_json" "$sums"
+    _PPASS_TMP_RELEASES=""
+    _PPASS_TMP_SUMS=""
+    exit 1
+  fi
+  rm -f "$releases_json"
+  _PPASS_TMP_RELEASES=""
+
+  if [ -z "$selected" ]; then
     rm -f "$sums"
-    if [ -z "$expected" ]; then
-      echo "官方 checksums.sha256 里没有 $asset —— 拒绝使用未校验的下载" >&2
+    _PPASS_TMP_SUMS=""
+    echo "未在近期非草稿 autobuild-* release 中找到同时包含 checksums.sha256 与 ${asset_re} 的发布" >&2
+    exit 1
+  fi
+
+  local tag="" resolved_name="" bin_url="" sums_url="" extra=""
+  IFS=$'\t' read -r tag resolved_name bin_url sums_url extra <<< "$selected"
+  if [ -z "$tag" ] || [ -z "$resolved_name" ] || [ -z "$bin_url" ] || [ -z "$sums_url" ] || [ -n "$extra" ]; then
+    rm -f "$sums"
+    _PPASS_TMP_SUMS=""
+    echo "回退 release 元数据格式异常，拒绝继续" >&2
+    exit 1
+  fi
+  if ! is_allowed_download_asset_url "$bin_url" "$loopback_origin" || ! is_allowed_download_asset_url "$sums_url" "$loopback_origin"; then
+    rm -f "$sums"
+    _PPASS_TMP_SUMS=""
+    echo "回退 release 下载地址未通过白名单校验，拒绝继续" >&2
+    exit 1
+  fi
+
+  echo "fallback release: $tag ($resolved_name)" >&2
+  if ! fetch "$bin_url" "$out" || ! fetch "$sums_url" "$sums"; then
+    rm -f "$out" "$sums"
+    _PPASS_TMP_SUMS=""
+    echo "下载回退 release ${tag} 的产物或 checksums.sha256 失败" >&2
+    exit 1
+  fi
+
+  local expected=""
+  expected="$(lookup_checksum "$sums" "$resolved_name")"
+  rm -f "$sums"
+  _PPASS_TMP_SUMS=""
+  if ! is_valid_sha256 "$expected"; then
+    echo "回退 release ${tag} 的 checksums.sha256 里没有合法的 ${resolved_name} 校验条目 —— 拒绝使用未校验的下载" >&2
+    rm -f "$out"
+    exit 1
+  fi
+
+  verify_sha256 "$out" "$expected"
+}
+
+# FFmpeg-Builds：正常直取 latest 的 asset + 同 release 官方 checksums.sha256（0 次 API 调用）。
+# `latest` 每日重建一次：
+#   - 重建窗口拿到「新文件 + 旧 checksums」时整组重取一次；第二次仍不符则 fail-closed 失败；
+#   - 若 `latest` 浮动标签短暂下线（404 / 下载失败），才触发 fetch_btbn_fallback 从近期
+#     autobuild-* release 拉取对应分支产物与同 release checksums.sha256 并严格校验。
+fetch_btbn() {
+  local asset="$1" out="$2" sums="" expected="" attempt
+  case "$FFMPEG_BTBN_BASE" in
+    *[[:cntrl:][:space:]]*|*\?*|*#*)
+      echo "refusing unsafe FFMPEG_BTBN_BASE: $FFMPEG_BTBN_BASE" >&2
+      exit 1
+      ;;
+  esac
+  if url_has_unsafe_path "$FFMPEG_BTBN_BASE" || { ! is_official_download_base_url "$FFMPEG_BTBN_BASE" && ! extract_loopback_origin "$FFMPEG_BTBN_BASE" >/dev/null; }; then
+    echo "refusing untrusted FFMPEG_BTBN_BASE: $FFMPEG_BTBN_BASE" >&2
+    exit 1
+  fi
+  for attempt in 1 2; do
+    sums="$(mktemp "$DEST/.ppass-ffmpeg-checksums.XXXXXX")"
+    _PPASS_TMP_SUMS="$sums"
+    if ! fetch "$FFMPEG_BTBN_BASE/$asset" "$out" || ! fetch "$FFMPEG_BTBN_BASE/checksums.sha256" "$sums"; then
+      rm -f "$out" "$sums"
+      _PPASS_TMP_SUMS=""
+      echo "FFmpeg-Builds latest 下载失败（可能撞上每日重建 404 窗口），尝试回退到最近一个完整 autobuild-* release" >&2
+      fetch_btbn_fallback "$asset" "$out"
+      return
+    fi
+    expected="$(lookup_checksum "$sums" "$asset")"
+    rm -f "$sums"
+    _PPASS_TMP_SUMS=""
+    if ! is_valid_sha256 "$expected"; then
+      echo "官方 checksums.sha256 里没有合法的 $asset 校验条目 —— 拒绝使用未校验的下载" >&2
       rm -f "$out"
       exit 1
     fi
@@ -212,6 +695,7 @@ extract_win_ffmpeg() {
 # 的 ELF 在 Windows 上跑不动），那是预期的，不代表校验没通过。
 OS="${PPF_FFMPEG_OS_OVERRIDE:-$(uname -s)}"
 ARCH="${PPF_FFMPEG_ARCH_OVERRIDE:-$(uname -m)}"
+FFMPEG_BIN="$DEST/ffmpeg"
 case "$OS" in
   Darwin)
     URL="https://evermeet.cx/ffmpeg/ffmpeg-${FFMPEG_MAC_VER}.zip"
@@ -228,15 +712,20 @@ case "$OS" in
       aarch64) TAR="$FFMPEG_LINUX_ARM64_TAR" ;;
       *) echo "unsupported Linux arch: $ARCH" >&2; exit 1 ;;
     esac
-    echo "fetching ffmpeg: $TAR (BtbN latest, branch $FFMPEG_BTBN_BRANCH)"
+    echo "fetching ffmpeg: $TAR (FFmpeg-Builds latest, branch $FFMPEG_BTBN_BRANCH)"
     fetch_btbn "$TAR" "$DEST/ffmpeg.tar.xz"
-    # ⚠️ BtbN 的布局是 `<dir>/bin/ffmpeg`，**不是** johnvansickle 的
+    # ⚠️ BtbN/FFmpeg-Builds 的布局是 `<dir>/bin/ffmpeg`，**不是** johnvansickle 的
     # `<dir>/ffmpeg` —— 所以 strip 2 层且路径含 bin/。换源时最容易漏这条。
-    tar -xJf "$DEST/ffmpeg.tar.xz" --strip-components=2 -C "$DEST" --wildcards '*/bin/ffmpeg'
+    if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+      tar -xJf "$DEST/ffmpeg.tar.xz" --strip-components=2 -C "$DEST" --wildcards '*/bin/ffmpeg'
+    else
+      tar -xJf "$DEST/ffmpeg.tar.xz" --strip-components=2 -C "$DEST" '*/bin/ffmpeg'
+    fi
     rm "$DEST/ffmpeg.tar.xz"
     ;;
   MINGW*|MSYS*|CYGWIN*)
-    echo "fetching ffmpeg: $FFMPEG_WIN_ZIP (BtbN latest, branch $FFMPEG_BTBN_BRANCH)"
+    FFMPEG_BIN="$DEST/ffmpeg.exe"
+    echo "fetching ffmpeg: $FFMPEG_WIN_ZIP (FFmpeg-Builds latest, branch $FFMPEG_BTBN_BRANCH)"
     fetch_btbn "$FFMPEG_WIN_ZIP" "$DEST/ffmpeg.zip"
     extract_win_ffmpeg "$DEST/ffmpeg.zip" "$DEST"
     rm "$DEST/ffmpeg.zip"
@@ -245,6 +734,7 @@ case "$OS" in
     echo "unsupported OS: $OS" >&2; exit 1 ;;
 esac
 
-chmod +x "$DEST"/ffmpeg* 2>/dev/null || true
-"$DEST"/ffmpeg -version | head -1
-echo "ffmpeg installed at $DEST — set PPF_FFMPEG=$DEST/ffmpeg or add it to PATH."
+_FFMPEG_API_TOKEN=""
+chmod +x "$FFMPEG_BIN" 2>/dev/null || true
+env -u GITHUB_TOKEN -u GH_TOKEN -u _FFMPEG_API_TOKEN "$FFMPEG_BIN" -version | head -1
+echo "ffmpeg installed at $DEST — set PPF_FFMPEG=$FFMPEG_BIN or add it to PATH."
