@@ -75,7 +75,7 @@ log_lock = threading.Lock()
 def mock_ffmpeg_body(tag: str) -> bytes:
     return (
         "#!/bin/sh\n"
-        'if [ -n "${GITHUB_TOKEN:-}${GH_TOKEN:-}" ]; then\n'
+        'if [ -n "${GITHUB_TOKEN:-}${GH_TOKEN:-}${_FFMPEG_API_TOKEN:-}" ]; then\n'
         '  echo "LEAKED_TOKEN_ENV" >&2\n'
         '  exit 99\n'
         'fi\n'
@@ -189,7 +189,7 @@ ROUTES[f"/case-d-tamper/latest/{D_NAME}"] = (200, "application/zip", DT_ZIP)
 ROUTES["/case-d-tamper/latest/checksums.sha256"] = (200, "text/plain", DT_SUMS)
 
 
-def build_json_routes(port: int) -> None:
+def build_json_routes(port: int, port2: int) -> None:
     base = f"http://127.0.0.1:{port}"
     JSON_ROUTES["/case-a/api/releases"] = [
         {
@@ -336,8 +336,8 @@ def build_json_routes(port: int) -> None:
             "draft": False,
             "prerelease": False,
             "assets": [
-                {"name": A_BIN_NAME, "browser_download_url": f"http://127.0.0.1:1/case-sec-cross-origin-asset/dl/{A_BIN_NAME}"},
-                {"name": "checksums.sha256", "browser_download_url": "http://127.0.0.1:1/case-sec-cross-origin-asset/dl/checksums.sha256"},
+                {"name": A_BIN_NAME, "browser_download_url": f"http://127.0.0.1:{port2}/case-sec-cross-origin-asset/dl/{A_BIN_NAME}"},
+                {"name": "checksums.sha256", "browser_download_url": f"http://127.0.0.1:{port2}/case-sec-cross-origin-asset/dl/checksums.sha256"},
             ],
         },
     ]
@@ -402,14 +402,36 @@ class MockHandler(BaseHTTPRequestHandler):
         self._send_bytes(404, "text/plain", b"not found")
 
 
+class CrossOriginHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self) -> None:
+        record({"event": "cross_origin_hit", "method": "GET", "path": self.path})
+        body = b"cross-origin-should-never-be-hit"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class ReusableServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
 
+server2 = ReusableServer(("127.0.0.1", 0), CrossOriginHandler)
+port2 = server2.server_address[1]
+t2 = threading.Thread(target=server2.serve_forever, daemon=True)
+t2.start()
+
 server = ReusableServer(("127.0.0.1", 0), MockHandler)
 port = server.server_address[1]
-build_json_routes(port)
+build_json_routes(port, port2)
 with open(port_file, "w", encoding="utf-8") as fh:
     fh.write(f"{port}\n")
 server.serve_forever()
@@ -520,7 +542,7 @@ fi
 ln -sf "$PY3_BIN" "$TMP/bin-no-jq/python3"
 
 run_case() {
-  local name="$1" token="$2" path_override="$3" api_override="${4:-}" base_override="${5:-}" os_override="${6:-MINGW64_NT-10.0}"
+  local name="$1" token="$2" path_override="$3" api_override="${4:-}" base_override="${5:-}" os_override="${6:-MINGW64_NT-10.0}" pre_exported_copy="${7:-}"
   local dest="$TMP/work/$name/dest"
   local out_file="$TMP/results/$name.out"
   local rc_file="$TMP/results/$name.rc"
@@ -531,6 +553,7 @@ run_case() {
     env
     -u GITHUB_TOKEN
     -u GH_TOKEN
+    -u _FFMPEG_API_TOKEN
     "PPF_FFMPEG_FORCE_FETCH=1"
     "PPF_FFMPEG_OS_OVERRIDE=${os_override}"
     "PPF_FFMPEG_ARCH_OVERRIDE=x86_64"
@@ -556,6 +579,9 @@ run_case() {
   if [ -n "$token" ]; then
     cmd+=("GITHUB_TOKEN=${token}")
   fi
+  if [ -n "$pre_exported_copy" ]; then
+    cmd+=("_FFMPEG_API_TOKEN=${pre_exported_copy}")
+  fi
   if [ -n "$path_override" ]; then
     cmd+=("PATH=${path_override}")
   fi
@@ -580,6 +606,7 @@ run_official_api_case() {
     "PPF_FFMPEG_OS_OVERRIDE=MINGW64_NT-10.0" \
     "PPF_FFMPEG_ARCH_OVERRIDE=x86_64" \
     "GITHUB_TOKEN=test-secret-official-token" \
+    "_FFMPEG_API_TOKEN=pre-exported-canary" \
     "PPF_CURL_SHIM_LOG=$TMP/curl-shim-calls.jsonl" \
     "PPF_CURL_SHIM_FIXTURES=$TMP/fixtures" \
     "PATH=$TMP/bin-curl-shim:$PATH" \
@@ -588,8 +615,12 @@ run_official_api_case() {
 }
 
 # 并行执行全部离线用例（只 wait 用例 PID，不 wait mock HTTP 服务本身；单组 404 retry 约 10s）。
+# 为 case-c1 预置既有 releases.json，验证回退失败不会覆盖或删除调用方目录里的同名文件。
+mkdir -p "$TMP/work/case-c1/dest"
+printf 'caller-existing-file\n' >"$TMP/work/case-c1/dest/releases.json"
+
 CASE_PIDS=()
-run_case "case-a" "test-secret-token-case-a" "" &
+run_case "case-a" "test-secret-token-case-a" "" "" "" "MINGW64_NT-10.0" "pre-exported-canary" &
 CASE_PIDS+=("$!")
 run_official_api_case &
 CASE_PIDS+=("$!")
@@ -605,7 +636,7 @@ run_case "case-c1" "" "" &
 CASE_PIDS+=("$!")
 run_case "case-c2" "" "" &
 CASE_PIDS+=("$!")
-run_case "case-d" "test-secret-token-case-d" "" &
+run_case "case-d" "test-secret-token-case-d" "" "" "" "MINGW64_NT-10.0" "pre-exported-canary" &
 CASE_PIDS+=("$!")
 run_case "case-d-tamper" "" "" &
 CASE_PIDS+=("$!")
@@ -620,6 +651,8 @@ CASE_PIDS+=("$!")
 run_case "case-sec-base-userinfo" "" "" "" "http://127.0.0.1:secret@attacker.example/latest" &
 CASE_PIDS+=("$!")
 run_case "case-sec-base-host" "" "" "" "https://evil.example/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest" &
+CASE_PIDS+=("$!")
+run_case "case-sec-base-dotseg" "" "" "" "http://127.0.0.1:${PORT}/a/../latest" &
 CASE_PIDS+=("$!")
 run_case "case-sec-untrusted-asset-url" "" "" &
 CASE_PIDS+=("$!")
@@ -642,7 +675,7 @@ echo "==> 1. 行为断言（退出码、产物、残留清理、安全拒错）"
 rc_a="$(read_rc case-a)"
 dest_a="$TMP/work/case-a/dest"
 if [ "$rc_a" -eq 0 ] && [ -x "$dest_a/ffmpeg.exe" ] && "$dest_a/ffmpeg.exe" -version | grep -q 'n9\.1-mock-case-a'; then
-  if [ ! -e "$dest_a/ffmpeg.zip" ] && [ ! -e "$dest_a/checksums.sha256" ] && [ ! -e "$dest_a/releases.json" ]; then
+  if [ -z "$(find "$dest_a" -maxdepth 1 \( -name 'ffmpeg.zip' -o -name 'checksums.sha256' -o -name 'releases.json' -o -name '.ppass-ffmpeg-*' \))" ]; then
     ok "Case A：latest 404 自动回退选中唯一 n9.1 lgpl 包，校验解压成功且无残留"
   else
     ko "Case A：dest 存在未清理临时文件：$(find "$dest_a" -maxdepth 1 -mindepth 1 | tr '\n' ' ')"
@@ -668,6 +701,8 @@ if len(api_calls) != 1:
 else:
     argv = api_calls[0]["argv"]
     stdin = api_calls[0]["stdin"]
+    if not argv or argv[0] != "-q":
+        errs.append(f"official API call must pass -q as first curl arg to ignore .curlrc, got {argv}")
     if "--config" not in argv or "-" not in argv:
         errs.append(f"official API call missing --config - : {argv}")
     if any(secret in a or "Authorization" in a for a in argv):
@@ -702,7 +737,7 @@ fi
 rc_lin="$(read_rc case-a-linux)"
 dest_lin="$TMP/work/case-a-linux/dest"
 if [ "$rc_lin" -eq 0 ] && [ -x "$dest_lin/ffmpeg" ] && "$dest_lin/ffmpeg" -version | grep -q 'n9\.1-mock-case-a-linux'; then
-  if [ ! -e "$dest_lin/ffmpeg.tar.xz" ] && [ ! -e "$dest_lin/checksums.sha256" ] && [ ! -e "$dest_lin/releases.json" ]; then
+  if [ -z "$(find "$dest_lin" -maxdepth 1 \( -name 'ffmpeg.tar.xz' -o -name 'checksums.sha256' -o -name 'releases.json' -o -name '.ppass-ffmpeg-*' \))" ]; then
     ok "Case A-linux：Linux 分支 latest 404 回退选中唯一 linux64-lgpl-9.1.tar.xz 并解压成功"
   else
     ko "Case A-linux：dest 存在未清理临时文件：$(find "$dest_lin" -maxdepth 1 -mindepth 1 | tr '\n' ' ')"
@@ -737,10 +772,10 @@ fi
 
 rc_c1="$(read_rc case-c1)"
 dest_c1="$TMP/work/case-c1/dest"
-if [ "$rc_c1" -ne 0 ] && [ ! -e "$dest_c1/ffmpeg.zip" ] && [ ! -e "$dest_c1/ffmpeg.exe" ]; then
-  ok "Case C1：兜底 release 缺 checksums.sha256 时 fail-closed 非零退出（rc=${rc_c1}）"
+if [ "$rc_c1" -ne 0 ] && [ ! -e "$dest_c1/ffmpeg.zip" ] && [ ! -e "$dest_c1/ffmpeg.exe" ] && [ -f "$dest_c1/releases.json" ] && [ "$(cat "$dest_c1/releases.json")" = "caller-existing-file" ] && [ -z "$(find "$dest_c1" -maxdepth 1 -name '.ppass-ffmpeg-*')" ]; then
+  ok "Case C1：兜底 release 缺 checksums.sha256 时 fail-closed 非零退出且保留原有 releases.json（rc=${rc_c1}）"
 else
-  ko "Case C1：缺 checksums.sha256 却未安全失败（rc=${rc_c1}）"
+  ko "Case C1：缺 checksums.sha256 未安全失败或误删现有文件（rc=${rc_c1}）"
 fi
 
 rc_c2="$(read_rc case-c2)"
@@ -774,6 +809,7 @@ for sec_case in \
   "case-sec-base-http:拒绝非回环 HTTP PPF_FFMPEG_BTBN_BASE" \
   "case-sec-base-userinfo:拒绝带 userinfo 的 PPF_FFMPEG_BTBN_BASE" \
   "case-sec-base-host:拒绝非官方 HTTPS host 的 PPF_FFMPEG_BTBN_BASE" \
+  "case-sec-base-dotseg:拒绝包含路径点段 (/../) 的 PPF_FFMPEG_BTBN_BASE" \
   "case-sec-untrusted-asset-url:拒绝回退 JSON 中的非官方资产下载地址" \
   "case-sec-cross-origin-asset:拒绝回退 JSON 中的跨源回环端口地址"
 do
@@ -800,6 +836,10 @@ blocked = [r for r in rows if r.get("event") == "proxy_blocked"]
 if blocked:
     errs.append(f"detected external network attempts blocked by offline proxy: {blocked[:3]}")
 
+cross_hits = [r for r in rows if r.get("event") == "cross_origin_hit"]
+if cross_hits:
+    errs.append(f"detected out-of-bounds cross-origin loopback connection attempts: {cross_hits}")
+
 http_rows = [r for r in rows if r.get("event") == "http"]
 
 api_a = [r for r in http_rows if r["path"] == "/case-a/api/releases"]
@@ -822,7 +862,7 @@ for r in http_rows:
         errs.append(f"Unexpected request to Case A distractor/draft/prerelease asset: {p}")
     if p.startswith("/case-a-linux/") and any(bad in p for bad in ("-gpl-", "-lgpl-shared-", "linuxarm64", "win64", "n8.1")):
         errs.append(f"Unexpected request to Case A-linux distractor asset: {p}")
-    if p.startswith(("/case-sec-base-http/", "/case-sec-base-userinfo/", "/case-sec-base-host/")):
+    if p.startswith(("/case-sec-base-http/", "/case-sec-base-userinfo/", "/case-sec-base-host/", "/a/", "/latest/")):
         errs.append(f"Untrusted FFMPEG_BTBN_BASE should fail before HTTP requests, got {p}")
 
 for must_hit in (
