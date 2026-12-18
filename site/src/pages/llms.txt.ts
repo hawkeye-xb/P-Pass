@@ -94,7 +94,7 @@ export async function GET() {
     '## Downloads',
     '',
     `- Download page (all platforms): ${SITE_URL}`,
-    `- Download page (中文): ${SITE_URL}/zh/`,
+    `- Download page (Chinese): ${SITE_URL}/zh/`,
     `- macOS (Apple silicon): ${MIRROR_MAC}`,
     `- Windows (64-bit): ${MIRROR_WINDOWS}`,
     `- Android (8.0+): ${MIRROR_ANDROID}`,

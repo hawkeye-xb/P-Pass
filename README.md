@@ -20,7 +20,7 @@ Photo backup for families: iPhone and Android phones back up automatically to a 
 - **iOS free trial and one-time unlock**: Desktop (macOS / Windows), Android, and the AGPL-3.0 source code are free to use and build yourself. On iOS, a 30-day base free trial starts from your first backed-up photo: when the base trial ends, only new backups and phone space cleanup pause, and you can manually enable a one-time 7-day free grace extension (if unused) or unlock with a one-time Personal or Family lifetime purchase to resume them; once the 7-day grace period also ends, resuming new backups and cleanup requires a one-time Personal or Family lifetime unlock (check your local App Store). In both read-only states, backed-up photos always remain free to view and save back to your phone ([iOS unlock FAQ](https://p-pass.hawkeye-xb.com/faq/#ios-unlock)).
 - **Cross-platform background continuation**: Android backs up automatically in the background on Wi-Fi; iPhone supports overnight continuation when plugged in on Wi-Fi, and iOS 26+ keeps hand-picked transfers running in the background with progress on the Dynamic Island and lock screen.
 - **External drives and full-library relocation**: Store your photo library on an external drive (safe to eject anytime when idle, with automatic pause on disconnect to protect the index), or relocate the entire library to another folder or drive from desktop without re-pairing phones.
-- **Bilingual interface**: Switch between Follow System, 中文, and English at any time on both desktop and mobile.
+- **Bilingual interface**: Switch between Follow System, Chinese, and English at any time on both desktop and mobile.
 
 ## Download
 
