@@ -1,4 +1,5 @@
 @testable import PPass
+import PPassCore
 import SwiftUI
 import UIKit
 import XCTest
@@ -150,6 +151,128 @@ final class AppLanguageTests: XCTestCase {
         app.setLanguage(.system)
         pumpLayout()
         XCTAssertEqual(SettingsScreen.languageRowTexts(for: app.language).value, L.s("language_system"))
+    }
+
+    func testCrossLanguageSwitchHasNoChineseLeaksUnderChineseSystemAndFollowsAppLanguage() throws {
+        let hanPattern = "[\\u4e00-\\u9fff]"
+        func assertNoHan(_ text: String, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertNil(
+                text.range(of: hanPattern, options: .regularExpression),
+                "\(label) 不得包含汉字，实际：\(text)",
+                file: file,
+                line: line
+            )
+        }
+
+        let zhBundle = try XCTUnwrap(
+            Bundle.main.path(forResource: "zh-Hans", ofType: "lproj").flatMap(Bundle.init(path:))
+        )
+        XCTAssertEqual(L.s("bucket_save", bundle: zhBundle), "保存")
+        L.apply(.system, baseBundle: .main, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
+        XCTAssertEqual(L.s("bucket_save"), "保存")
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = Date(timeIntervalSince1970: 1_793_259_000) // 2026-10-29 15:30 +08:00
+        let midnight: Int64 = 1_793_203_200_000
+
+        // 1. 模拟中文系统偏好 + 宿主主 Bundle，应用内切换为英文（严禁出现任何汉字）
+        L.apply(.en, baseBundle: .main, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
+        let actionWithSummary = BucketScreen.actionButtonTitle(firstTime: false, albumCount: 2, folderCount: 1)
+        XCTAssertEqual(actionWithSummary, "Save (2 albums · 1 folder)")
+        assertNoHan(actionWithSummary, "BucketScreen.actionButtonTitle(withSummary)")
+
+        let actionEmpty = BucketScreen.actionButtonTitle(firstTime: false, albumCount: 0, folderCount: 0)
+        XCTAssertEqual(actionEmpty, "Save (none selected)")
+        assertNoHan(actionEmpty, "BucketScreen.actionButtonTitle(empty)")
+
+        let sinceEn = BucketScreen.sinceOptionLabel(.since(ms: midnight), now: now, calendar: cal)
+        XCTAssertEqual(sinceEn, "From Oct 29 onward")
+        assertNoHan(sinceEn, "BucketScreen.sinceOptionLabel")
+
+        let scopeEn = SettingsScreen.scopeValueText(
+            unreadable: false,
+            albumCount: 2,
+            folderCount: 1,
+            since: .since(ms: midnight),
+            now: now,
+            calendar: cal
+        )
+        XCTAssertEqual(scopeEn, "2 albums · 1 folder · Oct 29+")
+        assertNoHan(scopeEn, "SettingsScreen.scopeValueText")
+
+        let zeroBytesDefault = L.byteCount(0)
+        XCTAssertEqual(zeroBytesDefault, "Zero kB")
+        assertNoHan(zeroBytesDefault, "L.byteCount(0)")
+
+        let zeroBytesPosix = L.byteCount(0, locale: Locale(identifier: "en_US_POSIX"))
+        XCTAssertEqual(zeroBytesPosix, "Zero kB")
+        assertNoHan(zeroBytesPosix, "L.byteCount(0, en_US_POSIX)")
+
+        let bytes512 = L.byteCount(512)
+        XCTAssertEqual(bytes512, "512 bytes")
+        assertNoHan(bytes512, "L.byteCount(512)")
+
+        let buyoutEn = BuyoutProjection.summary(
+            state: .trial(daysRemaining: 10),
+            ledger: TrialLedgerRecord(),
+            products: [],
+            trigger: .manual
+        )
+        let freedMetric = try XCTUnwrap(buyoutEn.statMetrics.first { $0.id == "freedSpace" })
+        XCTAssertEqual(freedMetric.value, "Zero kB")
+        assertNoHan(freedMetric.value, "BuyoutProjection.freedSpace(0)")
+
+        let cleanupZero = SafeCleanupFormat.bytesText(0)
+        XCTAssertEqual(cleanupZero, "Zero kB")
+        assertNoHan(cleanupZero, "SafeCleanupFormat.bytesText(0)")
+
+        let playZero = VideoCover.playLabel(bytes: 0)
+        XCTAssertEqual(playZero, "Play (Zero kB)")
+        assertNoHan(playZero, "VideoCover.playLabel(0)")
+
+        XCTAssertFalse(AboutLinks.isChinese())
+        let aboutItemsEn = AboutLinks.items()
+        XCTAssertEqual(aboutItemsEn.first?.url.absoluteString, "https://p-pass.hawkeye-xb.com/")
+        for item in aboutItemsEn {
+            assertNoHan(L.s(item.labelKey), "AboutLinks.label(\(item.id))")
+            if let value = item.value {
+                assertNoHan(value, "AboutLinks.value(\(item.id))")
+            }
+        }
+
+        let storageDetailEn = storageDetailBody(
+            ConnectionState(status: .connected),
+            lastSuccessAt: nil,
+            pairedAtMs: midnight,
+            confirmedCount: 1234
+        )
+        assertNoHan(storageDetailEn, "storageDetailBody")
+
+        // 2. 反向交叉矩阵：英文系统偏好 + 应用内切中文（即使 CI 模拟器默认英文也可独立捕获回归）
+        L.apply(.zh, baseBundle: .main, defaults: defaults, systemPreferredLanguages: ["en-US"])
+        XCTAssertEqual(
+            BucketScreen.actionButtonTitle(firstTime: false, albumCount: 2, folderCount: 1),
+            "保存（已选 2 相册 · 1 文件夹）"
+        )
+        XCTAssertEqual(
+            BucketScreen.sinceOptionLabel(.since(ms: midnight), now: now, calendar: cal),
+            "10月29日以后"
+        )
+        XCTAssertEqual(
+            SettingsScreen.scopeValueText(
+                unreadable: false,
+                albumCount: 2,
+                folderCount: 1,
+                since: .since(ms: midnight),
+                now: now,
+                calendar: cal
+            ),
+            "2 相册 · 1 文件夹 · 10月29日起"
+        )
+        XCTAssertTrue(AboutLinks.isChinese())
+        XCTAssertEqual(AboutLinks.items().first?.url.absoluteString, "https://p-pass.hawkeye-xb.com/zh/")
+        XCTAssertEqual(L.byteCount(512), "512字节")
     }
 
     private func findCollectionView(in root: UIView) -> UICollectionView? {

@@ -26,7 +26,7 @@ private extension View {
 /// 安全释放空间字节格式化辅助。
 enum SafeCleanupFormat {
     static func bytesText(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file)
+        L.byteCount(max(0, bytes))
     }
 }
 

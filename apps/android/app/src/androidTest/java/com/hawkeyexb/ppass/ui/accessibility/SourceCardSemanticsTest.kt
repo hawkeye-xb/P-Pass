@@ -39,6 +39,7 @@ class SourceCardSemanticsTest {
                     selectedDescription = selectedLabel,
                     unselectedDescription = unselectedLabel,
                     onClick = {},
+                    menuContentDescription = testContext.getString(R.string.source_more_actions),
                     cover = {},
                 )
             },

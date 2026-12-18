@@ -104,4 +104,9 @@ enum L {
     static func p(_ key: String, _ count: Int, _ more: CVarArg...) -> String {
         String(format: s(key), locale: currentLocale, arguments: [count] + more)
     }
+
+    /// 按应用内语言格式化字节大小（避免 `ByteCountFormatter` 绕过 `L.currentLocale` 在中文系统切英文下输出汉字）。
+    static func byteCount(_ bytes: Int64, locale: Locale = L.currentLocale) -> String {
+        max(0, bytes).formatted(.byteCount(style: .file).locale(locale))
+    }
 }

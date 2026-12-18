@@ -346,14 +346,17 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     }
 
     private final class SessionBypassSlot: @unchecked Sendable {
+        let id: UUID
         let hash: String
         let fileURL: URL
         private let onEvicted: @Sendable () -> Void
         private let lock = NSLock()
         private var refCount = 0
+        private var retired = false
         private var cleaned = false
 
-        init(hash: String, fileURL: URL, onEvicted: @escaping @Sendable () -> Void) {
+        init(id: UUID = UUID(), hash: String, fileURL: URL, onEvicted: @escaping @Sendable () -> Void) {
+            self.id = id
             self.hash = hash
             self.fileURL = fileURL
             self.onEvicted = onEvicted
@@ -361,18 +364,41 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         func makeLease() -> OriginalAssetLease? {
             let acquired: Bool = lock.withLock {
-                guard !cleaned else { return false }
+                guard !cleaned, !retired else { return false }
                 refCount += 1
                 return true
             }
             guard acquired else { return nil }
-            return OriginalAssetLease(hash: hash, fileURL: fileURL, origin: .sessionBypass) { [weak self] in
-                self?.releaseOne()
+            return OriginalAssetLease(
+                hash: hash,
+                fileURL: fileURL,
+                origin: .sessionBypass,
+                cacheToken: .sessionBypass(slotId: id)
+            ) {
+                self.releaseOne()
             }
         }
 
         func hasActiveLeases() -> Bool {
             lock.withLock { refCount > 0 && !cleaned }
+        }
+
+        @discardableResult
+        func retireForDiscard() -> Bool {
+            let (shouldRemoveNow, hasActive): (Bool, Bool) = lock.withLock {
+                retired = true
+                guard !cleaned else { return (false, false) }
+                if refCount == 0 {
+                    cleaned = true
+                    return (true, false)
+                }
+                return (false, true)
+            }
+            if shouldRemoveNow {
+                onEvicted()
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            return hasActive
         }
 
         private func releaseOne() {
@@ -402,6 +428,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         func forceInvalidate() {
             let shouldRemove: Bool = lock.withLock {
+                retired = true
                 guard !cleaned else { return false }
                 cleaned = true
                 return true
@@ -435,6 +462,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     private var activeSaveTasks: [UUID: (hash: String, task: Task<SaveToGalleryOutcome, Error>)] = [:]
     private var observers: [UUID: @Sendable (Set<String>) -> Void] = [:]
     private var sessionSlots: [String: SessionBypassSlot] = [:]
+    private var retiredSessionSlots: [UUID: SessionBypassSlot] = [:]
     private var localObserverToken: UUID?
 
     init(
@@ -546,8 +574,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             activeSaveTasks.removeAll()
             let c = Array(operationCancels.values)
             operationCancels.removeAll()
-            let sl = Array(sessionSlots.values)
+            let sl = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
             sessionSlots.removeAll()
+            retiredSessionSlots.removeAll()
             return (s, c, sl)
         }
 
@@ -560,8 +589,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         // 在阻塞新入口锁保持生效的窗口期再扫一次残留会话槽并执行磁盘/账本清理
         let residualSlots = stateLock.withLock { () -> [SessionBypassSlot] in
-            let remaining = Array(sessionSlots.values)
+            let remaining = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
             sessionSlots.removeAll()
+            retiredSessionSlots.removeAll()
             return remaining
         }
         for slot in residualSlots { slot.forceInvalidate() }
@@ -586,8 +616,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             activeSaveTasks.removeAll()
             let c = Array(operationCancels.values)
             operationCancels.removeAll()
-            let sl = Array(sessionSlots.values)
+            let sl = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
             sessionSlots.removeAll()
+            retiredSessionSlots.removeAll()
             return (s, c, sl)
         }
         for save in saves { save.cancel() }
@@ -598,8 +629,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             await flightHub.cancelAllAndDrain()
             await waitForActiveOperationsToDrain()
             let residualSlots = stateLock.withLock { () -> [SessionBypassSlot] in
-                let remaining = Array(sessionSlots.values)
+                let remaining = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
                 sessionSlots.removeAll()
+                retiredSessionSlots.removeAll()
                 return remaining
             }
             for slot in residualSlots { slot.forceInvalidate() }
@@ -668,7 +700,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         let hash = item.id.lowercased()
         let inGallery = localLibrary.hasSystemGalleryEntry(hash: hash)
         if !item.isVideo {
-            if !inGallery, let (_, url) = existingBucket4File(hash: hash, expectedBytes: item.bytes) {
+            if !inGallery, let (_, url, _) = existingBucket4File(hash: hash, expectedBytes: item.bytes) {
                 return PageAssetState(
                     hash: item.id,
                     inSystemGallery: false,
@@ -1179,6 +1211,34 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         _ = stateLock.withLock { observers.removeValue(forKey: token) }
     }
 
+    /// 视图端解码失败时按失败租约绑定的精准缓存代次 / 会话槽标识清除对应坏磁盘文件，绝不误伤后续安装的新好副本。
+    func discardCachedOriginal(for lease: OriginalAssetLease) {
+        guard let token = lease.cacheToken else { return }
+        let normalized = lease.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        switch token {
+        case let .bucket4(key, expectedGeneration):
+            _ = cache.remove(
+                bucket: .originals,
+                key: key,
+                expectedGeneration: expectedGeneration,
+                respectProtection: true
+            )
+        case let .sessionBypass(failedSlotId):
+            let slot: SessionBypassSlot? = stateLock.withLock {
+                guard let existing = sessionSlots[normalized], existing.id == failedSlotId else {
+                    return nil
+                }
+                sessionSlots.removeValue(forKey: normalized)
+                retiredSessionSlots[existing.id] = existing
+                return existing
+            }
+            if let slot, !slot.retireForDiscard() {
+                stateLock.withLock { _ = retiredSessionSlots.removeValue(forKey: slot.id) }
+            }
+        }
+    }
+
     // MARK: - 内部核心流程
 
     private func obtainStaticOriginalLease(
@@ -1382,7 +1442,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             } else {
                 try fm.moveItem(at: partURL, to: destURL)
             }
-            guard cache.registerExternalWrite(bucket: .originals, key: cacheKey) else {
+            guard let cacheGeneration = cache.registerExternalWriteWithGeneration(bucket: .originals, key: cacheKey) else {
                 try? fm.removeItem(at: destURL)
                 return .failure(OriginalAssetFailure.storageLowForView)
             }
@@ -1391,7 +1451,12 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             return .success(FlightDownloadOutcome(
                 mintLease: {
                     cacheRef.protect(prefix: hash)
-                    return OriginalAssetLease(hash: hash, fileURL: destURL, origin: .cacheBucket4) {
+                    return OriginalAssetLease(
+                        hash: hash,
+                        fileURL: destURL,
+                        origin: .cacheBucket4,
+                        cacheToken: .bucket4(key: cacheKey, generation: cacheGeneration)
+                    ) {
                         cacheRef.unprotect(prefix: hash)
                     }
                 },
@@ -1882,14 +1947,19 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
     }
 
-    private func existingBucket4File(hash: String, expectedBytes: Int64?) -> (key: String, url: URL)? {
-        guard let hit = cache.existingFileURL(bucket: .originals, matchingPrefix: "\(hash).") else {
+    private func existingBucket4File(hash: String, expectedBytes: Int64?) -> (key: String, url: URL, generation: UInt64)? {
+        guard let hit = cache.existingVersionedFileURL(bucket: .originals, matchingPrefix: "\(hash).") else {
             return nil
         }
         if let expected = expectedBytes, expected > 0 {
             let actual = (try? hit.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
             if actual != expected {
-                _ = cache.remove(bucket: .originals, key: hit.key, respectProtection: true)
+                _ = cache.remove(
+                    bucket: .originals,
+                    key: hit.key,
+                    expectedGeneration: hit.generation,
+                    respectProtection: true
+                )
                 return nil
             }
         }
@@ -1902,7 +1972,12 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             cache.unprotect(prefix: hash)
             return nil
         }
-        return OriginalAssetLease(hash: hash, fileURL: hit.url, origin: .cacheBucket4) { [cache] in
+        return OriginalAssetLease(
+            hash: hash,
+            fileURL: hit.url,
+            origin: .cacheBucket4,
+            cacheToken: .bucket4(key: hit.key, generation: hit.generation)
+        ) { [cache] in
             cache.unprotect(prefix: hash)
         }
     }
@@ -1921,11 +1996,13 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         fileURL: URL,
         expectedGeneration: UInt64
     ) -> (slot: SessionBypassSlot, buildLease: OriginalAssetLease)? {
-        let candidate = SessionBypassSlot(hash: hash, fileURL: fileURL) { [weak self] in
+        let slotId = UUID()
+        let candidate = SessionBypassSlot(id: slotId, hash: hash, fileURL: fileURL) { [weak self] in
             self?.stateLock.withLock {
-                if self?.sessionSlots[hash]?.fileURL == fileURL {
+                if self?.sessionSlots[hash]?.id == slotId {
                     self?.sessionSlots.removeValue(forKey: hash)
                 }
+                _ = self?.retiredSessionSlots.removeValue(forKey: slotId)
             }
         }
         enum Decision {
@@ -1948,6 +2025,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return .rejected
             }
             let old = sessionSlots[hash]
+            if let old {
+                retiredSessionSlots[old.id] = old
+            }
             sessionSlots[hash] = candidate
             return .registered(slot: candidate, lease: buildLease, previous: old)
         }
@@ -1961,7 +2041,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
             return (slot, lease)
         case let .registered(slot, lease, previous):
-            previous?.invalidateIfUnused()
+            if let previous, !previous.retireForDiscard() {
+                stateLock.withLock { _ = retiredSessionSlots.removeValue(forKey: previous.id) }
+            }
             return (slot, lease)
         }
     }

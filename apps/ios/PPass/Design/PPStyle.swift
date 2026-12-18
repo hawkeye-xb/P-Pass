@@ -249,6 +249,7 @@ struct PPStateMessage: View {
 
 struct PPToast: ViewModifier {
     @Binding var text: String?
+    var bottomPadding: CGFloat = 72
 
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottom) {
@@ -259,7 +260,7 @@ struct PPToast: ViewModifier {
                     .padding(.horizontal, 16).padding(.vertical, 10)
                     .background(PPColor.ink, in: Capsule())
                     .overlay(Capsule().stroke(PPColor.paper.opacity(0.3), lineWidth: 1))
-                    .padding(.bottom, 72)
+                    .padding(.bottom, bottomPadding)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                     .task(id: text) {
                         try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -295,7 +296,9 @@ struct PPDivider: View {
 }
 
 extension View {
-    func ppToast(_ text: Binding<String?>) -> some View { modifier(PPToast(text: text)) }
+    func ppToast(_ text: Binding<String?>, bottomPadding: CGFloat = 72) -> some View {
+        modifier(PPToast(text: text, bottomPadding: bottomPadding))
+    }
 
     /// 原生 `List` 套品牌：行底色须用 `ppTinted(_:)` 挂在 Section 或行上，挂在 List 上不会下传（iOS 26 实测）。
     func ppList() -> some View {

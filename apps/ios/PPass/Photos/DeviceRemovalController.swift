@@ -12,75 +12,224 @@ enum ViewerPrimaryMenuAction: Equatable {
     case none
 }
 
-/// `#2369` / `#2370` 看图页纯状态投影（单行精简日期、1 行底部轻信息条、互斥菜单主动作、正交原图入口）。
-enum ViewerPresentationProjection {
-    private static let shortDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MM-dd"
-        return formatter
-    }()
+/// `#2424` 布局 C 浮岛胶囊次动作投影（与「ⓘ 详情」同居一胶囊，零二级嵌套胶囊）。
+enum ViewerDockSecondaryAction: Equatable {
+    /// 本机存在原图且通过 L2 安全门禁：显示 `[🗑 移除本机]`（离线态透明度 0.65）。
+    case removeFromPhone(isOfflineDimmed: Bool)
+    /// 仅电脑端 1440 预览态（非视频）：显示 `[↓ 原图 · 4.2 MB]`，加载中显示百分比进度。
+    case loadOriginal(label: String, isLoading: Bool, progressPercent: Int?, isOfflineDimmed: Bool)
+    /// 其余态（本机不可移除或已加载原图缓存且无本机副本）：仅保留单按钮 `[ⓘ 详情]`。
+    case none
+}
 
-    static func compactDateText(for date: Date) -> String {
-        shortDateFormatter.string(from: date)
+/// `#2424` 照片详情 Sheet 纯状态投影。
+struct ViewerPhotoDetailSnapshot: Equatable {
+    let fileName: String?
+    let formatText: String
+    let takenAtText: String
+    let archivedAtText: String
+    let fileSizeText: String
+    let dimensionsText: String?
+    let durationText: String?
+    let sourceDeviceText: String
+    let backupStatusText: String
+    let storageLocationText: String
+}
+
+/// `#2369` / `#2370` / `#2424` 看图页纯状态投影（顶栏时间、布局 C 浮岛、贴底居中精简元信息、互斥菜单主动作）。
+enum ViewerPresentationProjection {
+    static func formatBytes(_ bytes: Int64, locale: Locale = L.currentLocale) -> String {
+        L.byteCount(bytes, locale: locale)
+    }
+
+    static func compactDateText(
+        for date: Date,
+        now: Date = Date(),
+        calendar: Calendar? = nil,
+        timeZone: TimeZone = .current,
+        locale: Locale = L.currentLocale
+    ) -> String {
+        var cal = calendar ?? Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        cal.locale = locale
+        let sameYear = cal.component(.year, from: date) == cal.component(.year, from: now)
+        let formatter = DateFormatter()
+        formatter.calendar = cal
+        formatter.timeZone = timeZone
+        formatter.locale = locale
+        formatter.dateFormat = sameYear ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func fullDateText(
+        for date: Date,
+        timeZone: TimeZone = .current,
+        locale: Locale = L.currentLocale
+    ) -> String {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        cal.locale = locale
+        let formatter = DateFormatter()
+        formatter.calendar = cal
+        formatter.timeZone = timeZone
+        formatter.locale = locale
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return formatter.string(from: date)
+    }
+
+    static func normalizedFormatLabel(fromRawExtension raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        switch trimmed {
+        case "bin", "tmp", "part", "dat", "octet-stream":
+            return nil
+        case "jpg", "jpeg":
+            return "JPEG"
+        case "heic", "heif":
+            return "HEIC"
+        case "png":
+            return "PNG"
+        case "mov", "qt", "quicktime":
+            return "MOV"
+        case "mp4", "m4v":
+            return "MP4"
+        case "dng", "x-adobe-dng":
+            return "DNG"
+        case "gif":
+            return "GIF"
+        case "webp":
+            return "WEBP"
+        case "tif", "tiff":
+            return "TIFF"
+        default:
+            return trimmed.uppercased()
+        }
+    }
+
+    static func resolveLocalStorageKind(
+        pageState: PageAssetState,
+        indexedStorageKind: LocalAssetStorageKind
+    ) -> LocalAssetStorageKind {
+        switch pageState.displaySource {
+        case .original(.localLibrary):
+            return .systemGallery
+        case .original(.localFolder):
+            return .authorizedFolder
+        case .preview1440, .original(.cacheBucket4), .original(.sessionBypass):
+            break
+        }
+        if pageState.inSystemGallery {
+            return .systemGallery
+        }
+        return indexedStorageKind
     }
 
     static func primaryMenuAction(
         onLocalDevice: Bool,
-        eligibility: SafeCleanupAssetEligibility
+        eligibility: SafeCleanupAssetEligibility,
+        storageKind: LocalAssetStorageKind? = nil
     ) -> ViewerPrimaryMenuAction {
-        if !onLocalDevice {
+        let resolvedKind = storageKind ?? (onLocalDevice ? .systemGallery : .computerOnly)
+        if resolvedKind == .computerOnly {
             return .saveToGallery
         }
-        if eligibility.isEligible {
+        if resolvedKind == .systemGallery && eligibility.isEligible {
             return .removeFromPhone(releasableBytes: eligibility.releasableBytes)
         }
         return .none
     }
 
-    static func removeActionLabel(releasableBytes: Int64) -> String {
+    static func removeActionLabel(releasableBytes: Int64, locale: Locale = L.currentLocale) -> String {
         if releasableBytes > 0 {
-            return L.f("viewer_remove_from_phone_size", SafeCleanupFormat.bytesText(releasableBytes))
+            return L.f("viewer_remove_from_phone_size", formatBytes(releasableBytes, locale: locale))
         }
         return L.s("viewer_remove_from_phone_plain")
+    }
+
+    static func dockOriginalLabel(for pageState: PageAssetState, locale: Locale = L.currentLocale) -> String {
+        if case .loading(let progress) = pageState.loadPhase {
+            let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+            let percent = Int((clamped * 100).rounded())
+            return L.f("ios_viewer_dock_loading_original_pct", percent)
+        }
+        if let bytes = pageState.declaredBytes, bytes > 0 {
+            return L.f("ios_viewer_dock_original_size", formatBytes(bytes, locale: locale))
+        }
+        return L.s("ios_viewer_dock_original_plain")
+    }
+
+    static func dockSecondaryAction(
+        onLocalDevice: Bool,
+        eligibility: SafeCleanupAssetEligibility,
+        hasSafeCleanup: Bool,
+        hasOriginalsCoordinator: Bool,
+        pageState: PageAssetState,
+        isOnline: Bool,
+        storageKind: LocalAssetStorageKind? = nil,
+        locale: Locale = L.currentLocale
+    ) -> ViewerDockSecondaryAction {
+        let resolvedKind = storageKind ?? resolveLocalStorageKind(
+            pageState: pageState,
+            indexedStorageKind: onLocalDevice ? .systemGallery : .computerOnly
+        )
+        if resolvedKind == .systemGallery && eligibility.isEligible && hasSafeCleanup {
+            return .removeFromPhone(isOfflineDimmed: !isOnline)
+        }
+        if resolvedKind == .computerOnly && hasOriginalsCoordinator && pageState.showsViewOriginalButton {
+            let label = dockOriginalLabel(for: pageState, locale: locale)
+            if case .loading(let progress) = pageState.loadPhase {
+                let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
+                let percent = Int((clamped * 100).rounded())
+                return .loadOriginal(label: label, isLoading: true, progressPercent: percent, isOfflineDimmed: false)
+            }
+            return .loadOriginal(label: label, isLoading: false, progressPercent: nil, isOfflineDimmed: !isOnline)
+        }
+        return .none
     }
 
     static func bottomInfoText(
         item: TimelineItem,
         onLocalDevice: Bool,
         releasableBytes: Int64,
-        thisDeviceLabel: String = L.s("detail_source_this_device"),
-        otherDeviceLabel: String = L.s("detail_source_other_device")
+        storageKind: LocalAssetStorageKind? = nil,
+        locale: Locale = L.currentLocale
     ) -> String {
+        let resolvedKind = storageKind ?? (onLocalDevice ? .systemGallery : .computerOnly)
         let statusSegment: String
-        if onLocalDevice {
+        switch resolvedKind {
+        case .systemGallery:
             let effectiveBytes = releasableBytes > 0 ? releasableBytes : max(item.bytes ?? 0, 0)
             if effectiveBytes > 0 {
-                statusSegment = L.f("viewer_status_saved_on_phone", SafeCleanupFormat.bytesText(effectiveBytes))
+                statusSegment = L.f("ios_viewer_meta_on_phone", formatBytes(effectiveBytes, locale: locale))
             } else {
-                statusSegment = L.s("viewer_status_saved_on_phone_plain")
+                statusSegment = L.s("ios_viewer_meta_on_phone_plain")
             }
-        } else {
-            statusSegment = L.s("viewer_status_saved_not_on_phone")
+        case .authorizedFolder:
+            let effectiveBytes = max(item.bytes ?? 0, 0)
+            if effectiveBytes > 0 {
+                statusSegment = L.f("ios_viewer_meta_on_folder", formatBytes(effectiveBytes, locale: locale))
+            } else {
+                statusSegment = L.s("ios_viewer_meta_on_folder_plain")
+            }
+        case .computerOnly:
+            let effectiveBytes = max(item.bytes ?? 0, 0)
+            if effectiveBytes > 0 {
+                statusSegment = L.f("ios_viewer_meta_computer_only_size", formatBytes(effectiveBytes, locale: locale))
+            } else {
+                statusSegment = L.s("ios_viewer_meta_computer_only_plain")
+            }
         }
 
         var parts: [String] = [statusSegment]
 
-        let info = AssetDetailProjection.detailInfo(
-            item: item,
-            onLocalDevice: onLocalDevice,
-            thisDeviceLabel: thisDeviceLabel,
-            otherDeviceLabel: otherDeviceLabel
-        )
-        if !info.backupSources.isEmpty {
-            let joined = info.backupSources.joined(separator: " / ")
-            let sourceText = info.extraSourceCount > 0
-                ? "\(joined) \(L.f("detail_sources_more", info.backupSources.count + info.extraSourceCount))"
-                : joined
-            parts.append(sourceText)
-        }
-
         if let w = item.width, let h = item.height, w > 0, h > 0 {
             parts.append("\(w)×\(h)")
+        }
+
+        if item.isVideo, let durationText = VideoDurationFormatter.format(durationMs: item.durationMs) {
+            parts.append(durationText)
         }
 
         return parts.joined(separator: " · ")
@@ -88,9 +237,137 @@ enum ViewerPresentationProjection {
 
     static func showsCompactOriginalButton(
         hasOriginalsCoordinator: Bool,
-        pageState: PageAssetState
+        pageState: PageAssetState,
+        storageKind: LocalAssetStorageKind = .computerOnly
     ) -> Bool {
-        hasOriginalsCoordinator && pageState.showsViewOriginalButton
+        storageKind == .computerOnly && hasOriginalsCoordinator && pageState.showsViewOriginalButton
+    }
+}
+
+enum ViewerPhotoDetailProjection {
+    static func snapshot(
+        item: TimelineItem,
+        onLocalDevice: Bool,
+        releasableBytes: Int64,
+        pageState: PageAssetState,
+        eligibility: SafeCleanupAssetEligibility? = nil,
+        localMetadata: LocalAssetMetadata = .none,
+        thisDeviceLabel: String = L.s("detail_source_this_device"),
+        otherDeviceLabel: String = L.s("detail_source_other_device"),
+        timeZone: TimeZone = .current,
+        locale: Locale = L.currentLocale
+    ) -> ViewerPhotoDetailSnapshot {
+        let fileName: String? = {
+            guard let trimmed = localMetadata.fileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+
+        let resolvedStorageKind = ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: pageState,
+            indexedStorageKind: localMetadata.storageKind != .computerOnly
+                ? localMetadata.storageKind
+                : (onLocalDevice ? .systemGallery : .computerOnly)
+        )
+
+        let mimeSubtype: String? = {
+            guard let rawType = item.mediaType?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let slash = rawType.firstIndex(of: "/") else {
+                return nil
+            }
+            let afterSlash = rawType[rawType.index(after: slash)...]
+            let subtype = afterSlash.split(separator: ";", maxSplits: 1).first.map(String.init)
+            return ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: subtype)
+        }()
+
+        let containerFormat = localMetadata.formatLabel
+            ?? fileName.flatMap { ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: ($0 as NSString).pathExtension) }
+            ?? mimeSubtype
+            ?? ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: pageState.localFileURL?.pathExtension)
+
+        let formatText: String = {
+            if item.isLivePhoto {
+                if let containerFormat {
+                    return "\(containerFormat) · \(L.s("ios_viewer_detail_format_live_photo"))"
+                }
+                return L.s("ios_viewer_detail_format_live_photo")
+            }
+            if let containerFormat {
+                return containerFormat
+            }
+            return item.isVideo
+                ? L.s("ios_viewer_detail_format_video")
+                : L.s("ios_viewer_detail_format_photo")
+        }()
+
+        let takenAtText = ViewerPresentationProjection.fullDateText(for: item.takenAt, timeZone: timeZone, locale: locale)
+        let archivedAtText = localMetadata.archivedAt.map {
+            ViewerPresentationProjection.fullDateText(for: $0, timeZone: timeZone, locale: locale)
+        } ?? L.s("ios_viewer_detail_archived_at_on_computer")
+
+        let effectiveBytes = releasableBytes > 0 ? releasableBytes : max(item.bytes ?? 0, 0)
+        let fileSizeText = effectiveBytes > 0
+            ? ViewerPresentationProjection.formatBytes(effectiveBytes, locale: locale)
+            : L.s("ios_viewer_detail_unknown")
+
+        let dimensionsText: String? = {
+            if let w = item.width, let h = item.height, w > 0, h > 0 {
+                return "\(w)×\(h)"
+            }
+            return nil
+        }()
+
+        let durationText = item.isVideo ? VideoDurationFormatter.format(durationMs: item.durationMs) : nil
+
+        let detailInfo = AssetDetailProjection.detailInfo(
+            item: item,
+            onLocalDevice: resolvedStorageKind != .computerOnly,
+            thisDeviceLabel: thisDeviceLabel,
+            otherDeviceLabel: otherDeviceLabel
+        )
+        let sourceDeviceText: String
+        if !detailInfo.backupSources.isEmpty {
+            let joined = detailInfo.backupSources.joined(separator: " / ")
+            sourceDeviceText = detailInfo.extraSourceCount > 0
+                ? "\(joined) \(L.f("detail_sources_more", detailInfo.backupSources.count + detailInfo.extraSourceCount))"
+                : joined
+        } else {
+            sourceDeviceText = L.s("ios_viewer_detail_unknown")
+        }
+
+        let backupStatusText: String
+        let storageLocationText: String
+        switch resolvedStorageKind {
+        case .systemGallery:
+            let canSafelyRemove = eligibility?.isEligible ?? (releasableBytes > 0)
+            backupStatusText = canSafelyRemove
+                ? L.s("ios_viewer_detail_backup_removable")
+                : L.s("ios_viewer_detail_backup_kept_on_phone")
+            storageLocationText = L.s("ios_viewer_detail_storage_computer_and_phone")
+        case .authorizedFolder:
+            backupStatusText = L.s("ios_viewer_detail_backup_folder_readonly")
+            storageLocationText = L.s("ios_viewer_detail_storage_computer_and_folder")
+        case .computerOnly:
+            backupStatusText = L.s("ios_viewer_detail_backup_computer_only")
+            storageLocationText = pageState.isShowingOriginal
+                ? L.s("ios_viewer_detail_storage_computer_cached")
+                : L.s("ios_viewer_detail_storage_computer_only")
+        }
+
+        return ViewerPhotoDetailSnapshot(
+            fileName: fileName,
+            formatText: formatText,
+            takenAtText: takenAtText,
+            archivedAtText: archivedAtText,
+            fileSizeText: fileSizeText,
+            dimensionsText: dimensionsText,
+            durationText: durationText,
+            sourceDeviceText: sourceDeviceText,
+            backupStatusText: backupStatusText,
+            storageLocationText: storageLocationText
+        )
     }
 }
 
@@ -106,7 +383,7 @@ final class DeviceRemovalController: ObservableObject {
         let skippedCount: Int
 
         var message: String {
-            let sizeText = SafeCleanupFormat.bytesText(totalReleasableBytes)
+            let sizeText = ViewerPresentationProjection.formatBytes(totalReleasableBytes)
             if isSingle {
                 return totalReleasableBytes > 0
                     ? L.f("remove_from_phone_confirm_single", sizeText)
@@ -389,7 +666,7 @@ final class DeviceRemovalController: ObservableObject {
                     : Set(plan.verifiedCandidates.map(\.localIdentifier))
                 onRemoved(removedIds, result)
                 guard !Task.isCancelled else { return }
-                let sizeText = SafeCleanupFormat.bytesText(result.freedBytes)
+                let sizeText = ViewerPresentationProjection.formatBytes(result.freedBytes)
                 toast = (isSingle && result.deletedCount == 1)
                     ? L.f("remove_from_phone_done_single", sizeText)
                     : L.f("remove_from_phone_done_batch", result.deletedCount, sizeText)
@@ -500,7 +777,7 @@ extension View {
                             "remove_from_phone_partial_body",
                             plan.skippedMissingCount,
                             plan.verifiedCandidates.count,
-                            SafeCleanupFormat.bytesText(plan.totalEstimatedBytes)
+                            ViewerPresentationProjection.formatBytes(plan.totalEstimatedBytes)
                         )
                     )
                 }

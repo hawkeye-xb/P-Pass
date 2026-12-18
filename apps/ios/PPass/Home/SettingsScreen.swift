@@ -366,7 +366,7 @@ struct SettingsScreen: View {
                             Haptics.success()
                         } label: {
                             LabeledContent {
-                                Text(ByteCountFormatter.string(fromByteCount: max(app.cacheBytes, 0), countStyle: .file))
+                                Text(L.byteCount(max(app.cacheBytes, 0)))
                                     .font(Self.valueFont)
                                     .foregroundStyle(PPColor.ink40)
                                     .accessibilityIdentifier("settingsCacheSizeValue")

@@ -202,6 +202,8 @@ public struct ConfirmedPrimaryItem: Equatable, Sendable {
     public let alreadyOnDesktop: Bool
     /// 当前执行窗口是否允许传输视频（仅短任务窗口时 `photosOnly == true`，该值为 `false`）。
     public let allowsVideo: Bool
+    /// 订单确认落库时刻的毫秒时间戳（用于在线热更新索引对齐冷读 `archivedAt`）。
+    public let confirmedAtMs: Int64?
 
     public init(
         orderId: Int64,
@@ -212,7 +214,8 @@ public struct ConfirmedPrimaryItem: Equatable, Sendable {
         captureAtMs: Int64,
         pairingId: String,
         alreadyOnDesktop: Bool = false,
-        allowsVideo: Bool = true
+        allowsVideo: Bool = true,
+        confirmedAtMs: Int64? = nil
     ) {
         self.orderId = orderId
         self.mediaId = mediaId
@@ -223,6 +226,7 @@ public struct ConfirmedPrimaryItem: Equatable, Sendable {
         self.pairingId = pairingId
         self.alreadyOnDesktop = alreadyOnDesktop
         self.allowsVideo = allowsVideo
+        self.confirmedAtMs = confirmedAtMs
     }
 }
 

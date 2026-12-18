@@ -8,19 +8,19 @@ struct AboutLinkItem: Identifiable, Equatable {
 }
 
 enum AboutLinks {
-    static func isChinese(preferredLanguages: [String] = Locale.preferredLanguages) -> Bool {
+    static func isChinese(preferredLanguages: [String] = L.currentPreferredLanguages) -> Bool {
         guard let first = preferredLanguages.first?.lowercased() else { return false }
         return first.hasPrefix("zh")
     }
 
     static func items(
-        preferredLanguages: [String] = Locale.preferredLanguages,
-        bundle: Bundle = .main
+        preferredLanguages: [String] = L.currentPreferredLanguages,
+        bundle: Bundle = L.currentBundle
     ) -> [AboutLinkItem] {
         items(isChinese: isChinese(preferredLanguages: preferredLanguages), bundle: bundle)
     }
 
-    static func items(isChinese: Bool, bundle: Bundle = .main) -> [AboutLinkItem] {
+    static func items(isChinese: Bool, bundle: Bundle = L.currentBundle) -> [AboutLinkItem] {
         let prefix = isChinese ? "https://p-pass.hawkeye-xb.com/zh" : "https://p-pass.hawkeye-xb.com"
         return [
             AboutLinkItem(
@@ -84,7 +84,7 @@ struct AboutScreen: View {
             bundle === L.currentBundle
                 ? L.currentPreferredLanguages
                 : (bundle.preferredLocalizations.isEmpty
-                    ? Locale.preferredLanguages
+                    ? L.currentPreferredLanguages
                     : bundle.preferredLocalizations)
         )
         return AboutLinks.items(preferredLanguages: langs, bundle: bundle)
