@@ -1504,7 +1504,7 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         XCTAssertTrue(assetModel.state.showsViewOriginalButton)
 
         let expectedErrorText = L.s("photos_unreachable")
-        let expectedCompactOriginalText = L.s("viewer_original_compact")
+        let expectedCompactOriginalText = ViewerPresentationProjection.dockOriginalLabel(for: assetModel.state)
         let loadedExp = expectation(description: "点击查看原图并加载完成")
 
         let stageWhenPreviewFailed = ViewerPhotoStageView(

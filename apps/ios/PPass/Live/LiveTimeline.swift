@@ -121,6 +121,10 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
         localOriginals?.hasIndexedEntry(hash: hash) ?? false
     }
 
+    func localOriginalFilename(hash: String) -> String? {
+        localOriginals?.originalFilename(hash: hash)
+    }
+
     func localNodeId() -> String? {
         myNodeId()
     }

@@ -88,6 +88,8 @@ protocol TimelineSource: AnyObject {
     func motionClipFile(_ item: TimelineItem) async throws -> URL?
     /// 判断指定内容 hash 是否仍在本机备份索引中存在原图（供大图详情三态落脚点展示）。
     func hasLocalOriginal(hash: String) -> Bool
+    /// 读取本机原图文件名（仅查本地图库或已授权文件夹映射，不产生额外网络请求）。
+    func localOriginalFilename(hash: String) -> String?
     /// 当前手机设备 NodeId（用于公共相册权限与我的相册归属过滤）。
     func localNodeId() -> String?
 }
@@ -97,6 +99,7 @@ extension TimelineSource {
     func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] { [] }
     func motionClipFile(_ item: TimelineItem) async throws -> URL? { nil }
     func hasLocalOriginal(hash: String) -> Bool { false }
+    func localOriginalFilename(hash: String) -> String? { nil }
     func localNodeId() -> String? { nil }
 }
 
@@ -659,7 +662,7 @@ struct PageAssetState: Equatable, Sendable {
             return L.s("viewer_loading_original")
         }
         if let bytes = declaredBytes, bytes > 0 {
-            let sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            let sizeText = bytes.formatted(.byteCount(style: .file).locale(L.currentLocale))
             return L.f("viewer_view_original", sizeText)
         }
         return L.s("viewer_view_original_plain")

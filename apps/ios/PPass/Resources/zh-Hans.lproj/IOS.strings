@@ -293,3 +293,28 @@
 "remove_from_phone_confirm_single_plain" = "将移入「最近删除」保留 30 天，电脑原图保留。若开启 iCloud 照片将同步移除。";
 "remove_from_phone_confirm_mixed" = "所选共 %1$ld 张，其中 %2$ld 张仍在手机且已核验可移除（腾出 %3$@），仅移入「最近删除」，电脑原图保留。若开启 iCloud 照片将同步移除。";
 "remove_from_phone_confirm_all" = "将这 %1$ld 张移入「最近删除」保留 30 天（腾出 %2$@），电脑原图保留。若开启 iCloud 照片将同步移除。";
+
+/* #2424：大图查看器布局 C 单层毛玻璃浮岛、贴底居中元信息行与照片详情页。 */
+"ios_viewer_dock_info" = "详情";
+"ios_viewer_dock_remove" = "移除本机";
+"ios_viewer_dock_original_size" = "原图 · %1$@";
+"ios_viewer_dock_original_plain" = "原图";
+"ios_viewer_dock_loading_original_pct" = "原图 %1$ld%%";
+"ios_viewer_original_loaded_toast" = "已加载原图";
+"ios_viewer_meta_on_phone" = "已备份 · 占手机 %1$@";
+"ios_viewer_meta_on_phone_plain" = "已备份 · 手机有副本";
+"ios_viewer_meta_computer_only_size" = "仅电脑端 · 原图 %1$@";
+"ios_viewer_meta_computer_only_plain" = "仅电脑端";
+"ios_viewer_detail_title" = "照片详情";
+"ios_viewer_detail_filename" = "文件名";
+"ios_viewer_detail_taken_at" = "拍摄时间";
+"ios_viewer_detail_size" = "文件大小";
+"ios_viewer_detail_dimensions" = "分辨率";
+"ios_viewer_detail_duration" = "视频时长";
+"ios_viewer_detail_source" = "来源设备";
+"ios_viewer_detail_storage" = "存储位置";
+"ios_viewer_detail_storage_computer_and_phone" = "电脑与手机相册";
+"ios_viewer_detail_storage_computer_and_folder" = "电脑与手机文件夹";
+"ios_viewer_detail_storage_computer_cached" = "仅电脑端（已加载原图）";
+"ios_viewer_detail_storage_computer_only" = "仅电脑端";
+"ios_viewer_detail_unknown" = "未知";

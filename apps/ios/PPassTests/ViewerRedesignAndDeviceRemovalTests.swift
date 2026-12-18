@@ -75,7 +75,7 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
     }
 
     private static func containsText(_ value: Any, matching target: String, depth: Int = 0) -> Bool {
-        if depth > 40 { return false }
+        if depth > 80 { return false }
         if let str = value as? String, str == target { return true }
         let mirror = Mirror(reflecting: value)
         for child in mirror.children {
@@ -179,7 +179,10 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
     func test_inv2_compact_date_and_stage_removes_overlay_live_capsule() {
         let date = Date(timeIntervalSince1970: 1_733_702_400) // 2024-12-09 UTC
         let compact = ViewerPresentationProjection.compactDateText(for: date)
-        XCTAssertNotNil(compact.range(of: #"^\d{2}-\d{2}$"#, options: .regularExpression), "顶栏日期必须为 MM-dd 精简格式：\(compact)")
+        XCTAssertNotNil(
+            compact.range(of: #"^(\d{4}-)?\d{2}-\d{2} \d{2}:\d{2}$"#, options: .regularExpression),
+            "顶栏日期必须为 MM-dd HH:mm 或 yyyy-MM-dd HH:mm 格式：\(compact)"
+        )
 
         let liveItem = TimelineItem(
             id: localHash,
@@ -271,25 +274,19 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
         let onPhoneLine = ViewerPresentationProjection.bottomInfoText(
             item: item,
             onLocalDevice: true,
-            releasableBytes: 4_200_000,
-            thisDeviceLabel: "本机",
-            otherDeviceLabel: "家人设备"
+            releasableBytes: 4_200_000
         )
         XCTAssertTrue(onPhoneLine.contains("4032×3024"))
-        XCTAssertTrue(onPhoneLine.contains("家人设备"))
-        XCTAssertTrue(onPhoneLine.contains(L.f("viewer_status_saved_on_phone", SafeCleanupFormat.bytesText(4_200_000))))
+        XCTAssertTrue(onPhoneLine.contains(L.f("ios_viewer_meta_on_phone", ViewerPresentationProjection.formatBytes(4_200_000))))
 
         let remoteLine = ViewerPresentationProjection.bottomInfoText(
             item: item,
             onLocalDevice: false,
-            releasableBytes: 0,
-            thisDeviceLabel: "本机",
-            otherDeviceLabel: "家人设备"
+            releasableBytes: 0
         )
-        XCTAssertTrue(remoteLine.contains(L.s("viewer_status_saved_not_on_phone")))
+        XCTAssertTrue(remoteLine.contains(L.f("ios_viewer_meta_computer_only_size", ViewerPresentationProjection.formatBytes(4_200_000))))
         XCTAssertTrue(remoteLine.contains("4032×3024"))
 
-        // 正交规则：仅纯远端 1440 预览态显示紧凑「原图」入口
         let previewState = PageAssetState(
             hash: remoteHash,
             inSystemGallery: false,
@@ -299,6 +296,16 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
             declaredBytes: 4_200_000,
             isVideo: false
         )
+        let detail = ViewerPhotoDetailProjection.snapshot(
+            item: item,
+            onLocalDevice: true,
+            releasableBytes: 4_200_000,
+            pageState: previewState,
+            localFilename: nil,
+            thisDeviceLabel: "本机",
+            otherDeviceLabel: "家人设备"
+        )
+        XCTAssertTrue(detail.sourceDeviceText.contains("家人设备"))
         XCTAssertTrue(ViewerPresentationProjection.showsCompactOriginalButton(hasOriginalsCoordinator: true, pageState: previewState))
 
         let bucket4State = PageAssetState(
@@ -491,6 +498,26 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
             isVideo: false
         )
 
+        let projection = makeProjection()
+        let localItem = TimelineItem(
+            id: localHash,
+            takenAt: Date(timeIntervalSince1970: 1_733_702_400),
+            isVideo: false,
+            width: 4032,
+            height: 3024,
+            bytes: 4_200_000,
+            isMine: true
+        )
+        let localState = PageAssetState(
+            hash: localHash,
+            inSystemGallery: true,
+            displaySource: .original(.localLibrary),
+            loadPhase: .ready(.localLibrary),
+            localFileURL: nil,
+            declaredBytes: 4_200_000,
+            isVideo: false
+        )
+
         let barWithButton = ViewerBottomInfoBar(
             item: item,
             onLocalDevice: false,
@@ -509,26 +536,45 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
             isOnline: true,
             onRequestOriginal: {}
         )
+        let barWithRemove = ViewerBottomInfoBar(
+            item: localItem,
+            onLocalDevice: true,
+            releasableBytes: 4_200_000,
+            hasOriginalsCoordinator: true,
+            pageState: localState,
+            isOnline: true,
+            hasSafeCleanup: true,
+            eligibility: projection.eligibility(forHash: localHash),
+            onRequestOriginal: {}
+        )
 
         let expectedInfo = ViewerPresentationProjection.bottomInfoText(
             item: item,
             onLocalDevice: false,
             releasableBytes: 0
         )
+        let expectedLoadLabel = ViewerPresentationProjection.dockOriginalLabel(for: previewState)
         XCTAssertTrue(Self.containsText(barWithButton.body, matching: expectedInfo))
-        XCTAssertTrue(Self.containsText(barWithButton.body, matching: L.s("viewer_original_compact")))
+        XCTAssertTrue(Self.containsText(barWithButton.body, matching: L.s("ios_viewer_dock_info")))
+        XCTAssertTrue(Self.containsText(barWithButton.body, matching: expectedLoadLabel))
         XCTAssertTrue(Self.containsText(barWithoutButton.body, matching: expectedInfo))
-        XCTAssertFalse(Self.containsText(barWithoutButton.body, matching: L.s("viewer_original_compact")))
+        XCTAssertTrue(Self.containsText(barWithoutButton.body, matching: L.s("ios_viewer_dock_info")))
+        XCTAssertFalse(Self.containsText(barWithoutButton.body, matching: expectedLoadLabel))
+        XCTAssertTrue(Self.containsText(barWithRemove.body, matching: L.s("ios_viewer_dock_info")))
+        XCTAssertTrue(Self.containsText(barWithRemove.body, matching: L.s("ios_viewer_dock_remove")))
 
         let frameWithButton = try measureRenderedFrame(of: barWithButton)
         let frameWithoutButton = try measureRenderedFrame(of: barWithoutButton)
+        let frameWithRemove = try measureRenderedFrame(of: barWithRemove)
         XCTAssertEqual(frameWithButton.height, ViewerBottomInfoBar.barHeight, accuracy: 0.5,
                        "有原图按钮时底栏高度必须锁死在 \(ViewerBottomInfoBar.barHeight)pt，实测 \(frameWithButton)")
         XCTAssertEqual(frameWithoutButton.height, ViewerBottomInfoBar.barHeight, accuracy: 0.5,
                        "无原图按钮时底栏高度必须锁死在 \(ViewerBottomInfoBar.barHeight)pt，实测 \(frameWithoutButton)")
+        XCTAssertEqual(frameWithRemove.height, ViewerBottomInfoBar.barHeight, accuracy: 0.5,
+                       "有移除按钮时底栏高度必须锁死在 \(ViewerBottomInfoBar.barHeight)pt，实测 \(frameWithRemove)")
         XCTAssertEqual(frameWithButton.height, frameWithoutButton.height, accuracy: 0.5,
-                       "有无原图按钮底栏高度必须严格一致，禁止文字上下抖动")
-        XCTAssertLessThanOrEqual(ViewerBottomInfoBar.originalButtonHeight, ViewerBottomInfoBar.contentRowHeight)
+                       "三态浮岛底栏高度必须严格一致，禁止文字上下抖动")
+        XCTAssertGreaterThanOrEqual(ViewerBottomInfoBar.dockHeight, 44)
     }
 
     func test_filter_menu_label_has_no_capsule_and_keeps_uniform_height_across_all_three_states() throws {

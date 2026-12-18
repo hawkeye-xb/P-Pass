@@ -291,3 +291,28 @@
 "remove_from_phone_confirm_single_plain" = "Moves this item to Recently Deleted for 30 days. Original stays on your computer. Also removes from iCloud Photos if enabled.";
 "remove_from_phone_confirm_mixed" = "%2$ld of %1$ld selected items are on this phone and verified safe to remove (frees %3$@). They move to Recently Deleted; originals stay on your computer. Also removes from iCloud Photos if enabled.";
 "remove_from_phone_confirm_all" = "Moves %1$ld items to Recently Deleted for 30 days (frees %2$@). Originals stay on your computer. Also removes from iCloud Photos if enabled.";
+
+/* #2424: MediaViewer Layout C floating frosted dock, centered meta line, and photo details sheet. */
+"ios_viewer_dock_info" = "Info";
+"ios_viewer_dock_remove" = "Remove";
+"ios_viewer_dock_original_size" = "Load %1$@";
+"ios_viewer_dock_original_plain" = "Load original";
+"ios_viewer_dock_loading_original_pct" = "Loading %1$ld%%";
+"ios_viewer_original_loaded_toast" = "Original loaded";
+"ios_viewer_meta_on_phone" = "Backed up · %1$@ on phone";
+"ios_viewer_meta_on_phone_plain" = "Backed up · On phone";
+"ios_viewer_meta_computer_only_size" = "Computer only · %1$@";
+"ios_viewer_meta_computer_only_plain" = "Computer only";
+"ios_viewer_detail_title" = "Photo details";
+"ios_viewer_detail_filename" = "File name";
+"ios_viewer_detail_taken_at" = "Date taken";
+"ios_viewer_detail_size" = "File size";
+"ios_viewer_detail_dimensions" = "Dimensions";
+"ios_viewer_detail_duration" = "Duration";
+"ios_viewer_detail_source" = "Source device";
+"ios_viewer_detail_storage" = "Storage";
+"ios_viewer_detail_storage_computer_and_phone" = "Computer and phone";
+"ios_viewer_detail_storage_computer_and_folder" = "Computer and phone folder";
+"ios_viewer_detail_storage_computer_cached" = "Computer only (original loaded)";
+"ios_viewer_detail_storage_computer_only" = "Computer only";
+"ios_viewer_detail_unknown" = "Unknown";

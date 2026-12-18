@@ -34,6 +34,8 @@ struct MediaViewer: View {
     @State private var shareLease: OriginalAssetLease?
     @State private var pageStates: [String: PageAssetState] = [:]
     @State private var pendingRemovalHash: String?
+    @State private var showPhotoDetails = false
+    @State private var detailFilename: String?
 
     init(
         session: ViewerSession,
@@ -135,7 +137,7 @@ struct MediaViewer: View {
         .statusBarHidden(!showTopChrome)
         .preferredColorScheme(.dark)
         .tint(PPColor.paper)
-        .ppToast($toast)
+        .ppToast($toast, bottomPadding: 108)
         .onChange(of: removal.toast) { nextToast in
             if let nextToast {
                 toast = nextToast
@@ -151,6 +153,19 @@ struct MediaViewer: View {
             if let sharedFile { LiveTimeline.discardShared(sharedFile) }
             sharedFile = nil
         }) { url in ShareSheet(items: [url]) }
+        .sheet(isPresented: $showPhotoDetails) {
+            ViewerPhotoDetailSheet(
+                snapshot: ViewerPhotoDetailProjection.snapshot(
+                    item: current,
+                    onLocalDevice: currentOnLocalDevice,
+                    releasableBytes: currentEligibility.releasableBytes,
+                    pageState: currentPageState,
+                    localFilename: detailFilename
+                )
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .ppDeviceRemovalAlerts(
             controller: removal,
             service: safeCleanup,
@@ -242,15 +257,7 @@ struct MediaViewer: View {
                 case .removeFromPhone(let releasableBytes):
                     if safeCleanup != nil {
                         Button(role: .destructive) {
-                            let targetHash = current.id
-                            if removal.requestSingleRemoval(
-                                hash: targetHash,
-                                projection: localProjection,
-                                isOnline: isOnline,
-                                requireWrite: requireWriteOrPresentBuyout
-                            ) {
-                                pendingRemovalHash = targetHash
-                            }
+                            triggerRemoveCurrentFromPhone()
                         } label: {
                             Label(
                                 ViewerPresentationProjection.removeActionLabel(releasableBytes: releasableBytes),
@@ -288,10 +295,38 @@ struct MediaViewer: View {
             hasOriginalsCoordinator: originals != nil,
             pageState: currentPageState,
             isOnline: isOnline,
+            hasSafeCleanup: safeCleanup != nil,
+            eligibility: currentEligibility,
+            actionsDisabled: busy || removal.isBusy,
+            onShowInfo: {
+                detailFilename = timeline.localOriginalFilename(hash: current.id)
+                showPhotoDetails = true
+            },
+            onRequestRemove: {
+                triggerRemoveCurrentFromPhone()
+            },
             onRequestOriginal: {
                 state.requestActiveOriginal?(isOnline)
             }
         )
+    }
+
+    private func triggerRemoveCurrentFromPhone() {
+        guard !busy, !removal.isBusy else { return }
+        guard isOnline else {
+            toast = L.s("viewer_original_computer_offline")
+            Haptics.failure()
+            return
+        }
+        let targetHash = current.id
+        if removal.requestSingleRemoval(
+            hash: targetHash,
+            projection: localProjection,
+            isOnline: isOnline,
+            requireWrite: requireWriteOrPresentBuyout
+        ) {
+            pendingRemovalHash = targetHash
+        }
     }
 
     private func handleRemovedFromPhone(removedIds: Set<String>) {
@@ -324,6 +359,9 @@ struct MediaViewer: View {
         }
         onRemovedFromPhone(removedIds)
         Haptics.success()
+        if !removedIds.isEmpty && current.id == targetHash {
+            _ = state.advanceAfterRemoval(count: session.items.count)
+        }
     }
 
     private var pager: some View {
@@ -1251,81 +1289,6 @@ struct ViewerTopLiveBadge: View {
     }
 }
 
-/// `#2369` / `#2370` 底部 1 行极轻半透明信息条：直接展示占用状态 + 去重单一来源 + 轻小分辨率，
-/// 仅在纯远端 1440 预览态于同行右侧展示紧凑轻量「原图」入口（命中原图后自动隐藏）。
-struct ViewerBottomInfoBar: View {
-    static let contentRowHeight: CGFloat = 36
-    static let verticalPadding: CGFloat = 6
-    static let barHeight: CGFloat = contentRowHeight + verticalPadding * 2
-    static let originalButtonHeight: CGFloat = 28
-
-    let item: TimelineItem
-    let onLocalDevice: Bool
-    let releasableBytes: Int64
-    let hasOriginalsCoordinator: Bool
-    let pageState: PageAssetState
-    let isOnline: Bool
-    let onRequestOriginal: () -> Void
-
-    var body: some View {
-        let infoLine = ViewerPresentationProjection.bottomInfoText(
-            item: item,
-            onLocalDevice: onLocalDevice,
-            releasableBytes: releasableBytes
-        )
-        let showsOriginal = ViewerPresentationProjection.showsCompactOriginalButton(
-            hasOriginalsCoordinator: hasOriginalsCoordinator,
-            pageState: pageState
-        )
-        HStack(spacing: 10) {
-            Text(infoLine)
-                .font(PPFont.caption)
-                .foregroundStyle(PPColor.paperDim)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("viewerBottomInfoText")
-
-            if showsOriginal {
-                Button(action: onRequestOriginal) {
-                    HStack(spacing: 4) {
-                        if pageState.isLoadingOriginal {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(PPColor.paper)
-                        }
-                        Text(L.s("viewer_original_compact"))
-                            .font(PPFont.captionBold)
-                    }
-                    .foregroundStyle(PPColor.paper)
-                    .padding(.horizontal, 10)
-                    .frame(height: Self.originalButtonHeight)
-                    .background(
-                        PPColor.paper.opacity(isOnline || pageState.isLoadingOriginal ? 0.18 : 0.10),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().stroke(PPColor.paper.opacity(0.28), lineWidth: 1)
-                    )
-                    .opacity(isOnline || pageState.isLoadingOriginal ? 1.0 : 0.65)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .transition(.opacity)
-                .accessibilityLabel(pageState.viewOriginalButtonLabel)
-                .accessibilityIdentifier("viewerCompactOriginalButton")
-            }
-        }
-        .frame(height: Self.contentRowHeight)
-        .animation(.easeInOut(duration: 0.18), value: showsOriginal)
-        .padding(.horizontal, PPUI.Layout.photosGutter)
-        .padding(.vertical, Self.verticalPadding)
-        .background(PPColor.surfaceDark.opacity(0.68).ignoresSafeArea(edges: .bottom))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("viewerBottomInfoBar")
-    }
-}
-
 struct ViewerPhotoStageView: View {
     let item: TimelineItem
     let active: Bool
@@ -1628,11 +1591,15 @@ private struct ViewerPage: View {
             return
         }
         guard !assetModel.state.isLoadingOriginal else { return }
+        let wasShowingOriginal = assetModel.state.isShowingOriginal
         Task {
             await assetModel.requestViewOriginal(isOnline: currentOnline, maxDisplayPixelSize: maxDisplayPixelSize)
             if let err = assetModel.lastError {
                 onShowToast(err)
                 Haptics.failure()
+            } else if !wasShowingOriginal && assetModel.state.isShowingOriginal {
+                onShowToast(L.s("ios_viewer_original_loaded_toast"))
+                Haptics.success()
             }
         }
     }
@@ -2751,8 +2718,15 @@ struct ZoomableImage: UIViewRepresentable {
     }
 }
 
+struct ViewerAutoAdvanceTarget: Equatable {
+    let targetIndex: Int
+    let navigationDirection: Int
+}
+
 final class ViewerState: ObservableObject {
     @Published var index: Int
+    /// 最近一次浏览翻页方向（`+1` 向后/更早，`-1` 向前/更新），默认 `+1`。
+    @Published var browseDirection: Int = 1
     @Published var zoomed = false
     @Published var isOnline: Bool
     @Published var chromeVisible = true
@@ -2761,9 +2735,10 @@ final class ViewerState: ObservableObject {
     var toggleActiveLivePhoto: (() -> Void)?
     var requestActiveOriginal: ((Bool) -> Void)?
 
-    init(index: Int, isOnline: Bool = true) {
+    init(index: Int, isOnline: Bool = true, browseDirection: Int = 1) {
         self.index = index
         self.isOnline = isOnline
+        self.browseDirection = browseDirection < 0 ? -1 : 1
     }
 
     /// 活跃视频播放态始终展示顶栏，避免返回键与「···」菜单被播放器吞掉点击后无法召回。
@@ -2789,6 +2764,56 @@ final class ViewerState: ObservableObject {
             return
         }
         chromeVisible.toggle()
+    }
+
+    func recordUserNavigation(to nextIndex: Int) {
+        if nextIndex > index {
+            browseDirection = 1
+        } else if nextIndex < index {
+            browseDirection = -1
+        }
+        zoomed = false
+        activeLivePhase = .still
+        setActiveVideoPlaying(false)
+        index = nextIndex
+    }
+
+    /// 计算移除当前项后的顺向自动翻页目标：
+    /// 列表仅剩 1 张返回 nil 停原地；触达首/尾边界时向反方向退 1 张；其余沿当前 `browseDirection` 滑向下一张。
+    static func nextIndexAfterRemoval(
+        currentIndex: Int,
+        count: Int,
+        browseDirection: Int
+    ) -> ViewerAutoAdvanceTarget? {
+        guard count > 1 else { return nil }
+        let safeIndex = min(max(currentIndex, 0), count - 1)
+        let dir = browseDirection < 0 ? -1 : 1
+        let preferred = safeIndex + dir
+        if preferred >= 0 && preferred < count {
+            return ViewerAutoAdvanceTarget(targetIndex: preferred, navigationDirection: dir)
+        }
+        let fallbackDir = -dir
+        let fallback = safeIndex + fallbackDir
+        guard fallback >= 0 && fallback < count else { return nil }
+        return ViewerAutoAdvanceTarget(targetIndex: fallback, navigationDirection: fallbackDir)
+    }
+
+    /// 在保留当前 `chromeVisible` 沉浸状态的前提下，按浏览方向自动推进至相邻下一张。
+    @discardableResult
+    func advanceAfterRemoval(count: Int) -> ViewerAutoAdvanceTarget? {
+        guard let target = Self.nextIndexAfterRemoval(
+            currentIndex: index,
+            count: count,
+            browseDirection: browseDirection
+        ) else {
+            return nil
+        }
+        browseDirection = target.navigationDirection
+        zoomed = false
+        activeLivePhase = .still
+        activeVideoPlaying = false
+        index = target.targetIndex
+        return target
     }
 }
 
@@ -2861,7 +2886,8 @@ private struct PageViewer: UIViewControllerRepresentable {
         vc.delegate = context.coordinator
         vc.view.backgroundColor = .clear
         context.coordinator.pager = vc
-        vc.setViewControllers([context.coordinator.controller(state.index)], direction: .forward, animated: false)
+        let initialIndex = min(max(state.index, 0), max(count - 1, 0))
+        vc.setViewControllers([context.coordinator.controller(initialIndex)], direction: .forward, animated: false)
         return vc
     }
 
@@ -2869,11 +2895,36 @@ private struct PageViewer: UIViewControllerRepresentable {
         context.coordinator.parent = self
         // 放大时关掉系统翻页的横向滚动，手势归缩放视图。
         for case let scroll as UIScrollView in vc.view.subviews { scroll.isScrollEnabled = !state.zoomed }
+
+        guard count > 0 else { return }
+        let targetIndex = min(max(state.index, 0), count - 1)
+        let currentDisplayed = (vc.viewControllers?.first as? IndexedHost)?.pageIndex
+        if currentDisplayed == targetIndex {
+            if context.coordinator.programmaticTargetIndex == targetIndex {
+                context.coordinator.programmaticTargetIndex = nil
+            }
+            return
+        }
+        if context.coordinator.programmaticTargetIndex != targetIndex {
+            let direction: UIPageViewController.NavigationDirection =
+                (currentDisplayed ?? targetIndex) <= targetIndex ? .forward : .reverse
+            context.coordinator.programmaticTargetIndex = targetIndex
+            let nextVC = context.coordinator.controller(targetIndex)
+            let shouldAnimate = vc.view.window != nil
+            vc.setViewControllers([nextVC], direction: direction, animated: shouldAnimate) { [weak coordinator = context.coordinator] _ in
+                guard let coordinator else { return }
+                if coordinator.programmaticTargetIndex == targetIndex {
+                    coordinator.programmaticTargetIndex = nil
+                }
+                coordinator.trim(around: targetIndex)
+            }
+        }
     }
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: PageViewer
         weak var pager: UIPageViewController?
+        var programmaticTargetIndex: Int?
         /// 页控制器按序号复用：每次滑动都新建会丢掉页内状态（视频进度 / 缩放），表现为「滑回来又从头加载」。
         private var hosts: [Int: IndexedHost] = [:]
         init(_ parent: PageViewer) { self.parent = parent }
@@ -2904,10 +2955,8 @@ private struct PageViewer: UIViewControllerRepresentable {
         func pageViewController(_ pvc: UIPageViewController, didFinishAnimating finished: Bool,
                                 previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
             guard completed, let i = (pvc.viewControllers?.first as? IndexedHost)?.pageIndex else { return }
-            parent.state.zoomed = false
-            parent.state.activeLivePhase = .still
-            parent.state.setActiveVideoPlaying(false)
-            parent.state.index = i
+            programmaticTargetIndex = nil
+            parent.state.recordUserNavigation(to: i)
             trim(around: i)
         }
     }

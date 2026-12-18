@@ -106,6 +106,7 @@ protocol LocalOriginalReading: Sendable {
     func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage?
     func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
     func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool
+    func originalFilename(mediaId: String) -> String?
 }
 
 extension LocalOriginalReading {
@@ -116,6 +117,7 @@ extension LocalOriginalReading {
     func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage? { nil }
     func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool { false }
     func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool { false }
+    func originalFilename(mediaId: String) -> String? { nil }
 }
 
 final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
@@ -179,6 +181,16 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
             }
             return savedByHash[key] != nil
         }
+    }
+
+    func originalFilename(hash: String) -> String? {
+        let key = hash.lowercased()
+        let mediaId = lock.withLock { () -> String? in
+            ensureLoadedUnlocked()
+            return backedUpIndex.find(key)?.mediaId ?? savedByHash[key]
+        }
+        guard let mediaId, !mediaId.isEmpty else { return nil }
+        return reader.originalFilename(mediaId: mediaId)
     }
 
     func verifyLocalAsset(hash: String, isVideo: Bool) async -> LocalAssetLiveness {
@@ -781,6 +793,26 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         let paired = resources[index]
         guard await PhotoKitOriginalSource.isLocal(paired) == true, !Task.isCancelled else { return false }
         return await streamLocalResource(paired, to: dest, progress: { _ in })
+    }
+
+    func originalFilename(mediaId: String) -> String? {
+        if let folder = Self.parseFolderMediaId(mediaId) {
+            guard let relPath = folders.relativePath(sourceId: folder.sourceId, opaqueId: folder.opaqueId) else {
+                return nil
+            }
+            let name = (relPath as NSString).lastPathComponent
+            return name.isEmpty ? nil : name
+        }
+        guard canReadPhotoLibrary else { return nil }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [mediaId], options: nil).firstObject else {
+            return nil
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let preferredType: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
+        if let preferred = resources.first(where: { $0.type == preferredType && !$0.originalFilename.isEmpty }) {
+            return preferred.originalFilename
+        }
+        return resources.first(where: { !$0.originalFilename.isEmpty })?.originalFilename
     }
 
     // MARK: - 相册来源（PhotoKit，纯本机离线读取）
