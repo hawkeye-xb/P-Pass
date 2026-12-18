@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Badge
@@ -19,6 +20,8 @@ import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -26,9 +29,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hawkeyexb.ppass.R
+
+internal val TWO_TABS_BAR_HEIGHT: Dp = 64.dp
+internal val TWO_TABS_DIVIDER_HEIGHT: Dp = 1.dp
+internal val TWO_TABS_TOTAL_HEIGHT: Dp = TWO_TABS_BAR_HEIGHT + TWO_TABS_DIVIDER_HEIGHT
+internal val LocalTwoTabsBarReservedHeight = compositionLocalOf { 0.dp }
 
 /**
  * [showTabBar] = false 时不渲染底部主 tab 栏（用于全屏大图查看器切换至自身操作栏）。
@@ -76,70 +85,91 @@ fun TwoTabs(
     val activeTab = MainTab.fromIndex(tab)
     val backupIndex = if (albums != null) MainTab.Backup.index else 1
     PPScreen(background = background) {
-        Column(Modifier.fillMaxSize()) {
-            Box(Modifier.weight(1f)) {
-                if (albums != null) {
-                    when (activeTab) {
-                        MainTab.Gallery -> photos()
-                        MainTab.Albums -> albums()
-                        MainTab.Backup -> backup()
-                    }
-                } else {
-                    if (tab == 0) photos() else backup()
-                }
-            }
-            if (showTabBar) {
-                HorizontalDivider(color = PPColor.Border)
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(64.dp)
-                        .background(PPColor.Paper)
-                        .selectableGroup()
-                        .testTag("two_tabs_bar"),
-                ) {
-                    TabCell(
-                        label = stringResource(if (albums != null) R.string.tab_gallery else R.string.tab_photos),
-                        selected = tab == 0,
-                        modifier = Modifier.weight(1f).testTag("tab_cell_photos"),
-                        icon = { tint ->
-                            PhotosTabIcon(
-                                tint = tint,
-                                selected = tab == 0,
-                                modifier = Modifier.testTag("tab_icon_photos"),
-                            )
-                        },
-                        onClick = { onTab(0) },
-                    )
+        CompositionLocalProvider(LocalTwoTabsBarReservedHeight provides TWO_TABS_TOTAL_HEIGHT) {
+            Box(Modifier.fillMaxSize()) {
+                Box(Modifier.fillMaxSize()) {
                     if (albums != null) {
-                        TabCell(
-                            label = stringResource(R.string.tab_albums),
-                            selected = tab == MainTab.Albums.index,
-                            modifier = Modifier.weight(1f).testTag("tab_cell_albums"),
-                            icon = { tint ->
-                                AlbumsTabIcon(
-                                    tint = tint,
-                                    selected = tab == MainTab.Albums.index,
-                                    modifier = Modifier.testTag("tab_icon_albums"),
-                                )
-                            },
-                            onClick = { onTab(MainTab.Albums.index) },
-                        )
+                        when (activeTab) {
+                            MainTab.Gallery -> photos()
+                            MainTab.Albums -> albums()
+                            MainTab.Backup -> Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .padding(bottom = if (showTabBar) TWO_TABS_TOTAL_HEIGHT else 0.dp),
+                            ) { backup() }
+                        }
+                    } else {
+                        if (tab == 0) {
+                            photos()
+                        } else {
+                            Box(
+                                Modifier
+                                    .fillMaxSize()
+                                    .padding(bottom = if (showTabBar) TWO_TABS_TOTAL_HEIGHT else 0.dp),
+                            ) { backup() }
+                        }
                     }
-                    TabCell(
-                        label = stringResource(R.string.tab_settings),
-                        selected = tab == backupIndex,
-                        modifier = Modifier.weight(1f).testTag("tab_cell_settings"),
-                        icon = { tint ->
-                            BackupTabIcon(
-                                tint = tint,
-                                selected = tab == backupIndex,
-                                modifier = Modifier.testTag("tab_icon_settings"),
+                }
+                if (showTabBar) {
+                    Column(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(PPColor.Paper),
+                    ) {
+                        HorizontalDivider(thickness = TWO_TABS_DIVIDER_HEIGHT, color = PPColor.Border)
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(TWO_TABS_BAR_HEIGHT)
+                                .background(PPColor.Paper)
+                                .selectableGroup()
+                                .testTag("two_tabs_bar"),
+                        ) {
+                            TabCell(
+                                label = stringResource(if (albums != null) R.string.tab_gallery else R.string.tab_photos),
+                                selected = tab == 0,
+                                modifier = Modifier.weight(1f).testTag("tab_cell_photos"),
+                                icon = { tint ->
+                                    PhotosTabIcon(
+                                        tint = tint,
+                                        selected = tab == 0,
+                                        modifier = Modifier.testTag("tab_icon_photos"),
+                                    )
+                                },
+                                onClick = { onTab(0) },
                             )
-                        },
-                        alert = settingsAlert,
-                        onClick = { onTab(backupIndex) },
-                    )
+                            if (albums != null) {
+                                TabCell(
+                                    label = stringResource(R.string.tab_albums),
+                                    selected = tab == MainTab.Albums.index,
+                                    modifier = Modifier.weight(1f).testTag("tab_cell_albums"),
+                                    icon = { tint ->
+                                        AlbumsTabIcon(
+                                            tint = tint,
+                                            selected = tab == MainTab.Albums.index,
+                                            modifier = Modifier.testTag("tab_icon_albums"),
+                                        )
+                                    },
+                                    onClick = { onTab(MainTab.Albums.index) },
+                                )
+                            }
+                            TabCell(
+                                label = stringResource(R.string.tab_settings),
+                                selected = tab == backupIndex,
+                                modifier = Modifier.weight(1f).testTag("tab_cell_settings"),
+                                icon = { tint ->
+                                    BackupTabIcon(
+                                        tint = tint,
+                                        selected = tab == backupIndex,
+                                        modifier = Modifier.testTag("tab_icon_settings"),
+                                    )
+                                },
+                                alert = settingsAlert,
+                                onClick = { onTab(backupIndex) },
+                            )
+                        }
+                    }
                 }
             }
         }
