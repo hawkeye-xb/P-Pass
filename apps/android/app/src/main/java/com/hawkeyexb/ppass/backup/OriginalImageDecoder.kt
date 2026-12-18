@@ -14,6 +14,9 @@ import com.hawkeyexb.ppass.ui.OriginalHandle
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.nio.ByteBuffer
+import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -149,15 +152,123 @@ internal data class OriginalOrientationPlan(
 internal fun isAvifMime(mimeType: String?): Boolean =
     mimeType?.trim()?.lowercase() == "image/avif"
 
-internal fun resolveIsoBmffDecoderCapability(
-    isAvif: Boolean,
+private const val HEIC_IMIR_SELF_PROBE_B64: String =
+    "AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAWBtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABhAABAAAAAAAAAC8AAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABodmMxAAAAAA5waXRtAAAAAAABAAAA4GlwcnAAAADAaXBjbwAAAHhodmNDAQNwAAAAAAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMAAAMAHroCQGEAAQArQgEBA3AAAAMAkAAAAwAAAwAeoCCBBZbqSSmubgIaDAgAAAMAyAAAAwAIQGIAAQAHRAHBcrAiQAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAJaW1pcgEAAAAYaXBtYQAAAAAAAAABAAEFgQIDBIUAAAA3bWRhdAAAACsoAa8FuFZmN13+472///ZbP6H+9g4ZrL/Qfn33/A/9//+gZDy+LtJb930d"
+
+private const val AVIF_IMIR_SELF_PROBE_B64: String =
+    "AAAAHGZ0eXBhdmlmAAAAAG1pZjFhdmlmbWlhZgAAAPRtZXRhAAAAAAAAACFoZGxyAAAAAAAAAABwaWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABGAABAAAAAAAAADgAAAAjaWluZgAAAAAAAQAAABVpbmZlAgAAAAABAABhdjAxAAAAAA5waXRtAAAAAAABAAAAdGlwcnAAAABUaXBjbwAAAAxhdjFDgQAMAAAAABNjb2xybmNseAABAA0ABoAAAAAUaXNwZQAAAAAAAABAAAAAQAAAABBwaXhpAAAAAAMICAgAAAAJaW1pcgEAAAAYaXBtYQAAAAAAAAABAAEFgQIDBIUAAABAbWRhdBIACgkYFX/9ogIaDQgyKRMHt7ZpAQQQXhAAAADCEMy1mwmCp1DLyIRedYgWecKf/auSSOooupWI"
+
+internal val HEIC_IMIR_SELF_PROBE_BYTES: ByteArray by lazy {
+    Base64.getDecoder().decode(HEIC_IMIR_SELF_PROBE_B64)
+}
+
+internal val AVIF_IMIR_SELF_PROBE_BYTES: ByteArray by lazy {
+    Base64.getDecoder().decode(AVIF_IMIR_SELF_PROBE_B64)
+}
+
+internal fun imirSelfProbeBytesFor(brand: IsoBmffImageBrand): ByteArray = when (brand) {
+    IsoBmffImageBrand.AVIF -> AVIF_IMIR_SELF_PROBE_BYTES
+    IsoBmffImageBrand.HEIF -> HEIC_IMIR_SELF_PROBE_BYTES
+}
+
+internal fun classifyImirProbePixels(
+    leftArgb: Int,
+    rightArgb: Int,
+): PlatformIsoBmffDecoderCapability? {
+    val leftR = (leftArgb ushr 16) and 0xFF
+    val leftG = (leftArgb ushr 8) and 0xFF
+    val leftB = leftArgb and 0xFF
+    val rightR = (rightArgb ushr 16) and 0xFF
+    val rightG = (rightArgb ushr 8) and 0xFF
+    val rightB = rightArgb and 0xFF
+    val isMirroredBlueLeftRedRight =
+        leftB - leftR >= 100 && leftB - leftG >= 100 &&
+            rightR - rightB >= 100 && rightR - rightG >= 100
+    if (isMirroredBlueLeftRedRight) {
+        return PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS
+    }
+    val isUnmirroredRedLeftBlueRight =
+        leftR - leftB >= 100 && leftR - leftG >= 100 &&
+            rightB - rightR >= 100 && rightB - rightG >= 100
+    if (isUnmirroredRedLeftBlueRight) {
+        return PlatformIsoBmffDecoderCapability.IROT_ONLY
+    }
+    return null
+}
+
+internal fun inspectImirProbeBitmap(bitmap: Bitmap): PlatformIsoBmffDecoderCapability? {
+    val width = bitmap.width
+    val height = bitmap.height
+    if (width < 4 || height < 2) return null
+    val y = height / 2
+    val leftArgb = bitmap.getPixel(width / 4, y)
+    val rightArgb = bitmap.getPixel((width * 3) / 4, y)
+    return classifyImirProbePixels(leftArgb = leftArgb, rightArgb = rightArgb)
+}
+
+@RequiresApi(Build.VERSION_CODES.P)
+internal fun probeIsoBmffImirWithImageDecoder(
+    brand: IsoBmffImageBrand,
+    probeBytes: ByteArray = imirSelfProbeBytesFor(brand),
+): PlatformIsoBmffDecoderCapability? = runCatching {
+    val source = ImageDecoder.createSource(ByteBuffer.wrap(probeBytes))
+    val bitmap = ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+    }
+    try {
+        inspectImirProbeBitmap(bitmap)
+    } finally {
+        bitmap.recycle()
+    }
+}.getOrNull()
+
+internal fun fallbackIsoBmffDecoderCapability(
+    brand: IsoBmffImageBrand,
     sdkInt: Int = Build.VERSION.SDK_INT,
 ): PlatformIsoBmffDecoderCapability =
-    if (isAvif && sdkInt >= ANDROID_CRABBY_AVIF_IMIR_MIN_SDK) {
+    if (sdkInt >= ANDROID_CRABBY_AVIF_IMIR_MIN_SDK) {
         PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS
     } else {
         PlatformIsoBmffDecoderCapability.IROT_ONLY
     }
+
+internal class PlatformIsoBmffCapabilityCache(
+    private val probeBrand: (IsoBmffImageBrand, ByteArray) -> PlatformIsoBmffDecoderCapability? = { brand, bytes ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            probeIsoBmffImirWithImageDecoder(brand = brand, probeBytes = bytes)
+        } else {
+            null
+        }
+    },
+) {
+    private val cache = ConcurrentHashMap<Pair<IsoBmffImageBrand, Int>, PlatformIsoBmffDecoderCapability>()
+
+    fun resolve(
+        brand: IsoBmffImageBrand,
+        sdkInt: Int = Build.VERSION.SDK_INT,
+    ): PlatformIsoBmffDecoderCapability =
+        cache.computeIfAbsent(brand to sdkInt) {
+            val probed = if (sdkInt >= Build.VERSION_CODES.P) {
+                runCatching { probeBrand(brand, imirSelfProbeBytesFor(brand)) }.getOrNull()
+            } else {
+                null
+            }
+            probed ?: fallbackIsoBmffDecoderCapability(brand = brand, sdkInt = sdkInt)
+        }
+
+    internal fun clearForTest() {
+        cache.clear()
+    }
+}
+
+internal val DefaultPlatformIsoBmffCapabilityCache: PlatformIsoBmffCapabilityCache =
+    PlatformIsoBmffCapabilityCache()
+
+internal fun resolveIsoBmffDecoderCapability(
+    brand: IsoBmffImageBrand,
+    sdkInt: Int = Build.VERSION.SDK_INT,
+    capabilityCache: PlatformIsoBmffCapabilityCache = DefaultPlatformIsoBmffCapabilityCache,
+): PlatformIsoBmffDecoderCapability = capabilityCache.resolve(brand = brand, sdkInt = sdkInt)
 
 internal fun isHeifOrAvifMime(mimeType: String?): Boolean {
     val normalized = mimeType?.trim()?.lowercase() ?: return false
@@ -170,10 +281,9 @@ internal fun isHeifOrAvifMime(mimeType: String?): Boolean {
 
 /**
  * Resolves the canonical target orientation (container `irot`/`imir` first, EXIF fallback only when
- * container has neither), estimates what the underlying platform decoder already applied based on
- * container brand and Android SDK decoder capability (e.g. API 36+ CrabbyAvif applies `imir` while
- * SkHeifCodec applies `irot` only), and computes the single residual transform so rotation/mirroring
- * are never doubled or dropped.
+ * container has neither), determines whether the active platform decoder applied `imir` (via the
+ * per-process runtime self-probe cache or SDK fallback), and computes the single residual transform
+ * so rotation/mirroring are never doubled or dropped.
  */
 internal fun resolveOriginalOrientationPlan(
     mimeType: String?,
@@ -183,6 +293,7 @@ internal fun resolveOriginalOrientationPlan(
     decoderReportedWidth: Int? = null,
     decoderReportedHeight: Int? = null,
     sdkInt: Int = Build.VERSION.SDK_INT,
+    isoBmffCapability: PlatformIsoBmffDecoderCapability? = null,
 ): OriginalOrientationPlan {
     val isHeif = (heifMeta?.isHeifContainer == true) || isHeifOrAvifMime(mimeType)
     val target = if (isHeif && heifMeta?.hasContainerOrientation == true) {
@@ -206,9 +317,10 @@ internal fun resolveOriginalOrientationPlan(
     }
     val rawW = heifMeta?.rawWidth
     val rawH = heifMeta?.rawHeight
-    val isAvif = (heifMeta?.containerBrand == IsoBmffImageBrand.AVIF) ||
-        (heifMeta?.containerBrand == null && isAvifMime(mimeType))
-    val capability = resolveIsoBmffDecoderCapability(isAvif = isAvif, sdkInt = sdkInt)
+    val brand = heifMeta?.containerBrand
+        ?: if (isAvifMime(mimeType)) IsoBmffImageBrand.AVIF else IsoBmffImageBrand.HEIF
+    val capability = isoBmffCapability
+        ?: fallbackIsoBmffDecoderCapability(brand = brand, sdkInt = sdkInt)
     val applied = if (heifMeta != null && heifMeta.hasContainerOrientation) {
         when (capability) {
             PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS -> {
@@ -637,6 +749,23 @@ internal data class DecodedOriginalBase(
  * 计算未放大态或底图态的安全 2 的幂次下采样计划：
  * 长边不超过 `minOf(maxEdgePx, max(viewportW, viewportH, 1024))` 且解码像素字节数不超过 16 MiB。
  */
+internal fun computeFullFrameRgbaBytes(
+    width: Int,
+    height: Int,
+): Long {
+    if (width <= 0 || height <= 0) return 0L
+    return width.toLong() * height.toLong() * 4L
+}
+
+internal fun exceedsImageDecoderFullFrameBudget(
+    width: Int,
+    height: Int,
+    maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+): Boolean {
+    if (width <= 0 || height <= 0 || maxIntermediateBytes <= 0L) return true
+    return computeFullFrameRgbaBytes(width = width, height = height) > maxIntermediateBytes
+}
+
 internal fun computeAospDecodeSizeBytes(
     rawWidth: Int,
     rawHeight: Int,
@@ -827,8 +956,18 @@ internal fun computeImageDecoderTileParams(
     decoderSpaceRect: RawSensorRect,
     sampleSize: Int,
     maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+    rawContainerWidth: Int? = null,
+    rawContainerHeight: Int? = null,
 ): ImageDecoderTileParams? {
-    if (decoderWidth <= 0 || decoderHeight <= 0 || maxIntermediateBytes <= 0L) return null
+    if (exceedsImageDecoderFullFrameBudget(decoderWidth, decoderHeight, maxIntermediateBytes)) {
+        return null
+    }
+    if (rawContainerWidth != null &&
+        rawContainerHeight != null &&
+        exceedsImageDecoderFullFrameBudget(rawContainerWidth, rawContainerHeight, maxIntermediateBytes)
+    ) {
+        return null
+    }
     var effectiveSample = sampleSize.coerceAtLeast(1)
     while (effectiveSample <= MAX_IMAGE_DECODER_TILE_SAMPLE &&
         computeAospDecodeSizeBytes(decoderWidth, decoderHeight, effectiveSample) > maxIntermediateBytes
@@ -1086,6 +1225,8 @@ internal class ImageDecoderRegionDecodeSession(
     private val bitmapTransformer: (Bitmap, ExifOrientation) -> Bitmap = ::transformBitmapForOrientation,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
     private val maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+    private val capabilityResolver: (IsoBmffImageBrand, Int) -> PlatformIsoBmffDecoderCapability =
+        DefaultPlatformIsoBmffCapabilityCache::resolve,
 ) : RegionDecodeSession {
     private val closed = AtomicBoolean(false)
 
@@ -1094,6 +1235,23 @@ internal class ImageDecoderRegionDecodeSession(
 
     override fun decodeTile(plan: VisibleRegionTilePlan): Bitmap? {
         if (closed.get()) return null
+        if (exceedsImageDecoderFullFrameBudget(header.rawWidth, header.rawHeight, maxIntermediateBytes)) {
+            return null
+        }
+        val containerW = heifMeta?.rawWidth
+        val containerH = heifMeta?.rawHeight
+        if (containerW != null &&
+            containerH != null &&
+            exceedsImageDecoderFullFrameBudget(containerW, containerH, maxIntermediateBytes)
+        ) {
+            return null
+        }
+        val preResolvedCapability = if (heifMeta?.hasImir == true) {
+            val brand = heifMeta.containerBrand ?: IsoBmffImageBrand.HEIF
+            capabilityResolver(brand, sdkInt)
+        } else {
+            null
+        }
         var residual = header.orientation
         val decoded = runCatching {
             ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
@@ -1106,6 +1264,7 @@ internal class ImageDecoderRegionDecodeSession(
                     decoderReportedWidth = info.size.width,
                     decoderReportedHeight = info.size.height,
                     sdkInt = sdkInt,
+                    isoBmffCapability = preResolvedCapability,
                 )
                 residual = orientationPlan.residualOrientation
                 val decoderSpaceRect = mapDisplayRectToRawSensorRect(
@@ -1123,6 +1282,8 @@ internal class ImageDecoderRegionDecodeSession(
                     decoderSpaceRect = decoderSpaceRect,
                     sampleSize = plan.sampleSize,
                     maxIntermediateBytes = maxIntermediateBytes,
+                    rawContainerWidth = containerW,
+                    rawContainerHeight = containerH,
                 ) ?: throw TileDecodeSkippedException()
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setTargetSize(params.targetWidth, params.targetHeight)
@@ -1163,6 +1324,8 @@ internal class Api28ImageDecoderBackend(
     private val bitmapTransformer: (Bitmap, ExifOrientation) -> Bitmap = ::transformBitmapForOrientation,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
     private val maxTileIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+    private val capabilityResolver: (IsoBmffImageBrand, Int) -> PlatformIsoBmffDecoderCapability =
+        DefaultPlatformIsoBmffCapabilityCache::resolve,
 ) : PlatformImageDecoderBackend {
     private fun createSource(handle: OriginalHandle): ImageDecoder.Source? = runCatching {
         when (handle) {
@@ -1181,6 +1344,12 @@ internal class Api28ImageDecoderBackend(
     ): DecodedOriginalBase? = runCatching {
         val source = createSource(handle) ?: return@runCatching null
         val metadata = metadataReader(handle)
+        val preResolvedCapability = if (metadata.heifMeta?.hasImir == true) {
+            val brand = metadata.heifMeta.containerBrand ?: IsoBmffImageBrand.HEIF
+            capabilityResolver(brand, sdkInt)
+        } else {
+            null
+        }
         var decodedHeader: ImageHeaderInfo? = null
         val rawBitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -1194,6 +1363,7 @@ internal class Api28ImageDecoderBackend(
                 decoderReportedWidth = decoderW,
                 decoderReportedHeight = decoderH,
                 sdkInt = sdkInt,
+                isoBmffCapability = preResolvedCapability,
             )
             val residual = orientationPlan.residualOrientation
             decodedHeader = ImageHeaderInfo(
@@ -1226,8 +1396,19 @@ internal class Api28ImageDecoderBackend(
         handle: OriginalHandle,
         header: ImageHeaderInfo,
     ): RegionDecodeSession? = runCatching {
+        if (exceedsImageDecoderFullFrameBudget(header.rawWidth, header.rawHeight, maxTileIntermediateBytes)) {
+            return@runCatching null
+        }
         val source = createSource(handle) ?: return@runCatching null
         val metadata = metadataReader(handle)
+        val containerW = metadata.heifMeta?.rawWidth
+        val containerH = metadata.heifMeta?.rawHeight
+        if (containerW != null &&
+            containerH != null &&
+            exceedsImageDecoderFullFrameBudget(containerW, containerH, maxTileIntermediateBytes)
+        ) {
+            return@runCatching null
+        }
         ImageDecoderRegionDecodeSession(
             source = source,
             header = header,
@@ -1237,6 +1418,7 @@ internal class Api28ImageDecoderBackend(
             bitmapTransformer = bitmapTransformer,
             sdkInt = sdkInt,
             maxIntermediateBytes = maxTileIntermediateBytes,
+            capabilityResolver = capabilityResolver,
         )
     }.getOrNull()
 }
@@ -1303,10 +1485,12 @@ internal class AndroidOriginalImageDecoder(
         handle: OriginalHandle,
         knownHeader: ImageHeaderInfo? = null,
     ): RegionDecodeSession? = runCatching {
-        val preferImageDecoder = platformBackend != null && shouldUseImageDecoderForRegion(knownHeader?.mimeType)
-        if (preferImageDecoder) {
-            val resolvedHeader = knownHeader ?: readHeader(handle) ?: return@runCatching null
-            platformBackend!!.openImageDecoderRegionSession(handle, resolvedHeader)?.let { return@runCatching it }
+        val resolvedKnownHeader = knownHeader ?: readHeader(handle)
+        if (platformBackend != null &&
+            resolvedKnownHeader?.mimeType != null &&
+            shouldUseImageDecoderForRegion(resolvedKnownHeader.mimeType)
+        ) {
+            return@runCatching platformBackend.openImageDecoderRegionSession(handle, resolvedKnownHeader)
         }
         val rawHeader = if (knownHeader != null && !knownHeader.orientationApplied) {
             knownHeader
