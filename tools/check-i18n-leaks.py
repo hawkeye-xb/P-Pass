@@ -209,8 +209,10 @@ def lex_strip_comments(text: str, lang: str) -> tuple[str, list[bool]]:
                     depth = top[1] - 1
                     if depth == 0:
                         stack.pop()
-                    else:
-                        stack[-1] = ("interp_paren", depth)
+                        emit(ch, False)
+                        i += 1
+                        continue
+                    stack[-1] = ("interp_paren", depth)
                 emit(ch, True)
                 i += 1
                 continue
@@ -222,8 +224,10 @@ def lex_strip_comments(text: str, lang: str) -> tuple[str, list[bool]]:
                     depth = top[1] - 1
                     if depth == 0:
                         stack.pop()
-                    else:
-                        stack[-1] = ("interp_brace", depth)
+                        emit(ch, False)
+                        i += 1
+                        continue
+                    stack[-1] = ("interp_brace", depth)
                 emit(ch, True)
                 i += 1
                 continue
@@ -374,6 +378,25 @@ def decode_apple_strings_escapes(raw: str) -> str:
     return "".join(out)
 
 
+def read_strings_text(fp: Path) -> str:
+    """Decode Apple .strings files supporting UTF-16 (LE/BE BOM or BOM-less), UTF-8 BOM, and UTF-8."""
+    raw = fp.read_bytes()
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if b"\x00" in raw:
+        even_nuls = raw[0::2].count(0)
+        odd_nuls = raw[1::2].count(0)
+        if odd_nuls > even_nuls:
+            return raw.decode("utf-16-le", errors="replace")
+        if even_nuls > odd_nuls:
+            return raw.decode("utf-16-be", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
 def _line_number(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
@@ -495,7 +518,7 @@ def scan(root: Path) -> list[str]:
                 continue
             scanned_en_resources += 1
             rel_posix = fp.relative_to(root).as_posix()
-            cleaned, _ = lex_strip_comments(fp.read_text(encoding="utf-8", errors="replace"), "strings")
+            cleaned, _ = lex_strip_comments(read_strings_text(fp), "strings")
             last_end = 0
             for m in STRINGS_ENTRY_RE.finditer(cleaned):
                 residual = cleaned[last_end : m.start()]
@@ -571,9 +594,12 @@ def scan(root: Path) -> list[str]:
     return errors
 
 
-def _write(path: Path, text: str) -> None:
+def _write(path: Path, content: str | bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
 
 
 def _build_clean_fixture(root: Path) -> None:
@@ -600,10 +626,12 @@ struct CleanView {
     let url = "https://example.com" // 尾随中文注释
     let cal: Calendar = .current
     let tz: TimeZone = .current
-    func fmt(_ n: Int) -> String {
+    func fmt(_ count: Int) -> String {
         AppLog.log("调试日志中文")
+        AppLog.log("backup \\(count) 完成")
+        AppLog.log("nested \\(String(count)) 完成")
         assertionFailure("断言中文")
-        return n.formatted(.number.locale(L.currentLocale))
+        return count.formatted(.number.locale(L.currentLocale))
     }
 }
 """,
@@ -616,10 +644,12 @@ struct CleanView {
         """// 中文注释
 /* 块注释中文 */
 fun clean() {
+    val count = 1
     val u = "https://example.com" // 中文注释
     val q = '"'
     Log.i("Tag", "真实日志中文")
     PLog.i("Tag", "真实日志中文")
+    PLog.i("Tag", "backup ${count} 完成")
 }
 """,
     )
@@ -632,6 +662,10 @@ fun clean() {
         '/* 注释中文 */\n"ok" = "Save";\n"literal" = "Literal \\\\U4fdd";\n"language_zh" = "中文";\n',
     )
     _write(root / "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"ok" = "More";\n')
+    _write(
+        root / "apps/ios/PPass/Resources/en.lproj/Utf16Clean.strings",
+        b"\xff\xfe" + '"ok" = "Save";\n"language_zh" = "中文";\n'.encode("utf-16-le"),
+    )
     _write(
         root / "apps/ios/PPass/Resources/en.lproj/Localizable.stringsdict",
         '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>k</key><dict><key>one</key><string>%d item</string></dict></dict></plist>\n',
@@ -651,7 +685,7 @@ def self_test() -> int:
                 print(f"  {err}", file=sys.stderr)
             return 1
 
-        mutations: list[tuple[str, str, str, str]] = [
+        mutations: list[tuple[str, str, str | bytes, str]] = [
             # Rule 1 single-line
             ("ios default Bundle = .main", "apps/ios/PPass/Home/CleanView.swift", "func a(bundle: Bundle = .main) {}", "rule1:ios-locale-bypass"),
             ("ios call bundle: .main", "apps/ios/PPass/Home/CleanView.swift", 'let x = L.s("k", bundle: .main)', "rule1:ios-locale-bypass"),
@@ -696,6 +730,13 @@ def self_test() -> int:
             ),
             ("assets/i18n/en.json CJK", "assets/i18n/en.json", '{"err.bad": "错误"}\n', "rule3:en-resource"),
             ("desktop en.json full-width punct", "apps/desktop/src/i18n/en.json", '{"ui.bad": "Save（1）"}\n', "rule3:en-resource"),
+            # R2 fixes: Swift interpolated UI string vs AppLog & UTF-16/UTF-8 BOM .strings
+            ("ios Swift UI string with interpolation and CJK", "apps/ios/PPass/Home/CleanView.swift", 'let t = Text("backup \\(count) 完成")', "rule2:hardcoded-cjk"),
+            ("ios trailing CJK after interpolated AppLog", "apps/ios/PPass/Home/CleanView.swift", 'let t = { AppLog.log("backup \\(count) 完成"); return Text("泄漏") }', "rule2:hardcoded-cjk"),
+            ("ios en.lproj UTF-16LE BOM \\U escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xff\xfe" + '"bad" = "\\U4e2d\\U6587";\n'.encode("utf-16-le"), "rule3:en-resource"),
+            ("ios en.lproj UTF-16BE BOM \\U escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xfe\xff" + '"bad" = "\\U4e2d\\U6587";\n'.encode("utf-16-be"), "rule3:en-resource"),
+            ("ios en.lproj UTF-16LE BOM direct Han", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xff\xfe" + '"bad" = "保存";\n'.encode("utf-16-le"), "rule3:en-resource"),
+            ("ios en.lproj UTF-8 BOM \\U escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xef\xbb\xbf" + '"bad" = "\\U4e2d\\U6587";\n'.encode("utf-8"), "rule3:en-resource"),
         ]
 
         for label, rel_path, content, expected_tag in mutations:
