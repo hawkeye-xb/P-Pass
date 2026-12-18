@@ -575,6 +575,88 @@ final class LocalSourceFirstTests: XCTestCase {
         XCTAssertEqual(loads, 3, "invalidate 后立即重读")
     }
 
+    func test_recordOrderConfirmed_hot_update_preserves_archivedAt_matching_cold_read() throws {
+        let storeDir = tempDir.appendingPathComponent("hot-archived-\(UUID().uuidString)", isDirectory: true)
+        let store = try SQLiteOrderStore(directory: storeDir, logger: LogCapture())
+        defer { store.close() }
+
+        let coldOrder = try store.insert(
+            NewOrder(
+                mediaId: photoMediaId,
+                sourceVersion: photoVersion,
+                bucketId: "camera",
+                contentHash: photoHash,
+                state: .transferring,
+                pairingId: "pair-1"
+            )
+        )
+        XCTAssertTrue(try store.transition(coldOrder.id, expected: [.transferring], to: .confirmed))
+        let persistedCold = try XCTUnwrap(store.get(coldOrder.id))
+        XCTAssertGreaterThan(persistedCold.updatedAtMs, 0)
+
+        var loads = 0
+        let originals = LocalFirstOriginals(
+            reader: FakeLocalReader(),
+            loadIndex: {
+                loads += 1
+                return LocalSourceIndex.read(from: store)
+            },
+            orderStore: store
+        )
+
+        // 先执行一次冷读，确保已有索引已装载
+        let coldMeta = originals.assetMetadata(hash: photoHash)
+        XCTAssertEqual(loads, 1)
+        XCTAssertEqual(
+            coldMeta.archivedAt,
+            Date(timeIntervalSince1970: Double(persistedCold.updatedAtMs) / 1000.0)
+        )
+
+        // 1) 在线增量确认写入显式 confirmedAtMs：无需重扫数据库，热数据archivedAt与冷读一致
+        let hotHash = String(repeating: "e", count: 64)
+        let hotMediaId = "HOT-CONFIRMED-001/L0/001"
+        let explicitArchivedAtMs: Int64 = 1_733_819_400_000
+        originals.recordOrderConfirmed(
+            hash: hotHash,
+            mediaId: hotMediaId,
+            sourceVersion: "v-hot",
+            orderId: 9001,
+            archivedAtMs: explicitArchivedAtMs
+        )
+        XCTAssertEqual(loads, 1, "在线热更新不应触发全量重扫")
+        XCTAssertEqual(originals.currentIndex().archivedAtMs(hotHash), explicitArchivedAtMs)
+        XCTAssertEqual(
+            originals.assetMetadata(hash: hotHash).archivedAt,
+            Date(timeIntervalSince1970: Double(explicitArchivedAtMs) / 1000.0)
+        )
+
+        // 2) 未传 archivedAtMs 时若库内订单存在：自动回退读取该订单确认时间戳，与冷读保持一致
+        let hotRow = try store.insert(
+            NewOrder(
+                mediaId: "HOT-CONFIRMED-002/L0/001",
+                sourceVersion: "v-hot-2",
+                bucketId: "camera",
+                contentHash: videoHash,
+                state: .transferring,
+                pairingId: "pair-1"
+            )
+        )
+        XCTAssertTrue(try store.transition(hotRow.id, expected: [.transferring], to: .confirmed))
+        let persistedHot = try XCTUnwrap(store.get(hotRow.id))
+        originals.recordOrderConfirmed(
+            hash: videoHash,
+            mediaId: hotRow.mediaId,
+            sourceVersion: hotRow.sourceVersion,
+            orderId: hotRow.id
+        )
+        XCTAssertEqual(loads, 1)
+        XCTAssertEqual(originals.currentIndex().archivedAtMs(videoHash), persistedHot.updatedAtMs)
+        XCTAssertEqual(
+            originals.assetMetadata(hash: videoHash).archivedAt,
+            Date(timeIntervalSince1970: Double(persistedHot.updatedAtMs) / 1000.0)
+        )
+    }
+
     // MARK: ④ 取消后快速退出 / 拷贝途中改写必须拒绝
 
     /// 网格快速滚走：本机缩略图读取因取消返回 nil 时，不再发远端 `thumb.get`（对齐 `original`）。

@@ -25,10 +25,14 @@ private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unc
     private let lock = NSLock()
     private let fileURL: URL
     private var _viewOriginalCalls = 0
+    private var _preparePageCalls = 0
     private var _cancelledCount = 0
     private var _leaseReleaseCount = 0
     private var suspendGate = false
     private var startedCont: AsyncStream<Void>.Continuation?
+    private var releaseCont: AsyncStream<Void>.Continuation?
+    private var releaseStream: AsyncStream<Void>?
+    private var observers: [UUID: @Sendable (Set<String>) -> Void] = [:]
     var viewOriginalStarted: AsyncStream<Void>?
 
     init(fileURL: URL) {
@@ -36,16 +40,30 @@ private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unc
     }
 
     var viewOriginalCalls: Int { lock.withLock { _viewOriginalCalls } }
+    var preparePageCalls: Int { lock.withLock { _preparePageCalls } }
     var cancelledCount: Int { lock.withLock { _cancelledCount } }
     var leaseReleaseCount: Int { lock.withLock { _leaseReleaseCount } }
 
     func armSuspendingNextViewOriginal() {
-        var cont: AsyncStream<Void>.Continuation!
-        let stream = AsyncStream<Void> { cont = $0 }
+        var started: AsyncStream<Void>.Continuation!
+        let stream = AsyncStream<Void> { started = $0 }
+        var released: AsyncStream<Void>.Continuation!
+        let rStream = AsyncStream<Void> { released = $0 }
         lock.withLock {
             suspendGate = true
-            startedCont = cont
+            startedCont = started
             viewOriginalStarted = stream
+            releaseCont = released
+            releaseStream = rStream
+        }
+    }
+
+    func releaseSuspendedViewOriginal() {
+        lock.withLock {
+            suspendGate = false
+            releaseCont?.yield()
+            releaseCont?.finish()
+            releaseCont = nil
         }
     }
 
@@ -54,6 +72,16 @@ private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unc
             suspendGate = false
             startedCont?.finish()
             startedCont = nil
+            releaseCont?.finish()
+            releaseCont = nil
+            releaseStream = nil
+        }
+    }
+
+    func emitObservedChange(_ hashes: Set<String>) {
+        let list = lock.withLock { Array(observers.values) }
+        for handler in list {
+            handler(hashes)
         }
     }
 
@@ -70,7 +98,8 @@ private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unc
     }
 
     func preparePage(for item: TimelineItem) async -> (PageAssetState, OriginalAssetLease?) {
-        (initialState(for: item), nil)
+        lock.withLock { _preparePageCalls += 1 }
+        return (initialState(for: item), nil)
     }
 
     func existingLocalOriginal(for item: TimelineItem) async -> OriginalAssetLease? { nil }
@@ -81,23 +110,27 @@ private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unc
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> OriginalAssetLease {
         guard isOnline else { throw OriginalAssetFailure.computerOffline }
-        let (shouldSuspend, started) = lock.withLock { () -> (Bool, AsyncStream<Void>.Continuation?) in
+        let (shouldSuspend, started, rStream) = lock.withLock {
+            () -> (Bool, AsyncStream<Void>.Continuation?, AsyncStream<Void>?) in
             _viewOriginalCalls += 1
-            return (suspendGate, startedCont)
+            return (suspendGate, startedCont, releaseStream)
         }
         progress(0.25)
         if shouldSuspend {
             started?.yield()
             started?.finish()
             try await withTaskCancellationHandler {
-                for _ in 0..<100 {
-                    try Task.checkCancellation()
-                    try await Task.sleep(nanoseconds: 20_000_000)
+                if let rStream {
+                    for await _ in rStream { break }
                 }
-                throw OriginalAssetFailure.originalUnavailable
+                try Task.checkCancellation()
+                if lock.withLock({ suspendGate }) {
+                    throw OriginalAssetFailure.originalUnavailable
+                }
             } onCancel: {
                 self.lock.withLock {
                     self._cancelledCount += 1
+                    self.releaseCont?.finish()
                 }
             }
         }
@@ -124,9 +157,48 @@ private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unc
     func prepareBatchShare(items _: [TimelineItem], isOnline _: Bool, maxConcurrency _: Int, onProgress _: @escaping @Sendable (Int, Int) -> Void) async throws -> BatchSharePreparedPayload {
         throw OriginalAssetFailure.originalUnavailable
     }
-    @discardableResult func observeStateChanges(_: @escaping @Sendable (Set<String>) -> Void) -> UUID { UUID() }
-    func removeStateObserver(_: UUID) {}
+    @discardableResult func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID {
+        let token = UUID()
+        lock.withLock { observers[token] = handler }
+        return token
+    }
+    func removeStateObserver(_ token: UUID) {
+        _ = lock.withLock { observers.removeValue(forKey: token) }
+    }
     func cancelAllForDisconnect() {}
+}
+
+private final class StubDockTimeline: TimelineSource {
+    private let base = FakeTimeline(scenario: .normal)
+    private let storageKinds: [String: LocalAssetStorageKind]
+
+    init(storageKinds: [String: LocalAssetStorageKind]) {
+        self.storageKinds = storageKinds
+    }
+
+    func page(cursor: String?, reason: TimelinePageReason) async throws -> PPass.TimelinePage {
+        try await base.page(cursor: cursor, reason: reason)
+    }
+
+    func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage {
+        try await base.thumbnail(item, large: large)
+    }
+
+    func cachedOriginal(_ item: TimelineItem) -> URL? {
+        base.cachedOriginal(item)
+    }
+
+    func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL {
+        try await base.original(item, progress: progress)
+    }
+
+    func hasLocalOriginal(hash: String) -> Bool {
+        localStorageKind(hash: hash) != .computerOnly
+    }
+
+    func localStorageKind(hash: String) -> LocalAssetStorageKind {
+        storageKinds[hash.lowercased()] ?? .computerOnly
+    }
 }
 
 /// `#2424` 布局 C（单层居中毛玻璃浮岛胶囊、贴底居中元信息、顶栏时间、照片详情 Sheet、
@@ -797,7 +869,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         var frames: [String: CGRect] = [:]
         let viewer = MediaViewer(
             session: ViewerSession(items: [item], start: 0),
-            timeline: FakeTimeline(scenario: .normal),
+            timeline: StubDockTimeline(storageKinds: [localHash.lowercased(): .systemGallery]),
             media: FakeMediaLibrary(scenario: .normal),
             safeCleanup: NoopSafeCleanupService(),
             cleanupProjection: projection,
@@ -1175,7 +1247,6 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         )
         let resolvedFolderKind = ViewerPresentationProjection.resolveLocalStorageKind(
             pageState: folderPhotoState,
-            eligibility: folderIneligible,
             indexedStorageKind: .authorizedFolder
         )
         XCTAssertEqual(resolvedFolderKind, .authorizedFolder)
@@ -1220,7 +1291,6 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         // 文件夹视频（pageState 保持 .preview1440）：依赖 indexedStorageKind 也不误报仅电脑端
         let folderVideoKind = ViewerPresentationProjection.resolveLocalStorageKind(
             pageState: previewState,
-            eligibility: folderIneligible,
             indexedStorageKind: .authorizedFolder
         )
         XCTAssertEqual(folderVideoKind, .authorizedFolder)
@@ -1684,5 +1754,188 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         XCTAssertNotNil(galleryMeta.archivedAt)
 
         XCTAssertEqual(originals.assetMetadata(hash: remoteHash), .none)
+    }
+
+    // MARK: - 12. R2 阻断反证：加载中观察保护 / 被打断程序翻页同步 / 仅数据端口定位置
+
+    func test_observer_refresh_same_generation_does_not_overwrite_active_loading() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("viewer-obs-guard-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("orig.jpg")
+        try XCTUnwrap(Self.makeSolidTestImage().jpegData(compressionQuality: 0.9)).write(to: fileURL)
+
+        let coord = BlockingOriginalCoordinator(fileURL: fileURL)
+        let item = makeItem(id: remoteHash, bytes: 4_200_000)
+        let model = ViewerPageAssetModel(item: item, originals: coord, decodeImage: { _, _ in Self.makeSolidTestImage() })
+        await model.activate(maxDisplayPixelSize: 2048)
+        XCTAssertEqual(model.state.loadPhase, .idle)
+
+        coord.armSuspendingNextViewOriginal()
+        var toasts: [String] = []
+        let loadTask = ViewerPageAssetModel.handleOriginalButtonTap(
+            assetModel: model,
+            isOnline: true,
+            maxDisplayPixelSize: 2048,
+            onShowToast: { toasts.append($0) }
+        )
+        if let startedStream = coord.viewOriginalStarted {
+            for await _ in startedStream { break }
+        }
+        XCTAssertTrue(model.state.isLoadingOriginal)
+
+        // 加载在途触发同代状态观察刷新：绝不能把 .loading 覆写回 .idle
+        let prepareCountBefore = coord.preparePageCalls
+        coord.emitObservedChange([remoteHash])
+        await model.handleObservedChange()
+        XCTAssertEqual(coord.preparePageCalls, prepareCountBefore, "主动加载独占期间不应执行被动观察刷新")
+        XCTAssertTrue(model.state.isLoadingOriginal, "主动原图加载期间，同代观察刷新绝不能覆写 .loading 状态")
+
+        coord.releaseSuspendedViewOriginal()
+        await loadTask?.value
+        XCTAssertTrue(model.state.isShowingOriginal)
+        XCTAssertNotNil(model.hdImage)
+        XCTAssertEqual(toasts, [L.s("ios_viewer_original_loaded_toast")])
+    }
+
+    func test_interrupted_programmatic_paging_keeps_token_and_reconciles_displayed_page() throws {
+        let state = ViewerState(index: 0, isOnline: true)
+        let pager = PageViewer(count: 3, state: state) { idx in
+            AnyView(Color.clear.accessibilityIdentifier("pager-item-\(idx)"))
+        }
+        let coordinator = pager.makeCoordinator()
+        let vc = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        vc.dataSource = coordinator
+        vc.delegate = coordinator
+        vc.setViewControllers([coordinator.controller(0)], direction: .forward, animated: false)
+
+        var setCalls = 0
+        var pendingCompletion: ((Bool) -> Void)?
+        coordinator.performSetViewControllers = { pageVC, controllers, direction, _, completion in
+            setCalls += 1
+            // 模拟 UIKit 在动画完成前已把目标页暂时放到 viewControllers，但动画完成回调尚未触发
+            pageVC.setViewControllers(controllers, direction: direction, animated: false)
+            pendingCompletion = completion
+        }
+
+        // 1) 启动程序翻页到 index = 1，模拟动画完成前收到 updateUIViewController 再同步：必须保住 activeProgrammaticToken
+        state.index = 1
+        coordinator.syncProgrammaticPageIfNeeded(on: vc)
+        XCTAssertEqual(setCalls, 1)
+        let token1 = try XCTUnwrap(coordinator.activeProgrammaticToken)
+
+        coordinator.syncProgrammaticPageIfNeeded(on: vc)
+        XCTAssertEqual(
+            coordinator.activeProgrammaticToken,
+            token1,
+            "UIKit setViewControllers 完成回调触达前绝不能提前清空 activeProgrammaticToken"
+        )
+        XCTAssertEqual(setCalls, 1)
+
+        // 2) 动画被打断（finished == false），UIKit 停回第 0 页，而目标仍为 1：必须释放令牌并按实际显示页将 state.index 核对回 0
+        vc.setViewControllers([coordinator.controller(0)], direction: .reverse, animated: false)
+        pendingCompletion?(false)
+        XCTAssertNil(coordinator.activeProgrammaticToken)
+        XCTAssertEqual(state.index, 0, "动画被打断且目标看似未变时，仍须按当前实际显示页同步恢复 state.index")
+        XCTAssertEqual(setCalls, 1)
+
+        // 3) 再次程序翻页到 1，并在动画在途时目标被改为 2，随后动画被打断并停在 0：也必须同步回实际显示页 0
+        pendingCompletion = nil
+        state.index = 1
+        coordinator.syncProgrammaticPageIfNeeded(on: vc)
+        XCTAssertEqual(setCalls, 2)
+        XCTAssertNotNil(coordinator.activeProgrammaticToken)
+        state.index = 2
+        vc.setViewControllers([coordinator.controller(0)], direction: .reverse, animated: false)
+        pendingCompletion?(false)
+        XCTAssertNil(coordinator.activeProgrammaticToken)
+        XCTAssertEqual(state.index, 0, "无论目标是否变更，动画未完成都必须按当前实际显示的 VC 同步状态")
+    }
+
+    func test_storage_kind_port_driven_and_authorized_folder_preview_hides_remote_original() throws {
+        let localEligible = makeEligibility(hash: remoteHash, isEligible: true, bytes: 4_200_000)
+        let folderIneligible = makeEligibility(hash: folderHash, isEligible: false, bytes: 0, ineligibleReason: .folderSource)
+        let previewState = PageAssetState(
+            hash: folderHash,
+            inSystemGallery: false,
+            displaySource: .preview1440,
+            loadPhase: .idle,
+            localFileURL: nil,
+            declaredBytes: 4_200_000,
+            isVideo: false
+        )
+
+        // 1) 存储位置只由数据端口决定，绝不用清理资格反推
+        XCTAssertEqual(
+            ViewerPresentationProjection.resolveLocalStorageKind(
+                pageState: previewState,
+                indexedStorageKind: .computerOnly
+            ),
+            .computerOnly
+        )
+        XCTAssertEqual(
+            ViewerPresentationProjection.dockSecondaryAction(
+                onLocalDevice: false,
+                eligibility: localEligible,
+                hasSafeCleanup: true,
+                hasOriginalsCoordinator: true,
+                pageState: previewState,
+                isOnline: true
+            ),
+            .loadOriginal(
+                label: L.f("ios_viewer_dock_original_size", ViewerPresentationProjection.formatBytes(4_200_000)),
+                isLoading: false,
+                progressPercent: nil,
+                isOfflineDimmed: false
+            ),
+            "无本机数据端口依据时，仅传 eligibility.isEligible 绝不得反推出「移除本机」"
+        )
+
+        // 2) 授权本地目录处于 .preview1440 时，严格禁止显示「下载电脑原图」动作与按钮
+        let folderKind = ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: previewState,
+            indexedStorageKind: .authorizedFolder
+        )
+        XCTAssertEqual(folderKind, .authorizedFolder)
+        XCTAssertEqual(
+            ViewerPresentationProjection.dockSecondaryAction(
+                onLocalDevice: true,
+                eligibility: folderIneligible,
+                hasSafeCleanup: true,
+                hasOriginalsCoordinator: true,
+                pageState: previewState,
+                isOnline: true,
+                storageKind: folderKind
+            ),
+            .none,
+            "授权本地文件夹照片即便处于 preview1440 也不得显示远端下载原图按钮"
+        )
+        XCTAssertFalse(
+            ViewerPresentationProjection.showsCompactOriginalButton(
+                hasOriginalsCoordinator: true,
+                pageState: previewState,
+                storageKind: .authorizedFolder
+            )
+        )
+
+        let item = makeItem(id: folderHash, bytes: 4_200_000)
+        let dock = ViewerBottomInfoBar(
+            item: item,
+            onLocalDevice: true,
+            releasableBytes: 0,
+            hasOriginalsCoordinator: true,
+            pageState: previewState,
+            isOnline: true,
+            hasSafeCleanup: true,
+            eligibility: folderIneligible,
+            storageKind: .authorizedFolder,
+            onRequestOriginal: {}
+        )
+        var buttonLabels: [Any] = []
+        Self.collectButtonLabels(in: dock.body, results: &buttonLabels)
+        XCTAssertEqual(buttonLabels.count, 1, "授权文件夹 1440 预览态浮岛必须保持单按钮「详情」")
+        let texts = Self.extractRenderedSwiftUITexts(in: dock.body)
+        XCTAssertTrue(texts.contains(L.s("ios_viewer_dock_info")))
+        XCTAssertFalse(texts.contains(L.s("ios_viewer_dock_original_plain")))
     }
 }

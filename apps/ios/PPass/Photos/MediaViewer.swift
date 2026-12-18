@@ -111,7 +111,6 @@ struct MediaViewer: View {
             : timeline.localStorageKind(hash: current.id)
         return ViewerPresentationProjection.resolveLocalStorageKind(
             pageState: currentPageState,
-            eligibility: currentEligibility,
             indexedStorageKind: indexed
         )
     }
@@ -1106,6 +1105,7 @@ final class ViewerPageAssetModel: ObservableObject {
     private var activeLease: OriginalAssetLease?
     private var loadTask: Task<Void, Never>?
     private var loadGeneration: UInt64 = 0
+    private var activeRequestGeneration: UInt64?
     private var isActive = false
     private var lastDisplayMaxPx = 2560
 
@@ -1155,6 +1155,7 @@ final class ViewerPageAssetModel: ObservableObject {
     func deactivate() {
         isActive = false
         loadGeneration &+= 1
+        activeRequestGeneration = nil
         loadTask?.cancel()
         loadTask = nil
         hdImage = nil
@@ -1165,6 +1166,7 @@ final class ViewerPageAssetModel: ObservableObject {
     /// 取消正在进行的按需原图加载并恢复到可再次点按下载态（不影响已就绪原图展示）。
     func cancelViewOriginal() {
         loadGeneration &+= 1
+        activeRequestGeneration = nil
         loadTask?.cancel()
         loadTask = nil
         lastError = nil
@@ -1193,6 +1195,7 @@ final class ViewerPageAssetModel: ObservableObject {
         loadTask?.cancel()
         loadGeneration &+= 1
         let generation = loadGeneration
+        activeRequestGeneration = generation
         state = PageAssetState(
             hash: state.hash,
             inSystemGallery: state.inSystemGallery,
@@ -1208,6 +1211,9 @@ final class ViewerPageAssetModel: ObservableObject {
             defer {
                 if self.loadGeneration == generation {
                     self.loadTask = nil
+                }
+                if self.activeRequestGeneration == generation {
+                    self.activeRequestGeneration = nil
                 }
             }
             do {
@@ -1241,7 +1247,10 @@ final class ViewerPageAssetModel: ObservableObject {
                     return
                 }
                 guard let decoded else {
+                    let failedOrigin = lease.origin
                     lease.release()
+                    self.replaceLease(nil)
+                    originals.discardCachedOriginal(forHash: self.item.id, origin: failedOrigin)
                     self.hdImage = nil
                     self.lastError = OriginalAssetFailure.invalidContent.userMessage(forSave: false)
                     self.state = PageAssetState(
@@ -1343,7 +1352,8 @@ final class ViewerPageAssetModel: ObservableObject {
         }
     }
 
-    private func handleObservedChange() async {
+    func handleObservedChange() async {
+        guard activeRequestGeneration == nil else { return }
         guard isActive else {
             if let originals {
                 state = originals.initialState(for: item)
@@ -1354,10 +1364,10 @@ final class ViewerPageAssetModel: ObservableObject {
     }
 
     private func refreshFromCoordinator(maxDisplayPixelSize: Int) async {
-        guard let originals else { return }
+        guard let originals, activeRequestGeneration == nil else { return }
         let generation = loadGeneration
         let (preparedState, newLease) = await originals.preparePage(for: item)
-        guard isActive, !Task.isCancelled, loadGeneration == generation else {
+        guard isActive, !Task.isCancelled, loadGeneration == generation, activeRequestGeneration == nil else {
             newLease?.release()
             return
         }
@@ -1366,13 +1376,17 @@ final class ViewerPageAssetModel: ObservableObject {
             let decoded = await Task.detached(priority: .userInitiated) {
                 decoder(fileURL, maxDisplayPixelSize)
             }.value
-            guard isActive, !Task.isCancelled, loadGeneration == generation else {
+            guard isActive, !Task.isCancelled, loadGeneration == generation, activeRequestGeneration == nil else {
                 newLease?.release()
                 return
             }
             guard let decoded else {
+                let failedOrigin = newLease?.origin
                 newLease?.release()
                 replaceLease(nil)
+                if let failedOrigin {
+                    originals.discardCachedOriginal(forHash: item.id, origin: failedOrigin)
+                }
                 hdImage = nil
                 lastError = OriginalAssetFailure.invalidContent.userMessage(forSave: false)
                 state = PageAssetState(
@@ -2976,6 +2990,18 @@ final class ViewerState: ObservableObject {
         finishUserTransition(completed: true, landedIndex: nextIndex, count: max(nextIndex + 1, index + 1))
     }
 
+    /// 当程序翻页动画被打断（`finished == false`）时，以当前实际显示的页码核对并同步状态（保持 `chromeVisible` 不变）。
+    func reconcileDisplayedIndex(_ displayedIndex: Int, count: Int) {
+        guard count > 0 else { return }
+        let safeIndex = min(max(displayedIndex, 0), count - 1)
+        guard index != safeIndex else { return }
+        navigationGeneration &+= 1
+        zoomed = false
+        activeLivePhase = .still
+        setActiveVideoPlaying(false)
+        index = safeIndex
+    }
+
     /// 计算移除当前项后的顺向自动翻页目标：
     /// 列表仅剩 1 张返回 nil 停原地；触达首/尾边界时向反方向退 1 张；其余沿当前 `browseDirection` 滑向下一张。
     static func nextIndexAfterRemoval(
@@ -3155,6 +3181,15 @@ struct PageViewer: UIViewControllerRepresentable {
         private var nextProgrammaticToken: UInt64 = 0
         var activeProgrammaticToken: UInt64?
         var activeProgrammaticTarget: Int?
+        var performSetViewControllers: (
+            UIPageViewController,
+            [UIViewController],
+            UIPageViewController.NavigationDirection,
+            Bool,
+            @escaping (Bool) -> Void
+        ) -> Void = { vc, controllers, direction, animated, completion in
+            vc.setViewControllers(controllers, direction: direction, animated: animated, completion: completion)
+        }
         /// 页控制器按序号复用：每次滑动都新建会丢掉页内状态（视频进度 / 缩放），表现为「滑回来又从头加载」。
         private var hosts: [Int: IndexedHost] = [:]
         init(_ parent: PageViewer) { self.parent = parent }
@@ -3174,14 +3209,12 @@ struct PageViewer: UIViewControllerRepresentable {
 
         func syncProgrammaticPageIfNeeded(on vc: UIPageViewController) {
             guard parent.count > 0, !parent.state.isUserTransitioning else { return }
+            guard activeProgrammaticToken == nil else { return }
             let targetIndex = min(max(parent.state.index, 0), parent.count - 1)
             let currentDisplayed = (vc.viewControllers?.first as? IndexedHost)?.pageIndex
             if currentDisplayed == targetIndex {
-                activeProgrammaticToken = nil
-                activeProgrammaticTarget = nil
                 return
             }
-            guard activeProgrammaticToken == nil else { return }
             nextProgrammaticToken &+= 1
             let token = nextProgrammaticToken
             activeProgrammaticToken = token
@@ -3190,15 +3223,40 @@ struct PageViewer: UIViewControllerRepresentable {
                 (currentDisplayed ?? targetIndex) <= targetIndex ? .forward : .reverse
             let nextVC = controller(targetIndex)
             let shouldAnimate = vc.view.window != nil
-            vc.setViewControllers([nextVC], direction: direction, animated: shouldAnimate) { [weak self, weak vc] finished in
-                guard let self, self.activeProgrammaticToken == token else { return }
-                self.activeProgrammaticToken = nil
-                self.activeProgrammaticTarget = nil
-                let settledIndex = min(max(self.parent.state.index, 0), max(self.parent.count - 1, 0))
-                self.trim(around: settledIndex)
-                if let vc, finished || settledIndex != targetIndex {
-                    self.syncProgrammaticPageIfNeeded(on: vc)
+            performSetViewControllers(vc, [nextVC], direction, shouldAnimate) { [weak self, weak vc] finished in
+                guard let self, let vc else { return }
+                self.handleProgrammaticTransitionCompletion(token: token, finished: finished, on: vc)
+            }
+        }
+
+        func handleProgrammaticTransitionCompletion(
+            token: UInt64,
+            finished: Bool,
+            on vc: UIPageViewController
+        ) {
+            guard activeProgrammaticToken == token else { return }
+            activeProgrammaticToken = nil
+            activeProgrammaticTarget = nil
+            guard parent.count > 0 else { return }
+            let desiredIndex = min(max(parent.state.index, 0), parent.count - 1)
+            let displayedIndex = (vc.viewControllers?.first as? IndexedHost)?.pageIndex
+            if finished {
+                let anchor = displayedIndex ?? desiredIndex
+                trim(around: anchor)
+                if desiredIndex != displayedIndex {
+                    syncProgrammaticPageIfNeeded(on: vc)
                 }
+                return
+            }
+            if let displayedIndex {
+                let clampedDisplayed = min(max(displayedIndex, 0), parent.count - 1)
+                if parent.state.index != clampedDisplayed {
+                    parent.state.reconcileDisplayedIndex(clampedDisplayed, count: parent.count)
+                }
+                trim(around: clampedDisplayed)
+            } else {
+                trim(around: desiredIndex)
+                syncProgrammaticPageIfNeeded(on: vc)
             }
         }
 

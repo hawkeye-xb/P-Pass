@@ -76,7 +76,6 @@ struct ViewerBottomInfoBar: View {
     var body: some View {
         let resolvedStorageKind = storageKind ?? ViewerPresentationProjection.resolveLocalStorageKind(
             pageState: pageState,
-            eligibility: eligibility,
             indexedStorageKind: onLocalDevice ? .systemGallery : .computerOnly
         )
         let infoLine = ViewerPresentationProjection.bottomInfoText(

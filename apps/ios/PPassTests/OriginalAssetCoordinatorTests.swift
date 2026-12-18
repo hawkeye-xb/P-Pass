@@ -2592,6 +2592,59 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
 
         XCTAssertTrue(pageVC?.viewControllers?.first === initialHostedPageVC, "重连更新连接状态时不得销毁并重建已缓存的宿主页实例")
     }
+
+    @MainActor
+    func test_corrupt_bucket4_cache_evicted_on_decode_failure_and_retry_fetches_clean_original() async throws {
+        let dir = try Self.makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let h = try makeHarness(at: dir)
+
+        let validBytes = try Self.makeJpegData(width: 64, height: 48)
+        let hash = try FfiHasher().blake3Hex(of: validBytes)
+        let corruptBytes = Data(repeating: 0x00, count: validBytes.count)
+        let key = "\(hash).jpg"
+        let item = TimelineItem(
+            id: hash,
+            takenAt: Date(),
+            isVideo: false,
+            width: 64,
+            height: 48,
+            bytes: Int64(validBytes.count),
+            isMine: false
+        )
+        h.remote.setBehavior(hash: hash, MockRemoteBlobPort.Behavior(data: validBytes))
+
+        // 1) 冷打开页时遇到磁盘同尺寸坏缓存：解码失败必须释租约并清除磁盘坏文件
+        XCTAssertTrue(h.cache.write(bucket: .originals, key: key, data: corruptBytes))
+        let pageModel = ViewerPageAssetModel(item: item, originals: h.coordinator)
+        await pageModel.activate(maxDisplayPixelSize: 1200)
+        XCTAssertNil(pageModel.hdImage)
+        XCTAssertEqual(pageModel.state.displaySource, .preview1440)
+        XCTAssertEqual(pageModel.state.loadPhase, .failed(.invalidContent))
+        XCTAssertFalse(h.cache.contains(bucket: .originals, key: key), "冷打开遇坏缓存解码失败时必须清除磁盘坏文件")
+        XCTAssertFalse(h.cache.isProtected(key: key))
+
+        // 2) 主动加载遇到磁盘同尺寸坏缓存：解码失败必须释放保护并删除坏文件，重试才能真正走远端重拉
+        XCTAssertTrue(h.cache.write(bucket: .originals, key: key, data: corruptBytes))
+        let failedAttempt = await pageModel.requestViewOriginal(isOnline: true, maxDisplayPixelSize: 1200)
+        XCTAssertTrue(failedAttempt)
+        XCTAssertEqual(h.remote.downloadCount(for: hash), 0, "首次请求命中了磁盘同尺寸坏缓存")
+        XCTAssertNil(pageModel.hdImage)
+        XCTAssertEqual(pageModel.state.displaySource, .preview1440)
+        XCTAssertEqual(pageModel.state.loadPhase, .failed(.invalidContent))
+        XCTAssertTrue(pageModel.state.showsViewOriginalButton)
+        XCTAssertFalse(h.cache.contains(bucket: .originals, key: key), "解码失败后必须立即删除桶 4 坏文件，绝不能仅放租约留在磁盘")
+        XCTAssertFalse(h.cache.isProtected(key: key))
+
+        // 3) 再次点按重试：必须绕过已清除的坏缓存并向远端重新拉取完整原图，最终解码成功
+        let retryAttempt = await pageModel.requestViewOriginal(isOnline: true, maxDisplayPixelSize: 1200)
+        XCTAssertTrue(retryAttempt)
+        XCTAssertEqual(h.remote.downloadCount(for: hash), 1, "重试必须向远端重新拉取，而不能复用磁盘坏文件")
+        XCTAssertEqual(pageModel.state.displaySource, .original(.cacheBucket4))
+        XCTAssertEqual(pageModel.state.loadPhase, .ready(.cacheBucket4))
+        XCTAssertNotNil(pageModel.hdImage)
+        XCTAssertNil(pageModel.lastError)
+    }
 }
 
 private extension UIView {

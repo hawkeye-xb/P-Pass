@@ -1179,6 +1179,21 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         _ = stateLock.withLock { observers.removeValue(forKey: token) }
     }
 
+    /// 视图端解码失败时主动清除对应的坏磁盘缓存（释放租约后调用），避免下次重试复用同尺寸坏文件。
+    func discardCachedOriginal(forHash hash: String, origin: OriginalFileOrigin) {
+        let normalized = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else { return }
+        switch origin {
+        case .cacheBucket4:
+            _ = cache.removeEntries(bucket: .originals, matchingPrefix: "\(normalized).", respectProtection: true)
+        case .sessionBypass:
+            let slot = stateLock.withLock { sessionSlots.removeValue(forKey: normalized) }
+            slot?.invalidateIfUnused()
+        case .localLibrary, .localFolder:
+            break
+        }
+    }
+
     // MARK: - 内部核心流程
 
     private func obtainStaticOriginalLease(

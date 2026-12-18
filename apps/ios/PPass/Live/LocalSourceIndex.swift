@@ -546,16 +546,25 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
     }
 
-    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?) {
+    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?, archivedAtMs: Int64? = nil) {
         let key = hash.lowercased()
         guard !key.isEmpty, !mediaId.isEmpty, !sourceVersion.isEmpty else { return }
+        let effectiveArchivedAtMs: Int64? = {
+            if let archivedAtMs, archivedAtMs > 0 { return archivedAtMs }
+            if let orderId, let order = try? orderStore?.get(orderId) {
+                let ms = order.updatedAtMs > 0 ? order.updatedAtMs : order.createdAtMs
+                if ms > 0 { return ms }
+            }
+            return nil
+        }()
         let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
             lock.withLock {
                 ensureLoadedUnlocked()
                 backedUpIndex = backedUpIndex.inserting(
                     hash: key,
                     original: LocalOriginal(mediaId: mediaId, sourceVersion: sourceVersion),
-                    orderId: orderId
+                    orderId: orderId,
+                    archivedAtMs: effectiveArchivedAtMs
                 )
                 return Array(observers.values)
             }

@@ -110,7 +110,6 @@ enum ViewerPresentationProjection {
 
     static func resolveLocalStorageKind(
         pageState: PageAssetState,
-        eligibility: SafeCleanupAssetEligibility,
         indexedStorageKind: LocalAssetStorageKind
     ) -> LocalAssetStorageKind {
         switch pageState.displaySource {
@@ -121,16 +120,10 @@ enum ViewerPresentationProjection {
         case .preview1440, .original(.cacheBucket4), .original(.sessionBypass):
             break
         }
-        if pageState.inSystemGallery || eligibility.isEligible {
+        if pageState.inSystemGallery {
             return .systemGallery
         }
-        if eligibility.ineligibleReason == .folderSource {
-            return .authorizedFolder
-        }
-        if indexedStorageKind != .computerOnly {
-            return indexedStorageKind
-        }
-        return .computerOnly
+        return indexedStorageKind
     }
 
     static func primaryMenuAction(
@@ -179,13 +172,12 @@ enum ViewerPresentationProjection {
     ) -> ViewerDockSecondaryAction {
         let resolvedKind = storageKind ?? resolveLocalStorageKind(
             pageState: pageState,
-            eligibility: eligibility,
             indexedStorageKind: onLocalDevice ? .systemGallery : .computerOnly
         )
         if resolvedKind == .systemGallery && eligibility.isEligible && hasSafeCleanup {
             return .removeFromPhone(isOfflineDimmed: !isOnline)
         }
-        if hasOriginalsCoordinator && pageState.showsViewOriginalButton {
+        if resolvedKind == .computerOnly && hasOriginalsCoordinator && pageState.showsViewOriginalButton {
             let label = dockOriginalLabel(for: pageState, locale: locale)
             if case .loading(let progress) = pageState.loadPhase {
                 let clamped = progress.isFinite ? min(max(progress, 0), 1) : 0
@@ -245,9 +237,10 @@ enum ViewerPresentationProjection {
 
     static func showsCompactOriginalButton(
         hasOriginalsCoordinator: Bool,
-        pageState: PageAssetState
+        pageState: PageAssetState,
+        storageKind: LocalAssetStorageKind = .computerOnly
     ) -> Bool {
-        hasOriginalsCoordinator && pageState.showsViewOriginalButton
+        storageKind == .computerOnly && hasOriginalsCoordinator && pageState.showsViewOriginalButton
     }
 }
 
@@ -274,13 +267,6 @@ enum ViewerPhotoDetailProjection {
 
         let resolvedStorageKind = ViewerPresentationProjection.resolveLocalStorageKind(
             pageState: pageState,
-            eligibility: eligibility ?? SafeCleanupAssetEligibility(
-                hash: item.id,
-                isEligible: false,
-                candidate: nil,
-                releasableBytes: 0,
-                ineligibleReason: nil
-            ),
             indexedStorageKind: localMetadata.storageKind != .computerOnly
                 ? localMetadata.storageKind
                 : (onLocalDevice ? .systemGallery : .computerOnly)

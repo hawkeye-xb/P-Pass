@@ -802,11 +802,14 @@ protocol OriginalAssetCoordinating: AnyObject, Sendable {
     @discardableResult
     func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID
     func removeStateObserver(_ token: UUID)
+    func discardCachedOriginal(forHash hash: String, origin: OriginalFileOrigin)
     func cancelAllForDisconnect()
     func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async
 }
 
 extension OriginalAssetCoordinating {
+    func discardCachedOriginal(forHash _: String, origin _: OriginalFileOrigin) {}
+
     func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async {
         cancelAllForDisconnect()
         await cleanup()
