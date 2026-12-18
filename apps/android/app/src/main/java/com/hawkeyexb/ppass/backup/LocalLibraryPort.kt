@@ -1,9 +1,11 @@
 package com.hawkeyexb.ppass.backup
 
 import android.content.Context
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
 import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.proto.AssetMeta
@@ -49,6 +51,31 @@ internal sealed interface UnbindReleasedResult {
  * - 事件驱动即时刷新替代 60 秒索引盲区，提供 M3 PR-3 直接复用的 [unbindReleasedAssets] 批量解绑接口；
  * - 读时单条惰性验活：系统相册删除/进回收站/裁剪涂改时静默自愈剔除脏记录并解除防重锁。
  */
+internal fun interface LocalUriImageDecoderSourceFactory {
+    @RequiresApi(Build.VERSION_CODES.P)
+    fun create(uri: String): ImageDecoder.Source?
+}
+
+private object NullImageDecoderSourceFactory : LocalUriImageDecoderSourceFactory {
+    @RequiresApi(Build.VERSION_CODES.P)
+    override fun create(uri: String): ImageDecoder.Source? = null
+}
+
+private class Api28ImageDecoderSourceFactory(
+    private val app: Context,
+) : LocalUriImageDecoderSourceFactory {
+    @RequiresApi(Build.VERSION_CODES.P)
+    override fun create(uri: String): ImageDecoder.Source? = runCatching {
+        if (uri.startsWith("file://")) {
+            val path = Uri.parse(uri).path ?: uri.removePrefix("file://")
+            val file = File(path)
+            if (file.isFile) ImageDecoder.createSource(file) else null
+        } else {
+            ImageDecoder.createSource(app.contentResolver, Uri.parse(uri))
+        }
+    }.getOrNull()
+}
+
 internal interface LocalLibraryPort {
     val revisions: StateFlow<Long>
 
@@ -63,6 +90,9 @@ internal interface LocalLibraryPort {
     fun openInputStream(uri: String): InputStream?
 
     fun openFileDescriptor(uri: String): ParcelFileDescriptor?
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    fun createImageDecoderSource(uri: String): ImageDecoder.Source? = null
 
     suspend fun recordSavedToGallery(hash: String, uri: String, bytes: Long)
 
@@ -93,6 +123,7 @@ internal class DefaultLocalLibraryPort(
     private val openFileDescriptorFn: (uri: String) -> ParcelFileDescriptor?,
     private val markOrdersSourceMissing: suspend (Collection<ReleasedLocalAsset>) -> Unit =
         ::markReleasedOrdersSourceMissing,
+    private val imageDecoderSourceFactory: LocalUriImageDecoderSourceFactory = NullImageDecoderSourceFactory,
 ) : LocalLibraryPort {
     private val mutex = Mutex()
     private val pendingUnbindAssets = LinkedHashSet<ReleasedLocalAsset>()
@@ -208,6 +239,10 @@ internal class DefaultLocalLibraryPort(
     override fun openInputStream(uri: String): InputStream? = openInputStreamFn(uri)
 
     override fun openFileDescriptor(uri: String): ParcelFileDescriptor? = openFileDescriptorFn(uri)
+
+    @RequiresApi(Build.VERSION_CODES.P)
+    override fun createImageDecoderSource(uri: String): ImageDecoder.Source? =
+        imageDecoderSourceFactory.create(uri)
 
     override suspend fun recordSavedToGallery(hash: String, uri: String, bytes: Long) {
         if (hash.isBlank() || uri.isBlank()) return
@@ -373,6 +408,7 @@ internal fun createAndroidLocalLibraryPort(
                 }
             }.getOrNull()
         },
+        imageDecoderSourceFactory = Api28ImageDecoderSourceFactory(app),
     )
 }
 

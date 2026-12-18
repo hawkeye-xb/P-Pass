@@ -3,11 +3,13 @@ package com.hawkeyexb.ppass.backup
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Rect
 import android.media.ExifInterface
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.annotation.RequiresApi
 import com.hawkeyexb.ppass.ui.OriginalHandle
 import java.io.Closeable
 import java.io.File
@@ -47,16 +49,43 @@ internal data class RawSensorRect(
     val bottom: Int,
 )
 
+internal enum class ExifOrientation(
+    val exifTagValue: Int,
+    val rotationDegrees: Int,
+    val flipHorizontal: Boolean,
+    val flipVertical: Boolean,
+    val swapsAxes: Boolean,
+) {
+    NORMAL(ExifInterface.ORIENTATION_NORMAL, 0, false, false, false),
+    FLIP_HORIZONTAL(ExifInterface.ORIENTATION_FLIP_HORIZONTAL, 0, true, false, false),
+    ROTATE_180(ExifInterface.ORIENTATION_ROTATE_180, 180, false, false, false),
+    FLIP_VERTICAL(ExifInterface.ORIENTATION_FLIP_VERTICAL, 0, false, true, false),
+    TRANSPOSE(ExifInterface.ORIENTATION_TRANSPOSE, 90, true, false, true),
+    ROTATE_90(ExifInterface.ORIENTATION_ROTATE_90, 90, false, false, true),
+    TRANSVERSE(ExifInterface.ORIENTATION_TRANSVERSE, 270, true, false, true),
+    ROTATE_270(ExifInterface.ORIENTATION_ROTATE_270, 270, false, false, true);
+
+    companion object {
+        fun fromExifTag(tag: Int): ExifOrientation =
+            entries.firstOrNull { it.exifTagValue == tag } ?: NORMAL
+    }
+}
+
 internal data class ImageHeaderInfo(
     val rawWidth: Int,
     val rawHeight: Int,
-    val rotationDegrees: Int,
+    val orientation: ExifOrientation = ExifOrientation.NORMAL,
+    val mimeType: String? = null,
+    val orientationApplied: Boolean = false,
 ) {
+    val rotationDegrees: Int
+        get() = orientation.rotationDegrees
+
     val displayWidth: Int
-        get() = if (rotationDegrees == 90 || rotationDegrees == 270) rawHeight else rawWidth
+        get() = if (!orientationApplied && orientation.swapsAxes) rawHeight else rawWidth
 
     val displayHeight: Int
-        get() = if (rotationDegrees == 90 || rotationDegrees == 270) rawWidth else rawHeight
+        get() = if (!orientationApplied && orientation.swapsAxes) rawWidth else rawHeight
 }
 
 internal data class DecodedOriginalBase(
@@ -163,36 +192,100 @@ internal fun mapDisplayRectToRawSensorRect(
     bottom: Int,
     rawWidth: Int,
     rawHeight: Int,
-    rotationDegrees: Int,
+    orientation: ExifOrientation,
 ): RawSensorRect {
     require(rawWidth > 0 && rawHeight > 0) { "raw dimensions must be positive" }
-    val normRot = ((rotationDegrees % 360) + 360) % 360
-    val mapped = when (normRot) {
-        90 -> RawSensorRect(
-            left = top,
-            top = rawHeight - right,
-            right = bottom,
-            bottom = rawHeight - left,
+    val mapped = when (orientation) {
+        ExifOrientation.NORMAL -> RawSensorRect(left = left, top = top, right = right, bottom = bottom)
+        ExifOrientation.FLIP_HORIZONTAL -> RawSensorRect(
+            left = rawWidth - right,
+            top = top,
+            right = rawWidth - left,
+            bottom = bottom,
         )
-        180 -> RawSensorRect(
+        ExifOrientation.ROTATE_180 -> RawSensorRect(
             left = rawWidth - right,
             top = rawHeight - bottom,
             right = rawWidth - left,
             bottom = rawHeight - top,
         )
-        270 -> RawSensorRect(
+        ExifOrientation.FLIP_VERTICAL -> RawSensorRect(
+            left = left,
+            top = rawHeight - bottom,
+            right = right,
+            bottom = rawHeight - top,
+        )
+        ExifOrientation.TRANSPOSE -> RawSensorRect(
+            left = top,
+            top = left,
+            right = bottom,
+            bottom = right,
+        )
+        ExifOrientation.ROTATE_90 -> RawSensorRect(
+            left = top,
+            top = rawHeight - right,
+            right = bottom,
+            bottom = rawHeight - left,
+        )
+        ExifOrientation.TRANSVERSE -> RawSensorRect(
+            left = rawWidth - bottom,
+            top = rawHeight - right,
+            right = rawWidth - top,
+            bottom = rawHeight - left,
+        )
+        ExifOrientation.ROTATE_270 -> RawSensorRect(
             left = rawWidth - bottom,
             top = left,
             right = rawWidth - top,
             bottom = right,
         )
-        else -> RawSensorRect(left = left, top = top, right = right, bottom = bottom)
     }
     val clLeft = mapped.left.coerceIn(0, rawWidth - 1)
     val clTop = mapped.top.coerceIn(0, rawHeight - 1)
     val clRight = mapped.right.coerceIn(clLeft + 1, rawWidth)
     val clBottom = mapped.bottom.coerceIn(clTop + 1, rawHeight)
     return RawSensorRect(left = clLeft, top = clTop, right = clRight, bottom = clBottom)
+}
+
+internal data class ImageDecoderTileParams(
+    val targetWidth: Int,
+    val targetHeight: Int,
+    val cropLeft: Int,
+    val cropTop: Int,
+    val cropRight: Int,
+    val cropBottom: Int,
+)
+
+internal fun computeImageDecoderTileParams(
+    displayWidth: Int,
+    displayHeight: Int,
+    plan: VisibleRegionTilePlan,
+): ImageDecoderTileParams? {
+    if (displayWidth <= 0 || displayHeight <= 0) return null
+    val sample = plan.sampleSize.coerceAtLeast(1)
+    val scaledW = (displayWidth / sample).coerceAtLeast(1)
+    val scaledH = (displayHeight / sample).coerceAtLeast(1)
+    val cropL = (plan.leftPx / sample).coerceIn(0, scaledW - 1)
+    val cropT = (plan.topPx / sample).coerceIn(0, scaledH - 1)
+    val cropR = ((plan.rightPx + sample - 1) / sample).coerceIn(cropL + 1, scaledW)
+    val cropB = ((plan.bottomPx + sample - 1) / sample).coerceIn(cropT + 1, scaledH)
+    return ImageDecoderTileParams(
+        targetWidth = scaledW,
+        targetHeight = scaledH,
+        cropLeft = cropL,
+        cropTop = cropT,
+        cropRight = cropR,
+        cropBottom = cropB,
+    )
+}
+
+internal fun shouldUseImageDecoderForRegion(mimeType: String?): Boolean {
+    val normalized = mimeType?.trim()?.lowercase() ?: return true
+    return normalized == "image/heic" ||
+        normalized == "image/heif" ||
+        normalized == "image/heic-sequence" ||
+        normalized == "image/heif-sequence" ||
+        normalized == "image/avif"
 }
 
 /**
@@ -288,7 +381,7 @@ internal class AndroidRegionDecodeSession(
             bottom = plan.bottomPx,
             rawWidth = header.rawWidth,
             rawHeight = header.rawHeight,
-            rotationDegrees = header.rotationDegrees,
+            orientation = header.orientation,
         )
         val opts = BitmapFactory.Options().apply {
             inSampleSize = plan.sampleSize
@@ -303,7 +396,7 @@ internal class AndroidRegionDecodeSession(
                 )
             }.getOrNull()
         } ?: return null
-        return rotateBitmapIfNeeded(decoded, header.rotationDegrees)
+        return transformBitmapForOrientation(decoded, header.orientation)
     }
 
     override fun close() {
@@ -316,23 +409,151 @@ internal class AndroidRegionDecodeSession(
     }
 }
 
+internal interface PlatformImageDecoderBackend {
+    fun decodeBase(
+        handle: OriginalHandle,
+        viewportWidthPx: Int,
+        viewportHeightPx: Int,
+    ): DecodedOriginalBase?
+
+    fun openImageDecoderRegionSession(
+        handle: OriginalHandle,
+        header: ImageHeaderInfo,
+    ): RegionDecodeSession?
+}
+
+@RequiresApi(Build.VERSION_CODES.P)
+internal class ImageDecoderRegionDecodeSession(
+    private val source: ImageDecoder.Source,
+    override val header: ImageHeaderInfo,
+    private val rectFactory: (Int, Int, Int, Int) -> Rect = ::Rect,
+) : RegionDecodeSession {
+    private val lock = Any()
+    @Volatile
+    private var closed = false
+
+    override fun decodeTile(plan: VisibleRegionTilePlan): Bitmap? {
+        if (closed) return null
+        val decoded = synchronized(lock) {
+            if (closed) return null
+            runCatching {
+                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val infoW = info.size.width
+                    val infoH = info.size.height
+                    val params = computeImageDecoderTileParams(
+                        displayWidth = infoW,
+                        displayHeight = infoH,
+                        plan = plan,
+                    ) ?: return@decodeBitmap
+                    decoder.setTargetSize(params.targetWidth, params.targetHeight)
+                    decoder.setCrop(
+                        rectFactory(
+                            params.cropLeft,
+                            params.cropTop,
+                            params.cropRight,
+                            params.cropBottom,
+                        ),
+                    )
+                }
+            }.getOrNull()
+        } ?: return null
+        if (closed) {
+            decoded.recycle()
+            return null
+        }
+        return decoded
+    }
+
+    override fun close() {
+        synchronized(lock) {
+            closed = true
+        }
+    }
+}
+
+@RequiresApi(Build.VERSION_CODES.P)
+internal class Api28ImageDecoderBackend(
+    private val localLibrary: LocalLibraryPort,
+    private val rectFactory: (Int, Int, Int, Int) -> Rect = ::Rect,
+) : PlatformImageDecoderBackend {
+    private fun createSource(handle: OriginalHandle): ImageDecoder.Source? = runCatching {
+        when (handle) {
+            is OriginalHandle.CachedFile -> {
+                val file = File(handle.filePath)
+                if (file.isFile) ImageDecoder.createSource(file) else null
+            }
+            is OriginalHandle.LocalUri -> localLibrary.createImageDecoderSource(handle.uri)
+        }
+    }.getOrNull()
+
+    override fun decodeBase(
+        handle: OriginalHandle,
+        viewportWidthPx: Int,
+        viewportHeightPx: Int,
+    ): DecodedOriginalBase? = runCatching {
+        val source = createSource(handle) ?: return@runCatching null
+        var decodedHeader: ImageHeaderInfo? = null
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val displayW = info.size.width
+            val displayH = info.size.height
+            decodedHeader = ImageHeaderInfo(
+                rawWidth = displayW,
+                rawHeight = displayH,
+                orientation = ExifOrientation.NORMAL,
+                mimeType = info.mimeType,
+                orientationApplied = true,
+            )
+            val plan = computeBaseDecodePlan(
+                rawWidth = displayW,
+                rawHeight = displayH,
+                viewportWidthPx = viewportWidthPx,
+                viewportHeightPx = viewportHeightPx,
+            )
+            if (plan.targetWidth > 0 && plan.targetHeight > 0) {
+                decoder.setTargetSize(plan.targetWidth, plan.targetHeight)
+            }
+        }
+        val header = decodedHeader
+        if (header == null || header.displayWidth <= 0 || header.displayHeight <= 0) {
+            bitmap.recycle()
+            return@runCatching null
+        }
+        DecodedOriginalBase(bitmap = bitmap, header = header)
+    }.getOrNull()
+
+    override fun openImageDecoderRegionSession(
+        handle: OriginalHandle,
+        header: ImageHeaderInfo,
+    ): RegionDecodeSession? = runCatching {
+        val source = createSource(handle) ?: return@runCatching null
+        ImageDecoderRegionDecodeSession(source = source, header = header, rectFactory = rectFactory)
+    }.getOrNull()
+}
+
 /**
  * Android 原生高清原图采样 & 区域瓦片解码器（放 `backup` 包守住 M.2，0 新增三方依赖）：
  * - 不直接加载全尺寸 48MP 位图进内存；
+ * - API 28+ 底图统一切到 `ImageDecoder`，HEIC 等区域瓦片支持 `ImageDecoder.setCrop`，同步保留完整 8 态 EXIF 区域映射与 API 26-27 兜底；
  * - 支持 `OriginalHandle.CachedFile` 与 `OriginalHandle.LocalUri`（via `LocalLibraryPort`）。
  */
 internal class AndroidOriginalImageDecoder(
     private val localLibrary: LocalLibraryPort,
+    private val platformBackend: PlatformImageDecoderBackend? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Api28ImageDecoderBackend(localLibrary) else null,
 ) {
     fun readHeader(handle: OriginalHandle): ImageHeaderInfo? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         openStream(handle)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        val rotation = openStream(handle)?.use { readExifRotationDegrees(it) } ?: 0
+        val orientation = openStream(handle)?.use { readExifOrientation(it) } ?: ExifOrientation.NORMAL
         ImageHeaderInfo(
             rawWidth = bounds.outWidth,
             rawHeight = bounds.outHeight,
-            rotationDegrees = rotation,
+            orientation = orientation,
+            mimeType = bounds.outMimeType,
+            orientationApplied = false,
         )
     }.getOrNull()
 
@@ -340,42 +561,73 @@ internal class AndroidOriginalImageDecoder(
         handle: OriginalHandle,
         viewportWidthPx: Int,
         viewportHeightPx: Int,
-    ): DecodedOriginalBase? = runCatching {
-        val header = readHeader(handle) ?: return@runCatching null
-        val plan = computeBaseDecodePlan(
-            rawWidth = header.rawWidth,
-            rawHeight = header.rawHeight,
-            viewportWidthPx = viewportWidthPx,
-            viewportHeightPx = viewportHeightPx,
-        )
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = plan.sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+    ): DecodedOriginalBase? {
+        if (platformBackend != null) {
+            platformBackend.decodeBase(handle, viewportWidthPx, viewportHeightPx)?.let { return it }
         }
-        val rawBmp = openStream(handle)?.use { BitmapFactory.decodeStream(it, null, opts) }
-            ?: return@runCatching null
-        val oriented = rotateBitmapIfNeeded(rawBmp, header.rotationDegrees)
-        DecodedOriginalBase(bitmap = oriented, header = header)
-    }.getOrNull()
+        return runCatching {
+            val header = readHeader(handle) ?: return@runCatching null
+            val plan = computeBaseDecodePlan(
+                rawWidth = header.rawWidth,
+                rawHeight = header.rawHeight,
+                viewportWidthPx = viewportWidthPx,
+                viewportHeightPx = viewportHeightPx,
+            )
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = plan.sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val rawBmp = openStream(handle)?.use { BitmapFactory.decodeStream(it, null, opts) }
+                ?: return@runCatching null
+            val oriented = transformBitmapForOrientation(rawBmp, header.orientation)
+            DecodedOriginalBase(bitmap = oriented, header = header)
+        }.getOrNull()
+    }
 
     fun openRegionSession(
         handle: OriginalHandle,
         knownHeader: ImageHeaderInfo? = null,
     ): RegionDecodeSession? = runCatching {
-        val header = knownHeader ?: readHeader(handle) ?: return@runCatching null
-        when (handle) {
+        val preferImageDecoder = platformBackend != null && shouldUseImageDecoderForRegion(knownHeader?.mimeType)
+        if (preferImageDecoder) {
+            val resolvedHeader = knownHeader ?: readHeader(handle) ?: return@runCatching null
+            platformBackend!!.openImageDecoderRegionSession(handle, resolvedHeader)?.let { return@runCatching it }
+        }
+        val rawHeader = if (knownHeader != null && !knownHeader.orientationApplied) {
+            knownHeader
+        } else {
+            readHeader(handle)
+        }
+        val dimensionsConsistent = rawHeader != null && (
+            knownHeader == null ||
+                (rawHeader.displayWidth == knownHeader.displayWidth &&
+                    rawHeader.displayHeight == knownHeader.displayHeight)
+            )
+        if (rawHeader != null && dimensionsConsistent && !shouldUseImageDecoderForRegion(rawHeader.mimeType)) {
+            openBitmapRegionDecoderSession(handle, rawHeader)?.let { return@runCatching it }
+        }
+        val fallbackHeader = knownHeader ?: rawHeader ?: return@runCatching null
+        platformBackend?.openImageDecoderRegionSession(handle, fallbackHeader)
+    }.getOrNull()
+
+    private fun openBitmapRegionDecoderSession(
+        handle: OriginalHandle,
+        header: ImageHeaderInfo,
+    ): RegionDecodeSession? {
+        return when (handle) {
             is OriginalHandle.CachedFile -> {
                 val file = File(handle.filePath)
-                if (!file.isFile) return@runCatching null
-                val decoder = newRegionDecoder(file.absolutePath) ?: return@runCatching null
-                AndroidRegionDecodeSession(decoder = decoder, header = header)
+                if (!file.isFile) null
+                else newRegionDecoder(file.absolutePath)?.let { decoder ->
+                    AndroidRegionDecodeSession(decoder = decoder, header = header)
+                }
             }
             is OriginalHandle.LocalUri -> {
                 val pfd = localLibrary.openFileDescriptor(handle.uri)
                 if (pfd != null) {
                     val decoder = runCatching { newRegionDecoder(pfd) }.getOrNull()
                     if (decoder != null) {
-                        return@runCatching AndroidRegionDecodeSession(
+                        return AndroidRegionDecodeSession(
                             decoder = decoder,
                             header = header,
                             ownedPfd = pfd,
@@ -385,11 +637,11 @@ internal class AndroidOriginalImageDecoder(
                 }
                 val decoder = localLibrary.openInputStream(handle.uri)?.use { stream ->
                     newRegionDecoder(stream)
-                } ?: return@runCatching null
+                } ?: return null
                 AndroidRegionDecodeSession(decoder = decoder, header = header)
             }
         }
-    }.getOrNull()
+    }
 
     private fun openStream(handle: OriginalHandle): InputStream? = when (handle) {
         is OriginalHandle.CachedFile -> runCatching { File(handle.filePath).inputStream().buffered() }.getOrNull()
@@ -420,26 +672,42 @@ internal class AndroidOriginalImageDecoder(
             BitmapRegionDecoder.newInstance(stream, false)
         }
 
-    private fun readExifRotationDegrees(stream: InputStream): Int = runCatching {
+    private fun readExifOrientation(stream: InputStream): ExifOrientation = runCatching {
         val exif = ExifInterface(stream)
-        when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
-            ExifInterface.ORIENTATION_ROTATE_90, ExifInterface.ORIENTATION_TRANSPOSE -> 90
-            ExifInterface.ORIENTATION_ROTATE_180 -> 180
-            ExifInterface.ORIENTATION_ROTATE_270, ExifInterface.ORIENTATION_TRANSVERSE -> 270
-            else -> 0
-        }
-    }.getOrDefault(0)
+        val tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+        ExifOrientation.fromExifTag(tag)
+    }.getOrDefault(ExifOrientation.NORMAL)
 }
 
-internal fun rotateBitmapIfNeeded(bitmap: Bitmap, rotationDegrees: Int): Bitmap {
-    val norm = ((rotationDegrees % 360) + 360) % 360
-    if (norm == 0) return bitmap
-    val matrix = Matrix().apply { postRotate(norm.toFloat()) }
-    val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-    if (rotated !== bitmap) {
+internal fun configureOrientationMatrix(
+    orientation: ExifOrientation,
+    matrix: Matrix,
+): Boolean {
+    if (orientation == ExifOrientation.NORMAL) return false
+    if (orientation.rotationDegrees != 0) {
+        matrix.postRotate(orientation.rotationDegrees.toFloat())
+    }
+    if (orientation.flipHorizontal || orientation.flipVertical) {
+        matrix.postScale(
+            if (orientation.flipHorizontal) -1f else 1f,
+            if (orientation.flipVertical) -1f else 1f,
+        )
+    }
+    return true
+}
+
+internal fun transformBitmapForOrientation(
+    bitmap: Bitmap,
+    orientation: ExifOrientation,
+): Bitmap {
+    if (orientation == ExifOrientation.NORMAL) return bitmap
+    val matrix = Matrix()
+    if (!configureOrientationMatrix(orientation, matrix)) return bitmap
+    val transformed = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+    if (transformed !== bitmap) {
         bitmap.recycle()
     }
-    return rotated
+    return transformed
 }
 
 /**

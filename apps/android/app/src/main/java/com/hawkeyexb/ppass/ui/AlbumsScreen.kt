@@ -27,8 +27,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -58,8 +60,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -123,6 +127,7 @@ internal fun AlbumsScreen(
     onOpenCleanup: ((CleanupFilter) -> Unit)? = null,
     client: DaemonClient? = null,
     pairing: Pairing? = null,
+    albumListGridState: LazyGridState = rememberLazyGridState(),
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -172,35 +177,7 @@ internal fun AlbumsScreen(
         }
     }
 
-    if (openedAlbum != null) {
-        BackHandler { openedAlbumId = null }
-        // 仅来源相册（我的相册）提供内联释放；公共相册不开放全册一键释放，素材文件夹镜像绝不提供。
-        val cleanupFilter: (() -> Unit)? = onOpenCleanup?.let { callback ->
-            cleanupFilterForSourceAlbum(openedAlbum, openedLocalMirror)?.let { filter ->
-                { callback(filter) }
-            }
-        }
-        AlbumDetailScreen(
-            album = openedAlbum,
-            localMirror = openedLocalMirror,
-            holder = holder,
-            loader = loader,
-            localMedia = localMedia,
-            localNodeId = localNodeId,
-            isOnline = isOnline,
-            sharedAlbums = sections.shared,
-            onBack = { openedAlbumId = null },
-            onViewerOpenChange = onViewerOpenChange,
-            onShowNotice = onShowNotice,
-            motionClipResolver = motionClipResolver,
-            onOpenCleanup = cleanupFilter?.takeIf { android.os.Build.VERSION.SDK_INT >= 30 },
-            client = client,
-            pairing = pairing,
-        )
-        return
-    }
-
-    if (showCreateDialog) {
+    if (showCreateDialog && openedAlbum == null) {
         AlbumNameDialog(
             title = stringResource(R.string.albums_create_title),
             initialName = "",
@@ -223,7 +200,11 @@ internal fun AlbumsScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize().background(PPColor.Paper)) {
+    OverlayPreservingHost(
+        overlayVisible = openedAlbum != null,
+        overlayTestTag = "album_detail_overlay",
+        content = {
+            Column(Modifier.fillMaxSize().background(PPColor.Paper)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -281,7 +262,8 @@ internal fun AlbumsScreen(
         ) {
             LazyVerticalGrid(
                 columns = GridCells.Fixed(2),
-                modifier = Modifier.fillMaxSize(),
+                state = albumListGridState,
+                modifier = Modifier.fillMaxSize().testTag("albums_list_grid"),
                 contentPadding = PaddingValues(
                     start = PPSize.PageGutter,
                     end = PPSize.PageGutter,
@@ -344,6 +326,38 @@ internal fun AlbumsScreen(
             }
         }
     }
+        },
+        overlay = {
+            val activeAlbum = openedAlbum
+            if (activeAlbum != null) {
+                BackHandler { openedAlbumId = null }
+                val cleanupFilter: (() -> Unit)? = onOpenCleanup?.let { callback ->
+                    cleanupFilterForSourceAlbum(activeAlbum, openedLocalMirror)?.let { filter ->
+                        { callback(filter) }
+                    }
+                }
+                key(activeAlbum.albumId) {
+                    AlbumDetailScreen(
+                        album = activeAlbum,
+                        localMirror = openedLocalMirror,
+                        holder = holder,
+                        loader = loader,
+                        localMedia = localMedia,
+                        localNodeId = localNodeId,
+                        isOnline = isOnline,
+                        sharedAlbums = sections.shared,
+                        onBack = { openedAlbumId = null },
+                        onViewerOpenChange = onViewerOpenChange,
+                        onShowNotice = onShowNotice,
+                        motionClipResolver = motionClipResolver,
+                        onOpenCleanup = cleanupFilter?.takeIf { android.os.Build.VERSION.SDK_INT >= 30 },
+                        client = client,
+                        pairing = pairing,
+                    )
+                }
+            }
+        },
+    )
 }
 
 /** 「我的相册」分组头部：标题 + 右侧「备份范围 ›」直达入口 + 来源只读副标题。 */
@@ -611,30 +625,26 @@ private fun AlbumDetailScreen(
     }
 
     val assets = remember(albumItems) { albumItems.map { it.asset } }
+    val gridState = rememberSaveable(album.albumId, saver = LazyGridState.Saver) {
+        LazyGridState()
+    }
     val updateViewer: (MediaViewerSession?) -> Unit = { next ->
         val resolved = if (loader != null) next else null
         viewer = resolved
         onViewerOpenChange(resolved != null)
     }
+    SideEffect {
+        if (viewer != null && loader == null) updateViewer(null)
+    }
+    DisposableEffect(album.albumId) {
+        onDispose { onViewerOpenChange(false) }
+    }
 
     val currentViewer = viewer
-    if (currentViewer != null && loader != null) {
-        BackHandler { updateViewer(null) }
-        MediaViewer(
-            loader = loader,
-            localMedia = localMedia,
-            session = currentViewer,
-            localNodeId = localNodeId,
-            motionClipResolver = motionClipResolver,
-            isOnline = isOnline,
-            removalController = removalController,
-        ) { updateViewer(null) }
-        DeviceRemovalDialogs(removalController)
-        return
-    }
+    val viewerOpen = currentViewer != null && loader != null
     DeviceRemovalDialogs(removalController)
 
-    if (showRenameDialog) {
+    if (showRenameDialog && !viewerOpen) {
         AlbumNameDialog(
             title = stringResource(R.string.albums_rename_title),
             initialName = album.name,
@@ -657,7 +667,7 @@ private fun AlbumDetailScreen(
         )
     }
 
-    if (showDeleteConfirm) {
+    if (showDeleteConfirm && !viewerOpen) {
         AlertDialog(
             onDismissRequest = { showDeleteConfirm = false },
             title = {
@@ -712,7 +722,7 @@ private fun AlbumDetailScreen(
         )
     }
 
-    if (showAddPhotosSheet) {
+    if (showAddPhotosSheet && !viewerOpen) {
         AddPhotosToAlbumSheet(
             album = album,
             initialAlbumItems = albumItems,
@@ -757,7 +767,7 @@ private fun AlbumDetailScreen(
         )
     }
 
-    if (showTargetAlbumPicker) {
+    if (showTargetAlbumPicker && !viewerOpen) {
         SharedAlbumPickerDialog(
             sharedAlbums = sharedAlbums,
             onDismiss = { showTargetAlbumPicker = false },
@@ -794,6 +804,10 @@ private fun AlbumDetailScreen(
         )
     }
 
+    OverlayPreservingHost(
+        overlayVisible = viewerOpen,
+        overlayTestTag = "album_detail_viewer_overlay",
+        content = {
     Scaffold(
         containerColor = PPColor.Paper,
         topBar = {
@@ -1032,7 +1046,8 @@ private fun AlbumDetailScreen(
                 else -> {
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
-                        modifier = Modifier.fillMaxSize().padding(horizontal = PPSize.PageGutter),
+                        state = gridState,
+                        modifier = Modifier.fillMaxSize().padding(horizontal = PPSize.PageGutter).testTag("album_detail_grid"),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp),
@@ -1077,6 +1092,28 @@ private fun AlbumDetailScreen(
             }
         }
     }
+        },
+        overlay = {
+            val activeViewer = currentViewer
+            val activeLoader = loader
+            if (activeViewer != null && activeLoader != null) {
+                BackHandler(
+                    enabled = viewerBackAction(viewerOpen = viewer != null) == ViewerBackAction.CloseViewer,
+                ) {
+                    updateViewer(null)
+                }
+                MediaViewer(
+                    loader = activeLoader,
+                    localMedia = localMedia,
+                    session = activeViewer,
+                    localNodeId = localNodeId,
+                    motionClipResolver = motionClipResolver,
+                    isOnline = isOnline,
+                    removalController = removalController,
+                ) { updateViewer(null) }
+            }
+        },
+    )
 }
 
 /** INV-2：相册详情统一顶栏：非多选时只露 `[+ 添加]` 与 `[... 更多]`，多选/重命名/删除统一进更多菜单。 */

@@ -36,8 +36,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -479,6 +481,7 @@ internal fun PhotosScreen(
     motionClipResolver: MotionClipResolver = MotionClipResolver.FromProto,
     client: DaemonClient? = null,
     pairing: Pairing? = null,
+    gridState: LazyGridState = rememberLazyGridState(),
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -496,6 +499,12 @@ internal fun PhotosScreen(
 
     var viewer by remember { mutableStateOf<MediaViewerSession?>(null) }
     var filter by remember { mutableStateOf(TimelineFilter.All) }
+    val filterScrollTracker = remember { FilterScrollResetTracker(filter) }
+    LaunchedEffect(filter) {
+        if (filterScrollTracker.shouldResetOnFilter(filter)) {
+            gridState.requestScrollToItem(0)
+        }
+    }
     var filterMenuExpanded by remember { mutableStateOf(false) }
     var multiSelect by remember { mutableStateOf(MultiSelectState()) }
     var batchBusy by remember { mutableStateOf(false) }
@@ -555,33 +564,16 @@ internal fun PhotosScreen(
         onDispose { onViewerOpenChange(false) }
     }
     val currentViewer = viewer
-    if (currentViewer != null && loader != null) {
-        BackHandler(
-            enabled = viewerBackAction(viewerOpen = viewer != null) == ViewerBackAction.CloseViewer,
-        ) {
-            updateViewer(null)
-        }
-        MediaViewer(
-            loader = loader,
-            localMedia = localMedia,
-            session = currentViewer,
-            localNodeId = localNodeId,
-            motionClipResolver = motionClipResolver,
-            isOnline = connection.isConnected,
-            removalController = removalController,
-        ) { updateViewer(null) }
-        DeviceRemovalDialogs(removalController)
-        return
-    }
+    val viewerOpen = currentViewer != null && loader != null
     DeviceRemovalDialogs(removalController)
-    if (multiSelect.active) {
+    if (multiSelect.active && !viewerOpen) {
         BackHandler {
             batchJob?.cancel()
             removalController?.cancelPendingBeforeSystemSubmit()
             multiSelect = multiSelect.clear()
         }
     }
-    if (showAlbumPicker) {
+    if (showAlbumPicker && !viewerOpen) {
         SharedAlbumPickerDialog(
             sharedAlbums = sharedAlbums,
             onDismiss = { showAlbumPicker = false },
@@ -618,7 +610,11 @@ internal fun PhotosScreen(
         )
     }
 
-    Column(Modifier.fillMaxSize().background(PPColor.Paper)) {
+    OverlayPreservingHost(
+        overlayVisible = viewerOpen,
+        overlayTestTag = "photos_viewer_overlay",
+        content = {
+            Column(Modifier.fillMaxSize().background(PPColor.Paper)) {
         androidx.compose.material3.ProvideTextStyle(
             androidx.compose.material3.LocalTextStyle.current.copy(fontFamily = PPFont.Sans),
         ) {
@@ -838,7 +834,8 @@ internal fun PhotosScreen(
             shown.isEmpty() -> Center(stringResource(R.string.photos_filter_empty))
             else -> LazyVerticalGrid(
                 columns = GridCells.Fixed(3),
-                modifier = Modifier.fillMaxSize().padding(horizontal = PPSize.PageGutter),
+                state = gridState,
+                modifier = Modifier.fillMaxSize().padding(horizontal = PPSize.PageGutter).testTag("photos_grid"),
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
@@ -1010,6 +1007,28 @@ internal fun PhotosScreen(
         }
         }
     }
+        },
+        overlay = {
+            val activeViewer = currentViewer
+            val activeLoader = loader
+            if (activeViewer != null && activeLoader != null) {
+                BackHandler(
+                    enabled = viewerBackAction(viewerOpen = viewer != null) == ViewerBackAction.CloseViewer,
+                ) {
+                    updateViewer(null)
+                }
+                MediaViewer(
+                    loader = activeLoader,
+                    localMedia = localMedia,
+                    session = activeViewer,
+                    localNodeId = localNodeId,
+                    motionClipResolver = motionClipResolver,
+                    isOnline = connection.isConnected,
+                    removalController = removalController,
+                ) { updateViewer(null) }
+            }
+        },
+    )
 }
 
 @Composable
