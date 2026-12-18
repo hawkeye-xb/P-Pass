@@ -3936,10 +3936,21 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         window.setContinuedTask(false)
     }
 
-    /// #2427 R8 阻断 1：开窗临界区必须在 `PickedQueue.lock`（`withLockedPickedState`）内与队列入队/替换严格线性化，
+    /// #2427 R8/R9 阻断 1：开窗临界区必须在 `PickedQueue.lock`（`withLockedPickedState`）内与队列入队/替换严格线性化，
     /// 绝不允许在校验原批次与插租约/公布 `active` 之间插入新批次 B 替换 A，且整条锁链无环绝不死锁。
     func testOpenWindowLinearizesWithConcurrentPickedBatchReplacementWithoutDeadlock() async throws {
         struct StubPayload: PickedPayload {}
+
+        let probePickedLockFromOtherThread: @Sendable (PickedQueue) -> Bool? = { picked in
+            let acquired = Locked(true)
+            let done = DispatchSemaphore(value: 0)
+            DispatchQueue.global().async {
+                acquired.set(picked.tryAcquireLockForTesting())
+                done.signal()
+            }
+            guard done.wait(timeout: .now() + 5) == .success else { return nil }
+            return acquired.get()
+        }
 
         let dir = TempDir()
         let window = ExecutionWindow()
@@ -3952,9 +3963,15 @@ final class BackgroundTasksBridgeTests: XCTestCase {
 
         let ledger = ContinuedTaskProcessLedger()
         let replaceGroup = DispatchGroup()
+        let replaceThreadStarted = DispatchSemaphore(value: 0)
+        let replaceThreadDidStart = Locked(false)
         let launchFinished = DispatchSemaphore(value: 0)
-        let replacedBeforeLeaseOpen = Locked(false)
         let shouldProbeValidation = Locked(true)
+        let shouldProbeCanWrite = Locked(false)
+        let canLockAtValidation = Locked<Bool?>(nil)
+        let canLockAtLeaseOpen = Locked<Bool?>(nil)
+        let replacedReceipt = Locked<PickedBatchReceipt?>(nil)
+        let events = Locked<[String]>([])
         let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
         let openedCount = Locked(0)
 
@@ -3966,37 +3983,54 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             },
             onRecordSubmitted: { ledger.record($0) },
             onReleaseSubmitted: { ledger.remove($0) },
-            onAfterOpenBoundaryValidation: {
+            onAfterOpenBoundaryValidation: { [picked = rig.picked] in
                 if shouldProbeValidation.update({ was -> Bool in
                     guard was else { return false }
                     was = false
                     return true
                 }) {
+                    // 在独立工作线程上非阻塞探测 PickedQueue.lock，确定性证实校验后仍持续持锁，零时间推断。
+                    canLockAtValidation.set(probePickedLockFromOtherThread(picked))
+                    events.update { $0.append("validation_passed") }
+                    shouldProbeCanWrite.set(true)
+
                     replaceGroup.enter()
-                    DispatchQueue.global().async { [picked = rig.picked] in
+                    DispatchQueue.global().async {
                         defer { replaceGroup.leave() }
+                        replaceThreadStarted.signal()
                         picked.clearAll()
-                        _ = picked.addBatchCapturingReceipt([
+                        let receiptB = picked.addBatchCapturingReceipt([
                             (fileName: "okB.mov", mimeType: "video/quicktime", payload: StubPayload()),
                         ])
+                        replacedReceipt.set(receiptB)
+                        events.update { $0.append("batch_replaced") }
                     }
-                    // 若未在 `PickedQueue.lock` 内线性化，并发替换会在 0.15s 内提前插队成功；
-                    // 严格线性化后并发替换需等开窗并发布 active 退出临界区后方能取得锁，且绝不死锁。
-                    if replaceGroup.wait(timeout: .now() + 0.15) == .success {
-                        replacedBeforeLeaseOpen.set(true)
-                    }
+                    // 仅握手确认并发换批线程已实际进入竞态起点，不采用固定毫秒超时推断阻塞结果。
+                    replaceThreadDidStart.set(replaceThreadStarted.wait(timeout: .now() + 5) == .success)
                 }
             },
             titleThrottleInterval: 0
         )
+        let engine: FlowEngine = rig.engine
         controller.setTarget(
-            engine: rig.engine,
+            engine: engine,
             window: window,
             hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
             pickedState: { [picked = rig.picked] in picked.currentState() },
             withLockedPickedState: { [picked = rig.picked] body in picked.withLockedState(body) },
             retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
-            releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
+            releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) },
+            canWrite: { [picked = rig.picked] in
+                if shouldProbeCanWrite.update({ armed -> Bool in
+                    guard armed else { return false }
+                    armed = false
+                    return true
+                }) {
+                    canLockAtLeaseOpen.set(probePickedLockFromOtherThread(picked))
+                    events.update { $0.append("lease_can_write_checked") }
+                }
+                return engine.isWriteAllowed
+            }
         )
         controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
 
@@ -4006,6 +4040,8 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         let rawGen = await rig.engine.triggerCapturingCycle(.pickedAdded)
         let gen = try XCTUnwrap(rawGen)
         await eventually("picked A held") { rig.delivery.requests.get().count == 1 }
+
+        XCTAssertEqual(probePickedLockFromOtherThread(rig.picked), true, "开窗前无持锁者时跨线程探锁必须成功")
 
         let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
         XCTAssertTrue(controller.request(
@@ -4024,7 +4060,20 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         }
         XCTAssertEqual(launchFinished.wait(timeout: .now() + 5), .success, "开窗线性化锁链不得发生死锁")
         XCTAssertEqual(replaceGroup.wait(timeout: .now() + 5), .success)
-        XCTAssertFalse(replacedBeforeLeaseOpen.get(), "校验原批次至插租约/公布 active 之间绝不能被并发换批插队")
+        XCTAssertTrue(replaceThreadDidStart.get())
+        XCTAssertEqual(canLockAtValidation.get(), false, "校验原批次后 PickedQueue.lock 必须仍由开窗临界区持有")
+        XCTAssertEqual(canLockAtLeaseOpen.get(), false, "插租约 canWrite 边界内 PickedQueue.lock 必须持续被持有")
+        XCTAssertEqual(probePickedLockFromOtherThread(rig.picked), true, "开窗临界区退出后 PickedQueue.lock 必须已释放")
+        XCTAssertEqual(
+            events.get(),
+            ["validation_passed", "lease_can_write_checked", "batch_replaced"],
+            "并发换批必须在校验与插租约临界区完成后才能获取 PickedQueue.lock"
+        )
+        let receiptB = try XCTUnwrap(replacedReceipt.get())
+        XCTAssertEqual(receiptB.added, 1)
+        XCTAssertNotEqual(receiptB.batchGeneration, receiptA.batchGeneration)
+        XCTAssertEqual(rig.picked.currentState().batchGeneration, receiptB.batchGeneration)
+        XCTAssertTrue(rig.picked.currentState().hasOpen)
         XCTAssertEqual(openedCount.get(), 1)
         XCTAssertTrue(window.hasContinuedTask)
 
@@ -4032,6 +4081,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         rig.delivery.release()
         await eventually("handleA finished") { handleA.completions.get().count == 1 }
         XCTAssertEqual(ledger.count, 0)
+        XCTAssertFalse(window.hasContinuedTask)
     }
 
     /// #2427 R8 阻断 2：开启自动备份且有自动待办时，若限定手选接力在进入 `drain()` 前所属批次已结算或替换，

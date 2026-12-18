@@ -280,6 +280,12 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         return body(state)
     }
 
+    func tryAcquireLockForTesting() -> Bool {
+        guard lock.try() else { return false }
+        lock.unlock()
+        return true
+    }
+
     public func retainBatchResult(_ generation: UInt64) {
         guard generation > 0 else { return }
         lock.lock()
