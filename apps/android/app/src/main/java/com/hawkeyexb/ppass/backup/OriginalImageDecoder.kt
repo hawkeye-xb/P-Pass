@@ -756,22 +756,35 @@ internal data class DecodedOriginalBase(
  * 计算未放大态或底图态的安全 2 的幂次下采样计划：
  * 长边不超过 `minOf(maxEdgePx, max(viewportW, viewportH, 1024))` 且解码像素字节数不超过 16 MiB。
  */
+internal fun exceedsRgbaByteBudget(
+    width: Int,
+    height: Int,
+    maxBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+): Boolean {
+    if (width <= 0 || height <= 0 || maxBytes <= 0L) return true
+    val maxPixels = maxBytes / 4L
+    if (maxPixels <= 0L) return true
+    return width.toLong() > maxPixels / height.toLong()
+}
+
 internal fun computeFullFrameRgbaBytes(
     width: Int,
     height: Int,
 ): Long {
     if (width <= 0 || height <= 0) return 0L
-    return width.toLong() * height.toLong() * 4L
+    val pixels = width.toLong() * height.toLong()
+    return if (pixels > Long.MAX_VALUE / 4L) Long.MAX_VALUE else pixels * 4L
 }
 
 internal fun exceedsImageDecoderFullFrameBudget(
     width: Int,
     height: Int,
     maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
-): Boolean {
-    if (width <= 0 || height <= 0 || maxIntermediateBytes <= 0L) return true
-    return computeFullFrameRgbaBytes(width = width, height = height) > maxIntermediateBytes
-}
+): Boolean = exceedsRgbaByteBudget(
+    width = width,
+    height = height,
+    maxBytes = maxIntermediateBytes,
+)
 
 internal fun exceedsImageDecoderFullFrameBudgetForHeif(
     displayWidth: Int,
@@ -780,13 +793,9 @@ internal fun exceedsImageDecoderFullFrameBudgetForHeif(
     encodedHeight: Int?,
     maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
 ): Boolean {
-    if (displayWidth <= 0 || displayHeight <= 0 || maxIntermediateBytes <= 0L) return true
-    if (encodedWidth == null || encodedHeight == null || encodedWidth <= 0 || encodedHeight <= 0) {
-        return true
-    }
-    val encodedBytes = computeFullFrameRgbaBytes(width = encodedWidth, height = encodedHeight)
-    val displayBytes = computeFullFrameRgbaBytes(width = displayWidth, height = displayHeight)
-    return maxOf(encodedBytes, displayBytes) > maxIntermediateBytes
+    if (encodedWidth == null || encodedHeight == null) return true
+    return exceedsRgbaByteBudget(width = encodedWidth, height = encodedHeight, maxBytes = maxIntermediateBytes) ||
+        exceedsRgbaByteBudget(width = displayWidth, height = displayHeight, maxBytes = maxIntermediateBytes)
 }
 
 internal fun computeAospDecodeSizeBytes(
@@ -798,7 +807,8 @@ internal fun computeAospDecodeSizeBytes(
     val s = sampleSize.coerceAtLeast(1).toLong()
     val decodeW = (rawWidth.toLong() + s - 1L) / s
     val decodeH = (rawHeight.toLong() + s - 1L) / s
-    return decodeW * decodeH * 4L
+    val pixels = decodeW * decodeH
+    return if (pixels > Long.MAX_VALUE / 4L) Long.MAX_VALUE else pixels * 4L
 }
 
 internal fun computeAospImageDecoderEffectiveSampleSize(
@@ -884,7 +894,7 @@ internal fun computeVisibleRegionTilePlan(
     while (sample < 64) {
         val sw = (regionW / sample).coerceAtLeast(1)
         val sh = (regionH / sample).coerceAtLeast(1)
-        if (sw.toLong() * sh.toLong() * 4L <= maxBitmapBytes) break
+        if (!exceedsRgbaByteBudget(width = sw, height = sh, maxBytes = maxBitmapBytes)) break
         sample *= 2
     }
     return VisibleRegionTilePlan(

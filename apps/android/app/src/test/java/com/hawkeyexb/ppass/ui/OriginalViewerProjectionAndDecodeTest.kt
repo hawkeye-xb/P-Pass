@@ -49,6 +49,7 @@ import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
 import com.hawkeyexb.ppass.backup.configureOrientationMatrix
 import com.hawkeyexb.ppass.backup.exceedsImageDecoderFullFrameBudget
 import com.hawkeyexb.ppass.backup.exceedsImageDecoderFullFrameBudgetForHeif
+import com.hawkeyexb.ppass.backup.exceedsRgbaByteBudget
 import com.hawkeyexb.ppass.backup.fallbackIsoBmffDecoderCapability
 import com.hawkeyexb.ppass.backup.inspectImirProbeBitmap
 import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
@@ -739,6 +740,24 @@ class OriginalViewerProjectionAndDecodeTest {
         )
         assertNotNull("Rotated 2400x1600 HEIC (14.65 MiB) must allow ImageDecoder tile params", rotatedAllowedParams)
 
+        // Int.MAX_VALUE x Int.MAX_VALUE overflow trap (wrapping -17179869180 in Long): must saturate/divide and skip!
+        assertEquals(Long.MAX_VALUE, computeFullFrameRgbaBytes(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals(Long.MAX_VALUE, computeAospDecodeSizeBytes(Int.MAX_VALUE, Int.MAX_VALUE, 1))
+        assertTrue(exceedsRgbaByteBudget(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertTrue(exceedsImageDecoderFullFrameBudget(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertTrue(exceedsImageDecoderFullFrameBudgetForHeif(1000, 1000, Int.MAX_VALUE, Int.MAX_VALUE))
+        assertNull(
+            computeImageDecoderTileParams(
+                decoderWidth = 1000,
+                decoderHeight = 1000,
+                decoderSpaceRect = RawSensorRect(left = 0, top = 0, right = 500, bottom = 500),
+                sampleSize = 1,
+                encodedWidth = Int.MAX_VALUE,
+                encodedHeight = Int.MAX_VALUE,
+                requireEncodedBounds = true,
+            ),
+        )
+
         // 3. Within-budget HEIC frames (<= 16 MiB full-frame RGBA) still allow bounded crop tiling
         val withinBudgetCases = listOf(
             2048 to 2048,
@@ -860,6 +879,17 @@ class OriginalViewerProjectionAndDecodeTest {
             assertEquals(2112, clapBypassMeta.rawWidth)
             assertEquals(1952, clapBypassMeta.rawHeight)
 
+            val overflowIspeBytes = buildSyntheticHeicBytes(
+                rawWidth = Int.MAX_VALUE,
+                rawHeight = Int.MAX_VALUE,
+                clapDims = 1000 to 1000,
+            )
+            val overflowIspeMeta = overflowIspeBytes.inputStream().use(::parseHeifContainerMeta)!!
+            assertEquals(Int.MAX_VALUE, overflowIspeMeta.encodedWidth)
+            assertEquals(Int.MAX_VALUE, overflowIspeMeta.encodedHeight)
+            assertEquals(1000, overflowIspeMeta.rawWidth)
+            assertEquals(1000, overflowIspeMeta.rawHeight)
+
             val missingIspeBytes = buildSyntheticHeicBytes(
                 rawWidth = 1000,
                 rawHeight = 1000,
@@ -874,6 +904,7 @@ class OriginalViewerProjectionAndDecodeTest {
 
             for ((label, meta, dims) in listOf(
                 Triple("clap_cropped_over_ispe", clapBypassMeta, 2112 to 1952),
+                Triple("overflow_ispe_small_clap", overflowIspeMeta, 1000 to 1000),
                 Triple("missing_primary_ispe", missingIspeMeta, 1000 to 1000),
             )) {
                 currentDim.set(dims)
