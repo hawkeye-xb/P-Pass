@@ -1,5 +1,5 @@
 // iOS 26+ BGContinuedProcessingTask 的纯业务策略与细粒度进度计算（纯 Swift，可在 macOS host 与 iOS 模拟器单测）。
-// 1. 触发策略：严格只允许前台用户发起或前台传输中切后台瞬间提交；禁止纯后台静默唤醒提交。
+// 1. 触发策略：严格只允许当前仍在前台的用户显式动作（手选、继续/重试）提交；禁止 `.background` 切后台补提、自动备份轮次与纯后台静默唤醒提交。
 // 2. 细粒度进度：每项 1000 单位，折算 iCloud 拉取（0...300）与 QUIC 分片发送（300...999 / 0...999）单调推进，防大视频被系统判 stalled。
 // 3. 锁屏隐私红线：展示模型仅携带项序号、总数与百分比，结构上杜绝文件名、相册名、电脑名与节点 ID 泄露。
 import Foundation
@@ -10,7 +10,7 @@ public enum ContinuedBackupOrigin: Equatable, Sendable {
     case foregroundPicked
     /// 用户在前台点击「继续 / 重试」启动备份。
     case foregroundUserAction
-    /// App 处于前台正在传输（`status.phase == .running` 且 `pending > 0` 或 `processingPicked`）切入后台瞬间。
+    /// 切入后台回调（`scenePhase(.background)`）：App 已离开活跃前台且不能为自动备份轮次补提，战略上禁止提交。
     case foregroundEnteringBackground
     /// 纯后台静默唤醒（`BGAppRefreshTask` / `BGProcessingTask` / `nightly`）：禁止提交持续后台任务。
     case backgroundSilentWake
@@ -42,20 +42,141 @@ public struct ContinuedBackupContext: Equatable, Sendable {
     }
 }
 
-/// 持续后台任务提交准入策略。
+/// 持续后台任务提交准入策略与终态归类。
 public enum ContinuedBackupPolicy {
-    /// 仅在已配对且严格前台用户发起路径返回 `true`；纯后台静默唤醒与非前台场景恒返回 `false`。
+    /// 仅在已配对且严格当前前台明确用户发起路径（`.foregroundPicked` / `.foregroundUserAction`）返回 `true`；
+    /// `.background` 切后台过渡（`.foregroundEnteringBackground`）、自动备份轮次、纯后台静默唤醒与非前台场景恒返回 `false`。
     public static func shouldSubmit(origin: ContinuedBackupOrigin, context: ContinuedBackupContext) -> Bool {
         guard context.isPaired, context.isForeground else { return false }
         switch origin {
-        case .backgroundSilentWake:
+        case .backgroundSilentWake, .foregroundEnteringBackground:
             return false
         case .foregroundPicked:
             return context.hasOpenPicked || context.processingPicked
         case .foregroundUserAction:
             return true
-        case .foregroundEnteringBackground:
-            return context.phase == .running && (context.pending > 0 || context.processingPicked)
+        }
+    }
+
+    /// 引擎结束或进入等待态时判定持续后台任务的收口语义：
+    /// - 只读/无写权限受限（`!canWrite` / `.entitlementBlocked`）或断连（`.disconnected`）：严禁报 `.completed`，统一按 `.failed(nil)` 收口；
+    /// - `.idle`：若本次追踪的手选批次存在新增失败项（`picked.failed > baselinePickedFailed`）或仍有未结项（`picked.open > 0`），必须按 `.failed(nil)` 报失败，严禁虚报 100% 完成；否则正常传完（`success: true`）；
+    /// - `.paused`：用户主动暂停，干净收口不亮红叹号（`success: true`）；
+    /// - `.waiting`：仅 `.wifi` / `.battery` / `.disabled` 等非故障策略条件等待干净收口（`success: true`）；
+    ///   其余（含 `.desktopUnreachable`、`.originalUnavailable`、`.executionBlocked` 与存储/协议错误）如实报 `false`。
+    public static func outcome(
+        for view: EngineView,
+        trackedPicked: PickedBatchSummary? = nil,
+        baselinePickedFailed: Int = 0,
+        settleReason: FlowEngine.CycleSettleReason = .none,
+        canWrite: Bool = true,
+        hasOpenPicked: Bool = false
+    ) -> ContinuedBackupOutcome {
+        if !canWrite || settleReason == .entitlementBlocked || settleReason == .disconnected {
+            return .failed(nil)
+        }
+        switch view.state {
+        case .idle:
+            if let picked = trackedPicked, picked.failed > baselinePickedFailed || picked.open > 0 {
+                return .failed(nil)
+            }
+            return .completed
+        case .paused:
+            return .pausedByUser
+        case .waiting:
+            guard let reason = view.waitReason else {
+                return .failed(nil)
+            }
+            switch reason {
+            case .wifi, .battery:
+                if (trackedPicked?.open ?? 0) > 0 || hasOpenPicked {
+                    return .waitingRequiresForeground(reason)
+                }
+                return .waitingNonFault(reason)
+            case .disabled:
+                return .waitingNonFault(reason)
+            case .executionBlocked, .notPaired, .desktopUnreachable,
+                 .desktopStorageFull, .desktopLibraryUnavailable, .desktopStorageError,
+                 .desktopInternal, .phoneOutdated, .desktopOutdated,
+                 .unexpectedError, .originalUnavailable, .localStorageFull, .sourceUnavailable:
+                return .failed(reason)
+            }
+        case .running:
+            return .failed(view.waitReason)
+        }
+    }
+
+    /// 当持续任务请求尚处于未启动的 `pending` 阶段时，判断是否应立即撤销。
+    /// - 只读受限（`!canWrite` / `.entitlementBlocked`）：立即撤单并记为 `.failed(nil)`，严禁借手选未传完继续接力；
+    /// - `.idle` 且无合法手选接力、`paused`、除 `.executionBlocked` 外的 `.waiting`：立即撤销（若本次手选存在失败/未结项则返回 `.failed(nil)`）；
+    /// - `.idle` 且明确允许手选接力（`hasOpenPicked && allowsPickedBackgroundHandoff`）或 `.waiting(.executionBlocked)`：保留等待接力。
+    public static func shouldCancelPending(
+        view: EngineView,
+        hasOpenPicked: Bool,
+        trackedPicked: PickedBatchSummary? = nil,
+        baselinePickedFailed: Int = 0,
+        settleReason: FlowEngine.CycleSettleReason = .none,
+        canWrite: Bool = true,
+        allowsPickedBackgroundHandoff: Bool = true,
+        hasOpenPickedForWaiting: Bool = false
+    ) -> ContinuedBackupOutcome? {
+        if !canWrite || settleReason == .entitlementBlocked {
+            return .failed(nil)
+        }
+        switch view.state {
+        case .running:
+            return nil
+        case .idle:
+            if hasOpenPicked && allowsPickedBackgroundHandoff { return nil }
+            return outcome(
+                for: view,
+                trackedPicked: trackedPicked,
+                baselinePickedFailed: baselinePickedFailed,
+                settleReason: settleReason,
+                canWrite: canWrite
+            )
+        case .paused:
+            return .pausedByUser
+        case .waiting:
+            if view.waitReason == .executionBlocked {
+                return nil
+            }
+            return outcome(
+                for: view,
+                trackedPicked: trackedPicked,
+                baselinePickedFailed: baselinePickedFailed,
+                settleReason: settleReason,
+                canWrite: canWrite,
+                hasOpenPicked: hasOpenPickedForWaiting
+            )
+        }
+    }
+}
+
+/// 持续后台任务的展示阶段（仅控制脱敏标题/副标题语义，不暴露敏感明细）。
+public enum ContinuedBackupDisplayPhase: Equatable, Sendable {
+    case inProgress
+    case completed
+    case paused
+    case waiting
+    case waitingRequiresForeground
+}
+
+/// 持续后台任务终态分类。
+public enum ContinuedBackupOutcome: Equatable, Sendable {
+    case completed
+    case pausedByUser
+    case waitingNonFault(WaitReason)
+    case waitingRequiresForeground(WaitReason)
+    case failed(WaitReason?)
+
+    /// 上报给 `BGTask.setTaskCompleted(success:)` 的布尔值：仅真实故障或被系统打断报 `false`。
+    public var taskSucceeded: Bool {
+        switch self {
+        case .completed, .pausedByUser, .waitingNonFault, .waitingRequiresForeground:
+            return true
+        case .failed:
+            return false
         }
     }
 }
@@ -68,22 +189,81 @@ public struct ContinuedBackupDisplay: Equatable, Sendable {
     public let totalItems: Int
     /// 总体完成百分比（0...100）。
     public let percent: Int
+    /// 当前展示阶段。
+    public let phase: ContinuedBackupDisplayPhase
 
-    public init(currentItemIndex: Int, totalItems: Int, percent: Int) {
+    public init(
+        currentItemIndex: Int,
+        totalItems: Int,
+        percent: Int,
+        phase: ContinuedBackupDisplayPhase = .inProgress
+    ) {
         let safeTotal = max(totalItems, 1)
         self.totalItems = safeTotal
         self.currentItemIndex = min(max(currentItemIndex, 1), safeTotal)
         self.percent = min(max(percent, 0), 100)
+        self.phase = phase
     }
+
+    /// 构造终态脱敏展示数据（真实故障返回 `nil`）。
+    public static func terminal(
+        for outcome: ContinuedBackupOutcome,
+        totalItems: Int,
+        currentItemIndex: Int,
+        percent: Int
+    ) -> ContinuedBackupDisplay? {
+        switch outcome {
+        case .completed:
+            return ContinuedBackupDisplay(currentItemIndex: totalItems, totalItems: totalItems, percent: 100, phase: .completed)
+        case .pausedByUser:
+            return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: .paused)
+        case .waitingNonFault(let reason):
+            let phase: ContinuedBackupDisplayPhase = reason == .disabled ? .paused : .waiting
+            return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: phase)
+        case .waitingRequiresForeground:
+            return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: .waitingRequiresForeground)
+        case .failed:
+            return nil
+        }
+    }
+}
+
+/// 持续后台任务当前会话的工作范围：纯手选轮次绝不计入自动备份待办。
+public enum ContinuedBackupWorkScope: Equatable, Sendable {
+    case pickedOnly
+    case includesAuto
 }
 
 /// 默认脱敏文案格式化器（无宿主本地化资源时的安全回退；宿主 App 注入 `L.s` / `L.f` 本地化闭包）。
 public enum ContinuedBackupCopy {
     public static func defaultFormat(_ display: ContinuedBackupDisplay) -> (title: String, subtitle: String) {
-        (
-            title: "Backing up photos",
-            subtitle: "Backing up item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
-        )
+        switch display.phase {
+        case .inProgress:
+            return (
+                title: "Backing up photos",
+                subtitle: "Backing up item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
+            )
+        case .completed:
+            return (
+                title: "Backup complete",
+                subtitle: "Completed \(display.totalItems) of \(display.totalItems) · 100%"
+            )
+        case .paused:
+            return (
+                title: "Backup paused",
+                subtitle: "Resume anytime in P-Pass"
+            )
+        case .waiting:
+            return (
+                title: "Backup paused",
+                subtitle: "Will resume automatically when ready"
+            )
+        case .waitingRequiresForeground:
+            return (
+                title: "Backup paused",
+                subtitle: "Return to P-Pass to resume"
+            )
+        }
     }
 }
 
@@ -101,17 +281,26 @@ public struct ContinuedBackupSnapshot: Equatable, Sendable {
         self.current = current
     }
 
-    /// 从引擎视图与手选批次汇总提取进度快照。
+    /// 从引擎视图与手选批次汇总提取进度快照（`scope == .pickedOnly` 时严格屏蔽自动待办，绝不叠加自动总数/完成数）。
     public static func from(
         view: EngineView,
         picked: PickedBatchSummary? = nil,
-        includeSettledPicked: Bool = false
+        includeSettledPicked: Bool = false,
+        scope: ContinuedBackupWorkScope = .includesAuto
     ) -> ContinuedBackupSnapshot {
-        let autoDone = max(0, view.doneThisRound)
-        let autoPending = max(0, view.pending)
+        let autoDone: Int
+        let autoPending: Int
+        switch scope {
+        case .pickedOnly:
+            autoDone = 0
+            autoPending = 0
+        case .includesAuto:
+            autoDone = max(0, view.doneThisRound)
+            autoPending = max(0, view.pending)
+        }
         let pickedDone: Int
         let pickedOpen: Int
-        if let p = picked, p.open > 0 || view.processingPicked || includeSettledPicked {
+        if let p = picked, scope == .pickedOnly || p.open > 0 || view.processingPicked || includeSettledPicked {
             pickedDone = max(0, p.settled)
             pickedOpen = max(0, p.open)
         } else {
@@ -157,22 +346,80 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
     private var lastFetchingMediaId: String?
     private var currentItemUsedICloud = false
     private var sessionHadPicked = false
+    private var workScope: ContinuedBackupWorkScope
     private var lastDisplay: ContinuedBackupDisplay?
     private var lastTitleUpdateAt: Date?
 
-    public init(initialTotalItems: Int = 1, titleThrottleInterval: TimeInterval = defaultTitleThrottleInterval) {
+    public init(
+        initialTotalItems: Int = 1,
+        initialSessionHadPicked: Bool = false,
+        workScope: ContinuedBackupWorkScope = .includesAuto,
+        titleThrottleInterval: TimeInterval = defaultTitleThrottleInterval
+    ) {
         self.maxTotalItems = max(initialTotalItems, 1)
+        self.sessionHadPicked = initialSessionHadPicked
+        self.workScope = workScope
         self.titleThrottleInterval = titleThrottleInterval
     }
 
+    /// 同一持续任务会话中途收到用户手动「继续/重试」等含自动备份请求或开始传输自动项时升级工作范围。
+    public func upgradeToIncludesAuto() {
+        lock.lock()
+        workScope = .includesAuto
+        lock.unlock()
+    }
+
+    /// 混合继续请求因切后台缩窄为仅传原手选批次接力时，切换工作范围并按该手选批次重算进度总数与完成基线，防止将未传输的自动待办标成 100%。
+    @discardableResult
+    public func narrowToPickedOnly(picked: PickedBatchSummary?, now: Date = Date()) -> ContinuedBackupProgressUpdate {
+        lock.lock()
+        workScope = .pickedOnly
+        sessionHadPicked = true
+        let total = max(picked?.total ?? 1, 1)
+        let completed = min(max(picked?.settled ?? 0, 0), total)
+        maxTotalItems = total
+        lastCompletedItems = completed
+        lastFetchingMediaId = nil
+        currentItemUsedICloud = false
+        let totalUnits = Int64(total) * Self.unitsPerItem
+        let units = min(totalUnits, Int64(completed) * Self.unitsPerItem)
+        maxCompletedUnits = units
+        let currentItemIndex = min(completed + 1, total)
+        let percent = Int((Double(units) * 100.0 / Double(totalUnits)).rounded(.down))
+        let display = ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: total, percent: percent)
+        lastDisplay = display
+        lastTitleUpdateAt = now
+        lock.unlock()
+        return ContinuedBackupProgressUpdate(
+            totalUnitCount: totalUnits,
+            completedUnitCount: units,
+            display: display,
+            shouldUpdateTitle: true
+        )
+    }
+
     public func update(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) -> ContinuedBackupProgressUpdate {
+        let isAutoTransferActive: Bool = {
+            guard view.state == .running, !view.processingPicked else { return false }
+            if let current = view.current, current.orderId < PickedQueue.sequenceBase {
+                return true
+            }
+            if let fetching = view.fetching, !fetching.mediaId.hasPrefix("picked-") {
+                return true
+            }
+            return false
+        }()
         lock.lock()
         if let p = picked, p.open > 0 || view.processingPicked {
             sessionHadPicked = true
         }
+        if workScope == .pickedOnly && isAutoTransferActive {
+            workScope = .includesAuto
+        }
         let hadPicked = sessionHadPicked
+        let scope = workScope
         lock.unlock()
-        let snapshot = ContinuedBackupSnapshot.from(view: view, picked: picked, includeSettledPicked: hadPicked)
+        let snapshot = ContinuedBackupSnapshot.from(view: view, picked: picked, includeSettledPicked: hadPicked, scope: scope)
         return update(snapshot: snapshot, now: now)
     }
 
@@ -258,12 +505,35 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         )
     }
 
-    /// 正常收尾时推进到 100%。
-    public func completeAll() -> (totalUnitCount: Int64, completedUnitCount: Int64) {
+    /// 正常收尾时推进到 100% 并返回完成态脱敏展示模型。
+    public func completeAll() -> (totalUnitCount: Int64, completedUnitCount: Int64, display: ContinuedBackupDisplay) {
         lock.lock()
         defer { lock.unlock() }
         let totalUnits = Int64(maxTotalItems) * Self.unitsPerItem
         maxCompletedUnits = totalUnits
-        return (totalUnits, totalUnits)
+        let display = ContinuedBackupDisplay(
+            currentItemIndex: maxTotalItems,
+            totalItems: maxTotalItems,
+            percent: 100,
+            phase: .completed
+        )
+        lastDisplay = display
+        return (totalUnits, totalUnits, display)
+    }
+
+    /// 根据引擎终态构造绕过节流的收口展示模型；真实故障返回 `nil`。
+    public func terminalDisplay(for outcome: ContinuedBackupOutcome) -> ContinuedBackupDisplay? {
+        lock.lock()
+        defer { lock.unlock() }
+        let totalItems = max(maxTotalItems, 1)
+        let totalUnits = Int64(totalItems) * Self.unitsPerItem
+        let currentItemIndex = min(lastCompletedItems + 1, totalItems)
+        let percent = Int((Double(maxCompletedUnits) * 100.0 / Double(totalUnits)).rounded(.down))
+        return ContinuedBackupDisplay.terminal(
+            for: outcome,
+            totalItems: totalItems,
+            currentItemIndex: currentItemIndex,
+            percent: percent
+        )
     }
 }

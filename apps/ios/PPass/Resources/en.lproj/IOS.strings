@@ -142,9 +142,15 @@
 "backup_merged_duplicates_hint" = "%ld duplicate copies merged";
 "confirm_action" = "Confirm";
 
-/* #2204: iOS 26+ BGContinuedProcessingTask Dynamic Island / Lock Screen copy (generic title + item count/percent only; no file name, album name, computer name, or node ID). */
+/* #2204 / #2423: iOS 26+ BGContinuedProcessingTask Dynamic Island / Lock Screen copy (generic title + item count/percent only; no file name, album name, computer name, or node ID). */
 "continued_backup_title" = "Backing up photos";
 "continued_backup_subtitle" = "Backing up item %1$ld of %2$ld · %3$ld%%";
+"continued_backup_completed_title" = "Backup complete";
+"continued_backup_completed_subtitle" = "Completed %1$ld of %2$ld · 100%%";
+"continued_backup_paused_title" = "Backup paused";
+"continued_backup_paused_subtitle" = "Resume anytime in P-Pass";
+"continued_backup_waiting_subtitle" = "Will resume automatically when ready";
+"continued_backup_waiting_foreground_subtitle" = "Return to P-Pass to resume";
 
 /* #2246: iOS-only quiet review prompt banner and persistent More screen App Store rating entry (no StoreKit modal popup). */
 "review_prompt_banner_body" = "%ld photos backed up. If P-Pass helps, please leave a review.";

@@ -342,7 +342,12 @@ final class LiveBackend: @unchecked Sendable {
             logger: logger
         )
         entitlementStore.primeFromLocalLedgerIfNeeded()
-        entitlementAccess.update(state: entitlementStore.state, hasCompletedStoreKitCheck: entitlementStore.hasCompletedStoreKitCheck)
+        _ = Self.applyEntitlementStateUpdate(
+            entitlementAccess: entitlementAccess,
+            window: window,
+            newState: entitlementStore.state,
+            storeKitVerified: entitlementStore.hasCompletedStoreKitCheck
+        )
         let entitlementBox = self.entitlementAccess
         // 未配对或试用到期只读时不向系统注册任何后台唤醒任务，同时保留唤醒计划以便宽限/买断后无缝恢复
         scheduler = PlannedWakeScheduler(
@@ -354,12 +359,7 @@ final class LiveBackend: @unchecked Sendable {
         )
         continuedBackup = ContinuedBackupController(
             logger: logger,
-            formatCopy: { display in
-                (
-                    title: L.s("continued_backup_title"),
-                    subtitle: L.f("continued_backup_subtitle", display.currentItemIndex, display.totalItems, display.percent)
-                )
-            }
+            formatCopy: Self.formatContinuedBackupCopy
         )
 
         let plane = self.plane
@@ -535,7 +535,16 @@ final class LiveBackend: @unchecked Sendable {
             }
         )
         engineBox.engine = engine
-        continuedBackup.setTarget(engine: engine, window: window, hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() })
+        continuedBackup.setTarget(
+            engine: engine,
+            window: window,
+            hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() },
+            pickedState: { [pickedStore] in pickedStore.currentState() },
+            withLockedPickedState: { [pickedStore] body in pickedStore.withLockedState(body) },
+            retainPickedBatch: { [pickedStore] in pickedStore.retainBatchResult($0) },
+            releasePickedBatch: { [pickedStore] in pickedStore.releaseBatchResult($0) },
+            canWrite: { entitlementBox.canWriteAndCleanup }
+        )
         catchup = ForegroundCatchup(engine: engine)
         sentinel = SentinelStore(directory: dir, logger: logger)
         let loss = pairingLoss
@@ -636,8 +645,12 @@ final class LiveBackend: @unchecked Sendable {
         }
         entitlementStore.onStateEvaluated = { [weak self] newState, storeKitVerified in
             guard let self else { return }
-            let previous = self.entitlementAccess.snapshot()
-            self.entitlementAccess.update(state: newState, hasCompletedStoreKitCheck: storeKitVerified)
+            let previous = Self.applyEntitlementStateUpdate(
+                entitlementAccess: self.entitlementAccess,
+                window: self.window,
+                newState: newState,
+                storeKitVerified: storeKitVerified
+            )
             self.handleEntitlementEvaluated(
                 previousWritable: previous.state.canWriteAndCleanup,
                 previousStoreKitVerified: previous.hasCompletedStoreKitCheck,
@@ -1038,31 +1051,173 @@ final class LiveBackend: @unchecked Sendable {
         await evaluateNotices(useCachedAlbumsOnly: true)
     }
 
-    /// 严格前台路径申请 iOS 26+ 持续后台任务（纯后台静默唤醒恒被策略拒绝；iOS 16–25 自动回退 beginBackgroundTask）。
-    func requestContinuedBackup(origin: ContinuedBackupOrigin) {
-        guard entitlementAccess.canWriteAndCleanup else { return }
-        let view = latestViewBox.get()
-        let summary = picked.summary()
-        let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
-        let context = ContinuedBackupContext(
-            isForeground: window.isAppActive,
-            isPaired: paired,
-            phase: window.status.phase,
-            pending: view.pending,
-            processingPicked: window.status.processingPicked || view.processingPicked,
-            hasOpenPicked: picked.hasOpen()
-        )
-        let totalItems: Int
-        switch origin {
-        case .foregroundPicked:
-            totalItems = max(summary?.total ?? 0, view.pending, 1)
-        case .foregroundUserAction, .foregroundEnteringBackground:
-            totalItems = max(view.doneThisRound + view.pending + (summary?.open ?? 0), 1)
-        case .backgroundSilentWake:
-            totalItems = 1
+    static func formatContinuedBackupCopy(_ display: ContinuedBackupDisplay) -> (title: String, subtitle: String) {
+        switch display.phase {
+        case .inProgress:
+            return (
+                title: L.s("continued_backup_title"),
+                subtitle: L.f("continued_backup_subtitle", display.currentItemIndex, display.totalItems, display.percent)
+            )
+        case .completed:
+            return (
+                title: L.s("continued_backup_completed_title"),
+                subtitle: L.f("continued_backup_completed_subtitle", display.totalItems, display.totalItems)
+            )
+        case .paused:
+            return (
+                title: L.s("continued_backup_paused_title"),
+                subtitle: L.s("continued_backup_paused_subtitle")
+            )
+        case .waiting:
+            return (
+                title: L.s("continued_backup_paused_title"),
+                subtitle: L.s("continued_backup_waiting_subtitle")
+            )
+        case .waitingRequiresForeground:
+            return (
+                title: L.s("continued_backup_paused_title"),
+                subtitle: L.s("continued_backup_waiting_foreground_subtitle")
+            )
         }
-        let initial = ContinuedBackupDisplay(currentItemIndex: 1, totalItems: totalItems, percent: 0)
-        _ = continuedBackup.request(origin: origin, context: context, initialDisplay: initial)
+    }
+
+    /// 在主线程实时读取系统当前前台激活状态：`.active` 且前台场景处于 `.foregroundActive` 才视为真正处于活跃前台；
+    /// `.inactive` 与 `.background` 一律拒绝（不依赖忽略 `.inactive` 的缓存标志位 `window.isAppActive`）。
+    @MainActor
+    static func isSystemForegroundActive(
+        applicationState: UIApplication.State = UIApplication.shared.applicationState,
+        sceneStates: [UIScene.ActivationState] = UIApplication.shared.connectedScenes.map(\.activationState)
+    ) -> Bool {
+        guard applicationState == .active else { return false }
+        if sceneStates.isEmpty { return true }
+        return sceneStates.contains(.foregroundActive)
+    }
+
+    /// 在主线程实际提交边界同步核验真实前台 `.active` 状态后原子提交持续后台任务，消除异步恢复回到非活跃态后的越界提交。
+    @discardableResult
+    static func requestContinuedBackupAtMainBoundary(
+        origin: ContinuedBackupOrigin,
+        canWrite: @escaping @Sendable () -> Bool,
+        isLiveForegroundActive: @escaping @MainActor @Sendable () -> Bool = { isSystemForegroundActive() },
+        isPaired: Bool,
+        readWindowPhase: @escaping @MainActor @Sendable () -> LoopPhase,
+        readProcessingPicked: @escaping @MainActor @Sendable () -> Bool,
+        readLatestView: @escaping @MainActor @Sendable () -> EngineView,
+        readPickedSummary: @escaping @MainActor @Sendable () -> PickedBatchSummary?,
+        readHasOpenPicked: @escaping @MainActor @Sendable () -> Bool,
+        readAutoRuleEnabled: @escaping @MainActor @Sendable () -> Bool = { true },
+        pickedBatchReceipt: PickedBatchReceipt? = nil,
+        submit: @escaping @MainActor @Sendable (ContinuedBackupOrigin, ContinuedBackupContext, ContinuedBackupDisplay, ContinuedBackupWorkScope) -> Bool
+    ) async -> Bool {
+        await MainActor.run {
+            guard canWrite() else { return false }
+            let liveForeground = isLiveForegroundActive()
+            guard liveForeground else { return false }
+            let view = readLatestView()
+            let summary = readPickedSummary()
+            let hasOpenPicked = readHasOpenPicked()
+            let processingPicked = readProcessingPicked() || view.processingPicked
+            let autoRuleEnabled = readAutoRuleEnabled()
+            let context = ContinuedBackupContext(
+                isForeground: liveForeground,
+                isPaired: isPaired,
+                phase: readWindowPhase(),
+                pending: view.pending,
+                processingPicked: processingPicked,
+                hasOpenPicked: hasOpenPicked
+            )
+            let workScope: ContinuedBackupWorkScope
+            switch origin {
+            case .foregroundPicked:
+                workScope = .pickedOnly
+            case .foregroundUserAction:
+                let pickedFocused = pickedBatchReceipt != nil || hasOpenPicked || processingPicked
+                workScope = (!autoRuleEnabled && pickedFocused) ? .pickedOnly : .includesAuto
+            case .backgroundSilentWake, .foregroundEnteringBackground:
+                workScope = .includesAuto
+            }
+            let totalItems: Int
+            switch origin {
+            case .foregroundPicked:
+                if let receipt = pickedBatchReceipt {
+                    totalItems = max(receipt.total, summary?.total ?? 0, 1)
+                } else {
+                    totalItems = ContinuedBackupSnapshot.from(
+                        view: view,
+                        picked: summary,
+                        includeSettledPicked: hasOpenPicked || processingPicked,
+                        scope: .pickedOnly
+                    ).totalItems
+                }
+            case .foregroundUserAction:
+                let hasPicked = pickedBatchReceipt != nil || hasOpenPicked || processingPicked
+                let snapTotal = ContinuedBackupSnapshot.from(
+                    view: view,
+                    picked: summary,
+                    includeSettledPicked: hasPicked,
+                    scope: workScope
+                ).totalItems
+                totalItems = max(pickedBatchReceipt?.total ?? 0, snapTotal, 1)
+            case .backgroundSilentWake, .foregroundEnteringBackground:
+                totalItems = 1
+            }
+            let initial = ContinuedBackupDisplay(currentItemIndex: 1, totalItems: totalItems, percent: 0)
+            return submit(origin, context, initial, workScope)
+        }
+    }
+
+    /// 严格前台用户显式动作入口申请 iOS 26+ 持续后台任务（自动轮次、`.background` 切后台及纯后台静默唤醒恒被策略拒绝；iOS 16–25 不建请求并沿用 beginBackgroundTask）。
+    @discardableResult
+    func requestContinuedBackup(
+        origin: ContinuedBackupOrigin,
+        cycleGeneration: UInt64? = nil,
+        pickedBatchGeneration: UInt64? = nil,
+        pickedBatchReceipt: PickedBatchReceipt? = nil
+    ) async -> Bool {
+        guard entitlementAccess.canWriteAndCleanup else { return false }
+        let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
+        let entitlementBox = entitlementAccess
+        let viewBox = latestViewBox
+        let window = window
+        let picked = picked
+        let autoRule = autoRule
+        let continuedBackup = continuedBackup
+        return await Self.requestContinuedBackupAtMainBoundary(
+            origin: origin,
+            canWrite: { entitlementBox.canWriteAndCleanup },
+            isPaired: paired,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { viewBox.get() },
+            readPickedSummary: { pickedBatchReceipt.flatMap { picked.summary(forBatchGeneration: $0.batchGeneration) } ?? picked.summary() },
+            readHasOpenPicked: { picked.hasOpen() },
+            readAutoRuleEnabled: { autoRule.stored() ?? false },
+            pickedBatchReceipt: pickedBatchReceipt,
+            submit: { origin, context, initial, workScope in
+                continuedBackup.request(
+                    origin: origin,
+                    context: context,
+                    initialDisplay: initial,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedBatchReceipt?.batchGeneration ?? pickedBatchGeneration,
+                    pickedBatchReceipt: pickedBatchReceipt,
+                    workScope: workScope
+                )
+            }
+        )
+    }
+
+    /// 仅当引擎本次实际接受并写入暂停态后才按用户主动暂停收口持续任务，防止引擎已先于命令切入 `.waiting(.executionBlocked)` 时误撤接力请求。
+    @discardableResult
+    static func pauseForUserAction(
+        cancelBackfill: () async -> Void,
+        pauseEngine: () async -> Bool,
+        finishContinuedForUserPause: () -> Void
+    ) async -> Bool {
+        await cancelBackfill()
+        guard await pauseEngine() else { return false }
+        finishContinuedForUserPause()
+        return true
     }
 
     func start() {
@@ -1202,6 +1357,21 @@ final class LiveBackend: @unchecked Sendable {
         )
     }
 
+    /// 在 `ExecutionWindow` 同一串行边界内原子更新权限只读状态与窗口写资格，消除 `entitlementAccess` 已转只读但持续任务仍凭旧快照开窗的竞态。
+    @discardableResult
+    static func applyEntitlementStateUpdate(
+        entitlementAccess: EntitlementAccessBox,
+        window: ExecutionWindow,
+        newState: EntitlementState,
+        storeKitVerified: Bool
+    ) -> (state: EntitlementState, hasCompletedStoreKitCheck: Bool, noticeVersion: UInt64) {
+        window.syncWriteAccess(newState.canWriteAndCleanup) {
+            let previous = entitlementAccess.snapshot()
+            entitlementAccess.update(state: newState, hasCompletedStoreKitCheck: storeKitVerified)
+            return previous
+        }
+    }
+
     @MainActor
     private func handleEntitlementEvaluated(
         previousWritable: Bool,
@@ -1211,6 +1381,7 @@ final class LiveBackend: @unchecked Sendable {
     ) {
         if !newState.canWriteAndCleanup {
             scheduler.cancelPendingRequests()
+            continuedBackup.cancelForEntitlementBlocked()
             Task { [weak self] in
                 guard let self else { return }
                 await self.engine.suspendForReadOnlyEntitlement()
@@ -1349,13 +1520,22 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         let view = await backend.engine.view
         if view.state == .paused {
             guard backend.entitlementAccess.canWriteAndCleanup else { return }
-            if await backend.engine.resume() {
-                backend.requestContinuedBackup(origin: .foregroundUserAction)
+            let pickedReceipt = Self.openPickedReceipt(from: backend.picked.currentState())
+            if let cycleGeneration = await backend.engine.resumeCapturingCycle() {
+                await backend.requestContinuedBackup(
+                    origin: .foregroundUserAction,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedReceipt?.batchGeneration,
+                    pickedBatchReceipt: pickedReceipt
+                )
                 Task { _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive) }
             }
         } else {
-            await backend.livePhotoBackfill.cancelForUserStop()
-            _ = await backend.engine.pause()
+            _ = await LiveBackend.pauseForUserAction(
+                cancelBackfill: { await backend.livePhotoBackfill.cancelForUserStop() },
+                pauseEngine: { await backend.engine.pause() },
+                finishContinuedForUserPause: { backend.continuedBackup.finishForUserPause() }
+            )
         }
         await backend.refreshEngineState()
     }
@@ -1515,10 +1695,17 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func sendAllowedPhotos() async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
         let items = await Task.detached { PHAssetPayload.allowedImages() }.value
-        guard backend.picked.addBatch(items) > 0 else { return 0 }
-        let n = backend.picked.summary()?.total ?? 0
-        _ = await backend.engine.trigger(.pickedAdded)
-        backend.requestContinuedBackup(origin: .foregroundPicked)
+        let receipt = backend.picked.addBatchCapturingReceipt(items)
+        guard receipt.added > 0 else { return 0 }
+        let n = backend.picked.summary(forBatchGeneration: receipt.batchGeneration)?.total ?? receipt.total
+        if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
+            await backend.requestContinuedBackup(
+                origin: .foregroundPicked,
+                cycleGeneration: cycleGeneration,
+                pickedBatchGeneration: receipt.batchGeneration,
+                pickedBatchReceipt: receipt
+            )
+        }
         await backend.refreshEngineState()
         return n
     }
@@ -1527,19 +1714,45 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
-        let added = backend.picked.addBatch(items)
-        guard added > 0 else { return 0 }
-        _ = await backend.engine.trigger(.pickedAdded)
-        backend.requestContinuedBackup(origin: .foregroundPicked)
+        let receipt = backend.picked.addBatchCapturingReceipt(items)
+        guard receipt.added > 0 else { return 0 }
+        if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
+            await backend.requestContinuedBackup(
+                origin: .foregroundPicked,
+                cycleGeneration: cycleGeneration,
+                pickedBatchGeneration: receipt.batchGeneration,
+                pickedBatchReceipt: receipt
+            )
+        }
         await backend.refreshEngineState()
-        return added
+        return receipt.added
+    }
+
+    private static func openPickedReceipt(from state: PickedQueueState) -> PickedBatchReceipt? {
+        guard state.hasOpen else { return nil }
+        let batchSummary = state.summary(forBatchGeneration: state.batchGeneration) ?? state.summary
+        return PickedBatchReceipt(
+            batchGeneration: state.batchGeneration,
+            added: 0,
+            total: batchSummary?.total ?? 0,
+            baselineFailed: batchSummary?.failed ?? 0
+        )
     }
 
     func retryFailed() async throws {
         guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
-        let retried = try await command("retryFailed") { try await backend.engine.retryFailed() }
-        if retried > 0 {
-            backend.requestContinuedBackup(origin: .foregroundUserAction)
+        _ = try await command("retryFailed") {
+            let pickedReceipt = Self.openPickedReceipt(from: backend.picked.currentState())
+            let result = try await backend.engine.retryFailedCapturingCycle()
+            if result.retried > 0, let cycleGeneration = result.cycleGeneration {
+                await backend.requestContinuedBackup(
+                    origin: .foregroundUserAction,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedReceipt?.batchGeneration,
+                    pickedBatchReceipt: pickedReceipt
+                )
+            }
+            return result.retried
         }
     }
 

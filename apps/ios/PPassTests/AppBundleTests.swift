@@ -1,7 +1,10 @@
 #if canImport(BackgroundTasks)
 import BackgroundTasks
 #endif
-import PPassCore
+@testable import PPass
+@testable import PPassBackgroundTasks
+@testable import PPassCore
+import UIKit
 import XCTest
 
 /// 宿主 App 能被装进模拟器、测试 bundle 能注入并读到它的 Info.plist。
@@ -32,20 +35,75 @@ final class AppBundleTests: XCTestCase {
         XCTAssertEqual(Set(modes), Set(["processing", "fetch"]), "不新增 UIBackgroundModes")
     }
 
-    /// 路径 A 锁屏隐私红线（#2204）：中英文灵动岛/锁屏文案仅包含通用标题与项序号/百分比，
-    /// 不接受且不包含文件名、相册名、电脑名或节点 ID 占位符。
+    /// 路径 A 锁屏隐私红线（#2204 / #2423）：中英文灵动岛/锁屏文案仅包含通用标题与项序号/百分比，
+    /// 不接受且不包含文件名、相册名、电脑名或节点 ID 占位符，且覆盖进行中/已完成/暂停/等待全部四态。
     func testContinuedBackupLocalizedCopyIsGenericAndPrivacySafe() throws {
+        let keys = [
+            "continued_backup_title",
+            "continued_backup_subtitle",
+            "continued_backup_completed_title",
+            "continued_backup_completed_subtitle",
+            "continued_backup_paused_title",
+            "continued_backup_paused_subtitle",
+            "continued_backup_waiting_subtitle",
+            "continued_backup_waiting_foreground_subtitle",
+        ]
         for lang in ["zh-Hans", "en"] {
             let bundle = try XCTUnwrap(Bundle.main.path(forResource: lang, ofType: "lproj").flatMap(Bundle.init(path:)))
-            let title = bundle.localizedString(forKey: "continued_backup_title", value: "__missing__", table: "IOS")
+            for key in keys {
+                let value = bundle.localizedString(forKey: key, value: "__missing__", table: "IOS")
+                XCTAssertNotEqual(value, "__missing__", "\(lang) 缺 \(key)")
+                XCTAssertFalse(value.contains("%@"), "\(lang) \(key) 不得拼接任意字符串（防文件名/设备名泄露）")
+            }
             let subtitleFormat = bundle.localizedString(forKey: "continued_backup_subtitle", value: "__missing__", table: "IOS")
-            XCTAssertNotEqual(title, "__missing__", "\(lang) 缺 continued_backup_title")
-            XCTAssertNotEqual(subtitleFormat, "__missing__", "\(lang) 缺 continued_backup_subtitle")
-            XCTAssertFalse(title.contains("%@"), "\(lang) 标题不得拼接任意字符串（防文件名/设备名泄露）")
-            XCTAssertFalse(subtitleFormat.contains("%@"), "\(lang) 副标题不得拼接任意字符串（防文件名/相册名泄露）")
             let rendered = String(format: subtitleFormat, locale: Locale(identifier: lang), 2, 10, 45)
             XCTAssertTrue(rendered.contains("2") && rendered.contains("10") && rendered.contains("45%"), "\(lang) 渲染结果应包含项计数与百分比：\(rendered)")
+
+            let completedFormat = bundle.localizedString(forKey: "continued_backup_completed_subtitle", value: "__missing__", table: "IOS")
+            let completedRendered = String(format: completedFormat, locale: Locale(identifier: lang), 10, 10)
+            XCTAssertTrue(completedRendered.contains("10") && completedRendered.contains("100%"), "\(lang) 完成副标题应包含项计数与 100%：\(completedRendered)")
         }
+
+        let suiteName = "AppBundleTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        L.apply(.zh, defaults: defaults)
+        let zhProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
+        XCTAssertEqual(zhProgress.title, "正在备份照片")
+        XCTAssertEqual(zhProgress.subtitle, "正在备份第 2/5 项 · 40%")
+        let zhCompleted = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 5, totalItems: 5, percent: 100, phase: .completed))
+        XCTAssertEqual(zhCompleted.title, "备份已完成")
+        XCTAssertEqual(zhCompleted.subtitle, "已完成 5/5 项 · 100%")
+        let zhPaused = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .paused))
+        XCTAssertEqual(zhPaused.title, "备份已暂停")
+        XCTAssertEqual(zhPaused.subtitle, "可随时在 P-Pass 中继续")
+        let zhWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
+        XCTAssertEqual(zhWaiting.title, "备份已暂停")
+        XCTAssertEqual(zhWaiting.subtitle, "条件满足后自动继续")
+        let zhWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
+        XCTAssertEqual(zhWaitingForeground.title, "备份已暂停")
+        XCTAssertEqual(zhWaitingForeground.subtitle, "请返回 P-Pass 继续")
+
+        L.apply(.en, defaults: defaults)
+        let enProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
+        XCTAssertEqual(enProgress.title, "Backing up photos")
+        XCTAssertEqual(enProgress.subtitle, "Backing up item 2 of 5 · 40%")
+        let enCompleted = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 5, totalItems: 5, percent: 100, phase: .completed))
+        XCTAssertEqual(enCompleted.title, "Backup complete")
+        XCTAssertEqual(enCompleted.subtitle, "Completed 5 of 5 · 100%")
+        let enPaused = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .paused))
+        XCTAssertEqual(enPaused.title, "Backup paused")
+        XCTAssertEqual(enPaused.subtitle, "Resume anytime in P-Pass")
+        let enWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
+        XCTAssertEqual(enWaiting.title, "Backup paused")
+        XCTAssertEqual(enWaiting.subtitle, "Will resume automatically when ready")
+        let enWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
+        XCTAssertEqual(enWaitingForeground.title, "Backup paused")
+        XCTAssertEqual(enWaitingForeground.subtitle, "Return to P-Pass to resume")
     }
 
     func testStorageRootAppliesLockScreenFileProtectionInAppSandbox() throws {
@@ -74,5 +132,479 @@ final class AppBundleTests: XCTestCase {
             XCTAssertTrue(registered, "iOS 26+ 真机必须接受 com.hawkeyexb.ppass.continued.* 动态标识注册")
         }
         #endif
+    }
+
+    /// #2427 R2 阻断 3 确定性交错反证：异步手选/重试回调恢复到主线程提交边界时，
+    /// 若系统已切为 `.inactive` 或 `.background`（即使旧缓存标志 `window.isAppActive` 仍为 true），
+    /// 必须实时拦截提交且验证检查均在主线程同步完成。
+    func testContinuedBackupSubmitBoundaryVerifiesLiveMainThreadActiveState() async {
+        struct StubPickedPayload: PickedPayload {}
+
+        // 1. 实时前台激活真值表
+        let truthCases: [(UIApplication.State, [UIScene.ActivationState], Bool)] = [
+            (.active, [.foregroundActive], true),
+            (.active, [], true),
+            (.inactive, [.foregroundInactive], false),
+            (.inactive, [.foregroundActive], false),
+            (.active, [.foregroundInactive], false),
+            (.background, [.background], false),
+            (.active, [.background], false),
+        ]
+        for (appState, scenes, expected) in truthCases {
+            let actual = await MainActor.run {
+                LiveBackend.isSystemForegroundActive(applicationState: appState, sceneStates: scenes)
+            }
+            XCTAssertEqual(actual, expected, "appState=\(appState.rawValue) scenes=\(scenes.map(\.rawValue))")
+        }
+
+        // 2. 确定性交错：异步手选/重试在非主线程恢复期间 App 已退至 .inactive（缓存 window.isAppActive 仍为 true）
+        final class AtomicState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var appState: UIApplication.State = .active
+            private var scenes: [UIScene.ActivationState] = [.foregroundActive]
+            private var checkOnMainFlags: [Bool] = []
+            private var submitCount = 0
+            private var lastSubmittedContext: ContinuedBackupContext?
+            private var submitOnMainFlags: [Bool] = []
+
+            func snapshotLive() -> (UIApplication.State, [UIScene.ActivationState]) {
+                lock.lock(); defer { lock.unlock() }
+                return (appState, scenes)
+            }
+
+            func setLive(_ app: UIApplication.State, _ sceneList: [UIScene.ActivationState]) {
+                lock.lock(); defer { lock.unlock() }
+                appState = app
+                scenes = sceneList
+            }
+
+            func recordCheck(isMainThread: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                checkOnMainFlags.append(isMainThread)
+            }
+
+            func recordSubmit(context: ContinuedBackupContext, isMainThread: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                submitCount += 1
+                lastSubmittedContext = context
+                submitOnMainFlags.append(isMainThread)
+            }
+
+            func snapshotResults() -> (checks: [Bool], submits: Int, context: ContinuedBackupContext?, submitMain: [Bool]) {
+                lock.lock(); defer { lock.unlock() }
+                return (checkOnMainFlags, submitCount, lastSubmittedContext, submitOnMainFlags)
+            }
+        }
+
+        let window = ExecutionWindow()
+        window.setAppActive(true) // 陈旧缓存标志位刻意维持 true（.inactive 不刷新它）
+
+        let state = AtomicState()
+        let asyncStarted = DispatchSemaphore(value: 0)
+        let allowAsyncSubmit = DispatchSemaphore(value: 0)
+
+        let pickedTask = Task.detached { () -> Bool in
+            asyncStarted.signal()
+            _ = allowAsyncSubmit.wait(timeout: .now() + 5)
+            return await LiveBackend.requestContinuedBackupAtMainBoundary(
+                origin: .foregroundPicked,
+                canWrite: { true },
+                isLiveForegroundActive: {
+                    state.recordCheck(isMainThread: Thread.isMainThread)
+                    let (app, scenes) = state.snapshotLive()
+                    return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+                },
+                isPaired: true,
+                readWindowPhase: { window.status.phase },
+                readProcessingPicked: { window.status.processingPicked },
+                readLatestView: { EngineView(state: .running, pending: 0, doneThisRound: 0, processingPicked: true) },
+                readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+                readHasOpenPicked: { true },
+                submit: { _, ctx, _, _ in
+                    state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                    return true
+                }
+            )
+        }
+
+        XCTAssertEqual(asyncStarted.wait(timeout: .now() + 5), .success)
+        // App 此时切入 .inactive（如系统弹窗、控制中心或锁屏前过渡），缓存 window.isAppActive 仍为 true
+        state.setLive(.inactive, [.foregroundInactive])
+        XCTAssertTrue(window.isAppActive, "验证旧缓存标志位尚未更新场景")
+        allowAsyncSubmit.signal()
+
+        let pickedSubmitted = await pickedTask.value
+        XCTAssertFalse(pickedSubmitted, ".inactive 态下即使缓存 window.isAppActive=true 也绝不能提交持续任务")
+        var snap = state.snapshotResults()
+        XCTAssertEqual(snap.submits, 0)
+        XCTAssertEqual(snap.checks, [true])
+
+        // 用户点击重试回调也在 .inactive 返回
+        let retryInInactive = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: {
+                state.recordCheck(isMainThread: Thread.isMainThread)
+                let (app, scenes) = state.snapshotLive()
+                return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+            },
+            isPaired: true,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { EngineView(state: .running, pending: 1, doneThisRound: 0) },
+            readPickedSummary: { nil },
+            readHasOpenPicked: { false },
+            submit: { _, ctx, _, _ in
+                state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                return true
+            }
+        )
+        XCTAssertFalse(retryInInactive)
+        XCTAssertEqual(state.snapshotResults().submits, 0)
+
+        // App 进入 .background 也必须拦截
+        state.setLive(.background, [.background])
+        let inBackground = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: {
+                state.recordCheck(isMainThread: Thread.isMainThread)
+                let (app, scenes) = state.snapshotLive()
+                return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+            },
+            isPaired: true,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { EngineView(state: .running, pending: 1, doneThisRound: 0) },
+            readPickedSummary: { nil },
+            readHasOpenPicked: { false },
+            submit: { _, ctx, _, _ in
+                state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                return true
+            }
+        )
+        XCTAssertFalse(inBackground)
+        XCTAssertEqual(state.snapshotResults().submits, 0)
+
+        // 真正回到活跃前台 .active + .foregroundActive 才允许在主线程放行
+        state.setLive(.active, [.foregroundActive])
+        let inActive = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundPicked,
+            canWrite: { true },
+            isLiveForegroundActive: {
+                state.recordCheck(isMainThread: Thread.isMainThread)
+                let (app, scenes) = state.snapshotLive()
+                return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+            },
+            isPaired: true,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { EngineView(state: .running, pending: 0, doneThisRound: 0, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            submit: { _, ctx, _, _ in
+                state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                return true
+            }
+        )
+        XCTAssertTrue(inActive)
+        snap = state.snapshotResults()
+        XCTAssertEqual(snap.submits, 1)
+        XCTAssertEqual(snap.submitMain, [true])
+        XCTAssertEqual(snap.context?.isForeground, true)
+        XCTAssertTrue(snap.checks.allSatisfy { $0 })
+    }
+
+    /// #2427 R4（GEL4n）：仅当 `engine.pause()` 确实接受并进入暂停态时，才调 `finishForUserPause()` 收口持续任务；
+    /// 若引擎已先切入 `.waiting(.executionBlocked)` 导致 `pause()` 返回 `false`，绝不得误撤待接力请求。
+    func testPauseForUserActionOnlyFinishesContinuedTaskWhenEngineAcceptsPause() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var cancelBackfillCount = 0
+            var finishPauseCount = 0
+            func incBackfill() { lock.lock(); cancelBackfillCount += 1; lock.unlock() }
+            func incFinish() { lock.lock(); finishPauseCount += 1; lock.unlock() }
+        }
+
+        let rejectedCounter = Counter()
+        let acceptedRejection = await LiveBackend.pauseForUserAction(
+            cancelBackfill: { rejectedCounter.incBackfill() },
+            pauseEngine: { false },
+            finishContinuedForUserPause: { rejectedCounter.incFinish() }
+        )
+        XCTAssertFalse(acceptedRejection)
+        XCTAssertEqual(rejectedCounter.cancelBackfillCount, 1)
+        XCTAssertEqual(rejectedCounter.finishPauseCount, 0, "pauseEngine 返回 false 时绝不能误调 finishForUserPause")
+
+        let acceptedCounter = Counter()
+        let acceptedPause = await LiveBackend.pauseForUserAction(
+            cancelBackfill: { acceptedCounter.incBackfill() },
+            pauseEngine: { true },
+            finishContinuedForUserPause: { acceptedCounter.incFinish() }
+        )
+        XCTAssertTrue(acceptedPause)
+        XCTAssertEqual(acceptedCounter.cancelBackfillCount, 1)
+        XCTAssertEqual(acceptedCounter.finishPauseCount, 1)
+    }
+
+    /// #2427 R6 阻断 3（App）：真实 `EntitlementAccessBox` + `LiveBackend.applyEntitlementStateUpdate` + `ExecutionWindow`
+    /// 与 `ContinuedBackupController.handleLaunch` 的开窗检查必须共享同一串行边界：
+    /// 即使在权限刚切为 `.expiredReadOnly`、异步撤单尚未触发时，也绝不允许凭旧快照打开持续后台租约。
+    func testEntitlementUpdateAndContinuedWindowOpenShareExecutionWindowSerializationBoundary() async throws {
+        final class FakeAppContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+            let identifier: String
+            let progress = Progress(totalUnitCount: 0)
+            private let lock = NSLock()
+            private var completionsList: [Bool] = []
+            private var expirationHandler: (@Sendable () -> Void)?
+            init(identifier: String) { self.identifier = identifier }
+            var completions: [Bool] { lock.withLock { completionsList } }
+            func updateTitle(_ title: String, subtitle: String) {}
+            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {
+                lock.withLock { expirationHandler = handler }
+            }
+            func setTaskCompleted(success: Bool) {
+                lock.withLock { completionsList.append(success) }
+            }
+        }
+
+        struct EmptyMedia: MediaSource {
+            var preciseDiscovery: Bool { true }
+            func libraryIdentity() async throws -> String? { nil }
+            func currentPosition() async throws -> DiscoveryPosition { DiscoveryPosition(raw: Data("0".utf8)) }
+            func changes(after position: DiscoveryPosition, limit: Int) async throws -> [MediaSnapshot] { [] }
+            func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] { [] }
+            func lookup(_ mediaId: String) async throws -> MediaDetails? { nil }
+            func existingIds(_ mediaIds: [String]) async throws -> Set<String>? { [] }
+        }
+
+        struct NoopImporter: MediaImporter {
+            func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult { .sourceMissing }
+            func release(_ contentHash: String) {}
+        }
+
+        struct NoopDelivery: ItemDelivery {
+            func session<T>(_ body: () async throws -> T) async throws -> T { try await body() }
+            func deliver(_ r: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome { .itemFailure("unused") }
+            func discardPartial(orderId: Int64, pairingId: String) async {}
+        }
+
+        struct NoopProbe: DesktopProbe {
+            func probe() async -> ProbeResult { .unreachable }
+        }
+
+        struct NoopPresence: RemotePresence {
+            func missing(_ hashes: [String]) async throws -> Set<String> { [] }
+        }
+
+        final class NoopWakeScheduler: WakeScheduler, @unchecked Sendable {
+            func setBacklog(_ hasBacklog: Bool) {}
+            func scheduleWhenConditionsMet(_ reason: WaitReason) {}
+            func scheduleUnreachableProbes() {}
+            func cancelUnreachableProbes() {}
+        }
+
+        final class LockedFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set(_ v: Bool) { lock.withLock { value = v } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-r6-app-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let window = ExecutionWindow()
+        window.setAppActive(true)
+        let entitlementAccess = EntitlementAccessBox()
+        _ = LiveBackend.applyEntitlementStateUpdate(
+            entitlementAccess: entitlementAccess,
+            window: window,
+            newState: .trial(daysRemaining: 3),
+            storeKitVerified: false
+        )
+        XCTAssertTrue(window.isWriteAccessAllowed)
+        XCTAssertTrue(entitlementAccess.canWriteAndCleanup)
+
+        let picked = PickedQueue(directory: tmpDir)
+        struct StubPicked: PickedPayload {}
+        let receipt = picked.addBatchCapturingReceipt([
+            (fileName: "app-boundary.mov", mimeType: "video/quicktime", payload: StubPicked()),
+        ])
+
+        let engine = FlowEngine(
+            store: try SQLiteOrderStore(directory: tmpDir),
+            media: EmptyMedia(),
+            importer: NoopImporter(),
+            delivery: NoopDelivery(),
+            probe: NoopProbe(),
+            presence: NoopPresence(),
+            lease: window,
+            scheduler: NoopWakeScheduler(),
+            control: FlowControlStore(directory: tmpDir),
+            conditions: { Conditions(paired: true, autoBackupEnabled: false, wifiOnly: false, onUnmetered: false, batteryLow: false) },
+            inScope: { _ in true },
+            pairingId: { "pair-r6" },
+            logger: NoopLogger(),
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in },
+            picked: picked,
+            isForeground: { window.isAppActive },
+            autoRuleEnabled: { false },
+            writeAllowed: { entitlementAccess.canWriteAndCleanup }
+        )
+
+        let beforeWindowEntered = DispatchSemaphore(value: 0)
+        let allowOpenWindow = DispatchSemaphore(value: 0)
+        let launchFinished = DispatchSemaphore(value: 0)
+        let windowOpenedFlag = LockedFlag()
+        let submittedLock = NSLock()
+        var submittedLaunch: (@Sendable (any ContinuedProcessingTaskHandle) -> Void)?
+        var submittedId: String?
+
+        let controller = ContinuedBackupController(
+            logger: NoopLogger(),
+            isSupported: { true },
+            submitContinued: { id, _, _, onLaunch in
+                submittedLock.withLock {
+                    submittedId = id
+                    submittedLaunch = onLaunch
+                }
+                return true
+            },
+            onBeforeOpenWindow: {
+                beforeWindowEntered.signal()
+                allowOpenWindow.wait()
+            },
+            titleThrottleInterval: 0
+        )
+        controller.setTarget(
+            engine: engine,
+            window: window,
+            hasOpenPicked: { picked.hasOpen() },
+            pickedState: { picked.currentState() },
+            withLockedPickedState: { picked.withLockedState($0) },
+            retainPickedBatch: { picked.retainBatchResult($0) },
+            releasePickedBatch: { picked.releaseBatchResult($0) },
+            canWrite: { entitlementAccess.canWriteAndCleanup }
+        )
+        controller.setOnWindowOpened { windowOpenedFlag.set(true) }
+
+        let submitted = controller.request(
+            origin: .foregroundPicked,
+            context: ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true),
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            pickedBatchReceipt: receipt
+        )
+        XCTAssertTrue(submitted)
+        let reqId = try XCTUnwrap(submittedLock.withLock { submittedId })
+        let launch = try XCTUnwrap(submittedLock.withLock { submittedLaunch })
+
+        // 模拟 App 退到后台等待 launch（无进行中异步撤单），到达开窗边界时由权限评估切换为只读态
+        let handle = FakeAppContinuedHandle(identifier: reqId)
+        DispatchQueue.global().async {
+            launch(handle)
+            launchFinished.signal()
+        }
+        XCTAssertEqual(beforeWindowEntered.wait(timeout: .now() + 5), .success)
+
+        _ = LiveBackend.applyEntitlementStateUpdate(
+            entitlementAccess: entitlementAccess,
+            window: window,
+            newState: .expiredReadOnly(canExtendGrace: true),
+            storeKitVerified: true
+        )
+        XCTAssertFalse(window.isWriteAccessAllowed)
+        XCTAssertFalse(entitlementAccess.canWriteAndCleanup)
+
+        allowOpenWindow.signal()
+        XCTAssertEqual(launchFinished.wait(timeout: .now() + 5), .success)
+
+        XCTAssertFalse(window.hasContinuedTask, "LiveBackend 只读更新后绝不能打开持续任务租约")
+        XCTAssertFalse(windowOpenedFlag.get())
+        XCTAssertEqual(handle.completions, [false])
+    }
+
+    /// #2427 R10 (#9)：纯手选入口 `.foregroundPicked` 在库内已有自动待办（`view.pending > 0`）时仍须只统计当前手选批次（`.pickedOnly`），
+    /// 绝不叠加自动待办；而开启自动备份的 `.foregroundUserAction` 保持 `.includesAuto`。
+    func testRequestContinuedBackupAtMainBoundarySeparatesPurePickedScopeFromAutoBacklog() async {
+        final class Recorded: @unchecked Sendable {
+            private let lock = NSLock()
+            var items: [(origin: ContinuedBackupOrigin, totalItems: Int, scope: ContinuedBackupWorkScope)] = []
+            func append(_ origin: ContinuedBackupOrigin, _ total: Int, _ scope: ContinuedBackupWorkScope) {
+                lock.lock()
+                items.append((origin, total, scope))
+                lock.unlock()
+            }
+        }
+
+        let recorded = Recorded()
+        let pickedReceipt = PickedBatchReceipt(batchGeneration: 7, added: 1, total: 1, baselineFailed: 0)
+        let pickedOk = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundPicked,
+            canWrite: { true },
+            isLiveForegroundActive: { true },
+            isPaired: true,
+            readWindowPhase: { .running },
+            readProcessingPicked: { true },
+            readLatestView: { EngineView(state: .running, pending: 10, doneThisRound: 4, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            readAutoRuleEnabled: { true },
+            pickedBatchReceipt: pickedReceipt,
+            submit: { origin, _, initial, scope in
+                recorded.append(origin, initial.totalItems, scope)
+                return true
+            }
+        )
+        XCTAssertTrue(pickedOk)
+
+        let autoResumeOk = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: { true },
+            isPaired: true,
+            readWindowPhase: { .running },
+            readProcessingPicked: { true },
+            readLatestView: { EngineView(state: .running, pending: 10, doneThisRound: 2, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            readAutoRuleEnabled: { true },
+            pickedBatchReceipt: pickedReceipt,
+            submit: { origin, _, initial, scope in
+                recorded.append(origin, initial.totalItems, scope)
+                return true
+            }
+        )
+        XCTAssertTrue(autoResumeOk)
+
+        let pureResumeReceipt = PickedBatchReceipt(batchGeneration: 8, added: 0, total: 2, baselineFailed: 0)
+        let pureResumeOk = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: { true },
+            isPaired: true,
+            readWindowPhase: { .running },
+            readProcessingPicked: { true },
+            readLatestView: { EngineView(state: .running, pending: 10, doneThisRound: 2, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 2, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            readAutoRuleEnabled: { false },
+            pickedBatchReceipt: pureResumeReceipt,
+            submit: { origin, _, initial, scope in
+                recorded.append(origin, initial.totalItems, scope)
+                return true
+            }
+        )
+        XCTAssertTrue(pureResumeOk)
+
+        XCTAssertEqual(recorded.items.count, 3)
+        XCTAssertEqual(recorded.items[0].totalItems, 1)
+        XCTAssertEqual(recorded.items[0].scope, .pickedOnly)
+        XCTAssertEqual(recorded.items[1].totalItems, 13)
+        XCTAssertEqual(recorded.items[1].scope, .includesAuto)
+        XCTAssertEqual(recorded.items[2].totalItems, 2)
+        XCTAssertEqual(recorded.items[2].scope, .pickedOnly)
     }
 }

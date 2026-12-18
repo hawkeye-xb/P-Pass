@@ -144,9 +144,15 @@
 "backup_merged_duplicates_hint" = "另有 %ld 张重复内容已合并";
 "confirm_action" = "确定";
 
-/* #2204：iOS 26+ BGContinuedProcessingTask 灵动岛与锁屏进度文案（仅通用标题与计数/百分比，不含文件名、相册名、电脑名或节点 ID）。 */
+/* #2204 / #2423：iOS 26+ BGContinuedProcessingTask 灵动岛与锁屏进度文案（仅通用标题与计数/百分比，不含文件名、相册名、电脑名或节点 ID）。 */
 "continued_backup_title" = "正在备份照片";
 "continued_backup_subtitle" = "正在备份第 %1$ld/%2$ld 项 · %3$ld%%";
+"continued_backup_completed_title" = "备份已完成";
+"continued_backup_completed_subtitle" = "已完成 %1$ld/%2$ld 项 · 100%%";
+"continued_backup_paused_title" = "备份已暂停";
+"continued_backup_paused_subtitle" = "可随时在 P-Pass 中继续";
+"continued_backup_waiting_subtitle" = "条件满足后自动继续";
+"continued_backup_waiting_foreground_subtitle" = "请返回 P-Pass 继续";
 
 /* #2246：iOS 独有 App Store 静默评分轻提示条与「更多」页常驻评分入口（零主动弹窗，不进 Android）。 */
 "review_prompt_banner_body" = "已备份 %ld 张照片，如果帮上了忙，欢迎在 App Store 留个评价。";

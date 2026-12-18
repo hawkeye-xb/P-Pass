@@ -3,14 +3,24 @@
 // 任一窗口开着即持有租约；窗口全部关闭时停循环并按需挂起传输。
 import Foundation
 
+/// 单次 iOS 26+ 持续后台任务会话持有的独立租约所有权令牌，防止旧会话过期回调或外部窗口越权关闭租约。
+public struct ContinuedLeaseToken: Hashable, Sendable {
+    fileprivate let windowId: UUID
+    fileprivate let rawValue: UInt64
+}
+
 public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
+    private let windowId = UUID()
     private let lock = NSLock()
     private var appActive = false
     private var finishingTime = false
     private var backgroundTask = false
     private var nightlyTask = false
     private var shortTask = false
-    private var continuedTask = false
+    private var writeAccessAllowed = true
+    private var nextContinuedLeaseId: UInt64 = 1
+    private var activeContinuedLeases: Set<UInt64> = []
+    private var legacyContinuedTask = false
     private var acquired = false
     private var lastStatus = LoopStatus()
     private var onLease: (@Sendable (Bool) -> Void)?
@@ -23,7 +33,9 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         onLease = onChange
     }
 
-    private func open() -> Bool { appActive || finishingTime || backgroundTask || nightlyTask || shortTask || continuedTask }
+    private var continuedTaskOpen: Bool { legacyContinuedTask || !activeContinuedLeases.isEmpty }
+
+    private func open() -> Bool { appActive || finishingTime || backgroundTask || nightlyTask || shortTask || continuedTaskOpen }
 
     /// App 的 scenePhase 变化（.active = true；.background / .inactive = false）。
     public func setAppActive(_ active: Bool) {
@@ -61,23 +73,71 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         shortTask = open
     }
 
-    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）窗口开始 / 结束。
+    /// 更新实时可写资格标记（与 `openContinuedTaskLeaseIfAllowed` 共用同一串行锁边界）。
+    public func setWriteAccessAllowed(_ allowed: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        writeAccessAllowed = allowed
+    }
+
+    public var isWriteAccessAllowed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return writeAccessAllowed
+    }
+
+    /// 在同一串行锁边界内同步更新可写资格并执行状态切换，消除只读转换与开窗之间的竞态。
+    @discardableResult
+    public func syncWriteAccess<T>(_ allowed: Bool, body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        writeAccessAllowed = allowed
+        return body()
+    }
+
+    /// 在 `ExecutionWindow` 串行边界内原子判权并打开持续后台任务租约；处于只读受限态时拒绝开窗并返回 `nil`。
+    public func openContinuedTaskLeaseIfAllowed(_ canWrite: () -> Bool) -> ContinuedLeaseToken? {
+        lock.lock(); defer { lock.unlock() }
+        guard writeAccessAllowed, canWrite() else { return nil }
+        let id = nextContinuedLeaseId
+        nextContinuedLeaseId &+= 1
+        if nextContinuedLeaseId == 0 { nextContinuedLeaseId = 1 }
+        activeContinuedLeases.insert(id)
+        return ContinuedLeaseToken(windowId: windowId, rawValue: id)
+    }
+
+    /// 为单次 iOS 26+ 持续后台任务会话分配独立租约所有权句柄，仅对应句柄可释放自身租约。
+    public func openContinuedTaskLease() -> ContinuedLeaseToken {
+        lock.lock(); defer { lock.unlock() }
+        let id = nextContinuedLeaseId
+        nextContinuedLeaseId &+= 1
+        if nextContinuedLeaseId == 0 { nextContinuedLeaseId = 1 }
+        activeContinuedLeases.insert(id)
+        return ContinuedLeaseToken(windowId: windowId, rawValue: id)
+    }
+
+    /// 仅关闭属于当前窗口实例且指定会话令牌所持有的那笔持续后台任务租约；外部窗口或无效令牌一律返回 false。
+    @discardableResult
+    public func closeContinuedTaskLease(_ token: ContinuedLeaseToken) -> Bool {
+        guard token.windowId == windowId else { return false }
+        lock.lock(); defer { lock.unlock() }
+        return activeContinuedLeases.remove(token.rawValue) != nil
+    }
+
+    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）旧布尔窗口位（兼容无令牌单测；不覆盖会话令牌集）。
     public func setContinuedTask(_ open: Bool) {
         lock.lock(); defer { lock.unlock() }
-        continuedTask = open
+        legacyContinuedTask = open
     }
 
     /// 是否正持有 iOS 26+ 持续后台任务窗口。
     public var hasContinuedTask: Bool {
         lock.lock(); defer { lock.unlock() }
-        return continuedTask
+        return continuedTaskOpen
     }
 
     /// 仅在前台或持有持续后台任务窗口时允许非前台手选传输；
     /// 普通 30 秒收尾宽限期（finishingTime）与纯后台静默唤醒（backgroundTask / nightlyTask / shortTask）恒为 false。
     public var allowsPickedInBackground: Bool {
         lock.lock(); defer { lock.unlock() }
-        return appActive || continuedTask
+        return appActive || continuedTaskOpen
     }
 
     /// 除短任务外还开着哪些窗口（只给日志用，如 `[finishing]`）。
@@ -88,14 +148,14 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
             finishingTime ? "finishing" : nil,
             backgroundTask ? "long" : nil,
             nightlyTask ? "nightly" : nil,
-            continuedTask ? "continued" : nil,
+            continuedTaskOpen ? "continued" : nil,
         ].compactMap { $0 }
     }
 
     /// 只有短任务窗口开着、其他窗口都没开：引擎不处理视频。
     public var photosOnly: Bool {
         lock.lock(); defer { lock.unlock() }
-        return shortTask && !(appActive || finishingTime || backgroundTask || nightlyTask || continuedTask)
+        return shortTask && !(appActive || finishingTime || backgroundTask || nightlyTask || continuedTaskOpen)
     }
 
     /// 是否有任何执行时间（[ExecutionLease.hasExecutionTime]：引擎收到到期信号时重读）。
@@ -226,10 +286,15 @@ public enum BackgroundRun {
         await engine.onLeaseExpired()
     }
 
-    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）到期或用户在灵动岛/锁屏点停止：
-    /// 严禁调用 `engine.pause()`（避免把系统回收或单次停止误写为永久暂停，阻断后续夜间后台备份）；
-    /// 只关 `continuedTask` 窗口位 → `engine.onLeaseExpired()` → 传输端口在独立非取消 Task 发 `flow.suspend`
-    /// → 收口 `WAITING(EXECUTION_BLOCKED)` 交棒给后续 `BGProcessingTask`（含 `nightly`）。
+    /// iOS 26+ 持续后台任务（BGContinuedProcessingTask）按会话令牌到期收口：
+    /// 仅当本调用实际关闭其自有的 `leaseToken` 时才通知引擎重新评估租约；已释放或陈旧令牌绝不越权关闭后续新会话租约或触发停轮。
+    /// 严禁调用 `engine.pause()`。
+    public static func expireContinued(engine: FlowEngine, window: ExecutionWindow, leaseToken: ContinuedLeaseToken) async {
+        guard window.closeContinuedTaskLease(leaseToken) else { return }
+        await engine.onLeaseExpired()
+    }
+
+    /// 兼容无令牌旧测试入口：只关闭旧布尔窗口位（绝不触碰任何令牌会话租约）。
     public static func expireContinued(engine: FlowEngine, window: ExecutionWindow) async {
         window.setContinuedTask(false)
         await engine.onLeaseExpired()

@@ -90,6 +90,17 @@ public enum PPassBackgroundTasks {
             registerHandler: { id, handler in
                 BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil, launchHandler: handler)
             },
+            fetchPendingIdentifiers: { completion in
+                BGTaskScheduler.shared.getPendingTaskRequests { requests in
+                    completion(requests.map(\.identifier))
+                }
+            },
+            cancelIdentifier: { id in
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
+            },
+            isCurrentProcessIdentifier: { id in
+                ContinuedTaskProcessLedger.shared.contains(id)
+            },
             logger: logger,
             target: target
         )
@@ -98,13 +109,41 @@ public enum PPassBackgroundTasks {
     @discardableResult
     static func register(
         registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
+        fetchPendingIdentifiers: (@escaping @Sendable ([String]) -> Void) -> Void = { $0([]) },
+        cancelIdentifier: @escaping @Sendable (String) -> Void = { _ in },
+        isCurrentProcessIdentifier: @escaping @Sendable (String) -> Bool = { _ in false },
         logger: CoreLogger,
         target: @escaping @Sendable () -> BackgroundTarget?
     ) -> Bool {
         let shortOK = registerShortTask(registerHandler: registerHandler, logger: logger, target: target)
         let longOK = registerLongTask(registerHandler: registerHandler, logger: logger, target: target)
         let nightlyOK = registerNightlyTask(registerHandler: registerHandler, logger: logger, target: target)
+        purgeStaleContinuedRequests(
+            fetchPendingIdentifiers: fetchPendingIdentifiers,
+            cancelIdentifier: cancelIdentifier,
+            isCurrentProcessIdentifier: isCurrentProcessIdentifier,
+            logger: logger
+        )
         return shortOK && longOK && nightlyOK
+    }
+
+    /// 冷启动清理上一进程崩溃或被杀后遗留的 `com.hawkeyexb.ppass.continued.*` 挂起请求，避免重启后弹出僵尸失败岛。
+    static func purgeStaleContinuedRequests(
+        fetchPendingIdentifiers: (@escaping @Sendable ([String]) -> Void) -> Void,
+        cancelIdentifier: @escaping @Sendable (String) -> Void,
+        isCurrentProcessIdentifier: @escaping @Sendable (String) -> Bool,
+        logger: CoreLogger
+    ) {
+        fetchPendingIdentifiers { identifiers in
+            let stale = identifiers.filter {
+                $0.hasPrefix(BackgroundWakePlanner.continuedIdentifierPrefix) && !isCurrentProcessIdentifier($0)
+            }
+            guard !stale.isEmpty else { return }
+            for id in stale {
+                cancelIdentifier(id)
+            }
+            logger.log("continued task: cancelled \(stale.count) stale pending request(s) from previous launch")
+        }
     }
 
     /// 短任务（BGAppRefreshTask）。每次被叫醒先按缓存权限门禁挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
@@ -309,12 +348,53 @@ private final class LiveContinuedTaskHandle: ContinuedProcessingTaskHandle, @unc
     }
 }
 
-/// 保证持续后台任务的 `setTaskCompleted(success:)` 与关闭 `continuedTask` 窗口位仅执行一次，
-/// 并在过期发生时同步阻断并发监视 Task 抢跑或误报 `success: true`。
-private final class ContinuedCompletionOnce: @unchecked Sendable {
+/// 记录当前进程生命周期内有效进入提交流程、尚未收口移除的持续后台任务 identifier，
+/// 防止冷启动异步清理误撤本进程刚提交的请求，并在提交失败、撤单或终态收口时及时释放。
+final class ContinuedTaskProcessLedger: @unchecked Sendable {
+    static let shared = ContinuedTaskProcessLedger()
     private let lock = NSLock()
+    private var submitted: Set<String> = []
+
+    init() {}
+
+    func record(_ identifier: String) {
+        lock.lock()
+        submitted.insert(identifier)
+        lock.unlock()
+    }
+
+    func remove(_ identifier: String) {
+        lock.lock()
+        submitted.remove(identifier)
+        lock.unlock()
+    }
+
+    func contains(_ identifier: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return submitted.contains(identifier)
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return submitted.count
+    }
+}
+
+/// 保证持续后台任务的 `setTaskCompleted(success:)` 与 `continuedTask` 独立令牌租约成对且原子闭合，
+/// 并在过期或提前收口发生时同步阻断并发监视 Task 与延迟启动回调打开或越权关闭租约。
+private final class ContinuedCompletionOnce: @unchecked Sendable {
+    struct ExpirationWin: Sendable {
+        let closedOwnLease: Bool
+    }
+
+    private let lock = NSLock()
+    private let handleLock = NSLock()
     private var done = false
     private var expired = false
+    private var leaseToken: ContinuedLeaseToken?
+    private var handleClosed = false
     private var monitorTask: Task<Void, Never>?
     private let handle: any ContinuedProcessingTaskHandle
     private let window: ExecutionWindow
@@ -331,6 +411,36 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         return expired
     }
 
+    var isDone: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return done
+    }
+
+    var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return done || expired
+    }
+
+    enum OpenWindowResult {
+        case opened
+        case alreadyClosed
+        case deniedReadOnly
+    }
+
+    /// 仅在会话尚未完成/过期且 `ExecutionWindow` 串行边界确认当前仍具备写权限时原子打开本会话专属租约。
+    func openWindowIfActive(canWrite: () -> Bool) -> OpenWindowResult {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !done, !expired else { return .alreadyClosed }
+        if leaseToken == nil {
+            guard let token = window.openContinuedTaskLeaseIfAllowed(canWrite) else {
+                return .deniedReadOnly
+            }
+            leaseToken = token
+        }
+        return .opened
+    }
+
     func attachMonitor(_ task: Task<Void, Never>) {
         lock.lock()
         let shouldCancel = expired || done
@@ -339,36 +449,62 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         if shouldCancel { task.cancel() }
     }
 
-    func markExpired() {
+    /// 首次赢得本会话终态转换时即同步释放自有租约令牌（不再延后至异步 Task），防止到期回调返回前引擎再起下一轮。
+    func claimExpiration() -> ExpirationWin? {
         lock.lock()
+        guard !done, !expired else {
+            lock.unlock()
+            return nil
+        }
         expired = true
+        let token = leaseToken
+        leaseToken = nil
         let task = monitorTask
         monitorTask = nil
         lock.unlock()
         task?.cancel()
+        let closedOwnLease = token.map { window.closeContinuedTaskLease($0) } ?? false
+        return ExpirationWin(closedOwnLease: closedOwnLease)
     }
 
-    func complete(success: Bool, allowWhenExpired: Bool = false) {
+    func performHandleUpdate(_ body: () -> Void) {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        guard !handleClosed else { return }
+        body()
+    }
+
+    func complete(success: Bool, allowWhenExpired: Bool = false, beforeComplete: (() -> Void)? = nil) {
         lock.lock()
         guard !done, allowWhenExpired || !expired else {
             lock.unlock()
             return
         }
         done = true
+        let tokenToClose = leaseToken
+        leaseToken = nil
         let task = monitorTask
         monitorTask = nil
         lock.unlock()
         task?.cancel()
-        window.setContinuedTask(false)
+        if let tokenToClose {
+            window.closeContinuedTaskLease(tokenToClose)
+        }
         onClose(handle.identifier)
+        handleLock.lock()
+        handleClosed = true
+        beforeComplete?()
         handle.setTaskCompleted(success: success)
+        handleLock.unlock()
     }
 }
 
 /// iOS 26+ 持续后台任务控制器：
 /// - 所有 `BGContinuedProcessingTask` / `BGContinuedProcessingTaskRequest` 调用严格隔离在 `@available(iOS 26.0, *)` 内；
-/// - 仅响应经 `ContinuedBackupPolicy.shouldSubmit` 放行的前台用户发起或前台传输切后台请求；
+/// - 仅响应经 `ContinuedBackupPolicy.shouldSubmit` 放行的当前前台用户显式发起请求；
+/// - 显式跟踪 `submitting -> submitted / cancelRequested` 状态机与进程级 UUID 登记/释放；
 /// - 持续回推细粒度进度（防大视频 stalled）并节流更新脱敏标题/副标题；
+/// - 在完成、回前台或主动暂停时撤销未启动的 `pending` 请求（含提交进行中到达的撤单在返回后追撤）；
 /// - `expirationHandler` 仅调 `BackgroundRun.expireContinued`（严禁调用 `engine.pause()`）。
 public final class ContinuedBackupController: @unchecked Sendable {
     typealias Submitter = @Sendable (
@@ -382,33 +518,103 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let engine: FlowEngine
         let window: ExecutionWindow
         let hasOpenPicked: @Sendable () -> Bool
+        let readPickedState: @Sendable () -> PickedQueueState
+        let withLockedPickedState: @Sendable ((PickedQueueState) -> Void) -> Void
+        let retainPickedBatch: @Sendable (UInt64) -> Void
+        let releasePickedBatch: @Sendable (UInt64) -> Void
+        let canWrite: @Sendable () -> Bool
+        let hasRealPickedState: Bool
     }
 
     private struct PendingRequest {
+        enum State {
+            case submitting
+            case submitted
+            case cancelRequested(PendingCancelDisposition, reason: String)
+        }
+
         let identifier: String
+        var cycleGeneration: UInt64?
+        var baselineSettledGeneration: UInt64
+        var handoffPickedBatchGeneration: UInt64?
+        var trackedPickedBatchGeneration: UInt64?
+        var baselinePickedFailed: Int
+        var workScope: ContinuedBackupWorkScope
         let initialTotalItems: Int
+        var maxTotalItems: Int
+        var state: State
     }
 
-    private struct ActiveSession {
+    private enum PendingCancelDisposition {
+        case outcome(ContinuedBackupOutcome, totalItems: Int, currentItemIndex: Int, percent: Int)
+        case returnedToForeground
+    }
+
+    private final class ActiveSession {
         let identifier: String
         let handle: any ContinuedProcessingTaskHandle
         let tracker: ContinuedBackupProgressTracker
         let completion: ContinuedCompletionOnce
+        let cycleGeneration: UInt64?
+        let baselineSettledGeneration: UInt64
+        var trackedPickedBatchGeneration: UInt64?
+        var baselinePickedFailed: Int
+        var launchedWhileSubmitting: Bool
+
+        init(
+            identifier: String,
+            handle: any ContinuedProcessingTaskHandle,
+            tracker: ContinuedBackupProgressTracker,
+            completion: ContinuedCompletionOnce,
+            cycleGeneration: UInt64?,
+            baselineSettledGeneration: UInt64,
+            trackedPickedBatchGeneration: UInt64?,
+            baselinePickedFailed: Int,
+            launchedWhileSubmitting: Bool
+        ) {
+            self.identifier = identifier
+            self.handle = handle
+            self.tracker = tracker
+            self.completion = completion
+            self.cycleGeneration = cycleGeneration
+            self.baselineSettledGeneration = baselineSettledGeneration
+            self.trackedPickedBatchGeneration = trackedPickedBatchGeneration
+            self.baselinePickedFailed = baselinePickedFailed
+            self.launchedWhileSubmitting = launchedWhileSubmitting
+        }
     }
+
+    private static let maxCancelledPendingHistory = 16
 
     private let lock = NSLock()
     private let logger: CoreLogger
     private let formatCopy: @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String)
+    private let isSupported: @Sendable () -> Bool
     private let submitContinued: Submitter
     private let cancelIdentifier: @Sendable (String) -> Void
     private let makeIdentifier: @Sendable () -> String
+    private let onRecordSubmitted: @Sendable (String) -> Void
+    private let onReleaseSubmitted: @Sendable (String) -> Void
+    private let onBeforeOpenWindow: @Sendable () -> Void
+    private let onAfterOpenBoundaryValidation: @Sendable () -> Void
+    private let onBeforeExpireTask: @Sendable () -> Void
+    private let onAfterExpireTask: @Sendable () -> Void
     private let titleThrottleInterval: TimeInterval
 
     private var target: Target?
     private var pending: PendingRequest?
+    private var launching: [String: ActiveSession] = [:]
     private var active: ActiveSession?
     private var latestView: EngineView?
     private var latestPicked: PickedBatchSummary?
+    private var settledCycleGeneration: UInt64 = 0
+    private var latestViewTerminal = false
+    private var cleanlyCancelledPending: [String: PendingCancelDisposition] = [:]
+    private var cleanlyCancelledOrder: [String] = []
+    private var cancelledBeforeSubmitReturn: [String] = []
+    private var retainedBatchBySessionId: [String: UInt64] = [:]
+    private var lastKnownPickedSummaryByBatch: [UInt64: PickedBatchSummary] = [:]
+    private var supersededSubmittingCancels: [String: String] = [:]
     private var onWindowOpened: (@Sendable () -> Void)?
 
     public convenience init(
@@ -418,6 +624,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
         self.init(
             logger: logger,
             formatCopy: formatCopy,
+            isSupported: {
+                if #available(iOS 26.0, *) {
+                    return true
+                }
+                return false
+            },
             submitContinued: { id, title, subtitle, onLaunch in
                 if #available(iOS 26.0, *) {
                     return try Self.submitSystemContinued(identifier: id, title: title, subtitle: subtitle, onLaunch: onLaunch)
@@ -426,6 +638,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
             },
             cancelIdentifier: { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: $0) },
             makeIdentifier: { BackgroundWakePlanner.makeContinuedIdentifier() },
+            onRecordSubmitted: { ContinuedTaskProcessLedger.shared.record($0) },
+            onReleaseSubmitted: { ContinuedTaskProcessLedger.shared.remove($0) },
             titleThrottleInterval: ContinuedBackupProgressTracker.defaultTitleThrottleInterval
         )
     }
@@ -433,28 +647,152 @@ public final class ContinuedBackupController: @unchecked Sendable {
     init(
         logger: CoreLogger,
         formatCopy: @escaping @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String) = ContinuedBackupCopy.defaultFormat,
+        isSupported: @escaping @Sendable () -> Bool = { true },
         submitContinued: @escaping Submitter,
         cancelIdentifier: @escaping @Sendable (String) -> Void = { _ in },
         makeIdentifier: @escaping @Sendable () -> String = { BackgroundWakePlanner.makeContinuedIdentifier() },
+        onRecordSubmitted: @escaping @Sendable (String) -> Void = { _ in },
+        onReleaseSubmitted: @escaping @Sendable (String) -> Void = { _ in },
+        onBeforeOpenWindow: @escaping @Sendable () -> Void = {},
+        onAfterOpenBoundaryValidation: @escaping @Sendable () -> Void = {},
+        onBeforeExpireTask: @escaping @Sendable () -> Void = {},
+        onAfterExpireTask: @escaping @Sendable () -> Void = {},
         titleThrottleInterval: TimeInterval = ContinuedBackupProgressTracker.defaultTitleThrottleInterval
     ) {
         self.logger = logger
         self.formatCopy = formatCopy
+        self.isSupported = isSupported
         self.submitContinued = submitContinued
         self.cancelIdentifier = cancelIdentifier
         self.makeIdentifier = makeIdentifier
+        self.onRecordSubmitted = onRecordSubmitted
+        self.onReleaseSubmitted = onReleaseSubmitted
+        self.onBeforeOpenWindow = onBeforeOpenWindow
+        self.onAfterOpenBoundaryValidation = onAfterOpenBoundaryValidation
+        self.onBeforeExpireTask = onBeforeExpireTask
+        self.onAfterExpireTask = onAfterExpireTask
         self.titleThrottleInterval = titleThrottleInterval
     }
 
-    /// 绑定引擎、执行窗口与手选待传查询（装配完成后设一次）。
+    /// 绑定引擎、执行窗口与手选待传/批次状态查询（装配完成后设一次）。
     public func setTarget(
         engine: FlowEngine,
         window: ExecutionWindow,
-        hasOpenPicked: @escaping @Sendable () -> Bool = { false }
+        hasOpenPicked: @escaping @Sendable () -> Bool = { false },
+        pickedState: (@Sendable () -> PickedQueueState)? = nil,
+        withLockedPickedState: (@Sendable ((PickedQueueState) -> Void) -> Void)? = nil,
+        retainPickedBatch: (@Sendable (UInt64) -> Void)? = nil,
+        releasePickedBatch: (@Sendable (UInt64) -> Void)? = nil,
+        canWrite: (@Sendable () -> Bool)? = nil
     ) {
+        let effectiveCanWrite = canWrite ?? { engine.isWriteAllowed }
+        let effectiveRetain = retainPickedBatch ?? { _ in }
+        let effectiveRelease = releasePickedBatch ?? { _ in }
         lock.lock()
-        target = Target(engine: engine, window: window, hasOpenPicked: hasOpenPicked)
+        if let pickedState {
+            target = Target(
+                engine: engine,
+                window: window,
+                hasOpenPicked: { pickedState().hasOpen },
+                readPickedState: pickedState,
+                withLockedPickedState: withLockedPickedState ?? { body in body(pickedState()) },
+                retainPickedBatch: effectiveRetain,
+                releasePickedBatch: effectiveRelease,
+                canWrite: effectiveCanWrite,
+                hasRealPickedState: true
+            )
+        } else {
+            target = Target(
+                engine: engine,
+                window: window,
+                hasOpenPicked: hasOpenPicked,
+                readPickedState: { PickedQueueState(batchGeneration: 0, hasOpen: hasOpenPicked(), summary: nil) },
+                withLockedPickedState: withLockedPickedState ?? { body in
+                    body(PickedQueueState(batchGeneration: 0, hasOpen: hasOpenPicked(), summary: nil))
+                },
+                retainPickedBatch: effectiveRetain,
+                releasePickedBatch: effectiveRelease,
+                canWrite: effectiveCanWrite,
+                hasRealPickedState: false
+            )
+        }
         lock.unlock()
+    }
+
+    private func snapshotPickedState() -> (state: PickedQueueState, hasReal: Bool) {
+        let reader: (@Sendable () -> PickedQueueState)?
+        let hasReal: Bool
+        lock.lock()
+        reader = target?.readPickedState
+        hasReal = target?.hasRealPickedState ?? false
+        lock.unlock()
+        return (reader?() ?? PickedQueueState(), hasReal)
+    }
+
+    private func snapshotCanWrite() -> Bool {
+        let reader: (@Sendable () -> Bool)?
+        lock.lock()
+        reader = target?.canWrite
+        lock.unlock()
+        return reader?() ?? false
+    }
+
+    private func retainTrackedBatchLocked(identifier: String, batchGeneration: UInt64?) {
+        guard let batchGeneration, batchGeneration > 0, let t = target else {
+            return
+        }
+        if retainedBatchBySessionId[identifier] == batchGeneration {
+            return
+        }
+        let previous = retainedBatchBySessionId.updateValue(batchGeneration, forKey: identifier)
+        if let previous, previous != batchGeneration {
+            if !retainedBatchBySessionId.values.contains(previous) {
+                lastKnownPickedSummaryByBatch.removeValue(forKey: previous)
+            }
+            t.releasePickedBatch(previous)
+        }
+        t.retainPickedBatch(batchGeneration)
+    }
+
+    private func releaseTrackedBatchLocked(identifier: String) {
+        guard let generation = retainedBatchBySessionId.removeValue(forKey: identifier) else {
+            return
+        }
+        if !retainedBatchBySessionId.values.contains(generation) {
+            lastKnownPickedSummaryByBatch.removeValue(forKey: generation)
+        }
+        target?.releasePickedBatch(generation)
+    }
+
+    private func cleanupFailedSubmit(identifier: String) {
+        lock.lock()
+        if pending?.identifier == identifier {
+            pending = nil
+        }
+        supersededSubmittingCancels.removeValue(forKey: identifier)
+        cleanlyCancelledPending.removeValue(forKey: identifier)
+        cleanlyCancelledOrder.removeAll { $0 == identifier }
+        releaseTrackedBatchLocked(identifier: identifier)
+        lock.unlock()
+    }
+
+    private func relevantPickedSummaryLocked(
+        trackedBatchGeneration: UInt64?,
+        pickedState: PickedQueueState,
+        fallbackPicked: PickedBatchSummary?,
+        hasRealPickedState: Bool
+    ) -> PickedBatchSummary? {
+        guard let trackedBatchGeneration else { return nil }
+        if hasRealPickedState {
+            if let summary = pickedState.summary(forBatchGeneration: trackedBatchGeneration) {
+                if trackedBatchGeneration > 0 && retainedBatchBySessionId.values.contains(trackedBatchGeneration) {
+                    lastKnownPickedSummaryByBatch[trackedBatchGeneration] = summary
+                }
+                return summary
+            }
+            return lastKnownPickedSummaryByBatch[trackedBatchGeneration]
+        }
+        return fallbackPicked
     }
 
     /// 持续后台窗口真正打开时的通知（供生命周期层结束冗余的 30 秒 beginBackgroundTask）。
@@ -464,84 +802,976 @@ public final class ContinuedBackupController: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func isCycleAdmissibleLocked(
+        requestedGeneration: UInt64?,
+        engineCycle: FlowEngine.CycleSnapshot
+    ) -> Bool {
+        if let requested = requestedGeneration {
+            return requested > 0
+                && engineCycle.isActive
+                && engineCycle.generation >= requested
+                && engineCycle.settledGeneration < requested
+                && settledCycleGeneration < requested
+        }
+        if engineCycle.generation > 0 {
+            return engineCycle.isActive
+                && engineCycle.settledGeneration < engineCycle.generation
+                && settledCycleGeneration < engineCycle.generation
+        }
+        return !latestViewTerminal
+    }
+
+    private func isBoundPickedBatchValidLocked(
+        _ pendingRequest: PendingRequest,
+        pickedState: PickedQueueState,
+        hasRealPickedState: Bool
+    ) -> Bool {
+        guard hasRealPickedState else { return true }
+        if let boundBatch = pendingRequest.handoffPickedBatchGeneration {
+            guard pickedState.batchGeneration == boundBatch else { return false }
+            switch pendingRequest.workScope {
+            case .pickedOnly:
+                return pickedState.hasOpen
+            case .includesAuto:
+                return true
+            }
+        }
+        if let trackedBatch = pendingRequest.trackedPickedBatchGeneration, trackedBatch > 0 {
+            return pickedState.batchGeneration == trackedBatch
+        }
+        return true
+    }
+
+    /// 仅采信已落定到当前会话所属轮次之后（或自身所在代次之后）的 `settledReason`，防止上一轮只读结束原因误伤权限恢复后的新轮次。
+    private static func effectiveSettleReason(
+        cycleGeneration: UInt64?,
+        baselineSettledGeneration: UInt64,
+        engineCycle: FlowEngine.CycleSnapshot?
+    ) -> FlowEngine.CycleSettleReason {
+        guard let snap = engineCycle else { return .none }
+        if let ownGen = cycleGeneration, ownGen > 0 {
+            return snap.settledGeneration >= ownGen ? snap.settledReason : .none
+        }
+        return snap.settledGeneration > baselineSettledGeneration ? snap.settledReason : .none
+    }
+
+    private func isPendingStillValidLocked(
+        _ pendingRequest: PendingRequest,
+        engineCycle: FlowEngine.CycleSnapshot,
+        pickedState: PickedQueueState,
+        hasRealPickedState: Bool,
+        canWrite: Bool
+    ) -> Bool {
+        guard canWrite else { return false }
+        // 在任何活跃轮次快捷放行前，先校验绑定的原手选批次尚未结束或被新批次替换。
+        guard isBoundPickedBatchValidLocked(pendingRequest, pickedState: pickedState, hasRealPickedState: hasRealPickedState) else {
+            return false
+        }
+        if isCycleAdmissibleLocked(requestedGeneration: pendingRequest.cycleGeneration, engineCycle: engineCycle) {
+            return true
+        }
+        let matchesOwningGeneration: Bool
+        if let requested = pendingRequest.cycleGeneration {
+            matchesOwningGeneration = engineCycle.generation == requested && engineCycle.settledGeneration == requested
+        } else {
+            matchesOwningGeneration = engineCycle.generation > 0 && engineCycle.settledGeneration == engineCycle.generation
+        }
+        guard matchesOwningGeneration, latestView?.state != .paused else {
+            return false
+        }
+        // 仅当原手选批次仍开放、未启动后续新轮次、引擎明确记录因前台切后台或执行窗阻塞中断，且当前具备可写资格时，
+        // 允许接力启动；只读受限态（.entitlementBlocked）、用户暂停与正常结束一律禁止接力。
+        if let boundBatch = pendingRequest.handoffPickedBatchGeneration,
+           (!hasRealPickedState || (pickedState.batchGeneration == boundBatch && pickedState.hasOpen)),
+           engineCycle.settledReason == .backgroundInterrupted || engineCycle.settledReason == .waiting(.executionBlocked) {
+            return true
+        }
+        // 宽限期先到期转 .waiting(.executionBlocked) 且所属轮次尚未被后续新轮次替代时，保留等待 handleLaunch 接力。
+        if engineCycle.settledReason == .waiting(.executionBlocked) {
+            return true
+        }
+        return false
+    }
+
+    private func settledOutcomeLocked(
+        pending: PendingRequest,
+        relevantPicked: PickedBatchSummary?,
+        engineCycle: FlowEngine.CycleSnapshot,
+        canWrite: Bool,
+        hasOpenPicked: Bool = false
+    ) -> ContinuedBackupOutcome {
+        guard canWrite else { return .failed(nil) }
+        let effectiveReason = Self.effectiveSettleReason(
+            cycleGeneration: pending.cycleGeneration,
+            baselineSettledGeneration: pending.baselineSettledGeneration,
+            engineCycle: engineCycle
+        )
+        switch effectiveReason {
+        case .entitlementBlocked, .disconnected, .backgroundInterrupted:
+            return .failed(nil)
+        case .userPaused:
+            return .pausedByUser
+        case .waiting(let reason):
+            return ContinuedBackupPolicy.outcome(
+                for: EngineView(state: .waiting, waitReason: reason, pending: 0, doneThisRound: pending.maxTotalItems),
+                trackedPicked: relevantPicked,
+                baselinePickedFailed: pending.baselinePickedFailed,
+                settleReason: effectiveReason,
+                canWrite: canWrite,
+                hasOpenPicked: hasOpenPicked
+            )
+        case .completed, .none:
+            let baseView: EngineView
+            if let lv = latestView, lv.state != .running {
+                baseView = lv
+            } else {
+                baseView = EngineView(state: .idle, pending: 0, doneThisRound: pending.maxTotalItems)
+            }
+            return ContinuedBackupPolicy.outcome(
+                for: baseView,
+                trackedPicked: relevantPicked,
+                baselinePickedFailed: pending.baselinePickedFailed,
+                settleReason: effectiveReason,
+                canWrite: canWrite,
+                hasOpenPicked: hasOpenPicked
+            )
+        }
+    }
+
     /// 申请持续后台任务。返回 true 表示已提交（或已有活跃/挂起会话覆盖）。
     @discardableResult
     public func request(
         origin: ContinuedBackupOrigin,
         context: ContinuedBackupContext,
-        initialDisplay: ContinuedBackupDisplay
+        initialDisplay: ContinuedBackupDisplay,
+        cycleGeneration: UInt64? = nil,
+        pickedBatchGeneration: UInt64? = nil,
+        pickedBatchReceipt: PickedBatchReceipt? = nil,
+        workScope: ContinuedBackupWorkScope? = nil
     ) -> Bool {
         guard ContinuedBackupPolicy.shouldSubmit(origin: origin, context: context) else {
             return false
         }
+        guard isSupported() else {
+            return false
+        }
+        let canWrite = snapshotCanWrite()
+        guard canWrite else {
+            return false
+        }
+        let effectiveWorkScope: ContinuedBackupWorkScope = workScope ?? (origin == .foregroundPicked ? .pickedOnly : .includesAuto)
+        let explicitPickedBatchGen = pickedBatchReceipt?.batchGeneration ?? pickedBatchGeneration
+        let initialPickedSnapshot = snapshotPickedState()
+        let initialPickedState = initialPickedSnapshot.state
+        let boundPickedBatchGen: UInt64?
+        switch origin {
+        case .foregroundPicked:
+            if let explicit = explicitPickedBatchGen {
+                let batchSummary = initialPickedState.summary(forBatchGeneration: explicit)
+                let stillActiveBatch = initialPickedState.batchGeneration == explicit
+                    && (initialPickedState.hasOpen || (batchSummary?.open ?? 0) > 0 || context.hasOpenPicked || context.processingPicked)
+                guard stillActiveBatch else {
+                    logger.log("continued task: rejected stale picked submission (requestedBatch=\(explicit) liveBatch=\(initialPickedState.batchGeneration) hasOpen=\(initialPickedState.hasOpen))")
+                    return false
+                }
+                boundPickedBatchGen = explicit
+            } else {
+                boundPickedBatchGen = (initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked) ? initialPickedState.batchGeneration : nil
+            }
+        case .foregroundUserAction:
+            if let explicit = explicitPickedBatchGen, explicit > 0 {
+                let batchSummary = initialPickedState.summary(forBatchGeneration: explicit)
+                let isCurrentBatch = initialPickedState.batchGeneration == explicit
+                let batchStillOpen = initialPickedState.hasOpen || (batchSummary?.open ?? 0) > 0
+                if isCurrentBatch && batchStillOpen {
+                    boundPickedBatchGen = explicit
+                } else if !isCurrentBatch {
+                    logger.log("continued task: rejected stale resumed picked submission (requestedBatch=\(explicit) liveBatch=\(initialPickedState.batchGeneration) hasOpen=\(initialPickedState.hasOpen))")
+                    return false
+                } else if context.pending > 0 && effectiveWorkScope == .includesAuto {
+                    boundPickedBatchGen = nil
+                } else {
+                    logger.log("continued task: rejected closed resumed picked submission (requestedBatch=\(explicit) hasOpen=\(initialPickedState.hasOpen))")
+                    return false
+                }
+            } else {
+                boundPickedBatchGen = nil
+            }
+        case .backgroundSilentWake, .foregroundEnteringBackground:
+            boundPickedBatchGen = nil
+        }
+        let receiptTracksCurrentBatch = pickedBatchReceipt.map {
+            $0.batchGeneration > 0 && $0.batchGeneration == initialPickedState.batchGeneration && (initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked)
+        } ?? false
+        let initialTrackedPickedGen: UInt64?
+        if let boundPickedBatchGen {
+            initialTrackedPickedGen = boundPickedBatchGen
+        } else if origin == .foregroundUserAction, explicitPickedBatchGen != nil {
+            initialTrackedPickedGen = nil
+        } else if receiptTracksCurrentBatch {
+            initialTrackedPickedGen = pickedBatchReceipt?.batchGeneration
+        } else {
+            initialTrackedPickedGen = (initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked) ? initialPickedState.batchGeneration : nil
+        }
+        let initialBaselinePickedFailed: Int
+        if let receipt = pickedBatchReceipt,
+           let trackedGen = initialTrackedPickedGen,
+           receipt.batchGeneration == trackedGen {
+            initialBaselinePickedFailed = receipt.baselineFailed
+        } else if origin == .foregroundPicked, initialTrackedPickedGen != nil {
+            initialBaselinePickedFailed = 0
+        } else if let trackedGen = initialTrackedPickedGen,
+                  let summary = initialPickedState.summary(forBatchGeneration: trackedGen) {
+            initialBaselinePickedFailed = summary.failed
+        } else {
+            initialBaselinePickedFailed = 0
+        }
+
         let identifier: String
+        var retiredSubmittedIdToCancel: String?
         lock.lock()
-        guard target != nil else {
+        guard let t = target else {
             lock.unlock()
             return false
         }
-        if active != nil || pending != nil {
+        if let activeSession = active {
+            if effectiveWorkScope == .includesAuto {
+                activeSession.tracker.upgradeToIncludesAuto()
+            }
+            if let boundPickedBatchGen {
+                if activeSession.trackedPickedBatchGeneration == nil {
+                    activeSession.trackedPickedBatchGeneration = boundPickedBatchGen
+                    activeSession.baselinePickedFailed = initialBaselinePickedFailed
+                    retainTrackedBatchLocked(identifier: activeSession.identifier, batchGeneration: boundPickedBatchGen)
+                    lock.unlock()
+                    return true
+                } else if activeSession.trackedPickedBatchGeneration == boundPickedBatchGen {
+                    activeSession.baselinePickedFailed = min(activeSession.baselinePickedFailed, initialBaselinePickedFailed)
+                    lock.unlock()
+                    return true
+                } else {
+                    let activeBatchDesc = activeSession.trackedPickedBatchGeneration.map(String.init) ?? "none"
+                    lock.unlock()
+                    logger.log("continued task: rejected cross-batch rebind onto active session (activeBatch=\(activeBatchDesc) requestedBatch=\(boundPickedBatchGen))")
+                    return false
+                }
+            }
             lock.unlock()
             return true
         }
+        if let boundPickedBatchGen,
+           let sameBatchLaunching = launching.values.first(where: { !$0.completion.isClosed && $0.trackedPickedBatchGeneration == boundPickedBatchGen }) {
+            if effectiveWorkScope == .includesAuto {
+                sameBatchLaunching.tracker.upgradeToIncludesAuto()
+            }
+            sameBatchLaunching.baselinePickedFailed = min(sameBatchLaunching.baselinePickedFailed, initialBaselinePickedFailed)
+            lock.unlock()
+            return true
+        }
+        let engineCycle = t.engine.cycleSnapshot
+        if engineCycle.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = engineCycle.settledGeneration
+        }
+        guard isCycleAdmissibleLocked(requestedGeneration: cycleGeneration, engineCycle: engineCycle) else {
+            lock.unlock()
+            logger.log("continued task: rejected orphan submission (requestedGen=\(cycleGeneration.map(String.init) ?? "none") engineGen=\(engineCycle.generation) settled=\(engineCycle.settledGeneration) active=\(engineCycle.isActive))")
+            return false
+        }
+        if var existing = pending {
+            let existingValid = isCycleAdmissibleLocked(requestedGeneration: existing.cycleGeneration, engineCycle: engineCycle)
+                && isBoundPickedBatchValidLocked(existing, pickedState: initialPickedState, hasRealPickedState: initialPickedSnapshot.hasReal)
+            let existingBatch = existing.trackedPickedBatchGeneration ?? existing.handoffPickedBatchGeneration
+            let incomingBatch = boundPickedBatchGen ?? initialTrackedPickedGen
+            let batchConflict =
+                (existingBatch != nil && incomingBatch != nil && existingBatch != incomingBatch)
+                || (existingBatch != nil && origin == .foregroundPicked && boundPickedBatchGen != existingBatch)
+            let canCoalesce = existingValid && !batchConflict
+
+            switch existing.state {
+            case .submitting, .submitted:
+                if canCoalesce {
+                    if let requested = cycleGeneration {
+                        existing.cycleGeneration = max(existing.cycleGeneration ?? 0, requested)
+                    } else if engineCycle.generation > 0 {
+                        existing.cycleGeneration = max(existing.cycleGeneration ?? 0, engineCycle.generation)
+                    }
+                    if effectiveWorkScope == .includesAuto {
+                        existing.workScope = .includesAuto
+                    }
+                    if let boundPickedBatchGen {
+                        if existing.trackedPickedBatchGeneration == nil {
+                            existing.handoffPickedBatchGeneration = boundPickedBatchGen
+                            existing.trackedPickedBatchGeneration = boundPickedBatchGen
+                            existing.baselinePickedFailed = initialBaselinePickedFailed
+                            retainTrackedBatchLocked(identifier: existing.identifier, batchGeneration: boundPickedBatchGen)
+                        } else if existing.trackedPickedBatchGeneration == boundPickedBatchGen {
+                            existing.handoffPickedBatchGeneration = boundPickedBatchGen
+                            existing.baselinePickedFailed = min(existing.baselinePickedFailed, initialBaselinePickedFailed)
+                        }
+                    } else if existing.trackedPickedBatchGeneration == nil, let initialTrackedPickedGen {
+                        existing.trackedPickedBatchGeneration = initialTrackedPickedGen
+                        existing.baselinePickedFailed = initialBaselinePickedFailed
+                        retainTrackedBatchLocked(identifier: existing.identifier, batchGeneration: initialTrackedPickedGen)
+                    }
+                    existing.maxTotalItems = max(existing.maxTotalItems, initialDisplay.totalItems, effectiveWorkScope == .pickedOnly ? (pickedBatchReceipt?.total ?? 0) : 0)
+                    pending = existing
+                    lock.unlock()
+                    return true
+                }
+                let relevantOldPicked = relevantPickedSummaryLocked(
+                    trackedBatchGeneration: existing.trackedPickedBatchGeneration,
+                    pickedState: initialPickedState,
+                    fallbackPicked: latestPicked,
+                    hasRealPickedState: initialPickedSnapshot.hasReal
+                )
+                let effectiveOldCycle: FlowEngine.CycleSnapshot
+                if existingBatch != nil && existingBatch != incomingBatch {
+                    effectiveOldCycle = FlowEngine.CycleSnapshot(
+                        generation: engineCycle.generation,
+                        settledGeneration: engineCycle.settledGeneration,
+                        isActive: false,
+                        settledReason: .completed
+                    )
+                } else {
+                    effectiveOldCycle = engineCycle
+                }
+                let outcomeOld = settledOutcomeLocked(
+                    pending: existing,
+                    relevantPicked: relevantOldPicked,
+                    engineCycle: effectiveOldCycle,
+                    canWrite: canWrite,
+                    hasOpenPicked: initialPickedState.hasOpen
+                )
+                let dispositionOld = makeDispositionLocked(for: outcomeOld, pending: existing, relevantPicked: relevantOldPicked)
+                recordCancelledPendingLocked(existing.identifier, disposition: dispositionOld)
+                releaseTrackedBatchLocked(identifier: existing.identifier)
+                if case .submitted = existing.state {
+                    retiredSubmittedIdToCancel = existing.identifier
+                } else {
+                    supersededSubmittingCancels[existing.identifier] = "superseded_by_new_batch"
+                }
+                pending = nil
+            case .cancelRequested(let disposition, let reason):
+                if batchConflict || !existingValid {
+                    recordCancelledPendingLocked(existing.identifier, disposition: disposition)
+                    supersededSubmittingCancels[existing.identifier] = reason
+                    releaseTrackedBatchLocked(identifier: existing.identifier)
+                    pending = nil
+                } else {
+                    lock.unlock()
+                    return false
+                }
+            }
+        }
         identifier = makeIdentifier()
-        pending = PendingRequest(identifier: identifier, initialTotalItems: initialDisplay.totalItems)
+        let safeTotal = max(initialDisplay.totalItems, effectiveWorkScope == .pickedOnly ? (pickedBatchReceipt?.total ?? 0) : 0, 1)
+        let trackedGen = cycleGeneration ?? (engineCycle.generation > 0 ? engineCycle.generation : nil)
+        pending = PendingRequest(
+            identifier: identifier,
+            cycleGeneration: trackedGen,
+            baselineSettledGeneration: engineCycle.settledGeneration,
+            handoffPickedBatchGeneration: boundPickedBatchGen,
+            trackedPickedBatchGeneration: initialTrackedPickedGen,
+            baselinePickedFailed: initialBaselinePickedFailed,
+            workScope: effectiveWorkScope,
+            initialTotalItems: safeTotal,
+            maxTotalItems: safeTotal,
+            state: .submitting
+        )
+        retainTrackedBatchLocked(identifier: identifier, batchGeneration: initialTrackedPickedGen)
         lock.unlock()
 
+        if let retiredId = retiredSubmittedIdToCancel {
+            cancelIdentifier(retiredId)
+            onReleaseSubmitted(retiredId)
+            logger.log("continued task: cancelled superseded pending (\(retiredId))")
+        }
+
+        onRecordSubmitted(identifier)
         let copy = formatCopy(initialDisplay)
+        let accepted: Bool
         do {
-            let accepted = try submitContinued(identifier, copy.title, copy.subtitle) { [weak self] handle in
+            accepted = try submitContinued(identifier, copy.title, copy.subtitle) { [weak self] handle in
                 self?.handleLaunch(handle)
             }
-            if !accepted {
-                clearPendingIfMatches(identifier)
-                logger.log("continued task: unavailable or registration refused (\(identifier)); keeping grace fallback")
-                return false
-            }
-            logger.log("continued task: submitted (\(identifier))")
-            return true
         } catch {
-            clearPendingIfMatches(identifier)
+            cleanupFailedSubmit(identifier: identifier)
+            onReleaseSubmitted(identifier)
             logger.log("continued task: submit refused (\(error)); keeping grace fallback")
             return false
         }
+        guard accepted else {
+            cleanupFailedSubmit(identifier: identifier)
+            onReleaseSubmitted(identifier)
+            logger.log("continued task: unavailable or registration refused (\(identifier)); keeping grace fallback")
+            return false
+        }
+
+        enum PostSubmitAction {
+            case active
+            case cancelNow(String)
+            case alreadyHandled(launchedNormally: Bool)
+        }
+        let postCanWrite = snapshotCanWrite()
+        let postPickedSnapshot = snapshotPickedState()
+        let postPickedState = postPickedSnapshot.state
+        let postAction: PostSubmitAction
+        lock.lock()
+        if let supersededReason = supersededSubmittingCancels.removeValue(forKey: identifier) {
+            releaseTrackedBatchLocked(identifier: identifier)
+            postAction = .cancelNow(supersededReason)
+        } else if var p = pending, p.identifier == identifier {
+            switch p.state {
+            case .submitting:
+                let currentCycle = target?.engine.cycleSnapshot ?? FlowEngine.CycleSnapshot(generation: 0, settledGeneration: 0, isActive: false)
+                if currentCycle.settledGeneration > settledCycleGeneration {
+                    settledCycleGeneration = currentCycle.settledGeneration
+                }
+                if !isPendingStillValidLocked(
+                    p,
+                    engineCycle: currentCycle,
+                    pickedState: postPickedState,
+                    hasRealPickedState: postPickedSnapshot.hasReal,
+                    canWrite: postCanWrite
+                ) {
+                    pending = nil
+                    let relevantPicked = relevantPickedSummaryLocked(
+                        trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                        pickedState: postPickedState,
+                        fallbackPicked: latestPicked,
+                        hasRealPickedState: postPickedSnapshot.hasReal
+                    )
+                    let outcome = settledOutcomeLocked(
+                        pending: p,
+                        relevantPicked: relevantPicked,
+                        engineCycle: currentCycle,
+                        canWrite: postCanWrite,
+                        hasOpenPicked: postPickedState.hasOpen
+                    )
+                    recordCancelledPendingLocked(
+                        identifier,
+                        disposition: makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
+                    )
+                    releaseTrackedBatchLocked(identifier: identifier)
+                    postAction = .cancelNow(postCanWrite ? "cycle_settled_during_submit" : "entitlement_blocked")
+                } else {
+                    p.state = .submitted
+                    pending = p
+                    postAction = .active
+                }
+            case .cancelRequested(let disposition, let reason):
+                pending = nil
+                recordCancelledPendingLocked(identifier, disposition: disposition)
+                releaseTrackedBatchLocked(identifier: identifier)
+                postAction = .cancelNow(reason)
+            case .submitted:
+                postAction = .active
+            }
+        } else {
+            if let liveLaunching = launching[identifier] {
+                liveLaunching.launchedWhileSubmitting = false
+            }
+            if active?.identifier == identifier {
+                active?.launchedWhileSubmitting = false
+            }
+            let wasCancelledBeforeReturn = cancelledBeforeSubmitReturn.contains(identifier)
+            cancelledBeforeSubmitReturn.removeAll { $0 == identifier }
+            let isLiveSession = (active?.identifier == identifier) || (launching[identifier] != nil)
+            if !isLiveSession {
+                releaseTrackedBatchLocked(identifier: identifier)
+            }
+            postAction = .alreadyHandled(launchedNormally: !wasCancelledBeforeReturn)
+        }
+        lock.unlock()
+
+        switch postAction {
+        case .active:
+            logger.log("continued task: submitted (\(identifier))")
+            return true
+        case .cancelNow(let reason):
+            cancelIdentifier(identifier)
+            onReleaseSubmitted(identifier)
+            logger.log("continued task: post-submit cancelled (\(identifier) reason=\(reason))")
+            return false
+        case .alreadyHandled(let launchedNormally):
+            if launchedNormally {
+                logger.log("continued task: submitted and launched (\(identifier))")
+            }
+            return launchedNormally
+        }
     }
 
-    /// 引擎状态流回推细粒度进度至活跃持续后台任务句柄（防大视频 stalled）。
+    /// 引擎状态流回推细粒度进度至活跃持续后台任务句柄；若请求尚在 `pending` 阶段且引擎已结束/暂停/进入非接力等待态，立即撤单。
     public func updateProgress(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) {
+        let canWrite = snapshotCanWrite()
+        let pickedSnapshot = snapshotPickedState()
+        let livePickedState = pickedSnapshot.state
+        let hasRealPicked = pickedSnapshot.hasReal
+        let cancelReason = canWrite ? "engine_\(view.state.rawValue)" : "entitlement_blocked"
+
+        let submittedIdToCancel: String?
+        let deferredIdToLog: String?
+        let activeSession: ActiveSession?
+        let terminalActiveSession: ActiveSession?
+        let terminalLaunchingSessions: [ActiveSession]
+        let terminalActiveOutcome: ContinuedBackupOutcome?
+        let terminalActiveReason: String?
+        let activePickedSummary: PickedBatchSummary?
         lock.lock()
         latestView = view
         latestPicked = picked
-        let session = active
+        let engineSnap = target?.engine.cycleSnapshot
+        if let snap = engineSnap, snap.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = snap.settledGeneration
+        }
+
+        if var p = pending {
+            if p.trackedPickedBatchGeneration == nil,
+               (picked?.open ?? 0) > 0 || view.processingPicked || livePickedState.hasOpen {
+                p.trackedPickedBatchGeneration = livePickedState.batchGeneration
+                p.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.failed ?? 0
+                retainTrackedBatchLocked(identifier: p.identifier, batchGeneration: p.trackedPickedBatchGeneration)
+            }
+            let relevantPickedForPending = relevantPickedSummaryLocked(
+                trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                pickedState: livePickedState,
+                fallbackPicked: picked,
+                hasRealPickedState: hasRealPicked
+            )
+            let snap = ContinuedBackupSnapshot.from(
+                view: view,
+                picked: relevantPickedForPending,
+                includeSettledPicked: relevantPickedForPending != nil,
+                scope: p.workScope
+            )
+            p.maxTotalItems = max(p.maxTotalItems, snap.totalItems)
+            pending = p
+
+            let pendingSettleReason = Self.effectiveSettleReason(
+                cycleGeneration: p.cycleGeneration,
+                baselineSettledGeneration: p.baselineSettledGeneration,
+                engineCycle: engineSnap
+            )
+            let allowsPickedHandoff: Bool
+            if canWrite,
+               let boundBatch = p.handoffPickedBatchGeneration,
+               !hasRealPicked || (livePickedState.batchGeneration == boundBatch && livePickedState.hasOpen),
+               let engineSnap,
+               engineSnap.generation > 0,
+               engineSnap.settledGeneration == engineSnap.generation,
+               p.cycleGeneration == nil || engineSnap.generation == p.cycleGeneration,
+               pendingSettleReason == .backgroundInterrupted || pendingSettleReason == .waiting(.executionBlocked) {
+                allowsPickedHandoff = true
+            } else {
+                allowsPickedHandoff = false
+            }
+
+            let cancelOutcome = ContinuedBackupPolicy.shouldCancelPending(
+                view: view,
+                hasOpenPicked: allowsPickedHandoff,
+                trackedPicked: relevantPickedForPending,
+                baselinePickedFailed: p.baselinePickedFailed,
+                settleReason: pendingSettleReason,
+                canWrite: canWrite,
+                allowsPickedBackgroundHandoff: allowsPickedHandoff,
+                hasOpenPickedForWaiting: livePickedState.hasOpen
+            )
+            latestViewTerminal = (cancelOutcome != nil)
+
+            if active == nil, let outcome = cancelOutcome {
+                let keepForQueuedNextGeneration: Bool
+                if canWrite,
+                   pendingSettleReason != .entitlementBlocked,
+                   view.state != .paused,
+                   isBoundPickedBatchValidLocked(p, pickedState: livePickedState, hasRealPickedState: hasRealPicked),
+                   let pendingGen = p.cycleGeneration,
+                   let engineSnap,
+                   engineSnap.isActive,
+                   engineSnap.settledGeneration < pendingGen {
+                    keepForQueuedNextGeneration = true
+                } else {
+                    keepForQueuedNextGeneration = false
+                }
+                if !keepForQueuedNextGeneration {
+                    let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPickedForPending)
+                    switch p.state {
+                    case .submitting:
+                        p.state = .cancelRequested(disposition, reason: cancelReason)
+                        pending = p
+                        submittedIdToCancel = nil
+                        deferredIdToLog = p.identifier
+                    case .cancelRequested:
+                        submittedIdToCancel = nil
+                        deferredIdToLog = nil
+                    case .submitted:
+                        pending = nil
+                        recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                        submittedIdToCancel = p.identifier
+                        deferredIdToLog = nil
+                        releaseTrackedBatchLocked(identifier: p.identifier)
+                    }
+                } else {
+                    submittedIdToCancel = nil
+                    deferredIdToLog = nil
+                }
+            } else {
+                submittedIdToCancel = nil
+                deferredIdToLog = nil
+            }
+        } else {
+            let currentCycleSettleReason: FlowEngine.CycleSettleReason
+            if let engineSnap, engineSnap.generation > 0, engineSnap.settledGeneration >= engineSnap.generation {
+                currentCycleSettleReason = engineSnap.settledReason
+            } else {
+                currentCycleSettleReason = .none
+            }
+            latestViewTerminal = (ContinuedBackupPolicy.shouldCancelPending(
+                view: view,
+                hasOpenPicked: false,
+                settleReason: currentCycleSettleReason,
+                canWrite: canWrite,
+                allowsPickedBackgroundHandoff: false,
+                hasOpenPickedForWaiting: livePickedState.hasOpen
+            ) != nil)
+            submittedIdToCancel = nil
+            deferredIdToLog = nil
+        }
+
+        let blockedLaunchingIds = launching.values.compactMap { s -> String? in
+            if !canWrite { return s.identifier }
+            let reason = Self.effectiveSettleReason(
+                cycleGeneration: s.cycleGeneration,
+                baselineSettledGeneration: s.baselineSettledGeneration,
+                engineCycle: engineSnap
+            )
+            return reason == .entitlementBlocked ? s.identifier : nil
+        }
+        if let session = active {
+            if session.trackedPickedBatchGeneration == nil,
+               (picked?.open ?? 0) > 0 || view.processingPicked || livePickedState.hasOpen {
+                session.trackedPickedBatchGeneration = livePickedState.batchGeneration
+                session.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.failed ?? 0
+                retainTrackedBatchLocked(identifier: session.identifier, batchGeneration: session.trackedPickedBatchGeneration)
+            }
+            let activeSettleReason = Self.effectiveSettleReason(
+                cycleGeneration: session.cycleGeneration,
+                baselineSettledGeneration: session.baselineSettledGeneration,
+                engineCycle: engineSnap
+            )
+            if !canWrite || activeSettleReason == .entitlementBlocked {
+                activeSession = nil
+                terminalActiveSession = session
+                terminalLaunchingSessions = blockedLaunchingIds.compactMap { removeLaunchingSessionForAbortLocked($0) }
+                terminalActiveOutcome = .failed(nil)
+                terminalActiveReason = "entitlement_blocked"
+                activePickedSummary = nil
+            } else if view.state == .paused {
+                activeSession = nil
+                terminalActiveSession = session
+                terminalLaunchingSessions = drainAllLaunchingSessionsForAbortLocked()
+                terminalActiveOutcome = .pausedByUser
+                terminalActiveReason = "user_pause"
+                activePickedSummary = nil
+            } else {
+                activeSession = session
+                terminalActiveSession = nil
+                terminalLaunchingSessions = blockedLaunchingIds.compactMap { removeLaunchingSessionForAbortLocked($0) }
+                terminalActiveOutcome = terminalLaunchingSessions.isEmpty ? nil : .failed(nil)
+                terminalActiveReason = terminalLaunchingSessions.isEmpty ? nil : "entitlement_blocked"
+                activePickedSummary = relevantPickedSummaryLocked(
+                    trackedBatchGeneration: session.trackedPickedBatchGeneration,
+                    pickedState: livePickedState,
+                    fallbackPicked: picked,
+                    hasRealPickedState: hasRealPicked
+                )
+            }
+        } else if !blockedLaunchingIds.isEmpty {
+            activeSession = nil
+            terminalActiveSession = nil
+            terminalLaunchingSessions = blockedLaunchingIds.compactMap { removeLaunchingSessionForAbortLocked($0) }
+            terminalActiveOutcome = .failed(nil)
+            terminalActiveReason = "entitlement_blocked"
+            activePickedSummary = nil
+        } else if view.state == .paused {
+            activeSession = nil
+            terminalActiveSession = nil
+            terminalLaunchingSessions = drainAllLaunchingSessionsForAbortLocked()
+            terminalActiveOutcome = terminalLaunchingSessions.isEmpty ? nil : .pausedByUser
+            terminalActiveReason = terminalLaunchingSessions.isEmpty ? nil : "user_pause"
+            activePickedSummary = nil
+        } else {
+            activeSession = nil
+            terminalActiveSession = nil
+            terminalLaunchingSessions = []
+            terminalActiveOutcome = nil
+            terminalActiveReason = nil
+            activePickedSummary = nil
+        }
         lock.unlock()
-        guard let session else { return }
-        applyProgress(session: session, view: view, picked: picked, now: now)
+
+        if let id = submittedIdToCancel {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id) reason=\(cancelReason))")
+        } else if let id = deferredIdToLog {
+            logger.log("continued task: deferred cancel until submit returns (\(id) reason=\(cancelReason))")
+        }
+        if let terminalActiveOutcome, let terminalActiveReason,
+           terminalActiveSession != nil || !terminalLaunchingSessions.isEmpty {
+            if let terminalActiveSession {
+                finishSession(terminalActiveSession, outcome: terminalActiveOutcome, reason: terminalActiveReason)
+            }
+            for launchingSession in terminalLaunchingSessions {
+                finishSession(launchingSession, outcome: terminalActiveOutcome, reason: terminalActiveReason)
+            }
+            if terminalActiveSession != nil {
+                return
+            }
+        }
+        if let activeSession {
+            applyProgress(session: activeSession, view: view, picked: activePickedSummary, now: now)
+        }
+    }
+
+    /// 回到前台等场景撤销尚未启动的 `pending` 持续任务请求（不影响已拉起的活跃会话）。
+    public func cancelPending(reason: String = "foreground") {
+        let submittedId: String?
+        lock.lock()
+        guard var p = pending else {
+            lock.unlock()
+            return
+        }
+        switch p.state {
+        case .submitting:
+            p.state = .cancelRequested(.returnedToForeground, reason: reason)
+            pending = p
+            submittedId = nil
+        case .cancelRequested:
+            submittedId = nil
+        case .submitted:
+            pending = nil
+            recordCancelledPendingLocked(p.identifier, disposition: .returnedToForeground)
+            submittedId = p.identifier
+            releaseTrackedBatchLocked(identifier: p.identifier)
+        }
+        lock.unlock()
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id) reason=\(reason))")
+        } else {
+            logger.log("continued task: deferred cancel until submit returns (\(p.identifier) reason=\(reason))")
+        }
+    }
+
+    /// 权限进入只读受限态时立即撤销挂起请求并收口活跃持续后台任务（严禁报 100% 完成）。
+    public func cancelForEntitlementBlocked() {
+        let pickedSnapshot = snapshotPickedState()
+        let submittedId: String?
+        let deferredId: String?
+        let activeSession: ActiveSession?
+        let launchingSessions: [ActiveSession]
+        lock.lock()
+        if var p = pending {
+            let relevantPicked = relevantPickedSummaryLocked(
+                trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                pickedState: pickedSnapshot.state,
+                fallbackPicked: latestPicked,
+                hasRealPickedState: pickedSnapshot.hasReal
+            )
+            let disposition = makeDispositionLocked(for: .failed(nil), pending: p, relevantPicked: relevantPicked)
+            switch p.state {
+            case .submitting, .cancelRequested:
+                p.state = .cancelRequested(disposition, reason: "entitlement_blocked")
+                pending = p
+                submittedId = nil
+                deferredId = p.identifier
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                submittedId = p.identifier
+                deferredId = nil
+                releaseTrackedBatchLocked(identifier: p.identifier)
+            }
+        } else {
+            submittedId = nil
+            deferredId = nil
+        }
+        activeSession = active
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
+        lock.unlock()
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending on entitlement read-only (\(id))")
+        } else if let id = deferredId {
+            logger.log("continued task: deferred entitlement read-only cancel until submit returns (\(id))")
+        }
+        if let activeSession {
+            finishSession(activeSession, outcome: .failed(nil), reason: "entitlement_blocked")
+        }
+        for launchingSession in launchingSessions {
+            finishSession(launchingSession, outcome: .failed(nil), reason: "entitlement_blocked")
+        }
+    }
+
+    /// 用户主动暂停时撤销挂起请求，并将活跃持续后台任务干净收口（不报 `success: false` 红叹号）。
+    public func finishForUserPause() {
+        let pickedSnapshot = snapshotPickedState()
+        let submittedId: String?
+        let deferredId: String?
+        let activeSession: ActiveSession?
+        let launchingSessions: [ActiveSession]
+        lock.lock()
+        if var p = pending {
+            let relevantPicked = relevantPickedSummaryLocked(
+                trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                pickedState: pickedSnapshot.state,
+                fallbackPicked: latestPicked,
+                hasRealPickedState: pickedSnapshot.hasReal
+            )
+            let disposition = makeDispositionLocked(for: .pausedByUser, pending: p, relevantPicked: relevantPicked)
+            switch p.state {
+            case .submitting, .cancelRequested:
+                p.state = .cancelRequested(disposition, reason: "user_pause")
+                pending = p
+                submittedId = nil
+                deferredId = p.identifier
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                submittedId = p.identifier
+                deferredId = nil
+                releaseTrackedBatchLocked(identifier: p.identifier)
+            }
+        } else {
+            submittedId = nil
+            deferredId = nil
+        }
+        activeSession = active
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
+        lock.unlock()
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending on user pause (\(id))")
+        } else if let id = deferredId {
+            logger.log("continued task: deferred user pause cancel until submit returns (\(id))")
+        }
+        if let activeSession {
+            finishSession(activeSession, outcome: .pausedByUser, reason: "user_pause")
+        }
+        for launchingSession in launchingSessions {
+            finishSession(launchingSession, outcome: .pausedByUser, reason: "user_pause")
+        }
     }
 
     /// 断开配对时撤掉挂起的持续后台请求并收口活跃会话。
     public func cancelAll() {
+        let pickedSnapshot = snapshotPickedState()
+        let submittedId: String?
+        let activeSession: ActiveSession?
+        let launchingSessions: [ActiveSession]
         lock.lock()
-        let p = pending
-        let a = active
-        pending = nil
-        active = nil
-        lock.unlock()
-        if let p {
-            cancelIdentifier(p.identifier)
-            logger.log("continued task: cancelled pending (\(p.identifier))")
+        if var p = pending {
+            let relevantPicked = relevantPickedSummaryLocked(
+                trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                pickedState: pickedSnapshot.state,
+                fallbackPicked: latestPicked,
+                hasRealPickedState: pickedSnapshot.hasReal
+            )
+            let disposition = makeDispositionLocked(for: .failed(nil), pending: p, relevantPicked: relevantPicked)
+            switch p.state {
+            case .submitting, .cancelRequested:
+                p.state = .cancelRequested(disposition, reason: "disconnect")
+                pending = p
+                submittedId = nil
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                submittedId = p.identifier
+                releaseTrackedBatchLocked(identifier: p.identifier)
+            }
+        } else {
+            submittedId = nil
         }
-        if let a {
-            a.completion.complete(success: false, allowWhenExpired: true)
-            logger.log("continued task: completed active as cancelled (\(a.identifier))")
+        activeSession = active
+        active = nil
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
+        lock.unlock()
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id))")
+        }
+        if let activeSession {
+            activeSession.completion.complete(success: false, allowWhenExpired: true)
+            logger.log("continued task: completed active as cancelled (\(activeSession.identifier))")
+        }
+        for launchingSession in launchingSessions {
+            launchingSession.completion.complete(success: false, allowWhenExpired: true)
+            logger.log("continued task: completed launching as cancelled (\(launchingSession.identifier))")
         }
     }
 
-    private func clearPendingIfMatches(_ identifier: String) {
-        lock.lock()
-        if pending?.identifier == identifier {
-            pending = nil
+    private func makeDispositionLocked(
+        for outcome: ContinuedBackupOutcome,
+        pending: PendingRequest,
+        relevantPicked: PickedBatchSummary?
+    ) -> PendingCancelDisposition {
+        let snapshot: ContinuedBackupSnapshot
+        if let view = latestView {
+            snapshot = ContinuedBackupSnapshot.from(
+                view: view,
+                picked: relevantPicked,
+                includeSettledPicked: relevantPicked != nil,
+                scope: pending.workScope
+            )
+        } else {
+            snapshot = ContinuedBackupSnapshot(completedItems: 0, totalItems: max(pending.maxTotalItems, 1))
         }
-        lock.unlock()
+        let total = max(pending.maxTotalItems, snapshot.totalItems, 1)
+        let itemIndex = min(snapshot.completedItems + 1, total)
+        let percent = min(max(Int((Double(snapshot.completedItems) * 100.0 / Double(total)).rounded(.down)), 0), 100)
+        return .outcome(outcome, totalItems: total, currentItemIndex: itemIndex, percent: percent)
+    }
+
+    private func recordCancelledPendingLocked(_ identifier: String, disposition: PendingCancelDisposition) {
+        if cleanlyCancelledPending[identifier] == nil {
+            cleanlyCancelledOrder.append(identifier)
+        }
+        cleanlyCancelledPending[identifier] = disposition
+        while cleanlyCancelledOrder.count > Self.maxCancelledPendingHistory {
+            let evicted = cleanlyCancelledOrder.removeFirst()
+            cleanlyCancelledPending.removeValue(forKey: evicted)
+        }
+    }
+
+    private func recordCancelledBeforeSubmitReturnLocked(_ identifier: String) {
+        if !cancelledBeforeSubmitReturn.contains(identifier) {
+            cancelledBeforeSubmitReturn.append(identifier)
+        }
+        while cancelledBeforeSubmitReturn.count > Self.maxCancelledPendingHistory {
+            cancelledBeforeSubmitReturn.removeFirst()
+        }
+    }
+
+    private func removeLaunchingSessionForAbortLocked(_ identifier: String) -> ActiveSession? {
+        guard let removed = launching.removeValue(forKey: identifier) else { return nil }
+        if removed.launchedWhileSubmitting {
+            recordCancelledBeforeSubmitReturnLocked(removed.identifier)
+        }
+        return removed
+    }
+
+    private func drainAllLaunchingSessionsForAbortLocked() -> [ActiveSession] {
+        guard !launching.isEmpty else { return [] }
+        let removed = Array(launching.values)
+        launching.removeAll()
+        for session in removed where session.launchedWhileSubmitting {
+            recordCancelledBeforeSubmitReturnLocked(session.identifier)
+        }
+        return removed
     }
 
     private func sessionClosed(_ identifier: String) {
@@ -549,90 +1779,515 @@ public final class ContinuedBackupController: @unchecked Sendable {
         if active?.identifier == identifier {
             active = nil
         }
+        _ = removeLaunchingSessionForAbortLocked(identifier)
+        releaseTrackedBatchLocked(identifier: identifier)
         lock.unlock()
+        onReleaseSubmitted(identifier)
     }
 
     private func handleLaunch(_ handle: any ContinuedProcessingTaskHandle) {
+        let canWrite = snapshotCanWrite()
+        let pickedSnapshot = snapshotPickedState()
+        let livePickedState = pickedSnapshot.state
+        let hasRealPicked = pickedSnapshot.hasReal
+
         lock.lock()
-        guard let t = target, let p = pending, p.identifier == handle.identifier else {
+        if let cancelledDisposition = cleanlyCancelledPending.removeValue(forKey: handle.identifier) {
+            cleanlyCancelledOrder.removeAll { $0 == handle.identifier }
+            if supersededSubmittingCancels.removeValue(forKey: handle.identifier) != nil {
+                recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            }
+            releaseTrackedBatchLocked(identifier: handle.identifier)
             lock.unlock()
+            finishCancelledPendingLaunch(handle, disposition: cancelledDisposition)
+            return
+        }
+        guard let t = target, let p = pending, p.identifier == handle.identifier else {
+            releaseTrackedBatchLocked(identifier: handle.identifier)
+            lock.unlock()
+            onReleaseSubmitted(handle.identifier)
             logger.log("continued task: launched without matching pending request (\(handle.identifier)); finishing")
             handle.setTaskCompleted(success: false)
             return
         }
         pending = nil
+        if case .cancelRequested(let disposition, _) = p.state {
+            recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            releaseTrackedBatchLocked(identifier: handle.identifier)
+            lock.unlock()
+            finishCancelledPendingLaunch(handle, disposition: disposition)
+            return
+        }
+        let engineCycle = t.engine.cycleSnapshot
+        if engineCycle.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = engineCycle.settledGeneration
+        }
+        if !isPendingStillValidLocked(
+            p,
+            engineCycle: engineCycle,
+            pickedState: livePickedState,
+            hasRealPickedState: hasRealPicked,
+            canWrite: canWrite
+        ) {
+            if case .submitting = p.state {
+                recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            }
+            let relevantPicked = relevantPickedSummaryLocked(
+                trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                pickedState: livePickedState,
+                fallbackPicked: latestPicked,
+                hasRealPickedState: hasRealPicked
+            )
+            let outcome = settledOutcomeLocked(
+                pending: p,
+                relevantPicked: relevantPicked,
+                engineCycle: engineCycle,
+                canWrite: canWrite,
+                hasOpenPicked: livePickedState.hasOpen
+            )
+            let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
+            releaseTrackedBatchLocked(identifier: handle.identifier)
+            lock.unlock()
+            logger.log("continued task: rejected stale launch for settled cycle (\(handle.identifier) pendingGen=\(p.cycleGeneration.map(String.init) ?? "none") engineGen=\(engineCycle.generation) settled=\(engineCycle.settledGeneration) reason=\(engineCycle.settledReason) canWrite=\(canWrite))")
+            finishCancelledPendingLaunch(handle, disposition: disposition)
+            return
+        }
         let tracker = ContinuedBackupProgressTracker(
-            initialTotalItems: p.initialTotalItems,
+            initialTotalItems: p.maxTotalItems,
+            initialSessionHadPicked: p.trackedPickedBatchGeneration != nil,
+            workScope: p.workScope,
             titleThrottleInterval: titleThrottleInterval
         )
         let completion = ContinuedCompletionOnce(handle: handle, window: t.window) { [weak self] id in
             self?.sessionClosed(id)
         }
-        let session = ActiveSession(identifier: handle.identifier, handle: handle, tracker: tracker, completion: completion)
-        active = session
-        let snapshotView = latestView
-        let snapshotPicked = latestPicked
+        let launchedWhileSubmitting: Bool
+        if case .submitting = p.state {
+            launchedWhileSubmitting = true
+        } else {
+            launchedWhileSubmitting = false
+        }
+        let session = ActiveSession(
+            identifier: handle.identifier,
+            handle: handle,
+            tracker: tracker,
+            completion: completion,
+            cycleGeneration: p.cycleGeneration,
+            baselineSettledGeneration: p.baselineSettledGeneration,
+            trackedPickedBatchGeneration: p.trackedPickedBatchGeneration,
+            baselinePickedFailed: p.baselinePickedFailed,
+            launchedWhileSubmitting: launchedWhileSubmitting
+        )
+        // 先挂在 launching 下直到 beforeOpen 回来并在 PickedQueue.lock + Controller.lock 同一线性化临界区内复验原批次 + 写资格 + 开窗 + 公布 active。
+        launching[handle.identifier] = session
         let notifyOpened = onWindowOpened
+        let beforeOpen = onBeforeOpenWindow
+        let afterOpenValidation = onAfterOpenBoundaryValidation
+        let beforeExpire = onBeforeExpireTask
+        let afterExpire = onAfterExpireTask
         lock.unlock()
 
-        let initialTotalUnits = Int64(max(p.initialTotalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
-        handle.progress.totalUnitCount = initialTotalUnits
-        handle.progress.completedUnitCount = 0
+        beforeOpen()
 
-        t.window.setContinuedTask(true)
-        notifyOpened?()
-        logger.log("continued task: launched (\(handle.identifier))")
+        enum LaunchOpenDecision {
+            case opened(EngineView?, PickedBatchSummary?)
+            case alreadyClosed
+            case deniedReadOnly
+            case rejected(PendingCancelDisposition, String)
+        }
+        enum LockedOpenResult {
+            case opened(EngineView?, PickedBatchSummary?)
+            case alreadyClosed
+            case deniedReadOnly
+            case stale(FlowEngine.CycleSnapshot, PickedQueueState)
+        }
 
-        handle.setExpirationHandler { [weak self] in
-            completion.markExpired()
-            t.window.setContinuedTask(false)
-            self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
-            Task {
-                // 严禁调用 engine.pause()：只关闭 continuedTask 窗口位并交由 onLeaseExpired 发 flow.suspend → EXECUTION_BLOCKED。
-                await BackgroundRun.expireContinued(engine: t.engine, window: t.window)
-                completion.complete(success: false, allowWhenExpired: true)
+        let decision: LaunchOpenDecision
+        lock.lock()
+        if session.completion.isClosed || launching[handle.identifier] !== session {
+            _ = removeLaunchingSessionForAbortLocked(handle.identifier)
+            if session.launchedWhileSubmitting {
+                recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            }
+            releaseTrackedBatchLocked(identifier: handle.identifier)
+            decision = .alreadyClosed
+        } else if active != nil {
+            _ = removeLaunchingSessionForAbortLocked(handle.identifier)
+            let rejCanWrite = t.canWrite()
+            let rejCycle = t.engine.cycleSnapshot
+            if rejCycle.settledGeneration > settledCycleGeneration {
+                settledCycleGeneration = rejCycle.settledGeneration
+            }
+            let rejPicked = t.readPickedState()
+            let relevantPicked = relevantPickedSummaryLocked(
+                trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                pickedState: rejPicked,
+                fallbackPicked: latestPicked,
+                hasRealPickedState: t.hasRealPickedState
+            )
+            let outcome = settledOutcomeLocked(
+                pending: p,
+                relevantPicked: relevantPicked,
+                engineCycle: rejCycle,
+                canWrite: rejCanWrite,
+                hasOpenPicked: rejPicked.hasOpen
+            )
+            let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
+            if session.launchedWhileSubmitting {
+                recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            }
+            releaseTrackedBatchLocked(identifier: handle.identifier)
+            decision = .rejected(disposition, "active=\(active?.identifier ?? "unknown")")
+        } else {
+            // 严禁在 withLockedPickedState 回调内调用 releaseTrackedBatchLocked（避免 PickedQueue.lock 非重入互锁）。
+            var lockedResult: LockedOpenResult = .alreadyClosed
+            t.withLockedPickedState { currentPicked in
+                let liveCycle = t.engine.cycleSnapshot
+                if liveCycle.settledGeneration > settledCycleGeneration {
+                    settledCycleGeneration = liveCycle.settledGeneration
+                }
+                guard isPendingStillValidLocked(
+                    p,
+                    engineCycle: liveCycle,
+                    pickedState: currentPicked,
+                    hasRealPickedState: t.hasRealPickedState,
+                    canWrite: true
+                ) else {
+                    lockedResult = .stale(liveCycle, currentPicked)
+                    return
+                }
+                afterOpenValidation()
+                switch completion.openWindowIfActive(canWrite: t.canWrite) {
+                case .opened:
+                    launching.removeValue(forKey: handle.identifier)
+                    active = session
+                    let snapshotView = latestView
+                    let snapshotPicked = relevantPickedSummaryLocked(
+                        trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                        pickedState: currentPicked,
+                        fallbackPicked: latestPicked,
+                        hasRealPickedState: t.hasRealPickedState
+                    )
+                    lockedResult = .opened(snapshotView, snapshotPicked)
+                case .alreadyClosed:
+                    launching.removeValue(forKey: handle.identifier)
+                    lockedResult = .alreadyClosed
+                case .deniedReadOnly:
+                    launching.removeValue(forKey: handle.identifier)
+                    lockedResult = .deniedReadOnly
+                }
+            }
+            switch lockedResult {
+            case .opened(let view, let pickedSummary):
+                decision = .opened(view, pickedSummary)
+            case .alreadyClosed:
+                if session.launchedWhileSubmitting {
+                    recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+                }
+                releaseTrackedBatchLocked(identifier: handle.identifier)
+                decision = .alreadyClosed
+            case .deniedReadOnly:
+                if session.launchedWhileSubmitting {
+                    recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+                }
+                releaseTrackedBatchLocked(identifier: handle.identifier)
+                decision = .deniedReadOnly
+            case .stale(let staleCycle, let stalePicked):
+                _ = removeLaunchingSessionForAbortLocked(handle.identifier)
+                let relevantPicked = relevantPickedSummaryLocked(
+                    trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                    pickedState: stalePicked,
+                    fallbackPicked: latestPicked,
+                    hasRealPickedState: t.hasRealPickedState
+                )
+                let outcome = settledOutcomeLocked(
+                    pending: p,
+                    relevantPicked: relevantPicked,
+                    engineCycle: staleCycle,
+                    canWrite: true,
+                    hasOpenPicked: stalePicked.hasOpen
+                )
+                let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
+                if session.launchedWhileSubmitting {
+                    recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+                }
+                releaseTrackedBatchLocked(identifier: handle.identifier)
+                decision = .rejected(disposition, "pendingGen=\(p.cycleGeneration.map(String.init) ?? "none") engineGen=\(staleCycle.generation) settled=\(staleCycle.settledGeneration) reason=\(staleCycle.settledReason) pickedBatch=\(stalePicked.batchGeneration)")
+            }
+        }
+        lock.unlock()
+
+        let snapshotView: EngineView?
+        let snapshotPicked: PickedBatchSummary?
+        switch decision {
+        case .opened(let view, let picked):
+            snapshotView = view
+            snapshotPicked = picked
+        case .alreadyClosed:
+            logger.log("continued task: closed before execution window opened (\(handle.identifier))")
+            return
+        case .deniedReadOnly:
+            logger.log("continued task: denied opening window in read-only state (\(handle.identifier))")
+            finishSession(session, outcome: .failed(nil), reason: "entitlement_blocked")
+            return
+        case .rejected(let disposition, let detail):
+            logger.log("continued task: rejected stale launch at open boundary (\(handle.identifier) \(detail))")
+            finishCancelledLaunchingSession(session, disposition: disposition)
+            return
+        }
+
+        let initialTotalUnits = Int64(max(p.maxTotalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
+        completion.performHandleUpdate {
+            handle.progress.totalUnitCount = initialTotalUnits
+            handle.progress.completedUnitCount = 0
+            handle.setExpirationHandler { [weak self] in
+                guard let win = completion.claimExpiration() else { return }
+                self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
+                Task {
+                    beforeExpire()
+                    // 严禁调用 engine.pause()：claimExpiration() 已在到期回调返回前同步关闭本会话租约令牌，
+                    // 此处仅通知引擎按最新租约并集收敛（若 cancelAll 已提前完成则不重复通知）。
+                    if win.closedOwnLease && !completion.isDone {
+                        await t.engine.onLeaseExpired()
+                    }
+                    completion.complete(success: false, allowWhenExpired: true)
+                    afterExpire()
+                }
             }
         }
 
-        if let snapshotView {
+        if !completion.isClosed {
+            notifyOpened?()
+        }
+        logger.log("continued task: launched (\(handle.identifier))")
+
+        if let snapshotView, !completion.isClosed {
             applyProgress(session: session, view: snapshotView, picked: snapshotPicked, now: Date())
         }
 
+        guard !completion.isClosed else { return }
         let monitor = Task { [weak self] in
             guard !completion.isExpired, !Task.isCancelled else { return }
+            // 若原轮次此刻仍在收尾退出（如正在切向 .backgroundInterrupted 或 .waiting(.executionBlocked)），
+            // 先等其完全落定到空闲并刷新 cycleSnapshot，再决定是否补发接力触发。
+            await t.engine.awaitIdle()
+            guard !completion.isExpired, !Task.isCancelled else { return }
+            var triggeredHandoff = false
             // 若用户发起传输后立刻锁屏/切后台，`onAppBackground()` 可能早于 `handleLaunch` 打断在飞手选，
             // 或宽限期先到期转 `EXECUTION_BLOCKED`。此刻 `continuedTask` 窗口已打开（`allowsPickedInBackground == true`），
             // 补发触发无缝接力；若原轮次仍在跑，`FlowEngine.trigger` 会幂等合并，且若用户已主动暂停则不重启。
-            if t.hasOpenPicked() {
-                _ = await t.engine.trigger(.pickedAdded)
-            } else if await t.engine.view.waitReason == .executionBlocked {
-                guard !completion.isExpired, !Task.isCancelled else { return }
-                _ = await t.engine.trigger(.userContinue)
+            if let boundBatch = p.handoffPickedBatchGeneration {
+                let handoffPicked = t.readPickedState()
+                let cycleNow = t.engine.cycleSnapshot
+                let matchesOwningCycle: Bool
+                if let requestedGen = p.cycleGeneration {
+                    matchesOwningCycle = cycleNow.generation == requestedGen && cycleNow.settledGeneration == requestedGen
+                } else {
+                    matchesOwningCycle = cycleNow.generation > 0 && cycleNow.settledGeneration == cycleNow.generation
+                }
+                let canHandoffReason =
+                    cycleNow.settledReason == .backgroundInterrupted
+                    || cycleNow.settledReason == .waiting(.executionBlocked)
+                if t.canWrite(),
+                   matchesOwningCycle,
+                   canHandoffReason,
+                   handoffPicked.hasOpen,
+                   handoffPicked.batchGeneration == boundBatch {
+                    triggeredHandoff = await t.engine.triggerPickedHandoff(
+                        forBatchGeneration: boundBatch,
+                        expectedSettledCycleGeneration: cycleNow.generation,
+                        isHandoffStillValid: { !completion.isClosed }
+                    )
+                    if triggeredHandoff, let controller = self {
+                        let narrowedState = t.readPickedState()
+                        let (isCurrentSession, narrowedPicked): (Bool, PickedBatchSummary?) = {
+                            controller.lock.lock(); defer { controller.lock.unlock() }
+                            guard controller.active?.identifier == session.identifier, !completion.isClosed else {
+                                return (false, nil)
+                            }
+                            let targetGen = session.trackedPickedBatchGeneration ?? boundBatch
+                            let summary = controller.relevantPickedSummaryLocked(
+                                trackedBatchGeneration: targetGen,
+                                pickedState: narrowedState,
+                                fallbackPicked: controller.latestPicked,
+                                hasRealPickedState: t.hasRealPickedState
+                            ) ?? narrowedState.summary(forBatchGeneration: boundBatch) ?? handoffPicked.summary(forBatchGeneration: boundBatch)
+                            return (true, summary)
+                        }()
+                        if isCurrentSession {
+                            controller.applyNarrowedPickedOnly(session: session, picked: narrowedPicked, now: Date())
+                        }
+                    }
+                }
             }
-            guard !completion.isExpired, !Task.isCancelled else { return }
-            await t.engine.awaitIdle()
+            if !triggeredHandoff,
+               p.handoffPickedBatchGeneration == nil || p.workScope == .includesAuto,
+               await t.engine.view.waitReason == .executionBlocked {
+                guard !completion.isExpired, !Task.isCancelled else { return }
+                let cycleNow = t.engine.cycleSnapshot
+                let matchesOwningCycle: Bool
+                if let requestedGen = p.cycleGeneration {
+                    matchesOwningCycle = cycleNow.generation == requestedGen && cycleNow.settledGeneration == requestedGen
+                } else {
+                    matchesOwningCycle = cycleNow.generation > 0 && cycleNow.settledGeneration == cycleNow.generation
+                }
+                if t.canWrite(), matchesOwningCycle, cycleNow.settledReason == .waiting(.executionBlocked) {
+                    triggeredHandoff = await t.engine.triggerContinuedHandoff(
+                        expectedSettledCycleGeneration: cycleNow.generation,
+                        isHandoffStillValid: { !completion.isClosed }
+                    )
+                }
+            }
+            if triggeredHandoff {
+                guard !completion.isExpired, !Task.isCancelled else { return }
+                await t.engine.awaitIdle()
+            }
             guard !completion.isExpired, !Task.isCancelled else { return }
             let finalView = await t.engine.view
             guard !completion.isExpired, !Task.isCancelled else { return }
-            let ok = finalView.state == .idle
-            if ok {
-                let done = tracker.completeAll()
-                handle.progress.totalUnitCount = done.totalUnitCount
-                handle.progress.completedUnitCount = done.completedUnitCount
-            }
-            self?.logger.log("continued task: finished (\(handle.identifier) state=\(finalView.state.rawValue) ok=\(ok))")
-            completion.complete(success: ok)
+            let finalCycle = t.engine.cycleSnapshot
+            let finalCanWrite = t.canWrite()
+            let finalPickedState = t.readPickedState()
+            let (baselineFailed, trackedSummary): (Int, PickedBatchSummary?) = {
+                guard let self else {
+                    let summary = session.trackedPickedBatchGeneration.flatMap {
+                        t.hasRealPickedState ? finalPickedState.summary(forBatchGeneration: $0) : nil
+                    }
+                    return (session.baselinePickedFailed, summary)
+                }
+                self.lock.lock(); defer { self.lock.unlock() }
+                let activeMatches = self.active?.identifier == session.identifier
+                let gen = activeMatches ? self.active?.trackedPickedBatchGeneration : session.trackedPickedBatchGeneration
+                let base = activeMatches ? (self.active?.baselinePickedFailed ?? session.baselinePickedFailed) : session.baselinePickedFailed
+                let summary = self.relevantPickedSummaryLocked(
+                    trackedBatchGeneration: gen,
+                    pickedState: finalPickedState,
+                    fallbackPicked: self.latestPicked,
+                    hasRealPickedState: t.hasRealPickedState
+                )
+                return (base, summary)
+            }()
+            let finalSettleReason = Self.effectiveSettleReason(
+                cycleGeneration: session.cycleGeneration,
+                baselineSettledGeneration: session.baselineSettledGeneration,
+                engineCycle: finalCycle
+            )
+            let outcome = ContinuedBackupPolicy.outcome(
+                for: finalView,
+                trackedPicked: trackedSummary,
+                baselinePickedFailed: baselineFailed,
+                settleReason: finalSettleReason,
+                canWrite: finalCanWrite,
+                hasOpenPicked: finalPickedState.hasOpen
+            )
+            self?.finishSession(session, outcome: outcome, reason: "engine_\(finalView.state.rawValue)")
         }
         completion.attachMonitor(monitor)
     }
 
+    private func finishCancelledPendingLaunch(
+        _ handle: any ContinuedProcessingTaskHandle,
+        disposition: PendingCancelDisposition
+    ) {
+        onReleaseSubmitted(handle.identifier)
+        let success: Bool
+        switch disposition {
+        case .returnedToForeground:
+            success = true
+        case .outcome(let outcome, let totalItems, let currentItemIndex, let percent):
+            success = outcome.taskSucceeded
+            if outcome == .completed {
+                let units = Int64(max(totalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
+                handle.progress.totalUnitCount = units
+                handle.progress.completedUnitCount = units
+            }
+            if let display = ContinuedBackupDisplay.terminal(
+                for: outcome,
+                totalItems: totalItems,
+                currentItemIndex: currentItemIndex,
+                percent: percent
+            ) {
+                let copy = formatCopy(display)
+                handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
+        }
+        logger.log("continued task: late launch after cancel (\(handle.identifier) ok=\(success))")
+        handle.setTaskCompleted(success: success)
+    }
+
+    private func finishCancelledLaunchingSession(
+        _ session: ActiveSession,
+        disposition: PendingCancelDisposition
+    ) {
+        let success: Bool
+        switch disposition {
+        case .returnedToForeground:
+            success = true
+        case .outcome(let outcome, _, _, _):
+            success = outcome.taskSucceeded
+        }
+        session.completion.complete(success: success, allowWhenExpired: false) { [formatCopy, logger] in
+            if case .outcome(let outcome, let totalItems, let currentItemIndex, let percent) = disposition {
+                if outcome == .completed {
+                    let units = Int64(max(totalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
+                    session.handle.progress.totalUnitCount = units
+                    session.handle.progress.completedUnitCount = units
+                }
+                if let display = ContinuedBackupDisplay.terminal(
+                    for: outcome,
+                    totalItems: totalItems,
+                    currentItemIndex: currentItemIndex,
+                    percent: percent
+                ) {
+                    let copy = formatCopy(display)
+                    session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+                }
+            }
+            logger.log("continued task: rejected at open boundary (\(session.identifier) ok=\(success))")
+        }
+    }
+
+    private func finishSession(_ session: ActiveSession, outcome: ContinuedBackupOutcome, reason: String) {
+        let success = outcome.taskSucceeded
+        session.completion.complete(success: success, allowWhenExpired: false) { [formatCopy, logger] in
+            let display: ContinuedBackupDisplay?
+            if outcome == .completed {
+                let done = session.tracker.completeAll()
+                session.handle.progress.totalUnitCount = done.totalUnitCount
+                session.handle.progress.completedUnitCount = done.completedUnitCount
+                display = done.display
+            } else {
+                display = session.tracker.terminalDisplay(for: outcome)
+            }
+            if let display {
+                let copy = formatCopy(display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
+            logger.log("continued task: finished (\(session.identifier) reason=\(reason) ok=\(success))")
+        }
+    }
+
+    private func applyNarrowedPickedOnly(session: ActiveSession, picked: PickedBatchSummary?, now: Date) {
+        session.completion.performHandleUpdate {
+            let update = session.tracker.narrowToPickedOnly(picked: picked, now: now)
+            session.handle.progress.totalUnitCount = update.totalUnitCount
+            session.handle.progress.completedUnitCount = update.completedUnitCount
+            if update.shouldUpdateTitle {
+                let copy = formatCopy(update.display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
+        }
+    }
+
     private func applyProgress(session: ActiveSession, view: EngineView, picked: PickedBatchSummary?, now: Date) {
-        let update = session.tracker.update(view: view, picked: picked, now: now)
-        session.handle.progress.totalUnitCount = update.totalUnitCount
-        session.handle.progress.completedUnitCount = update.completedUnitCount
-        if update.shouldUpdateTitle {
-            let copy = formatCopy(update.display)
-            session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+        session.completion.performHandleUpdate {
+            let update = session.tracker.update(view: view, picked: picked, now: now)
+            session.handle.progress.totalUnitCount = update.totalUnitCount
+            session.handle.progress.completedUnitCount = update.completedUnitCount
+            if update.shouldUpdateTitle {
+                let copy = formatCopy(update.display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
         }
     }
 
