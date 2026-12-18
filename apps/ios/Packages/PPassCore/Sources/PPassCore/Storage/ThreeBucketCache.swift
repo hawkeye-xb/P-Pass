@@ -186,6 +186,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
     /// 读取缓存字节并刷新 LRU 访问时间。
     public func read(bucket: CacheBucket, key: String) -> Data? {
         lock.withLock {
+            guard !deferredRemovals.contains(BucketEntryKey(bucket: bucket, key: key)) else { return nil }
             guard let url = fileURL(bucket: bucket, key: key),
                   let data = try? Data(contentsOf: url)
             else { return nil }
@@ -201,6 +202,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
     /// 若缓存命中且文件为普通文件，刷新 LRU 访问序并返回其磁盘 URL（适用于流式分片、动图片段与静态原图，避免整份拷进内存）。
     public func existingFileURL(bucket: CacheBucket, key: String) -> URL? {
         lock.withLock {
+            guard !deferredRemovals.contains(BucketEntryKey(bucket: bucket, key: key)) else { return nil }
             guard let url = fileURL(bucket: bucket, key: key),
                   let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                   (attrs[.type] as? FileAttributeType) == .typeRegular
@@ -210,12 +212,15 @@ public final class ThreeBucketCache: @unchecked Sendable {
         }
     }
 
-    /// 按安全前缀在指定桶中查找已落盘普通文件（跳过隐藏暂存与 `.part`/`.tmp`），命中时刷新 LRU 访问序并返回 `(key, url)`。
+    /// 按安全前缀在指定桶中查找已落盘普通文件（跳过隐藏暂存与 `.part`/`.tmp` 及已标待删失效条目），命中时刷新 LRU 访问序并返回 `(key, url)`。
     public func existingFileURL(bucket: CacheBucket, matchingPrefix prefix: String) -> (key: String, url: URL)? {
         guard Self.isSafePrefix(prefix) else { return nil }
         return lock.withLock {
             let candidates = bucketEntriesUnlocked(bucket).filter {
-                $0.name.hasPrefix(prefix) && Self.isSafeKey($0.name) && !$0.name.hasSuffix(".part")
+                $0.name.hasPrefix(prefix)
+                    && Self.isSafeKey($0.name)
+                    && !$0.name.hasSuffix(".part")
+                    && !deferredRemovals.contains(BucketEntryKey(bucket: bucket, key: $0.name))
             }
             guard let matched = candidates.sorted(by: { a, b in
                 if a.mtime != b.mtime { return a.mtime > b.mtime }

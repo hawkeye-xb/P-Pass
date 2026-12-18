@@ -1938,4 +1938,248 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         XCTAssertTrue(texts.contains(L.s("ios_viewer_dock_info")))
         XCTAssertFalse(texts.contains(L.s("ios_viewer_dock_original_plain")))
     }
+
+    // MARK: - 13. R3 边界反证：手势打断程序翻页仅由完成回调清令牌 / 同哈希移除相册后保留授权文件夹
+
+    func test_user_gesture_interrupting_programmatic_paging_preserves_token_until_completion_and_reconciles() throws {
+        let state = ViewerState(index: 0, isOnline: true)
+        let pager = PageViewer(count: 3, state: state) { idx in
+            AnyView(Color.clear.accessibilityIdentifier("pager-item-\(idx)"))
+        }
+        let coordinator = pager.makeCoordinator()
+        let vc = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        vc.dataSource = coordinator
+        vc.delegate = coordinator
+        vc.setViewControllers([coordinator.controller(0)], direction: .forward, animated: false)
+
+        var setCalls = 0
+        var pendingCompletion: ((Bool) -> Void)?
+        coordinator.performSetViewControllers = { pageVC, controllers, direction, _, completion in
+            setCalls += 1
+            pageVC.setViewControllers(controllers, direction: direction, animated: false)
+            pendingCompletion = completion
+        }
+
+        // 场景 A：程序翻页 0 -> 1 动画进行中，用户手指滑动触发 willTransitionTo，随后 UIKit 完成回调以 finished == false 触发
+        state.index = 1
+        coordinator.syncProgrammaticPageIfNeeded(on: vc)
+        XCTAssertEqual(setCalls, 1)
+        let token1 = try XCTUnwrap(coordinator.activeProgrammaticToken)
+
+        coordinator.pageViewController(vc, willTransitionTo: [coordinator.controller(2)])
+        XCTAssertEqual(
+            coordinator.activeProgrammaticToken,
+            token1,
+            "手势代理 willTransitionTo 绝不能提前清掉 activeProgrammaticToken，必须等完成回调统一核销"
+        )
+        XCTAssertTrue(state.isUserTransitioning)
+
+        vc.setViewControllers([coordinator.controller(0)], direction: .reverse, animated: false)
+        pendingCompletion?(false)
+        XCTAssertNil(coordinator.activeProgrammaticToken, "仅由 setViewControllers 完成回调统一核销令牌")
+        XCTAssertEqual(state.index, 0, "程序翻页被手势打断回第 0 页时，完成回调必须按实际显示页同步回 0，不能被忽略")
+
+        coordinator.pageViewController(vc, didFinishAnimating: true, previousViewControllers: [coordinator.controller(0)], transitionCompleted: false)
+        XCTAssertFalse(state.isUserTransitioning)
+        XCTAssertEqual(state.index, 0)
+        XCTAssertEqual(setCalls, 1)
+
+        // 场景 B：若 UIKit 先投递取消手势的 didFinishAnimating(completed: false) 再投递 setViewControllers 完成回调(finished: false)，令牌也不能在手势代理提前清空
+        pendingCompletion = nil
+        state.index = 1
+        coordinator.syncProgrammaticPageIfNeeded(on: vc)
+        XCTAssertEqual(setCalls, 2)
+        let token2 = try XCTUnwrap(coordinator.activeProgrammaticToken)
+
+        coordinator.pageViewController(vc, willTransitionTo: [coordinator.controller(2)])
+        vc.setViewControllers([coordinator.controller(0)], direction: .reverse, animated: false)
+        coordinator.pageViewController(vc, didFinishAnimating: true, previousViewControllers: [coordinator.controller(0)], transitionCompleted: false)
+        XCTAssertEqual(
+            coordinator.activeProgrammaticToken,
+            token2,
+            "手势代理 didFinishAnimating 也不得提前清掉 activeProgrammaticToken，同时不得在完成前重入翻页"
+        )
+        XCTAssertEqual(setCalls, 2)
+
+        pendingCompletion?(false)
+        XCTAssertNil(coordinator.activeProgrammaticToken)
+        XCTAssertEqual(state.index, 0)
+    }
+
+    func test_removing_gallery_copy_preserves_same_hash_authorized_folder_storage_and_metadata() throws {
+        struct StubMetadataReader: LocalOriginalReading {
+            let entries: [String: (fileName: String?, formatLabel: String?)]
+            func thumb(mediaId _: String, sourceVersion _: String, isVideo _: Bool, maxPx _: Int) async -> UIImage? { nil }
+            func copy(mediaId _: String, sourceVersion _: String, isVideo _: Bool, dest _: URL, progress _: @escaping @Sendable (Double) -> Void) async -> Bool { false }
+            func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?) {
+                entries[mediaId] ?? (nil, nil)
+            }
+        }
+
+        final class PortBackedTimeline: TimelineSource {
+            private let base = FakeTimeline(scenario: .normal)
+            private let library: LocalFirstOriginals
+            init(library: LocalFirstOriginals) { self.library = library }
+            func page(cursor: String?, reason: TimelinePageReason) async throws -> PPass.TimelinePage { try await base.page(cursor: cursor, reason: reason) }
+            func thumbnail(_ item: TimelineItem, large: Bool) async throws -> UIImage { try await base.thumbnail(item, large: large) }
+            func cachedOriginal(_ item: TimelineItem) -> URL? { base.cachedOriginal(item) }
+            func original(_ item: TimelineItem, progress: @escaping (Double) -> Void) async throws -> URL { try await base.original(item, progress: progress) }
+            func hasLocalOriginal(hash: String) -> Bool { library.hasIndexedEntry(hash: hash) }
+            func localStorageKind(hash: String) -> LocalAssetStorageKind { library.localStorageKind(hash: hash) }
+            func localAssetMetadata(hash: String) -> LocalAssetMetadata { library.assetMetadata(hash: hash) }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("viewer-r3-shared-hash-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = try SQLiteOrderStore(directory: tmpDir, logger: NoopLogger())
+        defer { store.close() }
+        let savedStore = SavedToGalleryStore(directory: tmpDir)
+
+        // 1) 同哈希同时存在授权文件夹主副本 + 系统相册 SavedToGallery 副本
+        let folderMediaId = "folder:src-1:opaque-keep"
+        let savedLocalId = "ph-saved-to-remove"
+        let folderOrder = try store.insert(
+            NewOrder(
+                mediaId: folderMediaId,
+                sourceVersion: "v1",
+                bucketId: "folder:src-1",
+                contentHash: folderHash,
+                state: .transferring,
+                pairingId: "pair-1"
+            )
+        )
+        XCTAssertTrue(try store.transition(folderOrder.id, expected: [.transferring], to: .confirmed))
+        try savedStore.remember(hash: folderHash, localIdentifier: savedLocalId, savedAtEpochMs: 1_733_819_400_000)
+
+        // 2) 仅系统相册副本用于对照组
+        let galleryOnlyId = "ph-only-to-remove"
+        let galleryOrder = try store.insert(
+            NewOrder(
+                mediaId: galleryOnlyId,
+                sourceVersion: "v1",
+                bucketId: "album-1",
+                contentHash: localHash,
+                state: .transferring,
+                pairingId: "pair-1"
+            )
+        )
+        XCTAssertTrue(try store.transition(galleryOrder.id, expected: [.transferring], to: .confirmed))
+
+        let reader = StubMetadataReader(entries: [
+            folderMediaId: ("FOLDER_KEEP.HEIC", "HEIC"),
+            savedLocalId: ("SAVED_GALLERY.JPG", "JPEG"),
+            galleryOnlyId: ("ONLY_GALLERY.JPG", "JPEG"),
+        ])
+        let library = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: store) },
+            orderStore: store,
+            savedStore: savedStore
+        )
+        let timeline = PortBackedTimeline(library: library)
+        let committer = LiveSafeCleanupLedgerCommitter(
+            orders: store,
+            savedToGalleryStore: savedStore,
+            localLibrary: library
+        )
+
+        let sharedItem = makeItem(id: folderHash, bytes: 4_200_000)
+        let existingSharedState = PageAssetState(
+            hash: folderHash,
+            inSystemGallery: true,
+            displaySource: .original(.localLibrary),
+            loadPhase: .ready(.localLibrary),
+            localFileURL: nil,
+            declaredBytes: 4_200_000,
+            isVideo: false
+        )
+        XCTAssertEqual(
+            MediaViewer.resolvedStorageKind(pageState: existingSharedState, timeline: timeline, hash: folderHash),
+            .systemGallery
+        )
+
+        // 仅移除该哈希在系统相册里的 saved 副本
+        let deleteSharedCandidate = SafeCleanupCandidate(
+            localIdentifier: savedLocalId,
+            orderIds: [],
+            source: .savedToGallery,
+            primaryHash: folderHash
+        )
+        try committer.commitDeletedBatch([deleteSharedCandidate])
+
+        // 移除相册副本后，必须重读数据端口：同哈希的授权文件夹存量与元数据必须完整保留，绝不误退为 .computerOnly
+        let postSharedState = MediaViewer.postRemovalPageState(
+            for: sharedItem,
+            existing: existingSharedState,
+            originals: nil,
+            timeline: timeline
+        )
+        let postSharedKind = MediaViewer.resolvedStorageKind(
+            pageState: postSharedState,
+            timeline: timeline,
+            hash: folderHash
+        )
+        let postSharedMeta = MediaViewer.resolvedDetailMetadata(timeline: timeline, hash: folderHash)
+        XCTAssertEqual(postSharedKind, .authorizedFolder, "同哈希授权文件夹存量必须保留为 .authorizedFolder，绝不硬覆盖为 .computerOnly")
+        XCTAssertEqual(postSharedMeta.storageKind, .authorizedFolder)
+        XCTAssertEqual(postSharedMeta.fileName, "FOLDER_KEEP.HEIC")
+        XCTAssertEqual(postSharedMeta.formatLabel, "HEIC")
+        XCTAssertNotNil(postSharedMeta.archivedAt)
+
+        XCTAssertEqual(
+            ViewerPresentationProjection.dockSecondaryAction(
+                onLocalDevice: postSharedKind != .computerOnly,
+                eligibility: makeEligibility(hash: folderHash, isEligible: false, bytes: 0, ineligibleReason: .folderSource),
+                hasSafeCleanup: true,
+                hasOriginalsCoordinator: true,
+                pageState: postSharedState,
+                isOnline: true,
+                storageKind: postSharedKind
+            ),
+            .none
+        )
+        let postSharedSnap = ViewerPhotoDetailProjection.snapshot(
+            item: sharedItem,
+            onLocalDevice: postSharedKind != .computerOnly,
+            releasableBytes: 0,
+            pageState: postSharedState,
+            localMetadata: postSharedMeta
+        )
+        XCTAssertEqual(postSharedSnap.fileName, "FOLDER_KEEP.HEIC")
+        XCTAssertEqual(postSharedSnap.formatText, "HEIC")
+        XCTAssertEqual(postSharedSnap.backupStatusText, L.s("ios_viewer_detail_backup_folder_readonly"))
+        XCTAssertEqual(postSharedSnap.storageLocationText, L.s("ios_viewer_detail_storage_computer_and_folder"))
+
+        // 对照：确实只有系统相册副本的哈希在移除后正常退回 .computerOnly 与 .none
+        let galleryOnlyItem = makeItem(id: localHash, bytes: 4_200_000)
+        try committer.commitDeletedBatch([
+            SafeCleanupCandidate(
+                localIdentifier: galleryOnlyId,
+                orderIds: [galleryOrder.id],
+                source: .backedUpOrder,
+                primaryHash: localHash
+            )
+        ])
+        let postOnlyState = MediaViewer.postRemovalPageState(
+            for: galleryOnlyItem,
+            existing: PageAssetState(
+                hash: localHash,
+                inSystemGallery: true,
+                displaySource: .original(.localLibrary),
+                loadPhase: .ready(.localLibrary),
+                localFileURL: nil,
+                declaredBytes: 4_200_000,
+                isVideo: false
+            ),
+            originals: nil,
+            timeline: timeline
+        )
+        XCTAssertEqual(
+            MediaViewer.resolvedStorageKind(pageState: postOnlyState, timeline: timeline, hash: localHash),
+            .computerOnly
+        )
+        XCTAssertEqual(MediaViewer.resolvedDetailMetadata(timeline: timeline, hash: localHash), .none)
+    }
 }

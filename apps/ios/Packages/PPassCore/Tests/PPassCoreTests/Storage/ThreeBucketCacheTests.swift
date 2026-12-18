@@ -413,4 +413,26 @@ final class ThreeBucketCacheTests: XCTestCase {
         XCTAssertTrue(cache.contains(bucket: .large1440, key: "p1"), "桶 2 预览绝不可被跨桶淘汰")
         XCTAssertTrue(cache.contains(bucket: .thumb256, key: "t1"), "桶 1 缩略图绝不可被跨桶淘汰")
     }
+
+    func testDeferredRemovalExcludedFromLookupsUntilLastUnprotectDeletesFile() throws {
+        let tmp = TempDir()
+        let cache = ThreeBucketCache(cachesRoot: tmp.url, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let h1 = String(repeating: "cc", count: 32)
+        let key = "\(h1).jpg"
+        let payload = Data(repeating: 7, count: 120)
+        XCTAssertTrue(cache.write(bucket: .originals, key: key, data: payload))
+
+        cache.protect(prefix: h1)
+        XCTAssertEqual(cache.removeEntries(bucket: .originals, matchingPrefix: "\(h1).", respectProtection: true), 0)
+
+        // 旧保护租约释放前，文件仍留在磁盘供旧租约读取，但查找入口绝不再命中已标待删的坏条目
+        XCTAssertTrue(cache.contains(bucket: .originals, key: key))
+        XCTAssertNil(cache.existingFileURL(bucket: .originals, matchingPrefix: "\(h1)."))
+        XCTAssertNil(cache.existingFileURL(bucket: .originals, key: key))
+        XCTAssertNil(cache.read(bucket: .originals, key: key))
+
+        // 最后一把保护锁解除后立即删除物理文件
+        cache.unprotect(prefix: h1)
+        XCTAssertFalse(cache.contains(bucket: .originals, key: key))
+    }
 }

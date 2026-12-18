@@ -32,7 +32,7 @@ struct MediaViewer: View {
     @State private var sharedFile: URL?
     @State private var shareLease: OriginalAssetLease?
     @State private var pageStates: [String: PageAssetState] = [:]
-    @State private var removedAssetHashes: Set<String> = []
+    @State private var localSourceRevision: UInt64 = 0
     @State private var pendingRemovalToken: ViewerRemovalToken?
     @State private var showPhotoDetails = false
     @State private var detailMetadata: LocalAssetMetadata = .none
@@ -105,13 +105,117 @@ struct MediaViewer: View {
         localProjection.eligibility(forHash: current.id)
     }
 
+    static func resolvedStorageKind(
+        pageState: PageAssetState,
+        timeline: TimelineSource,
+        hash: String
+    ) -> LocalAssetStorageKind {
+        ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: pageState,
+            indexedStorageKind: timeline.localStorageKind(hash: hash)
+        )
+    }
+
+    static func resolvedDetailMetadata(
+        timeline: TimelineSource,
+        hash: String
+    ) -> LocalAssetMetadata {
+        timeline.localAssetMetadata(hash: hash)
+    }
+
+    static func postRemovalPageState(
+        for item: TimelineItem,
+        existing: PageAssetState?,
+        originals: (any OriginalAssetCoordinating)?,
+        timeline: TimelineSource
+    ) -> PageAssetState {
+        let storageKind = timeline.localStorageKind(hash: item.id)
+        let stillInGallery = storageKind == .systemGallery
+        if let originals {
+            let fresh = originals.initialState(for: item)
+            if fresh.isShowingOriginal || fresh.inSystemGallery {
+                return fresh
+            }
+        }
+        if let existing {
+            switch existing.displaySource {
+            case .original(.localLibrary):
+                switch storageKind {
+                case .authorizedFolder:
+                    return PageAssetState(
+                        hash: existing.hash,
+                        inSystemGallery: false,
+                        displaySource: .original(.localFolder),
+                        loadPhase: .ready(.localFolder),
+                        localFileURL: nil,
+                        declaredBytes: existing.declaredBytes,
+                        isVideo: existing.isVideo
+                    )
+                case .systemGallery:
+                    return existing
+                case .computerOnly:
+                    return PageAssetState(
+                        hash: existing.hash,
+                        inSystemGallery: false,
+                        displaySource: .preview1440,
+                        loadPhase: .idle,
+                        localFileURL: nil,
+                        declaredBytes: existing.declaredBytes,
+                        isVideo: existing.isVideo
+                    )
+                }
+            case .original(.localFolder), .original(.cacheBucket4), .original(.sessionBypass), .preview1440:
+                return PageAssetState(
+                    hash: existing.hash,
+                    inSystemGallery: stillInGallery,
+                    displaySource: existing.displaySource,
+                    loadPhase: existing.loadPhase,
+                    localFileURL: existing.localFileURL,
+                    declaredBytes: existing.declaredBytes,
+                    isVideo: existing.isVideo
+                )
+            }
+        }
+        switch storageKind {
+        case .systemGallery:
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: true,
+                displaySource: .original(.localLibrary),
+                loadPhase: .ready(.localLibrary),
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        case .authorizedFolder:
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: false,
+                displaySource: .original(.localFolder),
+                loadPhase: .ready(.localFolder),
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        case .computerOnly:
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: false,
+                displaySource: .preview1440,
+                loadPhase: .idle,
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        }
+    }
+
     private var currentStorageKind: LocalAssetStorageKind {
-        let indexed: LocalAssetStorageKind = removedAssetHashes.contains(current.id.lowercased())
-            ? .computerOnly
-            : timeline.localStorageKind(hash: current.id)
-        return ViewerPresentationProjection.resolveLocalStorageKind(
+        _ = localSourceRevision
+        return Self.resolvedStorageKind(
             pageState: currentPageState,
-            indexedStorageKind: indexed
+            timeline: timeline,
+            hash: current.id
         )
     }
 
@@ -312,9 +416,7 @@ struct MediaViewer: View {
             storageKind: currentStorageKind,
             actionsDisabled: busy || removal.isBusy,
             onShowInfo: {
-                detailMetadata = removedAssetHashes.contains(current.id.lowercased())
-                    ? .none
-                    : timeline.localAssetMetadata(hash: current.id)
+                detailMetadata = Self.resolvedDetailMetadata(timeline: timeline, hash: current.id)
                 showPhotoDetails = true
             },
             onRequestRemove: {
@@ -374,32 +476,22 @@ struct MediaViewer: View {
         let targetHash = token.assetId
         pendingRemovalToken = nil
         if !removedIds.isEmpty {
-            removedAssetHashes.insert(targetHash.lowercased())
             localProjection = localProjection.removing(localIdentifiers: removedIds)
         }
-        let targetItem = session.items.first(where: { $0.id == targetHash }) ?? current
-        if let existing = pageStates[targetHash] {
-            pageStates[targetHash] = PageAssetState(
-                hash: existing.hash,
-                inSystemGallery: false,
-                displaySource: existing.displaySource == .original(.localLibrary) ? .preview1440 : existing.displaySource,
-                loadPhase: existing.displaySource == .original(.localLibrary) ? .idle : existing.loadPhase,
-                localFileURL: existing.displaySource == .original(.localLibrary) ? nil : existing.localFileURL,
-                declaredBytes: existing.declaredBytes,
-                isVideo: existing.isVideo
-            )
-        } else {
-            pageStates[targetHash] = PageAssetState(
-                hash: targetHash,
-                inSystemGallery: false,
-                displaySource: .preview1440,
-                loadPhase: .idle,
-                localFileURL: nil,
-                declaredBytes: targetItem.bytes,
-                isVideo: targetItem.isVideo
-            )
-        }
         onRemovedFromPhone(removedIds)
+        let targetItem = session.items.first(where: { $0.id == targetHash }) ?? current
+        pageStates[targetHash] = Self.postRemovalPageState(
+            for: targetItem,
+            existing: pageStates[targetHash],
+            originals: originals,
+            timeline: timeline
+        )
+        if targetHash.caseInsensitiveCompare(current.id) == .orderedSame {
+            detailMetadata = Self.resolvedDetailMetadata(timeline: timeline, hash: current.id)
+        }
+        if !removedIds.isEmpty {
+            localSourceRevision &+= 1
+        }
         Haptics.success()
         if !removedIds.isEmpty {
             _ = state.completeRemovalAndAdvance(
@@ -520,7 +612,7 @@ struct MediaViewer: View {
     }
 
     private func handleSavedToGallery(item: TimelineItem) async {
-        removedAssetHashes.remove(item.id.lowercased())
+        localSourceRevision &+= 1
         if let refreshed = await Self.refreshProjectionAfterSave(safeCleanup: safeCleanup) {
             localProjection = refreshed
         }
@@ -3271,15 +3363,11 @@ struct PageViewer: UIViewControllerRepresentable {
         }
 
         func pageViewController(_ pvc: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
-            activeProgrammaticToken = nil
-            activeProgrammaticTarget = nil
             parent.state.beginUserTransition()
         }
 
         func pageViewController(_ pvc: UIPageViewController, didFinishAnimating finished: Bool,
                                 previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-            activeProgrammaticToken = nil
-            activeProgrammaticTarget = nil
             let landed = (pvc.viewControllers?.first as? IndexedHost)?.pageIndex
             parent.state.finishUserTransition(completed: completed, landedIndex: landed, count: parent.count)
             if completed, let landed {

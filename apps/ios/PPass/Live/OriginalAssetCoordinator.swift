@@ -346,14 +346,17 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     }
 
     private final class SessionBypassSlot: @unchecked Sendable {
+        let id: UUID
         let hash: String
         let fileURL: URL
         private let onEvicted: @Sendable () -> Void
         private let lock = NSLock()
         private var refCount = 0
+        private var retired = false
         private var cleaned = false
 
-        init(hash: String, fileURL: URL, onEvicted: @escaping @Sendable () -> Void) {
+        init(id: UUID = UUID(), hash: String, fileURL: URL, onEvicted: @escaping @Sendable () -> Void) {
+            self.id = id
             self.hash = hash
             self.fileURL = fileURL
             self.onEvicted = onEvicted
@@ -361,18 +364,36 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         func makeLease() -> OriginalAssetLease? {
             let acquired: Bool = lock.withLock {
-                guard !cleaned else { return false }
+                guard !cleaned, !retired else { return false }
                 refCount += 1
                 return true
             }
             guard acquired else { return nil }
-            return OriginalAssetLease(hash: hash, fileURL: fileURL, origin: .sessionBypass) { [weak self] in
-                self?.releaseOne()
+            return OriginalAssetLease(hash: hash, fileURL: fileURL, origin: .sessionBypass) {
+                self.releaseOne()
             }
         }
 
         func hasActiveLeases() -> Bool {
             lock.withLock { refCount > 0 && !cleaned }
+        }
+
+        @discardableResult
+        func retireForDiscard() -> Bool {
+            let (shouldRemoveNow, hasActive): (Bool, Bool) = lock.withLock {
+                retired = true
+                guard !cleaned else { return (false, false) }
+                if refCount == 0 {
+                    cleaned = true
+                    return (true, false)
+                }
+                return (false, true)
+            }
+            if shouldRemoveNow {
+                onEvicted()
+                try? FileManager.default.removeItem(at: fileURL)
+            }
+            return hasActive
         }
 
         private func releaseOne() {
@@ -402,6 +423,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         func forceInvalidate() {
             let shouldRemove: Bool = lock.withLock {
+                retired = true
                 guard !cleaned else { return false }
                 cleaned = true
                 return true
@@ -435,6 +457,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
     private var activeSaveTasks: [UUID: (hash: String, task: Task<SaveToGalleryOutcome, Error>)] = [:]
     private var observers: [UUID: @Sendable (Set<String>) -> Void] = [:]
     private var sessionSlots: [String: SessionBypassSlot] = [:]
+    private var retiredSessionSlots: [UUID: SessionBypassSlot] = [:]
     private var localObserverToken: UUID?
 
     init(
@@ -546,8 +569,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             activeSaveTasks.removeAll()
             let c = Array(operationCancels.values)
             operationCancels.removeAll()
-            let sl = Array(sessionSlots.values)
+            let sl = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
             sessionSlots.removeAll()
+            retiredSessionSlots.removeAll()
             return (s, c, sl)
         }
 
@@ -560,8 +584,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
 
         // 在阻塞新入口锁保持生效的窗口期再扫一次残留会话槽并执行磁盘/账本清理
         let residualSlots = stateLock.withLock { () -> [SessionBypassSlot] in
-            let remaining = Array(sessionSlots.values)
+            let remaining = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
             sessionSlots.removeAll()
+            retiredSessionSlots.removeAll()
             return remaining
         }
         for slot in residualSlots { slot.forceInvalidate() }
@@ -586,8 +611,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             activeSaveTasks.removeAll()
             let c = Array(operationCancels.values)
             operationCancels.removeAll()
-            let sl = Array(sessionSlots.values)
+            let sl = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
             sessionSlots.removeAll()
+            retiredSessionSlots.removeAll()
             return (s, c, sl)
         }
         for save in saves { save.cancel() }
@@ -598,8 +624,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             await flightHub.cancelAllAndDrain()
             await waitForActiveOperationsToDrain()
             let residualSlots = stateLock.withLock { () -> [SessionBypassSlot] in
-                let remaining = Array(sessionSlots.values)
+                let remaining = Array(sessionSlots.values) + Array(retiredSessionSlots.values)
                 sessionSlots.removeAll()
+                retiredSessionSlots.removeAll()
                 return remaining
             }
             for slot in residualSlots { slot.forceInvalidate() }
@@ -1187,8 +1214,14 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         case .cacheBucket4:
             _ = cache.removeEntries(bucket: .originals, matchingPrefix: "\(normalized).", respectProtection: true)
         case .sessionBypass:
-            let slot = stateLock.withLock { sessionSlots.removeValue(forKey: normalized) }
-            slot?.invalidateIfUnused()
+            let slot: SessionBypassSlot? = stateLock.withLock {
+                guard let existing = sessionSlots.removeValue(forKey: normalized) else { return nil }
+                retiredSessionSlots[existing.id] = existing
+                return existing
+            }
+            if let slot, !slot.retireForDiscard() {
+                stateLock.withLock { _ = retiredSessionSlots.removeValue(forKey: slot.id) }
+            }
         case .localLibrary, .localFolder:
             break
         }
@@ -1936,11 +1969,13 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         fileURL: URL,
         expectedGeneration: UInt64
     ) -> (slot: SessionBypassSlot, buildLease: OriginalAssetLease)? {
-        let candidate = SessionBypassSlot(hash: hash, fileURL: fileURL) { [weak self] in
+        let slotId = UUID()
+        let candidate = SessionBypassSlot(id: slotId, hash: hash, fileURL: fileURL) { [weak self] in
             self?.stateLock.withLock {
-                if self?.sessionSlots[hash]?.fileURL == fileURL {
+                if self?.sessionSlots[hash]?.id == slotId {
                     self?.sessionSlots.removeValue(forKey: hash)
                 }
+                _ = self?.retiredSessionSlots.removeValue(forKey: slotId)
             }
         }
         enum Decision {
@@ -1963,6 +1998,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return .rejected
             }
             let old = sessionSlots[hash]
+            if let old {
+                retiredSessionSlots[old.id] = old
+            }
             sessionSlots[hash] = candidate
             return .registered(slot: candidate, lease: buildLease, previous: old)
         }
@@ -1976,7 +2014,9 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             }
             return (slot, lease)
         case let .registered(slot, lease, previous):
-            previous?.invalidateIfUnused()
+            if let previous, !previous.retireForDiscard() {
+                stateLock.withLock { _ = retiredSessionSlots.removeValue(forKey: previous.id) }
+            }
             return (slot, lease)
         }
     }

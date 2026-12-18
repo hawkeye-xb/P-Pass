@@ -2645,6 +2645,97 @@ final class OriginalAssetCoordinatorTests: XCTestCase {
         XCTAssertNotNil(pageModel.hdImage)
         XCTAssertNil(pageModel.lastError)
     }
+
+    @MainActor
+    func test_bucket4_and_session_bypass_corrupt_discard_while_other_lease_active_retries_cleanly_and_deletes_old_file_on_last_release() async throws {
+        // Subcase A：桶 4 仍有另一份活跃租约保护时标坏 → 立即隐藏坏缓存，支持重试覆盖，且纯待删条目在最后租约释放后才删除物理文件
+        let dirA = try Self.makeTempDir("r3-b4")
+        defer { try? FileManager.default.removeItem(at: dirA) }
+        let hA = try makeHarness(at: dirA)
+
+        let validA = try Self.makeJpegData(width: 64, height: 48)
+        let hashA = try FfiHasher().blake3Hex(of: validA)
+        let corruptA = Data(repeating: 0x00, count: validA.count)
+        let keyA = "\(hashA).jpg"
+        let itemA = TimelineItem(id: hashA, takenAt: Date(), isVideo: false, width: 64, height: 48, bytes: Int64(validA.count), isMine: false)
+        XCTAssertTrue(hA.cache.write(bucket: .originals, key: keyA, data: corruptA))
+
+        let oldLeaseA = try await hA.coordinator.viewOriginal(for: itemA, isOnline: true) { _ in }
+        XCTAssertEqual(oldLeaseA.origin, .cacheBucket4)
+        XCTAssertTrue(hA.cache.isProtected(key: keyA))
+
+        // 另一租约仍保护着桶 4 时丢弃坏缓存
+        hA.coordinator.discardCachedOriginal(forHash: hashA, origin: .cacheBucket4)
+        XCTAssertTrue(hA.cache.contains(bucket: .originals, key: keyA), "旧活跃租约未释放前不得提前删掉底层文件")
+        XCTAssertEqual(hA.coordinator.initialState(for: itemA).displaySource, .preview1440, "已标待删的坏文件绝不能再被 initialState 命中")
+        let (preparedA, preparedLeaseA) = await hA.coordinator.preparePage(for: itemA)
+        preparedLeaseA?.release()
+        XCTAssertEqual(preparedA.displaySource, .preview1440, "已标待删的坏文件绝不能再被 preparePage 命中")
+
+        // 旧租约仍在持有时重试下载：不能再命中待删坏缓存，而是直接走远端重拉干净原图覆盖并成功解码
+        hA.remote.setBehavior(hash: hashA, MockRemoteBlobPort.Behavior(data: validA))
+        let retryLeaseA = try await hA.coordinator.viewOriginal(for: itemA, isOnline: true) { _ in }
+        XCTAssertEqual(hA.remote.downloadCount(for: hashA), 1, "旧租约仍保护时重试也绝不可再命中待删坏条目")
+        XCTAssertNotNil(OriginalImageDecoder.decodeForDisplay(url: retryLeaseA.fileURL, maxPixelSize: 1200))
+        oldLeaseA.release()
+        retryLeaseA.release()
+
+        // 验证纯延迟删除链路：租约持有 → 标坏隐藏查找 → 最后租约释放即刻删盘
+        let hashA2 = try FfiHasher().blake3Hex(of: try Self.makeJpegData(width: 48, height: 32))
+        let corruptA2 = Data(repeating: 0x01, count: validA.count)
+        let keyA2 = "\(hashA2).jpg"
+        let itemA2 = TimelineItem(id: hashA2, takenAt: Date(), isVideo: false, width: 48, height: 32, bytes: Int64(corruptA2.count), isMine: false)
+        XCTAssertTrue(hA.cache.write(bucket: .originals, key: keyA2, data: corruptA2))
+        let heldLeaseA2 = try await hA.coordinator.viewOriginal(for: itemA2, isOnline: true) { _ in }
+        hA.coordinator.discardCachedOriginal(forHash: hashA2, origin: .cacheBucket4)
+        XCTAssertTrue(hA.cache.contains(bucket: .originals, key: keyA2))
+        XCTAssertEqual(hA.coordinator.initialState(for: itemA2).displaySource, .preview1440)
+        heldLeaseA2.release()
+        XCTAssertFalse(hA.cache.contains(bucket: .originals, key: keyA2), "最后一把租约释放后延迟删除坏文件必须立即从磁盘清除")
+
+        // Subcase B：超桶 sessionBypass 巨图槽在另一份活跃租约未释放时标坏 → 立即重试重拉新槽 → 最后旧租约释放即刻删盘
+        let dirB = try Self.makeTempDir("r3-session")
+        defer { try? FileManager.default.removeItem(at: dirB) }
+        let validB = try Self.makeJpegData(width: 80, height: 60)
+        let hashB = try FfiHasher().blake3Hex(of: validB)
+        let corruptB = Data(repeating: 0x00, count: validB.count)
+        let quotaB = ThreeBucketQuota(
+            totalBytes: 2_000,
+            thumb256Bytes: 500,
+            large1440Bytes: 500,
+            videoSegmentsBytes: 500,
+            originalsBytes: 128
+        )
+        let hB = try makeHarness(at: dirB, quota: quotaB, verifyHash: { _ in hashB })
+        let itemB = TimelineItem(id: hashB, takenAt: Date(), isVideo: false, width: 80, height: 60, bytes: Int64(validB.count), isMine: false)
+
+        hB.remote.setBehavior(hash: hashB, MockRemoteBlobPort.Behavior(data: corruptB))
+        let oldSessionLease = try await hB.coordinator.viewOriginal(for: itemB, isOnline: true) { _ in }
+        XCTAssertEqual(oldSessionLease.origin, .sessionBypass)
+        let oldSessionURL = oldSessionLease.fileURL
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldSessionURL.path))
+
+        // 在 oldSessionLease 仍存活的情况下标坏丢弃该会话大图槽
+        hB.coordinator.discardCachedOriginal(forHash: hashB, origin: .sessionBypass)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: oldSessionURL.path), "活跃租约释放前不得提前删除仍在读的大图槽文件")
+        XCTAssertEqual(hB.coordinator.initialState(for: itemB).displaySource, .preview1440, "已淘汰的大图槽绝不能再对新请求暴露")
+
+        // 立即重试下载：必须重拉得到全新会话文件并可正确解码
+        hB.remote.setBehavior(hash: hashB, MockRemoteBlobPort.Behavior(data: validB))
+        let freshSessionLease = try await hB.coordinator.viewOriginal(for: itemB, isOnline: true) { _ in }
+        XCTAssertEqual(hB.remote.downloadCount(for: hashB), 2, "标坏丢弃后重试必须重新走远端拉取")
+        XCTAssertEqual(freshSessionLease.origin, .sessionBypass)
+        XCTAssertNotEqual(freshSessionLease.fileURL, oldSessionURL)
+        XCTAssertNotNil(OriginalImageDecoder.decodeForDisplay(url: freshSessionLease.fileURL, maxPixelSize: 1200))
+
+        // 最后一份旧租约释放那一刻：旧坏大图槽文件必须被真正从磁盘删除，同时新槽完好保留
+        oldSessionLease.release()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldSessionURL.path), "最后一份活跃租约释放后，已丢弃的旧会话大图槽必须立刻从磁盘删除")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: freshSessionLease.fileURL.path))
+
+        freshSessionLease.release()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: freshSessionLease.fileURL.path))
+    }
 }
 
 private extension UIView {

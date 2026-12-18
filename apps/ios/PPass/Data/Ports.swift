@@ -716,7 +716,7 @@ final class OriginalAssetLease: @unchecked Sendable {
     let origin: OriginalFileOrigin
     private let lock = NSLock()
     private var released = false
-    private let onRelease: (@Sendable () -> Void)?
+    private var onRelease: (@Sendable () -> Void)?
 
     init(
         hash: String,
@@ -734,7 +734,9 @@ final class OriginalAssetLease: @unchecked Sendable {
         let cleanup: (@Sendable () -> Void)? = lock.withLock {
             guard !released else { return nil }
             released = true
-            return onRelease
+            let action = onRelease
+            onRelease = nil
+            return action
         }
         cleanup?()
     }
