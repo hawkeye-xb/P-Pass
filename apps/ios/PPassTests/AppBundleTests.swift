@@ -2,7 +2,8 @@
 import BackgroundTasks
 #endif
 @testable import PPass
-import PPassCore
+@testable import PPassBackgroundTasks
+@testable import PPassCore
 import UIKit
 import XCTest
 
@@ -337,5 +338,183 @@ final class AppBundleTests: XCTestCase {
         XCTAssertTrue(acceptedPause)
         XCTAssertEqual(acceptedCounter.cancelBackfillCount, 1)
         XCTAssertEqual(acceptedCounter.finishPauseCount, 1)
+    }
+
+    /// #2427 R6 阻断 3（App）：真实 `EntitlementAccessBox` + `LiveBackend.applyEntitlementStateUpdate` + `ExecutionWindow`
+    /// 与 `ContinuedBackupController.handleLaunch` 的开窗检查必须共享同一串行边界：
+    /// 即使在权限刚切为 `.expiredReadOnly`、异步撤单尚未触发时，也绝不允许凭旧快照打开持续后台租约。
+    func testEntitlementUpdateAndContinuedWindowOpenShareExecutionWindowSerializationBoundary() async throws {
+        final class FakeAppContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+            let identifier: String
+            let progress = Progress(totalUnitCount: 0)
+            private let lock = NSLock()
+            private var completionsList: [Bool] = []
+            private var expirationHandler: (@Sendable () -> Void)?
+            init(identifier: String) { self.identifier = identifier }
+            var completions: [Bool] { lock.withLock { completionsList } }
+            func updateTitle(_ title: String, subtitle: String) {}
+            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {
+                lock.withLock { expirationHandler = handler }
+            }
+            func setTaskCompleted(success: Bool) {
+                lock.withLock { completionsList.append(success) }
+            }
+        }
+
+        struct EmptyMedia: MediaSource {
+            var preciseDiscovery: Bool { true }
+            func libraryIdentity() async throws -> String? { nil }
+            func currentPosition() async throws -> DiscoveryPosition { DiscoveryPosition(raw: Data("0".utf8)) }
+            func changes(after position: DiscoveryPosition, limit: Int) async throws -> [MediaSnapshot] { [] }
+            func inScope(after: String?, limit: Int) async throws -> [MediaSnapshot] { [] }
+            func lookup(_ mediaId: String) async throws -> MediaDetails? { nil }
+            func existingIds(_ mediaIds: [String]) async throws -> Set<String>? { [] }
+        }
+
+        struct NoopImporter: MediaImporter {
+            func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult { .sourceMissing }
+            func release(_ contentHash: String) {}
+        }
+
+        struct NoopDelivery: ItemDelivery {
+            func session<T>(_ body: () async throws -> T) async throws -> T { try await body() }
+            func deliver(_ r: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome { .itemFailure("unused") }
+            func discardPartial(orderId: Int64, pairingId: String) async {}
+        }
+
+        struct NoopProbe: DesktopProbe {
+            func probe() async -> ProbeResult { .unreachable }
+        }
+
+        struct NoopPresence: RemotePresence {
+            func missing(_ hashes: [String]) async throws -> Set<String> { [] }
+        }
+
+        final class NoopWakeScheduler: WakeScheduler, @unchecked Sendable {
+            func setBacklog(_ hasBacklog: Bool) {}
+            func scheduleWhenConditionsMet(_ reason: WaitReason) {}
+            func scheduleUnreachableProbes() {}
+            func cancelUnreachableProbes() {}
+        }
+
+        final class LockedFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set(_ v: Bool) { lock.withLock { value = v } }
+            func get() -> Bool { lock.withLock { value } }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("ppass-r6-app-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let window = ExecutionWindow()
+        window.setAppActive(true)
+        let entitlementAccess = EntitlementAccessBox()
+        _ = LiveBackend.applyEntitlementStateUpdate(
+            entitlementAccess: entitlementAccess,
+            window: window,
+            newState: .trial(daysRemaining: 3),
+            storeKitVerified: false
+        )
+        XCTAssertTrue(window.isWriteAccessAllowed)
+        XCTAssertTrue(entitlementAccess.canWriteAndCleanup)
+
+        let picked = PickedQueue(directory: tmpDir)
+        struct StubPicked: PickedPayload {}
+        let receipt = picked.addBatchCapturingReceipt([
+            (fileName: "app-boundary.mov", mimeType: "video/quicktime", payload: StubPicked()),
+        ])
+
+        let engine = FlowEngine(
+            store: try SQLiteOrderStore(directory: tmpDir),
+            media: EmptyMedia(),
+            importer: NoopImporter(),
+            delivery: NoopDelivery(),
+            probe: NoopProbe(),
+            presence: NoopPresence(),
+            lease: window,
+            scheduler: NoopWakeScheduler(),
+            control: FlowControlStore(directory: tmpDir),
+            conditions: { Conditions(paired: true, autoBackupEnabled: false, wifiOnly: false, onUnmetered: false, batteryLow: false) },
+            inScope: { _ in true },
+            pairingId: { "pair-r6" },
+            logger: NoopLogger(),
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in },
+            picked: picked,
+            isForeground: { window.isAppActive },
+            autoRuleEnabled: { false },
+            writeAllowed: { entitlementAccess.canWriteAndCleanup }
+        )
+
+        let beforeWindowEntered = DispatchSemaphore(value: 0)
+        let allowOpenWindow = DispatchSemaphore(value: 0)
+        let launchFinished = DispatchSemaphore(value: 0)
+        let windowOpenedFlag = LockedFlag()
+        let submittedLock = NSLock()
+        var submittedLaunch: (@Sendable (any ContinuedProcessingTaskHandle) -> Void)?
+        var submittedId: String?
+
+        let controller = ContinuedBackupController(
+            logger: NoopLogger(),
+            isSupported: { true },
+            submitContinued: { id, _, _, onLaunch in
+                submittedLock.withLock {
+                    submittedId = id
+                    submittedLaunch = onLaunch
+                }
+                return true
+            },
+            onBeforeOpenWindow: {
+                beforeWindowEntered.signal()
+                allowOpenWindow.wait()
+            },
+            titleThrottleInterval: 0
+        )
+        controller.setTarget(
+            engine: engine,
+            window: window,
+            hasOpenPicked: { picked.hasOpen() },
+            pickedState: { picked.currentState() },
+            retainPickedBatch: { picked.retainBatchResult($0) },
+            releasePickedBatch: { picked.releaseBatchResult($0) },
+            canWrite: { entitlementAccess.canWriteAndCleanup }
+        )
+        controller.setOnWindowOpened { windowOpenedFlag.set(true) }
+
+        let submitted = controller.request(
+            origin: .foregroundPicked,
+            context: ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true),
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            pickedBatchReceipt: receipt
+        )
+        XCTAssertTrue(submitted)
+        let reqId = try XCTUnwrap(submittedLock.withLock { submittedId })
+        let launch = try XCTUnwrap(submittedLock.withLock { submittedLaunch })
+
+        // 模拟 App 退到后台等待 launch（无进行中异步撤单），到达开窗边界时由权限评估切换为只读态
+        let handle = FakeAppContinuedHandle(identifier: reqId)
+        DispatchQueue.global().async {
+            launch(handle)
+            launchFinished.signal()
+        }
+        XCTAssertEqual(beforeWindowEntered.wait(timeout: .now() + 5), .success)
+
+        _ = LiveBackend.applyEntitlementStateUpdate(
+            entitlementAccess: entitlementAccess,
+            window: window,
+            newState: .expiredReadOnly(canExtendGrace: true),
+            storeKitVerified: true
+        )
+        XCTAssertFalse(window.isWriteAccessAllowed)
+        XCTAssertFalse(entitlementAccess.canWriteAndCleanup)
+
+        allowOpenWindow.signal()
+        XCTAssertEqual(launchFinished.wait(timeout: .now() + 5), .success)
+
+        XCTAssertFalse(window.hasContinuedTask, "LiveBackend 只读更新后绝不能打开持续任务租约")
+        XCTAssertFalse(windowOpenedFlag.get())
+        XCTAssertEqual(handle.completions, [false])
     }
 }

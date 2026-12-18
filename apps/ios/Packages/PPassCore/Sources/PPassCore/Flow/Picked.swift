@@ -330,6 +330,8 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         ledger.batch = nil
         batchGeneration &+= 1
         if batchGeneration == 0 { batchGeneration = 1 }
+        batchSummaries = batchSummaries.filter { (retainedBatchCounts[$0.key] ?? 0) > 0 }
+        batchSummaryOrder.removeAll { (retainedBatchCounts[$0] ?? 0) == 0 }
         pruneBatchSummariesLocked()
         persistLocked()
         let notify = changed

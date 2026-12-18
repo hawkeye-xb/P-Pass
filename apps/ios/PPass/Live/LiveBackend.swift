@@ -342,7 +342,12 @@ final class LiveBackend: @unchecked Sendable {
             logger: logger
         )
         entitlementStore.primeFromLocalLedgerIfNeeded()
-        entitlementAccess.update(state: entitlementStore.state, hasCompletedStoreKitCheck: entitlementStore.hasCompletedStoreKitCheck)
+        _ = Self.applyEntitlementStateUpdate(
+            entitlementAccess: entitlementAccess,
+            window: window,
+            newState: entitlementStore.state,
+            storeKitVerified: entitlementStore.hasCompletedStoreKitCheck
+        )
         let entitlementBox = self.entitlementAccess
         // 未配对或试用到期只读时不向系统注册任何后台唤醒任务，同时保留唤醒计划以便宽限/买断后无缝恢复
         scheduler = PlannedWakeScheduler(
@@ -638,8 +643,12 @@ final class LiveBackend: @unchecked Sendable {
         }
         entitlementStore.onStateEvaluated = { [weak self] newState, storeKitVerified in
             guard let self else { return }
-            let previous = self.entitlementAccess.snapshot()
-            self.entitlementAccess.update(state: newState, hasCompletedStoreKitCheck: storeKitVerified)
+            let previous = Self.applyEntitlementStateUpdate(
+                entitlementAccess: self.entitlementAccess,
+                window: self.window,
+                newState: newState,
+                storeKitVerified: storeKitVerified
+            )
             self.handleEntitlementEvaluated(
                 previousWritable: previous.state.canWriteAndCleanup,
                 previousStoreKitVerified: previous.hasCompletedStoreKitCheck,
@@ -1308,6 +1317,21 @@ final class LiveBackend: @unchecked Sendable {
             entitlementVersion: noticeVersion,
             currentEntitlementVersion: { [entitlementAccess] in entitlementAccess.noticeVersion }
         )
+    }
+
+    /// 在 `ExecutionWindow` 同一串行边界内原子更新权限只读状态与窗口写资格，消除 `entitlementAccess` 已转只读但持续任务仍凭旧快照开窗的竞态。
+    @discardableResult
+    static func applyEntitlementStateUpdate(
+        entitlementAccess: EntitlementAccessBox,
+        window: ExecutionWindow,
+        newState: EntitlementState,
+        storeKitVerified: Bool
+    ) -> (state: EntitlementState, hasCompletedStoreKitCheck: Bool, noticeVersion: UInt64) {
+        window.syncWriteAccess(newState.canWriteAndCleanup) {
+            let previous = entitlementAccess.snapshot()
+            entitlementAccess.update(state: newState, hasCompletedStoreKitCheck: storeKitVerified)
+            return previous
+        }
     }
 
     @MainActor

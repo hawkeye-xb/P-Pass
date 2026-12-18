@@ -15,6 +15,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     private var backgroundTask = false
     private var nightlyTask = false
     private var shortTask = false
+    private var writeAccessAllowed = true
     private var nextContinuedLeaseId: UInt64 = 1
     private var activeContinuedLeases: Set<UInt64> = []
     private var legacyContinuedTask = false
@@ -68,6 +69,36 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     public func setShortTask(_ open: Bool) {
         lock.lock(); defer { lock.unlock() }
         shortTask = open
+    }
+
+    /// 更新实时可写资格标记（与 `openContinuedTaskLeaseIfAllowed` 共用同一串行锁边界）。
+    public func setWriteAccessAllowed(_ allowed: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        writeAccessAllowed = allowed
+    }
+
+    public var isWriteAccessAllowed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return writeAccessAllowed
+    }
+
+    /// 在同一串行锁边界内同步更新可写资格并执行状态切换，消除只读转换与开窗之间的竞态。
+    @discardableResult
+    public func syncWriteAccess<T>(_ allowed: Bool, body: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        writeAccessAllowed = allowed
+        return body()
+    }
+
+    /// 在 `ExecutionWindow` 串行边界内原子判权并打开持续后台任务租约；处于只读受限态时拒绝开窗并返回 `nil`。
+    public func openContinuedTaskLeaseIfAllowed(_ canWrite: () -> Bool) -> ContinuedLeaseToken? {
+        lock.lock(); defer { lock.unlock() }
+        guard writeAccessAllowed, canWrite() else { return nil }
+        let id = nextContinuedLeaseId
+        nextContinuedLeaseId &+= 1
+        if nextContinuedLeaseId == 0 { nextContinuedLeaseId = 1 }
+        activeContinuedLeases.insert(id)
+        return ContinuedLeaseToken(rawValue: id)
     }
 
     /// 为单次 iOS 26+ 持续后台任务会话分配独立租约所有权句柄，仅对应句柄可释放自身租约。
