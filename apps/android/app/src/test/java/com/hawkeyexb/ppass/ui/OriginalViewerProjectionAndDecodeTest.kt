@@ -720,11 +720,24 @@ class OriginalViewerProjectionAndDecodeTest {
                 requireEncodedBounds = true,
             ),
         )
+        assertEquals(15_360_000L, computeFullFrameRgbaBytes(2400, 1600))
         assertEquals(16_490_496L, computeFullFrameRgbaBytes(2112, 1952))
         assertEquals(16_990_208L, computeFullFrameRgbaBytes(2176, 1952))
         assertTrue(exceedsImageDecoderFullFrameBudgetForHeif(2112, 1952, 2176, 1952))
         assertTrue(exceedsImageDecoderFullFrameBudgetForHeif(1000, 1000, null, null))
         assertFalse(exceedsImageDecoderFullFrameBudgetForHeif(1512, 2016, 1512, 2016))
+        // 90-degree rotated 2400x1600 (14.65 MiB): separate frame areas must NOT combine into 2400x2400 (21.97 MiB)
+        assertFalse(exceedsImageDecoderFullFrameBudgetForHeif(1600, 2400, 2400, 1600))
+        val rotatedAllowedParams = computeImageDecoderTileParams(
+            decoderWidth = 1600,
+            decoderHeight = 2400,
+            decoderSpaceRect = RawSensorRect(left = 100, top = 200, right = 1200, bottom = 1800),
+            sampleSize = 1,
+            encodedWidth = 2400,
+            encodedHeight = 1600,
+            requireEncodedBounds = true,
+        )
+        assertNotNull("Rotated 2400x1600 HEIC (14.65 MiB) must allow ImageDecoder tile params", rotatedAllowedParams)
 
         // 3. Within-budget HEIC frames (<= 16 MiB full-frame RGBA) still allow bounded crop tiling
         val withinBudgetCases = listOf(
@@ -894,6 +907,48 @@ class OriginalViewerProjectionAndDecodeTest {
                 )
             }
             verify(exactly = 0) { mockDecoder.setCrop(any()) }
+
+            // 6. Rotated 2400x1600 HEIC (14.65 MiB <= 16 MiB) must allow region session & tile decode cleanly,
+            //    even though display dims (1600x2400) are axis-swapped relative to encoded ispe (2400x1600).
+            val rotatedHeicBytes = buildSyntheticHeicBytes(
+                rawWidth = 2400,
+                rawHeight = 1600,
+                irotAngle = 3,
+            )
+            val rotatedMeta = rotatedHeicBytes.inputStream().use(::parseHeifContainerMeta)!!
+            assertEquals(2400, rotatedMeta.encodedWidth)
+            assertEquals(1600, rotatedMeta.encodedHeight)
+            val rotatedFile = tmp.newFile("rotated_2400x1600.heic").apply { writeBytes(rotatedHeicBytes) }
+            val rotatedSource = mockk<ImageDecoder.Source>()
+            val rotatedDecoder = mockk<ImageDecoder>(relaxed = true)
+            val rotatedBaseBmp = mockk<Bitmap>(relaxed = true)
+            val rotatedTileBmp = mockk<Bitmap>(relaxed = true)
+            currentDim.set(1600 to 2400)
+            var rotatedNextBmp = rotatedBaseBmp
+            every { ImageDecoder.createSource(rotatedFile) } returns rotatedSource
+            every { ImageDecoder.decodeBitmap(rotatedSource, capture(listenerSlot)) } answers {
+                listenerSlot.captured.onHeaderDecoded(rotatedDecoder, mockInfo, rotatedSource)
+                rotatedNextBmp
+            }
+            val rotatedBackend = Api28ImageDecoderBackend(
+                localLibrary = localLibrary,
+                metadataReader = { OriginalImageMetadata(heifMeta = rotatedMeta) },
+            )
+            val rotatedImgDecoder = AndroidOriginalImageDecoder(localLibrary = localLibrary, platformBackend = rotatedBackend)
+            val rotatedHandle = OriginalHandle.CachedFile(rotatedFile.absolutePath)
+            val rotatedBase = rotatedImgDecoder.decodeScreenSizedBitmap(rotatedHandle, viewportWidthPx = 1080, viewportHeightPx = 2400)
+            assertNotNull(rotatedBase)
+            assertEquals(1600, rotatedBase!!.header.displayWidth)
+            assertEquals(2400, rotatedBase.header.displayHeight)
+            val rotatedSession = rotatedImgDecoder.openRegionSession(rotatedHandle, rotatedBase.header)
+            assertNotNull("90-degree rotated 2400x1600 HEIC (14.65 MiB) must allow region session", rotatedSession)
+            rotatedNextBmp = rotatedTileBmp
+            val rotatedTile = rotatedSession!!.decodeTile(
+                VisibleRegionTilePlan(leftPx = 100, topPx = 200, rightPx = 1200, bottomPx = 1800, sampleSize = 1),
+            )
+            assertEquals(rotatedTileBmp, rotatedTile)
+            verify(exactly = 1) { rotatedDecoder.setCrop(any()) }
+            rotatedSession.close()
         } finally {
             unmockkStatic(ImageDecoder::class)
         }

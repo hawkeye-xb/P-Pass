@@ -784,9 +784,9 @@ internal fun exceedsImageDecoderFullFrameBudgetForHeif(
     if (encodedWidth == null || encodedHeight == null || encodedWidth <= 0 || encodedHeight <= 0) {
         return true
     }
-    val frameW = maxOf(encodedWidth, displayWidth)
-    val frameH = maxOf(encodedHeight, displayHeight)
-    return computeFullFrameRgbaBytes(width = frameW, height = frameH) > maxIntermediateBytes
+    val encodedBytes = computeFullFrameRgbaBytes(width = encodedWidth, height = encodedHeight)
+    val displayBytes = computeFullFrameRgbaBytes(width = displayWidth, height = displayHeight)
+    return maxOf(encodedBytes, displayBytes) > maxIntermediateBytes
 }
 
 internal fun computeAospDecodeSizeBytes(
