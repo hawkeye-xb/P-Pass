@@ -1334,7 +1334,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
 
         coord.armSuspendingNextViewOriginal()
         var toasts: [String] = []
-        let firstTask = ViewerPage.handleOriginalButtonTap(
+        let firstTask = ViewerPageAssetModel.handleOriginalButtonTap(
             assetModel: model,
             isOnline: true,
             maxDisplayPixelSize: 2048,
@@ -1347,7 +1347,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         XCTAssertTrue(model.state.isLoadingOriginal, "加载启动后应处于 loading 态")
 
         // 加载中再次点击原图按钮（即便此时网络恰好离线也应能取消并重置为可下载态）
-        let secondTask = ViewerPage.handleOriginalButtonTap(
+        let secondTask = ViewerPageAssetModel.handleOriginalButtonTap(
             assetModel: model,
             isOnline: false,
             maxDisplayPixelSize: 2048,
@@ -1366,7 +1366,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
 
         // 重试点按恢复正常加载
         coord.disarmSuspending()
-        let retryTask = ViewerPage.handleOriginalButtonTap(
+        let retryTask = ViewerPageAssetModel.handleOriginalButtonTap(
             assetModel: model,
             isOnline: true,
             maxDisplayPixelSize: 2048,
@@ -1399,7 +1399,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         await model.activate(maxDisplayPixelSize: 2048)
 
         var toasts: [String] = []
-        let firstTask = ViewerPage.handleOriginalButtonTap(
+        let firstTask = ViewerPageAssetModel.handleOriginalButtonTap(
             assetModel: model,
             isOnline: true,
             maxDisplayPixelSize: 2048,
@@ -1434,7 +1434,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         )
 
         // 第二次重试点按解码成功
-        let retryTask = ViewerPage.handleOriginalButtonTap(
+        let retryTask = ViewerPageAssetModel.handleOriginalButtonTap(
             assetModel: model,
             isOnline: true,
             maxDisplayPixelSize: 2048,

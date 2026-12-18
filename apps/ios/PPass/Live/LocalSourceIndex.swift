@@ -13,24 +13,19 @@ import UniformTypeIdentifiers
 struct LocalOriginal: Equatable, Sendable {
     let mediaId: String
     let sourceVersion: String
-    let archivedAtMs: Int64?
-
-    init(mediaId: String, sourceVersion: String, archivedAtMs: Int64? = nil) {
-        self.mediaId = mediaId
-        self.sourceVersion = sourceVersion
-        self.archivedAtMs = archivedAtMs
-    }
 }
 
 struct LocalSourceIndex: Sendable {
-    static let empty = LocalSourceIndex(byHash: [:], orderIdsByHash: [:])
+    static let empty = LocalSourceIndex(byHash: [:], orderIdsByHash: [:], archivedAtMsByHash: [:])
 
     private let byHash: [String: LocalOriginal]
     private let orderIdsByHash: [String: Int64]
+    private let archivedAtMsByHash: [String: Int64]
 
-    init(byHash: [String: LocalOriginal], orderIdsByHash: [String: Int64] = [:]) {
+    init(byHash: [String: LocalOriginal], orderIdsByHash: [String: Int64] = [:], archivedAtMsByHash: [String: Int64] = [:]) {
         self.byHash = byHash
         self.orderIdsByHash = orderIdsByHash
+        self.archivedAtMsByHash = archivedAtMsByHash
     }
 
     var hasEntries: Bool { !byHash.isEmpty }
@@ -44,16 +39,22 @@ struct LocalSourceIndex: Sendable {
         orderIdsByHash[hash.lowercased()]
     }
 
-    func inserting(hash: String, original: LocalOriginal, orderId: Int64?) -> LocalSourceIndex {
+    func archivedAtMs(_ hash: String) -> Int64? {
+        archivedAtMsByHash[hash.lowercased()]
+    }
+
+    func inserting(hash: String, original: LocalOriginal, orderId: Int64?, archivedAtMs: Int64? = nil) -> LocalSourceIndex {
         let key = hash.lowercased()
         var next = byHash
         var nextIds = orderIdsByHash
+        var nextArchived = archivedAtMsByHash
         if let existing = next[key], !MediaOrder.precedes(existing.mediaId, original.mediaId) && existing.mediaId != original.mediaId {
             return self
         }
         next[key] = original
         if let orderId { nextIds[key] = orderId }
-        return LocalSourceIndex(byHash: next, orderIdsByHash: nextIds)
+        if let archivedAtMs { nextArchived[key] = archivedAtMs }
+        return LocalSourceIndex(byHash: next, orderIdsByHash: nextIds, archivedAtMsByHash: nextArchived)
     }
 
     func removing(hashes: Set<String>) -> LocalSourceIndex {
@@ -61,21 +62,24 @@ struct LocalSourceIndex: Sendable {
         let normalized = Set(hashes.map { $0.lowercased() })
         var next = byHash
         var nextIds = orderIdsByHash
+        var nextArchived = archivedAtMsByHash
         for key in normalized {
             next.removeValue(forKey: key)
             nextIds.removeValue(forKey: key)
+            nextArchived.removeValue(forKey: key)
         }
-        return next.isEmpty ? .empty : LocalSourceIndex(byHash: next, orderIdsByHash: nextIds)
+        return next.isEmpty ? .empty : LocalSourceIndex(byHash: next, orderIdsByHash: nextIds, archivedAtMsByHash: nextArchived)
     }
 
     /// 同一指纹对应多条 mediaId 时按 UTF-8 字节序取最大以保证确定性；读取前仍须核对版本，不符则回退远端。
     static func of(_ orders: [Order]) -> LocalSourceIndex {
         var out: [String: LocalOriginal] = [:]
         var outIds: [String: Int64] = [:]
+        var outArchived: [String: Int64] = [:]
         for order in orders {
-            accumulate(&out, &outIds, order)
+            accumulate(&out, &outIds, &outArchived, order)
         }
-        return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds)
+        return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds, archivedAtMsByHash: outArchived)
     }
 
     static func read(from store: OrderStore) -> LocalSourceIndex {
@@ -83,27 +87,31 @@ struct LocalSourceIndex: Sendable {
             let cursor = try store.currentOrders().cursor()
             var out: [String: LocalOriginal] = [:]
             var outIds: [String: Int64] = [:]
+            var outArchived: [String: Int64] = [:]
             while let order = try cursor.next() {
-                accumulate(&out, &outIds, order)
+                accumulate(&out, &outIds, &outArchived, order)
             }
-            return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds)
+            return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds, archivedAtMsByHash: outArchived)
         } catch {
             return .empty
         }
     }
 
-    private static func accumulate(_ out: inout [String: LocalOriginal], _ outIds: inout [String: Int64], _ order: Order) {
+    private static func accumulate(_ out: inout [String: LocalOriginal], _ outIds: inout [String: Int64], _ outArchived: inout [String: Int64], _ order: Order) {
         guard order.state == .confirmed, !order.sourceMissing, !order.sourceVersion.isEmpty else { return }
         guard let rawHash = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHash.isEmpty else { return }
         let key = rawHash.lowercased()
         if let seen = out[key], !MediaOrder.precedes(seen.mediaId, order.mediaId) {
             return
         }
-        let archivedAtMs: Int64? = order.updatedAtMs > 0
-            ? order.updatedAtMs
-            : (order.createdAtMs > 0 ? order.createdAtMs : nil)
-        out[key] = LocalOriginal(mediaId: order.mediaId, sourceVersion: order.sourceVersion, archivedAtMs: archivedAtMs)
+        out[key] = LocalOriginal(mediaId: order.mediaId, sourceVersion: order.sourceVersion)
         outIds[key] = order.id
+        let archivedMs = order.updatedAtMs > 0 ? order.updatedAtMs : (order.createdAtMs > 0 ? order.createdAtMs : 0)
+        if archivedMs > 0 {
+            outArchived[key] = archivedMs
+        } else {
+            outArchived.removeValue(forKey: key)
+        }
     }
 }
 
@@ -213,9 +221,9 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
 
     func assetMetadata(hash: String) -> LocalAssetMetadata {
         let key = hash.lowercased()
-        let (backedUp, savedId) = lock.withLock { () -> (LocalOriginal?, String?) in
+        let (backedUp, indexedArchivedAtMs, savedId) = lock.withLock { () -> (LocalOriginal?, Int64?, String?) in
             ensureLoadedUnlocked()
-            return (backedUpIndex.find(key), savedByHash[key])
+            return (backedUpIndex.find(key), backedUpIndex.archivedAtMs(key), savedByHash[key])
         }
         let storageKind: LocalAssetStorageKind
         let primaryMediaId: String?
@@ -232,7 +240,7 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
             storageKind = .computerOnly
             primaryMediaId = nil
         }
-        let archivedAtMs = backedUp?.archivedAtMs ?? savedStore?.entry(for: key)?.savedAtEpochMs
+        let archivedAtMs = indexedArchivedAtMs ?? savedStore?.entry(for: key)?.savedAtEpochMs
         let archivedAt: Date? = archivedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
         let readerMeta = primaryMediaId.flatMap { !$0.isEmpty ? reader.originalMetadata(mediaId: $0) : nil }
         return LocalAssetMetadata(

@@ -1310,6 +1310,39 @@ final class ViewerPageAssetModel: ObservableObject {
         return loadGeneration == generation
     }
 
+    @discardableResult
+    static func handleOriginalButtonTap(
+        assetModel: ViewerPageAssetModel,
+        isOnline currentOnline: Bool,
+        maxDisplayPixelSize: Int = 2560,
+        onShowToast: @escaping @MainActor (String) -> Void
+    ) -> Task<Void, Never>? {
+        if assetModel.state.isLoadingOriginal {
+            assetModel.cancelViewOriginal()
+            return nil
+        }
+        guard currentOnline || assetModel.state.isShowingOriginal else {
+            onShowToast(L.s("viewer_original_computer_offline"))
+            Haptics.failure()
+            return nil
+        }
+        let wasShowingOriginal = assetModel.state.isShowingOriginal
+        return Task { @MainActor in
+            let settled = await assetModel.requestViewOriginal(
+                isOnline: currentOnline,
+                maxDisplayPixelSize: maxDisplayPixelSize
+            )
+            guard settled else { return }
+            if let err = assetModel.lastError {
+                onShowToast(err)
+                Haptics.failure()
+            } else if !wasShowingOriginal && assetModel.state.isShowingOriginal {
+                onShowToast(L.s("ios_viewer_original_loaded_toast"))
+                Haptics.success()
+            }
+        }
+    }
+
     private func handleObservedChange() async {
         guard isActive else {
             if let originals {
@@ -1523,7 +1556,7 @@ struct ViewerPhotoStageView: View {
     }
 }
 
-struct ViewerPage: View {
+private struct ViewerPage: View {
     let item: TimelineItem
     let timeline: TimelineSource
     let livePhotoViewing: any LivePhotoViewing
@@ -1718,42 +1751,8 @@ struct ViewerPage: View {
         )
     }
 
-    @discardableResult
-    @MainActor
-    static func handleOriginalButtonTap(
-        assetModel: ViewerPageAssetModel,
-        isOnline currentOnline: Bool,
-        maxDisplayPixelSize: Int = 2560,
-        onShowToast: @escaping @MainActor (String) -> Void
-    ) -> Task<Void, Never>? {
-        if assetModel.state.isLoadingOriginal {
-            assetModel.cancelViewOriginal()
-            return nil
-        }
-        guard currentOnline || assetModel.state.isShowingOriginal else {
-            onShowToast(L.s("viewer_original_computer_offline"))
-            Haptics.failure()
-            return nil
-        }
-        let wasShowingOriginal = assetModel.state.isShowingOriginal
-        return Task { @MainActor in
-            let settled = await assetModel.requestViewOriginal(
-                isOnline: currentOnline,
-                maxDisplayPixelSize: maxDisplayPixelSize
-            )
-            guard settled else { return }
-            if let err = assetModel.lastError {
-                onShowToast(err)
-                Haptics.failure()
-            } else if !wasShowingOriginal && assetModel.state.isShowingOriginal {
-                onShowToast(L.s("ios_viewer_original_loaded_toast"))
-                Haptics.success()
-            }
-        }
-    }
-
     private func triggerViewOriginal(isOnline currentOnline: Bool) {
-        _ = Self.handleOriginalButtonTap(
+        _ = ViewerPageAssetModel.handleOriginalButtonTap(
             assetModel: assetModel,
             isOnline: currentOnline,
             maxDisplayPixelSize: maxDisplayPixelSize,
