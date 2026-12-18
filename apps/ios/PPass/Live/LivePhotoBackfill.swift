@@ -789,10 +789,13 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         lease: ProviderLease,
         releaseSlot: () -> Void
     ) async {
-        // 先同步 pause 释放本机 NativeProvider 租约，并登记该 tuple 的在途 suspendTask 后立刻交还自己的槽位标识，
-        // 保证主引擎与其它订单零等待，同时同一 tuple 的重试在发新 offer 前会等待本次 suspendFetch 完成。
+        // 先同步 pause 释放本机 NativeProvider 租约，并登记该 tuple 的在途 suspendTask，
+        // 交还槽位后再放行 suspendFetch，保证并发订单不会被先启动的 suspendFetch 抢跑阻塞。
         blobProvider.pause(lease)
         let desktop = self.desktop
+        var startSuspendCont: AsyncStream<Void>.Continuation!
+        let startSuspend = AsyncStream<Void> { startSuspendCont = $0 }
+        let startSuspendContinuation = startSuspendCont!
         let suspendTask: Task<Void, Never> = suspendLock.withLock {
             nextSuspendId &+= 1
             let myId = nextSuspendId
@@ -807,6 +810,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
                         }
                     }
                 }
+                for await _ in startSuspend { break }
                 if let previous { await previous.value }
                 try? await desktop.suspendFetch(tuple)
             }
@@ -814,6 +818,8 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return task
         }
         releaseSlot()
+        startSuspendContinuation.yield()
+        startSuspendContinuation.finish()
         await suspendTask.value
     }
 }

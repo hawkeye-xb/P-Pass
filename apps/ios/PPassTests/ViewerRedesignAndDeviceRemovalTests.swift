@@ -301,7 +301,7 @@ final class ViewerRedesignAndDeviceRemovalTests: XCTestCase {
             onLocalDevice: true,
             releasableBytes: 4_200_000,
             pageState: previewState,
-            localFilename: nil,
+            localMetadata: .none,
             thisDeviceLabel: "本机",
             otherDeviceLabel: "家人设备"
         )

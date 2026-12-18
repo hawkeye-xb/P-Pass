@@ -24,19 +24,22 @@ enum ViewerDockSecondaryAction: Equatable {
 
 /// `#2424` 照片详情 Sheet 纯状态投影。
 struct ViewerPhotoDetailSnapshot: Equatable {
-    let fileName: String
+    let fileName: String?
+    let formatText: String
     let takenAtText: String
+    let archivedAtText: String
     let fileSizeText: String
     let dimensionsText: String?
     let durationText: String?
     let sourceDeviceText: String
+    let backupStatusText: String
     let storageLocationText: String
 }
 
 /// `#2369` / `#2370` / `#2424` 看图页纯状态投影（顶栏时间、布局 C 浮岛、贴底居中精简元信息、互斥菜单主动作）。
 enum ViewerPresentationProjection {
     static func formatBytes(_ bytes: Int64, locale: Locale = L.currentLocale) -> String {
-        max(0, bytes).formatted(.byteCount(style: .file).locale(locale))
+        L.byteCount(bytes, locale: locale)
     }
 
     static func compactDateText(
@@ -74,14 +77,72 @@ enum ViewerPresentationProjection {
         return formatter.string(from: date)
     }
 
+    static func normalizedFormatLabel(fromRawExtension raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        switch trimmed {
+        case "bin", "tmp", "part", "dat", "octet-stream":
+            return nil
+        case "jpg", "jpeg":
+            return "JPEG"
+        case "heic", "heif":
+            return "HEIC"
+        case "png":
+            return "PNG"
+        case "mov", "qt", "quicktime":
+            return "MOV"
+        case "mp4", "m4v":
+            return "MP4"
+        case "dng", "x-adobe-dng":
+            return "DNG"
+        case "gif":
+            return "GIF"
+        case "webp":
+            return "WEBP"
+        case "tif", "tiff":
+            return "TIFF"
+        default:
+            return trimmed.uppercased()
+        }
+    }
+
+    static func resolveLocalStorageKind(
+        pageState: PageAssetState,
+        eligibility: SafeCleanupAssetEligibility,
+        indexedStorageKind: LocalAssetStorageKind
+    ) -> LocalAssetStorageKind {
+        switch pageState.displaySource {
+        case .original(.localLibrary):
+            return .systemGallery
+        case .original(.localFolder):
+            return .authorizedFolder
+        case .preview1440, .original(.cacheBucket4), .original(.sessionBypass):
+            break
+        }
+        if pageState.inSystemGallery || eligibility.isEligible {
+            return .systemGallery
+        }
+        if eligibility.ineligibleReason == .folderSource {
+            return .authorizedFolder
+        }
+        if indexedStorageKind != .computerOnly {
+            return indexedStorageKind
+        }
+        return .computerOnly
+    }
+
     static func primaryMenuAction(
         onLocalDevice: Bool,
-        eligibility: SafeCleanupAssetEligibility
+        eligibility: SafeCleanupAssetEligibility,
+        storageKind: LocalAssetStorageKind? = nil
     ) -> ViewerPrimaryMenuAction {
-        if !onLocalDevice {
+        let resolvedKind = storageKind ?? (onLocalDevice ? .systemGallery : .computerOnly)
+        if resolvedKind == .computerOnly {
             return .saveToGallery
         }
-        if eligibility.isEligible {
+        if resolvedKind == .systemGallery && eligibility.isEligible {
             return .removeFromPhone(releasableBytes: eligibility.releasableBytes)
         }
         return .none
@@ -113,9 +174,15 @@ enum ViewerPresentationProjection {
         hasOriginalsCoordinator: Bool,
         pageState: PageAssetState,
         isOnline: Bool,
+        storageKind: LocalAssetStorageKind? = nil,
         locale: Locale = L.currentLocale
     ) -> ViewerDockSecondaryAction {
-        if onLocalDevice && eligibility.isEligible && hasSafeCleanup {
+        let resolvedKind = storageKind ?? resolveLocalStorageKind(
+            pageState: pageState,
+            eligibility: eligibility,
+            indexedStorageKind: onLocalDevice ? .systemGallery : .computerOnly
+        )
+        if resolvedKind == .systemGallery && eligibility.isEligible && hasSafeCleanup {
             return .removeFromPhone(isOfflineDimmed: !isOnline)
         }
         if hasOriginalsCoordinator && pageState.showsViewOriginalButton {
@@ -134,17 +201,27 @@ enum ViewerPresentationProjection {
         item: TimelineItem,
         onLocalDevice: Bool,
         releasableBytes: Int64,
+        storageKind: LocalAssetStorageKind? = nil,
         locale: Locale = L.currentLocale
     ) -> String {
+        let resolvedKind = storageKind ?? (onLocalDevice ? .systemGallery : .computerOnly)
         let statusSegment: String
-        if onLocalDevice {
+        switch resolvedKind {
+        case .systemGallery:
             let effectiveBytes = releasableBytes > 0 ? releasableBytes : max(item.bytes ?? 0, 0)
             if effectiveBytes > 0 {
                 statusSegment = L.f("ios_viewer_meta_on_phone", formatBytes(effectiveBytes, locale: locale))
             } else {
                 statusSegment = L.s("ios_viewer_meta_on_phone_plain")
             }
-        } else {
+        case .authorizedFolder:
+            let effectiveBytes = max(item.bytes ?? 0, 0)
+            if effectiveBytes > 0 {
+                statusSegment = L.f("ios_viewer_meta_on_folder", formatBytes(effectiveBytes, locale: locale))
+            } else {
+                statusSegment = L.s("ios_viewer_meta_on_folder_plain")
+            }
+        case .computerOnly:
             let effectiveBytes = max(item.bytes ?? 0, 0)
             if effectiveBytes > 0 {
                 statusSegment = L.f("ios_viewer_meta_computer_only_size", formatBytes(effectiveBytes, locale: locale))
@@ -180,24 +257,69 @@ enum ViewerPhotoDetailProjection {
         onLocalDevice: Bool,
         releasableBytes: Int64,
         pageState: PageAssetState,
-        localFilename: String?,
+        eligibility: SafeCleanupAssetEligibility? = nil,
+        localMetadata: LocalAssetMetadata = .none,
         thisDeviceLabel: String = L.s("detail_source_this_device"),
         otherDeviceLabel: String = L.s("detail_source_other_device"),
         timeZone: TimeZone = .current,
         locale: Locale = L.currentLocale
     ) -> ViewerPhotoDetailSnapshot {
-        let fileName: String
-        if let trimmed = localFilename?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
-            fileName = trimmed
-        } else if let ext = pageState.localFileURL?.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !ext.isEmpty,
-                  !item.id.isEmpty {
-            fileName = "\(String(item.id.prefix(12))).\(ext)"
-        } else if !item.id.isEmpty {
-            fileName = String(item.id.prefix(12))
-        } else {
-            fileName = "—"
-        }
+        let fileName: String? = {
+            guard let trimmed = localMetadata.fileName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }()
+
+        let resolvedStorageKind = ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: pageState,
+            eligibility: eligibility ?? SafeCleanupAssetEligibility(
+                hash: item.id,
+                isEligible: false,
+                candidate: nil,
+                releasableBytes: 0,
+                ineligibleReason: nil
+            ),
+            indexedStorageKind: localMetadata.storageKind != .computerOnly
+                ? localMetadata.storageKind
+                : (onLocalDevice ? .systemGallery : .computerOnly)
+        )
+
+        let mimeSubtype: String? = {
+            guard let rawType = item.mediaType?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let slash = rawType.firstIndex(of: "/") else {
+                return nil
+            }
+            let afterSlash = rawType[rawType.index(after: slash)...]
+            let subtype = afterSlash.split(separator: ";", maxSplits: 1).first.map(String.init)
+            return ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: subtype)
+        }()
+
+        let containerFormat = localMetadata.formatLabel
+            ?? fileName.flatMap { ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: ($0 as NSString).pathExtension) }
+            ?? mimeSubtype
+            ?? ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: pageState.localFileURL?.pathExtension)
+
+        let formatText: String = {
+            if item.isLivePhoto {
+                if let containerFormat {
+                    return "\(containerFormat) · \(L.s("ios_viewer_detail_format_live_photo"))"
+                }
+                return L.s("ios_viewer_detail_format_live_photo")
+            }
+            if let containerFormat {
+                return containerFormat
+            }
+            return item.isVideo
+                ? L.s("ios_viewer_detail_format_video")
+                : L.s("ios_viewer_detail_format_photo")
+        }()
+
+        let takenAtText = ViewerPresentationProjection.fullDateText(for: item.takenAt, timeZone: timeZone, locale: locale)
+        let archivedAtText = localMetadata.archivedAt.map {
+            ViewerPresentationProjection.fullDateText(for: $0, timeZone: timeZone, locale: locale)
+        } ?? L.s("ios_viewer_detail_archived_at_on_computer")
 
         let effectiveBytes = releasableBytes > 0 ? releasableBytes : max(item.bytes ?? 0, 0)
         let fileSizeText = effectiveBytes > 0
@@ -215,7 +337,7 @@ enum ViewerPhotoDetailProjection {
 
         let detailInfo = AssetDetailProjection.detailInfo(
             item: item,
-            onLocalDevice: onLocalDevice,
+            onLocalDevice: resolvedStorageKind != .computerOnly,
             thisDeviceLabel: thisDeviceLabel,
             otherDeviceLabel: otherDeviceLabel
         )
@@ -229,24 +351,35 @@ enum ViewerPhotoDetailProjection {
             sourceDeviceText = L.s("ios_viewer_detail_unknown")
         }
 
+        let backupStatusText: String
         let storageLocationText: String
-        if onLocalDevice {
-            storageLocationText = pageState.displaySource == .original(.localFolder)
-                ? L.s("ios_viewer_detail_storage_computer_and_folder")
-                : L.s("ios_viewer_detail_storage_computer_and_phone")
-        } else if pageState.isShowingOriginal {
-            storageLocationText = L.s("ios_viewer_detail_storage_computer_cached")
-        } else {
-            storageLocationText = L.s("ios_viewer_detail_storage_computer_only")
+        switch resolvedStorageKind {
+        case .systemGallery:
+            let canSafelyRemove = eligibility?.isEligible ?? (releasableBytes > 0)
+            backupStatusText = canSafelyRemove
+                ? L.s("ios_viewer_detail_backup_removable")
+                : L.s("ios_viewer_detail_backup_kept_on_phone")
+            storageLocationText = L.s("ios_viewer_detail_storage_computer_and_phone")
+        case .authorizedFolder:
+            backupStatusText = L.s("ios_viewer_detail_backup_folder_readonly")
+            storageLocationText = L.s("ios_viewer_detail_storage_computer_and_folder")
+        case .computerOnly:
+            backupStatusText = L.s("ios_viewer_detail_backup_computer_only")
+            storageLocationText = pageState.isShowingOriginal
+                ? L.s("ios_viewer_detail_storage_computer_cached")
+                : L.s("ios_viewer_detail_storage_computer_only")
         }
 
         return ViewerPhotoDetailSnapshot(
             fileName: fileName,
-            takenAtText: ViewerPresentationProjection.fullDateText(for: item.takenAt, timeZone: timeZone, locale: locale),
+            formatText: formatText,
+            takenAtText: takenAtText,
+            archivedAtText: archivedAtText,
             fileSizeText: fileSizeText,
             dimensionsText: dimensionsText,
             durationText: durationText,
             sourceDeviceText: sourceDeviceText,
+            backupStatusText: backupStatusText,
             storageLocationText: storageLocationText
         )
     }

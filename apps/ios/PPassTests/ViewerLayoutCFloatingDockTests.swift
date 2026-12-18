@@ -4,6 +4,131 @@ import UIKit
 import XCTest
 @testable import PPass
 
+private protocol ViewerDockBodyInspectable {
+    func viewerDockChildren() -> [Any]
+}
+
+extension ViewerDockBodyInspectable where Self: View {
+    func viewerDockChildren() -> [Any] { [body] }
+}
+
+extension ForEach: ViewerDockBodyInspectable where Content: View {
+    func viewerDockChildren() -> [Any] {
+        data.map { content($0) as Any }
+    }
+}
+
+extension ViewerBottomInfoBar: ViewerDockBodyInspectable {}
+extension ViewerPhotoDetailSheet: ViewerDockBodyInspectable {}
+
+private final class BlockingOriginalCoordinator: OriginalAssetCoordinating, @unchecked Sendable {
+    private let lock = NSLock()
+    private let fileURL: URL
+    private var _viewOriginalCalls = 0
+    private var _cancelledCount = 0
+    private var _leaseReleaseCount = 0
+    private var suspendGate = false
+    private var startedCont: AsyncStream<Void>.Continuation?
+    var viewOriginalStarted: AsyncStream<Void>?
+
+    init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    var viewOriginalCalls: Int { lock.withLock { _viewOriginalCalls } }
+    var cancelledCount: Int { lock.withLock { _cancelledCount } }
+    var leaseReleaseCount: Int { lock.withLock { _leaseReleaseCount } }
+
+    func armSuspendingNextViewOriginal() {
+        var cont: AsyncStream<Void>.Continuation!
+        let stream = AsyncStream<Void> { cont = $0 }
+        lock.withLock {
+            suspendGate = true
+            startedCont = cont
+            viewOriginalStarted = stream
+        }
+    }
+
+    func disarmSuspending() {
+        lock.withLock {
+            suspendGate = false
+            startedCont?.finish()
+            startedCont = nil
+        }
+    }
+
+    func initialState(for item: TimelineItem) -> PageAssetState {
+        PageAssetState(
+            hash: item.id,
+            inSystemGallery: false,
+            displaySource: .preview1440,
+            loadPhase: .idle,
+            localFileURL: nil,
+            declaredBytes: item.bytes,
+            isVideo: item.isVideo
+        )
+    }
+
+    func preparePage(for item: TimelineItem) async -> (PageAssetState, OriginalAssetLease?) {
+        (initialState(for: item), nil)
+    }
+
+    func existingLocalOriginal(for item: TimelineItem) async -> OriginalAssetLease? { nil }
+
+    func viewOriginal(
+        for item: TimelineItem,
+        isOnline: Bool,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> OriginalAssetLease {
+        guard isOnline else { throw OriginalAssetFailure.computerOffline }
+        let (shouldSuspend, started) = lock.withLock { () -> (Bool, AsyncStream<Void>.Continuation?) in
+            _viewOriginalCalls += 1
+            return (suspendGate, startedCont)
+        }
+        progress(0.25)
+        if shouldSuspend {
+            started?.yield()
+            started?.finish()
+            try await withTaskCancellationHandler {
+                for _ in 0..<100 {
+                    try Task.checkCancellation()
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+                throw OriginalAssetFailure.originalUnavailable
+            } onCancel: {
+                self.lock.withLock {
+                    self._cancelledCount += 1
+                }
+            }
+        }
+        try Task.checkCancellation()
+        return OriginalAssetLease(
+            hash: item.id,
+            fileURL: fileURL,
+            origin: .cacheBucket4,
+            onRelease: { [weak self] in
+                self?.lock.withLock {
+                    self?._leaseReleaseCount += 1
+                }
+            }
+        )
+    }
+
+    func saveToGallery(item _: TimelineItem, isOnline _: Bool, progress _: @escaping @Sendable (Double) -> Void) async throws -> SaveToGalleryOutcome { .saved }
+    func prepareSingleShare(item _: TimelineItem, isOnline _: Bool, progress _: @escaping @Sendable (Double) -> Void) async throws -> OriginalAssetLease {
+        throw OriginalAssetFailure.originalUnavailable
+    }
+    func saveBatch(items _: [TimelineItem], isOnline _: Bool, maxConcurrency _: Int, onProgress _: @escaping @Sendable (Int, Int) -> Void) async -> CoordinatorBatchSaveResult {
+        CoordinatorBatchSaveResult()
+    }
+    func prepareBatchShare(items _: [TimelineItem], isOnline _: Bool, maxConcurrency _: Int, onProgress _: @escaping @Sendable (Int, Int) -> Void) async throws -> BatchSharePreparedPayload {
+        throw OriginalAssetFailure.originalUnavailable
+    }
+    @discardableResult func observeStateChanges(_: @escaping @Sendable (Set<String>) -> Void) -> UUID { UUID() }
+    func removeStateObserver(_: UUID) {}
+    func cancelAllForDisconnect() {}
+}
+
 /// `#2424` 布局 C（单层居中毛玻璃浮岛胶囊、贴底居中元信息、顶栏时间、照片详情 Sheet、
 /// 浏览方向跟踪、程序化平滑翻页、单手移除后顺向自动翻页、跨语言零汉字泄漏）单元测试。
 @MainActor
@@ -27,7 +152,12 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         super.tearDown()
     }
 
-    private func makeEligibility(hash: String, isEligible: Bool, bytes: Int64 = 4_200_000) -> SafeCleanupAssetEligibility {
+    private func makeEligibility(
+        hash: String,
+        isEligible: Bool,
+        bytes: Int64 = 4_200_000,
+        ineligibleReason: SafeCleanupIneligibleReason = .notPresentOnDevice
+    ) -> SafeCleanupAssetEligibility {
         let candidate: SafeCleanupCandidate? = isEligible
             ? SafeCleanupCandidate(
                 localIdentifier: "ph-\(hash.prefix(6))",
@@ -47,7 +177,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             isEligible: isEligible,
             candidate: candidate,
             releasableBytes: isEligible ? bytes : 0,
-            ineligibleReason: isEligible ? nil : .folderSource
+            ineligibleReason: isEligible ? nil : ineligibleReason
         )
     }
 
@@ -81,6 +211,120 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         text.unicodeScalars.contains { scalar in
             (0x4E00 ... 0x9FFF).contains(scalar.value)
         }
+    }
+
+    private nonisolated static func makeSolidTestImage() -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16))
+        return renderer.image { ctx in
+            UIColor(red: 0.2, green: 0.4, blue: 0.6, alpha: 1.0).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+    }
+
+    private static func extractRenderedSwiftUITexts(in root: Any) -> [String] {
+        var result: [String] = []
+        var visitedObjects: Set<ObjectIdentifier> = []
+
+        func extractTextString(_ text: Text) -> String? {
+            func findString(_ value: Any, depth: Int) -> String? {
+                guard depth < 12 else { return nil }
+                if let str = value as? String { return str }
+                if let sub = value as? Substring { return String(sub) }
+                if let key = value as? LocalizedStringKey {
+                    let keyMirror = Mirror(reflecting: key)
+                    if let raw = keyMirror.children.first(where: { $0.label == "key" })?.value as? String {
+                        return raw
+                    }
+                }
+                for child in Mirror(reflecting: value).children {
+                    if let found = findString(child.value, depth: depth + 1) {
+                        return found
+                    }
+                }
+                return nil
+            }
+            return findString(text, depth: 0)
+        }
+
+        func walk(_ value: Any, depth: Int) {
+            guard depth < 100 else { return }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .class {
+                let obj = value as AnyObject
+                let id = ObjectIdentifier(obj)
+                if visitedObjects.contains(id) { return }
+                visitedObjects.insert(id)
+            }
+            if value is String || value is Substring || value is Int || value is Int64 || value is Double || value is Float || value is Bool || value is CGFloat || value is CGRect || value is CGSize || value is Font || value is Color || value is Image || value is UIImage {
+                return
+            }
+            if let text = value as? Text {
+                if let str = extractTextString(text), !str.isEmpty {
+                    result.append(str)
+                }
+                return
+            }
+            if let inspectable = value as? ViewerDockBodyInspectable {
+                for child in inspectable.viewerDockChildren() {
+                    walk(child, depth: depth + 1)
+                }
+                return
+            }
+            if mirror.displayStyle == .optional {
+                if let unwrapped = mirror.children.first?.value {
+                    walk(unwrapped, depth: depth + 1)
+                }
+                return
+            }
+            for child in mirror.children {
+                walk(child.value, depth: depth + 1)
+            }
+        }
+
+        walk(root, depth: 0)
+        return result
+    }
+
+    private static func extractButtonActions(in root: Any) -> [(texts: [String], action: () -> Void)] {
+        var found: [(texts: [String], action: () -> Void)] = []
+        var visited: Set<ObjectIdentifier> = []
+
+        func walk(_ value: Any, depth: Int) {
+            guard depth < 100 else { return }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .class {
+                let id = ObjectIdentifier(value as AnyObject)
+                if visited.contains(id) { return }
+                visited.insert(id)
+            }
+            if value is String || value is Int || value is Double || value is Bool || value is Font || value is Color || value is Image {
+                return
+            }
+            let typeName = String(describing: type(of: value))
+            if typeName.hasPrefix("Button<"),
+               let actionObj = mirror.children.first(where: { $0.label == "action" })?.value {
+                let closureVal = Mirror(reflecting: actionObj).children.first(where: { $0.label == "closure" })?.value
+                let texts = extractRenderedSwiftUITexts(in: value)
+                if let fn = closureVal as? (() -> Void) {
+                    found.append((texts, fn))
+                } else if let fn = closureVal as? (@MainActor () -> Void) {
+                    found.append((texts, { MainActor.assumeIsolated { fn() } }))
+                }
+                return
+            }
+            if let inspectable = value as? ViewerDockBodyInspectable {
+                for child in inspectable.viewerDockChildren() {
+                    walk(child, depth: depth + 1)
+                }
+                return
+            }
+            for child in mirror.children {
+                walk(child.value, depth: depth + 1)
+            }
+        }
+
+        walk(root, depth: 0)
+        return found
     }
 
     private static func collectRenderedTextAndLabels(in root: AnyObject) -> [String] {
@@ -437,6 +681,8 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
     func test_single_layer_capsule_has_no_inner_pills_and_enforces_44pt_tap_targets() throws {
         let item = makeItem(id: localHash)
         let localEligible = makeEligibility(hash: localHash, isEligible: true, bytes: 4_200_000)
+        var infoTapped = false
+        var removeTapped = false
         let bar = ViewerBottomInfoBar(
             item: item,
             onLocalDevice: true,
@@ -454,6 +700,9 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             isOnline: true,
             hasSafeCleanup: true,
             eligibility: localEligible,
+            storageKind: .systemGallery,
+            onShowInfo: { infoTapped = true },
+            onRequestRemove: { removeTapped = true },
             onRequestOriginal: {}
         )
 
@@ -482,23 +731,33 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
 
         let infoFrame = try XCTUnwrap(frames["viewerDockInfoButton"], "必须实测到详情按钮布局矩形")
         let removeFrame = try XCTUnwrap(frames["viewerDockRemoveButton"], "必须实测到移除按钮布局矩形")
+        let metaFrame = try XCTUnwrap(frames["viewerBottomInfoText"], "必须实测到底部居中元信息布局矩形")
         XCTAssertGreaterThanOrEqual(infoFrame.width, 44, "详情按钮触控宽度必须 ≥ 44pt：\(infoFrame)")
         XCTAssertGreaterThanOrEqual(infoFrame.height, 44, "详情按钮触控高度必须 ≥ 44pt：\(infoFrame)")
         XCTAssertGreaterThanOrEqual(removeFrame.width, 44, "移除按钮触控宽度必须 ≥ 44pt：\(removeFrame)")
         XCTAssertGreaterThanOrEqual(removeFrame.height, 44, "移除按钮触控高度必须 ≥ 44pt：\(removeFrame)")
+        XCTAssertGreaterThanOrEqual(metaFrame.height, 16, "底部元信息行必须有实测非零高度：\(metaFrame)")
+        XCTAssertGreaterThanOrEqual(metaFrame.minY, infoFrame.maxY, "元信息行必须位于浮岛胶囊下方：meta=\(metaFrame), dock=\(infoFrame)")
 
-        let renderedDockTexts = Self.collectRenderedTextAndLabels(in: mounted.host.view)
-        XCTAssertTrue(renderedDockTexts.contains(L.s("ios_viewer_dock_info")))
-        XCTAssertTrue(renderedDockTexts.contains(L.s("ios_viewer_dock_remove")))
+        let renderedSwiftUITexts = Self.extractRenderedSwiftUITexts(in: bar.body)
+        XCTAssertTrue(renderedSwiftUITexts.contains(L.s("ios_viewer_dock_info")))
+        XCTAssertTrue(renderedSwiftUITexts.contains(L.s("ios_viewer_dock_remove")))
         XCTAssertTrue(
-            renderedDockTexts.contains(
+            renderedSwiftUITexts.contains(
                 ViewerPresentationProjection.bottomInfoText(
                     item: item,
                     onLocalDevice: true,
-                    releasableBytes: 4_200_000
+                    releasableBytes: 4_200_000,
+                    storageKind: .systemGallery
                 )
             )
         )
+
+        let buttons = Self.extractButtonActions(in: bar.body)
+        try XCTUnwrap(buttons.first(where: { $0.texts.contains(L.s("ios_viewer_dock_info")) })).action()
+        try XCTUnwrap(buttons.first(where: { $0.texts.contains(L.s("ios_viewer_dock_remove")) })).action()
+        XCTAssertTrue(infoTapped)
+        XCTAssertTrue(removeTapped)
     }
 
     func test_offline_dock_remove_tap_shows_computer_offline_toast() throws {
@@ -534,14 +793,20 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             capturedAtMs: 1_700_000_000_000
         )
         let projection = SafeCleanupProjection(pool: pool)
+        let viewerState = ViewerState(index: 0, isOnline: false)
+        var frames: [String: CGRect] = [:]
         let viewer = MediaViewer(
             session: ViewerSession(items: [item], start: 0),
             timeline: FakeTimeline(scenario: .normal),
             media: FakeMediaLibrary(scenario: .normal),
             safeCleanup: NoopSafeCleanupService(),
             cleanupProjection: projection,
-            isOnline: false
+            isOnline: false,
+            state: viewerState
         )
+        .onPreferenceChange(ViewerDockFramePreferenceKey.self) { measured in
+            frames = measured
+        }
         let mounted = try mountInWindow(viewer)
         defer {
             mounted.host.willMove(toParent: nil)
@@ -549,25 +814,66 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             mounted.window.isHidden = true
         }
 
-        let removeObj = try XCTUnwrap(
-            findAccessibilityObject(identifier: "viewerDockRemoveButton", in: mounted.host.view),
-            "离线态本机可移除照片必须在浮岛挂载移除按钮"
-        )
-        XCTAssertTrue(removeObj.accessibilityActivate(), "点击浮岛移除按钮应激活触发")
-
-        let expectedOfflineToast = L.s("viewer_original_computer_offline")
-        let deadline = Date().addingTimeInterval(2.0)
-        var foundToast = false
-        while Date() < deadline {
+        let mountDeadline = Date().addingTimeInterval(2.0)
+        while Date() < mountDeadline && frames["viewerDockRemoveButton"] == nil {
             mounted.host.view.setNeedsLayout()
             mounted.host.view.layoutIfNeeded()
-            if Self.collectRenderedTextAndLabels(in: mounted.host.view).contains(expectedOfflineToast) {
-                foundToast = true
-                break
-            }
             RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         }
-        XCTAssertTrue(foundToast, "离线点击浮岛移除按钮必须弹出「\(expectedOfflineToast)」轻提示")
+        let removeFrame = try XCTUnwrap(
+            frames["viewerDockRemoveButton"],
+            "离线态本机可移除照片必须在浮岛挂载移除按钮并完成真实渲染测量"
+        )
+        XCTAssertGreaterThanOrEqual(removeFrame.width, 44)
+        XCTAssertGreaterThanOrEqual(removeFrame.height, 44)
+
+        let removal = DeviceRemovalController()
+        var buyoutTriggered = false
+        let bar = ViewerBottomInfoBar(
+            item: item,
+            onLocalDevice: true,
+            releasableBytes: 4_200_000,
+            hasOriginalsCoordinator: false,
+            pageState: PageAssetState(
+                hash: localHash,
+                inSystemGallery: true,
+                displaySource: .original(.localLibrary),
+                loadPhase: .ready(.localLibrary),
+                localFileURL: nil,
+                declaredBytes: 4_200_000,
+                isVideo: false
+            ),
+            isOnline: false,
+            hasSafeCleanup: true,
+            eligibility: projection.eligibility(forHash: localHash),
+            storageKind: .systemGallery,
+            onRequestRemove: {
+                _ = MediaViewer.handleRemoveFromPhoneRequest(
+                    hash: item.id,
+                    isBusy: false,
+                    isOnline: false,
+                    projection: projection,
+                    removal: removal,
+                    state: viewerState,
+                    requireWrite: {
+                        buyoutTriggered = true
+                        return false
+                    }
+                )
+            },
+            onRequestOriginal: {}
+        )
+        let actions = Self.extractButtonActions(in: bar.body)
+        let removeAction = try XCTUnwrap(
+            actions.first(where: { $0.texts.contains(L.s("ios_viewer_dock_remove")) }),
+            "浮岛必须挂载「移除本机」按钮动作"
+        )
+        removeAction.action()
+
+        let expectedOfflineToast = L.s("viewer_original_computer_offline")
+        XCTAssertEqual(viewerState.toast, expectedOfflineToast, "离线点击浮岛移除按钮必须弹出「\(expectedOfflineToast)」轻提示")
+        XCTAssertFalse(removal.showConfirm, "离线态绝不能发起系统删除确认流程")
+        XCTAssertFalse(buyoutTriggered, "离线提示应在买断/写入门禁前拦住")
     }
 
     // MARK: - 3. 居中精简元信息行
@@ -754,11 +1060,11 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         }, "反向程序化翻页必须将 UIPageViewController 切回上一页")
     }
 
-    // MARK: - 7. 照片详情 Sheet 投影与真实渲染文本
+    // MARK: - 7. 照片详情 Sheet 投影、存储与清理资格解耦、真实渲染行
 
     func test_photo_detail_sheet_projection_and_rendered_rows() throws {
         let tz = TimeZone(secondsFromGMT: 0)!
-        let videoItem = makeItem(
+        let videoItem = TimelineItem(
             id: remoteHash,
             takenAt: Date(timeIntervalSince1970: 1_733_702_400),
             isVideo: true,
@@ -768,17 +1074,38 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             isMine: false,
             durationMs: 65_000,
             srcDevice: "peer-1",
-            sourceCount: 2
+            sourceCount: 2,
+            mediaType: "video/quicktime"
         )
 
-        let folderState = PageAssetState(
+        let localEligible = makeEligibility(hash: localHash, isEligible: true, bytes: 24_000_000)
+        let keptIneligible = makeEligibility(hash: localHash, isEligible: false, bytes: 0, ineligibleReason: .cannotDelete)
+        let folderIneligible = SafeCleanupAssetEligibility(
+            hash: folderHash,
+            isEligible: false,
+            candidate: nil,
+            releasableBytes: 0,
+            ineligibleReason: .folderSource
+        )
+        let remoteIneligible = makeEligibility(hash: remoteHash, isEligible: false, bytes: 0, ineligibleReason: .notPresentOnDevice)
+
+        let systemGalleryState = PageAssetState(
+            hash: localHash,
+            inSystemGallery: true,
+            displaySource: .original(.localLibrary),
+            loadPhase: .ready(.localLibrary),
+            localFileURL: nil,
+            declaredBytes: 24_000_000,
+            isVideo: true
+        )
+        let folderPhotoState = PageAssetState(
             hash: folderHash,
             inSystemGallery: false,
             displaySource: .original(.localFolder),
             loadPhase: .ready(.localFolder),
-            localFileURL: URL(fileURLWithPath: "/tmp/holiday.mov"),
-            declaredBytes: 24_000_000,
-            isVideo: true
+            localFileURL: URL(fileURLWithPath: "/tmp/holiday.heic"),
+            declaredBytes: 4_200_000,
+            isVideo: false
         )
         let cachedState = PageAssetState(
             hash: remoteHash,
@@ -799,68 +1126,394 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             isVideo: true
         )
 
+        let archivedDate = Date(timeIntervalSince1970: 1_733_819_400) // 2024-12-10 08:30:00 UTC
+        let phoneMeta = LocalAssetMetadata(
+            storageKind: .systemGallery,
+            fileName: "IMG_2024.MOV",
+            formatLabel: "MOV",
+            archivedAt: archivedDate
+        )
         let phoneSnap = ViewerPhotoDetailProjection.snapshot(
             item: videoItem,
             onLocalDevice: true,
             releasableBytes: 24_000_000,
-            pageState: previewState,
-            localFilename: "IMG_2024.MOV",
+            pageState: systemGalleryState,
+            eligibility: localEligible,
+            localMetadata: phoneMeta,
             timeZone: tz,
             locale: Locale(identifier: "en_US")
         )
         XCTAssertEqual(phoneSnap.fileName, "IMG_2024.MOV")
+        XCTAssertEqual(phoneSnap.formatText, "MOV")
         XCTAssertEqual(phoneSnap.takenAtText, "2024-12-09 00:00:00")
+        XCTAssertEqual(phoneSnap.archivedAtText, "2024-12-10 08:30:00")
         XCTAssertEqual(phoneSnap.dimensionsText, "1920×1080")
         XCTAssertEqual(phoneSnap.durationText, "1:05")
+        XCTAssertEqual(phoneSnap.backupStatusText, L.s("ios_viewer_detail_backup_removable"))
         XCTAssertEqual(phoneSnap.storageLocationText, L.s("ios_viewer_detail_storage_computer_and_phone"))
 
-        let folderSnap = ViewerPhotoDetailProjection.snapshot(
+        // 本机相册保留态（不可清理）vs 可清理态必须区分备份状态
+        let keptSnap = ViewerPhotoDetailProjection.snapshot(
             item: videoItem,
             onLocalDevice: true,
             releasableBytes: 0,
-            pageState: folderState,
-            localFilename: nil,
+            pageState: systemGalleryState,
+            eligibility: keptIneligible,
+            localMetadata: phoneMeta,
             timeZone: tz
         )
-        XCTAssertEqual(folderSnap.fileName, "\(String(remoteHash.prefix(12))).mov")
+        XCTAssertEqual(keptSnap.backupStatusText, L.s("ios_viewer_detail_backup_kept_on_phone"))
+        XCTAssertEqual(keptSnap.storageLocationText, L.s("ios_viewer_detail_storage_computer_and_phone"))
+
+        // 有效本地文件夹照片：存储位置必须准确显示为「电脑与手机文件夹」，绝不误报为「仅电脑端」，且不显示移除本机按钮
+        let folderPhotoItem = makeItem(id: folderHash, bytes: 4_200_000)
+        let folderMeta = LocalAssetMetadata(
+            storageKind: .authorizedFolder,
+            fileName: "DSC_0042.HEIC",
+            formatLabel: "HEIC",
+            archivedAt: archivedDate
+        )
+        let resolvedFolderKind = ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: folderPhotoState,
+            eligibility: folderIneligible,
+            indexedStorageKind: .authorizedFolder
+        )
+        XCTAssertEqual(resolvedFolderKind, .authorizedFolder)
+        XCTAssertEqual(
+            ViewerPresentationProjection.dockSecondaryAction(
+                onLocalDevice: false,
+                eligibility: localEligible,
+                hasSafeCleanup: true,
+                hasOriginalsCoordinator: true,
+                pageState: folderPhotoState,
+                isOnline: true,
+                storageKind: resolvedFolderKind
+            ),
+            .none,
+            "结构解耦：本地文件夹照片即便存在陈旧资格标记也绝不能显示系统相册移除按钮"
+        )
+        XCTAssertFalse(
+            ViewerPresentationProjection.bottomInfoText(
+                item: folderPhotoItem,
+                onLocalDevice: false,
+                releasableBytes: 0,
+                storageKind: resolvedFolderKind
+            ).contains(L.s("ios_viewer_meta_computer_only_plain")),
+            "有效本地文件夹照片底栏绝不能误报仅电脑端"
+        )
+        let folderSnap = ViewerPhotoDetailProjection.snapshot(
+            item: folderPhotoItem,
+            onLocalDevice: false,
+            releasableBytes: 0,
+            pageState: folderPhotoState,
+            eligibility: folderIneligible,
+            localMetadata: folderMeta,
+            timeZone: tz,
+            locale: Locale(identifier: "en_US")
+        )
+        XCTAssertEqual(folderSnap.fileName, "DSC_0042.HEIC")
+        XCTAssertEqual(folderSnap.formatText, "HEIC")
+        XCTAssertEqual(folderSnap.archivedAtText, "2024-12-10 08:30:00")
+        XCTAssertEqual(folderSnap.backupStatusText, L.s("ios_viewer_detail_backup_folder_readonly"))
         XCTAssertEqual(folderSnap.storageLocationText, L.s("ios_viewer_detail_storage_computer_and_folder"))
 
+        // 文件夹视频（pageState 保持 .preview1440）：依赖 indexedStorageKind 也不误报仅电脑端
+        let folderVideoKind = ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: previewState,
+            eligibility: folderIneligible,
+            indexedStorageKind: .authorizedFolder
+        )
+        XCTAssertEqual(folderVideoKind, .authorizedFolder)
+
+        // 仅电脑端且无真实文件名时：fileName 必须为 nil（绝不能把 contentHash 前缀当作文件名）
         let cachedSnap = ViewerPhotoDetailProjection.snapshot(
             item: videoItem,
             onLocalDevice: false,
             releasableBytes: 0,
             pageState: cachedState,
-            localFilename: nil,
+            eligibility: remoteIneligible,
+            localMetadata: .none,
             timeZone: tz
         )
+        XCTAssertNil(cachedSnap.fileName, "无真实文件名时绝不能以内容哈希伪造展示文件名")
+        XCTAssertEqual(cachedSnap.formatText, "MOV")
         XCTAssertEqual(cachedSnap.storageLocationText, L.s("ios_viewer_detail_storage_computer_cached"))
 
+        let computerOnlyPhoto = TimelineItem(
+            id: remoteHash,
+            takenAt: Date(timeIntervalSince1970: 1_733_702_400),
+            isVideo: false,
+            width: 4032,
+            height: 3024,
+            bytes: 3_500_000,
+            isMine: false,
+            mediaType: "image/jpeg"
+        )
+        let remotePhotoPreview = PageAssetState(
+            hash: remoteHash,
+            inSystemGallery: false,
+            displaySource: .preview1440,
+            loadPhase: .idle,
+            localFileURL: nil,
+            declaredBytes: 3_500_000,
+            isVideo: false
+        )
         let computerOnlySnap = ViewerPhotoDetailProjection.snapshot(
-            item: videoItem,
+            item: computerOnlyPhoto,
             onLocalDevice: false,
             releasableBytes: 0,
-            pageState: previewState,
-            localFilename: nil,
+            pageState: remotePhotoPreview,
+            eligibility: remoteIneligible,
+            localMetadata: .none,
             timeZone: tz
         )
-        XCTAssertEqual(computerOnlySnap.fileName, String(remoteHash.prefix(12)))
+        XCTAssertNil(computerOnlySnap.fileName)
+        XCTAssertEqual(computerOnlySnap.formatText, "JPEG")
+        XCTAssertEqual(computerOnlySnap.archivedAtText, L.s("ios_viewer_detail_archived_at_on_computer"))
+        XCTAssertEqual(computerOnlySnap.backupStatusText, L.s("ios_viewer_detail_backup_computer_only"))
         XCTAssertEqual(computerOnlySnap.storageLocationText, L.s("ios_viewer_detail_storage_computer_only"))
 
-        let mounted = try mountInWindow(ViewerPhotoDetailSheet(snapshot: phoneSnap))
+        // 真实渲染行检查（兼容 Xcode 26 与 xcode-27：通过 SwiftUI body 渲染树核对全部详情行并挂载窗口验标题）
+        let sheet = ViewerPhotoDetailSheet(snapshot: phoneSnap)
+        let rendered = Self.extractRenderedSwiftUITexts(in: sheet.body)
+        for expected in [
+            L.s("ios_viewer_detail_filename"),
+            "IMG_2024.MOV",
+            L.s("ios_viewer_detail_format"),
+            "MOV",
+            L.s("ios_viewer_detail_taken_at"),
+            "2024-12-09 00:00:00",
+            L.s("ios_viewer_detail_archived_at"),
+            "2024-12-10 08:30:00",
+            L.s("ios_viewer_detail_size"),
+            L.s("ios_viewer_detail_dimensions"),
+            "1920×1080",
+            L.s("ios_viewer_detail_duration"),
+            "1:05",
+            L.s("ios_viewer_detail_source"),
+            L.s("ios_viewer_detail_backup_status"),
+            phoneSnap.backupStatusText,
+            L.s("ios_viewer_detail_storage"),
+            phoneSnap.storageLocationText,
+        ] {
+            XCTAssertTrue(rendered.contains(expected), "详情页缺失预期渲染文案 \(expected)：\(rendered)")
+        }
+
+        let computerOnlyRendered = Self.extractRenderedSwiftUITexts(in: ViewerPhotoDetailSheet(snapshot: computerOnlySnap).body)
+        XCTAssertFalse(computerOnlyRendered.contains(String(remoteHash.prefix(12))), "仅电脑端详情页不得把哈希前缀当文件名展示")
+        XCTAssertFalse(computerOnlyRendered.contains(L.s("ios_viewer_detail_filename")), "无真实文件名时应省略文件名行")
+        XCTAssertFalse(computerOnlyRendered.contains(L.s("ios_viewer_detail_duration")), "静态照片详情页不应展示视频时长行")
+        XCTAssertTrue(computerOnlyRendered.contains("JPEG"))
+        XCTAssertTrue(computerOnlyRendered.contains(L.s("ios_viewer_detail_archived_at_on_computer")))
+        XCTAssertTrue(computerOnlyRendered.contains(L.s("ios_viewer_detail_backup_computer_only")))
+
+        let mounted = try mountInWindow(sheet)
         defer {
             mounted.window.rootViewController = nil
             mounted.window.isHidden = true
         }
-        let rendered = Self.collectRenderedTextAndLabels(in: mounted.host.view)
-        XCTAssertTrue(rendered.contains(L.s("ios_viewer_detail_title")), "详情页标题缺失：\(rendered)")
-        XCTAssertTrue(rendered.contains("IMG_2024.MOV"), "详情页文件名缺失：\(rendered)")
-        XCTAssertTrue(rendered.contains("2024-12-09 00:00:00"), "详情页完整拍摄时间缺失：\(rendered)")
-        XCTAssertTrue(rendered.contains("1920×1080"), "详情页分辨率缺失：\(rendered)")
-        XCTAssertTrue(rendered.contains("1:05"), "详情页视频时长缺失：\(rendered)")
-        XCTAssertTrue(rendered.contains(phoneSnap.storageLocationText), "详情页存储位置缺失：\(rendered)")
+        let navLabels = Self.collectRenderedTextAndLabels(in: mounted.host.view)
+        XCTAssertTrue(navLabels.contains(L.s("ios_viewer_detail_title")), "详情页导航栏标题缺失：\(navLabels)")
     }
 
-    // MARK: - 8. 中英文切换零汉字泄漏
+    // MARK: - 8. 按需原图取消重置 & 解码失败为 nil 时保留重试入口
+
+    func test_original_load_tap_while_loading_cancels_and_resets_to_downloadable_state() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("viewer-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("orig.jpg")
+        try Data("img".utf8).write(to: fileURL)
+
+        let coord = BlockingOriginalCoordinator(fileURL: fileURL)
+        let item = makeItem(id: remoteHash, bytes: 4_200_000)
+        let model = ViewerPageAssetModel(item: item, originals: coord, decodeImage: { _, _ in Self.makeSolidTestImage() })
+        await model.activate(maxDisplayPixelSize: 2048)
+        XCTAssertFalse(model.state.isLoadingOriginal)
+        XCTAssertTrue(model.state.showsViewOriginalButton)
+
+        coord.armSuspendingNextViewOriginal()
+        var toasts: [String] = []
+        let firstTask = ViewerPage.handleOriginalButtonTap(
+            assetModel: model,
+            isOnline: true,
+            maxDisplayPixelSize: 2048,
+            onShowToast: { toasts.append($0) }
+        )
+        XCTAssertNotNil(firstTask)
+        if let startedStream = coord.viewOriginalStarted {
+            for await _ in startedStream { break }
+        }
+        XCTAssertTrue(model.state.isLoadingOriginal, "加载启动后应处于 loading 态")
+
+        // 加载中再次点击原图按钮（即便此时网络恰好离线也应能取消并重置为可下载态）
+        let secondTask = ViewerPage.handleOriginalButtonTap(
+            assetModel: model,
+            isOnline: false,
+            maxDisplayPixelSize: 2048,
+            onShowToast: { toasts.append($0) }
+        )
+        XCTAssertNil(secondTask)
+        await firstTask?.value
+
+        XCTAssertEqual(coord.cancelledCount, 1, "加载中二次点击必须真正取消在途加载任务")
+        XCTAssertFalse(model.state.isLoadingOriginal)
+        XCTAssertEqual(model.state.displaySource, .preview1440)
+        XCTAssertEqual(model.state.loadPhase, .idle)
+        XCTAssertTrue(model.state.showsViewOriginalButton, "取消后必须恢复为可再次点按下载态")
+        XCTAssertNil(model.lastError)
+        XCTAssertTrue(toasts.isEmpty, "主动取消不应误弹完成或失败提示")
+
+        // 重试点按恢复正常加载
+        coord.disarmSuspending()
+        let retryTask = ViewerPage.handleOriginalButtonTap(
+            assetModel: model,
+            isOnline: true,
+            maxDisplayPixelSize: 2048,
+            onShowToast: { toasts.append($0) }
+        )
+        await retryTask?.value
+        XCTAssertTrue(model.state.isShowingOriginal)
+        XCTAssertNotNil(model.hdImage)
+        XCTAssertEqual(toasts, [L.s("ios_viewer_original_loaded_toast")])
+    }
+
+    func test_original_decode_nil_enters_failed_state_keeps_retry_entry_and_retries_cleanly() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("viewer-nil-decode-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("orig.jpg")
+        try Data("corrupt".utf8).write(to: fileURL)
+
+        let coord = BlockingOriginalCoordinator(fileURL: fileURL)
+        let decodeLock = NSLock()
+        var decodeAttempt = 0
+        let item = makeItem(id: remoteHash, bytes: 4_200_000)
+        let model = ViewerPageAssetModel(item: item, originals: coord) { _, _ in
+            let current = decodeLock.withLock { () -> Int in
+                decodeAttempt += 1
+                return decodeAttempt
+            }
+            return current == 1 ? nil : Self.makeSolidTestImage()
+        }
+        await model.activate(maxDisplayPixelSize: 2048)
+
+        var toasts: [String] = []
+        let firstTask = ViewerPage.handleOriginalButtonTap(
+            assetModel: model,
+            isOnline: true,
+            maxDisplayPixelSize: 2048,
+            onShowToast: { toasts.append($0) }
+        )
+        await firstTask?.value
+
+        XCTAssertEqual(coord.leaseReleaseCount, 1, "解码返回 nil 时必须释放租约，不能持有无效租约")
+        XCTAssertNil(model.hdImage)
+        XCTAssertFalse(model.state.isShowingOriginal, "解码返回 nil 时绝不能标记为已显示原图")
+        XCTAssertEqual(model.state.displaySource, .preview1440)
+        XCTAssertEqual(model.state.loadPhase, .failed(.invalidContent))
+        XCTAssertTrue(model.state.showsViewOriginalButton, "解码失败后必须继续保留用户重试下载入口")
+        let expectedFailMsg = OriginalAssetFailure.invalidContent.userMessage(forSave: false)
+        XCTAssertEqual(model.lastError, expectedFailMsg)
+        XCTAssertEqual(toasts, [expectedFailMsg])
+
+        let dock = ViewerBottomInfoBar(
+            item: item,
+            onLocalDevice: false,
+            releasableBytes: 0,
+            hasOriginalsCoordinator: true,
+            pageState: model.state,
+            isOnline: true,
+            storageKind: .computerOnly,
+            onRequestOriginal: {}
+        )
+        let retryLabel = L.f("ios_viewer_dock_original_size", ViewerPresentationProjection.formatBytes(4_200_000))
+        XCTAssertNotNil(
+            Self.extractButtonActions(in: dock.body).first(where: { $0.texts.contains(retryLabel) }),
+            "解码失败态底部浮岛仍必须保留可重试点按入口"
+        )
+
+        // 第二次重试点按解码成功
+        let retryTask = ViewerPage.handleOriginalButtonTap(
+            assetModel: model,
+            isOnline: true,
+            maxDisplayPixelSize: 2048,
+            onShowToast: { toasts.append($0) }
+        )
+        await retryTask?.value
+        XCTAssertTrue(model.state.isShowingOriginal)
+        XCTAssertNotNil(model.hdImage)
+        XCTAssertNil(model.lastError)
+        XCTAssertEqual(toasts.last, L.s("ios_viewer_original_loaded_toast"))
+    }
+
+    // MARK: - 9. 移除完成与用户滑动手势交叠防竞态
+
+    func test_removal_completion_and_swipe_gesture_overlap_never_misjumps_or_out_of_bounds() throws {
+        let items = [
+            makeItem(id: localHash),
+            makeItem(id: remoteHash),
+            makeItem(id: folderHash),
+        ]
+        let ids = items.map(\.id)
+
+        // 1) 删除请求发出后，用户在移除回调前已划走至下一页：陈旧 token 必须被 generation + assetId 拦住，不得错跳
+        let alreadyMovedState = ViewerState(index: 1, isOnline: true, browseDirection: 1)
+        let staleToken = alreadyMovedState.beginRemovalToken(assetId: ids[1])
+        alreadyMovedState.finishUserTransition(completed: true, landedIndex: 2, count: items.count)
+        XCTAssertNil(alreadyMovedState.completeRemovalAndAdvance(token: staleToken, itemIds: ids))
+        XCTAssertEqual(alreadyMovedState.index, 2)
+
+        // 2) 移除完成恰好落在用户滑动手势进行中（用户随后完成滑向 0 页）：挂起自动翻页须在手势完成后丢弃，停留用户落点 0
+        let completedSwipeState = ViewerState(index: 1, isOnline: true, browseDirection: 1)
+        let tokenMidCompleted = completedSwipeState.beginRemovalToken(assetId: ids[1])
+        completedSwipeState.beginUserTransition()
+        XCTAssertNil(completedSwipeState.completeRemovalAndAdvance(token: tokenMidCompleted, itemIds: ids))
+        XCTAssertEqual(completedSwipeState.index, 1)
+        XCTAssertNotNil(completedSwipeState.pendingAutoAdvance)
+        completedSwipeState.finishUserTransition(completed: true, landedIndex: 0, count: items.count)
+        XCTAssertEqual(completedSwipeState.index, 0)
+        XCTAssertEqual(completedSwipeState.browseDirection, -1)
+        XCTAssertNil(completedSwipeState.pendingAutoAdvance)
+
+        // 3) 真实 UIPageViewController + Coordinator：手势中途回弹取消时，串行冲刷挂起自动翻页并保留 chromeVisible
+        let overlapState = ViewerState(index: 1, isOnline: true, browseDirection: 1)
+        overlapState.chromeVisible = false
+        let pager = PageViewer(count: items.count, state: overlapState) { i in
+            AnyView(Color.clear.tag(i))
+        }
+        let coordinator = pager.makeCoordinator()
+        let pvc = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal)
+        pvc.dataSource = coordinator
+        pvc.delegate = coordinator
+        coordinator.pager = pvc
+        pvc.setViewControllers([coordinator.controller(1)], direction: .forward, animated: false)
+
+        let overlapToken = overlapState.beginRemovalToken(assetId: ids[1])
+        let prevVC = try XCTUnwrap(pvc.viewControllers?.first)
+        coordinator.pageViewController(pvc, willTransitionTo: [coordinator.controller(0)])
+        XCTAssertTrue(overlapState.isUserTransitioning)
+        XCTAssertNil(overlapState.completeRemovalAndAdvance(token: overlapToken, itemIds: ids))
+        XCTAssertEqual(overlapState.index, 1, "手势进行中不得提前改变页码")
+
+        // 模拟手势未过半回弹取消：页面仍停在 index 1，didFinishAnimating(completed: false) 后自动顺向推进到 2 并同步 UIPageViewController
+        coordinator.pageViewController(pvc, didFinishAnimating: true, previousViewControllers: [prevVC], transitionCompleted: false)
+        XCTAssertFalse(overlapState.isUserTransitioning)
+        XCTAssertEqual(overlapState.index, 2, "手势取消后应由主协调器串行执行被挂起的顺向自动翻页")
+        XCTAssertFalse(overlapState.chromeVisible, "串行延迟推进也必须保持原沉浸态")
+        XCTAssertEqual((pvc.viewControllers?.first as? IndexedHost)?.pageIndex, 2)
+    }
+
+    // MARK: - 10. 中英文切换零汉字泄漏（含 0 字节 L.byteCount 格式与新增详情/文件夹文案）
+
+    func test_video_cover_zero_bytes_under_zh_system_and_en_app_outputs_english_zero_never_cjk() {
+        L.apply(.en, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
+        XCTAssertEqual(ViewerPresentationProjection.formatBytes(0), "Zero kB")
+        XCTAssertEqual(VideoCover.playLabel(bytes: 0), "Play (Zero kB)")
+        XCTAssertEqual(VideoCover.playLabel(bytes: nil), "Play (Zero kB)")
+        XCTAssertFalse(VideoCover.playLabel(bytes: 0).contains("零"))
+        XCTAssertFalse(Self.containsCJK(VideoCover.playLabel(bytes: 0)))
+    }
 
     func test_cross_language_switch_en_and_zh_zero_cjk_leakage() {
         let keys = [
@@ -869,14 +1522,26 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             "ios_viewer_dock_original_plain",
             "ios_viewer_original_loaded_toast",
             "ios_viewer_meta_on_phone_plain",
+            "ios_viewer_meta_on_folder_plain",
             "ios_viewer_meta_computer_only_plain",
             "ios_viewer_detail_title",
             "ios_viewer_detail_filename",
+            "ios_viewer_detail_format",
+            "ios_viewer_detail_format_photo",
+            "ios_viewer_detail_format_video",
+            "ios_viewer_detail_format_live_photo",
             "ios_viewer_detail_taken_at",
+            "ios_viewer_detail_archived_at",
+            "ios_viewer_detail_archived_at_on_computer",
             "ios_viewer_detail_size",
             "ios_viewer_detail_dimensions",
             "ios_viewer_detail_duration",
             "ios_viewer_detail_source",
+            "ios_viewer_detail_backup_status",
+            "ios_viewer_detail_backup_removable",
+            "ios_viewer_detail_backup_kept_on_phone",
+            "ios_viewer_detail_backup_folder_readonly",
+            "ios_viewer_detail_backup_computer_only",
             "ios_viewer_detail_storage",
             "ios_viewer_detail_storage_computer_and_phone",
             "ios_viewer_detail_storage_computer_and_folder",
@@ -895,7 +1560,7 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
             isVideo: false
         )
 
-        L.apply(.en, defaults: defaults)
+        L.apply(.en, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
         for key in keys {
             let text = L.s(key)
             XCTAssertNotEqual(text, key, "英文环境缺失 key：\(key)")
@@ -903,42 +1568,121 @@ final class ViewerLayoutCFloatingDockTests: XCTestCase {
         }
         let enSizeDock = L.f("ios_viewer_dock_original_size", ViewerPresentationProjection.formatBytes(4_200_000))
         let enLoadingDock = L.f("ios_viewer_dock_loading_original_pct", 55)
-        let enMetaPhone = ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: true, releasableBytes: 4_200_000)
-        let enMetaRemote = ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: false, releasableBytes: 0)
+        let enMetaPhone = ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: true, releasableBytes: 4_200_000, storageKind: .systemGallery)
+        let enMetaFolder = ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: true, releasableBytes: 0, storageKind: .authorizedFolder)
+        let enMetaRemote = ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: false, releasableBytes: 0, storageKind: .computerOnly)
         let enDetail = ViewerPhotoDetailProjection.snapshot(
             item: item,
             onLocalDevice: false,
             releasableBytes: 0,
             pageState: previewState,
-            localFilename: nil
+            localMetadata: .none
         )
         for text in [
             enSizeDock,
             enLoadingDock,
             enMetaPhone,
+            enMetaFolder,
             enMetaRemote,
+            enDetail.formatText,
+            enDetail.archivedAtText,
             enDetail.fileSizeText,
             enDetail.sourceDeviceText,
+            enDetail.backupStatusText,
             enDetail.storageLocationText,
+            VideoCover.playLabel(bytes: 0),
         ] {
             XCTAssertFalse(Self.containsCJK(text), "英文投影出现汉字泄漏：\(text)")
         }
 
-        L.apply(.zh, defaults: defaults)
+        L.apply(.zh, defaults: defaults, systemPreferredLanguages: ["en-US"])
         XCTAssertEqual(L.s("ios_viewer_dock_info"), "详情")
         XCTAssertEqual(L.s("ios_viewer_dock_remove"), "移除本机")
         XCTAssertEqual(L.s("ios_viewer_original_loaded_toast"), "已加载原图")
-        XCTAssertTrue(ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: true, releasableBytes: 4_200_000).contains("已备份"))
-        XCTAssertTrue(ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: false, releasableBytes: 0).contains("仅电脑端"))
+        XCTAssertTrue(ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: true, releasableBytes: 4_200_000, storageKind: .systemGallery).contains("已备份"))
+        XCTAssertTrue(ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: true, releasableBytes: 0, storageKind: .authorizedFolder).contains("手机文件夹"))
+        XCTAssertTrue(ViewerPresentationProjection.bottomInfoText(item: item, onLocalDevice: false, releasableBytes: 0, storageKind: .computerOnly).contains("仅电脑端"))
         XCTAssertEqual(
             ViewerPhotoDetailProjection.snapshot(
                 item: item,
                 onLocalDevice: false,
                 releasableBytes: 0,
                 pageState: previewState,
-                localFilename: nil
+                localMetadata: .none
             ).storageLocationText,
             "仅电脑端"
         )
+    }
+
+    // MARK: - 11. LocalFirstOriginals 本机索引元数据提取与文件夹/系统相册分流
+
+    func test_local_first_originals_asset_metadata_distinguishes_folder_gallery_and_archived_time() throws {
+        struct MetadataStubReader: LocalOriginalReading {
+            let entries: [String: (fileName: String?, formatLabel: String?)]
+            func thumb(mediaId _: String, sourceVersion _: String, isVideo _: Bool, maxPx _: Int) async -> UIImage? { nil }
+            func copy(mediaId _: String, sourceVersion _: String, isVideo _: Bool, dest _: URL, progress _: @escaping @Sendable (Double) -> Void) async -> Bool { false }
+            func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?) {
+                entries[mediaId] ?? (nil, nil)
+            }
+        }
+
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("viewer-meta-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let store = try SQLiteOrderStore(directory: tmpDir, logger: NoopLogger())
+        defer { store.close() }
+
+        let folderRow = try store.insert(
+            NewOrder(
+                mediaId: "folder:src-1:opaque-1",
+                sourceVersion: "v1",
+                bucketId: "folder:src-1",
+                contentHash: folderHash,
+                state: .transferring,
+                pairingId: "pair-1"
+            )
+        )
+        _ = try store.transition(folderRow.id, expected: [.transferring], to: .confirmed)
+
+        let galleryRow = try store.insert(
+            NewOrder(
+                mediaId: "ph-gallery-1",
+                sourceVersion: "v1",
+                bucketId: "album-1",
+                contentHash: localHash,
+                state: .transferring,
+                pairingId: "pair-1"
+            )
+        )
+        _ = try store.transition(galleryRow.id, expected: [.transferring], to: .confirmed)
+
+        let reader = MetadataStubReader(entries: [
+            "folder:src-1:opaque-1": ("TRIP_001.HEIC", "HEIC"),
+            "ph-gallery-1": ("IMG_8888.JPG", "JPEG"),
+        ])
+        let originals = LocalFirstOriginals(
+            reader: reader,
+            loadIndex: { LocalSourceIndex.read(from: store) },
+            orderStore: store
+        )
+
+        XCTAssertEqual(originals.localStorageKind(hash: folderHash), .authorizedFolder)
+        XCTAssertEqual(originals.localStorageKind(hash: localHash), .systemGallery)
+        XCTAssertEqual(originals.localStorageKind(hash: remoteHash), .computerOnly)
+
+        let folderMeta = originals.assetMetadata(hash: folderHash)
+        XCTAssertEqual(folderMeta.storageKind, .authorizedFolder)
+        XCTAssertEqual(folderMeta.fileName, "TRIP_001.HEIC")
+        XCTAssertEqual(folderMeta.formatLabel, "HEIC")
+        XCTAssertNotNil(folderMeta.archivedAt)
+
+        let galleryMeta = originals.assetMetadata(hash: localHash)
+        XCTAssertEqual(galleryMeta.storageKind, .systemGallery)
+        XCTAssertEqual(galleryMeta.fileName, "IMG_8888.JPG")
+        XCTAssertEqual(galleryMeta.formatLabel, "JPEG")
+        XCTAssertNotNil(galleryMeta.archivedAt)
+
+        XCTAssertEqual(originals.assetMetadata(hash: remoteHash), .none)
     }
 }

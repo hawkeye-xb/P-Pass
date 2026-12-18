@@ -67,24 +67,32 @@ struct ViewerBottomInfoBar: View {
         releasableBytes: 0,
         ineligibleReason: nil
     )
+    var storageKind: LocalAssetStorageKind? = nil
     var actionsDisabled: Bool = false
     var onShowInfo: () -> Void = {}
     var onRequestRemove: () -> Void = {}
     let onRequestOriginal: () -> Void
 
     var body: some View {
+        let resolvedStorageKind = storageKind ?? ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: pageState,
+            eligibility: eligibility,
+            indexedStorageKind: onLocalDevice ? .systemGallery : .computerOnly
+        )
         let infoLine = ViewerPresentationProjection.bottomInfoText(
             item: item,
-            onLocalDevice: onLocalDevice,
-            releasableBytes: releasableBytes
+            onLocalDevice: resolvedStorageKind != .computerOnly,
+            releasableBytes: releasableBytes,
+            storageKind: resolvedStorageKind
         )
         let secondaryAction = ViewerPresentationProjection.dockSecondaryAction(
-            onLocalDevice: onLocalDevice,
+            onLocalDevice: resolvedStorageKind != .computerOnly,
             eligibility: eligibility,
             hasSafeCleanup: hasSafeCleanup,
             hasOriginalsCoordinator: hasOriginalsCoordinator,
             pageState: pageState,
-            isOnline: isOnline
+            isOnline: isOnline,
+            storageKind: resolvedStorageKind
         )
         VStack(spacing: Self.dockToMetaSpacing) {
             dockCapsule(secondaryAction: secondaryAction)
@@ -96,6 +104,7 @@ struct ViewerBottomInfoBar: View {
                 .truncationMode(.tail)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity, minHeight: Self.metaRowHeight, maxHeight: Self.metaRowHeight, alignment: .center)
+                .measureDockFrame("viewerBottomInfoText")
                 .accessibilityIdentifier("viewerBottomInfoText")
         }
         .padding(.horizontal, PPUI.Layout.photosGutter)
@@ -213,7 +222,7 @@ struct ViewerBottomInfoBar: View {
     }
 }
 
-/// `#2424` 轻量「照片详情」Sheet：展示文件名、完整拍摄时间、文件大小、分辨率/视频时长、来源设备、当前存储位置。
+/// `#2424` 轻量「照片详情」Sheet：展示真实文件名（若有）、格式、拍摄与入库时间、大小、分辨率/时长、来源设备、备份状态与存储位置。
 struct ViewerPhotoDetailSheet: View {
     let snapshot: ViewerPhotoDetailSnapshot
     @Environment(\.dismiss) private var dismiss
@@ -222,8 +231,12 @@ struct ViewerPhotoDetailSheet: View {
         NavigationStack {
             List {
                 Section {
-                    detailRow(title: L.s("ios_viewer_detail_filename"), value: snapshot.fileName)
+                    if let fileName = snapshot.fileName {
+                        detailRow(title: L.s("ios_viewer_detail_filename"), value: fileName)
+                    }
+                    detailRow(title: L.s("ios_viewer_detail_format"), value: snapshot.formatText)
                     detailRow(title: L.s("ios_viewer_detail_taken_at"), value: snapshot.takenAtText)
+                    detailRow(title: L.s("ios_viewer_detail_archived_at"), value: snapshot.archivedAtText)
                     detailRow(title: L.s("ios_viewer_detail_size"), value: snapshot.fileSizeText)
                     if let dimensionsText = snapshot.dimensionsText {
                         detailRow(title: L.s("ios_viewer_detail_dimensions"), value: dimensionsText)
@@ -232,6 +245,7 @@ struct ViewerPhotoDetailSheet: View {
                         detailRow(title: L.s("ios_viewer_detail_duration"), value: durationText)
                     }
                     detailRow(title: L.s("ios_viewer_detail_source"), value: snapshot.sourceDeviceText)
+                    detailRow(title: L.s("ios_viewer_detail_backup_status"), value: snapshot.backupStatusText)
                     detailRow(title: L.s("ios_viewer_detail_storage"), value: snapshot.storageLocationText)
                 }
             }

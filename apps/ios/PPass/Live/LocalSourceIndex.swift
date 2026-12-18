@@ -8,10 +8,18 @@ import Photos
 import PPassCore
 import PPassMedia
 import UIKit
+import UniformTypeIdentifiers
 
 struct LocalOriginal: Equatable, Sendable {
     let mediaId: String
     let sourceVersion: String
+    let archivedAtMs: Int64?
+
+    init(mediaId: String, sourceVersion: String, archivedAtMs: Int64? = nil) {
+        self.mediaId = mediaId
+        self.sourceVersion = sourceVersion
+        self.archivedAtMs = archivedAtMs
+    }
 }
 
 struct LocalSourceIndex: Sendable {
@@ -91,7 +99,10 @@ struct LocalSourceIndex: Sendable {
         if let seen = out[key], !MediaOrder.precedes(seen.mediaId, order.mediaId) {
             return
         }
-        out[key] = LocalOriginal(mediaId: order.mediaId, sourceVersion: order.sourceVersion)
+        let archivedAtMs: Int64? = order.updatedAtMs > 0
+            ? order.updatedAtMs
+            : (order.createdAtMs > 0 ? order.createdAtMs : nil)
+        out[key] = LocalOriginal(mediaId: order.mediaId, sourceVersion: order.sourceVersion, archivedAtMs: archivedAtMs)
         outIds[key] = order.id
     }
 }
@@ -106,7 +117,7 @@ protocol LocalOriginalReading: Sendable {
     func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage?
     func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
     func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool
-    func originalFilename(mediaId: String) -> String?
+    func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?)
 }
 
 extension LocalOriginalReading {
@@ -117,7 +128,7 @@ extension LocalOriginalReading {
     func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage? { nil }
     func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool { false }
     func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool { false }
-    func originalFilename(mediaId: String) -> String? { nil }
+    func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?) { (nil, nil) }
 }
 
 final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
@@ -183,14 +194,53 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
     }
 
-    func originalFilename(hash: String) -> String? {
+    func localStorageKind(hash: String) -> LocalAssetStorageKind {
         let key = hash.lowercased()
-        let mediaId = lock.withLock { () -> String? in
+        return lock.withLock {
             ensureLoadedUnlocked()
-            return backedUpIndex.find(key)?.mediaId ?? savedByHash[key]
+            if let backedUp = backedUpIndex.find(key), Self.parseFolderMediaId(backedUp.mediaId) == nil {
+                return .systemGallery
+            }
+            if savedByHash[key] != nil {
+                return .systemGallery
+            }
+            if backedUpIndex.find(key) != nil {
+                return .authorizedFolder
+            }
+            return .computerOnly
         }
-        guard let mediaId, !mediaId.isEmpty else { return nil }
-        return reader.originalFilename(mediaId: mediaId)
+    }
+
+    func assetMetadata(hash: String) -> LocalAssetMetadata {
+        let key = hash.lowercased()
+        let (backedUp, savedId) = lock.withLock { () -> (LocalOriginal?, String?) in
+            ensureLoadedUnlocked()
+            return (backedUpIndex.find(key), savedByHash[key])
+        }
+        let storageKind: LocalAssetStorageKind
+        let primaryMediaId: String?
+        if let backedUp, Self.parseFolderMediaId(backedUp.mediaId) == nil {
+            storageKind = .systemGallery
+            primaryMediaId = backedUp.mediaId
+        } else if let savedId {
+            storageKind = .systemGallery
+            primaryMediaId = savedId
+        } else if let backedUp {
+            storageKind = .authorizedFolder
+            primaryMediaId = backedUp.mediaId
+        } else {
+            storageKind = .computerOnly
+            primaryMediaId = nil
+        }
+        let archivedAtMs = backedUp?.archivedAtMs ?? savedStore?.entry(for: key)?.savedAtEpochMs
+        let archivedAt: Date? = archivedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
+        let readerMeta = primaryMediaId.flatMap { !$0.isEmpty ? reader.originalMetadata(mediaId: $0) : nil }
+        return LocalAssetMetadata(
+            storageKind: storageKind,
+            fileName: readerMeta?.fileName,
+            formatLabel: readerMeta?.formatLabel,
+            archivedAt: archivedAt
+        )
     }
 
     func verifyLocalAsset(hash: String, isVideo: Bool) async -> LocalAssetLiveness {
@@ -795,24 +845,46 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         return await streamLocalResource(paired, to: dest, progress: { _ in })
     }
 
-    func originalFilename(mediaId: String) -> String? {
+    static func normalizedFormatLabel(uniformTypeIdentifier: String?, fileName: String?) -> String? {
+        if let uti = uniformTypeIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !uti.isEmpty,
+           let ext = UTType(uti)?.preferredFilenameExtension,
+           let normalized = ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: ext) {
+            return normalized
+        }
+        if let fileName, !fileName.isEmpty {
+            let ext = (fileName as NSString).pathExtension
+            return ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: ext)
+        }
+        return nil
+    }
+
+    func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?) {
         if let folder = Self.parseFolderMediaId(mediaId) {
             guard let relPath = folders.relativePath(sourceId: folder.sourceId, opaqueId: folder.opaqueId) else {
-                return nil
+                return (nil, nil)
             }
             let name = (relPath as NSString).lastPathComponent
-            return name.isEmpty ? nil : name
+            let resolvedName = name.isEmpty ? nil : name
+            return (resolvedName, Self.normalizedFormatLabel(uniformTypeIdentifier: nil, fileName: resolvedName))
         }
-        guard canReadPhotoLibrary else { return nil }
+        guard canReadPhotoLibrary else { return (nil, nil) }
         guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [mediaId], options: nil).firstObject else {
-            return nil
+            return (nil, nil)
         }
         let resources = PHAssetResource.assetResources(for: asset)
         let preferredType: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
-        if let preferred = resources.first(where: { $0.type == preferredType && !$0.originalFilename.isEmpty }) {
-            return preferred.originalFilename
-        }
-        return resources.first(where: { !$0.originalFilename.isEmpty })?.originalFilename
+        let chosen = resources.first(where: { $0.type == preferredType && !$0.originalFilename.isEmpty })
+            ?? resources.first(where: { !$0.originalFilename.isEmpty })
+            ?? resources.first(where: { $0.type == preferredType })
+            ?? resources.first
+        let rawName = chosen?.originalFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = (rawName?.isEmpty == false) ? rawName : nil
+        let formatLabel = Self.normalizedFormatLabel(
+            uniformTypeIdentifier: chosen?.uniformTypeIdentifier,
+            fileName: fileName
+        )
+        return (fileName, formatLabel)
     }
 
     // MARK: - 相册来源（PhotoKit，纯本机离线读取）
