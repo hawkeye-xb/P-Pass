@@ -1,22 +1,26 @@
 #!/usr/bin/env python3
-"""Static anti-leak gate for cross-platform i18n invariants (#2422).
+r"""Static anti-leak gate for cross-platform i18n invariants (#2422).
 
 Enforces three structural rules across iOS, Android, Desktop, and shared i18n resources:
   1. iOS non-test Swift sources must not bypass in-app language state (`L.currentBundle` /
      `L.currentLocale` / `L.currentPreferredLanguages` / `L.byteCount`):
-       - `Bundle.main` (except allowlisted metadata-only `.infoDictionary` / `.bundleIdentifier`)
+       - `Bundle.main` (except allowlisted metadata-only `.infoDictionary` / `.bundleIdentifier`),
+         including multi-line member access
        - `bundle: Bundle[?] = .main` or `bundle: .main`
-       - `Locale.current` / `Locale.autoupdatingCurrent` / `locale: Locale[?] = .current`
-       - `Locale.preferredLanguages`
-       - `ByteCountFormatter` / `ByteCountFormatter.string(`
+       - `Locale.current` / `Locale.autoupdatingCurrent` / `locale: Locale[?] = .current`,
+         including multi-line member access
+       - `Locale.preferredLanguages` (including multi-line member access)
+       - `ByteCountFormatter` / `ByteCountFormatter.string(` (including multi-line member access)
        - bare `.formatted(...)` without `.locale(`
   2. Non-test iOS Swift sources (`apps/ios/`) and Android Kotlin/Java sources
-     (`apps/android/app/src/main/`) must not contain hardcoded Han characters (`[\\u4e00-\\u9fff]`)
-     outside comments, debug/log calls (`assertionFailure`, `preconditionFailure`, `AppLog.log`,
-     `PLog.*`, `Log.*`), and registered internal non-UI allowlist files.
+     (`apps/android/app/src/main/`) must not contain hardcoded Han characters (`[\u4e00-\u9fff]`)
+     outside comments, code-level debug/log calls (`assertionFailure`, `preconditionFailure`,
+     `AppLog.log`, `PLog.*`, `Log.*`), and registered internal non-UI allowlist files.
   3. English resource files (`values/strings*.xml`, `en.lproj/*.strings(dict)`,
      `assets/i18n/en.json`, `apps/desktop/src/i18n/en.json`) must not contain Han characters or
      full-width CJK punctuation `[「」『』【】（）《》，。、；：！？]`, except `language_zh = "中文"`.
+     `.strings` scanning evaluates every entry on a line and decodes Apple Unicode escapes
+     (`\UXXXX`, `\uXXXX`, `\u{...}`).
 
 Usage:
     python3 tools/check-i18n-leaks.py               # Scan current repository
@@ -63,62 +67,72 @@ RULE2_ALLOWLIST_FILES = frozenset({
 
 RULE1_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (
-        re.compile(r"\bBundle\.main\b(?!\.(?:infoDictionary|bundleIdentifier)\b)"),
+        re.compile(r"\bBundle\s*\.\s*main\b(?!\s*\.\s*(?:infoDictionary|bundleIdentifier)\b)"),
         "Bundle.main bypasses L.currentBundle (use nil/L.currentBundle)",
     ),
     (
-        re.compile(r":\s*Bundle\??\s*=\s*\.main\b"),
+        re.compile(r":\s*Bundle\??\s*=\s*\.\s*main\b"),
         "default parameter `= .main` bypasses L.currentBundle",
     ),
     (
-        re.compile(r"\bbundle\s*:\s*\.main\b"),
+        re.compile(r"\bbundle\s*:\s*\.\s*main\b"),
         "`bundle: .main` bypasses L.currentBundle",
     ),
     (
-        re.compile(r"\bLocale\.(?:current|autoupdatingCurrent)\b"),
+        re.compile(r"\bLocale\s*\.\s*(?:current|autoupdatingCurrent)\b"),
         "Locale.current/autoupdatingCurrent bypasses L.currentLocale",
     ),
     (
-        re.compile(r":\s*Locale\??\s*=\s*\.(?:current|autoupdatingCurrent)\b"),
+        re.compile(r":\s*Locale\??\s*=\s*\.\s*(?:current|autoupdatingCurrent)\b"),
         "Locale default `= .current` bypasses L.currentLocale",
     ),
     (
-        re.compile(r"\blocale\s*:\s*\.(?:current|autoupdatingCurrent)\b"),
+        re.compile(r"\blocale\s*:\s*\.\s*(?:current|autoupdatingCurrent)\b"),
         "`locale: .current` bypasses L.currentLocale",
     ),
     (
-        re.compile(r"\bLocale\.preferredLanguages\b"),
+        re.compile(r"\bLocale\s*\.\s*preferredLanguages\b"),
         "Locale.preferredLanguages bypasses L.currentPreferredLanguages",
     ),
     (
-        re.compile(r"\bByteCountFormatter(?:\.string)?\s*\("),
+        re.compile(r"\bByteCountFormatter(?:\s*\.\s*string)?\s*\("),
         "ByteCountFormatter ignores L.currentLocale (use L.byteCount)",
     ),
 ]
 
-FORMATTED_CALL_RE = re.compile(r"\.formatted\s*\(")
+FORMATTED_CALL_RE = re.compile(r"\.\s*formatted\s*\(")
+LOCALE_BIND_RE = re.compile(r"\.\s*locale\s*\(")
 DEBUG_LOG_CALL_RE = re.compile(
-    r"\b(?:assertionFailure|preconditionFailure|AppLog\.log|PLog\.[diwev]|Log\.[diwev])\s*\("
+    r"\b(?:assertionFailure|preconditionFailure|AppLog\s*\.\s*log|PLog\s*\.\s*[diwev]|Log\s*\.\s*[diwev])\s*\("
 )
-STRINGS_LINE_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
+STRINGS_ENTRY_RE = re.compile(r'"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*;', re.DOTALL)
 
 
-def strip_swift_or_kt_comments(text: str) -> str:
-    """Strip // and nested /* */ comments while preserving string literals and exact line numbers."""
+def lex_strip_comments(text: str, lang: str) -> tuple[str, list[bool]]:
+    """Strip // and nested /* */ comments while preserving string/interpolation state and line numbers.
+
+    Returns `(cleaned_text, code_mask)` where `code_mask[k]` is True iff char `k` is outside
+    string/char literals (including inside Swift `\\#*(...)` and Kotlin `${...}` interpolations).
+    """
     out: list[str] = []
+    mask: list[bool] = []
     i = 0
     n = len(text)
     in_line = False
     in_block = 0
-    # str_state is None or (hashes_count, is_triple)
-    str_state: tuple[int, bool] | None = None
+    # Stack frames: ("code", 0) | ("interp_paren", depth) | ("interp_brace", depth) | ("str", hashes, is_triple)
+    stack: list[tuple[str, int, bool] | tuple[str, int]] = [("code", 0)]
+
+    def emit(s: str, is_code: bool) -> None:
+        out.append(s)
+        mask.extend([is_code] * len(s))
 
     while i < n:
         ch = text[i]
         if in_line:
             if ch == "\n":
                 in_line = False
-                out.append("\n")
+                emit("\n", True)
             i += 1
             continue
 
@@ -131,140 +145,176 @@ def strip_swift_or_kt_comments(text: str) -> str:
                 i += 2
             else:
                 if ch == "\n":
-                    out.append("\n")
+                    emit("\n", True)
                 i += 1
             continue
 
-        if str_state is not None:
-            hashes, is_triple = str_state
-            quote = '"""' if is_triple else '"'
-            end_delim = quote + ("#" * hashes)
+        top = stack[-1]
+        kind = top[0]
+
+        if kind in ("code", "interp_paren", "interp_brace"):
+            if text[i : i + 2] == "//":
+                in_line = True
+                i += 2
+                continue
+            if text[i : i + 2] == "/*":
+                in_block = 1
+                i += 2
+                continue
+
+            if lang == "swift" and ch == "#":
+                j = i
+                while j < n and text[j] == "#":
+                    j += 1
+                hashes = j - i
+                if text[j : j + 3] == '"""':
+                    emit(text[i : j + 3], False)
+                    stack.append(("str", hashes, True))
+                    i = j + 3
+                    continue
+                if j < n and text[j] == '"':
+                    emit(text[i : j + 1], False)
+                    stack.append(("str", hashes, False))
+                    i = j + 1
+                    continue
+
+            if lang in ("swift", "kt") and text[i : i + 3] == '"""':
+                emit('"""', False)
+                stack.append(("str", 0, True))
+                i += 3
+                continue
+
+            if ch == '"':
+                emit('"', False)
+                stack.append(("str", 0, False))
+                i += 1
+                continue
+
+            if lang == "kt" and ch == "'":
+                # Single-quoted char literal in Kotlin (avoid treating '"' as string opener)
+                j = i + 1
+                if j < n and text[j] == "\\":
+                    j += 2
+                elif j < n:
+                    j += 1
+                if j < n and text[j] == "'":
+                    emit(text[i : j + 1], False)
+                    i = j + 1
+                    continue
+
+            if kind == "interp_paren":
+                if ch == "(":
+                    stack[-1] = ("interp_paren", top[1] + 1)
+                elif ch == ")":
+                    depth = top[1] - 1
+                    if depth == 0:
+                        stack.pop()
+                    else:
+                        stack[-1] = ("interp_paren", depth)
+                emit(ch, True)
+                i += 1
+                continue
+
+            if kind == "interp_brace":
+                if ch == "{":
+                    stack[-1] = ("interp_brace", top[1] + 1)
+                elif ch == "}":
+                    depth = top[1] - 1
+                    if depth == 0:
+                        stack.pop()
+                    else:
+                        stack[-1] = ("interp_brace", depth)
+                emit(ch, True)
+                i += 1
+                continue
+
+            emit(ch, True)
+            i += 1
+            continue
+
+        # Inside string literal: ("str", hashes, is_triple)
+        _, hashes, is_triple = top  # type: ignore[misc]
+        end_delim = ('"""' if is_triple else '"') + ("#" * hashes)
+
+        if lang == "swift":
+            interp_prefix = "\\" + ("#" * hashes) + "("
+            if text.startswith(interp_prefix, i):
+                emit(interp_prefix, False)
+                stack.append(("interp_paren", 1))
+                i += len(interp_prefix)
+                continue
             esc_prefix = "\\" + ("#" * hashes)
             if text.startswith(esc_prefix, i) and i + len(esc_prefix) < n:
-                nxt = text[i + len(esc_prefix)]
-                out.append(text[i : i + len(esc_prefix) + 1])
+                emit(text[i : i + len(esc_prefix) + 1], False)
                 i += len(esc_prefix) + 1
-                # Handle string interpolation `\#(...)` safely if needed by letting normal scan resume on close
-                if nxt == "(":
-                    # Interpolation inside string could contain strings/parens; keep simple char scan inside string
-                    pass
                 continue
-            if text.startswith(end_delim, i):
-                out.append(end_delim)
-                i += len(end_delim)
-                str_state = None
+        elif lang == "kt":
+            if text.startswith("${", i):
+                emit("${", False)
+                stack.append(("interp_brace", 1))
+                i += 2
                 continue
-            out.append(ch)
-            i += 1
-            continue
-
-        if text[i : i + 2] == "//":
-            in_line = True
-            i += 2
-            continue
-
-        if text[i : i + 2] == "/*":
-            in_block = 1
-            i += 2
-            continue
-
-        if ch == "#":
-            j = i
-            while j < n and text[j] == "#":
-                j += 1
-            hashes = j - i
-            if text[j : j + 3] == '"""':
-                str_state = (hashes, True)
-                out.append(text[i : j + 3])
-                i = j + 3
+            if not is_triple and ch == "\\" and i + 1 < n:
+                emit(text[i : i + 2], False)
+                i += 2
                 continue
-            if j < n and text[j] == '"':
-                str_state = (hashes, False)
-                out.append(text[i : j + 1])
-                i = j + 1
+        elif lang == "strings":
+            if ch == "\\" and i + 1 < n:
+                emit(text[i : i + 2], False)
+                i += 2
                 continue
 
-        if text[i : i + 3] == '"""':
-            str_state = (0, True)
-            out.append('"""')
-            i += 3
+        if text.startswith(end_delim, i):
+            emit(end_delim, False)
+            stack.pop()
+            i += len(end_delim)
             continue
 
-        if ch == '"':
-            str_state = (0, False)
-            out.append('"')
-            i += 1
-            continue
-
-        out.append(ch)
+        emit(ch, False)
         i += 1
 
-    return "".join(out)
+    return "".join(out), mask
 
 
-def _find_matching_paren(text: str, open_idx: int) -> int | None:
-    """Return index of closing ')' matching text[open_idx] == '(', respecting strings."""
+def _is_code_match(text: str, code_mask: list[bool], start: int, end: int) -> bool:
+    return any(
+        not text[idx].isspace() and code_mask[idx]
+        for idx in range(start, end)
+    ) and all(
+        text[idx].isspace() or code_mask[idx]
+        for idx in range(start, end)
+    )
+
+
+def _find_matching_paren(text: str, open_idx: int, code_mask: list[bool]) -> int | None:
+    """Return index of closing ')' matching text[open_idx] == '(', honoring code_mask."""
     n = len(text)
     depth = 0
     i = open_idx
-    str_state: tuple[int, bool] | None = None
     while i < n:
-        ch = text[i]
-        if str_state is not None:
-            hashes, is_triple = str_state
-            quote = '"""' if is_triple else '"'
-            end_delim = quote + ("#" * hashes)
-            esc_prefix = "\\" + ("#" * hashes)
-            if text.startswith(esc_prefix, i) and i + len(esc_prefix) < n:
-                i += len(esc_prefix) + 1
-                continue
-            if text.startswith(end_delim, i):
-                i += len(end_delim)
-                str_state = None
-                continue
-            i += 1
-            continue
-
-        if ch == "#":
-            j = i
-            while j < n and text[j] == "#":
-                j += 1
-            hashes = j - i
-            if text[j : j + 3] == '"""':
-                str_state = (hashes, True)
-                i = j + 3
-                continue
-            if j < n and text[j] == '"':
-                str_state = (hashes, False)
-                i = j + 1
-                continue
-        elif text[i : i + 3] == '"""':
-            str_state = (0, True)
-            i += 3
-            continue
-        elif ch == '"':
-            str_state = (0, False)
-            i += 1
-            continue
-        elif ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i
+        if code_mask[i]:
+            ch = text[i]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return i
         i += 1
     return None
 
 
-def strip_non_ui_debug_calls(text: str) -> str:
-    """Strip arguments of assertionFailure / preconditionFailure / AppLog / PLog / Log calls, keeping newlines."""
+def strip_non_ui_debug_calls(text: str, code_mask: list[bool]) -> str:
+    """Strip arguments of real code-level assertionFailure / AppLog / PLog / Log calls, keeping newlines."""
     out: list[str] = []
     pos = 0
     for m in DEBUG_LOG_CALL_RE.finditer(text):
         if m.start() < pos:
             continue
+        if not _is_code_match(text, code_mask, m.start(), m.end()):
+            continue
         open_idx = m.end() - 1
-        close_idx = _find_matching_paren(text, open_idx)
+        close_idx = _find_matching_paren(text, open_idx, code_mask)
         if close_idx is None:
             continue
         out.append(text[pos : open_idx + 1])
@@ -273,6 +323,54 @@ def strip_non_ui_debug_calls(text: str) -> str:
         out.append(")")
         pos = close_idx + 1
     out.append(text[pos:])
+    return "".join(out)
+
+
+def decode_apple_strings_escapes(raw: str) -> str:
+    """Decode Apple .strings escape sequences (\\UXXXX, \\uXXXX, \\u{...}, \\\", \\\\, \\n, \\r, \\t)."""
+    out: list[str] = []
+    i = 0
+    n = len(raw)
+    hex_chars = frozenset("0123456789abcdefABCDEF")
+    while i < n:
+        if raw[i] != "\\" or i + 1 >= n:
+            out.append(raw[i])
+            i += 1
+            continue
+        nxt = raw[i + 1]
+        if nxt == "\\":
+            out.append("\\")
+            i += 2
+        elif nxt == '"':
+            out.append('"')
+            i += 2
+        elif nxt == "n":
+            out.append("\n")
+            i += 2
+        elif nxt == "r":
+            out.append("\r")
+            i += 2
+        elif nxt == "t":
+            out.append("\t")
+            i += 2
+        elif nxt in ("U", "u"):
+            if nxt == "u" and i + 2 < n and raw[i + 2] == "{":
+                close = raw.find("}", i + 3)
+                if close != -1 and 1 <= close - (i + 3) <= 6 and all(c in hex_chars for c in raw[i + 3 : close]):
+                    cp = int(raw[i + 3 : close], 16)
+                    if cp <= 0x10FFFF:
+                        out.append(chr(cp))
+                        i = close + 1
+                        continue
+            if i + 6 <= n and all(c in hex_chars for c in raw[i + 2 : i + 6]):
+                out.append(chr(int(raw[i + 2 : i + 6], 16)))
+                i += 6
+                continue
+            out.append(raw[i : i + 2])
+            i += 2
+        else:
+            out.append(raw[i : i + 2])
+            i += 2
     return "".join(out)
 
 
@@ -309,22 +407,32 @@ def scan(root: Path) -> list[str]:
                 continue
             scanned_ios_files += 1
             raw = fp.read_text(encoding="utf-8", errors="replace")
-            cleaned = strip_swift_or_kt_comments(raw)
+            cleaned, code_mask = lex_strip_comments(raw, "swift")
 
-            # Rule 1: bypass checks (only for apps/ios/PPass/**/*.swift and Packages Swift sources)
+            # Rule 1: bypass checks
             if rel_posix not in IOS_RULE1_EXCLUDED_FILES:
                 for pat, msg in RULE1_PATTERNS:
                     for m in pat.finditer(cleaned):
+                        if not _is_code_match(cleaned, code_mask, m.start(), m.end()):
+                            continue
                         ln = _line_number(cleaned, m.start())
-                        errors.append(f"[rule1:ios-locale-bypass] {rel_posix}:{ln}: {msg} (`{m.group(0)}`)")
+                        snippet = re.sub(r"\s+", " ", m.group(0)).strip()
+                        errors.append(f"[rule1:ios-locale-bypass] {rel_posix}:{ln}: {msg} (`{snippet}`)")
 
                 for m in FORMATTED_CALL_RE.finditer(cleaned):
+                    if not _is_code_match(cleaned, code_mask, m.start(), m.end()):
+                        continue
                     open_idx = m.end() - 1
-                    close_idx = _find_matching_paren(cleaned, open_idx)
+                    close_idx = _find_matching_paren(cleaned, open_idx, code_mask)
                     if close_idx is None:
                         continue
                     args = cleaned[open_idx + 1 : close_idx]
-                    if ".locale(" not in args:
+                    args_mask = code_mask[open_idx + 1 : close_idx]
+                    has_locale = any(
+                        _is_code_match(args, args_mask, lm.start(), lm.end())
+                        for lm in LOCALE_BIND_RE.finditer(args)
+                    )
+                    if not has_locale:
                         ln = _line_number(cleaned, m.start())
                         snippet = cleaned[m.start() : min(close_idx + 1, m.start() + 60)].replace("\n", " ")
                         errors.append(
@@ -333,7 +441,7 @@ def scan(root: Path) -> list[str]:
 
             # Rule 2: hardcoded CJK in non-test Swift
             if rel_posix not in RULE2_ALLOWLIST_FILES:
-                no_debug = strip_non_ui_debug_calls(cleaned)
+                no_debug = strip_non_ui_debug_calls(cleaned, code_mask)
                 for ln, line in enumerate(no_debug.splitlines(), 1):
                     if HAN_RE.search(line):
                         errors.append(f"[rule2:hardcoded-cjk] {rel_posix}:{ln}: {line.strip()[:120]}")
@@ -349,8 +457,9 @@ def scan(root: Path) -> list[str]:
                 if rel_posix in RULE2_ALLOWLIST_FILES:
                     continue
                 raw = fp.read_text(encoding="utf-8", errors="replace")
-                cleaned = strip_non_ui_debug_calls(strip_swift_or_kt_comments(raw))
-                for ln, line in enumerate(cleaned.splitlines(), 1):
+                cleaned, code_mask = lex_strip_comments(raw, "kt")
+                no_debug = strip_non_ui_debug_calls(cleaned, code_mask)
+                for ln, line in enumerate(no_debug.splitlines(), 1):
                     if HAN_RE.search(line):
                         errors.append(f"[rule2:hardcoded-cjk] {rel_posix}:{ln}: {line.strip()[:120]}")
 
@@ -379,27 +488,41 @@ def scan(root: Path) -> list[str]:
                                 f"[rule3:en-resource] {rel_posix} [{name}/{q}]: contains CJK or full-width punctuation: {txt!r}"
                             )
 
-    # Rule 3b: iOS en.lproj/*.strings
+    # Rule 3b: iOS en.lproj/*.strings (all entries per line + Unicode escape decoding)
     if ios_en_lproj.is_dir():
         for fp in sorted(ios_en_lproj.glob("*.strings")):
             if not fp.is_file():
                 continue
             scanned_en_resources += 1
             rel_posix = fp.relative_to(root).as_posix()
-            cleaned = strip_swift_or_kt_comments(fp.read_text(encoding="utf-8", errors="replace"))
-            for ln, line in enumerate(cleaned.splitlines(), 1):
-                s = line.strip()
-                if not s:
-                    continue
-                m = STRINGS_LINE_RE.match(s)
-                if m:
-                    key, val = m.group(1), m.group(2)
-                    if key == "language_zh" and val == "中文":
-                        continue
+            cleaned, _ = lex_strip_comments(fp.read_text(encoding="utf-8", errors="replace"), "strings")
+            last_end = 0
+            for m in STRINGS_ENTRY_RE.finditer(cleaned):
+                residual = cleaned[last_end : m.start()]
+                if residual.strip():
+                    decoded_res = decode_apple_strings_escapes(residual)
+                    if EN_BAD_RE.search(decoded_res):
+                        ln = _line_number(cleaned, last_end)
+                        errors.append(
+                            f"[rule3:en-resource] {rel_posix}:{ln}: contains CJK or full-width punctuation: {residual.strip()!r}"
+                        )
+                key = decode_apple_strings_escapes(m.group(1))
+                val = decode_apple_strings_escapes(m.group(2))
+                if not (key == "language_zh" and val == "中文"):
                     if EN_BAD_RE.search(val):
-                        errors.append(f"[rule3:en-resource] {rel_posix}:{ln} [{key}]: contains CJK or full-width punctuation: {val!r}")
-                elif EN_BAD_RE.search(s):
-                    errors.append(f"[rule3:en-resource] {rel_posix}:{ln}: contains CJK or full-width punctuation: {s!r}")
+                        ln = _line_number(cleaned, m.start())
+                        errors.append(
+                            f"[rule3:en-resource] {rel_posix}:{ln} [{key}]: contains CJK or full-width punctuation: {val!r}"
+                        )
+                last_end = m.end()
+            tail = cleaned[last_end:]
+            if tail.strip():
+                decoded_tail = decode_apple_strings_escapes(tail)
+                if EN_BAD_RE.search(decoded_tail):
+                    ln = _line_number(cleaned, last_end)
+                    errors.append(
+                        f"[rule3:en-resource] {rel_posix}:{ln}: contains CJK or full-width punctuation: {tail.strip()!r}"
+                    )
 
         # Rule 3c: iOS en.lproj/*.stringsdict
         for fp in sorted(ios_en_lproj.glob("*.stringsdict")):
@@ -468,8 +591,13 @@ def _build_clean_fixture(root: Path) -> None:
         """// 中文注释可以出现
 /* 块注释里的中文也允许 */
 struct CleanView {
-    let bid = Bundle.main.bundleIdentifier
-    let info = Bundle.main.infoDictionary
+    let bid = Bundle
+        .main
+        .bundleIdentifier
+    let info = Bundle
+        .main
+        .infoDictionary
+    let url = "https://example.com" // 尾随中文注释
     let cal: Calendar = .current
     let tz: TimeZone = .current
     func fmt(_ n: Int) -> String {
@@ -488,7 +616,10 @@ struct CleanView {
         """// 中文注释
 /* 块注释中文 */
 fun clean() {
-    PLog.i("Tag", "日志中文")
+    val u = "https://example.com" // 中文注释
+    val q = '"'
+    Log.i("Tag", "真实日志中文")
+    PLog.i("Tag", "真实日志中文")
 }
 """,
     )
@@ -498,7 +629,7 @@ fun clean() {
     )
     _write(
         root / "apps/ios/PPass/Resources/en.lproj/Localizable.strings",
-        '/* 注释中文 */\n"ok" = "Save";\n"language_zh" = "中文";\n',
+        '/* 注释中文 */\n"ok" = "Save";\n"literal" = "Literal \\\\U4fdd";\n"language_zh" = "中文";\n',
     )
     _write(root / "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"ok" = "More";\n')
     _write(
@@ -521,6 +652,7 @@ def self_test() -> int:
             return 1
 
         mutations: list[tuple[str, str, str, str]] = [
+            # Rule 1 single-line
             ("ios default Bundle = .main", "apps/ios/PPass/Home/CleanView.swift", "func a(bundle: Bundle = .main) {}", "rule1:ios-locale-bypass"),
             ("ios call bundle: .main", "apps/ios/PPass/Home/CleanView.swift", 'let x = L.s("k", bundle: .main)', "rule1:ios-locale-bypass"),
             ("ios Bundle.main.localizedString", "apps/ios/PPass/Home/CleanView.swift", 'let x = Bundle.main.localizedString(forKey: "k", value: nil, table: nil)', "rule1:ios-locale-bypass"),
@@ -530,11 +662,32 @@ def self_test() -> int:
             ("ios ByteCountFormatter.string", "apps/ios/PPass/Home/CleanView.swift", "let s = ByteCountFormatter.string(fromByteCount: 0, countStyle: .file)", "rule1:ios-locale-bypass"),
             ("ios bare .formatted()", "apps/ios/PPass/Home/CleanView.swift", "let s = 42.formatted()", "rule1:ios-locale-bypass"),
             ("ios .formatted(.number) missing locale", "apps/ios/PPass/Home/CleanView.swift", "let s = 42.formatted(.number)", "rule1:ios-locale-bypass"),
+            # Gap 1: Rule 1 multi-line member access
+            ("ios multiline Locale.current", "apps/ios/PPass/Home/CleanView.swift", "let l = Locale\n  .current", "rule1:ios-locale-bypass"),
+            ("ios multiline Bundle.main", "apps/ios/PPass/Home/CleanView.swift", "let b = Bundle\n  .main", "rule1:ios-locale-bypass"),
+            ("ios multiline Locale.preferredLanguages", "apps/ios/PPass/Home/CleanView.swift", "let langs = Locale\n  .preferredLanguages", "rule1:ios-locale-bypass"),
+            ("ios multiline ByteCountFormatter.string", "apps/ios/PPass/Home/CleanView.swift", "let s = ByteCountFormatter\n  .string(fromByteCount: 0, countStyle: .file)", "rule1:ios-locale-bypass"),
+            ("ios multiline .formatted()", "apps/ios/PPass/Home/CleanView.swift", "let s = 42\n  .formatted()", "rule1:ios-locale-bypass"),
+            # Rule 2 basic
             ("ios hardcoded CJK in PPass", "apps/ios/PPass/Home/CleanView.swift", 'let title = "保存"', "rule2:hardcoded-cjk"),
             ("ios hardcoded CJK in PPassCore", "apps/ios/Packages/PPassCore/Sources/PPassCore/Storage/Foo.swift", 'let title = "出错"', "rule2:hardcoded-cjk"),
             ("android hardcoded CJK", "apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/CleanScreen.kt", 'val desc = "更多操作"', "rule2:hardcoded-cjk"),
+            # Gap 2: String interpolation with nested quotes & //
+            ("ios Swift string interpolation nested URL", "apps/ios/PPass/Home/CleanView.swift", 'let t = Text("\\(String("https://example.com")) 保存")', "rule2:hardcoded-cjk"),
+            ("ios Swift raw string interpolation nested URL", "apps/ios/PPass/Home/CleanView.swift", 'let t = #"\\#(String("https://example.com")) 保存"#', "rule2:hardcoded-cjk"),
+            ("android Kotlin string interpolation nested URL", "apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/CleanScreen.kt", 'val t = "${foo("https://example.com")} 保存" // 注释', "rule2:hardcoded-cjk"),
+            # Gap 3: Pseudo-log calls inside string literals must NOT be exempted
+            ("ios string literal containing Log.i", "apps/ios/PPass/Home/CleanView.swift", 'let t = Text("Log.i(保存)")', "rule2:hardcoded-cjk"),
+            ("ios string literal containing AppLog.log", "apps/ios/PPass/Home/CleanView.swift", 'let t = Text("AppLog.log(保存)")', "rule2:hardcoded-cjk"),
+            ("android string literal containing Log.i", "apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/CleanScreen.kt", 'val t = "Log.i(保存)"', "rule2:hardcoded-cjk"),
+            ("android string literal containing PLog.e", "apps/android/app/src/main/java/com/hawkeyexb/ppass/ui/CleanScreen.kt", 'val t = "PLog.e(中文)"', "rule2:hardcoded-cjk"),
+            # Rule 3 basic + Gap 4: multi-entry same line & Unicode escapes
             ("android values/strings.xml CJK", "apps/android/app/src/main/res/values/strings.xml", '<resources><string name="bad">保存</string></resources>', "rule3:en-resource"),
             ("ios en.lproj IOS.strings full-width punct", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"bad" = "Save 「now」";\n', "rule3:en-resource"),
+            ("ios en.lproj same-line second entry CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"ok" = "Save"; "bad" = "保存";\n', "rule3:en-resource"),
+            ("ios en.lproj Apple \\U escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"bad" = "\\U4fdd\\U5b58";\n', "rule3:en-resource"),
+            ("ios en.lproj lowercase \\u escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"bad" = "\\u4fdd\\u5b58";\n', "rule3:en-resource"),
+            ("ios en.lproj \\U escape full-width punct", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"bad" = "Save\\U300cnow\\U300d";\n', "rule3:en-resource"),
             (
                 "ios en.lproj stringsdict full-width comma",
                 "apps/ios/PPass/Resources/en.lproj/Localizable.stringsdict",
