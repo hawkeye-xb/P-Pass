@@ -98,7 +98,8 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
                     isMine: (r.srcDevice?.isEmpty == false) ? (r.srcDevice == me) : nil,
                     durationMs: r.durationMs,
                     thumbhash: r.thumbhash,
-                    srcDevice: r.srcDevice
+                    srcDevice: r.srcDevice,
+                    mediaType: r.mediaType
                 )
             }
         } catch {
@@ -119,6 +120,14 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
 
     func hasLocalOriginal(hash: String) -> Bool {
         localOriginals?.hasIndexedEntry(hash: hash) ?? false
+    }
+
+    func localStorageKind(hash: String) -> LocalAssetStorageKind {
+        localOriginals?.localStorageKind(hash: hash) ?? .computerOnly
+    }
+
+    func localAssetMetadata(hash: String) -> LocalAssetMetadata {
+        localOriginals?.assetMetadata(hash: hash) ?? .none
     }
 
     func localNodeId() -> String? {
@@ -189,7 +198,8 @@ final class LiveTimeline: TimelineSource, @unchecked Sendable {
             thumbhash: meta.thumbhash,
             srcDevice: meta.srcDevice,
             sourceCount: meta.sourceCount.map(Int.init),
-            motionClip: motionClip
+            motionClip: motionClip,
+            mediaType: meta.mediaType
         )
     }
 

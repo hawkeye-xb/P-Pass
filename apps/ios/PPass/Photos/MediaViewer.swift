@@ -25,7 +25,6 @@ struct MediaViewer: View {
     @StateObject private var state: ViewerState
     @StateObject private var removal = DeviceRemovalController()
     @State private var localProjection: SafeCleanupProjection
-    @State private var toast: String?
     @State private var share: URL?
     @State private var dragY: CGFloat = 0
     @State private var busy = false
@@ -33,7 +32,10 @@ struct MediaViewer: View {
     @State private var sharedFile: URL?
     @State private var shareLease: OriginalAssetLease?
     @State private var pageStates: [String: PageAssetState] = [:]
-    @State private var pendingRemovalHash: String?
+    @State private var localSourceRevision: UInt64 = 0
+    @State private var pendingRemovalToken: ViewerRemovalToken?
+    @State private var showPhotoDetails = false
+    @State private var detailMetadata: LocalAssetMetadata = .none
 
     init(
         session: ViewerSession,
@@ -103,8 +105,122 @@ struct MediaViewer: View {
         localProjection.eligibility(forHash: current.id)
     }
 
+    static func resolvedStorageKind(
+        pageState: PageAssetState,
+        timeline: TimelineSource,
+        hash: String
+    ) -> LocalAssetStorageKind {
+        ViewerPresentationProjection.resolveLocalStorageKind(
+            pageState: pageState,
+            indexedStorageKind: timeline.localStorageKind(hash: hash)
+        )
+    }
+
+    static func resolvedDetailMetadata(
+        timeline: TimelineSource,
+        hash: String
+    ) -> LocalAssetMetadata {
+        timeline.localAssetMetadata(hash: hash)
+    }
+
+    static func postRemovalPageState(
+        for item: TimelineItem,
+        existing: PageAssetState?,
+        originals: (any OriginalAssetCoordinating)?,
+        timeline: TimelineSource
+    ) -> PageAssetState {
+        let storageKind = timeline.localStorageKind(hash: item.id)
+        let stillInGallery = storageKind == .systemGallery
+        if let originals {
+            let fresh = originals.initialState(for: item)
+            if fresh.isShowingOriginal || fresh.inSystemGallery {
+                return fresh
+            }
+        }
+        if let existing {
+            switch existing.displaySource {
+            case .original(.localLibrary):
+                switch storageKind {
+                case .authorizedFolder:
+                    return PageAssetState(
+                        hash: existing.hash,
+                        inSystemGallery: false,
+                        displaySource: .original(.localFolder),
+                        loadPhase: .ready(.localFolder),
+                        localFileURL: nil,
+                        declaredBytes: existing.declaredBytes,
+                        isVideo: existing.isVideo
+                    )
+                case .systemGallery:
+                    return existing
+                case .computerOnly:
+                    return PageAssetState(
+                        hash: existing.hash,
+                        inSystemGallery: false,
+                        displaySource: .preview1440,
+                        loadPhase: .idle,
+                        localFileURL: nil,
+                        declaredBytes: existing.declaredBytes,
+                        isVideo: existing.isVideo
+                    )
+                }
+            case .original(.localFolder), .original(.cacheBucket4), .original(.sessionBypass), .preview1440:
+                return PageAssetState(
+                    hash: existing.hash,
+                    inSystemGallery: stillInGallery,
+                    displaySource: existing.displaySource,
+                    loadPhase: existing.loadPhase,
+                    localFileURL: existing.localFileURL,
+                    declaredBytes: existing.declaredBytes,
+                    isVideo: existing.isVideo
+                )
+            }
+        }
+        switch storageKind {
+        case .systemGallery:
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: true,
+                displaySource: .original(.localLibrary),
+                loadPhase: .ready(.localLibrary),
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        case .authorizedFolder:
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: false,
+                displaySource: .original(.localFolder),
+                loadPhase: .ready(.localFolder),
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        case .computerOnly:
+            return PageAssetState(
+                hash: item.id,
+                inSystemGallery: false,
+                displaySource: .preview1440,
+                loadPhase: .idle,
+                localFileURL: nil,
+                declaredBytes: item.bytes,
+                isVideo: item.isVideo
+            )
+        }
+    }
+
+    private var currentStorageKind: LocalAssetStorageKind {
+        _ = localSourceRevision
+        return Self.resolvedStorageKind(
+            pageState: currentPageState,
+            timeline: timeline,
+            hash: current.id
+        )
+    }
+
     private var currentOnLocalDevice: Bool {
-        currentPageState.inSystemGallery || currentEligibility.isEligible
+        currentStorageKind != .computerOnly
     }
 
     var body: some View {
@@ -135,10 +251,10 @@ struct MediaViewer: View {
         .statusBarHidden(!showTopChrome)
         .preferredColorScheme(.dark)
         .tint(PPColor.paper)
-        .ppToast($toast)
+        .ppToast($state.toast, bottomPadding: 108)
         .onChange(of: removal.toast) { nextToast in
             if let nextToast {
-                toast = nextToast
+                state.toast = nextToast
                 removal.toast = nil
             }
         }
@@ -151,6 +267,20 @@ struct MediaViewer: View {
             if let sharedFile { LiveTimeline.discardShared(sharedFile) }
             sharedFile = nil
         }) { url in ShareSheet(items: [url]) }
+        .sheet(isPresented: $showPhotoDetails) {
+            ViewerPhotoDetailSheet(
+                snapshot: ViewerPhotoDetailProjection.snapshot(
+                    item: current,
+                    onLocalDevice: currentOnLocalDevice,
+                    releasableBytes: currentEligibility.releasableBytes,
+                    pageState: currentPageState,
+                    eligibility: currentEligibility,
+                    localMetadata: detailMetadata
+                )
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .ppDeviceRemovalAlerts(
             controller: removal,
             service: safeCleanup,
@@ -181,7 +311,8 @@ struct MediaViewer: View {
     private var topOverlayBar: some View {
         let primaryAction = ViewerPresentationProjection.primaryMenuAction(
             onLocalDevice: currentOnLocalDevice,
-            eligibility: currentEligibility
+            eligibility: currentEligibility,
+            storageKind: currentStorageKind
         )
         let actionsDisabled = busy || removal.isBusy
         return HStack(spacing: 10) {
@@ -242,15 +373,7 @@ struct MediaViewer: View {
                 case .removeFromPhone(let releasableBytes):
                     if safeCleanup != nil {
                         Button(role: .destructive) {
-                            let targetHash = current.id
-                            if removal.requestSingleRemoval(
-                                hash: targetHash,
-                                projection: localProjection,
-                                isOnline: isOnline,
-                                requireWrite: requireWriteOrPresentBuyout
-                            ) {
-                                pendingRemovalHash = targetHash
-                            }
+                            triggerRemoveCurrentFromPhone()
                         } label: {
                             Label(
                                 ViewerPresentationProjection.removeActionLabel(releasableBytes: releasableBytes),
@@ -288,42 +411,94 @@ struct MediaViewer: View {
             hasOriginalsCoordinator: originals != nil,
             pageState: currentPageState,
             isOnline: isOnline,
+            hasSafeCleanup: safeCleanup != nil,
+            eligibility: currentEligibility,
+            storageKind: currentStorageKind,
+            actionsDisabled: busy || removal.isBusy,
+            onShowInfo: {
+                detailMetadata = Self.resolvedDetailMetadata(timeline: timeline, hash: current.id)
+                showPhotoDetails = true
+            },
+            onRequestRemove: {
+                triggerRemoveCurrentFromPhone()
+            },
             onRequestOriginal: {
                 state.requestActiveOriginal?(isOnline)
             }
         )
     }
 
+    @discardableResult
+    @MainActor
+    static func handleRemoveFromPhoneRequest(
+        hash: String,
+        isBusy: Bool,
+        isOnline: Bool,
+        projection: SafeCleanupProjection,
+        removal: DeviceRemovalController,
+        state: ViewerState,
+        requireWrite: () -> Bool
+    ) -> ViewerRemovalToken? {
+        guard !isBusy, !removal.isBusy else { return nil }
+        guard isOnline else {
+            state.toast = L.s("viewer_original_computer_offline")
+            Haptics.failure()
+            return nil
+        }
+        let token = state.beginRemovalToken(assetId: hash)
+        guard removal.requestSingleRemoval(
+            hash: hash,
+            projection: projection,
+            isOnline: isOnline,
+            requireWrite: requireWrite
+        ) else {
+            return nil
+        }
+        return token
+    }
+
+    private func triggerRemoveCurrentFromPhone() {
+        if let token = Self.handleRemoveFromPhoneRequest(
+            hash: current.id,
+            isBusy: busy,
+            isOnline: isOnline,
+            projection: localProjection,
+            removal: removal,
+            state: state,
+            requireWrite: requireWriteOrPresentBuyout
+        ) {
+            pendingRemovalToken = token
+        }
+    }
+
     private func handleRemovedFromPhone(removedIds: Set<String>) {
-        let targetHash = pendingRemovalHash ?? current.id
-        pendingRemovalHash = nil
+        let token = pendingRemovalToken ?? state.beginRemovalToken(assetId: current.id)
+        let targetHash = token.assetId
+        pendingRemovalToken = nil
         if !removedIds.isEmpty {
             localProjection = localProjection.removing(localIdentifiers: removedIds)
         }
+        onRemovedFromPhone(removedIds)
         let targetItem = session.items.first(where: { $0.id == targetHash }) ?? current
-        if let existing = pageStates[targetHash] {
-            pageStates[targetHash] = PageAssetState(
-                hash: existing.hash,
-                inSystemGallery: false,
-                displaySource: existing.displaySource == .original(.localLibrary) ? .preview1440 : existing.displaySource,
-                loadPhase: existing.displaySource == .original(.localLibrary) ? .idle : existing.loadPhase,
-                localFileURL: existing.displaySource == .original(.localLibrary) ? nil : existing.localFileURL,
-                declaredBytes: existing.declaredBytes,
-                isVideo: existing.isVideo
-            )
-        } else {
-            pageStates[targetHash] = PageAssetState(
-                hash: targetHash,
-                inSystemGallery: false,
-                displaySource: .preview1440,
-                loadPhase: .idle,
-                localFileURL: nil,
-                declaredBytes: targetItem.bytes,
-                isVideo: targetItem.isVideo
+        pageStates[targetHash] = Self.postRemovalPageState(
+            for: targetItem,
+            existing: pageStates[targetHash],
+            originals: originals,
+            timeline: timeline
+        )
+        if targetHash.caseInsensitiveCompare(current.id) == .orderedSame {
+            detailMetadata = Self.resolvedDetailMetadata(timeline: timeline, hash: current.id)
+        }
+        if !removedIds.isEmpty {
+            localSourceRevision &+= 1
+        }
+        Haptics.success()
+        if !removedIds.isEmpty {
+            _ = state.completeRemovalAndAdvance(
+                token: token,
+                itemIds: session.items.map(\.id)
             )
         }
-        onRemovedFromPhone(removedIds)
-        Haptics.success()
     }
 
     private var pager: some View {
@@ -341,7 +516,7 @@ struct MediaViewer: View {
                         pageStates[updated.hash] = updated
                     },
                     onShowToast: { msg in
-                        toast = msg
+                        state.toast = msg
                     },
                     onShareOriginal: {
                         work?.cancel()
@@ -378,24 +553,24 @@ struct MediaViewer: View {
                 let outcome = try await originals.saveToGallery(item: item, isOnline: isOnline, progress: { _ in })
                 switch outcome {
                 case .alreadyExists:
-                    toast = L.s("already_in_gallery")
+                    state.toast = L.s("already_in_gallery")
                 case .saved:
-                    toast = L.s("saved_to_gallery")
+                    state.toast = L.s("saved_to_gallery")
                     Haptics.success()
                 case .savedPendingIndex:
                     AppLog.log("viewer save: PhotoKit asset created, local index pending retry")
-                    toast = L.s("saved_to_gallery")
+                    state.toast = L.s("saved_to_gallery")
                     Haptics.success()
                 }
                 await handleSavedToGallery(item: item)
             } catch let failure as OriginalAssetFailure {
                 AppLog.log("viewer save: coordinator failed: \(failure)")
-                toast = failure.userMessage(forSave: true)
+                state.toast = failure.userMessage(forSave: true)
                 Haptics.failure()
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
                 AppLog.log("viewer save: coordinator failed: \(error)")
-                toast = L.s("share_download_failed")
+                state.toast = L.s("share_download_failed")
                 Haptics.failure()
             }
             return
@@ -404,7 +579,7 @@ struct MediaViewer: View {
         do { url = try await timeline.original(item, progress: { _ in }) } catch {
             if error is CancellationError || Task.isCancelled { return }
             AppLog.log("viewer save: original failed: \(error)")
-            toast = L.s("share_download_failed")
+            state.toast = L.s("share_download_failed")
             Haptics.failure()
             return
         }
@@ -419,24 +594,25 @@ struct MediaViewer: View {
             }
             switch outcome {
             case .alreadyExists:
-                toast = L.s("already_in_gallery")
+                state.toast = L.s("already_in_gallery")
             case .saved:
-                toast = L.s("saved_to_gallery")
+                state.toast = L.s("saved_to_gallery")
                 Haptics.success()
             case .savedPendingIndex:
                 AppLog.log("viewer save: PhotoKit asset created, local index pending retry")
-                toast = L.s("saved_to_gallery")
+                state.toast = L.s("saved_to_gallery")
                 Haptics.success()
             }
             await handleSavedToGallery(item: item)
         } catch {
             AppLog.log("viewer save: media library failed: \(error)")
-            toast = L.s("share_download_failed")
+            state.toast = L.s("share_download_failed")
             Haptics.failure()
         }
     }
 
     private func handleSavedToGallery(item: TimelineItem) async {
+        localSourceRevision &+= 1
         if let refreshed = await Self.refreshProjectionAfterSave(safeCleanup: safeCleanup) {
             localProjection = refreshed
         }
@@ -473,12 +649,12 @@ struct MediaViewer: View {
                 share = lease.fileURL
             } catch let failure as OriginalAssetFailure {
                 AppLog.log("viewer share: coordinator failed: \(failure)")
-                toast = failure.userMessage(forSave: false)
+                state.toast = failure.userMessage(forSave: false)
                 Haptics.failure()
             } catch {
                 if error is CancellationError || Task.isCancelled { return }
                 AppLog.log("viewer share: coordinator failed: \(error)")
-                toast = L.s("share_download_failed")
+                state.toast = L.s("share_download_failed")
                 Haptics.failure()
             }
             return
@@ -491,7 +667,7 @@ struct MediaViewer: View {
         } catch {
             if error is CancellationError || Task.isCancelled { return }
             AppLog.log("viewer share: original failed: \(error)")
-            toast = L.s("share_download_failed")
+            state.toast = L.s("share_download_failed")
             Haptics.failure()
         }
     }
@@ -1016,15 +1192,25 @@ final class ViewerPageAssetModel: ObservableObject {
 
     private let item: TimelineItem
     private let originals: (any OriginalAssetCoordinating)?
+    private let decodeImage: @Sendable (URL, Int) -> UIImage?
     private var observerToken: UUID?
     private var activeLease: OriginalAssetLease?
     private var loadTask: Task<Void, Never>?
+    private var loadGeneration: UInt64 = 0
+    private var activeRequestGeneration: UInt64?
     private var isActive = false
     private var lastDisplayMaxPx = 2560
 
-    init(item: TimelineItem, originals: (any OriginalAssetCoordinating)?) {
+    init(
+        item: TimelineItem,
+        originals: (any OriginalAssetCoordinating)?,
+        decodeImage: @escaping @Sendable (URL, Int) -> UIImage? = { url, maxPixelSize in
+            OriginalImageDecoder.decodeForDisplay(url: url, maxPixelSize: maxPixelSize)
+        }
+    ) {
         self.item = item
         self.originals = originals
+        self.decodeImage = decodeImage
         self.state = originals?.initialState(for: item) ?? PageAssetState(
             hash: item.id,
             inSystemGallery: false,
@@ -1060,6 +1246,8 @@ final class ViewerPageAssetModel: ObservableObject {
 
     func deactivate() {
         isActive = false
+        loadGeneration &+= 1
+        activeRequestGeneration = nil
         loadTask?.cancel()
         loadTask = nil
         hdImage = nil
@@ -1067,16 +1255,39 @@ final class ViewerPageAssetModel: ObservableObject {
         activeLease = nil
     }
 
-    func requestViewOriginal(isOnline: Bool, maxDisplayPixelSize: Int = 2560) async {
+    /// 取消正在进行的按需原图加载并恢复到可再次点按下载态（不影响已就绪原图展示）。
+    func cancelViewOriginal() {
+        loadGeneration &+= 1
+        activeRequestGeneration = nil
+        loadTask?.cancel()
+        loadTask = nil
+        lastError = nil
+        guard !state.isShowingOriginal else { return }
+        state = PageAssetState(
+            hash: item.id,
+            inSystemGallery: state.inSystemGallery,
+            displaySource: .preview1440,
+            loadPhase: .idle,
+            localFileURL: nil,
+            declaredBytes: item.bytes,
+            isVideo: false
+        )
+    }
+
+    @discardableResult
+    func requestViewOriginal(isOnline: Bool, maxDisplayPixelSize: Int = 2560) async -> Bool {
         lastDisplayMaxPx = maxDisplayPixelSize
         lastError = nil
-        guard let originals, !item.isVideo else { return }
+        guard let originals, !item.isVideo else { return false }
         if !isOnline && !state.isShowingOriginal {
             let msg = OriginalAssetFailure.computerOffline.userMessage(forSave: false)
             lastError = msg
-            return
+            return true
         }
         loadTask?.cancel()
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        activeRequestGeneration = generation
         state = PageAssetState(
             hash: state.hash,
             inSystemGallery: state.inSystemGallery,
@@ -1089,10 +1300,18 @@ final class ViewerPageAssetModel: ObservableObject {
         let targetHash = item.id.lowercased()
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.loadGeneration == generation {
+                    self.loadTask = nil
+                }
+                if self.activeRequestGeneration == generation {
+                    self.activeRequestGeneration = nil
+                }
+            }
             do {
                 let lease = try await originals.viewOriginal(for: item, isOnline: isOnline) { [weak self] progress in
                     Task { @MainActor [weak self] in
-                        guard let self, self.isActive else { return }
+                        guard let self, self.isActive, self.loadGeneration == generation else { return }
                         if case .loading = self.state.loadPhase {
                             self.state = PageAssetState(
                                 hash: self.state.hash,
@@ -1106,16 +1325,39 @@ final class ViewerPageAssetModel: ObservableObject {
                         }
                     }
                 }
-                guard !Task.isCancelled, self.isActive else {
+                guard !Task.isCancelled, self.isActive, self.loadGeneration == generation else {
                     lease.release()
                     return
                 }
-                self.replaceLease(lease)
+                let decoder = self.decodeImage
+                let fileURL = lease.fileURL
                 let decoded = await Task.detached(priority: .userInitiated) {
-                    OriginalImageDecoder.decodeForDisplay(url: lease.fileURL, maxPixelSize: maxDisplayPixelSize)
+                    decoder(fileURL, maxDisplayPixelSize)
                 }.value
-                guard !Task.isCancelled, self.isActive else { return }
-                let nextState = PageAssetState(
+                guard !Task.isCancelled, self.isActive, self.loadGeneration == generation else {
+                    lease.release()
+                    return
+                }
+                guard let decoded else {
+                    lease.release()
+                    self.replaceLease(nil)
+                    originals.discardCachedOriginal(for: lease)
+                    self.hdImage = nil
+                    self.lastError = OriginalAssetFailure.invalidContent.userMessage(forSave: false)
+                    self.state = PageAssetState(
+                        hash: self.item.id,
+                        inSystemGallery: self.state.inSystemGallery,
+                        displaySource: .preview1440,
+                        loadPhase: .failed(.invalidContent),
+                        localFileURL: nil,
+                        declaredBytes: self.item.bytes,
+                        isVideo: false
+                    )
+                    return
+                }
+                self.replaceLease(lease)
+                self.hdImage = decoded
+                self.state = PageAssetState(
                     hash: self.item.id,
                     inSystemGallery: self.state.inSystemGallery || lease.origin == .localLibrary,
                     displaySource: .original(lease.origin),
@@ -1124,15 +1366,21 @@ final class ViewerPageAssetModel: ObservableObject {
                     declaredBytes: self.item.bytes,
                     isVideo: false
                 )
-                self.state = nextState
-                if let decoded {
-                    self.hdImage = decoded
-                }
             } catch is CancellationError {
-                guard self.isActive else { return }
-                await self.refreshFromCoordinator(maxDisplayPixelSize: maxDisplayPixelSize)
+                guard self.isActive, self.loadGeneration == generation else { return }
+                if !self.state.isShowingOriginal {
+                    self.state = PageAssetState(
+                        hash: self.item.id,
+                        inSystemGallery: self.state.inSystemGallery,
+                        displaySource: .preview1440,
+                        loadPhase: .idle,
+                        localFileURL: nil,
+                        declaredBytes: self.item.bytes,
+                        isVideo: false
+                    )
+                }
             } catch let failure as OriginalAssetFailure {
-                guard self.isActive else { return }
+                guard self.isActive, self.loadGeneration == generation else { return }
                 self.lastError = failure.userMessage(forSave: false)
                 self.state = PageAssetState(
                     hash: targetHash,
@@ -1144,7 +1392,7 @@ final class ViewerPageAssetModel: ObservableObject {
                     isVideo: false
                 )
             } catch {
-                guard self.isActive else { return }
+                guard self.isActive, self.loadGeneration == generation else { return }
                 self.lastError = OriginalAssetFailure.originalUnavailable.userMessage(forSave: false)
                 self.state = PageAssetState(
                     hash: targetHash,
@@ -1159,9 +1407,44 @@ final class ViewerPageAssetModel: ObservableObject {
         }
         loadTask = task
         await task.value
+        return loadGeneration == generation
     }
 
-    private func handleObservedChange() async {
+    @discardableResult
+    static func handleOriginalButtonTap(
+        assetModel: ViewerPageAssetModel,
+        isOnline currentOnline: Bool,
+        maxDisplayPixelSize: Int = 2560,
+        onShowToast: @escaping @MainActor (String) -> Void
+    ) -> Task<Void, Never>? {
+        if assetModel.state.isLoadingOriginal {
+            assetModel.cancelViewOriginal()
+            return nil
+        }
+        guard currentOnline || assetModel.state.isShowingOriginal else {
+            onShowToast(L.s("viewer_original_computer_offline"))
+            Haptics.failure()
+            return nil
+        }
+        let wasShowingOriginal = assetModel.state.isShowingOriginal
+        return Task { @MainActor in
+            let settled = await assetModel.requestViewOriginal(
+                isOnline: currentOnline,
+                maxDisplayPixelSize: maxDisplayPixelSize
+            )
+            guard settled else { return }
+            if let err = assetModel.lastError {
+                onShowToast(err)
+                Haptics.failure()
+            } else if !wasShowingOriginal && assetModel.state.isShowingOriginal {
+                onShowToast(L.s("ios_viewer_original_loaded_toast"))
+                Haptics.success()
+            }
+        }
+    }
+
+    func handleObservedChange() async {
+        guard activeRequestGeneration == nil else { return }
         guard isActive else {
             if let originals {
                 state = originals.initialState(for: item)
@@ -1172,21 +1455,47 @@ final class ViewerPageAssetModel: ObservableObject {
     }
 
     private func refreshFromCoordinator(maxDisplayPixelSize: Int) async {
-        guard let originals else { return }
+        guard let originals, activeRequestGeneration == nil else { return }
+        let generation = loadGeneration
         let (preparedState, newLease) = await originals.preparePage(for: item)
-        guard isActive, !Task.isCancelled else {
+        guard isActive, !Task.isCancelled, loadGeneration == generation, activeRequestGeneration == nil else {
             newLease?.release()
             return
         }
-        replaceLease(newLease)
-        state = preparedState
         if let fileURL = preparedState.localFileURL {
+            let decoder = self.decodeImage
             let decoded = await Task.detached(priority: .userInitiated) {
-                OriginalImageDecoder.decodeForDisplay(url: fileURL, maxPixelSize: maxDisplayPixelSize)
+                decoder(fileURL, maxDisplayPixelSize)
             }.value
-            guard isActive, !Task.isCancelled else { return }
+            guard isActive, !Task.isCancelled, loadGeneration == generation, activeRequestGeneration == nil else {
+                newLease?.release()
+                return
+            }
+            guard let decoded else {
+                newLease?.release()
+                replaceLease(nil)
+                if let newLease {
+                    originals.discardCachedOriginal(for: newLease)
+                }
+                hdImage = nil
+                lastError = OriginalAssetFailure.invalidContent.userMessage(forSave: false)
+                state = PageAssetState(
+                    hash: item.id,
+                    inSystemGallery: preparedState.inSystemGallery,
+                    displaySource: .preview1440,
+                    loadPhase: .failed(.invalidContent),
+                    localFileURL: nil,
+                    declaredBytes: item.bytes,
+                    isVideo: false
+                )
+                return
+            }
+            replaceLease(newLease)
+            state = preparedState
             hdImage = decoded
         } else {
+            replaceLease(newLease)
+            state = preparedState
             hdImage = nil
         }
     }
@@ -1248,81 +1557,6 @@ struct ViewerTopLiveBadge: View {
         .buttonStyle(.plain)
         .accessibilityLabel(L.s(isActive ? "ios_live_photo_stop" : "ios_live_photo_play"))
         .accessibilityIdentifier("viewerTopLiveBadge")
-    }
-}
-
-/// `#2369` / `#2370` 底部 1 行极轻半透明信息条：直接展示占用状态 + 去重单一来源 + 轻小分辨率，
-/// 仅在纯远端 1440 预览态于同行右侧展示紧凑轻量「原图」入口（命中原图后自动隐藏）。
-struct ViewerBottomInfoBar: View {
-    static let contentRowHeight: CGFloat = 36
-    static let verticalPadding: CGFloat = 6
-    static let barHeight: CGFloat = contentRowHeight + verticalPadding * 2
-    static let originalButtonHeight: CGFloat = 28
-
-    let item: TimelineItem
-    let onLocalDevice: Bool
-    let releasableBytes: Int64
-    let hasOriginalsCoordinator: Bool
-    let pageState: PageAssetState
-    let isOnline: Bool
-    let onRequestOriginal: () -> Void
-
-    var body: some View {
-        let infoLine = ViewerPresentationProjection.bottomInfoText(
-            item: item,
-            onLocalDevice: onLocalDevice,
-            releasableBytes: releasableBytes
-        )
-        let showsOriginal = ViewerPresentationProjection.showsCompactOriginalButton(
-            hasOriginalsCoordinator: hasOriginalsCoordinator,
-            pageState: pageState
-        )
-        HStack(spacing: 10) {
-            Text(infoLine)
-                .font(PPFont.caption)
-                .foregroundStyle(PPColor.paperDim)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .accessibilityIdentifier("viewerBottomInfoText")
-
-            if showsOriginal {
-                Button(action: onRequestOriginal) {
-                    HStack(spacing: 4) {
-                        if pageState.isLoadingOriginal {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .tint(PPColor.paper)
-                        }
-                        Text(L.s("viewer_original_compact"))
-                            .font(PPFont.captionBold)
-                    }
-                    .foregroundStyle(PPColor.paper)
-                    .padding(.horizontal, 10)
-                    .frame(height: Self.originalButtonHeight)
-                    .background(
-                        PPColor.paper.opacity(isOnline || pageState.isLoadingOriginal ? 0.18 : 0.10),
-                        in: Capsule()
-                    )
-                    .overlay(
-                        Capsule().stroke(PPColor.paper.opacity(0.28), lineWidth: 1)
-                    )
-                    .opacity(isOnline || pageState.isLoadingOriginal ? 1.0 : 0.65)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .transition(.opacity)
-                .accessibilityLabel(pageState.viewOriginalButtonLabel)
-                .accessibilityIdentifier("viewerCompactOriginalButton")
-            }
-        }
-        .frame(height: Self.contentRowHeight)
-        .animation(.easeInOut(duration: 0.18), value: showsOriginal)
-        .padding(.horizontal, PPUI.Layout.photosGutter)
-        .padding(.vertical, Self.verticalPadding)
-        .background(PPColor.surfaceDark.opacity(0.68).ignoresSafeArea(edges: .bottom))
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("viewerBottomInfoBar")
     }
 }
 
@@ -1622,19 +1856,12 @@ private struct ViewerPage: View {
     }
 
     private func triggerViewOriginal(isOnline currentOnline: Bool) {
-        if !currentOnline && !assetModel.state.isLoadingOriginal {
-            onShowToast(L.s("viewer_original_computer_offline"))
-            Haptics.failure()
-            return
-        }
-        guard !assetModel.state.isLoadingOriginal else { return }
-        Task {
-            await assetModel.requestViewOriginal(isOnline: currentOnline, maxDisplayPixelSize: maxDisplayPixelSize)
-            if let err = assetModel.lastError {
-                onShowToast(err)
-                Haptics.failure()
-            }
-        }
+        _ = ViewerPageAssetModel.handleOriginalButtonTap(
+            assetModel: assetModel,
+            isOnline: currentOnline,
+            maxDisplayPixelSize: maxDisplayPixelSize,
+            onShowToast: onShowToast
+        )
     }
 
     @ViewBuilder private var videoBody: some View {
@@ -1698,8 +1925,8 @@ struct VideoCover: View {
     let onPlay: () -> Void
     var onBackgroundTap: () -> Void = {}
 
-    static func playLabel(bytes: Int64?) -> String {
-        L.f("video_play_size", L.byteCount(max(bytes ?? 0, 0)))
+    static func playLabel(bytes: Int64?, locale: Locale = L.currentLocale) -> String {
+        L.f("video_play_size", L.byteCount(max(bytes ?? 0, 0), locale: locale))
     }
 
     var body: some View {
@@ -2751,19 +2978,42 @@ struct ZoomableImage: UIViewRepresentable {
     }
 }
 
+struct ViewerAutoAdvanceTarget: Equatable {
+    let targetIndex: Int
+    let navigationDirection: Int
+}
+
+struct ViewerRemovalToken: Equatable {
+    let assetId: String
+    let startIndex: Int
+    let navigationGeneration: UInt64
+}
+
+struct ViewerPendingAutoAdvance: Equatable {
+    let token: ViewerRemovalToken
+    let itemIds: [String]
+}
+
 final class ViewerState: ObservableObject {
     @Published var index: Int
+    /// 最近一次浏览翻页方向（`+1` 向后/更早，`-1` 向前/更新），默认 `+1`。
+    @Published var browseDirection: Int = 1
     @Published var zoomed = false
     @Published var isOnline: Bool
     @Published var chromeVisible = true
     @Published var activeLivePhase: LivePhotoPlaybackModel.Phase = .still
     @Published var activeVideoPlaying = false
+    @Published var toast: String?
+    @Published private(set) var navigationGeneration: UInt64 = 0
+    @Published private(set) var isUserTransitioning = false
+    private(set) var pendingAutoAdvance: ViewerPendingAutoAdvance?
     var toggleActiveLivePhoto: (() -> Void)?
     var requestActiveOriginal: ((Bool) -> Void)?
 
-    init(index: Int, isOnline: Bool = true) {
+    init(index: Int, isOnline: Bool = true, browseDirection: Int = 1) {
         self.index = index
         self.isOnline = isOnline
+        self.browseDirection = browseDirection < 0 ? -1 : 1
     }
 
     /// 活跃视频播放态始终展示顶栏，避免返回键与「···」菜单被播放器吞掉点击后无法召回。
@@ -2789,6 +3039,146 @@ final class ViewerState: ObservableObject {
             return
         }
         chromeVisible.toggle()
+    }
+
+    func beginRemovalToken(assetId: String) -> ViewerRemovalToken {
+        ViewerRemovalToken(
+            assetId: assetId,
+            startIndex: index,
+            navigationGeneration: navigationGeneration
+        )
+    }
+
+    func beginUserTransition() {
+        isUserTransitioning = true
+    }
+
+    func finishUserTransition(completed: Bool, landedIndex: Int?, count: Int) {
+        isUserTransitioning = false
+        if completed, let landedIndex, count > 0 {
+            let safeIndex = min(max(landedIndex, 0), count - 1)
+            pendingAutoAdvance = nil
+            if safeIndex > index {
+                browseDirection = 1
+            } else if safeIndex < index {
+                browseDirection = -1
+            }
+            navigationGeneration &+= 1
+            zoomed = false
+            activeLivePhase = .still
+            setActiveVideoPlaying(false)
+            index = safeIndex
+            return
+        }
+        if !completed, let pending = pendingAutoAdvance {
+            pendingAutoAdvance = nil
+            _ = applyRemovalAutoAdvance(token: pending.token, itemIds: pending.itemIds)
+        }
+    }
+
+    func recordUserNavigation(to nextIndex: Int) {
+        finishUserTransition(completed: true, landedIndex: nextIndex, count: max(nextIndex + 1, index + 1))
+    }
+
+    /// 当程序翻页动画被打断（`finished == false`）时，以当前实际显示的页码核对并同步状态（保持 `chromeVisible` 不变）。
+    func reconcileDisplayedIndex(_ displayedIndex: Int, count: Int) {
+        guard count > 0 else { return }
+        let safeIndex = min(max(displayedIndex, 0), count - 1)
+        guard index != safeIndex else { return }
+        navigationGeneration &+= 1
+        zoomed = false
+        activeLivePhase = .still
+        setActiveVideoPlaying(false)
+        index = safeIndex
+    }
+
+    /// 计算移除当前项后的顺向自动翻页目标：
+    /// 列表仅剩 1 张返回 nil 停原地；触达首/尾边界时向反方向退 1 张；其余沿当前 `browseDirection` 滑向下一张。
+    static func nextIndexAfterRemoval(
+        currentIndex: Int,
+        count: Int,
+        browseDirection: Int
+    ) -> ViewerAutoAdvanceTarget? {
+        guard count > 1 else { return nil }
+        let safeIndex = min(max(currentIndex, 0), count - 1)
+        let dir = browseDirection < 0 ? -1 : 1
+        let preferred = safeIndex + dir
+        if preferred >= 0 && preferred < count {
+            return ViewerAutoAdvanceTarget(targetIndex: preferred, navigationDirection: dir)
+        }
+        let fallbackDir = -dir
+        let fallback = safeIndex + fallbackDir
+        guard fallback >= 0 && fallback < count else { return nil }
+        return ViewerAutoAdvanceTarget(targetIndex: fallback, navigationDirection: fallbackDir)
+    }
+
+    /// 原子校验当前资产身份与翻页代次，若正处于用户手势翻页中则挂起，待手势落定后再由主协调器串行决策。
+    @discardableResult
+    func completeRemovalAndAdvance(
+        token: ViewerRemovalToken,
+        itemIds: [String]
+    ) -> ViewerAutoAdvanceTarget? {
+        guard !itemIds.isEmpty else { return nil }
+        guard index >= 0 && index < itemIds.count else {
+            index = min(max(index, 0), itemIds.count - 1)
+            return nil
+        }
+        guard token.navigationGeneration == navigationGeneration,
+              itemIds[index] == token.assetId else {
+            return nil
+        }
+        if isUserTransitioning {
+            pendingAutoAdvance = ViewerPendingAutoAdvance(token: token, itemIds: itemIds)
+            return nil
+        }
+        return applyRemovalAutoAdvance(token: token, itemIds: itemIds)
+    }
+
+    @discardableResult
+    private func applyRemovalAutoAdvance(
+        token: ViewerRemovalToken,
+        itemIds: [String]
+    ) -> ViewerAutoAdvanceTarget? {
+        guard !itemIds.isEmpty,
+              index >= 0 && index < itemIds.count,
+              token.navigationGeneration == navigationGeneration,
+              itemIds[index] == token.assetId else {
+            return nil
+        }
+        guard let target = Self.nextIndexAfterRemoval(
+            currentIndex: index,
+            count: itemIds.count,
+            browseDirection: browseDirection
+        ) else {
+            return nil
+        }
+        browseDirection = target.navigationDirection
+        zoomed = false
+        activeLivePhase = .still
+        activeVideoPlaying = false
+        navigationGeneration &+= 1
+        index = target.targetIndex
+        return target
+    }
+
+    /// 在保留当前 `chromeVisible` 沉浸状态的前提下，按浏览方向自动推进至相邻下一张。
+    @discardableResult
+    func advanceAfterRemoval(count: Int) -> ViewerAutoAdvanceTarget? {
+        guard !isUserTransitioning else { return nil }
+        guard let target = Self.nextIndexAfterRemoval(
+            currentIndex: index,
+            count: count,
+            browseDirection: browseDirection
+        ) else {
+            return nil
+        }
+        browseDirection = target.navigationDirection
+        zoomed = false
+        activeLivePhase = .still
+        activeVideoPlaying = false
+        navigationGeneration &+= 1
+        index = target.targetIndex
+        return target
     }
 }
 
@@ -2843,11 +3233,11 @@ private struct PageSlot: View {
     }
 }
 
-private final class IndexedHost: UIHostingController<AnyView> {
+final class IndexedHost: UIHostingController<AnyView> {
     var pageIndex = 0
 }
 
-private struct PageViewer: UIViewControllerRepresentable {
+struct PageViewer: UIViewControllerRepresentable {
     let count: Int
     @ObservedObject var state: ViewerState
     let page: (Int) -> AnyView
@@ -2861,7 +3251,10 @@ private struct PageViewer: UIViewControllerRepresentable {
         vc.delegate = context.coordinator
         vc.view.backgroundColor = .clear
         context.coordinator.pager = vc
-        vc.setViewControllers([context.coordinator.controller(state.index)], direction: .forward, animated: false)
+        if count > 0 {
+            let initialIndex = min(max(state.index, 0), count - 1)
+            vc.setViewControllers([context.coordinator.controller(initialIndex)], direction: .forward, animated: false)
+        }
         return vc
     }
 
@@ -2869,11 +3262,24 @@ private struct PageViewer: UIViewControllerRepresentable {
         context.coordinator.parent = self
         // 放大时关掉系统翻页的横向滚动，手势归缩放视图。
         for case let scroll as UIScrollView in vc.view.subviews { scroll.isScrollEnabled = !state.zoomed }
+        context.coordinator.syncProgrammaticPageIfNeeded(on: vc)
     }
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: PageViewer
         weak var pager: UIPageViewController?
+        private var nextProgrammaticToken: UInt64 = 0
+        var activeProgrammaticToken: UInt64?
+        var activeProgrammaticTarget: Int?
+        var performSetViewControllers: (
+            UIPageViewController,
+            [UIViewController],
+            UIPageViewController.NavigationDirection,
+            Bool,
+            @escaping (Bool) -> Void
+        ) -> Void = { vc, controllers, direction, animated, completion in
+            vc.setViewControllers(controllers, direction: direction, animated: animated, completion: completion)
+        }
         /// 页控制器按序号复用：每次滑动都新建会丢掉页内状态（视频进度 / 缩放），表现为「滑回来又从头加载」。
         private var hosts: [Int: IndexedHost] = [:]
         init(_ parent: PageViewer) { self.parent = parent }
@@ -2891,6 +3297,59 @@ private struct PageViewer: UIViewControllerRepresentable {
             for key in hosts.keys where abs(key - i) > 2 { hosts[key] = nil }
         }
 
+        func syncProgrammaticPageIfNeeded(on vc: UIPageViewController) {
+            guard parent.count > 0, !parent.state.isUserTransitioning else { return }
+            guard activeProgrammaticToken == nil else { return }
+            let targetIndex = min(max(parent.state.index, 0), parent.count - 1)
+            let currentDisplayed = (vc.viewControllers?.first as? IndexedHost)?.pageIndex
+            if currentDisplayed == targetIndex {
+                return
+            }
+            nextProgrammaticToken &+= 1
+            let token = nextProgrammaticToken
+            activeProgrammaticToken = token
+            activeProgrammaticTarget = targetIndex
+            let direction: UIPageViewController.NavigationDirection =
+                (currentDisplayed ?? targetIndex) <= targetIndex ? .forward : .reverse
+            let nextVC = controller(targetIndex)
+            let shouldAnimate = vc.view.window != nil
+            performSetViewControllers(vc, [nextVC], direction, shouldAnimate) { [weak self, weak vc] finished in
+                guard let self, let vc else { return }
+                self.handleProgrammaticTransitionCompletion(token: token, finished: finished, on: vc)
+            }
+        }
+
+        func handleProgrammaticTransitionCompletion(
+            token: UInt64,
+            finished: Bool,
+            on vc: UIPageViewController
+        ) {
+            guard activeProgrammaticToken == token else { return }
+            activeProgrammaticToken = nil
+            activeProgrammaticTarget = nil
+            guard parent.count > 0 else { return }
+            let desiredIndex = min(max(parent.state.index, 0), parent.count - 1)
+            let displayedIndex = (vc.viewControllers?.first as? IndexedHost)?.pageIndex
+            if finished {
+                let anchor = displayedIndex ?? desiredIndex
+                trim(around: anchor)
+                if desiredIndex != displayedIndex {
+                    syncProgrammaticPageIfNeeded(on: vc)
+                }
+                return
+            }
+            if let displayedIndex {
+                let clampedDisplayed = min(max(displayedIndex, 0), parent.count - 1)
+                if parent.state.index != clampedDisplayed {
+                    parent.state.reconcileDisplayedIndex(clampedDisplayed, count: parent.count)
+                }
+                trim(around: clampedDisplayed)
+            } else {
+                trim(around: desiredIndex)
+                syncProgrammaticPageIfNeeded(on: vc)
+            }
+        }
+
         func pageViewController(_ pvc: UIPageViewController, viewControllerBefore vc: UIViewController) -> UIViewController? {
             guard let i = (vc as? IndexedHost)?.pageIndex, i > 0 else { return nil }
             return controller(i - 1)
@@ -2901,14 +3360,18 @@ private struct PageViewer: UIViewControllerRepresentable {
             return controller(i + 1)
         }
 
+        func pageViewController(_ pvc: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
+            parent.state.beginUserTransition()
+        }
+
         func pageViewController(_ pvc: UIPageViewController, didFinishAnimating finished: Bool,
                                 previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-            guard completed, let i = (pvc.viewControllers?.first as? IndexedHost)?.pageIndex else { return }
-            parent.state.zoomed = false
-            parent.state.activeLivePhase = .still
-            parent.state.setActiveVideoPlaying(false)
-            parent.state.index = i
-            trim(around: i)
+            let landed = (pvc.viewControllers?.first as? IndexedHost)?.pageIndex
+            parent.state.finishUserTransition(completed: completed, landedIndex: landed, count: parent.count)
+            if completed, let landed {
+                trim(around: landed)
+            }
+            syncProgrammaticPageIfNeeded(on: pvc)
         }
     }
 }

@@ -46,12 +46,14 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
     let sourceCount: Int?
     /// 实况/动态照片关联视频片段（非视频且有效时显示 LIVE 徽标与实况播放）。
     let motionClip: LivePhotoMotionClipRef?
+    /// 服务端下发的媒体类型或 MIME（如 `"photo"` / `"video"` / `"image/heic"`）。
+    let mediaType: String?
 
     var isLivePhoto: Bool { !isVideo && motionClip != nil }
 
     init(id: String, takenAt: Date, isVideo: Bool, width: Int?, height: Int?, bytes: Int64?, isMine: Bool?,
          durationMs: Int64? = nil, thumbhash: String? = nil, srcDevice: String? = nil, sourceCount: Int? = nil,
-         motionClip: LivePhotoMotionClipRef? = nil) {
+         motionClip: LivePhotoMotionClipRef? = nil, mediaType: String? = nil) {
         self.id = id
         self.takenAt = takenAt
         self.isVideo = isVideo
@@ -64,7 +66,33 @@ struct TimelineItem: Identifiable, Equatable, Hashable {
         self.srcDevice = srcDevice
         self.sourceCount = sourceCount
         self.motionClip = isVideo ? nil : motionClip
+        self.mediaType = mediaType
     }
+}
+
+/// `#2424` 本机存储位置分类（与「能否从手机相册安全清理」彻底解耦）。
+enum LocalAssetStorageKind: Equatable, Sendable {
+    /// 位于手机系统相册（ backedUp 系统图库或已存回系统相册 ）。
+    case systemGallery
+    /// 位于本机已授权文件夹（存在有效本机副本，但不经系统相册安全清理移除）。
+    case authorizedFolder
+    /// 仅存电脑端（无本机永久源副本，可能有临时原图缓存）。
+    case computerOnly
+}
+
+/// `#2424` 从本机索引提取的非隐私展示元数据（文件名、容器格式、本机入库/归档时间与存储位置）。
+struct LocalAssetMetadata: Equatable, Sendable {
+    let storageKind: LocalAssetStorageKind
+    let fileName: String?
+    let formatLabel: String?
+    let archivedAt: Date?
+
+    static let none = LocalAssetMetadata(
+        storageKind: .computerOnly,
+        fileName: nil,
+        formatLabel: nil,
+        archivedAt: nil
+    )
 }
 
 struct TimelinePage: Equatable {
@@ -88,6 +116,10 @@ protocol TimelineSource: AnyObject {
     func motionClipFile(_ item: TimelineItem) async throws -> URL?
     /// 判断指定内容 hash 是否仍在本机备份索引中存在原图（供大图详情三态落脚点展示）。
     func hasLocalOriginal(hash: String) -> Bool
+    /// O(1) 读取本机备份索引的存储位置分类（系统相册 / 手机文件夹 / 仅电脑端）。
+    func localStorageKind(hash: String) -> LocalAssetStorageKind
+    /// 读取本机原图展示元数据（真实文件名、格式、入库时间与存储位置，仅查本地索引不产生网络请求）。
+    func localAssetMetadata(hash: String) -> LocalAssetMetadata
     /// 当前手机设备 NodeId（用于公共相册权限与我的相册归属过滤）。
     func localNodeId() -> String?
 }
@@ -97,6 +129,17 @@ extension TimelineSource {
     func cachedOfflineAlbums() -> [OfflineAlbumSnapshot] { [] }
     func motionClipFile(_ item: TimelineItem) async throws -> URL? { nil }
     func hasLocalOriginal(hash: String) -> Bool { false }
+    func localStorageKind(hash: String) -> LocalAssetStorageKind {
+        hasLocalOriginal(hash: hash) ? .systemGallery : .computerOnly
+    }
+    func localAssetMetadata(hash: String) -> LocalAssetMetadata {
+        LocalAssetMetadata(
+            storageKind: localStorageKind(hash: hash),
+            fileName: nil,
+            formatLabel: nil,
+            archivedAt: nil
+        )
+    }
     func localNodeId() -> String? { nil }
 }
 
@@ -666,24 +709,33 @@ struct PageAssetState: Equatable, Sendable {
     }
 }
 
+/// 原图缓存租约绑定的精准物理标识（用于解码失败时仅作废自身那一代磁盘文件或会话槽，绝不误伤后续安装的新好副本）。
+enum OriginalCacheToken: Equatable, Sendable {
+    case bucket4(key: String, generation: UInt64)
+    case sessionBypass(slotId: UUID)
+}
+
 /// 原图句柄租约：持有期间保护桶 4（`protect`）或超桶会话临时槽，退出页面/关闭分享即一次性释放。
 final class OriginalAssetLease: @unchecked Sendable {
     let hash: String
     let fileURL: URL
     let origin: OriginalFileOrigin
+    let cacheToken: OriginalCacheToken?
     private let lock = NSLock()
     private var released = false
-    private let onRelease: (@Sendable () -> Void)?
+    private var onRelease: (@Sendable () -> Void)?
 
     init(
         hash: String,
         fileURL: URL,
         origin: OriginalFileOrigin,
+        cacheToken: OriginalCacheToken? = nil,
         onRelease: (@Sendable () -> Void)? = nil
     ) {
         self.hash = hash
         self.fileURL = fileURL
         self.origin = origin
+        self.cacheToken = cacheToken
         self.onRelease = onRelease
     }
 
@@ -691,7 +743,9 @@ final class OriginalAssetLease: @unchecked Sendable {
         let cleanup: (@Sendable () -> Void)? = lock.withLock {
             guard !released else { return nil }
             released = true
-            return onRelease
+            let action = onRelease
+            onRelease = nil
+            return action
         }
         cleanup?()
     }
@@ -759,11 +813,14 @@ protocol OriginalAssetCoordinating: AnyObject, Sendable {
     @discardableResult
     func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID
     func removeStateObserver(_ token: UUID)
+    func discardCachedOriginal(for lease: OriginalAssetLease)
     func cancelAllForDisconnect()
     func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async
 }
 
 extension OriginalAssetCoordinating {
+    func discardCachedOriginal(for _: OriginalAssetLease) {}
+
     func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async {
         cancelAllForDisconnect()
         await cleanup()

@@ -8,6 +8,7 @@ import Photos
 import PPassCore
 import PPassMedia
 import UIKit
+import UniformTypeIdentifiers
 
 struct LocalOriginal: Equatable, Sendable {
     let mediaId: String
@@ -15,14 +16,16 @@ struct LocalOriginal: Equatable, Sendable {
 }
 
 struct LocalSourceIndex: Sendable {
-    static let empty = LocalSourceIndex(byHash: [:], orderIdsByHash: [:])
+    static let empty = LocalSourceIndex(byHash: [:], orderIdsByHash: [:], archivedAtMsByHash: [:])
 
     private let byHash: [String: LocalOriginal]
     private let orderIdsByHash: [String: Int64]
+    private let archivedAtMsByHash: [String: Int64]
 
-    init(byHash: [String: LocalOriginal], orderIdsByHash: [String: Int64] = [:]) {
+    init(byHash: [String: LocalOriginal], orderIdsByHash: [String: Int64] = [:], archivedAtMsByHash: [String: Int64] = [:]) {
         self.byHash = byHash
         self.orderIdsByHash = orderIdsByHash
+        self.archivedAtMsByHash = archivedAtMsByHash
     }
 
     var hasEntries: Bool { !byHash.isEmpty }
@@ -36,16 +39,22 @@ struct LocalSourceIndex: Sendable {
         orderIdsByHash[hash.lowercased()]
     }
 
-    func inserting(hash: String, original: LocalOriginal, orderId: Int64?) -> LocalSourceIndex {
+    func archivedAtMs(_ hash: String) -> Int64? {
+        archivedAtMsByHash[hash.lowercased()]
+    }
+
+    func inserting(hash: String, original: LocalOriginal, orderId: Int64?, archivedAtMs: Int64? = nil) -> LocalSourceIndex {
         let key = hash.lowercased()
         var next = byHash
         var nextIds = orderIdsByHash
+        var nextArchived = archivedAtMsByHash
         if let existing = next[key], !MediaOrder.precedes(existing.mediaId, original.mediaId) && existing.mediaId != original.mediaId {
             return self
         }
         next[key] = original
         if let orderId { nextIds[key] = orderId }
-        return LocalSourceIndex(byHash: next, orderIdsByHash: nextIds)
+        if let archivedAtMs { nextArchived[key] = archivedAtMs }
+        return LocalSourceIndex(byHash: next, orderIdsByHash: nextIds, archivedAtMsByHash: nextArchived)
     }
 
     func removing(hashes: Set<String>) -> LocalSourceIndex {
@@ -53,21 +62,24 @@ struct LocalSourceIndex: Sendable {
         let normalized = Set(hashes.map { $0.lowercased() })
         var next = byHash
         var nextIds = orderIdsByHash
+        var nextArchived = archivedAtMsByHash
         for key in normalized {
             next.removeValue(forKey: key)
             nextIds.removeValue(forKey: key)
+            nextArchived.removeValue(forKey: key)
         }
-        return next.isEmpty ? .empty : LocalSourceIndex(byHash: next, orderIdsByHash: nextIds)
+        return next.isEmpty ? .empty : LocalSourceIndex(byHash: next, orderIdsByHash: nextIds, archivedAtMsByHash: nextArchived)
     }
 
     /// 同一指纹对应多条 mediaId 时按 UTF-8 字节序取最大以保证确定性；读取前仍须核对版本，不符则回退远端。
     static func of(_ orders: [Order]) -> LocalSourceIndex {
         var out: [String: LocalOriginal] = [:]
         var outIds: [String: Int64] = [:]
+        var outArchived: [String: Int64] = [:]
         for order in orders {
-            accumulate(&out, &outIds, order)
+            accumulate(&out, &outIds, &outArchived, order)
         }
-        return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds)
+        return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds, archivedAtMsByHash: outArchived)
     }
 
     static func read(from store: OrderStore) -> LocalSourceIndex {
@@ -75,16 +87,17 @@ struct LocalSourceIndex: Sendable {
             let cursor = try store.currentOrders().cursor()
             var out: [String: LocalOriginal] = [:]
             var outIds: [String: Int64] = [:]
+            var outArchived: [String: Int64] = [:]
             while let order = try cursor.next() {
-                accumulate(&out, &outIds, order)
+                accumulate(&out, &outIds, &outArchived, order)
             }
-            return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds)
+            return out.isEmpty ? .empty : LocalSourceIndex(byHash: out, orderIdsByHash: outIds, archivedAtMsByHash: outArchived)
         } catch {
             return .empty
         }
     }
 
-    private static func accumulate(_ out: inout [String: LocalOriginal], _ outIds: inout [String: Int64], _ order: Order) {
+    private static func accumulate(_ out: inout [String: LocalOriginal], _ outIds: inout [String: Int64], _ outArchived: inout [String: Int64], _ order: Order) {
         guard order.state == .confirmed, !order.sourceMissing, !order.sourceVersion.isEmpty else { return }
         guard let rawHash = order.contentHash?.trimmingCharacters(in: .whitespacesAndNewlines), !rawHash.isEmpty else { return }
         let key = rawHash.lowercased()
@@ -93,6 +106,12 @@ struct LocalSourceIndex: Sendable {
         }
         out[key] = LocalOriginal(mediaId: order.mediaId, sourceVersion: order.sourceVersion)
         outIds[key] = order.id
+        let archivedMs = order.updatedAtMs > 0 ? order.updatedAtMs : (order.createdAtMs > 0 ? order.createdAtMs : 0)
+        if archivedMs > 0 {
+            outArchived[key] = archivedMs
+        } else {
+            outArchived.removeValue(forKey: key)
+        }
     }
 }
 
@@ -106,6 +125,7 @@ protocol LocalOriginalReading: Sendable {
     func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage?
     func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool
     func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool
+    func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?)
 }
 
 extension LocalOriginalReading {
@@ -116,6 +136,7 @@ extension LocalOriginalReading {
     func thumbSavedGalleryAsset(localIdentifier: String, isVideo: Bool, maxPx: Int) async -> UIImage? { nil }
     func copySavedGalleryAsset(localIdentifier: String, isVideo: Bool, dest: URL, progress: @escaping @Sendable (Double) -> Void) async -> Bool { false }
     func copySavedGalleryPairedVideo(localIdentifier: String, dest: URL) async -> Bool { false }
+    func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?) { (nil, nil) }
 }
 
 final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
@@ -179,6 +200,55 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
             }
             return savedByHash[key] != nil
         }
+    }
+
+    func localStorageKind(hash: String) -> LocalAssetStorageKind {
+        let key = hash.lowercased()
+        return lock.withLock {
+            ensureLoadedUnlocked()
+            if let backedUp = backedUpIndex.find(key), Self.parseFolderMediaId(backedUp.mediaId) == nil {
+                return .systemGallery
+            }
+            if savedByHash[key] != nil {
+                return .systemGallery
+            }
+            if backedUpIndex.find(key) != nil {
+                return .authorizedFolder
+            }
+            return .computerOnly
+        }
+    }
+
+    func assetMetadata(hash: String) -> LocalAssetMetadata {
+        let key = hash.lowercased()
+        let (backedUp, indexedArchivedAtMs, savedId) = lock.withLock { () -> (LocalOriginal?, Int64?, String?) in
+            ensureLoadedUnlocked()
+            return (backedUpIndex.find(key), backedUpIndex.archivedAtMs(key), savedByHash[key])
+        }
+        let storageKind: LocalAssetStorageKind
+        let primaryMediaId: String?
+        if let backedUp, Self.parseFolderMediaId(backedUp.mediaId) == nil {
+            storageKind = .systemGallery
+            primaryMediaId = backedUp.mediaId
+        } else if let savedId {
+            storageKind = .systemGallery
+            primaryMediaId = savedId
+        } else if let backedUp {
+            storageKind = .authorizedFolder
+            primaryMediaId = backedUp.mediaId
+        } else {
+            storageKind = .computerOnly
+            primaryMediaId = nil
+        }
+        let archivedAtMs = indexedArchivedAtMs ?? savedStore?.entry(for: key)?.savedAtEpochMs
+        let archivedAt: Date? = archivedAtMs.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000.0) : nil }
+        let readerMeta = primaryMediaId.flatMap { !$0.isEmpty ? reader.originalMetadata(mediaId: $0) : nil }
+        return LocalAssetMetadata(
+            storageKind: storageKind,
+            fileName: readerMeta?.fileName,
+            formatLabel: readerMeta?.formatLabel,
+            archivedAt: archivedAt
+        )
     }
 
     func verifyLocalAsset(hash: String, isVideo: Bool) async -> LocalAssetLiveness {
@@ -476,16 +546,25 @@ final class LocalFirstOriginals: LocalLibraryPort, @unchecked Sendable {
         }
     }
 
-    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?) {
+    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?, archivedAtMs: Int64? = nil) {
         let key = hash.lowercased()
         guard !key.isEmpty, !mediaId.isEmpty, !sourceVersion.isEmpty else { return }
+        let effectiveArchivedAtMs: Int64? = {
+            if let archivedAtMs, archivedAtMs > 0 { return archivedAtMs }
+            if let orderId, let order = try? orderStore?.get(orderId) {
+                let ms = order.updatedAtMs > 0 ? order.updatedAtMs : order.createdAtMs
+                if ms > 0 { return ms }
+            }
+            return nil
+        }()
         let handlers = mutationLock.withLock { () -> [@Sendable (Set<String>) -> Void] in
             lock.withLock {
                 ensureLoadedUnlocked()
                 backedUpIndex = backedUpIndex.inserting(
                     hash: key,
                     original: LocalOriginal(mediaId: mediaId, sourceVersion: sourceVersion),
-                    orderId: orderId
+                    orderId: orderId,
+                    archivedAtMs: effectiveArchivedAtMs
                 )
                 return Array(observers.values)
             }
@@ -781,6 +860,48 @@ final class IOSOriginalReader: LocalOriginalReading, @unchecked Sendable {
         let paired = resources[index]
         guard await PhotoKitOriginalSource.isLocal(paired) == true, !Task.isCancelled else { return false }
         return await streamLocalResource(paired, to: dest, progress: { _ in })
+    }
+
+    static func normalizedFormatLabel(uniformTypeIdentifier: String?, fileName: String?) -> String? {
+        if let uti = uniformTypeIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !uti.isEmpty,
+           let ext = UTType(uti)?.preferredFilenameExtension,
+           let normalized = ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: ext) {
+            return normalized
+        }
+        if let fileName, !fileName.isEmpty {
+            let ext = (fileName as NSString).pathExtension
+            return ViewerPresentationProjection.normalizedFormatLabel(fromRawExtension: ext)
+        }
+        return nil
+    }
+
+    func originalMetadata(mediaId: String) -> (fileName: String?, formatLabel: String?) {
+        if let folder = Self.parseFolderMediaId(mediaId) {
+            guard let relPath = folders.relativePath(sourceId: folder.sourceId, opaqueId: folder.opaqueId) else {
+                return (nil, nil)
+            }
+            let name = (relPath as NSString).lastPathComponent
+            let resolvedName = name.isEmpty ? nil : name
+            return (resolvedName, Self.normalizedFormatLabel(uniformTypeIdentifier: nil, fileName: resolvedName))
+        }
+        guard canReadPhotoLibrary else { return (nil, nil) }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [mediaId], options: nil).firstObject else {
+            return (nil, nil)
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let preferredType: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
+        let chosen = resources.first(where: { $0.type == preferredType && !$0.originalFilename.isEmpty })
+            ?? resources.first(where: { !$0.originalFilename.isEmpty })
+            ?? resources.first(where: { $0.type == preferredType })
+            ?? resources.first
+        let rawName = chosen?.originalFilename.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fileName = (rawName?.isEmpty == false) ? rawName : nil
+        let formatLabel = Self.normalizedFormatLabel(
+            uniformTypeIdentifier: chosen?.uniformTypeIdentifier,
+            fileName: fileName
+        )
+        return (fileName, formatLabel)
     }
 
     // MARK: - 相册来源（PhotoKit，纯本机离线读取）
