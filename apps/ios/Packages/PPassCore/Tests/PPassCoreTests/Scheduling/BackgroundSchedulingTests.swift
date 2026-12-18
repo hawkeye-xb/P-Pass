@@ -1992,6 +1992,201 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             await rig.engine.awaitIdle()
         }
     }
+
+    /// #2427 R3 阻断 1 确定性交错反证：
+    /// A) 所属用户轮次已结算且 `onView` 尚未撤单时，`handleLaunch` 抢在 `submitContinued` 返回前到达：
+    ///    必须在启动入口处同步核验所属代次并拒绝开启 `active`，让 `:769` 返回 `false`，绝不复活占用后续自动轮次；
+    /// B) 显式手选请求在 `submitContinued` 返回前切后台先被 `onAppBackground()` 打断轮次且仍有在队手选项时，
+    ///    `handleLaunch` 仍必须保留并接力完成手选传输（`request` 返回 `true`）。
+    func testHandleLaunchBeforeSubmitReturnsRejectsSettledCycleWithoutHijackingAutoRoundAndPreservesPickedHandoff() async throws {
+        struct StubPayload: PickedPayload {}
+
+        // A. 引擎先结算且未及通过 onView 撤单，随后无关自动轮次开启期间，handleLaunch 抢在 submitContinued 返回前触发
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig(#function, directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.delivery.hold.set(true)
+            await rig.start()
+
+            let ledger = ContinuedTaskProcessLedger()
+            let submitEntered = DispatchSemaphore(value: 0)
+            let allowSubmitReturn = DispatchSemaphore(value: 0)
+            let requestDone = DispatchSemaphore(value: 0)
+            let openedCount = Locked(0)
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    submitEntered.signal()
+                    _ = allowSubmitReturn.wait(timeout: .now() + 5)
+                    return true
+                },
+                onRecordSubmitted: { ledger.record($0) },
+                onReleaseSubmitted: { ledger.remove($0) },
+                titleThrottleInterval: 0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+            controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+
+            window.setAppActive(true)
+            let rawGen1 = await rig.engine.triggerCapturingCycle(.userContinue)
+            let gen1 = try XCTUnwrap(rawGen1)
+            await eventually("round 1 delivery in flight") { rig.delivery.requests.get().count == 1 }
+
+            let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+            let requestResult = Locked<Bool?>(nil)
+            DispatchQueue.global().async {
+                let ok = controller.request(
+                    origin: .foregroundUserAction,
+                    context: fgCtx,
+                    initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                    cycleGeneration: gen1
+                )
+                requestResult.set(ok)
+                requestDone.signal()
+            }
+
+            XCTAssertEqual(submitEntered.wait(timeout: .now() + 5), .success)
+            let entry1 = try XCTUnwrap(submitted.get().first)
+
+            // 轮次 1 先结算至 idle（刻意不通过 onView 调 updateProgress），随后启动无关的自动备份轮次 2
+            rig.delivery.release()
+            await rig.engine.awaitIdle()
+            rig.photo(2, generation: 2)
+            rig.delivery.hold.set(true)
+            _ = await rig.engine.trigger(.mediaChange)
+            await eventually("auto round 2 delivery in flight") { rig.delivery.requests.get().count == 2 }
+            let cycleDuringAuto = rig.engine.cycleSnapshot
+            XCTAssertTrue(cycleDuringAuto.isActive)
+            XCTAssertGreaterThan(cycleDuringAuto.generation, gen1)
+            XCTAssertGreaterThanOrEqual(cycleDuringAuto.settledGeneration, gen1)
+
+            // 在 submitContinued 尚未返回前触发 handleLaunch：必须同步核验所属代次已结算并拒绝开启 active
+            let handle1 = FakeContinuedHandle(identifier: entry1.id)
+            entry1.launch(handle1)
+            XCTAssertFalse(window.hasContinuedTask, "已结算旧代次绝不能打开 continuedTask 租约")
+            XCTAssertEqual(openedCount.get(), 0, "已结算旧代次绝不能通知窗口打开")
+            XCTAssertEqual(handle1.completions.get(), [true])
+            XCTAssertEqual(handle1.titles.get().last?.0, "Backup complete")
+            XCTAssertEqual(handle1.progress.completedUnitCount, handle1.progress.totalUnitCount)
+            XCTAssertEqual(ledger.count, 0)
+
+            // 放行 submitContinued 返回：:769 返回路径必须感知在返回前已被撤单收口，返回 false
+            allowSubmitReturn.signal()
+            XCTAssertEqual(requestDone.wait(timeout: .now() + 5), .success)
+            XCTAssertEqual(requestResult.get(), false, "已被 handleLaunch 按过期代次拒绝时 request 必须返回 false")
+            XCTAssertFalse(window.hasContinuedTask)
+            XCTAssertEqual(ledger.count, 0)
+
+            // 确认旧句柄绝不会在后续自动轮次 2 期间被 updateProgress 复活更新
+            let titleCountBeforeAutoProgress = handle1.titles.get().count
+            controller.updateProgress(
+                view: EngineView(
+                    state: .running,
+                    pending: 1,
+                    doneThisRound: 0,
+                    current: CurrentItem(orderId: 2, fileName: "IMG_AUTO.HEIC", bytesSent: 500, totalBytes: 1_000)
+                ),
+                now: Date(timeIntervalSince1970: 1_800_000_000)
+            )
+            XCTAssertEqual(handle1.titles.get().count, titleCountBeforeAutoProgress, "旧句柄绝不能被后续自动轮次的进度更新复用")
+
+            rig.delivery.release()
+            await rig.engine.awaitIdle()
+        }
+
+        // B. 正向用例：显式手选请求在 submitContinued 返回前切后台先被 onAppBackground() 打断，handleLaunch 仍保留并完成手选接力
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig(#function, directory: dir, lease: window)
+            rig.autoRule.set(false)
+            window.setAppActive(true)
+            rig.foreground.set(true)
+            rig.delivery.hold.set(true)
+            await rig.start()
+
+            let ledger = ContinuedTaskProcessLedger()
+            let submitEntered = DispatchSemaphore(value: 0)
+            let allowSubmitReturn = DispatchSemaphore(value: 0)
+            let requestDone = DispatchSemaphore(value: 0)
+            let openedCount = Locked(0)
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    submitEntered.signal()
+                    _ = allowSubmitReturn.wait(timeout: .now() + 5)
+                    return true
+                },
+                onRecordSubmitted: { ledger.record($0) },
+                onReleaseSubmitted: { ledger.remove($0) },
+                titleThrottleInterval: 0
+            )
+            controller.setTarget(engine: rig.engine, window: window, hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() })
+            controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+
+            rig.picked.addBatch([
+                (fileName: "pick1.mov", mimeType: "video/quicktime", payload: StubPayload()),
+                (fileName: "pick2.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            let rawPickedGen = await rig.engine.triggerCapturingCycle(.pickedAdded)
+            let pickedGen = try XCTUnwrap(rawPickedGen)
+            await eventually("picked 1 held in flight") { rig.delivery.requests.get().count == 1 }
+
+            let pickedCtx = ContinuedBackupContext(
+                isForeground: true,
+                isPaired: true,
+                phase: .running,
+                pending: 0,
+                processingPicked: true,
+                hasOpenPicked: true
+            )
+            let requestResult = Locked<Bool?>(nil)
+            DispatchQueue.global().async {
+                let ok = controller.request(
+                    origin: .foregroundPicked,
+                    context: pickedCtx,
+                    initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0),
+                    cycleGeneration: pickedGen
+                )
+                requestResult.set(ok)
+                requestDone.signal()
+            }
+
+            XCTAssertEqual(submitEntered.wait(timeout: .now() + 5), .success)
+            let pickedReq = try XCTUnwrap(submitted.get().first)
+
+            // 提交未返回前即切后台：onAppBackground 打断当前轮次（cycle 已结算），但手选队列仍有两项待传
+            window.setAppActive(false)
+            rig.foreground.set(false)
+            await rig.engine.onAppBackground()
+            XCTAssertFalse(rig.engine.cycleSnapshot.isActive)
+            XCTAssertGreaterThanOrEqual(rig.engine.cycleSnapshot.settledGeneration, pickedGen)
+            XCTAssertTrue(rig.picked.hasOpen())
+
+            rig.delivery.release()
+            let pickedHandle = FakeContinuedHandle(identifier: pickedReq.id)
+            pickedReq.launch(pickedHandle)
+            XCTAssertEqual(openedCount.get(), 1, "显式手选请求切后台打断后仍必须获准打开 continuedTask 接力窗口")
+
+            allowSubmitReturn.signal()
+            XCTAssertEqual(requestDone.wait(timeout: .now() + 5), .success)
+            XCTAssertEqual(requestResult.get(), true)
+
+            await eventually("picked handoff completed") { pickedHandle.completions.get().count == 1 }
+            XCTAssertEqual(pickedHandle.completions.get(), [true])
+            XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 2, alreadyThere: 0, failed: 0, interrupted: false))
+            XCTAssertFalse(window.hasContinuedTask)
+            XCTAssertEqual(ledger.count, 0)
+        }
+    }
 }
 #endif
 

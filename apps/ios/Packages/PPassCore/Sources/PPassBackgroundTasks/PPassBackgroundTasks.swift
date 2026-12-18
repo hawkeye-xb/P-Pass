@@ -513,6 +513,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
         let identifier: String
         var cycleGeneration: UInt64?
+        var allowsPickedHandoff: Bool
         let initialTotalItems: Int
         var maxTotalItems: Int
         var state: State
@@ -650,6 +651,29 @@ public final class ContinuedBackupController: @unchecked Sendable {
         return !latestViewTerminal
     }
 
+    private func isPendingStillValidLocked(
+        _ pendingRequest: PendingRequest,
+        engineCycle: FlowEngine.CycleSnapshot,
+        hasOpenPicked: Bool
+    ) -> Bool {
+        if isCycleAdmissibleLocked(requestedGeneration: pendingRequest.cycleGeneration, engineCycle: engineCycle) {
+            return true
+        }
+        // 显式手选请求切后台瞬间可能先被 onAppBackground 打断当前轮次（轮次已结算但手选队列仍有待传项且未暂停）：
+        // 保留并允许 handleLaunch 打开 continuedTask 窗口后补发 .pickedAdded 接力。
+        if pendingRequest.allowsPickedHandoff, hasOpenPicked, latestView?.state != .paused {
+            return true
+        }
+        // 宽限期先到期转 .waiting(.executionBlocked) 且所属轮次尚未被后续新轮次替代时，保留等待 handleLaunch 接力。
+        if latestView?.state == .waiting,
+           latestView?.waitReason == .executionBlocked,
+           !engineCycle.isActive,
+           pendingRequest.cycleGeneration == nil || engineCycle.generation == pendingRequest.cycleGeneration {
+            return true
+        }
+        return false
+    }
+
     /// 申请持续后台任务。返回 true 表示已提交（或已有活跃/挂起会话覆盖）。
     @discardableResult
     public func request(
@@ -665,11 +689,13 @@ public final class ContinuedBackupController: @unchecked Sendable {
             return false
         }
         let identifier: String
+        let hasOpenPickedFn: @Sendable () -> Bool
         lock.lock()
         guard let t = target else {
             lock.unlock()
             return false
         }
+        hasOpenPickedFn = t.hasOpenPicked
         if active != nil {
             lock.unlock()
             return true
@@ -691,6 +717,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 } else if engineCycle.generation > 0 {
                     existing.cycleGeneration = max(existing.cycleGeneration ?? 0, engineCycle.generation)
                 }
+                if origin == .foregroundPicked {
+                    existing.allowsPickedHandoff = true
+                }
                 existing.maxTotalItems = max(existing.maxTotalItems, initialDisplay.totalItems)
                 pending = existing
                 lock.unlock()
@@ -706,6 +735,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         pending = PendingRequest(
             identifier: identifier,
             cycleGeneration: trackedGen,
+            allowsPickedHandoff: origin == .foregroundPicked,
             initialTotalItems: safeTotal,
             maxTotalItems: safeTotal,
             state: .submitting
@@ -737,6 +767,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             case cancelNow(String)
             case alreadyHandled(launchedNormally: Bool)
         }
+        let openPicked = hasOpenPickedFn()
         let postAction: PostSubmitAction
         lock.lock()
         if var p = pending, p.identifier == identifier {
@@ -746,11 +777,11 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 if currentCycle.settledGeneration > settledCycleGeneration {
                     settledCycleGeneration = currentCycle.settledGeneration
                 }
-                if !isCycleAdmissibleLocked(requestedGeneration: p.cycleGeneration, engineCycle: currentCycle) {
+                if !isPendingStillValidLocked(p, engineCycle: currentCycle, hasOpenPicked: openPicked) {
                     pending = nil
                     let outcome = ContinuedBackupPolicy.shouldCancelPending(
                         view: latestView ?? EngineView(state: .idle, pending: 0, doneThisRound: p.maxTotalItems),
-                        hasOpenPicked: false
+                        hasOpenPicked: openPicked
                     ) ?? .completed
                     recordCancelledPendingLocked(identifier, disposition: makeDispositionLocked(for: outcome, pending: p))
                     postAction = .cancelNow("cycle_settled_during_submit")
@@ -1020,6 +1051,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
     }
 
     private func handleLaunch(_ handle: any ContinuedProcessingTaskHandle) {
+        let hasOpenPickedFn: (@Sendable () -> Bool)?
+        lock.lock()
+        hasOpenPickedFn = target?.hasOpenPicked
+        lock.unlock()
+        let openPicked = hasOpenPickedFn?() ?? false
+
         lock.lock()
         if let cancelledDisposition = cleanlyCancelledPending.removeValue(forKey: handle.identifier) {
             cleanlyCancelledOrder.removeAll { $0 == handle.identifier }
@@ -1038,6 +1075,24 @@ public final class ContinuedBackupController: @unchecked Sendable {
         if case .cancelRequested(let disposition, _) = p.state {
             recordCancelledBeforeSubmitReturnLocked(handle.identifier)
             lock.unlock()
+            finishCancelledPendingLaunch(handle, disposition: disposition)
+            return
+        }
+        let engineCycle = t.engine.cycleSnapshot
+        if engineCycle.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = engineCycle.settledGeneration
+        }
+        if !isPendingStillValidLocked(p, engineCycle: engineCycle, hasOpenPicked: openPicked) {
+            if case .submitting = p.state {
+                recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            }
+            let outcome = ContinuedBackupPolicy.shouldCancelPending(
+                view: latestView ?? EngineView(state: .idle, pending: 0, doneThisRound: p.maxTotalItems),
+                hasOpenPicked: openPicked
+            ) ?? .completed
+            let disposition = makeDispositionLocked(for: outcome, pending: p)
+            lock.unlock()
+            logger.log("continued task: rejected stale launch for settled cycle (\(handle.identifier) pendingGen=\(p.cycleGeneration.map(String.init) ?? "none") engineGen=\(engineCycle.generation) settled=\(engineCycle.settledGeneration) active=\(engineCycle.isActive))")
             finishCancelledPendingLaunch(handle, disposition: disposition)
             return
         }
