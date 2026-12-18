@@ -58,6 +58,78 @@ public actor FlowEngine {
     /// 每次 order / 意图写入后 +1：UI 投影据此重读账目。
     public private(set) var revision: Int64 = 0
 
+    /// 单调递增的引擎轮次状态快照：供持续后台任务准入与撤单原子校验当前轮次是否已提前终态收口。
+    public struct CycleSnapshot: Equatable, Sendable {
+        public let generation: UInt64
+        public let settledGeneration: UInt64
+        public let isActive: Bool
+
+        public init(generation: UInt64 = 0, settledGeneration: UInt64 = 0, isActive: Bool = false) {
+            self.generation = generation
+            self.settledGeneration = settledGeneration
+            self.isActive = isActive
+        }
+    }
+
+    private final class CycleStateBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var generation: UInt64 = 0
+        private var settledGeneration: UInt64 = 0
+        private var isActive = false
+
+        func snapshot() -> CycleSnapshot {
+            lock.lock(); defer { lock.unlock() }
+            return CycleSnapshot(generation: generation, settledGeneration: settledGeneration, isActive: isActive)
+        }
+
+        var currentGeneration: UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            return generation
+        }
+
+        func beginCycle() -> UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            generation &+= 1
+            isActive = true
+            return generation
+        }
+
+        func coalesceTrigger() -> UInt64 {
+            lock.lock(); defer { lock.unlock() }
+            generation &+= 1
+            isActive = true
+            return generation
+        }
+
+        func markSettled(upTo gen: UInt64) {
+            lock.lock(); defer { lock.unlock() }
+            if gen > settledGeneration {
+                settledGeneration = gen
+            }
+        }
+
+        func markSettledCurrent() {
+            lock.lock(); defer { lock.unlock() }
+            if generation > settledGeneration {
+                settledGeneration = generation
+            }
+        }
+
+        func endCycle() {
+            lock.lock(); defer { lock.unlock() }
+            isActive = false
+            if generation > settledGeneration {
+                settledGeneration = generation
+            }
+        }
+    }
+
+    private let cycleBox = CycleStateBox()
+    private var activeRunGeneration: UInt64 = 0
+
+    /// 线程安全的当前轮次代次与终态快照（叶锁，不与引擎 actor 互锁）。
+    nonisolated public var cycleSnapshot: CycleSnapshot { cycleBox.snapshot() }
+
     private var cycleTask: Task<Void, Never>?
     private var cycleActive = false
     private var pendingTriggers: [TriggerReason] = []
@@ -288,33 +360,46 @@ public actor FlowEngine {
     /// 触发唯一入口（在跑时合并）；暂停中只记意图并重算待办。返回 true 表示新起了循环。
     @discardableResult
     public func trigger(_ reason: TriggerReason) async -> Bool {
+        await triggerAndCaptureGeneration(reason).started
+    }
+
+    /// 触发并同步捕获对应轮次代次；阻塞/暂停未入队时返回 nil，供持续后台任务原子准入校验。
+    public func triggerCapturingCycle(_ reason: TriggerReason) async -> UInt64? {
+        await triggerAndCaptureGeneration(reason).generation
+    }
+
+    private func triggerAndCaptureGeneration(_ reason: TriggerReason) async -> (started: Bool, generation: UInt64?) {
         if reason == .scopeAdded {
             do { try store.markScanDirty() } catch { log("trigger \(reason): mark scan dirty failed (\(error))") }
         }
         guard writeAllowed() else {
             log("trigger \(reason.rawValue): blocked by entitlement read-only mode (prefs preserved)")
             await suspendForReadOnlyEntitlement()
-            return false
+            return (false, nil)
         }
         if control.paused() {
             log("trigger \(reason.rawValue): paused by user, only intent recorded")
             await refreshPending()
-            return false
+            return (false, nil)
         }
         if !pendingTriggers.contains(reason) { pendingTriggers.append(reason) }
         if cycleActive {
+            let gen = cycleBox.coalesceTrigger()
             log("trigger \(reason.rawValue) coalesced into the running cycle")
             if Self.recountWhileRunning.contains(reason) { await refreshPending() }
-            return false
+            return (false, gen)
         }
-        startCycle()
-        return true
+        let gen = startCycle()
+        return (true, gen)
     }
 
-    private func startCycle() {
+    @discardableResult
+    private func startCycle() -> UInt64 {
         pendingStopReason = nil
         cycleActive = true
+        let gen = cycleBox.beginCycle()
         cycleTask = Task { await self.drain() }
+        return gen
     }
 
     private func cancelAndJoinCycle() async {
@@ -340,6 +425,7 @@ public actor FlowEngine {
         }
         // 先记下被打断的轮次以便挂入暂停决策审计。
         let interrupted = (try? store.openRoundId()) ?? nil
+        cycleBox.markSettledCurrent()
         setPausedFlag(true)
         pendingTriggers.removeAll()
         pendingStopReason = nil
@@ -352,6 +438,7 @@ public actor FlowEngine {
 
     /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
+        cycleBox.markSettledCurrent()
         pendingTriggers.removeAll()
         pendingStopReason = nil
         await cancelAndJoinCycle()
@@ -390,20 +477,24 @@ public actor FlowEngine {
     /// 继续只在「已暂停」有效；回到入口（续传 + 对账：暂停期间只改了意图，待办现算）。
     @discardableResult
     public func resume() async -> Bool {
+        await resumeCapturingCycle() != nil
+    }
+
+    /// 继续并在同一 actor 轮次捕获本轮分配的代次；未处于暂停态或受只读门禁拦截时返回 nil。
+    public func resumeCapturingCycle() async -> UInt64? {
         guard writeAllowed() else {
             log("resume ignored: entitlement read-only")
-            return false
+            return nil
         }
         guard control.paused() else {
             log("resume ignored: not paused")
-            return false
+            return nil
         }
         setPausedFlag(false)
         setWait(nil)
         do { try store.appendAudit(audit(AuditKinds.roundControlled, ["action": "continue"])) } catch { log("resume: audit failed (\(error))") }
         bump()
-        await trigger(.userContinue)
-        return true
+        return await triggerAndCaptureGeneration(.userContinue).generation
     }
 
     /// 「取消剩余 N 张」弹窗那一刻的边界 + 张数：与计数是**同一个差集**。
@@ -452,10 +543,15 @@ public actor FlowEngine {
     /// 用户点「重试」：当前 FAILED 改回待传输（不受兜底次数上限），然后叫醒循环。
     @discardableResult
     public func retryFailed() async throws -> Int {
+        try await retryFailedCapturingCycle().retried
+    }
+
+    /// 用户点「重试」并同步捕获对应触发代次，供持续后台任务原子校验短轮次是否已提前结束。
+    public func retryFailedCapturingCycle() async throws -> (retried: Int, cycleGeneration: UInt64?) {
         let n = try store.retryFailed(audit: audit(AuditKinds.roundControlled, ["action": "retry"]))
         bump()
-        await trigger(.retryFailed)
-        return n
+        let gen = await triggerAndCaptureGeneration(.retryFailed).generation
+        return (n, gen)
     }
 
     /// 执行窗口到期通知：因 iOS 租约是多窗口并集且信号异步到达，在此按实时租约决定停不停；
@@ -574,6 +670,7 @@ public actor FlowEngine {
         waitReason = reason
         paused = control.paused()
         status = LoopStatus(phase: .idle, waitReason: reason)
+        cycleBox.markSettled(upTo: activeRunGeneration)
         publish()
         registerWake(reason)
     }
@@ -588,6 +685,7 @@ public actor FlowEngine {
             waitReason = nil
             paused = control.paused()
             status = LoopStatus(phase: .idle)
+            cycleBox.markSettled(upTo: activeRunGeneration)
             publish()
         }
     }
@@ -599,18 +697,26 @@ public actor FlowEngine {
             while !pendingTriggers.isEmpty && !Task.isCancelled {
                 let reasons = pendingTriggers
                 pendingTriggers.removeAll()
+                activeRunGeneration = cycleBox.currentGeneration
                 do {
                     try await runCycle(reasons)
                 } catch is CancellationError {
+                    cycleBox.markSettled(upTo: activeRunGeneration)
                     break
                 } catch {
-                    if Task.isCancelled { break }
+                    if Task.isCancelled {
+                        cycleBox.markSettled(upTo: activeRunGeneration)
+                        break
+                    }
                     // 一轮失败（例如本地数据库写入抛错）不能让引擎死掉：进「等待中」（原因可见）并按退避登记唤醒。
                     log("cycle \(reasons.map(\.rawValue)) failed: \(type(of: error)): \(error)")
                     settle(.unexpectedError)
                 }
             }
-            if status.phase != .idle && pendingStopReason == nil { setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason)) }
+            if status.phase != .idle && pendingStopReason == nil {
+                cycleBox.markSettled(upTo: activeRunGeneration)
+                setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason))
+            }
             // 非结构化 Task 不继承取消，保证收尾完成；再检查期间新到达的触发以免丢失。
             await Task { await self.refreshPending(); await self.afterCycle() }.value
             if pendingTriggers.isEmpty || Task.isCancelled { break }
@@ -622,6 +728,7 @@ public actor FlowEngine {
         }
         cycleActive = false
         cycleTask = nil
+        cycleBox.endCycle()
     }
 
     private func runCycle(_ reasons: [TriggerReason]) async throws {
@@ -737,7 +844,10 @@ public actor FlowEngine {
         } catch {
             throw error
         }
-        if !control.paused() { settle(exit) } else { setStatus(LoopStatus(phase: .idle)) }
+        if !control.paused() { settle(exit) } else {
+            cycleBox.markSettled(upTo: activeRunGeneration)
+            setStatus(LoopStatus(phase: .idle))
+        }
         if exit == nil && !control.paused() && pendingStopReason == nil { recovered("round finished") }
     }
 

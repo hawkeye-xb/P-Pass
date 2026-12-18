@@ -382,14 +382,18 @@ final class ContinuedTaskProcessLedger: @unchecked Sendable {
     }
 }
 
-/// 保证持续后台任务的 `setTaskCompleted(success:)` 与 `continuedTask` 执行窗口开关成对且原子闭合，
-/// 并在过期或提前收口发生时同步阻断并发监视 Task 与延迟启动回调打开游离租约。
+/// 保证持续后台任务的 `setTaskCompleted(success:)` 与 `continuedTask` 独立令牌租约成对且原子闭合，
+/// 并在过期或提前收口发生时同步阻断并发监视 Task 与延迟启动回调打开或越权关闭租约。
 private final class ContinuedCompletionOnce: @unchecked Sendable {
+    struct ExpirationWin: Sendable {
+        let leaseToken: ContinuedLeaseToken?
+    }
+
     private let lock = NSLock()
     private let handleLock = NSLock()
     private var done = false
     private var expired = false
-    private var windowOpened = false
+    private var leaseToken: ContinuedLeaseToken?
     private var handleClosed = false
     private var monitorTask: Task<Void, Never>?
     private let handle: any ContinuedProcessingTaskHandle
@@ -412,14 +416,13 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         return done || expired
     }
 
-    /// 仅在会话尚未完成/过期时原子化打开 `continuedTask` 租约；避免暂停穿插在发布 `active` 与开窗之间造成租约泄漏。
+    /// 仅在会话尚未完成/过期时原子化打开本会话专属的 `continuedTask` 租约令牌；避免暂停穿插造成租约泄漏。
     func openWindowIfActive() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !done, !expired else { return false }
-        if !windowOpened {
-            windowOpened = true
-            window.setContinuedTask(true)
+        if leaseToken == nil {
+            leaseToken = window.openContinuedTaskLease()
         }
         return true
     }
@@ -432,18 +435,20 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         if shouldCancel { task.cancel() }
     }
 
-    func markExpired() {
+    /// 仅由首次赢得本会话终态转换的到期回调获得本会话自有 `leaseToken`，已闭合或重复触发返回 nil。
+    func claimExpiration() -> ExpirationWin? {
         lock.lock()
+        guard !done, !expired else {
+            lock.unlock()
+            return nil
+        }
         expired = true
-        let shouldCloseWindow = windowOpened
-        windowOpened = false
+        let token = leaseToken
         let task = monitorTask
         monitorTask = nil
         lock.unlock()
-        if shouldCloseWindow {
-            window.setContinuedTask(false)
-        }
         task?.cancel()
+        return ExpirationWin(leaseToken: token)
     }
 
     func performHandleUpdate(_ body: () -> Void) {
@@ -460,14 +465,14 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
             return
         }
         done = true
-        let shouldCloseWindow = windowOpened
-        windowOpened = false
+        let tokenToClose = leaseToken
+        leaseToken = nil
         let task = monitorTask
         monitorTask = nil
         lock.unlock()
         task?.cancel()
-        if shouldCloseWindow {
-            window.setContinuedTask(false)
+        if let tokenToClose {
+            window.closeContinuedTaskLease(tokenToClose)
         }
         onClose(handle.identifier)
         handleLock.lock()
@@ -507,6 +512,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
 
         let identifier: String
+        var cycleGeneration: UInt64?
         let initialTotalItems: Int
         var maxTotalItems: Int
         var state: State
@@ -536,6 +542,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private let onRecordSubmitted: @Sendable (String) -> Void
     private let onReleaseSubmitted: @Sendable (String) -> Void
     private let onBeforeOpenWindow: @Sendable () -> Void
+    private let onBeforeExpireTask: @Sendable () -> Void
+    private let onAfterExpireTask: @Sendable () -> Void
     private let titleThrottleInterval: TimeInterval
 
     private var target: Target?
@@ -543,6 +551,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private var active: ActiveSession?
     private var latestView: EngineView?
     private var latestPicked: PickedBatchSummary?
+    private var settledCycleGeneration: UInt64 = 0
+    private var latestViewTerminal = false
     private var cleanlyCancelledPending: [String: PendingCancelDisposition] = [:]
     private var cleanlyCancelledOrder: [String] = []
     private var cancelledBeforeSubmitReturn: [String] = []
@@ -585,6 +595,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
         onRecordSubmitted: @escaping @Sendable (String) -> Void = { _ in },
         onReleaseSubmitted: @escaping @Sendable (String) -> Void = { _ in },
         onBeforeOpenWindow: @escaping @Sendable () -> Void = {},
+        onBeforeExpireTask: @escaping @Sendable () -> Void = {},
+        onAfterExpireTask: @escaping @Sendable () -> Void = {},
         titleThrottleInterval: TimeInterval = ContinuedBackupProgressTracker.defaultTitleThrottleInterval
     ) {
         self.logger = logger
@@ -596,6 +608,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
         self.onRecordSubmitted = onRecordSubmitted
         self.onReleaseSubmitted = onReleaseSubmitted
         self.onBeforeOpenWindow = onBeforeOpenWindow
+        self.onBeforeExpireTask = onBeforeExpireTask
+        self.onAfterExpireTask = onAfterExpireTask
         self.titleThrottleInterval = titleThrottleInterval
     }
 
@@ -617,12 +631,32 @@ public final class ContinuedBackupController: @unchecked Sendable {
         lock.unlock()
     }
 
+    private func isCycleAdmissibleLocked(
+        requestedGeneration: UInt64?,
+        engineCycle: FlowEngine.CycleSnapshot
+    ) -> Bool {
+        if let requested = requestedGeneration {
+            return requested > 0
+                && engineCycle.isActive
+                && engineCycle.generation >= requested
+                && engineCycle.settledGeneration < requested
+                && settledCycleGeneration < requested
+        }
+        if engineCycle.generation > 0 {
+            return engineCycle.isActive
+                && engineCycle.settledGeneration < engineCycle.generation
+                && settledCycleGeneration < engineCycle.generation
+        }
+        return !latestViewTerminal
+    }
+
     /// 申请持续后台任务。返回 true 表示已提交（或已有活跃/挂起会话覆盖）。
     @discardableResult
     public func request(
         origin: ContinuedBackupOrigin,
         context: ContinuedBackupContext,
-        initialDisplay: ContinuedBackupDisplay
+        initialDisplay: ContinuedBackupDisplay,
+        cycleGeneration: UInt64? = nil
     ) -> Bool {
         guard ContinuedBackupPolicy.shouldSubmit(origin: origin, context: context) else {
             return false
@@ -632,7 +666,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         let identifier: String
         lock.lock()
-        guard target != nil else {
+        guard let t = target else {
             lock.unlock()
             return false
         }
@@ -640,9 +674,25 @@ public final class ContinuedBackupController: @unchecked Sendable {
             lock.unlock()
             return true
         }
-        if let existing = pending {
+        let engineCycle = t.engine.cycleSnapshot
+        if engineCycle.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = engineCycle.settledGeneration
+        }
+        guard isCycleAdmissibleLocked(requestedGeneration: cycleGeneration, engineCycle: engineCycle) else {
+            lock.unlock()
+            logger.log("continued task: rejected orphan submission (requestedGen=\(cycleGeneration.map(String.init) ?? "none") engineGen=\(engineCycle.generation) settled=\(engineCycle.settledGeneration) active=\(engineCycle.isActive))")
+            return false
+        }
+        if var existing = pending {
             switch existing.state {
             case .submitting, .submitted:
+                if let requested = cycleGeneration {
+                    existing.cycleGeneration = max(existing.cycleGeneration ?? 0, requested)
+                } else if engineCycle.generation > 0 {
+                    existing.cycleGeneration = max(existing.cycleGeneration ?? 0, engineCycle.generation)
+                }
+                existing.maxTotalItems = max(existing.maxTotalItems, initialDisplay.totalItems)
+                pending = existing
                 lock.unlock()
                 return true
             case .cancelRequested:
@@ -652,7 +702,14 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         identifier = makeIdentifier()
         let safeTotal = max(initialDisplay.totalItems, 1)
-        pending = PendingRequest(identifier: identifier, initialTotalItems: safeTotal, maxTotalItems: safeTotal, state: .submitting)
+        let trackedGen = cycleGeneration ?? (engineCycle.generation > 0 ? engineCycle.generation : nil)
+        pending = PendingRequest(
+            identifier: identifier,
+            cycleGeneration: trackedGen,
+            initialTotalItems: safeTotal,
+            maxTotalItems: safeTotal,
+            state: .submitting
+        )
         lock.unlock()
 
         onRecordSubmitted(identifier)
@@ -685,9 +742,23 @@ public final class ContinuedBackupController: @unchecked Sendable {
         if var p = pending, p.identifier == identifier {
             switch p.state {
             case .submitting:
-                p.state = .submitted
-                pending = p
-                postAction = .active
+                let currentCycle = target?.engine.cycleSnapshot ?? FlowEngine.CycleSnapshot(generation: 0, settledGeneration: 0, isActive: false)
+                if currentCycle.settledGeneration > settledCycleGeneration {
+                    settledCycleGeneration = currentCycle.settledGeneration
+                }
+                if !isCycleAdmissibleLocked(requestedGeneration: p.cycleGeneration, engineCycle: currentCycle) {
+                    pending = nil
+                    let outcome = ContinuedBackupPolicy.shouldCancelPending(
+                        view: latestView ?? EngineView(state: .idle, pending: 0, doneThisRound: p.maxTotalItems),
+                        hasOpenPicked: false
+                    ) ?? .completed
+                    recordCancelledPendingLocked(identifier, disposition: makeDispositionLocked(for: outcome, pending: p))
+                    postAction = .cancelNow("cycle_settled_during_submit")
+                } else {
+                    p.state = .submitted
+                    pending = p
+                    postAction = .active
+                }
             case .cancelRequested(let disposition, let reason):
                 pending = nil
                 recordCancelledPendingLocked(identifier, disposition: disposition)
@@ -721,40 +792,79 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
     /// 引擎状态流回推细粒度进度至活跃持续后台任务句柄；若请求尚在 `pending` 阶段且引擎已结束/暂停/进入非接力等待态，立即撤单。
     public func updateProgress(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) {
-        let pendingCheck: (id: String, hasOpenPicked: @Sendable () -> Bool)?
+        let hasOpenPickedFn: (@Sendable () -> Bool)?
+        lock.lock()
+        hasOpenPickedFn = target?.hasOpenPicked
+        lock.unlock()
+        let openPicked = hasOpenPickedFn?() ?? false
+        let cancelOutcome = ContinuedBackupPolicy.shouldCancelPending(view: view, hasOpenPicked: openPicked)
+        let cancelReason = "engine_\(view.state.rawValue)"
+
+        let submittedIdToCancel: String?
+        let deferredIdToLog: String?
         lock.lock()
         latestView = view
         latestPicked = picked
+        latestViewTerminal = (cancelOutcome != nil)
+        let engineSnap = target?.engine.cycleSnapshot
+        if let snap = engineSnap, snap.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = snap.settledGeneration
+        }
         if var p = pending {
             let snap = ContinuedBackupSnapshot.from(view: view, picked: picked, includeSettledPicked: true)
             p.maxTotalItems = max(p.maxTotalItems, snap.totalItems)
             pending = p
-            if active == nil {
-                switch p.state {
-                case .submitting, .submitted:
-                    pendingCheck = (p.identifier, target?.hasOpenPicked ?? { false })
-                case .cancelRequested:
-                    pendingCheck = nil
-                }
-            } else {
-                pendingCheck = nil
-            }
-        } else {
-            pendingCheck = nil
         }
         let session = active
+        if session == nil, var p = pending, let outcome = cancelOutcome {
+            let keepForQueuedNextGeneration: Bool
+            if view.state == .idle,
+               let pendingGen = p.cycleGeneration,
+               let engineSnap,
+               engineSnap.isActive,
+               engineSnap.settledGeneration < pendingGen {
+                keepForQueuedNextGeneration = true
+            } else {
+                keepForQueuedNextGeneration = false
+            }
+            if !keepForQueuedNextGeneration {
+                let disposition = makeDispositionLocked(for: outcome, pending: p)
+                switch p.state {
+                case .submitting:
+                    p.state = .cancelRequested(disposition, reason: cancelReason)
+                    pending = p
+                    submittedIdToCancel = nil
+                    deferredIdToLog = p.identifier
+                case .cancelRequested:
+                    submittedIdToCancel = nil
+                    deferredIdToLog = nil
+                case .submitted:
+                    pending = nil
+                    recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                    submittedIdToCancel = p.identifier
+                    deferredIdToLog = nil
+                }
+            } else {
+                submittedIdToCancel = nil
+                deferredIdToLog = nil
+            }
+        } else {
+            submittedIdToCancel = nil
+            deferredIdToLog = nil
+        }
         lock.unlock()
 
         if let session {
             applyProgress(session: session, view: view, picked: picked, now: now)
             return
         }
-        guard let pendingCheck else { return }
-        let openPicked = pendingCheck.hasOpenPicked()
-        guard let outcome = ContinuedBackupPolicy.shouldCancelPending(view: view, hasOpenPicked: openPicked) else {
-            return
+        if let id = submittedIdToCancel {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id) reason=\(cancelReason))")
+        } else if let id = deferredIdToLog {
+            logger.log("continued task: deferred cancel until submit returns (\(id) reason=\(cancelReason))")
         }
-        cancelPending(matchingIdentifier: pendingCheck.id, outcome: outcome, reason: "engine_\(view.state.rawValue)")
     }
 
     /// 回到前台等场景撤销尚未启动的 `pending` 持续任务请求（不影响已拉起的活跃会话）。
@@ -859,36 +969,6 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
     }
 
-    private func cancelPending(matchingIdentifier identifier: String, outcome: ContinuedBackupOutcome, reason: String) {
-        let submittedId: String?
-        lock.lock()
-        guard var p = pending, p.identifier == identifier else {
-            lock.unlock()
-            return
-        }
-        let disposition = makeDispositionLocked(for: outcome, pending: p)
-        switch p.state {
-        case .submitting:
-            p.state = .cancelRequested(disposition, reason: reason)
-            pending = p
-            submittedId = nil
-        case .cancelRequested:
-            submittedId = nil
-        case .submitted:
-            pending = nil
-            recordCancelledPendingLocked(p.identifier, disposition: disposition)
-            submittedId = p.identifier
-        }
-        lock.unlock()
-        if let id = submittedId {
-            cancelIdentifier(id)
-            onReleaseSubmitted(id)
-            logger.log("continued task: cancelled pending (\(id) reason=\(reason))")
-        } else {
-            logger.log("continued task: deferred cancel until submit returns (\(identifier) reason=\(reason))")
-        }
-    }
-
     private func makeDispositionLocked(for outcome: ContinuedBackupOutcome, pending: PendingRequest) -> PendingCancelDisposition {
         let snapshot: ContinuedBackupSnapshot
         if let view = latestView {
@@ -974,6 +1054,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let snapshotPicked = latestPicked
         let notifyOpened = onWindowOpened
         let beforeOpen = onBeforeOpenWindow
+        let beforeExpire = onBeforeExpireTask
+        let afterExpire = onAfterExpireTask
         lock.unlock()
 
         beforeOpen()
@@ -987,12 +1069,16 @@ public final class ContinuedBackupController: @unchecked Sendable {
             handle.progress.totalUnitCount = initialTotalUnits
             handle.progress.completedUnitCount = 0
             handle.setExpirationHandler { [weak self] in
-                completion.markExpired()
+                guard let win = completion.claimExpiration() else { return }
                 self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
                 Task {
-                    // 严禁调用 engine.pause()：只关闭 continuedTask 窗口位并交由 onLeaseExpired 发 flow.suspend → EXECUTION_BLOCKED。
-                    await BackgroundRun.expireContinued(engine: t.engine, window: t.window)
+                    beforeExpire()
+                    // 严禁调用 engine.pause()：仅当本会话赢得终态转换时才按自有租约令牌关闭窗口并交由 onLeaseExpired 收口。
+                    if let token = win.leaseToken {
+                        await BackgroundRun.expireContinued(engine: t.engine, window: t.window, leaseToken: token)
+                    }
                     completion.complete(success: false, allowWhenExpired: true)
+                    afterExpire()
                 }
             }
         }

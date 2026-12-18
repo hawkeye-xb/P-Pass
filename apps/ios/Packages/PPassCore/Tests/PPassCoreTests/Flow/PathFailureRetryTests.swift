@@ -466,7 +466,7 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         )
         controller.setTarget(engine: rig.engine, window: window)
 
-        window.setContinuedTask(true)
+        window.setAppActive(true)
         await rig.engine.trigger(.userContinue)
         await eventually("continued task entered backoff") { rig.sleeps.get() == [2_000] }
 
@@ -475,6 +475,7 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         let req = try XCTUnwrap(submitted.get().first)
         let handle = FakeContinuedHandle(identifier: req.id)
         req.launch(handle)
+        window.setAppActive(false)
 
         let expire = try XCTUnwrap(handle.expiration.get())
         expire()

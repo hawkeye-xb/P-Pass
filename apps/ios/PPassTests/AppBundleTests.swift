@@ -3,6 +3,7 @@ import BackgroundTasks
 #endif
 @testable import PPass
 import PPassCore
+import UIKit
 import XCTest
 
 /// 宿主 App 能被装进模拟器、测试 bundle 能注入并读到它的 Info.plist。
@@ -123,5 +124,186 @@ final class AppBundleTests: XCTestCase {
             XCTAssertTrue(registered, "iOS 26+ 真机必须接受 com.hawkeyexb.ppass.continued.* 动态标识注册")
         }
         #endif
+    }
+
+    /// #2427 R2 阻断 3 确定性交错反证：异步手选/重试回调恢复到主线程提交边界时，
+    /// 若系统已切为 `.inactive` 或 `.background`（即使旧缓存标志 `window.isAppActive` 仍为 true），
+    /// 必须实时拦截提交且验证检查均在主线程同步完成。
+    func testContinuedBackupSubmitBoundaryVerifiesLiveMainThreadActiveState() async {
+        struct StubPickedPayload: PickedPayload {}
+
+        // 1. 实时前台激活真值表
+        let truthCases: [(UIApplication.State, [UIScene.ActivationState], Bool)] = [
+            (.active, [.foregroundActive], true),
+            (.active, [], true),
+            (.inactive, [.foregroundInactive], false),
+            (.inactive, [.foregroundActive], false),
+            (.active, [.foregroundInactive], false),
+            (.background, [.background], false),
+            (.active, [.background], false),
+        ]
+        for (appState, scenes, expected) in truthCases {
+            let actual = await MainActor.run {
+                LiveBackend.isSystemForegroundActive(applicationState: appState, sceneStates: scenes)
+            }
+            XCTAssertEqual(actual, expected, "appState=\(appState.rawValue) scenes=\(scenes.map(\.rawValue))")
+        }
+
+        // 2. 确定性交错：异步手选/重试在非主线程恢复期间 App 已退至 .inactive（缓存 window.isAppActive 仍为 true）
+        final class AtomicState: @unchecked Sendable {
+            private let lock = NSLock()
+            private var appState: UIApplication.State = .active
+            private var scenes: [UIScene.ActivationState] = [.foregroundActive]
+            private var checkOnMainFlags: [Bool] = []
+            private var submitCount = 0
+            private var lastSubmittedContext: ContinuedBackupContext?
+            private var submitOnMainFlags: [Bool] = []
+
+            func snapshotLive() -> (UIApplication.State, [UIScene.ActivationState]) {
+                lock.lock(); defer { lock.unlock() }
+                return (appState, scenes)
+            }
+
+            func setLive(_ app: UIApplication.State, _ sceneList: [UIScene.ActivationState]) {
+                lock.lock(); defer { lock.unlock() }
+                appState = app
+                scenes = sceneList
+            }
+
+            func recordCheck(isMainThread: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                checkOnMainFlags.append(isMainThread)
+            }
+
+            func recordSubmit(context: ContinuedBackupContext, isMainThread: Bool) {
+                lock.lock(); defer { lock.unlock() }
+                submitCount += 1
+                lastSubmittedContext = context
+                submitOnMainFlags.append(isMainThread)
+            }
+
+            func snapshotResults() -> (checks: [Bool], submits: Int, context: ContinuedBackupContext?, submitMain: [Bool]) {
+                lock.lock(); defer { lock.unlock() }
+                return (checkOnMainFlags, submitCount, lastSubmittedContext, submitOnMainFlags)
+            }
+        }
+
+        let window = ExecutionWindow()
+        window.setAppActive(true) // 陈旧缓存标志位刻意维持 true（.inactive 不刷新它）
+
+        let state = AtomicState()
+        let asyncStarted = DispatchSemaphore(value: 0)
+        let allowAsyncSubmit = DispatchSemaphore(value: 0)
+
+        let pickedTask = Task.detached { () -> Bool in
+            asyncStarted.signal()
+            _ = allowAsyncSubmit.wait(timeout: .now() + 5)
+            return await LiveBackend.requestContinuedBackupAtMainBoundary(
+                origin: .foregroundPicked,
+                canWrite: { true },
+                isLiveForegroundActive: {
+                    state.recordCheck(isMainThread: Thread.isMainThread)
+                    let (app, scenes) = state.snapshotLive()
+                    return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+                },
+                isPaired: true,
+                readWindowPhase: { window.status.phase },
+                readProcessingPicked: { window.status.processingPicked },
+                readLatestView: { EngineView(state: .running, pending: 0, doneThisRound: 0, processingPicked: true) },
+                readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+                readHasOpenPicked: { true },
+                submit: { _, ctx, _ in
+                    state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                    return true
+                }
+            )
+        }
+
+        XCTAssertEqual(asyncStarted.wait(timeout: .now() + 5), .success)
+        // App 此时切入 .inactive（如系统弹窗、控制中心或锁屏前过渡），缓存 window.isAppActive 仍为 true
+        state.setLive(.inactive, [.foregroundInactive])
+        XCTAssertTrue(window.isAppActive, "验证旧缓存标志位尚未更新场景")
+        allowAsyncSubmit.signal()
+
+        let pickedSubmitted = await pickedTask.value
+        XCTAssertFalse(pickedSubmitted, ".inactive 态下即使缓存 window.isAppActive=true 也绝不能提交持续任务")
+        var snap = state.snapshotResults()
+        XCTAssertEqual(snap.submits, 0)
+        XCTAssertEqual(snap.checks, [true])
+
+        // 用户点击重试回调也在 .inactive 返回
+        let retryInInactive = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: {
+                state.recordCheck(isMainThread: Thread.isMainThread)
+                let (app, scenes) = state.snapshotLive()
+                return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+            },
+            isPaired: true,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { EngineView(state: .running, pending: 1, doneThisRound: 0) },
+            readPickedSummary: { nil },
+            readHasOpenPicked: { false },
+            submit: { _, ctx, _ in
+                state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                return true
+            }
+        )
+        XCTAssertFalse(retryInInactive)
+        XCTAssertEqual(state.snapshotResults().submits, 0)
+
+        // App 进入 .background 也必须拦截
+        state.setLive(.background, [.background])
+        let inBackground = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: {
+                state.recordCheck(isMainThread: Thread.isMainThread)
+                let (app, scenes) = state.snapshotLive()
+                return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+            },
+            isPaired: true,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { EngineView(state: .running, pending: 1, doneThisRound: 0) },
+            readPickedSummary: { nil },
+            readHasOpenPicked: { false },
+            submit: { _, ctx, _ in
+                state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                return true
+            }
+        )
+        XCTAssertFalse(inBackground)
+        XCTAssertEqual(state.snapshotResults().submits, 0)
+
+        // 真正回到活跃前台 .active + .foregroundActive 才允许在主线程放行
+        state.setLive(.active, [.foregroundActive])
+        let inActive = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundPicked,
+            canWrite: { true },
+            isLiveForegroundActive: {
+                state.recordCheck(isMainThread: Thread.isMainThread)
+                let (app, scenes) = state.snapshotLive()
+                return LiveBackend.isSystemForegroundActive(applicationState: app, sceneStates: scenes)
+            },
+            isPaired: true,
+            readWindowPhase: { window.status.phase },
+            readProcessingPicked: { window.status.processingPicked },
+            readLatestView: { EngineView(state: .running, pending: 0, doneThisRound: 0, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            submit: { _, ctx, _ in
+                state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
+                return true
+            }
+        )
+        XCTAssertTrue(inActive)
+        snap = state.snapshotResults()
+        XCTAssertEqual(snap.submits, 1)
+        XCTAssertEqual(snap.submitMain, [true])
+        XCTAssertEqual(snap.context?.isForeground, true)
+        XCTAssertTrue(snap.checks.allSatisfy { $0 })
     }
 }
