@@ -1,16 +1,25 @@
 package com.hawkeyexb.ppass.ui
 
+import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -18,6 +27,7 @@ import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.SemanticsNodeInteractionCollection
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -176,12 +186,95 @@ class ViewerRealPagesRobolectricComposeTest {
     }
 
     @Test
+    fun overlaySiblingBarrierBlocksUncoveredGapClicksWithoutInterceptingForegroundSlowDrag() {
+        var overlayVisible by mutableStateOf(true)
+        var underlyingClicks = 0
+        var dragAccumX by mutableFloatStateOf(0f)
+
+        compose.setContent {
+            PPTheme {
+                Box(Modifier.width(390.dp).height(640.dp)) {
+                    OverlayPreservingHost(
+                        overlayVisible = overlayVisible,
+                        overlayTestTag = "barrier_test_overlay",
+                        content = {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("underlying_click_box")
+                                    .clickable { underlyingClicks++ },
+                            )
+                        },
+                        overlay = {
+                            Box(Modifier.fillMaxSize()) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .size(200.dp)
+                                        .testTag("overlay_uncovered_gap"),
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .size(260.dp)
+                                        .testTag("overlay_drag_target")
+                                        .pointerInput(Unit) {
+                                            detectHorizontalDragGestures { _, dragAmount ->
+                                                dragAccumX += kotlin.math.abs(dragAmount)
+                                            }
+                                        },
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("underlying_click_box").assertCountEquals(0)
+        assertTrue(
+            compose.onAllNodes(
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.HideFromAccessibility),
+                useUnmergedTree = true,
+            ).fetchSemanticsNodes().isNotEmpty(),
+        )
+
+        // Click on uncovered area of overlay must stop at sibling pointer barrier and never reach underlying box.
+        compose.onNodeWithTag("overlay_uncovered_gap").performClick()
+        compose.waitForIdle()
+        assertEquals("Uncovered overlay clicks must not pass through to underlying box", 0, underlyingClicks)
+
+        // Slow sub-touchSlop horizontal drag inside foreground overlay must never be cancelled by ancestor pass.
+        compose.onNodeWithTag("overlay_drag_target").performTouchInput {
+            down(center)
+            repeat(45) {
+                moveBy(Offset(4f, 0f), delayMillis = 16L)
+            }
+            up()
+        }
+        compose.waitForIdle()
+        assertTrue(
+            "Foreground slow drag must be recognized and accumulate >= 100px (got $dragAccumX)",
+            dragAccumX >= 100f,
+        )
+
+        // Dismiss overlay and confirm underlying clicks work normally again.
+        overlayVisible = false
+        compose.waitForIdle()
+        compose.onNodeWithTag("underlying_click_box").performClick()
+        compose.waitForIdle()
+        assertEquals(1, underlyingClicks)
+    }
+
+    @Test
     fun photosScreenInsideTwoTabsPreservesTailScrollBlocksTouchAndIsolatesSemantics() {
         val localNodeId = "11".repeat(32)
         val assets = (0 until 60).map { i ->
             AssetMeta(
                 hash = hexHash(i + 1),
-                takenAt = 1_767_500_000L + i * 60L,
+                // Keep all 60 items in 2026.01 while giving page 58 (01-04) and page 59 (01-14) distinct compact dates.
+                takenAt = if (i == 59) 1_767_500_000L + 10L * 86_400L else 1_767_500_000L + i * 60L,
                 mediaType = "photo",
                 width = 4032,
                 height = 3024,
@@ -189,6 +282,15 @@ class ViewerRealPagesRobolectricComposeTest {
                 srcDevice = localNodeId,
             )
         }
+        val prevAsset = assets[58]
+        val tailAsset = assets[59]
+        val previewBmp58 = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        val previewBmp59 = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+        thumbCache.put("${prevAsset.hash}/1440", previewBmp58)
+        thumbCache.put("${prevAsset.hash}/256", previewBmp58)
+        thumbCache.put("${tailAsset.hash}/1440", previewBmp59)
+        thumbCache.put("${tailAsset.hash}/256", previewBmp59)
+
         val holder = createPopulatedHolder(
             assets = assets,
             albums = emptyList(),
@@ -243,11 +345,9 @@ class ViewerRealPagesRobolectricComposeTest {
         assertTrue("Expected grid scrolled past top rows, got index=$tailIndex", tailIndex > 0)
 
         // Capture an underlying grid tile bounds before opening MediaViewer.
-        val adjacentAsset = assets[assets.size - 2]
-        val adjacentBounds = compose.onNodeWithTag("selectable_thumb_${adjacentAsset.hash.take(12)}").fetchSemanticsNode().boundsInRoot
+        val adjacentBounds = compose.onNodeWithTag("selectable_thumb_${prevAsset.hash.take(12)}").fetchSemanticsNode().boundsInRoot
 
         // Open MediaViewer on tail photo inside real PhotosScreen (this hides TwoTabs's 64dp bar).
-        val tailAsset = assets.last()
         val tailCellTag = "selectable_thumb_${tailAsset.hash.take(12)}"
         compose.onNodeWithTag(tailCellTag).performClick()
         compose.waitForIdle()
@@ -255,7 +355,9 @@ class ViewerRealPagesRobolectricComposeTest {
         assertTrue("Viewer must be open", photoViewerOpen)
         compose.onAllNodesWithTag("two_tabs_bar").assertCountEquals(0)
         compose.onNodeWithTag("photos_viewer_overlay").assertIsDisplayed()
-        compose.onAllNodesWithTag("viewer_compact_date").firstDisplayed().assertIsDisplayed()
+        compose.onAllNodesWithTag("viewer_compact_date").firstDisplayed()
+            .assertIsDisplayed()
+            .assertTextEquals(viewerCompactDateText(tailAsset.takenAt))
 
         // TalkBack isolation: underlying layer must carry HideFromAccessibility and its children must be unreachable.
         assertTrue(
@@ -267,17 +369,59 @@ class ViewerRealPagesRobolectricComposeTest {
         compose.onAllNodesWithTag("photos_filter_dropdown").assertCountEquals(0)
         compose.onAllNodesWithTag(tailCellTag).assertCountEquals(0)
 
-        // Touch blocking: tapping at underlying tile bounds + swiping on overlay must not leak through or move grid.
+        // Touch isolation + foreground click: tapping over an underlying tile toggles foreground viewer chrome
+        // (after Telephoto's double-tap timeout) without hitting the underlying grid cell or changing scroll.
         compose.onNodeWithTag("photos_viewer_overlay").performTouchInput {
             click(adjacentBounds.center)
-            swipeUp()
         }
+        compose.mainClock.advanceTimeBy(500L)
         compose.waitForIdle()
-        assertTrue("Overlay tap must not dismiss viewer or leak through", photoViewerOpen)
+        assertTrue("Overlay tap must stay in viewer", photoViewerOpen)
+        compose.onAllNodesWithTag("viewer_compact_date").assertCountEquals(0)
         assertEquals(tailIndex, gridState.firstVisibleItemIndex)
         assertEquals(tailOffset, gridState.firstVisibleItemScrollOffset)
 
-        // Dismiss via system Back: restores TwoTabs bottom bar AND keeps exact tail scroll position.
+        compose.onNodeWithTag("photos_viewer_overlay").performTouchInput {
+            click(adjacentBounds.center)
+        }
+        compose.mainClock.advanceTimeBy(500L)
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("viewer_compact_date").firstDisplayed()
+            .assertIsDisplayed()
+            .assertTextEquals(viewerCompactDateText(tailAsset.takenAt))
+
+        // Foreground slow horizontal drag must page HorizontalPager from page 59 (01-14) to page 58 (01-04).
+        compose.onAllNodesWithTag("viewer_media_stage").firstDisplayed().performTouchInput {
+            down(androidx.compose.ui.geometry.Offset(left + 32f, centerY))
+            repeat(75) {
+                moveBy(Offset(4f, 0f), delayMillis = 16L)
+            }
+            up()
+        }
+        compose.waitForIdle()
+        compose.onAllNodesWithTag("viewer_compact_date").firstDisplayed()
+            .assertTextEquals(viewerCompactDateText(prevAsset.takenAt))
+        assertEquals(tailIndex, gridState.firstVisibleItemIndex)
+        assertEquals(tailOffset, gridState.firstVisibleItemScrollOffset)
+
+        // Foreground slow vertical drag down must trigger pull-to-dismiss cleanly without ancestor cancellation.
+        compose.onAllNodesWithTag("viewer_media_stage").firstDisplayed().performTouchInput {
+            down(androidx.compose.ui.geometry.Offset(centerX, top + 120f))
+            repeat(50) {
+                moveBy(Offset(0f, 5f), delayMillis = 16L)
+            }
+            up()
+        }
+        compose.waitForIdle()
+        assertFalse("Slow vertical pull-down must dismiss MediaViewer", photoViewerOpen)
+        compose.onNodeWithTag("two_tabs_bar").assertIsDisplayed()
+        assertEquals(tailIndex, gridState.firstVisibleItemIndex)
+        assertEquals(tailOffset, gridState.firstVisibleItemScrollOffset)
+
+        // Re-open on tail and dismiss via system Back: restores TwoTabs bottom bar AND keeps exact tail scroll position.
+        compose.onNodeWithTag(tailCellTag).performClick()
+        compose.waitForIdle()
+        assertTrue(photoViewerOpen)
         compose.runOnUiThread {
             compose.activity.onBackPressedDispatcher.onBackPressed()
         }

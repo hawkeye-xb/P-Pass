@@ -39,9 +39,13 @@ internal fun OverlayPreservingHost(
             content = content,
         )
         if (overlayVisible) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .blockOverlayTouchThrough(),
+            )
             val baseOverlayModifier = Modifier
                 .fillMaxSize()
-                .blockOverlayTouchThrough()
                 .semantics { isTraversalGroup = true }
             val taggedModifier = if (overlayTestTag != null) {
                 baseOverlayModifier.testTag(overlayTestTag)
@@ -60,7 +64,7 @@ internal fun Modifier.blockOverlayTouchThrough(): Modifier =
     this.pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Final)
+                val event = awaitPointerEvent(PointerEventPass.Main)
                 event.changes.forEach { change ->
                     if (!change.isConsumed) change.consume()
                 }
