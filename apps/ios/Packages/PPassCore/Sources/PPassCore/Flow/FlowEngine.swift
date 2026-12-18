@@ -478,9 +478,34 @@ public actor FlowEngine {
         return (true, gen)
     }
 
-    /// 仅针对明确归属的手选批次代次补发接力触发；若原批次已结束或被新批次替换则立即拒绝，绝不代跑后续新批次。
+    /// 仅针对明确归属的手选批次代次补发接力触发；进入 actor 后复核任务未取消、有效窗口与所属轮次/批次仍匹配，否则直接拒绝。
     @discardableResult
-    public func triggerPickedHandoff(forBatchGeneration expectedBatchGeneration: UInt64) async -> Bool {
+    public func triggerPickedHandoff(
+        forBatchGeneration expectedBatchGeneration: UInt64,
+        expectedSettledCycleGeneration: UInt64? = nil,
+        isHandoffStillValid: (@Sendable () -> Bool)? = nil
+    ) async -> Bool {
+        guard !Task.isCancelled else {
+            log("trigger picked handoff: ignored cancelled handoff task (batch=\(expectedBatchGeneration))")
+            return false
+        }
+        if let isHandoffStillValid, !isHandoffStillValid() {
+            log("trigger picked handoff: ignored closed handoff session (batch=\(expectedBatchGeneration))")
+            return false
+        }
+        guard lease.hasExecutionTime, isForeground() || lease.allowsPickedInBackground else {
+            log("trigger picked handoff: ignored without active execution window (batch=\(expectedBatchGeneration))")
+            return false
+        }
+        if let expectedSettledCycleGeneration {
+            let snap = cycleBox.snapshot()
+            guard snap.generation == expectedSettledCycleGeneration,
+                  snap.settledGeneration == expectedSettledCycleGeneration,
+                  snap.settledReason == .backgroundInterrupted || snap.settledReason == .waiting(.executionBlocked) else {
+                log("trigger picked handoff: ignored superseded settled cycle (expected=\(expectedSettledCycleGeneration) current=\(snap.generation) settled=\(snap.settledGeneration) reason=\(snap.settledReason))")
+                return false
+            }
+        }
         guard expectedBatchGeneration > 0,
               let picked,
               picked.hasOpen(inBatchGeneration: expectedBatchGeneration) else {
@@ -508,6 +533,40 @@ public actor FlowEngine {
         }
         _ = startCycle()
         return true
+    }
+
+    /// 持续后台任务从 `.waiting(.executionBlocked)` 接力继续自动轮次：在 actor 内复核未取消、执行窗与等待原因仍匹配再登记。
+    @discardableResult
+    public func triggerContinuedHandoff(
+        expectedSettledCycleGeneration: UInt64? = nil,
+        isHandoffStillValid: (@Sendable () -> Bool)? = nil
+    ) async -> Bool {
+        guard !Task.isCancelled else {
+            log("trigger continued handoff: ignored cancelled handoff task")
+            return false
+        }
+        if let isHandoffStillValid, !isHandoffStillValid() {
+            log("trigger continued handoff: ignored closed handoff session")
+            return false
+        }
+        guard lease.hasExecutionTime else {
+            log("trigger continued handoff: ignored without active execution window")
+            return false
+        }
+        guard waitReason == .executionBlocked else {
+            log("trigger continued handoff: ignored when not waiting on executionBlocked")
+            return false
+        }
+        if let expectedSettledCycleGeneration {
+            let snap = cycleBox.snapshot()
+            guard snap.generation == expectedSettledCycleGeneration,
+                  snap.settledGeneration == expectedSettledCycleGeneration,
+                  snap.settledReason == .waiting(.executionBlocked) else {
+                log("trigger continued handoff: ignored superseded settled cycle (expected=\(expectedSettledCycleGeneration) current=\(snap.generation) settled=\(snap.settledGeneration) reason=\(snap.settledReason))")
+                return false
+            }
+        }
+        return await triggerAndCaptureGeneration(.userContinue).generation != nil
     }
 
     @discardableResult

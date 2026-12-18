@@ -150,6 +150,7 @@
 "continued_backup_paused_title" = "Backup paused";
 "continued_backup_paused_subtitle" = "Resume anytime in P-Pass";
 "continued_backup_waiting_subtitle" = "Will resume automatically when ready";
+"continued_backup_waiting_foreground_subtitle" = "Return to P-Pass to resume";
 
 /* #2246: iOS-only quiet review prompt banner and persistent More screen App Store rating entry (no StoreKit modal popup). */
 "review_prompt_banner_body" = "%ld photos backed up. If P-Pass helps, please leave a review.";

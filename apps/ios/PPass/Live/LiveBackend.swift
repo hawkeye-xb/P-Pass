@@ -1073,6 +1073,11 @@ final class LiveBackend: @unchecked Sendable {
                 title: L.s("continued_backup_paused_title"),
                 subtitle: L.s("continued_backup_waiting_subtitle")
             )
+        case .waitingRequiresForeground:
+            return (
+                title: L.s("continued_backup_paused_title"),
+                subtitle: L.s("continued_backup_waiting_foreground_subtitle")
+            )
         }
     }
 
@@ -1100,8 +1105,9 @@ final class LiveBackend: @unchecked Sendable {
         readLatestView: @escaping @MainActor @Sendable () -> EngineView,
         readPickedSummary: @escaping @MainActor @Sendable () -> PickedBatchSummary?,
         readHasOpenPicked: @escaping @MainActor @Sendable () -> Bool,
+        readAutoRuleEnabled: @escaping @MainActor @Sendable () -> Bool = { true },
         pickedBatchReceipt: PickedBatchReceipt? = nil,
-        submit: @escaping @MainActor @Sendable (ContinuedBackupOrigin, ContinuedBackupContext, ContinuedBackupDisplay) -> Bool
+        submit: @escaping @MainActor @Sendable (ContinuedBackupOrigin, ContinuedBackupContext, ContinuedBackupDisplay, ContinuedBackupWorkScope) -> Bool
     ) async -> Bool {
         await MainActor.run {
             guard canWrite() else { return false }
@@ -1111,6 +1117,7 @@ final class LiveBackend: @unchecked Sendable {
             let summary = readPickedSummary()
             let hasOpenPicked = readHasOpenPicked()
             let processingPicked = readProcessingPicked() || view.processingPicked
+            let autoRuleEnabled = readAutoRuleEnabled()
             let context = ContinuedBackupContext(
                 isForeground: liveForeground,
                 isPaired: isPaired,
@@ -1119,17 +1126,43 @@ final class LiveBackend: @unchecked Sendable {
                 processingPicked: processingPicked,
                 hasOpenPicked: hasOpenPicked
             )
+            let workScope: ContinuedBackupWorkScope
+            switch origin {
+            case .foregroundPicked:
+                workScope = .pickedOnly
+            case .foregroundUserAction:
+                let pickedFocused = pickedBatchReceipt != nil || hasOpenPicked || processingPicked
+                workScope = (!autoRuleEnabled && pickedFocused) ? .pickedOnly : .includesAuto
+            case .backgroundSilentWake, .foregroundEnteringBackground:
+                workScope = .includesAuto
+            }
             let totalItems: Int
             switch origin {
             case .foregroundPicked:
-                totalItems = max(pickedBatchReceipt?.total ?? 0, summary?.total ?? 0, view.pending, 1)
+                if let receipt = pickedBatchReceipt {
+                    totalItems = max(receipt.total, summary?.total ?? 0, 1)
+                } else {
+                    totalItems = ContinuedBackupSnapshot.from(
+                        view: view,
+                        picked: summary,
+                        includeSettledPicked: hasOpenPicked || processingPicked,
+                        scope: .pickedOnly
+                    ).totalItems
+                }
             case .foregroundUserAction:
-                totalItems = max(view.doneThisRound + view.pending + (summary?.open ?? 0), 1)
+                let hasPicked = pickedBatchReceipt != nil || hasOpenPicked || processingPicked
+                let snapTotal = ContinuedBackupSnapshot.from(
+                    view: view,
+                    picked: summary,
+                    includeSettledPicked: hasPicked,
+                    scope: workScope
+                ).totalItems
+                totalItems = max(pickedBatchReceipt?.total ?? 0, snapTotal, 1)
             case .backgroundSilentWake, .foregroundEnteringBackground:
                 totalItems = 1
             }
             let initial = ContinuedBackupDisplay(currentItemIndex: 1, totalItems: totalItems, percent: 0)
-            return submit(origin, context, initial)
+            return submit(origin, context, initial, workScope)
         }
     }
 
@@ -1147,6 +1180,7 @@ final class LiveBackend: @unchecked Sendable {
         let viewBox = latestViewBox
         let window = window
         let picked = picked
+        let autoRule = autoRule
         let continuedBackup = continuedBackup
         return await Self.requestContinuedBackupAtMainBoundary(
             origin: origin,
@@ -1155,17 +1189,19 @@ final class LiveBackend: @unchecked Sendable {
             readWindowPhase: { window.status.phase },
             readProcessingPicked: { window.status.processingPicked },
             readLatestView: { viewBox.get() },
-            readPickedSummary: { picked.summary() },
+            readPickedSummary: { pickedBatchReceipt.flatMap { picked.summary(forBatchGeneration: $0.batchGeneration) } ?? picked.summary() },
             readHasOpenPicked: { picked.hasOpen() },
+            readAutoRuleEnabled: { autoRule.stored() ?? false },
             pickedBatchReceipt: pickedBatchReceipt,
-            submit: { origin, context, initial in
+            submit: { origin, context, initial, workScope in
                 continuedBackup.request(
                     origin: origin,
                     context: context,
                     initialDisplay: initial,
                     cycleGeneration: cycleGeneration,
                     pickedBatchGeneration: pickedBatchReceipt?.batchGeneration ?? pickedBatchGeneration,
-                    pickedBatchReceipt: pickedBatchReceipt
+                    pickedBatchReceipt: pickedBatchReceipt,
+                    workScope: workScope
                 )
             }
         )
@@ -1694,11 +1730,12 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     private static func openPickedReceipt(from state: PickedQueueState) -> PickedBatchReceipt? {
         guard state.hasOpen else { return nil }
+        let batchSummary = state.summary(forBatchGeneration: state.batchGeneration) ?? state.summary
         return PickedBatchReceipt(
             batchGeneration: state.batchGeneration,
             added: 0,
-            total: state.summary?.total ?? 0,
-            baselineFailed: state.summary?.failed ?? 0
+            total: batchSummary?.total ?? 0,
+            baselineFailed: batchSummary?.failed ?? 0
         )
     }
 

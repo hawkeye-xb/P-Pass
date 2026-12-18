@@ -3,12 +3,14 @@
 // 任一窗口开着即持有租约；窗口全部关闭时停循环并按需挂起传输。
 import Foundation
 
-/// 单次 iOS 26+ 持续后台任务会话持有的独立租约所有权令牌，防止旧会话过期回调越权关闭新会话租约。
+/// 单次 iOS 26+ 持续后台任务会话持有的独立租约所有权令牌，防止旧会话过期回调或外部窗口越权关闭租约。
 public struct ContinuedLeaseToken: Hashable, Sendable {
+    fileprivate let windowId: UUID
     fileprivate let rawValue: UInt64
 }
 
 public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
+    private let windowId = UUID()
     private let lock = NSLock()
     private var appActive = false
     private var finishingTime = false
@@ -98,7 +100,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         nextContinuedLeaseId &+= 1
         if nextContinuedLeaseId == 0 { nextContinuedLeaseId = 1 }
         activeContinuedLeases.insert(id)
-        return ContinuedLeaseToken(rawValue: id)
+        return ContinuedLeaseToken(windowId: windowId, rawValue: id)
     }
 
     /// 为单次 iOS 26+ 持续后台任务会话分配独立租约所有权句柄，仅对应句柄可释放自身租约。
@@ -108,12 +110,13 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
         nextContinuedLeaseId &+= 1
         if nextContinuedLeaseId == 0 { nextContinuedLeaseId = 1 }
         activeContinuedLeases.insert(id)
-        return ContinuedLeaseToken(rawValue: id)
+        return ContinuedLeaseToken(windowId: windowId, rawValue: id)
     }
 
-    /// 仅关闭指定会话令牌所持有的那笔持续后台任务租约；返回 true 表示本调用实际移除了该活跃租约，绝不影响其他会话。
+    /// 仅关闭属于当前窗口实例且指定会话令牌所持有的那笔持续后台任务租约；外部窗口或无效令牌一律返回 false。
     @discardableResult
     public func closeContinuedTaskLease(_ token: ContinuedLeaseToken) -> Bool {
+        guard token.windowId == windowId else { return false }
         lock.lock(); defer { lock.unlock() }
         return activeContinuedLeases.remove(token.rawValue) != nil
     }

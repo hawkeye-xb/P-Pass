@@ -69,7 +69,8 @@ public enum ContinuedBackupPolicy {
         trackedPicked: PickedBatchSummary? = nil,
         baselinePickedFailed: Int = 0,
         settleReason: FlowEngine.CycleSettleReason = .none,
-        canWrite: Bool = true
+        canWrite: Bool = true,
+        hasOpenPicked: Bool = false
     ) -> ContinuedBackupOutcome {
         if !canWrite || settleReason == .entitlementBlocked || settleReason == .disconnected {
             return .failed(nil)
@@ -87,7 +88,12 @@ public enum ContinuedBackupPolicy {
                 return .failed(nil)
             }
             switch reason {
-            case .wifi, .battery, .disabled:
+            case .wifi, .battery:
+                if (trackedPicked?.open ?? 0) > 0 || hasOpenPicked {
+                    return .waitingRequiresForeground(reason)
+                }
+                return .waitingNonFault(reason)
+            case .disabled:
                 return .waitingNonFault(reason)
             case .executionBlocked, .notPaired, .desktopUnreachable,
                  .desktopStorageFull, .desktopLibraryUnavailable, .desktopStorageError,
@@ -111,7 +117,8 @@ public enum ContinuedBackupPolicy {
         baselinePickedFailed: Int = 0,
         settleReason: FlowEngine.CycleSettleReason = .none,
         canWrite: Bool = true,
-        allowsPickedBackgroundHandoff: Bool = true
+        allowsPickedBackgroundHandoff: Bool = true,
+        hasOpenPickedForWaiting: Bool = false
     ) -> ContinuedBackupOutcome? {
         if !canWrite || settleReason == .entitlementBlocked {
             return .failed(nil)
@@ -139,7 +146,8 @@ public enum ContinuedBackupPolicy {
                 trackedPicked: trackedPicked,
                 baselinePickedFailed: baselinePickedFailed,
                 settleReason: settleReason,
-                canWrite: canWrite
+                canWrite: canWrite,
+                hasOpenPicked: hasOpenPickedForWaiting
             )
         }
     }
@@ -151,6 +159,7 @@ public enum ContinuedBackupDisplayPhase: Equatable, Sendable {
     case completed
     case paused
     case waiting
+    case waitingRequiresForeground
 }
 
 /// 持续后台任务终态分类。
@@ -158,12 +167,13 @@ public enum ContinuedBackupOutcome: Equatable, Sendable {
     case completed
     case pausedByUser
     case waitingNonFault(WaitReason)
+    case waitingRequiresForeground(WaitReason)
     case failed(WaitReason?)
 
     /// 上报给 `BGTask.setTaskCompleted(success:)` 的布尔值：仅真实故障或被系统打断报 `false`。
     public var taskSucceeded: Bool {
         switch self {
-        case .completed, .pausedByUser, .waitingNonFault:
+        case .completed, .pausedByUser, .waitingNonFault, .waitingRequiresForeground:
             return true
         case .failed:
             return false
@@ -210,10 +220,18 @@ public struct ContinuedBackupDisplay: Equatable, Sendable {
         case .waitingNonFault(let reason):
             let phase: ContinuedBackupDisplayPhase = reason == .disabled ? .paused : .waiting
             return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: phase)
+        case .waitingRequiresForeground:
+            return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: .waitingRequiresForeground)
         case .failed:
             return nil
         }
     }
+}
+
+/// 持续后台任务当前会话的工作范围：纯手选轮次绝不计入自动备份待办。
+public enum ContinuedBackupWorkScope: Equatable, Sendable {
+    case pickedOnly
+    case includesAuto
 }
 
 /// 默认脱敏文案格式化器（无宿主本地化资源时的安全回退；宿主 App 注入 `L.s` / `L.f` 本地化闭包）。
@@ -240,6 +258,11 @@ public enum ContinuedBackupCopy {
                 title: "Backup paused",
                 subtitle: "Will resume automatically when ready"
             )
+        case .waitingRequiresForeground:
+            return (
+                title: "Backup paused",
+                subtitle: "Return to P-Pass to resume"
+            )
         }
     }
 }
@@ -258,17 +281,26 @@ public struct ContinuedBackupSnapshot: Equatable, Sendable {
         self.current = current
     }
 
-    /// 从引擎视图与手选批次汇总提取进度快照。
+    /// 从引擎视图与手选批次汇总提取进度快照（`scope == .pickedOnly` 时严格屏蔽自动待办，绝不叠加自动总数/完成数）。
     public static func from(
         view: EngineView,
         picked: PickedBatchSummary? = nil,
-        includeSettledPicked: Bool = false
+        includeSettledPicked: Bool = false,
+        scope: ContinuedBackupWorkScope = .includesAuto
     ) -> ContinuedBackupSnapshot {
-        let autoDone = max(0, view.doneThisRound)
-        let autoPending = max(0, view.pending)
+        let autoDone: Int
+        let autoPending: Int
+        switch scope {
+        case .pickedOnly:
+            autoDone = 0
+            autoPending = 0
+        case .includesAuto:
+            autoDone = max(0, view.doneThisRound)
+            autoPending = max(0, view.pending)
+        }
         let pickedDone: Int
         let pickedOpen: Int
-        if let p = picked, p.open > 0 || view.processingPicked || includeSettledPicked {
+        if let p = picked, scope == .pickedOnly || p.open > 0 || view.processingPicked || includeSettledPicked {
             pickedDone = max(0, p.settled)
             pickedOpen = max(0, p.open)
         } else {
@@ -314,27 +346,51 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
     private var lastFetchingMediaId: String?
     private var currentItemUsedICloud = false
     private var sessionHadPicked = false
+    private var workScope: ContinuedBackupWorkScope
     private var lastDisplay: ContinuedBackupDisplay?
     private var lastTitleUpdateAt: Date?
 
     public init(
         initialTotalItems: Int = 1,
         initialSessionHadPicked: Bool = false,
+        workScope: ContinuedBackupWorkScope = .includesAuto,
         titleThrottleInterval: TimeInterval = defaultTitleThrottleInterval
     ) {
         self.maxTotalItems = max(initialTotalItems, 1)
         self.sessionHadPicked = initialSessionHadPicked
+        self.workScope = workScope
         self.titleThrottleInterval = titleThrottleInterval
     }
 
+    /// 同一持续任务会话中途收到用户手动「继续/重试」等含自动备份请求或开始传输自动项时升级工作范围。
+    public func upgradeToIncludesAuto() {
+        lock.lock()
+        workScope = .includesAuto
+        lock.unlock()
+    }
+
     public func update(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) -> ContinuedBackupProgressUpdate {
+        let isAutoTransferActive: Bool = {
+            guard view.state == .running, !view.processingPicked else { return false }
+            if let current = view.current, current.orderId < PickedQueue.sequenceBase {
+                return true
+            }
+            if let fetching = view.fetching, !fetching.mediaId.hasPrefix("picked-") {
+                return true
+            }
+            return false
+        }()
         lock.lock()
         if let p = picked, p.open > 0 || view.processingPicked {
             sessionHadPicked = true
         }
+        if workScope == .pickedOnly && isAutoTransferActive {
+            workScope = .includesAuto
+        }
         let hadPicked = sessionHadPicked
+        let scope = workScope
         lock.unlock()
-        let snapshot = ContinuedBackupSnapshot.from(view: view, picked: picked, includeSettledPicked: hadPicked)
+        let snapshot = ContinuedBackupSnapshot.from(view: view, picked: picked, includeSettledPicked: hadPicked, scope: scope)
         return update(snapshot: snapshot, now: now)
     }
 

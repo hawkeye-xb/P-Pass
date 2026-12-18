@@ -46,6 +46,7 @@ final class AppBundleTests: XCTestCase {
             "continued_backup_paused_title",
             "continued_backup_paused_subtitle",
             "continued_backup_waiting_subtitle",
+            "continued_backup_waiting_foreground_subtitle",
         ]
         for lang in ["zh-Hans", "en"] {
             let bundle = try XCTUnwrap(Bundle.main.path(forResource: lang, ofType: "lproj").flatMap(Bundle.init(path:)))
@@ -83,6 +84,9 @@ final class AppBundleTests: XCTestCase {
         let zhWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
         XCTAssertEqual(zhWaiting.title, "备份已暂停")
         XCTAssertEqual(zhWaiting.subtitle, "条件满足后自动继续")
+        let zhWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
+        XCTAssertEqual(zhWaitingForeground.title, "备份已暂停")
+        XCTAssertEqual(zhWaitingForeground.subtitle, "请返回 P-Pass 继续")
 
         L.apply(.en, defaults: defaults)
         let enProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
@@ -97,6 +101,9 @@ final class AppBundleTests: XCTestCase {
         let enWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
         XCTAssertEqual(enWaiting.title, "Backup paused")
         XCTAssertEqual(enWaiting.subtitle, "Will resume automatically when ready")
+        let enWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
+        XCTAssertEqual(enWaitingForeground.title, "Backup paused")
+        XCTAssertEqual(enWaitingForeground.subtitle, "Return to P-Pass to resume")
     }
 
     func testStorageRootAppliesLockScreenFileProtectionInAppSandbox() throws {
@@ -213,7 +220,7 @@ final class AppBundleTests: XCTestCase {
                 readLatestView: { EngineView(state: .running, pending: 0, doneThisRound: 0, processingPicked: true) },
                 readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
                 readHasOpenPicked: { true },
-                submit: { _, ctx, _ in
+                submit: { _, ctx, _, _ in
                     state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
                     return true
                 }
@@ -247,7 +254,7 @@ final class AppBundleTests: XCTestCase {
             readLatestView: { EngineView(state: .running, pending: 1, doneThisRound: 0) },
             readPickedSummary: { nil },
             readHasOpenPicked: { false },
-            submit: { _, ctx, _ in
+            submit: { _, ctx, _, _ in
                 state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
                 return true
             }
@@ -271,7 +278,7 @@ final class AppBundleTests: XCTestCase {
             readLatestView: { EngineView(state: .running, pending: 1, doneThisRound: 0) },
             readPickedSummary: { nil },
             readHasOpenPicked: { false },
-            submit: { _, ctx, _ in
+            submit: { _, ctx, _, _ in
                 state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
                 return true
             }
@@ -295,7 +302,7 @@ final class AppBundleTests: XCTestCase {
             readLatestView: { EngineView(state: .running, pending: 0, doneThisRound: 0, processingPicked: true) },
             readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
             readHasOpenPicked: { true },
-            submit: { _, ctx, _ in
+            submit: { _, ctx, _, _ in
                 state.recordSubmit(context: ctx, isMainThread: Thread.isMainThread)
                 return true
             }
@@ -517,5 +524,87 @@ final class AppBundleTests: XCTestCase {
         XCTAssertFalse(window.hasContinuedTask, "LiveBackend 只读更新后绝不能打开持续任务租约")
         XCTAssertFalse(windowOpenedFlag.get())
         XCTAssertEqual(handle.completions, [false])
+    }
+
+    /// #2427 R10 (#9)：纯手选入口 `.foregroundPicked` 在库内已有自动待办（`view.pending > 0`）时仍须只统计当前手选批次（`.pickedOnly`），
+    /// 绝不叠加自动待办；而开启自动备份的 `.foregroundUserAction` 保持 `.includesAuto`。
+    func testRequestContinuedBackupAtMainBoundarySeparatesPurePickedScopeFromAutoBacklog() async {
+        final class Recorded: @unchecked Sendable {
+            private let lock = NSLock()
+            var items: [(origin: ContinuedBackupOrigin, totalItems: Int, scope: ContinuedBackupWorkScope)] = []
+            func append(_ origin: ContinuedBackupOrigin, _ total: Int, _ scope: ContinuedBackupWorkScope) {
+                lock.lock()
+                items.append((origin, total, scope))
+                lock.unlock()
+            }
+        }
+
+        let recorded = Recorded()
+        let pickedReceipt = PickedBatchReceipt(batchGeneration: 7, added: 1, total: 1, baselineFailed: 0)
+        let pickedOk = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundPicked,
+            canWrite: { true },
+            isLiveForegroundActive: { true },
+            isPaired: true,
+            readWindowPhase: { .running },
+            readProcessingPicked: { true },
+            readLatestView: { EngineView(state: .running, pending: 10, doneThisRound: 4, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            readAutoRuleEnabled: { true },
+            pickedBatchReceipt: pickedReceipt,
+            submit: { origin, _, initial, scope in
+                recorded.append(origin, initial.totalItems, scope)
+                return true
+            }
+        )
+        XCTAssertTrue(pickedOk)
+
+        let autoResumeOk = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: { true },
+            isPaired: true,
+            readWindowPhase: { .running },
+            readProcessingPicked: { true },
+            readLatestView: { EngineView(state: .running, pending: 10, doneThisRound: 2, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            readAutoRuleEnabled: { true },
+            pickedBatchReceipt: pickedReceipt,
+            submit: { origin, _, initial, scope in
+                recorded.append(origin, initial.totalItems, scope)
+                return true
+            }
+        )
+        XCTAssertTrue(autoResumeOk)
+
+        let pureResumeReceipt = PickedBatchReceipt(batchGeneration: 8, added: 0, total: 2, baselineFailed: 0)
+        let pureResumeOk = await LiveBackend.requestContinuedBackupAtMainBoundary(
+            origin: .foregroundUserAction,
+            canWrite: { true },
+            isLiveForegroundActive: { true },
+            isPaired: true,
+            readWindowPhase: { .running },
+            readProcessingPicked: { true },
+            readLatestView: { EngineView(state: .running, pending: 10, doneThisRound: 2, processingPicked: true) },
+            readPickedSummary: { PickedBatchSummary(total: 2, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false) },
+            readHasOpenPicked: { true },
+            readAutoRuleEnabled: { false },
+            pickedBatchReceipt: pureResumeReceipt,
+            submit: { origin, _, initial, scope in
+                recorded.append(origin, initial.totalItems, scope)
+                return true
+            }
+        )
+        XCTAssertTrue(pureResumeOk)
+
+        XCTAssertEqual(recorded.items.count, 3)
+        XCTAssertEqual(recorded.items[0].totalItems, 1)
+        XCTAssertEqual(recorded.items[0].scope, .pickedOnly)
+        XCTAssertEqual(recorded.items[1].totalItems, 13)
+        XCTAssertEqual(recorded.items[1].scope, .includesAuto)
+        XCTAssertEqual(recorded.items[2].totalItems, 2)
+        XCTAssertEqual(recorded.items[2].scope, .pickedOnly)
     }
 }

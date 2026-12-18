@@ -535,9 +535,11 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
         let identifier: String
         var cycleGeneration: UInt64?
+        var baselineSettledGeneration: UInt64
         var handoffPickedBatchGeneration: UInt64?
         var trackedPickedBatchGeneration: UInt64?
         var baselinePickedFailed: Int
+        var workScope: ContinuedBackupWorkScope
         let initialTotalItems: Int
         var maxTotalItems: Int
         var state: State
@@ -553,6 +555,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let handle: any ContinuedProcessingTaskHandle
         let tracker: ContinuedBackupProgressTracker
         let completion: ContinuedCompletionOnce
+        let cycleGeneration: UInt64?
+        let baselineSettledGeneration: UInt64
         var trackedPickedBatchGeneration: UInt64?
         var baselinePickedFailed: Int
 
@@ -561,6 +565,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
             handle: any ContinuedProcessingTaskHandle,
             tracker: ContinuedBackupProgressTracker,
             completion: ContinuedCompletionOnce,
+            cycleGeneration: UInt64?,
+            baselineSettledGeneration: UInt64,
             trackedPickedBatchGeneration: UInt64?,
             baselinePickedFailed: Int
         ) {
@@ -568,6 +574,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
             self.handle = handle
             self.tracker = tracker
             self.completion = completion
+            self.cycleGeneration = cycleGeneration
+            self.baselineSettledGeneration = baselineSettledGeneration
             self.trackedPickedBatchGeneration = trackedPickedBatchGeneration
             self.baselinePickedFailed = baselinePickedFailed
         }
@@ -817,12 +825,31 @@ public final class ContinuedBackupController: @unchecked Sendable {
     ) -> Bool {
         guard hasRealPickedState else { return true }
         if let boundBatch = pendingRequest.handoffPickedBatchGeneration {
-            return pickedState.batchGeneration == boundBatch && pickedState.hasOpen
+            guard pickedState.batchGeneration == boundBatch else { return false }
+            switch pendingRequest.workScope {
+            case .pickedOnly:
+                return pickedState.hasOpen
+            case .includesAuto:
+                return true
+            }
         }
         if let trackedBatch = pendingRequest.trackedPickedBatchGeneration, trackedBatch > 0 {
             return pickedState.batchGeneration == trackedBatch
         }
         return true
+    }
+
+    /// 仅采信已落定到当前会话所属轮次之后（或自身所在代次之后）的 `settledReason`，防止上一轮只读结束原因误伤权限恢复后的新轮次。
+    private static func effectiveSettleReason(
+        cycleGeneration: UInt64?,
+        baselineSettledGeneration: UInt64,
+        engineCycle: FlowEngine.CycleSnapshot?
+    ) -> FlowEngine.CycleSettleReason {
+        guard let snap = engineCycle else { return .none }
+        if let ownGen = cycleGeneration, ownGen > 0 {
+            return snap.settledGeneration >= ownGen ? snap.settledReason : .none
+        }
+        return snap.settledGeneration > baselineSettledGeneration ? snap.settledReason : .none
     }
 
     private func isPendingStillValidLocked(
@@ -851,7 +878,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         // 仅当原手选批次仍开放、未启动后续新轮次、引擎明确记录因前台切后台或执行窗阻塞中断，且当前具备可写资格时，
         // 允许接力启动；只读受限态（.entitlementBlocked）、用户暂停与正常结束一律禁止接力。
-        if pendingRequest.handoffPickedBatchGeneration != nil,
+        if let boundBatch = pendingRequest.handoffPickedBatchGeneration,
+           (!hasRealPickedState || (pickedState.batchGeneration == boundBatch && pickedState.hasOpen)),
            engineCycle.settledReason == .backgroundInterrupted || engineCycle.settledReason == .waiting(.executionBlocked) {
             return true
         }
@@ -866,19 +894,15 @@ public final class ContinuedBackupController: @unchecked Sendable {
         pending: PendingRequest,
         relevantPicked: PickedBatchSummary?,
         engineCycle: FlowEngine.CycleSnapshot,
-        canWrite: Bool
+        canWrite: Bool,
+        hasOpenPicked: Bool = false
     ) -> ContinuedBackupOutcome {
         guard canWrite else { return .failed(nil) }
-        let effectiveReason: FlowEngine.CycleSettleReason
-        if engineCycle.settledReason != .entitlementBlocked,
-           engineCycle.settledReason != .disconnected,
-           let pendingGen = pending.cycleGeneration,
-           engineCycle.settledGeneration < pendingGen {
-            // 若所在轮次仍未结算但原绑定手选批次已被替换/结束，不得借用上一轮次残留的 settledReason。
-            effectiveReason = .completed
-        } else {
-            effectiveReason = engineCycle.settledReason
-        }
+        let effectiveReason = Self.effectiveSettleReason(
+            cycleGeneration: pending.cycleGeneration,
+            baselineSettledGeneration: pending.baselineSettledGeneration,
+            engineCycle: engineCycle
+        )
         switch effectiveReason {
         case .entitlementBlocked, .disconnected, .backgroundInterrupted:
             return .failed(nil)
@@ -890,7 +914,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 trackedPicked: relevantPicked,
                 baselinePickedFailed: pending.baselinePickedFailed,
                 settleReason: effectiveReason,
-                canWrite: canWrite
+                canWrite: canWrite,
+                hasOpenPicked: hasOpenPicked
             )
         case .completed, .none:
             let baseView: EngineView
@@ -904,7 +929,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 trackedPicked: relevantPicked,
                 baselinePickedFailed: pending.baselinePickedFailed,
                 settleReason: effectiveReason,
-                canWrite: canWrite
+                canWrite: canWrite,
+                hasOpenPicked: hasOpenPicked
             )
         }
     }
@@ -917,7 +943,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
         initialDisplay: ContinuedBackupDisplay,
         cycleGeneration: UInt64? = nil,
         pickedBatchGeneration: UInt64? = nil,
-        pickedBatchReceipt: PickedBatchReceipt? = nil
+        pickedBatchReceipt: PickedBatchReceipt? = nil,
+        workScope: ContinuedBackupWorkScope? = nil
     ) -> Bool {
         guard ContinuedBackupPolicy.shouldSubmit(origin: origin, context: context) else {
             return false
@@ -929,11 +956,13 @@ public final class ContinuedBackupController: @unchecked Sendable {
         guard canWrite else {
             return false
         }
+        let effectiveWorkScope: ContinuedBackupWorkScope = workScope ?? (origin == .foregroundPicked ? .pickedOnly : .includesAuto)
         let explicitPickedBatchGen = pickedBatchReceipt?.batchGeneration ?? pickedBatchGeneration
         let initialPickedSnapshot = snapshotPickedState()
         let initialPickedState = initialPickedSnapshot.state
         let boundPickedBatchGen: UInt64?
-        if origin == .foregroundPicked {
+        switch origin {
+        case .foregroundPicked:
             if let explicit = explicitPickedBatchGen {
                 let batchSummary = initialPickedState.summary(forBatchGeneration: explicit)
                 let stillActiveBatch = initialPickedState.batchGeneration == explicit
@@ -946,15 +975,41 @@ public final class ContinuedBackupController: @unchecked Sendable {
             } else {
                 boundPickedBatchGen = (initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked) ? initialPickedState.batchGeneration : nil
             }
-        } else {
+        case .foregroundUserAction:
+            if let explicit = explicitPickedBatchGen, explicit > 0 {
+                let batchSummary = initialPickedState.summary(forBatchGeneration: explicit)
+                let isCurrentBatch = initialPickedState.batchGeneration == explicit
+                let batchStillOpen = initialPickedState.hasOpen || (batchSummary?.open ?? 0) > 0
+                if isCurrentBatch && batchStillOpen {
+                    boundPickedBatchGen = explicit
+                } else if !isCurrentBatch {
+                    logger.log("continued task: rejected stale resumed picked submission (requestedBatch=\(explicit) liveBatch=\(initialPickedState.batchGeneration) hasOpen=\(initialPickedState.hasOpen))")
+                    return false
+                } else if context.pending > 0 && effectiveWorkScope == .includesAuto {
+                    boundPickedBatchGen = nil
+                } else {
+                    logger.log("continued task: rejected closed resumed picked submission (requestedBatch=\(explicit) hasOpen=\(initialPickedState.hasOpen))")
+                    return false
+                }
+            } else {
+                boundPickedBatchGen = nil
+            }
+        case .backgroundSilentWake, .foregroundEnteringBackground:
             boundPickedBatchGen = nil
         }
         let receiptTracksCurrentBatch = pickedBatchReceipt.map {
             $0.batchGeneration > 0 && $0.batchGeneration == initialPickedState.batchGeneration && (initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked)
         } ?? false
-        let initialTrackedPickedGen = boundPickedBatchGen
-            ?? (receiptTracksCurrentBatch ? pickedBatchReceipt?.batchGeneration : nil)
-            ?? ((initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked) ? initialPickedState.batchGeneration : nil)
+        let initialTrackedPickedGen: UInt64?
+        if let boundPickedBatchGen {
+            initialTrackedPickedGen = boundPickedBatchGen
+        } else if origin == .foregroundUserAction, explicitPickedBatchGen != nil {
+            initialTrackedPickedGen = nil
+        } else if receiptTracksCurrentBatch {
+            initialTrackedPickedGen = pickedBatchReceipt?.batchGeneration
+        } else {
+            initialTrackedPickedGen = (initialPickedState.hasOpen || context.hasOpenPicked || context.processingPicked) ? initialPickedState.batchGeneration : nil
+        }
         let initialBaselinePickedFailed: Int
         if let receipt = pickedBatchReceipt,
            let trackedGen = initialTrackedPickedGen,
@@ -977,6 +1032,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
             return false
         }
         if let activeSession = active {
+            if effectiveWorkScope == .includesAuto {
+                activeSession.tracker.upgradeToIncludesAuto()
+            }
             if let boundPickedBatchGen {
                 if activeSession.trackedPickedBatchGeneration == nil {
                     activeSession.trackedPickedBatchGeneration = boundPickedBatchGen
@@ -1000,6 +1058,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         if let boundPickedBatchGen,
            let sameBatchLaunching = launching.values.first(where: { !$0.completion.isClosed && $0.trackedPickedBatchGeneration == boundPickedBatchGen }) {
+            if effectiveWorkScope == .includesAuto {
+                sameBatchLaunching.tracker.upgradeToIncludesAuto()
+            }
             sameBatchLaunching.baselinePickedFailed = min(sameBatchLaunching.baselinePickedFailed, initialBaselinePickedFailed)
             lock.unlock()
             return true
@@ -1031,6 +1092,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     } else if engineCycle.generation > 0 {
                         existing.cycleGeneration = max(existing.cycleGeneration ?? 0, engineCycle.generation)
                     }
+                    if effectiveWorkScope == .includesAuto {
+                        existing.workScope = .includesAuto
+                    }
                     if let boundPickedBatchGen {
                         if existing.trackedPickedBatchGeneration == nil {
                             existing.handoffPickedBatchGeneration = boundPickedBatchGen
@@ -1046,7 +1110,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
                         existing.baselinePickedFailed = initialBaselinePickedFailed
                         retainTrackedBatchLocked(identifier: existing.identifier, batchGeneration: initialTrackedPickedGen)
                     }
-                    existing.maxTotalItems = max(existing.maxTotalItems, initialDisplay.totalItems, pickedBatchReceipt?.total ?? 0)
+                    existing.maxTotalItems = max(existing.maxTotalItems, initialDisplay.totalItems, effectiveWorkScope == .pickedOnly ? (pickedBatchReceipt?.total ?? 0) : 0)
                     pending = existing
                     lock.unlock()
                     return true
@@ -1072,7 +1136,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     pending: existing,
                     relevantPicked: relevantOldPicked,
                     engineCycle: effectiveOldCycle,
-                    canWrite: canWrite
+                    canWrite: canWrite,
+                    hasOpenPicked: initialPickedState.hasOpen
                 )
                 let dispositionOld = makeDispositionLocked(for: outcomeOld, pending: existing, relevantPicked: relevantOldPicked)
                 recordCancelledPendingLocked(existing.identifier, disposition: dispositionOld)
@@ -1096,14 +1161,16 @@ public final class ContinuedBackupController: @unchecked Sendable {
             }
         }
         identifier = makeIdentifier()
-        let safeTotal = max(initialDisplay.totalItems, pickedBatchReceipt?.total ?? 0, 1)
+        let safeTotal = max(initialDisplay.totalItems, effectiveWorkScope == .pickedOnly ? (pickedBatchReceipt?.total ?? 0) : 0, 1)
         let trackedGen = cycleGeneration ?? (engineCycle.generation > 0 ? engineCycle.generation : nil)
         pending = PendingRequest(
             identifier: identifier,
             cycleGeneration: trackedGen,
+            baselineSettledGeneration: engineCycle.settledGeneration,
             handoffPickedBatchGeneration: boundPickedBatchGen,
             trackedPickedBatchGeneration: initialTrackedPickedGen,
             baselinePickedFailed: initialBaselinePickedFailed,
+            workScope: effectiveWorkScope,
             initialTotalItems: safeTotal,
             maxTotalItems: safeTotal,
             state: .submitting
@@ -1175,7 +1242,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                         pending: p,
                         relevantPicked: relevantPicked,
                         engineCycle: currentCycle,
-                        canWrite: postCanWrite
+                        canWrite: postCanWrite,
+                        hasOpenPicked: postPickedState.hasOpen
                     )
                     recordCancelledPendingLocked(
                         identifier,
@@ -1247,7 +1315,6 @@ public final class ContinuedBackupController: @unchecked Sendable {
         if let snap = engineSnap, snap.settledGeneration > settledCycleGeneration {
             settledCycleGeneration = snap.settledGeneration
         }
-        let settleReason = engineSnap?.settledReason ?? .none
 
         if var p = pending {
             if p.trackedPickedBatchGeneration == nil,
@@ -1262,19 +1329,29 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 fallbackPicked: picked,
                 hasRealPickedState: hasRealPicked
             )
-            let snap = ContinuedBackupSnapshot.from(view: view, picked: relevantPickedForPending, includeSettledPicked: relevantPickedForPending != nil)
+            let snap = ContinuedBackupSnapshot.from(
+                view: view,
+                picked: relevantPickedForPending,
+                includeSettledPicked: relevantPickedForPending != nil,
+                scope: p.workScope
+            )
             p.maxTotalItems = max(p.maxTotalItems, snap.totalItems)
             pending = p
 
+            let pendingSettleReason = Self.effectiveSettleReason(
+                cycleGeneration: p.cycleGeneration,
+                baselineSettledGeneration: p.baselineSettledGeneration,
+                engineCycle: engineSnap
+            )
             let allowsPickedHandoff: Bool
             if canWrite,
-               p.handoffPickedBatchGeneration != nil,
-               isBoundPickedBatchValidLocked(p, pickedState: livePickedState, hasRealPickedState: hasRealPicked),
+               let boundBatch = p.handoffPickedBatchGeneration,
+               !hasRealPicked || (livePickedState.batchGeneration == boundBatch && livePickedState.hasOpen),
                let engineSnap,
                engineSnap.generation > 0,
                engineSnap.settledGeneration == engineSnap.generation,
                p.cycleGeneration == nil || engineSnap.generation == p.cycleGeneration,
-               engineSnap.settledReason == .backgroundInterrupted || engineSnap.settledReason == .waiting(.executionBlocked) {
+               pendingSettleReason == .backgroundInterrupted || pendingSettleReason == .waiting(.executionBlocked) {
                 allowsPickedHandoff = true
             } else {
                 allowsPickedHandoff = false
@@ -1285,16 +1362,17 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 hasOpenPicked: allowsPickedHandoff,
                 trackedPicked: relevantPickedForPending,
                 baselinePickedFailed: p.baselinePickedFailed,
-                settleReason: settleReason,
+                settleReason: pendingSettleReason,
                 canWrite: canWrite,
-                allowsPickedBackgroundHandoff: allowsPickedHandoff
+                allowsPickedBackgroundHandoff: allowsPickedHandoff,
+                hasOpenPickedForWaiting: livePickedState.hasOpen
             )
             latestViewTerminal = (cancelOutcome != nil)
 
             if active == nil, let outcome = cancelOutcome {
                 let keepForQueuedNextGeneration: Bool
                 if canWrite,
-                   settleReason != .entitlementBlocked,
+                   pendingSettleReason != .entitlementBlocked,
                    view.state != .paused,
                    isBoundPickedBatchValidLocked(p, pickedState: livePickedState, hasRealPickedState: hasRealPicked),
                    let pendingGen = p.cycleGeneration,
@@ -1332,17 +1410,33 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 deferredIdToLog = nil
             }
         } else {
+            let currentCycleSettleReason: FlowEngine.CycleSettleReason
+            if let engineSnap, engineSnap.generation > 0, engineSnap.settledGeneration >= engineSnap.generation {
+                currentCycleSettleReason = engineSnap.settledReason
+            } else {
+                currentCycleSettleReason = .none
+            }
             latestViewTerminal = (ContinuedBackupPolicy.shouldCancelPending(
                 view: view,
                 hasOpenPicked: false,
-                settleReason: settleReason,
+                settleReason: currentCycleSettleReason,
                 canWrite: canWrite,
-                allowsPickedBackgroundHandoff: false
+                allowsPickedBackgroundHandoff: false,
+                hasOpenPickedForWaiting: livePickedState.hasOpen
             ) != nil)
             submittedIdToCancel = nil
             deferredIdToLog = nil
         }
 
+        let blockedLaunchingIds = launching.values.compactMap { s -> String? in
+            if !canWrite { return s.identifier }
+            let reason = Self.effectiveSettleReason(
+                cycleGeneration: s.cycleGeneration,
+                baselineSettledGeneration: s.baselineSettledGeneration,
+                engineCycle: engineSnap
+            )
+            return reason == .entitlementBlocked ? s.identifier : nil
+        }
         if let session = active {
             if session.trackedPickedBatchGeneration == nil,
                (picked?.open ?? 0) > 0 || view.processingPicked || livePickedState.hasOpen {
@@ -1350,11 +1444,15 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 session.baselinePickedFailed = picked?.failed ?? livePickedState.summary?.failed ?? 0
                 retainTrackedBatchLocked(identifier: session.identifier, batchGeneration: session.trackedPickedBatchGeneration)
             }
-            if !canWrite || settleReason == .entitlementBlocked {
+            let activeSettleReason = Self.effectiveSettleReason(
+                cycleGeneration: session.cycleGeneration,
+                baselineSettledGeneration: session.baselineSettledGeneration,
+                engineCycle: engineSnap
+            )
+            if !canWrite || activeSettleReason == .entitlementBlocked {
                 activeSession = nil
                 terminalActiveSession = session
-                terminalLaunchingSessions = Array(launching.values)
-                launching.removeAll()
+                terminalLaunchingSessions = blockedLaunchingIds.compactMap { launching.removeValue(forKey: $0) }
                 terminalActiveOutcome = .failed(nil)
                 terminalActiveReason = "entitlement_blocked"
                 activePickedSummary = nil
@@ -1369,9 +1467,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
             } else {
                 activeSession = session
                 terminalActiveSession = nil
-                terminalLaunchingSessions = []
-                terminalActiveOutcome = nil
-                terminalActiveReason = nil
+                terminalLaunchingSessions = blockedLaunchingIds.compactMap { launching.removeValue(forKey: $0) }
+                terminalActiveOutcome = terminalLaunchingSessions.isEmpty ? nil : .failed(nil)
+                terminalActiveReason = terminalLaunchingSessions.isEmpty ? nil : "entitlement_blocked"
                 activePickedSummary = relevantPickedSummaryLocked(
                     trackedBatchGeneration: session.trackedPickedBatchGeneration,
                     pickedState: livePickedState,
@@ -1379,13 +1477,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     hasRealPickedState: hasRealPicked
                 )
             }
-        } else if !canWrite || settleReason == .entitlementBlocked {
+        } else if !blockedLaunchingIds.isEmpty {
             activeSession = nil
             terminalActiveSession = nil
-            terminalLaunchingSessions = Array(launching.values)
-            launching.removeAll()
-            terminalActiveOutcome = terminalLaunchingSessions.isEmpty ? nil : .failed(nil)
-            terminalActiveReason = terminalLaunchingSessions.isEmpty ? nil : "entitlement_blocked"
+            terminalLaunchingSessions = blockedLaunchingIds.compactMap { launching.removeValue(forKey: $0) }
+            terminalActiveOutcome = .failed(nil)
+            terminalActiveReason = "entitlement_blocked"
             activePickedSummary = nil
         } else if view.state == .paused {
             activeSession = nil
@@ -1420,7 +1517,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
             for launchingSession in terminalLaunchingSessions {
                 finishSession(launchingSession, outcome: terminalActiveOutcome, reason: terminalActiveReason)
             }
-            return
+            if terminalActiveSession != nil {
+                return
+            }
         }
         if let activeSession {
             applyProgress(session: activeSession, view: view, picked: activePickedSummary, now: now)
@@ -1618,7 +1717,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
     ) -> PendingCancelDisposition {
         let snapshot: ContinuedBackupSnapshot
         if let view = latestView {
-            snapshot = ContinuedBackupSnapshot.from(view: view, picked: relevantPicked, includeSettledPicked: relevantPicked != nil)
+            snapshot = ContinuedBackupSnapshot.from(
+                view: view,
+                picked: relevantPicked,
+                includeSettledPicked: relevantPicked != nil,
+                scope: pending.workScope
+            )
         } else {
             snapshot = ContinuedBackupSnapshot(completedItems: 0, totalItems: max(pending.maxTotalItems, 1))
         }
@@ -1716,7 +1820,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 pending: p,
                 relevantPicked: relevantPicked,
                 engineCycle: engineCycle,
-                canWrite: canWrite
+                canWrite: canWrite,
+                hasOpenPicked: livePickedState.hasOpen
             )
             let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
             releaseTrackedBatchLocked(identifier: handle.identifier)
@@ -1728,6 +1833,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let tracker = ContinuedBackupProgressTracker(
             initialTotalItems: p.maxTotalItems,
             initialSessionHadPicked: p.trackedPickedBatchGeneration != nil,
+            workScope: p.workScope,
             titleThrottleInterval: titleThrottleInterval
         )
         let completion = ContinuedCompletionOnce(handle: handle, window: t.window) { [weak self] id in
@@ -1738,6 +1844,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
             handle: handle,
             tracker: tracker,
             completion: completion,
+            cycleGeneration: p.cycleGeneration,
+            baselineSettledGeneration: p.baselineSettledGeneration,
             trackedPickedBatchGeneration: p.trackedPickedBatchGeneration,
             baselinePickedFailed: p.baselinePickedFailed
         )
@@ -1769,6 +1877,10 @@ public final class ContinuedBackupController: @unchecked Sendable {
         lock.lock()
         if session.completion.isClosed || launching[handle.identifier] !== session {
             launching.removeValue(forKey: handle.identifier)
+            if case .submitting = p.state {
+                recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            }
+            releaseTrackedBatchLocked(identifier: handle.identifier)
             decision = .alreadyClosed
         } else if active != nil {
             launching.removeValue(forKey: handle.identifier)
@@ -1788,7 +1900,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 pending: p,
                 relevantPicked: relevantPicked,
                 engineCycle: rejCycle,
-                canWrite: rejCanWrite
+                canWrite: rejCanWrite,
+                hasOpenPicked: rejPicked.hasOpen
             )
             let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
             if case .submitting = p.state {
@@ -1839,8 +1952,15 @@ public final class ContinuedBackupController: @unchecked Sendable {
             case .opened(let view, let pickedSummary):
                 decision = .opened(view, pickedSummary)
             case .alreadyClosed:
+                if case .submitting = p.state {
+                    recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+                }
+                releaseTrackedBatchLocked(identifier: handle.identifier)
                 decision = .alreadyClosed
             case .deniedReadOnly:
+                if case .submitting = p.state {
+                    recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+                }
                 releaseTrackedBatchLocked(identifier: handle.identifier)
                 decision = .deniedReadOnly
             case .stale(let staleCycle, let stalePicked):
@@ -1855,7 +1975,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     pending: p,
                     relevantPicked: relevantPicked,
                     engineCycle: staleCycle,
-                    canWrite: true
+                    canWrite: true,
+                    hasOpenPicked: stalePicked.hasOpen
                 )
                 let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
                 if case .submitting = p.state {
@@ -1943,9 +2064,16 @@ public final class ContinuedBackupController: @unchecked Sendable {
                    canHandoffReason,
                    handoffPicked.hasOpen,
                    handoffPicked.batchGeneration == boundBatch {
-                    triggeredHandoff = await t.engine.triggerPickedHandoff(forBatchGeneration: boundBatch)
+                    triggeredHandoff = await t.engine.triggerPickedHandoff(
+                        forBatchGeneration: boundBatch,
+                        expectedSettledCycleGeneration: cycleNow.generation,
+                        isHandoffStillValid: { !completion.isClosed }
+                    )
                 }
-            } else if await t.engine.view.waitReason == .executionBlocked {
+            }
+            if !triggeredHandoff,
+               p.handoffPickedBatchGeneration == nil || p.workScope == .includesAuto,
+               await t.engine.view.waitReason == .executionBlocked {
                 guard !completion.isExpired, !Task.isCancelled else { return }
                 let cycleNow = t.engine.cycleSnapshot
                 let matchesOwningCycle: Bool
@@ -1955,8 +2083,10 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     matchesOwningCycle = cycleNow.generation > 0 && cycleNow.settledGeneration == cycleNow.generation
                 }
                 if t.canWrite(), matchesOwningCycle, cycleNow.settledReason == .waiting(.executionBlocked) {
-                    _ = await t.engine.trigger(.userContinue)
-                    triggeredHandoff = true
+                    triggeredHandoff = await t.engine.triggerContinuedHandoff(
+                        expectedSettledCycleGeneration: cycleNow.generation,
+                        isHandoffStillValid: { !completion.isClosed }
+                    )
                 }
             }
             if triggeredHandoff {
@@ -1988,12 +2118,18 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 )
                 return (base, summary)
             }()
+            let finalSettleReason = Self.effectiveSettleReason(
+                cycleGeneration: session.cycleGeneration,
+                baselineSettledGeneration: session.baselineSettledGeneration,
+                engineCycle: finalCycle
+            )
             let outcome = ContinuedBackupPolicy.outcome(
                 for: finalView,
                 trackedPicked: trackedSummary,
                 baselinePickedFailed: baselineFailed,
-                settleReason: finalCycle.settledReason,
-                canWrite: finalCanWrite
+                settleReason: finalSettleReason,
+                canWrite: finalCanWrite,
+                hasOpenPicked: finalPickedState.hasOpen
             )
             self?.finishSession(session, outcome: outcome, reason: "engine_\(finalView.state.rawValue)")
         }

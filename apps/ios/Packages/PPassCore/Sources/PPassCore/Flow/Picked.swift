@@ -129,8 +129,8 @@ public protocol PickedStore: Sendable {
 }
 
 public extension PickedStore {
-    func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool { hasOpen() }
-    func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem? { nextOpen() }
+    func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool { false }
+    func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem? { nil }
     func hasOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> Bool {
         expectedGenerations.contains { hasOpen(inBatchGeneration: $0) }
     }
