@@ -369,6 +369,35 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// 混合继续请求因切后台缩窄为仅传原手选批次接力时，切换工作范围并按该手选批次重算进度总数与完成基线，防止将未传输的自动待办标成 100%。
+    @discardableResult
+    public func narrowToPickedOnly(picked: PickedBatchSummary?, now: Date = Date()) -> ContinuedBackupProgressUpdate {
+        lock.lock()
+        workScope = .pickedOnly
+        sessionHadPicked = true
+        let total = max(picked?.total ?? 1, 1)
+        let completed = min(max(picked?.settled ?? 0, 0), total)
+        maxTotalItems = total
+        lastCompletedItems = completed
+        lastFetchingMediaId = nil
+        currentItemUsedICloud = false
+        let totalUnits = Int64(total) * Self.unitsPerItem
+        let units = min(totalUnits, Int64(completed) * Self.unitsPerItem)
+        maxCompletedUnits = units
+        let currentItemIndex = min(completed + 1, total)
+        let percent = Int((Double(units) * 100.0 / Double(totalUnits)).rounded(.down))
+        let display = ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: total, percent: percent)
+        lastDisplay = display
+        lastTitleUpdateAt = now
+        lock.unlock()
+        return ContinuedBackupProgressUpdate(
+            totalUnitCount: totalUnits,
+            completedUnitCount: units,
+            display: display,
+            shouldUpdateTitle: true
+        )
+    }
+
     public func update(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) -> ContinuedBackupProgressUpdate {
         let isAutoTransferActive: Bool = {
             guard view.state == .running, !view.processingPicked else { return false }

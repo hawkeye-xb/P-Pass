@@ -559,6 +559,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let baselineSettledGeneration: UInt64
         var trackedPickedBatchGeneration: UInt64?
         var baselinePickedFailed: Int
+        var launchedWhileSubmitting: Bool
 
         init(
             identifier: String,
@@ -568,7 +569,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cycleGeneration: UInt64?,
             baselineSettledGeneration: UInt64,
             trackedPickedBatchGeneration: UInt64?,
-            baselinePickedFailed: Int
+            baselinePickedFailed: Int,
+            launchedWhileSubmitting: Bool
         ) {
             self.identifier = identifier
             self.handle = handle
@@ -578,6 +580,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             self.baselineSettledGeneration = baselineSettledGeneration
             self.trackedPickedBatchGeneration = trackedPickedBatchGeneration
             self.baselinePickedFailed = baselinePickedFailed
+            self.launchedWhileSubmitting = launchedWhileSubmitting
         }
     }
 
@@ -1265,6 +1268,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 postAction = .active
             }
         } else {
+            if let liveLaunching = launching[identifier] {
+                liveLaunching.launchedWhileSubmitting = false
+            }
+            if active?.identifier == identifier {
+                active?.launchedWhileSubmitting = false
+            }
             let wasCancelledBeforeReturn = cancelledBeforeSubmitReturn.contains(identifier)
             cancelledBeforeSubmitReturn.removeAll { $0 == identifier }
             let isLiveSession = (active?.identifier == identifier) || (launching[identifier] != nil)
@@ -1452,22 +1461,21 @@ public final class ContinuedBackupController: @unchecked Sendable {
             if !canWrite || activeSettleReason == .entitlementBlocked {
                 activeSession = nil
                 terminalActiveSession = session
-                terminalLaunchingSessions = blockedLaunchingIds.compactMap { launching.removeValue(forKey: $0) }
+                terminalLaunchingSessions = blockedLaunchingIds.compactMap { removeLaunchingSessionForAbortLocked($0) }
                 terminalActiveOutcome = .failed(nil)
                 terminalActiveReason = "entitlement_blocked"
                 activePickedSummary = nil
             } else if view.state == .paused {
                 activeSession = nil
                 terminalActiveSession = session
-                terminalLaunchingSessions = Array(launching.values)
-                launching.removeAll()
+                terminalLaunchingSessions = drainAllLaunchingSessionsForAbortLocked()
                 terminalActiveOutcome = .pausedByUser
                 terminalActiveReason = "user_pause"
                 activePickedSummary = nil
             } else {
                 activeSession = session
                 terminalActiveSession = nil
-                terminalLaunchingSessions = blockedLaunchingIds.compactMap { launching.removeValue(forKey: $0) }
+                terminalLaunchingSessions = blockedLaunchingIds.compactMap { removeLaunchingSessionForAbortLocked($0) }
                 terminalActiveOutcome = terminalLaunchingSessions.isEmpty ? nil : .failed(nil)
                 terminalActiveReason = terminalLaunchingSessions.isEmpty ? nil : "entitlement_blocked"
                 activePickedSummary = relevantPickedSummaryLocked(
@@ -1480,15 +1488,14 @@ public final class ContinuedBackupController: @unchecked Sendable {
         } else if !blockedLaunchingIds.isEmpty {
             activeSession = nil
             terminalActiveSession = nil
-            terminalLaunchingSessions = blockedLaunchingIds.compactMap { launching.removeValue(forKey: $0) }
+            terminalLaunchingSessions = blockedLaunchingIds.compactMap { removeLaunchingSessionForAbortLocked($0) }
             terminalActiveOutcome = .failed(nil)
             terminalActiveReason = "entitlement_blocked"
             activePickedSummary = nil
         } else if view.state == .paused {
             activeSession = nil
             terminalActiveSession = nil
-            terminalLaunchingSessions = Array(launching.values)
-            launching.removeAll()
+            terminalLaunchingSessions = drainAllLaunchingSessionsForAbortLocked()
             terminalActiveOutcome = terminalLaunchingSessions.isEmpty ? nil : .pausedByUser
             terminalActiveReason = terminalLaunchingSessions.isEmpty ? nil : "user_pause"
             activePickedSummary = nil
@@ -1591,8 +1598,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             deferredId = nil
         }
         activeSession = active
-        launchingSessions = Array(launching.values)
-        launching.removeAll()
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
         lock.unlock()
         if let id = submittedId {
             cancelIdentifier(id)
@@ -1643,8 +1649,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             deferredId = nil
         }
         activeSession = active
-        launchingSessions = Array(launching.values)
-        launching.removeAll()
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
         lock.unlock()
         if let id = submittedId {
             cancelIdentifier(id)
@@ -1692,8 +1697,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         activeSession = active
         active = nil
-        launchingSessions = Array(launching.values)
-        launching.removeAll()
+        launchingSessions = drainAllLaunchingSessionsForAbortLocked()
         lock.unlock()
         if let id = submittedId {
             cancelIdentifier(id)
@@ -1752,12 +1756,30 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
     }
 
+    private func removeLaunchingSessionForAbortLocked(_ identifier: String) -> ActiveSession? {
+        guard let removed = launching.removeValue(forKey: identifier) else { return nil }
+        if removed.launchedWhileSubmitting {
+            recordCancelledBeforeSubmitReturnLocked(removed.identifier)
+        }
+        return removed
+    }
+
+    private func drainAllLaunchingSessionsForAbortLocked() -> [ActiveSession] {
+        guard !launching.isEmpty else { return [] }
+        let removed = Array(launching.values)
+        launching.removeAll()
+        for session in removed where session.launchedWhileSubmitting {
+            recordCancelledBeforeSubmitReturnLocked(session.identifier)
+        }
+        return removed
+    }
+
     private func sessionClosed(_ identifier: String) {
         lock.lock()
         if active?.identifier == identifier {
             active = nil
         }
-        launching.removeValue(forKey: identifier)
+        _ = removeLaunchingSessionForAbortLocked(identifier)
         releaseTrackedBatchLocked(identifier: identifier)
         lock.unlock()
         onReleaseSubmitted(identifier)
@@ -1839,6 +1861,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let completion = ContinuedCompletionOnce(handle: handle, window: t.window) { [weak self] id in
             self?.sessionClosed(id)
         }
+        let launchedWhileSubmitting: Bool
+        if case .submitting = p.state {
+            launchedWhileSubmitting = true
+        } else {
+            launchedWhileSubmitting = false
+        }
         let session = ActiveSession(
             identifier: handle.identifier,
             handle: handle,
@@ -1847,7 +1875,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cycleGeneration: p.cycleGeneration,
             baselineSettledGeneration: p.baselineSettledGeneration,
             trackedPickedBatchGeneration: p.trackedPickedBatchGeneration,
-            baselinePickedFailed: p.baselinePickedFailed
+            baselinePickedFailed: p.baselinePickedFailed,
+            launchedWhileSubmitting: launchedWhileSubmitting
         )
         // 先挂在 launching 下直到 beforeOpen 回来并在 PickedQueue.lock + Controller.lock 同一线性化临界区内复验原批次 + 写资格 + 开窗 + 公布 active。
         launching[handle.identifier] = session
@@ -1876,14 +1905,14 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let decision: LaunchOpenDecision
         lock.lock()
         if session.completion.isClosed || launching[handle.identifier] !== session {
-            launching.removeValue(forKey: handle.identifier)
-            if case .submitting = p.state {
+            _ = removeLaunchingSessionForAbortLocked(handle.identifier)
+            if session.launchedWhileSubmitting {
                 recordCancelledBeforeSubmitReturnLocked(handle.identifier)
             }
             releaseTrackedBatchLocked(identifier: handle.identifier)
             decision = .alreadyClosed
         } else if active != nil {
-            launching.removeValue(forKey: handle.identifier)
+            _ = removeLaunchingSessionForAbortLocked(handle.identifier)
             let rejCanWrite = t.canWrite()
             let rejCycle = t.engine.cycleSnapshot
             if rejCycle.settledGeneration > settledCycleGeneration {
@@ -1904,7 +1933,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 hasOpenPicked: rejPicked.hasOpen
             )
             let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
-            if case .submitting = p.state {
+            if session.launchedWhileSubmitting {
                 recordCancelledBeforeSubmitReturnLocked(handle.identifier)
             }
             releaseTrackedBatchLocked(identifier: handle.identifier)
@@ -1952,19 +1981,19 @@ public final class ContinuedBackupController: @unchecked Sendable {
             case .opened(let view, let pickedSummary):
                 decision = .opened(view, pickedSummary)
             case .alreadyClosed:
-                if case .submitting = p.state {
+                if session.launchedWhileSubmitting {
                     recordCancelledBeforeSubmitReturnLocked(handle.identifier)
                 }
                 releaseTrackedBatchLocked(identifier: handle.identifier)
                 decision = .alreadyClosed
             case .deniedReadOnly:
-                if case .submitting = p.state {
+                if session.launchedWhileSubmitting {
                     recordCancelledBeforeSubmitReturnLocked(handle.identifier)
                 }
                 releaseTrackedBatchLocked(identifier: handle.identifier)
                 decision = .deniedReadOnly
             case .stale(let staleCycle, let stalePicked):
-                launching.removeValue(forKey: handle.identifier)
+                _ = removeLaunchingSessionForAbortLocked(handle.identifier)
                 let relevantPicked = relevantPickedSummaryLocked(
                     trackedBatchGeneration: p.trackedPickedBatchGeneration,
                     pickedState: stalePicked,
@@ -1979,7 +2008,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     hasOpenPicked: stalePicked.hasOpen
                 )
                 let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
-                if case .submitting = p.state {
+                if session.launchedWhileSubmitting {
                     recordCancelledBeforeSubmitReturnLocked(handle.identifier)
                 }
                 releaseTrackedBatchLocked(identifier: handle.identifier)
@@ -2069,6 +2098,26 @@ public final class ContinuedBackupController: @unchecked Sendable {
                         expectedSettledCycleGeneration: cycleNow.generation,
                         isHandoffStillValid: { !completion.isClosed }
                     )
+                    if triggeredHandoff, let controller = self {
+                        let narrowedState = t.readPickedState()
+                        let (isCurrentSession, narrowedPicked): (Bool, PickedBatchSummary?) = {
+                            controller.lock.lock(); defer { controller.lock.unlock() }
+                            guard controller.active?.identifier == session.identifier, !completion.isClosed else {
+                                return (false, nil)
+                            }
+                            let targetGen = session.trackedPickedBatchGeneration ?? boundBatch
+                            let summary = controller.relevantPickedSummaryLocked(
+                                trackedBatchGeneration: targetGen,
+                                pickedState: narrowedState,
+                                fallbackPicked: controller.latestPicked,
+                                hasRealPickedState: t.hasRealPickedState
+                            ) ?? narrowedState.summary(forBatchGeneration: boundBatch) ?? handoffPicked.summary(forBatchGeneration: boundBatch)
+                            return (true, summary)
+                        }()
+                        if isCurrentSession {
+                            controller.applyNarrowedPickedOnly(session: session, picked: narrowedPicked, now: Date())
+                        }
+                    }
                 }
             }
             if !triggeredHandoff,
@@ -2215,6 +2264,18 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
             }
             logger.log("continued task: finished (\(session.identifier) reason=\(reason) ok=\(success))")
+        }
+    }
+
+    private func applyNarrowedPickedOnly(session: ActiveSession, picked: PickedBatchSummary?, now: Date) {
+        session.completion.performHandleUpdate {
+            let update = session.tracker.narrowToPickedOnly(picked: picked, now: now)
+            session.handle.progress.totalUnitCount = update.totalUnitCount
+            session.handle.progress.completedUnitCount = update.completedUnitCount
+            if update.shouldUpdateTitle {
+                let copy = formatCopy(update.display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
         }
     }
 
