@@ -348,15 +348,24 @@ private final class LiveContinuedTaskHandle: ContinuedProcessingTaskHandle, @unc
     }
 }
 
-/// 记录当前进程生命周期内提交过的持续后台任务 identifier，防止冷启动异步清理误撤本进程刚提交的请求。
-private final class ContinuedTaskProcessLedger: @unchecked Sendable {
+/// 记录当前进程生命周期内有效进入提交流程、尚未收口移除的持续后台任务 identifier，
+/// 防止冷启动异步清理误撤本进程刚提交的请求，并在提交失败、撤单或终态收口时及时释放。
+final class ContinuedTaskProcessLedger: @unchecked Sendable {
     static let shared = ContinuedTaskProcessLedger()
     private let lock = NSLock()
     private var submitted: Set<String> = []
 
+    init() {}
+
     func record(_ identifier: String) {
         lock.lock()
         submitted.insert(identifier)
+        lock.unlock()
+    }
+
+    func remove(_ identifier: String) {
+        lock.lock()
+        submitted.remove(identifier)
         lock.unlock()
     }
 
@@ -365,15 +374,22 @@ private final class ContinuedTaskProcessLedger: @unchecked Sendable {
         defer { lock.unlock() }
         return submitted.contains(identifier)
     }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return submitted.count
+    }
 }
 
-/// 保证持续后台任务的 `setTaskCompleted(success:)` 与关闭 `continuedTask` 窗口位仅执行一次，
-/// 并在过期发生时同步阻断并发监视 Task 抢跑或误报 `success: true`，同时串行化进度/标题更新与终态收口。
+/// 保证持续后台任务的 `setTaskCompleted(success:)` 与 `continuedTask` 执行窗口开关成对且原子闭合，
+/// 并在过期或提前收口发生时同步阻断并发监视 Task 与延迟启动回调打开游离租约。
 private final class ContinuedCompletionOnce: @unchecked Sendable {
     private let lock = NSLock()
     private let handleLock = NSLock()
     private var done = false
     private var expired = false
+    private var windowOpened = false
     private var handleClosed = false
     private var monitorTask: Task<Void, Never>?
     private let handle: any ContinuedProcessingTaskHandle
@@ -391,6 +407,23 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         return expired
     }
 
+    var isClosed: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return done || expired
+    }
+
+    /// 仅在会话尚未完成/过期时原子化打开 `continuedTask` 租约；避免暂停穿插在发布 `active` 与开窗之间造成租约泄漏。
+    func openWindowIfActive() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !done, !expired else { return false }
+        if !windowOpened {
+            windowOpened = true
+            window.setContinuedTask(true)
+        }
+        return true
+    }
+
     func attachMonitor(_ task: Task<Void, Never>) {
         lock.lock()
         let shouldCancel = expired || done
@@ -402,9 +435,14 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
     func markExpired() {
         lock.lock()
         expired = true
+        let shouldCloseWindow = windowOpened
+        windowOpened = false
         let task = monitorTask
         monitorTask = nil
         lock.unlock()
+        if shouldCloseWindow {
+            window.setContinuedTask(false)
+        }
         task?.cancel()
     }
 
@@ -422,11 +460,15 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
             return
         }
         done = true
+        let shouldCloseWindow = windowOpened
+        windowOpened = false
         let task = monitorTask
         monitorTask = nil
         lock.unlock()
         task?.cancel()
-        window.setContinuedTask(false)
+        if shouldCloseWindow {
+            window.setContinuedTask(false)
+        }
         onClose(handle.identifier)
         handleLock.lock()
         handleClosed = true
@@ -438,9 +480,10 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
 
 /// iOS 26+ 持续后台任务控制器：
 /// - 所有 `BGContinuedProcessingTask` / `BGContinuedProcessingTaskRequest` 调用严格隔离在 `@available(iOS 26.0, *)` 内；
-/// - 仅响应经 `ContinuedBackupPolicy.shouldSubmit` 放行的前台用户发起或前台传输切后台请求；
+/// - 仅响应经 `ContinuedBackupPolicy.shouldSubmit` 放行的当前前台用户显式发起请求；
+/// - 显式跟踪 `submitting -> submitted / cancelRequested` 状态机与进程级 UUID 登记/释放；
 /// - 持续回推细粒度进度（防大视频 stalled）并节流更新脱敏标题/副标题；
-/// - 在完成、回前台或主动暂停时撤销未启动的 `pending` 请求；终态与主动暂停干净收口并显式刷新标题；
+/// - 在完成、回前台或主动暂停时撤销未启动的 `pending` 请求（含提交进行中到达的撤单在返回后追撤）；
 /// - `expirationHandler` 仅调 `BackgroundRun.expireContinued`（严禁调用 `engine.pause()`）。
 public final class ContinuedBackupController: @unchecked Sendable {
     typealias Submitter = @Sendable (
@@ -457,9 +500,16 @@ public final class ContinuedBackupController: @unchecked Sendable {
     }
 
     private struct PendingRequest {
+        enum State {
+            case submitting
+            case submitted
+            case cancelRequested(PendingCancelDisposition, reason: String)
+        }
+
         let identifier: String
         let initialTotalItems: Int
         var maxTotalItems: Int
+        var state: State
     }
 
     private enum PendingCancelDisposition {
@@ -479,10 +529,13 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private let lock = NSLock()
     private let logger: CoreLogger
     private let formatCopy: @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String)
+    private let isSupported: @Sendable () -> Bool
     private let submitContinued: Submitter
     private let cancelIdentifier: @Sendable (String) -> Void
     private let makeIdentifier: @Sendable () -> String
     private let onRecordSubmitted: @Sendable (String) -> Void
+    private let onReleaseSubmitted: @Sendable (String) -> Void
+    private let onBeforeOpenWindow: @Sendable () -> Void
     private let titleThrottleInterval: TimeInterval
 
     private var target: Target?
@@ -492,6 +545,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private var latestPicked: PickedBatchSummary?
     private var cleanlyCancelledPending: [String: PendingCancelDisposition] = [:]
     private var cleanlyCancelledOrder: [String] = []
+    private var cancelledBeforeSubmitReturn: [String] = []
     private var onWindowOpened: (@Sendable () -> Void)?
 
     public convenience init(
@@ -501,6 +555,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
         self.init(
             logger: logger,
             formatCopy: formatCopy,
+            isSupported: {
+                if #available(iOS 26.0, *) {
+                    return true
+                }
+                return false
+            },
             submitContinued: { id, title, subtitle, onLaunch in
                 if #available(iOS 26.0, *) {
                     return try Self.submitSystemContinued(identifier: id, title: title, subtitle: subtitle, onLaunch: onLaunch)
@@ -510,6 +570,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cancelIdentifier: { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: $0) },
             makeIdentifier: { BackgroundWakePlanner.makeContinuedIdentifier() },
             onRecordSubmitted: { ContinuedTaskProcessLedger.shared.record($0) },
+            onReleaseSubmitted: { ContinuedTaskProcessLedger.shared.remove($0) },
             titleThrottleInterval: ContinuedBackupProgressTracker.defaultTitleThrottleInterval
         )
     }
@@ -517,18 +578,24 @@ public final class ContinuedBackupController: @unchecked Sendable {
     init(
         logger: CoreLogger,
         formatCopy: @escaping @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String) = ContinuedBackupCopy.defaultFormat,
+        isSupported: @escaping @Sendable () -> Bool = { true },
         submitContinued: @escaping Submitter,
         cancelIdentifier: @escaping @Sendable (String) -> Void = { _ in },
         makeIdentifier: @escaping @Sendable () -> String = { BackgroundWakePlanner.makeContinuedIdentifier() },
         onRecordSubmitted: @escaping @Sendable (String) -> Void = { _ in },
+        onReleaseSubmitted: @escaping @Sendable (String) -> Void = { _ in },
+        onBeforeOpenWindow: @escaping @Sendable () -> Void = {},
         titleThrottleInterval: TimeInterval = ContinuedBackupProgressTracker.defaultTitleThrottleInterval
     ) {
         self.logger = logger
         self.formatCopy = formatCopy
+        self.isSupported = isSupported
         self.submitContinued = submitContinued
         self.cancelIdentifier = cancelIdentifier
         self.makeIdentifier = makeIdentifier
         self.onRecordSubmitted = onRecordSubmitted
+        self.onReleaseSubmitted = onReleaseSubmitted
+        self.onBeforeOpenWindow = onBeforeOpenWindow
         self.titleThrottleInterval = titleThrottleInterval
     }
 
@@ -560,38 +627,95 @@ public final class ContinuedBackupController: @unchecked Sendable {
         guard ContinuedBackupPolicy.shouldSubmit(origin: origin, context: context) else {
             return false
         }
+        guard isSupported() else {
+            return false
+        }
         let identifier: String
         lock.lock()
         guard target != nil else {
             lock.unlock()
             return false
         }
-        if active != nil || pending != nil {
+        if active != nil {
             lock.unlock()
             return true
         }
+        if let existing = pending {
+            switch existing.state {
+            case .submitting, .submitted:
+                lock.unlock()
+                return true
+            case .cancelRequested:
+                lock.unlock()
+                return false
+            }
+        }
         identifier = makeIdentifier()
         let safeTotal = max(initialDisplay.totalItems, 1)
-        pending = PendingRequest(identifier: identifier, initialTotalItems: safeTotal, maxTotalItems: safeTotal)
+        pending = PendingRequest(identifier: identifier, initialTotalItems: safeTotal, maxTotalItems: safeTotal, state: .submitting)
         lock.unlock()
 
         onRecordSubmitted(identifier)
         let copy = formatCopy(initialDisplay)
+        let accepted: Bool
         do {
-            let accepted = try submitContinued(identifier, copy.title, copy.subtitle) { [weak self] handle in
+            accepted = try submitContinued(identifier, copy.title, copy.subtitle) { [weak self] handle in
                 self?.handleLaunch(handle)
             }
-            if !accepted {
-                clearPendingIfMatches(identifier)
-                logger.log("continued task: unavailable or registration refused (\(identifier)); keeping grace fallback")
-                return false
-            }
-            logger.log("continued task: submitted (\(identifier))")
-            return true
         } catch {
             clearPendingIfMatches(identifier)
+            onReleaseSubmitted(identifier)
             logger.log("continued task: submit refused (\(error)); keeping grace fallback")
             return false
+        }
+        guard accepted else {
+            clearPendingIfMatches(identifier)
+            onReleaseSubmitted(identifier)
+            logger.log("continued task: unavailable or registration refused (\(identifier)); keeping grace fallback")
+            return false
+        }
+
+        enum PostSubmitAction {
+            case active
+            case cancelNow(String)
+            case alreadyHandled(launchedNormally: Bool)
+        }
+        let postAction: PostSubmitAction
+        lock.lock()
+        if var p = pending, p.identifier == identifier {
+            switch p.state {
+            case .submitting:
+                p.state = .submitted
+                pending = p
+                postAction = .active
+            case .cancelRequested(let disposition, let reason):
+                pending = nil
+                recordCancelledPendingLocked(identifier, disposition: disposition)
+                postAction = .cancelNow(reason)
+            case .submitted:
+                postAction = .active
+            }
+        } else {
+            let wasCancelledBeforeReturn = cancelledBeforeSubmitReturn.contains(identifier)
+            cancelledBeforeSubmitReturn.removeAll { $0 == identifier }
+            postAction = .alreadyHandled(launchedNormally: !wasCancelledBeforeReturn)
+        }
+        lock.unlock()
+
+        switch postAction {
+        case .active:
+            logger.log("continued task: submitted (\(identifier))")
+            return true
+        case .cancelNow(let reason):
+            cancelIdentifier(identifier)
+            onReleaseSubmitted(identifier)
+            logger.log("continued task: post-submit cancelled (\(identifier) reason=\(reason))")
+            return false
+        case .alreadyHandled(let launchedNormally):
+            if launchedNormally {
+                logger.log("continued task: submitted and launched (\(identifier))")
+            }
+            return launchedNormally
         }
     }
 
@@ -606,7 +730,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
             p.maxTotalItems = max(p.maxTotalItems, snap.totalItems)
             pending = p
             if active == nil {
-                pendingCheck = (p.identifier, target?.hasOpenPicked ?? { false })
+                switch p.state {
+                case .submitting, .submitted:
+                    pendingCheck = (p.identifier, target?.hasOpenPicked ?? { false })
+                case .cancelRequested:
+                    pendingCheck = nil
+                }
             } else {
                 pendingCheck = nil
             }
@@ -630,72 +759,134 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
     /// 回到前台等场景撤销尚未启动的 `pending` 持续任务请求（不影响已拉起的活跃会话）。
     public func cancelPending(reason: String = "foreground") {
+        let submittedId: String?
         lock.lock()
-        guard let p = pending else {
+        guard var p = pending else {
             lock.unlock()
             return
         }
-        pending = nil
-        recordCancelledPendingLocked(p.identifier, disposition: .returnedToForeground)
+        switch p.state {
+        case .submitting:
+            p.state = .cancelRequested(.returnedToForeground, reason: reason)
+            pending = p
+            submittedId = nil
+        case .cancelRequested:
+            submittedId = nil
+        case .submitted:
+            pending = nil
+            recordCancelledPendingLocked(p.identifier, disposition: .returnedToForeground)
+            submittedId = p.identifier
+        }
         lock.unlock()
-        cancelIdentifier(p.identifier)
-        logger.log("continued task: cancelled pending (\(p.identifier) reason=\(reason))")
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id) reason=\(reason))")
+        } else {
+            logger.log("continued task: deferred cancel until submit returns (\(p.identifier) reason=\(reason))")
+        }
     }
 
     /// 用户主动暂停时撤销挂起请求，并将活跃持续后台任务干净收口（不报 `success: false` 红叹号）。
     public func finishForUserPause() {
+        let submittedId: String?
+        let deferredId: String?
+        let activeSession: ActiveSession?
         lock.lock()
-        let p = pending
-        let a = active
-        pending = nil
-        if let p {
+        if var p = pending {
             let disposition = makeDispositionLocked(for: .pausedByUser, pending: p)
-            recordCancelledPendingLocked(p.identifier, disposition: disposition)
+            switch p.state {
+            case .submitting, .cancelRequested:
+                p.state = .cancelRequested(disposition, reason: "user_pause")
+                pending = p
+                submittedId = nil
+                deferredId = p.identifier
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                submittedId = p.identifier
+                deferredId = nil
+            }
+        } else {
+            submittedId = nil
+            deferredId = nil
         }
+        activeSession = active
         lock.unlock()
-        if let p {
-            cancelIdentifier(p.identifier)
-            logger.log("continued task: cancelled pending on user pause (\(p.identifier))")
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending on user pause (\(id))")
+        } else if let id = deferredId {
+            logger.log("continued task: deferred user pause cancel until submit returns (\(id))")
         }
-        if let a {
-            finishSession(a, outcome: .pausedByUser, reason: "user_pause")
+        if let activeSession {
+            finishSession(activeSession, outcome: .pausedByUser, reason: "user_pause")
         }
     }
 
     /// 断开配对时撤掉挂起的持续后台请求并收口活跃会话。
     public func cancelAll() {
+        let submittedId: String?
+        let activeSession: ActiveSession?
         lock.lock()
-        let p = pending
-        let a = active
-        pending = nil
-        active = nil
-        if let p {
+        if var p = pending {
             let disposition = makeDispositionLocked(for: .failed(nil), pending: p)
-            recordCancelledPendingLocked(p.identifier, disposition: disposition)
+            switch p.state {
+            case .submitting, .cancelRequested:
+                p.state = .cancelRequested(disposition, reason: "disconnect")
+                pending = p
+                submittedId = nil
+            case .submitted:
+                pending = nil
+                recordCancelledPendingLocked(p.identifier, disposition: disposition)
+                submittedId = p.identifier
+            }
+        } else {
+            submittedId = nil
         }
+        activeSession = active
+        active = nil
         lock.unlock()
-        if let p {
-            cancelIdentifier(p.identifier)
-            logger.log("continued task: cancelled pending (\(p.identifier))")
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id))")
         }
-        if let a {
-            a.completion.complete(success: false, allowWhenExpired: true)
-            logger.log("continued task: completed active as cancelled (\(a.identifier))")
+        if let activeSession {
+            activeSession.completion.complete(success: false, allowWhenExpired: true)
+            logger.log("continued task: completed active as cancelled (\(activeSession.identifier))")
         }
     }
 
     private func cancelPending(matchingIdentifier identifier: String, outcome: ContinuedBackupOutcome, reason: String) {
+        let submittedId: String?
         lock.lock()
-        guard let p = pending, p.identifier == identifier else {
+        guard var p = pending, p.identifier == identifier else {
             lock.unlock()
             return
         }
-        pending = nil
         let disposition = makeDispositionLocked(for: outcome, pending: p)
-        recordCancelledPendingLocked(p.identifier, disposition: disposition)
+        switch p.state {
+        case .submitting:
+            p.state = .cancelRequested(disposition, reason: reason)
+            pending = p
+            submittedId = nil
+        case .cancelRequested:
+            submittedId = nil
+        case .submitted:
+            pending = nil
+            recordCancelledPendingLocked(p.identifier, disposition: disposition)
+            submittedId = p.identifier
+        }
         lock.unlock()
-        cancelIdentifier(p.identifier)
-        logger.log("continued task: cancelled pending (\(p.identifier) reason=\(reason))")
+        if let id = submittedId {
+            cancelIdentifier(id)
+            onReleaseSubmitted(id)
+            logger.log("continued task: cancelled pending (\(id) reason=\(reason))")
+        } else {
+            logger.log("continued task: deferred cancel until submit returns (\(identifier) reason=\(reason))")
+        }
     }
 
     private func makeDispositionLocked(for outcome: ContinuedBackupOutcome, pending: PendingRequest) -> PendingCancelDisposition {
@@ -722,6 +913,15 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
     }
 
+    private func recordCancelledBeforeSubmitReturnLocked(_ identifier: String) {
+        if !cancelledBeforeSubmitReturn.contains(identifier) {
+            cancelledBeforeSubmitReturn.append(identifier)
+        }
+        while cancelledBeforeSubmitReturn.count > Self.maxCancelledPendingHistory {
+            cancelledBeforeSubmitReturn.removeFirst()
+        }
+    }
+
     private func clearPendingIfMatches(_ identifier: String) {
         lock.lock()
         if pending?.identifier == identifier {
@@ -736,6 +936,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             active = nil
         }
         lock.unlock()
+        onReleaseSubmitted(identifier)
     }
 
     private func handleLaunch(_ handle: any ContinuedProcessingTaskHandle) {
@@ -748,11 +949,18 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         guard let t = target, let p = pending, p.identifier == handle.identifier else {
             lock.unlock()
+            onReleaseSubmitted(handle.identifier)
             logger.log("continued task: launched without matching pending request (\(handle.identifier)); finishing")
             handle.setTaskCompleted(success: false)
             return
         }
         pending = nil
+        if case .cancelRequested(let disposition, _) = p.state {
+            recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+            lock.unlock()
+            finishCancelledPendingLaunch(handle, disposition: disposition)
+            return
+        }
         let tracker = ContinuedBackupProgressTracker(
             initialTotalItems: p.maxTotalItems,
             titleThrottleInterval: titleThrottleInterval
@@ -765,31 +973,40 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let snapshotView = latestView
         let snapshotPicked = latestPicked
         let notifyOpened = onWindowOpened
+        let beforeOpen = onBeforeOpenWindow
         lock.unlock()
 
+        beforeOpen()
+        guard completion.openWindowIfActive() else {
+            logger.log("continued task: closed before execution window opened (\(handle.identifier))")
+            return
+        }
+
         let initialTotalUnits = Int64(max(p.maxTotalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
-        handle.progress.totalUnitCount = initialTotalUnits
-        handle.progress.completedUnitCount = 0
-
-        t.window.setContinuedTask(true)
-        notifyOpened?()
-        logger.log("continued task: launched (\(handle.identifier))")
-
-        handle.setExpirationHandler { [weak self] in
-            completion.markExpired()
-            t.window.setContinuedTask(false)
-            self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
-            Task {
-                // 严禁调用 engine.pause()：只关闭 continuedTask 窗口位并交由 onLeaseExpired 发 flow.suspend → EXECUTION_BLOCKED。
-                await BackgroundRun.expireContinued(engine: t.engine, window: t.window)
-                completion.complete(success: false, allowWhenExpired: true)
+        completion.performHandleUpdate {
+            handle.progress.totalUnitCount = initialTotalUnits
+            handle.progress.completedUnitCount = 0
+            handle.setExpirationHandler { [weak self] in
+                completion.markExpired()
+                self?.logger.log("continued task: expired (\(handle.identifier)); suspending without pausing")
+                Task {
+                    // 严禁调用 engine.pause()：只关闭 continuedTask 窗口位并交由 onLeaseExpired 发 flow.suspend → EXECUTION_BLOCKED。
+                    await BackgroundRun.expireContinued(engine: t.engine, window: t.window)
+                    completion.complete(success: false, allowWhenExpired: true)
+                }
             }
         }
 
-        if let snapshotView {
+        if !completion.isClosed {
+            notifyOpened?()
+        }
+        logger.log("continued task: launched (\(handle.identifier))")
+
+        if let snapshotView, !completion.isClosed {
             applyProgress(session: session, view: snapshotView, picked: snapshotPicked, now: Date())
         }
 
+        guard !completion.isClosed else { return }
         let monitor = Task { [weak self] in
             guard !completion.isExpired, !Task.isCancelled else { return }
             // 若用户发起传输后立刻锁屏/切后台，`onAppBackground()` 可能早于 `handleLaunch` 打断在飞手选，
@@ -816,6 +1033,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         _ handle: any ContinuedProcessingTaskHandle,
         disposition: PendingCancelDisposition
     ) {
+        onReleaseSubmitted(handle.identifier)
         let success: Bool
         switch disposition {
         case .returnedToForeground:

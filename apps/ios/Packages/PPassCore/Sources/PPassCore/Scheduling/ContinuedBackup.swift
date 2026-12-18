@@ -1,5 +1,5 @@
 // iOS 26+ BGContinuedProcessingTask 的纯业务策略与细粒度进度计算（纯 Swift，可在 macOS host 与 iOS 模拟器单测）。
-// 1. 触发策略：严格只允许前台用户发起或前台传输中切后台瞬间提交；禁止纯后台静默唤醒提交。
+// 1. 触发策略：严格只允许当前仍在前台的用户显式动作（手选、继续/重试）提交；禁止 `.background` 切后台补提、自动备份轮次与纯后台静默唤醒提交。
 // 2. 细粒度进度：每项 1000 单位，折算 iCloud 拉取（0...300）与 QUIC 分片发送（300...999 / 0...999）单调推进，防大视频被系统判 stalled。
 // 3. 锁屏隐私红线：展示模型仅携带项序号、总数与百分比，结构上杜绝文件名、相册名、电脑名与节点 ID 泄露。
 import Foundation
@@ -10,7 +10,7 @@ public enum ContinuedBackupOrigin: Equatable, Sendable {
     case foregroundPicked
     /// 用户在前台点击「继续 / 重试」启动备份。
     case foregroundUserAction
-    /// App 处于前台正在传输（`status.phase == .running` 且 `pending > 0` 或 `processingPicked`）切入后台瞬间。
+    /// 切入后台回调（`scenePhase(.background)`）：App 已离开活跃前台且不能为自动备份轮次补提，战略上禁止提交。
     case foregroundEnteringBackground
     /// 纯后台静默唤醒（`BGAppRefreshTask` / `BGProcessingTask` / `nightly`）：禁止提交持续后台任务。
     case backgroundSilentWake
@@ -44,18 +44,17 @@ public struct ContinuedBackupContext: Equatable, Sendable {
 
 /// 持续后台任务提交准入策略与终态归类。
 public enum ContinuedBackupPolicy {
-    /// 仅在已配对且严格前台用户发起路径返回 `true`；纯后台静默唤醒与非前台场景恒返回 `false`。
+    /// 仅在已配对且严格当前前台明确用户发起路径（`.foregroundPicked` / `.foregroundUserAction`）返回 `true`；
+    /// `.background` 切后台过渡（`.foregroundEnteringBackground`）、自动备份轮次、纯后台静默唤醒与非前台场景恒返回 `false`。
     public static func shouldSubmit(origin: ContinuedBackupOrigin, context: ContinuedBackupContext) -> Bool {
         guard context.isPaired, context.isForeground else { return false }
         switch origin {
-        case .backgroundSilentWake:
+        case .backgroundSilentWake, .foregroundEnteringBackground:
             return false
         case .foregroundPicked:
             return context.hasOpenPicked || context.processingPicked
         case .foregroundUserAction:
             return true
-        case .foregroundEnteringBackground:
-            return context.phase == .running && (context.pending > 0 || context.processingPicked)
         }
     }
 

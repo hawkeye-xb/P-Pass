@@ -1057,7 +1057,7 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 严格前台路径申请 iOS 26+ 持续后台任务（纯后台静默唤醒恒被策略拒绝；iOS 16–25 自动回退 beginBackgroundTask）。
+    /// 严格前台用户显式动作入口申请 iOS 26+ 持续后台任务（自动轮次、`.background` 切后台及纯后台静默唤醒恒被策略拒绝；iOS 16–25 不建请求并沿用 beginBackgroundTask）。
     func requestContinuedBackup(origin: ContinuedBackupOrigin) {
         guard entitlementAccess.canWriteAndCleanup else { return }
         let view = latestViewBox.get()
@@ -1075,9 +1075,9 @@ final class LiveBackend: @unchecked Sendable {
         switch origin {
         case .foregroundPicked:
             totalItems = max(summary?.total ?? 0, view.pending, 1)
-        case .foregroundUserAction, .foregroundEnteringBackground:
+        case .foregroundUserAction:
             totalItems = max(view.doneThisRound + view.pending + (summary?.open ?? 0), 1)
-        case .backgroundSilentWake:
+        case .backgroundSilentWake, .foregroundEnteringBackground:
             totalItems = 1
         }
         let initial = ContinuedBackupDisplay(currentItemIndex: 1, totalItems: totalItems, percent: 0)

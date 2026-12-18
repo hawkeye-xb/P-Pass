@@ -207,9 +207,10 @@ final class LiveLifecycle {
             backend.setActive(true)
         case .background:
             inForeground = false
-            // 前台正在传输切入后台瞬间申请 iOS 26+ 持续后台任务（必须在 setActive(false) 之前判定前台）；
-            // iOS 16–25 自动回退下方 beginBackgroundTask 30 秒收尾宽限期。
-            backend.requestContinuedBackup(origin: .foregroundEnteringBackground)
+            // BGContinuedProcessingTask 必须由当前仍在活跃前台的用户显式动作提交（iPhoneOS26.5 SDK
+            // BGTaskRequest.h:155-158 / BGTask.h:121）。进入 .background 时 App 已离开前台，
+            // 绝不沿用过期前台标志补提，也绝不为非用户主动发起的自动备份轮次提交持续任务；
+            // 切后台后的在飞收尾与自动轮次统一交由下方 beginBackgroundTask 30 秒宽限期及 BGProcessingTask/nightly 承接。
             backend.setActive(false)
             backend.scheduler.ensureShortScheduled()
             // 持续后台任务已开启时不再叠加冗余的 30 秒宽限期，确保灵动岛点停止能立即收口。

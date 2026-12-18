@@ -377,7 +377,7 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         await eventually("continued first photo in flight") { rig.delivery.requests.get().count == 1 }
 
         let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 2, processingPicked: false, hasOpenPicked: false)
-        XCTAssertTrue(controller.request(origin: .foregroundEnteringBackground, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0)))
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0)))
         let req = try XCTUnwrap(submitted.get().first)
         let handle = FakeContinuedHandle(identifier: req.id)
         req.launch(handle)
@@ -425,7 +425,7 @@ final class ContinuedTaskPathFailureRetryTests: XCTestCase {
         await eventually("continued delivery in flight") { rig.delivery.requests.get().count == 1 }
 
         let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
-        XCTAssertTrue(controller.request(origin: .foregroundEnteringBackground, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
         let req = try XCTUnwrap(submitted.get().first)
         let handle = FakeContinuedHandle(identifier: req.id)
         req.launch(handle)
