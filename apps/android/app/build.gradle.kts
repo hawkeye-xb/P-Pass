@@ -154,6 +154,12 @@ android {
     lint {
         baseline = file("lint-baseline.xml")
     }
+
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 // UPD-15（#685）：**产物名 = P-Pass_<该端版本号>_android.apk**（与 tools/artifact-names.sh 同规则）。
@@ -188,6 +194,7 @@ tasks.named("preBuild").configure {
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)
+    testImplementation(composeBom)
     androidTestImplementation(composeBom)
 
     implementation("androidx.activity:activity-compose:1.9.3")
@@ -276,6 +283,8 @@ dependencies {
     // #1119：断开后 unique work 的状态要查 WorkManager 自己的（在设备上跑，lane 只编译）。
     androidTestImplementation("androidx.work:work-testing:2.10.0")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    testImplementation("org.robolectric:robolectric:4.18.1")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
     // Desktop JNA for JVM unit tests — the @aar above only carries Android natives. Tests that
     // touch the generated bindings load a host build of libtransport (live-daemon tests only;

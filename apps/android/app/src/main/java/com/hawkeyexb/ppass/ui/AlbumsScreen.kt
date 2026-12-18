@@ -128,6 +128,7 @@ internal fun AlbumsScreen(
     client: DaemonClient? = null,
     pairing: Pairing? = null,
     albumListGridState: LazyGridState = rememberLazyGridState(),
+    detailGridStateProvider: ((String) -> LazyGridState)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -167,8 +168,14 @@ internal fun AlbumsScreen(
     }
     var showCreateDialog by remember { mutableStateOf(false) }
 
-    LaunchedEffect(openedAlbum != null) {
-        onDetailOpenChange(openedAlbum != null)
+    val updateOpenedAlbum: (String?) -> Unit = { nextId ->
+        openedAlbumId = nextId
+        onDetailOpenChange(nextId != null)
+    }
+    SideEffect {
+        if (openedAlbumId != null && openedAlbum == null) {
+            updateOpenedAlbum(null)
+        }
     }
     DisposableEffect(Unit) {
         onDispose {
@@ -202,6 +209,7 @@ internal fun AlbumsScreen(
 
     OverlayPreservingHost(
         overlayVisible = openedAlbum != null,
+        contentBottomInset = LocalTwoTabsBarReservedHeight.current,
         overlayTestTag = "album_detail_overlay",
         content = {
             Column(Modifier.fillMaxSize().background(PPColor.Paper)) {
@@ -296,7 +304,7 @@ internal fun AlbumsScreen(
                             album = album,
                             loader = loader,
                             localMedia = localMedia,
-                            onClick = { openedAlbumId = album.albumId },
+                            onClick = { updateOpenedAlbum(album.albumId) },
                         )
                     }
                 }
@@ -319,7 +327,7 @@ internal fun AlbumsScreen(
                             album = album,
                             loader = loader,
                             localMedia = localMedia,
-                            onClick = { openedAlbumId = album.albumId },
+                            onClick = { updateOpenedAlbum(album.albumId) },
                         )
                     }
                 }
@@ -330,13 +338,17 @@ internal fun AlbumsScreen(
         overlay = {
             val activeAlbum = openedAlbum
             if (activeAlbum != null) {
-                BackHandler { openedAlbumId = null }
+                BackHandler { updateOpenedAlbum(null) }
                 val cleanupFilter: (() -> Unit)? = onOpenCleanup?.let { callback ->
                     cleanupFilterForSourceAlbum(activeAlbum, openedLocalMirror)?.let { filter ->
                         { callback(filter) }
                     }
                 }
                 key(activeAlbum.albumId) {
+                    val detailGridState = detailGridStateProvider?.invoke(activeAlbum.albumId)
+                        ?: rememberSaveable(activeAlbum.albumId, saver = LazyGridState.Saver) {
+                            LazyGridState()
+                        }
                     AlbumDetailScreen(
                         album = activeAlbum,
                         localMirror = openedLocalMirror,
@@ -346,13 +358,14 @@ internal fun AlbumsScreen(
                         localNodeId = localNodeId,
                         isOnline = isOnline,
                         sharedAlbums = sections.shared,
-                        onBack = { openedAlbumId = null },
+                        onBack = { updateOpenedAlbum(null) },
                         onViewerOpenChange = onViewerOpenChange,
                         onShowNotice = onShowNotice,
                         motionClipResolver = motionClipResolver,
                         onOpenCleanup = cleanupFilter?.takeIf { android.os.Build.VERSION.SDK_INT >= 30 },
                         client = client,
                         pairing = pairing,
+                        gridState = detailGridState,
                     )
                 }
             }
@@ -516,7 +529,7 @@ internal fun AlbumCoverPlaceholderIcon(spec: AlbumCoverPlaceholderSpec) {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-private fun AlbumDetailScreen(
+internal fun AlbumDetailScreen(
     album: AlbumSummary,
     localMirror: LocalSourceAlbumMirror?,
     holder: TimelineSubscriptionHolder,
@@ -533,6 +546,9 @@ private fun AlbumDetailScreen(
     onOpenCleanup: (() -> Unit)? = null,
     client: DaemonClient? = null,
     pairing: Pairing? = null,
+    gridState: LazyGridState = rememberSaveable(album.albumId, saver = LazyGridState.Saver) {
+        LazyGridState()
+    },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -625,9 +641,6 @@ private fun AlbumDetailScreen(
     }
 
     val assets = remember(albumItems) { albumItems.map { it.asset } }
-    val gridState = rememberSaveable(album.albumId, saver = LazyGridState.Saver) {
-        LazyGridState()
-    }
     val updateViewer: (MediaViewerSession?) -> Unit = { next ->
         val resolved = if (loader != null) next else null
         viewer = resolved

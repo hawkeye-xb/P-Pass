@@ -501,4 +501,10 @@ internal object AppMediaCache {
     }
 
     fun get(context: Context): ThreeBucketCache = instance ?: initOnColdStart(context)
+
+    internal fun resetForTest() {
+        synchronized(this) {
+            instance = null
+        }
+    }
 }

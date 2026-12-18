@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -55,63 +56,74 @@ class ViewerOverlayScrollPreservationComposeTest {
                         gridState.requestScrollToItem(0)
                     }
                 }
-                OverlayPreservingHost(
-                    overlayVisible = overlayVisible,
-                    overlayTestTag = "test_viewer_overlay",
-                    content = {
-                        LazyVerticalGrid(
-                            columns = GridCells.Fixed(3),
-                            state = gridState,
-                            modifier = Modifier.fillMaxSize().testTag("test_grid"),
-                        ) {
-                            items(itemsList, key = { it }) { label ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(100.dp)
-                                        .clickable { underlyingClicks++ },
+                TwoTabs(
+                    tab = 0,
+                    onTab = {},
+                    showTabBar = !overlayVisible,
+                    photos = {
+                        OverlayPreservingHost(
+                            overlayVisible = overlayVisible,
+                            contentBottomInset = LocalTwoTabsBarReservedHeight.current,
+                            overlayTestTag = "test_viewer_overlay",
+                            content = {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Fixed(3),
+                                    state = gridState,
+                                    modifier = Modifier.fillMaxSize().testTag("test_grid"),
                                 ) {
-                                    Text(label)
+                                    items(itemsList, key = { it }) { label ->
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(100.dp)
+                                                .clickable { underlyingClicks++ },
+                                        ) {
+                                            Text(label)
+                                        }
+                                    }
                                 }
-                            }
-                        }
+                            },
+                            overlay = {
+                                Box(Modifier.fillMaxSize().testTag("overlay_surface")) {
+                                    Text("viewer-overlay-active")
+                                }
+                            },
+                        )
                     },
-                    overlay = {
-                        Box(Modifier.fillMaxSize().testTag("overlay_surface")) {
-                            Text("viewer-overlay-active")
-                        }
-                    },
+                    backup = { Text("backup") },
                 )
             }
         }
 
         compose.runOnIdle {
             runBlocking {
-                gridState.scrollToItem(30, 40)
+                gridState.scrollToItem(itemsList.lastIndex)
+                gridState.scroll { scrollBy(10_000f) }
             }
         }
         compose.waitForIdle()
 
-        compose.onNodeWithText("item-30").assertIsDisplayed()
-        assertEquals(30, gridState.firstVisibleItemIndex)
-        assertEquals(40, gridState.firstVisibleItemScrollOffset)
+        val tailIndex = gridState.firstVisibleItemIndex
+        val tailOffset = gridState.firstVisibleItemScrollOffset
+        compose.onNodeWithText("item-59").assertIsDisplayed()
 
         // Open overlay: semantics of underlying grid must be hidden, and clicks on overlay must not leak through.
         overlayVisible = true
         compose.waitForIdle()
 
         compose.onNodeWithText("viewer-overlay-active").assertIsDisplayed()
-        compose.onAllNodesWithText("item-30").assertCountEquals(0)
+        compose.onAllNodesWithTag("two_tabs_bar").assertCountEquals(0)
+        compose.onAllNodesWithText("item-59").assertCountEquals(0)
         compose.onNodeWithTag("test_viewer_overlay").performClick()
         assertEquals(0, underlyingClicks)
 
-        // Close overlay: exact scroll offset must remain intact.
+        // Close overlay: exact tail scroll offset must remain intact after tab bar restoration.
         overlayVisible = false
         compose.waitForIdle()
 
-        compose.onNodeWithText("item-30").assertIsDisplayed()
-        assertEquals(30, gridState.firstVisibleItemIndex)
-        assertEquals(40, gridState.firstVisibleItemScrollOffset)
+        compose.onNodeWithText("item-59").assertIsDisplayed()
+        assertEquals(tailIndex, gridState.firstVisibleItemIndex)
+        assertEquals(tailOffset, gridState.firstVisibleItemScrollOffset)
 
         // Filter switch resets back to top (0, 0).
         filter = TimelineFilter.LocalOnly

@@ -3,14 +3,18 @@ package com.hawkeyexb.ppass.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.hideFromAccessibility
 import androidx.compose.ui.semantics.isTraversalGroup
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 
 /**
  * Keeps the underlying list/grid mounted in composition while a modal overlay (e.g. MediaViewer
@@ -21,6 +25,7 @@ import androidx.compose.ui.semantics.semantics
 internal fun OverlayPreservingHost(
     overlayVisible: Boolean,
     modifier: Modifier = Modifier,
+    contentBottomInset: Dp = 0.dp,
     overlayTestTag: String? = null,
     content: @Composable BoxScope.() -> Unit,
     overlay: @Composable BoxScope.() -> Unit,
@@ -29,6 +34,7 @@ internal fun OverlayPreservingHost(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .padding(bottom = contentBottomInset)
                 .isolateUnderlyingSemantics(hidden = overlayVisible),
             content = content,
         )
@@ -51,7 +57,16 @@ internal fun OverlayPreservingHost(
 }
 
 internal fun Modifier.blockOverlayTouchThrough(): Modifier =
-    this.pointerInput(Unit) {}
+    this.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Final)
+                event.changes.forEach { change ->
+                    if (!change.isConsumed) change.consume()
+                }
+            }
+        }
+    }
 
 internal fun Modifier.isolateUnderlyingSemantics(hidden: Boolean): Modifier =
     if (hidden) {

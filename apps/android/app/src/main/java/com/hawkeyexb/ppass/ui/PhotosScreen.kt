@@ -612,6 +612,7 @@ internal fun PhotosScreen(
 
     OverlayPreservingHost(
         overlayVisible = viewerOpen,
+        contentBottomInset = LocalTwoTabsBarReservedHeight.current,
         overlayTestTag = "photos_viewer_overlay",
         content = {
             Column(Modifier.fillMaxSize().background(PPColor.Paper)) {

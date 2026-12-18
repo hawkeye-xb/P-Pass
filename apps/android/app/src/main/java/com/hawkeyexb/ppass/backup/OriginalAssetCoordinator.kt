@@ -1153,4 +1153,15 @@ internal object AppOriginalServices {
         runCatching { coord?.cancelAll() }
         runCatching { lib?.onDisconnect() }
     }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            savedStore = null
+            localLibrary = null
+            localOriginals = null
+            coordinator = null
+            coordinatorLoader = null
+            onlineFlag = false
+        }
+    }
 }

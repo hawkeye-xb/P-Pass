@@ -14,7 +14,10 @@ import com.hawkeyexb.ppass.ui.OriginalHandle
 import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -25,8 +28,11 @@ import kotlinx.coroutines.withContext
 
 internal const val ORIGINAL_BASE_MAX_EDGE_PX: Int = 2048
 internal const val MAX_DECODED_BITMAP_BYTES: Long = 16L * 1024L * 1024L
+internal const val MAX_IMAGE_DECODER_INTERMEDIATE_BYTES: Long = MAX_DECODED_BITMAP_BYTES
 internal const val REGION_ZOOM_THRESHOLD: Float = 1.05f
 internal const val DEFAULT_REGION_OVERSCAN_FRACTION: Float = 0.08f
+private const val ISOBMFF_MAX_BOX_STEPS: Int = 128
+private const val ISOBMFF_SMALL_BOX_CAP: Long = 1024L * 1024L
 
 internal data class BaseDecodePlan(
     val sampleSize: Int,
@@ -55,21 +61,507 @@ internal enum class ExifOrientation(
     val flipHorizontal: Boolean,
     val flipVertical: Boolean,
     val swapsAxes: Boolean,
+    val m00: Int,
+    val m01: Int,
+    val m10: Int,
+    val m11: Int,
 ) {
-    NORMAL(ExifInterface.ORIENTATION_NORMAL, 0, false, false, false),
-    FLIP_HORIZONTAL(ExifInterface.ORIENTATION_FLIP_HORIZONTAL, 0, true, false, false),
-    ROTATE_180(ExifInterface.ORIENTATION_ROTATE_180, 180, false, false, false),
-    FLIP_VERTICAL(ExifInterface.ORIENTATION_FLIP_VERTICAL, 0, false, true, false),
-    TRANSPOSE(ExifInterface.ORIENTATION_TRANSPOSE, 90, true, false, true),
-    ROTATE_90(ExifInterface.ORIENTATION_ROTATE_90, 90, false, false, true),
-    TRANSVERSE(ExifInterface.ORIENTATION_TRANSVERSE, 270, true, false, true),
-    ROTATE_270(ExifInterface.ORIENTATION_ROTATE_270, 270, false, false, true);
+    NORMAL(ExifInterface.ORIENTATION_NORMAL, 0, false, false, false, 1, 0, 0, 1),
+    FLIP_HORIZONTAL(ExifInterface.ORIENTATION_FLIP_HORIZONTAL, 0, true, false, false, -1, 0, 0, 1),
+    ROTATE_180(ExifInterface.ORIENTATION_ROTATE_180, 180, false, false, false, -1, 0, 0, -1),
+    FLIP_VERTICAL(ExifInterface.ORIENTATION_FLIP_VERTICAL, 0, false, true, false, 1, 0, 0, -1),
+    TRANSPOSE(ExifInterface.ORIENTATION_TRANSPOSE, 90, true, false, true, 0, 1, 1, 0),
+    ROTATE_90(ExifInterface.ORIENTATION_ROTATE_90, 90, false, false, true, 0, -1, 1, 0),
+    TRANSVERSE(ExifInterface.ORIENTATION_TRANSVERSE, 270, true, false, true, 0, -1, -1, 0),
+    ROTATE_270(ExifInterface.ORIENTATION_ROTATE_270, 270, false, false, true, 0, 1, -1, 0);
+
+    fun then(next: ExifOrientation): ExifOrientation {
+        val n00 = next.m00 * m00 + next.m01 * m10
+        val n01 = next.m00 * m01 + next.m01 * m11
+        val n10 = next.m10 * m00 + next.m11 * m10
+        val n11 = next.m10 * m01 + next.m11 * m11
+        return fromMatrix(n00, n01, n10, n11)
+    }
+
+    fun inverse(): ExifOrientation = fromMatrix(m00, m10, m01, m11)
+
+    fun residualTo(target: ExifOrientation): ExifOrientation = inverse().then(target)
 
     companion object {
         fun fromExifTag(tag: Int): ExifOrientation =
             entries.firstOrNull { it.exifTagValue == tag } ?: NORMAL
+
+        /** ISO/IEC 23008-12 `irot` angle field (0..3 -> CCW multiples of 90 degrees). */
+        fun fromIrotAngle(angle: Int): ExifOrientation = when (angle and 0x03) {
+            1 -> ROTATE_270
+            2 -> ROTATE_180
+            3 -> ROTATE_90
+            else -> NORMAL
+        }
+
+        /** ISO/IEC 23008-12:2022 `imir` axis field (0 = vertical flip / top-bottom, 1 = horizontal flip / left-right). */
+        fun fromImirAxis(axis: Int): ExifOrientation = when (axis and 0x01) {
+            0 -> FLIP_VERTICAL
+            else -> FLIP_HORIZONTAL
+        }
+
+        private fun fromMatrix(m00: Int, m01: Int, m10: Int, m11: Int): ExifOrientation =
+            entries.first { it.m00 == m00 && it.m01 == m01 && it.m10 == m10 && it.m11 == m11 }
     }
 }
+
+internal data class HeifContainerMeta(
+    val isHeifContainer: Boolean = false,
+    val rawWidth: Int? = null,
+    val rawHeight: Int? = null,
+    val containerOrientation: ExifOrientation = ExifOrientation.NORMAL,
+    val irotOrientation: ExifOrientation = ExifOrientation.NORMAL,
+    val hasIrot: Boolean = false,
+    val hasImir: Boolean = false,
+) {
+    val hasContainerOrientation: Boolean
+        get() = hasIrot || hasImir
+}
+
+internal data class OriginalImageMetadata(
+    val heifMeta: HeifContainerMeta? = null,
+    val exifOrientation: ExifOrientation = ExifOrientation.NORMAL,
+)
+
+internal data class OriginalOrientationPlan(
+    val targetOrientation: ExifOrientation,
+    val decoderAppliedOrientation: ExifOrientation,
+    val residualOrientation: ExifOrientation,
+)
+
+internal fun isHeifOrAvifMime(mimeType: String?): Boolean {
+    val normalized = mimeType?.trim()?.lowercase() ?: return false
+    return normalized == "image/heic" ||
+        normalized == "image/heif" ||
+        normalized == "image/heic-sequence" ||
+        normalized == "image/heif-sequence" ||
+        normalized == "image/avif"
+}
+
+/**
+ * Resolves the canonical target orientation (container `irot`/`imir` first, EXIF fallback only when
+ * container has neither), estimates what the underlying platform decoder already applied, and computes
+ * the exact single residual transform remaining so rotation/mirroring are never doubled or dropped.
+ */
+internal fun resolveOriginalOrientationPlan(
+    mimeType: String?,
+    heifMeta: HeifContainerMeta?,
+    exifOrientation: ExifOrientation,
+    decoderIsImageDecoder: Boolean,
+    decoderReportedWidth: Int? = null,
+    decoderReportedHeight: Int? = null,
+): OriginalOrientationPlan {
+    val isHeif = (heifMeta?.isHeifContainer == true) || isHeifOrAvifMime(mimeType)
+    val target = if (isHeif && heifMeta?.hasContainerOrientation == true) {
+        heifMeta.containerOrientation
+    } else {
+        exifOrientation
+    }
+    if (!decoderIsImageDecoder) {
+        return OriginalOrientationPlan(
+            targetOrientation = target,
+            decoderAppliedOrientation = ExifOrientation.NORMAL,
+            residualOrientation = target,
+        )
+    }
+    if (!isHeif) {
+        return OriginalOrientationPlan(
+            targetOrientation = target,
+            decoderAppliedOrientation = target,
+            residualOrientation = ExifOrientation.NORMAL,
+        )
+    }
+    val rawW = heifMeta?.rawWidth
+    val rawH = heifMeta?.rawHeight
+    val applied = if (heifMeta != null && heifMeta.hasContainerOrientation) {
+        val unrotatedByDecoder = heifMeta.irotOrientation.swapsAxes &&
+            rawW != null && rawH != null && rawW != rawH &&
+            decoderReportedWidth == rawW && decoderReportedHeight == rawH
+        if (unrotatedByDecoder) ExifOrientation.NORMAL else heifMeta.irotOrientation
+    } else {
+        val axisSwappedByDecoder = target.swapsAxes &&
+            rawW != null && rawH != null && rawW != rawH &&
+            decoderReportedWidth == rawH && decoderReportedHeight == rawW
+        if (axisSwappedByDecoder) target else ExifOrientation.NORMAL
+    }
+    return OriginalOrientationPlan(
+        targetOrientation = target,
+        decoderAppliedOrientation = applied,
+        residualOrientation = applied.residualTo(target),
+    )
+}
+
+private val HEIF_BRANDS = setOf(
+    "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs",
+    "mif1", "msf1", "avif", "avis", "miaf",
+)
+
+private sealed interface HeifProp {
+    data class Ispe(val width: Int, val height: Int) : HeifProp
+    data class Clap(val width: Int, val height: Int) : HeifProp
+    data class Irot(val angle: Int) : HeifProp
+    data class Imir(val axis: Int) : HeifProp
+    data object Other : HeifProp
+}
+
+internal fun parseHeifContainerMeta(input: InputStream): HeifContainerMeta? {
+    val firstHeader = readExactOrNull(input, 8) ?: return null
+    val firstBox = parseBoxHeaderFromPrefix(firstHeader, input) ?: return null
+    if (firstBox.type != "ftyp") return null
+    val ftypPayloadLen = firstBox.payloadLength ?: return null
+    if (ftypPayloadLen !in 4L..ISOBMFF_SMALL_BOX_CAP) return null
+    val ftypPayload = readExactOrNull(input, ftypPayloadLen.toInt()) ?: return null
+    if (!ftypHasHeifBrand(ftypPayload)) return null
+
+    var metaPayload: ByteArray? = null
+    for (step in 0 until ISOBMFF_MAX_BOX_STEPS) {
+        val hdr = readExactOrNull(input, 8) ?: break
+        val box = parseBoxHeaderFromPrefix(hdr, input) ?: break
+        if (box.type == "meta") {
+            val len = box.payloadLength ?: break
+            if (len in 4L..ISOBMFF_SMALL_BOX_CAP) {
+                metaPayload = readExactOrNull(input, len.toInt())
+            }
+            break
+        }
+        val toSkip = box.payloadLength ?: break
+        if (!skipExact(input, toSkip)) break
+    }
+
+    val meta = metaPayload ?: return HeifContainerMeta(isHeifContainer = true)
+    if (meta.size <= 4) return HeifContainerMeta(isHeifContainer = true)
+    return parseHeifMetaBody(meta, startOffset = 4)
+}
+
+private data class ParsedBoxHeader(
+    val type: String,
+    val payloadLength: Long?,
+)
+
+private fun parseBoxHeaderFromPrefix(prefix8: ByteArray, input: InputStream): ParsedBoxHeader? {
+    val size32 = readU32BE(prefix8, 0)
+    val type = asciiFourCC(prefix8, 4)
+    val payloadLength = when (size32) {
+        0L -> null
+        1L -> {
+            val ext = readExactOrNull(input, 8) ?: return null
+            val size64 = readI64BE(ext, 0)
+            if (size64 < 16L) return null
+            size64 - 16L
+        }
+        else -> {
+            if (size32 < 8L) return null
+            size32 - 8L
+        }
+    }
+    return ParsedBoxHeader(type = type, payloadLength = payloadLength)
+}
+
+private fun ftypHasHeifBrand(payload: ByteArray): Boolean {
+    if (payload.size < 4) return false
+    if (asciiFourCC(payload, 0) in HEIF_BRANDS) return true
+    var off = 8
+    while (off + 4 <= payload.size) {
+        if (asciiFourCC(payload, off) in HEIF_BRANDS) return true
+        off += 4
+    }
+    return false
+}
+
+private data class SliceBox(
+    val type: String,
+    val payloadStart: Int,
+    val payloadEnd: Int,
+    val nextOffset: Int,
+)
+
+private fun sliceBox(buf: ByteArray, off: Int, limit: Int = buf.size): SliceBox? {
+    if (off + 8 > limit) return null
+    val size32 = readU32BE(buf, off)
+    val type = asciiFourCC(buf, off + 4)
+    val headerLen: Int
+    val boxSize: Long
+    when (size32) {
+        0L -> {
+            headerLen = 8
+            boxSize = (limit - off).toLong()
+        }
+        1L -> {
+            if (off + 16 > limit) return null
+            headerLen = 16
+            boxSize = readI64BE(buf, off + 8)
+            if (boxSize < 16L) return null
+        }
+        else -> {
+            headerLen = 8
+            if (size32 < 8L) return null
+            boxSize = size32
+        }
+    }
+    val boxEnd = off.toLong() + boxSize
+    if (boxEnd > limit.toLong() || boxEnd > Int.MAX_VALUE.toLong()) return null
+    return SliceBox(
+        type = type,
+        payloadStart = off + headerLen,
+        payloadEnd = boxEnd.toInt(),
+        nextOffset = boxEnd.toInt(),
+    )
+}
+
+private fun parseHeifMetaBody(buf: ByteArray, startOffset: Int): HeifContainerMeta {
+    var primaryItemId: Long? = null
+    var ipcoBox: SliceBox? = null
+    val ipmaBoxes = mutableListOf<SliceBox>()
+
+    var off = startOffset
+    while (true) {
+        val box = sliceBox(buf, off) ?: break
+        when (box.type) {
+            "pitm" -> {
+                val pLen = box.payloadEnd - box.payloadStart
+                if (pLen >= 6) {
+                    val ver = buf[box.payloadStart].toInt() and 0xFF
+                    primaryItemId = if (ver == 0) {
+                        readU16BE(buf, box.payloadStart + 4).toLong()
+                    } else if (pLen >= 8) {
+                        readU32BE(buf, box.payloadStart + 4)
+                    } else {
+                        null
+                    }
+                }
+            }
+            "iprp" -> {
+                var ioff = box.payloadStart
+                while (true) {
+                    val ibox = sliceBox(buf, ioff, box.payloadEnd) ?: break
+                    when (ibox.type) {
+                        "ipco" -> ipcoBox = ibox
+                        "ipma" -> ipmaBoxes += ibox
+                    }
+                    ioff = ibox.nextOffset
+                }
+            }
+        }
+        off = box.nextOffset
+    }
+
+    val ipco = ipcoBox ?: return HeifContainerMeta(isHeifContainer = true)
+    val props = mutableListOf<HeifProp>()
+    var poff = ipco.payloadStart
+    while (true) {
+        val pbox = sliceBox(buf, poff, ipco.payloadEnd) ?: break
+        val ps = pbox.payloadStart
+        val pLen = pbox.payloadEnd - ps
+        val prop = when (pbox.type) {
+            "ispe" -> {
+                if (pLen >= 12) {
+                    val w = readU32BE(buf, ps + 4)
+                    val h = readU32BE(buf, ps + 8)
+                    if (w in 1L..Int.MAX_VALUE.toLong() && h in 1L..Int.MAX_VALUE.toLong()) {
+                        HeifProp.Ispe(w.toInt(), h.toInt())
+                    } else {
+                        HeifProp.Other
+                    }
+                } else {
+                    HeifProp.Other
+                }
+            }
+            "clap" -> {
+                if (pLen >= 16) {
+                    val wn = readU32BE(buf, ps)
+                    val wd = readU32BE(buf, ps + 4)
+                    val hn = readU32BE(buf, ps + 8)
+                    val hd = readU32BE(buf, ps + 12)
+                    val w = if (wd > 0L) wn / wd else 0L
+                    val h = if (hd > 0L) hn / hd else 0L
+                    if (w in 1L..Int.MAX_VALUE.toLong() && h in 1L..Int.MAX_VALUE.toLong()) {
+                        HeifProp.Clap(w.toInt(), h.toInt())
+                    } else {
+                        HeifProp.Other
+                    }
+                } else {
+                    HeifProp.Other
+                }
+            }
+            "irot" -> {
+                if (pLen >= 1) HeifProp.Irot(buf[ps].toInt() and 0x03) else HeifProp.Other
+            }
+            "imir" -> {
+                if (pLen >= 1) HeifProp.Imir(buf[ps].toInt() and 0x01) else HeifProp.Other
+            }
+            else -> HeifProp.Other
+        }
+        props += prop
+        poff = pbox.nextOffset
+    }
+
+    var primaryIspe: Pair<Int, Int>? = null
+    var primaryClap: Pair<Int, Int>? = null
+    var containerOrientation = ExifOrientation.NORMAL
+    var irotOrientation = ExifOrientation.NORMAL
+    var hasIrot = false
+    var hasImir = false
+
+    val targetItem = primaryItemId
+    if (targetItem != null && ipmaBoxes.isNotEmpty()) {
+        for (ipma in ipmaBoxes) {
+            val indices = parseIpmaForItem(buf, ipma.payloadStart, ipma.payloadEnd, targetItem) ?: continue
+            for (idx in indices) {
+                val prop = props.getOrNull(idx - 1) ?: continue
+                when (prop) {
+                    is HeifProp.Ispe -> primaryIspe = prop.width to prop.height
+                    is HeifProp.Clap -> primaryClap = prop.width to prop.height
+                    is HeifProp.Irot -> {
+                        hasIrot = true
+                        val t = ExifOrientation.fromIrotAngle(prop.angle)
+                        irotOrientation = irotOrientation.then(t)
+                        containerOrientation = containerOrientation.then(t)
+                    }
+                    is HeifProp.Imir -> {
+                        hasImir = true
+                        val t = ExifOrientation.fromImirAxis(prop.axis)
+                        containerOrientation = containerOrientation.then(t)
+                    }
+                    HeifProp.Other -> Unit
+                }
+            }
+            break
+        }
+    }
+
+    val resolvedDims = primaryClap ?: primaryIspe ?: run {
+        var best: Pair<Int, Int>? = null
+        var bestArea = -1L
+        for (prop in props) {
+            if (prop is HeifProp.Ispe) {
+                val area = prop.width.toLong() * prop.height.toLong()
+                if (area > bestArea) {
+                    bestArea = area
+                    best = prop.width to prop.height
+                }
+            }
+        }
+        best
+    }
+
+    return HeifContainerMeta(
+        isHeifContainer = true,
+        rawWidth = resolvedDims?.first,
+        rawHeight = resolvedDims?.second,
+        containerOrientation = containerOrientation,
+        irotOrientation = irotOrientation,
+        hasIrot = hasIrot,
+        hasImir = hasImir,
+    )
+}
+
+private fun parseIpmaForItem(
+    buf: ByteArray,
+    start: Int,
+    end: Int,
+    targetItem: Long,
+): List<Int>? {
+    if (end - start < 8) return null
+    val version = buf[start].toInt() and 0xFF
+    val flags = ((buf[start + 1].toInt() and 0xFF) shl 16) or
+        ((buf[start + 2].toInt() and 0xFF) shl 8) or
+        (buf[start + 3].toInt() and 0xFF)
+    val entryCount = readU32BE(buf, start + 4).coerceAtMost(1024L).toInt()
+    var off = start + 8
+    for (entryIdx in 0 until entryCount) {
+        val itemId = if (version < 1) {
+            if (off + 2 > end) return null
+            val v = readU16BE(buf, off).toLong()
+            off += 2
+            v
+        } else {
+            if (off + 4 > end) return null
+            val v = readU32BE(buf, off)
+            off += 4
+            v
+        }
+        if (off >= end) return null
+        val assocCount = buf[off].toInt() and 0xFF
+        off += 1
+        val indices = ArrayList<Int>(assocCount)
+        for (a in 0 until assocCount) {
+            val idx = if ((flags and 1) != 0) {
+                if (off + 2 > end) return null
+                val v = readU16BE(buf, off) and 0x7FFF
+                off += 2
+                v
+            } else {
+                if (off >= end) return null
+                val v = buf[off].toInt() and 0x7F
+                off += 1
+                v
+            }
+            indices += idx
+        }
+        if (itemId == targetItem) return indices
+    }
+    return null
+}
+
+private fun readExactOrNull(input: InputStream, count: Int): ByteArray? {
+    if (count < 0) return null
+    val out = ByteArray(count)
+    var read = 0
+    while (read < count) {
+        val n = input.read(out, read, count - read)
+        if (n < 0) return null
+        read += n
+    }
+    return out
+}
+
+private fun skipExact(input: InputStream, count: Long): Boolean {
+    var remaining = count
+    while (remaining > 0L) {
+        val skipped = input.skip(remaining)
+        if (skipped > 0L) {
+            remaining -= skipped
+        } else {
+            if (input.read() < 0) return false
+            remaining -= 1L
+        }
+    }
+    return true
+}
+
+private fun asciiFourCC(buf: ByteArray, offset: Int): String =
+    String(
+        charArrayOf(
+            (buf[offset].toInt() and 0xFF).toChar(),
+            (buf[offset + 1].toInt() and 0xFF).toChar(),
+            (buf[offset + 2].toInt() and 0xFF).toChar(),
+            (buf[offset + 3].toInt() and 0xFF).toChar(),
+        ),
+    )
+
+private fun readU16BE(buf: ByteArray, offset: Int): Int =
+    ((buf[offset].toInt() and 0xFF) shl 8) or (buf[offset + 1].toInt() and 0xFF)
+
+private fun readU32BE(buf: ByteArray, offset: Int): Long =
+    ((buf[offset].toLong() and 0xFFL) shl 24) or
+        ((buf[offset + 1].toLong() and 0xFFL) shl 16) or
+        ((buf[offset + 2].toLong() and 0xFFL) shl 8) or
+        (buf[offset + 3].toLong() and 0xFFL)
+
+private fun readI64BE(buf: ByteArray, offset: Int): Long =
+    ((buf[offset].toLong() and 0xFFL) shl 56) or
+        ((buf[offset + 1].toLong() and 0xFFL) shl 48) or
+        ((buf[offset + 2].toLong() and 0xFFL) shl 40) or
+        ((buf[offset + 3].toLong() and 0xFFL) shl 32) or
+        ((buf[offset + 4].toLong() and 0xFFL) shl 24) or
+        ((buf[offset + 5].toLong() and 0xFFL) shl 16) or
+        ((buf[offset + 6].toLong() and 0xFFL) shl 8) or
+        (buf[offset + 7].toLong() and 0xFFL)
 
 internal data class ImageHeaderInfo(
     val rawWidth: Int,
@@ -257,21 +749,43 @@ internal data class ImageDecoderTileParams(
 )
 
 internal fun computeImageDecoderTileParams(
-    displayWidth: Int,
-    displayHeight: Int,
-    plan: VisibleRegionTilePlan,
+    decoderWidth: Int,
+    decoderHeight: Int,
+    decoderSpaceRect: RawSensorRect,
+    sampleSize: Int,
+    maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
 ): ImageDecoderTileParams? {
-    if (displayWidth <= 0 || displayHeight <= 0) return null
-    val sample = plan.sampleSize.coerceAtLeast(1)
-    val scaledW = (displayWidth / sample).coerceAtLeast(1)
-    val scaledH = (displayHeight / sample).coerceAtLeast(1)
-    val cropL = (plan.leftPx / sample).coerceIn(0, scaledW - 1)
-    val cropT = (plan.topPx / sample).coerceIn(0, scaledH - 1)
-    val cropR = ((plan.rightPx + sample - 1) / sample).coerceIn(cropL + 1, scaledW)
-    val cropB = ((plan.bottomPx + sample - 1) / sample).coerceIn(cropT + 1, scaledH)
+    if (decoderWidth <= 0 || decoderHeight <= 0 || maxIntermediateBytes <= 0L) return null
+    val sample = sampleSize.coerceAtLeast(1)
+    val initialW = (decoderWidth / sample).coerceAtLeast(1)
+    val initialH = (decoderHeight / sample).coerceAtLeast(1)
+    val initialBytes = initialW.toLong() * initialH.toLong() * 4L
+    var targetW = initialW
+    var targetH = initialH
+    if (initialBytes > maxIntermediateBytes) {
+        // AOSP ImageDecoder allocates targetWidth x targetHeight x 4 before cropping; keep it bounded.
+        val shrinkScale = kotlin.math.sqrt(
+            maxIntermediateBytes.toDouble() / (initialW.toDouble() * initialH.toDouble() * 4.0),
+        )
+        targetW = kotlin.math.floor(initialW * shrinkScale).toInt().coerceIn(1, initialW)
+        targetH = kotlin.math.floor(initialH * shrinkScale).toInt().coerceIn(1, initialH)
+        while (targetW.toLong() * targetH.toLong() * 4L > maxIntermediateBytes && (targetW > 1 || targetH > 1)) {
+            if (targetW >= targetH && targetW > 1) {
+                targetW--
+            } else {
+                targetH--
+            }
+        }
+    }
+    val scaleX = targetW.toDouble() / decoderWidth.toDouble()
+    val scaleY = targetH.toDouble() / decoderHeight.toDouble()
+    val cropL = kotlin.math.floor(decoderSpaceRect.left * scaleX).toInt().coerceIn(0, targetW - 1)
+    val cropT = kotlin.math.floor(decoderSpaceRect.top * scaleY).toInt().coerceIn(0, targetH - 1)
+    val cropR = kotlin.math.ceil(decoderSpaceRect.right * scaleX).toInt().coerceIn(cropL + 1, targetW)
+    val cropB = kotlin.math.ceil(decoderSpaceRect.bottom * scaleY).toInt().coerceIn(cropT + 1, targetH)
     return ImageDecoderTileParams(
-        targetWidth = scaledW,
-        targetHeight = scaledH,
+        targetWidth = targetW,
+        targetHeight = targetH,
         cropLeft = cropL,
         cropTop = cropT,
         cropRight = cropR,
@@ -279,14 +793,26 @@ internal fun computeImageDecoderTileParams(
     )
 }
 
-internal fun shouldUseImageDecoderForRegion(mimeType: String?): Boolean {
-    val normalized = mimeType?.trim()?.lowercase() ?: return true
-    return normalized == "image/heic" ||
-        normalized == "image/heif" ||
-        normalized == "image/heic-sequence" ||
-        normalized == "image/heif-sequence" ||
-        normalized == "image/avif"
-}
+internal fun computeImageDecoderTileParams(
+    displayWidth: Int,
+    displayHeight: Int,
+    plan: VisibleRegionTilePlan,
+    maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+): ImageDecoderTileParams? = computeImageDecoderTileParams(
+    decoderWidth = displayWidth,
+    decoderHeight = displayHeight,
+    decoderSpaceRect = RawSensorRect(
+        left = plan.leftPx,
+        top = plan.topPx,
+        right = plan.rightPx,
+        bottom = plan.bottomPx,
+    ),
+    sampleSize = plan.sampleSize,
+    maxIntermediateBytes = maxIntermediateBytes,
+)
+
+internal fun shouldUseImageDecoderForRegion(mimeType: String?): Boolean =
+    mimeType == null || isHeifOrAvifMime(mimeType)
 
 /**
  * 抽象区域解码会话与多页高分辨率纹理生命周期守卫（JVM 100% 可测，守住 INV-7 防 OOM）。
@@ -367,45 +893,98 @@ internal class AndroidRegionDecodeSession(
     private val decoder: BitmapRegionDecoder,
     override val header: ImageHeaderInfo,
     private val ownedPfd: ParcelFileDescriptor? = null,
+    private val releaseDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val bitmapTransformer: (Bitmap, ExifOrientation) -> Bitmap = ::transformBitmapForOrientation,
 ) : RegionDecodeSession {
-    private val lock = Any()
-    @Volatile
-    private var closed = false
+    private val state = AtomicInteger(0)
+    private val resourcesReleased = AtomicBoolean(false)
+    private val decodeLock = Any()
 
-    override fun decodeTile(plan: VisibleRegionTilePlan): Bitmap? {
-        if (closed) return null
-        val rawRect = mapDisplayRectToRawSensorRect(
-            left = plan.leftPx,
-            top = plan.topPx,
-            right = plan.rightPx,
-            bottom = plan.bottomPx,
-            rawWidth = header.rawWidth,
-            rawHeight = header.rawHeight,
-            orientation = header.orientation,
-        )
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = plan.sampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        val decoded = synchronized(lock) {
-            if (closed) return null
-            runCatching {
-                decoder.decodeRegion(
-                    Rect(rawRect.left, rawRect.top, rawRect.right, rawRect.bottom),
-                    opts,
-                )
-            }.getOrNull()
-        } ?: return null
-        return transformBitmapForOrientation(decoded, header.orientation)
-    }
+    private fun isClosed(): Boolean = (state.get() and CLOSE_FLAG) != 0
 
-    override fun close() {
-        synchronized(lock) {
-            if (closed) return
-            closed = true
+    private fun releaseNativeResourcesOnce() {
+        if (resourcesReleased.compareAndSet(false, true)) {
             runCatching { decoder.recycle() }
             runCatching { ownedPfd?.close() }
         }
+    }
+
+    override fun decodeTile(plan: VisibleRegionTilePlan): Bitmap? {
+        while (true) {
+            val cur = state.get()
+            if ((cur and CLOSE_FLAG) != 0) return null
+            if ((cur and ACTIVE_COUNT_MASK) >= ACTIVE_COUNT_MASK) return null
+            if (state.compareAndSet(cur, cur + 1)) break
+        }
+        var decoded: Bitmap? = null
+        try {
+            val rawRect = mapDisplayRectToRawSensorRect(
+                left = plan.leftPx,
+                top = plan.topPx,
+                right = plan.rightPx,
+                bottom = plan.bottomPx,
+                rawWidth = header.rawWidth,
+                rawHeight = header.rawHeight,
+                orientation = header.orientation,
+            )
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = plan.sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            decoded = synchronized(decodeLock) {
+                if (isClosed()) {
+                    null
+                } else {
+                    runCatching {
+                        decoder.decodeRegion(
+                            Rect(rawRect.left, rawRect.top, rawRect.right, rawRect.bottom),
+                            opts,
+                        )
+                    }.getOrNull()
+                }
+            }
+        } finally {
+            val after = state.decrementAndGet()
+            if ((after and CLOSE_FLAG) != 0 && (after and ACTIVE_COUNT_MASK) == 0) {
+                releaseNativeResourcesOnce()
+            }
+        }
+        val rawBitmap = decoded ?: return null
+        if (isClosed()) {
+            rawBitmap.recycle()
+            return null
+        }
+        val oriented = bitmapTransformer(rawBitmap, header.orientation)
+        if (isClosed()) {
+            oriented.recycle()
+            return null
+        }
+        return oriented
+    }
+
+    override fun close() {
+        while (true) {
+            val cur = state.get()
+            if ((cur and CLOSE_FLAG) != 0) return
+            val next = cur or CLOSE_FLAG
+            if (state.compareAndSet(cur, next)) {
+                if ((cur and ACTIVE_COUNT_MASK) == 0) {
+                    try {
+                        releaseDispatcher.dispatch(EmptyCoroutineContext) {
+                            releaseNativeResourcesOnce()
+                        }
+                    } catch (_: Throwable) {
+                        Thread(::releaseNativeResourcesOnce, "region-decoder-close").start()
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    private companion object {
+        const val CLOSE_FLAG: Int = 1 shl 30
+        const val ACTIVE_COUNT_MASK: Int = CLOSE_FLAG - 1
     }
 }
 
@@ -426,49 +1005,71 @@ internal interface PlatformImageDecoderBackend {
 internal class ImageDecoderRegionDecodeSession(
     private val source: ImageDecoder.Source,
     override val header: ImageHeaderInfo,
+    private val heifMeta: HeifContainerMeta? = null,
+    private val exifOrientation: ExifOrientation = header.orientation,
     private val rectFactory: (Int, Int, Int, Int) -> Rect = ::Rect,
+    private val bitmapTransformer: (Bitmap, ExifOrientation) -> Bitmap = ::transformBitmapForOrientation,
 ) : RegionDecodeSession {
-    private val lock = Any()
-    @Volatile
-    private var closed = false
+    private val closed = AtomicBoolean(false)
+
+    private class SessionClosedAbortException : RuntimeException()
 
     override fun decodeTile(plan: VisibleRegionTilePlan): Bitmap? {
-        if (closed) return null
-        val decoded = synchronized(lock) {
-            if (closed) return null
-            runCatching {
-                ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    val infoW = info.size.width
-                    val infoH = info.size.height
-                    val params = computeImageDecoderTileParams(
-                        displayWidth = infoW,
-                        displayHeight = infoH,
-                        plan = plan,
-                    ) ?: return@decodeBitmap
-                    decoder.setTargetSize(params.targetWidth, params.targetHeight)
-                    decoder.setCrop(
-                        rectFactory(
-                            params.cropLeft,
-                            params.cropTop,
-                            params.cropRight,
-                            params.cropBottom,
-                        ),
-                    )
-                }
-            }.getOrNull()
-        } ?: return null
-        if (closed) {
+        if (closed.get()) return null
+        var residual = header.orientation
+        val decoded = runCatching {
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                if (closed.get()) throw SessionClosedAbortException()
+                val orientationPlan = resolveOriginalOrientationPlan(
+                    mimeType = info.mimeType,
+                    heifMeta = heifMeta,
+                    exifOrientation = exifOrientation,
+                    decoderIsImageDecoder = true,
+                    decoderReportedWidth = info.size.width,
+                    decoderReportedHeight = info.size.height,
+                )
+                residual = orientationPlan.residualOrientation
+                val decoderSpaceRect = mapDisplayRectToRawSensorRect(
+                    left = plan.leftPx,
+                    top = plan.topPx,
+                    right = plan.rightPx,
+                    bottom = plan.bottomPx,
+                    rawWidth = info.size.width,
+                    rawHeight = info.size.height,
+                    orientation = residual,
+                )
+                val params = computeImageDecoderTileParams(
+                    decoderWidth = info.size.width,
+                    decoderHeight = info.size.height,
+                    decoderSpaceRect = decoderSpaceRect,
+                    sampleSize = plan.sampleSize,
+                ) ?: return@decodeBitmap
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSize(params.targetWidth, params.targetHeight)
+                decoder.setCrop(
+                    rectFactory(
+                        params.cropLeft,
+                        params.cropTop,
+                        params.cropRight,
+                        params.cropBottom,
+                    ),
+                )
+            }
+        }.getOrNull() ?: return null
+        if (closed.get()) {
             decoded.recycle()
             return null
         }
-        return decoded
+        val oriented = bitmapTransformer(decoded, residual)
+        if (closed.get()) {
+            oriented.recycle()
+            return null
+        }
+        return oriented
     }
 
     override fun close() {
-        synchronized(lock) {
-            closed = true
-        }
+        closed.set(true)
     }
 }
 
@@ -476,6 +1077,10 @@ internal class ImageDecoderRegionDecodeSession(
 internal class Api28ImageDecoderBackend(
     private val localLibrary: LocalLibraryPort,
     private val rectFactory: (Int, Int, Int, Int) -> Rect = ::Rect,
+    private val metadataReader: (OriginalHandle) -> OriginalImageMetadata = { handle ->
+        readOriginalImageMetadata(handle, localLibrary)
+    },
+    private val bitmapTransformer: (Bitmap, ExifOrientation) -> Bitmap = ::transformBitmapForOrientation,
 ) : PlatformImageDecoderBackend {
     private fun createSource(handle: OriginalHandle): ImageDecoder.Source? = runCatching {
         when (handle) {
@@ -493,21 +1098,31 @@ internal class Api28ImageDecoderBackend(
         viewportHeightPx: Int,
     ): DecodedOriginalBase? = runCatching {
         val source = createSource(handle) ?: return@runCatching null
+        val metadata = metadataReader(handle)
         var decodedHeader: ImageHeaderInfo? = null
-        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+        val rawBitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            val displayW = info.size.width
-            val displayH = info.size.height
-            decodedHeader = ImageHeaderInfo(
-                rawWidth = displayW,
-                rawHeight = displayH,
-                orientation = ExifOrientation.NORMAL,
+            val decoderW = info.size.width
+            val decoderH = info.size.height
+            val orientationPlan = resolveOriginalOrientationPlan(
                 mimeType = info.mimeType,
-                orientationApplied = true,
+                heifMeta = metadata.heifMeta,
+                exifOrientation = metadata.exifOrientation,
+                decoderIsImageDecoder = true,
+                decoderReportedWidth = decoderW,
+                decoderReportedHeight = decoderH,
+            )
+            val residual = orientationPlan.residualOrientation
+            decodedHeader = ImageHeaderInfo(
+                rawWidth = decoderW,
+                rawHeight = decoderH,
+                orientation = residual,
+                mimeType = info.mimeType,
+                orientationApplied = residual == ExifOrientation.NORMAL,
             )
             val plan = computeBaseDecodePlan(
-                rawWidth = displayW,
-                rawHeight = displayH,
+                rawWidth = decoderW,
+                rawHeight = decoderH,
                 viewportWidthPx = viewportWidthPx,
                 viewportHeightPx = viewportHeightPx,
             )
@@ -517,10 +1132,11 @@ internal class Api28ImageDecoderBackend(
         }
         val header = decodedHeader
         if (header == null || header.displayWidth <= 0 || header.displayHeight <= 0) {
-            bitmap.recycle()
+            rawBitmap.recycle()
             return@runCatching null
         }
-        DecodedOriginalBase(bitmap = bitmap, header = header)
+        val oriented = bitmapTransformer(rawBitmap, header.orientation)
+        DecodedOriginalBase(bitmap = oriented, header = header)
     }.getOrNull()
 
     override fun openImageDecoderRegionSession(
@@ -528,7 +1144,15 @@ internal class Api28ImageDecoderBackend(
         header: ImageHeaderInfo,
     ): RegionDecodeSession? = runCatching {
         val source = createSource(handle) ?: return@runCatching null
-        ImageDecoderRegionDecodeSession(source = source, header = header, rectFactory = rectFactory)
+        val metadata = metadataReader(handle)
+        ImageDecoderRegionDecodeSession(
+            source = source,
+            header = header,
+            heifMeta = metadata.heifMeta,
+            exifOrientation = metadata.exifOrientation,
+            rectFactory = rectFactory,
+            bitmapTransformer = bitmapTransformer,
+        )
     }.getOrNull()
 }
 
@@ -545,13 +1169,19 @@ internal class AndroidOriginalImageDecoder(
 ) {
     fun readHeader(handle: OriginalHandle): ImageHeaderInfo? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        openStream(handle)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        openOriginalStream(handle, localLibrary)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        val orientation = openStream(handle)?.use { readExifOrientation(it) } ?: ExifOrientation.NORMAL
+        val metadata = readOriginalImageMetadata(handle, localLibrary)
+        val plan = resolveOriginalOrientationPlan(
+            mimeType = bounds.outMimeType,
+            heifMeta = metadata.heifMeta,
+            exifOrientation = metadata.exifOrientation,
+            decoderIsImageDecoder = false,
+        )
         ImageHeaderInfo(
             rawWidth = bounds.outWidth,
             rawHeight = bounds.outHeight,
-            orientation = orientation,
+            orientation = plan.residualOrientation,
             mimeType = bounds.outMimeType,
             orientationApplied = false,
         )
@@ -643,10 +1273,8 @@ internal class AndroidOriginalImageDecoder(
         }
     }
 
-    private fun openStream(handle: OriginalHandle): InputStream? = when (handle) {
-        is OriginalHandle.CachedFile -> runCatching { File(handle.filePath).inputStream().buffered() }.getOrNull()
-        is OriginalHandle.LocalUri -> localLibrary.openInputStream(handle.uri)?.buffered()
-    }
+    private fun openStream(handle: OriginalHandle): InputStream? =
+        openOriginalStream(handle, localLibrary)
 
     private fun newRegionDecoder(path: String): BitmapRegionDecoder? =
         if (Build.VERSION.SDK_INT >= 31) {
@@ -672,11 +1300,32 @@ internal class AndroidOriginalImageDecoder(
             BitmapRegionDecoder.newInstance(stream, false)
         }
 
-    private fun readExifOrientation(stream: InputStream): ExifOrientation = runCatching {
-        val exif = ExifInterface(stream)
-        val tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-        ExifOrientation.fromExifTag(tag)
-    }.getOrDefault(ExifOrientation.NORMAL)
+    private fun readExifOrientation(stream: InputStream): ExifOrientation =
+        readStreamExifOrientation(stream)
+}
+
+private fun openOriginalStream(handle: OriginalHandle, localLibrary: LocalLibraryPort): InputStream? = when (handle) {
+    is OriginalHandle.CachedFile -> runCatching { File(handle.filePath).inputStream().buffered() }.getOrNull()
+    is OriginalHandle.LocalUri -> localLibrary.openInputStream(handle.uri)?.buffered()
+}
+
+private fun readStreamExifOrientation(stream: InputStream): ExifOrientation = runCatching {
+    val exif = ExifInterface(stream)
+    val tag = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+    ExifOrientation.fromExifTag(tag)
+}.getOrDefault(ExifOrientation.NORMAL)
+
+internal fun readOriginalImageMetadata(
+    handle: OriginalHandle,
+    localLibrary: LocalLibraryPort,
+): OriginalImageMetadata {
+    val heifMeta = openOriginalStream(handle, localLibrary)?.use(::parseHeifContainerMeta)
+    val exifOrientation = if (heifMeta != null && heifMeta.hasContainerOrientation) {
+        ExifOrientation.NORMAL
+    } else {
+        openOriginalStream(handle, localLibrary)?.use(::readStreamExifOrientation) ?: ExifOrientation.NORMAL
+    }
+    return OriginalImageMetadata(heifMeta = heifMeta, exifOrientation = exifOrientation)
 }
 
 internal fun configureOrientationMatrix(

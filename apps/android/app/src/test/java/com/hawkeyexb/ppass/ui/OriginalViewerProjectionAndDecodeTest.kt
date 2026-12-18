@@ -1,25 +1,33 @@
 package com.hawkeyexb.ppass.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapRegionDecoder
 import android.graphics.ImageDecoder
 import android.graphics.Rect
 import android.media.ExifInterface
+import android.os.ParcelFileDescriptor
 import android.util.Size
 import com.hawkeyexb.ppass.R
 import com.hawkeyexb.ppass.backup.AndroidOriginalImageDecoder
+import com.hawkeyexb.ppass.backup.AndroidRegionDecodeSession
 import com.hawkeyexb.ppass.backup.Api28ImageDecoderBackend
 import com.hawkeyexb.ppass.backup.DecodedOriginalBase
 import com.hawkeyexb.ppass.backup.DefaultLocalLibraryPort
 import com.hawkeyexb.ppass.backup.ExifOrientation
+import com.hawkeyexb.ppass.backup.HeifContainerMeta
+import com.hawkeyexb.ppass.backup.ImageDecoderRegionDecodeSession
 import com.hawkeyexb.ppass.backup.ImageHeaderInfo
 import com.hawkeyexb.ppass.backup.LocalFirstOriginals
 import com.hawkeyexb.ppass.backup.LocalLibraryPort
 import com.hawkeyexb.ppass.backup.LocalSourceIndex
+import com.hawkeyexb.ppass.backup.MAX_IMAGE_DECODER_INTERMEDIATE_BYTES
 import com.hawkeyexb.ppass.backup.OriginalAcquireResult
 import com.hawkeyexb.ppass.backup.OriginalAssetCoordinator
+import com.hawkeyexb.ppass.backup.OriginalImageMetadata
 import com.hawkeyexb.ppass.backup.OriginalReader
 import com.hawkeyexb.ppass.backup.OriginalTextureLifecycle
 import com.hawkeyexb.ppass.backup.PlatformImageDecoderBackend
+import com.hawkeyexb.ppass.backup.RawSensorRect
 import com.hawkeyexb.ppass.backup.RegionDecodeSession
 import com.hawkeyexb.ppass.backup.RemoteBlobPort
 import com.hawkeyexb.ppass.backup.SavedToGalleryStore
@@ -31,6 +39,7 @@ import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
 import com.hawkeyexb.ppass.backup.configureOrientationMatrix
 import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
 import com.hawkeyexb.ppass.backup.mapDisplayRectToRawSensorRect
+import com.hawkeyexb.ppass.backup.parseHeifContainerMeta
 import com.hawkeyexb.ppass.backup.shouldUseImageDecoderForRegion
 import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
@@ -42,9 +51,15 @@ import io.mockk.mockkStatic
 import io.mockk.slot
 import io.mockk.unmockkStatic
 import io.mockk.verify
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -58,6 +73,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import kotlin.coroutines.CoroutineContext
 
 class OriginalViewerProjectionAndDecodeTest {
 
@@ -584,15 +600,25 @@ class OriginalViewerProjectionAndDecodeTest {
 
     @Test
     fun imageDecoderTileParamsScaleCropInsideTargetBoundsAndRouteHeicToImageDecoder() {
-        val planSample1 = VisibleRegionTilePlan(leftPx = 120, topPx = 240, rightPx = 920, bottomPx = 1440, sampleSize = 1)
-        val params1 = computeImageDecoderTileParams(displayWidth = 3024, displayHeight = 4032, plan = planSample1)
-        assertNotNull(params1)
-        assertEquals(3024, params1!!.targetWidth)
-        assertEquals(4032, params1.targetHeight)
-        assertEquals(120, params1.cropLeft)
-        assertEquals(240, params1.cropTop)
-        assertEquals(920, params1.cropRight)
-        assertEquals(1440, params1.cropBottom)
+        val planSample1Unshrunk = VisibleRegionTilePlan(
+            leftPx = 120,
+            topPx = 240,
+            rightPx = 920,
+            bottomPx = 1440,
+            sampleSize = 1,
+        )
+        val paramsUnshrunk = computeImageDecoderTileParams(
+            displayWidth = 1512,
+            displayHeight = 2016,
+            plan = planSample1Unshrunk,
+        )
+        assertNotNull(paramsUnshrunk)
+        assertEquals(1512, paramsUnshrunk!!.targetWidth)
+        assertEquals(2016, paramsUnshrunk.targetHeight)
+        assertEquals(120, paramsUnshrunk.cropLeft)
+        assertEquals(240, paramsUnshrunk.cropTop)
+        assertEquals(920, paramsUnshrunk.cropRight)
+        assertEquals(1440, paramsUnshrunk.cropBottom)
 
         val planSample4 = VisibleRegionTilePlan(leftPx = 1001, topPx = 2003, rightPx = 3023, bottomPx = 4032, sampleSize = 4)
         val params4 = computeImageDecoderTileParams(displayWidth = 3024, displayHeight = 4032, plan = planSample4)
@@ -610,6 +636,435 @@ class OriginalViewerProjectionAndDecodeTest {
         assertFalse(shouldUseImageDecoderForRegion("image/jpeg"))
         assertFalse(shouldUseImageDecoderForRegion("image/png"))
         assertFalse(shouldUseImageDecoderForRegion("image/webp"))
+    }
+
+    @Test
+    fun imageDecoderTileParamsCapsIntermediateBufferAt16MiBFor48MpHeic() {
+        val params48Mp = computeImageDecoderTileParams(
+            decoderWidth = 8000,
+            decoderHeight = 6000,
+            decoderSpaceRect = RawSensorRect(left = 1000, top = 800, right = 2600, bottom = 2200),
+            sampleSize = 1,
+        )
+        assertNotNull(params48Mp)
+        val intermediateBytes = params48Mp!!.targetWidth.toLong() * params48Mp.targetHeight.toLong() * 4L
+        assertTrue(
+            "48MP sampleSize=1 HEIC intermediate buffer ($intermediateBytes B) must be capped <= $MAX_IMAGE_DECODER_INTERMEDIATE_BYTES B",
+            intermediateBytes <= MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+        )
+        assertTrue(params48Mp.targetWidth < 8000 && params48Mp.targetHeight < 6000)
+        assertTrue(params48Mp.cropLeft in 0 until params48Mp.cropRight && params48Mp.cropRight <= params48Mp.targetWidth)
+        assertTrue(params48Mp.cropTop in 0 until params48Mp.cropBottom && params48Mp.cropBottom <= params48Mp.targetHeight)
+
+        val expectedScaleX = params48Mp.targetWidth.toDouble() / 8000.0
+        val expectedScaleY = params48Mp.targetHeight.toDouble() / 6000.0
+        assertEquals(kotlin.math.floor(1000 * expectedScaleX).toInt(), params48Mp.cropLeft)
+        assertEquals(kotlin.math.floor(800 * expectedScaleY).toInt(), params48Mp.cropTop)
+        assertEquals(kotlin.math.ceil(2600 * expectedScaleX).toInt(), params48Mp.cropRight)
+        assertEquals(kotlin.math.ceil(2200 * expectedScaleY).toInt(), params48Mp.cropBottom)
+    }
+
+    private fun isoBox(type: String, payload: ByteArray): ByteArray {
+        require(type.length == 4)
+        val total = 8 + payload.size
+        return ByteArrayOutputStream(total).apply {
+            write((total ushr 24) and 0xFF)
+            write((total ushr 16) and 0xFF)
+            write((total ushr 8) and 0xFF)
+            write(total and 0xFF)
+            write(type.toByteArray(Charsets.US_ASCII))
+            write(payload)
+        }.toByteArray()
+    }
+
+    private fun u32be(v: Int): ByteArray = byteArrayOf(
+        ((v ushr 24) and 0xFF).toByte(),
+        ((v ushr 16) and 0xFF).toByte(),
+        ((v ushr 8) and 0xFF).toByte(),
+        (v and 0xFF).toByte(),
+    )
+
+    private fun u16be(v: Int): ByteArray = byteArrayOf(
+        ((v ushr 8) and 0xFF).toByte(),
+        (v and 0xFF).toByte(),
+    )
+
+    private fun buildSyntheticHeicBytes(
+        rawWidth: Int,
+        rawHeight: Int,
+        irotAngle: Int? = null,
+        imirAxis: Int? = null,
+        imirBeforeIrot: Boolean = false,
+    ): ByteArray {
+        val ftypPayload = ByteArrayOutputStream().apply {
+            write("heic".toByteArray(Charsets.US_ASCII))
+            write(u32be(0))
+            write("heicmif1".toByteArray(Charsets.US_ASCII))
+        }.toByteArray()
+
+        // pitm v0: primary item_id = 1
+        val pitmPayload = ByteArray(6).apply {
+            this[4] = 0
+            this[5] = 1
+        }
+
+        fun makeIspe(w: Int, h: Int): ByteArray {
+            val payload = ByteArray(12)
+            u32be(w).copyInto(payload, 4)
+            u32be(h).copyInto(payload, 8)
+            return isoBox("ispe", payload)
+        }
+
+        // ipco: [1] distractor thumb 320x240, [2] primary rawWidth x rawHeight, optional irot/imir
+        val ipcoBody = ByteArrayOutputStream().apply {
+            write(makeIspe(320, 240))
+            write(makeIspe(rawWidth, rawHeight))
+            if (irotAngle != null) write(isoBox("irot", byteArrayOf((irotAngle and 0x03).toByte())))
+            if (imirAxis != null) write(isoBox("imir", byteArrayOf((imirAxis and 0x01).toByte())))
+        }.toByteArray()
+
+        val irotIndex = if (irotAngle != null) 3 else null
+        val imirIndex = if (imirAxis != null) (if (irotIndex != null) 4 else 3) else null
+        val primaryProps = mutableListOf(2)
+        if (imirBeforeIrot) {
+            imirIndex?.let { primaryProps += (0x80 or it) }
+            irotIndex?.let { primaryProps += (0x80 or it) }
+        } else {
+            irotIndex?.let { primaryProps += (0x80 or it) }
+            imirIndex?.let { primaryProps += (0x80 or it) }
+        }
+
+        val ipmaPayload = ByteArrayOutputStream().apply {
+            write(u32be(0)) // v0, flags=0
+            write(u32be(2)) // entry_count=2
+            // item 2 -> [1] (distractor thumbnail)
+            write(u16be(2))
+            write(1)
+            write(1)
+            // item 1 (pitm) -> primaryProps
+            write(u16be(1))
+            write(primaryProps.size)
+            primaryProps.forEach { write(it) }
+        }.toByteArray()
+
+        val iprpBody = ByteArrayOutputStream().apply {
+            write(isoBox("ipco", ipcoBody))
+            write(isoBox("ipma", ipmaPayload))
+        }.toByteArray()
+
+        val metaBody = ByteArrayOutputStream().apply {
+            write(ByteArray(4)) // meta FullBox version+flags
+            write(isoBox("pitm", pitmPayload))
+            write(isoBox("iprp", iprpBody))
+        }.toByteArray()
+
+        return ByteArrayOutputStream().apply {
+            write(isoBox("ftyp", ftypPayload))
+            write(isoBox("meta", metaBody))
+        }.toByteArray()
+    }
+
+    @Test
+    fun syntheticHeicBytesCoverAllEightOrientationsForBaseAndTileWithoutDoubleFlip() {
+        val uprightW = 12
+        val uprightH = 8
+        val uprightPixels = IntArray(uprightW * uprightH) { idx ->
+            val dx = idx % uprightW
+            val dy = idx / uprightW
+            (0xFF shl 24) or ((dx + 1) shl 16) or ((dy + 1) shl 8) or (idx + 23)
+        }
+        val upright = PixelGrid(uprightW, uprightH, uprightPixels)
+        val subLeft = 2
+        val subTop = 1
+        val subRight = 10
+        val subBottom = 7
+        val expectedSub = upright.crop(subLeft, subTop, subRight, subBottom)
+
+        data class HeicContainerVector(
+            val name: String,
+            val expected: ExifOrientation,
+            val irotAngle: Int?,
+            val imirAxis: Int?,
+            val imirBeforeIrot: Boolean = false,
+            val expectedAospApplied: ExifOrientation,
+            val conflictingExif: ExifOrientation = ExifOrientation.TRANSVERSE,
+        )
+
+        val containerVectors = listOf(
+            HeicContainerVector("container_normal", ExifOrientation.NORMAL, irotAngle = 0, imirAxis = null, expectedAospApplied = ExifOrientation.NORMAL),
+            HeicContainerVector("container_flip_h", ExifOrientation.FLIP_HORIZONTAL, irotAngle = null, imirAxis = 1, expectedAospApplied = ExifOrientation.NORMAL),
+            HeicContainerVector("container_rot180", ExifOrientation.ROTATE_180, irotAngle = 2, imirAxis = null, expectedAospApplied = ExifOrientation.ROTATE_180),
+            HeicContainerVector("container_flip_v", ExifOrientation.FLIP_VERTICAL, irotAngle = null, imirAxis = 0, expectedAospApplied = ExifOrientation.NORMAL),
+            HeicContainerVector("container_transpose_irot3_imir1", ExifOrientation.TRANSPOSE, irotAngle = 3, imirAxis = 1, imirBeforeIrot = false, expectedAospApplied = ExifOrientation.ROTATE_90),
+            HeicContainerVector("container_rot90_irot3", ExifOrientation.ROTATE_90, irotAngle = 3, imirAxis = null, expectedAospApplied = ExifOrientation.ROTATE_90),
+            HeicContainerVector("container_transverse_irot1_imir1", ExifOrientation.TRANSVERSE, irotAngle = 1, imirAxis = 1, imirBeforeIrot = false, expectedAospApplied = ExifOrientation.ROTATE_270),
+            HeicContainerVector("container_rot270_irot1", ExifOrientation.ROTATE_270, irotAngle = 1, imirAxis = null, expectedAospApplied = ExifOrientation.ROTATE_270),
+            HeicContainerVector("container_imir1_then_irot3_reverse_order", ExifOrientation.TRANSVERSE, irotAngle = 3, imirAxis = 1, imirBeforeIrot = true, expectedAospApplied = ExifOrientation.ROTATE_90),
+            HeicContainerVector("container_imir0_then_irot3_transpose", ExifOrientation.TRANSPOSE, irotAngle = 3, imirAxis = 0, imirBeforeIrot = true, expectedAospApplied = ExifOrientation.ROTATE_90),
+        )
+
+        val localLibrary = mockk<LocalLibraryPort>(relaxed = true)
+        val mockSource = mockk<ImageDecoder.Source>()
+        val mockDecoder = mockk<ImageDecoder>(relaxed = true)
+        val mockInfo = mockk<ImageDecoder.ImageInfo>()
+        val mockSize = mockk<Size>()
+        val currentSize = AtomicReference(0 to 0)
+        every { mockSize.width } answers { currentSize.get().first }
+        every { mockSize.height } answers { currentSize.get().second }
+        every { mockInfo.size } returns mockSize
+        every { mockInfo.mimeType } returns "image/heic"
+
+        mockkStatic(ImageDecoder::class)
+        try {
+            every { ImageDecoder.createSource(any<File>()) } returns mockSource
+
+            fun verifyFullDecodeRoundTrip(
+                label: String,
+                heicBytes: ByteArray,
+                exifFallback: ExifOrientation,
+                targetOrientation: ExifOrientation,
+                aospApplied: ExifOrientation,
+            ) {
+                val heicFile = tmp.newFile("$label.heic").apply { writeBytes(heicBytes) }
+                val parsedMeta = heicBytes.inputStream().use(::parseHeifContainerMeta)
+                assertNotNull("$label must parse as ISO BMFF HEIC", parsedMeta)
+                assertTrue("$label isHeifContainer", parsedMeta!!.isHeifContainer)
+
+                val rawSensor = buildRawSensorGridForDisplay(upright, targetOrientation)
+                assertEquals("$label rawWidth from ispe", rawSensor.width, parsedMeta.rawWidth)
+                assertEquals("$label rawHeight from ispe", rawSensor.height, parsedMeta.rawHeight)
+
+                // Simulate Android 14/16 AOSP HEIC decoder output (applies aospApplied, drops mirror & EXIF)
+                val aospOutputGrid = applyRecordedMatrixToGrid(rawSensor, aospApplied)
+                currentSize.set(aospOutputGrid.width to aospOutputGrid.height)
+
+                val metadata = OriginalImageMetadata(
+                    heifMeta = parsedMeta,
+                    exifOrientation = exifFallback,
+                )
+                val capturedResidual = AtomicReference<ExifOrientation>()
+                var capturedCropCoords: IntArray? = null
+                var capturedTargetW = 0
+                var capturedTargetH = 0
+                every { mockDecoder.setTargetSize(any(), any()) } answers {
+                    capturedTargetW = firstArg()
+                    capturedTargetH = secondArg()
+                }
+                every { mockDecoder.setCrop(any()) } answers {}
+                val listenerSlot = slot<ImageDecoder.OnHeaderDecodedListener>()
+                every { ImageDecoder.decodeBitmap(mockSource, capture(listenerSlot)) } answers {
+                    listenerSlot.captured.onHeaderDecoded(mockDecoder, mockInfo, mockSource)
+                    mockk<Bitmap>(relaxed = true)
+                }
+
+                val backend = Api28ImageDecoderBackend(
+                    localLibrary = localLibrary,
+                    rectFactory = { l, t, r, b ->
+                        capturedCropCoords = intArrayOf(l, t, r, b)
+                        mockk<Rect>()
+                    },
+                    metadataReader = { metadata },
+                    bitmapTransformer = { bmp, orient ->
+                        capturedResidual.set(orient)
+                        bmp
+                    },
+                )
+                val decoder = AndroidOriginalImageDecoder(
+                    localLibrary = localLibrary,
+                    platformBackend = backend,
+                )
+
+                val base = decoder.decodeScreenSizedBitmap(
+                    handle = OriginalHandle.CachedFile(heicFile.absolutePath),
+                    viewportWidthPx = 1080,
+                    viewportHeightPx = 2400,
+                )
+                assertNotNull("$label base decode", base)
+                assertEquals("$label displayWidth", uprightW, base!!.header.displayWidth)
+                assertEquals("$label displayHeight", uprightH, base.header.displayHeight)
+                val baseResidualGrid = applyRecordedMatrixToGrid(aospOutputGrid, capturedResidual.get())
+                assertEquals("$label base output width", uprightW, baseResidualGrid.width)
+                assertEquals("$label base output height", uprightH, baseResidualGrid.height)
+                assertTrue(
+                    "$label base pixels must match upright grid (aosp=$aospApplied, residual=${capturedResidual.get()})",
+                    upright.pixels.contentEquals(baseResidualGrid.pixels),
+                )
+
+                val session = decoder.openRegionSession(
+                    handle = OriginalHandle.CachedFile(heicFile.absolutePath),
+                    knownHeader = base.header,
+                )
+                assertNotNull("$label region session", session)
+                val tilePlan = VisibleRegionTilePlan(
+                    leftPx = subLeft,
+                    topPx = subTop,
+                    rightPx = subRight,
+                    bottomPx = subBottom,
+                    sampleSize = 1,
+                )
+                val tile = session!!.decodeTile(tilePlan)
+                assertNotNull("$label tile decode", tile)
+                assertEquals("$label tile targetW", aospOutputGrid.width, capturedTargetW)
+                assertEquals("$label tile targetH", aospOutputGrid.height, capturedTargetH)
+                val crop = capturedCropCoords!!
+                val croppedAosp = aospOutputGrid.crop(crop[0], crop[1], crop[2], crop[3])
+                val tileResidualGrid = applyRecordedMatrixToGrid(croppedAosp, capturedResidual.get())
+                assertEquals("$label tile width", expectedSub.width, tileResidualGrid.width)
+                assertEquals("$label tile height", expectedSub.height, tileResidualGrid.height)
+                assertTrue(
+                    "$label tile pixels must match upright sub-rect (aosp=$aospApplied, residual=${capturedResidual.get()})",
+                    expectedSub.pixels.contentEquals(tileResidualGrid.pixels),
+                )
+                session.close()
+            }
+
+            // 1. Container irot/imir vectors (plus conflicting EXIF proving container takes precedence)
+            for (vec in containerVectors) {
+                val rawW = if (vec.expected.swapsAxes) uprightH else uprightW
+                val rawH = if (vec.expected.swapsAxes) uprightW else uprightH
+                val heicBytes = buildSyntheticHeicBytes(
+                    rawWidth = rawW,
+                    rawHeight = rawH,
+                    irotAngle = vec.irotAngle,
+                    imirAxis = vec.imirAxis,
+                    imirBeforeIrot = vec.imirBeforeIrot,
+                )
+                verifyFullDecodeRoundTrip(
+                    label = vec.name,
+                    heicBytes = heicBytes,
+                    exifFallback = vec.conflictingExif,
+                    targetOrientation = vec.expected,
+                    aospApplied = vec.expectedAospApplied,
+                )
+            }
+
+            // 2. EXIF-only HEIC (no irot/imir in container) across all 8 states when AOSP drops EXIF
+            for (orientation in ExifOrientation.entries) {
+                val rawW = if (orientation.swapsAxes) uprightH else uprightW
+                val rawH = if (orientation.swapsAxes) uprightW else uprightH
+                val heicBytes = buildSyntheticHeicBytes(
+                    rawWidth = rawW,
+                    rawHeight = rawH,
+                    irotAngle = null,
+                    imirAxis = null,
+                )
+                verifyFullDecodeRoundTrip(
+                    label = "exif_only_heic_${orientation.name}",
+                    heicBytes = heicBytes,
+                    exifFallback = orientation,
+                    targetOrientation = orientation,
+                    aospApplied = ExifOrientation.NORMAL,
+                )
+            }
+        } finally {
+            unmockkStatic(ImageDecoder::class)
+        }
+    }
+
+    @Test
+    fun regionSessionCloseDoesNotBlockCallerWhileDecodeIsInFlight() {
+        // 1. AndroidRegionDecodeSession: non-blocking close while decodeRegion is blocked, then cleanup on worker exit
+        val decodeStarted = CountDownLatch(1)
+        val allowDecodeFinish = CountDownLatch(1)
+        val mockRegionDecoder = mockk<BitmapRegionDecoder>()
+        val mockPfd = mockk<ParcelFileDescriptor>()
+        val inFlightBitmap = mockk<Bitmap>(relaxed = true)
+        val recycleCount = AtomicInteger(0)
+        val pfdCloseCount = AtomicInteger(0)
+
+        every { mockRegionDecoder.decodeRegion(any(), any()) } answers {
+            decodeStarted.countDown()
+            assertTrue(allowDecodeFinish.await(5, TimeUnit.SECONDS))
+            inFlightBitmap
+        }
+        every { mockRegionDecoder.recycle() } answers { recycleCount.incrementAndGet() }
+        every { mockPfd.close() } answers { pfdCloseCount.incrementAndGet() }
+
+        val session = AndroidRegionDecodeSession(
+            decoder = mockRegionDecoder,
+            header = ImageHeaderInfo(rawWidth = 4000, rawHeight = 3000, orientation = ExifOrientation.FLIP_HORIZONTAL),
+            ownedPfd = mockPfd,
+            releaseDispatcher = Dispatchers.IO,
+        )
+        val plan = VisibleRegionTilePlan(leftPx = 0, topPx = 0, rightPx = 500, bottomPx = 500, sampleSize = 1)
+        val workerResult = AtomicReference<Bitmap?>(inFlightBitmap)
+        val worker = Thread {
+            workerResult.set(session.decodeTile(plan))
+        }
+        worker.start()
+        assertTrue("decodeRegion must enter before close", decodeStarted.await(5, TimeUnit.SECONDS))
+
+        val closeStartNs = System.nanoTime()
+        session.close()
+        val closeElapsedMs = (System.nanoTime() - closeStartNs) / 1_000_000L
+        assertTrue("close() must return immediately without waiting on decodeLock (was ${closeElapsedMs}ms)", closeElapsedMs < 200L)
+        assertEquals("recycle must not run while decodeRegion is in flight", 0, recycleCount.get())
+        assertEquals("pfd close must not run while decodeRegion is in flight", 0, pfdCloseCount.get())
+
+        allowDecodeFinish.countDown()
+        worker.join(5_000L)
+        assertFalse(worker.isAlive)
+        assertNull("in-flight tile canceled by close must return null", workerResult.get())
+        verify(exactly = 1) { inFlightBitmap.recycle() }
+        assertEquals(1, recycleCount.get())
+        assertEquals(1, pfdCloseCount.get())
+
+        // Idle close must also dispatch cleanup onto releaseDispatcher without blocking caller
+        val idleDispatched = AtomicInteger(0)
+        val idleReleaseLatch = CountDownLatch(1)
+        val customDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                idleDispatched.incrementAndGet()
+                Thread {
+                    block.run()
+                    idleReleaseLatch.countDown()
+                }.start()
+            }
+        }
+        val idleDecoder = mockk<BitmapRegionDecoder>(relaxed = true)
+        val idleSession = AndroidRegionDecodeSession(
+            decoder = idleDecoder,
+            header = ImageHeaderInfo(rawWidth = 1000, rawHeight = 1000),
+            releaseDispatcher = customDispatcher,
+        )
+        idleSession.close()
+        assertEquals(1, idleDispatched.get())
+        assertTrue(idleReleaseLatch.await(5, TimeUnit.SECONDS))
+        verify(exactly = 1) { idleDecoder.recycle() }
+
+        // 2. ImageDecoderRegionDecodeSession: non-blocking close while decodeBitmap is blocked
+        val imgStarted = CountDownLatch(1)
+        val allowImgFinish = CountDownLatch(1)
+        val imgSource = mockk<ImageDecoder.Source>()
+        val imgBitmap = mockk<Bitmap>(relaxed = true)
+        val imgSession = ImageDecoderRegionDecodeSession(
+            source = imgSource,
+            header = ImageHeaderInfo(rawWidth = 2000, rawHeight = 1500),
+        )
+        mockkStatic(ImageDecoder::class)
+        try {
+            every { ImageDecoder.decodeBitmap(imgSource, any()) } answers {
+                imgStarted.countDown()
+                assertTrue(allowImgFinish.await(5, TimeUnit.SECONDS))
+                imgBitmap
+            }
+            val imgResult = AtomicReference<Bitmap?>(imgBitmap)
+            val imgWorker = Thread {
+                imgResult.set(imgSession.decodeTile(plan))
+            }
+            imgWorker.start()
+            assertTrue(imgStarted.await(5, TimeUnit.SECONDS))
+            val imgCloseStartNs = System.nanoTime()
+            imgSession.close()
+            val imgCloseElapsedMs = (System.nanoTime() - imgCloseStartNs) / 1_000_000L
+            assertTrue("ImageDecoderRegionDecodeSession.close() must be lock-free", imgCloseElapsedMs < 200L)
+            allowImgFinish.countDown()
+            imgWorker.join(5_000L)
+            assertNull(imgResult.get())
+            verify(exactly = 1) { imgBitmap.recycle() }
+        } finally {
+            unmockkStatic(ImageDecoder::class)
+        }
     }
 
     @Test
