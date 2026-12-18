@@ -208,6 +208,14 @@ public actor FlowEngine {
     private var cycleTask: Task<Void, Never>?
     private var cycleActive = false
     private var pendingTriggers: [TriggerReason] = []
+    private var pendingHandoffPickedBatch: UInt64?
+    private var pendingHasUnconstrainedTrigger = false
+
+    private func clearPendingTriggers() {
+        pendingTriggers.removeAll()
+        pendingHandoffPickedBatch = nil
+        pendingHasUnconstrainedTrigger = false
+    }
     /// `stopCycle(_:)` 取消并等待当前循环收敛期间登记的目标等待原因：
     /// 由 `drain()` 退出前原子落地 `enterWait`，消除 `drain()` 与 `stopCycle` 之间的瞬时 `.idle` 窗口，
     /// 并保证并发 `awaitIdle()` 返回时 `view.waitReason` 已经就位。
@@ -458,6 +466,8 @@ public actor FlowEngine {
             return (false, nil)
         }
         if !pendingTriggers.contains(reason) { pendingTriggers.append(reason) }
+        pendingHasUnconstrainedTrigger = true
+        pendingHandoffPickedBatch = nil
         if cycleActive {
             let gen = cycleBox.coalesceTrigger()
             log("trigger \(reason.rawValue) coalesced into the running cycle")
@@ -466,6 +476,43 @@ public actor FlowEngine {
         }
         let gen = startCycle()
         return (true, gen)
+    }
+
+    /// 仅针对明确归属的手选批次代次补发接力触发；若原批次已结束或被新批次替换则立即拒绝，绝不代跑后续新批次。
+    @discardableResult
+    public func triggerPickedHandoff(forBatchGeneration expectedBatchGeneration: UInt64) async -> Bool {
+        guard expectedBatchGeneration > 0,
+              let picked,
+              picked.hasOpen(inBatchGeneration: expectedBatchGeneration) else {
+            log("trigger picked handoff: ignored for superseded or closed batch (\(expectedBatchGeneration))")
+            return false
+        }
+        guard writeAllowed() else {
+            log("trigger picked handoff: blocked by entitlement read-only mode (prefs preserved)")
+            await suspendForReadOnlyEntitlement()
+            return false
+        }
+        if control.paused() {
+            log("trigger picked handoff: paused by user, only intent recorded")
+            await refreshPending()
+            return false
+        }
+        if !pendingTriggers.contains(.pickedAdded) { pendingTriggers.append(.pickedAdded) }
+        if !pendingHasUnconstrainedTrigger {
+            if let existing = pendingHandoffPickedBatch, existing != expectedBatchGeneration {
+                pendingHandoffPickedBatch = nil
+                pendingHasUnconstrainedTrigger = true
+            } else {
+                pendingHandoffPickedBatch = expectedBatchGeneration
+            }
+        }
+        if cycleActive {
+            _ = cycleBox.coalesceTrigger()
+            log("trigger pickedAdded (batch=\(expectedBatchGeneration)) coalesced into the running cycle")
+            return true
+        }
+        _ = startCycle()
+        return true
     }
 
     @discardableResult
@@ -502,7 +549,7 @@ public actor FlowEngine {
         let interrupted = (try? store.openRoundId()) ?? nil
         cycleBox.beginCancel(reason: .userPaused)
         setPausedFlag(true)
-        pendingTriggers.removeAll()
+        clearPendingTriggers()
         pendingStopReason = nil
         await cancelAndJoinCycle()
         do { try store.appendAudit(audit(AuditKinds.roundControlled, ["action": "pause"], roundId: .some(interrupted))) } catch { log("pause: audit failed (\(error))") }
@@ -514,7 +561,7 @@ public actor FlowEngine {
     /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
         cycleBox.beginCancel(reason: .disconnected)
-        pendingTriggers.removeAll()
+        clearPendingTriggers()
         pendingStopReason = nil
         await cancelAndJoinCycle()
         control.setWaitReason(nil)
@@ -529,7 +576,7 @@ public actor FlowEngine {
     /// 若暂停 join 期间已恢复可写（如用户激活 7 天宽限）且收到新触发，立即续起新循环避免触发遗留在空转队列。
     public func suspendForReadOnlyEntitlement() async {
         cycleBox.beginCancel(reason: .entitlementBlocked)
-        pendingTriggers.removeAll()
+        clearPendingTriggers()
         pendingStopReason = nil
         await cancelAndJoinCycle()
         // 若 await 期间已有新循环被 trigger() 拉起，保持新循环状态不予覆盖。
@@ -544,7 +591,7 @@ public actor FlowEngine {
                 startCycle()
             }
         } else {
-            pendingTriggers.removeAll()
+            clearPendingTriggers()
             cycleBox.markSettledCurrent(reason: .entitlementBlocked, forceOverwrite: true)
         }
         publish()
@@ -590,7 +637,7 @@ public actor FlowEngine {
             log("cancel ignored: state is \(state.rawValue)")
             return nil
         }
-        pendingTriggers.removeAll()
+        clearPendingTriggers()
         pendingStopReason = nil
         cycleBox.beginCancel(reason: .completed)
         await cancelAndJoinCycle()
@@ -700,7 +747,7 @@ public actor FlowEngine {
     }
 
     private func stopCycle(_ reason: WaitReason) async {
-        pendingTriggers.removeAll()
+        clearPendingTriggers()
         guard cycleTask != nil else {
             pendingStopReason = nil
             enterWait(reason)
@@ -785,10 +832,11 @@ public actor FlowEngine {
         while true {
             while !pendingTriggers.isEmpty && !Task.isCancelled {
                 let reasons = pendingTriggers
-                pendingTriggers.removeAll()
+                let restrictedPickedBatch = pendingHasUnconstrainedTrigger ? nil : pendingHandoffPickedBatch
+                clearPendingTriggers()
                 activeRunGeneration = cycleBox.currentGeneration
                 do {
-                    try await runCycle(reasons)
+                    try await runCycle(reasons, restrictedPickedBatch: restrictedPickedBatch)
                 } catch is CancellationError {
                     cycleBox.markSettledFromCancellation(upTo: activeRunGeneration)
                     break
@@ -826,7 +874,7 @@ public actor FlowEngine {
         cycleBox.endCycle()
     }
 
-    private func runCycle(_ reasons: [TriggerReason]) async throws {
+    private func runCycle(_ reasons: [TriggerReason], restrictedPickedBatch: UInt64? = nil) async throws {
         let userPresent = reasons.contains { $0.userPresent }
         let reconcile = reasons.contains { $0.reconcile }
         let names = reasons.map(\.rawValue)
@@ -840,7 +888,7 @@ public actor FlowEngine {
 
         // ---- 入口：不持有执行租约，只读元数据 ----
         // 手选不依赖照片权限：仅因手选触发或照片库不可用时跳过 PhotoKit 准备，只传手选。
-        let pickedReady = hasPickedReady()
+        let pickedReady = hasPickedReady(restrictedBatch: restrictedPickedBatch)
         var autoSkipped = !autoRuleEnabled() || (pickedReady && reasons.allSatisfy { $0 == .pickedAdded })
         var sourcePresenceTrusted = false
         if !autoSkipped {
@@ -918,7 +966,13 @@ public actor FlowEngine {
         roundOutcomes = [:]
         roundVideosDeferred = []
         log("cycle \(names): round \(roundId) open (desktop reachable\(lease.photosOnly ? "; photos only" : ""))")
-        let round = Round(reconcile: reconcile && !autoSkipped, userPresent: userPresent, pickedOnly: autoSkipped, sourcePresenceTrusted: sourcePresenceTrusted)
+        let round = Round(
+            reconcile: reconcile && !autoSkipped,
+            userPresent: userPresent,
+            pickedOnly: autoSkipped,
+            restrictedPickedBatch: restrictedPickedBatch,
+            sourcePresenceTrusted: sourcePresenceTrusted
+        )
         let result: Result<WaitReason?, Error>
         do {
             result = .success(try await delivery.session { try await self.loop(round) })
@@ -962,7 +1016,13 @@ public actor FlowEngine {
     }
 
     /// 有手选待传且 App 在前台或持有持续后台任务窗口。
-    private func hasPickedReady() -> Bool { (isForeground() || lease.allowsPickedInBackground) && picked?.hasOpen() == true }
+    private func hasPickedReady(restrictedBatch: UInt64? = nil) -> Bool {
+        guard isForeground() || lease.allowsPickedInBackground else { return false }
+        if let restrictedBatch {
+            return picked?.hasOpen(inBatchGeneration: restrictedBatch) == true
+        }
+        return picked?.hasOpen() == true
+    }
 
     /// 退到后台：正在传的是手选的一张且未持有持续后台窗口时打断本轮（不写暂停标志：回前台由 appForeground 接着传）。
     public func onAppBackground() async {
@@ -974,7 +1034,7 @@ public actor FlowEngine {
         log("app left the foreground while a picked photo was in flight: stopping the loop; it resumes on the next foreground")
         let reason: CycleSettleReason = writeAllowed() ? .backgroundInterrupted : .entitlementBlocked
         cycleBox.beginCancel(reason: reason)
-        pendingTriggers.removeAll()
+        clearPendingTriggers()
         pendingStopReason = nil
         await cancelAndJoinCycle()
         if (lease.allowsPickedInBackground || isForeground()), !pendingTriggers.isEmpty, !cycleActive, !control.paused(), writeAllowed() {
@@ -1048,11 +1108,14 @@ public actor FlowEngine {
         var handled = Set<Int64>()
         /// 只传手选，不碰照片库。
         let pickedOnly: Bool
+        /// 若本轮仅由某批次手选接力触发，限定只取该批次，绝不代跑后续新批次。
+        let restrictedPickedBatch: UInt64?
 
-        init(reconcile: Bool, userPresent: Bool, pickedOnly: Bool = false, sourcePresenceTrusted: Bool) {
+        init(reconcile: Bool, userPresent: Bool, pickedOnly: Bool = false, restrictedPickedBatch: UInt64? = nil, sourcePresenceTrusted: Bool) {
             self.reconcile = reconcile
             self.userPresent = userPresent
             self.pickedOnly = pickedOnly
+            self.restrictedPickedBatch = restrictedPickedBatch
             // 缺席不可信 ≠ 原图还在：这一轮不能让桌面缺失触发 REUPLOAD / UNRECOVERABLE。
             presenceDone = !reconcile || !sourcePresenceTrusted
         }
@@ -1118,7 +1181,15 @@ public actor FlowEngine {
     /// 取件固定优先级：遗留续传 → 对账扫描 → 新照片 → 对账补传（待传输 / 失败重试 / 桌面缺失）。
     private func pickNext(_ round: Round) async throws -> WorkItem? {
         // 手选优先于自动备份（仅在项间切换，不打断在飞）；仅在前台或持有持续后台任务窗口时取件。
-        if isForeground() || lease.allowsPickedInBackground, let next = picked?.nextOpen() { return .picked(next) }
+        if isForeground() || lease.allowsPickedInBackground {
+            let next: PickedItem?
+            if let restrictedBatch = round.restrictedPickedBatch {
+                next = picked?.nextOpen(inBatchGeneration: restrictedBatch)
+            } else {
+                next = picked?.nextOpen()
+            }
+            if let next { return .picked(next) }
+        }
         if round.pickedOnly { return nil }
         while true {
             if let order = try store.currentInStates([.transferring], afterId: round.legacyAfter, limit: 1).first {

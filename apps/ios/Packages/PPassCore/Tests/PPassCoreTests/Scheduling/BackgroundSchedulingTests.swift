@@ -3750,6 +3750,189 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertNil(rig.picked.summary(forBatchGeneration: receipt1.batchGeneration), "batch1 引用计数归零且已被替换后绝不得永久泄漏")
         XCTAssertEqual(ledger.count, 0)
     }
+
+    /// #2427 R7 阻断：批次 A 通过初始校验进入 `beforeOpen` 间隙后，若在间隙内 A 已结算且队列替换为 B，
+    /// 恢复开窗时必须在同一锁边界内复验原批次再公布 `active` 与开窗；A 绝不开窗也不得阻塞 `:982` 后续 B 的独立申请。
+    func testLaunchBeforeOpenGapReplacedBatchNeverOpensWindowOrBlocksNewBatch() async throws {
+        struct StubPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.autoRule.set(true)
+        rig.photo(1, generation: 1)
+        window.setAppActive(true)
+        rig.foreground.set(true)
+        await rig.start()
+
+        let ledger = ContinuedTaskProcessLedger()
+        let beforeOpenEntered = DispatchSemaphore(value: 0)
+        let allowOpenWindow = DispatchSemaphore(value: 0)
+        let launchAFinished = DispatchSemaphore(value: 0)
+        let shouldGateBeforeOpen = Locked(true)
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let openedCount = Locked(0)
+
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            onRecordSubmitted: { ledger.record($0) },
+            onReleaseSubmitted: { ledger.remove($0) },
+            onBeforeOpenWindow: {
+                if shouldGateBeforeOpen.update({ was -> Bool in
+                    guard was else { return false }
+                    was = false
+                    return true
+                }) {
+                    beforeOpenEntered.signal()
+                    allowOpenWindow.wait()
+                }
+            },
+            titleThrottleInterval: 0
+        )
+        controller.setTarget(
+            engine: rig.engine,
+            window: window,
+            hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+            pickedState: { [picked = rig.picked] in picked.currentState() },
+            retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+            releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
+        )
+        controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+
+        rig.delivery.hold.set(true)
+        rig.delivery.script.update {
+            $0.append { _ in .itemFailure("fail_A_1") }
+            $0.append { _ in .itemFailure("fail_A_2") }
+        }
+        let receiptA = rig.picked.addBatchCapturingReceipt([
+            (fileName: "failA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        let rawGen1 = await rig.engine.triggerCapturingCycle(.userContinue)
+        let gen1 = try XCTUnwrap(rawGen1)
+        await eventually("batch A in flight") { rig.delivery.requests.get().count == 1 }
+
+        let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundPicked,
+            context: pickedCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: gen1,
+            pickedBatchReceipt: receiptA
+        ))
+        let reqA = try XCTUnwrap(submitted.get().first)
+        let handleA = FakeContinuedHandle(identifier: reqA.id)
+
+        // 先让 A 通过初始校验并精准停在 beforeOpen 间隙
+        DispatchQueue.global().async {
+            reqA.launch(handleA)
+            launchAFinished.signal()
+        }
+        XCTAssertEqual(beforeOpenEntered.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(window.hasContinuedTask)
+
+        // 在 beforeOpen 间隙内让 A 失败结算（同时自动图 m001 保持 gen1 仍活跃），再用新批次 B 替换 A
+        rig.delivery.onStart.set { [delivery = rig.delivery] req in
+            if req.details.snapshot.mediaId == "m001" {
+                delivery.hold.set(true)
+            }
+        }
+        rig.delivery.release()
+        await eventually("batch A settled failed while m001 holds gen1") {
+            rig.picked.summary()?.failed == 1 && rig.delivery.requests.get().count == 3
+        }
+        let receiptB = rig.picked.addBatchCapturingReceipt([
+            (fileName: "okB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        XCTAssertNotEqual(receiptB.batchGeneration, receiptA.batchGeneration)
+
+        // 放行 A 的开窗路径：必须在单一边界内发现原批次已失效，既不开窗也不公布 active
+        allowOpenWindow.signal()
+        XCTAssertEqual(launchAFinished.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(openedCount.get(), 0, "beforeOpen 间隙内已被替换的批次 A 绝不能打开窗口租约")
+        XCTAssertFalse(window.hasContinuedTask)
+        XCTAssertEqual(handleA.completions.get(), [false])
+        XCTAssertFalse(handleA.titles.get().contains { $0.0 == "Backup complete" })
+
+        // 新批次 B 的独立申请不得因 A 误公布 active 在 :982 被拒
+        let rawGenB = await rig.engine.triggerCapturingCycle(.pickedAdded)
+        let genB = try XCTUnwrap(rawGenB)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundPicked,
+            context: pickedCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: genB,
+            pickedBatchReceipt: receiptB
+        ), "已在 beforeOpen 边界被拒绝的旧批次 A 绝不得占坑阻塞后续 B 的独立申请")
+        XCTAssertEqual(submitted.get().count, 2)
+        let reqB = try XCTUnwrap(submitted.get().last)
+        XCTAssertNotEqual(reqB.id, reqA.id)
+
+        let handleB = FakeContinuedHandle(identifier: reqB.id)
+        reqB.launch(handleB)
+        XCTAssertEqual(openedCount.get(), 1)
+        rig.delivery.hold.set(false)
+        rig.delivery.release()
+        await eventually("batch B completed") { handleB.completions.get().count == 1 }
+        XCTAssertEqual(handleB.completions.get(), [true])
+        XCTAssertEqual(handleB.titles.get().last?.0, "Backup complete")
+        XCTAssertEqual(ledger.count, 0)
+    }
+
+    /// #2427 R7：手选接力派发必须携带所属原批次代次，旧批次 A 已被替换为 B 时绝不代跑后续新批次 B。
+    func testPickedHandoffDispatchCarriesBoundBatchAndRejectsReplacedBatch() async throws {
+        struct StubPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.autoRule.set(false)
+        window.setAppActive(true)
+        window.setFinishingTime(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        let receiptA = rig.picked.addBatchCapturingReceipt([
+            (fileName: "handoffA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        let startedA = await rig.engine.trigger(.pickedAdded)
+        XCTAssertTrue(startedA)
+        await eventually("picked A held") { rig.delivery.requests.get().count == 1 }
+
+        window.setAppActive(false)
+        rig.foreground.set(false)
+        await BackgroundRun.expireFinishingTime(engine: rig.engine, window: window)
+        XCTAssertEqual(rig.engine.cycleSnapshot.settledReason, .waiting(.executionBlocked))
+
+        // 清空并替换成批次 B 后，旧批次 A 的接力派发必须被拒绝，绝不得误触发传走批次 B
+        rig.picked.clearAll()
+        let receiptB = rig.picked.addBatchCapturingReceipt([
+            (fileName: "handoffB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        XCTAssertNotEqual(receiptB.batchGeneration, receiptA.batchGeneration)
+
+        window.setContinuedTask(true)
+        rig.delivery.hold.set(false)
+        rig.delivery.release()
+
+        let staleAccepted = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptA.batchGeneration)
+        XCTAssertFalse(staleAccepted, "携带原批次 A 的接力派发在队列已换成 B 后必须被拒绝")
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.picked.summary()?.delivered, 0, "旧批次 A 的接力绝不得代跑新批次 B")
+        XCTAssertTrue(rig.picked.hasOpen(inBatchGeneration: receiptB.batchGeneration))
+
+        // 批次 B 自身的接力触发必须正常受理并传完
+        let validAccepted = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptB.batchGeneration)
+        XCTAssertTrue(validAccepted)
+        await rig.engine.awaitIdle()
+        XCTAssertEqual(rig.picked.summary()?.delivered, 1)
+        XCTAssertFalse(rig.picked.hasOpen())
+        window.setContinuedTask(false)
+    }
 }
 #endif
 

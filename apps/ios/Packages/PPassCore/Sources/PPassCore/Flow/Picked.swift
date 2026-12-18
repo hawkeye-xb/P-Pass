@@ -121,7 +121,14 @@ public protocol PickedStore: Sendable {
     func hasOpen() -> Bool
     /// 下一张要传的（open 或被打断留在 transferring 的），没有 = nil。
     func nextOpen() -> PickedItem?
+    func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool
+    func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem?
     func mark(_ id: Int64, _ state: PickedState)
+}
+
+public extension PickedStore {
+    func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool { hasOpen() }
+    func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem? { nextOpen() }
 }
 
 /// 进程内的手选队列 + 落盘的批次汇总。线程安全。
@@ -299,6 +306,18 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
 
     public func nextOpen() -> PickedItem? {
         lock.lock(); defer { lock.unlock() }
+        return entries.first { $0.state == .open || $0.state == .transferring }?.item
+    }
+
+    public func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard expectedGeneration > 0, batchGeneration == expectedGeneration else { return false }
+        return entries.contains { $0.state == .open || $0.state == .transferring }
+    }
+
+    public func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem? {
+        lock.lock(); defer { lock.unlock() }
+        guard expectedGeneration > 0, batchGeneration == expectedGeneration else { return nil }
         return entries.first { $0.state == .open || $0.state == .transferring }?.item
     }
 
