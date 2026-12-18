@@ -48,6 +48,7 @@ import com.hawkeyexb.ppass.backup.computeImageDecoderTileParams
 import com.hawkeyexb.ppass.backup.computeVisibleRegionTilePlan
 import com.hawkeyexb.ppass.backup.configureOrientationMatrix
 import com.hawkeyexb.ppass.backup.exceedsImageDecoderFullFrameBudget
+import com.hawkeyexb.ppass.backup.exceedsImageDecoderFullFrameBudgetForHeif
 import com.hawkeyexb.ppass.backup.fallbackIsoBmffDecoderCapability
 import com.hawkeyexb.ppass.backup.inspectImirProbeBitmap
 import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
@@ -55,6 +56,7 @@ import com.hawkeyexb.ppass.backup.mapDisplayRectToRawSensorRect
 import com.hawkeyexb.ppass.backup.parseHeifContainerMeta
 import com.hawkeyexb.ppass.backup.probeIsoBmffImirWithImageDecoder
 import com.hawkeyexb.ppass.backup.resolveIsoBmffDecoderCapability
+import com.hawkeyexb.ppass.backup.resolveOriginalOrientationPlan
 import com.hawkeyexb.ppass.backup.shouldUseImageDecoderForRegion
 import com.hawkeyexb.ppass.cache.CACHE_LOW_SPACE_THRESHOLD_BYTES
 import com.hawkeyexb.ppass.cache.ThreeBucketCache
@@ -83,6 +85,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -693,17 +696,35 @@ class OriginalViewerProjectionAndDecodeTest {
             }
         }
 
-        // Container over 16 MiB must also block tile params even if header width/height were smaller
+        // Container primary ispe over 16 MiB must block tile params even if clap display dims are below 16 MiB
         assertNull(
             computeImageDecoderTileParams(
-                decoderWidth = 1512,
-                decoderHeight = 2016,
+                decoderWidth = 2112,
+                decoderHeight = 1952,
                 decoderSpaceRect = RawSensorRect(left = 100, top = 100, right = 800, bottom = 900),
                 sampleSize = 1,
-                rawContainerWidth = 3840,
-                rawContainerHeight = 2160,
+                encodedWidth = 2176,
+                encodedHeight = 1952,
+                requireEncodedBounds = true,
             ),
         )
+        // Primary ispe missing on HEIC/AVIF MUST fail closed and skip tile params
+        assertNull(
+            computeImageDecoderTileParams(
+                decoderWidth = 1000,
+                decoderHeight = 1000,
+                decoderSpaceRect = RawSensorRect(left = 100, top = 100, right = 600, bottom = 600),
+                sampleSize = 1,
+                encodedWidth = null,
+                encodedHeight = null,
+                requireEncodedBounds = true,
+            ),
+        )
+        assertEquals(16_490_496L, computeFullFrameRgbaBytes(2112, 1952))
+        assertEquals(16_990_208L, computeFullFrameRgbaBytes(2176, 1952))
+        assertTrue(exceedsImageDecoderFullFrameBudgetForHeif(2112, 1952, 2176, 1952))
+        assertTrue(exceedsImageDecoderFullFrameBudgetForHeif(1000, 1000, null, null))
+        assertFalse(exceedsImageDecoderFullFrameBudgetForHeif(1512, 2016, 1512, 2016))
 
         // 3. Within-budget HEIC frames (<= 16 MiB full-frame RGBA) still allow bounded crop tiling
         val withinBudgetCases = listOf(
@@ -784,6 +805,8 @@ class OriginalViewerProjectionAndDecodeTest {
                                 containerBrand = IsoBmffImageBrand.HEIF,
                                 rawWidth = dims.first,
                                 rawHeight = dims.second,
+                                encodedWidth = dims.first,
+                                encodedHeight = dims.second,
                             ),
                         )
                     },
@@ -808,6 +831,67 @@ class OriginalViewerProjectionAndDecodeTest {
                     VisibleRegionTilePlan(leftPx = 0, topPx = 0, rightPx = 1000, bottomPx = 1000, sampleSize = 1),
                 )
                 assertNull("Direct ImageDecoderRegionDecodeSession must skip over-16MiB tile decode cleanly", skipped)
+            }
+            verify(exactly = 0) { mockDecoder.setCrop(any()) }
+
+            // 5. Real primary-ispe > 16 MiB with clap < 16 MiB (2176x1952 ispe = 16.203 MiB, 2112x1952 clap = 15.727 MiB)
+            //    and missing primary-ispe fail-closed cases must both skip tiling and keep base bitmap.
+            val clapBypassBytes = buildSyntheticHeicBytes(
+                rawWidth = 2176,
+                rawHeight = 1952,
+                clapDims = 2112 to 1952,
+            )
+            val clapBypassMeta = clapBypassBytes.inputStream().use(::parseHeifContainerMeta)!!
+            assertEquals(2176, clapBypassMeta.encodedWidth)
+            assertEquals(1952, clapBypassMeta.encodedHeight)
+            assertEquals(2112, clapBypassMeta.rawWidth)
+            assertEquals(1952, clapBypassMeta.rawHeight)
+
+            val missingIspeBytes = buildSyntheticHeicBytes(
+                rawWidth = 1000,
+                rawHeight = 1000,
+                clapDims = 1000 to 1000,
+                includePrimaryIspe = false,
+            )
+            val missingIspeMeta = missingIspeBytes.inputStream().use(::parseHeifContainerMeta)!!
+            assertNull(missingIspeMeta.encodedWidth)
+            assertNull(missingIspeMeta.encodedHeight)
+            assertEquals(1000, missingIspeMeta.rawWidth)
+            assertEquals(1000, missingIspeMeta.rawHeight)
+
+            for ((label, meta, dims) in listOf(
+                Triple("clap_cropped_over_ispe", clapBypassMeta, 2112 to 1952),
+                Triple("missing_primary_ispe", missingIspeMeta, 1000 to 1000),
+            )) {
+                currentDim.set(dims)
+                val caseFile = tmp.newFile("$label.heic").apply { writeBytes(byteArrayOf(9, 8, 7)) }
+                val caseSource = mockk<ImageDecoder.Source>()
+                val caseBaseBmp = mockk<Bitmap>(relaxed = true)
+                every { ImageDecoder.createSource(caseFile) } returns caseSource
+                every { ImageDecoder.decodeBitmap(caseSource, capture(listenerSlot)) } answers {
+                    listenerSlot.captured.onHeaderDecoded(mockDecoder, mockInfo, caseSource)
+                    caseBaseBmp
+                }
+                val backend = Api28ImageDecoderBackend(
+                    localLibrary = localLibrary,
+                    metadataReader = { OriginalImageMetadata(heifMeta = meta) },
+                )
+                val decoder = AndroidOriginalImageDecoder(localLibrary = localLibrary, platformBackend = backend)
+                val handle = OriginalHandle.CachedFile(caseFile.absolutePath)
+                val base = decoder.decodeScreenSizedBitmap(handle, viewportWidthPx = 1080, viewportHeightPx = 2400)
+                assertNotNull("$label base bitmap must still decode cleanly", base)
+                assertEquals(caseBaseBmp, base!!.bitmap)
+                assertNull("$label must skip HEIC region session cleanly", decoder.openRegionSession(handle, base.header))
+
+                val directSession = ImageDecoderRegionDecodeSession(
+                    source = caseSource,
+                    header = base.header,
+                    heifMeta = meta,
+                )
+                assertNull(
+                    "$label direct ImageDecoderRegionDecodeSession must skip tile decode cleanly",
+                    directSession.decodeTile(VisibleRegionTilePlan(leftPx = 0, topPx = 0, rightPx = 500, bottomPx = 500, sampleSize = 1)),
+                )
             }
             verify(exactly = 0) { mockDecoder.setCrop(any()) }
         } finally {
@@ -848,6 +932,8 @@ class OriginalViewerProjectionAndDecodeTest {
         imirBeforeIrot: Boolean = false,
         majorBrand: String = "heic",
         compatibleBrands: String = "heicmif1",
+        clapDims: Pair<Int, Int>? = null,
+        includePrimaryIspe: Boolean = true,
     ): ByteArray {
         val ftypPayload = ByteArrayOutputStream().apply {
             write(majorBrand.toByteArray(Charsets.US_ASCII))
@@ -868,24 +954,48 @@ class OriginalViewerProjectionAndDecodeTest {
             return isoBox("ispe", payload)
         }
 
-        // ipco: [1] distractor thumb 320x240, [2] primary rawWidth x rawHeight, optional irot/imir
-        val ipcoBody = ByteArrayOutputStream().apply {
-            write(makeIspe(320, 240))
-            write(makeIspe(rawWidth, rawHeight))
-            if (irotAngle != null) write(isoBox("irot", byteArrayOf((irotAngle and 0x03).toByte())))
-            if (imirAxis != null) write(isoBox("imir", byteArrayOf((imirAxis and 0x01).toByte())))
-        }.toByteArray()
-
-        val irotIndex = if (irotAngle != null) 3 else null
-        val imirIndex = if (imirAxis != null) (if (irotIndex != null) 4 else 3) else null
-        val primaryProps = mutableListOf(2)
-        if (imirBeforeIrot) {
-            imirIndex?.let { primaryProps += (0x80 or it) }
-            irotIndex?.let { primaryProps += (0x80 or it) }
-        } else {
-            irotIndex?.let { primaryProps += (0x80 or it) }
-            imirIndex?.let { primaryProps += (0x80 or it) }
+        fun makeClap(w: Int, h: Int): ByteArray {
+            val payload = ByteArray(32)
+            u32be(w).copyInto(payload, 0)
+            u32be(1).copyInto(payload, 4)
+            u32be(h).copyInto(payload, 8)
+            u32be(1).copyInto(payload, 12)
+            return isoBox("clap", payload)
         }
+
+        // ipco: [1] distractor thumb 320x240, followed by optional primary ispe / clap / irot / imir
+        val ipcoOut = ByteArrayOutputStream()
+        ipcoOut.write(makeIspe(320, 240))
+        var nextPropIdx = 2
+        val primaryProps = mutableListOf<Int>()
+        if (includePrimaryIspe) {
+            ipcoOut.write(makeIspe(rawWidth, rawHeight))
+            primaryProps += nextPropIdx++
+        }
+        if (clapDims != null) {
+            ipcoOut.write(makeClap(clapDims.first, clapDims.second))
+            primaryProps += (0x80 or nextPropIdx++)
+        }
+        if (imirBeforeIrot) {
+            if (imirAxis != null) {
+                ipcoOut.write(isoBox("imir", byteArrayOf((imirAxis and 0x01).toByte())))
+                primaryProps += (0x80 or nextPropIdx++)
+            }
+            if (irotAngle != null) {
+                ipcoOut.write(isoBox("irot", byteArrayOf((irotAngle and 0x03).toByte())))
+                primaryProps += (0x80 or nextPropIdx++)
+            }
+        } else {
+            if (irotAngle != null) {
+                ipcoOut.write(isoBox("irot", byteArrayOf((irotAngle and 0x03).toByte())))
+                primaryProps += (0x80 or nextPropIdx++)
+            }
+            if (imirAxis != null) {
+                ipcoOut.write(isoBox("imir", byteArrayOf((imirAxis and 0x01).toByte())))
+                primaryProps += (0x80 or nextPropIdx++)
+            }
+        }
+        val ipcoBody = ipcoOut.toByteArray()
 
         val ipmaPayload = ByteArrayOutputStream().apply {
             write(u32be(0)) // v0, flags=0
@@ -1319,6 +1429,126 @@ class OriginalViewerProjectionAndDecodeTest {
                     probedCapability = null,
                 )
             }
+
+            // 7. Non-MIAF order (ipma applies imir BEFORE 90/270 irot) when decoder applies irot-then-imir (appliesImir=true):
+            //    platformApplied != fileTarget, and residual algebraic compensation produces exact upright pixels for base and tile.
+            data class NonMiafVector(
+                val label: String,
+                val irotAngle: Int,
+                val imirAxis: Int,
+                val expectedTarget: ExifOrientation,
+                val expectedPlatformApplied: ExifOrientation,
+                val expectedResidual: ExifOrientation,
+            )
+
+            val nonMiafVectors = listOf(
+                NonMiafVector(
+                    label = "non_miaf_imir1_then_irot3",
+                    irotAngle = 3,
+                    imirAxis = 1,
+                    expectedTarget = ExifOrientation.TRANSVERSE,
+                    expectedPlatformApplied = ExifOrientation.TRANSPOSE,
+                    expectedResidual = ExifOrientation.ROTATE_180,
+                ),
+                NonMiafVector(
+                    label = "non_miaf_imir0_then_irot3",
+                    irotAngle = 3,
+                    imirAxis = 0,
+                    expectedTarget = ExifOrientation.TRANSPOSE,
+                    expectedPlatformApplied = ExifOrientation.TRANSVERSE,
+                    expectedResidual = ExifOrientation.ROTATE_180,
+                ),
+                NonMiafVector(
+                    label = "non_miaf_imir1_then_irot1",
+                    irotAngle = 1,
+                    imirAxis = 1,
+                    expectedTarget = ExifOrientation.TRANSPOSE,
+                    expectedPlatformApplied = ExifOrientation.TRANSVERSE,
+                    expectedResidual = ExifOrientation.ROTATE_180,
+                ),
+            )
+            for (vec in nonMiafVectors) {
+                val heicBytes = buildSyntheticHeicBytes(
+                    rawWidth = uprightH,
+                    rawHeight = uprightW,
+                    irotAngle = vec.irotAngle,
+                    imirAxis = vec.imirAxis,
+                    imirBeforeIrot = true,
+                )
+                val parsed = heicBytes.inputStream().use(::parseHeifContainerMeta)!!
+                assertEquals(vec.expectedTarget, parsed.containerOrientation)
+                assertEquals(vec.expectedPlatformApplied, parsed.platformIrotThenImirOrientation)
+                assertNotEquals(parsed.platformIrotThenImirOrientation, parsed.containerOrientation)
+
+                val planDirect = resolveOriginalOrientationPlan(
+                    mimeType = "image/heic",
+                    heifMeta = parsed,
+                    exifOrientation = ExifOrientation.NORMAL,
+                    decoderIsImageDecoder = true,
+                    decoderReportedWidth = uprightW,
+                    decoderReportedHeight = uprightH,
+                    sdkInt = 36,
+                    isoBmffCapability = PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS,
+                )
+                assertEquals(vec.expectedTarget, planDirect.targetOrientation)
+                assertEquals(vec.expectedPlatformApplied, planDirect.decoderAppliedOrientation)
+                assertEquals(vec.expectedResidual, planDirect.residualOrientation)
+
+                val rawSensor = buildRawSensorGridForDisplay(upright, vec.expectedTarget)
+                val aospOutput = applyRecordedMatrixToGrid(rawSensor, vec.expectedPlatformApplied)
+                currentSize.set(aospOutput.width to aospOutput.height)
+                currentMime.set("image/heic")
+
+                val file = tmp.newFile("${vec.label}.heic").apply { writeBytes(heicBytes) }
+                val capturedResidual = AtomicReference<ExifOrientation>()
+                var capturedCrop: IntArray? = null
+                val listenerSlot = slot<ImageDecoder.OnHeaderDecodedListener>()
+                every { ImageDecoder.decodeBitmap(mockSource, capture(listenerSlot)) } answers {
+                    listenerSlot.captured.onHeaderDecoded(mockDecoder, mockInfo, mockSource)
+                    mockk<Bitmap>(relaxed = true)
+                }
+                val nonMiafCache = PlatformIsoBmffCapabilityCache { _, _ ->
+                    PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS
+                }
+                val backend = Api28ImageDecoderBackend(
+                    localLibrary = localLibrary,
+                    rectFactory = { l, t, r, b ->
+                        capturedCrop = intArrayOf(l, t, r, b)
+                        mockk<Rect>()
+                    },
+                    metadataReader = { OriginalImageMetadata(heifMeta = parsed, exifOrientation = ExifOrientation.NORMAL) },
+                    bitmapTransformer = { bmp, orient ->
+                        capturedResidual.set(orient)
+                        bmp
+                    },
+                    sdkInt = 36,
+                    capabilityResolver = nonMiafCache::resolve,
+                )
+                val decoder = AndroidOriginalImageDecoder(localLibrary = localLibrary, platformBackend = backend)
+                val handle = OriginalHandle.CachedFile(file.absolutePath)
+
+                val base = decoder.decodeScreenSizedBitmap(handle, 1080, 2400)!!
+                assertEquals(vec.expectedResidual, capturedResidual.get())
+                val baseFinal = applyRecordedMatrixToGrid(aospOutput, capturedResidual.get())
+                assertTrue(
+                    "${vec.label} base pixels must match upright grid with residual=${vec.expectedResidual}",
+                    upright.pixels.contentEquals(baseFinal.pixels),
+                )
+
+                val session = decoder.openRegionSession(handle, base.header)!!
+                assertNotNull(session.decodeTile(VisibleRegionTilePlan(subLeft, subTop, subRight, subBottom, 1)))
+                assertEquals(vec.expectedResidual, capturedResidual.get())
+                val crop = capturedCrop!!
+                val tileFinal = applyRecordedMatrixToGrid(
+                    aospOutput.crop(crop[0], crop[1], crop[2], crop[3]),
+                    capturedResidual.get(),
+                )
+                assertTrue(
+                    "${vec.label} tile pixels must match upright sub-rect with residual=${vec.expectedResidual}",
+                    expectedSub.pixels.contentEquals(tileFinal.pixels),
+                )
+                session.close()
+            }
         } finally {
             unmockkStatic(ImageDecoder::class)
         }
@@ -1600,6 +1830,14 @@ class OriginalViewerProjectionAndDecodeTest {
         val imgSession = ImageDecoderRegionDecodeSession(
             source = imgSource,
             header = ImageHeaderInfo(rawWidth = 2000, rawHeight = 1500),
+            heifMeta = HeifContainerMeta(
+                isHeifContainer = true,
+                containerBrand = IsoBmffImageBrand.HEIF,
+                rawWidth = 2000,
+                rawHeight = 1500,
+                encodedWidth = 2000,
+                encodedHeight = 1500,
+            ),
         )
         mockkStatic(ImageDecoder::class)
         try {
@@ -1629,10 +1867,13 @@ class OriginalViewerProjectionAndDecodeTest {
 
     @Test
     fun api28ImageDecoderBackendDecodesBaseWithSoftwareAllocatorAndCroppedRegions() {
-        val withinBudgetFile = tmp.newFile("sample-within-budget.heic").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+        val withinBudgetBytes = buildSyntheticHeicBytes(rawWidth = 1512, rawHeight = 2016)
+        val withinBudgetFile = tmp.newFile("sample-within-budget.heic").apply { writeBytes(withinBudgetBytes) }
         val overBudgetFile = tmp.newFile("sample-over-budget.heic").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+        val missingIspeFile = tmp.newFile("sample-missing-ispe.heic").apply { writeBytes(byteArrayOf(7, 7, 7, 7)) }
         val withinSource = mockk<ImageDecoder.Source>()
         val overSource = mockk<ImageDecoder.Source>()
+        val missingIspeSource = mockk<ImageDecoder.Source>()
         val mockDecoder = mockk<ImageDecoder>(relaxed = true)
         val mockInfo = mockk<ImageDecoder.ImageInfo>()
         val mockSize = mockk<Size>()
@@ -1653,12 +1894,17 @@ class OriginalViewerProjectionAndDecodeTest {
         try {
             every { ImageDecoder.createSource(withinBudgetFile) } returns withinSource
             every { ImageDecoder.createSource(overBudgetFile) } returns overSource
+            every { ImageDecoder.createSource(missingIspeFile) } returns missingIspeSource
             every { ImageDecoder.decodeBitmap(withinSource, capture(listenerSlot)) } answers {
                 listenerSlot.captured.onHeaderDecoded(mockDecoder, mockInfo, withinSource)
                 nextBitmap
             }
             every { ImageDecoder.decodeBitmap(overSource, capture(listenerSlot)) } answers {
                 listenerSlot.captured.onHeaderDecoded(mockDecoder, mockInfo, overSource)
+                nextBitmap
+            }
+            every { ImageDecoder.decodeBitmap(missingIspeSource, capture(listenerSlot)) } answers {
+                listenerSlot.captured.onHeaderDecoded(mockDecoder, mockInfo, missingIspeSource)
                 nextBitmap
             }
 
@@ -1721,6 +1967,21 @@ class OriginalViewerProjectionAndDecodeTest {
                 decoder.openRegionSession(
                     handle = OriginalHandle.CachedFile(overBudgetFile.absolutePath),
                     knownHeader = overBase.header,
+                ),
+            )
+
+            // 3. Missing primary ispe fails closed even for small display dims (1512x2016): base keeps working, region skips
+            currentDim.set(1512 to 2016)
+            val missingIspeBase = decoder.decodeScreenSizedBitmap(
+                handle = OriginalHandle.CachedFile(missingIspeFile.absolutePath),
+                viewportWidthPx = 1080,
+                viewportHeightPx = 2400,
+            )
+            assertNotNull(missingIspeBase)
+            assertNull(
+                decoder.openRegionSession(
+                    handle = OriginalHandle.CachedFile(missingIspeFile.absolutePath),
+                    knownHeader = missingIspeBase!!.header,
                 ),
             )
         } finally {

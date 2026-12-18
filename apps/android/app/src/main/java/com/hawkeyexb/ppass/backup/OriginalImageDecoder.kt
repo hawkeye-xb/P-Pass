@@ -129,13 +129,19 @@ internal data class HeifContainerMeta(
     val containerBrand: IsoBmffImageBrand? = null,
     val rawWidth: Int? = null,
     val rawHeight: Int? = null,
+    val encodedWidth: Int? = null,
+    val encodedHeight: Int? = null,
     val containerOrientation: ExifOrientation = ExifOrientation.NORMAL,
     val irotOrientation: ExifOrientation = ExifOrientation.NORMAL,
+    val imirOrientation: ExifOrientation = ExifOrientation.NORMAL,
     val hasIrot: Boolean = false,
     val hasImir: Boolean = false,
 ) {
     val hasContainerOrientation: Boolean
         get() = hasIrot || hasImir
+
+    val platformIrotThenImirOrientation: ExifOrientation
+        get() = irotOrientation.then(imirOrientation)
 }
 
 internal data class OriginalImageMetadata(
@@ -322,20 +328,16 @@ internal fun resolveOriginalOrientationPlan(
     val capability = isoBmffCapability
         ?: fallbackIsoBmffDecoderCapability(brand = brand, sdkInt = sdkInt)
     val applied = if (heifMeta != null && heifMeta.hasContainerOrientation) {
-        when (capability) {
-            PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS -> {
-                val unrotatedByDecoder = target.swapsAxes &&
-                    rawW != null && rawH != null && rawW != rawH &&
-                    decoderReportedWidth == rawW && decoderReportedHeight == rawH
-                if (unrotatedByDecoder) ExifOrientation.NORMAL else target
-            }
-            PlatformIsoBmffDecoderCapability.IROT_ONLY -> {
-                val unrotatedByDecoder = heifMeta.irotOrientation.swapsAxes &&
-                    rawW != null && rawH != null && rawW != rawH &&
-                    decoderReportedWidth == rawW && decoderReportedHeight == rawH
-                if (unrotatedByDecoder) ExifOrientation.NORMAL else heifMeta.irotOrientation
-            }
+        val platformCandidate = when (capability) {
+            PlatformIsoBmffDecoderCapability.FULL_CONTAINER_TRANSFORMS ->
+                heifMeta.platformIrotThenImirOrientation
+            PlatformIsoBmffDecoderCapability.IROT_ONLY ->
+                heifMeta.irotOrientation
         }
+        val unrotatedByDecoder = platformCandidate.swapsAxes &&
+            rawW != null && rawH != null && rawW != rawH &&
+            decoderReportedWidth == rawW && decoderReportedHeight == rawH
+        if (unrotatedByDecoder) ExifOrientation.NORMAL else platformCandidate
     } else {
         val axisSwappedByDecoder = target.swapsAxes &&
             rawW != null && rawH != null && rawW != rawH &&
@@ -563,6 +565,7 @@ private fun parseHeifMetaBody(
     var primaryClap: Pair<Int, Int>? = null
     var containerOrientation = ExifOrientation.NORMAL
     var irotOrientation = ExifOrientation.NORMAL
+    var imirOrientation = ExifOrientation.NORMAL
     var hasIrot = false
     var hasImir = false
 
@@ -584,6 +587,7 @@ private fun parseHeifMetaBody(
                     is HeifProp.Imir -> {
                         hasImir = true
                         val t = ExifOrientation.fromImirAxis(prop.axis)
+                        imirOrientation = imirOrientation.then(t)
                         containerOrientation = containerOrientation.then(t)
                     }
                     HeifProp.Other -> Unit
@@ -613,8 +617,11 @@ private fun parseHeifMetaBody(
         containerBrand = containerBrand,
         rawWidth = resolvedDims?.first,
         rawHeight = resolvedDims?.second,
+        encodedWidth = primaryIspe?.first,
+        encodedHeight = primaryIspe?.second,
         containerOrientation = containerOrientation,
         irotOrientation = irotOrientation,
+        imirOrientation = imirOrientation,
         hasIrot = hasIrot,
         hasImir = hasImir,
     )
@@ -764,6 +771,22 @@ internal fun exceedsImageDecoderFullFrameBudget(
 ): Boolean {
     if (width <= 0 || height <= 0 || maxIntermediateBytes <= 0L) return true
     return computeFullFrameRgbaBytes(width = width, height = height) > maxIntermediateBytes
+}
+
+internal fun exceedsImageDecoderFullFrameBudgetForHeif(
+    displayWidth: Int,
+    displayHeight: Int,
+    encodedWidth: Int?,
+    encodedHeight: Int?,
+    maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
+): Boolean {
+    if (displayWidth <= 0 || displayHeight <= 0 || maxIntermediateBytes <= 0L) return true
+    if (encodedWidth == null || encodedHeight == null || encodedWidth <= 0 || encodedHeight <= 0) {
+        return true
+    }
+    val frameW = maxOf(encodedWidth, displayWidth)
+    val frameH = maxOf(encodedHeight, displayHeight)
+    return computeFullFrameRgbaBytes(width = frameW, height = frameH) > maxIntermediateBytes
 }
 
 internal fun computeAospDecodeSizeBytes(
@@ -956,17 +979,37 @@ internal fun computeImageDecoderTileParams(
     decoderSpaceRect: RawSensorRect,
     sampleSize: Int,
     maxIntermediateBytes: Long = MAX_IMAGE_DECODER_INTERMEDIATE_BYTES,
-    rawContainerWidth: Int? = null,
-    rawContainerHeight: Int? = null,
+    encodedWidth: Int? = null,
+    encodedHeight: Int? = null,
+    requireEncodedBounds: Boolean = false,
 ): ImageDecoderTileParams? {
-    if (exceedsImageDecoderFullFrameBudget(decoderWidth, decoderHeight, maxIntermediateBytes)) {
-        return null
-    }
-    if (rawContainerWidth != null &&
-        rawContainerHeight != null &&
-        exceedsImageDecoderFullFrameBudget(rawContainerWidth, rawContainerHeight, maxIntermediateBytes)
-    ) {
-        return null
+    if (requireEncodedBounds) {
+        if (exceedsImageDecoderFullFrameBudgetForHeif(
+                displayWidth = decoderWidth,
+                displayHeight = decoderHeight,
+                encodedWidth = encodedWidth,
+                encodedHeight = encodedHeight,
+                maxIntermediateBytes = maxIntermediateBytes,
+            )
+        ) {
+            return null
+        }
+    } else {
+        if (exceedsImageDecoderFullFrameBudget(decoderWidth, decoderHeight, maxIntermediateBytes)) {
+            return null
+        }
+        if (encodedWidth != null &&
+            encodedHeight != null &&
+            exceedsImageDecoderFullFrameBudgetForHeif(
+                displayWidth = decoderWidth,
+                displayHeight = decoderHeight,
+                encodedWidth = encodedWidth,
+                encodedHeight = encodedHeight,
+                maxIntermediateBytes = maxIntermediateBytes,
+            )
+        ) {
+            return null
+        }
     }
     var effectiveSample = sampleSize.coerceAtLeast(1)
     while (effectiveSample <= MAX_IMAGE_DECODER_TILE_SAMPLE &&
@@ -1235,15 +1278,28 @@ internal class ImageDecoderRegionDecodeSession(
 
     override fun decodeTile(plan: VisibleRegionTilePlan): Bitmap? {
         if (closed.get()) return null
-        if (exceedsImageDecoderFullFrameBudget(header.rawWidth, header.rawHeight, maxIntermediateBytes)) {
-            return null
-        }
-        val containerW = heifMeta?.rawWidth
-        val containerH = heifMeta?.rawHeight
-        if (containerW != null &&
-            containerH != null &&
-            exceedsImageDecoderFullFrameBudget(containerW, containerH, maxIntermediateBytes)
-        ) {
+        val encodedW = heifMeta?.encodedWidth
+        val encodedH = heifMeta?.encodedHeight
+        val requiresIspe = (heifMeta?.isHeifContainer == true) || shouldUseImageDecoderForRegion(header.mimeType)
+        if (requiresIspe) {
+            if (exceedsImageDecoderFullFrameBudgetForHeif(
+                    displayWidth = header.displayWidth,
+                    displayHeight = header.displayHeight,
+                    encodedWidth = encodedW,
+                    encodedHeight = encodedH,
+                    maxIntermediateBytes = maxIntermediateBytes,
+                ) ||
+                exceedsImageDecoderFullFrameBudgetForHeif(
+                    displayWidth = header.rawWidth,
+                    displayHeight = header.rawHeight,
+                    encodedWidth = encodedW,
+                    encodedHeight = encodedH,
+                    maxIntermediateBytes = maxIntermediateBytes,
+                )
+            ) {
+                return null
+            }
+        } else if (exceedsImageDecoderFullFrameBudget(header.rawWidth, header.rawHeight, maxIntermediateBytes)) {
             return null
         }
         val preResolvedCapability = if (heifMeta?.hasImir == true) {
@@ -1276,14 +1332,16 @@ internal class ImageDecoderRegionDecodeSession(
                     rawHeight = info.size.height,
                     orientation = residual,
                 )
+                val infoRequiresIspe = requiresIspe || shouldUseImageDecoderForRegion(info.mimeType)
                 val params = computeImageDecoderTileParams(
                     decoderWidth = info.size.width,
                     decoderHeight = info.size.height,
                     decoderSpaceRect = decoderSpaceRect,
                     sampleSize = plan.sampleSize,
                     maxIntermediateBytes = maxIntermediateBytes,
-                    rawContainerWidth = containerW,
-                    rawContainerHeight = containerH,
+                    encodedWidth = encodedW,
+                    encodedHeight = encodedH,
+                    requireEncodedBounds = infoRequiresIspe,
                 ) ?: throw TileDecodeSkippedException()
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 decoder.setTargetSize(params.targetWidth, params.targetHeight)
@@ -1396,19 +1454,32 @@ internal class Api28ImageDecoderBackend(
         handle: OriginalHandle,
         header: ImageHeaderInfo,
     ): RegionDecodeSession? = runCatching {
-        if (exceedsImageDecoderFullFrameBudget(header.rawWidth, header.rawHeight, maxTileIntermediateBytes)) {
+        val metadata = metadataReader(handle)
+        val encodedW = metadata.heifMeta?.encodedWidth
+        val encodedH = metadata.heifMeta?.encodedHeight
+        val requiresIspe = (metadata.heifMeta?.isHeifContainer == true) || shouldUseImageDecoderForRegion(header.mimeType)
+        if (requiresIspe) {
+            if (exceedsImageDecoderFullFrameBudgetForHeif(
+                    displayWidth = header.displayWidth,
+                    displayHeight = header.displayHeight,
+                    encodedWidth = encodedW,
+                    encodedHeight = encodedH,
+                    maxIntermediateBytes = maxTileIntermediateBytes,
+                ) ||
+                exceedsImageDecoderFullFrameBudgetForHeif(
+                    displayWidth = header.rawWidth,
+                    displayHeight = header.rawHeight,
+                    encodedWidth = encodedW,
+                    encodedHeight = encodedH,
+                    maxIntermediateBytes = maxTileIntermediateBytes,
+                )
+            ) {
+                return@runCatching null
+            }
+        } else if (exceedsImageDecoderFullFrameBudget(header.rawWidth, header.rawHeight, maxTileIntermediateBytes)) {
             return@runCatching null
         }
         val source = createSource(handle) ?: return@runCatching null
-        val metadata = metadataReader(handle)
-        val containerW = metadata.heifMeta?.rawWidth
-        val containerH = metadata.heifMeta?.rawHeight
-        if (containerW != null &&
-            containerH != null &&
-            exceedsImageDecoderFullFrameBudget(containerW, containerH, maxTileIntermediateBytes)
-        ) {
-            return@runCatching null
-        }
         ImageDecoderRegionDecodeSession(
             source = source,
             header = header,
