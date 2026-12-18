@@ -5086,6 +5086,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         let allowLaunchResume = DispatchSemaphore(value: 0)
         let launchDone = DispatchSemaphore(value: 0)
         let capturedHandle = Locked<FakeContinuedHandle?>(nil)
+        let beforeOpenWaitResult = Locked<DispatchTimeoutResult?>(nil)
         var controllerRef: ContinuedBackupController?
 
         let controller = ContinuedBackupController(
@@ -5108,7 +5109,9 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             onReleaseSubmitted: { ledger.remove($0) },
             onBeforeOpenWindow: {
                 beforeOpenEntered.signal()
-                _ = allowLaunchResume.wait(timeout: .now() + 5)
+                let waitResult = allowLaunchResume.wait(timeout: .now() + 5)
+                beforeOpenWaitResult.set(waitResult)
+                XCTAssertEqual(waitResult, .success, "beforeOpen 等待必须由显式放行信号唤醒，不得超时自行恢复")
             },
             titleThrottleInterval: 0
         )
@@ -5140,6 +5143,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         )
         // 在放行 handleLaunch 之前就必须已经返回 false
         XCTAssertFalse(accepted, "cancelAll 在 submitContinued 返回前移除 launching 会话后，request 必须立即返回 false")
+        XCTAssertNil(beforeOpenWaitResult.get(), "request 返回前 handleLaunch 必须仍阻塞在 beforeOpen，不得提前恢复")
 
         let handle = try XCTUnwrap(capturedHandle.get())
         XCTAssertEqual(handle.completions.get(), [false])
@@ -5148,6 +5152,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         // 再放行停在 beforeOpen 的 handleLaunch 收尾
         allowLaunchResume.signal()
         XCTAssertEqual(launchDone.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(beforeOpenWaitResult.get(), .success)
         XCTAssertEqual(ledger.count, 0)
 
         rig.delivery.hold.set(false)
