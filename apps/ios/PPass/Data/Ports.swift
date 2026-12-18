@@ -709,11 +709,18 @@ struct PageAssetState: Equatable, Sendable {
     }
 }
 
+/// 原图缓存租约绑定的精准物理标识（用于解码失败时仅作废自身那一代磁盘文件或会话槽，绝不误伤后续安装的新好副本）。
+enum OriginalCacheToken: Equatable, Sendable {
+    case bucket4(key: String, generation: UInt64)
+    case sessionBypass(slotId: UUID)
+}
+
 /// 原图句柄租约：持有期间保护桶 4（`protect`）或超桶会话临时槽，退出页面/关闭分享即一次性释放。
 final class OriginalAssetLease: @unchecked Sendable {
     let hash: String
     let fileURL: URL
     let origin: OriginalFileOrigin
+    let cacheToken: OriginalCacheToken?
     private let lock = NSLock()
     private var released = false
     private var onRelease: (@Sendable () -> Void)?
@@ -722,11 +729,13 @@ final class OriginalAssetLease: @unchecked Sendable {
         hash: String,
         fileURL: URL,
         origin: OriginalFileOrigin,
+        cacheToken: OriginalCacheToken? = nil,
         onRelease: (@Sendable () -> Void)? = nil
     ) {
         self.hash = hash
         self.fileURL = fileURL
         self.origin = origin
+        self.cacheToken = cacheToken
         self.onRelease = onRelease
     }
 
@@ -804,13 +813,13 @@ protocol OriginalAssetCoordinating: AnyObject, Sendable {
     @discardableResult
     func observeStateChanges(_ handler: @escaping @Sendable (Set<String>) -> Void) -> UUID
     func removeStateObserver(_ token: UUID)
-    func discardCachedOriginal(forHash hash: String, origin: OriginalFileOrigin)
+    func discardCachedOriginal(for lease: OriginalAssetLease)
     func cancelAllForDisconnect()
     func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async
 }
 
 extension OriginalAssetCoordinating {
-    func discardCachedOriginal(forHash _: String, origin _: OriginalFileOrigin) {}
+    func discardCachedOriginal(for _: OriginalAssetLease) {}
 
     func shutdownAndDrainForDisconnect(cleanup: @escaping @Sendable () async -> Void) async {
         cancelAllForDisconnect()

@@ -1339,10 +1339,9 @@ final class ViewerPageAssetModel: ObservableObject {
                     return
                 }
                 guard let decoded else {
-                    let failedOrigin = lease.origin
                     lease.release()
                     self.replaceLease(nil)
-                    originals.discardCachedOriginal(forHash: self.item.id, origin: failedOrigin)
+                    originals.discardCachedOriginal(for: lease)
                     self.hdImage = nil
                     self.lastError = OriginalAssetFailure.invalidContent.userMessage(forSave: false)
                     self.state = PageAssetState(
@@ -1473,11 +1472,10 @@ final class ViewerPageAssetModel: ObservableObject {
                 return
             }
             guard let decoded else {
-                let failedOrigin = newLease?.origin
                 newLease?.release()
                 replaceLease(nil)
-                if let failedOrigin {
-                    originals.discardCachedOriginal(forHash: item.id, origin: failedOrigin)
+                if let newLease {
+                    originals.discardCachedOriginal(for: newLease)
                 }
                 hdImage = nil
                 lastError = OriginalAssetFailure.invalidContent.userMessage(forSave: false)

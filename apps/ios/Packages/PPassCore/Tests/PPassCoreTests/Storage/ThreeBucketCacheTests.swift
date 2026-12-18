@@ -435,4 +435,34 @@ final class ThreeBucketCacheTests: XCTestCase {
         cache.unprotect(prefix: h1)
         XCTAssertFalse(cache.contains(bucket: .originals, key: key))
     }
+
+    func testVersionedRemoveIgnoresStaleGenerationAfterReplacement() throws {
+        let tmp = TempDir()
+        let cache = ThreeBucketCache(cachesRoot: tmp.url, availableBytes: { 10 * 1024 * 1024 * 1024 })
+        let h1 = String(repeating: "dd", count: 32)
+        let key = "\(h1).jpg"
+        XCTAssertTrue(cache.write(bucket: .originals, key: key, data: Data(repeating: 1, count: 80)))
+        let hit1 = try XCTUnwrap(cache.existingVersionedFileURL(bucket: .originals, matchingPrefix: "\(h1)."))
+
+        // 模拟被新好副本替换写入（产生新代次 gen2）
+        let freshData = Data(repeating: 2, count: 96)
+        guard let url = cache.fileURLForExternalWrite(bucket: .originals, key: key) else {
+            return XCTFail("missing write url")
+        }
+        try freshData.write(to: url, options: .atomic)
+        let gen2 = try XCTUnwrap(cache.registerExternalWriteWithGeneration(bucket: .originals, key: key))
+        XCTAssertNotEqual(hit1.generation, gen2)
+
+        // 旧代次 gen1 在无保护或有保护下调用 remove，均不得删除/隐藏新好副本 gen2
+        cache.protect(prefix: h1)
+        XCTAssertFalse(cache.remove(bucket: .originals, key: key, expectedGeneration: hit1.generation, respectProtection: true))
+        XCTAssertNotNil(cache.existingFileURL(bucket: .originals, matchingPrefix: "\(h1)."))
+        cache.unprotect(prefix: h1)
+        XCTAssertFalse(cache.remove(bucket: .originals, key: key, expectedGeneration: hit1.generation, respectProtection: false))
+        XCTAssertEqual(cache.read(bucket: .originals, key: key), freshData)
+
+        // 只有代次与当前 gen2 完全一致时才允许移除
+        XCTAssertTrue(cache.remove(bucket: .originals, key: key, expectedGeneration: gen2, respectProtection: true))
+        XCTAssertFalse(cache.contains(bucket: .originals, key: key))
+    }
 }

@@ -369,7 +369,12 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
                 return true
             }
             guard acquired else { return nil }
-            return OriginalAssetLease(hash: hash, fileURL: fileURL, origin: .sessionBypass) {
+            return OriginalAssetLease(
+                hash: hash,
+                fileURL: fileURL,
+                origin: .sessionBypass,
+                cacheToken: .sessionBypass(slotId: id)
+            ) {
                 self.releaseOne()
             }
         }
@@ -695,7 +700,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         let hash = item.id.lowercased()
         let inGallery = localLibrary.hasSystemGalleryEntry(hash: hash)
         if !item.isVideo {
-            if !inGallery, let (_, url) = existingBucket4File(hash: hash, expectedBytes: item.bytes) {
+            if !inGallery, let (_, url, _) = existingBucket4File(hash: hash, expectedBytes: item.bytes) {
                 return PageAssetState(
                     hash: item.id,
                     inSystemGallery: false,
@@ -1206,24 +1211,31 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         _ = stateLock.withLock { observers.removeValue(forKey: token) }
     }
 
-    /// 视图端解码失败时主动清除对应的坏磁盘缓存（释放租约后调用），避免下次重试复用同尺寸坏文件。
-    func discardCachedOriginal(forHash hash: String, origin: OriginalFileOrigin) {
-        let normalized = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    /// 视图端解码失败时按失败租约绑定的精准缓存代次 / 会话槽标识清除对应坏磁盘文件，绝不误伤后续安装的新好副本。
+    func discardCachedOriginal(for lease: OriginalAssetLease) {
+        guard let token = lease.cacheToken else { return }
+        let normalized = lease.hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return }
-        switch origin {
-        case .cacheBucket4:
-            _ = cache.removeEntries(bucket: .originals, matchingPrefix: "\(normalized).", respectProtection: true)
-        case .sessionBypass:
+        switch token {
+        case let .bucket4(key, expectedGeneration):
+            _ = cache.remove(
+                bucket: .originals,
+                key: key,
+                expectedGeneration: expectedGeneration,
+                respectProtection: true
+            )
+        case let .sessionBypass(failedSlotId):
             let slot: SessionBypassSlot? = stateLock.withLock {
-                guard let existing = sessionSlots.removeValue(forKey: normalized) else { return nil }
+                guard let existing = sessionSlots[normalized], existing.id == failedSlotId else {
+                    return nil
+                }
+                sessionSlots.removeValue(forKey: normalized)
                 retiredSessionSlots[existing.id] = existing
                 return existing
             }
             if let slot, !slot.retireForDiscard() {
                 stateLock.withLock { _ = retiredSessionSlots.removeValue(forKey: slot.id) }
             }
-        case .localLibrary, .localFolder:
-            break
         }
     }
 
@@ -1430,7 +1442,7 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             } else {
                 try fm.moveItem(at: partURL, to: destURL)
             }
-            guard cache.registerExternalWrite(bucket: .originals, key: cacheKey) else {
+            guard let cacheGeneration = cache.registerExternalWriteWithGeneration(bucket: .originals, key: cacheKey) else {
                 try? fm.removeItem(at: destURL)
                 return .failure(OriginalAssetFailure.storageLowForView)
             }
@@ -1439,7 +1451,12 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             return .success(FlightDownloadOutcome(
                 mintLease: {
                     cacheRef.protect(prefix: hash)
-                    return OriginalAssetLease(hash: hash, fileURL: destURL, origin: .cacheBucket4) {
+                    return OriginalAssetLease(
+                        hash: hash,
+                        fileURL: destURL,
+                        origin: .cacheBucket4,
+                        cacheToken: .bucket4(key: cacheKey, generation: cacheGeneration)
+                    ) {
                         cacheRef.unprotect(prefix: hash)
                     }
                 },
@@ -1930,14 +1947,19 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
         }
     }
 
-    private func existingBucket4File(hash: String, expectedBytes: Int64?) -> (key: String, url: URL)? {
-        guard let hit = cache.existingFileURL(bucket: .originals, matchingPrefix: "\(hash).") else {
+    private func existingBucket4File(hash: String, expectedBytes: Int64?) -> (key: String, url: URL, generation: UInt64)? {
+        guard let hit = cache.existingVersionedFileURL(bucket: .originals, matchingPrefix: "\(hash).") else {
             return nil
         }
         if let expected = expectedBytes, expected > 0 {
             let actual = (try? hit.url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
             if actual != expected {
-                _ = cache.remove(bucket: .originals, key: hit.key, respectProtection: true)
+                _ = cache.remove(
+                    bucket: .originals,
+                    key: hit.key,
+                    expectedGeneration: hit.generation,
+                    respectProtection: true
+                )
                 return nil
             }
         }
@@ -1950,7 +1972,12 @@ final class OriginalAssetCoordinator: OriginalAssetCoordinating, @unchecked Send
             cache.unprotect(prefix: hash)
             return nil
         }
-        return OriginalAssetLease(hash: hash, fileURL: hit.url, origin: .cacheBucket4) { [cache] in
+        return OriginalAssetLease(
+            hash: hash,
+            fileURL: hit.url,
+            origin: .cacheBucket4,
+            cacheToken: .bucket4(key: hit.key, generation: hit.generation)
+        ) { [cache] in
             cache.unprotect(prefix: hash)
         }
     }

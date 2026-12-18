@@ -111,6 +111,9 @@ public final class ThreeBucketCache: @unchecked Sendable {
     private var protectedPrefixCounts: [String: Int] = [:]
     /// 「晋升即清桶」若触发时仍有活跃保护锁，记账并在最后一个 protect 释放后立即清理。
     private var deferredRemovals: Set<BucketEntryKey> = []
+    /// 每个缓存条目写入/首次建索引时的单调代次（防止旧租约晚到的失效请求误删后续写入的新好副本）。
+    private var entryGenerationCounter: UInt64 = 0
+    private var entryGenerations: [BucketEntryKey: UInt64] = [:]
 
     public init(cachesRoot: URL = ThreeBucketCache.defaultCachesRoot(),
                 quota: ThreeBucketQuota? = nil,
@@ -214,6 +217,17 @@ public final class ThreeBucketCache: @unchecked Sendable {
 
     /// 按安全前缀在指定桶中查找已落盘普通文件（跳过隐藏暂存与 `.part`/`.tmp` 及已标待删失效条目），命中时刷新 LRU 访问序并返回 `(key, url)`。
     public func existingFileURL(bucket: CacheBucket, matchingPrefix prefix: String) -> (key: String, url: URL)? {
+        guard let hit = existingVersionedFileURL(bucket: bucket, matchingPrefix: prefix) else {
+            return nil
+        }
+        return (hit.key, hit.url)
+    }
+
+    /// 按安全前缀查找已落盘普通文件并原子返回该条目的单调代次（供租约绑定精准失效校验）。
+    public func existingVersionedFileURL(
+        bucket: CacheBucket,
+        matchingPrefix prefix: String
+    ) -> (key: String, url: URL, generation: UInt64)? {
         guard Self.isSafePrefix(prefix) else { return nil }
         return lock.withLock {
             let candidates = bucketEntriesUnlocked(bucket).filter {
@@ -230,7 +244,8 @@ public final class ThreeBucketCache: @unchecked Sendable {
                 return nil
             }
             touchUnlocked(url: matched.url, bucket: bucket, key: matched.name)
-            return (matched.name, matched.url)
+            let gen = currentGenerationUnlocked(bucket: bucket, key: matched.name)
+            return (matched.name, matched.url, gen)
         }
     }
 
@@ -245,6 +260,31 @@ public final class ThreeBucketCache: @unchecked Sendable {
                 return false
             }
             deferredRemovals.remove(entryKey)
+            entryGenerations.removeValue(forKey: entryKey)
+            accessOrder.removeValue(forKey: orderKey(bucket, key))
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            return (try? FileManager.default.removeItem(at: url)) != nil
+        }
+    }
+
+    /// 按条目代次精准删除单个条目：仅当当前活跃代次等于 `expectedGeneration` 时才执行删除/标待删，绝不误伤后续安装的新副本。
+    @discardableResult
+    public func remove(
+        bucket: CacheBucket,
+        key: String,
+        expectedGeneration: UInt64,
+        respectProtection: Bool = false
+    ) -> Bool {
+        lock.withLock {
+            guard let url = fileURL(bucket: bucket, key: key) else { return false }
+            let entryKey = BucketEntryKey(bucket: bucket, key: key)
+            guard entryGenerations[entryKey] == expectedGeneration else { return false }
+            if respectProtection, isProtectedUnlocked(key) {
+                deferredRemovals.insert(entryKey)
+                return false
+            }
+            deferredRemovals.remove(entryKey)
+            entryGenerations.removeValue(forKey: entryKey)
             accessOrder.removeValue(forKey: orderKey(bucket, key))
             guard FileManager.default.fileExists(atPath: url.path) else { return false }
             return (try? FileManager.default.removeItem(at: url)) != nil
@@ -266,6 +306,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
                     continue
                 }
                 deferredRemovals.remove(entryKey)
+                entryGenerations.removeValue(forKey: entryKey)
                 accessOrder.removeValue(forKey: orderKey(bucket, entry.name))
                 if (try? fm.removeItem(at: entry.url)) != nil {
                     removed += 1
@@ -359,7 +400,9 @@ public final class ThreeBucketCache: @unchecked Sendable {
                 return false
             }
             touchUnlocked(url: url, bucket: bucket, key: key)
-            deferredRemovals.remove(BucketEntryKey(bucket: bucket, key: key))
+            let entryKey = BucketEntryKey(bucket: bucket, key: key)
+            deferredRemovals.remove(entryKey)
+            _ = assignNextGenerationUnlocked(bucket: bucket, key: key)
             enforceBucketLimitUnlocked(bucket)
             return true
         }
@@ -368,14 +411,21 @@ public final class ThreeBucketCache: @unchecked Sendable {
     /// 登记外部写入方（如 Rust 或协调器原子替换）落盘的文件：更新确定性 LRU 访问序、检查 `< 1 GB` 低空间并按配额裁剪（保留活跃保护条目）。
     @discardableResult
     public func registerExternalWrite(bucket: CacheBucket, key: String) -> Bool {
+        registerExternalWriteWithGeneration(bucket: bucket, key: key) != nil
+    }
+
+    /// 登记外部写入并原子返回本次落盘赋予的单调条目代次（供租约绑定精准失效校验）。
+    public func registerExternalWriteWithGeneration(bucket: CacheBucket, key: String) -> UInt64? {
         lock.withLock {
             guard let url = fileURL(bucket: bucket, key: key),
                   let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                   (attrs[.type] as? FileAttributeType) == .typeRegular
-            else { return false }
+            else { return nil }
 
             touchUnlocked(url: url, bucket: bucket, key: key)
-            deferredRemovals.remove(BucketEntryKey(bucket: bucket, key: key))
+            let entryKey = BucketEntryKey(bucket: bucket, key: key)
+            deferredRemovals.remove(entryKey)
+            let gen = assignNextGenerationUnlocked(bucket: bucket, key: key)
 
             if let free = availableBytesProvider(), free < ThreeBucketQuota.lowSpaceThresholdBytes {
                 let targetReclaim = ThreeBucketQuota.lowSpaceThresholdBytes - free
@@ -387,7 +437,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
             }
 
             enforceBucketLimitUnlocked(bucket)
-            return true
+            return gen
         }
     }
 
@@ -457,6 +507,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
             }
             accessOrder.removeAll()
             deferredRemovals.removeAll()
+            entryGenerations.removeAll()
         }
     }
 
@@ -479,6 +530,21 @@ public final class ThreeBucketCache: @unchecked Sendable {
         "\(bucket.rawValue)/\(name)"
     }
 
+    private func assignNextGenerationUnlocked(bucket: CacheBucket, key: String) -> UInt64 {
+        entryGenerationCounter &+= 1
+        let gen = entryGenerationCounter
+        entryGenerations[BucketEntryKey(bucket: bucket, key: key)] = gen
+        return gen
+    }
+
+    private func currentGenerationUnlocked(bucket: CacheBucket, key: String) -> UInt64 {
+        let entryKey = BucketEntryKey(bucket: bucket, key: key)
+        if let existing = entryGenerations[entryKey] {
+            return existing
+        }
+        return assignNextGenerationUnlocked(bucket: bucket, key: key)
+    }
+
     private func isProtectedUnlocked(_ name: String) -> Bool {
         protectedPrefixCounts.keys.contains { name.hasPrefix($0) }
     }
@@ -495,6 +561,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
             if let url = fileURL(bucket: entryKey.bucket, key: entryKey.key) {
                 try? fm.removeItem(at: url)
             }
+            entryGenerations.removeValue(forKey: entryKey)
             accessOrder.removeValue(forKey: orderKey(entryKey.bucket, entryKey.key))
         }
         deferredRemovals = remaining
@@ -548,6 +615,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
             if isProtectedUnlocked(entry.name) { continue }
             if (try? fm.removeItem(at: entry.url)) != nil {
                 total -= entry.size
+                entryGenerations.removeValue(forKey: BucketEntryKey(bucket: bucket, key: entry.name))
                 accessOrder.removeValue(forKey: orderKey(bucket, entry.name))
             }
         }
@@ -572,6 +640,7 @@ public final class ThreeBucketCache: @unchecked Sendable {
                 if isProtectedUnlocked(entry.name) { continue }
                 if (try? fm.removeItem(at: entry.url)) != nil {
                     reclaimed += entry.size
+                    entryGenerations.removeValue(forKey: BucketEntryKey(bucket: bucket, key: entry.name))
                     accessOrder.removeValue(forKey: orderKey(bucket, entry.name))
                 }
             }
