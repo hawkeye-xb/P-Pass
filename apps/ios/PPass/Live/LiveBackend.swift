@@ -533,7 +533,10 @@ final class LiveBackend: @unchecked Sendable {
             engine: engine,
             window: window,
             hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() },
-            pickedState: { [pickedStore] in pickedStore.currentState() }
+            pickedState: { [pickedStore] in pickedStore.currentState() },
+            retainPickedBatch: { [pickedStore] in pickedStore.retainBatchResult($0) },
+            releasePickedBatch: { [pickedStore] in pickedStore.releaseBatchResult($0) },
+            canWrite: { entitlementBox.canWriteAndCleanup }
         )
         catchup = ForegroundCatchup(engine: engine)
         sentinel = SentinelStore(directory: dir, logger: logger)
@@ -1086,6 +1089,7 @@ final class LiveBackend: @unchecked Sendable {
         readLatestView: @escaping @MainActor @Sendable () -> EngineView,
         readPickedSummary: @escaping @MainActor @Sendable () -> PickedBatchSummary?,
         readHasOpenPicked: @escaping @MainActor @Sendable () -> Bool,
+        pickedBatchReceipt: PickedBatchReceipt? = nil,
         submit: @escaping @MainActor @Sendable (ContinuedBackupOrigin, ContinuedBackupContext, ContinuedBackupDisplay) -> Bool
     ) async -> Bool {
         await MainActor.run {
@@ -1107,7 +1111,7 @@ final class LiveBackend: @unchecked Sendable {
             let totalItems: Int
             switch origin {
             case .foregroundPicked:
-                totalItems = max(summary?.total ?? 0, view.pending, 1)
+                totalItems = max(pickedBatchReceipt?.total ?? 0, summary?.total ?? 0, view.pending, 1)
             case .foregroundUserAction:
                 totalItems = max(view.doneThisRound + view.pending + (summary?.open ?? 0), 1)
             case .backgroundSilentWake, .foregroundEnteringBackground:
@@ -1123,7 +1127,8 @@ final class LiveBackend: @unchecked Sendable {
     func requestContinuedBackup(
         origin: ContinuedBackupOrigin,
         cycleGeneration: UInt64? = nil,
-        pickedBatchGeneration: UInt64? = nil
+        pickedBatchGeneration: UInt64? = nil,
+        pickedBatchReceipt: PickedBatchReceipt? = nil
     ) async -> Bool {
         guard entitlementAccess.canWriteAndCleanup else { return false }
         let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
@@ -1141,13 +1146,15 @@ final class LiveBackend: @unchecked Sendable {
             readLatestView: { viewBox.get() },
             readPickedSummary: { picked.summary() },
             readHasOpenPicked: { picked.hasOpen() },
+            pickedBatchReceipt: pickedBatchReceipt,
             submit: { origin, context, initial in
                 continuedBackup.request(
                     origin: origin,
                     context: context,
                     initialDisplay: initial,
                     cycleGeneration: cycleGeneration,
-                    pickedBatchGeneration: pickedBatchGeneration
+                    pickedBatchGeneration: pickedBatchReceipt?.batchGeneration ?? pickedBatchGeneration,
+                    pickedBatchReceipt: pickedBatchReceipt
                 )
             }
         )
@@ -1312,6 +1319,7 @@ final class LiveBackend: @unchecked Sendable {
     ) {
         if !newState.canWriteAndCleanup {
             scheduler.cancelPendingRequests()
+            continuedBackup.cancelForEntitlementBlocked()
             Task { [weak self] in
                 guard let self else { return }
                 await self.engine.suspendForReadOnlyEntitlement()
@@ -1450,8 +1458,14 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         let view = await backend.engine.view
         if view.state == .paused {
             guard backend.entitlementAccess.canWriteAndCleanup else { return }
+            let pickedReceipt = Self.openPickedReceipt(from: backend.picked.currentState())
             if let cycleGeneration = await backend.engine.resumeCapturingCycle() {
-                await backend.requestContinuedBackup(origin: .foregroundUserAction, cycleGeneration: cycleGeneration)
+                await backend.requestContinuedBackup(
+                    origin: .foregroundUserAction,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedReceipt?.batchGeneration,
+                    pickedBatchReceipt: pickedReceipt
+                )
                 Task { _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive) }
             }
         } else {
@@ -1619,14 +1633,15 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func sendAllowedPhotos() async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
         let items = await Task.detached { PHAssetPayload.allowedImages() }.value
-        let (added, pickedBatchGen) = backend.picked.addBatchCapturingGeneration(items)
-        guard added > 0 else { return 0 }
-        let n = backend.picked.summary()?.total ?? 0
+        let receipt = backend.picked.addBatchCapturingReceipt(items)
+        guard receipt.added > 0 else { return 0 }
+        let n = backend.picked.summary(forBatchGeneration: receipt.batchGeneration)?.total ?? receipt.total
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
             await backend.requestContinuedBackup(
                 origin: .foregroundPicked,
                 cycleGeneration: cycleGeneration,
-                pickedBatchGeneration: pickedBatchGen
+                pickedBatchGeneration: receipt.batchGeneration,
+                pickedBatchReceipt: receipt
             )
         }
         await backend.refreshEngineState()
@@ -1637,25 +1652,42 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
-        let (added, pickedBatchGen) = backend.picked.addBatchCapturingGeneration(items)
-        guard added > 0 else { return 0 }
+        let receipt = backend.picked.addBatchCapturingReceipt(items)
+        guard receipt.added > 0 else { return 0 }
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
             await backend.requestContinuedBackup(
                 origin: .foregroundPicked,
                 cycleGeneration: cycleGeneration,
-                pickedBatchGeneration: pickedBatchGen
+                pickedBatchGeneration: receipt.batchGeneration,
+                pickedBatchReceipt: receipt
             )
         }
         await backend.refreshEngineState()
-        return added
+        return receipt.added
+    }
+
+    private static func openPickedReceipt(from state: PickedQueueState) -> PickedBatchReceipt? {
+        guard state.hasOpen else { return nil }
+        return PickedBatchReceipt(
+            batchGeneration: state.batchGeneration,
+            added: 0,
+            total: state.summary?.total ?? 0,
+            baselineFailed: state.summary?.failed ?? 0
+        )
     }
 
     func retryFailed() async throws {
         guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
         _ = try await command("retryFailed") {
+            let pickedReceipt = Self.openPickedReceipt(from: backend.picked.currentState())
             let result = try await backend.engine.retryFailedCapturingCycle()
             if result.retried > 0, let cycleGeneration = result.cycleGeneration {
-                await backend.requestContinuedBackup(origin: .foregroundUserAction, cycleGeneration: cycleGeneration)
+                await backend.requestContinuedBackup(
+                    origin: .foregroundUserAction,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedReceipt?.batchGeneration,
+                    pickedBatchReceipt: pickedReceipt
+                )
             }
             return result.retried
         }

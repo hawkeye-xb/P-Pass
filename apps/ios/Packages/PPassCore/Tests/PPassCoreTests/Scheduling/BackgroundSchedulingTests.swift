@@ -992,16 +992,67 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         XCTAssertEqual(cancelledIds.get().count, cancelsBeforeD + 1)
         XCTAssertEqual(cancelledIds.get().last, reqD.id)
 
-        // E. .idle 但仍有手选待传（切后台被 onAppBackground 暂时打断）必须保留 pending 不误撤
-        openPicked.set(true)
-        controller.updateProgress(view: EngineView(state: .running, pending: 1, doneThisRound: 0))
-        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
-        let reqE = try XCTUnwrap(submitted.get().last)
-        let cancelsBeforeE = cancelledIds.get().count
-        controller.updateProgress(view: EngineView(state: .idle, pending: 0, doneThisRound: 0))
-        XCTAssertEqual(cancelledIds.get().count, cancelsBeforeE, "手选待传打断回到 idle 时必须保留 pending")
-        controller.cancelPending(reason: "test_cleanup")
-        XCTAssertEqual(cancelledIds.get().last, reqE.id)
+        // E. .idle 但仍有原绑定批次手选待传（切后台被 onAppBackground 打断）必须保留 pending 不误撤
+        do {
+            struct StubPickedPayload: PickedPayload {}
+            let dirE = TempDir()
+            let windowE = ExecutionWindow()
+            let rigE = try Rig("\(#function)_E", directory: dirE, lease: windowE)
+            rigE.autoRule.set(false)
+            windowE.setAppActive(true)
+            rigE.foreground.set(true)
+            rigE.delivery.hold.set(true)
+            await rigE.start()
+
+            let submittedE = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let cancelledE = Locked<[String]>([])
+            let controllerE = ContinuedBackupController(
+                logger: rigE.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submittedE.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                cancelIdentifier: { id in cancelledE.update { $0.append(id) } },
+                titleThrottleInterval: 60.0
+            )
+            controllerE.setTarget(
+                engine: rigE.engine,
+                window: windowE,
+                hasOpenPicked: { [picked = rigE.picked] in picked.hasOpen() },
+                pickedState: { [picked = rigE.picked] in picked.currentState() },
+                retainPickedBatch: { [picked = rigE.picked] in picked.retainBatchResult($0) },
+                releasePickedBatch: { [picked = rigE.picked] in picked.releaseBatchResult($0) }
+            )
+
+            let receiptE = rigE.picked.addBatchCapturingReceipt([
+                (fileName: "pendingE.mov", mimeType: "video/quicktime", payload: StubPickedPayload()),
+            ])
+            let rawGenE = await rigE.engine.triggerCapturingCycle(.pickedAdded)
+            let genE = try XCTUnwrap(rawGenE)
+            await eventually("E picked in flight") { rigE.delivery.requests.get().count == 1 }
+
+            let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+            XCTAssertTrue(controllerE.request(
+                origin: .foregroundPicked,
+                context: pickedCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: receiptE.total, percent: 0),
+                cycleGeneration: genE,
+                pickedBatchReceipt: receiptE
+            ))
+            let reqE = try XCTUnwrap(submittedE.get().last)
+
+            windowE.setAppActive(false)
+            rigE.foreground.set(false)
+            await rigE.engine.onAppBackground()
+            XCTAssertEqual(rigE.engine.cycleSnapshot.settledReason, .backgroundInterrupted)
+            controllerE.updateProgress(view: await rigE.engine.view, picked: rigE.picked.summary())
+            XCTAssertTrue(cancelledE.get().isEmpty, "合法手选切后台打断回到 idle 时必须保留 pending 等待接力")
+
+            controllerE.cancelPending(reason: "test_cleanup")
+            XCTAssertEqual(cancelledE.get(), [reqE.id])
+            rigE.delivery.release()
+            await rigE.engine.awaitIdle()
+        }
     }
 
     /// #2423 缺陷 3：主动暂停（无论经 finishForUserPause 或引擎直接 pause）与非故障 `.waiting(.wifi)` 均干净收口不亮红叹号，
@@ -2667,6 +2718,602 @@ final class BackgroundTasksBridgeTests: XCTestCase {
                 delivery.release()
                 _ = try await task.value
             }
+        }
+    }
+
+    /// #2427 R5 阻断 1a：手选首项在 `controller.request` 调用前即快速失败时，入队回执捕获的失败基线必须为 0，
+    /// 绝不允许将该首项失败吞进后续基线而误报 `"Backup complete"` / `100%` / `success: true`。
+    func testPickedFastFailureBeforeRequestNeverSwallowedIntoBaseline() async throws {
+        struct StubPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.autoRule.set(false)
+        window.setAppActive(true)
+        rig.foreground.set(true)
+
+        let controllerBox = Locked<ContinuedBackupController?>(nil)
+        let engine = FlowEngine(
+            store: rig.store,
+            media: rig.source,
+            importer: rig.importer,
+            delivery: rig.delivery,
+            probe: rig.probe,
+            presence: rig.presence,
+            lease: window,
+            scheduler: rig.scheduler,
+            control: rig.control,
+            conditions: { rig.conditions.get() },
+            inScope: { rig.media.isInScope($0) },
+            pairingId: { rig.pairingId.get() },
+            logger: rig.logger,
+            clock: rig.clock.function,
+            monotonic: { 0 },
+            afterCycle: {},
+            onPairingIdAdvertised: { _ in },
+            onView: { view in
+                controllerBox.get()?.updateProgress(view: view, picked: rig.picked.summary())
+            },
+            picked: rig.picked,
+            isForeground: { window.isAppActive },
+            autoRuleEnabled: { rig.autoRule.get() }
+        )
+        let ledger = ContinuedTaskProcessLedger()
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            onRecordSubmitted: { ledger.record($0) },
+            onReleaseSubmitted: { ledger.remove($0) },
+            titleThrottleInterval: 0
+        )
+        controllerBox.set(controller)
+        controller.setTarget(
+            engine: engine,
+            window: window,
+            hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+            pickedState: { [picked = rig.picked] in picked.currentState() },
+            retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+            releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
+        )
+        await engine.start()
+
+        // 首项连续两次失败直接落失败终态；第二项开始时再 hold 住传输以便在首项已失败后调用 controller.request
+        rig.delivery.script.update {
+            $0.append { _ in .itemFailure("fast_fail_item_1") }
+            $0.append { _ in .itemFailure("fast_fail_item_1") }
+        }
+        rig.delivery.onStart.set { [delivery = rig.delivery] req in
+            if req.details.fileName == "secondOk.mov" {
+                delivery.hold.set(true)
+            }
+        }
+
+        // 1. 启动引擎前原子入队并捕获批次回执（此时 baselineFailed == 0）
+        let receipt = rig.picked.addBatchCapturingReceipt([
+            (fileName: "fastFail.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            (fileName: "secondOk.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        XCTAssertEqual(receipt.baselineFailed, 0)
+        XCTAssertEqual(receipt.total, 2)
+
+        // 2. 启动引擎，等待首项在 request() 之前就已失败落盘、第二项正挂在传输中
+        let rawGen = await engine.triggerCapturingCycle(.pickedAdded)
+        let cycleGen = try XCTUnwrap(rawGen)
+        await eventually("item 1 already failed before controller.request") {
+            rig.picked.summary()?.failed == 1 && rig.delivery.requests.get().count == 3
+        }
+        XCTAssertTrue(rig.picked.hasOpen())
+
+        // 3. 此时才调用 controller.request：必须沿用入队时捕获的 baselineFailed == 0
+        let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundPicked,
+            context: pickedCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: receipt.total, percent: 0),
+            cycleGeneration: cycleGen,
+            pickedBatchGeneration: receipt.batchGeneration,
+            pickedBatchReceipt: receipt
+        ))
+        let req = try XCTUnwrap(submitted.get().last)
+        let handle = FakeContinuedHandle(identifier: req.id)
+        req.launch(handle)
+
+        rig.delivery.release()
+        await eventually("fast-fail picked session completed") { handle.completions.get().count == 1 }
+        XCTAssertEqual(rig.picked.summary(), PickedBatchSummary(total: 2, delivered: 1, alreadyThere: 0, failed: 1, interrupted: false))
+        XCTAssertEqual(handle.completions.get(), [false], "入队后首项快失败绝不得被当作基线吞掉而报 success=true")
+        XCTAssertFalse(handle.titles.get().contains { $0.0 == "Backup complete" }, "存在快失败项时绝不得展示 Backup complete 100%")
+        XCTAssertEqual(ledger.count, 0)
+    }
+
+    /// #2427 R5 阻断 1b：失败的手选批次 A 即使被新批次 B 替换：
+    /// A) 活跃会话 A 结束时仍按被保留的 A 批次结果判定失败（收口后自动释放 A 的保留汇总）；
+    /// B) 尚处于 `.submitted` 或 `.submitting` 的挂起请求 A 必须按 A 批次失败语义退役并撤单，绝不跨批重绑到新批次 B。
+    func testReplacedFailedPickedBatchNeverReportsCompleteAndNeverRebindsHandoffToNewBatch() async throws {
+        struct StubPayload: PickedPayload {}
+
+        // Part A：活跃会话 A 的批次在 afterCycle 收口前被新批次 B 替换，A 仍按失败收口且不滞留旧汇总
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)_A", directory: dir, lease: window)
+            rig.autoRule.set(false)
+            window.setAppActive(true)
+            rig.foreground.set(true)
+
+            let afterCycleCalls = Locked(0)
+            let gateA = LockedAsyncGate()
+            let controllerBox = Locked<ContinuedBackupController?>(nil)
+            let engine = FlowEngine(
+                store: rig.store,
+                media: rig.source,
+                importer: rig.importer,
+                delivery: rig.delivery,
+                probe: rig.probe,
+                presence: rig.presence,
+                lease: window,
+                scheduler: rig.scheduler,
+                control: rig.control,
+                conditions: { rig.conditions.get() },
+                inScope: { rig.media.isInScope($0) },
+                pairingId: { rig.pairingId.get() },
+                logger: rig.logger,
+                clock: rig.clock.function,
+                monotonic: { 0 },
+                afterCycle: {
+                    let count = afterCycleCalls.update { $0 += 1; return $0 }
+                    if count == 1 {
+                        await gateA.enterAndWait()
+                    }
+                },
+                onPairingIdAdvertised: { _ in },
+                onView: { view in
+                    controllerBox.get()?.updateProgress(view: view, picked: rig.picked.summary())
+                },
+                picked: rig.picked,
+                isForeground: { window.isAppActive },
+                autoRuleEnabled: { rig.autoRule.get() }
+            )
+            let ledger = ContinuedTaskProcessLedger()
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                onRecordSubmitted: { ledger.record($0) },
+                onReleaseSubmitted: { ledger.remove($0) },
+                titleThrottleInterval: 0
+            )
+            controllerBox.set(controller)
+            controller.setTarget(
+                engine: engine,
+                window: window,
+                hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+                pickedState: { [picked = rig.picked] in picked.currentState() },
+                retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+                releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
+            )
+            await engine.start()
+
+            rig.delivery.hold.set(true)
+            rig.delivery.script.update {
+                $0.append { _ in .itemFailure("fail_A") }
+                $0.append { _ in .itemFailure("fail_A") }
+            }
+            let receiptA = rig.picked.addBatchCapturingReceipt([
+                (fileName: "failA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            let rawGenA = await engine.triggerCapturingCycle(.pickedAdded)
+            let genA = try XCTUnwrap(rawGenA)
+            await eventually("batch A held") { rig.delivery.requests.get().count == 1 }
+
+            let ctxA = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+            XCTAssertTrue(controller.request(
+                origin: .foregroundPicked,
+                context: ctxA,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                cycleGeneration: genA,
+                pickedBatchReceipt: receiptA
+            ))
+            let reqA = try XCTUnwrap(submitted.get().last)
+            let handleA = FakeContinuedHandle(identifier: reqA.id)
+            reqA.launch(handleA)
+            XCTAssertTrue(window.hasContinuedTask)
+
+            rig.delivery.release()
+            await gateA.waitUntilEntered()
+            XCTAssertEqual(rig.picked.summary(forBatchGeneration: receiptA.batchGeneration)?.failed, 1)
+
+            // 在会话 A 的 awaitIdle 返回前，用户入队新批次 B 顶替了当前 picked ledger
+            rig.delivery.hold.set(true)
+            let receiptB = rig.picked.addBatchCapturingReceipt([
+                (fileName: "okB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            XCTAssertNotEqual(receiptB.batchGeneration, receiptA.batchGeneration)
+            XCTAssertEqual(rig.picked.summary()?.failed, 0, "当前活跃汇总已切换为无失败的批次 B")
+            XCTAssertEqual(rig.picked.summary(forBatchGeneration: receiptA.batchGeneration)?.failed, 1, "已保留的批次 A 失败结果在会话 A 关闭前必须可读")
+
+            gateA.release()
+            await eventually("session A closed") { handleA.completions.get().count == 1 }
+            XCTAssertEqual(handleA.completions.get(), [false], "失败批次 A 被 B 替换后绝不能因读到新批或 nil 而报 success=true")
+            XCTAssertFalse(handleA.titles.get().contains { $0.0 == "Backup complete" })
+            XCTAssertNil(rig.picked.summary(forBatchGeneration: receiptA.batchGeneration), "会话 A 收口后必须释放并清理已失效批次 A 的汇总")
+            XCTAssertEqual(ledger.count, 0)
+
+            rig.picked.clearAll()
+            rig.delivery.release()
+            await engine.awaitIdle()
+        }
+
+        // Part B：挂起请求 A（无论已 .submitted 还是仍在 .submitting）在批次 A 失败并迎来新批次 B 时，绝不跨批重绑
+        for submittingBlocked in [false, true] {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)_B_\(submittingBlocked)", directory: dir, lease: window)
+            rig.autoRule.set(false)
+            window.setAppActive(true)
+            rig.foreground.set(true)
+            await rig.start()
+
+            let ledger = ContinuedTaskProcessLedger()
+            let blockFirstSubmit = Locked(submittingBlocked)
+            let submitEntered = DispatchSemaphore(value: 0)
+            let allowFirstSubmitReturn = DispatchSemaphore(value: 0)
+            let firstRequestDone = DispatchSemaphore(value: 0)
+            let firstRequestResult = Locked<Bool?>(nil)
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let cancelledIds = Locked<[String]>([])
+            let openedCount = Locked(0)
+
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    let isFirst = submitted.update { list -> Bool in
+                        let first = list.isEmpty
+                        list.append((id, onLaunch))
+                        return first
+                    }
+                    if isFirst && blockFirstSubmit.get() {
+                        submitEntered.signal()
+                        _ = allowFirstSubmitReturn.wait(timeout: .now() + 5)
+                    }
+                    return true
+                },
+                cancelIdentifier: { id in cancelledIds.update { $0.append(id) } },
+                onRecordSubmitted: { ledger.record($0) },
+                onReleaseSubmitted: { ledger.remove($0) },
+                titleThrottleInterval: 0
+            )
+            // 刻意不接 onView，覆盖「onView 尚未撤单且新批次 B 紧接着调用 request」的竞态窗口
+            controller.setTarget(
+                engine: rig.engine,
+                window: window,
+                hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+                pickedState: { [picked = rig.picked] in picked.currentState() },
+                retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+                releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
+            )
+            controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+
+            rig.delivery.hold.set(true)
+            rig.delivery.script.update {
+                $0.append { _ in .itemFailure("fail_A") }
+                $0.append { _ in .itemFailure("fail_A") }
+            }
+            let receiptA = rig.picked.addBatchCapturingReceipt([
+                (fileName: "failA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            let rawGenA = await rig.engine.triggerCapturingCycle(.pickedAdded)
+            let genA = try XCTUnwrap(rawGenA)
+            await eventually("batch A in flight") { rig.delivery.requests.get().count == 1 }
+
+            let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+            if submittingBlocked {
+                DispatchQueue.global().async {
+                    let ok = controller.request(
+                        origin: .foregroundPicked,
+                        context: pickedCtx,
+                        initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                        cycleGeneration: genA,
+                        pickedBatchReceipt: receiptA
+                    )
+                    firstRequestResult.set(ok)
+                    firstRequestDone.signal()
+                }
+                XCTAssertEqual(submitEntered.wait(timeout: .now() + 5), .success)
+            } else {
+                XCTAssertTrue(controller.request(
+                    origin: .foregroundPicked,
+                    context: pickedCtx,
+                    initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                    cycleGeneration: genA,
+                    pickedBatchReceipt: receiptA
+                ))
+            }
+            let reqA = try XCTUnwrap(submitted.get().first)
+
+            // 批次 A 失败结算后，用户立即选取新批次 B
+            rig.delivery.release()
+            await rig.engine.awaitIdle()
+
+            rig.delivery.hold.set(true)
+            let receiptB = rig.picked.addBatchCapturingReceipt([
+                (fileName: "okB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            XCTAssertNotEqual(receiptB.batchGeneration, receiptA.batchGeneration)
+            let rawGenB = await rig.engine.triggerCapturingCycle(.pickedAdded)
+            let genB = try XCTUnwrap(rawGenB)
+            await eventually("batch B in flight") { rig.delivery.requests.get().count == 3 }
+
+            XCTAssertTrue(controller.request(
+                origin: .foregroundPicked,
+                context: pickedCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                cycleGeneration: genB,
+                pickedBatchReceipt: receiptB
+            ))
+            XCTAssertEqual(submitted.get().count, 2, "新批次 B 必须获得独立请求，绝不能复用/重绑旧批次 A 的请求")
+            let reqB = try XCTUnwrap(submitted.get().last)
+            XCTAssertNotEqual(reqB.id, reqA.id)
+
+            if submittingBlocked {
+                allowFirstSubmitReturn.signal()
+                XCTAssertEqual(firstRequestDone.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(firstRequestResult.get(), false)
+            }
+            XCTAssertTrue(cancelledIds.get().contains(reqA.id), "旧请求 A 必须被退役撤销")
+
+            let openedBeforeLateA = openedCount.get()
+            let lateHandleA = FakeContinuedHandle(identifier: reqA.id)
+            reqA.launch(lateHandleA)
+            XCTAssertEqual(openedCount.get(), openedBeforeLateA)
+            XCTAssertFalse(window.hasContinuedTask)
+            XCTAssertEqual(lateHandleA.completions.get(), [false], "退役请求 A 的迟到回调绝不能按成功完成报 true")
+            XCTAssertFalse(lateHandleA.titles.get().contains { $0.0 == "Backup complete" })
+
+            // 请求 B 独立运行并在当前批次 B 成功后正常收口
+            let handleB = FakeContinuedHandle(identifier: reqB.id)
+            reqB.launch(handleB)
+            rig.delivery.release()
+            await eventually("batch B completed cleanly") { handleB.completions.get().count == 1 }
+            XCTAssertEqual(handleB.completions.get(), [true])
+            XCTAssertEqual(handleB.titles.get().last?.0, "Backup complete")
+            XCTAssertEqual(ledger.count, 0)
+        }
+    }
+
+    /// #2427 R5 阻断 2：`FlowEngine.suspendForReadOnlyEntitlement`（`:455`）因只读权限受限停下并保留手选在队时：
+    /// A) 即便仍有开放手选（`hasOpenPicked == true`），必须标为 `.entitlementBlocked` 并立即撤单、绝不开窗、绝不报 100% 完成；
+    /// B) 无 `onView` 且在延迟 `handleLaunch` 前恢复可写但未重启新轮次时，仍不得复用旧 `.entitlementBlocked` 轮次开窗或报完成；
+    /// C) 真实切后台打断（`.backgroundInterrupted`）后进入只读再触发 `handleLaunch`，必须被实时 `canWrite` 门控拒绝；
+    /// D) 活跃 `continuedTask` 运行期间触发只读受限中止时，立即以 `success: false` 收口且不报完成。
+    func testReadOnlyEntitlementIdleWithOpenPickedNeverOpensWindowOrReportsComplete() async throws {
+        struct StubPayload: PickedPayload {}
+
+        // Subcases A & B & D：read-only entitlement block during pending & active sessions
+        for mode in ["pending_with_onView", "pending_without_onView_then_restored", "active_session"] {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)_\(mode)", directory: dir, lease: window)
+            rig.autoRule.set(false)
+            window.setAppActive(true)
+            rig.foreground.set(true)
+            rig.delivery.hold.set(true)
+
+            let writeAllowed = Locked(true)
+            let controllerBox = Locked<ContinuedBackupController?>(nil)
+            let engine = FlowEngine(
+                store: rig.store,
+                media: rig.source,
+                importer: rig.importer,
+                delivery: rig.delivery,
+                probe: rig.probe,
+                presence: rig.presence,
+                lease: window,
+                scheduler: rig.scheduler,
+                control: rig.control,
+                conditions: { rig.conditions.get() },
+                inScope: { rig.media.isInScope($0) },
+                pairingId: { rig.pairingId.get() },
+                logger: rig.logger,
+                clock: rig.clock.function,
+                monotonic: { 0 },
+                afterCycle: {},
+                onPairingIdAdvertised: { _ in },
+                onView: { view in
+                    if mode != "pending_without_onView_then_restored" {
+                        controllerBox.get()?.updateProgress(view: view, picked: rig.picked.summary())
+                    }
+                },
+                picked: rig.picked,
+                isForeground: { window.isAppActive },
+                autoRuleEnabled: { rig.autoRule.get() },
+                writeAllowed: { writeAllowed.get() }
+            )
+            let ledger = ContinuedTaskProcessLedger()
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let cancelledIds = Locked<[String]>([])
+            let openedCount = Locked(0)
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                cancelIdentifier: { id in cancelledIds.update { $0.append(id) } },
+                onRecordSubmitted: { ledger.record($0) },
+                onReleaseSubmitted: { ledger.remove($0) },
+                titleThrottleInterval: 0
+            )
+            controllerBox.set(controller)
+            controller.setTarget(
+                engine: engine,
+                window: window,
+                hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+                pickedState: { [picked = rig.picked] in picked.currentState() },
+                retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+                releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) },
+                canWrite: { writeAllowed.get() }
+            )
+            controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+            await engine.start()
+
+            let receipt = rig.picked.addBatchCapturingReceipt([
+                (fileName: "picked.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            let rawGen = await engine.triggerCapturingCycle(.pickedAdded)
+            let gen = try XCTUnwrap(rawGen)
+            await eventually("picked held before read-only") { rig.delivery.requests.get().count == 1 }
+
+            let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+            XCTAssertTrue(controller.request(
+                origin: .foregroundPicked,
+                context: pickedCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                cycleGeneration: gen,
+                pickedBatchReceipt: receipt
+            ))
+            let req = try XCTUnwrap(submitted.get().last)
+
+            if mode == "active_session" {
+                let handle = FakeContinuedHandle(identifier: req.id)
+                req.launch(handle)
+                XCTAssertTrue(window.hasContinuedTask)
+
+                writeAllowed.set(false)
+                await engine.suspendForReadOnlyEntitlement()
+                XCTAssertEqual(engine.cycleSnapshot.settledReason, .entitlementBlocked)
+                await eventually("active session terminated on entitlement block") { handle.completions.get().count == 1 }
+                XCTAssertEqual(handle.completions.get(), [false])
+                XCTAssertFalse(handle.titles.get().contains { $0.0 == "Backup complete" })
+                XCTAssertFalse(window.hasContinuedTask)
+                XCTAssertEqual(ledger.count, 0)
+            } else {
+                writeAllowed.set(false)
+                await engine.suspendForReadOnlyEntitlement()
+                let snapAfterBlock = engine.cycleSnapshot
+                XCTAssertEqual(snapAfterBlock.settledReason, .entitlementBlocked)
+                XCTAssertFalse(snapAfterBlock.isActive)
+                XCTAssertTrue(rig.picked.hasOpen(), "只读中止时保留在队手选供恢复可写后重传")
+                let viewAfterBlock = await engine.view
+                XCTAssertEqual(viewAfterBlock.state, .idle)
+
+                if mode == "pending_with_onView" {
+                    XCTAssertEqual(cancelledIds.get(), [req.id], "只读受限进入 idle 时即便有开放手选也必须立即撤单")
+                    XCTAssertEqual(ledger.count, 0)
+                } else {
+                    // 模拟在延迟 handleLaunch 到达前恢复了可写资格但尚未重启新轮次：旧 .entitlementBlocked 轮次仍绝不获准接力
+                    writeAllowed.set(true)
+                }
+
+                let lateHandle = FakeContinuedHandle(identifier: req.id)
+                req.launch(lateHandle)
+                XCTAssertEqual(openedCount.get(), 0, "只读受限轮次绝不得打开 continuedTask 窗口")
+                XCTAssertFalse(window.hasContinuedTask)
+                XCTAssertEqual(lateHandle.completions.get(), [false], "只读受限轮次绝不得报 success=true")
+                XCTAssertFalse(lateHandle.titles.get().contains { $0.0 == "Backup complete" }, "只读受限绝不得误报 Backup complete 100%")
+                XCTAssertEqual(ledger.count, 0)
+            }
+            rig.delivery.release()
+        }
+
+        // Subcase C：合法切后台打断后才丧失写权限，handleLaunch 时仍必须拒绝开窗与报完成
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig("\(#function)_bg_then_readonly", directory: dir, lease: window)
+            rig.autoRule.set(false)
+            window.setAppActive(true)
+            rig.foreground.set(true)
+            rig.delivery.hold.set(true)
+
+            let writeAllowed = Locked(true)
+            let engine = FlowEngine(
+                store: rig.store,
+                media: rig.source,
+                importer: rig.importer,
+                delivery: rig.delivery,
+                probe: rig.probe,
+                presence: rig.presence,
+                lease: window,
+                scheduler: rig.scheduler,
+                control: rig.control,
+                conditions: { rig.conditions.get() },
+                inScope: { rig.media.isInScope($0) },
+                pairingId: { rig.pairingId.get() },
+                logger: rig.logger,
+                clock: rig.clock.function,
+                monotonic: { 0 },
+                afterCycle: {},
+                onPairingIdAdvertised: { _ in },
+                picked: rig.picked,
+                isForeground: { window.isAppActive },
+                autoRuleEnabled: { rig.autoRule.get() },
+                writeAllowed: { writeAllowed.get() }
+            )
+            let ledger = ContinuedTaskProcessLedger()
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let openedCount = Locked(0)
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                onRecordSubmitted: { ledger.record($0) },
+                onReleaseSubmitted: { ledger.remove($0) },
+                titleThrottleInterval: 0
+            )
+            controller.setTarget(
+                engine: engine,
+                window: window,
+                hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+                pickedState: { [picked = rig.picked] in picked.currentState() },
+                retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+                releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) },
+                canWrite: { writeAllowed.get() }
+            )
+            controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+            await engine.start()
+
+            let receipt = rig.picked.addBatchCapturingReceipt([
+                (fileName: "bgReadonly.mov", mimeType: "video/quicktime", payload: StubPayload()),
+            ])
+            let rawGen = await engine.triggerCapturingCycle(.pickedAdded)
+            let gen = try XCTUnwrap(rawGen)
+            await eventually("picked held before background") { rig.delivery.requests.get().count == 1 }
+
+            let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+            XCTAssertTrue(controller.request(
+                origin: .foregroundPicked,
+                context: pickedCtx,
+                initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+                cycleGeneration: gen,
+                pickedBatchReceipt: receipt
+            ))
+            let req = try XCTUnwrap(submitted.get().last)
+
+            window.setAppActive(false)
+            rig.foreground.set(false)
+            await engine.onAppBackground()
+            XCTAssertEqual(engine.cycleSnapshot.settledReason, .backgroundInterrupted)
+
+            writeAllowed.set(false)
+            let lateHandle = FakeContinuedHandle(identifier: req.id)
+            req.launch(lateHandle)
+            XCTAssertEqual(openedCount.get(), 0)
+            XCTAssertFalse(window.hasContinuedTask)
+            XCTAssertEqual(lateHandle.completions.get(), [false])
+            XCTAssertFalse(lateHandle.titles.get().contains { $0.0 == "Backup complete" })
+            XCTAssertEqual(ledger.count, 0)
+            rig.delivery.release()
         }
     }
 }

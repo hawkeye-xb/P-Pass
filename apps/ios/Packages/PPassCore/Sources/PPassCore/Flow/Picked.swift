@@ -68,16 +68,51 @@ public struct PickedBatchSummary: Codable, Equatable, Sendable {
     public var notReached: Int { total - delivered - alreadyThere }
 }
 
+/// 手选入队时原子捕获的批次回执（含入队前既有失败基线，防首项快失败在请求提交前被吞掉）。
+public struct PickedBatchReceipt: Equatable, Sendable {
+    public let batchGeneration: UInt64
+    public let added: Int
+    public let total: Int
+    public let baselineFailed: Int
+
+    public init(batchGeneration: UInt64, added: Int, total: Int, baselineFailed: Int = 0) {
+        self.batchGeneration = batchGeneration
+        self.added = added
+        self.total = total
+        self.baselineFailed = max(0, baselineFailed)
+    }
+}
+
 /// 手选队列的原子化快照，绑定批次代次以隔离新旧手选批次。
 public struct PickedQueueState: Equatable, Sendable {
     public let batchGeneration: UInt64
     public let hasOpen: Bool
     public let summary: PickedBatchSummary?
+    public let batchSummaries: [UInt64: PickedBatchSummary]
 
-    public init(batchGeneration: UInt64 = 0, hasOpen: Bool = false, summary: PickedBatchSummary? = nil) {
+    public init(
+        batchGeneration: UInt64 = 0,
+        hasOpen: Bool = false,
+        summary: PickedBatchSummary? = nil,
+        batchSummaries: [UInt64: PickedBatchSummary]? = nil
+    ) {
         self.batchGeneration = batchGeneration
         self.hasOpen = hasOpen
         self.summary = summary
+        if let batchSummaries {
+            self.batchSummaries = batchSummaries
+        } else if let summary, batchGeneration > 0 {
+            self.batchSummaries = [batchGeneration: summary]
+        } else {
+            self.batchSummaries = [:]
+        }
+    }
+
+    public func summary(forBatchGeneration generation: UInt64) -> PickedBatchSummary? {
+        if generation == batchGeneration {
+            return batchSummaries[generation] ?? summary
+        }
+        return batchSummaries[generation]
     }
 }
 
@@ -112,6 +147,10 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     private var ledger: Ledger
     private var entries: [Entry] = []
     private var batchGeneration: UInt64 = 0
+    private var batchSummaries: [UInt64: PickedBatchSummary] = [:]
+    private var batchSummaryOrder: [UInt64] = []
+    private var retainedBatchCounts: [UInt64: Int] = [:]
+    private static let maxUnretainedBatchSummaries = 16
     private var changed: (@Sendable () -> Void)?
 
     public init(directory: URL, logger: CoreLogger = NoopLogger()) {
@@ -143,6 +182,15 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     public func addBatchCapturingGeneration(
         _ payloads: [(fileName: String, mimeType: String, payload: PickedPayload)]
     ) -> (added: Int, batchGeneration: UInt64) {
+        let receipt = addBatchCapturingReceipt(payloads)
+        return (receipt.added, receipt.batchGeneration)
+    }
+
+    /// 添加手选批次并原子捕获批次代次与入队前失败基线，确保首项快失败不会被后续基线吞掉。
+    @discardableResult
+    public func addBatchCapturingReceipt(
+        _ payloads: [(fileName: String, mimeType: String, payload: PickedPayload)]
+    ) -> PickedBatchReceipt {
         let unlimited = payloads.allSatisfy {
             guard let file = $0.payload as? PickedFilePayload else { return false }
             return file.selectionLimit == nil
@@ -150,11 +198,17 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         let taken = unlimited ? payloads : Array(payloads.prefix(Self.maxPick))
         lock.lock()
         guard !taken.isEmpty else {
-            let currentGen = batchGeneration
+            let receipt = PickedBatchReceipt(
+                batchGeneration: batchGeneration,
+                added: 0,
+                total: ledger.batch?.total ?? 0,
+                baselineFailed: ledger.batch?.failed ?? 0
+            )
             lock.unlock()
-            return (0, currentGen)
+            return receipt
         }
         let appending = entries.contains { $0.state == .open || $0.state == .transferring }
+        let baselineFailed = appending ? (ledger.batch?.failed ?? 0) : 0
         if !appending {
             entries = []
             batchGeneration &+= 1
@@ -166,24 +220,71 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
             ledger.nextId += 1
             entries.append(Entry(item: PickedItem(id: id, fileName: p.fileName, mimeType: p.mimeType, payload: p.payload), state: .open))
         }
+        let updatedBatch: PickedBatchSummary
         if appending, var batch = ledger.batch {
             batch.total += taken.count
             batch.interrupted = false
             ledger.batch = batch
+            updatedBatch = batch
         } else {
-            ledger.batch = PickedBatchSummary(total: taken.count, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false)
+            let fresh = PickedBatchSummary(total: taken.count, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false)
+            ledger.batch = fresh
+            updatedBatch = fresh
         }
+        recordBatchSummaryLocked(updatedBatch, for: assignedGeneration)
         persistLocked()
         let notify = changed
         lock.unlock()
         notify?()
-        return (taken.count, assignedGeneration)
+        return PickedBatchReceipt(
+            batchGeneration: assignedGeneration,
+            added: taken.count,
+            total: updatedBatch.total,
+            baselineFailed: baselineFailed
+        )
     }
 
     public func currentState() -> PickedQueueState {
         lock.lock(); defer { lock.unlock() }
         let open = entries.contains { $0.state == .open || $0.state == .transferring }
-        return PickedQueueState(batchGeneration: batchGeneration, hasOpen: open, summary: ledger.batch)
+        return PickedQueueState(
+            batchGeneration: batchGeneration,
+            hasOpen: open,
+            summary: ledger.batch,
+            batchSummaries: batchSummaries
+        )
+    }
+
+    public func retainBatchResult(_ generation: UInt64) {
+        guard generation > 0 else { return }
+        lock.lock()
+        retainedBatchCounts[generation, default: 0] += 1
+        lock.unlock()
+    }
+
+    public func releaseBatchResult(_ generation: UInt64) {
+        guard generation > 0 else { return }
+        lock.lock()
+        if let count = retainedBatchCounts[generation] {
+            if count <= 1 {
+                retainedBatchCounts.removeValue(forKey: generation)
+                if generation != batchGeneration {
+                    batchSummaries.removeValue(forKey: generation)
+                    batchSummaryOrder.removeAll { $0 == generation }
+                }
+            } else {
+                retainedBatchCounts[generation] = count - 1
+            }
+        }
+        lock.unlock()
+    }
+
+    public func summary(forBatchGeneration generation: UInt64) -> PickedBatchSummary? {
+        lock.lock(); defer { lock.unlock() }
+        if generation == batchGeneration {
+            return batchSummaries[generation] ?? ledger.batch
+        }
+        return batchSummaries[generation]
     }
 
     public func summary() -> PickedBatchSummary? {
@@ -214,6 +315,7 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
             case .open, .transferring: break
             }
             ledger.batch = batch
+            recordBatchSummaryLocked(batch, for: batchGeneration)
             if state != .transferring && state != .open { persistLocked() }
         }
         let notify = changed
@@ -228,10 +330,38 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         ledger.batch = nil
         batchGeneration &+= 1
         if batchGeneration == 0 { batchGeneration = 1 }
+        pruneBatchSummariesLocked()
         persistLocked()
         let notify = changed
         lock.unlock()
         notify?()
+    }
+
+    private func recordBatchSummaryLocked(_ summary: PickedBatchSummary, for generation: UInt64) {
+        guard generation > 0 else { return }
+        batchSummaries[generation] = summary
+        if !batchSummaryOrder.contains(generation) {
+            batchSummaryOrder.append(generation)
+        }
+        pruneBatchSummariesLocked()
+    }
+
+    private func pruneBatchSummariesLocked() {
+        var unretainedCount = batchSummaryOrder.count {
+            $0 != batchGeneration && (retainedBatchCounts[$0] ?? 0) == 0
+        }
+        guard unretainedCount > Self.maxUnretainedBatchSummaries else { return }
+        var idx = 0
+        while unretainedCount > Self.maxUnretainedBatchSummaries, idx < batchSummaryOrder.count {
+            let gen = batchSummaryOrder[idx]
+            if gen != batchGeneration && (retainedBatchCounts[gen] ?? 0) == 0 {
+                batchSummaryOrder.remove(at: idx)
+                batchSummaries.removeValue(forKey: gen)
+                unretainedCount -= 1
+            } else {
+                idx += 1
+            }
+        }
     }
 
     private func persistLocked() {

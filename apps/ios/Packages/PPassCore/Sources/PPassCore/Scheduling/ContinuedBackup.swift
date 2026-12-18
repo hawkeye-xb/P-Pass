@@ -59,18 +59,24 @@ public enum ContinuedBackupPolicy {
     }
 
     /// 引擎结束或进入等待态时判定持续后台任务的收口语义：
-    /// - `.idle`：若本次追踪的手选批次存在新增失败项（`picked.failed > baselinePickedFailed`）必须按 `.failed(nil)` 报失败，严禁虚报 100% 完成；否则正常传完（`success: true`）；
+    /// - 只读/无写权限受限（`!canWrite` / `.entitlementBlocked`）或断连（`.disconnected`）：严禁报 `.completed`，统一按 `.failed(nil)` 收口；
+    /// - `.idle`：若本次追踪的手选批次存在新增失败项（`picked.failed > baselinePickedFailed`）或仍有未结项（`picked.open > 0`），必须按 `.failed(nil)` 报失败，严禁虚报 100% 完成；否则正常传完（`success: true`）；
     /// - `.paused`：用户主动暂停，干净收口不亮红叹号（`success: true`）；
     /// - `.waiting`：仅 `.wifi` / `.battery` / `.disabled` 等非故障策略条件等待干净收口（`success: true`）；
     ///   其余（含 `.desktopUnreachable`、`.originalUnavailable`、`.executionBlocked` 与存储/协议错误）如实报 `false`。
     public static func outcome(
         for view: EngineView,
         trackedPicked: PickedBatchSummary? = nil,
-        baselinePickedFailed: Int = 0
+        baselinePickedFailed: Int = 0,
+        settleReason: FlowEngine.CycleSettleReason = .none,
+        canWrite: Bool = true
     ) -> ContinuedBackupOutcome {
+        if !canWrite || settleReason == .entitlementBlocked || settleReason == .disconnected {
+            return .failed(nil)
+        }
         switch view.state {
         case .idle:
-            if let picked = trackedPicked, picked.failed > baselinePickedFailed {
+            if let picked = trackedPicked, picked.failed > baselinePickedFailed || picked.open > 0 {
                 return .failed(nil)
             }
             return .completed
@@ -95,30 +101,46 @@ public enum ContinuedBackupPolicy {
     }
 
     /// 当持续任务请求尚处于未启动的 `pending` 阶段时，判断是否应立即撤销。
-    /// - `.idle` 且无手选待传、`paused`、除 `.executionBlocked` 外的 `.waiting`：立即撤销（若本次手选存在失败项则返回 `.failed(nil)`）；
-    /// - `.idle` 且仍有手选待传（切后台瞬间被 `onAppBackground` 暂时打断等待 `handleLaunch` 接力）或 `.waiting(.executionBlocked)`：保留等待接力。
+    /// - 只读受限（`!canWrite` / `.entitlementBlocked`）：立即撤单并记为 `.failed(nil)`，严禁借手选未传完继续接力；
+    /// - `.idle` 且无合法手选接力、`paused`、除 `.executionBlocked` 外的 `.waiting`：立即撤销（若本次手选存在失败/未结项则返回 `.failed(nil)`）；
+    /// - `.idle` 且明确允许手选接力（`hasOpenPicked && allowsPickedBackgroundHandoff`）或 `.waiting(.executionBlocked)`：保留等待接力。
     public static func shouldCancelPending(
         view: EngineView,
         hasOpenPicked: Bool,
         trackedPicked: PickedBatchSummary? = nil,
-        baselinePickedFailed: Int = 0
+        baselinePickedFailed: Int = 0,
+        settleReason: FlowEngine.CycleSettleReason = .none,
+        canWrite: Bool = true,
+        allowsPickedBackgroundHandoff: Bool = true
     ) -> ContinuedBackupOutcome? {
+        if !canWrite || settleReason == .entitlementBlocked {
+            return .failed(nil)
+        }
         switch view.state {
         case .running:
             return nil
         case .idle:
-            if hasOpenPicked { return nil }
-            if let picked = trackedPicked, picked.failed > baselinePickedFailed {
-                return .failed(nil)
-            }
-            return .completed
+            if hasOpenPicked && allowsPickedBackgroundHandoff { return nil }
+            return outcome(
+                for: view,
+                trackedPicked: trackedPicked,
+                baselinePickedFailed: baselinePickedFailed,
+                settleReason: settleReason,
+                canWrite: canWrite
+            )
         case .paused:
             return .pausedByUser
         case .waiting:
             if view.waitReason == .executionBlocked {
                 return nil
             }
-            return outcome(for: view, trackedPicked: trackedPicked, baselinePickedFailed: baselinePickedFailed)
+            return outcome(
+                for: view,
+                trackedPicked: trackedPicked,
+                baselinePickedFailed: baselinePickedFailed,
+                settleReason: settleReason,
+                canWrite: canWrite
+            )
         }
     }
 }

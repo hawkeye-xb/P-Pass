@@ -58,16 +58,35 @@ public actor FlowEngine {
     /// 每次 order / 意图写入后 +1：UI 投影据此重读账目。
     public private(set) var revision: Int64 = 0
 
+    /// 引擎当前轮次（cycle）的结算原因：与 `generation` / `settledGeneration` 同锁绑定，
+    /// 供持续后台任务准确区分切后台打断、只读受限中止、用户暂停与正常完成。
+    public enum CycleSettleReason: Equatable, Sendable {
+        case none
+        case completed
+        case backgroundInterrupted
+        case entitlementBlocked
+        case userPaused
+        case disconnected
+        case waiting(WaitReason)
+    }
+
     /// 单调递增的引擎轮次状态快照：供持续后台任务准入与撤单原子校验当前轮次是否已提前终态收口。
     public struct CycleSnapshot: Equatable, Sendable {
         public let generation: UInt64
         public let settledGeneration: UInt64
         public let isActive: Bool
+        public let settledReason: CycleSettleReason
 
-        public init(generation: UInt64 = 0, settledGeneration: UInt64 = 0, isActive: Bool = false) {
+        public init(
+            generation: UInt64 = 0,
+            settledGeneration: UInt64 = 0,
+            isActive: Bool = false,
+            settledReason: CycleSettleReason = .none
+        ) {
             self.generation = generation
             self.settledGeneration = settledGeneration
             self.isActive = isActive
+            self.settledReason = settledReason
         }
     }
 
@@ -75,11 +94,18 @@ public actor FlowEngine {
         private let lock = NSLock()
         private var generation: UInt64 = 0
         private var settledGeneration: UInt64 = 0
+        private var settledReason: CycleSettleReason = .none
+        private var explicitCancelReason: CycleSettleReason?
         private var isActive = false
 
         func snapshot() -> CycleSnapshot {
             lock.lock(); defer { lock.unlock() }
-            return CycleSnapshot(generation: generation, settledGeneration: settledGeneration, isActive: isActive)
+            return CycleSnapshot(
+                generation: generation,
+                settledGeneration: settledGeneration,
+                isActive: isActive,
+                settledReason: settledReason
+            )
         }
 
         var currentGeneration: UInt64 {
@@ -89,6 +115,7 @@ public actor FlowEngine {
 
         func beginCycle() -> UInt64 {
             lock.lock(); defer { lock.unlock() }
+            explicitCancelReason = nil
             generation &+= 1
             isActive = true
             return generation
@@ -101,17 +128,59 @@ public actor FlowEngine {
             return generation
         }
 
-        func markSettled(upTo gen: UInt64) {
+        func beginCancel(reason: CycleSettleReason) {
             lock.lock(); defer { lock.unlock() }
-            if gen > settledGeneration {
-                settledGeneration = gen
+            explicitCancelReason = reason
+            settledReason = reason
+            if generation > settledGeneration {
+                settledGeneration = generation
             }
         }
 
-        func markSettledCurrent() {
+        func setExplicitCancelReason(_ reason: CycleSettleReason) {
+            lock.lock(); defer { lock.unlock() }
+            explicitCancelReason = reason
+        }
+
+        func markSettled(upTo gen: UInt64, reason: CycleSettleReason) {
+            lock.lock(); defer { lock.unlock() }
+            if gen > settledGeneration {
+                settledGeneration = gen
+                settledReason = reason
+            } else if gen == settledGeneration && settledReason == .none {
+                settledReason = reason
+            }
+        }
+
+        func markSettledCurrent(reason: CycleSettleReason, forceOverwrite: Bool = false) {
             lock.lock(); defer { lock.unlock() }
             if generation > settledGeneration {
                 settledGeneration = generation
+                settledReason = reason
+            } else if forceOverwrite || settledReason == .none {
+                settledReason = reason
+            }
+        }
+
+        func markSettledFromCancellation(upTo gen: UInt64) {
+            lock.lock(); defer { lock.unlock() }
+            let reason = explicitCancelReason ?? .completed
+            if gen > settledGeneration {
+                settledGeneration = gen
+                settledReason = reason
+            } else if settledReason == .none || explicitCancelReason != nil {
+                settledReason = reason
+            }
+        }
+
+        func markSettledCurrentFromCancellation() {
+            lock.lock(); defer { lock.unlock() }
+            let reason = explicitCancelReason ?? .completed
+            if generation > settledGeneration {
+                settledGeneration = generation
+                settledReason = reason
+            } else if settledReason == .none || explicitCancelReason != nil {
+                settledReason = reason
             }
         }
 
@@ -120,7 +189,11 @@ public actor FlowEngine {
             isActive = false
             if generation > settledGeneration {
                 settledGeneration = generation
+                settledReason = explicitCancelReason ?? .completed
+            } else if settledReason == .none {
+                settledReason = explicitCancelReason ?? .completed
             }
+            explicitCancelReason = nil
         }
     }
 
@@ -129,6 +202,8 @@ public actor FlowEngine {
 
     /// 线程安全的当前轮次代次与终态快照（叶锁，不与引擎 actor 互锁）。
     nonisolated public var cycleSnapshot: CycleSnapshot { cycleBox.snapshot() }
+    /// 当前是否具备可写执行资格（供持续后台任务原子门控，不与引擎 actor 互锁）。
+    nonisolated public var isWriteAllowed: Bool { writeAllowed() }
 
     private var cycleTask: Task<Void, Never>?
     private var cycleActive = false
@@ -425,7 +500,7 @@ public actor FlowEngine {
         }
         // 先记下被打断的轮次以便挂入暂停决策审计。
         let interrupted = (try? store.openRoundId()) ?? nil
-        cycleBox.markSettledCurrent()
+        cycleBox.beginCancel(reason: .userPaused)
         setPausedFlag(true)
         pendingTriggers.removeAll()
         pendingStopReason = nil
@@ -438,7 +513,7 @@ public actor FlowEngine {
 
     /// 断开：停掉当前这一轮并清空待触发，回到空闲。不动暂停意图（flowControl 在断开清单里是 keep）。
     public func stopForDisconnect() async {
-        cycleBox.markSettledCurrent()
+        cycleBox.beginCancel(reason: .disconnected)
         pendingTriggers.removeAll()
         pendingStopReason = nil
         await cancelAndJoinCycle()
@@ -453,6 +528,7 @@ public actor FlowEngine {
     /// 试用到期 / 账本只读时中止当前轮次并抑制后台唤醒，但绝不改写用户的自动备份、暂停偏好或 `hasBacklog` 磁盘事实；
     /// 若暂停 join 期间已恢复可写（如用户激活 7 天宽限）且收到新触发，立即续起新循环避免触发遗留在空转队列。
     public func suspendForReadOnlyEntitlement() async {
+        cycleBox.beginCancel(reason: .entitlementBlocked)
         pendingTriggers.removeAll()
         pendingStopReason = nil
         await cancelAndJoinCycle()
@@ -469,6 +545,7 @@ public actor FlowEngine {
             }
         } else {
             pendingTriggers.removeAll()
+            cycleBox.markSettledCurrent(reason: .entitlementBlocked, forceOverwrite: true)
         }
         publish()
         bump()
@@ -515,6 +592,7 @@ public actor FlowEngine {
         }
         pendingTriggers.removeAll()
         pendingStopReason = nil
+        cycleBox.beginCancel(reason: .completed)
         await cancelAndJoinCycle()
         let boundary = Set(snapshot.targets.map { MediaOrder.key($0.mediaId) })
         let inFlight = try store.currentInStates([.transferring]).filter { boundary.contains(MediaOrder.key($0.mediaId)) }
@@ -629,6 +707,7 @@ public actor FlowEngine {
             return
         }
         pendingStopReason = reason
+        cycleBox.setExplicitCancelReason(.waiting(reason))
         await cancelAndJoinCycle()
         if let remaining = pendingStopReason {
             pendingStopReason = nil
@@ -670,7 +749,7 @@ public actor FlowEngine {
         waitReason = reason
         paused = control.paused()
         status = LoopStatus(phase: .idle, waitReason: reason)
-        cycleBox.markSettled(upTo: activeRunGeneration)
+        cycleBox.markSettled(upTo: activeRunGeneration, reason: .waiting(reason))
         publish()
         registerWake(reason)
     }
@@ -684,8 +763,18 @@ public actor FlowEngine {
             control.setWaitReason(nil)
             waitReason = nil
             paused = control.paused()
+            let reason: CycleSettleReason
+            if !writeAllowed() {
+                reason = .entitlementBlocked
+            } else if paused {
+                reason = .userPaused
+            } else if !isForeground() && !lease.allowsPickedInBackground && picked?.hasOpen() == true {
+                reason = .backgroundInterrupted
+            } else {
+                reason = .completed
+            }
             status = LoopStatus(phase: .idle)
-            cycleBox.markSettled(upTo: activeRunGeneration)
+            cycleBox.markSettled(upTo: activeRunGeneration, reason: reason)
             publish()
         }
     }
@@ -701,11 +790,11 @@ public actor FlowEngine {
                 do {
                     try await runCycle(reasons)
                 } catch is CancellationError {
-                    cycleBox.markSettled(upTo: activeRunGeneration)
+                    cycleBox.markSettledFromCancellation(upTo: activeRunGeneration)
                     break
                 } catch {
                     if Task.isCancelled {
-                        cycleBox.markSettled(upTo: activeRunGeneration)
+                        cycleBox.markSettledFromCancellation(upTo: activeRunGeneration)
                         break
                     }
                     // 一轮失败（例如本地数据库写入抛错）不能让引擎死掉：进「等待中」（原因可见）并按退避登记唤醒。
@@ -715,9 +804,10 @@ public actor FlowEngine {
             }
             if status.phase != .idle && pendingStopReason == nil {
                 if Task.isCancelled {
-                    cycleBox.markSettledCurrent()
+                    cycleBox.markSettledCurrentFromCancellation()
                 } else {
-                    cycleBox.markSettled(upTo: activeRunGeneration)
+                    let idleReason: CycleSettleReason = !writeAllowed() ? .entitlementBlocked : .completed
+                    cycleBox.markSettled(upTo: activeRunGeneration, reason: idleReason)
                 }
                 setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason))
             }
@@ -727,7 +817,7 @@ public actor FlowEngine {
             log("triggers \(pendingTriggers.map(\.rawValue)) arrived while the cycle was finishing; running again")
         }
         if let stopReason = pendingStopReason {
-            cycleBox.markSettledCurrent()
+            cycleBox.markSettledCurrent(reason: .waiting(stopReason), forceOverwrite: true)
             pendingStopReason = nil
             enterWait(stopReason)
         }
@@ -850,7 +940,7 @@ public actor FlowEngine {
             throw error
         }
         if !control.paused() { settle(exit) } else {
-            cycleBox.markSettled(upTo: activeRunGeneration)
+            cycleBox.markSettled(upTo: activeRunGeneration, reason: .userPaused)
             setStatus(LoopStatus(phase: .idle))
         }
         if exit == nil && !control.paused() && pendingStopReason == nil { recovered("round finished") }
@@ -882,9 +972,17 @@ public actor FlowEngine {
             return
         }
         log("app left the foreground while a picked photo was in flight: stopping the loop; it resumes on the next foreground")
+        let reason: CycleSettleReason = writeAllowed() ? .backgroundInterrupted : .entitlementBlocked
+        cycleBox.beginCancel(reason: reason)
         pendingTriggers.removeAll()
         pendingStopReason = nil
         await cancelAndJoinCycle()
+        if (lease.allowsPickedInBackground || isForeground()), !pendingTriggers.isEmpty, !cycleActive, !control.paused(), writeAllowed() {
+            log("foreground or continued task arrived while stopping picked round; starting \(pendingTriggers.map(\.rawValue))")
+            startCycle()
+            bump()
+            return
+        }
         setStatus(LoopStatus(phase: .idle))
         bump()
     }
