@@ -519,6 +519,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let window: ExecutionWindow
         let hasOpenPicked: @Sendable () -> Bool
         let readPickedState: @Sendable () -> PickedQueueState
+        let withLockedPickedState: @Sendable ((PickedQueueState) -> Void) -> Void
         let retainPickedBatch: @Sendable (UInt64) -> Void
         let releasePickedBatch: @Sendable (UInt64) -> Void
         let canWrite: @Sendable () -> Bool
@@ -584,6 +585,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private let onRecordSubmitted: @Sendable (String) -> Void
     private let onReleaseSubmitted: @Sendable (String) -> Void
     private let onBeforeOpenWindow: @Sendable () -> Void
+    private let onAfterOpenBoundaryValidation: @Sendable () -> Void
     private let onBeforeExpireTask: @Sendable () -> Void
     private let onAfterExpireTask: @Sendable () -> Void
     private let titleThrottleInterval: TimeInterval
@@ -641,6 +643,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         onRecordSubmitted: @escaping @Sendable (String) -> Void = { _ in },
         onReleaseSubmitted: @escaping @Sendable (String) -> Void = { _ in },
         onBeforeOpenWindow: @escaping @Sendable () -> Void = {},
+        onAfterOpenBoundaryValidation: @escaping @Sendable () -> Void = {},
         onBeforeExpireTask: @escaping @Sendable () -> Void = {},
         onAfterExpireTask: @escaping @Sendable () -> Void = {},
         titleThrottleInterval: TimeInterval = ContinuedBackupProgressTracker.defaultTitleThrottleInterval
@@ -654,6 +657,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         self.onRecordSubmitted = onRecordSubmitted
         self.onReleaseSubmitted = onReleaseSubmitted
         self.onBeforeOpenWindow = onBeforeOpenWindow
+        self.onAfterOpenBoundaryValidation = onAfterOpenBoundaryValidation
         self.onBeforeExpireTask = onBeforeExpireTask
         self.onAfterExpireTask = onAfterExpireTask
         self.titleThrottleInterval = titleThrottleInterval
@@ -665,6 +669,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         window: ExecutionWindow,
         hasOpenPicked: @escaping @Sendable () -> Bool = { false },
         pickedState: (@Sendable () -> PickedQueueState)? = nil,
+        withLockedPickedState: (@Sendable ((PickedQueueState) -> Void) -> Void)? = nil,
         retainPickedBatch: (@Sendable (UInt64) -> Void)? = nil,
         releasePickedBatch: (@Sendable (UInt64) -> Void)? = nil,
         canWrite: (@Sendable () -> Bool)? = nil
@@ -679,6 +684,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 window: window,
                 hasOpenPicked: { pickedState().hasOpen },
                 readPickedState: pickedState,
+                withLockedPickedState: withLockedPickedState ?? { body in body(pickedState()) },
                 retainPickedBatch: effectiveRetain,
                 releasePickedBatch: effectiveRelease,
                 canWrite: effectiveCanWrite,
@@ -690,6 +696,9 @@ public final class ContinuedBackupController: @unchecked Sendable {
                 window: window,
                 hasOpenPicked: hasOpenPicked,
                 readPickedState: { PickedQueueState(batchGeneration: 0, hasOpen: hasOpenPicked(), summary: nil) },
+                withLockedPickedState: withLockedPickedState ?? { body in
+                    body(PickedQueueState(batchGeneration: 0, hasOpen: hasOpenPicked(), summary: nil))
+                },
                 retainPickedBatch: effectiveRetain,
                 releasePickedBatch: effectiveRelease,
                 canWrite: effectiveCanWrite,
@@ -1732,10 +1741,11 @@ public final class ContinuedBackupController: @unchecked Sendable {
             trackedPickedBatchGeneration: p.trackedPickedBatchGeneration,
             baselinePickedFailed: p.baselinePickedFailed
         )
-        // 先挂在 launching 下直到 beforeOpen 回来并在单一锁事务中复验原批次 + 写资格 + 开窗 + 公布 active。
+        // 先挂在 launching 下直到 beforeOpen 回来并在 PickedQueue.lock + Controller.lock 同一线性化临界区内复验原批次 + 写资格 + 开窗 + 公布 active。
         launching[handle.identifier] = session
         let notifyOpened = onWindowOpened
         let beforeOpen = onBeforeOpenWindow
+        let afterOpenValidation = onAfterOpenBoundaryValidation
         let beforeExpire = onBeforeExpireTask
         let afterExpire = onAfterExpireTask
         lock.unlock()
@@ -1748,8 +1758,10 @@ public final class ContinuedBackupController: @unchecked Sendable {
             case deniedReadOnly
             case rejected(PendingCancelDisposition, String)
         }
-        enum OpenBoundaryRejectKind {
-            case readOnly
+        enum LockedOpenResult {
+            case opened(EngineView?, PickedBatchSummary?)
+            case alreadyClosed
+            case deniedReadOnly
             case stale(FlowEngine.CycleSnapshot, PickedQueueState)
         }
 
@@ -1785,18 +1797,13 @@ public final class ContinuedBackupController: @unchecked Sendable {
             releaseTrackedBatchLocked(identifier: handle.identifier)
             decision = .rejected(disposition, "active=\(active?.identifier ?? "unknown")")
         } else {
-            var rejectKind: OpenBoundaryRejectKind?
-            var acceptedPickedState: PickedQueueState?
-            let openResult = completion.openWindowIfActive(canWrite: {
-                guard t.canWrite() else {
-                    rejectKind = .readOnly
-                    return false
-                }
+            // 严禁在 withLockedPickedState 回调内调用 releaseTrackedBatchLocked（避免 PickedQueue.lock 非重入互锁）。
+            var lockedResult: LockedOpenResult = .alreadyClosed
+            t.withLockedPickedState { currentPicked in
                 let liveCycle = t.engine.cycleSnapshot
                 if liveCycle.settledGeneration > settledCycleGeneration {
                     settledCycleGeneration = liveCycle.settledGeneration
                 }
-                let currentPicked = t.readPickedState()
                 guard isPendingStillValidLocked(
                     p,
                     engineCycle: liveCycle,
@@ -1804,53 +1811,58 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     hasRealPickedState: t.hasRealPickedState,
                     canWrite: true
                 ) else {
-                    rejectKind = .stale(liveCycle, currentPicked)
-                    return false
+                    lockedResult = .stale(liveCycle, currentPicked)
+                    return
                 }
-                acceptedPickedState = currentPicked
-                return true
-            })
-            switch openResult {
-            case .opened:
-                launching.removeValue(forKey: handle.identifier)
-                active = session
-                let effectivePickedState = acceptedPickedState ?? livePickedState
-                let snapshotView = latestView
-                let snapshotPicked = relevantPickedSummaryLocked(
-                    trackedBatchGeneration: p.trackedPickedBatchGeneration,
-                    pickedState: effectivePickedState,
-                    fallbackPicked: latestPicked,
-                    hasRealPickedState: t.hasRealPickedState
-                )
-                decision = .opened(snapshotView, snapshotPicked)
-            case .alreadyClosed:
-                launching.removeValue(forKey: handle.identifier)
-                decision = .alreadyClosed
-            case .deniedReadOnly:
-                launching.removeValue(forKey: handle.identifier)
-                if case let .stale(staleCycle, stalePicked) = rejectKind {
-                    let relevantPicked = relevantPickedSummaryLocked(
+                afterOpenValidation()
+                switch completion.openWindowIfActive(canWrite: t.canWrite) {
+                case .opened:
+                    launching.removeValue(forKey: handle.identifier)
+                    active = session
+                    let snapshotView = latestView
+                    let snapshotPicked = relevantPickedSummaryLocked(
                         trackedBatchGeneration: p.trackedPickedBatchGeneration,
-                        pickedState: stalePicked,
+                        pickedState: currentPicked,
                         fallbackPicked: latestPicked,
                         hasRealPickedState: t.hasRealPickedState
                     )
-                    let outcome = settledOutcomeLocked(
-                        pending: p,
-                        relevantPicked: relevantPicked,
-                        engineCycle: staleCycle,
-                        canWrite: true
-                    )
-                    let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
-                    if case .submitting = p.state {
-                        recordCancelledBeforeSubmitReturnLocked(handle.identifier)
-                    }
-                    releaseTrackedBatchLocked(identifier: handle.identifier)
-                    decision = .rejected(disposition, "pendingGen=\(p.cycleGeneration.map(String.init) ?? "none") engineGen=\(staleCycle.generation) settled=\(staleCycle.settledGeneration) reason=\(staleCycle.settledReason) pickedBatch=\(stalePicked.batchGeneration)")
-                } else {
-                    releaseTrackedBatchLocked(identifier: handle.identifier)
-                    decision = .deniedReadOnly
+                    lockedResult = .opened(snapshotView, snapshotPicked)
+                case .alreadyClosed:
+                    launching.removeValue(forKey: handle.identifier)
+                    lockedResult = .alreadyClosed
+                case .deniedReadOnly:
+                    launching.removeValue(forKey: handle.identifier)
+                    lockedResult = .deniedReadOnly
                 }
+            }
+            switch lockedResult {
+            case .opened(let view, let pickedSummary):
+                decision = .opened(view, pickedSummary)
+            case .alreadyClosed:
+                decision = .alreadyClosed
+            case .deniedReadOnly:
+                releaseTrackedBatchLocked(identifier: handle.identifier)
+                decision = .deniedReadOnly
+            case .stale(let staleCycle, let stalePicked):
+                launching.removeValue(forKey: handle.identifier)
+                let relevantPicked = relevantPickedSummaryLocked(
+                    trackedBatchGeneration: p.trackedPickedBatchGeneration,
+                    pickedState: stalePicked,
+                    fallbackPicked: latestPicked,
+                    hasRealPickedState: t.hasRealPickedState
+                )
+                let outcome = settledOutcomeLocked(
+                    pending: p,
+                    relevantPicked: relevantPicked,
+                    engineCycle: staleCycle,
+                    canWrite: true
+                )
+                let disposition = makeDispositionLocked(for: outcome, pending: p, relevantPicked: relevantPicked)
+                if case .submitting = p.state {
+                    recordCancelledBeforeSubmitReturnLocked(handle.identifier)
+                }
+                releaseTrackedBatchLocked(identifier: handle.identifier)
+                decision = .rejected(disposition, "pendingGen=\(p.cycleGeneration.map(String.init) ?? "none") engineGen=\(staleCycle.generation) settled=\(staleCycle.settledGeneration) reason=\(staleCycle.settledReason) pickedBatch=\(stalePicked.batchGeneration)")
             }
         }
         lock.unlock()

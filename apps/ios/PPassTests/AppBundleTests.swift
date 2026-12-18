@@ -477,6 +477,7 @@ final class AppBundleTests: XCTestCase {
             window: window,
             hasOpenPicked: { picked.hasOpen() },
             pickedState: { picked.currentState() },
+            withLockedPickedState: { picked.withLockedState($0) },
             retainPickedBatch: { picked.retainBatchResult($0) },
             releasePickedBatch: { picked.releaseBatchResult($0) },
             canWrite: { entitlementAccess.canWriteAndCleanup }

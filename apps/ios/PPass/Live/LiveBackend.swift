@@ -540,6 +540,7 @@ final class LiveBackend: @unchecked Sendable {
             window: window,
             hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() },
             pickedState: { [pickedStore] in pickedStore.currentState() },
+            withLockedPickedState: { [pickedStore] body in pickedStore.withLockedState(body) },
             retainPickedBatch: { [pickedStore] in pickedStore.retainBatchResult($0) },
             releasePickedBatch: { [pickedStore] in pickedStore.releaseBatchResult($0) },
             canWrite: { entitlementBox.canWriteAndCleanup }

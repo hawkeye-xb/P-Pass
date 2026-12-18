@@ -208,12 +208,12 @@ public actor FlowEngine {
     private var cycleTask: Task<Void, Never>?
     private var cycleActive = false
     private var pendingTriggers: [TriggerReason] = []
-    private var pendingHandoffPickedBatch: UInt64?
+    private var pendingHandoffPickedBatches: Set<UInt64> = []
     private var pendingHasUnconstrainedTrigger = false
 
     private func clearPendingTriggers() {
         pendingTriggers.removeAll()
-        pendingHandoffPickedBatch = nil
+        pendingHandoffPickedBatches.removeAll()
         pendingHasUnconstrainedTrigger = false
     }
     /// `stopCycle(_:)` 取消并等待当前循环收敛期间登记的目标等待原因：
@@ -467,7 +467,7 @@ public actor FlowEngine {
         }
         if !pendingTriggers.contains(reason) { pendingTriggers.append(reason) }
         pendingHasUnconstrainedTrigger = true
-        pendingHandoffPickedBatch = nil
+        pendingHandoffPickedBatches.removeAll()
         if cycleActive {
             let gen = cycleBox.coalesceTrigger()
             log("trigger \(reason.rawValue) coalesced into the running cycle")
@@ -499,12 +499,7 @@ public actor FlowEngine {
         }
         if !pendingTriggers.contains(.pickedAdded) { pendingTriggers.append(.pickedAdded) }
         if !pendingHasUnconstrainedTrigger {
-            if let existing = pendingHandoffPickedBatch, existing != expectedBatchGeneration {
-                pendingHandoffPickedBatch = nil
-                pendingHasUnconstrainedTrigger = true
-            } else {
-                pendingHandoffPickedBatch = expectedBatchGeneration
-            }
+            pendingHandoffPickedBatches.insert(expectedBatchGeneration)
         }
         if cycleActive {
             _ = cycleBox.coalesceTrigger()
@@ -832,11 +827,14 @@ public actor FlowEngine {
         while true {
             while !pendingTriggers.isEmpty && !Task.isCancelled {
                 let reasons = pendingTriggers
-                let restrictedPickedBatch = pendingHasUnconstrainedTrigger ? nil : pendingHandoffPickedBatch
+                let restrictedPickedBatches: Set<UInt64>? =
+                    (!pendingHasUnconstrainedTrigger && !pendingHandoffPickedBatches.isEmpty)
+                    ? pendingHandoffPickedBatches
+                    : nil
                 clearPendingTriggers()
                 activeRunGeneration = cycleBox.currentGeneration
                 do {
-                    try await runCycle(reasons, restrictedPickedBatch: restrictedPickedBatch)
+                    try await runCycle(reasons, restrictedPickedBatches: restrictedPickedBatches)
                 } catch is CancellationError {
                     cycleBox.markSettledFromCancellation(upTo: activeRunGeneration)
                     break
@@ -874,7 +872,7 @@ public actor FlowEngine {
         cycleBox.endCycle()
     }
 
-    private func runCycle(_ reasons: [TriggerReason], restrictedPickedBatch: UInt64? = nil) async throws {
+    private func runCycle(_ reasons: [TriggerReason], restrictedPickedBatches: Set<UInt64>? = nil) async throws {
         let userPresent = reasons.contains { $0.userPresent }
         let reconcile = reasons.contains { $0.reconcile }
         let names = reasons.map(\.rawValue)
@@ -888,8 +886,13 @@ public actor FlowEngine {
 
         // ---- 入口：不持有执行租约，只读元数据 ----
         // 手选不依赖照片权限：仅因手选触发或照片库不可用时跳过 PhotoKit 准备，只传手选。
-        let pickedReady = hasPickedReady(restrictedBatch: restrictedPickedBatch)
-        var autoSkipped = !autoRuleEnabled() || (pickedReady && reasons.allSatisfy { $0 == .pickedAdded })
+        let isRestrictedPickedHandoff = (restrictedPickedBatches?.isEmpty == false)
+        let pickedReady = hasPickedReady(restrictedBatches: restrictedPickedBatches)
+        if isRestrictedPickedHandoff && !pickedReady {
+            log("cycle \(names): restricted picked handoff batches \(restrictedPickedBatches!.sorted()) no longer open; exiting without auto scan")
+            return settle(nil)
+        }
+        var autoSkipped = !autoRuleEnabled() || isRestrictedPickedHandoff || (pickedReady && reasons.allSatisfy { $0 == .pickedAdded })
         var sourcePresenceTrusted = false
         if !autoSkipped {
             do {
@@ -970,7 +973,7 @@ public actor FlowEngine {
             reconcile: reconcile && !autoSkipped,
             userPresent: userPresent,
             pickedOnly: autoSkipped,
-            restrictedPickedBatch: restrictedPickedBatch,
+            restrictedPickedBatches: restrictedPickedBatches,
             sourcePresenceTrusted: sourcePresenceTrusted
         )
         let result: Result<WaitReason?, Error>
@@ -1016,10 +1019,10 @@ public actor FlowEngine {
     }
 
     /// 有手选待传且 App 在前台或持有持续后台任务窗口。
-    private func hasPickedReady(restrictedBatch: UInt64? = nil) -> Bool {
+    private func hasPickedReady(restrictedBatches: Set<UInt64>? = nil) -> Bool {
         guard isForeground() || lease.allowsPickedInBackground else { return false }
-        if let restrictedBatch {
-            return picked?.hasOpen(inBatchGeneration: restrictedBatch) == true
+        if let restrictedBatches {
+            return picked?.hasOpen(inBatchGenerations: restrictedBatches) == true
         }
         return picked?.hasOpen() == true
     }
@@ -1108,14 +1111,14 @@ public actor FlowEngine {
         var handled = Set<Int64>()
         /// 只传手选，不碰照片库。
         let pickedOnly: Bool
-        /// 若本轮仅由某批次手选接力触发，限定只取该批次，绝不代跑后续新批次。
-        let restrictedPickedBatch: UInt64?
+        /// 若本轮仅由限定手选批次接力触发，限定只取集合内批次，绝不代跑其他批次或回退自动扫描。
+        let restrictedPickedBatches: Set<UInt64>?
 
-        init(reconcile: Bool, userPresent: Bool, pickedOnly: Bool = false, restrictedPickedBatch: UInt64? = nil, sourcePresenceTrusted: Bool) {
+        init(reconcile: Bool, userPresent: Bool, pickedOnly: Bool = false, restrictedPickedBatches: Set<UInt64>? = nil, sourcePresenceTrusted: Bool) {
             self.reconcile = reconcile
             self.userPresent = userPresent
             self.pickedOnly = pickedOnly
-            self.restrictedPickedBatch = restrictedPickedBatch
+            self.restrictedPickedBatches = restrictedPickedBatches
             // 缺席不可信 ≠ 原图还在：这一轮不能让桌面缺失触发 REUPLOAD / UNRECOVERABLE。
             presenceDone = !reconcile || !sourcePresenceTrusted
         }
@@ -1183,8 +1186,8 @@ public actor FlowEngine {
         // 手选优先于自动备份（仅在项间切换，不打断在飞）；仅在前台或持有持续后台任务窗口时取件。
         if isForeground() || lease.allowsPickedInBackground {
             let next: PickedItem?
-            if let restrictedBatch = round.restrictedPickedBatch {
-                next = picked?.nextOpen(inBatchGeneration: restrictedBatch)
+            if let restrictedBatches = round.restrictedPickedBatches {
+                next = picked?.nextOpen(inBatchGenerations: restrictedBatches)
             } else {
                 next = picked?.nextOpen()
             }

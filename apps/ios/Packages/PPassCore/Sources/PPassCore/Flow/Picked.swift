@@ -123,12 +123,23 @@ public protocol PickedStore: Sendable {
     func nextOpen() -> PickedItem?
     func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool
     func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem?
+    func hasOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> Bool
+    func nextOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> PickedItem?
     func mark(_ id: Int64, _ state: PickedState)
 }
 
 public extension PickedStore {
     func hasOpen(inBatchGeneration expectedGeneration: UInt64) -> Bool { hasOpen() }
     func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem? { nextOpen() }
+    func hasOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> Bool {
+        expectedGenerations.contains { hasOpen(inBatchGeneration: $0) }
+    }
+    func nextOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> PickedItem? {
+        for gen in expectedGenerations {
+            if let item = nextOpen(inBatchGeneration: gen) { return item }
+        }
+        return nil
+    }
 }
 
 /// 进程内的手选队列 + 落盘的批次汇总。线程安全。
@@ -252,14 +263,21 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     }
 
     public func currentState() -> PickedQueueState {
+        withLockedState { $0 }
+    }
+
+    /// 在持有 `PickedQueue.lock` 期间同步提供当前 `PickedQueueState`，供外部状态转换与入队/替换严格线性化；
+    /// `body` 内严禁重入 `PickedQueue` 方法或触发外部 `changed` 回调，以保持锁序严格单向无环。
+    public func withLockedState<T>(_ body: (PickedQueueState) -> T) -> T {
         lock.lock(); defer { lock.unlock() }
         let open = entries.contains { $0.state == .open || $0.state == .transferring }
-        return PickedQueueState(
+        let state = PickedQueueState(
             batchGeneration: batchGeneration,
             hasOpen: open,
             summary: ledger.batch,
             batchSummaries: batchSummaries
         )
+        return body(state)
     }
 
     public func retainBatchResult(_ generation: UInt64) {
@@ -318,6 +336,18 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     public func nextOpen(inBatchGeneration expectedGeneration: UInt64) -> PickedItem? {
         lock.lock(); defer { lock.unlock() }
         guard expectedGeneration > 0, batchGeneration == expectedGeneration else { return nil }
+        return entries.first { $0.state == .open || $0.state == .transferring }?.item
+    }
+
+    public func hasOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard batchGeneration > 0, expectedGenerations.contains(batchGeneration) else { return false }
+        return entries.contains { $0.state == .open || $0.state == .transferring }
+    }
+
+    public func nextOpen(inBatchGenerations expectedGenerations: Set<UInt64>) -> PickedItem? {
+        lock.lock(); defer { lock.unlock() }
+        guard batchGeneration > 0, expectedGenerations.contains(batchGeneration) else { return nil }
         return entries.first { $0.state == .open || $0.state == .transferring }?.item
     }
 

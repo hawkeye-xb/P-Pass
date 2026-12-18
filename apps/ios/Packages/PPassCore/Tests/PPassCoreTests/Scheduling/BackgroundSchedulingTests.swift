@@ -3350,6 +3350,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             window: window,
             hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
             pickedState: { [picked = rig.picked] in picked.currentState() },
+            withLockedPickedState: { [picked = rig.picked] body in picked.withLockedState(body) },
             retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
             releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
         )
@@ -3798,6 +3799,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
             window: window,
             hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
             pickedState: { [picked = rig.picked] in picked.currentState() },
+            withLockedPickedState: { [picked = rig.picked] body in picked.withLockedState(body) },
             retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
             releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
         )
@@ -3931,6 +3933,201 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         await rig.engine.awaitIdle()
         XCTAssertEqual(rig.picked.summary()?.delivered, 1)
         XCTAssertFalse(rig.picked.hasOpen())
+        window.setContinuedTask(false)
+    }
+
+    /// #2427 R8 阻断 1：开窗临界区必须在 `PickedQueue.lock`（`withLockedPickedState`）内与队列入队/替换严格线性化，
+    /// 绝不允许在校验原批次与插租约/公布 `active` 之间插入新批次 B 替换 A，且整条锁链无环绝不死锁。
+    func testOpenWindowLinearizesWithConcurrentPickedBatchReplacementWithoutDeadlock() async throws {
+        struct StubPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.autoRule.set(false)
+        window.setAppActive(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        let ledger = ContinuedTaskProcessLedger()
+        let replaceGroup = DispatchGroup()
+        let launchFinished = DispatchSemaphore(value: 0)
+        let replacedBeforeLeaseOpen = Locked(false)
+        let shouldProbeValidation = Locked(true)
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let openedCount = Locked(0)
+
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            onRecordSubmitted: { ledger.record($0) },
+            onReleaseSubmitted: { ledger.remove($0) },
+            onAfterOpenBoundaryValidation: {
+                if shouldProbeValidation.update({ was -> Bool in
+                    guard was else { return false }
+                    was = false
+                    return true
+                }) {
+                    replaceGroup.enter()
+                    DispatchQueue.global().async { [picked = rig.picked] in
+                        defer { replaceGroup.leave() }
+                        picked.clearAll()
+                        _ = picked.addBatchCapturingReceipt([
+                            (fileName: "okB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+                        ])
+                    }
+                    // 若未在 `PickedQueue.lock` 内线性化，并发替换会在 0.15s 内提前插队成功；
+                    // 严格线性化后并发替换需等开窗并发布 active 退出临界区后方能取得锁，且绝不死锁。
+                    if replaceGroup.wait(timeout: .now() + 0.15) == .success {
+                        replacedBeforeLeaseOpen.set(true)
+                    }
+                }
+            },
+            titleThrottleInterval: 0
+        )
+        controller.setTarget(
+            engine: rig.engine,
+            window: window,
+            hasOpenPicked: { [picked = rig.picked] in picked.hasOpen() },
+            pickedState: { [picked = rig.picked] in picked.currentState() },
+            withLockedPickedState: { [picked = rig.picked] body in picked.withLockedState(body) },
+            retainPickedBatch: { [picked = rig.picked] in picked.retainBatchResult($0) },
+            releasePickedBatch: { [picked = rig.picked] in picked.releaseBatchResult($0) }
+        )
+        controller.setOnWindowOpened { openedCount.update { $0 += 1 } }
+
+        let receiptA = rig.picked.addBatchCapturingReceipt([
+            (fileName: "openA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        let rawGen = await rig.engine.triggerCapturingCycle(.pickedAdded)
+        let gen = try XCTUnwrap(rawGen)
+        await eventually("picked A held") { rig.delivery.requests.get().count == 1 }
+
+        let pickedCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 0, processingPicked: true, hasOpenPicked: true)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundPicked,
+            context: pickedCtx,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: gen,
+            pickedBatchReceipt: receiptA
+        ))
+        let reqA = try XCTUnwrap(submitted.get().first)
+        let handleA = FakeContinuedHandle(identifier: reqA.id)
+
+        DispatchQueue.global().async {
+            reqA.launch(handleA)
+            launchFinished.signal()
+        }
+        XCTAssertEqual(launchFinished.wait(timeout: .now() + 5), .success, "开窗线性化锁链不得发生死锁")
+        XCTAssertEqual(replaceGroup.wait(timeout: .now() + 5), .success)
+        XCTAssertFalse(replacedBeforeLeaseOpen.get(), "校验原批次至插租约/公布 active 之间绝不能被并发换批插队")
+        XCTAssertEqual(openedCount.get(), 1)
+        XCTAssertTrue(window.hasContinuedTask)
+
+        rig.delivery.hold.set(false)
+        rig.delivery.release()
+        await eventually("handleA finished") { handleA.completions.get().count == 1 }
+        XCTAssertEqual(ledger.count, 0)
+    }
+
+    /// #2427 R8 阻断 2：开启自动备份且有自动待办时，若限定手选接力在进入 `drain()` 前所属批次已结算或替换，
+    /// `runCycle` 必须立即退出，绝不回退 `prepareAuto`/`hasWork` 扫描或执行自动备份待办。
+    func testRestrictedPickedHandoffNeverFallsBackToAutoScanWhenBatchSettledOrReplaced() async throws {
+        struct StubPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.autoRule.set(true)
+        rig.photo(1, generation: 1)
+        window.setAppActive(true)
+        window.setContinuedTask(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        let receiptA = rig.picked.addBatchCapturingReceipt([
+            (fileName: "handoffA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        let startedA = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptA.batchGeneration)
+        XCTAssertTrue(startedA)
+        await eventually("picked A held") { rig.delivery.requests.get().count == 1 }
+
+        // 先为 A 登记下一轮限定手选接力，随后在进入该次 drain 前把队列替换为 B
+        let queuedA = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptA.batchGeneration)
+        XCTAssertTrue(queuedA)
+        let sessionsBefore = rig.delivery.sessions.get()
+        rig.picked.clearAll()
+        let receiptB = rig.picked.addBatchCapturingReceipt([
+            (fileName: "okB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        XCTAssertNotEqual(receiptB.batchGeneration, receiptA.batchGeneration)
+
+        rig.delivery.hold.set(false)
+        rig.delivery.release()
+        await rig.engine.awaitIdle()
+
+        XCTAssertEqual(rig.delivery.sessions.get(), sessionsBefore, "限定手选接力所属批次失效时绝不得新开自动传输会话")
+        XCTAssertTrue(rig.importer.imported.get().isEmpty, "限定手选接力失效时绝不得回退导入自动备份照片")
+        XCTAssertFalse(rig.delivery.requests.get().contains { $0.details.snapshot.mediaId == "m001" })
+        XCTAssertEqual(rig.picked.summary()?.delivered, 0)
+        XCTAssertTrue(rig.picked.hasOpen(inBatchGeneration: receiptB.batchGeneration))
+        window.setContinuedTask(false)
+    }
+
+    /// #2427 R8 阻断 2：两笔不同限定批次的 `triggerPickedHandoff` 合并时必须保留批次集合约束，
+    /// 绝不退化为无约束触发而误传第三批手选 C 或自动备份待办。
+    func testCoalescedRestrictedPickedHandoffsForTwoBatchesKeepBatchConstraintAndSkipThirdBatchAndAuto() async throws {
+        struct StubPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(#function, directory: dir, lease: window)
+        rig.autoRule.set(true)
+        rig.photo(1, generation: 1)
+        window.setAppActive(true)
+        window.setContinuedTask(true)
+        rig.foreground.set(true)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        let receiptA = rig.picked.addBatchCapturingReceipt([
+            (fileName: "handoffA.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        let startedA = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptA.batchGeneration)
+        XCTAssertTrue(startedA)
+        await eventually("picked A held") { rig.delivery.requests.get().count == 1 }
+
+        // 先合并 A 与 B 两批不同代次的限定手选接力，再在进入 drain 前替换成第三批 C
+        let queuedA = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptA.batchGeneration)
+        XCTAssertTrue(queuedA)
+        rig.picked.clearAll()
+        let receiptB = rig.picked.addBatchCapturingReceipt([
+            (fileName: "handoffB.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        let queuedB = await rig.engine.triggerPickedHandoff(forBatchGeneration: receiptB.batchGeneration)
+        XCTAssertTrue(queuedB)
+        let sessionsBefore = rig.delivery.sessions.get()
+
+        rig.picked.clearAll()
+        let receiptC = rig.picked.addBatchCapturingReceipt([
+            (fileName: "okC.mov", mimeType: "video/quicktime", payload: StubPayload()),
+        ])
+        XCTAssertNotEqual(receiptC.batchGeneration, receiptB.batchGeneration)
+
+        rig.delivery.hold.set(false)
+        rig.delivery.release()
+        await rig.engine.awaitIdle()
+
+        XCTAssertEqual(rig.delivery.sessions.get(), sessionsBefore, "A+B 合并接力仍受限于批次集合，绝不得在替换为 C 后新开会话")
+        XCTAssertTrue(rig.importer.imported.get().isEmpty, "A+B 合并接力绝不得回退自动备份")
+        XCTAssertFalse(rig.delivery.requests.get().contains { $0.details.snapshot.mediaId == "m001" })
+        XCTAssertEqual(rig.picked.summary()?.delivered, 0, "A+B 合并接力绝不得误传第三批 C")
+        XCTAssertTrue(rig.picked.hasOpen(inBatchGeneration: receiptC.batchGeneration))
         window.setContinuedTask(false)
     }
 }
