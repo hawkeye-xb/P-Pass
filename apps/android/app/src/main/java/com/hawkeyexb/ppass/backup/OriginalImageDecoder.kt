@@ -13,6 +13,7 @@ import androidx.annotation.RequiresApi
 import com.hawkeyexb.ppass.ui.OriginalHandle
 import java.io.Closeable
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.util.Base64
@@ -1514,12 +1515,14 @@ internal class AndroidOriginalImageDecoder(
     private val localLibrary: LocalLibraryPort,
     private val platformBackend: PlatformImageDecoderBackend? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) Api28ImageDecoderBackend(localLibrary) else null,
+    private val exifReader: (InputStream) -> ExifOrientation = ::readStreamExifOrientation,
+    private val bitmapTransformer: (Bitmap, ExifOrientation) -> Bitmap = ::transformBitmapForOrientation,
 ) {
     fun readHeader(handle: OriginalHandle): ImageHeaderInfo? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         openOriginalStream(handle, localLibrary)?.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
-        val metadata = readOriginalImageMetadata(handle, localLibrary)
+        val metadata = readOriginalImageMetadata(handle, localLibrary, exifReader = exifReader)
         val plan = resolveOriginalOrientationPlan(
             mimeType = bounds.outMimeType,
             heifMeta = metadata.heifMeta,
@@ -1557,7 +1560,7 @@ internal class AndroidOriginalImageDecoder(
             }
             val rawBmp = openStream(handle)?.use { BitmapFactory.decodeStream(it, null, opts) }
                 ?: return@runCatching null
-            val oriented = transformBitmapForOrientation(rawBmp, header.orientation)
+            val oriented = bitmapTransformer(rawBmp, header.orientation)
             DecodedOriginalBase(bitmap = oriented, header = header)
         }.getOrNull()
     }
@@ -1668,12 +1671,21 @@ private fun readStreamExifOrientation(stream: InputStream): ExifOrientation = ru
 internal fun readOriginalImageMetadata(
     handle: OriginalHandle,
     localLibrary: LocalLibraryPort,
+    exifReader: (InputStream) -> ExifOrientation = ::readStreamExifOrientation,
 ): OriginalImageMetadata {
-    val heifMeta = openOriginalStream(handle, localLibrary)?.use(::parseHeifContainerMeta)
+    val heifMeta = try {
+        openOriginalStream(handle, localLibrary)?.use(::parseHeifContainerMeta)
+    } catch (_: IOException) {
+        null
+    }
     val exifOrientation = if (heifMeta != null && heifMeta.hasContainerOrientation) {
         ExifOrientation.NORMAL
     } else {
-        openOriginalStream(handle, localLibrary)?.use(::readStreamExifOrientation) ?: ExifOrientation.NORMAL
+        try {
+            openOriginalStream(handle, localLibrary)?.use(exifReader) ?: ExifOrientation.NORMAL
+        } catch (_: IOException) {
+            ExifOrientation.NORMAL
+        }
     }
     return OriginalImageMetadata(heifMeta = heifMeta, exifOrientation = exifOrientation)
 }

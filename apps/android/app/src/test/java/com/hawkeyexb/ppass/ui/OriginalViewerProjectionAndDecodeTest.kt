@@ -1,6 +1,7 @@
 package com.hawkeyexb.ppass.ui
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.BitmapRegionDecoder
 import android.graphics.ImageDecoder
 import android.graphics.Rect
@@ -56,6 +57,7 @@ import com.hawkeyexb.ppass.backup.loadAndAttachResourceSafely
 import com.hawkeyexb.ppass.backup.mapDisplayRectToRawSensorRect
 import com.hawkeyexb.ppass.backup.parseHeifContainerMeta
 import com.hawkeyexb.ppass.backup.probeIsoBmffImirWithImageDecoder
+import com.hawkeyexb.ppass.backup.readOriginalImageMetadata
 import com.hawkeyexb.ppass.backup.resolveIsoBmffDecoderCapability
 import com.hawkeyexb.ppass.backup.resolveOriginalOrientationPlan
 import com.hawkeyexb.ppass.backup.shouldUseImageDecoderForRegion
@@ -71,6 +73,8 @@ import io.mockk.unmockkStatic
 import io.mockk.verify
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -2103,5 +2107,171 @@ class OriginalViewerProjectionAndDecodeTest {
 
         val session = decoder.openRegionSession(handle, base.header)
         assertEquals(fakeSession, session)
+    }
+
+    @Test
+    fun containerMetadataProbeIoExceptionFallsBackToExifAndBaseDecodeWhileKeepingHeifTileFailClosed() {
+        val uri = "content://media/external/images/media/901"
+        val handle = OriginalHandle.LocalUri(uri)
+
+        fun failingReadStream(): InputStream = object : InputStream() {
+            override fun read(): Int = throw IOException("simulated container stream read failure")
+        }
+
+        // 1. Metadata helper: stream #1 read() throws IOException -> falls back to EXIF stream #2
+        val metaLocal = mockk<LocalLibraryPort>(relaxed = true)
+        val metaCalls = AtomicInteger(0)
+        every { metaLocal.openInputStream(uri) } answers {
+            when (metaCalls.getAndIncrement()) {
+                0 -> failingReadStream()
+                else -> byteArrayOf(1, 2, 3, 4).inputStream()
+            }
+        }
+        val fallbackMeta = readOriginalImageMetadata(
+            handle = handle,
+            localLibrary = metaLocal,
+            exifReader = { ExifOrientation.FLIP_HORIZONTAL },
+        )
+        assertNull(fallbackMeta.heifMeta)
+        assertEquals(ExifOrientation.FLIP_HORIZONTAL, fallbackMeta.exifOrientation)
+        assertEquals(2, metaCalls.get())
+
+        // 2. Metadata helper: both openInputStream calls throw IOException -> NORMAL orientation without throwing
+        val bothFailLocal = mockk<LocalLibraryPort>(relaxed = true)
+        every { bothFailLocal.openInputStream(uri) } throws IOException("provider open failure")
+        val normalMeta = readOriginalImageMetadata(
+            handle = handle,
+            localLibrary = bothFailLocal,
+            exifReader = { ExifOrientation.ROTATE_180 },
+        )
+        assertNull(normalMeta.heifMeta)
+        assertEquals(ExifOrientation.NORMAL, normalMeta.exifOrientation)
+
+        // 3. Container orientation still takes precedence over EXIF when container stream succeeds
+        val containerLocal = mockk<LocalLibraryPort>(relaxed = true)
+        every { containerLocal.openInputStream(uri) } returns HEIC_IMIR_SELF_PROBE_BYTES.inputStream()
+        val exifInvocations = AtomicInteger(0)
+        val containerMeta = readOriginalImageMetadata(
+            handle = handle,
+            localLibrary = containerLocal,
+            exifReader = {
+                exifInvocations.incrementAndGet()
+                ExifOrientation.ROTATE_270
+            },
+        )
+        assertNotNull(containerMeta.heifMeta)
+        assertEquals(ExifOrientation.FLIP_HORIZONTAL, containerMeta.heifMeta!!.containerOrientation)
+        assertEquals(ExifOrientation.NORMAL, containerMeta.exifOrientation)
+        assertEquals(0, exifInvocations.get())
+
+        // 4. API 27 fallback path: bounds succeeds, container stream throws IOException -> EXIF ROTATE_90 still decodes base bitmap
+        val api27Local = mockk<LocalLibraryPort>(relaxed = true)
+        val api27StreamIndex = AtomicInteger(0)
+        every { api27Local.openInputStream(uri) } answers {
+            when (api27StreamIndex.getAndIncrement()) {
+                0 -> byteArrayOf(1).inputStream() // readHeader bounds
+                1 -> failingReadStream() // container probe IOException
+                2 -> byteArrayOf(2).inputStream() // EXIF fallback
+                3 -> byteArrayOf(3).inputStream() // pixel decode
+                else -> null
+            }
+        }
+        val mockApi27RawBitmap = mockk<Bitmap>(relaxed = true)
+        val appliedOrientation = AtomicReference<ExifOrientation>()
+        val api27Decoder = AndroidOriginalImageDecoder(
+            localLibrary = api27Local,
+            platformBackend = null,
+            exifReader = { ExifOrientation.ROTATE_90 },
+            bitmapTransformer = { bmp, orient ->
+                appliedOrientation.set(orient)
+                bmp
+            },
+        )
+        mockkStatic(BitmapFactory::class)
+        try {
+            every { BitmapFactory.decodeStream(any(), any(), any()) } answers {
+                val opts = thirdArg<BitmapFactory.Options>()
+                if (opts.inJustDecodeBounds) {
+                    opts.outWidth = 1200
+                    opts.outHeight = 800
+                    opts.outMimeType = "image/jpeg"
+                    null
+                } else {
+                    mockApi27RawBitmap
+                }
+            }
+            val header = api27Decoder.readHeader(handle)
+            assertNotNull("readHeader must recover via EXIF fallback when container probe throws IOException", header)
+            assertEquals(ExifOrientation.ROTATE_90, header!!.orientation)
+
+            api27StreamIndex.set(0)
+            val base = api27Decoder.decodeScreenSizedBitmap(handle, viewportWidthPx = 1080, viewportHeightPx = 2400)
+            assertNotNull("decodeScreenSizedBitmap must still decode pixels after container probe IOException", base)
+            assertEquals(mockApi27RawBitmap, base!!.bitmap)
+            assertEquals(ExifOrientation.ROTATE_90, appliedOrientation.get())
+
+            // Both container & EXIF fail IOException -> still falls back to NORMAL orientation and decodes base pixels
+            val bothIoFailLocal = mockk<LocalLibraryPort>(relaxed = true)
+            val ioFailIdx = AtomicInteger(0)
+            every { bothIoFailLocal.openInputStream(uri) } answers {
+                when (ioFailIdx.getAndIncrement()) {
+                    0 -> byteArrayOf(1).inputStream()
+                    1 -> throw IOException("container stream IOException")
+                    2 -> throw IOException("exif stream IOException")
+                    3 -> byteArrayOf(3).inputStream()
+                    else -> null
+                }
+            }
+            val normalFallbackDecoder = AndroidOriginalImageDecoder(
+                localLibrary = bothIoFailLocal,
+                platformBackend = null,
+                exifReader = { ExifOrientation.ROTATE_270 },
+                bitmapTransformer = { bmp, orient ->
+                    appliedOrientation.set(orient)
+                    bmp
+                },
+            )
+            val normalBase = normalFallbackDecoder.decodeScreenSizedBitmap(handle, viewportWidthPx = 1080, viewportHeightPx = 2400)
+            assertNotNull("decodeScreenSizedBitmap must fall back to NORMAL when both container and EXIF streams throw IOException", normalBase)
+            assertEquals(ExifOrientation.NORMAL, normalBase!!.header.orientation)
+            assertEquals(ExifOrientation.NORMAL, appliedOrientation.get())
+        } finally {
+            unmockkStatic(BitmapFactory::class)
+        }
+
+        // 5. API 28+ HEIC URI: metadata stream throws IOException -> base ImageDecoder decodes, while HEIC tiles fail closed (skip)
+        val heicIoLocal = mockk<LocalLibraryPort>(relaxed = true)
+        val heicSource = mockk<ImageDecoder.Source>()
+        val heicDecoder = mockk<ImageDecoder>(relaxed = true)
+        val heicInfo = mockk<ImageDecoder.ImageInfo>()
+        val heicSize = mockk<Size>()
+        val heicBaseBitmap = mockk<Bitmap>(relaxed = true)
+        every { heicSize.width } returns 1512
+        every { heicSize.height } returns 2016
+        every { heicInfo.size } returns heicSize
+        every { heicInfo.mimeType } returns "image/heic"
+        every { heicIoLocal.createImageDecoderSource(uri) } returns heicSource
+        every { heicIoLocal.openInputStream(uri) } throws IOException("HEIC metadata stream unavailable")
+
+        mockkStatic(ImageDecoder::class)
+        try {
+            val listenerSlot = slot<ImageDecoder.OnHeaderDecodedListener>()
+            every { ImageDecoder.decodeBitmap(heicSource, capture(listenerSlot)) } answers {
+                listenerSlot.captured.onHeaderDecoded(heicDecoder, heicInfo, heicSource)
+                heicBaseBitmap
+            }
+            val api28Backend = Api28ImageDecoderBackend(localLibrary = heicIoLocal)
+            val api28Decoder = AndroidOriginalImageDecoder(localLibrary = heicIoLocal, platformBackend = api28Backend)
+            val api28Base = api28Decoder.decodeScreenSizedBitmap(handle, viewportWidthPx = 1080, viewportHeightPx = 2400)
+            assertNotNull("API 28+ base decode must succeed even when metadata openInputStream throws IOException", api28Base)
+            assertEquals(heicBaseBitmap, api28Base!!.bitmap)
+            assertNull(
+                "Missing container ispe after IOException must still fail closed for HEIC region tiling",
+                api28Decoder.openRegionSession(handle, api28Base.header),
+            )
+            verify(exactly = 0) { heicDecoder.setCrop(any()) }
+        } finally {
+            unmockkStatic(ImageDecoder::class)
+        }
     }
 }
