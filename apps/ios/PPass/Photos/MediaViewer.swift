@@ -1666,7 +1666,7 @@ struct VideoCover: View {
     var onBackgroundTap: () -> Void = {}
 
     static func playLabel(bytes: Int64?) -> String {
-        L.f("video_play_size", ByteCountFormatter.string(fromByteCount: max(bytes ?? 0, 0), countStyle: .file))
+        L.f("video_play_size", L.byteCount(max(bytes ?? 0, 0)))
     }
 
     var body: some View {

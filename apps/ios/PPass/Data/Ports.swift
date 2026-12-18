@@ -662,7 +662,7 @@ struct PageAssetState: Equatable, Sendable {
             return L.s("viewer_loading_original")
         }
         if let bytes = declaredBytes, bytes > 0 {
-            let sizeText = bytes.formatted(.byteCount(style: .file).locale(L.currentLocale))
+            let sizeText = L.byteCount(bytes)
             return L.f("viewer_view_original", sizeText)
         }
         return L.s("viewer_view_original_plain")

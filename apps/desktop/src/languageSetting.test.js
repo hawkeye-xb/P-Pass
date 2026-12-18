@@ -7,6 +7,8 @@
 // 3. 设置页渲染「语言 / Language」Select 控件，选择后调 applyLangPref 持久化、通知托盘 set_tray_locale 并重载窗口。
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import desktopZh from "./i18n/zh.json";
 import desktopEn from "./i18n/en.json";
 
@@ -320,5 +322,58 @@ describe("#2227 设置页恢复语言切换入口（跟随系统 / 中文 / Engl
       expect(typeof desktopEn[key]).toBe("string");
       expect(desktopEn[key].length).toBeGreaterThan(0);
     }
+  });
+});
+
+describe("#2422 documentElement.lang 与当前语言同步", () => {
+  it("初始化时根据保存偏好或系统语言同步 document.documentElement.lang", async () => {
+    await freshI18n({ saved: "en", systemLang: "zh-CN" });
+    expect(document.documentElement.lang).toBe("en");
+
+    await freshI18n({ saved: "zh", systemLang: "en-US" });
+    expect(document.documentElement.lang).toBe("zh-CN");
+
+    await freshI18n({ systemLang: "en-US" });
+    expect(document.documentElement.lang).toBe("en");
+
+    await freshI18n({ systemLang: "zh-Hans" });
+    expect(document.documentElement.lang).toBe("zh-CN");
+  });
+
+  it("setLocale 与 applyLangPref 切换语言时同步更新 document.documentElement.lang", async () => {
+    const { mod, storage } = await freshI18n({ systemLang: "zh-CN" });
+    expect(document.documentElement.lang).toBe("zh-CN");
+
+    mod.setLocale("en");
+    expect(document.documentElement.lang).toBe("en");
+
+    mod.setLocale("zh");
+    expect(document.documentElement.lang).toBe("zh-CN");
+
+    const reload = vi.fn();
+    await mod.applyLangPref("en", {
+      storage,
+      invoke: vi.fn().mockResolvedValue(null),
+      reload,
+    });
+    expect(document.documentElement.lang).toBe("en");
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
+
+  it("非浏览器环境（无 document）下初始化与 setLocale 不报错", async () => {
+    vi.resetModules();
+    vi.stubGlobal("document", undefined);
+    vi.stubGlobal("localStorage", memoryStorage({ "ppass.ui_language": "en" }));
+    vi.stubGlobal("navigator", { language: "zh-CN" });
+    const mod = await import("./lib/i18n.js");
+    expect(mod.getLocale()).toBe("en");
+    expect(() => mod.setLocale("zh")).not.toThrow();
+    expect(mod.getLocale()).toBe("zh");
+  });
+
+  it("apps/desktop/index.html 默认 lang 为中性 en，不写死 zh-CN", () => {
+    const html = readFileSync(join(process.cwd(), "index.html"), "utf8");
+    expect(html).toMatch(/<html\s+lang="en">/);
+    expect(html).not.toContain('<html lang="zh-CN">');
   });
 });

@@ -104,11 +104,16 @@ internal fun runPickedEnqueue(
     return true
 }
 
-internal fun scopeSinceDate(sinceSec: Long?, nowMs: Long): String {
+internal fun activeLocaleOf(context: Context): java.util.Locale {
+    val locales = context.resources?.configuration?.locales
+    return if (locales != null && !locales.isEmpty) locales[0] else java.util.Locale.getDefault()
+}
+
+internal fun scopeSinceDate(sinceSec: Long?, nowMs: Long, locale: java.util.Locale): String {
     val sec = sinceSec ?: startOfLocalDaySec(nowMs)
     val date = java.time.Instant.ofEpochSecond(sec).atZone(java.time.ZoneId.systemDefault()).toLocalDate()
-    val pattern = android.text.format.DateFormat.getBestDateTimePattern(java.util.Locale.getDefault(), "MMMd")
-    return java.time.format.DateTimeFormatter.ofPattern(pattern).format(date)
+    val pattern = android.text.format.DateFormat.getBestDateTimePattern(locale, "MMMd")
+    return java.time.format.DateTimeFormatter.ofPattern(pattern, locale).format(date)
 }
 
 internal fun systemBackTarget(screen: Screen): Screen? = when (screen) {

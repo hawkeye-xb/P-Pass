@@ -142,13 +142,13 @@ private const val FOLDER_COUNT_RETRY_MS = 250L
 private const val FOLDER_COUNT_RETRIES = 40
 
 internal fun scopeSinceOptionLabel(context: Context, sinceSec: Long?, nowMs: Long = System.currentTimeMillis()): String =
-    context.getString(R.string.scope_time_since_date, scopeSinceDate(sinceSec, nowMs))
+    context.getString(R.string.scope_time_since_date, scopeSinceDate(sinceSec, nowMs, activeLocaleOf(context)))
 
 internal fun scopeValueLabel(context: Context, sinceSec: Long?, nowMs: Long = System.currentTimeMillis()): String =
     if (sinceSec == null) {
         ""
     } else {
-        context.getString(R.string.scope_value_since, scopeSinceDate(sinceSec, nowMs))
+        context.getString(R.string.scope_value_since, scopeSinceDate(sinceSec, nowMs, activeLocaleOf(context)))
     }
 
 class MainActivity : ComponentActivity() {
@@ -1128,7 +1128,7 @@ fun PPassApp() {
                         },
                         scopeEmptyHint = if (scopeEmptyHintShown(guideFacts, holder.triplet.value?.n)) {
                             scopeSince?.let {
-                                context.getString(R.string.photos_scope_empty_since, scopeSinceDate(it, System.currentTimeMillis()), s.pairing.storageDeviceName)
+                                context.getString(R.string.photos_scope_empty_since, scopeSinceDate(it, System.currentTimeMillis(), activeLocaleOf(context)), s.pairing.storageDeviceName)
                             } ?: context.getString(R.string.photos_scope_empty_all, s.pairing.storageDeviceName)
                         } else null,
                         onShowNotice = { msg -> scope.launch { snackbarHostState.showSnackbar(msg) } },
