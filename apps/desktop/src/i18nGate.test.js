@@ -128,11 +128,10 @@ describe("门禁：桌面端引用的每个字典 key 在 en/zh 里都存在", (
     expect(missing).toEqual([]);
   });
 
-  it("en 的 ui.* 文案里没有汉字", () => {
-    // 只看汉字：存量里有几条英文沿用了「」，那是文案评审线的事。
-    const HAN = new RegExp("[\\u4e00-\\u9fff]");
+  it("en 的全部文案里没有汉字或中文全角标点", () => {
+    const BAD = /[\u4e00-\u9fff「」『』【】（）《》，。、；：！？]/;
     const zhInEn = Object.entries(enDict)
-      .filter(([k, v]) => k.startsWith("ui.") && HAN.test(v))
+      .filter(([, v]) => typeof v === "string" && BAD.test(v))
       .map(([k]) => k);
     expect(zhInEn).toEqual([]);
   });

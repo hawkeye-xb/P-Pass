@@ -115,12 +115,12 @@ struct HeroCard: View {
         return VStack(alignment: .leading, spacing: 6) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: PPUI.Layout.heroOfNGap) {
-                    Text(t.m.formatted()).font(PPFont.heroNumber).lineLimit(1)
-                    Text(L.f("hero_of_n", t.n.formatted())).font(PPFont.heroOfN).lineLimit(1)
+                    Text(t.m.formatted(.number.locale(L.currentLocale))).font(PPFont.heroNumber).lineLimit(1)
+                    Text(L.f("hero_of_n", t.n.formatted(.number.locale(L.currentLocale)))).font(PPFont.heroOfN).lineLimit(1)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(t.m.formatted()).font(PPFont.heroNumber).lineLimit(1).minimumScaleFactor(0.5)
-                    Text(L.f("hero_of_n", t.n.formatted())).font(PPFont.heroOfN)
+                    Text(t.m.formatted(.number.locale(L.currentLocale))).font(PPFont.heroNumber).lineLimit(1).minimumScaleFactor(0.5)
+                    Text(L.f("hero_of_n", t.n.formatted(.number.locale(L.currentLocale)))).font(PPFont.heroOfN)
                 }
             }
             .foregroundStyle(color)

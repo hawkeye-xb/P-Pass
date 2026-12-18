@@ -444,7 +444,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             languageStore: AppLanguageStore(userDefaults: defaults)
         )
         app.setLanguage(.en)
-        let expectedBytes = ByteCountFormatter.string(fromByteCount: 2_097_152, countStyle: .file)
+        let expectedBytes = L.byteCount(2_097_152)
 
         app.setLanguage(.en)
         var enStatsPNG: Data?
@@ -509,9 +509,10 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             onClose: {}
         )
         let zhTexts = extractRenderedSwiftUITexts(in: zhSummaryView)
+        let expectedZhBytes = L.byteCount(2_097_152)
         XCTAssertTrue(zhTexts.contains("14"), "实际文案: \(zhTexts)")
         XCTAssertTrue(zhTexts.contains("已存到电脑"), "实际文案: \(zhTexts)")
-        XCTAssertTrue(zhTexts.contains(expectedBytes), "实际文案: \(zhTexts)")
+        XCTAssertTrue(zhTexts.contains(expectedZhBytes), "实际文案: \(zhTexts)")
         XCTAssertTrue(zhTexts.contains("已腾出空间"), "实际文案: \(zhTexts)")
         XCTAssertFalse(zhTexts.contains { $0.contains("上传至任何云端") })
 
@@ -1673,7 +1674,7 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             fallbackStats: readStats
         )
         XCTAssertTrue(fallbackModel.showsStatsCard)
-        let expectedTotalBytes = ByteCountFormatter.string(fromByteCount: 4_500_000, countStyle: .file)
+        let expectedTotalBytes = L.byteCount(4_500_000)
         XCTAssertEqual(fallbackModel.statMetrics.map(\.value), ["2", expectedTotalBytes])
         XCTAssertEqual(fallbackModel.statMetrics.map(\.label), ["Saved to computer", "Originals backed up"])
 
@@ -1686,7 +1687,8 @@ final class BuyoutUIAndGatesTests: XCTestCase {
             fallbackStats: readStats
         )
         XCTAssertTrue(zhFallbackModel.showsStatsCard)
-        XCTAssertEqual(zhFallbackModel.statMetrics.map(\.value), ["2", expectedTotalBytes])
+        let expectedZhTotalBytes = L.byteCount(4_500_000)
+        XCTAssertEqual(zhFallbackModel.statMetrics.map(\.value), ["2", expectedZhTotalBytes])
         XCTAssertEqual(zhFallbackModel.statMetrics.map(\.label), ["已存到电脑", "原图总大小"])
 
         // 5. 已解锁有兜底张数但字节为 0 -> 仅展示张数指标，省略空洞的 0 KB 指标

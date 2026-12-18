@@ -659,7 +659,7 @@ struct PageAssetState: Equatable, Sendable {
             return L.s("viewer_loading_original")
         }
         if let bytes = declaredBytes, bytes > 0 {
-            let sizeText = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            let sizeText = L.byteCount(bytes)
             return L.f("viewer_view_original", sizeText)
         }
         return L.s("viewer_view_original_plain")

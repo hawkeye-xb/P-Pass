@@ -205,6 +205,7 @@ private fun BucketAlbumCard(
         selectedDescription = stringResource(R.string.source_selected),
         unselectedDescription = stringResource(R.string.source_unselected),
         onClick = onClick,
+        menuContentDescription = stringResource(R.string.source_more_actions),
         cover = {
             BucketCoverImage(bucketId, coverUri, modifier = Modifier.fillMaxSize())
             if (isNew) {
