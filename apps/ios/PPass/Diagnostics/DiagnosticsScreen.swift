@@ -176,6 +176,6 @@ func storageDetailBody(_ connection: ConnectionState,
         ? L.f(lines.statusKey, LastSuccessText.fragment(lastSuccessAt))
         : L.s(lines.statusKey)
     guard lines.showPairedLine, let ms = pairedAtMs else { return line1 }
-    let line2 = L.f("storage_detail_paired", PairedDateText.format(pairedAt: ms), confirmedCount.formatted())
+    let line2 = L.f("storage_detail_paired", PairedDateText.format(pairedAt: ms), confirmedCount.formatted(.number.locale(L.currentLocale)))
     return line1 + "\n" + line2
 }

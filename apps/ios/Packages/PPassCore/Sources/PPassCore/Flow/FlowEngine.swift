@@ -1604,6 +1604,13 @@ public actor FlowEngine {
                     recovered("a photo was confirmed")
                     bump()
                     if let onOrderConfirmed {
+                        let confirmedAtMs: Int64? = {
+                            if let stored = try? store.get(order.id) {
+                                if stored.updatedAtMs > 0 { return stored.updatedAtMs }
+                                if stored.createdAtMs > 0 { return stored.createdAtMs }
+                            }
+                            return record.occurredAtMs > 0 ? record.occurredAtMs : nil
+                        }()
                         await onOrderConfirmed(
                             ConfirmedPrimaryItem(
                                 orderId: order.id,
@@ -1614,7 +1621,8 @@ public actor FlowEngine {
                                 captureAtMs: details.captureAtMs,
                                 pairingId: pairingId,
                                 alreadyOnDesktop: sent.max == 0,
-                                allowsVideo: !lease.photosOnly
+                                allowsVideo: !lease.photosOnly,
+                                confirmedAtMs: confirmedAtMs
                             )
                         )
                     }

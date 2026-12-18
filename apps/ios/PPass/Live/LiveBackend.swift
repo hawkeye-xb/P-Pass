@@ -514,7 +514,8 @@ final class LiveBackend: @unchecked Sendable {
                     hash: item.primaryHash,
                     mediaId: item.mediaId,
                     sourceVersion: item.sourceVersion,
-                    orderId: item.orderId
+                    orderId: item.orderId,
+                    archivedAtMs: item.confirmedAtMs
                 )
                 await entitlementService.recordConfirmedOrder(item)
                 _ = await backfill.handlePrimaryConfirmed(item)

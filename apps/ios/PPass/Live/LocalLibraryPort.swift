@@ -126,7 +126,7 @@ protocol LocalLibraryPort: AnyObject, Sendable {
     func exportPairedVideo(hash: String, to dest: URL) async -> Bool
     func thumbnail(hash: String, isVideo: Bool, maxPx: Int) async -> UIImage?
     func recordSavedToGallery(hash: String, localIdentifier: String) throws
-    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?)
+    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?, archivedAtMs: Int64?)
     @discardableResult
     func unbindDeletedAssets(hashes: Set<String>, markOrdersSourceMissing: Bool) throws -> LocalLibraryUnbindResult
     func invalidate(hashes: Set<String>) throws
@@ -141,6 +141,16 @@ protocol LocalLibraryPort: AnyObject, Sendable {
 extension LocalLibraryPort {
     var canReadBackFromGallery: Bool {
         currentPhotoAccess().canReadPhotos
+    }
+
+    func recordOrderConfirmed(hash: String, mediaId: String, sourceVersion: String, orderId: Int64?) {
+        recordOrderConfirmed(
+            hash: hash,
+            mediaId: mediaId,
+            sourceVersion: sourceVersion,
+            orderId: orderId,
+            archivedAtMs: nil
+        )
     }
 
     func invalidateDeletedAssets(_ deleted: [(hash: String, localIdentifier: String)]) throws {
