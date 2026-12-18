@@ -714,7 +714,11 @@ public actor FlowEngine {
                 }
             }
             if status.phase != .idle && pendingStopReason == nil {
-                cycleBox.markSettled(upTo: activeRunGeneration)
+                if Task.isCancelled {
+                    cycleBox.markSettledCurrent()
+                } else {
+                    cycleBox.markSettled(upTo: activeRunGeneration)
+                }
                 setStatus(LoopStatus(phase: .idle, waitReason: status.waitReason))
             }
             // 非结构化 Task 不继承取消，保证收尾完成；再检查期间新到达的触发以免丢失。
@@ -723,6 +727,7 @@ public actor FlowEngine {
             log("triggers \(pendingTriggers.map(\.rawValue)) arrived while the cycle was finishing; running again")
         }
         if let stopReason = pendingStopReason {
+            cycleBox.markSettledCurrent()
             pendingStopReason = nil
             enterWait(stopReason)
         }

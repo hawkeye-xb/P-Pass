@@ -529,7 +529,12 @@ final class LiveBackend: @unchecked Sendable {
             }
         )
         engineBox.engine = engine
-        continuedBackup.setTarget(engine: engine, window: window, hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() })
+        continuedBackup.setTarget(
+            engine: engine,
+            window: window,
+            hasOpenPicked: { [pickedStore] in pickedStore.hasOpen() },
+            pickedState: { [pickedStore] in pickedStore.currentState() }
+        )
         catchup = ForegroundCatchup(engine: engine)
         sentinel = SentinelStore(directory: dir, logger: logger)
         let loss = pairingLoss
@@ -1115,7 +1120,11 @@ final class LiveBackend: @unchecked Sendable {
 
     /// 严格前台用户显式动作入口申请 iOS 26+ 持续后台任务（自动轮次、`.background` 切后台及纯后台静默唤醒恒被策略拒绝；iOS 16–25 不建请求并沿用 beginBackgroundTask）。
     @discardableResult
-    func requestContinuedBackup(origin: ContinuedBackupOrigin, cycleGeneration: UInt64? = nil) async -> Bool {
+    func requestContinuedBackup(
+        origin: ContinuedBackupOrigin,
+        cycleGeneration: UInt64? = nil,
+        pickedBatchGeneration: UInt64? = nil
+    ) async -> Bool {
         guard entitlementAccess.canWriteAndCleanup else { return false }
         let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
         let entitlementBox = entitlementAccess
@@ -1137,10 +1146,24 @@ final class LiveBackend: @unchecked Sendable {
                     origin: origin,
                     context: context,
                     initialDisplay: initial,
-                    cycleGeneration: cycleGeneration
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedBatchGeneration
                 )
             }
         )
+    }
+
+    /// 仅当引擎本次实际接受并写入暂停态后才按用户主动暂停收口持续任务，防止引擎已先于命令切入 `.waiting(.executionBlocked)` 时误撤接力请求。
+    @discardableResult
+    static func pauseForUserAction(
+        cancelBackfill: () async -> Void,
+        pauseEngine: () async -> Bool,
+        finishContinuedForUserPause: () -> Void
+    ) async -> Bool {
+        await cancelBackfill()
+        guard await pauseEngine() else { return false }
+        finishContinuedForUserPause()
+        return true
     }
 
     func start() {
@@ -1432,9 +1455,11 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
                 Task { _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive) }
             }
         } else {
-            backend.continuedBackup.finishForUserPause()
-            await backend.livePhotoBackfill.cancelForUserStop()
-            _ = await backend.engine.pause()
+            _ = await LiveBackend.pauseForUserAction(
+                cancelBackfill: { await backend.livePhotoBackfill.cancelForUserStop() },
+                pauseEngine: { await backend.engine.pause() },
+                finishContinuedForUserPause: { backend.continuedBackup.finishForUserPause() }
+            )
         }
         await backend.refreshEngineState()
     }
@@ -1594,10 +1619,15 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     func sendAllowedPhotos() async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
         let items = await Task.detached { PHAssetPayload.allowedImages() }.value
-        guard backend.picked.addBatch(items) > 0 else { return 0 }
+        let (added, pickedBatchGen) = backend.picked.addBatchCapturingGeneration(items)
+        guard added > 0 else { return 0 }
         let n = backend.picked.summary()?.total ?? 0
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
-            await backend.requestContinuedBackup(origin: .foregroundPicked, cycleGeneration: cycleGeneration)
+            await backend.requestContinuedBackup(
+                origin: .foregroundPicked,
+                cycleGeneration: cycleGeneration,
+                pickedBatchGeneration: pickedBatchGen
+            )
         }
         await backend.refreshEngineState()
         return n
@@ -1607,10 +1637,14 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
 
     func addPicked(_ items: [(fileName: String, mimeType: String, payload: PickedPayload)]) async -> Int {
         guard backend.entitlementAccess.canWriteAndCleanup else { return 0 }
-        let added = backend.picked.addBatch(items)
+        let (added, pickedBatchGen) = backend.picked.addBatchCapturingGeneration(items)
         guard added > 0 else { return 0 }
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
-            await backend.requestContinuedBackup(origin: .foregroundPicked, cycleGeneration: cycleGeneration)
+            await backend.requestContinuedBackup(
+                origin: .foregroundPicked,
+                cycleGeneration: cycleGeneration,
+                pickedBatchGeneration: pickedBatchGen
+            )
         }
         await backend.refreshEngineState()
         return added

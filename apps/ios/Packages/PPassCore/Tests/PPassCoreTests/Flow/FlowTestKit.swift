@@ -285,7 +285,67 @@ final class Gate: @unchecked Sendable {
     }
 }
 
-/// 传输脚本：按顺序给结局；[hold] 为 true 时挂起直到被放行或被取消（取消时记下 orderId 再抛）。
+/// 可重入原子保持门闩：把 `held` 判读与等待者登记放进同一把锁，消除 `hold.set(true)` 后 `release()` 与 `wait()` 交叉导致的丢唤醒竞态。
+final class HoldGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: Bool
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    init(_ initial: Bool = false) {
+        held = initial
+    }
+
+    func get() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return held
+    }
+
+    func set(_ newValue: Bool) {
+        let toResume: [CheckedContinuation<Void, Error>]
+        lock.lock()
+        held = newValue
+        if !newValue && !waiters.isEmpty {
+            toResume = Array(waiters.values)
+            waiters.removeAll()
+        } else {
+            toResume = []
+        }
+        lock.unlock()
+        toResume.forEach { $0.resume() }
+    }
+
+    func release() {
+        set(false)
+    }
+
+    func waitIfHeld() async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    c.resume(throwing: CancellationError())
+                    return
+                }
+                if !held {
+                    lock.unlock()
+                    c.resume()
+                    return
+                }
+                waiters[id] = c
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            let c = waiters.removeValue(forKey: id)
+            lock.unlock()
+            c?.resume(throwing: CancellationError())
+        }
+    }
+}
+
+/// 传输脚本：按顺序给结局；[hold] 为 true 时在单锁内原子挂起直到被放行或被取消（取消时记下 orderId 再抛）。
 final class FakeDelivery: ItemDelivery, @unchecked Sendable {
     let requests = Locked<[DeliveryRequest]>([])
     let discarded = Locked<[Int64]>([])
@@ -293,7 +353,7 @@ final class FakeDelivery: ItemDelivery, @unchecked Sendable {
     let sessions = Locked(0)
     /// 下一次（及之后每次）传输的结局；为空时默认 Confirmed。
     let script = Locked<[(DeliveryRequest) -> DeliveryOutcome]>([])
-    let hold = Locked(false)
+    let hold = HoldGate(false)
     /// 默认 true：传输时回报字节进度。false = 桌面按哈希判重已有，offer 直接给完成、一个字节没发。
     let reportsBytes = Locked(true)
     let onStart = Locked<(DeliveryRequest) -> Void>({ _ in })
@@ -301,13 +361,11 @@ final class FakeDelivery: ItemDelivery, @unchecked Sendable {
     let progress = Locked<(DeliveryRequest, (Int64) -> Void) async -> Void>({ _, _ in })
     /// 被取消、退出之前调（在「引擎停循环、等在飞的那张退出」这个窗口里插事件）。
     let onCancel = Locked<(DeliveryRequest) async -> Void>({ _ in })
-    private let gate = Gate()
 
     var deliveredIds: [Int] { requests.get().map { Int($0.details.snapshot.mediaId.dropFirst())! } }
 
     func release() {
-        hold.set(false)
-        gate.open()
+        hold.release()
     }
 
     func session<T>(_ body: () async throws -> T) async throws -> T {
@@ -318,14 +376,12 @@ final class FakeDelivery: ItemDelivery, @unchecked Sendable {
     func deliver(_ request: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
         requests.update { $0.append(request) }
         onStart.get()(request)
-        if hold.get() {
-            do {
-                try await gate.wait()
-            } catch {
-                cancelled.update { $0.append(request.orderId) }
-                await onCancel.get()(request)
-                throw error
-            }
+        do {
+            try await hold.waitIfHeld()
+        } catch {
+            cancelled.update { $0.append(request.orderId) }
+            await onCancel.get()(request)
+            throw error
         }
         await progress.get()(request, onProgress)
         if reportsBytes.get() { onProgress(request.details.sizeBytes) }

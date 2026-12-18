@@ -68,6 +68,19 @@ public struct PickedBatchSummary: Codable, Equatable, Sendable {
     public var notReached: Int { total - delivered - alreadyThere }
 }
 
+/// 手选队列的原子化快照，绑定批次代次以隔离新旧手选批次。
+public struct PickedQueueState: Equatable, Sendable {
+    public let batchGeneration: UInt64
+    public let hasOpen: Bool
+    public let summary: PickedBatchSummary?
+
+    public init(batchGeneration: UInt64 = 0, hasOpen: Bool = false, summary: PickedBatchSummary? = nil) {
+        self.batchGeneration = batchGeneration
+        self.hasOpen = hasOpen
+        self.summary = summary
+    }
+}
+
 /// 引擎看到的手选存取（取件 / 记结局）。
 public protocol PickedStore: Sendable {
     func hasOpen() -> Bool
@@ -98,6 +111,7 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     private let lock = NSLock()
     private var ledger: Ledger
     private var entries: [Entry] = []
+    private var batchGeneration: UInt64 = 0
     private var changed: (@Sendable () -> Void)?
 
     public init(directory: URL, logger: CoreLogger = NoopLogger()) {
@@ -121,15 +135,32 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
     /// 有未结束项时按顺序追加；全部结束后才开始新的一批。系统文件句柄可声明不受相册的 100 张限制。
     @discardableResult
     public func addBatch(_ payloads: [(fileName: String, mimeType: String, payload: PickedPayload)]) -> Int {
+        addBatchCapturingGeneration(payloads).added
+    }
+
+    /// 添加手选批次并原子捕获该批次所属单调代次（仅在同一活跃批次内追加时沿用原代次；新开批次时递增）。
+    @discardableResult
+    public func addBatchCapturingGeneration(
+        _ payloads: [(fileName: String, mimeType: String, payload: PickedPayload)]
+    ) -> (added: Int, batchGeneration: UInt64) {
         let unlimited = payloads.allSatisfy {
             guard let file = $0.payload as? PickedFilePayload else { return false }
             return file.selectionLimit == nil
         }
         let taken = unlimited ? payloads : Array(payloads.prefix(Self.maxPick))
-        guard !taken.isEmpty else { return 0 }
         lock.lock()
+        guard !taken.isEmpty else {
+            let currentGen = batchGeneration
+            lock.unlock()
+            return (0, currentGen)
+        }
         let appending = entries.contains { $0.state == .open || $0.state == .transferring }
-        if !appending { entries = [] }
+        if !appending {
+            entries = []
+            batchGeneration &+= 1
+            if batchGeneration == 0 { batchGeneration = 1 }
+        }
+        let assignedGeneration = batchGeneration
         for p in taken {
             let id = ledger.nextId
             ledger.nextId += 1
@@ -146,7 +177,13 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         let notify = changed
         lock.unlock()
         notify?()
-        return taken.count
+        return (taken.count, assignedGeneration)
+    }
+
+    public func currentState() -> PickedQueueState {
+        lock.lock(); defer { lock.unlock() }
+        let open = entries.contains { $0.state == .open || $0.state == .transferring }
+        return PickedQueueState(batchGeneration: batchGeneration, hasOpen: open, summary: ledger.batch)
     }
 
     public func summary() -> PickedBatchSummary? {
@@ -184,11 +221,13 @@ public final class PickedQueue: PickedStore, @unchecked Sendable {
         notify?()
     }
 
-    /// 断开 / 重新配对：清空队列与汇总（序号计数保留，免得下次与桌面上残留的 tuple 撞号）。
+    /// 断开 / 重新配对：清空队列与汇总（序号计数保留，免得下次与桌面上残留的 tuple 撞号；批次代次递增使旧代次失效）。
     public func clearAll() {
         lock.lock()
         entries = []
         ledger.batch = nil
+        batchGeneration &+= 1
+        if batchGeneration == 0 { batchGeneration = 1 }
         persistLocked()
         let notify = changed
         lock.unlock()

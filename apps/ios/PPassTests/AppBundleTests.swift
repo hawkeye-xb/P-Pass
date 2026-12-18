@@ -306,4 +306,36 @@ final class AppBundleTests: XCTestCase {
         XCTAssertEqual(snap.context?.isForeground, true)
         XCTAssertTrue(snap.checks.allSatisfy { $0 })
     }
+
+    /// #2427 R4（GEL4n）：仅当 `engine.pause()` 确实接受并进入暂停态时，才调 `finishForUserPause()` 收口持续任务；
+    /// 若引擎已先切入 `.waiting(.executionBlocked)` 导致 `pause()` 返回 `false`，绝不得误撤待接力请求。
+    func testPauseForUserActionOnlyFinishesContinuedTaskWhenEngineAcceptsPause() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var cancelBackfillCount = 0
+            var finishPauseCount = 0
+            func incBackfill() { lock.lock(); cancelBackfillCount += 1; lock.unlock() }
+            func incFinish() { lock.lock(); finishPauseCount += 1; lock.unlock() }
+        }
+
+        let rejectedCounter = Counter()
+        let acceptedRejection = await LiveBackend.pauseForUserAction(
+            cancelBackfill: { rejectedCounter.incBackfill() },
+            pauseEngine: { false },
+            finishContinuedForUserPause: { rejectedCounter.incFinish() }
+        )
+        XCTAssertFalse(acceptedRejection)
+        XCTAssertEqual(rejectedCounter.cancelBackfillCount, 1)
+        XCTAssertEqual(rejectedCounter.finishPauseCount, 0, "pauseEngine 返回 false 时绝不能误调 finishForUserPause")
+
+        let acceptedCounter = Counter()
+        let acceptedPause = await LiveBackend.pauseForUserAction(
+            cancelBackfill: { acceptedCounter.incBackfill() },
+            pauseEngine: { true },
+            finishContinuedForUserPause: { acceptedCounter.incFinish() }
+        )
+        XCTAssertTrue(acceptedPause)
+        XCTAssertEqual(acceptedCounter.cancelBackfillCount, 1)
+        XCTAssertEqual(acceptedCounter.finishPauseCount, 1)
+    }
 }
