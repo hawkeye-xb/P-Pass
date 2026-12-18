@@ -126,15 +126,16 @@ struct BucketScreen: View {
     }
 
     static func actionButtonTitle(firstTime: Bool, albumCount: Int, folderCount: Int,
-                                  bundle: Bundle = .main, locale: Locale = .current) -> String {
+                                  bundle: Bundle? = nil, locale: Locale? = nil) -> String {
+        let resolvedLocale = locale ?? L.currentLocale
         let base = L.s(firstTime ? "bucket_start" : "bucket_save", bundle: bundle)
-        let albumPart = albumCount > 0 ? String(format: L.s("backup_scope_n", bundle: bundle), locale: locale, arguments: [albumCount]) : nil
-        let folderPart = folderCount > 0 ? String(format: L.s("backup_scope_folder_n", bundle: bundle), locale: locale, arguments: [folderCount]) : nil
+        let albumPart = albumCount > 0 ? String(format: L.s("backup_scope_n", bundle: bundle), locale: resolvedLocale, arguments: [albumCount]) : nil
+        let folderPart = folderCount > 0 ? String(format: L.s("backup_scope_folder_n", bundle: bundle), locale: resolvedLocale, arguments: [folderCount]) : nil
         let summary = [albumPart, folderPart].compactMap { $0 }.joined(separator: " · ")
         if summary.isEmpty {
-            return String(format: L.s("bucket_action_empty", bundle: bundle), locale: locale, arguments: [base])
+            return String(format: L.s("bucket_action_empty", bundle: bundle), locale: resolvedLocale, arguments: [base])
         }
-        return String(format: L.s("bucket_action_with_summary", bundle: bundle), locale: locale, arguments: [base, summary])
+        return String(format: L.s("bucket_action_with_summary", bundle: bundle), locale: resolvedLocale, arguments: [base, summary])
     }
 
     /// 首次加载不预选任何来源；已保存但当前不可见的相册保留在集合中，避免权限切换后丢范围。
@@ -418,7 +419,7 @@ struct BucketScreen: View {
     }
 
     /// 「某天起的照片」选项：保存过某天用该天，否则用今天（保存时按当天零点落盘）。
-    static func sinceOptionLabel(_ saved: BackupSince?, now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
+    static func sinceOptionLabel(_ saved: BackupSince?, now: Date, calendar: Calendar = .current, locale: Locale = L.currentLocale) -> String {
         let start: Date
         if case .since(let ms)? = saved {
             start = Date(timeIntervalSince1970: Double(ms) / 1000)

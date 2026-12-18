@@ -99,6 +99,11 @@ jobs:
           tools/ios/check-no-color-literals.sh --self-test
           tools/ios/check-no-color-literals.sh
 
+      - name: No i18n leaks (locale/bundle bypass, hardcoded CJK, en resources)
+        run: |
+          python3 tools/check-i18n-leaks.py --self-test
+          python3 tools/check-i18n-leaks.py
+
       - name: Privacy manifest self-test and Swift API scan
         run: |
           python3 tools/ios/check-privacy-manifest.py --self-test

@@ -274,7 +274,7 @@ enum BuyoutProjection {
                 statMetrics.append(
                     BuyoutStatMetricModel(
                         id: "freedSpace",
-                        value: ByteCountFormatter.string(fromByteCount: ledgerFreed, countStyle: .file),
+                        value: L.byteCount(ledgerFreed, locale: resolvedLocale),
                         label: L.s("ios_buyout_stat_freed_label", bundle: bundle),
                         accessibilityIdentifier: "buyoutStatsFreedSpace"
                     )
@@ -283,7 +283,7 @@ enum BuyoutProjection {
                 statMetrics.append(
                     BuyoutStatMetricModel(
                         id: "confirmedBytes",
-                        value: ByteCountFormatter.string(fromByteCount: effectiveConfirmedBytes, countStyle: .file),
+                        value: L.byteCount(effectiveConfirmedBytes, locale: resolvedLocale),
                         label: L.s("ios_buyout_stat_total_bytes_label", bundle: bundle),
                         accessibilityIdentifier: "buyoutStatsFreedSpace"
                     )

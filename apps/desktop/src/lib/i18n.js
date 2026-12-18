@@ -40,11 +40,19 @@ export function localeForPref(pref) {
   return p === "system" ? localeFor(systemLang()) : p;
 }
 
+function syncDocumentLang(locale) {
+  if (typeof document !== "undefined" && document?.documentElement) {
+    document.documentElement.lang = locale === "zh" ? "zh-CN" : "en";
+  }
+}
+
 let current = localeForPref(readLangPref());
+syncDocumentLang(current);
 
 /** Force a locale (tests, and applyLangPref below). */
 export function setLocale(lang) {
   current = localeFor(lang);
+  syncDocumentLang(current);
 }
 
 /**

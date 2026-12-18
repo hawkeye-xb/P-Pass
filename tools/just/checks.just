@@ -86,6 +86,8 @@ mobile-static-check:
   python3 tools/ios/gen-strings.py --check
   python3 tools/check-dead-i18n.py --self-test > /dev/null
   python3 tools/check-dead-i18n.py
+  python3 tools/check-i18n-leaks.py --self-test > /dev/null
+  python3 tools/check-i18n-leaks.py
   python3 tools/check-desktop-dead-components.py --self-test > /dev/null
   python3 tools/check-desktop-dead-components.py
   tools/ios/check-no-color-literals.sh --self-test > /dev/null
@@ -435,6 +437,10 @@ bump-version-test:
 dead-i18n-test:
   @bash tools/test-check-dead-i18n.sh
 
+i18n-leaks-test:
+  @python3 tools/check-i18n-leaks.py --self-test > /dev/null
+  @python3 tools/check-i18n-leaks.py
+
 # 流程与发版闸门禁的自测：本地 ci / ci-docs 与 CI（ci-docs.yml 的 flow-tests job）共用这一份清单。
 doc-anchors-test:
   @bash tools/test-check-doc-anchors.sh
@@ -442,7 +448,7 @@ doc-anchors-test:
 changelog-section-test:
   @bash tools/test-changelog-section.sh
 
-flow-tests: doc-anchors-test changelog-section-test hooks-test flow-engine-test flow-ci-review-test flow-gate-status-test macos-runner-test main-red-test ci-lane-invariants-test release-verify-gate-test ui-regress-judge-test ci-download-resilience-test fetch-ffmpeg-test bump-version-test version-bump-i18n-test clean-local-builds-test e3-test dead-i18n-test desktop-dead-components-test pr-watch-test
+flow-tests: doc-anchors-test changelog-section-test hooks-test flow-engine-test flow-ci-review-test flow-gate-status-test macos-runner-test main-red-test ci-lane-invariants-test release-verify-gate-test ui-regress-judge-test ci-download-resilience-test fetch-ffmpeg-test bump-version-test version-bump-i18n-test clean-local-builds-test e3-test dead-i18n-test i18n-leaks-test desktop-dead-components-test pr-watch-test
   @bash tools/test-ci-paths.sh
   @python3 -B -I tools/test-ci-impact.py
   @echo "==> flow-tests: green ✅"

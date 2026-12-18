@@ -56,12 +56,12 @@ class SourceCardsTest {
                     SourceCard(
                         title = "Camera", countLabel = "4 张", kind = SourceKind.ALBUM, kindLabel = "相册",
                         selected = true, selectedDescription = "已选择", unselectedDescription = "未选择",
-                        onClick = {}, cover = {}, tag = "album",
+                        onClick = {}, menuContentDescription = "更多操作", cover = {}, tag = "album",
                     )
                     SourceCard(
                         title = "Blackmagic", countLabel = "2 张", kind = SourceKind.FOLDER, kindLabel = "文件夹",
                         selected = false, selectedDescription = "已选择", unselectedDescription = "未选择",
-                        onClick = {}, cover = {}, tag = "folder",
+                        onClick = {}, menuContentDescription = "更多操作", cover = {}, tag = "folder",
                     )
                     AddSourceCard(label = "添加文件夹", actionContentDescription = "动作", onClick = {}, tag = "add")
                 }
@@ -83,7 +83,7 @@ class SourceCardsTest {
                 SourceCard(
                     title = "Blackmagic", countLabel = "2 张", kind = SourceKind.FOLDER, kindLabel = "文件夹",
                     selected = true, selectedDescription = "已选择", unselectedDescription = "未选择",
-                    onClick = {}, cover = {},
+                    onClick = {}, menuContentDescription = "更多操作", cover = {},
                 )
             }
         }
@@ -101,7 +101,7 @@ class SourceCardsTest {
                 SourceCard(
                     title = "Camera", countLabel = "4 张", kind = SourceKind.ALBUM, kindLabel = "相册",
                     selected = false, selectedDescription = "已选择", unselectedDescription = "未选择",
-                    onClick = {}, cover = {},
+                    onClick = {}, menuContentDescription = "更多操作", cover = {},
                 )
             }
         }
@@ -133,7 +133,7 @@ class SourceCardsTest {
                 SourceCard(
                     title = "Blackmagic", countLabel = "2 张", kind = SourceKind.FOLDER, kindLabel = "文件夹",
                     selected = false, selectedDescription = "已选择", unselectedDescription = "未选择",
-                    onClick = {}, cover = {},
+                    onClick = {}, menuContentDescription = "更多操作", cover = {},
                     menuActions = listOf(
                         SourceMenuAction("重新授权") {},
                         SourceMenuAction("移除") { removed = true },
@@ -160,7 +160,7 @@ class SourceCardsTest {
                     SourceCard(
                         title = "Blackmagic", countLabel = "2 张", kind = SourceKind.FOLDER, kindLabel = "文件夹",
                         selected = false, selectedDescription = "已选择", unselectedDescription = "未选择",
-                        onClick = { sourceClicked = true }, cover = {},
+                        onClick = { sourceClicked = true }, menuContentDescription = "更多操作", cover = {},
                     )
                     AddSourceCard(
                         label = "添加文件夹", actionContentDescription = "动作",
@@ -185,7 +185,7 @@ class SourceCardsTest {
                 SourceCard(
                     title = "Blackmagic", countLabel = "2 张", kind = SourceKind.FOLDER, kindLabel = "文件夹",
                     selected = false, selectedDescription = "已选择", unselectedDescription = "未选择",
-                    onClick = {}, cover = {},
+                    onClick = {}, menuContentDescription = "更多操作", cover = {},
                     menuActions = listOf(SourceMenuAction("移除") {}),
                 )
             }
@@ -208,7 +208,7 @@ class SourceCardsTest {
                             title = "Blackmagic Camera 相机视频与照片备份文件夹 2026 年度归档存放位置 外部硬盘同步",
                             countLabel = "2 张", kind = SourceKind.FOLDER, kindLabel = "文件夹",
                             selected = false, selectedDescription = "已选择", unselectedDescription = "未选择",
-                            onClick = {}, cover = {},
+                            onClick = {}, menuContentDescription = "更多操作", cover = {},
                         )
                     }
                 }
