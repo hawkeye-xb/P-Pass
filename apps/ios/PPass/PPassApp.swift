@@ -203,6 +203,7 @@ final class LiveLifecycle {
             inForeground = true
             LaunchOriginRecorder.shared.foregroundReached(logger: backend.logger)
             endFinishing(expired: false)
+            backend.continuedBackup.cancelPending(reason: "foreground_active")
             backend.setActive(true)
         case .background:
             inForeground = false

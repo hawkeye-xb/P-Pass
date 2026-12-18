@@ -354,12 +354,7 @@ final class LiveBackend: @unchecked Sendable {
         )
         continuedBackup = ContinuedBackupController(
             logger: logger,
-            formatCopy: { display in
-                (
-                    title: L.s("continued_backup_title"),
-                    subtitle: L.f("continued_backup_subtitle", display.currentItemIndex, display.totalItems, display.percent)
-                )
-            }
+            formatCopy: Self.formatContinuedBackupCopy
         )
 
         let plane = self.plane
@@ -1037,6 +1032,31 @@ final class LiveBackend: @unchecked Sendable {
         await evaluateNotices(useCachedAlbumsOnly: true)
     }
 
+    static func formatContinuedBackupCopy(_ display: ContinuedBackupDisplay) -> (title: String, subtitle: String) {
+        switch display.phase {
+        case .inProgress:
+            return (
+                title: L.s("continued_backup_title"),
+                subtitle: L.f("continued_backup_subtitle", display.currentItemIndex, display.totalItems, display.percent)
+            )
+        case .completed:
+            return (
+                title: L.s("continued_backup_completed_title"),
+                subtitle: L.f("continued_backup_completed_subtitle", display.totalItems, display.totalItems)
+            )
+        case .paused:
+            return (
+                title: L.s("continued_backup_paused_title"),
+                subtitle: L.s("continued_backup_paused_subtitle")
+            )
+        case .waiting:
+            return (
+                title: L.s("continued_backup_paused_title"),
+                subtitle: L.s("continued_backup_waiting_subtitle")
+            )
+        }
+    }
+
     /// 严格前台路径申请 iOS 26+ 持续后台任务（纯后台静默唤醒恒被策略拒绝；iOS 16–25 自动回退 beginBackgroundTask）。
     func requestContinuedBackup(origin: ContinuedBackupOrigin) {
         guard entitlementAccess.canWriteAndCleanup else { return }
@@ -1353,6 +1373,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
                 Task { _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive) }
             }
         } else {
+            backend.continuedBackup.finishForUserPause()
             await backend.livePhotoBackfill.cancelForUserStop()
             _ = await backend.engine.pause()
         }

@@ -356,6 +356,45 @@ final class BackgroundSchedulingTests: XCTestCase {
         XCTAssertEqual(u2.display, ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 2, percent: 62))
         XCTAssertTrue(u2.shouldUpdateTitle, "项序号切换时应立即刷新锁屏副标题")
     }
+
+    /// #2423：终态分类与未启动 `pending` 撤单策略必须穷尽全量 WaitReason，既不误报红叹号也不误撤待接力队列。
+    func testContinuedBackupPolicyOutcomeAndShouldCancelPending() {
+        let nonFaultWaits: Set<WaitReason> = [.wifi, .battery, .disabled]
+        for reason in WaitReason.allCases {
+            let view = EngineView(state: .waiting, waitReason: reason)
+            let outcome = ContinuedBackupPolicy.outcome(for: view)
+            if nonFaultWaits.contains(reason) {
+                XCTAssertEqual(outcome, .waitingNonFault(reason), "\(reason.rawValue) 属于非故障策略等待，应干净收口")
+                XCTAssertTrue(outcome.taskSucceeded)
+            } else {
+                XCTAssertEqual(outcome, .failed(reason), "\(reason.rawValue) 属于故障或租约受阻，必须报失败")
+                XCTAssertFalse(outcome.taskSucceeded)
+            }
+        }
+        // 显式守护 #2308 INV-2 + INV-4 与 iCloud 拉取失败：绝不伪造 success: true
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable)), .failed(.desktopUnreachable))
+        XCTAssertFalse(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .desktopUnreachable)).taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .originalUnavailable)), .failed(.originalUnavailable))
+        XCTAssertFalse(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: .originalUnavailable)).taskSucceeded)
+
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .idle)), .completed)
+        XCTAssertTrue(ContinuedBackupPolicy.outcome(for: EngineView(state: .idle)).taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .paused)), .pausedByUser)
+        XCTAssertTrue(ContinuedBackupPolicy.outcome(for: EngineView(state: .paused)).taskSucceeded)
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .waiting, waitReason: nil)), .failed(nil))
+        XCTAssertEqual(ContinuedBackupPolicy.outcome(for: EngineView(state: .running)), .failed(nil))
+
+        // shouldCancelPending 判定
+        XCTAssertNil(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .running), hasOpenPicked: false))
+        XCTAssertNil(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .running), hasOpenPicked: true))
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .idle), hasOpenPicked: false), .completed)
+        XCTAssertNil(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .idle), hasOpenPicked: true), "切后台暂时打断手选时必须保留 pending 等待接力")
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .paused), hasOpenPicked: false), .pausedByUser)
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .paused), hasOpenPicked: true), .pausedByUser)
+        XCTAssertNil(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .executionBlocked), hasOpenPicked: false), "宽限期到期转 executionBlocked 时必须保留 pending 等待 handleLaunch 接力")
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .wifi), hasOpenPicked: false), .waitingNonFault(.wifi))
+        XCTAssertEqual(ContinuedBackupPolicy.shouldCancelPending(view: EngineView(state: .waiting, waitReason: .desktopUnreachable), hasOpenPicked: false), .failed(.desktopUnreachable))
+    }
 }
 
 final class BackgroundRunTests: XCTestCase {
@@ -561,6 +600,19 @@ final class BackgroundRunTests: XCTestCase {
 
 #if canImport(BackgroundTasks) && canImport(UIKit)
 final class BackgroundTasksBridgeTests: XCTestCase {
+    private final class FakeContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
+        let identifier: String
+        let progress = Progress(totalUnitCount: 0)
+        let titles = Locked<[(String, String)]>([])
+        let expiration = Locked<(@Sendable () -> Void)?>(nil)
+        let completions = Locked<[Bool]>([])
+
+        init(identifier: String) { self.identifier = identifier }
+        func updateTitle(_ title: String, subtitle: String) { titles.update { $0.append((title, subtitle)) } }
+        func setExpirationHandler(_ handler: (@Sendable () -> Void)?) { expiration.set(handler) }
+        func setTaskCompleted(success: Bool) { completions.update { $0.append(success) } }
+    }
+
     /// PPassBackgroundTasks.register 必须一次性注册全部三个 identifier（refresh / backup / backup.nightly），不短路。
     func testRegisterRegistersShortDaytimeAndNightlyIdentifiers() {
         var registered: [String] = []
@@ -635,19 +687,6 @@ final class BackgroundTasksBridgeTests: XCTestCase {
     /// 4) 到期走 `expireContinued`（绝不置 `paused`）且 `setTaskCompleted` 经 `CompletionOnce` 仅调用一次；
     /// 5) 正常跑完拉满 100% 并以 `success = true` 单次收口；断开时 `cancelAll` 撤销挂起请求。
     func testContinuedBackupControllerLifecycleCompletionOnceAndExpirationInvariant() async throws {
-        final class FakeContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
-            let identifier: String
-            let progress = Progress(totalUnitCount: 0)
-            let titles = Locked<[(String, String)]>([])
-            let expiration = Locked<(@Sendable () -> Void)?>(nil)
-            let completions = Locked<[Bool]>([])
-
-            init(identifier: String) { self.identifier = identifier }
-            func updateTitle(_ title: String, subtitle: String) { titles.update { $0.append((title, subtitle)) } }
-            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) { expiration.set(handler) }
-            func setTaskCompleted(success: Bool) { completions.update { $0.append(success) } }
-        }
-
         let dir = TempDir()
         let window = ExecutionWindow()
         let control = FlowControlStore(directory: dir.url)
@@ -748,16 +787,6 @@ final class BackgroundTasksBridgeTests: XCTestCase {
     ///    而不是见引擎 idle 就空跑直接收口。
     func testContinuedBackupControllerResumesPickedInterruptedByImmediateBackgroundBeforeLaunch() async throws {
         struct StubPayload: PickedPayload {}
-        final class FakeContinuedHandle: ContinuedProcessingTaskHandle, @unchecked Sendable {
-            let identifier: String
-            let progress = Progress(totalUnitCount: 0)
-            let completions = Locked<[Bool]>([])
-
-            init(identifier: String) { self.identifier = identifier }
-            func updateTitle(_ title: String, subtitle: String) {}
-            func setExpirationHandler(_ handler: (@Sendable () -> Void)?) {}
-            func setTaskCompleted(success: Bool) { completions.update { $0.append(success) } }
-        }
 
         let dir = TempDir()
         let window = ExecutionWindow()
@@ -823,6 +852,342 @@ final class BackgroundTasksBridgeTests: XCTestCase {
                        "handleLaunch 必须接力把切后台前被打断的手选全部传完（去掉补发触发本例必红）")
         XCTAssertEqual(handle.progress.completedUnitCount, handle.progress.totalUnitCount)
         XCTAssertFalse(window.hasContinuedTask)
+    }
+
+    /// #2423 缺陷 1：正常完成必须绕过 1.0s 节流刷新完成态标题与 100% 进度，再调用 `setTaskCompleted(success: true)`。
+    func testContinuedBackupControllerCompletesWithFinalTitleBypassingThrottle() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(directory: dir, lease: window)
+        rig.photo(1, generation: 1)
+        rig.delivery.hold.set(true)
+        await rig.start()
+
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            titleThrottleInterval: 60.0
+        )
+        controller.setTarget(engine: rig.engine, window: window)
+
+        window.setAppActive(true)
+        await rig.engine.trigger(.userContinue)
+        await eventually("delivery in flight") { rig.delivery.requests.get().count == 1 }
+
+        let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let req = try XCTUnwrap(submitted.get().first)
+        let handle = FakeContinuedHandle(identifier: req.id)
+        req.launch(handle)
+
+        // 在 60s 大节流窗口内刚推过 99% 标题，紧接着立即完成，终态标题仍必须立即刷新为完成态 100%。
+        controller.updateProgress(
+            view: EngineView(
+                state: .running,
+                pending: 1,
+                doneThisRound: 0,
+                current: CurrentItem(orderId: 1, fileName: "IMG_1.HEIC", bytesSent: 999, totalBytes: 1_000)
+            ),
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        XCTAssertEqual(handle.titles.get().count, 1)
+
+        rig.delivery.release()
+        await eventually("continued task finished with completed title") { handle.completions.get().count == 1 }
+
+        XCTAssertEqual(handle.completions.get(), [true])
+        XCTAssertGreaterThan(handle.progress.totalUnitCount, 0)
+        XCTAssertEqual(handle.progress.completedUnitCount, handle.progress.totalUnitCount)
+        let lastTitle = try XCTUnwrap(handle.titles.get().last)
+        XCTAssertEqual(lastTitle.0, "Backup complete")
+        XCTAssertEqual(lastTitle.1, "Completed 1 of 1 · 100%")
+        XCTAssertFalse(window.hasContinuedTask)
+    }
+
+    /// #2423 缺陷 2：未启动 `pending` 请求在完成（无手选 idle）、回前台、主动暂停与非接力等待时必须立即撤销，
+    /// 且若撤单与系统 `handleLaunch` 并发竞争也能按对应语义干净收口；但保留手选退后台和 `executionBlocked` 待接力请求。
+    func testContinuedBackupControllerCancelsPendingOnIdleForegroundAndPause() async throws {
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(directory: dir, lease: window)
+        await rig.start()
+
+        let openPicked = Locked(false)
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let cancelledIds = Locked<[String]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            },
+            cancelIdentifier: { id in cancelledIds.update { $0.append(id) } },
+            titleThrottleInterval: 60.0
+        )
+        controller.setTarget(engine: rig.engine, window: window, hasOpenPicked: { openPicked.get() })
+
+        let fgCtx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+
+        // A. 传输完成（.idle 且无手选）立即撤单；若系统队列仍迟到拉起，则补全 100% + 完成态标题并报 true
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let reqA = try XCTUnwrap(submitted.get().last)
+        controller.updateProgress(view: EngineView(state: .idle, pending: 0, doneThisRound: 1))
+        XCTAssertEqual(cancelledIds.get(), [reqA.id])
+        let lateHandleA = FakeContinuedHandle(identifier: reqA.id)
+        reqA.launch(lateHandleA)
+        XCTAssertEqual(lateHandleA.completions.get(), [true])
+        XCTAssertEqual(lateHandleA.progress.completedUnitCount, lateHandleA.progress.totalUnitCount)
+        XCTAssertEqual(lateHandleA.titles.get().last?.0, "Backup complete")
+        XCTAssertEqual(lateHandleA.titles.get().last?.1, "Completed 1 of 1 · 100%")
+        XCTAssertFalse(window.hasContinuedTask)
+
+        // B. 回到前台（cancelPending）立即撤单；迟到拉起安静报 true
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let reqB = try XCTUnwrap(submitted.get().last)
+        controller.cancelPending(reason: "foreground_active")
+        XCTAssertEqual(cancelledIds.get().last, reqB.id)
+        let lateHandleB = FakeContinuedHandle(identifier: reqB.id)
+        reqB.launch(lateHandleB)
+        XCTAssertEqual(lateHandleB.completions.get(), [true])
+        XCTAssertFalse(window.hasContinuedTask)
+
+        // C. 用户主动暂停（finishForUserPause）立即撤单；迟到拉起刷新暂停文案并报 true
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let reqC = try XCTUnwrap(submitted.get().last)
+        controller.finishForUserPause()
+        XCTAssertEqual(cancelledIds.get().last, reqC.id)
+        let lateHandleC = FakeContinuedHandle(identifier: reqC.id)
+        reqC.launch(lateHandleC)
+        XCTAssertEqual(lateHandleC.completions.get(), [true])
+        XCTAssertEqual(lateHandleC.titles.get().last?.0, "Backup paused")
+        XCTAssertEqual(lateHandleC.titles.get().last?.1, "Resume anytime in P-Pass")
+        XCTAssertFalse(window.hasContinuedTask)
+
+        // D. .waiting(.executionBlocked) 不误撤，.waiting(.wifi) 立即撤单
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let reqD = try XCTUnwrap(submitted.get().last)
+        let cancelsBeforeD = cancelledIds.get().count
+        controller.updateProgress(view: EngineView(state: .waiting, waitReason: .executionBlocked, pending: 1))
+        XCTAssertEqual(cancelledIds.get().count, cancelsBeforeD, "executionBlocked 必须保留 pending 等待 handleLaunch 接力")
+        controller.updateProgress(view: EngineView(state: .waiting, waitReason: .wifi, pending: 1))
+        XCTAssertEqual(cancelledIds.get().count, cancelsBeforeD + 1)
+        XCTAssertEqual(cancelledIds.get().last, reqD.id)
+
+        // E. .idle 但仍有手选待传（切后台被 onAppBackground 暂时打断）必须保留 pending 不误撤
+        openPicked.set(true)
+        XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: fgCtx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+        let reqE = try XCTUnwrap(submitted.get().last)
+        let cancelsBeforeE = cancelledIds.get().count
+        controller.updateProgress(view: EngineView(state: .idle, pending: 0, doneThisRound: 0))
+        XCTAssertEqual(cancelledIds.get().count, cancelsBeforeE, "手选待传打断回到 idle 时必须保留 pending")
+        controller.cancelPending(reason: "test_cleanup")
+        XCTAssertEqual(cancelledIds.get().last, reqE.id)
+    }
+
+    /// #2423 缺陷 3：主动暂停（无论经 finishForUserPause 或引擎直接 pause）与非故障 `.waiting(.wifi)` 均干净收口不亮红叹号，
+    /// 而真实故障 `.waiting(.desktopStorageFull)` 仍报 `success: false`。
+    func testContinuedBackupControllerUserPauseAndNonFaultWaitingFinishCleanly() async throws {
+        // 1) 活跃会话下调 finishForUserPause()：保留真实进度（不虚报 100%）、刷新暂停文案并传 success = true
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig(directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.photo(2, generation: 2)
+            rig.delivery.hold.set(true)
+            await rig.start()
+
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                titleThrottleInterval: 60.0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+
+            window.setAppActive(true)
+            await rig.engine.trigger(.userContinue)
+            await eventually("first delivery held") { rig.delivery.requests.get().count == 1 }
+
+            let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 2, processingPicked: false, hasOpenPicked: false)
+            XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 0)))
+            let req = try XCTUnwrap(submitted.get().first)
+            let handle = FakeContinuedHandle(identifier: req.id)
+            req.launch(handle)
+            controller.updateProgress(
+                view: EngineView(
+                    state: .running,
+                    pending: 2,
+                    doneThisRound: 0,
+                    current: CurrentItem(orderId: 1, fileName: "IMG_1.HEIC", bytesSent: 500, totalBytes: 1_000)
+                ),
+                now: Date(timeIntervalSince1970: 1_800_000_000)
+            )
+            XCTAssertEqual(handle.progress.completedUnitCount, 500)
+            XCTAssertEqual(handle.progress.totalUnitCount, 2_000)
+
+            controller.finishForUserPause()
+            XCTAssertEqual(handle.completions.get(), [true])
+            XCTAssertEqual(handle.progress.completedUnitCount, 500, "主动暂停不得虚报 100% 进度")
+            XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
+            XCTAssertEqual(handle.titles.get().last?.1, "Resume anytime in P-Pass")
+            XCTAssertFalse(window.hasContinuedTask)
+            rig.delivery.release()
+            _ = await rig.engine.pause()
+        }
+
+        // 2) 直接调用 rig.engine.pause()：monitor 观察到 finalView.state == .paused 也必须干净收口
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig(directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.delivery.hold.set(true)
+            await rig.start()
+
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                titleThrottleInterval: 60.0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+
+            window.setAppActive(true)
+            await rig.engine.trigger(.userContinue)
+            await eventually("delivery held before direct pause") { rig.delivery.requests.get().count == 1 }
+
+            let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+            XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+            let req = try XCTUnwrap(submitted.get().first)
+            let handle = FakeContinuedHandle(identifier: req.id)
+            req.launch(handle)
+            window.setAppActive(false)
+
+            let paused = await rig.engine.pause()
+            XCTAssertTrue(paused)
+            await eventually("monitor finished paused session cleanly") { handle.completions.get().count == 1 }
+            XCTAssertEqual(handle.completions.get(), [true])
+            XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
+            XCTAssertEqual(handle.titles.get().last?.1, "Resume anytime in P-Pass")
+            XCTAssertFalse(window.hasContinuedTask)
+        }
+
+        // 3) 非故障等待态 .waiting(.wifi)：干净收口传 success = true 并刷新等待文案
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig(directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.conditions.set(Conditions(wifiOnly: true, onUnmetered: true))
+            rig.delivery.hold.set(true)
+            await rig.start()
+
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                titleThrottleInterval: 60.0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+
+            window.setAppActive(true)
+            await rig.engine.trigger(.userContinue)
+            await eventually("delivery held before wifi switch") { rig.delivery.requests.get().count == 1 }
+
+            let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+            XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+            let req = try XCTUnwrap(submitted.get().first)
+            let handle = FakeContinuedHandle(identifier: req.id)
+            req.launch(handle)
+            window.setAppActive(false)
+
+            rig.conditions.set(Conditions(wifiOnly: true, onUnmetered: false))
+            await rig.engine.onNetworkChanged()
+            await eventually("monitor finished wifi waiting cleanly") { handle.completions.get().count == 1 }
+            XCTAssertEqual(handle.completions.get(), [true])
+            XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
+            XCTAssertEqual(handle.titles.get().last?.1, "Will resume automatically when ready")
+            XCTAssertFalse(window.hasContinuedTask)
+        }
+
+        // 4) 真实故障 .waiting(.desktopStorageFull)：仍必须上报 success = false
+        do {
+            let dir = TempDir()
+            let window = ExecutionWindow()
+            let rig = try Rig(directory: dir, lease: window)
+            rig.photo(1, generation: 1)
+            rig.delivery.hold.set(true)
+            rig.delivery.script.update { $0.append { _ in .peerFailure(.storageFull, code: "STORAGE_FULL") } }
+            await rig.start()
+
+            let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+            let controller = ContinuedBackupController(
+                logger: rig.logger,
+                submitContinued: { id, _, _, onLaunch in
+                    submitted.update { $0.append((id, onLaunch)) }
+                    return true
+                },
+                titleThrottleInterval: 60.0
+            )
+            controller.setTarget(engine: rig.engine, window: window)
+
+            window.setAppActive(true)
+            await rig.engine.trigger(.userContinue)
+            await eventually("delivery held before desktopStorageFull") { rig.delivery.requests.get().count == 1 }
+
+            let ctx = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 1, processingPicked: false, hasOpenPicked: false)
+            XCTAssertTrue(controller.request(origin: .foregroundUserAction, context: ctx, initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0)))
+            let req = try XCTUnwrap(submitted.get().first)
+            let handle = FakeContinuedHandle(identifier: req.id)
+            req.launch(handle)
+            window.setAppActive(false)
+            rig.delivery.release()
+
+            await eventually("monitor reported false on desktopStorageFull") { handle.completions.get().count == 1 }
+            XCTAssertEqual(handle.completions.get(), [false])
+            XCTAssertFalse(window.hasContinuedTask)
+        }
+    }
+
+    /// #2423 缺陷 4：冷启动注册阶段只撤销遗留的 `com.hawkeyexb.ppass.continued.*` 请求，绝不误撤常规后台任务与本进程刚提交的新请求。
+    func testRegisterPurgesStaleContinuedRequestsOnColdStart() {
+        let cancelled = Locked<[String]>([])
+        let currentId = "com.hawkeyexb.ppass.continued.CURRENT-1"
+        let stale1 = "com.hawkeyexb.ppass.continued.STALE-1"
+        let stale2 = "com.hawkeyexb.ppass.continued.STALE-2"
+        let ok = PPassBackgroundTasks.register(
+            registerHandler: { _, _ in true },
+            fetchPendingIdentifiers: { completion in
+                completion([
+                    BackgroundWakePlanner.identifier,
+                    BackgroundWakePlanner.nightlyIdentifier,
+                    BackgroundWakePlanner.shortTaskIdentifier,
+                    stale1,
+                    stale2,
+                    currentId,
+                ])
+            },
+            cancelIdentifier: { id in cancelled.update { $0.append(id) } },
+            isCurrentProcessIdentifier: { $0 == currentId },
+            logger: NoopLogger(),
+            target: { nil }
+        )
+        XCTAssertTrue(ok)
+        XCTAssertEqual(Set(cancelled.get()), Set([stale1, stale2]))
     }
 
     private final class FakeScheduledTaskHandle: ScheduledBackgroundTaskHandle, @unchecked Sendable {

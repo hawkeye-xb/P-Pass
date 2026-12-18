@@ -90,6 +90,17 @@ public enum PPassBackgroundTasks {
             registerHandler: { id, handler in
                 BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil, launchHandler: handler)
             },
+            fetchPendingIdentifiers: { completion in
+                BGTaskScheduler.shared.getPendingTaskRequests { requests in
+                    completion(requests.map(\.identifier))
+                }
+            },
+            cancelIdentifier: { id in
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: id)
+            },
+            isCurrentProcessIdentifier: { id in
+                ContinuedTaskProcessLedger.shared.contains(id)
+            },
             logger: logger,
             target: target
         )
@@ -98,13 +109,41 @@ public enum PPassBackgroundTasks {
     @discardableResult
     static func register(
         registerHandler: (String, @escaping (BGTask) -> Void) -> Bool,
+        fetchPendingIdentifiers: (@escaping @Sendable ([String]) -> Void) -> Void = { $0([]) },
+        cancelIdentifier: @escaping @Sendable (String) -> Void = { _ in },
+        isCurrentProcessIdentifier: @escaping @Sendable (String) -> Bool = { _ in false },
         logger: CoreLogger,
         target: @escaping @Sendable () -> BackgroundTarget?
     ) -> Bool {
         let shortOK = registerShortTask(registerHandler: registerHandler, logger: logger, target: target)
         let longOK = registerLongTask(registerHandler: registerHandler, logger: logger, target: target)
         let nightlyOK = registerNightlyTask(registerHandler: registerHandler, logger: logger, target: target)
+        purgeStaleContinuedRequests(
+            fetchPendingIdentifiers: fetchPendingIdentifiers,
+            cancelIdentifier: cancelIdentifier,
+            isCurrentProcessIdentifier: isCurrentProcessIdentifier,
+            logger: logger
+        )
         return shortOK && longOK && nightlyOK
+    }
+
+    /// 冷启动清理上一进程崩溃或被杀后遗留的 `com.hawkeyexb.ppass.continued.*` 挂起请求，避免重启后弹出僵尸失败岛。
+    static func purgeStaleContinuedRequests(
+        fetchPendingIdentifiers: (@escaping @Sendable ([String]) -> Void) -> Void,
+        cancelIdentifier: @escaping @Sendable (String) -> Void,
+        isCurrentProcessIdentifier: @escaping @Sendable (String) -> Bool,
+        logger: CoreLogger
+    ) {
+        fetchPendingIdentifiers { identifiers in
+            let stale = identifiers.filter {
+                $0.hasPrefix(BackgroundWakePlanner.continuedIdentifierPrefix) && !isCurrentProcessIdentifier($0)
+            }
+            guard !stale.isEmpty else { return }
+            for id in stale {
+                cancelIdentifier(id)
+            }
+            logger.log("continued task: cancelled \(stale.count) stale pending request(s) from previous launch")
+        }
     }
 
     /// 短任务（BGAppRefreshTask）。每次被叫醒先按缓存权限门禁挂下一次；已有其他窗口开着就直接完成；20 秒自收尾；`setTaskCompleted` 必调一次。
@@ -309,12 +348,33 @@ private final class LiveContinuedTaskHandle: ContinuedProcessingTaskHandle, @unc
     }
 }
 
+/// 记录当前进程生命周期内提交过的持续后台任务 identifier，防止冷启动异步清理误撤本进程刚提交的请求。
+private final class ContinuedTaskProcessLedger: @unchecked Sendable {
+    static let shared = ContinuedTaskProcessLedger()
+    private let lock = NSLock()
+    private var submitted: Set<String> = []
+
+    func record(_ identifier: String) {
+        lock.lock()
+        submitted.insert(identifier)
+        lock.unlock()
+    }
+
+    func contains(_ identifier: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return submitted.contains(identifier)
+    }
+}
+
 /// 保证持续后台任务的 `setTaskCompleted(success:)` 与关闭 `continuedTask` 窗口位仅执行一次，
-/// 并在过期发生时同步阻断并发监视 Task 抢跑或误报 `success: true`。
+/// 并在过期发生时同步阻断并发监视 Task 抢跑或误报 `success: true`，同时串行化进度/标题更新与终态收口。
 private final class ContinuedCompletionOnce: @unchecked Sendable {
     private let lock = NSLock()
+    private let handleLock = NSLock()
     private var done = false
     private var expired = false
+    private var handleClosed = false
     private var monitorTask: Task<Void, Never>?
     private let handle: any ContinuedProcessingTaskHandle
     private let window: ExecutionWindow
@@ -348,7 +408,14 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         task?.cancel()
     }
 
-    func complete(success: Bool, allowWhenExpired: Bool = false) {
+    func performHandleUpdate(_ body: () -> Void) {
+        handleLock.lock()
+        defer { handleLock.unlock() }
+        guard !handleClosed else { return }
+        body()
+    }
+
+    func complete(success: Bool, allowWhenExpired: Bool = false, beforeComplete: (() -> Void)? = nil) {
         lock.lock()
         guard !done, allowWhenExpired || !expired else {
             lock.unlock()
@@ -361,7 +428,11 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
         task?.cancel()
         window.setContinuedTask(false)
         onClose(handle.identifier)
+        handleLock.lock()
+        handleClosed = true
+        beforeComplete?()
         handle.setTaskCompleted(success: success)
+        handleLock.unlock()
     }
 }
 
@@ -369,6 +440,7 @@ private final class ContinuedCompletionOnce: @unchecked Sendable {
 /// - 所有 `BGContinuedProcessingTask` / `BGContinuedProcessingTaskRequest` 调用严格隔离在 `@available(iOS 26.0, *)` 内；
 /// - 仅响应经 `ContinuedBackupPolicy.shouldSubmit` 放行的前台用户发起或前台传输切后台请求；
 /// - 持续回推细粒度进度（防大视频 stalled）并节流更新脱敏标题/副标题；
+/// - 在完成、回前台或主动暂停时撤销未启动的 `pending` 请求；终态与主动暂停干净收口并显式刷新标题；
 /// - `expirationHandler` 仅调 `BackgroundRun.expireContinued`（严禁调用 `engine.pause()`）。
 public final class ContinuedBackupController: @unchecked Sendable {
     typealias Submitter = @Sendable (
@@ -387,6 +459,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private struct PendingRequest {
         let identifier: String
         let initialTotalItems: Int
+        var maxTotalItems: Int
+    }
+
+    private enum PendingCancelDisposition {
+        case outcome(ContinuedBackupOutcome, totalItems: Int, currentItemIndex: Int, percent: Int)
+        case returnedToForeground
     }
 
     private struct ActiveSession {
@@ -396,12 +474,15 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let completion: ContinuedCompletionOnce
     }
 
+    private static let maxCancelledPendingHistory = 16
+
     private let lock = NSLock()
     private let logger: CoreLogger
     private let formatCopy: @Sendable (ContinuedBackupDisplay) -> (title: String, subtitle: String)
     private let submitContinued: Submitter
     private let cancelIdentifier: @Sendable (String) -> Void
     private let makeIdentifier: @Sendable () -> String
+    private let onRecordSubmitted: @Sendable (String) -> Void
     private let titleThrottleInterval: TimeInterval
 
     private var target: Target?
@@ -409,6 +490,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private var active: ActiveSession?
     private var latestView: EngineView?
     private var latestPicked: PickedBatchSummary?
+    private var cleanlyCancelledPending: [String: PendingCancelDisposition] = [:]
+    private var cleanlyCancelledOrder: [String] = []
     private var onWindowOpened: (@Sendable () -> Void)?
 
     public convenience init(
@@ -426,6 +509,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             },
             cancelIdentifier: { BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: $0) },
             makeIdentifier: { BackgroundWakePlanner.makeContinuedIdentifier() },
+            onRecordSubmitted: { ContinuedTaskProcessLedger.shared.record($0) },
             titleThrottleInterval: ContinuedBackupProgressTracker.defaultTitleThrottleInterval
         )
     }
@@ -436,6 +520,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         submitContinued: @escaping Submitter,
         cancelIdentifier: @escaping @Sendable (String) -> Void = { _ in },
         makeIdentifier: @escaping @Sendable () -> String = { BackgroundWakePlanner.makeContinuedIdentifier() },
+        onRecordSubmitted: @escaping @Sendable (String) -> Void = { _ in },
         titleThrottleInterval: TimeInterval = ContinuedBackupProgressTracker.defaultTitleThrottleInterval
     ) {
         self.logger = logger
@@ -443,6 +528,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         self.submitContinued = submitContinued
         self.cancelIdentifier = cancelIdentifier
         self.makeIdentifier = makeIdentifier
+        self.onRecordSubmitted = onRecordSubmitted
         self.titleThrottleInterval = titleThrottleInterval
     }
 
@@ -485,9 +571,11 @@ public final class ContinuedBackupController: @unchecked Sendable {
             return true
         }
         identifier = makeIdentifier()
-        pending = PendingRequest(identifier: identifier, initialTotalItems: initialDisplay.totalItems)
+        let safeTotal = max(initialDisplay.totalItems, 1)
+        pending = PendingRequest(identifier: identifier, initialTotalItems: safeTotal, maxTotalItems: safeTotal)
         lock.unlock()
 
+        onRecordSubmitted(identifier)
         let copy = formatCopy(initialDisplay)
         do {
             let accepted = try submitContinued(identifier, copy.title, copy.subtitle) { [weak self] handle in
@@ -507,15 +595,71 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
     }
 
-    /// 引擎状态流回推细粒度进度至活跃持续后台任务句柄（防大视频 stalled）。
+    /// 引擎状态流回推细粒度进度至活跃持续后台任务句柄；若请求尚在 `pending` 阶段且引擎已结束/暂停/进入非接力等待态，立即撤单。
     public func updateProgress(view: EngineView, picked: PickedBatchSummary? = nil, now: Date = Date()) {
+        let pendingCheck: (id: String, hasOpenPicked: @Sendable () -> Bool)?
         lock.lock()
         latestView = view
         latestPicked = picked
+        if var p = pending {
+            let snap = ContinuedBackupSnapshot.from(view: view, picked: picked, includeSettledPicked: true)
+            p.maxTotalItems = max(p.maxTotalItems, snap.totalItems)
+            pending = p
+            if active == nil {
+                pendingCheck = (p.identifier, target?.hasOpenPicked ?? { false })
+            } else {
+                pendingCheck = nil
+            }
+        } else {
+            pendingCheck = nil
+        }
         let session = active
         lock.unlock()
-        guard let session else { return }
-        applyProgress(session: session, view: view, picked: picked, now: now)
+
+        if let session {
+            applyProgress(session: session, view: view, picked: picked, now: now)
+            return
+        }
+        guard let pendingCheck else { return }
+        let openPicked = pendingCheck.hasOpenPicked()
+        guard let outcome = ContinuedBackupPolicy.shouldCancelPending(view: view, hasOpenPicked: openPicked) else {
+            return
+        }
+        cancelPending(matchingIdentifier: pendingCheck.id, outcome: outcome, reason: "engine_\(view.state.rawValue)")
+    }
+
+    /// 回到前台等场景撤销尚未启动的 `pending` 持续任务请求（不影响已拉起的活跃会话）。
+    public func cancelPending(reason: String = "foreground") {
+        lock.lock()
+        guard let p = pending else {
+            lock.unlock()
+            return
+        }
+        pending = nil
+        recordCancelledPendingLocked(p.identifier, disposition: .returnedToForeground)
+        lock.unlock()
+        cancelIdentifier(p.identifier)
+        logger.log("continued task: cancelled pending (\(p.identifier) reason=\(reason))")
+    }
+
+    /// 用户主动暂停时撤销挂起请求，并将活跃持续后台任务干净收口（不报 `success: false` 红叹号）。
+    public func finishForUserPause() {
+        lock.lock()
+        let p = pending
+        let a = active
+        pending = nil
+        if let p {
+            let disposition = makeDispositionLocked(for: .pausedByUser, pending: p)
+            recordCancelledPendingLocked(p.identifier, disposition: disposition)
+        }
+        lock.unlock()
+        if let p {
+            cancelIdentifier(p.identifier)
+            logger.log("continued task: cancelled pending on user pause (\(p.identifier))")
+        }
+        if let a {
+            finishSession(a, outcome: .pausedByUser, reason: "user_pause")
+        }
     }
 
     /// 断开配对时撤掉挂起的持续后台请求并收口活跃会话。
@@ -525,6 +669,10 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let a = active
         pending = nil
         active = nil
+        if let p {
+            let disposition = makeDispositionLocked(for: .failed(nil), pending: p)
+            recordCancelledPendingLocked(p.identifier, disposition: disposition)
+        }
         lock.unlock()
         if let p {
             cancelIdentifier(p.identifier)
@@ -533,6 +681,44 @@ public final class ContinuedBackupController: @unchecked Sendable {
         if let a {
             a.completion.complete(success: false, allowWhenExpired: true)
             logger.log("continued task: completed active as cancelled (\(a.identifier))")
+        }
+    }
+
+    private func cancelPending(matchingIdentifier identifier: String, outcome: ContinuedBackupOutcome, reason: String) {
+        lock.lock()
+        guard let p = pending, p.identifier == identifier else {
+            lock.unlock()
+            return
+        }
+        pending = nil
+        let disposition = makeDispositionLocked(for: outcome, pending: p)
+        recordCancelledPendingLocked(p.identifier, disposition: disposition)
+        lock.unlock()
+        cancelIdentifier(p.identifier)
+        logger.log("continued task: cancelled pending (\(p.identifier) reason=\(reason))")
+    }
+
+    private func makeDispositionLocked(for outcome: ContinuedBackupOutcome, pending: PendingRequest) -> PendingCancelDisposition {
+        let snapshot: ContinuedBackupSnapshot
+        if let view = latestView {
+            snapshot = ContinuedBackupSnapshot.from(view: view, picked: latestPicked, includeSettledPicked: true)
+        } else {
+            snapshot = ContinuedBackupSnapshot(completedItems: 0, totalItems: max(pending.maxTotalItems, 1))
+        }
+        let total = max(pending.maxTotalItems, snapshot.totalItems, 1)
+        let itemIndex = min(snapshot.completedItems + 1, total)
+        let percent = min(max(Int((Double(snapshot.completedItems) * 100.0 / Double(total)).rounded(.down)), 0), 100)
+        return .outcome(outcome, totalItems: total, currentItemIndex: itemIndex, percent: percent)
+    }
+
+    private func recordCancelledPendingLocked(_ identifier: String, disposition: PendingCancelDisposition) {
+        if cleanlyCancelledPending[identifier] == nil {
+            cleanlyCancelledOrder.append(identifier)
+        }
+        cleanlyCancelledPending[identifier] = disposition
+        while cleanlyCancelledOrder.count > Self.maxCancelledPendingHistory {
+            let evicted = cleanlyCancelledOrder.removeFirst()
+            cleanlyCancelledPending.removeValue(forKey: evicted)
         }
     }
 
@@ -554,6 +740,12 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
     private func handleLaunch(_ handle: any ContinuedProcessingTaskHandle) {
         lock.lock()
+        if let cancelledDisposition = cleanlyCancelledPending.removeValue(forKey: handle.identifier) {
+            cleanlyCancelledOrder.removeAll { $0 == handle.identifier }
+            lock.unlock()
+            finishCancelledPendingLaunch(handle, disposition: cancelledDisposition)
+            return
+        }
         guard let t = target, let p = pending, p.identifier == handle.identifier else {
             lock.unlock()
             logger.log("continued task: launched without matching pending request (\(handle.identifier)); finishing")
@@ -562,7 +754,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         }
         pending = nil
         let tracker = ContinuedBackupProgressTracker(
-            initialTotalItems: p.initialTotalItems,
+            initialTotalItems: p.maxTotalItems,
             titleThrottleInterval: titleThrottleInterval
         )
         let completion = ContinuedCompletionOnce(handle: handle, window: t.window) { [weak self] id in
@@ -575,7 +767,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         let notifyOpened = onWindowOpened
         lock.unlock()
 
-        let initialTotalUnits = Int64(max(p.initialTotalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
+        let initialTotalUnits = Int64(max(p.maxTotalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
         handle.progress.totalUnitCount = initialTotalUnits
         handle.progress.completedUnitCount = 0
 
@@ -614,25 +806,70 @@ public final class ContinuedBackupController: @unchecked Sendable {
             guard !completion.isExpired, !Task.isCancelled else { return }
             let finalView = await t.engine.view
             guard !completion.isExpired, !Task.isCancelled else { return }
-            let ok = finalView.state == .idle
-            if ok {
-                let done = tracker.completeAll()
-                handle.progress.totalUnitCount = done.totalUnitCount
-                handle.progress.completedUnitCount = done.completedUnitCount
-            }
-            self?.logger.log("continued task: finished (\(handle.identifier) state=\(finalView.state.rawValue) ok=\(ok))")
-            completion.complete(success: ok)
+            let outcome = ContinuedBackupPolicy.outcome(for: finalView)
+            self?.finishSession(session, outcome: outcome, reason: "engine_\(finalView.state.rawValue)")
         }
         completion.attachMonitor(monitor)
     }
 
+    private func finishCancelledPendingLaunch(
+        _ handle: any ContinuedProcessingTaskHandle,
+        disposition: PendingCancelDisposition
+    ) {
+        let success: Bool
+        switch disposition {
+        case .returnedToForeground:
+            success = true
+        case .outcome(let outcome, let totalItems, let currentItemIndex, let percent):
+            success = outcome.taskSucceeded
+            if outcome == .completed {
+                let units = Int64(max(totalItems, 1)) * ContinuedBackupProgressTracker.unitsPerItem
+                handle.progress.totalUnitCount = units
+                handle.progress.completedUnitCount = units
+            }
+            if let display = ContinuedBackupDisplay.terminal(
+                for: outcome,
+                totalItems: totalItems,
+                currentItemIndex: currentItemIndex,
+                percent: percent
+            ) {
+                let copy = formatCopy(display)
+                handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
+        }
+        logger.log("continued task: late launch after cancel (\(handle.identifier) ok=\(success))")
+        handle.setTaskCompleted(success: success)
+    }
+
+    private func finishSession(_ session: ActiveSession, outcome: ContinuedBackupOutcome, reason: String) {
+        let success = outcome.taskSucceeded
+        session.completion.complete(success: success, allowWhenExpired: false) { [formatCopy, logger] in
+            let display: ContinuedBackupDisplay?
+            if outcome == .completed {
+                let done = session.tracker.completeAll()
+                session.handle.progress.totalUnitCount = done.totalUnitCount
+                session.handle.progress.completedUnitCount = done.completedUnitCount
+                display = done.display
+            } else {
+                display = session.tracker.terminalDisplay(for: outcome)
+            }
+            if let display {
+                let copy = formatCopy(display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
+            logger.log("continued task: finished (\(session.identifier) reason=\(reason) ok=\(success))")
+        }
+    }
+
     private func applyProgress(session: ActiveSession, view: EngineView, picked: PickedBatchSummary?, now: Date) {
-        let update = session.tracker.update(view: view, picked: picked, now: now)
-        session.handle.progress.totalUnitCount = update.totalUnitCount
-        session.handle.progress.completedUnitCount = update.completedUnitCount
-        if update.shouldUpdateTitle {
-            let copy = formatCopy(update.display)
-            session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+        session.completion.performHandleUpdate {
+            let update = session.tracker.update(view: view, picked: picked, now: now)
+            session.handle.progress.totalUnitCount = update.totalUnitCount
+            session.handle.progress.completedUnitCount = update.completedUnitCount
+            if update.shouldUpdateTitle {
+                let copy = formatCopy(update.display)
+                session.handle.updateTitle(copy.title, subtitle: copy.subtitle)
+            }
         }
     }
 

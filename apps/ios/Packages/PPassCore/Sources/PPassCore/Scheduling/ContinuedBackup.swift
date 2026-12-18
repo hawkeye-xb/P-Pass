@@ -42,7 +42,7 @@ public struct ContinuedBackupContext: Equatable, Sendable {
     }
 }
 
-/// 持续后台任务提交准入策略。
+/// 持续后台任务提交准入策略与终态归类。
 public enum ContinuedBackupPolicy {
     /// 仅在已配对且严格前台用户发起路径返回 `true`；纯后台静默唤醒与非前台场景恒返回 `false`。
     public static func shouldSubmit(origin: ContinuedBackupOrigin, context: ContinuedBackupContext) -> Bool {
@@ -58,6 +58,80 @@ public enum ContinuedBackupPolicy {
             return context.phase == .running && (context.pending > 0 || context.processingPicked)
         }
     }
+
+    /// 引擎结束或进入等待态时判定持续后台任务的收口语义：
+    /// - `.idle`：正常传完（`success: true`）；
+    /// - `.paused`：用户主动暂停，干净收口不亮红叹号（`success: true`）；
+    /// - `.waiting`：仅 `.wifi` / `.battery` / `.disabled` 等非故障策略条件等待干净收口（`success: true`）；
+    ///   其余（含 `.desktopUnreachable`、`.originalUnavailable`、`.executionBlocked` 与存储/协议错误）如实报 `false`。
+    public static func outcome(for view: EngineView) -> ContinuedBackupOutcome {
+        switch view.state {
+        case .idle:
+            return .completed
+        case .paused:
+            return .pausedByUser
+        case .waiting:
+            guard let reason = view.waitReason else {
+                return .failed(nil)
+            }
+            switch reason {
+            case .wifi, .battery, .disabled:
+                return .waitingNonFault(reason)
+            case .executionBlocked, .notPaired, .desktopUnreachable,
+                 .desktopStorageFull, .desktopLibraryUnavailable, .desktopStorageError,
+                 .desktopInternal, .phoneOutdated, .desktopOutdated,
+                 .unexpectedError, .originalUnavailable, .localStorageFull, .sourceUnavailable:
+                return .failed(reason)
+            }
+        case .running:
+            return .failed(view.waitReason)
+        }
+    }
+
+    /// 当持续任务请求尚处于未启动的 `pending` 阶段时，判断是否应立即撤销。
+    /// - `.idle` 且无手选待传、`paused`、除 `.executionBlocked` 外的 `.waiting`：立即撤销；
+    /// - `.idle` 且仍有手选待传（切后台瞬间被 `onAppBackground` 暂时打断等待 `handleLaunch` 接力）或 `.waiting(.executionBlocked)`：保留等待接力。
+    public static func shouldCancelPending(view: EngineView, hasOpenPicked: Bool) -> ContinuedBackupOutcome? {
+        switch view.state {
+        case .running:
+            return nil
+        case .idle:
+            return hasOpenPicked ? nil : .completed
+        case .paused:
+            return .pausedByUser
+        case .waiting:
+            if view.waitReason == .executionBlocked {
+                return nil
+            }
+            return outcome(for: view)
+        }
+    }
+}
+
+/// 持续后台任务的展示阶段（仅控制脱敏标题/副标题语义，不暴露敏感明细）。
+public enum ContinuedBackupDisplayPhase: Equatable, Sendable {
+    case inProgress
+    case completed
+    case paused
+    case waiting
+}
+
+/// 持续后台任务终态分类。
+public enum ContinuedBackupOutcome: Equatable, Sendable {
+    case completed
+    case pausedByUser
+    case waitingNonFault(WaitReason)
+    case failed(WaitReason?)
+
+    /// 上报给 `BGTask.setTaskCompleted(success:)` 的布尔值：仅真实故障或被系统打断报 `false`。
+    public var taskSucceeded: Bool {
+        switch self {
+        case .completed, .pausedByUser, .waitingNonFault:
+            return true
+        case .failed:
+            return false
+        }
+    }
 }
 
 /// 锁屏与灵动岛展示的脱敏进度数据：类型上不携带原图文件名、相册名、电脑名或节点 ID。
@@ -68,22 +142,68 @@ public struct ContinuedBackupDisplay: Equatable, Sendable {
     public let totalItems: Int
     /// 总体完成百分比（0...100）。
     public let percent: Int
+    /// 当前展示阶段。
+    public let phase: ContinuedBackupDisplayPhase
 
-    public init(currentItemIndex: Int, totalItems: Int, percent: Int) {
+    public init(
+        currentItemIndex: Int,
+        totalItems: Int,
+        percent: Int,
+        phase: ContinuedBackupDisplayPhase = .inProgress
+    ) {
         let safeTotal = max(totalItems, 1)
         self.totalItems = safeTotal
         self.currentItemIndex = min(max(currentItemIndex, 1), safeTotal)
         self.percent = min(max(percent, 0), 100)
+        self.phase = phase
+    }
+
+    /// 构造终态脱敏展示数据（真实故障返回 `nil`）。
+    public static func terminal(
+        for outcome: ContinuedBackupOutcome,
+        totalItems: Int,
+        currentItemIndex: Int,
+        percent: Int
+    ) -> ContinuedBackupDisplay? {
+        switch outcome {
+        case .completed:
+            return ContinuedBackupDisplay(currentItemIndex: totalItems, totalItems: totalItems, percent: 100, phase: .completed)
+        case .pausedByUser:
+            return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: .paused)
+        case .waitingNonFault(let reason):
+            let phase: ContinuedBackupDisplayPhase = reason == .disabled ? .paused : .waiting
+            return ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent, phase: phase)
+        case .failed:
+            return nil
+        }
     }
 }
 
 /// 默认脱敏文案格式化器（无宿主本地化资源时的安全回退；宿主 App 注入 `L.s` / `L.f` 本地化闭包）。
 public enum ContinuedBackupCopy {
     public static func defaultFormat(_ display: ContinuedBackupDisplay) -> (title: String, subtitle: String) {
-        (
-            title: "Backing up photos",
-            subtitle: "Backing up item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
-        )
+        switch display.phase {
+        case .inProgress:
+            return (
+                title: "Backing up photos",
+                subtitle: "Backing up item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
+            )
+        case .completed:
+            return (
+                title: "Backup complete",
+                subtitle: "Completed \(display.totalItems) of \(display.totalItems) · 100%"
+            )
+        case .paused:
+            return (
+                title: "Backup paused",
+                subtitle: "Resume anytime in P-Pass"
+            )
+        case .waiting:
+            return (
+                title: "Backup paused",
+                subtitle: "Will resume automatically when ready"
+            )
+        }
     }
 }
 
@@ -258,12 +378,35 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         )
     }
 
-    /// 正常收尾时推进到 100%。
-    public func completeAll() -> (totalUnitCount: Int64, completedUnitCount: Int64) {
+    /// 正常收尾时推进到 100% 并返回完成态脱敏展示模型。
+    public func completeAll() -> (totalUnitCount: Int64, completedUnitCount: Int64, display: ContinuedBackupDisplay) {
         lock.lock()
         defer { lock.unlock() }
         let totalUnits = Int64(maxTotalItems) * Self.unitsPerItem
         maxCompletedUnits = totalUnits
-        return (totalUnits, totalUnits)
+        let display = ContinuedBackupDisplay(
+            currentItemIndex: maxTotalItems,
+            totalItems: maxTotalItems,
+            percent: 100,
+            phase: .completed
+        )
+        lastDisplay = display
+        return (totalUnits, totalUnits, display)
+    }
+
+    /// 根据引擎终态构造绕过节流的收口展示模型；真实故障返回 `nil`。
+    public func terminalDisplay(for outcome: ContinuedBackupOutcome) -> ContinuedBackupDisplay? {
+        lock.lock()
+        defer { lock.unlock() }
+        let totalItems = max(maxTotalItems, 1)
+        let totalUnits = Int64(totalItems) * Self.unitsPerItem
+        let currentItemIndex = min(lastCompletedItems + 1, totalItems)
+        let percent = Int((Double(maxCompletedUnits) * 100.0 / Double(totalUnits)).rounded(.down))
+        return ContinuedBackupDisplay.terminal(
+            for: outcome,
+            totalItems: totalItems,
+            currentItemIndex: currentItemIndex,
+            percent: percent
+        )
     }
 }

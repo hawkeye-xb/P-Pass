@@ -1,6 +1,7 @@
 #if canImport(BackgroundTasks)
 import BackgroundTasks
 #endif
+@testable import PPass
 import PPassCore
 import XCTest
 
@@ -32,20 +33,68 @@ final class AppBundleTests: XCTestCase {
         XCTAssertEqual(Set(modes), Set(["processing", "fetch"]), "不新增 UIBackgroundModes")
     }
 
-    /// 路径 A 锁屏隐私红线（#2204）：中英文灵动岛/锁屏文案仅包含通用标题与项序号/百分比，
-    /// 不接受且不包含文件名、相册名、电脑名或节点 ID 占位符。
+    /// 路径 A 锁屏隐私红线（#2204 / #2423）：中英文灵动岛/锁屏文案仅包含通用标题与项序号/百分比，
+    /// 不接受且不包含文件名、相册名、电脑名或节点 ID 占位符，且覆盖进行中/已完成/暂停/等待全部四态。
     func testContinuedBackupLocalizedCopyIsGenericAndPrivacySafe() throws {
+        let keys = [
+            "continued_backup_title",
+            "continued_backup_subtitle",
+            "continued_backup_completed_title",
+            "continued_backup_completed_subtitle",
+            "continued_backup_paused_title",
+            "continued_backup_paused_subtitle",
+            "continued_backup_waiting_subtitle",
+        ]
         for lang in ["zh-Hans", "en"] {
             let bundle = try XCTUnwrap(Bundle.main.path(forResource: lang, ofType: "lproj").flatMap(Bundle.init(path:)))
-            let title = bundle.localizedString(forKey: "continued_backup_title", value: "__missing__", table: "IOS")
+            for key in keys {
+                let value = bundle.localizedString(forKey: key, value: "__missing__", table: "IOS")
+                XCTAssertNotEqual(value, "__missing__", "\(lang) 缺 \(key)")
+                XCTAssertFalse(value.contains("%@"), "\(lang) \(key) 不得拼接任意字符串（防文件名/设备名泄露）")
+            }
             let subtitleFormat = bundle.localizedString(forKey: "continued_backup_subtitle", value: "__missing__", table: "IOS")
-            XCTAssertNotEqual(title, "__missing__", "\(lang) 缺 continued_backup_title")
-            XCTAssertNotEqual(subtitleFormat, "__missing__", "\(lang) 缺 continued_backup_subtitle")
-            XCTAssertFalse(title.contains("%@"), "\(lang) 标题不得拼接任意字符串（防文件名/设备名泄露）")
-            XCTAssertFalse(subtitleFormat.contains("%@"), "\(lang) 副标题不得拼接任意字符串（防文件名/相册名泄露）")
             let rendered = String(format: subtitleFormat, locale: Locale(identifier: lang), 2, 10, 45)
             XCTAssertTrue(rendered.contains("2") && rendered.contains("10") && rendered.contains("45%"), "\(lang) 渲染结果应包含项计数与百分比：\(rendered)")
+
+            let completedFormat = bundle.localizedString(forKey: "continued_backup_completed_subtitle", value: "__missing__", table: "IOS")
+            let completedRendered = String(format: completedFormat, locale: Locale(identifier: lang), 10, 10)
+            XCTAssertTrue(completedRendered.contains("10") && completedRendered.contains("100%"), "\(lang) 完成副标题应包含项计数与 100%：\(completedRendered)")
         }
+
+        let suiteName = "AppBundleTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer {
+            L.reset()
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        L.apply(.zh, defaults: defaults)
+        let zhProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
+        XCTAssertEqual(zhProgress.title, "正在备份照片")
+        XCTAssertEqual(zhProgress.subtitle, "正在备份第 2/5 项 · 40%")
+        let zhCompleted = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 5, totalItems: 5, percent: 100, phase: .completed))
+        XCTAssertEqual(zhCompleted.title, "备份已完成")
+        XCTAssertEqual(zhCompleted.subtitle, "已完成 5/5 项 · 100%")
+        let zhPaused = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .paused))
+        XCTAssertEqual(zhPaused.title, "备份已暂停")
+        XCTAssertEqual(zhPaused.subtitle, "可随时在 P-Pass 中继续")
+        let zhWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
+        XCTAssertEqual(zhWaiting.title, "备份已暂停")
+        XCTAssertEqual(zhWaiting.subtitle, "条件满足后自动继续")
+
+        L.apply(.en, defaults: defaults)
+        let enProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
+        XCTAssertEqual(enProgress.title, "Backing up photos")
+        XCTAssertEqual(enProgress.subtitle, "Backing up item 2 of 5 · 40%")
+        let enCompleted = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 5, totalItems: 5, percent: 100, phase: .completed))
+        XCTAssertEqual(enCompleted.title, "Backup complete")
+        XCTAssertEqual(enCompleted.subtitle, "Completed 5 of 5 · 100%")
+        let enPaused = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .paused))
+        XCTAssertEqual(enPaused.title, "Backup paused")
+        XCTAssertEqual(enPaused.subtitle, "Resume anytime in P-Pass")
+        let enWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
+        XCTAssertEqual(enWaiting.title, "Backup paused")
+        XCTAssertEqual(enWaiting.subtitle, "Will resume automatically when ready")
     }
 
     func testStorageRootAppliesLockScreenFileProtectionInAppSandbox() throws {
