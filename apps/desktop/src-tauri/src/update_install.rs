@@ -132,7 +132,7 @@ pub(crate) fn take_startup_receipt<R: Runtime>(app: &AppHandle<R>) -> Option<Sta
 pub(crate) fn confirm_startup<R: Runtime>(
     app: &AppHandle<R>,
     startup: StartupReceipt,
-    installer_failed: impl FnOnce(SystemTime, &str) -> bool,
+    installer_failed: impl FnOnce(SystemTime) -> bool,
 ) {
     let StartupReceipt { receipt, started } = startup;
     let running = app.package_info().version.to_string();
@@ -140,14 +140,21 @@ pub(crate) fn confirm_startup<R: Runtime>(
     let manager = app.state::<ServiceStateManager>();
     let from = &receipt.from;
     if receipt.install_pending {
-        let outcome = if (running == *from || target == Some(running.as_str()))
-            && target.is_some_and(|target| installer_failed(started, target))
-        {
-            UpdateOutcome::Failed("installer reported failure")
-        } else {
-            UpdateOutcome::Unconfirmed { running: &running }
-        };
-        manager.log_update_result("install", from, target, outcome);
+        // NSIS 也为手动安装写同一个失败标记。该标记不含可关联这次请求的标识。
+        if installer_failed(started) {
+            manager.log_update_result(
+                "install",
+                &running,
+                None,
+                UpdateOutcome::Failed("installer reported failure; update attempt unconfirmed"),
+            );
+        }
+        manager.log_update_result(
+            "install",
+            from,
+            target,
+            UpdateOutcome::Unconfirmed { running: &running },
+        );
         return;
     }
     let outcome = if running != *from && target == Some(running.as_str()) {
@@ -816,8 +823,8 @@ mod tests {
 
     fn test_startup(app: &AppHandle<tauri::test::MockRuntime>, marker_dir: &Path) {
         if let Some(receipt) = take_startup_receipt(app) {
-            confirm_startup(app, receipt, |started, target| {
-                crate::installer_failure_since(marker_dir, started, target)
+            confirm_startup(app, receipt, |started| {
+                crate::installer_failure_since(marker_dir, started)
             });
         }
     }
@@ -851,12 +858,28 @@ mod tests {
         let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
         assert_eq!(
             log.matches(
-                "stage=install from=1.0.0 to=2.0.0 result=failed err=installer reported failure"
+                "stage=install from=1.0.0 to=unknown result=failed err=installer reported failure; update attempt unconfirmed"
             )
             .count(),
             1
         );
+        assert!(log.contains("stage=install from=1.0.0 to=2.0.0 result=unconfirmed running=1.0.0"));
+        assert!(!log.contains("to=2.0.0 result=failed"));
         assert!(!log.contains("stage=restart"));
+
+        // A later manual installer could report the same version. The version is not an attempt ID.
+        write_test_receipt(old.handle(), true);
+        fs::write(&marker, "install-failed\r\nversion=2.0.0\r\nservice=0\r\n").unwrap();
+        test_startup(old.handle(), scratch.path());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert_eq!(
+            log.matches("to=unknown result=failed err=installer reported failure")
+                .count(),
+            2
+        );
+        assert!(!log.contains("to=2.0.0 result=failed"));
+        assert!(!old.state::<PendingUpdate>().receipt_path.exists());
+        assert!(marker.exists());
     }
 
     #[test]

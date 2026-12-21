@@ -185,6 +185,7 @@ pub(crate) fn user_stopped_marker(data_dir: &std::path::Path) -> std::path::Path
 /// `launchctl bootout` 在 launchd 里是同一个状态（登记在、job 没加载）。新壳只看 launchd
 /// 现状分不出来，只能凭这份意图判断「是不是我们自己停的」——没有它就按用户停的处理，不拉。
 pub(crate) const UPDATE_PAUSED_MARKER: &str = "desktop-update-paused";
+const UPDATE_PAUSE_CONFIRMED: &[u8] = b"resident service paused by update\n";
 
 /// #1238：壳判断「配过没有」「用户停过没有」时读的东西各在哪。只有这一个入口——
 /// 读的位置必须和写的位置是同一处，否则就是 #1238：Windows 服务形态的配置在
@@ -278,23 +279,44 @@ impl ShellHome {
 
     /// #1300：本壳为更新暂停过后台服务、还没被新壳接手。
     pub(crate) fn update_paused(&self) -> bool {
-        self.state_dir.join(UPDATE_PAUSED_MARKER).exists()
+        std::fs::read(self.state_dir.join(UPDATE_PAUSED_MARKER))
+            .is_ok_and(|record| record == UPDATE_PAUSE_CONFIRMED)
     }
 
-    /// #1300：落 / 清「为更新暂停」。内容只给人看（暂停时刻），判据只看文件在不在。
+    /// 停服务前先写好临时文件。它尚未发布，新壳不能据此恢复服务。
+    pub(crate) fn prepare_update_pause(&self) -> std::io::Result<tempfile::NamedTempFile> {
+        use std::io::Write;
+
+        std::fs::create_dir_all(&self.state_dir)?;
+        let mut staged = tempfile::NamedTempFile::new_in(&self.state_dir)?;
+        staged.write_all(UPDATE_PAUSE_CONFIRMED)?;
+        Ok(staged)
+    }
+
+    /// 只有平台确认本次卸下了服务，才发布可交接给新壳的暂停凭据。
+    pub(crate) fn publish_update_pause(
+        &self,
+        staged: tempfile::NamedTempFile,
+    ) -> std::io::Result<()> {
+        staged
+            .persist(self.state_dir.join(UPDATE_PAUSED_MARKER))
+            .map(|_| ())
+            .map_err(|e| e.error)
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_update_paused(&self, paused: bool) -> std::io::Result<()> {
-        let marker = self.state_dir.join(UPDATE_PAUSED_MARKER);
         if paused {
-            let at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            std::fs::create_dir_all(&self.state_dir)?;
-            return std::fs::write(&marker, format!("paused for update at unix {at}\n"));
+            return self.publish_update_pause(self.prepare_update_pause()?);
         }
-        match std::fs::remove_file(&marker) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+        self.clear_update_pause().map(|_| ())
+    }
+
+    pub(crate) fn clear_update_pause(&self) -> std::io::Result<bool> {
+        match std::fs::remove_file(self.state_dir.join(UPDATE_PAUSED_MARKER)) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
         }
     }
 }
@@ -329,21 +351,26 @@ pub(crate) fn should_pause_for_update(home: &ShellHome, stopped_outside: bool) -
 /// 没停——停过的更新前后都保持停止）、服务管理器里有登记（`resident_service_available`）、
 /// 此刻内核不在线（在线 = 无事可做；登录时 launchd 并发拉起的那份也落在这条，随后
 /// `restart_resident_daemon(false)` 会报 AlreadyRunning，不会二次重启）。
-pub(crate) fn update_resume_needed(home: &ShellHome, registered: bool, online: bool) -> bool {
-    home.update_paused() && registered && !online && self_heal_allowed(home)
+pub(crate) fn update_resume_needed(
+    home: &ShellHome,
+    confirmed_pause: bool,
+    registered: bool,
+    online: bool,
+) -> bool {
+    confirmed_pause && registered && !online && self_heal_allowed(home)
 }
 
-/// #1300：新壳启动对账读「为更新暂停」：先按 [`update_resume_needed`] 判要不要拉，再把标记
-/// 清掉——不管拉不拉，这次更新已由本壳接手，之后同样的现状（登记在、不在线）按用户停的处理。
-/// 清不掉只记日志：留着最多让下一次开窗口再恢复一次「我们自己暂停的」服务。
-pub(crate) fn take_update_resume(home: &ShellHome, registered: bool, online: bool) -> bool {
-    let resume = update_resume_needed(home, registered, online);
-    if home.update_paused() {
-        if let Err(e) = home.set_update_paused(false) {
+/// #1300：读完并清除凭据，新壳须在接受更新命令前接手前一个壳留下的记录。
+/// 旧版在调用暂停前写的记录也收走，但不能作为本次暂停的凭据。
+pub(crate) fn take_update_pause(home: &ShellHome) -> bool {
+    let confirmed = home.update_paused();
+    match home.clear_update_pause() {
+        Ok(taken) => taken && confirmed,
+        Err(e) => {
             eprintln!("#1300: 清「为更新暂停」标记失败：{e}");
+            false
         }
     }
-    resume
 }
 
 /// DESK-60 (#877)：登记缺失时要不要补。与自愈同一条判据——配置过（不是首启，
@@ -422,6 +449,14 @@ pub(crate) fn kernel_convergence_verdict(f: &KernelFacts) -> KernelVerdict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update_resume_needed(home: &ShellHome, registered: bool, online: bool) -> bool {
+        super::update_resume_needed(home, home.update_paused(), registered, online)
+    }
+
+    fn take_update_resume(home: &ShellHome, registered: bool, online: bool) -> bool {
+        super::update_resume_needed(home, take_update_pause(home), registered, online)
+    }
 
     // ── #1060：为更新暂停 / 更新后恢复的判据 ───────────────────────────
 
@@ -519,6 +554,17 @@ mod tests {
         home.set_user_stopped(true).unwrap();
         assert!(!take_update_resume(&home, true, false), "用户停过：不拉");
         assert!(!home.update_paused());
+    }
+
+    #[test]
+    fn legacy_pre_pause_marker_does_not_authorize_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = configured_home(dir.path());
+        let marker = dir.path().join(UPDATE_PAUSED_MARKER);
+        std::fs::write(&marker, b"paused for update at unix 100\n").unwrap();
+
+        assert!(!take_update_resume(&home, true, false));
+        assert!(!marker.exists());
     }
 
     // ── #667 / #732：自动换内核判据 ───────────────────────────────────

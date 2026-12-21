@@ -1189,7 +1189,9 @@ pub(crate) fn pause_resident_with(
     let args = ["bootout".to_string(), format!("gui/{uid}/{AGENT_LABEL}")];
     match run(&args)? {
         (Some(0), _) => Ok(crate::ResidentPause::Paused),
-        (Some(c), _) if BOOTOUT_NOT_LOADED_CODES.contains(&c) => Ok(crate::ResidentPause::Paused),
+        (Some(c), _) if BOOTOUT_NOT_LOADED_CODES.contains(&c) => {
+            Ok(crate::ResidentPause::AlreadyStopped)
+        }
         (code, stderr) => Err(PlatformError::Failed {
             action: "launchctl bootout",
             detail: format!("exit {code:?}: {stderr}"),
@@ -1258,7 +1260,10 @@ mod pause_resident_tests {
         assert_eq!(r.unwrap(), ResidentPause::NotRegistered);
         assert!(!called);
         for code in [3, 113] {
-            assert_eq!(run_with(Some(code)).1.unwrap(), ResidentPause::Paused);
+            assert_eq!(
+                run_with(Some(code)).1.unwrap(),
+                ResidentPause::AlreadyStopped
+            );
         }
         assert!(run_with(Some(1)).1.is_err());
         assert!(run_with(None).1.is_err());

@@ -1887,9 +1887,11 @@ pub enum ResidentRestart {
 /// [`HostingAdapter::pause_resident_daemon`] 的结论。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResidentPause {
-    /// 服务管理器那份已被卸下 / 停下且**不会被它自动重拉**；登记保留，
+    /// 本次调用卸下了常驻服务；登记保留，
     /// [`HostingAdapter::restart_resident_daemon`] 可原样拉回。
     Paused,
+    /// 服务原本就未加载，本次调用没有暂停它。
+    AlreadyStopped,
     /// 本机没有登记常驻服务——什么都没做。
     NotRegistered,
     /// 本平台没有服务管理器语义——什么都没做。

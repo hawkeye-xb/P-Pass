@@ -25,8 +25,9 @@ mod update_install;
 // 每个函数各写一遍 `use ... as _` 已经不划算；提到文件级。
 use distribution::{
     daemon_is_unmanaged, kernel_convergence_verdict, reconcile_autostart_registration,
-    self_heal_allowed, should_pause_for_update, show_wizard, take_update_resume,
-    user_daemon_fallback_allowed, Configured, DaemonAnswer, KernelFacts, KernelVerdict, ShellHome,
+    self_heal_allowed, should_pause_for_update, show_wizard, take_update_pause,
+    update_resume_needed, user_daemon_fallback_allowed, Configured, DaemonAnswer, KernelFacts,
+    KernelVerdict, ShellHome,
 };
 use platform::{HostingAdapter as _, PlatformAdapter as _};
 use serde_json::{json, Value};
@@ -1018,57 +1019,71 @@ fn self_heal_daemon_blocking(app: tauri::AppHandle) -> Result<bool, String> {
         );
         return Ok(false);
     }
-    self_heal_now(&app, "self heal", false)
+    self_heal_now(&app, "self heal")
 }
 
-/// #1060：本壳「为更新暂停了后台服务」的进程内状态。只活在发起更新的这个壳里：
-/// 安装成功 → 旧壳退出、状态随之消失，新壳启动对账负责拉起新版；安装失败 →
-/// `resume_after_failed_update` 清掉它再自愈。不落盘：重启后的壳本来就不在
-/// 暂停窗口里。
+/// #1060：阻止普通自愈和更新暂停并发。只有落盘的暂停结果能授权恢复服务。
 #[derive(Default)]
-struct UpdatePause(std::sync::atomic::AtomicBool);
+struct UpdatePause {
+    active: std::sync::atomic::AtomicBool,
+    inherited: std::sync::atomic::AtomicBool,
+}
 
 impl UpdatePause {
-    fn begin(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    fn for_startup(home: &ShellHome) -> Self {
+        Self {
+            inherited: take_update_pause(home).into(),
+            ..Self::default()
+        }
+    }
+
+    fn take_inherited(&self) -> bool {
+        self.inherited
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn begin(&self) -> bool {
+        !self.active.swap(true, std::sync::atomic::Ordering::SeqCst)
     }
     fn end(&self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.active
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
     fn active(&self) -> bool {
-        self.0.load(std::sync::atomic::Ordering::SeqCst)
+        self.active.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
-/// #1060：下载或安装失败——结束暂停窗口，再按常规判据自愈（用户停过的不拉）。
+/// #1060：下载或安装失败——结束暂停窗口，只恢复本次实际暂停的服务。
 #[tauri::command]
 async fn resume_after_failed_update(app: tauri::AppHandle) -> Result<bool, String> {
     off_main(move || resume_after_failed_update_blocking(app)).await?
 }
 
 fn resume_after_failed_update_blocking(app: tauri::AppHandle) -> Result<bool, String> {
+    restore_after_failed_update(&app, "update failed")
+}
+
+fn restore_after_failed_update(app: &tauri::AppHandle, reason: &str) -> Result<bool, String> {
     recover_failed_update(
         app.state::<UpdatePause>().inner(),
         &ShellHome::current(),
-        || self_heal_now(&app, "update failed", false),
+        resident_service_available(),
+        daemon_online(),
+        || restore_paused_daemon(app, reason),
     )
 }
 
 fn recover_failed_update(
     pause: &UpdatePause,
     home: &ShellHome,
+    registered: bool,
+    online: bool,
     heal: impl FnOnce() -> Result<bool, String>,
 ) -> Result<bool, String> {
+    let confirmed = take_update_pause(home);
     pause.end();
-    // #1300：更新没成，本壳自己接手恢复——标记不留给下一个壳。
-    if let Err(e) = home.set_update_paused(false) {
-        eprintln!("#1300: 清「为更新暂停」标记失败：{e}");
-    }
-    if self_heal_allowed(home) {
-        heal()
-    } else {
-        Ok(false)
-    }
+    recover_updated_service(home, confirmed, registered, online, heal)
 }
 
 /// #2167：覆盖安装替换掉磁盘上的 daemon 后，旧常驻进程仍活着且被签名校验拒为
@@ -1158,17 +1173,12 @@ struct StaleDaemonRestartState(std::sync::Mutex<StaleDaemonRestartGuard>);
 
 /// 自愈本体（前端触发的 `self_heal_daemon` 与壳启动对账共用，#1046）：配置过、且
 /// 不是用户主动停的（`self_heal_allowed`，调用这一刻读盘）才拉。
-fn self_heal_now(
-    app: &tauri::AppHandle,
-    reason: &str,
-    paused_by_update: bool,
-) -> Result<bool, String> {
+fn self_heal_now(app: &tauri::AppHandle, reason: &str) -> Result<bool, String> {
     if !self_heal_allowed(&ShellHome::current()) {
         return Ok(false);
     }
     let manager = app.state::<ServiceStateManager>().inner().clone();
-    // launchd 把本壳为更新做的 bootout 也视作正常停止。只有本壳持有暂停窗口时才越过这条判据。
-    if !paused_by_update && manager.stopped_outside() {
+    if manager.stopped_outside() {
         eprintln!("F7: 常驻服务是被正常停掉的，不自愈");
         manager.set(
             app,
@@ -1294,37 +1304,61 @@ async fn pause_daemon_for_update(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn pause_daemon_for_update_blocking(app: tauri::AppHandle) -> Result<(), String> {
-    // #1060：用户停过服务 = 本来就停着，更新前后都保持停止——不动。
-    let home = ShellHome::current();
-    if !should_pause_for_update(&home, app.state::<ServiceStateManager>().stopped_outside()) {
-        return Ok(());
+    let manager = app.state::<ServiceStateManager>();
+    if pause_for_update(
+        app.state::<UpdatePause>().inner(),
+        &ShellHome::current(),
+        manager.stopped_outside(),
+        || platform::hosting().pause_resident_daemon(),
+        |error| {
+            manager.log_call_failure("write update pause", &update_install::io_detail(error));
+            restore_paused_daemon(&app, "restore unrecorded update pause")
+        },
+    )? {
+        // 常驻服务已由本次更新卸载，再清理可能同时存在的一次性进程。
+        let _ = stop_bundled_daemon();
     }
-    // #1300：先落「为更新暂停」标记，新壳只凭它恢复服务（launchd 里分不出更新暂停与用户在
-    // 外面停）。落不下就不暂停：服务照常跑着更新，新壳的内核对账（#667）换成新版。
-    if let Err(e) = home.set_update_paused(true) {
-        eprintln!("#1300: 落「为更新暂停」标记失败，不暂停服务：{e}");
-        return Ok(());
+    Ok(())
+}
+
+fn pause_for_update(
+    pause: &UpdatePause,
+    home: &ShellHome,
+    stopped_outside: bool,
+    pause_resident: impl FnOnce() -> platform::Result<platform::ResidentPause>,
+    restore_unrecorded: impl FnOnce(&std::io::Error) -> Result<bool, String>,
+) -> Result<bool, String> {
+    if !should_pause_for_update(home, stopped_outside) || !pause.begin() {
+        return Ok(false);
     }
-    // 先进入暂停窗口、再停：停掉那一刻前端就会收到断连并请求自愈。
-    app.state::<UpdatePause>().begin();
-    // 先让服务管理器卸下常驻那份（登记保留、不写停止标记）：只 kill 的话 launchd
-    // KeepAlive / 计划任务看门狗几秒内就用旧文件拉回来，等于没停。
-    match platform::hosting().pause_resident_daemon() {
-        // #1063：Windows 不需要壳暂停——安装器 PREINSTALL/POSTINSTALL/onInstFailed
-        // 负责停、起、失败恢复。这里必须**连 stop_bundled_daemon 都不做**，否则又会
-        // 把服务杀掉、回到「安装器没启动就没人恢复」的老问题。
-        // 「为更新暂停」标记留着：安装器没把服务起来时，新壳照旧按它恢复（#1300 前的行为）。
-        Ok(platform::ResidentPause::NotApplicable) => {
-            app.state::<UpdatePause>().end();
-            eprintln!("#1063: 本平台由安装器负责停/起服务，壳不暂停");
-            return Ok(());
+    let staged = match home
+        .clear_update_pause()
+        .and_then(|_| home.prepare_update_pause())
+    {
+        Ok(staged) => staged,
+        Err(e) => {
+            eprintln!(
+                "#1300: 无法准备更新暂停记录：{}",
+                update_install::io_detail(&e)
+            );
+            pause.end();
+            return Ok(false);
         }
-        Ok(outcome) => eprintln!("#1060: 为更新暂停常驻服务：{outcome:?}"),
+    };
+    match pause_resident() {
+        Ok(platform::ResidentPause::Paused) => {
+            if let Err(e) = home.publish_update_pause(staged) {
+                pause.end();
+                restore_unrecorded(&e)?;
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        Ok(outcome) => eprintln!("#1060: 未为更新暂停常驻服务：{outcome:?}"),
         Err(e) => eprintln!("#1060: 为更新暂停常驻服务失败（继续）：{e}"),
     }
-    // 再清掉服务管理器管不到的（一次性 spawn 的）。QA-09 迁移（#211）：best-effort。
-    let _ = stop_bundled_daemon();
-    Ok(())
+    pause.end();
+    Ok(false)
 }
 
 /// #1063：安装器失败标记。`.onInstFailed` 写、新壳启动读：
@@ -1378,26 +1412,13 @@ fn clear_update_failure_at(dir: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-fn installer_failure_since(
-    dir: &std::path::Path,
-    started: std::time::SystemTime,
-    target: &str,
-) -> bool {
+fn installer_failure_since(dir: &std::path::Path, started: std::time::SystemTime) -> bool {
     let marker_is_fresh = dir
         .join(UPDATE_FAILED_MARKER)
         .metadata()
         .and_then(|meta| meta.modified())
         .is_ok_and(|modified| modified >= started);
-    if !marker_is_fresh {
-        return false;
-    }
-    let failure = read_update_failure_at(dir);
-    // 已发布的 NSIS 只写 install-failed 和 service。若有版本字段，再核对它。
-    failure.failed
-        && failure
-            .version
-            .as_deref()
-            .is_none_or(|version| version == target)
+    marker_is_fresh && read_update_failure_at(dir).failed
 }
 
 /// 前端启动时读一次：有没有「上次更新失败」的横幅要显示。
@@ -1674,7 +1695,6 @@ fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {
     let target = update_install::prepare_restart(&app)?;
     let exit_current = relaunch_with_recovery(
         &app,
-        &ShellHome::current(),
         || {
             let hosting = platform::hosting();
             let env = app.env();
@@ -1693,7 +1713,7 @@ fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {
                 || hosting.launch_updated_shell(&exe, env.args_os.get(1..).unwrap_or_default()),
             )
         },
-        |paused_by_update| self_heal_now(&app, "update restart failed", paused_by_update),
+        || restore_after_failed_update(&app, "update restart failed"),
     )?;
     if exit_current {
         app.exit(0);
@@ -1703,18 +1723,13 @@ fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {
 
 fn relaunch_with_recovery<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    home: &ShellHome,
     launch: impl FnOnce() -> Result<bool, String>,
-    heal: impl FnOnce(bool) -> Result<bool, String>,
+    recover: impl FnOnce() -> Result<bool, String>,
 ) -> Result<bool, String> {
     let result = launch();
     if result.is_err() {
         update_install::discard_receipt(app);
-        let pause = app.state::<UpdatePause>();
-        let paused_by_update = pause.active();
-        if (paused_by_update || home.update_paused())
-            && recover_failed_update(pause.inner(), home, || heal(paused_by_update)).is_err()
-        {
+        if recover().is_err() {
             app.state::<ServiceStateManager>().log_call_failure(
                 "recover after update restart",
                 "background service recovery failed",
@@ -2177,7 +2192,7 @@ fn gather_kernel_facts() -> KernelFacts {
 /// 的 `kickstart -k` 并发会连着重启两次。
 fn startup_reconcile(app: tauri::AppHandle) {
     reconcile_autostart_registration();
-    resume_after_update(&app);
+    resume_after_update(&app, app.state::<UpdatePause>().take_inherited());
     converge_kernel_on_startup(app);
 }
 
@@ -2186,17 +2201,16 @@ fn startup_reconcile(app: tauri::AppHandle) {
 /// 判据见 `update_resume_needed`（用户停过的保持停止）。排在登记对账之后：登记
 /// 被重写时那一下 bootstrap 已经起了服务，这里看到在线就不动，避免并发重启。
 ///
-/// #1300：只认旧壳落的「为更新暂停」标记（`take_update_resume` 读完即清）。没有标记的
+/// #1300：只认接受更新命令前接手的旧壳暂停凭据。没有凭据的
 /// 「登记在、不在线」可能是用户在外面停的（launchd 里与更新暂停同一个状态），不拉。
-fn resume_after_update(app: &tauri::AppHandle) {
+fn resume_after_update(app: &tauri::AppHandle, paused: bool) {
     let home = ShellHome::current();
-    let paused = home.update_paused();
     let online = daemon_online();
     if !paused && !online {
         eprintln!("#1300: 新壳启动，服务不在线且没有为更新暂停的记录——按用户停的处理，不拉");
     }
-    match recover_updated_service(&home, resident_service_available(), online, || {
-        self_heal_now(app, "resume after update", false)
+    match recover_updated_service(&home, paused, resident_service_available(), online, || {
+        restore_paused_daemon(app, "resume after update")
     }) {
         Ok(true) => eprintln!("#1060: 新壳启动，已把常驻服务拉回"),
         Ok(false) => eprintln!("#1060: 新壳启动，按判据不拉"),
@@ -2204,13 +2218,31 @@ fn resume_after_update(app: &tauri::AppHandle) {
     }
 }
 
+/// 调用方已确认本次更新卸下了常驻服务。交回服务管理器按原登记启动。
+fn restore_paused_daemon(app: &tauri::AppHandle, reason: &str) -> Result<bool, String> {
+    if !self_heal_allowed(&ShellHome::current()) {
+        return Ok(false);
+    }
+    let manager = app.state::<ServiceStateManager>();
+    manager.begin_start(app, reason);
+    let outcome = platform::hosting().restart_resident_daemon(false);
+    let running = matches!(
+        outcome,
+        Ok(platform::ResidentRestart::Started { .. }
+            | platform::ResidentRestart::AlreadyRunning { .. })
+    );
+    settle_after_start_action(app, &manager, running, reason);
+    outcome.map(|_| running).map_err(|e| e.to_string())
+}
+
 fn recover_updated_service(
     home: &ShellHome,
+    paused: bool,
     registered: bool,
     online: bool,
     heal: impl FnOnce() -> Result<bool, String>,
 ) -> Result<bool, String> {
-    if take_update_resume(home, registered, online) {
+    if update_resume_needed(home, paused, registered, online) {
         heal()
     } else {
         Ok(false)
@@ -2235,7 +2267,7 @@ fn converge_kernel_on_startup(app: tauri::AppHandle) {
                 );
                 return;
             }
-            match self_heal_now(&app, "startup reconcile", false) {
+            match self_heal_now(&app, "startup reconcile") {
                 Ok(true) => eprintln!("#1046: 内核一直不可达，启动对账已按自愈判据拉起"),
                 Ok(false) => eprintln!("#1046: 内核一直不可达，按判据不拉（未配置或用户停过）"),
                 Err(e) => eprintln!("#1046: 内核一直不可达，启动对账拉起失败：{e}"),
@@ -2462,7 +2494,7 @@ pub fn run() {
             // DESK-63 (#946): register the state owner BEFORE the event
             // stream starts. The stream's handshake and the stop/start
             // commands all write through this one object.
-            let _ = app.manage(UpdatePause::default());
+            let _ = app.manage(UpdatePause::for_startup(&ShellHome::current()));
             let _ = app.manage(StaleDaemonRestartState::default());
             let _ = app.manage(LibraryPick::default());
             let state_dir = platform::adapter().data_dir();
@@ -2583,15 +2615,8 @@ pub fn run() {
                 })
                 .build(app)?;
             if let Some(receipt) = update_receipt {
-                let handle = app.handle().clone();
-                std::thread::spawn(move || {
-                    update_install::confirm_startup(&handle, receipt, |started, target| {
-                        installer_failure_since(
-                            &platform::hosting().installer_marker_dir(),
-                            started,
-                            target,
-                        )
-                    });
+                update_install::confirm_startup(app.handle(), receipt, |started| {
+                    installer_failure_since(&platform::hosting().installer_marker_dir(), started)
                 });
             }
             Ok(())
@@ -3097,7 +3122,8 @@ mod tests {
     fn update_pause_window_opens_and_closes() {
         let p = UpdatePause::default();
         assert!(!p.active(), "新壳不在暂停窗口里");
-        p.begin();
+        assert!(p.begin());
+        assert!(!p.begin(), "a second request cannot claim the same pause");
         assert!(p.active());
         p.end();
         assert!(!p.active(), "安装失败后必须能退出窗口，否则永不自愈");
@@ -3112,7 +3138,7 @@ mod tests {
         let pause = UpdatePause::default();
         pause.begin();
         home.set_update_paused(true).unwrap();
-        assert!(!recover_failed_update(&pause, &home, || {
+        assert!(!recover_failed_update(&pause, &home, true, false, || {
             panic!("failed update must not start a user-stopped service")
         })
         .unwrap());
@@ -3122,33 +3148,149 @@ mod tests {
     }
 
     #[test]
+    fn both_update_recovery_paths_require_a_pause_this_update_performed() {
+        use platform::ResidentPause;
+
+        for result in [
+            ResidentPause::Paused,
+            ResidentPause::AlreadyStopped,
+            ResidentPause::NotApplicable,
+        ] {
+            for new_shell in [false, true] {
+                let scratch = tempfile::tempdir().unwrap();
+                let mut home = ShellHome::shared(scratch.path());
+                home.installed = || true;
+                let pause = UpdatePause::default();
+                let expected = result == ResidentPause::Paused;
+                assert_eq!(
+                    pause_for_update(
+                        &pause,
+                        &home,
+                        false,
+                        || {
+                            assert!(pause.active());
+                            assert!(!home.update_paused(), "the platform has not paused it yet");
+                            Ok(result)
+                        },
+                        |_| panic!("persisting the pause should succeed"),
+                    )
+                    .unwrap(),
+                    expected
+                );
+                assert_eq!(pause.active(), expected);
+                assert_eq!(home.update_paused(), expected);
+                let recovered = std::cell::Cell::new(false);
+                let start = || {
+                    assert!(!home.update_paused(), "consume the proof before starting");
+                    recovered.set(true);
+                    Ok(true)
+                };
+                let outcome = if new_shell {
+                    let startup = UpdatePause::for_startup(&home);
+                    recover_updated_service(&home, startup.take_inherited(), true, false, start)
+                } else {
+                    recover_failed_update(&pause, &home, true, false, start)
+                };
+                assert_eq!(outcome.unwrap(), expected);
+                assert_eq!(recovered.get(), expected);
+                assert!(!home.update_paused());
+                assert!(!recover_updated_service(
+                    &home,
+                    take_update_pause(&home),
+                    true,
+                    false,
+                    || { panic!("a consumed pause cannot authorize another recovery") }
+                )
+                .unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn startup_cannot_recover_a_pause_created_after_setup() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut home = ShellHome::shared(scratch.path());
+        home.installed = || true;
+        let startup = UpdatePause::for_startup(&home);
+        assert!(pause_for_update(
+            &startup,
+            &home,
+            false,
+            || Ok(platform::ResidentPause::Paused),
+            |_| panic!("persisting the pause should succeed"),
+        )
+        .unwrap());
+
+        assert!(
+            !recover_updated_service(&home, startup.take_inherited(), true, false, || {
+                panic!("startup must not start a service paused by a new update")
+            })
+            .unwrap()
+        );
+        assert!(home.update_paused());
+        assert!(recover_failed_update(&startup, &home, true, false, || Ok(true)).unwrap());
+    }
+
+    #[test]
+    fn update_pause_write_failure_puts_back_the_service_immediately() {
+        let scratch = tempfile::tempdir().unwrap();
+        let home = ShellHome::shared(scratch.path());
+        let pause = UpdatePause::default();
+        let restored = std::cell::Cell::new(false);
+        assert!(!pause_for_update(
+            &pause,
+            &home,
+            false,
+            || {
+                std::fs::create_dir(scratch.path().join(distribution::UPDATE_PAUSED_MARKER))
+                    .unwrap();
+                Ok(platform::ResidentPause::Paused)
+            },
+            |_| {
+                assert!(!pause.active());
+                assert!(!home.update_paused());
+                restored.set(true);
+                Ok(true)
+            },
+        )
+        .unwrap());
+        assert!(restored.get());
+    }
+
+    #[test]
     fn new_shell_keeps_user_stopped_service() {
         let scratch = tempfile::tempdir().unwrap();
         let mut home = ShellHome::shared(scratch.path());
         home.installed = || true;
         home.set_user_stopped(true).unwrap();
         home.set_update_paused(true).unwrap();
-        assert!(!recover_updated_service(&home, true, false, || {
-            panic!("replacement shell must not start a user-stopped service")
-        })
-        .unwrap());
+        assert!(
+            !recover_updated_service(&home, take_update_pause(&home), true, false, || {
+                panic!("replacement shell must not start a user-stopped service")
+            })
+            .unwrap()
+        );
         assert!(!home.update_paused());
         assert!(home.user_stopped());
 
         home.set_user_stopped(false).unwrap();
         home.set_update_paused(true).unwrap();
-        assert!(recover_updated_service(&home, true, false, || {
-            assert!(
-                !home.update_paused(),
-                "consume the pause receipt before starting"
-            );
-            Ok(true)
-        })
-        .unwrap());
-        assert!(!recover_updated_service(&home, true, false, || {
-            panic!("startup must not retry a consumed update pause")
-        })
-        .unwrap());
+        assert!(
+            recover_updated_service(&home, take_update_pause(&home), true, false, || {
+                assert!(
+                    !home.update_paused(),
+                    "consume the pause receipt before starting"
+                );
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert!(
+            !recover_updated_service(&home, take_update_pause(&home), true, false, || {
+                panic!("startup must not retry a consumed update pause")
+            })
+            .unwrap()
+        );
     }
 
     /// 与官方 DMG 隔离覆盖实测配合，观察生产恢复判据对夹具停止标记的实际处理。
@@ -3170,7 +3312,7 @@ mod tests {
         let stop = fixture.join(distribution::USER_STOPPED_MARKER);
         let stop_before = std::fs::read(&stop).unwrap();
         home.set_update_paused(true).unwrap();
-        let started = recover_updated_service(&home, true, false, || {
+        let started = recover_updated_service(&home, take_update_pause(&home), true, false, || {
             panic!("replacement would start a service the user stopped")
         })
         .unwrap();
@@ -4117,7 +4259,6 @@ mod tests {
             let target = update_install::prepare_restart(handle).unwrap();
             let error = relaunch_with_recovery(
                 handle,
-                &home,
                 || {
                     restart_shell_with(
                         handle,
@@ -4134,16 +4275,23 @@ mod tests {
                         || platform::hosting().launch_updated_shell(&missing, &[]),
                     )
                 },
-                |paused_by_update| {
-                    assert!(paused_by_update, "this shell owns the pause");
-                    assert!(!handle.state::<UpdatePause>().active());
-                    assert!(!home.update_paused());
-                    restored.set(restored.get() + 1);
-                    if recovery_fails {
-                        Err("fixture recovery error".into())
-                    } else {
-                        Ok(true)
-                    }
+                || {
+                    recover_failed_update(
+                        &handle.state::<UpdatePause>(),
+                        &home,
+                        true,
+                        false,
+                        || {
+                            assert!(!handle.state::<UpdatePause>().active());
+                            assert!(!home.update_paused());
+                            restored.set(restored.get() + 1);
+                            if recovery_fails {
+                                Err("fixture recovery error".into())
+                            } else {
+                                Ok(true)
+                            }
+                        },
+                    )
                 },
             )
             .unwrap_err();
@@ -4181,19 +4329,18 @@ mod tests {
         let started = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
         let path = scratch.path().join(UPDATE_FAILED_MARKER);
         std::fs::write(&path, "not-a-failure\nversion=2.0.0\n").unwrap();
-        assert!(!installer_failure_since(scratch.path(), started, "2.0.0"));
+        assert!(!installer_failure_since(scratch.path(), started));
         std::fs::write(&path, "install-failed\nversion=3.0.0\nservice=1\n").unwrap();
-        assert!(!installer_failure_since(scratch.path(), started, "2.0.0"));
-        assert!(installer_failure_since(scratch.path(), started, "3.0.0"));
+        assert!(installer_failure_since(scratch.path(), started));
         std::fs::write(&path, "install-failed\r\nservice=0\r\n").unwrap();
-        assert!(installer_failure_since(scratch.path(), started, "2.0.0"));
+        assert!(installer_failure_since(scratch.path(), started));
         std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
             .unwrap()
             .set_modified(started - std::time::Duration::from_secs(1))
             .unwrap();
-        assert!(!installer_failure_since(scratch.path(), started, "2.0.0"));
+        assert!(!installer_failure_since(scratch.path(), started));
     }
 
     /// 接线：`wizard_state` 把判据结果交给前端，且**不再**把拼判据用的三个原料
