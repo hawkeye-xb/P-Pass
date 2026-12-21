@@ -15,7 +15,7 @@ function setup({ failDownload = false, failInstall = false, failPause = false } 
       onEvent({ event: "Progress", data: { chunkLength: 100 } });
       if (failDownload) throw new Error("net down");
       onEvent({ event: "Progress", data: { chunkLength: 100 } });
-      onEvent({ event: "Finished" });
+      onEvent({ event: "Verifying" });
       log.push("download:end");
     },
     install: async () => {
@@ -40,12 +40,23 @@ function setup({ failDownload = false, failInstall = false, failPause = false } 
 }
 
 describe("runUpdate", () => {
-  it("下载期间不停；下载完才暂停；暂停后才 install；成功不自愈", async () => {
+  it("校验通过后才暂停服务并进入安装阶段", async () => {
     const { log, deps, progress, phases } = setup();
     await runUpdate(deps);
     expect(log).toEqual(["download:start", "download:end", "pause", "install"]);
-    expect(phases).toEqual(["downloading", "installing"]);
+    expect(phases).toEqual(["downloading", "verifying", "installing"]);
     expect(progress).toEqual([0, 50, 100, 100]);
+  });
+
+  it("校验失败时不进入安装阶段", async () => {
+    const { log, deps, phases } = setup();
+    deps.update.download = async (onEvent) => {
+      onEvent({ event: "Verifying" });
+      throw new Error("publisher rejected");
+    };
+    await expect(runUpdate(deps)).rejects.toThrow("publisher rejected");
+    expect(phases).toEqual(["downloading", "verifying"]);
+    expect(log).toEqual(["selfHeal"]);
   });
 
   it("安装失败：走自愈并把错误抛给调用方", async () => {

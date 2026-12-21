@@ -363,14 +363,23 @@ impl ServiceStateManager {
     }
 
     /// 更新错误由后端保留可公开的错误类别和系统码，原始服务端内容及路径不传到这里。
-    pub fn log_update_failure(&self, stage: &str, from: &str, to: Option<&str>, detail: &str) {
+    pub fn log_update_result(
+        &self,
+        stage: &str,
+        from: &str,
+        to: Option<&str>,
+        result: Result<(), &str>,
+    ) {
         let target = to
             .filter(|v| v.len() <= 64 && semver::Version::parse(v).is_ok())
-            .unwrap_or("-");
+            .unwrap_or("unknown");
+        let outcome = match result {
+            Ok(()) => "result=ok".to_owned(),
+            Err(detail) => format!("result=failed err={}", one_line(detail)),
+        };
         self.append_line(&format!(
-            "at_ms={} event=update stage={stage} from={from} to={target} result=failed err={}",
-            now_ms(),
-            one_line(detail)
+            "at_ms={} event=update stage={stage} from={from} to={target} {outcome}",
+            now_ms()
         ));
     }
 

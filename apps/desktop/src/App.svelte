@@ -1018,6 +1018,7 @@
   const updateBusy = $derived(
     updatePhase === "checking" ||
       updatePhase === "downloading" ||
+      updatePhase === "verifying" ||
       updatePhase === "installing" ||
       updatePhase === "relaunching"
   );
@@ -2230,11 +2231,13 @@
                       <div class="h-full rounded-full bg-ink" style="width:{updateProgress}%"></div>
                     </div>
                   {/if}
+                {:else if updatePhase === "verifying"}
+                  <span>{t("ui.update_verifying")}</span>
                 {:else if updatePhase === "installing"}
                   <span>{t("ui.update_installing")}</span>
                 {:else if updatePhase === "installed" || updatePhase === "relaunching"}
-                  <span>{t("ui.update_installed_state")}</span>
-                  {#if updateError}<span role="alert" class="text-act">{updateError.text}</span>{/if}
+                  {#if updateError}<span role="alert" class="text-act">{updateError.text}</span>
+                  {:else}<span>{t("ui.update_installed_state")}</span>{/if}
                 {:else if updatePhase === "failed"}
                   <span role="alert" class="text-act">{updateError?.text}{#if updateError}<span class="mt-[2px] block text-[12px]">{errCodeLine(updateError)}</span>{/if}</span>
                   <Button variant="secondary" class="ml-[10px]" onclick={() => checkForUpdate(true)}>

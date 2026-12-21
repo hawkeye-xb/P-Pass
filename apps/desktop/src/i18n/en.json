@@ -46,6 +46,7 @@
   "ui.update_available_short": "Version {version} is available. Click \"Check for updates\" to continue.",
   "ui.update_downloading": "Downloading update…",
   "ui.update_installing": "Installing update…",
+  "ui.update_verifying": "Verifying update…",
   "ui.update_installed_state": "Update installed. Restarting P-Pass…",
   "ui.update_retry": "Try again",
   "ui.update_failed_banner_title": "The last update didn't finish",

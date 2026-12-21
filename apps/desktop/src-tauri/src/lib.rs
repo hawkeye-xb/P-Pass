@@ -1047,12 +1047,28 @@ async fn resume_after_failed_update(app: tauri::AppHandle) -> Result<bool, Strin
 }
 
 fn resume_after_failed_update_blocking(app: tauri::AppHandle) -> Result<bool, String> {
-    app.state::<UpdatePause>().end();
+    recover_failed_update(
+        app.state::<UpdatePause>().inner(),
+        &ShellHome::current(),
+        || self_heal_now(&app, "update failed"),
+    )
+}
+
+fn recover_failed_update(
+    pause: &UpdatePause,
+    home: &ShellHome,
+    heal: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    pause.end();
     // #1300：更新没成，本壳自己接手恢复——标记不留给下一个壳。
-    if let Err(e) = ShellHome::current().set_update_paused(false) {
+    if let Err(e) = home.set_update_paused(false) {
         eprintln!("#1300: 清「为更新暂停」标记失败：{e}");
     }
-    self_heal_now(&app, "update failed")
+    if self_heal_allowed(home) {
+        heal()
+    } else {
+        Ok(false)
+    }
 }
 
 /// #2167：覆盖安装替换掉磁盘上的 daemon 后，旧常驻进程仍活着且被签名校验拒为
@@ -1626,67 +1642,75 @@ async fn relaunch_shell(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {
-    use update_install::{fail, io_detail, log_failure, Stage};
-
+    use update_install::{fail, io_detail, Stage};
     let hosting = platform::hosting();
-    let installed = hosting.installed_bundle_version();
-    let target = installed.as_deref();
+    let target = update_install::prepare_restart(&app)?;
     let env = app.env();
     let exe = tauri::process::current_binary(&env)
-        .map_err(|e| fail(&app, Stage::Restart, target, &io_detail(&e)))?;
-
-    if hosting.shell_agent_started_us() {
-        let attempt = hosting.register_shell_agent(&exe).and_then(|()| {
-            match hosting.shell_agent_registered_exec()? {
-                Some(registered) if registered == exe => {
-                    hosting.kickstart_shell_agent().map(|_| ())
-                }
-                _ => Err(platform::PlatformError::Failed {
-                    action: "shell registration",
-                    detail: "registered executable differs from running executable".into(),
-                }),
-            }
-        });
-        match attempt {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                let detail = match e {
-                    platform::PlatformError::Io { action, source } => {
-                        format!("{action}: {}", io_detail(&source))
-                    }
-                    platform::PlatformError::Failed {
-                        action: "launchctl kickstart",
-                        detail,
-                    } => {
-                        format!("launchctl kickstart: {detail}")
-                    }
-                    _ => "system shell restart failed".into(),
-                };
-                log_failure(&app, Stage::Restart, target, &detail);
-            }
-        }
+        .map_err(|e| fail(&app, Stage::Restart, target.as_deref(), &io_detail(&e)))?;
+    let exit_current = restart_shell_with(
+        &app,
+        target.as_deref(),
+        &exe,
+        hosting.shell_agent_started_us(),
+        || {
+            hosting.register_shell_agent(&exe)?;
+            hosting.shell_agent_registered_exec()
+        },
+        || hosting.kickstart_shell_agent().map(|_| ()),
+        || hosting.launch_updated_shell(&exe, env.args_os.get(1..).unwrap_or_default()),
+    )?;
+    if exit_current {
+        app.exit(0);
     }
-
-    launch_updated_shell(&app, target, || {
-        hosting.launch_updated_shell(&exe, env.args_os.get(1..).unwrap_or_default())
-    })
+    Ok(())
 }
 
-fn launch_updated_shell<R: tauri::Runtime>(
+fn restart_shell_with<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     target: Option<&str>,
+    exe: &std::path::Path,
+    managed: bool,
+    registered: impl FnOnce() -> platform::Result<Option<std::path::PathBuf>>,
+    kickstart: impl FnOnce() -> platform::Result<()>,
     launch: impl FnOnce() -> std::io::Result<()>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    use update_install::{fail, io_detail, Stage};
+    let managed_failure = if managed {
+        match registered() {
+            Ok(Some(path)) if path == exe => match kickstart() {
+                Ok(()) => return Ok(false),
+                Err(e) => Some(e),
+            },
+            Ok(_) => Some(platform::PlatformError::Failed {
+                action: "shell registration",
+                detail: "registered executable differs from running executable".into(),
+            }),
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
     launch().map_err(|e| {
-        update_install::fail(
-            app,
-            update_install::Stage::Restart,
-            target,
-            &update_install::io_detail(&e),
-        )
+        let fallback = io_detail(&e);
+        let detail = match managed_failure {
+            Some(platform::PlatformError::Io { action, source }) => {
+                format!(
+                    "{action}: {} / direct launch: {fallback}",
+                    io_detail(&source)
+                )
+            }
+            Some(platform::PlatformError::Failed {
+                action: "launchctl kickstart" | "shell registration",
+                detail,
+            }) => format!("{detail} / direct launch: {fallback}"),
+            Some(_) => format!("system shell restart failed / direct launch: {fallback}"),
+            None => fallback,
+        };
+        fail(app, Stage::Restart, target, &detail)
     })?;
-    app.exit(0);
-    Ok(())
+    // macOS exec 成功时不返回。Windows 的新进程已启动，旧进程可以退出。
+    Ok(true)
 }
 
 /// DAE-04: 桌面壳更新后手动重启后台服务——杀掉当前运行的旧 daemon 进程，
@@ -2109,16 +2133,28 @@ fn resume_after_update(app: &tauri::AppHandle) {
     let home = ShellHome::current();
     let paused = home.update_paused();
     let online = daemon_online();
-    if !take_update_resume(&home, resident_service_available(), online) {
-        if !paused && !online {
-            eprintln!("#1300: 新壳启动，服务不在线且没有为更新暂停的记录——按用户停的处理，不拉");
-        }
-        return;
+    if !paused && !online {
+        eprintln!("#1300: 新壳启动，服务不在线且没有为更新暂停的记录——按用户停的处理，不拉");
     }
-    match self_heal_now(app, "resume after update") {
+    match recover_updated_service(&home, resident_service_available(), online, || {
+        self_heal_now(app, "resume after update")
+    }) {
         Ok(true) => eprintln!("#1060: 新壳启动，已把常驻服务拉回"),
         Ok(false) => eprintln!("#1060: 新壳启动，按判据不拉"),
         Err(e) => eprintln!("#1060: 新壳启动，拉回常驻服务失败：{e}"),
+    }
+}
+
+fn recover_updated_service(
+    home: &ShellHome,
+    registered: bool,
+    online: bool,
+    heal: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    if take_update_resume(home, registered, online) {
+        heal()
+    } else {
+        Ok(false)
     }
 }
 
@@ -2370,10 +2406,11 @@ pub fn run() {
             let _ = app.manage(UpdatePause::default());
             let _ = app.manage(StaleDaemonRestartState::default());
             let _ = app.manage(LibraryPick::default());
-            let _ = app.manage(update_install::PendingUpdate::default());
+            let state_dir = platform::adapter().data_dir();
+            let _ = app.manage(update_install::PendingUpdate::new(&state_dir));
             let _ = app.manage(ServiceStateManager::new(
                 initial_service_state(),
-                service_state::desktop_log_path(&platform::adapter().data_dir()),
+                service_state::desktop_log_path(&state_dir),
             ));
             // IPC-02: 启动即订阅——daemon 事件驱动 UI（扫码即时切弹窗、
             // 备份落地即时刷新），不依赖前端渲染时序。
@@ -2485,6 +2522,21 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                update_install::confirm_startup(&handle, |started| {
+                    let dir = platform::hosting().installer_marker_dir();
+                    let modified = dir
+                        .join(UPDATE_FAILED_MARKER)
+                        .metadata()
+                        .ok()?
+                        .modified()
+                        .ok()?;
+                    (modified >= started)
+                        .then(|| read_update_failure_at(&dir).version)
+                        .flatten()
+                });
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -2994,40 +3046,85 @@ mod tests {
         assert!(!p.active(), "安装失败后必须能退出窗口，否则永不自愈");
     }
 
-    /// #1060：自愈命令在暂停窗口里必须先看窗口再拉；失败恢复命令必须先关窗口。
-    /// 反证：删掉 self_heal_daemon 里的 active() 判断，或 resume 里的 end() → 红。
     #[test]
-    fn self_heal_respects_update_pause_window() {
-        let src = include_str!("lib.rs").replace("\r\n", "\n");
-        let product = src.split("#[cfg(test)]").next().unwrap();
-        let heal = product
-            .split("fn self_heal_daemon_blocking(")
-            .nth(1)
-            .unwrap();
-        let heal = &heal[..heal.find("\n}\n").unwrap()];
-        assert!(heal.contains("UpdatePause>().active()"));
-        let resume = product
-            .split("fn resume_after_failed_update_blocking(")
-            .nth(1)
-            .unwrap();
-        let resume = &resume[..resume.find("\n}\n").unwrap()];
-        let end_at = resume.find("UpdatePause>().end()").expect("先结束暂停窗口");
-        assert!(end_at < resume.find("self_heal_now").unwrap());
-        let pause = product
-            .split("fn pause_daemon_for_update_blocking(")
-            .nth(1)
-            .unwrap();
-        let begin_at = pause
-            .find("UpdatePause>().begin()")
-            .expect("暂停前进入窗口");
-        assert!(begin_at < pause.find("pause_resident_daemon").unwrap());
-        // #1300：暂停前先落「为更新暂停」标记（新壳只凭它恢复），落不下就不暂停；
-        // 失败恢复由本壳接手，清掉标记。
-        let mark_at = pause
-            .find("set_update_paused(true)")
-            .expect("暂停前落为更新暂停标记");
-        assert!(mark_at < begin_at);
-        assert!(resume.contains("set_update_paused(false)"));
+    fn failed_update_keeps_user_stopped_service() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut home = ShellHome::shared(scratch.path());
+        home.installed = || true;
+        home.set_user_stopped(true).unwrap();
+        let pause = UpdatePause::default();
+        pause.begin();
+        home.set_update_paused(true).unwrap();
+        assert!(!recover_failed_update(&pause, &home, || {
+            panic!("failed update must not start a user-stopped service")
+        })
+        .unwrap());
+        assert!(!pause.active());
+        assert!(!home.update_paused());
+        assert!(home.user_stopped());
+    }
+
+    #[test]
+    fn new_shell_keeps_user_stopped_service() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut home = ShellHome::shared(scratch.path());
+        home.installed = || true;
+        home.set_user_stopped(true).unwrap();
+        home.set_update_paused(true).unwrap();
+        assert!(!recover_updated_service(&home, true, false, || {
+            panic!("replacement shell must not start a user-stopped service")
+        })
+        .unwrap());
+        assert!(!home.update_paused());
+        assert!(home.user_stopped());
+
+        home.set_user_stopped(false).unwrap();
+        home.set_update_paused(true).unwrap();
+        assert!(recover_updated_service(&home, true, false, || {
+            assert!(
+                !home.update_paused(),
+                "consume the pause receipt before starting"
+            );
+            Ok(true)
+        })
+        .unwrap());
+        assert!(!recover_updated_service(&home, true, false, || {
+            panic!("startup must not retry a consumed update pause")
+        })
+        .unwrap());
+    }
+
+    /// 与官方 DMG 隔离覆盖实测配合，观察生产恢复判据对夹具停止标记的实际处理。
+    #[test]
+    #[ignore]
+    fn manual_isolated_dmg_recovery_preserves_user_stop() {
+        let app = std::fs::canonicalize(std::env::var_os("REPRO_APP").unwrap()).unwrap();
+        let version = platform::test_support::isolated_update_bundle_version(&app).unwrap();
+        let root = app.parent().unwrap();
+        let fixture = root.join("fixture-data").canonicalize().unwrap();
+        assert_eq!(
+            fixture.parent(),
+            Some(root),
+            "fixture data must stay beside the isolated app"
+        );
+        let mut home = ShellHome::shared(&fixture);
+        home.installed = || true;
+        assert!(home.user_stopped(), "the fixture must already be stopped");
+        let stop = fixture.join(distribution::USER_STOPPED_MARKER);
+        let stop_before = std::fs::read(&stop).unwrap();
+        home.set_update_paused(true).unwrap();
+        let started = recover_updated_service(&home, true, false, || {
+            panic!("replacement would start a service the user stopped")
+        })
+        .unwrap();
+        assert!(!started);
+        assert!(home.user_stopped());
+        assert!(!home.update_paused());
+        assert_eq!(std::fs::read(&stop).unwrap(), stop_before);
+        eprintln!(
+            "version={version} user_stopped={} recovery_started={started}",
+            home.user_stopped()
+        );
     }
 
     /// #809：外壳自报版本（诊断包）只认 tauri `package_info`——
@@ -3942,9 +4039,15 @@ mod tests {
             .path()
             .join("private-fixture")
             .join("missing-executable");
-        let error = launch_updated_shell(app.handle(), Some("0.14.1-test.1"), || {
-            platform::hosting().launch_updated_shell(&missing, &[])
-        })
+        let error = restart_shell_with(
+            app.handle(),
+            Some("0.14.1-test.1"),
+            &missing,
+            false,
+            || panic!("unmanaged shell must not query registration"),
+            || panic!("unmanaged shell must not kickstart"),
+            || platform::hosting().launch_updated_shell(&missing, &[]),
+        )
         .unwrap_err();
         let wire: Value = serde_json::from_str(&error).unwrap();
         assert_eq!(wire["key"], "ui.update_relaunch_failed");
@@ -3992,83 +4095,6 @@ mod tests {
         }
     }
 
-    /// #1046（S-11）：更新后拉起 daemon 不再由旧壳的 `resume_daemon_after_update`
-    /// 做，改由新壳启动对账（内核一直不可达 ⇒ 按自愈判据拉起）。钉接线：
-    /// 命令已删、前端不再调；自愈与启动对账共用 `self_heal_now`，判据先于 spawn；
-    /// 自愈不杀在跑的内核。
-    #[test]
-    fn update_resume_is_the_new_shells_startup_reconcile() {
-        let src = include_str!("lib.rs").replace("\r\n", "\n");
-        let product = src.split("#[cfg(test)]").next().unwrap_or(&src);
-        let body = |name: &str| {
-            let start = product
-                .find(&format!("fn {name}("))
-                .unwrap_or_else(|| panic!("找不到 fn {name}"));
-            let rest = &product[start..];
-            rest[..rest.find("\n}\n").expect("函数结尾")].to_string()
-        };
-        assert!(!product.contains("fn resume_daemon_after_update("));
-        assert!(!include_str!("../../src/App.svelte").contains("resume_daemon_after_update"));
-        let heal = body("self_heal_now");
-        let gate = heal
-            .find("if !self_heal_allowed(&ShellHome::current()) {")
-            .expect("先读盘上的「用户主动停止」标记与配置");
-        let spawn = heal
-            .find("bring_up_daemon(kill_running)")
-            .expect("自愈通过 self_heal_with_policy 控制 bring_up_daemon");
-        assert!(gate < spawn, "判据必须在 spawn 之前");
-        assert!(
-            heal.contains("self_heal_with_policy("),
-            "自愈必须经 self_heal_with_policy 统一判定是否强制重启（#2167）"
-        );
-        assert!(body("self_heal_daemon_blocking").contains("self_heal_now(&app, "));
-        // #1300：更新后恢复只认「为更新暂停」标记（读完即清），判据在拉起之前。
-        let resume = body("resume_after_update");
-        let take = resume
-            .find("take_update_resume(")
-            .expect("更新后恢复走 take_update_resume");
-        assert!(take < resume.find("self_heal_now(").unwrap());
-        let converge = body("converge_kernel_on_startup");
-        let state_gate = converge
-            .find("if manager.current() != ServiceState::Unreachable {")
-            .expect("启动对账兜底与前端自愈同一道门：只在 Unreachable 时拉");
-        let heal_at = converge
-            .find("self_heal_now(&app, \"startup reconcile\")")
-            .expect("启动对账：内核一直不可达时按自愈判据拉起（不依赖前端）");
-        assert!(state_gate < heal_at, "状态门必须在拉起之前");
-        // 退路的一次性 spawn：不带任何参数（#1041：`--post-update` 已退役）。
-        let up = body("bring_up_daemon");
-        assert!(up.contains("spawn_bundled_daemon_oneshot()"));
-        let oneshot = body("spawn_bundled_daemon_oneshot");
-        assert!(
-            !oneshot.contains(".arg("),
-            "一次性 spawn 不带任何命令行参数（含已退役的 --post-update）"
-        );
-    }
-
-    /// UPD-05 (#605)：App.svelte 在 downloadAndInstall 成功路径里调用
-    /// relaunch_shell（装完换壳）。#1041 删掉了前端从不 invoke 的 `restart_app`
-    /// 命令，这里只保留对 relaunch_shell 调用次序的钉子。
-    #[test]
-    fn relaunch_shell_is_called_after_install() {
-        let app = include_str!("../../src/App.svelte");
-        let install = app
-            .find("await runUpdate(")
-            .expect("App.svelte 缺 runUpdate（下载→暂停→安装）");
-        // UPD-06 (#616)：换壳走 relaunch_shell（系统路径 kickstart 优先、壳自己
-        // 重启兜底）。
-        // ⚠️ 比的是**调用点**：`relaunchShellNow` 的定义体在文件里更靠前，比定义
-        // 位置会得出反向结论（本测试第一版就是这么红的）。
-        let call = app
-            .find("await relaunchShellNow();")
-            .expect("App.svelte 缺换壳调用点");
-        assert!(call > install, "换壳必须在 runUpdate（install）之后调用");
-        assert!(
-            app.contains("await invoke(\"relaunch_shell\");"),
-            "换壳必须调 relaunch_shell 命令"
-        );
-    }
-
     /// UPD-06 (#616)：壳的**登录项**必须在**启动时**写（幂等）。不能等到"要换壳了"
     /// 才写——登录时 launchd 只加载**当时已存在**的 plist，否则这台机器永远等不到
     /// launchd 接管壳，`kickstart` 那条系统路径等于落空。
@@ -4099,51 +4125,54 @@ mod tests {
         );
     }
 
-    /// UPD-07 (#617)：换壳的**闸门**测试。
-    ///
-    /// 两条判据必须同时成立，少一条就会出事故：
-    /// ① kickstart 之前必须比对"壳登记指向的可执行文件 == 我自己"——否则会把
-    ///    **另一份副本**（旧路径 / 备份目录里的 App）拉起来，比不重启更糟；
-    /// ② 必须有平台退化路径，否则开发构建、从 dmg 直跑的
-    ///    机器就完全没有换壳能力。
-    /// 反证：删掉 `shell_agent_registered_exec` 那句比对，或删掉末尾的
-    /// `launch_updated_shell` → 本测试必须红。
     #[test]
-    fn relaunch_shell_gates_kickstart_on_registration_pointing_at_us() {
-        let src = include_str!("lib.rs").replace("\r\n", "\n");
-        let start = src
-            .find("fn relaunch_shell(app: tauri::AppHandle)")
-            .expect("relaunch_shell 命令缺失");
-        // 取函数体前 2000 个**字符**：按字节切会踩 UTF-8 边界（注释是中文）。
-        let body: String = src[start..].chars().take(3500).collect();
-        assert!(
-            body.contains("shell_agent_registered_exec"),
-            "换壳前必须先读登记路径（闸门）"
-        );
-        assert!(
-            body.contains("shell_agent_started_us"),
-            "闸门：只有 launchd 自己拉起的壳才走 kickstart（否则 -k 无物可杀，只会再拉一个实例）"
-        );
-        assert!(
-            body.contains("Some(registered) if registered == exe"),
-            "闸门判据必须是『登记路径 == 我自己』"
-        );
-        assert!(
-            body.contains("kickstart_shell_agent"),
-            "系统路径要走 kickstart（由 launchd 杀 + 拉）"
-        );
-        assert!(
-            body.contains("hosting.launch_updated_shell"),
-            "必须有退化路径，否则没有稳定安装位置的机器无法换壳"
-        );
-        assert!(
-            src.contains("relaunch_shell,"),
-            "relaunch_shell 未注册进 invoke_handler"
-        );
-        assert!(
-            src.contains("pending_shell_version,"),
-            "pending_shell_version 未注册进 invoke_handler"
-        );
+    fn restart_uses_only_the_current_shell_registration_and_falls_back() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let exe = std::path::Path::new("new-app");
+        let other = std::path::Path::new("old-app");
+        let cases = [
+            (true, exe, false, &["registration", "kickstart"][..]),
+            (
+                true,
+                exe,
+                true,
+                &["registration", "kickstart", "launch"][..],
+            ),
+            (true, other, false, &["registration", "launch"][..]),
+            (false, exe, false, &["launch"][..]),
+        ];
+        for (managed, path, kickstart_fails, expected) in cases {
+            let steps = std::cell::RefCell::new(Vec::new());
+            let exit = restart_shell_with(
+                app.handle(),
+                None,
+                exe,
+                managed,
+                || {
+                    steps.borrow_mut().push("registration");
+                    Ok(Some(path.to_path_buf()))
+                },
+                || {
+                    steps.borrow_mut().push("kickstart");
+                    if kickstart_fails {
+                        return Err(platform::PlatformError::Failed {
+                            action: "launchctl kickstart",
+                            detail: "exit status: 1".into(),
+                        });
+                    }
+                    Ok(())
+                },
+                || {
+                    steps.borrow_mut().push("launch");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(&*steps.borrow(), expected);
+            assert_eq!(exit, expected.last() == Some(&"launch"));
+        }
     }
 
     /// #1044 B13：「装好的壳 ≠ 运行中的壳」按共享的 Rust 语义判（同核心的

@@ -1,22 +1,132 @@
 //! 更新器由桌面壳调用。网页只拿展示用版本和进度，安装只消费已验证的同一份字节。
 
-use std::{io, sync::Mutex};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 use platform::update_limits::{
     with_limits, with_timeout, ByteBudget, LimitError, MANIFEST_TIMEOUT, PACKAGE_MAX_BYTES,
     PACKAGE_TIMEOUT,
 };
 use platform::PlatformAdapter as _;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, Runtime};
-use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
+use tauri_plugin_updater::{Error as UpdaterError, Update, Updater, UpdaterExt};
 
 use crate::ipc::ui_err;
 use crate::service_state::ServiceStateManager;
 
+pub(crate) struct PendingUpdate {
+    state: Mutex<UpdateState>,
+    receipt_path: PathBuf,
+}
+
 #[derive(Default)]
-pub(crate) struct PendingUpdate(Mutex<Option<(Update, Vec<u8>)>>);
+struct UpdateState {
+    package: Option<(Update, Vec<u8>)>,
+    installed_target: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RestartReceipt {
+    from: String,
+    to: Option<String>,
+    install_pending: bool,
+}
+
+impl PendingUpdate {
+    pub(crate) fn new(state_dir: &Path) -> Self {
+        Self {
+            state: Mutex::default(),
+            receipt_path: state_dir.join("update-restart.json"),
+        }
+    }
+
+    fn receipt(&self) -> Option<RestartReceipt> {
+        let receipt: RestartReceipt =
+            serde_json::from_slice(&fs::read(&self.receipt_path).ok()?).ok()?;
+        let is_version =
+            |version: &str| version.len() <= 64 && semver::Version::parse(version).is_ok();
+        (is_version(&receipt.from) && receipt.to.as_deref().is_none_or(is_version))
+            .then_some(receipt)
+    }
+
+    fn save_receipt(&self, receipt: &RestartReceipt) -> io::Result<()> {
+        let dir = self.receipt_path.parent().expect("receipt has a parent");
+        fs::create_dir_all(dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        serde_json::to_writer(file.as_file_mut(), receipt)?;
+        file.persist(&self.receipt_path).map_err(|e| e.error)?;
+        Ok(())
+    }
+
+    fn clear_receipt(&self) -> io::Result<()> {
+        match fs::remove_file(&self.receipt_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
+}
+
+pub(crate) fn prepare_restart<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
+    let state = app.state::<PendingUpdate>();
+    let installed = state
+        .state
+        .try_lock()
+        .map_err(|_| fail(app, Stage::Restart, None, "update state unavailable"))?;
+    let target = installed.installed_target.clone();
+    state
+        .save_receipt(&RestartReceipt {
+            from: app.package_info().version.to_string(),
+            to: target.clone(),
+            install_pending: false,
+        })
+        .map_err(|e| fail(app, Stage::Restart, target.as_deref(), &io_detail(&e)))?;
+    Ok(target)
+}
+
+/// 只有替换后启动的新壳可以确认重启；安装器接手且旧壳退出时也由它确认替换。
+pub(crate) fn confirm_startup<R: Runtime>(
+    app: &AppHandle<R>,
+    installer_failed_target: impl FnOnce(std::time::SystemTime) -> Option<String>,
+) {
+    let state = app.state::<PendingUpdate>();
+    let Some(receipt) = state.receipt() else {
+        return;
+    };
+    let running = app.package_info().version.to_string();
+    let target = receipt.to.as_deref();
+    let installed = receipt.from != running && target.is_none_or(|to| to == running);
+    let install_failed = receipt.install_pending
+        && running == receipt.from
+        && state
+            .receipt_path
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(installer_failed_target)
+            .as_deref()
+            .is_some_and(|version| target == Some(version));
+    if !installed && !install_failed {
+        return;
+    }
+    let manager = app.state::<ServiceStateManager>();
+    let from = &receipt.from;
+    if let Err(e) = state.clear_receipt() {
+        manager.log_call_failure("clear update receipt", &io_detail(&e));
+    }
+    if install_failed {
+        manager.log_update_result("install", from, target, Err("installer reported failure"));
+        return;
+    }
+    if receipt.install_pending {
+        manager.log_update_result("install", from, target, Ok(()));
+    }
+    manager.log_update_result("restart", from, target, Ok(()));
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Stage {
@@ -28,7 +138,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    pub(crate) fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
             Self::Check => "check",
             Self::Download => "download",
@@ -140,14 +250,22 @@ pub(crate) fn log_failure<R: Runtime>(
     target: Option<&str>,
     detail: &str,
 ) {
-    app.state::<ServiceStateManager>().log_update_failure(
+    app.state::<ServiceStateManager>().log_update_result(
         stage.as_str(),
         &app.package_info().version.to_string(),
         target,
-        detail,
+        Err(detail),
     );
 }
 
+fn log_success<R: Runtime>(app: &AppHandle<R>, stage: Stage, target: Option<&str>) {
+    app.state::<ServiceStateManager>().log_update_result(
+        stage.as_str(),
+        &app.package_info().version.to_string(),
+        target,
+        Ok(()),
+    );
+}
 pub(crate) fn fail<R: Runtime>(
     app: &AppHandle<R>,
     stage: Stage,
@@ -188,7 +306,7 @@ pub(crate) enum DownloadEvent {
     Progress {
         chunk_length: usize,
     },
-    Finished,
+    Verifying,
 }
 
 #[derive(Serialize)]
@@ -198,15 +316,22 @@ pub(crate) struct AvailableUpdate {
 
 #[tauri::command]
 pub(crate) async fn update_check(app: tauri::AppHandle) -> Result<Option<AvailableUpdate>, String> {
-    Ok(check(&app).await?.map(|update| AvailableUpdate {
+    let update = check(&app, app.updater()).await?;
+    log_success(
+        &app,
+        Stage::Check,
+        update.as_ref().map(|update| update.version.as_str()),
+    );
+    Ok(update.map(|update| AvailableUpdate {
         version: update.version,
     }))
 }
 
-async fn check<R: Runtime>(app: &AppHandle<R>) -> Result<Option<Update>, String> {
-    let updater = app
-        .updater()
-        .map_err(|e| fail_updater(app, Stage::Check, None, &e))?;
+async fn check<R: Runtime>(
+    app: &AppHandle<R>,
+    updater: Result<Updater, UpdaterError>,
+) -> Result<Option<Update>, String> {
+    let updater = updater.map_err(|e| fail_updater(app, Stage::Check, None, &e))?;
     with_timeout(MANIFEST_TIMEOUT, updater.check())
         .await
         .map_err(|e| match e {
@@ -222,20 +347,30 @@ pub(crate) async fn update_download(
     expected_version: String,
     on_event: Channel<DownloadEvent>,
 ) -> Result<(), String> {
-    download(&app, &expected_version, on_event).await
+    download(
+        &app,
+        &expected_version,
+        on_event,
+        app.updater(),
+        platform::verify_update_package,
+    )
+    .await
 }
 
 async fn download<R: Runtime>(
     app: &AppHandle<R>,
     expected_version: &str,
     on_event: Channel<DownloadEvent>,
+    updater: Result<Updater, UpdaterError>,
+    verify: fn(&[u8], &str) -> platform::UpdatePackageCheck,
 ) -> Result<(), String> {
     let pending = app.state::<PendingUpdate>();
-    *pending
-        .0
-        .lock()
-        .map_err(|_| fail(app, Stage::Check, None, "pending update state unavailable"))? = None;
-    let update = check(app).await?.ok_or_else(|| {
+    pending
+        .state
+        .try_lock()
+        .map_err(|_| fail(app, Stage::Check, None, "pending update state unavailable"))?
+        .package = None;
+    let update = check(app, updater).await?.ok_or_else(|| {
         log_failure(
             app,
             Stage::Check,
@@ -258,9 +393,11 @@ async fn download<R: Runtime>(
             &[("found", &update.version)],
         ));
     }
+    log_success(app, Stage::Check, target);
 
     let budget = ByteBudget::new(PACKAGE_MAX_BYTES);
     let mut started = false;
+    let mut transfer_complete = false;
     let bytes = with_limits(
         PACKAGE_TIMEOUT,
         budget.clone(),
@@ -278,19 +415,30 @@ async fn download<R: Runtime>(
                 });
             },
             || {
-                let _ = on_event.send(DownloadEvent::Finished);
+                transfer_complete = true;
+                let _ = on_event.send(DownloadEvent::Verifying);
             },
         ),
     )
-    .await
-    .map_err(|e| match e {
-        LimitError::Inner(e) => fail_updater(app, Stage::Download, target, &e),
+    .await;
+    if transfer_complete && matches!(&bytes, Ok(_) | Err(LimitError::Inner(_))) {
+        log_success(app, Stage::Download, target);
+    }
+    let bytes = bytes.map_err(|e| match e {
+        LimitError::Inner(e) => {
+            let stage = if transfer_complete {
+                Stage::Verify
+            } else {
+                Stage::Download
+            };
+            fail_updater(app, stage, target, &e)
+        }
         limit => fail(app, Stage::Download, target, &limit.to_string()),
     })?;
 
     let current = app.package_info().version.to_string();
     let verification = crate::off_main(move || {
-        let result = platform::verify_update_package(&bytes, &current);
+        let result = verify(&bytes, &current);
         (bytes, result)
     })
     .await
@@ -306,7 +454,7 @@ async fn download<R: Runtime>(
         }
     }
 
-    let mut slot = pending.0.lock().map_err(|_| {
+    let mut slot = pending.state.try_lock().map_err(|_| {
         fail(
             app,
             Stage::Verify,
@@ -314,7 +462,8 @@ async fn download<R: Runtime>(
             "pending update state unavailable",
         )
     })?;
-    *slot = Some((update, verification.0));
+    log_success(app, Stage::Verify, target);
+    slot.package = Some((update, verification.0));
     Ok(())
 }
 
@@ -327,26 +476,43 @@ pub(crate) async fn update_install(app: tauri::AppHandle) -> Result<(), String> 
 }
 
 fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
-    let taken = app
-        .state::<PendingUpdate>()
-        .0
-        .lock()
-        .map_err(|_| {
-            fail(
-                app,
-                Stage::Install,
-                None,
-                "pending update state unavailable",
-            )
-        })?
-        .take();
-    let (update, bytes) = taken.ok_or_else(|| {
+    let state = app.state::<PendingUpdate>();
+    let mut slot = state.state.try_lock().map_err(|_| {
+        fail(
+            app,
+            Stage::Install,
+            None,
+            "pending update state unavailable",
+        )
+    })?;
+    let (update, bytes) = slot.package.take().ok_or_else(|| {
         log_failure(app, Stage::Install, None, "no verified update available");
         ui_err("ui.err_update_not_downloaded", &[])
     })?;
-    update
-        .install(bytes)
-        .map_err(|e| fail_updater(app, Stage::Install, Some(&update.version), &e))
+    let target = Some(update.version.as_str());
+    let mut receipt = RestartReceipt {
+        from: app.package_info().version.to_string(),
+        to: Some(update.version.clone()),
+        install_pending: true,
+    };
+    state
+        .save_receipt(&receipt)
+        .map_err(|e| fail(app, Stage::Install, target, &io_detail(&e)))?;
+    if let Err(e) = update.install(bytes) {
+        if let Err(e) = state.clear_receipt() {
+            app.state::<ServiceStateManager>()
+                .log_call_failure("clear update receipt", &io_detail(&e));
+        }
+        return Err(fail_updater(app, Stage::Install, target, &e));
+    }
+    receipt.install_pending = false;
+    slot.installed_target.clone_from(&receipt.to);
+    if let Err(e) = state.save_receipt(&receipt) {
+        app.state::<ServiceStateManager>()
+            .log_call_failure("record installation", &io_detail(&e));
+    }
+    log_success(app, Stage::Install, target);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -358,160 +524,333 @@ mod tests {
     const SIGNATURE: &str = include_str!("../tests/fixtures/update-tamper/pkg.bin.sig");
     const PACKAGE: &[u8] = include_bytes!("../tests/fixtures/update-tamper/pkg.bin");
 
-    /// #2438 手动用真包验收，目录必须是 /private/tmp 下的独立副本。
-    /// `REPRO_APP` 隔离的 .app 副本，`REPRO_CURRENT` 其当前版本，`REPRO_PUBKEY` 发版公钥，
-    /// `REPRO_MANIFEST_URL` 官方签名更新包的 HTTPS 清单。
-    #[test]
-    #[ignore]
-    fn manual_repro_install_into_isolated_bundle() {
-        let t0 = std::time::Instant::now();
-        let app_path = std::fs::canonicalize(std::env::var_os("REPRO_APP").expect("REPRO_APP"))
-            .expect("isolated app");
-        let current = std::env::var("REPRO_CURRENT").expect("REPRO_CURRENT");
-        let version = || {
-            platform::test_support::isolated_update_bundle_version(&app_path)
-                .expect("isolated app version")
-        };
-        assert_eq!(version(), current);
+    fn test_app(
+        state: &Path,
+        version: &str,
+        pubkey: &str,
+        endpoint: Option<&str>,
+    ) -> tauri::App<tauri::test::MockRuntime> {
         let mut context = mock_context(noop_assets());
-        context.package_info_mut().version = current.parse().expect("old app version");
+        context.package_info_mut().version = version.parse().unwrap();
+        let loopback = endpoint.is_some_and(|url| url.starts_with("http://127.0.0.1:"));
         context.config_mut().plugins.0.insert(
             "updater".into(),
             serde_json::json!({
-                "pubkey": std::env::var("REPRO_PUBKEY").expect("REPRO_PUBKEY"),
-                "endpoints": [std::env::var("REPRO_MANIFEST_URL").expect("REPRO_MANIFEST_URL")]
+                "pubkey": pubkey,
+                "endpoints": endpoint.into_iter().collect::<Vec<_>>(),
+                "dangerousInsecureTransportProtocol": loopback,
             }),
         );
-        let app = mock_builder()
+        mock_builder()
+            .manage(ServiceStateManager::new(
+                crate::service_state::ServiceState::Running,
+                state.join("desktop.log"),
+            ))
+            .manage(PendingUpdate::new(state))
             .plugin(tauri_plugin_updater::Builder::new().build())
             .build(context)
-            .expect("mock app");
-        let exe = app_path.join("Contents/MacOS/p-pass-desktop");
+            .unwrap()
+    }
+
+    /// #2438 用同一条生产下载、验签和安装路径验收真实发布包。
+    /// 测试支持函数只接受 /private/tmp 下的隔离 .app。
+    #[test]
+    #[ignore]
+    fn manual_repro_install_into_isolated_bundle() {
+        let app_path = fs::canonicalize(std::env::var_os("REPRO_APP").expect("REPRO_APP"))
+            .expect("isolated app");
+        let current = std::env::var("REPRO_CURRENT").expect("REPRO_CURRENT");
+        let target = std::env::var("REPRO_TARGET").expect("REPRO_TARGET");
+        // 调用者的 TMPDIR 可故意指向不存在的目录；测试资料另放在隔离副本旁。
+        let state = tempfile::tempdir_in(app_path.parent().unwrap()).expect("isolated shell state");
+        let version = || {
+            platform::test_support::isolated_update_bundle_version(&app_path)
+                .expect("bundle version")
+        };
+        assert_eq!(version(), current);
+        let app = test_app(
+            state.path(),
+            &current,
+            &std::env::var("REPRO_PUBKEY").expect("REPRO_PUBKEY"),
+            Some(&std::env::var("REPRO_MANIFEST_URL").expect("REPRO_MANIFEST_URL")),
+        );
         let updater = app
             .updater_builder()
-            .executable_path(exe)
-            .build()
-            .expect("updater");
-        let update =
-            tauri::async_runtime::block_on(with_timeout(MANIFEST_TIMEOUT, updater.check()))
-                .expect("check")
-                .expect("newer");
-        eprintln!("[{:?}] check ok: {}", t0.elapsed(), update.version);
-        let budget = ByteBudget::new(PACKAGE_MAX_BYTES);
-        let bytes = tauri::async_runtime::block_on(with_limits(
-            PACKAGE_TIMEOUT,
-            budget.clone(),
-            update.download(|chunk, total| budget.on_chunk(chunk, total), || {}),
-        ))
-        .expect("download + minisign verify");
-        eprintln!(
-            "[{:?}] download+minisign ok: {} bytes",
-            t0.elapsed(),
-            bytes.len()
-        );
-        let verification = platform::verify_update_package(&bytes, &current);
-        eprintln!(
-            "[{:?}] verify_update_package => {verification:?}",
-            t0.elapsed()
-        );
-        if !matches!(verification, platform::UpdatePackageCheck::Verified) {
+            .executable_path(app_path.join("Contents/MacOS/p-pass-desktop"))
+            .build();
+        eprintln!("bundle before: {}", version());
+        let result = tauri::async_runtime::block_on(download(
+            app.handle(),
+            &target,
+            Channel::new(|_| Ok(())),
+            updater,
+            platform::verify_update_package,
+        ));
+        if result.is_err() {
             assert_eq!(version(), current);
-            panic!("verify failed before replacement at version {current}");
+            assert!(
+                install(app.handle()).is_err(),
+                "rejected bytes cannot reach installation"
+            );
+        } else {
+            install(app.handle()).expect("production install");
+            assert_eq!(version(), target);
+            let restart_target = prepare_restart(app.handle()).expect("prepare restart");
+            assert_eq!(restart_target.as_deref(), Some(target.as_str()));
+            eprintln!("restart target from the installed manifest: {}", target);
         }
-        update.install(bytes).expect("install");
-        assert_eq!(version(), update.version);
-        eprintln!(
-            "[{:?}] installed: {current} → {}",
-            t0.elapsed(),
-            update.version
-        );
+        for line in fs::read_to_string(state.path().join("desktop.log"))
+            .unwrap()
+            .lines()
+        {
+            // 时间戳随运行变化，保留原始事件字段。
+            eprintln!("{}", line.split_once(' ').unwrap().1);
+        }
+        eprintln!("bundle after: {}", version());
+        result.expect("production download and verification");
+    }
+
+    /// 只在 loopback 提供测试发布清单与现成的 minisign 测试夹具。
+    fn serve_fixture(status: &str, body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead as _, Write as _};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = format!("{origin}/latest.json?token=private-fixture");
+        let manifest = serde_json::json!({
+            "version": "99.0.0",
+            "platforms": { "ppass-test": {
+                "url": format!("{origin}/pkg.bin?token=private-fixture"),
+                "signature": SIGNATURE.trim(),
+            } },
+        });
+        let status = status.to_owned();
+        let worker = std::thread::spawn(move || {
+            for (status, bytes) in [
+                ("200 OK", manifest.to_string().into_bytes()),
+                (&status, body),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = std::io::BufReader::new(&stream);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                )
+                .unwrap();
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+        (endpoint, worker)
+    }
+
+    fn error_key(error: String) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(&error).unwrap()["key"].clone()
     }
 
     #[test]
-    fn updater_failures_keep_the_stage_and_system_details_without_private_input() {
+    fn download_check_failure_keeps_the_unconfirmed_target_outside_the_log() {
         let scratch = tempfile::tempdir().unwrap();
-        let log = scratch.path().join("desktop.log");
-        let mut context = mock_context(noop_assets());
-        context.config_mut().plugins.0.insert(
-            "updater".into(),
-            serde_json::json!({ "pubkey": PUBKEY.trim(), "endpoints": [] }),
-        );
-        let app = mock_builder()
-            .manage(ServiceStateManager::new(
-                crate::service_state::ServiceState::Running,
-                log.clone(),
-            ))
-            .manage(PendingUpdate::default())
-            .plugin(tauri_plugin_updater::Builder::new().build())
-            .build(context)
-            .unwrap();
-        let handle = app.handle();
-        let current = handle.package_info().version.to_string();
-        let target = Some("0.14.1-test.1");
-        let key =
-            |err: String| serde_json::from_str::<serde_json::Value>(&err).unwrap()["key"].clone();
-
-        let check_error = tauri::async_runtime::block_on(download(
-            handle,
+        let app = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let error = tauri::async_runtime::block_on(download(
+            app.handle(),
             "0.14.1+private-fixture",
             Channel::new(|_| Ok(())),
+            app.updater(),
+            platform::verify_update_package,
         ))
         .unwrap_err();
-        assert_eq!(key(check_error), "ui.err_update_check_failed");
-        let download_error = UpdaterError::Network("Download request failed with status: 403 https://example.invalid/?token=private-fixture".into());
-        assert_eq!(
-            key(fail_updater(
-                handle,
-                Stage::Download,
-                target,
-                &download_error
-            )),
-            "ui.err_update_download_failed"
-        );
+        assert_eq!(error_key(error), "ui.err_update_check_failed");
+        let recorded = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert!(recorded.contains("stage=check from=1.0.0 to=unknown result=failed err="));
+        assert!(recorded.contains("endpoints"));
+        assert!(!recorded.contains("private-fixture"));
+    }
 
-        let signature_error =
-            UpdaterError::SignatureUtf8("secret-account:/Users/private-fixture".into());
-        assert_eq!(
-            key(fail_updater(
-                handle,
-                Stage::Download,
-                target,
-                &signature_error
-            )),
-            "ui.err_update_publisher_rejected"
-        );
-
-        let install_error = install(handle).unwrap_err();
-        assert_eq!(key(install_error), "ui.err_update_not_downloaded");
-        let locked = UpdaterError::Io(io::Error::from_raw_os_error(32));
-        let expected = if platform::adapter().is_file_in_use_os_error(32) {
-            "ui.update_failed_file_locked"
-        } else {
-            "ui.err_update_install_failed"
-        };
-        assert_eq!(
-            key(fail_updater(handle, Stage::Install, target, &locked)),
-            expected
-        );
-
-        let recorded = std::fs::read_to_string(log).unwrap();
-        for (stage, target, detail) in [
-            ("check", "-", "endpoints"),
-            ("download", "0.14.1-test.1", "HTTP 403"),
-            ("verify", "0.14.1-test.1", "signature is not UTF-8"),
-            ("install", "-", "no verified update"),
-            ("install", "0.14.1-test.1", "os error 32"),
-        ] {
-            let fields = format!("stage={stage} from={current} to={target} result=failed err=");
+    #[test]
+    fn download_and_install_failures_record_real_stage_results_and_keep_the_bundle() {
+        fn reject(_: &[u8], _: &str) -> platform::UpdatePackageCheck {
+            platform::UpdatePackageCheck::Rejected("publisher fixture rejected".into())
+        }
+        fn approve(bytes: &[u8], _: &str) -> platform::UpdatePackageCheck {
+            assert_eq!(
+                bytes, PACKAGE,
+                "publisher must receive the same signed bytes"
+            );
+            platform::UpdatePackageCheck::Verified
+        }
+        let mut tampered = PACKAGE.to_vec();
+        tampered[0] ^= 1;
+        let cases = [
+            (
+                "403 Forbidden",
+                Vec::new(),
+                "download",
+                "ui.err_update_download_failed",
+                "HTTP 403",
+            ),
+            (
+                "200 OK",
+                tampered,
+                "verify",
+                "ui.err_update_publisher_rejected",
+                "signature",
+            ),
+            (
+                "200 OK",
+                PACKAGE.to_vec(),
+                "verify",
+                "ui.err_update_publisher_rejected",
+                "publisher fixture rejected",
+            ),
+            (
+                "200 OK",
+                PACKAGE.to_vec(),
+                "install",
+                "ui.err_update_install_failed",
+                "",
+            ),
+        ];
+        for (http_status, bytes, stage, key, detail) in cases {
+            let scratch = tempfile::tempdir().unwrap();
+            let exe = scratch.path().join("fixture.app/Contents/MacOS/original");
+            fs::create_dir_all(exe.parent().unwrap()).unwrap();
+            fs::write(&exe, b"isolated original executable").unwrap();
+            let (endpoint, server) = serve_fixture(http_status, bytes);
+            let app = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), Some(&endpoint));
+            let updater = app
+                .updater_builder()
+                .no_proxy()
+                .target("ppass-test")
+                .executable_path(&exe)
+                .build();
+            let phases = std::sync::Arc::new(Mutex::new(Vec::new()));
+            let events = phases.clone();
+            let result = tauri::async_runtime::block_on(download(
+                app.handle(),
+                "99.0.0",
+                Channel::new(move |event| {
+                    events
+                        .lock()
+                        .unwrap()
+                        .push(event.deserialize::<serde_json::Value>().unwrap());
+                    Ok(())
+                }),
+                updater,
+                if stage == "install" { approve } else { reject },
+            ));
+            let error = if stage == "install" {
+                result.expect("valid download reaches installation");
+                install(app.handle()).unwrap_err()
+            } else {
+                let error = result.expect_err("a failed check must block the production installer");
+                assert_eq!(
+                    error_key(install(app.handle()).unwrap_err()),
+                    "ui.err_update_not_downloaded"
+                );
+                error
+            };
+            assert_eq!(error_key(error), key);
+            server.join().unwrap();
+            let recorded = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+            assert!(
+                recorded.contains("stage=check from=1.0.0 to=99.0.0 result=ok"),
+                "{recorded}"
+            );
+            if stage != "download" {
+                assert!(
+                    recorded.contains("stage=download from=1.0.0 to=99.0.0 result=ok"),
+                    "{recorded}"
+                );
+                assert_eq!(phases.lock().unwrap().last().unwrap()["event"], "Verifying");
+            }
+            if stage == "install" {
+                assert!(
+                    recorded.contains("stage=verify from=1.0.0 to=99.0.0 result=ok"),
+                    "{recorded}"
+                );
+                assert!(!app.state::<PendingUpdate>().receipt_path.exists());
+            }
+            let prefix = format!("stage={stage} from=1.0.0 to=99.0.0 result=failed err=");
             assert!(
                 recorded
                     .lines()
-                    .any(|line| line.contains(&fields) && line.contains(detail)),
+                    .any(|line| line.contains(&prefix) && line.contains(detail)),
                 "{recorded}"
             );
+            assert!(!recorded.contains("private-fixture"));
+            assert_eq!(fs::read(&exe).unwrap(), b"isolated original executable");
         }
-        assert!(!recorded.contains("private-fixture"));
-        assert!(!recorded.contains("secret-account"));
+    }
+
+    #[test]
+    fn only_the_matching_new_shell_acknowledges_the_update_receipt() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let state = old.state::<PendingUpdate>();
+        state
+            .save_receipt(&RestartReceipt {
+                from: "1.0.0".into(),
+                to: Some("2.0.0".into()),
+                install_pending: true,
+            })
+            .unwrap();
+        confirm_startup(old.handle(), |_| None);
+        let other = test_app(scratch.path(), "3.0.0", PUBKEY.trim(), None);
+        confirm_startup(other.handle(), |_| None);
+        assert!(state.receipt_path.exists());
+        assert!(!scratch.path().join("desktop.log").exists());
+        let new = test_app(scratch.path(), "2.0.0", PUBKEY.trim(), None);
+        confirm_startup(new.handle(), |_| {
+            panic!("already running the expected version")
+        });
+        confirm_startup(new.handle(), |_| None);
+        let recorded = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert_eq!(
+            recorded
+                .matches("stage=install from=1.0.0 to=2.0.0 result=ok")
+                .count(),
+            1
+        );
+        assert_eq!(
+            recorded
+                .matches("stage=restart from=1.0.0 to=2.0.0 result=ok")
+                .count(),
+            1
+        );
+        assert!(!state.receipt_path.exists());
+
+        assert_eq!(prepare_restart(new.handle()).unwrap(), None);
+        confirm_startup(other.handle(), |_| None);
+        let recorded = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert!(recorded.contains("stage=restart from=2.0.0 to=unknown result=ok"));
+    }
+
+    #[test]
+    fn manual_restart_uses_only_a_completed_install_from_this_shell() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let state = old.state::<PendingUpdate>();
+        let receipt = RestartReceipt {
+            from: "1.0.0".into(),
+            to: Some("2.0.0".into()),
+            install_pending: false,
+        };
+        state.save_receipt(&receipt).unwrap();
+        assert_eq!(prepare_restart(old.handle()).unwrap(), None);
+        state.state.lock().unwrap().installed_target = receipt.to;
+        assert_eq!(
+            prepare_restart(old.handle()).unwrap().as_deref(),
+            Some("2.0.0")
+        );
     }
 
     /// #1267：升级后的 updater 插件（2.14，minisign-verify 0.3）仍按发版公钥验包：原样的包通过，

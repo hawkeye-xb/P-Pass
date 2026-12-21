@@ -137,6 +137,7 @@ msg_keys! {
     UI_UPDATE_AVAILABLE_SHORT => "ui.update_available_short",
     UI_UPDATE_DOWNLOADING => "ui.update_downloading",
     UI_UPDATE_INSTALLING => "ui.update_installing",
+    UI_UPDATE_VERIFYING => "ui.update_verifying",
     UI_UPDATE_INSTALLED_STATE => "ui.update_installed_state",
     UI_UPDATE_RETRY => "ui.update_retry",
     // #1063：安装失败后的横幅（重试 / 手动下载 / 关闭）。
@@ -671,6 +672,7 @@ mod tests {
             UI_UPDATE_AVAILABLE_SHORT,
             UI_UPDATE_DOWNLOADING,
             UI_UPDATE_INSTALLING,
+            UI_UPDATE_VERIFYING,
             UI_UPDATE_INSTALLED_STATE,
             UI_UPDATE_RETRY,
             UI_UPDATE_FAILED_BANNER_TITLE,
@@ -1052,7 +1054,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 464);
+        assert_eq!(ALL.len(), 465);
     }
 
     #[test]

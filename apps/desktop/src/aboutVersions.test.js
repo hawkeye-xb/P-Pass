@@ -51,7 +51,7 @@ import { aboutLinks } from "./lib/aboutLinks.js";
 import { daemonMethodOf } from "./lib/daemonApi.js";
 
 /** 常驻服务正常的桌面；`relation` 是 daemon 下发的 status.shell_relation。 */
-function desktop({ relation = "same", serviceVersion = "0.9.5", auditFails = false, events = [], updateFailure } = {}) {
+function desktop({ relation = "same", serviceVersion = "0.9.5", auditFails = false, events = [], updateFailure, download } = {}) {
   const d = { auditFails, events };
   invokeMock.mockImplementation(async (cmd, args) => {
     if (updateFailure?.command === cmd) {
@@ -59,7 +59,9 @@ function desktop({ relation = "same", serviceVersion = "0.9.5", auditFails = fal
     }
     switch (daemonMethodOf(cmd) ? "daemon" : cmd) {
       case "update_check":
-        return updateFailure ? { version: "0.14.1-test.1" } : null;
+        return updateFailure || download ? { version: "0.14.1-test.1" } : null;
+      case "update_download":
+        return download?.(args.on_event);
       case "wizard_state":
         return { show_wizard: false };
       case "self_heal_daemon":
@@ -154,6 +156,30 @@ describe("#1044 设置页「关于」", () => {
 });
 
 describe("#2438 应用内更新失败阶段", () => {
+  it("收完字节后显示校验，校验结束前不会向壳请求替换", async () => {
+    setLocale("zh-CN");
+    let finishVerification;
+    desktop({
+      download: (channel) => {
+        channel.onmessage({ event: "Verifying" });
+        return new Promise((resolve) => { finishVerification = resolve; });
+      },
+    });
+    render(App);
+    await settle();
+    await goto("settings");
+    await fireEvent.click(screen.getByRole("button", { name: t("ui.check_update") }));
+    await settle();
+
+    expect(screen.getByTestId("update-status").textContent).toContain(t("ui.update_verifying"));
+    expect(invokeMock.mock.calls.map(([command]) => command)).not.toContain("update_install");
+    finishVerification();
+    await settle();
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands.filter((command) => command === "update_install" || command === "relaunch_shell"))
+      .toEqual(["update_install", "relaunch_shell"]);
+  });
+
   it.each([
     ["update_check", "ui.err_update_check_failed", "没能检查更新，请再试一次。"],
     ["update_download", "ui.err_update_download_failed", "没能下载更新，请再试一次。"],
@@ -172,6 +198,9 @@ describe("#2438 应用内更新失败阶段", () => {
     expect(invokeMock).toHaveBeenCalledWith("update_check");
     expect(screen.getByRole("alert").textContent).toContain(text);
     expect(screen.getByRole("alert").textContent).not.toContain("ENOENT");
+    if (command !== "update_install" && command !== "relaunch_shell") {
+      expect(invokeMock.mock.calls.map(([name]) => name)).not.toContain("update_install");
+    }
   });
 });
 

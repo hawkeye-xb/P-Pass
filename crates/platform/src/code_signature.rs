@@ -104,6 +104,7 @@ mod imp {
     use std::ffi::OsString;
     use std::io::{self, Write};
     use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::str::FromStr;
@@ -148,10 +149,7 @@ mod imp {
         current_version: &str,
         root: &Path,
     ) -> UpdatePackageCheck {
-        let dir = match tempfile::Builder::new()
-            .prefix("ppass-update-check-")
-            .tempdir_in(root)
-        {
+        let dir = match private_update_dir(root) {
             Ok(d) => d,
             Err(e) => {
                 // tempfile 的 Display 会带目录全名。只留错误类别或可取得的 errno。
@@ -178,6 +176,26 @@ mod imp {
             },
             Err(e) => UpdatePackageCheck::Rejected(e),
         }
+    }
+
+    fn private_update_dir(root: &Path) -> io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .prefix("ppass-update-check-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)
+    }
+
+    #[test]
+    fn update_directory_is_private_and_removed_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let path = {
+            let dir = private_update_dir(root.path()).unwrap();
+            let mode = dir.path().metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            std::fs::write(dir.path().join("unpacked"), b"fixture").unwrap();
+            dir.path().to_owned()
+        };
+        assert!(!path.exists());
     }
 
     #[cfg(test)]
