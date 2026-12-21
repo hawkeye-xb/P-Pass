@@ -46,6 +46,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-12-14 | [官方中继、手机双通道同步（#535）与运维（#1144）](2026-12-14-official-relay-and-mobile-sync.md) | 提议 |
 | 2026-12-16 | [0.14.1 存储核心（#1629 升 sqlx 0.9.1 与 #1505 内存库丢表）](2026-12-16-0141-core-storage-sqlx09-and-in-memory-db.md) | 已采纳 |
 | 2026-12-16 | [TransportConfig::loopback 改绑 127.0.0.1 消除 macOS 测试防火墙弹窗](2026-12-16-transport-loopback-bind-localhost.md) | 已采纳 |
+| 2026-12-21 | [macOS 更新校验使用系统临时目录并记录失败阶段](2026-12-21-macos-updater-tempdir-and-diagnostics.md) | 已采纳 |
 
 ## 写法
 
