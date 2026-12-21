@@ -41,6 +41,7 @@
   "ui.update_failed": "The update didn't finish. Try again.",
   "ui.update_failed_file_locked": "Update failed: P-Pass is still running in the background. Right-click the tray icon, choose \"Stop background service\", then try again.",
   "ui.update_relaunch_failed": "The update is installed, but P-Pass couldn't restart. Choose \"Quit App\" in the tray menu, then open P-Pass again.",
+  "ui.update_relaunch_recovery_failed": "The update is installed. P-Pass couldn't restart or resume backups. Choose \"Quit App\" in the tray menu, then open P-Pass again and check the backup status.",
   "ui.update_checking": "Checking for updates…",
   "ui.update_up_to_date": "You're on the latest version.",
   "ui.update_available_short": "Version {version} is available. Click \"Check for updates\" to continue.",

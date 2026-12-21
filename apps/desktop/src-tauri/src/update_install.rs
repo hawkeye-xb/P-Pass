@@ -4,6 +4,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, SystemTime},
 };
 
 use platform::update_limits::{
@@ -17,7 +18,10 @@ use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_updater::{Error as UpdaterError, Update, Updater, UpdaterExt};
 
 use crate::ipc::ui_err;
-use crate::service_state::ServiceStateManager;
+use crate::service_state::{ServiceStateManager, UpdateOutcome};
+
+// 给安装器及其限时服务恢复留出时间，避免把长期留在磁盘的回执带进另一次升级。
+const RECEIPT_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 pub(crate) struct PendingUpdate {
     state: Mutex<UpdateState>,
@@ -37,6 +41,11 @@ struct RestartReceipt {
     install_pending: bool,
 }
 
+pub(crate) struct StartupReceipt {
+    receipt: RestartReceipt,
+    started: SystemTime,
+}
+
 impl PendingUpdate {
     pub(crate) fn new(state_dir: &Path) -> Self {
         Self {
@@ -45,13 +54,17 @@ impl PendingUpdate {
         }
     }
 
-    fn receipt(&self) -> Option<RestartReceipt> {
-        let receipt: RestartReceipt =
-            serde_json::from_slice(&fs::read(&self.receipt_path).ok()?).ok()?;
+    fn read_receipt(&self) -> Option<StartupReceipt> {
+        let file = fs::File::open(&self.receipt_path).ok()?;
+        let started = file.metadata().ok()?.modified().ok()?;
+        if started.elapsed().ok()? > RECEIPT_MAX_AGE {
+            return None;
+        }
+        let receipt: RestartReceipt = serde_json::from_reader(io::Read::take(file, 1024)).ok()?;
         let is_version =
             |version: &str| version.len() <= 64 && semver::Version::parse(version).is_ok();
         (is_version(&receipt.from) && receipt.to.as_deref().is_none_or(is_version))
-            .then_some(receipt)
+            .then_some(StartupReceipt { receipt, started })
     }
 
     fn save_receipt(&self, receipt: &RestartReceipt) -> io::Result<()> {
@@ -71,6 +84,20 @@ impl PendingUpdate {
     }
 }
 
+fn record_receipt<R: Runtime>(app: &AppHandle<R>, receipt: &RestartReceipt) {
+    if let Err(e) = app.state::<PendingUpdate>().save_receipt(receipt) {
+        app.state::<ServiceStateManager>()
+            .log_call_failure("write update receipt", &io_detail(&e));
+    }
+}
+
+pub(crate) fn discard_receipt<R: Runtime>(app: &AppHandle<R>) {
+    if let Err(e) = app.state::<PendingUpdate>().clear_receipt() {
+        app.state::<ServiceStateManager>()
+            .log_call_failure("clear update receipt", &io_detail(&e));
+    }
+}
+
 pub(crate) fn prepare_restart<R: Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
     let state = app.state::<PendingUpdate>();
     let installed = state
@@ -78,54 +105,57 @@ pub(crate) fn prepare_restart<R: Runtime>(app: &AppHandle<R>) -> Result<Option<S
         .try_lock()
         .map_err(|_| fail(app, Stage::Restart, None, "update state unavailable"))?;
     let target = installed.installed_target.clone();
-    state
-        .save_receipt(&RestartReceipt {
+    record_receipt(
+        app,
+        &RestartReceipt {
             from: app.package_info().version.to_string(),
             to: target.clone(),
             install_pending: false,
-        })
-        .map_err(|e| fail(app, Stage::Restart, target.as_deref(), &io_detail(&e)))?;
+        },
+    );
     Ok(target)
 }
 
-/// 只有替换后启动的新壳可以确认重启；安装器接手且旧壳退出时也由它确认替换。
+/// 在接受更新命令前消费上一次进程留下的回执。即使版本不符也清理，避免串到下一次启动。
+pub(crate) fn take_startup_receipt<R: Runtime>(app: &AppHandle<R>) -> Option<StartupReceipt> {
+    let state = app.state::<PendingUpdate>();
+    let receipt = state.read_receipt();
+    if let Err(e) = state.clear_receipt() {
+        app.state::<ServiceStateManager>()
+            .log_call_failure("consume update receipt", &io_detail(&e));
+        return None;
+    }
+    receipt
+}
+
+/// 运行到目标版本只能观测版本。安装器无结束凭据时，不能凭版本补记安装或重启成功。
 pub(crate) fn confirm_startup<R: Runtime>(
     app: &AppHandle<R>,
-    installer_failed_target: impl FnOnce(std::time::SystemTime) -> Option<String>,
+    startup: StartupReceipt,
+    installer_failed: impl FnOnce(SystemTime, &str) -> bool,
 ) {
-    let state = app.state::<PendingUpdate>();
-    let Some(receipt) = state.receipt() else {
-        return;
-    };
+    let StartupReceipt { receipt, started } = startup;
     let running = app.package_info().version.to_string();
     let target = receipt.to.as_deref();
-    let installed = receipt.from != running && target.is_none_or(|to| to == running);
-    let install_failed = receipt.install_pending
-        && running == receipt.from
-        && state
-            .receipt_path
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(installer_failed_target)
-            .as_deref()
-            .is_some_and(|version| target == Some(version));
-    if !installed && !install_failed {
-        return;
-    }
     let manager = app.state::<ServiceStateManager>();
     let from = &receipt.from;
-    if let Err(e) = state.clear_receipt() {
-        manager.log_call_failure("clear update receipt", &io_detail(&e));
-    }
-    if install_failed {
-        manager.log_update_result("install", from, target, Err("installer reported failure"));
+    if receipt.install_pending {
+        let outcome = if (running == *from || target == Some(running.as_str()))
+            && target.is_some_and(|target| installer_failed(started, target))
+        {
+            UpdateOutcome::Failed("installer reported failure")
+        } else {
+            UpdateOutcome::Unconfirmed { running: &running }
+        };
+        manager.log_update_result("install", from, target, outcome);
         return;
     }
-    if receipt.install_pending {
-        manager.log_update_result("install", from, target, Ok(()));
-    }
-    manager.log_update_result("restart", from, target, Ok(()));
+    let outcome = if running != *from && target == Some(running.as_str()) {
+        UpdateOutcome::Ok
+    } else {
+        UpdateOutcome::Unconfirmed { running: &running }
+    };
+    manager.log_update_result("restart", from, target, outcome);
 }
 
 #[derive(Clone, Copy)]
@@ -254,7 +284,7 @@ pub(crate) fn log_failure<R: Runtime>(
         stage.as_str(),
         &app.package_info().version.to_string(),
         target,
-        Err(detail),
+        UpdateOutcome::Failed(detail),
     );
 }
 
@@ -263,7 +293,7 @@ fn log_success<R: Runtime>(app: &AppHandle<R>, stage: Stage, target: Option<&str
         stage.as_str(),
         &app.package_info().version.to_string(),
         target,
-        Ok(()),
+        UpdateOutcome::Ok,
     );
 }
 pub(crate) fn fail<R: Runtime>(
@@ -490,27 +520,20 @@ fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         ui_err("ui.err_update_not_downloaded", &[])
     })?;
     let target = Some(update.version.as_str());
-    let mut receipt = RestartReceipt {
-        from: app.package_info().version.to_string(),
-        to: Some(update.version.clone()),
-        install_pending: true,
-    };
-    state
-        .save_receipt(&receipt)
-        .map_err(|e| fail(app, Stage::Install, target, &io_detail(&e)))?;
+    record_receipt(
+        app,
+        &RestartReceipt {
+            from: app.package_info().version.to_string(),
+            to: Some(update.version.clone()),
+            install_pending: true,
+        },
+    );
     if let Err(e) = update.install(bytes) {
-        if let Err(e) = state.clear_receipt() {
-            app.state::<ServiceStateManager>()
-                .log_call_failure("clear update receipt", &io_detail(&e));
-        }
+        discard_receipt(app);
         return Err(fail_updater(app, Stage::Install, target, &e));
     }
-    receipt.install_pending = false;
-    slot.installed_target.clone_from(&receipt.to);
-    if let Err(e) = state.save_receipt(&receipt) {
-        app.state::<ServiceStateManager>()
-            .log_call_failure("record installation", &io_detail(&e));
-    }
+    discard_receipt(app);
+    slot.installed_target = Some(update.version.clone());
     log_success(app, Stage::Install, target);
     Ok(())
 }
@@ -791,47 +814,153 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_the_matching_new_shell_acknowledges_the_update_receipt() {
-        let scratch = tempfile::tempdir().unwrap();
-        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
-        let state = old.state::<PendingUpdate>();
-        state
+    fn test_startup(app: &AppHandle<tauri::test::MockRuntime>, marker_dir: &Path) {
+        if let Some(receipt) = take_startup_receipt(app) {
+            confirm_startup(app, receipt, |started, target| {
+                crate::installer_failure_since(marker_dir, started, target)
+            });
+        }
+    }
+
+    fn write_test_receipt(app: &AppHandle<tauri::test::MockRuntime>, install_pending: bool) {
+        app.state::<PendingUpdate>()
             .save_receipt(&RestartReceipt {
                 from: "1.0.0".into(),
                 to: Some("2.0.0".into()),
-                install_pending: true,
+                install_pending,
             })
             .unwrap();
-        confirm_startup(old.handle(), |_| None);
-        let other = test_app(scratch.path(), "3.0.0", PUBKEY.trim(), None);
-        confirm_startup(other.handle(), |_| None);
-        assert!(state.receipt_path.exists());
-        assert!(!scratch.path().join("desktop.log").exists());
-        let new = test_app(scratch.path(), "2.0.0", PUBKEY.trim(), None);
-        confirm_startup(new.handle(), |_| {
-            panic!("already running the expected version")
-        });
-        confirm_startup(new.handle(), |_| None);
-        let recorded = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
-        assert_eq!(
-            recorded
-                .matches("stage=install from=1.0.0 to=2.0.0 result=ok")
-                .count(),
-            1
-        );
-        assert_eq!(
-            recorded
-                .matches("stage=restart from=1.0.0 to=2.0.0 result=ok")
-                .count(),
-            1
-        );
-        assert!(!state.receipt_path.exists());
+    }
 
-        assert_eq!(prepare_restart(new.handle()).unwrap(), None);
-        confirm_startup(other.handle(), |_| None);
-        let recorded = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
-        assert!(recorded.contains("stage=restart from=2.0.0 to=unknown result=ok"));
+    #[test]
+    fn current_legacy_nsis_failure_closes_pending_install_without_clearing_banner() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        write_test_receipt(old.handle(), true);
+        let marker = scratch.path().join("update-failed");
+        fs::write(&marker, "install-failed\r\nservice=1\r\n").unwrap();
+
+        test_startup(old.handle(), scratch.path());
+        test_startup(old.handle(), scratch.path());
+
+        assert!(
+            marker.exists(),
+            "the user-facing failure banner still needs this marker"
+        );
+        assert!(!old.state::<PendingUpdate>().receipt_path.exists());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert_eq!(
+            log.matches(
+                "stage=install from=1.0.0 to=2.0.0 result=failed err=installer reported failure"
+            )
+            .count(),
+            1
+        );
+        assert!(!log.contains("stage=restart"));
+    }
+
+    #[test]
+    fn pending_receipt_cannot_claim_same_version_manual_install_succeeded() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let new = test_app(scratch.path(), "2.0.0", PUBKEY.trim(), None);
+        write_test_receipt(old.handle(), true);
+        test_startup(old.handle(), scratch.path());
+        assert!(!old.state::<PendingUpdate>().receipt_path.exists());
+
+        // Later opening the manually installed version cannot claim the abandoned receipt again.
+        test_startup(new.handle(), scratch.path());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert_eq!(
+            log.matches("stage=install from=1.0.0 to=2.0.0 result=unconfirmed running=1.0.0")
+                .count(),
+            1
+        );
+        assert!(!log.contains("running=2.0.0"));
+
+        // Even if the manually installed version is the first process to open, the version alone
+        // is only an observation of the new process, not confirmation from the original installer.
+        write_test_receipt(old.handle(), true);
+        test_startup(new.handle(), scratch.path());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert!(log.contains("stage=install from=1.0.0 to=2.0.0 result=unconfirmed running=2.0.0"));
+        assert!(!log.contains("result=ok"));
+        assert!(!log.contains("stage=restart"));
+    }
+
+    #[test]
+    fn expired_receipt_is_discarded_before_considering_a_new_failure() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let state = old.state::<PendingUpdate>();
+        write_test_receipt(old.handle(), true);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&state.receipt_path)
+            .unwrap()
+            .set_modified(SystemTime::now() - RECEIPT_MAX_AGE - Duration::from_secs(1))
+            .unwrap();
+        fs::write(
+            scratch.path().join("update-failed"),
+            "install-failed\nservice=0\n",
+        )
+        .unwrap();
+
+        test_startup(old.handle(), scratch.path());
+
+        assert!(!state.receipt_path.exists());
+        assert!(!scratch.path().join("desktop.log").exists());
+    }
+
+    #[test]
+    fn only_the_matching_new_shell_acknowledges_a_requested_restart() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let other = test_app(scratch.path(), "3.0.0", PUBKEY.trim(), None);
+        let new = test_app(scratch.path(), "2.0.0", PUBKEY.trim(), None);
+
+        write_test_receipt(old.handle(), false);
+        test_startup(other.handle(), scratch.path());
+        test_startup(new.handle(), scratch.path());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert!(log.contains("stage=restart from=1.0.0 to=2.0.0 result=unconfirmed running=3.0.0"));
+        assert!(!log.contains("result=ok"));
+
+        write_test_receipt(old.handle(), false);
+        test_startup(new.handle(), scratch.path());
+        test_startup(new.handle(), scratch.path());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert_eq!(
+            log.matches("stage=restart from=1.0.0 to=2.0.0 result=ok")
+                .count(),
+            1
+        );
+        assert!(!old.state::<PendingUpdate>().receipt_path.exists());
+
+        assert_eq!(prepare_restart(old.handle()).unwrap(), None);
+        test_startup(new.handle(), scratch.path());
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert!(
+            log.contains("stage=restart from=1.0.0 to=unknown result=unconfirmed running=2.0.0")
+        );
+        assert!(!log.contains("to=unknown result=ok"));
+    }
+
+    #[test]
+    fn receipt_write_failure_preserves_the_confirmed_restart_target() {
+        let scratch = tempfile::tempdir().unwrap();
+        let old = test_app(scratch.path(), "1.0.0", PUBKEY.trim(), None);
+        let state = old.state::<PendingUpdate>();
+        state.state.lock().unwrap().installed_target = Some("2.0.0".into());
+        // An atomic replacement cannot replace a directory, even when the tests run as root.
+        fs::create_dir(&state.receipt_path).unwrap();
+        assert_eq!(
+            prepare_restart(old.handle()).unwrap().as_deref(),
+            Some("2.0.0")
+        );
+        let log = fs::read_to_string(scratch.path().join("desktop.log")).unwrap();
+        assert!(log.contains("event=call_failed method=write update receipt err="));
+        assert!(!log.contains("stage=restart"));
     }
 
     #[test]

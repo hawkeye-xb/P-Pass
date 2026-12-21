@@ -131,6 +131,7 @@ msg_keys! {
     /// UPD-05 (#605): the update installed but `relaunch_shell` itself failed —
     /// the user must quit and reopen the app by hand to finish.
     UI_UPDATE_RELAUNCH_FAILED => "ui.update_relaunch_failed",
+    UI_UPDATE_RELAUNCH_RECOVERY_FAILED => "ui.update_relaunch_recovery_failed",
     /// UPD-06 (#616)：更新状态机/版本真相源的界面文案。
     UI_UPDATE_CHECKING => "ui.update_checking",
     UI_UPDATE_UP_TO_DATE => "ui.update_up_to_date",
@@ -667,6 +668,7 @@ mod tests {
             UI_UPDATE_FAILED,
             UI_UPDATE_FAILED_FILE_LOCKED,
             UI_UPDATE_RELAUNCH_FAILED,
+            UI_UPDATE_RELAUNCH_RECOVERY_FAILED,
             UI_UPDATE_CHECKING,
             UI_UPDATE_UP_TO_DATE,
             UI_UPDATE_AVAILABLE_SHORT,
@@ -1054,7 +1056,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 465);
+        assert_eq!(ALL.len(), 466);
     }
 
     #[test]

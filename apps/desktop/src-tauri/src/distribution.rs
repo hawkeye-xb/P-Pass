@@ -319,8 +319,8 @@ pub(crate) fn user_daemon_fallback_allowed(mode: platform::ServiceMode) -> bool 
 
 /// #1060：更新前要不要「为更新暂停」常驻服务。用户自己停过就**不动**：
 /// 它本来就停着，更新前后都保持停止（暂停本身不碰停止记录，所以也不会改写这份意图）。
-pub(crate) fn should_pause_for_update(home: &ShellHome) -> bool {
-    !home.user_stopped()
+pub(crate) fn should_pause_for_update(home: &ShellHome, stopped_outside: bool) -> bool {
+    !home.user_stopped() && !stopped_outside
 }
 
 /// #1060：新壳启动时要不要把服务拉回来（「更新后恢复」）。四个条件缺一不可：
@@ -432,14 +432,18 @@ mod tests {
     fn user_stopped_service_is_neither_paused_nor_resumed() {
         let dir = tempfile::tempdir().unwrap();
         configured_home(dir.path()).set_update_paused(true).unwrap();
-        assert!(should_pause_for_update(&configured_home(dir.path())));
+        assert!(should_pause_for_update(&configured_home(dir.path()), false));
+        assert!(!should_pause_for_update(&configured_home(dir.path()), true));
         assert!(update_resume_needed(
             &configured_home(dir.path()),
             true,
             false
         ));
         configured_home(dir.path()).set_user_stopped(true).unwrap();
-        assert!(!should_pause_for_update(&configured_home(dir.path())));
+        assert!(!should_pause_for_update(
+            &configured_home(dir.path()),
+            false
+        ));
         assert!(!update_resume_needed(
             &configured_home(dir.path()),
             true,
@@ -782,7 +786,7 @@ mod tests {
             "停了服务不许回首启向导（#1238）"
         );
         assert!(!self_heal_allowed(&home), "用户停的不许自愈拉回（#456）");
-        assert!(!should_pause_for_update(&home));
+        assert!(!should_pause_for_update(&home, false));
         assert!(!update_resume_needed(&home, true, false));
 
         home.set_user_stopped(false).unwrap();

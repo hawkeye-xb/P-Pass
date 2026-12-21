@@ -184,6 +184,12 @@ struct ManagerInner {
     log_path: PathBuf,
 }
 
+pub(crate) enum UpdateOutcome<'a> {
+    Ok,
+    Failed(&'a str),
+    Unconfirmed { running: &'a str },
+}
+
 /// Cloneable handle stored in Tauri's managed state. All mutating methods
 /// take `&AppHandle` so a state change and its event are one operation.
 #[derive(Clone)]
@@ -363,19 +369,22 @@ impl ServiceStateManager {
     }
 
     /// 更新错误由后端保留可公开的错误类别和系统码，原始服务端内容及路径不传到这里。
-    pub fn log_update_result(
+    pub(crate) fn log_update_result(
         &self,
         stage: &str,
         from: &str,
         to: Option<&str>,
-        result: Result<(), &str>,
+        result: UpdateOutcome<'_>,
     ) {
         let target = to
             .filter(|v| v.len() <= 64 && semver::Version::parse(v).is_ok())
             .unwrap_or("unknown");
         let outcome = match result {
-            Ok(()) => "result=ok".to_owned(),
-            Err(detail) => format!("result=failed err={}", one_line(detail)),
+            UpdateOutcome::Ok => "result=ok".to_owned(),
+            UpdateOutcome::Failed(detail) => format!("result=failed err={}", one_line(detail)),
+            UpdateOutcome::Unconfirmed { running } => {
+                format!("result=unconfirmed running={}", one_line(running))
+            }
         };
         self.append_line(&format!(
             "at_ms={} event=update stage={stage} from={from} to={target} {outcome}",

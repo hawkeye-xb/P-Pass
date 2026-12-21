@@ -41,6 +41,7 @@
   "ui.update_failed": "更新没有完成。请再试一次。",
   "ui.update_failed_file_locked": "更新失败：P-Pass 仍在后台运行。请右键点系统托盘图标，选「停止后台服务」，再重试更新。",
   "ui.update_relaunch_failed": "更新已安装，但 P-Pass 没能自动重启。请在托盘菜单选「退出 App」，再重新打开。",
+  "ui.update_relaunch_recovery_failed": "更新已安装。P-Pass 没能自动重启，备份也未能恢复。请在托盘菜单选「退出 App」，重新打开后检查备份状态。",
   "ui.update_checking": "正在检查更新…",
   "ui.update_up_to_date": "已是最新版本。",
   "ui.update_available_short": "发现新版本 {version}。点「检查更新」继续。",

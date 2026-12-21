@@ -186,6 +186,7 @@ describe("#2438 应用内更新失败阶段", () => {
     ["update_download", "ui.err_update_publisher_rejected", "没能验证更新包，更新已停止。请再试一次。"],
     ["update_install", "ui.err_update_install_failed", "没能安装更新，请再试一次。"],
     ["relaunch_shell", "ui.update_relaunch_failed", "更新已安装，但 P-Pass 没能自动重启。"],
+    ["relaunch_shell", "ui.update_relaunch_recovery_failed", "备份也未能恢复。"],
   ])("在「关于」显示 %s 的失败提示 %s", async (command, key, text) => {
     setLocale("zh-CN");
     desktop({ updateFailure: { command, key } });

@@ -1018,7 +1018,7 @@ fn self_heal_daemon_blocking(app: tauri::AppHandle) -> Result<bool, String> {
         );
         return Ok(false);
     }
-    self_heal_now(&app, "self heal")
+    self_heal_now(&app, "self heal", false)
 }
 
 /// #1060：本壳「为更新暂停了后台服务」的进程内状态。只活在发起更新的这个壳里：
@@ -1050,7 +1050,7 @@ fn resume_after_failed_update_blocking(app: tauri::AppHandle) -> Result<bool, St
     recover_failed_update(
         app.state::<UpdatePause>().inner(),
         &ShellHome::current(),
-        || self_heal_now(&app, "update failed"),
+        || self_heal_now(&app, "update failed", false),
     )
 }
 
@@ -1158,12 +1158,17 @@ struct StaleDaemonRestartState(std::sync::Mutex<StaleDaemonRestartGuard>);
 
 /// 自愈本体（前端触发的 `self_heal_daemon` 与壳启动对账共用，#1046）：配置过、且
 /// 不是用户主动停的（`self_heal_allowed`，调用这一刻读盘）才拉。
-fn self_heal_now(app: &tauri::AppHandle, reason: &str) -> Result<bool, String> {
+fn self_heal_now(
+    app: &tauri::AppHandle,
+    reason: &str,
+    paused_by_update: bool,
+) -> Result<bool, String> {
     if !self_heal_allowed(&ShellHome::current()) {
         return Ok(false);
     }
     let manager = app.state::<ServiceStateManager>().inner().clone();
-    if manager.stopped_outside() {
+    // launchd 把本壳为更新做的 bootout 也视作正常停止。只有本壳持有暂停窗口时才越过这条判据。
+    if !paused_by_update && manager.stopped_outside() {
         eprintln!("F7: 常驻服务是被正常停掉的，不自愈");
         manager.set(
             app,
@@ -1290,12 +1295,13 @@ async fn pause_daemon_for_update(app: tauri::AppHandle) -> Result<(), String> {
 
 fn pause_daemon_for_update_blocking(app: tauri::AppHandle) -> Result<(), String> {
     // #1060：用户停过服务 = 本来就停着，更新前后都保持停止——不动。
-    if !should_pause_for_update(&ShellHome::current()) {
+    let home = ShellHome::current();
+    if !should_pause_for_update(&home, app.state::<ServiceStateManager>().stopped_outside()) {
         return Ok(());
     }
     // #1300：先落「为更新暂停」标记，新壳只凭它恢复服务（launchd 里分不出更新暂停与用户在
     // 外面停）。落不下就不暂停：服务照常跑着更新，新壳的内核对账（#667）换成新版。
-    if let Err(e) = ShellHome::current().set_update_paused(true) {
+    if let Err(e) = home.set_update_paused(true) {
         eprintln!("#1300: 落「为更新暂停」标记失败，不暂停服务：{e}");
         return Ok(());
     }
@@ -1323,8 +1329,8 @@ fn pause_daemon_for_update_blocking(app: tauri::AppHandle) -> Result<(), String>
 
 /// #1063：安装器失败标记。`.onInstFailed` 写、新壳启动读：
 ///   install-failed
-///   version=<目标版本>
 ///   service=1|0（安装器是否把服务恢复运行）
+/// 兼容附带 `version=<目标版本>` 的标记。
 /// 文件放在 `HostingAdapter::installer_marker_dir`（per-machine 安装时是
 /// `%ProgramData%\P-Pass\`——提权安装器写在自己的 `%LOCALAPPDATA%` 里，换个管理员来装
 /// 主人就读不到，#1167），与 `windows/installer-hooks.nsh` 是同一份契约。
@@ -1370,6 +1376,28 @@ fn clear_update_failure_at(dir: &std::path::Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+fn installer_failure_since(
+    dir: &std::path::Path,
+    started: std::time::SystemTime,
+    target: &str,
+) -> bool {
+    let marker_is_fresh = dir
+        .join(UPDATE_FAILED_MARKER)
+        .metadata()
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|modified| modified >= started);
+    if !marker_is_fresh {
+        return false;
+    }
+    let failure = read_update_failure_at(dir);
+    // 已发布的 NSIS 只写 install-failed 和 service。若有版本字段，再核对它。
+    failure.failed
+        && failure
+            .version
+            .as_deref()
+            .is_none_or(|version| version == target)
 }
 
 /// 前端启动时读一次：有没有「上次更新失败」的横幅要显示。
@@ -1643,27 +1671,58 @@ async fn relaunch_shell(app: tauri::AppHandle) -> Result<(), String> {
 
 fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {
     use update_install::{fail, io_detail, Stage};
-    let hosting = platform::hosting();
     let target = update_install::prepare_restart(&app)?;
-    let env = app.env();
-    let exe = tauri::process::current_binary(&env)
-        .map_err(|e| fail(&app, Stage::Restart, target.as_deref(), &io_detail(&e)))?;
-    let exit_current = restart_shell_with(
+    let exit_current = relaunch_with_recovery(
         &app,
-        target.as_deref(),
-        &exe,
-        hosting.shell_agent_started_us(),
+        &ShellHome::current(),
         || {
-            hosting.register_shell_agent(&exe)?;
-            hosting.shell_agent_registered_exec()
+            let hosting = platform::hosting();
+            let env = app.env();
+            let exe = tauri::process::current_binary(&env)
+                .map_err(|e| fail(&app, Stage::Restart, target.as_deref(), &io_detail(&e)))?;
+            restart_shell_with(
+                &app,
+                target.as_deref(),
+                &exe,
+                hosting.shell_agent_started_us(),
+                || {
+                    hosting.register_shell_agent(&exe)?;
+                    hosting.shell_agent_registered_exec()
+                },
+                || hosting.kickstart_shell_agent().map(|_| ()),
+                || hosting.launch_updated_shell(&exe, env.args_os.get(1..).unwrap_or_default()),
+            )
         },
-        || hosting.kickstart_shell_agent().map(|_| ()),
-        || hosting.launch_updated_shell(&exe, env.args_os.get(1..).unwrap_or_default()),
+        |paused_by_update| self_heal_now(&app, "update restart failed", paused_by_update),
     )?;
     if exit_current {
         app.exit(0);
     }
     Ok(())
+}
+
+fn relaunch_with_recovery<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    home: &ShellHome,
+    launch: impl FnOnce() -> Result<bool, String>,
+    heal: impl FnOnce(bool) -> Result<bool, String>,
+) -> Result<bool, String> {
+    let result = launch();
+    if result.is_err() {
+        update_install::discard_receipt(app);
+        let pause = app.state::<UpdatePause>();
+        let paused_by_update = pause.active();
+        if (paused_by_update || home.update_paused())
+            && recover_failed_update(pause.inner(), home, || heal(paused_by_update)).is_err()
+        {
+            app.state::<ServiceStateManager>().log_call_failure(
+                "recover after update restart",
+                "background service recovery failed",
+            );
+            return Err(ipc::ui_err("ui.update_relaunch_recovery_failed", &[]));
+        }
+    }
+    result
 }
 
 fn restart_shell_with<R: tauri::Runtime>(
@@ -2137,7 +2196,7 @@ fn resume_after_update(app: &tauri::AppHandle) {
         eprintln!("#1300: 新壳启动，服务不在线且没有为更新暂停的记录——按用户停的处理，不拉");
     }
     match recover_updated_service(&home, resident_service_available(), online, || {
-        self_heal_now(app, "resume after update")
+        self_heal_now(app, "resume after update", false)
     }) {
         Ok(true) => eprintln!("#1060: 新壳启动，已把常驻服务拉回"),
         Ok(false) => eprintln!("#1060: 新壳启动，按判据不拉"),
@@ -2176,7 +2235,7 @@ fn converge_kernel_on_startup(app: tauri::AppHandle) {
                 );
                 return;
             }
-            match self_heal_now(&app, "startup reconcile") {
+            match self_heal_now(&app, "startup reconcile", false) {
                 Ok(true) => eprintln!("#1046: 内核一直不可达，启动对账已按自愈判据拉起"),
                 Ok(false) => eprintln!("#1046: 内核一直不可达，按判据不拉（未配置或用户停过）"),
                 Err(e) => eprintln!("#1046: 内核一直不可达，启动对账拉起失败：{e}"),
@@ -2412,6 +2471,7 @@ pub fn run() {
                 initial_service_state(),
                 service_state::desktop_log_path(&state_dir),
             ));
+            let update_receipt = update_install::take_startup_receipt(app.handle());
             // IPC-02: 启动即订阅——daemon 事件驱动 UI（扫码即时切弹窗、
             // 备份落地即时刷新），不依赖前端渲染时序。
             start_event_stream(app.handle().clone());
@@ -2522,21 +2582,18 @@ pub fn run() {
                     _ => {}
                 })
                 .build(app)?;
-            let handle = app.handle().clone();
-            std::thread::spawn(move || {
-                update_install::confirm_startup(&handle, |started| {
-                    let dir = platform::hosting().installer_marker_dir();
-                    let modified = dir
-                        .join(UPDATE_FAILED_MARKER)
-                        .metadata()
-                        .ok()?
-                        .modified()
-                        .ok()?;
-                    (modified >= started)
-                        .then(|| read_update_failure_at(&dir).version)
-                        .flatten()
+            if let Some(receipt) = update_receipt {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    update_install::confirm_startup(&handle, receipt, |started, target| {
+                        installer_failure_since(
+                            &platform::hosting().installer_marker_dir(),
+                            started,
+                            target,
+                        )
+                    });
                 });
-            });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -4029,33 +4086,114 @@ mod tests {
 
     #[test]
     fn restart_launch_failure_keeps_the_shell_and_logs_the_reason() {
+        for (paused, user_stopped, should_restore, recovery_fails) in [
+            (true, false, true, false),
+            (true, false, true, true),
+            (true, true, false, false),
+            (false, false, false, false),
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let log = scratch.path().join("desktop.log");
+            let mut home = ShellHome::shared(scratch.path());
+            home.installed = || true;
+            home.set_user_stopped(user_stopped).unwrap();
+            home.set_update_paused(paused).unwrap();
+            let pause = UpdatePause::default();
+            if paused {
+                pause.begin();
+            }
+            let app = tauri::test::mock_builder()
+                .manage(ServiceStateManager::new(ServiceState::Running, log.clone()))
+                .manage(update_install::PendingUpdate::new(scratch.path()))
+                .manage(pause)
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            let handle = app.handle();
+            let missing = scratch
+                .path()
+                .join("private-fixture")
+                .join("missing-executable");
+            let restored = std::cell::Cell::new(0);
+            let target = update_install::prepare_restart(handle).unwrap();
+            let error = relaunch_with_recovery(
+                handle,
+                &home,
+                || {
+                    restart_shell_with(
+                        handle,
+                        target.as_deref(),
+                        &missing,
+                        true,
+                        || Ok(Some(missing.clone())),
+                        || {
+                            Err(platform::PlatformError::Failed {
+                                action: "launchctl kickstart",
+                                detail: "exit status: 5".into(),
+                            })
+                        },
+                        || platform::hosting().launch_updated_shell(&missing, &[]),
+                    )
+                },
+                |paused_by_update| {
+                    assert!(paused_by_update, "this shell owns the pause");
+                    assert!(!handle.state::<UpdatePause>().active());
+                    assert!(!home.update_paused());
+                    restored.set(restored.get() + 1);
+                    if recovery_fails {
+                        Err("fixture recovery error".into())
+                    } else {
+                        Ok(true)
+                    }
+                },
+            )
+            .unwrap_err();
+            let wire: Value = serde_json::from_str(&error).unwrap();
+            assert_eq!(
+                wire["key"],
+                if recovery_fails {
+                    "ui.update_relaunch_recovery_failed"
+                } else {
+                    "ui.update_relaunch_failed"
+                }
+            );
+            let recorded = std::fs::read_to_string(log).unwrap();
+            assert!(recorded.contains("stage=restart"));
+            assert!(recorded.contains("to=unknown result=failed"));
+            assert!(recorded.contains("exit status: 5 / direct launch:"));
+            assert!(recorded.contains("os error"));
+            assert!(!recorded.contains("private-fixture"));
+            assert_eq!(
+                recorded.contains("background service recovery failed"),
+                recovery_fails
+            );
+            assert!(!recorded.contains("fixture recovery error"));
+            assert!(!scratch.path().join("update-restart.json").exists());
+            assert!(!handle.state::<UpdatePause>().active());
+            assert!(!home.update_paused());
+            assert_eq!(home.user_stopped(), user_stopped);
+            assert_eq!(restored.get(), usize::from(should_restore));
+        }
+    }
+
+    #[test]
+    fn nsis_marker_must_be_fresh_and_recognizable() {
         let scratch = tempfile::tempdir().unwrap();
-        let log = scratch.path().join("desktop.log");
-        let app = tauri::test::mock_builder()
-            .manage(ServiceStateManager::new(ServiceState::Running, log.clone()))
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+        let started = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let path = scratch.path().join(UPDATE_FAILED_MARKER);
+        std::fs::write(&path, "not-a-failure\nversion=2.0.0\n").unwrap();
+        assert!(!installer_failure_since(scratch.path(), started, "2.0.0"));
+        std::fs::write(&path, "install-failed\nversion=3.0.0\nservice=1\n").unwrap();
+        assert!(!installer_failure_since(scratch.path(), started, "2.0.0"));
+        assert!(installer_failure_since(scratch.path(), started, "3.0.0"));
+        std::fs::write(&path, "install-failed\r\nservice=0\r\n").unwrap();
+        assert!(installer_failure_since(scratch.path(), started, "2.0.0"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(started - std::time::Duration::from_secs(1))
             .unwrap();
-        let missing = scratch
-            .path()
-            .join("private-fixture")
-            .join("missing-executable");
-        let error = restart_shell_with(
-            app.handle(),
-            Some("0.14.1-test.1"),
-            &missing,
-            false,
-            || panic!("unmanaged shell must not query registration"),
-            || panic!("unmanaged shell must not kickstart"),
-            || platform::hosting().launch_updated_shell(&missing, &[]),
-        )
-        .unwrap_err();
-        let wire: Value = serde_json::from_str(&error).unwrap();
-        assert_eq!(wire["key"], "ui.update_relaunch_failed");
-        let recorded = std::fs::read_to_string(log).unwrap();
-        assert!(recorded.contains("stage=restart"));
-        assert!(recorded.contains("to=0.14.1-test.1 result=failed"));
-        assert!(recorded.contains("os error"));
-        assert!(!recorded.contains("private-fixture"));
+        assert!(!installer_failure_since(scratch.path(), started, "2.0.0"));
     }
 
     /// 接线：`wizard_state` 把判据结果交给前端，且**不再**把拼判据用的三个原料
