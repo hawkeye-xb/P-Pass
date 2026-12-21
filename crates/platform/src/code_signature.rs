@@ -101,20 +101,22 @@ mod imp {
     use super::{code_requirement, newer_than_current, UpdatePackageCheck, DESKTOP_APP_ID};
     use core_foundation::url::CFURL;
     use security_framework::os::macos::code_signing::{Flags, SecRequirement, SecStaticCode};
+    use std::ffi::OsStr;
     use std::io::Write;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::str::FromStr;
 
+    const MAX_CONFSTR_BYTES: usize = 64 * 1024;
+
     pub(super) fn verify_update_package(bytes: &[u8], current_version: &str) -> UpdatePackageCheck {
-        // tempfile：随机名、0700、离开作用域即删。手写的「pid + 纳秒」名字在同一进程
-        // 并发校验时会撞名（CI 实测 File exists），且在共享 /tmp 里可被预测。
-        let dir = match tempfile::Builder::new()
-            .prefix("ppass-update-check-")
-            .tempdir()
-        {
+        // #2438：通过 POSIX `confstr(_CS_DARWIN_USER_TEMP_DIR)` 获取系统分配的用户临时目录，
+        // 避免继承失效 `TMPDIR` 导致 ENOENT；在其下原子建 0700 随机私有子目录，离开作用域即删。
+        let dir = match create_verification_tempdir() {
             Ok(d) => d,
-            Err(e) => return UpdatePackageCheck::Rejected(format!("建临时目录失败：{e}")),
+            Err(e) => return UpdatePackageCheck::Rejected(e),
         };
         match unpack(bytes, dir.path()) {
             Ok(()) => match single_app(dir.path()) {
@@ -132,6 +134,69 @@ mod imp {
             },
             Err(e) => UpdatePackageCheck::Rejected(e),
         }
+    }
+
+    pub(super) fn create_verification_tempdir() -> Result<tempfile::TempDir, String> {
+        create_verification_tempdir_in(&darwin_user_temp_dir()?)
+    }
+
+    pub(super) fn create_verification_tempdir_in(base: &Path) -> Result<tempfile::TempDir, String> {
+        if !base.is_absolute()
+            || !std::fs::symlink_metadata(base).is_ok_and(|m| m.file_type().is_dir())
+        {
+            return Err("系统用户临时目录无效或不可访问".into());
+        }
+        tempfile::Builder::new()
+            .prefix("ppass-update-check-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(base)
+            .map_err(|e| format!("建临时目录失败：{e}"))
+    }
+
+    pub(super) fn darwin_user_temp_dir() -> Result<PathBuf, String> {
+        darwin_user_temp_dir_with(|buf| {
+            let (p, n) = buf.map_or((std::ptr::null_mut(), 0), |b| {
+                (b.as_mut_ptr().cast::<libc::c_char>(), b.len())
+            });
+            // SAFETY: null/0 仅查长度；非空切片由 confstr 最多写入 n 字节。
+            unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, p, n) }
+        })
+    }
+
+    pub(super) fn darwin_user_temp_dir_with<F: FnMut(Option<&mut [u8]>) -> usize>(
+        mut query: F,
+    ) -> Result<PathBuf, String> {
+        let mut needed = query(None);
+        if !(2..=MAX_CONFSTR_BYTES).contains(&needed) {
+            return Err(format!("查询系统用户临时目录失败（长度={needed}）"));
+        }
+        for attempt in 0..2 {
+            let mut buf = vec![0u8; needed];
+            let n = query(Some(&mut buf));
+            if n < 2 {
+                return Err(format!("读取系统用户临时目录失败（长度={n}）"));
+            }
+            if n > buf.len() {
+                if attempt == 0 && n <= MAX_CONFSTR_BYTES {
+                    needed = n;
+                    continue;
+                }
+                return Err(format!("系统用户临时目录路径被截断（{n}/{}）", buf.len()));
+            }
+            let raw = &buf[..n - 1];
+            if buf[n - 1] != 0 || raw.contains(&0) {
+                return Err("系统用户临时目录 NUL 终止无效".into());
+            }
+            let last = raw.iter().rposition(|&b| b != b'/').ok_or("路径无效")?;
+            let path = PathBuf::from(OsStr::from_bytes(&raw[..=last]));
+            if !path.is_absolute()
+                || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir())
+            {
+                return Err("系统用户临时目录不可访问或非目录".into());
+            }
+            return Ok(path);
+        }
+        Err("读取系统用户临时目录失败".into())
     }
 
     pub(super) fn verify_app_bundle(app: &Path, identifier: &str) -> UpdatePackageCheck {
@@ -506,6 +571,125 @@ mod tests {
                 UpdatePackageCheck::Rejected(_)
             ));
             let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// #2438 INV-3：confstr 返回 0、截断、NUL 异常、相对/无效/符号链接路径均 fail-closed；扩容重试一次成功。
+        #[test]
+        fn confstr_parser_fails_closed_and_retries_growth() {
+            use std::os::unix::ffi::OsStrExt;
+            use std::os::unix::fs::symlink;
+
+            let valid_dir = imp::darwin_user_temp_dir().expect("darwin user temp dir");
+            let mut valid = valid_dir.as_os_str().as_bytes().to_vec();
+            valid.extend_from_slice(b"/\0");
+
+            assert!(imp::darwin_user_temp_dir_with(|_| 0).is_err());
+            assert!(imp::darwin_user_temp_dir_with(|b| b.map_or(8, |x| x.len() + 4)).is_err());
+            let mut calls = 0usize;
+            let got = imp::darwin_user_temp_dir_with(|b| {
+                calls += 1;
+                match b {
+                    None => 4,
+                    Some(x) if x.len() < valid.len() => valid.len(),
+                    Some(x) => {
+                        x[..valid.len()].copy_from_slice(&valid);
+                        valid.len()
+                    }
+                }
+            })
+            .expect("retry once on growth");
+            assert_eq!((got, calls), (valid_dir.clone(), 3));
+
+            for bad in [
+                b"/var/tmp".as_slice(),
+                b"/var\0/tmp\0".as_slice(),
+                b"/\0".as_slice(),
+                b"relative/tmp\0".as_slice(),
+            ] {
+                assert!(imp::darwin_user_temp_dir_with(|b| match b {
+                    None => bad.len(),
+                    Some(x) => {
+                        x[..bad.len()].copy_from_slice(bad);
+                        bad.len()
+                    }
+                })
+                .is_err());
+            }
+
+            let d = tmp("confstr-base");
+            let file = d.join("file");
+            std::fs::write(&file, b"x").unwrap();
+            let link = d.join("link");
+            symlink(&valid_dir, &link).unwrap();
+            for p in [d.join("missing"), file, link] {
+                assert!(imp::create_verification_tempdir_in(&p).is_err());
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+
+        /// #2438 INV-3：隔离子进程设置已删除 TMPDIR，验证旧默认 tempdir 报 ENOENT，
+        /// 生产路径改用系统目录创建 0700 私有子目录、自动清理并保留严格验签。
+        #[test]
+        fn verify_update_package_ignores_deleted_tmpdir_in_isolated_subprocess() {
+            use std::os::unix::fs::PermissionsExt;
+
+            const CHILD: &str = "PPASS_TEST_DELETED_TMPDIR_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let stale = tmp("deleted-tmpdir");
+                std::fs::remove_dir_all(&stale).unwrap();
+                let out = Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "code_signature::tests::macos::verify_update_package_ignores_deleted_tmpdir_in_isolated_subprocess",
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env("TMPDIR", &stale)
+                    .output()
+                    .unwrap();
+                assert!(
+                    out.status.success(),
+                    "child failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                return;
+            }
+
+            let err = tempfile::Builder::new()
+                .tempdir()
+                .expect_err("stale TMPDIR -> ENOENT");
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+            let base = imp::darwin_user_temp_dir().unwrap();
+            let created = {
+                let dir = imp::create_verification_tempdir().unwrap();
+                let p = dir.path().to_path_buf();
+                assert_eq!(p.parent(), Some(base.as_path()));
+                assert_eq!(
+                    std::fs::symlink_metadata(&p).unwrap().permissions().mode() & 0o777,
+                    0o700
+                );
+                p
+            };
+            assert!(!created.exists(), "tempdir must be cleaned up on drop");
+
+            let work = imp::create_verification_tempdir().unwrap();
+            let bytes = tar_gz(&adhoc_app(work.path()));
+            match verify_update_package(&bytes, "0.0.1") {
+                UpdatePackageCheck::Rejected(why) => {
+                    assert!(why.contains("代码签名不满足要求"), "{why}")
+                }
+                other => panic!("ad-hoc must be rejected: {other:?}"),
+            }
+            if let Some(pkg) = std::env::var_os("PPASS_SIGNED_UPDATE_TAR_GZ") {
+                let cur = std::env::var("PPASS_SIGNED_UPDATE_CURRENT")
+                    .unwrap_or_else(|_| "0.13.3-test.2".into());
+                let signed = std::fs::read(&pkg).expect("read signed tar.gz");
+                assert_eq!(
+                    verify_update_package(&signed, &cur),
+                    UpdatePackageCheck::Verified
+                );
+            }
         }
     }
     /// #1155：Windows 的结果必须是「仅防降级」，不能是 `Verified`；旧版本、同版本、
