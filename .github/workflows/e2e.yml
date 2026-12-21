@@ -131,7 +131,7 @@ jobs:
           distribution: temurin
           java-version-file: .java-version
 
-      - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
       # #1595：与 ci-android 同一条 Gradle 发行版缓存（#1589）。还原在这里、保存见 job 末尾，
       # 否则每次 e2e 都从 services.gradle.org 现拉 bin.zip，GitHub 抖动时读超时把 job 卡红。
       - uses: ./.github/actions/gradle-wrapper-cache
