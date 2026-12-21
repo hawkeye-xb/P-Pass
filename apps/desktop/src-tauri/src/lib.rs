@@ -1654,7 +1654,8 @@ fn pending_shell_version_of(installed: Option<String>, running: &str) -> Option<
 /// 前端据此给"手动完全退出再打开"的兜底提示。
 #[tauri::command]
 async fn relaunch_shell(app: tauri::AppHandle) -> Result<(), String> {
-    off_main(move || relaunch_shell_blocking(app)).await?
+    let h = app.clone();
+    update_install::finish_relaunch(&h, off_main(move || relaunch_shell_blocking(app)).await)
 }
 
 fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {

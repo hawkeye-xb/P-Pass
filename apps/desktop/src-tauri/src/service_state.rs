@@ -362,6 +362,28 @@ impl ServiceStateManager {
         ));
     }
 
+    /// #2438：更新失败返回点的单行脱敏诊断（复用 `desktop.log` 轮转上限）。
+    pub fn log_update_failure(
+        &self,
+        stage: &str,
+        current_version: &str,
+        target_version: Option<&str>,
+        raw_err: &str,
+    ) {
+        let target = target_version
+            .map(sanitize_token)
+            .filter(|v| v != "unknown")
+            .unwrap_or_else(|| "unknown".into());
+        self.append_line(&format!(
+            "at_ms={} event=update_failed stage={} current={} target={} err={}",
+            now_ms(),
+            sanitize_token(stage),
+            sanitize_token(current_version),
+            target,
+            one_line(&sanitize_update_error(raw_err)),
+        ));
+    }
+
     fn log_state_change(&self, previous: ServiceState, next: ServiceState, reason: Option<&str>) {
         self.append_line(&format!(
             "at_ms={} event=state from={} to={} reason={}",
@@ -431,6 +453,183 @@ fn one_line(raw: &str) -> String {
         "-".into()
     } else {
         out
+    }
+}
+
+fn sanitize_token(raw: &str) -> String {
+    let s: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "._-+".contains(*c))
+        .take(64)
+        .collect();
+    if s.is_empty() {
+        "unknown".into()
+    } else {
+        s
+    }
+}
+
+// arch-allow: platform-path 日志脱敏仅按前缀匹配各平台临时目录文本，不访问磁盘路径
+const TEMP_PATH_PREFIXES: &[&str] = &[
+    "/private/var/folders/",
+    "/var/folders/",
+    "/private/tmp/",
+    "/tmp/",
+];
+// arch-allow: platform-path 日志脱敏仅按前缀匹配各平台用户目录文本，不访问磁盘路径
+const HOME_PATH_PREFIXES: &[&str] = &["/Users/", "/home/", "~/"];
+
+/// #2438：更新失败错误脱敏（先脱敏再截断）——去 URL 凭据/查询参数、私人路径、凭据键值与账号。
+pub(crate) fn sanitize_update_error(raw: &str) -> String {
+    const KEYS: &str = "authorization proxy-authorization x-api-key api_key apikey access_token \
+        refresh_token id_token token secret password passwd pwd cookie set-cookie credential \
+        credentials signature sig session private_key";
+    let delim = |c: char| c.is_whitespace() || "\"'()[]{}<>,;：（）「」，。".contains(c);
+    let users: Vec<String> = ["USER", "USERNAME"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().filter(|v| v.len() >= 3))
+        .collect();
+    let priv_tag = |t: &str| {
+        let b = t.as_bytes();
+        let win = b.len() >= 9
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/')
+            && b[3..8].eq_ignore_ascii_case(b"users")
+            && matches!(b[8], b'\\' | b'/');
+        if TEMP_PATH_PREFIXES.iter().any(|p| t.starts_with(p)) {
+            Some("<temp_path>")
+        } else if HOME_PATH_PREFIXES.iter().any(|p| t.starts_with(p))
+            || win
+            || (t.starts_with("\\\\") && t[2..].starts_with(char::is_alphanumeric))
+        {
+            Some("<path>")
+        } else {
+            None
+        }
+    };
+    let (mut out, mut i, mut next_secret) = (String::with_capacity(raw.len()), 0, false);
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let ch = rest.chars().next().unwrap();
+        if delim(ch) {
+            out.push(ch);
+            i += ch.len_utf8();
+            if matches!(ch, '"' | '\'') {
+                if let Some(tag) = priv_tag(&raw[i..]) {
+                    out.push_str(tag);
+                    i += raw[i..].find(ch).unwrap_or(raw.len() - i);
+                    next_secret = false;
+                }
+            }
+            continue;
+        }
+        let end = rest.find(delim).unwrap_or(rest.len());
+        let tok = &rest[..end];
+        i += end;
+        if next_secret {
+            let auth = tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic");
+            out.push_str(if auth { tok } else { "<redacted>" });
+            next_secret = auth;
+        } else if let Some(u) = scrub_url_token(tok) {
+            out.push_str(&u);
+        } else if let Some(tag) = priv_tag(tok) {
+            out.push_str(tag);
+            if tok.ends_with(':') {
+                out.push(':');
+            }
+        } else if tok.eq_ignore_ascii_case("bearer") || tok.eq_ignore_ascii_case("basic") {
+            out.push_str(tok);
+            next_secret = true;
+        } else if let Some(sep) = tok.find(['=', ':']) {
+            let (k, v) = (&tok[..sep], &tok[sep + 1..]);
+            if KEYS.split_whitespace().any(|x| x.eq_ignore_ascii_case(k)) {
+                out.push_str(&tok[..=sep]);
+                if v.is_empty() {
+                    next_secret = true;
+                } else {
+                    out.push_str("<redacted>");
+                }
+            } else if let Some(tag) = priv_tag(v) {
+                out.push_str(&tok[..=sep]);
+                out.push_str(tag);
+            } else {
+                out.push_str(scrub_plain_token(tok, &users));
+            }
+        } else {
+            out.push_str(scrub_plain_token(tok, &users));
+        }
+    }
+    out
+}
+
+fn scrub_url_token(tok: &str) -> Option<String> {
+    let pos = tok.find("://")?;
+    let slen = tok[..pos]
+        .bytes()
+        .rev()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    let (pfx, sch) = (&tok[..pos - slen], &tok[pos - slen..pos]);
+    if !"http https ws wss ftp file"
+        .split(' ')
+        .any(|x| sch.eq_ignore_ascii_case(x))
+    {
+        return None;
+    }
+    if sch.eq_ignore_ascii_case("file") {
+        return Some(format!("{pfx}file://<redacted>"));
+    }
+    let body = &tok[pos + 3..];
+    let cut = body.find(['?', '#']).unwrap_or(body.len());
+    let (core, q) = (
+        &body[..cut],
+        if body[cut..].starts_with('?') {
+            "?<redacted>"
+        } else {
+            ""
+        },
+    );
+    let slash = core.find('/').unwrap_or(core.len());
+    let auth = match core[..slash].rfind('@') {
+        Some(at) => format!("<redacted>@{}", &core[at + 1..slash]),
+        None => core[..slash].to_string(),
+    };
+    Some(format!("{pfx}{sch}://{auth}{}{q}", &core[slash..]))
+}
+
+fn scrub_plain_token<'a>(tok: &'a str, users: &[String]) -> &'a str {
+    let t = tok.trim_end_matches(['.', ':']);
+    let hex = t.len() >= 24 && t.bytes().all(|b| b.is_ascii_hexdigit());
+    let opaque = t.len() >= 32
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-+/=.".contains(&b))
+        && t.bytes().filter(u8::is_ascii_digit).count() >= 2
+        && t.bytes().filter(u8::is_ascii_alphabetic).count() >= 8;
+    if hex
+        || opaque
+        || "ghp_ gho_ ghu_ ghs_ ghr_ github_pat_ AKIA sk-"
+            .split(' ')
+            .any(|p| t.starts_with(p))
+    {
+        return "<redacted>";
+    }
+    if let Some((l, d)) = t.split_once('@') {
+        if !l.is_empty()
+            && d.contains('.')
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._%+-".contains(&b))
+            && d.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+        {
+            return "<redacted_account>";
+        }
+    }
+    if users.iter().any(|u| t == u) {
+        "<user>"
+    } else {
+        tok
     }
 }
 
