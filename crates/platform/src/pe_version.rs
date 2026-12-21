@@ -240,7 +240,7 @@ fn utf16_value(bytes: &[u8]) -> String {
 pub fn file_version_from_version_blob(blob: &[u8]) -> Result<String, String> {
     let root = parse_block(blob, 0)?;
     if root.key != "VS_VERSION_INFO" {
-        return Err(format!("版本块根 key 不是 VS_VERSION_INFO：{}", root.key));
+        return Err("版本块根 key 不是 VS_VERSION_INFO".into());
     }
     let mut string_file_info: Option<&[u8]> = None;
     for child in iter_children(root.children) {
@@ -438,14 +438,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_version_blob_without_file_version() {
-        let blob = build_version_blob("1.0.0");
-        let pe = build_pe(&blob);
-        assert!(file_version_from_bytes(&pe).is_ok());
-        // 根块 key 不对就直接拒
-        let mut broken = blob.clone();
-        broken[6] = b'X';
-        assert!(file_version_from_version_blob(&broken).is_err());
+    fn rejects_invalid_version_resource_without_echoing_its_key() {
+        let mut blob = build_version_blob("1.0.0");
+        let private_key = "/private/token!";
+        assert_eq!(private_key.len(), "VS_VERSION_INFO".len());
+        let (key_words, _) = blob[6..].as_chunks_mut::<2>();
+        for (bytes, word) in key_words.iter_mut().zip(private_key.encode_utf16()) {
+            *bytes = word.to_le_bytes();
+        }
+        let err = file_version_from_bytes(&build_pe(&blob)).unwrap_err();
+        assert!(err.contains("VS_VERSION_INFO"));
+        assert!(!err.contains(private_key), "{err}");
     }
 
     /// 真实系统 PE 冒烟：解析必须成功，且拿到的就是 Windows 的版本串。

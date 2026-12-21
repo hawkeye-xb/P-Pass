@@ -1705,9 +1705,8 @@ pub trait HostingAdapter: Send + Sync {
 
     // ── UPD-06 (#616)：让**系统**负责"重启桌面壳" ─────────────────────
     //
-    // 背景：更新装完磁盘上已是新版，但正在跑的壳仍是旧版，而**壳不能原地
-    // 换代码**。0.7.5 的解法是壳自己重启（spawn 自己 + exit，今天是 `relaunch_shell` 的退化路径），
-    // 那要在被替换的进程里自证没竞态（托盘常驻 + single-instance）。
+    // 更新装完后，正在跑的壳仍是旧版。0.7.5 的解法是启动新壳后退出，
+    // 需要处理托盘常驻和单实例守卫的竞态。macOS 的平台退路现用 exec 替换旧进程。
     //
     // 更好的一层：把"杀 + 拉"交给系统的服务管理器（macOS = launchd），
     // **杀和拉都不在壳里发生**，single-instance 竞态在架构上消失，而且
@@ -1788,8 +1787,8 @@ pub trait HostingAdapter: Send + Sync {
         })
     }
 
-    /// 磁盘上**安装包**的版本（macOS = `defaults read <bundle>/Contents/Info.plist
-    /// CFBundleShortVersionString`；`None` = 读不到或本平台没实现）。
+    /// 磁盘上**安装包**的版本。macOS 读取 Info.plist 的 CFBundleShortVersionString。
+    /// 读不到或平台未实现时返回 `None`。
     ///
     /// 用途（UPD-06 #616）：与"进程自己编译进去的版本"比对，就是"更新装完了、
     /// 但**运行中的这只壳/这个 daemon 还是旧版**"的**确定性判据**——可执行文件

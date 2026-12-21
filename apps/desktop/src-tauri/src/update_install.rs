@@ -393,18 +393,23 @@ mod tests {
             .build(context)
             .expect("mock app");
         let exe = app_path.join("Contents/MacOS/p-pass-desktop");
-        let update = tauri::async_runtime::block_on(
-            app.updater_builder()
-                .executable_path(exe)
-                .build()
-                .expect("updater")
-                .check(),
-        )
-        .expect("check")
-        .expect("newer");
+        let updater = app
+            .updater_builder()
+            .executable_path(exe)
+            .build()
+            .expect("updater");
+        let update =
+            tauri::async_runtime::block_on(with_timeout(MANIFEST_TIMEOUT, updater.check()))
+                .expect("check")
+                .expect("newer");
         eprintln!("[{:?}] check ok: {}", t0.elapsed(), update.version);
-        let bytes = tauri::async_runtime::block_on(update.download(|_, _| {}, || {}))
-            .expect("download + minisign verify");
+        let budget = ByteBudget::new(PACKAGE_MAX_BYTES);
+        let bytes = tauri::async_runtime::block_on(with_limits(
+            PACKAGE_TIMEOUT,
+            budget.clone(),
+            update.download(|chunk, total| budget.on_chunk(chunk, total), || {}),
+        ))
+        .expect("download + minisign verify");
         eprintln!(
             "[{:?}] download+minisign ok: {} bytes",
             t0.elapsed(),

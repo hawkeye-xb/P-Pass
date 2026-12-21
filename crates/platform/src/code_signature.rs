@@ -98,6 +98,7 @@ pub fn verify_app_bundle(app: &Path, identifier: &str) -> UpdatePackageCheck {
 #[allow(clippy::disallowed_methods)]
 mod imp {
     use super::{code_requirement, newer_than_current, UpdatePackageCheck, DESKTOP_APP_ID};
+    use crate::macos::bundle_version;
     use core_foundation::url::CFURL;
     use security_framework::os::macos::code_signing::{Flags, SecRequirement, SecStaticCode};
     use std::ffi::OsString;
@@ -214,17 +215,6 @@ mod imp {
                 "代码签名不满足要求（{identifier} / 团队）：{e}"
             )),
         }
-    }
-
-    /// 包里 App 的 `CFBundleShortVersionString`。
-    fn bundle_version(app: &Path) -> Result<String, String> {
-        let info = plist::Value::from_file(app.join("Contents/Info.plist"))
-            .map_err(|_| "读不到包里的 Info.plist".to_owned())?;
-        info.as_dictionary()
-            .and_then(|d| d.get("CFBundleShortVersionString"))
-            .and_then(|v| v.as_string())
-            .map(str::to_string)
-            .ok_or_else(|| "包里的 Info.plist 没有 CFBundleShortVersionString".to_string())
     }
 
     /// 系统自带的 bsdtar 解包：拒绝绝对路径与 `..`（不带 `-P` 时的默认行为）。

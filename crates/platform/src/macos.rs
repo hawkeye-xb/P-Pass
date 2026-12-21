@@ -241,6 +241,36 @@ pub(crate) fn bundle_root(exec: &Path) -> Option<PathBuf> {
     Some(bundle.to_path_buf())
 }
 
+/// 兼容二进制和 XML Info.plist，直接读取当前 bundle 的版本。
+pub(crate) fn bundle_version(app: &Path) -> std::result::Result<String, String> {
+    let info = plist::Value::from_file(app.join("Contents/Info.plist"))
+        .map_err(|_| "读不到包里的 Info.plist".to_owned())?;
+    info.as_dictionary()
+        .and_then(|d| d.get("CFBundleShortVersionString"))
+        .and_then(plist::Value::as_string)
+        .map(str::to_owned)
+        .ok_or_else(|| "包里的 Info.plist 没有 CFBundleShortVersionString".to_owned())
+}
+
+#[test]
+fn bundle_version_reads_binary_and_xml_plists() {
+    let app = tempfile::tempdir().unwrap();
+    let contents = app.path().join("Contents");
+    std::fs::create_dir(&contents).unwrap();
+    let path = contents.join("Info.plist");
+    let expected = "0.14.1-test.1";
+    let mut info = plist::Dictionary::new();
+    info.insert(
+        "CFBundleShortVersionString".to_owned(),
+        plist::Value::String(expected.to_owned()),
+    );
+    let info = plist::Value::Dictionary(info);
+    info.to_file_binary(&path).unwrap();
+    assert_eq!(bundle_version(app.path()).unwrap(), expected);
+    info.to_file_xml(&path).unwrap();
+    assert_eq!(bundle_version(app.path()).unwrap(), expected);
+}
+
 /// #1110：内置 daemon 的 helper App 目录名，位于 `P-Pass.app/Contents/Helpers/`。
 ///
 /// daemon 要读写 data protection 钥匙串，必须带 `keychain-access-groups` 权限并由
@@ -773,27 +803,13 @@ impl HostingAdapter for MacosAdapter {
 
     /// 磁盘上**安装包**的版本（`Contents/Info.plist` 的 `CFBundleShortVersionString`）。
     ///
-    /// 用 `defaults read` 而不是自己解 plist：真实 `.app` 里的 `Info.plist` 是
-    /// **二进制** plist，手写文本解析会在真机上静默读空；`defaults` 是系统自带、
-    /// 二进制/XML 都吃，而且与验收 SOP 用的是同一条命令（排查口径一致）。
-    ///
-    /// 读不到（不是 .app 布局、`defaults` 失败）= `None` = **不知道**，
-    /// 由调用方按"什么都不做"处理。
+    /// 读不到时返回 `None`，调用方无需据此启动重启。
     fn installed_bundle_version(&self) -> Option<String> {
         let exe = std::env::current_exe().ok()?;
         let bundle = bundle_root(&exe)?;
-        let plist = bundle.join("Contents").join("Info.plist");
-        let out = Command::new("defaults")
-            .arg("read")
-            .arg(&plist)
-            .arg("CFBundleShortVersionString")
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!v.is_empty()).then_some(v)
+        let version = bundle_version(&bundle).ok()?;
+        let version = version.trim();
+        (!version.is_empty()).then(|| version.to_owned())
     }
 
     fn launch_updated_shell(

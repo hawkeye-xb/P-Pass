@@ -420,8 +420,8 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 ### 8.7 应用内更新
 
 - 壳经 tauri-plugin-updater 检查 → 下载 → 验签 → 替换 → 重启；清单与通道见 `docs/RELEASING.md` §3.5、§3.6。
-- 流程：下载 → 按平台暂停（macOS 壳 `bootout`；Windows 不暂停、交给安装器）→ 替换整包 → `relaunch_shell` 重启壳（macOS 已登记且指向自己时 `kickstart_shell_agent`，否则 `tauri::process::restart`；Windows 由 NSIS 安装器拉起新壳）→ 新壳启动对账（§8.3）拉起新 daemon。旧壳不再负责拉起（`resume_daemon_after_update` 已删，#1046）。
-- 安装失败：macOS 旧壳还在 → `resume_after_failed_update` 自愈并显示 `update_failure_key`；Windows 旧壳已由 updater 退出 → `.onInstFailed` 恢复服务（用户停过的保持停止）并写 `update-failed` 标记。NSIS 的 `File` 覆盖被占用时只置错误位、不触发 `.onInstFailed`，所以 POSTINSTALL 还会用 `ppf-daemon.exe --version --json` 复查是否真的换成了目标版本，不匹配走同一恢复路径。新壳启动时主界面横幅「上次更新没有完成」+ 重试 / 手动下载（发布页）/ 关闭；静默更新不弹安装器对话框，用户双击安装包（交互安装）失败才弹错误对话框。不做文件回滚（换安装模型另开卡）。
+- 流程：下载 → 按平台暂停（macOS 壳 `bootout`，Windows 交给安装器）→ 替换整包 → 重启壳。macOS 的 `relaunch_shell` 在 LaunchAgent 启动了当前壳且登记仍指向它时使用 `kickstart_shell_agent`，其他情况下用 `exec` 替换旧壳。Windows 由 NSIS 安装器拉起新壳。新壳启动对账（§8.3）按用户的服务启停选择恢复 daemon。
+- 安装失败：macOS 旧壳还在，`resume_after_failed_update` 恢复服务并按失败阶段显示提示。Windows 旧壳已由 updater 退出 → `.onInstFailed` 恢复服务（用户停过的保持停止）并写 `update-failed` 标记。NSIS 的 `File` 覆盖被占用时只置错误位、不触发 `.onInstFailed`，所以 POSTINSTALL 还会用 `ppf-daemon.exe --version --json` 复查是否真的换成了目标版本，不匹配走同一恢复路径。新壳启动时主界面横幅「上次更新没有完成」+ 重试 / 手动下载（发布页）/ 关闭；静默更新不弹安装器对话框，用户双击安装包（交互安装）失败才弹错误对话框。不做文件回滚（换安装模型另开卡）。
 
 ### 8.8 崩溃恢复时长
 
