@@ -198,23 +198,20 @@ pub(crate) struct AvailableUpdate {
 
 #[tauri::command]
 pub(crate) async fn update_check(app: tauri::AppHandle) -> Result<Option<AvailableUpdate>, String> {
-    Ok(check(&app, None).await?.map(|update| AvailableUpdate {
+    Ok(check(&app).await?.map(|update| AvailableUpdate {
         version: update.version,
     }))
 }
 
-async fn check<R: Runtime>(
-    app: &AppHandle<R>,
-    target: Option<&str>,
-) -> Result<Option<Update>, String> {
+async fn check<R: Runtime>(app: &AppHandle<R>) -> Result<Option<Update>, String> {
     let updater = app
         .updater()
-        .map_err(|e| fail_updater(app, Stage::Check, target, &e))?;
+        .map_err(|e| fail_updater(app, Stage::Check, None, &e))?;
     with_timeout(MANIFEST_TIMEOUT, updater.check())
         .await
         .map_err(|e| match e {
-            LimitError::Inner(e) => fail_updater(app, Stage::Check, target, &e),
-            limit => fail(app, Stage::Check, target, &limit.to_string()),
+            LimitError::Inner(e) => fail_updater(app, Stage::Check, None, &e),
+            limit => fail(app, Stage::Check, None, &limit.to_string()),
         })
 }
 
@@ -234,32 +231,28 @@ async fn download<R: Runtime>(
     on_event: Channel<DownloadEvent>,
 ) -> Result<(), String> {
     let pending = app.state::<PendingUpdate>();
-    let target = Some(expected_version);
-    *pending.0.lock().map_err(|_| {
-        fail(
-            app,
-            Stage::Check,
-            target,
-            "pending update state unavailable",
-        )
-    })? = None;
-    let update = check(app, target).await?.ok_or_else(|| {
+    *pending
+        .0
+        .lock()
+        .map_err(|_| fail(app, Stage::Check, None, "pending update state unavailable"))? = None;
+    let update = check(app).await?.ok_or_else(|| {
         log_failure(
             app,
             Stage::Check,
-            target,
+            None,
             "no update offered at download time",
         );
         ui_err("ui.err_update_none", &[])
     })?;
+    // 诊断和界面只使用清单确认的版本。界面传来的期望版本只参与比较。
+    let target = Some(update.version.as_str());
     if update.version != expected_version {
         log_failure(
             app,
             Stage::Check,
             target,
-            &format!("release changed to {}", update.version),
+            "offered version changed after confirmation",
         );
-        // expected_version 来自网页。只向用户回显清单里经过解析的版本。
         return Err(ui_err(
             "ui.err_update_version_changed",
             &[("found", &update.version)],
@@ -313,14 +306,15 @@ async fn download<R: Runtime>(
         }
     }
 
-    *pending.0.lock().map_err(|_| {
+    let mut slot = pending.0.lock().map_err(|_| {
         fail(
             app,
             Stage::Verify,
             target,
             "pending update state unavailable",
         )
-    })? = Some((update, verification.0));
+    })?;
+    *slot = Some((update, verification.0));
     Ok(())
 }
 
@@ -457,9 +451,12 @@ mod tests {
         let key =
             |err: String| serde_json::from_str::<serde_json::Value>(&err).unwrap()["key"].clone();
 
-        let check_error = tauri::async_runtime::block_on(check(handle, None))
-            .err()
-            .unwrap();
+        let check_error = tauri::async_runtime::block_on(download(
+            handle,
+            "0.14.1+private-fixture",
+            Channel::new(|_| Ok(())),
+        ))
+        .unwrap_err();
         assert_eq!(key(check_error), "ui.err_update_check_failed");
         let download_error = UpdaterError::Network("Download request failed with status: 403 https://example.invalid/?token=private-fixture".into());
         assert_eq!(
