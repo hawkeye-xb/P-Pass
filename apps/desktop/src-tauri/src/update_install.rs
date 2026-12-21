@@ -1,33 +1,182 @@
-//! #1121：应用内更新的下载与安装收在 Rust 里，安装前多一道发布者校验。
-//!
-//! 以前前端直接调 updater 插件的 download / install：插件只验 minisign 签名，没有
-//! 地方插别的检查，而且网页能绕开任何外加的校验直接装。现在：
-//! - 网页对 updater 插件只剩 `allow-check`（显示有没有新版、说明是什么）；
-//! - 下载、校验、安装是这里的两个命令，校验和安装用**同一份内存里的字节**，中间不重新下载；
-//! - 校验 = 插件自带的 minisign 验签（`Update::download` 内）+
-//!   `platform::verify_update_package`（macOS：新包必须是团队 2WJUWVUJBN 签名的桌面主 App，
-//!   且包内版本严格高于当前版本——防降级，#1116 P2-2）。
-//!
-//! 顺序与 #1060 一致：前端先 `update_download`（daemon 照常跑），再暂停 daemon，再
-//! `update_install`。进度事件的形状与插件 JS 端的 `DownloadEvent` 相同，前端的进度逻辑不变。
+//! 更新器由桌面壳调用。网页只拿展示用版本和进度，安装只消费已验证的同一份字节。
 
-use std::sync::Mutex;
+use std::{io, sync::Mutex};
 
 use platform::update_limits::{
-    with_limits, with_timeout, ByteBudget, MANIFEST_TIMEOUT, PACKAGE_MAX_BYTES, PACKAGE_TIMEOUT,
+    with_limits, with_timeout, ByteBudget, LimitError, MANIFEST_TIMEOUT, PACKAGE_MAX_BYTES,
+    PACKAGE_TIMEOUT,
 };
+use platform::PlatformAdapter as _;
 use serde::Serialize;
 use tauri::ipc::Channel;
-use tauri::Manager;
-use tauri_plugin_updater::{Update, UpdaterExt};
+use tauri::{AppHandle, Manager, Runtime};
+use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
 
 use crate::ipc::ui_err;
+use crate::service_state::ServiceStateManager;
 
-/// 已下载、已校验、等待安装的更新。
 #[derive(Default)]
 pub(crate) struct PendingUpdate(Mutex<Option<(Update, Vec<u8>)>>);
 
-/// 与 `@tauri-apps/plugin-updater` 的 `DownloadEvent` 同形。
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Check,
+    Download,
+    Verify,
+    Install,
+    Restart,
+}
+
+impl Stage {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Download => "download",
+            Self::Verify => "verify",
+            Self::Install => "install",
+            Self::Restart => "restart",
+        }
+    }
+
+    fn ui_key(self) -> &'static str {
+        match self {
+            Self::Check => "ui.err_update_check_failed",
+            Self::Download => "ui.err_update_download_failed",
+            Self::Verify => "ui.err_update_publisher_rejected",
+            Self::Install => "ui.err_update_install_failed",
+            Self::Restart => "ui.update_relaunch_failed",
+        }
+    }
+}
+
+pub(crate) fn io_detail(error: &io::Error) -> String {
+    error.raw_os_error().map_or_else(
+        || format!("I/O error ({:?})", error.kind()),
+        |code| io::Error::from_raw_os_error(code).to_string(),
+    )
+}
+
+// 仅投影已知错误的类别与系统码，避免请求 URL、响应内容、落盘路径和凭据进入日志。
+fn updater_detail(error: &UpdaterError) -> String {
+    match error {
+        UpdaterError::Io(e) => io_detail(e),
+        UpdaterError::Reqwest(e) => {
+            if let Some(status) = e.status() {
+                format!("HTTP {}", status.as_u16())
+            } else if e.is_timeout() {
+                "HTTP request timed out".into()
+            } else if e.is_connect() {
+                "HTTP connection failed".into()
+            } else if e.is_body() {
+                "HTTP response body failed".into()
+            } else if e.is_redirect() {
+                "HTTP redirect failed".into()
+            } else {
+                "HTTP request failed".into()
+            }
+        }
+        UpdaterError::Network(detail) => detail
+            .strip_prefix("Download request failed with status: ")
+            .and_then(|status| status.split_whitespace().next())
+            .and_then(|code| code.parse::<u16>().ok())
+            .map_or_else(
+                || "HTTP response rejected".into(),
+                |code| format!("HTTP {code}"),
+            ),
+        UpdaterError::Serialization(e) => format!(
+            "update metadata JSON {:?} at {}:{}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ),
+        UpdaterError::Semver(_) => "invalid update version".into(),
+        UpdaterError::ReleaseNotFound => "no valid release metadata returned".into(),
+        UpdaterError::TargetNotFound(_) | UpdaterError::TargetsNotFound(_) => {
+            "release has no package for this platform".into()
+        }
+        UpdaterError::SignatureUtf8(_) => "signature is not UTF-8".into(),
+        UpdaterError::SignedVersionMismatch { .. } => "signed version differs from manifest".into(),
+        UpdaterError::PreviousAppNotRestored(_) => "could not restore previous app bundle".into(),
+        UpdaterError::Minisign(e) => {
+            use std::error::Error as _;
+            match e
+                .source()
+                .and_then(|cause| cause.downcast_ref::<io::Error>())
+            {
+                Some(io) => io_detail(io),
+                None => e.to_string(),
+            }
+        }
+        UpdaterError::EmptyEndpoints
+        | UpdaterError::UnsupportedArch
+        | UpdaterError::UnsupportedOs
+        | UpdaterError::FailedToDetermineExtractPath
+        | UpdaterError::Base64(_)
+        | UpdaterError::TempDirNotOnSameMountPoint
+        | UpdaterError::BinaryNotFoundInArchive
+        | UpdaterError::TempDirNotFound
+        | UpdaterError::AuthenticationFailed
+        | UpdaterError::InvalidUpdaterFormat
+        | UpdaterError::InsecureTransportProtocol => error.to_string(),
+        UpdaterError::MissingSignedVersion => "package signature has no version".into(),
+        _ => "updater operation failed".into(),
+    }
+}
+
+fn failure_stage(stage: Stage, error: &UpdaterError) -> Stage {
+    match error {
+        UpdaterError::Minisign(_)
+        | UpdaterError::Base64(_)
+        | UpdaterError::SignatureUtf8(_)
+        | UpdaterError::SignedVersionMismatch { .. }
+        | UpdaterError::MissingSignedVersion => Stage::Verify,
+        _ => stage,
+    }
+}
+
+pub(crate) fn log_failure<R: Runtime>(
+    app: &AppHandle<R>,
+    stage: Stage,
+    target: Option<&str>,
+    detail: &str,
+) {
+    app.state::<ServiceStateManager>().log_update_failure(
+        stage.as_str(),
+        &app.package_info().version.to_string(),
+        target,
+        detail,
+    );
+}
+
+pub(crate) fn fail<R: Runtime>(
+    app: &AppHandle<R>,
+    stage: Stage,
+    target: Option<&str>,
+    detail: &str,
+) -> String {
+    log_failure(app, stage, target, detail);
+    ui_err(stage.ui_key(), &[])
+}
+
+fn fail_updater<R: Runtime>(
+    app: &AppHandle<R>,
+    stage: Stage,
+    target: Option<&str>,
+    error: &UpdaterError,
+) -> String {
+    let detail = updater_detail(error);
+    if let (Stage::Install, UpdaterError::Io(io)) = (stage, error) {
+        if io
+            .raw_os_error()
+            .is_some_and(|code| platform::adapter().is_file_in_use_os_error(code))
+        {
+            log_failure(app, stage, target, &detail);
+            return ui_err("ui.update_failed_file_locked", &[]);
+        }
+    }
+    fail(app, failure_stage(stage, error), target, &detail)
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "event", content = "data")]
 pub(crate) enum DownloadEvent {
@@ -42,32 +191,81 @@ pub(crate) enum DownloadEvent {
     Finished,
 }
 
-/// 再查一次更新（必须是前端展示给用户的那个版本），下载，验签（插件内），校验发布者，
-/// 存起来等安装。任何一步不过都不留下可安装的东西。
+#[derive(Serialize)]
+pub(crate) struct AvailableUpdate {
+    version: String,
+}
+
+#[tauri::command]
+pub(crate) async fn update_check(app: tauri::AppHandle) -> Result<Option<AvailableUpdate>, String> {
+    Ok(check(&app, None).await?.map(|update| AvailableUpdate {
+        version: update.version,
+    }))
+}
+
+async fn check<R: Runtime>(
+    app: &AppHandle<R>,
+    target: Option<&str>,
+) -> Result<Option<Update>, String> {
+    let updater = app
+        .updater()
+        .map_err(|e| fail_updater(app, Stage::Check, target, &e))?;
+    with_timeout(MANIFEST_TIMEOUT, updater.check())
+        .await
+        .map_err(|e| match e {
+            LimitError::Inner(e) => fail_updater(app, Stage::Check, target, &e),
+            limit => fail(app, Stage::Check, target, &limit.to_string()),
+        })
+}
+
+// 重新查询并核对界面确认的版本。任何失败都不会留下待安装的字节。
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) async fn update_download(
     app: tauri::AppHandle,
     expected_version: String,
     on_event: Channel<DownloadEvent>,
 ) -> Result<(), String> {
-    let pending = app.state::<PendingUpdate>();
-    *pending.0.lock().map_err(|e| e.to_string())? = None;
+    download(&app, &expected_version, on_event).await
+}
 
-    // #1151：清单有总时长上限（插件内部读清单没有字节回调，大小只能靠超时兜）。
-    let updater = app.updater().map_err(|e| e.to_string())?;
-    let update = with_timeout(MANIFEST_TIMEOUT, updater.check())
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| ui_err("ui.err_update_none", &[]))?;
+async fn download<R: Runtime>(
+    app: &AppHandle<R>,
+    expected_version: &str,
+    on_event: Channel<DownloadEvent>,
+) -> Result<(), String> {
+    let pending = app.state::<PendingUpdate>();
+    let target = Some(expected_version);
+    *pending.0.lock().map_err(|_| {
+        fail(
+            app,
+            Stage::Check,
+            target,
+            "pending update state unavailable",
+        )
+    })? = None;
+    let update = check(app, target).await?.ok_or_else(|| {
+        log_failure(
+            app,
+            Stage::Check,
+            target,
+            "no update offered at download time",
+        );
+        ui_err("ui.err_update_none", &[])
+    })?;
     if update.version != expected_version {
+        log_failure(
+            app,
+            Stage::Check,
+            target,
+            &format!("release changed to {}", update.version),
+        );
+        // expected_version 来自网页。只向用户回显清单里经过解析的版本。
         return Err(ui_err(
             "ui.err_update_version_changed",
-            &[("found", &update.version), ("shown", &expected_version)],
+            &[("found", &update.version)],
         ));
     }
 
-    // #1151：安装包有大小上限与总时长上限。字节回调同时喂进 ByteBudget；超限即丢弃下载
-    // （连接随之关闭），不留下可安装的东西。
     let budget = ByteBudget::new(PACKAGE_MAX_BYTES);
     let mut started = false;
     let bytes = with_limits(
@@ -92,54 +290,227 @@ pub(crate) async fn update_download(
         ),
     )
     .await
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| match e {
+        LimitError::Inner(e) => fail_updater(app, Stage::Download, target, &e),
+        limit => fail(app, Stage::Download, target, &limit.to_string()),
+    })?;
 
-    // #1116 P2-2：包内（签名封装覆盖的）版本必须严格高于正在运行的版本——清单里的版本号不签名，不能信。
     let current = app.package_info().version.to_string();
-    match platform::verify_update_package(&bytes, &current) {
+    let verification = crate::off_main(move || {
+        let result = platform::verify_update_package(&bytes, &current);
+        (bytes, result)
+    })
+    .await
+    .map_err(|_| fail(app, Stage::Verify, target, "publisher check task failed"))?;
+    match verification.1 {
         platform::UpdatePackageCheck::Verified => {}
-        platform::UpdatePackageCheck::NotChecked(why) => {
-            // 不是通过，是本平台还不能检查：记下来，照常走（只有 minisign 那一道）。
-            eprintln!("#1121: 更新包未做发布者校验：{why}");
-        }
-        // #1155：Windows 没有发布者签名，只做了「包内版本严格高于当前」这一道。
-        // 单独记一条：这不是签名校验通过，别把日志读成 Verified。
+        platform::UpdatePackageCheck::NotChecked(why) => eprintln!("#1121: {why}"),
         platform::UpdatePackageCheck::VersionOnly => {
             eprintln!("#1155: Windows 更新包只做了防降级校验（无发布者签名）");
         }
         platform::UpdatePackageCheck::Rejected(why) => {
-            return Err(ui_err(
-                "ui.err_update_publisher_rejected",
-                &[("reason", &why)],
-            ));
+            return Err(fail(app, Stage::Verify, target, &why));
         }
     }
 
-    *pending.0.lock().map_err(|e| e.to_string())? = Some((update, bytes));
+    *pending.0.lock().map_err(|_| {
+        fail(
+            app,
+            Stage::Verify,
+            target,
+            "pending update state unavailable",
+        )
+    })? = Some((update, verification.0));
     Ok(())
 }
 
-/// 安装 [`update_download`] 校验过的那份字节。没有就报错，不会临时再下载。
 #[tauri::command]
 pub(crate) async fn update_install(app: tauri::AppHandle) -> Result<(), String> {
+    let task_app = app.clone();
+    crate::off_main(move || install(&task_app))
+        .await
+        .map_err(|_| fail(&app, Stage::Install, None, "installation task failed"))?
+}
+
+fn install<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let taken = app
         .state::<PendingUpdate>()
         .0
         .lock()
-        .map_err(|e| e.to_string())?
+        .map_err(|_| {
+            fail(
+                app,
+                Stage::Install,
+                None,
+                "pending update state unavailable",
+            )
+        })?
         .take();
-    let (update, bytes) = taken.ok_or_else(|| ui_err("ui.err_update_not_downloaded", &[]))?;
-    update.install(bytes).map_err(|e| e.to_string())
+    let (update, bytes) = taken.ok_or_else(|| {
+        log_failure(app, Stage::Install, None, "no verified update available");
+        ui_err("ui.err_update_not_downloaded", &[])
+    })?;
+    update
+        .install(bytes)
+        .map_err(|e| fail_updater(app, Stage::Install, Some(&update.version), &e))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use tauri::test::{mock_builder, mock_context, noop_assets};
-    use tauri_plugin_updater::UpdaterExt;
 
     const PUBKEY: &str = include_str!("../tests/fixtures/update-tamper/test.key.pub");
     const SIGNATURE: &str = include_str!("../tests/fixtures/update-tamper/pkg.bin.sig");
     const PACKAGE: &[u8] = include_bytes!("../tests/fixtures/update-tamper/pkg.bin");
+
+    /// #2438 手动用真包验收，目录必须是 /private/tmp 下的独立副本。
+    /// `REPRO_APP` 隔离的 .app 副本，`REPRO_CURRENT` 其当前版本，`REPRO_PUBKEY` 发版公钥，
+    /// `REPRO_MANIFEST_URL` 官方签名更新包的 HTTPS 清单。
+    #[test]
+    #[ignore]
+    fn manual_repro_install_into_isolated_bundle() {
+        let t0 = std::time::Instant::now();
+        let app_path = std::fs::canonicalize(std::env::var_os("REPRO_APP").expect("REPRO_APP"))
+            .expect("isolated app");
+        let current = std::env::var("REPRO_CURRENT").expect("REPRO_CURRENT");
+        let version = || {
+            platform::test_support::isolated_update_bundle_version(&app_path)
+                .expect("isolated app version")
+        };
+        assert_eq!(version(), current);
+        let mut context = mock_context(noop_assets());
+        context.package_info_mut().version = current.parse().expect("old app version");
+        context.config_mut().plugins.0.insert(
+            "updater".into(),
+            serde_json::json!({
+                "pubkey": std::env::var("REPRO_PUBKEY").expect("REPRO_PUBKEY"),
+                "endpoints": [std::env::var("REPRO_MANIFEST_URL").expect("REPRO_MANIFEST_URL")]
+            }),
+        );
+        let app = mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .expect("mock app");
+        let exe = app_path.join("Contents/MacOS/p-pass-desktop");
+        let update = tauri::async_runtime::block_on(
+            app.updater_builder()
+                .executable_path(exe)
+                .build()
+                .expect("updater")
+                .check(),
+        )
+        .expect("check")
+        .expect("newer");
+        eprintln!("[{:?}] check ok: {}", t0.elapsed(), update.version);
+        let bytes = tauri::async_runtime::block_on(update.download(|_, _| {}, || {}))
+            .expect("download + minisign verify");
+        eprintln!(
+            "[{:?}] download+minisign ok: {} bytes",
+            t0.elapsed(),
+            bytes.len()
+        );
+        let verification = platform::verify_update_package(&bytes, &current);
+        eprintln!(
+            "[{:?}] verify_update_package => {verification:?}",
+            t0.elapsed()
+        );
+        if !matches!(verification, platform::UpdatePackageCheck::Verified) {
+            assert_eq!(version(), current);
+            panic!("verify failed before replacement at version {current}");
+        }
+        update.install(bytes).expect("install");
+        assert_eq!(version(), update.version);
+        eprintln!(
+            "[{:?}] installed: {current} → {}",
+            t0.elapsed(),
+            update.version
+        );
+    }
+
+    #[test]
+    fn updater_failures_keep_the_stage_and_system_details_without_private_input() {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("desktop.log");
+        let mut context = mock_context(noop_assets());
+        context.config_mut().plugins.0.insert(
+            "updater".into(),
+            serde_json::json!({ "pubkey": PUBKEY.trim(), "endpoints": [] }),
+        );
+        let app = mock_builder()
+            .manage(ServiceStateManager::new(
+                crate::service_state::ServiceState::Running,
+                log.clone(),
+            ))
+            .manage(PendingUpdate::default())
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let handle = app.handle();
+        let current = handle.package_info().version.to_string();
+        let target = Some("0.14.1-test.1");
+        let key =
+            |err: String| serde_json::from_str::<serde_json::Value>(&err).unwrap()["key"].clone();
+
+        let check_error = tauri::async_runtime::block_on(check(handle, None))
+            .err()
+            .unwrap();
+        assert_eq!(key(check_error), "ui.err_update_check_failed");
+        let download_error = UpdaterError::Network("Download request failed with status: 403 https://example.invalid/?token=private-fixture".into());
+        assert_eq!(
+            key(fail_updater(
+                handle,
+                Stage::Download,
+                target,
+                &download_error
+            )),
+            "ui.err_update_download_failed"
+        );
+
+        let signature_error =
+            UpdaterError::SignatureUtf8("secret-account:/Users/private-fixture".into());
+        assert_eq!(
+            key(fail_updater(
+                handle,
+                Stage::Download,
+                target,
+                &signature_error
+            )),
+            "ui.err_update_publisher_rejected"
+        );
+
+        let install_error = install(handle).unwrap_err();
+        assert_eq!(key(install_error), "ui.err_update_not_downloaded");
+        let locked = UpdaterError::Io(io::Error::from_raw_os_error(32));
+        let expected = if platform::adapter().is_file_in_use_os_error(32) {
+            "ui.update_failed_file_locked"
+        } else {
+            "ui.err_update_install_failed"
+        };
+        assert_eq!(
+            key(fail_updater(handle, Stage::Install, target, &locked)),
+            expected
+        );
+
+        let recorded = std::fs::read_to_string(log).unwrap();
+        for (stage, target, detail) in [
+            ("check", "-", "endpoints"),
+            ("download", "0.14.1-test.1", "HTTP 403"),
+            ("verify", "0.14.1-test.1", "signature is not UTF-8"),
+            ("install", "-", "no verified update"),
+            ("install", "0.14.1-test.1", "os error 32"),
+        ] {
+            let fields = format!("stage={stage} from={current} to={target} result=failed err=");
+            assert!(
+                recorded
+                    .lines()
+                    .any(|line| line.contains(&fields) && line.contains(detail)),
+                "{recorded}"
+            );
+        }
+        assert!(!recorded.contains("private-fixture"));
+        assert!(!recorded.contains("secret-account"));
+    }
 
     /// #1267：升级后的 updater 插件（2.14，minisign-verify 0.3）仍按发版公钥验包：原样的包通过，
     /// 改一个字节被拒。`update_download` 里的验签就是这一步（`Update::download` 内部调同一个

@@ -796,6 +796,18 @@ impl HostingAdapter for MacosAdapter {
         (!v.is_empty()).then_some(v)
     }
 
+    fn launch_updated_shell(
+        &self,
+        exec: &Path,
+        args: &[std::ffi::OsString],
+    ) -> std::io::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+
+        // 在原来的 GUI 会话内替换进程。成功时不会返回，旧实例的套接字随 exec
+        // 关闭，新壳不会因旧实例尚未退出而被单实例守卫拦住。
+        Err(crate::command(exec).args(args).exec())
+    }
+
     /// `kickstart -kp`：launchd **杀掉正在跑的实例、立刻用磁盘上的文件重新拉起**，
     /// `-p` 把新实例的 pid 打到 stdout——这就是"重启成功了没有"的**可验证判据**
     /// （不用时间猜；对照 Clash Verge 那条"报告升级成功但实际没换好"的教训）。
@@ -815,7 +827,7 @@ impl HostingAdapter for MacosAdapter {
         if !out.status.success() {
             return Err(PlatformError::Failed {
                 action: "launchctl kickstart",
-                detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                detail: out.status.to_string(),
             });
         }
         let stdout = String::from_utf8_lossy(&out.stdout);

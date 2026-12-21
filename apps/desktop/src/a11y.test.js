@@ -37,7 +37,6 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   confirm: vi.fn(async () => true),
   message: vi.fn(async () => {}),
 }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: vi.fn(),
   openUrl: vi.fn(),
@@ -49,7 +48,6 @@ import App from "./App.svelte";
 import Wizard from "./Wizard.svelte";
 import WizardWindows from "./WizardWindows.svelte";
 import { daemonMethodOf } from "./lib/daemonApi.js";
-import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import { runUpdate } from "./lib/updateFlow.js";
 import tokens from "../../../assets/design/tokens.json";
 
@@ -88,9 +86,11 @@ const auditEvent = (n) => ({
 });
 
 /** 常驻服务正常、数据齐全的桌面。 */
-function daemon({ devices = [], photos = [], audit = [] } = {}) {
+function daemon({ devices = [], photos = [], audit = [], update = null } = {}) {
   invokeMock.mockImplementation(async (cmd) => {
     switch (daemonMethodOf(cmd) ? "daemon" : cmd) {
+      case "update_check":
+        return update;
       case "wizard_state":
         return { show_wizard: false };
       case "service_state":
@@ -506,13 +506,12 @@ describe("#1132 逐项断言", () => {
 
   // D4：下载中的进度条要有 progressbar 语义，状态行要能被听到。
   it("D4 下载进度条有 role 与数值，状态行在 live 区域里", async () => {
-    daemon();
+    daemon({ update: { version: "9.9.9" } });
     runUpdate.mockImplementationOnce(({ onPhase, onProgress }) => {
       onPhase("downloading");
       onProgress(42);
       return new Promise(() => {});
     });
-    checkUpdate.mockResolvedValueOnce({ version: "9.9.9" });
     await open("#/settings");
     await settle();
     const bar = screen.getByRole("progressbar", { name: "正在下载更新…" });
@@ -524,8 +523,7 @@ describe("#1132 逐项断言", () => {
 
   // D4：失败状态要能被听到（role=alert），并保留重试出口。
   it("D4 更新失败有 role=alert 与重试", async () => {
-    daemon();
-    checkUpdate.mockResolvedValueOnce({ version: "9.9.9" });
+    daemon({ update: { version: "9.9.9" } });
     runUpdate.mockImplementationOnce(async () => {
       throw new Error("download failed");
     });

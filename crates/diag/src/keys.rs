@@ -523,6 +523,9 @@ msg_keys! {
     UI_ERR_SIDECAR_NO_ANSWER => "ui.err_sidecar_no_answer",
     UI_ERR_SIDECAR_READ => "ui.err_sidecar_read",
     UI_ERR_SIDECAR_MISSING => "ui.err_sidecar_missing",
+    UI_ERR_UPDATE_CHECK_FAILED => "ui.err_update_check_failed",
+    UI_ERR_UPDATE_DOWNLOAD_FAILED => "ui.err_update_download_failed",
+    UI_ERR_UPDATE_INSTALL_FAILED => "ui.err_update_install_failed",
     UI_ERR_UPDATE_NONE => "ui.err_update_none",
     UI_ERR_UPDATE_VERSION_CHANGED => "ui.err_update_version_changed",
     UI_ERR_UPDATE_PUBLISHER_REJECTED => "ui.err_update_publisher_rejected",
@@ -979,6 +982,9 @@ mod tests {
             UI_PAIR_DESKTOP_IDENTITY,
             UI_AUDIT_PAIR_CODE_FAILED,
             UI_DEVICE_FALLBACK_NAME,
+            UI_ERR_UPDATE_CHECK_FAILED,
+            UI_ERR_UPDATE_DOWNLOAD_FAILED,
+            UI_ERR_UPDATE_INSTALL_FAILED,
             UI_ERR_UPDATE_NONE,
             UI_ERR_UPDATE_VERSION_CHANGED,
             UI_ERR_UPDATE_PUBLISHER_REJECTED,
@@ -1046,7 +1052,7 @@ mod tests {
         ] {
             assert!(ALL.contains(&key), "{key} missing from ALL");
         }
-        assert_eq!(ALL.len(), 461);
+        assert_eq!(ALL.len(), 464);
     }
 
     #[test]

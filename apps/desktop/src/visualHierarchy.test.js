@@ -38,7 +38,6 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   confirm: vi.fn(async () => true),
   message: vi.fn(async () => {}),
 }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: vi.fn(),
   openUrl: vi.fn(),
@@ -46,7 +45,6 @@ vi.mock("@tauri-apps/plugin-opener", () => ({
 vi.mock("./lib/updateFlow.js", () => ({ runUpdate: vi.fn(async () => {}) }));
 
 import { open as openDialog, confirm as confirmDialog } from "@tauri-apps/plugin-dialog";
-import { check as checkUpdate } from "@tauri-apps/plugin-updater";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import App from "./App.svelte";
 import Wizard from "./Wizard.svelte";
@@ -487,10 +485,10 @@ describe("#2083 + #2084 桌面端视觉权重、降噪、可点性与向导焦�
     expect(updateIdx).toBeLessThan(linkIdx);
 
     // 先清空挂载期自动检查记录，再点击「检查更新」，确保只测点击本身
-    checkUpdate.mockClear();
+    const checked = invokeMock.mock.calls.filter(([command]) => command === "update_check").length;
     await fireEvent.click(checkBtn);
     await vi.advanceTimersByTimeAsync(0);
-    expect(checkUpdate).toHaveBeenCalledTimes(1);
+    expect(invokeMock.mock.calls.filter(([command]) => command === "update_check")).toHaveLength(checked + 1);
 
     await fireEvent.click(screen.getByTestId("about-link-website"));
     await vi.advanceTimersByTimeAsync(0);

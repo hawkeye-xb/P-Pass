@@ -48,6 +48,7 @@ dunce = "1"
 rfd = { version = "0.17", default-features = false, features = ["common-controls-v6"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+semver = "1"
 interprocess = "2"
 # #1045：壳里唯一的 config.toml 读者（`ipc::read_config_data_dir`）要真 TOML 解析，
 # 不手写逐行读。写 config 的是 daemon，壳只读。toml 已在依赖树里（tauri 拖进来的）。

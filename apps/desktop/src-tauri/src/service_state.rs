@@ -362,6 +362,18 @@ impl ServiceStateManager {
         ));
     }
 
+    /// 更新错误由后端保留可公开的错误类别和系统码，原始服务端内容及路径不传到这里。
+    pub fn log_update_failure(&self, stage: &str, from: &str, to: Option<&str>, detail: &str) {
+        let target = to
+            .filter(|v| v.len() <= 64 && semver::Version::parse(v).is_ok())
+            .unwrap_or("-");
+        self.append_line(&format!(
+            "at_ms={} event=update stage={stage} from={from} to={target} result=failed err={}",
+            now_ms(),
+            one_line(detail)
+        ));
+    }
+
     fn log_state_change(&self, previous: ServiceState, next: ServiceState, reason: Option<&str>) {
         self.append_line(&format!(
             "at_ms={} event=state from={} to={} reason={}",

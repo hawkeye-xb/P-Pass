@@ -24,6 +24,7 @@ const { invokeMock, handlers } = vi.hoisted(() => {
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: invokeMock,
   convertFileSrc: (p) => p,
+  Channel: class {},
 }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: async () => "0.9.5" }));
 vi.mock("@tauri-apps/api/event", () => ({
@@ -37,7 +38,6 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({
   confirm: vi.fn(async () => true),
   message: vi.fn(async () => {}),
 }));
-vi.mock("@tauri-apps/plugin-updater", () => ({ check: vi.fn(async () => null) }));
 vi.mock("@tauri-apps/plugin-opener", () => ({
   revealItemInDir: vi.fn(),
   openUrl: vi.fn(async () => {}),
@@ -51,10 +51,15 @@ import { aboutLinks } from "./lib/aboutLinks.js";
 import { daemonMethodOf } from "./lib/daemonApi.js";
 
 /** 常驻服务正常的桌面；`relation` 是 daemon 下发的 status.shell_relation。 */
-function desktop({ relation = "same", serviceVersion = "0.9.5", auditFails = false, events = [] } = {}) {
+function desktop({ relation = "same", serviceVersion = "0.9.5", auditFails = false, events = [], updateFailure } = {}) {
   const d = { auditFails, events };
   invokeMock.mockImplementation(async (cmd, args) => {
+    if (updateFailure?.command === cmd) {
+      throw JSON.stringify({ key: updateFailure.key, params: {} });
+    }
     switch (daemonMethodOf(cmd) ? "daemon" : cmd) {
+      case "update_check":
+        return updateFailure ? { version: "0.14.1-test.1" } : null;
       case "wizard_state":
         return { show_wizard: false };
       case "self_heal_daemon":
@@ -145,6 +150,28 @@ describe("#1044 设置页「关于」", () => {
     expect(screen.getByTestId("about-shell-version").textContent).toContain("v0.9.5");
     expect(screen.getByTestId("about-service-version").textContent).toContain("v0.9.4");
     expect(screen.getByTestId("about-versions-differ").textContent).toBe(t("ui.about_versions_differ"));
+  });
+});
+
+describe("#2438 应用内更新失败阶段", () => {
+  it.each([
+    ["update_check", "ui.err_update_check_failed", "没能检查更新，请再试一次。"],
+    ["update_download", "ui.err_update_download_failed", "没能下载更新，请再试一次。"],
+    ["update_download", "ui.err_update_publisher_rejected", "没能验证更新包，更新已停止。请再试一次。"],
+    ["update_install", "ui.err_update_install_failed", "没能安装更新，请再试一次。"],
+    ["relaunch_shell", "ui.update_relaunch_failed", "更新已安装，但 P-Pass 没能自动重启。"],
+  ])("在「关于」显示 %s 的失败提示 %s", async (command, key, text) => {
+    setLocale("zh-CN");
+    desktop({ updateFailure: { command, key } });
+    render(App);
+    await settle();
+    await goto("settings");
+    await fireEvent.click(screen.getByRole("button", { name: t("ui.check_update") }));
+    await settle();
+
+    expect(invokeMock).toHaveBeenCalledWith("update_check");
+    expect(screen.getByRole("alert").textContent).toContain(text);
+    expect(screen.getByRole("alert").textContent).not.toContain("ENOENT");
   });
 });
 

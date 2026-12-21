@@ -490,36 +490,6 @@ fn platform_ux() -> Value {
     })
 }
 
-/// #1043：更新失败时给用户看哪句话（i18n key）。「文件被占用」由 Rust 侧判：
-/// 从 std `io::Error` 的 Display 尾巴 `(os error N)` 取系统错误码，含义问平台
-/// 适配器（`is_file_in_use_os_error`），不再在前端用正则匹配各语言的系统原文。
-///
-/// 注：tauri-plugin-updater 2.10 在 Windows 上把 NSIS 安装器拉起来就退出进程，
-/// 安装器覆盖文件失败发生在壳退出之后，到不了这里；能到这里的只有下载 / 写
-/// 临时文件阶段的 io 错误。
-#[tauri::command]
-fn update_failure_key(message: String) -> &'static str {
-    update_failure_key_with(&message, |code| {
-        platform::adapter().is_file_in_use_os_error(code)
-    })
-}
-
-/// [`update_failure_key`] 的纯函数部分（判据注入，三平台都测得到）。
-fn update_failure_key_with(message: &str, is_file_in_use: impl Fn(i32) -> bool) -> &'static str {
-    match os_error_code(message) {
-        Some(code) if is_file_in_use(code) => "ui.update_failed_file_locked",
-        _ => "ui.update_failed",
-    }
-}
-
-/// std `io::Error` 的 Display 以 ` (os error N)` 结尾（Rust 标准库的固定格式，
-/// 与系统语言无关）；取出 N。不是这个形状 = `None`。
-fn os_error_code(message: &str) -> Option<i32> {
-    let rest = message.trim_end().strip_suffix(')')?;
-    let start = rest.rfind("(os error ")? + "(os error ".len();
-    rest[start..].parse().ok()
-}
-
 /// Current sleep policy, humanized for the wizard.
 #[tauri::command]
 async fn power_hint() -> Result<Value, String> {
@@ -1639,59 +1609,84 @@ fn pending_shell_version_of(installed: Option<String>, running: &str) -> Option<
     installed.filter(|v| version_cmp(v, running) != std::cmp::Ordering::Equal)
 }
 
-/// UPD-06 (#616)：换壳——让**运行中的这只壳**变成磁盘上已经是新版的那一份。
-///
-/// 两层，每层失败都往下退化，绝不静默：
-/// ① **系统路径**：登记壳的 LaunchAgent（幂等）+ **仅在"登记指向我自己"时**
-///    `launchctl kickstart -kp` —— 由 launchd 杀 + 按磁盘上的新文件拉，
-///    "进程自己换自己"的 single-instance 竞态在架构上消失，且 `-p` 给新 pid 可验证。
-///    闸门不可省：登记指向别处时 kickstart 会把**另一份副本**（旧路径/备份目录里的
-///    App）拉起来，比不重启更糟。
-/// ② **退化路径**：`tauri::process::restart`（0.7.5 起在用：spawn 当前二进制 +
-///    立即 exit(0)）。开发构建、从 dmg 直跑等"没有稳定安装位置"的场合只走这条。
-///
-/// 正常路径**不返回**（本进程被替换/被杀）；只有两层都没走成才 Err，
-/// 前端据此给"手动完全退出再打开"的兜底提示。
+/// 服务管理器只重启它自己启动且登记指向当前文件的壳。其他实例走平台自己的换壳路径。
 #[tauri::command]
 async fn relaunch_shell(app: tauri::AppHandle) -> Result<(), String> {
-    off_main(move || relaunch_shell_blocking(app)).await?
+    let task_app = app.clone();
+    off_main(move || relaunch_shell_blocking(task_app))
+        .await
+        .map_err(|_| {
+            update_install::fail(
+                &app,
+                update_install::Stage::Restart,
+                None,
+                "restart task failed",
+            )
+        })?
 }
 
 fn relaunch_shell_blocking(app: tauri::AppHandle) -> Result<(), String> {
-    // ⚠️ 闸门一：只有**launchd 自己拉起来的**这一份壳才走系统路径。
-    // `kickstart -k` 的 "kill the running instance" 只能杀服务管理器启动的进程；
-    // 从访达/Dock 打开的壳，launchd 手里没有它的 pid ⇒ `-k` 无物可杀 ⇒ kickstart
-    // 只会再拉一个实例，而 single-instance 会让新实例把焦点交回旧壳后自杀 ⇒
-    // 用户点"重启"什么都没发生（比不重启更糟）。所以非 launchd 实例直接走退化路径。
-    if let Some(label) = platform::hosting().shell_agent_label() {
-        if !platform::hosting().shell_agent_started_us() {
-            eprintln!(
-                "#616: 本进程不是 {label} 拉起的（用户直接打开），kickstart 无物可杀，走壳自己重启"
-            );
-        } else {
-            match std::env::current_exe() {
-                Ok(exe) => match platform::hosting().register_shell_agent(&exe) {
-                    Ok(()) => match platform::hosting().shell_agent_registered_exec() {
-                        Ok(Some(registered)) if registered == exe => {
-                            match platform::hosting().kickstart_shell_agent() {
-                                Ok(pid) => {
-                                    eprintln!("#616: kickstart {label} 拉起新壳 pid={pid}");
-                                    return Ok(());
-                                }
-                                Err(e) => eprintln!("#616: kickstart 失败，退化 restart：{e}"),
-                            }
-                        }
-                        other => eprintln!(
-                            "#616: 壳登记未指向当前可执行文件（{other:?}），不用 kickstart（会拉起另一份副本）"
-                        ),
-                    },
-                    Err(e) => eprintln!("#616: 登记壳 LaunchAgent 失败，退化 restart：{e}"),
-                },
-                Err(e) => eprintln!("#616: 读不出当前可执行文件，退化 restart：{e}"),
+    use update_install::{fail, io_detail, log_failure, Stage};
+
+    let hosting = platform::hosting();
+    let installed = hosting.installed_bundle_version();
+    let target = installed.as_deref();
+    let env = app.env();
+    let exe = tauri::process::current_binary(&env)
+        .map_err(|e| fail(&app, Stage::Restart, target, &io_detail(&e)))?;
+
+    if hosting.shell_agent_started_us() {
+        let attempt = hosting.register_shell_agent(&exe).and_then(|()| {
+            match hosting.shell_agent_registered_exec()? {
+                Some(registered) if registered == exe => {
+                    hosting.kickstart_shell_agent().map(|_| ())
+                }
+                _ => Err(platform::PlatformError::Failed {
+                    action: "shell registration",
+                    detail: "registered executable differs from running executable".into(),
+                }),
+            }
+        });
+        match attempt {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let detail = match e {
+                    platform::PlatformError::Io { action, source } => {
+                        format!("{action}: {}", io_detail(&source))
+                    }
+                    platform::PlatformError::Failed {
+                        action: "launchctl kickstart",
+                        detail,
+                    } => {
+                        format!("launchctl kickstart: {detail}")
+                    }
+                    _ => "system shell restart failed".into(),
+                };
+                log_failure(&app, Stage::Restart, target, &detail);
             }
         }
     }
-    tauri::process::restart(&app.env());
+
+    launch_updated_shell(&app, target, || {
+        hosting.launch_updated_shell(&exe, env.args_os.get(1..).unwrap_or_default())
+    })
+}
+
+fn launch_updated_shell<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    target: Option<&str>,
+    launch: impl FnOnce() -> std::io::Result<()>,
+) -> Result<(), String> {
+    launch().map_err(|e| {
+        update_install::fail(
+            app,
+            update_install::Stage::Restart,
+            target,
+            &update_install::io_detail(&e),
+        )
+    })?;
+    app.exit(0);
+    Ok(())
 }
 
 /// DAE-04: 桌面壳更新后手动重启后台服务——杀掉当前运行的旧 daemon 进程，
@@ -2332,7 +2327,6 @@ pub fn run() {
             service_state,
             wizard_state,
             platform_ux,
-            update_failure_key,
             power_hint,
             open_power_settings,
             disable_auto_sleep,
@@ -2366,7 +2360,8 @@ pub fn run() {
             set_tray_locale,
             set_library_alert,
             update_install::update_download,
-            update_install::update_install
+            update_install::update_install,
+            update_install::update_check
         ])
         .setup(|app| {
             // DESK-63 (#946): register the state owner BEFORE the event
@@ -2824,8 +2819,7 @@ mod tests {
 
         let cap = include_str!("../capabilities/default.json");
         assert!(!cap.contains("\"remote\""), "不许任何远程域访问 IPC");
-        // #1121：网页对 updater 插件只剩查询；下载与安装走 update_download / update_install
-        // （安装前校验发布者）。反证：加回 `updater:default` 或 `updater:allow-install`，红。
+        // 查询、下载和安装都经壳命令，网页没有直连 updater 插件的权限。
         let caps: serde_json::Value = serde_json::from_str(cap).expect("json");
         let updater: Vec<&str> = caps["permissions"]
             .as_array()
@@ -2834,11 +2828,7 @@ mod tests {
             .filter_map(|p| p.as_str())
             .filter(|p| p.starts_with("updater:"))
             .collect();
-        assert_eq!(
-            updater,
-            ["updater:allow-check"],
-            "网页能碰的 updater 权限只许 allow-check"
-        );
+        assert!(updater.is_empty(), "网页不应直接调用 updater 插件");
 
         let html = include_str!("../../index.html");
         assert!(!html.contains("<script>"), "index.html 不许有内联脚本");
@@ -2861,7 +2851,6 @@ mod tests {
             "set_library_alert",
             "service_state",
             "platform_ux",
-            "update_failure_key",
             "open_power_settings",
             "daemon_startup_error",
             "pair_qr_svg",
@@ -3941,40 +3930,29 @@ mod tests {
         assert_eq!(v["key"], "ui.library_dir_unknown");
     }
 
-    /// #1043：更新失败的「文件被占用」由 Rust 侧按系统错误码判。输入就是前端
-    /// 实际拿到的那串——插件的 `Error::Io` 是 transparent，`to_string()` 即
-    /// `io::Error` 的 Display。判据注入，所以在任何平台上都能测。
-    /// 反证：改回匹配文案（不看错误码）→ 第三条红；判据不再问平台 → 第二条红。
     #[test]
-    fn update_failure_key_reads_the_os_error_code() {
-        let locked = |c: i32| c == 32;
-        let io32 = std::io::Error::from_raw_os_error(32).to_string();
-        assert_eq!(os_error_code(&io32), Some(32), "{io32}");
-        assert_eq!(
-            update_failure_key_with(&io32, locked),
-            "ui.update_failed_file_locked"
-        );
-        let io2 = std::io::Error::from_raw_os_error(2).to_string();
-        assert_eq!(update_failure_key_with(&io2, locked), "ui.update_failed");
-        // 不是 io 错误（网络、签名……）：哪怕文案里提到「另一个进程」，也只给通用 key。
-        assert_eq!(
-            update_failure_key_with("Network error: the file is used by another process", locked),
-            "ui.update_failed"
-        );
-        assert_eq!(os_error_code("(os error x)"), None);
-        assert_eq!(os_error_code(""), None);
-        // 命令本体问的是平台适配器，且注册进了 invoke_handler。
-        let a = platform::adapter();
-        assert_eq!(
-            update_failure_key(io32.clone()),
-            if a.is_file_in_use_os_error(32) {
-                "ui.update_failed_file_locked"
-            } else {
-                "ui.update_failed"
-            }
-        );
-        let src = include_str!("lib.rs").replace("\r\n", "\n");
-        assert!(src.contains("            update_failure_key,\n"));
+    fn restart_launch_failure_keeps_the_shell_and_logs_the_reason() {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("desktop.log");
+        let app = tauri::test::mock_builder()
+            .manage(ServiceStateManager::new(ServiceState::Running, log.clone()))
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let missing = scratch
+            .path()
+            .join("private-fixture")
+            .join("missing-executable");
+        let error = launch_updated_shell(app.handle(), Some("0.14.1-test.1"), || {
+            platform::hosting().launch_updated_shell(&missing, &[])
+        })
+        .unwrap_err();
+        let wire: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(wire["key"], "ui.update_relaunch_failed");
+        let recorded = std::fs::read_to_string(log).unwrap();
+        assert!(recorded.contains("stage=restart"));
+        assert!(recorded.contains("to=0.14.1-test.1 result=failed"));
+        assert!(recorded.contains("os error"));
+        assert!(!recorded.contains("private-fixture"));
     }
 
     /// 接线：`wizard_state` 把判据结果交给前端，且**不再**把拼判据用的三个原料
@@ -4126,10 +4104,10 @@ mod tests {
     /// 两条判据必须同时成立，少一条就会出事故：
     /// ① kickstart 之前必须比对"壳登记指向的可执行文件 == 我自己"——否则会把
     ///    **另一份副本**（旧路径 / 备份目录里的 App）拉起来，比不重启更糟；
-    /// ② 必须有退化路径（`tauri::process::restart`），否则开发构建、从 dmg 直跑的
+    /// ② 必须有平台退化路径，否则开发构建、从 dmg 直跑的
     ///    机器就完全没有换壳能力。
     /// 反证：删掉 `shell_agent_registered_exec` 那句比对，或删掉末尾的
-    /// `tauri::process::restart` → 本测试必须红。
+    /// `launch_updated_shell` → 本测试必须红。
     #[test]
     fn relaunch_shell_gates_kickstart_on_registration_pointing_at_us() {
         let src = include_str!("lib.rs").replace("\r\n", "\n");
@@ -4137,7 +4115,7 @@ mod tests {
             .find("fn relaunch_shell(app: tauri::AppHandle)")
             .expect("relaunch_shell 命令缺失");
         // 取函数体前 2000 个**字符**：按字节切会踩 UTF-8 边界（注释是中文）。
-        let body: String = src[start..].chars().take(2000).collect();
+        let body: String = src[start..].chars().take(3500).collect();
         assert!(
             body.contains("shell_agent_registered_exec"),
             "换壳前必须先读登记路径（闸门）"
@@ -4147,7 +4125,7 @@ mod tests {
             "闸门：只有 launchd 自己拉起的壳才走 kickstart（否则 -k 无物可杀，只会再拉一个实例）"
         );
         assert!(
-            body.contains("Ok(Some(registered)) if registered == exe"),
+            body.contains("Some(registered) if registered == exe"),
             "闸门判据必须是『登记路径 == 我自己』"
         );
         assert!(
@@ -4155,7 +4133,7 @@ mod tests {
             "系统路径要走 kickstart（由 launchd 杀 + 拉）"
         );
         assert!(
-            body.contains("tauri::process::restart"),
+            body.contains("hosting.launch_updated_shell"),
             "必须有退化路径，否则没有稳定安装位置的机器无法换壳"
         );
         assert!(

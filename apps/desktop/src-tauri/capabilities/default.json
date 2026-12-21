@@ -32,7 +32,6 @@
         }
       ]
     },
-    "updater:allow-check",
     "allow-daemon-status",
     "allow-daemon-low-space-ack",
     "allow-daemon-library-recheck",
@@ -60,7 +59,7 @@
     "allow-service-state",
     "allow-wizard-state",
     "allow-platform-ux",
-    "allow-update-failure-key",
+
     "allow-power-hint",
     "allow-open-power-settings",
     "allow-disable-auto-sleep",
@@ -93,6 +92,7 @@
     "allow-notify-system",
     "allow-set-tray-locale",
     "allow-set-library-alert",
+    "allow-update-check",
     "allow-update-download",
     "allow-update-install"
   ]

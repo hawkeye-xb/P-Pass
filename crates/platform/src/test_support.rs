@@ -21,6 +21,25 @@
 use std::io;
 use std::path::Path;
 
+/// 读取 macOS 更新实证副本的版本。安装前必须调用，拒绝正式安装路径和指向它的链接。
+pub fn isolated_update_bundle_version(app: &Path) -> io::Result<String> {
+    let app = app.canonicalize()?;
+    if !app.starts_with("/private/tmp") || app.extension().is_none_or(|ext| ext != "app") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an isolated app bundle",
+        ));
+    }
+    let result = crate::command("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw"])
+        .arg(app.join("Contents/Info.plist"))
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!("plutil: {}", result.status)));
+    }
+    Ok(String::from_utf8_lossy(&result.stdout).trim().to_string())
+}
+
 /// #2410：本机防火墙是否会在测试二进制绑定通配地址（`0.0.0.0` / `[::]`）时弹入站放行框。
 /// 见 `docs/decisions/2026-12-16-transport-loopback-bind-localhost.md`「后果」第 2 条：
 /// `TransportConfig::offline` 故意绑定通配地址供局域网直连，macOS 本地跑 `cargo nextest run`

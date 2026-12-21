@@ -76,9 +76,8 @@ pub fn verify_update_package(bytes: &[u8], current_version: &str) -> UpdatePacka
 /// 防降级判据：`new` 必须严格高于 `current`（semver，含预发布段：`0.10.0-test.8` <
 /// `0.10.0-test.9` < `0.10.0`）。不是合法 semver 也拒绝——不猜。
 pub fn newer_than_current(new: &str, current: &str) -> Result<(), String> {
-    let parse = |v: &str| {
-        semver::Version::parse(v.trim()).map_err(|e| format!("版本号「{v}」不是 semver：{e}"))
-    };
+    let parse =
+        |v: &str| semver::Version::parse(v.trim()).map_err(|e| format!("版本号不是 semver：{e}"));
     let (n, c) = (parse(new)?, parse(current)?);
     if n > c {
         Ok(())
@@ -101,20 +100,66 @@ mod imp {
     use super::{code_requirement, newer_than_current, UpdatePackageCheck, DESKTOP_APP_ID};
     use core_foundation::url::CFURL;
     use security_framework::os::macos::code_signing::{Flags, SecRequirement, SecStaticCode};
-    use std::io::Write;
+    use std::ffi::OsString;
+    use std::io::{self, Write};
+    use std::os::unix::ffi::OsStringExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::str::FromStr;
 
+    fn user_temp_dir() -> io::Result<PathBuf> {
+        // Apple 推荐的每用户临时目录，独立于启动进程继承的 TMPDIR。
+        let name = libc::_CS_DARWIN_USER_TEMP_DIR;
+        // SAFETY: 空指针和零长度用于查询所需缓冲区大小（含末尾 NUL）。
+        let size = unsafe { libc::confstr(name, std::ptr::null_mut(), 0) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut path = vec![0_u8; size];
+        // SAFETY: path 所有字节均已分配、可写，长度与传入值一致。
+        let written = unsafe { libc::confstr(name, path.as_mut_ptr().cast(), path.len()) };
+        if written == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written > path.len() || written <= 1 || path[written - 1] != 0 {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        path.truncate(written - 1);
+        let path = PathBuf::from(OsString::from_vec(path));
+        if !path.is_absolute() {
+            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        }
+        Ok(path)
+    }
+
     pub(super) fn verify_update_package(bytes: &[u8], current_version: &str) -> UpdatePackageCheck {
         // tempfile：随机名、0700、离开作用域即删。手写的「pid + 纳秒」名字在同一进程
         // 并发校验时会撞名（CI 实测 File exists），且在共享 /tmp 里可被预测。
+        let root = match user_temp_dir() {
+            Ok(root) => root,
+            Err(e) => return UpdatePackageCheck::Rejected(format!("查询用户临时目录失败：{e}")),
+        };
+        verify_update_package_in(bytes, current_version, &root)
+    }
+
+    fn verify_update_package_in(
+        bytes: &[u8],
+        current_version: &str,
+        root: &Path,
+    ) -> UpdatePackageCheck {
         let dir = match tempfile::Builder::new()
             .prefix("ppass-update-check-")
-            .tempdir()
+            .tempdir_in(root)
         {
             Ok(d) => d,
-            Err(e) => return UpdatePackageCheck::Rejected(format!("建临时目录失败：{e}")),
+            Err(e) => {
+                // tempfile 的 Display 会带目录全名。只留错误类别或可取得的 errno。
+                let cause = e.raw_os_error().map_or_else(
+                    || format!("{:?}", e.kind()),
+                    |code| io::Error::from_raw_os_error(code).to_string(),
+                );
+                return UpdatePackageCheck::Rejected(format!("建临时目录失败：{cause}"));
+            }
         };
         match unpack(bytes, dir.path()) {
             Ok(()) => match single_app(dir.path()) {
@@ -134,9 +179,23 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn missing_system_temp_root_rejects_without_exposing_the_path() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("private-fixture");
+        let UpdatePackageCheck::Rejected(detail) = verify_update_package_in(b"", "0.13.3", &root)
+        else {
+            panic!("系统临时目录不可用时必须拒绝更新");
+        };
+        assert!(detail.starts_with("建临时目录失败"));
+        assert!(!detail.contains("private-fixture"));
+        assert!(!root.exists());
+    }
+
     pub(super) fn verify_app_bundle(app: &Path, identifier: &str) -> UpdatePackageCheck {
         let Some(url) = CFURL::from_path(app, true) else {
-            return UpdatePackageCheck::Rejected(format!("路径无法转换：{}", app.display()));
+            return UpdatePackageCheck::Rejected("应用路径无法转换".into());
         };
         let requirement = match SecRequirement::from_str(&code_requirement(identifier)) {
             Ok(r) => r,
@@ -160,7 +219,7 @@ mod imp {
     /// 包里 App 的 `CFBundleShortVersionString`。
     fn bundle_version(app: &Path) -> Result<String, String> {
         let info = plist::Value::from_file(app.join("Contents/Info.plist"))
-            .map_err(|e| format!("读不到包里的 Info.plist：{e}"))?;
+            .map_err(|_| "读不到包里的 Info.plist".to_owned())?;
         info.as_dictionary()
             .and_then(|d| d.get("CFBundleShortVersionString"))
             .and_then(|v| v.as_string())
@@ -170,15 +229,14 @@ mod imp {
 
     /// 系统自带的 bsdtar 解包：拒绝绝对路径与 `..`（不带 `-P` 时的默认行为）。
     ///
-    /// stdin 在单独线程里写：主线程等 tar 退出并收 stderr。同一线程先写完 stdin 再读
-    /// stderr，tar 的 stderr 一旦写满管道缓冲就会两边互等。
+    /// stdin 在单独线程里写，主线程等待 tar。stderr 可能含打包路径，只保留退出状态。
     fn unpack(bytes: &[u8], dir: &Path) -> Result<(), String> {
         let mut child = Command::new("/usr/bin/tar")
             .args(["-xzf", "-", "-C"])
             .arg(dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("启动 tar 失败：{e}"))?;
         let mut stdin = child.stdin.take().ok_or("tar 没有 stdin")?;
@@ -191,10 +249,7 @@ mod imp {
             .join()
             .map_err(|_| "写入 tar 的线程崩溃".to_string())?;
         if !out.status.success() {
-            return Err(format!(
-                "解包失败：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            return Err(format!("解包失败：{}", out.status));
         }
         write.map_err(|e| format!("写入 tar 失败：{e}"))?;
         Ok(())
@@ -208,7 +263,10 @@ mod imp {
             .collect();
         match entries.as_slice() {
             [one] if one.extension().is_some_and(|x| x == "app") && one.is_dir() => Ok(one.clone()),
-            _ => Err(format!("更新包应恰好含一个 .app，实际：{entries:?}")),
+            _ => Err(format!(
+                "更新包应恰好含一个 .app，实际条目数：{}",
+                entries.len()
+            )),
         }
     }
 }

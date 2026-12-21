@@ -32,7 +32,6 @@ const APP_COMMANDS: &[&str] = &[
     "service_state",
     "wizard_state",
     "platform_ux",
-    "update_failure_key",
     "power_hint",
     "open_power_settings",
     "disable_auto_sleep",
@@ -65,6 +64,7 @@ const APP_COMMANDS: &[&str] = &[
     "notify_system",
     "set_tray_locale",
     "set_library_alert",
+    "update_check",
     "update_download",
     "update_install",
 ];

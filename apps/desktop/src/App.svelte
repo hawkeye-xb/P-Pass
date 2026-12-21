@@ -24,11 +24,10 @@
     confirm as confirmDialog,
     message as messageDialog,
   } from "@tauri-apps/plugin-dialog";
-  import { check as checkUpdate } from "@tauri-apps/plugin-updater";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { openLibraryDir } from "./lib/openLibrary.js";
   import { runUpdate } from "./lib/updateFlow.js";
-  import { UPDATE_CHECK_TIMEOUT_MS, verifiedUpdate } from "./lib/updateCommands.js";
+  import { checkUpdate, verifiedUpdate } from "./lib/updateCommands.js";
   import {
     RELEASES_URL,
     updateFailureBodyKey,
@@ -1077,8 +1076,8 @@
       await invoke("relaunch_shell");
     } catch (e) {
       updatePhase = "installed";
-      flashMessage(t("ui.update_relaunch_failed"), "warning");
-      console.warn("[updater] relaunch_shell failed:", e);
+      updateError = errMessage(e, "ui.update_relaunch_failed");
+      flashMessage(updateError.text, "warning");
     }
   }
 
@@ -1110,12 +1109,12 @@
     updatePhase = "checking";
     let update;
     try {
-      update = await checkUpdate({ timeout: UPDATE_CHECK_TIMEOUT_MS });
+      update = await checkUpdate();
     } catch (e) {
       // 检查失败单独置 failed，不伪装成 up-to-date。
       console.warn("[updater] check failed:", e);
       updatePhase = "failed";
-      updateError = errMessage(e, "ui.update_failed");
+      updateError = errMessage(e, "ui.err_update_check_failed");
       return;
     }
     if (!update) {
@@ -1151,16 +1150,9 @@
       updatePhase = "installed";
       await relaunchShellNow();
     } catch (e) {
-      const msg = String(e);
-      console.warn("[updater] update failed:", e);
       updatePhase = "failed";
-      updateError = errMessage("ui.update_failed");
-      let key = "ui.update_failed";
-      try {
-        key = await invoke("update_failure_key", { message: msg });
-      } catch (_) {}
-      updateError = errMessage(key, "ui.update_failed");
-      flashError(key, "ui.update_failed");
+      updateError = errMessage(e, "ui.update_failed");
+      flashError(e, "ui.update_failed");
     }
   }
 
@@ -2242,6 +2234,7 @@
                   <span>{t("ui.update_installing")}</span>
                 {:else if updatePhase === "installed" || updatePhase === "relaunching"}
                   <span>{t("ui.update_installed_state")}</span>
+                  {#if updateError}<span role="alert" class="text-act">{updateError.text}</span>{/if}
                 {:else if updatePhase === "failed"}
                   <span role="alert" class="text-act">{updateError?.text}{#if updateError}<span class="mt-[2px] block text-[12px]">{errCodeLine(updateError)}</span>{/if}</span>
                   <Button variant="secondary" class="ml-[10px]" onclick={() => checkForUpdate(true)}>

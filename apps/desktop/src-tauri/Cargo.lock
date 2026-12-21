@@ -2482,6 +2482,7 @@ dependencies = [
  "platform",
  "qrcode",
  "rfd",
+ "semver",
  "serde",
  "serde_json",
  "tauri",

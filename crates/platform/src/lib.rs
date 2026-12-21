@@ -1803,6 +1803,15 @@ pub trait HostingAdapter: Send + Sync {
         None
     }
 
+    /// 请求运行磁盘上的新壳。返回错误时旧壳仍在，可提示用户手动退出并打开。
+    fn launch_updated_shell(
+        &self,
+        exec: &Path,
+        args: &[std::ffi::OsString],
+    ) -> std::io::Result<()> {
+        command(exec).args(args).spawn().map(|_| ())
+    }
+
     // ── #667 / #732：常驻 daemon 必须始终归服务管理器托管 ───────────────
     //
     // 2026-10-08 取证（#667 评论）：更新后在跑的内核是旧壳一次性 spawn 的，

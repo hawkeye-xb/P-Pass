@@ -7,7 +7,6 @@ site|crates/transport/src/iroh_impl.rs|配对与同步的 P2P 传输：iroh Endp
 site|apps/desktop/src-tauri/src/update_install.rs|桌面更新：tauri-plugin-updater 拉清单与安装包（用户可见、可跳过）
 site|apps/desktop/src-tauri/src/lib.rs|桌面更新：注册 tauri-plugin-updater 插件
 site|apps/desktop/src-tauri/tauri.conf.json|桌面更新清单端点（下方两个 host）
-site|apps/desktop/src/App.svelte|桌面前端发起更新检查（@tauri-apps/plugin-updater）
 site|apps/android/app/src/main/java/com/hawkeyexb/ppass/update/UpdateChecker.kt|Android 更新：HttpURLConnection 拉清单与 APK
 site|apps/android/app/src/main/AndroidManifest.xml|Android INTERNET 权限：P2P 传输与更新检查所需
 #
