@@ -26,7 +26,7 @@ macOS 旧版进程可能继承启动会话的 `TMPDIR`。会话清理该目录�
 严格按第一性原理收窄实施范围，只做后端两件事：
 
 1. **`crates/platform/src/code_signature.rs`（macOS 发布者校验系统临时目录）**：macOS 发布者校验调用 POSIX `confstr(_CS_DARWIN_USER_TEMP_DIR)` 获取系统分配的用户临时目录，在该目录下原子创建 `0700` 私有随机子目录并在退出作用域时自动清理。系统目录不可查询或子目录不可创建时，fail-closed 明确拒绝安装。保留原有严格嵌套 codesign 与 Gatekeeper 语义校验（`CHECK_ALL_ARCHITECTURES | CHECK_NESTED_CODE | STRICT_VALIDATE`、团队 `DEVELOPER_TEAM_ID` 与 `DESKTOP_APP_ID`）以及对同一份已验签字节的防降级版本校验。Apple 安全编码指南推荐在 POSIX 层使用该接口获取用户临时目录。[Apple 安全编码指南](https://developer.apple.com/library/archive/documentation/Security/Conceptual/SecureCodingGuide/Articles/RaceConditions.html)
-2. **`apps/desktop/src-tauri/src/update_install.rs` 与现有 `apps/desktop/src-tauri/src/service_state.rs` 日志入口（失败返回点脱敏诊断日志）**：在更新检查、下载、校验、安装、重启（含现有壳重启入口 `apps/desktop/src-tauri/src/lib.rs` 中 `relaunch_shell` 的失败返回点，不改重启机制、不新增命令）的**失败返回点**，向现有本地 `desktop.log` 写入阶段、当前版本、已知目标版本（未知标 `unknown`）与脱敏底层错误。脱敏须去除私人路径、账号、凭据与 URL 敏感参数，并遵循单行与既有日志轮转上限。
+2. **`apps/desktop/src-tauri/src/update_install.rs` 与现有 `apps/desktop/src-tauri/src/service_state.rs` 日志入口（失败返回点脱敏诊断日志）**：在后端更新检查（`update_download` 内下载前的 `updater.check()` 清单复核与版本核对）、下载、校验、安装、重启（含现有壳重启入口 `apps/desktop/src-tauri/src/lib.rs` 中 `relaunch_shell` 的失败返回点，不改重启机制、不新增命令）的**失败返回点**，向现有本地 `desktop.log` 写入阶段、当前版本、已知目标版本（未知标 `unknown`）与脱敏底层错误。脱敏须去除私人路径、账号、凭据与 URL 敏感参数，并遵循单行与既有日志轮转上限。**边界说明**：前端 `apps/desktop/src/App.svelte` 直接经 updater 插件 `allow-check` 发起的初次检查失败不经过 `update_install.rs`，因方案 B 明确不改前端与 IPC/权限清单，该前端初次检查路径暂不在本后端日志覆盖范围内。
 3. **保留既有更新链与服务启停契约**：Tauri Updater 继续负责下载、minisign 验签及应用替换，所有必需校验通过后才进入替换；现有服务暂停/恢复状态机保持不变，继续遵守「用户停过服务时不得被更新流程拉起」的硬规矩。
 
 最坏情况是系统分配的用户临时目录也无法查询或创建。校验此时 fail-closed 拒绝替换，原 `.app` 保持完整，`desktop.log` 记录脱敏的校验失败阶段与原因，用户可使用同通道官方 DMG 手动覆盖恢复更新。
@@ -47,7 +47,7 @@ macOS 旧版进程可能继承启动会话的 `TMPDIR`。会话清理该目录�
 | 不变量 | 验收条件及反证 |
 | --- | --- |
 | INV-1 复现基线 | 用隔离的官方旧包（`0.13.3-test.2` 副本）尝试升到 `0.14.1-test.1`，记录首次失败阶段、脱敏底层错误和应用包替换前后的实测版本。失败未发生替换时，实测版本应保持一致，保留现用安装与用户数据。 |
-| INV-2 后端失败阶段日志与脱敏 | 分别在检查、下载、校验、安装、重启的**失败返回点**触发受控失败，核对现有 `desktop.log` 记录的阶段、当前版本、已知目标版本（未知时标 `unknown`）及脱敏底层错误。反证：去掉失败日志写入，或在错误中注入完整私人路径、账号、凭据或带敏感参数的 URL 时，若缺失阶段/版本或泄露出未脱敏敏感信息，对应测试须失败。 |
+| INV-2 后端失败阶段日志与脱敏 | 分别在后端检查（`update_download` 内 `updater.check()` 复核）、下载、校验、安装、重启的**失败返回点**触发受控失败，核对现有 `desktop.log` 记录的阶段、当前版本、已知目标版本（未知时标 `unknown`）及脱敏底层错误（并如实声明：前端 `apps/desktop/src/App.svelte` 直调 updater 插件 `allow-check` 的初次检查失败不属本后端覆盖范围）。反证：去掉失败日志写入，或在错误中注入完整私人路径、账号、凭据或带敏感参数的 URL 时，若缺失阶段/版本或泄露出未脱敏敏感信息，对应测试须失败。 |
 | INV-3 系统临时目录修复与验签 | 独立子进程以已删除目录作为 `TMPDIR`，使用真实签名包完成「修复前红（`ENOENT`）→ 修复后绿（通过 `confstr(_CS_DARWIN_USER_TEMP_DIR)` 原子创建 `0700` 私有随机子目录并在退出时自动清理，校验通过）→ 撤回修复再红（回到原 `tempfile` 默认目录再次 `ENOENT`）」对照验证。对同一份已验签字节保留原有严格嵌套 codesign 与 Gatekeeper 校验及防降级版本校验；系统目录不可查询/不可创建、签名不符或旧包版本时，必须 fail-closed 拒绝安装且原 bundle 完整。撤掉校验失败阻断或目录权限/清理校验时，回归测试须失败。 |
 | INV-4 受影响版本、手动恢复与服务启停保护 | 用提交和发布包证据核实最早受影响版本及旧版自更新触发条件，并在隔离环境验证同通道官方 DMG 手动覆盖恢复路径（核对前后版本、原有配置与用户数据）。验证既有服务启停保护不被破坏：更新或重启失败时不得吞掉失败日志，且用户原先停用的服务必须保持停用（不改动现有服务暂停/恢复状态机）。把失败日志吞掉或让更新流程拉起已停服务时，回归测试须失败。 |
 
