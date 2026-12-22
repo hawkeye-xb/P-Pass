@@ -1,6 +1,6 @@
 # 本地提交拦截（本机安全链 + 核心禁区黑名单）
 
-`git commit` 那一刻先经转发器执行本机私有安全钩子（`~/.git-allowed-identities` 身份白名单、个人/公司隔离钩子、`gitleaks` 密钥扫描），再由仓库 git hook 校验**核心禁区黑名单与独立 worktree 保护**（自 #1953 起，单卡普通业务与配套单测文件路径白名单已移除）。`git push` 时再判卡分支与最新 `origin/main` 是否有冲突。只靠 git 自身，不依赖任何 agent 外壳的 hook 机制。
+`git commit` 那一刻先经转发器执行本机私有安全钩子（`~/.git-allowed-identities` 身份白名单、个人/公司隔离钩子、`gitleaks` 密钥扫描），再由仓库 git hook 校验**核心禁区黑名单、独立 worktree 保护与公开仓保密拦截（INV-1）**（自 #1953 起，单卡普通业务与配套单测文件路径白名单已移除）。`git push` 时再判卡分支与最新 `origin/main` 是否有冲突，并对卡分支执行**连续推送 2 次熔断（INV-4）**。只靠 git 自身，不依赖任何 agent 外壳的 hook 机制。
 
 ## 判什么
 
@@ -11,7 +11,8 @@
 | 其它分支名、detached HEAD | 拒绝 |
 
 1. **核心禁区黑名单**：暂存改动用 `tools/ci-paths.sh core` 判定，规则优先读取不可变基线 `origin/main:.github/core-paths.txt`（离线时回退 `HEAD` 规则），和 CI 的 acceptance gate 与独立评审用的是同一套。命中核心、而 issue 没有 `core` 标签时拒绝。这时按 AGENTS.md 红线 6，只写复现、根因和两个修法。
-2. **普通业务与单测文件放开**：不再强制校验 issue 正文里的单卡文件范围白名单，执行会话可自由修改相关普通业务代码与配套单测，消除因漏填关联单测导致的卡壳与衍生碎卡。
+2. **公开仓保密拦截（INV-1）**：仅扫描暂存区新增行（路径前缀为 `apps/`、`crates/`、`assets/i18n/`、`docs/decisions/`，`batch/*` 同样生效；删除旧行不拦，合并 `origin/main` 时与 `MERGE_HEAD` 相同的文件不拦）。命中真实货币价格字面量（如 `$9.99`、`¥18`、`￥68`、`USD 9.99`、`68 RMB`、`$5/mo` 等；排除环境变量、`$`/`$0`/`$1` 占位与 Swift 闭包 `$0.1`/`$1.0`、`\$9.99` 转义、`$0 monthly fees` 等）或明确私仓运营词（`../private/`、`定价策略`、`竞品分析` 等）时直接拒绝提交；离线也能拦截。价格一律动态读取系统 `displayPrice`，商业与运营文档只写进 `../private`。
+3. **普通业务与单测文件放开**：不再强制校验 issue 正文里的单卡文件范围白名单，执行会话可自由修改相关普通业务代码与配套单测，消除因漏填关联单测导致的卡壳与衍生碎卡。
 
 暂存列表按 `--no-renames` 取，改名时旧路径和新路径都要判。空提交不判。
 
@@ -30,10 +31,10 @@
 - 本机专属安全层（`~/.git-allowed-identities`、个人/公司隔离钩子、`gitleaks`、`.claude/settings.local.json`）永远只留在本机并经 `dispatch.sh` 优先执行；远端守身份白名单、基线核心禁区、正式单测反假考卷检查与全量 diff `review/agent`。
 - 无人模式（`just done --unattended` 或 `--rebase`）在推送前若检测到 `origin/main` 前进，会自动执行 `git rebase origin/main` 并重跑门禁与基线反证（使用 `--force-with-lease` 安全更新已推过的卡分支）；发生行冲突时立即 `git rebase --abort` 零残留退出（`SUSPENDED_CONFLICT`）；连续 2 轮未过门禁触发 `SUSPENDED_CIRCUIT_BREAK` 熔断跳过。
 
-**推送（pre-push）**：推送卡分支前，hook 会现取一次远端的 `main`。卡分支与它有冲突时拒绝
-（`git merge-tree --write-tree` 判），并提示 `git rebase origin/main`；只是落后、没有冲突，只提示落后几个提交，照推。
-理由：合入门禁在 PR 上的 CI，测的是合并后的结果；main 保护不要求分支跟上最新（strict=false），按「落后」拒推只拖节奏。
-本机 git 太旧判不了冲突时只提示，冲突看 PR 页面。`just done` 推送前用同一口径。
+**推送（pre-push）**：推送卡分支前，hook 会依次执行两项检查：
+- **冲突拦截（#1423）**：现取一次远端的 `main`。卡分支与它有冲突时拒绝（`git merge-tree --write-tree` 判），并提示 `git rebase origin/main`；只是落后、没有冲突，只提示落后几个提交，照推。理由：合入门禁在 PR 上的 CI，测的是合并后的结果；main 保护不要求分支跟上最新（strict=false），按「落后」拒推只拖节奏。本机 git 太旧判不了冲突时只提示，冲突看 PR 页面。`just done` 推送前用同一口径。
+- **连续推送 2 次熔断（INV-4）**：对卡分支在本地记录 `git config --local branch.<branch>.ppassPushCount`，仅在整批 ref **实际放行推送**时递增；删除远端分支、冲突拒推、或任一 ref 被拒时不计次。达到上限（默认 `PPASS_MAX_PUSHES=2`，须为正整数）后第 3 次推送直接拒绝，并提示先回 Owner 复盘根因或重拆任务卡。获准重新计数用 `PPASS_PUSH_RESET=1 git push ...`；紧急逃生用 `PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON='<原因>' git push ...`（不递增计数）。
+
 `batch/*` 不管。
 查不到 issue 时一律拒绝，包括没装 `gh`、没登录、离线、issue 不存在这几种情况。
 

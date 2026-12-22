@@ -41,24 +41,46 @@
 #         MaterialTheme.typography，iOS 走 PPFont；主题/token 定义文件豁免。
 #   M.5 — 移动端次级页不得手搓返回顶栏（#1990-4）：用了返回图标就必须用平台
 #         原生顶栏（Android TopAppBar / iOS .toolbar）；全屏媒体预览浮层豁免。
-#   G1/G5 是「存量不增」的锁：现有越界登记在 tools/arch-allowlist.txt，
+#   T.1 — 测试代码禁新增 0.0.0.0 / Ipv4Addr::UNSPECIFIED 等通配地址监听
+#         （#2445 INV-2，防 macOS 防火墙连环弹窗）；存量登记在 arch-allowlist.txt。
+#   T.2 — 测试代码禁新增纯 bounds.height > 0 / frame.height > 0 等空壳 UI 断言
+#         （#2445 INV-3）；存量登记在 arch-allowlist.txt。
+#   T.3 — iOS Swift 测试禁无锁 CheckedContinuation 或混用 Task.yield()
+#         （#2445 INV-3）；零存量，零容忍。
+#   T.4 — 测试代码禁新增固定 sleep 门闩（#2445 INV-3）；存量登记在 arch-allowlist.txt。
+#   G1/G5/T.1/T.2/T.4 是「存量不增」的锁：现有越界登记在 tools/arch-allowlist.txt，
 #   登记数必须与命中数精确相等，且登记相对基线分支只许降、不许升。
 #   迁移卡做完后该文件清零。自测：tools/test-arch-check.sh。
 #
 # 环境变量（给自测与「只报告」模式用，CI 不设置）：
 #   ARCH_ROOT           被检查的仓库根（默认脚本所在仓库）
 #   ARCH_ALLOWLIST      白名单路径（默认 $ARCH_ROOT/tools/arch-allowlist.txt）
-#   ARCH_REPORT_ONLY=1  G1/G5 只打印全部命中，不比对白名单、不判红
+#   ARCH_REPORT_ONLY=1  G1/G5/T.1/T.2/T.4 只打印全部命中，不比对白名单、不判红
 #   ARCH_BASE_REF       白名单「只降不升」的基线 git ref（默认 origin/main）
 #   ARCH_RATCHET_SKIP=1 显式跳过基线比对（push 到 main：PR 阶段已比过）
 #   ARCH_G3_MODE        G3 的模式：report（只列命中）/ enforce（命中即红）；
 #                       不设时取下方 G3_DEFAULT_MODE
 set -euo pipefail
 
+RATCHET_RULES="G1 G5 T.1 T.2 T.4"
+
 FAIL=0
 ROOT="${ARCH_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 ALLOWLIST="${ARCH_ALLOWLIST:-$ROOT/tools/arch-allowlist.txt}"
 REPORT_ONLY="${ARCH_REPORT_ONLY:-0}"
+
+TMP_FILES=()
+new_tmp() {
+  local t
+  t="$(mktemp)"
+  TMP_FILES+=("$t")
+  printf '%s\n' "$t"
+}
+cleanup_tmp() {
+  local t
+  for t in ${TMP_FILES[@]+"${TMP_FILES[@]}"}; do rm -f "$t"; done
+}
+trap cleanup_tmp EXIT
 
 # ── B.1: iroh isolation ─────────────────────────────
 
@@ -204,8 +226,95 @@ list_files() {
     expr+=(-name "$n")
   done
   [ ${#dirs[@]} -eq 0 ] && return 0
-  find "${dirs[@]}" \( -name target -o -name node_modules -o -name dist -o -name .svelte-kit \) -prune -o \
+  find "${dirs[@]}" \( -name target -o -name node_modules -o -name dist -o -name .svelte-kit -o -name build -o -name .gradle -o -name .build -o -name DerivedData -o -name Pods \) -prune -o \
     -type f \( "${expr[@]}" \) -print0
+}
+
+TEST_PATH_PERL='m{(?:^|/)(?:tests|test|androidTest|__tests__|[^/]*Tests|[^/]*UITests)/} || m{(?:_test\.rs|(?:Test|Tests)\.(?:kt|java|swift)|\.(?:test|spec)\.(?:js|mjs|ts))$}'
+
+# 缓存独立测试文件清单与非测试 .rs 清单，避免 T.1..T.4 重复 find + perl（大幅加速 test-arch-check.sh）。
+CACHE_TEST_FILES=""
+CACHE_NON_TEST_RS=""
+ensure_test_file_caches() {
+  [ -n "$CACHE_TEST_FILES" ] && return 0
+  CACHE_TEST_FILES="$(new_tmp)"
+  CACHE_NON_TEST_RS="$(new_tmp)"
+  list_files "$ROOT/crates" "$ROOT/apps" -- '*.rs' '*.kt' '*.java' '*.swift' '*.js' '*.mjs' '*.ts' \
+    | ROOT_ARG="$ROOT" TEST_PERL="$TEST_PATH_PERL" TF_OUT="$CACHE_TEST_FILES" RS_OUT="$CACHE_NON_TEST_RS" perl -0e '
+        my $root = $ENV{ROOT_ARG};
+        my $test_re = qr{(?:^|/)(?:tests|test|androidTest|__tests__|[^/]*Tests|[^/]*UITests)/|(?:_test\.rs|(?:Test|Tests)\.(?:kt|java|swift)|\.(?:test|spec)\.(?:js|mjs|ts))$};
+        open(my $tf, ">", $ENV{TF_OUT}) or die $!;
+        open(my $rf, ">", $ENV{RS_OUT}) or die $!;
+        local $/ = "\0";
+        while (my $f = <STDIN>) {
+          chomp $f;
+          next unless length $f;
+          (my $rel = $f) =~ s{^\Q$root\E/}{};
+          if ($rel =~ $test_re) {
+            print $tf "$f\0";
+          } elsif ($rel =~ /\.rs$/) {
+            print $rf "$f\0";
+          }
+        }
+        close $tf; close $rf;
+      '
+}
+
+# scan_test_code <perl_re> <include_cfg_test:0|1> <ext_filter_re> <rule_tag>
+# 剥离块注释与行注释（保留换行符），按行去重输出 `<rule_tag>\t<rel>\t<ln>`。
+scan_test_code() {
+  local re="$1" inc_cfg="$2" ext_re="$3" rule_tag="$4"
+  ensure_test_file_caches
+  if [ -s "$CACHE_TEST_FILES" ]; then
+    local list
+    list="$(new_tmp)"
+    EXT_RE="$ext_re" perl -0ne '
+      my $f = $_; chomp $f;
+      print "$f\0" if $f =~ /\.(?:$ENV{EXT_RE})\z/;
+    ' <"$CACHE_TEST_FILES" >"$list"
+    if [ -s "$list" ]; then
+      xargs -0 perl -0777 -e '
+        my ($re, $root, $tag) = splice(@ARGV, 0, 3);
+        my $qr = qr/$re/m;
+        for my $f (@ARGV) {
+          open(my $fh, "<", $f) or next;
+          local $/; my $t = <$fh>; close $fh;
+          $t =~ s{/\*.*?\*/}{ my $s = $&; $s =~ s/[^\n]/ /g; $s }gse;
+          $t =~ s{^[ \t]*(?://|/\*|\*(?:\s|\z))[^\n]*}{}mg;
+          my %seen;
+          while ($t =~ /$qr/g) {
+            my $ln = (substr($t, 0, $-[0]) =~ tr/\n//) + 1;
+            next if $seen{$ln}++;
+            (my $rel = $f) =~ s{^\Q$root\E/}{};
+            print "$tag\t$rel\t$ln\n";
+          }
+        }
+      ' "$re" "$ROOT" "$rule_tag" <"$list"
+    fi
+  fi
+  if [ "$inc_cfg" = "1" ] && [ -s "$CACHE_NON_TEST_RS" ]; then
+    xargs -0 perl -0777 -e '
+      my ($re, $root, $tag) = splice(@ARGV, 0, 3);
+      my $qr = qr/$re/m;
+      for my $f (@ARGV) {
+        open(my $fh, "<", $f) or next;
+        local $/; my $orig = <$fh>; close $fh;
+        next unless $orig =~ m{^[ \t]*\#\[cfg\(test\)\](?:\s*\#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{}m;
+        my $start = $-[0];
+        my $off = (substr($orig, 0, $start) =~ tr/\n//);
+        my $t = substr($orig, $start);
+        $t =~ s{/\*.*?\*/}{ my $s = $&; $s =~ s/[^\n]/ /g; $s }gse;
+        $t =~ s{^[ \t]*(?://|/\*|\*(?:\s|\z))[^\n]*}{}mg;
+        my %seen;
+        while ($t =~ /$qr/g) {
+          my $ln = $off + (substr($t, 0, $-[0]) =~ tr/\n//) + 1;
+          next if $seen{$ln}++;
+          (my $rel = $f) =~ s{^\Q$root\E/}{};
+          print "$tag\t$rel\t$ln\n";
+        }
+      }
+    ' "$re" "$ROOT" "$rule_tag" <"$CACHE_NON_TEST_RS"
+  fi
 }
 
 # ── B.2 扩展：硬编码平台路径（#402）────────────────────
@@ -396,8 +505,7 @@ G1_RE='@tauri-apps/plugin-os|navigator\.(?:platform|userAgent|userAgentData)\b|p
 G5_RS_RE='std::os::(?:unix|windows|linux|macos|android)\b|env::consts::(?:OS|FAMILY)|Command::new\(\s*"(?:launchctl|schtasks|powershell(?:\.exe)?|osascript|systemctl|xdg-open|taskkill|reg(?:\.exe)?|explorer(?:\.exe)?|pmset|open)"\s*,?\s*\)'
 G5_TOML_RE='^[ \t]*(?:windows(?:-sys)?|winapi|winreg|objc2?(?:-[\w-]+)?|cocoa|core-foundation(?:-sys)?|nix)[ \t]*[=.]'
 
-HITS=$(mktemp)
-trap 'rm -f "$HITS"' EXIT
+G1_HITS="$(new_tmp)"
 {
   list_files "$ROOT/apps/desktop/src" -- '*.js' '*.mjs' '*.ts' '*.svelte' \
     | tr '\0' '\n' | { grep -vE '\.test\.(js|ts)$|/testSetup\.js$' || true; } | tr '\n' '\0' \
@@ -411,12 +519,16 @@ trap 'rm -f "$HITS"' EXIT
       | tr '\0' '\n' | { grep -v '/crates/platform/' || true; } | tr '\n' '\0' \
       | scan_files "$G5_TOML_RE" 1 ''
   } | awk -F'\t' '{print "G5\t" $1 "\t" $2}'
-} | sort -t"$(printf '\t')" -k1,1 -k2,2 -k3,3n >"$HITS"
+} | sort -t"$(printf '\t')" -k1,1 -k2,2 -k3,3n >"$G1_HITS"
 
 # 把白名单规范化为 TSV：段 \t 文件 \t 规则 \t 计数 \t 理由。出错时输出 ERR 行。
 normalize_allow() { # <白名单文件>
-  awk -F'|' '
+  awk -F'|' -v valid_rules="$RATCHET_RULES" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    BEGIN {
+      n = split(valid_rules, vr, /[ \t]+/)
+      for (i = 1; i <= n; i++) if (vr[i] != "") known[vr[i]] = 1
+    }
     /^[ \t]*(#|$)/ { next }
     /^\[ratchet\][ \t]*$/    { sect = "ratchet"; next }
     /^\[permanent\][ \t]*$/  { sect = "permanent"; next }
@@ -432,117 +544,93 @@ normalize_allow() { # <白名单文件>
         c = "-"; reason = trim($3)
       }
       if (f == "" || r == "" || reason == "") { print "ERR\t第 " NR " 行有空字段"; next }
+      if (!(r in known)) { print "ERR\t第 " NR " 行未知规则：" r "（允许：" valid_rules "）"; next }
       print sect "\t" f "\t" r "\t" c "\t" reason
     }' "$1"
 }
 
-if [ "$REPORT_ONLY" = "1" ]; then
-  # 只报告：打印全部命中 + 一份可直接粘进白名单的计数草稿，不判红。
-  echo "   ℹ️  ARCH_REPORT_ONLY=1：只列出命中，不比对白名单"
-  if [ -s "$HITS" ]; then
-    awk -F'\t' '{print "   " $1 "  " $2 ":" $3}' "$HITS"
-    echo "   —— 按 文件+规则 汇总（白名单草稿）——"
-    awk -F'\t' '{k = $2 " | " $1; n[k]++} END {for (k in n) print "   " k " | " n[k]}' "$HITS" | sort
+check_allowlist_slice() { # <rule_re> <hits_file> <label> <hint>
+  local rule_re="$1" hits_file="$2" label="$3" hint="$4"
+  local slice_allow gate_out gate_rc n_ratchet n_perm
+  slice_allow="$(new_tmp)"
+  gate_out="$(new_tmp)"
+  awk -F'\t' -v re="$rule_re" '$1 != "ERR" && $3 ~ re' "$ALLOW_N" >"$slice_allow"
+  awk -F'\t' '
+    FILENAME == ARGV[1] {
+      key = $2 SUBSEP $3
+      if (key in sect) next
+      sect[key] = $1; cnt[key] = $4; file[key] = $2; rule[key] = $3; next
+    }
+    {
+      key = $2 SUBSEP $1
+      actual[key]++
+      lines[key] = lines[key] " " $3
+    }
+    END {
+      for (key in actual) {
+        if (!(key in sect)) {
+          split(key, p, SUBSEP)
+          print "❌ " p[2] " VIOLATION（未登记的新越界）：" p[1] " 行" lines[key]
+          bad = 1
+        } else if (sect[key] == "ratchet" && actual[key] > cnt[key]) {
+          split(key, p, SUBSEP)
+          printf "❌ %s VIOLATION（新增越界）：%s 登记 %d 处，实际 %d 处，行%s\n", p[2], p[1], cnt[key], actual[key], lines[key]
+          bad = 1
+        } else if (sect[key] == "ratchet" && actual[key] < cnt[key]) {
+          split(key, p, SUBSEP)
+          printf "❌ %s 白名单过期：%s 登记 %d 处，实际只剩 %d 处——把计数改小（或在清零时删条目）\n", p[2], p[1], cnt[key], actual[key]
+          bad = 1
+        }
+      }
+      for (key in sect) if (!(key in actual)) {
+        printf "❌ %s 白名单过期：%s 已无命中（%s 段）——删掉这条\n", rule[key], file[key], sect[key]
+        bad = 1
+      }
+      exit bad
+    }' "$slice_allow" "$hits_file" >"$gate_out" && gate_rc=0 || gate_rc=$?
+  if [ "$gate_rc" -ne 0 ]; then
+    cat "$gate_out"
+    [ -n "$hint" ] && echo "   $hint"
+    FAIL=1
   else
-    echo "   （无命中）"
+    n_ratchet=$(awk -F'\t' '$1=="ratchet"{s+=$4} END{print s+0}' "$slice_allow")
+    n_perm=$(awk -F'\t' '$1=="permanent"{n++} END{print n+0}' "$slice_allow")
+    if [ "$n_ratchet" -eq 0 ] && [ "$n_perm" -eq 0 ]; then
+      echo "   ✅ ${label}: clean"
+    else
+      echo "   ✅ ${label}: 无新增越界（白名单存量 ${n_ratchet} 处，永久例外 ${n_perm} 条）"
+    fi
   fi
-else
-  GATE_OUT=$(mktemp)
-  ALLOW_N=$(mktemp)
-  trap 'rm -f "$HITS" "$GATE_OUT" "$ALLOW_N"' EXIT
+}
+
+ALLOW_READY=0
+ALLOW_N="$(new_tmp)"
+if [ "$REPORT_ONLY" != "1" ]; then
   if [ ! -f "$ALLOWLIST" ]; then
     echo "❌ G1/G5: 找不到白名单 ${ALLOWLIST#"$ROOT"/}（门禁不能在没有账本的情况下放行）"
     FAIL=1
   else
     normalize_allow "$ALLOWLIST" >"$ALLOW_N"
-    # 命中 vs 白名单。
-    awk -F'\t' '
-      FILENAME == ARGV[1] {
-        if ($1 == "ERR") { print "❌ G1/G5 白名单格式错误：" $2; bad = 1; next }
-        key = $2 SUBSEP $3
-        if (key in sect) { print "❌ G1/G5 白名单重复条目：" $2 " | " $3; bad = 1; next }
-        sect[key] = $1; cnt[key] = $4; file[key] = $2; rule[key] = $3; next
-      }
+    ALLOW_META_OUT="$(new_tmp)"
+    if awk -F'\t' '
+      $1 == "ERR" { print "❌ 白名单格式错误：" $2; bad = 1; next }
       {
-        key = $2 SUBSEP $1
-        actual[key]++
-        lines[key] = lines[key] " " $3
+        key = $2 SUBSEP $3
+        if (key in seen) { print "❌ 白名单重复条目：" $2 " | " $3; bad = 1 }
+        seen[key] = 1
       }
-      END {
-        for (key in actual) {
-          if (!(key in sect)) {
-            split(key, p, SUBSEP)
-            print "❌ " p[2] " VIOLATION（未登记的新越界）：" p[1] " 行" lines[key]
-            bad = 1
-          } else if (sect[key] == "ratchet" && actual[key] > cnt[key]) {
-            split(key, p, SUBSEP)
-            printf "❌ %s VIOLATION（新增越界）：%s 登记 %d 处，实际 %d 处，行%s\n", p[2], p[1], cnt[key], actual[key], lines[key]
-            bad = 1
-          } else if (sect[key] == "ratchet" && actual[key] < cnt[key]) {
-            split(key, p, SUBSEP)
-            printf "❌ %s 白名单过期：%s 登记 %d 处，实际只剩 %d 处——把计数改小（或在清零时删条目）\n", p[2], p[1], cnt[key], actual[key]
-            bad = 1
-          }
-        }
-        for (key in sect) if (!(key in actual)) {
-          printf "❌ %s 白名单过期：%s 已无命中（%s 段）——删掉这条\n", rule[key], file[key], sect[key]
-          bad = 1
-        }
-        exit bad
-      }' "$ALLOW_N" "$HITS" >"$GATE_OUT" && GATE_RC=0 || GATE_RC=$?
-    if [ "$GATE_RC" -ne 0 ]; then
-      cat "$GATE_OUT"
+      END { exit bad }' "$ALLOW_N" >"$ALLOW_META_OUT"; then
+      :
+    else
+      cat "$ALLOW_META_OUT"
       FAIL=1
-    else
-      N_RATCHET=$(awk -F'\t' '$1=="ratchet"{s+=$4} END{print s+0}' "$ALLOW_N")
-      N_PERM=$(awk -F'\t' '$1=="permanent"{n++} END{print n+0}' "$ALLOW_N")
-      echo "   ✅ G1/G5: 无新增越界（白名单存量 ${N_RATCHET} 处，永久例外 ${N_PERM} 条）"
     fi
-
-    # ratchet：白名单相对基线分支只许降、不许升。
-    # 为什么要有基线：光「命中数 == 登记数」挡不住「顺手把白名单也一起加了」。
-    # 把 PR 里的白名单和基线分支上的那份比，条目/计数变大、出现新的永久例外
-    # 都报红——要放宽只能先在 issue 里拍板、改本脚本，不能悄悄改账本。
-    ALLOW_REL="${ALLOWLIST#"$ROOT"/}"
-    if [ "${ARCH_RATCHET_SKIP:-0}" = "1" ]; then
-      echo "   ℹ️  ratchet: ARCH_RATCHET_SKIP=1，跳过基线比对"
-    else
-      BASE_REF="${ARCH_BASE_REF:-origin/main}"
-      if BASE_TXT=$(git -C "$ROOT" show "$BASE_REF:$ALLOW_REL" 2>/dev/null); then
-        BASE_N=$(mktemp)
-        printf '%s\n' "$BASE_TXT" >"$BASE_N.raw"
-        normalize_allow "$BASE_N.raw" >"$BASE_N"
-        if awk -F'\t' -v base="$BASE_REF" '
-          FILENAME == ARGV[1] { if ($1 != "ERR") { bs[$2 SUBSEP $3] = $1; bc[$2 SUBSEP $3] = $4 } next }
-          $1 == "ERR" { next }
-          {
-            key = $2 SUBSEP $3
-            if ($1 == "ratchet") {
-              old = (key in bs && bs[key] == "ratchet") ? bc[key] : 0
-              if ($4 + 0 > old + 0) { printf "❌ ratchet: %s | %s 计数 %d → %d（相对 %s 变大）\n", $2, $3, old, $4, base; bad = 1 }
-            } else if (!(key in bs) || bs[key] != "permanent") {
-              printf "❌ ratchet: 新增永久例外 %s | %s（需要 issue 拍板，不能直接加）\n", $2, $3; bad = 1
-            }
-          }
-          END { exit bad }' "$BASE_N" "$ALLOW_N" >"$GATE_OUT"; then
-          echo "   ✅ ratchet: 白名单相对 $BASE_REF 没有增加"
-        else
-          cat "$GATE_OUT"
-          echo "❌ ratchet: 白名单只能缩不能增（条目、计数、永久例外都不许比 $BASE_REF 多）"
-          FAIL=1
-        fi
-        rm -f "$BASE_N" "$BASE_N.raw"
-      elif git -C "$ROOT" rev-parse --verify -q "$BASE_REF" >/dev/null 2>&1; then
-        echo "   ℹ️  ratchet: $BASE_REF 上还没有 ${ALLOW_REL}（本卡首次引入），跳过基线比对"
-      elif [ -n "${CI:-}" ]; then
-        echo "❌ ratchet: CI 里取不到基线 ${BASE_REF}——拿不到基线就无法证明「只降不升」，按失败处理"
-        echo "   （push 到 main 的场景请显式设 ARCH_RATCHET_SKIP=1；PR 请先 git fetch 基线分支）"
-        FAIL=1
-      else
-        echo "   ⚠️  ratchet: 本地没有基线 ${BASE_REF}，已跳过（CI 会比对）。git fetch origin main 后重跑可本地验证"
-      fi
-    fi
+    ALLOW_READY=1
   fi
+fi
+
+if [ "$REPORT_ONLY" != "1" ] && [ "$ALLOW_READY" = "1" ]; then
+  check_allowlist_slice '^(G1|G5)$' "$G1_HITS" "G1/G5" ""
 fi
 
 # ── G4：壳不写 config.toml（#1045）─────────────────
@@ -959,6 +1047,206 @@ else
   { printf '%s\n' "$M5_ANDROID_HITS"; printf '%s\n' "$M5_IOS_HITS"; } | sed '/^$/d' \
     | awk -F'\t' '{print "❌ M.5 VIOLATION（手搓返回顶栏，改用平台原生顶栏）：" $1 " 行 " $2}'
   FAIL=1
+fi
+
+# ── T.1: 测试代码禁新增通配地址监听（#2445 INV-2）────────
+echo "==> T.1: test code must not add wildcard bind addresses (0.0.0.0 / UNSPECIFIED / [::]:port)"
+T1_RE='0\.0\.0\.0|\bIpv4Addr::UNSPECIFIED\b|\bIpv6Addr::UNSPECIFIED\b|\bIpv4Addr::new\s*\(\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\)|\b(?:SocketAddr(?:V4)?|Ipv4Addr)::from\s*\(\s*\(?\s*\[\s*0\s*,\s*0\s*,\s*0\s*,\s*0\s*\]|\bINADDR_ANY\b|\[::\]\s*:\s*[0-9]+'
+T1_HITS="$(new_tmp)"
+scan_test_code "$T1_RE" 1 'rs|kt|java|swift|js|mjs|ts' 'T.1' | sort -t"$(printf '\t')" -k1,1 -k2,2 -k3,3n >"$T1_HITS"
+if [ "$REPORT_ONLY" != "1" ] && [ "$ALLOW_READY" = "1" ]; then
+  check_allowlist_slice '^T\.1$' "$T1_HITS" "T.1" "测试监听请改用 127.0.0.1:0 / Ipv4Addr::LOCALHOST / [::1]:0，防止 macOS 防火墙连环弹窗。"
+fi
+
+# ── T.2: 空壳 UI 尺寸断言拦截（#2445 INV-3）────────────────
+echo "==> T.2: test code must not add empty UI bounds/frame > 0 assertions"
+T2_RE='\b(?:bounds|frame)(?:\.size)?\.(?:height|width)\s*>\s*0(?:\.0+)?(?![0-9.])|(?:XCTAssertGreaterThan|XCTAssertNotEqual|assertThat|expect)\s*\([^;{}\n]*\b(?:bounds|frame|getBoundingClientRect\s*\(\s*\))(?:\.size)?\.(?:height|width)\b[^;{}\n]*(?:,\s*0(?:\.0+)?(?![0-9.])|\.toBeGreaterThan\s*\(\s*0(?:\.0+)?\s*\)|\.isGreaterThan\s*\(\s*0(?:\.0+)?\s*\))'
+T2_HITS="$(new_tmp)"
+scan_test_code "$T2_RE" 0 'swift|kt|java|js|mjs|ts|rs' 'T.2' | sort -t"$(printf '\t')" -k1,1 -k2,2 -k3,3n >"$T2_HITS"
+if [ "$REPORT_ONLY" != "1" ] && [ "$ALLOW_READY" = "1" ]; then
+  check_allowlist_slice '^T\.2$' "$T2_HITS" "T.2" "UI 测试应断言真实文案、元素或最小尺寸/状态变化，禁止纯 bounds/frame > 0 空壳断言。"
+fi
+
+# ── T.3: iOS 无锁 CheckedContinuation / Task.yield() 脆测拦截（#2445 INV-3）──
+echo "==> T.3: iOS Swift tests must guard CheckedContinuation with lock/actor and avoid Task.yield()"
+T3_HITS=""
+if [ -d "$ROOT/apps/ios" ]; then
+  ensure_test_file_caches
+  T3_LIST="$(new_tmp)"
+  if [ -s "$CACHE_TEST_FILES" ]; then
+    ROOT_ARG="$ROOT" perl -0ne '
+      my $f = $_; chomp $f;
+      print "$f\0" if $f =~ m{^\Q$ENV{ROOT_ARG}\E/apps/ios/.*\.swift\z};
+    ' <"$CACHE_TEST_FILES" >"$T3_LIST"
+  fi
+  if [ -s "$T3_LIST" ]; then
+    T3_HITS=$(xargs -0 perl -0777 -e '
+      my $root = shift;
+      for my $f (@ARGV) {
+        open(my $fh, "<", $f) or next;
+        local $/; my $t = <$fh>; close $fh;
+        $t =~ s{/\*.*?\*/}{ my $s = $&; $s =~ s/[^\n]/ /g; $s }gse;
+        $t =~ s{^[ \t]*(?://|/\*|\*(?:\s|\z))[^\n]*}{}mg;
+        next unless $t =~ /\b(?:(?:Checked|Unsafe)Continuation|with(?:Checked|Unsafe)(?:Throwing)?Continuation)\b/;
+        my $ln = (substr($t, 0, $-[0]) =~ tr/\n//) + 1;
+        (my $rel = $f) =~ s{^\Q$root\E/}{};
+        if ($t =~ /\bTask\.yield\s*\(/) {
+          print "$rel\t$ln\t混用 CheckedContinuation 与 Task.yield()\n";
+        } elsif ($t !~ /\b(?:NSLock|OSAllocatedUnfairLock|os_unfair_lock|NSRecursiveLock|Locked\s*<|actor\s+\w+|DispatchQueue|DispatchSemaphore)\b/) {
+          print "$rel\t$ln\tCheckedContinuation 缺少显式锁或 actor 同步保护\n";
+        }
+      }
+    ' "$ROOT" <"$T3_LIST" | sort -t"$(printf '\t')" -k1,1 -k2,2n || true)
+  fi
+fi
+if [ -z "$T3_HITS" ]; then
+  echo "   ✅ T.3: clean"
+else
+  printf '%s\n' "$T3_HITS" | awk -F'\t' '{print "❌ T.3 VIOLATION（无锁 CheckedContinuation / Task.yield() 脆测反模式）：" $1 " 行 " $2 " — " $3}'
+  FAIL=1
+fi
+
+# ── T.4: 测试固定 sleep 门闩拦截（#2445 INV-3）────────────
+echo "==> T.4: test code must not add fixed sleep synchronization"
+T4_HITS="$(new_tmp)"
+ensure_test_file_caches
+{
+  if [ -s "$CACHE_TEST_FILES" ]; then
+    xargs -0 perl -0777 -e '
+      my $root = shift;
+      my %re_by_ext = (
+        rs    => qr/\b(?:(?:std::)?thread::sleep|tokio::time::sleep)\s*\(/m,
+        kt    => qr/\b(?:Thread\.sleep|SystemClock\.sleep|delay)\s*\(/m,
+        java  => qr/\b(?:Thread\.sleep|SystemClock\.sleep|delay)\s*\(/m,
+        swift => qr/\b(?:Task\.sleep|Thread\.sleep|usleep)\s*\(/m,
+        js    => qr/\bsetTimeout\s*\(/m,
+        mjs   => qr/\bsetTimeout\s*\(/m,
+        ts    => qr/\bsetTimeout\s*\(/m,
+      );
+      for my $f (@ARGV) {
+        next unless $f =~ /\.([a-z]+)\z/;
+        my $qr = $re_by_ext{$1} or next;
+        open(my $fh, "<", $f) or next;
+        local $/; my $t = <$fh>; close $fh;
+        $t =~ s{/\*.*?\*/}{ my $s = $&; $s =~ s/[^\n]/ /g; $s }gse;
+        $t =~ s{^[ \t]*(?://|/\*|\*(?:\s|\z))[^\n]*}{}mg;
+        my %seen;
+        while ($t =~ /$qr/g) {
+          my $ln = (substr($t, 0, $-[0]) =~ tr/\n//) + 1;
+          next if $seen{$ln}++;
+          (my $rel = $f) =~ s{^\Q$root\E/}{};
+          print "T.4\t$rel\t$ln\n";
+        }
+      }
+    ' "$ROOT" <"$CACHE_TEST_FILES"
+  fi
+  if [ -s "$CACHE_NON_TEST_RS" ]; then
+    xargs -0 perl -0777 -e '
+      my $root = shift;
+      my $qr = qr/\b(?:(?:std::)?thread::sleep|tokio::time::sleep)\s*\(/m;
+      for my $f (@ARGV) {
+        open(my $fh, "<", $f) or next;
+        local $/; my $orig = <$fh>; close $fh;
+        next unless $orig =~ m{^[ \t]*\#\[cfg\(test\)\](?:\s*\#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{}m;
+        my $start = $-[0];
+        my $off = (substr($orig, 0, $start) =~ tr/\n//);
+        my $t = substr($orig, $start);
+        $t =~ s{/\*.*?\*/}{ my $s = $&; $s =~ s/[^\n]/ /g; $s }gse;
+        $t =~ s{^[ \t]*(?://|/\*|\*(?:\s|\z))[^\n]*}{}mg;
+        my %seen;
+        while ($t =~ /$qr/g) {
+          my $ln = $off + (substr($t, 0, $-[0]) =~ tr/\n//) + 1;
+          next if $seen{$ln}++;
+          (my $rel = $f) =~ s{^\Q$root\E/}{};
+          print "T.4\t$rel\t$ln\n";
+        }
+      }
+    ' "$ROOT" <"$CACHE_NON_TEST_RS"
+  fi
+} | sort -t"$(printf '\t')" -k1,1 -k2,2 -k3,3n >"$T4_HITS"
+if [ "$REPORT_ONLY" != "1" ] && [ "$ALLOW_READY" = "1" ]; then
+  check_allowlist_slice '^T\.4$' "$T4_HITS" "T.4" "新增并发测试请改用确定性栅栏/通道/actor 门闩或带超时条件轮询，不要新增固定 sleep。"
+fi
+
+# ── 统一白名单报告与 ratchet 基线比对（G1/G5/T.1/T.2/T.4）──
+if [ "$REPORT_ONLY" = "1" ]; then
+  ALL_HITS="$(new_tmp)"
+  cat "$G1_HITS" "$T1_HITS" "$T2_HITS" "$T4_HITS" | sort -t"$(printf '\t')" -k1,1 -k2,2 -k3,3n >"$ALL_HITS"
+  echo "==> ARCH_REPORT_ONLY=1（G1/G5/T.1/T.2/T.4 命中汇总，不判红）"
+  if [ -s "$ALL_HITS" ]; then
+    awk -F'\t' '{print "   " $1 "  " $2 ":" $3}' "$ALL_HITS"
+    echo "   —— 按 文件+规则 汇总（白名单草稿）——"
+    awk -F'\t' '{k = $2 " | " $1; n[k]++} END {for (k in n) print "   " k " | " n[k]}' "$ALL_HITS" | sort
+  else
+    echo "   （无命中）"
+  fi
+elif [ "$ALLOW_READY" = "1" ]; then
+  # ratchet：白名单相对基线分支只许降、不许升。
+  # 若基线上的 tools/arch-check.sh 尚未声明某条规则（本 PR 首次引入），允许为该规则建初始存量账本；
+  # 若基线没有 tools/arch-check.sh（例如最小临时测试仓），按所有规则均已启用处理（fail-closed）。
+  ALLOW_REL="${ALLOWLIST#"$ROOT"/}"
+  if [ "${ARCH_RATCHET_SKIP:-0}" = "1" ]; then
+    echo "   ℹ️  ratchet: ARCH_RATCHET_SKIP=1，跳过基线比对"
+  else
+    BASE_REF="${ARCH_BASE_REF:-origin/main}"
+    if BASE_TXT=$(git -C "$ROOT" show "$BASE_REF:$ALLOW_REL" 2>/dev/null); then
+      BASE_N="$(new_tmp)"
+      BASE_RAW="$(new_tmp)"
+      GATE_OUT="$(new_tmp)"
+      printf '%s\n' "$BASE_TXT" >"$BASE_RAW"
+      normalize_allow "$BASE_RAW" >"$BASE_N"
+      BASE_RULES="$RATCHET_RULES"
+      if BASE_SCRIPT=$(git -C "$ROOT" show "$BASE_REF:tools/arch-check.sh" 2>/dev/null); then
+        parsed_rules="$(printf '%s\n' "$BASE_SCRIPT" | sed -n 's/^RATCHET_RULES="\([^"]*\)"/\1/p' | head -n 1)"
+        if [ -n "$parsed_rules" ]; then
+          BASE_RULES="$parsed_rules"
+        else
+          BASE_RULES="G1 G5"
+        fi
+      fi
+      if awk -F'\t' -v base="$BASE_REF" -v base_rules="$BASE_RULES" '
+        BEGIN {
+          n = split(base_rules, br, /[ \t]+/)
+          for (i = 1; i <= n; i++) if (br[i] != "") known_base[br[i]] = 1
+        }
+        FILENAME == ARGV[1] { if ($1 != "ERR") { bs[$2 SUBSEP $3] = $1; bc[$2 SUBSEP $3] = $4 } next }
+        $1 == "ERR" { next }
+        {
+          key = $2 SUBSEP $3
+          if ($1 == "ratchet") {
+            if (!($3 in known_base)) {
+              init_rules[$3] = 1
+              next
+            }
+            old = (key in bs && bs[key] == "ratchet") ? bc[key] : 0
+            if ($4 + 0 > old + 0) { printf "❌ ratchet: %s | %s 计数 %d → %d（相对 %s 变大）\n", $2, $3, old, $4, base; bad = 1 }
+          } else if (!(key in bs) || bs[key] != "permanent") {
+            printf "❌ ratchet: 新增永久例外 %s | %s（需要 issue 拍板，不能直接加）\n", $2, $3; bad = 1
+          }
+        }
+        END {
+          for (r in init_rules) {
+            printf "   ℹ️  ratchet: 规则 %s 相对 %s 首次引入，建立初始存量基线（合入后只降不升）\n", r, base
+          }
+          exit bad
+        }' "$BASE_N" "$ALLOW_N" >"$GATE_OUT"; then
+        [ -s "$GATE_OUT" ] && cat "$GATE_OUT"
+        echo "   ✅ ratchet: 白名单相对 ${BASE_REF} 没有增加"
+      else
+        cat "$GATE_OUT"
+        echo "❌ ratchet: 白名单只能缩不能增（条目、计数、永久例外都不许比 ${BASE_REF} 多）"
+        FAIL=1
+      fi
+    elif git -C "$ROOT" rev-parse --verify -q "$BASE_REF" >/dev/null 2>&1; then
+      echo "   ℹ️  ratchet: ${BASE_REF} 上还没有 ${ALLOW_REL}（本卡首次引入），跳过基线比对"
+    elif [ -n "${CI:-}" ]; then
+      echo "❌ ratchet: CI 里取不到基线 ${BASE_REF}——拿不到基线就无法证明「只降不升」，按失败处理"
+      echo "   （push 到 main 的场景请显式设 ARCH_RATCHET_SKIP=1；PR 请先 git fetch 基线分支）"
+      FAIL=1
+    else
+      echo "   ⚠️  ratchet: 本地没有基线 ${BASE_REF}，已跳过（CI 会比对）。git fetch origin main 后重跑可本地验证"
+    fi
+  fi
 fi
 
 # ── Result ──────────────────────────────────────────
