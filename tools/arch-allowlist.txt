@@ -1,4 +1,4 @@
-# 架构门禁 G1 / G5 的存量白名单（#1040，里程碑 #9「桌面架构收口」）。
+# 架构门禁 G1 / G5 / T.1 / T.2 / T.4 的存量白名单（#1040 里程碑 #9；#2445 INV-2/3 扩编）。
 #
 # 规则：只许缩、不许增。tools/arch-check.sh 逐项校验——
 #   · 命中数必须与登记的计数精确相等：多了 = 新增越界（红）；少了 = 登记已
@@ -12,10 +12,114 @@
 #   新增永久例外同样要 issue 拍板。#998 安装位置闸门、#999 防睡眠的平台差异目前
 #   落在 crates/platform 与 daemon 的 adapter 调用里，不触发 G1/G5，所以暂无条目。）
 #
-# 规则含义见 tools/arch-check.sh 的 G1/G5 段。
+# 规则含义见 tools/arch-check.sh 的 G1/G5 与 T.1/T.2/T.4 段。
 # 生成方式：ARCH_REPORT_ONLY=1 bash tools/arch-check.sh
 
 [ratchet]
 crates/transport/src/provider.rs | G5 | 1 | 测试里 use std::os::unix::fs::MetadataExt（测试辅助，待挪进 platform test-support 或改跨平台写法）
+apps/desktop/src-tauri/src/ipc.rs | T.1 | 2 | 存量配置/诊断文本字面量 0.0.0.0（#2445 INV-2 基线，非实际监听，只降不升）
+crates/daemon/src/config.rs | T.1 | 14 | 存量配置/诊断文本字面量 0.0.0.0（#2445 INV-2 基线，非实际监听，只降不升）
+crates/daemon/src/diag_bundle.rs | T.1 | 7 | 存量配置/诊断文本字面量 0.0.0.0（#2445 INV-2 基线，非实际监听，只降不升）
+crates/daemon/src/library_location.rs | T.1 | 1 | 存量配置/诊断文本字面量 0.0.0.0（#2445 INV-2 基线，非实际监听，只降不升）
+crates/daemon/tests/config_cli.rs | T.1 | 1 | 存量配置/诊断文本字面量 0.0.0.0（#2445 INV-2 基线，非实际监听，只降不升）
+crates/daemon/tests/diag_cli.rs | T.1 | 1 | 存量配置/诊断文本字面量 0.0.0.0（#2445 INV-2 基线，非实际监听，只降不升）
+apps/ios/PPassTests/AboutScreenTests.swift | T.2 | 2 | 存量 UI 尺寸 > 0 断言（#2445 INV-3 基线，待迁移或合并内容断言，只降不升）
+apps/ios/PPassTests/ReviewPromptTests.swift | T.2 | 2 | 存量 UI 尺寸 > 0 断言（#2445 INV-3 基线，待迁移或合并内容断言，只降不升）
+apps/android/app/src/androidTest/java/com/hawkeyexb/ppass/C1124CtrlSmokeTest.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/androidTest/java/com/hawkeyexb/ppass/ui/accessibility/A11ySemantics.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/androidTest/java/com/hawkeyexb/ppass/ui/accessibility/HomeScreenSemanticsTest.kt | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/androidTest/java/com/hawkeyexb/ppass/ui/accessibility/NativeControlsScreensTest.kt | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/backup/OriginalAssetCoordinatorTest.kt | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/backup/flow/ARCH13DeliveryPortTest.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/backup/flow/ARCH14StatusRefreshTest.kt | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/backup/flow/C413DeliveryPortTest.kt | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/backup/flow/C413EngineTest.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/backup/flow/FlowTestKit.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/transport/NET28BindTimeoutTest.kt | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/transport/PairingRejectionCleanupTest.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/android/app/src/test/java/com/hawkeyexb/ppass/ui/OriginalViewerProjectionAndDecodeTest.kt | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/desktop/src-tauri/src/daemon_api.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/desktop/src/frozenPrototypeBoot.test.js | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/desktop/src/lib/thumbLoader.test.js | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/desktop/src/serviceUpReload.test.js | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/desktop/src/wizardWindowsStep3Copy.test.js | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/AlbumsAndBatchStateTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/EntitlementBuyoutIntegrationTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/FolderImporterTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/LiveMediaScopeTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/LivePhotoAndVideoTests.swift | T.4 | 5 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/LiveTimelineOriginalTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/OfflineCacheAnd1440Tests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/OnboardingNavigationTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/PairCodeFlowTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/PairingWiringTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/PeerClosedPairingLossTests.swift | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/ProviderPeerCloseWiringTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/RejectedPairingCleanupWiringTests.swift | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/SettingsFeedbackTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/TimelineModelLiveTests.swift | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassTests/VideoOriginalGateTests.swift | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassUITests/RegressionTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/PPassUITests/UIRegress.swift | T.4 | 9 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassCore/Tests/PPassCoreTests/Flow/DeliveryPortTests.swift | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassCore/Tests/PPassCoreTests/Flow/FlowTestKit.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassCore/Tests/PPassCoreTests/Flow/ForegroundHeartbeatTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassCore/Tests/PPassCoreTests/Flow/PairingRejectionTests.swift | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassCore/Tests/PPassCoreTests/Flow/TimelineLiveTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassCore/Tests/PPassCoreTests/Scheduling/BackgroundSchedulingTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassMedia/IntegrationHost/Tests/ContentVersionIT.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/Packages/PPassMedia/Tests/PPassMediaTests/OriginalFetcherTests.swift | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+apps/ios/TransportFFITests/Tests/TransportFFITests/TransportFFITests.swift | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/src/log_guard.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/src/pairing.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/src/query.rs | T.4 | 11 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/src/relocate.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/src/residue.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/src/thumb_pregen.rs | T.4 | 10 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/album_rpc_flow.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/authz_flow.rs | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/cli_flow.rs | T.4 | 6 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/common/mod.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/dae_flow.rs | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/desk_flow.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/flow_awake.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/flow_delivery.rs | T.4 | 15 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/flow_health.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/flow_reoffer_grant.rs | T.4 | 6 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/flow_revoke.rs | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/ipc_flow.rs | T.4 | 9 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/ipc_roles.rs | T.4 | 6 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/pair_status_flow.rs | T.4 | 7 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/pairing_flow.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/pairing_ttl.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/pairing_window_pressure.rs | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/presence_flow.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/protocol_v2.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/provider_relay.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/scenarios/process_failures.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/subscribe_flow.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/daemon/tests/watch_flow.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/media-codec/src/ffmpeg.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/media-codec/tests/video_limits.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/src/isolated.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/src/unix.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/src/update_limits.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/src/windows.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/tests/fsevents_shapes.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/tests/isolated_adversarial.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/platform/tests/udp_recv_truncated.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/storage/src/db.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/storage/tests/in_memory_cancellation.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/src/blobs.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/src/iroh_impl.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/src/mobile_ffi.rs | T.4 | 7 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/src/provider.rs | T.4 | 2 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/src/video_stream.rs | T.4 | 3 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/tests/admission.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/tests/android_provider.rs | T.4 | 5 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/tests/blobs_authz.rs | T.4 | 1 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/tests/blobs_resume.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/tests/loopback.rs | T.4 | 4 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
+crates/transport/tests/media_import.rs | T.4 | 9 | 存量测试 sleep 基线（#2445 INV-3，只降不升）
 
 [permanent]

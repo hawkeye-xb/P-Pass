@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# 推送卡分支前现取一次 origin/main：与 main 有冲突才拒绝并提示 rebase；只是落后（没有冲突）只提示，照推（#1423）。
-# 理由：合入门禁在 PR 上的 CI，测的是合并后的结果；main 保护不要求分支跟上最新（strict=false），
-# 本地按「落后」拒推只拖节奏，不多保证任何东西。冲突用 git merge-tree --write-tree 判（git ≥ 2.38）；
-# git 太旧判不了时只提示，冲突留给 PR 上 GitHub 显示。batch/* 与非卡分支不管；PPASS_HOOK_BYPASS 同 pre-commit。
+# 推送卡分支前做两项检查：
+#   1. 现取一次远端 main：与 main 有冲突才拒绝并提示 rebase；只是落后（没有冲突）只提示，照推（#1423）。
+#      冲突用 git merge-tree --write-tree 判（git ≥ 2.38）；git 太旧判不了时只提示，冲突留给 PR 上 GitHub 显示。
+#   2. 连续推送熔断（INV-4）：卡分支每实际放行推送 1 次，递增 git config --local branch.<branch>.ppassPushCount。
+#      达到上限（默认 PPASS_MAX_PUSHES=2）后拒绝推送并提示回 Owner 复盘重拆；
+#      删除远端分支、冲突拒绝或多 ref 中任一 ref 被拒时不计次。
+#      重置计数：PPASS_PUSH_RESET=1 git push ...
+#      紧急逃生：PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON=<原因> git push ...（不计次）
+# batch/* 与非卡分支不管。
 # stdin：git 给的「<本地 ref> <本地 sha> <远端 ref> <远端 sha>」每行一条（转发器原样转给我们）。
 
 set -uo pipefail
@@ -16,18 +21,27 @@ deny() {
   exit 1
 }
 
+trim() { printf '%s' "$1" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'; }
+
 remote="${1:-origin}"
 if [ "${PPASS_HOOK_BYPASS:-}" = "1" ]; then
-  [ -n "$(printf '%s' "${PPASS_HOOK_BYPASS_REASON:-}" | tr -d '[:space:]')" ] ||
+  bypass_reason="$(trim "${PPASS_HOOK_BYPASS_REASON:-}")"
+  [ -n "$bypass_reason" ] ||
     deny "PPASS_HOOK_BYPASS=1 必须同时给出 PPASS_HOOK_BYPASS_REASON"
+  printf '⚠ PPASS_HOOK_BYPASS：跳过推送冲突与熔断检查（原因：%s）\n' "$bypass_reason" >&2
   exit 0
 fi
 
+max_pushes="${PPASS_MAX_PUSHES:-2}"
+[[ "$max_pushes" =~ ^[1-9][0-9]*$ ]] ||
+  deny "PPASS_MAX_PUSHES 必须是正整数（当前：${max_pushes}）"
+
 fetched=""
+PASSED_CARD_BRANCHES=()
 # 按远端目标引用认卡分支：just done 用 HEAD:refs/heads/<分支> 推送，这时本地引用是 HEAD，按本地引用认会整条跳过。
 while read -r _lref lsha rref _rsha; do
   case "$rref" in refs/heads/*) ;; *) continue ;; esac
-  case "$lsha" in 0000000000000000000000000000000000000000) continue ;; esac # 删除远端分支
+  [[ "$lsha" =~ ^0+$ ]] && continue # 删除远端分支（兼容 SHA-1 与 SHA-256 全零）
   branch="${rref#refs/heads/}"
   [[ "$branch" =~ ^(feat|fix|docs|test|ci)/[0-9]+-. ]] || continue
   if [ -z "$fetched" ]; then
@@ -45,6 +59,37 @@ while read -r _lref lsha rref _rsha; do
         "先跟上：git rebase ${remote}/main，解冲突、重跑本地验证，再推送（已推过的分支用 git push --force-with-lease）。" ;;
       *) printf '⚠ 「%s」落后 %s/main %s 个提交；本机 git 判不了冲突（merge-tree 退出码 %s），照推，冲突看 PR 页面。\n' "$branch" "$remote" "$behind" "$rc" >&2 ;;
     esac
+  fi
+
+  if [ "${PPASS_PUSH_RESET:-}" = "1" ]; then
+    count=0
+  else
+    raw_count="$(git config --local --get "branch.${branch}.ppassPushCount" 2>/dev/null || true)"
+    if [[ "$raw_count" =~ ^[0-9]+$ ]]; then
+      count="$raw_count"
+    else
+      count=0
+    fi
+  fi
+  if [ "$count" -ge "$max_pushes" ]; then
+    deny "卡分支「${branch}」已连续推送 ${count} 次（上限 ${max_pushes} 次），触发推送熔断" \
+      "请先回 Owner 复盘根因或重拆任务卡，避免原地盲推烧 CI。" \
+      "获准重新计数后执行：PPASS_PUSH_RESET=1 git push ..." \
+      "或紧急审计逃生：PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON='<原因>' git push ..."
+  fi
+  PASSED_CARD_BRANCHES+=("${branch}:${count}")
+done
+
+# 仅在整批 ref 全部通过检查后才写计数，避免多 ref 推送因后续 ref 被拒而误计次。
+for entry in ${PASSED_CARD_BRANCHES[@]+"${PASSED_CARD_BRANCHES[@]}"}; do
+  branch="${entry%:*}"
+  count="${entry##*:}"
+  next=$((count + 1))
+  git config --local "branch.${branch}.ppassPushCount" "${next}"
+  if [ "${PPASS_PUSH_RESET:-}" = "1" ]; then
+    printf 'ℹ 「%s」推送计数已重置，本次为第 %s/%s 次推送。\n' "$branch" "$next" "$max_pushes" >&2
+  else
+    printf 'ℹ 「%s」当前为第 %s/%s 次推送。\n' "$branch" "$next" "$max_pushes" >&2
   fi
 done
 exit 0

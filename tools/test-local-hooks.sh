@@ -357,6 +357,49 @@ git -C "$R" commit -s -q -m "test: batch in main worktree" 2>/dev/null && ok "  
 git -C "$R" checkout -q --detach
 # 同样改动在 worktree 里放行，见第 1 节「普通卡，只改范围内文件」。
 
+echo "==> 10b. 公开仓保密拦截（INV-1：硬编码价格字面量与私仓运营词）"
+try deny "apps/ 新增 \$9.99" fix/101-price-usd \
+  'mkdir -p apps/ios/PPass/Home; printf "let p = \"\$9.99\"\n" >apps/ios/PPass/Home/Price.swift; git add -A' "硬编码价格或私仓词"
+try deny "assets/i18n/ 新增 ¥18" fix/101-price-cny \
+  'mkdir -p assets/i18n; printf "{\"price\":\"¥18\"}\n" >assets/i18n/zh.json; git add -A' "硬编码价格或私仓词"
+try deny "assets/i18n/ 新增 ￥68" fix/101-price-cny-full \
+  'mkdir -p assets/i18n; printf "{\"price\":\"￥68\"}\n" >assets/i18n/zh.json; git add -A' "硬编码价格或私仓词"
+try deny "crates/ 新增 USD 9.99" fix/101-price-code1 \
+  'mkdir -p crates/daemon/src; printf "let s = \"USD 9.99\";\n" >crates/daemon/src/a.rs; git add -A' "硬编码价格或私仓词"
+try deny "crates/ 新增 68 RMB" fix/101-price-code2 \
+  'mkdir -p crates/daemon/src; printf "let s = \"68 RMB\";\n" >crates/daemon/src/a.rs; git add -A' "硬编码价格或私仓词"
+try deny "docs/decisions/ 新增定价策略" fix/101-priv-word \
+  'mkdir -p docs/decisions; printf "这里讨论定价策略\n" >docs/decisions/2026-12-22-test.md; git add -A' "硬编码价格或私仓词"
+try deny "docs/decisions/ 新增 ../private/ 路径" fix/101-priv-path \
+  'mkdir -p docs/decisions; printf "详见 ../private/pricing.md\n" >docs/decisions/2026-12-22-test.md; git add -A' "硬编码价格或私仓词"
+try deny "batch/* 分支新增 \$19.99 也拦" batch/2026-12-22-price \
+  'mkdir -p apps/ios/PPass/Home; printf "let p = \"\$19.99\"\n" >apps/ios/PPass/Home/Price.swift; git add -A' "硬编码价格或私仓词"
+
+try pass "  反例：环境变量/Shell/正则/Swift 闭包/\$0 monthly fees/元数据" fix/101-price-safe \
+  'mkdir -p apps/ios/PPass/Home; cat >apps/ios/PPass/Home/Safe.swift <<'\''EOF'\''
+let env = "$HOME ${PRICE} $1 $0"
+let tuple = ($0.1, $1.0)
+let escaped = "\$9.99"
+let zeroFee = "$0 monthly fees"
+let syms = ["$", "¥", "€", "£"]
+let meta = "L1 元数据"
+EOF
+git add -A'
+try pass "  反例：非扫描目录（docs/a/）写价格不误拦" fix/101-price-out \
+  'printf "example \$9.99 and 定价策略\n" >>docs/a/x.md; git add -A'
+try pass "  反例：PPASS_HOOK_BYPASS=1 带原因放行合成夹具" fix/101-price-bypass \
+  'export PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON="合成格式化夹具"; mkdir -p apps/ios/PPass/Home; printf "let p = \"\$9.99\"\n" >apps/ios/PPass/Home/Price.swift; git add -A'
+unset PPASS_HOOK_BYPASS PPASS_HOOK_BYPASS_REASON
+# 仅删除含价格的旧行、不新增价格行 → 放行。
+git checkout -q -f -B fix/101-price-del main && git clean -qfdx
+mkdir -p apps/ios/PPass/Home
+printf 'let p = "$9.99"\nlet keep = true\n' >apps/ios/PPass/Home/Price.swift
+git add -A
+PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON="造旧行" git commit -s -q -m "seed price"
+printf 'let keep = true\n' >apps/ios/PPass/Home/Price.swift
+git add -A
+commit_is pass "  反例：仅删除旧价格行而不新增 → 放行"
+
 echo "==> 11. 推送：落后 main 只提示，有冲突才拒（#1423）"
 pushed() { # pushed <期望 pass|deny> <说明> <分支> [输出必须包含的文字]
   local out rc got
@@ -409,12 +452,80 @@ pushed pass "  落后且冲突的 batch/* 不拦" batch/2026-11-02-push
 git checkout -q fix/101-push
 git fetch -q up main
 git reset -q --hard up/main
+# 第 11 节专测 #1423 冲突检查；fix/101-push 前面已成功推送 2 次，清零计数避免混入 INV-4 熔断（专测见 11b）。
+git config --local --unset branch.fix/101-push.ppassPushCount 2>/dev/null || true
 echo r >>docs/a/x.md
 git add -A
 git commit -s -q -m "test: rebased"
 pushed pass "  反证：跟上 up/main 后 → 放行" fix/101-push
 rm -f "${COMMON}/hooks/pre-push"
 git fetch -q up main:main 2>/dev/null || git update-ref refs/heads/main "$cadv"
+
+echo "==> 11b. 推送熔断（INV-4：卡分支连续推送默认上限 2 次）"
+push_count() { git config --local --get "branch.$1.ppassPushCount" 2>/dev/null || true; }
+assert_count() {
+  local br="$1" want="$2" label="$3" got
+  got="$(push_count "$br")"
+  [ "$got" = "$want" ] && ok "${label}（计数=${got:-空}）" || bad "${label} → 期望计数「${want}」，实得「${got}」"
+}
+try pass "（准备）INV-4 卡分支首提交" fix/101-cb 'echo c1 >>docs/a/x.md; git add -A'
+pushed pass "第 1 次推送放行" fix/101-cb "第 1/2 次推送"
+assert_count fix/101-cb "1" "  第 1 次放行后计数为 1"
+echo c2 >>docs/a/x.md; git add -A; git commit -s -q -m "test: cb 2"
+pushed pass "第 2 次推送放行" fix/101-cb "第 2/2 次推送"
+assert_count fix/101-cb "2" "  第 2 次放行后计数为 2"
+echo c3 >>docs/a/x.md; git add -A; git commit -s -q -m "test: cb 3"
+pushed deny "第 3 次推送触发熔断" fix/101-cb "触发推送熔断"
+printf '%s' "$LAST_OUT" >/dev/null
+out_cb3="$(git push -q -f up fix/101-cb 2>&1 || true)"
+printf '%s' "$out_cb3" | grep -qF "Owner" && ok "  熔断提示包含回 Owner 复盘" || bad "  熔断提示缺 Owner：${out_cb3}"
+assert_count fix/101-cb "2" "  第 3 次被拦后计数仍为 2"
+git push -q up --delete fix/101-cb >/dev/null 2>&1 && ok "删除远端分支放行" || bad "删除远端分支被拒"
+assert_count fix/101-cb "2" "  删除远端分支不计次也不清零"
+pushed deny "  未重置直接重推仍被熔断拦截" fix/101-cb "触发推送熔断"
+out_rst="$(PPASS_PUSH_RESET=1 git push -q -f up fix/101-cb 2>&1)" && ok "PPASS_PUSH_RESET=1 重置放行" || bad "PPASS_PUSH_RESET=1 失败：${out_rst}"
+assert_count fix/101-cb "1" "  重置放行后计数为 1"
+echo c4 >>docs/a/x.md; git add -A; git commit -s -q -m "test: cb 4"
+pushed pass "重置后第 2 次推送放行" fix/101-cb "第 2/2 次推送"
+assert_count fix/101-cb "2" "  重置后第 2 次计数为 2"
+echo c5 >>docs/a/x.md; git add -A; git commit -s -q -m "test: cb 5"
+out_head="$(git push -q -f up "HEAD:refs/heads/fix/101-cb" 2>&1)" && bad "HEAD:refs/heads/fix/101-cb 第 3 次应被熔断" ||
+  { printf '%s' "$out_head" | grep -qF "触发推送熔断" && ok "重置后第 3 次（HEAD:refs/heads/*）触发熔断" || bad "HEAD 第 3 次拒绝理由不对：${out_head}"; }
+out_bp_empty="$(PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON="  " git push -q -f up fix/101-cb 2>&1)" && bad "bypass 原因为空应拒绝" ||
+  { printf '%s' "$out_bp_empty" | grep -qF "必须同时给出" && ok "bypass 原因为空 → 拒绝" || bad "bypass 原因为空提示不对：${out_bp_empty}"; }
+out_bp_ok="$(PPASS_HOOK_BYPASS=1 PPASS_HOOK_BYPASS_REASON="Owner 批准重推 #101" git push -q -f up fix/101-cb 2>&1)" && ok "bypass 带原因 → 放行" || bad "bypass 带原因失败：${out_bp_ok}"
+assert_count fix/101-cb "2" "  bypass 放行不递增计数"
+
+# 冲突拒绝不计次
+try pass "（准备）INV-4 冲突分支" fix/101-cb-conflict 'echo base >>docs/a/x.md; git add -A'
+git fetch -q up main
+cf_base="$(git rev-parse up/main)"
+cf_blob="$(printf 'main conflict line\n' | git hash-object -w --stdin)"
+cf_tree="$(GIT_INDEX_FILE="${TMP}/idx" git read-tree "$cf_base" &&
+  GIT_INDEX_FILE="${TMP}/idx" git update-index --add --cacheinfo "100644,${cf_blob},docs/a/x.md" &&
+  GIT_INDEX_FILE="${TMP}/idx" git write-tree)"
+cf_adv="$(git commit-tree -p "$cf_base" -m "cf main" "$cf_tree")"
+git push -q up "${cf_adv}:refs/heads/main"
+pushed deny "冲突拒绝的推送" fix/101-cb-conflict "有冲突"
+assert_count fix/101-cb-conflict "" "  冲突拒推不写 ppassPushCount"
+git push -q -f up "${cadv}:refs/heads/main"
+
+# batch/* 不受熔断限制且不计次
+git checkout -q -f -B batch/2026-12-22-cb main
+for i in 1 2 3; do
+  echo "b${i}" >>docs/a/x.md; git add -A; git commit -s -q -m "batch ${i}"
+  pushed pass "batch/* 第 ${i} 次推送放行" batch/2026-12-22-cb
+done
+assert_count batch/2026-12-22-cb "" "  batch/* 不计 ppassPushCount"
+
+# 自定义 PPASS_MAX_PUSHES 与非法值
+try pass "（准备）INV-4 自定义上限分支" fix/101-cb-max 'echo m1 >>docs/a/x.md; git add -A'
+out_badmax="$(PPASS_MAX_PUSHES=0 git push -q -f up fix/101-cb-max 2>&1)" && bad "PPASS_MAX_PUSHES=0 应拒绝" ||
+  { printf '%s' "$out_badmax" | grep -qF "正整数" && ok "PPASS_MAX_PUSHES=0 → 拒绝" || bad "PPASS_MAX_PUSHES=0 提示不对：${out_badmax}"; }
+out_m1="$(PPASS_MAX_PUSHES=1 git push -q -f up fix/101-cb-max 2>&1)" && ok "PPASS_MAX_PUSHES=1 第 1 次放行" || bad "PPASS_MAX_PUSHES=1 第 1 次失败：${out_m1}"
+echo m2 >>docs/a/x.md; git add -A; git commit -s -q -m "m2"
+out_m2="$(PPASS_MAX_PUSHES=1 git push -q -f up fix/101-cb-max 2>&1)" && bad "PPASS_MAX_PUSHES=1 第 2 次应拒绝" ||
+  { printf '%s' "$out_m2" | grep -qF "触发推送熔断" && ok "PPASS_MAX_PUSHES=1 第 2 次触发熔断" || bad "PPASS_MAX_PUSHES=1 第 2 次提示不对：${out_m2}"; }
 
 echo "==> 12. 安装自检"
 git checkout -q -f main

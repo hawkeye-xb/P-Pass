@@ -729,6 +729,172 @@ expect_green "M.5 iOS .toolbar + chevron.left" "$(sample "$M4_IOS_FILE" "$M5_IOS
 expect_green "M.5 iOS 没有返回图标" "$(sample "$M4_IOS_FILE" 'struct Detail: View { var body: some View { Text("hi") } }')"
 expect_green "M.5 iOS 全屏查看器 MediaViewer.swift 豁免" "$(sample apps/ios/PPass/Photos/MediaViewer.swift "$M5_IOS_HAND")"
 
+# ── T.1: 测试代码禁新增通配地址监听（#2445 INV-2）────────
+echo "== T.1 正样例（测试代码监听通配地址，必须报红）"
+expect_red "T.1 Rust tests/ 绑定 0.0.0.0:0" "$(sample crates/core/tests/net.rs 'fn t() { let _ = std::net::TcpListener::bind("0.0.0.0:0"); }')" "T.1 VIOLATION"
+expect_red "T.1 Rust tests/ Ipv4Addr::UNSPECIFIED" "$(sample crates/core/tests/net.rs 'fn t() { let a = std::net::Ipv4Addr::UNSPECIFIED; }')" "T.1 VIOLATION"
+expect_red "T.1 Rust tests/ Ipv6Addr::UNSPECIFIED" "$(sample crates/core/tests/net.rs 'fn t() { let a = std::net::Ipv6Addr::UNSPECIFIED; }')" "T.1 VIOLATION"
+expect_red "T.1 Rust tests/ Ipv4Addr::new(0, 0, 0, 0)" "$(sample crates/core/tests/net.rs 'fn t() { let a = Ipv4Addr::new(0, 0, 0, 0); }')" "T.1 VIOLATION"
+expect_red "T.1 Rust tests/ SocketAddr::from(([0, 0, 0, 0], 0))" "$(sample crates/core/tests/net.rs 'fn t() { let a = SocketAddr::from(([0, 0, 0, 0], 0)); }')" "T.1 VIOLATION"
+expect_red "T.1 Rust tests/ [::]:0" "$(sample crates/core/tests/net.rs 'fn t() { let _ = "[::]:0"; }')" "T.1 VIOLATION"
+expect_red "T.1 Rust #[cfg(test)] mod tests 内 0.0.0.0" "$(sample crates/core/src/net.rs 'pub fn prod() {}
+#[cfg(test)]
+mod tests {
+    fn t() { let _ = "0.0.0.0:0"; }
+}')" "T.1 VIOLATION"
+expect_red "T.1 Rust #[cfg(test)] pub(crate) mod tests 内 UNSPECIFIED" "$(sample crates/core/src/net.rs 'pub fn prod() {}
+#[cfg(test)]
+pub(crate) mod tests {
+    fn t() { let _ = Ipv4Addr::UNSPECIFIED; }
+}')" "T.1 VIOLATION"
+expect_red "T.1 Kotlin 测试 0.0.0.0" "$(sample apps/android/app/src/test/java/com/example/NetTest.kt 'val addr = "0.0.0.0"')" "T.1 VIOLATION"
+expect_red "T.1 Swift 测试 INADDR_ANY" "$(sample apps/ios/PPassTests/NetTests.swift 'let a = INADDR_ANY')" "T.1 VIOLATION"
+expect_red "T.1 JS 测试 0.0.0.0" "$(sample apps/desktop/src/net.test.js 'const host = "0.0.0.0";')" "T.1 VIOLATION"
+
+echo "== T.1 反样例（必须不报）"
+expect_green "T.1 测试监听回环 127.0.0.1 / LOCALHOST / [::1]:0" "$(sample crates/core/tests/net.rs 'fn t() { let _ = "127.0.0.1:0"; let _ = Ipv4Addr::LOCALHOST; let _ = "[::1]:0"; }')"
+expect_green "T.1 测试注释里提 0.0.0.0 与 UNSPECIFIED" "$(sample crates/core/tests/net.rs '// 不要监听 0.0.0.0 或 Ipv4Addr::UNSPECIFIED
+/* [::]:0 同样禁止 */
+fn t() {}')"
+expect_green "T.1 生产代码常量 0.0.0.0:41145 不归 T.1 管" "$(sample crates/core/src/net.rs 'pub const DESKTOP_BIND_ADDR: &str = "0.0.0.0:41145";')"
+expect_green "T.1 测试字节/像素数组 [0, 0, 0, 0] 不误报" "$(sample crates/core/tests/img.rs 'let px = image::Rgba([0, 0, 0, 0]); let b = vec![0, 0, 0, 0];')"
+
+# ── T.2: 空壳 UI 尺寸断言拦截（#2445 INV-3）────────────────
+echo "== T.2 正样例（空壳 bounds/frame > 0 断言，必须报红）"
+expect_red "T.2 Swift view.bounds.height > 0" "$(sample apps/ios/PPassTests/UiTests.swift 'XCTAssertTrue(view.bounds.height > 0)')" "T.2 VIOLATION"
+expect_red "T.2 Swift vc.view.frame.height > 0.0" "$(sample apps/ios/PPassTests/UiTests.swift 'XCTAssertTrue(vc.view.frame.height > 0.0)')" "T.2 VIOLATION"
+expect_red "T.2 Swift XCTAssertGreaterThan(card.frame.height, 0)" "$(sample apps/ios/PPassTests/UiTests.swift 'XCTAssertGreaterThan(card.frame.height, 0)')" "T.2 VIOLATION"
+expect_red "T.2 Kotlin assertTrue(node.bounds.height > 0)" "$(sample apps/android/app/src/androidTest/java/com/example/UiTest.kt 'assertTrue(node.bounds.height > 0)')" "T.2 VIOLATION"
+expect_red "T.2 JS expect(el.getBoundingClientRect().height).toBeGreaterThan(0)" "$(sample apps/desktop/src/ui.test.js 'expect(el.getBoundingClientRect().height).toBeGreaterThan(0);')" "T.2 VIOLATION"
+
+echo "== T.2 反样例（必须不报）"
+expect_green "T.2 Swift 真实文案断言" "$(sample apps/ios/PPassTests/UiTests.swift 'XCTAssertTrue(texts.contains("Backup complete"))')"
+expect_green "T.2 Swift 可见性过滤 bounds.height > 0.5" "$(sample apps/ios/PPassTests/UiTests.swift 'guard view.bounds.height > 0.5 else { return false }')"
+expect_green "T.2 Swift 最小高度断言 > 80" "$(sample apps/ios/PPassTests/UiTests.swift 'XCTAssertGreaterThan(cell.frame.height, 80)')"
+expect_green "T.2 生产视图文件 bounds.height > 0 不扫" "$(sample apps/ios/PPass/Photos/MediaViewer.swift 'if imageView.bounds.height > 0 {}')"
+
+# ── T.3: iOS 无锁 CheckedContinuation / Task.yield() 脆测拦截（#2445 INV-3）──
+echo "== T.3 正样例（无锁或混用 Task.yield()，必须报红）"
+expect_red "T.3 CheckedContinuation + Task.yield()（即使有 NSLock）" "$(sample apps/ios/PPassTests/RaceTests.swift 'final class G {
+    let lock = NSLock()
+    func wait() async {
+        await withCheckedContinuation { c in c.resume() }
+        await Task.yield()
+    }
+}')" "T.3 VIOLATION"
+expect_red "T.3 无锁 CheckedContinuation（仅 @MainActor）" "$(sample apps/ios/PPassTests/RaceTests.swift '@MainActor
+final class RaceTests {
+    var cont: CheckedContinuation<Void, Never>?
+    func wait() async {
+        await withCheckedContinuation { c in self.cont = c }
+    }
+}')" "T.3 VIOLATION"
+
+echo "== T.3 反样例（必须不报）"
+expect_green "T.3 actor + withCheckedThrowingContinuation" "$(sample apps/ios/PPassTests/GateTests.swift 'private actor DeterministicGate {
+    private var waiters: [CheckedContinuation<Void, Error>] = []
+    func wait() async throws {
+        try await withCheckedThrowingContinuation { c in waiters.append(c) }
+    }
+}')"
+expect_green "T.3 NSLock + CheckedContinuation（注释提 Task.yield 不误报）" "$(sample apps/ios/PPassTests/GateTests.swift '// 不使用 Task.yield() 猜时序
+final class G {
+    private let lock = NSLock()
+    private var cont: CheckedContinuation<Void, Never>?
+}')"
+expect_green "T.3 Locked<CheckedContinuation> 封装" "$(sample apps/ios/PPassTests/GateTests.swift 'let release = Locked<CheckedContinuation<Void, Never>?>(nil)
+await withCheckedContinuation { c in release.set(c) }')"
+expect_green "T.3 仅调用 Task.yield() 无 CheckedContinuation" "$(sample apps/ios/PPassTests/YieldOnlyTests.swift 'func settle() async { await Task.yield() }')"
+
+# ── T.4: 测试固定 sleep 门闩拦截（#2445 INV-3）────────────
+echo "== T.4 正样例（测试固定 sleep，必须报红）"
+expect_red "T.4 Rust tests/ std::thread::sleep" "$(sample crates/core/tests/a.rs 'fn t() { std::thread::sleep(std::time::Duration::from_millis(10)); }')" "T.4 VIOLATION"
+expect_red "T.4 Rust tests/ tokio::time::sleep" "$(sample crates/core/tests/a.rs 'async fn t() { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }')" "T.4 VIOLATION"
+expect_red "T.4 Rust #[cfg(test)] mod tests thread::sleep" "$(sample crates/core/src/a.rs 'pub fn prod() {}
+#[cfg(test)]
+mod tests {
+    fn t() { thread::sleep(std::time::Duration::from_millis(5)); }
+}')" "T.4 VIOLATION"
+expect_red "T.4 Swift Task.sleep" "$(sample apps/ios/PPassTests/ATests.swift 'func t() async { try? await Task.sleep(nanoseconds: 1_000) }')" "T.4 VIOLATION"
+expect_red "T.4 Swift Thread.sleep" "$(sample apps/ios/PPassTests/ATests.swift 'func t() { Thread.sleep(forTimeInterval: 0.1) }')" "T.4 VIOLATION"
+expect_red "T.4 Swift usleep" "$(sample apps/ios/PPassTests/ATests.swift 'func t() { usleep(1000) }')" "T.4 VIOLATION"
+expect_red "T.4 Kotlin Thread.sleep" "$(sample apps/android/app/src/androidTest/java/com/example/ATest.kt 'fun t() { Thread.sleep(200) }')" "T.4 VIOLATION"
+expect_red "T.4 Kotlin delay" "$(sample apps/android/app/src/test/java/com/example/ATest.kt 'suspend fun t() { delay(100) }')" "T.4 VIOLATION"
+expect_red "T.4 Desktop JS setTimeout" "$(sample apps/desktop/src/a.test.js 'await new Promise((r) => setTimeout(r, 50));')" "T.4 VIOLATION"
+
+echo "== T.4 反样例（必须不报）"
+expect_green "T.4 生产代码 sleep/setTimeout 不归 T.4 管" "$(sample crates/core/src/a.rs 'pub async fn prod() { tokio::time::sleep(std::time::Duration::from_secs(1)).await; }')"
+expect_green "T.4 Swift 生产代码 Task.sleep 不扫" "$(sample apps/ios/PPass/Home/A.swift 'func f() async { try? await Task.sleep(nanoseconds: 1_000) }')"
+expect_green "T.4 JS 生产代码 setTimeout 不扫" "$(sample apps/desktop/src/a.js 'setTimeout(() => {}, 50);')"
+expect_green "T.4 测试注释里提 sleep" "$(sample crates/core/tests/a.rs '// 不要用 std::thread::sleep(10)
+fn t() {}')"
+
+echo "== T.4 白名单与 ratchet（含首次引入新规则仍守旧规则 G1）"
+T4F=crates/core/tests/a.rs
+T4_ONE='fn t() { std::thread::sleep(std::time::Duration::from_millis(10)); }'
+T4_TWO='fn t() { std::thread::sleep(std::time::Duration::from_millis(10));
+std::thread::sleep(std::time::Duration::from_millis(20)); }'
+expect_green "T.4 白名单精确登记 1 处 → 通过" "$(mk_allow_root "$T4F" "$T4_ONE" "[ratchet]
+$T4F | T.4 | 1 | 存量基线
+[permanent]")"
+expect_red "T.4 白名单登记 1 处实际 2 处 → 报新增" "$(mk_allow_root "$T4F" "$T4_TWO" "[ratchet]
+$T4F | T.4 | 1 | 存量基线
+[permanent]")" "新增越界"
+expect_red "T.4 存量已删但未缩表（0 < 1）→ 报过期" "$(mk_allow_root "$T4F" 'fn t() {}' "[ratchet]
+$T4F | T.4 | 1 | 存量基线
+[permanent]")" "已无命中"
+expect_red "T.4 未知规则名被拒绝" "$(mk_allow_root "$T4F" "$T4_ONE" "[ratchet]
+$T4F | Z.9 | 1 | 瞎填
+[permanent]")" "未知规则"
+
+R="$(sample "$T4F" "$T4_TWO")"
+(
+  cd "$R" || exit 1
+  git init --template= -q . && git config user.email t@t && git config user.name t
+  printf '[ratchet]\n%s | T.4 | 1 | base\n[permanent]\n' "$T4F" >tools/arch-allowlist.txt
+  git add -A && git -c core.hooksPath=/dev/null commit -qm base
+  printf '[ratchet]\n%s | T.4 | 2 | sneak\n[permanent]\n' "$T4F" >tools/arch-allowlist.txt
+)
+if run_ratchet "$R"; then
+  bad "T.4 ratchet 计数 1→2 → 报红（应报红，实际通过）"
+elif printf '%s' "$OUT" | grep -qF "变大"; then
+  ok "T.4 ratchet 计数 1→2 → 报红"
+else
+  bad "T.4 ratchet 计数 1→2（红了但没有 '变大'）"
+  echo "$OUT" | sed 's/^/       /'
+fi
+
+R="$(sample "$T4F" "$T4_ONE")"
+(
+  cd "$R" || exit 1
+  git init --template= -q . && git config user.email t@t && git config user.name t
+  printf '[ratchet]\n%s | T.4 | 2 | base\n[permanent]\n' "$T4F" >tools/arch-allowlist.txt
+  git add -A && git -c core.hooksPath=/dev/null commit -qm base
+  printf '[ratchet]\n%s | T.4 | 1 | shrunk\n[permanent]\n' "$T4F" >tools/arch-allowlist.txt
+)
+if run_ratchet "$R"; then ok "T.4 ratchet 缩表 2→1 → 通过"; else bad "T.4 ratchet 缩表应通过"; echo "$OUT" | sed 's/^/       /'; fi
+
+# 基线 arch-check.sh 只有 G1 G5（不含 T.4）：允许本 PR 给 T.4 首次建账，但仍拒绝偷偷新增 G1。
+R="$(sample "$T4F" "$T4_ONE")"
+mkdir -p "$R/apps/desktop/src-tauri/src"
+printf '%s\n' "$SRC_ONE" >"$R/apps/desktop/src-tauri/src/a.rs"
+(
+  cd "$R" || exit 1
+  git init --template= -q . && git config user.email t@t && git config user.name t
+  printf 'RATCHET_RULES="G1 G5"\n' >tools/arch-check.sh
+  printf '[ratchet]\n[permanent]\n' >tools/arch-allowlist.txt
+  git add -A && git -c core.hooksPath=/dev/null commit -qm base
+  printf '[ratchet]\n%s | T.4 | 1 | 首次建账\napps/desktop/src-tauri/src/a.rs | G1 | 1 | 偷加旧规则\n[permanent]\n' "$T4F" >tools/arch-allowlist.txt
+)
+if run_ratchet "$R"; then
+  bad "基线不含 T.4 时偷加 G1 必须仍被 ratchet 拦红"
+elif printf '%s' "$OUT" | grep -qF "G1 计数 0 → 1"; then
+  ok "基线不含 T.4 时：允许 T.4 建账但仍拦红偷加的 G1"
+else
+  bad "基线不含 T.4 时：红了但未命中 G1 ratchet 提示"
+  echo "$OUT" | sed 's/^/       /'
+fi
+
 echo
 echo "arch-check 自测：通过 ${PASS}，失败 $FAILED"
 [ "$FAILED" -eq 0 ]
