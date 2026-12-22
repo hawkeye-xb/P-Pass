@@ -28,7 +28,7 @@ docker run -d \
 docker exec ppass-photoprism photoprism index
 ```
 
-打开 `http://localhost:2342` 就能看到照片。不想让容器看到 `.ppf/` 目录的话，把挂载源路径改成 `<P-Pass照片库路径>/originals` 也可以。
+打开 `localhost:2342` 就能看到照片。不想让容器看到 `.ppf/` 目录的话，把挂载源路径改成 `<P-Pass照片库路径>/originals` 也可以。
 
 ## 用 Docker Compose 常驻运行与定时索引
 

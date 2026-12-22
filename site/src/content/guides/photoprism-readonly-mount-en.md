@@ -28,7 +28,7 @@ docker run -d \
 docker exec ppass-photoprism photoprism index
 ```
 
-Open `http://localhost:2342` to browse your library. If you would rather not expose `.ppf/` to the container at all, mount `<ppass-library-path>/originals` instead.
+Open `localhost:2342` to browse your library. If you would rather not expose `.ppf/` to the container at all, mount `<ppass-library-path>/originals` instead.
 
 ## Running with Docker Compose and scheduled indexing
 
