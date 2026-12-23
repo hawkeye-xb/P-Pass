@@ -30,9 +30,9 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>ld</string>
 			<key>one</key>
-			<string>%1$ld verbleibendes Foto abbrechen</string>
+			<string>Sicherung für %1$ld verbleibendes Foto abbrechen</string>
 			<key>other</key>
-			<string>%1$ld verbleibende Fotos abbrechen</string>
+			<string>Sicherung für %1$ld verbleibende Fotos abbrechen</string>
 		</dict>
 	</dict>
 	<key>cancel_remaining_confirm_title</key>
@@ -46,9 +46,9 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>ld</string>
 			<key>one</key>
-			<string>%1$ld verbleibendes Foto abbrechen?</string>
+			<string>Sicherung für %1$ld verbleibendes Foto abbrechen?</string>
 			<key>other</key>
-			<string>%1$ld verbleibende Fotos abbrechen?</string>
+			<string>Sicherung für %1$ld verbleibende Fotos abbrechen?</string>
 		</dict>
 	</dict>
 	<key>missing_source_notice_body</key>

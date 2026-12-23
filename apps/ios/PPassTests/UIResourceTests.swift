@@ -59,6 +59,13 @@ final class UIResourceTests: XCTestCase {
         for (table, expectedCount) in [("InfoPlist", 4), ("Localizable", 250), ("IOS", 287)] {
             let en = try loadStrings(lang: "en", table: table)
             XCTAssertEqual(en.count, expectedCount, "en \(table).strings 词条数不符")
+            for key in en.keys.sorted() where key.hasPrefix("ios_buyout_") {
+                let enVal = en[key]!
+                let range = NSRange(enVal.startIndex..., in: enVal)
+                let stripped = fmtRegex.stringByReplacingMatches(in: enVal, range: range, withTemplate: "")
+                let strippedRange = NSRange(stripped.startIndex..., in: stripped)
+                XCTAssertNil(currencyRegex.firstMatch(in: stripped, range: strippedRange), "en [\(key)] 不得含币种符号：\(enVal)")
+            }
             for lang in Self.supportedLocalizations.dropFirst() {
                 let localized = try loadStrings(lang: lang, table: table)
                 XCTAssertEqual(Set(localized.keys), Set(en.keys), "\(lang) \(table).strings 键集与 en 不一致")

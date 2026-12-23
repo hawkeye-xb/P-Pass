@@ -89,7 +89,7 @@
 "hero_counts_unreadable" = "バックアップ記録を一時的に読み取れないため、進捗を表示できません。P-Passを開いたときに再試行します。";
 "hero_unreconciled_title" = "写真を再集計中";
 "hero_unreconciled_body" = "パソコンやWi‑Fiへの接続は不要です。集計が終わると進捗が表示されます。";
-"dog_last_success" = "最終成功 %1$@";
+"dog_last_success" = "前回の成功 %1$@";
 "last_success_never" = "未バックアップ";
 "last_just_now" = "たった今";
 "last_mins_ago" = "%1$ld分前";
@@ -170,7 +170,7 @@
 "tab_photos" = "写真";
 "tab_settings" = "バックアップ";
 "settings_section_single_transfer" = "手動で送信";
-"settings_section_preferences" = "環境設定";
+"settings_section_preferences" = "一般設定";
 "already_in_gallery" = "すでに「写真」にあります";
 "identity_unavailable_title" = "P-Passを起動できません";
 "identity_unavailable_body" = "このiPhoneのシステム機能が応答しないため、パソコンに接続できません。\n\n「再試行」をタップするか、iPhoneを再起動してからP-Passを開き直してください。";

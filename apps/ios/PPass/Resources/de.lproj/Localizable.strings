@@ -27,7 +27,7 @@
 "pair_refused_title" = "Der Computer hat die Anfrage abgelehnt";
 "pair_lapsed_title" = "Beitritt fehlgeschlagen";
 "pair_failed_title" = "Verbindung zum Computer nicht möglich";
-"pair_failed_body" = "Stelle sicher, dass der Computer eingeschaltet, P-Pass geöffnet und beide Geräte online sind.";
+"pair_failed_body" = "Stelle sicher, dass der Computer eingeschaltet ist, P-Pass geöffnet ist und beide Geräte online sind.";
 "pair_refused_detail_token_invalid" = "Dieser Kopplungscode ist ungültig oder wurde bereits verwendet. Klicke auf dem Computer auf „Kopplungs-QR anzeigen“ und scanne erneut.";
 "pair_qr_expired_title" = "QR-Code abgelaufen";
 "pair_qr_expired_body" = "QR-Codes sind 10 Minuten gültig.";
@@ -72,13 +72,13 @@
 "missing_source_notice_dismiss" = "Verstanden";
 "missing_source_archive_label" = "Von diesem iPhone gelöschte Fotos";
 "missing_source_archive_value" = "%1$ld · nicht wiederherstellbar";
-"idle_auto_hint" = "Sichert automatisch im WLAN, wenn die Batterie nicht niedrig ist";
-"idle_auto_hint_any_network" = "Sichert automatisch, wenn die Batterie nicht niedrig ist";
+"idle_auto_hint" = "Sichert automatisch im WLAN, wenn der Batteriestand nicht niedrig ist";
+"idle_auto_hint_any_network" = "Sichert automatisch, wenn der Batteriestand nicht niedrig ist";
 "try_again" = "Erneut versuchen";
 "trouble_details_show" = "Technische Details einblenden";
 "trouble_details_hide" = "Technische Details ausblenden";
 "notif_pairing_lost_body" = "Das Backup wurde gestoppt. Tippe, um erneut zu koppeln.";
-"notif_media_partial_body" = "Der Fotozugriff ist eingeschränkt, daher kann das automatische Backup nicht fortfahren. Erlaube den Zugriff auf alle Fotos in den Einstellungen.";
+"notif_media_partial_body" = "Der Fotozugriff ist eingeschränkt, daher kann das automatische Backup nicht fortgesetzt werden. Erlaube den Zugriff auf alle Fotos in den Einstellungen.";
 "notif_media_none_body" = "Der Fotozugriff ist deaktiviert, daher wurde das automatische Backup gestoppt. Erlaube den Zugriff in den Einstellungen.";
 "storage_detail_connected" = "Verbunden · %1$@";
 "storage_detail_paired" = "Gekoppelt %1$@ · %2$@ Fotos gesichert";

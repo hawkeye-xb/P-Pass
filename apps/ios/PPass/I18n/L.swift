@@ -93,6 +93,11 @@ enum L {
         return state.preferredLanguages.first ?? "—"
     }
 
+    private static func currentBundles() -> (bundle: Bundle, fallbackBundle: Bundle) {
+        lock.lock(); defer { lock.unlock() }
+        return (state.bundle, state.fallbackBundle)
+    }
+
     private static func lookup(_ key: String, in bundle: Bundle) -> String? {
         let ios = bundle.localizedString(forKey: key, value: missing, table: "IOS")
         if ios != missing { return ios }
@@ -102,10 +107,20 @@ enum L {
     }
 
     static func s(_ key: String, bundle: Bundle? = nil, fallbackBundle: Bundle? = nil) -> String {
-        let resolvedBundle = bundle ?? currentBundle
+        let active = currentBundles()
+        let resolvedBundle = bundle ?? active.bundle
         if let hit = lookup(key, in: resolvedBundle) { return hit }
-        let resolvedFallback = fallbackBundle ?? currentFallbackBundle
-        if resolvedFallback.bundleURL != resolvedBundle.bundleURL,
+        // 显式指定单语 bundle 且未显式传入 fallbackBundle 时，不做全局回退，避免掩盖单测缺键检测。
+        let resolvedFallback: Bundle?
+        if let fallbackBundle {
+            resolvedFallback = fallbackBundle
+        } else if bundle == nil {
+            resolvedFallback = active.fallbackBundle
+        } else {
+            resolvedFallback = nil
+        }
+        if let resolvedFallback,
+           resolvedFallback.bundleURL.standardizedFileURL != resolvedBundle.bundleURL.standardizedFileURL,
            let enHit = lookup(key, in: resolvedFallback) {
             return enHit
         }

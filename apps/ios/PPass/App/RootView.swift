@@ -70,10 +70,14 @@ struct RootView: View {
     static func applyLaunchRoute(_ route: LaunchRoute?, to app: AppModel) {
         switch route {
         case .albums: app.tab = .albums
-        case .settings, .bucket, .cleanup, .storage, .diagnostics, .about: app.tab = .settings
-        case .buyout:
-            app.tab = .settings
+        case .settings, .bucket, .storage, .diagnostics, .about: app.tab = .settings
+        case .cleanup:
             if app.backend.isDemo {
+                app.tab = .settings
+            }
+        case .buyout:
+            if app.backend.isDemo {
+                app.tab = .settings
                 app.presentBuyout(trigger: .expiredGate)
             }
         case .welcome, .scan, .manual, .pairWaiting, .pairCode, .pairRefused, .pairLapsed, .pairFailed: app.phase = .onboarding

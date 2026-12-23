@@ -120,7 +120,7 @@
 "detail_source_other_device" = "ファミリーのデバイス";
 "detail_sources_more" = "ほか %ld 台";
 "backup_merged_duplicates_hint" = "重複する %ld 件を統合済み";
-"confirm_action" = "確認";
+"confirm_action" = "確定";
 
 "continued_backup_title" = "写真をバックアップ中";
 "continued_backup_subtitle" = "%1$ld / %2$ld 件目をバックアップ中 · %3$ld%%";
@@ -189,7 +189,7 @@
 "ios_cleanup_result_partial_cancelled_title" = "%d 件を移動し、残りはキャンセルしました";
 "ios_cleanup_result_summary" = "%d 件の写真を「最近削除した項目」へ移動しました。オリジナルはパソコンに残ります。";
 "ios_cleanup_result_partial_cancelled_summary" = "「最近削除した項目」へ %@ 分を移動しました。残りの写真はiPhoneに残っています。";
-"ios_cleanup_result_skipped_note" = "%d 件の写真はライブラリに保護しました。";
+"ios_cleanup_result_skipped_note" = "%d 件の写真はライブラリに保持しました。";
 "ios_cleanup_done_button" = "完了";
 "ios_cleanup_close_button" = "閉じる";
 "ios_cleanup_cancel_button" = "キャンセル";
@@ -218,7 +218,7 @@
 "ios_buyout_row_expired_title" = "トライアル終了（閲覧専用）";
 "ios_buyout_row_expired_trailing" = "フル版を有効化";
 "ios_buyout_row_unlocked_title" = "買い切りフル版が有効";
-"ios_buyout_row_ledger_unavailable_title" = "ライセンス状態を一時取得不可";
+"ios_buyout_row_ledger_unavailable_title" = "ライセンス状態を確認できません";
 "ios_buyout_row_ledger_unavailable_trailing" = "再試行";
 "ios_buyout_source_personal" = "個人プラン";
 "ios_buyout_source_family" = "ファミリー共有";
@@ -226,7 +226,7 @@
 "ios_buyout_unpaired_settings_title" = "設定";
 "ios_buyout_unpaired_close" = "閉じる";
 "ios_buyout_hero_expired_title" = "トライアル終了 · 自動バックアップ一時停止中";
-"ios_buyout_hero_expired_body" = "パソコンへバックアップ済みの写真はずっとあなたのものです。閲覧、Live Photos、オリジナルの保存はいつでも無料です。自動バックアップと空き容量確保を継続利用するにはフル版を有効にしてください。";
+"ios_buyout_hero_expired_body" = "パソコンへバックアップ済みの写真はずっとあなたのものです。閲覧、Live Photos、オリジナルの保存はいつでも無料です。自動バックアップを再開し、空き容量確保を利用するにはフル版を有効にしてください。";
 "ios_buyout_hero_unlock_action" = "買い切りフル版を有効にする";
 "ios_buyout_hero_extend_grace_action" = "トライアルを無料で7日間延長";
 "ios_buyout_hero_ledger_title" = "ライセンス記録を取得不可 · 一時停止中";
@@ -276,7 +276,7 @@
 
 "ios_viewer_dock_info" = "情報";
 "ios_viewer_dock_remove" = "削除";
-"ios_viewer_dock_original_size" = "読み込み (%1$@)";
+"ios_viewer_dock_original_size" = "読み込み（%1$@）";
 "ios_viewer_dock_original_plain" = "オリジナルを読み込む";
 "ios_viewer_dock_loading_original_pct" = "読み込み中 %1$ld%%";
 "ios_viewer_original_loaded_toast" = "オリジナルを読み込みました";

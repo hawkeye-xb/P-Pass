@@ -1,15 +1,15 @@
 /* iOS-spezifische deutsche Texte und Überschreibungen (#2458). */
 
-"notif_media_partial_body" = "Der Fotozugriff ist eingeschränkt, daher kann das automatische Backup nicht fortfahren. Du kannst ihn jederzeit unter „Einstellungen › Datenschutz & Sicherheit › Fotos › P-Pass“ auf „Voller Zugriff“ ändern.";
+"notif_media_partial_body" = "Der Fotozugriff ist eingeschränkt, daher kann das automatische Backup nicht fortgesetzt werden. Du kannst ihn jederzeit unter „Einstellungen › Datenschutz & Sicherheit › Fotos › P-Pass“ auf „Voller Zugriff“ ändern.";
 "notif_media_none_body" = "Der Fotozugriff ist deaktiviert, daher wurde das automatische Backup gestoppt. Du kannst ihn jederzeit unter „Einstellungen › Datenschutz & Sicherheit › Fotos › P-Pass“ auf „Voller Zugriff“ ändern.";
 "notif_background_refresh_off_title" = "Hintergrundaktualisierung ist aus";
-"notif_background_refresh_off_body" = "Das Backup läuft nur, solange P-Pass geöffnet ist. Du kannst es unter „Einstellungen › Allgemein › Hintergrundaktualisierung“ wieder aktivieren.";
+"notif_background_refresh_off_body" = "Das Backup läuft nur, solange P-Pass geöffnet ist. Du kannst die Hintergrundaktualisierung unter „Einstellungen › Allgemein › Hintergrundaktualisierung“ wieder aktivieren.";
 "notif_background_refresh_restricted_body" = "Dieses iPhone schränkt die Hintergrundaktualisierung für P-Pass ein (etwa durch Bildschirmzeit oder Geräteverwaltung). Das Backup läuft nur, solange P-Pass geöffnet ist.";
 
 "scan_camera_unavailable" = "Kamera nicht verfügbar. Gib zum Verbinden den Kopplungscode ein.";
 
 "diag_title" = "Diagnose";
-"diag_section_build" = "Dieses Build";
+"diag_section_build" = "Dieser Build";
 "diag_version_full" = "Vollständige Version";
 "diag_version_short" = "Version · Build";
 "diag_version_source" = "Versionsquelle";
@@ -69,7 +69,7 @@
 "folder_sources_reauth" = "Neu autorisieren";
 "folder_sources_remove" = "Entfernen";
 "folder_sources_remove_confirm_title" = "„%@“ entfernen?";
-"folder_sources_remove_confirm_body" = "P-Pass sichert diesen Ordner nicht mehr. Auf diesem iPhone und auf deinem Computer bereits gesicherte Dateien werden nicht gelöscht.";
+"folder_sources_remove_confirm_body" = "P-Pass sichert diesen Ordner nicht mehr. Dateien auf diesem iPhone und bereits auf deinem Computer gesicherte Dateien werden nicht gelöscht.";
 "folder_sources_add_failed" = "Ordner konnte nicht hinzugefügt werden. Versuche es erneut.";
 "folder_sources_reauth_failed" = "Neuautorisierung nicht abgeschlossen. Wähle denselben Ordner und versuche es erneut.";
 "folder_sources_remove_failed" = "Ordner konnte nicht entfernt werden. Versuche es erneut.";
@@ -144,11 +144,11 @@
 "ios_video_mute" = "Stumm";
 "ios_video_unmute" = "Ton an";
 "ios_video_unsupported_codec" = "Dieses iPhone kann das Videoformat nicht direkt abspielen. Teile oder sichere die Originaldatei, um sie in einer anderen App zu öffnen.";
-"ios_video_stream_interrupted" = "Die Videowiedergabe wurde unterbrochen. Verbinde dich erneut mit deinem Computer oder versuche es nochmal.";
+"ios_video_stream_interrupted" = "Die Videowiedergabe wurde unterbrochen. Verbinde dich wieder mit deinem Computer oder versuche es erneut.";
 "ios_video_share_original" = "Original teilen";
 "ios_cleanup_nav_title" = "Speicher freigeben";
 "ios_cleanup_entry_title" = "iPhone-Speicher freigeben";
-"ios_cleanup_entry_estimate" = "Ca. %@ freigebbar";
+"ios_cleanup_entry_estimate" = "Bis zu %@ freigeben";
 "ios_cleanup_entry_inline_action" = "Freigeben";
 "ios_cleanup_upgrade_desktop_hint" = "Aktualisiere die P-Pass-Desktop-App auf deinem Computer, um diese Funktion zu nutzen";
 "ios_cleanup_offline_hint" = "Verbinde dich mit deinem Computer, um Speicher freizugeben";
@@ -158,7 +158,7 @@
 "ios_cleanup_photo_access_title" = "Fotozugriff erforderlich";
 "ios_cleanup_photo_access_body" = "Erlaube den Zugriff auf Fotos, um zu prüfen, welche gesicherten Fotos in „Zuletzt gelöscht“ verschoben werden können.";
 "ios_cleanup_open_settings" = "Einstellungen öffnen";
-"ios_cleanup_hero_subtitle" = "%d gesicherte Fotos · wird in „Zuletzt gelöscht“ verschoben";
+"ios_cleanup_hero_subtitle" = "%d gesicherte Fotos · werden in „Zuletzt gelöscht“ verschoben";
 "ios_cleanup_empty_title" = "Keine Fotos zum Freigeben";
 "ios_cleanup_empty_hint" = "In diesem Bereich gibt es keine gesicherten Fotos zum Freigeben.";
 "ios_cleanup_empty_filtered_hint" = "%d aktuelle oder favorisierte Fotos wurden behalten. Wähle unten einen größeren Bereich.";
@@ -188,7 +188,7 @@
 "ios_cleanup_result_title" = "%@ freigegeben";
 "ios_cleanup_result_partial_cancelled_title" = "%d Fotos freigegeben; Rest abgebrochen";
 "ios_cleanup_result_summary" = "%d Fotos in „Zuletzt gelöscht“ verschoben. Die Originale bleiben auf deinem Computer.";
-"ios_cleanup_result_partial_cancelled_summary" = "%@ in „Zuletzt gelöscht“ freigegeben. Die übrigen Fotos blieben auf deinem iPhone.";
+"ios_cleanup_result_partial_cancelled_summary" = "%@ in „Zuletzt gelöscht“ verschoben. Die übrigen Fotos blieben auf deinem iPhone.";
 "ios_cleanup_result_skipped_note" = "%d Fotos wurden in deiner Mediathek behalten.";
 "ios_cleanup_done_button" = "Fertig";
 "ios_cleanup_close_button" = "Schließen";
@@ -197,7 +197,7 @@
 "ios_cleanup_error_upgrade" = "Aktualisiere zuerst die P-Pass-Desktop-App auf deinem Computer.";
 "ios_cleanup_error_role_forbidden" = "Dieses iPhone darf keinen Speicher freigeben.";
 "ios_cleanup_error_not_paired" = "Dieses iPhone ist nicht mehr gekoppelt. Kopple es erneut, um fortzufahren.";
-"ios_cleanup_error_library_unavailable" = "Die Fotomediathek auf dem Computer ist gerade nicht verfügbar. Versuche es gleich nochmal.";
+"ios_cleanup_error_library_unavailable" = "Die Fotomediathek auf dem Computer ist gerade nicht verfügbar. Versuche es gleich erneut.";
 "ios_cleanup_error_timeout_or_connection" = "Verbindung zum Computer verloren. Es wurden keine Fotos gelöscht.";
 "ios_cleanup_error_nothing_verified" = "Keines der %d Fotos konnte auf deinem Computer bestätigt werden. Es wurde nichts gelöscht.";
 "ios_cleanup_retry_button" = "Erneut versuchen";
@@ -226,7 +226,7 @@
 "ios_buyout_unpaired_settings_title" = "Einstellungen";
 "ios_buyout_unpaired_close" = "Schließen";
 "ios_buyout_hero_expired_title" = "Testphase abgelaufen · Backup pausiert";
-"ios_buyout_hero_expired_body" = "Bereits auf deinem Computer gesicherte Fotos bleiben jederzeit bei dir. Ansehen, Live Photos und Original-Speichern sind weiterhin kostenlos. Schalte den lebenslangen Vollzugriff frei, um Backups und Speicherbereinigung fortzusetzen.";
+"ios_buyout_hero_expired_body" = "Bereits auf deinem Computer gesicherte Fotos bleiben jederzeit bei dir. Ansehen, Live Photos und Speichern von Originalen sind weiterhin kostenlos. Schalte den lebenslangen Vollzugriff frei, um Backups und Speicherbereinigung fortzusetzen.";
 "ios_buyout_hero_unlock_action" = "Lebenslangen Vollzugriff freischalten";
 "ios_buyout_hero_extend_grace_action" = "Testphase kostenlos um 7 Tage verlängern";
 "ios_buyout_hero_ledger_title" = "Lizenzspeicher nicht lesbar · Backup pausiert";
@@ -271,8 +271,8 @@
 
 "remove_from_phone_confirm_single" = "Verschiebt dieses Objekt für 30 Tage in „Zuletzt gelöscht“ (%1$@ frei). Das Original bleibt auf deinem Computer. Wird auch aus iCloud-Fotos entfernt, falls aktiv.";
 "remove_from_phone_confirm_single_plain" = "Verschiebt dieses Objekt für 30 Tage in „Zuletzt gelöscht“. Das Original bleibt auf deinem Computer. Wird auch aus iCloud-Fotos entfernt, falls aktiv.";
-"remove_from_phone_confirm_mixed" = "%2$ld von %1$ld ausgewählten Objekten liegen auf diesem iPhone und können sicher entfernt werden (%3$@ frei). Diese Objekte kommen in „Zuletzt gelöscht“; die Originale bleiben auf deinem Computer. Wird auch aus iCloud-Fotos entfernt, falls aktiv.";
-"remove_from_phone_confirm_all" = "Verschiebt %1$ld Objekte für 30 Tage in „Zuletzt gelöscht“ (%2$@ frei). Die Originale bleiben auf deinem Computer. Wird auch aus iCloud-Fotos entfernt, falls aktiv.";
+"remove_from_phone_confirm_mixed" = "%2$ld von %1$ld ausgewählten Objekten liegen auf diesem iPhone und können sicher entfernt werden (%3$@ frei). Diese Objekte kommen in „Zuletzt gelöscht“; die Originale bleiben auf deinem Computer. Werden auch aus iCloud-Fotos entfernt, falls aktiv.";
+"remove_from_phone_confirm_all" = "Verschiebt %1$ld Objekte für 30 Tage in „Zuletzt gelöscht“ (%2$@ frei). Die Originale bleiben auf deinem Computer. Werden auch aus iCloud-Fotos entfernt, falls aktiv.";
 
 "ios_viewer_dock_info" = "Info";
 "ios_viewer_dock_remove" = "Entfernen";
