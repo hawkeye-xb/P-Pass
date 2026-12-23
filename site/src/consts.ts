@@ -34,5 +34,5 @@ export const SITE_TITLE: Record<Lang, string> = {
 
 export const SITE_DESCRIPTION: Record<Lang, string> = {
   en: 'Photo backup for families: photos from iPhone and Android phones back up automatically to the computer at home. No account, no cloud storage. Open source and end-to-end encrypted.',
-  zh: '家庭照片备份：iPhone 和安卓手机的照片自动备份到家中的电脑，无需注册账号，不使用云存储。开源，端到端加密。',
+  zh: 'P-Pass 是开源的家庭本地照片备份工具：把 iPhone 和安卓手机的照片、实况照片与 4K 视频自动原图存进家里 Mac 或 Windows 电脑的普通文件夹，无需账号、无云存储，全程端到端加密，支持核对落盘后安全释放手机空间。',
 };
