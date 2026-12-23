@@ -25,6 +25,6 @@ A photo deleted on the phone stays on the computer. Backup only adds files there
 
 The Photos page in the phone app still shows everything on the computer and can save any of it back to the phone's gallery. Other phones paired to the same computer share that library, so your family still sees what you backed up after you delete it from your phone.
 
-To remove photos from the computer, delete them in the folder; P-Pass records files moved or deleted there and does not send them back.
+To remove a photo from the computer as well, delete it on your phone first and then delete the file in the computer folder. Deleting it only on the computer means the phone will send it again next time as long as it is still in your backup range.
 
 This is one copy on one computer, and if that disk fails, the backup is gone with it. For a second copy, put the folder on an external drive or another machine as well.

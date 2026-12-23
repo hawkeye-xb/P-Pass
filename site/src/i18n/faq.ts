@@ -91,7 +91,7 @@ export const FAQ_LEDE: Record<Lang, string> = {
 /** Search-result snippet for the FAQ page; the on-page lede above is too terse for that. */
 export const FAQ_DESCRIPTION: Record<Lang, string> = {
   en: 'Answers to common questions about P-Pass: where your photos are stored, which phones and computers are supported, what permissions it needs, whether the computer has to stay on, and what happens if you change phones or the disk fails.',
-  zh: 'P-Pass 常见问题：照片存在哪里、支持哪些手机和电脑、需要哪些权限、电脑要不要一直开着、换手机或硬盘坏了怎么办。',
+  zh: 'P-Pass 常见问题解答：照片以普通原文件存在电脑哪里、支持哪些手机和电脑系统、需要哪些相册权限、电脑离线或换手机怎么办、如何安全释放手机空间，以及 iOS 试用与买断说明。',
 };
 
 export const FAQ_TOP_LABEL: Record<Lang, string> = {
