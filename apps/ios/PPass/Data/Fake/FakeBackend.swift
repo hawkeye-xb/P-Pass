@@ -16,13 +16,110 @@ enum FakeScenario: String, CaseIterable {
 }
 
 enum FakeBackend {
-    static func make(_ s: FakeScenario = .current, entitlement: FakeEntitlementService = FakeEntitlementService()) -> Backend {
+    static func makeDemoBuyoutEntitlement() -> FakeEntitlementService {
+        FakeEntitlementService(
+            state: .unlocked(.family),
+            products: [],
+            ledgerSnapshot: TrialLedgerRecord(
+                cumulativeBackedUpCount: 1_284,
+                cumulativeFreedBytes: 4_831_838_208
+            )
+        )
+    }
+
+    static func make(
+        _ s: FakeScenario = .current,
+        entitlement: FakeEntitlementService? = nil,
+        route: LaunchRoute? = LaunchRoute.current
+    ) -> Backend {
         let media = FakeMediaLibrary(scenario: s)
-        return Backend(isDemo: true, timeline: FakeTimeline(scenario: s), live: FakeTimelineLive(), media: media,
-                       pairing: FakePairing(scenario: s), engine: FakeEngine(scenario: s, media: media),
-                       pairingRemovedNotice: FakePairingRemovedNotice(),
-                       reviewPrompt: FakeReviewPromptService(),
-                       entitlement: entitlement)
+        let resolvedEntitlement = entitlement ?? (route == .buyout ? makeDemoBuyoutEntitlement() : FakeEntitlementService())
+        let cleanup: any SafeCleanupService = route == .cleanup ? FakeSafeCleanupService() : NoopSafeCleanupService()
+        return Backend(
+            isDemo: true,
+            timeline: FakeTimeline(scenario: s),
+            live: FakeTimelineLive(),
+            media: media,
+            pairing: FakePairing(scenario: s),
+            engine: FakeEngine(scenario: s, media: media),
+            pairingRemovedNotice: FakePairingRemovedNotice(),
+            reviewPrompt: FakeReviewPromptService(),
+            safeCleanup: cleanup,
+            entitlement: resolvedEntitlement
+        )
+    }
+}
+
+final class FakeSafeCleanupService: SafeCleanupService {
+    var peerRole: CleanupPeerRole { .member }
+    var desktopCapability: CleanupDesktopCapability { .supported }
+
+    func refreshDesktopCapability() async {}
+
+    func loadPool() async -> SafeCleanupSnapshotPool {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let dayMs: Int64 = 86_400_000
+        let candidates: [SafeCleanupRawCandidate] = (0..<24).map { i in
+            let id = String(format: "demo-cleanup-%02d", i + 1)
+            let hash = String(format: "%064x", 1_000 + i)
+            let estimatedBytes: Int64 = 76_000_000 + Int64(i % 4) * 500_000
+            return SafeCleanupRawCandidate(
+                localIdentifier: id,
+                orderId: Int64(i + 1),
+                source: .backedUpOrder,
+                primaryHash: hash,
+                orderConfirmed: true,
+                creationDateMs: nowMs - Int64(95 + i * 3) * dayMs,
+                isFavorite: i == 3 || i == 11,
+                locallyAvailable: true,
+                canDelete: true,
+                estimatedBytes: estimatedBytes
+            )
+        }
+        return SafeCleanupSnapshotPool(
+            rawCandidates: candidates,
+            photoAccessDenied: false,
+            folderSummary: nil,
+            capturedAtMs: nowMs
+        )
+    }
+
+    func scan(scope: SafeCleanupScope, options: CleanupFilterOptions) async -> SafeCleanupScanSnapshot {
+        let pool = await loadPool()
+        let projection = SafeCleanupProjection(pool: pool)
+        return SafeCleanupScanSnapshot.project(
+            from: projection,
+            scope: scope,
+            options: options,
+            nowMs: pool.capturedAtMs
+        )
+    }
+
+    func thumbnail(for candidate: SafeCleanupCandidate, targetPx: Int) async -> UIImage? {
+        let side = CGFloat(max(120, targetPx))
+        let seed = FakeImages.stableSeed(candidate.primaryHash)
+        return FakeImages.demoPhoto(seed: seed, longSide: side)
+            ?? FakeImages.tile(seed: seed, size: CGSize(width: side, height: side))
+    }
+
+    func verify(candidates: [SafeCleanupCandidate]) async throws -> SafeCleanupVerificationOutcome {
+        .nothingToDelete(skippedMissingCount: candidates.count)
+    }
+
+    func executeDeletion(
+        plan: SafeCleanupVerifiedPlan,
+        onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
+    ) async throws -> SafeCleanupExecutionResult {
+        SafeCleanupExecutionResult(
+            deletedCount: 0,
+            freedBytes: 0,
+            committedBatches: 0,
+            totalBatches: 0,
+            skippedMissingCount: 0,
+            skippedCannotDeleteCount: 0,
+            cancelledMidWay: false,
+            includesCloudOptimizedItems: false
+        )
     }
 }
 

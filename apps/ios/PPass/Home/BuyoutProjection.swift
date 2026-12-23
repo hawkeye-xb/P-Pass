@@ -207,6 +207,7 @@ enum BuyoutProjection {
         products: [BuyoutProduct],
         trigger: BuyoutPresentationTrigger,
         fallbackStats: BuyoutLocalBackupStats = .zero,
+        includeValueAnchorsWhenUnlocked: Bool = false,
         bundle: Bundle? = nil,
         locale: Locale? = nil
     ) -> BuyoutSummaryModel {
@@ -349,7 +350,7 @@ enum BuyoutProjection {
             hasMissingProducts = (personalButton == nil || familyButton == nil)
         }
 
-        let valueAnchors: [BuyoutValueAnchorModel] = isUnlocked ? [] : [
+        let valueAnchors: [BuyoutValueAnchorModel] = (isUnlocked && !includeValueAnchorsWhenUnlocked) ? [] : [
             BuyoutValueAnchorModel(
                 id: "oneTime",
                 iconName: "checkmark.circle.fill",

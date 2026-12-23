@@ -531,7 +531,10 @@ def scan(root: Path) -> list[str]:
                         )
                 key = decode_apple_strings_escapes(m.group(1))
                 val = decode_apple_strings_escapes(m.group(2))
-                if not (key == "language_zh" and val == "中文"):
+                if not (
+                    (key == "language_zh" and val == "中文")
+                    or (key == "language_ja" and val == "日本語")
+                ):
                     if EN_BAD_RE.search(val):
                         ln = _line_number(cleaned, m.start())
                         errors.append(
@@ -661,7 +664,7 @@ fun clean() {
         root / "apps/ios/PPass/Resources/en.lproj/Localizable.strings",
         '/* 注释中文 */\n"ok" = "Save";\n"literal" = "Literal \\\\U4fdd";\n"language_zh" = "中文";\n',
     )
-    _write(root / "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"ok" = "More";\n')
+    _write(root / "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"ok" = "More";\n"language_ja" = "日本語";\n')
     _write(
         root / "apps/ios/PPass/Resources/en.lproj/Utf16Clean.strings",
         b"\xff\xfe" + '"ok" = "Save";\n"language_zh" = "中文";\n'.encode("utf-16-le"),
@@ -737,6 +740,8 @@ def self_test() -> int:
             ("ios en.lproj UTF-16BE BOM \\U escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xfe\xff" + '"bad" = "\\U4e2d\\U6587";\n'.encode("utf-16-be"), "rule3:en-resource"),
             ("ios en.lproj UTF-16LE BOM direct Han", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xff\xfe" + '"bad" = "保存";\n'.encode("utf-16-le"), "rule3:en-resource"),
             ("ios en.lproj UTF-8 BOM \\U escape CJK", "apps/ios/PPass/Resources/en.lproj/IOS.strings", b"\xef\xbb\xbf" + '"bad" = "\\U4e2d\\U6587";\n'.encode("utf-8"), "rule3:en-resource"),
+            ("ios en.lproj wrong key with Japanese", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"other_key" = "日本語";\n', "rule3:en-resource"),
+            ("ios en.lproj language_ja wrong value", "apps/ios/PPass/Resources/en.lproj/IOS.strings", '"language_ja" = "日本語テスト";\n', "rule3:en-resource"),
         ]
 
         for label, rel_path, content, expected_tag in mutations:

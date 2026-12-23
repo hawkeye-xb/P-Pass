@@ -4,12 +4,16 @@ enum AppLanguage: String, CaseIterable, Hashable, Sendable {
     case system
     case zh
     case en
+    case de
+    case ja
 
     var labelKey: String {
         switch self {
         case .system: "language_system"
         case .zh: "language_zh"
         case .en: "language_en"
+        case .de: "language_de"
+        case .ja: "language_ja"
         }
     }
 
@@ -18,6 +22,8 @@ enum AppLanguage: String, CaseIterable, Hashable, Sendable {
         case .system: nil
         case .zh: "zh-Hans"
         case .en: "en"
+        case .de: "de"
+        case .ja: "ja"
         }
     }
 
@@ -26,6 +32,8 @@ enum AppLanguage: String, CaseIterable, Hashable, Sendable {
         case .system: nil
         case .zh: ["zh-Hans"]
         case .en: ["en"]
+        case .de: ["de"]
+        case .ja: ["ja"]
         }
     }
 
@@ -36,7 +44,7 @@ enum AppLanguage: String, CaseIterable, Hashable, Sendable {
             return first.hasPrefix("zh") ? "zh" : "en"
         case .zh:
             return "zh"
-        case .en:
+        case .en, .de, .ja:
             return "en"
         }
     }
@@ -46,6 +54,8 @@ enum AppLanguage: String, CaseIterable, Hashable, Sendable {
         case .system: systemPreferredLanguages
         case .zh: ["zh-Hans"]
         case .en: ["en"]
+        case .de: ["de"]
+        case .ja: ["ja"]
         }
     }
 
@@ -63,6 +73,10 @@ enum AppLanguage: String, CaseIterable, Hashable, Sendable {
             return Locale(identifier: "zh-Hans")
         case .en:
             return Locale(identifier: "en")
+        case .de:
+            return Locale(identifier: "de")
+        case .ja:
+            return Locale(identifier: "ja")
         }
     }
 
@@ -109,7 +123,7 @@ final class AppLanguageStore: @unchecked Sendable {
         case .system:
             userDefaults.removeObject(forKey: Self.storageKey)
             userDefaults.removeObject(forKey: Self.appleLanguagesKey)
-        case .zh, .en:
+        case .zh, .en, .de, .ja:
             userDefaults.set(language.rawValue, forKey: Self.storageKey)
             if let value = language.appleLanguagesValue {
                 userDefaults.set(value, forKey: Self.appleLanguagesKey)

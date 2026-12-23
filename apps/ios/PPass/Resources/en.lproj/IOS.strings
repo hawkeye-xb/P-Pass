@@ -335,3 +335,7 @@
 "ios_viewer_detail_storage_computer_cached" = "Computer only (original loaded)";
 "ios_viewer_detail_storage_computer_only" = "Computer only";
 "ios_viewer_detail_unknown" = "Unknown";
+
+/* #2458: Native language display names kept in IOS.strings so Android resources stay untouched. */
+"language_de" = "Deutsch";
+"language_ja" = "日本語";

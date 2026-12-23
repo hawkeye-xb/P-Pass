@@ -337,3 +337,7 @@
 "ios_viewer_detail_storage_computer_cached" = "仅电脑端（已加载原图）";
 "ios_viewer_detail_storage_computer_only" = "仅电脑端";
 "ios_viewer_detail_unknown" = "未知";
+
+/* #2458: 德语与日语的语言自称保留在 IOS.strings，避免改动 Android 共用词条。 */
+"language_de" = "Deutsch";
+"language_ja" = "日本語";

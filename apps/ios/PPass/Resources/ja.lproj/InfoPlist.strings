@@ -1,0 +1,5 @@
+/* システム権限ダイアログの説明文 (#2458)。 */
+"NSLocalNetworkUsageDescription" = "許可すると、同じWi‑Fi上のパソコンへ写真を直接送信できるため高速になります。";
+"NSCameraUsageDescription" = "パソコンに表示されたペアリング用QRコードを読み取るために使用します。";
+"NSPhotoLibraryUsageDescription" = "自動バックアップにはすべての写真へのアクセスが必要です。";
+"NSPhotoLibraryAddUsageDescription" = "パソコンの写真ライブラリにある写真をこのiPhoneに保存するために使用します。";

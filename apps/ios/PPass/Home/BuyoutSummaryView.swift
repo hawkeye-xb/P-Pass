@@ -202,13 +202,22 @@ struct BuyoutSummaryView: View {
     @StateObject private var viewModel = BuyoutViewModel()
     @State private var showOfferCodeRedemption = false
 
+    private var includeDemoValueAnchors: Bool {
+        #if DEBUG
+        return app.backend.isDemo && LaunchRoute.current == .buyout
+        #else
+        return false
+        #endif
+    }
+
     var body: some View {
         let model = BuyoutProjection.summary(
             state: app.entitlementState,
             ledger: app.entitlementLedger,
             products: app.buyoutProducts,
             trigger: trigger,
-            fallbackStats: app.buyoutFallbackBackupStats
+            fallbackStats: app.buyoutFallbackBackupStats,
+            includeValueAnchorsWhenUnlocked: includeDemoValueAnchors
         )
         let content = BuyoutSummaryContent(
             model: model,

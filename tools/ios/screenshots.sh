@@ -2,7 +2,7 @@
 # iOS 逐屏截图（#315）：构建一次，按「场景 × 路由」逐个冷启动 App 截图。演示数据，不点坐标。
 #
 #   tools/ios/screenshots.sh [输出目录]      # 默认 apps/ios/build/screenshots（不入库）
-#   IOS_SHOT_LANG=en tools/ios/screenshots.sh # 界面语言（默认 zh-Hans）
+#   IOS_SHOT_LANG=en|zh-Hans|de|ja tools/ios/screenshots.sh # 界面语言（默认 zh-Hans）
 #
 # 场景（PPASS_SCENARIO）与路由（PPASS_ROUTE）的取值见 FakeBackend.swift / RootView.swift。
 # #943：外观与字号可选——IOS_SHOT_APPEARANCE=light|dark（默认 light）、
@@ -53,12 +53,20 @@ mkdir -p "$OUT"
 shot() { # <文件名> <场景> <路由> [等待秒数]
   local name="$1" scenario="$2" route="$3" wait="${4:-3}"
   if [ -n "${IOS_SHOT_ONLY:-}" ] && [[ " $IOS_SHOT_ONLY " != *" $name "* ]]; then return 0; fi
+  local apple_locale
+  case "$LANG_CODE" in
+    zh-Hans) apple_locale="zh_Hans_CN" ;;
+    en) apple_locale="en_US" ;;
+    de) apple_locale="de_DE" ;;
+    ja) apple_locale="ja_JP" ;;
+    *) apple_locale="${LANG_CODE/-/_}" ;;
+  esac
   SIMCTL_CHILD_PPASS_SCENARIO="$scenario" SIMCTL_CHILD_PPASS_ROUTE="$route" \
     SIMCTL_CHILD_PPASS_DEMO_PHOTOS="${IOS_SHOT_PHOTOS:-}" \
     SIMCTL_CHILD_PPASS_VIEWER_ITEM="${IOS_SHOT_VIEWER_ITEM:-}" \
     SIMCTL_CHILD_PPASS_DEMO_FLIP_MINE="${IOS_SHOT_FLIP_MINE:-}" \
     xcrun simctl launch --terminate-running-process "$UDID" "$BUNDLE_ID" \
-    -AppleLanguages "($LANG_CODE)" -AppleLocale "${LANG_CODE/-/_}" >/dev/null
+    -AppleLanguages "($LANG_CODE)" -AppleLocale "$apple_locale" >/dev/null
   sleep "$wait"
   xcrun simctl io "$UDID" screenshot --type=png "$OUT/${name}.png" >/dev/null 2>&1
   echo "  ${name}.png  (scenario=${scenario} route=${route})"
@@ -92,6 +100,8 @@ shot 23-albums-partial-access partialAccess bucket
 shot 24-albums-no-access noAccess bucket
 shot 21-storage normal storage
 shot 22-diagnostics normal diagnostics
+shot 26-safe-cleanup normal cleanup
+shot 27-buyout-summary normal buyout
 # 配对
 shot 30-welcome notPaired welcome
 shot 31-scan-no-camera notPaired scan

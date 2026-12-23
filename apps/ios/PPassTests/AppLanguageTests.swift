@@ -37,6 +37,16 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?[AppLanguageStore.storageKey] as? String, "en")
         XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String], ["en"])
 
+        store.save(.de)
+        XCTAssertEqual(store.load(), .de)
+        XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?[AppLanguageStore.storageKey] as? String, "de")
+        XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String], ["de"])
+
+        store.save(.ja)
+        XCTAssertEqual(store.load(), .ja)
+        XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?[AppLanguageStore.storageKey] as? String, "ja")
+        XCTAssertEqual(defaults.persistentDomain(forName: suiteName)?["AppleLanguages"] as? [String], ["ja"])
+
         store.save(.system)
         XCTAssertEqual(store.load(), .system)
         XCTAssertNil(defaults.persistentDomain(forName: suiteName)?[AppLanguageStore.storageKey])
@@ -74,6 +84,35 @@ final class AppLanguageTests: XCTestCase {
 
         L.apply(.system, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
         XCTAssertEqual(L.s("setting_language"), "语言")
+
+        L.apply(.de, defaults: defaults)
+        XCTAssertEqual(L.s("setting_language"), "Sprache")
+        XCTAssertEqual(L.s("language_de"), "Deutsch")
+        XCTAssertEqual(L.s("language_ja"), "日本語")
+        XCTAssertEqual(L.p("state_pending", 1), "Noch 1 Foto zu sichern")
+        XCTAssertEqual(L.p("state_pending", 2), "Noch 2 Fotos zu sichern")
+        XCTAssertEqual(L.currentLanguageCode, "en")
+        XCTAssertEqual(
+            DiagText.resolve("err.pair_expired"),
+            DiagText.resolve("err.pair_expired", language: "en")
+        )
+
+        L.apply(.ja, defaults: defaults)
+        XCTAssertEqual(L.s("setting_language"), "言語")
+        XCTAssertEqual(L.s("language_de"), "Deutsch")
+        XCTAssertEqual(L.s("language_ja"), "日本語")
+        XCTAssertEqual(L.p("state_pending", 2), "未バックアップの写真が 2 枚あります")
+        XCTAssertEqual(L.currentLanguageCode, "en")
+        XCTAssertEqual(
+            DiagText.resolve("err.pair_expired"),
+            DiagText.resolve("err.pair_expired", language: "en")
+        )
+
+        L.apply(.system, defaults: defaults, systemPreferredLanguages: ["de-DE"])
+        XCTAssertEqual(L.s("setting_language"), "Sprache")
+
+        L.apply(.system, defaults: defaults, systemPreferredLanguages: ["ja-JP"])
+        XCTAssertEqual(L.s("setting_language"), "言語")
     }
 
     func testAppModelSetLanguageUpdatesStatePersistenceAndStringsImmediately() {
@@ -92,6 +131,18 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertEqual(store.load(), .zh)
         XCTAssertEqual(L.s("setting_language"), "语言")
         XCTAssertEqual(app.effectiveLocale.identifier, "zh-Hans")
+
+        app.setLanguage(.de)
+        XCTAssertEqual(app.language, .de)
+        XCTAssertEqual(store.load(), .de)
+        XCTAssertEqual(L.s("setting_language"), "Sprache")
+        XCTAssertEqual(app.effectiveLocale.identifier, "de")
+
+        app.setLanguage(.ja)
+        XCTAssertEqual(app.language, .ja)
+        XCTAssertEqual(store.load(), .ja)
+        XCTAssertEqual(L.s("setting_language"), "言語")
+        XCTAssertEqual(app.effectiveLocale.identifier, "ja")
     }
 
     func testMoreRowsPlaceLanguageBetweenCacheAndVersion() {
@@ -273,6 +324,179 @@ final class AppLanguageTests: XCTestCase {
         XCTAssertTrue(AboutLinks.isChinese())
         XCTAssertEqual(AboutLinks.items().first?.url.absoluteString, "https://p-pass.hawkeye-xb.com/zh/")
         XCTAssertEqual(L.byteCount(512), "512字节")
+    }
+
+    /// INV-3：在中文系统偏好下切 `.de` 零汉字泄漏；切 `.ja` 按日语 locale 渲染且零简体中文独有字样泄漏。
+    func testGermanAndJapaneseUnderChineseSystemHaveNoChineseLeaks() throws {
+        let hanPattern = "[\\u4e00-\\u9fff]"
+        let simplifiedLeakPattern = "[这们账户连设选择传删图电脑仅暂无个张项确认开启关闭请试还没为已]|重试"
+        func assertNoHan(_ text: String, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertNil(
+                text.range(of: hanPattern, options: .regularExpression),
+                "\(label) 在德语下不得包含汉字，实际：\(text)",
+                file: file,
+                line: line
+            )
+        }
+        func assertNoSimplifiedLeak(_ text: String, _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+            XCTAssertNil(
+                text.range(of: simplifiedLeakPattern, options: .regularExpression),
+                "\(label) 在日语下不得残留简体中文独有字样，实际：\(text)",
+                file: file,
+                line: line
+            )
+        }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = Date(timeIntervalSince1970: 1_793_259_000)
+        let midnight: Int64 = 1_793_203_200_000
+        let sampleLedger = TrialLedgerRecord(cumulativeBackedUpCount: 1_284, cumulativeFreedBytes: 4_831_838_208)
+
+        // 德语（中文系统偏好）
+        L.apply(.de, baseBundle: .main, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
+        XCTAssertEqual(L.currentLocale.identifier, "de")
+        XCTAssertFalse(AboutLinks.isChinese())
+        let deSamples: [(String, String)] = [
+            ("BucketScreen.actionButtonTitle", BucketScreen.actionButtonTitle(firstTime: false, albumCount: 2, folderCount: 1)),
+            ("BucketScreen.sinceOptionLabel", BucketScreen.sinceOptionLabel(.since(ms: midnight), now: now, calendar: cal)),
+            ("SettingsScreen.scopeValueText", SettingsScreen.scopeValueText(unreadable: false, albumCount: 2, folderCount: 1, since: .since(ms: midnight), now: now, calendar: cal)),
+            ("L.byteCount(0)", L.byteCount(0)),
+            ("L.byteCount(512)", L.byteCount(512)),
+            ("SafeCleanupFormat.bytesText(0)", SafeCleanupFormat.bytesText(0)),
+            ("VideoCover.playLabel(0)", VideoCover.playLabel(bytes: 0)),
+            ("storageDetailBody", storageDetailBody(ConnectionState(status: .connected), lastSuccessAt: nil, pairedAtMs: midnight, confirmedCount: 1_234)),
+            ("continued.inProgress", LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress)).subtitle),
+        ]
+        for (label, value) in deSamples {
+            assertNoHan(value, label)
+        }
+        let deBuyoutTrial = BuyoutProjection.summary(state: .trial(daysRemaining: 10), ledger: sampleLedger, products: [], trigger: .expiredGate)
+        assertNoHan(deBuyoutTrial.navigationTitle, "deBuyoutTrial.navigationTitle")
+        for metric in deBuyoutTrial.statMetrics {
+            assertNoHan(metric.value, "deBuyoutTrial.metric.\(metric.id).value")
+            assertNoHan(metric.label, "deBuyoutTrial.metric.\(metric.id).label")
+        }
+        let deBuyoutUnlocked = BuyoutProjection.summary(state: .unlocked(.family), ledger: sampleLedger, products: [], trigger: .expiredGate, includeValueAnchorsWhenUnlocked: true)
+        assertNoHan(deBuyoutUnlocked.unlockedBadgeText ?? "", "deBuyoutUnlocked.badge")
+        assertNoHan(deBuyoutUnlocked.unlockedDetailText ?? "", "deBuyoutUnlocked.detail")
+        for anchor in deBuyoutUnlocked.valueAnchors {
+            assertNoHan(anchor.title, "deBuyoutUnlocked.anchor.\(anchor.id).title")
+            assertNoHan(anchor.body, "deBuyoutUnlocked.anchor.\(anchor.id).body")
+        }
+        for item in AboutLinks.items() {
+            assertNoHan(L.s(item.labelKey), "de.AboutLinks.\(item.id)")
+        }
+
+        // 日语（中文系统偏好）
+        L.apply(.ja, baseBundle: .main, defaults: defaults, systemPreferredLanguages: ["zh-Hans-CN"])
+        XCTAssertEqual(L.currentLocale.identifier, "ja")
+        XCTAssertFalse(AboutLinks.isChinese())
+        XCTAssertEqual(AboutLinks.items().first?.url.absoluteString, "https://p-pass.hawkeye-xb.com/")
+        let jaSamples: [(String, String)] = [
+            ("BucketScreen.actionButtonTitle", BucketScreen.actionButtonTitle(firstTime: false, albumCount: 2, folderCount: 1)),
+            ("BucketScreen.sinceOptionLabel", BucketScreen.sinceOptionLabel(.since(ms: midnight), now: now, calendar: cal)),
+            ("SettingsScreen.scopeValueText", SettingsScreen.scopeValueText(unreadable: false, albumCount: 2, folderCount: 1, since: .since(ms: midnight), now: now, calendar: cal)),
+            ("L.byteCount(0)", L.byteCount(0)),
+            ("L.byteCount(512)", L.byteCount(512)),
+            ("SafeCleanupFormat.bytesText(0)", SafeCleanupFormat.bytesText(0)),
+            ("VideoCover.playLabel(0)", VideoCover.playLabel(bytes: 0)),
+            ("storageDetailBody", storageDetailBody(ConnectionState(status: .connected), lastSuccessAt: nil, pairedAtMs: midnight, confirmedCount: 1_234)),
+            ("continued.inProgress", LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress)).subtitle),
+        ]
+        for (label, value) in jaSamples {
+            assertNoSimplifiedLeak(value, label)
+        }
+        let jaBuyoutTrial = BuyoutProjection.summary(state: .trial(daysRemaining: 10), ledger: sampleLedger, products: [], trigger: .expiredGate)
+        assertNoSimplifiedLeak(jaBuyoutTrial.navigationTitle, "jaBuyoutTrial.navigationTitle")
+        for metric in jaBuyoutTrial.statMetrics {
+            assertNoSimplifiedLeak(metric.value, "jaBuyoutTrial.metric.\(metric.id).value")
+            assertNoSimplifiedLeak(metric.label, "jaBuyoutTrial.metric.\(metric.id).label")
+        }
+        let jaBuyoutUnlocked = BuyoutProjection.summary(state: .unlocked(.family), ledger: sampleLedger, products: [], trigger: .expiredGate, includeValueAnchorsWhenUnlocked: true)
+        assertNoSimplifiedLeak(jaBuyoutUnlocked.unlockedBadgeText ?? "", "jaBuyoutUnlocked.badge")
+        assertNoSimplifiedLeak(jaBuyoutUnlocked.unlockedDetailText ?? "", "jaBuyoutUnlocked.detail")
+        for anchor in jaBuyoutUnlocked.valueAnchors {
+            assertNoSimplifiedLeak(anchor.title, "jaBuyoutUnlocked.anchor.\(anchor.id).title")
+            assertNoSimplifiedLeak(anchor.body, "jaBuyoutUnlocked.anchor.\(anchor.id).body")
+        }
+        for item in AboutLinks.items() {
+            assertNoSimplifiedLeak(L.s(item.labelKey), "ja.AboutLinks.\(item.id)")
+        }
+    }
+
+    /// INV-5：DEBUG 演示路由 `cleanup` / `buyout` 仅在 DEBUG 演示模式下生效，且 `buyout` 摘要态不含币种金额。
+    func testDebugCleanupAndBuyoutRoutesAreGatedAndCurrencyFree() async throws {
+        // 1. 非 DEBUG 忽略 PPASS_ROUTE=cleanup / buyout
+        for route in ["cleanup", "buyout"] {
+            defaults.set(route, forKey: "PPASS_ROUTE")
+            XCTAssertNil(DebugLaunchInput.value("PPASS_ROUTE", fromDefaults: true, enabled: false, environment: [route: route], defaults: defaults))
+            XCTAssertNil(DebugLaunchInput.value("PPASS_ROUTE", fromDefaults: true, enabled: false, environment: ["PPASS_ROUTE": route], defaults: defaults))
+        }
+
+        // 2. 演示态触发路由
+        let store = AppLanguageStore(userDefaults: defaults)
+        let cleanupBackend = FakeBackend.make(.normal, route: .cleanup)
+        XCTAssertEqual(cleanupBackend.safeCleanup.peerRole, .member)
+        XCTAssertEqual(cleanupBackend.safeCleanup.desktopCapability, .supported)
+        let pool = await cleanupBackend.safeCleanup.loadPool()
+        XCTAssertEqual(pool.rawCandidates.count, 24)
+
+        let cleanupApp = AppModel(backend: cleanupBackend, languageStore: store)
+        RootView.applyLaunchRoute(.cleanup, to: cleanupApp)
+        XCTAssertEqual(cleanupApp.tab, .settings)
+        SettingsScreen.applyLaunchRoute(.cleanup, to: cleanupApp)
+        XCTAssertEqual(cleanupApp.settingsPath, [.cleanup])
+
+        let buyoutBackend = FakeBackend.make(.normal, route: .buyout)
+        let buyoutApp = AppModel(backend: buyoutBackend, languageStore: store)
+        RootView.applyLaunchRoute(.buyout, to: buyoutApp)
+        XCTAssertEqual(buyoutApp.tab, .settings)
+        XCTAssertEqual(buyoutApp.buyoutPresentation?.trigger, .expiredGate)
+
+        // 3. 非演示态（正式路径）不得触发演示路由
+        let media = FakeMediaLibrary(scenario: .normal)
+        let nonDemoBackend = Backend(
+            isDemo: false,
+            timeline: FakeTimeline(scenario: .normal),
+            live: FakeTimelineLive(),
+            media: media,
+            pairing: FakePairing(scenario: .normal),
+            engine: FakeEngine(scenario: .normal, media: media)
+        )
+        let nonDemoApp = AppModel(backend: nonDemoBackend, languageStore: store)
+        SettingsScreen.applyLaunchRoute(.cleanup, to: nonDemoApp)
+        XCTAssertTrue(nonDemoApp.settingsPath.isEmpty)
+        RootView.applyLaunchRoute(.buyout, to: nonDemoApp)
+        XCTAssertNil(nonDemoApp.buyoutPresentation)
+
+        // 4. buyout 演示态在四语下均呈现已解锁统计摘要与三条核心承诺，且不含具体币种金额
+        let currencyRegex = try NSRegularExpression(pattern: #"[$€£¥]|\bCHF\b"#)
+        for lang in [AppLanguage.en, .zh, .de, .ja] {
+            L.apply(lang, defaults: defaults)
+            let model = BuyoutProjection.summary(
+                state: buyoutApp.entitlementState,
+                ledger: buyoutApp.entitlementLedger,
+                products: buyoutApp.buyoutProducts,
+                trigger: .expiredGate,
+                fallbackStats: buyoutApp.buyoutFallbackBackupStats,
+                includeValueAnchorsWhenUnlocked: true
+            )
+            XCTAssertTrue(model.isUnlocked, "\(lang) buyout 演示态应为已解锁")
+            XCTAssertTrue(model.showsStatsCard, "\(lang) buyout 演示态应展示统计卡")
+            XCTAssertFalse(model.showsPurchaseSection, "\(lang) buyout 演示态不得展示购买按钮")
+            XCTAssertEqual(model.valueAnchors.count, 3, "\(lang) buyout 演示态应展示 3 条核心承诺")
+
+            var texts: [String] = [model.navigationTitle]
+            if let badge = model.unlockedBadgeText { texts.append(badge) }
+            if let detail = model.unlockedDetailText { texts.append(detail) }
+            for metric in model.statMetrics { texts.append(contentsOf: [metric.value, metric.label]) }
+            for anchor in model.valueAnchors { texts.append(contentsOf: [anchor.title, anchor.body]) }
+            for text in texts {
+                let range = NSRange(text.startIndex..., in: text)
+                XCTAssertNil(currencyRegex.firstMatch(in: text, range: range), "\(lang) buyout 演示态不得含货币符号：\(text)")
+            }
+        }
     }
 
     private func findCollectionView(in root: UIView) -> UICollectionView? {
