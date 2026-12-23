@@ -48,7 +48,7 @@ final class AppBundleTests: XCTestCase {
             "continued_backup_waiting_subtitle",
             "continued_backup_waiting_foreground_subtitle",
         ]
-        for lang in ["zh-Hans", "en"] {
+        for lang in ["zh-Hans", "en", "de", "ja"] {
             let bundle = try XCTUnwrap(Bundle.main.path(forResource: lang, ofType: "lproj").flatMap(Bundle.init(path:)))
             for key in keys {
                 let value = bundle.localizedString(forKey: key, value: "__missing__", table: "IOS")
@@ -104,6 +104,40 @@ final class AppBundleTests: XCTestCase {
         let enWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
         XCTAssertEqual(enWaitingForeground.title, "Backup paused")
         XCTAssertEqual(enWaitingForeground.subtitle, "Return to P-Pass to resume")
+
+        L.apply(.de, defaults: defaults)
+        let deProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
+        XCTAssertEqual(deProgress.title, "Fotos werden gesichert")
+        XCTAssertEqual(deProgress.subtitle, "Element 2 von 5 wird gesichert · 40%")
+        let deCompleted = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 5, totalItems: 5, percent: 100, phase: .completed))
+        XCTAssertEqual(deCompleted.title, "Backup abgeschlossen")
+        XCTAssertEqual(deCompleted.subtitle, "5 von 5 abgeschlossen · 100%")
+        let dePaused = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .paused))
+        XCTAssertEqual(dePaused.title, "Backup pausiert")
+        XCTAssertEqual(dePaused.subtitle, "Jederzeit in P-Pass fortsetzen")
+        let deWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
+        XCTAssertEqual(deWaiting.title, "Backup pausiert")
+        XCTAssertEqual(deWaiting.subtitle, "Wird automatisch fortgesetzt, sobald bereit")
+        let deWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
+        XCTAssertEqual(deWaitingForeground.title, "Backup pausiert")
+        XCTAssertEqual(deWaitingForeground.subtitle, "Zurück zu P-Pass, um fortzufahren")
+
+        L.apply(.ja, defaults: defaults)
+        let jaProgress = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .inProgress))
+        XCTAssertEqual(jaProgress.title, "写真をバックアップ中")
+        XCTAssertEqual(jaProgress.subtitle, "2 / 5 件目をバックアップ中 · 40%")
+        let jaCompleted = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 5, totalItems: 5, percent: 100, phase: .completed))
+        XCTAssertEqual(jaCompleted.title, "バックアップ完了")
+        XCTAssertEqual(jaCompleted.subtitle, "5 / 5 件完了 · 100%")
+        let jaPaused = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .paused))
+        XCTAssertEqual(jaPaused.title, "バックアップ一時停止中")
+        XCTAssertEqual(jaPaused.subtitle, "いつでもP-Passから再開できます")
+        let jaWaiting = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waiting))
+        XCTAssertEqual(jaWaiting.title, "バックアップ一時停止中")
+        XCTAssertEqual(jaWaiting.subtitle, "準備が整い次第、自動で再開します")
+        let jaWaitingForeground = LiveBackend.formatContinuedBackupCopy(ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 5, percent: 40, phase: .waitingRequiresForeground))
+        XCTAssertEqual(jaWaitingForeground.title, "バックアップ一時停止中")
+        XCTAssertEqual(jaWaitingForeground.subtitle, "P-Passに戻ると再開します")
     }
 
     func testStorageRootAppliesLockScreenFileProtectionInAppSandbox() throws {

@@ -1,0 +1,5 @@
+/* Beschreibungen für Systemberechtigungsabfragen (#2458). */
+"NSLocalNetworkUsageDescription" = "Wenn du es erlaubst, werden Fotos im selben WLAN direkt auf deinen Computer übertragen – das ist schneller.";
+"NSCameraUsageDescription" = "Zum Scannen des Kopplungs-QR-Codes auf deinem Computer.";
+"NSPhotoLibraryUsageDescription" = "Für das automatische Backup wird Zugriff auf alle Fotos benötigt.";
+"NSPhotoLibraryAddUsageDescription" = "Um Fotos aus der Fotomediathek auf deinem Computer wieder auf diesem iPhone zu sichern.";

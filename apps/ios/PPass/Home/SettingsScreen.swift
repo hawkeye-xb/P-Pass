@@ -92,13 +92,21 @@ struct SettingsScreen: View {
         .onAppear { if app.wantsScopeEditor { app.wantsScopeEditor = false; app.settingsPath = [.bucket] } }
         .onChange(of: app.wantsScopeEditor) { wants in if wants { app.wantsScopeEditor = false; app.settingsPath = [.bucket] } }
         .onAppear {
-            switch LaunchRoute.current {
-            case .bucket: app.settingsPath = [.bucket]
-            case .storage: app.settingsPath = [.storage]
-            case .diagnostics: app.settingsPath = [.diagnostics]
-            case .about: app.settingsPath = [.about]
-            default: break
+            Self.applyLaunchRoute(LaunchRoute.current, to: app)
+        }
+    }
+
+    @MainActor static func applyLaunchRoute(_ route: LaunchRoute?, to app: AppModel) {
+        switch route {
+        case .bucket: app.settingsPath = [.bucket]
+        case .cleanup:
+            if app.backend.isDemo {
+                app.settingsPath = [.cleanup]
             }
+        case .storage: app.settingsPath = [.storage]
+        case .diagnostics: app.settingsPath = [.diagnostics]
+        case .about: app.settingsPath = [.about]
+        default: break
         }
     }
 

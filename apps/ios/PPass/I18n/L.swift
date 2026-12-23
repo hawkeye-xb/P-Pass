@@ -14,6 +14,7 @@ enum L {
     private struct ActiveState {
         let language: AppLanguage
         let bundle: Bundle
+        let fallbackBundle: Bundle
         let locale: Locale
         let languageCode: String
         let preferredLanguages: [String]
@@ -27,12 +28,14 @@ enum L {
     ) -> ActiveState {
         let sysLangs = systemPreferredLanguages ?? AppLanguageStore.systemPreferredLanguages(from: defaults)
         let bundle = language.resolvedBundle(baseBundle: baseBundle, preferredLanguages: sysLangs)
+        let fallbackBundle = AppLanguage.en.resolvedBundle(baseBundle: baseBundle, preferredLanguages: ["en"])
         let locale = language.resolvedLocale(systemPreferredLanguages: sysLangs)
         let code = language.resolvedLanguageCode(preferredLanguages: sysLangs)
         let preferred = language.resolvedPreferredLanguages(systemPreferredLanguages: sysLangs)
         return ActiveState(
             language: language,
             bundle: bundle,
+            fallbackBundle: fallbackBundle,
             locale: locale,
             languageCode: code,
             preferredLanguages: preferred
@@ -65,6 +68,11 @@ enum L {
         return state.bundle
     }
 
+    static var currentFallbackBundle: Bundle {
+        lock.lock(); defer { lock.unlock() }
+        return state.fallbackBundle
+    }
+
     static var currentLocale: Locale {
         lock.lock(); defer { lock.unlock() }
         return state.locale
@@ -85,12 +93,37 @@ enum L {
         return state.preferredLanguages.first ?? "—"
     }
 
-    static func s(_ key: String, bundle: Bundle? = nil) -> String {
-        let resolvedBundle = bundle ?? currentBundle
-        let ios = resolvedBundle.localizedString(forKey: key, value: missing, table: "IOS")
+    private static func currentBundles() -> (bundle: Bundle, fallbackBundle: Bundle) {
+        lock.lock(); defer { lock.unlock() }
+        return (state.bundle, state.fallbackBundle)
+    }
+
+    private static func lookup(_ key: String, in bundle: Bundle) -> String? {
+        let ios = bundle.localizedString(forKey: key, value: missing, table: "IOS")
         if ios != missing { return ios }
-        let shared = resolvedBundle.localizedString(forKey: key, value: missing, table: nil)
+        let shared = bundle.localizedString(forKey: key, value: missing, table: nil)
         if shared != missing { return shared }
+        return nil
+    }
+
+    static func s(_ key: String, bundle: Bundle? = nil, fallbackBundle: Bundle? = nil) -> String {
+        let active = currentBundles()
+        let resolvedBundle = bundle ?? active.bundle
+        if let hit = lookup(key, in: resolvedBundle) { return hit }
+        // 显式指定单语 bundle 且未显式传入 fallbackBundle 时，不做全局回退，避免掩盖单测缺键检测。
+        let resolvedFallback: Bundle?
+        if let fallbackBundle {
+            resolvedFallback = fallbackBundle
+        } else if bundle == nil {
+            resolvedFallback = active.fallbackBundle
+        } else {
+            resolvedFallback = nil
+        }
+        if let resolvedFallback,
+           resolvedFallback.bundleURL.standardizedFileURL != resolvedBundle.bundleURL.standardizedFileURL,
+           let enHit = lookup(key, in: resolvedFallback) {
+            return enHit
+        }
         assertionFailure("缺文案 key：\(key)")
         return key
     }

@@ -2,7 +2,7 @@ import PhotosUI
 import SwiftUI
 
 enum LaunchRoute: String {
-    case photos, albums, family, settings, viewer, video, bucket, storage, diagnostics, about
+    case photos, albums, family, settings, viewer, video, bucket, cleanup, buyout, storage, diagnostics, about
     case decision
     case welcome, scan, manual, pairWaiting, pairCode, pairRefused, pairLapsed, pairFailed
 
@@ -64,9 +64,22 @@ struct RootView: View {
     }
 
     private func applyLaunchRoute() {
-        switch LaunchRoute.current {
+        Self.applyLaunchRoute(LaunchRoute.current, to: app)
+    }
+
+    static func applyLaunchRoute(_ route: LaunchRoute?, to app: AppModel) {
+        switch route {
         case .albums: app.tab = .albums
         case .settings, .bucket, .storage, .diagnostics, .about: app.tab = .settings
+        case .cleanup:
+            if app.backend.isDemo {
+                app.tab = .settings
+            }
+        case .buyout:
+            if app.backend.isDemo {
+                app.tab = .settings
+                app.presentBuyout(trigger: .expiredGate)
+            }
         case .welcome, .scan, .manual, .pairWaiting, .pairCode, .pairRefused, .pairLapsed, .pairFailed: app.phase = .onboarding
         case .decision: app.phase = .decision
         default: break

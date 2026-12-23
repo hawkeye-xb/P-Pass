@@ -58,6 +58,8 @@
 	<array>
 		<string>en</string>
 		<string>zh-Hans</string>
+		<string>de</string>
+		<string>ja</string>
 	</array>
 	<key>UIAppFonts</key>
 	<array>

@@ -1,0 +1,119 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Deutsche Pluralregeln für P-Pass iOS (#2458). -->
+<plist version="1.0">
+<dict>
+	<key>state_pending</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>Noch %1$ld Foto zu sichern</string>
+			<key>other</key>
+			<string>Noch %1$ld Fotos zu sichern</string>
+		</dict>
+	</dict>
+	<key>cancel_remaining_label</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>Sicherung für %1$ld verbleibendes Foto abbrechen</string>
+			<key>other</key>
+			<string>Sicherung für %1$ld verbleibende Fotos abbrechen</string>
+		</dict>
+	</dict>
+	<key>cancel_remaining_confirm_title</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>Sicherung für %1$ld verbleibendes Foto abbrechen?</string>
+			<key>other</key>
+			<string>Sicherung für %1$ld verbleibende Fotos abbrechen?</string>
+		</dict>
+	</dict>
+	<key>missing_source_notice_body</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%1$ld Foto wurde von diesem iPhone gelöscht und kann nicht mehr gesichert werden.</string>
+			<key>other</key>
+			<string>%1$ld Fotos wurden von diesem iPhone gelöscht und können nicht mehr gesichert werden.</string>
+		</dict>
+	</dict>
+	<key>backup_scope_n</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%1$ld Album</string>
+			<key>other</key>
+			<string>%1$ld Alben</string>
+		</dict>
+	</dict>
+	<key>backup_scope_folder_n</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%1$ld Ordner</string>
+			<key>other</key>
+			<string>%1$ld Ordner</string>
+		</dict>
+	</dict>
+	<key>photos_lost_body_days</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>Das Backup ist seit %1$ld Tag pausiert. Kopple dieses iPhone erneut, um fortzufahren.</string>
+			<key>other</key>
+			<string>Das Backup ist seit %1$ld Tagen pausiert. Kopple dieses iPhone erneut, um fortzufahren.</string>
+		</dict>
+	</dict>
+</dict>
+</plist>
