@@ -13,14 +13,14 @@ When a household mixes iPhones and Android phones, sharing photos quickly turns 
 
 Install P-Pass on the computer that stays on most often at home (an Apple silicon Mac or a 64-bit Windows PC) and pick a plain folder on internal storage or an external drive.
 
-Then open P-Pass on each family member's iPhone (iOS 16 or newer) or Android phone (Android 8.0 or newer), scan the QR code on the computer, and confirm the matching 6-digit code on both screens. No phone number, email address, or cloud account is required, and each phone chooses independently which albums to back up.
+Then open P-Pass on each family member's iPhone (iOS 16 or newer) or Android phone (Android 8.0 or newer), scan the QR code on the computer, and enter the 6-digit code shown on the phone into the computer to approve pairing. No phone number, email address, or cloud account is required, and each phone chooses independently which albums to back up.
 
 ## What everyday cross-platform use looks like
 
 Once paired to the same computer, every phone shares one photo library and cuts out manual file transfers:
 
 - **Independent backup rules per phone**: Android phones back up automatically in the background on Wi-Fi. iPhones back up while P-Pass is open; with **Send in the background** turned on, iOS can continue transfers overnight when plugged in on Wi-Fi, and on iOS 26 or newer hand-picked transfers keep running in the background with live progress on the Dynamic Island and lock screen. Family members who do not want to upload their entire gallery can select a single album to share or back up only new photos taken from today onward.
-- **Play iPhone Live Photos on Android**: Live Photos and 4K videos shot on an iPhone transfer to the computer as full original files. Android phones in the household can open the **Photos** tab in P-Pass to view and play Live Photos marked **LIVE** directly, without chat-app compression.
+- **Play iPhone Live Photos on Android**: Live Photos and 4K videos shot on an iPhone transfer to the computer as full original files. Android phones in the household can open the **Gallery** tab in P-Pass to view and play Live Photos marked **LIVE** directly, without chat-app compression.
 - **Filter by phone or family, and group into Shared albums**: As the library grows, use the **All**, **This phone**, and **Family** filters at the top of the timeline, and check the source device in any photo's details. For a trip or family milestone, collect photos into **Shared albums**. Deleting a shared album only removes that grouping and leaves every original file untouched.
 - **Separate folders per device on disk**: Originals from each phone land inside the computer's `originals` folder organized by `device ID / year / month`. Files from different phones never collide or overwrite each other, and you can open any of them directly in Finder or File Explorer.
 
