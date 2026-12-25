@@ -37,7 +37,9 @@
           "type": "string",
           "enum": [
             "zh",
-            "en"
+            "en",
+            "de",
+            "ja"
           ],
           "default": "zh"
         },

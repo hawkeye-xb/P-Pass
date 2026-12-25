@@ -1,0 +1,9 @@
+---
+import Base from '../../layouts/Base.astro';
+import Landing from '../../components/Landing.astro';
+import { organization, softwareApplication } from '../../schema';
+---
+
+<Base lang="de" alternates={{ en: '/', zh: '/zh/', de: '/de/', ja: '/ja/' }} jsonLd={[softwareApplication('de'), organization()]}>
+  <Landing lang="de" />
+</Base>

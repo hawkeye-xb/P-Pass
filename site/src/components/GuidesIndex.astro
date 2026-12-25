@@ -1,7 +1,7 @@
 ---
 import Base from '../layouts/Base.astro';
 import { getCollection } from 'astro:content';
-import { t, type Lang } from '../i18n/ui';
+import { guidePath, langGuidesHome, langHome, t, type Lang } from '../i18n/ui';
 import { breadcrumb } from '../schema';
 
 interface Props {
@@ -9,9 +9,15 @@ interface Props {
 }
 
 const { lang } = Astro.props;
-const mirror = lang === 'zh' ? '/guides/' : '/zh/guides/';
-const homePath = lang === 'zh' ? '/zh/' : '/';
-const listPath = lang === 'zh' ? '/zh/guides/' : '/guides/';
+const alternates: Partial<Record<Lang, string>> = {
+  en: '/guides/',
+  zh: '/zh/guides/',
+  de: '/de/guides/',
+  ja: '/ja/guides/',
+};
+const homePath = langHome(lang);
+const listPath = langGuidesHome(lang);
+const pageTitle = lang === 'en' || lang === 'zh' ? `${t(lang, 'guides.h1')} — P-Pass` : `${t(lang, 'guides.h1')} | P-Pass`;
 
 const guides = (
   await getCollection('guides', ({ data }) => {
@@ -27,9 +33,9 @@ const jsonLd = breadcrumb([
 
 <Base
   lang={lang}
-  title={`${t(lang, 'guides.h1')} — P-Pass`}
+  title={pageTitle}
   description={t(lang, 'guides.description')}
-  mirror={mirror}
+  alternates={alternates}
   jsonLd={jsonLd}
 >
   <section class="guides">
@@ -42,10 +48,7 @@ const jsonLd = breadcrumb([
       ) : (
         <ul class="guide-list">
           {guides.map((guide) => {
-            const href =
-              lang === 'en'
-                ? `/guides/${guide.id.replace(/-en$/, '')}/`
-                : `/zh/guides/${guide.id}/`;
+            const href = guidePath(lang, guide.id);
             return (
               <li>
                 <a href={href}>

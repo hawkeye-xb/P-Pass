@@ -4,8 +4,46 @@
  * reword; change only via the copy-review pipeline.
  */
 
-export const LANGS = ['en', 'zh'] as const;
+export const LANGS = ['en', 'zh', 'de', 'ja'] as const;
 export type Lang = (typeof LANGS)[number];
+
+export const HTML_LANG: Record<Lang, string> = {
+  en: 'en',
+  zh: 'zh-CN',
+  de: 'de',
+  ja: 'ja',
+};
+
+export const OG_LOCALE: Record<Lang, string> = {
+  en: 'en_US',
+  zh: 'zh_CN',
+  de: 'de_DE',
+  ja: 'ja_JP',
+};
+
+export const LANG_LABEL: Record<Lang, string> = {
+  en: 'EN',
+  zh: '中文',
+  de: 'DE',
+  ja: '日本語',
+};
+
+export function langHome(lang: Lang): string {
+  return lang === 'en' ? '/' : `/${lang}/`;
+}
+
+export function langGuidesHome(lang: Lang): string {
+  return lang === 'en' ? '/guides/' : `/${lang}/guides/`;
+}
+
+export function stripLangSuffix(id: string): string {
+  return id.replace(/-(?:en|de|ja)$/, '');
+}
+
+export function guidePath(lang: Lang, idOrSlug: string): string {
+  const slug = stripLangSuffix(idOrSlug);
+  return lang === 'en' ? `/guides/${slug}/` : `/${lang}/guides/${slug}/`;
+}
 
 export const ui = {
   en: {
@@ -13,6 +51,7 @@ export const ui = {
     'nav.blog': 'Blog',
     'nav.faq': 'FAQ',
     'nav.lang': '中文',
+    'nav.langLabel': 'Language',
     'hero.overline': "",
     'hero.h1': "Your family's photos, kept at home.",
     'hero.lede':
@@ -74,6 +113,7 @@ export const ui = {
     'nav.blog': '博客',
     'nav.faq': '常见问题',
     'nav.lang': 'English',
+    'nav.langLabel': '语言',
     'hero.overline': '',
     'hero.h1': '全家的照片，存在自己家里。',
     'hero.lede':
@@ -126,6 +166,126 @@ export const ui = {
     'guides.empty': '暂无指南。',
     'guides.description': 'P-Pass 使用指南：覆盖 iPhone、安卓、Mac 与 Windows 的扫码配对、独立文件夹备份、部分相册权限、外接硬盘存放、删图腾空间及 PhotoPrism 只读挂载操作。',
     'guide.back': '← 返回使用指南',
+  },
+  de: {
+    'nav.guides': 'Anleitungen',
+    'nav.blog': 'Blog',
+    'nav.faq': 'FAQ',
+    'nav.lang': 'DE',
+    'nav.langLabel': 'Sprache',
+    'hero.overline': '',
+    'hero.h1': 'Die Fotos deiner Familie bleiben zu Hause.',
+    'hero.lede':
+      'Jedes iPhone und Android-Handy in deiner Familie sichert Fotos automatisch auf deinen Computer zu Hause. Kein Konto, kein Cloud-Speicher.',
+    'hero.tagline': 'Eine gemeinsame Fotomediathek über iOS und Android hinweg, ohne eigenen Server.',
+    'hero.cta': 'P-Pass herunterladen',
+    'hero.cta.sub': 'Mac mit Apple Silicon · 64-Bit-Windows · Android 8.0+ · iPhone',
+    'hero.cta.mac': 'Für Mac laden',
+    'hero.cta.mac.sub': 'Apple Silicon',
+    'hero.cta.win': 'Für Windows laden',
+    'hero.cta.win.sub': '64-Bit-Windows',
+    'hero.cta.android': 'Für Android laden',
+    'hero.cta.android.sub': 'Android 8.0+',
+    'hero.cta.alt': 'Alle Downloads und Prüfsummen auf GitHub Releases',
+    'hero.cta.ios': 'Auf dem iPhone installieren',
+    'hero.cta.ios.sub': 'App Store (je nach Region) · iOS 16+',
+    'hero.cta.win.note':
+      'Das Windows-Installationsprogramm ist nicht code-signiert. Meldet SmartScreen „Der Computer wurde durch Windows geschützt“, klicke auf „Weitere Informationen“ und dann auf „Trotzdem ausführen“.',
+    'hero.cta.iphone': 'iPhone (ab iOS 16): App Store (Verfügbarkeit je nach App-Store-Region)',
+    'hero.cta.iphone.other': 'Festlandchina: Installation über TestFlight',
+    'hero.cta.iphone.steps': 'Installationshinweise (EN)',
+    'hero.cta.others': 'Auch für:',
+    'wechat.title': 'Diese Seite im Browser öffnen',
+    'wechat.ios': 'WeChat kann keine Apps installieren. Tippe oben rechts auf „···“ und wähle „In Safari öffnen“.',
+    'wechat.android': 'WeChat kann keine Apps herunterladen. Tippe oben rechts auf „···“ und wähle „Im Browser öffnen“.',
+    'wechat.close': 'OK',
+    'video.label': 'P-Pass in 30 Sekunden (Englisch)',
+    'video.fallback': 'Dein Browser kann dieses Video nicht abspielen.',
+    'video.download': 'Video herunterladen (MP4)',
+    'pillar1.title': 'Einmal koppeln, alle Handys sichern automatisch',
+    'pillar1.body':
+      'Dafür reicht der Computer, den du bereits zu Hause hast. Jedes Handy koppelst du einmal per QR-Code oder Kopplungscode, danach laufen die Backups automatisch und der Stand bleibt jederzeit sichtbar. Möchtest du zunächst nur einzelne Bilder übertragen, wählst du sie direkt aus, ohne die gesamte Fotomediathek freizugeben.',
+    'pillar2.title': 'Ende-zu-Ende-verschlüsselt',
+    'pillar2.body':
+      'Auf dem gesamten Weg vom Handy zum Computer bleiben deine Fotos Ende-zu-Ende-verschlüsselt, im Heim-WLAN genauso wie unterwegs.',
+    'pillar3.title': 'Originale in voller Auflösung',
+    'pillar3.body':
+      'Deine Fotos und Videos liegen unkomprimiert als normale Dateien auf deinem Computer und öffnen sich direkt im Ordner.',
+    'footer.repo': 'GitHub · Open Source (AGPL-3.0)',
+    'footer.privacy': 'Datenschutz (EN)',
+    'footer.terms': 'Nutzungsbedingungen (EN)',
+    'footer.changelog': 'Änderungsprotokoll',
+    'blog.h1': 'Blog',
+    'blog.sub': 'Technische Notizen und Architekturentscheidungen zum lokalen Foto-Backup auf deinen Computer.',
+    'blog.empty': 'Noch keine Beiträge.',
+    'blog.description': 'P-Pass Blog mit technischen Notizen und Entscheidungen zum lokalen Foto-Backup für Familien.',
+    'post.back': '← Zurück zum Blog',
+    'guides.h1': 'Anleitungen',
+    'guides.sub': 'Praxis-Anleitungen zum Sichern von iPhone- und Android-Fotos auf deinen Computer zu Hause.',
+    'guides.empty': 'Noch keine Anleitungen.',
+    'guides.description':
+      'P-Pass Anleitungen für iPhone, Android, Mac und Windows: lokales Foto-Backup, externe Festplatten, Speicherfreigabe und gemeinsame Familiennutzung.',
+    'guide.back': '← Zurück zu den Anleitungen',
+  },
+  ja: {
+    'nav.guides': 'ガイド',
+    'nav.blog': 'ブログ',
+    'nav.faq': 'FAQ',
+    'nav.lang': '日本語',
+    'nav.langLabel': '言語',
+    'hero.overline': '',
+    'hero.h1': '家族の写真を、自宅のパソコンに。',
+    'hero.lede':
+      '家族のiPhoneやAndroidで撮った写真を、自宅のパソコンへ自動でバックアップします。アカウント登録もクラウドもいりません。',
+    'hero.tagline': 'サーバーを立てずに使える、iPhoneとAndroid共通の家族向け写真バックアップ。',
+    'hero.cta': 'P-Passをダウンロード',
+    'hero.cta.sub': 'Appleシリコン搭載Mac · 64ビットWindows · Android 8.0以降 · iPhone',
+    'hero.cta.mac': 'Mac版をダウンロード',
+    'hero.cta.mac.sub': 'Appleシリコン',
+    'hero.cta.win': 'Windows版をダウンロード',
+    'hero.cta.win.sub': '64ビットWindows',
+    'hero.cta.android': 'Android版をダウンロード',
+    'hero.cta.android.sub': 'Android 8.0以降',
+    'hero.cta.alt': '全バージョンの配布物とチェックサム（GitHub Releases）',
+    'hero.cta.ios': 'iPhoneにインストール',
+    'hero.cta.ios.sub': 'App Storeから入手 · iOS 16以降',
+    'hero.cta.win.note':
+      'Windows版インストーラーにはコード署名がありません。SmartScreenで「WindowsによってPCが保護されました」と出たら、「詳細情報」を開いて「実行」を選んでください。',
+    'hero.cta.iphone': 'iPhone（iOS 16以降）：App Storeからインストール',
+    'hero.cta.iphone.other': '中国本土：TestFlightからインストール',
+    'hero.cta.iphone.steps': 'インストール手順（EN）',
+    'hero.cta.others': 'その他の対応環境：',
+    'wechat.title': 'ブラウザでこのページを開いてください',
+    'wechat.ios': 'WeChat内ではアプリをインストールできません。右上の「···」をタップし、「Safariで開く」を選んでください。',
+    'wechat.android': 'WeChat内ではアプリをダウンロードできません。右上の「···」をタップし、「ブラウザで開く」を選んでください。',
+    'wechat.close': '閉じる',
+    'video.label': '30秒でわかるP-Pass（英語字幕）',
+    'video.fallback': 'お使いのブラウザではこの動画を再生できません。',
+    'video.download': '動画をダウンロード（MP4）',
+    'pillar1.title': '一度つなげば、家族の写真が自動でたまる',
+    'pillar1.body':
+      '家にあるパソコンをそのまま保存先にできます。各スマホをQRコードかペアリングコードで一度つなげば、あとは自動でバックアップが進み、進捗も手元で確認できます。まずは少しだけ試したい場合は、写真へのアクセス許可なしで数枚だけ選んで送ることもできます。',
+    'pillar2.title': 'エンドツーエンド暗号化',
+    'pillar2.body':
+      'スマホからパソコンまでの通信はすべて暗号化されます。自宅のWi-Fiでも外出先の回線でも仕組みは同じです。',
+    'pillar3.title': '元の画質のまま保存',
+    'pillar3.body':
+      '写真も動画も圧縮せず、そのままの元ファイルとしてパソコンに保存します。通常のフォルダから直接開けます。',
+    'footer.repo': 'GitHub · オープンソース（AGPL-3.0）',
+    'footer.privacy': 'プライバシー (EN)',
+    'footer.terms': '利用規約 (EN)',
+    'footer.changelog': '変更履歴',
+    'blog.h1': 'ブログ',
+    'blog.sub': '自宅パソコンへの写真バックアップを支える設計判断と開発記録です。',
+    'blog.empty': 'まだ記事がありません。',
+    'blog.description': 'P-Passのブログ。家族向けローカル写真バックアップの設計判断や転送の信頼性に関する開発記録をまとめています。',
+    'post.back': '← ブログ一覧へ戻る',
+    'guides.h1': 'ガイド',
+    'guides.sub': 'iPhoneやAndroidの写真・動画を自宅のパソコンへバックアップするための実践ガイドです。',
+    'guides.empty': 'まだガイドがありません。',
+    'guides.description':
+      'P-Passの使い方ガイド。iPhone、Android、Mac、Windowsでの写真バックアップ、外付けHDDの運用、スマホの空き容量確保、家族での共有手順をまとめています。',
+    'guide.back': '← ガイド一覧へ戻る',
   },
 } as const;
 

@@ -23,11 +23,10 @@
  * display the two levels looked identical and the page read as one flat block.
  * Dark mode gets --idle here.
  */
-import { FAQ, FAQ_LEDE, FAQ_NAV_LABEL, FAQ_TITLE, FAQ_TOP, FAQ_TOP_LABEL } from '../i18n/faq';
-import type { Lang } from '../i18n/ui';
+import { FAQ, FAQ_LEDE, FAQ_NAV_LABEL, FAQ_TITLE, FAQ_TOP, FAQ_TOP_LABEL, type FaqLang } from '../i18n/faq';
 
 interface Props {
-  lang: Lang;
+  lang: FaqLang;
 }
 
 const { lang } = Astro.props;

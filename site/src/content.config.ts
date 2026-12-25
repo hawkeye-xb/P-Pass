@@ -10,7 +10,7 @@ function entrySchema(label: string) {
       description: z.string().optional(),
       date: z.coerce.date(),
       tags: z.array(z.string()).default([]),
-      lang: z.enum(['zh', 'en']).default('zh'),
+      lang: z.enum(['zh', 'en', 'de', 'ja']).default('zh'),
       draft: z.boolean().default(false),
     })
     .refine((d) => d.draft || !!d.description, {

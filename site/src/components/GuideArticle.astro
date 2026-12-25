@@ -2,21 +2,23 @@
 import Base from '../layouts/Base.astro';
 import { render, type CollectionEntry } from 'astro:content';
 import { SITE_DESCRIPTION } from '../consts';
-import { t, type Lang } from '../i18n/ui';
+import { langGuidesHome, langHome, t, type Lang } from '../i18n/ui';
 import { article, breadcrumb } from '../schema';
 
 interface Props {
   lang: Lang;
   guide: CollectionEntry<'guides'>;
   mirror?: string;
+  alternates?: Partial<Record<Lang, string>>;
 }
 
-const { lang, guide, mirror } = Astro.props;
+const { lang, guide, mirror, alternates } = Astro.props;
 const { title, description, date, tags } = guide.data;
 const { Content } = await render(guide);
 
-const homePath = lang === 'zh' ? '/zh/' : '/';
-const listPath = lang === 'zh' ? '/zh/guides/' : '/guides/';
+const homePath = langHome(lang);
+const listPath = langGuidesHome(lang);
+const pageTitle = lang === 'en' || lang === 'zh' ? `${title} — P-Pass` : `${title} | P-Pass`;
 
 const jsonLd = [
   breadcrumb([
@@ -34,7 +36,7 @@ const jsonLd = [
 ];
 ---
 
-<Base lang={lang} title={`${title} — P-Pass`} description={description} mirror={mirror} jsonLd={jsonLd}>
+<Base lang={lang} title={pageTitle} description={description} mirror={mirror} alternates={alternates} jsonLd={jsonLd}>
   <article class="guide">
     <header>
       <p class="meta">
