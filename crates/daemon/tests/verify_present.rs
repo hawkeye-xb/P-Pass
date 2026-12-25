@@ -592,6 +592,32 @@ async fn tc_core_048_controlled_set_library_and_relocate_complete_update_persist
     let trusted_b = TrustedLibraryRoot::open_verified(&lib_b, &platform_dir, &id).unwrap();
     assert!(trusted_b.is_valid());
     assert!(trusted_b.release_and_wait(Duration::from_secs(1)).await);
+
+    // 3) 回归：受控选库写入单文件物理锚点后，不提前建出 `libraries/<id>/` 数据目录，
+    //    老库迁移 `migrate_local::settle` 的原子 `rename(<id>.migrating -> <id>)` 正常通过且锚点完好。
+    let legacy_dir = dir.path().join("legacy-lib");
+    let legacy_local = dir.path().join("legacy-local");
+    fs::create_dir_all(legacy_dir.join(".ppf")).unwrap();
+    let legacy_db = Db::open(&daemon::layout::legacy::index_db(&legacy_dir))
+        .await
+        .unwrap();
+    legacy_db.close().await;
+    let legacy_loc = LibraryLocation::with(None, legacy_local.clone());
+    legacy_loc.set(legacy_dir.to_str().unwrap(), None).unwrap();
+    let legacy_id = daemon::layout::read_library_id(&legacy_dir).unwrap();
+    assert!(!daemon::layout::local_dir(&legacy_local, &legacy_id).exists());
+    let settled = daemon::migrate_local::settle(&legacy_dir, &legacy_local).await;
+    assert!(
+        matches!(settled, daemon::migrate_local::Settled::Local(_)),
+        "锚点文件不得阻塞老库迁移：{settled:?}"
+    );
+    let trusted_legacy =
+        TrustedLibraryRoot::open_verified(&legacy_dir, &legacy_local, &legacy_id).unwrap();
+    assert!(
+        trusted_legacy
+            .release_and_wait(Duration::from_secs(1))
+            .await
+    );
 }
 
 // ── TC-CORE-048：单次 RPC 中途换盘再换回 / 换上级目录不混卷 ────────────

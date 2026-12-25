@@ -24,8 +24,11 @@ pub const LIBRARY_ID_FILE: &str = "library-id";
 pub const LIBRARIES_DIR: &str = "libraries";
 /// 本机记的「当前库 ID」——库盘上的 ID 与它不同 = 那里是别的库，不往里写。
 pub const CURRENT_ID_FILE: &str = "current-library-id";
-/// #2478 / #2480：本机索引目录下记录的持久可信物理根锚点文件名。
-pub const TRUSTED_ROOT_ANCHOR_FILE: &str = "trusted-root.json";
+/// #2478 / #2480：本机 `libraries/` 下与 `<library_id>` 关联的持久可信物理根锚点文件后缀。
+///
+/// 独立存为 `<local_base>/libraries/<id>.trusted-root.json`，不提前创建 `<local_base>/libraries/<id>/`
+/// 数据目录，避免与老库迁移 `migrate_local::settle` 的原子目录 `rename(<id>.migrating -> <id>)` 冲突。
+pub const TRUSTED_ROOT_ANCHOR_SUFFIX: &str = ".trusted-root.json";
 /// 持久锚点格式版本号。
 const TRUSTED_ROOT_ANCHOR_VERSION: u32 = 1;
 /// `.ppf/library-id` 读取字节上限（防止异常大文件拖垮校验）。
@@ -221,9 +224,11 @@ pub struct TrustedRootAnchor {
     pub marker_identity: platform::PhysicalFileId,
 }
 
-/// `<local_base>/libraries/<id>/trusted-root.json`。
+/// `<local_base>/libraries/<id>.trusted-root.json`。
 pub fn trusted_root_anchor_path(local_base: &Path, id: &str) -> PathBuf {
-    local_dir(local_base, id).join(TRUSTED_ROOT_ANCHOR_FILE)
+    local_base
+        .join(LIBRARIES_DIR)
+        .join(format!("{id}{TRUSTED_ROOT_ANCHOR_SUFFIX}"))
 }
 
 /// 读取本机持久化的可信根锚点；缺失、损坏、版本不符或 ID 不匹配一律返 `None`（fail-closed）。
