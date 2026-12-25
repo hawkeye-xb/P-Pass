@@ -275,24 +275,42 @@ final class SafeCleanupProjectionTests: XCTestCase {
         let c2 = SafeCleanupCandidate(localIdentifier: "ph-2", orderIds: [2], source: .backedUpOrder, primaryHash: h2, estimatedBytes: 6_000)
 
         // 场景 A: 全量验真通过 → 直接删除并落账
-        let verifierAll = StubSubsetVerifier(verified: [h1, h2], missing: [])
+        let binding = VerifyBinding(
+            pairingId: "pair-subset",
+            libraryId: "0123456789abcdef0123456789abcdef",
+            daemonInstanceId: "fedcba9876543210fedcba9876543210",
+            rootFingerprint: projectionHash(0xee)
+        )
+        let verifierAll = StubSubsetVerifier(verified: [h1, h2], missing: [], binding: binding)
         let deleterAll = StubSubsetDeleter()
         let committerAll = StubSubsetCommitter()
-        let executorAll = SafeCleanupExecutor(verifier: verifierAll, deleter: deleterAll, ledgerCommitter: committerAll)
+        let executorAll = SafeCleanupExecutor(
+            verifier: verifierAll,
+            deleter: deleterAll,
+            ledgerCommitter: committerAll,
+            livePairingIdProvider: { binding.pairingId }
+        )
 
         let outcomeAll = try await executorAll.submit(candidates: [c1, c2])
         guard case .completed(let result) = outcomeAll else {
             return XCTFail("expected .completed, got \(outcomeAll)")
         }
         XCTAssertEqual(result.deletedCount, 2)
+        XCTAssertEqual(result.systemDeletedCount, 2)
+        XCTAssertFalse(result.ledgerCommitFailed)
         XCTAssertEqual(result.freedBytes, 10_000)
         XCTAssertEqual(committerAll.committedIds, ["ph-1", "ph-2"])
 
         // 场景 B: 部分缺失 → Fail-Closed 返回 needsPartialConfirmation，0 次系统删除调用
-        let verifierPartial = StubSubsetVerifier(verified: [h1], missing: [h2])
+        let verifierPartial = StubSubsetVerifier(verified: [h1], missing: [h2], binding: binding)
         let deleterPartial = StubSubsetDeleter()
         let committerPartial = StubSubsetCommitter()
-        let executorPartial = SafeCleanupExecutor(verifier: verifierPartial, deleter: deleterPartial, ledgerCommitter: committerPartial)
+        let executorPartial = SafeCleanupExecutor(
+            verifier: verifierPartial,
+            deleter: deleterPartial,
+            ledgerCommitter: committerPartial,
+            livePairingIdProvider: { binding.pairingId }
+        )
 
         let outcomePartial = try await executorPartial.submit(candidates: [c1, c2])
         guard case .needsPartialConfirmation(let plan) = outcomePartial else {
@@ -300,14 +318,20 @@ final class SafeCleanupProjectionTests: XCTestCase {
         }
         XCTAssertEqual(plan.verifiedCandidates.map(\.localIdentifier), ["ph-1"])
         XCTAssertEqual(plan.skippedMissingCount, 1)
+        XCTAssertEqual(plan.binding, binding)
         XCTAssertEqual(deleterPartial.deleteCallCount, 0)
         XCTAssertTrue(committerPartial.committedIds.isEmpty)
 
         // 场景 C: 电脑离线/断连 → Fail-Closed 抛错且 0 次删除
-        let verifierOffline = StubSubsetVerifier(verified: [], missing: [], error: SafeCleanupError.disconnected)
+        let verifierOffline = StubSubsetVerifier(verified: [], missing: [], binding: binding, error: SafeCleanupError.disconnected)
         let deleterOffline = StubSubsetDeleter()
         let committerOffline = StubSubsetCommitter()
-        let executorOffline = SafeCleanupExecutor(verifier: verifierOffline, deleter: deleterOffline, ledgerCommitter: committerOffline)
+        let executorOffline = SafeCleanupExecutor(
+            verifier: verifierOffline,
+            deleter: deleterOffline,
+            ledgerCommitter: committerOffline,
+            livePairingIdProvider: { binding.pairingId }
+        )
         do {
             _ = try await executorOffline.submit(candidates: [c1])
             XCTFail("expected disconnected error")
@@ -321,11 +345,13 @@ final class SafeCleanupProjectionTests: XCTestCase {
 private final class StubSubsetVerifier: SafeCleanupCapabilityVerifying, @unchecked Sendable {
     private let verified: [String]
     private let missing: [String]
+    private let binding: VerifyBinding
     private let error: Error?
 
-    init(verified: [String], missing: [String], error: Error? = nil) {
+    init(verified: [String], missing: [String], binding: VerifyBinding, error: Error? = nil) {
         self.verified = verified
         self.missing = missing
+        self.binding = binding
         self.error = error
     }
 
@@ -333,9 +359,14 @@ private final class StubSubsetVerifier: SafeCleanupCapabilityVerifying, @uncheck
         if let error { throw error }
     }
 
-    func verifyPresent(hashes: [String]) async throws -> AssetVerifyPresentReply {
+    func verifyPresent(hashes: [String], expectedBinding: VerifyBinding?) async throws -> AssetVerifyPresentReply {
         if let error { throw error }
-        return AssetVerifyPresentReply(verified: verified, missing: missing)
+        let wanted = Set(hashes)
+        return AssetVerifyPresentReply(
+            verified: verified.filter { wanted.contains($0) },
+            missing: missing.filter { wanted.contains($0) },
+            binding: binding
+        )
     }
 }
 
@@ -347,13 +378,19 @@ private final class StubSubsetDeleter: SystemPhotoDeleting, @unchecked Sendable 
         lock.lock(); defer { lock.unlock() }; return calls
     }
 
-    func validateDeletableCandidates(_ candidates: [SafeCleanupCandidate]) async -> PreDeleteValidationResult {
-        PreDeleteValidationResult(deletableIdentifiers: Set(candidates.map(\.localIdentifier)))
+    func prepareDeleteBatch(_ candidates: [SafeCleanupCandidate], batchAttemptId: String) async throws -> PreparedDeleteBatch {
+        PreparedDeleteBatch(batchAttemptId: batchAttemptId, submittedCandidates: candidates)
     }
 
-    func deleteAssets(candidates: [SafeCleanupCandidate]) async throws -> SystemDeleteBatchOutcome {
+    func executePreparedDeleteBatch(
+        _ prepared: PreparedDeleteBatch,
+        preHandoffCheck: @Sendable () -> PreHandoffCheckFailure?
+    ) async throws -> SystemDeleteHandoffOutcome {
+        if let failure = preHandoffCheck() {
+            return .abortedBeforeSystemCall(failure)
+        }
         lock.lock(); calls += 1; lock.unlock()
-        return .deleted(deletedIdentifiers: Set(candidates.map(\.localIdentifier)))
+        return .deleted(deletedIdentifiers: Set(prepared.submittedIds))
     }
 }
 

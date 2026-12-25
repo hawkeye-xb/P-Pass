@@ -4,8 +4,71 @@ import PPassCore
 import PPassMedia
 import UIKit
 
+/// 本机 `PHAssetResource` 同步元数据指纹（零持久 I/O、零 `requestData` 流读）。
+struct PhotoKitResourceSyncDescriptor: Equatable, Sendable {
+    let typeRaw: Int
+    let originalFilename: String
+    let uniformTypeIdentifier: String
+    let fileSizeBytes: Int64
+}
+
+/// 交接前零新增持久 I/O 同步核对的 `PHAsset` 精确状态快照。
+struct PhotoKitAssetSyncFingerprint: Equatable, Sendable {
+    let localIdentifier: String
+    let canDelete: Bool
+    let modificationDateMs: Int64?
+    let creationDateMs: Int64?
+    let mediaTypeRaw: Int
+    let mediaSubtypesRaw: UInt
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let resources: [PhotoKitResourceSyncDescriptor]
+    let syncVersionMatches: Bool
+    let uneditedMatches: Bool
+}
+
 /// 本机 PhotoKit 资产版本、未编辑核查与实况组合体积计算辅助（与 `IOSOriginalReader` 规则一致，纯离线读取）。
 enum PhotoKitAssetVersionChecker {
+    static func captureSyncFingerprint(
+        asset: PHAsset,
+        candidate: SafeCleanupCandidate
+    ) -> PhotoKitAssetSyncFingerprint {
+        let resources = PHAssetResource.assetResources(for: asset)
+        let descriptors = resources.map { resource in
+            PhotoKitResourceSyncDescriptor(
+                typeRaw: resource.type.rawValue,
+                originalFilename: resource.originalFilename,
+                uniformTypeIdentifier: resource.uniformTypeIdentifier,
+                fileSizeBytes: localResourceBytes(resource)
+            )
+        }
+        let uneditedOK = !candidate.requiresUneditedAsset
+            || isUneditedSavedAsset(asset: asset, resources: resources)
+        let syncVersionOK: Bool
+        if let expectedVersion = candidate.expectedSourceVersion, !expectedVersion.isEmpty {
+            syncVersionOK = matchesSourceVersionSynchronously(
+                orderVersion: expectedVersion,
+                asset: asset,
+                resources: resources
+            )
+        } else {
+            syncVersionOK = true
+        }
+        return PhotoKitAssetSyncFingerprint(
+            localIdentifier: asset.localIdentifier,
+            canDelete: asset.canPerform(.delete),
+            modificationDateMs: asset.modificationDate.map { Int64($0.timeIntervalSince1970 * 1000) },
+            creationDateMs: asset.creationDate.map { Int64($0.timeIntervalSince1970 * 1000) },
+            mediaTypeRaw: asset.mediaType.rawValue,
+            mediaSubtypesRaw: asset.mediaSubtypes.rawValue,
+            pixelWidth: asset.pixelWidth,
+            pixelHeight: asset.pixelHeight,
+            resources: descriptors,
+            syncVersionMatches: syncVersionOK,
+            uneditedMatches: uneditedOK
+        )
+    }
+
     static func isUneditedSavedAsset(asset: PHAsset, resources: [PHAssetResource]) -> Bool {
         let hasEdits = resources.contains {
             $0.type == .adjustmentData || $0.type == .fullSizePhoto || $0.type == .fullSizeVideo || $0.type == .fullSizePairedVideo
@@ -85,28 +148,141 @@ enum PhotoKitAssetVersionChecker {
     }
 }
 
-/// 系统相册删除端口的 PhotoKit 生产实现：仅使用 `PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(...) }`，
-/// 并在每批提交前实时复核 `asset.canPerform(.delete) == true` 与来源版本 / 未编辑状态未变（`INV-4`、`INV-5`、`INV-M3-9`）。
-final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable {
+/// 第 2 步完成异步筛选后在内存中保留的待提交载荷与同步终检指纹（零额外持久 I/O）。
+struct PreparedPhotoKitBatchToken: Sendable {
+    let prepared: PreparedDeleteBatch
+    let fingerprintsById: [String: PhotoKitAssetSyncFingerprint]
+    let observedBaselineGeneration: UInt64
+}
+
+/// PhotoKit 2 阶段删除驱动边界（生产直连 `PHPhotoLibrary.shared()` + `PHChangeObserver`，单测可无真机确定性验证零新增持久 I/O 终检交接）。
+protocol PhotoKitDeleteDriver: Sendable {
+    func prepareBatch(
+        _ candidates: [SafeCleanupCandidate],
+        batchAttemptId: String
+    ) async throws -> PreparedPhotoKitBatchToken
+
+    /// 零新增持久 I/O 同步复核：权限、变更观察令牌与本机资产同步指纹。
+    func validatePreparedSynchronously(_ token: PreparedPhotoKitBatchToken) -> PreHandoffCheckFailure?
+
+    /// 真正向系统回收站提交 `performChanges`。
+    func performSystemDelete(_ token: PreparedPhotoKitBatchToken) async throws -> SystemDeleteHandoffOutcome
+
+    /// 批次结束后释放内存中的观察与资产引用。
+    func releasePreparedBatch(batchAttemptId: String)
+}
+
+/// 监听活跃待提交批次的 `PHPhotoLibraryChangeObserver`：在 Step 2→Step 4 窗口内捕捉任一待删资产变更。
+private final class ActiveDeleteBatchChangeMonitor: NSObject, PHPhotoLibraryChangeObserver, @unchecked Sendable {
+    private let lock = NSLock()
+    private var registered = false
+    private var trackedAssetsByAttempt: [String: [String: PHAsset]] = [:]
+    private var mutatedIdsByAttempt: [String: Set<String>] = [:]
+    private var globalGeneration: UInt64 = 0
+
+    deinit {
+        stop()
+    }
+
+    func beginTracking(attemptId: String, assetsById: [String: PHAsset]) -> UInt64 {
+        let needsRegister: Bool = lock.withLock {
+            trackedAssetsByAttempt[attemptId] = assetsById
+            mutatedIdsByAttempt[attemptId] = []
+            if !registered {
+                registered = true
+                return true
+            }
+            return false
+        }
+        if needsRegister {
+            PHPhotoLibrary.shared().register(self)
+        }
+        return lock.withLock { globalGeneration }
+    }
+
+    func mutatedAssetIds(forAttemptId attemptId: String) -> Set<String> {
+        lock.withLock { mutatedIdsByAttempt[attemptId] ?? [] }
+    }
+
+    func endTracking(attemptId: String) {
+        let shouldUnregister: Bool = lock.withLock {
+            trackedAssetsByAttempt.removeValue(forKey: attemptId)
+            mutatedIdsByAttempt.removeValue(forKey: attemptId)
+            if registered && trackedAssetsByAttempt.isEmpty {
+                registered = false
+                return true
+            }
+            return false
+        }
+        if shouldUnregister {
+            PHPhotoLibrary.shared().unregisterChangeObserver(self)
+        }
+    }
+
+    func stop() {
+        let shouldUnregister: Bool = lock.withLock {
+            trackedAssetsByAttempt.removeAll()
+            mutatedIdsByAttempt.removeAll()
+            guard registered else { return false }
+            registered = false
+            return true
+        }
+        if shouldUnregister {
+            PHPhotoLibrary.shared().unregisterChangeObserver(self)
+        }
+    }
+
+    func photoLibraryDidChange(_ changeInstance: PHChange) {
+        lock.withLock {
+            globalGeneration &+= 1
+            for (attemptId, assets) in trackedAssetsByAttempt {
+                for (assetId, asset) in assets {
+                    if let details = changeInstance.changeDetails(for: asset),
+                       details.objectWasDeleted || details.assetContentChanged || details.objectAfterChanges == nil {
+                        mutatedIdsByAttempt[attemptId, default: []].insert(assetId)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// PhotoKit 生产驱动：仅使用 `PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(...) }`，
+/// 并在第 2 步异步版本核查完成后，于第 4 步交接点做零新增持久 I/O 的权限 + `PHChange` + 同步资源指纹终检。
+final class LivePhotoKitDeleteDriver: PhotoKitDeleteDriver, @unchecked Sendable {
     private let localLibrary: any LocalLibraryPort
+    private let changeMonitor = ActiveDeleteBatchChangeMonitor()
+    private let lock = NSLock()
+    private var preparedAssetsByAttempt: [String: [PHAsset]] = [:]
 
     init(localLibrary: any LocalLibraryPort) {
         self.localLibrary = localLibrary
     }
 
-    func validateDeletableCandidates(_ candidates: [SafeCleanupCandidate]) async -> PreDeleteValidationResult {
-        guard !candidates.isEmpty, localLibrary.currentPhotoAccess().canReadPhotos else {
-            return PreDeleteValidationResult(
-                deletableIdentifiers: [],
-                skippedCannotDeleteCount: candidates.count,
-                skippedVersionChangedCount: 0
-            )
+    func prepareBatch(
+        _ candidates: [SafeCleanupCandidate],
+        batchAttemptId: String
+    ) async throws -> PreparedPhotoKitBatchToken {
+        guard localLibrary.currentPhotoAccess().canReadPhotos else {
+            throw SafeCleanupError.photoLibraryPermissionDenied
+        }
+        guard !candidates.isEmpty else {
+            let empty = PreparedDeleteBatch(batchAttemptId: batchAttemptId, submittedCandidates: [])
+            return PreparedPhotoKitBatchToken(prepared: empty, fingerprintsById: [:], observedBaselineGeneration: 0)
         }
 
         let assetsById = Self.fetchAssetsById(candidates.map(\.localIdentifier))
-        var allowed: Set<String> = []
+        let baselineGen = changeMonitor.beginTracking(attemptId: batchAttemptId, assetsById: assetsById)
+
+        var submittedCandidates: [SafeCleanupCandidate] = []
+        var submittedAssets: [PHAsset] = []
+        var fingerprints: [String: PhotoKitAssetSyncFingerprint] = [:]
         var cannotDeleteCount = 0
         var versionChangedCount = 0
+
+        submittedCandidates.reserveCapacity(candidates.count)
+        submittedAssets.reserveCapacity(candidates.count)
+        fingerprints.reserveCapacity(candidates.count)
 
         for candidate in candidates {
             guard let asset = assetsById[candidate.localIdentifier], asset.canPerform(.delete) else {
@@ -114,39 +290,87 @@ final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable
                 continue
             }
             if await Self.matchesExpectedVersion(asset: asset, candidate: candidate) {
-                allowed.insert(candidate.localIdentifier)
+                let fp = PhotoKitAssetVersionChecker.captureSyncFingerprint(asset: asset, candidate: candidate)
+                guard fp.canDelete, fp.syncVersionMatches, fp.uneditedMatches else {
+                    versionChangedCount += 1
+                    continue
+                }
+                submittedCandidates.append(candidate)
+                submittedAssets.append(asset)
+                fingerprints[candidate.localIdentifier] = fp
             } else {
                 versionChangedCount += 1
             }
         }
 
-        return PreDeleteValidationResult(
-            deletableIdentifiers: allowed,
+        if submittedCandidates.isEmpty {
+            changeMonitor.endTracking(attemptId: batchAttemptId)
+        } else {
+            lock.withLock {
+                preparedAssetsByAttempt[batchAttemptId] = submittedAssets
+            }
+        }
+
+        let prepared = PreparedDeleteBatch(
+            batchAttemptId: batchAttemptId,
+            submittedCandidates: submittedCandidates,
             skippedCannotDeleteCount: cannotDeleteCount,
-            skippedVersionChangedCount: versionChangedCount
+            skippedVersionChangedCount: versionChangedCount,
+            localToken: "\(baselineGen):\(submittedCandidates.count)"
+        )
+        return PreparedPhotoKitBatchToken(
+            prepared: prepared,
+            fingerprintsById: fingerprints,
+            observedBaselineGeneration: baselineGen
         )
     }
 
-    func deleteAssets(candidates: [SafeCleanupCandidate]) async throws -> SystemDeleteBatchOutcome {
+    func validatePreparedSynchronously(_ token: PreparedPhotoKitBatchToken) -> PreHandoffCheckFailure? {
         guard localLibrary.currentPhotoAccess().canReadPhotos else {
-            throw SafeCleanupError.photoLibraryPermissionDenied
+            return .permissionDenied
         }
-        guard !candidates.isEmpty else {
-            return .deleted(deletedIdentifiers: [])
+        let mutated = changeMonitor.mutatedAssetIds(forAttemptId: token.prepared.batchAttemptId)
+        if !mutated.isEmpty {
+            return .assetVersionOrTokenChanged(changedIds: mutated.sorted())
         }
-        let assetsById = Self.fetchAssetsById(candidates.map(\.localIdentifier))
-        var toDelete: [PHAsset] = []
-        toDelete.reserveCapacity(candidates.count)
-        for candidate in candidates {
-            guard let asset = assetsById[candidate.localIdentifier], asset.canPerform(.delete) else {
+        let submitted = token.prepared.submittedCandidates
+        guard !submitted.isEmpty else { return nil }
+
+        // 零新增持久 I/O 同步复核：重查当前 PHAsset 元数据与资源描述，确认未在持久预登记期间被原地编辑/撤回/撤权
+        let freshAssets = Self.fetchAssetsById(submitted.map(\.localIdentifier))
+        var changedIds: [String] = []
+        var refreshedDeleteList: [PHAsset] = []
+        refreshedDeleteList.reserveCapacity(submitted.count)
+
+        for candidate in submitted {
+            guard let expectedFp = token.fingerprintsById[candidate.localIdentifier],
+                  let asset = freshAssets[candidate.localIdentifier] else {
+                changedIds.append(candidate.localIdentifier)
                 continue
             }
-            if await Self.matchesExpectedVersion(asset: asset, candidate: candidate) {
-                toDelete.append(asset)
+            let currentFp = PhotoKitAssetVersionChecker.captureSyncFingerprint(asset: asset, candidate: candidate)
+            if currentFp != expectedFp || !currentFp.canDelete || !currentFp.syncVersionMatches || !currentFp.uneditedMatches {
+                changedIds.append(candidate.localIdentifier)
+                continue
             }
+            refreshedDeleteList.append(asset)
+        }
+
+        if !changedIds.isEmpty {
+            return .assetVersionOrTokenChanged(changedIds: changedIds)
+        }
+        lock.withLock {
+            preparedAssetsByAttempt[token.prepared.batchAttemptId] = refreshedDeleteList
+        }
+        return nil
+    }
+
+    func performSystemDelete(_ token: PreparedPhotoKitBatchToken) async throws -> SystemDeleteHandoffOutcome {
+        let toDelete: [PHAsset] = lock.withLock {
+            preparedAssetsByAttempt[token.prepared.batchAttemptId] ?? []
         }
         guard !toDelete.isEmpty else {
-            return .deleted(deletedIdentifiers: [])
+            return .abortedBeforeSystemCall(.assetVersionOrTokenChanged(changedIds: token.prepared.submittedIds))
         }
         let submittedIds = Set(toDelete.map(\.localIdentifier))
         do {
@@ -160,6 +384,13 @@ final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable
             }
             throw SafeCleanupError.deletionFailed(error.localizedDescription)
         }
+    }
+
+    func releasePreparedBatch(batchAttemptId: String) {
+        lock.withLock {
+            _ = preparedAssetsByAttempt.removeValue(forKey: batchAttemptId)
+        }
+        changeMonitor.endTracking(attemptId: batchAttemptId)
     }
 
     private static func fetchAssetsById(_ identifiers: [String]) -> [String: PHAsset] {
@@ -205,8 +436,62 @@ final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable
     }
 }
 
-/// 每批系统删除成功后的立即持久化落账器（`INV-7`）：
-/// 1) `OrderStore.setSourceMissing(true)`；
+/// 系统相册删除端口的 PhotoKit 生产实现：严格按 2 阶段交接执行（先异步筛选，写入 `SUBMITTED_UNKNOWN` 后零新增持久 I/O 终检并调用 `performChanges`）。
+final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable {
+    private let driver: any PhotoKitDeleteDriver
+    private let lock = NSLock()
+    private var preparedTokens: [String: PreparedPhotoKitBatchToken] = [:]
+
+    convenience init(localLibrary: any LocalLibraryPort) {
+        self.init(driver: LivePhotoKitDeleteDriver(localLibrary: localLibrary))
+    }
+
+    init(driver: any PhotoKitDeleteDriver) {
+        self.driver = driver
+    }
+
+    func prepareDeleteBatch(
+        _ candidates: [SafeCleanupCandidate],
+        batchAttemptId: String
+    ) async throws -> PreparedDeleteBatch {
+        let token = try await driver.prepareBatch(candidates, batchAttemptId: batchAttemptId)
+        if !token.prepared.submittedCandidates.isEmpty {
+            lock.withLock {
+                preparedTokens[batchAttemptId] = token
+            }
+        }
+        return token.prepared
+    }
+
+    func executePreparedDeleteBatch(
+        _ prepared: PreparedDeleteBatch,
+        preHandoffCheck: @Sendable () -> PreHandoffCheckFailure?
+    ) async throws -> SystemDeleteHandoffOutcome {
+        defer {
+            lock.withLock {
+                _ = preparedTokens.removeValue(forKey: prepared.batchAttemptId)
+            }
+            driver.releasePreparedBatch(batchAttemptId: prepared.batchAttemptId)
+        }
+        guard let token: PreparedPhotoKitBatchToken = lock.withLock({ preparedTokens[prepared.batchAttemptId] }) else {
+            return .abortedBeforeSystemCall(.assetVersionOrTokenChanged(changedIds: prepared.submittedIds))
+        }
+        // 交接点零新增持久 I/O 同步终检：取消 / 实时 pairingId / 证据时效 / 本机权限与精确版本变更令牌
+        if let failure = preHandoffCheck() {
+            return .abortedBeforeSystemCall(failure)
+        }
+        if let localFailure = driver.validatePreparedSynchronously(token) {
+            return .abortedBeforeSystemCall(localFailure)
+        }
+        if let failure = preHandoffCheck() {
+            return .abortedBeforeSystemCall(failure)
+        }
+        return try await driver.performSystemDelete(token)
+    }
+}
+
+/// 每批系统删除成功后的立即持久化落账器（`INV-7` / `INV-2478-4`）：
+/// 1) 校验 `OrderStore` 行仍匹配精确 `mediaId` 与 `expectedSourceVersion` 后幂等写 `setSourceMissing(true)`；
 /// 2) 按实际被删 `(hash, localIdentifier)` 精准移除 `SavedToGalleryStore` 映射；
 /// 3) 按实际被删 `(hash, localIdentifier)` 精准失效 `LocalLibraryPort`（保留同哈希另一存活副本）。
 final class LiveSafeCleanupLedgerCommitter: SafeCleanupLedgerCommitting, @unchecked Sendable {
@@ -230,7 +515,17 @@ final class LiveSafeCleanupLedgerCommitter: SafeCleanupLedgerCommitting, @unchec
         var deletedEntries: [(hash: String, localIdentifier: String)] = []
         for item in batch {
             for orderId in item.orderIds where seenOrderIds.insert(orderId).inserted {
-                _ = try orders.setSourceMissing(orderId, missing: true, audit: nil)
+                if let order = try orders.get(orderId) {
+                    guard order.mediaId == item.localIdentifier, order.state == .confirmed else {
+                        continue
+                    }
+                    if let expectedVersion = item.expectedSourceVersion,
+                       !expectedVersion.isEmpty,
+                       order.sourceVersion != expectedVersion {
+                        continue
+                    }
+                    _ = try orders.setSourceMissing(orderId, missing: true, audit: nil)
+                }
             }
             for hash in item.hashesToUnbind {
                 let normalized = hash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -262,13 +557,15 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     private let canWriteAndCleanup: @Sendable () -> Bool
     private let onBatchFreedBytes: (@Sendable (Int64) -> Void)?
 
-    private let deleter: PhotoKitSafeCleanupDeleter
+    private let deleter: any SystemPhotoDeleting
     private let ledgerCommitter: LiveSafeCleanupLedgerCommitter
+    private let journalStore: any SafeCleanupBatchJournalStoring
 
     private let lock = NSLock()
     private var cachedCapabilities: [String]?
     private var cachedRole: CleanupPeerRole?
     private var cachedPool: SafeCleanupSnapshotPool?
+    private var activePairingId: String?
     private var poolGeneration: UInt64 = 0
     private var libraryObserver: SafeCleanupPhotoLibraryObserver?
 
@@ -285,7 +582,9 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         logger: CoreLogger,
         nowMs: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         canWriteAndCleanup: @escaping @Sendable () -> Bool = { true },
-        onBatchFreedBytes: (@Sendable (Int64) -> Void)? = nil
+        onBatchFreedBytes: (@Sendable (Int64) -> Void)? = nil,
+        deleter: (any SystemPhotoDeleting)? = nil,
+        journalStore: (any SafeCleanupBatchJournalStoring)? = nil
     ) {
         self.clientProvider = clientProvider
         self.pairingStore = pairingStore
@@ -300,12 +599,18 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         self.nowMs = nowMs
         self.canWriteAndCleanup = canWriteAndCleanup
         self.onBatchFreedBytes = onBatchFreedBytes
-        self.deleter = PhotoKitSafeCleanupDeleter(localLibrary: localLibrary)
+        self.deleter = deleter ?? PhotoKitSafeCleanupDeleter(localLibrary: localLibrary)
         self.ledgerCommitter = LiveSafeCleanupLedgerCommitter(
             orders: orders,
             savedToGalleryStore: savedToGalleryStore,
             localLibrary: localLibrary
         )
+        self.journalStore = journalStore ?? FileSafeCleanupBatchJournalStore(
+            directory: savedToGalleryStore.storageDirectory,
+            logger: logger
+        )
+        self.activePairingId = Self.resolveActivePairingId(pairingStore: pairingStore, pairingLoss: pairingLoss)
+        reconcilePendingJournalOnStartup()
     }
 
     deinit {
@@ -332,11 +637,58 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     }
 
     func resetSessionState() {
+        let refreshedPairing = Self.resolveActivePairingId(pairingStore: pairingStore, pairingLoss: pairingLoss)
         lock.withLock {
             cachedCapabilities = nil
             cachedRole = nil
             cachedPool = nil
+            activePairingId = refreshedPairing
             poolGeneration &+= 1
+        }
+    }
+
+    private func refreshCachedActivePairingId() {
+        let refreshed = Self.resolveActivePairingId(pairingStore: pairingStore, pairingLoss: pairingLoss)
+        lock.withLock {
+            activePairingId = refreshed
+        }
+    }
+
+    /// 零磁盘 I/O 实时配对 ID 读数（供 Step 4 交接点同步终检调用）。
+    private func liveActivePairingIdZeroIO() -> String? {
+        guard let cached = lock.withLock({ activePairingId }), !cached.isEmpty else {
+            return nil
+        }
+        guard !pairingLoss.isLost(pairingId: cached) else {
+            return nil
+        }
+        return cached
+    }
+
+    private static func resolveActivePairingId(pairingStore: PairingStore, pairingLoss: PairingLoss) -> String? {
+        guard let record = pairingStore.load(),
+              !record.lost,
+              !record.pairingId.isEmpty,
+              !pairingLoss.isLost(pairingId: record.pairingId) else {
+            return nil
+        }
+        return record.pairingId
+    }
+
+    /// 冷启动单槽对账：遇 `SYSTEM_CONFIRMED` 立即幂等补账清槽；遇 `SUBMITTED_UNKNOWN` 直接清槽计 0 成功，绝不重发系统删除。
+    private func reconcilePendingJournalOnStartup() {
+        do {
+            let summary = try makeExecutor().reconcilePendingJournal()
+            switch summary {
+            case .none:
+                break
+            case .clearedUnknown(let attemptId, let itemCount):
+                logger.log("safe-cleanup: startup cleared unconfirmed batch \(attemptId) (\(itemCount) items, 0 credited)")
+            case .reconciledSystemConfirmed(let attemptId, let itemCount):
+                logger.log("safe-cleanup: startup reconciled confirmed batch \(attemptId) (\(itemCount) items)")
+            }
+        } catch {
+            logger.log("safe-cleanup: startup pending journal reconciliation deferred: \(error.localizedDescription)")
         }
     }
 
@@ -403,8 +755,10 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
               !record.pairingId.isEmpty,
               !pairingLoss.isLost(pairingId: record.pairingId),
               let client = clientProvider() else {
+            lock.withLock { activePairingId = nil }
             return
         }
+        lock.withLock { activePairingId = record.pairingId }
         do {
             let hello = try await ProtoSafeCleanupVerifier.runBounded(
                 timeoutMs: SafeCleanupProto.verifyTimeoutMs,
@@ -417,6 +771,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                 lock.withLock {
                     cachedCapabilities = nil
                     cachedRole = .unknown
+                    activePairingId = nil
                 }
                 return
             }
@@ -436,6 +791,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     lock.withLock {
                         cachedCapabilities = nil
                         cachedRole = .unknown
+                        activePairingId = nil
                     }
                 default:
                     break
@@ -817,6 +1173,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         guard canWriteAndCleanup() else {
             throw EntitlementGateError.readOnlyBlocked
         }
+        refreshCachedActivePairingId()
         if lock.withLock({ cachedCapabilities == nil }) {
             await refreshDesktopCapability()
         }
@@ -842,6 +1199,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         guard canWriteAndCleanup() else {
             throw EntitlementGateError.readOnlyBlocked
         }
+        refreshCachedActivePairingId()
         let executor = makeExecutor()
         defer { invalidatePool() }
         return try await executor.executeDeletion(plan: plan, onProgress: onProgress)
@@ -888,6 +1246,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
                     self?.lock.withLock {
                         self?.cachedCapabilities = nil
                         self?.cachedRole = .unknown
+                        self?.activePairingId = nil
                     }
                 }
             }
@@ -896,6 +1255,11 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
             verifier: verifier,
             deleter: deleter,
             ledgerCommitter: ledgerCommitter,
+            journalStore: journalStore,
+            livePairingIdProvider: { [weak self] in
+                self?.liveActivePairingIdZeroIO()
+            },
+            wallNowMs: nowMs,
             onBatchCommitted: onBatchFreedBytes
         )
     }

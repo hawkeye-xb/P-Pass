@@ -104,6 +104,7 @@ public enum DisconnectState: CaseIterable, Sendable {
     case definitiveNotices
     case sentinel
     case savedToGallery
+    case safeCleanupPendingBatch
     case pairingRemovedNotice
     case reviewPrompt
     case trialLedger
@@ -154,6 +155,7 @@ public enum DisconnectState: CaseIterable, Sendable {
         case .definitiveNotices: return DefinitiveNoticeStore.fileName
         case .sentinel: return SentinelStore.fileName
         case .savedToGallery: return SavedToGalleryStore.fileName
+        case .safeCleanupPendingBatch: return FileSafeCleanupBatchJournalStore.fileName
         case .pairingRemovedNotice: return PairingRemovedNoticeStore.fileName
         case .reviewPrompt: return ReviewPromptPrefs.fileName
         case .trialLedger: return EntitlementConstants.trialLedgerKeychainIdentifier
@@ -164,7 +166,7 @@ public enum DisconnectState: CaseIterable, Sendable {
         switch self {
         case .pairing, .legacyUnpairOutbox, .backgroundWakePlan, .legacyPlaintextIdentity,
              .originalVideoCache, .thumb256BucketCache, .large1440BucketCache, .videoSegmentsBucketCache, .originalsBucketCache,
-             .offlineMetadataIndex, .originalShareTemp, .batchShareTemp, .fetchScratch, .savedToGallery, .pickedBatch, .pickedScratch,
+             .offlineMetadataIndex, .originalShareTemp, .batchShareTemp, .fetchScratch, .savedToGallery, .safeCleanupPendingBatch, .pickedBatch, .pickedScratch,
              .pendingFullPhotoAccess: return .clear
         case .flowRuntime, .scheduledWakes, .mediaChangeObserver, .thumbnailMemoryCache: return .stop
         case .autoBackupPrefs: return .reset
@@ -212,6 +214,7 @@ public enum DisconnectState: CaseIterable, Sendable {
         case .definitiveNotices: return "#130/#981：失败通知的去重状态（已为哪个配对代号发过、上次相册档位 / 后台刷新状态）；对位 Android definitive_notices.json（KEEP）——清掉会让下次评估把现状当基线重发"
         case .sentinel: return "\(undecidedBasis)：「3 天没连上电脑」哨兵（SENT-01），Android 断开从来没碰过"
         case .savedToGallery: return "#1152：「保存到相册」的去重记录（内容哈希 → 相册 localIdentifier），记着这台电脑的哪些照片存进过本机相册，断开清掉；原先在 UserDefaults（清不掉、进备份），现在是存储根里的文件（整个存储根不进备份）。iOS 独有（Android 的「已保存」是 MediaStore 里的现成条目，没有这份记录）"
+        case .safeCleanupPendingBatch: return "#2478：手机安全释放单槽预登记日志（safe_cleanup_pending_batch.json），绑定当次配对批次（SUBMITTED_UNKNOWN / SYSTEM_CONFIRMED），断开清掉"
         case .pairingRemovedNotice: return "#1964：被电脑端移除配对、「被拒即清理」删掉本地配对后的一次性说明标记（对位 Android PairingRemovedNoticeStore，#1219）。标记在清理**之后**写入，必须活过这次清理，用户在下一次未配对页看到说明后由界面清掉；重新配对成功也会顺手清。断开清单本身不碰它"
         case .reviewPrompt: return "#2246（iOS 独有）：首页静默评分轻提示条与「更多」页评分入口的终身仅一次交互记录（review_prompt_prefs.json，KEEP）。同一用户终身最多触达一次，断开与换电脑不重置"
         case .trialLedger: return "#2356（iOS 独有）：本机 Keychain 30+7 试用账本（kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly，KEEP）。断开配对、换电脑与同设备重装均不清除"

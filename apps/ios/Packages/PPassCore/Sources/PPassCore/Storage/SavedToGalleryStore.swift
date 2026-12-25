@@ -48,6 +48,11 @@ public struct SavedToGalleryStore: Sendable {
         self.logger = logger
     }
 
+    /// 所在存储根目录（供同目录单槽预登记等非核心状态复用，不引入额外路径依赖）。
+    public var storageDirectory: URL {
+        url.deletingLastPathComponent()
+    }
+
     public func allEntries() -> [String: SavedToGalleryEntry] {
         JSONFile.lock.lock(); defer { JSONFile.lock.unlock() }
         guard let raw = JSONFile.read([String: SavedToGalleryEntry].self, url, logger: logger) else { return [:] }

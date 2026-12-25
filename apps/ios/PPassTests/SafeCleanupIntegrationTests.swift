@@ -206,28 +206,40 @@ final class SafeCleanupIntegrationTests: XCTestCase {
     }
 
     private final class FixedVerifier: SafeCleanupCapabilityVerifying, @unchecked Sendable {
+        let binding = VerifyBinding(
+            pairingId: "pair-int",
+            libraryId: "0123456789abcdef0123456789abcdef",
+            daemonInstanceId: "fedcba9876543210fedcba9876543210",
+            rootFingerprint: integrationHash(0xef)
+        )
         func checkDesktopCapability() async throws {}
-        func verifyPresent(hashes: [String]) async throws -> AssetVerifyPresentReply {
-            AssetVerifyPresentReply(verified: hashes, missing: [])
+        func verifyPresent(hashes: [String], expectedBinding: VerifyBinding?) async throws -> AssetVerifyPresentReply {
+            AssetVerifyPresentReply(verified: hashes, missing: [], binding: binding)
         }
     }
 
     private final class ScriptedDeleter: SystemPhotoDeleting, @unchecked Sendable {
         private let lock = NSLock()
         private var index = 0
-        private let outcomes: [SystemDeleteBatchOutcome?]
+        private let outcomes: [SystemDeleteHandoffOutcome?]
         private let onBatchStart: ((Int) -> Void)?
 
-        init(outcomes: [SystemDeleteBatchOutcome?], onBatchStart: ((Int) -> Void)? = nil) {
+        init(outcomes: [SystemDeleteHandoffOutcome?], onBatchStart: ((Int) -> Void)? = nil) {
             self.outcomes = outcomes
             self.onBatchStart = onBatchStart
         }
 
-        func validateDeletableCandidates(_ candidates: [SafeCleanupCandidate]) async -> PreDeleteValidationResult {
-            PreDeleteValidationResult(deletableIdentifiers: Set(candidates.map(\.localIdentifier)))
+        func prepareDeleteBatch(_ candidates: [SafeCleanupCandidate], batchAttemptId: String) async throws -> PreparedDeleteBatch {
+            PreparedDeleteBatch(batchAttemptId: batchAttemptId, submittedCandidates: candidates)
         }
 
-        func deleteAssets(candidates: [SafeCleanupCandidate]) async throws -> SystemDeleteBatchOutcome {
+        func executePreparedDeleteBatch(
+            _ prepared: PreparedDeleteBatch,
+            preHandoffCheck: @Sendable () -> PreHandoffCheckFailure?
+        ) async throws -> SystemDeleteHandoffOutcome {
+            if let failure = preHandoffCheck() {
+                return .abortedBeforeSystemCall(failure)
+            }
             let batchIdx = lock.withLock { () -> Int in
                 let current = index
                 index += 1
@@ -235,7 +247,7 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             }
             onBatchStart?(batchIdx)
             guard batchIdx < outcomes.count, let scripted = outcomes[batchIdx] else {
-                return .deleted(deletedIdentifiers: Set(candidates.map(\.localIdentifier)))
+                return .deleted(deletedIdentifiers: Set(prepared.submittedIds))
             }
             return scripted
         }
@@ -587,10 +599,12 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             }
         )
 
+        let verifier = FixedVerifier()
         let executor = SafeCleanupExecutor(
-            verifier: FixedVerifier(),
+            verifier: verifier,
             deleter: deleter,
             ledgerCommitter: committer,
+            livePairingIdProvider: { verifier.binding.pairingId },
             verifyBatchMax: 200,
             deleteBatchMax: 2
         )
@@ -998,8 +1012,9 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         L.apply(.zh, defaults: defaults)
         // 二级清单入口行
         XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_review_list_entry", 2)))
-        // 克制脚注与必要摘要
+        // 克制脚注与必要摘要（含 #2478 弹窗期间无法跨端锁盘与回收站边界说明）
         XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_footnote_summary")))
+        XCTAssertTrue(joinedConfirmFull.contains(L.s("ios_cleanup_footnote_window_boundary")))
         XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_excluded_live_incomplete", 1)))
         XCTAssertTrue(joinedConfirmFull.contains(L.f("ios_cleanup_folder_readonly_hint", 1, 3)))
         // 吸底主按钮带可释放容量（「释放 X MB」）
@@ -1502,5 +1517,157 @@ final class SafeCleanupIntegrationTests: XCTestCase {
         XCTAssertTrue(TimelineFilter.all.keeps(mine) && TimelineFilter.all.keeps(family))
         XCTAssertTrue(TimelineFilter.local.keeps(mine) && !TimelineFilter.local.keeps(family))
         XCTAssertTrue(!TimelineFilter.family.keeps(mine) && TimelineFilter.family.keeps(family))
+    }
+
+    // MARK: - #2478 App 层交接终检、精确版本幂等补账、ledgerCommitFailed 结果页与四语文案校验
+    func test2478PhotoKitDeleterHandoffExactVersionLedgerAndResultPresentation() async throws {
+        // 1. PhotoKitSafeCleanupDeleter 2 阶段交接：prepare -> 持久写窗口内资产变版本或超龄 -> performSystemDelete 调用 = 0
+        final class FakeDriver: PhotoKitDeleteDriver, @unchecked Sendable {
+            private let lock = NSLock()
+            var syncFailure: PreHandoffCheckFailure?
+            var performCalls = 0
+            var releasedAttemptIds: [String] = []
+
+            func prepareBatch(_ candidates: [SafeCleanupCandidate], batchAttemptId: String) async throws -> PreparedPhotoKitBatchToken {
+                let prepared = PreparedDeleteBatch(batchAttemptId: batchAttemptId, submittedCandidates: candidates, localToken: "gen-1")
+                return PreparedPhotoKitBatchToken(prepared: prepared, fingerprintsById: [:], observedBaselineGeneration: 1)
+            }
+
+            func validatePreparedSynchronously(_ token: PreparedPhotoKitBatchToken) -> PreHandoffCheckFailure? {
+                lock.withLock { syncFailure }
+            }
+
+            func performSystemDelete(_ token: PreparedPhotoKitBatchToken) async throws -> SystemDeleteHandoffOutcome {
+                lock.withLock { performCalls += 1 }
+                return .deleted(deletedIdentifiers: Set(token.prepared.submittedIds))
+            }
+
+            func releasePreparedBatch(batchAttemptId: String) {
+                lock.withLock { releasedAttemptIds.append(batchAttemptId) }
+            }
+        }
+
+        let cand = SafeCleanupCandidate(
+            localIdentifier: "ph-handoff-1",
+            orderIds: [1],
+            source: .backedUpOrder,
+            primaryHash: integrationHash(0x9a),
+            estimatedBytes: 2_048,
+            expectedSourceVersion: "1:original"
+        )
+        let driver = FakeDriver()
+        let deleter = PhotoKitSafeCleanupDeleter(driver: driver)
+
+        // 1a. 预登记后同一 PHAsset 换版本 -> 0 次 performChanges，且释放观察令牌
+        let p1 = try await deleter.prepareDeleteBatch([cand], batchAttemptId: "att-vchange")
+        driver.syncFailure = .assetVersionOrTokenChanged(changedIds: ["ph-handoff-1"])
+        let out1 = try await deleter.executePreparedDeleteBatch(p1, preHandoffCheck: { nil })
+        XCTAssertEqual(out1, .abortedBeforeSystemCall(.assetVersionOrTokenChanged(changedIds: ["ph-handoff-1"])))
+        XCTAssertEqual(driver.performCalls, 0)
+        XCTAssertEqual(driver.releasedAttemptIds, ["att-vchange"])
+
+        // 1b. 预登记耗时耗尽证据有效期 -> 0 次 performChanges
+        driver.syncFailure = nil
+        let p2 = try await deleter.prepareDeleteBatch([cand], batchAttemptId: "att-expired")
+        let out2 = try await deleter.executePreparedDeleteBatch(p2, preHandoffCheck: { .evidenceExpired })
+        XCTAssertEqual(out2, .abortedBeforeSystemCall(.evidenceExpired))
+        XCTAssertEqual(driver.performCalls, 0)
+
+        // 1c. 终检全通过 -> 精确提交 1 次
+        let p3 = try await deleter.prepareDeleteBatch([cand], batchAttemptId: "att-ok")
+        let out3 = try await deleter.executePreparedDeleteBatch(p3, preHandoffCheck: { nil })
+        XCTAssertEqual(out3, .deleted(deletedIdentifiers: ["ph-handoff-1"]))
+        XCTAssertEqual(driver.performCalls, 1)
+
+        // 2. LiveSafeCleanupLedgerCommitter 精确版本校验与幂等重放
+        let dir = try makeTempDir()
+        let orders = try SQLiteOrderStore(directory: dir)
+        try orders.claimOwner("desktop-2478", idFloor: 0)
+        let hMatch = integrationHash(0x9b)
+        let hMismatch = integrationHash(0x9c)
+        let orderMatch = try orders.insert(NewOrder(
+            mediaId: "ph-match",
+            sourceVersion: "1:original",
+            bucketId: "a",
+            contentHash: hMatch,
+            state: .confirmed,
+            pairingId: "pair-1"
+        ))
+        let orderMismatch = try orders.insert(NewOrder(
+            mediaId: "ph-mismatch",
+            sourceVersion: "1:adj:newver",
+            bucketId: "a",
+            contentHash: hMismatch,
+            state: .confirmed,
+            pairingId: "pair-1"
+        ))
+        let savedStore = SavedToGalleryStore(directory: dir)
+        try savedStore.remember(hash: hMatch, localIdentifier: "ph-match")
+        let localLib = LocalFirstOriginals(
+            reader: FakeOriginalReader(),
+            loadIndex: { LocalSourceIndex.read(from: orders) },
+            orderStore: orders,
+            savedStore: savedStore
+        )
+        let committer = LiveSafeCleanupLedgerCommitter(
+            orders: orders,
+            savedToGalleryStore: savedStore,
+            localLibrary: localLib
+        )
+        let batch = [
+            SafeCleanupCandidate(localIdentifier: "ph-match", orderIds: [orderMatch.id], source: .both, primaryHash: hMatch, expectedSourceVersion: "1:original"),
+            SafeCleanupCandidate(localIdentifier: "ph-mismatch", orderIds: [orderMismatch.id], source: .backedUpOrder, primaryHash: hMismatch, expectedSourceVersion: "1:original"),
+        ]
+        // 连续两次幂等落账：版本匹配行标 missing，版本已变行原样保留
+        try committer.commitDeletedBatch(batch)
+        try committer.commitDeletedBatch(batch)
+        XCTAssertEqual(try orders.get(orderMatch.id)?.sourceMissing, true)
+        XCTAssertEqual(try orders.get(orderMismatch.id)?.sourceMissing, false)
+        XCTAssertNil(savedStore.localIdentifier(for: hMatch))
+
+        // 3. ledgerCommitFailed 结果页：展示中性图标 + 补账提示，且抑制 App Store 评分弹窗
+        L.apply(.zh, defaults: defaults)
+        let ledgerFailedResult = SafeCleanupExecutionResult(
+            deletedCount: 3,
+            systemDeletedCount: 3,
+            ledgerCommitFailed: true,
+            freedBytes: 6_144,
+            committedBatches: 0,
+            totalBatches: 1,
+            skippedMissingCount: 0,
+            skippedCannotDeleteCount: 0,
+            cancelledMidWay: false,
+            includesCloudOptimizedItems: false
+        )
+        let ledgerFailedView = SafeCleanupResultContent(result: ledgerFailedResult, onDone: {})
+        let ledgerFailedSymbols = extractRenderedSwiftUISymbols(in: ledgerFailedView)
+        XCTAssertTrue(ledgerFailedSymbols.contains("info.circle"))
+        XCTAssertFalse(ledgerFailedSymbols.contains("checkmark.circle.fill"))
+        let ledgerFailedTexts = extractRenderedSwiftUITexts(in: ledgerFailedView).joined(separator: "\n")
+        XCTAssertTrue(ledgerFailedTexts.contains(L.s("ios_cleanup_result_ledger_commit_failed_note")))
+        let (memberApp, _, _) = try makeApp(dir: dir)
+        XCTAssertFalse(memberApp.shouldRequestCleanupReview(for: ledgerFailedResult))
+
+        // 4. 新错误文案映射覆盖所有新增 SafeCleanupError，且英文/德文/日文无中文泄露
+        for lang in [AppLanguage.en, .de, .ja, .zh] {
+            L.apply(lang, defaults: defaults)
+            let keys = [
+                "ios_cleanup_footnote_window_boundary",
+                "ios_cleanup_error_reverify_changed",
+                "ios_cleanup_result_ledger_commit_failed_note",
+            ]
+            for key in keys {
+                let text = L.s(key)
+                XCTAssertFalse(text.isEmpty)
+                XCTAssertNotEqual(text, key)
+                if lang != .zh {
+                    XCTAssertFalse(text.contains("电脑") || text.contains("删除") || text.contains("原图"), "non-zh leaked Chinese in \(lang):\(key)")
+                }
+            }
+            XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .bindingMismatch("x")), L.s("ios_cleanup_error_library_unavailable"))
+            XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .reverificationFailed(missingCount: 1)), L.s("ios_cleanup_error_reverify_changed"))
+            XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .evidenceExpired), L.s("ios_cleanup_error_reverify_changed"))
+            XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .localStateChanged), L.s("ios_cleanup_error_reverify_changed"))
+        }
     }
 }

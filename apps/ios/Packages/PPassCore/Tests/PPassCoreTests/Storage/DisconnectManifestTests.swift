@@ -32,6 +32,16 @@ final class DisconnectManifestTests: XCTestCase {
         try DefinitiveNoticeStore(directory: root).save(DefinitiveNoticeState(notifiedLostPairingId: "e"))
         try SentinelStore(directory: root).recordReachable(now: 1)
         try SavedToGalleryStore(directory: root).remember(hash: "h", localIdentifier: "L")
+        try FileSafeCleanupBatchJournalStore(directory: root).save(
+            SafeCleanupPendingBatchRecord(
+                phase: .submittedUnknown,
+                batchAttemptId: "attempt-1",
+                pairingId: "pair-1",
+                submittedIds: ["L"],
+                items: [],
+                createdAtMs: 1
+            )
+        )
         try PairingRemovedNoticeStore(directory: root).record()
         try ReviewPromptPrefs(directory: root).markBannerDismissed()
         try BackupScopeStore(directory: root, daemonNodeId: nil).saveScope(selected: ["x"], allCurrent: ["x"])
@@ -86,6 +96,7 @@ final class DisconnectManifestTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tmp.file(DeviceIdentity.markerFileName).path), "本次安装的标记留着：断开后再配对还是同一台手机")
         XCTAssertFalse(FileManager.default.fileExists(atPath: tmp.file(DeviceIdentity.legacyPlaintextFileName).path), "旧明文私钥随断开清掉")
         XCTAssertNil(SavedToGalleryStore(directory: tmp.url).localIdentifier(for: "h"), "保存到相册的记录随断开清掉")
+        XCTAssertNil(try FileSafeCleanupBatchJournalStore(directory: tmp.url).load(), "安全释放单槽预登记随断开清掉")
         XCTAssertTrue(PairingRemovedNoticeStore(directory: tmp.url).pending(), "被移除说明的标记活过断开")
         XCTAssertTrue(ReviewPromptPrefs(directory: tmp.url).state().bannerDismissed, "评分提示条终身仅一次记录活过断开")
         XCTAssertTrue(OnboardedDesktopsStore(directory: tmp.url).wasOnboarded("node-a"))

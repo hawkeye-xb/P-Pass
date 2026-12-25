@@ -240,6 +240,9 @@
 "ios_cleanup_grid_select_all" = "全选";
 "ios_cleanup_grid_deselect_all" = "全不选";
 "ios_cleanup_none_selected_hint" = "在下方清单中勾选要释放的照片。";
+"ios_cleanup_footnote_window_boundary" = "每批移入前会再次核对电脑上的文件大小；确认弹窗期间无法锁住电脑磁盘，若原件在电脑端被删改，仅系统「最近删除」尚保有原件时可恢复。";
+"ios_cleanup_error_reverify_changed" = "提交前复核发现电脑或本机照片状态已变化，已中止剩余清理以保护原图。";
+"ios_cleanup_result_ledger_commit_failed_note" = "照片已移入「最近删除」，本机状态记录更新稍后会自动重试。";
 
 "ios_buyout_row_not_started_title" = "终身完整版（享 30 天免费试用）";
 "ios_buyout_row_not_started_subtitle" = "一次买断";
