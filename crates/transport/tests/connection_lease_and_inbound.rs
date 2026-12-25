@@ -461,6 +461,56 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
     })
     .await;
 
+    // (b2) Dropping Incoming after handing off an accepted BiStream keeps the
+    // stream usable until the BiStream itself drops, then closes promptly.
+    let handoff_peer = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_CTRL.into()]))
+        .await
+        .expect("bind handoff_peer");
+    handoff_peer.add_peer(desktop.local_addr());
+    let mut handoff_client = handoff_peer
+        .connect(desktop_id, ALPN_CTRL)
+        .await
+        .expect("dial for handoff");
+    handoff_client
+        .send_frame(&frame(b"before-drop-inc"))
+        .await
+        .expect("send before drop");
+    let handoff_inc = tokio::time::timeout(Duration::from_secs(5), next_incoming(&mut desktop_inc))
+        .await
+        .expect("receive inbound for handoff")
+        .expect("incoming");
+    let mut handoff_server_bi = handoff_inc.accept_bi().await.expect("accept handoff bi");
+    drop(handoff_inc);
+    let got_before = handoff_server_bi
+        .recv_frame()
+        .await
+        .expect("recv ok after dropping Incoming")
+        .expect("frame");
+    assert_eq!(&got_before[4..], b"before-drop-inc");
+    handoff_server_bi
+        .send_frame(&frame(b"still-alive"))
+        .await
+        .expect("send ok after dropping Incoming");
+    let echo = tokio::time::timeout(Duration::from_secs(5), handoff_client.recv_frame())
+        .await
+        .expect("client receives reply after server dropped Incoming")
+        .expect("recv ok")
+        .expect("frame");
+    assert_eq!(&echo[4..], b"still-alive");
+    drop(handoff_server_bi);
+    let res = tokio::time::timeout(Duration::from_secs(5), handoff_client.recv_frame())
+        .await
+        .expect("dropping final BiStream owner closes inbound connection");
+    assert!(
+        res.is_err(),
+        "expected close after final BiStream drop, got {res:?}"
+    );
+    wait_for_condition("handoff_peer removed from inbound", || {
+        desktop.inbound_tracked_count(handoff_peer.node_id()) == 0
+    })
+    .await;
+    handoff_peer.close().await;
+
     // (c) Quota / classify == None rejection via close_not_paired sends 401.
     let rejected_peer = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_CTRL.into()]))
         .await
@@ -587,32 +637,10 @@ async fn tc_core_003_shared_stall_preserves_healthy_stream_and_retires_tail() {
     };
     let (ev_tx, mut ev_rx) = EventSender::channel(64, mask);
     let stalled_conn_id = Arc::new(Mutex::new(None::<u64>));
+    let b_wire_conn_id = Arc::new(Mutex::new(None::<u64>));
+    let observed_ab_snapshot = Arc::new(Mutex::new(None::<(usize, usize)>));
     let stream_a_arrived = Arc::new(Notify::new());
     let held_verdicts = Arc::new(Mutex::new(Vec::new()));
-    let provider_event_task = {
-        let stalled_conn_id = Arc::clone(&stalled_conn_id);
-        let stream_a_arrived = Arc::clone(&stream_a_arrived);
-        let held_verdicts = Arc::clone(&held_verdicts);
-        tokio::spawn(async move {
-            while let Some(msg) = ev_rx.recv().await {
-                if let ProviderMessage::GetRequestReceived(req) = msg {
-                    let req_hash = *req.inner.request.hash.as_bytes();
-                    let cid = req.inner.connection_id;
-                    if req_hash == hash_a {
-                        let mut first = stalled_conn_id.lock().unwrap();
-                        if first.is_none() || *first == Some(cid) {
-                            *first = Some(cid);
-                            // Hold verdict without replying => zero payload bytes => real stall.
-                            held_verdicts.lock().unwrap().push(req.tx);
-                            stream_a_arrived.notify_one();
-                            continue;
-                        }
-                    }
-                    let _ = req.tx.send(Ok(())).await;
-                }
-            }
-        })
-    };
 
     let blobs_proto = BlobsProtocol::new(&provider_store, Some(ev_tx));
     let router = IrohRouter::builder(ep.clone())
@@ -632,6 +660,45 @@ async fn tc_core_003_shared_stall_preserves_healthy_stream_and_retires_tail() {
             .await
             .unwrap(),
     );
+
+    let provider_event_task = {
+        let stalled_conn_id = Arc::clone(&stalled_conn_id);
+        let b_wire_conn_id = Arc::clone(&b_wire_conn_id);
+        let observed_ab_snapshot = Arc::clone(&observed_ab_snapshot);
+        let stream_a_arrived = Arc::clone(&stream_a_arrived);
+        let held_verdicts = Arc::clone(&held_verdicts);
+        let rx_tp = rx_tp.clone();
+        tokio::spawn(async move {
+            while let Some(msg) = ev_rx.recv().await {
+                if let ProviderMessage::GetRequestReceived(req) = msg {
+                    let req_hash = *req.inner.request.hash.as_bytes();
+                    let cid = req.inner.connection_id;
+                    if req_hash == hash_b {
+                        *b_wire_conn_id.lock().unwrap() = Some(cid);
+                    }
+                    if req_hash == hash_a {
+                        let mut first = stalled_conn_id.lock().unwrap();
+                        if first.is_none() || *first == Some(cid) {
+                            *first = Some(cid);
+                            // Capture the receiver-side lease snapshot right as
+                            // Stream A's request arrives on the wire (before A's
+                            // stall deadline can expire even on loaded CI).
+                            if let Some((sid, leases, _)) =
+                                rx_tp.outbound_reusable_snapshot(provider_id, ALPN_BLOBS)
+                            {
+                                *observed_ab_snapshot.lock().unwrap() = Some((sid, leases));
+                            }
+                            // Hold verdict without replying => zero payload bytes => real stall.
+                            held_verdicts.lock().unwrap().push(req.tx);
+                            stream_a_arrived.notify_one();
+                            continue;
+                        }
+                    }
+                    let _ = req.tx.send(Ok(())).await;
+                }
+            }
+        })
+    };
 
     // Start healthy Stream B and latch it mid-transfer at chunk 2.
     let b_at_chunk_2 = Arc::new(Notify::new());
@@ -684,7 +751,7 @@ async fn tc_core_003_shared_stall_preserves_healthy_stream_and_retires_tail() {
                     &provider_addr,
                     hash_a,
                     std::slice::from_ref(&(0..16384)),
-                    Duration::from_millis(250),
+                    Duration::from_millis(600),
                 )
                 .await
         })
@@ -693,9 +760,15 @@ async fn tc_core_003_shared_stall_preserves_healthy_stream_and_retires_tail() {
     tokio::time::timeout(Duration::from_secs(5), stream_a_arrived.notified())
         .await
         .expect("stream A request arrives at provider");
-    let (conn_during_ab, leases_during_ab, _) = rx_tp
-        .outbound_reusable_snapshot(provider_id, ALPN_BLOBS)
-        .expect("shared conn1 active");
+    assert_eq!(
+        *stalled_conn_id.lock().unwrap(),
+        *b_wire_conn_id.lock().unwrap(),
+        "provider must observe stream A and stream B on the exact same QUIC connection"
+    );
+    let (conn_during_ab, leases_during_ab) = observed_ab_snapshot
+        .lock()
+        .unwrap()
+        .expect("shared conn1 snapshot captured when stream A arrived");
     assert_eq!(conn_during_ab, conn1_id, "stream A and B must share conn1");
     assert_eq!(
         leases_during_ab, 2,
@@ -974,6 +1047,20 @@ async fn tc_core_003_close_peer_epoch_fences_redial_superseded_and_dedicated() {
         .await
         .expect("in-flight dial reached before_insert hook");
 
+    // Park a second concurrent caller on the same `(peer_a_id, ALPN_CTRL)`
+    // connect_gate BEFORE close_peer runs: polling once synchronously reads
+    // `dial_epoch = 0`, misses the reusable cache, and parks on `gate.lock()`.
+    let queued_waiter = desktop.connect(peer_a_id, ALPN_CTRL);
+    tokio::pin!(queued_waiter);
+    {
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            queued_waiter.as_mut().poll(&mut cx).is_pending(),
+            "queued caller must park behind connect_gate while in-flight dial holds it"
+        );
+    }
+
     // 6) Execute close_peer(peer_a): bumps epoch 0 -> 1, closes live inbound +
     // pooled ALPN_BLOBS + desktop dial_dedicated.
     assert_eq!(desktop.peer_epoch(peer_a_id), 0);
@@ -1004,8 +1091,8 @@ async fn tc_core_003_close_peer_epoch_fences_redial_superseded_and_dedicated() {
         "dial_dedicated must be removed and closed by close_peer"
     );
 
-    // 7) Resume the stale in-flight redial: epoch mismatch must reject it,
-    // NEVER insert it into OutboundTable, and send 410 to peer_a!
+    // 7) Resume the stale in-flight redial: epoch mismatch must reject BOTH the
+    // in-flight dialer AND the queued gate waiter, NEVER inserting into OutboundTable!
     redial_resume.notify_one();
     let dial_res = tokio::time::timeout(Duration::from_secs(5), in_flight_dial)
         .await
@@ -1014,6 +1101,13 @@ async fn tc_core_003_close_peer_epoch_fences_redial_superseded_and_dedicated() {
     assert!(
         dial_res.is_err(),
         "stale epoch dial must fail instead of returning a stream"
+    );
+    let waiter_res = tokio::time::timeout(Duration::from_secs(5), queued_waiter)
+        .await
+        .expect("queued gate waiter completes");
+    assert!(
+        waiter_res.is_err(),
+        "queued gate waiter from before close_peer must fail instead of dialing on new epoch"
     );
     assert!(
         desktop.outbound_live_ids(peer_a_id).is_empty(),
