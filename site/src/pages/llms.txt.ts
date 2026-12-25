@@ -11,7 +11,7 @@ import {
   TESTFLIGHT_URL,
 } from '../consts';
 import { FAQ, faqAnswerText } from '../i18n/faq';
-import { ui } from '../i18n/ui';
+import { guidePath, ui, type Lang } from '../i18n/ui';
 
 export async function GET() {
   const faqById = new Map(
@@ -25,17 +25,17 @@ export async function GET() {
     return faqAnswerText(item.a);
   };
 
+  const langOrder: Record<Lang, number> = { en: 0, zh: 1, de: 2, ja: 3 };
   const guides = (await getCollection('guides', ({ data }) => !data.draft)).sort((a, b) => {
     const dateDiff = b.data.date.valueOf() - a.data.date.valueOf();
     if (dateDiff !== 0) return dateDiff;
-    return a.data.lang === b.data.lang ? 0 : a.data.lang === 'en' ? -1 : 1;
+    const langDiff = langOrder[a.data.lang] - langOrder[b.data.lang];
+    if (langDiff !== 0) return langDiff;
+    return a.id.localeCompare(b.id);
   });
 
   const guideLines = guides.map((guide) => {
-    const url =
-      guide.data.lang === 'en'
-        ? `${SITE_URL}/guides/${guide.id.replace(/-en$/, '')}/`
-        : `${SITE_URL}/zh/guides/${guide.id}/`;
+    const url = `${SITE_URL}${guidePath(guide.data.lang, guide.id)}`;
     const desc = guide.data.description ? `: ${guide.data.description}` : '';
     return `- [${guide.data.title}](${url})${desc}`;
   });
@@ -76,8 +76,12 @@ export async function GET() {
     '',
     `- Home (English): ${SITE_URL}/`,
     `- 首页（中文）: ${SITE_URL}/zh/`,
+    `- Startseite (Deutsch): ${SITE_URL}/de/`,
+    `- ホーム（日本語）: ${SITE_URL}/ja/`,
     `- Guides (English): ${SITE_URL}/guides/`,
     `- 使用指南（中文）: ${SITE_URL}/zh/guides/`,
+    `- Anleitungen (Deutsch): ${SITE_URL}/de/guides/`,
+    `- ガイド（日本語）: ${SITE_URL}/ja/guides/`,
     `- FAQ (English): ${SITE_URL}/faq/`,
     `- 常见问题（中文）: ${SITE_URL}/zh/faq/`,
     `- Blog (English): ${SITE_URL}/blog/`,
@@ -95,6 +99,8 @@ export async function GET() {
     '',
     `- Download page (all platforms): ${SITE_URL}`,
     `- Download page (Chinese): ${SITE_URL}/zh/`,
+    `- Download page (German): ${SITE_URL}/de/`,
+    `- Download page (Japanese): ${SITE_URL}/ja/`,
     `- macOS (Apple silicon): ${MIRROR_MAC}`,
     `- Windows (64-bit): ${MIRROR_WINDOWS}`,
     `- Android (8.0+): ${MIRROR_ANDROID}`,
@@ -105,7 +111,7 @@ export async function GET() {
     '',
     '## Languages',
     '',
-    '- English is served at the root (/); Chinese is mirrored under /zh/.',
+    '- English is served at the root (/); Chinese is under /zh/; German landing and guides are under /de/; Japanese landing and guides are under /ja/.',
     '',
   ];
 

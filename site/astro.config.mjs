@@ -23,10 +23,10 @@ for (const section of ['blog', 'guides']) {
     const fm = match[1];
     const dateMatch = fm.match(/^date:\s*['"]?(\d{4}-\d{2}-\d{2})/m);
     if (!dateMatch) continue;
-    const langMatch = fm.match(/^lang:\s*['"]?(en|zh)['"]?/m);
+    const langMatch = fm.match(/^lang:\s*['"]?(en|zh|de|ja)['"]?/m);
     const lang = langMatch ? langMatch[1] : 'zh';
-    const slug = file.replace(/\.md$/, '').replace(/-en$/, '');
-    const path = lang === 'en' ? `/${section}/${slug}/` : `/zh/${section}/${slug}/`;
+    const slug = file.replace(/\.md$/, '').replace(/-(?:en|de|ja)$/, '');
+    const path = lang === 'en' ? `/${section}/${slug}/` : `/${lang}/${section}/${slug}/`;
     lastmodByPath.set(path, dateMatch[1]);
   }
 }
@@ -40,7 +40,7 @@ export default defineConfig({
     sitemap({
       i18n: {
         defaultLocale: 'en',
-        locales: { en: 'en', zh: 'zh-CN' },
+        locales: { en: 'en', zh: 'zh-CN', de: 'de', ja: 'ja' },
       },
       serialize(item) {
         const path = new URL(item.url).pathname;
@@ -54,7 +54,7 @@ export default defineConfig({
   ],
   i18n: {
     defaultLocale: 'en',
-    locales: ['en', 'zh'],
+    locales: ['en', 'zh', 'de', 'ja'],
     routing: {
       prefixDefaultLocale: false,
     },

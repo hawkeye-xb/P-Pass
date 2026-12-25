@@ -7,8 +7,8 @@ interface Props {
 
 const { lang } = Astro.props;
 
-// Captions are burned in, so each language has its own cut: promo-<ratio>[-en].mp4
-const v = (ratio: string, ext: string) => `/video/promo-${ratio}${lang === 'en' ? '-en' : ''}.${ext}`;
+// Captions are burned in, so zh uses the Chinese cut and en/de/ja use the English cut.
+const v = (ratio: string, ext: string) => `/video/promo-${ratio}${lang === 'zh' ? '' : '-en'}.${ext}`;
 
 // 1×1 transparent GIF. The real cover is a CSS background (below); a poster
 // must still be set, or Chrome paints an opaque dark layer over it.

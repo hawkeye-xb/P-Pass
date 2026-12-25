@@ -1,0 +1,12 @@
+---
+import GuideArticle from '../../../components/GuideArticle.astro';
+import { getGuideStaticPaths } from '../../../i18n/guides';
+
+export async function getStaticPaths() {
+  return getGuideStaticPaths('de');
+}
+
+const { guide, alternates } = Astro.props;
+---
+
+<GuideArticle lang="de" guide={guide} alternates={alternates} />

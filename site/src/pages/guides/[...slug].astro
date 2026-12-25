@@ -1,26 +1,12 @@
 ---
-import { getCollection } from 'astro:content';
 import GuideArticle from '../../components/GuideArticle.astro';
+import { getGuideStaticPaths } from '../../i18n/guides';
 
 export async function getStaticPaths() {
-  const visible = (data: { draft?: boolean; lang: string }) =>
-    import.meta.env.PROD ? data.draft !== true : true;
-  const guides = await getCollection('guides', ({ data }) => visible(data) && data.lang === 'en');
-  const zhIds = new Set(
-    (await getCollection('guides', ({ data }) => visible(data) && data.lang === 'zh')).map(
-      (g) => g.id,
-    ),
-  );
-  return guides.map((guide) => {
-    const base = guide.id.replace(/-en$/, '');
-    return {
-      params: { slug: base },
-      props: { guide, mirror: zhIds.has(base) ? `/zh/guides/${base}/` : undefined },
-    };
-  });
+  return getGuideStaticPaths('en');
 }
 
-const { guide, mirror } = Astro.props;
+const { guide, alternates } = Astro.props;
 ---
 
-<GuideArticle lang="en" guide={guide} mirror={mirror} />
+<GuideArticle lang="en" guide={guide} alternates={alternates} />

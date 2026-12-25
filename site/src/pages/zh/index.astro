@@ -4,6 +4,6 @@ import Landing from '../../components/Landing.astro';
 import { organization, softwareApplication } from '../../schema';
 ---
 
-<Base lang="zh" mirror="/" jsonLd={[softwareApplication('zh'), organization()]}>
+<Base lang="zh" alternates={{ en: '/', zh: '/zh/', de: '/de/', ja: '/ja/' }} jsonLd={[softwareApplication('zh'), organization()]}>
   <Landing lang="zh" />
 </Base>

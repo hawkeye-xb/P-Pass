@@ -46,7 +46,8 @@
  */
 
 import { APP_STORE_URL, TESTFLIGHT_URL } from '../consts';
-import type { Lang } from './ui';
+
+export type FaqLang = 'en' | 'zh';
 
 export interface FaqLink {
   label: string;
@@ -78,23 +79,23 @@ export interface FaqGroup {
   items: FaqItem[];
 }
 
-export const FAQ_TITLE: Record<Lang, string> = {
+export const FAQ_TITLE: Record<FaqLang, string> = {
   en: 'Questions families ask',
   zh: '常见问题',
 };
 
-export const FAQ_LEDE: Record<Lang, string> = {
+export const FAQ_LEDE: Record<FaqLang, string> = {
   en: 'The four asked most often, then the rest grouped by task.',
   zh: '四条最常被问到的，其余按用途分组。',
 };
 
 /** Search-result snippet for the FAQ page; the on-page lede above is too terse for that. */
-export const FAQ_DESCRIPTION: Record<Lang, string> = {
+export const FAQ_DESCRIPTION: Record<FaqLang, string> = {
   en: 'Answers to common questions about P-Pass: where your photos are stored, which phones and computers are supported, what permissions it needs, whether the computer has to stay on, and what happens if you change phones or the disk fails.',
   zh: 'P-Pass 常见问题解答：照片以普通原文件存在电脑哪里、支持哪些手机和电脑系统、需要哪些相册权限、电脑离线或换手机怎么办、如何安全释放手机空间，以及 iOS 试用与买断说明。',
 };
 
-export const FAQ_TOP_LABEL: Record<Lang, string> = {
+export const FAQ_TOP_LABEL: Record<FaqLang, string> = {
   en: 'Start here',
   zh: '先看这几条',
 };
@@ -102,12 +103,12 @@ export const FAQ_TOP_LABEL: Record<Lang, string> = {
 /** Items rendered as the "start here" list, by id. Order matters. */
 export const FAQ_TOP: string[] = ['cost', 'where-photos-go', 'photo-permission-all', 'supported-devices'];
 
-export const FAQ_NAV_LABEL: Record<Lang, string> = {
+export const FAQ_NAV_LABEL: Record<FaqLang, string> = {
   en: 'Sections',
   zh: '分类导航',
 };
 
-export const FAQ: Record<Lang, FaqGroup[]> = {
+export const FAQ: Record<FaqLang, FaqGroup[]> = {
   en: [
     {
       id: 'cost-privacy',

@@ -4,15 +4,26 @@ import '../styles/global.css';
 import { SITE_URL, GITHUB_URL, SITE_TITLE, SITE_DESCRIPTION, BLUESKY_URL, YOUTUBE_URL } from '../consts';
 import type { JsonLd } from '../schema';
 import WeChatGuide from '../components/WeChatGuide.astro';
-import { t, type Lang } from '../i18n/ui';
+import {
+  HTML_LANG,
+  LANG_LABEL,
+  LANGS,
+  langGuidesHome,
+  langHome,
+  OG_LOCALE,
+  t,
+  type Lang,
+} from '../i18n/ui';
 
 interface Props {
   lang: Lang;
   title?: string;
   description?: string;
   /** Path of this page's mirror in the other language (e.g. '/zh/blog/').
-      Enables the nav language switcher and hreflang/og:locale alternates. */
+      Kept for backward compatibility with EN/ZH-only pages. */
   mirror?: string;
+  /** Map of available localized paths for this page (e.g. { en: '/', zh: '/zh/', de: '/de/', ja: '/ja/' }). */
+  alternates?: Partial<Record<Lang, string>>;
   /** For 404 and friends: no canonical, no og, noindex. */
   noindex?: boolean;
   /** Structured data for this page, rendered as JSON-LD. See src/schema.ts. */
@@ -24,24 +35,43 @@ const {
   title = SITE_TITLE[lang],
   description = SITE_DESCRIPTION[lang],
   mirror,
+  alternates,
   noindex = false,
   jsonLd,
 } = Astro.props;
 
-const home = lang === 'zh' ? '/zh/' : '/';
-const guidesHome = lang === 'zh' ? '/zh/guides/' : '/guides/';
+const resolvedAlternates: Partial<Record<Lang, string>> = {};
+if (alternates) {
+  for (const code of LANGS) {
+    if (alternates[code]) {
+      resolvedAlternates[code] = alternates[code];
+    }
+  }
+  resolvedAlternates[lang] ??= Astro.url.pathname;
+} else if (mirror) {
+  resolvedAlternates[lang] = Astro.url.pathname;
+  resolvedAlternates[lang === 'zh' ? 'en' : 'zh'] = mirror;
+}
+
+const availableLangs = LANGS.filter((code) => Boolean(resolvedAlternates[code]));
+const hasAlternates = availableLangs.length > 1;
+const isMultiLang = availableLangs.length > 2;
+const singleOtherLang = availableLangs.find((code) => code !== lang);
+const isLocalizedOnly = lang === 'de' || lang === 'ja';
+
+const home = langHome(lang);
+const guidesHome = langGuidesHome(lang);
 const blogHome = lang === 'zh' ? '/zh/blog/' : '/blog/';
 const faqHome = lang === 'zh' ? '/zh/faq/' : '/faq/';
-const otherLang: Lang = lang === 'zh' ? 'en' : 'zh';
 
 const canonical = new URL(Astro.url.pathname, SITE_URL).toString();
-const mirrorUrl = mirror ? new URL(mirror, SITE_URL).toString() : undefined;
-const enUrl = lang === 'en' ? canonical : mirrorUrl;
-const zhUrl = lang === 'zh' ? canonical : mirrorUrl;
+const xDefaultHref = hasAlternates
+  ? new URL(resolvedAlternates.en ?? resolvedAlternates[availableLangs[0]]!, SITE_URL).toString()
+  : undefined;
 ---
 
 <!doctype html>
-<html lang={lang === 'zh' ? 'zh-CN' : 'en'}>
+<html lang={HTML_LANG[lang]}>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -52,18 +82,25 @@ const zhUrl = lang === 'zh' ? canonical : mirrorUrl;
       !noindex && (
         <>
           <link rel="canonical" href={canonical} />
-          {mirrorUrl && <link rel="alternate" hreflang="en" href={enUrl} />}
-          {mirrorUrl && <link rel="alternate" hreflang="zh-CN" href={zhUrl} />}
-          {mirrorUrl && <link rel="alternate" hreflang="x-default" href={enUrl} />}
+          {hasAlternates &&
+            availableLangs.map((code) => (
+              <link
+                rel="alternate"
+                hreflang={HTML_LANG[code]}
+                href={new URL(resolvedAlternates[code]!, SITE_URL).toString()}
+              />
+            ))}
+          {hasAlternates && <link rel="alternate" hreflang="x-default" href={xDefaultHref} />}
           <meta property="og:title" content={title} />
           <meta property="og:description" content={description} />
           <meta property="og:type" content="website" />
           <meta property="og:url" content={canonical} />
           <meta property="og:image" content={`${SITE_URL}/og-cover.png`} />
-          <meta property="og:locale" content={lang === 'zh' ? 'zh_CN' : 'en_US'} />
-          {mirrorUrl && (
-            <meta property="og:locale:alternate" content={lang === 'zh' ? 'en_US' : 'zh_CN'} />
-          )}
+          <meta property="og:locale" content={OG_LOCALE[lang]} />
+          {hasAlternates &&
+            availableLangs
+              .filter((code) => code !== lang)
+              .map((code) => <meta property="og:locale:alternate" content={OG_LOCALE[code]} />)}
           <meta name="twitter:card" content="summary_large_image" />
         </>
       )
@@ -81,7 +118,7 @@ const zhUrl = lang === 'zh' ? canonical : mirrorUrl;
   </head>
   <body>
     <header class="site-header">
-      <nav class="site-nav">
+      <nav class:list={['site-nav', { 'site-nav--compact': isLocalizedOnly, 'site-nav--multi': isMultiLang }]}>
         <a class="brand" href={home}>
           <picture>
             <source media="(prefers-color-scheme: dark)" srcset="/icons/icon-carbon-night.svg" />
@@ -90,15 +127,44 @@ const zhUrl = lang === 'zh' ? canonical : mirrorUrl;
           <span>P-Pass</span>
         </a>
         <a href={guidesHome}>{t(lang, 'nav.guides')}</a>
-        <a href={blogHome}>{t(lang, 'nav.blog')}</a>
-        <a href={faqHome}>{t(lang, 'nav.faq')}</a>
+        {!isLocalizedOnly && <a href={blogHome}>{t(lang, 'nav.blog')}</a>}
+        {!isLocalizedOnly && <a href={faqHome}>{t(lang, 'nav.faq')}</a>}
         <a href={GITHUB_URL} rel="external">GitHub</a>
-        <a href="/rss.xml" class="rss-link">RSS</a>
+        {!isLocalizedOnly && <a href="/rss.xml" class="rss-link">RSS</a>}
         {
-          mirror && (
-            <a class="lang-switch" href={mirror} hreflang={otherLang === 'zh' ? 'zh-CN' : 'en'}>
-              {t(lang, 'nav.lang')}
-            </a>
+          hasAlternates && isMultiLang ? (
+            <div class="lang-switcher" data-lang-switcher aria-label={t(lang, 'nav.langLabel')}>
+              {availableLangs.map((code, index) => (
+                <>
+                  {index > 0 && (
+                    <span class="lang-sep" aria-hidden="true">
+                      ·
+                    </span>
+                  )}
+                  {code === lang ? (
+                    <span class="lang-current" aria-current="page">
+                      {LANG_LABEL[code]}
+                    </span>
+                  ) : (
+                    <a href={resolvedAlternates[code]} hreflang={HTML_LANG[code]}>
+                      {LANG_LABEL[code]}
+                    </a>
+                  )}
+                </>
+              ))}
+            </div>
+          ) : (
+            hasAlternates &&
+            singleOtherLang && (
+              <a
+                class="lang-switch"
+                data-lang-switcher
+                href={resolvedAlternates[singleOtherLang]}
+                hreflang={HTML_LANG[singleOtherLang]}
+              >
+                {lang === 'en' || lang === 'zh' ? t(lang, 'nav.lang') : LANG_LABEL[singleOtherLang]}
+              </a>
+            )
           )
         }
       </nav>
@@ -165,6 +231,27 @@ const zhUrl = lang === 'zh' ? canonical : mirrorUrl;
   .brand img { display: block; }
   /* Language switcher: same level as every other nav item, never a footnote. */
   .lang-switch { color: var(--text); }
+  .lang-switcher {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    white-space: nowrap;
+    flex-shrink: 0;
+    gap: 0.1rem;
+    padding-left: 0.25rem;
+  }
+  .lang-switcher a {
+    padding: 0.5rem 0.25rem;
+  }
+  .lang-current {
+    color: var(--text);
+    font-weight: 600;
+    padding: 0.5rem 0.25rem;
+  }
+  .lang-sep {
+    color: var(--text-meta);
+    user-select: none;
+  }
   /* Phones: six nav items (brand, Guides, Blog, FAQ, GitHub, language) share one row.
      Tighten spacing, font size, and brand mark instead of wrapping or dropping an entry.
      RSS stays discoverable via the <link> tag and the desktop nav. */
@@ -182,11 +269,46 @@ const zhUrl = lang === 'zh' ? canonical : mirrorUrl;
     .site-nav .brand { gap: 0.25rem; padding-right: 0.2rem; }
     .site-nav .brand img { width: 24px; height: 24px; }
     .site-nav .rss-link { display: none; }
+    .site-nav--compact {
+      flex-wrap: nowrap;
+      font-size: clamp(0.64rem, 2.8vw, 0.82rem);
+      padding: 0.4rem 0.4rem;
+      gap: 0.1rem;
+    }
+    .site-nav--compact .lang-switcher {
+      padding-left: 0.1rem;
+      gap: 0.04rem;
+    }
+    .site-nav--compact .lang-switcher a,
+    .site-nav--compact .lang-current {
+      padding: 0.7rem 0.15rem;
+    }
+    .site-nav.site-nav--multi:not(.site-nav--compact) {
+      flex-wrap: wrap;
+      row-gap: 0;
+    }
+    .site-nav.site-nav--multi:not(.site-nav--compact) .lang-switcher {
+      flex-basis: 100%;
+      justify-content: flex-end;
+      padding: 0 0 0.2rem;
+    }
+    .site-nav.site-nav--multi:not(.site-nav--compact) .lang-switcher a,
+    .site-nav.site-nav--multi:not(.site-nav--compact) .lang-current {
+      padding: 0.25rem 0.22rem;
+    }
   }
   @media (max-width: 360px) {
     .site-nav { padding: 0.4rem 0.35rem; }
     .site-nav a { padding: 0.7rem 0.14rem; }
     .site-nav .brand img { width: 22px; height: 22px; }
+    .site-nav--compact {
+      font-size: 0.62rem;
+      gap: 0.04rem;
+    }
+    .site-nav--compact .lang-switcher a,
+    .site-nav--compact .lang-current {
+      padding: 0.7rem 0.1rem;
+    }
   }
   .site-footer {
     width: 100%;
