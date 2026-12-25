@@ -7,28 +7,26 @@ lang: en
 draft: false
 ---
 
-P-Pass copies iPhone Live Photos and 4K videos straight into ordinary folders on a Mac or Windows PC at home without re-encoding or compressing them. Once stored on the computer, paired desktop and Android apps can play Live Photos directly, and videos stream on demand so you do not have to pull multi-gigabyte clips back onto a phone just to watch them.
+Send an iPhone Live Photo through a chat app and it often turns into a flat still image; keep years of 4K clips on the phone and storage fills up fast. P-Pass transfers both unmodified to a Mac or Windows PC at home so paired Android phones can play the motion clips directly and large videos stay off your phone until you want to watch them.
 
-## Live Photos across Mac, Windows, iPhone, and Android
+## Live Photos across devices
 
-Each Live Photo keeps both its still image (such as `.HEIC`) and its paired `.MOV` motion clip on disk, and P-Pass pairs them automatically behind a **LIVE** badge. Mac, Windows, and paired Android phones play those Live Photos straight from the library without sending them through chat apps.
+Both halves of a Live Photo, the still image (such as `.HEIC`) and the paired `.MOV` clip, are saved separately on disk and automatically paired in P-Pass with a LIVE badge. Desktop apps and paired Android phones play the motion clip directly from the library with no re-encoding.
 
-Saving a backed-up item back to an iPhone with **Save to phone** restores the native Live Photo format. For older shots whose still images reached your computer earlier, iPhone backfills missing motion clips automatically over Wi-Fi while the main backup queue is idle, leaving mobile data untouched. When **Free up phone space** or **Remove from phone** runs, P-Pass checks your computer disk for both the still image and the motion clip and skips any Live Photo missing either part.
+On an iPhone, "Save to phone" writes a backed-up Live Photo back into Photos in native format. For older shots whose still images reached the computer earlier, iPhone automatically backfills missing `.MOV` clips over Wi-Fi while the primary backup queue is idle, leaving mobile data untouched; background backfill on iOS also requires turning on "Send in the background". Before "Free up phone space" or "Remove from phone" deletes a Live Photo locally, P-Pass checks your computer disk for both the still image and motion video clip and skips the item if either part is missing.
 
-## Storing and streaming 4K video
+## Streaming 4K video on demand
 
-4K videos are saved bit-for-bit in your chosen computer folder with their original frame rate, codec, and resolution intact, ready to open in Finder or File Explorer. When the home computer is awake, desktop and paired phones stream videos on demand over the encrypted connection, and you only fetch or save back the full original when you want to edit or share it. While the computer is offline, cached thumbnails and album lists remain browsable on each phone.
+4K clips land bit-for-bit in your chosen computer folder with original frame rate, codec, and resolution, ready to open in Finder or File Explorer. Whenever the home computer is awake, desktop and paired phones stream videos on demand instead of pulling gigabytes back to the phone just for playback; fetch or save back the original only when editing or exporting. When the computer is offline, cached thumbnails and album lists remain browsable.
 
-External camera apps often write 4K footage into folders under "On My iPhone". Adding that folder in **Backup range** lets P-Pass read and send files straight from the source directory without keeping a duplicate copy inside the app. Step-by-step setup is covered in the [local iPhone folder backup guide](/guides/backup-iphone-folders-to-computer/).
+Automatic uploads stay on Wi-Fi by default so large 4K clips never chew through cellular data. Uploading over cellular while away requires turning on the mobile data backup option manually. By contrast, opening a clip to stream on demand works over Wi-Fi or cellular whenever your home computer is awake (direct connection first, or an end-to-end encrypted relay that stores nothing).
 
-## How do iOS background limits affect large 4K transfers?
+## Recording 4K clips into local iPhone folders
 
-iOS restricts how long apps may stay active in the background, so multi-gigabyte uploads behave differently on iPhone than on Android:
+External camera apps often write multi-gigabyte footage into directories under "On My iPhone". Adding that folder in "Backup range" lets P-Pass read and transmit files straight from the source directory without duplicating them inside the app. See the [local iPhone folder backup guide](/guides/backup-iphone-folders-to-computer/) for setup steps.
 
-1. For a large initial backlog of 4K clips, plug the phone in and leave P-Pass open in the foreground.
-2. Turn on **Send in the background** so iOS can continue waiting transfers overnight when the iPhone is plugged in on Wi-Fi.
-3. On iOS 26 or newer, hand-picked sends keep running after you leave the app, with live progress on the Dynamic Island and lock screen.
+## How iOS background limits affect large uploads
 
-Locking the screen, switching apps, or shutting down the computer pauses the transfer without discarding completed files; it picks up where it stopped once reconnected. Mobile data backup stays off by default, and remote transfers or streams work whenever the home computer stays awake (direct link first, falling back to an end-to-end encrypted relay that stores nothing). Deleting clips on your phone leaves computer originals untouched, so copy the library folder to a second drive periodically.
+iOS restricts long background uploads, so a large backlog of 4K videos transfers fastest with the phone plugged in and P-Pass open in the foreground. For routine catch-up, turn on "Send in the background" and leave the iPhone charging on Wi-Fi overnight. On iOS 26 or newer, files sent through "Choose from Photos" or "Choose from Files" keep transferring after you leave the app, with live progress on the Dynamic Island and lock screen.
 
-Check supported systems and download options on the [P-Pass homepage](/), or browse the [FAQ](/faq/) and [all guides](/guides/).
+Locking the screen, switching apps, or turning off the computer never discards completed work; transfers resume after reconnecting without duplicating finished clips. Once you delete backed-up 4K videos or Live Photos from your phone to reclaim space, the computer drive holds the only original copy, so back up that folder to a second external drive periodically.

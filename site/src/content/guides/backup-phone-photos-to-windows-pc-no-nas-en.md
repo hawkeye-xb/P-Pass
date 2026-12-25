@@ -7,32 +7,24 @@ lang: en
 draft: false
 ---
 
-If you already have a 64-bit Windows PC at home, it can store automatic backups from iPhones and Android phones without dedicated NAS hardware, Docker containers, or a cloud account. Original photos and videos land in an ordinary folder you pick on the PC, such as `Pictures\P-Pass Library`, ready to open directly in File Explorer.
+Buying a NAS or maintaining Docker containers is overkill when a 64-bit Windows PC already sits on a desk at home. P-Pass turns that PC into a backup target for both iPhones and Android phones with no cloud account in the middle. Originals stay readable right in File Explorer.
 
-## Passing the Windows SmartScreen prompt
+## Installing on Windows and pairing your phones
 
-The Windows installer is not code-signed yet, so SmartScreen shows "Windows protected your PC" with an unknown publisher. Download it from the official P-Pass page, click **More info**, verify the installer name, and click **Run anyway** to finish setup.
+The Windows installer is not code-signed yet, so SmartScreen flags it with "Windows protected your PC" and an unknown publisher. After downloading from the official P-Pass page, click More info, verify the app name, and click Run anyway. Release artifacts include SHA-256 checksums and GitHub Release attestations if you want to verify the file before launching it, and the source is published under AGPL-3.0.
 
-Every release ships with SHA-256 checksums and GitHub Release attestations if you want to verify the binary before launching it. The source code is also public under AGPL-3.0.
+On Windows, P-Pass runs as a local background service. First launch asks you to pick a dedicated folder. System folders, your bare user profile directory, cloud-sync folders, bare external drive roots, and mapped network shares are all blocked. Standard user libraries (Desktop, Documents, Downloads, Pictures, Videos, and Music) are also blocked along with any custom subfolders created inside them. The only exception inside Pictures is P-Pass's built-in default `Pictures\P-Pass Library` (existing installs still using an older default folder name continue to work). Good choices are the default `Pictures\P-Pass Library`, a folder on another drive such as `D:\P-Pass Library`, or a standalone folder directly in your user profile directory outside those six standard folders.
 
-## Choosing a folder and pairing phones
+Once the folder is ready, click "Show pairing QR" on Windows, scan it (or enter the pairing code) on the phone, type the 6-digit confirmation code back into the PC window, and click Allow. Phones connect directly over an encrypted link whenever reachable, falling back to an end-to-end encrypted relay that stores nothing and cannot read the files.
 
-On Windows, P-Pass installs a local background service. During initial setup, choose a dedicated folder for incoming originals. Windows system directories, top-level personal folders (Desktop, Documents, Downloads, Pictures), cloud-sync folders, bare external drive roots, and mapped network shares are rejected to avoid conflicts.
+## External drives and library relocation
 
-Once the folder is set, click **Show pairing QR** on the PC. Open P-Pass on each phone (the iPhone install link is on the download page), scan the QR code or type the pairing code, then enter the phone's 6-digit code into Windows and click **Allow**. Direct encrypted links are used whenever the two devices can reach each other; otherwise encrypted traffic passes through a relay that stores nothing and cannot read the contents.
+Original files write uncompressed to `originals/<device-id>/<year>/<month>/`. The SQLite index, thumbnails, and transfer logs sit separately on the system drive under `ProgramData`.
 
-## Does an external drive work with Windows?
+Because no open file handle lingers inside the photo folder when idle, an external USB drive ejects cleanly whenever transfers are quiet. Unplugging the drive pauses backup with a missing-library notice without wiping your index; plugging it back in resumes where it stopped. When you outgrow the drive, "Change library location" in desktop Settings runs Windows `robocopy` to copy originals and the `.ppf/` marker, checks sizes, timestamps, and indexed entries, and switches paths without re-pairing phones. For unplug recovery and relocation edge cases, read the [external drive backup guide](/guides/photo-backup-external-drive/).
 
-Yes. Originals are written uncompressed into `originals/<device-id>/<year>/<month>/`, while the SQLite index, thumbnails, and transfer logs stay separate on the system drive under `ProgramData`.
+## Offline PCs, phone deletions, and keeping a second copy
 
-When no file is actively being written, the background service holds no open handle inside the photo folder, so an external USB drive ejects cleanly. If you unplug it or forget to attach it, backups pause with a missing-library notice and your index stays intact until the drive returns. To move to a bigger drive later, open desktop Settings and choose **Change library location**. P-Pass copies originals and the `.ppf/` marker with `robocopy`, verifies sizes, timestamps, and indexed entries, and switches paths. Phones keep their pairing and do not re-upload existing photos.
+The Windows PC must be powered on and awake while phones upload new shots, load full originals, or stream videos. When the PC is asleep or off, new photos wait on the phone and resume automatically once reconnected, while cached thumbnails and album lists remain browsable offline.
 
-Full unplug-recovery and relocation steps are in the [external drive backup guide](/guides/photo-backup-external-drive/).
-
-## What happens when the PC is off or you delete photos on a phone?
-
-The PC has to be on and awake while phones upload new shots, load full originals, or stream videos. When the PC is asleep or powered off, new photos stay on the phone and transfer once the connection comes back. Phones can still browse cached thumbnails and album lists offline.
-
-Backup is strictly one-way and additive. Deleting a photo on a phone, or using **Free up phone space**, leaves the Windows copy untouched. Deleting a file only in the Windows folder while it remains inside a phone's backup range means the phone sends it again on the next run. Because that single PC drive holds the only backup copy, copy the photo folder to a second drive periodically.
-
-Windows builds and general answers live on the [P-Pass homepage](/), the [FAQ](/faq/), and the [guides index](/guides/).
+Backup is strictly additive. Deleting a photo on your phone or running "Free up phone space" leaves the Windows original untouched. Removing a file only from the Windows folder while it remains within a phone's backup range causes the phone to upload it again next time. Because that PC drive is your single backup copy by default, copy the library folder to a second drive or computer periodically to guard against hardware failure.
