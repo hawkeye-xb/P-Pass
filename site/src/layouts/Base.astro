@@ -133,7 +133,7 @@ const xDefaultHref = hasAlternates
         {!isLocalizedOnly && <a href="/rss.xml" class="rss-link">RSS</a>}
         {
           hasAlternates && isMultiLang ? (
-            <div class="lang-switcher" data-lang-switcher aria-label={t(lang, 'nav.langLabel')}>
+            <div class="lang-switcher" role="group" data-lang-switcher aria-label={t(lang, 'nav.langLabel')}>
               {availableLangs.map((code, index) => (
                 <>
                   {index > 0 && (
@@ -162,7 +162,9 @@ const xDefaultHref = hasAlternates
                 href={resolvedAlternates[singleOtherLang]}
                 hreflang={HTML_LANG[singleOtherLang]}
               >
-                {lang === 'en' || lang === 'zh' ? t(lang, 'nav.lang') : LANG_LABEL[singleOtherLang]}
+                {(lang === 'en' && singleOtherLang === 'zh') || (lang === 'zh' && singleOtherLang === 'en')
+                  ? t(lang, 'nav.lang')
+                  : LANG_LABEL[singleOtherLang]}
               </a>
             )
           )

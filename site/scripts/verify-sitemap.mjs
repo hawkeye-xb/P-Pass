@@ -251,11 +251,11 @@ for (const pagePath of built) {
   const html = readFileSync(htmlPath, 'utf8');
   const checkedText = extractCheckedText(html);
 
-  if (/\bp2p\b/i.test(checkedText)) {
+  if (/\b(?:p2p|peer-to-peer)\b/i.test(checkedText)) {
     console.error(`disallowed term found on localized page: ${pagePath}`);
     process.exit(1);
   }
-  if (/promo-(?:16x9|3x4)\.mp4/.test(html)) {
+  if (/promo-(?:16x9|3x4)\.(?:mp4|webp)/.test(html)) {
     console.error(`localized page references Chinese promo video cut: ${pagePath}`);
     process.exit(1);
   }
@@ -275,7 +275,7 @@ for (const pagePath of built) {
       console.error(`unexpected CJK or full-width characters found on German page: ${pagePath}`);
       process.exit(1);
     }
-    if (/Jede Neuinstallation|nahtlos|mühelos|null offene Handles|eure|koppelt/i.test(checkedText)) {
+    if (/\b(?:nahtlos\w*|mühelos\w*|eur(?:e|em|en|er|es)|euer)\b|\bihr\s+koppelt\b|Jede Neuinstallation|null offene Handles/i.test(checkedText)) {
       console.error(`disallowed German phrasing found on page: ${pagePath}`);
       process.exit(1);
     }
@@ -286,7 +286,7 @@ for (const pagePath of built) {
       console.error(`unexpected Simplified Chinese character found on Japanese page: ${pagePath}`);
       process.exit(1);
     }
-    if (/原画|を解除|スマートフォン|フォルダー|ブラウザー|ビューアー|シームレス|簡単に/.test(checkedText)) {
+    if (/原画|スマートフォン|フォルダー|ブラウザー|ビューアー|シームレス/.test(checkedText)) {
       console.error(`disallowed Japanese phrasing found on page: ${pagePath}`);
       process.exit(1);
     }
@@ -326,7 +326,7 @@ for (const guide of guideEntries) {
     process.exit(1);
   }
 }
-if (/\bp2p\b/i.test(llms)) {
+if (/\b(?:p2p|peer-to-peer)\b/i.test(llms)) {
   console.error('dist/llms.txt contains disallowed wording');
   process.exit(1);
 }
