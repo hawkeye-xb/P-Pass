@@ -275,6 +275,14 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         XCTAssertEqual(decodedBoundReply.verified, [h1])
         XCTAssertEqual(decodedBoundReply.missing, [])
         XCTAssertEqual(decodedBoundReply.binding, binding)
+
+        // VerifyBinding.isValid 必须严格校核 32 位小写十六进制 library_id / daemon_instance_id 与 64 位小写十六进制 root_fingerprint
+        XCTAssertTrue(binding.isValid)
+        XCTAssertFalse(makeBinding(pairingId: "").isValid)
+        XCTAssertFalse(makeBinding(libraryId: "not-hex-32").isValid)
+        XCTAssertFalse(makeBinding(libraryId: "0123456789ABCDEF0123456789ABCDEF").isValid)
+        XCTAssertFalse(makeBinding(daemonInstanceId: "short").isValid)
+        XCTAssertFalse(makeBinding(rootFingerprint: "not-hex-64").isValid)
     }
 
     func testProtoVerifierCapabilityAndReplyValidationAndTimeout() async throws {
@@ -1347,21 +1355,25 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         let c3 = SafeCleanupCandidate(localIdentifier: "id-3", orderIds: [3], source: .backedUpOrder, primaryHash: makeHash(0xb3), estimatedBytes: 300, expectedSourceVersion: "v3")
         let c4 = SafeCleanupCandidate(localIdentifier: "id-4", orderIds: [4], source: .backedUpOrder, primaryHash: makeHash(0xb4), estimatedBytes: 400, expectedSourceVersion: "v4")
 
-        // 1. 严格 5 步顺序取证：reverify -> prepare -> save(SUBMITTED_UNKNOWN) -> performChanges -> save(SYSTEM_CONFIRMED) -> commit -> clear
+        // 1. 严格 5 步顺序取证：reverify -> prepare -> claim(SUBMITTED_UNKNOWN) -> performChanges -> promote(SYSTEM_CONFIRMED) -> commit -> clear
         let events = Locked<[String]>([])
         final class RecordingJournal: SafeCleanupBatchJournalStoring, @unchecked Sendable {
             private let inner: InMemorySafeCleanupBatchJournalStore
             private let events: Locked<[String]>
-            var onSave: (@Sendable (SafeCleanupPendingBatchRecord) -> Void)?
+            var onClaim: (@Sendable (SafeCleanupPendingBatchRecord) -> Void)?
             init(events: Locked<[String]>, initial: SafeCleanupPendingBatchRecord? = nil) {
                 self.inner = InMemorySafeCleanupBatchJournalStore(initial: initial)
                 self.events = events
             }
             func load() throws -> SafeCleanupPendingBatchRecord? { try inner.load() }
-            func save(_ record: SafeCleanupPendingBatchRecord) throws {
-                events.update { $0.append("journal.save(\(record.phase.rawValue))") }
-                try inner.save(record)
-                onSave?(record)
+            func claimSubmittedUnknown(_ record: SafeCleanupPendingBatchRecord) throws {
+                events.update { $0.append("journal.claim(\(record.phase.rawValue))") }
+                try inner.claimSubmittedUnknown(record)
+                onClaim?(record)
+            }
+            func promoteToSystemConfirmed(_ record: SafeCleanupPendingBatchRecord) throws {
+                events.update { $0.append("journal.promote(\(record.phase.rawValue))") }
+                try inner.promoteToSystemConfirmed(record)
             }
             func clear(matchingAttemptId batchAttemptId: String) throws {
                 events.update { $0.append("journal.clear(\(batchAttemptId))") }
@@ -1394,9 +1406,9 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         XCTAssertEqual(events.get(), [
             "verify",
             "prepare",
-            "journal.save(SUBMITTED_UNKNOWN)",
+            "journal.claim(SUBMITTED_UNKNOWN)",
             "performChanges",
-            "journal.save(SYSTEM_CONFIRMED)",
+            "journal.promote(SYSTEM_CONFIRMED)",
             "ledger.commit",
             "journal.clear(att-1)",
         ])
@@ -1407,7 +1419,7 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         let assetMutatedDuringJournalWrite = Locked<Bool>(false)
         let versionEvents = Locked<[String]>([])
         let versionJournal = RecordingJournal(events: versionEvents)
-        versionJournal.onSave = { rec in
+        versionJournal.onClaim = { rec in
             if rec.phase == .submittedUnknown {
                 monoClock.update { $0 += 50 } // 远小于 maxEvidenceAgeMs (10_000)
                 assetMutatedDuringJournalWrite.update { $0 = true }
@@ -1436,13 +1448,13 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         }
         XCTAssertTrue(versionDeleter.deleteCalls.isEmpty, "PHAsset 换版本后 performChanges 调用次数必须为 0")
         XCTAssertNil(try versionJournal.load(), "交接前中止必须清理本批 SUBMITTED_UNKNOWN 预登记")
-        XCTAssertEqual(versionEvents.get(), ["journal.save(SUBMITTED_UNKNOWN)", "journal.clear(att-mut)"])
+        XCTAssertEqual(versionEvents.get(), ["journal.claim(SUBMITTED_UNKNOWN)", "journal.clear(att-mut)"])
 
         // 3. 持久写 SUBMITTED_UNKNOWN 耗尽证据有效期：
         //    (a) 持续超龄 -> 折半重验 2 次后中止，performChanges = 0，本批预登记清零
         let expClock = Locked<UInt64>(1_000)
         let expJournal = RecordingJournal(events: Locked([]))
-        expJournal.onSave = { rec in
+        expJournal.onClaim = { rec in
             if rec.phase == .submittedUnknown {
                 expClock.update { $0 += 15_000 } // 超过 maxEvidenceAgeMs (10_000)
             }
@@ -1475,7 +1487,7 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         let recoverClock = Locked<UInt64>(1_000)
         let saveCounter = Locked<Int>(0)
         let recoverJournal = RecordingJournal(events: Locked([]))
-        recoverJournal.onSave = { rec in
+        recoverJournal.onClaim = { rec in
             if rec.phase == .submittedUnknown {
                 let n = saveCounter.update { $0 += 1; return $0 }
                 recoverClock.update { $0 += (n == 1 ? 15_000 : 100) }
@@ -1511,7 +1523,7 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
             items: [SafeCleanupJournalItem(from: c1)],
             createdAtMs: 1_000
         )
-        try fileStore1.save(unknownRec)
+        try fileStore1.claimSubmittedUnknown(unknownRec)
         let restartDeleter1 = MockDeleter()
         let restartCommitter1 = MockCommitter()
         let restartExec1 = SafeCleanupExecutor(
@@ -1658,16 +1670,22 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         XCTAssertTrue(liveDeleter.deleteCalls.isEmpty)
     }
 
-    // MARK: - #2478 CodeRabbit 回归覆盖：prepare 后取消/写预登记失败必释放令牌；SYSTEM_CONFIRMED 写盘失败兜底不被误清
-    func test2478DiscardPreparedBatchOnEarlyExitAndConfirmedSaveFallback() async throws {
-        let binding = makeBinding()
+    // MARK: - #2478 回归覆盖：早退释令牌、单槽 CAS/翻态失败隔离、跨配对恢复、并发串行门与折半双半继承重试上限
+    func test2478DiscardPreparedBatchSlotCASPromoteFailureCrossPairingAndHalvingRetryBudget() async throws {
+        let binding = makeBinding(pairingId: "pair-1")
         let c1 = SafeCleanupCandidate(localIdentifier: "id-r1", orderIds: [11], source: .backedUpOrder, primaryHash: makeHash(0xe1), estimatedBytes: 128)
-        let plan = SafeCleanupVerifiedPlan(verifiedCandidates: [c1], skippedMissingCount: 0, binding: binding)
+        let c2 = SafeCleanupCandidate(localIdentifier: "id-r2", orderIds: [12], source: .backedUpOrder, primaryHash: makeHash(0xe2), estimatedBytes: 128)
+        let c3 = SafeCleanupCandidate(localIdentifier: "id-r3", orderIds: [13], source: .backedUpOrder, primaryHash: makeHash(0xe3), estimatedBytes: 128)
+        let c4 = SafeCleanupCandidate(localIdentifier: "id-r4", orderIds: [14], source: .backedUpOrder, primaryHash: makeHash(0xe4), estimatedBytes: 128)
+        let plan1 = SafeCleanupVerifiedPlan(verifiedCandidates: [c1], skippedMissingCount: 0, binding: binding)
 
         // 1. 第 3 步预登记写盘失败时必须释放已准备批次令牌（discardPreparedDeleteBatch）
-        final class FailingSaveJournal: SafeCleanupBatchJournalStoring, @unchecked Sendable {
+        final class FailingClaimJournal: SafeCleanupBatchJournalStoring, @unchecked Sendable {
             func load() throws -> SafeCleanupPendingBatchRecord? { nil }
-            func save(_ record: SafeCleanupPendingBatchRecord) throws {
+            func claimSubmittedUnknown(_ record: SafeCleanupPendingBatchRecord) throws {
+                throw SafeCleanupError.journalWriteFailed("disk full")
+            }
+            func promoteToSystemConfirmed(_ record: SafeCleanupPendingBatchRecord) throws {
                 throw SafeCleanupError.journalWriteFailed("disk full")
             }
             func clear(matchingAttemptId batchAttemptId: String) throws {}
@@ -1677,12 +1695,12 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
             verifier: MockVerifier(defaultBinding: binding),
             deleter: saveFailDeleter,
             ledgerCommitter: MockCommitter(),
-            journalStore: FailingSaveJournal(),
+            journalStore: FailingClaimJournal(),
             livePairingIdProvider: { binding.pairingId },
             attemptIdGenerator: { "att-save-fail" }
         )
         do {
-            _ = try await saveFailExec.executeDeletion(plan: plan)
+            _ = try await saveFailExec.executeDeletion(plan: plan1)
             XCTFail("expected journalWriteFailed")
         } catch let err as SafeCleanupError {
             if case .journalWriteFailed = err {} else { XCTFail("unexpected \(err)") }
@@ -1702,7 +1720,7 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
             attemptIdGenerator: { "att-cancel-after-prepare" }
         )
         let task = Task {
-            try await cancelExec.executeDeletion(plan: plan)
+            try await cancelExec.executeDeletion(plan: plan1)
         }
         await prepareGate.waitUntilArrived()
         task.cancel()
@@ -1711,47 +1729,232 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         XCTAssertTrue(cancelRes.cancelledMidWay)
         XCTAssertEqual(cancelDeleter.discardedAttemptIds, ["att-cancel-after-prepare"])
 
-        // 3. SYSTEM_CONFIRMED 写盘失败 + 账本提交失败：兜底保留确认态，后续 reconcile 必须补账而非按 SUBMITTED_UNKNOWN 清槽
-        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("journal-fallback-\(UUID().uuidString)")
+        // 3. 单槽 CAS 所有权约束（文件存储与内存存储均拒绝覆盖活跃 SUBMITTED_UNKNOWN 或未结算 SYSTEM_CONFIRMED，并拒绝错归属 promote）
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("journal-cas-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
         defer {
             try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmpDir.path)
             try? FileManager.default.removeItem(at: tmpDir)
         }
-        let fileStore = FileSafeCleanupBatchJournalStore(directory: tmpDir)
-        let lockDirOnDelete = MockDeleter(onBeforeDelete: { _, _ in
-            // 模拟 performChanges 返回后磁盘目录临时不可写（导致 SYSTEM_CONFIRMED 写盘失败，磁盘仍留着 SUBMITTED_UNKNOWN）
-            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: tmpDir.path)
-        })
-        let failCommitter = MockCommitter()
-        failCommitter.errorOnCommitIndex[0] = NSError(domain: "test", code: 9)
-        let fallbackExec = SafeCleanupExecutor(
-            verifier: MockVerifier(defaultBinding: binding),
-            deleter: lockDirOnDelete,
-            ledgerCommitter: failCommitter,
-            journalStore: fileStore,
-            livePairingIdProvider: { binding.pairingId },
-            attemptIdGenerator: { "att-fallback-1" }
+        let casStore = FileSafeCleanupBatchJournalStore(directory: tmpDir)
+        let recA = SafeCleanupPendingBatchRecord(
+            phase: .submittedUnknown,
+            batchAttemptId: "att-A",
+            pairingId: "pair-1",
+            submittedIds: ["id-r1"],
+            items: [SafeCleanupJournalItem(from: c1)],
+            createdAtMs: 1_000
         )
-        let fallbackRes = try await fallbackExec.executeDeletion(plan: plan)
-        XCTAssertEqual(fallbackRes.systemDeletedCount, 1)
-        XCTAssertTrue(fallbackRes.ledgerCommitFailed)
+        let recB = SafeCleanupPendingBatchRecord(
+            phase: .submittedUnknown,
+            batchAttemptId: "att-B",
+            pairingId: "pair-1",
+            submittedIds: ["id-r2"],
+            items: [SafeCleanupJournalItem(from: c2)],
+            createdAtMs: 1_001
+        )
+        try casStore.claimSubmittedUnknown(recA)
+        XCTAssertThrowsError(try casStore.claimSubmittedUnknown(recB), "槽内存在活跃 SUBMITTED_UNKNOWN 时必须拒绝覆盖")
+        XCTAssertThrowsError(try casStore.promoteToSystemConfirmed(recB.markedSystemConfirmed()), "attemptId 不匹配时必须拒绝翻态")
+        let wrongPairPromote = SafeCleanupPendingBatchRecord(
+            phase: .systemConfirmed,
+            batchAttemptId: "att-A",
+            pairingId: "pair-OTHER",
+            submittedIds: ["id-r1"],
+            items: [SafeCleanupJournalItem(from: c1)],
+            createdAtMs: 1_000
+        )
+        XCTAssertThrowsError(try casStore.promoteToSystemConfirmed(wrongPairPromote), "pairingId 不匹配时必须拒绝翻态")
+        try casStore.promoteToSystemConfirmed(recA.markedSystemConfirmed())
+        XCTAssertThrowsError(try casStore.claimSubmittedUnknown(recB), "槽内存在未结算 SYSTEM_CONFIRMED 时必须拒绝新预登记覆盖")
 
-        // 恢复目录写权限后，同一 journalStore 读出的必须是 SYSTEM_CONFIRMED，而不是磁盘遗留的 SUBMITTED_UNKNOWN
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmpDir.path)
-        XCTAssertEqual(try fileStore.load()?.phase, .systemConfirmed)
+        // 4. 跨配对对账隔离：新配对 pair-2（或未配对 nil）重启见到旧配对 pair-1 的 SYSTEM_CONFIRMED -> 0 写入新账本并清槽
+        let crossPairCommitter = MockCommitter()
+        let crossPairExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: makeBinding(pairingId: "pair-2")),
+            deleter: MockDeleter(),
+            ledgerCommitter: crossPairCommitter,
+            journalStore: FileSafeCleanupBatchJournalStore(directory: tmpDir),
+            livePairingIdProvider: { "pair-2" }
+        )
+        let staleSummary = try crossPairExec.reconcilePendingJournal()
+        XCTAssertEqual(staleSummary, .clearedStalePairing(attemptId: "att-A", pairingId: "pair-1", itemCount: 1))
+        XCTAssertTrue(crossPairCommitter.committedBatches.isEmpty, "旧配对的 SYSTEM_CONFIRMED 严禁写入新配对账本")
+        XCTAssertNil(try FileSafeCleanupBatchJournalStore(directory: tmpDir).load())
 
-        let retryCommitter = MockCommitter()
-        let retryExec = SafeCleanupExecutor(
+        // 5. 断开/切换配对后旧执行器在 performChanges 返回时绝不回写槽位或写账本
+        let livePairForStale = Locked<String?>("pair-1")
+        let staleStore = FileSafeCleanupBatchJournalStore(directory: tmpDir)
+        let staleDeleter = MockDeleter(onBeforeDelete: { _, _ in
+            // 模拟系统弹窗期间用户断开配对（DisconnectManifest 清槽 + activePairingId 置 nil）
+            try? staleStore.clear(matchingAttemptId: "att-stale-post-disconnect")
+            livePairForStale.update { $0 = nil }
+        })
+        let staleCommitter = MockCommitter()
+        let staleExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: binding),
+            deleter: staleDeleter,
+            ledgerCommitter: staleCommitter,
+            journalStore: staleStore,
+            livePairingIdProvider: { livePairForStale.get() },
+            attemptIdGenerator: { "att-stale-post-disconnect" }
+        )
+        let staleRes = try await staleExec.executeDeletion(plan: plan1)
+        XCTAssertEqual(staleRes.systemDeletedCount, 1)
+        XCTAssertTrue(staleRes.ledgerCommitFailed)
+        XCTAssertTrue(staleCommitter.committedBatches.isEmpty)
+        XCTAssertNil(try FileSafeCleanupBatchJournalStore(directory: tmpDir).load(), "断开后旧执行器严禁回写日志槽")
+
+        // 6. promoteToSystemConfirmed 写盘失败时绝不越过确认态写账本；使用全新 FileSafeCleanupBatchJournalStore 模拟冷重启验证真实磁盘边界
+        let promoteFailDir = FileManager.default.temporaryDirectory.appendingPathComponent("journal-promote-fail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: promoteFailDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: promoteFailDir.path)
+            try? FileManager.default.removeItem(at: promoteFailDir)
+        }
+        let promoteDeleter = MockDeleter(onBeforeDelete: { _, _ in
+            // performChanges 返回前令目录不可写，强制 promoteToSystemConfirmed 真实 I/O 失败
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: promoteFailDir.path)
+        })
+        let promoteCommitter = MockCommitter()
+        let promotePlan2 = SafeCleanupVerifiedPlan(verifiedCandidates: [c1, c2], skippedMissingCount: 0, binding: binding)
+        let promoteExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: binding),
+            deleter: promoteDeleter,
+            ledgerCommitter: promoteCommitter,
+            journalStore: FileSafeCleanupBatchJournalStore(directory: promoteFailDir),
+            livePairingIdProvider: { binding.pairingId },
+            deleteBatchMax: 1,
+            attemptIdGenerator: { "att-promote-fail" }
+        )
+        let promoteRes = try await promoteExec.executeDeletion(plan: promotePlan2)
+        XCTAssertEqual(promoteRes.systemDeletedCount, 1)
+        XCTAssertTrue(promoteRes.ledgerCommitFailed)
+        XCTAssertEqual(promoteRes.committedBatches, 0)
+        XCTAssertTrue(promoteCommitter.committedBatches.isEmpty, "promoteToSystemConfirmed 失败时严禁继续执行 commitDeletedBatch")
+        XCTAssertEqual(promoteDeleter.deleteCalls, [["id-r1"]], "翻态失败后严禁开启后续批次")
+
+        // 恢复写权限并以全新 FileSafeCleanupBatchJournalStore 实例模拟冷重启：磁盘真实保留 SUBMITTED_UNKNOWN，冷重启必须清槽计 0 成功
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: promoteFailDir.path)
+        let freshColdRestartStore = FileSafeCleanupBatchJournalStore(directory: promoteFailDir)
+        XCTAssertEqual(try freshColdRestartStore.load()?.phase, .submittedUnknown)
+        let coldRestartCommitter = MockCommitter()
+        let coldRestartExec = SafeCleanupExecutor(
             verifier: MockVerifier(defaultBinding: binding),
             deleter: MockDeleter(),
-            ledgerCommitter: retryCommitter,
-            journalStore: fileStore,
+            ledgerCommitter: coldRestartCommitter,
+            journalStore: freshColdRestartStore,
             livePairingIdProvider: { binding.pairingId }
         )
-        let recovered = try retryExec.reconcilePendingJournal()
-        XCTAssertEqual(recovered, .reconciledSystemConfirmed(attemptId: "att-fallback-1", itemCount: 1))
-        XCTAssertEqual(retryCommitter.committedBatches.flatMap { $0 }.map(\.localIdentifier), ["id-r1"])
-        XCTAssertNil(try fileStore.load())
+        let coldSummary = try coldRestartExec.reconcilePendingJournal()
+        XCTAssertEqual(coldSummary, .clearedUnknown(attemptId: "att-promote-fail", itemCount: 1))
+        XCTAssertTrue(coldRestartCommitter.committedBatches.isEmpty)
+        XCTAssertNil(try FileSafeCleanupBatchJournalStore(directory: promoteFailDir).load())
+
+        // 7. 折半重试预算由前后两半共同继承 retryCount + 1，原批次总重试严格封顶为 2 次：
+        //    原始 4 张 (retry=0) 超龄 -> 拆为 [c1,c2](retry=1) 与 [c3,c4](retry=1)；
+        //    [c1,c2](retry=1) 成功；[c3,c4](retry=1) 超龄 -> 拆为 [c3](retry=2) 与 [c4](retry=2)；
+        //    [c3](retry=2) 再次超龄 -> 立即终止（不得给 [c3] 第 3 次重试）！
+        let halveClock = Locked<UInt64>(1_000)
+        let halveClaimCount = Locked<Int>(0)
+        final class HalveClockJournal: SafeCleanupBatchJournalStoring, @unchecked Sendable {
+            private let inner = InMemorySafeCleanupBatchJournalStore()
+            private let onClaim: @Sendable () -> Void
+            init(onClaim: @escaping @Sendable () -> Void) { self.onClaim = onClaim }
+            func load() throws -> SafeCleanupPendingBatchRecord? { try inner.load() }
+            func claimSubmittedUnknown(_ record: SafeCleanupPendingBatchRecord) throws {
+                try inner.claimSubmittedUnknown(record)
+                onClaim()
+            }
+            func promoteToSystemConfirmed(_ record: SafeCleanupPendingBatchRecord) throws {
+                try inner.promoteToSystemConfirmed(record)
+            }
+            func clear(matchingAttemptId batchAttemptId: String) throws {
+                try inner.clear(matchingAttemptId: batchAttemptId)
+            }
+        }
+        let halveJournal = HalveClockJournal {
+            let n = halveClaimCount.update { $0 += 1; return $0 }
+            // 第 2 次（[c1,c2] retry=1）在有效期内，第 1/3/4 次全部超龄
+            halveClock.update { $0 += (n == 2 ? 100 : 15_000) }
+        }
+        let halveVerifier = MockVerifier(defaultBinding: binding)
+        let halveDeleter = MockDeleter()
+        let halveExec = SafeCleanupExecutor(
+            verifier: halveVerifier,
+            deleter: halveDeleter,
+            ledgerCommitter: MockCommitter(),
+            journalStore: halveJournal,
+            livePairingIdProvider: { binding.pairingId },
+            monotonicNowMs: { halveClock.get() },
+            deleteBatchMax: 4,
+            maxEvidenceAgeMs: 10_000,
+            maxReverifyRetriesPerBatch: 2
+        )
+        let halvePlan = SafeCleanupVerifiedPlan(verifiedCandidates: [c1, c2, c3, c4], skippedMissingCount: 0, binding: binding)
+        do {
+            _ = try await halveExec.executeDeletion(plan: halvePlan)
+            XCTFail("expected partialDeletionFailed due to evidenceExpired at retry=2 on second half")
+        } catch let SafeCleanupError.partialDeletionFailed(completed, _) {
+            XCTAssertEqual(completed.systemDeletedCount, 2)
+        }
+        // 精确复核批次序列：[4](retry=0) -> [2](retry=1 成功) -> [2](retry=1 超龄) -> [1](retry=2 超龄终止)
+        XCTAssertEqual(halveVerifier.batchesRequested.map(\.count), [4, 2, 2, 1])
+        XCTAssertEqual(halveDeleter.deleteCalls, [["id-r1", "id-r2"]])
+
+        // 8. 跨入口串行互斥门（SafeCleanupExecutionGate）：并发进入的两个执行流严格互斥，maxConcurrent == 1 且零槽位冲突
+        let gate = SafeCleanupExecutionGate()
+        let sharedStore = FileSafeCleanupBatchJournalStore(directory: tmpDir)
+        let activeCount = Locked<Int>(0)
+        let maxConcurrent = Locked<Int>(0)
+        let firstEntered = AsyncGate()
+        let releaseFirst = AsyncGate()
+
+        let t1 = Task { () -> Int in
+            try await gate.withExclusiveAccess {
+                let cur = activeCount.update { $0 += 1; return $0 }
+                maxConcurrent.update { $0 = max($0, cur) }
+                let exec = SafeCleanupExecutor(
+                    verifier: MockVerifier(defaultBinding: binding),
+                    deleter: MockDeleter(onBeforeDelete: { _, _ in
+                        firstEntered.signal()
+                        await releaseFirst.wait()
+                    }),
+                    ledgerCommitter: MockCommitter(),
+                    journalStore: sharedStore,
+                    livePairingIdProvider: { binding.pairingId },
+                    attemptIdGenerator: { "att-gate-1" }
+                )
+                let res = try await exec.executeDeletion(plan: plan1)
+                activeCount.update { $0 -= 1 }
+                return res.systemDeletedCount
+            }
+        }
+        await firstEntered.wait()
+
+        let t2 = Task { () -> Int in
+            try await gate.withExclusiveAccess {
+                let cur = activeCount.update { $0 += 1; return $0 }
+                maxConcurrent.update { $0 = max($0, cur) }
+                let exec = SafeCleanupExecutor(
+                    verifier: MockVerifier(defaultBinding: binding),
+                    deleter: MockDeleter(),
+                    ledgerCommitter: MockCommitter(),
+                    journalStore: sharedStore,
+                    livePairingIdProvider: { binding.pairingId },
+                    attemptIdGenerator: { "att-gate-2" }
+                )
+                let res = try await exec.executeDeletion(plan: SafeCleanupVerifiedPlan(verifiedCandidates: [c2], skippedMissingCount: 0, binding: binding))
+                activeCount.update { $0 -= 1 }
+                return res.systemDeletedCount
+            }
+        }
+        releaseFirst.signal()
+        let r1 = try await t1.value
+        let r2 = try await t2.value
+        XCTAssertEqual(r1, 1)
+        XCTAssertEqual(r2, 1)
+        XCTAssertEqual(maxConcurrent.get(), 1, "跨入口并发调用必须严格串行，不得同时占有单槽")
+        XCTAssertNil(try FileSafeCleanupBatchJournalStore(directory: tmpDir).load())
     }
 }

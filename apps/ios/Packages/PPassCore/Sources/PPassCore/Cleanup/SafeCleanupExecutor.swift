@@ -227,10 +227,12 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
     }
 
     /// 启动或开启新批前的单槽对账：
-    /// - 见 `SYSTEM_CONFIRMED`：幂等补写账本，成功后清槽；补写失败保留 `SYSTEM_CONFIRMED` 并抛错阻止新批；
-    /// - 见 `SUBMITTED_UNKNOWN`：直接清槽计 `0` 成功、不重发系统删除、不凭 `PHAsset` 消失推断本批成功。
+    /// - 见 `SUBMITTED_UNKNOWN`：直接清槽计 `0` 成功、不重发系统删除、不凭 `PHAsset` 消失推断本批成功；
+    /// - 见 `SYSTEM_CONFIRMED`：必须先核验 `pending.pairingId == expectedPairingId`（默认取当前活跃配对 ID）；
+    ///   配对失配或当前无有效配对时严禁写入当前账本，按断开/重配隔离清槽返回 `.clearedStalePairing`；
+    ///   仅配对匹配时才幂等补写账本并在成功后清槽（补写失败保留 `SYSTEM_CONFIRMED` 并抛错阻止新批）。
     @discardableResult
-    public func reconcilePendingJournal() throws -> SafeCleanupJournalRecoverySummary {
+    public func reconcilePendingJournal(expectedPairingId: String? = nil) throws -> SafeCleanupJournalRecoverySummary {
         guard let pending = try journalStore.load() else {
             return .none
         }
@@ -239,8 +241,15 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
             try journalStore.clear(matchingAttemptId: pending.batchAttemptId)
             return .clearedUnknown(attemptId: pending.batchAttemptId, itemCount: pending.items.count)
         case .systemConfirmed:
-            // 若此前确认态落盘失败仅留在兜底槽，先尽力落盘再幂等补账；补账成功才清槽。
-            try? journalStore.save(pending)
+            let activePairing = expectedPairingId ?? livePairingIdProvider()
+            guard let activePairing, !activePairing.isEmpty, pending.pairingId == activePairing else {
+                try journalStore.clear(matchingAttemptId: pending.batchAttemptId)
+                return .clearedStalePairing(
+                    attemptId: pending.batchAttemptId,
+                    pairingId: pending.pairingId,
+                    itemCount: pending.items.count
+                )
+            }
             let candidates = pending.items.map { $0.toCandidate() }
             if !candidates.isEmpty {
                 try ledgerCommitter.commitDeletedBatch(candidates)
@@ -380,11 +389,20 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
             throw SafeCleanupError.bindingMismatch("verified plan is missing a valid VerifyBinding")
         }
 
-        // 先对账单槽持久日志：若有未落完账的 SYSTEM_CONFIRMED，必须先幂等补账清槽后才允许开启新批；
-        // 若有崩溃遗留的 SUBMITTED_UNKNOWN，直接清槽计 0 成功。
-        try reconcilePendingJournal()
+        // 先对账单槽持久日志：仅当归属当前有效配对的 SYSTEM_CONFIRMED 补完账并清槽后才允许开启新批；
+        // 若属旧配对残留则隔离清槽不写新账本；若属崩溃遗留 SUBMITTED_UNKNOWN 则清槽计 0 成功。
+        try reconcilePendingJournal(expectedPairingId: planBinding.pairingId)
 
-        var remaining = items
+        struct PendingBatchSlice {
+            let candidates: [SafeCleanupCandidate]
+            let retryCount: Int
+        }
+
+        var queue: [PendingBatchSlice] = stride(from: 0, to: items.count, by: deleteBatchMax).map { start in
+            let end = min(start + deleteBatchMax, items.count)
+            return PendingBatchSlice(candidates: Array(items[start..<end]), retryCount: 0)
+        }
+
         var systemDeletedCount = 0
         var ledgerCommitFailed = false
         var freedBytes: Int64 = 0
@@ -393,7 +411,7 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
         var skippedVersionChanged = 0
         var includesCloudOptimized = false
         var batchIndex = 0
-        var totalBatchesEstimate = max(1, (items.count + deleteBatchMax - 1) / deleteBatchMax)
+        var totalBatchesEstimate = queue.count
 
         func snapshotResult(cancelledMidWay: Bool) -> SafeCleanupExecutionResult {
             SafeCleanupExecutionResult(
@@ -425,234 +443,238 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
             return SafeCleanupError.deletionFailed(error.localizedDescription)
         }
 
-        while !remaining.isEmpty {
+        while !queue.isEmpty {
             if Task.isCancelled {
                 return snapshotResult(cancelledMidWay: true)
             }
 
-            batchIndex += 1
-            var activeSliceCount = min(deleteBatchMax, remaining.count)
-            var evidenceRetryCount = 0
+            let slice = queue.removeFirst()
+            let currentBatch = slice.candidates
+            let retryCount = slice.retryCount
 
-            batchAttemptLoop: while true {
+            // 开批前复核单槽已清空（防止遗留 SYSTEM_CONFIRMED 期间开启下一批）
+            do {
+                try reconcilePendingJournal(expectedPairingId: planBinding.pairingId)
+            } catch {
+                throw wrapIfPartial(error)
+            }
+
+            if retryCount == 0 {
+                batchIndex += 1
+                totalBatchesEstimate = max(totalBatchesEstimate, batchIndex + queue.count)
+                onProgress?(SafeCleanupBatchProgress(currentBatch: batchIndex, totalBatches: totalBatchesEstimate))
+            }
+
+            // MARK: 第 1 步 — 记录单调时钟 oldestEvidenceAtMs，串行强绑定复核本批全部必需哈希（<= 200/块）
+            guard livePairingIdProvider() == planBinding.pairingId else {
+                throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed before batch verification"))
+            }
+
+            let requiredHashes: [String]
+            do {
+                requiredHashes = try Self.extractRequiredHashes(for: currentBatch)
+            } catch {
+                throw wrapIfPartial(error)
+            }
+
+            let oldestEvidenceAtMs = monotonicNowMs()
+            var verifiedSet: Set<String> = []
+            var missingSet: Set<String> = []
+
+            for start in stride(from: 0, to: requiredHashes.count, by: verifyBatchMax) {
                 if Task.isCancelled {
                     return snapshotResult(cancelledMidWay: true)
                 }
-
-                // 开批前复核单槽已清空（防止遗留 SYSTEM_CONFIRMED 期间开启下一批）
+                let end = min(start + verifyBatchMax, requiredHashes.count)
+                let chunk = Array(requiredHashes[start..<end])
+                let validated: AssetVerifyPresentReply
                 do {
-                    try reconcilePendingJournal()
-                } catch {
-                    throw wrapIfPartial(error)
-                }
-
-                let currentBatch = Array(remaining.prefix(activeSliceCount))
-                if evidenceRetryCount == 0 {
-                    let remainingAfterThis = max(0, remaining.count - currentBatch.count)
-                    let estimatedAfter = (remainingAfterThis + deleteBatchMax - 1) / deleteBatchMax
-                    totalBatchesEstimate = max(totalBatchesEstimate, batchIndex + estimatedAfter)
-                    onProgress?(SafeCleanupBatchProgress(currentBatch: batchIndex, totalBatches: totalBatchesEstimate))
-                }
-
-                // MARK: 第 1 步 — 记录单调时钟 oldestEvidenceAtMs，串行强绑定复核本批全部必需哈希（<= 200/块）
-                guard livePairingIdProvider() == planBinding.pairingId else {
-                    throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed before batch verification"))
-                }
-
-                let requiredHashes: [String]
-                do {
-                    requiredHashes = try Self.extractRequiredHashes(for: currentBatch)
-                } catch {
-                    throw wrapIfPartial(error)
-                }
-
-                let oldestEvidenceAtMs = monotonicNowMs()
-                var verifiedSet: Set<String> = []
-                var missingSet: Set<String> = []
-
-                for start in stride(from: 0, to: requiredHashes.count, by: verifyBatchMax) {
-                    if Task.isCancelled {
-                        return snapshotResult(cancelledMidWay: true)
-                    }
-                    let end = min(start + verifyBatchMax, requiredHashes.count)
-                    let chunk = Array(requiredHashes[start..<end])
-                    let validated: AssetVerifyPresentReply
-                    do {
-                        let reply = try await verifier.verifyPresent(hashes: chunk, expectedBinding: planBinding)
-                        validated = try ProtoSafeCleanupVerifier.validateReply(
-                            reply,
-                            expectedHashes: chunk,
-                            expectedBinding: planBinding
-                        )
-                    } catch is CancellationError {
-                        return snapshotResult(cancelledMidWay: true)
-                    } catch {
-                        throw wrapIfPartial(error)
-                    }
-                    verifiedSet.formUnion(validated.verified)
-                    missingSet.formUnion(validated.missing)
-                }
-
-                // 任一必需哈希（含 Live Photo primaryHash + companionHash）未显式命中 verified 或落在 missing，立即中止（0 系统提交）
-                guard missingSet.isEmpty,
-                      requiredHashes.allSatisfy({ verifiedSet.contains($0) && !missingSet.contains($0) }) else {
-                    let missingCount = requiredHashes.filter { !verifiedSet.contains($0) || missingSet.contains($0) }.count
-                    throw wrapIfPartial(SafeCleanupError.reverificationFailed(missingCount: max(1, missingCount)))
-                }
-
-                // MARK: 第 2 步 — 本机异步版本筛选（得出精确 submittedIds 与本机状态令牌）
-                let attemptId = attemptIdGenerator()
-                let prepared: PreparedDeleteBatch
-                do {
-                    prepared = try await deleter.prepareDeleteBatch(currentBatch, batchAttemptId: attemptId)
+                    let reply = try await verifier.verifyPresent(hashes: chunk, expectedBinding: planBinding)
+                    validated = try ProtoSafeCleanupVerifier.validateReply(
+                        reply,
+                        expectedHashes: chunk,
+                        expectedBinding: planBinding
+                    )
                 } catch is CancellationError {
                     return snapshotResult(cancelledMidWay: true)
                 } catch {
                     throw wrapIfPartial(error)
                 }
+                verifiedSet.formUnion(validated.verified)
+                missingSet.formUnion(validated.missing)
+            }
 
-                if prepared.submittedCandidates.isEmpty {
-                    skippedCannotDelete += prepared.skippedCannotDeleteCount
-                    skippedVersionChanged += prepared.skippedVersionChangedCount
-                    remaining.removeFirst(currentBatch.count)
-                    break batchAttemptLoop
+            // 任一必需哈希（含 Live Photo primaryHash + companionHash）未显式命中 verified 或落在 missing，立即中止（0 系统提交）
+            guard missingSet.isEmpty,
+                  requiredHashes.allSatisfy({ verifiedSet.contains($0) && !missingSet.contains($0) }) else {
+                let missingCount = requiredHashes.filter { !verifiedSet.contains($0) || missingSet.contains($0) }.count
+                throw wrapIfPartial(SafeCleanupError.reverificationFailed(missingCount: max(1, missingCount)))
+            }
+
+            // MARK: 第 2 步 — 本机异步版本筛选（得出精确 submittedIds 与本机状态令牌）
+            let attemptId = attemptIdGenerator()
+            let prepared: PreparedDeleteBatch
+            do {
+                prepared = try await deleter.prepareDeleteBatch(currentBatch, batchAttemptId: attemptId)
+            } catch is CancellationError {
+                return snapshotResult(cancelledMidWay: true)
+            } catch {
+                throw wrapIfPartial(error)
+            }
+
+            if prepared.submittedCandidates.isEmpty {
+                skippedCannotDelete += prepared.skippedCannotDeleteCount
+                skippedVersionChanged += prepared.skippedVersionChangedCount
+                continue
+            }
+
+            if Task.isCancelled {
+                deleter.discardPreparedDeleteBatch(prepared)
+                return snapshotResult(cancelledMidWay: true)
+            }
+
+            // MARK: 第 3 步 — 先经原子 CAS 抢占单槽写入 SUBMITTED_UNKNOWN 预登记（将写盘延迟完整纳入后续时效门）
+            guard livePairingIdProvider() == planBinding.pairingId else {
+                deleter.discardPreparedDeleteBatch(prepared)
+                throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed before journal claim"))
+            }
+            let pendingRecord = SafeCleanupPendingBatchRecord(
+                phase: .submittedUnknown,
+                batchAttemptId: attemptId,
+                pairingId: planBinding.pairingId,
+                submittedIds: prepared.submittedIds,
+                items: prepared.submittedCandidates.map(SafeCleanupJournalItem.init),
+                createdAtMs: wallNowMs()
+            )
+            do {
+                try journalStore.claimSubmittedUnknown(pendingRecord)
+            } catch {
+                deleter.discardPreparedDeleteBatch(prepared)
+                throw wrapIfPartial(SafeCleanupError.journalWriteFailed(error.localizedDescription))
+            }
+
+            // MARK: 第 4 步 — 同一交接点零新增持久 I/O 同步终检并调用系统删除
+            let preHandoffCheck: @Sendable () -> PreHandoffCheckFailure? = {
+                [monotonicNowMs, livePairingIdProvider, maxEvidenceAgeMs, planBinding] in
+                if Task.isCancelled {
+                    return .cancelled
+                }
+                guard livePairingIdProvider() == planBinding.pairingId else {
+                    return .pairingChanged
+                }
+                let nowMono = monotonicNowMs()
+                let ageMs = nowMono >= oldestEvidenceAtMs ? (nowMono - oldestEvidenceAtMs) : UInt64.max
+                if ageMs > maxEvidenceAgeMs {
+                    return .evidenceExpired
+                }
+                return nil
+            }
+
+            let handoffOutcome: SystemDeleteHandoffOutcome
+            do {
+                handoffOutcome = try await deleter.executePreparedDeleteBatch(
+                    prepared,
+                    preHandoffCheck: preHandoffCheck
+                )
+            } catch {
+                // 同步/执行抛错且未获得系统确认：仅清理本批预登记并中止
+                try? journalStore.clear(matchingAttemptId: attemptId)
+                throw wrapIfPartial(error)
+            }
+
+            switch handoffOutcome {
+            case .abortedBeforeSystemCall(let failure):
+                // 交接前任一失配（超龄、PHAsset 换版本、权限/配对变更、取消）：仅清理本批预登记，系统提交 = 0
+                try? journalStore.clear(matchingAttemptId: attemptId)
+                switch failure {
+                case .cancelled:
+                    return snapshotResult(cancelledMidWay: true)
+                case .pairingChanged:
+                    throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed at handoff"))
+                case .permissionDenied:
+                    throw wrapIfPartial(SafeCleanupError.photoLibraryPermissionDenied)
+                case .assetVersionOrTokenChanged:
+                    throw wrapIfPartial(SafeCleanupError.localStateChanged)
+                case .evidenceExpired:
+                    if retryCount < maxReverifyRetriesPerBatch {
+                        let nextRetry = retryCount + 1
+                        if currentBatch.count > 1 {
+                            // 折半后的前后两半均继承 retryCount + 1，严格封顶原批次总重试次数为 maxReverifyRetriesPerBatch
+                            let mid = currentBatch.count / 2
+                            let firstHalf = Array(currentBatch[0..<mid])
+                            let secondHalf = Array(currentBatch[mid..<currentBatch.count])
+                            queue.insert(PendingBatchSlice(candidates: secondHalf, retryCount: nextRetry), at: 0)
+                            queue.insert(PendingBatchSlice(candidates: firstHalf, retryCount: nextRetry), at: 0)
+                        } else {
+                            queue.insert(PendingBatchSlice(candidates: currentBatch, retryCount: nextRetry), at: 0)
+                        }
+                        continue
+                    }
+                    throw wrapIfPartial(SafeCleanupError.evidenceExpired)
+                }
+
+            case .cancelled:
+                try? journalStore.clear(matchingAttemptId: attemptId)
+                skippedCannotDelete += prepared.skippedCannotDeleteCount
+                skippedVersionChanged += prepared.skippedVersionChangedCount
+                return snapshotResult(cancelledMidWay: true)
+
+            case .deleted(let deletedIdentifiers):
+                // MARK: 第 5 步 — 唯独收到确属本批系统确认后，先原子 CAS 翻为 SYSTEM_CONFIRMED，再按精确版本幂等落账并清槽
+                skippedCannotDelete += prepared.skippedCannotDeleteCount
+                skippedVersionChanged += prepared.skippedVersionChangedCount
+
+                let actuallyDeleted = prepared.submittedCandidates.filter { deletedIdentifiers.contains($0.localIdentifier) }
+                let unsubmittedCount = prepared.submittedCandidates.count - actuallyDeleted.count
+                if unsubmittedCount > 0 {
+                    skippedCannotDelete += unsubmittedCount
+                }
+
+                guard !actuallyDeleted.isEmpty else {
+                    try? journalStore.clear(matchingAttemptId: attemptId)
+                    continue
+                }
+
+                let confirmedRecord = pendingRecord.markedSystemConfirmed(
+                    submittedIds: actuallyDeleted.map(\.localIdentifier),
+                    items: actuallyDeleted.map(SafeCleanupJournalItem.init)
+                )
+                let batchFreedBytes = actuallyDeleted.reduce(0) { $0 + $1.estimatedBytes }
+                systemDeletedCount += actuallyDeleted.count
+                freedBytes += batchFreedBytes
+                if actuallyDeleted.contains(where: { !$0.locallyAvailable }) {
+                    includesCloudOptimized = true
+                }
+
+                // 若弹窗期间配对已断开或切换，禁止旧执行器回写日志槽或写入新配对账本，保留 systemDeletedCount 并以 ledgerCommitFailed 退出
+                guard livePairingIdProvider() == planBinding.pairingId else {
+                    ledgerCommitFailed = true
+                    return snapshotResult(cancelledMidWay: false)
+                }
+
+                // 5a: 显式 CAS 翻态为 SYSTEM_CONFIRMED；任一失配或写盘 I/O 失败即 Fail-Closed，绝不越过确认态直接写账
+                do {
+                    try journalStore.promoteToSystemConfirmed(confirmedRecord)
+                } catch {
+                    ledgerCommitFailed = true
+                    return snapshotResult(cancelledMidWay: false)
+                }
+
+                // 5b: 按精确版本幂等写账本并清槽；写账失败则保留已持久的 SYSTEM_CONFIRMED 停止后续批次，显式返回 ledgerCommitFailed = true
+                do {
+                    try ledgerCommitter.commitDeletedBatch(actuallyDeleted)
+                    committedBatches += 1
+                    try? journalStore.clear(matchingAttemptId: attemptId)
+                    if batchFreedBytes > 0 {
+                        onBatchCommitted?(batchFreedBytes)
+                    }
+                } catch {
+                    ledgerCommitFailed = true
+                    return snapshotResult(cancelledMidWay: false)
                 }
 
                 if Task.isCancelled {
-                    deleter.discardPreparedDeleteBatch(prepared)
                     return snapshotResult(cancelledMidWay: true)
-                }
-
-                // MARK: 第 3 步 — 先持久写入 SUBMITTED_UNKNOWN 预登记（将写盘延迟完整纳入后续时效门）
-                let pendingRecord = SafeCleanupPendingBatchRecord(
-                    phase: .submittedUnknown,
-                    batchAttemptId: attemptId,
-                    pairingId: planBinding.pairingId,
-                    submittedIds: prepared.submittedIds,
-                    items: prepared.submittedCandidates.map(SafeCleanupJournalItem.init),
-                    createdAtMs: wallNowMs()
-                )
-                do {
-                    try journalStore.save(pendingRecord)
-                } catch {
-                    deleter.discardPreparedDeleteBatch(prepared)
-                    throw wrapIfPartial(SafeCleanupError.journalWriteFailed(error.localizedDescription))
-                }
-
-                // MARK: 第 4 步 — 同一交接点零新增持久 I/O 同步终检并调用系统删除
-                let preHandoffCheck: @Sendable () -> PreHandoffCheckFailure? = {
-                    [monotonicNowMs, livePairingIdProvider, maxEvidenceAgeMs, planBinding] in
-                    if Task.isCancelled {
-                        return .cancelled
-                    }
-                    guard livePairingIdProvider() == planBinding.pairingId else {
-                        return .pairingChanged
-                    }
-                    let nowMono = monotonicNowMs()
-                    let ageMs = nowMono >= oldestEvidenceAtMs ? (nowMono - oldestEvidenceAtMs) : UInt64.max
-                    if ageMs > maxEvidenceAgeMs {
-                        return .evidenceExpired
-                    }
-                    return nil
-                }
-
-                let handoffOutcome: SystemDeleteHandoffOutcome
-                do {
-                    handoffOutcome = try await deleter.executePreparedDeleteBatch(
-                        prepared,
-                        preHandoffCheck: preHandoffCheck
-                    )
-                } catch {
-                    // 同步/执行抛错且未获得系统确认：仅清理本批预登记并中止
-                    try? journalStore.clear(matchingAttemptId: attemptId)
-                    throw wrapIfPartial(error)
-                }
-
-                switch handoffOutcome {
-                case .abortedBeforeSystemCall(let failure):
-                    // 交接前任一失配（超龄、PHAsset 换版本、权限/配对变更、取消）：仅清理本批预登记，系统提交 = 0
-                    try? journalStore.clear(matchingAttemptId: attemptId)
-                    switch failure {
-                    case .cancelled:
-                        return snapshotResult(cancelledMidWay: true)
-                    case .pairingChanged:
-                        throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed at handoff"))
-                    case .permissionDenied:
-                        throw wrapIfPartial(SafeCleanupError.photoLibraryPermissionDenied)
-                    case .assetVersionOrTokenChanged:
-                        throw wrapIfPartial(SafeCleanupError.localStateChanged)
-                    case .evidenceExpired:
-                        if evidenceRetryCount < maxReverifyRetriesPerBatch {
-                            evidenceRetryCount += 1
-                            if activeSliceCount > 1 {
-                                activeSliceCount = max(1, activeSliceCount / 2)
-                            }
-                            continue batchAttemptLoop
-                        }
-                        throw wrapIfPartial(SafeCleanupError.evidenceExpired)
-                    }
-
-                case .cancelled:
-                    try? journalStore.clear(matchingAttemptId: attemptId)
-                    skippedCannotDelete += prepared.skippedCannotDeleteCount
-                    skippedVersionChanged += prepared.skippedVersionChangedCount
-                    return snapshotResult(cancelledMidWay: true)
-
-                case .deleted(let deletedIdentifiers):
-                    // MARK: 第 5 步 — 唯独收到确属本批系统确认后，先原子翻为 SYSTEM_CONFIRMED，再按精确版本幂等落账并清槽
-                    skippedCannotDelete += prepared.skippedCannotDeleteCount
-                    skippedVersionChanged += prepared.skippedVersionChangedCount
-
-                    let actuallyDeleted = prepared.submittedCandidates.filter { deletedIdentifiers.contains($0.localIdentifier) }
-                    let unsubmittedCount = prepared.submittedCandidates.count - actuallyDeleted.count
-                    if unsubmittedCount > 0 {
-                        skippedCannotDelete += unsubmittedCount
-                    }
-
-                    guard !actuallyDeleted.isEmpty else {
-                        try? journalStore.clear(matchingAttemptId: attemptId)
-                        remaining.removeFirst(currentBatch.count)
-                        break batchAttemptLoop
-                    }
-
-                    let confirmedRecord = pendingRecord.markedSystemConfirmed(
-                        submittedIds: actuallyDeleted.map(\.localIdentifier),
-                        items: actuallyDeleted.map(SafeCleanupJournalItem.init)
-                    )
-                    let batchFreedBytes = actuallyDeleted.reduce(0) { $0 + $1.estimatedBytes }
-                    systemDeletedCount += actuallyDeleted.count
-                    freedBytes += batchFreedBytes
-                    if actuallyDeleted.contains(where: { !$0.locallyAvailable }) {
-                        includesCloudOptimized = true
-                    }
-
-                    // 5a: 先原子持久翻为 SYSTEM_CONFIRMED（FileSafeCleanupBatchJournalStore 在写盘失败时保留进程内确认态兜底，防止后续对账误当未知清除）
-                    do {
-                        try journalStore.save(confirmedRecord)
-                    } catch {
-                        // 翻态写盘失败时仍尽力完成账本写入；若账本也失败则由兜底确认态继续护航重试
-                    }
-
-                    // 5b: 按精确版本幂等写账本并清槽；写账失败则保留 SYSTEM_CONFIRMED 停止后续批次，显式返回 ledgerCommitFailed = true
-                    do {
-                        try ledgerCommitter.commitDeletedBatch(actuallyDeleted)
-                        committedBatches += 1
-                        try? journalStore.clear(matchingAttemptId: attemptId)
-                        if batchFreedBytes > 0 {
-                            onBatchCommitted?(batchFreedBytes)
-                        }
-                    } catch {
-                        // 若此前翻态写盘失败，补试一次确认态落盘以尽量提升跨重启韧性
-                        try? journalStore.save(confirmedRecord)
-                        ledgerCommitFailed = true
-                        return snapshotResult(cancelledMidWay: false)
-                    }
-
-                    remaining.removeFirst(currentBatch.count)
-                    if Task.isCancelled {
-                        return snapshotResult(cancelledMidWay: true)
-                    }
-                    break batchAttemptLoop
                 }
             }
         }

@@ -32,7 +32,7 @@ final class DisconnectManifestTests: XCTestCase {
         try DefinitiveNoticeStore(directory: root).save(DefinitiveNoticeState(notifiedLostPairingId: "e"))
         try SentinelStore(directory: root).recordReachable(now: 1)
         try SavedToGalleryStore(directory: root).remember(hash: "h", localIdentifier: "L")
-        try FileSafeCleanupBatchJournalStore(directory: root).save(
+        try FileSafeCleanupBatchJournalStore(directory: root).claimSubmittedUnknown(
             SafeCleanupPendingBatchRecord(
                 phase: .submittedUnknown,
                 batchAttemptId: "attempt-1",

@@ -70,12 +70,12 @@ public struct VerifyBinding: Codable, Equatable, Sendable {
         self.rootFingerprint = rootFingerprint
     }
 
-    /// 四个绑定字段均须非空（无首尾空白）才视为有效非空 `VerifyBinding`。
+    /// 四个绑定字段均须满足协议契约：`pairing_id` 非空无首尾空白、`library_id`/`daemon_instance_id` 为 32 位小写十六进制、`root_fingerprint` 为 64 位小写十六进制。
     public var isValid: Bool {
         Self.isNonEmptyToken(pairingId)
-            && Self.isNonEmptyToken(libraryId)
-            && Self.isNonEmptyToken(daemonInstanceId)
-            && Self.isNonEmptyToken(rootFingerprint)
+            && SafeCleanupProto.isValidLowerHex32(libraryId)
+            && SafeCleanupProto.isValidLowerHex32(daemonInstanceId)
+            && SafeCleanupProto.isValidLowerHex64(rootFingerprint)
     }
 
     private static func isNonEmptyToken(_ value: String) -> Bool {

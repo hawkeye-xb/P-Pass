@@ -567,6 +567,7 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
     private let deleter: any SystemPhotoDeleting
     private let ledgerCommitter: LiveSafeCleanupLedgerCommitter
     private let journalStore: any SafeCleanupBatchJournalStoring
+    private let executionGate = SafeCleanupExecutionGate()
 
     private let lock = NSLock()
     private var cachedCapabilities: [String]?
@@ -682,15 +683,17 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         return record.pairingId
     }
 
-    /// 冷启动单槽对账：遇 `SYSTEM_CONFIRMED` 立即幂等补账清槽；遇 `SUBMITTED_UNKNOWN` 直接清槽计 0 成功，绝不重发系统删除。
+    /// 冷启动单槽对账：仅当 `SYSTEM_CONFIRMED` 归属当前活跃配对时幂等补账清槽；异配对残留隔离清槽不写账；`SUBMITTED_UNKNOWN` 清槽计 0 成功。
     private func reconcilePendingJournalOnStartup() {
         do {
-            let summary = try makeExecutor().reconcilePendingJournal()
+            let summary = try makeExecutor().reconcilePendingJournal(expectedPairingId: liveActivePairingIdZeroIO())
             switch summary {
             case .none:
                 break
             case .clearedUnknown(let attemptId, let itemCount):
                 logger.log("safe-cleanup: startup cleared unconfirmed batch \(attemptId) (\(itemCount) items, 0 credited)")
+            case .clearedStalePairing(let attemptId, _, let itemCount):
+                logger.log("safe-cleanup: startup cleared stale-pairing batch \(attemptId) (\(itemCount) items, not committed)")
             case .reconciledSystemConfirmed(let attemptId, let itemCount):
                 logger.log("safe-cleanup: startup reconciled confirmed batch \(attemptId) (\(itemCount) items)")
             }
@@ -1203,13 +1206,15 @@ final class LiveSafeCleanupService: SafeCleanupService, @unchecked Sendable {
         plan: SafeCleanupVerifiedPlan,
         onProgress: @escaping @Sendable (SafeCleanupBatchProgress) -> Void
     ) async throws -> SafeCleanupExecutionResult {
-        guard canWriteAndCleanup() else {
-            throw EntitlementGateError.readOnlyBlocked
+        try await executionGate.withExclusiveAccess {
+            guard self.canWriteAndCleanup() else {
+                throw EntitlementGateError.readOnlyBlocked
+            }
+            self.refreshCachedActivePairingId()
+            let executor = self.makeExecutor()
+            defer { self.invalidatePool() }
+            return try await executor.executeDeletion(plan: plan, onProgress: onProgress)
         }
-        refreshCachedActivePairingId()
-        let executor = makeExecutor()
-        defer { invalidatePool() }
-        return try await executor.executeDeletion(plan: plan, onProgress: onProgress)
     }
 
     func submit(
