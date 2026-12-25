@@ -290,6 +290,14 @@ private fun buildRuntime(app: Context, daemonNodeId: String, pairingId: String, 
     PLog.i(TAG, "buildRuntime: order store ready (cleared for a different desktop=$cleared)")
     val native = sharedNativeProvider(app)
     synchronized(pairingStateLock) {
+        val persisted = PairingStore(app.filesDir).load()
+        val persistedKey = persisted?.takeIf { it.pairingId.isNotBlank() }?.let { flowRuntimeOwnerKey(it.daemonNodeId, it.pairingId) }
+        if (persistedKey != ownerKey) {
+            PLog.w(TAG, "buildRuntime: pairing moved before native activation; discarding without mutating active pairing")
+            writer.shutdown()
+            runCatching { sqlite.close() }
+            error("pairing moved during construction")
+        }
         val targetPid = PairingId(pairingId)
         if (activePairingOwnership != null && activePairingOwnership?.pairingId != targetPid) {
             // 同电脑或跨电脑直接重配覆盖：先 revoke 递增代次作废旧配对在途导入，再启用新配对。

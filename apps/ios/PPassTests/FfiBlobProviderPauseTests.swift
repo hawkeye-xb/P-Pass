@@ -207,10 +207,22 @@ final class FfiBlobProviderPauseTests: XCTestCase {
         await harness.engine.trigger(.mediaChange)
         await harness.engine.awaitIdle()
 
-        XCTAssertEqual(harness.importer.openedCount.get(), 0, "过期代次在 FFI 入口即拒，绝不打开文件")
+        XCTAssertEqual(harness.importer.openedCount.get(), 0, "过期代次在 FFI 入口即拒，绝不成功导入")
         XCTAssertEqual(harness.importer.importCalls.get(), 1, "首次报 revokedEpoch 后绝不重试、绝不重领代次")
         XCTAssertNil(try harness.store.currentForMedia("m-old"), "代次过期退出不得建失败行或增失败计数")
         XCTAssertEqual(native.ffi.totalHeldImports(), 0, "旧导入零入表")
+
+        // 反证 FFI 入口在打开文件之前先核对 expectedEpoch：传过期代次 + 不存在的路径，必须报 RevokedEpoch 而非打开失败。
+        let staleEpochBeforeRepair: UInt64 = 0
+        let missingPath = dir.appendingPathComponent("must-not-be-opened-stale-epoch.bin").path
+        do {
+            _ = try native.ffi.importFile(path: missingPath, expectedEpoch: staleEpochBeforeRepair)
+            XCTFail("过期代次调用 importFile 必须先以 RevokedEpoch 失败")
+        } catch let error as FfiError {
+            guard case .RevokedEpoch = error else {
+                return XCTFail("过期代次必须先于打开文件返回 RevokedEpoch，实际得到 \(error)")
+            }
+        }
 
         // 放开重配后的新轮次（pair-2-same-desktop）：正常导入并供数确认！
         harness.media.beforeLookupReturn = nil
@@ -250,6 +262,18 @@ final class FfiBlobProviderPauseTests: XCTestCase {
             await subHarness.engine.start()
             await subHarness.engine.trigger(.mediaChange)
             await subHarness.engine.awaitIdle()
+            XCTAssertGreaterThanOrEqual(
+                subHarness.importer.importCalls.get(),
+                1,
+                "退出路径 \(tag) 必须先真正完成导入，再验证释放"
+            )
+            XCTAssertGreaterThanOrEqual(
+                subHarness.desktop.offerCalls.get(),
+                1,
+                "退出路径 \(tag) 必须真正执行目标 offer 分支，再验证释放"
+            )
+            let orderAfterExit = try subHarness.store.currentForMedia("m-\(tag)")
+            XCTAssertNotEqual(orderAfterExit?.state, .confirmed, "退出路径 \(tag) 不应误标为 confirmed")
             XCTAssertEqual(
                 subNative.ffi.totalHeldImports(),
                 0,
@@ -426,6 +450,7 @@ private final class RealPullingDesktop: FlowDesktop, @unchecked Sendable {
     private var orderNumberBySeq: [UInt64: Int] = [:]
     private var transientFailuresRemaining: [Int: Int] = [:]
     var pulledBytesByOrder: [Int64: Int] = [:]
+    let offerCalls = LockedBox<Int>(0)
 
     init(client: CtrlClient, scratchRoot: URL, expectedPairingId: String) {
         self.client = client
@@ -442,6 +467,7 @@ private final class RealPullingDesktop: FlowDesktop, @unchecked Sendable {
     }
 
     func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply {
+        offerCalls.update { $0 += 1 }
         let shouldFailTransient: Bool = lock.withLock {
             let orderIdx: Int
             if let existing = orderNumberBySeq[request.queueSequence] {

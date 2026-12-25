@@ -250,6 +250,26 @@ fn tc_core_005_post_online_source_probe_catches_mutation_during_online_wait() {
     provider.set_after_online_hook_for_test(None);
 }
 
+fn wait_for_completed_snapshot(provider: &BlobsProvider, lease_gen: u64, expected_hash: [u8; 32]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = provider.lease_health_snapshot(lease_gen);
+        match snap.status {
+            ActiveTransferStatus::Completed { hash } if hash == expected_hash => return,
+            ActiveTransferStatus::NoLease => {
+                panic!("lease {lease_gen} unexpectedly returned NoLease while awaiting Completed");
+            }
+            other => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for lease {lease_gen} to reach Completed, last status: {other:?}"
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
 /// TC-CORE-008: same-pairing stale serve preemption (before FFI, during online wait,
 /// and late return after publish) + concurrent `stop_lease` clearing slot before
 /// `lease_health_snapshot` re-check.
@@ -290,10 +310,7 @@ fn tc_core_008_same_pairing_reservation_fencing_and_snapshot_recheck() {
         matches!(err_a1, ServeError::ReservationStale { reservation_id } if reservation_id == res_a1),
         "expected ReservationStale for pre-FFI superseded A, got {err_a1:?}"
     );
-    assert_eq!(
-        provider.lease_health_snapshot(lease_b1.lease_gen).status,
-        ActiveTransferStatus::Completed { hash: imp_b.hash }
-    );
+    wait_for_completed_snapshot(&provider, lease_b1.lease_gen, imp_b.hash);
 
     // Case 2: A enters `serve_leased` and pauses right after `online_endpoint().await`.
     // While A is paused, B pre-claims a new reservation, installs, and pulls bytes.
@@ -341,10 +358,7 @@ fn tc_core_008_same_pairing_reservation_fencing_and_snapshot_recheck() {
         "expected ReservationStale for mid-online superseded A, got {err_a2:?}"
     );
     // B's lease generation is still active and healthy.
-    assert_eq!(
-        provider.lease_health_snapshot(lease_b2.lease_gen).status,
-        ActiveTransferStatus::Completed { hash: imp_b.hash }
-    );
+    wait_for_completed_snapshot(&provider, lease_b2.lease_gen, imp_b.hash);
 
     // Case 3: A published (`gen_a3`), then B published (`gen_b3`); A's late
     // cleanup calls `stop_lease(gen_a3)` which MUST return false and leave B untouched.
@@ -422,30 +436,42 @@ fn tc_core_009_import_epoch_fencing_and_same_hash_multi_holder_isolation() {
     // Wait deterministically until thread 1 holds `import_lock` and is paused before gate 3.
     t1_in_hash.wait();
 
-    // Start thread 2 with the same stale `epoch0`; it passes gate 1 and queues on `import_lock`.
-    let t2_started = Arc::new(Barrier::new(2));
-    let t2_started_child = Arc::clone(&t2_started);
+    // Start thread 2 with the same stale `epoch0`; use deterministic hooks to prove:
+    // 1. thread 2 passed gate 1 BEFORE `revoke()` fired (signalled by `t2_passed_gate1`),
+    // 2. after `revoke()` and thread 1 releasing `import_lock`, gate 2 rejects thread 2 BEFORE
+    //    any actual import work (`t2_entered_import_work` stays 0; removing gate 2 would turn it to 1).
+    let t2_passed_gate1 = Arc::new(Barrier::new(2));
+    let t2_entered_import_work = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let passed = Arc::clone(&t2_passed_gate1);
+        provider.set_import_before_lock_hook_for_test(Some(Arc::new(move || {
+            passed.wait();
+        })));
+        let entered = Arc::clone(&t2_entered_import_work);
+        provider.set_import_after_gate2_hook_for_test(Some(Arc::new(move || {
+            entered.fetch_add(1, Ordering::SeqCst);
+        })));
+    }
     let p2 = Arc::clone(&provider);
     let f2 = file2.clone();
     let t2 = std::thread::spawn(move || {
-        t2_started_child.wait();
         p2.import_media_with_epoch(None, File::open(&f2).unwrap(), epoch0)
     });
-    t2_started.wait();
-    // Ensure thread 2 has passed gate 1 (while epoch is still `epoch0`) and is blocked on `import_lock`.
-    // Wait until thread 2 yields onto `import_lock` by running a brief spin-free probe via a second revoke
-    // after a minimal yield; regardless of whether t2 hits gate 1 or gate 2, it MUST fail with RevokedEpoch.
-    std::thread::yield_now();
-
-    // Disconnect / same-desktop re-pair revokes `epoch0` -> `epoch1`.
+    // Deterministically wait until thread 2 has passed gate 1 (while epoch is still `epoch0`)
+    // and is immediately entering `import_lock`.
+    t2_passed_gate1.wait();
+    // Thread 1 still holds `import_lock`, so thread 2 blocks on `import_lock`; revoke now.
     provider.revoke();
     let epoch1 = provider.current_revoke_epoch();
     assert_eq!(epoch1, epoch0 + 1);
 
-    // Release thread 1: gate 3 rejects it; then thread 2 acquires `import_lock` and gate 2 rejects it.
+    // Release thread 1: gate 3 rejects it; then thread 2 acquires `import_lock` and gate 2 rejects it
+    // before entering actual import work.
     t1_release.wait();
     let res1 = t1.join().unwrap();
     let res2 = t2.join().unwrap();
+    provider.set_import_before_lock_hook_for_test(None);
+    provider.set_import_after_gate2_hook_for_test(None);
     provider.set_import_before_commit_hook_for_test(None);
 
     assert!(
@@ -454,7 +480,12 @@ fn tc_core_009_import_epoch_fencing_and_same_hash_multi_holder_isolation() {
     );
     assert!(
         matches!(res2, Err(ImportError::RevokedEpoch { expected, current }) if expected == epoch0 && current == epoch1),
-        "queued import must fail at gate 1/2 with RevokedEpoch, got {res2:?}"
+        "queued import must fail at gate 2 with RevokedEpoch, got {res2:?}"
+    );
+    assert_eq!(
+        t2_entered_import_work.load(Ordering::SeqCst),
+        0,
+        "gate 2 must reject queued stale import before entering actual file/hash work"
     );
     assert_eq!(
         provider.total_held_count(),

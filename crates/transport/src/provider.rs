@@ -101,6 +101,8 @@ pub struct BlobsProvider {
 #[derive(Default)]
 struct ProviderTestHooks {
     after_online: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    import_before_lock: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    import_after_gate2: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     import_before_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     health_snapshot_before_recheck: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -110,6 +112,20 @@ impl ProviderTestHooks {
         self.after_online
             .lock()
             .expect("after_online hook lock")
+            .clone()
+    }
+
+    fn import_before_lock(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.import_before_lock
+            .lock()
+            .expect("import_before_lock hook lock")
+            .clone()
+    }
+
+    fn import_after_gate2(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.import_after_gate2
+            .lock()
+            .expect("import_after_gate2 hook lock")
             .clone()
     }
 
@@ -1766,6 +1782,24 @@ impl BlobsProvider {
     }
 
     #[doc(hidden)]
+    pub fn set_import_before_lock_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .test_hooks
+            .import_before_lock
+            .lock()
+            .expect("import_before_lock hook lock") = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_import_after_gate2_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .test_hooks
+            .import_after_gate2
+            .lock()
+            .expect("import_after_gate2 hook lock") = hook;
+    }
+
+    #[doc(hidden)]
     pub fn set_import_before_commit_hook_for_test(
         &self,
         hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -2524,6 +2558,9 @@ impl BlobsProvider {
     ) -> std::result::Result<MediaImport, ImportError> {
         // Gate 1: reject stale callers before queuing on `import_lock`.
         self.check_revoke_epoch(expected_epoch)?;
+        if let Some(hook) = self.test_hooks.import_before_lock() {
+            hook();
+        }
         let _serial = self.import_lock.lock().expect("media import lock");
         // Gate 2: re-check after acquiring `import_lock` and allocate unique `import_id`.
         let import_id = {
@@ -2536,6 +2573,9 @@ impl BlobsProvider {
             }
             imports.allocate_id()
         };
+        if let Some(hook) = self.test_hooks.import_after_gate2() {
+            hook();
+        }
         self.runtime
             .block_on(self.import_media_async(data_path, source, import_id, expected_epoch))
     }

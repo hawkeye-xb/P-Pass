@@ -12,6 +12,8 @@ import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.backup.order.VolumeState
 import com.hawkeyexb.ppass.ffi.CtrlClient
 import com.hawkeyexb.ppass.ffi.CtrlConfig
+import com.hawkeyexb.ppass.ffi.FetchCancel
+import com.hawkeyexb.ppass.ffi.FetchProgress
 import com.hawkeyexb.ppass.ffi.Provider
 import com.hawkeyexb.ppass.proto.FlowCompletionReceipt
 import com.hawkeyexb.ppass.proto.FlowFetchRequest
@@ -24,6 +26,7 @@ import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
@@ -44,6 +47,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeFalse
 import org.junit.Before
 import org.junit.Test
 
@@ -57,6 +61,7 @@ class MobilePauseLeaseLifecycleTest {
 
     @Before
     fun setUp() {
+        assumeFalse("host libtransport mobile-ffi requires unix", System.getProperty("os.name").startsWith("Windows"))
         tempDir = Files.createTempDirectory("ppass-2476-android-").toFile()
         client = CtrlClient.bind(
             CtrlConfig(
@@ -127,6 +132,7 @@ class MobilePauseLeaseLifecycleTest {
         harness.trigger()
 
         assertEquals("必须精确跑满 2s + 4s 两段退避", listOf(2_000L, 4_000L), harness.sleeps)
+        assertEquals("两次瞬断均应先拉取真实首段字节再中断", 2, harness.desktop.midStreamInterrupted.get())
         assertEquals("第 1 单 2 MiB 在 2s + 4s 重试期间原生导入次数必须恒为 1", 1, harness.importer.importCount(1L))
         assertEquals(1, harness.importer.importCount(2L))
         assertFalse(
@@ -333,6 +339,10 @@ class MobilePauseLeaseLifecycleTest {
             )
             subHarness.desktop.mode = mode
             subHarness.trigger()
+            assertTrue("退出路径 $tag 必须先完成导入再验证释放", subHarness.importer.importCalls.get() >= 1)
+            assertTrue("退出路径 $tag 必须真正执行 offer 分支再验证释放", subHarness.desktop.offerCalls.get() >= 1)
+            val orderAfterExit = subHarness.store.currentForMedia(100L + idx)
+            assertNotEquals("退出路径 $tag 不应误判为 CONFIRMED", OrderState.CONFIRMED, orderAfterExit?.state)
             assertEquals("退出路径 $tag 后原生导入引用必须归 0", 0L, bridge.totalHeldImports())
             subHarness.close()
         }
@@ -532,6 +542,8 @@ private class RealPullingAndroidDesktop(
     private val seqToIndex = mutableMapOf<Long, Int>()
     private val transientRemaining = mutableMapOf<Int, Int>()
     val pulledSizeBySeq = mutableMapOf<Long, Long>()
+    val offerCalls = AtomicInteger(0)
+    val midStreamInterrupted = AtomicInteger(0)
 
     fun setTransientFailures(orderIndex: Int, count: Int) {
         transientRemaining[orderIndex] = count
@@ -540,11 +552,39 @@ private class RealPullingAndroidDesktop(
     override suspend fun currentPairingId(): String = "pair"
 
     override suspend fun offer(request: FlowFetchRequest): FlowStatusReply {
+        offerCalls.incrementAndGet()
         val idx = seqToIndex.getOrPut(request.queueSequence) { seqToIndex.size + 1 }
         val rem = transientRemaining[idx] ?: 0
         if (rem > 0) {
             transientRemaining[idx] = rem - 1
-            throw IOException("injected transient network drop")
+            // 先通过真实 iroh-blobs 拉取收到首段字节，再取消在飞拉取并抛网络中断，覆盖拉取进行中的暂停与重试。
+            val scratch = File(tempDir, "mid-drop-${System.nanoTime()}").apply { mkdirs() }
+            val dest = File(scratch, "partial.bin")
+            val cancel = FetchCancel()
+            val sawFirstBytes = AtomicBoolean(false)
+            try {
+                client.fetchBlob(
+                    ticket = request.provider,
+                    scratchDir = scratch.absolutePath,
+                    destPath = dest.absolutePath,
+                    stallMs = 8_000UL,
+                    progress = object : FetchProgress {
+                        override fun onBytes(bytes: ULong) {
+                            if (bytes > 0UL && sawFirstBytes.compareAndSet(false, true)) {
+                                cancel.cancel()
+                            }
+                        }
+                    },
+                    cancel = cancel,
+                )
+            } catch (_: Exception) {
+                // 取消后 fetchBlob 抛出预期中断错误
+            } finally {
+                runCatching { cancel.close() }
+            }
+            assertTrue("断流前必须先从真实 provider 收到首段字节", sawFirstBytes.get())
+            midStreamInterrupted.incrementAndGet()
+            throw IOException("injected mid-stream network drop after first bytes")
         }
         return when (val m = mode) {
             DesktopMode.ALWAYS_PATH_ERROR -> throw IOException("persistent network drop")
