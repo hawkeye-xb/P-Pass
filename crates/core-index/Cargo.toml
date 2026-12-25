@@ -9,6 +9,8 @@ publish = false
 storage = { path = "../storage" }
 # EXIF metadata (T-013: ingest 换用 core-media, as planned at T-011).
 core-media = { path = "../core-media" }
+# #2480: 受限库根与目录句柄、原子 no-replace 发布、按物理身份清理。
+platform = { path = "../platform" }
 # BLAKE3 content hash — same domain as iroh-blobs (架构 §4.2).
 blake3 = "1"
 # Calendar math: taken_at → <yyyy>/<mm> dirs.
@@ -18,14 +20,10 @@ serde_json = "1"
 # #1044 B3: 「什么算照片」的唯一口径——成熟的扩展名→MIME 表（Apache
 # mime.types 衍生），不手维护格式清单；`image/*`、`video/*` 即媒体。
 mime_guess = "2"
-# `block_in_place` only — ingest() is already unconditionally async (every
-# `Db` call is sqlx async), so this crate already requires a tokio runtime
-# at every call site; this just lets it say so honestly instead of quietly
-# blocking a worker thread during a large file's hash/copy (2026-09-07:
-# real-device symptom traced to exactly this — a multi-hundred-MB Flow
-# transfer's ingest froze unrelated async work, including local IPC to the
-# desktop shell, for the duration of the hash+copy).
-tokio = { version = "1", features = ["rt-multi-thread"] }
+# `block_in_place` + `Semaphore`/`Mutex` (`AssetCoordGate`) — ingest() is already
+# unconditionally async at every call site.
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+tokio-util = "0.7"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }

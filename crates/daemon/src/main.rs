@@ -994,6 +994,8 @@ async fn run() -> anyhow::Result<()> {
         watch
     };
     let flow_delivery = daemon::flow_delivery::FlowDelivery::new(db.clone(), flow_blobs, &data_dir)
+        .with_trusted_root(trusted_root.clone())
+        .with_blobs_data_dir(layout.flow_blobs_data())
         .with_thumbs_root(layout.thumbs())
         .with_thumb_pregen(thumb_pregen.clone())
         .with_path_registry(flow_paths)

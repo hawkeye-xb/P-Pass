@@ -390,6 +390,10 @@ impl ActiveTrustedRoot {
 struct TrustedRootSlot {
     active: Option<Arc<ActiveTrustedRoot>>,
     invalidated: bool,
+    /// `true` 仅表示曾显式调用过 [`TrustedLibraryRoot::invalidate`]（卸载/退出）；
+    /// 与升级前尚无持久锚点的 [`TrustedLibraryRoot::disabled`] 区分，便于 `FlowDelivery`
+    /// 在卸载期 fail-closed 同时不阻断旧库备份。
+    explicitly_invalidated: bool,
     in_flight: usize,
 }
 
@@ -487,11 +491,18 @@ impl TrustedLibraryRoot {
                 state: Mutex::new(TrustedRootSlot {
                     active: None,
                     invalidated: true,
+                    explicitly_invalidated: false,
                     in_flight: 0,
                 }),
                 drained: tokio::sync::Notify::new(),
             }),
         }
+    }
+
+    /// 是否已因卸载或退出被显式置失效。
+    pub fn was_invalidated(&self) -> bool {
+        let slot = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        slot.explicitly_invalidated
     }
 
     /// 开库校验门：以不跟随方式打开库根，经同一受限句柄读取 `.ppf/library-id`（32 位小写 hex）
@@ -534,6 +545,7 @@ impl TrustedLibraryRoot {
                 state: Mutex::new(TrustedRootSlot {
                     active: Some(active),
                     invalidated: false,
+                    explicitly_invalidated: false,
                     in_flight: 0,
                 }),
                 drained: tokio::sync::Notify::new(),
@@ -573,6 +585,7 @@ impl TrustedLibraryRoot {
         let (taken, drained) = {
             let mut slot = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             slot.invalidated = true;
+            slot.explicitly_invalidated = true;
             let taken = slot.active.take();
             (taken, slot.in_flight == 0)
         };
