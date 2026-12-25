@@ -74,6 +74,10 @@ internal data class TrashJournalEntry(
 internal interface CleanupTrashJournalStore {
     fun load(): TrashJournalEntry?
 
+    /**
+     * 原子写入新预登记；若磁盘当前仍存在尚未补账清槽的 [TrashJournalPhase.SYSTEM_CONFIRMED]，
+     * 必须拒绝覆盖并抛出 [IllegalStateException]。
+     */
     fun write(entry: TrashJournalEntry)
 
     /** 仅当当前槽位精确属于 [batchAttemptId] 时翻为 [TrashJournalPhase.SYSTEM_CONFIRMED]。 */
@@ -107,6 +111,15 @@ internal class FileCleanupTrashJournalStore(
 
     override fun write(entry: TrashJournalEntry) {
         synchronized(lock) {
+            val existing = loadLocked()
+            if (existing != null &&
+                existing.phase == TrashJournalPhase.SYSTEM_CONFIRMED &&
+                (entry.phase != TrashJournalPhase.SYSTEM_CONFIRMED || existing.batchAttemptId != entry.batchAttemptId)
+            ) {
+                throw IllegalStateException(
+                    "refusing to overwrite pending SYSTEM_CONFIRMED journal (${existing.batchAttemptId}) with ${entry.phase} (${entry.batchAttemptId})",
+                )
+            }
             writeLocked(entry)
         }
     }
@@ -175,8 +188,28 @@ internal class InMemoryCleanupTrashJournalStore(
     override fun load(): TrashJournalEntry? = synchronized(lock) { slot }
 
     override fun write(entry: TrashJournalEntry) {
+        synchronized(lock) {
+            val existing = slot
+            if (existing != null &&
+                existing.phase == TrashJournalPhase.SYSTEM_CONFIRMED &&
+                (entry.phase != TrashJournalPhase.SYSTEM_CONFIRMED || existing.batchAttemptId != entry.batchAttemptId)
+            ) {
+                throw IllegalStateException(
+                    "refusing to overwrite pending SYSTEM_CONFIRMED journal (${existing.batchAttemptId}) with ${entry.phase} (${entry.batchAttemptId})",
+                )
+            }
+        }
         onBeforeWrite(entry)
         synchronized(lock) {
+            val existing = slot
+            if (existing != null &&
+                existing.phase == TrashJournalPhase.SYSTEM_CONFIRMED &&
+                (entry.phase != TrashJournalPhase.SYSTEM_CONFIRMED || existing.batchAttemptId != entry.batchAttemptId)
+            ) {
+                throw IllegalStateException(
+                    "refusing to overwrite pending SYSTEM_CONFIRMED journal (${existing.batchAttemptId}) with ${entry.phase} (${entry.batchAttemptId})",
+                )
+            }
             slot = entry
             writeHistory += entry
         }

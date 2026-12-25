@@ -250,6 +250,7 @@ internal class CleanupService(
         hasMediaPermission = hasMediaPermission,
         verifyLocalVersionsSync = ::verifyLocalVersionsSync,
         isAttemptActiveInProcess = trashCoordinator::isAttemptInFlight,
+        onAttemptSettled = trashCoordinator::finishSettlement,
         nextAttemptId = trashCoordinator::nextBatchAttemptId,
         monotonicNowMs = monotonicNowMs,
         wallNowMs = nowMs,

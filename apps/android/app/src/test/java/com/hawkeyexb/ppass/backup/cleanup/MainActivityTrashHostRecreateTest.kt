@@ -146,6 +146,7 @@ class MainActivityTrashHostRecreateTest {
                 release = { batch -> released += batch.map { it.mediaId } },
                 journal = journal,
                 isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+                onAttemptSettled = coordinator::finishSettlement,
                 nextAttemptId = coordinator::nextBatchAttemptId,
             )
 
@@ -239,6 +240,7 @@ class MainActivityTrashHostRecreateTest {
                 release = { batch -> released += batch.map { it.mediaId } },
                 journal = journal,
                 isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+                onAttemptSettled = coordinator::finishSettlement,
                 nextAttemptId = coordinator::nextBatchAttemptId,
             )
 
@@ -326,6 +328,7 @@ class MainActivityTrashHostRecreateTest {
                 release = { batch -> released += batch.map { it.mediaId } },
                 journal = journal,
                 isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+                onAttemptSettled = coordinator::finishSettlement,
                 nextAttemptId = coordinator::nextBatchAttemptId,
             )
 

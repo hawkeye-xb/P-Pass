@@ -109,6 +109,7 @@ internal class CleanupTrashExecutor<T>(
     private val hasMediaPermission: () -> Boolean = { true },
     private val verifyLocalVersionsSync: (batch: List<CleanupCandidate>) -> Boolean = { true },
     private val isAttemptActiveInProcess: (batchAttemptId: String) -> Boolean = { false },
+    private val onAttemptSettled: (batchAttemptId: String) -> Unit = {},
     private val nextAttemptId: () -> String = defaultAttemptIdGenerator(),
     private val shouldContinue: () -> Boolean = { true },
     private val monotonicNowMs: () -> Long = { System.nanoTime() / 1_000_000L },
@@ -330,14 +331,15 @@ internal class CleanupTrashExecutor<T>(
                         }
                         FinalHandoffFailure.EVIDENCE_EXPIRED -> {
                             if (work.reverifyRetries < maxReverifyRetriesPerBatch) {
+                                val nextRetries = work.reverifyRetries + 1
                                 if (current.size > 1) {
                                     val mid = (current.size + 1) / 2
                                     val firstHalf = current.subList(0, mid)
                                     val secondHalf = current.subList(mid, current.size)
-                                    queue.addFirst(QueuedBatch(secondHalf, reverifyRetries = 0))
-                                    queue.addFirst(QueuedBatch(firstHalf, reverifyRetries = work.reverifyRetries + 1))
+                                    queue.addFirst(QueuedBatch(secondHalf, reverifyRetries = nextRetries))
+                                    queue.addFirst(QueuedBatch(firstHalf, reverifyRetries = nextRetries))
                                 } else {
-                                    queue.addFirst(QueuedBatch(current, reverifyRetries = work.reverifyRetries + 1))
+                                    queue.addFirst(QueuedBatch(current, reverifyRetries = nextRetries))
                                 }
                                 continue
                             }
@@ -435,95 +437,115 @@ internal class CleanupTrashExecutor<T>(
                 }
                 TrashLaunchOutcome.Approved -> {
                     // 5. 专属 regKey 收到 RESULT_OK → 专用不过滤 IS_TRASHED 探针核实 →
-                    //    原子持久翻为 SYSTEM_CONFIRMED → 按精确版本幂等写账本 → 清槽。
-                    val trashedIds = try {
-                        probeTrashedIds(current.map { it.mediaId })
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Throwable) {
-                        emptySet()
-                    }
-                    val confirmed = current.filter { it.mediaId in trashedIds }
-                    if (confirmed.isEmpty()) {
-                        // 探针未核实任何条目进回收站（无归属缺席绝不补成本批成功）。
-                        runCatching { journal.clearIfMatches(batchAttemptId) }
-                        return TrashRunResult.Failed(
-                            released = released.toList(),
-                            remaining = collectRemaining(current, queue),
-                            failedBatch = currentBatchIndex,
-                            batchCount = currentBatchCount,
-                            cause = CleanupAbort(
-                                CleanupFailure.LAUNCH_FAILED,
-                                "system trash probe confirmed 0 trashed items",
-                            ),
-                            skipped = skipped.toList(),
-                        )
-                    }
-
-                    // 先原子持久翻为 SYSTEM_CONFIRMED，再落账。
+                    //    原子持久翻为 SYSTEM_CONFIRMED → 按精确版本幂等写账本 → 清槽；
+                    //    整个收尾阶段用 finally 释放协调器 SETTLING 占位，防止并发批次覆盖未结案槽位。
                     try {
-                        journal.promoteToSystemConfirmed(
-                            batchAttemptId = batchAttemptId,
-                            confirmedItems = confirmed.map { it.toJournalItem() },
-                            updatedAtMs = wallNowMs(),
-                        )
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
+                        val trashedIds = try {
+                            probeTrashedIds(current.map { it.mediaId })
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            emptySet()
+                        }
+                        val confirmed = current.filter { it.mediaId in trashedIds }
+                        if (confirmed.isEmpty()) {
+                            // 探针未核实任何条目进回收站（无归属缺席绝不补成本批成功）。
+                            runCatching { journal.clearIfMatches(batchAttemptId) }
+                            return TrashRunResult.Failed(
+                                released = released.toList(),
+                                remaining = collectRemaining(current, queue),
+                                failedBatch = currentBatchIndex,
+                                batchCount = currentBatchCount,
+                                cause = CleanupAbort(
+                                    CleanupFailure.LAUNCH_FAILED,
+                                    "system trash probe confirmed 0 trashed items",
+                                ),
+                                skipped = skipped.toList(),
+                            )
+                        }
+
+                        // 先原子持久翻为 SYSTEM_CONFIRMED，再落账；CAS 返回 null（槽位归属已变）必须 fail-closed！
+                        val promoted = try {
+                            journal.promoteToSystemConfirmed(
+                                batchAttemptId = batchAttemptId,
+                                confirmedItems = confirmed.map { it.toJournalItem() },
+                                updatedAtMs = wallNowMs(),
+                            )
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Throwable) {
+                            released += confirmed
+                            return TrashRunResult.Failed(
+                                released = released.toList(),
+                                remaining = collectRemaining(emptyList(), queue),
+                                failedBatch = currentBatchIndex,
+                                batchCount = currentBatchCount,
+                                cause = CleanupAbort(
+                                    CleanupFailure.LEDGER_FAILED,
+                                    "failed to persist SYSTEM_CONFIRMED: ${failure.message}",
+                                    failure,
+                                ),
+                                skipped = skipped.toList(),
+                                ledgerCommitFailed = true,
+                            )
+                        }
+                        if (promoted == null) {
+                            released += confirmed
+                            return TrashRunResult.Failed(
+                                released = released.toList(),
+                                remaining = collectRemaining(emptyList(), queue),
+                                failedBatch = currentBatchIndex,
+                                batchCount = currentBatchCount,
+                                cause = CleanupAbort(
+                                    CleanupFailure.LEDGER_FAILED,
+                                    "trash journal CAS mismatch when promoting SYSTEM_CONFIRMED for $batchAttemptId",
+                                ),
+                                skipped = skipped.toList(),
+                                ledgerCommitFailed = true,
+                            )
+                        }
+
+                        // 系统与探针均已确凿确认且已原子落盘 SYSTEM_CONFIRMED：计入 systemDeletedCount / released。
                         released += confirmed
-                        return TrashRunResult.Failed(
-                            released = released.toList(),
-                            remaining = collectRemaining(emptyList(), queue),
-                            failedBatch = currentBatchIndex,
-                            batchCount = currentBatchCount,
-                            cause = CleanupAbort(
-                                CleanupFailure.LEDGER_FAILED,
-                                "failed to persist SYSTEM_CONFIRMED: ${failure.message}",
-                                failure,
-                            ),
-                            skipped = skipped.toList(),
-                            ledgerCommitFailed = true,
-                        )
-                    }
+                        try {
+                            release(confirmed)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Throwable) {
+                            // 写账失败：保留 SYSTEM_CONFIRMED 槽位供下次启动/执行先幂等补账，显式报 ledgerCommitFailed = true。
+                            return TrashRunResult.Failed(
+                                released = released.toList(),
+                                remaining = collectRemaining(emptyList(), queue),
+                                failedBatch = currentBatchIndex,
+                                batchCount = currentBatchCount,
+                                cause = failure,
+                                skipped = skipped.toList(),
+                                ledgerCommitFailed = true,
+                            )
+                        }
 
-                    // 系统与探针均已确凿确认：计入 systemDeletedCount / released。
-                    released += confirmed
-                    try {
-                        release(confirmed)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
-                        // 写账失败：保留 SYSTEM_CONFIRMED 槽位供下次启动/执行先幂等补账，显式报 ledgerCommitFailed = true。
-                        return TrashRunResult.Failed(
-                            released = released.toList(),
-                            remaining = collectRemaining(emptyList(), queue),
-                            failedBatch = currentBatchIndex,
-                            batchCount = currentBatchCount,
-                            cause = failure,
-                            skipped = skipped.toList(),
-                            ledgerCommitFailed = true,
-                        )
-                    }
-
-                    // 账本落盘完成，CAS 清槽。
-                    try {
-                        journal.clearIfMatches(batchAttemptId)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
-                        return TrashRunResult.Failed(
-                            released = released.toList(),
-                            remaining = collectRemaining(emptyList(), queue),
-                            failedBatch = currentBatchIndex,
-                            batchCount = currentBatchCount,
-                            cause = CleanupAbort(
-                                CleanupFailure.LEDGER_FAILED,
-                                "failed to clear confirmed trash journal: ${failure.message}",
-                                failure,
-                            ),
-                            skipped = skipped.toList(),
-                            ledgerCommitFailed = true,
-                        )
+                        // 账本落盘完成，CAS 清槽。
+                        try {
+                            journal.clearIfMatches(batchAttemptId)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Throwable) {
+                            return TrashRunResult.Failed(
+                                released = released.toList(),
+                                remaining = collectRemaining(emptyList(), queue),
+                                failedBatch = currentBatchIndex,
+                                batchCount = currentBatchCount,
+                                cause = CleanupAbort(
+                                    CleanupFailure.LEDGER_FAILED,
+                                    "failed to clear confirmed trash journal: ${failure.message}",
+                                    failure,
+                                ),
+                                skipped = skipped.toList(),
+                                ledgerCommitFailed = true,
+                            )
+                        }
+                    } finally {
+                        onAttemptSettled(batchAttemptId)
                     }
                 }
             }
@@ -537,6 +559,22 @@ internal class CleanupTrashExecutor<T>(
         val existing = journal.load() ?: return null
         return when (existing.phase) {
             TrashJournalPhase.SYSTEM_CONFIRMED -> {
+                if (existing.pairingId != planBinding.pairingId) {
+                    // 跨配对残留的 SYSTEM_CONFIRMED 槽位绝不套用到当前新配对账本：
+                    // CAS 清掉陈旧跨配对槽位并 fail-closed 暴露 NOT_PAIRED（重试即可在新配对上干净开启）。
+                    runCatching { journal.clearIfMatches(existing.batchAttemptId) }
+                    return TrashRunResult.Failed(
+                        released = emptyList(),
+                        remaining = candidates,
+                        failedBatch = 0,
+                        batchCount = (candidates.size + batchMax - 1) / batchMax,
+                        cause = CleanupAbort(
+                            CleanupFailure.NOT_PAIRED,
+                            "stale SYSTEM_CONFIRMED journal belongs to different pairing (${existing.pairingId} != ${planBinding.pairingId})",
+                        ),
+                        ledgerCommitFailed = false,
+                    )
+                }
                 val pendingCandidates = existing.items.map { it.toCandidate() }
                 try {
                     if (pendingCandidates.isNotEmpty()) {

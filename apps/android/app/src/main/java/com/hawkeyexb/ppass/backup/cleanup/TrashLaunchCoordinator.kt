@@ -121,6 +121,8 @@ internal class TrashLaunchCoordinator<T>(
 ) {
     private enum class AttemptState {
         IN_FLIGHT,
+        /** 已收到 RESULT_OK 并注销系统注册键，正在执行步骤 5 探针 + SYSTEM_CONFIRMED 翻态 + 账本落账；结案前绝不允许并发覆盖槽位。 */
+        SETTLING,
         TIMED_OUT_DRAINING,
     }
 
@@ -139,7 +141,9 @@ internal class TrashLaunchCoordinator<T>(
     fun nextBatchAttemptId(): String = idGenerator()
 
     fun activeInFlightAttemptId(): String? = synchronized(lock) {
-        trackedByKey.values.firstOrNull { it.state == AttemptState.IN_FLIGHT }?.batchAttemptId
+        trackedByKey.values.firstOrNull {
+            it.state == AttemptState.IN_FLIGHT || it.state == AttemptState.SETTLING
+        }?.batchAttemptId
     }
 
     fun drainingRegKeysSnapshot(): Set<String> = synchronized(lock) {
@@ -150,8 +154,30 @@ internal class TrashLaunchCoordinator<T>(
 
     fun isAttemptInFlight(batchAttemptId: String): Boolean = synchronized(lock) {
         trackedByKey.values.any {
-            it.batchAttemptId == batchAttemptId && it.state == AttemptState.IN_FLIGHT
+            it.batchAttemptId == batchAttemptId &&
+                (it.state == AttemptState.IN_FLIGHT || it.state == AttemptState.SETTLING)
         }
+    }
+
+    /**
+     * 步骤 5（探针 + `SYSTEM_CONFIRMED` 翻态 + 账本落账或失败收口）结束后由执行器在 `finally` 调用，
+     * 释放 `SETTLING` 跟踪槽，允许下一批次启动。
+     */
+    fun finishSettlement(batchAttemptId: String) {
+        val regKey = trashRegKeyFor(batchAttemptId)
+        val removedHandle = synchronized(lock) {
+            val current = trackedByKey[regKey]
+            if (current != null &&
+                current.batchAttemptId == batchAttemptId &&
+                current.state == AttemptState.SETTLING
+            ) {
+                trackedByKey.remove(regKey)
+                current.handle.also { current.handle = null }
+            } else {
+                null
+            }
+        }
+        removedHandle?.let { runCatching { it.unregister() } }
     }
 
     /**
@@ -165,6 +191,10 @@ internal class TrashLaunchCoordinator<T>(
             currentHost = host
             val list = ArrayList<Pair<String, CompletableDeferred<TrashLaunchOutcome>?>>(trackedByKey.size)
             for (attempt in trackedByKey.values) {
+                if (attempt.state == AttemptState.SETTLING) {
+                    // 已收到 RESULT_OK 正在步骤 5 落账收尾：无需也不得再注册系统 launcher。
+                    continue
+                }
                 attempt.handle = null
                 var toTerminate: CompletableDeferred<TrashLaunchOutcome>? = null
                 if (attempt.state == AttemptState.IN_FLIGHT &&
@@ -246,9 +276,12 @@ internal class TrashLaunchCoordinator<T>(
                         IllegalStateException("duplicate regKey $regKey is still active or draining"),
                     )
                 }
-                if (trackedByKey.values.any { it.state == AttemptState.IN_FLIGHT }) {
+                if (trackedByKey.values.any {
+                        it.state == AttemptState.IN_FLIGHT || it.state == AttemptState.SETTLING
+                    }
+                ) {
                     return@synchronized LaunchSetup.Error(
-                        IllegalStateException("another trash batch is already in flight"),
+                        IllegalStateException("another trash batch is already in flight or settling"),
                     )
                 }
                 val h = currentHost
@@ -347,25 +380,48 @@ internal class TrashLaunchCoordinator<T>(
     }
 
     private fun onKeyResult(regKey: String, resultCode: Int) {
-        val removed = synchronized(lock) {
-            trackedByKey.remove(regKey)
-        } ?: return
+        var handleToUnregister: RegisteredTrashHandle<T>? = null
+        var deferredToComplete: CompletableDeferred<TrashLaunchOutcome>? = null
+        var outcomeToComplete: TrashLaunchOutcome? = null
+        var drainedLate = false
 
-        runCatching { removed.handle?.unregister() }
-        removed.handle = null
-
-        when (removed.state) {
-            AttemptState.IN_FLIGHT -> {
-                val outcome = if (resultCode == Activity.RESULT_OK) {
-                    TrashLaunchOutcome.Approved
-                } else {
-                    TrashLaunchOutcome.Cancelled
+        synchronized(lock) {
+            val current = trackedByKey[regKey] ?: return
+            handleToUnregister = current.handle
+            current.handle = null
+            when (current.state) {
+                AttemptState.IN_FLIGHT -> {
+                    deferredToComplete = current.deferred
+                    current.deferred = null
+                    if (resultCode == Activity.RESULT_OK) {
+                        // 保持 SETTLING 跟踪直到步骤 5（探针 + SYSTEM_CONFIRMED + 落账）结案调用 finishSettlement，
+                        // 杜绝结果回调与账本提交之间的窗口被新批次并发覆盖槽位。
+                        current.state = AttemptState.SETTLING
+                        outcomeToComplete = TrashLaunchOutcome.Approved
+                    } else {
+                        trackedByKey.remove(regKey)
+                        outcomeToComplete = TrashLaunchOutcome.Cancelled
+                    }
                 }
-                removed.deferred?.complete(outcome)
+                AttemptState.TIMED_OUT_DRAINING -> {
+                    trackedByKey.remove(regKey)
+                    drainedLate = true
+                }
+                AttemptState.SETTLING -> {
+                    // 已经排空并处于落账阶段，忽略任何重复回调。
+                    return
+                }
             }
-            AttemptState.TIMED_OUT_DRAINING -> {
-                // 迟到旧回调：仅排空注销旧键，绝不结算到任何新批次、绝不碰任何新批次预登记。
-                onDrainedLateResult(regKey, resultCode)
+        }
+
+        handleToUnregister?.let { runCatching { it.unregister() } }
+        if (drainedLate) {
+            // 迟到旧回调：仅排空注销旧键，绝不结算到任何新批次、绝不碰任何新批次预登记。
+            onDrainedLateResult(regKey, resultCode)
+        } else {
+            val out = outcomeToComplete
+            if (out != null) {
+                deferredToComplete?.complete(out)
             }
         }
     }

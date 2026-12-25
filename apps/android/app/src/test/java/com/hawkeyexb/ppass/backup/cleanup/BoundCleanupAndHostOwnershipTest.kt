@@ -362,6 +362,7 @@ class BoundCleanupAndHostOwnershipTest {
             release = { batch -> releasedByBatch += batch.map { it.mediaId } },
             journal = journal,
             isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
             nextAttemptId = coordinator::nextBatchAttemptId,
         )
 
@@ -439,6 +440,8 @@ class BoundCleanupAndHostOwnershipTest {
             probeTrashedIds = { it.toSet() },
             release = { batch -> batch.mapTo(releasedIds) { it.mediaId } },
             journal = journal,
+            isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
             nextAttemptId = coordinator::nextBatchAttemptId,
         )
 
@@ -911,5 +914,242 @@ class BoundCleanupAndHostOwnershipTest {
         // API 29 严禁通过
         val err = runCatching { requireTrashSupported(29) }.exceptionOrNull()
         assertTrue(err is UnsupportedOsVersionException)
+    }
+
+    // ── R1 评审加固反证 1..4 ──
+
+    @Test
+    fun `r1_1 promoteToSystemConfirmed CAS null fails closed with LEDGER_FAILED and skips ledger write`() = runTest {
+        val base = InMemoryCleanupTrashJournalStore()
+        val casNullJournal = object : CleanupTrashJournalStore by base {
+            override fun promoteToSystemConfirmed(
+                batchAttemptId: String,
+                confirmedItems: List<TrashJournalItem>,
+                updatedAtMs: Long,
+            ): TrashJournalEntry? = null
+        }
+        var releaseCalls = 0
+        val executor = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = { TrashLaunchOutcome.Approved },
+            probeTrashedIds = { it.toSet() },
+            release = { releaseCalls++ },
+            journal = casNullJournal,
+        )
+
+        val failed = executor.run(listOf(candidate(71))) as TrashRunResult.Failed
+        assertEquals(CleanupFailure.LEDGER_FAILED, (failed.cause as CleanupAbort).failure)
+        assertTrue("CAS 失配必须显式标记 ledgerCommitFailed=true", failed.ledgerCommitFailed)
+        assertEquals("系统与探针已确认删除的数量必须如实保留", 1, failed.systemDeletedCount)
+        assertEquals("promoteToSystemConfirmed 返回 null 时绝不可继续写账本", 0, releaseCalls)
+    }
+
+    @Test
+    fun `r1_2 evidence expired halving propagates incremented retry count to secondHalf`() = runTest {
+        val batch = (1L..4L).map { candidate(it) }
+        var monoClock = 10_000L
+        val verifiedSizes = mutableListOf<Int>()
+        val releasedIds = mutableListOf<Long>()
+        var writeIndex = 0
+
+        // 写盘时序：
+        // 1) 初始 4 张 → 超龄（retries 0 -> 拆分为 firstHalf[2](retries=1) + secondHalf[2](retries=1)）
+        // 2) firstHalf[2](retries=1) → 正常在有效期内完成
+        // 3) secondHalf[2](retries=1) → 超龄（retries 1 -> 拆分为 [1](retries=2) + [1](retries=2)）
+        // 4) [1](retries=2) → 超龄（已达 maxReverifyRetriesPerBatch=2，必须立即中止 TIMEOUT，绝不再重验！）
+        val journal = InMemoryCleanupTrashJournalStore(
+            onBeforeWrite = { entry ->
+                if (entry.phase == TrashJournalPhase.SUBMITTED_UNKNOWN) {
+                    writeIndex++
+                    if (writeIndex == 2) {
+                        monoClock += 10L
+                    } else {
+                        monoClock += MAX_EVIDENCE_AGE_MS + 1L
+                    }
+                }
+            },
+        )
+
+        val executor = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { items, _ -> verifiedSizes += items.size },
+            submit = { "req" },
+            launch = { batchLaunch ->
+                val fail = batchLaunch.finalHandoffCheck()
+                if (fail != null) {
+                    batchLaunch.onBeforeLaunchAborted()
+                    TrashLaunchOutcome.AbortedBeforeLaunch(fail)
+                } else {
+                    TrashLaunchOutcome.Approved
+                }
+            },
+            probeTrashedIds = { it.toSet() },
+            release = { items -> items.mapTo(releasedIds) { it.mediaId } },
+            journal = journal,
+            monotonicNowMs = { monoClock },
+            maxEvidenceAgeMs = MAX_EVIDENCE_AGE_MS,
+            maxReverifyRetriesPerBatch = 2,
+        )
+
+        val failed = executor.run(batch) as TrashRunResult.Failed
+        assertEquals(CleanupFailure.TIMEOUT, (failed.cause as CleanupAbort).failure)
+        assertEquals("firstHalf 2 张已成功，secondHalf 仅允许再折半 1 次即触顶中止", listOf(4, 2, 2, 1), verifiedSizes)
+        assertEquals(listOf(1L, 2L), releasedIds)
+        assertNull(journal.load())
+    }
+
+    @Test
+    fun `r1_3 stale cross-pairing SYSTEM_CONFIRMED is never applied to new pairing and fails closed cleanly`() = runTest {
+        val staleOtherPairingItem = candidate(88)
+        val newItem = candidate(89)
+        val journal = InMemoryCleanupTrashJournalStore(
+            initial = TrashJournalEntry(
+                phase = TrashJournalPhase.SYSTEM_CONFIRMED,
+                batchAttemptId = "old-pair-batch",
+                regKey = trashRegKeyFor("old-pair-batch"),
+                pairingId = "pair-old",
+                items = listOf(staleOtherPairingItem.toJournalItem()),
+                updatedAtMs = 1L,
+            ),
+        )
+        val releasedIds = mutableListOf<Long>()
+        var launches = 0
+
+        fun newExecutor() = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA, // pairingId = "pair-1"
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = {
+                launches++
+                TrashLaunchOutcome.Approved
+            },
+            probeTrashedIds = { it.toSet() },
+            release = { items -> items.mapTo(releasedIds) { it.mediaId } },
+            journal = journal,
+        )
+
+        val firstRun = newExecutor().run(listOf(newItem)) as TrashRunResult.Failed
+        assertEquals(CleanupFailure.NOT_PAIRED, (firstRun.cause as CleanupAbort).failure)
+        assertFalse(firstRun.ledgerCommitFailed)
+        assertEquals("跨配对 SYSTEM_CONFIRMED 绝不能套用到新配对账本", emptyList<Long>(), releasedIds)
+        assertEquals("跨配对拦截时不得发起新批删除", 0, launches)
+        assertNull("过期的跨配对槽位已清理，避免新配对永久死锁", journal.load())
+
+        // 重试后在新配对上正常完成
+        val secondRun = newExecutor().run(listOf(newItem)) as TrashRunResult.Completed
+        assertEquals(1, secondRun.systemDeletedCount)
+        assertEquals(listOf(89L), releasedIds)
+    }
+
+    @Test
+    fun `r1_4 settling attempt blocks concurrent overwrite and journal write refuses overwriting SYSTEM_CONFIRMED`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = AtomicInteger(0)
+        val coordinator = TrashLaunchCoordinator<String>(
+            mainDispatcher = dispatcher,
+            idGenerator = { "settle-${seq.incrementAndGet()}" },
+        )
+        val host = FakeTrashHost()
+        coordinator.attachHost(host)
+
+        val journal = InMemoryCleanupTrashJournalStore()
+        val probeEntered = CompletableDeferred<Unit>()
+        val probeRelease = CompletableDeferred<Unit>()
+        val releasedBatches = mutableListOf<List<Long>>()
+
+        fun buildExecutor(blockProbe: Boolean) = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = { batchLaunch ->
+                coordinator.launchAndAwait(
+                    batchAttemptId = batchLaunch.batchAttemptId,
+                    request = batchLaunch.request,
+                    finalHandoffCheck = batchLaunch.finalHandoffCheck,
+                    onBeforeLaunchAborted = batchLaunch.onBeforeLaunchAborted,
+                )
+            },
+            probeTrashedIds = { ids ->
+                if (blockProbe) {
+                    probeEntered.complete(Unit)
+                    probeRelease.await()
+                }
+                ids.toSet()
+            },
+            release = { batch -> releasedBatches += batch.map { it.mediaId } },
+            journal = journal,
+            isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
+            nextAttemptId = coordinator::nextBatchAttemptId,
+        )
+
+        // 1) A 收到 RESULT_OK 进入步骤 5 探针挂起（此时 coordinator 保持 SETTLING 状态）
+        val jobA = async(dispatcher) { buildExecutor(blockProbe = true).run(listOf(candidate(91))) }
+        runCurrent()
+        val regKeyA = trashRegKeyFor("settle-1")
+        assertTrue(host.deliver(regKeyA, Activity.RESULT_OK))
+        runCurrent()
+        probeEntered.await()
+
+        assertTrue("A 在步骤 5 落账完成前必须保持 active/settling", coordinator.isAttemptInFlight("settle-1"))
+        assertEquals("settle-1", coordinator.activeInFlightAttemptId())
+
+        // 2) 并发进入 B：必须被拦截，绝不能清掉或覆盖 A 尚未翻态的 SUBMITTED_UNKNOWN 槽位
+        val concurrentB = buildExecutor(blockProbe = false).run(listOf(candidate(92))) as TrashRunResult.Failed
+        assertEquals(CleanupFailure.LAUNCH_FAILED, (concurrentB.cause as CleanupAbort).failure)
+        assertEquals("A 的预登记槽位必须完好无损", "settle-1", journal.load()?.batchAttemptId)
+
+        // 3) 放行 A 完成探针、翻态、落账、清槽与 finishSettlement
+        probeRelease.complete(Unit)
+        runCurrent()
+        val resA = jobA.await() as TrashRunResult.Completed
+        assertEquals(1, resA.systemDeletedCount)
+        assertFalse(coordinator.isAttemptInFlight("settle-1"))
+        assertNull(journal.load())
+
+        // 4) A 结案后 B 正常启动并完成
+        val jobB = async(dispatcher) { buildExecutor(blockProbe = false).run(listOf(candidate(92))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("settle-2"), Activity.RESULT_OK))
+        runCurrent()
+        val resB = jobB.await() as TrashRunResult.Completed
+        assertEquals(1, resB.systemDeletedCount)
+        assertEquals(listOf(listOf(91L), listOf(92L)), releasedBatches)
+
+        // 5) 文件与内存持久槽直接 write(SUBMITTED_UNKNOWN) 时若已存在 SYSTEM_CONFIRMED 必须拒绝覆盖
+        val dir = tmp.newFolder("journal-no-overwrite")
+        val fileStore = FileCleanupTrashJournalStore(dir)
+        val item = candidate(93).toJournalItem()
+        fileStore.write(
+            TrashJournalEntry(
+                phase = TrashJournalPhase.SYSTEM_CONFIRMED,
+                batchAttemptId = "pending-confirmed",
+                regKey = trashRegKeyFor("pending-confirmed"),
+                pairingId = bindingA.pairingId,
+                items = listOf(item),
+                updatedAtMs = 1L,
+            ),
+        )
+        val overwriteErr = runCatching {
+            fileStore.write(
+                TrashJournalEntry(
+                    phase = TrashJournalPhase.SUBMITTED_UNKNOWN,
+                    batchAttemptId = "new-batch",
+                    regKey = trashRegKeyFor("new-batch"),
+                    pairingId = bindingA.pairingId,
+                    items = listOf(item),
+                    updatedAtMs = 2L,
+                ),
+            )
+        }.exceptionOrNull()
+        assertTrue("已有 SYSTEM_CONFIRMED 时 write 必须抛出 IllegalStateException", overwriteErr is IllegalStateException)
+        assertEquals("原 SYSTEM_CONFIRMED 必须完好保留", "pending-confirmed", fileStore.load()?.batchAttemptId)
+        assertEquals(TrashJournalPhase.SYSTEM_CONFIRMED, fileStore.load()?.phase)
     }
 }
