@@ -2108,6 +2108,345 @@ impl HostingAdapter for HeadlessAdapter {
 
 // ── Pure parsers (unit-tested on every platform) ─────────────────────
 
+/// #2478 / #2480：文件或目录的跨平台物理身份（卷标识 + 文件节点标识）。
+///
+/// 持久化为本机可信库根锚点，也可作为 `VerifyBinding.root_fingerprint` 与
+/// 提交门物理身份复核的确定性输入；绝不外发原始路径。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct PhysicalFileId {
+    /// Unix `st_dev` / Windows `dwVolumeSerialNumber`。
+    pub volume_id: u64,
+    /// Unix `st_ino` / Windows 64-bit `(nFileIndexHigh << 32) | nFileIndexLow`。
+    pub file_id_lo: u64,
+    /// 保留高 64 位扩展槽（支持未来 128-bit 文件 ID），当前 64-bit 平台恒为 0。
+    #[serde(default)]
+    pub file_id_hi: u64,
+}
+
+impl PhysicalFileId {
+    /// 确定性小端字节编码（24 字节），用于键控摘要计算。
+    pub fn to_le_bytes(self) -> [u8; 24] {
+        let mut out = [0u8; 24];
+        out[0..8].copy_from_slice(&self.volume_id.to_le_bytes());
+        out[8..16].copy_from_slice(&self.file_id_lo.to_le_bytes());
+        out[16..24].copy_from_slice(&self.file_id_hi.to_le_bytes());
+        out
+    }
+}
+
+/// 相对 [`PinnedLibraryRoot`] 逐级不跟随打开普通文件后的元数据摘要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfinedStat {
+    pub len: u64,
+    pub identity: PhysicalFileId,
+}
+
+/// 相对 [`PinnedLibraryRoot`] 打开/探测文件失败的细粒度原因。
+#[derive(Debug, thiserror::Error)]
+pub enum ConfinedOpenError {
+    #[error("path is not a confined relative path")]
+    InvalidPath,
+    #[error("path does not exist")]
+    NotFound,
+    #[error("permission denied")]
+    PermissionDenied,
+    #[error("symlink or reparse point is not allowed")]
+    Symlink,
+    #[error("path component is not a directory")]
+    NotDirectory,
+    #[error("target is not a regular file")]
+    NotRegularFile,
+    #[error("target crosses volume boundary")]
+    CrossVolume,
+    #[error("root identity changed during open")]
+    RootChanged,
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// 相对 [`PinnedLibraryRoot`] 执行一次限域实盘 `stat` 探针的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedProbeOutcome {
+    /// 目标是同卷普通文件且无任何软链/重解析点越界。
+    RegularFile(ConfinedStat),
+    /// 路径安全且无权限错误，目标确实不存在（仅此情况允许调用方顺查其他登记路径）。
+    NotFound,
+    /// 其余一切（目录、软链、重解析点、跨卷、非法路径、权限拒绝、I/O 错）：一律 fail-closed。
+    Refused,
+}
+
+/// 解析并校验相对库根的逻辑路径，返回非空单级组件列表。
+///
+/// 拒绝空串、NUL、反斜杠、绝对路径、盘符前缀与 `..`；跳过 `.`，至少保留 1 个普通组件。
+pub(crate) fn parse_confined_rel_path(
+    rel: &str,
+) -> std::result::Result<Vec<&str>, ConfinedOpenError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(ConfinedOpenError::InvalidPath);
+    }
+    let mut comps = Vec::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(s) => {
+                let Some(name) = s.to_str() else {
+                    return Err(ConfinedOpenError::InvalidPath);
+                };
+                if name.is_empty() {
+                    return Err(ConfinedOpenError::InvalidPath);
+                }
+                comps.push(name);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return Err(ConfinedOpenError::InvalidPath),
+        }
+    }
+    if comps.is_empty() {
+        return Err(ConfinedOpenError::InvalidPath);
+    }
+    Ok(comps)
+}
+
+/// #2478 / #2480：已锚定并持有内核目录句柄的可信照片库根。
+///
+/// - 构造时以不跟随方式打开库根目录并采集其物理身份与规范路径；
+/// - 所有相对探测与打开都从该句柄逐级不跟随推进并校验同卷，免疫中途替换上级目录或换卷；
+/// - `Drop` 立即关闭底层目录句柄，配合正常卸载与退出流程有界释放，不阻塞外置盘弹出。
+pub struct PinnedLibraryRoot {
+    inner: PinnedLibraryRootImpl,
+    canonical_root: PathBuf,
+    root_identity: PhysicalFileId,
+}
+
+#[cfg(unix)]
+type PinnedLibraryRootImpl = confined_unix::UnixPinnedRoot;
+#[cfg(windows)]
+type PinnedLibraryRootImpl = windows::WindowsPinnedRoot;
+
+// 编译期契约：跨线程共享只读根句柄，支持并发探针。
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<PinnedLibraryRoot>();
+};
+
+impl PinnedLibraryRoot {
+    /// 以不跟随方式打开库根目录，校验是真实目录并采集其物理身份与规范路径。
+    pub fn open(root: &Path) -> std::result::Result<Self, ConfinedOpenError> {
+        #[cfg(unix)]
+        let (inner, canonical_root, root_identity) = confined_unix::UnixPinnedRoot::open(root)?;
+        #[cfg(windows)]
+        let (inner, canonical_root, root_identity) = windows::WindowsPinnedRoot::open(root)?;
+        Ok(Self {
+            inner,
+            canonical_root,
+            root_identity,
+        })
+    }
+
+    /// 库根目录的规范路径（仅用于本机键控摘要计算，绝不外发）。
+    pub fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    /// 库根目录的物理身份（`(dev, ino)` / `(vol_serial, file_id)`）。
+    pub fn root_identity(&self) -> PhysicalFileId {
+        self.root_identity
+    }
+
+    /// 相对已锚定库根逐级不跟随软链/重解析点打开同卷普通文件，并返回持有的 [`std::fs::File`] 与物理元数据。
+    ///
+    /// 供 `2478-A` 读取 `.ppf/library-id`、`stat` 探针以及后续 `2480-A` 持句柄流式内容核验复用。
+    pub fn open_confined_regular_file(
+        &self,
+        rel: &str,
+    ) -> std::result::Result<(std::fs::File, ConfinedStat), ConfinedOpenError> {
+        let comps = parse_confined_rel_path(rel)?;
+        self.inner
+            .open_confined_regular_file(&comps, self.root_identity.volume_id)
+    }
+
+    /// 相对已锚定库根执行一次限域实盘 `stat` 探针（不读文件内容）。
+    pub fn probe_confined_regular_file(&self, rel: &str) -> ConfinedProbeOutcome {
+        match self.open_confined_regular_file(rel) {
+            Ok((_file, stat)) => ConfinedProbeOutcome::RegularFile(stat),
+            Err(ConfinedOpenError::NotFound) => ConfinedProbeOutcome::NotFound,
+            Err(_) => ConfinedProbeOutcome::Refused,
+        }
+    }
+}
+
+#[cfg(unix)]
+mod confined_unix {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    use crate::{ConfinedOpenError, ConfinedStat, PhysicalFileId};
+
+    pub(crate) struct UnixPinnedRoot {
+        fd: OwnedFd,
+    }
+
+    fn map_errno(err: std::io::Error) -> ConfinedOpenError {
+        match err.raw_os_error() {
+            Some(libc::ENOENT) => ConfinedOpenError::NotFound,
+            Some(libc::ELOOP) => ConfinedOpenError::Symlink,
+            Some(libc::ENOTDIR) => ConfinedOpenError::NotDirectory,
+            Some(libc::EISDIR) => ConfinedOpenError::NotRegularFile,
+            Some(libc::EACCES | libc::EPERM) => ConfinedOpenError::PermissionDenied,
+            _ => ConfinedOpenError::Io(err),
+        }
+    }
+
+    fn fstat_fd(fd: RawFd) -> std::result::Result<libc::stat, ConfinedOpenError> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: fd 是调用方持有的有效文件描述符，st 是栈上可写 POD 缓冲。
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(map_errno(std::io::Error::last_os_error()));
+        }
+        Ok(st)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn physical_id_from_stat(st: &libc::stat) -> PhysicalFileId {
+        PhysicalFileId {
+            volume_id: st.st_dev as u64,
+            file_id_lo: st.st_ino as u64,
+            file_id_hi: 0,
+        }
+    }
+
+    impl UnixPinnedRoot {
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn open(
+            root: &Path,
+        ) -> std::result::Result<(Self, PathBuf, PhysicalFileId), ConfinedOpenError> {
+            let c_path = CString::new(root.as_os_str().as_bytes())
+                .map_err(|_| ConfinedOpenError::InvalidPath)?;
+            // SAFETY: c_path 是以 NUL 结尾的有效 C 字符串。
+            let raw = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOTDIR)
+                    && std::fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink())
+                {
+                    return Err(ConfinedOpenError::Symlink);
+                }
+                return Err(map_errno(err));
+            }
+            // SAFETY: raw 刚由 libc::open 成功返回且尚未交由他处管理。
+            let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_fd(fd.as_raw_fd())?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                return Err(ConfinedOpenError::NotDirectory);
+            }
+            let root_identity = physical_id_from_stat(&st);
+            let canonical_root = std::fs::canonicalize(root).map_err(map_errno)?;
+            let meta = std::fs::symlink_metadata(&canonical_root).map_err(map_errno)?;
+            if !meta.is_dir()
+                || meta.dev() != root_identity.volume_id
+                || meta.ino() != root_identity.file_id_lo
+            {
+                return Err(ConfinedOpenError::RootChanged);
+            }
+            Ok((Self { fd }, canonical_root, root_identity))
+        }
+
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn open_confined_regular_file(
+            &self,
+            comps: &[&str],
+            root_volume_id: u64,
+        ) -> std::result::Result<(std::fs::File, ConfinedStat), ConfinedOpenError> {
+            let Some((last, parents)) = comps.split_last() else {
+                return Err(ConfinedOpenError::InvalidPath);
+            };
+            let mut held_dir: Option<OwnedFd> = None;
+            let mut cur_fd = self.fd.as_raw_fd();
+
+            for comp in parents {
+                let c =
+                    CString::new(comp.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+                // SAFETY: cur_fd 是本调用生命周期内有效的目录 fd；c 是 NUL 结尾 C 串。
+                let next_raw = unsafe {
+                    libc::openat(
+                        cur_fd,
+                        c.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if next_raw < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::ENOTDIR) {
+                        let mut lst: libc::stat = unsafe { std::mem::zeroed() };
+                        // SAFETY: cur_fd 有效，c 是 NUL 结尾 C 串，lst 可写。
+                        if unsafe {
+                            libc::fstatat(cur_fd, c.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
+                        } == 0
+                            && (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                        {
+                            return Err(ConfinedOpenError::Symlink);
+                        }
+                    }
+                    return Err(map_errno(err));
+                }
+                // SAFETY: next_raw 刚由 openat 成功返回。
+                let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+                let st = fstat_fd(next_fd.as_raw_fd())?;
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                    return Err(ConfinedOpenError::NotDirectory);
+                }
+                if st.st_dev as u64 != root_volume_id {
+                    return Err(ConfinedOpenError::CrossVolume);
+                }
+                cur_fd = next_fd.as_raw_fd();
+                held_dir = Some(next_fd);
+            }
+
+            let c_last =
+                CString::new(last.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+            // O_NONBLOCK 避免误触 FIFO 阻塞；随后 fstat 校验严格为 S_IFREG。
+            // SAFETY: cur_fd 在本栈有效；c_last 是 NUL 结尾 C 串。
+            let file_raw = unsafe {
+                libc::openat(
+                    cur_fd,
+                    c_last.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            drop(held_dir);
+            if file_raw < 0 {
+                return Err(map_errno(std::io::Error::last_os_error()));
+            }
+            // SAFETY: file_raw 刚由 openat 成功返回。
+            let file_fd = unsafe { OwnedFd::from_raw_fd(file_raw) };
+            let st = fstat_fd(file_fd.as_raw_fd())?;
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                return Err(ConfinedOpenError::NotRegularFile);
+            }
+            if st.st_dev as u64 != root_volume_id {
+                return Err(ConfinedOpenError::CrossVolume);
+            }
+            let Ok(len) = u64::try_from(st.st_size) else {
+                return Err(ConfinedOpenError::NotRegularFile);
+            };
+            let stat = ConfinedStat {
+                len,
+                identity: physical_id_from_stat(&st),
+            };
+            Ok((std::fs::File::from(file_fd), stat))
+        }
+    }
+}
+
 /// Parse `pmset -g custom` output: the smallest positive `sleep` value
 /// across power profiles wins (the machine sleeps whenever the current
 /// profile says so); 0 = never.

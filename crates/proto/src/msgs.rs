@@ -847,12 +847,30 @@ pub struct BackupMissing {
 /// 上限一致，兼顾响应时延与 Binder 事务预算。
 pub const VERIFY_PRESENT_BATCH_MAX: usize = 200;
 
+/// #2478：`asset.verify_present` 无状态强绑定四元组。
+///
+/// 由桌面端在每次 `asset.verify_present` 核验首尾基于已锚定的可信库根、
+/// 实时有效配对、进程生命周期实例 ID 与统一挪库代次构造并校验；绝不外发原始路径。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct VerifyBinding {
+    pub pairing_id: String,
+    /// 32 个小写十六进制字符，与 `.ppf/library-id` 一致。
+    pub library_id: String,
+    /// 进程生命周期唯一的 128-bit 随机标识（32 个小写十六进制字符，纯内存）。
+    pub daemon_instance_id: String,
+    /// 键控 BLAKE3 摘要（64 个小写十六进制字符），绝不外发原始路径。
+    pub root_fingerprint: String,
+}
+
 /// 核对一批 BLAKE3 原图此刻是否仍在电脑库盘上完整存活（索引 + 限域实盘 `stat`，
 /// 不重算 hash）。`hashes` 为 64 位小写 hex 列表。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct AssetVerifyPresentRequest {
     pub hashes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_binding: Option<VerifyBinding>,
 }
 
 /// 对去重后的合法输入严格互斥完备：`verified ∩ missing = ∅`、
@@ -863,6 +881,8 @@ pub struct AssetVerifyPresentRequest {
 pub struct AssetVerifyPresentReply {
     pub verified: Vec<String>,
     pub missing: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<VerifyBinding>,
 }
 
 /// Commit a backup batch — the client confirms that all missing
@@ -1095,6 +1115,8 @@ pub mod capabilities {
     pub const LIVEPHOTO_V1: &str = "livephoto.v1";
     /// 电脑端实盘 `stat` 验真 RPC（`asset.verify_present`，#1732）。
     pub const ASSET_VERIFY_PRESENT_V1: &str = "asset.verify_present.v1";
+    /// 电脑端实盘 `stat` 验真强绑定扩展（`VerifyBinding`，#2478）。
+    pub const ASSET_VERIFY_PRESENT_BOUND_V1: &str = "asset.verify_present.bound.v1";
 }
 
 /// Well-known push event names shared between QUIC subscriptions and Desktop IPC.
@@ -1934,31 +1956,65 @@ mod tests {
             capabilities::ASSET_VERIFY_PRESENT_V1,
             "asset.verify_present.v1"
         );
+        assert_eq!(
+            capabilities::ASSET_VERIFY_PRESENT_BOUND_V1,
+            "asset.verify_present.bound.v1"
+        );
         assert_eq!(methods::ASSET_VERIFY_PRESENT, "asset.verify_present");
         assert_eq!(VERIFY_PRESENT_BATCH_MAX, 200);
 
         let empty_req: AssetVerifyPresentRequest = serde_json::from_str("{}").unwrap();
         assert!(empty_req.hashes.is_empty());
+        assert_eq!(empty_req.expected_binding, None);
         let empty_reply: AssetVerifyPresentReply = serde_json::from_str("{}").unwrap();
         assert!(empty_reply.verified.is_empty() && empty_reply.missing.is_empty());
+        assert_eq!(empty_reply.binding, None);
 
-        let req = AssetVerifyPresentRequest {
+        let legacy_req = AssetVerifyPresentRequest {
             hashes: vec!["ab".repeat(32)],
+            expected_binding: None,
         };
-        let json = serde_json::to_string(&req).unwrap();
+        let legacy_json = serde_json::to_string(&legacy_req).unwrap();
+        assert!(!legacy_json.contains("expected_binding"));
         assert_eq!(
-            serde_json::from_str::<AssetVerifyPresentRequest>(&json).unwrap(),
-            req
+            serde_json::from_str::<AssetVerifyPresentRequest>(&legacy_json).unwrap(),
+            legacy_req
+        );
+
+        let binding = VerifyBinding {
+            pairing_id: "pair-1".into(),
+            library_id: "0123456789abcdef0123456789abcdef".into(),
+            daemon_instance_id: "fedcba9876543210fedcba9876543210".into(),
+            root_fingerprint: "aa".repeat(32),
+        };
+        let bound_req = AssetVerifyPresentRequest {
+            hashes: vec!["ab".repeat(32)],
+            expected_binding: Some(binding.clone()),
+        };
+        let bound_json = serde_json::to_string(&bound_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AssetVerifyPresentRequest>(&bound_json).unwrap(),
+            bound_req
         );
 
         let reply = AssetVerifyPresentReply {
             verified: vec!["ab".repeat(32)],
             missing: vec!["cd".repeat(32)],
+            binding: Some(binding),
         };
         let json = serde_json::to_string(&reply).unwrap();
         assert_eq!(
             serde_json::from_str::<AssetVerifyPresentReply>(&json).unwrap(),
             reply
         );
+
+        let legacy_reply = AssetVerifyPresentReply {
+            verified: vec![],
+            missing: vec![],
+            binding: None,
+        };
+        assert!(!serde_json::to_string(&legacy_reply)
+            .unwrap()
+            .contains("binding"));
     }
 }

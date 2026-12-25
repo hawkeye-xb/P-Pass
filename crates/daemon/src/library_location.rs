@@ -637,6 +637,10 @@ impl LibraryLocation {
             .map_err(|e| config::set_library_io_err(&e))?;
         crate::layout::record_library_id(&self.platform_dir, &id)
             .map_err(|e| config::ui_err("ui.err_set_library", &[("err", &e)]))?;
+        // #2478：受控选库（config.set_library）或受控搬迁提交（commit_relocated）是
+        // 明确授权点，在此同步更新与本机索引关联的持久物理根锚点。
+        crate::layout::record_trusted_root_anchor(&self.platform_dir, Path::new(&library), &id)
+            .map_err(|e| config::ui_err("ui.err_set_library", &[("err", &e)]))?;
         if let Some(store) = &self.store {
             store
                 .write(library.as_bytes())
