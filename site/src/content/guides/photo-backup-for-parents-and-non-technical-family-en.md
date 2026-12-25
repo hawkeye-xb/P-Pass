@@ -13,7 +13,7 @@ Photo backups set up for parents tend to fail months later when a password expir
 
 Install P-Pass on the home computer, pick a library folder on internal storage or an external drive, and click "Show pairing QR". Open P-Pass on the parent's phone, scan the QR code or type the pairing code, enter the phone's 6-digit code back on the computer, and click Allow. Finish by picking which albums belong in "Backup range".
 
-Fresh installs leave notifications turned off. Successful backups and isolated failed items send no alerts; the app speaks up only when pairing is lost, photo permission changes, or the OS halts background backup. The phone's home screen keeps one standing line showing total items, backed-up count, waiting count, and the last successful run.
+Fresh installs leave notifications turned off. Even if you turn Notifications on in Settings, successful backups and isolated failed items send no alerts; the app speaks up only when pairing is lost, photo permission changes, or the OS halts background backup. On the phone's Backup tab, the top status card shows backed-up and total counts, the last successful run, and how many items are waiting.
 
 ## Android and iPhone day-to-day behavior
 
