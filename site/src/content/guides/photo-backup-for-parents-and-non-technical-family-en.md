@@ -7,42 +7,32 @@ lang: en
 draft: false
 ---
 
-One family member can set up P-Pass once on an Apple silicon Mac or a 64-bit Windows PC and pair parents' iPhones (iOS 16 or newer) or Android phones (Android 8.0 or newer) with a single QR scan or 6-digit code. Parents never need to register an account or remember a password. Original photos land in plain per-device folders on the home computer, and every paired phone can browse the shared library. Just keep two practical realities in mind: the home computer needs to be on while transfers run, and Android and iPhone behave differently in the background.
+Setting up photo backup for parents usually breaks down around accounts, password resets, and confusing sync prompts. With P-Pass, one family member installs the desktop app on a Mac or Windows PC at home and pairs each parent's phone once with a QR scan or pairing code. There is no account to create and nothing to sign back into later. Originals land in plain per-device folders on the computer.
 
-## What do parents have to do after initial setup?
+## One-time pairing and daily status
 
-Very little. Someone comfortable with computers handles the initial pairing once:
+Install P-Pass on the home computer, pick a library folder on internal storage or an external drive, and click **Show pairing QR**. Install P-Pass on the parent's phone (find the iPhone link on the official download page), scan the code or enter the pairing code manually, type the phone's 6-digit code into the computer window, and click **Allow**. Then pick the albums to include under **Backup range**.
 
-1. Install P-Pass on the home Mac or Windows PC, pick a folder on internal storage or an external drive, and click **Show pairing QR**.
-2. Install P-Pass on the parent's phone (find the iPhone link on the official download page), scan the QR code, or type the pairing code manually.
-3. Enter the 6-digit code shown on the phone into the computer window, click **Allow**, and select which albums to include under **Backup range**.
+Notifications stay off by default on a fresh install. Successful backups and isolated failed items send no alerts; the phone only notifies you when pairing is lost, photo permission changes, or the OS stops background backup. One standing status line on the phone's home screen shows total items, backed-up count, waiting count, and the last successful run.
 
-Day-to-day noise stays minimal. Notifications are off by default on a fresh install: successful backups send no alerts, and a single failed item sends no alert either. Alerts appear only when pairing is lost, photo permission changes, or the OS stops background backup. The phone's home screen keeps one standing line showing total items, backed-up count, waiting count, and last success time so anyone can check status at a glance.
+## Android and iPhone background behavior
 
-## What if someone deletes a photo on their phone or runs out of storage?
+Android runs automatic backups in the background on Wi-Fi when the battery is not low, with mobile data turned off by default. If the phone asks to exempt P-Pass from battery optimization during setup, allow it once so background runs continue whenever the phone connects to home Wi-Fi.
 
-Backup is strictly one-way and additive. If a parent accidentally deletes photos in their phone's gallery, the originals saved in the computer folder stay untouched.
+iPhone backs up while P-Pass is open. Turn on **Send in the background** so iOS continues waiting uploads overnight when the phone is plugged in on Wi-Fi; on iOS 26 or newer, hand-picked sends also keep going after leaving the app with progress on the Dynamic Island and lock screen. After a trip or family event, opening P-Pass once clears any backlog sooner.
 
-When a phone runs low on space, open **Free up phone space** inside P-Pass. Before touching anything, P-Pass queries the home computer directly to confirm each original file exists on disk with matching file size (checking both the still image and motion video clip for Live Photos). Verified copies move to a 30-day system trash instead of disappearing permanently:
+## What if a parent deletes photos or runs out of phone storage?
 
-- **Conservative defaults**: P-Pass selects items older than 30 days by default (you can switch to 7 days, 90 days, or all backed-up photos), keeps **Protect favorites** turned on, and skips authorized third-party folders.
-- **30-day recovery window**: Items move to **Recently Deleted** on iPhone or system **Trash** on Android 11 and newer; empty the system trash when you want space back right away. Android 8 to 10 lacks a system trash API, so one-tap cleanup is intentionally disabled on those versions.
-- **iCloud Photos note**: If a parent's iPhone has iCloud Photos enabled, moving items to **Recently Deleted** also removes them from iCloud while leaving the computer copy intact. P-Pass displays a confirmation warning before proceeding.
+Backup only adds files to the computer. Deleting photos from a phone's gallery never removes the saved copy in the computer folder.
 
-## How do Android and iPhone differ in background backup?
+When a phone runs short on storage, use **Free up phone space**. Before removing anything, P-Pass asks the home computer to confirm each original file exists on disk with matching file size (checking both the still image and motion video clip for Live Photos). Verified copies move to a 30-day system trash: **Recently Deleted** on iPhone or **Trash** on Android 11 and newer. Defaults target items older than 30 days (with 7-day, 90-day, and all-backed-up options), keep **Protect favorites** enabled, and skip authorized third-party folders. Android 8 to 10 lacks a system trash API, so one-tap cleanup is disabled there. Empty the system trash when storage is needed right away.
 
-Because the two operating systems handle background jobs differently, set expectations right after pairing:
+If a parent's iPhone uses iCloud Photos, moving items to **Recently Deleted** removes them from iCloud too while leaving the computer copy untouched; P-Pass prompts for confirmation before moving them.
 
-- **Android**: Runs automatically in the background on Wi-Fi when battery is not low (mobile data backup stays off by default). Accept the battery whitelist prompt during setup if the system asks, so power-saving features do not stop background transfers. Once configured, connecting to home Wi-Fi handles uploads automatically.
-- **iPhone**: Runs actively while P-Pass is open. Turn on **Send in the background** so iOS continues overnight when the phone is plugged into power on Wi-Fi. On iOS 26 or newer, hand-picked sends also keep running in the background with live progress on the Dynamic Island and lock screen. Opening P-Pass occasionally after a trip speeds up any waiting items.
+## Who can see the shared library?
 
-## Can everyone in the family view the shared library?
+Every phone paired to the same computer shares one library, without private per-account partitions. On the **Photos** tab, family members can filter by **All**, **This phone**, and **Family**, or organize events into **Shared albums** (deleting a shared album removes only references, never the originals).
 
-Yes. Every phone paired to the same home computer shares one library, with no private per-account partition. Use the **All**, **This phone**, and **Family** filters on the **Photos** tab, or group trips and gatherings into **Shared albums** (deleting a shared album removes only the grouping, never the original files).
+The home computer needs to stay on and awake for new uploads; while it is off or asleep, photos remain on each phone and catch up once it reconnects. Away from home, transfers and browsing work over cellular or external Wi-Fi (direct first, falling back to an end-to-end encrypted relay that stores nothing). Once old shots are cleared from phones, the computer disk holds the only copy, so copy the library folder to a second external drive periodically.
 
-Remember two upkeep habits:
-
-- **Keep the computer awake for transfers**: While the PC or Mac is off or asleep, new photos remain safely on each phone and catch up once it wakes. Away from home, uploads and browsing work over cellular or external Wi-Fi (direct first, falling back to an end-to-end encrypted relay that stores nothing).
-- **Keep a second copy on another disk**: Once old items are cleared from parents' phones, the home computer disk holds the only copy. Copy that library folder to a second external drive periodically.
-
-More details and downloads: [P-Pass home](/), [FAQ](/faq/), [all guides](/guides/).
+Platform notes and setup links are available from the [P-Pass homepage](/), the [FAQ](/faq/), and the [guides section](/guides/).
