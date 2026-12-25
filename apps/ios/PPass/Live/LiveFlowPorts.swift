@@ -5,23 +5,11 @@ import PPassTransport
 import UIKit
 
 /// 原生 iroh-blobs provider（单进程实例，store 位于存储根 `blobs/`）。
+/// #2476：移除可变单槽，改为 `pairingLock` 统一排序撤配、新配对启用与 `(pairingId, expectedEpoch)` 令牌签发。
 final class NativeProvider: @unchecked Sendable {
     let ffi: Provider
-    private let activeLock = NSLock()
-    private var activeLease: ProviderLease?
-
-    func setActive(_ lease: ProviderLease?) {
-        activeLock.lock(); defer { activeLock.unlock() }
-        activeLease = lease
-    }
-
-    /// 取出并清空 active；与传入 lease 不匹配时返回 nil 且不动。
-    func takeActive(matching lease: ProviderLease) -> ProviderLease? {
-        activeLock.lock(); defer { activeLock.unlock() }
-        guard let current = activeLease, current.orderId == lease.orderId, current.leaseToken == lease.leaseToken else { return nil }
-        activeLease = nil
-        return current
-    }
+    private let pairingLock = NSLock()
+    private var activePairing: (pairingId: String, epoch: UInt64)?
 
     /// 原生侧 node id 非法时 fail-closed 拒绝所有人；此处只写日志不中断启动或配对。
     @discardableResult
@@ -32,12 +20,36 @@ final class NativeProvider: @unchecked Sendable {
         }
     }
 
-    /// 断开清理：清允许对端、停在飞传输并 revoke（仅 stop 不 revoke 会导致同进程重配后取原图持续被拒）。
+    /// 启用/切换配对：与撤配在 `pairingLock` 上严格全序串行；若原配对代号变化先 `revoke()` 递增代次再签发新令牌。
+    @discardableResult
+    func activatePairing(pairingId: String, daemonNodeId: String?, context: String, logger: CoreLogger) -> Bool {
+        pairingLock.lock(); defer { pairingLock.unlock() }
+        if let existing = activePairing, existing.pairingId != pairingId {
+            ffi.revoke()
+        }
+        let ok = applyAllowedPeer(daemonNodeId, context: context, logger: logger)
+        if !pairingId.isEmpty {
+            let epoch = ffi.currentRevokeEpoch()
+            activePairing = (pairingId, epoch)
+        } else {
+            activePairing = nil
+        }
+        return ok
+    }
+
+    /// 获取原配对不可变 `(pairingId, expectedEpoch)` 令牌（与撤配、新配对启用严格全序串行）。
+    func ownershipToken(for expectedPairingId: String) -> ImportOwnershipToken? {
+        pairingLock.lock(); defer { pairingLock.unlock() }
+        guard let current = activePairing, current.pairingId == expectedPairingId else { return nil }
+        return ImportOwnershipToken(pairingId: current.pairingId, expectedEpoch: current.epoch)
+    }
+
+    /// 断开清理：在 `pairingLock` 内清空活跃配对归属、清允许对端并全量 `revoke()`（递增 `revoke_epoch` 与 `lease_gen`、停在飞连接并清全部导入）。
     /// iOS 账本与引擎活过断开（同一台重连仍有效），故此处不关库。
     func teardownForDisconnect(logger: CoreLogger) {
-        setActive(nil)
+        pairingLock.lock(); defer { pairingLock.unlock() }
+        activePairing = nil
         do { try ffi.setAllowedPeer(nodeId: nil) } catch { logger.log("disconnect: clearing allowed peer failed: \(error)") }
-        ffi.stopActiveFetch()
         ffi.revoke()
         logger.log("disconnect: provider revoked, allowed peer cleared")
     }
@@ -70,13 +82,13 @@ final class NativeProvider: @unchecked Sendable {
     }
 }
 
-/// provider 按引用导入，临时文件与手选拷贝须保留到 `release` 为止。
+/// provider 按引用导入，临时文件与手选拷贝须保留到精确 `release(_ handle:)` 为止；按 `importId` 索引，隔离同 hash 多持有者。
 final class PhotoImporter: MediaImporter, @unchecked Sendable {
     private let provider: NativeProvider
     private let fetcher: OriginalFetcher
     private let lock = NSLock()
-    private var held: [String: FetchedOriginal] = [:]
-    private var heldPicked: [String: URL] = [:]
+    private var held: [UInt64: FetchedOriginal] = [:]
+    private var heldPicked: [UInt64: URL] = [:]
     private let pickedRoot: URL
 
     init(provider: NativeProvider, tempRoot: URL, pickedRoot: URL) {
@@ -87,12 +99,12 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
         try? FileManager.default.removeItem(at: pickedRoot)
     }
 
-    func importPicked(_ item: PickedItem) async throws -> ImportResult {
-        try await importPicked(item, onFetch: { _ in })
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult {
+        try await importPicked(item, ownership: ownership, onFetch: { _ in })
     }
 
-    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
-        if let asset = item.payload as? PHAssetPayload { return try await importAsset(asset, item: item, onFetch: onFetch) }
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        if let asset = item.payload as? PHAssetPayload { return try await importAsset(asset, item: item, ownership: ownership, onFetch: onFetch) }
         guard let payload = item.payload as? PickedFilePayload else { throw PickedImportUnsupported() }
         let copy: URL
         do {
@@ -107,23 +119,37 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
             return .sourceMissing
         }
         let path = copy.path
-        let imported: (hash: String, size: UInt64)
+        let expectedEpoch = ownership.expectedEpoch
+        let r: MediaImport
         do {
-            let r = try await provider.run { try $0.importFile(path: path) }
-            imported = (r.hash, r.size)
+            r = try await provider.run { try $0.importFile(path: path, expectedEpoch: expectedEpoch) }
+        } catch let error as FfiError {
+            try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
+            if case .RevokedEpoch = error { return .revokedEpoch }
+            throw error
         } catch {
             try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
             throw error
         }
+        // 原生返回同一执行段先建立精确释放兜底，防止取消或登记失败泄漏句柄与拷贝目录。
+        let handle = ImportHandle(contentHash: r.hash, importId: r.importId, revokeEpoch: r.revokeEpoch)
+        var handedOff = false
+        defer {
+            if !handedOff {
+                _ = try? provider.ffi.releaseImport(hash: handle.contentHash, importId: handle.importId)
+                try? FileManager.default.removeItem(at: copy.deletingLastPathComponent())
+            }
+        }
+        try Task.checkCancellation()
         lock.lock()
-        if let old = heldPicked[imported.hash] { try? FileManager.default.removeItem(at: old.deletingLastPathComponent()) }
-        heldPicked[imported.hash] = copy
+        heldPicked[handle.importId] = copy
         lock.unlock()
-        AppLog.log("picked \(item.id) imported bytes=\(imported.size) hash=\(imported.hash.prefix(16))")
-        return .imported(contentHash: imported.hash, sizeBytes: Int64(imported.size))
+        handedOff = true
+        AppLog.log("picked \(item.id) imported bytes=\(r.size) hash=\(r.hash.prefix(16))")
+        return .imported(handle: handle, sizeBytes: Int64(r.size))
     }
 
-    private func importAsset(_ asset: PHAssetPayload, item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+    private func importAsset(_ asset: PHAssetPayload, item: PickedItem, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         let progress = OriginalProgress()
         let original: FetchedOriginal
         do {
@@ -137,17 +163,40 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
         } catch let failure as OriginalFetchFailure {
             return Self.result(for: failure) ?? .sourceMissing
         }
-        try Task.checkCancellation()
+        if Task.isCancelled {
+            original.discard()
+            throw CancellationError()
+        }
         let path = original.fileURL.path
-        let imported = try await provider.run { try $0.importFile(path: path) }
+        let expectedEpoch = ownership.expectedEpoch
+        let r: MediaImport
+        do {
+            r = try await provider.run { try $0.importFile(path: path, expectedEpoch: expectedEpoch) }
+        } catch let error as FfiError {
+            original.discard()
+            if case .RevokedEpoch = error { return .revokedEpoch }
+            throw error
+        } catch {
+            original.discard()
+            throw error
+        }
+        let handle = ImportHandle(contentHash: r.hash, importId: r.importId, revokeEpoch: r.revokeEpoch)
+        var handedOff = false
+        defer {
+            if !handedOff {
+                _ = try? provider.ffi.releaseImport(hash: handle.contentHash, importId: handle.importId)
+                original.discard()
+            }
+        }
+        try Task.checkCancellation()
         lock.lock()
-        held[imported.hash]?.discard()
-        held[imported.hash] = original
+        held[handle.importId] = original
         lock.unlock()
-        return .imported(contentHash: imported.hash, sizeBytes: Int64(imported.size))
+        handedOff = true
+        return .imported(handle: handle, sizeBytes: Int64(r.size))
     }
 
-    func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+    func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         let assetId = details.snapshot.mediaId
         let progress = OriginalProgress()
         let started = Date()
@@ -165,20 +214,43 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
             guard let result = Self.result(for: failure) else { throw failure }
             return result
         }
-        try Task.checkCancellation()
+        if Task.isCancelled {
+            original.discard()
+            throw CancellationError()
+        }
         let path = original.fileURL.path
-        let imported = try await provider.run { try $0.importFile(path: path) }
+        let expectedEpoch = ownership.expectedEpoch
+        let r: MediaImport
+        do {
+            r = try await provider.run { try $0.importFile(path: path, expectedEpoch: expectedEpoch) }
+        } catch let error as FfiError {
+            original.discard()
+            if case .RevokedEpoch = error { return .revokedEpoch }
+            throw error
+        } catch {
+            original.discard()
+            throw error
+        }
+        let handle = ImportHandle(contentHash: r.hash, importId: r.importId, revokeEpoch: r.revokeEpoch)
+        var handedOff = false
+        defer {
+            if !handedOff {
+                _ = try? provider.ffi.releaseImport(hash: handle.contentHash, importId: handle.importId)
+                original.discard()
+            }
+        }
+        try Task.checkCancellation()
         lock.lock()
-        held[imported.hash]?.discard()
-        held[imported.hash] = original
+        held[handle.importId] = original
         lock.unlock()
+        handedOff = true
         // 真机实测本机原图也会触发系统进度回调，是否在本地以 local= 为准
         let (callbacks, last) = progress.snapshot()
         let locality = progress.fromICloud.map { $0 ? " local=no" : " local=yes" } ?? " local=unknown"
         AppLog.log("original fetched \(LogRedact.id(assetId)) type=\(original.info.resourceType.rawValue) bytes=\(original.sizeBytes) "
             + "progress_callbacks=\(callbacks) last_progress=\(String(format: "%.2f", last)) "
-            + "ms=\(Int(Date().timeIntervalSince(started) * 1000)) hash=\(imported.hash.prefix(16))\(locality)")
-        return .imported(contentHash: imported.hash, sizeBytes: Int64(imported.size))
+            + "ms=\(Int(Date().timeIntervalSince(started) * 1000)) hash=\(r.hash.prefix(16))\(locality)")
+        return .imported(handle: handle, sizeBytes: Int64(r.size))
     }
 
     /// nil 表示资源确实不可得，由调用方按单张失败计次；其余不计失败预算。
@@ -191,12 +263,13 @@ final class PhotoImporter: MediaImporter, @unchecked Sendable {
         }
     }
 
-    func release(_ contentHash: String) {
-        try? provider.ffi.release(hash: contentHash)
+    func release(_ handle: ImportHandle) {
+        _ = try? provider.ffi.releaseImport(hash: handle.contentHash, importId: handle.importId)
         lock.lock()
-        held.removeValue(forKey: contentHash)?.discard()
-        let pickedCopy = heldPicked.removeValue(forKey: contentHash)
+        let fetched = held.removeValue(forKey: handle.importId)
+        let pickedCopy = heldPicked.removeValue(forKey: handle.importId)
         lock.unlock()
+        fetched?.discard()
         if let pickedCopy { try? FileManager.default.removeItem(at: pickedCopy.deletingLastPathComponent()) }
     }
 }
@@ -222,27 +295,55 @@ final class OriginalProgress: @unchecked Sendable {
     }
 }
 
-/// PPassCore `BlobProvider` 端口。
+/// PPassCore `BlobProvider` 端口：无可变单槽，全操作按 `reservationId` 与 `served.leaseGen` 下沉原生原子核验。
 struct FfiBlobProvider: BlobProvider {
     let provider: NativeProvider
 
-    func serve(_ lease: ProviderLease) async throws -> String {
+    func beginServeReservation() -> UInt64 {
+        provider.ffi.beginServeReservation()
+    }
+
+    func cancelServeReservation(_ reservationId: UInt64) {
+        provider.ffi.cancelServeReservation(reservationId: reservationId)
+    }
+
+    func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
+        let handle = lease.handle
+        let ffi = provider.ffi
         do {
-            let ticket = try await provider.run { try $0.serve(hash: lease.contentHash) }
-            provider.setActive(lease)
-            return ticket
+            let served = try await withTaskCancellationHandler {
+                try await provider.run {
+                    try $0.serveLeased(
+                        hash: handle.contentHash,
+                        importId: handle.importId,
+                        expectedEpoch: handle.revokeEpoch,
+                        reservationId: reservationId
+                    )
+                }
+            } onCancel: {
+                ffi.cancelServeReservation(reservationId: reservationId)
+            }
+            if Task.isCancelled {
+                // 返回迟到且任务已取消：按本次精确 `served.leaseGen` 条件停止，绝不触碰同配对新尝试。
+                _ = ffi.stopLease(leaseGen: served.leaseGen)
+                throw CancellationError()
+            }
+            return ServedProviderLease(lease: lease, ticket: served.ticket, leaseGen: served.leaseGen)
         } catch let error as FfiError {
             switch error {
             case .SourceFault(let fault): throw fault == "changed" ? ProviderFailure.sourceChanged : ProviderFailure.sourceMissing
             case .Timeout(let msg): throw ProviderFailure.offline(msg)
+            case .RevokedEpoch: throw ProviderFailure.revokedEpoch
+            case .ServeReservationStale: throw ProviderFailure.reservationStale
             default: throw error
             }
         }
     }
 
-    func transferStatus() -> PPassCore.TransferStatus {
-        let source = provider.ffi.sourceFault().flatMap(SourceFault.init(rawValue:))
-        switch provider.ffi.transferStatus() {
+    func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus {
+        let snapshot = provider.ffi.leaseHealthSnapshot(leaseGen: served.leaseGen)
+        let source = snapshot.sourceFault.flatMap(SourceFault.init(rawValue:))
+        switch snapshot.status {
         case .noLease: return .noLease
         case .completed(let hash): return .completed(hash: hash)
         case .aborted(let hash): return .aborted(hash: hash, source: source)
@@ -253,13 +354,14 @@ struct FfiBlobProvider: BlobProvider {
         }
     }
 
-    /// 暂停/中止时先停在飞连接再 revoke（仅 stop 不 revoke 会导致同进程后续连接全部被立即拒绝）。
-    func pause(_ lease: ProviderLease) {
-        guard provider.takeActive(matching: lease) != nil else { return }
-        provider.ffi.stopActiveFetch()
-        provider.ffi.revoke()
+    /// #2476：暂停仅按代次调用 `stop_lease(lease_gen)`，绝不调用 `revoke()`，保留同轮导入句柄以支撑 `2s + 4s` 短重试。
+    func pause(_ served: ServedProviderLease) {
+        _ = provider.ffi.stopLease(leaseGen: served.leaseGen)
     }
-    func releaseRetention(_ lease: ProviderLease) { provider.ffi.releaseRetention() }
+
+    func releaseRetention(_ served: ServedProviderLease) {
+        _ = provider.ffi.releaseLeaseRetention(leaseGen: served.leaseGen)
+    }
 }
 
 struct OSLogger: CoreLogger {

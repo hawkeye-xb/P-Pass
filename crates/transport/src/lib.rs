@@ -36,7 +36,8 @@ pub use pair_link::{parse_pair_link, PairLink};
 /// 调用方（本 crate 与 daemon 的集成测试）照旧可用；新代码用 `BlobsProvider`。
 pub use provider::BlobsProvider as AndroidBlobsProvider;
 pub use provider::{
-    ActiveTransferStatus, BlobsProvider, ImportFallback, MediaImport, ServeError, SourceFault,
+    ActiveTransferStatus, BlobsProvider, ImportError, ImportFallback, LeaseHealthSnapshot,
+    MediaImport, ServeError, ServedLease, SourceFault,
 };
 pub use video_stream::{
     ErrorObserver, LoopbackRangeServer, VideoRangeStream, DEFAULT_VIDEO_LOOKAHEAD_BYTES,

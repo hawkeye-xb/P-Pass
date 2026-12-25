@@ -40,6 +40,16 @@ internal data class NativeMediaImport(
     val byReference: Boolean,
     val fallback: String? = null,
     val detail: String? = null,
+    val importId: Long = 0L,
+    val revokeEpoch: Long = 0L,
+) {
+    val handle: ImportHandle get() = ImportHandle(contentHash, importId, revokeEpoch)
+}
+
+/** 原生 `serve_leased` 返回的 ticket 与单调租约代次。 */
+internal data class NativeServedLease(
+    val ticket: String,
+    val leaseGen: Long,
 )
 
 /**
@@ -48,26 +58,46 @@ internal data class NativeMediaImport(
  * descriptor on return.
  */
 internal interface NativeIrohBlobsProvider {
-    fun stopActiveFetch(queueSequence: Long)
-    fun releaseRetention(hash: String)
-    fun revoke(hash: String)
+    /** 当前单调撤配代次（每次显式 [revoke] 递增）。 */
+    fun currentRevokeEpoch(): Long = 0L
 
-    /** Current lease's local transfer status with source fault merged in. */
-    fun transferStatus(): TransferStatus
+    /** 认领本次 `serve`、派发之前预领原生单调预约编号。 */
+    fun beginServeReservation(): Long = 1L
+
+    /** 取消尚未生效的供数预约（仅当该预约仍为当前有效时清零）。 */
+    fun cancelServeReservation(reservationId: Long) = Unit
+
+    /** 按精确代次停止单次供数尝试（不触碰 `imports` 表，保留同轮导入内容）。 */
+    fun stopLease(leaseGen: Long): Boolean
+
+    /** 按精确代次放掉供数占用与本次对应导入引用（不关闭端点）。 */
+    fun releaseLeaseRetention(leaseGen: Long): Boolean
+
+    /** 显式断连/解绑全量清空：递增 `revoke_epoch` 与 `lease_gen`、作废预约、停在飞连接并清全部导入。 */
+    fun revoke()
+
+    /** 按精确代次读取原子健康快照（代次失配或已清槽返回 [TransferStatus.NoLease]）。 */
+    fun leaseHealthSnapshot(leaseGen: Long): TransferStatus
 
     /** 将 Android 网络变化通知到底层 provider 端点。 */
     fun networkChange() = Unit
 
-    // 导入与供数分两步；默认实现供测试替身兼容。
+    /** 引用优先导入 [source]（[dataPath] 可为 null → 复制），以 [expectedEpoch] 校验三关守卫。返回后可关闭 [source]。 */
+    fun importMedia(dataPath: String?, source: Any, expectedEpoch: Long): NativeMediaImport =
+        throw UnsupportedOperationException("importMedia")
 
-    /** 引用优先导入 [source]（[dataPath] 可为 null → 复制）。返回后可关闭 [source]。 */
-    fun importMedia(dataPath: String?, source: Any): NativeMediaImport = throw UnsupportedOperationException("importMedia")
+    /** 以精确导入句柄和预领预约对外供数；引用的原图已删 / 已变抛 [FileNotFoundException]。 */
+    fun serveLeased(hash: String, importId: Long, expectedEpoch: Long, reservationId: Long): NativeServedLease =
+        throw UnsupportedOperationException("serveLeased")
 
-    /** 让已导入的 [hash] 成为当前 lease 并返回 ticket；引用的原图已删 / 已变抛 [FileNotFoundException]。 */
-    fun serve(hash: String): String = throw UnsupportedOperationException("serve")
+    /** 精确放掉 `(hash, importId)` 单次导入持有（绝不误伤同 hash 其他持有者，不停在飞拉取）。幂等。 */
+    fun releaseImport(hash: String, importId: Long): Boolean = true
 
-    /** 放掉 [hash] 的导入（不停在飞的拉取）。幂等。 */
-    fun release(hash: String) = Unit
+    /** 只读查询某 hash 当前活跃持有句柄数（测试取证）。 */
+    fun heldImportCount(hash: String): Long = 0L
+
+    /** 只读查询全表活跃持有句柄总数（测试取证）。 */
+    fun totalHeldImports(): Long = 0L
 
     /**
      * 只允许已配对桌面（[daemonNodeId]）拉取；null 表示禁止全部。原生侧默认禁止全部。
@@ -80,64 +110,70 @@ internal interface NativeIrohBlobsProvider {
     fun setPeerCloseListener(listener: PeerCloseListener?) = Unit
 }
 
-/** 一次注册占用 provider 的凭据：queue_sequence = order 行 id，lease_token = [leaseTokenFor]。 */
-internal data class ProviderLease(val orderId: Long, val leaseToken: String, val contentHash: String)
+/** 一次供数占用 provider 的凭据：queue_sequence = order 行 id，lease_token = [leaseTokenFor]。 */
+internal data class ProviderLease(
+    val orderId: Long,
+    val leaseToken: String,
+    val contentHash: String,
+    val importId: Long = 0L,
+    val revokeEpoch: Long = 0L,
+) {
+    val handle: ImportHandle get() = ImportHandle(contentHash, importId, revokeEpoch)
+}
 
 /**
- * Admits exactly the current order's lease to the native provider. The loop owns the order and lease;
- * this adapter deliberately has no fallback to an old item, old pairing id, raw upload, or chunk map.
+ * #2476：无状态租约桥接层（移除旧可变 `@Volatile var active` 单槽）。
+ * 所有暂停、释放保留与健康快照均携带精确 `served.leaseGen` 下沉至 Rust 生效点原子核验，
+ * 所有供数发布均携带预领单调 `reservationId` 防止同配对旧尝试抢槽。
  */
 internal class IrohBlobsProviderBridge(
     private val native: NativeIrohBlobsProvider,
 ) {
-    @Volatile
-    private var active: ProviderLease? = null
+    fun currentRevokeEpoch(): Long = native.currentRevokeEpoch()
 
-    /**
-     * Pause closes the native iroh-blobs connection before revoking the provider. It never deletes a
-     * receiver-side partial; a later native fetch resumes missing ranges.
-     */
-    fun pause(lease: ProviderLease) {
-        val current = active ?: return
-        if (current.orderId != lease.orderId || current.leaseToken != lease.leaseToken) return
-        native.stopActiveFetch(current.orderId)
-        native.revoke(current.contentHash)
-        active = null
+    fun beginServeReservation(): Long = native.beginServeReservation()
+
+    fun cancelServeReservation(reservationId: Long) = native.cancelServeReservation(reservationId)
+
+    /** 暂停仅按精确代次调用 `stop_lease`，绝不调用 `revoke()`，保留同轮导入内容以支撑 `2s + 4s` 短重试。 */
+    fun pause(served: ServedProviderLease) {
+        native.stopLease(served.leaseGen)
     }
 
-    /** Release provider retention after a validated receipt; the endpoint stays for reuse. */
-    fun releaseRetention(lease: ProviderLease) {
-        val current = active ?: return
-        require(current.orderId == lease.orderId) { "lease does not own the active provider" }
-        require(current.leaseToken == lease.leaseToken) { "lease token does not own the active provider" }
-        native.releaseRetention(current.contentHash)
+    /** 核对完成回执后按精确代次释放供数保留与本次对应导入引用；端点保持活跃供后续复用。 */
+    fun releaseRetention(served: ServedProviderLease) {
+        native.releaseLeaseRetention(served.leaseGen)
     }
 
-    /** Local ground truth for the current lease's transfer, or [TransferStatus.NoLease]. */
-    fun transferStatus(): TransferStatus {
-        if (active == null) return TransferStatus.NoLease
-        return native.transferStatus()
-    }
+    /** 按精确代次读取本地传输状态快照（代次失配或已清槽返 [TransferStatus.NoLease]）。 */
+    fun transferStatus(served: ServedProviderLease): TransferStatus =
+        native.leaseHealthSnapshot(served.leaseGen)
 
     fun networkChange() = native.networkChange()
 
-    /** 导入一张原图（调用方负责打开与关闭 [source]）。 */
-    fun importMedia(dataPath: String?, source: Any): NativeMediaImport = native.importMedia(dataPath, source)
+    /** 导入一张原图（调用方须在进入导入前绑定不可变 [expectedEpoch]，并负责关闭 [source]）。 */
+    fun importMedia(dataPath: String?, source: Any, expectedEpoch: Long): NativeMediaImport =
+        native.importMedia(dataPath, source, expectedEpoch)
 
-    /** 以 [lease] 对外供数已导入内容；原图已删/已变抛 [SourceMissingException]，未导入抛 IllegalStateException。 */
-    fun serve(lease: ProviderLease): String {
+    /** 以预领 [reservationId] 与 [lease] 对外供数已导入句柄；原图已删/已变抛 [SourceMissingException]。 */
+    fun serve(lease: ProviderLease, reservationId: Long): ServedProviderLease {
         requireContentHash(lease.contentHash)
-        val ticket = try {
-            native.serve(lease.contentHash)
+        val served = try {
+            native.serveLeased(lease.contentHash, lease.importId, lease.revokeEpoch, reservationId)
         } catch (gone: FileNotFoundException) {
             throw SourceMissingException(gone)
         }
-        active = lease
-        return ticket
+        return ServedProviderLease(lease = lease, ticket = served.ticket, leaseGen = served.leaseGen)
     }
 
-    /** 释放该内容的导入占用；不停当前连接（要停连接用 [pause]）。 */
-    fun release(contentHash: String) = native.release(contentHash)
+    /** 按精确 `(contentHash, importId)` 释放本次导入持有；不停当前连接、不误清同 hash 其他持有者。 */
+    fun release(handle: ImportHandle) {
+        native.releaseImport(handle.contentHash, handle.importId)
+    }
+
+    fun heldImportCount(hash: String): Long = native.heldImportCount(hash)
+
+    fun totalHeldImports(): Long = native.totalHeldImports()
 
     private fun requireContentHash(hash: String) =
         require(hash.length == HASH_HEX_LENGTH && hash.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' }) {

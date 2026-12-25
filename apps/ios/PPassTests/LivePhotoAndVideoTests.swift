@@ -1483,19 +1483,27 @@ final class LivePhotoAndVideoTests: XCTestCase {
             let hash: String
             let size: Int64
             init(hash: String, size: Int64) { self.hash = hash; self.size = size }
-            func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) { (hash, size) }
-            func releaseCompanionBlob(hash: String) {}
+            func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64) {
+                (ImportHandle(contentHash: hash, importId: 1, revokeEpoch: ownership.expectedEpoch), size)
+            }
+            func releaseCompanionBlob(_ handle: ImportHandle) {}
         }
 
         final class SteppingBlobProvider: BlobProvider, @unchecked Sendable {
             private let lock = NSLock()
             private var statusCall = 0
+            private var nextGen: UInt64 = 0
             private let advanceProgress: Bool
             var pauseCount = 0
             var releaseRetentionCount = 0
             init(advanceProgress: Bool) { self.advanceProgress = advanceProgress }
-            func serve(_ lease: ProviderLease) async throws -> String { "ticket-\(lease.contentHash)" }
-            func transferStatus() -> PPassCore.TransferStatus {
+            func beginServeReservation() -> UInt64 { 1 }
+            func cancelServeReservation(_ reservationId: UInt64) {}
+            func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
+                let gen = lock.withLock { () -> UInt64 in nextGen += 1; return nextGen }
+                return ServedProviderLease(lease: lease, ticket: "ticket-\(lease.contentHash)", leaseGen: gen)
+            }
+            func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus {
                 let n = lock.withLock { () -> Int in
                     statusCall += 1
                     return statusCall
@@ -1503,8 +1511,8 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 let sent: Int64 = advanceProgress ? Int64(n / 10) * 1024 : 0
                 return .inProgress(connected: true, idleForMs: 0, bytesSent: sent, byteIdleForMs: 0, source: nil)
             }
-            func pause(_ lease: ProviderLease) { lock.withLock { pauseCount += 1 } }
-            func releaseRetention(_ lease: ProviderLease) { lock.withLock { releaseRetentionCount += 1 } }
+            func pause(_ served: ServedProviderLease) { lock.withLock { pauseCount += 1 } }
+            func releaseRetention(_ served: ServedProviderLease) { lock.withLock { releaseRetentionCount += 1 } }
         }
 
         final class DelayedCompleteDesktop: FlowDesktop, @unchecked Sendable {
@@ -1783,23 +1791,25 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 self.size = size
                 self.busyFlag = busyFlag
             }
-            func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) {
+            func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64) {
                 busyFlag.set(true)
-                return (hash, size)
+                return (ImportHandle(contentHash: hash, importId: 1, revokeEpoch: ownership.expectedEpoch), size)
             }
-            func releaseCompanionBlob(hash: String) {}
+            func releaseCompanionBlob(_ handle: ImportHandle) {}
         }
 
         final class SpyServeBlobProvider: BlobProvider, @unchecked Sendable {
             private let lock = NSLock()
             var serveCalls = 0
-            func serve(_ lease: ProviderLease) async throws -> String {
-                lock.withLock { serveCalls += 1 }
-                return "ticket-\(lease.contentHash)"
+            func beginServeReservation() -> UInt64 { 1 }
+            func cancelServeReservation(_ reservationId: UInt64) {}
+            func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
+                let gen = lock.withLock { () -> UInt64 in serveCalls += 1; return UInt64(serveCalls) }
+                return ServedProviderLease(lease: lease, ticket: "ticket-\(lease.contentHash)", leaseGen: gen)
             }
-            func transferStatus() -> PPassCore.TransferStatus { .noLease }
-            func pause(_ lease: ProviderLease) {}
-            func releaseRetention(_ lease: ProviderLease) {}
+            func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus { .noLease }
+            func pause(_ served: ServedProviderLease) {}
+            func releaseRetention(_ served: ServedProviderLease) {}
         }
 
         // 1. import 期间主引擎抢占 -> serve 前重检必须直接退让，0 次 serve。
@@ -2311,12 +2321,18 @@ final class LivePhotoAndVideoTests: XCTestCase {
             var events: [String] { lock.withLock { _events } }
             func releaseBackfillServe() { releaseBackfillServeSem.signal() }
 
-            func serve(_ lease: ProviderLease) async throws -> String {
+            private var nextGen: UInt64 = 0
+            func beginServeReservation() -> UInt64 { 1 }
+            func cancelServeReservation(_ reservationId: UInt64) {}
+
+            func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
                 let isBackfill = lease.leaseToken.hasPrefix("companion-")
-                lock.withLock {
+                let gen = lock.withLock { () -> UInt64 in
                     activeServes += 1
                     _maxConcurrentServes = max(_maxConcurrentServes, activeServes)
                     _events.append(isBackfill ? "backfill_serve_enter" : "primary_serve_enter")
+                    nextGen += 1
+                    return nextGen
                 }
                 if isBackfill {
                     backfillServeEnteredCont.yield()
@@ -2329,23 +2345,25 @@ final class LivePhotoAndVideoTests: XCTestCase {
                     activeServes -= 1
                     _events.append(isBackfill ? "backfill_serve_exit" : "primary_serve_exit")
                 }
-                return "ticket-\(lease.leaseToken)"
+                return ServedProviderLease(lease: lease, ticket: "ticket-\(lease.leaseToken)", leaseGen: gen)
             }
 
-            func transferStatus() -> PPassCore.TransferStatus { .noLease }
-            func pause(_ lease: ProviderLease) {
-                let isBackfill = lease.leaseToken.hasPrefix("companion-")
+            func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus { .noLease }
+            func pause(_ served: ServedProviderLease) {
+                let isBackfill = served.lease.leaseToken.hasPrefix("companion-")
                 lock.withLock { _events.append(isBackfill ? "backfill_pause" : "primary_pause") }
             }
-            func releaseRetention(_ lease: ProviderLease) {}
+            func releaseRetention(_ served: ServedProviderLease) {}
         }
 
         final class StubImporter: CompanionBlobImporting, @unchecked Sendable {
             let hash: String
             let size: Int64
             init(hash: String, size: Int64) { self.hash = hash; self.size = size }
-            func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) { (hash, size) }
-            func releaseCompanionBlob(hash: String) {}
+            func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64) {
+                (ImportHandle(contentHash: hash, importId: 1, revokeEpoch: ownership.expectedEpoch), size)
+            }
+            func releaseCompanionBlob(_ handle: ImportHandle) {}
         }
 
         let coordinator = ProviderLeaseCoordinator()
@@ -2396,7 +2414,7 @@ final class LivePhotoAndVideoTests: XCTestCase {
             }
         )
         let primaryLease = ProviderLease(orderId: 1, leaseToken: "primary-1", contentHash: primaryHash)
-        let primaryTask = Task { try await primaryProvider.serve(primaryLease) }
+        let primaryTask = Task { try await primaryProvider.serve(primaryLease, reservationId: primaryProvider.beginServeReservation()) }
         // 确定性等待主引擎进入 acquireForPrimary 并触发抢占回调，再放行回填 serve。
         try await awaitBoundedEvent(
             stream: preemptStream,
@@ -2409,17 +2427,17 @@ final class LivePhotoAndVideoTests: XCTestCase {
         )
         sharedProvider.releaseBackfillServe()
         let backfillOutcome = await backfillTask.value
-        let primaryTicket = try await primaryTask.value
+        let primaryServed = try await primaryTask.value
 
         XCTAssertTrue(preemptTriggered.value, "主引擎抢占必须触发回填取消回调")
         XCTAssertEqual(backfillOutcome, .networkUnavailable)
-        XCTAssertEqual(primaryTicket, "ticket-primary-1")
+        XCTAssertEqual(primaryServed.ticket, "ticket-primary-1")
         XCTAssertEqual(sharedProvider.maxConcurrentServes, 1, "主引擎与伴随回填绝不能并发重叠 serve")
         let events = sharedProvider.events
         let backfillPauseIdx = try XCTUnwrap(events.firstIndex(of: "backfill_pause"), "events=\(events)")
         let primaryEnterIdx = try XCTUnwrap(events.firstIndex(of: "primary_serve_enter"), "events=\(events)")
         XCTAssertLessThan(backfillPauseIdx, primaryEnterIdx, "主引擎必须在回填完成 pause 后才开始 serve（events=\(events)）")
-        primaryProvider.pause(primaryLease)
+        primaryProvider.pause(primaryServed)
 
         // 2. activeTask 代次保护：旧任务在取消后的异步收尾期间启动新任务，旧任务退出不得把新 activeTask 抹为 nil。
         final class TwoSlotUploader: CompanionClipUploading, @unchecked Sendable {
@@ -2915,8 +2933,10 @@ final class LivePhotoAndVideoTests: XCTestCase {
             let hash: String
             let size: Int64
             init(hash: String, size: Int64) { self.hash = hash; self.size = size }
-            func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) { (hash, size) }
-            func releaseCompanionBlob(hash: String) {}
+            func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64) {
+                (ImportHandle(contentHash: hash, importId: 1, revokeEpoch: ownership.expectedEpoch), size)
+            }
+            func releaseCompanionBlob(_ handle: ImportHandle) {}
         }
 
         final class SuspendBarrierDesktop: FlowDesktop, @unchecked Sendable {
@@ -2995,13 +3015,15 @@ final class LivePhotoAndVideoTests: XCTestCase {
         final class CountingProvider: BlobProvider, @unchecked Sendable {
             private let lock = NSLock()
             var serveCalls = 0
-            func serve(_ lease: ProviderLease) async throws -> String {
-                lock.withLock { serveCalls += 1 }
-                return "ticket-\(lease.leaseToken)"
+            func beginServeReservation() -> UInt64 { 1 }
+            func cancelServeReservation(_ reservationId: UInt64) {}
+            func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
+                let gen = lock.withLock { () -> UInt64 in serveCalls += 1; return UInt64(serveCalls) }
+                return ServedProviderLease(lease: lease, ticket: "ticket-\(lease.leaseToken)", leaseGen: gen)
             }
-            func transferStatus() -> PPassCore.TransferStatus { .noLease }
-            func pause(_ lease: ProviderLease) {}
-            func releaseRetention(_ lease: ProviderLease) {}
+            func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus { .noLease }
+            func pause(_ served: ServedProviderLease) {}
+            func releaseRetention(_ served: ServedProviderLease) {}
         }
 
         // A. 直接验证 ProviderLeaseCoordinator 唯一 token 隔离：旧 tokenA 重复 release 绝不释放新 holder B。
@@ -3024,7 +3046,10 @@ final class LivePhotoAndVideoTests: XCTestCase {
             primaryWaitingContinuation.finish()
         }
         let cancelledPrimary = Task {
-            try await primaryCoordinated.serve(ProviderLease(orderId: 9, leaseToken: "p-9", contentHash: primaryHash))
+            try await primaryCoordinated.serve(
+                ProviderLease(orderId: 9, leaseToken: "p-9", contentHash: primaryHash),
+                reservationId: primaryCoordinated.beginServeReservation()
+            )
         }
         try await awaitBoundedEvent(
             stream: primaryWaiting,
@@ -4151,26 +4176,33 @@ final class LivePhotoAndVideoTests: XCTestCase {
             let hash: String
             let size: Int64
             init(hash: String, size: Int64) { self.hash = hash; self.size = size }
-            func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) { (hash, size) }
-            func releaseCompanionBlob(hash: String) {}
+            func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64) {
+                (ImportHandle(contentHash: hash, importId: 1, revokeEpoch: ownership.expectedEpoch), size)
+            }
+            func releaseCompanionBlob(_ handle: ImportHandle) {}
         }
 
         final class StrictSerializedBlobProvider: BlobProvider, @unchecked Sendable {
             private let lock = NSLock()
             private var inServe = 0
             private var _maxConcurrent = 0
+            private var nextGen: UInt64 = 0
             var maxConcurrent: Int { lock.withLock { _maxConcurrent } }
 
-            func serve(_ lease: ProviderLease) async throws -> String {
-                lock.withLock {
+            func beginServeReservation() -> UInt64 { 1 }
+            func cancelServeReservation(_ reservationId: UInt64) {}
+            func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
+                let gen = lock.withLock { () -> UInt64 in
                     inServe += 1
                     _maxConcurrent = max(_maxConcurrent, inServe)
+                    nextGen += 1
+                    return nextGen
                 }
-                return "ticket-\(lease.leaseToken)"
+                return ServedProviderLease(lease: lease, ticket: "ticket-\(lease.leaseToken)", leaseGen: gen)
             }
-            func transferStatus() -> PPassCore.TransferStatus { .completed(hash: "done") }
-            func pause(_ lease: ProviderLease) { lock.withLock { inServe = max(inServe - 1, 0) } }
-            func releaseRetention(_ lease: ProviderLease) { lock.withLock { inServe = max(inServe - 1, 0) } }
+            func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus { .completed(hash: "done") }
+            func pause(_ served: ServedProviderLease) { lock.withLock { inServe = max(inServe - 1, 0) } }
+            func releaseRetention(_ served: ServedProviderLease) { lock.withLock { inServe = max(inServe - 1, 0) } }
         }
 
         final class ControllableCompanionDesktop: FlowDesktop, @unchecked Sendable {
@@ -4265,11 +4297,11 @@ final class LivePhotoAndVideoTests: XCTestCase {
         final class DeterministicImporter: MediaImporter, @unchecked Sendable {
             let hashByMediaId: [String: String]
             init(hashByMediaId: [String: String]) { self.hashByMediaId = hashByMediaId }
-            func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+            func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
                 let hash = hashByMediaId[details.snapshot.mediaId] ?? String(repeating: "cc", count: 32)
-                return .imported(contentHash: hash, sizeBytes: 1024)
+                return .imported(contentHash: hash, sizeBytes: 1024, importId: 1, revokeEpoch: ownership.expectedEpoch)
             }
-            func release(_ contentHash: String) {}
+            func release(_ handle: ImportHandle) {}
         }
 
         let sharedTimeline = LockedArray<String>()
@@ -4281,11 +4313,11 @@ final class LivePhotoAndVideoTests: XCTestCase {
                 self.events = events
             }
             func deliver(_ request: DeliveryRequest, onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
-                let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, contentHash: request.contentHash)
-                _ = try await primaryProvider.serve(lease)
+                let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, handle: request.importHandle)
+                let served = try await primaryProvider.serve(lease, reservationId: primaryProvider.beginServeReservation())
                 events.append("still:\(request.details.snapshot.mediaId)")
                 onProgress(request.details.sizeBytes)
-                primaryProvider.releaseRetention(lease)
+                primaryProvider.releaseRetention(served)
                 return .confirmed(CompletionReceipt(
                     queueSequence: request.orderId,
                     receiptId: "still-rcpt-\(request.orderId)",

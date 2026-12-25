@@ -58,15 +58,15 @@ final class CompositeSourceTests: XCTestCase {
             self.results = Locked([:])
         }
 
-        func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
             if let r = results.get()[details.snapshot.mediaId] { return r }
             return .imported(contentHash: "hash-" + details.snapshot.mediaId, sizeBytes: 1)
         }
 
-        func importPicked(_ item: PickedItem) async throws -> ImportResult { throw PickedImportUnsupported() }
+        func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult { throw PickedImportUnsupported() }
 
-        func release(_ contentHash: String) {
-            released.update { $0.append(contentHash) }
+        func release(_ handle: ImportHandle) {
+            released.update { $0.append(handle.contentHash) }
         }
     }
 
@@ -184,14 +184,16 @@ final class CompositeSourceTests: XCTestCase {
 
     // MARK: CompositeImporter
 
+    private let dummyOwnership = ImportOwnershipToken(pairingId: "p1", expectedEpoch: 0)
+
     // import 按前缀 + sourceId 分发：folder:<sourceId> → 对应目录导入器，photo: → PhotoKit 导入器。
     func testImportRoutesByPrefix() async throws {
         let photo = FakeImporter(folderSourceId: "lib-i")
         let folder = FakeImporter(folderSourceId: "s1")
         let composite = CompositeImporter(library: photo, others: [folder])
-        let p = try await composite.importMedia(MediaDetails(snapshot: snap("photo:1"), fileName: "a", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)) { _ in }
+        let p = try await composite.importMedia(MediaDetails(snapshot: snap("photo:1"), fileName: "a", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0), ownership: dummyOwnership) { _ in }
         XCTAssertEqual(p, .imported(contentHash: "hash-photo:1", sizeBytes: 1))
-        let f = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s1:x"), fileName: "b", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)) { _ in }
+        let f = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s1:x"), fileName: "b", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0), ownership: dummyOwnership) { _ in }
         XCTAssertEqual(f, .imported(contentHash: "hash-folder:s1:x", sizeBytes: 1))
     }
 
@@ -202,9 +204,9 @@ final class CompositeSourceTests: XCTestCase {
         let s2 = FakeImporter(folderSourceId: "s2")
         s2.results.update { $0["folder:s2:y"] = .imported(contentHash: "from-s2", sizeBytes: 2) }
         let composite = CompositeImporter(library: FakeImporter(folderSourceId: "lib-i"), others: [s1, s2])
-        let f = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s2:y"), fileName: "b", mimeType: "image/jpeg", sizeBytes: 2, captureAtMs: 0)) { _ in }
+        let f = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s2:y"), fileName: "b", mimeType: "image/jpeg", sizeBytes: 2, captureAtMs: 0), ownership: dummyOwnership) { _ in }
         XCTAssertEqual(f, .imported(contentHash: "from-s2", sizeBytes: 2), "folder:s2 要路由到 s2 的导入器")
-        let g = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s1:x"), fileName: "a", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)) { _ in }
+        let g = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s1:x"), fileName: "a", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0), ownership: dummyOwnership) { _ in }
         XCTAssertEqual(g, .imported(contentHash: "hash-folder:s1:x", sizeBytes: 1), "folder:s1 要路由到 s1 的导入器")
     }
 
@@ -214,8 +216,9 @@ final class CompositeSourceTests: XCTestCase {
         let photo = FakeImporter(folderSourceId: "lib-i")
         let folder = FakeImporter(folderSourceId: "s1")
         let composite = CompositeImporter(library: photo, others: [folder])
-        composite.release("some-hash")
-        composite.release("some-hash")
+        let handle = ImportHandle(contentHash: "some-hash", importId: 1, revokeEpoch: 0)
+        composite.release(handle)
+        composite.release(handle)
         XCTAssertEqual(photo.released.get(), ["some-hash", "some-hash"], "广播且幂等：两次调用两次送达")
         XCTAssertEqual(folder.released.get(), ["some-hash", "some-hash"], "广播且幂等：两次调用两次送达")
     }
@@ -224,7 +227,7 @@ final class CompositeSourceTests: XCTestCase {
     func testFolderIdWithoutFolderSourceThrows() async throws {
         let composite = CompositeImporter(library: FakeImporter(folderSourceId: "lib-i"), others: [])
         do {
-            _ = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s1:x"), fileName: "b", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)) { _ in }
+            _ = try await composite.importMedia(MediaDetails(snapshot: snap("folder:s1:x"), fileName: "b", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0), ownership: dummyOwnership) { _ in }
             XCTFail("要抛 FolderMediaMissing")
         } catch is FolderMediaMissing {
             // 期望

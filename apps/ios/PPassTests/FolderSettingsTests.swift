@@ -2,6 +2,7 @@
 // 探测失败一律按「等待重新授权」显示，不误报可用。
 import XCTest
 @testable import PPass
+import PPassCore
 
 final class FolderSettingsTests: XCTestCase {
     private var dir: URL!
@@ -177,6 +178,6 @@ final class FolderSettingsTests: XCTestCase {
         let importer = FolderImporter(registry: registry, sourceId: idA, directory: dir, provider: native!, logger: logger)
         importer.releaseHeld()
         importer.releaseHeld()
-        importer.release("no-such-hash")
+        importer.release(ImportHandle(contentHash: "no-such-hash", importId: 99, revokeEpoch: 0))
     }
 }

@@ -36,18 +36,22 @@ class C413DeliveryPortTest {
 
     private inner class Harness(val test: TestScope) {
         val nativeEvents = mutableListOf<String>()
+        private var nextGen = 0L
         val native = object : NativeIrohBlobsProvider {
-            override fun serve(hash: String): String = "ticket"
-            override fun stopActiveFetch(queueSequence: Long) {
-                nativeEvents += "stop:$queueSequence"
+            override fun serveLeased(hash: String, importId: Long, expectedEpoch: Long, reservationId: Long): NativeServedLease =
+                NativeServedLease("ticket", ++nextGen)
+            override fun stopLease(leaseGen: Long): Boolean {
+                nativeEvents += "stop_lease:$leaseGen"
+                return true
             }
-            override fun releaseRetention(hash: String) {
+            override fun releaseLeaseRetention(leaseGen: Long): Boolean {
                 nativeEvents += "release"
+                return true
             }
-            override fun revoke(hash: String) {
+            override fun revoke() {
                 nativeEvents += "revoke"
             }
-            override fun transferStatus(): TransferStatus = localStatus()
+            override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus = localStatus()
         }
         var localStatus: () -> TransferStatus = { TransferStatus.InProgress(connected = true, idleForMs = 0, bytesSent = 1, byteIdleForMs = 0) }
         var statusImpl: suspend (FlowTupleRef) -> FlowStatusReply = { FlowStatusReply(state = "active") }
@@ -130,7 +134,8 @@ class C413DeliveryPortTest {
         runCurrent()
         assertTrue(job.isCancelled)
         assertEquals(listOf(FlowTupleRef(1, "e1", leaseTokenFor(1))), h.suspends)
-        assertTrue(h.nativeEvents.containsAll(listOf("stop:1", "revoke")))
+        assertTrue(h.nativeEvents.contains("stop_lease:1"))
+        assertTrue("pause 不得调用 revoke", !h.nativeEvents.contains("revoke"))
     }
 
     // flow.suspend 有界：桌面不回（DaemonClient 的阻塞 FFI 可能卡 15 秒），暂停也要在约 3 秒内完成。
@@ -289,7 +294,8 @@ class C413DeliveryPortTest {
         runCurrent()
         assertTrue("resolved within the short timeout", job.isCompleted)
         assertEquals(DeliveryOutcome.PathFailure("desktop_unreachable:local_aborted"), job.await())
-        assertTrue(h.nativeEvents.contains("revoke"))
+        assertTrue(h.nativeEvents.contains("stop_lease:1"))
+        assertTrue("pause 不得调用 revoke", !h.nativeEvents.contains("revoke"))
     }
 
     // 桌面还在：本地 Aborted 之后那一次状态回 completed → 当场结账；回 active → 维持现有逻辑继续等。

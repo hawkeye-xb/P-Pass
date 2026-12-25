@@ -220,21 +220,23 @@ final class TransportFFITests: XCTestCase {
         try bytes.write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
 
-        let imported = try provider.importFile(path: file.path)
+        let epoch = provider.currentRevokeEpoch()
+        let imported = try provider.importFile(path: file.path, expectedEpoch: epoch)
         XCTAssertEqual(imported.hash, blake3Hex(data: bytes), "provider 的内容哈希就是 BLAKE3")
         XCTAssertEqual(imported.size, UInt64(bytes.count))
         XCTAssertFalse(imported.byReference)
         XCTAssertEqual(imported.fallback, "no_path")
-        XCTAssertEqual(provider.transferStatus(), .noLease)
+        XCTAssertEqual(provider.leaseHealthSnapshot(leaseGen: 0).status, .noLease)
 
         XCTAssertNoThrow(try provider.setAllowedPeer(nodeId: String(repeating: "cd", count: 32)))
         XCTAssertThrowsError(try provider.setAllowedPeer(nodeId: "not-a-node-id"))
-        XCTAssertThrowsError(try provider.serve(hash: String(repeating: "00", count: 32))) { error in
+        let res = provider.beginServeReservation()
+        XCTAssertThrowsError(try provider.serveLeased(hash: String(repeating: "00", count: 32), importId: 999, expectedEpoch: epoch, reservationId: res)) { error in
             guard case FfiError.NotImported = error else {
                 return XCTFail("expected NotImported, got \(error)")
             }
         }
-        try provider.release(hash: imported.hash)
+        _ = try provider.releaseImport(hash: imported.hash, importId: imported.importId)
         provider.shutdown()
     }
 
@@ -251,10 +253,12 @@ final class TransportFFITests: XCTestCase {
         let file = root.appendingPathExtension("src")
         try xorshiftMiB(seed: 0x0DDB_A11).write(to: file)
         defer { try? FileManager.default.removeItem(at: file) }
-        let imported = try provider.importFile(path: file.path)
-        _ = try provider.serve(hash: imported.hash)
+        let epoch = provider.currentRevokeEpoch()
+        let imported = try provider.importFile(path: file.path, expectedEpoch: epoch)
+        let res = provider.beginServeReservation()
+        let served = try provider.serveLeased(hash: imported.hash, importId: imported.importId, expectedEpoch: imported.revokeEpoch, reservationId: res)
         try provider.setAllowedPeer(nodeId: String(repeating: "cd", count: 32))
-        provider.stopActiveFetch()
+        _ = provider.stopLease(leaseGen: served.leaseGen)
         provider.revoke()
         try provider.setAllowedPeer(nodeId: nil)
         provider.setPeerCloseListener(listener: nil)
@@ -423,9 +427,12 @@ final class TransportFFITests: XCTestCase {
 
         let photo = tmp.appendingPathComponent("IMG_G2.HEIC")
         try FileManager.default.copyItem(at: try repoFile("crates/core-media/tests/fixtures/redaction/heic.original.heic"), to: photo)
-        let imported = try provider.importFile(path: photo.path)
+        let epoch = provider.currentRevokeEpoch()
+        let imported = try provider.importFile(path: photo.path, expectedEpoch: epoch)
         XCTAssertEqual(imported.hash, try blake3FileHex(path: photo.path))
-        let ticket = try provider.serve(hash: imported.hash)
+        let res = provider.beginServeReservation()
+        let served = try provider.serveLeased(hash: imported.hash, importId: imported.importId, expectedEpoch: imported.revokeEpoch, reservationId: res)
+        let ticket = served.ticket
         let leased = listing(store)
         XCTAssertTrue(leased.keys.allSatisfy { !$0.hasPrefix("..") }, "store files stay under the root")
         XCTAssertTrue(leased.values.contains(Int(imported.size)), "the blob is a data file inside \(store.path): \(leased)")
@@ -503,7 +510,7 @@ final class TransportFFITests: XCTestCase {
         print("G2 landed on desktop: \(landed ?? "-")")
 
         // ⑦ 反证：放掉 lease 的 TempTag ⇒ 下一个 GC 周期后 blob 消失。
-        provider.releaseRetention()
+        XCTAssertTrue(provider.releaseLeaseRetention(leaseGen: served.leaseGen))
         try waitFor(15, "GC reclaims the released blob") { try !provider.hasBlob(hash: imported.hash) }
         let released = listing(store)
         XCTAssertFalse(released.values.contains(Int(imported.size)), "data file gone: \(released)")
@@ -533,8 +540,11 @@ final class TransportFFITests: XCTestCase {
         let src = root.appendingPathComponent("loopback.bin")
         let bytes = xorshiftMiB(seed: 0xCAFE_BABE_1234_5678)
         try bytes.write(to: src)
-        let imported = try provider.importFile(path: src.path)
-        let ticket = try provider.serve(hash: imported.hash)
+        let epoch = provider.currentRevokeEpoch()
+        let imported = try provider.importFile(path: src.path, expectedEpoch: epoch)
+        let res = provider.beginServeReservation()
+        let served = try provider.serveLeased(hash: imported.hash, importId: imported.importId, expectedEpoch: imported.revokeEpoch, reservationId: res)
+        let ticket = served.ticket
 
         let scratch = root.appendingPathComponent("scratch")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -550,8 +560,8 @@ final class TransportFFITests: XCTestCase {
         XCTAssertEqual(try blake3FileHex(path: dest.path), imported.hash)
         XCTAssertTrue(try provider.hasBlob(hash: imported.hash))
 
-        provider.releaseRetention()
-        try provider.release(hash: imported.hash)
+        XCTAssertTrue(provider.releaseLeaseRetention(leaseGen: served.leaseGen))
+        _ = try provider.releaseImport(hash: imported.hash, importId: imported.importId)
         try waitFor(5, "loopback GC reclaims released blob") { try !provider.hasBlob(hash: imported.hash) }
     }
 }

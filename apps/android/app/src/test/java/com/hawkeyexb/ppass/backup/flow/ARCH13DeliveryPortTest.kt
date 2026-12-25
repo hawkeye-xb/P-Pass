@@ -35,22 +35,25 @@ class ARCH13DeliveryPortTest {
         var status: () -> TransferStatus = { TransferStatus.InProgress(connected = false, idleForMs = null) }
         val nativeEvents = mutableListOf<String>()
         var onRegister: () -> Unit = {}
+        private var nextGen = 0L
         val native = object : NativeIrohBlobsProvider {
             // 导入在准备阶段已完成，端口仅 serve。
-            override fun serve(hash: String): String {
+            override fun serveLeased(hash: String, importId: Long, expectedEpoch: Long, reservationId: Long): NativeServedLease {
                 onRegister()
-                return "ticket"
+                return NativeServedLease("ticket", ++nextGen)
             }
-            override fun stopActiveFetch(queueSequence: Long) {
-                nativeEvents += "stop:$queueSequence"
+            override fun stopLease(leaseGen: Long): Boolean {
+                nativeEvents += "stop_lease:$leaseGen"
+                return true
             }
-            override fun releaseRetention(hash: String) {
+            override fun releaseLeaseRetention(leaseGen: Long): Boolean {
                 nativeEvents += "release"
+                return true
             }
-            override fun revoke(hash: String) {
+            override fun revoke() {
                 nativeEvents += "revoke"
             }
-            override fun transferStatus(): TransferStatus = status()
+            override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus = status()
         }
         var offerReply = FlowStatusReply(state = "active")
         var statusReply: (Long) -> FlowStatusReply = { FlowStatusReply(state = "active") }
@@ -212,7 +215,8 @@ class ARCH13DeliveryPortTest {
         runCurrent()
         assertTrue(job.isCompleted)
         assertEquals(DeliveryOutcome.PathFailure("byte_stall"), job.await())
-        assertTrue("disconnected", h.nativeEvents.containsAll(listOf("stop:$orderId", "revoke")))
+        assertTrue("disconnected", h.nativeEvents.contains("stop_lease:1"))
+        assertFalse("pause 不得调用 revoke", h.nativeEvents.contains("revoke"))
     }
 
     // relay 限流时只要字节仍在前进就不误杀，进度正常上报。
@@ -314,7 +318,8 @@ class ARCH13DeliveryPortTest {
         job.cancel()
         runCurrent()
         assertTrue(job.isCancelled)
-        assertTrue(h.nativeEvents.containsAll(listOf("stop:$orderId", "revoke")))
+        assertTrue(h.nativeEvents.contains("stop_lease:1"))
+        assertFalse("pause 不得调用 revoke", h.nativeEvents.contains("revoke"))
         assertEquals(1, h.suspends.size)
     }
 
@@ -329,7 +334,8 @@ class ARCH13DeliveryPortTest {
         runCurrent()
         assertTrue(job.isCancelled)
         assertEquals(0, h.offers.size)
-        assertTrue(h.nativeEvents.containsAll(listOf("stop:$orderId", "revoke")))
+        assertTrue(h.nativeEvents.contains("stop_lease:1"))
+        assertFalse("pause 不得调用 revoke", h.nativeEvents.contains("revoke"))
     }
 
     @Test

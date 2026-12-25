@@ -413,8 +413,8 @@ final class AppBundleTests: XCTestCase {
         }
 
         struct NoopImporter: MediaImporter {
-            func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult { .sourceMissing }
-            func release(_ contentHash: String) {}
+            func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult { .sourceMissing }
+            func release(_ handle: ImportHandle) {}
         }
 
         struct NoopDelivery: ItemDelivery {

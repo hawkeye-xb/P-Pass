@@ -34,8 +34,15 @@ final class DisconnectProviderTests: XCTestCase {
         return url
     }
 
-    private func importFile(_ url: URL) async throws -> String {
-        try await native.run { try $0.importFile(path: url.path) }.hash
+    private func importFile(_ url: URL) async throws -> ImportHandle {
+        let epoch = native.ffi.currentRevokeEpoch()
+        let r = try await native.run { try $0.importFile(path: url.path, expectedEpoch: epoch) }
+        return ImportHandle(contentHash: r.hash, importId: r.importId, revokeEpoch: r.revokeEpoch)
+    }
+
+    private func serve(_ lease: ProviderLease) async throws -> ServedProviderLease {
+        let res = ports.beginServeReservation()
+        return try await ports.serve(lease, reservationId: res)
     }
 
     private func pull(_ ticket: String) async throws -> String {
@@ -55,24 +62,25 @@ final class DisconnectProviderTests: XCTestCase {
         var all: [String] { lock.lock(); defer { lock.unlock() }; return lines }
     }
 
-    /// 断开后：旧对端（桌面若仍持有旧 ticket）拉不到；导入被放掉（不重新导入不能供数）；active lease 清空。
+    /// 断开后：旧对端（桌面若仍持有旧 ticket）拉不到；导入被放掉（不重新导入不能供数）；旧租约快照返回 noLease。
     /// 反证：teardown 去掉 revoke → 末尾的「不重新导入不能供数」红；去掉 setAllowedPeer(nil) → 旧 ticket 仍拉得到，红。
     func testTeardownRefusesTheOldPeerAndDropsTheImports() async throws {
-        let hash = try await importFile(try makeFile("a.bin", count: 256 * 1024))
-        let lease = ProviderLease(orderId: 1, leaseToken: "lease-1", contentHash: hash)
-        let ticket = try await ports.serve(lease)
-        let baseline = try await pull(ticket)
-        XCTAssertEqual(baseline, hash, "断开之前取得到（基线）")
+        let handle = try await importFile(try makeFile("a.bin", count: 256 * 1024))
+        let lease = ProviderLease(orderId: 1, leaseToken: "lease-1", handle: handle)
+        let served = try await serve(lease)
+        let baseline = try await pull(served.ticket)
+        XCTAssertEqual(baseline, handle.contentHash, "断开之前取得到（基线）")
 
         native.teardownForDisconnect(logger: LogLines())
 
         do {
-            _ = try await pull(ticket)
+            _ = try await pull(served.ticket)
             XCTFail("断开之后旧 ticket 不应还能拉到")
         } catch {}
-        XCTAssertNil(native.takeActive(matching: lease), "断开清掉 active lease")
+        XCTAssertEqual(ports.transferStatus(for: served), .noLease, "断开清掉活跃租约")
+        XCTAssertEqual(native.ffi.totalHeldImports(), 0, "断开清掉全部导入")
         do {
-            _ = try await ports.serve(lease)
+            _ = try await serve(lease)
             XCTFail("revoke 之后不重新导入不应还能供数")
         } catch {}
     }
@@ -80,32 +88,32 @@ final class DisconnectProviderTests: XCTestCase {
     /// 重新配对（同一进程）：允许新对端 → 重新导入 → 供数 → 取原图正常。
     func testAfterTeardownAReconnectedPeerCanFetchOriginalsAgain() async throws {
         let file = try makeFile("a.bin", count: 256 * 1024)
-        let hash = try await importFile(file)
-        _ = try await ports.serve(ProviderLease(orderId: 1, leaseToken: "lease-1", contentHash: hash))
+        let handle = try await importFile(file)
+        _ = try await serve(ProviderLease(orderId: 1, leaseToken: "lease-1", handle: handle))
 
         native.teardownForDisconnect(logger: LogLines())
         // 断开期间没有允许的对端：同一个对端此刻也拉不到。
         let reimported = try await importFile(file)
-        let during = try await ports.serve(ProviderLease(orderId: 1, leaseToken: "lease-2", contentHash: reimported))
+        let during = try await serve(ProviderLease(orderId: 1, leaseToken: "lease-2", handle: reimported))
         do {
-            _ = try await pull(during)
+            _ = try await pull(during.ticket)
             XCTFail("断开期间（允许对端为空）不应有人拉得到")
         } catch {}
 
         // 重新配对：paired() 里 setAllowedPeer(新对端)。
         try native.ffi.setAllowedPeer(nodeId: try client.nodeId())
         let again = try await importFile(file)
-        let ticket = try await ports.serve(ProviderLease(orderId: 1, leaseToken: "lease-3", contentHash: again))
-        let pulled = try await pull(ticket)
-        XCTAssertEqual(pulled, hash, "重新配对后同进程取原图正常")
+        let served = try await serve(ProviderLease(orderId: 1, leaseToken: "lease-3", handle: again))
+        let pulled = try await pull(served.ticket)
+        XCTAssertEqual(pulled, handle.contentHash, "重新配对后同进程取原图正常")
     }
 
     /// 断开清单驱动：`stopFlowRuntime` 不再是空函数——走 manifest 之后 provider 已撤销，且三个运行时都被调到。
     func testTheManifestDrivesTheProviderTeardown() async throws {
-        let hash = try await importFile(try makeFile("a.bin", count: 64 * 1024))
-        let lease = ProviderLease(orderId: 1, leaseToken: "lease-1", contentHash: hash)
-        let ticket = try await ports.serve(lease)
-        _ = try await pull(ticket)
+        let handle = try await importFile(try makeFile("a.bin", count: 64 * 1024))
+        let lease = ProviderLease(orderId: 1, leaseToken: "lease-1", handle: handle)
+        let served = try await serve(lease)
+        _ = try await pull(served.ticket)
 
         var calls: [String] = []
         let logger = LogLines()
@@ -120,7 +128,7 @@ final class DisconnectProviderTests: XCTestCase {
 
         XCTAssertEqual(Set(calls), ["flow", "wakes", "media", "thumbs"])
         do {
-            _ = try await ports.serve(lease)
+            _ = try await serve(lease)
             XCTFail("断开清单执行后 provider 应已 revoke")
         } catch {}
     }

@@ -36,7 +36,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::provider::{ActiveTransferStatus, BlobsProvider, ImportFallback, ServeError};
+use crate::provider::{
+    ActiveTransferStatus, BlobsProvider, ImportError, ImportFallback, ServeError,
+};
 use crate::{IrohTransport, PeerAddr, TransportConfig, TransportError, ALPN_CTRL};
 
 /// NET-28: the Android control client gives an endpoint bind 15s before it
@@ -57,6 +59,12 @@ pub enum FfiError {
     /// Serving content that was never imported (or already released).
     #[error("not imported: {hash}")]
     NotImported { hash: String },
+    /// #2476: import or serve epoch no longer matches the provider's current revoke epoch.
+    #[error("revoked epoch: expected {expected}, current {current}")]
+    RevokedEpoch { expected: u64, current: u64 },
+    /// #2476: pre-claimed serve reservation was cancelled or superseded by a newer serve.
+    #[error("serve reservation stale: {reservation_id}")]
+    ServeReservationStale { reservation_id: u64 },
     /// Bind or call exceeded its deadline.
     #[error("timeout: {msg}")]
     Timeout { msg: String },
@@ -474,15 +482,31 @@ pub fn parse_pair_link(link: String) -> Result<ParsedPairLink, FfiError> {
 
 // ── Provider ────────────────────────────────────────
 
-/// Result of [`Provider::import_file`].
+/// Result of [`Provider::import_file`] / [`Provider::import_media`].
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct MediaImport {
     pub hash: String,
     pub size: u64,
+    pub import_id: u64,
+    pub revoke_epoch: u64,
     pub by_reference: bool,
     /// `ImportFallback::as_str()` (same vocabulary as the Android wire).
     pub fallback: Option<String>,
     pub detail: Option<String>,
+}
+
+/// #2476: ticket and monotonic generation returned by [`Provider::serve_leased`].
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct ServedLease {
+    pub ticket: String,
+    pub lease_gen: u64,
+}
+
+/// #2476: generation-checked atomic health snapshot returned by [`Provider::lease_health_snapshot`].
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct LeaseHealthSnapshot {
+    pub status: TransferStatus,
+    pub source_fault: Option<String>,
 }
 
 /// [`ActiveTransferStatus`] across the FFI boundary; durations in ms.
@@ -534,12 +558,43 @@ impl From<crate::provider::MediaImport> for MediaImport {
         MediaImport {
             hash: hex32(&import.hash),
             size: import.size,
+            import_id: import.import_id,
+            revoke_epoch: import.revoke_epoch,
             by_reference: import.by_reference,
             fallback: import
                 .fallback
                 .map(ImportFallback::as_str)
                 .map(str::to_owned),
             detail: import.detail,
+        }
+    }
+}
+
+impl From<crate::provider::ServedLease> for ServedLease {
+    fn from(served: crate::provider::ServedLease) -> Self {
+        ServedLease {
+            ticket: served.ticket,
+            lease_gen: served.lease_gen,
+        }
+    }
+}
+
+impl From<crate::provider::LeaseHealthSnapshot> for LeaseHealthSnapshot {
+    fn from(snapshot: crate::provider::LeaseHealthSnapshot) -> Self {
+        LeaseHealthSnapshot {
+            status: snapshot.status.into(),
+            source_fault: snapshot.source_fault.map(|f| f.as_str().to_owned()),
+        }
+    }
+}
+
+impl From<ImportError> for FfiError {
+    fn from(error: ImportError) -> Self {
+        match error {
+            ImportError::RevokedEpoch { expected, current } => {
+                FfiError::RevokedEpoch { expected, current }
+            }
+            ImportError::Transport(err) => err.into(),
         }
     }
 }
@@ -644,23 +699,51 @@ impl Provider {
         }
     }
 
-    /// Imports the file at [path] (copied into the provider store) and holds
-    /// it until [`Self::release`]. Returns its BLAKE3 hash.
-    pub fn import_file(&self, path: String) -> Result<MediaImport, FfiError> {
+    /// #2476: current monotonic revoke epoch (incremented on every [`Self::revoke`]).
+    pub fn current_revoke_epoch(&self) -> u64 {
+        self.inner.current_revoke_epoch()
+    }
+
+    /// #2476: pre-claim a monotonic reservation id before dispatching [`Self::serve_leased`].
+    pub fn begin_serve_reservation(&self) -> u64 {
+        self.inner.begin_serve_reservation()
+    }
+
+    /// #2476: cancel a pending serve reservation if it is still current.
+    pub fn cancel_serve_reservation(&self, reservation_id: u64) {
+        self.inner.cancel_serve_reservation(reservation_id);
+    }
+
+    /// Imports the file at [path] (copied into the provider store) fenced by
+    /// [expected_epoch] and holds it until [`Self::release_import`].
+    /// Checks [expected_epoch] BEFORE opening [path] (zero file opens on stale epoch).
+    pub fn import_file(&self, path: String, expected_epoch: u64) -> Result<MediaImport, FfiError> {
+        self.inner.check_revoke_epoch(expected_epoch)?;
         let source = File::open(PathBuf::from(&path)).map_err(|error| FfiError::Transport {
             msg: format!("open {path:?}: {error}"),
         })?;
-        Ok(self.inner.import_media(None, source)?.into())
+        Ok(self
+            .inner
+            .import_media_with_epoch(None, source, expected_epoch)?
+            .into())
     }
 
-    /// #413 / #1126 (Android): imports one original from the ContentResolver descriptor [fd],
-    /// by reference to [path] (the MediaStore `_data` path) when it is the same file, else by
-    /// copy (`path` = `nil` always copies). The descriptor is duplicated first: the caller keeps
-    /// ownership of [fd] and may close it as soon as this returns.
-    pub fn import_media(&self, path: Option<String>, fd: i32) -> Result<MediaImport, FfiError> {
+    /// #413 / #1126 / #2476 (Android & iOS Folder): imports one original from [fd],
+    /// by reference to [path] when it is the same file, else by copy.
+    /// Checks [expected_epoch] BEFORE duplicating [fd] (zero fd duplications on stale epoch).
+    pub fn import_media(
+        &self,
+        path: Option<String>,
+        fd: i32,
+        expected_epoch: u64,
+    ) -> Result<MediaImport, FfiError> {
+        self.inner.check_revoke_epoch(expected_epoch)?;
         let source = duplicate_fd(fd)?;
         let path = path.map(PathBuf::from);
-        Ok(self.inner.import_media(path.as_deref(), source)?.into())
+        Ok(self
+            .inner
+            .import_media_with_epoch(path.as_deref(), source, expected_epoch)?
+            .into())
     }
 
     /// #1126: register (or clear with `nil`) the [`PeerCloseListener`] for this provider's
@@ -676,45 +759,69 @@ impl Provider {
         }));
     }
 
-    /// Serves a held import as the current lease; returns its ticket.
-    pub fn serve(&self, hash: String) -> Result<String, FfiError> {
+    /// #2476: serves an exact held `(hash, import_id)` fenced by `expected_epoch`
+    /// and a pre-claimed `reservation_id`; returns ticket + monotonic `lease_gen`.
+    pub fn serve_leased(
+        &self,
+        hash: String,
+        import_id: u64,
+        expected_epoch: u64,
+        reservation_id: u64,
+    ) -> Result<ServedLease, FfiError> {
         let content_hash = parse_hash(&hash)?;
-        self.inner.serve(content_hash).map_err(|error| match error {
-            ServeError::Source(fault) => FfiError::SourceFault {
-                fault: fault.as_str().to_owned(),
-            },
-            ServeError::NotImported(hash) => FfiError::NotImported { hash },
-            ServeError::Transport(error) => error.into(),
-        })
+        self.inner
+            .serve_leased(content_hash, import_id, expected_epoch, reservation_id)
+            .map(Into::into)
+            .map_err(|error| match error {
+                ServeError::Source(fault) => FfiError::SourceFault {
+                    fault: fault.as_str().to_owned(),
+                },
+                ServeError::NotImported(hash) => FfiError::NotImported { hash },
+                ServeError::RevokedEpoch { expected, current } => {
+                    FfiError::RevokedEpoch { expected, current }
+                }
+                ServeError::ReservationStale { reservation_id } => {
+                    FfiError::ServeReservationStale { reservation_id }
+                }
+                ServeError::Transport(error) => error.into(),
+            })
     }
 
-    /// Drops the hold on an imported content. Idempotent.
-    pub fn release(&self, hash: String) -> Result<(), FfiError> {
-        self.inner.release(parse_hash(&hash)?);
-        Ok(())
+    /// #2476: drops only the exact `(hash, import_id)` hold. Idempotent.
+    pub fn release_import(&self, hash: String, import_id: u64) -> Result<bool, FfiError> {
+        Ok(self.inner.release_import(parse_hash(&hash)?, import_id))
     }
 
-    pub fn stop_active_fetch(&self) {
-        self.inner.stop_active_fetch();
+    /// #2476: stops only the lease matching [lease_gen] without touching `imports`.
+    pub fn stop_lease(&self, lease_gen: u64) -> bool {
+        self.inner.stop_lease(lease_gen)
     }
 
-    /// BLOB-03: let the served blob go to the next GC pass, endpoint kept.
-    pub fn release_retention(&self) {
-        self.inner.release_retention();
+    /// #2476: releases provider retention for the exact [lease_gen] without
+    /// stopping the handler or discarding the endpoint.
+    pub fn release_lease_retention(&self, lease_gen: u64) -> bool {
+        self.inner.release_lease_retention(lease_gen)
     }
 
+    /// #2476: generation-checked atomic health snapshot (`status` + `source_fault`).
+    pub fn lease_health_snapshot(&self, lease_gen: u64) -> LeaseHealthSnapshot {
+        self.inner.lease_health_snapshot(lease_gen).into()
+    }
+
+    /// #2476: read-only hold count for [hash] (used for deterministic leak verification).
+    pub fn held_import_count(&self, hash: String) -> Result<u64, FfiError> {
+        Ok(self.inner.held_count(parse_hash(&hash)?) as u64)
+    }
+
+    /// #2476: read-only total hold count across all hashes.
+    pub fn total_held_imports(&self) -> u64 {
+        self.inner.total_held_count() as u64
+    }
+
+    /// Explicit disconnect / unpair only: increments `revoke_epoch` and `lease_gen`,
+    /// cancels any pending reservation, stops active transfers, and drops all held imports.
     pub fn revoke(&self) {
         self.inner.revoke();
-    }
-
-    pub fn transfer_status(&self) -> TransferStatus {
-        self.inner.transfer_status().into()
-    }
-
-    /// `"missing"` / `"changed"` when the lease's referenced original no
-    /// longer matches; `nil` otherwise.
-    pub fn source_fault(&self) -> Option<String> {
-        self.inner.source_fault().map(|f| f.as_str().to_owned())
     }
 
     /// #417: forward a network-change notification to the endpoint.
@@ -1555,9 +1662,10 @@ mod tests {
         let src = dir.path().join("IMG_1126.jpg");
         std::fs::write(&src, b"an original behind a content descriptor").unwrap();
         let provider = Provider::new(dir.path().join("p").display().to_string()).unwrap();
+        let epoch = provider.current_revoke_epoch();
         let file = std::fs::File::open(&src).unwrap();
         let fd = file.as_raw_fd();
-        let import = provider.import_media(None, fd).unwrap();
+        let import = provider.import_media(None, fd, epoch).unwrap();
         assert_eq!(
             import.hash,
             hex32(blake3::hash(b"an original behind a content descriptor").as_bytes())
@@ -1571,9 +1679,56 @@ mod tests {
         );
         drop(file);
         assert!(
-            provider.import_media(None, -1).is_err(),
+            provider.import_media(None, -1, epoch).is_err(),
             "a bad descriptor is an error"
         );
+        provider.shutdown();
+    }
+
+    /// TC-CORE-008 / TC-CORE-009: FFI entry gate MUST reject a stale `expected_epoch`
+    /// BEFORE `File::open` (`import_file`) and BEFORE `libc::dup` (`import_media`).
+    /// Passing a non-existent path and invalid fd (-1) proves zero open/dup happened:
+    /// if open/dup ran first, `FfiError::Transport` would be returned instead of `RevokedEpoch`.
+    #[test]
+    fn tc_core_009_ffi_import_rejects_stale_epoch_before_open_or_dup() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Provider::new_loopback(dir.path().join("p").display().to_string()).unwrap();
+        let stale_epoch = provider.current_revoke_epoch();
+        provider.revoke();
+        let current_epoch = provider.current_revoke_epoch();
+        assert_eq!(current_epoch, stale_epoch + 1);
+
+        let file_err = provider
+            .import_file(
+                "/nonexistent/must-not-be-opened.jpg".to_owned(),
+                stale_epoch,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                file_err,
+                FfiError::RevokedEpoch { expected, current }
+                    if expected == stale_epoch && current == current_epoch
+            ),
+            "import_file must reject stale epoch BEFORE File::open, got {file_err:?}"
+        );
+
+        let fd_err = provider
+            .import_media(
+                Some("/nonexistent/also-must-not-open.jpg".to_owned()),
+                -1,
+                stale_epoch,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                fd_err,
+                FfiError::RevokedEpoch { expected, current }
+                    if expected == stale_epoch && current == current_epoch
+            ),
+            "import_media must reject stale epoch BEFORE duplicate_fd, got {fd_err:?}"
+        );
+        assert_eq!(provider.total_held_imports(), 0);
         provider.shutdown();
     }
     use crate::Transport;
@@ -2581,8 +2736,20 @@ mod tests {
         std::fs::write(&src, payload).unwrap();
         let expected_hash = *blake3::hash(payload).as_bytes();
 
-        let imported = provider.import_file(src.display().to_string()).unwrap();
-        let ticket = provider.serve(imported.hash.clone()).unwrap();
+        let epoch = provider.current_revoke_epoch();
+        let imported = provider
+            .import_file(src.display().to_string(), epoch)
+            .unwrap();
+        let reservation_id = provider.begin_serve_reservation();
+        let served = provider
+            .serve_leased(
+                imported.hash.clone(),
+                imported.import_id,
+                imported.revoke_epoch,
+                reservation_id,
+            )
+            .unwrap();
+        let ticket = served.ticket;
 
         let parsed: iroh_blobs::ticket::BlobTicket = ticket.parse().unwrap();
         let (addr, parsed_hash, _) = parsed.into_parts();
@@ -2641,8 +2808,20 @@ mod tests {
         std::fs::write(&src, payload).unwrap();
         let expected_hash = *blake3::hash(payload).as_bytes();
 
-        let imported = provider.import_file(src.display().to_string()).unwrap();
-        let ticket = provider.serve(imported.hash.clone()).unwrap();
+        let epoch = provider.current_revoke_epoch();
+        let imported = provider
+            .import_file(src.display().to_string(), epoch)
+            .unwrap();
+        let reservation_id = provider.begin_serve_reservation();
+        let served = provider
+            .serve_leased(
+                imported.hash.clone(),
+                imported.import_id,
+                imported.revoke_epoch,
+                reservation_id,
+            )
+            .unwrap();
+        let ticket = served.ticket;
 
         let pull_dir = dir.path().join("pull-gc");
         std::fs::create_dir_all(&pull_dir).unwrap();
@@ -2651,8 +2830,10 @@ mod tests {
         assert_eq!(std::fs::read(pull_dir.join("pulled.bin")).unwrap(), payload);
 
         assert!(provider.has_blob(imported.hash.clone()).unwrap());
-        provider.release_retention();
-        provider.release(imported.hash.clone()).unwrap();
+        assert!(provider.release_lease_retention(served.lease_gen));
+        provider
+            .release_import(imported.hash.clone(), imported.import_id)
+            .unwrap();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while provider.has_blob(imported.hash.clone()).unwrap() {

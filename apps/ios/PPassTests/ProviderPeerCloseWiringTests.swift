@@ -80,8 +80,11 @@ final class ProviderPeerCloseWiringTests: XCTestCase {
         try native.ffi.setAllowedPeer(nodeId: try client.nodeId())
         let file = dir.appendingPathComponent("a.bin")
         try Data((0..<(64 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) }).write(to: file)
-        let imported = try await native.run { try $0.importFile(path: file.path) }
-        let ticket = try native.ffi.serve(hash: imported.hash)
+        let epoch = native.ffi.currentRevokeEpoch()
+        let imported = try await native.run { try $0.importFile(path: file.path, expectedEpoch: epoch) }
+        let res = native.ffi.beginServeReservation()
+        let served = try native.ffi.serveLeased(hash: imported.hash, importId: imported.importId, expectedEpoch: imported.revokeEpoch, reservationId: res)
+        let ticket = served.ticket
         let scratch = dir.appendingPathComponent("scratch").path
         try FileManager.default.createDirectory(atPath: scratch, withIntermediateDirectories: true)
         let dest = dir.appendingPathComponent("pulled").path
@@ -91,7 +94,7 @@ final class ProviderPeerCloseWiringTests: XCTestCase {
         XCTAssertEqual(pulled, imported.hash)
 
         native.teardownForDisconnect(logger: NoopLogger())
-        native.ffi.stopActiveFetch()
+        _ = native.ffi.stopLease(leaseGen: served.leaseGen)
         native.ffi.revoke()
         try await Task.sleep(nanoseconds: 800_000_000)
         XCTAssertEqual(counter.all, [], "本地 revoke / 断开不触发关闭监听")

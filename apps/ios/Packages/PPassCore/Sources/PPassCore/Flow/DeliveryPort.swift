@@ -6,25 +6,48 @@ import Foundation
 public struct ProviderLease: Equatable, Sendable {
     public let orderId: Int64
     public let leaseToken: String
-    public let contentHash: String
+    public let handle: ImportHandle
 
-    public init(orderId: Int64, leaseToken: String, contentHash: String) {
+    public var contentHash: String { handle.contentHash }
+
+    public init(orderId: Int64, leaseToken: String, handle: ImportHandle) {
         self.orderId = orderId
         self.leaseToken = leaseToken
-        self.contentHash = contentHash
+        self.handle = handle
+    }
+
+    public init(orderId: Int64, leaseToken: String, contentHash: String) {
+        self.init(orderId: orderId, leaseToken: leaseToken, handle: ImportHandle(contentHash: contentHash))
+    }
+}
+
+/// #2476：原生 `serve_leased` 发布的单次供数尝试租约，携带精确 `leaseGen` 供暂停、释放保留与健康快照核验。
+public struct ServedProviderLease: Equatable, Sendable {
+    public let lease: ProviderLease
+    public let ticket: String
+    public let leaseGen: UInt64
+
+    public init(lease: ProviderLease, ticket: String, leaseGen: UInt64) {
+        self.lease = lease
+        self.ticket = ticket
+        self.leaseGen = leaseGen
     }
 }
 
 /// 原生 iroh-blobs provider 接口。
 public protocol BlobProvider: Sendable {
-    /// 让已导入的内容成为当前 lease 并返回 ticket。原图已删 / 已变、端点没上线时抛 [ProviderFailure]。
-    func serve(_ lease: ProviderLease) async throws -> String
-    /// 当前 lease 的本地传输状态（读本地字段，不走网络）。
-    func transferStatus() -> TransferStatus
-    /// 停掉这个 lease 的原生传输（不丢 provider 里的内容）。
-    func pause(_ lease: ProviderLease)
-    /// 已确认：放掉供数占用与导入。不许抛。
-    func releaseRetention(_ lease: ProviderLease)
+    /// 认领本次 `serve`、派发至异步任务/FFI 之前预领原生单调预约编号。
+    func beginServeReservation() -> UInt64
+    /// 取消尚未生效的供数预约（仅当该预约仍为当前有效时清零）。
+    func cancelServeReservation(_ reservationId: UInt64)
+    /// 以预领预约让已导入句柄成为当前 lease 并返回含精确 `leaseGen` 的租约。
+    func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease
+    /// 指定代次租约的本地传输状态（读本地字段，不走网络；代次失配或已清槽返 `.noLease`）。
+    func transferStatus(for served: ServedProviderLease) -> TransferStatus
+    /// 按精确代次停掉本次供数尝试的原生传输（绝不调用 `revoke`，保留同轮导入内容）。
+    func pause(_ served: ServedProviderLease)
+    /// 已确认：按精确代次放掉供数占用与对应单次导入引用。不许抛。
+    func releaseRetention(_ served: ServedProviderLease)
 }
 
 /// 一轮的推送订阅（`timeline.subscribe` 上的 `flow.delivered` / `flow.failed`）。
@@ -314,27 +337,40 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
     private func deliverIn(_ r: Round, _ request: DeliveryRequest, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
         guard let pairingId = currentPairingId() else { return .pairingLost }
         if pairingId != request.pairingId { return .pathFailure("pairing_changed") }
-        let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, contentHash: request.contentHash)
-        let ticket: String
+        let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, handle: request.importHandle)
+        let reservationId = provider.beginServeReservation()
+        let served: ServedProviderLease
         do {
-            ticket = try await provider.serve(lease)
+            try Task.checkCancellation()
+            served = try await withTaskCancellationHandler {
+                try await provider.serve(lease, reservationId: reservationId)
+            } onCancel: { [provider] in
+                provider.cancelServeReservation(reservationId)
+            }
         } catch is CancellationError {
+            provider.cancelServeReservation(reservationId)
             throw CancellationError()
         } catch {
+            provider.cancelServeReservation(reservationId)
             if Task.isCancelled { throw CancellationError() }
+            if currentPairingId() != request.pairingId { return .pathFailure("pairing_changed") }
             let outcome = classifyProviderFailure(error)
             log("order \(request.orderId): provider serve failed -> \(outcome) (\(error))")
             return outcome
         }
-        // 供数可能阻塞很久：返回之后、offer 之前再看一眼是不是已经被暂停 / 取消了。
+        // 供数可能阻塞很久：返回之后、offer 之前再看一眼是不是已经被暂停 / 取消或配对已变更。
         if Task.isCancelled {
-            provider.pause(lease)
+            provider.pause(served)
             throw CancellationError()
+        }
+        if currentPairingId() != request.pairingId {
+            provider.pause(served)
+            return .pathFailure("pairing_changed")
         }
         let details = request.details
         let fetch = FlowFetchRequest(
             queueSequence: UInt64(request.orderId), pairingId: request.pairingId, leaseToken: request.leaseToken,
-            contentHash: request.contentHash, fileName: details.fileName, mediaType: details.mimeType, provider: ticket,
+            contentHash: request.contentHash, fileName: details.fileName, mediaType: details.mimeType, provider: served.ticket,
             captureAtMs: details.captureAtMs, sizeBytes: max(0, details.sizeBytes), source: request.source
         )
         let tuple = FlowTupleRef(queueSequence: fetch.queueSequence, pairingId: fetch.pairingId, leaseToken: fetch.leaseToken)
@@ -354,22 +390,22 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             switch try flowStatusPollOutcome(offerReply) {
             case let .completed(receipt):
                 log("Flow resolved by=offer_reply seq=\(fetch.queueSequence)")
-                return try accept(receipt, fetch, lease)
+                return try accept(receipt, fetch, served)
             case .cancelled:
-                provider.pause(lease)
+                provider.pause(served)
                 return .pathFailure("offer_cancelled")
             case .keepPolling:
                 break
             }
-            return try await waitForCompletion(r, fetch, tuple, lease, request.pairingId, onProgress)
+            return try await waitForCompletion(r, fetch, tuple, served, request.pairingId, onProgress)
         } catch {
             if error is CancellationError || Task.isCancelled {
                 // 暂停 / 执行时间被收回 / 断网：停掉原生传输，再同步、有界地告诉桌面「先停，别丢」（flow.suspend）。
-                provider.pause(lease)
+                provider.pause(served)
                 await boundedControlCall("flow.suspend", fetch.queueSequence) { [desktop] in try await desktop.suspendFetch(tuple) }
                 throw CancellationError()
             }
-            provider.pause(lease)
+            provider.pause(served)
             if currentPairingId() != request.pairingId { return .pathFailure("pairing_changed") }
             pairingLoss.record(pairingId: request.pairingId, failure: error)
             let outcome = classifyDeliveryFailure(error)
@@ -400,7 +436,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         }
     }
 
-    private func waitForCompletion(_ r: Round, _ fetch: FlowFetchRequest, _ tuple: FlowTupleRef, _ lease: ProviderLease, _ pairingId: String, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
+    private func waitForCompletion(_ r: Round, _ fetch: FlowFetchRequest, _ tuple: FlowTupleRef, _ served: ServedProviderLease, _ pairingId: String, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
         // 优先级：推送 → 本地 iroh-blobs 信号 → 有界 status() 兜底。
         let seq = fetch.queueSequence
         var pollIndex = 0
@@ -411,7 +447,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         while true {
             try Task.checkCancellation()
             if currentPairingId() != pairingId {
-                provider.pause(lease)
+                provider.pause(served)
                 return .pathFailure("pairing_changed")
             }
             // 按 tuple 过滤：不是这一张的推送直接丢（整轮共用一条订阅）。
@@ -419,7 +455,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             while pushed == nil, let (kind, data) = r.popEvent() {
                 pushed = parseFlowPushOutcome(kind: kind, data: data, tuple: tuple)
             }
-            let local = provider.transferStatus()
+            let local = provider.transferStatus(for: served)
             // 引用的原图在供数期间被删/改时桌面只会报 fetch_failed，故先检查本地状态（已有完整回执除外）。
             var fault: SourceFault?
             switch local {
@@ -429,7 +465,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             }
             if let fault, !{ if case .delivered? = pushed { return true }; return false }() {
                 log("order \(seq): source \(fault.rawValue) while serving; abandoning as source missing")
-                provider.pause(lease)
+                provider.pause(served)
                 return .sourceMissing
             }
             // 本地传输中止（不是源文件的问题）或推送订阅断了且重建失败：立即、短超时问一次桌面；问不到就判路径失败。
@@ -440,13 +476,13 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 r.subscriptionLost = false
                 guard let reply = try await quickStatus(tuple) else {
                     log("order \(seq): \(suspect) and the desktop did not answer flow.status within \(timings.stallStatusTimeoutMs)ms; path failure")
-                    provider.pause(lease)
+                    provider.pause(served)
                     return .pathFailure("desktop_unreachable:\(suspect)")
                 }
                 switch try flowStatusPollOutcome(reply) {
-                case let .completed(receipt): return try accept(receipt, fetch, lease)
+                case let .completed(receipt): return try accept(receipt, fetch, served)
                 case .cancelled:
-                    provider.pause(lease)
+                    provider.pause(served)
                     return .pathFailure("cancelled")
                 case .keepPolling:
                     log("order \(seq): \(suspect) but the desktop still reports \(reply.state); waiting")
@@ -467,22 +503,22 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 switch outcome {
                 case let .completed(receipt):
                     log("Flow resolved by=push seq=\(seq)")
-                    return try accept(receipt, fetch, lease)
+                    return try accept(receipt, fetch, served)
                 case .cancelled:
-                    provider.pause(lease)
+                    provider.pause(served)
                     return .pathFailure("cancelled")
                 case .keepPolling:
                     continue
                 }
             case let .failed(reason):
-                provider.pause(lease)
+                provider.pause(served)
                 let outcome = classifyPushedFailure(reason)
                 if outcome == .pairingLost { pairingLoss.markLost(pairingId: pairingId) }
                 return outcome
             case .stalled:
                 // 连接仍在但长期无新文件字节 → 主动断开，路径失败。
                 log("order \(seq): no new file bytes for \(timings.byteStallThresholdMs)ms; disconnecting")
-                provider.pause(lease)
+                provider.pause(served)
                 return .pathFailure("byte_stall")
             case .keepWaitingForPush:
                 try await sleep(timings.localStatusRecheckMs)
@@ -506,9 +542,9 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 switch try flowStatusPollOutcome(reply) {
                 case let .completed(receipt):
                     log("Flow resolved by=status seq=\(seq)")
-                    return try accept(receipt, fetch, lease)
+                    return try accept(receipt, fetch, served)
                 case .cancelled:
-                    provider.pause(lease)
+                    provider.pause(served)
                     return .pathFailure("cancelled")
                 case .keepPolling:
                     // C-11：桌面回 active 就继续等，不判失败（字节停滞由 stalled 兜底）。
@@ -523,10 +559,10 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         Int64(Double(nextStatusPollDelayMs(index)) * timings.statusPollDelayScale)
     }
 
-    private func accept(_ receipt: FlowCompletionReceipt, _ fetch: FlowFetchRequest, _ lease: ProviderLease) throws -> DeliveryOutcome {
+    private func accept(_ receipt: FlowCompletionReceipt, _ fetch: FlowFetchRequest, _ served: ServedProviderLease) throws -> DeliveryOutcome {
         let completed = try relayFlowCompletion(receipt, fetch)
-        // BLOB-03：只在核对通过之后放掉供数占用。
-        provider.releaseRetention(lease)
+        // BLOB-03：只在核对通过之后按代次放掉供数占用。
+        provider.releaseRetention(served)
         return .confirmed(completed)
     }
 

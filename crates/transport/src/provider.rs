@@ -74,12 +74,11 @@ pub struct BlobsProvider {
     /// replaced early. `>= online_timeout` disables the early replacement and
     /// restores the pre-#1180 single-deadline path.
     online_probe_timeout: Duration,
-    dispatch: Arc<Mutex<Option<StopAwareBlobsProtocol>>>,
-    active: Mutex<Option<ActiveProvider>>,
-    /// #413 §3: contents imported by [`Self::import_media`] and not yet
-    /// released. The TempTag in each entry is the only thing keeping that
-    /// content alive from import through serve until [`Self::release`].
-    imports: Mutex<HashMap<Hash, HeldImport>>,
+    lease_slot: Arc<Mutex<LeaseSlot>>,
+    /// #413 §3 / #2476: contents imported by [`Self::import_media_with_epoch`]
+    /// and not yet released, indexed by `(Hash, import_id)` and guarded by
+    /// `revoke_epoch`.
+    imports: Mutex<ImportsTable>,
     /// What this process knows about where each hash's data lives in the
     /// store — see [`StoredAs`] for why this exists.
     stored: Mutex<HashMap<Hash, StoredAs>>,
@@ -95,6 +94,120 @@ pub struct BlobsProvider {
     /// #584: retire tasks that have not finished shutting the old endpoint
     /// down — a park only counts as settled once this drains back to zero.
     retire_pending: Arc<AtomicU64>,
+    /// Deterministic seams for E2 concurrency/lifecycle tests (default: all None).
+    test_hooks: ProviderTestHooks,
+}
+
+#[derive(Default)]
+struct ProviderTestHooks {
+    after_online: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    import_before_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    health_snapshot_before_recheck: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl ProviderTestHooks {
+    fn after_online(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.after_online
+            .lock()
+            .expect("after_online hook lock")
+            .clone()
+    }
+
+    fn import_before_commit(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.import_before_commit
+            .lock()
+            .expect("import_before_commit hook lock")
+            .clone()
+    }
+
+    fn health_snapshot_before_recheck(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.health_snapshot_before_recheck
+            .lock()
+            .expect("health_snapshot_before_recheck hook lock")
+            .clone()
+    }
+}
+
+/// #2476: per-import handle table keyed by `(Hash, import_id)` and fenced by `revoke_epoch`.
+#[derive(Default)]
+struct ImportsTable {
+    revoke_epoch: u64,
+    next_import_id: u64,
+    entries: HashMap<Hash, Vec<(u64, HeldImport)>>,
+}
+
+impl ImportsTable {
+    fn allocate_id(&mut self) -> u64 {
+        self.next_import_id = self.next_import_id.wrapping_add(1).max(1);
+        self.next_import_id
+    }
+
+    fn find(&self, hash: Hash, import_id: u64) -> Option<&HeldImport> {
+        self.entries
+            .get(&hash)?
+            .iter()
+            .find(|(id, _)| *id == import_id)
+            .map(|(_, held)| held)
+    }
+
+    fn latest_id(&self, hash: Hash) -> Option<u64> {
+        self.entries.get(&hash)?.last().map(|(id, _)| *id)
+    }
+
+    fn insert(&mut self, hash: Hash, import_id: u64, held: HeldImport) {
+        self.entries
+            .entry(hash)
+            .or_default()
+            .push((import_id, held));
+    }
+
+    fn remove_one(&mut self, hash: Hash, import_id: u64) -> Option<HeldImport> {
+        let bucket = self.entries.get_mut(&hash)?;
+        let pos = bucket.iter().position(|(id, _)| *id == import_id)?;
+        let (_, held) = bucket.swap_remove(pos);
+        if bucket.is_empty() {
+            self.entries.remove(&hash);
+        }
+        Some(held)
+    }
+
+    fn remove_all_for_hash(&mut self, hash: Hash) -> Vec<(u64, HeldImport)> {
+        self.entries.remove(&hash).unwrap_or_default()
+    }
+
+    fn held_count(&self, hash: Hash) -> usize {
+        self.entries.get(&hash).map_or(0, Vec::len)
+    }
+
+    fn total_held_count(&self) -> usize {
+        self.entries.values().map(Vec::len).sum()
+    }
+}
+
+/// #2476: unified dispatch + active lease slot fenced by monotonic `lease_gen`
+/// and `current_reservation`. Always acquired after `imports` (lock order:
+/// `import_lock -> stored -> imports -> lease_slot`), never held across `.await`,
+/// I/O, `handler.status()`, connection close, or `HeldImport`/`TempTag` drop.
+#[derive(Default)]
+struct LeaseSlot {
+    lease_gen: u64,
+    next_reservation_id: u64,
+    current_reservation: Option<u64>,
+    active: Option<ActiveProvider>,
+}
+
+/// Ticket and monotonic generation returned by [`BlobsProvider::serve_leased`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedLease {
+    pub ticket: String,
+    pub lease_gen: u64,
+}
+
+/// Atomic lease health snapshot returned by [`BlobsProvider::lease_health_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseHealthSnapshot {
+    pub status: ActiveTransferStatus,
+    pub source_fault: Option<SourceFault>,
 }
 
 /// #547: shared by every endpoint generation's dispatch (NET-29 replacement
@@ -228,7 +341,7 @@ impl Drop for EndpointConnectionGuard<'_> {
 impl ProviderEndpoint {
     async fn bind(
         config: TransportConfig,
-        dispatch: &Arc<Mutex<Option<StopAwareBlobsProtocol>>>,
+        lease_slot: &Arc<Mutex<LeaseSlot>>,
         allowed_peer: &AllowedPeer,
         close_hook: &CloseHook,
     ) -> Result<Self> {
@@ -239,7 +352,7 @@ impl ProviderEndpoint {
             .accept(
                 ALPN_BLOBS.as_bytes(),
                 ActiveBlobsDispatch {
-                    handler: Arc::clone(dispatch),
+                    lease_slot: Arc::clone(lease_slot),
                     retired: Arc::clone(&retired),
                     allowed_peer: Arc::clone(allowed_peer),
                     close_hook: close_hook.clone(),
@@ -304,24 +417,27 @@ struct ActiveProvider {
     handler: StopAwareBlobsProtocol,
     /// Legacy `register_*` path: the tag of the blob served by this lease.
     retained: Option<TempTag>,
-    /// #413: the imported hash this lease serves (its tag lives in
-    /// `BlobsProvider::imports`).
-    served: Option<Hash>,
+    /// #413 / #2476: the exact `(hash, import_id)` this lease serves (its tag
+    /// lives in `BlobsProvider::imports`).
+    served: Option<(Hash, u64)>,
 }
 
 impl ActiveProvider {
-    fn revoke(self) {
-        self.handler.stop_active_fetch();
-        // `retained` drops here, releasing its temp tag so the served blob
-        // becomes eligible for the store's periodic GC.
+    /// Closes active connections and drops retained tags outside `lease_slot`.
+    /// Callers must call `handler.disable_accepting()` while still holding
+    /// `lease_slot` before dropping the lock.
+    fn close_and_drop(self) {
+        self.handler.disable_accepting();
+        self.handler.close_active_connections();
+        // `retained` drops here outside `lease_slot`.
     }
 }
 
 /// The endpoint's router is permanent, while each Flow item swaps the backing
-/// handler only after the prior lease has been explicitly revoked.
-#[derive(Clone, Debug)]
+/// handler atomically under `lease_slot`.
+#[derive(Clone)]
 struct ActiveBlobsDispatch {
-    handler: Arc<Mutex<Option<StopAwareBlobsProtocol>>>,
+    lease_slot: Arc<Mutex<LeaseSlot>>,
     /// See [`ProviderEndpoint::retired`].
     retired: Arc<AtomicBool>,
     /// #547: see [`BlobsProvider::allowed_peer`].
@@ -330,6 +446,14 @@ struct ActiveBlobsDispatch {
     close_hook: CloseHook,
     /// #729: see [`ProviderEndpoint::connections`] (the same table).
     connections: Arc<EndpointConnections>,
+}
+
+impl std::fmt::Debug for ActiveBlobsDispatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveBlobsDispatch")
+            .field("retired", &self.retired)
+            .finish()
+    }
 }
 
 impl ProtocolHandler for ActiveBlobsDispatch {
@@ -367,10 +491,12 @@ impl ProtocolHandler for ActiveBlobsDispatch {
             return Ok(());
         }
         let handler = self
-            .handler
+            .lease_slot
             .lock()
-            .expect("Android provider dispatch lock")
-            .clone();
+            .expect("provider lease slot lock")
+            .active
+            .as_ref()
+            .map(|active| active.handler.clone());
         let result = match handler {
             Some(handler) => handler.accept(connection.clone()).await,
             None => {
@@ -401,10 +527,12 @@ impl ProtocolHandler for ActiveBlobsDispatch {
             return;
         }
         let handler = self
-            .handler
+            .lease_slot
             .lock()
-            .expect("Android provider dispatch lock")
-            .clone();
+            .expect("provider lease slot lock")
+            .active
+            .as_ref()
+            .map(|active| active.handler.clone());
         if let Some(handler) = handler {
             handler.shutdown().await;
         }
@@ -465,10 +593,8 @@ impl TransferActivity {
         }
     }
 
-    /// #417: a new registration on the same (kept-alive) handler starts a new
-    /// lease. Without this, item N+1 would inherit item N's `completed_hash`
-    /// (status stuck at `Completed{previous}`) and its final `bytes_sent`
-    /// (a false byte stall until the new file passes the old offset).
+    /// Legacy `register_*` helper only; `serve_leased` always constructs a fresh
+    /// `StopAwareBlobsProtocol` with an isolated `TransferActivity`.
     fn reset(&self) {
         *self.0.lock().expect("transfer activity lock") = ActivityState::default();
     }
@@ -571,8 +697,15 @@ impl StopAwareBlobsProtocol {
         }
     }
 
-    fn stop_active_fetch(&self) {
+    /// Synchronously flips `accepting` to `false` without taking any lock.
+    /// Safe to invoke inside `lease_slot` so an already-cloned handler refuses
+    /// new incoming connections immediately upon slot switch or pause.
+    fn disable_accepting(&self) {
         self.accepting.store(false, Ordering::SeqCst);
+    }
+
+    /// Closes every currently tracked connection outside `lease_slot`.
+    fn close_active_connections(&self) {
         let connections = {
             let mut active = self
                 .active
@@ -583,6 +716,11 @@ impl StopAwareBlobsProtocol {
         for (_, connection) in connections {
             connection.close(0u32.into(), b"provider revoked");
         }
+    }
+
+    fn stop_active_fetch(&self) {
+        self.disable_accepting();
+        self.close_active_connections();
     }
 
     /// #547: close every live connection whose peer is not `allowed` (the
@@ -706,7 +844,12 @@ impl ProtocolHandler for StopAwareBlobsProtocol {
             .expect("active provider connections lock")
             .insert(id, connection.clone());
         if !self.accepting.load(Ordering::SeqCst) {
+            self.active
+                .lock()
+                .expect("active provider connections lock")
+                .remove(&id);
             connection.close(0u32.into(), b"provider revoked");
+            return Ok(());
         }
         let result = self.inner.accept(connection).await;
         self.active
@@ -839,7 +982,7 @@ impl BlobsProvider {
         // and the adoption plan relies on that: multi-instance protection stays
         // with the store, not with a new registry here.
         retire_provider_store(&root)?;
-        let dispatch: Arc<Mutex<Option<StopAwareBlobsProtocol>>> = Arc::default();
+        let lease_slot: Arc<Mutex<LeaseSlot>> = Arc::default();
         let allowed_peer: AllowedPeer = Arc::default();
         let store = runtime.block_on(async {
             let mut options = Options::new(&root);
@@ -889,14 +1032,14 @@ impl BlobsProvider {
             generation: AtomicU64::new(0),
             online_timeout,
             online_probe_timeout,
-            dispatch,
-            active: Mutex::default(),
+            lease_slot,
             imports: Mutex::default(),
             stored: Mutex::default(),
             import_lock: Mutex::default(),
             allowed_peer,
             close_hook: CloseHook::default(),
             retire_pending: Arc::default(),
+            test_hooks: ProviderTestHooks::default(),
         })
     }
 
@@ -908,8 +1051,15 @@ impl BlobsProvider {
             .allowed_peer
             .lock()
             .expect("Android provider allowed peer lock") = peer;
-        if let Some(active) = self.active.lock().expect("active provider lock").as_ref() {
-            active.handler.close_foreign(peer);
+        let handler = self
+            .lease_slot
+            .lock()
+            .expect("provider lease slot lock")
+            .active
+            .as_ref()
+            .map(|active| active.handler.clone());
+        if let Some(handler) = handler {
+            handler.close_foreign(peer);
         }
     }
 
@@ -935,68 +1085,215 @@ impl BlobsProvider {
             .block_on(self.register_file_async(declared_hash, source))
     }
 
+    /// #2476: current monotonic revoke epoch (incremented by [`Self::revoke`]).
+    pub fn current_revoke_epoch(&self) -> u64 {
+        self.imports.lock().expect("held imports lock").revoke_epoch
+    }
+
+    /// #2476: check whether [expected_epoch] still matches the current revoke
+    /// epoch before doing any FFI-boundary file open or fd duplication.
+    pub fn check_revoke_epoch(&self, expected_epoch: u64) -> std::result::Result<(), ImportError> {
+        let current = self.current_revoke_epoch();
+        if current != expected_epoch {
+            return Err(ImportError::RevokedEpoch {
+                expected: expected_epoch,
+                current,
+            });
+        }
+        Ok(())
+    }
+
+    /// #2476: pre-claim a monotonic reservation id before dispatching a
+    /// `serve_leased` call. Any newer reservation or `revoke()` supersedes
+    /// earlier pending reservations automatically.
+    pub fn begin_serve_reservation(&self) -> u64 {
+        let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+        slot.next_reservation_id = slot.next_reservation_id.wrapping_add(1).max(1);
+        let id = slot.next_reservation_id;
+        slot.current_reservation = Some(id);
+        id
+    }
+
+    /// #2476: cancel a pending serve reservation if it is still the current one.
+    pub fn cancel_serve_reservation(&self, reservation_id: u64) {
+        let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+        if slot.current_reservation == Some(reservation_id) {
+            slot.current_reservation = None;
+        }
+    }
+
+    /// Legacy test helper: disables accepting and closes connections on the
+    /// currently installed handler without revoking imports.
     pub fn stop_active_fetch(&self) {
-        if let Some(active) = self.active.lock().expect("active provider lock").as_ref() {
-            active.handler.stop_active_fetch();
-        }
-    }
-
-    /// Stops the active fetch without discarding the provider endpoint. A later
-    /// registration creates a fresh handler on the same endpoint and preserves
-    /// receiver-side partials.
-    ///
-    /// #413: also drops every held import (pause / unpair end the round; the
-    /// next round re-imports before serving).
-    pub fn revoke(&self) {
-        let active = self.active.lock().expect("active provider lock").take();
-        *self
-            .dispatch
-            .lock()
-            .expect("Android provider dispatch lock") = None;
-        if let Some(active) = active {
-            active.revoke();
-        }
-        let held = std::mem::take(&mut *self.imports.lock().expect("held imports lock"));
-        drop(held);
-    }
-
-    /// BLOB-03: release provider retention of the current lease's blob WITHOUT
-    /// stopping the handler or discarding the endpoint. This is the success
-    /// boundary — a validated completion receipt means the daemon has the
-    /// original, so the source copy may be GC'd. The endpoint and its ALPN
-    /// handler stay alive (decision 5: connection reuse across serial items is
-    /// intact); only the `TempTag` keeping the blob alive is dropped.
-    pub fn release_retention(&self) {
-        let served = match self.active.lock().expect("active provider lock").as_mut() {
-            Some(active) => {
-                active.retained = None;
-                active.served.take()
-            }
-            None => None,
+        let handler = {
+            let slot = self.lease_slot.lock().expect("provider lease slot lock");
+            slot.active.as_ref().map(|active| {
+                active.handler.disable_accepting();
+                active.handler.clone()
+            })
         };
-        if let Some(hash) = served {
-            let held = self
-                .imports
-                .lock()
-                .expect("held imports lock")
-                .remove(&hash);
-            drop(held);
+        if let Some(handler) = handler {
+            handler.close_active_connections();
         }
+    }
+
+    /// #2476: stop only the lease matching [expected_gen], disabling incoming
+    /// accepts under `lease_slot` and closing active connections outside the
+    /// lock. Does NOT touch `self.imports`, preserving held imports for
+    /// in-round short retries.
+    pub fn stop_lease(&self, expected_gen: u64) -> bool {
+        let old = {
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if slot.lease_gen != expected_gen {
+                return false;
+            }
+            let old = slot.active.take();
+            if let Some(ref active) = old {
+                active.handler.disable_accepting();
+            }
+            old
+        };
+        if let Some(old) = old {
+            old.close_and_drop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stops the active fetch without discarding the provider endpoint and
+    /// drops every held import (explicit disconnect / unpair only).
+    /// Increments `revoke_epoch` and `lease_gen` and clears any pending serve
+    /// reservation atomically under `imports -> lease_slot`.
+    pub fn revoke(&self) {
+        let (dropped_imports, old_active) = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            imports.revoke_epoch = imports.revoke_epoch.wrapping_add(1);
+            let dropped_imports = std::mem::take(&mut imports.entries);
+            slot.lease_gen = slot.lease_gen.wrapping_add(1);
+            slot.current_reservation = None;
+            let old_active = slot.active.take();
+            if let Some(ref old) = old_active {
+                old.handler.disable_accepting();
+            }
+            (dropped_imports, old_active)
+        };
+        if let Some(old) = old_active {
+            old.close_and_drop();
+        }
+        drop(dropped_imports);
+    }
+
+    /// #2476: release provider retention for the exact lease generation
+    /// [expected_gen] without stopping the handler or discarding the endpoint.
+    /// Removes only the exact `(hash, import_id)` served by that lease, leaving
+    /// other holders of the same hash untouched.
+    pub fn release_lease_retention(&self, expected_gen: u64) -> bool {
+        let (dropped_held, dropped_retained, matched) = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if slot.lease_gen != expected_gen {
+                return false;
+            }
+            let Some(active) = slot.active.as_mut() else {
+                return false;
+            };
+            let retained = active.retained.take();
+            let served = active.served.take();
+            let held = served.and_then(|(hash, import_id)| imports.remove_one(hash, import_id));
+            (held, retained, true)
+        };
+        drop(dropped_held);
+        drop(dropped_retained);
+        matched
+    }
+
+    /// Legacy test helper: releases retention on whichever lease is currently active.
+    pub fn release_retention(&self) {
+        let (dropped_held, dropped_retained) = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            let Some(active) = slot.active.as_mut() else {
+                return;
+            };
+            let retained = active.retained.take();
+            let served = active.served.take();
+            let held = served.and_then(|(hash, import_id)| imports.remove_one(hash, import_id));
+            (held, retained)
+        };
+        drop(dropped_held);
+        drop(dropped_retained);
     }
 
     pub fn is_active(&self) -> bool {
-        self.active.lock().expect("active provider lock").is_some()
+        self.lease_slot
+            .lock()
+            .expect("provider lease slot lock")
+            .active
+            .is_some()
+    }
+
+    /// #2476: generation-checked atomic health snapshot. Clones only lightweight
+    /// `handler`/`watch` handles under `imports -> lease_slot`, computes
+    /// `handler.status()` and `watch.check()` outside all locks, then re-checks
+    /// `slot.lease_gen == expected_gen && slot.active.is_some()` before returning.
+    pub fn lease_health_snapshot(&self, expected_gen: u64) -> LeaseHealthSnapshot {
+        let (handler, watch) = {
+            let imports = self.imports.lock().expect("held imports lock");
+            let slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if slot.lease_gen != expected_gen {
+                return LeaseHealthSnapshot {
+                    status: ActiveTransferStatus::NoLease,
+                    source_fault: None,
+                };
+            }
+            let Some(active) = slot.active.as_ref() else {
+                return LeaseHealthSnapshot {
+                    status: ActiveTransferStatus::NoLease,
+                    source_fault: None,
+                };
+            };
+            let watch = active
+                .served
+                .and_then(|(hash, import_id)| imports.find(hash, import_id))
+                .and_then(|held| held.watch.clone());
+            (active.handler.clone(), watch)
+        };
+        let status = handler.status();
+        let source_fault = watch.as_ref().and_then(SourceWatch::check);
+        if let Some(hook) = self.test_hooks.health_snapshot_before_recheck() {
+            hook();
+        }
+        let still_current = {
+            let slot = self.lease_slot.lock().expect("provider lease slot lock");
+            slot.lease_gen == expected_gen && slot.active.is_some()
+        };
+        if !still_current {
+            return LeaseHealthSnapshot {
+                status: ActiveTransferStatus::NoLease,
+                source_fault: None,
+            };
+        }
+        LeaseHealthSnapshot {
+            status,
+            source_fault,
+        }
     }
 
     /// NET-14: local ground truth for "what is happening to the current
-    /// lease's transfer right now" — sourced from iroh-blobs' own provider
-    /// events plus the live connection table, never from asking the remote
-    /// peer. Callers (the Android delivery loop) use this to decide whether
-    /// a stalled-looking `flow.status` round trip is actually still fine
-    /// (the local connection is alive and moving) or genuinely abandoned.
+    /// lease's transfer right now" — clones the handler under a short lock
+    /// and computes `handler.status()` outside `lease_slot`.
     pub fn transfer_status(&self) -> ActiveTransferStatus {
-        match self.active.lock().expect("active provider lock").as_ref() {
-            Some(active) => active.handler.status(),
+        let handler = self
+            .lease_slot
+            .lock()
+            .expect("provider lease slot lock")
+            .active
+            .as_ref()
+            .map(|active| active.handler.clone());
+        match handler {
+            Some(handler) => handler.status(),
             None => ActiveTransferStatus::NoLease,
         }
     }
@@ -1004,11 +1301,14 @@ impl BlobsProvider {
     /// #417 (#410): `(file bytes pulled, time since that last grew)` for the
     /// current lease, independent of whether the pull has since completed.
     pub fn byte_progress(&self) -> Option<(u64, Duration)> {
-        self.active
+        let handler = self
+            .lease_slot
             .lock()
-            .expect("active provider lock")
+            .expect("provider lease slot lock")
+            .active
             .as_ref()
-            .and_then(|active| active.handler.activity.byte_progress())
+            .map(|active| active.handler.clone());
+        handler.and_then(|handler| handler.activity.byte_progress())
     }
 
     /// #417: tell iroh the OS network changed (Android `ConnectivityManager`
@@ -1146,7 +1446,7 @@ impl BlobsProvider {
         let fresh = Arc::new(
             ProviderEndpoint::bind(
                 (self.endpoint_config)(generation),
-                &self.dispatch,
+                &self.lease_slot,
                 &self.allowed_peer,
                 &self.close_hook,
             )
@@ -1292,7 +1592,7 @@ impl BlobsProvider {
         let next_generation = self.generation.load(Ordering::SeqCst) + 1;
         let fresh = match ProviderEndpoint::bind(
             (self.endpoint_config)(next_generation),
-            &self.dispatch,
+            &self.lease_slot,
             &self.allowed_peer,
             &self.close_hook,
         )
@@ -1388,20 +1688,28 @@ impl BlobsProvider {
         self.activate(declared_hash, tag).await
     }
 
-    fn ensure_active_handler(&self) {
-        if self.active.lock().expect("active provider lock").is_some() {
-            return;
-        }
+    /// Test-only helper to install a bare active handler.
+    #[cfg(test)]
+    fn install_active_handler_for_test(&self) -> StopAwareBlobsProtocol {
         let handler = StopAwareBlobsProtocol::new(&self.store);
-        *self
-            .dispatch
-            .lock()
-            .expect("Android provider dispatch lock") = Some(handler.clone());
-        *self.active.lock().expect("active provider lock") = Some(ActiveProvider {
-            handler,
-            retained: None,
-            served: None,
-        });
+        let old = {
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            let old = slot.active.take();
+            if let Some(ref prev) = old {
+                prev.handler.disable_accepting();
+            }
+            slot.lease_gen = slot.lease_gen.wrapping_add(1);
+            slot.active = Some(ActiveProvider {
+                handler: handler.clone(),
+                retained: None,
+                served: None,
+            });
+            old
+        };
+        if let Some(old) = old {
+            old.close_and_drop();
+        }
+        handler
     }
 
     async fn activate(&self, declared_hash: [u8; 32], tag: TempTag) -> Result<String> {
@@ -1413,27 +1721,72 @@ impl BlobsProvider {
         }
 
         let endpoint = self.online_endpoint("ticket registration").await?;
-
-        self.ensure_active_handler();
-        if let Some(active) = self.active.lock().expect("active provider lock").as_ref() {
-            active.handler.activity.reset();
+        let fresh_handler = StopAwareBlobsProtocol::new(&self.store);
+        let (dropped_retained, unused_handler) = {
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            slot.lease_gen = slot.lease_gen.wrapping_add(1);
+            if let Some(active) = slot.active.as_mut() {
+                // Legacy `register_*` tests expect the existing ALPN handler to
+                // stay alive across serial registrations so cached receiver
+                // connections keep working. Production `serve_leased` always
+                // swaps in a fresh `StopAwareBlobsProtocol`.
+                active.handler.activity.reset();
+                let old_retained = active.retained.replace(tag);
+                active.served = None;
+                (old_retained, Some(fresh_handler))
+            } else {
+                slot.active = Some(ActiveProvider {
+                    handler: fresh_handler,
+                    retained: Some(tag),
+                    served: None,
+                });
+                (None, None)
+            }
+        };
+        drop(dropped_retained);
+        if let Some(unused) = unused_handler {
+            unused.stop_active_fetch();
         }
-        // BLOB-03: retain only the current lease's blob. A later register (in
-        // the real Flow every strict-head advance is preceded by a revoke that
-        // drops this tag, but the loopback tests register back-to-back) drops
-        // the previous lease's tag, so it becomes reclaimable at the next GC.
-        let mut active = self.active.lock().expect("active provider lock");
-        let active = active
-            .as_mut()
-            .expect("ensure_active_handler installed an active provider");
-        active.retained = Some(tag);
-        active.served = None;
         Ok(BlobTicket::new(
             endpoint.transport.endpoint().addr(),
             imported_hash,
             BlobFormat::Raw,
         )
         .to_string())
+    }
+
+    /// #2476 deterministic test hooks (default: None, zero production overhead).
+    #[doc(hidden)]
+    pub fn set_after_online_hook_for_test(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .test_hooks
+            .after_online
+            .lock()
+            .expect("after_online hook lock") = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_import_before_commit_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .test_hooks
+            .import_before_commit
+            .lock()
+            .expect("import_before_commit hook lock") = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_health_snapshot_before_recheck_hook_for_test(
+        &self,
+        hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
+        *self
+            .test_hooks
+            .health_snapshot_before_recheck
+            .lock()
+            .expect("health_snapshot_before_recheck hook lock") = hook;
     }
 }
 
@@ -1465,7 +1818,7 @@ mod endpoint_ownership_tests {
         // connection as "provider revoked" and the test proves nothing.
         provider
             .runtime
-            .block_on(async { provider.ensure_active_handler() });
+            .block_on(async { provider.install_active_handler_for_test() });
         let old = provider
             .runtime
             .block_on(provider.bound_endpoint())
@@ -1475,7 +1828,7 @@ mod endpoint_ownership_tests {
                 .runtime
                 .block_on(ProviderEndpoint::bind(
                     TransportConfig::loopback(vec![ALPN_BLOBS.to_owned()]),
-                    &provider.dispatch,
+                    &provider.lease_slot,
                     &provider.allowed_peer,
                     &provider.close_hook,
                 ))
@@ -1540,6 +1893,72 @@ mod endpoint_ownership_tests {
 
         to_fresh.close(0u32.into(), b"test done");
         peer_runtime.block_on(peer.close());
+    }
+
+    /// TC-CORE-008: an already-cloned old `StopAwareBlobsProtocol` handler MUST
+    /// refuse incoming connections immediately once a slot switch or `stop_lease`
+    /// flips `accepting = false` synchronously inside `lease_slot`.
+    #[test]
+    fn tc_core_008_cloned_old_handler_refuses_incoming_immediately_after_slot_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = BlobsProvider::new_loopback(dir.path()).unwrap();
+        let cloned_old = provider
+            .runtime
+            .block_on(async { provider.install_active_handler_for_test() });
+
+        // Bind a dedicated loopback endpoint directly wired to `cloned_old` so we
+        // test the already-cloned handler after the slot has switched away from it.
+        let peer_runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (server_transport, server_router, client) = peer_runtime.block_on(async {
+            let server = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+                .await
+                .unwrap();
+            let router = Router::builder(server.endpoint().clone())
+                .accept(ALPN_BLOBS.as_bytes(), cloned_old.clone())
+                .spawn();
+            let client = IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
+                .await
+                .unwrap();
+            (server, router, client)
+        });
+
+        // Switch the provider's slot to a brand-new handler: this MUST flip
+        // `cloned_old.accepting = false` synchronously under `lease_slot`.
+        let _new_handler = provider
+            .runtime
+            .block_on(async { provider.install_active_handler_for_test() });
+        assert!(
+            !cloned_old.accepting.load(Ordering::SeqCst),
+            "slot switch must synchronously disable accepting on the replaced handler"
+        );
+
+        let close_reason = peer_runtime.block_on(async {
+            let conn = client
+                .endpoint()
+                .connect(server_transport.endpoint().addr(), ALPN_BLOBS.as_bytes())
+                .await
+                .unwrap();
+            tokio::time::timeout(WAIT, conn.closed())
+                .await
+                .expect("old handler must close incoming connection immediately")
+        });
+        assert!(
+            matches!(
+                close_reason,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref frame)
+                    if frame.error_code.into_inner() == 0 && frame.reason.as_ref() == b"provider revoked"
+            ),
+            "expected immediate provider revoked close from disabled old handler, got {close_reason:?}"
+        );
+
+        peer_runtime.block_on(async {
+            let _ = server_router.shutdown().await;
+            client.close().await;
+            server_transport.close().await;
+        });
     }
 }
 
@@ -1826,18 +2245,33 @@ impl ImportFallback {
     }
 }
 
-/// Result of [`BlobsProvider::import_media`]. The import is held
-/// (kept alive against GC) until [`BlobsProvider::release`].
+/// Result of [`BlobsProvider::import_media_with_epoch`]. The import is held
+/// (kept alive against GC) until [`BlobsProvider::release_import`] (or
+/// [`BlobsProvider::revoke`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaImport {
     pub hash: [u8; 32],
     pub size: u64,
+    /// #2476: unique per-import handle id within this provider instance.
+    pub import_id: u64,
+    /// #2476: the revoke epoch this import belongs to.
+    pub revoke_epoch: u64,
     /// The store references the original file instead of holding a copy.
     pub by_reference: bool,
     /// Set whenever `by_reference` is false.
     pub fallback: Option<ImportFallback>,
     /// Diagnostics for the fallback (e.g. both identity tuples).
     pub detail: Option<String>,
+}
+
+/// #2476: errors returned by [`BlobsProvider::import_media_with_epoch`].
+#[derive(Debug, thiserror::Error)]
+pub enum ImportError {
+    /// The caller's `expected_epoch` no longer matches `ImportsTable::revoke_epoch`.
+    #[error("import epoch revoked (expected {expected}, current {current})")]
+    RevokedEpoch { expected: u64, current: u64 },
+    #[error(transparent)]
+    Transport(#[from] TransportError),
 }
 
 /// A referenced original that no longer matches what was imported. Serving it
@@ -1868,6 +2302,12 @@ pub enum ServeError {
     NotImported(String),
     #[error("referenced source {}", .0.as_str())]
     Source(SourceFault),
+    /// #2476: the caller's `expected_epoch` no longer matches `ImportsTable::revoke_epoch`.
+    #[error("serve epoch revoked (expected {expected}, current {current})")]
+    RevokedEpoch { expected: u64, current: u64 },
+    /// #2476: the pre-claimed `reservation_id` was cancelled or superseded by a newer serve.
+    #[error("serve reservation {reservation_id} is stale")]
+    ReservationStale { reservation_id: u64 },
     #[error(transparent)]
     Transport(#[from] TransportError),
 }
@@ -2069,24 +2509,58 @@ fn read_head(file: &mut File, len: usize) -> std::io::Result<Vec<u8>> {
 }
 
 impl BlobsProvider {
-    /// #413 §3: import one original, referencing it in place when [data_path]
-    /// provably names the same file as [source] (the opened descriptor), and
-    /// copying from [source] otherwise. Returns its BLAKE3 hash; the content
-    /// stays held until [`Self::release`] (or [`Self::revoke`]).
-    ///
-    /// [source] is only read during this call; the caller may close its
-    /// descriptor on return (a reference is re-opened by path).
-    pub fn import_media(&self, data_path: Option<&Path>, source: File) -> Result<MediaImport> {
+    /// #413 §3 / #2476: import one original fenced by [expected_epoch],
+    /// referencing it in place when [data_path] provably names the same file
+    /// as [source] (the opened descriptor), and copying from [source]
+    /// otherwise. Enforces three epoch checkpoints:
+    /// 1. Before waiting on `import_lock` (and FFI checks before open/dup);
+    /// 2. Immediately after acquiring `import_lock` (also allocating a unique `import_id`);
+    /// 3. Right before inserting into `self.imports` (dropping `TempTag` outside the lock on mismatch).
+    pub fn import_media_with_epoch(
+        &self,
+        data_path: Option<&Path>,
+        source: File,
+        expected_epoch: u64,
+    ) -> std::result::Result<MediaImport, ImportError> {
+        // Gate 1: reject stale callers before queuing on `import_lock`.
+        self.check_revoke_epoch(expected_epoch)?;
         let _serial = self.import_lock.lock().expect("media import lock");
+        // Gate 2: re-check after acquiring `import_lock` and allocate unique `import_id`.
+        let import_id = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            if imports.revoke_epoch != expected_epoch {
+                return Err(ImportError::RevokedEpoch {
+                    expected: expected_epoch,
+                    current: imports.revoke_epoch,
+                });
+            }
+            imports.allocate_id()
+        };
         self.runtime
-            .block_on(self.import_media_async(data_path, source))
+            .block_on(self.import_media_async(data_path, source, import_id, expected_epoch))
+    }
+
+    /// Legacy test convenience wrapper using the current revoke epoch.
+    /// Production FFI paths must always pass the caller-bound `expected_epoch`
+    /// via [`Self::import_media_with_epoch`].
+    pub fn import_media(&self, data_path: Option<&Path>, source: File) -> Result<MediaImport> {
+        let expected_epoch = self.current_revoke_epoch();
+        self.import_media_with_epoch(data_path, source, expected_epoch)
+            .map_err(|error| match error {
+                ImportError::RevokedEpoch { expected, current } => TransportError::Io(format!(
+                    "import epoch revoked (expected {expected}, current {current})"
+                )),
+                ImportError::Transport(err) => err,
+            })
     }
 
     async fn import_media_async(
         &self,
         data_path: Option<&Path>,
         mut source: File,
-    ) -> Result<MediaImport> {
+        import_id: u64,
+        expected_epoch: u64,
+    ) -> std::result::Result<MediaImport, ImportError> {
         let fd_meta = source.metadata().map_err(|error| {
             TransportError::Io(format!("stat Android source descriptor: {error}"))
         })?;
@@ -2095,9 +2569,13 @@ impl BlobsProvider {
             Some(path) => reference_plan(path, &fd_meta, &mut source),
         };
         let (fallback, keep) = match plan {
-            Ok(watch) => match self.import_by_reference(watch).await {
+            Ok(watch) => match self
+                .import_by_reference(watch, import_id, expected_epoch)
+                .await
+            {
                 Ok(done) => return Ok(done),
-                Err(failed) => failed,
+                Err(ReferenceImportErr::Revoked(err)) => return Err(err),
+                Err(ReferenceImportErr::Fallback(failed)) => failed,
             },
             Err(fallback) => (fallback, None),
         };
@@ -2106,31 +2584,68 @@ impl BlobsProvider {
             // this one has no reference to it. Copying would make the transfer
             // cache a second copy of the source; fail this item instead.
             drop(keep);
-            return Err(TransportError::Io(
+            return Err(ImportError::Transport(TransportError::Io(
                 "import refused: already_in_store without a live reference (crash-resume state)"
                     .to_owned(),
-            ));
+            )));
         }
-        let done = self.import_by_copy(source, fallback).await;
+        let done = self
+            .import_by_copy(source, fallback, import_id, expected_epoch)
+            .await;
         // A reference entry kept alive until its owned copy replaced it.
         drop(keep);
         done
     }
 
+    async fn commit_import(
+        &self,
+        hash: Hash,
+        import_id: u64,
+        expected_epoch: u64,
+        tag: TempTag,
+        watch: Option<SourceWatch>,
+    ) -> std::result::Result<(), ImportError> {
+        if let Some(hook) = self.test_hooks.import_before_commit() {
+            let _ = tokio::task::spawn_blocking(move || hook()).await;
+        }
+        // Gate 3: verify epoch immediately before inserting into `self.imports`.
+        let held = HeldImport { _tag: tag, watch };
+        let rejected = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            if imports.revoke_epoch != expected_epoch {
+                Some((imports.revoke_epoch, held))
+            } else {
+                imports.insert(hash, import_id, held);
+                None
+            }
+        };
+        if let Some((current, dropped_held)) = rejected {
+            // Drop `HeldImport` / `TempTag` outside the lock.
+            drop(dropped_held);
+            return Err(ImportError::RevokedEpoch {
+                expected: expected_epoch,
+                current,
+            });
+        }
+        Ok(())
+    }
+
     async fn import_by_reference(
         &self,
         watch: SourceWatch,
-    ) -> std::result::Result<MediaImport, (Fallback, Option<TempTag>)> {
+        import_id: u64,
+        expected_epoch: u64,
+    ) -> std::result::Result<MediaImport, ReferenceImportErr> {
         let before: HashSet<Hash> = match self.store.blobs().list().hashes().await {
             Ok(hashes) => hashes.into_iter().collect(),
             Err(error) => {
-                return Err((
+                return Err(ReferenceImportErr::Fallback((
                     (
                         ImportFallback::ReferenceFailed,
                         Some(format!("list store: {error}")),
                     ),
                     None,
-                ))
+                )))
             }
         };
         let tag = match self
@@ -2146,10 +2661,10 @@ impl BlobsProvider {
         {
             Ok(tag) => tag,
             Err(error) => {
-                return Err((
+                return Err(ReferenceImportErr::Fallback((
                     (ImportFallback::ReferenceFailed, Some(error.to_string())),
                     None,
-                ))
+                )))
             }
         };
         let hash = tag.hash();
@@ -2170,7 +2685,10 @@ impl BlobsProvider {
                     ImportFallback::AlreadyInStore
                 };
                 let detail = format!("{} already stored as {:?}", hash, stored.get(&hash));
-                return Err(((fallback, Some(detail)), Some(tag)));
+                return Err(ReferenceImportErr::Fallback((
+                    (fallback, Some(detail)),
+                    Some(tag),
+                )));
             }
             if !before.contains(&hash) {
                 stored.insert(hash, only_this_path);
@@ -2178,29 +2696,33 @@ impl BlobsProvider {
         }
         if let Some(fault) = watch.check() {
             let detail = format!("source {} during import", fault.as_str());
-            return Err((
+            return Err(ReferenceImportErr::Fallback((
                 (ImportFallback::ChangedDuringImport, Some(detail)),
                 Some(tag),
-            ));
+            )));
         }
         let size = watch.len;
-        self.imports.lock().expect("held imports lock").insert(
-            hash,
-            HeldImport {
-                _tag: tag,
-                watch: Some(watch),
-            },
-        );
+        self.commit_import(hash, import_id, expected_epoch, tag, Some(watch))
+            .await
+            .map_err(ReferenceImportErr::Revoked)?;
         Ok(MediaImport {
             hash: *hash.as_bytes(),
             size,
+            import_id,
+            revoke_epoch: expected_epoch,
             by_reference: true,
             fallback: None,
             detail: None,
         })
     }
 
-    async fn import_by_copy(&self, mut source: File, fallback: Fallback) -> Result<MediaImport> {
+    async fn import_by_copy(
+        &self,
+        mut source: File,
+        fallback: Fallback,
+        import_id: u64,
+        expected_epoch: u64,
+    ) -> std::result::Result<MediaImport, ImportError> {
         // The reference check may have read the head; a pipe cannot seek and
         // was never read.
         let _ = source.seek(SeekFrom::Start(0));
@@ -2222,119 +2744,273 @@ impl BlobsProvider {
         let size = match self.store.blobs().status(hash).await {
             Ok(BlobStatus::Complete { size }) => size,
             Ok(other) => {
-                return Err(TransportError::Io(format!(
+                return Err(ImportError::Transport(TransportError::Io(format!(
                     "copied source {hash} is not complete: {other:?}"
-                )))
+                ))))
             }
             Err(error) => {
-                return Err(TransportError::Io(format!(
+                return Err(ImportError::Transport(TransportError::Io(format!(
                     "status of copied source {hash}: {error}"
-                )))
+                ))))
             }
         };
         self.stored
             .lock()
             .expect("stored locations lock")
             .insert(hash, StoredAs::Owned);
-        self.imports.lock().expect("held imports lock").insert(
-            hash,
-            HeldImport {
-                _tag: tag,
-                watch: None,
-            },
-        );
+        self.commit_import(hash, import_id, expected_epoch, tag, None)
+            .await?;
         Ok(MediaImport {
             hash: *hash.as_bytes(),
             size,
+            import_id,
+            revoke_epoch: expected_epoch,
             by_reference: false,
             fallback: Some(fallback.0),
             detail: fallback.1,
         })
     }
 
-    /// #413: serve a held import through this provider's endpoint as the
-    /// current lease and return its ticket. A referenced original is checked
-    /// first: if it is gone or changed the ticket could only fail, so this
-    /// reports [`ServeError::Source`] instead.
+    /// #2476: serve an exact held `(content_hash, import_id)` fenced by
+    /// `expected_epoch` and a pre-claimed `reservation_id`.
+    /// - Fast-checks epoch, reservation, and import presence before awaiting `online_endpoint`;
+    /// - Performs the final source health probe AFTER `online_endpoint().await`;
+    /// - Re-checks reservation, epoch, and import presence under `imports -> lease_slot`
+    ///   BEFORE disabling the active handler;
+    /// - Installs a fresh `StopAwareBlobsProtocol`, synchronously disables the replaced
+    ///   handler's `accepting` flag under `lease_slot`, and closes old connections outside locks.
+    pub fn serve_leased(
+        &self,
+        content_hash: [u8; 32],
+        import_id: u64,
+        expected_epoch: u64,
+        reservation_id: u64,
+    ) -> std::result::Result<ServedLease, ServeError> {
+        self.runtime.block_on(self.serve_leased_async(
+            Hash::from_bytes(content_hash),
+            import_id,
+            expected_epoch,
+            reservation_id,
+        ))
+    }
+
+    async fn serve_leased_async(
+        &self,
+        hash: Hash,
+        import_id: u64,
+        expected_epoch: u64,
+        reservation_id: u64,
+    ) -> std::result::Result<ServedLease, ServeError> {
+        // 1. Entry fast-check under `imports -> lease_slot`.
+        {
+            let imports = self.imports.lock().expect("held imports lock");
+            let slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if imports.revoke_epoch != expected_epoch {
+                return Err(ServeError::RevokedEpoch {
+                    expected: expected_epoch,
+                    current: imports.revoke_epoch,
+                });
+            }
+            if slot.current_reservation != Some(reservation_id) {
+                return Err(ServeError::ReservationStale { reservation_id });
+            }
+            if imports.find(hash, import_id).is_none() {
+                return Err(ServeError::NotImported(hash.to_string()));
+            }
+        }
+
+        // 2. Await endpoint online outside all mutexes.
+        let endpoint = self.online_endpoint("serving").await?;
+
+        if let Some(hook) = self.test_hooks.after_online() {
+            let _ = tokio::task::spawn_blocking(move || hook()).await;
+        }
+
+        // 3. Re-verify after online wait and clone `watch` under `imports -> lease_slot`.
+        let watch = {
+            let imports = self.imports.lock().expect("held imports lock");
+            let slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if imports.revoke_epoch != expected_epoch {
+                return Err(ServeError::RevokedEpoch {
+                    expected: expected_epoch,
+                    current: imports.revoke_epoch,
+                });
+            }
+            if slot.current_reservation != Some(reservation_id) {
+                return Err(ServeError::ReservationStale { reservation_id });
+            }
+            let held = imports
+                .find(hash, import_id)
+                .ok_or_else(|| ServeError::NotImported(hash.to_string()))?;
+            held.watch.clone()
+        };
+
+        // 4. Final source health probe AFTER `online_endpoint().await`, outside all locks.
+        if let Some(fault) = watch.as_ref().and_then(SourceWatch::check) {
+            return Err(ServeError::Source(fault));
+        }
+
+        // Construct a brand-new `StopAwareBlobsProtocol` with isolated `TransferActivity` outside locks.
+        let fresh_handler = StopAwareBlobsProtocol::new(&self.store);
+
+        // 5. Final atomic publish under `imports -> lease_slot`.
+        // Verify reservation, epoch, and import identity BEFORE touching the current active slot.
+        let publish_result = {
+            let imports = self.imports.lock().expect("held imports lock");
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if imports.revoke_epoch != expected_epoch {
+                Err((
+                    ServeError::RevokedEpoch {
+                        expected: expected_epoch,
+                        current: imports.revoke_epoch,
+                    },
+                    fresh_handler,
+                ))
+            } else if slot.current_reservation != Some(reservation_id) {
+                Err((
+                    ServeError::ReservationStale { reservation_id },
+                    fresh_handler,
+                ))
+            } else if imports.find(hash, import_id).is_none() {
+                Err((ServeError::NotImported(hash.to_string()), fresh_handler))
+            } else {
+                let old_active = slot.active.take();
+                if let Some(ref old) = old_active {
+                    old.handler.disable_accepting();
+                }
+                slot.lease_gen = slot.lease_gen.wrapping_add(1);
+                let lease_gen = slot.lease_gen;
+                slot.current_reservation = None;
+                slot.active = Some(ActiveProvider {
+                    handler: fresh_handler,
+                    retained: None,
+                    served: Some((hash, import_id)),
+                });
+                Ok((lease_gen, old_active))
+            }
+        };
+
+        let (lease_gen, old_active) = match publish_result {
+            Ok(ok) => ok,
+            Err((error, unused_handler)) => {
+                unused_handler.stop_active_fetch();
+                return Err(error);
+            }
+        };
+
+        // 6. Close replaced active connections outside all locks.
+        if let Some(old) = old_active {
+            old.close_and_drop();
+        }
+
+        let ticket = BlobTicket::new(endpoint.transport.endpoint().addr(), hash, BlobFormat::Raw)
+            .to_string();
+        Ok(ServedLease { ticket, lease_gen })
+    }
+
+    /// Legacy test helper: serve the latest held import for [content_hash].
+    /// Production FFI paths must use [`Self::begin_serve_reservation`] + [`Self::serve_leased`].
     pub fn serve(&self, content_hash: [u8; 32]) -> std::result::Result<String, ServeError> {
         self.runtime
             .block_on(self.serve_async(Hash::from_bytes(content_hash)))
     }
 
     async fn serve_async(&self, hash: Hash) -> std::result::Result<String, ServeError> {
-        let fault = {
+        let (import_id, expected_epoch, reservation_id) = {
             let imports = self.imports.lock().expect("held imports lock");
-            let held = imports
-                .get(&hash)
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            let import_id = imports
+                .latest_id(hash)
                 .ok_or_else(|| ServeError::NotImported(hash.to_string()))?;
-            held.watch.as_ref().and_then(SourceWatch::check)
+            slot.next_reservation_id = slot.next_reservation_id.wrapping_add(1).max(1);
+            let res_id = slot.next_reservation_id;
+            slot.current_reservation = Some(res_id);
+            (import_id, imports.revoke_epoch, res_id)
         };
-        if let Some(fault) = fault {
-            return Err(ServeError::Source(fault));
-        }
-        let endpoint = self.online_endpoint("serving").await?;
-        self.ensure_active_handler();
-        {
-            let mut active = self.active.lock().expect("active provider lock");
-            let active = active
-                .as_mut()
-                .expect("ensure_active_handler installed an active provider");
-            active.handler.activity.reset();
-            active.retained = None;
-            active.served = Some(hash);
-        }
-        Ok(
-            BlobTicket::new(endpoint.transport.endpoint().addr(), hash, BlobFormat::Raw)
-                .to_string(),
-        )
+        let served = self
+            .serve_leased_async(hash, import_id, expected_epoch, reservation_id)
+            .await?;
+        Ok(served.ticket)
     }
 
-    /// #413: this content is no longer needed. Drops its hold (the store's GC
-    /// reclaims it; a referenced original is never touched). Does not stop an
-    /// in-flight fetch or close connections — pause does that. Idempotent.
+    /// #2476: release only the exact `(content_hash, import_id)` hold, leaving
+    /// other holders of the same hash intact. Does not stop an active fetch.
+    /// Idempotent. Returns `true` if that exact handle was present and removed.
+    pub fn release_import(&self, content_hash: [u8; 32], import_id: u64) -> bool {
+        let hash = Hash::from_bytes(content_hash);
+        let dropped = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if let Some(active) = slot.active.as_mut() {
+                if active.served == Some((hash, import_id)) {
+                    active.served = None;
+                }
+            }
+            imports.remove_one(hash, import_id)
+        };
+        let existed = dropped.is_some();
+        drop(dropped);
+        existed
+    }
+
+    /// Legacy test helper: drops all holds for [content_hash].
+    /// Production callers must use [`Self::release_import`].
     pub fn release(&self, content_hash: [u8; 32]) {
         let hash = Hash::from_bytes(content_hash);
-        if let Some(active) = self.active.lock().expect("active provider lock").as_mut() {
-            if active.served == Some(hash) {
-                active.served = None;
+        let dropped = {
+            let mut imports = self.imports.lock().expect("held imports lock");
+            let mut slot = self.lease_slot.lock().expect("provider lease slot lock");
+            if let Some(active) = slot.active.as_mut() {
+                if active
+                    .served
+                    .is_some_and(|(served_hash, _)| served_hash == hash)
+                {
+                    active.served = None;
+                }
             }
-        }
-        let held = self
-            .imports
-            .lock()
-            .expect("held imports lock")
-            .remove(&hash);
-        drop(held);
+            imports.remove_all_for_hash(hash)
+        };
+        drop(dropped);
     }
 
-    /// Whether [content_hash] is currently held by an import.
+    /// Whether [content_hash] has at least one held import.
     pub fn is_held(&self, content_hash: [u8; 32]) -> bool {
+        self.held_count(content_hash) > 0
+    }
+
+    /// #2476: number of active import handles currently holding [content_hash].
+    pub fn held_count(&self, content_hash: [u8; 32]) -> usize {
         self.imports
             .lock()
             .expect("held imports lock")
-            .contains_key(&Hash::from_bytes(content_hash))
+            .held_count(Hash::from_bytes(content_hash))
     }
 
-    /// #413: whether the current lease's referenced original is gone or
-    /// changed. Checked on every call (a stat), because the fetch abort that
-    /// such a change causes carries no reason and may arrive after the
-    /// desktop has already reported its failure.
-    pub fn source_fault(&self) -> Option<SourceFault> {
-        let served = self
-            .active
-            .lock()
-            .expect("active provider lock")
-            .as_ref()
-            .and_then(|active| active.served)?;
-        let watch = self
-            .imports
+    /// #2476: total number of active import handles across all hashes.
+    pub fn total_held_count(&self) -> usize {
+        self.imports
             .lock()
             .expect("held imports lock")
-            .get(&served)?
-            .watch
-            .clone()?;
+            .total_held_count()
+    }
+
+    /// Legacy test helper: whether the current lease's referenced original is
+    /// gone or changed. Clones `watch` under `imports -> lease_slot` and checks
+    /// outside all locks.
+    pub fn source_fault(&self) -> Option<SourceFault> {
+        let watch = {
+            let imports = self.imports.lock().expect("held imports lock");
+            let slot = self.lease_slot.lock().expect("provider lease slot lock");
+            let (hash, import_id) = slot.active.as_ref()?.served?;
+            imports.find(hash, import_id)?.watch.clone()?
+        };
         watch.check()
     }
+}
+
+enum ReferenceImportErr {
+    Revoked(ImportError),
+    Fallback((Fallback, Option<TempTag>)),
 }
 
 /// Decide whether [path] may be referenced for the file behind [source].

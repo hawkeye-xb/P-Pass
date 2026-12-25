@@ -155,8 +155,11 @@ data class DeliveryRequest(
     val details: MediaDetails,
     /** 来源标记：[com.hawkeyexb.ppass.proto.FLOW_SOURCE_AUTO] / `FLOW_SOURCE_PICKED`。 */
     val source: String = com.hawkeyexb.ppass.proto.FLOW_SOURCE_AUTO,
+    val importId: Long = 0L,
+    val revokeEpoch: Long = 0L,
 ) {
     val leaseToken: String get() = leaseTokenFor(orderId)
+    internal val importHandle: ImportHandle get() = ImportHandle(contentHash, importId, revokeEpoch)
 }
 
 /**

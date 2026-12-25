@@ -121,13 +121,19 @@ public enum ProviderFailure: Error, Equatable, Sendable {
     case sourceChanged
     /// provider 端点在限时内没上线（`wait_online` 超时）——网络问题，不是这张照片的问题。
     case offline(String)
+    /// #2476：导入/供数所属的撤配代次已过期（跨断开或重配），按配对变化退出，绝不计单张失败。
+    case revokedEpoch
+    /// #2476：预领供数预约已取消或被同配对新请求取代，绝不计单张失败。
+    case reservationStale
 }
 
-/// 供数失败的分类：源已删 / 已变 → 源已删（不计失败）；provider 上线超时 → 路径失败；其它 → 单张失败。
+/// 供数失败的分类：源已删 / 已变 → 源已删（不计失败）；provider 上线超时 / 代次过期 / 预约失效 → 路径失败；其它（含 NotImported）→ 单张失败。
 public func classifyProviderFailure(_ error: Error) -> DeliveryOutcome {
     switch error as? ProviderFailure {
     case .sourceMissing?, .sourceChanged?: return .sourceMissing
     case .offline?: return .pathFailure("provider_offline")
+    case .revokedEpoch?: return .pathFailure("pairing_changed")
+    case .reservationStale?: return .pathFailure("serve_reservation_stale")
     case nil:
         let text = "\(error)"
         if text.contains("does not match its declared content hash") { return .sourceMissing }

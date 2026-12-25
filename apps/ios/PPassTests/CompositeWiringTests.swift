@@ -121,8 +121,9 @@ final class CompositeWiringTests: XCTestCase {
         let photo = WiringFakeImporter()
         let folder = WiringFakeImporter()
         let composite = CompositeImporter(library: photo, others: [folder])
-        composite.release("hash-x")
-        composite.release("hash-x")
+        let handle = ImportHandle(contentHash: "hash-x", importId: 1, revokeEpoch: 0)
+        composite.release(handle)
+        composite.release(handle)
         XCTAssertEqual(photo.released.get(), ["hash-x", "hash-x"], "广播且幂等：两次调用两次送达")
         XCTAssertEqual(folder.released.get(), ["hash-x", "hash-x"], "广播且幂等：两次调用两次送达")
     }
@@ -163,7 +164,7 @@ final class CompositeWiringTests: XCTestCase {
         let details = MediaDetails(snapshot: MediaSnapshot(mediaId: "folder:\(s1):opaque", sourceVersion: "1", bucketId: "folder:\(s1)"),
                                    fileName: "f.jpg", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)
         do {
-            _ = try await assembled.importer.importMedia(details, onFetch: { _ in })
+            _ = try await assembled.importer.importMedia(details, ownership: ImportOwnershipToken(pairingId: "p1", expectedEpoch: 0), onFetch: { _ in })
             XCTFail("移除后 folder id 要暴露装配错误，不被旧集合认领")
         } catch is FolderMediaMissing {
             // 期望
@@ -234,9 +235,9 @@ private final class WiringFakeSource: MediaSource, @unchecked Sendable {
 
 private final class WiringFakeImporter: MediaImporter, @unchecked Sendable {
     let released = WiringBox<[String]>([])
-    func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+    func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         .imported(contentHash: "hash", sizeBytes: 1)
     }
-    func importPicked(_ item: PickedItem) async throws -> ImportResult { throw PickedImportUnsupported() }
-    func release(_ contentHash: String) { released.update { $0.append(contentHash) } }
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult { throw PickedImportUnsupported() }
+    func release(_ handle: ImportHandle) { released.update { $0.append(handle.contentHash) } }
 }

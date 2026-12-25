@@ -19,6 +19,8 @@ public actor FlowEngine {
     private let inScope: @Sendable (String) -> Bool
     /// 当前配对代号；nil = 未配对。
     private let pairingId: @Sendable () -> String?
+    /// #2476：由配对状态与撤配/重配统一排序处签发原配对不可变 `(pairingId, expectedEpoch)` 令牌。
+    private let importOwnership: @Sendable (String) -> ImportOwnershipToken?
     private let logger: CoreLogger
     /// 墙钟（审计时间戳）。
     private let clock: @Sendable () -> Int64
@@ -258,6 +260,7 @@ public actor FlowEngine {
         conditions: @escaping @Sendable () -> Conditions,
         inScope: @escaping @Sendable (String) -> Bool,
         pairingId: @escaping @Sendable () -> String?,
+        importOwnership: (@Sendable (String) -> ImportOwnershipToken?)? = nil,
         logger: CoreLogger,
         clock: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) },
         monotonic: @escaping @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
@@ -284,6 +287,7 @@ public actor FlowEngine {
         self.conditions = conditions
         self.inScope = inScope
         self.pairingId = pairingId
+        self.importOwnership = importOwnership ?? { pid in ImportOwnershipToken(pairingId: pid, expectedEpoch: 0) }
         self.logger = logger
         self.clock = clock
         self.monotonic = monotonic
@@ -1390,6 +1394,9 @@ public actor FlowEngine {
             bump()
             return .next
         }
+        guard let ownership = ownershipForImport(pairingId: pid) else {
+            return .exit(pairingId() == nil ? .notPaired : .desktopUnreachable)
+        }
         picked.mark(item.id, .transferring)
         let resolvedMeta = await item.resolvedMetadata()
         try Task.checkCancellation()
@@ -1399,7 +1406,7 @@ public actor FlowEngine {
         let imported: ImportResult
         do {
             defer { fetchEnded(pickedMediaId, generation: generation) }
-            imported = try await importer.importPicked(resolvedItem) { [weak self] update in
+            imported = try await importer.importPicked(resolvedItem, ownership: ownership) { [weak self] update in
                 Task { await self?.fetchUpdated(pickedMediaId, generation: generation, update) }
             }
         } catch is CancellationError {
@@ -1409,31 +1416,33 @@ public actor FlowEngine {
             log("picked \(resolvedItem.id): import failed (\(type(of: error)))")
             return settle(.failed)
         }
+        if case .revokedEpoch = imported {
+            if Task.isCancelled { throw CancellationError() }
+            return .exit(pairingId() == nil ? .notPaired : .desktopUnreachable)
+        }
         // 取不到原图（临时文件没了 / 空间不足 / 不可得）：这张记没传成，让用户重新挑；不当整体等待。
-        guard case let .imported(hash, size) = imported else { return settle(.failed) }
+        guard case let .imported(handle, size) = imported else { return settle(.failed) }
+        let hash = handle.contentHash
         let details = MediaDetails(
             snapshot: MediaSnapshot(mediaId: "picked-\(resolvedItem.id)", sourceVersion: "", bucketId: ""),
             fileName: resolvedItem.fileName, mimeType: resolvedItem.mimeType, sizeBytes: size, captureAtMs: 0)
-        let request = DeliveryRequest(orderId: resolvedItem.queueSequence, pairingId: pid, contentHash: hash, details: details, source: "picked")
+        let request = DeliveryRequest(orderId: resolvedItem.queueSequence, pairingId: pid, importHandle: handle, details: details, source: "picked")
         let sent = SentBytes()
-        return try await releasingOnAbort(hash) {
+        return try await withHeldImport(handle) {
             self.setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: request.orderId, fileName: resolvedItem.fileName, bytesSent: 0, totalBytes: size), processingPicked: true))
             let attempt = try await self.deliverWithRetries(request, round: round, isPicked: true, observed: sent)
             let outcome: DeliveryOutcome
             switch attempt {
             case let .outcome(value): outcome = value
             case let .stop(wait):
-                self.importer.release(hash)
                 return .exit(wait)
             }
             switch outcome {
             case let .confirmed(receipt):
                 let valid = receipt.queueSequence == request.orderId && receipt.pairingId == pid && (receipt.contentHash == nil || receipt.contentHash == hash)
                 if !valid {
-                    self.importer.release(hash)
                     return settle(.failed)
                 }
-                self.importer.release(hash)
                 // 桌面按哈希判重已有：offer 直接给完成，没有任何字节进度；真传过的完成时必有进度回报。
                 let newlyTransferred = sent.max > 0
                 if let onPickedConfirmed {
@@ -1441,31 +1450,32 @@ public actor FlowEngine {
                 }
                 return settle(newlyTransferred ? .delivered : .alreadyThere)
             case .sourceMissing:
-                self.importer.release(hash)
                 await self.delivery.discardPartial(orderId: request.orderId, pairingId: pid)
                 return settle(.failed)
             case .itemFailure:
-                self.importer.release(hash)
                 return settle(.failed)
             // 路径 / 对端 / 配对 / 版本：这张还没结，留在「传输中」，退出循环，下一次用户在场时续传。
             case .pathFailure:
-                self.importer.release(hash)
                 return .exit(.desktopUnreachable)
             case let .peerFailure(kind, _):
-                self.importer.release(hash)
                 return .exit(waitReasonOf(kind))
             case .pairingLost:
-                self.importer.release(hash)
                 return .exit(.notPaired)
             case let .versionMismatch(side):
-                self.importer.release(hash)
                 return .exit(waitReasonOf(side))
             }
         }
     }
 
+    /// #2476：进入 I/O 或导入层前先向配对状态所有者获取不可变 `(pairingId, expectedEpoch)`。
+    private func ownershipForImport(pairingId pid: String) -> ImportOwnershipToken? {
+        guard let token = importOwnership(pid), token.pairingId == pid else { return nil }
+        return token
+    }
+
     /// 导入（准备这一步唯一读文件的地方），单张失败当场重试 1 次。结果 nil 表示两次都抛了，第二项是原因。
-    private func importWithRetry(_ details: MediaDetails) async throws -> (ImportResult?, String) {
+    /// 收到 `.revokedEpoch` 立即原样返回，绝不重领代次、绝不重试、绝不计单张失败。
+    private func importWithRetry(_ details: MediaDetails, ownership: ImportOwnershipToken) async throws -> (ImportResult?, String) {
         // 取原图期间单独展示 fetching（避免旧 current 滞留触发误判停滞）。
         let mediaId = details.snapshot.mediaId
         var currentGeneration = beginFetch(mediaId: mediaId, fileName: details.fileName)
@@ -1477,12 +1487,12 @@ public actor FlowEngine {
             }
             let generation = currentGeneration
             do {
-                let result = try await importer.importMedia(details) { [weak self] update in
+                let result = try await importer.importMedia(details, ownership: ownership) { [weak self] update in
                     Task { await self?.fetchUpdated(mediaId, generation: generation, update) }
                 }
                 if Task.isCancelled {
-                    // 导入完成时这一轮已被取消：这份导入不会再被用到，当场放掉。
-                    if case let .imported(hash, _) = result { importer.release(hash) }
+                    // 导入完成时这一轮已被取消：这份导入不会再被用到，当场按精确句柄放掉。
+                    if case let .imported(handle, _) = result { importer.release(handle) }
                     throw CancellationError()
                 }
                 return (result, reason)
@@ -1501,6 +1511,10 @@ public actor FlowEngine {
     }
 
     private func processFresh(_ snapshot: MediaSnapshot, _ origin: Origin, round: Round, pairingId: String) async throws -> StepResult {
+        // 进入 I/O 或导入层前先绑定原配对不可变 `(pairingId, expectedEpoch)`。
+        guard let ownership = ownershipForImport(pairingId: pairingId) else {
+            return .exit(self.pairingId() == nil ? .notPaired : .desktopUnreachable)
+        }
         let progress = progressOf(snapshot, origin)
         let details: MediaDetails?
         do {
@@ -1530,7 +1544,7 @@ public actor FlowEngine {
         let imported: ImportResult?
         let failure: String
         do {
-            (imported, failure) = try await importWithRetry(details)
+            (imported, failure) = try await importWithRetry(details, ownership: ownership)
         } catch is SourceUnavailable {
             // 来源整体不可用：未建行未推进游标，整条 Flow 等待。
             log("media \(LogRedact.id(snapshot.mediaId)): source unavailable; waiting, nothing counted")
@@ -1542,6 +1556,9 @@ public actor FlowEngine {
             let row = try store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: nil, state: .transferring, pairingId: pairingId))
             try fail(row, progress, failure)
             return .next
+        case .revokedEpoch:
+            // 原配对撤配代次过期：不建行、不推进游标、不计失败，退出本轮。
+            return .exit(self.pairingId() == nil ? .notPaired : .desktopUnreachable)
         case .sourceMissing:
             // 照片库还列着、文件读不到：记「源已删」（同版本即结局，不再算待办），游标推进。
             let record = itemAudit(AuditKinds.itemSourceMissing, snapshot.mediaId, ["mediaId": snapshot.mediaId])
@@ -1561,14 +1578,14 @@ public actor FlowEngine {
             // 手机空间不足：不建行、不推进游标、不计失败，整体等待。
             log("media \(LogRedact.id(snapshot.mediaId)): phone storage full (\(reason)); waiting, nothing counted")
             return .exit(.localStorageFull)
-        case let .imported(hash, size):
-            // 导入得 hash 后建 order 并传输，G/S 在结局落库时推进；导入起即受 releasingOnAbort 保护。
-            // 字节数以导入实值为准。
+        case let .imported(handle, size):
+            // 导入得精确句柄后全退出路径由 withHeldImport 的 defer 精确释放；字节数以导入实值为准。
             let details = details.withSize(size)
-            return try await releasingOnAbort(hash) {
+            let hash = handle.contentHash
+            return try await withHeldImport(handle) {
                 let row = try self.store.insert(NewOrder(mediaId: snapshot.mediaId, sourceVersion: version, bucketId: bucket, contentHash: hash, state: .transferring, pairingId: pairingId))
                 self.bump()
-                return try await self.deliverAndCommit(row, hash: hash, details: details, progress: progress, round: round, pairingId: pairingId)
+                return try await self.deliverAndCommit(row, handle: handle, details: details, progress: progress, round: round, pairingId: pairingId)
             }
         }
     }
@@ -1576,6 +1593,10 @@ public actor FlowEngine {
     /// 已有 order（遗留续传 / 对账补传）：开始前按原图、版本、范围重检；重新导入拿 hash 与行里记的比对，
     /// 通过后置为传输中。已有 order 提交时**不推进任何游标**。
     private func processExisting(_ order: Order, round: Round, pairingId: String) async throws -> StepResult {
+        // 进入 I/O 或导入层前先绑定原配对不可变 `(pairingId, expectedEpoch)`。
+        guard let ownership = ownershipForImport(pairingId: pairingId) else {
+            return .exit(self.pairingId() == nil ? .notPaired : .desktopUnreachable)
+        }
         let transferring = order.state == .transferring
         let details: MediaDetails?
         do {
@@ -1607,7 +1628,7 @@ public actor FlowEngine {
         let imported: ImportResult?
         let failure: String
         do {
-            (imported, failure) = try await importWithRetry(details)
+            (imported, failure) = try await importWithRetry(details, ownership: ownership)
         } catch is SourceUnavailable {
             // 来源整体不可用：行原样不动、不加次数，整条 Flow 等待。
             log("order \(order.id): source unavailable; waiting, nothing counted")
@@ -1617,6 +1638,8 @@ public actor FlowEngine {
         case nil:
             if try store.transition(order.id, expected: OrderState.open, to: .transferring) { try fail(order, Progress(), failure) }
             return .next
+        case .revokedEpoch:
+            return .exit(self.pairingId() == nil ? .notPaired : .desktopUnreachable)
         case .sourceMissing:
             try await settleSourceMissing(order, reason: "gone", discard: transferring)
             return .next
@@ -1626,38 +1649,33 @@ public actor FlowEngine {
         case let .localStorageFull(reason):
             log("order \(order.id): phone storage full (\(reason)); leaving the row as it is, nothing counted")
             return .exit(.localStorageFull)
-        case let .imported(hash, size):
+        case let .imported(handle, size):
             let details = details.withSize(size)
-            return try await releasingOnAbort(hash) {
+            let hash = handle.contentHash
+            return try await withHeldImport(handle) {
                 if let recorded = order.contentHash, recorded != hash {
                     // 同一版本读出了另一份字节（中断期间被原地改写、版本没跟上）：这一行的 lease 描述的那份内容已不存在——
                     // 源已删 + cancel_tuple；**现在的字节另起一行传**（不另起的话版本没变，扫描不再建行，这张就漏传了）。
                     guard try await self.settleSourceMissing(order, reason: "content_changed", discard: true) else {
-                        self.importer.release(hash)
                         return .next
                     }
                     let row = try self.store.insert(NewOrder(mediaId: order.mediaId, sourceVersion: order.sourceVersion, bucketId: order.bucketId, contentHash: hash, state: .transferring, pairingId: pairingId))
                     self.bump()
-                    return try await self.deliverAndCommit(row, hash: hash, details: details, progress: Progress(), round: round, pairingId: pairingId)
+                    return try await self.deliverAndCommit(row, handle: handle, details: details, progress: Progress(), round: round, pairingId: pairingId)
                 }
                 guard try self.store.transition(order.id, expected: OrderState.open, to: .transferring, contentHash: hash), var row = try self.store.get(order.id) else {
-                    self.importer.release(hash)
                     return .next
                 }
                 row.contentHash = hash
-                return try await self.deliverAndCommit(row, hash: hash, details: details, progress: Progress(), round: round, pairingId: pairingId)
+                return try await self.deliverAndCommit(row, handle: handle, details: details, progress: Progress(), round: round, pairingId: pairingId)
             }
         }
     }
 
-    /// 一次导入是一份资源：[body] 正常返回 = 它对每种结局作了交代；**异常退出一律放掉**（取消与失败是同一件事：这条路走不完了）。
-    private func releasingOnAbort<T>(_ hash: String, _ body: () async throws -> T) async throws -> T {
-        do {
-            return try await body()
-        } catch {
-            importer.release(hash)
-            throw error
-        }
+    /// #2476：单件导入句柄全退出作用域守卫——无论正常返回任一业务分支或异常/取消退出，离开作用域时一律按精确句柄释放（幂等）。
+    private func withHeldImport<T>(_ handle: ImportHandle, _ body: () async throws -> T) async throws -> T {
+        defer { importer.release(handle) }
+        return try await body()
     }
 
     /// 返回这一行是否由本次结掉（不在 OPEN 状态里的行不动）。
@@ -1667,8 +1685,6 @@ public actor FlowEngine {
         let settled = try store.transition(order.id, expected: OrderState.open, to: .skippedSourceMissing, countAttempt: false, contentHash: nil, advance: nil, scanTo: nil, audit: record)
         if settled {
             countOutcome(record)
-            // 此行内容不再需要（源缺失结案），放掉导入引用。
-            if let hash = order.contentHash { importer.release(hash) }
             if discard { await delivery.discardPartial(orderId: order.id, pairingId: order.pairingId) }
             bump()
         }
@@ -1686,12 +1702,13 @@ public actor FlowEngine {
     }
 
     /// 每张开始/结束各打一行日志（仅 hash 前缀、字节数、耗时，不含文件名）。
-    private func deliverAndCommit(_ order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
+    private func deliverAndCommit(_ order: Order, handle: ImportHandle, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
+        let hash = handle.contentHash
         let started = monotonic()
         let tag = "order \(order.id) hash=\(hash.prefix(8)) bytes=\(details.sizeBytes)"
         log("item start: \(tag)")
         do {
-            let result = try await deliverAndCommitBody(order, hash: hash, details: details, progress: progress, round: round, pairingId: pairingId)
+            let result = try await deliverAndCommitBody(order, handle: handle, details: details, progress: progress, round: round, pairingId: pairingId)
             let ended: String
             switch result {
             case .next: ended = "next"
@@ -1705,8 +1722,9 @@ public actor FlowEngine {
         }
     }
 
-    private func deliverAndCommitBody(_ order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
-        let request = DeliveryRequest(orderId: order.id, pairingId: pairingId, contentHash: hash, details: details)
+    private func deliverAndCommitBody(_ order: Order, handle: ImportHandle, details: MediaDetails, progress: Progress, round: Round, pairingId: String) async throws -> StepResult {
+        let hash = handle.contentHash
+        let request = DeliveryRequest(orderId: order.id, pairingId: pairingId, importHandle: handle, details: details)
         let sent = SentBytes()
         setStatus(LoopStatus(phase: .running, current: CurrentItem(orderId: order.id, fileName: details.fileName, bytesSent: 0, totalBytes: details.sizeBytes)))
         let attempt = try await deliverWithRetries(request, round: round, observed: sent)
@@ -1714,7 +1732,6 @@ public actor FlowEngine {
         switch attempt {
         case let .outcome(value): outcome = value
         case let .stop(wait):
-            importer.release(hash)
             return .exit(wait)
         }
         switch outcome {
@@ -1731,8 +1748,6 @@ public actor FlowEngine {
                 if try store.transition(order.id, expected: [.transferring], to: .confirmed, countAttempt: false, contentHash: nil, advance: progress.advance, scanTo: progress.scanTo, audit: record) {
                     countOutcome(record)
                     doneThisRound += 1
-                    // 桌面已收下内容，放掉导入引用与底层安全作用域/临时文件。
-                    importer.release(hash)
                     onSettled()
                     recovered("a photo was confirmed")
                     bump()
@@ -1765,8 +1780,7 @@ public actor FlowEngine {
             }
             return .next
         case .sourceMissing:
-            // 原图在供数期间被删 / 被改：源已删，不计失败；丢弃桌面半截、放掉导入。
-            importer.release(hash)
+            // 原图在供数期间被删 / 被改：源已删，不计失败；丢弃桌面半截（句柄由外层 withHeldImport 释放）。
             let record = itemAudit(AuditKinds.itemSourceMissing, order.mediaId, ["queueSequence": "\(order.id)"])
             if try store.transition(order.id, expected: [.transferring], to: .skippedSourceMissing, countAttempt: false, contentHash: nil, advance: progress.advance, scanTo: progress.scanTo, audit: record) {
                 countOutcome(record)
@@ -1776,11 +1790,10 @@ public actor FlowEngine {
             bump()
             return .next
         case let .itemFailure(reason):
-            importer.release(hash)
             try fail(order, progress, reason)
             return .next
         case let .pathFailure(reason):
-            // 路径失败：order 保持传输中以便续传，不计失败次数，退出循环并登记探测。
+            // 路径失败：order 保持传输中以便续传，不计失败次数，退出循环并登记探测（句柄由外层 withHeldImport 释放）。
             log("order \(order.id): path failure (\(reason)); leaving it resumable")
             return .exit(.desktopUnreachable)
         case let .peerFailure(kind, code):

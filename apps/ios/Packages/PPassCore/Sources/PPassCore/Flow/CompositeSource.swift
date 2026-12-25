@@ -168,31 +168,31 @@ public final class CompositeImporter: MediaImporter, @unchecked Sendable {
         return (others, bySourceId)
     }
 
-    public func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+    public func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         if MediaSourceRouting.isFolder(details.snapshot.mediaId) {
             guard let sourceId = MediaSourceRouting.sourceId(of: details.snapshot.mediaId),
                   let folder = folderSnapshot().byId[sourceId] else {
                 throw FolderMediaMissing()
             }
-            return try await folder.importMedia(details, onFetch: onFetch)
+            return try await folder.importMedia(details, ownership: ownership, onFetch: onFetch)
         }
-        return try await library.importMedia(details, onFetch: onFetch)
+        return try await library.importMedia(details, ownership: ownership, onFetch: onFetch)
     }
 
     /// 手选只来自 PhotoKit 路径。
-    public func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
-        try await library.importPicked(item, onFetch: onFetch)
+    public func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        try await library.importPicked(item, ownership: ownership, onFetch: onFetch)
     }
 
-    public func importPicked(_ item: PickedItem) async throws -> ImportResult {
-        try await library.importPicked(item, onFetch: { _ in })
+    public func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult {
+        try await library.importPicked(item, ownership: ownership, onFetch: { _ in })
     }
 
-    /// 广播给全部子导入器（各自幂等）：不做来源推断。
-    public func release(_ contentHash: String) {
-        library.release(contentHash)
+    /// 广播给全部子导入器（各自按精确 `importId` 释放、幂等）：不做来源推断。
+    public func release(_ handle: ImportHandle) {
+        library.release(handle)
         for importer in folderSnapshot().importers {
-            importer.release(contentHash)
+            importer.release(handle)
         }
     }
 }

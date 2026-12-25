@@ -210,6 +210,8 @@ internal fun flowProjection(context: Context, bucketIds: Set<Long>?, inScopeTota
 
 internal class AndroidFlowRuntime(
     val ownerKey: String,
+    val daemonNodeId: String,
+    val pairingId: String,
     val engine: FlowEngine,
     val store: OrderStore,
     val control: FlowControl,
@@ -229,29 +231,37 @@ internal class AndroidFlowRuntime(
     }
 }
 
-/** 断开配对时停止运行时并撤销权限，保留 order 表供同台桌面重连复用。 */
+/** 断开配对时停止运行时并撤销权限，保留 order 表供同台桌面重连复用；与新配对启用、令牌发放统一在 [pairingStateLock] 串行排序。 */
 internal fun clearFlowRuntime(context: Context, daemonNodeId: String) {
     val stale = synchronized(runtimeLock) {
-        runtime?.takeIf { it.ownerKey == daemonNodeId }?.also { runtime = null }
+        runtime?.takeIf { it.daemonNodeId == daemonNodeId }?.also { runtime = null }
     }
     stale?.shutdown()
-    runCatching { sharedNativeProvider?.setAllowedPeer(null) }.onFailure { PLog.w(TAG, "clearFlowRuntime: clearing allowed peer failed; ignoring", it) }
-    runCatching { sharedNativeProvider?.revoke("") }.onFailure { PLog.w(TAG, "clearFlowRuntime: revoke failed; ignoring", it) }
+    synchronized(pairingStateLock) {
+        activePairingOwnership = null
+        runCatching { sharedNativeProvider?.setAllowedPeer(null) }.onFailure { PLog.w(TAG, "clearFlowRuntime: clearing allowed peer failed; ignoring", it) }
+        runCatching { sharedNativeProvider?.revoke() }.onFailure { PLog.w(TAG, "clearFlowRuntime: revoke failed; ignoring", it) }
+    }
 }
 
-/** 有限等待运行时构造完成（避免原生 open 阻塞拖死所有调用入口）。 */
+internal fun flowRuntimeOwnerKey(daemonNodeId: String, pairingId: String): String =
+    "$daemonNodeId:$pairingId"
+
+/** 有限等待运行时构造完成（避免原生 open 阻塞拖死所有调用入口）；复用键纳入 `pairingId` 以区分同电脑重配。 */
 internal fun runtimeFor(context: Context): AndroidFlowRuntime? {
     val app = context.applicationContext
     val pairing = PairingStore(app.filesDir).load() ?: return null.also { PLog.i(TAG, "runtimeFor: not paired") }
     if (pairing.pairingId.isBlank()) return null.also { PLog.w(TAG, "runtimeFor: blank pairing id; refusing to build") }
-    val key = pairing.daemonNodeId
+    val key = flowRuntimeOwnerKey(pairing.daemonNodeId, pairing.pairingId)
     val task = synchronized(runtimeLock) {
         runtime?.let { live ->
             if (live.ownerKey == key) return live
             runtime = null
             live.shutdown()
         }
-        building?.takeIf { it.first == key }?.second ?: FutureTask { buildRuntime(app, key) }.also { future ->
+        building?.takeIf { it.first == key }?.second ?: FutureTask {
+            buildRuntime(app, pairing.daemonNodeId, pairing.pairingId, key)
+        }.also { future ->
             building = key to future
             thread(name = "ppass-flow-init") { future.run() }
         }
@@ -269,17 +279,25 @@ internal fun runtimeFor(context: Context): AndroidFlowRuntime? {
     }.also { PLog.i(TAG, "runtimeFor: ready=${it != null} in ${SystemClock.elapsedRealtime() - started}ms") }
 }
 
-private fun buildRuntime(app: Context, key: String): AndroidFlowRuntime {
+private fun buildRuntime(app: Context, daemonNodeId: String, pairingId: String, ownerKey: String): AndroidFlowRuntime {
     PLog.i(TAG, "buildRuntime: start")
     migrateLegacyFlowState(app.filesDir)
     val application = app as PPassApplication
     val writer = FlowWriter.start("ppass-flow-writer")
     val sqlite = SqliteOrderStore.open(app)
     val store = WriterGuardedOrderStore(sqlite, SingleThreadWrites(writer.thread))
-    val cleared = runBlocking(writer.dispatcher) { store.claimOwner(key, idFloor = System.currentTimeMillis()) }
+    val cleared = runBlocking(writer.dispatcher) { store.claimOwner(daemonNodeId, idFloor = System.currentTimeMillis()) }
     PLog.i(TAG, "buildRuntime: order store ready (cleared for a different desktop=$cleared)")
     val native = sharedNativeProvider(app)
-    native.setAllowedPeer(key)
+    synchronized(pairingStateLock) {
+        val targetPid = PairingId(pairingId)
+        if (activePairingOwnership != null && activePairingOwnership?.pairingId != targetPid) {
+            // 同电脑或跨电脑直接重配覆盖：先 revoke 递增代次作废旧配对在途导入，再启用新配对。
+            native.revoke()
+        }
+        native.setAllowedPeer(daemonNodeId)
+        activePairingOwnership = ImportOwnershipToken(targetPid, native.currentRevokeEpoch())
+    }
     PLog.i(TAG, "buildRuntime: native blobs provider ready")
     val bridge = IrohBlobsProviderBridge(native)
     val pairing: () -> Pairing? = { PairingStore(app.filesDir).load() }
@@ -308,7 +326,7 @@ private fun buildRuntime(app: Context, key: String): AndroidFlowRuntime {
     val sourceAlbumResolver = SourceAlbumResolver.forAndroid(app, folderRegistry)
     val delivery = NativeFlowDeliveryPort(
         bridge = bridge,
-        serve = { lease, _ -> importer.serve(lease) },
+        serve = { lease, _, reservationId -> importer.serve(lease, reservationId) },
         resolveSourceAlbum = sourceAlbumResolver::resolve,
         pairing = pairing,
         desktopFor = desktopFor,
@@ -413,6 +431,11 @@ private fun buildRuntime(app: Context, key: String): AndroidFlowRuntime {
             }
         },
         pairingId = { pairing()?.pairingId?.takeIf { it.isNotBlank() }?.let(::PairingId) },
+        importOwnership = { pid ->
+            synchronized(pairingStateLock) {
+                activePairingOwnership?.takeIf { it.pairingId == pid }
+            }
+        },
         scope = scope,
         io = Dispatchers.IO,
         log = androidLog,
@@ -438,12 +461,13 @@ private fun buildRuntime(app: Context, key: String): AndroidFlowRuntime {
     FlowForegroundHandoff.onLost = { reason -> engine.onForegroundLost(reason) }
     scope.launch { engine.status.collect { application.networkIdleReaper.setEngineBusy(it.phase != LoopPhase.IDLE) } }
     engine.start()
-    val built = AndroidFlowRuntime(key, engine, store, control, bridge, route, writer, scope, sqlite, scopeTimeOf) {
+    val built = AndroidFlowRuntime(ownerKey, daemonNodeId, pairingId, engine, store, control, bridge, route, writer, scope, sqlite, scopeTimeOf) {
         application.networkIdleReaper.setEngineBusy(false)
     }
     synchronized(runtimeLock) {
         val current = PairingStore(app.filesDir).load()
-        if (current?.daemonNodeId != key) {
+        val currentKey = current?.takeIf { it.pairingId.isNotBlank() }?.let { flowRuntimeOwnerKey(it.daemonNodeId, it.pairingId) }
+        if (currentKey != ownerKey) {
             PLog.w(TAG, "buildRuntime: pairing moved during construction; discarding")
             built.shutdown()
             building = null
@@ -490,6 +514,10 @@ private fun sharedNativeProvider(context: Context): AndroidNativeIrohBlobsProvid
 private val runtimeLock = Any()
 private var runtime: AndroidFlowRuntime? = null
 private var building: Pair<String, FutureTask<AndroidFlowRuntime>>? = null
+
+/** 统一排序撤配 `revoke()`、新配对启用与 `(pairingId, expectedEpoch)` 令牌发放，防止同电脑重配竞态。 */
+private val pairingStateLock = Any()
+private var activePairingOwnership: ImportOwnershipToken? = null
 
 private const val INIT_TIMEOUT_MS = 20_000L
 private const val WORKER_CHECK_BUDGET_MS = 8 * 60 * 1000L
