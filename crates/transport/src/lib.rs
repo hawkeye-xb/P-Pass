@@ -27,9 +27,11 @@ pub use blobs::{
     DEFAULT_PLAYBACK_TAG_TTL, EXPORT_TEMP_SUFFIX,
 };
 pub use conninfo::{ConnInfo, ConnectionStatus, PathKind};
+#[doc(hidden)]
+pub use iroh_impl::BeforeInsertHook;
 pub use iroh_impl::{
-    node_id_from_secret_key, Admission, BiStream, Incoming, IrohTransport, PeerAddr,
-    TransportConfig,
+    node_id_from_secret_key, Admission, BiStream, Incoming, IrohTransport, MonotonicClock,
+    PeerAddr, TransportConfig,
 };
 pub use pair_link::{parse_pair_link, PairLink};
 /// IOS-05 (#312)：内核改名为平台中立的 [`BlobsProvider`] 之前的名字。现有

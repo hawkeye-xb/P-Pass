@@ -360,6 +360,7 @@ impl Router {
     pub async fn serve_conn(&self, conn: Incoming) {
         let peer = conn.peer();
         let Some(mut class) = self.classify(peer) else {
+            conn.close_not_paired();
             return; // 已出示令牌那一类的名额满了：断开，不读任何流
         };
         // #1269：还没出示令牌的连接，从建立起只活 `unproven_ttl`。

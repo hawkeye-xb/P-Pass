@@ -110,6 +110,16 @@ async fn connection_cache_reuses_a_key_but_keeps_alpns_separate() {
     let server = IrohTransport::bind(TransportConfig::loopback(alpns.clone()))
         .await
         .expect("bind server");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let provider = transport::Blobs::open(&server, &dir.path().join("provider-store"))
+        .await
+        .expect("open provider store");
+    let gate: transport::PeerGate = std::sync::Arc::new(
+        |_peer: NodeId| -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+            Box::pin(async { true })
+        },
+    );
+    provider.attach_to_listener(gate);
     let client = IrohTransport::bind(TransportConfig::loopback(alpns))
         .await
         .expect("bind client");
@@ -120,7 +130,8 @@ async fn connection_cache_reuses_a_key_but_keeps_alpns_separate() {
         let ctrl = next(&mut incoming).await.expect("ctrl connection");
         assert_eq!(ctrl.alpn(), ALPN_CTRL);
         let _first_stream = ctrl.accept_bi().await.expect("first ctrl stream");
-        tokio::time::timeout(Duration::from_secs(1), ctrl.accept_bi()).await
+        let second = tokio::time::timeout(Duration::from_secs(1), ctrl.accept_bi()).await;
+        (second, ctrl)
     });
 
     let mut first = client
@@ -144,8 +155,9 @@ async fn connection_cache_reuses_a_key_but_keeps_alpns_separate() {
         .await
         .expect("blobs stream");
 
+    let (second_res, _ctrl_guard) = server_task.await.expect("server task");
     assert!(
-        server_task.await.expect("server task").is_ok(),
+        second_res.is_ok(),
         "a second stream on the same (peer, ALPN) must arrive on the original connection"
     );
     let ctrl_path = client.path_of(server_id, ALPN_CTRL).expect("ctrl path");
@@ -155,6 +167,8 @@ async fn connection_cache_reuses_a_key_but_keeps_alpns_separate() {
     assert_eq!(ctrl_path.path, Some(PathKind::Lan));
     assert_eq!(blobs_path.path, Some(PathKind::Lan));
 
+    drop(_ctrl_guard);
+    provider.close().await;
     client.close().await;
     server.close().await;
 }
@@ -287,14 +301,19 @@ async fn close_peer_closes_a_long_lived_connection_shadowed_by_a_later_short_one
     drop(short);
     phone_again.close_peer(server_id);
     for _ in 0..50 {
-        if server.path_of(phone.node_id(), ALPN_CTRL).is_none() {
+        if server.inbound_live_ids(phone.node_id()).len() == 1 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert_eq!(
+        server.inbound_live_ids(phone.node_id()).len(),
+        1,
+        "短连接关闭后，长连接仍独立存活于入站追踪表且不被覆盖"
+    );
     assert!(
-        server.path_of(phone.node_id(), ALPN_CTRL).is_none(),
-        "前提：长连接的缓存登记已被短连接覆盖并摘掉"
+        server.path_of(phone.node_id(), ALPN_CTRL).is_some(),
+        "入站表隔离后，短连接退出不再让存活的长连接从路径快照消失"
     );
 
     assert!(

@@ -5,8 +5,10 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -160,6 +162,16 @@ impl std::str::FromStr for PeerAddr {
 /// Connections unused for this duration are explicitly closed by the cache reaper.
 const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Monotonic clock provider (production uses [`Instant::now`]; tests may inject
+/// a deterministic monotonic clock).
+pub type MonotonicClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// Test-only async hook invoked after a raw QUIC dial finishes and before the
+/// new connection is inserted into [`OutboundTable`].
+#[doc(hidden)]
+pub type BeforeInsertHook =
+    Arc<dyn Fn(NodeId, &str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct ConnectionKey {
     peer: NodeId,
@@ -175,72 +187,342 @@ impl ConnectionKey {
     }
 }
 
-struct CachedConnection {
+struct ReusableSlot {
+    stable_id: usize,
+}
+
+struct OutboundRecord {
+    peer: NodeId,
+    /// `Some` = reusable pool entry; `None` = desktop `dial_dedicated` connection.
+    key: Option<ConnectionKey>,
+    /// Marked true when replaced by redial or retired on stall.
+    superseded: bool,
+    /// Close reason executed outside the lock when the tail lease drops.
+    close_when_idle: Option<&'static [u8]>,
+    /// `peer_epochs[peer]` snapshot captured when the dial started.
+    epoch: u64,
     conn: Connection,
-    last_stream_at: Instant,
+    active_leases: usize,
+    last_idle_at: Instant,
 }
 
-/// One live QUIC connection per `(NodeId, ALPN)`. QUIC multiplexes streams,
-/// so callers share the connection instead of building a traditional pool.
+/// Single-lock outbound connection ledger separating reusable `(peer, ALPN)`
+/// slots from all live outbound connections (`stable_id`) and monotonic peer
+/// revocation epochs (`peer_epochs`).
 #[derive(Default)]
-struct ConnectionCache {
-    entries: HashMap<ConnectionKey, CachedConnection>,
+struct OutboundTable {
+    reusable: HashMap<ConnectionKey, ReusableSlot>,
+    live_outbound: HashMap<usize, OutboundRecord>,
+    peer_epochs: HashMap<NodeId, u64>,
 }
 
-impl ConnectionCache {
-    fn get_live(&mut self, peer: NodeId, alpn: &str) -> Option<Connection> {
-        let key = ConnectionKey::new(peer, alpn);
-        let entry = self.entries.get_mut(&key)?;
-        if entry.conn.close_reason().is_some() {
-            self.entries.remove(&key);
-            return None;
-        }
-        entry.last_stream_at = Instant::now();
-        Some(entry.conn.clone())
+struct EvictedConnection {
+    peer: NodeId,
+    alpn: String,
+    idle_ms: u128,
+    conn: Connection,
+}
+
+enum InsertReusableOutcome {
+    Inserted {
+        stable_id: usize,
+        replaced_to_close: Option<(Connection, &'static [u8])>,
+    },
+    EpochMismatch,
+}
+
+enum InsertDedicatedOutcome {
+    Inserted { stable_id: usize },
+    EpochMismatch,
+}
+
+struct AcquireReusableResult {
+    hit: Option<(usize, Connection)>,
+    stale_to_close: Option<(Connection, &'static [u8])>,
+}
+
+impl OutboundTable {
+    fn epoch_of(&self, peer: NodeId) -> u64 {
+        self.peer_epochs.get(&peer).copied().unwrap_or(0)
     }
 
-    fn insert(&mut self, peer: NodeId, alpn: &str, conn: Connection) {
-        self.entries.insert(
-            ConnectionKey::new(peer, alpn),
-            CachedConnection {
+    fn acquire_reusable_at(
+        &mut self,
+        peer: NodeId,
+        alpn: &str,
+        expected_epoch: u64,
+    ) -> AcquireReusableResult {
+        let key = ConnectionKey::new(peer, alpn);
+        let Some(slot) = self.reusable.get(&key).map(|s| s.stable_id) else {
+            return AcquireReusableResult {
+                hit: None,
+                stale_to_close: None,
+            };
+        };
+        let current_epoch = self.epoch_of(peer);
+        let is_live = match self.live_outbound.get_mut(&slot) {
+            Some(rec)
+                if rec.conn.close_reason().is_none()
+                    && !rec.superseded
+                    && rec.epoch == current_epoch
+                    && current_epoch == expected_epoch =>
+            {
+                rec.active_leases += 1;
+                return AcquireReusableResult {
+                    hit: Some((slot, rec.conn.clone())),
+                    stale_to_close: None,
+                };
+            }
+            Some(_) => false,
+            None => false,
+        };
+        debug_assert!(!is_live);
+        if current_epoch != expected_epoch {
+            return AcquireReusableResult {
+                hit: None,
+                stale_to_close: None,
+            };
+        }
+        self.reusable.remove(&key);
+        let stale_to_close = if self
+            .live_outbound
+            .get(&slot)
+            .is_some_and(|rec| rec.active_leases == 0)
+        {
+            self.live_outbound.remove(&slot).and_then(|rec| {
+                if rec.conn.close_reason().is_none() {
+                    let reason = rec.close_when_idle.unwrap_or(b"connection superseded");
+                    Some((rec.conn, reason))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        AcquireReusableResult {
+            hit: None,
+            stale_to_close,
+        }
+    }
+
+    fn insert_reusable(
+        &mut self,
+        peer: NodeId,
+        alpn: &str,
+        dial_epoch: u64,
+        conn: Connection,
+        now: Instant,
+    ) -> InsertReusableOutcome {
+        if self.epoch_of(peer) != dial_epoch {
+            return InsertReusableOutcome::EpochMismatch;
+        }
+        let key = ConnectionKey::new(peer, alpn);
+        let stable_id = conn.stable_id();
+        let mut replaced_to_close = None;
+        if let Some(old_slot) = self
+            .reusable
+            .insert(key.clone(), ReusableSlot { stable_id })
+        {
+            if old_slot.stable_id != stable_id {
+                if let Some(old) = self.live_outbound.get_mut(&old_slot.stable_id) {
+                    old.superseded = true;
+                    if old.active_leases == 0 {
+                        if let Some(removed) = self.live_outbound.remove(&old_slot.stable_id) {
+                            if removed.conn.close_reason().is_none() {
+                                let reason =
+                                    removed.close_when_idle.unwrap_or(b"connection superseded");
+                                replaced_to_close = Some((removed.conn, reason));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.live_outbound.insert(
+            stable_id,
+            OutboundRecord {
+                peer,
+                key: Some(key),
+                superseded: false,
+                close_when_idle: None,
+                epoch: dial_epoch,
                 conn,
-                last_stream_at: Instant::now(),
+                active_leases: 1,
+                last_idle_at: now,
             },
         );
+        InsertReusableOutcome::Inserted {
+            stable_id,
+            replaced_to_close,
+        }
     }
 
-    fn latest_live(&mut self, peer: NodeId) -> Option<Connection> {
-        let now = Instant::now();
-        let key = self
-            .entries
-            .iter()
-            .filter(|(key, entry)| key.peer == peer && entry.conn.close_reason().is_none())
-            .max_by_key(|(_, entry)| entry.last_stream_at)
-            .map(|(key, _)| key.clone())?;
-        let entry = self.entries.get_mut(&key).expect("cache key exists");
-        entry.last_stream_at = now;
-        Some(entry.conn.clone())
+    fn insert_dedicated(
+        &mut self,
+        peer: NodeId,
+        dial_epoch: u64,
+        conn: Connection,
+        now: Instant,
+    ) -> InsertDedicatedOutcome {
+        if self.epoch_of(peer) != dial_epoch {
+            return InsertDedicatedOutcome::EpochMismatch;
+        }
+        let stable_id = conn.stable_id();
+        self.live_outbound.insert(
+            stable_id,
+            OutboundRecord {
+                peer,
+                key: None,
+                superseded: false,
+                close_when_idle: Some(b"dedicated closed"),
+                epoch: dial_epoch,
+                conn,
+                active_leases: 1,
+                last_idle_at: now,
+            },
+        );
+        InsertDedicatedOutcome::Inserted { stable_id }
     }
 
-    fn evict_idle(&mut self, now: Instant) -> Vec<Connection> {
-        let mut stale = Vec::new();
-        self.entries.retain(|_, entry| {
-            let closed = entry.conn.close_reason().is_some();
-            let idle = now.duration_since(entry.last_stream_at) >= CONNECTION_IDLE_TIMEOUT;
-            if !closed && idle {
-                stale.push(entry.conn.clone());
+    fn supersede_reusable_if_same(&mut self, peer: NodeId, alpn: &str, stable_id: usize) {
+        let key = ConnectionKey::new(peer, alpn);
+        if self
+            .reusable
+            .get(&key)
+            .is_some_and(|slot| slot.stable_id == stable_id)
+        {
+            self.reusable.remove(&key);
+        }
+        if let Some(rec) = self.live_outbound.get_mut(&stable_id) {
+            rec.superseded = true;
+        }
+    }
+
+    fn retire_stalled(&mut self, stable_id: usize) -> Option<Connection> {
+        let rec = self.live_outbound.get_mut(&stable_id)?;
+        if let Some(ref key) = rec.key {
+            if self
+                .reusable
+                .get(key)
+                .is_some_and(|slot| slot.stable_id == stable_id)
+            {
+                self.reusable.remove(key);
             }
-            !closed && !idle
-        });
-        stale
+        }
+        rec.superseded = true;
+        rec.close_when_idle = Some(b"fetch stalled");
+        if rec.active_leases <= 1 && rec.conn.close_reason().is_none() {
+            Some(rec.conn.clone())
+        } else {
+            None
+        }
     }
 
-    /// #1119：取出这台设备的全部缓存连接（任意 ALPN），交给调用方关闭。
-    fn take_peer(&mut self, peer: NodeId) -> Vec<Connection> {
+    fn release_lease(
+        &mut self,
+        stable_id: usize,
+        now: Instant,
+    ) -> Option<(Connection, &'static [u8])> {
+        let rec = self.live_outbound.get_mut(&stable_id)?;
+        rec.active_leases = rec.active_leases.saturating_sub(1);
+        if rec.active_leases > 0 {
+            return None;
+        }
+        rec.last_idle_at = now;
+        let already_closed = rec.conn.close_reason().is_some();
+        let should_remove = rec.superseded || rec.close_when_idle.is_some() || already_closed;
+        if !should_remove {
+            return None;
+        }
+        let rec = self.live_outbound.remove(&stable_id)?;
+        if let Some(ref key) = rec.key {
+            if self
+                .reusable
+                .get(key)
+                .is_some_and(|slot| slot.stable_id == stable_id)
+            {
+                self.reusable.remove(key);
+            }
+        }
+        if already_closed {
+            return None;
+        }
+        let reason = rec.close_when_idle.unwrap_or(b"connection superseded");
+        Some((rec.conn, reason))
+    }
+
+    fn on_connection_closed(&mut self, stable_id: usize) {
+        if let Some(rec) = self.live_outbound.remove(&stable_id) {
+            if let Some(ref key) = rec.key {
+                if self
+                    .reusable
+                    .get(key)
+                    .is_some_and(|slot| slot.stable_id == stable_id)
+                {
+                    self.reusable.remove(key);
+                }
+            }
+        }
+    }
+
+    fn evict_idle(&mut self, now: Instant, idle_timeout: Duration) -> Vec<EvictedConnection> {
+        let mut to_evict = Vec::new();
+        let mut closed_ids = Vec::new();
+        for (&stable_id, rec) in &self.live_outbound {
+            if rec.conn.close_reason().is_some() {
+                closed_ids.push(stable_id);
+                continue;
+            }
+            if rec.active_leases == 0
+                && !rec.superseded
+                && rec.key.is_some()
+                && now.saturating_duration_since(rec.last_idle_at) >= idle_timeout
+            {
+                to_evict.push(stable_id);
+            }
+        }
+        for id in closed_ids {
+            self.on_connection_closed(id);
+        }
+        let mut evicted = Vec::with_capacity(to_evict.len());
+        for id in to_evict {
+            if let Some(rec) = self.live_outbound.remove(&id) {
+                let alpn = if let Some(ref key) = rec.key {
+                    if self
+                        .reusable
+                        .get(key)
+                        .is_some_and(|slot| slot.stable_id == id)
+                    {
+                        self.reusable.remove(key);
+                    }
+                    key.alpn.clone()
+                } else {
+                    String::from_utf8_lossy(rec.conn.alpn()).into_owned()
+                };
+                evicted.push(EvictedConnection {
+                    peer: rec.peer,
+                    alpn,
+                    idle_ms: now.saturating_duration_since(rec.last_idle_at).as_millis(),
+                    conn: rec.conn,
+                });
+            }
+        }
+        evicted
+    }
+
+    /// Atomically advance `peer_epochs[peer]` and drain every live outbound
+    /// connection belonging to `peer` (reusable, superseded in-flight, and
+    /// desktop `dial_dedicated`).
+    fn take_peer_and_bump_epoch(&mut self, peer: NodeId) -> Vec<Connection> {
+        *self.peer_epochs.entry(peer).or_insert(0) += 1;
+        self.reusable.retain(|key, _| key.peer != peer);
         let mut taken = Vec::new();
-        self.entries.retain(|key, entry| {
-            if key.peer == peer {
-                taken.push(entry.conn.clone());
+        self.live_outbound.retain(|_, rec| {
+            if rec.peer == peer {
+                if rec.conn.close_reason().is_none() {
+                    taken.push(rec.conn.clone());
+                }
                 false
             } else {
                 true
@@ -249,43 +531,181 @@ impl ConnectionCache {
         taken
     }
 
-    fn remove_if_same(&mut self, key: &ConnectionKey, conn: &Connection) {
-        if self
-            .entries
-            .get(key)
-            .is_some_and(|entry| entry.conn.stable_id() == conn.stable_id())
-        {
-            self.entries.remove(key);
+    fn snapshot_live_peer(&self, peer: NodeId) -> Option<Connection> {
+        let current_epoch = self.epoch_of(peer);
+        self.live_outbound
+            .values()
+            .filter(|rec| {
+                rec.peer == peer && rec.epoch == current_epoch && rec.conn.close_reason().is_none()
+            })
+            .max_by_key(|rec| {
+                (
+                    rec.active_leases > 0,
+                    rec.last_idle_at,
+                    rec.conn.stable_id(),
+                )
+            })
+            .map(|rec| rec.conn.clone())
+    }
+
+    fn snapshot_live_key(&self, peer: NodeId, alpn: &str) -> Option<Connection> {
+        let current_epoch = self.epoch_of(peer);
+        let key = ConnectionKey::new(peer, alpn);
+        if let Some(slot) = self.reusable.get(&key) {
+            if let Some(rec) = self.live_outbound.get(&slot.stable_id) {
+                if rec.epoch == current_epoch
+                    && !rec.superseded
+                    && rec.conn.close_reason().is_none()
+                {
+                    return Some(rec.conn.clone());
+                }
+            }
+        }
+        self.live_outbound
+            .values()
+            .filter(|rec| {
+                rec.peer == peer
+                    && rec.epoch == current_epoch
+                    && rec.conn.alpn() == alpn.as_bytes()
+                    && rec.conn.close_reason().is_none()
+            })
+            .max_by_key(|rec| {
+                (
+                    rec.active_leases > 0,
+                    rec.last_idle_at,
+                    rec.conn.stable_id(),
+                )
+            })
+            .map(|rec| rec.conn.clone())
+    }
+}
+
+pub(crate) struct ConnectionLease {
+    table: Weak<Mutex<OutboundTable>>,
+    stable_id: usize,
+    clock: MonotonicClock,
+}
+
+impl Drop for ConnectionLease {
+    fn drop(&mut self) {
+        let Some(table) = self.table.upgrade() else {
+            return;
+        };
+        let to_close = {
+            let mut guard = match table.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.release_lease(self.stable_id, (self.clock)())
+        };
+        if let Some((conn, reason)) = to_close {
+            conn.close(0u32.into(), reason);
         }
     }
 }
 
-fn spawn_connection_reaper(cache: Weak<Mutex<ConnectionCache>>) {
+pub(crate) struct LeasedConnection {
+    pub(crate) conn: Connection,
+    pub(crate) lease: ConnectionLease,
+}
+
+impl LeasedConnection {
+    pub(crate) fn stable_id(&self) -> usize {
+        self.lease.stable_id
+    }
+
+    pub(crate) fn path_status(&self) -> ConnectionStatus {
+        status_of_live(classify(&path_facts(&self.conn)))
+    }
+}
+
+/// Managed desktop `dial_dedicated` connection tracked in `OutboundTable::live_outbound`.
+#[derive(Clone)]
+pub(crate) struct DedicatedConnection(Arc<LeasedConnection>);
+
+impl DedicatedConnection {
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.0.conn
+    }
+
+    pub(crate) fn stable_id(&self) -> usize {
+        self.0.stable_id()
+    }
+
+    pub(crate) fn close_now(&self, reason: &[u8]) {
+        self.0.conn.close(0u32.into(), reason);
+    }
+}
+
+fn peer_prefix(peer: NodeId) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        peer.0[0], peer.0[1], peer.0[2], peer.0[3]
+    )
+}
+
+fn run_evict_idle(
+    outbound: &Arc<Mutex<OutboundTable>>,
+    idle_timeout: Duration,
+    now: Instant,
+) -> usize {
+    let stale = outbound
+        .lock()
+        .expect("outbound table lock")
+        .evict_idle(now, idle_timeout);
+    let count = stale.len();
+    for item in stale {
+        item.conn.close(0u32.into(), b"connection cache idle");
+        tracing::info!(
+            peer = %peer_prefix(item.peer),
+            alpn = %item.alpn,
+            idle_ms = item.idle_ms,
+            "evicted idle outbound connection"
+        );
+    }
+    count
+}
+
+fn spawn_connection_reaper(
+    outbound: Weak<Mutex<OutboundTable>>,
+    idle_timeout: Duration,
+    clock: MonotonicClock,
+) {
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(CONNECTION_IDLE_TIMEOUT);
+        let mut tick = tokio::time::interval(idle_timeout);
         loop {
             tick.tick().await;
-            let Some(cache) = cache.upgrade() else {
+            let Some(outbound) = outbound.upgrade() else {
                 return;
             };
-            let stale = cache
-                .lock()
-                .expect("connection cache lock")
-                .evict_idle(Instant::now());
-            for conn in stale {
-                conn.close(0u32.into(), b"connection cache idle");
-            }
+            let _ = run_evict_idle(&outbound, idle_timeout, (clock)());
         }
     });
 }
 
+struct InboundRecord {
+    peer: NodeId,
+    accepted_seq: u64,
+    conn: Connection,
+}
+
 /// #1119：登记一条入站连接，连接关闭时自动移除。
-fn track_inbound(inbound: &InboundConnections, peer: NodeId, conn: Connection) {
+fn track_inbound(
+    inbound: &InboundConnections,
+    inbound_seq: &AtomicU64,
+    peer: NodeId,
+    conn: Connection,
+) {
     let id = conn.stable_id();
-    inbound
-        .lock()
-        .expect("inbound connections lock")
-        .insert(id, (peer, conn.clone()));
+    let accepted_seq = inbound_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    inbound.lock().expect("inbound connections lock").insert(
+        id,
+        InboundRecord {
+            peer,
+            accepted_seq,
+            conn: conn.clone(),
+        },
+    );
     let weak = Arc::downgrade(inbound);
     tokio::spawn(async move {
         let _ = conn.closed().await;
@@ -298,31 +718,31 @@ fn track_inbound(inbound: &InboundConnections, peer: NodeId, conn: Connection) {
     });
 }
 
-fn watch_connection_close(
-    cache: Weak<Mutex<ConnectionCache>>,
-    key: ConnectionKey,
-    conn: Connection,
-) {
+fn watch_outbound_close(outbound: Weak<Mutex<OutboundTable>>, stable_id: usize, conn: Connection) {
     tokio::spawn(async move {
         let _ = conn.closed().await;
-        if let Some(cache) = cache.upgrade() {
-            cache
+        if let Some(outbound) = outbound.upgrade() {
+            outbound
                 .lock()
-                .expect("connection cache lock")
-                .remove_if_same(&key, &conn);
+                .expect("outbound table lock")
+                .on_connection_closed(stable_id);
         }
     });
 }
 
 type ConnectGate = Arc<tokio::sync::Mutex<()>>;
 
-/// The iroh transport: one QUIC endpoint plus its keyed connection cache.
+/// The iroh transport: one QUIC endpoint plus its outbound lease table and
+/// isolated inbound connection tracker.
 #[derive(Clone)]
 pub struct IrohTransport {
     ep: Endpoint,
     /// Peer address book, fed by [`Self::add_peer`] (pairing/tickets).
     peers: Arc<Mutex<lru::LruCache<NodeId, EndpointAddr>>>,
-    connections: Arc<Mutex<ConnectionCache>>,
+    outbound: Arc<Mutex<OutboundTable>>,
+    idle_timeout: Duration,
+    clock: MonotonicClock,
+    before_insert_hook: Arc<Mutex<Option<BeforeInsertHook>>>,
     /// One gate per `(peer, ALPN)`: serializes cache misses for the SAME key
     /// so concurrent requests cannot perform duplicate handshakes before
     /// either inserts its connection. NET-26 (#419): this used to be a
@@ -335,11 +755,10 @@ pub struct IrohTransport {
     /// here instead of the ctrl stream (one endpoint = one accept queue;
     /// a daemon serving both planes shares the loop, T-033).
     blobs_handler: Arc<Mutex<Option<crate::blobs::GatedBlobs>>>,
-    /// #1119：每一条仍活着的入站连接（按 QUIC stable id）。连接缓存按
-    /// (设备, ALPN) 只记一条，客户端每次请求新开连接时长连接（订阅）的登记会被
-    /// 覆盖；`close_peer` 要关掉一台设备的**全部**连接，靠的是这张表（三星真机
-    /// E3 抓到：订阅开着，`close_peer` 却一条都没找到）。
+    /// #1119 / #2475：每一条仍活着的入站连接（按 QUIC stable id 物理隔离，
+    /// 不进入出站缓存，也不参与出站空闲清扫）。
     inbound: InboundConnections,
+    inbound_seq: Arc<AtomicU64>,
     /// #1122：入站连接的准入判据（见 [`Self::set_admission`]）。
     admission: AdmissionSlot,
     /// #1270：本端点自己配置的中继（[`own_relays`]）。对端在请求里上报的地址，只留下
@@ -393,7 +812,7 @@ impl iroh::endpoint::EndpointHooks for AdmissionHook {
     }
 }
 
-type InboundConnections = Arc<Mutex<HashMap<usize, (NodeId, Connection)>>>;
+type InboundConnections = Arc<Mutex<HashMap<usize, InboundRecord>>>;
 
 /// #1270：本端点自己用的那组中继，与 [`IrohTransport::bind`] 交给 builder 的一致：配置里的
 /// 自定义中继；没配且开着 n0 服务时是 n0 预设的默认中继（同一个 `default_relay_mode()`）；
@@ -449,6 +868,28 @@ pub fn node_id_from_secret_key(bytes: &[u8; 32]) -> NodeId {
 
 impl IrohTransport {
     pub async fn bind(cfg: TransportConfig) -> Result<Self> {
+        Self::bind_with_policy(cfg, CONNECTION_IDLE_TIMEOUT, Arc::new(Instant::now), true).await
+    }
+
+    /// Test seam: bind with an injectable monotonic clock, custom idle timeout,
+    /// and optional background reaper so idle eviction can be driven
+    /// deterministically via [`Self::evict_idle_now`].
+    #[doc(hidden)]
+    pub async fn bind_for_lease_test(
+        cfg: TransportConfig,
+        idle_timeout: Duration,
+        clock: MonotonicClock,
+        spawn_reaper: bool,
+    ) -> Result<Self> {
+        Self::bind_with_policy(cfg, idle_timeout, clock, spawn_reaper).await
+    }
+
+    async fn bind_with_policy(
+        cfg: TransportConfig,
+        idle_timeout: Duration,
+        clock: MonotonicClock,
+        spawn_reaper: bool,
+    ) -> Result<Self> {
         let mut builder = if cfg.n0_services {
             Endpoint::builder(presets::N0)
         } else {
@@ -491,8 +932,10 @@ impl IrohTransport {
             .await
             .map_err(|e| TransportError::Bind(e.to_string()))?;
 
-        let connections = Arc::<Mutex<ConnectionCache>>::default();
-        spawn_connection_reaper(Arc::downgrade(&connections));
+        let outbound = Arc::<Mutex<OutboundTable>>::default();
+        if spawn_reaper {
+            spawn_connection_reaper(Arc::downgrade(&outbound), idle_timeout, Arc::clone(&clock));
+        }
         Ok(Self {
             ep,
             peers: Arc::new(Mutex::new(lru::LruCache::new(
@@ -500,10 +943,14 @@ impl IrohTransport {
             ))),
             admission,
             relays: Arc::new(relays),
-            connections,
+            outbound,
+            idle_timeout,
+            clock,
+            before_insert_hook: Arc::default(),
             connect_gates: Arc::default(),
             blobs_handler: Arc::default(),
             inbound: Arc::default(),
+            inbound_seq: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -558,31 +1005,65 @@ impl IrohTransport {
         self.ep.bound_sockets()
     }
 
+    /// Shared read-only connection selector for [`Self::connection_status`] and
+    /// [`Self::conn_info`]. Prefers live outbound connections and falls back to
+    /// the latest live inbound connection without refreshing `last_idle_at` or
+    /// holding any lock across `path_facts`.
+    fn select_snapshot_connection(&self, peer: NodeId) -> Option<Connection> {
+        let outbound_conn = {
+            let table = self.outbound.lock().expect("outbound table lock");
+            table.snapshot_live_peer(peer)
+        };
+        if outbound_conn.is_some() {
+            return outbound_conn;
+        }
+        let inbound = self.inbound.lock().expect("inbound connections lock");
+        inbound
+            .values()
+            .filter(|rec| rec.peer == peer && rec.conn.close_reason().is_none())
+            .max_by_key(|rec| rec.accepted_seq)
+            .map(|rec| rec.conn.clone())
+    }
+
     /// T-090: neutral connection status of one peer, for `devices.list`.
     ///
-    /// This legacy peer-only projection selects the most recently used live
-    /// cached connection. New transport callers that need ALPN-specific facts
-    /// use [`Self::path_of`].
+    /// Pure read-only snapshot shared with [`Self::conn_info`]: prefers live
+    /// outbound connections and falls back to the latest live inbound
+    /// connection without refreshing idle timestamps.
     pub fn connection_status(&self, peer: NodeId) -> ConnectionStatus {
-        let mut cache = self.connections.lock().expect("connection cache lock");
-        let Some(conn) = cache.latest_live(peer) else {
+        let Some(conn) = self.select_snapshot_connection(peer) else {
             return ConnectionStatus::Offline;
         };
         status_of_live(classify(&path_facts(&conn)))
     }
 
-    /// Return the current path facts for one cached `(peer, ALPN)` connection.
-    /// No cache entry or a connection closed by either endpoint yields `None`.
+    /// Return the current path facts for one live `(peer, ALPN)` connection
+    /// (outbound first, falling back to the latest live inbound connection).
+    /// Pure read-only: never refreshes `last_idle_at`.
     pub fn path_of(&self, peer: NodeId, alpn: &str) -> Option<ConnInfo> {
-        let conn = self
-            .connections
-            .lock()
-            .expect("connection cache lock")
-            .get_live(peer, alpn)?;
+        let outbound_conn = {
+            let table = self.outbound.lock().expect("outbound table lock");
+            table.snapshot_live_key(peer, alpn)
+        };
+        let conn = match outbound_conn {
+            Some(conn) => Some(conn),
+            None => {
+                let inbound = self.inbound.lock().expect("inbound connections lock");
+                inbound
+                    .values()
+                    .filter(|rec| {
+                        rec.peer == peer
+                            && rec.conn.alpn() == alpn.as_bytes()
+                            && rec.conn.close_reason().is_none()
+                    })
+                    .max_by_key(|rec| rec.accepted_seq)
+                    .map(|rec| rec.conn.clone())
+            }
+        }?;
         Some(classify(&path_facts(&conn)))
     }
 
-    /// Exact route verdict for one live `(peer, ALPN)` cache entry. Absence
+    /// Exact route verdict for one live `(peer, ALPN)` connection. Absence
     /// after a successful connect is represented as `Unknown`, never as
     /// `Offline`: callers use this while a higher-level operation is active.
     pub fn path_status_of(&self, peer: NodeId, alpn: &str) -> ConnectionStatus {
@@ -591,40 +1072,125 @@ impl IrohTransport {
             .unwrap_or(ConnectionStatus::Unknown)
     }
 
-    /// #1119：这台设备的配对记录已删除——用 iroh 自带的 `Connection::close`
-    /// 关掉与它的全部连接（控制面、下载，以及 blobs 处理器里在服务的连接），
-    /// 不等空闲回收。对端看到关闭码 [`crate::UNPAIRED_CLOSE_CODE`]。之后它再连
-    /// 进来，每个请求照常过 authz（没有配对记录 ⇒ 只剩配对那扇门）。返回关掉了
-    /// 几条连接（同一连接只算一次）。
+    /// #1119 / #2475：这台设备的配对记录已删除——原子递增该 peer 的代次并抽走
+    /// 全部仍存活且尚未关闭的出站（含可复用、已顶替在途与桌面专拨）、入站及 blobs
+    /// 处理中的连接，锁外按 `stable_id` 去重后恰发送一次
+    /// [`crate::UNPAIRED_CLOSE_CODE`]（410）。返回关掉了几条连接。
     pub fn close_peer(&self, peer: NodeId) -> usize {
         let mut conns = self
-            .connections
+            .outbound
             .lock()
-            .expect("connection cache lock")
-            .take_peer(peer);
-        conns.extend(
-            self.inbound
-                .lock()
-                .expect("inbound connections lock")
-                .values()
-                .filter(|(p, _)| *p == peer)
-                .map(|(_, c)| c.clone()),
-        );
-        if let Some(blobs) = self
+            .expect("outbound table lock")
+            .take_peer_and_bump_epoch(peer);
+        {
+            let mut inbound = self.inbound.lock().expect("inbound connections lock");
+            inbound.retain(|_, rec| {
+                if rec.peer == peer {
+                    if rec.conn.close_reason().is_none() {
+                        conns.push(rec.conn.clone());
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        let blobs = self
             .blobs_handler
             .lock()
             .expect("blobs handler lock")
-            .as_ref()
-        {
+            .clone();
+        if let Some(blobs) = blobs {
             conns.extend(blobs.connections_of(peer));
         }
         let mut seen = std::collections::HashSet::new();
-        for conn in &conns {
-            if seen.insert(conn.stable_id()) {
+        for conn in conns {
+            if conn.close_reason().is_none() && seen.insert(conn.stable_id()) {
                 conn.close(crate::UNPAIRED_CLOSE_CODE.into(), b"unpaired");
             }
         }
         seen.len()
+    }
+
+    /// Test seam: run one idle-eviction pass at the current clock reading.
+    #[doc(hidden)]
+    pub fn evict_idle_now(&self) -> usize {
+        run_evict_idle(&self.outbound, self.idle_timeout, (self.clock)())
+    }
+
+    /// Test seam: install or clear a hook invoked after raw `dial()` finishes
+    /// and before inserting the connection into `OutboundTable`.
+    #[doc(hidden)]
+    pub fn set_before_insert_hook(&self, hook: Option<BeforeInsertHook>) {
+        *self
+            .before_insert_hook
+            .lock()
+            .expect("before insert hook lock") = hook;
+    }
+
+    /// Test seam: read-only snapshot `(stable_id, active_leases, last_idle_at)`
+    /// of the reusable outbound entry for `(peer, alpn)`.
+    #[doc(hidden)]
+    pub fn outbound_reusable_snapshot(
+        &self,
+        peer: NodeId,
+        alpn: &str,
+    ) -> Option<(usize, usize, Instant)> {
+        let table = self.outbound.lock().expect("outbound table lock");
+        let slot = table.reusable.get(&ConnectionKey::new(peer, alpn))?;
+        let rec = table.live_outbound.get(&slot.stable_id)?;
+        if rec.conn.close_reason().is_some() || rec.superseded {
+            return None;
+        }
+        Some((slot.stable_id, rec.active_leases, rec.last_idle_at))
+    }
+
+    /// Test seam: sorted `stable_id` list of unclosed outbound connections for `peer`.
+    #[doc(hidden)]
+    pub fn outbound_live_ids(&self, peer: NodeId) -> Vec<usize> {
+        let table = self.outbound.lock().expect("outbound table lock");
+        let mut ids: Vec<usize> = table
+            .live_outbound
+            .iter()
+            .filter(|(_, rec)| rec.peer == peer && rec.conn.close_reason().is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Test seam: sorted `stable_id` list of unclosed inbound connections for `peer`.
+    #[doc(hidden)]
+    pub fn inbound_live_ids(&self, peer: NodeId) -> Vec<usize> {
+        let inbound = self.inbound.lock().expect("inbound connections lock");
+        let mut ids: Vec<usize> = inbound
+            .iter()
+            .filter(|(_, rec)| rec.peer == peer && rec.conn.close_reason().is_none())
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Test seam: number of entries currently stored in `inbound` for `peer`
+    /// (including entries awaiting `conn.closed()` cleanup).
+    #[doc(hidden)]
+    pub fn inbound_tracked_count(&self, peer: NodeId) -> usize {
+        self.inbound
+            .lock()
+            .expect("inbound connections lock")
+            .values()
+            .filter(|rec| rec.peer == peer)
+            .count()
+    }
+
+    /// Test seam: current revocation epoch for `peer`.
+    #[doc(hidden)]
+    pub fn peer_epoch(&self, peer: NodeId) -> u64 {
+        self.outbound
+            .lock()
+            .expect("outbound table lock")
+            .epoch_of(peer)
     }
 
     /// #1122：设置入站连接的准入判据。握手完成后、读任何请求之前判定；被拒的
@@ -644,11 +1210,26 @@ impl IrohTransport {
         *self.blobs_handler.lock().expect("blobs handler lock") = Some(handler);
     }
 
-    fn discard_if_same(&self, peer: NodeId, alpn: &str, conn: &Connection) {
-        self.connections
+    fn supersede_reusable_if_same(&self, peer: NodeId, alpn: &str, stable_id: usize) {
+        self.outbound
             .lock()
-            .expect("connection cache lock")
-            .remove_if_same(&ConnectionKey::new(peer, alpn), conn);
+            .expect("outbound table lock")
+            .supersede_reusable_if_same(peer, alpn, stable_id);
+    }
+
+    /// Retire a stalled shared reusable connection. Only closes immediately if
+    /// the caller is the sole lease holder (`active_leases == 1`); otherwise
+    /// marks `close_when_idle` so other healthy streams finish cleanly and the
+    /// tail lease closes it on drop.
+    pub(crate) fn retire_stalled_leased(&self, leased: &LeasedConnection) {
+        let immediate_close = self
+            .outbound
+            .lock()
+            .expect("outbound table lock")
+            .retire_stalled(leased.stable_id());
+        if let Some(conn) = immediate_close {
+            conn.close(0u32.into(), b"fetch stalled");
+        }
     }
 
     /// The dedup gate for one `(peer, ALPN)` key (created on first use).
@@ -663,49 +1244,152 @@ impl IrohTransport {
         )
     }
 
-    /// Crate-internal: fetch or create the single live connection for one
-    /// `(peer, ALPN)` key. A live connection returns immediately; a closed
-    /// one is removed before reconnecting.
-    pub(crate) async fn get_or_connect(&self, peer: NodeId, alpn: &str) -> Result<Connection> {
-        self.get_or_connect_at(peer, None, alpn).await
+    fn make_leased(&self, stable_id: usize, conn: Connection) -> LeasedConnection {
+        LeasedConnection {
+            conn,
+            lease: ConnectionLease {
+                table: Arc::downgrade(&self.outbound),
+                stable_id,
+                clock: Arc::clone(&self.clock),
+            },
+        }
     }
 
-    /// [`Self::get_or_connect`], dialing `hint` (an address the caller was told in this request;
-    /// see [`scoped`]) instead of the address book on a cache miss.
-    pub(crate) async fn get_or_connect_at(
+    async fn maybe_run_before_insert_hook(&self, peer: NodeId, alpn: &str) {
+        let hook = self
+            .before_insert_hook
+            .lock()
+            .expect("before insert hook lock")
+            .clone();
+        if let Some(hook) = hook {
+            hook(peer, alpn).await;
+        }
+    }
+
+    /// Crate-internal: atomically acquire a leased reusable connection for
+    /// `(peer, ALPN)`, dialing `hint` (see [`scoped`]) on a cache miss.
+    pub(crate) async fn acquire_leased(
         &self,
         peer: NodeId,
         hint: Option<&PeerAddr>,
         alpn: &str,
-    ) -> Result<Connection> {
-        if let Some(conn) = self
-            .connections
-            .lock()
-            .expect("connection cache lock")
-            .get_live(peer, alpn)
-        {
-            return Ok(conn);
+    ) -> Result<LeasedConnection> {
+        let (first_check, dial_epoch) = {
+            let mut table = self.outbound.lock().expect("outbound table lock");
+            let epoch = table.epoch_of(peer);
+            let res = table.acquire_reusable_at(peer, alpn, epoch);
+            (res, epoch)
+        };
+        if let Some((stale_conn, reason)) = first_check.stale_to_close {
+            stale_conn.close(0u32.into(), reason);
+        }
+        if let Some((stable_id, conn)) = first_check.hit {
+            return Ok(self.make_leased(stable_id, conn));
         }
 
+        self.acquire_leased_behind_gate(peer, hint, alpn, dial_epoch)
+            .await
+    }
+
+    async fn acquire_leased_at_epoch(
+        &self,
+        peer: NodeId,
+        hint: Option<&PeerAddr>,
+        alpn: &str,
+        dial_epoch: u64,
+    ) -> Result<LeasedConnection> {
+        let (first_check, epoch_ok) = {
+            let mut table = self.outbound.lock().expect("outbound table lock");
+            let ok = table.epoch_of(peer) == dial_epoch;
+            let res = if ok {
+                table.acquire_reusable_at(peer, alpn, dial_epoch)
+            } else {
+                AcquireReusableResult {
+                    hit: None,
+                    stale_to_close: None,
+                }
+            };
+            (res, ok)
+        };
+        if let Some((stale_conn, reason)) = first_check.stale_to_close {
+            stale_conn.close(0u32.into(), reason);
+        }
+        if !epoch_ok {
+            return Err(TransportError::Connect {
+                peer,
+                reason: "peer unpaired during dial".into(),
+            });
+        }
+        if let Some((stable_id, conn)) = first_check.hit {
+            return Ok(self.make_leased(stable_id, conn));
+        }
+
+        self.acquire_leased_behind_gate(peer, hint, alpn, dial_epoch)
+            .await
+    }
+
+    async fn acquire_leased_behind_gate(
+        &self,
+        peer: NodeId,
+        hint: Option<&PeerAddr>,
+        alpn: &str,
+        dial_epoch: u64,
+    ) -> Result<LeasedConnection> {
         let gate = self.connect_gate(peer, alpn);
         let _connect_gate = gate.lock().await;
-        if let Some(conn) = self
-            .connections
-            .lock()
-            .expect("connection cache lock")
-            .get_live(peer, alpn)
-        {
-            return Ok(conn);
+        let (second_check, epoch_ok) = {
+            let mut table = self.outbound.lock().expect("outbound table lock");
+            let ok = table.epoch_of(peer) == dial_epoch;
+            let res = if ok {
+                table.acquire_reusable_at(peer, alpn, dial_epoch)
+            } else {
+                AcquireReusableResult {
+                    hit: None,
+                    stale_to_close: None,
+                }
+            };
+            (res, ok)
+        };
+        if let Some((stale_conn, reason)) = second_check.stale_to_close {
+            stale_conn.close(0u32.into(), reason);
+        }
+        if !epoch_ok {
+            return Err(TransportError::Connect {
+                peer,
+                reason: "peer unpaired during dial".into(),
+            });
+        }
+        if let Some((stable_id, conn)) = second_check.hit {
+            return Ok(self.make_leased(stable_id, conn));
         }
 
         let conn = self.dial(peer, hint, alpn).await?;
-        let key = ConnectionKey::new(peer, alpn);
-        self.connections
+        self.maybe_run_before_insert_hook(peer, alpn).await;
+        let now = (self.clock)();
+        let outcome = self
+            .outbound
             .lock()
-            .expect("connection cache lock")
-            .insert(peer, alpn, conn.clone());
-        watch_connection_close(Arc::downgrade(&self.connections), key, conn.clone());
-        Ok(conn)
+            .expect("outbound table lock")
+            .insert_reusable(peer, alpn, dial_epoch, conn.clone(), now);
+        match outcome {
+            InsertReusableOutcome::EpochMismatch => {
+                conn.close(crate::UNPAIRED_CLOSE_CODE.into(), b"unpaired");
+                Err(TransportError::Connect {
+                    peer,
+                    reason: "peer unpaired during dial".into(),
+                })
+            }
+            InsertReusableOutcome::Inserted {
+                stable_id,
+                replaced_to_close,
+            } => {
+                watch_outbound_close(Arc::downgrade(&self.outbound), stable_id, conn.clone());
+                if let Some((old_conn, reason)) = replaced_to_close {
+                    old_conn.close(0u32.into(), reason);
+                }
+                Ok(self.make_leased(stable_id, conn))
+            }
+        }
     }
 
     /// Dials [peer] at `hint` (scoped, when it names [peer] and something usable is left), else
@@ -752,30 +1436,60 @@ impl IrohTransport {
             send,
             recv,
             conn: conn.clone(),
+            _lease: None,
+            _inbound_guard: None,
         };
         Ok((conn, stream))
     }
 
-    /// Crate-internal raw connection for the blobs fetch path; `hint` as in
-    /// [`Self::get_or_connect_at`].
-    pub(crate) async fn connect_raw(
+    /// Crate-internal leased connection for the blobs fetch path; `hint` as in
+    /// [`Self::acquire_leased`].
+    pub(crate) async fn connect_leased(
         &self,
         peer: NodeId,
         hint: Option<&PeerAddr>,
         alpn: &str,
-    ) -> Result<Connection> {
-        self.get_or_connect_at(peer, hint, alpn).await
+    ) -> Result<LeasedConnection> {
+        self.acquire_leased(peer, hint, alpn).await
     }
 
-    /// Crate-internal uncached dedicated connection so closing one stream
-    /// never closes another active stream to the same peer.
+    /// Crate-internal managed uncached dedicated connection (desktop video
+    /// preview): tracked in `OutboundTable::live_outbound` under `peer_epochs`
+    /// and automatically closed when the last holder drops.
     pub(crate) async fn dial_dedicated(
         &self,
         peer: NodeId,
         hint: Option<&PeerAddr>,
         alpn: &str,
-    ) -> Result<Connection> {
-        self.dial(peer, hint, alpn).await
+    ) -> Result<DedicatedConnection> {
+        let dial_epoch = self
+            .outbound
+            .lock()
+            .expect("outbound table lock")
+            .epoch_of(peer);
+        let conn = self.dial(peer, hint, alpn).await?;
+        self.maybe_run_before_insert_hook(peer, alpn).await;
+        let now = (self.clock)();
+        let outcome = self
+            .outbound
+            .lock()
+            .expect("outbound table lock")
+            .insert_dedicated(peer, dial_epoch, conn.clone(), now);
+        match outcome {
+            InsertDedicatedOutcome::EpochMismatch => {
+                conn.close(crate::UNPAIRED_CLOSE_CODE.into(), b"unpaired");
+                Err(TransportError::Connect {
+                    peer,
+                    reason: "peer unpaired during dial".into(),
+                })
+            }
+            InsertDedicatedOutcome::Inserted { stable_id } => {
+                watch_outbound_close(Arc::downgrade(&self.outbound), stable_id, conn.clone());
+                Ok(DedicatedConnection(Arc::new(
+                    self.make_leased(stable_id, conn),
+                )))
+            }
+        }
     }
 }
 
@@ -785,21 +1499,20 @@ impl Transport for IrohTransport {
     async fn listen(&self) -> impl futures_core::Stream<Item = Incoming> {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         let ep = self.ep.clone();
-        let connections = Arc::clone(&self.connections);
-
         let peers = Arc::clone(&self.peers);
         let blobs_handler = Arc::clone(&self.blobs_handler);
         let inbound = Arc::clone(&self.inbound);
+        let inbound_seq = Arc::clone(&self.inbound_seq);
         tokio::spawn(async move {
             while let Some(incoming) = ep.accept().await {
                 let Ok(mut accepting) = incoming.accept() else {
                     continue;
                 };
                 let tx = tx.clone();
-                let connections = Arc::clone(&connections);
                 let peers = Arc::clone(&peers);
                 let blobs_handler = Arc::clone(&blobs_handler);
                 let inbound = Arc::clone(&inbound);
+                let inbound_seq = Arc::clone(&inbound_seq);
                 // Finish each handshake off the accept loop so one slow
                 // client cannot stall the others.
                 tokio::spawn(async move {
@@ -811,14 +1524,7 @@ impl Transport for IrohTransport {
                     };
                     let peer = NodeId(*conn.remote_id().as_bytes());
                     let alpn = String::from_utf8_lossy(&alpn).into_owned();
-                    let key = ConnectionKey::new(peer, &alpn);
-                    connections.lock().expect("connection cache lock").insert(
-                        peer,
-                        &alpn,
-                        conn.clone(),
-                    );
-                    watch_connection_close(Arc::downgrade(&connections), key, conn.clone());
-                    track_inbound(&inbound, peer, conn.clone());
+                    track_inbound(&inbound, &inbound_seq, peer, conn.clone());
                     // Register the dialer's observed addresses so this side
                     // can dial BACK (e.g. blobs pull during backup, T-032) —
                     // inbound peers are reachable without discovery services.
@@ -849,13 +1555,32 @@ impl Transport for IrohTransport {
                     // handler; only ctrl-plane connections reach the app.
                     if alpn == crate::ALPN_BLOBS {
                         let handler = blobs_handler.lock().expect("blobs handler lock").clone();
-                        if let Some(h) = handler {
-                            use iroh::protocol::ProtocolHandler;
-                            let _ = h.accept(conn).await;
+                        match handler {
+                            Some(h) => {
+                                use iroh::protocol::ProtocolHandler;
+                                let _ = h.accept(conn.clone()).await;
+                                if conn.close_reason().is_none() {
+                                    conn.close(0u32.into(), b"blobs handler exited");
+                                }
+                            }
+                            None => {
+                                conn.close(0u32.into(), b"no blobs handler");
+                            }
                         }
                         return;
                     }
-                    let _ = tx.send(Incoming { peer, alpn, conn }).await;
+                    let close_guard = Arc::new(InboundCloseGuard { conn: conn.clone() });
+                    if let Err(tokio::sync::mpsc::error::SendError(inc)) = tx
+                        .send(Incoming {
+                            peer,
+                            alpn,
+                            conn,
+                            close_guard,
+                        })
+                        .await
+                    {
+                        inc.close_with_reason(b"listener closed");
+                    }
                 });
             }
         });
@@ -864,28 +1589,50 @@ impl Transport for IrohTransport {
     }
 
     async fn connect(&self, peer: NodeId, alpn: &str) -> Result<BiStream> {
-        let conn = self.get_or_connect(peer, alpn).await?;
-        match conn.open_bi().await {
-            Ok((send, recv)) => Ok(BiStream { send, recv, conn }),
+        let dial_epoch = self
+            .outbound
+            .lock()
+            .expect("outbound table lock")
+            .epoch_of(peer);
+        let leased = self
+            .acquire_leased_at_epoch(peer, None, alpn, dial_epoch)
+            .await?;
+        match leased.conn.open_bi().await {
+            Ok((send, recv)) => Ok(BiStream {
+                send,
+                recv,
+                conn: leased.conn,
+                _lease: Some(leased.lease),
+                _inbound_guard: None,
+            }),
             Err(_) => {
                 // A remote close can be in flight before `close_reason()` is
-                // observable locally. Drop this cache entry and retry once on
-                // a fresh connection rather than handing callers a dead stream.
-                self.discard_if_same(peer, alpn, &conn);
-                let fresh = self.get_or_connect(peer, alpn).await?;
-                let (send, recv) = fresh.open_bi().await.map_err(|e| conn_err(&fresh, e))?;
+                // observable locally. Supersede this reusable slot and retry
+                // once on a fresh connection within the same peer epoch rather
+                // than handing callers a dead stream or redialing after unpair.
+                self.supersede_reusable_if_same(peer, alpn, leased.stable_id());
+                drop(leased);
+                let fresh = self
+                    .acquire_leased_at_epoch(peer, None, alpn, dial_epoch)
+                    .await?;
+                let (send, recv) = fresh
+                    .conn
+                    .open_bi()
+                    .await
+                    .map_err(|e| conn_err(&fresh.conn, e))?;
                 Ok(BiStream {
                     send,
                     recv,
-                    conn: fresh,
+                    conn: fresh.conn,
+                    _lease: Some(fresh.lease),
+                    _inbound_guard: None,
                 })
             }
         }
     }
 
     fn conn_info(&self, peer: NodeId) -> ConnInfo {
-        let mut cache = self.connections.lock().expect("connection cache lock");
-        let Some(conn) = cache.latest_live(peer) else {
+        let Some(conn) = self.select_snapshot_connection(peer) else {
             return ConnInfo::NONE;
         };
         classify(&path_facts(&conn))
@@ -937,11 +1684,27 @@ impl futures_core::Stream for IncomingStream {
     }
 }
 
+/// Shared RAII close guard for an inbound connection: keeps the connection
+/// open while either [`Incoming`] or any accepted [`BiStream`] is still alive,
+/// and actively closes it once the last owner drops.
+struct InboundCloseGuard {
+    conn: Connection,
+}
+
+impl Drop for InboundCloseGuard {
+    fn drop(&mut self) {
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), b"inbound handler closed");
+        }
+    }
+}
+
 /// An inbound connection whose handshake (including ALPN) has completed.
 pub struct Incoming {
     peer: NodeId,
     alpn: String,
     conn: Connection,
+    close_guard: Arc<InboundCloseGuard>,
 }
 
 impl Incoming {
@@ -960,6 +1723,12 @@ impl Incoming {
             .close(crate::NOT_PAIRED_CLOSE_CODE.into(), b"not_paired");
     }
 
+    fn close_with_reason(&self, reason: &[u8]) {
+        if self.conn.close_reason().is_none() {
+            self.conn.close(0u32.into(), reason);
+        }
+    }
+
     /// Accept the next bidirectional stream the dialer opens.
     /// QUIC streams are lazy: this resolves once the dialer sends data.
     pub async fn accept_bi(&self) -> Result<BiStream> {
@@ -972,6 +1741,8 @@ impl Incoming {
             send,
             recv,
             conn: self.conn.clone(),
+            _lease: None,
+            _inbound_guard: Some(Arc::clone(&self.close_guard)),
         })
     }
 }
@@ -980,10 +1751,17 @@ impl Incoming {
 /// control plane). Frames are opaque bytes here — encoding/decoding lives
 /// in `proto::codec`; the 4-byte LE length header is shared wire format.
 pub struct BiStream {
+    /// Shared inbound close guard so dropping [`Incoming`] after `accept_bi()`
+    /// never kills an in-use stream, while dropping the last owner closes the
+    /// inbound connection before `send` emits a trailing stream FIN.
+    _inbound_guard: Option<Arc<InboundCloseGuard>>,
     send: SendStream,
     recv: RecvStream,
     /// #1122：所属连接——流出错时看它是不是被对端用应用关闭码关掉的。
     conn: Connection,
+    /// Outbound connection lease (present for pooled outbound streams, `None`
+    /// for inbound streams and mobile dedicated streams).
+    _lease: Option<ConnectionLease>,
 }
 
 /// #1122：拨号失败。对端握手后用应用关闭码拒绝了这次连接（准入钩子的 401）⇒
@@ -1262,7 +2040,7 @@ mod tests {
         let hung_client = client.clone();
         let hung = tokio::spawn(async move {
             hung_client
-                .get_or_connect(blackhole, crate::ALPN_CTRL)
+                .acquire_leased(blackhole, None, crate::ALPN_CTRL)
                 .await
                 .map(|_| ())
         });
@@ -1274,14 +2052,14 @@ mod tests {
         );
 
         let started = Instant::now();
-        let conn = tokio::time::timeout(
+        let leased = tokio::time::timeout(
             Duration::from_secs(5),
-            client.get_or_connect(reachable, crate::ALPN_CTRL),
+            client.acquire_leased(reachable, None, crate::ALPN_CTRL),
         )
         .await
         .expect("connect to a reachable peer must not wait on another peer's hung handshake")
         .expect("connect to reachable peer");
-        assert_eq!(NodeId(*conn.remote_id().as_bytes()), reachable);
+        assert_eq!(NodeId(*leased.conn.remote_id().as_bytes()), reachable);
         eprintln!("reachable peer connected in {:?}", started.elapsed());
         assert!(
             !hung.is_finished(),
@@ -1309,7 +2087,7 @@ mod tests {
                 let client = client.clone();
                 tokio::spawn(async move {
                     client
-                        .get_or_connect(peer, crate::ALPN_CTRL)
+                        .acquire_leased(peer, None, crate::ALPN_CTRL)
                         .await
                         .expect("connect")
                         .stable_id()
@@ -1341,7 +2119,9 @@ mod tests {
             .expect("bind client");
         let (blackhole, _sink) = blackhole_peer(&client);
         let started = Instant::now();
-        let result = client.get_or_connect(blackhole, crate::ALPN_CTRL).await;
+        let result = client
+            .acquire_leased(blackhole, None, crate::ALPN_CTRL)
+            .await;
         eprintln!(
             "blackhole connect ended after {:?}: {:?}",
             started.elapsed(),
