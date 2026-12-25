@@ -73,6 +73,11 @@ function publishedEntries(collection) {
   return entries;
 }
 
+/** Extract the <head> block so alternate link checks cannot match nav switcher links. */
+function extractHead(html) {
+  return html.match(/<head\b[^>]*>[\s\S]*?<\/head>/i)?.[0] ?? '';
+}
+
 /** Extract visible page text plus title/description, excluding the language switcher. */
 function extractCheckedText(html) {
   const titleMatch = html.match(/<title>([^<]*)<\/title>/i);
@@ -146,15 +151,16 @@ for (const guide of guideEntries) {
   }
   const availableLangs = guideLangsBySlug.get(guide.slug);
   if (availableLangs && availableLangs.size > 1) {
+    const head = extractHead(html);
     for (const altLang of availableLangs) {
       const hreflang = HTML_LANG[altLang];
-      if (!html.includes(`hreflang="${hreflang}"`)) {
-        console.error(`guide page missing hreflang="${hreflang}": ${guide.path}`);
+      if (!new RegExp(`<link\\b[^>]*rel="alternate"[^>]*hreflang="${hreflang}"`, 'i').test(head)) {
+        console.error(`guide page missing <head> alternate hreflang="${hreflang}": ${guide.path}`);
         process.exit(1);
       }
     }
-    if (!html.includes('hreflang="x-default"')) {
-      console.error(`guide page missing hreflang="x-default": ${guide.path}`);
+    if (!/<link\b[^>]*rel="alternate"[^>]*hreflang="x-default"/i.test(head)) {
+      console.error(`guide page missing <head> alternate hreflang="x-default": ${guide.path}`);
       process.exit(1);
     }
   }
@@ -173,10 +179,10 @@ const multiLocaleHubs = [
 ];
 for (const pagePath of multiLocaleHubs) {
   const htmlPath = join(dist, pagePath.replace(/^\//, ''), 'index.html');
-  const html = readFileSync(htmlPath, 'utf8');
+  const head = extractHead(readFileSync(htmlPath, 'utf8'));
   for (const hreflang of ['en', 'zh-CN', 'de', 'ja', 'x-default']) {
-    if (!html.includes(`hreflang="${hreflang}"`)) {
-      console.error(`multi-locale hub missing hreflang="${hreflang}": ${pagePath}`);
+    if (!new RegExp(`<link\\b[^>]*rel="alternate"[^>]*hreflang="${hreflang}"`, 'i').test(head)) {
+      console.error(`multi-locale hub missing <head> alternate hreflang="${hreflang}": ${pagePath}`);
       process.exit(1);
     }
   }
@@ -203,9 +209,8 @@ for (const [locale, expectedOg] of [
       process.exit(1);
     }
     if (
-      !html.includes('href="/privacy/"') ||
-      !html.includes('href="/terms/"') ||
-      !html.includes('(EN)')
+      !/<a\b[^>]*href="\/privacy\/"[^>]*>[^<]*\(EN\)[^<]*<\/a>/i.test(html) ||
+      !/<a\b[^>]*href="\/terms\/"[^>]*>[^<]*\(EN\)[^<]*<\/a>/i.test(html)
     ) {
       console.error(`localized hub missing (EN)-labeled privacy/terms footer links: ${pagePath}`);
       process.exit(1);
@@ -261,12 +266,16 @@ for (const pagePath of built) {
     }
   }
 
+  if (/[\u2014\u2013]/.test(checkedText)) {
+    console.error(`em/en dash found on localized page: ${pagePath}`);
+    process.exit(1);
+  }
   if (isDe) {
-    if (/[\u4e00-\u9fff]/.test(checkedText)) {
-      console.error(`unexpected Han characters found on German page: ${pagePath}`);
+    if (/[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/.test(checkedText)) {
+      console.error(`unexpected CJK or full-width characters found on German page: ${pagePath}`);
       process.exit(1);
     }
-    if (/Jede Neuinstallation/i.test(checkedText) || /\bnahtlos\w*\b/i.test(checkedText)) {
+    if (/Jede Neuinstallation|nahtlos|mühelos|null offene Handles|eure|koppelt/i.test(checkedText)) {
       console.error(`disallowed German phrasing found on page: ${pagePath}`);
       process.exit(1);
     }
@@ -277,7 +286,7 @@ for (const pagePath of built) {
       console.error(`unexpected Simplified Chinese character found on Japanese page: ${pagePath}`);
       process.exit(1);
     }
-    if (checkedText.includes('原画') || checkedText.includes('を解除')) {
+    if (/原画|を解除|スマートフォン|フォルダー|ブラウザー|ビューアー|シームレス|簡単に/.test(checkedText)) {
       console.error(`disallowed Japanese phrasing found on page: ${pagePath}`);
       process.exit(1);
     }

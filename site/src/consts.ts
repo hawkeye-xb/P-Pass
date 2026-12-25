@@ -30,13 +30,13 @@ export const TESTFLIGHT_URL = 'https://testflight.apple.com/join/htBATauc';
 export const SITE_TITLE: Record<Lang, string> = {
   en: 'P-Pass — iPhone and Android photo backup to your home computer',
   zh: 'P-Pass — iPhone 和安卓照片自动备份到家里的电脑',
-  de: 'P-Pass: Foto-Backup von iPhone und Android auf deinen Computer zu Hause',
-  ja: 'P-Pass | iPhoneとAndroidの写真を自宅のパソコンへ自動バックアップ',
+  de: 'P-Pass: Fotos von iPhone und Android auf deinen Computer zu Hause sichern',
+  ja: 'P-Pass | iPhone・Androidの写真を自宅のパソコンへ自動バックアップ',
 };
 
 export const SITE_DESCRIPTION: Record<Lang, string> = {
   en: 'Photo backup for families: photos from iPhone and Android phones back up automatically to the computer at home. No account, no cloud storage. Open source and end-to-end encrypted.',
   zh: 'P-Pass 是开源的家庭本地照片备份工具：把 iPhone 和安卓手机的照片、实况照片与 4K 视频自动原图存进家里 Mac 或 Windows 电脑的普通文件夹，无需账号、无云存储，全程端到端加密，支持核对落盘后安全释放手机空间。',
-  de: 'Lokales Foto-Backup für Familien: Fotos und Videos von iPhone und Android werden automatisch in normale Ordner auf deinem Mac oder Windows-PC gesichert. Ohne Konto, ohne Cloud-Speicher, Open Source und Ende-zu-Ende-verschlüsselt.',
-  ja: '家族向けのローカル写真バックアップツール。iPhoneやAndroidの写真、Live Photos、4K動画を自宅のMacやWindowsパソコンの通常フォルダーへ元の画質のまま自動保存します。アカウント登録やクラウド保存は不要で、オープンソースかつエンドツーエンド暗号化に対応しています。',
+  de: 'Lokales Foto-Backup für die ganze Familie: Fotos und Videos von iPhone und Android landen automatisch in normalen Ordnern auf deinem Mac oder Windows-PC. Ohne Konto, ohne Cloud-Speicher, Open Source und Ende-zu-Ende-verschlüsselt.',
+  ja: 'iPhoneやAndroidの写真、Live Photos、4K動画を自宅のMac・Windowsパソコンの通常フォルダへ元の画質のまま自動保存します。アカウント登録もクラウドも不要で、オープンソースかつエンドツーエンド暗号化に対応しています。',
 };

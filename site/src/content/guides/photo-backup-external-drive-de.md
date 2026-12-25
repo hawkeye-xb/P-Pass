@@ -1,56 +1,54 @@
 ---
 title: "Handy-Fotos auf eine externe Festplatte sichern: sicher auswerfen, Trennen und Umzug"
-description: "P-Pass trennt den SQLite-Index und Vorschaubilder von deinen Originalfotos. So lassen sich externe Festplatten im Leerlauf sicher auswerfen, nach dem Abstecken fortsetzen und komplett umziehen."
+description: "P-Pass trennt den SQLite-Index und Vorschaubilder von deinen Originalfotos. So wirfst du externe Festplatten im Leerlauf sicher aus, setzt nach dem Abstecken fort und ziehst ohne Neukopplung um."
 date: 2026-12-25
 tags: [anleitung, externe-festplatte, speicher, desktop]
 lang: de
 draft: false
 ---
 
-Sobald Handy-Fotos und Videos mehrere Hundert Gigabyte erreichen, wird der interne Speicher des Computers schnell knapp. Viele Familien legen die Fotomediathek deshalb auf einer externen Festplatte ab oder ziehen eine bestehende Mediathek später auf ein größeres Laufwerk um. P-Pass trennt Originaldateien vom lokalen Index, damit sich externe Festplatten im Leerlauf sauber auswerfen lassen, beim Abstecken sicher pausieren und ohne erneutes Koppeln oder Hochladen umziehen können.
+Sobald Handy-Fotos und Videos mehrere Hundert Gigabyte erreichen, wird der interne Speicher deines Computers schnell knapp. Viele Familien legen die Fotomediathek deshalb auf einer externen Festplatte ab oder ziehen sie später auf ein größeres Laufwerk um. P-Pass trennt Originaldateien vom lokalen Index, damit du die Platte im Leerlauf sicher auswerfen kannst, beim Abstecken nichts verloren geht und ein Plattenwechsel ohne erneutes Koppeln oder Hochladen funktioniert.
 
-Bei externen Festplatten hakt es mit Backup-Programmen meist an drei Stellen: Das Betriebssystem verweigert das Auswerfen wegen offener Dateien im Hintergrund, eine vergessene Festplatte verleitet die Software zum Löschen ihres Index, oder der Wechsel auf eine größere Platte zwingt Handys zum erneuten Senden Zehntausender Dateien. Der Desktop-Dienst von P-Pass vermeidet alle drei Probleme durch getrennte Speicherorte und eine feste Mediathek-Kennung auf dem Laufwerk.
+Externe Laufwerke machen bei Backup-Software meist an drei Stellen Ärger: Das Betriebssystem verweigert das Auswerfen wegen offener Dateien im Hintergrund, eine vergessene Festplatte verleitet das Programm zum Löschen des Index, oder nach einem Wechsel auf eine größere Platte müssen alle Handys erneut Zehntausende Bilder senden. Der Desktop-Dienst von P-Pass schließt diese drei Probleme über getrennte Speicherorte und eine Mediathek-Kennung auf dem Laufwerk aus.
 
-## Warum lässt sich eine externe Festplatte jederzeit sicher auswerfen?
+## Sicher auswerfen ohne blockierte Dateien
 
-Viele Programme blockieren das Auswerfen, weil Index-Datenbank, Übertragungsprotokolle und Vorschaubilder im selben Ordner wie die Fotos liegen. Solange der Hintergrunddienst läuft, bleiben Dateihandles offen. P-Pass teilt beide Bereiche auf dem Computer klar auf:
+Viele Backup-Programme blockieren das Auswerfen, weil sie Index-Datenbank, Übertragungsprotokolle und Vorschaubilder direkt im Foto-Ordner ablegen. P-Pass teilt beide Bereiche auf dem Computer klar auf:
 
-- **Auf der externen Festplatte bzw. im Mediathek-Ordner**: liegen nur deine unkomprimierten Originalfotos und Videos, ein winziger Kennungsordner `.ppf/` sowie temporäre Dateien, die während eines aktiven Schreibvorgangs auf demselben Laufwerk liegen müssen.
-- **Im lokalen System-Anwendungsordner**: bleiben SQLite-Index, Vorschaubilder und Übertragungsstatus auf der internen Platte deines Computers (unter Application Support auf macOS oder ProgramData beim Windows-Dienst), getrennt nach Mediathek-ID.
+- Auf der externen Festplatte bzw. im Mediathek-Ordner liegen nur deine unkomprimierten Originalfotos und Videos, der winzige Kennungsordner `.ppf/` und temporäre Dateien während eines aktiven Schreibvorgangs.
+- Auf der internen Platte deines Computers speichert der Desktop-Dienst den SQLite-Index, die Vorschaubilder und den Übertragungsstatus nach Mediathek-ID getrennt (unter Application Support auf macOS und ProgramData beim Windows-Dienst).
 
-Sobald gerade kein Foto aktiv geschrieben wird, hält der Hintergrunddienst null offene Handles im Foto-Ordner, sodass du das Laufwerk jederzeit im Finder, Explorer oder über die Taskleiste auswerfen kannst. Selbst wenn du mitten im Schreibvorgang eines einzelnen Fotos auf Auswerfen klickst, hält der Dienst diese Datei an, gibt seine Handles frei und setzt das unvollständige Foto beim nächsten Anstecken am letzten Stand fort.
+Solange gerade kein Foto aktiv geschrieben wird, hält der Hintergrunddienst keine offenen Dateihandles im Foto-Ordner. Du kannst die Festplatte jederzeit über Finder, Explorer oder die Taskleiste sicher auswerfen. Selbst wenn du während des Schreibens einer einzelnen Datei auf Auswerfen klickst, stoppt der Dienst diese Datei, gibt alle Dateihandles frei und setzt das unvollständige Foto beim nächsten Anstecken am letzten Stand fort.
 
-## Löscht das Abstecken oder Umbenennen des Ordners den Index?
+## Bleibt der Index erhalten, wenn die Platte fehlt?
 
-Nein. P-Pass speichert im Mediathek-Ordner die Kennungsdatei `.ppf/library-id`. Bei jedem Start und vor jedem Schreibvorgang prüft der Desktop-Dienst, ob diese Kennung existiert und mit der lokalen Mediathek-ID übereinstimmt.
+Ja. Im Mediathek-Ordner speichert P-Pass die Kennungsdatei `.ppf/library-id`. Beim Start und vor jedem Schreibvorgang prüft der Desktop-Dienst, ob diese Kennung vorhanden ist und zur lokal gespeicherten Mediathek-ID passt.
 
-Ist die externe Festplatte nicht angeschlossen oder hast du den Mediathek-Ordner verschoben oder umbenannt, stoppt der Dienst sofort jeden Lese- und Schreibzugriff und wechselt in den pausierten Zustand „Mediathek nicht gefunden“:
+Ist die externe Festplatte abgezogen oder hast du den Mediathek-Ordner verschoben oder umbenannt, stoppt P-Pass sofort jeden Zugriff und wechselt in den pausierten Zustand „Mediathek nicht gefunden“. Die Software deutet eine fehlende Platte nie als gelöschte Fotos, löscht den Index nicht und erstellt am alten Pfad auch keinen leeren Ersatzordner. Die Desktop-Ansicht zeigt den bisherigen Pfad zusammen mit einer Systembenachrichtigung.
 
-1. **Kein Raten, keine leeren Ersatzordner, kein Index-Verlust**: P-Pass wertet eine fehlende Festplatte nie als gelöschte Fotos und legt am alten Pfad auch keinen leeren Ordner neu an.
-2. **Klare Statusmeldung**: Die Desktop-Startseite zeigt den pausierten Backup-Status samt dem bisherigen Pfad und sendet eine Systembenachrichtigung.
-3. **Automatische Fortsetzung**: Im Hintergrund läuft alle 5 Sekunden eine Prüfung. Sobald du das Laufwerk wieder anschließt oder den Ordner zurücklegst, laufen Backups von selbst weiter, oder du klickst im Fenster direkt auf „Erneut prüfen“. Fotos auf den Handys und bestehende Kopplungen bleiben unverändert.
+Im Hintergrund prüft der Dienst alle 5 Sekunden, ob Laufwerk oder Ordner wieder da sind, und nimmt das Backup dann von selbst wieder auf. Wenn du nicht warten willst, klickst du im Fenster direkt auf „Erneut prüfen“. Die Fotos auf deinen Handys und bestehende Kopplungen bleiben unverändert.
 
-## Wie ziehst du die komplette Mediathek auf eine größere Festplatte um?
+## Komplettumzug auf eine größere Festplatte
 
-Die Option „Mediathek-Speicherort ändern“ in den Desktop-Einstellungen führt einen vollständigen Umzug aus, statt lediglich einen Pfadtext zu überschreiben. Nachdem du einen neuen Ordner auf demselben oder einem anderen externen Laufwerk gewählt und bestätigt hast, pausiert P-Pass das Backup und erledigt den Umzug in drei Schritten:
+Die Option „Mediathek-Speicherort ändern“ in den Desktop-Einstellungen führt einen vollständigen Umzug aus, statt lediglich einen Pfadtext zu überschreiben. Nachdem du einen neuen Ordner auf demselben oder einem anderen externen Laufwerk bestätigt hast, pausiert das Backup, zeigt den Fortschritt an und arbeitet drei Phasen ab:
 
-1. **Vorabprüfung auf Namenskonflikte und Leserechte**: Unabhängige persönliche Dateien, die bereits im Zielordner liegen, bleiben erhalten, sofern ihre Namen nicht mit obersten Mediathek-Einträgen kollidieren. Bei einem Namenskonflikt bricht P-Pass vor dem Kopieren ab; bei einem Laufwerkswechsel prüft es zuerst die Leserechte aller Quelldateien.
-2. **Systemkopie und Einzeldatei-Prüfung**: Auf demselben Laufwerk wird der Ordner direkt verschoben. Zwischen verschiedenen Laufwerken nutzt P-Pass das Systemwerkzeug (`ditto` unter macOS, `robocopy` unter Windows), kopiert Originale, `.ppf/`-Kennung sowie eigene Dateien im Ordner und prüft Dateigrößen, Änderungszeiten und jedes indexierte Foto, bevor die Konfiguration umgestellt und der alte Ordner entfernt wird.
-3. **Sicherer Abbruch bei Störungen**: Änderst du während des Umzugs Inhalte im Quellordner, bricht der Vorgang ab, räumt Teilkopien im Zielordner auf und lässt die ursprüngliche Mediathek unversehrt. Bei Stromausfall oder Beenden der App nimmt P-Pass den gespeicherten Umzugsplan beim nächsten Start wieder auf.
+1. Zuerst prüft P-Pass Ziel- und Quellordner. Eigene persönliche Dateien, die schon im Zielordner liegen, bleiben erhalten, solange ihre Namen nicht mit obersten Mediathek-Einträgen kollidieren; bei einem Namenskonflikt bricht der Vorgang vor dem Kopieren ab. Bei einem Laufwerkswechsel testet die App vorab die Leserechte aller Quelldateien.
+2. Auf derselben Festplatte verschiebt sie den Ordner direkt. Zwischen zwei Laufwerken nutzt P-Pass das jeweilige Systemwerkzeug (`ditto` auf macOS, `robocopy` auf Windows), um Originale, `.ppf/` und eigene Dateien im Ordner zu kopieren. Erst nachdem Dateigrößen, Änderungszeiten und jedes indexierte Foto überprüft sind, schaltet sie die Konfiguration um und entfernt den alten Ordner.
+3. Änderst du während des Umzugs Inhalte im Quellordner, bricht der Vorgang sauber ab, löscht Teilkopien im Zielordner und lässt die ursprüngliche Mediathek unversehrt. Nach einem Stromausfall oder Beenden der App setzt der lokal gespeicherte Umzugsplan beim nächsten Start wieder auf.
 
-Da `.ppf/library-id` mitwandert und der Index relative Pfade speichert, behält dein Computer seine Geräte-Identität. Deine Handys müssen keinen QR-Code neu scannen und laden bereits gesicherte Fotos kein zweites Mal hoch.
+Da `.ppf/library-id` mitwandert und der Index relative Pfade speichert, behält dein Computer seine Geräte-Identität. Deine Handys müssen keinen QR-Code neu scannen und senden bereits gesicherte Fotos kein zweites Mal.
 
-## Welche Ordner blockiert P-Pass absichtlich?
+## Welche Ordner P-Pass absichtlich ablehnt
 
-Sowohl bei der Ersteinrichtung als auch bei „Mediathek-Speicherort ändern“ lehnt P-Pass vier Ordnertypen im Voraus ab und nennt den Grund:
+Bei der Ersteinrichtung und beim Umzug blockiert P-Pass vier Ordnertypen vorab und nennt jeweils den Grund:
 
 - Systemordner des Betriebssystems sowie persönliche Stammordner mit ständiger Bewegung wie Schreibtisch, Dokumente, Downloads oder der Bilder-Ordner selbst (standardmäßig legt P-Pass einen eigenen Unterordner `P-Pass Library` im Bilder-Ordner an).
-- Synchronisierungsordner von Cloud-Diensten, da deren Clients temporäre Dateien verschieben und die Indexierung stören.
-- Das bloße Stammverzeichnis einer externen Festplatte (lege stattdessen einen eigenen Unterordner auf dem Laufwerk an).
+- Synchronisierungsordner von Cloud-Diensten, weil deren Clients temporäre Dateien verschieben und die Indexierung stören können.
+- Das bloße Stammverzeichnis einer externen Festplatte; lege auf dem Laufwerk stattdessen einen eigenen Unterordner an.
 - Verbundene Netzlaufwerke, Netzwerkfreigaben oder Verknüpfungen auf entfernte Speicherorte.
 
-## Praktische Grenzen im Alltag
+## Was im Alltag wichtig bleibt
 
-Wenn du ein Foto auf dem Handy löschst, bleibt die Kopie auf dem Computer oder der externen Festplatte erhalten. Während einer Übertragung muss der Computer wach bleiben; ist die Festplatte getrennt oder befindet sich der Computer im Ruhezustand, warten neue Fotos einfach auf dem Handy, bis die Verbindung wieder steht.
+Auch auf einer externen Festplatte bleibt das Backup einseitig: Löschst du ein Foto auf dem Handy, bleibt die Kopie auf dem Laufwerk erhalten. Während einer Übertragung muss dein Computer wach bleiben. Ist die Festplatte getrennt oder dein Computer im Ruhezustand, warten neue Fotos einfach auf dem Handy, bis die Verbindung wieder steht.
 
 Weitere Hinweise und Downloads für alle Plattformen findest du auf der [P-Pass-Startseite](/de/) und in den [FAQ (EN)](/faq/).
