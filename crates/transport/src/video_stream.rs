@@ -31,6 +31,7 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use crate::blobs::{drive_with_stall, GROUP_BYTES};
+use crate::iroh_impl::DedicatedConnection;
 use crate::{Blobs, IrohTransport, PeerAddr, Result, TransportError};
 
 /// Minimum forward lookahead fetched on a cache miss (256 KiB).
@@ -59,7 +60,7 @@ const HTTP_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 struct OpenCleanupGuard {
     stream_dir: PathBuf,
     store: Option<FsStore>,
-    conn: Option<Connection>,
+    conn: Option<DedicatedConnection>,
     armed: bool,
 }
 
@@ -76,7 +77,7 @@ impl OpenCleanupGuard {
     async fn cleanup_async(mut self) {
         self.armed = false;
         if let Some(conn) = self.conn.take() {
-            conn.close(0u32.into(), b"video stream open failed");
+            conn.close_now(b"video stream open failed");
         }
         if let Some(store) = self.store.take() {
             let _ = store.shutdown().await;
@@ -102,7 +103,7 @@ impl Drop for OpenCleanupGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Some(c) = conn {
-                    c.close(0u32.into(), b"video stream open dropped");
+                    c.close_now(b"video stream open dropped");
                 }
                 if let Some(s) = store {
                     let _ = s.shutdown().await;
@@ -111,7 +112,7 @@ impl Drop for OpenCleanupGuard {
             });
         } else {
             if let Some(c) = conn {
-                c.close(0u32.into(), b"video stream open dropped");
+                c.close_now(b"video stream open dropped");
             }
             drop(store);
             let _ = std::fs::remove_dir_all(&dir);
@@ -138,7 +139,7 @@ struct VideoRangeStreamInner {
     scratch_dir: PathBuf,
     store: AsyncMutex<Option<FsStore>>,
     _tag: AsyncMutex<Option<TempTag>>,
-    conn: AsyncMutex<Option<Connection>>,
+    conn: AsyncMutex<Option<DedicatedConnection>>,
     fetch_mutex: AsyncMutex<()>,
     in_flight: StdMutex<Option<InFlightSeek>>,
     next_gen: AtomicU64,
@@ -160,7 +161,7 @@ impl Drop for VideoRangeStreamInner {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Some(c) = conn {
-                    c.close(0u32.into(), b"video stream dropped");
+                    c.close_now(b"video stream dropped");
                 }
                 if let Some(s) = store {
                     let _ = s.shutdown().await;
@@ -169,7 +170,7 @@ impl Drop for VideoRangeStreamInner {
             });
         } else {
             if let Some(c) = conn {
-                c.close(0u32.into(), b"video stream dropped");
+                c.close_now(b"video stream dropped");
             }
             drop(store);
             let _ = std::fs::remove_dir_all(&scratch);
@@ -178,10 +179,10 @@ impl Drop for VideoRangeStreamInner {
 }
 
 impl VideoRangeStreamInner {
-    async fn ensure_connection(&self) -> Result<Connection> {
+    async fn ensure_connection(&self) -> Result<DedicatedConnection> {
         let mut slot = self.conn.lock().await;
         if let Some(existing) = slot.as_ref() {
-            if existing.close_reason().is_none() {
+            if existing.conn().close_reason().is_none() {
                 return Ok(existing.clone());
             }
         }
@@ -194,8 +195,8 @@ impl VideoRangeStreamInner {
         Ok(conn)
     }
 
-    async fn reset_connection_if(&self, conn: &Connection, reason: &[u8]) {
-        conn.close(0u32.into(), reason);
+    async fn reset_connection_if(&self, conn: &DedicatedConnection, reason: &[u8]) {
+        conn.close_now(reason);
         let mut slot = self.conn.lock().await;
         if let Some(existing) = slot.as_ref() {
             if existing.stable_id() == conn.stable_id() {
@@ -291,10 +292,10 @@ impl VideoRangeStream {
             let req = GetRequest::builder()
                 .root(ChunkRanges::last_chunk())
                 .build(h);
-            let progress = store.remote().execute_get(conn.clone(), req);
-            drive_with_stall(progress, &conn, peer, byte_stall, |_| {})
+            let progress = store.remote().execute_get(conn.conn().clone(), req);
+            drive_with_stall(progress, conn.conn(), peer, byte_stall, |_| {})
                 .await
-                .map_err(|e| preserve_peer_closed(&conn, e))?;
+                .map_err(|e| preserve_peer_closed(conn.conn(), e))?;
 
             let verified_size = match store
                 .blobs()
@@ -543,7 +544,7 @@ impl VideoRangeStream {
                 _ = op_cancel.cancelled() => return Err(cancelled_error()),
                 c = self.inner.ensure_connection() => c?,
             };
-            let progress = store.remote().execute_get(conn.clone(), request);
+            let progress = store.remote().execute_get(conn.conn().clone(), request);
             let fetch_res = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
@@ -556,11 +557,11 @@ impl VideoRangeStream {
                 }
                 res = drive_with_stall(
                     progress,
-                    &conn,
+                    conn.conn(),
                     self.inner.provider.node_id(),
                     self.inner.byte_stall,
                     |_| {},
-                ) => res.map_err(|e| preserve_peer_closed(&conn, e)),
+                ) => res.map_err(|e| preserve_peer_closed(conn.conn(), e)),
             };
             if let Err(err) = fetch_res {
                 if !is_cancelled(cancel, &op_cancel) {
@@ -650,7 +651,7 @@ impl VideoRangeStream {
             prev.op_cancel.cancel();
         }
         if let Some(conn) = self.inner.conn.lock().await.take() {
-            conn.close(0u32.into(), b"video stream closed");
+            conn.close_now(b"video stream closed");
         }
         let _ = self.inner._tag.lock().await.take();
         if let Some(store) = self.inner.store.lock().await.take() {

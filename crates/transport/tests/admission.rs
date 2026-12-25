@@ -254,8 +254,10 @@ async fn timeouts_and_local_closes_are_not_peer_closed() {
     tokio::spawn(async move {
         let mut incoming = s.listen().await;
         let inc = next(&mut incoming).await.unwrap();
-        let _bi = inc.accept_bi().await.unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await; // 不回
+        let mut sbi = inc.accept_bi().await.unwrap();
+        // 声明 100 字节正文却不发完，让对端在 300ms 内触发 FrameTimeout。
+        let _ = sbi.send_frame(&100u32.to_le_bytes()).await;
+        tokio::time::sleep(Duration::from_secs(2)).await; // 不回完
     });
     let mut bi = phone.connect(server_id, ALPN_CTRL).await.unwrap();
     bi.send_frame(&frame(b"x")).await.unwrap();

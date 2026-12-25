@@ -3111,9 +3111,13 @@ async fn a_fetch_that_receives_no_bytes_fails_within_the_stall_limit_and_pushes_
     let source = root.path().join("source.jpg");
     std::fs::write(&source, bytes).unwrap();
     let hash = *blake3::hash(bytes).as_bytes();
-    // A ticket for content the provider has — but no blobs handler is ever
-    // attached, so the accepted connection never answers the request.
+    // A ticket for content the provider has — its blobs handler accepts the
+    // connection and holds the gate pending forever without answering the
+    // request, simulating a silent stalled provider (#2475 actively closes
+    // ALPN_BLOBS connections when no blobs handler is attached).
     let ticket = provider_blobs.push(hash, &source).await.unwrap();
+    let silent_gate: transport::PeerGate = Arc::new(|_| Box::pin(std::future::pending::<bool>()));
+    provider_blobs.attach_to_listener(silent_gate);
     let _silent_listener = provider_transport.listen().await;
     let provider_node = provider_transport.node_id();
 

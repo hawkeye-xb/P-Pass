@@ -293,3 +293,69 @@ async fn wrong_token_reply_arrives_then_the_connection_is_closed() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// #2475 (INV-2475-3)：当 `Router::classify(peer)` 返回 `None`（已出示令牌的名额已满）时，
+/// 必须显式调用 `conn.close_not_paired()` 主动以 401 断开连接，不得留悬挂连接或只靠默认关闭。
+#[tokio::test(flavor = "multi_thread")]
+async fn ticket_quota_full_actively_closes_with_not_paired() {
+    let d = desk(Duration::from_secs(60)).await;
+    let token_bytes = [0x29; 12];
+    let token_hex = "29".repeat(12);
+    d.pairing.start(token_bytes, now());
+
+    let key = [0x79; 32];
+    let bind_same_phone = || async {
+        let mut cfg = TransportConfig::loopback(vec![ALPN_CTRL.into()]);
+        cfg.secret_key = Some(key);
+        let tp = IrohTransport::bind(cfg).await.unwrap();
+        tp.add_peer(d.addr.clone());
+        tp
+    };
+
+    // First connection submits a valid pair.request so this peer holds a ticket.
+    let first = bind_same_phone().await;
+    let reply = call(
+        &first,
+        d.node,
+        methods::PAIR_REQUEST,
+        pair_request(&token_hex, first.node_id(), d.node),
+        false,
+    )
+    .await
+    .expect("pair.request accepted");
+    assert!(reply.ok, "pair.request must succeed: {reply:?}");
+
+    // Hold all TICKET_CONN_MAX (4) ticket slots open simultaneously.
+    let mut holders = vec![first];
+    for _ in 1..4 {
+        let h = bind_same_phone().await;
+        let ok = call(&h, d.node, methods::HELLO, serde_json::Value::Null, false).await;
+        assert!(ok.is_some_and(|r| r.ok), "slot holder hello must succeed");
+        holders.push(h);
+    }
+
+    // 5th connection hits `Router::classify(peer) == None` and must receive 401.
+    let overflow = bind_same_phone().await;
+    let mut stream = overflow.connect(d.node, ALPN_CTRL).await.unwrap();
+    let req = Req {
+        id: "overflow".into(),
+        method: methods::HELLO.into(),
+        ..Default::default()
+    };
+    let _ = stream
+        .send_frame(&proto::codec::encode(&req).unwrap())
+        .await;
+    let err = tokio::time::timeout(Duration::from_secs(5), stream.recv_frame())
+        .await
+        .expect("quota-rejected connection must close promptly")
+        .expect_err("must close with NOT_PAIRED_CLOSE_CODE");
+    assert!(
+        matches!(
+            err,
+            transport::TransportError::PeerClosed { code, .. }
+                if code == u64::from(transport::NOT_PAIRED_CLOSE_CODE)
+        ),
+        "expected PeerClosed(401) on classify == None, got {err:?}"
+    );
+    drop(holders);
+}

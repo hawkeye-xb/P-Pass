@@ -856,23 +856,24 @@ impl Blobs {
     /// for this fetch only, never registered; see [`Self::fetch_from_observing_path_with_stall`]).
     pub async fn fetch_from_addr(&self, provider: &PeerAddr, hash: [u8; 32]) -> Result<()> {
         let peer = provider.node_id();
-        let conn = self
+        let leased = self
             .transport
-            .connect_raw(peer, Some(provider), crate::ALPN_BLOBS)
+            .connect_leased(peer, Some(provider), crate::ALPN_BLOBS)
             .await
             .map_err(|e| TransportError::Io(format!("connect for fetch: {e}")))?;
         self.store
             .remote()
-            .fetch(conn, Hash::from_bytes(hash))
+            .fetch(leased.conn.clone(), Hash::from_bytes(hash))
             .await
             .map_err(|e| TransportError::Io(format!("fetch from {peer:?}: {e}")))?;
+        drop(leased);
         Ok(())
     }
 
     /// Same data-plane operation, with one synchronous snapshot immediately
     /// after the cached blobs connection is ready and before a stream is
-    /// opened. This reports iroh's selected path for *this exact ALPN*, not a
-    /// ctrl-plane or remembered peer-level connection.
+    /// opened. This reports iroh's selected path for *this exact leased
+    /// connection*, not a ctrl-plane or remembered peer-level connection.
     pub async fn fetch_from_observing_path<F>(
         &self,
         peer: crate::NodeId,
@@ -882,17 +883,18 @@ impl Blobs {
     where
         F: FnOnce(crate::ConnectionStatus),
     {
-        let conn = self
+        let leased = self
             .transport
-            .connect_raw(peer, None, crate::ALPN_BLOBS)
+            .connect_leased(peer, None, crate::ALPN_BLOBS)
             .await
             .map_err(|e| TransportError::Io(format!("connect for fetch: {e}")))?;
-        on_connected(self.transport.path_status_of(peer, crate::ALPN_BLOBS));
+        on_connected(leased.path_status());
         self.store
             .remote()
-            .fetch(conn, Hash::from_bytes(hash))
+            .fetch(leased.conn.clone(), Hash::from_bytes(hash))
             .await
             .map_err(|e| TransportError::Io(format!("fetch from {peer:?}: {e}")))?;
+        drop(leased);
         Ok(())
     }
 
@@ -900,9 +902,10 @@ impl Blobs {
     /// watchdog. The fetch fails once `byte_stall` passes without a single
     /// payload-byte progress event from iroh-blobs' own fetch stream — not a
     /// total-duration timeout, so a slow but moving relay transfer is never
-    /// cut. On a stall the blobs connection is closed, so the next attempt
-    /// redials instead of reusing a connection whose request went unanswered
-    /// (#467 capture 1: request sent, then nothing, forever).
+    /// cut. On a stall the progress stream owner is destroyed first and the
+    /// shared connection is retired from the reusable slot; it is closed
+    /// immediately only if this caller is the sole lease holder, preserving
+    /// concurrent healthy streams sharing the same connection.
     ///
     /// #1270: `provider` is the address the requester reported for this fetch. It is dialed for
     /// this fetch only (relays outside this endpoint's own set dropped) and never written to the
@@ -917,18 +920,69 @@ impl Blobs {
     where
         F: FnOnce(crate::ConnectionStatus),
     {
+        self.fetch_from_with_stall_inner(provider, hash, byte_stall, on_connected, |_| {
+            std::future::ready(())
+        })
+        .await
+    }
+
+    /// Test seam: identical to [`Self::fetch_from_observing_path_with_stall`]
+    /// with an async progress hook invoked on every payload-byte progress
+    /// event so tests can deterministically latch a live transfer without
+    /// fixed sleeps.
+    #[doc(hidden)]
+    pub async fn fetch_from_with_stall_and_progress_hook<F, H, Fut>(
+        &self,
+        provider: &PeerAddr,
+        hash: [u8; 32],
+        byte_stall: Duration,
+        on_connected: F,
+        on_progress: H,
+    ) -> Result<()>
+    where
+        F: FnOnce(crate::ConnectionStatus),
+        H: FnMut(u64) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        self.fetch_from_with_stall_inner(provider, hash, byte_stall, on_connected, on_progress)
+            .await
+    }
+
+    async fn fetch_from_with_stall_inner<F, H, Fut>(
+        &self,
+        provider: &PeerAddr,
+        hash: [u8; 32],
+        byte_stall: Duration,
+        on_connected: F,
+        on_progress: H,
+    ) -> Result<()>
+    where
+        F: FnOnce(crate::ConnectionStatus),
+        H: FnMut(u64) -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let peer = provider.node_id();
-        let conn = self
+        let leased = self
             .transport
-            .connect_raw(peer, Some(provider), crate::ALPN_BLOBS)
+            .connect_leased(peer, Some(provider), crate::ALPN_BLOBS)
             .await
             .map_err(|e| TransportError::Io(format!("connect for fetch: {e}")))?;
-        on_connected(self.transport.path_status_of(peer, crate::ALPN_BLOBS));
+        on_connected(leased.path_status());
         let progress = self
             .store
             .remote()
-            .fetch(conn.clone(), Hash::from_bytes(hash));
-        drive_with_stall(progress, &conn, peer, byte_stall, |_| {}).await
+            .fetch(leased.conn.clone(), Hash::from_bytes(hash));
+        let res = drive_with_stall_leased(
+            progress,
+            &self.transport,
+            &leased,
+            peer,
+            byte_stall,
+            on_progress,
+        )
+        .await;
+        drop(leased);
+        res
     }
 
     /// #851: fetch only the byte `ranges` of `hash` from `peer`, plus the blob's last chunk so its
@@ -974,14 +1028,21 @@ impl Blobs {
         groups.sort_by_key(|g| g.start);
         groups.dedup();
         let peer = provider.node_id();
-        let conn = self
+        let leased = self
             .transport
-            .connect_raw(peer, Some(provider), crate::ALPN_BLOBS)
+            .connect_leased(peer, Some(provider), crate::ALPN_BLOBS)
             .await
             .map_err(|e| TransportError::Io(format!("connect for ranged fetch: {e}")))?;
         let request = GetRequest::builder().root(wanted).build(h);
-        let progress = self.store.remote().execute_get(conn.clone(), request);
-        drive_with_stall(progress, &conn, peer, byte_stall, |_| {}).await?;
+        let progress = self
+            .store
+            .remote()
+            .execute_get(leased.conn.clone(), request);
+        drive_with_stall_leased(progress, &self.transport, &leased, peer, byte_stall, |_| {
+            std::future::ready(())
+        })
+        .await?;
+        drop(leased);
 
         // The size comes from the store's status: the last chunk was part of the request, so it is
         // the verified size (a partial export emits no `Size` item).
@@ -1140,20 +1201,29 @@ impl Blobs {
 /// widened to whole groups so every piece we export is a complete, verified group.
 pub(crate) const GROUP_BYTES: u64 = 16 * 1024;
 
-/// NET-29 (#467) byte-stall watchdog shared by the full and the ranged fetch: fails once
-/// `byte_stall` passes without a single payload-byte progress event, and closes the blobs
-/// connection so the next attempt redials.
-pub(crate) async fn drive_with_stall(
+enum StallDriveOutcome {
+    Done,
+    Err(TransportError),
+    Stalled,
+}
+
+async fn drive_progress_until_stall<F, Fut>(
     progress: iroh_blobs::api::remote::GetProgress,
-    conn: &Connection,
     peer: crate::NodeId,
     byte_stall: Duration,
-    mut on_bytes: impl FnMut(u64),
-) -> Result<()> {
+    mut on_bytes: F,
+) -> StallDriveOutcome
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = ()>,
+{
     use futures_core::Stream;
     use iroh_blobs::api::remote::GetProgressItem;
 
-    let mut items = std::pin::pin!(progress.stream());
+    // Own the pinned progress stream in a Box so dropping `items` on timeout
+    // destroys the underlying Get future and its `noq::RecvStream` (sending
+    // STOP_SENDING) before any connection retirement decision runs.
+    let mut items = Box::pin(progress.stream());
     loop {
         let next = tokio::time::timeout(
             byte_stall,
@@ -1162,24 +1232,79 @@ pub(crate) async fn drive_with_stall(
         .await;
         match next {
             Ok(Some(GetProgressItem::Progress(bytes))) => {
-                on_bytes(bytes);
+                on_bytes(bytes).await;
                 continue;
             }
-            Ok(Some(GetProgressItem::Done(_))) => return Ok(()),
+            Ok(Some(GetProgressItem::Done(_))) => return StallDriveOutcome::Done,
             Ok(Some(GetProgressItem::Error(e))) => {
-                return Err(TransportError::Io(format!("fetch from {peer:?}: {e}")))
-            }
-            Ok(None) => {
-                return Err(TransportError::Io(format!(
-                    "fetch from {peer:?}: progress stream closed without a result"
-                )))
-            }
-            Err(_) => {
-                conn.close(0u32.into(), b"fetch stalled");
-                return Err(TransportError::Io(format!(
-                    "fetch from {peer:?}: stalled, no payload bytes for {byte_stall:?}"
+                return StallDriveOutcome::Err(TransportError::Io(format!(
+                    "fetch from {peer:?}: {e}"
                 )));
             }
+            Ok(None) => {
+                return StallDriveOutcome::Err(TransportError::Io(format!(
+                    "fetch from {peer:?}: progress stream closed without a result"
+                )));
+            }
+            Err(_) => {
+                drop(items);
+                return StallDriveOutcome::Stalled;
+            }
+        }
+    }
+}
+
+/// Shared-connection NET-29 byte-stall watchdog: destroys the progress stream
+/// owner first, then retires the stalled connection via
+/// [`IrohTransport::retire_stalled_leased`] so concurrent healthy streams on
+/// the same connection are not killed.
+async fn drive_with_stall_leased<F, Fut>(
+    progress: iroh_blobs::api::remote::GetProgress,
+    transport: &IrohTransport,
+    leased: &crate::iroh_impl::LeasedConnection,
+    peer: crate::NodeId,
+    byte_stall: Duration,
+    on_bytes: F,
+) -> Result<()>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    match drive_progress_until_stall(progress, peer, byte_stall, on_bytes).await {
+        StallDriveOutcome::Done => Ok(()),
+        StallDriveOutcome::Err(e) => Err(e),
+        StallDriveOutcome::Stalled => {
+            transport.retire_stalled_leased(leased);
+            Err(TransportError::Io(format!(
+                "fetch from {peer:?}: stalled, no payload bytes for {byte_stall:?}"
+            )))
+        }
+    }
+}
+
+/// NET-29 (#467) byte-stall watchdog for exclusive (non-pooled) connections
+/// (`pull_observed`, `VideoRangeStream`): destroys the progress stream owner
+/// first, then closes the exclusive connection so the next attempt redials.
+pub(crate) async fn drive_with_stall(
+    progress: iroh_blobs::api::remote::GetProgress,
+    conn: &Connection,
+    peer: crate::NodeId,
+    byte_stall: Duration,
+    mut on_bytes: impl FnMut(u64),
+) -> Result<()> {
+    match drive_progress_until_stall(progress, peer, byte_stall, move |b| {
+        on_bytes(b);
+        std::future::ready(())
+    })
+    .await
+    {
+        StallDriveOutcome::Done => Ok(()),
+        StallDriveOutcome::Err(e) => Err(e),
+        StallDriveOutcome::Stalled => {
+            conn.close(0u32.into(), b"fetch stalled");
+            Err(TransportError::Io(format!(
+                "fetch from {peer:?}: stalled, no payload bytes for {byte_stall:?}"
+            )))
         }
     }
 }
