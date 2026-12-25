@@ -1,0 +1,999 @@
+{
+  "schemaVersion": 1,
+  "bucket": "ios",
+  "locale": "de",
+  "messages": {
+    "NSCameraUsageDescription": {
+      "text": "Zum Scannen des Kopplungs-QR-Codes auf deinem Computer.",
+      "reviewedSource": "sha256:8fdc868104f07310"
+    },
+    "NSLocalNetworkUsageDescription": {
+      "text": "Wenn du es erlaubst, werden Fotos im selben WLAN direkt auf deinen Computer übertragen – das ist schneller.",
+      "reviewedSource": "sha256:83e94cb4b50f3239"
+    },
+    "NSPhotoLibraryAddUsageDescription": {
+      "text": "Um Fotos aus der Fotomediathek auf deinem Computer wieder auf diesem iPhone zu sichern.",
+      "reviewedSource": "sha256:4fc5d38212922e79"
+    },
+    "NSPhotoLibraryUsageDescription": {
+      "text": "Für das automatische Backup wird Zugriff auf alle Fotos benötigt.",
+      "reviewedSource": "sha256:8fee0d24cc2b804e"
+    },
+    "a11y_thumb_live_photo": {
+      "text": "Live Photo",
+      "reviewedSource": "sha256:cce17f1d850c28ec"
+    },
+    "a11y_thumb_photo": {
+      "text": "Foto",
+      "reviewedSource": "sha256:7733c252f913efb2"
+    },
+    "a11y_thumb_video": {
+      "text": "Video",
+      "reviewedSource": "sha256:9ccb3b6dfae21854"
+    },
+    "auto_backup_pause": {
+      "text": "Im Hintergrund senden",
+      "reviewedSource": "sha256:69902c8217c1a97a"
+    },
+    "background_refresh_notice_action": {
+      "text": "Einstellungen öffnen",
+      "reviewedSource": "sha256:b51a2925178c68ef"
+    },
+    "background_refresh_off_notice": {
+      "text": "Hintergrundaktualisierung ist aus · Backup nur bei geöffnetem P-Pass",
+      "reviewedSource": "sha256:84c9c6adf5a02a86"
+    },
+    "background_refresh_restricted_notice": {
+      "text": "Hintergrundaktualisierung ist eingeschränkt · Backup nur bei geöffnetem P-Pass",
+      "reviewedSource": "sha256:75489908def3cfd6"
+    },
+    "continued_backup_completed_subtitle": {
+      "text": "{arg1} von {arg2} abgeschlossen · 100%",
+      "reviewedSource": "sha256:a0c9fc056aed98f0"
+    },
+    "continued_backup_completed_title": {
+      "text": "Backup abgeschlossen",
+      "reviewedSource": "sha256:084d293296d7adf7"
+    },
+    "continued_backup_paused_subtitle": {
+      "text": "Jederzeit in P-Pass fortsetzen",
+      "reviewedSource": "sha256:6d700503ea90b314"
+    },
+    "continued_backup_paused_title": {
+      "text": "Backup pausiert",
+      "reviewedSource": "sha256:4fbfeff8c48e843f"
+    },
+    "continued_backup_subtitle": {
+      "text": "Element {arg1} von {arg2} wird gesichert · {arg3}%",
+      "reviewedSource": "sha256:1a1b357a72b2a3d4"
+    },
+    "continued_backup_title": {
+      "text": "Fotos werden gesichert",
+      "reviewedSource": "sha256:a6bb6bba34f4ca91"
+    },
+    "continued_backup_waiting_foreground_subtitle": {
+      "text": "Zurück zu P-Pass, um fortzufahren",
+      "reviewedSource": "sha256:67a36a6e9f8f5149"
+    },
+    "continued_backup_waiting_subtitle": {
+      "text": "Wird automatisch fortgesetzt, sobald bereit",
+      "reviewedSource": "sha256:9b164336f9d9cc6c"
+    },
+    "diag_bundle_id": {
+      "text": "Bundle-ID",
+      "reviewedSource": "sha256:dd534a1b375d8f1f"
+    },
+    "diag_copied": {
+      "text": "Kopiert",
+      "reviewedSource": "sha256:d1822e8f9078be22"
+    },
+    "diag_copy": {
+      "text": "Alles kopieren",
+      "reviewedSource": "sha256:d9f1f1c5955204cd"
+    },
+    "diag_data_source": {
+      "text": "Datenquelle",
+      "reviewedSource": "sha256:cc2c6f572ca2290a"
+    },
+    "diag_data_source_fake": {
+      "text": "Demodaten (nicht mit Fotos oder Computer verbunden)",
+      "reviewedSource": "sha256:d8325032eafb06cb"
+    },
+    "diag_data_source_live": {
+      "text": "Echtdaten",
+      "reviewedSource": "sha256:4437f133ace0b384"
+    },
+    "diag_engine": {
+      "text": "Backup-Engine",
+      "reviewedSource": "sha256:0307b1662015863a"
+    },
+    "diag_language": {
+      "text": "Sprache",
+      "reviewedSource": "sha256:cd2589d2588e42a8"
+    },
+    "diag_media_access": {
+      "text": "Fotozugriff",
+      "reviewedSource": "sha256:a2d391abeb8ddaae"
+    },
+    "diag_media_full": {
+      "text": "Voll",
+      "reviewedSource": "sha256:806d7a78741abf96"
+    },
+    "diag_media_none": {
+      "text": "Keiner",
+      "reviewedSource": "sha256:053071555944538a"
+    },
+    "diag_media_partial": {
+      "text": "Eingeschränkt",
+      "reviewedSource": "sha256:ac77c89f1f4c802e"
+    },
+    "diag_min_os": {
+      "text": "Minimales iOS",
+      "reviewedSource": "sha256:716ca2d96dbc6b80"
+    },
+    "diag_pairing": {
+      "text": "Kopplung",
+      "reviewedSource": "sha256:c96db1aa96ecc345"
+    },
+    "diag_pairing_lost": {
+      "text": "Nicht mehr gültig",
+      "reviewedSource": "sha256:32fd829e8ae26e44"
+    },
+    "diag_pairing_none": {
+      "text": "Nicht gekoppelt",
+      "reviewedSource": "sha256:63e94de52e03f660"
+    },
+    "diag_pairing_paired": {
+      "text": "Gekoppelt",
+      "reviewedSource": "sha256:bb49cf358cad61e4"
+    },
+    "diag_section_build": {
+      "text": "Dieser Build",
+      "reviewedSource": "sha256:f77712eb96d60f41"
+    },
+    "diag_section_state": {
+      "text": "Aktueller Status",
+      "reviewedSource": "sha256:47d84f2dcddadfe6"
+    },
+    "diag_title": {
+      "text": "Diagnose",
+      "reviewedSource": "sha256:3a578ef25585cddd"
+    },
+    "diag_version_full": {
+      "text": "Vollständige Version",
+      "reviewedSource": "sha256:d49b340ab40e6a19"
+    },
+    "diag_version_short": {
+      "text": "Version · Build",
+      "reviewedSource": "sha256:84d27a239142fa44"
+    },
+    "diag_version_source": {
+      "text": "Versionsquelle",
+      "reviewedSource": "sha256:663bdb93fea67867"
+    },
+    "folder_sources_add": {
+      "text": "Ordner hinzufügen",
+      "reviewedSource": "sha256:856fc1c3705e30fd"
+    },
+    "folder_sources_add_failed": {
+      "text": "Ordner konnte nicht hinzugefügt werden. Versuche es erneut.",
+      "reviewedSource": "sha256:bb245fdafeb75721"
+    },
+    "folder_sources_reauth": {
+      "text": "Neu autorisieren",
+      "reviewedSource": "sha256:f98804fe7f41d054"
+    },
+    "folder_sources_reauth_failed": {
+      "text": "Neuautorisierung nicht abgeschlossen. Wähle denselben Ordner und versuche es erneut.",
+      "reviewedSource": "sha256:859134bb8866a599"
+    },
+    "folder_sources_remove": {
+      "text": "Entfernen",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "folder_sources_remove_confirm_body": {
+      "text": "P-Pass sichert diesen Ordner nicht mehr. Dateien auf diesem iPhone und bereits auf deinem Computer gesicherte Dateien werden nicht gelöscht.",
+      "reviewedSource": "sha256:3d57438620f864a1"
+    },
+    "folder_sources_remove_confirm_title": {
+      "text": "„{arg1}“ entfernen?",
+      "reviewedSource": "sha256:e7dfd849fe230336"
+    },
+    "folder_sources_remove_failed": {
+      "text": "Ordner konnte nicht entfernt werden. Versuche es erneut.",
+      "reviewedSource": "sha256:8cc30ad2f7eb0d65"
+    },
+    "folder_sources_status_wait": {
+      "text": "Berechtigung nötig",
+      "reviewedSource": "sha256:76df1257f037cc72"
+    },
+    "ios_buyout_button_family": {
+      "text": "Familienlizenz · {arg1}",
+      "reviewedSource": "sha256:653ffb314431acb5"
+    },
+    "ios_buyout_button_grace": {
+      "text": "Testphase um 7 Tage verlängern",
+      "reviewedSource": "sha256:b6a26cc50b221401"
+    },
+    "ios_buyout_button_personal": {
+      "text": "Einzellizenz · {arg1}",
+      "reviewedSource": "sha256:63d021ce514302da"
+    },
+    "ios_buyout_button_upgrade_family": {
+      "text": "Erweitern · {arg1}",
+      "reviewedSource": "sha256:1bf7265e49bfcc5a"
+    },
+    "ios_buyout_grace_activated_toast": {
+      "text": "Testphase um 7 Tage verlängert",
+      "reviewedSource": "sha256:44f92b55c8f2263f"
+    },
+    "ios_buyout_grace_footnote": {
+      "text": "Einmalig verfügbar",
+      "reviewedSource": "sha256:20df228d9657de91"
+    },
+    "ios_buyout_hero_expired_body": {
+      "text": "Bereits auf deinem Computer gesicherte Fotos bleiben jederzeit bei dir. Ansehen, Live Photos und Speichern von Originalen sind weiterhin kostenlos. Schalte den lebenslangen Vollzugriff frei, um Backups und Speicherbereinigung fortzusetzen.",
+      "reviewedSource": "sha256:df600930f521cd53"
+    },
+    "ios_buyout_hero_expired_title": {
+      "text": "Testphase abgelaufen · Backup pausiert",
+      "reviewedSource": "sha256:c7325ee065f9d85d"
+    },
+    "ios_buyout_hero_extend_grace_action": {
+      "text": "Testphase kostenlos um 7 Tage verlängern",
+      "reviewedSource": "sha256:781555d5377e48ca"
+    },
+    "ios_buyout_hero_ledger_body": {
+      "text": "P-Pass kann den lokalen Schlüsselbund-Status gerade nicht lesen. Bereits gesicherte Fotos bleiben weiterhin kostenlos ansehbar und speicherbar. Versuche es erneut oder öffne die Freischaltung, um Käufe wiederherzustellen.",
+      "reviewedSource": "sha256:1385475b5a7a50cb"
+    },
+    "ios_buyout_hero_ledger_retry": {
+      "text": "Prüfung wiederholen",
+      "reviewedSource": "sha256:eb0584a055fa7d24"
+    },
+    "ios_buyout_hero_ledger_title": {
+      "text": "Lizenzspeicher nicht lesbar · Backup pausiert",
+      "reviewedSource": "sha256:2b2072c9a4484aa3"
+    },
+    "ios_buyout_hero_unlock_action": {
+      "text": "Lebenslangen Vollzugriff freischalten",
+      "reviewedSource": "sha256:5bf3cce4567ec2f9"
+    },
+    "ios_buyout_notice_expired_body": {
+      "text": "Deine 30-tägige kostenlose Testphase ist abgelaufen. Gesicherte Fotos bleiben jederzeit kostenlos ansehbar und speicherbar.",
+      "reviewedSource": "sha256:815786a8d1a5eebe"
+    },
+    "ios_buyout_notice_expired_title": {
+      "text": "Automatisches Backup pausiert",
+      "reviewedSource": "sha256:03ffbf6ff682c776"
+    },
+    "ios_buyout_products_loading": {
+      "text": "App Store-Preise werden geladen …",
+      "reviewedSource": "sha256:2f1001a08a4d01d7"
+    },
+    "ios_buyout_products_reload": {
+      "text": "Kaufoptionen neu laden",
+      "reviewedSource": "sha256:6550e7db2dbf6845"
+    },
+    "ios_buyout_products_unavailable": {
+      "text": "Kaufoptionen sind vorübergehend nicht verfügbar.",
+      "reviewedSource": "sha256:3f61c23415542bfc"
+    },
+    "ios_buyout_purchase_pending": {
+      "text": "Der Kauf wartet auf Freigabe. Der Zugriff wird danach automatisch aktiviert.",
+      "reviewedSource": "sha256:711644cf829bccb2"
+    },
+    "ios_buyout_purchase_unlocked_toast": {
+      "text": "Lebenslanger Vollzugriff aktiviert",
+      "reviewedSource": "sha256:3c272cf248dbf82a"
+    },
+    "ios_buyout_purchase_unverified": {
+      "text": "Apple konnte diese Transaktion nicht bestätigen: {arg1}",
+      "reviewedSource": "sha256:95a4ad594ff6693f"
+    },
+    "ios_buyout_redeem_button": {
+      "text": "Code einlösen",
+      "reviewedSource": "sha256:ff784759416152a0"
+    },
+    "ios_buyout_restore_button": {
+      "text": "Käufe wiederherstellen",
+      "reviewedSource": "sha256:e6b33a8e86b4466d"
+    },
+    "ios_buyout_restore_none": {
+      "text": "Für diese Apple-ID wurde kein früherer Kauf gefunden.",
+      "reviewedSource": "sha256:2977e8b6cc16c958"
+    },
+    "ios_buyout_restore_unlocked": {
+      "text": "Käufe wiederhergestellt.",
+      "reviewedSource": "sha256:b6b589c2c1321df4"
+    },
+    "ios_buyout_row_expired_title": {
+      "text": "Testphase abgelaufen (Nur lesen)",
+      "reviewedSource": "sha256:e8826160d70e4dad"
+    },
+    "ios_buyout_row_expired_trailing": {
+      "text": "Freischalten",
+      "reviewedSource": "sha256:bf5c2a1a2eaf4e71"
+    },
+    "ios_buyout_row_grace_title": {
+      "text": "Verlängerung (noch {arg1} Tage)",
+      "reviewedSource": "sha256:7752a94206ce16ce"
+    },
+    "ios_buyout_row_ledger_unavailable_title": {
+      "text": "Lizenzstatus vorübergehend nicht verfügbar",
+      "reviewedSource": "sha256:b2e065cf6bee768d"
+    },
+    "ios_buyout_row_ledger_unavailable_trailing": {
+      "text": "Wiederholen",
+      "reviewedSource": "sha256:c4fa204ebfa9f48b"
+    },
+    "ios_buyout_row_not_started_subtitle": {
+      "text": "Einmalkauf",
+      "reviewedSource": "sha256:dd6659c2734b82b6"
+    },
+    "ios_buyout_row_not_started_title": {
+      "text": "Lebenslanger Vollzugriff (30 Tage kostenlos testen)",
+      "reviewedSource": "sha256:4ef3878b6eb78812"
+    },
+    "ios_buyout_row_trial_title": {
+      "text": "Testphase (noch {arg1} Tage)",
+      "reviewedSource": "sha256:e6df8d3b81a2fb0a"
+    },
+    "ios_buyout_row_trial_trailing": {
+      "text": "Freischalten",
+      "reviewedSource": "sha256:5d784d2b5fc4265a"
+    },
+    "ios_buyout_row_unlocked_title": {
+      "text": "Lebenslanger Vollzugriff aktiviert",
+      "reviewedSource": "sha256:6674a90f84a88e23"
+    },
+    "ios_buyout_source_early_adopter": {
+      "text": "Früher Unterstützer",
+      "reviewedSource": "sha256:3e4eb91ea71d4361"
+    },
+    "ios_buyout_source_family": {
+      "text": "Apple-Familienfreigabe",
+      "reviewedSource": "sha256:e17f1ff437e2092a"
+    },
+    "ios_buyout_source_personal": {
+      "text": "Einzelperson",
+      "reviewedSource": "sha256:eda51fcaba0899ad"
+    },
+    "ios_buyout_stat_backed_up_label": {
+      "text": "Auf dem Computer",
+      "reviewedSource": "sha256:7aa9bce9539e4c3f"
+    },
+    "ios_buyout_stat_freed_label": {
+      "text": "Speicher freigegeben",
+      "reviewedSource": "sha256:dc4b116e5d57ee6b"
+    },
+    "ios_buyout_stat_total_bytes_label": {
+      "text": "Originale gesichert",
+      "reviewedSource": "sha256:85d53ac364a925ec"
+    },
+    "ios_buyout_summary_title_expired": {
+      "text": "Deine 30-Tage-Backup-Bilanz",
+      "reviewedSource": "sha256:0613df22d80a70bf"
+    },
+    "ios_buyout_summary_title_manual": {
+      "text": "Einmalig freischalten. Ohne Monatsgebühren.",
+      "reviewedSource": "sha256:e8e4d9b32cf047a9"
+    },
+    "ios_buyout_unlocked_badge_format": {
+      "text": "Aktiviert · {arg1}",
+      "reviewedSource": "sha256:642f3ce03f421644"
+    },
+    "ios_buyout_unlocked_detail_early_adopter": {
+      "text": "Alle Funktionen für automatisches Backup, Einzelversand und Speicherbereinigung sind für dein Konto kostenlos aktiviert.",
+      "reviewedSource": "sha256:fa82aa76dc9fc822"
+    },
+    "ios_buyout_unlocked_detail_family": {
+      "text": "Alle Funktionen für automatisches Backup, Einzelversand und Speicherbereinigung sind über die Apple-Familienfreigabe (bis zu 6 Personen) aktiviert.",
+      "reviewedSource": "sha256:38005e152a5a3022"
+    },
+    "ios_buyout_unlocked_detail_personal": {
+      "text": "Alle Funktionen für automatisches Backup, Einzelversand und Speicherbereinigung sind für dein Konto aktiviert.",
+      "reviewedSource": "sha256:f2be9fa28598e7ce"
+    },
+    "ios_buyout_unpaid_purchase_footnote": {
+      "text": "Einmalkauf ohne laufende Gebühren. Die Familienlizenz lässt sich über die Apple-Familienfreigabe mit bis zu 6 Personen teilen.",
+      "reviewedSource": "sha256:d0f2c06a18795ac9"
+    },
+    "ios_buyout_unpaired_close": {
+      "text": "Schließen",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "ios_buyout_unpaired_settings_title": {
+      "text": "Einstellungen",
+      "reviewedSource": "sha256:1868a12d2fbe8294"
+    },
+    "ios_buyout_upgrade_family_footnote": {
+      "text": "Mit bis zu 6 Personen über die Apple-Familienfreigabe teilen. Einmalkauf.",
+      "reviewedSource": "sha256:aa7651f9d1cc9dad"
+    },
+    "ios_buyout_upgrade_family_heading": {
+      "text": "Auf Apple-Familienfreigabe erweitern",
+      "reviewedSource": "sha256:335807e113a80509"
+    },
+    "ios_buyout_value_local_only_body": {
+      "text": "Nichts wird in eine Cloud hochgeladen – deine Privatsphäre bleibt bei dir.",
+      "reviewedSource": "sha256:08d794317ef87459"
+    },
+    "ios_buyout_value_local_only_title": {
+      "text": "Originale direkt auf deinen Computer",
+      "reviewedSource": "sha256:34fc14210ede6b73"
+    },
+    "ios_buyout_value_never_locked_body": {
+      "text": "Auch ohne Kauf bleiben gesicherte Fotos jederzeit kostenlos ansehbar und speicherbar.",
+      "reviewedSource": "sha256:a9e58bb64d863086"
+    },
+    "ios_buyout_value_never_locked_title": {
+      "text": "Deine Daten werden nie gesperrt",
+      "reviewedSource": "sha256:12364d117b84f465"
+    },
+    "ios_buyout_value_one_time_body": {
+      "text": "Ohne automatische Verlängerung und ohne versteckte monatliche Gebühren.",
+      "reviewedSource": "sha256:cc99b1c93f652544"
+    },
+    "ios_buyout_value_one_time_title": {
+      "text": "Einmalkauf ohne Cloud-Miete",
+      "reviewedSource": "sha256:02ae8503828e65a9"
+    },
+    "ios_cleanup_batch_progress": {
+      "text": "Stapel {arg1} von {arg2}",
+      "reviewedSource": "sha256:a667a193c105c151"
+    },
+    "ios_cleanup_cancel_button": {
+      "text": "Abbrechen",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "ios_cleanup_cancelled_toast": {
+      "text": "Abgebrochen. Keine Fotos wurden gelöscht.",
+      "reviewedSource": "sha256:1c1cabd1ae76d0bb"
+    },
+    "ios_cleanup_close_button": {
+      "text": "Schließen",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "ios_cleanup_confirm_action": {
+      "text": "{arg1} freigeben",
+      "reviewedSource": "sha256:3af973699efb7339"
+    },
+    "ios_cleanup_deleting_status": {
+      "text": "Wird in „Zuletzt gelöscht“ verschoben …",
+      "reviewedSource": "sha256:530bd40ee590b70b"
+    },
+    "ios_cleanup_done_button": {
+      "text": "Fertig",
+      "reviewedSource": "sha256:301ddb7834bdc484"
+    },
+    "ios_cleanup_empty_filtered_hint": {
+      "text": "{arg1} aktuelle oder favorisierte Fotos wurden behalten. Wähle unten einen größeren Bereich.",
+      "reviewedSource": "sha256:fef831d69fe21ad1"
+    },
+    "ios_cleanup_empty_hint": {
+      "text": "In diesem Bereich gibt es keine gesicherten Fotos zum Freigeben.",
+      "reviewedSource": "sha256:0f332c4b14e3b4fc"
+    },
+    "ios_cleanup_empty_title": {
+      "text": "Keine Fotos zum Freigeben",
+      "reviewedSource": "sha256:958060fc0d2e79ab"
+    },
+    "ios_cleanup_entry_estimate": {
+      "text": "Bis zu {arg1} freigeben",
+      "reviewedSource": "sha256:a5c6bf5d379d3d51"
+    },
+    "ios_cleanup_entry_inline_action": {
+      "text": "Freigeben",
+      "reviewedSource": "sha256:a1dcb69cf80f940d"
+    },
+    "ios_cleanup_entry_title": {
+      "text": "iPhone-Speicher freigeben",
+      "reviewedSource": "sha256:7a753dab9718eb96"
+    },
+    "ios_cleanup_error_library_unavailable": {
+      "text": "Die Fotomediathek auf dem Computer ist gerade nicht verfügbar. Versuche es gleich erneut.",
+      "reviewedSource": "sha256:583c4a26e3d7b6e4"
+    },
+    "ios_cleanup_error_not_paired": {
+      "text": "Dieses iPhone ist nicht mehr gekoppelt. Kopple es erneut, um fortzufahren.",
+      "reviewedSource": "sha256:70dcb0881274fd5d"
+    },
+    "ios_cleanup_error_nothing_verified": {
+      "text": "Keines der {arg1} Fotos konnte auf deinem Computer bestätigt werden. Es wurde nichts gelöscht.",
+      "reviewedSource": "sha256:37bf4daa64293ad1"
+    },
+    "ios_cleanup_error_partial_title": {
+      "text": "Bereinigung vorzeitig gestoppt",
+      "reviewedSource": "sha256:6c18915b785bac0a"
+    },
+    "ios_cleanup_error_role_forbidden": {
+      "text": "Dieses iPhone darf keinen Speicher freigeben.",
+      "reviewedSource": "sha256:9ead743a029e98df"
+    },
+    "ios_cleanup_error_timeout_or_connection": {
+      "text": "Verbindung zum Computer verloren. Es wurden keine Fotos gelöscht.",
+      "reviewedSource": "sha256:925c6419dc5f8a45"
+    },
+    "ios_cleanup_error_title": {
+      "text": "Speicher konnte nicht freigegeben werden",
+      "reviewedSource": "sha256:f9e49b6cced35acb"
+    },
+    "ios_cleanup_error_upgrade": {
+      "text": "Aktualisiere zuerst die P-Pass-Desktop-App auf deinem Computer.",
+      "reviewedSource": "sha256:8e161af3504e0d10"
+    },
+    "ios_cleanup_excluded_live_incomplete": {
+      "text": "{arg1} Live Photos werden noch fertig gesichert und wurden behalten.",
+      "reviewedSource": "sha256:c6e92185a4dec836"
+    },
+    "ios_cleanup_folder_album_readonly": {
+      "text": "Fotos in autorisierten Ordnern werden nicht aus dem iPhone-Speicher bereinigt.",
+      "reviewedSource": "sha256:b5abf30819caec83"
+    },
+    "ios_cleanup_folder_readonly_hint": {
+      "text": "{arg1} autorisierte Ordner ({arg2} gesichert) sind nicht in der Bereinigung enthalten.",
+      "reviewedSource": "sha256:a4721d681cdc3496"
+    },
+    "ios_cleanup_footnote_summary": {
+      "text": "Wird für 30 Tage in „Zuletzt gelöscht“ verschoben; zum sofortigen Freigeben dort leeren. Wird auch aus iCloud-Fotos entfernt, falls aktiv.",
+      "reviewedSource": "sha256:0585153e9f64c4fb"
+    },
+    "ios_cleanup_grid_deselect_all": {
+      "text": "Auswahl aufheben",
+      "reviewedSource": "sha256:69a6eeea239e62b9"
+    },
+    "ios_cleanup_grid_select_all": {
+      "text": "Alle auswählen",
+      "reviewedSource": "sha256:40dcf96f2cdbb5e3"
+    },
+    "ios_cleanup_grid_selected_header": {
+      "text": "{arg1} von {arg2} ausgewählt · {arg3}",
+      "reviewedSource": "sha256:fe6ed0093f196786"
+    },
+    "ios_cleanup_hero_subtitle": {
+      "text": "{arg1} gesicherte Fotos · werden in „Zuletzt gelöscht“ verschoben",
+      "reviewedSource": "sha256:fc4e392ccd90bbab"
+    },
+    "ios_cleanup_icloud_confirm_body": {
+      "text": "Beim Verschieben in „Zuletzt gelöscht“ werden diese auch aus iCloud-Fotos entfernt. Die Originale bleiben sicher auf deinem Computer. Wenn du nur lokal Platz sparen willst, aktiviere „iPhone-Speicher optimieren“.",
+      "reviewedSource": "sha256:775c64191dcb3ae6"
+    },
+    "ios_cleanup_icloud_confirm_continue": {
+      "text": "Fortfahren",
+      "reviewedSource": "sha256:e33f2c547366de3c"
+    },
+    "ios_cleanup_icloud_confirm_title": {
+      "text": "Enthält {arg1} iCloud-Fotos",
+      "reviewedSource": "sha256:a6c8fa4dc7d08d56"
+    },
+    "ios_cleanup_nav_title": {
+      "text": "Speicher freigeben",
+      "reviewedSource": "sha256:6dd34f5e7941b0e9"
+    },
+    "ios_cleanup_none_selected_hint": {
+      "text": "Wähle unten Fotos aus, um Speicher freizugeben.",
+      "reviewedSource": "sha256:97deb7ce26f0b08d"
+    },
+    "ios_cleanup_none_selected_title": {
+      "text": "Keine Fotos ausgewählt",
+      "reviewedSource": "sha256:c32474fa024a69c9"
+    },
+    "ios_cleanup_offline_hint": {
+      "text": "Verbinde dich mit deinem Computer, um Speicher freizugeben",
+      "reviewedSource": "sha256:10fc10fbc1dc0954"
+    },
+    "ios_cleanup_open_settings": {
+      "text": "Einstellungen öffnen",
+      "reviewedSource": "sha256:b51a2925178c68ef"
+    },
+    "ios_cleanup_partial_confirm_body": {
+      "text": "{arg1} Fotos wurden auf deinem Computer nicht bestätigt und bleiben erhalten. Die anderen {arg2} ({arg3}) freigeben?",
+      "reviewedSource": "sha256:b959afaa6faba67d"
+    },
+    "ios_cleanup_partial_confirm_title": {
+      "text": "Einige Fotos nicht bestätigt",
+      "reviewedSource": "sha256:58d91f6176360ee0"
+    },
+    "ios_cleanup_partial_continue": {
+      "text": "Fortfahren",
+      "reviewedSource": "sha256:e33f2c547366de3c"
+    },
+    "ios_cleanup_partial_error_completed": {
+      "text": "{arg1} Fotos ({arg2}) wurden bereits in „Zuletzt gelöscht“ verschoben.",
+      "reviewedSource": "sha256:0d2c3dedaa8934dd"
+    },
+    "ios_cleanup_pending_capability_hint": {
+      "text": "Computer wird geprüft … Zum Wiederholen tippen",
+      "reviewedSource": "sha256:7ae46dabbde18ea5"
+    },
+    "ios_cleanup_photo_access_body": {
+      "text": "Erlaube den Zugriff auf Fotos, um zu prüfen, welche gesicherten Fotos in „Zuletzt gelöscht“ verschoben werden können.",
+      "reviewedSource": "sha256:2772c9c27ea550c8"
+    },
+    "ios_cleanup_photo_access_title": {
+      "text": "Fotozugriff erforderlich",
+      "reviewedSource": "sha256:f0f156d9a6b400ab"
+    },
+    "ios_cleanup_protect_favorites_toggle": {
+      "text": "Favoriten schützen",
+      "reviewedSource": "sha256:b4006bc11eaf33f4"
+    },
+    "ios_cleanup_result_partial_cancelled_summary": {
+      "text": "{arg1} in „Zuletzt gelöscht“ verschoben. Die übrigen Fotos blieben auf deinem iPhone.",
+      "reviewedSource": "sha256:50af35fd3189f797"
+    },
+    "ios_cleanup_result_partial_cancelled_title": {
+      "text": "{arg1} Fotos freigegeben; Rest abgebrochen",
+      "reviewedSource": "sha256:e7cf1f45c20d2895"
+    },
+    "ios_cleanup_result_skipped_note": {
+      "text": "{arg1} Fotos wurden in deiner Mediathek behalten.",
+      "reviewedSource": "sha256:b5de6e6bf13c8357"
+    },
+    "ios_cleanup_result_summary": {
+      "text": "{arg1} Fotos in „Zuletzt gelöscht“ verschoben. Die Originale bleiben auf deinem Computer.",
+      "reviewedSource": "sha256:62202a62f5c4a1c0"
+    },
+    "ios_cleanup_result_title": {
+      "text": "{arg1} freigegeben",
+      "reviewedSource": "sha256:44bdd6e8e2457e2c"
+    },
+    "ios_cleanup_result_version_changed_note": {
+      "text": "{arg1} Fotos wurden auf diesem iPhone bearbeitet und behalten.",
+      "reviewedSource": "sha256:077a0855ee02eab4"
+    },
+    "ios_cleanup_retry_button": {
+      "text": "Erneut versuchen",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "ios_cleanup_review_list_entry": {
+      "text": "{arg1} Fotos zum Freigeben ansehen",
+      "reviewedSource": "sha256:567d872adf407a88"
+    },
+    "ios_cleanup_review_list_entry_partial": {
+      "text": "{arg1} von {arg2} Fotos zum Freigeben ansehen",
+      "reviewedSource": "sha256:a6941bc6780d2a03"
+    },
+    "ios_cleanup_review_list_title": {
+      "text": "Fotos zum Freigeben",
+      "reviewedSource": "sha256:a7b36a5fbe7a9c32"
+    },
+    "ios_cleanup_scanning": {
+      "text": "Gesicherte Fotos werden geprüft …",
+      "reviewedSource": "sha256:3a42bce7598d591a"
+    },
+    "ios_cleanup_upgrade_desktop_hint": {
+      "text": "Aktualisiere die P-Pass-Desktop-App auf deinem Computer, um diese Funktion zu nutzen",
+      "reviewedSource": "sha256:6defb86699f59512"
+    },
+    "ios_cleanup_verifying_status": {
+      "text": "Originale auf dem Computer werden geprüft …",
+      "reviewedSource": "sha256:2e847094a9ef66d6"
+    },
+    "ios_cleanup_window_30d": {
+      "text": "30 T.+",
+      "reviewedSource": "sha256:63269df0333db3e0"
+    },
+    "ios_cleanup_window_7d": {
+      "text": "7 T.+",
+      "reviewedSource": "sha256:63b9e9245ca6ecfa"
+    },
+    "ios_cleanup_window_90d": {
+      "text": "90 T.+",
+      "reviewedSource": "sha256:c34571bfdf7b0160"
+    },
+    "ios_cleanup_window_all": {
+      "text": "Alle",
+      "reviewedSource": "sha256:5ad98545f9747dbc"
+    },
+    "ios_cleanup_window_label": {
+      "text": "Freigabebereich",
+      "reviewedSource": "sha256:c1cc764da6831e32"
+    },
+    "ios_live_photo_badge": {
+      "text": "LIVE",
+      "reviewedSource": "sha256:33d155826e200554"
+    },
+    "ios_live_photo_play": {
+      "text": "LIVE · Abspielen",
+      "reviewedSource": "sha256:1adfa739955400d0"
+    },
+    "ios_live_photo_stop": {
+      "text": "LIVE · Stoppen",
+      "reviewedSource": "sha256:ccae8698c28d197b"
+    },
+    "ios_live_photo_unavailable": {
+      "text": "Die Bewegung ist gerade nicht verfügbar; das Standbild wird angezeigt.",
+      "reviewedSource": "sha256:271b900de25c956b"
+    },
+    "ios_video_mute": {
+      "text": "Stumm",
+      "reviewedSource": "sha256:8d8633d06d9a2a47"
+    },
+    "ios_video_share_original": {
+      "text": "Original teilen",
+      "reviewedSource": "sha256:24b74181f743bb72"
+    },
+    "ios_video_stream_interrupted": {
+      "text": "Die Videowiedergabe wurde unterbrochen. Verbinde dich wieder mit deinem Computer oder versuche es erneut.",
+      "reviewedSource": "sha256:62f084f212185f39"
+    },
+    "ios_video_unmute": {
+      "text": "Ton an",
+      "reviewedSource": "sha256:bc22fd42b22106f1"
+    },
+    "ios_video_unsupported_codec": {
+      "text": "Dieses iPhone kann das Videoformat nicht direkt abspielen. Teile oder sichere die Originaldatei, um sie in einer anderen App zu öffnen.",
+      "reviewedSource": "sha256:23d0db565e153d5d"
+    },
+    "ios_viewer_detail_archived_at": {
+      "text": "Archiviert",
+      "reviewedSource": "sha256:79586c94f25ec0c3"
+    },
+    "ios_viewer_detail_archived_at_on_computer": {
+      "text": "Auf dem Computer erfasst",
+      "reviewedSource": "sha256:6bd661704511a200"
+    },
+    "ios_viewer_detail_backup_computer_only": {
+      "text": "Gesichert · Nur Computer",
+      "reviewedSource": "sha256:3444013a2c367df8"
+    },
+    "ios_viewer_detail_backup_folder_readonly": {
+      "text": "Gesichert · Ordnerquelle (in Dateien verwalten)",
+      "reviewedSource": "sha256:968778242d9e154e"
+    },
+    "ios_viewer_detail_backup_kept_on_phone": {
+      "text": "Gesichert · In Fotos behalten",
+      "reviewedSource": "sha256:8699e2c879dd4467"
+    },
+    "ios_viewer_detail_backup_removable": {
+      "text": "Gesichert · Vom iPhone entfernbar",
+      "reviewedSource": "sha256:e4fda8e0fd419403"
+    },
+    "ios_viewer_detail_backup_status": {
+      "text": "Backup-Status",
+      "reviewedSource": "sha256:beefa413f422370f"
+    },
+    "ios_viewer_detail_dimensions": {
+      "text": "Abmessungen",
+      "reviewedSource": "sha256:4b08feae5a0459c9"
+    },
+    "ios_viewer_detail_duration": {
+      "text": "Dauer",
+      "reviewedSource": "sha256:0e7ccfa117037a1d"
+    },
+    "ios_viewer_detail_filename": {
+      "text": "Dateiname",
+      "reviewedSource": "sha256:303043fe605148bc"
+    },
+    "ios_viewer_detail_format": {
+      "text": "Format",
+      "reviewedSource": "sha256:d9ccf71a6f5cadec"
+    },
+    "ios_viewer_detail_format_live_photo": {
+      "text": "Live Photo",
+      "reviewedSource": "sha256:cce17f1d850c28ec"
+    },
+    "ios_viewer_detail_format_photo": {
+      "text": "Foto",
+      "reviewedSource": "sha256:7733c252f913efb2"
+    },
+    "ios_viewer_detail_format_video": {
+      "text": "Video",
+      "reviewedSource": "sha256:9ccb3b6dfae21854"
+    },
+    "ios_viewer_detail_size": {
+      "text": "Dateigröße",
+      "reviewedSource": "sha256:0b55ca2869795240"
+    },
+    "ios_viewer_detail_source": {
+      "text": "Quellgerät",
+      "reviewedSource": "sha256:b4cba12c3214a98f"
+    },
+    "ios_viewer_detail_storage": {
+      "text": "Speicherort",
+      "reviewedSource": "sha256:03cef9bca30dc4c7"
+    },
+    "ios_viewer_detail_storage_computer_and_folder": {
+      "text": "Computer und Ordner",
+      "reviewedSource": "sha256:b898e0b72cac6ce5"
+    },
+    "ios_viewer_detail_storage_computer_and_phone": {
+      "text": "Computer und iPhone",
+      "reviewedSource": "sha256:06a33143b693e01d"
+    },
+    "ios_viewer_detail_storage_computer_cached": {
+      "text": "Nur Computer (Original geladen)",
+      "reviewedSource": "sha256:4b8ac95f0589d7f4"
+    },
+    "ios_viewer_detail_storage_computer_only": {
+      "text": "Nur Computer",
+      "reviewedSource": "sha256:f6df393e7890101f"
+    },
+    "ios_viewer_detail_taken_at": {
+      "text": "Aufnahmedatum",
+      "reviewedSource": "sha256:bf7b04d5e57deade"
+    },
+    "ios_viewer_detail_title": {
+      "text": "Fotodetails",
+      "reviewedSource": "sha256:1749c2d5de160c50"
+    },
+    "ios_viewer_detail_unknown": {
+      "text": "Unbekannt",
+      "reviewedSource": "sha256:f747c0587ebe3a12"
+    },
+    "ios_viewer_dock_info": {
+      "text": "Info",
+      "reviewedSource": "sha256:a0b990e0d5f96660"
+    },
+    "ios_viewer_dock_loading_original_pct": {
+      "text": "Lädt {arg1}%",
+      "reviewedSource": "sha256:5a4fc348e38c3903"
+    },
+    "ios_viewer_dock_original_plain": {
+      "text": "Original laden",
+      "reviewedSource": "sha256:1c14c3067567f60c"
+    },
+    "ios_viewer_dock_original_size": {
+      "text": "Laden ({arg1})",
+      "reviewedSource": "sha256:e6ba49819da02540"
+    },
+    "ios_viewer_dock_remove": {
+      "text": "Entfernen",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "ios_viewer_meta_computer_only_plain": {
+      "text": "Nur Computer",
+      "reviewedSource": "sha256:f6df393e7890101f"
+    },
+    "ios_viewer_meta_computer_only_size": {
+      "text": "Nur Computer · {arg1}",
+      "reviewedSource": "sha256:857522e8376dbc9d"
+    },
+    "ios_viewer_meta_on_folder": {
+      "text": "Gesichert · {arg1} im Ordner",
+      "reviewedSource": "sha256:ab829dedd46cacdf"
+    },
+    "ios_viewer_meta_on_folder_plain": {
+      "text": "Gesichert · Im Ordner",
+      "reviewedSource": "sha256:371c20ac08dde724"
+    },
+    "ios_viewer_meta_on_phone": {
+      "text": "Gesichert · {arg1} auf dem iPhone",
+      "reviewedSource": "sha256:d14a963ef3d521a8"
+    },
+    "ios_viewer_meta_on_phone_plain": {
+      "text": "Gesichert · Auf dem iPhone",
+      "reviewedSource": "sha256:5876e21947dc4a9f"
+    },
+    "ios_viewer_original_loaded_toast": {
+      "text": "Original geladen",
+      "reviewedSource": "sha256:cde0a91a1b986355"
+    },
+    "language_de": {
+      "text": "Deutsch",
+      "reviewedSource": "sha256:f35ef3a8d57ebb70"
+    },
+    "language_ja": {
+      "text": "日本語",
+      "reviewedSource": "sha256:3cc48c48e94517d8"
+    },
+    "more_label": {
+      "text": "Mehr",
+      "reviewedSource": "sha256:e6cf3b4c7bd707c3"
+    },
+    "notice_title": {
+      "text": "Nicht abgeschlossen",
+      "reviewedSource": "sha256:b5a48c76e684264c"
+    },
+    "notif_background_refresh_off_body": {
+      "text": "Das Backup läuft nur, solange P-Pass geöffnet ist. Du kannst die Hintergrundaktualisierung unter „Einstellungen › Allgemein › Hintergrundaktualisierung“ wieder aktivieren.",
+      "reviewedSource": "sha256:fae40899ef36e2ba"
+    },
+    "notif_background_refresh_off_title": {
+      "text": "Hintergrundaktualisierung ist aus",
+      "reviewedSource": "sha256:aa72da6f78973921"
+    },
+    "notif_background_refresh_restricted_body": {
+      "text": "Dieses iPhone schränkt die Hintergrundaktualisierung für P-Pass ein (etwa durch Bildschirmzeit oder Geräteverwaltung). Das Backup läuft nur, solange P-Pass geöffnet ist.",
+      "reviewedSource": "sha256:027080c3ca5ed5d7"
+    },
+    "notif_media_none_body": {
+      "text": "Der Fotozugriff ist deaktiviert, daher wurde das automatische Backup gestoppt. Du kannst ihn jederzeit unter „Einstellungen › Datenschutz & Sicherheit › Fotos › P-Pass“ auf „Voller Zugriff“ ändern.",
+      "reviewedSource": "sha256:6d7be2eb61a62f95"
+    },
+    "notif_media_partial_body": {
+      "text": "Der Fotozugriff ist eingeschränkt, daher kann das automatische Backup nicht fortgesetzt werden. Du kannst ihn jederzeit unter „Einstellungen › Datenschutz & Sicherheit › Fotos › P-Pass“ auf „Voller Zugriff“ ändern.",
+      "reviewedSource": "sha256:ff9b872f5a31cd42"
+    },
+    "ok_got_it": {
+      "text": "OK",
+      "reviewedSource": "sha256:3528afc70ed6c1b4"
+    },
+    "photos_guide_background": {
+      "text": "Im Hintergrund sichern",
+      "reviewedSource": "sha256:4fd4229340ea8391"
+    },
+    "photos_offline_cache_notice": {
+      "text": "Computer nicht erreichbar · Zwischengespeicherte Mediathek wird angezeigt",
+      "reviewedSource": "sha256:54dd56067d3e7333"
+    },
+    "picked_interrupted": {
+      "text": "Von den {arg1} zuletzt ausgewählten Fotos wurden {arg2} nicht gesendet. Bitte wähle sie erneut aus.",
+      "reviewedSource": "sha256:6bb65d47fb3c8438"
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "Verschiebt {arg1} Objekte für 30 Tage in „Zuletzt gelöscht“ ({arg2} frei). Die Originale bleiben auf deinem Computer. Werden auch aus iCloud-Fotos entfernt, falls aktiv.",
+      "reviewedSource": "sha256:0032e1d9e09a063b"
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "{arg2} von {arg1} ausgewählten Objekten liegen auf diesem iPhone und können sicher entfernt werden ({arg3} frei). Diese Objekte kommen in „Zuletzt gelöscht“; die Originale bleiben auf deinem Computer. Werden auch aus iCloud-Fotos entfernt, falls aktiv.",
+      "reviewedSource": "sha256:f09bafbfd1273094"
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "Verschiebt dieses Objekt für 30 Tage in „Zuletzt gelöscht“ ({arg1} frei). Das Original bleibt auf deinem Computer. Wird auch aus iCloud-Fotos entfernt, falls aktiv.",
+      "reviewedSource": "sha256:afd42049aea0c368"
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "Verschiebt dieses Objekt für 30 Tage in „Zuletzt gelöscht“. Das Original bleibt auf deinem Computer. Wird auch aus iCloud-Fotos entfernt, falls aktiv.",
+      "reviewedSource": "sha256:b58b4bf4f9f50364"
+    },
+    "review_prompt_banner_action": {
+      "text": "Bewerten",
+      "reviewedSource": "sha256:5b5c531a00346660"
+    },
+    "review_prompt_banner_body": {
+      "text": "{arg1} Fotos gesichert. Wenn dir P-Pass hilft, freuen wir uns über eine Bewertung.",
+      "reviewedSource": "sha256:0272fb27851de5ef"
+    },
+    "review_prompt_banner_close": {
+      "text": "Bewertungshinweis schließen",
+      "reviewedSource": "sha256:db31f166c854696c"
+    },
+    "rule_notify_denied_hint": {
+      "text": "Mitteilungen sind in den Systemeinstellungen deaktiviert. Tippe auf den Schalter, um die Einstellungen zu öffnen.",
+      "reviewedSource": "sha256:504cf78635649c8a"
+    },
+    "scan_camera_unavailable": {
+      "text": "Kamera nicht verfügbar. Gib zum Verbinden den Kopplungscode ein.",
+      "reviewedSource": "sha256:2b8ce2bf5d6bbf7b"
+    },
+    "scan_local_network_note": {
+      "text": "Nach dem Scannen fragt das iPhone nach Zugriff auf „Lokales Netzwerk“. Wenn du es erlaubst, werden Fotos im selben WLAN direkt auf deinen Computer übertragen – das ist schneller.",
+      "reviewedSource": "sha256:9d898805f0ae776b"
+    },
+    "setting_cache_clear": {
+      "text": "Cache leeren",
+      "reviewedSource": "sha256:fd29ac873ce246db"
+    },
+    "setting_cache_cleared": {
+      "text": "Cache geleert",
+      "reviewedSource": "sha256:b51bf95132ab4322"
+    },
+    "setting_rate_app": {
+      "text": "Im App Store bewerten",
+      "reviewedSource": "sha256:abc78dfd39b51854"
+    },
+    "state_fetching_icloud": {
+      "text": "Original wird aus iCloud geladen {arg1}% · {arg2} von {arg3}",
+      "reviewedSource": "sha256:badc1f1029d3303f"
+    },
+    "state_waiting_execution_blocked": {
+      "text": "iOS hat das Backup beim Verlassen von P-Pass pausiert. Es läuft weiter, sobald du zurückkehrst.",
+      "reviewedSource": "sha256:414b34fc15aa3406"
+    },
+    "state_waiting_local_storage_full": {
+      "text": "Auf diesem iPhone ist kein Speicherplatz mehr frei. Schaffe Platz, um das Backup fortzusetzen.",
+      "reviewedSource": "sha256:536b2099c55b005e"
+    },
+    "state_waiting_original_unavailable": {
+      "text": "Einige Originale liegen in iCloud-Fotos. Diese werden online geladen und gesichert.",
+      "reviewedSource": "sha256:96d2c78ba6385ec8"
+    },
+    "state_waiting_source_unavailable": {
+      "text": "Eine Backup-Quelle ist vorübergehend nicht erreichbar. Das Backup läuft weiter, sobald sie wieder verfügbar ist.",
+      "reviewedSource": "sha256:8963caea1caa4625"
+    }
+  }
+}

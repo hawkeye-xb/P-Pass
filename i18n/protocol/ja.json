@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "bucket": "protocol",
+  "locale": "ja",
+  "messages": {
+    "diag.online_direct": {
+      "text": "直接接続済み",
+      "reviewedSource": "sha256:db9965025c43e4b5"
+    },
+    "diag.pairing": {
+      "text": "パソコンでの確認を待っています…",
+      "reviewedSource": "sha256:5693c947dd5adda6"
+    },
+    "err.backup_failed": {
+      "text": "一部の写真をバックアップできませんでした。P-Passが自動で再試行します。",
+      "reviewedSource": "sha256:d025396179661986"
+    },
+    "err.disk_full": {
+      "text": "パソコンのディスクがいっぱいです。バックアップを一時停止しています。",
+      "reviewedSource": "sha256:a42cfee40097339f"
+    },
+    "err.not_authorized": {
+      "text": "このデバイスにはアクセス権がありません。",
+      "reviewedSource": "sha256:bb0c32e4f0449d18"
+    },
+    "err.not_paired": {
+      "text": "このデバイスはまだパソコンとペアリングされていません。",
+      "reviewedSource": "sha256:f2d29c558e356644"
+    },
+    "err.unsupported": {
+      "text": "P-Passのバージョンに互換性がありません。最新バージョンへ更新してください。",
+      "reviewedSource": "sha256:de08925802a480e8"
+    }
+  }
+}

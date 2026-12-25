@@ -3,7 +3,7 @@
 <!-- 由 tools/ios/gen-strings.py 从 apps/android/app/src/main/res/values/strings.xml 生成——不要手改。 -->
 <plist version="1.0">
 <dict>
-	<key>state_pending</key>
+	<key>backup_scope_folder_n</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>
 		<string>%#@n@</string>
@@ -14,57 +14,9 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>ld</string>
 			<key>one</key>
-			<string>%1$ld photo still to back up</string>
+			<string>%1$ld folder</string>
 			<key>other</key>
-			<string>%1$ld photos still to back up</string>
-		</dict>
-	</dict>
-	<key>cancel_remaining_label</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@n@</string>
-		<key>n</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>ld</string>
-			<key>one</key>
-			<string>Cancel remaining %1$ld photo</string>
-			<key>other</key>
-			<string>Cancel remaining %1$ld photos</string>
-		</dict>
-	</dict>
-	<key>cancel_remaining_confirm_title</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@n@</string>
-		<key>n</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>ld</string>
-			<key>one</key>
-			<string>Cancel the remaining %1$ld photo?</string>
-			<key>other</key>
-			<string>Cancel the remaining %1$ld photos?</string>
-		</dict>
-	</dict>
-	<key>missing_source_notice_body</key>
-	<dict>
-		<key>NSStringLocalizedFormatKey</key>
-		<string>%#@n@</string>
-		<key>n</key>
-		<dict>
-			<key>NSStringFormatSpecTypeKey</key>
-			<string>NSStringPluralRuleType</string>
-			<key>NSStringFormatValueTypeKey</key>
-			<string>ld</string>
-			<key>one</key>
-			<string>%1$ld photo was deleted from this phone and can no longer be backed up.</string>
-			<key>other</key>
-			<string>%1$ld photos were deleted from this phone and can no longer be backed up.</string>
+			<string>%1$ld folders</string>
 		</dict>
 	</dict>
 	<key>backup_scope_n</key>
@@ -83,7 +35,7 @@
 			<string>%1$ld albums</string>
 		</dict>
 	</dict>
-	<key>backup_scope_folder_n</key>
+	<key>cancel_remaining_confirm_title</key>
 	<dict>
 		<key>NSStringLocalizedFormatKey</key>
 		<string>%#@n@</string>
@@ -94,9 +46,41 @@
 			<key>NSStringFormatValueTypeKey</key>
 			<string>ld</string>
 			<key>one</key>
-			<string>%1$ld folder</string>
+			<string>Cancel the remaining %1$ld photo?</string>
 			<key>other</key>
-			<string>%1$ld folders</string>
+			<string>Cancel the remaining %1$ld photos?</string>
+		</dict>
+	</dict>
+	<key>cancel_remaining_label</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>Cancel remaining %1$ld photo</string>
+			<key>other</key>
+			<string>Cancel remaining %1$ld photos</string>
+		</dict>
+	</dict>
+	<key>missing_source_notice_body</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%1$ld photo was deleted from this phone and can no longer be backed up.</string>
+			<key>other</key>
+			<string>%1$ld photos were deleted from this phone and can no longer be backed up.</string>
 		</dict>
 	</dict>
 	<key>photos_lost_body_days</key>
@@ -113,6 +97,22 @@
 			<string>Backup has been paused for %1$ld day. Pair again to resume.</string>
 			<key>other</key>
 			<string>Backup has been paused for %1$ld days. Pair again to resume.</string>
+		</dict>
+	</dict>
+	<key>state_pending</key>
+	<dict>
+		<key>NSStringLocalizedFormatKey</key>
+		<string>%#@n@</string>
+		<key>n</key>
+		<dict>
+			<key>NSStringFormatSpecTypeKey</key>
+			<string>NSStringPluralRuleType</string>
+			<key>NSStringFormatValueTypeKey</key>
+			<string>ld</string>
+			<key>one</key>
+			<string>%1$ld photo still to back up</string>
+			<key>other</key>
+			<string>%1$ld photos still to back up</string>
 		</dict>
 	</dict>
 </dict>

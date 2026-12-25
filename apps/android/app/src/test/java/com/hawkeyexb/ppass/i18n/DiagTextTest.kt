@@ -31,16 +31,19 @@ class DiagTextTest {
     }
 
     @Test
-    fun every_diag_key_resolves_in_both_languages() {
-        val enKeys = keysOf(dict("en"))
-        val zhKeys = keysOf(dict("zh"))
-        assertEquals("en/zh 字典 key 集必须一致", enKeys.sorted(), zhKeys.sorted())
+    fun every_diag_key_resolves_in_all_protocol_languages() {
+        val enKeys = keysOf(dict("en")).sorted()
+        for (lang in listOf("zh", "de", "ja")) {
+            val langKeys = keysOf(dict(lang)).sorted()
+            assertEquals("en/$lang 字典 key 集必须一致", enKeys, langKeys)
+        }
 
-        for (key in enKeys) {
-            val enText = DiagText.resolveFromJson(dict("en"), key)
-            val zhText = DiagText.resolveFromJson(dict("zh"), key)
-            assertFalse("en 翻译缺失或为空: $key", enText.isNullOrBlank())
-            assertFalse("zh 翻译缺失或为空: $key", zhText.isNullOrBlank())
+        for (lang in listOf("en", "zh", "de", "ja")) {
+            val json = dict(lang)
+            for (key in enKeys) {
+                val text = DiagText.resolveFromJson(json, key)
+                assertFalse("$lang 翻译缺失或为空: $key", text.isNullOrBlank())
+            }
         }
     }
 
@@ -67,10 +70,18 @@ class DiagTextTest {
         while (!File(dir, "apps/android").isDirectory) {
             dir = dir.parentFile ?: error("apps/android not found above ${System.getProperty("user.dir")}")
         }
-        for (lang in listOf("en", "zh")) {
-            val bundled = File(dir, "apps/android/app/src/main/assets/i18n/$lang.json").readText()
-            val source = File(dir, "assets/i18n/$lang.json").readText()
-            assertEquals("捆绑的 $lang.json 与仓库源发生漂移——重新拷贝 assets/i18n/", source, bundled)
+        val sourceFiles = File(dir, "assets/i18n").listFiles()
+            ?.filter { it.isFile && it.extension == "json" }
+            ?.map { it.name }
+            ?.sorted()
+            .orEmpty()
+        assertFalse("assets/i18n 不得为空", sourceFiles.isEmpty())
+        val expected = listOf("de.json", "en.json", "ja.json", "zh.json")
+        assertEquals("assets/i18n 应含四语协议字典", expected, sourceFiles)
+        for (fileName in sourceFiles) {
+            val bundled = File(dir, "apps/android/app/src/main/assets/i18n/$fileName").readText()
+            val source = File(dir, "assets/i18n/$fileName").readText()
+            assertEquals("捆绑的 $fileName 与仓库源发生漂移——重新运行 just i18n-gen", source, bundled)
         }
     }
 }

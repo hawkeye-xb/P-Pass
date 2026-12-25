@@ -42,13 +42,12 @@ use tauri::Manager;
 // 需内联注册（独立函数标注单参数类型会类型不匹配）。
 
 // ── I18N-03 (#492)：托盘菜单文案 ───────────────────────────────────────
-// 与前端同一份桌面字典：编译期 include_str! apps/desktop/src/i18n/*.json，不另开
-// 副本（#1302：托盘只用桌面自己的 ui.* key，不需要跨端集合 assets/i18n）。系统语言由前端报上来（`set_tray_locale`，传的就是它自己按
-// navigator.language 判出来的 zh / en），所以托盘和窗口永远同一种语言；在前端
-// 报到之前（启动后不到一秒，以及前端还没起来时的安装位置对话框），按平台适配器
-// 的 `system_locale()` 定初值：zh* → zh，其它和读不到 → en（B6，#1043）。
-const I18N_EN: &str = include_str!("../../src/i18n/en.json");
-const I18N_ZH: &str = include_str!("../../src/i18n/zh.json");
+// 只嵌入由 `i18n/desktop-native/` 生成的小字典（托盘菜单、安装位置对话框与库缺失
+// 托盘提示），不再编译期 `include_str!` 桌面纯前端词典。系统语言由前端报上来
+// （`set_tray_locale`），在前端报到之前按平台适配器的 `system_locale()` 定初值：
+// zh* → zh，其它和读不到 → en（B6，#1043）。
+const I18N_EN: &str = include_str!("../../../../crates/diag/generated/desktop-native/en.json");
+const I18N_ZH: &str = include_str!("../../../../crates/diag/generated/desktop-native/zh.json");
 
 /// #550：托盘「导出诊断包」的菜单 id——TRAY_ITEMS 与 on_menu_event 的分支
 /// 共用这一个常量，拼错不会被 match 的 `_ => {}` 静默吞掉。
@@ -3059,6 +3058,21 @@ mod tests {
 
     // ── I18N-03 (#492)：托盘文案 + keyed 错误 ─────────────────────────
 
+    /// 运行期读取前端字典（仅测试用，不产生编译期 `include_str!` 耦合）。
+    fn web_i18n_text(locale: &str, key: &str) -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("src")
+            .join("i18n")
+            .join(format!("{locale}.json"));
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {} failed: {e}", path.display()));
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v.get(key).and_then(Value::as_str).map(str::to_owned))
+            .unwrap_or_else(|| key.to_string())
+    }
+
     /// 把一条 keyed 错误按某种语言渲染成整句（前端 errText 的等价物，含
     /// 参数本身是 keyed 错误时的递归）。老测试据此仍能对**中文原文**断言：
     /// 只搬字不改措辞，zh 渲染结果必须和搬迁前的 format! 逐字相同。
@@ -3072,7 +3086,7 @@ mod tests {
             return e.to_string();
         };
         let key = v["key"].as_str().unwrap_or_default();
-        let mut out = tray_text(locale, key);
+        let mut out = web_i18n_text(locale, key);
         for (name, val) in v["params"].as_object().expect("params 必须是对象") {
             let val = render_err(locale, val.as_str().expect("参数值必须是字符串"));
             out = out.replace(&format!("{{{name}}}"), &val);
@@ -3235,7 +3249,7 @@ mod tests {
         assert!(keys.len() >= 25, "只扫到 {} 个 ui_err 调用点", keys.len());
         for key in &keys {
             for locale in ["en", "zh"] {
-                assert_ne!(tray_text(locale, key), *key, "{locale}.json 缺 {key}");
+                assert_ne!(web_i18n_text(locale, key), *key, "{locale}.json 缺 {key}");
             }
         }
     }
@@ -4916,9 +4930,10 @@ mod tests {
             "壳丢了 pending 分支：已安排恢复但 daemon 没跑时只能显示 pending"
         );
         assert!(
-            include_str!("../../src/i18n/zh.json").contains("\"ui.update_failed_service_pending\"")
-                && include_str!("../../src/i18n/en.json")
-                    .contains("\"ui.update_failed_service_pending\""),
+            web_i18n_text("zh", "ui.update_failed_service_pending")
+                != "ui.update_failed_service_pending"
+                && web_i18n_text("en", "ui.update_failed_service_pending")
+                    != "ui.update_failed_service_pending",
             "pending 文案丢了"
         );
 

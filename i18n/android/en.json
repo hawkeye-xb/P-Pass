@@ -1,0 +1,719 @@
+{
+  "schemaVersion": 1,
+  "bucket": "android",
+  "locale": "en",
+  "messages": {
+    "about_open_link_failed": {
+      "text": "No app on this phone can open this link."
+    },
+    "albums_deleted_notice": {
+      "text": "Album deleted"
+    },
+    "background_backup_action_allow": {
+      "text": "Allow"
+    },
+    "background_backup_action_turn_on": {
+      "text": "Turn on again"
+    },
+    "background_backup_authorization_denied": {
+      "text": "Not authorized. Background backup can't run automatically."
+    },
+    "background_backup_authorized": {
+      "text": "Background backup authorized"
+    },
+    "background_backup_needs_authorization": {
+      "text": "System hasn't allowed background backup"
+    },
+    "background_backup_resuming": {
+      "text": "Turning background backup back on…"
+    },
+    "background_backup_system_stopped": {
+      "text": "The system stopped background backup"
+    },
+    "backup_waiting_constraints": {
+      "text": "Waiting. Backup will start automatically."
+    },
+    "cleanup_action_release": {
+      "text": "Free up {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "cleanup_album_action": {
+      "text": "Free space"
+    },
+    "cleanup_cancelled_notice": {
+      "text": "Cancelled. No photos were deleted."
+    },
+    "cleanup_close": {
+      "text": "Done"
+    },
+    "cleanup_deselect_all": {
+      "text": "Deselect All"
+    },
+    "cleanup_done_body_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo moved to system trash. Originals stay on your computer.",
+        "other": "{arg1} photos moved to system trash. Originals stay on your computer."
+      }
+    },
+    "cleanup_done_partial_cancelled_body": {
+      "text": "Freed {arg1} in system trash. Remaining photos stayed on your phone.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "cleanup_done_partial_cancelled_title_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "Freed {arg1} photo; the rest were cancelled",
+        "other": "Freed {arg1} photos; the rest were cancelled"
+      }
+    },
+    "cleanup_done_recycle_tip": {
+      "text": "Empty Trash in your gallery to reclaim phone space right away."
+    },
+    "cleanup_done_skipped_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo was edited on this phone and kept.",
+        "other": "{arg1} photos were edited on this phone and kept."
+      }
+    },
+    "cleanup_done_title": {
+      "text": "Freed {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "cleanup_empty_hint": {
+      "text": "No backed-up photos to free in this range."
+    },
+    "cleanup_empty_title": {
+      "text": "No photos to free up"
+    },
+    "cleanup_entry_size": {
+      "text": "{arg1} freeable",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "cleanup_entry_title": {
+      "text": "Free up phone space"
+    },
+    "cleanup_failed_partial_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo ({arg2}) was already moved to system trash.",
+        "other": "{arg1} photos ({arg2}) were already moved to system trash."
+      }
+    },
+    "cleanup_failed_title": {
+      "text": "Couldn't free up space"
+    },
+    "cleanup_failure_capability": {
+      "text": "Update P-Pass on your computer first. Nothing was deleted."
+    },
+    "cleanup_failure_disconnected": {
+      "text": "Lost connection to your computer. Nothing was deleted."
+    },
+    "cleanup_failure_launch": {
+      "text": "System confirmation didn't finish. No further photos were released."
+    },
+    "cleanup_failure_ledger": {
+      "text": "Photos moved to system trash, but local records couldn't update. Reopen the app and retry."
+    },
+    "cleanup_failure_library": {
+      "text": "Computer photo library isn't available right now. Nothing was deleted."
+    },
+    "cleanup_failure_not_paired": {
+      "text": "This phone is no longer paired. Pair again and retry. Nothing was deleted."
+    },
+    "cleanup_failure_nothing_verified": {
+      "text": "None of these photos were verified on your computer. Nothing was deleted."
+    },
+    "cleanup_failure_protocol": {
+      "text": "Couldn't read the computer's reply. Nothing was deleted."
+    },
+    "cleanup_failure_role": {
+      "text": "This device isn't allowed to free up space. Nothing was deleted."
+    },
+    "cleanup_failure_timeout": {
+      "text": "Your computer didn't respond. Nothing was deleted."
+    },
+    "cleanup_failure_unsupported": {
+      "text": "This Android version has no system trash, so one-tap release isn't available. Nothing was deleted."
+    },
+    "cleanup_favorite_badge": {
+      "text": "Favorite"
+    },
+    "cleanup_folder_reconcile": {
+      "text": "On this phone: {arg1} · Backed up to computer: {arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "cleanup_folder_reconcile_pending": {
+      "text": "On this phone: {arg1} · Backed up to computer: …",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "cleanup_hero_subtitle_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} backed-up photo · moves to system trash",
+        "other": "{arg1} backed-up photos · moves to system trash"
+      }
+    },
+    "cleanup_loading": {
+      "text": "Checking backed-up photos…"
+    },
+    "cleanup_none_selected_hint": {
+      "text": "Select photos in the list below to free up space."
+    },
+    "cleanup_none_selected_title": {
+      "text": "No photos selected"
+    },
+    "cleanup_partial_body": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo wasn't verified on your computer and will be kept. Free the other {arg2} ({arg3})?",
+        "other": "{arg1} photos weren't verified on your computer and will be kept. Free the other {arg2} ({arg3})?"
+      }
+    },
+    "cleanup_partial_confirm": {
+      "text": "Release the rest"
+    },
+    "cleanup_partial_title": {
+      "text": "Some photos weren't verified"
+    },
+    "cleanup_protect_favorites": {
+      "text": "Protect favorites"
+    },
+    "cleanup_protected_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} recent or favorite photo kept. Try a wider range below.",
+        "other": "{arg1} recent or favorite photos kept. Try a wider range below."
+      }
+    },
+    "cleanup_recycle_notice": {
+      "text": "Moves to system trash for 30 days; empty Trash to free space right away."
+    },
+    "cleanup_releasing_progress": {
+      "text": "{arg1} photos in total; {arg2} confirmations needed (batch {arg3} of {arg4}).",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        },
+        {
+          "name": "arg4",
+          "type": "int"
+        }
+      ]
+    },
+    "cleanup_releasing_simple": {
+      "text": "Confirm in the system dialog to move these photos to Trash."
+    },
+    "cleanup_releasing_title": {
+      "text": "Moving to trash"
+    },
+    "cleanup_retention_30": {
+      "text": "30d+"
+    },
+    "cleanup_retention_7": {
+      "text": "7d+"
+    },
+    "cleanup_retention_90": {
+      "text": "90d+"
+    },
+    "cleanup_retention_all": {
+      "text": "All"
+    },
+    "cleanup_retention_title": {
+      "text": "Release range"
+    },
+    "cleanup_retry": {
+      "text": "Try again"
+    },
+    "cleanup_review_entry_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "View {arg1} photo to free",
+        "other": "View {arg1} photos to free"
+      }
+    },
+    "cleanup_review_entry_partial_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "View {arg1} of {arg2} photo to free",
+        "other": "View {arg1} of {arg2} photos to free"
+      }
+    },
+    "cleanup_review_list_title": {
+      "text": "Photos to free"
+    },
+    "cleanup_select_all": {
+      "text": "Select All"
+    },
+    "cleanup_summary_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "Selected {arg1} of {arg2} · {arg3}",
+        "other": "Selected {arg1} of {arg2} · {arg3}"
+      }
+    },
+    "cleanup_title": {
+      "text": "Free up phone space"
+    },
+    "cleanup_verifying": {
+      "text": "Checking originals on computer… {arg1}/{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "folder_add": {
+      "text": "Add a folder"
+    },
+    "folder_add_failed": {
+      "text": "Couldn't add the folder. Try again."
+    },
+    "folder_banner_open_scope": {
+      "text": "Backup range"
+    },
+    "folder_boundary_note": {
+      "text": "Folders that Android protects, such as Android/data, can't be selected."
+    },
+    "folder_cancel": {
+      "text": "Cancel"
+    },
+    "folder_empty": {
+      "text": "No folders added yet"
+    },
+    "folder_reauthorize": {
+      "text": "Re-authorize"
+    },
+    "folder_reauthorize_failed": {
+      "text": "Re-authorize didn't finish. Pick the same folder and try again."
+    },
+    "folder_reauthorize_notice_multiple": {
+      "text": "{arg1} folders need permission again to keep backing up.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "folder_reauthorize_notice_single": {
+      "text": "Folder \"{arg1}\" needs permission again to keep backing up.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "folder_remove": {
+      "text": "Remove"
+    },
+    "folder_remove_confirm_action": {
+      "text": "Remove"
+    },
+    "folder_remove_confirm_body": {
+      "text": "This only stops backing up this folder. Files on this phone and photos already on your computer are not affected."
+    },
+    "folder_remove_confirm_title": {
+      "text": "Remove \"{arg1}\"?",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "folder_settings_title": {
+      "text": "Media folders"
+    },
+    "folder_status_needs_permission": {
+      "text": "Permission needed"
+    },
+    "folder_status_ok": {
+      "text": "Authorized"
+    },
+    "live_photo_badge": {
+      "text": "LIVE"
+    },
+    "live_photo_failed": {
+      "text": "Couldn't play this motion clip; showing still photo."
+    },
+    "live_photo_play": {
+      "text": "LIVE · Play motion"
+    },
+    "live_photo_stop": {
+      "text": "LIVE · Stop motion"
+    },
+    "live_photo_unavailable": {
+      "text": "Motion clip isn't available to play right now; showing still photo."
+    },
+    "location_redacted_notice": {
+      "text": "Backups don't include where photos and videos were taken"
+    },
+    "location_redacted_notice_action": {
+      "text": "Allow location access"
+    },
+    "no_app_for_file": {
+      "text": "No app on this phone can open this file."
+    },
+    "notice_dismiss_label": {
+      "text": "Got it"
+    },
+    "notif_background_stopped_body": {
+      "text": "Backup now runs only while P-Pass is open. Tap to turn background backup back on."
+    },
+    "notif_background_stopped_title": {
+      "text": "The system stopped background backup"
+    },
+    "notif_backup_failed_body": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo couldn't be backed up. Tap to view.",
+        "other": "{arg1} photos couldn't be backed up. Tap to view."
+      }
+    },
+    "notif_backup_failed_title": {
+      "text": "Backup didn't finish"
+    },
+    "notif_battery_reenabled_body": {
+      "text": "The system is limiting P-Pass in the background again, so background backup has stopped. Tap to allow it again."
+    },
+    "notif_battery_reenabled_title": {
+      "text": "Battery optimization is back on"
+    },
+    "notif_channel_backup_failed": {
+      "text": "Backup needs your attention"
+    },
+    "notif_channel_transfer": {
+      "text": "Backing up"
+    },
+    "notif_channel_update": {
+      "text": "App updates"
+    },
+    "notif_transfer_title": {
+      "text": "Backing up photos"
+    },
+    "notif_update_download_title": {
+      "text": "Downloading P-Pass update"
+    },
+    "pair_unparseable_code": {
+      "text": "The pairing code is incomplete. Update P-Pass on both the phone and the computer."
+    },
+    "photos_offline_cached_hint": {
+      "text": "Showing offline library. Connect to your computer to refresh."
+    },
+    "settings_cache_clear_action": {
+      "text": "Clear cache"
+    },
+    "settings_cache_cleared_notice": {
+      "text": "Cache cleared"
+    },
+    "share_to": {
+      "text": "Share to…"
+    },
+    "state_background_budget_paused": {
+      "text": "Background backup time is used up. Keep P-Pass on screen to continue, or it resumes on its own once the time is restored."
+    },
+    "state_background_protection_unknown": {
+      "text": "The system didn't allow background backup. Keep P-Pass open on screen to continue."
+    },
+    "state_hashing": {
+      "text": "Reading {arg1}/{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "state_scanning": {
+      "text": "Looking for photos… {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "state_sending_file": {
+      "text": "Backing up {arg1} ({arg2} / {arg3})",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        }
+      ]
+    },
+    "update_available_title": {
+      "text": "New version v{arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "update_background": {
+      "text": "Continue in background"
+    },
+    "update_check_failed": {
+      "text": "Couldn't check for updates. Try again later."
+    },
+    "update_check_now": {
+      "text": "Check for updates"
+    },
+    "update_close": {
+      "text": "Close"
+    },
+    "update_download_install": {
+      "text": "Download and install"
+    },
+    "update_downloading_progress": {
+      "text": "{arg1}% downloaded",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "update_downloading_title": {
+      "text": "Downloading update"
+    },
+    "update_downloading_unknown_total": {
+      "text": "Downloading…"
+    },
+    "update_failed_install": {
+      "text": "The installation didn't complete. Try again."
+    },
+    "update_failed_network": {
+      "text": "Couldn't reach the update server. Check the network and try again."
+    },
+    "update_failed_server": {
+      "text": "The update server returned an error. Try again later."
+    },
+    "update_failed_stalled": {
+      "text": "The download stalled. Check the network and try again."
+    },
+    "update_failed_title": {
+      "text": "Update didn't finish"
+    },
+    "update_failed_unexpected": {
+      "text": "Something went wrong. Try again later."
+    },
+    "update_failed_verify": {
+      "text": "The downloaded package failed verification and was deleted. Try again later."
+    },
+    "update_failed_write": {
+      "text": "Couldn't save the update package. Check available storage."
+    },
+    "update_install_now": {
+      "text": "Update now"
+    },
+    "update_installing_body": {
+      "text": "Confirm in the system prompt to finish the update."
+    },
+    "update_installing_title": {
+      "text": "Installing…"
+    },
+    "update_later": {
+      "text": "Later"
+    },
+    "update_ready_body": {
+      "text": "P-Pass closes during the update. Open it again when it's done."
+    },
+    "update_ready_install": {
+      "text": "v{arg1} has been downloaded",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "update_retry": {
+      "text": "Retry"
+    },
+    "update_row_downloading": {
+      "text": "Downloading {arg1}%",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "update_row_ready": {
+      "text": "Downloaded · tap to install"
+    },
+    "update_up_to_date": {
+      "text": "You're on the latest version"
+    },
+    "update_verifying": {
+      "text": "Verifying the package…"
+    },
+    "video_mute": {
+      "text": "Mute"
+    },
+    "video_stream_interrupted": {
+      "text": "Video playback connection was interrupted. Reconnect to your computer or try again."
+    },
+    "video_unmute": {
+      "text": "Unmute"
+    },
+    "video_unsupported_codec": {
+      "text": "This device can't play this video format directly. Save the original file and open it with your system player."
+    }
+  }
+}

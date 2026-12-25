@@ -94,8 +94,16 @@ mobile-static-check:
   tools/ios/check-no-color-literals.sh
   tools/check-ui-truth-table.sh --self-test > /dev/null
   tools/check-ui-truth-table.sh
-  @for l in en zh; do cmp -s assets/i18n/$l.json apps/android/app/src/main/assets/i18n/$l.json || { echo "✗ apps/android/app/src/main/assets/i18n/$l.json 与 assets/i18n 不一致——从 assets/i18n 复制过去"; exit 1; }; done
+  @for l in en zh de ja; do cmp -s assets/i18n/$l.json apps/android/app/src/main/assets/i18n/$l.json || { echo "✗ apps/android/app/src/main/assets/i18n/$l.json 与 assets/i18n 不一致——跑 just i18n-gen"; exit 1; }; done
   @echo "ok: Android i18n 副本与 assets/i18n 逐字节一致"
+
+# Generate deterministic i18n outputs from i18n/locales.json and the 6 source buckets.
+i18n-gen *args:
+  python3 -B -I tools/i18n/gen.py {{args}}
+
+# Verify zero drift, zero orphan generated outputs, and valid reviewedSource anchors.
+i18n-check:
+  python3 -B -I tools/i18n/gen.py --check
 
 # #1820 本地构建时间与设备测试保留 App 的口径自测（纯 shell，几秒；进 ci / ci-docs）。
 # 断言：两端都从 PPF_BUILD_STAMP 取值；stamp 为空时版本行只显示版本号+构建号、非空时追加；

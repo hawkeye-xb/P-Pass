@@ -1,9 +1,9 @@
 {
-  "err.not_authorized": "这台设备没有访问权限。",
-  "err.not_paired": "这台设备还没有和电脑配对。",
-  "err.disk_full": "电脑的磁盘已满，备份已暂停。",
   "diag.online_direct": "已直连",
   "diag.pairing": "等待在电脑上确认…",
-  "err.unsupported": "P-Pass 版本不兼容。请更新到最新版本。",
-  "err.backup_failed": "部分照片备份未完成，会自动重试。"
+  "err.backup_failed": "部分照片备份未完成，会自动重试。",
+  "err.disk_full": "电脑的磁盘已满，备份已暂停。",
+  "err.not_authorized": "这台设备没有访问权限。",
+  "err.not_paired": "这台设备还没有和电脑配对。",
+  "err.unsupported": "P-Pass 版本不兼容。请更新到最新版本。"
 }

@@ -1,0 +1,1221 @@
+{
+  "schemaVersion": 1,
+  "bucket": "mobile",
+  "locale": "ja",
+  "messages": {
+    "a11y_on_device_removable_badge": {
+      "text": "このiPhoneにあり削除可能",
+      "reviewedSource": "sha256:a1948f9e83b9f843"
+    },
+    "about_faq": {
+      "text": "よくある質問",
+      "reviewedSource": "sha256:7f72c9bb44cd65b1"
+    },
+    "about_feedback_discussions": {
+      "text": "コミュニティ",
+      "reviewedSource": "sha256:1d4fc74c7aa56001"
+    },
+    "about_feedback_email": {
+      "text": "メールでフィードバック",
+      "reviewedSource": "sha256:b0a6a30c718ecec8"
+    },
+    "about_label": {
+      "text": "P-Passについて",
+      "reviewedSource": "sha256:b276899188457bea"
+    },
+    "about_privacy": {
+      "text": "プライバシーポリシー",
+      "reviewedSource": "sha256:6f2525d4ee8ed568"
+    },
+    "about_source_code": {
+      "text": "オープンソース",
+      "reviewedSource": "sha256:68546b94eb9f66fd"
+    },
+    "about_source_license": {
+      "text": "AGPL-3.0",
+      "reviewedSource": "sha256:fbc7509bcd805106"
+    },
+    "about_tagline": {
+      "text": "サーバー構築不要のマルチプラットフォーム家族写真ハブ。",
+      "reviewedSource": "sha256:b9ecdd9df4b95efb"
+    },
+    "about_website": {
+      "text": "公式サイト",
+      "reviewedSource": "sha256:5514e185e6e2eeb3"
+    },
+    "albums_add_photos_action": {
+      "text": "写真を追加",
+      "reviewedSource": "sha256:3c422b2b39f35c46"
+    },
+    "albums_add_photos_all_added": {
+      "text": "すべての写真はすでにこのアルバムにあります",
+      "reviewedSource": "sha256:4c4da44fb8d66775"
+    },
+    "albums_add_photos_title": {
+      "text": "追加する写真を選択",
+      "reviewedSource": "sha256:b035ffc3e899351b"
+    },
+    "albums_add_to_shared_action": {
+      "text": "アルバムへ追加",
+      "reviewedSource": "sha256:b7a67da3d8b64f91"
+    },
+    "albums_added_notice": {
+      "text": "{arg1} 件をアルバムに追加しました",
+      "reviewedSource": "sha256:c678dd4f4d7dc36e"
+    },
+    "albums_create_action": {
+      "text": "新規アルバム",
+      "reviewedSource": "sha256:3c206cb708cdd298"
+    },
+    "albums_create_title": {
+      "text": "新規共有アルバム",
+      "reviewedSource": "sha256:4cf497090970b56d"
+    },
+    "albums_delete_action": {
+      "text": "アルバムを削除",
+      "reviewedSource": "sha256:70d8f7c95c6dbda3"
+    },
+    "albums_delete_confirm_body": {
+      "text": "アルバムと参照のみを削除します。元の写真は削除されません。",
+      "reviewedSource": "sha256:c2a8d8bad2fc044e"
+    },
+    "albums_delete_confirm_title": {
+      "text": "「{arg1}」を削除しますか？",
+      "reviewedSource": "sha256:ed1f976227f3d014"
+    },
+    "albums_detail_empty": {
+      "text": "このアルバムにはまだ写真がありません",
+      "reviewedSource": "sha256:190a6e61f65c2c75"
+    },
+    "albums_detail_offline_empty": {
+      "text": "パソコンがオフラインです。このアルバムを読み込むには再接続してください。",
+      "reviewedSource": "sha256:8bcbda98f30d4e7e"
+    },
+    "albums_item_count": {
+      "text": "{arg1} 件",
+      "reviewedSource": "sha256:7a5711c6efa7c775"
+    },
+    "albums_mine_empty": {
+      "text": "バックアップ範囲の元アルバムがここに表示されます。",
+      "reviewedSource": "sha256:8cf9de01ab87a6eb"
+    },
+    "albums_mine_readonly_hint": {
+      "text": "バックアップ範囲から自動生成されます。追加・削除はバックアップ範囲で調整してください。",
+      "reviewedSource": "sha256:6ce4c40cecc0af8c"
+    },
+    "albums_name_placeholder": {
+      "text": "アルバム名",
+      "reviewedSource": "sha256:c63dec64e093e71e"
+    },
+    "albums_offline_readonly_hint": {
+      "text": "パソコンがオフラインのため、再接続するまでアルバムは閲覧専用です。",
+      "reviewedSource": "sha256:22b2cc207277657f"
+    },
+    "albums_offline_write_blocked": {
+      "text": "パソコンがオフラインです。変更するには再接続してください。",
+      "reviewedSource": "sha256:917071e8d1fd259e"
+    },
+    "albums_op_failed": {
+      "text": "操作に失敗しました。もう一度お試しください。",
+      "reviewedSource": "sha256:635fba7bcfe662e1"
+    },
+    "albums_picker_empty": {
+      "text": "共有アルバムがまだありません。先に「アルバム」タブで作成してください。",
+      "reviewedSource": "sha256:6916d32b7d0b01ad"
+    },
+    "albums_picker_title": {
+      "text": "共有アルバムを選択",
+      "reviewedSource": "sha256:18020ec62d06c12d"
+    },
+    "albums_remove_from_album_action": {
+      "text": "除外",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "albums_removed_notice": {
+      "text": "{arg1} 件をアルバムから除外しました",
+      "reviewedSource": "sha256:8c52bd27e8fa3af3"
+    },
+    "albums_rename_action": {
+      "text": "名前を変更",
+      "reviewedSource": "sha256:62aea7479ba85433"
+    },
+    "albums_rename_title": {
+      "text": "アルバム名を変更",
+      "reviewedSource": "sha256:0c9de63a8ab60191"
+    },
+    "albums_section_mine": {
+      "text": "マイアルバム",
+      "reviewedSource": "sha256:65931875d8b85c38"
+    },
+    "albums_section_shared": {
+      "text": "共有アルバム",
+      "reviewedSource": "sha256:087918a2f7c60f17"
+    },
+    "albums_shared_empty": {
+      "text": "共有アルバムはまだありません。作成してファミリーと共有できます。",
+      "reviewedSource": "sha256:6c8daa83e812eb69"
+    },
+    "already_in_gallery": {
+      "text": "すでに「写真」にあります",
+      "reviewedSource": "sha256:8a4fe246870c2c91"
+    },
+    "auto_backup_blocked_action": {
+      "text": "設定を開く",
+      "reviewedSource": "sha256:a4bac30f7b094dd5"
+    },
+    "auto_backup_blocked_hero": {
+      "text": "自動バックアップが停止しています",
+      "reviewedSource": "sha256:b8ab8ee32a347672"
+    },
+    "auto_backup_from_today_empty": {
+      "text": "今日撮影した写真は自動でパソコンへ送信されます。",
+      "reviewedSource": "sha256:addc993952aa4d05"
+    },
+    "auto_backup_off_hero": {
+      "text": "自動バックアップはオフです。手動でいくつか選んで送信できます。",
+      "reviewedSource": "sha256:a29ff0aa9a7afe32"
+    },
+    "auto_backup_pause": {
+      "text": "バックグラウンドで送信",
+      "reviewedSource": "sha256:69902c8217c1a97a"
+    },
+    "auto_backup_rule_denied_hint": {
+      "text": "写真へのアクセスがないため自動バックアップはオフのままです。設定で許可するか、手動で選んで送信できます。",
+      "reviewedSource": "sha256:07e761560b506e16"
+    },
+    "auto_backup_rule_label": {
+      "text": "自動バックアップ",
+      "reviewedSource": "sha256:6a240ce56a5dcc2f"
+    },
+    "auto_backup_rule_none_hint": {
+      "text": "写真へのアクセス権限がありません。",
+      "reviewedSource": "sha256:7500b23d4ee236ca"
+    },
+    "auto_backup_rule_partial_hint": {
+      "text": "一部の写真への制限付きアクセスです。",
+      "reviewedSource": "sha256:b380bc5d033efb6c"
+    },
+    "back": {
+      "text": "戻る",
+      "reviewedSource": "sha256:2abb4793b2777556"
+    },
+    "backup_command_processing": {
+      "text": "処理中…",
+      "reviewedSource": "sha256:c27c55a35ddb8520"
+    },
+    "backup_merged_duplicates_hint": {
+      "text": "重複する {arg1} 件を統合済み",
+      "reviewedSource": "sha256:1fcb6b78b6f2221c"
+    },
+    "backup_pause": {
+      "text": "一時停止",
+      "reviewedSource": "sha256:f5286791abab1527"
+    },
+    "backup_resume": {
+      "text": "再開",
+      "reviewedSource": "sha256:e856f29988fcbf06"
+    },
+    "backup_scope": {
+      "text": "バックアップ範囲",
+      "reviewedSource": "sha256:362e314bf625f2c9"
+    },
+    "backup_scope_folder_n": {
+      "forms": {
+        "other": "{arg1} 個のフォルダ"
+      },
+      "reviewedSource": "sha256:50494b206c0e948d"
+    },
+    "backup_scope_n": {
+      "forms": {
+        "other": "{arg1} 個のアルバム"
+      },
+      "reviewedSource": "sha256:7b6f6ab373a452d5"
+    },
+    "backup_scope_none": {
+      "text": "バックアップ範囲が未選択",
+      "reviewedSource": "sha256:840533c373497136"
+    },
+    "backup_scope_unreadable": {
+      "text": "保存済みの選択を読み取れません",
+      "reviewedSource": "sha256:f78748c60d2e0a5e"
+    },
+    "backup_scope_with_time": {
+      "text": "{arg1}{arg2}",
+      "reviewedSource": "sha256:caecbfdfd633ef8d"
+    },
+    "batch_adding_to_album": {
+      "text": "アルバムに追加中…",
+      "reviewedSource": "sha256:851b3939fe6930bf"
+    },
+    "batch_cancel_action": {
+      "text": "キャンセル",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "batch_remove_from_phone": {
+      "text": "iPhoneから削除",
+      "reviewedSource": "sha256:5c27898e01bc9925"
+    },
+    "batch_remove_from_phone_count": {
+      "text": "削除（{arg1}）",
+      "reviewedSource": "sha256:dfc4e759c9398611"
+    },
+    "batch_removing_from_album": {
+      "text": "削除中…",
+      "reviewedSource": "sha256:f137755ad33fd0fb"
+    },
+    "batch_removing_from_phone": {
+      "text": "iPhoneから削除中…",
+      "reviewedSource": "sha256:397feb58ec9fc75e"
+    },
+    "batch_save_action": {
+      "text": "保存",
+      "reviewedSource": "sha256:8b4ff8c38d58d70d"
+    },
+    "batch_save_all_existing": {
+      "text": "選択した項目はすべて「写真」にあります",
+      "reviewedSource": "sha256:78f06e14d1a47de7"
+    },
+    "batch_save_done": {
+      "text": "{arg1} 件を保存しました",
+      "reviewedSource": "sha256:c7df227ec64de3c0"
+    },
+    "batch_save_done_with_existing": {
+      "text": "{arg1} 件を保存（{arg2} 件はすでに「写真」にあります）",
+      "reviewedSource": "sha256:6f2e65fb3adcf528"
+    },
+    "batch_save_partial_failed": {
+      "text": "{arg1} 件を保存、{arg2} 件が失敗しました",
+      "reviewedSource": "sha256:bafcc2a3bedf2ba9"
+    },
+    "batch_saving_progress": {
+      "text": "保存中 {arg1}/{arg2}",
+      "reviewedSource": "sha256:9938db836924df7f"
+    },
+    "batch_select_action": {
+      "text": "選択",
+      "reviewedSource": "sha256:a04764c17733fc57"
+    },
+    "batch_selected_count": {
+      "text": "{arg1} 件を選択中",
+      "reviewedSource": "sha256:184fc3907c43f9b6"
+    },
+    "batch_share_action": {
+      "text": "共有",
+      "reviewedSource": "sha256:02bc0842887bf980"
+    },
+    "batch_share_failed": {
+      "text": "共有用の準備ができませんでした。再試行してください。",
+      "reviewedSource": "sha256:f08ba2252cf0a795"
+    },
+    "batch_sharing_progress": {
+      "text": "共有を準備中 {arg1}/{arg2}",
+      "reviewedSource": "sha256:02f820c75e172a6b"
+    },
+    "bucket_action_empty": {
+      "text": "{arg1}（未選択）",
+      "reviewedSource": "sha256:6df2075a6e53c95f"
+    },
+    "bucket_action_with_summary": {
+      "text": "{arg1}（{arg2}）",
+      "reviewedSource": "sha256:302a1c88c1e1ab30"
+    },
+    "bucket_count": {
+      "text": "{arg1}",
+      "reviewedSource": "sha256:cfc262affe608d91"
+    },
+    "bucket_empty": {
+      "text": "このiPhoneに写真や動画がありません。",
+      "reviewedSource": "sha256:25662e9118b81ce2"
+    },
+    "bucket_loading": {
+      "text": "アルバムを読み込み中…",
+      "reviewedSource": "sha256:f022287d2420256c"
+    },
+    "bucket_new": {
+      "text": "新規",
+      "reviewedSource": "sha256:36bc3bc9a642d5d7"
+    },
+    "bucket_save": {
+      "text": "保存",
+      "reviewedSource": "sha256:8b4ff8c38d58d70d"
+    },
+    "bucket_start": {
+      "text": "バックアップを開始",
+      "reviewedSource": "sha256:d36794d3773056ec"
+    },
+    "bucket_unnamed": {
+      "text": "名称未設定",
+      "reviewedSource": "sha256:70f507e2da663d6b"
+    },
+    "cancel": {
+      "text": "キャンセル",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "cancel_remaining_confirm_body": {
+      "text": "これらの写真はスキップされ、「スキップした写真」から復元できます。新しい写真は引き続きバックアップされます。",
+      "reviewedSource": "sha256:4443fa0c759a6c92"
+    },
+    "cancel_remaining_confirm_title": {
+      "forms": {
+        "other": "残りの {arg1} 枚をキャンセルしますか？"
+      },
+      "reviewedSource": "sha256:539da91807402796"
+    },
+    "cancel_remaining_label": {
+      "forms": {
+        "other": "残りの {arg1} 枚をキャンセル"
+      },
+      "reviewedSource": "sha256:fff37e18076ef894"
+    },
+    "cancelled_round_cell_label": {
+      "text": "スキップした写真",
+      "reviewedSource": "sha256:f1a783bc2bea85e9"
+    },
+    "cancelled_round_cell_value": {
+      "text": "{arg1} 件 · 復元",
+      "reviewedSource": "sha256:de9d07eefd2886b9"
+    },
+    "chip_all": {
+      "text": "すべて",
+      "reviewedSource": "sha256:5ad98545f9747dbc"
+    },
+    "chip_family": {
+      "text": "ファミリー",
+      "reviewedSource": "sha256:f4fddc74f67bc7da"
+    },
+    "chip_local": {
+      "text": "このiPhone内",
+      "reviewedSource": "sha256:b0d11eee4015be7f"
+    },
+    "command_failed": {
+      "text": "操作を完了できませんでした。後ほど再試行してください。",
+      "reviewedSource": "sha256:70bb34c338ef5ca3"
+    },
+    "confirm_action": {
+      "text": "確定",
+      "reviewedSource": "sha256:cb2c9e76889b9bd3"
+    },
+    "decision_choose_scope": {
+      "text": "自動バックアップを有効にする",
+      "reviewedSource": "sha256:aa856a06ee3022be"
+    },
+    "decision_connected": {
+      "text": "{arg1} に接続しました",
+      "reviewedSource": "sha256:d0586c48238eb560"
+    },
+    "decision_destination": {
+      "text": "アルバムと期間を選ぶと、アプリを開くたびに該当する写真が {arg1} へ送信されます。",
+      "reviewedSource": "sha256:692b1ee7e30bfab8"
+    },
+    "decision_single_transfer_prompt": {
+      "text": "または手動でいくつか送信",
+      "reviewedSource": "sha256:9304003c78d3525b"
+    },
+    "decision_title": {
+      "text": "自動バックアップする写真を選択",
+      "reviewedSource": "sha256:718627de07693f81"
+    },
+    "desktop_low_space_hint": {
+      "text": "パソコンの空き容量が5 GB未満です",
+      "reviewedSource": "sha256:3eaa0919656512c9"
+    },
+    "detail_source_other_device": {
+      "text": "ファミリーのデバイス",
+      "reviewedSource": "sha256:98ae8fa40f750c38"
+    },
+    "detail_source_this_device": {
+      "text": "このiPhone",
+      "reviewedSource": "sha256:b0d11eee4015be7f"
+    },
+    "detail_sources_more": {
+      "text": "ほか {arg1} 台",
+      "reviewedSource": "sha256:b4a91fc1621a72bd"
+    },
+    "disconnect": {
+      "text": "このパソコンとの接続を切る…",
+      "reviewedSource": "sha256:364e55e39aac8ca9"
+    },
+    "disconnect_armed_body": {
+      "text": "バックアップは停止します。iPhoneやパソコンの写真は削除されません。再ペアリングすると再開され、バックアップ済みの写真は再送信されません。",
+      "reviewedSource": "sha256:1be5be900b23eeb3"
+    },
+    "disconnect_armed_title": {
+      "text": "接続を切りますか？",
+      "reviewedSource": "sha256:b0780541ac777842"
+    },
+    "disconnect_confirm": {
+      "text": "接続を切る",
+      "reviewedSource": "sha256:d6ce35b17eefe35e"
+    },
+    "dog_last_success": {
+      "text": "前回の成功 {arg1}",
+      "reviewedSource": "sha256:e62705480d630915"
+    },
+    "error_code_line": {
+      "text": "エラーコード：{arg1}",
+      "reviewedSource": "sha256:5ad0729a12795a6e"
+    },
+    "error_generic": {
+      "text": "もう一度お試しください。",
+      "reviewedSource": "sha256:5dffbd613e21cb8d"
+    },
+    "hero_adjust_scope_action": {
+      "text": "範囲を調整",
+      "reviewedSource": "sha256:f1bba7a55e8034b6"
+    },
+    "hero_counts_unreadable": {
+      "text": "バックアップ記録を一時的に読み取れないため、進捗を表示できません。P-Passを開いたときに再試行します。",
+      "reviewedSource": "sha256:bacf2be57d00ad4e"
+    },
+    "hero_mixed_album_incomplete": {
+      "text": "フォルダをバックアップ中 · 写真アクセスが不完全です",
+      "reviewedSource": "sha256:e3b5aa85131cfa1b"
+    },
+    "hero_of_n": {
+      "text": "/ {arg1} 枚バックアップ済み",
+      "reviewedSource": "sha256:26cbc98ae222351e"
+    },
+    "hero_unreconciled_body": {
+      "text": "パソコンやWi‑Fiへの接続は不要です。集計が終わると進捗が表示されます。",
+      "reviewedSource": "sha256:43420456653985a7"
+    },
+    "hero_unreconciled_title": {
+      "text": "写真を再集計中",
+      "reviewedSource": "sha256:fa32df6dc9643f47"
+    },
+    "home_empty_albums": {
+      "text": "バックアップ済みの写真はまだありません。完了するとここに表示されます。",
+      "reviewedSource": "sha256:3484f5272134226e"
+    },
+    "identity_reset_failed_body": {
+      "text": "リセットを完了できませんでした。iPhoneを再起動して再試行してください。改善しない場合はP-Passを再インストールしてください。",
+      "reviewedSource": "sha256:23a0bd3c72f6b03d"
+    },
+    "identity_unavailable_body": {
+      "text": "このiPhoneのシステム機能が応答しないため、パソコンに接続できません。\n\n「再試行」をタップするか、iPhoneを再起動してからP-Passを開き直してください。",
+      "reviewedSource": "sha256:707d12c23ec4f747"
+    },
+    "identity_unavailable_reset": {
+      "text": "リセットして再ペアリング",
+      "reviewedSource": "sha256:bb1501957f61b371"
+    },
+    "identity_unavailable_reset_hint": {
+      "text": "リセット後は新しいデバイスとして扱われ、再ペアリングが必要になります。",
+      "reviewedSource": "sha256:4fbb7e9b21fd5c17"
+    },
+    "identity_unavailable_retry": {
+      "text": "再試行",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "identity_unavailable_title": {
+      "text": "P-Passを起動できません",
+      "reviewedSource": "sha256:a98975b776af4ec0"
+    },
+    "idle_auto_hint": {
+      "text": "Wi‑Fi接続中でバッテリー残量が十分なときに自動バックアップ",
+      "reviewedSource": "sha256:8039c7708e3e9b47"
+    },
+    "idle_auto_hint_any_network": {
+      "text": "バッテリー残量が十分なときに自動バックアップ",
+      "reviewedSource": "sha256:38f89ea32b1f3daf"
+    },
+    "language_en": {
+      "text": "English",
+      "reviewedSource": "sha256:05c05741527f85aa"
+    },
+    "language_system": {
+      "text": "システムに従う",
+      "reviewedSource": "sha256:072165a5cfaa1453"
+    },
+    "language_zh": {
+      "text": "中文",
+      "reviewedSource": "sha256:8450151025c3968a"
+    },
+    "last_hours_ago": {
+      "text": "{arg1}時間前",
+      "reviewedSource": "sha256:48fd1e9c257064a0"
+    },
+    "last_just_now": {
+      "text": "たった今",
+      "reviewedSource": "sha256:8ad5c3ef85d82131"
+    },
+    "last_mins_ago": {
+      "text": "{arg1}分前",
+      "reviewedSource": "sha256:673a779609e585fe"
+    },
+    "last_success_never": {
+      "text": "未バックアップ",
+      "reviewedSource": "sha256:09ef29e48da80ca6"
+    },
+    "missing_source_archive_label": {
+      "text": "このiPhoneから削除された写真",
+      "reviewedSource": "sha256:2435dd40838fef6e"
+    },
+    "missing_source_archive_value": {
+      "text": "{arg1} 件 · 復元不可",
+      "reviewedSource": "sha256:cf7efa6dd0f47a81"
+    },
+    "missing_source_notice_body": {
+      "forms": {
+        "other": "{arg1} 枚の写真がこのiPhoneから削除されたため、バックアップできなくなりました。"
+      },
+      "reviewedSource": "sha256:7182e37913b89f82"
+    },
+    "missing_source_notice_dismiss": {
+      "text": "OK",
+      "reviewedSource": "sha256:a4a9b3db6db323a1"
+    },
+    "more_label": {
+      "text": "その他",
+      "reviewedSource": "sha256:e6cf3b4c7bd707c3"
+    },
+    "no_media_access_title": {
+      "text": "写真アクセスなし",
+      "reviewedSource": "sha256:2a8a0f83ec360523"
+    },
+    "not_a_code": {
+      "text": "P-Passのペアリングコードではありません",
+      "reviewedSource": "sha256:f0295f505b6694d6"
+    },
+    "notif_media_none_body": {
+      "text": "写真アクセスがオフのため、自動バックアップが停止しました。設定でアクセスを許可してください。",
+      "reviewedSource": "sha256:85d4c42f20c4160c"
+    },
+    "notif_media_partial_body": {
+      "text": "写真アクセスが制限されているため、自動バックアップを続けられません。設定ですべての写真へのアクセスを許可してください。",
+      "reviewedSource": "sha256:296954f73ca6a92d"
+    },
+    "notif_pairing_lost_body": {
+      "text": "バックアップが停止しました。タップして再ペアリングしてください。",
+      "reviewedSource": "sha256:762c7bacb15db7e1"
+    },
+    "pair_code_body": {
+      "text": "パソコンにこの6桁の数字を入力してください",
+      "reviewedSource": "sha256:10ec297611c69329"
+    },
+    "pair_connecting_label": {
+      "text": "接続先",
+      "reviewedSource": "sha256:d574889c406e1f45"
+    },
+    "pair_desktop_identity": {
+      "text": "パソコンID {arg1}",
+      "reviewedSource": "sha256:8c3cad1cca469e14"
+    },
+    "pair_desktop_proof_failed": {
+      "text": "パソコンが同じコードを使用していることを確認できなかったため、保存しませんでした。もう一度スキャンしてください。",
+      "reviewedSource": "sha256:c3acb4abb1cd2e3e"
+    },
+    "pair_failed_body": {
+      "text": "パソコンの電源が入り、P-Passが開いていて、両方がオンラインであることを確認してください。",
+      "reviewedSource": "sha256:0ede903ebf811ad8"
+    },
+    "pair_failed_title": {
+      "text": "パソコンに接続できません",
+      "reviewedSource": "sha256:ac7ea473579ad0ca"
+    },
+    "pair_lapsed_title": {
+      "text": "参加できませんでした",
+      "reviewedSource": "sha256:f1352a8e4e3133c1"
+    },
+    "pair_needs_update_title": {
+      "text": "アップデートが必要です",
+      "reviewedSource": "sha256:37c0473076b0d06b"
+    },
+    "pair_qr_expired_body": {
+      "text": "QRコードは10分間有効です。",
+      "reviewedSource": "sha256:be406053bd458ff1"
+    },
+    "pair_qr_expired_title": {
+      "text": "QRコードの有効期限が切れました",
+      "reviewedSource": "sha256:be03b0d3e265cea7"
+    },
+    "pair_refused_detail_code_wrong": {
+      "text": "コードが一致しなかったため、ペアリングを中止しました。パソコンで「QRコードを再表示」をクリックして再スキャンしてください。",
+      "reviewedSource": "sha256:0d6294de5e26d8d3"
+    },
+    "pair_refused_detail_expired": {
+      "text": "パソコン側で確認されなかったため、リクエストの有効期限が切れました。パソコンで「ペアリング用QRコードを表示」をクリックして再スキャンしてください。",
+      "reviewedSource": "sha256:1e891dd9af8af2a0"
+    },
+    "pair_refused_detail_restarted": {
+      "text": "パソコンのP-Passが再起動したため、リクエストが無効になりました。パソコンで「ペアリング用QRコードを表示」をクリックして再スキャンしてください。",
+      "reviewedSource": "sha256:2765fee61e9cc860"
+    },
+    "pair_refused_detail_token_invalid": {
+      "text": "このペアリングコードは無効か使用済みです。パソコンで「ペアリング用QRコードを表示」をクリックして再スキャンしてください。",
+      "reviewedSource": "sha256:a35f1d5da80e6746"
+    },
+    "pair_refused_title": {
+      "text": "パソコンでリクエストが拒否されました",
+      "reviewedSource": "sha256:4c5a3cc6184ae03f"
+    },
+    "pair_save_failed": {
+      "text": "ペアリング情報を保存できませんでした。iPhoneの空き容量を確認してから再ペアリングしてください。",
+      "reviewedSource": "sha256:3c3f406ec3b42912"
+    },
+    "pair_waiting_title": {
+      "text": "参加をリクエスト中…",
+      "reviewedSource": "sha256:7f91a636995c0e58"
+    },
+    "pairing_lost_body": {
+      "text": "パソコン側でこのiPhoneが削除された可能性があります。再ペアリングするとバックアップが再開されます。",
+      "reviewedSource": "sha256:0f9ecb0981f5fc34"
+    },
+    "pairing_lost_title": {
+      "text": "パソコンとのペアリングが無効です",
+      "reviewedSource": "sha256:68ad52212a9f91c9"
+    },
+    "partial_access_title": {
+      "text": "制限付きアクセス",
+      "reviewedSource": "sha256:dcc3965f4b4ae949"
+    },
+    "photos_filter_empty": {
+      "text": "この条件に一致する写真はありません。",
+      "reviewedSource": "sha256:fedc085c3f007051"
+    },
+    "photos_filter_menu_a11y": {
+      "text": "写真を絞り込む",
+      "reviewedSource": "sha256:feac7fc3931537b4"
+    },
+    "photos_guide_background": {
+      "text": "バックグラウンドでバックアップ",
+      "reviewedSource": "sha256:4fd4229340ea8391"
+    },
+    "photos_guide_close": {
+      "text": "閉じる",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "photos_guide_enable": {
+      "text": "有効にする",
+      "reviewedSource": "sha256:ea26d3f4e6fb44ee"
+    },
+    "photos_guide_scope": {
+      "text": "自動バックアップはオフ",
+      "reviewedSource": "sha256:2344f18333a05457"
+    },
+    "photos_live_disconnected": {
+      "text": "パソコンとの接続が切れました。",
+      "reviewedSource": "sha256:2167de934e76acdb"
+    },
+    "photos_live_reconnecting": {
+      "text": "パソコンへ再接続中…",
+      "reviewedSource": "sha256:fa5d2964dc4129a2"
+    },
+    "photos_live_retry": {
+      "text": "再試行",
+      "reviewedSource": "sha256:c4fa204ebfa9f48b"
+    },
+    "photos_loading": {
+      "text": "写真ライブラリを読み込み中…",
+      "reviewedSource": "sha256:9daff1cbd6d02baa"
+    },
+    "photos_lost_action": {
+      "text": "再ペアリング",
+      "reviewedSource": "sha256:cc5e7a12184c245a"
+    },
+    "photos_lost_body_days": {
+      "forms": {
+        "other": "バックアップは {arg1} 日間一時停止しています。再開するには再ペアリングしてください。"
+      },
+      "reviewedSource": "sha256:17285dd28e0b3974"
+    },
+    "photos_lost_body_unknown": {
+      "text": "バックアップは一時停止しています。再開するには再ペアリングしてください。",
+      "reviewedSource": "sha256:f8b37db0ffed959a"
+    },
+    "photos_lost_title": {
+      "text": "パソコンとのペアリングが無効です",
+      "reviewedSource": "sha256:68ad52212a9f91c9"
+    },
+    "photos_scope_empty_all": {
+      "text": "自動バックアップはオンです。選択したアルバムの写真は {arg1} へ送信されます。",
+      "reviewedSource": "sha256:f11e4a6baab6030d"
+    },
+    "photos_scope_empty_since": {
+      "text": "自動バックアップはオンです。{arg1}以降に撮影した写真は {arg2} へ送信されます。",
+      "reviewedSource": "sha256:9840e3df9b1da636"
+    },
+    "photos_unreachable": {
+      "text": "パソコンに接続できません。電源が入り、P-Passが開いているか確認してください。",
+      "reviewedSource": "sha256:dfd2eed580dac50b"
+    },
+    "pick_from_files_label": {
+      "text": "ファイルから選択",
+      "reviewedSource": "sha256:7ab271abb0e61e14"
+    },
+    "pick_from_photos_label": {
+      "text": "写真から選択",
+      "reviewedSource": "sha256:752777774975c017"
+    },
+    "picked_progress": {
+      "text": "送信中 {arg1}/{arg2}",
+      "reviewedSource": "sha256:7d803ed1bbe77158"
+    },
+    "picked_result_failed": {
+      "text": "{arg1} 件を送信できませんでした。選び直してください。",
+      "reviewedSource": "sha256:643c9a337e3d2cc1"
+    },
+    "preview_unavailable": {
+      "text": "プレビューを表示できません",
+      "reviewedSource": "sha256:2c6bdcb5c9e09c45"
+    },
+    "reconnect": {
+      "text": "再ペアリング",
+      "reviewedSource": "sha256:cc5e7a12184c245a"
+    },
+    "remove_from_phone_cancelled": {
+      "text": "キャンセルしました",
+      "reviewedSource": "sha256:b6ee5a4b14668303"
+    },
+    "remove_from_phone_confirm_action": {
+      "text": "iPhoneから削除",
+      "reviewedSource": "sha256:5c27898e01bc9925"
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "{arg1} 件を30日間「最近削除した項目」へ移動します（{arg2} 空きます）。オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:82ec71c2da7dc0ba"
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "選択した {arg1} 件中 {arg2} 件がこのiPhoneにあり、安全に削除できます（{arg3} 空きます）。「最近削除した項目」へ移動し、オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:a132d87cb903b262"
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "30日間「最近削除した項目」へ移動します（{arg1} 空きます）。オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:0a25cb87fac89b40"
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "30日間「最近削除した項目」へ移動します。オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:541d5f69a04ad6b2"
+    },
+    "remove_from_phone_confirm_title": {
+      "text": "iPhoneからのみ削除",
+      "reviewedSource": "sha256:f73222fbc31b4cf1"
+    },
+    "remove_from_phone_done_batch": {
+      "text": "{arg1} 件をiPhoneから削除しました（{arg2} 空きました）。オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:232e4a04508c3e10"
+    },
+    "remove_from_phone_done_single": {
+      "text": "iPhoneから削除しました（{arg1} 空きました）。オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:a6d4b40bd4beaed6"
+    },
+    "remove_from_phone_failed": {
+      "text": "iPhoneから削除できませんでした。変更はありません。",
+      "reviewedSource": "sha256:ade692675828192e"
+    },
+    "remove_from_phone_none_eligible": {
+      "text": "選択した項目はこのiPhoneから削除できません",
+      "reviewedSource": "sha256:038b222f486c72ec"
+    },
+    "remove_from_phone_offline": {
+      "text": "削除前にオリジナルを確認するため、パソコンへ接続してください",
+      "reviewedSource": "sha256:365604dd101b41ed"
+    },
+    "remove_from_phone_partial_body": {
+      "text": "{arg1} 件はパソコン上で確認できなかったため保持しました。残りの {arg2} 件をiPhoneから削除しますか（{arg3} 空きます）？オリジナルはパソコンに残ります。",
+      "reviewedSource": "sha256:01a22fe5dd05c5fe"
+    },
+    "remove_from_phone_partial_continue": {
+      "text": "残りを削除",
+      "reviewedSource": "sha256:005d4fb9b52079b5"
+    },
+    "remove_from_phone_partial_title": {
+      "text": "未確認の項目があります",
+      "reviewedSource": "sha256:64f11b6a4309dd9b"
+    },
+    "rule_notify": {
+      "text": "通知",
+      "reviewedSource": "sha256:2ed8ea8a275ffa6e"
+    },
+    "run_failed": {
+      "text": "一部の写真をバックアップできませんでした。",
+      "reviewedSource": "sha256:ed30f81fe1c6bfd0"
+    },
+    "save_storage_low": {
+      "text": "iPhoneの空き容量が不足しているため、「写真」に保存できません",
+      "reviewedSource": "sha256:c48c071de7ad5e4d"
+    },
+    "save_to_gallery": {
+      "text": "iPhoneに保存",
+      "reviewedSource": "sha256:63b5387c60247b4a"
+    },
+    "saved_to_gallery": {
+      "text": "「写真」に保存しました",
+      "reviewedSource": "sha256:092bf306a2b57bf8"
+    },
+    "scan_again": {
+      "text": "再スキャン",
+      "reviewedSource": "sha256:83ccbddb31020243"
+    },
+    "scan_header_title": {
+      "text": "スキャンして接続",
+      "reviewedSource": "sha256:ac6c8db9a0f7a7ec"
+    },
+    "scan_hint": {
+      "text": "パソコン画面のペアリング用\nQRコードに合わせてください",
+      "reviewedSource": "sha256:a966128053e62f2b"
+    },
+    "scan_manual_body": {
+      "text": "パソコンの「デバイスを追加」で「読み取れない場合はペアリングコードをコピー」をクリックし、このiPhoneへ送って下に貼り付けてください。",
+      "reviewedSource": "sha256:e51dda5194b287da"
+    },
+    "scan_manual_invalid": {
+      "text": "P-Passのペアリングコードではありません",
+      "reviewedSource": "sha256:c8106c943cd1b4e0"
+    },
+    "scan_manual_link": {
+      "text": "読み取れない場合は手動でペアリング",
+      "reviewedSource": "sha256:173a1ab737b79581"
+    },
+    "scan_manual_note": {
+      "text": "ペアリングコードは10分間有効です。",
+      "reviewedSource": "sha256:3493b4a9164eb9fd"
+    },
+    "scan_manual_paste": {
+      "text": "ペースト",
+      "reviewedSource": "sha256:9bd01cfedee70aa2"
+    },
+    "scan_manual_placeholder": {
+      "text": "ppf://pair?node=…",
+      "reviewedSource": "sha256:adcd68f4b3601722"
+    },
+    "scan_manual_submit": {
+      "text": "接続",
+      "reviewedSource": "sha256:b6f78cb50aad7a66"
+    },
+    "scan_manual_title": {
+      "text": "ペアリングコードを入力",
+      "reviewedSource": "sha256:3d5b125f576f5560"
+    },
+    "scope_album_no_access_action": {
+      "text": "写真へのアクセスを許可",
+      "reviewedSource": "sha256:4f01486d7493fbde"
+    },
+    "scope_album_no_access_body": {
+      "text": "このiPhoneの写真を読み取れないため、バックアップできません。",
+      "reviewedSource": "sha256:098b9d3f6bb7a5c4"
+    },
+    "scope_album_no_access_title": {
+      "text": "写真へのアクセスが不完全です",
+      "reviewedSource": "sha256:9776fb7b5d289840"
+    },
+    "scope_folders_section": {
+      "text": "フォルダ",
+      "reviewedSource": "sha256:048de2f9afc4d0c7"
+    },
+    "scope_save_failed": {
+      "text": "アルバム選択を保存できませんでした。iPhoneの空き容量を確認して再試行してください。",
+      "reviewedSource": "sha256:c22ac4a5a62e6933"
+    },
+    "scope_time_all": {
+      "text": "以前の写真も含める",
+      "reviewedSource": "sha256:f14972024791199d"
+    },
+    "scope_time_section": {
+      "text": "バックアップ期間",
+      "reviewedSource": "sha256:2e8ccd442b0933d8"
+    },
+    "scope_time_since_date": {
+      "text": "{arg1}以降",
+      "reviewedSource": "sha256:3e4dd0ac1f3a4870"
+    },
+    "scope_value_since": {
+      "text": " · {arg1}以降",
+      "reviewedSource": "sha256:d6a14f8ed235ccf1"
+    },
+    "setting_language": {
+      "text": "言語",
+      "reviewedSource": "sha256:cd2589d2588e42a8"
+    },
+    "setting_save_failed": {
+      "text": "設定を保存できなかったため元に戻しました。iPhoneの空き容量を確認して再試行してください。",
+      "reviewedSource": "sha256:e497a0fba25f8670"
+    },
+    "setting_version": {
+      "text": "バージョン",
+      "reviewedSource": "sha256:2b1df12c58ac22ba"
+    },
+    "setting_wifi_only": {
+      "text": "Wi‑Fi接続時のみバックアップ",
+      "reviewedSource": "sha256:f20dd13fcd872865"
+    },
+    "settings_section_preferences": {
+      "text": "一般設定",
+      "reviewedSource": "sha256:bb2f6cb1be563dcf"
+    },
+    "settings_section_single_transfer": {
+      "text": "手動で送信",
+      "reviewedSource": "sha256:479fb7a676627937"
+    },
+    "share": {
+      "text": "共有",
+      "reviewedSource": "sha256:02bc0842887bf980"
+    },
+    "share_download_failed": {
+      "text": "オリジナルを取得できませんでした。再試行してください。",
+      "reviewedSource": "sha256:9174b14b0c863490"
+    },
+    "source_kind_album": {
+      "text": "アルバム",
+      "reviewedSource": "sha256:b7a7fed414e3f653"
+    },
+    "source_kind_folder": {
+      "text": "フォルダ",
+      "reviewedSource": "sha256:6e2da092bf08e056"
+    },
+    "source_more_actions": {
+      "text": "その他の操作",
+      "reviewedSource": "sha256:e913ceb7b4707558"
+    },
+    "source_selected": {
+      "text": "選択済み",
+      "reviewedSource": "sha256:0d455a8f7de815a3"
+    },
+    "source_unselected": {
+      "text": "未選択",
+      "reviewedSource": "sha256:14ba932cd8bacefd"
+    },
+    "state_paused": {
+      "text": "一時停止中",
+      "reviewedSource": "sha256:8cb5900003ae8794"
+    },
+    "state_pending": {
+      "forms": {
+        "other": "未バックアップの写真が {arg1} 枚あります"
+      },
+      "reviewedSource": "sha256:0cfd81957b59eb77"
+    },
+    "state_preparing": {
+      "text": "バックアップを準備中…",
+      "reviewedSource": "sha256:be4f2598ea7ea705"
+    },
+    "state_safe": {
+      "text": "すべての写真をバックアップ済み",
+      "reviewedSource": "sha256:dc3541c69731f109"
+    },
+    "state_sending": {
+      "text": "バックアップ中 {arg1}/{arg2}",
+      "reviewedSource": "sha256:7fead22a902b9f72"
+    },
+    "state_sending_detail": {
+      "text": "{arg1} · {arg2} / {arg3} 件目",
+      "reviewedSource": "sha256:c961b1ae8ccfde41"
+    },
+    "state_sending_slow": {
+      "text": "{arg1}秒間新しいデータがありません。待機中です",
+      "reviewedSource": "sha256:de1bb6fa2543cbe2"
+    },
+    "state_trouble": {
+      "text": "バックアップが完了しませんでした",
+      "reviewedSource": "sha256:5de948b126f4a578"
+    },
+    "state_waiting_battery": {
+      "text": "バッテリー残量が少なくなっています。回復すると再開します。",
+      "reviewedSource": "sha256:6b39e7e0ea546ca3"
+    },
+    "state_waiting_desktop_error": {
+      "text": "パソコンで写真を保存中にエラーが発生しました。パソコンのP-Passを確認してください。",
+      "reviewedSource": "sha256:b73b72df909423ab"
+    },
+    "state_waiting_desktop_full": {
+      "text": "パソコンの空き容量がありません。空き容量を確保するか、写真ライブラリを大容量のドライブへ移動してください。",
+      "reviewedSource": "sha256:e3f7df44f4965062"
+    },
+    "state_waiting_desktop_internal": {
+      "text": "パソコンのP-Passでエラーが発生しました",
+      "reviewedSource": "sha256:98e3506ac3e9b95e"
+    },
+    "state_waiting_desktop_library": {
+      "text": "パソコンの写真ライブラリを使用できません。パソコンのP-Passを確認してください。",
+      "reviewedSource": "sha256:b0eeed8ee4658907"
+    },
+    "state_waiting_desktop_outdated": {
+      "text": "パソコンのP-Passが古いため、パソコン側で更新してください",
+      "reviewedSource": "sha256:613137824809472d"
+    },
+    "state_waiting_desktop_unreachable": {
+      "text": "パソコンに接続できません。接続されると再開します。",
+      "reviewedSource": "sha256:b6d45916563c8f25"
+    },
+    "state_waiting_disabled": {
+      "text": "バックグラウンドバックアップはオフです。P-Passを開いている間のみバックアップします。",
+      "reviewedSource": "sha256:898f6460eacc049c"
+    },
+    "state_waiting_phone_outdated": {
+      "text": "このiPhoneのP-Passが古いため、最新バージョンへ更新してください",
+      "reviewedSource": "sha256:35dcacfba44d6fef"
+    },
+    "state_waiting_source_unavailable": {
+      "text": "フォルダの再許可が必要です。「バックアップ範囲」で再許可してください。",
+      "reviewedSource": "sha256:04bd638a04cef4b0"
+    },
+    "state_waiting_unexpected_error": {
+      "text": "バックアップ中にエラーが発生しました。後ほど自動で再試行します。",
+      "reviewedSource": "sha256:9312e2cb558022c4"
+    },
+    "storage_computer": {
+      "text": "保存先パソコン",
+      "reviewedSource": "sha256:964c909d7670a228"
+    },
+    "storage_detail_connected": {
+      "text": "接続中 · {arg1}",
+      "reviewedSource": "sha256:1c50cfbd41a5d051"
+    },
+    "storage_detail_lost": {
+      "text": "ペアリングが無効です",
+      "reviewedSource": "sha256:8b1528ba945f37a0"
+    },
+    "storage_detail_offline": {
+      "text": "未接続 · {arg1}",
+      "reviewedSource": "sha256:7448f26220a49283"
+    },
+    "storage_detail_paired": {
+      "text": "{arg1} にペアリング済み · {arg2} 枚バックアップ済み",
+      "reviewedSource": "sha256:c6df19875d1f7b3c"
+    },
+    "storage_device_default": {
+      "text": "パソコン",
+      "reviewedSource": "sha256:1e3d387c40aae542"
+    },
+    "tab_albums": {
+      "text": "アルバム",
+      "reviewedSource": "sha256:745bc2f88492f4a7"
+    },
+    "tab_gallery": {
+      "text": "ギャラリー",
+      "reviewedSource": "sha256:9b19ab20cfebea36"
+    },
+    "tab_photos": {
+      "text": "写真",
+      "reviewedSource": "sha256:83bff70f3ba56349"
+    },
+    "tab_settings": {
+      "text": "バックアップ",
+      "reviewedSource": "sha256:9e80847e297c5948"
+    },
+    "triplet_unavailable": {
+      "text": "アルバム内の写真件数を読み取れませんでした。",
+      "reviewedSource": "sha256:c1982af19bb46e52"
+    },
+    "trouble_details_hide": {
+      "text": "技術的な詳細を非表示",
+      "reviewedSource": "sha256:e9469fa6599c9a90"
+    },
+    "trouble_details_show": {
+      "text": "技術的な詳細を表示",
+      "reviewedSource": "sha256:4e849ba9a7ca96f7"
+    },
+    "try_again": {
+      "text": "再試行",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "video_failed": {
+      "text": "動画を取得できませんでした。再試行してください。",
+      "reviewedSource": "sha256:f8f97da0af841759"
+    },
+    "video_loading": {
+      "text": "パソコンから動画を取得中… {arg1}%",
+      "reviewedSource": "sha256:2f762cdf6100cde7"
+    },
+    "video_no_space": {
+      "text": "この動画をダウンロードするための空き容量が不足しています。",
+      "reviewedSource": "sha256:f23d4fa17bd6843a"
+    },
+    "video_play_size": {
+      "text": "再生（{arg1}）",
+      "reviewedSource": "sha256:0f752bd36c055265"
+    },
+    "viewer_loading_original": {
+      "text": "オリジナルを読み込み中…",
+      "reviewedSource": "sha256:dafec9b3e2b52761"
+    },
+    "viewer_original_compact": {
+      "text": "オリジナル",
+      "reviewedSource": "sha256:0dcb8de764dab203"
+    },
+    "viewer_original_computer_offline": {
+      "text": "パソコンがオフラインです",
+      "reviewedSource": "sha256:e29faf23c5982165"
+    },
+    "viewer_original_storage_low": {
+      "text": "iPhoneの空き容量が不足しているため、オリジナルを読み込めません",
+      "reviewedSource": "sha256:d3d41a8d3cc14bf7"
+    },
+    "viewer_original_unavailable": {
+      "text": "元ファイルを利用できません",
+      "reviewedSource": "sha256:c1d290b0d17a816c"
+    },
+    "viewer_remove_from_phone_plain": {
+      "text": "iPhoneからのみ削除",
+      "reviewedSource": "sha256:f73222fbc31b4cf1"
+    },
+    "viewer_remove_from_phone_size": {
+      "text": "iPhoneからのみ削除（{arg1} 空く）",
+      "reviewedSource": "sha256:1e4d6120e389d915"
+    },
+    "viewer_status_saved_not_on_phone": {
+      "text": "パソコンに保存済み · iPhoneには未保存",
+      "reviewedSource": "sha256:1a34352871338d6e"
+    },
+    "viewer_status_saved_on_phone": {
+      "text": "パソコンに保存済み · iPhoneに {arg1}",
+      "reviewedSource": "sha256:714edb16e66edcc8"
+    },
+    "viewer_status_saved_on_phone_plain": {
+      "text": "パソコンに保存済み · iPhoneにコピーあり",
+      "reviewedSource": "sha256:88a1536d8018a0ee"
+    },
+    "viewer_view_original": {
+      "text": "オリジナルを表示（{arg1}）",
+      "reviewedSource": "sha256:ab72ac423584dae4"
+    },
+    "viewer_view_original_plain": {
+      "text": "オリジナルを表示",
+      "reviewedSource": "sha256:805d17853ea5234c"
+    },
+    "welcome_desktop_link": {
+      "text": "パソコン版がまだの方：ダウンロードリンクを取得",
+      "reviewedSource": "sha256:706b35ae48026525"
+    },
+    "welcome_headline": {
+      "text": "iPhoneの写真をパソコンへ自動バックアップ",
+      "reviewedSource": "sha256:8ee262f7181a6a89"
+    },
+    "welcome_scan": {
+      "text": "QRコードでパソコンに接続",
+      "reviewedSource": "sha256:2f576ef292641f8e"
+    },
+    "welcome_step1": {
+      "text": "1 · パソコンでP-Passをインストールして起動",
+      "reviewedSource": "sha256:50dfcaf47dafcf11"
+    },
+    "welcome_step2": {
+      "text": "2 · QRコードを読み取るかペアリングコードを入力して接続",
+      "reviewedSource": "sha256:34d535551629cf42"
+    },
+    "welcome_step3": {
+      "text": "3 · バックアップするアルバムとフォルダを選択",
+      "reviewedSource": "sha256:225697d8d4ea2d72"
+    },
+    "welcome_sub": {
+      "text": "写真はクラウドに保存されません。アカウント登録も不要です。",
+      "reviewedSource": "sha256:f03bc5b8f5418895"
+    },
+    "wifi_deferred_hint": {
+      "text": "Wi‑Fi待機中",
+      "reviewedSource": "sha256:4f6b270b1a10239c"
+    },
+    "wifi_off_confirm_body": {
+      "text": "モバイルデータ通信量を使用します。",
+      "reviewedSource": "sha256:5a6f677f29b76166"
+    },
+    "wifi_off_confirm_ok": {
+      "text": "許可",
+      "reviewedSource": "sha256:ba52d7e867c1c671"
+    },
+    "wifi_off_confirm_title": {
+      "text": "モバイルデータ通信でバックアップしますか？",
+      "reviewedSource": "sha256:408c56b6d9861641"
+    }
+  }
+}

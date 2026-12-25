@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "defaultLocale": "en",
+  "unsupportedScriptFallback": "en",
+  "explicitDefaultFallbackTags": [
+    "zh-Hant",
+    "zh-TW",
+    "zh-HK"
+  ],
+  "locales": [
+    {
+      "code": "en",
+      "nativeName": "English",
+      "bcp47": "en",
+      "legacyAliases": [],
+      "legacyFileStem": "en",
+      "androidDir": "values",
+      "iosLproj": "en.lproj",
+      "nsis": "English",
+      "pluralCategories": [
+        "one",
+        "other"
+      ],
+      "scriptGuard": "no-han-no-cjk-punct",
+      "direction": "ltr",
+      "enabledScopes": [
+        "protocol",
+        "mobile",
+        "android",
+        "ios",
+        "desktop-web",
+        "desktop-native"
+      ]
+    },
+    {
+      "code": "zh-Hans",
+      "nativeName": "简体中文",
+      "bcp47": "zh-Hans",
+      "legacyAliases": [
+        "zh"
+      ],
+      "legacyFileStem": "zh",
+      "androidDir": "values-zh",
+      "iosLproj": "zh-Hans.lproj",
+      "nsis": "SimpChinese",
+      "pluralCategories": [
+        "other"
+      ],
+      "scriptGuard": "none",
+      "direction": "ltr",
+      "enabledScopes": [
+        "protocol",
+        "mobile",
+        "android",
+        "ios",
+        "desktop-web",
+        "desktop-native"
+      ]
+    },
+    {
+      "code": "de",
+      "nativeName": "Deutsch",
+      "bcp47": "de",
+      "legacyAliases": [],
+      "legacyFileStem": "de",
+      "androidDir": "values-de",
+      "iosLproj": "de.lproj",
+      "nsis": "German",
+      "pluralCategories": [
+        "one",
+        "other"
+      ],
+      "scriptGuard": "no-han-no-cjk-punct",
+      "direction": "ltr",
+      "enabledScopes": [
+        "protocol",
+        "mobile",
+        "ios"
+      ]
+    },
+    {
+      "code": "ja",
+      "nativeName": "日本語",
+      "bcp47": "ja",
+      "legacyAliases": [],
+      "legacyFileStem": "ja",
+      "androidDir": "values-ja",
+      "iosLproj": "ja.lproj",
+      "nsis": "Japanese",
+      "pluralCategories": [
+        "other"
+      ],
+      "scriptGuard": "no-simplified-han",
+      "direction": "ltr",
+      "enabledScopes": [
+        "protocol",
+        "mobile",
+        "ios"
+      ]
+    }
+  ]
+}

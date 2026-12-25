@@ -1,0 +1,999 @@
+{
+  "schemaVersion": 1,
+  "bucket": "ios",
+  "locale": "zh-Hans",
+  "messages": {
+    "NSCameraUsageDescription": {
+      "text": "用于扫描电脑上显示的配对二维码。",
+      "reviewedSource": "sha256:8fdc868104f07310"
+    },
+    "NSLocalNetworkUsageDescription": {
+      "text": "允许后，同一 Wi‑Fi 下直接传到电脑，速度更快。",
+      "reviewedSource": "sha256:83e94cb4b50f3239"
+    },
+    "NSPhotoLibraryAddUsageDescription": {
+      "text": "用于把电脑照片库里的照片存回这台手机。",
+      "reviewedSource": "sha256:4fc5d38212922e79"
+    },
+    "NSPhotoLibraryUsageDescription": {
+      "text": "自动备份新照片需要访问全部照片。",
+      "reviewedSource": "sha256:8fee0d24cc2b804e"
+    },
+    "a11y_thumb_live_photo": {
+      "text": "实况照片",
+      "reviewedSource": "sha256:cce17f1d850c28ec"
+    },
+    "a11y_thumb_photo": {
+      "text": "照片",
+      "reviewedSource": "sha256:7733c252f913efb2"
+    },
+    "a11y_thumb_video": {
+      "text": "视频",
+      "reviewedSource": "sha256:9ccb3b6dfae21854"
+    },
+    "auto_backup_pause": {
+      "text": "后台继续传输",
+      "reviewedSource": "sha256:69902c8217c1a97a"
+    },
+    "background_refresh_notice_action": {
+      "text": "去设置",
+      "reviewedSource": "sha256:b51a2925178c68ef"
+    },
+    "background_refresh_off_notice": {
+      "text": "后台 App 刷新已关闭 · 只在打开 P-Pass 时备份",
+      "reviewedSource": "sha256:84c9c6adf5a02a86"
+    },
+    "background_refresh_restricted_notice": {
+      "text": "后台刷新被系统限制 · 只在打开 P-Pass 时备份",
+      "reviewedSource": "sha256:75489908def3cfd6"
+    },
+    "continued_backup_completed_subtitle": {
+      "text": "已完成 {arg1}/{arg2} 项 · 100%",
+      "reviewedSource": "sha256:a0c9fc056aed98f0"
+    },
+    "continued_backup_completed_title": {
+      "text": "备份已完成",
+      "reviewedSource": "sha256:084d293296d7adf7"
+    },
+    "continued_backup_paused_subtitle": {
+      "text": "可随时在 P-Pass 中继续",
+      "reviewedSource": "sha256:6d700503ea90b314"
+    },
+    "continued_backup_paused_title": {
+      "text": "备份已暂停",
+      "reviewedSource": "sha256:4fbfeff8c48e843f"
+    },
+    "continued_backup_subtitle": {
+      "text": "正在备份第 {arg1}/{arg2} 项 · {arg3}%",
+      "reviewedSource": "sha256:1a1b357a72b2a3d4"
+    },
+    "continued_backup_title": {
+      "text": "正在备份照片",
+      "reviewedSource": "sha256:a6bb6bba34f4ca91"
+    },
+    "continued_backup_waiting_foreground_subtitle": {
+      "text": "请返回 P-Pass 继续",
+      "reviewedSource": "sha256:67a36a6e9f8f5149"
+    },
+    "continued_backup_waiting_subtitle": {
+      "text": "条件满足后自动继续",
+      "reviewedSource": "sha256:9b164336f9d9cc6c"
+    },
+    "diag_bundle_id": {
+      "text": "包名",
+      "reviewedSource": "sha256:dd534a1b375d8f1f"
+    },
+    "diag_copied": {
+      "text": "已复制",
+      "reviewedSource": "sha256:d1822e8f9078be22"
+    },
+    "diag_copy": {
+      "text": "复制全部",
+      "reviewedSource": "sha256:d9f1f1c5955204cd"
+    },
+    "diag_data_source": {
+      "text": "数据来源",
+      "reviewedSource": "sha256:cc2c6f572ca2290a"
+    },
+    "diag_data_source_fake": {
+      "text": "演示数据（未连接照片和电脑）",
+      "reviewedSource": "sha256:d8325032eafb06cb"
+    },
+    "diag_data_source_live": {
+      "text": "真实数据",
+      "reviewedSource": "sha256:4437f133ace0b384"
+    },
+    "diag_engine": {
+      "text": "备份引擎",
+      "reviewedSource": "sha256:0307b1662015863a"
+    },
+    "diag_language": {
+      "text": "界面语言",
+      "reviewedSource": "sha256:cd2589d2588e42a8"
+    },
+    "diag_media_access": {
+      "text": "照片权限",
+      "reviewedSource": "sha256:a2d391abeb8ddaae"
+    },
+    "diag_media_full": {
+      "text": "完整",
+      "reviewedSource": "sha256:806d7a78741abf96"
+    },
+    "diag_media_none": {
+      "text": "无",
+      "reviewedSource": "sha256:053071555944538a"
+    },
+    "diag_media_partial": {
+      "text": "部分",
+      "reviewedSource": "sha256:ac77c89f1f4c802e"
+    },
+    "diag_min_os": {
+      "text": "最低系统",
+      "reviewedSource": "sha256:716ca2d96dbc6b80"
+    },
+    "diag_pairing": {
+      "text": "配对",
+      "reviewedSource": "sha256:c96db1aa96ecc345"
+    },
+    "diag_pairing_lost": {
+      "text": "已失效",
+      "reviewedSource": "sha256:32fd829e8ae26e44"
+    },
+    "diag_pairing_none": {
+      "text": "未配对",
+      "reviewedSource": "sha256:63e94de52e03f660"
+    },
+    "diag_pairing_paired": {
+      "text": "已配对",
+      "reviewedSource": "sha256:bb49cf358cad61e4"
+    },
+    "diag_section_build": {
+      "text": "这个安装包",
+      "reviewedSource": "sha256:f77712eb96d60f41"
+    },
+    "diag_section_state": {
+      "text": "现在的状态",
+      "reviewedSource": "sha256:47d84f2dcddadfe6"
+    },
+    "diag_title": {
+      "text": "诊断信息",
+      "reviewedSource": "sha256:3a578ef25585cddd"
+    },
+    "diag_version_full": {
+      "text": "完整版本",
+      "reviewedSource": "sha256:d49b340ab40e6a19"
+    },
+    "diag_version_short": {
+      "text": "版本 · 构建号",
+      "reviewedSource": "sha256:84d27a239142fa44"
+    },
+    "diag_version_source": {
+      "text": "版本来源",
+      "reviewedSource": "sha256:663bdb93fea67867"
+    },
+    "folder_sources_add": {
+      "text": "添加文件夹",
+      "reviewedSource": "sha256:856fc1c3705e30fd"
+    },
+    "folder_sources_add_failed": {
+      "text": "文件夹没添加成功，请重试。",
+      "reviewedSource": "sha256:bb245fdafeb75721"
+    },
+    "folder_sources_reauth": {
+      "text": "重新授权",
+      "reviewedSource": "sha256:f98804fe7f41d054"
+    },
+    "folder_sources_reauth_failed": {
+      "text": "重新授权没有完成，请重新选择同一个文件夹再试。",
+      "reviewedSource": "sha256:859134bb8866a599"
+    },
+    "folder_sources_remove": {
+      "text": "移除",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "folder_sources_remove_confirm_body": {
+      "text": "会停止备份这个文件夹。手机上的素材和电脑上已备份的内容都不会删除。",
+      "reviewedSource": "sha256:3d57438620f864a1"
+    },
+    "folder_sources_remove_confirm_title": {
+      "text": "移除「{arg1}」？",
+      "reviewedSource": "sha256:e7dfd849fe230336"
+    },
+    "folder_sources_remove_failed": {
+      "text": "没能移除这个文件夹，请重试。",
+      "reviewedSource": "sha256:8cc30ad2f7eb0d65"
+    },
+    "folder_sources_status_wait": {
+      "text": "需要重新允许",
+      "reviewedSource": "sha256:76df1257f037cc72"
+    },
+    "ios_buyout_button_family": {
+      "text": "家庭终身版 · {arg1}",
+      "reviewedSource": "sha256:653ffb314431acb5"
+    },
+    "ios_buyout_button_grace": {
+      "text": "免费延长 7 天试用",
+      "reviewedSource": "sha256:b6a26cc50b221401"
+    },
+    "ios_buyout_button_personal": {
+      "text": "个人终身版 · {arg1}",
+      "reviewedSource": "sha256:63d021ce514302da"
+    },
+    "ios_buyout_button_upgrade_family": {
+      "text": "升级 · {arg1}",
+      "reviewedSource": "sha256:1bf7265e49bfcc5a"
+    },
+    "ios_buyout_grace_activated_toast": {
+      "text": "已免费延长 7 天试用",
+      "reviewedSource": "sha256:44f92b55c8f2263f"
+    },
+    "ios_buyout_grace_footnote": {
+      "text": "仅可延长一次",
+      "reviewedSource": "sha256:20df228d9657de91"
+    },
+    "ios_buyout_hero_expired_body": {
+      "text": "已备份到电脑的照片永远归你所有，在手机上浏览、播放实况与保存原图继续永久免费。解锁终身版即可恢复自动备份与释放空间。",
+      "reviewedSource": "sha256:df600930f521cd53"
+    },
+    "ios_buyout_hero_expired_title": {
+      "text": "免费试用已结束，自动备份已暂停",
+      "reviewedSource": "sha256:c7325ee065f9d85d"
+    },
+    "ios_buyout_hero_extend_grace_action": {
+      "text": "免费延长 7 天",
+      "reviewedSource": "sha256:781555d5377e48ca"
+    },
+    "ios_buyout_hero_ledger_body": {
+      "text": "当前暂无法读取本机钥匙串授权账本。已备份到电脑的照片仍可免费查看与取回，请重试或前往买断页恢复购买。",
+      "reviewedSource": "sha256:1385475b5a7a50cb"
+    },
+    "ios_buyout_hero_ledger_retry": {
+      "text": "重试验证",
+      "reviewedSource": "sha256:eb0584a055fa7d24"
+    },
+    "ios_buyout_hero_ledger_title": {
+      "text": "试用账本暂不可读，自动备份已暂停",
+      "reviewedSource": "sha256:2b2072c9a4484aa3"
+    },
+    "ios_buyout_hero_unlock_action": {
+      "text": "解锁终身完整版",
+      "reviewedSource": "sha256:5bf3cce4567ec2f9"
+    },
+    "ios_buyout_notice_expired_body": {
+      "text": "30 天免费试用已结束。已备份的照片仍可随时免费查看与取回。",
+      "reviewedSource": "sha256:815786a8d1a5eebe"
+    },
+    "ios_buyout_notice_expired_title": {
+      "text": "自动备份已暂停",
+      "reviewedSource": "sha256:03ffbf6ff682c776"
+    },
+    "ios_buyout_products_loading": {
+      "text": "正在读取 App Store 价格…",
+      "reviewedSource": "sha256:2f1001a08a4d01d7"
+    },
+    "ios_buyout_products_reload": {
+      "text": "重新加载购买选项",
+      "reviewedSource": "sha256:6550e7db2dbf6845"
+    },
+    "ios_buyout_products_unavailable": {
+      "text": "暂无法获取购买选项，请检查网络或 StoreKit 状态后重试。",
+      "reviewedSource": "sha256:3f61c23415542bfc"
+    },
+    "ios_buyout_purchase_pending": {
+      "text": "购买正等待系统/家长审批，批准后将自动解锁。",
+      "reviewedSource": "sha256:711644cf829bccb2"
+    },
+    "ios_buyout_purchase_unlocked_toast": {
+      "text": "已解锁终身完整版",
+      "reviewedSource": "sha256:3c272cf248dbf82a"
+    },
+    "ios_buyout_purchase_unverified": {
+      "text": "系统交易验签未通过：{arg1}",
+      "reviewedSource": "sha256:95a4ad594ff6693f"
+    },
+    "ios_buyout_redeem_button": {
+      "text": "兑换代码",
+      "reviewedSource": "sha256:ff784759416152a0"
+    },
+    "ios_buyout_restore_button": {
+      "text": "恢复购买",
+      "reviewedSource": "sha256:e6b33a8e86b4466d"
+    },
+    "ios_buyout_restore_none": {
+      "text": "当前 Apple ID 未发现历史终身买断记录。",
+      "reviewedSource": "sha256:2977e8b6cc16c958"
+    },
+    "ios_buyout_restore_unlocked": {
+      "text": "已恢复你的终身买断权限。",
+      "reviewedSource": "sha256:b6b589c2c1321df4"
+    },
+    "ios_buyout_row_expired_title": {
+      "text": "试用已结束（只读模式）",
+      "reviewedSource": "sha256:e8826160d70e4dad"
+    },
+    "ios_buyout_row_expired_trailing": {
+      "text": "解锁完整版",
+      "reviewedSource": "sha256:bf5c2a1a2eaf4e71"
+    },
+    "ios_buyout_row_grace_title": {
+      "text": "免费延长试用中（剩余 {arg1} 天）",
+      "reviewedSource": "sha256:7752a94206ce16ce"
+    },
+    "ios_buyout_row_ledger_unavailable_title": {
+      "text": "授权状态暂不可用",
+      "reviewedSource": "sha256:b2e065cf6bee768d"
+    },
+    "ios_buyout_row_ledger_unavailable_trailing": {
+      "text": "重试",
+      "reviewedSource": "sha256:c4fa204ebfa9f48b"
+    },
+    "ios_buyout_row_not_started_subtitle": {
+      "text": "一次买断",
+      "reviewedSource": "sha256:dd6659c2734b82b6"
+    },
+    "ios_buyout_row_not_started_title": {
+      "text": "终身完整版（享 30 天免费试用）",
+      "reviewedSource": "sha256:4ef3878b6eb78812"
+    },
+    "ios_buyout_row_trial_title": {
+      "text": "免费试用中（剩余 {arg1} 天）",
+      "reviewedSource": "sha256:e6df8d3b81a2fb0a"
+    },
+    "ios_buyout_row_trial_trailing": {
+      "text": "终身解锁",
+      "reviewedSource": "sha256:5d784d2b5fc4265a"
+    },
+    "ios_buyout_row_unlocked_title": {
+      "text": "已解锁终身完整版",
+      "reviewedSource": "sha256:6674a90f84a88e23"
+    },
+    "ios_buyout_source_early_adopter": {
+      "text": "早期支持者",
+      "reviewedSource": "sha256:3e4eb91ea71d4361"
+    },
+    "ios_buyout_source_family": {
+      "text": "家庭共享",
+      "reviewedSource": "sha256:e17f1ff437e2092a"
+    },
+    "ios_buyout_source_personal": {
+      "text": "个人版",
+      "reviewedSource": "sha256:eda51fcaba0899ad"
+    },
+    "ios_buyout_stat_backed_up_label": {
+      "text": "已存到电脑",
+      "reviewedSource": "sha256:7aa9bce9539e4c3f"
+    },
+    "ios_buyout_stat_freed_label": {
+      "text": "已腾出空间",
+      "reviewedSource": "sha256:dc4b116e5d57ee6b"
+    },
+    "ios_buyout_stat_total_bytes_label": {
+      "text": "原图总大小",
+      "reviewedSource": "sha256:85d53ac364a925ec"
+    },
+    "ios_buyout_summary_title_expired": {
+      "text": "你的 30 天本地备份成果单",
+      "reviewedSource": "sha256:0613df22d80a70bf"
+    },
+    "ios_buyout_summary_title_manual": {
+      "text": "一次买断，终身无月费",
+      "reviewedSource": "sha256:e8e4d9b32cf047a9"
+    },
+    "ios_buyout_unlocked_badge_format": {
+      "text": "已解锁 · {arg1}",
+      "reviewedSource": "sha256:642f3ce03f421644"
+    },
+    "ios_buyout_unlocked_detail_early_adopter": {
+      "text": "当前账号本人已永久免费解锁全部自动备份、单次挑图与安全释放手机空间功能。",
+      "reviewedSource": "sha256:fa82aa76dc9fc822"
+    },
+    "ios_buyout_unlocked_detail_family": {
+      "text": "全部自动备份、单次挑图与安全释放手机空间功能已永久解锁，并支持苹果家庭共享（最多 6 人）。",
+      "reviewedSource": "sha256:38005e152a5a3022"
+    },
+    "ios_buyout_unlocked_detail_personal": {
+      "text": "当前账号本人已永久解锁全部自动备份、单次挑图与安全释放手机空间功能。",
+      "reviewedSource": "sha256:f2be9fa28598e7ce"
+    },
+    "ios_buyout_unpaid_purchase_footnote": {
+      "text": "一次买断无月费；家庭版支持苹果家庭共享，最多 6 人共用。",
+      "reviewedSource": "sha256:d0f2c06a18795ac9"
+    },
+    "ios_buyout_unpaired_close": {
+      "text": "关闭",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "ios_buyout_unpaired_settings_title": {
+      "text": "设置",
+      "reviewedSource": "sha256:1868a12d2fbe8294"
+    },
+    "ios_buyout_upgrade_family_footnote": {
+      "text": "支持苹果家庭共享，最多 6 人共用，一次买断无月费。",
+      "reviewedSource": "sha256:aa7651f9d1cc9dad"
+    },
+    "ios_buyout_upgrade_family_heading": {
+      "text": "升级家庭共享",
+      "reviewedSource": "sha256:335807e113a80509"
+    },
+    "ios_buyout_value_local_only_body": {
+      "text": "不上传任何云盘，隐私完全归你。",
+      "reviewedSource": "sha256:08d794317ef87459"
+    },
+    "ios_buyout_value_local_only_title": {
+      "text": "原图直存你自己的电脑",
+      "reviewedSource": "sha256:34fc14210ede6b73"
+    },
+    "ios_buyout_value_never_locked_body": {
+      "text": "即使不买断，已备份的照片也永久可看、可存回。",
+      "reviewedSource": "sha256:a9e58bb64d863086"
+    },
+    "ios_buyout_value_never_locked_title": {
+      "text": "永不锁死数据",
+      "reviewedSource": "sha256:12364d117b84f465"
+    },
+    "ios_buyout_value_one_time_body": {
+      "text": "无自动续费、无隐形月费。",
+      "reviewedSource": "sha256:cc99b1c93f652544"
+    },
+    "ios_buyout_value_one_time_title": {
+      "text": "一次买断，省掉云盘月租",
+      "reviewedSource": "sha256:02ae8503828e65a9"
+    },
+    "ios_cleanup_batch_progress": {
+      "text": "第 {arg1} / {arg2} 批",
+      "reviewedSource": "sha256:a667a193c105c151"
+    },
+    "ios_cleanup_cancel_button": {
+      "text": "取消",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "ios_cleanup_cancelled_toast": {
+      "text": "已取消，未删除照片",
+      "reviewedSource": "sha256:1c1cabd1ae76d0bb"
+    },
+    "ios_cleanup_close_button": {
+      "text": "关闭",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "ios_cleanup_confirm_action": {
+      "text": "释放 {arg1}",
+      "reviewedSource": "sha256:3af973699efb7339"
+    },
+    "ios_cleanup_deleting_status": {
+      "text": "正在移入「最近删除」…",
+      "reviewedSource": "sha256:530bd40ee590b70b"
+    },
+    "ios_cleanup_done_button": {
+      "text": "完成",
+      "reviewedSource": "sha256:301ddb7834bdc484"
+    },
+    "ios_cleanup_empty_filtered_hint": {
+      "text": "已保留 {arg1} 张较新或收藏照片，可切换下方范围。",
+      "reviewedSource": "sha256:fef831d69fe21ad1"
+    },
+    "ios_cleanup_empty_hint": {
+      "text": "当前范围内没有可释放的已备份照片。",
+      "reviewedSource": "sha256:0f332c4b14e3b4fc"
+    },
+    "ios_cleanup_empty_title": {
+      "text": "暂无可释放照片",
+      "reviewedSource": "sha256:958060fc0d2e79ab"
+    },
+    "ios_cleanup_entry_estimate": {
+      "text": "约可释放 {arg1}",
+      "reviewedSource": "sha256:a5c6bf5d379d3d51"
+    },
+    "ios_cleanup_entry_inline_action": {
+      "text": "释放空间",
+      "reviewedSource": "sha256:a1dcb69cf80f940d"
+    },
+    "ios_cleanup_entry_title": {
+      "text": "释放手机空间",
+      "reviewedSource": "sha256:7a753dab9718eb96"
+    },
+    "ios_cleanup_error_library_unavailable": {
+      "text": "电脑照片库暂不可用，请检查电脑磁盘后重试。",
+      "reviewedSource": "sha256:583c4a26e3d7b6e4"
+    },
+    "ios_cleanup_error_not_paired": {
+      "text": "已与电脑断开配对，请重新配对后再试。",
+      "reviewedSource": "sha256:70dcb0881274fd5d"
+    },
+    "ios_cleanup_error_nothing_verified": {
+      "text": "{arg1} 张照片均未在电脑确认，未删除任何照片。",
+      "reviewedSource": "sha256:37bf4daa64293ad1"
+    },
+    "ios_cleanup_error_partial_title": {
+      "text": "释放中断",
+      "reviewedSource": "sha256:6c18915b785bac0a"
+    },
+    "ios_cleanup_error_role_forbidden": {
+      "text": "当前设备无权执行释放空间。",
+      "reviewedSource": "sha256:9ead743a029e98df"
+    },
+    "ios_cleanup_error_timeout_or_connection": {
+      "text": "与电脑连接中断，未删除任何照片。",
+      "reviewedSource": "sha256:925c6419dc5f8a45"
+    },
+    "ios_cleanup_error_title": {
+      "text": "未能完成释放，未删除照片",
+      "reviewedSource": "sha256:f9e49b6cced35acb"
+    },
+    "ios_cleanup_error_upgrade": {
+      "text": "请先升级电脑端 P-Pass 再使用此功能。",
+      "reviewedSource": "sha256:8e161af3504e0d10"
+    },
+    "ios_cleanup_excluded_live_incomplete": {
+      "text": "已保留 {arg1} 张尚未传完的实况照片。",
+      "reviewedSource": "sha256:c6e92185a4dec836"
+    },
+    "ios_cleanup_folder_album_readonly": {
+      "text": "文件夹里的照片不参与手机释放空间。",
+      "reviewedSource": "sha256:b5abf30819caec83"
+    },
+    "ios_cleanup_folder_readonly_hint": {
+      "text": "已授权文件夹（{arg1} 个，已备份 {arg2} 张）不参与手机清理。",
+      "reviewedSource": "sha256:a4721d681cdc3496"
+    },
+    "ios_cleanup_footnote_summary": {
+      "text": "移入「最近删除」保留 30 天，清空后立即腾空间。开启 iCloud 照片时会同步从 iCloud 移除。",
+      "reviewedSource": "sha256:0585153e9f64c4fb"
+    },
+    "ios_cleanup_grid_deselect_all": {
+      "text": "全不选",
+      "reviewedSource": "sha256:69a6eeea239e62b9"
+    },
+    "ios_cleanup_grid_select_all": {
+      "text": "全选",
+      "reviewedSource": "sha256:40dcf96f2cdbb5e3"
+    },
+    "ios_cleanup_grid_selected_header": {
+      "text": "已选 {arg1} / {arg2} 张 · 约 {arg3}",
+      "reviewedSource": "sha256:fe6ed0093f196786"
+    },
+    "ios_cleanup_hero_subtitle": {
+      "text": "共 {arg1} 张已备份，移入系统「最近删除」",
+      "reviewedSource": "sha256:fc4e392ccd90bbab"
+    },
+    "ios_cleanup_icloud_confirm_body": {
+      "text": "移入「最近删除」后会同步从 iCloud 移除，电脑原图完好。若只想省本机空间，可在系统设置里开启「优化 iPhone 储存空间」。",
+      "reviewedSource": "sha256:775c64191dcb3ae6"
+    },
+    "ios_cleanup_icloud_confirm_continue": {
+      "text": "继续释放",
+      "reviewedSource": "sha256:e33f2c547366de3c"
+    },
+    "ios_cleanup_icloud_confirm_title": {
+      "text": "包含 {arg1} 张 iCloud 照片",
+      "reviewedSource": "sha256:a6c8fa4dc7d08d56"
+    },
+    "ios_cleanup_nav_title": {
+      "text": "释放手机空间",
+      "reviewedSource": "sha256:6dd34f5e7941b0e9"
+    },
+    "ios_cleanup_none_selected_hint": {
+      "text": "在下方清单中勾选要释放的照片。",
+      "reviewedSource": "sha256:97deb7ce26f0b08d"
+    },
+    "ios_cleanup_none_selected_title": {
+      "text": "未勾选照片",
+      "reviewedSource": "sha256:c32474fa024a69c9"
+    },
+    "ios_cleanup_offline_hint": {
+      "text": "连接电脑后可释放空间",
+      "reviewedSource": "sha256:10fc10fbc1dc0954"
+    },
+    "ios_cleanup_open_settings": {
+      "text": "打开设置",
+      "reviewedSource": "sha256:b51a2925178c68ef"
+    },
+    "ios_cleanup_partial_confirm_body": {
+      "text": "有 {arg1} 张未在电脑确认，已自动保留。是否继续释放其余 {arg2} 张（{arg3}）？",
+      "reviewedSource": "sha256:b959afaa6faba67d"
+    },
+    "ios_cleanup_partial_confirm_title": {
+      "text": "部分照片未找到原图",
+      "reviewedSource": "sha256:58d91f6176360ee0"
+    },
+    "ios_cleanup_partial_continue": {
+      "text": "继续释放",
+      "reviewedSource": "sha256:e33f2c547366de3c"
+    },
+    "ios_cleanup_partial_error_completed": {
+      "text": "此前已有 {arg1} 张（{arg2}）移入「最近删除」。",
+      "reviewedSource": "sha256:0d2c3dedaa8934dd"
+    },
+    "ios_cleanup_pending_capability_hint": {
+      "text": "正在连接电脑，轻点重试",
+      "reviewedSource": "sha256:7ae46dabbde18ea5"
+    },
+    "ios_cleanup_photo_access_body": {
+      "text": "允许访问照片后，才能检查哪些已备份的照片可移入「最近删除」。",
+      "reviewedSource": "sha256:2772c9c27ea550c8"
+    },
+    "ios_cleanup_photo_access_title": {
+      "text": "需要照片访问权限",
+      "reviewedSource": "sha256:f0f156d9a6b400ab"
+    },
+    "ios_cleanup_protect_favorites_toggle": {
+      "text": "保护个人收藏",
+      "reviewedSource": "sha256:b4006bc11eaf33f4"
+    },
+    "ios_cleanup_result_partial_cancelled_summary": {
+      "text": "已释放 {arg1}，照片已移入「最近删除」，其余保留在原位。",
+      "reviewedSource": "sha256:50af35fd3189f797"
+    },
+    "ios_cleanup_result_partial_cancelled_title": {
+      "text": "已释放 {arg1} 张，其余已取消",
+      "reviewedSource": "sha256:e7cf1f45c20d2895"
+    },
+    "ios_cleanup_result_skipped_note": {
+      "text": "另有 {arg1} 张未移入，已保留在相册。",
+      "reviewedSource": "sha256:b5de6e6bf13c8357"
+    },
+    "ios_cleanup_result_summary": {
+      "text": "{arg1} 张照片已移入「最近删除」，电脑原图完好。",
+      "reviewedSource": "sha256:62202a62f5c4a1c0"
+    },
+    "ios_cleanup_result_title": {
+      "text": "已释放 {arg1}",
+      "reviewedSource": "sha256:44bdd6e8e2457e2c"
+    },
+    "ios_cleanup_result_version_changed_note": {
+      "text": "另有 {arg1} 张在本机被编辑过，已保留。",
+      "reviewedSource": "sha256:077a0855ee02eab4"
+    },
+    "ios_cleanup_retry_button": {
+      "text": "重试",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "ios_cleanup_review_list_entry": {
+      "text": "查看将释放的 {arg1} 张照片",
+      "reviewedSource": "sha256:567d872adf407a88"
+    },
+    "ios_cleanup_review_list_entry_partial": {
+      "text": "查看将释放的 {arg1} / {arg2} 张照片",
+      "reviewedSource": "sha256:a6941bc6780d2a03"
+    },
+    "ios_cleanup_review_list_title": {
+      "text": "将释放的照片",
+      "reviewedSource": "sha256:a7b36a5fbe7a9c32"
+    },
+    "ios_cleanup_scanning": {
+      "text": "正在检查可释放的照片…",
+      "reviewedSource": "sha256:3a42bce7598d591a"
+    },
+    "ios_cleanup_upgrade_desktop_hint": {
+      "text": "升级电脑端 P-Pass 后可用",
+      "reviewedSource": "sha256:6defb86699f59512"
+    },
+    "ios_cleanup_verifying_status": {
+      "text": "正在核对电脑原图…",
+      "reviewedSource": "sha256:2e847094a9ef66d6"
+    },
+    "ios_cleanup_window_30d": {
+      "text": "30天前",
+      "reviewedSource": "sha256:63269df0333db3e0"
+    },
+    "ios_cleanup_window_7d": {
+      "text": "7天前",
+      "reviewedSource": "sha256:63b9e9245ca6ecfa"
+    },
+    "ios_cleanup_window_90d": {
+      "text": "90天前",
+      "reviewedSource": "sha256:c34571bfdf7b0160"
+    },
+    "ios_cleanup_window_all": {
+      "text": "全部",
+      "reviewedSource": "sha256:5ad98545f9747dbc"
+    },
+    "ios_cleanup_window_label": {
+      "text": "释放范围",
+      "reviewedSource": "sha256:c1cc764da6831e32"
+    },
+    "ios_live_photo_badge": {
+      "text": "LIVE",
+      "reviewedSource": "sha256:33d155826e200554"
+    },
+    "ios_live_photo_play": {
+      "text": "LIVE · 播放实况",
+      "reviewedSource": "sha256:1adfa739955400d0"
+    },
+    "ios_live_photo_stop": {
+      "text": "LIVE · 停止实况",
+      "reviewedSource": "sha256:ccae8698c28d197b"
+    },
+    "ios_live_photo_unavailable": {
+      "text": "暂无法播放实况片段，仍可查看静图。",
+      "reviewedSource": "sha256:271b900de25c956b"
+    },
+    "ios_video_mute": {
+      "text": "静音",
+      "reviewedSource": "sha256:8d8633d06d9a2a47"
+    },
+    "ios_video_share_original": {
+      "text": "分享原片",
+      "reviewedSource": "sha256:24b74181f743bb72"
+    },
+    "ios_video_stream_interrupted": {
+      "text": "视频播放连接中断，请重连电脑或重试。",
+      "reviewedSource": "sha256:62f084f212185f39"
+    },
+    "ios_video_unmute": {
+      "text": "取消静音",
+      "reviewedSource": "sha256:bc22fd42b22106f1"
+    },
+    "ios_video_unsupported_codec": {
+      "text": "当前设备不支持直接播放该视频格式，可分享或保存原文件后用其他播放器打开。",
+      "reviewedSource": "sha256:23d0db565e153d5d"
+    },
+    "ios_viewer_detail_archived_at": {
+      "text": "入库时间",
+      "reviewedSource": "sha256:79586c94f25ec0c3"
+    },
+    "ios_viewer_detail_archived_at_on_computer": {
+      "text": "以电脑端为准",
+      "reviewedSource": "sha256:6bd661704511a200"
+    },
+    "ios_viewer_detail_backup_computer_only": {
+      "text": "已备份 · 仅存电脑端",
+      "reviewedSource": "sha256:3444013a2c367df8"
+    },
+    "ios_viewer_detail_backup_folder_readonly": {
+      "text": "已备份 · 文件夹原图（不支持在此清理）",
+      "reviewedSource": "sha256:968778242d9e154e"
+    },
+    "ios_viewer_detail_backup_kept_on_phone": {
+      "text": "已备份 · 保留在手机相册",
+      "reviewedSource": "sha256:8699e2c879dd4467"
+    },
+    "ios_viewer_detail_backup_removable": {
+      "text": "已备份 · 可从手机移除",
+      "reviewedSource": "sha256:e4fda8e0fd419403"
+    },
+    "ios_viewer_detail_backup_status": {
+      "text": "备份状态",
+      "reviewedSource": "sha256:beefa413f422370f"
+    },
+    "ios_viewer_detail_dimensions": {
+      "text": "分辨率",
+      "reviewedSource": "sha256:4b08feae5a0459c9"
+    },
+    "ios_viewer_detail_duration": {
+      "text": "视频时长",
+      "reviewedSource": "sha256:0e7ccfa117037a1d"
+    },
+    "ios_viewer_detail_filename": {
+      "text": "文件名",
+      "reviewedSource": "sha256:303043fe605148bc"
+    },
+    "ios_viewer_detail_format": {
+      "text": "格式",
+      "reviewedSource": "sha256:d9ccf71a6f5cadec"
+    },
+    "ios_viewer_detail_format_live_photo": {
+      "text": "实况照片",
+      "reviewedSource": "sha256:cce17f1d850c28ec"
+    },
+    "ios_viewer_detail_format_photo": {
+      "text": "照片",
+      "reviewedSource": "sha256:7733c252f913efb2"
+    },
+    "ios_viewer_detail_format_video": {
+      "text": "视频",
+      "reviewedSource": "sha256:9ccb3b6dfae21854"
+    },
+    "ios_viewer_detail_size": {
+      "text": "文件大小",
+      "reviewedSource": "sha256:0b55ca2869795240"
+    },
+    "ios_viewer_detail_source": {
+      "text": "来源设备",
+      "reviewedSource": "sha256:b4cba12c3214a98f"
+    },
+    "ios_viewer_detail_storage": {
+      "text": "存储位置",
+      "reviewedSource": "sha256:03cef9bca30dc4c7"
+    },
+    "ios_viewer_detail_storage_computer_and_folder": {
+      "text": "电脑与手机文件夹",
+      "reviewedSource": "sha256:b898e0b72cac6ce5"
+    },
+    "ios_viewer_detail_storage_computer_and_phone": {
+      "text": "电脑与手机相册",
+      "reviewedSource": "sha256:06a33143b693e01d"
+    },
+    "ios_viewer_detail_storage_computer_cached": {
+      "text": "仅电脑端（已加载原图）",
+      "reviewedSource": "sha256:4b8ac95f0589d7f4"
+    },
+    "ios_viewer_detail_storage_computer_only": {
+      "text": "仅电脑端",
+      "reviewedSource": "sha256:f6df393e7890101f"
+    },
+    "ios_viewer_detail_taken_at": {
+      "text": "拍摄时间",
+      "reviewedSource": "sha256:bf7b04d5e57deade"
+    },
+    "ios_viewer_detail_title": {
+      "text": "照片详情",
+      "reviewedSource": "sha256:1749c2d5de160c50"
+    },
+    "ios_viewer_detail_unknown": {
+      "text": "未知",
+      "reviewedSource": "sha256:f747c0587ebe3a12"
+    },
+    "ios_viewer_dock_info": {
+      "text": "详情",
+      "reviewedSource": "sha256:a0b990e0d5f96660"
+    },
+    "ios_viewer_dock_loading_original_pct": {
+      "text": "原图 {arg1}%",
+      "reviewedSource": "sha256:5a4fc348e38c3903"
+    },
+    "ios_viewer_dock_original_plain": {
+      "text": "原图",
+      "reviewedSource": "sha256:1c14c3067567f60c"
+    },
+    "ios_viewer_dock_original_size": {
+      "text": "原图 · {arg1}",
+      "reviewedSource": "sha256:e6ba49819da02540"
+    },
+    "ios_viewer_dock_remove": {
+      "text": "移除本机",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "ios_viewer_meta_computer_only_plain": {
+      "text": "仅电脑端",
+      "reviewedSource": "sha256:f6df393e7890101f"
+    },
+    "ios_viewer_meta_computer_only_size": {
+      "text": "仅电脑端 · 原图 {arg1}",
+      "reviewedSource": "sha256:857522e8376dbc9d"
+    },
+    "ios_viewer_meta_on_folder": {
+      "text": "已备份 · 手机文件夹 {arg1}",
+      "reviewedSource": "sha256:ab829dedd46cacdf"
+    },
+    "ios_viewer_meta_on_folder_plain": {
+      "text": "已备份 · 手机文件夹",
+      "reviewedSource": "sha256:371c20ac08dde724"
+    },
+    "ios_viewer_meta_on_phone": {
+      "text": "已备份 · 占手机 {arg1}",
+      "reviewedSource": "sha256:d14a963ef3d521a8"
+    },
+    "ios_viewer_meta_on_phone_plain": {
+      "text": "已备份 · 手机有副本",
+      "reviewedSource": "sha256:5876e21947dc4a9f"
+    },
+    "ios_viewer_original_loaded_toast": {
+      "text": "已加载原图",
+      "reviewedSource": "sha256:cde0a91a1b986355"
+    },
+    "language_de": {
+      "text": "Deutsch",
+      "reviewedSource": "sha256:f35ef3a8d57ebb70"
+    },
+    "language_ja": {
+      "text": "日本語",
+      "reviewedSource": "sha256:3cc48c48e94517d8"
+    },
+    "more_label": {
+      "text": "更多",
+      "reviewedSource": "sha256:e6cf3b4c7bd707c3"
+    },
+    "notice_title": {
+      "text": "没能完成",
+      "reviewedSource": "sha256:b5a48c76e684264c"
+    },
+    "notif_background_refresh_off_body": {
+      "text": "现在只有打开 P-Pass 时才会备份。可在「设置 › 通用 › 后台 App 刷新」重新打开。",
+      "reviewedSource": "sha256:fae40899ef36e2ba"
+    },
+    "notif_background_refresh_off_title": {
+      "text": "「后台 App 刷新」已关闭",
+      "reviewedSource": "sha256:aa72da6f78973921"
+    },
+    "notif_background_refresh_restricted_body": {
+      "text": "这台 iPhone 限制了 P-Pass 的后台刷新（可能是屏幕使用时间或设备管理），现在只有打开 P-Pass 时才会备份。",
+      "reviewedSource": "sha256:027080c3ca5ed5d7"
+    },
+    "notif_media_none_body": {
+      "text": "照片权限已关闭，自动备份已停止。可随时在「设置 › 隐私与安全性 › 照片 › P-Pass」改为「完全访问」。",
+      "reviewedSource": "sha256:6d7be2eb61a62f95"
+    },
+    "notif_media_partial_body": {
+      "text": "照片权限已改为部分照片，自动备份暂时无法继续。可随时在「设置 › 隐私与安全性 › 照片 › P-Pass」改为「完全访问」。",
+      "reviewedSource": "sha256:ff9b872f5a31cd42"
+    },
+    "ok_got_it": {
+      "text": "好",
+      "reviewedSource": "sha256:3528afc70ed6c1b4"
+    },
+    "photos_guide_background": {
+      "text": "App 在后台也能备份",
+      "reviewedSource": "sha256:4fd4229340ea8391"
+    },
+    "photos_offline_cache_notice": {
+      "text": "电脑暂未连接 · 正在查看本地缓存图库",
+      "reviewedSource": "sha256:54dd56067d3e7333"
+    },
+    "picked_interrupted": {
+      "text": "上次挑的 {arg1} 张有 {arg2} 张没传完，请重新挑选。",
+      "reviewedSource": "sha256:6bb65d47fb3c8438"
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "将这 {arg1} 张移入「最近删除」保留 30 天（腾出 {arg2}），电脑原图保留。若开启 iCloud 照片将同步移除。",
+      "reviewedSource": "sha256:0032e1d9e09a063b"
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "所选共 {arg1} 张，其中 {arg2} 张仍在手机且已核验可移除（腾出 {arg3}），仅移入「最近删除」，电脑原图保留。若开启 iCloud 照片将同步移除。",
+      "reviewedSource": "sha256:f09bafbfd1273094"
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "将移入「最近删除」保留 30 天（腾出 {arg1}），电脑原图保留。若开启 iCloud 照片将同步移除。",
+      "reviewedSource": "sha256:afd42049aea0c368"
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "将移入「最近删除」保留 30 天，电脑原图保留。若开启 iCloud 照片将同步移除。",
+      "reviewedSource": "sha256:b58b4bf4f9f50364"
+    },
+    "review_prompt_banner_action": {
+      "text": "去评价",
+      "reviewedSource": "sha256:5b5c531a00346660"
+    },
+    "review_prompt_banner_body": {
+      "text": "已备份 {arg1} 张照片，如果帮上了忙，欢迎在 App Store 留个评价。",
+      "reviewedSource": "sha256:0272fb27851de5ef"
+    },
+    "review_prompt_banner_close": {
+      "text": "关闭评分提示",
+      "reviewedSource": "sha256:db31f166c854696c"
+    },
+    "rule_notify_denied_hint": {
+      "text": "通知已在系统设置中关闭。点开关前往设置。",
+      "reviewedSource": "sha256:504cf78635649c8a"
+    },
+    "scan_camera_unavailable": {
+      "text": "无法使用相机。请输入配对码连接。",
+      "reviewedSource": "sha256:2b8ce2bf5d6bbf7b"
+    },
+    "scan_local_network_note": {
+      "text": "扫码后 iPhone 会请求「本地网络」权限。允许后，同一 Wi‑Fi 下直接传到电脑，速度更快。",
+      "reviewedSource": "sha256:9d898805f0ae776b"
+    },
+    "setting_cache_clear": {
+      "text": "清理缓存",
+      "reviewedSource": "sha256:fd29ac873ce246db"
+    },
+    "setting_cache_cleared": {
+      "text": "缓存已清理",
+      "reviewedSource": "sha256:b51bf95132ab4322"
+    },
+    "setting_rate_app": {
+      "text": "在 App Store 评价",
+      "reviewedSource": "sha256:abc78dfd39b51854"
+    },
+    "state_fetching_icloud": {
+      "text": "正在从 iCloud 获取原图 {arg1}% · 第 {arg2} / {arg3} 张",
+      "reviewedSource": "sha256:badc1f1029d3303f"
+    },
+    "state_waiting_execution_blocked": {
+      "text": "离开 P-Pass 后系统暂停了备份，回到 P-Pass 后继续。",
+      "reviewedSource": "sha256:414b34fc15aa3406"
+    },
+    "state_waiting_local_storage_full": {
+      "text": "手机存储空间不足。腾出空间后继续备份。",
+      "reviewedSource": "sha256:536b2099c55b005e"
+    },
+    "state_waiting_original_unavailable": {
+      "text": "部分原图在 iCloud，联网后下载并备份。",
+      "reviewedSource": "sha256:96d2c78ba6385ec8"
+    },
+    "state_waiting_source_unavailable": {
+      "text": "有备份来源暂时访问不了，恢复访问后继续备份。",
+      "reviewedSource": "sha256:8963caea1caa4625"
+    }
+  }
+}

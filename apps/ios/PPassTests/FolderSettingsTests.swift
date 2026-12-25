@@ -97,7 +97,7 @@ final class FolderSettingsTests: XCTestCase {
             let bundle = try XCTUnwrap(Bundle(path: path))
             let template = bundle.localizedString(forKey: "folder_sources_remove_confirm_title", value: "\u{1}", table: "IOS")
             XCTAssertNotEqual(template, "\u{1}", "\(lang) 缺移除确认标题")
-            XCTAssertTrue(template.contains("%@"), "\(lang) 标题要带文件夹名占位符")
+            XCTAssertTrue(template.contains("%@") || template.contains("%1$@"), "\(lang) 标题要带文件夹名占位符")
             let rendered = String(format: template, "Blackmagic Cam")
             XCTAssertTrue(rendered.contains("Blackmagic Cam"), "\(lang) 标题没插入文件夹名：\(rendered)")
         }

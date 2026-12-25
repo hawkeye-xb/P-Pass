@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "bucket": "protocol",
+  "locale": "zh-Hans",
+  "messages": {
+    "diag.online_direct": {
+      "text": "已直连",
+      "reviewedSource": "sha256:db9965025c43e4b5"
+    },
+    "diag.pairing": {
+      "text": "等待在电脑上确认…",
+      "reviewedSource": "sha256:5693c947dd5adda6"
+    },
+    "err.backup_failed": {
+      "text": "部分照片备份未完成，会自动重试。",
+      "reviewedSource": "sha256:d025396179661986"
+    },
+    "err.disk_full": {
+      "text": "电脑的磁盘已满，备份已暂停。",
+      "reviewedSource": "sha256:a42cfee40097339f"
+    },
+    "err.not_authorized": {
+      "text": "这台设备没有访问权限。",
+      "reviewedSource": "sha256:bb0c32e4f0449d18"
+    },
+    "err.not_paired": {
+      "text": "这台设备还没有和电脑配对。",
+      "reviewedSource": "sha256:f2d29c558e356644"
+    },
+    "err.unsupported": {
+      "text": "P-Pass 版本不兼容。请更新到最新版本。",
+      "reviewedSource": "sha256:de08925802a480e8"
+    }
+  }
+}
