@@ -232,6 +232,7 @@ struct HeroCard: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(PPFont.iconBadge)
                     .foregroundStyle(PPColor.safe)
+                    .accessibilityHidden(true)
                 Text(L.s("hero_continued_backup_granted_hint"))
                     .font(PPFont.footnote)
                     .foregroundStyle(PPColor.safe)

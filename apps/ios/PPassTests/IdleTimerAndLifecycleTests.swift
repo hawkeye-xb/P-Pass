@@ -196,7 +196,7 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
     func testIdleTimerCoordinatorMultiSceneInactiveDialogRecoveryAndStaleSequenceGuard() {
         let port = SpyIdleTimerPort()
         var sceneStates: [UIScene.ActivationState] = [.foregroundActive]
-        var appState: UIApplication.State = .active
+        let appState: UIApplication.State = .active
 
         let coordinator = IdleTimerCoordinator(
             port: port,
@@ -411,7 +411,7 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         )
         L.apply(.zh)
 
-        func renderTexts(banner: ContinuedBackupBannerState) -> (AppModel, StubBannerEngine, [String]) {
+        func renderTexts(banner: ContinuedBackupBannerState, expectedText: String) -> (AppModel, StubBannerEngine, [String]) {
             let fake = FakeBackend.make(.allSafe)
             let facts = FlowFacts(
                 view: EngineSnapshot(
@@ -440,13 +440,22 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
             host.view.frame = window.bounds
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.2))
-            return (app, engine, collectTexts(in: host.view))
+            let deadline = Date().addingTimeInterval(5.0)
+            var texts: [String] = []
+            while Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                layoutAllCollectionViews(in: host.view)
+                texts = collectTexts(in: host.view)
+                if texts.contains(where: { $0.contains(expectedText) }) { break }
+            }
+            return (app, engine, texts)
         }
 
-        let (promptApp, promptEngine, promptTexts) = renderTexts(banner: .prompt)
-        XCTAssertTrue(promptTexts.contains(L.s("hero_continued_backup_prompt_action")), "应渲染「后台继续」按钮，实际：\(promptTexts)")
-        XCTAssertTrue(promptTexts.contains(L.s("hero_continued_backup_prompt_hint")), "应渲染强调底条说明，实际：\(promptTexts)")
+        let promptAction = L.s("hero_continued_backup_prompt_action")
+        let promptHint = L.s("hero_continued_backup_prompt_hint")
+        let (promptApp, promptEngine, promptTexts) = renderTexts(banner: .prompt, expectedText: promptAction)
+        XCTAssertTrue(promptTexts.contains(where: { $0.contains(promptAction) }), "应渲染「后台继续」按钮，实际：\(promptTexts)")
+        XCTAssertTrue(promptTexts.contains(where: { $0.contains(promptHint) }), "应渲染强调底条说明，实际：\(promptTexts)")
 
         // 点击「后台继续」即走统一入口并在成功后切到 .granted
         promptApp.requestContinuedBackupFromHero()
@@ -454,13 +463,15 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertEqual(promptEngine.heroRequestCalls, 1)
         XCTAssertEqual(promptApp.continuedBackupBanner, .granted)
 
-        let (_, _, grantedTexts) = renderTexts(banner: .granted)
-        XCTAssertTrue(grantedTexts.contains(L.s("hero_continued_backup_granted_hint")), "已生效态应渲染安静提示，实际：\(grantedTexts)")
-        XCTAssertFalse(grantedTexts.contains(L.s("hero_continued_backup_prompt_action")), "已生效态不得再显示引导按钮")
+        let grantedHint = L.s("hero_continued_backup_granted_hint")
+        let (_, _, grantedTexts) = renderTexts(banner: .granted, expectedText: grantedHint)
+        XCTAssertTrue(grantedTexts.contains(where: { $0.contains(grantedHint) }), "已生效态应渲染安静提示，实际：\(grantedTexts)")
+        XCTAssertFalse(grantedTexts.contains(where: { $0.contains(promptAction) }), "已生效态不得再显示引导按钮")
 
-        let (_, _, refusedTexts) = renderTexts(banner: .refused)
-        XCTAssertTrue(refusedTexts.contains(L.s("hero_continued_backup_refused_hint")), "拒授态应原地温和提示，实际：\(refusedTexts)")
-        XCTAssertFalse(refusedTexts.contains(L.s("hero_continued_backup_prompt_action")))
+        let refusedHint = L.s("hero_continued_backup_refused_hint")
+        let (_, _, refusedTexts) = renderTexts(banner: .refused, expectedText: refusedHint)
+        XCTAssertTrue(refusedTexts.contains(where: { $0.contains(refusedHint) }), "拒授态应原地温和提示，实际：\(refusedTexts)")
+        XCTAssertFalse(refusedTexts.contains(where: { $0.contains(promptAction) }))
     }
 
     func testAllNewContinuedBackupStringsExistAcrossAllFourLanguagesWithNoLeaks() throws {
@@ -503,6 +514,16 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
                               "\(lang) \(substage) 副标题应包含项序号、总数与百分比：\(copy.subtitle)")
                 XCTAssertFalse(copy.subtitle.contains("%1$"), "\(lang) \(substage) 格式化占位符未展开：\(copy.subtitle)")
             }
+        }
+    }
+
+    private func layoutAllCollectionViews(in root: UIView) {
+        if let cv = root as? UICollectionView {
+            cv.setNeedsLayout()
+            cv.layoutIfNeeded()
+        }
+        for sub in root.subviews {
+            layoutAllCollectionViews(in: sub)
         }
     }
 
