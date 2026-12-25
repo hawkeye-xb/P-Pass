@@ -2,12 +2,16 @@ package com.hawkeyexb.ppass
 
 import android.app.Activity
 import android.app.Application
+import android.content.IntentSender
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Bundle
 import android.os.SystemClock
+import com.hawkeyexb.ppass.backup.cleanup.CleanupTrashJournalStore
+import com.hawkeyexb.ppass.backup.cleanup.FileCleanupTrashJournalStore
+import com.hawkeyexb.ppass.backup.cleanup.TrashLaunchCoordinator
 import com.hawkeyexb.ppass.backup.flow.TriggerReason
 import com.hawkeyexb.ppass.backup.flow.onFlowAppForeground
 import com.hawkeyexb.ppass.backup.flow.onFlowNetworkChanged
@@ -60,6 +64,37 @@ class PPassApplication : Application() {
         )
     }
 
+    /** #2478：进程级系统回收站启动协调器，批次身份与接收/丢弃策略与 Activity 实例彻底解耦。 */
+    internal val trashLaunchCoordinator: TrashLaunchCoordinator<IntentSender> by lazy {
+        TrashLaunchCoordinator(
+            onDrainedLateResult = { regKey, resultCode ->
+                PLog.i("PPassCleanup", "drained late trash result for $regKey resultCode=$resultCode")
+            },
+        )
+    }
+
+    /** #2478：进程级释放单槽持久日志（SUBMITTED_UNKNOWN / SYSTEM_CONFIRMED）。 */
+    internal val trashJournalStore: CleanupTrashJournalStore by lazy {
+        FileCleanupTrashJournalStore(filesDir)
+    }
+
+    /** 内存镜像当前有效 pairingId，供步骤 4 交接点零新增持久 I/O 同步终检使用。 */
+    @Volatile
+    private var livePairingIdCache: String? = null
+
+    internal fun updateLivePairingId(pairingId: String?) {
+        livePairingIdCache = pairingId?.takeIf { it.isNotBlank() }
+    }
+
+    internal fun currentLivePairingId(): String? {
+        val cached = livePairingIdCache
+        val cleared = pairingRejectionCleanup.clearedPairingId.value
+        if (cached != null && cleared != null && cached == cleared) {
+            return null
+        }
+        return cached
+    }
+
     /** One iroh Endpoint for every foreground and Flow delivery connection in this process. */
     val daemonClient = DaemonClient(
         bindLog = { PLog.i("PPassBind", it) },
@@ -99,6 +134,7 @@ class PPassApplication : Application() {
         runCatching { com.hawkeyexb.ppass.cache.AppMediaCache.initOnColdStart(this) }
             .onFailure { PLog.w("PPassCache", "four-bucket cache cold-start init failed", it) }
         resolveIdentityFirst()
+        updateLivePairingId(runCatching { PairingStore(filesDir).load()?.pairingId }.getOrNull())
         // 任何 Activity/Worker 读取前先初始化通知偏好（新装默认关、已有用户保持原值）。
         runCatching {
             NotifyOnFailurePrefs(filesDir).initIfAbsent(

@@ -13,6 +13,7 @@ import com.hawkeyexb.ppass.backup.folder.FOLDER_ID_FLAG
 import com.hawkeyexb.ppass.backup.order.Order
 import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.proto.AssetVerifyPresentReply
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR
 import com.hawkeyexb.ppass.ui.CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR
 import com.hawkeyexb.ppass.ui.PPColor
@@ -171,18 +172,28 @@ class CleanupProjectionAndExecutorTest {
     fun `inv3 l3 SafeCleanupExecutor submits subsets with fail-closed verify partial confirm and ledger commit`() = runTest {
         val h1 = hash('a')
         val h2 = hash('b')
+        val testBinding = VerifyBinding(
+            pairingId = "pair-1",
+            libraryId = "0123456789abcdef0123456789abcdef",
+            daemonInstanceId = "fedcba9876543210fedcba9876543210",
+            rootFingerprint = "aa".repeat(32),
+        )
         val c1 = CleanupCandidate(1L, 10L, "content://media/external/images/media/1", h1, 4_000L, "1:4000", 1L, 1L, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg")
         val c2 = CleanupCandidate(2L, 10L, "content://media/external/images/media/2", h2, 6_000L, "2:6000", 2L, 2L, false, CleanupOrigin.BACKUP_LEDGER, "image/jpeg")
 
-        // 1) 全量验真通过 → 能力检查 + 实盘验真 + 系统回收站 + 落账
+        // 1) 全量验真通过 → 能力检查 + 实盘验真 + 每批强绑定复核 + 系统回收站 + 探针 + 落账
         var capChecks = 0
         val committed = ArrayList<Long>()
-        val executorOk = SafeCleanupExecutor(
+        val executorOk = SafeCleanupExecutor<List<String>>(
             sdkInt = TRASH_MIN_API,
             checkCapability = { capChecks += 1 },
-            verifyBatch = { chunk -> AssetVerifyPresentReply(verified = chunk, missing = emptyList()) },
+            verifyBatch = { chunk, _ -> AssetVerifyPresentReply(verified = chunk, missing = emptyList(), binding = testBinding) },
             submit = { uris -> uris },
-            launch = { true },
+            launch = { batchLaunch ->
+                assertNull(batchLaunch.finalHandoffCheck())
+                TrashLaunchOutcome.Approved
+            },
+            probeTrashedIds = { ids -> ids.toSet() },
             release = { batch -> batch.mapTo(committed) { it.mediaId } },
         )
         val okOutcome = executorOk.submit(listOf(c1, c2)) as SafeCleanupSubmissionOutcome.Finished
@@ -193,27 +204,30 @@ class CleanupProjectionAndExecutorTest {
 
         // 2) 部分缺失 → 返回 NeedsPartialConfirmation，0 次系统回收站调用
         var trashCallsPartial = 0
-        val executorPartial = SafeCleanupExecutor(
+        val executorPartial = SafeCleanupExecutor<List<String>>(
             sdkInt = TRASH_MIN_API,
             checkCapability = {},
-            verifyBatch = { AssetVerifyPresentReply(verified = listOf(h1), missing = listOf(h2)) },
+            verifyBatch = { _, _ -> AssetVerifyPresentReply(verified = listOf(h1), missing = listOf(h2), binding = testBinding) },
             submit = { uris -> trashCallsPartial += 1; uris },
-            launch = { true },
+            launch = { TrashLaunchOutcome.Approved },
+            probeTrashedIds = { ids -> ids.toSet() },
             release = {},
         )
         val partialOutcome = executorPartial.submit(listOf(c1, c2)) as SafeCleanupSubmissionOutcome.NeedsPartialConfirmation
         assertEquals(listOf(1L), partialOutcome.verified.map { it.mediaId })
         assertEquals(1, partialOutcome.skipped)
+        assertEquals(testBinding, partialOutcome.binding)
         assertEquals("部分缺失未经二次确认前绝不可调系统回收站", 0, trashCallsPartial)
 
         // 3) 电脑离线 / 验真失败 → Fail-Closed 抛错且 0 次回收站调用
         var trashCallsFail = 0
-        val executorOffline = SafeCleanupExecutor(
+        val executorOffline = SafeCleanupExecutor<List<String>>(
             sdkInt = TRASH_MIN_API,
             checkCapability = { throw CleanupAbort(CleanupFailure.DISCONNECTED, "offline") },
-            verifyBatch = { error("must not verify when capability check failed") },
+            verifyBatch = { _, _ -> error("must not verify when capability check failed") },
             submit = { uris -> trashCallsFail += 1; uris },
-            launch = { true },
+            launch = { TrashLaunchOutcome.Approved },
+            probeTrashedIds = { ids -> ids.toSet() },
             release = {},
         )
         val offlineError = runCatching { executorOffline.submit(listOf(c1)) }.exceptionOrNull() as? CleanupAbort
@@ -222,12 +236,13 @@ class CleanupProjectionAndExecutorTest {
 
         // 4) Android API < 30 硬拒绝且 0 次验真/回收站调用
         var verifyCallsOldOs = 0
-        val executorOldOs = SafeCleanupExecutor(
+        val executorOldOs = SafeCleanupExecutor<List<String>>(
             sdkInt = 29,
             checkCapability = { verifyCallsOldOs += 1 },
-            verifyBatch = { error("must not call") },
+            verifyBatch = { _, _ -> error("must not call") },
             submit = { error("must not call") },
             launch = { error("must not call") },
+            probeTrashedIds = { error("must not call") },
             release = { error("must not call") },
         )
         val oldOsError = runCatching { executorOldOs.submit(listOf(c1)) }.exceptionOrNull()

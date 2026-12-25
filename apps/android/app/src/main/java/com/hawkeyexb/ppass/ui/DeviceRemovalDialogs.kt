@@ -1,13 +1,9 @@
 package com.hawkeyexb.ppass.ui
 
-import android.app.Activity
 import android.content.Context
 import android.content.IntentSender
 import android.os.Build
 import android.text.format.Formatter
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -72,7 +68,6 @@ internal fun rememberDeviceRemovalController(
             val service = CleanupService(
                 context = appContext,
                 client = client,
-                pairing = pairing,
                 localLibrary = AppOriginalServices.localLibrary(appContext),
                 savedStore = AppOriginalServices.savedStore(appContext),
                 sdkInt = sdkInt,
@@ -81,7 +76,7 @@ internal fun rememberDeviceRemovalController(
                 sdkInt = sdkInt,
                 scope = scope,
                 loadPool = service::loadPool,
-                executorFactory = { launch -> service.createExecutor(launch = launch) },
+                executorFactory = { service.createExecutor() },
             )
         }
     }
@@ -101,19 +96,6 @@ internal fun rememberDeviceRemovalController(
             observer.close()
             controller.cancelWork()
         }
-    }
-
-    val pendingLaunch by controller.pendingLaunch.collectAsState()
-    val trashLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult(),
-    ) { result ->
-        controller.onTrashResult(result.resultCode == Activity.RESULT_OK)
-    }
-    LaunchedEffect(pendingLaunch) {
-        val next = pendingLaunch ?: return@LaunchedEffect
-        runCatching {
-            trashLauncher.launch(IntentSenderRequest.Builder(next.sender).build())
-        }.onFailure { controller.onTrashLaunchFailed(it) }
     }
 
     val event by controller.event.collectAsState()

@@ -1,4 +1,4 @@
-// #1732 / M3 PR-3：释放空间业务编排（能协商 → 候选筛选 → 全量验真 → 系统回收站逐批落账）。
+// #1732 / #2478：释放空间业务编排（bound.v1 能力协商 → 实时配对强绑定逐批复核 → 宿主级独立注册键 → 5 步落账）。
 package com.hawkeyexb.ppass.backup.cleanup
 
 import android.annotation.SuppressLint
@@ -7,24 +7,30 @@ import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
+import com.hawkeyexb.ppass.PPassApplication
 import com.hawkeyexb.ppass.backup.BackupScopeStore
 import com.hawkeyexb.ppass.backup.LocalGalleryHit
 import com.hawkeyexb.ppass.backup.LocalGallerySource
 import com.hawkeyexb.ppass.backup.LocalLibraryPort
+import com.hawkeyexb.ppass.backup.MediaAccess
 import com.hawkeyexb.ppass.backup.ReleasedLocalAsset
 import com.hawkeyexb.ppass.backup.SavedGalleryEntry
 import com.hawkeyexb.ppass.backup.SavedToGalleryStore
 import com.hawkeyexb.ppass.backup.UnbindReleasedResult
+import com.hawkeyexb.ppass.backup.currentMediaAccess
 import com.hawkeyexb.ppass.backup.flow.liveFlowRuntime
 import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.backup.order.OrderStore
-import com.hawkeyexb.ppass.proto.ASSET_VERIFY_PRESENT_V1
+import com.hawkeyexb.ppass.proto.ASSET_VERIFY_PRESENT_BOUND_V1
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.Reason
+import com.hawkeyexb.ppass.proto.VERIFY_PRESENT_BATCH_MAX
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import com.hawkeyexb.ppass.transport.DaemonClient
 import com.hawkeyexb.ppass.transport.DaemonUnreachableException
 import com.hawkeyexb.ppass.transport.HelloRejectedException
 import com.hawkeyexb.ppass.transport.Pairing
+import com.hawkeyexb.ppass.transport.PairingStore
 import com.hawkeyexb.ppass.transport.PeerAddrParts
 import com.hawkeyexb.ppass.transport.VerifyPresentRejectedException
 import com.hawkeyexb.ppass.transport.hello
@@ -38,56 +44,114 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationException
 
 /**
- * 一次释放会话的 Android 侧编排。所有网络调用都在调用方协程上下文里挂起；
- * 本类不持有 Android View，以便控制器/单测替换媒体源与账本。
+ * 一次释放会话的 Android 侧编排。
+ * - 不缓存构造期 `pairing` 地址：每次 `hello`、每次 `verify_present` 与每批提交前均重读实时 `PairingStore`；
+ * - 必需桌面能力已升级为 [ASSET_VERIFY_PRESENT_BOUND_V1]；
+ * - 回收站拉起全程委托进程级 [TrashLaunchCoordinator] 与 `MainActivity` 宿主级独立注册键。
  */
 internal class CleanupService(
     context: Context,
     private val client: DaemonClient,
-    private val pairing: Pairing,
     private val localLibrary: LocalLibraryPort,
     private val savedStore: SavedToGalleryStore,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
+    private val currentPairing: () -> Pairing? = {
+        PairingStore(context.applicationContext.filesDir).load()
+    },
+    private val livePairingIdProvider: (() -> String?)? = null,
     private val orderStoreProvider: () -> OrderStore? = { liveFlowRuntime()?.store },
     private val scopeProvider: () -> Set<Long>? = {
         BackupScopeStore(context).selectedBucketIds()
     },
     private val mediaSource: CleanupMediaSource = AndroidCleanupMediaSource(context, sdkInt),
+    private val trashCoordinator: TrashLaunchCoordinator<IntentSender> =
+        (context.applicationContext as? PPassApplication)?.trashLaunchCoordinator
+            ?: TrashLaunchCoordinator(),
+    private val journalStore: CleanupTrashJournalStore =
+        (context.applicationContext as? PPassApplication)?.trashJournalStore
+            ?: FileCleanupTrashJournalStore(context.applicationContext.filesDir),
+    private val hasMediaPermission: () -> Boolean = {
+        currentMediaAccess(context.applicationContext) != MediaAccess.NONE
+    },
+    private val monotonicNowMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val nowMs: () -> Long = System::currentTimeMillis,
+    private val maxEvidenceAgeMs: Long = MAX_EVIDENCE_AGE_MS,
 ) : CleanupSession {
     private val appContext = context.applicationContext
 
     @Volatile
-    private var capabilityVerified: Boolean = false
+    private var capabilityVerifiedPairingId: String? = null
 
-    private val peer: PeerAddrParts? by lazy {
-        runCatching { parsePeerAddrToken(pairing.daemonAddrToken) }.getOrNull()
+    @Volatile
+    private var lastObservedPairingId: String? = null
+
+    private data class LivePeer(
+        val pairing: Pairing,
+        val peer: PeerAddrParts,
+    )
+
+    private fun requireLivePeer(expectedPairingId: String? = null): LivePeer {
+        val live = currentPairing()
+        updateLivePairingObservation(live?.pairingId)
+        if (live == null || live.pairingId.isBlank()) {
+            throw CleanupAbort(CleanupFailure.NOT_PAIRED, "device is no longer paired")
+        }
+        if (expectedPairingId != null && live.pairingId != expectedPairingId) {
+            throw CleanupAbort(
+                CleanupFailure.NOT_PAIRED,
+                "pairing changed during cleanup (expected=$expectedPairingId, live=${live.pairingId})",
+            )
+        }
+        val peer = runCatching { parsePeerAddrToken(live.daemonAddrToken) }.getOrNull()
+            ?: throw CleanupAbort(CleanupFailure.DISCONNECTED, "pairing has no readable address")
+        return LivePeer(live, peer)
     }
 
-    private fun requirePeer(): PeerAddrParts =
-        peer ?: throw CleanupAbort(CleanupFailure.DISCONNECTED, "pairing has no readable address")
+    private fun updateLivePairingObservation(pairingId: String?) {
+        lastObservedPairingId = pairingId
+        (appContext as? PPassApplication)?.updateLivePairingId(pairingId)
+    }
 
-    /** 能力前置检查：旧版桌面缺 `asset.verify_present.v1` 时禁用提交并提示升级电脑端（方案 §1.3-1）。 */
+    /** 交接点零新增持久 I/O 的实时配对 ID 读口：优先取注入探针或进程内实时镜像。 */
+    private fun livePairingIdSync(): String? {
+        livePairingIdProvider?.let { return it() }
+        val app = appContext as? PPassApplication
+        if (app != null) {
+            return app.currentLivePairingId()
+        }
+        return lastObservedPairingId
+    }
+
+    /** 能力前置检查：旧版桌面缺 `asset.verify_present.bound.v1` 时禁用释放并提示升级电脑端。 */
     override suspend fun checkCapability() {
         requireTrashSupported(sdkInt)
+        val live = requireLivePeer(expectedPairingId = null)
         val hello = try {
-            client.hello(requirePeer())
+            client.hello(live.peer)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
             throw translate(e, "hello")
         }
-        if (ASSET_VERIFY_PRESENT_V1 !in hello.capabilities) {
+        if (ASSET_VERIFY_PRESENT_BOUND_V1 !in hello.capabilities) {
             throw CleanupAbort(
                 CleanupFailure.CAPABILITY_MISSING,
-                "desktop does not advertise $ASSET_VERIFY_PRESENT_V1",
+                "desktop does not advertise $ASSET_VERIFY_PRESENT_BOUND_V1",
             )
         }
-        capabilityVerified = true
+        val helloPairingId = hello.pairingId?.takeIf { it.isNotBlank() }
+        if (helloPairingId != null && helloPairingId != live.pairing.pairingId) {
+            throw CleanupAbort(
+                CleanupFailure.NOT_PAIRED,
+                "desktop hello pairing_id does not match current pairing",
+            )
+        }
+        capabilityVerifiedPairingId = live.pairing.pairingId
     }
 
     private suspend fun ensureCapabilityChecked() {
-        if (!capabilityVerified) {
+        val live = requireLivePeer(expectedPairingId = null)
+        if (capabilityVerifiedPairingId != live.pairing.pairingId) {
             checkCapability()
         }
     }
@@ -115,8 +179,6 @@ internal class CleanupService(
         }
 
         val savedEntries = runCatching { savedStore.allEntries() }.getOrDefault(emptyMap())
-        // 键必须是真实 BLAKE3 hash：存回项单独进入候选时，contentHash 会被原样送进
-        // asset.verify_present，写 content:// URI 会被电脑端直接拒绝。
         val validatedSaved = validatedSavedEntries(savedEntries) { hash, entry ->
             val hit = try {
                 localLibrary.resolveValidLocalOriginal(AssetMeta(hash = hash, bytes = entry.bytes))
@@ -134,7 +196,6 @@ internal class CleanupService(
         val mediaById = runCatching { mediaSource.queryByIds(ids) }.getOrDefault(emptyMap())
 
         val orderMedia = orders.mapNotNull { mediaById[it.mediaId] }.associateBy { it.mediaId }
-        // URI 索引从 entry.mediaStoreUri 构建，绝不从 validatedSaved 的键（hash）取 URI。
         val savedMediaByUri = buildSavedMediaByUri(validatedSaved, mediaById)
 
         buildCleanupLocalPool(
@@ -147,16 +208,28 @@ internal class CleanupService(
         )
     }
 
-    /** 构造供 `#2367` 与 `#2370` 共用的 L3 唯一提交执行引擎。 */
+    /** 构造供批量释放页与图库单张/多选移除共用的 L3 唯一提交执行引擎。 */
     fun createExecutor(
         submit: suspend (List<String>) -> IntentSender = { uris -> createTrashRequest(uris) },
-        launch: suspend (IntentSender) -> Boolean,
+        launch: suspend (TrashBatchLaunch<IntentSender>) -> TrashLaunchOutcome = { batchLaunch ->
+            trashCoordinator.launchAndAwait(
+                batchAttemptId = batchLaunch.batchAttemptId,
+                request = batchLaunch.request,
+                finalHandoffCheck = batchLaunch.finalHandoffCheck,
+                onBeforeLaunchAborted = batchLaunch.onBeforeLaunchAborted,
+            )
+        },
     ): SafeCleanupExecutor<IntentSender> = SafeCleanupExecutor(
         sdkInt = sdkInt,
         checkCapability = ::ensureCapabilityChecked,
-        verifyBatch = { chunk ->
+        verifyBatch = { chunk, expectedBinding ->
+            val live = requireLivePeer(expectedPairingId = expectedBinding?.pairingId)
             try {
-                client.verifyPresent(requirePeer(), chunk)
+                client.verifyPresent(
+                    peer = live.peer,
+                    hashes = chunk,
+                    expectedBinding = expectedBinding,
+                )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -165,27 +238,44 @@ internal class CleanupService(
         },
         submit = submit,
         launch = launch,
+        probeTrashedIds = { ids ->
+            withContext(Dispatchers.IO) {
+                mediaSource.queryTrashedIds(ids)
+            }
+        },
         release = { batch -> releaseWithRetry(batch) },
+        journal = journalStore,
         revalidate = { batch -> revalidateBeforeSubmit(batch) },
-        verifyBatchMax = com.hawkeyexb.ppass.proto.VERIFY_PRESENT_BATCH_MAX,
+        livePairingId = ::livePairingIdSync,
+        hasMediaPermission = hasMediaPermission,
+        verifyLocalVersionsSync = ::verifyLocalVersionsSync,
+        isAttemptActiveInProcess = trashCoordinator::isAttemptInFlight,
+        onAttemptSettled = trashCoordinator::finishSettlement,
+        nextAttemptId = trashCoordinator::nextBatchAttemptId,
+        monotonicNowMs = monotonicNowMs,
+        wallNowMs = nowMs,
+        maxEvidenceAgeMs = maxEvidenceAgeMs,
+        verifyBatchMax = VERIFY_PRESENT_BATCH_MAX,
         trashBatchMax = TRASH_BATCH_MAX,
     )
 
-    /** 全量串行验真（含提交时能力前置校验）；任一批失败抛 [CleanupAbort]，此时回收站调用次数必须为 0（INV-3）。 */
+    /** 全量串行强绑定验真（含提交时能力前置校验）；任一批失败抛 [CleanupAbort]，回收站调用为 0。 */
     override suspend fun verify(
         candidates: List<CleanupCandidate>,
         onProgress: (done: Int, total: Int) -> Unit,
-    ): VerifyOutcome = createExecutor(launch = { false }).verify(candidates, onProgress)
+    ): VerifyOutcome = createExecutor(
+        launch = { TrashLaunchOutcome.Cancelled },
+    ).verify(candidates, onProgress)
 
-    /** 逐批系统回收站 + 即时落账。 */
+    /** 逐批 5 步强绑定复核、预登记、交接终检、宿主拉起与归属落账。 */
     override suspend fun release(
         candidates: List<CleanupCandidate>,
-        submit: suspend (List<String>) -> IntentSender,
-        launch: suspend (IntentSender) -> Boolean,
+        planBinding: VerifyBinding,
         shouldContinue: () -> Boolean,
         onProgress: (index: Int, batchCount: Int, batchSize: Int, total: Int) -> Unit,
-    ): TrashRunResult = createExecutor(submit = submit, launch = launch).executeVerified(
+    ): TrashRunResult = createExecutor().executeVerified(
         candidates = candidates,
+        planBinding = planBinding,
         shouldContinue = shouldContinue,
         onProgress = onProgress,
     )
@@ -223,6 +313,17 @@ internal class CleanupService(
                 hit?.source == LocalGallerySource.SAVED_GALLERY && hit.uri == candidate.uri
             }
         }
+
+    /**
+     * 步骤 4 交接点零新增持久写 I/O 同步终检：确认写完 `SUBMITTED_UNKNOWN` 预登记后，
+     * 本批精确媒体 ID 仍保持完全相同的本机版本与字节数（封死预登记写入期间同一媒体 ID 换版窗口）。
+     */
+    private fun verifyLocalVersionsSync(batch: List<CleanupCandidate>): Boolean {
+        if (batch.isEmpty()) return false
+        val rows = runCatching { mediaSource.queryByIds(batch.map { it.mediaId }) }.getOrNull()
+            ?: return false
+        return batch.all { candidate -> isSameLocalVersion(candidate, rows[candidate.mediaId]) }
+    }
 
     private suspend fun releaseWithRetry(batch: List<CleanupCandidate>) {
         var last: Throwable? = null

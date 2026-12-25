@@ -551,10 +551,29 @@ data class BackupCommit(
 /** Control-plane batch cap for `asset.verify_present` (mirror of Rust `VERIFY_PRESENT_BATCH_MAX`). */
 const val VERIFY_PRESENT_BATCH_MAX: Int = 200
 
+/**
+ * Kotlin mirror of `proto::VerifyBinding` (#2478).
+ * Returned and verified by the desktop across every bound `asset.verify_present` call.
+ */
+@Serializable
+data class VerifyBinding(
+    @SerialName("pairing_id") val pairingId: String = "",
+    @SerialName("library_id") val libraryId: String = "",
+    @SerialName("daemon_instance_id") val daemonInstanceId: String = "",
+    @SerialName("root_fingerprint") val rootFingerprint: String = "",
+) {
+    fun isComplete(): Boolean =
+        pairingId.isNotBlank() &&
+            libraryId.isNotBlank() &&
+            daemonInstanceId.isNotBlank() &&
+            rootFingerprint.isNotBlank()
+}
+
 /** Kotlin mirror of `proto::AssetVerifyPresentRequest`; `hashes` are 64-char lowercase hex BLAKE3. */
 @Serializable
 data class AssetVerifyPresentRequest(
     val hashes: List<String> = emptyList(),
+    @SerialName("expected_binding") val expectedBinding: VerifyBinding? = null,
 )
 
 /**
@@ -566,6 +585,7 @@ data class AssetVerifyPresentRequest(
 data class AssetVerifyPresentReply(
     val verified: List<String> = emptyList(),
     val missing: List<String> = emptyList(),
+    val binding: VerifyBinding? = null,
 )
 
 // ── Diagnostics ─────────────────────────────────────
@@ -641,6 +661,9 @@ const val LIVEPHOTO_CAPABILITY = "livephoto.v1"
 
 /** Capability advertised by desktops supporting the real on-disk `asset.verify_present` check. */
 const val ASSET_VERIFY_PRESENT_V1 = "asset.verify_present.v1"
+
+/** Capability advertised by desktops supporting bound `asset.verify_present` (`VerifyBinding`, #2478). */
+const val ASSET_VERIFY_PRESENT_BOUND_V1 = "asset.verify_present.bound.v1"
 
 object Codes {
     const val NOT_AUTHORIZED = "NOT_AUTHORIZED"

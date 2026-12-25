@@ -1,8 +1,8 @@
-// #2370：图库/相册单张与多选手动「仅从手机移除」统一编排控制器（100% 复用 L2 CleanupProjection 与 L3 SafeCleanupExecutor）。
+// #2370 / #2478：图库/相册单张与多选手动「仅从手机移除」统一编排控制器（100% 复用 L2 CleanupProjection、L3 SafeCleanupExecutor 与宿主级协调器）。
 package com.hawkeyexb.ppass.backup.cleanup
 
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,6 +25,7 @@ internal data class DeviceRemovalPartialConfirm(
     val verified: List<CleanupCandidate>,
     val skipped: Int,
     val totalBytes: Long,
+    val binding: VerifyBinding,
 )
 
 internal enum class DeviceRemovalNoticeKind {
@@ -52,22 +53,17 @@ internal sealed interface DeviceRemovalEvent {
     data class Notice(val kind: DeviceRemovalNoticeKind) : DeviceRemovalEvent
 }
 
-internal data class PendingDeviceRemovalLaunch<T>(
-    val sender: T,
-    val result: CompletableDeferred<Boolean>,
-)
-
 /**
  * 图库/相册多选与单张大图「仅从手机移除」控制器（与 Compose 解耦，JVM 可直接单测）：
  * - 资格查询 100% 走 L2 [CleanupProjection]（O(1)，Android API < 30 严格返回不可移除）；
- * - 提交流程 100% 走 L3 [SafeCleanupExecutor]（实盘 `asset.verify_present` Fail-Closed → 系统 30 天回收站 → 逐批落账解绑）；
- * - 系统回收站弹窗点取消且实际移除 0 张时发出 [DeviceRemovalNoticeKind.CANCELLED] 留在原页，绝不误报成功。
+ * - 提交流程 100% 走 L3 [SafeCleanupExecutor]（`bound.v1` 强绑定逐批复核 + 宿主级独立注册键 + 5 步提交）；
+ * - 离页 [cancelWork] 与退出多选仅停止尚未提交的批次，绝不伪造取消已在途系统弹窗或落账。
  */
 internal class DeviceRemovalController<T>(
     private val sdkInt: Int,
     private val scope: CoroutineScope,
     private val loadPool: suspend () -> CleanupLocalPool,
-    private val executorFactory: (launch: suspend (T) -> Boolean) -> SafeCleanupExecutor<T>,
+    private val executorFactory: () -> SafeCleanupExecutor<T>,
     private val settlementScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
 ) {
     val isOsSupported: Boolean = sdkInt >= TRASH_MIN_API
@@ -86,9 +82,6 @@ internal class DeviceRemovalController<T>(
     private val _pendingPartial = MutableStateFlow<DeviceRemovalPartialConfirm?>(null)
     val pendingPartial: StateFlow<DeviceRemovalPartialConfirm?> = _pendingPartial.asStateFlow()
 
-    private val _pendingLaunch = MutableStateFlow<PendingDeviceRemovalLaunch<T>?>(null)
-    val pendingLaunch: StateFlow<PendingDeviceRemovalLaunch<T>?> = _pendingLaunch.asStateFlow()
-
     private val _event = MutableStateFlow<DeviceRemovalEvent?>(null)
     val event: StateFlow<DeviceRemovalEvent?> = _event.asStateFlow()
 
@@ -99,9 +92,6 @@ internal class DeviceRemovalController<T>(
 
     @Volatile
     private var stopRequested: Boolean = false
-
-    @Volatile
-    private var systemApproved: Boolean = false
 
     fun refreshPool() {
         if (!isOsSupported) {
@@ -202,12 +192,11 @@ internal class DeviceRemovalController<T>(
         val pending = _pendingConfirm.value ?: return
         _pendingConfirm.value = null
         stopRequested = false
-        systemApproved = false
         activeJob?.cancel()
         activeJob = settlementScope.launch {
             _busy.value = true
             try {
-                val executor = executorFactory { sender -> awaitSystemConfirm(sender) }
+                val executor = executorFactory()
                 when (val outcome = executor.submit(
                     candidates = pending.candidates,
                     shouldContinue = { !stopRequested },
@@ -218,6 +207,7 @@ internal class DeviceRemovalController<T>(
                             verified = outcome.verified,
                             skipped = outcome.skipped,
                             totalBytes = outcome.verified.sumOf { it.bytes },
+                            binding = outcome.binding,
                         )
                     }
                     is SafeCleanupSubmissionOutcome.Finished -> {
@@ -231,7 +221,6 @@ internal class DeviceRemovalController<T>(
             } catch (_: Throwable) {
                 _event.value = DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.FAILED)
             } finally {
-                systemApproved = false
                 _busy.value = false
             }
         }
@@ -241,14 +230,14 @@ internal class DeviceRemovalController<T>(
         val pending = _pendingPartial.value ?: return
         _pendingPartial.value = null
         stopRequested = false
-        systemApproved = false
         activeJob?.cancel()
         activeJob = settlementScope.launch {
             _busy.value = true
             try {
-                val executor = executorFactory { sender -> awaitSystemConfirm(sender) }
+                val executor = executorFactory()
                 val result = executor.executeVerified(
                     candidates = pending.verified,
+                    planBinding = pending.binding,
                     shouldContinue = { !stopRequested },
                 )
                 handleTrashRunResult(pending.isSingle, result)
@@ -259,40 +248,24 @@ internal class DeviceRemovalController<T>(
             } catch (_: Throwable) {
                 _event.value = DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.FAILED)
             } finally {
-                systemApproved = false
                 _busy.value = false
             }
         }
     }
 
-    fun onTrashResult(ok: Boolean) {
-        val pending = _pendingLaunch.value ?: return
-        if (ok) {
-            systemApproved = true
-        }
-        pending.result.complete(ok)
-    }
-
-    fun onTrashLaunchFailed(error: Throwable) {
-        _pendingLaunch.value?.result?.completeExceptionally(error)
-    }
-
-    /** 退出多选或点取消时中止尚未交给系统回收站的确认弹窗与核验任务；已交给系统或已获用户批准进入落账阶段的批次继续完成结算。 */
+    /** 退出多选或点取消时中止尚未交给系统回收站的确认弹窗与后续批次；已提交系统弹窗或正在落账的批次继续经宿主完成结算。 */
     fun cancelPendingBeforeSystemSubmit() {
         stopRequested = true
         _pendingConfirm.value = null
         _pendingPartial.value = null
-        if (_pendingLaunch.value == null && !systemApproved) {
-            activeJob?.cancel()
-        }
     }
 
+    /** 页面退出销毁 Composable：仅停止尚未发起的后续批次，绝不打断已在途的系统回收站回调收尾。 */
     fun cancelWork() {
         stopRequested = true
         refreshJob?.cancel()
         _pendingConfirm.value = null
         _pendingPartial.value = null
-        _pendingLaunch.value?.result?.complete(false)
     }
 
     /** 供 JVM 单测确定性等待当前提交协程完成。 */
@@ -306,14 +279,14 @@ internal class DeviceRemovalController<T>(
                 if (result.released.isEmpty()) {
                     _event.value = DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.NOTHING_VERIFIED)
                 } else {
-                    emitRemoved(isSingle, result.released)
+                    emitRemoved(isSingle, result.released, ledgerFailed = result.ledgerCommitFailed)
                 }
             }
             is TrashRunResult.Cancelled -> {
                 if (result.released.isEmpty()) {
                     _event.value = DeviceRemovalEvent.Notice(DeviceRemovalNoticeKind.CANCELLED)
                 } else {
-                    emitRemoved(isSingle, result.released)
+                    emitRemoved(isSingle, result.released, ledgerFailed = result.ledgerCommitFailed)
                 }
             }
             is TrashRunResult.Failed -> {
@@ -322,7 +295,7 @@ internal class DeviceRemovalController<T>(
                     emitRemoved(
                         isSingle = isSingle,
                         released = result.released,
-                        ledgerFailed = (failure == CleanupFailure.LEDGER_FAILED),
+                        ledgerFailed = result.ledgerCommitFailed || (failure == CleanupFailure.LEDGER_FAILED),
                     )
                 } else {
                     _event.value = DeviceRemovalEvent.Notice(
@@ -367,19 +340,5 @@ internal class DeviceRemovalController<T>(
         CleanupFailure.LEDGER_FAILED,
         CleanupFailure.LAUNCH_FAILED,
         -> DeviceRemovalNoticeKind.FAILED
-    }
-
-    private suspend fun awaitSystemConfirm(sender: T): Boolean {
-        val deferred = CompletableDeferred<Boolean>()
-        _pendingLaunch.value = PendingDeviceRemovalLaunch(sender, deferred)
-        return try {
-            val approved = deferred.await()
-            if (approved) {
-                systemApproved = true
-            }
-            approved
-        } finally {
-            _pendingLaunch.value = null
-        }
     }
 }

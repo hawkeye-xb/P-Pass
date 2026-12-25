@@ -65,7 +65,9 @@ import com.hawkeyexb.ppass.backup.flow.isOnUnmetered
 import com.hawkeyexb.ppass.backup.flow.requestFlowScopeBackfillAndWake
 import com.hawkeyexb.ppass.backup.flow.requestFlowWake
 import com.hawkeyexb.ppass.backup.flow.requestFlowWakeAfterRepair
+import com.hawkeyexb.ppass.backup.cleanup.ActivityResultRegistryTrashHost
 import com.hawkeyexb.ppass.backup.cleanup.CleanupFilter
+import com.hawkeyexb.ppass.backup.cleanup.TrashActivityResultHost
 import com.hawkeyexb.ppass.backup.cleanup.estimateCleanupBytes
 import com.hawkeyexb.ppass.backup.initialScopeTime
 import com.hawkeyexb.ppass.backup.initialSelection
@@ -152,6 +154,8 @@ internal fun scopeValueLabel(context: Context, sinceSec: Long?, nowMs: Long = Sy
     }
 
 class MainActivity : ComponentActivity() {
+    private var trashHost: TrashActivityResultHost<android.content.IntentSender>? = null
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguagePrefs.wrapBaseContext(newBase))
     }
@@ -159,8 +163,20 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         AppLanguagePrefs.applyOnCreate(this)
         super.onCreate(savedInstanceState)
+        val app = application as PPassApplication
+        val host = ActivityResultRegistryTrashHost(activityResultRegistry)
+        trashHost = host
+        app.trashLaunchCoordinator.attachHost(host)
         enableEdgeToEdge()
         setContent { PPTheme { IdentityGate((application as PPassApplication).identity) { PPassApp() } } }
+    }
+
+    override fun onDestroy() {
+        trashHost?.let { host ->
+            (application as? PPassApplication)?.trashLaunchCoordinator?.detachHost(host)
+        }
+        trashHost = null
+        super.onDestroy()
     }
 }
 
@@ -685,6 +701,7 @@ fun PPassApp() {
                             screen = Screen.Trouble(R.string.pair_lapsed_title, R.string.pair_save_failed)
                             return@LaunchedEffect
                         }
+                        app.updateLivePairingId(outcome.pairing.pairingId)
                         requestFlowWakeAfterRepair(context)
                         if (hasExistingLedgerFor(outcome.pairing)) {
                             settingsWriter.quiet("autoBackup", "restore after repair") {
@@ -1682,6 +1699,7 @@ private fun notifyUnpairOnce(client: DaemonClient, pairing: Pairing): suspend ()
 }
 
 internal fun clearLocalPairingLogged(context: Context, pairing: Pairing) {
+    (context.applicationContext as? PPassApplication)?.updateLivePairingId(null)
     try {
         clearLocalPairing(context, pairing)
     } catch (e: Exception) {

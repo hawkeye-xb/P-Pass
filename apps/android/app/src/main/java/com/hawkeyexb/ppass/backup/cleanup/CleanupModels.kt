@@ -62,8 +62,24 @@ internal data class CleanupCandidate(
     val isFavorite: Boolean,
     val origin: CleanupOrigin,
     val mimeType: String,
+    /** Live Photo 伴随视频哈希（非空时主图与伴随视频必须双件显式通过实盘核验）。 */
+    val companionHash: String? = null,
 ) {
     val hashKey: String get() = contentHash.trim().lowercase()
+
+    val companionHashKey: String?
+        get() = companionHash?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+    /** 允许释放前必须在电脑实盘核验中全部显式命中 `verified` 的必需哈希列表。 */
+    val requiredHashKeys: List<String>
+        get() {
+            val companion = companionHashKey
+            return if (companion == null || companion == hashKey) {
+                listOf(hashKey)
+            } else {
+                listOf(hashKey, companion)
+            }
+        }
 }
 
 internal enum class CleanupProtection { AGE, FAVORITE }

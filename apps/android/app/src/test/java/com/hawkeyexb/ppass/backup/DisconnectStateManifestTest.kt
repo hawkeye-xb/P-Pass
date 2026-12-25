@@ -130,6 +130,17 @@ class DisconnectStateManifestTest {
                 mediaStoreUri = "content://media/external/images/media/99",
                 bytes = 1234L,
             )
+            DisconnectState.CLEANUP_TRASH_JOURNAL ->
+                com.hawkeyexb.ppass.backup.cleanup.FileCleanupTrashJournalStore(filesDir).write(
+                    com.hawkeyexb.ppass.backup.cleanup.TrashJournalEntry(
+                        phase = com.hawkeyexb.ppass.backup.cleanup.TrashJournalPhase.SUBMITTED_UNKNOWN,
+                        batchAttemptId = "attempt-1",
+                        regKey = "ppass_trash_attempt-1",
+                        pairingId = "pair-1",
+                        items = emptyList(),
+                        updatedAtMs = 1L,
+                    ),
+                )
             DisconnectState.SHARE_CACHE -> fake("cache/share/video-0123456789abcdef.mp4")
             DisconnectState.UPDATE_ARTIFACTS -> fake("cache/update/k1/app.apk")
             DisconnectState.FLOW_RUNTIME,

@@ -11,8 +11,10 @@ import com.hawkeyexb.ppass.backup.cleanup.DeviceRemovalController
 import com.hawkeyexb.ppass.backup.cleanup.DeviceRemovalEvent
 import com.hawkeyexb.ppass.backup.cleanup.DeviceRemovalNoticeKind
 import com.hawkeyexb.ppass.backup.cleanup.SafeCleanupExecutor
+import com.hawkeyexb.ppass.backup.cleanup.TrashLaunchOutcome
 import com.hawkeyexb.ppass.proto.AssetMeta
 import com.hawkeyexb.ppass.proto.AssetVerifyPresentReply
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import java.util.Locale
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -35,6 +37,12 @@ class ViewerRedesignAndDeviceRemovalTest {
     private val localHash2 = "b".repeat(64)
     private val remoteHash = "c".repeat(64)
     private val folderHash = "d".repeat(64)
+    private val testBinding = VerifyBinding(
+        pairingId = "pair-1",
+        libraryId = "0123456789abcdef0123456789abcdef",
+        daemonInstanceId = "fedcba9876543210fedcba9876543210",
+        rootFingerprint = "aa".repeat(32),
+    )
 
     private fun sampleCandidate(
         mediaId: Long,
@@ -265,21 +273,26 @@ class ViewerRedesignAndDeviceRemovalTest {
         runTest {
             val releasedBatches = mutableListOf<List<CleanupCandidate>>()
             var trashLaunchedCount = 0
+            val systemResultGate = CompletableDeferred<TrashLaunchOutcome>()
 
             val controller = DeviceRemovalController<List<String>>(
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
-                        submit = { uris -> uris },
-                        launch = { sender ->
-                            trashLaunchedCount++
-                            launch(sender)
+                        verifyBatch = { hashes, _ ->
+                            AssetVerifyPresentReply(verified = hashes, missing = emptyList(), binding = testBinding)
                         },
+                        submit = { uris -> uris },
+                        launch = { batchLaunch ->
+                            assertNull(batchLaunch.finalHandoffCheck())
+                            trashLaunchedCount++
+                            systemResultGate.await()
+                        },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = { batch -> releasedBatches += batch },
                     )
                 },
@@ -296,11 +309,11 @@ class ViewerRedesignAndDeviceRemovalTest {
             assertEquals(2, confirm.skippedCount)
             assertEquals(localHash, confirm.candidates.single().contentHash)
 
-            // 确认后等待系统弹窗挂起，再模拟用户在系统回收站弹窗点击「允许」
+            // 确认后等待宿主系统弹窗挂起，再模拟用户在系统回收站弹窗点击「允许」
             controller.confirmRemoval()
             advanceUntilIdle()
-            assertNotNull("系统回收站弹窗应挂起等待确认", controller.pendingLaunch.value)
-            controller.onTrashResult(true)
+            assertEquals("系统回收站弹窗应经宿主挂起等待确认", 1, trashLaunchedCount)
+            systemResultGate.complete(TrashLaunchOutcome.Approved)
             controller.joinActiveWork()
             advanceUntilIdle()
 
@@ -329,17 +342,21 @@ class ViewerRedesignAndDeviceRemovalTest {
     fun inv3_system_trash_cancel_with_zero_removed_emits_cancelled_without_ledger_commit() {
         runTest {
             var releaseCalls = 0
+            val systemResultGate = CompletableDeferred<TrashLaunchOutcome>()
             val controller = DeviceRemovalController<List<String>>(
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        verifyBatch = { hashes, _ ->
+                            AssetVerifyPresentReply(verified = hashes, missing = emptyList(), binding = testBinding)
+                        },
                         submit = { uris -> uris },
-                        launch = launch,
+                        launch = { systemResultGate.await() },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = { releaseCalls++ },
                     )
                 },
@@ -350,10 +367,9 @@ class ViewerRedesignAndDeviceRemovalTest {
             assertTrue(controller.requestSingle(localHash, isOnline = true))
             controller.confirmRemoval()
             advanceUntilIdle()
-            assertNotNull(controller.pendingLaunch.value)
 
             // 用户在系统 30 天回收站弹窗点取消
-            controller.onTrashResult(false)
+            systemResultGate.complete(TrashLaunchOutcome.Cancelled)
             controller.joinActiveWork()
             advanceUntilIdle()
 
@@ -375,16 +391,17 @@ class ViewerRedesignAndDeviceRemovalTest {
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { throw CleanupAbort(CleanupFailure.DISCONNECTED, "offline") },
+                        verifyBatch = { _, _ -> throw CleanupAbort(CleanupFailure.DISCONNECTED, "offline") },
                         submit = { uris -> uris },
-                        launch = { sender ->
+                        launch = {
                             trashCalls++
-                            launch(sender)
+                            TrashLaunchOutcome.Approved
                         },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = {},
                     )
                 },
@@ -414,23 +431,29 @@ class ViewerRedesignAndDeviceRemovalTest {
         runTest {
             var trashLaunched = 0
             val released = mutableListOf<String>()
+            val systemResultGate = CompletableDeferred<TrashLaunchOutcome>()
             val controller = DeviceRemovalController<List<String>>(
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = {
+                        verifyBatch = { hashes, _ ->
                             // 仅 localHash 存在电脑，localHash2 缺失
-                            AssetVerifyPresentReply(verified = listOf(localHash), missing = listOf(localHash2))
+                            AssetVerifyPresentReply(
+                                verified = hashes.filter { it == localHash },
+                                missing = hashes.filter { it != localHash },
+                                binding = testBinding,
+                            )
                         },
                         submit = { uris -> uris },
-                        launch = { sender ->
+                        launch = {
                             trashLaunched++
-                            launch(sender)
+                            systemResultGate.await()
                         },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = { batch -> released += batch.map { it.contentHash } },
                     )
                 },
@@ -449,11 +472,12 @@ class ViewerRedesignAndDeviceRemovalTest {
             assertNotNull(partial)
             assertEquals(1, partial!!.skipped)
             assertEquals(listOf(localHash), partial.verified.map { it.contentHash })
+            assertEquals(testBinding, partial.binding)
 
-            // 用户确认移出其余 1 张
+            // 用户确认移出其余 1 张（复用 planBinding，经第 1 批强绑定复核后拉起系统弹窗）
             controller.confirmPartialRemoval()
             advanceUntilIdle()
-            controller.onTrashResult(true)
+            systemResultGate.complete(TrashLaunchOutcome.Approved)
             controller.joinActiveWork()
             advanceUntilIdle()
 
@@ -550,13 +574,16 @@ class ViewerRedesignAndDeviceRemovalTest {
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        verifyBatch = { hashes, _ ->
+                            AssetVerifyPresentReply(verified = hashes, missing = emptyList(), binding = testBinding)
+                        },
                         submit = { uris -> uris },
-                        launch = launch,
+                        launch = { TrashLaunchOutcome.Approved },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = { throw CleanupAbort(CleanupFailure.LEDGER_FAILED, "db locked") },
                     )
                 },
@@ -566,8 +593,6 @@ class ViewerRedesignAndDeviceRemovalTest {
 
             assertTrue(controller.requestSingle(localHash, isOnline = true))
             controller.confirmRemoval()
-            advanceUntilIdle()
-            controller.onTrashResult(true)
             controller.joinActiveWork()
             advanceUntilIdle()
 
@@ -583,17 +608,25 @@ class ViewerRedesignAndDeviceRemovalTest {
     @Test
     fun cancel_pending_before_system_submit_clears_confirm_without_aborting_submitted_launch() {
         runTest {
+            val systemResultGate = CompletableDeferred<TrashLaunchOutcome>()
+            var launchEntered = false
             val controller = DeviceRemovalController<List<String>>(
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        verifyBatch = { hashes, _ ->
+                            AssetVerifyPresentReply(verified = hashes, missing = emptyList(), binding = testBinding)
+                        },
                         submit = { uris -> uris },
-                        launch = launch,
+                        launch = {
+                            launchEntered = true
+                            systemResultGate.await()
+                        },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = {},
                     )
                 },
@@ -607,15 +640,14 @@ class ViewerRedesignAndDeviceRemovalTest {
             controller.cancelPendingBeforeSystemSubmit()
             assertNull(controller.pendingConfirm.value)
 
-            // 已交给系统回收站弹窗后退出多选：不伪造取消，继续等待系统真实结果并完成结算
+            // 已交给系统回收站弹窗后退出多选：不伪造取消，继续等待宿主交付系统真实结果并完成结算
             assertTrue(controller.requestBatch(listOf(localHash), isOnline = true))
             controller.confirmRemoval()
             advanceUntilIdle()
-            assertNotNull(controller.pendingLaunch.value)
+            assertTrue("应已进入系统回收站等待", launchEntered)
 
             controller.cancelPendingBeforeSystemSubmit()
-            assertNotNull("已提交系统的请求不得被退出多选直接伪造取消", controller.pendingLaunch.value)
-            controller.onTrashResult(true)
+            systemResultGate.complete(TrashLaunchOutcome.Approved)
             controller.joinActiveWork()
             advanceUntilIdle()
 
@@ -638,7 +670,6 @@ class ViewerRedesignAndDeviceRemovalTest {
                     if (loadCall == 1) {
                         samplePool()
                     } else {
-                        // 模拟不可取消的底层扫描在移除后才返回旧池
                         try {
                             stalePoolGate.await()
                         } catch (_: kotlinx.coroutines.CancellationException) {
@@ -646,13 +677,16 @@ class ViewerRedesignAndDeviceRemovalTest {
                         }
                     }
                 },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        verifyBatch = { hashes, _ ->
+                            AssetVerifyPresentReply(verified = hashes, missing = emptyList(), binding = testBinding)
+                        },
                         submit = { uris -> uris },
-                        launch = launch,
+                        launch = { TrashLaunchOutcome.Approved },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = {},
                     )
                 },
@@ -668,8 +702,6 @@ class ViewerRedesignAndDeviceRemovalTest {
             // 完成移除并零延迟解绑 localHash
             assertTrue(controller.requestSingle(localHash, isOnline = true))
             controller.confirmRemoval()
-            advanceUntilIdle()
-            controller.onTrashResult(true)
             controller.joinActiveWork()
             advanceUntilIdle()
 
@@ -698,13 +730,16 @@ class ViewerRedesignAndDeviceRemovalTest {
                 sdkInt = 34,
                 scope = this,
                 loadPool = { samplePool() },
-                executorFactory = { launch ->
+                executorFactory = {
                     SafeCleanupExecutor<List<String>>(
                         sdkInt = 34,
                         checkCapability = {},
-                        verifyBatch = { hashes -> AssetVerifyPresentReply(verified = hashes, missing = emptyList()) },
+                        verifyBatch = { hashes, _ ->
+                            AssetVerifyPresentReply(verified = hashes, missing = emptyList(), binding = testBinding)
+                        },
                         submit = { uris -> uris },
-                        launch = launch,
+                        launch = { TrashLaunchOutcome.Approved },
+                        probeTrashedIds = { ids -> ids.toSet() },
                         release = {
                             releaseStarted.complete(Unit)
                             releaseFinish.await()
@@ -719,13 +754,7 @@ class ViewerRedesignAndDeviceRemovalTest {
             assertTrue(controller.requestSingle(localHash, isOnline = true))
             controller.confirmRemoval()
             advanceUntilIdle()
-            assertNotNull(controller.pendingLaunch.value)
-
-            // 用户在系统回收站弹窗点击允许 → 进入 release 落账阶段（此时 pendingLaunch 已清空）
-            controller.onTrashResult(true)
             releaseStarted.await()
-            advanceUntilIdle()
-            assertNull("系统弹窗已返回，pendingLaunch 应已清空", controller.pendingLaunch.value)
 
             // 落账阶段收到 cancelPendingBeforeSystemSubmit() 绝不得取消已批准的落账提交
             controller.cancelPendingBeforeSystemSubmit()
