@@ -488,6 +488,13 @@ final class PhotoKitSafeCleanupDeleter: SystemPhotoDeleting, @unchecked Sendable
         }
         return try await driver.performSystemDelete(token)
     }
+
+    func discardPreparedDeleteBatch(_ prepared: PreparedDeleteBatch) {
+        lock.withLock {
+            _ = preparedTokens.removeValue(forKey: prepared.batchAttemptId)
+        }
+        driver.releasePreparedBatch(batchAttemptId: prepared.batchAttemptId)
+    }
 }
 
 /// 每批系统删除成功后的立即持久化落账器（`INV-7` / `INV-2478-4`）：

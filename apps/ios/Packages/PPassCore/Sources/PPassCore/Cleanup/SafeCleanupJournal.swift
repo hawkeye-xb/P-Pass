@@ -112,12 +112,14 @@ public protocol SafeCleanupBatchJournalStoring: Sendable {
 }
 
 /// 基于 App 存储根的原子落盘单槽日志（写临时文件 → `fsync(file)` → `rename` → `fsync(dir)`）。
+/// 若 `SYSTEM_CONFIRMED` 翻态写盘因磁盘暂时受阻而失败，会在进程内兜底保留确认态，避免后续对账将其误当成 `SUBMITTED_UNKNOWN` 清除。
 public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStoring, @unchecked Sendable {
     public static let fileName = "safe_cleanup_pending_batch.json"
 
     private let url: URL
     private let logger: CoreLogger
     private let lock = NSLock()
+    private var inMemoryConfirmedFallback: SafeCleanupPendingBatchRecord?
 
     public init(directory: URL, logger: CoreLogger = NoopLogger()) {
         self.url = directory.appendingPathComponent(Self.fileName)
@@ -127,6 +129,9 @@ public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStor
     public func load() throws -> SafeCleanupPendingBatchRecord? {
         lock.lock()
         defer { lock.unlock() }
+        if let fallback = inMemoryConfirmedFallback {
+            return fallback
+        }
         guard FileManager.default.fileExists(atPath: url.path) else {
             return nil
         }
@@ -143,22 +148,32 @@ public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStor
         lock.lock()
         defer { lock.unlock() }
         let dir = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let payload = try encoder.encode(record)
-
-        let tmpURL = dir.appendingPathComponent("\(Self.fileName).tmp.\(UUID().uuidString)")
         do {
-            try Self.writeAndFsync(data: payload, to: tmpURL)
-            if Darwin.rename(tmpURL.path, url.path) != 0 {
-                let code = errno
-                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let payload = try encoder.encode(record)
+
+            let tmpURL = dir.appendingPathComponent("\(Self.fileName).tmp.\(UUID().uuidString)")
+            do {
+                try Self.writeAndFsync(data: payload, to: tmpURL)
+                if Darwin.rename(tmpURL.path, url.path) != 0 {
+                    let code = errno
+                    throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                }
+                Self.fsyncDirectory(dir)
+            } catch {
+                try? FileManager.default.removeItem(at: tmpURL)
+                throw error
             }
-            Self.fsyncDirectory(dir)
+            if record.phase == .systemConfirmed || inMemoryConfirmedFallback?.batchAttemptId == record.batchAttemptId {
+                inMemoryConfirmedFallback = nil
+            }
         } catch {
-            try? FileManager.default.removeItem(at: tmpURL)
+            if record.phase == .systemConfirmed {
+                inMemoryConfirmedFallback = record
+            }
             throw SafeCleanupError.journalWriteFailed(error.localizedDescription)
         }
     }
@@ -166,6 +181,9 @@ public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStor
     public func clear(matchingAttemptId batchAttemptId: String) throws {
         lock.lock()
         defer { lock.unlock() }
+        if inMemoryConfirmedFallback?.batchAttemptId == batchAttemptId {
+            inMemoryConfirmedFallback = nil
+        }
         guard FileManager.default.fileExists(atPath: url.path) else {
             return
         }

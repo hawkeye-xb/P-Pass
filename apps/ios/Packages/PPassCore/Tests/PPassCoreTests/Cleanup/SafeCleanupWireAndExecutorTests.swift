@@ -120,6 +120,7 @@ private final class MockDeleter: SystemPhotoDeleting, @unchecked Sendable {
     var onBeforeDelete: (@Sendable (Int, [String]) async -> Void)?
     private(set) var deleteCalls: [[String]] = []
     private(set) var prepareCalls: [[String]] = []
+    private(set) var discardedAttemptIds: [String] = []
 
     init(
         deletableFilter: @escaping @Sendable ([String]) -> Set<String> = { Set($0) },
@@ -206,6 +207,10 @@ private final class MockDeleter: SystemPhotoDeleting, @unchecked Sendable {
         case .none:
             return .deleted(deletedIdentifiers: partialDeletedFilter(ids))
         }
+    }
+
+    func discardPreparedDeleteBatch(_ prepared: PreparedDeleteBatch) {
+        discardedAttemptIds.append(prepared.batchAttemptId)
     }
 }
 
@@ -1651,5 +1656,102 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
             if case .invalidRequest = err {} else { XCTFail("unexpected \(err)") }
         }
         XCTAssertTrue(liveDeleter.deleteCalls.isEmpty)
+    }
+
+    // MARK: - #2478 CodeRabbit 回归覆盖：prepare 后取消/写预登记失败必释放令牌；SYSTEM_CONFIRMED 写盘失败兜底不被误清
+    func test2478DiscardPreparedBatchOnEarlyExitAndConfirmedSaveFallback() async throws {
+        let binding = makeBinding()
+        let c1 = SafeCleanupCandidate(localIdentifier: "id-r1", orderIds: [11], source: .backedUpOrder, primaryHash: makeHash(0xe1), estimatedBytes: 128)
+        let plan = SafeCleanupVerifiedPlan(verifiedCandidates: [c1], skippedMissingCount: 0, binding: binding)
+
+        // 1. 第 3 步预登记写盘失败时必须释放已准备批次令牌（discardPreparedDeleteBatch）
+        final class FailingSaveJournal: SafeCleanupBatchJournalStoring, @unchecked Sendable {
+            func load() throws -> SafeCleanupPendingBatchRecord? { nil }
+            func save(_ record: SafeCleanupPendingBatchRecord) throws {
+                throw SafeCleanupError.journalWriteFailed("disk full")
+            }
+            func clear(matchingAttemptId batchAttemptId: String) throws {}
+        }
+        let saveFailDeleter = MockDeleter()
+        let saveFailExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: binding),
+            deleter: saveFailDeleter,
+            ledgerCommitter: MockCommitter(),
+            journalStore: FailingSaveJournal(),
+            livePairingIdProvider: { binding.pairingId },
+            attemptIdGenerator: { "att-save-fail" }
+        )
+        do {
+            _ = try await saveFailExec.executeDeletion(plan: plan)
+            XCTFail("expected journalWriteFailed")
+        } catch let err as SafeCleanupError {
+            if case .journalWriteFailed = err {} else { XCTFail("unexpected \(err)") }
+        }
+        XCTAssertEqual(saveFailDeleter.discardedAttemptIds, ["att-save-fail"])
+
+        // 2. prepare 结束后任务已取消时必须释放已准备批次令牌
+        let prepareGate = AsyncGate()
+        let cancelDeleter = MockDeleter(onPrepare: { _, _ in
+            await prepareGate.wait()
+        })
+        let cancelExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: binding),
+            deleter: cancelDeleter,
+            ledgerCommitter: MockCommitter(),
+            livePairingIdProvider: { binding.pairingId },
+            attemptIdGenerator: { "att-cancel-after-prepare" }
+        )
+        let task = Task {
+            try await cancelExec.executeDeletion(plan: plan)
+        }
+        await prepareGate.waitUntilArrived()
+        task.cancel()
+        prepareGate.signal()
+        let cancelRes = try await task.value
+        XCTAssertTrue(cancelRes.cancelledMidWay)
+        XCTAssertEqual(cancelDeleter.discardedAttemptIds, ["att-cancel-after-prepare"])
+
+        // 3. SYSTEM_CONFIRMED 写盘失败 + 账本提交失败：兜底保留确认态，后续 reconcile 必须补账而非按 SUBMITTED_UNKNOWN 清槽
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("journal-fallback-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmpDir.path)
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+        let fileStore = FileSafeCleanupBatchJournalStore(directory: tmpDir)
+        let lockDirOnDelete = MockDeleter(onBeforeDelete: { _, _ in
+            // 模拟 performChanges 返回后磁盘目录临时不可写（导致 SYSTEM_CONFIRMED 写盘失败，磁盘仍留着 SUBMITTED_UNKNOWN）
+            try? FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: tmpDir.path)
+        })
+        let failCommitter = MockCommitter()
+        failCommitter.errorOnCommitIndex[0] = NSError(domain: "test", code: 9)
+        let fallbackExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: binding),
+            deleter: lockDirOnDelete,
+            ledgerCommitter: failCommitter,
+            journalStore: fileStore,
+            livePairingIdProvider: { binding.pairingId },
+            attemptIdGenerator: { "att-fallback-1" }
+        )
+        let fallbackRes = try await fallbackExec.executeDeletion(plan: plan)
+        XCTAssertEqual(fallbackRes.systemDeletedCount, 1)
+        XCTAssertTrue(fallbackRes.ledgerCommitFailed)
+
+        // 恢复目录写权限后，同一 journalStore 读出的必须是 SYSTEM_CONFIRMED，而不是磁盘遗留的 SUBMITTED_UNKNOWN
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tmpDir.path)
+        XCTAssertEqual(try fileStore.load()?.phase, .systemConfirmed)
+
+        let retryCommitter = MockCommitter()
+        let retryExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: binding),
+            deleter: MockDeleter(),
+            ledgerCommitter: retryCommitter,
+            journalStore: fileStore,
+            livePairingIdProvider: { binding.pairingId }
+        )
+        let recovered = try retryExec.reconcilePendingJournal()
+        XCTAssertEqual(recovered, .reconciledSystemConfirmed(attemptId: "att-fallback-1", itemCount: 1))
+        XCTAssertEqual(retryCommitter.committedBatches.flatMap { $0 }.map(\.localIdentifier), ["id-r1"])
+        XCTAssertNil(try fileStore.load())
     }
 }

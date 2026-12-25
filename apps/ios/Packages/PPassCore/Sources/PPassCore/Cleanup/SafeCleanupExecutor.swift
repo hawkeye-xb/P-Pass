@@ -58,6 +58,13 @@ public protocol SystemPhotoDeleting: Sendable {
         _ prepared: PreparedDeleteBatch,
         preHandoffCheck: @Sendable () -> PreHandoffCheckFailure?
     ) async throws -> SystemDeleteHandoffOutcome
+
+    /// 当第 2 步准备完成但未进入第 4 步（如被取消或第 3 步持久预登记写入失败）时，显式释放内存令牌与图库监听。
+    func discardPreparedDeleteBatch(_ prepared: PreparedDeleteBatch)
+}
+
+public extension SystemPhotoDeleting {
+    func discardPreparedDeleteBatch(_ prepared: PreparedDeleteBatch) {}
 }
 
 /// 每批系统删除成功后的立即持久化落账端口（`INV-7` / `INV-2478-4`，须按精确版本幂等落账）。
@@ -232,6 +239,8 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
             try journalStore.clear(matchingAttemptId: pending.batchAttemptId)
             return .clearedUnknown(attemptId: pending.batchAttemptId, itemCount: pending.items.count)
         case .systemConfirmed:
+            // 若此前确认态落盘失败仅留在兜底槽，先尽力落盘再幂等补账；补账成功才清槽。
+            try? journalStore.save(pending)
             let candidates = pending.items.map { $0.toCandidate() }
             if !candidates.isEmpty {
                 try ledgerCommitter.commitDeletedBatch(candidates)
@@ -510,6 +519,7 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
                 }
 
                 if Task.isCancelled {
+                    deleter.discardPreparedDeleteBatch(prepared)
                     return snapshotResult(cancelledMidWay: true)
                 }
 
@@ -525,6 +535,7 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
                 do {
                     try journalStore.save(pendingRecord)
                 } catch {
+                    deleter.discardPreparedDeleteBatch(prepared)
                     throw wrapIfPartial(SafeCleanupError.journalWriteFailed(error.localizedDescription))
                 }
 
@@ -615,11 +626,11 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
                         includesCloudOptimized = true
                     }
 
-                    // 5a: 先原子持久翻为 SYSTEM_CONFIRMED
+                    // 5a: 先原子持久翻为 SYSTEM_CONFIRMED（FileSafeCleanupBatchJournalStore 在写盘失败时保留进程内确认态兜底，防止后续对账误当未知清除）
                     do {
                         try journalStore.save(confirmedRecord)
                     } catch {
-                        // 即使翻态落盘失败，也尝试直接落账；若落账仍失败，如实分离 systemDeletedCount 与 ledgerCommitFailed
+                        // 翻态写盘失败时仍尽力完成账本写入；若账本也失败则由兜底确认态继续护航重试
                     }
 
                     // 5b: 按精确版本幂等写账本并清槽；写账失败则保留 SYSTEM_CONFIRMED 停止后续批次，显式返回 ledgerCommitFailed = true
@@ -631,6 +642,8 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
                             onBatchCommitted?(batchFreedBytes)
                         }
                     } catch {
+                        // 若此前翻态写盘失败，补试一次确认态落盘以尽量提升跨重启韧性
+                        try? journalStore.save(confirmedRecord)
                         ledgerCommitFailed = true
                         return snapshotResult(cancelledMidWay: false)
                     }

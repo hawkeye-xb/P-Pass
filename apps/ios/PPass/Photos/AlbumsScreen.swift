@@ -559,10 +559,12 @@ struct AlbumDetailScreen: View {
             onEntitlementBlocked: {
                 app.presentBuyout(trigger: .expiredGate)
             },
-            onRemoved: { removedIds, _ in
+            onRemoved: { removedIds, result in
                 app.applyRemovedFromPhone(localIdentifiers: removedIds)
                 multiSelect = multiSelect.cleared()
-                Haptics.success()
+                if !result.ledgerCommitFailed {
+                    Haptics.success()
+                }
             }
         )
         .ppToast($toast)

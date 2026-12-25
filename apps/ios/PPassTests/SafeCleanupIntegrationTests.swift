@@ -1669,5 +1669,55 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .evidenceExpired), L.s("ios_cleanup_error_reverify_changed"))
             XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .localStateChanged), L.s("ios_cleanup_error_reverify_changed"))
         }
+
+        // 5. DeviceRemovalController 遇到 ledgerCommitFailed == true：保留 systemDeletedCount 并展示待补账提示而非纯成功文案
+        L.apply(.zh, defaults: defaults)
+        let ledgerFailService = StubSafeCleanupService()
+        ledgerFailService.executeDeletionOverride = { _ in ledgerFailedResult }
+        let removalController = DeviceRemovalController()
+        let removalCand = SafeCleanupCandidate(
+            localIdentifier: "ph-manual-1",
+            orderIds: [77],
+            source: .backedUpOrder,
+            primaryHash: integrationHash(0x9d),
+            estimatedBytes: 2_048
+        )
+        let removalPool = SafeCleanupSnapshotPool(
+            rawCandidates: [
+                SafeCleanupRawCandidate(
+                    localIdentifier: removalCand.localIdentifier,
+                    orderId: 77,
+                    source: .backedUpOrder,
+                    primaryHash: removalCand.primaryHash,
+                    orderConfirmed: true,
+                    creationDateMs: 1_700_000_000_000,
+                    canDelete: true,
+                    estimatedBytes: 2_048
+                ),
+            ],
+            capturedAtMs: 1_800_000_000_000
+        )
+        let started = removalController.requestSingleRemoval(
+            hash: removalCand.primaryHash,
+            projection: SafeCleanupProjection(pool: removalPool),
+            isOnline: true,
+            requireWrite: { true }
+        )
+        XCTAssertTrue(started)
+        var capturedRemovedIds: Set<String>?
+        var capturedResult: SafeCleanupExecutionResult?
+        removalController.confirmRemoval(
+            service: ledgerFailService,
+            onEntitlementBlocked: {},
+            onRemoved: { ids, res in
+                capturedRemovedIds = ids
+                capturedResult = res
+            }
+        )
+        await removalController.waitForActiveWork()
+        XCTAssertEqual(capturedRemovedIds, Set<String>())
+        XCTAssertEqual(capturedResult?.systemDeletedCount, 3)
+        XCTAssertEqual(capturedResult?.ledgerCommitFailed, true)
+        XCTAssertEqual(removalController.toast, L.s("ios_cleanup_result_ledger_commit_failed_note"))
     }
 }
