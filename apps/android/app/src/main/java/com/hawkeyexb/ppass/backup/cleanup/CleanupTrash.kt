@@ -559,6 +559,18 @@ internal class CleanupTrashExecutor<T>(
         val existing = journal.load() ?: return null
         return when (existing.phase) {
             TrashJournalPhase.SYSTEM_CONFIRMED -> {
+                if (isAttemptActiveInProcess(existing.batchAttemptId)) {
+                    return TrashRunResult.Failed(
+                        released = emptyList(),
+                        remaining = candidates,
+                        failedBatch = 0,
+                        batchCount = (candidates.size + batchMax - 1) / batchMax,
+                        cause = CleanupAbort(
+                            CleanupFailure.LAUNCH_FAILED,
+                            "another cleanup batch (${existing.batchAttemptId}) is still settling",
+                        ),
+                    )
+                }
                 if (existing.pairingId != planBinding.pairingId) {
                     // 跨配对残留的 SYSTEM_CONFIRMED 槽位绝不套用到当前新配对账本：
                     // CAS 清掉陈旧跨配对槽位并 fail-closed 暴露 NOT_PAIRED（重试即可在新配对上干净开启）。

@@ -1152,4 +1152,282 @@ class BoundCleanupAndHostOwnershipTest {
         assertEquals("原 SYSTEM_CONFIRMED 必须完好保留", "pending-confirmed", fileStore.load()?.batchAttemptId)
         assertEquals(TrashJournalPhase.SYSTEM_CONFIRMED, fileStore.load()?.phase)
     }
+
+    // ── R2 评审阻塞项与相关加固确定性反证 ──
+
+    @Test
+    fun `r2_1 timeout racing with RESULT_OK returns Approved completes settlement and allows subsequent batch`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = AtomicInteger(0)
+        var fireTimeoutInsideRace = true
+        val coordinator = TrashLaunchCoordinator<String>(
+            mainDispatcher = dispatcher,
+            idGenerator = { "race-to-${seq.incrementAndGet()}" },
+            beforeCompleteDeferredForTest = {
+                // 确定性复现竞态：onKeyResult 已在锁内将 state 翻为 SETTLING 并清空 deferred，
+                // 但尚未调用 deferred.complete(Approved) 时，withTimeoutOrNull 恰好超时触发！
+                if (fireTimeoutInsideRace) {
+                    fireTimeoutInsideRace = false
+                    testScheduler.advanceTimeBy(150L)
+                    testScheduler.runCurrent()
+                }
+            },
+        )
+        val host = FakeTrashHost()
+        coordinator.attachHost(host)
+
+        val journal = InMemoryCleanupTrashJournalStore()
+        val releasedBatches = mutableListOf<List<Long>>()
+
+        fun buildExecutor(timeoutMs: Long) = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = { batchLaunch ->
+                coordinator.launchAndAwait(
+                    batchAttemptId = batchLaunch.batchAttemptId,
+                    request = batchLaunch.request,
+                    finalHandoffCheck = batchLaunch.finalHandoffCheck,
+                    onBeforeLaunchAborted = batchLaunch.onBeforeLaunchAborted,
+                    awaitTimeoutMs = timeoutMs,
+                )
+            },
+            probeTrashedIds = { it.toSet() },
+            release = { batch -> releasedBatches += batch.map { it.mediaId } },
+            journal = journal,
+            isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
+            nextAttemptId = coordinator::nextBatchAttemptId,
+        )
+
+        // 1) 启动 A（timeout=100ms），系统回调 RESULT_OK 与超时竞态
+        val jobA = async(dispatcher) { buildExecutor(timeoutMs = 100L).run(listOf(candidate(101))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("race-to-1"), Activity.RESULT_OK))
+        runCurrent()
+
+        val resA = jobA.await() as TrashRunResult.Completed
+        assertEquals("timeout 与 RESULT_OK 竞态时必须走 Approved 完成结算而非死锁", 1, resA.systemDeletedCount)
+        assertEquals(listOf(listOf(101L)), releasedBatches)
+        assertNull("步骤 5 finally 必须释放 SETTLING，不得残留死锁", coordinator.activeInFlightAttemptId())
+        assertNull(journal.load())
+
+        // 2) 下一批 B 正常启动并完成（无永久死锁）
+        val jobB = async(dispatcher) { buildExecutor(timeoutMs = 5_000L).run(listOf(candidate(102))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("race-to-2"), Activity.RESULT_OK))
+        runCurrent()
+        val resB = jobB.await() as TrashRunResult.Completed
+        assertEquals(1, resB.systemDeletedCount)
+        assertEquals(listOf(listOf(101L), listOf(102L)), releasedBatches)
+        assertNull(coordinator.activeInFlightAttemptId())
+    }
+
+    @Test
+    fun `r2_2 caller cancellation during IN_FLIGHT drains late RESULT_OK without orphan SETTLING`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = AtomicInteger(0)
+        val drainedKeys = mutableListOf<String>()
+        val coordinator = TrashLaunchCoordinator<String>(
+            mainDispatcher = dispatcher,
+            idGenerator = { "cancel-inf-${seq.incrementAndGet()}" },
+            onDrainedLateResult = { regKey, _ -> drainedKeys += regKey },
+        )
+        val host = FakeTrashHost()
+        coordinator.attachHost(host)
+
+        val journal = InMemoryCleanupTrashJournalStore()
+        val released = mutableListOf<List<Long>>()
+
+        fun buildExecutor() = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = { batchLaunch ->
+                coordinator.launchAndAwait(
+                    batchAttemptId = batchLaunch.batchAttemptId,
+                    request = batchLaunch.request,
+                    finalHandoffCheck = batchLaunch.finalHandoffCheck,
+                    onBeforeLaunchAborted = batchLaunch.onBeforeLaunchAborted,
+                )
+            },
+            probeTrashedIds = { it.toSet() },
+            release = { batch -> released += batch.map { it.mediaId } },
+            journal = journal,
+            isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
+            nextAttemptId = coordinator::nextBatchAttemptId,
+        )
+
+        val jobA = launch(dispatcher) { buildExecutor().run(listOf(candidate(111))) }
+        runCurrent()
+        val regKeyA = trashRegKeyFor("cancel-inf-1")
+        assertTrue(host.activeCallbacks.containsKey(regKeyA))
+
+        // 调用方协程在 IN_FLIGHT 期间被外部取消
+        jobA.cancel()
+        runCurrent()
+        assertNull("取消后必须转为 TIMED_OUT_DRAINING，不得保留 IN_FLIGHT/SETTLING", coordinator.activeInFlightAttemptId())
+        assertEquals(setOf(regKeyA), coordinator.drainingRegKeysSnapshot())
+
+        // 迟到 RESULT_OK 送达：必须干净排空，绝不造出孤儿 SETTLING
+        assertTrue(host.deliver(regKeyA, Activity.RESULT_OK))
+        runCurrent()
+        assertEquals(listOf(regKeyA), drainedKeys)
+        assertNull("迟到 RESULT_OK 排空后不得遗留任何 SETTLING", coordinator.activeInFlightAttemptId())
+        assertTrue(released.isEmpty())
+
+        // 下一批 B 正常启动并完成（同时清掉 A 留下的 SUBMITTED_UNKNOWN 且不补记 A）
+        val jobB = async(dispatcher) { buildExecutor().run(listOf(candidate(112))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("cancel-inf-2"), Activity.RESULT_OK))
+        runCurrent()
+        val resB = jobB.await() as TrashRunResult.Completed
+        assertEquals(1, resB.systemDeletedCount)
+        assertEquals(listOf(listOf(112L)), released)
+    }
+
+    @Test
+    fun `r2_3 caller cancellation during SETTLING clears coordinator entry so subsequent batch never deadlocks`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = AtomicInteger(0)
+        var jobToCancel: kotlinx.coroutines.Job? = null
+        val coordinator = TrashLaunchCoordinator<String>(
+            mainDispatcher = dispatcher,
+            idGenerator = { "cancel-settle-${seq.incrementAndGet()}" },
+            beforeCompleteDeferredForTest = {
+                // onKeyResult 已将 state 翻为 SETTLING、尚未 complete deferred 时外部取消调用方协程！
+                jobToCancel?.let { j ->
+                    jobToCancel = null
+                    j.cancel()
+                    testScheduler.runCurrent()
+                }
+            },
+        )
+        val host = FakeTrashHost()
+        coordinator.attachHost(host)
+
+        val journal = InMemoryCleanupTrashJournalStore()
+        val released = mutableListOf<List<Long>>()
+
+        fun buildExecutor() = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = { batchLaunch ->
+                coordinator.launchAndAwait(
+                    batchAttemptId = batchLaunch.batchAttemptId,
+                    request = batchLaunch.request,
+                    finalHandoffCheck = batchLaunch.finalHandoffCheck,
+                    onBeforeLaunchAborted = batchLaunch.onBeforeLaunchAborted,
+                )
+            },
+            probeTrashedIds = { it.toSet() },
+            release = { batch -> released += batch.map { it.mediaId } },
+            journal = journal,
+            isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
+            nextAttemptId = coordinator::nextBatchAttemptId,
+        )
+
+        val jobA = launch(dispatcher) { buildExecutor().run(listOf(candidate(121))) }
+        jobToCancel = jobA
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("cancel-settle-1"), Activity.RESULT_OK))
+        runCurrent()
+
+        assertTrue(jobA.isCancelled)
+        assertNull("SETTLING 期间调用方取消必须移除跟踪项，杜绝永久死锁", coordinator.activeInFlightAttemptId())
+        assertEquals(TrashJournalPhase.SUBMITTED_UNKNOWN, journal.load()?.phase)
+        assertTrue("未进入步骤 5，不得误写 A 账本", released.isEmpty())
+
+        // 后续批次 B 畅通无阻（清掉旧 SUBMITTED_UNKNOWN 计 0 并正常释放 B）
+        val jobB = async(dispatcher) { buildExecutor().run(listOf(candidate(122))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("cancel-settle-2"), Activity.RESULT_OK))
+        runCurrent()
+        val resB = jobB.await() as TrashRunResult.Completed
+        assertEquals(1, resB.systemDeletedCount)
+        assertEquals(listOf(listOf(122L)), released)
+        assertNull(coordinator.activeInFlightAttemptId())
+    }
+
+    @Test
+    fun `r2_4 SYSTEM_CONFIRMED recovery is blocked while previous attempt is still SETTLING in-process`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val seq = AtomicInteger(0)
+        val coordinator = TrashLaunchCoordinator<String>(
+            mainDispatcher = dispatcher,
+            idGenerator = { "sysconf-settle-${seq.incrementAndGet()}" },
+        )
+        val host = FakeTrashHost()
+        coordinator.attachHost(host)
+
+        val journal = InMemoryCleanupTrashJournalStore()
+        val releaseEntered = CompletableDeferred<Unit>()
+        val releaseContinue = CompletableDeferred<Unit>()
+        val releasedBatches = mutableListOf<List<Long>>()
+
+        fun buildExecutor(blockRelease: Boolean) = CleanupTrashExecutor<String>(
+            sdkInt = 34,
+            planBinding = bindingA,
+            verifyBoundBatch = { _, _ -> },
+            submit = { "req" },
+            launch = { batchLaunch ->
+                coordinator.launchAndAwait(
+                    batchAttemptId = batchLaunch.batchAttemptId,
+                    request = batchLaunch.request,
+                    finalHandoffCheck = batchLaunch.finalHandoffCheck,
+                    onBeforeLaunchAborted = batchLaunch.onBeforeLaunchAborted,
+                )
+            },
+            probeTrashedIds = { it.toSet() },
+            release = { batch ->
+                if (blockRelease) {
+                    releaseEntered.complete(Unit)
+                    releaseContinue.await()
+                }
+                releasedBatches += batch.map { it.mediaId }
+            },
+            journal = journal,
+            isAttemptActiveInProcess = coordinator::isAttemptInFlight,
+            onAttemptSettled = coordinator::finishSettlement,
+            nextAttemptId = coordinator::nextBatchAttemptId,
+        )
+
+        // 1) A 收到 RESULT_OK → 探针核实 → 持久翻为 SYSTEM_CONFIRMED → 挂起在 release(A)（仍处于 SETTLING）
+        val jobA = async(dispatcher) { buildExecutor(blockRelease = true).run(listOf(candidate(131))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("sysconf-settle-1"), Activity.RESULT_OK))
+        runCurrent()
+        releaseEntered.await()
+
+        assertEquals(TrashJournalPhase.SYSTEM_CONFIRMED, journal.load()?.phase)
+        assertTrue(coordinator.isAttemptInFlight("sysconf-settle-1"))
+
+        // 2) 并发进入 B：必须被 reconcileJournalBeforeNewBatch 的活跃守卫拦截（不并发重复写账本、不清 A 槽）
+        val concurrentB = buildExecutor(blockRelease = false).run(listOf(candidate(132))) as TrashRunResult.Failed
+        assertEquals(CleanupFailure.LAUNCH_FAILED, (concurrentB.cause as CleanupAbort).failure)
+        assertTrue("并发 B 不得抢跑调用 release", releasedBatches.isEmpty())
+        assertEquals("A 的 SYSTEM_CONFIRMED 槽位必须保持完整", "sysconf-settle-1", journal.load()?.batchAttemptId)
+
+        // 3) 放行 A 完成落账与 finishSettlement → 之后 B 正常完成
+        releaseContinue.complete(Unit)
+        runCurrent()
+        val resA = jobA.await() as TrashRunResult.Completed
+        assertEquals(1, resA.systemDeletedCount)
+        assertNull(journal.load())
+        assertNull(coordinator.activeInFlightAttemptId())
+
+        val jobB = async(dispatcher) { buildExecutor(blockRelease = false).run(listOf(candidate(132))) }
+        runCurrent()
+        assertTrue(host.deliver(trashRegKeyFor("sysconf-settle-2"), Activity.RESULT_OK))
+        runCurrent()
+        val resB = jobB.await() as TrashRunResult.Completed
+        assertEquals(1, resB.systemDeletedCount)
+        assertEquals(listOf(listOf(131L), listOf(132L)), releasedBatches)
+    }
 }

@@ -16,9 +16,11 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -118,6 +120,8 @@ internal class TrashLaunchCoordinator<T>(
     private val recreatePolicy: RecreateRecoveryPolicy = RecreateRecoveryPolicy.REATTACH_IN_FLIGHT,
     private val idGenerator: () -> String = defaultAttemptIdGenerator(),
     private val onDrainedLateResult: (regKey: String, resultCode: Int) -> Unit = { _, _ -> },
+    /** 仅单测用于确定性注入 `onKeyResult` 出锁后、完成 `deferred` 前的竞态窗口；生产默认空操作。 */
+    private val beforeCompleteDeferredForTest: () -> Unit = {},
 ) {
     private enum class AttemptState {
         IN_FLIGHT,
@@ -269,89 +273,94 @@ internal class TrashLaunchCoordinator<T>(
         val regKey = trashRegKeyFor(batchAttemptId)
         val deferred = CompletableDeferred<TrashLaunchOutcome>()
 
-        val launchAbort: TrashLaunchOutcome? = withContext(mainDispatcher) {
-            val host = synchronized(lock) {
-                if (trackedByKey.containsKey(regKey)) {
-                    return@synchronized LaunchSetup.Error(
-                        IllegalStateException("duplicate regKey $regKey is still active or draining"),
-                    )
-                }
-                if (trackedByKey.values.any {
-                        it.state == AttemptState.IN_FLIGHT || it.state == AttemptState.SETTLING
+        val launchAbort: TrashLaunchOutcome? = try {
+            withContext(mainDispatcher) {
+                val host = synchronized(lock) {
+                    if (trackedByKey.containsKey(regKey)) {
+                        return@synchronized LaunchSetup.Error(
+                            IllegalStateException("duplicate regKey $regKey is still active or draining"),
+                        )
                     }
-                ) {
-                    return@synchronized LaunchSetup.Error(
-                        IllegalStateException("another trash batch is already in flight or settling"),
-                    )
-                }
-                val h = currentHost
-                    ?: return@synchronized LaunchSetup.Error(
-                        IllegalStateException("no active MainActivity host attached for trash launch"),
-                    )
-                LaunchSetup.Ready(h)
-            }
-
-            when (host) {
-                is LaunchSetup.Error -> TrashLaunchOutcome.LaunchFailed(host.cause)
-                is LaunchSetup.Ready -> {
-                    // 同一交接点、零新增持久 I/O 同步终检：任一失配立刻拦截，系统提交 = 0。
-                    val handoffFailure = try {
-                        finalHandoffCheck()
-                    } catch (t: Throwable) {
-                        return@withContext TrashLaunchOutcome.LaunchFailed(t)
-                    }
-                    if (handoffFailure != null) {
-                        return@withContext TrashLaunchOutcome.AbortedBeforeLaunch(handoffFailure)
-                    }
-
-                    val attempt = TrackedAttempt<T>(
-                        batchAttemptId = batchAttemptId,
-                        regKey = regKey,
-                        state = AttemptState.IN_FLIGHT,
-                        deferred = deferred,
-                        handle = null,
-                    )
-                    synchronized(lock) {
-                        trackedByKey[regKey] = attempt
-                    }
-
-                    val handle = try {
-                        host.host.register(regKey) { resultCode ->
-                            onKeyResult(regKey, resultCode)
+                    if (trackedByKey.values.any {
+                            it.state == AttemptState.IN_FLIGHT || it.state == AttemptState.SETTLING
                         }
-                    } catch (t: Throwable) {
-                        synchronized(lock) { trackedByKey.remove(regKey) }
-                        return@withContext TrashLaunchOutcome.LaunchFailed(t)
+                    ) {
+                        return@synchronized LaunchSetup.Error(
+                            IllegalStateException("another trash batch is already in flight or settling"),
+                        )
                     }
+                    val h = currentHost
+                        ?: return@synchronized LaunchSetup.Error(
+                            IllegalStateException("no active MainActivity host attached for trash launch"),
+                        )
+                    LaunchSetup.Ready(h)
+                }
 
-                    val stillPresent = synchronized(lock) {
-                        val current = trackedByKey[regKey]
-                        if (current === attempt) {
-                            current.handle = handle
-                            true
-                        } else {
-                            false
+                when (host) {
+                    is LaunchSetup.Error -> TrashLaunchOutcome.LaunchFailed(host.cause)
+                    is LaunchSetup.Ready -> {
+                        // 同一交接点、零新增持久 I/O 同步终检：任一失配立刻拦截，系统提交 = 0。
+                        val handoffFailure = try {
+                            finalHandoffCheck()
+                        } catch (t: Throwable) {
+                            return@withContext TrashLaunchOutcome.LaunchFailed(t)
                         }
-                    }
-                    if (!stillPresent) {
-                        runCatching { handle.unregister() }
-                        return@withContext null
-                    }
+                        if (handoffFailure != null) {
+                            return@withContext TrashLaunchOutcome.AbortedBeforeLaunch(handoffFailure)
+                        }
 
-                    try {
-                        handle.launch(request)
-                        null
-                    } catch (t: Throwable) {
+                        val attempt = TrackedAttempt<T>(
+                            batchAttemptId = batchAttemptId,
+                            regKey = regKey,
+                            state = AttemptState.IN_FLIGHT,
+                            deferred = deferred,
+                            handle = null,
+                        )
                         synchronized(lock) {
-                            if (trackedByKey[regKey] === attempt) {
-                                trackedByKey.remove(regKey)
+                            trackedByKey[regKey] = attempt
+                        }
+
+                        val handle = try {
+                            host.host.register(regKey) { resultCode ->
+                                onKeyResult(regKey, resultCode)
+                            }
+                        } catch (t: Throwable) {
+                            synchronized(lock) { trackedByKey.remove(regKey) }
+                            return@withContext TrashLaunchOutcome.LaunchFailed(t)
+                        }
+
+                        val stillPresent = synchronized(lock) {
+                            val current = trackedByKey[regKey]
+                            if (current === attempt) {
+                                current.handle = handle
+                                true
+                            } else {
+                                false
                             }
                         }
-                        runCatching { handle.unregister() }
-                        TrashLaunchOutcome.LaunchFailed(t)
+                        if (!stillPresent) {
+                            runCatching { handle.unregister() }
+                            return@withContext null
+                        }
+
+                        try {
+                            handle.launch(request)
+                            null
+                        } catch (t: Throwable) {
+                            synchronized(lock) {
+                                if (trackedByKey[regKey] === attempt) {
+                                    trackedByKey.remove(regKey)
+                                }
+                            }
+                            runCatching { handle.unregister() }
+                            TrashLaunchOutcome.LaunchFailed(t)
+                        }
                     }
                 }
             }
+        } catch (cancelled: CancellationException) {
+            cleanupOnCallerCancellation(regKey, batchAttemptId)
+            throw cancelled
         }
 
         if (launchAbort != null) {
@@ -361,22 +370,69 @@ internal class TrashLaunchCoordinator<T>(
             return launchAbort
         }
 
-        val outcome = withTimeoutOrNull(awaitTimeoutMs) {
-            deferred.await()
+        val outcome = try {
+            withTimeoutOrNull(awaitTimeoutMs) {
+                deferred.await()
+            }
+        } catch (cancelled: CancellationException) {
+            // 外层调用方协程取消（TimeoutCancellationException 已被 withTimeoutOrNull 吞掉返 null）：
+            // IN_FLIGHT 转为 TIMED_OUT_DRAINING 防止后续 RESULT_OK 造出孤儿 SETTLING；
+            // 已转 SETTLING 则直接移出 trackedByKey，防止无人执行 finishSettlement 造成永久死锁。
+            cleanupOnCallerCancellation(regKey, batchAttemptId)
+            throw cancelled
         }
         if (outcome != null) {
             return outcome
         }
 
-        // 等待超时：标为 TIMED_OUT_DRAINING，保留 regKey 隔离迟到回调（绝不注销、绝不复用该键）。
-        synchronized(lock) {
+        // 等待超时：在锁内与 onKeyResult 原子仲裁，严禁遗留无人结算的 SETTLING 死锁。
+        return synchronized(lock) {
             val current = trackedByKey[regKey]
-            if (current != null && current.deferred === deferred) {
-                current.state = AttemptState.TIMED_OUT_DRAINING
-                current.deferred = null
+            when {
+                current != null && current.batchAttemptId == batchAttemptId -> when (current.state) {
+                    AttemptState.SETTLING -> {
+                        // onKeyResult 已先将本批翻为 SETTLING（仅尚未完成 deferred）：返回 Approved，
+                        // 让 CleanupTrash 正常执行步骤 5 并在 finally 调 finishSettlement。
+                        TrashLaunchOutcome.Approved
+                    }
+                    AttemptState.IN_FLIGHT -> {
+                        // 真正超时：标为 TIMED_OUT_DRAINING，保留 regKey 隔离迟到回调（绝不注销、绝不复用该键）。
+                        current.state = AttemptState.TIMED_OUT_DRAINING
+                        current.deferred = null
+                        TrashLaunchOutcome.TimedOutDraining
+                    }
+                    AttemptState.TIMED_OUT_DRAINING -> {
+                        current.deferred = null
+                        TrashLaunchOutcome.TimedOutDraining
+                    }
+                }
+                deferred.isCompleted && !deferred.isCancelled -> {
+                    @OptIn(ExperimentalCoroutinesApi::class)
+                    deferred.getCompleted()
+                }
+                else -> TrashLaunchOutcome.TimedOutDraining
             }
         }
-        return TrashLaunchOutcome.TimedOutDraining
+    }
+
+    private fun cleanupOnCallerCancellation(regKey: String, batchAttemptId: String) {
+        synchronized(lock) {
+            val current = trackedByKey[regKey] ?: return
+            if (current.batchAttemptId != batchAttemptId) return
+            when (current.state) {
+                AttemptState.IN_FLIGHT -> {
+                    current.state = AttemptState.TIMED_OUT_DRAINING
+                    current.deferred = null
+                }
+                AttemptState.SETTLING -> {
+                    trackedByKey.remove(regKey)
+                    current.deferred = null
+                }
+                AttemptState.TIMED_OUT_DRAINING -> {
+                    current.deferred = null
+                }
+            }
+        }
     }
 
     private fun onKeyResult(regKey: String, resultCode: Int) {
@@ -421,6 +477,7 @@ internal class TrashLaunchCoordinator<T>(
         } else {
             val out = outcomeToComplete
             if (out != null) {
+                beforeCompleteDeferredForTest()
                 deferredToComplete?.complete(out)
             }
         }
