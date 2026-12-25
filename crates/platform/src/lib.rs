@@ -2139,6 +2139,8 @@ impl PhysicalFileId {
 pub struct ConfinedStat {
     pub len: u64,
     pub identity: PhysicalFileId,
+    /// 修改时间（相对 Unix 纪元的纳秒数），用于提交门轻量 `fstatat` 复核。
+    pub mtime_ns: i128,
 }
 
 /// 相对 [`PinnedLibraryRoot`] 打开/探测文件失败的细粒度原因。
@@ -2160,8 +2162,55 @@ pub enum ConfinedOpenError {
     CrossVolume,
     #[error("root identity changed during open")]
     RootChanged,
+    #[error("entry already exists")]
+    AlreadyExists,
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// 相对 [`ConfinedDirHandle`] 执行原子 `no-replace` 发布（硬链或改名）时的错误。
+#[derive(Debug, thiserror::Error)]
+pub enum ConfinedPublishError {
+    #[error("destination already exists")]
+    AlreadyExists,
+    #[error("direct handle-bound hard link is not supported on this platform or filesystem")]
+    LinkUnsupported,
+    #[error("temporary or published file physical identity mismatch")]
+    IdentityMismatch,
+    #[error("confined open error: {0}")]
+    Open(#[from] ConfinedOpenError),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ConfinedPublishError {
+    pub fn into_io_error(self) -> std::io::Error {
+        match self {
+            Self::AlreadyExists => {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination exists")
+            }
+            Self::LinkUnsupported => std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "direct handle-bound hard link unsupported",
+            ),
+            Self::IdentityMismatch => std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "published file physical identity mismatch",
+            ),
+            Self::Open(ConfinedOpenError::Io(e)) => e,
+            Self::Open(ConfinedOpenError::AlreadyExists) => {
+                std::io::Error::new(std::io::ErrorKind::AlreadyExists, "entry exists")
+            }
+            Self::Open(ConfinedOpenError::NotFound) => {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "entry not found")
+            }
+            Self::Open(ConfinedOpenError::PermissionDenied) => {
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")
+            }
+            Self::Open(other) => std::io::Error::other(other.to_string()),
+            Self::Io(e) => e,
+        }
+    }
 }
 
 /// 相对 [`PinnedLibraryRoot`] 执行一次限域实盘 `stat` 探针的结果。
@@ -2206,6 +2255,190 @@ pub(crate) fn parse_confined_rel_path(
         return Err(ConfinedOpenError::InvalidPath);
     }
     Ok(comps)
+}
+
+/// 校验受限目录句柄下的单个直接子文件名（禁止路径分隔符、`.`、`..`、NUL、空串）。
+pub(crate) fn validate_confined_entry_name(
+    name: &str,
+) -> std::result::Result<(), ConfinedOpenError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('\0')
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(ConfinedOpenError::InvalidPath);
+    }
+    Ok(())
+}
+
+/// 查询路径（或其最近已存在祖先）所在物理卷的标识（Unix `st_dev` / Windows `dwVolumeSerialNumber`）。
+///
+/// 用于 `#2480` 按实际物理卷分别预算高水位与并发预留；读不出返 `None`。
+pub fn volume_id_of_path(path: &Path) -> Option<u64> {
+    let mut cur: Option<&Path> = Some(path);
+    while let Some(ancestor) = cur {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            #[allow(clippy::unnecessary_cast)]
+            if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
+                return Some(meta.dev() as u64);
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Some(vol) = windows::windows_volume_id_of_existing(ancestor) {
+                return Some(vol);
+            }
+        }
+        cur = ancestor.parent();
+    }
+    None
+}
+
+/// 查询已打开普通文件句柄的物理元数据（不触碰任何路径名）。
+pub fn stat_open_regular_file(
+    file: &std::fs::File,
+) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+    #[cfg(unix)]
+    {
+        confined_unix::stat_open_regular_file(file)
+    }
+    #[cfg(windows)]
+    {
+        windows::WindowsPinnedRoot::stat_open_regular_file(file)
+    }
+}
+
+/// #2480：受限目录句柄（相对 [`PinnedLibraryRoot`] 逐级不跟随打开或创建）。
+///
+/// 所有临时件创建、原子 `no-replace` 发布、父目录 `fsync` 与按物理身份清理都经此句柄完成，
+/// 杜绝裸路径拼接与 TOCTOU 替换。
+pub struct ConfinedDirHandle {
+    inner: ConfinedDirHandleImpl,
+    identity: PhysicalFileId,
+    volume_id: u64,
+}
+
+#[cfg(unix)]
+type ConfinedDirHandleImpl = confined_unix::UnixConfinedDir;
+#[cfg(windows)]
+type ConfinedDirHandleImpl = windows::WindowsConfinedDir;
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ConfinedDirHandle>();
+};
+
+impl ConfinedDirHandle {
+    /// 本平台是否支持直接绑定已打开文件对象（fd / HANDLE）的无可变名硬链。
+    pub const fn supports_direct_proven_hard_link() -> bool {
+        cfg!(any(target_os = "linux", windows))
+    }
+
+    pub fn identity(&self) -> PhysicalFileId {
+        self.identity
+    }
+
+    pub fn volume_id(&self) -> u64 {
+        self.volume_id
+    }
+
+    /// 在受限目录内不跟随打开已存在的同卷普通文件。
+    pub fn open_regular_file(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(std::fs::File, ConfinedStat), ConfinedOpenError> {
+        validate_confined_entry_name(name)?;
+        self.inner.open_regular_file(name, self.volume_id)
+    }
+
+    /// 在受限目录内以独占不跟随方式（`O_CREAT | O_EXCL | O_NOFOLLOW` / `FILE_CREATE`）新建普通文件。
+    pub fn create_exclusive_file(
+        &self,
+        name: &str,
+    ) -> std::result::Result<(std::fs::File, ConfinedStat), ConfinedOpenError> {
+        validate_confined_entry_name(name)?;
+        self.inner.create_exclusive_file(name, self.volume_id)
+    }
+
+    /// 在受限目录内执行不跟随 `fstatat` / `NtCreateFile(FILE_READ_ATTRIBUTES)` 探针。
+    pub fn stat_nofollow(
+        &self,
+        name: &str,
+    ) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+        validate_confined_entry_name(name)?;
+        self.inner.stat_nofollow(name, self.volume_id)
+    }
+
+    /// 将目录项变更落盘（Unix `fsync(dir_fd)`；Windows NTFS 日志保证，返回 `Ok(())`）。
+    pub fn sync_dir(&self) -> std::io::Result<()> {
+        self.inner.sync_dir()
+    }
+
+    /// 直接绑定已验文件句柄向本目录以 `no-replace` 硬链至 `dest_name`，并立即通过
+    /// `stat_nofollow(dest_name)` 证实其物理身份等于 `staged_identity`。
+    ///
+    /// 绝不退回按可变路径名的 `fs::hard_link`；平台或文件系统不支持时返回
+    /// [`ConfinedPublishError::LinkUnsupported`]。
+    pub fn link_proven_file_no_replace(
+        &self,
+        staged_file: &std::fs::File,
+        staged_identity: PhysicalFileId,
+        dest_name: &str,
+    ) -> std::result::Result<(), ConfinedPublishError> {
+        validate_confined_entry_name(dest_name)?;
+        if staged_identity.volume_id != self.volume_id {
+            return Err(ConfinedPublishError::LinkUnsupported);
+        }
+        self.inner.link_proven_file_no_replace(
+            staged_file,
+            staged_identity,
+            dest_name,
+            self.volume_id,
+        )?;
+        let published = self
+            .stat_nofollow(dest_name)
+            .map_err(ConfinedPublishError::Open)?;
+        if published.identity != staged_identity {
+            return Err(ConfinedPublishError::IdentityMismatch);
+        }
+        Ok(())
+    }
+
+    /// 在本目录内将 `tmp_name`（必须精确匹配 `tmp_identity`）原子 `no-replace` 发布为 `dest_name`。
+    ///
+    /// - Unix：先通过 `stat_nofollow(tmp_name)` 复核 `tmp_identity`，再执行
+    ///   `renameatx_np(RENAME_EXCL)`（macOS）或 `renameat2(RENAME_NOREPLACE)`（Linux），
+    ///   并再次复核 `stat_nofollow(dest_name).identity == tmp_identity`；
+    /// - Windows：直接对 `tmp_file` 句柄调用 `NtSetInformationFile(FileRenameInformation, ReplaceIfExists=FALSE)`
+    ///   相对本目录句柄原子改名并复核物理身份。
+    pub fn rename_no_replace(
+        &self,
+        tmp_file: &std::fs::File,
+        tmp_name: &str,
+        tmp_identity: PhysicalFileId,
+        dest_name: &str,
+    ) -> std::result::Result<(), ConfinedPublishError> {
+        validate_confined_entry_name(tmp_name)?;
+        validate_confined_entry_name(dest_name)?;
+        self.inner
+            .rename_no_replace(tmp_file, tmp_name, tmp_identity, dest_name, self.volume_id)
+    }
+
+    /// 仅当本目录下的 `name` 是普通文件且物理身份精确等于 `expected_identity` 时才删除它；
+    /// 缺失返回 `Ok(false)`，异身份/目录/软链绝不删除并返回 `Ok(false)`。
+    pub fn unlink_if_same_identity(
+        &self,
+        name: &str,
+        expected_identity: PhysicalFileId,
+    ) -> std::result::Result<bool, ConfinedOpenError> {
+        validate_confined_entry_name(name)?;
+        self.inner
+            .unlink_if_same_identity(name, expected_identity, self.volume_id)
+    }
 }
 
 /// #2478 / #2480：已锚定并持有内核目录句柄的可信照片库根。
@@ -2256,7 +2489,7 @@ impl PinnedLibraryRoot {
 
     /// 相对已锚定库根逐级不跟随软链/重解析点打开同卷普通文件，并返回持有的 [`std::fs::File`] 与物理元数据。
     ///
-    /// 供 `2478-A` 读取 `.ppf/library-id`、`stat` 探针以及后续 `2480-A` 持句柄流式内容核验复用。
+    /// 供 `2478-A` 读取 `.ppf/library-id`、`stat` 探针以及 `2480-A` 持句柄流式内容核验复用。
     pub fn open_confined_regular_file(
         &self,
         rel: &str,
@@ -2264,6 +2497,61 @@ impl PinnedLibraryRoot {
         let comps = parse_confined_rel_path(rel)?;
         self.inner
             .open_confined_regular_file(&comps, self.root_identity.volume_id)
+    }
+
+    /// 相对已锚定库根逐级不跟随执行轻量 `fstatat` / 属性探针，不打开文件内容读权限。
+    pub fn stat_confined_regular_file(
+        &self,
+        rel: &str,
+    ) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+        let comps = parse_confined_rel_path(rel)?;
+        self.inner
+            .stat_confined_regular_file(&comps, self.root_identity.volume_id)
+    }
+
+    /// 相对已锚定库根逐级不跟随打开已存在的同卷目录句柄。
+    pub fn open_confined_dir(
+        &self,
+        rel: &str,
+    ) -> std::result::Result<ConfinedDirHandle, ConfinedOpenError> {
+        let comps = parse_confined_rel_path(rel)?;
+        let (inner, identity) = self
+            .inner
+            .open_confined_dir(&comps, self.root_identity.volume_id)?;
+        Ok(ConfinedDirHandle {
+            inner,
+            identity,
+            volume_id: self.root_identity.volume_id,
+        })
+    }
+
+    /// 相对已锚定库根逐级不跟随打开或创建同卷目录句柄。
+    ///
+    /// 返回 `(目标目录句柄, 本次新建子目录所涉及的待 fsync 祖先目录链)`；调用方发布完成后须
+    /// 对目标目录及返回的目录链逐一调用 [`ConfinedDirHandle::sync_dir`]。
+    pub fn open_or_create_confined_dir(
+        &self,
+        rel: &str,
+    ) -> std::result::Result<(ConfinedDirHandle, Vec<ConfinedDirHandle>), ConfinedOpenError> {
+        let comps = parse_confined_rel_path(rel)?;
+        let (dir_pair, created_ancestors) = self
+            .inner
+            .open_or_create_confined_dir(&comps, self.root_identity.volume_id)?;
+        let volume_id = self.root_identity.volume_id;
+        let target = ConfinedDirHandle {
+            inner: dir_pair.0,
+            identity: dir_pair.1,
+            volume_id,
+        };
+        let ancestors = created_ancestors
+            .into_iter()
+            .map(|(inner, identity)| ConfinedDirHandle {
+                inner,
+                identity,
+                volume_id,
+            })
+            .collect();
+        Ok((target, ancestors))
     }
 
     /// 相对已锚定库根执行一次限域实盘 `stat` 探针（不读文件内容）。
@@ -2284,15 +2572,25 @@ mod confined_unix {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
-    use crate::{ConfinedOpenError, ConfinedStat, PhysicalFileId};
+    use crate::{ConfinedOpenError, ConfinedPublishError, ConfinedStat, PhysicalFileId};
 
     pub(crate) struct UnixPinnedRoot {
         fd: OwnedFd,
     }
 
+    pub(crate) struct UnixConfinedDir {
+        fd: OwnedFd,
+    }
+
+    pub(crate) type UnixCreatedDirChain = (
+        (UnixConfinedDir, PhysicalFileId),
+        Vec<(UnixConfinedDir, PhysicalFileId)>,
+    );
+
     fn map_errno(err: std::io::Error) -> ConfinedOpenError {
         match err.raw_os_error() {
             Some(libc::ENOENT) => ConfinedOpenError::NotFound,
+            Some(libc::EEXIST) => ConfinedOpenError::AlreadyExists,
             Some(libc::ELOOP) => ConfinedOpenError::Symlink,
             Some(libc::ENOTDIR) => ConfinedOpenError::NotDirectory,
             Some(libc::EISDIR) => ConfinedOpenError::NotRegularFile,
@@ -2310,12 +2608,365 @@ mod confined_unix {
         Ok(st)
     }
 
+    fn fstatat_nofollow(
+        dir_fd: RawFd,
+        name: &str,
+    ) -> std::result::Result<libc::stat, ConfinedOpenError> {
+        let c = CString::new(name.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: dir_fd 是有效目录句柄，c 是 NUL 结尾 C 串，st 可写。
+        if unsafe { libc::fstatat(dir_fd, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(map_errno(std::io::Error::last_os_error()));
+        }
+        Ok(st)
+    }
+
     #[allow(clippy::unnecessary_cast)]
     fn physical_id_from_stat(st: &libc::stat) -> PhysicalFileId {
         PhysicalFileId {
             volume_id: st.st_dev as u64,
             file_id_lo: st.st_ino as u64,
             file_id_hi: 0,
+        }
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn mtime_ns_from_stat(st: &libc::stat) -> i128 {
+        i128::from(st.st_mtime) * 1_000_000_000 + i128::from(st.st_mtime_nsec)
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn regular_stat_from_raw(
+        st: &libc::stat,
+        expected_volume_id: Option<u64>,
+    ) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(ConfinedOpenError::Symlink);
+        }
+        if ftype != libc::S_IFREG {
+            return Err(ConfinedOpenError::NotRegularFile);
+        }
+        if let Some(vol) = expected_volume_id {
+            if st.st_dev as u64 != vol {
+                return Err(ConfinedOpenError::CrossVolume);
+            }
+        }
+        let Ok(len) = u64::try_from(st.st_size) else {
+            return Err(ConfinedOpenError::NotRegularFile);
+        };
+        Ok(ConfinedStat {
+            len,
+            identity: physical_id_from_stat(st),
+            mtime_ns: mtime_ns_from_stat(st),
+        })
+    }
+
+    fn dup_fd_cloexec(fd: RawFd) -> std::result::Result<OwnedFd, ConfinedOpenError> {
+        // SAFETY: fd 是有效打开描述符，F_DUPFD_CLOEXEC 返回新独立 fd。
+        let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if duped < 0 {
+            return Err(map_errno(std::io::Error::last_os_error()));
+        }
+        // SAFETY: duped 刚由 fcntl 成功返回。
+        Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    fn open_child_dir_nofollow(
+        parent_fd: RawFd,
+        comp: &str,
+        root_volume_id: u64,
+    ) -> std::result::Result<(OwnedFd, PhysicalFileId), ConfinedOpenError> {
+        let c = CString::new(comp.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+        // SAFETY: parent_fd 是本调用期间有效的目录 fd；c 是 NUL 结尾 C 串。
+        let next_raw = unsafe {
+            libc::openat(
+                parent_fd,
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTDIR) {
+                let mut lst: libc::stat = unsafe { std::mem::zeroed() };
+                // SAFETY: parent_fd 有效，c 是 NUL 结尾 C 串，lst 可写。
+                if unsafe {
+                    libc::fstatat(parent_fd, c.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
+                } == 0
+                    && (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                {
+                    return Err(ConfinedOpenError::Symlink);
+                }
+            }
+            return Err(map_errno(err));
+        }
+        // SAFETY: next_raw 刚由 openat 成功返回。
+        let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
+        let st = fstat_fd(next_fd.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err(ConfinedOpenError::NotDirectory);
+        }
+        if st.st_dev as u64 != root_volume_id {
+            return Err(ConfinedOpenError::CrossVolume);
+        }
+        Ok((next_fd, physical_id_from_stat(&st)))
+    }
+
+    pub(crate) fn stat_open_regular_file(
+        file: &std::fs::File,
+    ) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+        let st = fstat_fd(file.as_raw_fd())?;
+        regular_stat_from_raw(&st, None)
+    }
+
+    impl UnixConfinedDir {
+        pub(crate) fn open_regular_file(
+            &self,
+            name: &str,
+            volume_id: u64,
+        ) -> std::result::Result<(std::fs::File, ConfinedStat), ConfinedOpenError> {
+            let c = CString::new(name.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+            // SAFETY: self.fd 是有效目录句柄；c 是 NUL 结尾 C 串。
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if raw < 0 {
+                return Err(map_errno(std::io::Error::last_os_error()));
+            }
+            // SAFETY: raw 刚由 openat 成功返回。
+            let file_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_fd(file_fd.as_raw_fd())?;
+            let stat = regular_stat_from_raw(&st, Some(volume_id))?;
+            Ok((std::fs::File::from(file_fd), stat))
+        }
+
+        pub(crate) fn create_exclusive_file(
+            &self,
+            name: &str,
+            volume_id: u64,
+        ) -> std::result::Result<(std::fs::File, ConfinedStat), ConfinedOpenError> {
+            let c = CString::new(name.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+            // SAFETY: self.fd 是有效目录句柄；c 是 NUL 结尾 C 串。
+            let raw = unsafe {
+                libc::openat(
+                    self.fd.as_raw_fd(),
+                    c.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o644 as libc::c_uint,
+                )
+            };
+            if raw < 0 {
+                return Err(map_errno(std::io::Error::last_os_error()));
+            }
+            // SAFETY: raw 刚由 openat 成功返回。
+            let file_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+            let st = fstat_fd(file_fd.as_raw_fd())?;
+            let stat = regular_stat_from_raw(&st, Some(volume_id))?;
+            Ok((std::fs::File::from(file_fd), stat))
+        }
+
+        pub(crate) fn stat_nofollow(
+            &self,
+            name: &str,
+            volume_id: u64,
+        ) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+            let st = fstatat_nofollow(self.fd.as_raw_fd(), name)?;
+            regular_stat_from_raw(&st, Some(volume_id))
+        }
+
+        pub(crate) fn sync_dir(&self) -> std::io::Result<()> {
+            // SAFETY: self.fd 是本句柄持有的有效目录描述符。
+            if unsafe { libc::fsync(self.fd.as_raw_fd()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        #[cfg(target_os = "linux")]
+        pub(crate) fn link_proven_file_no_replace(
+            &self,
+            staged_file: &std::fs::File,
+            _staged_identity: PhysicalFileId,
+            dest_name: &str,
+            _volume_id: u64,
+        ) -> std::result::Result<(), ConfinedPublishError> {
+            let proc_path = CString::new(format!("/proc/self/fd/{}", staged_file.as_raw_fd()))
+                .map_err(|_| ConfinedPublishError::Open(ConfinedOpenError::InvalidPath))?;
+            let c_dest = CString::new(dest_name.as_bytes())
+                .map_err(|_| ConfinedPublishError::Open(ConfinedOpenError::InvalidPath))?;
+            // SAFETY: proc_path 与 c_dest 均为有效 C 串；AT_SYMLINK_FOLLOW 令内核直接解析
+            // `/proc/self/fd/<fd>` 对应的已打开文件对象，绝不经由可变暂存路径名。
+            let rc = unsafe {
+                libc::linkat(
+                    libc::AT_FDCWD,
+                    proc_path.as_ptr(),
+                    self.fd.as_raw_fd(),
+                    c_dest.as_ptr(),
+                    libc::AT_SYMLINK_FOLLOW,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EEXIST) => Err(ConfinedPublishError::AlreadyExists),
+                Some(
+                    libc::EXDEV
+                    | libc::EOPNOTSUPP
+                    | libc::ENOSYS
+                    | libc::EPERM
+                    | libc::EACCES
+                    | libc::ENOENT
+                    | libc::EINVAL,
+                ) => Err(ConfinedPublishError::LinkUnsupported),
+                _ => Err(ConfinedPublishError::Io(err)),
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        pub(crate) fn link_proven_file_no_replace(
+            &self,
+            _staged_file: &std::fs::File,
+            _staged_identity: PhysicalFileId,
+            _dest_name: &str,
+            _volume_id: u64,
+        ) -> std::result::Result<(), ConfinedPublishError> {
+            // macOS 等 BSD 家族无直接绑定文件描述符的 linkat 系统调用；返回不支持，
+            // 由上层走受控同卷复制 + 相对目录句柄原子 no-replace 发布，绝不退回裸路径 hard_link。
+            Err(ConfinedPublishError::LinkUnsupported)
+        }
+
+        pub(crate) fn rename_no_replace(
+            &self,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] tmp_file: &std::fs::File,
+            tmp_name: &str,
+            tmp_identity: PhysicalFileId,
+            dest_name: &str,
+            volume_id: u64,
+        ) -> std::result::Result<(), ConfinedPublishError> {
+            let pre = self
+                .stat_nofollow(tmp_name, volume_id)
+                .map_err(|_| ConfinedPublishError::IdentityMismatch)?;
+            if pre.identity != tmp_identity {
+                return Err(ConfinedPublishError::IdentityMismatch);
+            }
+            let c_tmp = CString::new(tmp_name.as_bytes())
+                .map_err(|_| ConfinedPublishError::Open(ConfinedOpenError::InvalidPath))?;
+            let c_dest = CString::new(dest_name.as_bytes())
+                .map_err(|_| ConfinedPublishError::Open(ConfinedOpenError::InvalidPath))?;
+
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: self.fd 有效；c_tmp / c_dest 是 NUL 结尾 C 串；RENAME_EXCL 保证原子不覆盖。
+                let rc = unsafe {
+                    libc::renameatx_np(
+                        self.fd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        c_dest.as_ptr(),
+                        libc::RENAME_EXCL,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() == Some(libc::EEXIST) {
+                        return Err(ConfinedPublishError::AlreadyExists);
+                    }
+                    return Err(ConfinedPublishError::Io(err));
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                const LINUX_RENAME_NOREPLACE: libc::c_uint = 1;
+                // SAFETY: self.fd 有效；c_tmp / c_dest 是 NUL 结尾 C 串；RENAME_NOREPLACE 保证原子不覆盖。
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        self.fd.as_raw_fd(),
+                        c_tmp.as_ptr(),
+                        self.fd.as_raw_fd(),
+                        c_dest.as_ptr(),
+                        LINUX_RENAME_NOREPLACE,
+                    )
+                };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::EEXIST) => return Err(ConfinedPublishError::AlreadyExists),
+                        Some(libc::ENOSYS | libc::EINVAL) => {
+                            // 极少数不支持 RENAME_NOREPLACE 的文件系统：仅用直接绑句柄的 linkat +
+                            // 同物理身份 unlink，仍不覆盖任何目标。
+                            self.link_proven_file_no_replace(
+                                tmp_file,
+                                tmp_identity,
+                                dest_name,
+                                volume_id,
+                            )?;
+                            let _ = self.unlink_if_same_identity(tmp_name, tmp_identity, volume_id);
+                        }
+                        _ => return Err(ConfinedPublishError::Io(err)),
+                    }
+                }
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let _ = (c_tmp, c_dest);
+                return Err(ConfinedPublishError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "atomic no-replace rename unsupported on this unix target",
+                )));
+            }
+
+            let post = self
+                .stat_nofollow(dest_name, volume_id)
+                .map_err(|_| ConfinedPublishError::IdentityMismatch)?;
+            if post.identity != tmp_identity {
+                return Err(ConfinedPublishError::IdentityMismatch);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn unlink_if_same_identity(
+            &self,
+            name: &str,
+            expected_identity: PhysicalFileId,
+            volume_id: u64,
+        ) -> std::result::Result<bool, ConfinedOpenError> {
+            let st = match fstatat_nofollow(self.fd.as_raw_fd(), name) {
+                Ok(st) => st,
+                Err(ConfinedOpenError::NotFound) => return Ok(false),
+                Err(e) => return Err(e),
+            };
+            let stat = match regular_stat_from_raw(&st, Some(volume_id)) {
+                Ok(s) => s,
+                Err(_) => return Ok(false),
+            };
+            if stat.identity != expected_identity {
+                return Ok(false);
+            }
+            let c = CString::new(name.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
+            // SAFETY: self.fd 是有效目录句柄；c 是 NUL 结尾 C 串；flags=0 绝不删目录。
+            if unsafe { libc::unlinkat(self.fd.as_raw_fd(), c.as_ptr(), 0) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOENT) {
+                    return Ok(false);
+                }
+                return Err(map_errno(err));
+            }
+            Ok(true)
         }
     }
 
@@ -2360,6 +3011,118 @@ mod confined_unix {
             Ok((Self { fd }, canonical_root, root_identity))
         }
 
+        fn walk_parents(
+            &self,
+            parents: &[&str],
+            root_volume_id: u64,
+        ) -> std::result::Result<Option<(OwnedFd, PhysicalFileId)>, ConfinedOpenError> {
+            let mut held: Option<(OwnedFd, PhysicalFileId)> = None;
+            let mut cur_fd = self.fd.as_raw_fd();
+            for comp in parents {
+                let (next_fd, next_id) = open_child_dir_nofollow(cur_fd, comp, root_volume_id)?;
+                cur_fd = next_fd.as_raw_fd();
+                held = Some((next_fd, next_id));
+            }
+            Ok(held)
+        }
+
+        pub(crate) fn open_confined_dir(
+            &self,
+            comps: &[&str],
+            root_volume_id: u64,
+        ) -> std::result::Result<(UnixConfinedDir, PhysicalFileId), ConfinedOpenError> {
+            let Some((fd, identity)) = self.walk_parents(comps, root_volume_id)? else {
+                return Err(ConfinedOpenError::InvalidPath);
+            };
+            Ok((UnixConfinedDir { fd }, identity))
+        }
+
+        pub(crate) fn open_or_create_confined_dir(
+            &self,
+            comps: &[&str],
+            root_volume_id: u64,
+        ) -> std::result::Result<UnixCreatedDirChain, ConfinedOpenError> {
+            if comps.is_empty() {
+                return Err(ConfinedOpenError::InvalidPath);
+            }
+            let mut held: Option<(OwnedFd, PhysicalFileId)> = None;
+            let mut created_ancestors: Vec<(UnixConfinedDir, PhysicalFileId)> = Vec::new();
+
+            for comp in comps {
+                let cur_fd = held
+                    .as_ref()
+                    .map_or_else(|| self.fd.as_raw_fd(), |(fd, _)| fd.as_raw_fd());
+                match open_child_dir_nofollow(cur_fd, comp, root_volume_id) {
+                    Ok((next_fd, next_id)) => {
+                        held = Some((next_fd, next_id));
+                    }
+                    Err(ConfinedOpenError::NotFound) => {
+                        let c = CString::new(comp.as_bytes())
+                            .map_err(|_| ConfinedOpenError::InvalidPath)?;
+                        // SAFETY: cur_fd 是有效目录句柄；c 是 NUL 结尾 C 串。
+                        let mk = unsafe { libc::mkdirat(cur_fd, c.as_ptr(), 0o755) };
+                        let created = if mk == 0 {
+                            true
+                        } else {
+                            let err = std::io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::EEXIST) {
+                                false
+                            } else {
+                                return Err(map_errno(err));
+                            }
+                        };
+                        if created {
+                            if let Some((parent_fd, parent_id)) = held.take() {
+                                let (next_fd, next_id) = open_child_dir_nofollow(
+                                    parent_fd.as_raw_fd(),
+                                    comp,
+                                    root_volume_id,
+                                )?;
+                                created_ancestors
+                                    .push((UnixConfinedDir { fd: parent_fd }, parent_id));
+                                held = Some((next_fd, next_id));
+                                continue;
+                            } else {
+                                let root_dup = dup_fd_cloexec(self.fd.as_raw_fd())?;
+                                let root_st = fstat_fd(root_dup.as_raw_fd())?;
+                                let root_id = physical_id_from_stat(&root_st);
+                                created_ancestors.push((UnixConfinedDir { fd: root_dup }, root_id));
+                            }
+                        }
+                        let (next_fd, next_id) =
+                            open_child_dir_nofollow(cur_fd, comp, root_volume_id)?;
+                        held = Some((next_fd, next_id));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            let Some((final_fd, final_id)) = held else {
+                return Err(ConfinedOpenError::InvalidPath);
+            };
+            Ok((
+                (UnixConfinedDir { fd: final_fd }, final_id),
+                created_ancestors,
+            ))
+        }
+
+        pub(crate) fn stat_confined_regular_file(
+            &self,
+            comps: &[&str],
+            root_volume_id: u64,
+        ) -> std::result::Result<ConfinedStat, ConfinedOpenError> {
+            let Some((last, parents)) = comps.split_last() else {
+                return Err(ConfinedOpenError::InvalidPath);
+            };
+            let held = self.walk_parents(parents, root_volume_id)?;
+            let cur_fd = held
+                .as_ref()
+                .map_or_else(|| self.fd.as_raw_fd(), |(fd, _)| fd.as_raw_fd());
+            let st = fstatat_nofollow(cur_fd, last)?;
+            drop(held);
+            regular_stat_from_raw(&st, Some(root_volume_id))
+        }
+
         #[allow(clippy::unnecessary_cast)]
         pub(crate) fn open_confined_regular_file(
             &self,
@@ -2369,47 +3132,10 @@ mod confined_unix {
             let Some((last, parents)) = comps.split_last() else {
                 return Err(ConfinedOpenError::InvalidPath);
             };
-            let mut held_dir: Option<OwnedFd> = None;
-            let mut cur_fd = self.fd.as_raw_fd();
-
-            for comp in parents {
-                let c =
-                    CString::new(comp.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
-                // SAFETY: cur_fd 是本调用生命周期内有效的目录 fd；c 是 NUL 结尾 C 串。
-                let next_raw = unsafe {
-                    libc::openat(
-                        cur_fd,
-                        c.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                    )
-                };
-                if next_raw < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.raw_os_error() == Some(libc::ENOTDIR) {
-                        let mut lst: libc::stat = unsafe { std::mem::zeroed() };
-                        // SAFETY: cur_fd 有效，c 是 NUL 结尾 C 串，lst 可写。
-                        if unsafe {
-                            libc::fstatat(cur_fd, c.as_ptr(), &mut lst, libc::AT_SYMLINK_NOFOLLOW)
-                        } == 0
-                            && (lst.st_mode & libc::S_IFMT) == libc::S_IFLNK
-                        {
-                            return Err(ConfinedOpenError::Symlink);
-                        }
-                    }
-                    return Err(map_errno(err));
-                }
-                // SAFETY: next_raw 刚由 openat 成功返回。
-                let next_fd = unsafe { OwnedFd::from_raw_fd(next_raw) };
-                let st = fstat_fd(next_fd.as_raw_fd())?;
-                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
-                    return Err(ConfinedOpenError::NotDirectory);
-                }
-                if st.st_dev as u64 != root_volume_id {
-                    return Err(ConfinedOpenError::CrossVolume);
-                }
-                cur_fd = next_fd.as_raw_fd();
-                held_dir = Some(next_fd);
-            }
+            let held = self.walk_parents(parents, root_volume_id)?;
+            let cur_fd = held
+                .as_ref()
+                .map_or_else(|| self.fd.as_raw_fd(), |(fd, _)| fd.as_raw_fd());
 
             let c_last =
                 CString::new(last.as_bytes()).map_err(|_| ConfinedOpenError::InvalidPath)?;
@@ -2422,26 +3148,14 @@ mod confined_unix {
                     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 )
             };
-            drop(held_dir);
+            drop(held);
             if file_raw < 0 {
                 return Err(map_errno(std::io::Error::last_os_error()));
             }
             // SAFETY: file_raw 刚由 openat 成功返回。
             let file_fd = unsafe { OwnedFd::from_raw_fd(file_raw) };
             let st = fstat_fd(file_fd.as_raw_fd())?;
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                return Err(ConfinedOpenError::NotRegularFile);
-            }
-            if st.st_dev as u64 != root_volume_id {
-                return Err(ConfinedOpenError::CrossVolume);
-            }
-            let Ok(len) = u64::try_from(st.st_size) else {
-                return Err(ConfinedOpenError::NotRegularFile);
-            };
-            let stat = ConfinedStat {
-                len,
-                identity: physical_id_from_stat(&st),
-            };
+            let stat = regular_stat_from_raw(&st, Some(root_volume_id))?;
             Ok((std::fs::File::from(file_fd), stat))
         }
     }

@@ -70,6 +70,40 @@ pub struct FlowReceipt {
     pub content_hash: Vec<u8>,
 }
 
+/// #2480：`0018` schema 下某条 `flow_delivery` 记录的权威快照，用于健康重绑与坏件重开 CAS。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbGrantSnapshot {
+    pub state: FlowGrantState,
+    pub lease_token: String,
+    pub receipt_id: Option<String>,
+    pub content_hash: Vec<u8>,
+}
+
+impl From<&FlowGrant> for DbGrantSnapshot {
+    fn from(grant: &FlowGrant) -> Self {
+        Self {
+            state: grant.state,
+            lease_token: grant.lease_token.clone(),
+            receipt_id: grant.receipt_id.clone(),
+            content_hash: grant.content_hash.clone(),
+        }
+    }
+}
+
+/// #2480：已完成交付记录在同事务内健康重绑（保留原 `receipt_id`）并写入来源/配对的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowRebindOutcome {
+    /// 已在 `BEGIN IMMEDIATE` 内核验实盘身份并原子完成 `lease_token`/`provider` 重绑与来源/配对写入。
+    Rebound {
+        albums_changed: bool,
+        pair_changed: bool,
+    },
+    /// `flow_delivery` 行已不再匹配预期快照（`state`/`lease_token`/`receipt_id`/`content_hash` 发生变化）。
+    SnapshotMismatch,
+    /// 资产缺失或事务提交门实盘复核未通过。
+    AssetMissing,
+}
+
 /// 去重快路在单事务内完成交付记录并写入 `asset_source`（及可选 `asset_pair`）的三态结果（#2149 / #2264）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowDuplicateCompleteOutcome {
@@ -323,13 +357,7 @@ impl Db {
         .await
     }
 
-    /// 去重快路（NET-20 / #2149 / #2264）单事务完成：
-    /// 1. 在同一写事务内确认 `grant.content_hash`（或 `asset_alias` 替换后的目标资产）仍在 `asset` 表；
-    ///    若资产已被并发删除，不改写 `flow_delivery`、返回 [`FlowDuplicateCompleteOutcome::AssetMissing`]；
-    /// 2. 在同一写事务内将 `state = 'active'` 跃迁为 `'completed'`；若已被取消/完成则返回
-    ///    [`FlowDuplicateCompleteOutcome::GrantNotActive`] 且不触碰 `asset_source` / `asset_pair`；
-    /// 3. 在同一写事务内把本次设备交图写入 `asset_source`（及可选来源相册），并在携带 `pair` 时同事务写入 `asset_pair`；
-    ///    任意写入失败整笔事务回滚，`flow_delivery` 保持 `active` 可安全重试，杜绝「回执已成但配对缺失」。
+    /// 去重快路（NET-20 / #2149 / #2264）单事务完成（无额外磁盘复核回调的兼容入口）。
     #[allow(clippy::too_many_arguments)]
     pub async fn complete_flow_grant_with_source_and_pair(
         &self,
@@ -341,10 +369,43 @@ impl Db {
         pair: Option<&crate::AssetPair>,
         now_ms: i64,
     ) -> Result<FlowDuplicateCompleteOutcome> {
+        self.complete_flow_grant_verified_with_source_and_pair(
+            grant,
+            receipt_id,
+            file_name,
+            source_kind,
+            source_album,
+            pair,
+            now_ms,
+            |_, _, _| true,
+        )
+        .await
+    }
+
+    /// #2480：带 `BEGIN IMMEDIATE` 提交门实盘复核回调的单事务去重完成：
+    /// 1. 在同一写事务内直接查 `asset` 主行优先，仅主行缺失时再回退查 `asset_alias`；
+    /// 2. 在持写事务锁期间调用 `confirm_disk(&asset_hash, &rel_path, bytes)` 复核相对可信根的轻量
+    ///    `fstatat` 身份，失配即回滚并返回 [`FlowDuplicateCompleteOutcome::AssetMissing`]；
+    /// 3. 原子将 `state = 'active'` 跃迁为 `'completed'` 并写入 `asset_source` / 可选 `asset_pair`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_flow_grant_verified_with_source_and_pair<F>(
+        &self,
+        grant: &FlowGrant,
+        receipt_id: &str,
+        file_name: &str,
+        source_kind: &str,
+        source_album: Option<String>,
+        pair: Option<&crate::AssetPair>,
+        now_ms: i64,
+        confirm_disk: F,
+    ) -> Result<FlowDuplicateCompleteOutcome>
+    where
+        F: FnOnce(&[u8], &str, i64) -> bool,
+    {
         let mut tx = self.begin_immediate().await?;
 
-        let direct: Option<(Vec<u8>, String)> =
-            sqlx::query_as("SELECT hash, rel_path FROM asset WHERE hash = ?1")
+        let direct: Option<(Vec<u8>, String, i64)> =
+            sqlx::query_as("SELECT hash, rel_path, bytes FROM asset WHERE hash = ?1")
                 .bind(&grant.content_hash)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -358,7 +419,7 @@ impl Db {
                         .await?;
                 match alias {
                     Some((target,)) => {
-                        sqlx::query_as("SELECT hash, rel_path FROM asset WHERE hash = ?1")
+                        sqlx::query_as("SELECT hash, rel_path, bytes FROM asset WHERE hash = ?1")
                             .bind(&target)
                             .fetch_optional(&mut *tx)
                             .await?
@@ -367,9 +428,12 @@ impl Db {
                 }
             }
         };
-        let Some((asset_hash, rel_path)) = resolved else {
+        let Some((asset_hash, rel_path, asset_bytes)) = resolved else {
             return Ok(FlowDuplicateCompleteOutcome::AssetMissing);
         };
+        if !confirm_disk(&asset_hash, &rel_path, asset_bytes) {
+            return Ok(FlowDuplicateCompleteOutcome::AssetMissing);
+        }
 
         let updated = sqlx::query(
             "UPDATE flow_delivery SET state = 'completed', receipt_id = ?
@@ -411,6 +475,168 @@ impl Db {
             albums_changed,
             pair_changed,
         })
+    }
+
+    /// #2480：健康已完成元组单事务重绑（`NET-22`）：
+    /// - 核对 `(state='completed', old_lease_token, old_receipt_id, content_hash)` 并**保留原 `receipt_id`**；
+    /// - 在 `BEGIN IMMEDIATE` 事务内直查 `asset` 优先于 `asset_alias`，并通过 `confirm_disk` 复核实盘物理身份；
+    /// - 同事务写入 `asset_source`（及来源相册）与可选 `asset_pair`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rebind_completed_flow_grant_with_source_and_pair<F>(
+        &self,
+        grant: &FlowGrant,
+        expected_snap: &DbGrantSnapshot,
+        file_name: &str,
+        source_kind: &str,
+        source_album: Option<String>,
+        pair: Option<&crate::AssetPair>,
+        now_ms: i64,
+        confirm_disk: F,
+    ) -> Result<FlowRebindOutcome>
+    where
+        F: FnOnce(&[u8], &str, i64) -> bool,
+    {
+        if expected_snap.state != FlowGrantState::Completed {
+            return Ok(FlowRebindOutcome::SnapshotMismatch);
+        }
+        let Some(expected_receipt_id) = expected_snap.receipt_id.as_deref() else {
+            return Ok(FlowRebindOutcome::SnapshotMismatch);
+        };
+        let mut tx = self.begin_immediate().await?;
+
+        let direct: Option<(Vec<u8>, String, i64)> =
+            sqlx::query_as("SELECT hash, rel_path, bytes FROM asset WHERE hash = ?1")
+                .bind(&grant.content_hash)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let resolved = match direct {
+            Some(found) => Some(found),
+            None => {
+                let alias: Option<(Vec<u8>,)> =
+                    sqlx::query_as("SELECT new_hash FROM asset_alias WHERE old_hash = ?1")
+                        .bind(&grant.content_hash)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                match alias {
+                    Some((target,)) => {
+                        sqlx::query_as("SELECT hash, rel_path, bytes FROM asset WHERE hash = ?1")
+                            .bind(&target)
+                            .fetch_optional(&mut *tx)
+                            .await?
+                    }
+                    None => None,
+                }
+            }
+        };
+        let Some((asset_hash, rel_path, asset_bytes)) = resolved else {
+            return Ok(FlowRebindOutcome::AssetMissing);
+        };
+        if !confirm_disk(&asset_hash, &rel_path, asset_bytes) {
+            return Ok(FlowRebindOutcome::AssetMissing);
+        }
+
+        let updated = sqlx::query(
+            "UPDATE flow_delivery
+             SET lease_token = ?1, provider = ?2, last_resumed_ms = ?3
+             WHERE pairing_id = ?4 AND queue_sequence = ?5
+               AND state = 'completed'
+               AND lease_token = ?6
+               AND receipt_id = ?7
+               AND content_hash = ?8",
+        )
+        .bind(&grant.lease_token)
+        .bind(&grant.provider)
+        .bind(now_ms)
+        .bind(&grant.pairing_id)
+        .bind(grant.queue_sequence)
+        .bind(&expected_snap.lease_token)
+        .bind(expected_receipt_id)
+        .bind(&expected_snap.content_hash)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            return Ok(FlowRebindOutcome::SnapshotMismatch);
+        }
+
+        let albums_changed = crate::source_repo::record_source_delivery_tx(
+            &mut tx,
+            &crate::AssetSource {
+                hash: asset_hash,
+                rel_path,
+                src_device: grant.node_id.clone(),
+                file_name: file_name.to_string(),
+                source_kind: source_kind.to_string(),
+                source_album,
+                added_at: now_ms,
+            },
+        )
+        .await?;
+
+        let pair_changed = match pair {
+            Some(p) => crate::source_repo::upsert_asset_pair_tx(&mut tx, p).await?,
+            None => false,
+        };
+
+        tx.commit().await?;
+        Ok(FlowRebindOutcome::Rebound {
+            albums_changed,
+            pair_changed,
+        })
+    }
+
+    /// #2480：已证坏件的 `completed` 行绑定旧快照 CAS 重开为干净 `active`（清 `receipt_id = NULL`）。
+    ///
+    /// 仅由携带有效 `provider` 的明确 `flow.offer` 所有者在通过容量准入后调用，绝不误伤并发产生的新终态。
+    pub async fn reopen_corrupt_completed_flow_grant_cas(
+        &self,
+        grant: &FlowGrant,
+        expected_snap: &DbGrantSnapshot,
+        now_ms: i64,
+    ) -> Result<bool> {
+        if expected_snap.state != FlowGrantState::Completed {
+            return Ok(false);
+        }
+        let Some(expected_receipt_id) = expected_snap.receipt_id.as_deref() else {
+            return Ok(false);
+        };
+        let result = sqlx::query(
+            "UPDATE flow_delivery
+             SET lease_token = ?1,
+                 provider = ?2,
+                 file_name = ?3,
+                 media_type = ?4,
+                 state = 'active',
+                 receipt_id = NULL,
+                 last_resumed_ms = ?5,
+                 source = ?6,
+                 pair_group_id = ?7,
+                 pair_role = ?8,
+                 pair_kind = ?9,
+                 pair_primary_hash = ?10
+             WHERE pairing_id = ?11 AND queue_sequence = ?12
+               AND state = 'completed'
+               AND lease_token = ?13
+               AND receipt_id = ?14
+               AND content_hash = ?15",
+        )
+        .bind(&grant.lease_token)
+        .bind(&grant.provider)
+        .bind(&grant.file_name)
+        .bind(&grant.media_type)
+        .bind(now_ms)
+        .bind(&grant.source)
+        .bind(&grant.pair_group_id)
+        .bind(&grant.pair_role)
+        .bind(&grant.pair_kind)
+        .bind(&grant.pair_primary_hash)
+        .bind(&grant.pairing_id)
+        .bind(grant.queue_sequence)
+        .bind(&expected_snap.lease_token)
+        .bind(expected_receipt_id)
+        .bind(&expected_snap.content_hash)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// The receipt adapter reads only completed rows; active/cancelled work
@@ -979,5 +1205,127 @@ mod tests {
             .unwrap()
             .expect("asset_pair must be written atomically");
         assert_eq!(stored_pair.companion_hash, companion_hash);
+    }
+
+    /// #2480：健康已完成元组单事务重绑保留原 `receipt_id` 且受 `confirm_disk` 与旧快照 CAS 守护；
+    /// 坏件重开 CAS 严格比对 `(state, lease_token, receipt_id, content_hash)`，不误伤并发终态。
+    #[tokio::test]
+    async fn rebind_and_reopen_cas_enforce_snapshot_and_disk_confirm() {
+        use super::{DbGrantSnapshot, FlowRebindOutcome};
+        use crate::Asset;
+
+        let db = paired_db("pairing").await;
+        let hash = vec![0x77; 32];
+        db.insert_asset(&Asset {
+            hash: hash.clone(),
+            rel_path: "originals/dev/77.jpg".into(),
+            media_type: "image/jpeg".into(),
+            bytes: 256,
+            taken_at: Some(100),
+            width: None,
+            height: None,
+            src_device: vec![9; 32],
+            added_at: 100,
+            thumb_state: 0,
+            duration_ms: None,
+            thumbhash: None,
+            meta_state: 0,
+        })
+        .await
+        .unwrap();
+
+        let g1 = grant(0x77, FlowGrantState::Active, 70);
+        db.upsert_flow_grant(&g1).await.unwrap();
+        assert!(db.complete_flow_grant(&g1, "rcpt-orig-70").await.unwrap());
+        let completed = db
+            .flow_grant(&[9; 32], "pairing", 70)
+            .await
+            .unwrap()
+            .unwrap();
+        let snap1 = DbGrantSnapshot::from(&completed);
+
+        let mut g2 = g1.clone();
+        g2.lease_token = "lease-70-v2".into();
+        g2.provider = "provider-v2".into();
+
+        // 磁盘复核拒绝 ⇒ 事务回滚，原 lease/receipt/asset_source 一字未动。
+        assert_eq!(
+            db.rebind_completed_flow_grant_with_source_and_pair(
+                &g2,
+                &snap1,
+                "70.jpg",
+                "library",
+                Some("AlbumA".into()),
+                None,
+                5000,
+                |_, _, _| false,
+            )
+            .await
+            .unwrap(),
+            FlowRebindOutcome::AssetMissing
+        );
+        assert_eq!(
+            db.flow_grant(&[9; 32], "pairing", 70)
+                .await
+                .unwrap()
+                .unwrap()
+                .lease_token,
+            "lease-70"
+        );
+        assert!(db.list_asset_sources(&hash).await.unwrap().is_empty());
+
+        // 磁盘复核通过 ⇒ 保留原 receipt_id，更新 lease/provider，同事务写 asset_source 与相册。
+        assert_eq!(
+            db.rebind_completed_flow_grant_with_source_and_pair(
+                &g2,
+                &snap1,
+                "70.jpg",
+                "library",
+                Some("AlbumA".into()),
+                None,
+                5001,
+                |h, rel, bytes| h == hash.as_slice()
+                    && rel == "originals/dev/77.jpg"
+                    && bytes == 256,
+            )
+            .await
+            .unwrap(),
+            FlowRebindOutcome::Rebound {
+                albums_changed: true,
+                pair_changed: false,
+            }
+        );
+        let rebound = db
+            .flow_grant(&[9; 32], "pairing", 70)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rebound.lease_token, "lease-70-v2");
+        assert_eq!(rebound.receipt_id.as_deref(), Some("rcpt-orig-70"));
+        assert_eq!(db.list_asset_sources(&hash).await.unwrap().len(), 1);
+
+        // 用过期快照 snap1 尝试 CAS 重开 ⇒ 必须被拒（0 行受影响）。
+        let mut g3 = g2.clone();
+        g3.lease_token = "lease-70-v3".into();
+        g3.provider = "provider-v3".into();
+        assert!(!db
+            .reopen_corrupt_completed_flow_grant_cas(&g3, &snap1, 5002)
+            .await
+            .unwrap());
+
+        // 用最新快照 CAS 重开 ⇒ 翻为 active 且清空 receipt_id。
+        let snap2 = DbGrantSnapshot::from(&rebound);
+        assert!(db
+            .reopen_corrupt_completed_flow_grant_cas(&g3, &snap2, 5003)
+            .await
+            .unwrap());
+        let reopened = db
+            .flow_grant(&[9; 32], "pairing", 70)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.state, FlowGrantState::Active);
+        assert_eq!(reopened.receipt_id, None);
+        assert_eq!(reopened.lease_token, "lease-70-v3");
     }
 }
