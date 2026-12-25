@@ -1504,8 +1504,17 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
             maxEvidenceAgeMs: 10_000,
             maxReverifyRetriesPerBatch: 2
         )
-        let recoverRes = try await recoverExec.executeDeletion(plan: plan4)
+        let recoverProgresses = Locked<[SafeCleanupBatchProgress]>([])
+        let recoverRes = try await recoverExec.executeDeletion(plan: plan4) { progress in
+            recoverProgresses.update { $0.append(progress) }
+        }
         XCTAssertEqual(recoverRes.systemDeletedCount, 4)
+        XCTAssertEqual(recoverRes.committedBatches, 2)
+        XCTAssertEqual(recoverRes.totalBatches, 2)
+        XCTAssertEqual(recoverProgresses.get(), [
+            SafeCleanupBatchProgress(currentBatch: 1, totalBatches: 1),
+            SafeCleanupBatchProgress(currentBatch: 2, totalBatches: 2),
+        ])
         XCTAssertEqual(recoverDeleter.deleteCalls, [["id-1", "id-2"], ["id-3", "id-4"]])
 
         // 4. SYSTEM_CONFIRMED vs SUBMITTED_UNKNOWN 崩溃隔离与 file store 跨重启验证
@@ -1768,7 +1777,44 @@ final class SafeCleanupWireAndExecutorTests: XCTestCase {
         try casStore.promoteToSystemConfirmed(recA.markedSystemConfirmed())
         XCTAssertThrowsError(try casStore.claimSubmittedUnknown(recB), "槽内存在未结算 SYSTEM_CONFIRMED 时必须拒绝新预登记覆盖")
 
-        // 4. 跨配对对账隔离：新配对 pair-2（或未配对 nil）重启见到旧配对 pair-1 的 SYSTEM_CONFIRMED -> 0 写入新账本并清槽
+        // 4. 跨配对对账隔离：
+        //    (a) 活跃配对为 pair-2 且槽内持有 pair-2 的 SYSTEM_CONFIRMED 时，提交旧配对 pair-1 的计划必须先被拒绝，绝不得误清 pair-2 确认记录
+        let activePairBDir = FileManager.default.temporaryDirectory.appendingPathComponent("journal-stale-plan-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: activePairBDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: activePairBDir) }
+        let pairBStore = FileSafeCleanupBatchJournalStore(directory: activePairBDir)
+        let pairBRec = SafeCleanupPendingBatchRecord(
+            phase: .submittedUnknown,
+            batchAttemptId: "att-pair-B",
+            pairingId: "pair-2",
+            submittedIds: ["id-r2"],
+            items: [SafeCleanupJournalItem(from: c2)],
+            createdAtMs: 2_000
+        )
+        try pairBStore.claimSubmittedUnknown(pairBRec)
+        try pairBStore.promoteToSystemConfirmed(pairBRec.markedSystemConfirmed())
+        let stalePlanCommitter = MockCommitter()
+        let stalePlanExec = SafeCleanupExecutor(
+            verifier: MockVerifier(defaultBinding: makeBinding(pairingId: "pair-2")),
+            deleter: MockDeleter(),
+            ledgerCommitter: stalePlanCommitter,
+            journalStore: FileSafeCleanupBatchJournalStore(directory: activePairBDir),
+            livePairingIdProvider: { "pair-2" }
+        )
+        do {
+            _ = try await stalePlanExec.executeDeletion(plan: plan1) // plan1 绑定 pair-1 != live pair-2
+            XCTFail("expected bindingMismatch before reconcile")
+        } catch let err as SafeCleanupError {
+            if case .bindingMismatch = err {} else { XCTFail("unexpected \(err)") }
+        }
+        XCTAssertEqual(
+            try FileSafeCleanupBatchJournalStore(directory: activePairBDir).load()?.batchAttemptId,
+            "att-pair-B",
+            "旧配对计划被拒时绝不得误清当前活跃配对的 SYSTEM_CONFIRMED 记录"
+        )
+        XCTAssertTrue(stalePlanCommitter.committedBatches.isEmpty)
+
+        //    (b) 新配对 pair-2 重启见到旧配对 pair-1 的 SYSTEM_CONFIRMED -> 0 写入新账本并清槽
         let crossPairCommitter = MockCommitter()
         let crossPairExec = SafeCleanupExecutor(
             verifier: MockVerifier(defaultBinding: makeBinding(pairingId: "pair-2")),

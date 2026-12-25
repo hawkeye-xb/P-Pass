@@ -389,18 +389,24 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
             throw SafeCleanupError.bindingMismatch("verified plan is missing a valid VerifyBinding")
         }
 
+        // 先校验计划绑定配对仍为当前活跃配对，防止旧配对计划误触发对账清除当前配对的 SYSTEM_CONFIRMED 记录
+        guard livePairingIdProvider() == planBinding.pairingId else {
+            throw SafeCleanupError.bindingMismatch("verified plan pairing does not match active pairing")
+        }
+
         // 先对账单槽持久日志：仅当归属当前有效配对的 SYSTEM_CONFIRMED 补完账并清槽后才允许开启新批；
         // 若属旧配对残留则隔离清槽不写新账本；若属崩溃遗留 SUBMITTED_UNKNOWN 则清槽计 0 成功。
-        try reconcilePendingJournal(expectedPairingId: planBinding.pairingId)
+        try reconcilePendingJournal()
 
         struct PendingBatchSlice {
             let candidates: [SafeCleanupCandidate]
             let retryCount: Int
+            let advancesProgressIndex: Bool
         }
 
         var queue: [PendingBatchSlice] = stride(from: 0, to: items.count, by: deleteBatchMax).map { start in
             let end = min(start + deleteBatchMax, items.count)
-            return PendingBatchSlice(candidates: Array(items[start..<end]), retryCount: 0)
+            return PendingBatchSlice(candidates: Array(items[start..<end]), retryCount: 0, advancesProgressIndex: true)
         }
 
         var systemDeletedCount = 0
@@ -452,23 +458,23 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
             let currentBatch = slice.candidates
             let retryCount = slice.retryCount
 
-            // 开批前复核单槽已清空（防止遗留 SYSTEM_CONFIRMED 期间开启下一批）
+            // MARK: 第 1 步前守卫 — 先核验当前活跃配对未变，再复核单槽已清空，绝不拿旧计划配对误清当前配对确认记录
+            guard livePairingIdProvider() == planBinding.pairingId else {
+                throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed before batch verification"))
+            }
             do {
-                try reconcilePendingJournal(expectedPairingId: planBinding.pairingId)
+                try reconcilePendingJournal()
             } catch {
                 throw wrapIfPartial(error)
             }
 
-            if retryCount == 0 {
+            if slice.advancesProgressIndex {
                 batchIndex += 1
                 totalBatchesEstimate = max(totalBatchesEstimate, batchIndex + queue.count)
                 onProgress?(SafeCleanupBatchProgress(currentBatch: batchIndex, totalBatches: totalBatchesEstimate))
             }
 
             // MARK: 第 1 步 — 记录单调时钟 oldestEvidenceAtMs，串行强绑定复核本批全部必需哈希（<= 200/块）
-            guard livePairingIdProvider() == planBinding.pairingId else {
-                throw wrapIfPartial(SafeCleanupError.bindingMismatch("active pairing changed before batch verification"))
-            }
 
             let requiredHashes: [String]
             do {
@@ -599,14 +605,16 @@ public final class SafeCleanupExecutor: @unchecked Sendable {
                     if retryCount < maxReverifyRetriesPerBatch {
                         let nextRetry = retryCount + 1
                         if currentBatch.count > 1 {
-                            // 折半后的前后两半均继承 retryCount + 1，严格封顶原批次总重试次数为 maxReverifyRetriesPerBatch
+                            // 折半后的前后两半均继承 retryCount + 1，严格封顶原批次总重试次数为 maxReverifyRetriesPerBatch；
+                            // 后半作为新增子批次递增进度与总批数，前半沿用当前批次序号。
                             let mid = currentBatch.count / 2
                             let firstHalf = Array(currentBatch[0..<mid])
                             let secondHalf = Array(currentBatch[mid..<currentBatch.count])
-                            queue.insert(PendingBatchSlice(candidates: secondHalf, retryCount: nextRetry), at: 0)
-                            queue.insert(PendingBatchSlice(candidates: firstHalf, retryCount: nextRetry), at: 0)
+                            totalBatchesEstimate += 1
+                            queue.insert(PendingBatchSlice(candidates: secondHalf, retryCount: nextRetry, advancesProgressIndex: true), at: 0)
+                            queue.insert(PendingBatchSlice(candidates: firstHalf, retryCount: nextRetry, advancesProgressIndex: false), at: 0)
                         } else {
-                            queue.insert(PendingBatchSlice(candidates: currentBatch, retryCount: nextRetry), at: 0)
+                            queue.insert(PendingBatchSlice(candidates: currentBatch, retryCount: nextRetry, advancesProgressIndex: false), at: 0)
                         }
                         continue
                     }

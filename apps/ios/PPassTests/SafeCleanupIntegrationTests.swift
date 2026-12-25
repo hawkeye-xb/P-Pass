@@ -1670,10 +1670,22 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             XCTAssertEqual(SafeCleanupSheetModel.errorMessage(for: .localStateChanged), L.s("ios_cleanup_error_reverify_changed"))
         }
 
-        // 5. DeviceRemovalController 遇到 ledgerCommitFailed == true：保留 systemDeletedCount 并展示待补账提示而非纯成功文案
+        // 5. DeviceRemovalController 遇到 ledgerCommitFailed == true：保留 systemDeletedCount(1) 并展示待补账提示而非纯成功文案
         L.apply(.zh, defaults: defaults)
+        let singleLedgerFailedResult = SafeCleanupExecutionResult(
+            deletedCount: 1,
+            systemDeletedCount: 1,
+            ledgerCommitFailed: true,
+            freedBytes: 2_048,
+            committedBatches: 0,
+            totalBatches: 1,
+            skippedMissingCount: 0,
+            skippedCannotDeleteCount: 0,
+            cancelledMidWay: false,
+            includesCloudOptimizedItems: false
+        )
         let ledgerFailService = StubSafeCleanupService()
-        ledgerFailService.executeDeletionOverride = { _ in ledgerFailedResult }
+        ledgerFailService.executeDeletionOverride = { _ in singleLedgerFailedResult }
         let removalController = DeviceRemovalController()
         let removalCand = SafeCleanupCandidate(
             localIdentifier: "ph-manual-1",
@@ -1715,8 +1727,8 @@ final class SafeCleanupIntegrationTests: XCTestCase {
             }
         )
         await removalController.waitForActiveWork()
-        XCTAssertEqual(capturedRemovedIds, Set<String>())
-        XCTAssertEqual(capturedResult?.systemDeletedCount, 3)
+        XCTAssertEqual(capturedRemovedIds, Set<String>(), "单项删除成功但账本提交失败时不得把该项当成已落账乐观移除")
+        XCTAssertEqual(capturedResult?.systemDeletedCount, 1)
         XCTAssertEqual(capturedResult?.ledgerCommitFailed, true)
         XCTAssertEqual(removalController.toast, L.s("ios_cleanup_result_ledger_commit_failed_note"))
     }

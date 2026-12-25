@@ -238,7 +238,7 @@ public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStor
             return
         }
         try FileManager.default.removeItem(at: url)
-        Self.fsyncDirectory(url.deletingLastPathComponent())
+        try Self.fsyncDirectory(url.deletingLastPathComponent())
     }
 
     private func loadLocked() throws -> SafeCleanupPendingBatchRecord? {
@@ -270,7 +270,7 @@ public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStor
                     let code = errno
                     throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
                 }
-                Self.fsyncDirectory(dir)
+                try Self.fsyncDirectory(dir)
             } catch {
                 try? FileManager.default.removeItem(at: tmpURL)
                 throw error
@@ -308,11 +308,15 @@ public final class FileSafeCleanupBatchJournalStore: SafeCleanupBatchJournalStor
         }
     }
 
-    private static func fsyncDirectory(_ dir: URL) {
+    private static func fsyncDirectory(_ dir: URL) throws {
         let fd = Darwin.open(dir.path, O_RDONLY)
-        guard fd >= 0 else { return }
-        _ = Darwin.fsync(fd)
-        _ = Darwin.close(fd)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = Darwin.close(fd) }
+        if Darwin.fsync(fd) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 }
 
