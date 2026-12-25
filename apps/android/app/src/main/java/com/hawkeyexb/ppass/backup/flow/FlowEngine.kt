@@ -1101,26 +1101,24 @@ internal class FlowEngine(
                 else -> {
                     val lease = ProviderLease(order.id, "supersede-${order.id}", hash, handle.importId, handle.revokeEpoch)
                     val reservationId = importer.beginServeReservation()
-                    var served: ServedProviderLease? = null
+                    val servedRef = AtomicReference<ServedProviderLease?>(null)
                     val outcome = try {
-                        val s = withContext(io) { importer.serve(lease, reservationId) }
-                        served = s
+                        val s = withContext(io) {
+                            importer.serve(lease, reservationId).also { servedRef.set(it) }
+                        }
+                        currentCoroutineContext().ensureActive()
                         client.supersede(pid, old, hash, s.ticket)
                     } catch (cancelled: CancellationException) {
-                        withContext(NonCancellable) {
-                            runCatching { importer.cancelServeReservation(reservationId) }
-                            served?.let { runCatching { importer.pause(it) } }
-                        }
                         throw cancelled
                     } catch (failure: Exception) {
-                        withContext(NonCancellable) {
-                            runCatching { importer.cancelServeReservation(reservationId) }
-                            served?.let { runCatching { importer.pause(it) } }
-                        }
                         log.log("media ${order.mediaId}: supersede ${old.take(8)} → ${hash.take(8)} not reached (${failure.javaClass.simpleName}: ${failure.message}); next round")
                         null
+                    } finally {
+                        withContext(NonCancellable) {
+                            runCatching { importer.cancelServeReservation(reservationId) }
+                            servedRef.getAndSet(null)?.let { runCatching { importer.pause(it) } }
+                        }
                     }
-                    served?.let { runCatching { importer.pause(it) } }
                     when (outcome) {
                         null -> Unit
                         SupersedeOutcome.Replaced -> {

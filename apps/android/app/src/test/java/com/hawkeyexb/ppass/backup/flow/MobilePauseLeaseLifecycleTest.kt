@@ -8,6 +8,7 @@ import com.hawkeyexb.ppass.backup.order.LEGACY_VOLUME
 import com.hawkeyexb.ppass.backup.order.MediaDetails
 import com.hawkeyexb.ppass.backup.order.MediaSnapshot
 import com.hawkeyexb.ppass.backup.order.MediaSnapshotSource
+import com.hawkeyexb.ppass.backup.order.NewOrder
 import com.hawkeyexb.ppass.backup.order.OrderState
 import com.hawkeyexb.ppass.backup.order.VolumeState
 import com.hawkeyexb.ppass.ffi.CtrlClient
@@ -15,6 +16,7 @@ import com.hawkeyexb.ppass.ffi.CtrlConfig
 import com.hawkeyexb.ppass.ffi.FetchCancel
 import com.hawkeyexb.ppass.ffi.FetchProgress
 import com.hawkeyexb.ppass.ffi.Provider
+import com.hawkeyexb.ppass.proto.FLOW_SUPERSEDE_CAPABILITY
 import com.hawkeyexb.ppass.proto.FlowCompletionReceipt
 import com.hawkeyexb.ppass.proto.FlowFetchRequest
 import com.hawkeyexb.ppass.proto.FlowStatusReply
@@ -347,6 +349,100 @@ class MobilePauseLeaseLifecycleTest {
             subHarness.close()
         }
     }
+
+    /**
+     * #2476 盲审回归反证（processUpgrade serve io-handoff）：
+     * `processUpgrade` 内 `importer.serve(...)` 在 `io` 线程已真实发布新 `leaseGen`，
+     * 在 `withContext(io)` 切回外层单写者之前协程被取消，切回时抛 `CancellationException` 丢弃返回值；
+     * 必须在 `NonCancellable` 清理中按该精确 `leaseGen` 调 `pause(served)` 使槽位回到 `NoLease`，同时外层 `withHeldImport` 释放原生导入句柄。
+     */
+    @Test
+    fun `TC-CORE-009 processUpgrade serve io-handoff cancellation pauses exact leaseGen`() = runTest {
+        val upgradeFile = writePayload("upgrade-cancel.bin", 64 * 1024, seed = 77)
+        val ioExecutor = Executors.newSingleThreadExecutor()
+        val ioDispatcher = ioExecutor.asCoroutineDispatcher()
+        val writerExecutor = Executors.newSingleThreadExecutor()
+        val writerDispatcher = writerExecutor.asCoroutineDispatcher()
+        val servedInsideIo = CountDownLatch(1)
+        val cancelledFromOuter = CountDownLatch(1)
+        val publishedLease = AtomicReference<ServedProviderLease?>(null)
+        val supersedeCalls = AtomicInteger(0)
+        try {
+            val upgradeHarness = RealAndroidFlowHarness(
+                test = this,
+                bridge = bridge,
+                client = client,
+                desktopNodeId = desktopNodeId,
+                tempDir = tempDir,
+                files = listOf(20L to upgradeFile),
+                pairingId = "pair-upgrade-cancel",
+                writerOverride = writerDispatcher,
+                ioOverride = ioDispatcher,
+                locationReadable = { true },
+                capabilities = setOf(FLOW_SUPERSEDE_CAPABILITY),
+                supersede = SupersedeClient { _, _, _, _ ->
+                    supersedeCalls.incrementAndGet()
+                    SupersedeOutcome.Replaced
+                },
+                onAfterNativeServeInIo = { served ->
+                    publishedLease.set(served)
+                    assertNotEquals(
+                        "取消前原生槽位必须已发布该 leaseGen",
+                        TransferStatus.NoLease,
+                        bridge.transferStatus(served),
+                    )
+                    servedInsideIo.countDown()
+                    assertTrue(cancelledFromOuter.await(5, TimeUnit.SECONDS))
+                },
+            )
+            // 预置一条已确认但 locationRedacted=true 的旧单，并将游标推进到 1/20 使唯一待办为 WorkItem.Upgrade。
+            upgradeHarness.store.insert(
+                NewOrder(
+                    mediaId = 20L,
+                    sourceVersion = "1:${upgradeFile.length()}",
+                    bucketId = 7L,
+                    contentHash = "11".repeat(32),
+                    state = OrderState.CONFIRMED,
+                    pairingId = "pair-upgrade-cancel",
+                    locationRedacted = true,
+                    dateAddedSec = 1_700_000_000L,
+                ),
+            )
+            upgradeHarness.store.saveVolumeState(VolumeState(LEGACY_VOLUME, 1L, 20L, "v1"))
+            upgradeHarness.store.advanceScan(20L)
+
+            upgradeHarness.engine.start()
+            upgradeHarness.engine.trigger(TriggerReason.MEDIA_CHANGE)
+
+            assertTrue("io 线程应完成原生 serve 并触发门闩", servedInsideIo.await(5, TimeUnit.SECONDS))
+            val served = publishedLease.get()!!
+            assertNotEquals(TransferStatus.NoLease, bridge.transferStatus(served))
+
+            // 取消外层作用域后再放行 io 线程返回——withContext(io) 切回单写者时抛 CancellationException 丢弃返回值。
+            upgradeHarness.scope.cancel()
+            cancelledFromOuter.countDown()
+
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (
+                (bridge.transferStatus(served) != TransferStatus.NoLease || bridge.totalHeldImports() != 0L) &&
+                System.nanoTime() < deadline
+            ) {
+                Thread.yield()
+            }
+            assertEquals(
+                "processUpgrade 在 withContext(io) 切回前取消必须立刻按精确 leaseGen pause 清槽",
+                TransferStatus.NoLease,
+                bridge.transferStatus(served),
+            )
+            assertEquals("取消后外层 withHeldImport 必须同步归零原生导入引用", 0L, bridge.totalHeldImports())
+            assertEquals("取消发生在 serve 切回边界，不得继续发出 supersede", 0, supersedeCalls.get())
+        } finally {
+            writerDispatcher.close()
+            writerExecutor.shutdownNow()
+            ioDispatcher.close()
+            ioExecutor.shutdownNow()
+        }
+    }
 }
 
 private sealed interface DesktopMode {
@@ -368,6 +464,10 @@ private class RealAndroidFlowHarness(
     writerOverride: kotlinx.coroutines.CoroutineDispatcher? = null,
     ioOverride: kotlinx.coroutines.CoroutineDispatcher? = null,
     onAfterNativeImportInIo: (() -> Unit)? = null,
+    onAfterNativeServeInIo: ((ServedProviderLease) -> Unit)? = null,
+    locationReadable: () -> Boolean = { false },
+    capabilities: Set<String> = emptySet(),
+    supersede: SupersedeClient? = null,
 ) {
     val dispatcher = writerOverride ?: StandardTestDispatcher(test.testScheduler)
     val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -383,6 +483,7 @@ private class RealAndroidFlowHarness(
         bridge = bridge,
         filesById = files.toMap(),
         onAfterNativeImportInIo = onAfterNativeImportInIo,
+        onAfterNativeServeInIo = onAfterNativeServeInIo,
     )
     val desktop = RealPullingAndroidDesktop(client, tempDir)
     val control = FakeControl()
@@ -419,7 +520,7 @@ private class RealAndroidFlowHarness(
         importer = importer,
         delivery = delivery,
         probe = DesktopProbe {
-            if (currentPairingId.get() == null) ProbeResult.PairingLost else ProbeResult.Reachable()
+            if (currentPairingId.get() == null) ProbeResult.PairingLost else ProbeResult.Reachable(capabilities = capabilities)
         },
         presence = RemotePresence { emptySet() },
         foreground = foreground,
@@ -434,6 +535,8 @@ private class RealAndroidFlowHarness(
         log = FlowLogger { logs += it },
         clock = { 1_000L },
         monotonicClock = { test.testScheduler.currentTime },
+        locationReadable = locationReadable,
+        supersede = supersede,
         delayMs = { ms -> sleeps += ms },
     )
 
@@ -492,6 +595,7 @@ private class RealNativeAndroidFileImporter(
     private val bridge: IrohBlobsProviderBridge,
     private val filesById: Map<Long, File>,
     private val onAfterNativeImportInIo: (() -> Unit)? = null,
+    private val onAfterNativeServeInIo: ((ServedProviderLease) -> Unit)? = null,
 ) : MediaImporter {
     private val counts = mutableMapOf<Long, Int>()
     val importCalls = AtomicInteger(0)
@@ -529,7 +633,8 @@ private class RealNativeAndroidFileImporter(
 
     override fun beginServeReservation(): Long = bridge.beginServeReservation()
     override fun cancelServeReservation(reservationId: Long) = bridge.cancelServeReservation(reservationId)
-    override fun serve(lease: ProviderLease, reservationId: Long): ServedProviderLease = bridge.serve(lease, reservationId)
+    override fun serve(lease: ProviderLease, reservationId: Long): ServedProviderLease =
+        bridge.serve(lease, reservationId).also { onAfterNativeServeInIo?.invoke(it) }
     override fun pause(served: ServedProviderLease) = bridge.pause(served)
     override fun release(handle: ImportHandle) = bridge.release(handle)
 }
