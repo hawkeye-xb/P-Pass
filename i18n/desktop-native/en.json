@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "bucket": "desktop-native",
+  "locale": "en",
+  "messages": {
+    "ui.install_location_required": {
+      "text": "P-Pass isn't installed. Install it first, then open the installed copy."
+    },
+    "ui.install_location_required_title": {
+      "text": "P-Pass needs to be installed"
+    },
+    "ui.install_location_required_win": {
+      "text": "This copy of P-Pass wasn't installed with the installer (for example, it was opened from a zip or copied elsewhere). Run the installer, then open P-Pass from the Start menu."
+    },
+    "ui.library_missing_notice_body": {
+      "text": "Photo library not found."
+    },
+    "ui.library_missing_notice_title": {
+      "text": "Backup paused"
+    },
+    "ui.library_missing_title": {
+      "text": "Photo library not found"
+    },
+    "ui.stop_service": {
+      "text": "Stop background service"
+    },
+    "ui.tray_export_logs": {
+      "text": "Export Diagnostics"
+    },
+    "ui.tray_open": {
+      "text": "Open P-Pass"
+    },
+    "ui.tray_quit": {
+      "text": "Quit App"
+    }
+  }
+}

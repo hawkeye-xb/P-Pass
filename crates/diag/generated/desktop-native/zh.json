@@ -1,0 +1,12 @@
+{
+  "ui.install_location_required": "P-Pass 尚未安装。请先安装，再打开已安装的 P-Pass。",
+  "ui.install_location_required_title": "P-Pass 需要先安装",
+  "ui.install_location_required_win": "这份 P-Pass 不是用安装程序安装的（例如直接从压缩包打开，或被复制过）。请运行安装程序，安装后从「开始」菜单打开。",
+  "ui.library_missing_notice_body": "找不到照片库。",
+  "ui.library_missing_notice_title": "备份已暂停",
+  "ui.library_missing_title": "找不到照片库",
+  "ui.stop_service": "停止后台服务",
+  "ui.tray_export_logs": "导出诊断包",
+  "ui.tray_open": "打开 P-Pass",
+  "ui.tray_quit": "退出 App"
+}

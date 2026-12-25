@@ -1,0 +1,9 @@
+{
+  "diag.online_direct": "Direkt verbunden",
+  "diag.pairing": "Warte auf Bestätigung auf dem Computer …",
+  "err.backup_failed": "Einige Fotos konnten nicht gesichert werden. P-Pass versucht es automatisch erneut.",
+  "err.disk_full": "Die Festplatte des Computers ist voll. Das Backup ist pausiert.",
+  "err.not_authorized": "Dieses Gerät hat keinen Zugriff.",
+  "err.not_paired": "Dieses Gerät ist noch nicht mit dem Computer gekoppelt.",
+  "err.unsupported": "Die P-Pass-Versionen sind nicht kompatibel. Aktualisiere auf die neueste Version."
+}

@@ -1,0 +1,1221 @@
+{
+  "schemaVersion": 1,
+  "bucket": "mobile",
+  "locale": "zh-Hans",
+  "messages": {
+    "a11y_on_device_removable_badge": {
+      "text": "仍在手机且可移除",
+      "reviewedSource": "sha256:a1948f9e83b9f843"
+    },
+    "about_faq": {
+      "text": "常见问题",
+      "reviewedSource": "sha256:7f72c9bb44cd65b1"
+    },
+    "about_feedback_discussions": {
+      "text": "社区反馈",
+      "reviewedSource": "sha256:1d4fc74c7aa56001"
+    },
+    "about_feedback_email": {
+      "text": "邮件反馈",
+      "reviewedSource": "sha256:b0a6a30c718ecec8"
+    },
+    "about_label": {
+      "text": "关于",
+      "reviewedSource": "sha256:b276899188457bea"
+    },
+    "about_privacy": {
+      "text": "隐私政策",
+      "reviewedSource": "sha256:6f2525d4ee8ed568"
+    },
+    "about_source_code": {
+      "text": "开源仓库",
+      "reviewedSource": "sha256:68546b94eb9f66fd"
+    },
+    "about_source_license": {
+      "text": "AGPL-3.0",
+      "reviewedSource": "sha256:fbc7509bcd805106"
+    },
+    "about_tagline": {
+      "text": "跨生态家庭的照片中心，不用自己搭服务器。",
+      "reviewedSource": "sha256:b9ecdd9df4b95efb"
+    },
+    "about_website": {
+      "text": "官网",
+      "reviewedSource": "sha256:5514e185e6e2eeb3"
+    },
+    "albums_add_photos_action": {
+      "text": "添加照片",
+      "reviewedSource": "sha256:3c422b2b39f35c46"
+    },
+    "albums_add_photos_all_added": {
+      "text": "所有照片都已在这个相册里",
+      "reviewedSource": "sha256:4c4da44fb8d66775"
+    },
+    "albums_add_photos_title": {
+      "text": "选择要加入的照片",
+      "reviewedSource": "sha256:b035ffc3e899351b"
+    },
+    "albums_add_to_shared_action": {
+      "text": "加入相册",
+      "reviewedSource": "sha256:b7a67da3d8b64f91"
+    },
+    "albums_added_notice": {
+      "text": "已加入相册（{arg1} 张）",
+      "reviewedSource": "sha256:c678dd4f4d7dc36e"
+    },
+    "albums_create_action": {
+      "text": "新建相册",
+      "reviewedSource": "sha256:3c206cb708cdd298"
+    },
+    "albums_create_title": {
+      "text": "新建公共相册",
+      "reviewedSource": "sha256:4cf497090970b56d"
+    },
+    "albums_delete_action": {
+      "text": "删除相册",
+      "reviewedSource": "sha256:70d8f7c95c6dbda3"
+    },
+    "albums_delete_confirm_body": {
+      "text": "仅删除这个相册分组与里面的引用，不会删除任何原图。",
+      "reviewedSource": "sha256:c2a8d8bad2fc044e"
+    },
+    "albums_delete_confirm_title": {
+      "text": "删除「{arg1}」？",
+      "reviewedSource": "sha256:ed1f976227f3d014"
+    },
+    "albums_detail_empty": {
+      "text": "这个相册里还没有照片",
+      "reviewedSource": "sha256:190a6e61f65c2c75"
+    },
+    "albums_detail_offline_empty": {
+      "text": "电脑当前离线，连上电脑后可加载此相册内容",
+      "reviewedSource": "sha256:8bcbda98f30d4e7e"
+    },
+    "albums_item_count": {
+      "text": "{arg1} 张",
+      "reviewedSource": "sha256:7a5711c6efa7c775"
+    },
+    "albums_mine_empty": {
+      "text": "备份范围里的来源相册会自动归类到这里",
+      "reviewedSource": "sha256:8cf9de01ab87a6eb"
+    },
+    "albums_mine_readonly_hint": {
+      "text": "按手机备份范围自动生成，增删请到备份范围调整",
+      "reviewedSource": "sha256:6ce4c40cecc0af8c"
+    },
+    "albums_name_placeholder": {
+      "text": "输入相册名称",
+      "reviewedSource": "sha256:c63dec64e093e71e"
+    },
+    "albums_offline_readonly_hint": {
+      "text": "电脑当前离线，仅可查看相册内容，连上电脑后才能新建或修改",
+      "reviewedSource": "sha256:22b2cc207277657f"
+    },
+    "albums_offline_write_blocked": {
+      "text": "电脑当前离线，请连上电脑后再操作",
+      "reviewedSource": "sha256:917071e8d1fd259e"
+    },
+    "albums_op_failed": {
+      "text": "操作未完成，请稍后重试",
+      "reviewedSource": "sha256:635fba7bcfe662e1"
+    },
+    "albums_picker_empty": {
+      "text": "还没有公共相册，请先在「相册」页新建",
+      "reviewedSource": "sha256:6916d32b7d0b01ad"
+    },
+    "albums_picker_title": {
+      "text": "选择公共相册",
+      "reviewedSource": "sha256:18020ec62d06c12d"
+    },
+    "albums_remove_from_album_action": {
+      "text": "移出相册",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "albums_removed_notice": {
+      "text": "已从相册移出（{arg1} 张）",
+      "reviewedSource": "sha256:8c52bd27e8fa3af3"
+    },
+    "albums_rename_action": {
+      "text": "重命名",
+      "reviewedSource": "sha256:62aea7479ba85433"
+    },
+    "albums_rename_title": {
+      "text": "重命名相册",
+      "reviewedSource": "sha256:0c9de63a8ab60191"
+    },
+    "albums_section_mine": {
+      "text": "我的相册",
+      "reviewedSource": "sha256:65931875d8b85c38"
+    },
+    "albums_section_shared": {
+      "text": "公共相册",
+      "reviewedSource": "sha256:087918a2f7c60f17"
+    },
+    "albums_shared_empty": {
+      "text": "还没有公共相册，创建一个和家人共享吧",
+      "reviewedSource": "sha256:6c8daa83e812eb69"
+    },
+    "already_in_gallery": {
+      "text": "相册中已有这张照片",
+      "reviewedSource": "sha256:8a4fe246870c2c91"
+    },
+    "auto_backup_blocked_action": {
+      "text": "去设置",
+      "reviewedSource": "sha256:a4bac30f7b094dd5"
+    },
+    "auto_backup_blocked_hero": {
+      "text": "自动备份已停止",
+      "reviewedSource": "sha256:b8ab8ee32a347672"
+    },
+    "auto_backup_from_today_empty": {
+      "text": "今天新拍的照片会自动传到电脑。去拍一张试试。",
+      "reviewedSource": "sha256:addc993952aa4d05"
+    },
+    "auto_backup_off_hero": {
+      "text": "还没开自动备份。也可以先挑几张传。",
+      "reviewedSource": "sha256:a29ff0aa9a7afe32"
+    },
+    "auto_backup_pause": {
+      "text": "App 关着也传",
+      "reviewedSource": "sha256:69902c8217c1a97a"
+    },
+    "auto_backup_rule_denied_hint": {
+      "text": "没有照片权限，自动备份没开。可以在系统设置里允许，或先挑几张传。",
+      "reviewedSource": "sha256:07e761560b506e16"
+    },
+    "auto_backup_rule_label": {
+      "text": "自动备份",
+      "reviewedSource": "sha256:6a240ce56a5dcc2f"
+    },
+    "auto_backup_rule_none_hint": {
+      "text": "没有照片访问权限。",
+      "reviewedSource": "sha256:7500b23d4ee236ca"
+    },
+    "auto_backup_rule_partial_hint": {
+      "text": "只允许访问部分照片。",
+      "reviewedSource": "sha256:b380bc5d033efb6c"
+    },
+    "back": {
+      "text": "返回",
+      "reviewedSource": "sha256:2abb4793b2777556"
+    },
+    "backup_command_processing": {
+      "text": "处理中…",
+      "reviewedSource": "sha256:c27c55a35ddb8520"
+    },
+    "backup_merged_duplicates_hint": {
+      "text": "另有 {arg1} 张重复内容已合并",
+      "reviewedSource": "sha256:1fcb6b78b6f2221c"
+    },
+    "backup_pause": {
+      "text": "暂停",
+      "reviewedSource": "sha256:f5286791abab1527"
+    },
+    "backup_resume": {
+      "text": "继续",
+      "reviewedSource": "sha256:e856f29988fcbf06"
+    },
+    "backup_scope": {
+      "text": "备份范围",
+      "reviewedSource": "sha256:362e314bf625f2c9"
+    },
+    "backup_scope_folder_n": {
+      "forms": {
+        "other": "{arg1} 文件夹"
+      },
+      "reviewedSource": "sha256:50494b206c0e948d"
+    },
+    "backup_scope_n": {
+      "forms": {
+        "other": "{arg1} 相册"
+      },
+      "reviewedSource": "sha256:7b6f6ab373a452d5"
+    },
+    "backup_scope_none": {
+      "text": "未选定自动备份范围",
+      "reviewedSource": "sha256:840533c373497136"
+    },
+    "backup_scope_unreadable": {
+      "text": "读不到已保存的选择",
+      "reviewedSource": "sha256:f78748c60d2e0a5e"
+    },
+    "backup_scope_with_time": {
+      "text": "{arg1}{arg2}",
+      "reviewedSource": "sha256:caecbfdfd633ef8d"
+    },
+    "batch_adding_to_album": {
+      "text": "正在加入相册…",
+      "reviewedSource": "sha256:851b3939fe6930bf"
+    },
+    "batch_cancel_action": {
+      "text": "取消",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "batch_remove_from_phone": {
+      "text": "从手机移除",
+      "reviewedSource": "sha256:5c27898e01bc9925"
+    },
+    "batch_remove_from_phone_count": {
+      "text": "从手机移除({arg1})",
+      "reviewedSource": "sha256:dfc4e759c9398611"
+    },
+    "batch_removing_from_album": {
+      "text": "正在移出…",
+      "reviewedSource": "sha256:f137755ad33fd0fb"
+    },
+    "batch_removing_from_phone": {
+      "text": "正在从手机移除…",
+      "reviewedSource": "sha256:397feb58ec9fc75e"
+    },
+    "batch_save_action": {
+      "text": "存回相册",
+      "reviewedSource": "sha256:8b4ff8c38d58d70d"
+    },
+    "batch_save_all_existing": {
+      "text": "所选照片均已在系统相册",
+      "reviewedSource": "sha256:78f06e14d1a47de7"
+    },
+    "batch_save_done": {
+      "text": "已存回 {arg1} 张",
+      "reviewedSource": "sha256:c7df227ec64de3c0"
+    },
+    "batch_save_done_with_existing": {
+      "text": "已存回 {arg1} 张（{arg2} 张已在相册）",
+      "reviewedSource": "sha256:6f2e65fb3adcf528"
+    },
+    "batch_save_partial_failed": {
+      "text": "已存回 {arg1} 张，{arg2} 张失败",
+      "reviewedSource": "sha256:bafcc2a3bedf2ba9"
+    },
+    "batch_saving_progress": {
+      "text": "正在存回 {arg1}/{arg2}",
+      "reviewedSource": "sha256:9938db836924df7f"
+    },
+    "batch_select_action": {
+      "text": "选择",
+      "reviewedSource": "sha256:a04764c17733fc57"
+    },
+    "batch_selected_count": {
+      "text": "已选 {arg1} 张",
+      "reviewedSource": "sha256:184fc3907c43f9b6"
+    },
+    "batch_share_action": {
+      "text": "分享",
+      "reviewedSource": "sha256:02bc0842887bf980"
+    },
+    "batch_share_failed": {
+      "text": "准备分享文件失败，请稍后重试",
+      "reviewedSource": "sha256:f08ba2252cf0a795"
+    },
+    "batch_sharing_progress": {
+      "text": "正在准备分享 {arg1}/{arg2}",
+      "reviewedSource": "sha256:02f820c75e172a6b"
+    },
+    "bucket_action_empty": {
+      "text": "{arg1}（未选来源）",
+      "reviewedSource": "sha256:6df2075a6e53c95f"
+    },
+    "bucket_action_with_summary": {
+      "text": "{arg1}（已选 {arg2}）",
+      "reviewedSource": "sha256:302a1c88c1e1ab30"
+    },
+    "bucket_count": {
+      "text": "{arg1} 张",
+      "reviewedSource": "sha256:cfc262affe608d91"
+    },
+    "bucket_empty": {
+      "text": "手机上没有照片或视频。",
+      "reviewedSource": "sha256:25662e9118b81ce2"
+    },
+    "bucket_loading": {
+      "text": "正在读取相册…",
+      "reviewedSource": "sha256:f022287d2420256c"
+    },
+    "bucket_new": {
+      "text": "新",
+      "reviewedSource": "sha256:36bc3bc9a642d5d7"
+    },
+    "bucket_save": {
+      "text": "保存",
+      "reviewedSource": "sha256:8b4ff8c38d58d70d"
+    },
+    "bucket_start": {
+      "text": "开始备份",
+      "reviewedSource": "sha256:d36794d3773056ec"
+    },
+    "bucket_unnamed": {
+      "text": "未命名",
+      "reviewedSource": "sha256:70f507e2da663d6b"
+    },
+    "cancel": {
+      "text": "取消",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "cancel_remaining_confirm_body": {
+      "text": "这些照片将被跳过，可在「已跳过的照片」中恢复。新拍的照片仍会备份。",
+      "reviewedSource": "sha256:4443fa0c759a6c92"
+    },
+    "cancel_remaining_confirm_title": {
+      "forms": {
+        "other": "取消剩余 {arg1} 张？"
+      },
+      "reviewedSource": "sha256:539da91807402796"
+    },
+    "cancel_remaining_label": {
+      "forms": {
+        "other": "取消剩余 {arg1} 张"
+      },
+      "reviewedSource": "sha256:fff37e18076ef894"
+    },
+    "cancelled_round_cell_label": {
+      "text": "已跳过的照片",
+      "reviewedSource": "sha256:f1a783bc2bea85e9"
+    },
+    "cancelled_round_cell_value": {
+      "text": "{arg1} 张 · 点击恢复",
+      "reviewedSource": "sha256:de9d07eefd2886b9"
+    },
+    "chip_all": {
+      "text": "全部",
+      "reviewedSource": "sha256:5ad98545f9747dbc"
+    },
+    "chip_family": {
+      "text": "家人的",
+      "reviewedSource": "sha256:f4fddc74f67bc7da"
+    },
+    "chip_local": {
+      "text": "仅本机",
+      "reviewedSource": "sha256:b0d11eee4015be7f"
+    },
+    "command_failed": {
+      "text": "操作没能完成，请稍后再试。",
+      "reviewedSource": "sha256:70bb34c338ef5ca3"
+    },
+    "confirm_action": {
+      "text": "确定",
+      "reviewedSource": "sha256:cb2c9e76889b9bd3"
+    },
+    "decision_choose_scope": {
+      "text": "开启自动备份",
+      "reviewedSource": "sha256:aa856a06ee3022be"
+    },
+    "decision_connected": {
+      "text": "已连上 {arg1}",
+      "reviewedSource": "sha256:d0586c48238eb560"
+    },
+    "decision_destination": {
+      "text": "选好相册和时间范围后，每次打开 App，范围内的照片会自动传到 {arg1}。",
+      "reviewedSource": "sha256:692b1ee7e30bfab8"
+    },
+    "decision_single_transfer_prompt": {
+      "text": "或先手动传几张",
+      "reviewedSource": "sha256:9304003c78d3525b"
+    },
+    "decision_title": {
+      "text": "选择要自动备份的照片",
+      "reviewedSource": "sha256:718627de07693f81"
+    },
+    "desktop_low_space_hint": {
+      "text": "电脑剩余空间不足 5 GB",
+      "reviewedSource": "sha256:3eaa0919656512c9"
+    },
+    "detail_source_other_device": {
+      "text": "家人设备",
+      "reviewedSource": "sha256:98ae8fa40f750c38"
+    },
+    "detail_source_this_device": {
+      "text": "本机",
+      "reviewedSource": "sha256:b0d11eee4015be7f"
+    },
+    "detail_sources_more": {
+      "text": "等 {arg1} 台设备",
+      "reviewedSource": "sha256:b4a91fc1621a72bd"
+    },
+    "disconnect": {
+      "text": "断开与这台电脑的连接…",
+      "reviewedSource": "sha256:364e55e39aac8ca9"
+    },
+    "disconnect_armed_body": {
+      "text": "断开后备份停止，手机和电脑上的照片都不会被删除。重新配对后继续备份，已备份的照片不会重传。",
+      "reviewedSource": "sha256:1be5be900b23eeb3"
+    },
+    "disconnect_armed_title": {
+      "text": "断开连接？",
+      "reviewedSource": "sha256:b0780541ac777842"
+    },
+    "disconnect_confirm": {
+      "text": "断开",
+      "reviewedSource": "sha256:d6ce35b17eefe35e"
+    },
+    "dog_last_success": {
+      "text": "最近成功 {arg1}",
+      "reviewedSource": "sha256:e62705480d630915"
+    },
+    "error_code_line": {
+      "text": "错误代码：{arg1}",
+      "reviewedSource": "sha256:5ad0729a12795a6e"
+    },
+    "error_generic": {
+      "text": "请再试一次。",
+      "reviewedSource": "sha256:5dffbd613e21cb8d"
+    },
+    "hero_adjust_scope_action": {
+      "text": "调整范围",
+      "reviewedSource": "sha256:f1bba7a55e8034b6"
+    },
+    "hero_counts_unreadable": {
+      "text": "备份记录暂时无法读取，不显示备份进度。打开 P-Pass 时会重试。",
+      "reviewedSource": "sha256:bacf2be57d00ad4e"
+    },
+    "hero_mixed_album_incomplete": {
+      "text": "文件夹备份中 · 相册未完整授权",
+      "reviewedSource": "sha256:e3b5aa85131cfa1b"
+    },
+    "hero_of_n": {
+      "text": "/ {arg1} 张已备份",
+      "reviewedSource": "sha256:26cbc98ae222351e"
+    },
+    "hero_unreconciled_body": {
+      "text": "无需连接电脑或 Wi-Fi，统计完成后会显示备份进度。",
+      "reviewedSource": "sha256:43420456653985a7"
+    },
+    "hero_unreconciled_title": {
+      "text": "正在重新统计照片",
+      "reviewedSource": "sha256:fa32df6dc9643f47"
+    },
+    "home_empty_albums": {
+      "text": "还没有备份好的照片。备份完成后会显示在这里。",
+      "reviewedSource": "sha256:3484f5272134226e"
+    },
+    "identity_reset_failed_body": {
+      "text": "重置未完成。请重启手机后再试；仍然失败，请卸载并重新安装 P-Pass。",
+      "reviewedSource": "sha256:23a0bd3c72f6b03d"
+    },
+    "identity_unavailable_body": {
+      "text": "手机的一项系统功能没有响应，P-Pass 暂时无法连接电脑。\n\n请点「重试」，或重启手机后再打开 P-Pass。",
+      "reviewedSource": "sha256:707d12c23ec4f747"
+    },
+    "identity_unavailable_reset": {
+      "text": "重置并重新配对",
+      "reviewedSource": "sha256:bb1501957f61b371"
+    },
+    "identity_unavailable_reset_hint": {
+      "text": "重置后这台手机会作为新设备，需要重新配对。",
+      "reviewedSource": "sha256:4fbb7e9b21fd5c17"
+    },
+    "identity_unavailable_retry": {
+      "text": "重试",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "identity_unavailable_title": {
+      "text": "P-Pass 暂时无法启动",
+      "reviewedSource": "sha256:a98975b776af4ec0"
+    },
+    "idle_auto_hint": {
+      "text": "连接 Wi-Fi 且电量不低时自动备份",
+      "reviewedSource": "sha256:8039c7708e3e9b47"
+    },
+    "idle_auto_hint_any_network": {
+      "text": "电量不低时自动备份",
+      "reviewedSource": "sha256:38f89ea32b1f3daf"
+    },
+    "language_en": {
+      "text": "English",
+      "reviewedSource": "sha256:05c05741527f85aa"
+    },
+    "language_system": {
+      "text": "跟随系统",
+      "reviewedSource": "sha256:072165a5cfaa1453"
+    },
+    "language_zh": {
+      "text": "中文",
+      "reviewedSource": "sha256:8450151025c3968a"
+    },
+    "last_hours_ago": {
+      "text": "{arg1} 小时前",
+      "reviewedSource": "sha256:48fd1e9c257064a0"
+    },
+    "last_just_now": {
+      "text": "刚刚",
+      "reviewedSource": "sha256:8ad5c3ef85d82131"
+    },
+    "last_mins_ago": {
+      "text": "{arg1} 分钟前",
+      "reviewedSource": "sha256:673a779609e585fe"
+    },
+    "last_success_never": {
+      "text": "暂未备份",
+      "reviewedSource": "sha256:09ef29e48da80ca6"
+    },
+    "missing_source_archive_label": {
+      "text": "已从手机删除的照片",
+      "reviewedSource": "sha256:2435dd40838fef6e"
+    },
+    "missing_source_archive_value": {
+      "text": "{arg1} 张 · 无法恢复",
+      "reviewedSource": "sha256:cf7efa6dd0f47a81"
+    },
+    "missing_source_notice_body": {
+      "forms": {
+        "other": "{arg1} 张照片已从手机相册删除，无法再备份。"
+      },
+      "reviewedSource": "sha256:7182e37913b89f82"
+    },
+    "missing_source_notice_dismiss": {
+      "text": "知道了",
+      "reviewedSource": "sha256:a4a9b3db6db323a1"
+    },
+    "more_label": {
+      "text": "更多",
+      "reviewedSource": "sha256:e6cf3b4c7bd707c3"
+    },
+    "no_media_access_title": {
+      "text": "无照片访问权限",
+      "reviewedSource": "sha256:2a8a0f83ec360523"
+    },
+    "not_a_code": {
+      "text": "不是 P-Pass 配对码",
+      "reviewedSource": "sha256:f0295f505b6694d6"
+    },
+    "notif_media_none_body": {
+      "text": "照片权限已关闭，自动备份已停止。点开后在系统设置中允许访问。",
+      "reviewedSource": "sha256:85d4c42f20c4160c"
+    },
+    "notif_media_partial_body": {
+      "text": "照片权限已改为部分照片，自动备份暂时无法继续。点开后在系统设置中允许访问全部照片。",
+      "reviewedSource": "sha256:296954f73ca6a92d"
+    },
+    "notif_pairing_lost_body": {
+      "text": "备份已停止。点开后重新配对。",
+      "reviewedSource": "sha256:762c7bacb15db7e1"
+    },
+    "pair_code_body": {
+      "text": "在电脑上输入这 6 位验证码",
+      "reviewedSource": "sha256:10ec297611c69329"
+    },
+    "pair_connecting_label": {
+      "text": "正在连接",
+      "reviewedSource": "sha256:d574889c406e1f45"
+    },
+    "pair_desktop_identity": {
+      "text": "电脑标识 {arg1}",
+      "reviewedSource": "sha256:8c3cad1cca469e14"
+    },
+    "pair_desktop_proof_failed": {
+      "text": "电脑没能证明它用的是同一个验证码，这次没有保存配对。请重新扫码。",
+      "reviewedSource": "sha256:c3acb4abb1cd2e3e"
+    },
+    "pair_failed_body": {
+      "text": "请确认电脑已开机并打开了 P-Pass，手机和电脑都已联网。",
+      "reviewedSource": "sha256:0ede903ebf811ad8"
+    },
+    "pair_failed_title": {
+      "text": "无法连接电脑",
+      "reviewedSource": "sha256:ac7ea473579ad0ca"
+    },
+    "pair_lapsed_title": {
+      "text": "加入失败",
+      "reviewedSource": "sha256:f1352a8e4e3133c1"
+    },
+    "pair_needs_update_title": {
+      "text": "需要更新",
+      "reviewedSource": "sha256:37c0473076b0d06b"
+    },
+    "pair_qr_expired_body": {
+      "text": "二维码 10 分钟内有效。",
+      "reviewedSource": "sha256:be406053bd458ff1"
+    },
+    "pair_qr_expired_title": {
+      "text": "二维码已过期",
+      "reviewedSource": "sha256:be03b0d3e265cea7"
+    },
+    "pair_refused_detail_code_wrong": {
+      "text": "验证码不对，这次配对已取消。请在电脑上点「重新显示二维码」，再扫码。",
+      "reviewedSource": "sha256:0d6294de5e26d8d3"
+    },
+    "pair_refused_detail_expired": {
+      "text": "电脑上一直没有确认，配对请求已过期。请在电脑上点「显示配对二维码」，再扫码。",
+      "reviewedSource": "sha256:1e891dd9af8af2a0"
+    },
+    "pair_refused_detail_restarted": {
+      "text": "电脑上的 P-Pass 重启了，配对请求已失效。请在电脑上点「显示配对二维码」，再扫码。",
+      "reviewedSource": "sha256:2765fee61e9cc860"
+    },
+    "pair_refused_detail_token_invalid": {
+      "text": "配对码无效或已被使用。请在电脑上点「显示配对二维码」，再扫码。",
+      "reviewedSource": "sha256:a35f1d5da80e6746"
+    },
+    "pair_refused_title": {
+      "text": "电脑拒绝了这次加入",
+      "reviewedSource": "sha256:4c5a3cc6184ae03f"
+    },
+    "pair_save_failed": {
+      "text": "配对信息未能保存。请检查手机存储空间后重新配对。",
+      "reviewedSource": "sha256:3c3f406ec3b42912"
+    },
+    "pair_waiting_title": {
+      "text": "正在请求加入",
+      "reviewedSource": "sha256:7f91a636995c0e58"
+    },
+    "pairing_lost_body": {
+      "text": "电脑上可能已移除这台手机。重新配对后，备份会继续。",
+      "reviewedSource": "sha256:0f9ecb0981f5fc34"
+    },
+    "pairing_lost_title": {
+      "text": "与电脑的配对已失效",
+      "reviewedSource": "sha256:68ad52212a9f91c9"
+    },
+    "partial_access_title": {
+      "text": "只能访问部分照片",
+      "reviewedSource": "sha256:dcc3965f4b4ae949"
+    },
+    "photos_filter_empty": {
+      "text": "没有符合筛选条件的照片。",
+      "reviewedSource": "sha256:fedc085c3f007051"
+    },
+    "photos_filter_menu_a11y": {
+      "text": "筛选照片来源",
+      "reviewedSource": "sha256:feac7fc3931537b4"
+    },
+    "photos_guide_background": {
+      "text": "App 关闭也能备份",
+      "reviewedSource": "sha256:4fd4229340ea8391"
+    },
+    "photos_guide_close": {
+      "text": "关闭",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "photos_guide_enable": {
+      "text": "开启",
+      "reviewedSource": "sha256:ea26d3f4e6fb44ee"
+    },
+    "photos_guide_scope": {
+      "text": "自动备份未开启",
+      "reviewedSource": "sha256:2344f18333a05457"
+    },
+    "photos_live_disconnected": {
+      "text": "与电脑的连接已中断。",
+      "reviewedSource": "sha256:2167de934e76acdb"
+    },
+    "photos_live_reconnecting": {
+      "text": "正在重新连接电脑…",
+      "reviewedSource": "sha256:fa5d2964dc4129a2"
+    },
+    "photos_live_retry": {
+      "text": "重试",
+      "reviewedSource": "sha256:c4fa204ebfa9f48b"
+    },
+    "photos_loading": {
+      "text": "正在读取照片库…",
+      "reviewedSource": "sha256:9daff1cbd6d02baa"
+    },
+    "photos_lost_action": {
+      "text": "重新配对",
+      "reviewedSource": "sha256:cc5e7a12184c245a"
+    },
+    "photos_lost_body_days": {
+      "forms": {
+        "other": "备份已暂停 {arg1} 天。重新配对后继续备份。"
+      },
+      "reviewedSource": "sha256:17285dd28e0b3974"
+    },
+    "photos_lost_body_unknown": {
+      "text": "备份已暂停。重新配对后继续备份。",
+      "reviewedSource": "sha256:f8b37db0ffed959a"
+    },
+    "photos_lost_title": {
+      "text": "与电脑的配对已失效",
+      "reviewedSource": "sha256:68ad52212a9f91c9"
+    },
+    "photos_scope_empty_all": {
+      "text": "自动备份已开启，所选相册里的照片会传到 {arg1}。",
+      "reviewedSource": "sha256:f11e4a6baab6030d"
+    },
+    "photos_scope_empty_since": {
+      "text": "自动备份已开启，{arg1}以后拍的照片会传到 {arg2}。",
+      "reviewedSource": "sha256:9840e3df9b1da636"
+    },
+    "photos_unreachable": {
+      "text": "无法连接电脑。请确认电脑已开机并打开 P-Pass。",
+      "reviewedSource": "sha256:dfd2eed580dac50b"
+    },
+    "pick_from_files_label": {
+      "text": "从文件选择",
+      "reviewedSource": "sha256:7ab271abb0e61e14"
+    },
+    "pick_from_photos_label": {
+      "text": "从相册选择",
+      "reviewedSource": "sha256:752777774975c017"
+    },
+    "picked_progress": {
+      "text": "正在传 {arg1}/{arg2}",
+      "reviewedSource": "sha256:7d803ed1bbe77158"
+    },
+    "picked_result_failed": {
+      "text": "有 {arg1} 张没传成，请重新挑选。",
+      "reviewedSource": "sha256:643c9a337e3d2cc1"
+    },
+    "preview_unavailable": {
+      "text": "无法显示预览",
+      "reviewedSource": "sha256:2c6bdcb5c9e09c45"
+    },
+    "reconnect": {
+      "text": "重新配对",
+      "reviewedSource": "sha256:cc5e7a12184c245a"
+    },
+    "remove_from_phone_cancelled": {
+      "text": "已取消",
+      "reviewedSource": "sha256:b6ee5a4b14668303"
+    },
+    "remove_from_phone_confirm_action": {
+      "text": "仅从手机移除",
+      "reviewedSource": "sha256:5c27898e01bc9925"
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "将这 {arg1} 张移入系统 30 天回收站（腾出 {arg2}），电脑原图保留。",
+      "reviewedSource": "sha256:82ec71c2da7dc0ba"
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "所选共 {arg1} 张，其中 {arg2} 张仍在手机且已核验可移除（腾出 {arg3}），仅移入系统 30 天回收站，电脑原图保留。",
+      "reviewedSource": "sha256:a132d87cb903b262"
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "将移入系统 30 天回收站（腾出 {arg1}），电脑原图保留。",
+      "reviewedSource": "sha256:0a25cb87fac89b40"
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "将移入系统 30 天回收站，电脑原图保留。",
+      "reviewedSource": "sha256:541d5f69a04ad6b2"
+    },
+    "remove_from_phone_confirm_title": {
+      "text": "仅从手机移除",
+      "reviewedSource": "sha256:f73222fbc31b4cf1"
+    },
+    "remove_from_phone_done_batch": {
+      "text": "已从手机移除 {arg1} 张（腾出 {arg2}），电脑原图保留",
+      "reviewedSource": "sha256:232e4a04508c3e10"
+    },
+    "remove_from_phone_done_single": {
+      "text": "已从手机移除（腾出 {arg1}），电脑原图保留",
+      "reviewedSource": "sha256:a6d4b40bd4beaed6"
+    },
+    "remove_from_phone_failed": {
+      "text": "未能从手机移除，手机和电脑照片均未变动",
+      "reviewedSource": "sha256:ade692675828192e"
+    },
+    "remove_from_phone_none_eligible": {
+      "text": "所选照片均不在手机上或不可移除",
+      "reviewedSource": "sha256:038b222f486c72ec"
+    },
+    "remove_from_phone_offline": {
+      "text": "电脑未连接，无法核验原图并移除",
+      "reviewedSource": "sha256:365604dd101b41ed"
+    },
+    "remove_from_phone_partial_body": {
+      "text": "有 {arg1} 张未在电脑找到原图，已自动保留。是否仅从手机移除其余 {arg2} 张（腾出 {arg3}）？电脑原图保留。",
+      "reviewedSource": "sha256:01a22fe5dd05c5fe"
+    },
+    "remove_from_phone_partial_continue": {
+      "text": "仅从手机移除其余照片",
+      "reviewedSource": "sha256:005d4fb9b52079b5"
+    },
+    "remove_from_phone_partial_title": {
+      "text": "部分照片未在电脑确认",
+      "reviewedSource": "sha256:64f11b6a4309dd9b"
+    },
+    "rule_notify": {
+      "text": "通知",
+      "reviewedSource": "sha256:2ed8ea8a275ffa6e"
+    },
+    "run_failed": {
+      "text": "有照片没能备份。",
+      "reviewedSource": "sha256:ed30f81fe1c6bfd0"
+    },
+    "save_storage_low": {
+      "text": "手机存储空间不足，无法保存到相册",
+      "reviewedSource": "sha256:c48c071de7ad5e4d"
+    },
+    "save_to_gallery": {
+      "text": "存回手机相册",
+      "reviewedSource": "sha256:63b5387c60247b4a"
+    },
+    "saved_to_gallery": {
+      "text": "已保存到相册",
+      "reviewedSource": "sha256:092bf306a2b57bf8"
+    },
+    "scan_again": {
+      "text": "重新扫码",
+      "reviewedSource": "sha256:83ccbddb31020243"
+    },
+    "scan_header_title": {
+      "text": "扫码连接",
+      "reviewedSource": "sha256:ac6c8db9a0f7a7ec"
+    },
+    "scan_hint": {
+      "text": "对准电脑屏幕上的\n配对二维码",
+      "reviewedSource": "sha256:a966128053e62f2b"
+    },
+    "scan_manual_body": {
+      "text": "在电脑的「添加设备」里点「无法扫码？复制配对码」，把它发到这台手机上，粘贴到下面。",
+      "reviewedSource": "sha256:e51dda5194b287da"
+    },
+    "scan_manual_invalid": {
+      "text": "这不是 P-Pass 配对码",
+      "reviewedSource": "sha256:c8106c943cd1b4e0"
+    },
+    "scan_manual_link": {
+      "text": "无法扫码？手动配对",
+      "reviewedSource": "sha256:173a1ab737b79581"
+    },
+    "scan_manual_note": {
+      "text": "配对码 10 分钟内有效。",
+      "reviewedSource": "sha256:3493b4a9164eb9fd"
+    },
+    "scan_manual_paste": {
+      "text": "粘贴",
+      "reviewedSource": "sha256:9bd01cfedee70aa2"
+    },
+    "scan_manual_placeholder": {
+      "text": "ppf://pair?node=…",
+      "reviewedSource": "sha256:adcd68f4b3601722"
+    },
+    "scan_manual_submit": {
+      "text": "连接",
+      "reviewedSource": "sha256:b6f78cb50aad7a66"
+    },
+    "scan_manual_title": {
+      "text": "输入配对码",
+      "reviewedSource": "sha256:3d5b125f576f5560"
+    },
+    "scope_album_no_access_action": {
+      "text": "允许访问照片",
+      "reviewedSource": "sha256:4f01486d7493fbde"
+    },
+    "scope_album_no_access_body": {
+      "text": "无法读取这台手机上的照片，没法备份。",
+      "reviewedSource": "sha256:098b9d3f6bb7a5c4"
+    },
+    "scope_album_no_access_title": {
+      "text": "相册未完整授权",
+      "reviewedSource": "sha256:9776fb7b5d289840"
+    },
+    "scope_folders_section": {
+      "text": "文件夹",
+      "reviewedSource": "sha256:048de2f9afc4d0c7"
+    },
+    "scope_save_failed": {
+      "text": "相册选择未能保存。请检查手机存储空间后再试。",
+      "reviewedSource": "sha256:c22ac4a5a62e6933"
+    },
+    "scope_time_all": {
+      "text": "含以前的照片",
+      "reviewedSource": "sha256:f14972024791199d"
+    },
+    "scope_time_section": {
+      "text": "备份时间",
+      "reviewedSource": "sha256:2e8ccd442b0933d8"
+    },
+    "scope_time_since_date": {
+      "text": "{arg1}以后",
+      "reviewedSource": "sha256:3e4dd0ac1f3a4870"
+    },
+    "scope_value_since": {
+      "text": " · {arg1}起",
+      "reviewedSource": "sha256:d6a14f8ed235ccf1"
+    },
+    "setting_language": {
+      "text": "语言",
+      "reviewedSource": "sha256:cd2589d2588e42a8"
+    },
+    "setting_save_failed": {
+      "text": "设置未能保存，已恢复原值。请检查手机存储空间后再试。",
+      "reviewedSource": "sha256:e497a0fba25f8670"
+    },
+    "setting_version": {
+      "text": "版本",
+      "reviewedSource": "sha256:2b1df12c58ac22ba"
+    },
+    "setting_wifi_only": {
+      "text": "仅 Wi-Fi 时备份",
+      "reviewedSource": "sha256:f20dd13fcd872865"
+    },
+    "settings_section_preferences": {
+      "text": "偏好与更多",
+      "reviewedSource": "sha256:bb2f6cb1be563dcf"
+    },
+    "settings_section_single_transfer": {
+      "text": "单次手动传",
+      "reviewedSource": "sha256:479fb7a676627937"
+    },
+    "share": {
+      "text": "分享",
+      "reviewedSource": "sha256:02bc0842887bf980"
+    },
+    "share_download_failed": {
+      "text": "无法获取原图，请重试。",
+      "reviewedSource": "sha256:9174b14b0c863490"
+    },
+    "source_kind_album": {
+      "text": "相册",
+      "reviewedSource": "sha256:b7a7fed414e3f653"
+    },
+    "source_kind_folder": {
+      "text": "文件夹",
+      "reviewedSource": "sha256:6e2da092bf08e056"
+    },
+    "source_more_actions": {
+      "text": "更多操作",
+      "reviewedSource": "sha256:e913ceb7b4707558"
+    },
+    "source_selected": {
+      "text": "已选择",
+      "reviewedSource": "sha256:0d455a8f7de815a3"
+    },
+    "source_unselected": {
+      "text": "未选择",
+      "reviewedSource": "sha256:14ba932cd8bacefd"
+    },
+    "state_paused": {
+      "text": "已暂停",
+      "reviewedSource": "sha256:8cb5900003ae8794"
+    },
+    "state_pending": {
+      "forms": {
+        "other": "还有 {arg1} 张待备份"
+      },
+      "reviewedSource": "sha256:0cfd81957b59eb77"
+    },
+    "state_preparing": {
+      "text": "准备备份…",
+      "reviewedSource": "sha256:be4f2598ea7ea705"
+    },
+    "state_safe": {
+      "text": "照片已全部备份",
+      "reviewedSource": "sha256:dc3541c69731f109"
+    },
+    "state_sending": {
+      "text": "正在备份 {arg1}/{arg2}",
+      "reviewedSource": "sha256:7fead22a902b9f72"
+    },
+    "state_sending_detail": {
+      "text": "{arg1} · 第 {arg2} / {arg3} 张",
+      "reviewedSource": "sha256:c961b1ae8ccfde41"
+    },
+    "state_sending_slow": {
+      "text": "{arg1} 秒没有新数据，仍在等待",
+      "reviewedSource": "sha256:de1bb6fa2543cbe2"
+    },
+    "state_trouble": {
+      "text": "备份未完成",
+      "reviewedSource": "sha256:5de948b126f4a578"
+    },
+    "state_waiting_battery": {
+      "text": "电量低，电量恢复后继续备份",
+      "reviewedSource": "sha256:6b39e7e0ea546ca3"
+    },
+    "state_waiting_desktop_error": {
+      "text": "电脑保存照片时出错，请在电脑上查看 P-Pass",
+      "reviewedSource": "sha256:b73b72df909423ab"
+    },
+    "state_waiting_desktop_full": {
+      "text": "电脑磁盘已满。请在电脑上清出空间，或把照片库移到更大的磁盘。",
+      "reviewedSource": "sha256:e3f7df44f4965062"
+    },
+    "state_waiting_desktop_internal": {
+      "text": "电脑上的 P-Pass 出错了",
+      "reviewedSource": "sha256:98e3506ac3e9b95e"
+    },
+    "state_waiting_desktop_library": {
+      "text": "电脑上的照片库无法使用，请在电脑上查看 P-Pass",
+      "reviewedSource": "sha256:b0eeed8ee4658907"
+    },
+    "state_waiting_desktop_outdated": {
+      "text": "电脑上的 P-Pass 版本太旧，请在电脑上更新",
+      "reviewedSource": "sha256:613137824809472d"
+    },
+    "state_waiting_desktop_unreachable": {
+      "text": "连不上电脑，连上后继续备份",
+      "reviewedSource": "sha256:b6d45916563c8f25"
+    },
+    "state_waiting_disabled": {
+      "text": "后台备份已关闭，只在打开 P-Pass 时备份",
+      "reviewedSource": "sha256:898f6460eacc049c"
+    },
+    "state_waiting_phone_outdated": {
+      "text": "手机上的 P-Pass 版本太旧，请更新到最新版",
+      "reviewedSource": "sha256:35dcacfba44d6fef"
+    },
+    "state_waiting_source_unavailable": {
+      "text": "素材文件夹需要重新授权，请在「备份范围」中重新授权",
+      "reviewedSource": "sha256:04bd638a04cef4b0"
+    },
+    "state_waiting_unexpected_error": {
+      "text": "备份出错，稍后自动重试",
+      "reviewedSource": "sha256:9312e2cb558022c4"
+    },
+    "storage_computer": {
+      "text": "存储电脑",
+      "reviewedSource": "sha256:964c909d7670a228"
+    },
+    "storage_detail_connected": {
+      "text": "已连接 · {arg1}",
+      "reviewedSource": "sha256:1c50cfbd41a5d051"
+    },
+    "storage_detail_lost": {
+      "text": "配对已失效",
+      "reviewedSource": "sha256:8b1528ba945f37a0"
+    },
+    "storage_detail_offline": {
+      "text": "未连接 · {arg1}",
+      "reviewedSource": "sha256:7448f26220a49283"
+    },
+    "storage_detail_paired": {
+      "text": "{arg1} 配对 · 已备份 {arg2} 张照片",
+      "reviewedSource": "sha256:c6df19875d1f7b3c"
+    },
+    "storage_device_default": {
+      "text": "电脑",
+      "reviewedSource": "sha256:1e3d387c40aae542"
+    },
+    "tab_albums": {
+      "text": "相册",
+      "reviewedSource": "sha256:745bc2f88492f4a7"
+    },
+    "tab_gallery": {
+      "text": "图库",
+      "reviewedSource": "sha256:9b19ab20cfebea36"
+    },
+    "tab_photos": {
+      "text": "照片",
+      "reviewedSource": "sha256:83bff70f3ba56349"
+    },
+    "tab_settings": {
+      "text": "备份",
+      "reviewedSource": "sha256:9e80847e297c5948"
+    },
+    "triplet_unavailable": {
+      "text": "无法读取相册里的照片数量",
+      "reviewedSource": "sha256:c1982af19bb46e52"
+    },
+    "trouble_details_hide": {
+      "text": "收起技术详情",
+      "reviewedSource": "sha256:e9469fa6599c9a90"
+    },
+    "trouble_details_show": {
+      "text": "查看技术详情",
+      "reviewedSource": "sha256:4e849ba9a7ca96f7"
+    },
+    "try_again": {
+      "text": "再试一次",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "video_failed": {
+      "text": "无法获取视频，请重试。",
+      "reviewedSource": "sha256:f8f97da0af841759"
+    },
+    "video_loading": {
+      "text": "正在从电脑获取视频… {arg1}%",
+      "reviewedSource": "sha256:2f762cdf6100cde7"
+    },
+    "video_no_space": {
+      "text": "手机剩余存储空间不足，无法下载这段视频。",
+      "reviewedSource": "sha256:f23d4fa17bd6843a"
+    },
+    "video_play_size": {
+      "text": "播放（{arg1}）",
+      "reviewedSource": "sha256:0f752bd36c055265"
+    },
+    "viewer_loading_original": {
+      "text": "正在加载原图…",
+      "reviewedSource": "sha256:dafec9b3e2b52761"
+    },
+    "viewer_original_compact": {
+      "text": "原图",
+      "reviewedSource": "sha256:0dcb8de764dab203"
+    },
+    "viewer_original_computer_offline": {
+      "text": "电脑当前未连接",
+      "reviewedSource": "sha256:e29faf23c5982165"
+    },
+    "viewer_original_storage_low": {
+      "text": "手机存储空间不足，无法加载原图",
+      "reviewedSource": "sha256:d3d41a8d3cc14bf7"
+    },
+    "viewer_original_unavailable": {
+      "text": "原文件暂不可用",
+      "reviewedSource": "sha256:c1d290b0d17a816c"
+    },
+    "viewer_remove_from_phone_plain": {
+      "text": "仅从手机移除",
+      "reviewedSource": "sha256:f73222fbc31b4cf1"
+    },
+    "viewer_remove_from_phone_size": {
+      "text": "仅从手机移除（腾出 {arg1}）",
+      "reviewedSource": "sha256:1e4d6120e389d915"
+    },
+    "viewer_status_saved_not_on_phone": {
+      "text": "电脑已存好 · 不占手机空间",
+      "reviewedSource": "sha256:1a34352871338d6e"
+    },
+    "viewer_status_saved_on_phone": {
+      "text": "电脑已存好 · 仍占手机 {arg1}",
+      "reviewedSource": "sha256:714edb16e66edcc8"
+    },
+    "viewer_status_saved_on_phone_plain": {
+      "text": "电脑已存好 · 手机有副本",
+      "reviewedSource": "sha256:88a1536d8018a0ee"
+    },
+    "viewer_view_original": {
+      "text": "查看原图 ({arg1})",
+      "reviewedSource": "sha256:ab72ac423584dae4"
+    },
+    "viewer_view_original_plain": {
+      "text": "查看原图",
+      "reviewedSource": "sha256:805d17853ea5234c"
+    },
+    "welcome_desktop_link": {
+      "text": "还没装电脑端？获取下载链接",
+      "reviewedSource": "sha256:706b35ae48026525"
+    },
+    "welcome_headline": {
+      "text": "手机照片自动备份到电脑",
+      "reviewedSource": "sha256:8ee262f7181a6a89"
+    },
+    "welcome_scan": {
+      "text": "扫码连接电脑",
+      "reviewedSource": "sha256:2f576ef292641f8e"
+    },
+    "welcome_step1": {
+      "text": "1 · 在电脑上安装并打开 P-Pass",
+      "reviewedSource": "sha256:50dfcaf47dafcf11"
+    },
+    "welcome_step2": {
+      "text": "2 · 扫码或输入配对码，连接电脑",
+      "reviewedSource": "sha256:34d535551629cf42"
+    },
+    "welcome_step3": {
+      "text": "3 · 选择要备份的相册和文件夹",
+      "reviewedSource": "sha256:225697d8d4ea2d72"
+    },
+    "welcome_sub": {
+      "text": "照片不存云端，不用注册账号。",
+      "reviewedSource": "sha256:f03bc5b8f5418895"
+    },
+    "wifi_deferred_hint": {
+      "text": "等待连接 Wi-Fi",
+      "reviewedSource": "sha256:4f6b270b1a10239c"
+    },
+    "wifi_off_confirm_body": {
+      "text": "会消耗手机流量。",
+      "reviewedSource": "sha256:5a6f677f29b76166"
+    },
+    "wifi_off_confirm_ok": {
+      "text": "允许",
+      "reviewedSource": "sha256:ba52d7e867c1c671"
+    },
+    "wifi_off_confirm_title": {
+      "text": "用移动网络备份？",
+      "reviewedSource": "sha256:408c56b6d9861641"
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "bucket": "desktop-native",
+  "locale": "zh-Hans",
+  "messages": {
+    "ui.install_location_required": {
+      "text": "P-Pass 尚未安装。请先安装，再打开已安装的 P-Pass。",
+      "reviewedSource": "sha256:b3dd28511328905b"
+    },
+    "ui.install_location_required_title": {
+      "text": "P-Pass 需要先安装",
+      "reviewedSource": "sha256:0674c9f0aaee7bf9"
+    },
+    "ui.install_location_required_win": {
+      "text": "这份 P-Pass 不是用安装程序安装的（例如直接从压缩包打开，或被复制过）。请运行安装程序，安装后从「开始」菜单打开。",
+      "reviewedSource": "sha256:abfa51bb745a4d0b"
+    },
+    "ui.library_missing_notice_body": {
+      "text": "找不到照片库。",
+      "reviewedSource": "sha256:8d0aac3ec7d768ed"
+    },
+    "ui.library_missing_notice_title": {
+      "text": "备份已暂停",
+      "reviewedSource": "sha256:4fbfeff8c48e843f"
+    },
+    "ui.library_missing_title": {
+      "text": "找不到照片库",
+      "reviewedSource": "sha256:6f6f69cb7d3ce45c"
+    },
+    "ui.stop_service": {
+      "text": "停止后台服务",
+      "reviewedSource": "sha256:1fec40e06829ec86"
+    },
+    "ui.tray_export_logs": {
+      "text": "导出诊断包",
+      "reviewedSource": "sha256:1b9ff250287885a8"
+    },
+    "ui.tray_open": {
+      "text": "打开 P-Pass",
+      "reviewedSource": "sha256:3d579ad812e0aa7d"
+    },
+    "ui.tray_quit": {
+      "text": "退出 App",
+      "reviewedSource": "sha256:357478906b59ae00"
+    }
+  }
+}

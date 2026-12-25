@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "bucket": "protocol",
+  "locale": "en",
+  "messages": {
+    "diag.online_direct": {
+      "text": "Connected directly"
+    },
+    "diag.pairing": {
+      "text": "Waiting for confirmation on the computer…"
+    },
+    "err.backup_failed": {
+      "text": "Some photos weren't backed up. P-Pass will retry automatically."
+    },
+    "err.disk_full": {
+      "text": "The computer's disk is full. Backup is paused."
+    },
+    "err.not_authorized": {
+      "text": "This device doesn't have access."
+    },
+    "err.not_paired": {
+      "text": "This device isn't paired with the computer yet."
+    },
+    "err.unsupported": {
+      "text": "P-Pass versions are incompatible. Update to the latest version."
+    }
+  }
+}

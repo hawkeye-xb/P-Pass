@@ -1,0 +1,1349 @@
+{
+  "schemaVersion": 1,
+  "bucket": "mobile",
+  "locale": "en",
+  "messages": {
+    "a11y_on_device_removable_badge": {
+      "text": "On this phone and removable"
+    },
+    "about_faq": {
+      "text": "FAQ"
+    },
+    "about_feedback_discussions": {
+      "text": "Community"
+    },
+    "about_feedback_email": {
+      "text": "Email feedback"
+    },
+    "about_label": {
+      "text": "About"
+    },
+    "about_privacy": {
+      "text": "Privacy policy"
+    },
+    "about_source_code": {
+      "text": "Source code"
+    },
+    "about_source_license": {
+      "text": "AGPL-3.0"
+    },
+    "about_tagline": {
+      "text": "A cross-platform family photo hub, without the server setup."
+    },
+    "about_website": {
+      "text": "Website"
+    },
+    "albums_add_photos_action": {
+      "text": "Add photos"
+    },
+    "albums_add_photos_all_added": {
+      "text": "All photos are already in this album"
+    },
+    "albums_add_photos_title": {
+      "text": "Select photos to add"
+    },
+    "albums_add_to_shared_action": {
+      "text": "Add to album"
+    },
+    "albums_added_notice": {
+      "text": "Added {arg1} items to album",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "albums_create_action": {
+      "text": "New album"
+    },
+    "albums_create_title": {
+      "text": "New shared album"
+    },
+    "albums_delete_action": {
+      "text": "Delete album"
+    },
+    "albums_delete_confirm_body": {
+      "text": "This only removes the album and its references. Original photos will not be deleted."
+    },
+    "albums_delete_confirm_title": {
+      "text": "Delete \"{arg1}\"?",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "albums_detail_empty": {
+      "text": "No photos in this album yet"
+    },
+    "albums_detail_offline_empty": {
+      "text": "Computer is offline. Reconnect to load this album."
+    },
+    "albums_item_count": {
+      "text": "{arg1} items",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "albums_mine_empty": {
+      "text": "Source albums from your backup scope will appear here."
+    },
+    "albums_mine_readonly_hint": {
+      "text": "Generated automatically from your phone's backup range. Add or remove albums in Backup range."
+    },
+    "albums_name_placeholder": {
+      "text": "Album name"
+    },
+    "albums_offline_readonly_hint": {
+      "text": "Computer is offline. Albums are read-only until reconnected."
+    },
+    "albums_offline_write_blocked": {
+      "text": "Computer is offline. Reconnect to make changes."
+    },
+    "albums_op_failed": {
+      "text": "Action failed. Please try again."
+    },
+    "albums_picker_empty": {
+      "text": "No shared albums yet. Create one in the Albums tab first."
+    },
+    "albums_picker_title": {
+      "text": "Choose shared album"
+    },
+    "albums_remove_from_album_action": {
+      "text": "Remove"
+    },
+    "albums_removed_notice": {
+      "text": "Removed {arg1} items from album",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "albums_rename_action": {
+      "text": "Rename"
+    },
+    "albums_rename_title": {
+      "text": "Rename album"
+    },
+    "albums_section_mine": {
+      "text": "My albums"
+    },
+    "albums_section_shared": {
+      "text": "Shared albums"
+    },
+    "albums_shared_empty": {
+      "text": "No shared albums yet. Create one to share with family."
+    },
+    "already_in_gallery": {
+      "text": "Already in Photos"
+    },
+    "auto_backup_blocked_action": {
+      "text": "Open settings"
+    },
+    "auto_backup_blocked_hero": {
+      "text": "Auto backup has stopped"
+    },
+    "auto_backup_from_today_empty": {
+      "text": "Photos you take today will be sent to your computer automatically. Go take one."
+    },
+    "auto_backup_off_hero": {
+      "text": "Auto backup is off. You can also pick a few photos to send for now."
+    },
+    "auto_backup_pause": {
+      "text": "Send in the background"
+    },
+    "auto_backup_rule_denied_hint": {
+      "text": "Photo access wasn't allowed, so auto backup stays off. You can allow it in system settings, or pick a few photos to send."
+    },
+    "auto_backup_rule_label": {
+      "text": "Auto backup"
+    },
+    "auto_backup_rule_none_hint": {
+      "text": "No access to photos."
+    },
+    "auto_backup_rule_partial_hint": {
+      "text": "Access is limited to some photos."
+    },
+    "back": {
+      "text": "Back"
+    },
+    "backup_command_processing": {
+      "text": "Working…"
+    },
+    "backup_merged_duplicates_hint": {
+      "text": "{arg1} duplicate copies merged",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "backup_pause": {
+      "text": "Pause"
+    },
+    "backup_resume": {
+      "text": "Resume"
+    },
+    "backup_scope": {
+      "text": "Backup range"
+    },
+    "backup_scope_folder_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} folder",
+        "other": "{arg1} folders"
+      }
+    },
+    "backup_scope_n": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} album",
+        "other": "{arg1} albums"
+      }
+    },
+    "backup_scope_none": {
+      "text": "No backup scope selected"
+    },
+    "backup_scope_unreadable": {
+      "text": "Can’t read the saved selection"
+    },
+    "backup_scope_with_time": {
+      "text": "{arg1}{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "batch_adding_to_album": {
+      "text": "Adding to album…"
+    },
+    "batch_cancel_action": {
+      "text": "Cancel"
+    },
+    "batch_remove_from_phone": {
+      "text": "Remove from phone"
+    },
+    "batch_remove_from_phone_count": {
+      "text": "Remove ({arg1})",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "batch_removing_from_album": {
+      "text": "Removing…"
+    },
+    "batch_removing_from_phone": {
+      "text": "Removing from phone…"
+    },
+    "batch_save_action": {
+      "text": "Save"
+    },
+    "batch_save_all_existing": {
+      "text": "All selected items are already in your gallery"
+    },
+    "batch_save_done": {
+      "text": "Saved {arg1} items",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "batch_save_done_with_existing": {
+      "text": "Saved {arg1} ({arg2} already in gallery)",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "batch_save_partial_failed": {
+      "text": "Saved {arg1}, {arg2} failed",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "batch_saving_progress": {
+      "text": "Saving {arg1}/{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "batch_select_action": {
+      "text": "Select"
+    },
+    "batch_selected_count": {
+      "text": "{arg1} selected",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "batch_share_action": {
+      "text": "Share"
+    },
+    "batch_share_failed": {
+      "text": "Couldn't prepare items to share. Try again."
+    },
+    "batch_sharing_progress": {
+      "text": "Preparing to share {arg1}/{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "bucket_action_empty": {
+      "text": "{arg1} (none selected)",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "bucket_action_with_summary": {
+      "text": "{arg1} ({arg2})",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "bucket_count": {
+      "text": "{arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "bucket_empty": {
+      "text": "No photos or videos on this phone."
+    },
+    "bucket_loading": {
+      "text": "Reading albums…"
+    },
+    "bucket_new": {
+      "text": "New"
+    },
+    "bucket_save": {
+      "text": "Save"
+    },
+    "bucket_start": {
+      "text": "Start backup"
+    },
+    "bucket_unnamed": {
+      "text": "Unnamed"
+    },
+    "cancel": {
+      "text": "Cancel"
+    },
+    "cancel_remaining_confirm_body": {
+      "text": "These photos will be skipped and can be restored in “Skipped photos”. New photos are still backed up."
+    },
+    "cancel_remaining_confirm_title": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "Cancel the remaining {arg1} photo?",
+        "other": "Cancel the remaining {arg1} photos?"
+      }
+    },
+    "cancel_remaining_label": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "Cancel remaining {arg1} photo",
+        "other": "Cancel remaining {arg1} photos"
+      }
+    },
+    "cancelled_round_cell_label": {
+      "text": "Skipped photos"
+    },
+    "cancelled_round_cell_value": {
+      "text": "{arg1} · restore",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "chip_all": {
+      "text": "All"
+    },
+    "chip_family": {
+      "text": "Family"
+    },
+    "chip_local": {
+      "text": "This phone"
+    },
+    "command_failed": {
+      "text": "That didn’t go through. Please try again later."
+    },
+    "confirm_action": {
+      "text": "Confirm"
+    },
+    "decision_choose_scope": {
+      "text": "Turn on automatic backup"
+    },
+    "decision_connected": {
+      "text": "Connected to {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "decision_destination": {
+      "text": "After you choose albums and a time range, photos in that range are sent to {arg1} each time you open the app.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "decision_single_transfer_prompt": {
+      "text": "Or send a few manually"
+    },
+    "decision_title": {
+      "text": "Choose the photos to back up automatically"
+    },
+    "desktop_low_space_hint": {
+      "text": "The computer has less than 5 GB free"
+    },
+    "detail_source_other_device": {
+      "text": "Family device"
+    },
+    "detail_source_this_device": {
+      "text": "This phone"
+    },
+    "detail_sources_more": {
+      "text": "and {arg1} more",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "disconnect": {
+      "text": "Disconnect from this computer…"
+    },
+    "disconnect_armed_body": {
+      "text": "Backup stops. No photos are deleted on the phone or the computer. After you pair again, backup continues and photos already backed up aren't uploaded again."
+    },
+    "disconnect_armed_title": {
+      "text": "Disconnect?"
+    },
+    "disconnect_confirm": {
+      "text": "Disconnect"
+    },
+    "dog_last_success": {
+      "text": "Last success {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "error_code_line": {
+      "text": "Error code: {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "error_generic": {
+      "text": "Try again."
+    },
+    "hero_adjust_scope_action": {
+      "text": "Adjust scope"
+    },
+    "hero_counts_unreadable": {
+      "text": "The backup record can't be read right now, so progress isn't shown. It will retry when P-Pass is opened."
+    },
+    "hero_mixed_album_incomplete": {
+      "text": "Backing up folders · Photos access incomplete"
+    },
+    "hero_of_n": {
+      "text": "/ {arg1} photos backed up",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "hero_unreconciled_body": {
+      "text": "No computer or Wi-Fi needed. Progress shows when the count is done."
+    },
+    "hero_unreconciled_title": {
+      "text": "Recounting photos"
+    },
+    "home_empty_albums": {
+      "text": "No backed-up photos yet. They'll appear here."
+    },
+    "identity_reset_failed_body": {
+      "text": "The reset didn't complete. Restart the phone and try again. If it still fails, uninstall and reinstall P-Pass."
+    },
+    "identity_unavailable_body": {
+      "text": "A system feature on this phone isn't responding, so P-Pass can't connect to your computer.\n\nTap \"Try again\", or restart the phone and open P-Pass again."
+    },
+    "identity_unavailable_reset": {
+      "text": "Reset and pair again"
+    },
+    "identity_unavailable_reset_hint": {
+      "text": "After a reset, this phone counts as a new device and must pair again."
+    },
+    "identity_unavailable_retry": {
+      "text": "Try again"
+    },
+    "identity_unavailable_title": {
+      "text": "P-Pass can't start right now"
+    },
+    "idle_auto_hint": {
+      "text": "Backs up automatically on Wi-Fi when the battery isn't low"
+    },
+    "idle_auto_hint_any_network": {
+      "text": "Backs up automatically when the battery isn't low"
+    },
+    "language_en": {
+      "text": "English"
+    },
+    "language_system": {
+      "text": "Follow system"
+    },
+    "language_zh": {
+      "text": "中文"
+    },
+    "last_hours_ago": {
+      "text": "{arg1} h ago",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "last_just_now": {
+      "text": "just now"
+    },
+    "last_mins_ago": {
+      "text": "{arg1} min ago",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "last_success_never": {
+      "text": "No backups yet"
+    },
+    "missing_source_archive_label": {
+      "text": "Photos deleted from this phone"
+    },
+    "missing_source_archive_value": {
+      "text": "{arg1} · cannot be recovered",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "missing_source_notice_body": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo was deleted from this phone and can no longer be backed up.",
+        "other": "{arg1} photos were deleted from this phone and can no longer be backed up."
+      }
+    },
+    "missing_source_notice_dismiss": {
+      "text": "Got it"
+    },
+    "more_label": {
+      "text": "More"
+    },
+    "no_media_access_title": {
+      "text": "No photo access"
+    },
+    "not_a_code": {
+      "text": "Not a P-Pass pairing code"
+    },
+    "notif_media_none_body": {
+      "text": "Photo access is off, so auto backup has stopped. Tap to allow access in system settings."
+    },
+    "notif_media_partial_body": {
+      "text": "Photo access is now limited, so auto backup can't continue. Tap to allow access to all photos in system settings."
+    },
+    "notif_pairing_lost_body": {
+      "text": "Backup has stopped. Tap to pair again."
+    },
+    "pair_code_body": {
+      "text": "Enter these 6 digits on the computer"
+    },
+    "pair_connecting_label": {
+      "text": "Connecting to"
+    },
+    "pair_desktop_identity": {
+      "text": "Computer ID {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "pair_desktop_proof_failed": {
+      "text": "The computer couldn't prove it used the same code, so nothing was saved. Scan again."
+    },
+    "pair_failed_body": {
+      "text": "Make sure your computer is on, P-Pass is open, and both devices are online."
+    },
+    "pair_failed_title": {
+      "text": "Can't connect to your computer"
+    },
+    "pair_lapsed_title": {
+      "text": "Couldn't join"
+    },
+    "pair_needs_update_title": {
+      "text": "Update needed"
+    },
+    "pair_qr_expired_body": {
+      "text": "QR codes are valid for 10 minutes."
+    },
+    "pair_qr_expired_title": {
+      "text": "QR code expired"
+    },
+    "pair_refused_detail_code_wrong": {
+      "text": "The code didn't match, so this pairing was cancelled. On the computer, click \"Show QR code again\", then scan again."
+    },
+    "pair_refused_detail_expired": {
+      "text": "No one confirmed on the computer, so the request expired. On the computer, click \"Show pairing QR\", then scan again."
+    },
+    "pair_refused_detail_restarted": {
+      "text": "P-Pass restarted on the computer, so the request is no longer valid. On the computer, click \"Show pairing QR\", then scan again."
+    },
+    "pair_refused_detail_token_invalid": {
+      "text": "This pairing code is invalid or was already used. On the computer, click \"Show pairing QR\", then scan again."
+    },
+    "pair_refused_title": {
+      "text": "The computer declined the request"
+    },
+    "pair_save_failed": {
+      "text": "Couldn't save the pairing. Check your phone's free storage, then pair again."
+    },
+    "pair_waiting_title": {
+      "text": "Requesting to join…"
+    },
+    "pairing_lost_body": {
+      "text": "This phone may have been removed on the computer. Backup continues after you pair again."
+    },
+    "pairing_lost_title": {
+      "text": "Pairing with the computer is no longer valid"
+    },
+    "partial_access_title": {
+      "text": "Access limited to some photos"
+    },
+    "photos_filter_empty": {
+      "text": "No photos match this filter."
+    },
+    "photos_filter_menu_a11y": {
+      "text": "Filter photos"
+    },
+    "photos_guide_background": {
+      "text": "Back up in the background"
+    },
+    "photos_guide_close": {
+      "text": "Close"
+    },
+    "photos_guide_enable": {
+      "text": "Turn on"
+    },
+    "photos_guide_scope": {
+      "text": "Auto backup is off"
+    },
+    "photos_live_disconnected": {
+      "text": "Connection to the computer lost."
+    },
+    "photos_live_reconnecting": {
+      "text": "Reconnecting to the computer…"
+    },
+    "photos_live_retry": {
+      "text": "Retry"
+    },
+    "photos_loading": {
+      "text": "Loading the photo library…"
+    },
+    "photos_lost_action": {
+      "text": "Pair again"
+    },
+    "photos_lost_body_days": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "Backup has been paused for {arg1} day. Pair again to resume.",
+        "other": "Backup has been paused for {arg1} days. Pair again to resume."
+      }
+    },
+    "photos_lost_body_unknown": {
+      "text": "Backup is paused. Pair again to resume."
+    },
+    "photos_lost_title": {
+      "text": "Pairing with the computer is no longer valid"
+    },
+    "photos_scope_empty_all": {
+      "text": "Auto backup is on. Photos in the chosen albums will go to {arg1}.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "photos_scope_empty_since": {
+      "text": "Auto backup is on. Photos taken from {arg1} onward will go to {arg2}.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "photos_unreachable": {
+      "text": "Can't connect to the computer. Make sure it's on and P-Pass is open."
+    },
+    "pick_from_files_label": {
+      "text": "Choose from Files"
+    },
+    "pick_from_photos_label": {
+      "text": "Choose from Photos"
+    },
+    "picked_progress": {
+      "text": "Sending {arg1}/{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "picked_result_failed": {
+      "text": "{arg1} couldn't be sent. Please pick them again.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "preview_unavailable": {
+      "text": "Preview not available"
+    },
+    "reconnect": {
+      "text": "Pair again"
+    },
+    "remove_from_phone_cancelled": {
+      "text": "Cancelled"
+    },
+    "remove_from_phone_confirm_action": {
+      "text": "Remove from phone"
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "Moves {arg1} items to system trash for 30 days (frees {arg2}). Originals stay on your computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "{arg2} of {arg1} selected items are on this phone and verified safe to remove (frees {arg3}). They move to system trash for 30 days; originals stay on your computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ]
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "Moves this item to system trash for 30 days (frees {arg1}). The original stays on your computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "Moves this item to system trash for 30 days. The original stays on your computer."
+    },
+    "remove_from_phone_confirm_title": {
+      "text": "Remove from phone only"
+    },
+    "remove_from_phone_done_batch": {
+      "text": "Removed {arg1} from phone (freed {arg2}). Originals kept on computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "remove_from_phone_done_single": {
+      "text": "Removed from phone (freed {arg1}). Original kept on computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "remove_from_phone_failed": {
+      "text": "Couldn't remove from phone. Nothing was changed."
+    },
+    "remove_from_phone_none_eligible": {
+      "text": "No selected items can be removed from this phone"
+    },
+    "remove_from_phone_offline": {
+      "text": "Connect to your computer to verify originals before removing"
+    },
+    "remove_from_phone_partial_body": {
+      "text": "{arg1} items weren't found on your computer and will be kept. Remove the other {arg2} from this phone (frees {arg3})? Originals stay on your computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ]
+    },
+    "remove_from_phone_partial_continue": {
+      "text": "Remove the rest"
+    },
+    "remove_from_phone_partial_title": {
+      "text": "Some items weren't verified"
+    },
+    "rule_notify": {
+      "text": "Notifications"
+    },
+    "run_failed": {
+      "text": "Some photos couldn't be backed up."
+    },
+    "save_storage_low": {
+      "text": "Not enough phone storage to save to gallery"
+    },
+    "save_to_gallery": {
+      "text": "Save to phone"
+    },
+    "saved_to_gallery": {
+      "text": "Saved to Photos"
+    },
+    "scan_again": {
+      "text": "Scan again"
+    },
+    "scan_header_title": {
+      "text": "Scan to connect"
+    },
+    "scan_hint": {
+      "text": "Point at the pairing QR code\non your computer's screen"
+    },
+    "scan_manual_body": {
+      "text": "On the computer's \"Add a device\" card, click \"Can't scan? Copy the pairing code\", send it to this phone, and paste it below."
+    },
+    "scan_manual_invalid": {
+      "text": "This is not a P-Pass pairing code"
+    },
+    "scan_manual_link": {
+      "text": "Can't scan? Pair manually"
+    },
+    "scan_manual_note": {
+      "text": "Pairing codes are valid for 10 minutes."
+    },
+    "scan_manual_paste": {
+      "text": "Paste"
+    },
+    "scan_manual_placeholder": {
+      "text": "ppf://pair?node=…"
+    },
+    "scan_manual_submit": {
+      "text": "Connect"
+    },
+    "scan_manual_title": {
+      "text": "Enter pairing code"
+    },
+    "scope_album_no_access_action": {
+      "text": "Allow access to photos"
+    },
+    "scope_album_no_access_body": {
+      "text": "P-Pass can’t read photos on this phone, so it can’t back them up."
+    },
+    "scope_album_no_access_title": {
+      "text": "Photos access is incomplete"
+    },
+    "scope_folders_section": {
+      "text": "Folders"
+    },
+    "scope_save_failed": {
+      "text": "Couldn't save your album selection. Check your phone's free storage and try again."
+    },
+    "scope_time_all": {
+      "text": "Include older photos"
+    },
+    "scope_time_section": {
+      "text": "Backup time"
+    },
+    "scope_time_since_date": {
+      "text": "From {arg1} onward",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "scope_value_since": {
+      "text": " · {arg1}+",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "setting_language": {
+      "text": "Language"
+    },
+    "setting_save_failed": {
+      "text": "Couldn't save the setting; it's back to its previous value. Check your phone's free storage and try again."
+    },
+    "setting_version": {
+      "text": "Version"
+    },
+    "setting_wifi_only": {
+      "text": "Back up only on Wi-Fi"
+    },
+    "settings_section_preferences": {
+      "text": "Preferences"
+    },
+    "settings_section_single_transfer": {
+      "text": "Send once"
+    },
+    "share": {
+      "text": "Share"
+    },
+    "share_download_failed": {
+      "text": "Couldn't get the original. Try again."
+    },
+    "source_kind_album": {
+      "text": "Album"
+    },
+    "source_kind_folder": {
+      "text": "Folder"
+    },
+    "source_more_actions": {
+      "text": "More actions"
+    },
+    "source_selected": {
+      "text": "Selected"
+    },
+    "source_unselected": {
+      "text": "Not selected"
+    },
+    "state_paused": {
+      "text": "Paused"
+    },
+    "state_pending": {
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ],
+      "pluralBy": "arg1",
+      "forms": {
+        "one": "{arg1} photo still to back up",
+        "other": "{arg1} photos still to back up"
+      }
+    },
+    "state_preparing": {
+      "text": "Preparing backup…"
+    },
+    "state_safe": {
+      "text": "All photos are backed up"
+    },
+    "state_sending": {
+      "text": "Backing up {arg1}/{arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "state_sending_detail": {
+      "text": "{arg1} · {arg2} of {arg3}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        }
+      ]
+    },
+    "state_sending_slow": {
+      "text": "No new data for {arg1} s, waiting",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "state_trouble": {
+      "text": "Backup didn't finish"
+    },
+    "state_waiting_battery": {
+      "text": "Battery is low. Backup continues once the battery recovers."
+    },
+    "state_waiting_desktop_error": {
+      "text": "The computer hit an error saving photos. Check P-Pass on the computer."
+    },
+    "state_waiting_desktop_full": {
+      "text": "The computer's disk is full. On the computer, free up space or move the photo library to a larger drive."
+    },
+    "state_waiting_desktop_internal": {
+      "text": "P-Pass on the computer ran into an error"
+    },
+    "state_waiting_desktop_library": {
+      "text": "The photo library on the computer can't be used. Check P-Pass on the computer."
+    },
+    "state_waiting_desktop_outdated": {
+      "text": "P-Pass on the computer is out of date. Please update it on the computer"
+    },
+    "state_waiting_desktop_unreachable": {
+      "text": "Can't reach the computer. Backup continues once connected."
+    },
+    "state_waiting_disabled": {
+      "text": "Background backup is off. Backs up only while P-Pass is open."
+    },
+    "state_waiting_phone_outdated": {
+      "text": "P-Pass on this phone is out of date. Please update to the latest version"
+    },
+    "state_waiting_source_unavailable": {
+      "text": "A media folder needs permission again. Re-authorize it in Backup range."
+    },
+    "state_waiting_unexpected_error": {
+      "text": "Backup hit an error. Will retry later."
+    },
+    "storage_computer": {
+      "text": "Storage computer"
+    },
+    "storage_detail_connected": {
+      "text": "Connected · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "storage_detail_lost": {
+      "text": "Pairing is no longer valid"
+    },
+    "storage_detail_offline": {
+      "text": "Not connected · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "storage_detail_paired": {
+      "text": "Paired {arg1} · {arg2} photos backed up",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "storage_device_default": {
+      "text": "Computer"
+    },
+    "tab_albums": {
+      "text": "Albums"
+    },
+    "tab_gallery": {
+      "text": "Gallery"
+    },
+    "tab_photos": {
+      "text": "Photos"
+    },
+    "tab_settings": {
+      "text": "Backup"
+    },
+    "triplet_unavailable": {
+      "text": "Couldn't read the album photo count."
+    },
+    "trouble_details_hide": {
+      "text": "Hide technical details"
+    },
+    "trouble_details_show": {
+      "text": "Show technical details"
+    },
+    "try_again": {
+      "text": "Try again"
+    },
+    "video_failed": {
+      "text": "Couldn't get the video. Try again."
+    },
+    "video_loading": {
+      "text": "Getting the video from your computer… {arg1}%",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "video_no_space": {
+      "text": "Not enough free storage on this phone to download this video."
+    },
+    "video_play_size": {
+      "text": "Play ({arg1})",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "viewer_loading_original": {
+      "text": "Loading original…"
+    },
+    "viewer_original_compact": {
+      "text": "Original"
+    },
+    "viewer_original_computer_offline": {
+      "text": "Computer is offline"
+    },
+    "viewer_original_storage_low": {
+      "text": "Not enough phone storage to load original"
+    },
+    "viewer_original_unavailable": {
+      "text": "Original file unavailable"
+    },
+    "viewer_remove_from_phone_plain": {
+      "text": "Remove from phone only"
+    },
+    "viewer_remove_from_phone_size": {
+      "text": "Remove from phone only (free {arg1})",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "viewer_status_saved_not_on_phone": {
+      "text": "Saved on computer · Not on phone"
+    },
+    "viewer_status_saved_on_phone": {
+      "text": "Saved on computer · {arg1} on phone",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "viewer_status_saved_on_phone_plain": {
+      "text": "Saved on computer · Copy on phone"
+    },
+    "viewer_view_original": {
+      "text": "View original ({arg1})",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "viewer_view_original_plain": {
+      "text": "View original"
+    },
+    "welcome_desktop_link": {
+      "text": "No desktop app yet? Get the link"
+    },
+    "welcome_headline": {
+      "text": "Phone photos back up automatically to a computer"
+    },
+    "welcome_scan": {
+      "text": "Scan to connect to a computer"
+    },
+    "welcome_step1": {
+      "text": "1 · Install and open P-Pass on the computer"
+    },
+    "welcome_step2": {
+      "text": "2 · Scan the QR code or enter the pairing code to connect to the computer"
+    },
+    "welcome_step3": {
+      "text": "3 · Choose the albums and folders to back up"
+    },
+    "welcome_sub": {
+      "text": "Photos aren't stored in the cloud. No account needed."
+    },
+    "wifi_deferred_hint": {
+      "text": "Waiting for Wi-Fi"
+    },
+    "wifi_off_confirm_body": {
+      "text": "This uses your mobile data."
+    },
+    "wifi_off_confirm_ok": {
+      "text": "Allow"
+    },
+    "wifi_off_confirm_title": {
+      "text": "Back up on mobile data?"
+    }
+  }
+}

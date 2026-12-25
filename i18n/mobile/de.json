@@ -1,0 +1,1228 @@
+{
+  "schemaVersion": 1,
+  "bucket": "mobile",
+  "locale": "de",
+  "messages": {
+    "a11y_on_device_removable_badge": {
+      "text": "Auf diesem iPhone und entfernbar",
+      "reviewedSource": "sha256:a1948f9e83b9f843"
+    },
+    "about_faq": {
+      "text": "Häufige Fragen",
+      "reviewedSource": "sha256:7f72c9bb44cd65b1"
+    },
+    "about_feedback_discussions": {
+      "text": "Community",
+      "reviewedSource": "sha256:1d4fc74c7aa56001"
+    },
+    "about_feedback_email": {
+      "text": "E-Mail-Feedback",
+      "reviewedSource": "sha256:b0a6a30c718ecec8"
+    },
+    "about_label": {
+      "text": "Über P-Pass",
+      "reviewedSource": "sha256:b276899188457bea"
+    },
+    "about_privacy": {
+      "text": "Datenschutz",
+      "reviewedSource": "sha256:6f2525d4ee8ed568"
+    },
+    "about_source_code": {
+      "text": "Quellcode",
+      "reviewedSource": "sha256:68546b94eb9f66fd"
+    },
+    "about_source_license": {
+      "text": "AGPL-3.0",
+      "reviewedSource": "sha256:fbc7509bcd805106"
+    },
+    "about_tagline": {
+      "text": "Eine plattformübergreifende Familien-Fotomediathek ohne eigenen Server.",
+      "reviewedSource": "sha256:b9ecdd9df4b95efb"
+    },
+    "about_website": {
+      "text": "Website",
+      "reviewedSource": "sha256:5514e185e6e2eeb3"
+    },
+    "albums_add_photos_action": {
+      "text": "Fotos hinzufügen",
+      "reviewedSource": "sha256:3c422b2b39f35c46"
+    },
+    "albums_add_photos_all_added": {
+      "text": "Alle Fotos sind bereits in diesem Album",
+      "reviewedSource": "sha256:4c4da44fb8d66775"
+    },
+    "albums_add_photos_title": {
+      "text": "Fotos zum Hinzufügen wählen",
+      "reviewedSource": "sha256:b035ffc3e899351b"
+    },
+    "albums_add_to_shared_action": {
+      "text": "Zum Album",
+      "reviewedSource": "sha256:b7a67da3d8b64f91"
+    },
+    "albums_added_notice": {
+      "text": "{arg1} Objekte zum Album hinzugefügt",
+      "reviewedSource": "sha256:c678dd4f4d7dc36e"
+    },
+    "albums_create_action": {
+      "text": "Neues Album",
+      "reviewedSource": "sha256:3c206cb708cdd298"
+    },
+    "albums_create_title": {
+      "text": "Neues geteiltes Album",
+      "reviewedSource": "sha256:4cf497090970b56d"
+    },
+    "albums_delete_action": {
+      "text": "Album löschen",
+      "reviewedSource": "sha256:70d8f7c95c6dbda3"
+    },
+    "albums_delete_confirm_body": {
+      "text": "Dadurch werden nur das Album und seine Verknüpfungen entfernt. Originalfotos werden nicht gelöscht.",
+      "reviewedSource": "sha256:c2a8d8bad2fc044e"
+    },
+    "albums_delete_confirm_title": {
+      "text": "„{arg1}“ löschen?",
+      "reviewedSource": "sha256:ed1f976227f3d014"
+    },
+    "albums_detail_empty": {
+      "text": "Noch keine Fotos in diesem Album",
+      "reviewedSource": "sha256:190a6e61f65c2c75"
+    },
+    "albums_detail_offline_empty": {
+      "text": "Der Computer ist offline. Verbinde dich erneut, um dieses Album zu laden.",
+      "reviewedSource": "sha256:8bcbda98f30d4e7e"
+    },
+    "albums_item_count": {
+      "text": "{arg1} Objekte",
+      "reviewedSource": "sha256:7a5711c6efa7c775"
+    },
+    "albums_mine_empty": {
+      "text": "Quellalben aus deinem Backup-Umfang erscheinen hier.",
+      "reviewedSource": "sha256:8cf9de01ab87a6eb"
+    },
+    "albums_mine_readonly_hint": {
+      "text": "Automatisch aus deinem Backup-Umfang erstellt. Zum Ändern den Backup-Umfang anpassen.",
+      "reviewedSource": "sha256:6ce4c40cecc0af8c"
+    },
+    "albums_name_placeholder": {
+      "text": "Albumname",
+      "reviewedSource": "sha256:c63dec64e093e71e"
+    },
+    "albums_offline_readonly_hint": {
+      "text": "Der Computer ist offline. Alben sind schreibgeschützt, bis wieder eine Verbindung besteht.",
+      "reviewedSource": "sha256:22b2cc207277657f"
+    },
+    "albums_offline_write_blocked": {
+      "text": "Der Computer ist offline. Verbinde dich erneut, um Änderungen vorzunehmen.",
+      "reviewedSource": "sha256:917071e8d1fd259e"
+    },
+    "albums_op_failed": {
+      "text": "Aktion fehlgeschlagen. Bitte versuche es erneut.",
+      "reviewedSource": "sha256:635fba7bcfe662e1"
+    },
+    "albums_picker_empty": {
+      "text": "Noch keine geteilten Alben. Erstelle zuerst eines im Tab „Alben“.",
+      "reviewedSource": "sha256:6916d32b7d0b01ad"
+    },
+    "albums_picker_title": {
+      "text": "Geteiltes Album wählen",
+      "reviewedSource": "sha256:18020ec62d06c12d"
+    },
+    "albums_remove_from_album_action": {
+      "text": "Entfernen",
+      "reviewedSource": "sha256:d9a27344d34d3996"
+    },
+    "albums_removed_notice": {
+      "text": "{arg1} Objekte aus dem Album entfernt",
+      "reviewedSource": "sha256:8c52bd27e8fa3af3"
+    },
+    "albums_rename_action": {
+      "text": "Umbenennen",
+      "reviewedSource": "sha256:62aea7479ba85433"
+    },
+    "albums_rename_title": {
+      "text": "Album umbenennen",
+      "reviewedSource": "sha256:0c9de63a8ab60191"
+    },
+    "albums_section_mine": {
+      "text": "Meine Alben",
+      "reviewedSource": "sha256:65931875d8b85c38"
+    },
+    "albums_section_shared": {
+      "text": "Geteilte Alben",
+      "reviewedSource": "sha256:087918a2f7c60f17"
+    },
+    "albums_shared_empty": {
+      "text": "Noch keine geteilten Alben. Erstelle eines für die Familie.",
+      "reviewedSource": "sha256:6c8daa83e812eb69"
+    },
+    "already_in_gallery": {
+      "text": "Bereits in Fotos vorhanden",
+      "reviewedSource": "sha256:8a4fe246870c2c91"
+    },
+    "auto_backup_blocked_action": {
+      "text": "Einstellungen öffnen",
+      "reviewedSource": "sha256:a4bac30f7b094dd5"
+    },
+    "auto_backup_blocked_hero": {
+      "text": "Automatisches Backup gestoppt",
+      "reviewedSource": "sha256:b8ab8ee32a347672"
+    },
+    "auto_backup_from_today_empty": {
+      "text": "Fotos, die du heute aufnimmst, werden automatisch auf deinen Computer übertragen.",
+      "reviewedSource": "sha256:addc993952aa4d05"
+    },
+    "auto_backup_off_hero": {
+      "text": "Automatisches Backup ist aus. Du kannst auch vorerst einige Fotos manuell senden.",
+      "reviewedSource": "sha256:a29ff0aa9a7afe32"
+    },
+    "auto_backup_pause": {
+      "text": "Im Hintergrund senden",
+      "reviewedSource": "sha256:69902c8217c1a97a"
+    },
+    "auto_backup_rule_denied_hint": {
+      "text": "Ohne Fotozugriff bleibt das automatische Backup aus. Du kannst es in den Einstellungen erlauben oder einzelne Fotos senden.",
+      "reviewedSource": "sha256:07e761560b506e16"
+    },
+    "auto_backup_rule_label": {
+      "text": "Automatisches Backup",
+      "reviewedSource": "sha256:6a240ce56a5dcc2f"
+    },
+    "auto_backup_rule_none_hint": {
+      "text": "Kein Zugriff auf Fotos.",
+      "reviewedSource": "sha256:7500b23d4ee236ca"
+    },
+    "auto_backup_rule_partial_hint": {
+      "text": "Eingeschränkter Zugriff auf einzelne Fotos.",
+      "reviewedSource": "sha256:b380bc5d033efb6c"
+    },
+    "back": {
+      "text": "Zurück",
+      "reviewedSource": "sha256:2abb4793b2777556"
+    },
+    "backup_command_processing": {
+      "text": "Wird bearbeitet …",
+      "reviewedSource": "sha256:c27c55a35ddb8520"
+    },
+    "backup_merged_duplicates_hint": {
+      "text": "{arg1} Duplikate zusammengeführt",
+      "reviewedSource": "sha256:1fcb6b78b6f2221c"
+    },
+    "backup_pause": {
+      "text": "Pausieren",
+      "reviewedSource": "sha256:f5286791abab1527"
+    },
+    "backup_resume": {
+      "text": "Fortsetzen",
+      "reviewedSource": "sha256:e856f29988fcbf06"
+    },
+    "backup_scope": {
+      "text": "Backup-Umfang",
+      "reviewedSource": "sha256:362e314bf625f2c9"
+    },
+    "backup_scope_folder_n": {
+      "forms": {
+        "one": "{arg1} Ordner",
+        "other": "{arg1} Ordner"
+      },
+      "reviewedSource": "sha256:50494b206c0e948d"
+    },
+    "backup_scope_n": {
+      "forms": {
+        "one": "{arg1} Album",
+        "other": "{arg1} Alben"
+      },
+      "reviewedSource": "sha256:7b6f6ab373a452d5"
+    },
+    "backup_scope_none": {
+      "text": "Kein Backup-Umfang ausgewählt",
+      "reviewedSource": "sha256:840533c373497136"
+    },
+    "backup_scope_unreadable": {
+      "text": "Gespeicherte Auswahl nicht lesbar",
+      "reviewedSource": "sha256:f78748c60d2e0a5e"
+    },
+    "backup_scope_with_time": {
+      "text": "{arg1}{arg2}",
+      "reviewedSource": "sha256:caecbfdfd633ef8d"
+    },
+    "batch_adding_to_album": {
+      "text": "Wird zum Album hinzugefügt …",
+      "reviewedSource": "sha256:851b3939fe6930bf"
+    },
+    "batch_cancel_action": {
+      "text": "Abbrechen",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "batch_remove_from_phone": {
+      "text": "Vom iPhone entfernen",
+      "reviewedSource": "sha256:5c27898e01bc9925"
+    },
+    "batch_remove_from_phone_count": {
+      "text": "Entfernen ({arg1})",
+      "reviewedSource": "sha256:dfc4e759c9398611"
+    },
+    "batch_removing_from_album": {
+      "text": "Wird entfernt …",
+      "reviewedSource": "sha256:f137755ad33fd0fb"
+    },
+    "batch_removing_from_phone": {
+      "text": "Wird vom iPhone entfernt …",
+      "reviewedSource": "sha256:397feb58ec9fc75e"
+    },
+    "batch_save_action": {
+      "text": "Sichern",
+      "reviewedSource": "sha256:8b4ff8c38d58d70d"
+    },
+    "batch_save_all_existing": {
+      "text": "Alle ausgewählten Objekte sind bereits in Fotos",
+      "reviewedSource": "sha256:78f06e14d1a47de7"
+    },
+    "batch_save_done": {
+      "text": "{arg1} Objekte gesichert",
+      "reviewedSource": "sha256:c7df227ec64de3c0"
+    },
+    "batch_save_done_with_existing": {
+      "text": "{arg1} gesichert ({arg2} bereits in Fotos)",
+      "reviewedSource": "sha256:6f2e65fb3adcf528"
+    },
+    "batch_save_partial_failed": {
+      "text": "{arg1} gesichert, {arg2} fehlgeschlagen",
+      "reviewedSource": "sha256:bafcc2a3bedf2ba9"
+    },
+    "batch_saving_progress": {
+      "text": "Wird gesichert {arg1}/{arg2}",
+      "reviewedSource": "sha256:9938db836924df7f"
+    },
+    "batch_select_action": {
+      "text": "Auswählen",
+      "reviewedSource": "sha256:a04764c17733fc57"
+    },
+    "batch_selected_count": {
+      "text": "{arg1} ausgewählt",
+      "reviewedSource": "sha256:184fc3907c43f9b6"
+    },
+    "batch_share_action": {
+      "text": "Teilen",
+      "reviewedSource": "sha256:02bc0842887bf980"
+    },
+    "batch_share_failed": {
+      "text": "Objekte konnten nicht zum Teilen vorbereitet werden. Versuche es erneut.",
+      "reviewedSource": "sha256:f08ba2252cf0a795"
+    },
+    "batch_sharing_progress": {
+      "text": "Teilen wird vorbereitet {arg1}/{arg2}",
+      "reviewedSource": "sha256:02f820c75e172a6b"
+    },
+    "bucket_action_empty": {
+      "text": "{arg1} (nichts ausgewählt)",
+      "reviewedSource": "sha256:6df2075a6e53c95f"
+    },
+    "bucket_action_with_summary": {
+      "text": "{arg1} ({arg2})",
+      "reviewedSource": "sha256:302a1c88c1e1ab30"
+    },
+    "bucket_count": {
+      "text": "{arg1}",
+      "reviewedSource": "sha256:cfc262affe608d91"
+    },
+    "bucket_empty": {
+      "text": "Keine Fotos oder Videos auf diesem iPhone.",
+      "reviewedSource": "sha256:25662e9118b81ce2"
+    },
+    "bucket_loading": {
+      "text": "Alben werden geladen …",
+      "reviewedSource": "sha256:f022287d2420256c"
+    },
+    "bucket_new": {
+      "text": "Neu",
+      "reviewedSource": "sha256:36bc3bc9a642d5d7"
+    },
+    "bucket_save": {
+      "text": "Speichern",
+      "reviewedSource": "sha256:8b4ff8c38d58d70d"
+    },
+    "bucket_start": {
+      "text": "Backup starten",
+      "reviewedSource": "sha256:d36794d3773056ec"
+    },
+    "bucket_unnamed": {
+      "text": "Ohne Namen",
+      "reviewedSource": "sha256:70f507e2da663d6b"
+    },
+    "cancel": {
+      "text": "Abbrechen",
+      "reviewedSource": "sha256:3ace1ee4ff994f0a"
+    },
+    "cancel_remaining_confirm_body": {
+      "text": "Diese Fotos werden übersprungen und lassen sich unter „Übersprungene Fotos“ wiederherstellen. Neue Fotos werden weiterhin gesichert.",
+      "reviewedSource": "sha256:4443fa0c759a6c92"
+    },
+    "cancel_remaining_confirm_title": {
+      "forms": {
+        "one": "Sicherung für {arg1} verbleibendes Foto abbrechen?",
+        "other": "Sicherung für {arg1} verbleibende Fotos abbrechen?"
+      },
+      "reviewedSource": "sha256:539da91807402796"
+    },
+    "cancel_remaining_label": {
+      "forms": {
+        "one": "Sicherung für {arg1} verbleibendes Foto abbrechen",
+        "other": "Sicherung für {arg1} verbleibende Fotos abbrechen"
+      },
+      "reviewedSource": "sha256:fff37e18076ef894"
+    },
+    "cancelled_round_cell_label": {
+      "text": "Übersprungene Fotos",
+      "reviewedSource": "sha256:f1a783bc2bea85e9"
+    },
+    "cancelled_round_cell_value": {
+      "text": "{arg1} · wiederherstellen",
+      "reviewedSource": "sha256:de9d07eefd2886b9"
+    },
+    "chip_all": {
+      "text": "Alle",
+      "reviewedSource": "sha256:5ad98545f9747dbc"
+    },
+    "chip_family": {
+      "text": "Familie",
+      "reviewedSource": "sha256:f4fddc74f67bc7da"
+    },
+    "chip_local": {
+      "text": "Auf meinem iPhone",
+      "reviewedSource": "sha256:b0d11eee4015be7f"
+    },
+    "command_failed": {
+      "text": "Die Aktion konnte nicht ausgeführt werden. Bitte versuche es später erneut.",
+      "reviewedSource": "sha256:70bb34c338ef5ca3"
+    },
+    "confirm_action": {
+      "text": "Bestätigen",
+      "reviewedSource": "sha256:cb2c9e76889b9bd3"
+    },
+    "decision_choose_scope": {
+      "text": "Automatisches Backup aktivieren",
+      "reviewedSource": "sha256:aa856a06ee3022be"
+    },
+    "decision_connected": {
+      "text": "Verbunden mit {arg1}",
+      "reviewedSource": "sha256:d0586c48238eb560"
+    },
+    "decision_destination": {
+      "text": "Nachdem du Alben und Zeitraum ausgewählt hast, werden Fotos in diesem Bereich bei jedem Öffnen der App auf {arg1} übertragen.",
+      "reviewedSource": "sha256:692b1ee7e30bfab8"
+    },
+    "decision_single_transfer_prompt": {
+      "text": "Oder einige Fotos manuell senden",
+      "reviewedSource": "sha256:9304003c78d3525b"
+    },
+    "decision_title": {
+      "text": "Fotos für das automatische Backup auswählen",
+      "reviewedSource": "sha256:718627de07693f81"
+    },
+    "desktop_low_space_hint": {
+      "text": "Auf dem Computer sind weniger als 5 GB frei",
+      "reviewedSource": "sha256:3eaa0919656512c9"
+    },
+    "detail_source_other_device": {
+      "text": "Familiengerät",
+      "reviewedSource": "sha256:98ae8fa40f750c38"
+    },
+    "detail_source_this_device": {
+      "text": "Dieses iPhone",
+      "reviewedSource": "sha256:b0d11eee4015be7f"
+    },
+    "detail_sources_more": {
+      "text": "und {arg1} weitere",
+      "reviewedSource": "sha256:b4a91fc1621a72bd"
+    },
+    "disconnect": {
+      "text": "Von diesem Computer trennen …",
+      "reviewedSource": "sha256:364e55e39aac8ca9"
+    },
+    "disconnect_armed_body": {
+      "text": "Das Backup wird gestoppt. Auf dem iPhone und dem Computer werden keine Fotos gelöscht. Nach erneuter Kopplung läuft das Backup weiter und bereits gesicherte Fotos werden nicht erneut übertragen.",
+      "reviewedSource": "sha256:1be5be900b23eeb3"
+    },
+    "disconnect_armed_title": {
+      "text": "Verbindung trennen?",
+      "reviewedSource": "sha256:b0780541ac777842"
+    },
+    "disconnect_confirm": {
+      "text": "Trennen",
+      "reviewedSource": "sha256:d6ce35b17eefe35e"
+    },
+    "dog_last_success": {
+      "text": "Zuletzt erfolgreich {arg1}",
+      "reviewedSource": "sha256:e62705480d630915"
+    },
+    "error_code_line": {
+      "text": "Fehlercode: {arg1}",
+      "reviewedSource": "sha256:5ad0729a12795a6e"
+    },
+    "error_generic": {
+      "text": "Bitte versuche es erneut.",
+      "reviewedSource": "sha256:5dffbd613e21cb8d"
+    },
+    "hero_adjust_scope_action": {
+      "text": "Umfang anpassen",
+      "reviewedSource": "sha256:f1bba7a55e8034b6"
+    },
+    "hero_counts_unreadable": {
+      "text": "Der Backup-Stand kann gerade nicht gelesen werden, daher wird kein Fortschritt angezeigt. Beim Öffnen von P-Pass wird es erneut versucht.",
+      "reviewedSource": "sha256:bacf2be57d00ad4e"
+    },
+    "hero_mixed_album_incomplete": {
+      "text": "Ordner werden gesichert · Fotozugriff unvollständig",
+      "reviewedSource": "sha256:e3b5aa85131cfa1b"
+    },
+    "hero_of_n": {
+      "text": "/ {arg1} Fotos gesichert",
+      "reviewedSource": "sha256:26cbc98ae222351e"
+    },
+    "hero_unreconciled_body": {
+      "text": "Kein Computer und kein WLAN nötig. Der Fortschritt erscheint, sobald die Zählung fertig ist.",
+      "reviewedSource": "sha256:43420456653985a7"
+    },
+    "hero_unreconciled_title": {
+      "text": "Fotos werden neu gezählt",
+      "reviewedSource": "sha256:fa32df6dc9643f47"
+    },
+    "home_empty_albums": {
+      "text": "Noch keine gesicherten Fotos. Fertige Backups erscheinen hier.",
+      "reviewedSource": "sha256:3484f5272134226e"
+    },
+    "identity_reset_failed_body": {
+      "text": "Das Zurücksetzen war nicht erfolgreich. Starte dein iPhone neu und versuche es erneut. Wenn es weiterhin fehlschlägt, installiere P-Pass neu.",
+      "reviewedSource": "sha256:23a0bd3c72f6b03d"
+    },
+    "identity_unavailable_body": {
+      "text": "Eine Systemfunktion auf diesem iPhone reagiert nicht, daher kann sich P-Pass nicht mit deinem Computer verbinden.\n\nTippe auf „Erneut versuchen“ oder starte dein iPhone neu und öffne P-Pass wieder.",
+      "reviewedSource": "sha256:707d12c23ec4f747"
+    },
+    "identity_unavailable_reset": {
+      "text": "Zurücksetzen und neu koppeln",
+      "reviewedSource": "sha256:bb1501957f61b371"
+    },
+    "identity_unavailable_reset_hint": {
+      "text": "Nach dem Zurücksetzen gilt dieses iPhone als neues Gerät und muss erneut gekoppelt werden.",
+      "reviewedSource": "sha256:4fbb7e9b21fd5c17"
+    },
+    "identity_unavailable_retry": {
+      "text": "Erneut versuchen",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "identity_unavailable_title": {
+      "text": "P-Pass kann gerade nicht starten",
+      "reviewedSource": "sha256:a98975b776af4ec0"
+    },
+    "idle_auto_hint": {
+      "text": "Sichert automatisch im WLAN, wenn der Batteriestand nicht niedrig ist",
+      "reviewedSource": "sha256:8039c7708e3e9b47"
+    },
+    "idle_auto_hint_any_network": {
+      "text": "Sichert automatisch, wenn der Batteriestand nicht niedrig ist",
+      "reviewedSource": "sha256:38f89ea32b1f3daf"
+    },
+    "language_en": {
+      "text": "English",
+      "reviewedSource": "sha256:05c05741527f85aa"
+    },
+    "language_system": {
+      "text": "Systemstandard",
+      "reviewedSource": "sha256:072165a5cfaa1453"
+    },
+    "language_zh": {
+      "text": "中文",
+      "reviewedSource": "sha256:8450151025c3968a"
+    },
+    "last_hours_ago": {
+      "text": "vor {arg1} Std.",
+      "reviewedSource": "sha256:48fd1e9c257064a0"
+    },
+    "last_just_now": {
+      "text": "gerade eben",
+      "reviewedSource": "sha256:8ad5c3ef85d82131"
+    },
+    "last_mins_ago": {
+      "text": "vor {arg1} Min.",
+      "reviewedSource": "sha256:673a779609e585fe"
+    },
+    "last_success_never": {
+      "text": "Noch kein Backup",
+      "reviewedSource": "sha256:09ef29e48da80ca6"
+    },
+    "missing_source_archive_label": {
+      "text": "Von diesem iPhone gelöschte Fotos",
+      "reviewedSource": "sha256:2435dd40838fef6e"
+    },
+    "missing_source_archive_value": {
+      "text": "{arg1} · nicht wiederherstellbar",
+      "reviewedSource": "sha256:cf7efa6dd0f47a81"
+    },
+    "missing_source_notice_body": {
+      "forms": {
+        "one": "{arg1} Foto wurde von diesem iPhone gelöscht und kann nicht mehr gesichert werden.",
+        "other": "{arg1} Fotos wurden von diesem iPhone gelöscht und können nicht mehr gesichert werden."
+      },
+      "reviewedSource": "sha256:7182e37913b89f82"
+    },
+    "missing_source_notice_dismiss": {
+      "text": "Verstanden",
+      "reviewedSource": "sha256:a4a9b3db6db323a1"
+    },
+    "more_label": {
+      "text": "Mehr",
+      "reviewedSource": "sha256:e6cf3b4c7bd707c3"
+    },
+    "no_media_access_title": {
+      "text": "Kein Fotozugriff",
+      "reviewedSource": "sha256:2a8a0f83ec360523"
+    },
+    "not_a_code": {
+      "text": "Kein P-Pass-Kopplungscode",
+      "reviewedSource": "sha256:f0295f505b6694d6"
+    },
+    "notif_media_none_body": {
+      "text": "Der Fotozugriff ist deaktiviert, daher wurde das automatische Backup gestoppt. Erlaube den Zugriff in den Einstellungen.",
+      "reviewedSource": "sha256:85d4c42f20c4160c"
+    },
+    "notif_media_partial_body": {
+      "text": "Der Fotozugriff ist eingeschränkt, daher kann das automatische Backup nicht fortgesetzt werden. Erlaube den Zugriff auf alle Fotos in den Einstellungen.",
+      "reviewedSource": "sha256:296954f73ca6a92d"
+    },
+    "notif_pairing_lost_body": {
+      "text": "Das Backup wurde gestoppt. Tippe, um erneut zu koppeln.",
+      "reviewedSource": "sha256:762c7bacb15db7e1"
+    },
+    "pair_code_body": {
+      "text": "Gib diese 6 Ziffern auf dem Computer ein",
+      "reviewedSource": "sha256:10ec297611c69329"
+    },
+    "pair_connecting_label": {
+      "text": "Verbindung mit",
+      "reviewedSource": "sha256:d574889c406e1f45"
+    },
+    "pair_desktop_identity": {
+      "text": "Computer-ID {arg1}",
+      "reviewedSource": "sha256:8c3cad1cca469e14"
+    },
+    "pair_desktop_proof_failed": {
+      "text": "Der Computer konnte nicht bestätigen, dass derselbe Code verwendet wurde. Es wurde nichts gespeichert. Scanne erneut.",
+      "reviewedSource": "sha256:c3acb4abb1cd2e3e"
+    },
+    "pair_failed_body": {
+      "text": "Stelle sicher, dass der Computer eingeschaltet ist, P-Pass geöffnet ist und beide Geräte online sind.",
+      "reviewedSource": "sha256:0ede903ebf811ad8"
+    },
+    "pair_failed_title": {
+      "text": "Verbindung zum Computer nicht möglich",
+      "reviewedSource": "sha256:ac7ea473579ad0ca"
+    },
+    "pair_lapsed_title": {
+      "text": "Beitritt fehlgeschlagen",
+      "reviewedSource": "sha256:f1352a8e4e3133c1"
+    },
+    "pair_needs_update_title": {
+      "text": "Update erforderlich",
+      "reviewedSource": "sha256:37c0473076b0d06b"
+    },
+    "pair_qr_expired_body": {
+      "text": "QR-Codes sind 10 Minuten gültig.",
+      "reviewedSource": "sha256:be406053bd458ff1"
+    },
+    "pair_qr_expired_title": {
+      "text": "QR-Code abgelaufen",
+      "reviewedSource": "sha256:be03b0d3e265cea7"
+    },
+    "pair_refused_detail_code_wrong": {
+      "text": "Der Code stimmte nicht überein, daher wurde die Kopplung abgebrochen. Klicke auf dem Computer auf „QR-Code erneut anzeigen“ und scanne erneut.",
+      "reviewedSource": "sha256:0d6294de5e26d8d3"
+    },
+    "pair_refused_detail_expired": {
+      "text": "Auf dem Computer hat niemand bestätigt, daher ist die Anfrage abgelaufen. Klicke auf dem Computer auf „Kopplungs-QR anzeigen“ und scanne erneut.",
+      "reviewedSource": "sha256:1e891dd9af8af2a0"
+    },
+    "pair_refused_detail_restarted": {
+      "text": "P-Pass wurde auf dem Computer neu gestartet, daher ist die Anfrage nicht mehr gültig. Klicke auf dem Computer auf „Kopplungs-QR anzeigen“ und scanne erneut.",
+      "reviewedSource": "sha256:2765fee61e9cc860"
+    },
+    "pair_refused_detail_token_invalid": {
+      "text": "Dieser Kopplungscode ist ungültig oder wurde bereits verwendet. Klicke auf dem Computer auf „Kopplungs-QR anzeigen“ und scanne erneut.",
+      "reviewedSource": "sha256:a35f1d5da80e6746"
+    },
+    "pair_refused_title": {
+      "text": "Der Computer hat die Anfrage abgelehnt",
+      "reviewedSource": "sha256:4c5a3cc6184ae03f"
+    },
+    "pair_save_failed": {
+      "text": "Kopplung konnte nicht gespeichert werden. Prüfe den freien Speicher auf deinem iPhone und kopple erneut.",
+      "reviewedSource": "sha256:3c3f406ec3b42912"
+    },
+    "pair_waiting_title": {
+      "text": "Beitritt wird angefragt …",
+      "reviewedSource": "sha256:7f91a636995c0e58"
+    },
+    "pairing_lost_body": {
+      "text": "Dieses iPhone wurde möglicherweise auf dem Computer entfernt. Nach erneuter Kopplung läuft das Backup weiter.",
+      "reviewedSource": "sha256:0f9ecb0981f5fc34"
+    },
+    "pairing_lost_title": {
+      "text": "Die Kopplung mit dem Computer ist nicht mehr gültig",
+      "reviewedSource": "sha256:68ad52212a9f91c9"
+    },
+    "partial_access_title": {
+      "text": "Eingeschränkter Zugriff auf Fotos",
+      "reviewedSource": "sha256:dcc3965f4b4ae949"
+    },
+    "photos_filter_empty": {
+      "text": "Keine Fotos entsprechen diesem Filter.",
+      "reviewedSource": "sha256:fedc085c3f007051"
+    },
+    "photos_filter_menu_a11y": {
+      "text": "Fotos filtern",
+      "reviewedSource": "sha256:feac7fc3931537b4"
+    },
+    "photos_guide_background": {
+      "text": "Im Hintergrund sichern",
+      "reviewedSource": "sha256:4fd4229340ea8391"
+    },
+    "photos_guide_close": {
+      "text": "Schließen",
+      "reviewedSource": "sha256:c8c646eb2e64f986"
+    },
+    "photos_guide_enable": {
+      "text": "Aktivieren",
+      "reviewedSource": "sha256:ea26d3f4e6fb44ee"
+    },
+    "photos_guide_scope": {
+      "text": "Automatisches Backup ist aus",
+      "reviewedSource": "sha256:2344f18333a05457"
+    },
+    "photos_live_disconnected": {
+      "text": "Verbindung zum Computer unterbrochen.",
+      "reviewedSource": "sha256:2167de934e76acdb"
+    },
+    "photos_live_reconnecting": {
+      "text": "Verbindung zum Computer wird wiederhergestellt …",
+      "reviewedSource": "sha256:fa5d2964dc4129a2"
+    },
+    "photos_live_retry": {
+      "text": "Erneut versuchen",
+      "reviewedSource": "sha256:c4fa204ebfa9f48b"
+    },
+    "photos_loading": {
+      "text": "Fotomediathek wird geladen …",
+      "reviewedSource": "sha256:9daff1cbd6d02baa"
+    },
+    "photos_lost_action": {
+      "text": "Erneut koppeln",
+      "reviewedSource": "sha256:cc5e7a12184c245a"
+    },
+    "photos_lost_body_days": {
+      "forms": {
+        "one": "Das Backup ist seit {arg1} Tag pausiert. Kopple dieses iPhone erneut, um fortzufahren.",
+        "other": "Das Backup ist seit {arg1} Tagen pausiert. Kopple dieses iPhone erneut, um fortzufahren."
+      },
+      "reviewedSource": "sha256:17285dd28e0b3974"
+    },
+    "photos_lost_body_unknown": {
+      "text": "Das Backup ist pausiert. Kopple dieses iPhone erneut, um fortzufahren.",
+      "reviewedSource": "sha256:f8b37db0ffed959a"
+    },
+    "photos_lost_title": {
+      "text": "Die Kopplung mit dem Computer ist nicht mehr gültig",
+      "reviewedSource": "sha256:68ad52212a9f91c9"
+    },
+    "photos_scope_empty_all": {
+      "text": "Automatisches Backup ist an. Fotos aus den gewählten Alben werden auf {arg1} übertragen.",
+      "reviewedSource": "sha256:f11e4a6baab6030d"
+    },
+    "photos_scope_empty_since": {
+      "text": "Automatisches Backup ist an. Fotos ab {arg1} werden auf {arg2} übertragen.",
+      "reviewedSource": "sha256:9840e3df9b1da636"
+    },
+    "photos_unreachable": {
+      "text": "Computer nicht erreichbar. Prüfe, ob er eingeschaltet und P-Pass geöffnet ist.",
+      "reviewedSource": "sha256:dfd2eed580dac50b"
+    },
+    "pick_from_files_label": {
+      "text": "Aus Dateien wählen",
+      "reviewedSource": "sha256:7ab271abb0e61e14"
+    },
+    "pick_from_photos_label": {
+      "text": "Aus Fotos wählen",
+      "reviewedSource": "sha256:752777774975c017"
+    },
+    "picked_progress": {
+      "text": "Wird gesendet {arg1}/{arg2}",
+      "reviewedSource": "sha256:7d803ed1bbe77158"
+    },
+    "picked_result_failed": {
+      "text": "{arg1} konnten nicht gesendet werden. Bitte wähle sie erneut aus.",
+      "reviewedSource": "sha256:643c9a337e3d2cc1"
+    },
+    "preview_unavailable": {
+      "text": "Vorschau nicht verfügbar",
+      "reviewedSource": "sha256:2c6bdcb5c9e09c45"
+    },
+    "reconnect": {
+      "text": "Erneut koppeln",
+      "reviewedSource": "sha256:cc5e7a12184c245a"
+    },
+    "remove_from_phone_cancelled": {
+      "text": "Abgebrochen",
+      "reviewedSource": "sha256:b6ee5a4b14668303"
+    },
+    "remove_from_phone_confirm_action": {
+      "text": "Vom iPhone entfernen",
+      "reviewedSource": "sha256:5c27898e01bc9925"
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "Verschiebt {arg1} Objekte für 30 Tage in „Zuletzt gelöscht“ ({arg2} frei). Die Originale bleiben auf deinem Computer.",
+      "reviewedSource": "sha256:82ec71c2da7dc0ba"
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "{arg2} von {arg1} ausgewählten Objekten liegen auf diesem iPhone und können sicher entfernt werden ({arg3} frei). Diese Objekte kommen für 30 Tage in „Zuletzt gelöscht“; die Originale bleiben auf deinem Computer.",
+      "reviewedSource": "sha256:a132d87cb903b262"
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "Verschiebt dieses Objekt für 30 Tage in „Zuletzt gelöscht“ ({arg1} frei). Das Original bleibt auf deinem Computer.",
+      "reviewedSource": "sha256:0a25cb87fac89b40"
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "Verschiebt dieses Objekt für 30 Tage in „Zuletzt gelöscht“. Das Original bleibt auf deinem Computer.",
+      "reviewedSource": "sha256:541d5f69a04ad6b2"
+    },
+    "remove_from_phone_confirm_title": {
+      "text": "Nur vom iPhone entfernen",
+      "reviewedSource": "sha256:f73222fbc31b4cf1"
+    },
+    "remove_from_phone_done_batch": {
+      "text": "{arg1} vom iPhone entfernt ({arg2} frei). Originale bleiben auf dem Computer.",
+      "reviewedSource": "sha256:232e4a04508c3e10"
+    },
+    "remove_from_phone_done_single": {
+      "text": "Vom iPhone entfernt ({arg1} frei). Original bleibt auf dem Computer.",
+      "reviewedSource": "sha256:a6d4b40bd4beaed6"
+    },
+    "remove_from_phone_failed": {
+      "text": "Konnte nicht vom iPhone entfernt werden. Es wurde nichts geändert.",
+      "reviewedSource": "sha256:ade692675828192e"
+    },
+    "remove_from_phone_none_eligible": {
+      "text": "Keines der ausgewählten Objekte lässt sich von diesem iPhone entfernen",
+      "reviewedSource": "sha256:038b222f486c72ec"
+    },
+    "remove_from_phone_offline": {
+      "text": "Verbinde dich mit deinem Computer, um Originale vor dem Entfernen zu prüfen",
+      "reviewedSource": "sha256:365604dd101b41ed"
+    },
+    "remove_from_phone_partial_body": {
+      "text": "{arg1} Objekte wurden auf deinem Computer nicht gefunden und bleiben erhalten. Die übrigen {arg2} vom iPhone entfernen ({arg3} frei)? Die Originale bleiben auf deinem Computer.",
+      "reviewedSource": "sha256:01a22fe5dd05c5fe"
+    },
+    "remove_from_phone_partial_continue": {
+      "text": "Restliche entfernen",
+      "reviewedSource": "sha256:005d4fb9b52079b5"
+    },
+    "remove_from_phone_partial_title": {
+      "text": "Einige Objekte nicht bestätigt",
+      "reviewedSource": "sha256:64f11b6a4309dd9b"
+    },
+    "rule_notify": {
+      "text": "Mitteilungen",
+      "reviewedSource": "sha256:2ed8ea8a275ffa6e"
+    },
+    "run_failed": {
+      "text": "Einige Fotos konnten nicht gesichert werden.",
+      "reviewedSource": "sha256:ed30f81fe1c6bfd0"
+    },
+    "save_storage_low": {
+      "text": "Nicht genug Speicher auf dem iPhone, um in Fotos zu sichern",
+      "reviewedSource": "sha256:c48c071de7ad5e4d"
+    },
+    "save_to_gallery": {
+      "text": "Auf iPhone sichern",
+      "reviewedSource": "sha256:63b5387c60247b4a"
+    },
+    "saved_to_gallery": {
+      "text": "In Fotos gesichert",
+      "reviewedSource": "sha256:092bf306a2b57bf8"
+    },
+    "scan_again": {
+      "text": "Erneut scannen",
+      "reviewedSource": "sha256:83ccbddb31020243"
+    },
+    "scan_header_title": {
+      "text": "Zum Verbinden scannen",
+      "reviewedSource": "sha256:ac6c8db9a0f7a7ec"
+    },
+    "scan_hint": {
+      "text": "Auf den Kopplungs-QR-Code\nauf dem Computerbildschirm richten",
+      "reviewedSource": "sha256:a966128053e62f2b"
+    },
+    "scan_manual_body": {
+      "text": "Klicke auf dem Computer in der Karte „Gerät hinzufügen“ auf „Scannen nicht möglich? Kopplungscode kopieren“, sende ihn auf dieses iPhone und füge ihn unten ein.",
+      "reviewedSource": "sha256:e51dda5194b287da"
+    },
+    "scan_manual_invalid": {
+      "text": "Dies ist kein P-Pass-Kopplungscode",
+      "reviewedSource": "sha256:c8106c943cd1b4e0"
+    },
+    "scan_manual_link": {
+      "text": "Scannen nicht möglich? Manuell koppeln",
+      "reviewedSource": "sha256:173a1ab737b79581"
+    },
+    "scan_manual_note": {
+      "text": "Kopplungscodes sind 10 Minuten gültig.",
+      "reviewedSource": "sha256:3493b4a9164eb9fd"
+    },
+    "scan_manual_paste": {
+      "text": "Einsetzen",
+      "reviewedSource": "sha256:9bd01cfedee70aa2"
+    },
+    "scan_manual_placeholder": {
+      "text": "ppf://pair?node=…",
+      "reviewedSource": "sha256:adcd68f4b3601722"
+    },
+    "scan_manual_submit": {
+      "text": "Verbinden",
+      "reviewedSource": "sha256:b6f78cb50aad7a66"
+    },
+    "scan_manual_title": {
+      "text": "Kopplungscode eingeben",
+      "reviewedSource": "sha256:3d5b125f576f5560"
+    },
+    "scope_album_no_access_action": {
+      "text": "Fotozugriff erlauben",
+      "reviewedSource": "sha256:4f01486d7493fbde"
+    },
+    "scope_album_no_access_body": {
+      "text": "P-Pass kann keine Fotos auf diesem iPhone lesen und deshalb kein Backup erstellen.",
+      "reviewedSource": "sha256:098b9d3f6bb7a5c4"
+    },
+    "scope_album_no_access_title": {
+      "text": "Fotozugriff ist unvollständig",
+      "reviewedSource": "sha256:9776fb7b5d289840"
+    },
+    "scope_folders_section": {
+      "text": "Ordner",
+      "reviewedSource": "sha256:048de2f9afc4d0c7"
+    },
+    "scope_save_failed": {
+      "text": "Albumauswahl konnte nicht gespeichert werden. Prüfe den freien Speicher auf deinem iPhone und versuche es erneut.",
+      "reviewedSource": "sha256:c22ac4a5a62e6933"
+    },
+    "scope_time_all": {
+      "text": "Ältere Fotos einschließen",
+      "reviewedSource": "sha256:f14972024791199d"
+    },
+    "scope_time_section": {
+      "text": "Backup-Zeitraum",
+      "reviewedSource": "sha256:2e8ccd442b0933d8"
+    },
+    "scope_time_since_date": {
+      "text": "Ab {arg1}",
+      "reviewedSource": "sha256:3e4dd0ac1f3a4870"
+    },
+    "scope_value_since": {
+      "text": " · ab {arg1}",
+      "reviewedSource": "sha256:d6a14f8ed235ccf1"
+    },
+    "setting_language": {
+      "text": "Sprache",
+      "reviewedSource": "sha256:cd2589d2588e42a8"
+    },
+    "setting_save_failed": {
+      "text": "Einstellung konnte nicht gespeichert werden und wurde zurückgesetzt. Prüfe den freien Speicher auf deinem iPhone und versuche es erneut.",
+      "reviewedSource": "sha256:e497a0fba25f8670"
+    },
+    "setting_version": {
+      "text": "Version",
+      "reviewedSource": "sha256:2b1df12c58ac22ba"
+    },
+    "setting_wifi_only": {
+      "text": "Nur im WLAN sichern",
+      "reviewedSource": "sha256:f20dd13fcd872865"
+    },
+    "settings_section_preferences": {
+      "text": "Einstellungen",
+      "reviewedSource": "sha256:bb2f6cb1be563dcf"
+    },
+    "settings_section_single_transfer": {
+      "text": "Einmalig senden",
+      "reviewedSource": "sha256:479fb7a676627937"
+    },
+    "share": {
+      "text": "Teilen",
+      "reviewedSource": "sha256:02bc0842887bf980"
+    },
+    "share_download_failed": {
+      "text": "Original konnte nicht geladen werden. Versuche es erneut.",
+      "reviewedSource": "sha256:9174b14b0c863490"
+    },
+    "source_kind_album": {
+      "text": "Album",
+      "reviewedSource": "sha256:b7a7fed414e3f653"
+    },
+    "source_kind_folder": {
+      "text": "Ordner",
+      "reviewedSource": "sha256:6e2da092bf08e056"
+    },
+    "source_more_actions": {
+      "text": "Weitere Aktionen",
+      "reviewedSource": "sha256:e913ceb7b4707558"
+    },
+    "source_selected": {
+      "text": "Ausgewählt",
+      "reviewedSource": "sha256:0d455a8f7de815a3"
+    },
+    "source_unselected": {
+      "text": "Nicht ausgewählt",
+      "reviewedSource": "sha256:14ba932cd8bacefd"
+    },
+    "state_paused": {
+      "text": "Pausiert",
+      "reviewedSource": "sha256:8cb5900003ae8794"
+    },
+    "state_pending": {
+      "forms": {
+        "one": "Noch {arg1} Foto zu sichern",
+        "other": "Noch {arg1} Fotos zu sichern"
+      },
+      "reviewedSource": "sha256:0cfd81957b59eb77"
+    },
+    "state_preparing": {
+      "text": "Backup wird vorbereitet …",
+      "reviewedSource": "sha256:be4f2598ea7ea705"
+    },
+    "state_safe": {
+      "text": "Alle Fotos sind gesichert",
+      "reviewedSource": "sha256:dc3541c69731f109"
+    },
+    "state_sending": {
+      "text": "Backup läuft {arg1}/{arg2}",
+      "reviewedSource": "sha256:7fead22a902b9f72"
+    },
+    "state_sending_detail": {
+      "text": "{arg1} · {arg2} von {arg3}",
+      "reviewedSource": "sha256:c961b1ae8ccfde41"
+    },
+    "state_sending_slow": {
+      "text": "Seit {arg1} s keine neuen Daten, es wird gewartet",
+      "reviewedSource": "sha256:de1bb6fa2543cbe2"
+    },
+    "state_trouble": {
+      "text": "Backup nicht abgeschlossen",
+      "reviewedSource": "sha256:5de948b126f4a578"
+    },
+    "state_waiting_battery": {
+      "text": "Der Batteriestand ist niedrig. Das Backup läuft weiter, sobald wieder genug Ladung da ist.",
+      "reviewedSource": "sha256:6b39e7e0ea546ca3"
+    },
+    "state_waiting_desktop_error": {
+      "text": "Beim Speichern der Fotos ist auf dem Computer ein Fehler aufgetreten. Prüfe P-Pass auf dem Computer.",
+      "reviewedSource": "sha256:b73b72df909423ab"
+    },
+    "state_waiting_desktop_full": {
+      "text": "Die Festplatte des Computers ist voll. Schaffe auf dem Computer Speicherplatz oder verschiebe die Fotomediathek auf ein größeres Laufwerk.",
+      "reviewedSource": "sha256:e3f7df44f4965062"
+    },
+    "state_waiting_desktop_internal": {
+      "text": "Auf dem Computer ist ein Fehler in P-Pass aufgetreten",
+      "reviewedSource": "sha256:98e3506ac3e9b95e"
+    },
+    "state_waiting_desktop_library": {
+      "text": "Die Fotomediathek auf dem Computer ist nicht verfügbar. Prüfe P-Pass auf dem Computer.",
+      "reviewedSource": "sha256:b0eeed8ee4658907"
+    },
+    "state_waiting_desktop_outdated": {
+      "text": "P-Pass auf dem Computer ist veraltet. Bitte aktualisiere die P-Pass-Desktop-App",
+      "reviewedSource": "sha256:613137824809472d"
+    },
+    "state_waiting_desktop_unreachable": {
+      "text": "Computer nicht erreichbar. Das Backup läuft weiter, sobald die Verbindung steht.",
+      "reviewedSource": "sha256:b6d45916563c8f25"
+    },
+    "state_waiting_disabled": {
+      "text": "Hintergrund-Backup ist aus. Fotos werden nur bei geöffnetem P-Pass gesichert.",
+      "reviewedSource": "sha256:898f6460eacc049c"
+    },
+    "state_waiting_phone_outdated": {
+      "text": "P-Pass auf diesem iPhone ist veraltet. Bitte aktualisiere auf die neueste Version",
+      "reviewedSource": "sha256:35dcacfba44d6fef"
+    },
+    "state_waiting_source_unavailable": {
+      "text": "Ein Medienordner benötigt erneut die Berechtigung. Autorisiere ihn im Backup-Umfang neu.",
+      "reviewedSource": "sha256:04bd638a04cef4b0"
+    },
+    "state_waiting_unexpected_error": {
+      "text": "Beim Backup ist ein Fehler aufgetreten. Neuer Versuch folgt später.",
+      "reviewedSource": "sha256:9312e2cb558022c4"
+    },
+    "storage_computer": {
+      "text": "Speichercomputer",
+      "reviewedSource": "sha256:964c909d7670a228"
+    },
+    "storage_detail_connected": {
+      "text": "Verbunden · {arg1}",
+      "reviewedSource": "sha256:1c50cfbd41a5d051"
+    },
+    "storage_detail_lost": {
+      "text": "Kopplung ist nicht mehr gültig",
+      "reviewedSource": "sha256:8b1528ba945f37a0"
+    },
+    "storage_detail_offline": {
+      "text": "Nicht verbunden · {arg1}",
+      "reviewedSource": "sha256:7448f26220a49283"
+    },
+    "storage_detail_paired": {
+      "text": "Gekoppelt {arg1} · {arg2} Fotos gesichert",
+      "reviewedSource": "sha256:c6df19875d1f7b3c"
+    },
+    "storage_device_default": {
+      "text": "Computer",
+      "reviewedSource": "sha256:1e3d387c40aae542"
+    },
+    "tab_albums": {
+      "text": "Alben",
+      "reviewedSource": "sha256:745bc2f88492f4a7"
+    },
+    "tab_gallery": {
+      "text": "Mediathek",
+      "reviewedSource": "sha256:9b19ab20cfebea36"
+    },
+    "tab_photos": {
+      "text": "Fotos",
+      "reviewedSource": "sha256:83bff70f3ba56349"
+    },
+    "tab_settings": {
+      "text": "Backup",
+      "reviewedSource": "sha256:9e80847e297c5948"
+    },
+    "triplet_unavailable": {
+      "text": "Die Anzahl der Fotos im Album konnte nicht gelesen werden.",
+      "reviewedSource": "sha256:c1982af19bb46e52"
+    },
+    "trouble_details_hide": {
+      "text": "Technische Details ausblenden",
+      "reviewedSource": "sha256:e9469fa6599c9a90"
+    },
+    "trouble_details_show": {
+      "text": "Technische Details einblenden",
+      "reviewedSource": "sha256:4e849ba9a7ca96f7"
+    },
+    "try_again": {
+      "text": "Erneut versuchen",
+      "reviewedSource": "sha256:1cb335e136caeb4a"
+    },
+    "video_failed": {
+      "text": "Video konnte nicht geladen werden. Versuche es erneut.",
+      "reviewedSource": "sha256:f8f97da0af841759"
+    },
+    "video_loading": {
+      "text": "Video wird vom Computer geladen … {arg1}%",
+      "reviewedSource": "sha256:2f762cdf6100cde7"
+    },
+    "video_no_space": {
+      "text": "Auf diesem iPhone ist nicht genug Speicherplatz frei, um dieses Video zu laden.",
+      "reviewedSource": "sha256:f23d4fa17bd6843a"
+    },
+    "video_play_size": {
+      "text": "Wiedergeben ({arg1})",
+      "reviewedSource": "sha256:0f752bd36c055265"
+    },
+    "viewer_loading_original": {
+      "text": "Original wird geladen …",
+      "reviewedSource": "sha256:dafec9b3e2b52761"
+    },
+    "viewer_original_compact": {
+      "text": "Original",
+      "reviewedSource": "sha256:0dcb8de764dab203"
+    },
+    "viewer_original_computer_offline": {
+      "text": "Computer ist offline",
+      "reviewedSource": "sha256:e29faf23c5982165"
+    },
+    "viewer_original_storage_low": {
+      "text": "Nicht genug Speicher auf dem iPhone, um das Original zu laden",
+      "reviewedSource": "sha256:d3d41a8d3cc14bf7"
+    },
+    "viewer_original_unavailable": {
+      "text": "Originaldatei nicht verfügbar",
+      "reviewedSource": "sha256:c1d290b0d17a816c"
+    },
+    "viewer_remove_from_phone_plain": {
+      "text": "Nur vom iPhone entfernen",
+      "reviewedSource": "sha256:f73222fbc31b4cf1"
+    },
+    "viewer_remove_from_phone_size": {
+      "text": "Nur vom iPhone entfernen ({arg1} frei)",
+      "reviewedSource": "sha256:1e4d6120e389d915"
+    },
+    "viewer_status_saved_not_on_phone": {
+      "text": "Auf dem Computer gesichert · Nicht auf dem iPhone",
+      "reviewedSource": "sha256:1a34352871338d6e"
+    },
+    "viewer_status_saved_on_phone": {
+      "text": "Auf dem Computer gesichert · {arg1} auf dem iPhone",
+      "reviewedSource": "sha256:714edb16e66edcc8"
+    },
+    "viewer_status_saved_on_phone_plain": {
+      "text": "Auf dem Computer gesichert · Kopie auf dem iPhone",
+      "reviewedSource": "sha256:88a1536d8018a0ee"
+    },
+    "viewer_view_original": {
+      "text": "Original laden ({arg1})",
+      "reviewedSource": "sha256:ab72ac423584dae4"
+    },
+    "viewer_view_original_plain": {
+      "text": "Original laden",
+      "reviewedSource": "sha256:805d17853ea5234c"
+    },
+    "welcome_desktop_link": {
+      "text": "Noch keine P-Pass-Desktop-App? Link abrufen",
+      "reviewedSource": "sha256:706b35ae48026525"
+    },
+    "welcome_headline": {
+      "text": "Fotos vom iPhone automatisch auf dem Computer sichern",
+      "reviewedSource": "sha256:8ee262f7181a6a89"
+    },
+    "welcome_scan": {
+      "text": "Scannen, um Computer zu verbinden",
+      "reviewedSource": "sha256:2f576ef292641f8e"
+    },
+    "welcome_step1": {
+      "text": "1 · P-Pass-Desktop-App auf dem Computer installieren und öffnen",
+      "reviewedSource": "sha256:50dfcaf47dafcf11"
+    },
+    "welcome_step2": {
+      "text": "2 · QR-Code scannen oder Kopplungscode eingeben, um den Computer zu verbinden",
+      "reviewedSource": "sha256:34d535551629cf42"
+    },
+    "welcome_step3": {
+      "text": "3 · Alben und Ordner für das Backup auswählen",
+      "reviewedSource": "sha256:225697d8d4ea2d72"
+    },
+    "welcome_sub": {
+      "text": "Fotos werden nicht in der Cloud gespeichert. Kein Konto nötig.",
+      "reviewedSource": "sha256:f03bc5b8f5418895"
+    },
+    "wifi_deferred_hint": {
+      "text": "Wartet auf WLAN",
+      "reviewedSource": "sha256:4f6b270b1a10239c"
+    },
+    "wifi_off_confirm_body": {
+      "text": "Dabei werden deine mobilen Daten verbraucht.",
+      "reviewedSource": "sha256:5a6f677f29b76166"
+    },
+    "wifi_off_confirm_ok": {
+      "text": "Erlauben",
+      "reviewedSource": "sha256:ba52d7e867c1c671"
+    },
+    "wifi_off_confirm_title": {
+      "text": "Über mobile Daten sichern?",
+      "reviewedSource": "sha256:408c56b6d9861641"
+    }
+  }
+}
