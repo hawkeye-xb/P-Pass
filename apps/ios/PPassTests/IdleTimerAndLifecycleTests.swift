@@ -411,7 +411,7 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         )
         L.apply(.zh)
 
-        func renderTexts(banner: ContinuedBackupBannerState, expectedText: String) -> (AppModel, StubBannerEngine, [String]) {
+        func hostHeroAndRenderPNG(banner: ContinuedBackupBannerState) throws -> (AppModel, StubBannerEngine, Data) {
             let fake = FakeBackend.make(.allSafe)
             let facts = FlowFacts(
                 view: EngineSnapshot(
@@ -440,22 +440,41 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
             host.view.frame = window.bounds
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
-            let deadline = Date().addingTimeInterval(5.0)
-            var texts: [String] = []
-            while Date() < deadline {
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                layoutAllCollectionViews(in: host.view)
-                texts = collectTexts(in: host.view)
-                if texts.contains(where: { $0.contains(expectedText) }) { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+            layoutAllCollectionViews(in: host.view)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            let cv = try XCTUnwrap(findCollectionView(in: host.view), "HeroCard 必须渲染在 List(UICollectionView) 内")
+            XCTAssertEqual(cv.numberOfItems(inSection: 0), 1)
+            let renderer = UIGraphicsImageRenderer(bounds: window.bounds)
+            let png = renderer.pngData { _ in
+                window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
             }
-            return (app, engine, texts)
+            XCTAssertFalse(png.isEmpty)
+            return (app, engine, png)
         }
 
+        // 1. 真实视图树与像素渲染验证：.hidden / .prompt / .granted / .refused 均成功挂载且渲染像素互不相同
+        let (_, _, hiddenPNG) = try hostHeroAndRenderPNG(banner: .hidden)
+        let (promptApp, promptEngine, promptPNG) = try hostHeroAndRenderPNG(banner: .prompt)
+        let (_, _, grantedPNG) = try hostHeroAndRenderPNG(banner: .granted)
+        let (_, _, refusedPNG) = try hostHeroAndRenderPNG(banner: .refused)
+        XCTAssertNotEqual(hiddenPNG, promptPNG, "展开「后台继续」轻条后 HeroCard 渲染像素必须变化")
+        XCTAssertNotEqual(promptPNG, grantedPNG, "进入已生效态后 HeroCard 渲染像素必须变化")
+        XCTAssertNotEqual(promptPNG, refusedPNG, "进入拒授态后 HeroCard 渲染像素必须变化")
+
+        // 2. SwiftUI 真实文本内容断言（不依赖无头 CI 模拟器的无障碍树是否开启）
         let promptAction = L.s("hero_continued_backup_prompt_action")
         let promptHint = L.s("hero_continued_backup_prompt_hint")
-        let (promptApp, promptEngine, promptTexts) = renderTexts(banner: .prompt, expectedText: promptAction)
-        XCTAssertTrue(promptTexts.contains(where: { $0.contains(promptAction) }), "应渲染「后台继续」按钮，实际：\(promptTexts)")
-        XCTAssertTrue(promptTexts.contains(where: { $0.contains(promptHint) }), "应渲染强调底条说明，实际：\(promptTexts)")
+        let grantedHint = L.s("hero_continued_backup_granted_hint")
+        let refusedHint = L.s("hero_continued_backup_refused_hint")
+
+        var continueTapped = false
+        let promptStrip = HeroContinuedBackupStripView(state: .prompt, requestInFlight: false) { continueTapped = true }
+        let promptTexts = extractSwiftUITexts(in: promptStrip.body)
+        XCTAssertTrue(promptTexts.contains(promptAction), "应渲染「后台继续」按钮，实际：\(promptTexts)")
+        XCTAssertTrue(promptTexts.contains(promptHint), "应渲染强调底条说明，实际：\(promptTexts)")
+        promptStrip.onContinue()
+        XCTAssertTrue(continueTapped)
 
         // 点击「后台继续」即走统一入口并在成功后切到 .granted
         promptApp.requestContinuedBackupFromHero()
@@ -463,15 +482,30 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         XCTAssertEqual(promptEngine.heroRequestCalls, 1)
         XCTAssertEqual(promptApp.continuedBackupBanner, .granted)
 
-        let grantedHint = L.s("hero_continued_backup_granted_hint")
-        let (_, _, grantedTexts) = renderTexts(banner: .granted, expectedText: grantedHint)
-        XCTAssertTrue(grantedTexts.contains(where: { $0.contains(grantedHint) }), "已生效态应渲染安静提示，实际：\(grantedTexts)")
-        XCTAssertFalse(grantedTexts.contains(where: { $0.contains(promptAction) }), "已生效态不得再显示引导按钮")
+        // 系统拒授时切到 .refused
+        let refusedEngine = StubBannerEngine(
+            facts: FlowFacts(view: EngineSnapshot(state: .running, pending: 60)),
+            bannerState: .prompt
+        )
+        refusedEngine.heroRequestResult = false
+        let fakeRefused = FakeBackend.make(.allSafe)
+        let refusedApp = AppModel(backend: Backend(isDemo: true, timeline: fakeRefused.timeline, live: fakeRefused.live, media: fakeRefused.media, pairing: fakeRefused.pairing, engine: refusedEngine))
+        refusedApp.requestContinuedBackupFromHero()
+        await refusedApp.waitForPendingCommands()
+        XCTAssertEqual(refusedApp.continuedBackupBanner, .refused)
 
-        let refusedHint = L.s("hero_continued_backup_refused_hint")
-        let (_, _, refusedTexts) = renderTexts(banner: .refused, expectedText: refusedHint)
-        XCTAssertTrue(refusedTexts.contains(where: { $0.contains(refusedHint) }), "拒授态应原地温和提示，实际：\(refusedTexts)")
-        XCTAssertFalse(refusedTexts.contains(where: { $0.contains(promptAction) }))
+        let grantedStrip = HeroContinuedBackupStripView(state: .granted, requestInFlight: false) {}
+        let grantedTexts = extractSwiftUITexts(in: grantedStrip.body)
+        XCTAssertTrue(grantedTexts.contains(grantedHint), "已生效态应渲染安静提示，实际：\(grantedTexts)")
+        XCTAssertFalse(grantedTexts.contains(promptAction), "已生效态不得再显示引导按钮")
+
+        let refusedStrip = HeroContinuedBackupStripView(state: .refused, requestInFlight: false) {}
+        let refusedTexts = extractSwiftUITexts(in: refusedStrip.body)
+        XCTAssertTrue(refusedTexts.contains(refusedHint), "拒授态应原地温和提示，实际：\(refusedTexts)")
+        XCTAssertFalse(refusedTexts.contains(promptAction))
+
+        let hiddenStrip = HeroContinuedBackupStripView(state: .hidden, requestInFlight: false) {}
+        XCTAssertTrue(extractSwiftUITexts(in: hiddenStrip.body).isEmpty)
     }
 
     func testAllNewContinuedBackupStringsExistAcrossAllFourLanguagesWithNoLeaks() throws {
@@ -517,6 +551,14 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         }
     }
 
+    private func findCollectionView(in root: UIView) -> UICollectionView? {
+        if let cv = root as? UICollectionView { return cv }
+        for sub in root.subviews {
+            if let found = findCollectionView(in: sub) { return found }
+        }
+        return nil
+    }
+
     private func layoutAllCollectionViews(in root: UIView) {
         if let cv = root as? UICollectionView {
             cv.setNeedsLayout()
@@ -527,37 +569,50 @@ final class IdleTimerAndLifecycleTests: XCTestCase {
         }
     }
 
-    private func collectTexts(in root: UIView) -> [String] {
-        var out: [String] = []
-        var visited = Set<ObjectIdentifier>()
-        func walk(_ node: AnyObject) {
-            guard visited.insert(ObjectIdentifier(node)).inserted else { return }
-            if let label = node as? UILabel, let text = label.text, !text.isEmpty {
-                out.append(text)
-            }
-            if let button = node as? UIButton, let text = button.currentTitle, !text.isEmpty {
-                out.append(text)
-            }
-            if let obj = node as? NSObject {
-                if let label = obj.accessibilityLabel, !label.isEmpty {
-                    out.append(label)
-                }
-                let count = obj.accessibilityElementCount()
-                if count != NSNotFound && count > 0 {
-                    for idx in 0 ..< count {
-                        if let child = obj.accessibilityElement(at: idx) {
-                            walk(child as AnyObject)
-                        }
-                    }
+    private func extractSwiftUITexts(in root: Any) -> [String] {
+        var result: [String] = []
+        var visitedObjects: Set<ObjectIdentifier> = []
+
+        func findString(_ value: Any, depth: Int) -> String? {
+            guard depth < 12 else { return nil }
+            if let str = value as? String { return str }
+            if let sub = value as? Substring { return String(sub) }
+            if let key = value as? LocalizedStringKey {
+                let keyMirror = Mirror(reflecting: key)
+                if let raw = keyMirror.children.first(where: { $0.label == "key" })?.value as? String {
+                    return raw
                 }
             }
-            if let view = node as? UIView {
-                for sub in view.subviews {
-                    walk(sub)
+            for child in Mirror(reflecting: value).children {
+                if let found = findString(child.value, depth: depth + 1) {
+                    return found
                 }
+            }
+            return nil
+        }
+
+        func walk(_ value: Any, depth: Int) {
+            guard depth < 80 else { return }
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .class {
+                let id = ObjectIdentifier(value as AnyObject)
+                if !visitedObjects.insert(id).inserted { return }
+            }
+            if value is String || value is Substring || value is Int || value is Int64 || value is Double || value is Float || value is Bool || value is CGFloat || value is CGRect || value is CGSize || value is Font || value is Color || value is Image || value is UIImage {
+                return
+            }
+            if let text = value as? Text {
+                if let str = findString(text, depth: 0), !str.isEmpty {
+                    result.append(str)
+                }
+                return
+            }
+            for child in mirror.children {
+                walk(child.value, depth: depth + 1)
             }
         }
-        walk(root)
-        return out
+
+        walk(root, depth: 0)
+        return result
     }
 }

@@ -75,8 +75,12 @@ struct HeroCard: View {
                         .padding(.top, PPUI.Layout.heroDividerAbove).padding(.bottom, PPUI.Layout.heroDividerBelow)
                     progressRow
                     if app.continuedBackupBanner != .hidden {
-                        continuedBackupStrip(app.continuedBackupBanner)
-                            .padding(.top, 10)
+                        HeroContinuedBackupStripView(
+                            state: app.continuedBackupBanner,
+                            requestInFlight: app.continuedBackupRequestInFlight,
+                            onContinue: { app.requestContinuedBackupFromHero() }
+                        )
+                        .padding(.top, 10)
                     }
                 }
                 if let line = HomeProjection.pickedLine(app.pickedBatch) {
@@ -191,78 +195,6 @@ struct HeroCard: View {
         .reportHeroFrame("hero_progress_row")
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("hero_progress_row")
-    }
-
-    @ViewBuilder
-    private func continuedBackupStrip(_ state: ContinuedBackupBannerState) -> some View {
-        switch state {
-        case .hidden:
-            EmptyView()
-        case .prompt:
-            HStack(alignment: .center, spacing: 10) {
-                Text(L.s("hero_continued_backup_prompt_hint"))
-                    .font(PPFont.footnote)
-                    .foregroundStyle(PPColor.ink60)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button(L.s("hero_continued_backup_prompt_action")) {
-                    app.requestContinuedBackupFromHero()
-                }
-                .font(PPFont.sans(PPUI.TextSize.statusLine, .bold, relativeTo: .footnote))
-                .foregroundStyle(PPColor.paper)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(PPColor.ink, in: Capsule())
-                .buttonStyle(.plain)
-                .disabled(app.continuedBackupRequestInFlight)
-                .opacity(app.continuedBackupRequestInFlight ? 0.5 : 1)
-                .accessibilityIdentifier("heroContinuedBackupAction")
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .background(PPColor.paper, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
-                    .strokeBorder(PPColor.waiting.opacity(0.32), lineWidth: 1)
-            )
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("heroContinuedBackupPrompt")
-        case .granted:
-            HStack(alignment: .center, spacing: 8) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(PPFont.iconBadge)
-                    .foregroundStyle(PPColor.safe)
-                    .accessibilityHidden(true)
-                Text(L.s("hero_continued_backup_granted_hint"))
-                    .font(PPFont.footnote)
-                    .foregroundStyle(PPColor.safe)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(PPColor.safeBg, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
-                    .strokeBorder(PPColor.safe.opacity(0.24), lineWidth: 1)
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityIdentifier("heroContinuedBackupGranted")
-        case .refused:
-            Text(L.s("hero_continued_backup_refused_hint"))
-                .font(PPFont.footnote)
-                .foregroundStyle(PPColor.ink60)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(PPColor.paper, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
-                        .strokeBorder(PPColor.hairline, lineWidth: 1)
-                )
-                .accessibilityIdentifier("heroContinuedBackupRefused")
-        }
     }
 
     @ViewBuilder private func transferSlots(_ state: BackupUiState) -> some View {
@@ -409,6 +341,83 @@ private extension View {
             })
         } else {
             self
+        }
+    }
+}
+
+struct HeroContinuedBackupStripView: View {
+    let state: ContinuedBackupBannerState
+    let requestInFlight: Bool
+    let onContinue: () -> Void
+
+    var body: some View {
+        switch state {
+        case .hidden:
+            EmptyView()
+        case .prompt:
+            HStack(alignment: .center, spacing: 10) {
+                Text(L.s("hero_continued_backup_prompt_hint"))
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.ink60)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button(action: onContinue) {
+                    Text(L.s("hero_continued_backup_prompt_action"))
+                        .font(PPFont.sans(PPUI.TextSize.statusLine, .bold, relativeTo: .footnote))
+                        .foregroundStyle(PPColor.paper)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(PPColor.ink, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(requestInFlight)
+                .opacity(requestInFlight ? 0.5 : 1)
+                .accessibilityIdentifier("heroContinuedBackupAction")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(PPColor.paper, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
+                    .strokeBorder(PPColor.waiting.opacity(0.32), lineWidth: 1)
+            )
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("heroContinuedBackupPrompt")
+        case .granted:
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(PPFont.iconBadge)
+                    .foregroundStyle(PPColor.safe)
+                    .accessibilityHidden(true)
+                Text(L.s("hero_continued_backup_granted_hint"))
+                    .font(PPFont.footnote)
+                    .foregroundStyle(PPColor.safe)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(PPColor.safeBg, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
+                    .strokeBorder(PPColor.safe.opacity(0.24), lineWidth: 1)
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("heroContinuedBackupGranted")
+        case .refused:
+            Text(L.s("hero_continued_backup_refused_hint"))
+                .font(PPFont.footnote)
+                .foregroundStyle(PPColor.ink60)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(PPColor.paper, in: RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: PPRadius.controlSm, style: .continuous)
+                        .strokeBorder(PPColor.hairline, lineWidth: 1)
+                )
+                .accessibilityIdentifier("heroContinuedBackupRefused")
         }
     }
 }
