@@ -1,14 +1,10 @@
 // #1732 / #2367：手机端安全释放空间界面（L4 薄 UI 投影，暖纸大数字设计语言；系统确认框经 ActivityResult 拉起）。
 package com.hawkeyexb.ppass.ui
 
-import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.IntentSenderRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -109,8 +105,9 @@ internal val CLEANUP_PRIMARY_BUTTON_CONTAINER_COLOR: Color = PPColor.Ink
 internal val CLEANUP_PRIMARY_BUTTON_CONTENT_COLOR: Color = PPColor.Paper
 
 /**
- * 释放空间路由：负责构造服务/控制器，监听系统图库变更触发增量刷新，并把系统回收站 `IntentSender`
- * 交给 `StartIntentSenderForResult`；界面本身只做纯状态投影。
+ * 释放空间路由：负责构造服务/控制器，监听系统图库变更触发增量刷新；
+ * 系统回收站确认框全交由 `MainActivity` 宿主级 `TrashActivityResultHost` 与进程级 `TrashLaunchCoordinator` 管理，
+ * 界面本身只做纯状态投影。
  */
 @Composable
 internal fun CleanupRoute(
@@ -128,7 +125,6 @@ internal fun CleanupRoute(
         CleanupService(
             context = appContext,
             client = client,
-            pairing = pairing,
             localLibrary = AppOriginalServices.localLibrary(appContext),
             savedStore = AppOriginalServices.savedStore(appContext),
         )
@@ -143,18 +139,6 @@ internal fun CleanupRoute(
     }
 
     val state by controller.state.collectAsState()
-    val pending by controller.pendingLaunch.collectAsState()
-    val launcher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartIntentSenderForResult(),
-    ) { result ->
-        controller.onTrashResult(result.resultCode == Activity.RESULT_OK)
-    }
-    LaunchedEffect(pending) {
-        val next = pending ?: return@LaunchedEffect
-        runCatching {
-            launcher.launch(IntentSenderRequest.Builder(next.sender).build())
-        }.onFailure { controller.onTrashLaunchFailed(it) }
-    }
     LaunchedEffect(state) {
         if (state is CleanupUiState.Done) onReleased()
     }

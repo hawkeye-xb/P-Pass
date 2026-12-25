@@ -120,6 +120,11 @@ enum class DisconnectState(
         "#1732 0.13.3：本机存回系统相册 URI 加速映射，与当前配对电脑时间线对应，断开后清空",
         owners = listOf("com.hawkeyexb.ppass.backup.SavedToGalleryStore"),
     ),
+    CLEANUP_TRASH_JOURNAL(
+        StateLocation.FILES, com.hawkeyexb.ppass.backup.cleanup.FileCleanupTrashJournalStore.FILE_NAME, DisconnectDisposition.CLEAR,
+        "#2478：安全释放单槽预登记日志，强绑定当前 pairingId，断开配对后清空",
+        owners = listOf("com.hawkeyexb.ppass.backup.cleanup.FileCleanupTrashJournalStore"),
+    ),
     SHARE_CACHE(
         StateLocation.CACHE, "share", DisconnectDisposition.CLEAR,
         "#1119：「分享 / 用其他应用打开」的临时原图（cacheDir/share/）",

@@ -1,9 +1,8 @@
-// #1732 / M3 PR-3：释放空间会话状态机（Compose 无关，UI 只做纯状态投影）。
+// #1732 / #2478：释放空间会话状态机（Compose 无关，UI 只做纯状态投影；回收站拉起全交宿主级协调器）。
 package com.hawkeyexb.ppass.backup.cleanup
 
-import android.content.IntentSender
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +34,7 @@ internal sealed interface CleanupUiState {
         val failure: CleanupFailure,
         val releasedCount: Int = 0,
         val releasedBytes: Long = 0,
+        val ledgerCommitFailed: Boolean = false,
     ) : CleanupUiState
 
     /**
@@ -68,6 +68,7 @@ internal sealed interface CleanupUiState {
     data class PartialConfirm(
         val verified: List<CleanupCandidate>,
         val skipped: Int,
+        val binding: VerifyBinding,
     ) : CleanupUiState
 
     data class Releasing(
@@ -88,19 +89,14 @@ internal sealed interface CleanupUiState {
     ) : CleanupUiState
 }
 
-internal data class PendingTrashLaunch(
-    val sender: IntentSender,
-    val result: CompletableDeferred<Boolean>,
-)
-
 /**
  * 会话控制器（L0–L3 分层）：
  * - [load] 进页仅执行 1 次 L0+L1 本地元数据批读（[CleanupSession.loadPool]），严禁发 `hello` 握手；
  * - [setRetention] / [setProtectFavorites] 仅走 L2 纯内存投影（0ms 同步刷新，绝不回 Loading、绝不重扫、绝不联网）；
  * - [refreshPoolSilently] 在系统图库变更时后台静默增量刷新快照，不闪屏回 Loading；
- * - [startRelease] 仅最终提交时进入 L3：桌面能力校验 + `asset.verify_present` 全量验真 → 系统 30 天回收站 → 逐批落账；
- * - 已确认批次的落账与重试跑在 [settlementScope]（独立于页面生命周期），用户退出页面只停止后续
- *   未确认批次，绝不取消当前批次的收尾。
+ * - [startRelease] 仅最终提交时进入 L3：桌面 `bound.v1` 能力校验 + 强绑定初验锁住 `planBinding` →
+ *   经 `MainActivity` 宿主级协调器逐批复核、预登记、交接终检并落账；
+ * - 离页 [cancelWork] 仅阻止尚未发起的后续批次，绝不伪造取消已在途系统弹窗，也不中断 [settlementScope] 收尾。
  */
 internal class CleanupController(
     private val service: CleanupSession,
@@ -111,9 +107,6 @@ internal class CleanupController(
     private val _state = MutableStateFlow<CleanupUiState>(CleanupUiState.Loading)
     val state: StateFlow<CleanupUiState> = _state.asStateFlow()
 
-    private val _pendingLaunch = MutableStateFlow<PendingTrashLaunch?>(null)
-    val pendingLaunch: StateFlow<PendingTrashLaunch?> = _pendingLaunch.asStateFlow()
-
     private var projection: CleanupProjection? = null
     private var retention: CleanupRetention = CleanupRetention.DEFAULT
     private var protectFavorites: Boolean = true
@@ -121,9 +114,10 @@ internal class CleanupController(
     private var verifyJob: Job? = null
     private var refreshJob: Job? = null
     private var partialVerified: List<CleanupCandidate> = emptyList()
+    private var partialBinding: VerifyBinding? = null
     private var previewBeforeVerify: CleanupUiState.Preview? = null
 
-    /** 页面退出信号：只阻止发起后续未确认批次；不取消已在收尾的已确认批次。 */
+    /** 页面退出信号：只阻止发起后续未确认批次；绝不取消已在途系统弹窗或已在收尾的已确认批次。 */
     @Volatile
     private var stopRequested: Boolean = false
 
@@ -226,27 +220,36 @@ internal class CleanupController(
                     }
                 }
                 when (outcome) {
-                    is VerifyOutcome.Ready -> releaseNow(outcome.verified)
+                    is VerifyOutcome.Ready -> releaseNow(outcome.verified, outcome.binding)
                     is VerifyOutcome.Partial -> {
                         partialVerified = outcome.verified
-                        _state.value = CleanupUiState.PartialConfirm(outcome.verified, outcome.skipped)
+                        partialBinding = outcome.binding
+                        _state.value = CleanupUiState.PartialConfirm(
+                            verified = outcome.verified,
+                            skipped = outcome.skipped,
+                            binding = outcome.binding,
+                        )
                     }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CleanupAbort) {
                 _state.value = CleanupUiState.Failed(e.failure)
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _state.value = CleanupUiState.Failed(CleanupFailure.DISCONNECTED)
             }
         }
     }
 
-    /** 部分缺失的二次确认：仅释放验真通过的其余项（INV-3）。 */
+    /** 部分缺失的二次确认：沿用初验锁定的 `planBinding` 逐批复核并释放（不加执行入口第 3 轮全量重验）。 */
     fun confirmPartial() {
         val pending = _state.value as? CleanupUiState.PartialConfirm ?: return
         stopRequested = false
-        releaseNow(partialVerified.ifEmpty { pending.verified })
+        val candidates = partialVerified.ifEmpty { pending.verified }
+        val binding = partialBinding ?: pending.binding
+        partialVerified = emptyList()
+        partialBinding = null
+        releaseNow(candidates, binding)
     }
 
     /**
@@ -255,6 +258,7 @@ internal class CleanupController(
     fun dismissPartial() {
         val restore = previewBeforeVerify
         partialVerified = emptyList()
+        partialBinding = null
         if (restore != null) {
             _state.value = restore.copy(verifying = false, verifyDone = 0, verifyTotal = 0)
         } else if (projection != null) {
@@ -264,23 +268,13 @@ internal class CleanupController(
         }
     }
 
-    /** Compose 的 `StartIntentSenderForResult` 回调。 */
-    fun onTrashResult(ok: Boolean) {
-        _pendingLaunch.value?.result?.complete(ok)
-    }
-
-    fun onTrashLaunchFailed(error: Throwable) {
-        _pendingLaunch.value?.result?.completeExceptionally(error)
-    }
-
     /**
-     * 页面退出：取消尚未开始的后续批次与验真，但已确认批次的落账/重试在 [settlementScope] 里继续。
+     * 页面退出：仅取消尚未开始的后续批次与初验，绝不取消已在途的系统弹窗或正在 [settlementScope] 中收尾的落账。
      */
     fun cancelWork() {
         stopRequested = true
         verifyJob?.cancel()
         refreshJob?.cancel()
-        _pendingLaunch.value?.result?.complete(false)
     }
 
     private suspend fun loadInitialPool() {
@@ -293,7 +287,7 @@ internal class CleanupController(
             throw e
         } catch (e: CleanupAbort) {
             _state.value = CleanupUiState.Failed(e.failure)
-        } catch (t: Throwable) {
+        } catch (_: Throwable) {
             _state.value = CleanupUiState.Failed(CleanupFailure.DISCONNECTED)
         }
     }
@@ -329,12 +323,11 @@ internal class CleanupController(
         }
     }
 
-    private fun releaseNow(candidates: List<CleanupCandidate>) {
+    private fun releaseNow(candidates: List<CleanupCandidate>, planBinding: VerifyBinding) {
         if (candidates.isEmpty()) {
             _state.value = CleanupUiState.Failed(CleanupFailure.NOTHING_VERIFIED)
             return
         }
-        // 不在这里清 stopRequested：用户可能在 startRelease 之后、收尾协程真正开始前退出页面。
         settlementScope.launch {
             val total = candidates.size
             _state.value = CleanupUiState.Releasing(
@@ -347,8 +340,7 @@ internal class CleanupController(
             try {
                 val result = service.release(
                     candidates = candidates,
-                    submit = { uris -> service.createTrashRequest(uris) },
-                    launch = { sender -> awaitSystemConfirm(sender) },
+                    planBinding = planBinding,
                     shouldContinue = { !stopRequested },
                     onProgress = { index, batchCount, _, _ ->
                         val releasedBefore = ((index - 1) * TRASH_BATCH_MAX).coerceAtMost(total)
@@ -368,7 +360,7 @@ internal class CleanupController(
                         } else {
                             projection = projection?.withoutMediaIds(result.released.mapTo(HashSet()) { it.mediaId })
                             _state.value = CleanupUiState.Done(
-                                releasedCount = result.released.size,
+                                releasedCount = result.systemDeletedCount,
                                 releasedBytes = result.released.sumOf { it.bytes },
                                 skippedChanged = result.skipped.size,
                                 cancelledMidWay = false,
@@ -377,12 +369,11 @@ internal class CleanupController(
                     }
                     is TrashRunResult.Cancelled -> {
                         if (result.released.isEmpty()) {
-                            // 用户在第 1 批系统弹窗点取消（0 张移入）：留在预览确认页并带轻提示，绝不进完成页
                             restorePreviewWithCancelledNotice()
                         } else {
                             projection = projection?.withoutMediaIds(result.released.mapTo(HashSet()) { it.mediaId })
                             _state.value = CleanupUiState.Done(
-                                releasedCount = result.released.size,
+                                releasedCount = result.systemDeletedCount,
                                 releasedBytes = result.released.sumOf { it.bytes },
                                 cancelledRemaining = result.remaining.size,
                                 skippedChanged = result.skipped.size,
@@ -390,17 +381,23 @@ internal class CleanupController(
                             )
                         }
                     }
-                    is TrashRunResult.Failed -> _state.value = CleanupUiState.Failed(
-                        failure = failureOf(result.cause),
-                        releasedCount = result.released.size,
-                        releasedBytes = result.released.sumOf { it.bytes },
-                    )
+                    is TrashRunResult.Failed -> {
+                        if (result.released.isNotEmpty()) {
+                            projection = projection?.withoutMediaIds(result.released.mapTo(HashSet()) { it.mediaId })
+                        }
+                        _state.value = CleanupUiState.Failed(
+                            failure = failureOf(result.cause, result.ledgerCommitFailed),
+                            releasedCount = result.systemDeletedCount,
+                            releasedBytes = result.released.sumOf { it.bytes },
+                            ledgerCommitFailed = result.ledgerCommitFailed,
+                        )
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: CleanupAbort) {
                 _state.value = CleanupUiState.Failed(e.failure)
-            } catch (t: Throwable) {
+            } catch (_: Throwable) {
                 _state.value = CleanupUiState.Failed(CleanupFailure.LAUNCH_FAILED)
             }
         }
@@ -424,18 +421,9 @@ internal class CleanupController(
         }
     }
 
-    private fun failureOf(cause: Throwable): CleanupFailure = when (cause) {
-        is CleanupAbort -> cause.failure
+    private fun failureOf(cause: Throwable, ledgerCommitFailed: Boolean): CleanupFailure = when {
+        cause is CleanupAbort -> cause.failure
+        ledgerCommitFailed -> CleanupFailure.LEDGER_FAILED
         else -> CleanupFailure.LAUNCH_FAILED
-    }
-
-    private suspend fun awaitSystemConfirm(sender: IntentSender): Boolean {
-        val deferred = CompletableDeferred<Boolean>()
-        _pendingLaunch.value = PendingTrashLaunch(sender, deferred)
-        return try {
-            deferred.await()
-        } finally {
-            _pendingLaunch.value = null
-        }
     }
 }

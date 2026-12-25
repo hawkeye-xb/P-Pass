@@ -3,6 +3,7 @@
 package com.hawkeyexb.ppass.backup.cleanup
 
 import android.content.IntentSender
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -20,6 +21,12 @@ class CleanupControllerTest {
 
     private val now = 1_800_000_000_000L
     private val day = CLEANUP_DAY_MS
+    private val testBinding = VerifyBinding(
+        pairingId = "pair-1",
+        libraryId = "0123456789abcdef0123456789abcdef",
+        daemonInstanceId = "fedcba9876543210fedcba9876543210",
+        rootFingerprint = "aa".repeat(32),
+    )
 
     private fun candidate(
         id: Long,
@@ -40,13 +47,17 @@ class CleanupControllerTest {
         mimeType = "image/jpeg",
     )
 
-    private class FakeSession(private val capturedAtMs: Long) : CleanupSession {
+    private class FakeSession(
+        private val capturedAtMs: Long,
+        private val binding: VerifyBinding,
+    ) : CleanupSession {
         var pool: CleanupLocalPool = CleanupLocalPool(emptyList(), emptyMap(), capturedAtMs)
-        var verifyOutcome: VerifyOutcome = VerifyOutcome.Ready(emptyList())
+        var verifyOutcome: VerifyOutcome = VerifyOutcome.Ready(emptyList(), binding)
         var releaseGate: CompletableDeferred<Unit>? = null
         var releaseAfterGate: (List<CleanupCandidate>) -> TrashRunResult = { TrashRunResult.Completed(it) }
         var releaseCompleted = false
         var lastShouldContinue: (() -> Boolean)? = null
+        var lastPlanBinding: VerifyBinding? = null
 
         var checkCapabilityCalls = 0
         var loadPoolCalls = 0
@@ -73,11 +84,11 @@ class CleanupControllerTest {
 
         override suspend fun release(
             candidates: List<CleanupCandidate>,
-            submit: suspend (List<String>) -> IntentSender,
-            launch: suspend (IntentSender) -> Boolean,
+            planBinding: VerifyBinding,
             shouldContinue: () -> Boolean,
             onProgress: (index: Int, batchCount: Int, batchSize: Int, total: Int) -> Unit,
         ): TrashRunResult {
+            lastPlanBinding = planBinding
             lastShouldContinue = shouldContinue
             releaseGate?.await()
             releaseCompleted = true
@@ -90,7 +101,7 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         session.pool = CleanupLocalPool(
             eligibleCandidates = listOf(
                 candidate(id = 1, bytes = 1_000L, ageDays = 3L, isFavorite = false),
@@ -159,7 +170,7 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         session.pool = CleanupLocalPool(listOf(candidate(1, bytes = 2_000L)), capturedAtMs = now)
         val controller = CleanupController(session, pageScope, settlementScope = settleScope)
 
@@ -195,7 +206,7 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         session.pool = CleanupLocalPool(
             listOf(candidate(1, bytes = 4_000L), candidate(2, bytes = 6_000L)),
             capturedAtMs = now,
@@ -230,7 +241,7 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         // 5 天前拍的照片：默认「30 天前」全部被保留 → 空态；切「全部已备份」→ 0ms 瞬时进入预览
         val recentPhoto = candidate(1, ageDays = 5L)
         session.pool = CleanupLocalPool(listOf(recentPhoto), capturedAtMs = now)
@@ -259,7 +270,7 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         val first = candidate(1)
         val second = candidate(2)
         session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
@@ -267,7 +278,7 @@ class CleanupControllerTest {
 
         controller.load()
         advanceUntilIdle()
-        session.verifyOutcome = VerifyOutcome.Partial(listOf(first), skipped = 1)
+        session.verifyOutcome = VerifyOutcome.Partial(listOf(first), skipped = 1, binding = testBinding)
         controller.startRelease()
         advanceUntilIdle()
         assertTrue(controller.state.value is CleanupUiState.PartialConfirm)
@@ -287,11 +298,11 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         val first = candidate(1)
         val second = candidate(2)
         session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
-        session.verifyOutcome = VerifyOutcome.Ready(listOf(first, second))
+        session.verifyOutcome = VerifyOutcome.Ready(listOf(first, second), binding = testBinding)
         session.releaseAfterGate = {
             TrashRunResult.Failed(
                 released = listOf(first),
@@ -321,10 +332,10 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         val photo = candidate(1)
         session.pool = CleanupLocalPool(listOf(photo), capturedAtMs = now)
-        session.verifyOutcome = VerifyOutcome.Ready(listOf(photo))
+        session.verifyOutcome = VerifyOutcome.Ready(listOf(photo), binding = testBinding)
         session.releaseGate = CompletableDeferred()
         val controller = CleanupController(session, pageScope, settlementScope = settleScope)
 
@@ -353,11 +364,11 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         val first = candidate(1, bytes = 4_000L)
         val second = candidate(2, bytes = 6_000L)
         session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
-        session.verifyOutcome = VerifyOutcome.Ready(listOf(first))
+        session.verifyOutcome = VerifyOutcome.Ready(listOf(first), binding = testBinding)
         session.releaseAfterGate = { chosen ->
             TrashRunResult.Cancelled(
                 released = emptyList(),
@@ -399,11 +410,11 @@ class CleanupControllerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val pageScope = CoroutineScope(SupervisorJob() + dispatcher)
         val settleScope = CoroutineScope(SupervisorJob() + dispatcher)
-        val session = FakeSession(now)
+        val session = FakeSession(now, testBinding)
         val first = candidate(1, bytes = 4_000L)
         val second = candidate(2, bytes = 6_000L)
         session.pool = CleanupLocalPool(listOf(first, second), capturedAtMs = now)
-        session.verifyOutcome = VerifyOutcome.Ready(listOf(first, second))
+        session.verifyOutcome = VerifyOutcome.Ready(listOf(first, second), binding = testBinding)
         session.releaseAfterGate = {
             TrashRunResult.Cancelled(
                 released = listOf(first),

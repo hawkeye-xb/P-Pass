@@ -2,11 +2,13 @@
 package com.hawkeyexb.ppass.backup.cleanup
 
 import android.annotation.SuppressLint
+import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.Context
 import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -32,6 +34,13 @@ internal fun observeMediaStoreChanges(context: Context, onChanged: () -> Unit): 
 internal interface CleanupMediaSource {
     /** 只查给定的 `_ID`；已进回收站 / pending / 非图片视频的条目不会返回。读失败返回空表（fail-closed）。 */
     fun queryByIds(ids: Collection<Long>): Map<Long, CleanupMedia>
+
+    /**
+     * 专用不过滤 `IS_TRASHED` 核实探针（仅用于收到本批专属 `regKey` 的 `RESULT_OK` 后）：
+     * 返回指定 `_ID` 中在 MediaStore 当前明确处于 `IS_TRASHED = 1` 的集合。
+     * 缺失行（外部永久删除或查询失败）不列入返回集合（fail-closed）。
+     */
+    fun queryTrashedIds(ids: Collection<Long>): Set<Long> = emptySet()
 }
 
 /** `content://media/...` 才是 MediaStore 行；`file://` 旧存回项无法交给系统回收站。 */
@@ -96,6 +105,33 @@ internal class AndroidCleanupMediaSource(
         return out
     }
 
+    override fun queryTrashedIds(ids: Collection<Long>): Set<Long> {
+        if (sdkInt < Build.VERSION_CODES.R) return emptySet()
+        val unique = ids.filter { it > 0L }.distinct()
+        if (unique.isEmpty()) return emptySet()
+        val trashed = LinkedHashSet<Long>(unique.size)
+        val cols = arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.IS_TRASHED)
+        for (chunk in unique.chunked(BIND_CHUNK)) {
+            val args = Bundle().apply {
+                putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selectionIncludingTrashed(chunk))
+                putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_INCLUDE)
+                putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+            }
+            val cursor = runCatching { resolver.query(collection(), cols, args, null) }
+                .getOrNull() ?: continue
+            cursor.use { c ->
+                val idIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val trashedIdx = c.getColumnIndexOrThrow(MediaStore.MediaColumns.IS_TRASHED)
+                while (c.moveToNext()) {
+                    if (c.getInt(trashedIdx) == 1) {
+                        trashed += c.getLong(idIdx)
+                    }
+                }
+            }
+        }
+        return trashed
+    }
+
     private fun collection(): Uri = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL)
 
     private fun contentUriOf(id: Long, isVideo: Boolean): Uri =
@@ -131,6 +167,16 @@ internal class AndroidCleanupMediaSource(
             append(" AND ${MediaStore.MediaColumns.IS_TRASHED} = 0")
             append(" AND ${MediaStore.MediaColumns.IS_PENDING} = 0")
         }
+    }
+
+    /** 专用核实探针的 SQL 条件：显式不过滤 `IS_TRASHED`，仅限定 `_ID` 与图片/视频类型。 */
+    private fun selectionIncludingTrashed(ids: List<Long>): String = buildString {
+        append("${MediaStore.MediaColumns._ID} IN (${ids.joinToString(",")})")
+        append(
+            " AND ${MediaStore.Files.FileColumns.MEDIA_TYPE} IN (" +
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE_IMAGE}," +
+                "${MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO})",
+        )
     }
 
     private companion object {

@@ -1,0 +1,388 @@
+// #2478：进程级系统回收站启动协调器与 MainActivity 宿主级独立注册键绑定。
+//
+// 核心不变量（INV-2478-4）：
+// 1) 批次身份、待结算状态与迟到丢弃策略完全解耦于 Activity 与页面 Composable 生命周期；
+// 2) 每次在途批次分配全局唯一真实注册键 `"ppass_trash_$batchAttemptId"`，未排空前绝不复用；
+// 3) 同一时刻最多 1 个活跃等待批次；等待超时标为 TIMED_OUT_DRAINING 并保留旧键隔离迟到结果；
+// 4) Activity 配置变更重建后，新宿主在恢复现有 ActivityResultRegistry 后对未排空旧键执行
+//    重挂恢复归属（IN_FLIGHT）或仅丢弃（TIMED_OUT_DRAINING / 终结策略），两路均严禁重发系统删除、
+//    严禁旧回调清除或修改新批次预登记；
+// 5) 调起 `perAttemptLauncher.launch` 前的同一同步交接点执行零新增持久 I/O 的最终终检。
+package com.hawkeyexb.ppass.backup.cleanup
+
+import android.app.Activity
+import androidx.activity.result.ActivityResultRegistry
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+/** 系统回收站单批等待结果的默认超时时间（超时后转入 TIMED_OUT_DRAINING 隔离迟到回调）。 */
+internal const val DEFAULT_TRASH_RESULT_TIMEOUT_MS: Long = 120_000L
+
+/** 注册键统一前缀（与决策文档一致：`"ppass_trash_$batchAttemptId"`）。 */
+internal const val TRASH_REG_KEY_PREFIX: String = "ppass_trash_"
+
+internal fun trashRegKeyFor(batchAttemptId: String): String = "$TRASH_REG_KEY_PREFIX$batchAttemptId"
+
+/** 交接点零新增持久 I/O 同步终检失败原因。 */
+internal enum class FinalHandoffFailure {
+    CANCELLED,
+    PAIRING_CHANGED,
+    EVIDENCE_EXPIRED,
+    PERMISSION_LOST,
+    LOCAL_VERSION_CHANGED,
+}
+
+/** 一次系统回收站批次拉起的结果。 */
+internal sealed interface TrashLaunchOutcome {
+    /** 确属本批专属 `regKey` 收到 `Activity.RESULT_OK`。 */
+    data object Approved : TrashLaunchOutcome
+
+    /** 确属本批专属 `regKey` 收到非 `RESULT_OK`（用户点取消等）。 */
+    data object Cancelled : TrashLaunchOutcome
+
+    /** 等待超时：已标为 `TIMED_OUT_DRAINING` 并保留旧 `regKey` 隔离迟到结果。 */
+    data object TimedOutDraining : TrashLaunchOutcome
+
+    /** 交接点同步终检不通过：系统 `launch` 调用次数严格为 0，已清理本批预登记。 */
+    data class AbortedBeforeLaunch(val reason: FinalHandoffFailure) : TrashLaunchOutcome
+
+    /** 宿主缺失或系统 `launch` 同步抛错：系统提交未送达，已清理本批预登记。 */
+    data class LaunchFailed(val cause: Throwable) : TrashLaunchOutcome
+}
+
+/** 一次按批独立注册的系统 launcher 句柄。 */
+internal interface RegisteredTrashHandle<T> {
+    fun launch(request: T)
+    fun unregister()
+}
+
+/**
+ * 挂在 `MainActivity` 上的宿主抽象：包装 `ActivityResultRegistry.register(key, StartIntentSenderForResult, ...)`。
+ * 泛型参数 [T] 在生产环境为 [IntentSenderRequest]，JVM 单测可用轻量替身避免依赖系统弹窗。
+ */
+internal interface TrashActivityResultHost<T> {
+    fun register(
+        key: String,
+        onResult: (resultCode: Int) -> Unit,
+    ): RegisteredTrashHandle<T>
+}
+
+/** 生产 `MainActivity` 宿主实现：直接对接 `ComponentActivity.activityResultRegistry`。 */
+internal class ActivityResultRegistryTrashHost(
+    private val registry: ActivityResultRegistry,
+) : TrashActivityResultHost<android.content.IntentSender> {
+    override fun register(
+        key: String,
+        onResult: (resultCode: Int) -> Unit,
+    ): RegisteredTrashHandle<android.content.IntentSender> {
+        val launcher = registry.register(
+            key,
+            ActivityResultContracts.StartIntentSenderForResult(),
+        ) { result ->
+            onResult(result.resultCode)
+        }
+        return object : RegisteredTrashHandle<android.content.IntentSender> {
+            override fun launch(request: android.content.IntentSender) {
+                launcher.launch(IntentSenderRequest.Builder(request).build())
+            }
+
+            override fun unregister() {
+                launcher.unregister()
+            }
+        }
+    }
+}
+
+/** 配置变更导致 `Activity` 重建时对仍在途批次（`IN_FLIGHT`）的收口策略。 */
+internal enum class RecreateRecoveryPolicy {
+    /** 策略 1（默认）：新宿主在恢复 registry 后按原键重挂并恢复该批归属结算，严禁重发系统删除。 */
+    REATTACH_IN_FLIGHT,
+
+    /** 策略 2：显式将该批终结为未知、释放等待锁，但仍按原键注册仅用于丢弃迟到结果的空处理者。 */
+    TERMINATE_AND_DRAIN,
+}
+
+/**
+ * 进程级回收站启动协调器（生命周期独立于任何 Activity / Composable 实例）。
+ */
+internal class TrashLaunchCoordinator<T>(
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
+    private val recreatePolicy: RecreateRecoveryPolicy = RecreateRecoveryPolicy.REATTACH_IN_FLIGHT,
+    private val idGenerator: () -> String = defaultAttemptIdGenerator(),
+    private val onDrainedLateResult: (regKey: String, resultCode: Int) -> Unit = { _, _ -> },
+) {
+    private enum class AttemptState {
+        IN_FLIGHT,
+        TIMED_OUT_DRAINING,
+    }
+
+    private data class TrackedAttempt<T>(
+        val batchAttemptId: String,
+        val regKey: String,
+        var state: AttemptState,
+        var deferred: CompletableDeferred<TrashLaunchOutcome>?,
+        var handle: RegisteredTrashHandle<T>?,
+    )
+
+    private val lock = Any()
+    private var currentHost: TrashActivityResultHost<T>? = null
+    private val trackedByKey = LinkedHashMap<String, TrackedAttempt<T>>()
+
+    fun nextBatchAttemptId(): String = idGenerator()
+
+    fun activeInFlightAttemptId(): String? = synchronized(lock) {
+        trackedByKey.values.firstOrNull { it.state == AttemptState.IN_FLIGHT }?.batchAttemptId
+    }
+
+    fun drainingRegKeysSnapshot(): Set<String> = synchronized(lock) {
+        trackedByKey.values
+            .filter { it.state == AttemptState.TIMED_OUT_DRAINING }
+            .mapTo(LinkedHashSet()) { it.regKey }
+    }
+
+    fun isAttemptInFlight(batchAttemptId: String): Boolean = synchronized(lock) {
+        trackedByKey.values.any {
+            it.batchAttemptId == batchAttemptId && it.state == AttemptState.IN_FLIGHT
+        }
+    }
+
+    /**
+     * 在 `MainActivity.onCreate`（`super.onCreate` 恢复 `activityResultRegistry` 之后）调用：
+     * - 对 `TIMED_OUT_DRAINING` 旧键一律按原键注册仅用于丢弃迟到结果的空处理者；
+     * - 对 `IN_FLIGHT` 旧键按 [recreatePolicy] 重挂恢复归属或显式终结为未知并保留丢弃键；
+     * - 两条路径均**严禁重发任何 `launch`**。
+     */
+    fun attachHost(host: TrashActivityResultHost<T>) {
+        val toRegister: List<Pair<String, CompletableDeferred<TrashLaunchOutcome>?>> = synchronized(lock) {
+            currentHost = host
+            val list = ArrayList<Pair<String, CompletableDeferred<TrashLaunchOutcome>?>>(trackedByKey.size)
+            for (attempt in trackedByKey.values) {
+                attempt.handle = null
+                var toTerminate: CompletableDeferred<TrashLaunchOutcome>? = null
+                if (attempt.state == AttemptState.IN_FLIGHT &&
+                    recreatePolicy == RecreateRecoveryPolicy.TERMINATE_AND_DRAIN
+                ) {
+                    attempt.state = AttemptState.TIMED_OUT_DRAINING
+                    toTerminate = attempt.deferred
+                    attempt.deferred = null
+                }
+                list += attempt.regKey to toTerminate
+            }
+            list
+        }
+        // 先解除策略 2 下的等待锁，再按原键注册监听（注意 register 可能同步派发 pendingResults）。
+        for ((_, deferred) in toRegister) {
+            deferred?.complete(TrashLaunchOutcome.TimedOutDraining)
+        }
+        for ((regKey, _) in toRegister) {
+            val handle = host.register(regKey) { resultCode ->
+                onKeyResult(regKey, resultCode)
+            }
+            val stillTracked = synchronized(lock) {
+                val entry = trackedByKey[regKey]
+                if (entry != null && currentHost === host) {
+                    entry.handle = handle
+                    true
+                } else {
+                    false
+                }
+            }
+            if (!stillTracked) {
+                runCatching { handle.unregister() }
+            }
+        }
+    }
+
+    /**
+     * 在 `MainActivity.onDestroy` 调用：解绑旧宿主本地回调句柄，绝不取消正在途中的批次等待，
+     * 也绝不伪造结果或重发系统请求。
+     */
+    fun detachHost(host: TrashActivityResultHost<T>) {
+        val handlesToUnregister: List<RegisteredTrashHandle<T>> = synchronized(lock) {
+            if (currentHost !== host) return
+            currentHost = null
+            val handles = ArrayList<RegisteredTrashHandle<T>>(trackedByKey.size)
+            for (attempt in trackedByKey.values) {
+                attempt.handle?.let { handles += it }
+                attempt.handle = null
+            }
+            handles
+        }
+        for (h in handlesToUnregister) {
+            runCatching { h.unregister() }
+        }
+    }
+
+    /**
+     * 步骤 4 统一交接门：
+     * 1. 分配/验证独立 `regKey = "ppass_trash_$batchAttemptId"`，未排空前绝不复用；
+     * 2. 在主线程同一同步交接点执行零新增持久 I/O 的 [finalHandoffCheck]；
+     * 3. 通过后立即注册 `regKey` 并同步调用 `handle.launch(request)`；
+     * 4. 若终检失败或 `launch` 同步抛错，调用 [onBeforeLaunchAborted] 仅清理本批预登记，系统提交 = 0；
+     * 5. 等待确属本 `regKey` 的系统结果；超时则转 `TIMED_OUT_DRAINING` 保留旧键隔离迟到结果。
+     */
+    suspend fun launchAndAwait(
+        batchAttemptId: String,
+        request: T,
+        finalHandoffCheck: () -> FinalHandoffFailure?,
+        onBeforeLaunchAborted: suspend () -> Unit,
+        awaitTimeoutMs: Long = DEFAULT_TRASH_RESULT_TIMEOUT_MS,
+    ): TrashLaunchOutcome {
+        val regKey = trashRegKeyFor(batchAttemptId)
+        val deferred = CompletableDeferred<TrashLaunchOutcome>()
+
+        val launchAbort: TrashLaunchOutcome? = withContext(mainDispatcher) {
+            val host = synchronized(lock) {
+                if (trackedByKey.containsKey(regKey)) {
+                    return@synchronized LaunchSetup.Error(
+                        IllegalStateException("duplicate regKey $regKey is still active or draining"),
+                    )
+                }
+                if (trackedByKey.values.any { it.state == AttemptState.IN_FLIGHT }) {
+                    return@synchronized LaunchSetup.Error(
+                        IllegalStateException("another trash batch is already in flight"),
+                    )
+                }
+                val h = currentHost
+                    ?: return@synchronized LaunchSetup.Error(
+                        IllegalStateException("no active MainActivity host attached for trash launch"),
+                    )
+                LaunchSetup.Ready(h)
+            }
+
+            when (host) {
+                is LaunchSetup.Error -> TrashLaunchOutcome.LaunchFailed(host.cause)
+                is LaunchSetup.Ready -> {
+                    // 同一交接点、零新增持久 I/O 同步终检：任一失配立刻拦截，系统提交 = 0。
+                    val handoffFailure = try {
+                        finalHandoffCheck()
+                    } catch (t: Throwable) {
+                        return@withContext TrashLaunchOutcome.LaunchFailed(t)
+                    }
+                    if (handoffFailure != null) {
+                        return@withContext TrashLaunchOutcome.AbortedBeforeLaunch(handoffFailure)
+                    }
+
+                    val attempt = TrackedAttempt<T>(
+                        batchAttemptId = batchAttemptId,
+                        regKey = regKey,
+                        state = AttemptState.IN_FLIGHT,
+                        deferred = deferred,
+                        handle = null,
+                    )
+                    synchronized(lock) {
+                        trackedByKey[regKey] = attempt
+                    }
+
+                    val handle = try {
+                        host.host.register(regKey) { resultCode ->
+                            onKeyResult(regKey, resultCode)
+                        }
+                    } catch (t: Throwable) {
+                        synchronized(lock) { trackedByKey.remove(regKey) }
+                        return@withContext TrashLaunchOutcome.LaunchFailed(t)
+                    }
+
+                    val stillPresent = synchronized(lock) {
+                        val current = trackedByKey[regKey]
+                        if (current === attempt) {
+                            current.handle = handle
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!stillPresent) {
+                        runCatching { handle.unregister() }
+                        return@withContext null
+                    }
+
+                    try {
+                        handle.launch(request)
+                        null
+                    } catch (t: Throwable) {
+                        synchronized(lock) {
+                            if (trackedByKey[regKey] === attempt) {
+                                trackedByKey.remove(regKey)
+                            }
+                        }
+                        runCatching { handle.unregister() }
+                        TrashLaunchOutcome.LaunchFailed(t)
+                    }
+                }
+            }
+        }
+
+        if (launchAbort != null) {
+            withContext(NonCancellable) {
+                runCatching { onBeforeLaunchAborted() }
+            }
+            return launchAbort
+        }
+
+        val outcome = withTimeoutOrNull(awaitTimeoutMs) {
+            deferred.await()
+        }
+        if (outcome != null) {
+            return outcome
+        }
+
+        // 等待超时：标为 TIMED_OUT_DRAINING，保留 regKey 隔离迟到回调（绝不注销、绝不复用该键）。
+        synchronized(lock) {
+            val current = trackedByKey[regKey]
+            if (current != null && current.deferred === deferred) {
+                current.state = AttemptState.TIMED_OUT_DRAINING
+                current.deferred = null
+            }
+        }
+        return TrashLaunchOutcome.TimedOutDraining
+    }
+
+    private fun onKeyResult(regKey: String, resultCode: Int) {
+        val removed = synchronized(lock) {
+            trackedByKey.remove(regKey)
+        } ?: return
+
+        runCatching { removed.handle?.unregister() }
+        removed.handle = null
+
+        when (removed.state) {
+            AttemptState.IN_FLIGHT -> {
+                val outcome = if (resultCode == Activity.RESULT_OK) {
+                    TrashLaunchOutcome.Approved
+                } else {
+                    TrashLaunchOutcome.Cancelled
+                }
+                removed.deferred?.complete(outcome)
+            }
+            AttemptState.TIMED_OUT_DRAINING -> {
+                // 迟到旧回调：仅排空注销旧键，绝不结算到任何新批次、绝不碰任何新批次预登记。
+                onDrainedLateResult(regKey, resultCode)
+            }
+        }
+    }
+
+    private sealed interface LaunchSetup<T> {
+        data class Ready<T>(val host: TrashActivityResultHost<T>) : LaunchSetup<T>
+        data class Error<T>(val cause: Throwable) : LaunchSetup<T>
+    }
+
+    companion object {
+        private fun defaultAttemptIdGenerator(): () -> String {
+            val seq = AtomicLong(0L)
+            return {
+                val n = seq.incrementAndGet()
+                val suffix = UUID.randomUUID().toString().replace("-", "").take(12)
+                "${n}_$suffix"
+            }
+        }
+    }
+}

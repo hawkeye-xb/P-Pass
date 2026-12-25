@@ -13,6 +13,7 @@ import com.hawkeyexb.ppass.proto.Methods
 import com.hawkeyexb.ppass.proto.ProtoJson
 import com.hawkeyexb.ppass.proto.Reason
 import com.hawkeyexb.ppass.proto.VERIFY_PRESENT_BATCH_MAX
+import com.hawkeyexb.ppass.proto.VerifyBinding
 import com.hawkeyexb.ppass.proto.reasonKind
 import java.io.IOException
 import kotlinx.serialization.json.buildJsonObject
@@ -49,11 +50,12 @@ suspend fun DaemonClient.hello(peer: PeerAddrParts): Hello {
 /**
  * 单批 `asset.verify_present`（≤ [VERIFY_PRESENT_BATCH_MAX] 个 64 位小写 hex）。
  * 单批控制面超时 [VERIFY_PRESENT_TIMEOUT_MS]；任何拒绝抛 [VerifyPresentRejectedException]。
- * 调用方必须先做能力协商，且必须全部批次返回后才允许触碰系统回收站。
+ * 调用方必须先做能力协商，并在首块后全程携带 [expectedBinding]。
  */
 suspend fun DaemonClient.verifyPresent(
     peer: PeerAddrParts,
     hashes: List<String>,
+    expectedBinding: VerifyBinding? = null,
     timeoutMs: Long = VERIFY_PRESENT_TIMEOUT_MS,
 ): AssetVerifyPresentReply {
     require(hashes.size <= VERIFY_PRESENT_BATCH_MAX) {
@@ -64,7 +66,7 @@ suspend fun DaemonClient.verifyPresent(
         Methods.ASSET_VERIFY_PRESENT,
         ProtoJson.encodeToJsonElement(
             AssetVerifyPresentRequest.serializer(),
-            AssetVerifyPresentRequest(hashes),
+            AssetVerifyPresentRequest(hashes = hashes, expectedBinding = expectedBinding),
         ),
         timeoutMs,
     )
