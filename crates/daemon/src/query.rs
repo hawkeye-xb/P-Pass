@@ -24,12 +24,30 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use proto::{
     AssetMeta, AssetVerifyPresentReply, AssetVerifyPresentRequest, BlobTicketResponse, MotionClip,
-    ThumbGet, ThumbSize, TimelineQuery, VERIFY_PRESENT_BATCH_MAX,
+    ThumbGet, ThumbSize, TimelineQuery, VerifyBinding, VERIFY_PRESENT_BATCH_MAX,
 };
 use storage::{AssetMetaExtra, Db, TimelineFilter, TimelineMediaKind};
 use transport::Blobs;
 
+use crate::layout::{TrustedLibraryRoot, TrustedRootLease};
+use crate::relocate::{RelocationCoordinator, RelocationGuardState};
 use crate::stats;
+
+/// #2478：单次 `asset.verify_present` RPC 的 TLS 认证上下文（逐流透传，严禁跨 RPC 绑定 QUIC 连接 ID）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyAuthContext {
+    pub peer: transport::NodeId,
+    pub auth_pairing_id: String,
+    pub daemon_instance_id: String,
+}
+
+/// 仅用于确定性并发交错测试的同步观察点。
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyProbeStage {
+    AfterHead,
+    AfterProbe,
+}
 
 /// The 5 s thumb-generation budget (契约).
 pub(crate) const THUMB_BUDGET: Duration = Duration::from_secs(5);
@@ -99,9 +117,14 @@ pub struct QueryEngine {
     pub(crate) generator: ThumbGen,
     pub(crate) budget: Duration,
     pub(crate) retry_after: Duration,
-    /// #1732：换库搬迁中的判据。生产注入 `relocate::pending(local_base)`；未注入
-    /// （测试 / 单组件构造）视为不在搬迁中。
-    pub(crate) relocating: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// #2478：会话级已锚定可信库根控制器（未启用或已失效一律 fail-closed）。
+    pub(crate) trusted_root: TrustedLibraryRoot,
+    /// #2478：本机数据根目录，供统一 `RelocationCoordinator` 核验挪库计划文件。
+    pub(crate) local_base: Option<PathBuf>,
+    /// #2478：挪库全周期代次协调器（生产共享进程级单例，测试可注入隔离实例）。
+    pub(crate) relocation_coordinator: Arc<RelocationCoordinator>,
+    /// 确定性并发测试钩子（生产恒为 `None`）。
+    pub(crate) verify_probe_hook: Option<Arc<dyn Fn(VerifyProbeStage) + Send + Sync>>,
 }
 
 /// One hash's generation bookkeeping.
@@ -500,7 +523,10 @@ impl QueryEngine {
             }),
             budget: THUMB_BUDGET,
             retry_after: THUMB_RETRY_AFTER,
-            relocating: None,
+            trusted_root: TrustedLibraryRoot::disabled(),
+            local_base: None,
+            relocation_coordinator: RelocationCoordinator::global(),
+            verify_probe_hook: None,
         }
     }
 
@@ -510,13 +536,30 @@ impl QueryEngine {
         self
     }
 
-    /// #1732：换库搬迁中的判据（生产 = `relocate::pending(local_base).is_some()`）。
-    /// 搬迁 daemon 本身不开库、不起传输，这里再兜一层：命中即 `LibraryUnavailable`。
-    pub fn with_relocating_probe(
+    /// #2478：注入经开库持久锚点校验通过的可信库根控制器。
+    pub fn with_trusted_root(mut self, trusted_root: TrustedLibraryRoot) -> Self {
+        self.trusted_root = trusted_root;
+        self
+    }
+
+    /// #2478：注入本机数据目录与统一挪库协调器，供 `verify_present` 首尾代次复核使用。
+    pub fn with_relocation_guard(
         mut self,
-        probe: impl Fn() -> bool + Send + Sync + 'static,
+        local_base: impl Into<PathBuf>,
+        coordinator: Arc<RelocationCoordinator>,
     ) -> Self {
-        self.relocating = Some(Arc::new(probe));
+        self.local_base = Some(local_base.into());
+        self.relocation_coordinator = coordinator;
+        self
+    }
+
+    /// 确定性测试用同步钩子：在 `verify_present` 的 Head 之后 / Probe 之后触发回调，零 `sleep`。
+    #[doc(hidden)]
+    pub fn with_verify_probe_hook(
+        mut self,
+        hook: impl Fn(VerifyProbeStage) + Send + Sync + 'static,
+    ) -> Self {
+        self.verify_probe_hook = Some(Arc::new(hook));
         self
     }
 
@@ -835,29 +878,62 @@ impl QueryEngine {
         })
     }
 
-    /// #1732：`asset.verify_present` —— 对每个 hash 核对 SQLite 索引 + 库内限域实盘
-    /// `stat`（普通文件存在且字节数等于 `asset.bytes`），不重算 BLAKE3。
+    /// #1732 / #2478：`asset.verify_present` —— 严格三段式强绑定实盘 `stat` 验真：
     ///
-    /// 前置闸：库标记、`.ppf/library-id` 存在且可读、当前不在换库搬迁中——任一
-    /// 不满足整批拒答 [`QueryError::LibraryUnavailable`]。入参非法或超过
-    /// [`VERIFY_PRESENT_BATCH_MAX`] 返 [`QueryError::BadRequest`]。逐项任何异常
-    /// （权限、目录、损坏软链、大小不符、路径越界、瞬态 I/O 错）一律 fail-closed
-    /// 归 `missing`——宁可让手机保留原图，也不放行删除。
+    /// 1. **Head**：获取已锚定可信库根租约，核对实时配对、统一挪库协调器 `Idle { epoch }`、
+    ///    同一受限句柄下的 `.ppf/library-id` 与物理标记、以及当前挂载路径仍解析到同一物理根；
+    ///    构造无状态四元组 `VerifyBinding`（无论请求是否携带 `expected_binding`，均走同一条
+    ///    可信探测路径并回填 `reply.binding`）；若携带 `expected_binding` 且失配即整批拒答。
+    /// 2. **Probe**：对去重后的合法 64 位小写 hex（上限 [`VERIFY_PRESENT_BATCH_MAX`]）逐项经
+    ///    `stat_confined_at(trusted.pinned_root, rel, expected)` 核对普通文件同卷且精确字节长度；
+    ///    仅主路径明确 `NotFound` 时顺查 `asset_source`，`PermissionDenied`/越界软链/目录/截断
+    ///    一律 fail-closed 归 `missing` 且不得靠别名翻案。
+    /// 3. **Tail**：复核可信根未失效、当前挂载路径仍指向同一物理根与标记、配对未变、挪库代次
+    ///    仍为同一 `Idle { epoch }`；任一变化整批作废返 [`QueryError::LibraryUnavailable`]。
     pub async fn verify_present(
         &self,
+        auth: &VerifyAuthContext,
         req: &AssetVerifyPresentRequest,
     ) -> Result<AssetVerifyPresentReply, QueryError> {
-        // 库不可用时整批拒答，绝不靠索引行数猜「还在」。
-        if !self.library_ready_for_verification().await {
+        let Some(lease) = self.trusted_root.try_acquire() else {
+            return Err(QueryError::LibraryUnavailable);
+        };
+        let Some(local_base) = self.local_base.clone() else {
+            return Err(QueryError::LibraryUnavailable);
+        };
+        if !crate::layout::is_lower_hex_16(&auth.daemon_instance_id)
+            || auth.auth_pairing_id.is_empty()
+        {
             return Err(QueryError::LibraryUnavailable);
         }
-        if req.hashes.is_empty() {
-            return Ok(AssetVerifyPresentReply::default());
+        if !self.pairing_matches(auth) {
+            return Err(QueryError::LibraryUnavailable);
         }
+
+        let head_epoch = self.verify_root_snapshot(&lease, &local_base, None).await?;
+        let head_binding = VerifyBinding {
+            pairing_id: auth.auth_pairing_id.clone(),
+            library_id: lease.library_id().to_string(),
+            daemon_instance_id: auth.daemon_instance_id.clone(),
+            root_fingerprint: compute_root_fingerprint(
+                &auth.daemon_instance_id,
+                lease.library_id(),
+                lease.canonical_root(),
+                lease.root_identity(),
+                lease.marker_identity(),
+                head_epoch,
+            ),
+        };
+        if let Some(expected) = &req.expected_binding {
+            if expected != &head_binding {
+                return Err(QueryError::LibraryUnavailable);
+            }
+        }
+
         if req.hashes.len() > VERIFY_PRESENT_BATCH_MAX {
             return Err(QueryError::BadRequest);
         }
-        // 先去重（保持首次出现顺序）并严格校验 64 位小写 hex；任何一条不合法整批拒。
+        // 去重（保持首次出现顺序）并严格校验 64 位小写 hex；任何一条不合法整批拒。
         let mut unique: Vec<&str> = Vec::with_capacity(req.hashes.len());
         let mut seen = std::collections::HashSet::with_capacity(req.hashes.len());
         for hex in &req.hashes {
@@ -869,49 +945,95 @@ impl QueryEngine {
             }
         }
 
+        if let Some(hook) = &self.verify_probe_hook {
+            hook(VerifyProbeStage::AfterHead);
+        }
+
         let mut verified = Vec::with_capacity(unique.len());
         let mut missing = Vec::with_capacity(unique.len());
         for hex in unique {
-            let hash = parse_hex_32(hex).expect("validated 64 lowercase hex");
-            if self.asset_present_on_disk(&hash).await {
+            let Some(hash) = parse_hex_32(hex) else {
+                return Err(QueryError::BadRequest);
+            };
+            if self.asset_present_on_disk_at(&lease, &hash).await {
                 verified.push(hex.to_string());
             } else {
                 missing.push(hex.to_string());
             }
         }
-        // verified ∩ missing = ∅、verified ∪ missing = unique(hashes) 由上面的
-        // 「每个 unique hash 恰好进一个桶」保证。
-        Ok(AssetVerifyPresentReply { verified, missing })
-    }
 
-    /// #1732 前置闸：库标记在、`.ppf/library-id` 合法（`layout::read_library_id`
-    /// 校验 32 位 hex，空/损坏文件 ⇒ `None`）、且不在换库搬迁中。全部阻塞 I/O
-    /// 下沉 `spawn_blocking`；任务 JoinError 时 fail-closed。
-    async fn library_ready_for_verification(&self) -> bool {
-        let root = self.library_root.clone();
-        let relocating = self.relocating.clone();
-        tokio::task::spawn_blocking(move || {
-            if !crate::library_location::library_marker_present(&root) {
-                return false;
-            }
-            // `library_marker_present` 只看 `.ppf` 目录，检出不了 library-id
-            // 缺失/为空/损坏；统一走 layout 的格式校验。
-            if crate::layout::read_library_id(&root).is_none() {
-                return false;
-            }
-            !relocating.as_ref().is_some_and(|probe| probe())
+        if let Some(hook) = &self.verify_probe_hook {
+            hook(VerifyProbeStage::AfterProbe);
+        }
+
+        // Tail 复核：可信根未失效、实时配对未变、当前挂载仍解析为同一物理根与标记、挪库代次未变。
+        if !self.trusted_root.is_valid() || !self.pairing_matches(auth) {
+            return Err(QueryError::LibraryUnavailable);
+        }
+        self.verify_root_snapshot(&lease, &local_base, Some(head_epoch))
+            .await?;
+
+        Ok(AssetVerifyPresentReply {
+            verified,
+            missing,
+            binding: Some(head_binding),
         })
-        .await
-        .unwrap_or(false)
     }
 
-    /// #1732：一个 hash 的限域实盘核对。索引里没有记录或字节数非正 ⇒ missing。
-    /// 主路径「确实不存在」时顺查 `asset_source` 里其余已登记路径（库内移动/重命名
-    /// 在 watcher 落库前的兜底）；其余错误不拿别的路径翻案。
-    ///
-    /// 磁盘 I/O 全部下沉 `spawn_blocking`，且逐 hash 顺序执行（不为 200 个 hash
-    /// 一次性塞满 blocking 线程池）；任何 `JoinError` 一律 fail-closed。
-    async fn asset_present_on_disk(&self, hash: &[u8]) -> bool {
+    fn pairing_matches(&self, auth: &VerifyAuthContext) -> bool {
+        self.db
+            .active_pairing(&auth.peer.0)
+            .is_some_and(|p| p.id == auth.auth_pairing_id)
+    }
+
+    /// Head / Tail 共用的可信根与挪库代次核验：
+    /// 1. `relocation_coordinator.guard_state(local_base)` 必须为 `Idle { epoch }`（Tail 还要求等于 `expected_epoch`）；
+    /// 2. 通过 `lease.pinned_root()` 读取 `.ppf/library-id`（32 位小写 hex）且物理身份与锚点一致；
+    /// 3. 从当前挂载路径 `self.library_root` 不跟随探测，验证仍解析到同一个物理根与标记身份。
+    async fn verify_root_snapshot(
+        &self,
+        lease: &TrustedRootLease,
+        local_base: &Path,
+        expected_epoch: Option<u64>,
+    ) -> Result<u64, QueryError> {
+        let mount_path = self.library_root.clone();
+        let local_base = local_base.to_path_buf();
+        let coordinator = Arc::clone(&self.relocation_coordinator);
+        let checked = lease
+            .with_blocking(move |active| {
+                let epoch = match coordinator.guard_state(&local_base) {
+                    RelocationGuardState::Idle { epoch } => epoch,
+                    RelocationGuardState::BlockedOrUnknown => return None,
+                };
+                if let Some(want) = expected_epoch {
+                    if epoch != want {
+                        return None;
+                    }
+                }
+                let (pinned_id, pinned_marker_id) =
+                    crate::layout::read_library_id_from_pinned(active.pinned_root()).ok()?;
+                if pinned_id != active.library_id() || pinned_marker_id != active.marker_identity()
+                {
+                    return None;
+                }
+                let (cur_pinned, cur_id, cur_marker_id) =
+                    crate::layout::probe_pinned_library_identity(&mount_path).ok()?;
+                let same_mount = cur_pinned.root_identity() == active.root_identity()
+                    && cur_id == active.library_id()
+                    && cur_marker_id == active.marker_identity();
+                drop(cur_pinned);
+                same_mount.then_some(epoch)
+            })
+            .await
+            .ok()
+            .flatten();
+        checked.ok_or(QueryError::LibraryUnavailable)
+    }
+
+    /// #1732 / #2478：相对已锚定根句柄核对单个 hash。索引缺失或字节数非正 ⇒ missing。
+    /// 仅当主路径明确 `NotFound` 时顺查 `asset_source` 里其余已登记路径；`Refused`（目录、
+    /// 截断、0 字节、越界软链、`PermissionDenied`、跨卷、I/O 错）严禁靠别名翻案。
+    async fn asset_present_on_disk_at(&self, lease: &TrustedRootLease, hash: &[u8]) -> bool {
         let Ok(Some(asset)) = self.db.get_asset(hash).await else {
             return false;
         };
@@ -920,18 +1042,15 @@ impl QueryEngine {
         }
         let expected = asset.bytes as u64;
         let primary_rel = asset.rel_path.clone();
-        let root = self.library_root.clone();
         let primary = {
-            let root = root.clone();
             let rel = primary_rel.clone();
-            tokio::task::spawn_blocking(move || stat_confined(&root, &rel, expected))
+            lease
+                .with_blocking(move |active| stat_confined_at(active.pinned_root(), &rel, expected))
                 .await
                 .unwrap_or(StatOutcome::Refused)
         };
         match primary {
             StatOutcome::Verified => return true,
-            // 目录、大小不符、权限拒绝、越界/逃逸、瞬态 I/O 错：fail-closed，
-            // 绝不用其他登记路径翻案。
             StatOutcome::Refused => return false,
             StatOutcome::NotFound => {}
         }
@@ -945,13 +1064,14 @@ impl QueryEngine {
         if candidates.is_empty() {
             return false;
         }
-        tokio::task::spawn_blocking(move || {
-            candidates
-                .iter()
-                .any(|rel| stat_confined(&root, rel, expected) == StatOutcome::Verified)
-        })
-        .await
-        .unwrap_or(false)
+        lease
+            .with_blocking(move |active| {
+                candidates.iter().any(|rel| {
+                    stat_confined_at(active.pinned_root(), rel, expected) == StatOutcome::Verified
+                })
+            })
+            .await
+            .unwrap_or(false)
     }
 
     /// `asset.blob_ticket`: make the original fetchable and hand out a
@@ -1067,27 +1187,45 @@ enum StatOutcome {
     Refused,
 }
 
-/// #1732：把库内相对路径解析到库根之内，再 `stat` 核对「普通文件 + 字节数一致」。
-/// 不读文件内容、不重算 BLAKE3。
-fn stat_confined(root: &Path, rel: &str, expected: u64) -> StatOutcome {
-    let abs = match core_index::resolve_in_library(root, rel) {
-        Ok(abs) => abs,
-        // 解析不出来：只有「确实不存在」才允许调用方走多路径兜底；权限、坏链、
-        // 越界均 fail-closed。`resolve_in_library_or_missing` 的 `Ok` 恰好只在
-        // 最终组件 NotFound 时出现（见 core-index confine.rs）。
-        Err(core_index::ConfineError::Unresolvable(_)) => {
-            return match core_index::resolve_in_library_or_missing(root, rel) {
-                Ok(_) => StatOutcome::NotFound,
-                Err(_) => StatOutcome::Refused,
-            };
-        }
-        Err(_) => return StatOutcome::Refused,
+/// #2478：键控 BLAKE3 计算 `VerifyBinding.root_fingerprint`（不外发原始路径）。
+fn compute_root_fingerprint(
+    daemon_instance_id: &str,
+    library_id: &str,
+    canonical_root: &Path,
+    root_identity: platform::PhysicalFileId,
+    marker_identity: platform::PhysicalFileId,
+    relocate_epoch: u64,
+) -> String {
+    let key = blake3::derive_key(
+        "p-pass.verify-binding.root-fingerprint.v1",
+        daemon_instance_id.as_bytes(),
+    );
+    let mut hasher = blake3::Hasher::new_keyed(&key);
+    let feed = |h: &mut blake3::Hasher, bytes: &[u8]| {
+        h.update(&(bytes.len() as u64).to_le_bytes());
+        h.update(bytes);
     };
-    match std::fs::metadata(&abs) {
-        Ok(meta) if meta.is_file() && meta.len() == expected => StatOutcome::Verified,
-        Ok(_) => StatOutcome::Refused,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => StatOutcome::NotFound,
-        Err(_) => StatOutcome::Refused,
+    feed(&mut hasher, library_id.as_bytes());
+    feed(&mut hasher, canonical_root.as_os_str().as_encoded_bytes());
+    hasher.update(&root_identity.to_le_bytes());
+    hasher.update(&marker_identity.to_le_bytes());
+    hasher.update(&relocate_epoch.to_le_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// #1732 / #2478：相对已锚定库根句柄逐级不跟随执行实盘 `stat` 核对（普通文件、同卷且精确字节长度 > 0）。
+/// 不读文件内容、不重算 BLAKE3。
+fn stat_confined_at(pinned: &platform::PinnedLibraryRoot, rel: &str, expected: u64) -> StatOutcome {
+    if expected == 0 {
+        return StatOutcome::Refused;
+    }
+    match pinned.probe_confined_regular_file(rel) {
+        platform::ConfinedProbeOutcome::RegularFile(stat) if stat.len == expected => {
+            StatOutcome::Verified
+        }
+        platform::ConfinedProbeOutcome::RegularFile(_) => StatOutcome::Refused,
+        platform::ConfinedProbeOutcome::NotFound => StatOutcome::NotFound,
+        platform::ConfinedProbeOutcome::Refused => StatOutcome::Refused,
     }
 }
 

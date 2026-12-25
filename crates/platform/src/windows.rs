@@ -1951,7 +1951,11 @@ fn restrict_to_current_user(path: &Path, extra_sids: &[&str]) -> Result<()> {
 /// 继承这条拒绝，里面照样落不下文件——这正是「照片落不进来」的含义，也贴近现实里
 /// 权限向下继承的不可写文件夹。判据见 `test_support::nothing_can_land_in`。
 #[cfg(feature = "test-support")]
-pub(crate) fn deny_entry_creation(dir: &Path) -> std::io::Result<Vec<u8>> {
+fn deny_acl_for_current_user(
+    path: &Path,
+    permissions: u32,
+    inheritance: u32,
+) -> std::io::Result<Vec<u8>> {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::Foundation::{LocalFree, ERROR_SUCCESS};
     use windows_sys::Win32::Security::Authorization::{
@@ -1959,13 +1963,10 @@ pub(crate) fn deny_entry_creation(dir: &Path) -> std::io::Result<Vec<u8>> {
         EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SE_FILE_OBJECT, TRUSTEE_IS_SID, TRUSTEE_IS_USER,
         TRUSTEE_W,
     };
-    use windows_sys::Win32::Security::{
-        ACL, DACL_SECURITY_INFORMATION, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
-    };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY};
+    use windows_sys::Win32::Security::{ACL, DACL_SECURITY_INFORMATION};
 
     let os = |rc: u32| std::io::Error::from_raw_os_error(rc as i32);
-    let wide: Vec<u16> = dir
+    let wide: Vec<u16> = path
         .as_os_str()
         .encode_wide()
         .chain(std::iter::once(0))
@@ -2001,9 +2002,9 @@ pub(crate) fn deny_entry_creation(dir: &Path) -> std::io::Result<Vec<u8>> {
 
     let mut sid = current_user_sid().map_err(std::io::Error::other)?;
     let deny = EXPLICIT_ACCESS_W {
-        grfAccessPermissions: FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+        grfAccessPermissions: permissions,
         grfAccessMode: DENY_ACCESS,
-        grfInheritance: SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        grfInheritance: inheritance,
         Trustee: TRUSTEE_W {
             pMultipleTrustee: std::ptr::null_mut(),
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
@@ -2039,6 +2040,23 @@ pub(crate) fn deny_entry_creation(dir: &Path) -> std::io::Result<Vec<u8>> {
         return Err(os(rc));
     }
     Ok(original)
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn deny_entry_creation(dir: &Path) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY};
+    deny_acl_for_current_user(
+        dir,
+        FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn deny_file_read_access(path: &Path) -> std::io::Result<Vec<u8>> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, FILE_READ_DATA};
+    deny_acl_for_current_user(path, FILE_READ_DATA | FILE_READ_ATTRIBUTES, 0)
 }
 
 /// #778：把 [`deny_entry_creation`] 返回的原 DACL 写回 `dir`。
@@ -3443,6 +3461,318 @@ mod ingest_file_name_tests {
         ] {
             assert_eq!(sanitize_windows_file_name(legal), legal);
         }
+    }
+}
+
+/// #2478 / #2480：Windows 侧已锚定库根句柄（相对 `RootDirectory` 的 `NtCreateFile` 逐级不跟随探针）。
+pub(crate) struct WindowsPinnedRoot {
+    handle: std::os::windows::io::OwnedHandle,
+}
+
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *mut u16,
+}
+
+#[repr(C)]
+struct NtObjectAttributes {
+    length: u32,
+    root_directory: windows_sys::Win32::Foundation::HANDLE,
+    object_name: *mut NtUnicodeString,
+    attributes: u32,
+    security_descriptor: *mut core::ffi::c_void,
+    security_quality_of_service: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+union NtIoStatusBlockStatus {
+    status: i32,
+    pointer: *mut core::ffi::c_void,
+}
+
+#[repr(C)]
+struct NtIoStatusBlock {
+    status: NtIoStatusBlockStatus,
+    information: usize,
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtCreateFile(
+        file_handle: *mut windows_sys::Win32::Foundation::HANDLE,
+        desired_access: u32,
+        object_attributes: *mut NtObjectAttributes,
+        io_status_block: *mut NtIoStatusBlock,
+        allocation_size: *const i64,
+        file_attributes: u32,
+        share_access: u32,
+        create_disposition: u32,
+        create_options: u32,
+        ea_buffer: *mut core::ffi::c_void,
+        ea_length: u32,
+    ) -> i32;
+}
+
+impl WindowsPinnedRoot {
+    fn map_io_err(err: std::io::Error) -> crate::ConfinedOpenError {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => crate::ConfinedOpenError::NotFound,
+            std::io::ErrorKind::PermissionDenied => crate::ConfinedOpenError::PermissionDenied,
+            _ => crate::ConfinedOpenError::Io(err),
+        }
+    }
+
+    fn map_ntstatus(status: i32) -> crate::ConfinedOpenError {
+        const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
+        const STATUS_OBJECT_NAME_INVALID: i32 = 0xC000_0033_u32 as i32;
+        const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+        const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
+        const STATUS_FILE_IS_A_DIRECTORY: i32 = 0xC000_00BA_u32 as i32;
+        const STATUS_NOT_A_DIRECTORY: i32 = 0xC000_0103_u32 as i32;
+        match status {
+            STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => {
+                crate::ConfinedOpenError::NotFound
+            }
+            STATUS_ACCESS_DENIED => crate::ConfinedOpenError::PermissionDenied,
+            STATUS_FILE_IS_A_DIRECTORY => crate::ConfinedOpenError::NotRegularFile,
+            STATUS_NOT_A_DIRECTORY => crate::ConfinedOpenError::NotDirectory,
+            STATUS_OBJECT_NAME_INVALID => crate::ConfinedOpenError::InvalidPath,
+            other => crate::ConfinedOpenError::Io(std::io::Error::other(format!(
+                "NtCreateFile failed with NTSTATUS 0x{:08x}",
+                other as u32
+            ))),
+        }
+    }
+
+    fn file_info(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> std::result::Result<
+        windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+        crate::ConfinedOpenError,
+    > {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: handle 是调用方持有的有效文件/目录句柄，info 是栈上可写 POD 缓冲。
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return Err(Self::map_io_err(std::io::Error::last_os_error()));
+        }
+        Ok(info)
+    }
+
+    fn physical_id(
+        info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION,
+    ) -> crate::PhysicalFileId {
+        crate::PhysicalFileId {
+            volume_id: u64::from(info.dwVolumeSerialNumber),
+            file_id_lo: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            file_id_hi: 0,
+        }
+    }
+
+    fn open_dir_handle_nofollow(
+        path: &Path,
+    ) -> std::result::Result<
+        (std::os::windows::io::OwnedHandle, crate::PhysicalFileId),
+        crate::ConfinedOpenError,
+    > {
+        use std::os::windows::ffi::OsStrExt as _;
+        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING,
+        };
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: wide 是 NUL 结尾的 UTF-16 路径串；以不跟随重解析点方式打开目录句柄。
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw == INVALID_HANDLE_VALUE {
+            return Err(Self::map_io_err(std::io::Error::last_os_error()));
+        }
+        // SAFETY: raw 刚由 CreateFileW 成功返回且尚未交由他处管理。
+        let owned = unsafe { OwnedHandle::from_raw_handle(raw as std::os::windows::io::RawHandle) };
+        let info = Self::file_info(owned.as_raw_handle() as _)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(crate::ConfinedOpenError::Symlink);
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+            return Err(crate::ConfinedOpenError::NotDirectory);
+        }
+        Ok((owned, Self::physical_id(&info)))
+    }
+
+    pub(crate) fn open(
+        root: &Path,
+    ) -> std::result::Result<(Self, PathBuf, crate::PhysicalFileId), crate::ConfinedOpenError> {
+        let (handle, root_identity) = Self::open_dir_handle_nofollow(root)?;
+        let canonical_root = std::fs::canonicalize(root).map_err(Self::map_io_err)?;
+        let (_check_handle, check_identity) = Self::open_dir_handle_nofollow(&canonical_root)?;
+        if check_identity != root_identity {
+            return Err(crate::ConfinedOpenError::RootChanged);
+        }
+        Ok((Self { handle }, canonical_root, root_identity))
+    }
+
+    fn nt_open_relative(
+        parent: windows_sys::Win32::Foundation::HANDLE,
+        comp: &str,
+        desired_access: u32,
+        create_options: u32,
+    ) -> std::result::Result<std::os::windows::io::OwnedHandle, crate::ConfinedOpenError> {
+        use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        const OBJ_CASE_INSENSITIVE: u32 = 0x0000_0040;
+        const FILE_OPEN: u32 = 0x0000_0001;
+
+        // 拒绝 NTFS 替代数据流（ADS）等含冒号的组件。
+        if comp.contains(':') {
+            return Err(crate::ConfinedOpenError::InvalidPath);
+        }
+        let mut utf16: Vec<u16> = comp.encode_utf16().collect();
+        let byte_len = utf16
+            .len()
+            .checked_mul(2)
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or(crate::ConfinedOpenError::InvalidPath)?;
+        if byte_len == 0 {
+            return Err(crate::ConfinedOpenError::InvalidPath);
+        }
+        let mut name = NtUnicodeString {
+            length: byte_len,
+            maximum_length: byte_len,
+            buffer: utf16.as_mut_ptr(),
+        };
+        let mut attrs = NtObjectAttributes {
+            length: std::mem::size_of::<NtObjectAttributes>() as u32,
+            root_directory: parent,
+            object_name: &mut name,
+            attributes: OBJ_CASE_INSENSITIVE,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = NtIoStatusBlock {
+            status: NtIoStatusBlockStatus { status: 0 },
+            information: 0,
+        };
+        let mut out_handle: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
+        // SAFETY: parent 是有效目录句柄；name / attrs / iosb / utf16 均在本次同步调用期间存活。
+        let status = unsafe {
+            NtCreateFile(
+                &mut out_handle,
+                desired_access,
+                &mut attrs,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_OPEN,
+                create_options,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(Self::map_ntstatus(status));
+        }
+        if out_handle.is_null() {
+            return Err(crate::ConfinedOpenError::Io(std::io::Error::other(
+                "NtCreateFile returned null handle",
+            )));
+        }
+        // SAFETY: out_handle 刚由 NtCreateFile 成功返回。
+        Ok(unsafe { OwnedHandle::from_raw_handle(out_handle as std::os::windows::io::RawHandle) })
+    }
+
+    pub(crate) fn open_confined_regular_file(
+        &self,
+        comps: &[&str],
+        root_volume_id: u64,
+    ) -> std::result::Result<(std::fs::File, crate::ConfinedStat), crate::ConfinedOpenError> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_READ_DATA, FILE_TRAVERSE,
+        };
+
+        const NT_SYNCHRONIZE: u32 = 0x0010_0000;
+        const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+        const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+        const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+        let Some((last, parents)) = comps.split_last() else {
+            return Err(crate::ConfinedOpenError::InvalidPath);
+        };
+        let mut held_dir: Option<std::os::windows::io::OwnedHandle> = None;
+        let mut cur = self.handle.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+
+        for comp in parents {
+            let next = Self::nt_open_relative(
+                cur,
+                comp,
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES | NT_SYNCHRONIZE,
+                FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            )?;
+            let info = Self::file_info(next.as_raw_handle() as _)?;
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(crate::ConfinedOpenError::Symlink);
+            }
+            if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                return Err(crate::ConfinedOpenError::NotDirectory);
+            }
+            if u64::from(info.dwVolumeSerialNumber) != root_volume_id {
+                return Err(crate::ConfinedOpenError::CrossVolume);
+            }
+            cur = next.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+            held_dir = Some(next);
+        }
+
+        let file_handle = Self::nt_open_relative(
+            cur,
+            last,
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | NT_SYNCHRONIZE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+        )?;
+        drop(held_dir);
+
+        let info = Self::file_info(file_handle.as_raw_handle() as _)?;
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(crate::ConfinedOpenError::Symlink);
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return Err(crate::ConfinedOpenError::NotRegularFile);
+        }
+        if u64::from(info.dwVolumeSerialNumber) != root_volume_id {
+            return Err(crate::ConfinedOpenError::CrossVolume);
+        }
+        let len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        let stat = crate::ConfinedStat {
+            len,
+            identity: Self::physical_id(&info),
+        };
+        Ok((std::fs::File::from(file_handle), stat))
     }
 }
 

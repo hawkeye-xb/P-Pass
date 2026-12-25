@@ -927,11 +927,45 @@ async fn run() -> anyhow::Result<()> {
         )
         .await?,
     );
-    // #1732：换库搬迁计划一旦落盘，验真整批 library_unavailable（fail-closed）。
-    let relocation_base = local_base.clone();
+    // #2478：开库校验门——以不跟随方式打开库根并通过同一受限句柄核对逻辑标记（32 位小写 hex）
+    // 与本机持久物理根锚点。既有库尚无锚点或物理身份变动时保守拒绝释放验真，严禁把进程重启或
+    // `library.recheck` 当成重新授权；仅 `--ephemeral` 临时测试沙盒首次自建库时初始化锚点。
+    let trusted_root = if ephemeral {
+        match daemon::layout::read_library_id(&data_dir).and_then(|id| {
+            daemon::layout::record_trusted_root_anchor(&local_base, &data_dir, &id).ok()?;
+            daemon::layout::TrustedLibraryRoot::open_verified(&data_dir, &local_base, &id).ok()
+        }) {
+            Some(root) => root,
+            None => daemon::layout::TrustedLibraryRoot::disabled(),
+        }
+    } else {
+        match daemon::layout::recorded_library_id(&local_base) {
+            Some(id) => {
+                match daemon::layout::TrustedLibraryRoot::open_verified(&data_dir, &local_base, &id)
+                {
+                    Ok(root) => root,
+                    Err(reason) => {
+                        tracing::warn!(
+                            "#2478: 可信库根物理锚点核验未通过（{reason}），空间释放验真已保守禁用；请经受控选库或搬迁确认"
+                        );
+                        daemon::layout::TrustedLibraryRoot::disabled()
+                    }
+                }
+            }
+            None => {
+                tracing::warn!("#2478: 本机未记录当前库 ID，空间释放验真已保守禁用");
+                daemon::layout::TrustedLibraryRoot::disabled()
+            }
+        }
+    };
+    // #1732 / #2478：注入已锚定可信库根与统一挪库协调器，验真首尾强制复核物理根与挪库代次。
     let query = daemon::QueryEngine::new(db.clone(), blobs.clone(), &data_dir)
         .with_thumbs_root(layout.thumbs())
-        .with_relocating_probe(move || daemon::relocate::pending(&relocation_base).is_some());
+        .with_trusted_root(trusted_root.clone())
+        .with_relocation_guard(
+            local_base.clone(),
+            daemon::relocate::RelocationCoordinator::global(),
+        );
     // IDX-06 (#442): 入库后的缩略图预生成——低优先级线程池，与 thumb.get
     // 共用同一个 gate（同一 hash 只生成一次）。三条入库路径（Flow 交付、
     // 旧备份管线的 upload/commit、目录监听）都接同一个句柄；adopt 收编的
@@ -975,20 +1009,33 @@ async fn run() -> anyhow::Result<()> {
     {
         use platform::PlatformAdapter as _;
         let release = flow_delivery.clone();
+        let release_root = trusted_root.clone();
         let runtime = tokio::runtime::Handle::current();
         let armed = platform::adapter().approve_library_unmount(
             &data_dir,
             Box::new(move || {
                 let release = release.clone();
-                tracing::info!("#1260: 收到卷推出请求——开始停下在途传输");
+                let release_root = release_root.clone();
+                tracing::info!("#1260: 收到卷推出请求——先使可信库根失效并停下在途传输");
+                release_root.invalidate();
                 let done = runtime.block_on(async move {
-                    tokio::time::timeout(LIBRARY_RELEASE_BUDGET, release.release_library()).await
+                    tokio::time::timeout(LIBRARY_RELEASE_BUDGET, async move {
+                        let ((), root_drained) = tokio::join!(
+                            release.release_library(),
+                            release_root.release_and_wait(LIBRARY_RELEASE_BUDGET),
+                        );
+                        root_drained
+                    })
+                    .await
                 });
-                if done.is_err() {
-                    tracing::warn!(
-                        "#1260: {} 秒内没停完在途传输——照样放行推出",
-                        LIBRARY_RELEASE_BUDGET.as_secs()
-                    );
+                match done {
+                    Ok(true) => {}
+                    Ok(false) | Err(_) => {
+                        tracing::warn!(
+                            "#1260: {} 秒内没停完在途传输或可信库根句柄——照样放行推出",
+                            LIBRARY_RELEASE_BUDGET.as_secs()
+                        );
+                    }
                 }
             }),
         );
@@ -1178,8 +1225,9 @@ async fn run() -> anyhow::Result<()> {
         }
     };
     if let Some(req) = stop {
-        shutdown(&transport, req).await;
+        shutdown(&transport, &trusted_root, req).await;
     }
+    trusted_root.release_and_wait(SHUTDOWN_DEADLINE).await;
     Ok(())
 }
 
@@ -1187,13 +1235,21 @@ async fn run() -> anyhow::Result<()> {
 /// 终止」的方式离开（见 `platform::StopRequest::finish`，保持服务管理器看到
 /// 的退出状态不变）；`None` = `--ephemeral` 的 stdin EOF，`exit(0)`。
 ///
-/// 做的事：显式 close endpoint（flush 连接关闭帧，否则 drop 清理要数秒），
-/// 整体受 `SHUTDOWN_DEADLINE` 限制；收尾期间再收到一次停止信号 = 别等了，
-/// 立刻走。close 已 flush 协议层关闭帧，剩余 tokio 任务（定时循环）abort
-/// 无副作用；SQLite 是 WAL + synchronous=FULL，被中断的事务回滚，下次打开
-/// 自动恢复。
-async fn shutdown(transport: &transport::IrohTransport, req: Option<platform::StopRequest>) -> ! {
-    let graceful = tokio::time::timeout(SHUTDOWN_DEADLINE, transport.close());
+/// 做的事：先使可信库根失效并有界释放目录句柄，同时显式 close endpoint（flush 连接
+/// 关闭帧，否则 drop 清理要数秒），整体受 `SHUTDOWN_DEADLINE` 限制；收尾期间再收到一次
+/// 停止信号 = 别等了，立刻走。
+async fn shutdown(
+    transport: &transport::IrohTransport,
+    trusted_root: &daemon::layout::TrustedLibraryRoot,
+    req: Option<platform::StopRequest>,
+) -> ! {
+    trusted_root.invalidate();
+    let graceful = tokio::time::timeout(SHUTDOWN_DEADLINE, async {
+        tokio::join!(
+            transport.close(),
+            trusted_root.release_and_wait(SHUTDOWN_DEADLINE),
+        )
+    });
     tokio::select! {
         r = graceful => {
             if r.is_err() {

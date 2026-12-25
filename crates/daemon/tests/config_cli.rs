@@ -85,8 +85,12 @@ fn assert_no_daemon_side_effects(platform_dir: &Path, library: &Path) {
     let id = daemon::layout::read_library_id(library).expect("#1260：写位置时生成库 ID");
     assert_eq!(
         daemon::layout::recorded_library_id(platform_dir),
-        Some(id),
+        Some(id.clone()),
         "#1260：库 ID 记进本机"
+    );
+    assert!(
+        daemon::layout::read_trusted_root_anchor(platform_dir, &id).is_some(),
+        "#2478：受控选库同步写入持久物理根锚点"
     );
     assert!(!library.join("ipc.token").exists(), "不得起 IPC");
     let mut entries: Vec<_> = std::fs::read_dir(platform_dir)
@@ -99,14 +103,26 @@ fn assert_no_daemon_side_effects(platform_dir: &Path, library: &Path) {
         vec!["config.toml", "libraries"],
         "平台目录只许多出 config.toml 与记库 ID 的 libraries/"
     );
-    let libraries: Vec<_> = std::fs::read_dir(platform_dir.join("libraries"))
+    let mut libraries: Vec<_> = std::fs::read_dir(platform_dir.join("libraries"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(
-        libraries,
-        vec!["current-library-id"],
-        "不得开库：本机没有建出库数据"
+    libraries.sort();
+    // 只允许库 ID 指针与各受控库的单文件物理锚点，绝不得提前建出 `<id>/` 库数据目录。
+    assert!(
+        libraries.iter().any(|name| name == "current-library-id"),
+        "缺少 current-library-id：{libraries:?}"
+    );
+    assert!(
+        libraries.iter().all(|name| {
+            name == "current-library-id"
+                || name.ends_with(daemon::layout::TRUSTED_ROOT_ANCHOR_SUFFIX)
+        }),
+        "不得开库：本机 libraries/ 下只许有库 ID 与单文件物理锚点：{libraries:?}"
+    );
+    assert!(
+        !daemon::layout::local_dir(platform_dir, &id).exists(),
+        "不得开库：不得提前建出本机库数据目录"
     );
 }
 

@@ -210,6 +210,54 @@ pub fn nothing_can_land_in(dir: &Path) -> bool {
     !landed
 }
 
+/// #2478：让单个文件拒绝当前用户读取（测试 `PermissionDenied` fail-closed 契约），守卫析构时恢复。
+///
+/// unix：设为 `0o000`；Windows：给当前用户加拒绝 `FILE_READ_DATA | FILE_READ_ATTRIBUTES` 的 ACE。
+/// 调用方应先核验 `std::fs::File::open(path).is_err()`（若以 root 运行可能挡不住）。
+pub fn deny_file_read(path: &Path) -> io::Result<ReadDenied> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let original = std::fs::metadata(path)?.permissions();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
+        Ok(ReadDenied {
+            path: path.to_path_buf(),
+            original,
+        })
+    }
+    #[cfg(windows)]
+    {
+        let original_dacl = crate::windows::deny_file_read_access(path)?;
+        Ok(ReadDenied {
+            path: path.to_path_buf(),
+            original_dacl,
+        })
+    }
+}
+
+/// [`deny_file_read`] 的守卫：析构时恢复原权限。
+pub struct ReadDenied {
+    #[cfg(any(unix, windows))]
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    original: std::fs::Permissions,
+    #[cfg(windows)]
+    original_dacl: Vec<u8>,
+}
+
+impl Drop for ReadDenied {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(&self.path, self.original.clone());
+        }
+        #[cfg(windows)]
+        {
+            crate::windows::restore_dacl(&self.path, &self.original_dacl);
+        }
+    }
+}
+
 /// [`deny_file_creation`] 的守卫：析构时恢复原权限。
 pub struct CreationDenied {
     #[cfg(any(unix, windows))]

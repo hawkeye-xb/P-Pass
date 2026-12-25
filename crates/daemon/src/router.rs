@@ -36,6 +36,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     proto::capabilities::VIDEO_RANGE_V1,
     proto::capabilities::LIVEPHOTO_V1,
     proto::capabilities::ASSET_VERIFY_PRESENT_V1,
+    proto::capabilities::ASSET_VERIFY_PRESENT_BOUND_V1,
     PAIR_STATUS_CAPABILITY,
     PAIR_CANCEL_CAPABILITY,
     FLOW_SUPERSEDE_CAPABILITY,
@@ -190,6 +191,8 @@ pub struct Router {
     /// #1149：配对窗口关闭时收回在场的未配对连接。只在装了准入判据的 daemon 里有意义
     /// （没有判据 = 没有「窗口」这回事，测试 / 单组件构造不开）。
     enforce_window: bool,
+    /// #2478：进程生命周期唯一的 128-bit 实例标识（32 个小写十六进制字符，纯内存）。
+    daemon_instance_id: String,
 }
 
 /// #1269：一条连接在配对窗口里属于哪一类（见 [`Router::classify`]）。
@@ -252,7 +255,13 @@ impl Router {
             ticket_limiter: crate::frame_limits::ticket_limiter(),
             ticket_conns: crate::frame_limits::ticket_conns(),
             enforce_window: false,
+            daemon_instance_id: mint_daemon_instance_id(),
         }
+    }
+
+    /// #2478：当前 Router 持有的进程生命周期唯一实例 ID（32 个小写十六进制字符）。
+    pub fn daemon_instance_id(&self) -> &str {
+        &self.daemon_instance_id
     }
 
     /// #1149：窗口关闭（二维码关闭或令牌过期）后，主动关闭在场的未配对连接。
@@ -540,7 +549,7 @@ impl Router {
                     self.serve_subscription(peer, stream, &req).await;
                     return StreamEnd::Next;
                 }
-                let resp = self.dispatch(peer, &req).await;
+                let resp = self.dispatch(peer, pairing.as_ref(), &req).await;
                 let _ = self.send(stream, &resp).await;
                 // #1269：没配对的连接拿错的令牌申请配对——让原因送达，再断开整条连接。
                 if pairing.is_none()
@@ -738,7 +747,12 @@ impl Router {
 
     /// Method dispatch for authorized requests. T-030 ships `hello`,
     /// T-031 adds `pair.request`; every later card plugs in here.
-    async fn dispatch(&self, peer: transport::NodeId, req: &Req) -> Resp {
+    async fn dispatch(
+        &self,
+        peer: transport::NodeId,
+        pairing: Option<&storage::Pairing>,
+        req: &Req,
+    ) -> Resp {
         match req.method.as_str() {
             methods::PAIR_REQUEST => self.handle_pair(peer, req).await,
             methods::PAIR_STATUS => self.handle_pair_status(peer, req),
@@ -759,7 +773,7 @@ impl Router {
             | methods::ASSET_META
             | methods::THUMB_GET
             | methods::ASSET_BLOB_TICKET
-            | methods::ASSET_VERIFY_PRESENT => self.handle_query(req).await,
+            | methods::ASSET_VERIFY_PRESENT => self.handle_query(peer, pairing, req).await,
             methods::ALBUM_LIST
             | methods::ALBUM_ITEMS
             | methods::ALBUM_CREATE
@@ -834,7 +848,12 @@ impl Router {
 
     /// Browse methods (T-033): timeline pages, per-asset metadata,
     /// thumbnails (base64 JPEG in-frame), blob tickets for originals.
-    async fn handle_query(&self, req: &Req) -> Resp {
+    async fn handle_query(
+        &self,
+        peer: transport::NodeId,
+        pairing: Option<&storage::Pairing>,
+        req: &Req,
+    ) -> Resp {
         let Some(query) = &self.query else {
             return Resp::err(req.id.clone(), RespError::new(Reason::UnsupportedMethod));
         };
@@ -877,15 +896,24 @@ impl Router {
                     Err(_) => not_found(),
                 }
             }
-            // #1732: 显式透传 library_unavailable / bad_request——绝不能落进下面
-            // 的 blob_ticket 默认分支被吞成 not_found（手机据此中止整次释放）。
+            // #1732 / #2478: 逐流透传 TLS 认证 `(peer, auth_pairing_id)` 与进程级
+            // `daemon_instance_id`；显式透传 library_unavailable / bad_request / not_paired，
+            // 绝不能落进默认分支被吞成 not_found。
             methods::ASSET_VERIFY_PRESENT => {
+                let Some(auth_pairing_id) = pairing.map(|p| p.id.clone()) else {
+                    return Resp::err(req.id.clone(), RespError::new(Reason::NotPaired));
+                };
                 let Ok(q) =
                     serde_json::from_value::<proto::AssetVerifyPresentRequest>(req.params.clone())
                 else {
                     return bad_request();
                 };
-                match query.verify_present(&q).await {
+                let auth = crate::query::VerifyAuthContext {
+                    peer,
+                    auth_pairing_id,
+                    daemon_instance_id: self.daemon_instance_id.clone(),
+                };
+                match query.verify_present(&auth, &q).await {
                     Ok(reply) => ok_or(&req.id, serde_json::to_value(&reply)),
                     Err(crate::query::QueryError::BadRequest) => bad_request(),
                     Err(crate::query::QueryError::LibraryUnavailable) => {
@@ -1430,6 +1458,22 @@ fn unix_ms_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// #2478：为当前 Router / daemon 实例生成进程级 128-bit 随机标识（32 个小写十六进制字符，纯内存）。
+fn mint_daemon_instance_id() -> String {
+    let mut raw = [0u8; 16];
+    if getrandom::fill(&mut raw).is_err() {
+        static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = FALLBACK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut h = blake3::Hasher::new();
+        h.update(&std::process::id().to_le_bytes());
+        h.update(&unix_ms_now().to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        let out = h.finalize();
+        raw.copy_from_slice(&out.as_bytes()[..16]);
+    }
+    hex::encode(raw)
 }
 
 /// Await one item from a pinned stream (futures-core only, no StreamExt).
