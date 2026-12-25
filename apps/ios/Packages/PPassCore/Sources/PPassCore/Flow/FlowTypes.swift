@@ -473,6 +473,13 @@ public struct CurrentItem: Equatable, Sendable {
     public let fileName: String
     public var bytesSent: Int64
     public let totalBytes: Int64
+
+    public init(orderId: Int64, fileName: String, bytesSent: Int64, totalBytes: Int64) {
+        self.orderId = orderId
+        self.fileName = fileName
+        self.bytesSent = bytesSent
+        self.totalBytes = totalBytes
+    }
 }
 
 /// 取原图阶段视图项：建 order 之前使用，不触发停滞计时（iCloud 拉取期间无字节外发属正常）。

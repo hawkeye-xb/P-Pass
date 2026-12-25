@@ -123,13 +123,19 @@
 "confirm_action" = "確定";
 
 "continued_backup_title" = "写真をバックアップ中";
+"continued_backup_preparing_subtitle" = "%1$ld / %2$ld 件目を準備中 · %3$ld%%";
 "continued_backup_subtitle" = "%1$ld / %2$ld 件目をバックアップ中 · %3$ld%%";
+"continued_backup_verifying_subtitle" = "パソコンの確認待ち（%1$ld / %2$ld 件目）· %3$ld%%";
 "continued_backup_completed_title" = "バックアップ完了";
 "continued_backup_completed_subtitle" = "%1$ld / %2$ld 件完了 · 100%%";
 "continued_backup_paused_title" = "バックアップ一時停止中";
 "continued_backup_paused_subtitle" = "いつでもP-Passから再開できます";
 "continued_backup_waiting_subtitle" = "準備が整い次第、自動で再開します";
 "continued_backup_waiting_foreground_subtitle" = "P-Passに戻ると再開します";
+"hero_continued_backup_prompt_hint" = "ロックやアプリ切替で転送が中断される場合があります";
+"hero_continued_backup_prompt_action" = "バックグラウンド続行";
+"hero_continued_backup_granted_hint" = "バックグラウンド転送が有効です。画面を閉じても続けられます。";
+"hero_continued_backup_refused_hint" = "バックグラウンド実行が割り当てられませんでした。このまま画面を開いてお待ちください。";
 
 "review_prompt_banner_body" = "%ld 枚の写真をバックアップしました。お役に立てたら、ぜひレビューをお寄せください。";
 "review_prompt_banner_action" = "レビューを書く";

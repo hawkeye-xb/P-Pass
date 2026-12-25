@@ -146,13 +146,19 @@
 
 /* #2204 / #2423：iOS 26+ BGContinuedProcessingTask 灵动岛与锁屏进度文案（仅通用标题与计数/百分比，不含文件名、相册名、电脑名或节点 ID）。 */
 "continued_backup_title" = "正在备份照片";
+"continued_backup_preparing_subtitle" = "正在准备第 %1$ld/%2$ld 项 · %3$ld%%";
 "continued_backup_subtitle" = "正在备份第 %1$ld/%2$ld 项 · %3$ld%%";
+"continued_backup_verifying_subtitle" = "等待电脑确认第 %1$ld/%2$ld 项 · %3$ld%%";
 "continued_backup_completed_title" = "备份已完成";
 "continued_backup_completed_subtitle" = "已完成 %1$ld/%2$ld 项 · 100%%";
 "continued_backup_paused_title" = "备份已暂停";
 "continued_backup_paused_subtitle" = "可随时在 P-Pass 中继续";
 "continued_backup_waiting_subtitle" = "条件满足后自动继续";
 "continued_backup_waiting_foreground_subtitle" = "请返回 P-Pass 继续";
+"hero_continued_backup_prompt_hint" = "锁屏或切出可能中断本次传输";
+"hero_continued_backup_prompt_action" = "后台继续";
+"hero_continued_backup_granted_hint" = "已支持后台传输，可切走或锁屏";
+"hero_continued_backup_refused_hint" = "系统暂未分配后台时间，请保持当前页面继续传输";
 
 /* #2246：iOS 独有 App Store 静默评分轻提示条与「更多」页常驻评分入口（零主动弹窗，不进 Android）。 */
 "review_prompt_banner_body" = "已备份 %ld 张照片，如果帮上了忙，欢迎在 App Store 留个评价。";

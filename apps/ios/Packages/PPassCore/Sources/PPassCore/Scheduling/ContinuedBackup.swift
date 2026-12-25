@@ -181,6 +181,13 @@ public enum ContinuedBackupOutcome: Equatable, Sendable {
     }
 }
 
+/// 持续后台任务的进行中子阶段（通用脱敏阶段词，不含文件名或路径）。
+public enum ContinuedBackupDisplaySubstage: Equatable, Sendable {
+    case preparing
+    case sending
+    case verifyingOnDesktop
+}
+
 /// 锁屏与灵动岛展示的脱敏进度数据：类型上不携带原图文件名、相册名、电脑名或节点 ID。
 public struct ContinuedBackupDisplay: Equatable, Sendable {
     /// 当前正在备份第几项（1...totalItems）。
@@ -191,18 +198,22 @@ public struct ContinuedBackupDisplay: Equatable, Sendable {
     public let percent: Int
     /// 当前展示阶段。
     public let phase: ContinuedBackupDisplayPhase
+    /// 进行中子阶段（仅 `.inProgress` 时有意义，默认 `.sending`）。
+    public let substage: ContinuedBackupDisplaySubstage
 
     public init(
         currentItemIndex: Int,
         totalItems: Int,
         percent: Int,
-        phase: ContinuedBackupDisplayPhase = .inProgress
+        phase: ContinuedBackupDisplayPhase = .inProgress,
+        substage: ContinuedBackupDisplaySubstage = .sending
     ) {
         let safeTotal = max(totalItems, 1)
         self.totalItems = safeTotal
         self.currentItemIndex = min(max(currentItemIndex, 1), safeTotal)
         self.percent = min(max(percent, 0), 100)
         self.phase = phase
+        self.substage = substage
     }
 
     /// 构造终态脱敏展示数据（真实故障返回 `nil`）。
@@ -239,9 +250,18 @@ public enum ContinuedBackupCopy {
     public static func defaultFormat(_ display: ContinuedBackupDisplay) -> (title: String, subtitle: String) {
         switch display.phase {
         case .inProgress:
+            let subtitle: String
+            switch display.substage {
+            case .preparing:
+                subtitle = "Preparing item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
+            case .sending:
+                subtitle = "Backing up item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
+            case .verifyingOnDesktop:
+                subtitle = "Waiting for computer to confirm \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
+            }
             return (
                 title: "Backing up photos",
-                subtitle: "Backing up item \(display.currentItemIndex) of \(display.totalItems) · \(display.percent)%"
+                subtitle: subtitle
             )
         case .completed:
             return (
@@ -268,20 +288,32 @@ public enum ContinuedBackupCopy {
 }
 
 /// 一次进度计算所需的纯输入快照。
+/// `completedItems` 仅计持久确认成功数（绝不含失败项）；`failedItems` 单独保留以防止末条失败被算成 100% 完成。
 public struct ContinuedBackupSnapshot: Equatable, Sendable {
     public let completedItems: Int
+    public let failedItems: Int
     public let totalItems: Int
     public let fetching: FetchingItem?
     public let current: CurrentItem?
 
-    public init(completedItems: Int, totalItems: Int, fetching: FetchingItem? = nil, current: CurrentItem? = nil) {
+    public var settledItems: Int { completedItems + failedItems }
+
+    public init(
+        completedItems: Int,
+        failedItems: Int = 0,
+        totalItems: Int,
+        fetching: FetchingItem? = nil,
+        current: CurrentItem? = nil
+    ) {
         self.completedItems = max(0, completedItems)
+        self.failedItems = max(0, failedItems)
         self.totalItems = max(1, totalItems)
         self.fetching = fetching
         self.current = current
     }
 
-    /// 从引擎视图与手选批次汇总提取进度快照（`scope == .pickedOnly` 时严格屏蔽自动待办，绝不叠加自动总数/完成数）。
+    /// 从引擎视图与手选批次汇总提取进度快照（`scope == .pickedOnly` 时严格屏蔽自动待办，绝不叠加自动总数/完成数；
+    /// 手选已完成数仅计 `confirmedCount = delivered + alreadyThere`，将 `failed` 与持久确认严格分离）。
     public static func from(
         view: EngineView,
         picked: PickedBatchSummary? = nil,
@@ -298,20 +330,24 @@ public struct ContinuedBackupSnapshot: Equatable, Sendable {
             autoDone = max(0, view.doneThisRound)
             autoPending = max(0, view.pending)
         }
-        let pickedDone: Int
+        let pickedConfirmed: Int
+        let pickedFailed: Int
         let pickedOpen: Int
         if let p = picked, scope == .pickedOnly || p.open > 0 || view.processingPicked || includeSettledPicked {
-            pickedDone = max(0, p.settled)
+            pickedConfirmed = max(0, p.confirmedCount)
+            pickedFailed = max(0, p.failed)
             pickedOpen = max(0, p.open)
         } else {
-            pickedDone = 0
+            pickedConfirmed = 0
+            pickedFailed = 0
             pickedOpen = 0
         }
-        let completed = autoDone + pickedDone
+        let completed = autoDone + pickedConfirmed
         let remaining = autoPending + pickedOpen
-        let total = max(completed + remaining, 1)
+        let total = max(completed + pickedFailed + remaining, 1)
         return ContinuedBackupSnapshot(
             completedItems: completed,
+            failedItems: pickedFailed,
             totalItems: total,
             fetching: view.fetching,
             current: view.current
@@ -328,14 +364,18 @@ public struct ContinuedBackupProgressUpdate: Equatable, Sendable {
     public let shouldUpdateTitle: Bool
 }
 
-/// 细粒度进度跟踪器：
+/// 细粒度进度跟踪器（基于真实本机边界，零假时钟自增）：
 /// - `totalUnitCount = Int64(max(totalItems, 1)) * 1000`
-/// - iCloud 原图拉取阶段占当前项 `0...300` 单位，QUIC 分片发送阶段占 `300...999`（本地原图直接占 `0...999`）
-/// - 单调递增不倒退，防止大视频传输中因 `completedUnitCount` 停滞被系统判 stalled 强杀。
+/// - 本地准备占 `0...150`，iCloud 原图拉取占 `0...300`；
+/// - QUIC 分片发送按真实 `bytesSent / totalBytes` 封顶 `920`（本地发完进入等待电脑确认段固定停在 `920`）；
+/// - 仅在四字段持久回执校验通过且手机账本确认（`completedItems` 增加）后才推进至 `1000`；
+/// - 单调递增不倒退，防止大视频传输中因 `completedUnitCount` 回卷误触系统异常判定。
 public final class ContinuedBackupProgressTracker: @unchecked Sendable {
     public static let unitsPerItem: Int64 = 1_000
+    public static let localPrepareCap: Int64 = 150
     public static let iCloudFetchWeight: Double = 300.0
-    public static let sendWeightAfterICloud: Double = 700.0
+    public static let sendCapUnits: Int64 = 920
+    public static let sendWeightAfterICloud: Double = 620.0
     public static let defaultTitleThrottleInterval: TimeInterval = 1.0
 
     private let lock = NSLock()
@@ -343,6 +383,7 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
     private var maxTotalItems: Int
     private var maxCompletedUnits: Int64 = 0
     private var lastCompletedItems: Int = 0
+    private var lastSettledItems: Int = 0
     private var lastFetchingMediaId: String?
     private var currentItemUsedICloud = false
     private var sessionHadPicked = false
@@ -369,22 +410,24 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// 混合继续请求因切后台缩窄为仅传原手选批次接力时，切换工作范围并按该手选批次重算进度总数与完成基线，防止将未传输的自动待办标成 100%。
+    /// 混合继续请求因切后台缩窄为仅传原手选批次接力时，切换工作范围并按该手选批次重算进度总数与持久确认基线，防止将未传输的自动待办或失败项标成 100%。
     @discardableResult
     public func narrowToPickedOnly(picked: PickedBatchSummary?, now: Date = Date()) -> ContinuedBackupProgressUpdate {
         lock.lock()
         workScope = .pickedOnly
         sessionHadPicked = true
         let total = max(picked?.total ?? 1, 1)
-        let completed = min(max(picked?.settled ?? 0, 0), total)
+        let confirmed = min(max(picked?.confirmedCount ?? 0, 0), total)
+        let settled = min(max(picked?.settled ?? 0, 0), total)
         maxTotalItems = total
-        lastCompletedItems = completed
+        lastCompletedItems = confirmed
+        lastSettledItems = settled
         lastFetchingMediaId = nil
         currentItemUsedICloud = false
         let totalUnits = Int64(total) * Self.unitsPerItem
-        let units = min(totalUnits, Int64(completed) * Self.unitsPerItem)
+        let units = min(totalUnits, Int64(confirmed) * Self.unitsPerItem)
         maxCompletedUnits = units
-        let currentItemIndex = min(completed + 1, total)
+        let currentItemIndex = min(settled + 1, total)
         let percent = Int((Double(units) * 100.0 / Double(totalUnits)).rounded(.down))
         let display = ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: total, percent: percent)
         lastDisplay = display
@@ -427,12 +470,13 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
-        let totalItems = max(maxTotalItems, snapshot.totalItems, snapshot.completedItems, 1)
+        let totalItems = max(maxTotalItems, snapshot.totalItems, snapshot.settledItems, 1)
         maxTotalItems = totalItems
         let totalUnits = Int64(totalItems) * Self.unitsPerItem
 
-        if snapshot.completedItems != lastCompletedItems {
+        if snapshot.completedItems != lastCompletedItems || snapshot.settledItems != lastSettledItems {
             lastCompletedItems = snapshot.completedItems
+            lastSettledItems = snapshot.settledItems
             lastFetchingMediaId = nil
             currentItemUsedICloud = false
         } else if let fetching = snapshot.fetching, let prevId = lastFetchingMediaId, prevId != fetching.mediaId {
@@ -442,8 +486,10 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         }
 
         let subUnits: Int64
+        let substage: ContinuedBackupDisplaySubstage
         if let fetching = snapshot.fetching {
             lastFetchingMediaId = fetching.mediaId
+            substage = .preparing
             if fetching.fromICloud {
                 currentItemUsedICloud = true
                 if let fraction = fetching.fraction {
@@ -452,6 +498,9 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
                 } else {
                     subUnits = 10
                 }
+            } else if let fraction = fetching.fraction {
+                let clamped = min(max(fraction, 0.0), 1.0)
+                subUnits = min(Int64((clamped * Double(Self.localPrepareCap)).rounded()), Self.localPrepareCap)
             } else {
                 subUnits = 10
             }
@@ -462,30 +511,41 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
                 if currentItemUsedICloud {
                     raw = Int64(Self.iCloudFetchWeight) + Int64((fraction * Self.sendWeightAfterICloud).rounded())
                 } else {
-                    raw = Int64((fraction * Double(Self.unitsPerItem)).rounded())
+                    raw = Int64((fraction * Double(Self.sendCapUnits)).rounded())
                 }
-                subUnits = min(raw, Self.unitsPerItem - 1)
+                subUnits = min(raw, Self.sendCapUnits)
+                substage = current.bytesSent >= current.totalBytes ? .verifyingOnDesktop : .sending
             } else {
                 subUnits = currentItemUsedICloud ? Int64(Self.iCloudFetchWeight) : 0
+                substage = .sending
             }
         } else {
             subUnits = 0
+            substage = .sending
         }
 
         let rawUnits = Int64(snapshot.completedItems) * Self.unitsPerItem + subUnits
         let clampedUnits = min(totalUnits, max(maxCompletedUnits, rawUnits))
         maxCompletedUnits = clampedUnits
 
-        let currentItemIndex = min(snapshot.completedItems + 1, totalItems)
+        let currentItemIndex = min(snapshot.settledItems + 1, totalItems)
         let percent = Int((Double(clampedUnits) * 100.0 / Double(totalUnits)).rounded(.down))
-        let display = ContinuedBackupDisplay(currentItemIndex: currentItemIndex, totalItems: totalItems, percent: percent)
+        let display = ContinuedBackupDisplay(
+            currentItemIndex: currentItemIndex,
+            totalItems: totalItems,
+            percent: percent,
+            phase: .inProgress,
+            substage: substage
+        )
 
         let shouldUpdateTitle: Bool
         if lastDisplay == nil {
             shouldUpdateTitle = true
         } else if display == lastDisplay {
             shouldUpdateTitle = false
-        } else if display.currentItemIndex != lastDisplay?.currentItemIndex || display.totalItems != lastDisplay?.totalItems {
+        } else if display.currentItemIndex != lastDisplay?.currentItemIndex
+            || display.totalItems != lastDisplay?.totalItems
+            || display.substage != lastDisplay?.substage {
             shouldUpdateTitle = true
         } else if let lastAt = lastTitleUpdateAt {
             shouldUpdateTitle = now.timeIntervalSince(lastAt) >= titleThrottleInterval
@@ -527,7 +587,7 @@ public final class ContinuedBackupProgressTracker: @unchecked Sendable {
         defer { lock.unlock() }
         let totalItems = max(maxTotalItems, 1)
         let totalUnits = Int64(totalItems) * Self.unitsPerItem
-        let currentItemIndex = min(lastCompletedItems + 1, totalItems)
+        let currentItemIndex = min(lastSettledItems + 1, totalItems)
         let percent = Int((Double(maxCompletedUnits) * 100.0 / Double(totalUnits)).rounded(.down))
         return ContinuedBackupDisplay.terminal(
             for: outcome,

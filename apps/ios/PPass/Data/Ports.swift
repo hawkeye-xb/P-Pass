@@ -564,6 +564,10 @@ protocol BackupEngine: AnyObject {
     func observe(_ onChange: @escaping () -> Void)
     func pauseOrResume() async
     func wake() async
+    func wakeForUserAction() async
+    func continuedBackupBanner() -> ContinuedBackupBannerState
+    @discardableResult
+    func requestContinuedBackupForCurrentRound() async -> Bool
     func autoRule() -> Bool
     func setAutoRule(_ on: Bool) throws
     /// 有限访问下按手选链路传一次允许的照片，返回实际登记张数。
@@ -607,6 +611,13 @@ protocol BackupEngine: AnyObject {
     func addFolderSource(at url: URL, displayName: String) async throws
     func reauthorizeFolderSource(id: String, at url: URL) async throws
     func removeFolderSource(id: String) throws
+}
+
+extension BackupEngine {
+    func wakeForUserAction() async { await wake() }
+    func continuedBackupBanner() -> ContinuedBackupBannerState { .hidden }
+    @discardableResult
+    func requestContinuedBackupForCurrentRound() async -> Bool { false }
 }
 
 /// 素材文件夹投影：不携带安全作用域书签数据。

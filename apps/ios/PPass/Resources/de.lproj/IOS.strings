@@ -123,13 +123,19 @@
 "confirm_action" = "Bestätigen";
 
 "continued_backup_title" = "Fotos werden gesichert";
+"continued_backup_preparing_subtitle" = "Element %1$ld von %2$ld wird vorbereitet · %3$ld%%";
 "continued_backup_subtitle" = "Element %1$ld von %2$ld wird gesichert · %3$ld%%";
+"continued_backup_verifying_subtitle" = "Warte auf Bestätigung vom Computer (%1$ld/%2$ld) · %3$ld%%";
 "continued_backup_completed_title" = "Backup abgeschlossen";
 "continued_backup_completed_subtitle" = "%1$ld von %2$ld abgeschlossen · 100%%";
 "continued_backup_paused_title" = "Backup pausiert";
 "continued_backup_paused_subtitle" = "Jederzeit in P-Pass fortsetzen";
 "continued_backup_waiting_subtitle" = "Wird automatisch fortgesetzt, sobald bereit";
 "continued_backup_waiting_foreground_subtitle" = "Zurück zu P-Pass, um fortzufahren";
+"hero_continued_backup_prompt_hint" = "Sperren oder Wechseln kann die Übertragung pausieren";
+"hero_continued_backup_prompt_action" = "Im Hintergrund";
+"hero_continued_backup_granted_hint" = "Hintergrundübertragung aktiv. Du kannst die App wechseln oder sperren.";
+"hero_continued_backup_refused_hint" = "Hintergrundzeit ist derzeit nicht verfügbar. Lasse diesen Bildschirm geöffnet.";
 
 "review_prompt_banner_body" = "%ld Fotos gesichert. Wenn dir P-Pass hilft, freuen wir uns über eine Bewertung.";
 "review_prompt_banner_action" = "Bewerten";

@@ -365,14 +365,27 @@ final class DeliveryPortTests: XCTestCase {
         XCTAssertGreaterThan(h.progress.get().count, 3)
     }
 
-    /// 本地传输已完成 → 等回执之前先报一次满。
-    func testALocallyCompletedTransferReportsFullBytesBeforeTheReceipt() async throws {
+    /// #2477：本地传输 `.completed` 仅表示本机已发完，未收桌面四字段持久回执前不得伪造满字节进度。
+    func testALocallyCompletedTransferDoesNotFabricateFullBytesBeforeReceipt() async throws {
         let h = PortHarness()
-        h.provider.status.set { .completed(hash: "x") }
-        h.desktop.statusReply.set { FlowStatusReply(state: "completed", receipt: h.receipt()) }
+        let polls = Locked(0)
+        h.provider.status.set {
+            let step = polls.update { n -> Int in n += 1; return n }
+            if step == 1 {
+                return .inProgress(connected: true, idleForMs: 0, bytesSent: 500_000, byteIdleForMs: 0, source: nil)
+            }
+            return .completed(hash: "x")
+        }
+        let statusChecks = Locked(0)
+        h.desktop.statusReply.set {
+            if statusChecks.update({ n -> Int in n += 1; return n }) < 2 {
+                return FlowStatusReply(state: "active")
+            }
+            return FlowStatusReply(state: "completed", receipt: h.receipt())
+        }
         let outcome = try await h.deliver()
         guard case .confirmed = outcome else { return XCTFail("\(outcome)") }
-        XCTAssertEqual(h.progress.get().last, 1_000_000)
+        XCTAssertEqual(h.progress.get(), [500_000], "local == .completed 不得在收持久回执前提前报满 sizeBytes")
     }
 
     /// C-11：没人来连超过阈值 → 问桌面；回 active 就继续等，不判失败；之后完成照常确认。
