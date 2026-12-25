@@ -9,13 +9,13 @@
 
 P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆盖、文案真源、编译边界与 CI 校验上存在结构性失配，直接扩展德语（`de`）、日语（`ja`）及未来更多语种会产生高昂维护成本与漏翻风险。基于当前主仓核实，主要问题如下：
 
-1. **iOS 已有四语但存在局部二元与生成器断链**：`apps/ios/PPass/Info.plist` 已在 `#2460`（见 [2026-12-23-ios-de-ja-localization.md](2026-12-23-ios-de-ja-localization.md)）声明 `en` / `zh-Hans` / `de` / `ja`，`apps/ios/PPass/Resources/{en,zh-Hans,de,ja}.lproj/` 每语各含 548 条（`InfoPlist.strings` 4 条、`IOS.strings` 287 条、`Localizable.strings` 250 条、`Localizable.stringsdict` 7 条复数）。但 `apps/ios/PPass/I18n/DiagText.swift`（L16）仍写死 `language.hasPrefix("zh") ? "zh" : "en"`，`apps/ios/PPass/Home/AboutScreen.swift`（L24）外链仍按 `isChinese` 二分；同时 `tools/ios/gen-strings.py`（L33）硬编码 `LANGS = {"values": "en", "values-zh": "zh-Hans"}`，仅从 Android 资源生成中英两语，iOS 的 `de`/`ja` `Localizable.*` 已与上游断链。
+1. **iOS 已有四语但存在局部二元与生成器断链**：`apps/ios/PPass/Info.plist` 已在 `#2460`（见 [2026-12-23-ios-de-ja-localization.md](2026-12-23-ios-de-ja-localization.md)）声明 `en` / `zh-Hans` / `de` / `ja`，`apps/ios/PPass/Resources/{en,zh-Hans,de,ja}.lproj/` 每语各含 548 条（`InfoPlist.strings` 4 条、`IOS.strings` 287 条、`Localizable.strings` 250 条、`Localizable.stringsdict` 7 条复数）。但 `apps/ios/PPass/I18n/DiagText.swift`（L16）仍写死 `language.hasPrefix("zh") ? "zh" : "en"`，`apps/ios/PPass/Home/AboutScreen.swift`（L24）外链仍按 `isChinese` 二分；同时 `tools/ios/gen-strings.py`（L37）硬编码 `LANGS = {"values": "en", "values-zh": "zh-Hans"}`，仅从 Android 资源生成中英两语，iOS 的 `de`/`ja` `Localizable.*` 已与上游断链。
 2. **Android / Desktop / 跨端协议 / 更新说明仅覆盖中英**：
    - `assets/i18n/{en,zh}.json` 仅 7 条跨端协议键（`err.*` / `diag.*`）且仅中英；
    - Android `apps/android/app/src/main/res/values{,-zh}/` 含 `strings.xml`（250 条 `<string>` + 7 条 `<plurals>` = 257）与 `strings_android_only.xml`（178 条 `<string>` + 11 条 `<plurals>` = 189），`res/xml/locales_config.xml` 仅声明 `en` / `zh`，`AppLanguage.kt` / `DiagText.kt` / `AboutScreen.kt` 均为中英硬编码；`apps/android/app/lint-baseline.xml` 冻结了 12 条 `PluralsCandidate` 告警，`PhotosScreen.kt`、`MediaViewerState.kt`、`HomeScreen.kt` 存在 3 处固定日期格式；
-   - Desktop `apps/desktop/src/i18n/{en,zh}.json` 含 454 条键且仅中英，`apps/desktop/src/lib/i18n.js`（L17/L77）写死 `LANG_PREFS = ["system", "zh", "en"]` 且 `t()` 缺键时直接返回裸 key，存在 12 处 `(s)` 或硬编码英文复数名词，缺少基于 `Intl.*` 的日期与数字格式化；`apps/desktop/src-tauri/tauri.conf.json` 的 NSIS 安装器仅声明 `["SimpChinese", "English"]`；`release/notes/` 及 `tools/release-notes.mjs` / `tools/make-update-manifest.mjs` / `UpdateNotes.kt` 仅支持 `zh`/`en`。
-3. **Rust 与桌面纯前端文案强耦合，且多进程语言偏好割裂**：`crates/diag/src/keys.rs` 长达 1,068 行，强制登记全部 461 条键（7 条跨端协议 + 454 条桌面字典）；`crates/diag/src/lib.rs` 与 `apps/desktop/src-tauri/src/lib.rs`（L50）均通过 `include_str!` 在编译期嵌入整份 454 条桌面 JSON，但 Rust 侧实际渲染仅消费其中 10 条（`src-tauri` 托盘菜单与安装/库缺失原生弹窗 8 条、`crates/daemon/src/main.rs` L1361 `ui_text` 离线系统通知 2 条；其余 `ui.err_*` 仅作为 key 经 IPC 交前端渲染）。修改任意纯前端界面文案均会触发 Rust 重编。此外，桌面前端语言偏好仅存浏览器 `localStorage`，窗口未开前的托盘（`src-tauri` L84/L97）与 `daemon` 离线通知（`daemon/src/main.rs` L1364/L1371）只能按系统语言做 `zh/en` 二判且缺键时暴露裸 key。
-4. **多语言校验脚本未闭环且写死二元**：`tools/check-i18n-split.py` 仅在 `justfile`（`i18n-split-check`）定义，尚未接入任何 `.github/workflows/*.yml`；该脚本与 `tools/check-dead-i18n.py`、`tools/check-i18n-leaks.py`、`tools/check-version-bump.sh`、`tools/ios/sync-i18n.sh`、`tools/ios/sim.sh`、`tools/just/checks.just` 多处写死 `en`/`zh`，且缺少英文基准改动后的陈旧译文检测。
+   - Desktop `apps/desktop/src/i18n/{en,zh}.json` 含 454 条键且仅中英，`apps/desktop/src/lib/i18n.js`（L17/L75）写死 `LANG_PREFS = ["system", "zh", "en"]` 且 `t()` 缺键时直接返回裸 key，存在 12 处 `(s)` 或硬编码英文复数名词，缺少基于 `Intl.*` 的日期与数字格式化；`apps/desktop/src-tauri/tauri.conf.json` 的 NSIS 安装器仅声明 `["SimpChinese", "English"]`；`release/notes/` 及 `tools/release-notes.mjs` / `tools/make-update-manifest.mjs` / `UpdateNotes.kt` 仅支持 `zh`/`en`。
+3. **Rust 与桌面纯前端文案强耦合，且多进程语言偏好割裂**：`crates/diag/src/keys.rs` 长达 1,068 行，强制登记全部 461 条键（7 条跨端协议 + 454 条桌面字典）；`crates/diag/src/lib.rs` 与 `apps/desktop/src-tauri/src/lib.rs`（L50）均通过 `include_str!` 在编译期嵌入整份 454 条桌面 JSON，但 Rust 侧实际渲染仅消费其中 10 条（`src-tauri` 托盘菜单与安装/库缺失原生弹窗 8 条、`crates/daemon/src/main.rs` L1361 `ui_text` 离线系统通知 2 条；其余 `ui.err_*` 以及 `crates/daemon/src/cli.rs` L279 引用的 `diag::keys::UI_STARTUP_MIGRATION_GUIDANCE` 均仅作为 key 经 IPC 或 stderr JSON 交前端渲染）。修改任意纯前端界面文案均会触发 Rust 重编。此外，桌面前端语言偏好仅存浏览器 `localStorage`，窗口未开前的托盘（`src-tauri` L84/L97）与 `daemon` 离线通知（`daemon/src/main.rs` L1364/L1370）只能按系统语言做 `zh/en` 二判且缺键时暴露裸 key。
+4. **多语言校验脚本未闭环且写死二元**：`tools/check-i18n-split.py` 仅在 `justfile`（`i18n-split-check`）定义，尚未接入任何 `.github/workflows/*.yml`；该脚本与 `tools/check-dead-i18n.py`、`tools/check-i18n-leaks.py`、`tools/check-version-bump.sh`、`tools/ios/sim.sh`、`tools/just/checks.just`（L97 的 Android 副本校验写死 `for l in en zh`）多处硬编码 `en`/`zh`（注：`tools/ios/sync-i18n.sh` 已通过 `"$SRC"/*.json` 与 `diff -r` 动态同步），且缺少英文基准改动后的陈旧译文检测。
 
 ## 五条硬原则与设计理由
 
@@ -54,7 +54,7 @@ P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆
 | `i18n/desktop-native/<lang>.json` | Desktop 原生壳 + Daemon | 约 10 条 | 托盘菜单、安装位置/库缺失原生弹窗与后台守护进程离线系统通知 |
 
 - **不建四端 `common` 短词桶**：高频短词（如“取消”“删除”“重试”“完成”）在不同端和不同语境下存在词性、性别、敬语与动词形态分叉（德语/日语尤为显著）；强行抽取四端短词桶会引入语义错配，并将一次局部文案微调放大为四端全量联动构建。
-- **桌面拆分为 `desktop-web` 与 `desktop-native`**：`crates/diag/src/keys.rs` 精简至仅保留 Rust 实际引用的 `protocol` + `desktop-native` 键（约十余条）；`crates/diag`、`src-tauri` 与 `daemon` 仅嵌入 `protocol` 与 `desktop-native`，不再 `include_str!` 444 条纯前端词条，彻底切断前端文案修改与 Rust/Cargo/FFI 编译的耦合。
+- **桌面拆分为 `desktop-web` 与 `desktop-native`**：`crates/diag/src/keys.rs` 精简至仅保留 Rust 实际渲染引用的 `protocol` + `desktop-native` 键（约十余条）；`crates/daemon/src/cli.rs`（L279）对 `diag::keys::UI_STARTUP_MIGRATION_GUIDANCE`（经 stderr JSON 交前端渲染的 `desktop-web` 键）的引用在 P1A 同步改为直接传字面量 key（与 `src-tauri` 的 `ui.err_*` 保持一致）。`crates/diag`、`src-tauri` 与 `daemon` 仅嵌入 `protocol` 与 `desktop-native`，不再 `include_str!` 444 条纯前端词条，彻底切断前端文案修改与 Rust/Cargo/FFI 编译的耦合。
 
 ### 3. 单整数 `pluralBy` 消息契约与本地化格式化
 
@@ -69,7 +69,7 @@ P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆
   - Android：`values-*/strings*.xml`、`res/xml/locales_config.xml`、`LocalesGenerated.kt`；
   - iOS：`*.lproj/{Localizable.strings,Localizable.stringsdict,IOS.strings,InfoPlist.strings}`、`LocalesGenerated.swift`；
   - Desktop：`locales.generated.js` 与按语言拆分的静态 JSON；
-  - 跨端协议：`assets/i18n/<lang>.json` 及 Android/iOS 逐字节捆绑副本（同步扩展 `tools/ios/sync-i18n.sh`）。
+  - 跨端协议：`assets/i18n/<lang>.json` 及 Android/iOS 逐字节捆绑副本（`tools/ios/sync-i18n.sh` 已动态遍历 `*.json`，同步将 `tools/just/checks.just` L97 的 Android 副本校验泛化为读取注册表）。
 - **确定性与可审阅性**：严格按端、按语言输出独立文件（避免多语 PR 冲突），键序与 XML/plist 属性稳定排序、固定 LF 换行，仅在文件内容实际变化时写盘以保护增量编译缓存；生成产物提交进 Git 并在 `.gitattributes` 标注 `linguist-generated=true`。
 - `tools/i18n/gen.py --check` 同步校验「源 == 生成物」零漂移，以及输出目录下不存在已删除语种/桶残留的**孤儿生成文件**。
 
@@ -93,16 +93,16 @@ P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆
 ### 8. App 外链防 404 口径与更新说明策略
 
 - 核实 `site/src/pages/` 现状：官网首页已提供 `/`（`en`）、`/zh/`、`/de/`、`/ja/`，但 `faq.astro` 与 `privacy.astro` 当前仅存在于英文根路径与 `/zh/`。因此四端「关于」页外链统一约定：官网首页按当前语言分别跳 `/`、`/zh/`、`/de/`、`/ja/`；暂无对应语种的 FAQ 与隐私页在 `de` / `ja` 下统一指回英文 `/faq/` 与 `/privacy/`（`zh-Hans` 维持 `/zh/faq/` 与 `/zh/privacy/`），杜绝 404。
-- 应用内更新说明（`tools/release-notes.mjs`、`tools/make-update-manifest.mjs`、Android `UpdateNotes.kt`）升级为读取注册表：`zh` / `en` 维持发版必填门禁，`de` / `ja` 支持可选提供、缺省自动回落 `en`，不拖慢小版本发布节奏。
+- 应用内更新说明在 P4 阶段由 `tools/release-notes.mjs` 与 Android `UpdateNotes.kt` 泛化为按注册表可扩展多语：`zh` / `en` 维持发版必填门禁，`de` / `ja` 支持可选提供、缺省自动回落 `en`，不拖慢小版本发布节奏。受 `.github/core-paths.txt` 更新链保护的 `tools/make-update-manifest.mjs`（当前 L156 写死 `{ zh, en }`）多语清单序列化改动**延后至 P4 实施前单独过更新链核心预审，不纳入本采纳方案的核心改动范围**。
 
 ### 9. 受 `.github/core-paths.txt` 保护的 2 处声明性改动预审
 
-本方案涉及以下 2 处核心路径文件改动，范围严格限定于语言声明，后续 P2 / P3 实现 PR 将引用本采纳方案通过 `tools/flow/acceptance-gate.sh` 门禁：
+本方案严格仅预审以下 2 处用户已批准的核心路径声明性改动，范围限定于语言声明，后续 P2 / P3 实现 PR 将引用本采纳方案通过 `tools/flow/acceptance-gate.sh` 门禁：
 
 1. **`apps/android/app/src/main/res/xml/locales_config.xml`**（归入 `+ apps/android/app/src/main/res/xml/**`）：仅在 `<locale-config>` 中新增 `de`、`ja`（由生成器与注册表保持同步），使 Android 13+ 系统应用语言设置与打包资源一致；不修改任何网络安全、备份、权限或签名 XML。
 2. **`apps/desktop/src-tauri/tauri.conf.json`**（归入 `+ apps/desktop/src-tauri/tauri.conf.json`）：仅在 `bundle.windows.nsis.languages` 中新增 `"German"`、`"Japanese"` 并配套自定义安装页/恢复提示翻译；不修改 `security.csp`、`plugins.updater`（`pubkey`/`endpoints`）、`externalBin`、`identifier` 或权限能力文件。
 
-> 注：`apps/ios/PPass/Info.plist` 的 `CFBundleLocalizations` 数组已在 `#2460`（依据 [2026-12-23-ios-de-ja-localization.md](2026-12-23-ios-de-ja-localization.md)）完成 `de` / `ja` 声明，本里程碑不重复修改。
+> 注：`apps/ios/PPass/Info.plist` 的 `CFBundleLocalizations` 数组已在 `#2460`（依据 [2026-12-23-ios-de-ja-localization.md](2026-12-23-ios-de-ja-localization.md)）完成 `de` / `ja` 声明，本里程碑不重复修改；受更新链核心路径保护的 `tools/make-update-manifest.mjs` 也不在本方案授权范围内，延后至 P4 实施前单独过更新链核心预审。
 
 ## 备选方案（未采纳）
 
@@ -124,7 +124,7 @@ P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆
 - **源与生成物漂移或残留孤儿文件**：Tier 1 `just i18n-check` 直接判红阻断合入。
 - **修改英文基准词条漏同步译文**：`reviewedSource` 逐键源指纹门禁在待合并树直接拦截，杜绝陈旧译文进入主干。
 - **运行时缺键或跨版本新 key**：按整条/整会话回落 `en`，仍缺则退回当前语言通用兜底句，不崩溃、不吐裸 key、不混显半句外语。
-- **核心声明文件误改安全或更新配置**：`locales_config.xml` 与 `tauri.conf.json` 改动限定在语言声明节点，由既有配置锁定测试、独立评审与包级终验共同兜底。
+- **核心声明文件误改安全或更新配置**：本方案仅预审 `locales_config.xml` 与 `tauri.conf.json` 2 处核心声明文件且改动严格限定在语言声明节点（不触碰 `tools/make-update-manifest.mjs` 等更新链脚本），由既有配置锁定测试、独立评审与包级终验共同兜底。
 - **桌面共享偏好文件缺失或损坏**：`src-tauri` 与 `daemon` 自动降级回 `system_locale() → en`，不影响托盘与守护进程正常启动或通知发送。
 
 ### 明确不做（防过度设计）
@@ -133,8 +133,8 @@ P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆
 - 不在本里程碑改造 RTL（从右到左）界面布局（仅在 `i18n/locales.json` 预留 `direction` 字段）；
 - 不在本里程碑新增 `zh-Hant` 或除 `en` / `zh-Hans` / `de` / `ja` 外的其他语种译文；
 - 不做云端动态热更新语言包（严守零多余外联红线）；
-- 不做死词条自动删除（`check-dead-i18n.py` 仅输出报告交人工审阅，防误删动态或跨版本兼容键）；
-- 不迁移 iOS `.xcstrings`，不在本里程碑翻译官网 FAQ / 隐私页，不修改 `.github/core-paths.txt`。
+- 不做死词条自动删除（`check-dead-i18n.py` 维持既有 CI 硬门禁，命中死词条时仅报错并输出清单交人工审阅、不做自动删除，防误删动态或跨版本兼容键）；
+- 不迁移 iOS `.xcstrings`，不在本里程碑翻译官网 FAQ / 隐私页，不修改 `.github/core-paths.txt`，也不在本方案中纳入 `tools/make-update-manifest.mjs` 更新链核心改动（留待 P4 实施前单独过更新链核心预审）。
 
 ## 验收不变量（`INV-1`..`INV-8`）与反证
 
@@ -158,4 +158,4 @@ P-Pass 四端（iOS / Android / macOS / Windows）与工具链当前在语种覆
 | P1B | [#2468](https://github.com/hawkeye-xb/P-Pass/issues/2468) | 泛化全语种 CI 门禁、`check-i18n-split.py` 接入 CI、`reviewedSource` 防陈旧、`impact.py` 并行路由 | `#2466`、`#2467` |
 | P2 | [#2469](https://github.com/hawkeye-xb/P-Pass/issues/2469) | Android 数据驱动改造、全量 `de`/`ja` 文案、`locales_config.xml` 核心声明、`enableSplit = false`、清理 12 条复数与 3 处日期债 | `#2466`、`#2467`、`#2468` |
 | P3 | [#2470](https://github.com/hawkeye-xb/P-Pass/issues/2470) | Desktop 数据驱动与 `Intl.*`、多进程偏好同步、全量 `de`/`ja` 文案、NSIS `tauri.conf.json` 核心声明与 `920×600` 最小窗口验收 | `#2466`、`#2467`、`#2468` |
-| P4 | [#2471](https://github.com/hawkeye-xb/P-Pass/issues/2471) | iOS 数据驱动收口、应用内更新说明可扩展多语、四语商店截图入口统一与四端实包终验 | `#2466`–`#2470` |
+| P4 | [#2471](https://github.com/hawkeye-xb/P-Pass/issues/2471) | iOS 数据驱动收口、应用内更新说明可扩展多语（`tools/make-update-manifest.mjs` 实施前另走更新链核心预审）、四语商店截图入口统一与四端实包终验 | `#2466`–`#2470` |
