@@ -63,6 +63,8 @@ public struct PickedBatchSummary: Codable, Equatable, Sendable {
     }
 
     public var settled: Int { delivered + alreadyThere + failed }
+    /// 持久确认成功数（仅 delivered + alreadyThere，绝不含 failed）。
+    public var confirmedCount: Int { delivered + alreadyThere }
     public var open: Int { max(0, total - settled) }
     /// 「没传完」：被杀后提示里的张数 = 没送达的（含已记失败的）。
     public var notReached: Int { total - delivered - alreadyThere }

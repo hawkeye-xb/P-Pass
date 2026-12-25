@@ -616,6 +616,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
     private var lastKnownPickedSummaryByBatch: [UInt64: PickedBatchSummary] = [:]
     private var supersededSubmittingCancels: [String: String] = [:]
     private var onWindowOpened: (@Sendable () -> Void)?
+    private var onStateChange: (@Sendable () -> Void)?
 
     public convenience init(
         logger: CoreLogger,
@@ -800,6 +801,48 @@ public final class ContinuedBackupController: @unchecked Sendable {
         lock.lock()
         onWindowOpened = handler
         lock.unlock()
+    }
+
+    /// 持续后台请求/会话状态变更通知（供 UI 及时同步「后台继续」轻条的已生效/未持有态）。
+    public func setOnStateChange(_ handler: @escaping @Sendable () -> Void) {
+        lock.lock()
+        onStateChange = handler
+        lock.unlock()
+    }
+
+    /// 当前运行环境是否支持 iOS 26+ `BGContinuedProcessingTask`。
+    public var supportsContinuedProcessing: Bool {
+        isSupported()
+    }
+
+    /// 当前轮次是否已持有系统接受的持续后台任务配额（含已提交等待启动、正在打开窗口与已活跃会话）。
+    public func hasAcceptedQuota(forCycleGeneration cycleGeneration: UInt64?) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        func matches(_ sessionGeneration: UInt64?) -> Bool {
+            guard let requested = cycleGeneration, requested > 0,
+                  let owned = sessionGeneration, owned > 0 else {
+                return true
+            }
+            return owned == requested
+        }
+        if let activeSession = active, !activeSession.completion.isClosed, matches(activeSession.cycleGeneration) {
+            return true
+        }
+        if launching.values.contains(where: { !$0.completion.isClosed && matches($0.cycleGeneration) }) {
+            return true
+        }
+        if let p = pending, case .submitted = p.state, matches(p.cycleGeneration) {
+            return true
+        }
+        return false
+    }
+
+    private func notifyStateChange() {
+        lock.lock()
+        let handler = onStateChange
+        lock.unlock()
+        handler?()
     }
 
     private func isCycleAdmissibleLocked(
@@ -1034,7 +1077,28 @@ public final class ContinuedBackupController: @unchecked Sendable {
             lock.unlock()
             return false
         }
+        let engineCycle = t.engine.cycleSnapshot
+        if engineCycle.settledGeneration > settledCycleGeneration {
+            settledCycleGeneration = engineCycle.settledGeneration
+        }
+        guard isCycleAdmissibleLocked(requestedGeneration: cycleGeneration, engineCycle: engineCycle) else {
+            lock.unlock()
+            logger.log("continued task: rejected orphan submission (requestedGen=\(cycleGeneration.map(String.init) ?? "none") engineGen=\(engineCycle.generation) settled=\(engineCycle.settledGeneration) active=\(engineCycle.isActive))")
+            return false
+        }
         if let activeSession = active {
+            let activeBatch = activeSession.trackedPickedBatchGeneration
+            let incomingBatch = boundPickedBatchGen ?? initialTrackedPickedGen
+            let batchConflict =
+                (activeBatch != nil && incomingBatch != nil && activeBatch != incomingBatch)
+                || (activeBatch != nil && origin == .foregroundPicked && boundPickedBatchGen != activeBatch)
+            if batchConflict {
+                let activeBatchDesc = activeBatch.map(String.init) ?? "none"
+                let requestedBatchDesc = incomingBatch.map(String.init) ?? "none"
+                lock.unlock()
+                logger.log("continued task: rejected cross-batch rebind onto active session (activeBatch=\(activeBatchDesc) requestedBatch=\(requestedBatchDesc))")
+                return false
+            }
             if effectiveWorkScope == .includesAuto {
                 activeSession.tracker.upgradeToIncludesAuto()
             }
@@ -1043,17 +1107,8 @@ public final class ContinuedBackupController: @unchecked Sendable {
                     activeSession.trackedPickedBatchGeneration = boundPickedBatchGen
                     activeSession.baselinePickedFailed = initialBaselinePickedFailed
                     retainTrackedBatchLocked(identifier: activeSession.identifier, batchGeneration: boundPickedBatchGen)
-                    lock.unlock()
-                    return true
                 } else if activeSession.trackedPickedBatchGeneration == boundPickedBatchGen {
                     activeSession.baselinePickedFailed = min(activeSession.baselinePickedFailed, initialBaselinePickedFailed)
-                    lock.unlock()
-                    return true
-                } else {
-                    let activeBatchDesc = activeSession.trackedPickedBatchGeneration.map(String.init) ?? "none"
-                    lock.unlock()
-                    logger.log("continued task: rejected cross-batch rebind onto active session (activeBatch=\(activeBatchDesc) requestedBatch=\(boundPickedBatchGen))")
-                    return false
                 }
             }
             lock.unlock()
@@ -1068,14 +1123,16 @@ public final class ContinuedBackupController: @unchecked Sendable {
             lock.unlock()
             return true
         }
-        let engineCycle = t.engine.cycleSnapshot
-        if engineCycle.settledGeneration > settledCycleGeneration {
-            settledCycleGeneration = engineCycle.settledGeneration
-        }
-        guard isCycleAdmissibleLocked(requestedGeneration: cycleGeneration, engineCycle: engineCycle) else {
+        if boundPickedBatchGen == nil,
+           let compatibleLaunching = launching.values.first(where: {
+               !$0.completion.isClosed
+                   && ($0.trackedPickedBatchGeneration == nil || $0.trackedPickedBatchGeneration == initialTrackedPickedGen)
+           }) {
+            if effectiveWorkScope == .includesAuto {
+                compatibleLaunching.tracker.upgradeToIncludesAuto()
+            }
             lock.unlock()
-            logger.log("continued task: rejected orphan submission (requestedGen=\(cycleGeneration.map(String.init) ?? "none") engineGen=\(engineCycle.generation) settled=\(engineCycle.settledGeneration) active=\(engineCycle.isActive))")
-            return false
+            return true
         }
         if var existing = pending {
             let existingValid = isCycleAdmissibleLocked(requestedGeneration: existing.cycleGeneration, engineCycle: engineCycle)
@@ -1287,16 +1344,19 @@ public final class ContinuedBackupController: @unchecked Sendable {
         switch postAction {
         case .active:
             logger.log("continued task: submitted (\(identifier))")
+            notifyStateChange()
             return true
         case .cancelNow(let reason):
             cancelIdentifier(identifier)
             onReleaseSubmitted(identifier)
             logger.log("continued task: post-submit cancelled (\(identifier) reason=\(reason))")
+            notifyStateChange()
             return false
         case .alreadyHandled(let launchedNormally):
             if launchedNormally {
                 logger.log("continued task: submitted and launched (\(identifier))")
             }
+            notifyStateChange()
             return launchedNormally
         }
     }
@@ -1513,6 +1573,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cancelIdentifier(id)
             onReleaseSubmitted(id)
             logger.log("continued task: cancelled pending (\(id) reason=\(cancelReason))")
+            notifyStateChange()
         } else if let id = deferredIdToLog {
             logger.log("continued task: deferred cancel until submit returns (\(id) reason=\(cancelReason))")
         }
@@ -1559,6 +1620,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cancelIdentifier(id)
             onReleaseSubmitted(id)
             logger.log("continued task: cancelled pending (\(id) reason=\(reason))")
+            notifyStateChange()
         } else {
             logger.log("continued task: deferred cancel until submit returns (\(p.identifier) reason=\(reason))")
         }
@@ -1604,6 +1666,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cancelIdentifier(id)
             onReleaseSubmitted(id)
             logger.log("continued task: cancelled pending on entitlement read-only (\(id))")
+            notifyStateChange()
         } else if let id = deferredId {
             logger.log("continued task: deferred entitlement read-only cancel until submit returns (\(id))")
         }
@@ -1655,6 +1718,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cancelIdentifier(id)
             onReleaseSubmitted(id)
             logger.log("continued task: cancelled pending on user pause (\(id))")
+            notifyStateChange()
         } else if let id = deferredId {
             logger.log("continued task: deferred user pause cancel until submit returns (\(id))")
         }
@@ -1703,6 +1767,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
             cancelIdentifier(id)
             onReleaseSubmitted(id)
             logger.log("continued task: cancelled pending (\(id))")
+            notifyStateChange()
         }
         if let activeSession {
             activeSession.completion.complete(success: false, allowWhenExpired: true)
@@ -1783,6 +1848,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
         releaseTrackedBatchLocked(identifier: identifier)
         lock.unlock()
         onReleaseSubmitted(identifier)
+        notifyStateChange()
     }
 
     private func handleLaunch(_ handle: any ContinuedProcessingTaskHandle) {
@@ -2058,6 +2124,7 @@ public final class ContinuedBackupController: @unchecked Sendable {
 
         if !completion.isClosed {
             notifyOpened?()
+            notifyStateChange()
         }
         logger.log("continued task: launched (\(handle.identifier))")
 

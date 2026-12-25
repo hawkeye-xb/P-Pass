@@ -456,11 +456,6 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 lastBytes = sent
                 onProgress(sent)
             }
-            // 本地传输完成时补报一次满进度（避免等回执期间停在 99%）。
-            if case .completed = local, fetch.sizeBytes > 0, lastBytes < fetch.sizeBytes {
-                lastBytes = fetch.sizeBytes
-                onProgress(fetch.sizeBytes)
-            }
             let elapsed = clock() - startedAt
             switch flowWaitStep(pushed: pushed, local: local, idleStallThresholdMs: timings.idleStallThresholdMs, byteStallThresholdMs: timings.byteStallThresholdMs, attemptElapsedMs: elapsed) {
             case let .resolved(outcome):

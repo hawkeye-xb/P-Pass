@@ -174,10 +174,10 @@ final class AppBundleTests: XCTestCase {
     func testContinuedBackupSubmitBoundaryVerifiesLiveMainThreadActiveState() async {
         struct StubPickedPayload: PickedPayload {}
 
-        // 1. 实时前台激活真值表
+        // 1. 实时前台激活真值表（#2477：空 sceneStates 必须返回 false）
         let truthCases: [(UIApplication.State, [UIScene.ActivationState], Bool)] = [
             (.active, [.foregroundActive], true),
-            (.active, [], true),
+            (.active, [], false),
             (.inactive, [.foregroundInactive], false),
             (.inactive, [.foregroundActive], false),
             (.active, [.foregroundInactive], false),

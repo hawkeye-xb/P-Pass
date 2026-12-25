@@ -18,6 +18,8 @@ final class LiveBackend: @unchecked Sendable {
     let window = ExecutionWindow()
     let scheduler: PlannedWakeScheduler
     let continuedBackup: ContinuedBackupController
+    let idleTimerCoordinator: IdleTimerCoordinator
+    let continuedCycleTracker = ContinuedBackupCycleTracker()
     let engine: FlowEngine
     let catchup: ForegroundCatchup
     let provider: NativeProvider
@@ -361,6 +363,10 @@ final class LiveBackend: @unchecked Sendable {
             logger: logger,
             formatCopy: Self.formatContinuedBackupCopy
         )
+        idleTimerCoordinator = IdleTimerCoordinator(
+            policy: .activeTransferExceptLowPower,
+            logger: logger
+        )
 
         let plane = self.plane
         let pairingId: @Sendable () -> String? = {
@@ -436,6 +442,8 @@ final class LiveBackend: @unchecked Sendable {
         compositeMedia = assembled.media
         compositeImporter = assembled.importer
         let continuedBackup = self.continuedBackup
+        let idleTimer = self.idleTimerCoordinator
+        let cycleTracker = self.continuedCycleTracker
         let viewBox = self.latestViewBox
         let pickedStore = self.picked
         let controlStore = self.control
@@ -522,8 +530,20 @@ final class LiveBackend: @unchecked Sendable {
             },
             onPairingIdAdvertised: FlowWiring.pairingIdAdvertised(loss: pairingLoss, currentPairingId: pairingId),
             onView: { view in
+                let seq = cycleTracker.nextViewSequence()
+                let cycleGen = engineBox.engine?.cycleSnapshot.generation ?? 0
+                let isExplicit = cycleGen > 0 && cycleTracker.isExplicit(cycleGeneration: cycleGen)
+                let hasOpenPicked = pickedStore.hasOpen()
                 viewBox.set(view)
                 continuedBackup.updateProgress(view: view, picked: pickedStore.summary())
+                Task { @MainActor in
+                    idleTimer.updateEngine(
+                        view: view,
+                        hasOpenPicked: hasOpenPicked,
+                        initiatedByExplicitUserAction: isExplicit,
+                        sequence: seq
+                    )
+                }
                 Task { await model.engineChanged(view) }
             },
             picked: picked,
@@ -642,6 +662,9 @@ final class LiveBackend: @unchecked Sendable {
         pairingLoss.setOnLost { [weak self] id in
             guard let self else { return }
             Task { await self.rejectedCleanup.handle(rejectedPairingId: id) }
+        }
+        continuedBackup.setOnStateChange { [weak self] in
+            Task { [weak self] in await self?.refreshEngineState() }
         }
         entitlementStore.onStateEvaluated = { [weak self] newState, storeKitVerified in
             guard let self else { return }
@@ -826,7 +849,7 @@ final class LiveBackend: @unchecked Sendable {
         refreshFolderSources()
     }
 
-    /// 重新授权后必须用 `.manual` 唤醒引擎（SourceUnavailable 等待中桌面心跳不会自醒）。
+    /// 重新授权后由显式用户动作入口唤醒引擎并顺手挂持续后台任务（SourceUnavailable 等待中桌面心跳不会自醒）。
     func reauthorizeFolderSource(id: String, at url: URL) throws {
         let opened = url.startAccessingSecurityScopedResource()
         defer { if opened { url.stopAccessingSecurityScopedResource() } }
@@ -834,7 +857,6 @@ final class LiveBackend: @unchecked Sendable {
         try folders.reauthorize(id: id, at: url, displayName: resolvedName)
         logger.log("folder \(id): reauthorized via settings")
         refreshFolderSources()
-        Task { _ = await engine.trigger(.manual) }
     }
 
     /// 移除注册表记录并唤醒一轮以结案（SourceUnavailable 等待不自醒，必须触发一次对账）。
@@ -1006,6 +1028,7 @@ final class LiveBackend: @unchecked Sendable {
     func disconnect() async {
         await livePhotoBackfill.cancelForUserStop()
         continuedBackup.cancelAll()
+        continuedCycleTracker.resetForDisconnect()
         await engine.stopForDisconnect()
         picked.clearAll()
 
@@ -1054,9 +1077,18 @@ final class LiveBackend: @unchecked Sendable {
     static func formatContinuedBackupCopy(_ display: ContinuedBackupDisplay) -> (title: String, subtitle: String) {
         switch display.phase {
         case .inProgress:
+            let subtitleKey: String
+            switch display.substage {
+            case .preparing:
+                subtitleKey = "continued_backup_preparing_subtitle"
+            case .sending:
+                subtitleKey = "continued_backup_subtitle"
+            case .verifyingOnDesktop:
+                subtitleKey = "continued_backup_verifying_subtitle"
+            }
             return (
                 title: L.s("continued_backup_title"),
-                subtitle: L.f("continued_backup_subtitle", display.currentItemIndex, display.totalItems, display.percent)
+                subtitle: L.f(subtitleKey, display.currentItemIndex, display.totalItems, display.percent)
             )
         case .completed:
             return (
@@ -1081,15 +1113,14 @@ final class LiveBackend: @unchecked Sendable {
         }
     }
 
-    /// 在主线程实时读取系统当前前台激活状态：`.active` 且前台场景处于 `.foregroundActive` 才视为真正处于活跃前台；
-    /// `.inactive` 与 `.background` 一律拒绝（不依赖忽略 `.inactive` 的缓存标志位 `window.isAppActive`）。
+    /// 在主线程实时读取系统当前前台激活状态：`.active` 且 `connectedScenes` 含 `.foregroundActive` 才视为真正处于活跃前台；
+    /// 空场景集合、`.inactive` 与 `.background` 一律拒绝（不依赖忽略 `.inactive` 的缓存标志位 `window.isAppActive`）。
     @MainActor
     static func isSystemForegroundActive(
         applicationState: UIApplication.State = UIApplication.shared.applicationState,
         sceneStates: [UIScene.ActivationState] = UIApplication.shared.connectedScenes.map(\.activationState)
     ) -> Bool {
         guard applicationState == .active else { return false }
-        if sceneStates.isEmpty { return true }
         return sceneStates.contains(.foregroundActive)
     }
 
@@ -1182,7 +1213,7 @@ final class LiveBackend: @unchecked Sendable {
         let picked = picked
         let autoRule = autoRule
         let continuedBackup = continuedBackup
-        return await Self.requestContinuedBackupAtMainBoundary(
+        let accepted = await Self.requestContinuedBackupAtMainBoundary(
             origin: origin,
             canWrite: { entitlementBox.canWriteAndCleanup },
             isPaired: paired,
@@ -1204,6 +1235,133 @@ final class LiveBackend: @unchecked Sendable {
                     workScope: workScope
                 )
             }
+        )
+        let targetCycleGen = cycleGeneration ?? engine.cycleSnapshot.generation
+        if targetCycleGen > 0 {
+            if accepted {
+                continuedCycleTracker.clearRefused(cycleGeneration: targetCycleGen)
+            } else if continuedBackup.supportsContinuedProcessing,
+                      paired,
+                      entitlementAccess.canWriteAndCleanup,
+                      engine.cycleSnapshot.isActive,
+                      await MainActor.run(body: { Self.isSystemForegroundActive() }) {
+                continuedCycleTracker.markRefused(cycleGeneration: targetCycleGen)
+            }
+        }
+        return accepted
+    }
+
+    /// 显式用户动作触发传输并顺手提交 `BGContinuedProcessingTask`（纯策略静态接缝，供生产与单测共用）。
+    @discardableResult
+    static func triggerExplicitUserBackupFlow(
+        canWrite: Bool,
+        hasRunnableWorkPath: Bool,
+        triggerFallbackWithoutSubmit: () async -> Void,
+        triggerCapturingCycle: () async -> UInt64?,
+        markExplicitCycle: (UInt64) -> Void,
+        requestContinued: (UInt64) async -> Bool
+    ) async -> Bool {
+        guard canWrite else { return false }
+        guard hasRunnableWorkPath else {
+            await triggerFallbackWithoutSubmit()
+            return false
+        }
+        guard let cycleGeneration = await triggerCapturingCycle() else {
+            return false
+        }
+        markExplicitCycle(cycleGeneration)
+        return await requestContinued(cycleGeneration)
+    }
+
+    /// 显式前台用户动作统一开传入口：仅在确实具备可运行传输路径且引擎成功捕获轮次时顺手提交 `BGContinuedProcessingTask`（0 待传由引擎退 `.idle` 自动静默撤单）。
+    @discardableResult
+    func triggerExplicitUserBackup(reason: TriggerReason) async -> Bool {
+        let pickedReceipt = LiveEngineAdapter.openPickedReceipt(from: picked.currentState())
+        let hasWorkPath = (autoRule.stored() ?? false) || picked.hasOpen()
+        let accepted = await Self.triggerExplicitUserBackupFlow(
+            canWrite: entitlementAccess.canWriteAndCleanup,
+            hasRunnableWorkPath: hasWorkPath,
+            triggerFallbackWithoutSubmit: { [engine] in _ = await engine.trigger(reason) },
+            triggerCapturingCycle: { [engine] in await engine.triggerCapturingCycle(reason) },
+            markExplicitCycle: { [continuedCycleTracker] gen in continuedCycleTracker.markExplicit(cycleGeneration: gen) },
+            requestContinued: { [self] cycleGeneration in
+                await self.requestContinuedBackup(
+                    origin: .foregroundUserAction,
+                    cycleGeneration: cycleGeneration,
+                    pickedBatchGeneration: pickedReceipt?.batchGeneration,
+                    pickedBatchReceipt: pickedReceipt
+                )
+            }
+        )
+        let seq = continuedCycleTracker.nextViewSequence()
+        let view = latestViewBox.get()
+        let hasOpenPicked = picked.hasOpen()
+        let cycleGen = engine.cycleSnapshot.generation
+        let isExplicit = cycleGen > 0 && continuedCycleTracker.isExplicit(cycleGeneration: cycleGen)
+        await MainActor.run {
+            self.idleTimerCoordinator.updateEngine(
+                view: view,
+                hasOpenPicked: hasOpenPicked,
+                initiatedByExplicitUserAction: isExplicit,
+                sequence: seq
+            )
+        }
+        return accepted
+    }
+
+    /// 首页「后台继续」轻条点击入口：复用同一 `requestContinuedBackup(origin: .foregroundUserAction, ...)` 为当前活跃轮次申请持续后台任务。
+    @discardableResult
+    func requestContinuedBackupForCurrentRound() async -> Bool {
+        guard entitlementAccess.canWriteAndCleanup else { return false }
+        let snap = engine.cycleSnapshot
+        guard snap.isActive, snap.generation > 0 else { return false }
+        let cycleGeneration = snap.generation
+        let pickedReceipt = LiveEngineAdapter.openPickedReceipt(from: picked.currentState())
+        continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
+        let accepted = await requestContinuedBackup(
+            origin: .foregroundUserAction,
+            cycleGeneration: cycleGeneration,
+            pickedBatchGeneration: pickedReceipt?.batchGeneration,
+            pickedBatchReceipt: pickedReceipt
+        )
+        await refreshEngineState()
+        return accepted
+    }
+
+    /// 计算首页主卡片 `HeroCard` 进度行下方的非阻断持续后台轻条态。
+    func currentContinuedBackupBanner(now: Date = Date()) -> ContinuedBackupBannerState {
+        let view = latestViewBox.get()
+        let snap = engine.cycleSnapshot
+        let cycleGen = snap.generation
+        let pickedSummary = picked.summary()
+        let hasOpenPicked = picked.hasOpen()
+        let paired = pairingStore.load().map { !$0.lost && !$0.pairingId.isEmpty } ?? false
+        let hasWork = IdleTimerInput.hasActiveTransferWork(view: view, hasOpenPicked: hasOpenPicked)
+        let eta = continuedCycleTracker.updateRate(
+            cycleGeneration: cycleGen,
+            view: view,
+            pickedOpen: pickedSummary?.open ?? 0,
+            now: now
+        )
+        let isExplicit = cycleGen > 0 && continuedCycleTracker.isExplicit(cycleGeneration: cycleGen)
+        let hasQuota = continuedBackup.hasAcceptedQuota(forCycleGeneration: cycleGen > 0 ? cycleGen : nil)
+        let refused = cycleGen > 0 && continuedCycleTracker.isRefused(cycleGeneration: cycleGen)
+        let remaining = max(0, view.pending) + max(0, pickedSummary?.open ?? 0)
+        let currentFileBytes = max(0, view.current?.totalBytes ?? 0)
+        return ContinuedBackupBannerProjection.evaluate(
+            ContinuedBackupBannerInput(
+                isSupportedOS: continuedBackup.supportsContinuedProcessing,
+                isPaired: paired,
+                canWrite: entitlementAccess.canWriteAndCleanup,
+                engineState: view.state,
+                hasActiveTransferWork: hasWork,
+                initiatedByExplicitUserAction: isExplicit,
+                hasContinuedTaskQuota: hasQuota,
+                systemRefusedThisRound: refused,
+                remainingItems: remaining,
+                currentFileBytes: currentFileBytes,
+                estimatedRemainingSeconds: eta
+            )
         )
     }
 
@@ -1300,6 +1458,19 @@ final class LiveBackend: @unchecked Sendable {
 
     func refreshEngineState() async {
         await factsCoordinator.refreshEngineState()
+        let seq = continuedCycleTracker.nextViewSequence()
+        let view = latestViewBox.get()
+        let hasOpenPicked = picked.hasOpen()
+        let cycleGen = engine.cycleSnapshot.generation
+        let isExplicit = cycleGen > 0 && continuedCycleTracker.isExplicit(cycleGeneration: cycleGen)
+        await MainActor.run {
+            self.idleTimerCoordinator.updateEngine(
+                view: view,
+                hasOpenPicked: hasOpenPicked,
+                initiatedByExplicitUserAction: isExplicit,
+                sequence: seq
+            )
+        }
     }
 
     func refreshMediaFacts() async {
@@ -1425,6 +1596,90 @@ final class EngineViewBox: @unchecked Sendable {
     func set(_ view: EngineView) { lock.lock(); stored = view; lock.unlock() }
 }
 
+/// 跟踪各传输轮次的显式触发标记、系统拒授记录、实测速率估算与防熄屏单调视图序号。
+final class ContinuedBackupCycleTracker: @unchecked Sendable {
+    private static let maxTrackedGenerations = 16
+    private let lock = NSLock()
+    private var explicitGenerations: Set<UInt64> = []
+    private var explicitOrder: [UInt64] = []
+    private var refusedGenerations: Set<UInt64> = []
+    private var refusedOrder: [UInt64] = []
+    private var rateTracker = RoundTransferRateTracker()
+    private var viewSequence: UInt64 = 0
+
+    func nextViewSequence() -> UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        viewSequence &+= 1
+        if viewSequence == 0 { viewSequence = 1 }
+        return viewSequence
+    }
+
+    func markExplicit(cycleGeneration: UInt64) {
+        guard cycleGeneration > 0 else { return }
+        lock.lock()
+        if explicitGenerations.insert(cycleGeneration).inserted {
+            explicitOrder.append(cycleGeneration)
+            while explicitOrder.count > Self.maxTrackedGenerations {
+                let evicted = explicitOrder.removeFirst()
+                explicitGenerations.remove(evicted)
+            }
+        }
+        lock.unlock()
+    }
+
+    func isExplicit(cycleGeneration: UInt64) -> Bool {
+        guard cycleGeneration > 0 else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return explicitGenerations.contains(cycleGeneration)
+    }
+
+    func markRefused(cycleGeneration: UInt64) {
+        guard cycleGeneration > 0 else { return }
+        lock.lock()
+        if refusedGenerations.insert(cycleGeneration).inserted {
+            refusedOrder.append(cycleGeneration)
+            while refusedOrder.count > Self.maxTrackedGenerations {
+                let evicted = refusedOrder.removeFirst()
+                refusedGenerations.remove(evicted)
+            }
+        }
+        lock.unlock()
+    }
+
+    func clearRefused(cycleGeneration: UInt64) {
+        guard cycleGeneration > 0 else { return }
+        lock.lock()
+        refusedGenerations.remove(cycleGeneration)
+        refusedOrder.removeAll { $0 == cycleGeneration }
+        lock.unlock()
+    }
+
+    func isRefused(cycleGeneration: UInt64) -> Bool {
+        guard cycleGeneration > 0 else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return refusedGenerations.contains(cycleGeneration)
+    }
+
+    func updateRate(cycleGeneration: UInt64, view: EngineView, pickedOpen: Int, now: Date) -> TimeInterval? {
+        lock.lock()
+        defer { lock.unlock() }
+        return rateTracker.update(cycleGeneration: cycleGeneration, view: view, pickedOpen: pickedOpen, now: now)
+    }
+
+    func resetForDisconnect() {
+        lock.lock()
+        explicitGenerations.removeAll()
+        explicitOrder.removeAll()
+        refusedGenerations.removeAll()
+        refusedOrder.removeAll()
+        rateTracker.reset()
+        lock.unlock()
+    }
+}
+
 /// 控制面传输：一轮调用遇配对电脑 401/410 关闭转成 `DesktopRejected`；流与取原图由共享关闭监听处理。
 struct CurrentPeerTransport: CtrlTransport {
     let plane: PeerCallPlane
@@ -1522,6 +1777,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             guard backend.entitlementAccess.canWriteAndCleanup else { return }
             let pickedReceipt = Self.openPickedReceipt(from: backend.picked.currentState())
             if let cycleGeneration = await backend.engine.resumeCapturingCycle() {
+                backend.continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
                 await backend.requestContinuedBackup(
                     origin: .foregroundUserAction,
                     cycleGeneration: cycleGeneration,
@@ -1660,7 +1916,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             await backend.livePhotoBackfill.handleConditionsChanged()
             let triggeredPrimary: Bool
             if !on, await backend.engine.view.waitReason == .wifi {
-                _ = await backend.engine.trigger(.manual)
+                _ = await backend.triggerExplicitUserBackup(reason: .manual)
                 triggeredPrimary = true
             } else {
                 triggeredPrimary = false
@@ -1673,11 +1929,24 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
 
     func wake() async {
+        await wakeForUserAction()
+    }
+
+    func wakeForUserAction() async {
         guard backend.entitlementAccess.canWriteAndCleanup else { return }
-        _ = await backend.engine.trigger(.scopeAdded)
+        _ = await backend.triggerExplicitUserBackup(reason: .scopeAdded)
         backend.invalidateMediaCaches()
         await backend.refreshMediaFacts()
         _ = await backend.livePhotoBackfill.runIfAllowed(isForeground: backend.window.isAppActive)
+    }
+
+    func continuedBackupBanner() -> ContinuedBackupBannerState {
+        backend.currentContinuedBackupBanner()
+    }
+
+    @discardableResult
+    func requestContinuedBackupForCurrentRound() async -> Bool {
+        await backend.requestContinuedBackupForCurrentRound()
     }
 
     func autoRule() -> Bool { backend.autoRule.stored() ?? false }
@@ -1699,6 +1968,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         guard receipt.added > 0 else { return 0 }
         let n = backend.picked.summary(forBatchGeneration: receipt.batchGeneration)?.total ?? receipt.total
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
+            backend.continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
             await backend.requestContinuedBackup(
                 origin: .foregroundPicked,
                 cycleGeneration: cycleGeneration,
@@ -1717,6 +1987,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         let receipt = backend.picked.addBatchCapturingReceipt(items)
         guard receipt.added > 0 else { return 0 }
         if let cycleGeneration = await backend.engine.triggerCapturingCycle(.pickedAdded) {
+            backend.continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
             await backend.requestContinuedBackup(
                 origin: .foregroundPicked,
                 cycleGeneration: cycleGeneration,
@@ -1728,7 +1999,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
         return receipt.added
     }
 
-    private static func openPickedReceipt(from state: PickedQueueState) -> PickedBatchReceipt? {
+    static func openPickedReceipt(from state: PickedQueueState) -> PickedBatchReceipt? {
         guard state.hasOpen else { return nil }
         let batchSummary = state.summary(forBatchGeneration: state.batchGeneration) ?? state.summary
         return PickedBatchReceipt(
@@ -1745,6 +2016,7 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
             let pickedReceipt = Self.openPickedReceipt(from: backend.picked.currentState())
             let result = try await backend.engine.retryFailedCapturingCycle()
             if result.retried > 0, let cycleGeneration = result.cycleGeneration {
+                backend.continuedCycleTracker.markExplicit(cycleGeneration: cycleGeneration)
                 await backend.requestContinuedBackup(
                     origin: .foregroundUserAction,
                     cycleGeneration: cycleGeneration,
@@ -1766,7 +2038,10 @@ final class LiveEngineAdapter: BackupEngine, @unchecked Sendable {
     }
     func reauthorizeFolderSource(id: String, at url: URL) async throws {
         guard backend.entitlementAccess.canWriteAndCleanup else { throw EntitlementGateError.readOnlyBlocked }
-        try await command("reauthorizeFolderSource", refreshMedia: true) { try backend.reauthorizeFolderSource(id: id, at: url) }
+        try await command("reauthorizeFolderSource", refreshMedia: true) {
+            try backend.reauthorizeFolderSource(id: id, at: url)
+            _ = await backend.triggerExplicitUserBackup(reason: .manual)
+        }
     }
     func removeFolderSource(id: String) throws {
         try backend.removeFolderSource(id: id)

@@ -224,7 +224,8 @@ public enum BackgroundRun {
     /// 短任务跑法：开短任务窗口并触发增量发现（不做全量对账以控制 20 秒预算），到达预算或引擎空闲即先退出并返回 true。
     public static func runShort(
         engine: FlowEngine, window: ExecutionWindow, logger: CoreLogger = NoopLogger(),
-        budget: TimeInterval = 20, reason: TriggerReason = .mediaChange
+        budget: TimeInterval = 20, reason: TriggerReason = .mediaChange,
+        waitBudget: (@Sendable (TimeInterval) async throws -> Void)? = nil
     ) async -> Bool {
         let started = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
@@ -233,7 +234,13 @@ public enum BackgroundRun {
         let budgetReached = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             let once = ResumeOnce(cont)
             let timer = Task {
-                do { try await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000)) } catch { return }
+                do {
+                    if let waitBudget {
+                        try await waitBudget(budget)
+                    } else {
+                        try await Task.sleep(nanoseconds: UInt64(budget * 1_000_000_000))
+                    }
+                } catch { return }
                 logger.log("short task: budget reached; finishing")
                 await expireShort(engine: engine, window: window)
                 once.resume(true)

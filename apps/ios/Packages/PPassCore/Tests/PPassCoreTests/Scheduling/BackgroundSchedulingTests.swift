@@ -299,7 +299,7 @@ final class BackgroundSchedulingTests: XCTestCase {
         let gap = tracker.update(snapshot: ContinuedBackupSnapshot(completedItems: 0, totalItems: 1), now: t)
         XCTAssertEqual(gap.completedUnitCount, 300)
 
-        // 阶段 2：QUIC 分片发送 0 -> 25% -> 50% -> 90% -> 100%（应在 300...999 持续递增）
+        // 阶段 2：QUIC 分片发送 0 -> 25% -> 50% -> 90% -> 100%（应在 300...920 持续递增，封顶 920 等待电脑回执）
         var sendUnits: [Int64] = []
         var titleUpdates = 0
         for ratio in [0.0, 0.25, 0.5, 0.9, 1.0] {
@@ -317,7 +317,7 @@ final class BackgroundSchedulingTests: XCTestCase {
             if u.shouldUpdateTitle { titleUpdates += 1 }
             t = t.addingTimeInterval(0.3) // 小于 1.0s，验证节流生效
         }
-        XCTAssertEqual(sendUnits, [300, 475, 650, 930, 999], "QUIC 发送阶段应在 300...999 单调递增防 stalled")
+        XCTAssertEqual(sendUnits, [300, 455, 610, 858, 920], "QUIC 发送阶段应在 300...920 单调递增并封顶 920")
         XCTAssertLessThan(titleUpdates, sendUnits.count, "短于节流窗口的连续百分比变化必须节流 updateTitle")
 
         let done = tracker.completeAll()
@@ -337,8 +337,8 @@ final class BackgroundSchedulingTests: XCTestCase {
             now: t0
         )
         XCTAssertEqual(u1.totalUnitCount, 2_000)
-        XCTAssertEqual(u1.completedUnitCount, 500)
-        XCTAssertEqual(u1.display, ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 25))
+        XCTAssertEqual(u1.completedUnitCount, 460)
+        XCTAssertEqual(u1.display, ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 2, percent: 23))
         XCTAssertTrue(u1.shouldUpdateTitle)
 
         // 0.1s 后切到第 2 项：即便在节流间隔内，项序号变了也立即允许更新标题。
@@ -350,8 +350,8 @@ final class BackgroundSchedulingTests: XCTestCase {
             ),
             now: t0.addingTimeInterval(0.1)
         )
-        XCTAssertEqual(u2.completedUnitCount, 1_250)
-        XCTAssertEqual(u2.display, ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 2, percent: 62))
+        XCTAssertEqual(u2.completedUnitCount, 1_230)
+        XCTAssertEqual(u2.display, ContinuedBackupDisplay(currentItemIndex: 2, totalItems: 2, percent: 61))
         XCTAssertTrue(u2.shouldUpdateTitle, "项序号切换时应立即刷新锁屏副标题")
     }
 
@@ -774,6 +774,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         let submitted = Locked<[(id: String, title: String, subtitle: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
         let cancelledIds = Locked<[String]>([])
         let openedCount = Locked(0)
+        let afterExpireCount = Locked(0)
 
         let controller = ContinuedBackupController(
             logger: rig.logger,
@@ -782,6 +783,7 @@ final class BackgroundTasksBridgeTests: XCTestCase {
                 return true
             },
             cancelIdentifier: { id in cancelledIds.update { $0.append(id) } },
+            onAfterExpireTask: { afterExpireCount.update { $0 += 1 } },
             titleThrottleInterval: 1.0
         )
         controller.setTarget(engine: rig.engine, window: window)
@@ -821,13 +823,13 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         )
         controller.updateProgress(view: sampleView, now: Date(timeIntervalSince1970: 1_800_000_000))
         XCTAssertEqual(handle1.progress.totalUnitCount, 1_000)
-        XCTAssertEqual(handle1.progress.completedUnitCount, 500)
+        XCTAssertEqual(handle1.progress.completedUnitCount, 460)
         XCTAssertTrue(handle1.titles.get().allSatisfy { !$0.0.contains("IMG_ID_CARD") && !$0.1.contains("IMG_ID_CARD") })
 
-        // 4. 触发 expirationHandler：绝不置 paused，且 CompletionOnce 保证 setTaskCompleted 仅调用 1 次
+        // 4. 触发 expirationHandler：绝不置 paused，且 CompletionOnce 保证 setTaskCompleted 仅调用 1 次（事件门闩替代固定 sleep）
         handle1.expiration.get()?()
-        await eventually("expiration completed once") { handle1.completions.get().count == 1 }
-        try await Task.sleep(nanoseconds: 50_000_000)
+        await eventually("expiration task settled") { afterExpireCount.get() == 1 }
+        await rig.engine.awaitIdle()
         XCTAssertEqual(handle1.completions.get(), [false], "CompletionOnce 必须保证到期与 awaitIdle 竞争时只调一次 setTaskCompleted")
         XCTAssertFalse(window.hasContinuedTask)
         XCTAssertFalse(control.paused(), "expirationHandler 严禁调用 engine.pause()")
@@ -1176,12 +1178,12 @@ final class BackgroundTasksBridgeTests: XCTestCase {
                 ),
                 now: Date(timeIntervalSince1970: 1_800_000_000)
             )
-            XCTAssertEqual(handle.progress.completedUnitCount, 500)
+            XCTAssertEqual(handle.progress.completedUnitCount, 460)
             XCTAssertEqual(handle.progress.totalUnitCount, 2_000)
 
             controller.finishForUserPause()
             XCTAssertEqual(handle.completions.get(), [true])
-            XCTAssertEqual(handle.progress.completedUnitCount, 500, "主动暂停不得虚报 100% 进度")
+            XCTAssertEqual(handle.progress.completedUnitCount, 460, "主动暂停不得虚报 100% 进度")
             XCTAssertEqual(handle.titles.get().last?.0, "Backup paused")
             XCTAssertEqual(handle.titles.get().last?.1, "Resume anytime in P-Pass")
             XCTAssertFalse(window.hasContinuedTask)
@@ -5159,6 +5161,89 @@ final class BackgroundTasksBridgeTests: XCTestCase {
         rig.delivery.release()
         await rig.engine.awaitIdle()
     }
+
+    /// TC-CORE-024（R2 阻断回归反证）：同引擎轮次但不同 `pickedBatchGeneration` 到达已活跃会话时，
+    /// 必须先检查轮次准入与批次归属，拒绝跨批绑定且绝不顺手升级旧活跃会话的 `workScope`。
+    func testActiveSessionRejectsCrossBatchWithoutMutatingWorkScopeAndRejectsOrphanCycle() async throws {
+        struct DummyPayload: PickedPayload {}
+
+        let dir = TempDir()
+        let window = ExecutionWindow()
+        let rig = try Rig(directory: dir, lease: window)
+        rig.photo(1, generation: 1)
+        rig.photo(2, generation: 2)
+        await rig.start()
+
+        let submitted = Locked<[(id: String, launch: @Sendable (any ContinuedProcessingTaskHandle) -> Void)]>([])
+        let controller = ContinuedBackupController(
+            logger: rig.logger,
+            submitContinued: { id, _, _, onLaunch in
+                submitted.update { $0.append((id, onLaunch)) }
+                return true
+            }
+        )
+        controller.setTarget(
+            engine: rig.engine,
+            window: window,
+            pickedState: { rig.picked.currentState() },
+            withLockedPickedState: { rig.picked.withLockedState($0) },
+            retainPickedBatch: { rig.picked.retainBatchResult($0) },
+            releasePickedBatch: { rig.picked.releaseBatchResult($0) }
+        )
+
+        rig.delivery.hold.set(true)
+        window.setAppActive(true)
+        let batch1 = rig.picked.addBatchCapturingReceipt([("a.jpg", "image/jpeg", DummyPayload())])
+        let gen1Opt = await rig.engine.triggerCapturingCycle(.pickedAdded)
+        let gen1 = try XCTUnwrap(gen1Opt)
+        await eventually("picked batch 1 in flight") { rig.delivery.requests.get().count == 1 }
+
+        let ctx1 = ContinuedBackupContext(isForeground: true, isPaired: true, phase: .running, pending: 2, processingPicked: true, hasOpenPicked: true)
+        XCTAssertTrue(controller.request(
+            origin: .foregroundPicked,
+            context: ctx1,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 1, percent: 0),
+            cycleGeneration: gen1,
+            pickedBatchGeneration: batch1.batchGeneration,
+            pickedBatchReceipt: batch1,
+            workScope: .pickedOnly
+        ))
+        let req1 = try XCTUnwrap(submitted.get().first)
+        let handle1 = FakeContinuedHandle(identifier: req1.id)
+        req1.launch(handle1)
+        XCTAssertTrue(controller.hasAcceptedQuota(forCycleGeneration: gen1))
+
+        // 1. 伪造过时/孤儿代次请求打向活跃会话：必须因 isCycleAdmissibleLocked 拒绝，且不升级 pickedOnly 的 workScope
+        XCTAssertFalse(controller.request(
+            origin: .foregroundUserAction,
+            context: ctx1,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 3, percent: 0),
+            cycleGeneration: 0,
+            workScope: .includesAuto
+        ), "孤儿代次必须被 isCycleAdmissibleLocked 拒绝，不得跳过校验直接命中 active 分支")
+
+        // 2. 跨批冲突请求（同活跃轮次 gen1，但携带不同手选批次代次）携带 workScope = .includesAuto：
+        // 必须拒绝绑定且绝不把 active 会话从 .pickedOnly 误升级为 .includesAuto（totalUnitCount 必须维持 1_000 而非叠加 2 个自动待办成 3_000）
+        let fakeNewBatch = PickedBatchReceipt(batchGeneration: batch1.batchGeneration + 1, added: 1, total: 1, baselineFailed: 0)
+        XCTAssertFalse(controller.request(
+            origin: .foregroundUserAction,
+            context: ctx1,
+            initialDisplay: ContinuedBackupDisplay(currentItemIndex: 1, totalItems: 3, percent: 0),
+            cycleGeneration: gen1,
+            pickedBatchGeneration: fakeNewBatch.batchGeneration,
+            pickedBatchReceipt: fakeNewBatch,
+            workScope: .includesAuto
+        ))
+        controller.updateProgress(
+            view: EngineView(state: .running, pending: 2, doneThisRound: 0, processingPicked: true),
+            picked: PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 0, interrupted: false),
+            now: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+        XCTAssertEqual(handle1.progress.totalUnitCount, 1_000, "跨批拒绝时绝不得提前把 active 会话 workScope 升级为 includesAuto")
+
+        rig.delivery.release()
+        await eventually("batch 1 session settled") { handle1.completions.get().count == 1 }
+    }
 }
 #endif
 
@@ -5296,7 +5381,7 @@ final class ShortTaskWindowTests: XCTestCase {
     }
 
     /// 短任务跑着、用户打开 App——计时到点只关短任务自己的窗口，前台还开着，这一轮不能被停；
-    /// 之后的照片和视频（此时不再只传照片）继续处理。
+    /// 之后的照片和视频（此时不再只传照片）继续处理（确定性预算门闩，零固定 sleep）。
     func testTheShortBudgetDoesNotStopARoundThatTheForegroundKeepsOpen() async throws {
         let (rig, window) = try makeRig()
         rig.photo(1, generation: 1)
@@ -5304,15 +5389,27 @@ final class ShortTaskWindowTests: XCTestCase {
         rig.photo(3, generation: 3)
         await rig.start()
         rig.delivery.hold.set(true)
-        let run = Task { await BackgroundRun.runShort(engine: rig.engine, window: window, logger: rig.logger, budget: 0.3) }
+        let (budgetStream, budgetContinuation) = AsyncStream.makeStream(of: Void.self)
+        let run = Task {
+            await BackgroundRun.runShort(
+                engine: rig.engine,
+                window: window,
+                logger: rig.logger,
+                budget: 0.3,
+                waitBudget: { _ in
+                    for await _ in budgetStream { break }
+                }
+            )
+        }
         await eventually("first delivery started") { rig.delivery.requests.get().count == 1 }
         window.setAppActive(true)
-        try await Task.sleep(nanoseconds: 600_000_000) // 计时已到点
+        budgetContinuation.yield()
+        budgetContinuation.finish() // 确定性触发预算到期
+        let ok = await run.value // 到点立即返回，不等这一轮
+        XCTAssertTrue(ok)
         XCTAssertTrue(window.hasExecutionTime, "前台窗口仍开着")
         XCTAssertEqual(rig.delivery.cancelled.get().count, 0, "在飞的那张没被取消")
         rig.delivery.release()
-        let ok = await run.value // 到点就返回，不等这一轮
-        XCTAssertTrue(ok)
         await rig.engine.awaitIdle()
         XCTAssertEqual(Set(rig.delivery.deliveredIds), [1, 2, 3])
         let view = await rig.engine.view
@@ -5458,5 +5555,246 @@ final class ShortTaskWindowTests: XCTestCase {
         XCTAssertEqual(rig.delivery.cancelled.get().count, 1)
         let view = await rig.engine.view
         XCTAssertEqual(view.waitReason, .executionBlocked)
+    }
+
+    // MARK: - #2477 确定性核心行为与反证单测（TC-CORE-018 / 020 / 021 / 024 + 方案 1 轻条）
+
+    /// TC-CORE-018（纯归约）：低电量模式在选项 A 与 B 均统一优先退出常亮；任一非活跃/空闲/暂停/等待/空队列退出边立即归约 false。
+    func testIdleTimerReducerPoliciesAndExitEdges() {
+        let activeBase = IdleTimerInput(
+            isSystemForegroundActive: true,
+            engineState: .running,
+            hasActiveTransferWork: true,
+            isLowPowerMode: false,
+            isPluggedIn: false,
+            initiatedByExplicitUserAction: false,
+            policy: .activeTransferExceptLowPower
+        )
+        XCTAssertTrue(IdleTimerReducer.shouldDisableIdleTimer(activeBase), "方案 A 前台活跃传输应防熄屏")
+
+        // 方案 A 每一条退出边均须同次归约为 false
+        var lowPower = activeBase; lowPower.isLowPowerMode = true
+        XCTAssertFalse(IdleTimerReducer.shouldDisableIdleTimer(lowPower), "方案 A 低电量模式必须立即恢复锁屏")
+
+        var inactive = activeBase; inactive.isSystemForegroundActive = false
+        XCTAssertFalse(IdleTimerReducer.shouldDisableIdleTimer(inactive), "非活跃前台必须恢复锁屏")
+
+        for nonRunning in [GlobalState.idle, .paused, .waiting] {
+            var exitState = activeBase; exitState.engineState = nonRunning
+            XCTAssertFalse(IdleTimerReducer.shouldDisableIdleTimer(exitState), "引擎进入 \(nonRunning) 必须恢复锁屏")
+        }
+
+        var emptyQueue = activeBase; emptyQueue.hasActiveTransferWork = false
+        XCTAssertFalse(IdleTimerReducer.shouldDisableIdleTimer(emptyQueue), "空队列扫库不得阻止自动锁屏")
+        XCTAssertFalse(IdleTimerInput.hasActiveTransferWork(view: EngineView(state: .running, pending: 0), hasOpenPicked: false))
+        XCTAssertTrue(IdleTimerInput.hasActiveTransferWork(view: EngineView(state: .running, pending: 1), hasOpenPicked: false))
+        XCTAssertTrue(IdleTimerInput.hasActiveTransferWork(view: EngineView(state: .running, pending: 0), hasOpenPicked: true))
+
+        // 方案 B：电池自动轮次不常亮；插电或显式动作常亮；低电量即使插电+显式动作也统一优先退回 false
+        var policyB = activeBase; policyB.policy = .pluggedInOrExplicitUserTransferOnly
+        XCTAssertFalse(IdleTimerReducer.shouldDisableIdleTimer(policyB))
+        var policyBPlugged = policyB; policyBPlugged.isPluggedIn = true
+        XCTAssertTrue(IdleTimerReducer.shouldDisableIdleTimer(policyBPlugged))
+        var policyBExplicit = policyB; policyBExplicit.initiatedByExplicitUserAction = true
+        XCTAssertTrue(IdleTimerReducer.shouldDisableIdleTimer(policyBExplicit))
+        var policyBLowPower = policyBPlugged; policyBLowPower.initiatedByExplicitUserAction = true; policyBLowPower.isLowPowerMode = true
+        XCTAssertFalse(IdleTimerReducer.shouldDisableIdleTimer(policyBLowPower), "方案 B 插电+显式动作下低电量模式也必须恢复锁屏")
+    }
+
+    /// TC-CORE-020 / INV-2477-3：发送段封顶 920 且桌面卡死 active 不虚涨；最后一条手选失败无回执绝不展示 100% 成功。
+    func testProgressTrackerCapsSendAt920AndNeverShows100PercentOnLastPickedFailure() {
+        let tracker = ContinuedBackupProgressTracker(initialTotalItems: 1, titleThrottleInterval: 0)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 本地准备段封顶 150
+        let prep = tracker.update(
+            snapshot: ContinuedBackupSnapshot(
+                completedItems: 0,
+                totalItems: 1,
+                fetching: FetchingItem(mediaId: "local-1", fileName: "VID_SECRET.MOV", fromICloud: false, fraction: 1.0)
+            ),
+            now: t0
+        )
+        XCTAssertEqual(prep.completedUnitCount, 150)
+        XCTAssertEqual(prep.display.substage, .preparing)
+        let prepCopy = ContinuedBackupCopy.defaultFormat(prep.display)
+        XCTAssertFalse(prepCopy.title.contains("VID_SECRET"))
+        XCTAssertFalse(prepCopy.subtitle.contains("VID_SECRET"))
+
+        // 本地发送 100% 字节：封顶 920 并进入等待电脑确认子阶段，重复观测（模拟桌面一直回 active）绝不虚涨
+        let sentFull1 = tracker.update(
+            snapshot: ContinuedBackupSnapshot(
+                completedItems: 0,
+                totalItems: 1,
+                current: CurrentItem(orderId: 1, fileName: "VID_SECRET.MOV", bytesSent: 100_000_000, totalBytes: 100_000_000)
+            ),
+            now: t0.addingTimeInterval(2)
+        )
+        XCTAssertEqual(sentFull1.completedUnitCount, 920)
+        XCTAssertEqual(sentFull1.display.percent, 92)
+        XCTAssertEqual(sentFull1.display.substage, .verifyingOnDesktop)
+        let sentFull2 = tracker.update(
+            snapshot: ContinuedBackupSnapshot(
+                completedItems: 0,
+                totalItems: 1,
+                current: CurrentItem(orderId: 1, fileName: "VID_SECRET.MOV", bytesSent: 100_000_000, totalBytes: 100_000_000)
+            ),
+            now: t0.addingTimeInterval(120)
+        )
+        XCTAssertEqual(sentFull2.completedUnitCount, 920, "桌面一直回 active 且未收持久回执时不得按时间虚涨")
+
+        // 仅在账本确认（completedItems 增 1）后推进至 1000
+        let confirmed = tracker.update(
+            snapshot: ContinuedBackupSnapshot(completedItems: 1, totalItems: 1),
+            now: t0.addingTimeInterval(125)
+        )
+        XCTAssertEqual(confirmed.completedUnitCount, 1_000)
+        XCTAssertEqual(confirmed.display.percent, 100)
+
+        // 反证：2 项手选，第 1 项成功、最后一条失败无回执（settled == 2 但 confirmedCount == 1）→ 绝不展示 100% 成功
+        let lastFailedPicked = PickedBatchSummary(total: 2, delivered: 1, alreadyThere: 0, failed: 1, interrupted: false)
+        XCTAssertEqual(lastFailedPicked.settled, 2)
+        XCTAssertEqual(lastFailedPicked.confirmedCount, 1)
+        let snap = ContinuedBackupSnapshot.from(
+            view: EngineView(state: .idle, pending: 0, doneThisRound: 0),
+            picked: lastFailedPicked,
+            includeSettledPicked: true,
+            scope: .pickedOnly
+        )
+        XCTAssertEqual(snap.completedItems, 1, "completedItems 仅计持久确认数，不得把 failed 计入")
+        XCTAssertEqual(snap.failedItems, 1)
+        XCTAssertEqual(snap.totalItems, 2)
+
+        let pickedTracker = ContinuedBackupProgressTracker(initialTotalItems: 2, initialSessionHadPicked: true, workScope: .pickedOnly)
+        let failedEnd = pickedTracker.update(snapshot: snap, now: t0)
+        XCTAssertEqual(failedEnd.completedUnitCount, 1_000)
+        XCTAssertEqual(failedEnd.totalUnitCount, 2_000)
+        XCTAssertLessThan(failedEnd.display.percent, 100, "最后一条手选失败无回执时绝不得展示 100% 成功")
+
+        let narrowed = pickedTracker.narrowToPickedOnly(picked: lastFailedPicked, now: t0)
+        XCTAssertEqual(narrowed.completedUnitCount, 1_000)
+        XCTAssertLessThan(narrowed.display.percent, 100)
+
+        // 单条手选直接失败：0% 而非 100%
+        let singleFailed = PickedBatchSummary(total: 1, delivered: 0, alreadyThere: 0, failed: 1, interrupted: false)
+        let singleSnap = ContinuedBackupSnapshot.from(
+            view: EngineView(state: .idle),
+            picked: singleFailed,
+            includeSettledPicked: true,
+            scope: .pickedOnly
+        )
+        XCTAssertEqual(singleSnap.completedItems, 0)
+        XCTAssertEqual(singleSnap.totalItems, 1)
+        let singleTracker = ContinuedBackupProgressTracker(initialTotalItems: 1, initialSessionHadPicked: true, workScope: .pickedOnly)
+        XCTAssertEqual(singleTracker.update(snapshot: singleSnap, now: t0).display.percent, 0)
+        XCTAssertEqual(
+            ContinuedBackupPolicy.outcome(for: EngineView(state: .idle), trackedPicked: singleFailed, baselinePickedFailed: 0),
+            .failed(nil)
+        )
+    }
+
+    /// 方案 1 首页「后台继续」轻条纯投影：严格校验 iOS 26+ 门禁、三大阈值精确边界、显式开传抑制、已生效态与拒授态。
+    func testContinuedBackupBannerProjectionThresholdsAndStates() {
+        let baseAuto = ContinuedBackupBannerInput(
+            isSupportedOS: true,
+            isPaired: true,
+            canWrite: true,
+            engineState: .running,
+            hasActiveTransferWork: true,
+            initiatedByExplicitUserAction: false,
+            hasContinuedTaskQuota: false,
+            systemRefusedThisRound: false,
+            remainingItems: 49,
+            currentFileBytes: 50 * 1024 * 1024 - 1,
+            estimatedRemainingSeconds: 20.0
+        )
+        // 刚好低于全部三个阈值：不显示
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(baseAuto), .hidden)
+
+        // 1. 剩余 >= 50 项触发
+        var byCount = baseAuto; byCount.remainingItems = 50
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(byCount), .prompt)
+
+        // 2. 当前单文件 >= 50 MiB (50 * 1024 * 1024) 触发
+        var byFileSize = baseAuto; byFileSize.currentFileBytes = 50 * 1024 * 1024
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(byFileSize), .prompt)
+
+        // 3. 实测预计剩余 > 20 秒触发
+        var byEta = baseAuto; byEta.estimatedRemainingSeconds = 20.1
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(byEta), .prompt)
+
+        // 4. iOS < 26 一律不显示（即使达标或已授权）
+        var oldOS = byCount; oldOS.isSupportedOS = false
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(oldOS), .hidden)
+        oldOS.hasContinuedTaskQuota = true
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(oldOS), .hidden)
+
+        // 5. 显式用户动作发起的轮次：未拿到配额前不弹引导按钮；拿到配额立即显示安静已生效态
+        var explicit = byCount; explicit.initiatedByExplicitUserAction = true
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(explicit), .hidden)
+        explicit.hasContinuedTaskQuota = true
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(explicit), .granted)
+
+        // 6. 自动轮次点击 CTA 拿到系统配额后立即收成安静已生效态（即使剩余项已降到阈值以下）
+        var autoGranted = baseAuto; autoGranted.hasContinuedTaskQuota = true
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(autoGranted), .granted)
+
+        // 7. 系统拒授后原地温和提示保持当前页面
+        var refused = byCount; refused.systemRefusedThisRound = true
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(refused), .refused)
+        // 若后续重试拿到配额，已生效态优先覆盖拒授态
+        refused.hasContinuedTaskQuota = true
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(refused), .granted)
+
+        // 8. 非运行态、空队列、未配对或只读态一律隐藏
+        for nonRunning in [GlobalState.idle, .paused, .waiting] {
+            var s = byCount; s.engineState = nonRunning
+            XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(s), .hidden)
+        }
+        var emptyWork = byCount; emptyWork.hasActiveTransferWork = false
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(emptyWork), .hidden)
+        var unpaired = byCount; unpaired.isPaired = false
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(unpaired), .hidden)
+        var readOnly = byCount; readOnly.canWrite = false
+        XCTAssertEqual(ContinuedBackupBannerProjection.evaluate(readOnly), .hidden)
+    }
+
+    /// 方案 1 本轮实测速率估算器：无样本不误触，单文件字节速率与整轮项速率均可准确算出 ETA 并在换轮/结束时清零。
+    func testRoundTransferRateTrackerMeasuresByteAndItemEtaDeterministically() {
+        var tracker = RoundTransferRateTracker()
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // 初始无实测增量 -> nil
+        let v0 = EngineView(
+            state: .running,
+            pending: 10,
+            doneThisRound: 0,
+            current: CurrentItem(orderId: 1, fileName: "clip.mov", bytesSent: 0, totalBytes: 30_000_000)
+        )
+        XCTAssertNil(tracker.update(cycleGeneration: 1, view: v0, now: t0))
+
+        // 2 秒发出 2 MB -> 速率 1 MB/s，剩余 28 MB -> ETA 28s (> 20s)
+        let v1 = EngineView(
+            state: .running,
+            pending: 10,
+            doneThisRound: 0,
+            current: CurrentItem(orderId: 1, fileName: "clip.mov", bytesSent: 2_000_000, totalBytes: 30_000_000)
+        )
+        let eta1 = tracker.update(cycleGeneration: 1, view: v1, now: t0.addingTimeInterval(2.0))
+        XCTAssertEqual(eta1 ?? -1, 28.0, accuracy: 0.01)
+
+        // 切到小图整轮速率：5 秒完成 2 张（0.4 张/秒），剩余 12 张 -> ETA 30s
+        let v2 = EngineView(
+            state: .running,
+            pending: 12,
+            doneThisRound: 2,
+            current: CurrentItem(orderId: 2, fileName: "photo.heic", bytesSent: 0, totalBytes: 1_000_000)
+        )
+        let eta2 = tracker.update(cycleGeneration: 1, view: v2, now: t0.addingTimeInterval(5.0))
+        XCTAssertEqual(eta2 ?? -1, 30.0, accuracy: 0.01)
+
+        // 结束进入 .idle 自动清零，新轮次重算
+        XCTAssertNil(tracker.update(cycleGeneration: 1, view: EngineView(state: .idle), now: t0.addingTimeInterval(6.0)))
+        XCTAssertNil(tracker.update(cycleGeneration: 2, view: v0, now: t0.addingTimeInterval(7.0)))
     }
 }

@@ -176,24 +176,142 @@ final class BackgroundTargetBox: @unchecked Sendable {
     }
 }
 
+/// 收尾短宽限期（`beginBackgroundTask`）协调器：
+/// - 先拿到有效 `id != .invalid` 并登记单调 `finishingGeneration` 后才打开 `window.setFinishingTime(true)`；
+/// - `.invalid` 时保持 `finishingTime == false` 且绝不调 `endBackgroundTask(.invalid)`；
+/// - 到期回调与异步派发的 `onWindowOpened` 回调均受 `finishingGeneration` 代次约束，迟到回调绝不误关新宽限期。
+@MainActor
+final class FinishingTaskCoordinator {
+    typealias BeginTask = @MainActor (_ name: String, _ expirationHandler: @escaping @Sendable () -> Void) -> UIBackgroundTaskIdentifier
+    typealias EndTask = @MainActor (UIBackgroundTaskIdentifier) -> Void
+
+    private let beginBackgroundTask: BeginTask
+    private let endBackgroundTask: EndTask
+    private let setFinishingTime: @MainActor (Bool) -> Void
+    private let hasContinuedTask: @MainActor () -> Bool
+    private let onExpireFinishingTime: @MainActor () -> Void
+
+    private let snapshotLock = NSLock()
+    private nonisolated(unsafe) var activeGenerationSnapshotValue: UInt64?
+
+    private var activeTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var generation: UInt64 = 0
+
+    var currentGeneration: UInt64 { generation }
+    var isActive: Bool { activeTaskId != .invalid }
+
+    init(
+        beginBackgroundTask: @escaping BeginTask = { name, handler in
+            UIApplication.shared.beginBackgroundTask(withName: name, expirationHandler: handler)
+        },
+        endBackgroundTask: @escaping EndTask = { UIApplication.shared.endBackgroundTask($0) },
+        setFinishingTime: @escaping @MainActor (Bool) -> Void,
+        hasContinuedTask: @escaping @MainActor () -> Bool,
+        onExpireFinishingTime: @escaping @MainActor () -> Void
+    ) {
+        self.beginBackgroundTask = beginBackgroundTask
+        self.endBackgroundTask = endBackgroundTask
+        self.setFinishingTime = setFinishingTime
+        self.hasContinuedTask = hasContinuedTask
+        self.onExpireFinishingTime = onExpireFinishingTime
+    }
+
+    /// 线程安全地读取当前活跃宽限期代次（供任意线程的 `setOnWindowOpened` 在派发前捕获，防止迟到异步回调误关后续新宽限期）。
+    nonisolated func snapshotActiveGeneration() -> UInt64? {
+        snapshotLock.lock()
+        defer { snapshotLock.unlock() }
+        return activeGenerationSnapshotValue
+    }
+
+    private func setActiveGenerationSnapshot(_ value: UInt64?) {
+        snapshotLock.lock()
+        activeGenerationSnapshotValue = value
+        snapshotLock.unlock()
+    }
+
+    /// 申请 UIKit 短宽限期；已有持续任务、已持有效句柄或系统返回 `.invalid` 时均返回 `nil` 且不开启 `finishingTime`。
+    @discardableResult
+    func beginIfNeeded(name: String = "ppass.finish") -> UInt64? {
+        guard !hasContinuedTask(), activeTaskId == .invalid else { return nil }
+        let candidateGeneration: UInt64 = (generation &+ 1 == 0) ? 1 : (generation &+ 1)
+        var expiredSynchronously = false
+        let id = beginBackgroundTask(name) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if self.activeTaskId == .invalid && self.generation != candidateGeneration {
+                    expiredSynchronously = true
+                    return
+                }
+                self.end(generation: candidateGeneration, expired: true)
+            }
+        }
+        guard id != .invalid else {
+            return nil
+        }
+        generation = candidateGeneration
+        activeTaskId = id
+        setActiveGenerationSnapshot(candidateGeneration)
+        setFinishingTime(true)
+        if expiredSynchronously {
+            end(generation: candidateGeneration, expired: true)
+            return nil
+        }
+        return candidateGeneration
+    }
+
+    /// 仅当代次匹配（或未指定代次）且当前存在有效句柄时关闭 `finishingTime` 并恰好调用一次 `endBackgroundTask`。
+    func end(generation expectedGeneration: UInt64? = nil, expired: Bool) {
+        if let expectedGeneration, expectedGeneration != generation {
+            return
+        }
+        guard activeTaskId != .invalid else { return }
+        let idToEnd = activeTaskId
+        activeTaskId = .invalid
+        setActiveGenerationSnapshot(nil)
+        setFinishingTime(false)
+        if expired {
+            onExpireFinishingTime()
+        }
+        endBackgroundTask(idToEnd)
+    }
+
+    /// 处理异步派发的「持续后台任务窗口已打开」收尾回调：仅关闭派发时刻捕获到的同一代次宽限期。
+    func handleContinuedWindowOpened(capturedGeneration: UInt64?) {
+        guard let capturedGeneration else { return }
+        end(generation: capturedGeneration, expired: false)
+    }
+}
+
 /// scenePhase 映射为执行窗口：前台可跑，退后台申请收尾时间，到期收回租约。
 @MainActor
 final class LiveLifecycle {
     private let backend: LiveBackend
-    private var finishing: UIBackgroundTaskIdentifier = .invalid
-    /// 控制中心、权限弹窗等只会触发 .inactive → .active，不算回到前台，不重跑前台补捞与心跳。
+    let finishingCoordinator: FinishingTaskCoordinator
+    /// 控制中心、权限弹窗等只会触发 .inactive → .active，不算回到前台，仅用于防重复前台补捞与心跳（不屏蔽防熄屏归约）。
     private var inForeground = false
 
     init(backend: LiveBackend) {
         self.backend = backend
-        backend.continuedBackup.setOnWindowOpened { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.endFinishing(expired: false)
+        self.finishingCoordinator = FinishingTaskCoordinator(
+            setFinishingTime: { backend.window.setFinishingTime($0) },
+            hasContinuedTask: { backend.window.hasContinuedTask },
+            onExpireFinishingTime: {
+                let engine = backend.engine, window = backend.window
+                Task { await BackgroundRun.expireFinishingTime(engine: engine, window: window) }
+            }
+        )
+        let finishing = self.finishingCoordinator
+        backend.continuedBackup.setOnWindowOpened {
+            let capturedGeneration = finishing.snapshotActiveGeneration()
+            Task { @MainActor in
+                finishing.handleContinuedWindowOpened(capturedGeneration: capturedGeneration)
             }
         }
     }
 
     func scenePhase(_ phase: ScenePhase) {
+        // 防熄屏归约必须覆盖全部场景切换（含 .inactive -> .active 弹框恢复与 .inactive 立即释放），绝不受 inForeground 早退拦截。
+        backend.idleTimerCoordinator.handleScenePhase(phase)
         switch phase {
         case .active:
             guard !inForeground else {
@@ -202,39 +320,24 @@ final class LiveLifecycle {
             }
             inForeground = true
             LaunchOriginRecorder.shared.foregroundReached(logger: backend.logger)
-            endFinishing(expired: false)
+            finishingCoordinator.end(expired: false)
             backend.continuedBackup.cancelPending(reason: "foreground_active")
             backend.setActive(true)
+        case .inactive:
+            break
         case .background:
             inForeground = false
             // BGContinuedProcessingTask 必须由当前仍在活跃前台的用户显式动作提交（iPhoneOS26.5 SDK
             // BGTaskRequest.h:155-158 / BGTask.h:121）。进入 .background 时 App 已离开前台，
             // 绝不沿用过期前台标志补提，也绝不为非用户主动发起的自动备份轮次提交持续任务；
-            // 切后台后的在飞收尾与自动轮次统一交由下方 beginBackgroundTask 30 秒宽限期及 BGProcessingTask/nightly 承接。
+            // 切后台后的在飞收尾与自动轮次统一交由下方 beginBackgroundTask 系统可变短宽限期及 BGProcessingTask/nightly 承接。
             backend.setActive(false)
             backend.scheduler.ensureShortScheduled()
-            // 持续后台任务已开启时不再叠加冗余的 30 秒宽限期，确保灵动岛点停止能立即收口。
-            guard !backend.window.hasContinuedTask, finishing == .invalid else { return }
-            backend.window.setFinishingTime(true)
-            // 到期前必须同步关窗口并结束后台任务，否则进程会被系统杀掉。
-            finishing = UIApplication.shared.beginBackgroundTask(withName: "ppass.finish") { [weak self] in
-                MainActor.assumeIsolated { self?.endFinishing(expired: true) }
-            }
-        default:
+            // 持续后台任务已开启时不再叠加冗余短宽限期，确保灵动岛点停止能立即收口。
+            _ = finishingCoordinator.beginIfNeeded(name: "ppass.finish")
+        @unknown default:
             break
         }
-    }
-
-    private func endFinishing(expired: Bool) {
-        guard finishing != .invalid else { return }
-        backend.window.setFinishingTime(false)
-        if expired {
-            // 只关宽限期自己；停不停由引擎按此刻的租约定（前台 / 长任务 / 短任务还开着就不停这一轮）。
-            let engine = backend.engine, window = backend.window
-            Task { await BackgroundRun.expireFinishingTime(engine: engine, window: window) }
-        }
-        UIApplication.shared.endBackgroundTask(finishing)
-        finishing = .invalid
     }
 }
 

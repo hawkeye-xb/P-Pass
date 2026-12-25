@@ -88,6 +88,8 @@ final class AppModel: ObservableObject {
         let canResolve: Bool
     }
     @Published var commandInFlight = false
+    @Published private(set) var continuedBackupBanner: ContinuedBackupBannerState = .hidden
+    @Published private(set) var continuedBackupRequestInFlight = false
     @Published var notice: UserNotice?
     @Published var showPairingRemovedNotice = false
     @Published var pendingWifiOff = false
@@ -205,6 +207,7 @@ final class AppModel: ObservableObject {
         facts = backend.engine.facts()
         pickedBatch = backend.engine.pickedSummary()
         autoRule = backend.engine.autoRule()
+        continuedBackupBanner = backend.engine.continuedBackupBanner()
         if let v = facts.view, let id = v.currentOrderId {
             if transferMark?.orderId != id || transferMark?.bytes != v.currentBytesSent { transferMark = (id, v.currentBytesSent, Date()) }
         } else { transferMark = nil }
@@ -896,7 +899,7 @@ extension AppModel {
         AppLog.log("settings: auto-rule toggle on photo access=\(access)")
         refresh()
         if access == .full { refreshExistingAlbums() }
-        if noAlbums { openScopeEditor() } else { await backend.engine.wake() }
+        if noAlbums { openScopeEditor() } else { await backend.engine.wakeForUserAction() }
     }
 
     private func applyAutoRuleAccess(_ granted: MediaAccess) async {
@@ -908,7 +911,7 @@ extension AppModel {
             do { try backend.engine.setAutoRule(true); autoRule = true } catch { settingWriteFailed("auto-rule", error); return }
             refresh()
             refreshExistingAlbums()
-            if noAlbums { openScopeEditor() } else { await backend.engine.wake() }
+            if noAlbums { openScopeEditor() } else { await backend.engine.wakeForUserAction() }
         case .partial:
             let n = await backend.engine.sendAllowedPhotos()
             ruleNote = L.s("auto_backup_rule_partial_hint")
@@ -1054,6 +1057,16 @@ extension AppModel {
         }
     }
 
+    func requestContinuedBackupFromHero() {
+        guard !continuedBackupRequestInFlight, requireWriteOrPresentBuyout() else { return }
+        continuedBackupRequestInFlight = true
+        launchCommandTask { model in
+            _ = await model.backend.engine.requestContinuedBackupForCurrentRound()
+            model.continuedBackupRequestInFlight = false
+            model.refresh()
+        }
+    }
+
     func retry() {
         guard requireWriteOrPresentBuyout() else { return }
         runCommand("retry-failed") { try await self.backend.engine.retryFailed() }
@@ -1100,7 +1113,7 @@ extension AppModel {
             onSaved?()
             if !added.isEmpty || widened {
                 if requireWriteOrPresentBuyout() {
-                    await backend.engine.wake()
+                    await backend.engine.wakeForUserAction()
                     refresh()
                 }
             }
