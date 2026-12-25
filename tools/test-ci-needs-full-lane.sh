@@ -110,11 +110,15 @@ expect "$SUT" true  "#1467：判据脚本自身 → 要跑"             tools/ci
 expect "$SUT" true  "#1467：fitness 登记表 → 要跑"           tools/egress-allowlist.txt
 expect "$SUT" true  "#1467：tools/ 下其他自测 → 要跑"        tools/test-check-egress.sh
 expect "$SUT" true  "#1467：.github/ 其它文件 → 要跑"        .github/actions/desktop-checks/action.yml
-# #1467：crates/diag 用 include_str! 读桌面 i18n 字典，宽 lane 不能当 apps/** 跳过
+# #2467：Rust crates/diag 已与桌面前端字典解耦，仅嵌入 assets/i18n 跨端字典与
+# crates/diag/generated/desktop-native 小表（tools/ci/impact.py 仍在过渡期兜底
+# apps/desktop/src/i18n/{en,zh}.json，彻底泛化留待 #2468）。
 DIAG_EN="apps/desktop/src/i18n/en.json"
 DIAG_ZH="apps/desktop/src/i18n/zh.json"
-expect_lane "$SUT" rust-workspace true "#1467：桌面 i18n en（diag 读，宽 lane 要跑）" "$DIAG_EN"
-expect_lane "$SUT" rust-workspace true "#1467：桌面 i18n zh（diag 读，宽 lane 要跑）" "$DIAG_ZH"
+expect_lane "$SUT" rust-workspace true "#2467：跨端 i18n en（diag 读，宽 lane 要跑）" assets/i18n/en.json
+expect_lane "$SUT" rust-workspace true "#2467：跨端 i18n zh（diag 读，宽 lane 要跑）" assets/i18n/zh.json
+expect_lane "$SUT" rust-workspace true "#1467：桌面 i18n en（过渡期兜底，宽 lane 仍跑至 #2468）" "$DIAG_EN"
+expect_lane "$SUT" rust-workspace true "#1467：桌面 i18n zh（过渡期兜底，宽 lane 仍跑至 #2468）" "$DIAG_ZH"
 expect_lane "$SUT" rust-workspace false "#1467：桌面其他前端文件仍可跳" apps/desktop/src/lib/x.ts
 
 echo
@@ -161,7 +165,7 @@ if [ "$n" -lt 10 ]; then
   echo "  ❌ 派生出的文件只有 $n 个，提取逻辑可能失效（期望至少 10 个）"
   bad=1
 fi
-grep -qx 'apps/desktop/src/i18n/en.json' "$DERIVED" || { echo "  ❌ 派生清单里没有 diag 读的桌面 i18n（提取逻辑失效）"; bad=1; }
+grep -qx 'assets/i18n/en.json' "$DERIVED" || { echo "  ❌ 派生清单里没有 diag 读的跨端 i18n（提取逻辑失效）"; bad=1; }
 grep -qx 'tools/setup-rust-toolchain.sh' "$DERIVED" || { echo "  ❌ 派生清单里没有 setup-rust-toolchain.sh（提取逻辑失效）"; bad=1; }
 while IFS= read -r f; do
   [ -n "$f" ] || continue
@@ -378,7 +382,7 @@ else
 fi
 
 echo
-echo "==> 7d. 变异反证戊（#1467）：去掉桌面 i18n 的识别，宽 lane 断言与派生断言都必须变红"
+echo "==> 7d. 变异反证戊（#1467 / #2467）：去掉过渡期桌面 i18n 兜底与 rust_readers 识别，两条断言必须变红"
 MUT5_DIR="$TMP/mut5"
 if ! prepare_mutant "$MUT5_DIR" '
 import pathlib, sys
@@ -398,19 +402,13 @@ else
   before=$FAIL
   expect_lane "$MUT5" rust-workspace true "【变异后应失败】桌面 i18n en" "$DIAG_EN"
   expect_lane "$MUT5" rust-workspace true "【变异后应失败】桌面 i18n zh" "$DIAG_ZH"
-  dgot="$(decide "$MUT5" rust-workspace "$DIAG_EN")"
-  if [ "$dgot" = "false" ] && grep -qx "$DIAG_EN" "$DERIVED"; then
-    derived_red=1
-  else
-    derived_red=0
-  fi
   gained=$((FAIL - before))
-  if [ "$gained" -eq 2 ] && [ "$derived_red" -eq 1 ]; then
-    echo "  ✅ 两条断言变红，派生清单同样会抓到 ⇒ 登记与派生都在起作用"
+  if [ "$gained" -eq 2 ] && grep -qx 'assets/i18n/en.json' "$DERIVED"; then
+    echo "  ✅ 两条断言变红，且派生清单包含 diag 实际嵌入的 assets/i18n/en.json ⇒ 兜底与派生都在起作用"
     FAIL=$((FAIL - 2))
     PASS=$((PASS + 1))
   else
-    echo "  ❌ 变异后 $gained/2 条变红、派生是否抓到=$derived_red ⇒ 判别力不足，必须修"
+    echo "  ❌ 变异后 $gained/2 条变红 ⇒ 判别力不足，必须修"
     FAIL=$((before + 1))
   fi
 fi

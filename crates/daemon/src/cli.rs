@@ -276,7 +276,7 @@ pub fn startup_error_line(key: Option<&str>, detail: &str) -> String {
 /// 没有的 migration（装了更旧的版本去开新版本建过的库）。
 pub fn startup_error_key(err: &storage::StorageError) -> Option<&'static str> {
     err.is_schema_newer_than_binary()
-        .then_some(diag::keys::UI_STARTUP_MIGRATION_GUIDANCE)
+        .then_some("ui.startup_migration_guidance")
 }
 
 #[cfg(test)]

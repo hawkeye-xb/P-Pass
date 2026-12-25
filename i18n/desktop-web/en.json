@@ -1,0 +1,1893 @@
+{
+  "schemaVersion": 1,
+  "bucket": "desktop-web",
+  "locale": "en",
+  "messages": {
+    "diag.desktop.pairing": {
+      "text": "A device is waiting for you to confirm pairing"
+    },
+    "ui.about": {
+      "text": "About"
+    },
+    "ui.about_faq": {
+      "text": "FAQ"
+    },
+    "ui.about_feedback_discussions": {
+      "text": "Community"
+    },
+    "ui.about_feedback_email": {
+      "text": "Email feedback"
+    },
+    "ui.about_open_failed": {
+      "text": "Couldn't open the link. Please try again."
+    },
+    "ui.about_privacy": {
+      "text": "Privacy policy"
+    },
+    "ui.about_service_version": {
+      "text": "Background service"
+    },
+    "ui.about_shell_version": {
+      "text": "Desktop app"
+    },
+    "ui.about_source_code": {
+      "text": "Source code"
+    },
+    "ui.about_source_license": {
+      "text": "AGPL-3.0"
+    },
+    "ui.about_versions_differ": {
+      "text": "Versions differ"
+    },
+    "ui.about_website": {
+      "text": "Website"
+    },
+    "ui.add_device": {
+      "text": "Add a device"
+    },
+    "ui.add_device_body": {
+      "text": "Scan the QR code with P-Pass on a family phone, or enter the pairing code on the phone."
+    },
+    "ui.add_first_device": {
+      "text": "Add your first device"
+    },
+    "ui.album_add_action": {
+      "text": "Add to shared album"
+    },
+    "ui.album_add_photos": {
+      "text": "Add photos"
+    },
+    "ui.album_add_photos_confirm": {
+      "text": "Add {n}",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_add_photos_title": {
+      "text": "Add photos to “{name}”",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_add_selected_count": {
+      "text": "{n} selected",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_added": {
+      "text": "Added to “{name}”",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_already_added": {
+      "text": "This photo is already in the album."
+    },
+    "ui.album_back": {
+      "text": "Back to albums"
+    },
+    "ui.album_count": {
+      "text": "{n} photos",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_create": {
+      "text": "Create"
+    },
+    "ui.album_creator": {
+      "text": "Created on: {name}",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_delete": {
+      "text": "Delete album"
+    },
+    "ui.album_delete_body": {
+      "text": "Deleting “{name}” removes only the album. Original files are not deleted.",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_group_empty": {
+      "text": "No albums yet."
+    },
+    "ui.album_items_empty": {
+      "text": "This album has no photos."
+    },
+    "ui.album_load_failed": {
+      "text": "Can't load albums."
+    },
+    "ui.album_more": {
+      "text": "Load more"
+    },
+    "ui.album_name": {
+      "text": "Album name"
+    },
+    "ui.album_new": {
+      "text": "New album"
+    },
+    "ui.album_picker_cancel": {
+      "text": "Cancel"
+    },
+    "ui.album_picker_empty": {
+      "text": "No shared albums available."
+    },
+    "ui.album_remove_item": {
+      "text": "Remove from album"
+    },
+    "ui.album_removed": {
+      "text": "Removed from album."
+    },
+    "ui.album_removed_count": {
+      "text": "Removed {n} items.",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_save": {
+      "text": "Save"
+    },
+    "ui.album_shared": {
+      "text": "Shared albums"
+    },
+    "ui.album_shared_label": {
+      "text": "Shared"
+    },
+    "ui.album_snapshot_pending": {
+      "text": "The album was updated, but its backup copy is not up to date."
+    },
+    "ui.album_source": {
+      "text": "My albums"
+    },
+    "ui.album_source_device": {
+      "text": "Source: {name}",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.album_source_readonly_note": {
+      "text": "This album is generated automatically from the phone's backup range and is read-only on this computer. To adjust, change Backup range on the phone — unchecking only stops backing up new photos and won't delete photos already backed up to this computer."
+    },
+    "ui.album_source_subtitle": {
+      "text": "Generated automatically from each phone's backup range and read-only on this computer. To adjust, change Backup range on the phone — unchecking only stops backing up new photos and won't delete photos already backed up here."
+    },
+    "ui.album_this_computer": {
+      "text": "This computer"
+    },
+    "ui.album_write_failed": {
+      "text": "The album was not updated."
+    },
+    "ui.all_activity": {
+      "text": "View all"
+    },
+    "ui.allow": {
+      "text": "Allow"
+    },
+    "ui.allow_reconnect": {
+      "text": "Allow"
+    },
+    "ui.audit_backed_up": {
+      "text": "Backed up {n} photos",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.audit_backup_done": {
+      "text": "Backup complete"
+    },
+    "ui.audit_disconnected": {
+      "text": "Device disconnected"
+    },
+    "ui.audit_local": {
+      "text": "This computer"
+    },
+    "ui.audit_merged": {
+      "text": "Merged with old device (restored after reinstall)"
+    },
+    "ui.audit_needs_attention": {
+      "text": "{n} need attention",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.audit_pair_accepted": {
+      "text": "Joined"
+    },
+    "ui.audit_pair_cancelled": {
+      "text": "Cancelled on phone"
+    },
+    "ui.audit_pair_code_failed": {
+      "text": "Wrong verification code. Not joined"
+    },
+    "ui.audit_pair_denied": {
+      "text": "Join request denied"
+    },
+    "ui.audit_pair_expired": {
+      "text": "Pairing timed out"
+    },
+    "ui.audit_pair_requested": {
+      "text": "Requested to join"
+    },
+    "ui.audit_part_sep": {
+      "text": "; "
+    },
+    "ui.audit_reconciled": {
+      "text": "Found backed-up photos missing on the computer"
+    },
+    "ui.audit_removed_external": {
+      "text": "Deleted outside P-Pass ({name})",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.audit_renamed": {
+      "text": "Renamed"
+    },
+    "ui.audit_renamed_from_to": {
+      "text": "Renamed: {old} → {new}",
+      "args": [
+        {
+          "name": "old",
+          "type": "string"
+        },
+        {
+          "name": "new",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.audit_revoked": {
+      "text": "Device removed"
+    },
+    "ui.audit_skipped": {
+      "text": "{n} skipped",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.audit_unknown": {
+      "text": "Other activity"
+    },
+    "ui.audit_unknown_device": {
+      "text": "Unknown device · #{id}",
+      "args": [
+        {
+          "name": "id",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.audit_unknown_device_name": {
+      "text": "Unknown device"
+    },
+    "ui.audit_unpaired": {
+      "text": "Unpaired from the phone"
+    },
+    "ui.backup_status": {
+      "text": "Backup status"
+    },
+    "ui.blocked_library_missing": {
+      "text": "Photo library not found"
+    },
+    "ui.blocked_library_missing_pill": {
+      "text": "Paused"
+    },
+    "ui.blocked_relocating": {
+      "text": "Moving the photo library — backup is paused."
+    },
+    "ui.blocked_relocating_pill": {
+      "text": "Paused: moving library"
+    },
+    "ui.blocked_service_down": {
+      "text": "Backup stopped"
+    },
+    "ui.blocked_service_down_pill": {
+      "text": "Stopped"
+    },
+    "ui.blocked_service_starting": {
+      "text": "Starting backup"
+    },
+    "ui.blocked_service_starting_pill": {
+      "text": "Starting"
+    },
+    "ui.blocked_service_stopped_outside": {
+      "text": "Background service stopped"
+    },
+    "ui.change_body": {
+      "text": "The photo library will move to: {dir}\n\nBackup pauses while it moves and resumes when it's done. Phones don't need to scan again, and photos already backed up won't be uploaded again. The old location is deleted once the move finishes; any other files you put in that folder move along with it. A large library takes a while — keep the computer on and the external drive connected. Move it?",
+      "args": [
+        {
+          "name": "dir",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.change_library": {
+      "text": "Change library location…"
+    },
+    "ui.change_saved": {
+      "text": "Moving the photo library to {dir} — backup resumes when it's done.",
+      "args": [
+        {
+          "name": "dir",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.change_target_not_empty": {
+      "text": "This folder already has other files in it. The photos will sit alongside them."
+    },
+    "ui.change_title": {
+      "text": "Change library location"
+    },
+    "ui.check_update": {
+      "text": "Check for updates"
+    },
+    "ui.close": {
+      "text": "Close"
+    },
+    "ui.confirm_failed": {
+      "text": "The pairing request wasn't handled. Try again."
+    },
+    "ui.conn_direct": {
+      "text": "Connected directly"
+    },
+    "ui.conn_offline_since": {
+      "text": "Offline, last online {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.conn_relay": {
+      "text": "Connected via relay (encrypted; the relay can't read it)"
+    },
+    "ui.deny": {
+      "text": "Deny"
+    },
+    "ui.device_disconnected": {
+      "text": "Disconnected \"{name}\"",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.device_fallback_name": {
+      "text": "Phone · {id}",
+      "args": [
+        {
+          "name": "id",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.device_folder_btn": {
+      "text": "Folder"
+    },
+    "ui.device_last_backup": {
+      "text": "Last backup {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.device_needs_attention": {
+      "text": "Needs attention"
+    },
+    "ui.device_needs_update_desktop": {
+      "text": "Update P-Pass on this computer"
+    },
+    "ui.device_needs_update_phone": {
+      "text": "Phone app needs an update"
+    },
+    "ui.device_never_backed_up": {
+      "text": "Never backed up"
+    },
+    "ui.device_no_backup_days": {
+      "text": "No backup for {n} days. Open P-Pass on that phone to resume.",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.device_open_folder": {
+      "text": "Open folder"
+    },
+    "ui.device_open_folder_failed": {
+      "text": "Couldn't open the device folder. Try again."
+    },
+    "ui.device_stale_hint": {
+      "text": "No contact for a while — it may have been disconnected on the phone"
+    },
+    "ui.devices_footnote": {
+      "text": "\"Via relay\" means a direct connection isn't possible, so data goes through an encrypted relay. The relay can't see photo content, and transfers may be slower. Disconnecting a device ends access immediately; only disconnected devices can be removed from the list."
+    },
+    "ui.devices_group_paired": {
+      "text": "Paired"
+    },
+    "ui.devices_paired_line": {
+      "text": "Paired devices: {n}",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.disconnect": {
+      "text": "Disconnect"
+    },
+    "ui.disconnect_confirm_body": {
+      "text": "Disconnect device \"{name}\"? It will lose access immediately and move to Disconnected, where you can remove it or scan the QR code again to restore.",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.disconnect_confirm_title": {
+      "text": "Disconnect device"
+    },
+    "ui.disconnect_failed": {
+      "text": "The device wasn't disconnected. Try again."
+    },
+    "ui.disconnected": {
+      "text": "Disconnected"
+    },
+    "ui.disconnected_at": {
+      "text": "Disconnected · {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.disconnected_count": {
+      "text": " ({n} disconnected)",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.disconnected_hint": {
+      "text": "Scan the QR code again to restore"
+    },
+    "ui.disconnected_identity_hint": {
+      "text": "Pairing info on this computer changed. Scan the QR code again"
+    },
+    "ui.disk_encryption": {
+      "text": "Disk encryption"
+    },
+    "ui.disk_encryption_off": {
+      "text": "Off"
+    },
+    "ui.disk_free_of_total": {
+      "text": "{free} free of {total}",
+      "args": [
+        {
+          "name": "free",
+          "type": "string"
+        },
+        {
+          "name": "total",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.disk_space": {
+      "text": "Disk space"
+    },
+    "ui.env_badge_test": {
+      "text": "Test build"
+    },
+    "ui.err_auth_cancelled": {
+      "text": "Authorization cancelled. Auto sleep wasn't turned off."
+    },
+    "ui.err_code": {
+      "text": "Error code: {code}",
+      "args": [
+        {
+          "name": "code",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_connect": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_daemon_not_ours": {
+      "text": "Found a background service that isn't signed by P-Pass, so P-Pass didn't connect to it. Try again."
+    },
+    "ui.err_daemon_other_account": {
+      "text": "P-Pass on this PC is used by another Windows account. Sign in with that account to open P-Pass; to switch it to you, ask an administrator to delete C:\\ProgramData\\P-Pass (this resets its identity, and phones must pair again)."
+    },
+    "ui.err_daemon_unresponsive": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_desktop_outdated": {
+      "text": "This computer's P-Pass is out of date. Update it and try again."
+    },
+    "ui.err_generic": {
+      "text": "Something went wrong and the operation didn't finish. Try again."
+    },
+    "ui.err_ipc_thread_exit": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_ipc_thread_spawn": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_kill_old": {
+      "text": "The background service couldn't restart. Try again."
+    },
+    "ui.err_library_nested": {
+      "text": "The new location can't be the same as, inside, or contain the current library. Choose another folder."
+    },
+    "ui.err_library_private_failed": {
+      "text": "Couldn't make this folder private to you, so the photo library location wasn't changed: {err}. Choose a folder you created.",
+      "args": [
+        {
+          "name": "err",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_library_sensitive": {
+      "text": "Choose a folder of its own — not a system, synced, or personal folder."
+    },
+    "ui.err_library_target_missing": {
+      "text": "The selected folder doesn't exist. Choose another folder."
+    },
+    "ui.err_library_target_readonly": {
+      "text": "The selected folder isn't writable. Choose another folder."
+    },
+    "ui.err_library_user_dirs": {
+      "text": "Your folder locations couldn't be read just now, so the photo library location wasn't saved. Reopen Settings and try again."
+    },
+    "ui.err_no_daemon": {
+      "text": "The background service isn't running. Click \"Start background service\" on the Overview page."
+    },
+    "ui.err_not_json": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_pair_code_wrong": {
+      "text": "The code was incorrect, so pairing was cancelled. Click \"Show QR code again\", then scan it with the phone."
+    },
+    "ui.err_phone_outdated": {
+      "text": "The phone's app is out of date. Update the app on the phone and try again."
+    },
+    "ui.err_read_response": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_register_and_spawn": {
+      "text": "The background service couldn't start. Try again."
+    },
+    "ui.err_relocate_changed": {
+      "text": "The photo library was changed during the move, so the move was cancelled. Please try again later."
+    },
+    "ui.err_relocate_conflict": {
+      "text": "The folder you chose already contains “{name}” — it won't be merged or overwritten. Choose another folder, or move that item out first.",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_relocate_copy_failed": {
+      "text": "Copying didn't finish, so the move was cancelled. The photo library hasn't changed: {err}",
+      "args": [
+        {
+          "name": "err",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_relocate_network_volume": {
+      "text": "The photo library can't be kept on a network drive for now. Choose a drive in this computer or an external drive connected directly to it."
+    },
+    "ui.err_relocate_no_library_id": {
+      "text": "The photo library isn't ready yet. Please try again shortly."
+    },
+    "ui.err_relocate_no_space": {
+      "text": "Not enough space at the new location: the library needs about {need}, but only {free} is free — {short} short. Choose another location or free up space first.",
+      "args": [
+        {
+          "name": "need",
+          "type": "string"
+        },
+        {
+          "name": "free",
+          "type": "string"
+        },
+        {
+          "name": "short",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_relocate_other_library": {
+      "text": "The location you chose is another photo library, or is inside one: {dir}. Please choose another location.",
+      "args": [
+        {
+          "name": "dir",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_relocate_source_missing": {
+      "text": "The photo library can't be found in its current location, so it can't be moved. If you've already moved it yourself, choose that folder instead."
+    },
+    "ui.err_relocate_unreadable": {
+      "text": "Couldn't read {path}.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_relocate_unreadable_denied": {
+      "text": "No permission to read {path}.",
+      "args": [
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_relocate_verify_failed": {
+      "text": "The copy didn't match the original, so the move was cancelled. The photo library hasn't changed."
+    },
+    "ui.err_respawn": {
+      "text": "The background service couldn't start. Try again."
+    },
+    "ui.err_restart": {
+      "text": "The background service couldn't restart. Try again."
+    },
+    "ui.err_send": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_set_library": {
+      "text": "The photo library location wasn't saved. Try again."
+    },
+    "ui.err_set_library_disk_full": {
+      "text": "The photo library location wasn't saved. The disk is full. Choose another disk."
+    },
+    "ui.err_set_library_readonly": {
+      "text": "The photo library location wasn't saved. This folder isn't writable. Choose another folder."
+    },
+    "ui.err_sidecar_args": {
+      "text": "The background service doesn't match this version of P-Pass. Reinstall P-Pass."
+    },
+    "ui.err_sidecar_exit_code": {
+      "text": "P-Pass's background service quit right after starting. Reinstall P-Pass."
+    },
+    "ui.err_sidecar_exited_early": {
+      "text": "The background service quit shortly after starting. Try again."
+    },
+    "ui.err_sidecar_killed": {
+      "text": "The background service was force-quit by the system. Try again."
+    },
+    "ui.err_sidecar_missing": {
+      "text": "P-Pass's background service file is missing. Reinstall P-Pass."
+    },
+    "ui.err_sidecar_no_answer": {
+      "text": "The background service wasn't ready within 10 seconds. Try again."
+    },
+    "ui.err_sidecar_not_daemon": {
+      "text": "The background service file isn't P-Pass's. It may have been replaced or damaged. Reinstall P-Pass."
+    },
+    "ui.err_sidecar_read": {
+      "text": "Couldn't read the background service's response. Try again."
+    },
+    "ui.err_sidecar_spawn": {
+      "text": "Your computer refused to run P-Pass's background service. Reinstall P-Pass."
+    },
+    "ui.err_sidecar_version_timeout": {
+      "text": "P-Pass's background service didn't respond within 5 seconds. Try again."
+    },
+    "ui.err_sidecar_wait": {
+      "text": "Something went wrong while waiting for the background service. Try again."
+    },
+    "ui.err_sleep_fix_failed": {
+      "text": "Auto sleep wasn't turned off. Click \"Open system settings\" and search for \"sleep\" in the Settings search box to turn it off."
+    },
+    "ui.err_sleep_fix_unsupported": {
+      "text": "This computer doesn't support turning off auto sleep here. Click \"Open system settings\" to turn it off manually."
+    },
+    "ui.err_socket_name": {
+      "text": "Couldn't reach the background service, so this didn't finish."
+    },
+    "ui.err_stop_mark_clear": {
+      "text": "Backup couldn't start. Try again."
+    },
+    "ui.err_stop_mark_write": {
+      "text": "Backup couldn't be stopped. Try again."
+    },
+    "ui.err_stop_thread": {
+      "text": "Backup couldn't be stopped. Try again."
+    },
+    "ui.err_stop_while_relocating": {
+      "text": "The photo library is being moved. The background service can't be stopped until the move finishes."
+    },
+    "ui.err_update_none": {
+      "text": "No update is available. Check for updates again."
+    },
+    "ui.err_update_not_downloaded": {
+      "text": "There is no downloaded and verified update to install. Check for updates again."
+    },
+    "ui.err_update_publisher_rejected": {
+      "text": "The update package failed the signature check and wasn't installed. Try again."
+    },
+    "ui.err_update_version_changed": {
+      "text": "The available update is now {found}, not {shown}. Check for updates again.",
+      "args": [
+        {
+          "name": "found",
+          "type": "string"
+        },
+        {
+          "name": "shown",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.err_worker_thread": {
+      "text": "The operation didn't finish. Try again."
+    },
+    "ui.export_failed": {
+      "text": "The diagnostics package wasn't exported. Try again."
+    },
+    "ui.flow_direct": {
+      "text": "Transferring directly"
+    },
+    "ui.flow_relay": {
+      "text": "Transferring via relay (encrypted, the relay can't read it)"
+    },
+    "ui.flow_unknown": {
+      "text": "Connecting or transferring"
+    },
+    "ui.generate_qr": {
+      "text": "Show pairing QR"
+    },
+    "ui.kernel_converge_deferred": {
+      "text": "Photos are transferring. The background service will update automatically when the transfer finishes."
+    },
+    "ui.kernel_converge_restarting": {
+      "text": "The background service is updating automatically. This takes a few seconds."
+    },
+    "ui.language": {
+      "text": "Language"
+    },
+    "ui.language_en": {
+      "text": "English"
+    },
+    "ui.language_system": {
+      "text": "Follow system"
+    },
+    "ui.language_zh": {
+      "text": "Chinese"
+    },
+    "ui.library": {
+      "text": "Photo library"
+    },
+    "ui.library_change_hint": {
+      "text": "Changing the location moves the whole photo library — phones don't need to scan again and photos aren't uploaded again."
+    },
+    "ui.library_delete_warn": {
+      "text": "{n} photo(s) were deleted from the library. Photos still on a phone are uploaded again at the next backup. To delete one permanently, delete the original on the phone first, then delete it from the library.",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.library_delete_warn_dismiss": {
+      "text": "Got it"
+    },
+    "ui.library_dir_unknown": {
+      "text": "Could not locate the photo library"
+    },
+    "ui.library_missing_body": {
+      "text": "Original location: {dir}\n\nAfter reconnecting the drive or moving the folder back, click \"Check again\".",
+      "args": [
+        {
+          "name": "dir",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.library_missing_picked": {
+      "text": "Photos picked by hand on the phone ({count}) are not re-sent automatically. Pick them again on the phone.",
+      "args": [
+        {
+          "name": "count",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.library_missing_recheck": {
+      "text": "Check again"
+    },
+    "ui.library_missing_still": {
+      "text": "Photo library still not found."
+    },
+    "ui.list_separator": {
+      "text": ", "
+    },
+    "ui.live_photo_badge": {
+      "text": "LIVE"
+    },
+    "ui.live_photo_play": {
+      "text": "LIVE · Play motion"
+    },
+    "ui.live_photo_stop": {
+      "text": "LIVE · Stop motion"
+    },
+    "ui.live_photo_unavailable": {
+      "text": "Motion clip isn't available to play yet; showing still photo."
+    },
+    "ui.loading": {
+      "text": "Loading…"
+    },
+    "ui.log_empty": {
+      "text": "No activity yet. Pairing, backups and device removals will appear here."
+    },
+    "ui.log_footnote": {
+      "text": "Records come from this computer and are never uploaded."
+    },
+    "ui.log_load_failed": {
+      "text": "Couldn't load the activity log. Try again."
+    },
+    "ui.log_subtitle": {
+      "text": "Pairing, backup and removal records for each device."
+    },
+    "ui.logs_exported": {
+      "text": "Diagnostics exported: {path}",
+      "args": [
+        {
+          "name": "path",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.low_space_body": {
+      "text": "Only {free} left on the photo library's disk (below about 5 GB). Free up disk space or move the photo library to a bigger drive.",
+      "args": [
+        {
+          "name": "free",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.low_space_title": {
+      "text": "Photo library is running low on space"
+    },
+    "ui.mobile_download_hint": {
+      "text": "Don't have the mobile app yet? Download P-Pass ↗"
+    },
+    "ui.nav_albums": {
+      "text": "Albums"
+    },
+    "ui.nav_devices": {
+      "text": "Family & devices"
+    },
+    "ui.nav_log": {
+      "text": "Activity"
+    },
+    "ui.nav_overview": {
+      "text": "Overview"
+    },
+    "ui.nav_photos": {
+      "text": "Photos"
+    },
+    "ui.no_activity": {
+      "text": "No activity yet. Pairing, backups and device removals will appear here."
+    },
+    "ui.no_devices": {
+      "text": "No devices paired yet."
+    },
+    "ui.no_devices_disconnected": {
+      "text": "No devices paired yet ({n} disconnected).",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.offline_action": {
+      "text": "Backup and pairing are unavailable."
+    },
+    "ui.offline_banner": {
+      "text": "Background service is not running"
+    },
+    "ui.open_failed": {
+      "text": "Couldn't open the photo library. Try again."
+    },
+    "ui.open_library": {
+      "text": "Open photo library"
+    },
+    "ui.overview_devices_attention": {
+      "text": "{n} device(s) need attention",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.overview_disk_summary": {
+      "text": "Disk {free} free of {total}",
+      "args": [
+        {
+          "name": "free",
+          "type": "string"
+        },
+        {
+          "name": "total",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.overview_health_ok": {
+      "text": "All good"
+    },
+    "ui.overview_last_backup": {
+      "text": "Last backup: {time} · from {name}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        },
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.overview_title": {
+      "text": "The family's photos, saved on this computer"
+    },
+    "ui.overview_title_count": {
+      "text": "{n} family photos, saved on this computer",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pair_allowed": {
+      "text": "Allowed \"{name}\" to join",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pair_code_hint": {
+      "text": "Enter the code shown on the phone"
+    },
+    "ui.pair_code_placeholder": {
+      "text": "6-digit code"
+    },
+    "ui.pair_denied": {
+      "text": "Denied \"{name}\"",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pair_desktop_identity": {
+      "text": "Computer ID {fingerprint}",
+      "args": [
+        {
+          "name": "fingerprint",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pair_failed": {
+      "text": "Couldn't show the pairing QR code. Try again."
+    },
+    "ui.pair_generating": {
+      "text": "Generating pairing code…"
+    },
+    "ui.pair_qr_body": {
+      "text": "Scan with P-Pass on a family phone. After you check the computer identifier on the phone, it shows a 6-digit code. Enter the code on this computer."
+    },
+    "ui.pair_qr_expired": {
+      "text": "QR code expired"
+    },
+    "ui.pair_qr_title": {
+      "text": "Pairing QR code"
+    },
+    "ui.pair_show_qr_again": {
+      "text": "Show QR code again"
+    },
+    "ui.pair_string_copied": {
+      "text": "Pairing code copied"
+    },
+    "ui.pair_verifying": {
+      "text": "Code sent. Waiting for \"{name}\" to confirm.",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.paired_count": {
+      "text": "Paired devices: {n}",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_banner_text": {
+      "text": "“{name}” wants to join",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_banner_text_known": {
+      "text": "“{name}” wants to rejoin",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_enter_code": {
+      "text": "Enter code"
+    },
+    "ui.pending_known_title": {
+      "text": "{name} wants to rejoin",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_many_title": {
+      "text": "{n} devices want to join",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_one_title": {
+      "text": "{name} wants to join",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_pairs": {
+      "text": "{n} pairing request(s) awaiting confirmation",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_sub_known": {
+      "text": "Has connected to this computer before"
+    },
+    "ui.pending_sub_paired_at": {
+      "text": "First paired {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.pending_sub_photos": {
+      "text": "{n} photos stored",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.photo_backup_sources": {
+      "text": "Backup sources: {names}",
+      "args": [
+        {
+          "name": "names",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.photo_details": {
+      "text": "View details"
+    },
+    "ui.photo_details_duration": {
+      "text": "Duration"
+    },
+    "ui.photo_details_live_photo": {
+      "text": "Live Photo"
+    },
+    "ui.photo_details_path": {
+      "text": "Original file"
+    },
+    "ui.photo_details_photo": {
+      "text": "Photo"
+    },
+    "ui.photo_details_taken": {
+      "text": "Taken"
+    },
+    "ui.photo_details_type": {
+      "text": "Type"
+    },
+    "ui.photo_details_video": {
+      "text": "Video"
+    },
+    "ui.photo_load_failed": {
+      "text": "Can't load this photo preview"
+    },
+    "ui.photo_more_actions": {
+      "text": "More actions"
+    },
+    "ui.photo_next": {
+      "text": "Next photo"
+    },
+    "ui.photo_open_original": {
+      "text": "Open original in default app"
+    },
+    "ui.photo_open_original_failed": {
+      "text": "Can't open this original in the default app."
+    },
+    "ui.photo_prev": {
+      "text": "Previous photo"
+    },
+    "ui.photo_view_large": {
+      "text": "View full size"
+    },
+    "ui.photo_zoom_in": {
+      "text": "Zoom in"
+    },
+    "ui.photo_zoom_out": {
+      "text": "Zoom out"
+    },
+    "ui.photo_zoom_reset": {
+      "text": "Reset zoom"
+    },
+    "ui.photos_all_devices": {
+      "text": "All devices"
+    },
+    "ui.photos_count": {
+      "text": "{n} photos",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.photos_deselect_all": {
+      "text": "Deselect all"
+    },
+    "ui.photos_device_filter": {
+      "text": "Source device"
+    },
+    "ui.photos_earlier": {
+      "text": "Earlier"
+    },
+    "ui.photos_empty": {
+      "text": "No photos yet. They'll appear here after a phone backup."
+    },
+    "ui.photos_exit_select": {
+      "text": "Exit selection"
+    },
+    "ui.photos_footnote": {
+      "text": "Photos are ordinary files. Organize, export or delete them in your file manager."
+    },
+    "ui.photos_loading": {
+      "text": "Loading photos…"
+    },
+    "ui.photos_month": {
+      "text": "This month"
+    },
+    "ui.photos_open_in_finder": {
+      "text": "Show in file manager"
+    },
+    "ui.photos_open_library": {
+      "text": "Open in file manager"
+    },
+    "ui.photos_refresh": {
+      "text": "Refresh"
+    },
+    "ui.photos_refreshing": {
+      "text": "Refreshing…"
+    },
+    "ui.photos_select": {
+      "text": "Select"
+    },
+    "ui.photos_select_all": {
+      "text": "Select all"
+    },
+    "ui.photos_select_item": {
+      "text": "Select photo"
+    },
+    "ui.photos_today": {
+      "text": "Today"
+    },
+    "ui.photos_week": {
+      "text": "This week"
+    },
+    "ui.photos_yesterday": {
+      "text": "Yesterday"
+    },
+    "ui.presence_just_now": {
+      "text": "Online just now"
+    },
+    "ui.presence_online": {
+      "text": "Online"
+    },
+    "ui.presence_recent": {
+      "text": "Online {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.presence_waiting": {
+      "text": "No online record yet"
+    },
+    "ui.qr_fallback": {
+      "text": "Can't scan? Copy the pairing code"
+    },
+    "ui.recent_activity": {
+      "text": "Recent activity"
+    },
+    "ui.refresh_hint": {
+      "text": "The status updates automatically after starting. If nothing changes, quit and reopen the app, then click \"Start background service\" again."
+    },
+    "ui.refresh_qr": {
+      "text": "Refresh QR code"
+    },
+    "ui.relocate_failed": {
+      "text": "The photo library didn't move and is still in its old location: {err}",
+      "args": [
+        {
+          "name": "err",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.relocate_leftover": {
+      "text": "The photo library has moved, but some files couldn't be removed from the old location: {dir}",
+      "args": [
+        {
+          "name": "dir",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.relocating_progress": {
+      "text": "Moved {done} of {total}. Moving to: {to}",
+      "args": [
+        {
+          "name": "done",
+          "type": "string"
+        },
+        {
+          "name": "total",
+          "type": "string"
+        },
+        {
+          "name": "to",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.relocating_to": {
+      "text": "Moving to: {to}",
+      "args": [
+        {
+          "name": "to",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.remove": {
+      "text": "Remove"
+    },
+    "ui.rename": {
+      "text": "Rename"
+    },
+    "ui.rename_failed": {
+      "text": "The name wasn't changed. Try again."
+    },
+    "ui.rename_saved": {
+      "text": "Renamed to {name}",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.restart_app_now": {
+      "text": "Restart app now"
+    },
+    "ui.restart_service": {
+      "text": "Restart background service"
+    },
+    "ui.restart_service_btn": {
+      "text": "Restart now"
+    },
+    "ui.restart_service_confirm_body": {
+      "text": "Ongoing backups and transfers will be interrupted and resume automatically after the restart. Restart anyway?"
+    },
+    "ui.restart_service_confirm_title": {
+      "text": "Restart background service"
+    },
+    "ui.restart_service_failed": {
+      "text": "The background service couldn't restart. Try again."
+    },
+    "ui.restart_service_hint": {
+      "text": "The background service is still on the old version. Restart it to update."
+    },
+    "ui.restart_service_no_change": {
+      "text": "The background service restarted but is still version {version}. Try again.",
+      "args": [
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.restart_service_ok": {
+      "text": "Background service restarted: {from} → {to}",
+      "args": [
+        {
+          "name": "from",
+          "type": "string"
+        },
+        {
+          "name": "to",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.restart_service_recovered": {
+      "text": "The background service is back."
+    },
+    "ui.restart_service_started": {
+      "text": "Background service started, version {version}",
+      "args": [
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.restart_service_still_starting": {
+      "text": "The background service is starting. A large photo library can take more than ten seconds."
+    },
+    "ui.restarting_service": {
+      "text": "Restarting…"
+    },
+    "ui.retry": {
+      "text": "Try again"
+    },
+    "ui.reveal_failed": {
+      "text": "Couldn't show it in the file manager. Try again."
+    },
+    "ui.revoke_confirm_body": {
+      "text": "Remove \"{name}\" from the device list? Backed-up photos and history are kept.",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.revoke_confirm_title": {
+      "text": "Remove device"
+    },
+    "ui.revoke_failed": {
+      "text": "The device wasn't removed. Try again."
+    },
+    "ui.revoked": {
+      "text": "Removed \"{name}\"",
+      "args": [
+        {
+          "name": "name",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.revoked_count": {
+      "text": "({n} more removed)",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.save_failed": {
+      "text": "The setting wasn't saved. Try again."
+    },
+    "ui.service_running_long": {
+      "text": "Background service running"
+    },
+    "ui.service_stopped": {
+      "text": "Backup stopped. It won't start automatically with the computer."
+    },
+    "ui.settings": {
+      "text": "Settings"
+    },
+    "ui.shell_restart_needed": {
+      "text": "v{version} installed. Restart the app to apply it.",
+      "args": [
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.software_update": {
+      "text": "Software update"
+    },
+    "ui.start_failed": {
+      "text": "Backup couldn't start. Try again."
+    },
+    "ui.start_service": {
+      "text": "Start background service"
+    },
+    "ui.starting": {
+      "text": "Starting…"
+    },
+    "ui.startup_migration_guidance": {
+      "text": "This version of P-Pass is too old for your photo library. Install the latest version."
+    },
+    "ui.stop_confirm_body": {
+      "text": "While stopped, phones can't connect to this computer, backups pause, and P-Pass won't start automatically with the computer. Stop?"
+    },
+    "ui.stop_confirm_title": {
+      "text": "Stop background service"
+    },
+    "ui.stop_failed": {
+      "text": "Backup couldn't be stopped. Try again."
+    },
+    "ui.stop_hint": {
+      "text": "After stopping, backups pause and P-Pass won't start automatically with the computer. It stays stopped after you reopen or update the app. To resume, click \"Start background service\" on the Overview page."
+    },
+    "ui.time_days_ago": {
+      "text": "{n} days ago",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.time_hours_ago": {
+      "text": "{n} hr ago",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.time_just_now": {
+      "text": "Just now"
+    },
+    "ui.time_minutes_ago": {
+      "text": "{n} min ago",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.time_today": {
+      "text": "Today {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.time_weekday": {
+      "text": "{day} {time}",
+      "args": [
+        {
+          "name": "day",
+          "type": "string"
+        },
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.time_yesterday": {
+      "text": "Yesterday {time}",
+      "args": [
+        {
+          "name": "time",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.tray_hint_body": {
+      "text": "Closing the window doesn't stop backups.\n\nTo quit P-Pass, right-click the P-Pass icon at the bottom right of the taskbar and choose \"Quit App\"."
+    },
+    "ui.tray_hint_title": {
+      "text": "P-Pass is still running in the background"
+    },
+    "ui.update_available": {
+      "text": "Version {version} is available. Download and install?",
+      "args": [
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.update_available_short": {
+      "text": "Version {version} is available. Click \"Check for updates\" to continue.",
+      "args": [
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.update_cancel_btn": {
+      "text": "Cancel"
+    },
+    "ui.update_checking": {
+      "text": "Checking for updates…"
+    },
+    "ui.update_downloading": {
+      "text": "Downloading update…"
+    },
+    "ui.update_failed": {
+      "text": "The update didn't finish. Try again."
+    },
+    "ui.update_failed_banner_body": {
+      "text": "You're still on the current version."
+    },
+    "ui.update_failed_banner_body_version": {
+      "text": "Tried to update to {version}; you're still on the current version.",
+      "args": [
+        {
+          "name": "version",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.update_failed_banner_title": {
+      "text": "The last update didn't finish"
+    },
+    "ui.update_failed_file_locked": {
+      "text": "Update failed: P-Pass is still running in the background. Right-click the tray icon, choose \"Stop background service\", then try again."
+    },
+    "ui.update_failed_manual_hint": {
+      "text": "If retrying keeps failing, reinstall from the download page."
+    },
+    "ui.update_failed_service_pending": {
+      "text": "The background service is restarting. If it doesn't come back, click \"Start background service\" on the Overview page."
+    },
+    "ui.update_failed_service_restored": {
+      "text": "The background service is running again; backups continue."
+    },
+    "ui.update_failed_service_stopped": {
+      "text": "The background service stays stopped because you stopped it earlier. When needed, click \"Start background service\" on the Overview page."
+    },
+    "ui.update_install_btn": {
+      "text": "Download and install"
+    },
+    "ui.update_installed": {
+      "text": "Update installed. Restart P-Pass to apply it."
+    },
+    "ui.update_installed_state": {
+      "text": "Update installed. Restarting P-Pass…"
+    },
+    "ui.update_installing": {
+      "text": "Installing update…"
+    },
+    "ui.update_manual_download": {
+      "text": "Open download page"
+    },
+    "ui.update_relaunch_failed": {
+      "text": "The update is installed, but P-Pass couldn't restart. Choose \"Quit App\" in the tray menu, then open P-Pass again."
+    },
+    "ui.update_restart_btn": {
+      "text": "Restart"
+    },
+    "ui.update_retry": {
+      "text": "Try again"
+    },
+    "ui.update_up_to_date": {
+      "text": "You're on the latest version."
+    },
+    "ui.video_controls": {
+      "text": "Video playback controls"
+    },
+    "ui.video_load_failed": {
+      "text": "Can't load this video"
+    },
+    "ui.video_mute": {
+      "text": "Mute"
+    },
+    "ui.video_network_failed": {
+      "text": "Couldn't read this video stream. Check that the file is accessible and try again."
+    },
+    "ui.video_pause": {
+      "text": "Pause"
+    },
+    "ui.video_play": {
+      "text": "Play"
+    },
+    "ui.video_seek": {
+      "text": "Playback progress"
+    },
+    "ui.video_unmute": {
+      "text": "Unmute"
+    },
+    "ui.video_unsupported_codec": {
+      "text": "This device doesn't support playing this video format directly. Save the original file and open it with your system player."
+    },
+    "ui.video_volume": {
+      "text": "Volume"
+    },
+    "ui.water_more_ok": {
+      "text": "{n} more devices OK",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.weekday_fri": {
+      "text": "Fri"
+    },
+    "ui.weekday_mon": {
+      "text": "Mon"
+    },
+    "ui.weekday_sat": {
+      "text": "Sat"
+    },
+    "ui.weekday_sun": {
+      "text": "Sun"
+    },
+    "ui.weekday_thu": {
+      "text": "Thu"
+    },
+    "ui.weekday_tue": {
+      "text": "Tue"
+    },
+    "ui.weekday_wed": {
+      "text": "Wed"
+    },
+    "ui.wizard_allow_label": {
+      "text": "Click \"Allow\""
+    },
+    "ui.wizard_asks_label": {
+      "text": "What it asks for"
+    },
+    "ui.wizard_asks_win": {
+      "text": "Run at sign-in (registers a sign-in task in Task Scheduler; no administrator rights needed)"
+    },
+    "ui.wizard_asks_win_service": {
+      "text": "Run at startup (registered as a Windows system service during installation; no sign-in needed. Starting or stopping it later needs no administrator rights)"
+    },
+    "ui.wizard_autostart_notice_mac": {
+      "text": "Automatic start: macOS shows a one-time \"Background Items Added\" notification."
+    },
+    "ui.wizard_back": {
+      "text": "Back"
+    },
+    "ui.wizard_change_folder": {
+      "text": "Change…"
+    },
+    "ui.wizard_check_passed": {
+      "text": "Check passed"
+    },
+    "ui.wizard_choose_folder_title": {
+      "text": "Choose the photo library folder"
+    },
+    "ui.wizard_continue": {
+      "text": "Continue"
+    },
+    "ui.wizard_daemon_not_started": {
+      "text": "Backup couldn't start. Try again."
+    },
+    "ui.wizard_finish": {
+      "text": "Finish"
+    },
+    "ui.wizard_library_body_mac": {
+      "text": "Choose a folder as the photo library. Photos are saved as original files and can be viewed in Finder."
+    },
+    "ui.wizard_library_body_win": {
+      "text": "Choose a folder as the photo library. Photos are saved as original files and can be viewed in File Explorer."
+    },
+    "ui.wizard_library_tip_mac": {
+      "text": "Avoid \"Desktop\" and \"Documents\". macOS shows an extra permission prompt for them, and they are harder to move when space runs out."
+    },
+    "ui.wizard_library_tip_win": {
+      "text": "Avoid protected folders such as \"Program Files\", and cloud-synced folders such as OneDrive."
+    },
+    "ui.wizard_library_title": {
+      "text": "Choose the photo library location"
+    },
+    "ui.wizard_local_network_mac": {
+      "text": "Local network: macOS asks whether \"ppf-daemon\" (P-Pass's background service) may find devices on the local network. Click \"Allow\"."
+    },
+    "ui.wizard_notice_only_label": {
+      "text": "Just a notification"
+    },
+    "ui.wizard_open_power_settings": {
+      "text": "Open system settings"
+    },
+    "ui.wizard_power_unknown": {
+      "text": "Couldn't read the power settings. While a backup is running, P-Pass keeps the computer awake."
+    },
+    "ui.wizard_save_failed": {
+      "text": "The photo library location wasn't saved. Try again."
+    },
+    "ui.wizard_service_body": {
+      "text": "P-Pass registers as a system background service. It starts automatically with the computer and keeps receiving backups after you close the window. You can stop it anytime in \"Settings\"."
+    },
+    "ui.wizard_service_title": {
+      "text": "Run as a background service"
+    },
+    "ui.wizard_sleep_auto_win": {
+      "text": "While P-Pass is running and the computer is plugged in, it won't sleep automatically. The screen still turns off. On battery, it sleeps according to your system settings."
+    },
+    "ui.wizard_sleep_body": {
+      "text": "Phones can't back up photos while the computer is asleep."
+    },
+    "ui.wizard_sleep_fix": {
+      "text": "Turn off auto sleep"
+    },
+    "ui.wizard_sleep_fix_failed_mac": {
+      "text": "Auto sleep wasn't turned off. Click \"Open system settings\" and search for \"sleep\" in the Settings search box to turn it off."
+    },
+    "ui.wizard_sleep_fix_needs_password": {
+      "text": "You'll need to enter your computer's login password."
+    },
+    "ui.wizard_sleep_fixing": {
+      "text": "Applying…"
+    },
+    "ui.wizard_sleep_minutes": {
+      "text": "This computer sleeps after {n} minutes idle and can't receive backups while asleep.",
+      "args": [
+        {
+          "name": "n",
+          "type": "string"
+        }
+      ]
+    },
+    "ui.wizard_sleep_never": {
+      "text": "This computer is set to never sleep automatically"
+    },
+    "ui.wizard_sleep_on": {
+      "text": "Auto sleep is on"
+    },
+    "ui.wizard_sleep_title": {
+      "text": "Keep this computer from sleeping"
+    },
+    "ui.wizard_start_failed": {
+      "text": "Backup couldn't start. Try again."
+    },
+    "ui.wizard_step_library": {
+      "text": "Photo library"
+    },
+    "ui.wizard_step_service": {
+      "text": "Background service"
+    },
+    "ui.wizard_step_sleep": {
+      "text": "Sleep"
+    },
+    "ui.wizard_use_default": {
+      "text": "Back to default location"
+    }
+  }
+}

@@ -10,7 +10,7 @@ final class I18nDriftTests: XCTestCase {
     private var sourceDir: URL { RepoPaths.root.appendingPathComponent("assets/i18n") }
 
     func test_bundled_assets_never_drift_from_repo_source() throws {
-        for lang in ["en", "zh"] {
+        for lang in ["en", "zh", "de", "ja"] {
             let source = try String(contentsOf: sourceDir.appendingPathComponent("\(lang).json"), encoding: .utf8)
             let url = try XCTUnwrap(Bundle.main.url(forResource: lang, withExtension: "json", subdirectory: "i18n"),
                                     "App bundle 里没有 i18n/\(lang).json——跑 just ios-sync-i18n 并重新生成工程")

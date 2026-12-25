@@ -1356,8 +1356,9 @@ fn library_missing_message(data_dir: &std::path::Path) -> String {
     )
 }
 
-/// #1253：服务自己发的系统通知要人话——与窗口同一份字典（`diag::I18N_*`），按系统语言选
-/// （zh* → 中文，其余 → 英文，与托盘同一规则）。`{dir}` 换成库路径；字典里没有这个键就原样给键名。
+/// #1253：服务自己发的系统通知要人话——取 `diag::I18N_*`（由 `i18n/desktop-native/` 生成的
+/// 独立小表，不嵌入前端文案），按系统语言选（zh* → 中文，其余 → 英文，与托盘同一规则）。
+/// `{dir}` 换成库路径；字典里没有这个键就原样给键名。
 fn ui_text(key: &str, dir: &std::path::Path) -> String {
     use platform::PlatformAdapter as _;
     let zh = platform::adapter()

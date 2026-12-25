@@ -25,7 +25,19 @@ apps/android/**/*.json text eol=lf
 apps/android/**/*.properties text eol=lf
 apps/android/**/*.md text eol=lf
 
-# 文案字典：源（assets/i18n）与各端捆绑的副本逐字节比较漂移（Android DiagTextTest、
-# iOS I18nDriftTests），必须按同一规则检出，否则只固定了一边就在 Windows 上误报漂移。
-assets/i18n/*.json text eol=lf
-apps/ios/PPass/Resources/i18n/*.json text eol=lf
+# Neutral i18n sources (always LF).
+i18n/**/*.json text eol=lf
+
+# Generated i18n outputs: fixed LF for byte-identical drift checks on Windows and
+# marked linguist-generated=true to keep PR diffs focused on i18n/ sources.
+assets/i18n/*.json text eol=lf linguist-generated=true
+apps/android/app/src/main/assets/i18n/*.json text eol=lf linguist-generated=true
+apps/ios/PPass/Resources/i18n/*.json text eol=lf linguist-generated=true
+apps/android/app/src/main/res/values*/strings.xml text eol=lf linguist-generated=true
+apps/android/app/src/main/res/values*/strings_android_only.xml text eol=lf linguist-generated=true
+apps/ios/PPass/Resources/*.lproj/Localizable.strings text eol=lf linguist-generated=true
+apps/ios/PPass/Resources/*.lproj/Localizable.stringsdict text eol=lf linguist-generated=true
+apps/ios/PPass/Resources/*.lproj/IOS.strings text eol=lf linguist-generated=true
+apps/ios/PPass/Resources/*.lproj/InfoPlist.strings text eol=lf linguist-generated=true
+apps/desktop/src/i18n/*.json text eol=lf linguist-generated=true
+crates/diag/generated/desktop-native/*.json text eol=lf linguist-generated=true

@@ -1,0 +1,1079 @@
+{
+  "schemaVersion": 1,
+  "bucket": "ios",
+  "locale": "en",
+  "messages": {
+    "NSCameraUsageDescription": {
+      "text": "Scan the pairing QR code shown on the computer.",
+      "table": "InfoPlist"
+    },
+    "NSLocalNetworkUsageDescription": {
+      "text": "If you allow it, photos go straight to your computer on the same Wi‑Fi, which is faster.",
+      "table": "InfoPlist"
+    },
+    "NSPhotoLibraryAddUsageDescription": {
+      "text": "Save a photo from the computer's photo library back to this phone.",
+      "table": "InfoPlist"
+    },
+    "NSPhotoLibraryUsageDescription": {
+      "text": "Automatic backup needs access to all photos.",
+      "table": "InfoPlist"
+    },
+    "a11y_thumb_live_photo": {
+      "text": "Live Photo"
+    },
+    "a11y_thumb_photo": {
+      "text": "Photo"
+    },
+    "a11y_thumb_video": {
+      "text": "Video"
+    },
+    "auto_backup_pause": {
+      "text": "Send in the background",
+      "override": true
+    },
+    "background_refresh_notice_action": {
+      "text": "Open Settings"
+    },
+    "background_refresh_off_notice": {
+      "text": "Background App Refresh is off · backs up only when P-Pass is open"
+    },
+    "background_refresh_restricted_notice": {
+      "text": "Background refresh is restricted · backs up only when P-Pass is open"
+    },
+    "continued_backup_completed_subtitle": {
+      "text": "Completed {arg1} of {arg2} · 100%",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "continued_backup_completed_title": {
+      "text": "Backup complete"
+    },
+    "continued_backup_paused_subtitle": {
+      "text": "Resume anytime in P-Pass"
+    },
+    "continued_backup_paused_title": {
+      "text": "Backup paused"
+    },
+    "continued_backup_subtitle": {
+      "text": "Backing up item {arg1} of {arg2} · {arg3}%",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        }
+      ]
+    },
+    "continued_backup_title": {
+      "text": "Backing up photos"
+    },
+    "continued_backup_waiting_foreground_subtitle": {
+      "text": "Return to P-Pass to resume"
+    },
+    "continued_backup_waiting_subtitle": {
+      "text": "Will resume automatically when ready"
+    },
+    "diag_bundle_id": {
+      "text": "Bundle ID"
+    },
+    "diag_copied": {
+      "text": "Copied"
+    },
+    "diag_copy": {
+      "text": "Copy all"
+    },
+    "diag_data_source": {
+      "text": "Data source"
+    },
+    "diag_data_source_fake": {
+      "text": "Demo data (not connected to photos or a computer)"
+    },
+    "diag_data_source_live": {
+      "text": "Live"
+    },
+    "diag_engine": {
+      "text": "Backup engine"
+    },
+    "diag_language": {
+      "text": "Language"
+    },
+    "diag_media_access": {
+      "text": "Photo access"
+    },
+    "diag_media_full": {
+      "text": "Full"
+    },
+    "diag_media_none": {
+      "text": "None"
+    },
+    "diag_media_partial": {
+      "text": "Partial"
+    },
+    "diag_min_os": {
+      "text": "Minimum iOS"
+    },
+    "diag_pairing": {
+      "text": "Pairing"
+    },
+    "diag_pairing_lost": {
+      "text": "No longer valid"
+    },
+    "diag_pairing_none": {
+      "text": "Not paired"
+    },
+    "diag_pairing_paired": {
+      "text": "Paired"
+    },
+    "diag_section_build": {
+      "text": "This build"
+    },
+    "diag_section_state": {
+      "text": "Current state"
+    },
+    "diag_title": {
+      "text": "Diagnostics"
+    },
+    "diag_version_full": {
+      "text": "Full version"
+    },
+    "diag_version_short": {
+      "text": "Version · build"
+    },
+    "diag_version_source": {
+      "text": "Version source"
+    },
+    "folder_sources_add": {
+      "text": "Add a Folder"
+    },
+    "folder_sources_add_failed": {
+      "text": "Couldn't add the folder. Try again."
+    },
+    "folder_sources_reauth": {
+      "text": "Re-authorize"
+    },
+    "folder_sources_reauth_failed": {
+      "text": "Re-authorize didn't finish. Pick the same folder and try again."
+    },
+    "folder_sources_remove": {
+      "text": "Remove"
+    },
+    "folder_sources_remove_confirm_body": {
+      "text": "P-Pass will stop backing up this folder. Nothing on this phone or already backed up on your computer will be deleted."
+    },
+    "folder_sources_remove_confirm_title": {
+      "text": "Remove \"{arg1}\"?",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "folder_sources_remove_failed": {
+      "text": "Couldn't remove the folder. Try again."
+    },
+    "folder_sources_status_wait": {
+      "text": "Permission needed"
+    },
+    "ios_buyout_button_family": {
+      "text": "Family Lifetime · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_buyout_button_grace": {
+      "text": "Extend trial by 7 days"
+    },
+    "ios_buyout_button_personal": {
+      "text": "Personal Lifetime · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_buyout_button_upgrade_family": {
+      "text": "Upgrade · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_buyout_grace_activated_toast": {
+      "text": "Trial extended by 7 days"
+    },
+    "ios_buyout_grace_footnote": {
+      "text": "Available once"
+    },
+    "ios_buyout_hero_expired_body": {
+      "text": "Photos already on your computer stay yours forever. Browsing, Live Photos, and saving originals remain free. Unlock Lifetime to resume backups and free up space."
+    },
+    "ios_buyout_hero_expired_title": {
+      "text": "Free trial ended · Auto backup paused"
+    },
+    "ios_buyout_hero_extend_grace_action": {
+      "text": "Extend trial by 7 days for free"
+    },
+    "ios_buyout_hero_ledger_body": {
+      "text": "P-Pass cannot read the local Keychain ledger while protected data is unavailable. Already backed-up photos stay free to browse and save. Retry or open Buyout to restore purchases."
+    },
+    "ios_buyout_hero_ledger_retry": {
+      "text": "Retry Verification"
+    },
+    "ios_buyout_hero_ledger_title": {
+      "text": "License ledger unavailable · Auto backup paused"
+    },
+    "ios_buyout_hero_unlock_action": {
+      "text": "Unlock Lifetime Full Access"
+    },
+    "ios_buyout_notice_expired_body": {
+      "text": "Your 30-day free trial has ended. Backed-up photos remain free to browse and download anytime."
+    },
+    "ios_buyout_notice_expired_title": {
+      "text": "Auto Backup Paused"
+    },
+    "ios_buyout_products_loading": {
+      "text": "Loading App Store prices…"
+    },
+    "ios_buyout_products_reload": {
+      "text": "Reload Purchase Options"
+    },
+    "ios_buyout_products_unavailable": {
+      "text": "Purchase options are temporarily unavailable."
+    },
+    "ios_buyout_purchase_pending": {
+      "text": "Purchase pending approval. Access will unlock automatically once approved."
+    },
+    "ios_buyout_purchase_unlocked_toast": {
+      "text": "Lifetime Full Access unlocked"
+    },
+    "ios_buyout_purchase_unverified": {
+      "text": "Apple could not verify this transaction: {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_buyout_redeem_button": {
+      "text": "Redeem Code"
+    },
+    "ios_buyout_restore_button": {
+      "text": "Restore Purchases"
+    },
+    "ios_buyout_restore_none": {
+      "text": "No prior lifetime purchase was found for this Apple ID."
+    },
+    "ios_buyout_restore_unlocked": {
+      "text": "Purchases restored."
+    },
+    "ios_buyout_row_expired_title": {
+      "text": "Trial Ended (Read-Only)"
+    },
+    "ios_buyout_row_expired_trailing": {
+      "text": "Unlock Lifetime"
+    },
+    "ios_buyout_row_grace_title": {
+      "text": "Grace Period ({arg1} days left)",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_buyout_row_ledger_unavailable_title": {
+      "text": "License Status Temporarily Unavailable"
+    },
+    "ios_buyout_row_ledger_unavailable_trailing": {
+      "text": "Retry"
+    },
+    "ios_buyout_row_not_started_subtitle": {
+      "text": "One-time purchase"
+    },
+    "ios_buyout_row_not_started_title": {
+      "text": "Lifetime Full Access (30-day free trial)"
+    },
+    "ios_buyout_row_trial_title": {
+      "text": "Free Trial ({arg1} days left)",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_buyout_row_trial_trailing": {
+      "text": "Unlock"
+    },
+    "ios_buyout_row_unlocked_title": {
+      "text": "Lifetime Full Access Unlocked"
+    },
+    "ios_buyout_source_early_adopter": {
+      "text": "Early Supporter"
+    },
+    "ios_buyout_source_family": {
+      "text": "Family Sharing"
+    },
+    "ios_buyout_source_personal": {
+      "text": "Personal"
+    },
+    "ios_buyout_stat_backed_up_label": {
+      "text": "Saved to computer"
+    },
+    "ios_buyout_stat_freed_label": {
+      "text": "Phone space freed"
+    },
+    "ios_buyout_stat_total_bytes_label": {
+      "text": "Originals backed up"
+    },
+    "ios_buyout_summary_title_expired": {
+      "text": "Your 30-Day Local Backup Summary"
+    },
+    "ios_buyout_summary_title_manual": {
+      "text": "One-Time Unlock. Zero Monthly Fees."
+    },
+    "ios_buyout_unlocked_badge_format": {
+      "text": "Unlocked · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_buyout_unlocked_detail_early_adopter": {
+      "text": "All automatic backup, selective transfer, and phone storage cleanup features are permanently unlocked free for your personal account."
+    },
+    "ios_buyout_unlocked_detail_family": {
+      "text": "All automatic backup, selective transfer, and phone storage cleanup features are permanently unlocked with Apple Family Sharing (up to 6 people)."
+    },
+    "ios_buyout_unlocked_detail_personal": {
+      "text": "All automatic backup, selective transfer, and phone storage cleanup features are permanently unlocked for your personal account."
+    },
+    "ios_buyout_unpaid_purchase_footnote": {
+      "text": "One-time purchase, no subscription. Family Lifetime shares with up to 6 people via Apple Family Sharing."
+    },
+    "ios_buyout_unpaired_close": {
+      "text": "Close"
+    },
+    "ios_buyout_unpaired_settings_title": {
+      "text": "Settings"
+    },
+    "ios_buyout_upgrade_family_footnote": {
+      "text": "Share with up to 6 people via Apple Family Sharing. One-time purchase."
+    },
+    "ios_buyout_upgrade_family_heading": {
+      "text": "Upgrade to Family Sharing"
+    },
+    "ios_buyout_value_local_only_body": {
+      "text": "Nothing is uploaded to any cloud drive—your privacy stays yours."
+    },
+    "ios_buyout_value_local_only_title": {
+      "text": "Originals go straight to your computer"
+    },
+    "ios_buyout_value_never_locked_body": {
+      "text": "Even without buying, backed-up photos stay free to view and save forever."
+    },
+    "ios_buyout_value_never_locked_title": {
+      "text": "Your data is never locked"
+    },
+    "ios_buyout_value_one_time_body": {
+      "text": "No auto-renewals and no hidden monthly fees."
+    },
+    "ios_buyout_value_one_time_title": {
+      "text": "One-time purchase, no cloud rent"
+    },
+    "ios_cleanup_batch_progress": {
+      "text": "Batch {arg1} of {arg2}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_cancel_button": {
+      "text": "Cancel"
+    },
+    "ios_cleanup_cancelled_toast": {
+      "text": "Cancelled. No photos were deleted."
+    },
+    "ios_cleanup_close_button": {
+      "text": "Close"
+    },
+    "ios_cleanup_confirm_action": {
+      "text": "Free up {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_deleting_status": {
+      "text": "Moving to Recently Deleted…"
+    },
+    "ios_cleanup_done_button": {
+      "text": "Done"
+    },
+    "ios_cleanup_empty_filtered_hint": {
+      "text": "{arg1} recent or favorite photos kept. Try a wider range below.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_empty_hint": {
+      "text": "No backed-up photos to free in this range."
+    },
+    "ios_cleanup_empty_title": {
+      "text": "No photos to free up"
+    },
+    "ios_cleanup_entry_estimate": {
+      "text": "About {arg1} to free",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_entry_inline_action": {
+      "text": "Free space"
+    },
+    "ios_cleanup_entry_title": {
+      "text": "Free up phone space"
+    },
+    "ios_cleanup_error_library_unavailable": {
+      "text": "Computer photo library isn't available right now. Try again shortly."
+    },
+    "ios_cleanup_error_not_paired": {
+      "text": "This phone is no longer paired. Pair again to continue."
+    },
+    "ios_cleanup_error_nothing_verified": {
+      "text": "None of the {arg1} photos could be verified on your computer. Nothing was deleted.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_error_partial_title": {
+      "text": "Cleanup stopped early"
+    },
+    "ios_cleanup_error_role_forbidden": {
+      "text": "This device isn't allowed to free up space."
+    },
+    "ios_cleanup_error_timeout_or_connection": {
+      "text": "Lost connection to your computer. No photos were deleted."
+    },
+    "ios_cleanup_error_title": {
+      "text": "Couldn't free up space"
+    },
+    "ios_cleanup_error_upgrade": {
+      "text": "Update P-Pass on your computer first."
+    },
+    "ios_cleanup_excluded_live_incomplete": {
+      "text": "Kept {arg1} Live Photos still finishing backup.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_folder_album_readonly": {
+      "text": "Photos in authorized folders aren't included in phone cleanup."
+    },
+    "ios_cleanup_folder_readonly_hint": {
+      "text": "{arg1} authorized folders ({arg2} backed up) are not included in cleanup.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_footnote_summary": {
+      "text": "Moves to Recently Deleted for 30 days; empty it to free space right away. Also removes from iCloud Photos if enabled."
+    },
+    "ios_cleanup_grid_deselect_all": {
+      "text": "Deselect All"
+    },
+    "ios_cleanup_grid_select_all": {
+      "text": "Select All"
+    },
+    "ios_cleanup_grid_selected_header": {
+      "text": "Selected {arg1} of {arg2} · {arg3}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_hero_subtitle": {
+      "text": "{arg1} backed-up photos · moves to Recently Deleted",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_icloud_confirm_body": {
+      "text": "Moving these to Recently Deleted also removes them from iCloud. Originals stay safe on your computer."
+    },
+    "ios_cleanup_icloud_confirm_continue": {
+      "text": "Continue"
+    },
+    "ios_cleanup_icloud_confirm_title": {
+      "text": "Includes {arg1} iCloud photos",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_nav_title": {
+      "text": "Free Up Space"
+    },
+    "ios_cleanup_none_selected_hint": {
+      "text": "Select photos in the list below to free up space."
+    },
+    "ios_cleanup_none_selected_title": {
+      "text": "No photos selected"
+    },
+    "ios_cleanup_offline_hint": {
+      "text": "Connect to your computer to free up space"
+    },
+    "ios_cleanup_open_settings": {
+      "text": "Open Settings"
+    },
+    "ios_cleanup_partial_confirm_body": {
+      "text": "{arg1} photos weren't confirmed on your computer and will be kept. Free the other {arg2} ({arg3})?",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_partial_confirm_title": {
+      "text": "Some photos weren't verified"
+    },
+    "ios_cleanup_partial_continue": {
+      "text": "Continue"
+    },
+    "ios_cleanup_partial_error_completed": {
+      "text": "{arg1} photos ({arg2}) were already moved to Recently Deleted.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_pending_capability_hint": {
+      "text": "Checking computer… Tap to retry"
+    },
+    "ios_cleanup_photo_access_body": {
+      "text": "Allow access to Photos to check which backed-up photos can move to Recently Deleted."
+    },
+    "ios_cleanup_photo_access_title": {
+      "text": "Photo access needed"
+    },
+    "ios_cleanup_protect_favorites_toggle": {
+      "text": "Protect favorites"
+    },
+    "ios_cleanup_result_partial_cancelled_summary": {
+      "text": "Freed {arg1} in Recently Deleted. Remaining photos stayed on your phone.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_result_partial_cancelled_title": {
+      "text": "Freed {arg1} photos; the rest were cancelled",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_result_skipped_note": {
+      "text": "{arg1} photos were kept in your library.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_result_summary": {
+      "text": "{arg1} photos moved to Recently Deleted. Originals stay on your computer.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_result_title": {
+      "text": "Freed {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_cleanup_result_version_changed_note": {
+      "text": "{arg1} photos were edited on this phone and kept.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_retry_button": {
+      "text": "Try again"
+    },
+    "ios_cleanup_review_list_entry": {
+      "text": "View {arg1} photos to free",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_review_list_entry_partial": {
+      "text": "View {arg1} of {arg2} photos to free",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_cleanup_review_list_title": {
+      "text": "Photos to free"
+    },
+    "ios_cleanup_scanning": {
+      "text": "Checking backed-up photos…"
+    },
+    "ios_cleanup_upgrade_desktop_hint": {
+      "text": "Update P-Pass on your computer to use this"
+    },
+    "ios_cleanup_verifying_status": {
+      "text": "Checking originals on computer…"
+    },
+    "ios_cleanup_window_30d": {
+      "text": "30d+"
+    },
+    "ios_cleanup_window_7d": {
+      "text": "7d+"
+    },
+    "ios_cleanup_window_90d": {
+      "text": "90d+"
+    },
+    "ios_cleanup_window_all": {
+      "text": "All"
+    },
+    "ios_cleanup_window_label": {
+      "text": "Release range"
+    },
+    "ios_live_photo_badge": {
+      "text": "LIVE"
+    },
+    "ios_live_photo_play": {
+      "text": "LIVE · Play"
+    },
+    "ios_live_photo_stop": {
+      "text": "LIVE · Stop"
+    },
+    "ios_live_photo_unavailable": {
+      "text": "Motion clip isn't available right now; showing still photo."
+    },
+    "ios_video_mute": {
+      "text": "Mute"
+    },
+    "ios_video_share_original": {
+      "text": "Share original"
+    },
+    "ios_video_stream_interrupted": {
+      "text": "Video playback connection was interrupted. Reconnect to your computer or try again."
+    },
+    "ios_video_unmute": {
+      "text": "Unmute"
+    },
+    "ios_video_unsupported_codec": {
+      "text": "This phone can't play this video format directly. Share or save the original file to open it in another app."
+    },
+    "ios_viewer_detail_archived_at": {
+      "text": "Archived"
+    },
+    "ios_viewer_detail_archived_at_on_computer": {
+      "text": "Recorded on computer"
+    },
+    "ios_viewer_detail_backup_computer_only": {
+      "text": "Backed up · Computer only"
+    },
+    "ios_viewer_detail_backup_folder_readonly": {
+      "text": "Backed up · Folder source (manage in Files)"
+    },
+    "ios_viewer_detail_backup_kept_on_phone": {
+      "text": "Backed up · Kept in Photos"
+    },
+    "ios_viewer_detail_backup_removable": {
+      "text": "Backed up · Can remove from phone"
+    },
+    "ios_viewer_detail_backup_status": {
+      "text": "Backup status"
+    },
+    "ios_viewer_detail_dimensions": {
+      "text": "Dimensions"
+    },
+    "ios_viewer_detail_duration": {
+      "text": "Duration"
+    },
+    "ios_viewer_detail_filename": {
+      "text": "File name"
+    },
+    "ios_viewer_detail_format": {
+      "text": "Format"
+    },
+    "ios_viewer_detail_format_live_photo": {
+      "text": "Live Photo"
+    },
+    "ios_viewer_detail_format_photo": {
+      "text": "Photo"
+    },
+    "ios_viewer_detail_format_video": {
+      "text": "Video"
+    },
+    "ios_viewer_detail_size": {
+      "text": "File size"
+    },
+    "ios_viewer_detail_source": {
+      "text": "Source device"
+    },
+    "ios_viewer_detail_storage": {
+      "text": "Storage"
+    },
+    "ios_viewer_detail_storage_computer_and_folder": {
+      "text": "Computer and phone folder"
+    },
+    "ios_viewer_detail_storage_computer_and_phone": {
+      "text": "Computer and phone"
+    },
+    "ios_viewer_detail_storage_computer_cached": {
+      "text": "Computer only (original loaded)"
+    },
+    "ios_viewer_detail_storage_computer_only": {
+      "text": "Computer only"
+    },
+    "ios_viewer_detail_taken_at": {
+      "text": "Date taken"
+    },
+    "ios_viewer_detail_title": {
+      "text": "Photo details"
+    },
+    "ios_viewer_detail_unknown": {
+      "text": "Unknown"
+    },
+    "ios_viewer_dock_info": {
+      "text": "Info"
+    },
+    "ios_viewer_dock_loading_original_pct": {
+      "text": "Loading {arg1}%",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "ios_viewer_dock_original_plain": {
+      "text": "Load original"
+    },
+    "ios_viewer_dock_original_size": {
+      "text": "Load {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_viewer_dock_remove": {
+      "text": "Remove"
+    },
+    "ios_viewer_meta_computer_only_plain": {
+      "text": "Computer only"
+    },
+    "ios_viewer_meta_computer_only_size": {
+      "text": "Computer only · {arg1}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_viewer_meta_on_folder": {
+      "text": "Backed up · {arg1} in phone folder",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_viewer_meta_on_folder_plain": {
+      "text": "Backed up · In phone folder"
+    },
+    "ios_viewer_meta_on_phone": {
+      "text": "Backed up · {arg1} on phone",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ]
+    },
+    "ios_viewer_meta_on_phone_plain": {
+      "text": "Backed up · On phone"
+    },
+    "ios_viewer_original_loaded_toast": {
+      "text": "Original loaded"
+    },
+    "language_de": {
+      "text": "Deutsch"
+    },
+    "language_ja": {
+      "text": "日本語"
+    },
+    "more_label": {
+      "text": "More",
+      "override": true
+    },
+    "notice_title": {
+      "text": "Couldn’t finish"
+    },
+    "notif_background_refresh_off_body": {
+      "text": "Backup now runs only while P-Pass is open. You can turn it back on in Settings › General › Background App Refresh."
+    },
+    "notif_background_refresh_off_title": {
+      "text": "Background App Refresh is off"
+    },
+    "notif_background_refresh_restricted_body": {
+      "text": "This iPhone restricts Background App Refresh for P-Pass (possibly Screen Time or device management). Backup now runs only while P-Pass is open."
+    },
+    "notif_media_none_body": {
+      "text": "Photo access is off, so auto backup has stopped. You can change it to “Full Access” anytime in Settings › Privacy & Security › Photos › P-Pass.",
+      "override": true
+    },
+    "notif_media_partial_body": {
+      "text": "Photo access is now limited, so auto backup can't continue. You can change it to “Full Access” anytime in Settings › Privacy & Security › Photos › P-Pass.",
+      "override": true
+    },
+    "ok_got_it": {
+      "text": "OK"
+    },
+    "photos_guide_background": {
+      "text": "Back up in the background",
+      "override": true
+    },
+    "photos_offline_cache_notice": {
+      "text": "Computer unreachable · Showing cached library"
+    },
+    "picked_interrupted": {
+      "text": "Of the {arg1} photos you picked last time, {arg2} weren't sent. Please pick them again.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        }
+      ]
+    },
+    "remove_from_phone_confirm_all": {
+      "text": "Moves {arg1} items to Recently Deleted for 30 days (frees {arg2}). Originals stay on your computer. Also removes from iCloud Photos if enabled.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "string"
+        }
+      ],
+      "override": true
+    },
+    "remove_from_phone_confirm_mixed": {
+      "text": "{arg2} of {arg1} selected items are on this phone and verified safe to remove (frees {arg3}). They move to Recently Deleted; originals stay on your computer. Also removes from iCloud Photos if enabled.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "string"
+        }
+      ],
+      "override": true
+    },
+    "remove_from_phone_confirm_single": {
+      "text": "Moves this item to Recently Deleted for 30 days (frees {arg1}). Original stays on your computer. Also removes from iCloud Photos if enabled.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "string"
+        }
+      ],
+      "override": true
+    },
+    "remove_from_phone_confirm_single_plain": {
+      "text": "Moves this item to Recently Deleted for 30 days. Original stays on your computer. Also removes from iCloud Photos if enabled.",
+      "override": true
+    },
+    "review_prompt_banner_action": {
+      "text": "Review"
+    },
+    "review_prompt_banner_body": {
+      "text": "{arg1} photos backed up. If P-Pass helps, please leave a review.",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        }
+      ]
+    },
+    "review_prompt_banner_close": {
+      "text": "Dismiss rating prompt"
+    },
+    "rule_notify_denied_hint": {
+      "text": "Notifications are off in system Settings. Tap the switch to open Settings."
+    },
+    "scan_camera_unavailable": {
+      "text": "Camera unavailable. Enter the pairing code to connect."
+    },
+    "scan_local_network_note": {
+      "text": "After scanning, iPhone asks for Local Network access. If you allow it, photos go straight to your computer on the same Wi‑Fi, which is faster."
+    },
+    "setting_cache_clear": {
+      "text": "Clear cache"
+    },
+    "setting_cache_cleared": {
+      "text": "Cache cleared"
+    },
+    "setting_rate_app": {
+      "text": "Review on the App Store"
+    },
+    "state_fetching_icloud": {
+      "text": "Getting original from iCloud {arg1}% · {arg2} of {arg3}",
+      "args": [
+        {
+          "name": "arg1",
+          "type": "int"
+        },
+        {
+          "name": "arg2",
+          "type": "int"
+        },
+        {
+          "name": "arg3",
+          "type": "int"
+        }
+      ]
+    },
+    "state_waiting_execution_blocked": {
+      "text": "iOS paused the backup when you left P-Pass. It resumes when you return."
+    },
+    "state_waiting_local_storage_full": {
+      "text": "This phone is out of storage. Free up space to resume backup."
+    },
+    "state_waiting_original_unavailable": {
+      "text": "Some originals are in iCloud. They are downloaded and backed up when online."
+    },
+    "state_waiting_source_unavailable": {
+      "text": "A backup source is temporarily unavailable. Backup resumes once it is accessible again.",
+      "override": true
+    }
+  }
+}
