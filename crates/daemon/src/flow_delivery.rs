@@ -21,22 +21,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use core_index::{
-    device_dir, IncomingFile, IndexError, IngestOutcome, Ingestor, SupersedeApplied, SupersedeCheck,
+    device_dir, verify_durable_copy_background, verify_durable_copy_inline,
+    BackgroundVerifyOutcome, IncomingFile, IndexError, IngestOutcome, Ingestor,
+    InlineVerifyOutcome, PublishTestHooks, SupersedeApplied, SupersedeCheck, VerifiedDurableCopy,
+    VerifiedFileIdentity, INLINE_DURABLE_VERIFY_CONCURRENCY, INLINE_DURABLE_VERIFY_MAX_BYTES,
 };
 use platform::PlatformAdapter as _;
 use proto::{
     DesktopHealth, FlowCompletionReceipt, FlowFetchRequest, FlowStatusReply, FlowSupersedeReply,
     FlowSupersedeRequest, FlowTupleRef, Reason, SupersedeRefusal,
 };
-use storage::{Db, FlowGrant, FlowGrantState};
+use storage::{Db, DbGrantSnapshot, FlowGrant, FlowGrantState, FlowRebindOutcome};
 use transport::{Blobs, ConnectionStatus, NodeId, PeerAddr};
 
 use crate::awake::AwakeHold;
 use crate::events::{EventBus, Throttle, DEFAULT_THROTTLE_WINDOW};
+use crate::layout::{TrustedLibraryRoot, TrustedRootLease};
 use crate::stats;
 use crate::subscriptions::SubscriptionRegistry;
 use crate::thumb_pregen::ThumbPregen;
@@ -47,6 +51,9 @@ type FetchLocks = Arc<Mutex<HashMap<[u8; 32], PeerFetchLock>>>;
 type HashFlights = Arc<Mutex<HashMap<([u8; 32], [u8; 32]), HashEntry>>>;
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 type FreeSpaceProbe = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+type VolumeIdProbe = Arc<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
+type AsyncUnitHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 type StageHook = Arc<
     dyn Fn(FetchStage) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
         + Send
@@ -383,77 +390,239 @@ fn emit_device_changed(events: Option<&EventBus>) {
     }
 }
 
-/// NET-06: process-local registry of the native-fetch task currently running
-/// for one exact grant tuple, so `flow.suspend`/`flow.cancel_tuple` (or a
-/// superseding retry) can interrupt it from a concurrent RPC. Keyed by
-/// (peer, queue_sequence, lease_token) — deliberately NOT by content_hash:
-/// distinct devices (or a retried lease on the same device) can independently
-/// hold a grant for the same content, and suspending one must never abort
-/// another device's unrelated transfer. Same tuple-identity discipline as
-/// [`FlowPathRegistry`].
-///
-/// Uses `tokio_util::sync::CancellationToken` — the same primitive
-/// `SubscriptionRegistry` (SYNC-03) already established in this codebase for
-/// "cancel a task from outside" — instead of `JoinHandle::abort()`. This is a
-/// deliberate choice over raw abort: `abort()` drops the task's future at an
-/// arbitrary await point, so any cleanup code that runs *after* the awaited
-/// work needs a `Drop`-based guard to survive that (a real trap; see the
-/// card's review history). A `CancellationToken` observed through
-/// `tokio::select!` is cooperative — the surrounding async block always
-/// finishes executing past the `select!`, so ordinary sequential cleanup
-/// code after it is never skipped. This sidesteps the abort/Drop-guard
-/// problem architecturally instead of working around it.
+/// #2480：按物理卷索引的进程内并发空间预留账本，防止多个并发尝试各自查询磁盘剩余空间导致双算可用容量。
 #[derive(Clone, Default)]
-pub struct FlowTaskRegistry {
-    entries: Arc<Mutex<HashMap<TaskKey, TaskEntry>>>,
-    /// #1078: in-flight fetch keyed by (control peer, content hash) — the
-    /// same phone offering two records with the same content coalesce into
-    /// one download, while two distinct devices keep their transfers
-    /// independent (suspending one must never touch the other). The value is
-    /// the exit signal of the fetch currently pulling that hash; a coalesced
-    /// waiter awaits it instead of starting a second fetch.
-    hashes: HashFlights,
-    next_generation: Arc<AtomicU64>,
+struct VolumeSpaceLedger {
+    reserved: Arc<Mutex<HashMap<u64, u64>>>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct TaskKey {
-    peer: [u8; 32],
-    queue_sequence: i64,
-    lease_token: String,
-}
+impl VolumeSpaceLedger {
+    fn try_reserve(
+        &self,
+        reqs: &[(u64, PathBuf, u64)],
+        free_space: &FreeSpaceProbe,
+    ) -> Result<VolumeSpaceReservation, DeliveryError> {
+        let mut map = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        let mut grants = Vec::with_capacity(reqs.len());
+        for (vol_id, probe_path, payload) in reqs {
+            if *payload == 0 {
+                continue;
+            }
+            if let Some(free) = free_space(probe_path) {
+                let already = map.get(vol_id).copied().unwrap_or(0);
+                let net_free = free.saturating_sub(already);
+                let needed = payload.saturating_add(SPACE_RESERVE_BYTES);
+                if net_free < needed {
+                    return Err(DeliveryError::InsufficientSpace {
+                        needed,
+                        free: net_free,
+                    });
+                }
+            }
+            grants.push((*vol_id, *payload));
+        }
+        for (vol_id, payload) in &grants {
+            let entry = map.entry(*vol_id).or_insert(0);
+            *entry = entry.saturating_add(*payload);
+        }
+        Ok(VolumeSpaceReservation {
+            ledger: self.clone(),
+            grants,
+        })
+    }
 
-impl TaskKey {
-    fn of(peer: NodeId, grant: &FlowGrant) -> Self {
-        Self {
-            peer: peer.0,
-            queue_sequence: grant.queue_sequence,
-            lease_token: grant.lease_token.clone(),
+    fn reserved_bytes(&self, vol_id: u64) -> u64 {
+        self.reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&vol_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn release(&self, grants: &[(u64, u64)]) {
+        let mut map = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
+        for (vol_id, amount) in grants {
+            if let Some(entry) = map.get_mut(vol_id) {
+                *entry = entry.saturating_sub(*amount);
+                if *entry == 0 {
+                    map.remove(vol_id);
+                }
+            }
         }
     }
 }
 
-struct TaskEntry {
-    token: CancellationToken,
-    generation: u64,
-    /// #1084: fired by the task itself when it has actually ended (success,
-    /// error, cancel, panic or runtime shutdown — it is a drop guard held by
-    /// the task). Cancelling `token` only *asks* the task to stop;
-    /// `interrupt*` hand this back so callers wait for the stop to happen.
-    exited: CancellationToken,
+/// #2480：单次交付尝试持有的同卷/跨卷空间预留 RAII 句柄；正常结案、失败或取消退出时自动归还。
+struct VolumeSpaceReservation {
+    ledger: VolumeSpaceLedger,
+    grants: Vec<(u64, u64)>,
 }
 
-/// #1078: an entry in the hash-keyed in-flight map. `exited` is the exit
-/// signal of the fetch pulling this hash; `generation` disambiguates a stale
-/// entry left by a finished fetch from a newer claim.
+impl VolumeSpaceReservation {
+    fn empty(ledger: VolumeSpaceLedger) -> Self {
+        Self {
+            ledger,
+            grants: Vec::new(),
+        }
+    }
+}
+
+impl Drop for VolumeSpaceReservation {
+    fn drop(&mut self) {
+        if !self.grants.is_empty() {
+            self.ledger.release(&self.grants);
+            self.grants.clear();
+        }
+    }
+}
+
+/// #2480：受限库根句柄包装——优先直接复用 `2478-A` 的 [`TrustedRootLease`]；卸载/退出显式失效时
+/// fail-closed 返回 `LibraryUnavailable`；未配置锚点的旧库或纯单测夹具按本次调用打开受限根句柄。
+enum FlowRootHandle {
+    Lease(TrustedRootLease),
+    Scoped(platform::PinnedLibraryRoot),
+}
+
+impl FlowRootHandle {
+    fn pinned_root(&self) -> &platform::PinnedLibraryRoot {
+        match self {
+            Self::Lease(lease) => lease.pinned_root(),
+            Self::Scoped(pinned) => pinned,
+        }
+    }
+}
+
+/// #2480：分离「携带新 `provider` 票据的明确 `offer`」与「无票据只读 `status` 验盘」的数据结构，
+/// 严禁用必须带 `provider` 的 `FlowFetchRequest` 装载无票据验盘。
+#[derive(Clone)]
+enum VerifyTrigger {
+    OfferWithProvider {
+        grant: Box<FlowGrant>,
+        request: Box<FlowFetchRequest>,
+    },
+    StatusOnly(FlowTupleRef),
+}
+
+/// #2480：单一 per-tuple `TupleAttemptSlot` 掌管的四阶段所有权（无第二套旁路待验表）。
+#[derive(Clone)]
+enum TupleOwnerPhase {
+    /// 历史 `completed` 行正在后台流式验盘（SQLite 保持原 `completed` 与原 `receipt_id` 不动）。
+    VerifyingCompleted { db_snap: DbGrantSnapshot },
+    /// 待验途中被 `suspend` 暂停（驻槽屏蔽陈旧回执，等下次明确 `offer`）。
+    VerifySuspended { db_snap: DbGrantSnapshot },
+    /// 活跃拉取 / `#1668` 同 hash 合并复用 / 导出 / 入库提交（`state = 'active'`）。
+    ActiveDelivery,
+    /// 已证坏件但尚无新 `provider` 票据（保留历史 `completed` 行，对匹配 `lease` 的 `status` 返 `cancelled`）。
+    CorruptAwaitingOffer { db_snap: DbGrantSnapshot },
+}
+
+/// 超过 16 MiB 或信号量满额转后台验盘成功后，向紧随其后的**单次** `status` 轮询移交结果的一次性票据。
+///
+/// 绝非进程内完成布尔缓存：单次消费即从槽位移除，且消费时仍须相对可信根执行轻量 `fstatat` 复核
+/// `(dev_or_vol, ino_or_file_id, bytes, mtime_ns)`；任何后续 `status` 均须重新按实盘证据核验。
+struct VerifyReadyOnce {
+    db_snap: DbGrantSnapshot,
+    rel_path: String,
+    identity: VerifiedFileIdentity,
+    expires_at: std::time::Instant,
+}
+
+const VERIFY_READY_ONCE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// #2480：按 `(peer, pairing_id, queue_sequence)` 唯一索引的元组单槽键。
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TupleSlotKey {
+    peer: [u8; 32],
+    pairing_id: String,
+    queue_sequence: i64,
+}
+
+impl TupleSlotKey {
+    fn of_grant(peer: NodeId, grant: &FlowGrant) -> Self {
+        Self {
+            peer: peer.0,
+            pairing_id: grant.pairing_id.clone(),
+            queue_sequence: grant.queue_sequence,
+        }
+    }
+
+    fn of_tuple(peer: NodeId, tuple: &FlowTupleRef) -> Self {
+        Self {
+            peer: peer.0,
+            pairing_id: tuple.pairing_id.clone(),
+            queue_sequence: tuple.queue_sequence as i64,
+        }
+    }
+}
+
+struct TupleAttemptSlot {
+    owner_gen: u64,
+    reserved_gen: u64,
+    lease_token: String,
+    phase: Option<TupleOwnerPhase>,
+    committing: bool,
+    commit_settled: Arc<Notify>,
+    cancel: CancellationToken,
+    exited: Option<CancellationToken>,
+    task_running: bool,
+    ready_once: Option<VerifyReadyOnce>,
+}
+
+impl TupleAttemptSlot {
+    fn empty() -> Self {
+        Self {
+            owner_gen: 0,
+            reserved_gen: 0,
+            lease_token: String::new(),
+            phase: None,
+            committing: false,
+            commit_settled: Arc::new(Notify::new()),
+            cancel: CancellationToken::new(),
+            exited: None,
+            task_running: false,
+            ready_once: None,
+        }
+    }
+
+    fn is_garbage(&self) -> bool {
+        !self.task_running
+            && !self.committing
+            && self.phase.is_none()
+            && self.ready_once.is_none()
+            && self.owner_gen == self.reserved_gen
+    }
+}
+
+/// #2480：进入第一处不可逆文件发布前获取的提交阶段守卫；析构时释放 `committing` 并唤醒后继等待者。
+struct CommitGuard {
+    tasks: FlowTaskRegistry,
+    key: TupleSlotKey,
+    owner_gen: u64,
+}
+
+impl Drop for CommitGuard {
+    fn drop(&mut self) {
+        self.tasks.leave_commit(&self.key, self.owner_gen);
+    }
+}
+
+/// NET-06 / #2480：每个 `(peer, pairing_id, queue_sequence)` 唯一的单槽所有权注册表。
+#[derive(Clone, Default)]
+pub struct FlowTaskRegistry {
+    slots: Arc<Mutex<HashMap<TupleSlotKey, TupleAttemptSlot>>>,
+    /// #1078: in-flight fetch keyed by (control peer, content hash).
+    hashes: HashFlights,
+    next_generation: Arc<AtomicU64>,
+}
+
+/// #1078: an entry in the hash-keyed in-flight map.
 struct HashEntry {
     exited: CancellationToken,
     generation: u64,
 }
 
-/// #1078: a claim on one (peer, hash) in-flight fetch. Dropping it releases
-/// the claim (generation-checked, so an older task's exit never removes a
-/// newer claim), letting the next offer become the fetch owner.
+/// #1078: a claim on one (peer, hash) in-flight fetch.
 struct HashFlight {
     tasks: FlowTaskRegistry,
     peer: [u8; 32],
@@ -468,29 +637,24 @@ impl Drop for HashFlight {
     }
 }
 
-/// #1668: how a background delivery task ended — it pulled the bytes itself,
-/// or it coalesced onto another tuple's in-flight fetch of the same content
-/// and only had to write this tuple's durable receipt.
+/// #1668: how a background delivery task ended.
 enum FetchTaskOutcome {
     Fetched(FlowCompletionReceipt),
     Reused,
 }
 
-/// #1084: the exit signals of interrupted tasks. Awaiting it is the standard
-/// cancel-and-await: once it returns, the interrupted fetch tasks have ended
-/// and no longer pull bytes, so the caller may answer "stopped" truthfully
-/// and a respawn for the same tuple cannot overlap the old task.
-/// Held by a running fetch task; dropping it is the task's exit.
+/// 后台任务（`ActiveDelivery` 或 `VerifyingCompleted`）的退出守卫：
+/// 仅在 `slot.owner_gen == self.owner_gen` 时清理运行态并唤醒等待 `exited` 的调用方。
 struct TaskExit {
     tasks: FlowTaskRegistry,
-    key: TaskKey,
-    generation: u64,
+    key: TupleSlotKey,
+    owner_gen: u64,
     exited: CancellationToken,
 }
 
 impl Drop for TaskExit {
     fn drop(&mut self) {
-        self.tasks.unregister(&self.key, self.generation);
+        self.tasks.on_task_exit(&self.key, self.owner_gen);
         self.exited.cancel();
     }
 }
@@ -510,56 +674,482 @@ impl Interrupted {
     }
 }
 
+/// `status` 读取单槽时观察到的已决/进行中阶段。
+enum CompletedSlotObservation {
+    None,
+    VerifySuspended,
+    CorruptAwaitingOffer,
+    VerifyingRunning,
+    ReadyOnce(VerifyReadyOnce),
+}
+
 impl FlowTaskRegistry {
-    /// True if a task is currently registered (running) for this exact tuple.
-    fn is_running(&self, peer: NodeId, grant: &FlowGrant) -> bool {
-        self.entries
-            .lock()
-            .expect("flow task registry lock")
-            .contains_key(&TaskKey::of(peer, grant))
+    fn next_gen(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// NET-15: atomic "register only if absent". The spawn path's check-
-    /// then-register used to be two separate lock acquisitions, so two
-    /// concurrent spawns for the same tuple could both pass the check and
-    /// double-spawn competing fetch tasks. `status()`'s restart respawn
-    /// adds a new concurrent spawn source, making the atomic form
-    /// structural rather than theoretical. Does not change the key
-    /// structure or any existing semantics.
-    fn try_register(
+    /// True if a background task is currently running for this exact `(tuple, lease_token)`.
+    fn is_running(&self, peer: NodeId, grant: &FlowGrant) -> bool {
+        let key = TupleSlotKey::of_grant(peer, grant);
+        let slots = self.slots.lock().expect("flow task registry lock");
+        slots
+            .get(&key)
+            .is_some_and(|s| s.task_running && s.lease_token == grant.lease_token)
+    }
+
+    /// True if a live, non-cancelled `ActiveDelivery` task is already running for this exact lease.
+    fn is_live_active_for_lease(&self, key: &TupleSlotKey, lease_token: &str) -> bool {
+        let slots = self.slots.lock().expect("flow task registry lock");
+        slots.get(key).is_some_and(|s| {
+            s.task_running
+                && s.lease_token == lease_token
+                && !s.cancel.is_cancelled()
+                && matches!(s.phase, Some(TupleOwnerPhase::ActiveDelivery))
+        })
+    }
+
+    /// 等待当前槽位退出提交阶段（锁外等待，避免 missed-wakeup）。
+    async fn wait_until_not_committing(&self, key: &TupleSlotKey) {
+        loop {
+            let notified = {
+                let slots = self.slots.lock().expect("flow task registry lock");
+                match slots.get(key) {
+                    Some(slot) if slot.committing => {
+                        Some(Arc::clone(&slot.commit_settled).notified_owned())
+                    }
+                    _ => None,
+                }
+            };
+            match notified {
+                Some(n) => n.await,
+                None => return,
+            }
+        }
+    }
+
+    /// 预约本槽位的新尝试代次，并通知仍在运行的前任任务退出（不持锁等待）。
+    async fn reserve_and_stop_previous(&self, key: &TupleSlotKey) -> u64 {
+        loop {
+            let wait_action = {
+                let mut slots = self.slots.lock().expect("flow task registry lock");
+                let slot = slots
+                    .entry(key.clone())
+                    .or_insert_with(TupleAttemptSlot::empty);
+                if slot.committing {
+                    Err(Arc::clone(&slot.commit_settled).notified_owned())
+                } else {
+                    let my_res = self.next_gen();
+                    slot.reserved_gen = my_res;
+                    slot.ready_once = None;
+                    let old_exited = if slot.task_running {
+                        slot.cancel.cancel();
+                        slot.exited.clone()
+                    } else {
+                        None
+                    };
+                    Ok((my_res, old_exited))
+                }
+            };
+            match wait_action {
+                Err(commit_notified) => commit_notified.await,
+                Ok((my_res, old_exited)) => {
+                    if let Some(exited) = old_exited {
+                        exited.cancelled().await;
+                    }
+                    return my_res;
+                }
+            }
+        }
+    }
+
+    /// 跨等待后校验 `reserved_gen` 仍为当前预约。
+    fn is_reserved_current(&self, key: &TupleSlotKey, reserved_gen: u64) -> bool {
+        let slots = self.slots.lock().expect("flow task registry lock");
+        slots
+            .get(key)
+            .is_some_and(|s| s.reserved_gen == reserved_gen && !s.committing)
+    }
+
+    /// 跨等待后核对 `reserved_gen` 仍当前并安装新后台任务所有权；失配返 `None`。
+    fn install_task_if_reserved(
         &self,
-        peer: NodeId,
-        grant: &FlowGrant,
-    ) -> Option<(CancellationToken, u64, CancellationToken)> {
-        let mut entries = self.entries.lock().expect("flow task registry lock");
-        if entries.contains_key(&TaskKey::of(peer, grant)) {
+        key: &TupleSlotKey,
+        reserved_gen: u64,
+        lease_token: String,
+        phase: TupleOwnerPhase,
+    ) -> Option<(u64, CancellationToken, CancellationToken)> {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots.get_mut(key)?;
+        if slot.reserved_gen != reserved_gen || slot.committing || slot.task_running {
             return None;
         }
-        let (token, generation, exited) = self.fresh_entry();
-        entries.insert(
-            TaskKey::of(peer, grant),
-            TaskEntry {
-                token: token.clone(),
-                generation,
-                exited: exited.clone(),
-            },
-        );
-        Some((token, generation, exited))
+        let cancel = CancellationToken::new();
+        let exited = CancellationToken::new();
+        slot.owner_gen = reserved_gen;
+        slot.lease_token = lease_token;
+        slot.phase = Some(phase);
+        slot.cancel = cancel.clone();
+        slot.exited = Some(exited.clone());
+        slot.task_running = true;
+        slot.ready_once = None;
+        Some((reserved_gen, cancel, exited))
     }
 
-    fn fresh_entry(&self) -> (CancellationToken, u64, CancellationToken) {
-        (
-            CancellationToken::new(),
-            self.next_generation.fetch_add(1, Ordering::Relaxed),
-            CancellationToken::new(),
-        )
+    /// 原子尝试安装 `ActiveDelivery`（供 `status` 重启续拉使用，若已有活跃任务或预约则不重复启动）。
+    fn try_install_active_if_idle(
+        &self,
+        key: &TupleSlotKey,
+        lease_token: String,
+    ) -> Option<(u64, CancellationToken, CancellationToken)> {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots
+            .entry(key.clone())
+            .or_insert_with(TupleAttemptSlot::empty);
+        if slot.task_running || slot.committing || slot.owner_gen != slot.reserved_gen {
+            return None;
+        }
+        let gen = self.next_gen();
+        let cancel = CancellationToken::new();
+        let exited = CancellationToken::new();
+        slot.owner_gen = gen;
+        slot.reserved_gen = gen;
+        slot.lease_token = lease_token;
+        slot.phase = Some(TupleOwnerPhase::ActiveDelivery);
+        slot.cancel = cancel.clone();
+        slot.exited = Some(exited.clone());
+        slot.task_running = true;
+        slot.ready_once = None;
+        Some((gen, cancel, exited))
     }
 
-    /// #1078: atomically claim (peer, hash) for a fetch, storing its exit
-    /// signal. `Ok(generation)` means this caller is the owner (spawn the
-    /// fetch and hold a [`HashFlight`] for the returned generation);
-    /// `Err(exited)` means a fetch for this peer's hash is already running —
-    /// await it instead of spawning a second download of the same content.
+    /// 原子尝试安装 `VerifyingCompleted(StatusOnly)`（仅在空闲无预约时安装，已有进行中的验盘则共享）。
+    fn try_install_status_verify_if_idle(
+        &self,
+        key: &TupleSlotKey,
+        lease_token: String,
+        db_snap: DbGrantSnapshot,
+    ) -> Option<(u64, CancellationToken, CancellationToken)> {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots
+            .entry(key.clone())
+            .or_insert_with(TupleAttemptSlot::empty);
+        if slot.task_running || slot.committing || slot.owner_gen != slot.reserved_gen {
+            return None;
+        }
+        let gen = self.next_gen();
+        let cancel = CancellationToken::new();
+        let exited = CancellationToken::new();
+        slot.owner_gen = gen;
+        slot.reserved_gen = gen;
+        slot.lease_token = lease_token;
+        slot.phase = Some(TupleOwnerPhase::VerifyingCompleted { db_snap });
+        slot.cancel = cancel.clone();
+        slot.exited = Some(exited.clone());
+        slot.task_running = true;
+        slot.ready_once = None;
+        Some((gen, cancel, exited))
+    }
+
+    /// 第一处不可逆文件发布前的最终内存裁决门：仅当 `owner_gen` 仍当前且未取消时置 `committing = true`。
+    fn enter_commit(&self, key: &TupleSlotKey, owner_gen: u64) -> Option<CommitGuard> {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots.get_mut(key)?;
+        if slot.owner_gen != owner_gen || slot.cancel.is_cancelled() || slot.committing {
+            return None;
+        }
+        slot.committing = true;
+        Some(CommitGuard {
+            tasks: self.clone(),
+            key: key.clone(),
+            owner_gen,
+        })
+    }
+
+    fn leave_commit(&self, key: &TupleSlotKey, owner_gen: u64) {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        if let Some(slot) = slots.get_mut(key) {
+            if slot.owner_gen == owner_gen && slot.committing {
+                slot.committing = false;
+                slot.commit_settled.notify_waiters();
+            }
+        }
+    }
+
+    /// 跨等待后校验当前后台任务是否仍是有效所有者且未被取消。
+    fn is_current_owner_and_live(&self, key: &TupleSlotKey, owner_gen: u64) -> bool {
+        let slots = self.slots.lock().expect("flow task registry lock");
+        slots
+            .get(key)
+            .is_some_and(|s| s.owner_gen == owner_gen && !s.cancel.is_cancelled())
+    }
+
+    /// 后台验盘检出坏件且由 `OfferWithProvider` 触发、CAS 重开成功后，同代次无缝切换至 `ActiveDelivery`。
+    fn promote_verify_to_active_if_owner(
+        &self,
+        key: &TupleSlotKey,
+        owner_gen: u64,
+        lease_token: String,
+    ) -> bool {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let Some(slot) = slots.get_mut(key) else {
+            return false;
+        };
+        if slot.owner_gen != owner_gen || slot.cancel.is_cancelled() {
+            return false;
+        }
+        slot.lease_token = lease_token;
+        slot.phase = Some(TupleOwnerPhase::ActiveDelivery);
+        true
+    }
+
+    /// 后台任务完成时仅在仍为当前 `owner_gen` 且未取消时落位目标状态（如 `CorruptAwaitingOffer` 或一次性 `ready_once`）。
+    fn settle_verify_if_owner(
+        &self,
+        key: &TupleSlotKey,
+        owner_gen: u64,
+        next_phase: Option<TupleOwnerPhase>,
+        ready_once: Option<VerifyReadyOnce>,
+    ) -> bool {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let Some(slot) = slots.get_mut(key) else {
+            return false;
+        };
+        if slot.owner_gen != owner_gen || slot.cancel.is_cancelled() {
+            return false;
+        }
+        slot.phase = next_phase;
+        slot.ready_once = ready_once;
+        true
+    }
+
+    /// 内联 `status` 验盘发现坏件时写入 `CorruptAwaitingOffer`（仅在槽位未被活跃任务或新预约占据时写入）。
+    fn record_corrupt_awaiting_offer_if_idle(
+        &self,
+        key: &TupleSlotKey,
+        lease_token: String,
+        db_snap: DbGrantSnapshot,
+    ) {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots
+            .entry(key.clone())
+            .or_insert_with(TupleAttemptSlot::empty);
+        if slot.task_running || slot.committing || slot.owner_gen != slot.reserved_gen {
+            return;
+        }
+        let gen = self.next_gen();
+        slot.owner_gen = gen;
+        slot.reserved_gen = gen;
+        slot.lease_token = lease_token;
+        slot.phase = Some(TupleOwnerPhase::CorruptAwaitingOffer { db_snap });
+        slot.ready_once = None;
+    }
+
+    /// 健康重绑成功后清理旧快照对应的静止状态（`CorruptAwaitingOffer` / `VerifySuspended` / `ready_once`），
+    /// 绝不干扰已接管的活跃任务。
+    fn clear_quiescent_matching_snap(&self, key: &TupleSlotKey, db_snap: &DbGrantSnapshot) {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let Some(slot) = slots.get_mut(key) else {
+            return;
+        };
+        if slot.task_running || slot.committing || slot.owner_gen != slot.reserved_gen {
+            return;
+        }
+        let matches = match &slot.phase {
+            Some(
+                TupleOwnerPhase::CorruptAwaitingOffer { db_snap: s }
+                | TupleOwnerPhase::VerifySuspended { db_snap: s },
+            ) => s == db_snap,
+            _ => false,
+        };
+        if matches {
+            slot.phase = None;
+        }
+        if slot
+            .ready_once
+            .as_ref()
+            .is_some_and(|r| &r.db_snap == db_snap)
+        {
+            slot.ready_once = None;
+        }
+        if slot.is_garbage() {
+            slots.remove(key);
+        }
+    }
+
+    /// `status` 查询历史 `completed` 行时读取单槽现态；一次性 `ready_once` 被消费即清除。
+    fn observe_completed_slot(
+        &self,
+        key: &TupleSlotKey,
+        db_snap: &DbGrantSnapshot,
+    ) -> CompletedSlotObservation {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let Some(slot) = slots.get_mut(key) else {
+            return CompletedSlotObservation::None;
+        };
+        if let Some(ready) = slot.ready_once.take() {
+            if ready.db_snap == *db_snap && ready.expires_at > std::time::Instant::now() {
+                if slot.is_garbage() {
+                    slots.remove(key);
+                }
+                return CompletedSlotObservation::ReadyOnce(ready);
+            }
+        }
+        match &slot.phase {
+            Some(TupleOwnerPhase::VerifySuspended { db_snap: s }) if s == db_snap => {
+                CompletedSlotObservation::VerifySuspended
+            }
+            Some(TupleOwnerPhase::CorruptAwaitingOffer { db_snap: s }) if s == db_snap => {
+                CompletedSlotObservation::CorruptAwaitingOffer
+            }
+            Some(TupleOwnerPhase::VerifyingCompleted { db_snap: s, .. })
+                if s == db_snap && slot.task_running =>
+            {
+                CompletedSlotObservation::VerifyingRunning
+            }
+            _ => {
+                if slot.is_garbage() {
+                    slots.remove(key);
+                }
+                CompletedSlotObservation::None
+            }
+        }
+    }
+
+    /// 任务退出守卫回调：仅在 `owner_gen` 仍匹配时清除运行态。
+    fn on_task_exit(&self, key: &TupleSlotKey, owner_gen: u64) {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let remove = if let Some(slot) = slots.get_mut(key) {
+            if slot.owner_gen == owner_gen {
+                slot.task_running = false;
+                slot.exited = None;
+                if slot.committing {
+                    slot.committing = false;
+                    slot.commit_settled.notify_waiters();
+                }
+                // 活跃阶段退出时若未转为静止态（如 CorruptAwaitingOffer / VerifySuspended），清空 phase。
+                if matches!(
+                    slot.phase,
+                    Some(
+                        TupleOwnerPhase::ActiveDelivery
+                            | TupleOwnerPhase::VerifyingCompleted { .. }
+                    )
+                ) {
+                    slot.phase = None;
+                }
+                slot.is_garbage()
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            slots.remove(key);
+        }
+    }
+
+    /// #2480：`suspend` 仅中断匹配 `lease_token` 的当前任务，等其退出后再次核对 `owner_gen` 与
+    /// `reserved_gen` 仍未变化才写入 `VerifySuspended`；等待期间若被新尝试 B 接管（即便同 `lease`），
+    /// 保守退出绝不误停 B。
+    async fn suspend_matching_lease(&self, key: &TupleSlotKey, lease_token: &str) {
+        let captured = {
+            let mut slots = self.slots.lock().expect("flow task registry lock");
+            let Some(slot) = slots.get_mut(key) else {
+                return;
+            };
+            if slot.lease_token != lease_token {
+                return;
+            }
+            slot.ready_once = None;
+            if !slot.task_running {
+                if slot.is_garbage() {
+                    slots.remove(key);
+                }
+                return;
+            }
+            let target_gen = slot.owner_gen;
+            let verifying_snap = match &slot.phase {
+                Some(TupleOwnerPhase::VerifyingCompleted { db_snap, .. }) => Some(db_snap.clone()),
+                _ => None,
+            };
+            let commit_wait = if slot.committing {
+                Some(Arc::clone(&slot.commit_settled).notified_owned())
+            } else {
+                slot.cancel.cancel();
+                None
+            };
+            let exited = slot.exited.clone();
+            (target_gen, verifying_snap, commit_wait, exited)
+        };
+        let (target_gen, verifying_snap, commit_wait, exited) = captured;
+        if let Some(n) = commit_wait {
+            n.await;
+        }
+        if let Some(ex) = exited {
+            ex.cancelled().await;
+        }
+        // 等待后重新校验捕获的 owner_gen 与 reserved_gen 仍当前；失配说明新尝试 B 已接管，保守放行。
+        if let Some(snap) = verifying_snap {
+            let mut slots = self.slots.lock().expect("flow task registry lock");
+            let slot = slots
+                .entry(key.clone())
+                .or_insert_with(TupleAttemptSlot::empty);
+            if (slot.owner_gen == target_gen && slot.reserved_gen == target_gen)
+                || (slot.owner_gen == 0 && slot.reserved_gen == 0)
+            {
+                // 若 TaskExit 已移除了空槽，仍仅在无新接管者时落位 VerifySuspended。
+                if slot.owner_gen == 0 {
+                    slot.owner_gen = target_gen;
+                    slot.reserved_gen = target_gen;
+                    slot.lease_token = lease_token.to_string();
+                }
+                slot.phase = Some(TupleOwnerPhase::VerifySuspended { db_snap: snap });
+                slot.task_running = false;
+                slot.exited = None;
+                slot.ready_once = None;
+            }
+        }
+    }
+
+    /// 显式整单取消：若当前任务已进 `committing` 则先锁外等待结案；否则推进 `reserved_gen` 并取消当前尝试，
+    /// 保证取消与首次不可逆文件发布争抢中，赢在发布前时 0 落盘。
+    async fn cancel_for_tuple(
+        &self,
+        key: &TupleSlotKey,
+        lease_token: &str,
+    ) -> Option<CancellationToken> {
+        loop {
+            let step = {
+                let mut slots = self.slots.lock().expect("flow task registry lock");
+                let slot = slots.get_mut(key)?;
+                if slot.committing {
+                    Err(Arc::clone(&slot.commit_settled).notified_owned())
+                } else if slot.lease_token == lease_token {
+                    let cancel_gen = self.next_gen();
+                    slot.reserved_gen = cancel_gen;
+                    slot.cancel.cancel();
+                    slot.ready_once = None;
+                    let exited = slot.exited.clone();
+                    if !slot.task_running {
+                        slot.owner_gen = cancel_gen;
+                        slot.phase = None;
+                        if slot.is_garbage() {
+                            slots.remove(key);
+                        }
+                    }
+                    Ok(exited)
+                } else {
+                    Ok(None)
+                }
+            };
+            match step {
+                Err(commit_notified) => commit_notified.await,
+                Ok(exited) => return exited,
+            }
+        }
+    }
+
+    /// #1078: atomically claim (peer, hash) for a fetch.
     fn claim_hash(
         &self,
         peer: [u8; 32],
@@ -570,16 +1160,14 @@ impl FlowTaskRegistry {
         match hashes.get(&(peer, hash)) {
             Some(entry) => Err(entry.exited.clone()),
             None => {
-                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                let generation = self.next_gen();
                 hashes.insert((peer, hash), HashEntry { exited, generation });
                 Ok(generation)
             }
         }
     }
 
-    /// #1078: release a (peer, hash) claim made by [`Self::claim_hash`], but
-    /// only if this generation still owns it (a newer fetch may have
-    /// re-claimed it).
+    /// #1078: release a (peer, hash) claim.
     fn release_hash(&self, peer: &[u8; 32], hash: &[u8; 32], generation: u64) {
         let mut hashes = self.hashes.lock().expect("flow hash flight lock");
         if hashes
@@ -590,73 +1178,41 @@ impl FlowTaskRegistry {
         }
     }
 
-    /// Called by the spawned task itself once it exits (completed, failed,
-    /// or was cancelled) — removes its own entry, but only if it is still
-    /// *this* task's registration (a newer spawn for the same reused key may
-    /// have replaced it; then this is a safe no-op). #1084: the only remover,
-    /// so a registered entry always means a live task.
-    fn unregister(&self, key: &TaskKey, generation: u64) {
-        let mut entries = self.entries.lock().expect("flow task registry lock");
-        if entries
-            .get(key)
-            .is_some_and(|entry| entry.generation == generation)
-        {
-            entries.remove(key);
-        }
-    }
-
-    /// `flow.suspend`/`flow.cancel_tuple`: cancel the task registered for this
-    /// exact tuple, if any. The caller awaits [`Interrupted::exited`].
-    ///
-    /// #1084: the entry is NOT removed here — the task removes it itself
-    /// (`unregister`) on its way out. So "registered" means "still alive":
-    /// `is_running` stays true while it winds down, and a racing
-    /// `offer`/`status` cannot spawn a second task for the tuple meanwhile.
-    fn interrupt(&self, peer: NodeId, grant: &FlowGrant) -> Interrupted {
-        let entries = self.entries.lock().expect("flow task registry lock");
-        Interrupted(
-            entries
-                .get(&TaskKey::of(peer, grant))
-                .map(|entry| {
-                    entry.token.cancel();
-                    entry.exited.clone()
-                })
-                .into_iter()
-                .collect(),
-        )
-    }
-
-    /// #563 `device.revoke`: cancel and remove every task registered for
-    /// this control peer, whatever its tuple. Same per-tuple tokens as
-    /// [`Self::interrupt`]; the caller awaits [`Interrupted::exited`].
+    /// #563 `device.revoke`: cancel every task registered for this control peer.
     fn interrupt_peer(&self, peer: NodeId) -> Interrupted {
-        let entries = self.entries.lock().expect("flow task registry lock");
-        Interrupted(
-            entries
-                .iter()
-                .filter(|(key, _)| key.peer == peer.0)
-                .map(|(_, entry)| {
-                    entry.token.cancel();
-                    entry.exited.clone()
-                })
-                .collect(),
-        )
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let mut out = Vec::new();
+        slots.retain(|key, slot| {
+            if key.peer != peer.0 {
+                return true;
+            }
+            slot.cancel.cancel();
+            slot.ready_once = None;
+            if let Some(ex) = slot.exited.clone() {
+                out.push(ex);
+                true
+            } else {
+                false
+            }
+        });
+        Interrupted(out)
     }
 
-    /// #1260: the library's volume is being ejected — cancel every running fetch task. Grants
-    /// stay active (unlike `cancel_by_tuple`): the phones keep the photos and resume from the
-    /// retained partials once the library is back.
+    /// #1260: library volume is being ejected — cancel every running task & drop idle state.
     fn interrupt_all(&self) -> Interrupted {
-        let entries = self.entries.lock().expect("flow task registry lock");
-        Interrupted(
-            entries
-                .values()
-                .map(|entry| {
-                    entry.token.cancel();
-                    entry.exited.clone()
-                })
-                .collect(),
-        )
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let mut out = Vec::new();
+        slots.retain(|_, slot| {
+            slot.cancel.cancel();
+            slot.ready_once = None;
+            if let Some(ex) = slot.exited.clone() {
+                out.push(ex);
+                true
+            } else {
+                false
+            }
+        });
+        Interrupted(out)
     }
 }
 
@@ -726,6 +1282,26 @@ pub struct FlowDelivery {
     landing_failures: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     /// #1076: see [`FetchStage`]. `None` in production.
     stage_hook: Option<StageHook>,
+    /// #2480：直接复用 `2478-A` 的持久锚定可信库根控制器（卸载/退出失效后 fail-closed）。
+    trusted_root: Option<TrustedLibraryRoot>,
+    /// #2480：`flow-blobs` 数据目录（与 `staging` / `library_root` 按实际物理卷分别预算）。
+    blobs_data_dir: PathBuf,
+    /// #2480：控制面内联实盘 BLAKE3 核验非阻塞并发上限（`Semaphore::new(4)`）。
+    inline_verify_sem: Arc<Semaphore>,
+    /// #2480：内联核验单文件字节上限（默认 16 MiB，测试可覆盖）。
+    inline_verify_max_bytes: u64,
+    /// #2480：按物理卷索引的进程内并发空间预留账本。
+    volume_ledger: VolumeSpaceLedger,
+    /// #2480：路径到物理卷 ID 探测（默认 `platform::volume_id_of_path`，测试可注入）。
+    volume_id: VolumeIdProbe,
+    /// #2480：测试/模拟强制按复制回退高水位公式预算。
+    force_copy_fallback_budget: bool,
+    /// #2480：受限原子发布阶段测试门闩（生产恒 `None`）。
+    publish_hooks: Option<PublishTestHooks>,
+    /// #2480：后台流式验盘每读完一块触发的测试回调（生产恒 `None`）。
+    verify_chunk_hook: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// #2480：第一处不可逆文件发布前 `enter_commit` 之前的测试门闩（生产恒 `None`）。
+    pre_commit_hook: Option<AsyncUnitHook>,
 }
 
 /// #763: bound on remembered failing landing folders. Each is one month of
@@ -756,6 +1332,7 @@ impl FlowDelivery {
             db,
             blobs,
             staging: root.join(".ppf/flow-staging"),
+            blobs_data_dir: root.join(".ppf/flow-blobs"),
             throttle: None,
             paths: FlowPathRegistry::default(),
             events: None,
@@ -772,7 +1349,104 @@ impl FlowDelivery {
             fetch_byte_stall: FETCH_BYTE_STALL_LIMIT,
             landing_failures: Arc::default(),
             stage_hook: None,
+            trusted_root: None,
+            inline_verify_sem: Arc::new(Semaphore::new(INLINE_DURABLE_VERIFY_CONCURRENCY)),
+            inline_verify_max_bytes: INLINE_DURABLE_VERIFY_MAX_BYTES,
+            volume_ledger: VolumeSpaceLedger::default(),
+            volume_id: Arc::new(platform::volume_id_of_path),
+            force_copy_fallback_budget: false,
+            publish_hooks: None,
+            verify_chunk_hook: None,
+            pre_commit_hook: None,
         }
+    }
+
+    /// #2480：复用 `2478-A` 落地的持久可信库根控制器。
+    pub fn with_trusted_root(mut self, trusted_root: TrustedLibraryRoot) -> Self {
+        self.trusted_root = Some(trusted_root);
+        self
+    }
+
+    /// #2480：指定 `flow-blobs` 数据目录用于按物理卷分别预算高水位。
+    pub fn with_blobs_data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.blobs_data_dir = dir.into();
+        self
+    }
+
+    /// #2480：覆盖内联实盘 BLAKE3 核验的单文件字节上限（测试用，默认 16 MiB）。
+    pub fn with_inline_verify_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.inline_verify_max_bytes = max_bytes;
+        self
+    }
+
+    /// #2480：覆盖内联实盘核验信号量（测试用，验证满额立即转后台不排队等待）。
+    pub fn with_inline_verify_semaphore(mut self, sem: Arc<Semaphore>) -> Self {
+        self.inline_verify_sem = sem;
+        self
+    }
+
+    /// #2480：注入受限发布阶段门闩（`TC-CORE-039` 用）。
+    pub fn with_publish_hooks(mut self, hooks: PublishTestHooks) -> Self {
+        if hooks.force_copy_fallback {
+            self.force_copy_fallback_budget = true;
+        }
+        self.publish_hooks = Some(hooks);
+        self
+    }
+
+    /// #2480：强制按复制回退同卷高水位公式预算（测试用）。
+    pub fn with_force_copy_fallback_budget(mut self, force: bool) -> Self {
+        self.force_copy_fallback_budget = force;
+        self
+    }
+
+    /// #2480：注入物理卷 ID 探测（测试多卷/同卷分别预算）。
+    pub fn with_volume_id_probe(
+        mut self,
+        probe: impl Fn(&Path) -> Option<u64> + Send + Sync + 'static,
+    ) -> Self {
+        self.volume_id = Arc::new(probe);
+        self
+    }
+
+    /// #2480：后台流式验盘分块回调（测试用，确定性在块间暂停/触发并发操作，零 sleep）。
+    pub fn with_verify_chunk_hook(mut self, hook: impl Fn(usize) + Send + Sync + 'static) -> Self {
+        self.verify_chunk_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// #2480：第一处不可逆文件发布前 `enter_commit` 之前的测试门闩（`TC-CORE-038` 取消争抢用）。
+    pub fn with_pre_commit_hook(
+        mut self,
+        hook: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        self.pre_commit_hook = Some(Arc::new(hook));
+        self
+    }
+
+    /// #2480：观测当前路径所在物理卷的在途预留字节数（供测试断言结案后预留归零）。
+    pub fn reserved_volume_bytes(&self, path: &Path) -> u64 {
+        let vol = (self.volume_id)(path).unwrap_or(0);
+        self.volume_ledger.reserved_bytes(vol)
+    }
+
+    fn acquire_root_handle(&self) -> Result<FlowRootHandle, DeliveryError> {
+        if let Some(tr) = &self.trusted_root {
+            if let Some(lease) = tr.try_acquire() {
+                return Ok(FlowRootHandle::Lease(lease));
+            }
+            if tr.was_invalidated() {
+                return Err(DeliveryError::LibraryUnavailable(
+                    "trusted library root invalidated".into(),
+                ));
+            }
+        }
+        platform::PinnedLibraryRoot::open(&self.library_root)
+            .map(FlowRootHandle::Scoped)
+            .map_err(|e| DeliveryError::LibraryUnavailable(e.to_string()))
     }
 
     /// NET-29: override [`FETCH_BYTE_STALL_LIMIT`] (tests).
@@ -892,21 +1566,23 @@ impl FlowDelivery {
         }
     }
 
-    /// #413 §7: offer-time admission for an item the library does not have
-    /// yet. The library must be writable, and — when the phone knows the
-    /// size — the volume must hold the rest of the blob plus the staging
-    /// export (one full copy) with [`SPACE_RESERVE_BYTES`] to spare. A
-    /// resumed partial already on disk is not counted twice.
-    async fn admit(&self, hash: &[u8; 32], size_bytes: i64) -> Result<(), DeliveryError> {
+    /// #413 §7 / #2480: offer-time admission & per-volume reservation.
+    ///
+    /// 按 `blobs_data_dir`、`staging` 与 `library_root` 各自实际所在物理卷分别累加所需空间：
+    /// - 同卷且进入复制回退分支时：所需空间 = `剩余 blob 写量 + 完整导出 + 完整复制 + 256 MiB 保留量`；
+    /// - 经 [`VolumeSpaceLedger`] 原子扣除同卷在途预留字节，避免并发尝试双算可用空间；
+    /// - 返回的 RAII [`VolumeSpaceReservation`] 随任务结案/失败/取消自动归还。
+    async fn admit_and_reserve(
+        &self,
+        hash: &[u8; 32],
+        size_bytes: i64,
+    ) -> Result<VolumeSpaceReservation, DeliveryError> {
         match library_probe(&self.library_root) {
             LibraryProbe::Unavailable => {
                 return Err(DeliveryError::LibraryUnavailable(
                     "library folder missing or not writable".into(),
                 ));
             }
-            // #555：探针 ENOSPC = 空间不足，与下面的容量预检同一公开语义
-            // （storage_full）。free 探测答不上来时按 0 记——探针连一个空文件
-            // 都建不了已是铁证；这行措辞只进日志，wire code 不变。
             LibraryProbe::Full => {
                 return Err(DeliveryError::InsufficientSpace {
                     needed: SPACE_RESERVE_BYTES,
@@ -916,22 +1592,66 @@ impl FlowDelivery {
             LibraryProbe::Writable => {}
         }
         let Ok(size) = u64::try_from(size_bytes) else {
-            return Ok(());
+            return Ok(VolumeSpaceReservation::empty(self.volume_ledger.clone()));
         };
         if size == 0 {
-            return Ok(());
+            return Ok(VolumeSpaceReservation::empty(self.volume_ledger.clone()));
         }
-        let Some(free) = (self.free_space)(&self.library_root) else {
-            return Ok(());
-        };
         let partial = self.blobs.local_bytes(*hash).await.unwrap_or(0).min(size);
-        let needed = (size - partial)
-            .saturating_add(size)
-            .saturating_add(SPACE_RESERVE_BYTES);
-        if free < needed {
-            return Err(DeliveryError::InsufficientSpace { needed, free });
+        let remaining_blob = size.saturating_sub(partial);
+
+        let blobs_vol = (self.volume_id)(&self.blobs_data_dir).unwrap_or(0);
+        let staging_vol = (self.volume_id)(&self.staging).unwrap_or(0);
+        let lib_vol = (self.volume_id)(&self.library_root).unwrap_or(0);
+        let needs_copy_budget = self.force_copy_fallback_budget
+            || !platform::ConfinedDirHandle::supports_direct_proven_hard_link()
+            || staging_vol != lib_vol;
+
+        let mut reqs: Vec<(u64, PathBuf, u64)> = Vec::new();
+        let mut add_req = |vol: u64, path: &Path, bytes: u64| {
+            if bytes == 0 {
+                return;
+            }
+            if let Some((_, _, existing)) = reqs.iter_mut().find(|(v, _, _)| *v == vol) {
+                *existing = existing.saturating_add(bytes);
+            } else {
+                reqs.push((vol, path.to_path_buf(), bytes));
+            }
+        };
+        add_req(blobs_vol, &self.blobs_data_dir, remaining_blob);
+        add_req(staging_vol, &self.staging, size);
+        if needs_copy_budget {
+            add_req(lib_vol, &self.library_root, size);
         }
-        Ok(())
+
+        self.volume_ledger.try_reserve(&reqs, &self.free_space)
+    }
+
+    fn effective_publish_hooks(&self) -> Option<PublishTestHooks> {
+        let mut hooks = self.publish_hooks.clone().unwrap_or_default();
+        let already_budgeted_copy = self.force_copy_fallback_budget
+            || !platform::ConfinedDirHandle::supports_direct_proven_hard_link()
+            || (self.volume_id)(&self.staging) != (self.volume_id)(&self.library_root);
+        if !already_budgeted_copy && hooks.before_copy_reserve.is_none() {
+            // 若在支持硬链的平台上因文件系统退回复制分支（如 exFAT/FAT32），
+            // 在建临时件前动态校验并核对同卷仍有 `size + 256 MiB` 净余量，防止无预算写爆盘。
+            let ledger = self.volume_ledger.clone();
+            let free_space = self.free_space.clone();
+            let volume_id = self.volume_id.clone();
+            let lib_root = self.library_root.clone();
+            hooks.before_copy_reserve = Some(Arc::new(move |copy_bytes: u64| {
+                let vol = volume_id(&lib_root).unwrap_or(0);
+                if let Some(free) = free_space(&lib_root) {
+                    let net_free = free.saturating_sub(ledger.reserved_bytes(vol));
+                    let needed = copy_bytes.saturating_add(SPACE_RESERVE_BYTES);
+                    if net_free < needed {
+                        return Err(std::io::Error::from(ErrorKind::StorageFull));
+                    }
+                }
+                Ok(())
+            }));
+        }
+        Some(hooks)
     }
 
     /// #413 §6: cancel every active grant nobody resumed within
@@ -1052,117 +1772,357 @@ impl FlowDelivery {
         );
         let grant = self.checked_request(peer, request).await?;
         self.provider_for(&grant)?;
-        if self
-            .db
-            .rebind_completed_flow_grant(&grant)
-            .await
-            .map_err(storage_error)?
-        {
-            // NET-22: this tuple was already completed under a DIFFERENT
-            // lease_token/provider (a restarted discovery cursor re-offering
-            // the exact same queue_sequence — the ordinary re-pairing/
-            // re-install case, not NET-20's cross-tuple content match).
-            // Historically this just silently rebound the row and returned
-            // Ok — no push, no wake for the caller. NET-20's sibling branch
-            // (complete_without_fetch) already emits flow.delivered on a
-            // fresh completion; this branch is the SAME "already have it,
-            // just tell them" fact and must behave identically, not leave
-            // the phone's poll-on-local-idle fallback as the only way out
-            // (real device, 2026-09-16: a 30s local-idle stall before the
-            // phone's own flow.status() fallback kicked in, for a receipt
-            // the daemon had known about the entire time).
-            let rebound = self.matching_grant(&grant).await?;
-            let hash = array32(&rebound.content_hash).expect("validated by checked_request");
-            let pair_hint = pair_hint_for_request(request);
-            let recorded = self
-                .ingestor
-                .record_duplicate_source_with_pair(
-                    &hash,
-                    &rebound.node_id,
-                    &rebound.file_name,
-                    &source_hint_for_grant(&rebound, request.source_album.as_deref()),
-                    pair_hint.as_ref(),
-                )
+        let hash = array32(&grant.content_hash).expect("validated by checked_request");
+        let slot_key = TupleSlotKey::of_grant(peer, &grant);
+        let pair_hint = pair_hint_for_request(request);
+
+        for _round in 0..4 {
+            self.tasks.wait_until_not_committing(&slot_key).await;
+
+            // 先查持久行：历史 completed 元组必须经实盘内容核验与快照 CAS（严禁未验盘直接重绑）。
+            if let Some(existing) = self
+                .db
+                .flow_grant(&peer.0, &grant.pairing_id, grant.queue_sequence)
                 .await
-                .map_err(|e| self.ingest_failure(&e))?;
-            if !recorded {
-                core_index::sync_albums_snapshot_if_behind(&self.db, &self.library_root)
+                .map_err(storage_error)?
+            {
+                if existing.state == FlowGrantState::Completed {
+                    if existing.content_hash != grant.content_hash {
+                        return Err(DeliveryError::GrantConflict);
+                    }
+                    let db_snap = DbGrantSnapshot::from(&existing);
+                    let root_handle = self.acquire_root_handle()?;
+                    let inline = verify_durable_copy_inline(
+                        &self.db,
+                        root_handle.pinned_root(),
+                        &hash,
+                        &self.inline_verify_sem,
+                        self.inline_verify_max_bytes,
+                    )
                     .await
                     .map_err(|e| self.ingest_failure(&e))?;
+
+                    match inline {
+                        InlineVerifyOutcome::Verified(copy) => {
+                            let source_hint =
+                                source_hint_for_grant(&grant, request.source_album.as_deref());
+                            match self
+                                .ingestor
+                                .rebind_completed_flow_grant_verified_with_pair(
+                                    root_handle.pinned_root(),
+                                    &copy,
+                                    &grant,
+                                    &db_snap,
+                                    &source_hint,
+                                    pair_hint.as_ref(),
+                                )
+                                .await
+                                .map_err(|e| self.ingest_failure(&e))?
+                            {
+                                FlowRebindOutcome::Rebound { pair_changed, .. } => {
+                                    drop(copy);
+                                    drop(root_handle);
+                                    if pair_changed {
+                                        if let Some(throttle) = &self.throttle {
+                                            throttle.signal();
+                                        }
+                                    }
+                                    self.tasks
+                                        .clear_quiescent_matching_snap(&slot_key, &db_snap);
+                                    let rebound = self.matching_grant(&grant).await?;
+                                    let receipt = self.persisted_receipt(&rebound).await?;
+                                    self.emit_flow_delivered(peer, &rebound, &receipt);
+                                    return Ok(FlowStatusReply {
+                                        state: "completed".into(),
+                                        receipt: Some(receipt),
+                                        task_running: false,
+                                    });
+                                }
+                                FlowRebindOutcome::SnapshotMismatch => continue,
+                                FlowRebindOutcome::AssetMissing => {
+                                    // 核验后、提交前文件发生变动：跌落至下方坏件重开路径。
+                                }
+                            }
+                        }
+                        InlineVerifyOutcome::NeedsBackgroundHash(_) => {
+                            drop(root_handle);
+                            let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
+                            let phase = TupleOwnerPhase::VerifyingCompleted {
+                                db_snap: db_snap.clone(),
+                            };
+                            if let Some((owner_gen, cancel, exited)) =
+                                self.tasks.install_task_if_reserved(
+                                    &slot_key,
+                                    my_res,
+                                    grant.lease_token.clone(),
+                                    phase,
+                                )
+                            {
+                                self.spawn_verify_completed_task(
+                                    peer,
+                                    slot_key.clone(),
+                                    owner_gen,
+                                    cancel,
+                                    exited,
+                                    VerifyTrigger::OfferWithProvider {
+                                        grant: Box::new(grant.clone()),
+                                        request: Box::new(request.clone()),
+                                    },
+                                    db_snap,
+                                    hash,
+                                );
+                                return Ok(FlowStatusReply {
+                                    state: "active".into(),
+                                    receipt: None,
+                                    task_running: true,
+                                });
+                            }
+                            // 预约被新尝试顶掉：只读现态返回。
+                            return self
+                                .status(
+                                    peer,
+                                    &FlowTupleRef {
+                                        queue_sequence: request.queue_sequence,
+                                        pairing_id: request.pairing_id.clone(),
+                                        lease_token: request.lease_token.clone(),
+                                    },
+                                )
+                                .await;
+                        }
+                        InlineVerifyOutcome::NotDurable => {}
+                    }
+
+                    // 已证坏件且当前为携带有效 provider 的明确 offer：过容量准入后按旧快照 CAS 重开。
+                    drop(root_handle);
+                    let reservation = self.admit_and_reserve(&hash, request.size_bytes).await?;
+                    let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
+                    if !self.tasks.is_reserved_current(&slot_key, my_res) {
+                        drop(reservation);
+                        return self
+                            .status(
+                                peer,
+                                &FlowTupleRef {
+                                    queue_sequence: request.queue_sequence,
+                                    pairing_id: request.pairing_id.clone(),
+                                    lease_token: request.lease_token.clone(),
+                                },
+                            )
+                            .await;
+                    }
+                    let reopened = self
+                        .db
+                        .reopen_corrupt_completed_flow_grant_cas(&grant, &db_snap, (self.now)())
+                        .await
+                        .map_err(storage_error)?;
+                    if !reopened {
+                        drop(reservation);
+                        continue;
+                    }
+                    let stored = self.matching_grant(&grant).await?;
+                    if let Some((owner_gen, cancel, exited)) = self.tasks.install_task_if_reserved(
+                        &slot_key,
+                        my_res,
+                        stored.lease_token.clone(),
+                        TupleOwnerPhase::ActiveDelivery,
+                    ) {
+                        self.spawn_fetch_task_owned(
+                            peer,
+                            slot_key,
+                            owner_gen,
+                            cancel,
+                            exited,
+                            stored.clone(),
+                            request.clone(),
+                            reservation,
+                            false,
+                        );
+                    }
+                    return Ok(FlowStatusReply {
+                        state: "active".into(),
+                        receipt: None,
+                        task_running: self.tasks.is_running(peer, &stored),
+                    });
+                }
             }
-            let receipt = self.persisted_receipt(&rebound).await?;
-            // NET-24: the push stays (it is the acceleration path for any
-            // caller already subscribed), but it is no longer the ONLY way
-            // out — the terminal state also rides back on this reply.
-            self.emit_flow_delivered(peer, &rebound, &receipt);
-            return Ok(FlowStatusReply {
-                state: "completed".into(),
-                receipt: Some(receipt),
-                task_running: false,
-            });
-        }
-        // NET-20: the content may already have a durable copy in the
-        // library under a different (or even the same) tuple — a restarted
-        // discovery cursor re-offering, the same photo arriving from a
-        // second device, or a retried offer after a dropped reply all hit
-        // this. Skip the network fetch entirely instead of pulling bytes we
-        // already have only to discard them at ingest time (NET-20).
-        let hash = array32(&grant.content_hash).expect("validated by checked_request");
-        let durable = self
-            .ingestor
-            .has_durable_copy(&hash)
+
+            // 非 completed 元组：先走受限实盘内联核验（NET-20，16 MiB + Semaphore(4) 非阻塞）。
+            let root_handle = self.acquire_root_handle()?;
+            let inline = verify_durable_copy_inline(
+                &self.db,
+                root_handle.pinned_root(),
+                &hash,
+                &self.inline_verify_sem,
+                self.inline_verify_max_bytes,
+            )
             .await
             .map_err(|e| self.ingest_failure(&e))?;
-        // #413 §7: decided BEFORE anything is persisted — a refused offer
-        // leaves no active grant behind (it would hold GC protection for an
-        // item that never starts). Content the library already has needs no
-        // space, so it is never refused as full.
-        if !durable {
-            self.admit(&hash, request.size_bytes).await?;
-        }
-        // #413 §6: an offer is the phone (re)starting this tuple — it stamps
-        // the resume clock `expire_stale_grants` measures from.
-        self.db
-            .upsert_flow_grant_at(&grant, (self.now)())
-            .await
-            .map_err(storage_error)?;
-        // A completed receipt is immutable. Verify the upsert really made
-        // this tuple current rather than silently acknowledging a different
-        // completed item at the same queue sequence.
-        let stored = self.matching_grant(&grant).await?;
-        if durable {
-            let pair_hint = pair_hint_for_request(request);
-            if let Some(reply) = self
-                .try_complete_without_fetch(
-                    peer,
-                    &stored,
-                    request.source_album.as_deref(),
-                    pair_hint.as_ref(),
-                )
-                .await?
-            {
-                return Ok(reply);
+
+            match inline {
+                InlineVerifyOutcome::Verified(copy) => {
+                    self.db
+                        .upsert_flow_grant_at(&grant, (self.now)())
+                        .await
+                        .map_err(storage_error)?;
+                    let stored = self.matching_grant(&grant).await?;
+                    if stored.state == FlowGrantState::Completed {
+                        drop(copy);
+                        drop(root_handle);
+                        continue;
+                    }
+                    if let Some(reply) = self
+                        .try_complete_without_fetch_verified(
+                            peer,
+                            root_handle.pinned_root(),
+                            &copy,
+                            &stored,
+                            request.source_album.as_deref(),
+                            pair_hint.as_ref(),
+                        )
+                        .await?
+                    {
+                        return Ok(reply);
+                    }
+                    // 核验后、提交前原图被外部删改：若同 lease 任务仍在跑（#1076）保留原任务，否则准入重拉。
+                    drop(copy);
+                    drop(root_handle);
+                    if self
+                        .tasks
+                        .is_live_active_for_lease(&slot_key, &stored.lease_token)
+                    {
+                        return Ok(FlowStatusReply {
+                            state: "active".into(),
+                            receipt: None,
+                            task_running: self.tasks.is_running(peer, &stored),
+                        });
+                    }
+                    let reservation = match self.admit_and_reserve(&hash, request.size_bytes).await
+                    {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let _ = self.db.cancel_flow_grant(&stored).await;
+                            return Err(err);
+                        }
+                    };
+                    return self
+                        .launch_active_delivery(
+                            peer,
+                            slot_key,
+                            stored,
+                            request.clone(),
+                            reservation,
+                            false,
+                        )
+                        .await;
+                }
+                InlineVerifyOutcome::NeedsBackgroundHash(_) => {
+                    drop(root_handle);
+                    // 索引存在但超过 16 MiB 或内联并发满额：不阻塞控制面，转入后台先验盘（完好则零流量去重，坏件再过准入拉取）。
+                    self.db
+                        .upsert_flow_grant_at(&grant, (self.now)())
+                        .await
+                        .map_err(storage_error)?;
+                    let stored = self.matching_grant(&grant).await?;
+                    if stored.state == FlowGrantState::Completed {
+                        continue;
+                    }
+                    if self
+                        .tasks
+                        .is_live_active_for_lease(&slot_key, &stored.lease_token)
+                    {
+                        return Ok(FlowStatusReply {
+                            state: "active".into(),
+                            receipt: None,
+                            task_running: self.tasks.is_running(peer, &stored),
+                        });
+                    }
+                    return self
+                        .launch_active_delivery(
+                            peer,
+                            slot_key,
+                            stored,
+                            request.clone(),
+                            VolumeSpaceReservation::empty(self.volume_ledger.clone()),
+                            true,
+                        )
+                        .await;
+                }
+                InlineVerifyOutcome::NotDurable => {
+                    drop(root_handle);
+                    // #1076：同 lease 的活跃拉取任务仍在运行且未被取消，保留原任务并刷新 provider / 续传时钟。
+                    if self
+                        .tasks
+                        .is_live_active_for_lease(&slot_key, &grant.lease_token)
+                    {
+                        self.db
+                            .upsert_flow_grant_at(&grant, (self.now)())
+                            .await
+                            .map_err(storage_error)?;
+                        let stored = self.matching_grant(&grant).await?;
+                        if stored.state == FlowGrantState::Completed {
+                            continue;
+                        }
+                        return Ok(FlowStatusReply {
+                            state: "active".into(),
+                            receipt: None,
+                            task_running: self.tasks.is_running(peer, &stored),
+                        });
+                    }
+                    let reservation = self.admit_and_reserve(&hash, request.size_bytes).await?;
+                    self.db
+                        .upsert_flow_grant_at(&grant, (self.now)())
+                        .await
+                        .map_err(storage_error)?;
+                    let stored = self.matching_grant(&grant).await?;
+                    if stored.state == FlowGrantState::Completed {
+                        drop(reservation);
+                        continue;
+                    }
+                    return self
+                        .launch_active_delivery(
+                            peer,
+                            slot_key,
+                            stored,
+                            request.clone(),
+                            reservation,
+                            false,
+                        )
+                        .await;
+                }
             }
-            // 原图在 `has_durable_copy` 后、单事务完成前已被外部删除：补做空间准入（拒绝则撤销刚写的 active grant），
-            // 通过后自然回退到下面的 `spawn_fetch_task` 重新拉取字节。
-            if let Err(err) = self.admit(&hash, request.size_bytes).await {
-                let _ = self.db.cancel_flow_grant(&stored).await;
-                return Err(err);
-            }
         }
-        // NET-06: this is the async-202 trigger — offer's job ends here; the
-        // actual transfer runs on its own task, tracked by `self.tasks` so
-        // `suspend`/`cancel`/`status` can observe or interrupt it.
-        // #1078: 同 hash 不同 tuple 并发拉取时合并为一次下载。
-        // #1668: 认领不到 hash（别的 tuple 正在拉这份内容）时，等待也发生在那个
-        // 后台任务里——它等那一路结束，再按 durable 走 complete_without_fetch
-        // （省流量、两条记录各自拿到回执、只入库一次）；那一路失败（没有 durable
-        // 副本）就自己认领。这里不 await 任何数据面，offer 立刻返回。
-        self.spawn_fetch_task(peer, stored.clone(), request.clone());
-        // NET-24: the genuinely-async case, and the only one that still
-        // answers "202 — go wait". #1076: `task_running` is queried, not
-        // asserted — a re-offer whose task was already running keeps that
-        // task, and one that ended in between reports so.
+        Err(DeliveryError::Inconsistent(
+            "flow offer retry budget exhausted due to concurrent state changes",
+        ))
+    }
+
+    async fn launch_active_delivery(
+        &self,
+        peer: NodeId,
+        slot_key: TupleSlotKey,
+        stored: FlowGrant,
+        request: FlowFetchRequest,
+        reservation: VolumeSpaceReservation,
+        verify_existing_first: bool,
+    ) -> Result<FlowStatusReply, DeliveryError> {
+        let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
+        if let Some((owner_gen, cancel, exited)) = self.tasks.install_task_if_reserved(
+            &slot_key,
+            my_res,
+            stored.lease_token.clone(),
+            TupleOwnerPhase::ActiveDelivery,
+        ) {
+            self.spawn_fetch_task_owned(
+                peer,
+                slot_key,
+                owner_gen,
+                cancel,
+                exited,
+                stored.clone(),
+                request,
+                reservation,
+                verify_existing_first,
+            );
+        }
         Ok(FlowStatusReply {
             state: "active".into(),
             receipt: None,
@@ -1170,20 +2130,11 @@ impl FlowDelivery {
         })
     }
 
-    /// NET-20: the presence-checked path — content already has a durable
-    /// copy, so there is nothing to fetch. Writes the exact same durable
-    /// receipt shape a real transfer would (`complete_flow_grant`), so
-    /// `status()`/`fetch()` callers cannot tell this apart from an ordinary
-    /// completed transfer — this deliberately reuses the existing complete
-    /// path instead of inventing a new "skipped/duplicate" wire state
-    /// (the card's own default: don't add protocol fields without deciding
-    /// to).
-    /// NET-20 / #2149: 单事务完成去重快路（`flow_delivery` 跃迁与 `asset_source` 登记原子绑定）：
-    /// - `Some(reply)`：已完成（含并发已决态重读）；
-    /// - `None`：原图在检查后已被外部删除，未产生假完成回执，调用方回退走网络拉取。
-    async fn try_complete_without_fetch(
+    async fn try_complete_without_fetch_verified(
         &self,
         peer: NodeId,
+        pinned_root: &platform::PinnedLibraryRoot,
+        verified: &VerifiedDurableCopy,
         grant: &FlowGrant,
         source_album: Option<&str>,
         pair_hint: Option<&core_index::PairHint>,
@@ -1192,7 +2143,14 @@ impl FlowDelivery {
         let source_hint = source_hint_for_grant(grant, source_album);
         match self
             .ingestor
-            .complete_duplicate_flow_grant_with_pair(grant, &receipt_id, &source_hint, pair_hint)
+            .complete_duplicate_flow_grant_verified_with_pair(
+                pinned_root,
+                verified,
+                grant,
+                &receipt_id,
+                &source_hint,
+                pair_hint,
+            )
             .await
             .map_err(|e| self.ingest_failure(&e))?
         {
@@ -1203,8 +2161,6 @@ impl FlowDelivery {
                     }
                 }
                 let receipt = receipt_from(grant, receipt_id);
-                // NET-24: push kept as the acceleration path; the reply below is
-                // the guaranteed one.
                 self.emit_flow_delivered(peer, grant, &receipt);
                 Ok(Some(FlowStatusReply {
                     state: "completed".into(),
@@ -1213,11 +2169,6 @@ impl FlowDelivery {
                 }))
             }
             storage::FlowDuplicateCompleteOutcome::GrantNotActive => {
-                // Lost a race with cancel/suspend or a concurrent completion.
-                // NET-24: never fabricate a receipt here — re-read whichever
-                // outcome actually won and report that, exactly as `status()`
-                // would. The caller then sees `cancelled` (or a completion it
-                // did not mint) instead of a completion that never happened.
                 let current = self.matching_grant(grant).await?;
                 if current.state == FlowGrantState::Completed {
                     core_index::sync_albums_snapshot_if_behind(&self.db, &self.library_root)
@@ -1230,94 +2181,446 @@ impl FlowDelivery {
         }
     }
 
-    /// NET-06: idempotently ensure exactly one background native-fetch task
-    /// is running for this exact tuple. Fire-and-forget from the caller's
-    /// perspective — completion is observed later via durable state
-    /// (`status`), never via this task's
-    /// return value directly.
-    ///
-    /// #1668: when another tuple of this peer is already fetching the same
-    /// hash, this task does not start a second download — it waits for that
-    /// fetch *inside itself* and reuses its result. That wait used to live in
-    /// `offer`'s call stack, which made the second offer as slow as the whole
-    /// shared download (phones give up after 15s).
-    fn spawn_fetch_task(&self, peer: NodeId, grant: FlowGrant, request: FlowFetchRequest) {
-        // NET-15: `try_register` makes the idempotency check atomic — a
-        // concurrent `offer`/`status` respawn can no longer both
-        // pass the "not running" check and double-spawn for this tuple.
-        // #1076: a re-offer carrying a new provider ticket lands here too and
-        // keeps the running task: the provider is where the bytes come from,
-        // not which item this is. A later attempt reads the stored provider.
-        let Some((token, generation, exited)) = self.tasks.try_register(peer, &grant) else {
-            return;
-        };
-        let key = TaskKey::of(peer, &grant);
-        let hash = array32(&grant.content_hash).expect("validated by checked_request");
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_verify_completed_task(
+        &self,
+        peer: NodeId,
+        slot_key: TupleSlotKey,
+        owner_gen: u64,
+        cancel: CancellationToken,
+        exited: CancellationToken,
+        trigger: VerifyTrigger,
+        db_snap: DbGrantSnapshot,
+        hash: [u8; 32],
+    ) {
         let delivery = self.clone();
-        // NET-26: taken only after `try_register` won (the idempotent early
-        // return above holds nothing) and moved into the task, so every way
-        // the task ends — success, error, cancel, panic, runtime shutdown —
-        // drops it, same as the `TaskExit` guard below.
         let awake = self.awake.lease();
         tokio::spawn(async move {
-            // #1084: dropped last, on every way out (including panic and
-            // runtime shutdown): unregisters, then fires `exited` — what
-            // `Interrupted::exited` waits for.
             let exit_signal = exited.clone();
             let _exit = TaskExit {
                 tasks: delivery.tasks.clone(),
-                key,
-                generation,
+                key: slot_key.clone(),
+                owner_gen,
                 exited,
             };
             let _awake = awake;
-            let outcome = tokio::select! {
-                result = delivery.fetch_or_join(peer, &grant, &request, hash, exit_signal) => Some(result),
-                _ = token.cancelled() => None,
+
+            let root_handle = match delivery.acquire_root_handle() {
+                Ok(h) => h,
+                Err(error) => {
+                    if let VerifyTrigger::OfferWithProvider { grant, .. } = &trigger {
+                        if delivery
+                            .tasks
+                            .is_current_owner_and_live(&slot_key, owner_gen)
+                        {
+                            delivery.emit_flow_failed(peer, grant, &error);
+                        }
+                    }
+                    return;
+                }
             };
-            match outcome {
-                Some(Ok(FetchTaskOutcome::Fetched(receipt))) => {
-                    // NET-14: push the completion fact instead of waiting for
-                    // the phone's next status() poll to discover it — the
-                    // durable receipt was already written inside
-                    // run_fetch_body; this is purely a "hurry up and tell
-                    // the phone" notification, never the source of truth.
-                    delivery.emit_flow_delivered(peer, &grant, &receipt);
+
+            let chunk_hook = delivery.verify_chunk_hook.clone();
+            let chunk_cb: Option<&(dyn Fn(usize) + Send + Sync)> = chunk_hook.as_deref();
+            let verify_res = verify_durable_copy_background(
+                &delivery.db,
+                root_handle.pinned_root(),
+                &hash,
+                &cancel,
+                chunk_cb,
+            )
+            .await;
+
+            // 跨等待复核：失配或已被取消则立刻放弃写入，绝不覆盖新尝试或 VerifySuspended。
+            if !delivery
+                .tasks
+                .is_current_owner_and_live(&slot_key, owner_gen)
+            {
+                return;
+            }
+
+            let copy_opt = match verify_res {
+                Ok(BackgroundVerifyOutcome::Verified(copy)) => Some(copy),
+                Ok(BackgroundVerifyOutcome::NotDurable) => None,
+                Ok(BackgroundVerifyOutcome::Cancelled) => return,
+                Err(e) => {
+                    let err = delivery.ingest_failure(&e);
+                    if let VerifyTrigger::OfferWithProvider { grant, .. } = &trigger {
+                        delivery.emit_flow_failed(peer, grant, &err);
+                    }
+                    return;
                 }
-                // The coalesced path wrote and pushed its own receipt
-                // (`complete_without_fetch`), same as a dedup hit.
-                Some(Ok(FetchTaskOutcome::Reused)) => {}
-                Some(Err(error)) => {
-                    tracing::warn!("flow delivery background task for {peer:?} failed: {error}");
-                    delivery.emit_flow_failed(peer, &grant, &error);
+            };
+
+            if let Some(copy) = copy_opt {
+                match trigger {
+                    VerifyTrigger::OfferWithProvider { grant, request } => {
+                        let Some(_commit_guard) = delivery.tasks.enter_commit(&slot_key, owner_gen)
+                        else {
+                            return;
+                        };
+                        let source_hint =
+                            source_hint_for_grant(&grant, request.source_album.as_deref());
+                        let pair_hint = pair_hint_for_request(&request);
+                        match delivery
+                            .ingestor
+                            .rebind_completed_flow_grant_verified_with_pair(
+                                root_handle.pinned_root(),
+                                &copy,
+                                &grant,
+                                &db_snap,
+                                &source_hint,
+                                pair_hint.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(FlowRebindOutcome::Rebound { pair_changed, .. }) => {
+                                if pair_changed {
+                                    if let Some(throttle) = &delivery.throttle {
+                                        throttle.signal();
+                                    }
+                                }
+                                if let Ok(rebound) = delivery.matching_grant(&grant).await {
+                                    if let Ok(receipt) = delivery.persisted_receipt(&rebound).await
+                                    {
+                                        delivery.emit_flow_delivered(peer, &rebound, &receipt);
+                                    }
+                                }
+                                return;
+                            }
+                            Ok(FlowRebindOutcome::SnapshotMismatch) => return,
+                            Ok(FlowRebindOutcome::AssetMissing) => {
+                                // 核验后、提交前文件发生变动：释放提交守卫，转入下方坏件重开。
+                                drop(_commit_guard);
+                                drop(copy);
+                                drop(root_handle);
+                                delivery
+                                    .handle_background_corrupt_offer(
+                                        peer,
+                                        slot_key,
+                                        owner_gen,
+                                        cancel,
+                                        exit_signal,
+                                        *grant,
+                                        *request,
+                                        db_snap,
+                                        hash,
+                                    )
+                                    .await;
+                                return;
+                            }
+                            Err(e) => {
+                                let err = delivery.ingest_failure(&e);
+                                delivery.emit_flow_failed(peer, &grant, &err);
+                                return;
+                            }
+                        }
+                    }
+                    VerifyTrigger::StatusOnly(tuple) => {
+                        let _coord = delivery.ingestor.coord_gate().lock(copy.asset_hash).await;
+                        if !delivery
+                            .tasks
+                            .is_current_owner_and_live(&slot_key, owner_gen)
+                        {
+                            return;
+                        }
+                        if copy.confirm_at_root(root_handle.pinned_root()) {
+                            let ready = VerifyReadyOnce {
+                                db_snap: db_snap.clone(),
+                                rel_path: copy.rel_path.clone(),
+                                identity: copy.identity,
+                                expires_at: std::time::Instant::now() + VERIFY_READY_ONCE_TTL,
+                            };
+                            if delivery.tasks.settle_verify_if_owner(
+                                &slot_key,
+                                owner_gen,
+                                None,
+                                Some(ready),
+                            ) {
+                                if let Ok(Some(stored)) = delivery.tuple_grant(peer, &tuple).await {
+                                    if stored.state == FlowGrantState::Completed {
+                                        if let Ok(receipt) =
+                                            delivery.persisted_receipt(&stored).await
+                                        {
+                                            delivery.emit_flow_delivered(peer, &stored, &receipt);
+                                        }
+                                    }
+                                }
+                            }
+                            return;
+                        }
+                        // 提交门轻量 stat 复核失配：按坏件处理。
+                        delivery.tasks.settle_verify_if_owner(
+                            &slot_key,
+                            owner_gen,
+                            Some(TupleOwnerPhase::CorruptAwaitingOffer { db_snap }),
+                            None,
+                        );
+                        return;
+                    }
                 }
-                None => {
-                    tracing::debug!(
-                        "flow delivery background task for {peer:?} suspended or cancelled"
+            }
+
+            // 磁盘已证坏件：按触发类型精确分流。
+            drop(root_handle);
+            match trigger {
+                VerifyTrigger::StatusOnly(_) => {
+                    // 无票据 status：绝不拉取、绝不改 SQLite 历史行，驻留 CorruptAwaitingOffer，后续 status 返 cancelled。
+                    delivery.tasks.settle_verify_if_owner(
+                        &slot_key,
+                        owner_gen,
+                        Some(TupleOwnerPhase::CorruptAwaitingOffer { db_snap }),
+                        None,
                     );
+                }
+                VerifyTrigger::OfferWithProvider { grant, request } => {
+                    delivery
+                        .handle_background_corrupt_offer(
+                            peer,
+                            slot_key,
+                            owner_gen,
+                            cancel,
+                            exit_signal,
+                            *grant,
+                            *request,
+                            db_snap,
+                            hash,
+                        )
+                        .await;
                 }
             }
         });
     }
 
-    /// #1668: the background task body — fetch this tuple's content, or, when
-    /// another tuple of the same peer is already pulling that hash, wait for
-    /// it here (never in `offer`'s call stack) and reuse its result. Both
-    /// branches end with a durable receipt for THIS tuple, so
-    /// `status`/`suspend`/`cancel`/`task_running` see one task per tuple
-    /// exactly as before.
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_background_corrupt_offer(
+        &self,
+        peer: NodeId,
+        slot_key: TupleSlotKey,
+        owner_gen: u64,
+        cancel: CancellationToken,
+        exit_signal: CancellationToken,
+        grant: FlowGrant,
+        request: FlowFetchRequest,
+        db_snap: DbGrantSnapshot,
+        hash: [u8; 32],
+    ) {
+        if !self.tasks.is_current_owner_and_live(&slot_key, owner_gen) {
+            return;
+        }
+        let reservation = match self.admit_and_reserve(&hash, request.size_bytes).await {
+            Ok(r) => r,
+            Err(error) => {
+                if self.tasks.settle_verify_if_owner(
+                    &slot_key,
+                    owner_gen,
+                    Some(TupleOwnerPhase::CorruptAwaitingOffer { db_snap }),
+                    None,
+                ) {
+                    self.emit_flow_failed(peer, &grant, &error);
+                }
+                return;
+            }
+        };
+        if !self.tasks.is_current_owner_and_live(&slot_key, owner_gen) {
+            return;
+        }
+        let reopened = match self
+            .db
+            .reopen_corrupt_completed_flow_grant_cas(&grant, &db_snap, (self.now)())
+            .await
+        {
+            Ok(ok) => ok,
+            Err(e) => {
+                self.emit_flow_failed(peer, &grant, &storage_error(e));
+                return;
+            }
+        };
+        if !reopened {
+            return;
+        }
+        let stored = match self.matching_grant(&grant).await {
+            Ok(g) => g,
+            Err(e) => {
+                self.emit_flow_failed(peer, &grant, &e);
+                return;
+            }
+        };
+        if !self.tasks.promote_verify_to_active_if_owner(
+            &slot_key,
+            owner_gen,
+            stored.lease_token.clone(),
+        ) {
+            return;
+        }
+        let _reservation = reservation;
+        match self
+            .fetch_or_join(
+                peer,
+                &slot_key,
+                owner_gen,
+                &cancel,
+                &stored,
+                &request,
+                hash,
+                exit_signal,
+            )
+            .await
+        {
+            Ok(FetchTaskOutcome::Fetched(receipt)) => {
+                self.emit_flow_delivered(peer, &stored, &receipt);
+            }
+            Ok(FetchTaskOutcome::Reused) => {}
+            Err(DeliveryError::Cancelled) => {
+                tracing::debug!(
+                    "flow delivery background task for {peer:?} suspended or cancelled"
+                );
+            }
+            Err(error) => {
+                tracing::warn!("flow delivery background task for {peer:?} failed: {error}");
+                self.emit_flow_failed(peer, &stored, &error);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_fetch_task_owned(
+        &self,
+        peer: NodeId,
+        slot_key: TupleSlotKey,
+        owner_gen: u64,
+        cancel: CancellationToken,
+        exited: CancellationToken,
+        grant: FlowGrant,
+        request: FlowFetchRequest,
+        reservation: VolumeSpaceReservation,
+        verify_existing_first: bool,
+    ) {
+        let hash = array32(&grant.content_hash).expect("validated by checked_request");
+        let delivery = self.clone();
+        let awake = self.awake.lease();
+        tokio::spawn(async move {
+            let exit_signal = exited.clone();
+            let _exit = TaskExit {
+                tasks: delivery.tasks.clone(),
+                key: slot_key.clone(),
+                owner_gen,
+                exited,
+            };
+            let _awake = awake;
+            let mut _reservation = reservation;
+
+            if verify_existing_first {
+                let root_handle = match delivery.acquire_root_handle() {
+                    Ok(h) => h,
+                    Err(error) => {
+                        delivery.emit_flow_failed(peer, &grant, &error);
+                        return;
+                    }
+                };
+                let chunk_hook = delivery.verify_chunk_hook.clone();
+                let chunk_cb: Option<&(dyn Fn(usize) + Send + Sync)> = chunk_hook.as_deref();
+                match verify_durable_copy_background(
+                    &delivery.db,
+                    root_handle.pinned_root(),
+                    &hash,
+                    &cancel,
+                    chunk_cb,
+                )
+                .await
+                {
+                    Ok(BackgroundVerifyOutcome::Verified(copy)) => {
+                        let Some(_commit_guard) = delivery.tasks.enter_commit(&slot_key, owner_gen)
+                        else {
+                            return;
+                        };
+                        match delivery
+                            .try_complete_without_fetch_verified(
+                                peer,
+                                root_handle.pinned_root(),
+                                &copy,
+                                &grant,
+                                request.source_album.as_deref(),
+                                pair_hint_for_request(&request).as_ref(),
+                            )
+                            .await
+                        {
+                            Ok(Some(_)) => return,
+                            Ok(None) => {}
+                            Err(error) => {
+                                delivery.emit_flow_failed(peer, &grant, &error);
+                                return;
+                            }
+                        }
+                    }
+                    Ok(BackgroundVerifyOutcome::Cancelled) => return,
+                    Ok(BackgroundVerifyOutcome::NotDurable) => {}
+                    Err(e) => {
+                        delivery.emit_flow_failed(peer, &grant, &delivery.ingest_failure(&e));
+                        return;
+                    }
+                }
+                drop(root_handle);
+                // 磁盘坏件：补做容量准入（失败则取消刚写的 active grant 并推送 storage_full）。
+                match delivery.admit_and_reserve(&hash, request.size_bytes).await {
+                    Ok(res) => _reservation = res,
+                    Err(error) => {
+                        let _ = delivery.db.cancel_flow_grant(&grant).await;
+                        delivery.emit_flow_failed(peer, &grant, &error);
+                        return;
+                    }
+                }
+            }
+
+            let outcome = delivery
+                .fetch_or_join(
+                    peer,
+                    &slot_key,
+                    owner_gen,
+                    &cancel,
+                    &grant,
+                    &request,
+                    hash,
+                    exit_signal,
+                )
+                .await;
+            match outcome {
+                Ok(FetchTaskOutcome::Fetched(receipt)) => {
+                    delivery.emit_flow_delivered(peer, &grant, &receipt);
+                }
+                Ok(FetchTaskOutcome::Reused) => {}
+                Err(DeliveryError::Cancelled) => {
+                    tracing::debug!(
+                        "flow delivery background task for {peer:?} suspended or cancelled"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!("flow delivery background task for {peer:?} failed: {error}");
+                    delivery.emit_flow_failed(peer, &grant, &error);
+                }
+            }
+        });
+    }
+
+    /// #1668 / #2480: the background task body — fetch this tuple's content, or
+    /// wait for another tuple of the same peer pulling the same hash and reuse
+    /// its result ONLY after running real confined BLAKE3 verification + commit gate.
+    #[allow(clippy::too_many_arguments)]
     async fn fetch_or_join(
         &self,
         peer: NodeId,
+        slot_key: &TupleSlotKey,
+        owner_gen: u64,
+        cancel: &CancellationToken,
         grant: &FlowGrant,
         request: &FlowFetchRequest,
         hash: [u8; 32],
         exited: CancellationToken,
     ) -> Result<FetchTaskOutcome, DeliveryError> {
-        // #1078: 同 hash 不同 tuple 并发拉取时合并为一次下载。认领不到 hash
-        // （别的 tuple 正在拉这份内容）就等那一路的退出信号，不重复下载同一
-        // 份内容；它失败（没有 durable 副本）就重新认领、自己拉。
         loop {
+            if cancel.is_cancelled() || !self.tasks.is_current_owner_and_live(slot_key, owner_gen) {
+                return Err(DeliveryError::Cancelled);
+            }
             match self.tasks.claim_hash(peer.0, hash, exited.clone()) {
                 Ok(generation) => {
                     let _hash = HashFlight {
@@ -1327,7 +2630,7 @@ impl FlowDelivery {
                         generation,
                     };
                     return self
-                        .run_fetch_body(peer, grant, request)
+                        .run_fetch_body(peer, slot_key, owner_gen, cancel, grant, request)
                         .await
                         .map(FetchTaskOutcome::Fetched);
                 }
@@ -1335,23 +2638,50 @@ impl FlowDelivery {
                     tracing::debug!(
                         "flow delivery for {peer:?} joins an in-flight fetch of the same content"
                     );
-                    other.cancelled().await;
-                    if self
-                        .ingestor
-                        .has_durable_copy(&hash)
-                        .await
-                        .map_err(|e| self.ingest_failure(&e))?
-                        && self
-                            .try_complete_without_fetch(
-                                peer,
-                                grant,
-                                request.source_album.as_deref(),
-                                pair_hint_for_request(request).as_ref(),
-                            )
-                            .await?
-                            .is_some()
+                    tokio::select! {
+                        _ = other.cancelled() => {}
+                        _ = cancel.cancelled() => return Err(DeliveryError::Cancelled),
+                    }
+                    if cancel.is_cancelled()
+                        || !self.tasks.is_current_owner_and_live(slot_key, owner_gen)
                     {
-                        return Ok(FetchTaskOutcome::Reused);
+                        return Err(DeliveryError::Cancelled);
+                    }
+                    let root_handle = self.acquire_root_handle()?;
+                    let chunk_hook = self.verify_chunk_hook.clone();
+                    let chunk_cb: Option<&(dyn Fn(usize) + Send + Sync)> = chunk_hook.as_deref();
+                    match verify_durable_copy_background(
+                        &self.db,
+                        root_handle.pinned_root(),
+                        &hash,
+                        cancel,
+                        chunk_cb,
+                    )
+                    .await
+                    .map_err(|e| self.ingest_failure(&e))?
+                    {
+                        BackgroundVerifyOutcome::Verified(copy) => {
+                            let Some(_commit_guard) = self.tasks.enter_commit(slot_key, owner_gen)
+                            else {
+                                return Err(DeliveryError::Cancelled);
+                            };
+                            if self
+                                .try_complete_without_fetch_verified(
+                                    peer,
+                                    root_handle.pinned_root(),
+                                    &copy,
+                                    grant,
+                                    request.source_album.as_deref(),
+                                    pair_hint_for_request(request).as_ref(),
+                                )
+                                .await?
+                                .is_some()
+                            {
+                                return Ok(FetchTaskOutcome::Reused);
+                            }
+                        }
+                        BackgroundVerifyOutcome::Cancelled => return Err(DeliveryError::Cancelled),
+                        BackgroundVerifyOutcome::NotDurable => {}
                     }
                 }
             }
@@ -1423,14 +2753,14 @@ impl FlowDelivery {
         );
     }
 
-    /// The actual native-fetch → materialize → ingest → durable-receipt
-    /// pipeline for one exact tuple. Runs entirely inside the task
-    /// `spawn_fetch_task` spawns; interruption is handled by the caller's
-    /// `tokio::select!` racing this future against a `CancellationToken`,
-    /// not by anything inside this method.
+    /// The actual native-fetch → materialize → pre-publish commit gate → confined ingest →
+    /// durable-receipt pipeline for one exact tuple.
     async fn run_fetch_body(
         &self,
         peer: NodeId,
+        slot_key: &TupleSlotKey,
+        owner_gen: u64,
+        cancel: &CancellationToken,
         grant: &FlowGrant,
         request: &FlowFetchRequest,
     ) -> Result<FlowCompletionReceipt, DeliveryError> {
@@ -1439,19 +2769,12 @@ impl FlowDelivery {
         let provider = self.provider_for(grant)?;
         self.note_provider_endpoint(peer, provider.node_id());
 
-        // The visible path is scoped to this exact strict item and cleared by
-        // its guard on every terminal branch. Start as unknown before opening
-        // data-plane bytes; never infer direct/relay from the ctrl connection.
         let path_guard = FlowPathGuard::start(self.paths.clone(), self.events.clone(), peer, grant);
 
-        // The only data transport in this flow: native iroh-blobs fetch. Its
-        // content-addressed fetch verifies the requested BLAKE3 hash and
-        // resumes from the dedicated retained store on retry/restart.
         let fetch_started = std::time::Instant::now();
         let mut conn_path: &'static str = "unknown";
-        let fetch_result = self
-            .blobs
-            .fetch_from_observing_path_with_stall(
+        let fetch_result = tokio::select! {
+            res = self.blobs.fetch_from_observing_path_with_stall(
                 &provider,
                 hash,
                 self.fetch_byte_stall,
@@ -1459,8 +2782,9 @@ impl FlowDelivery {
                     conn_path = status.as_str();
                     path_guard.set_path(status);
                 },
-            )
-            .await;
+            ) => res,
+            _ = cancel.cancelled() => return Err(DeliveryError::Cancelled),
+        };
         let fetch_ms = fetch_started.elapsed().as_millis() as u64;
         if let Err(e) = fetch_result {
             self.record_conn(conn_path, fetch_ms, Some("fetch"));
@@ -1468,84 +2792,126 @@ impl FlowDelivery {
         }
         self.record_conn(conn_path, fetch_ms, None);
 
-        // A concurrent cancel/superseding offer may have landed while the
-        // fetch was in flight. Do not materialize or finalize old work.
+        if cancel.is_cancelled() || !self.tasks.is_current_owner_and_live(slot_key, owner_gen) {
+            return Err(DeliveryError::Cancelled);
+        }
         self.require_active(grant).await?;
         self.reached(FetchStage::Verified).await;
-        // #413: `create_dir_all` below would quietly recreate a library
-        // folder that vanished (external drive unplugged) and ingest into an
-        // empty stand-in. Refuse instead: the phone waits, nothing is lost.
-        if !self.library_root.is_dir() {
-            return Err(DeliveryError::LibraryUnavailable(
-                "library folder is gone".into(),
-            ));
+        if cancel.is_cancelled() || !self.tasks.is_current_owner_and_live(slot_key, owner_gen) {
+            return Err(DeliveryError::Cancelled);
         }
-        std::fs::create_dir_all(&self.staging).map_err(|e| DeliveryError::MaterializeStaging {
-            failure: self.classify(Some(e.kind())),
-            detail: format!("create staging: {e}"),
-        })?;
-        let staged = self.staged_path(grant);
-        let _ = std::fs::remove_file(&staged);
-        self.blobs.export_to(hash, &staged).await.map_err(|e| {
-            // The blob store reports as text; the environment explains it.
-            DeliveryError::MaterializeExport {
+
+        // #413 / #2480: 通过受限库根句柄打开/创建 `.ppf/flow-staging`，绝不重建消失的库根目录。
+        let root_handle = self.acquire_root_handle()?;
+        let (staged_dir, staged_ancestors) = root_handle
+            .pinned_root()
+            .open_or_create_confined_dir(".ppf/flow-staging")
+            .map_err(|e| {
+                let io_kind = match &e {
+                    platform::ConfinedOpenError::Io(io) => Some(io.kind()),
+                    platform::ConfinedOpenError::PermissionDenied => {
+                        Some(ErrorKind::PermissionDenied)
+                    }
+                    platform::ConfinedOpenError::NotFound => Some(ErrorKind::NotFound),
+                    _ => None,
+                };
+                DeliveryError::MaterializeStaging {
+                    failure: self.classify(io_kind),
+                    detail: format!("open confined staging: {e}"),
+                }
+            })?;
+        for anc in &staged_ancestors {
+            let _ = anc.sync_dir();
+        }
+        let staged_name = self.staged_file_name(grant, owner_gen);
+        let staged_abs = self.staging.join(&staged_name);
+        let export_res = tokio::select! {
+            res = self.blobs.export_to(hash, &staged_abs) => res,
+            _ = cancel.cancelled() => {
+                let _ = std::fs::remove_file(&staged_abs);
+                let _ = std::fs::remove_file(transport::export_temp_path(&staged_abs));
+                return Err(DeliveryError::Cancelled);
+            }
+        };
+        if let Err(e) = export_res {
+            let _ = std::fs::remove_file(&staged_abs);
+            let _ = std::fs::remove_file(transport::export_temp_path(&staged_abs));
+            return Err(DeliveryError::MaterializeExport {
                 failure: self.classify(None),
                 detail: e.to_string(),
-            }
-        })?;
-        // #563: last gate before the photo enters the library. The owner may
-        // have removed this device while the bytes were in flight; its
-        // revoke cancels this task, and this re-check covers a revoke that
-        // lands between that sweep and here.
-        self.require_authorized(grant).await?;
-        let item_bytes = std::fs::metadata(&staged).map(|m| m.len()).unwrap_or(0);
+            });
+        }
+        // 写方（export_to）已彻底退出：相对受限目录句柄以 O_NOFOLLOW 打开普通文件并绑定其物理身份。
+        let (staged_file, staged_stat) =
+            staged_dir.open_regular_file(&staged_name).map_err(|e| {
+                DeliveryError::MaterializeExport {
+                    failure: self.classify(None),
+                    detail: format!("open staged file confined: {e}"),
+                }
+            })?;
+        let staged_identity = staged_stat.identity;
+        let item_bytes = staged_stat.len;
 
-        // #1044 B1（AUDIT-01）：Flow 一轮只有一条 `flow.round.finished`；
-        // 逐张入库只在两种例外写审计（见 `Ingestor::ingest_flow`）。
+        // 测试门闩（生产 None）：用于在首次不可逆发布前确定性注入 cancel_by_tuple 争抢。
+        if let Some(hook) = &self.pre_commit_hook {
+            hook().await;
+        }
+
+        // #2480：第一处不可逆文件发布前的最终内存-数据库裁决门（慢速 I/O 不留在叶子锁内）。
+        let Some(_commit_guard) = self.tasks.enter_commit(slot_key, owner_gen) else {
+            drop(staged_file);
+            let _ = staged_dir.unlink_if_same_identity(&staged_name, staged_identity);
+            return Err(DeliveryError::Cancelled);
+        };
+        if let Err(err) = self.require_authorized(grant).await {
+            drop(staged_file);
+            let _ = staged_dir.unlink_if_same_identity(&staged_name, staged_identity);
+            return Err(err);
+        }
+
         let pair_hint = pair_hint_for_request(request);
+        let publish_hooks = self.effective_publish_hooks();
         match self
             .ingestor
-            .ingest_flow_with_pair(
+            .ingest_flow_expected_with_pair(
+                root_handle.pinned_root(),
+                &staged_dir,
+                &staged_name,
+                staged_file,
+                staged_identity,
+                hash,
                 &IncomingFile {
-                    src_path: staged.clone(),
+                    src_path: staged_abs,
                     file_name: grant.file_name.clone(),
                     media_type: grant.media_type.clone(),
                     src_device: grant.node_id.clone(),
-                    // DESK-12: the phone's own capture-time fact travels on the
-                    // wire in this same request — reading it here (not from the
-                    // durable `grant`) avoids a schema migration for a value
-                    // that is only ever needed once, at this ingest call.
                     capture_at_ms_hint: Some(request.capture_at_ms),
                 },
                 &source_hint_for_grant(grant, request.source_album.as_deref()),
                 pair_hint.as_ref(),
+                publish_hooks.as_ref(),
             )
             .await
         {
             Ok(outcome) => {
-                // IDX-06 (#442): fire-and-forget, never blocks the receipt.
                 if let (IngestOutcome::New(rel) | IngestOutcome::Moved(rel), Some(thumbs)) =
                     (&outcome, &self.thumbs)
                 {
                     thumbs.ingested(rel);
                 }
-                // Duplicate leaves the staging export in place; it is not a
-                // durable source and must not survive as a false partial.
-                let _ = std::fs::remove_file(&staged);
-                // DESK-11: signal the desktop timeline the same way a legacy
-                // batch ingest does — without this, a materialized Flow item
-                // is invisible until the next batch/hourly reconcile.
                 if let Some(throttle) = &self.throttle {
                     throttle.signal();
                 }
             }
-            Err(e) => return Err(self.ingest_failure(&e)),
+            Err(e) => {
+                let _ = staged_dir.unlink_if_same_identity(&staged_name, staged_identity);
+                return Err(self.ingest_failure(&e));
+            }
         }
+        // 不可逆发布与资产索引提交已结案：释放提交守卫，使后续重发可在回执窗口内直接核盘复用。
+        drop(_commit_guard);
         self.reached(FetchStage::Ingested).await;
 
-        // This update is the receipt adapter's irreversible boundary. It
-        // repeats all tuple guards inside SQL and writes receipt_id before
-        // this method returns it to the phone.
         let receipt_id = receipt_id()?;
         if !self
             .db
@@ -1553,21 +2919,12 @@ impl FlowDelivery {
             .await
             .map_err(storage_error)?
         {
-            // #1076: lost the race. A re-offer that found the photo already
-            // in the library completed this same tuple (`complete_without_fetch`);
-            // that receipt is this item's outcome, not a failure. Only a
-            // cancellation stays one — as in `complete_without_fetch`.
             let current = self.matching_grant(grant).await?;
             if current.state == FlowGrantState::Completed {
                 return self.persisted_receipt(&current).await;
             }
             return Err(DeliveryError::Cancelled);
         }
-        // TEL-02: `resumed` has no cheap signal yet from this call path —
-        // iroh-blobs resume detection would need a store-level query this
-        // card does not add. Hardcoded false per the card's explicit
-        // allowance; a real resume-detection signal is separate follow-up
-        // work, not silently invented here.
         self.record_flow_item(item_bytes, item_started.elapsed().as_secs(), false);
         Ok(receipt_from(grant, receipt_id))
     }
@@ -1735,33 +3092,36 @@ impl FlowDelivery {
         let Some(grant) = self.tuple_grant(peer, tuple).await? else {
             return Err(DeliveryError::GrantNotFound);
         };
-        if self
+        let slot_key = TupleSlotKey::of_grant(peer, &grant);
+        // 先过单槽取消门（若对方已进入 committing 则先锁外等待结案；否则阻断 enter_commit 确保 0 落盘）。
+        let exited = self
+            .tasks
+            .cancel_for_tuple(&slot_key, &grant.lease_token)
+            .await;
+        let _ = self
             .db
             .cancel_flow_grant(&grant)
             .await
-            .map_err(storage_error)?
-        {
-            self.tasks.interrupt(peer, &grant).exited().await;
-            if self
-                .paths
-                .clear_if_current(peer, grant.queue_sequence, &grant.lease_token)
-            {
-                emit_device_changed(self.events.as_ref());
-            }
-            Ok(())
-        } else {
-            // #1027: the grant exists but is no longer active — it already
-            // completed or was cancelled. The caller's goal (this tuple stops)
-            // is reached: answer Ok as an idempotent no-op and move nothing.
-            // Only a missing / superseded tuple is a guard mismatch.
-            Ok(())
+            .map_err(storage_error)?;
+        if let Some(ex) = exited {
+            ex.cancelled().await;
         }
+        if self
+            .paths
+            .clear_if_current(peer, grant.queue_sequence, &grant.lease_token)
+        {
+            emit_device_changed(self.events.as_ref());
+        }
+        Ok(())
     }
 
-    /// NET-06: read-only status query. Never touches the data plane and
-    /// never blocks on it — this is the control-plane answer new phones
-    /// poll instead of inferring task state from an RPC round-trip timing
-    /// out (NET-01's root cause).
+    /// NET-06 / #2480: read-only status query.
+    ///
+    /// - 真未知元组或异 `lease_token`：返 `"not_found"`；
+    /// - 崩溃遗留的 durable `active` 行：沿用基线逻辑续拉已持久 `grant`；
+    /// - 历史 `completed` 行：绝不凭布尔缓存跳过实盘核验；`<= 16 MiB` 内联受限流式 BLAKE3，
+    ///   `> 16 MiB` 或信号量满额转后台 `VerifyingCompleted(StatusOnly)`；已证坏件且无新票据时
+    ///   保留历史完成行并返回旧端识别为无损路径重试的 **`"cancelled"`**（严禁返回 `"not_found"`）。
     pub async fn status(
         &self,
         peer: NodeId,
@@ -1774,33 +3134,166 @@ impl FlowDelivery {
                 task_running: false,
             });
         };
-        // NET-15: a daemon restart wipes the in-memory task registry while
-        // the durable grant stays Active, orphaning the delivery: the phone
-        // keeps polling and this kept answering "active, nothing running"
-        // forever. The poll is the only signal a restarted daemon gets from
-        // a waiting phone, so the poll itself must respawn the lost task.
-        // `spawn_fetch_task` is idempotent (atomic `try_register`), so a
-        // poll racing a running task is a no-op. A deliberately suspended
-        // grant is safe here as well: polling this exact tuple means a
-        // phone is actively waiting on it — the same fact a resuming
-        // `flow.offer` carries, which is the documented resume trigger.
-        if grant.state == FlowGrantState::Active && !self.tasks.is_running(peer, &grant) {
-            // #413 §6: a phone polling this exact tuple is resuming it.
-            self.db
-                .touch_active_flow_grant(&grant, (self.now)())
+        let slot_key = TupleSlotKey::of_grant(peer, &grant);
+        match grant.state {
+            FlowGrantState::Cancelled => Ok(FlowStatusReply {
+                state: "cancelled".into(),
+                receipt: None,
+                task_running: false,
+            }),
+            FlowGrantState::Active => {
+                if !self
+                    .tasks
+                    .is_live_active_for_lease(&slot_key, &grant.lease_token)
+                {
+                    if let Some((owner_gen, cancel, exited)) = self
+                        .tasks
+                        .try_install_active_if_idle(&slot_key, grant.lease_token.clone())
+                    {
+                        self.db
+                            .touch_active_flow_grant(&grant, (self.now)())
+                            .await
+                            .map_err(storage_error)?;
+                        self.spawn_fetch_task_owned(
+                            peer,
+                            slot_key,
+                            owner_gen,
+                            cancel,
+                            exited,
+                            grant.clone(),
+                            resume_request(&grant),
+                            VolumeSpaceReservation::empty(self.volume_ledger.clone()),
+                            false,
+                        );
+                    }
+                }
+                Ok(FlowStatusReply {
+                    state: "active".into(),
+                    receipt: None,
+                    task_running: self.tasks.is_running(peer, &grant),
+                })
+            }
+            FlowGrantState::Completed => {
+                let db_snap = DbGrantSnapshot::from(&grant);
+                match self.tasks.observe_completed_slot(&slot_key, &db_snap) {
+                    CompletedSlotObservation::VerifySuspended => {
+                        return Ok(FlowStatusReply {
+                            state: "active".into(),
+                            receipt: None,
+                            task_running: false,
+                        });
+                    }
+                    CompletedSlotObservation::CorruptAwaitingOffer => {
+                        return Ok(FlowStatusReply {
+                            state: "cancelled".into(),
+                            receipt: None,
+                            task_running: false,
+                        });
+                    }
+                    CompletedSlotObservation::VerifyingRunning => {
+                        return Ok(FlowStatusReply {
+                            state: "active".into(),
+                            receipt: None,
+                            task_running: true,
+                        });
+                    }
+                    CompletedSlotObservation::ReadyOnce(ready) => {
+                        let root_handle = self.acquire_root_handle()?;
+                        if root_handle
+                            .pinned_root()
+                            .stat_confined_regular_file(&ready.rel_path)
+                            .is_ok_and(|st| ready.identity.matches_stat(&st))
+                        {
+                            let receipt = self.persisted_receipt(&grant).await?;
+                            return Ok(FlowStatusReply {
+                                state: "completed".into(),
+                                receipt: Some(receipt),
+                                task_running: false,
+                            });
+                        }
+                        // 移交瞬间磁盘发生变化：继续走下方现场实盘重验。
+                    }
+                    CompletedSlotObservation::None => {}
+                }
+
+                let hash = array32(&grant.content_hash).ok_or(DeliveryError::Inconsistent(
+                    "completed grant content_hash is not 32 bytes",
+                ))?;
+                let root_handle = self.acquire_root_handle()?;
+                let inline = verify_durable_copy_inline(
+                    &self.db,
+                    root_handle.pinned_root(),
+                    &hash,
+                    &self.inline_verify_sem,
+                    self.inline_verify_max_bytes,
+                )
                 .await
-                .map_err(storage_error)?;
-            self.spawn_fetch_task(peer, grant.clone(), resume_request(&grant));
+                .map_err(|e| self.ingest_failure(&e))?;
+
+                match inline {
+                    InlineVerifyOutcome::Verified(copy) => {
+                        let _coord = self.ingestor.coord_gate().lock(copy.asset_hash).await;
+                        if copy.confirm_at_root(root_handle.pinned_root()) {
+                            let receipt = self.persisted_receipt(&grant).await?;
+                            return Ok(FlowStatusReply {
+                                state: "completed".into(),
+                                receipt: Some(receipt),
+                                task_running: false,
+                            });
+                        }
+                        self.tasks.record_corrupt_awaiting_offer_if_idle(
+                            &slot_key,
+                            grant.lease_token.clone(),
+                            db_snap,
+                        );
+                        Ok(FlowStatusReply {
+                            state: "cancelled".into(),
+                            receipt: None,
+                            task_running: false,
+                        })
+                    }
+                    InlineVerifyOutcome::NotDurable => {
+                        self.tasks.record_corrupt_awaiting_offer_if_idle(
+                            &slot_key,
+                            grant.lease_token.clone(),
+                            db_snap,
+                        );
+                        Ok(FlowStatusReply {
+                            state: "cancelled".into(),
+                            receipt: None,
+                            task_running: false,
+                        })
+                    }
+                    InlineVerifyOutcome::NeedsBackgroundHash(_) => {
+                        if let Some((owner_gen, cancel, exited)) =
+                            self.tasks.try_install_status_verify_if_idle(
+                                &slot_key,
+                                tuple.lease_token.clone(),
+                                db_snap.clone(),
+                            )
+                        {
+                            self.spawn_verify_completed_task(
+                                peer,
+                                slot_key,
+                                owner_gen,
+                                cancel,
+                                exited,
+                                VerifyTrigger::StatusOnly(tuple.clone()),
+                                db_snap,
+                                hash,
+                            );
+                        }
+                        Ok(FlowStatusReply {
+                            state: "active".into(),
+                            receipt: None,
+                            task_running: self.tasks.is_running(peer, &grant),
+                        })
+                    }
+                }
+            }
         }
-        self.reply_for_grant(peer, &grant).await
     }
 
-    /// NET-24: the durable-state → `FlowStatusReply` mapping, shared by
-    /// [`Self::status`] and by [`Self::offer`]'s own reply. `offer`
-    /// answering with "what `status()` would say right now" is the whole
-    /// point of NET-24: when the work is already done at offer time, the
-    /// caller must learn it from the reply it is already awaiting, not
-    /// from an out-of-band push it may not be subscribed for yet.
     async fn reply_for_grant(
         &self,
         peer: NodeId,
@@ -1828,29 +3321,22 @@ impl FlowDelivery {
         }
     }
 
-    /// NET-06: pause semantics. Interrupts the in-progress native fetch task
-    /// for this exact tuple (best-effort — a no-op if nothing is running)
-    /// WITHOUT touching the durable grant state, so it stays `active` and
-    /// therefore stays in the GC protection set (`active_flow_content_hashes`).
-    /// A later `flow.offer` on the same tuple resumes from the retained
-    /// partial instead of restarting (`spawn_fetch_task` starts a fresh
-    /// attempt; iroh-blobs itself resumes by content hash). Distinct from
-    /// `cancel_by_tuple`, which marks the grant `cancelled` and lets the partial fall
-    /// out of protection.
+    /// NET-06 / #2480: pause semantics.
+    ///
+    /// 中断匹配 `lease_token` 的在途拉取或后台验盘；等待其退出后重新核对 `owner_gen` 与
+    /// `reserved_gen` 仍未变化才落位 `VerifySuspended`（`0018` 同 `lease` 被新尝试 B 接管时
+    /// 保守退出，绝不误停 B）。
     pub async fn suspend(&self, peer: NodeId, tuple: &FlowTupleRef) -> Result<(), DeliveryError> {
         let Some(grant) = self.tuple_grant(peer, tuple).await? else {
             return Err(DeliveryError::GrantNotFound);
         };
-        // #1027: a grant that already completed or was cancelled has nothing
-        // left to interrupt — idempotent Ok, the stored state is untouched.
-        if grant.state != FlowGrantState::Active {
+        if grant.state == FlowGrantState::Cancelled {
             return Ok(());
         }
-        // #1084: answer only once the fetch has really stopped pulling. The
-        // store's own import task may still persist the few items already
-        // received (iroh-blobs offers no handle to await it) — verified data
-        // the resume keeps, never a new network read.
-        self.tasks.interrupt(peer, &grant).exited().await;
+        let slot_key = TupleSlotKey::of_tuple(peer, tuple);
+        self.tasks
+            .suspend_matching_lease(&slot_key, &grant.lease_token)
+            .await;
         Ok(())
     }
 
@@ -2088,13 +3574,15 @@ impl FlowDelivery {
         Ok(receipt_from(grant, receipt.receipt_id))
     }
 
-    fn staged_path(&self, grant: &FlowGrant) -> PathBuf {
-        self.staging.join(format!(
-            "{}-{}-{}",
+    /// 按尝试代次隔离的暂存文件名，尾段保持 `-<64 hex>` 以与 `ResidueSweeper` 的
+    /// `flow_staged_file_hash_hex` 契约完全兼容。
+    fn staged_file_name(&self, grant: &FlowGrant, owner_gen: u64) -> String {
+        format!(
+            "{}-{}-g{owner_gen}-{}",
             hex::encode(&grant.node_id),
             grant.queue_sequence,
             hex::encode(&grant.content_hash)
-        ))
+        )
     }
 
     fn fetch_lock(&self, peer: NodeId) -> PeerFetchLock {

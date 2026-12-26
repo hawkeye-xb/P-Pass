@@ -161,3 +161,110 @@ fn dropping_pinned_root_releases_directory_handle_for_unmount_or_removal() {
     fs::remove_dir_all(&moved).unwrap();
     assert!(!moved.exists());
 }
+
+#[test]
+fn confined_dir_supports_exclusive_create_atomic_no_replace_and_identity_unlink() {
+    use platform::ConfinedPublishError;
+    use std::io::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("library");
+    fs::create_dir_all(&root).unwrap();
+
+    let pinned = PinnedLibraryRoot::open(&root).unwrap();
+    let (dir, ancestors) = pinned
+        .open_or_create_confined_dir("originals/dev1/2026/05")
+        .unwrap();
+    assert_eq!(dir.volume_id(), pinned.root_identity().volume_id);
+    assert_eq!(
+        platform::volume_id_of_path(&root.join("originals/dev1/2026/05")),
+        Some(pinned.root_identity().volume_id)
+    );
+
+    let (mut tmp_file, tmp_stat) = dir.create_exclusive_file(".ppf-ingest-1-1.part").unwrap();
+    tmp_file.write_all(b"intact-payload").unwrap();
+    tmp_file.sync_all().unwrap();
+
+    // 已存在占位文件与同名目录均不得被原子 no-replace 覆盖。
+    let existing_file = root.join("originals/dev1/2026/05/IMG_1.jpg");
+    fs::write(&existing_file, b"bad-placeholder").unwrap();
+    let existing_dir = root.join("originals/dev1/2026/05/IMG_1-1.jpg");
+    fs::create_dir_all(&existing_dir).unwrap();
+
+    assert!(matches!(
+        dir.rename_no_replace(
+            &tmp_file,
+            ".ppf-ingest-1-1.part",
+            tmp_stat.identity,
+            "IMG_1.jpg"
+        ),
+        Err(ConfinedPublishError::AlreadyExists)
+    ));
+    assert_eq!(fs::read(&existing_file).unwrap(), b"bad-placeholder");
+
+    assert!(matches!(
+        dir.rename_no_replace(
+            &tmp_file,
+            ".ppf-ingest-1-1.part",
+            tmp_stat.identity,
+            "IMG_1-1.jpg"
+        ),
+        Err(ConfinedPublishError::AlreadyExists)
+    ));
+    assert!(existing_dir.is_dir());
+
+    // 空候选名原子发布成功，随后目录链 fsync 与轻量 stat 复核均一致。
+    dir.rename_no_replace(
+        &tmp_file,
+        ".ppf-ingest-1-1.part",
+        tmp_stat.identity,
+        "IMG_1-2.jpg",
+    )
+    .unwrap();
+    drop(tmp_file);
+    dir.sync_dir().unwrap();
+    for a in &ancestors {
+        a.sync_dir().unwrap();
+    }
+
+    let published = pinned
+        .stat_confined_regular_file("originals/dev1/2026/05/IMG_1-2.jpg")
+        .unwrap();
+    assert_eq!(published.identity, tmp_stat.identity);
+    assert_eq!(published.len, b"intact-payload".len() as u64);
+
+    // 同父目录替换临时名反证：外人把 tmp_name 换成了另一个文件，rename 必拒且 unlink_if_same_identity 不误删外人文件。
+    let (mut tmp2, tmp2_stat) = dir.create_exclusive_file(".ppf-ingest-1-2.part").unwrap();
+    tmp2.write_all(b"ours").unwrap();
+    tmp2.sync_all().unwrap();
+    drop(tmp2);
+    let tmp2_path = root.join("originals/dev1/2026/05/.ppf-ingest-1-2.part");
+    let foreign_path = root.join("originals/dev1/2026/05/foreign.bin");
+    fs::write(&foreign_path, b"foreign-file").unwrap();
+    fs::rename(&foreign_path, &tmp2_path).unwrap();
+
+    let (reopened_foreign, _) = dir.open_regular_file(".ppf-ingest-1-2.part").unwrap();
+    assert!(matches!(
+        dir.rename_no_replace(
+            &reopened_foreign,
+            ".ppf-ingest-1-2.part",
+            tmp2_stat.identity,
+            "IMG_2.jpg"
+        ),
+        Err(ConfinedPublishError::IdentityMismatch)
+    ));
+    drop(reopened_foreign);
+    assert!(
+        !dir.unlink_if_same_identity(".ppf-ingest-1-2.part", tmp2_stat.identity)
+            .unwrap(),
+        "异身份文件绝不得被按身份清理误删"
+    );
+    assert_eq!(fs::read(&tmp2_path).unwrap(), b"foreign-file");
+    assert!(!root.join("originals/dev1/2026/05/IMG_2.jpg").exists());
+
+    // 精确匹配身份时 unlink_if_same_identity 成功清理本尝试拥有对象。
+    assert!(dir
+        .unlink_if_same_identity("IMG_1-2.jpg", published.identity)
+        .unwrap());
+    assert!(!root.join("originals/dev1/2026/05/IMG_1-2.jpg").exists());
+}
