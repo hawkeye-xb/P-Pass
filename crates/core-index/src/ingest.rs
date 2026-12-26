@@ -1767,6 +1767,7 @@ fn copy_and_verify_from_handle(
     if total != expected_bytes || actual != expected_hash {
         return Err(CopyVerifyError::HashMismatch { actual });
     }
+    dst.flush().map_err(CopyVerifyError::Io)?;
     if let Ok(mtime) = src.metadata().and_then(|m| m.modified()) {
         let _ = dst.set_modified(mtime);
     }
