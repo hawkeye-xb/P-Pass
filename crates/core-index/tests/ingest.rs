@@ -1141,6 +1141,8 @@ async fn tc_core_039_publish_gates_temp_swap_parent_move_and_dir_fsync_failure()
         let root_clone = root.clone();
         let moved_to = dir.path().join("moved-parent-elsewhere");
         let moved_clone = moved_to.clone();
+        let root_clone2 = root.clone();
+        let moved_clone2 = moved_to.clone();
         let hooks = core_index::PublishTestHooks {
             force_copy_fallback: true,
             before_rename: Some(Arc::new(move |dir_rel, _tmp_name, _cand| {
@@ -1149,7 +1151,19 @@ async fn tc_core_039_publish_gates_temp_swap_parent_move_and_dir_fsync_failure()
                     let _ = fs::rename(&target_dir, &moved_clone);
                 }
             })),
-            before_dir_fsync: None,
+            before_dir_fsync: Some(Arc::new(move |published_rel| {
+                // Windows NTFS 在子临时文件句柄仍打开时拒绝移动父目录；
+                // 此处临时写句柄刚释放、持有目录句柄仍在时补移父目录，验证可信根复核与按句柄回滚。
+                if !moved_clone2.exists() {
+                    if let Some((dir_rel, _)) = published_rel.rsplit_once('/') {
+                        let target_dir = root_clone2.join(dir_rel);
+                        if target_dir.exists() {
+                            fs::rename(&target_dir, &moved_clone2)?;
+                        }
+                    }
+                }
+                Ok(())
+            })),
             before_copy_reserve: None,
         };
         let res = ing
@@ -1172,6 +1186,7 @@ async fn tc_core_039_publish_gates_temp_swap_parent_move_and_dir_fsync_failure()
                 Some(&hooks),
             )
             .await;
+        assert!(moved_to.exists(), "测试必须实际移走持有目录，避免假绿");
         assert!(res.is_err(), "发布前移动持有目录必须被可信根复核拦截");
         assert_eq!(db.count_assets().await.unwrap(), 0);
         assert!(

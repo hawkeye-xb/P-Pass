@@ -4096,12 +4096,18 @@ impl WindowsConfinedDir {
     ) -> std::result::Result<(std::fs::File, crate::ConfinedStat), crate::ConfinedOpenError> {
         use std::os::windows::io::AsRawHandle as _;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_DATA,
+            FILE_ATTRIBUTE_NORMAL, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_WRITE_ATTRIBUTES,
+            FILE_WRITE_DATA,
         };
         let file_handle = WindowsPinnedRoot::nt_open_or_create_relative(
             self.handle.as_raw_handle() as _,
             name,
-            FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | NT_DELETE | NT_SYNCHRONIZE,
+            FILE_READ_DATA
+                | FILE_WRITE_DATA
+                | FILE_READ_ATTRIBUTES
+                | FILE_WRITE_ATTRIBUTES
+                | NT_DELETE
+                | NT_SYNCHRONIZE,
             FILE_ATTRIBUTE_NORMAL,
             NT_FILE_CREATE,
             NT_FILE_NON_DIRECTORY_FILE
