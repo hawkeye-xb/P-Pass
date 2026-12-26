@@ -474,10 +474,17 @@ struct SafeCleanupConfirmationContent: View {
         .accessibilityIdentifier("safeCleanupReviewListEntry")
     }
 
-    /// Section Footer 脚注区（简洁克制）。
+    /// Section Footer 脚注区（简洁克制，明示每批复核口径与弹窗期间外部变动边界）。
     private var footnotesArea: some View {
         VStack(alignment: .leading, spacing: 6) {
             SafeCleanupFootnote()
+            Text(L.s("ios_cleanup_footnote_window_boundary"))
+                .font(PPFont.footnote)
+                .foregroundStyle(PPColor.ink40)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .measureCleanupFrame("cleanupWindowBoundaryFootnote")
+                .accessibilityIdentifier("safeCleanupWindowBoundaryFootnote")
             if snapshot.filterResult.excludedByIncompleteLivePhotoCount > 0 {
                 Text(L.f("ios_cleanup_excluded_live_incomplete", snapshot.filterResult.excludedByIncompleteLivePhotoCount))
                     .font(PPFont.footnote)
@@ -538,18 +545,19 @@ struct SafeCleanupResultContent: View {
             Spacer(minLength: 24)
 
             VStack(spacing: 12) {
-                Image(systemName: result.cancelledMidWay ? "info.circle" : "checkmark.circle.fill")
+                let usesNeutralIcon = result.cancelledMidWay || result.ledgerCommitFailed
+                Image(systemName: usesNeutralIcon ? "info.circle" : "checkmark.circle.fill")
                     .font(PPFont.largeTitle)
-                    .foregroundStyle(result.cancelledMidWay ? PPColor.ink60 : PPColor.safe)
+                    .foregroundStyle(usesNeutralIcon ? PPColor.ink60 : PPColor.safe)
                     .accessibilityHidden(true)
 
                 let bytesText = SafeCleanupFormat.bytesText(result.freedBytes)
                 let titleText = result.cancelledMidWay
-                    ? L.f("ios_cleanup_result_partial_cancelled_title", result.deletedCount)
+                    ? L.f("ios_cleanup_result_partial_cancelled_title", result.systemDeletedCount)
                     : L.f("ios_cleanup_result_title", bytesText)
                 let summaryText = result.cancelledMidWay
                     ? L.f("ios_cleanup_result_partial_cancelled_summary", bytesText)
-                    : L.f("ios_cleanup_result_summary", result.deletedCount)
+                    : L.f("ios_cleanup_result_summary", result.systemDeletedCount)
 
                 Text(titleText)
                     .font(PPFont.title3)
@@ -563,6 +571,15 @@ struct SafeCleanupResultContent: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
                     .measureCleanupFrame("resultSummary")
+
+                if result.ledgerCommitFailed {
+                    Text(L.s("ios_cleanup_result_ledger_commit_failed_note"))
+                        .font(PPFont.footnote)
+                        .foregroundStyle(PPColor.waiting)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("safeCleanupLedgerCommitFailedNote")
+                }
 
                 let totalSkipped = result.skippedMissingCount + result.skippedCannotDeleteCount
                 if totalSkipped > 0 {
@@ -916,8 +933,8 @@ final class SafeCleanupSheetModel: ObservableObject {
                     self.stage = .deleting(progress)
                 }
             }
-            if result.deletedCount > 0 {
-                if !result.cancelledMidWay {
+            if result.systemDeletedCount > 0 {
+                if !result.cancelledMidWay && !result.ledgerCommitFailed {
                     projection = projection?.removing(localIdentifiers: Set(plan.verifiedCandidates.map(\.localIdentifier)))
                 }
                 onSummaryInvalidated()
@@ -975,13 +992,15 @@ final class SafeCleanupSheetModel: ObservableObject {
             return L.s("ios_cleanup_error_role_forbidden")
         case .notPaired:
             return L.s("ios_cleanup_error_not_paired")
-        case .libraryUnavailable:
+        case .libraryUnavailable, .bindingMismatch:
             return L.s("ios_cleanup_error_library_unavailable")
+        case .reverificationFailed, .evidenceExpired, .localStateChanged:
+            return L.s("ios_cleanup_error_reverify_changed")
         case .photoLibraryPermissionDenied:
             return L.s("ios_cleanup_photo_access_body")
         case .partialDeletionFailed(_, let reason):
             return reason.isEmpty ? L.s("ios_cleanup_error_timeout_or_connection") : reason
-        case .timedOut, .disconnected, .invalidRequest, .invalidReply, .transportFailed, .phoneOutdated, .deletionFailed:
+        case .timedOut, .disconnected, .invalidRequest, .invalidReply, .transportFailed, .phoneOutdated, .deletionFailed, .journalWriteFailed:
             return L.s("ios_cleanup_error_timeout_or_connection")
         }
     }
@@ -1121,7 +1140,7 @@ private struct SafeCleanupScreenBody: View {
                     onDismiss()
                 }
                 .onAppear {
-                    app.scheduleCleanupReviewIfEligible(for: result, hadError: false)
+                    app.scheduleCleanupReviewIfEligible(for: result, hadError: result.ledgerCommitFailed)
                     app.refreshSafeCleanupSummary()
                 }
             case .failed(let message, let partialCompleted):

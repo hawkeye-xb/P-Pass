@@ -772,7 +772,7 @@ extension AppModel {
             ReviewPromptPolicy.CleanupReviewInput(
                 isDemo: backend.isDemo,
                 deletedCount: result.deletedCount,
-                hadError: hadError,
+                hadError: hadError || result.ledgerCommitFailed,
                 cancelled: result.cancelledMidWay,
                 state: reviewPromptState
             )

@@ -56,7 +56,7 @@ final class UIResourceTests: XCTestCase {
             return try XCTUnwrap(NSDictionary(contentsOf: url) as? [String: String])
         }
 
-        for (table, expectedCount) in [("InfoPlist", 4), ("Localizable", 250), ("IOS", 293)] {
+        for (table, expectedCount) in [("InfoPlist", 4), ("Localizable", 250), ("IOS", 296)] {
             let en = try loadStrings(lang: "en", table: table)
             XCTAssertEqual(en.count, expectedCount, "en \(table).strings 词条数不符")
             for key in en.keys.sorted() where key.hasPrefix("ios_buyout_") {

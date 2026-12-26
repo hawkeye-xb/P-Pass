@@ -215,6 +215,9 @@
 "ios_cleanup_grid_select_all" = "すべて選択";
 "ios_cleanup_grid_deselect_all" = "選択をすべて外す";
 "ios_cleanup_none_selected_hint" = "下の一覧から対象の写真を選択してください。";
+"ios_cleanup_footnote_window_boundary" = "バッチごとに移動直前にパソコン上のファイルの有無とサイズを再確認します。システム確認ダイアログの表示中はパソコンのディスクをロックできないため、その間にパソコン側で変更された場合は「最近削除した項目」に残っている間のみ復元できます。";
+"ios_cleanup_error_reverify_changed" = "最終確認中にパソコンまたはiPhone上の写真の状態が変わったため、オリジナルを保護するため処理を中止しました。";
+"ios_cleanup_result_ledger_commit_failed_note" = "写真は「最近削除した項目」へ移動されました。ローカル記録の更新は自動で再試行されます。";
 
 "ios_buyout_row_not_started_title" = "買い切りフル版（30日間無料トライアル）";
 "ios_buyout_row_not_started_subtitle" = "一度の購入で継続利用";

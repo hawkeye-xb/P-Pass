@@ -660,16 +660,20 @@ final class DeviceRemovalController: ObservableObject {
     ) async {
         do {
             let result = try await service.executeDeletion(plan: plan) { _ in }
-            if result.deletedCount > 0 {
-                let removedIds = (result.cancelledMidWay || result.deletedCount != plan.verifiedCandidates.count)
+            if result.systemDeletedCount > 0 {
+                let removedIds = (result.cancelledMidWay || result.ledgerCommitFailed || result.systemDeletedCount != plan.verifiedCandidates.count)
                     ? Set<String>()
                     : Set(plan.verifiedCandidates.map(\.localIdentifier))
                 onRemoved(removedIds, result)
                 guard !Task.isCancelled else { return }
-                let sizeText = ViewerPresentationProjection.formatBytes(result.freedBytes)
-                toast = (isSingle && result.deletedCount == 1)
-                    ? L.f("remove_from_phone_done_single", sizeText)
-                    : L.f("remove_from_phone_done_batch", result.deletedCount, sizeText)
+                if result.ledgerCommitFailed {
+                    toast = L.s("ios_cleanup_result_ledger_commit_failed_note")
+                } else {
+                    let sizeText = ViewerPresentationProjection.formatBytes(result.freedBytes)
+                    toast = (isSingle && result.systemDeletedCount == 1)
+                        ? L.f("remove_from_phone_done_single", sizeText)
+                        : L.f("remove_from_phone_done_batch", result.systemDeletedCount, sizeText)
+                }
             } else {
                 guard !Task.isCancelled else { return }
                 if result.cancelledMidWay {

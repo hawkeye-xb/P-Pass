@@ -1,9 +1,12 @@
+import Darwin
 import Foundation
 
-/// 0.13 M3 手机端安全释放空间协议常量与配额上限。
+/// 手机端安全释放空间协议常量与配额上限（`#1732` / `#2478`）。
 public enum SafeCleanupProto {
-    /// 桌面端在 `Hello.capabilities` 中声明的实盘校验能力标识。
-    public static let capability = "asset.verify_present.v1"
+    /// 桌面端在 `Hello.capabilities` 中声明的强绑定实盘校验能力标识（`#2478` 必需能力，缺失则 Fail-Closed 禁用释放）。
+    public static let capability = "asset.verify_present.bound.v1"
+    /// 兼容旧版能力常量（仅用于诊断或单测对照，新手机严禁以此降级放行）。
+    public static let legacyCapability = "asset.verify_present.v1"
     /// 实盘校验 RPC 方法名。
     public static let method = "asset.verify_present"
     /// `asset.verify_present` 单批最大 hash 数（与服务端 `VERIFY_PRESENT_BATCH_MAX` 一致）。
@@ -12,6 +15,15 @@ public enum SafeCleanupProto {
     public static let verifyTimeoutMs: UInt64 = 15_000
     /// 单批 `PHAssetChangeRequest.deleteAssets` 上限（张）。
     public static let deleteBatchMax = 5_000
+    /// 每批远端强绑定复核证据至系统删除交接点的最大允许时长（单调时钟毫秒）。
+    public static let maxEvidenceAgeMs: UInt64 = 30_000
+    /// 仅因证据超龄触发折半缩批重验的每批最大重试次数。
+    public static let maxReverifyRetriesPerBatch = 2
+
+    /// 进程单调时钟毫秒读数（`CLOCK_MONOTONIC_RAW`，跨休眠单调递增且不受墙钟回拨影响）。
+    public static func defaultMonotonicNowMs() -> UInt64 {
+        clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) / 1_000_000
+    }
 
     /// 校验是否为 64 位小写十六进制内容摘要（BLAKE3 / SHA-256 线格式要求）。
     public static func isValidLowerHex64(_ value: String) -> Bool {
@@ -21,36 +33,105 @@ public enum SafeCleanupProto {
             (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
         }
     }
-}
 
-/// `asset.verify_present` 请求载荷（与 `crates/proto/src/msgs.rs` 对齐）。
-public struct AssetVerifyPresentRequest: Codable, Equatable, Sendable {
-    public let hashes: [String]
-
-    public init(hashes: [String]) {
-        self.hashes = hashes
+    /// 校验是否为 32 位小写十六进制标识（128-bit `library_id` / `daemon_instance_id`）。
+    public static func isValidLowerHex32(_ value: String) -> Bool {
+        let utf8 = value.utf8
+        guard utf8.count == 32 else { return false }
+        return utf8.allSatisfy { byte in
+            (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        }
     }
 }
 
-/// `asset.verify_present` 响应载荷（兼容服务端 `#[serde(default)]`）。
+/// 服务端实盘验真强绑定四元组（与 `crates/proto/src/msgs.rs` `VerifyBinding` 逐字段对齐）。
+public struct VerifyBinding: Codable, Equatable, Sendable {
+    public let pairingId: String
+    public let libraryId: String
+    public let daemonInstanceId: String
+    public let rootFingerprint: String
+
+    enum CodingKeys: String, CodingKey {
+        case pairingId = "pairing_id"
+        case libraryId = "library_id"
+        case daemonInstanceId = "daemon_instance_id"
+        case rootFingerprint = "root_fingerprint"
+    }
+
+    public init(
+        pairingId: String,
+        libraryId: String,
+        daemonInstanceId: String,
+        rootFingerprint: String
+    ) {
+        self.pairingId = pairingId
+        self.libraryId = libraryId
+        self.daemonInstanceId = daemonInstanceId
+        self.rootFingerprint = rootFingerprint
+    }
+
+    /// 四个绑定字段均须满足协议契约：`pairing_id` 非空无首尾空白、`library_id`/`daemon_instance_id` 为 32 位小写十六进制、`root_fingerprint` 为 64 位小写十六进制。
+    public var isValid: Bool {
+        Self.isNonEmptyToken(pairingId)
+            && SafeCleanupProto.isValidLowerHex32(libraryId)
+            && SafeCleanupProto.isValidLowerHex32(daemonInstanceId)
+            && SafeCleanupProto.isValidLowerHex64(rootFingerprint)
+    }
+
+    private static func isNonEmptyToken(_ value: String) -> Bool {
+        !value.isEmpty && value.trimmingCharacters(in: .whitespacesAndNewlines) == value
+    }
+}
+
+/// `asset.verify_present` 请求载荷（与 `crates/proto/src/msgs.rs` 对齐；`expectedBinding == nil` 时省略字段）。
+public struct AssetVerifyPresentRequest: Codable, Equatable, Sendable {
+    public let hashes: [String]
+    public let expectedBinding: VerifyBinding?
+
+    enum CodingKeys: String, CodingKey {
+        case hashes
+        case expectedBinding = "expected_binding"
+    }
+
+    public init(hashes: [String], expectedBinding: VerifyBinding? = nil) {
+        self.hashes = hashes
+        self.expectedBinding = expectedBinding
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(hashes, forKey: .hashes)
+        try container.encodeIfPresent(expectedBinding, forKey: .expectedBinding)
+    }
+}
+
+/// `asset.verify_present` 响应载荷（兼容服务端 `#[serde(default)]` 并解析 `binding` 四元组）。
 public struct AssetVerifyPresentReply: Codable, Equatable, Sendable {
     public let verified: [String]
     public let missing: [String]
+    public let binding: VerifyBinding?
 
     enum CodingKeys: String, CodingKey {
         case verified
         case missing
+        case binding
     }
 
-    public init(verified: [String] = [], missing: [String] = []) {
+    public init(
+        verified: [String] = [],
+        missing: [String] = [],
+        binding: VerifyBinding? = nil
+    ) {
         self.verified = verified
         self.missing = missing
+        self.binding = binding
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.verified = try container.decodeIfPresent([String].self, forKey: .verified) ?? []
         self.missing = try container.decodeIfPresent([String].self, forKey: .missing) ?? []
+        self.binding = try container.decodeIfPresent(VerifyBinding.self, forKey: .binding)
     }
 }
 
@@ -66,6 +147,11 @@ public enum SafeCleanupError: Error, Equatable, Sendable {
     case timedOut
     case invalidRequest(String)
     case invalidReply(String)
+    case bindingMismatch(String)
+    case reverificationFailed(missingCount: Int)
+    case evidenceExpired
+    case localStateChanged
+    case journalWriteFailed(String)
     case transportFailed(String)
     case photoLibraryPermissionDenied
     case deletionFailed(String)
@@ -74,10 +160,17 @@ public enum SafeCleanupError: Error, Equatable, Sendable {
 
 /// 实盘存在性校验客户端边界（便于注入 mock 做确定性/反证测试）。
 public protocol SafeCleanupCapabilityVerifying: Sendable {
-    /// 校验桌面端能力是否满足（`Hello.capabilities` 含 `asset.verify_present.v1`）。
+    /// 校验桌面端能力是否满足（`Hello.capabilities` 含 `asset.verify_present.bound.v1`）。
     func checkDesktopCapability() async throws
-    /// 发起单批（<= 200 hashes）`asset.verify_present` 实盘核验。
-    func verifyPresent(hashes: [String]) async throws -> AssetVerifyPresentReply
+    /// 发起单批（<= 200 hashes）强绑定 `asset.verify_present` 实盘核验。
+    /// - Parameter expectedBinding: 初验首块传 `nil` 锁定非空 `planBinding`；后续分块与每批提交前必传 `planBinding`。
+    func verifyPresent(hashes: [String], expectedBinding: VerifyBinding?) async throws -> AssetVerifyPresentReply
+}
+
+public extension SafeCleanupCapabilityVerifying {
+    func verifyPresent(hashes: [String]) async throws -> AssetVerifyPresentReply {
+        try await verifyPresent(hashes: hashes, expectedBinding: nil)
+    }
 }
 
 /// 基于既有 `ProtoClient.call` 的非核心 `asset.verify_present` 校验器。
@@ -141,10 +234,13 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
         }
     }
 
-    public func verifyPresent(hashes: [String]) async throws -> AssetVerifyPresentReply {
+    public func verifyPresent(
+        hashes: [String],
+        expectedBinding: VerifyBinding?
+    ) async throws -> AssetVerifyPresentReply {
         try await checkDesktopCapability()
         guard !hashes.isEmpty else {
-            return AssetVerifyPresentReply(verified: [], missing: [])
+            return AssetVerifyPresentReply(verified: [], missing: [], binding: expectedBinding)
         }
         guard hashes.count <= SafeCleanupProto.verifyBatchMax else {
             throw SafeCleanupError.invalidRequest("batch size \(hashes.count) exceeds \(SafeCleanupProto.verifyBatchMax)")
@@ -154,8 +250,11 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
                 throw SafeCleanupError.invalidRequest("invalid hash format")
             }
         }
+        if let expectedBinding, !expectedBinding.isValid {
+            throw SafeCleanupError.invalidRequest("invalid expected_binding")
+        }
 
-        let request = AssetVerifyPresentRequest(hashes: hashes)
+        let request = AssetVerifyPresentRequest(hashes: hashes, expectedBinding: expectedBinding)
         let reply: AssetVerifyPresentReply
         do {
             reply = try await runWithTimeout(timeoutMs: timeoutMs) { [invokeRPC] in
@@ -183,13 +282,16 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
             throw SafeCleanupError.transportFailed(error.localizedDescription)
         }
 
-        return try Self.validateReply(reply, expectedHashes: hashes)
+        return try Self.validateReply(reply, expectedHashes: hashes, expectedBinding: expectedBinding)
     }
 
-    /// 严格校验返回结果：`verified` 与 `missing` 必须互斥、无重复、且并集严格覆盖去重后的输入。
+    /// 严格校验返回结果：
+    /// 1) `verified` 与 `missing` 必须互斥、无重复、且并集严格覆盖去重后的输入；
+    /// 2) `reply.binding` 必须非空且合法；若调用方携带了 `expectedBinding`，必须精确相等。
     public static func validateReply(
         _ reply: AssetVerifyPresentReply,
-        expectedHashes: [String]
+        expectedHashes: [String],
+        expectedBinding: VerifyBinding? = nil
     ) throws -> AssetVerifyPresentReply {
         let expectedSet = Set(expectedHashes)
         let verifiedSet = Set(reply.verified)
@@ -204,6 +306,12 @@ public final class ProtoSafeCleanupVerifier: SafeCleanupCapabilityVerifying, @un
         }
         guard verifiedSet.union(missingSet) == expectedSet else {
             throw SafeCleanupError.invalidReply("reply hashes do not match requested hashes")
+        }
+        guard let binding = reply.binding, binding.isValid else {
+            throw SafeCleanupError.invalidReply("missing or invalid verify binding")
+        }
+        if let expectedBinding, binding != expectedBinding {
+            throw SafeCleanupError.bindingMismatch("verify binding mismatch")
         }
         return reply
     }

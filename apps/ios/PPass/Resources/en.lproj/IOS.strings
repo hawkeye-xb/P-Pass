@@ -238,6 +238,9 @@
 "ios_cleanup_grid_select_all" = "Select All";
 "ios_cleanup_grid_deselect_all" = "Deselect All";
 "ios_cleanup_none_selected_hint" = "Select photos in the list below to free up space.";
+"ios_cleanup_footnote_window_boundary" = "Each batch rechecks file presence and size on your computer before moving. The computer disk can't be locked while the system prompt is open; if a file changes on your computer during that window, recovery is only possible while it remains in Recently Deleted.";
+"ios_cleanup_error_reverify_changed" = "Photo status on your computer or iPhone changed during the final check. Cleanup stopped to keep your originals safe.";
+"ios_cleanup_result_ledger_commit_failed_note" = "Photos were moved to Recently Deleted; local record update will retry automatically.";
 
 "ios_buyout_row_not_started_title" = "Lifetime Full Access (30-day free trial)";
 "ios_buyout_row_not_started_subtitle" = "One-time purchase";

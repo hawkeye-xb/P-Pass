@@ -215,6 +215,9 @@
 "ios_cleanup_grid_select_all" = "Alle auswählen";
 "ios_cleanup_grid_deselect_all" = "Auswahl aufheben";
 "ios_cleanup_none_selected_hint" = "Wähle unten Fotos aus, um Speicher freizugeben.";
+"ios_cleanup_footnote_window_boundary" = "Vor jedem Stapel werden Vorhandensein und Größe der Dateien auf dem Computer erneut geprüft. Während des Systemdialogs lässt sich das Computerlaufwerk nicht sperren; ändert sich dort eine Datei, ist eine Wiederherstellung nur möglich, solange sie noch in „Zuletzt gelöscht“ liegt.";
+"ios_cleanup_error_reverify_changed" = "Der Status der Fotos auf deinem Computer oder iPhone hat sich bei der Abschlussprüfung geändert. Die Bereinigung wurde gestoppt, um deine Originale zu schützen.";
+"ios_cleanup_result_ledger_commit_failed_note" = "Fotos wurden in „Zuletzt gelöscht“ verschoben; die lokale Statusaktualisierung wird automatisch wiederholt.";
 
 "ios_buyout_row_not_started_title" = "Lebenslanger Vollzugriff (30 Tage kostenlos testen)";
 "ios_buyout_row_not_started_subtitle" = "Einmalkauf";
