@@ -10,17 +10,26 @@ final class FakeProvider: BlobProvider, @unchecked Sendable {
     let serveFailure = Locked<Error?>(nil)
     let serveHold = Locked(false)
     let serveGate = Gate()
+    private let nextRes = Locked<UInt64>(0)
+    private let nextGen = Locked<UInt64>(0)
 
-    func serve(_ lease: ProviderLease) async throws -> String {
+    func beginServeReservation() -> UInt64 {
+        nextRes.update { v in v += 1; return v }
+    }
+
+    func cancelServeReservation(_ reservationId: UInt64) {}
+
+    func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
         events.update { $0.append("serve:\(lease.orderId)") }
         if serveHold.get() { try? await serveGate.wait() }
         if let f = serveFailure.get() { throw f }
-        return "ticket-\(lease.orderId)"
+        let gen = nextGen.update { v in v += 1; return v }
+        return ServedProviderLease(lease: lease, ticket: "ticket-\(lease.orderId)", leaseGen: gen)
     }
 
-    func transferStatus() -> TransferStatus { status.get()() }
-    func pause(_ lease: ProviderLease) { events.update { $0.append("pause:\(lease.orderId)") } }
-    func releaseRetention(_ lease: ProviderLease) { events.update { $0.append("release:\(lease.orderId)") } }
+    func transferStatus(for served: ServedProviderLease) -> TransferStatus { status.get()() }
+    func pause(_ served: ServedProviderLease) { events.update { $0.append("pause:\(served.lease.orderId)") } }
+    func releaseRetention(_ served: ServedProviderLease) { events.update { $0.append("release:\(served.lease.orderId)") } }
 }
 
 final class FakeDesktop: FlowDesktop, @unchecked Sendable {

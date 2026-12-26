@@ -51,21 +51,23 @@ final class FolderImporterTests: XCTestCase {
             fileName: (rel as NSString).lastPathComponent, mimeType: "image/jpeg", sizeBytes: Int64(values.fileSize ?? 0), captureAtMs: modifiedMs ?? 0)
     }
 
+    private func ownership() -> ImportOwnershipToken {
+        ImportOwnershipToken(pairingId: "p1", expectedEpoch: native.ffi.currentRevokeEpoch())
+    }
+
     // 引用导入（>16KiB，越过 provider 的 inline 阈值）：by_reference 必须 = true。
     // 反证：把实现换成会复制的 importFile（返回 by_reference=false）→ 断言红。
     func testLargeFileImportsByReference() async throws {
         let payload = String(repeating: "B", count: 40 * 1024)
         try put("big.jpg", content: payload)
         let details = try details(for: "big.jpg")
-        let result = try await importer.importMedia(details) { _ in }
-        guard case let .imported(hash, size) = result else { return XCTFail("要 imported") }
+        let result = try await importer.importMedia(details, ownership: ownership()) { _ in }
+        guard case let .imported(handle, size) = result else { return XCTFail("要 imported") }
+        let hash = handle.contentHash
         XCTAssertEqual(size, Int64(payload.utf8.count))
         let present = try native.ffi.hasBlob(hash: hash)
         XCTAssertTrue(present, "内容进了 provider store")
         XCTAssertEqual(hash.count, 64, "BLAKE3 hex")
-        // provider 侧对引用导入记的是 External 路径（serve 时按它读源文件）；
-        // by_reference=false 且 fallback 非 small/shared_reference 的意外回退已在实现里抛错
-        //（already_in_store 现在也在抛错之列）——这里锁大文件必走引用。
         let stillThere = try native.ffi.hasBlob(hash: hash)
         XCTAssertTrue(stillThere, "引用导入的内容在 store 里")
     }
@@ -77,17 +79,17 @@ final class FolderImporterTests: XCTestCase {
         let payload = String(repeating: "R", count: 64 * 1024)
         try put("resume.jpg", content: payload)
         let details = try details(for: "resume.jpg")
-        let first = try await importer.importMedia(details) { _ in }
-        guard case let .imported(firstHash, _) = first else { return XCTFail("要 imported") }
+        let first = try await importer.importMedia(details, ownership: ownership()) { _ in }
+        guard case let .imported(firstHandle, _) = first else { return XCTFail("要 imported") }
 
         // 模拟进程被杀：不 release，直接关掉 provider，再用同一目录重建。
         native.ffi.shutdown()
         native = try NativeProvider(root: dir, loopback: true)
         importer = FolderImporter(registry: registry, sourceId: sourceId, directory: dir, provider: native, logger: logger)
 
-        let second = try await importer.importMedia(details) { _ in }
-        guard case let .imported(secondHash, _) = second else { return XCTFail("重启后要 imported，不能按单张失败") }
-        XCTAssertEqual(secondHash, firstHash, "同一文件同一 hash")
+        let second = try await importer.importMedia(details, ownership: ownership()) { _ in }
+        guard case let .imported(secondHandle, _) = second else { return XCTFail("重启后要 imported，不能按单张失败") }
+        XCTAssertEqual(secondHandle.contentHash, firstHandle.contentHash, "同一文件同一 hash")
         let data = try storeFiles(extension: "data")
         XCTAssertTrue(data.isEmpty, "重启后不许复制整份文件：\(data)")
     }
@@ -105,12 +107,12 @@ final class FolderImporterTests: XCTestCase {
     func testSmallFileAcceptsExpectedInlineFallback() async throws {
         try put("img.jpg", content: "jpeg-bytes-123")
         let details = try details(for: "img.jpg")
-        let result = try await importer.importMedia(details) { _ in }
-        guard case let .imported(hash, size) = result else { return XCTFail("要 imported") }
+        let result = try await importer.importMedia(details, ownership: ownership()) { _ in }
+        guard case let .imported(handle, size) = result else { return XCTFail("要 imported") }
         XCTAssertEqual(size, Int64("jpeg-bytes-123".utf8.count))
-        let present = try native.ffi.hasBlob(hash: hash)
+        let present = try native.ffi.hasBlob(hash: handle.contentHash)
         XCTAssertTrue(present, "内容进了 provider store")
-        XCTAssertEqual(hash.count, 64, "BLAKE3 hex")
+        XCTAssertEqual(handle.contentHash.count, 64, "BLAKE3 hex")
     }
 
     // 引用导入失败（文件消失）按单张失败抛错，不静默复制回退。
@@ -118,43 +120,94 @@ final class FolderImporterTests: XCTestCase {
         try put("gone.jpg", content: "x")
         let details = try details(for: "gone.jpg")
         let opaque = registry.opaqueId(sourceId: sourceId, relativePath: "gone.jpg")
-        // 模拟「映射还在、文件没了」（快照后文件被删）：mediaId 前缀合法、映射有路径，但文件不存在。
         try FileManager.default.removeItem(at: root.appendingPathComponent("gone.jpg"))
-        // 注意：源缺失走 .sourceMissing 的前提是映射缺失或文件不存在（lookup 会给 nil）；
-        // importer 对「映射在、文件没了」按单张失败抛错——先锁这个口径。
         do {
-            _ = try await importer.importMedia(details) { _ in }
+            _ = try await importer.importMedia(details, ownership: ownership()) { _ in }
             XCTFail("文件没了要失败")
         } catch is SourceUnavailable {
             XCTFail("不是授权问题，不该是 SourceUnavailable")
         } catch {
-            // 单张失败口径（任意错误类型都行，红线是不吞掉、不复制）
+            // 单张失败口径
         }
         XCTAssertTrue(registry.relativePath(sourceId: sourceId, opaqueId: opaque) != nil)
     }
 
-    // 同一内容只导入一次（第二次 import 同一文件返回同一 hash，provider store 一份内容）。
+    // 同一内容只导入一次（第二次 import 同一文件返回同一 hash 与独立 importId，隔离释放）。
     func testSameContentImportsToSameHash() async throws {
         try put("a.jpg", content: "shared-bytes")
         try put("b.jpg", content: "shared-bytes")
-        let r1 = try await importer.importMedia(try details(for: "a.jpg")) { _ in }
-        let r2 = try await importer.importMedia(try details(for: "b.jpg")) { _ in }
+        let r1 = try await importer.importMedia(try details(for: "a.jpg"), ownership: ownership()) { _ in }
+        let r2 = try await importer.importMedia(try details(for: "b.jpg"), ownership: ownership()) { _ in }
         guard case let .imported(h1, _) = r1, case let .imported(h2, _) = r2 else { return XCTFail() }
-        XCTAssertEqual(h1, h2, "同内容同 hash（桌面按内容去重的前提）")
+        XCTAssertEqual(h1.contentHash, h2.contentHash, "同内容同 hash（桌面按内容去重的前提）")
+        XCTAssertNotEqual(h1.importId, h2.importId, "同内容不同持有者必须有独立 importId")
+        XCTAssertEqual(try native.ffi.heldImportCount(hash: h1.contentHash), 2)
+        importer.release(h1)
+        XCTAssertEqual(try native.ffi.heldImportCount(hash: h1.contentHash), 1, "释放 h1 不得误清 h2")
+        importer.release(h2)
+        XCTAssertEqual(try native.ffi.heldImportCount(hash: h1.contentHash), 0)
     }
 
-    // release 幂等、不抛；GC 收敛后 store 不再持有（BLOB-03：has_blob 观察 GC 保留，GC 是周期的，用短 gc_interval 的实例驱动收敛）。
+    // TC-CORE-009 反证：原生导入已成功入表但 FolderImporter 拒收回退抛错时，必须立即精确释放本次 importId，
+    // 且同 hash 另一个活跃持有者仍可正常供数读取。
+    func testRejectedFallbackReleasesNativeHandleWithoutTouchingOtherHolder() async throws {
+        // 小文件（<= INLINE_MAX_BYTES）每次原生导入都会稳定返回 byReference=false, fallback="small"；
+        // 既真实入表分配独立 importId，又能在严格 importer 拒收回退（含重试）后验证每次失败均精确释放自身句柄。
+        let payload = "small-payload-for-rejected-fallback-guard-test"
+        try put("holder-a.jpg", content: payload)
+        try put("holder-b.jpg", content: payload)
+
+        // 先由默认 importer（接受 small）成功导入 holder-a.jpg，建立同 hash 的另一活跃持有者
+        let rA = try await importer.importMedia(try details(for: "holder-a.jpg"), ownership: ownership()) { _ in }
+        guard case let .imported(handleA, _) = rA else { return XCTFail("holder A must import") }
+        XCTAssertEqual(try native.ffi.heldImportCount(hash: handleA.contentHash), 1)
+
+        // 第二个严格导入器拒收全部回退（acceptedFallbacks 为空）：原生 importMedia 成功入表后
+        // FolderImporter 拒收抛错；同段释放兜底必须将每次失败的 importId 精确释放归零，不泄漏、不误伤 holderA。
+        let strictImporter = FolderImporter(
+            registry: registry,
+            sourceId: sourceId,
+            directory: dir,
+            provider: native,
+            logger: logger,
+            acceptedFallbacks: []
+        )
+        do {
+            _ = try await strictImporter.importMedia(try details(for: "holder-b.jpg"), ownership: ownership()) { _ in }
+            XCTFail("拒收回退必须抛错")
+        } catch is FolderImportError {
+            // expected
+        }
+
+        // 关键断言：被拒收的本次引用已归零（计数回落为 1 而非泄漏为 2/3），且 holder A 仍可正常供数！
+        XCTAssertEqual(
+            try native.ffi.heldImportCount(hash: handleA.contentHash),
+            1,
+            "FolderImporter 回退拒收抛错时必须立刻精确释放本次原生句柄，且不得误伤同 hash 的其他持有者"
+        )
+        let res = native.ffi.beginServeReservation()
+        let served = try native.ffi.serveLeased(
+            hash: handleA.contentHash,
+            importId: handleA.importId,
+            expectedEpoch: handleA.revokeEpoch,
+            reservationId: res
+        )
+        XCTAssertFalse(served.ticket.isEmpty)
+        importer.release(handleA)
+        XCTAssertEqual(try native.ffi.heldImportCount(hash: handleA.contentHash), 0)
+    }
+
+    // release 幂等、不抛；GC 收敛后 store 不再持有（BLOB-03）。
     func testReleaseIsIdempotentAndGcConverges() async throws {
         try put("r.jpg", content: "release-me")
-        let r = try await importer.importMedia(try details(for: "r.jpg")) { _ in }
-        guard case let .imported(hash, _) = r else { return XCTFail() }
-        importer.release(hash)
-        importer.release(hash)
-        // 短暂等待 GC 后核对内容真的被回收（不靠 GC 间隔默认 60s 的运气）。
+        let r = try await importer.importMedia(try details(for: "r.jpg"), ownership: ownership()) { _ in }
+        guard case let .imported(handle, _) = r else { return XCTFail() }
+        importer.release(handle)
+        importer.release(handle)
         let deadline = Date().addingTimeInterval(70)
         var gone = false
         while Date() < deadline {
-            if !(try native.ffi.hasBlob(hash: hash)) { gone = true; break }
+            if !(try native.ffi.hasBlob(hash: handle.contentHash)) { gone = true; break }
             try await Task.sleep(nanoseconds: 2_000_000_000)
         }
         XCTAssertTrue(gone, "release 后 GC 收敛，store 不再持有")
@@ -165,12 +218,11 @@ final class FolderImporterTests: XCTestCase {
         let details = MediaDetails(
             snapshot: MediaSnapshot(mediaId: "folder:\(sourceId!):no-such-opaque", sourceVersion: "1:1", bucketId: "folder:\(sourceId!)"),
             fileName: "x.jpg", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)
-        let result = try await importer.importMedia(details) { _ in }
+        let result = try await importer.importMedia(details, ownership: ownership()) { _ in }
         XCTAssertEqual(result, .sourceMissing)
     }
 
     // 持久化边界：损坏的映射（含 .. 的路径）不导入（拒绝，返回 sourceMissing 而不是打开根外文件）。
-    // 注意顺序：先用原路径算 mediaId（拿到那个 opaque），再篡改该 opaque 的映射值。
     func testUnsafeStoredPathIsNotImported() async throws {
         try put("evil.jpg", content: "evil")
         let details = try details(for: "evil.jpg")
@@ -179,7 +231,7 @@ final class FolderImporterTests: XCTestCase {
         tampered.items[opaque] = "../outside.jpg"
         registry.upsert(tampered)
         XCTAssertNil(registry.relativePath(sourceId: sourceId, opaqueId: opaque), "越界路径拿不出来")
-        let result = try await importer.importMedia(details) { _ in }
+        let result = try await importer.importMedia(details, ownership: ownership()) { _ in }
         XCTAssertEqual(result, .sourceMissing, "越界路径拒绝，不导入")
     }
 
@@ -189,12 +241,12 @@ final class FolderImporterTests: XCTestCase {
             snapshot: MediaSnapshot(mediaId: "photo:abc", sourceVersion: "1:1", bucketId: "b"),
             fileName: "x.jpg", mimeType: "image/jpeg", sizeBytes: 1, captureAtMs: 0)
         do {
-            _ = try await importer.importMedia(details) { _ in }
+            _ = try await importer.importMedia(details, ownership: ownership()) { _ in }
             XCTFail("要抛错")
         } catch is PickedImportUnsupported {
             XCTFail("错误类型不对")
         } catch {
-            // 任意失败即可：这不是它该处理的 id
+            // 任意失败即可
         }
     }
 }

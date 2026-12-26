@@ -295,6 +295,8 @@ internal fun classifyProviderFailure(failure: Throwable): DeliveryOutcome {
     return when {
         failure is SourceMissingException || failure is SourceChangedException -> DeliveryOutcome.SourceMissing
         message.contains("does not match its declared content hash") -> DeliveryOutcome.SourceMissing
+        failure is RevokedEpochException -> DeliveryOutcome.PathFailure("pairing_changed")
+        failure is ServeReservationStaleException -> DeliveryOutcome.PathFailure("serve_reservation_stale")
         failure is ProviderOfflineException || failure is TimeoutException -> DeliveryOutcome.PathFailure("provider_offline")
         message.contains("did not become online") -> DeliveryOutcome.PathFailure("provider_offline")
         else -> DeliveryOutcome.ItemFailure("provider:${failure.javaClass.simpleName}")
@@ -317,14 +319,16 @@ internal class NativeFlowDeliveryPort(
     private val subscribe: suspend (Pairing, () -> Unit, (String, JsonObject) -> Unit) -> Unit,
     /** Sends `flow.cancel_tuple` to discard a partial on Desktop. */
     private val cancelTuple: suspend (Pairing, FlowTupleRef) -> Unit,
-    /** 以准备阶段已导入的 order lease 供数（生产中会更新桥的当前 lease）。 */
-    private val serve: (ProviderLease, DeliveryRequest) -> String = { lease, _ -> bridge.serve(lease) },
+    /** 以预领单调预约编号与已导入 order lease 对外供数，返回含精确 `leaseGen` 的租约。 */
+    private val serve: (ProviderLease, DeliveryRequest, Long) -> ServedProviderLease = { lease, _, reservationId ->
+        bridge.serve(lease, reservationId)
+    },
     /** 解析上传条目的来源相册名（系统相册名或素材文件夹名；null/空白时不上报）。 */
     private val resolveSourceAlbum: (DeliveryRequest) -> String? = { null },
-    /** 已确认（含桌面「已有」）：放掉供数占用与导入。不许抛。 */
-    private val release: (ProviderLease) -> Unit = { lease ->
-        runCatching { bridge.releaseRetention(lease) }
-        runCatching { bridge.release(lease.contentHash) }
+    /** 已确认（含桌面「已有」）：按精确代次放掉供数占用与本次对应导入引用。不许抛。 */
+    private val release: (ServedProviderLease) -> Unit = { served ->
+        runCatching { bridge.releaseRetention(served) }
+        runCatching { bridge.release(served.lease.handle) }
     },
     private val log: FlowLogger = FlowLogger { },
     /** 单调时钟（ms）。生产是 SystemClock.elapsedRealtime。 */
@@ -379,22 +383,38 @@ internal class NativeFlowDeliveryPort(
     private suspend fun deliverIn(r: Round, request: DeliveryRequest, onProgress: (Long) -> Unit): DeliveryOutcome {
         val currentPairing = pairing() ?: return DeliveryOutcome.PairingLost
         if (currentPairing.pairingId != request.pairingId.value) return DeliveryOutcome.PathFailure("pairing_changed")
-        val lease = ProviderLease(request.orderId, request.leaseToken, request.contentHash)
-        val ticket = try {
-            serve(lease, request)
+        val lease = ProviderLease(
+            orderId = request.orderId,
+            leaseToken = request.leaseToken,
+            contentHash = request.contentHash,
+            importId = request.importId,
+            revokeEpoch = request.revokeEpoch,
+        )
+        // #2476：认领本次 serve、派发之前预领原生单调 serve_reservation_id；取消或失配即失效。
+        val reservationId = bridge.beginServeReservation()
+        val served = try {
+            currentCoroutineContext().ensureActive()
+            serve(lease, request, reservationId)
         } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) { runCatching { bridge.cancelServeReservation(reservationId) } }
             throw cancelled
         } catch (failure: Throwable) {
+            withContext(NonCancellable) { runCatching { bridge.cancelServeReservation(reservationId) } }
+            if (!pairingIdGuard.isCurrent(request.pairingId)) return DeliveryOutcome.PathFailure("pairing_changed")
             return classifyProviderFailure(failure).also {
                 log.log("order ${request.orderId}: provider serve failed -> $it (${failure.javaClass.simpleName}: ${failure.message})")
             }
         }
-        // 大文件的导入会阻塞很久：它返回之后、offer 之前再看一眼是不是已经被暂停 / 取消了。
+        // 供数返回后、offer 之前复核取消与配对归属：失配按本次精确 `served.leaseGen` 条件 stop_lease，绝不碰同配对新尝试。
         try {
             currentCoroutineContext().ensureActive()
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) { runCatching { bridge.pause(lease) } }
+            withContext(NonCancellable) { runCatching { bridge.pause(served) } }
             throw cancelled
+        }
+        if (!pairingIdGuard.isCurrent(request.pairingId)) {
+            withContext(NonCancellable) { runCatching { bridge.pause(served) } }
+            return DeliveryOutcome.PathFailure("pairing_changed")
         }
         val sourceAlbum = runCatching { resolveSourceAlbum(request)?.trim()?.takeIf { it.isNotEmpty() } }.getOrNull()
         val fetch = FlowFetchRequest(
@@ -404,7 +424,7 @@ internal class NativeFlowDeliveryPort(
             contentHash = request.contentHash,
             fileName = request.details.fileName.ifBlank { request.details.uri.substringAfterLast('/') },
             mediaType = request.details.mimeType,
-            provider = ticket,
+            provider = served.ticket,
             captureAtMs = request.details.captureAtMs,
             sizeBytes = request.details.sizeBytes.coerceAtLeast(0L),
             source = request.source,
@@ -430,25 +450,25 @@ internal class NativeFlowDeliveryPort(
             when (val immediate = flowStatusPollOutcome(offerReply)) {
                 is FlowStatusPollOutcome.Completed -> {
                     log.log("Flow resolved by=offer_reply seq=${fetch.queueSequence}")
-                    return accept(immediate.receipt, fetch, lease)
+                    return accept(immediate.receipt, fetch, served)
                 }
                 FlowStatusPollOutcome.Cancelled -> {
-                    bridge.pause(lease)
+                    bridge.pause(served)
                     return DeliveryOutcome.PathFailure("offer_cancelled")
                 }
                 FlowStatusPollOutcome.KeepPolling -> Unit
             }
-            waitForCompletion(r, client, fetch, tuple, lease, request.pairingId, onProgress)
+            waitForCompletion(r, client, fetch, tuple, served, request.pairingId, onProgress)
         } catch (cancelled: CancellationException) {
-            // 暂停 / FGS 被收走 / 断网：停掉原生传输，再同步、有界地告诉桌面「先停，别丢」（flow.suspend）。
+            // 暂停 / FGS 被收走 / 断网：停掉本次代次原生传输，再同步、有界地告诉桌面「先停，别丢」（flow.suspend）。
             // 半截在桌面保持受保护，续传只补缺的。取消本身照样抛出去。
             withContext(NonCancellable) {
-                runCatching { bridge.pause(lease) }
+                runCatching { bridge.pause(served) }
                 desktop?.let { d -> boundedControlCall("flow.suspend", fetch.queueSequence) { d.suspendFetch(tuple) } }
             }
             throw cancelled
         } catch (failure: Throwable) {
-            runCatching { bridge.pause(lease) }
+            runCatching { bridge.pause(served) }
             if (!pairingIdGuard.isCurrent(request.pairingId)) return DeliveryOutcome.PathFailure("pairing_changed")
             flowDeliveryPairingLoss.record(request.pairingId, failure)
             classifyDeliveryFailure(failure).also {
@@ -487,7 +507,7 @@ internal class NativeFlowDeliveryPort(
         desktop: FlowReceiptClient,
         fetch: FlowFetchRequest,
         tuple: FlowTupleRef,
-        lease: ProviderLease,
+        served: ServedProviderLease,
         pid: PairingId,
         onProgress: (Long) -> Unit,
     ): DeliveryOutcome {
@@ -501,7 +521,7 @@ internal class NativeFlowDeliveryPort(
         var abortChecked = false
         while (true) {
             if (!pairingIdGuard.isCurrent(pid)) {
-                bridge.pause(lease)
+                bridge.pause(served)
                 return DeliveryOutcome.PathFailure("pairing_changed")
             }
             // 按 tuple 过滤：不是这一张的推送直接丢（整轮共用一条订阅）。
@@ -511,12 +531,12 @@ internal class NativeFlowDeliveryPort(
                 pushed = parseFlowPushOutcome(kind, data, tuple)
                 log.log("Flow push received kind=$kind seq=$seq matched=${pushed != null} elapsedMs=${clock() - attemptStartedAt}")
             }
-            val local = bridge.transferStatus()
+            val local = bridge.transferStatus(served)
             // 引用的原图在供数期间被删/被改时桌面只会报 fetch_failed，须优先识别本地源缺失（完整回执已做 BLAKE3 校验的除外）。
             val fault = (local as? TransferStatus.Aborted)?.source ?: (local as? TransferStatus.InProgress)?.source
             if (fault != null && pushed !is FlowPushOutcome.Delivered) {
                 log.log("order $seq: source ${fault.name.lowercase()} while serving; abandoning as source missing")
-                bridge.pause(lease)
+                bridge.pause(served)
                 return DeliveryOutcome.SourceMissing
             }
             // 本地传输中止（不是源文件的问题）或推送订阅断了且重建失败：桌面多半不在了（后台服务被停、断网）。
@@ -532,16 +552,16 @@ internal class NativeFlowDeliveryPort(
                 val reply = quickStatus(desktop, tuple)
                 if (reply == null) {
                     log.log("order $seq: $suspect and the desktop did not answer flow.status within ${stallStatusTimeoutMs}ms; path failure")
-                    bridge.pause(lease)
+                    bridge.pause(served)
                     return DeliveryOutcome.PathFailure("desktop_unreachable:$suspect")
                 }
                 when (val outcome = flowStatusPollOutcome(reply)) {
                     is FlowStatusPollOutcome.Completed -> {
                         log.log("Flow resolved by=status seq=$seq after $suspect")
-                        return accept(outcome.receipt, fetch, lease)
+                        return accept(outcome.receipt, fetch, served)
                     }
                     FlowStatusPollOutcome.Cancelled -> {
-                        bridge.pause(lease)
+                        bridge.pause(served)
                         return DeliveryOutcome.PathFailure("cancelled")
                     }
                     // 桌面还在、说 active：照现有逻辑继续等（status 兜底 / 字节停滞）。
@@ -568,10 +588,10 @@ internal class NativeFlowDeliveryPort(
                 is FlowWaitStep.Resolved -> when (val outcome = step.outcome) {
                     is FlowStatusPollOutcome.Completed -> {
                         log.log("Flow resolved by=push seq=$seq")
-                        return accept(outcome.receipt, fetch, lease)
+                        return accept(outcome.receipt, fetch, served)
                     }
                     FlowStatusPollOutcome.Cancelled -> {
-                        bridge.pause(lease)
+                        bridge.pause(served)
                         return DeliveryOutcome.PathFailure("cancelled")
                     }
                     FlowStatusPollOutcome.KeepPolling -> continue
@@ -581,7 +601,7 @@ internal class NativeFlowDeliveryPort(
                 FlowWaitStep.Stalled -> {
                     // 连接还在但长时间无新字节，主动断开判路径失败。
                     log.log("order $seq: no new file bytes for ${byteStallThresholdMs}ms; disconnecting")
-                    bridge.pause(lease)
+                    bridge.pause(served)
                     return DeliveryOutcome.PathFailure("byte_stall")
                 }
                 FlowWaitStep.KeepWaitingForPush -> delay(LOCAL_STATUS_RECHECK_MS)
@@ -604,10 +624,10 @@ internal class NativeFlowDeliveryPort(
                         is FlowStatusPollOutcome.Completed -> {
                             val sinceLocal = localDoneAt?.let { clock() - it }
                             log.log("Flow resolved by=status seq=$seq local=$local elapsedMs=$elapsed sinceLocalDoneMs=${sinceLocal ?: "-"} subscription=${subscriptionState.name}")
-                            return accept(outcome.receipt, fetch, lease)
+                            return accept(outcome.receipt, fetch, served)
                         }
                         FlowStatusPollOutcome.Cancelled -> {
-                            bridge.pause(lease)
+                            bridge.pause(served)
                             return DeliveryOutcome.PathFailure("cancelled")
                         }
                         // 桌面仍 active 则继续等（由 Stalled 兜底无字节进度超时）。
@@ -664,10 +684,10 @@ internal class NativeFlowDeliveryPort(
         }
     }
 
-    private fun accept(receipt: FlowCompletionReceipt, fetch: FlowFetchRequest, lease: ProviderLease): DeliveryOutcome {
+    private fun accept(receipt: FlowCompletionReceipt, fetch: FlowFetchRequest, served: ServedProviderLease): DeliveryOutcome {
         val completed = relayFlowCompletion(receipt, fetch)
         // Release provider retention only at the validated success boundary.
-        runCatching { release(lease) }
+        runCatching { release(served) }
         return DeliveryOutcome.Confirmed(completed)
     }
 

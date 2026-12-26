@@ -299,7 +299,16 @@ final class LiveBackend: @unchecked Sendable {
             savedStore: { savedStore }
         )
         provider = try NativeProvider(root: dir, onPeerClosed: onClosed)
-        provider.applyAllowedPeer(pairingStore.load()?.daemonNodeId, context: "startup", logger: logger)
+        if let initialPairing = pairingStore.load(), !initialPairing.lost, !initialPairing.pairingId.isEmpty {
+            provider.activatePairing(
+                pairingId: initialPairing.pairingId,
+                daemonNodeId: initialPairing.daemonNodeId,
+                context: "startup",
+                logger: logger
+            )
+        } else {
+            provider.applyAllowedPeer(nil, context: "startup", logger: logger)
+        }
         let parker = ProviderIdleParker(provider: provider, logger: logger)
         providerParker = parker
         orders = try SQLiteOrderStore(directory: dir, logger: logger)
@@ -457,6 +466,7 @@ final class LiveBackend: @unchecked Sendable {
             blobProvider: FfiBlobProvider(provider: provider),
             desktop: desktop,
             currentPairingId: pairingId,
+            importOwnership: { [provider] pid in provider.ownershipToken(for: pid) },
             isEngineBusy: { window.isHeld() },
             leaseCoordinator: leaseCoordinator,
             pairingLoss: pairingLoss,
@@ -508,7 +518,9 @@ final class LiveBackend: @unchecked Sendable {
                            onUnmetered: !network.isExpensive, batteryLow: BatteryState.isLow)
             },
             inScope: { LiveBackend.engineInScope($0, selected: scope(), since: since()) },
-            pairingId: pairingId, logger: logger,
+            pairingId: pairingId,
+            importOwnership: { [provider] pid in provider.ownershipToken(for: pid) },
+            logger: logger,
             afterCycle: {
                 photoSource.invalidateScopeCache()
                 await FlowWiring.afterCycle(dispatcher: audit)()
@@ -976,7 +988,12 @@ final class LiveBackend: @unchecked Sendable {
     }
 
     private func paired(_ record: PairingRecord, knownDesktop: Bool) -> Bool {
-        provider.applyAllowedPeer(record.daemonNodeId, context: "paired", logger: logger)
+        provider.activatePairing(
+            pairingId: record.pairingId,
+            daemonNodeId: record.daemonNodeId,
+            context: "paired",
+            logger: logger
+        )
         let settingSaveFailed = applyAutoBackupOnPairing(autoPrefs, knownDesktop: knownDesktop, logger: logger)
         let startWatchersAndEngine: @Sendable () -> Void = { [weak self] in
             guard let self else { return }

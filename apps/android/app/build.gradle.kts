@@ -319,9 +319,28 @@ fun updatePubkeyTest(): String {
     return if (f.isFile) f.readText().trim() else ""
 }
 
-// #1124：对着真 daemon 跑的 JVM 单测（PPF_DAEMON_QR 等，默认跳过）经 uniffi 绑定调宿主机版的
-// libtransport（`cargo build -p transport --features mobile-ffi`，见 `just android-pair`）。
+// #1124 / #2476：JVM 单测（含真实原生桥接生命周期测试 TC-CORE-007/008/009 与真 daemon 测试）经 uniffi
+// 绑定加载宿主机版 libtransport（`cargo build -p transport --features mobile-ffi`）。
+// Unix 宿主（含 Linux CI 与 macOS 本机）在跑单测前自动构建并按 Cargo 输入缓存；Windows 宿主因
+// `transport/mobile-ffi` 依赖 `std::os::fd` 跳过宿主机库构建。
+val hostRepoRoot = rootProject.projectDir.resolve("../..")
+val hostCargoTargetDir = System.getenv("CARGO_TARGET_DIR") ?: hostRepoRoot.resolve("target").path
+val isWindowsHost = System.getProperty("os.name").startsWith("Windows")
+val hostTransportLibName = if (System.getProperty("os.name").startsWith("Mac")) "libtransport.dylib" else "libtransport.so"
+val buildHostTransportForUnitTest = tasks.register<Exec>("buildHostTransportForUnitTest") {
+    workingDir(hostRepoRoot)
+    commandLine("cargo", "build", "-p", "transport", "--features", "mobile-ffi")
+    inputs.files(
+        fileTree(hostRepoRoot) {
+            include("Cargo.toml", "Cargo.lock", "crates/transport/**", "crates/proto/**", "crates/pair-pake/**")
+        }
+    )
+    outputs.file(file("$hostCargoTargetDir/debug/$hostTransportLibName"))
+}
+
 tasks.withType<Test>().configureEach {
-    val cargoTarget = System.getenv("CARGO_TARGET_DIR") ?: rootProject.projectDir.resolve("../../target").path
-    systemProperty("jna.library.path", "$cargoTarget/debug")
+    if (!isWindowsHost) {
+        dependsOn(buildHostTransportForUnitTest)
+    }
+    systemProperty("jna.library.path", "$hostCargoTargetDir/debug")
 }

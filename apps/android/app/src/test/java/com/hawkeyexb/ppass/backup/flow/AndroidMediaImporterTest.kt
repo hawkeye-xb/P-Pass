@@ -9,6 +9,7 @@ import java.io.FileNotFoundException
 
 class AndroidMediaImporterTest {
     private val hash = "ab".repeat(32)
+    private val ownership = ImportOwnershipToken(PairingId("p1"), 0L)
 
     @Test
     fun `unopenable source is SourceMissing and never reaches native`() {
@@ -19,31 +20,31 @@ class AndroidMediaImporterTest {
             { throw FileNotFoundException("gone") },
             { throw SourceMissingException() },
         )) {
-            assertEquals(ImportResult.SourceMissing, AndroidMediaImporter(bridge, open).import(1L, "content://media/1", "/p"))
+            assertEquals(ImportResult.SourceMissing, AndroidMediaImporter(bridge, open).import(1L, "content://media/1", "/p", ownership))
         }
         assertEquals(emptyList<String>(), native.calls)
     }
 
     @Test
     fun `import passes path and descriptor, closes it on return, and reports the result`() {
-        val native = FakeNative(import = NativeMediaImport(hash, 42, byReference = true))
+        val native = FakeNative(import = NativeMediaImport(hash, 42, byReference = true, importId = 7L, revokeEpoch = 0L))
         val source = Source()
         val importer = AndroidMediaImporter(IrohBlobsProviderBridge(native), { source })
 
-        val result = importer.import(7L, "content://media/7", "/storage/emulated/0/DCIM/a.jpg")
+        val result = importer.import(7L, "content://media/7", "/storage/emulated/0/DCIM/a.jpg", ownership)
 
-        assertEquals(ImportResult.Imported(hash, 42L, byReference = true), result)
+        assertEquals(ImportResult.Imported(hash, 42L, byReference = true, importId = 7L, revokeEpoch = 0L), result)
         assertEquals(listOf("import:/storage/emulated/0/DCIM/a.jpg:$source"), native.calls)
         assertTrue(source.closed)
     }
 
     @Test
     fun `copy fallback is logged, not silent`() {
-        val native = FakeNative(import = NativeMediaImport(hash, 9, byReference = false, fallback = "no_path"))
+        val native = FakeNative(import = NativeMediaImport(hash, 9, byReference = false, fallback = "no_path", importId = 3L))
         val logs = mutableListOf<String>()
         val importer = AndroidMediaImporter(IrohBlobsProviderBridge(native), { Source() }, FlowLogger { logs += it })
 
-        assertEquals(ImportResult.Imported(hash, 9L, byReference = false), importer.import(3L, "content://media/3", null))
+        assertEquals(ImportResult.Imported(hash, 9L, byReference = false, importId = 3L), importer.import(3L, "content://media/3", null, ownership))
         assertEquals("import:null", native.calls.single().substringBeforeLast(':'))
         assertTrue(logs.single(), logs.single().contains("fallback=no_path"))
     }
@@ -54,7 +55,7 @@ class AndroidMediaImporterTest {
         val source = Source()
         val importer = AndroidMediaImporter(IrohBlobsProviderBridge(native), { source })
         try {
-            importer.import(1L, "content://media/1", "/p")
+            importer.import(1L, "content://media/1", "/p", ownership)
             fail("expected the native failure to propagate")
         } catch (_: IllegalStateException) {
         }
@@ -66,14 +67,15 @@ class AndroidMediaImporterTest {
         val native = FakeNative()
         val bridge = IrohBlobsProviderBridge(native)
         val importer = AndroidMediaImporter(bridge, { Source() })
-        val lease = ProviderLease(5L, leaseTokenFor(5L), hash)
+        val lease = ProviderLease(5L, leaseTokenFor(5L), hash, importId = 1L, revokeEpoch = 0L)
 
-        assertEquals("ticket:$hash", importer.serve(lease))
-        assertEquals(TransferStatus.InProgress(connected = false, idleForMs = null, source = SourceFault.CHANGED), bridge.transferStatus())
+        val served = importer.serve(lease, importer.beginServeReservation())
+        assertEquals("ticket:$hash", served.ticket)
+        assertEquals(TransferStatus.InProgress(connected = false, idleForMs = null, source = SourceFault.CHANGED), bridge.transferStatus(served))
 
         native.serveFailure = FileNotFoundException("referenced source missing")
         try {
-            importer.serve(lease)
+            importer.serve(lease, importer.beginServeReservation())
             fail("expected SourceMissingException")
         } catch (_: SourceMissingException) {
         }
@@ -83,8 +85,8 @@ class AndroidMediaImporterTest {
     fun `release never throws`() {
         val native = FakeNative(releaseFailure = IllegalStateException("unknown handle"))
         val logs = mutableListOf<String>()
-        AndroidMediaImporter(IrohBlobsProviderBridge(native), { Source() }, FlowLogger { logs += it }).release(hash)
-        assertEquals(listOf("release:$hash"), native.calls)
+        AndroidMediaImporter(IrohBlobsProviderBridge(native), { Source() }, FlowLogger { logs += it }).release(ImportHandle(hash, 9L, 0L))
+        assertEquals(listOf("release:$hash:9"), native.calls)
         assertEquals(1, logs.size)
     }
 
@@ -105,7 +107,7 @@ class AndroidMediaImporterTest {
     @Test
     fun `with the location grant the importer opens the original and records it unredacted`() {
         val opened = mutableListOf<String>()
-        val result = importer(readable = true, opened).import(1L, "content://media/1", "/p") as ImportResult.Imported
+        val result = importer(readable = true, opened).import(1L, "content://media/1", "/p", ownership) as ImportResult.Imported
         assertEquals(listOf("original"), opened)
         assertFalse(result.locationRedacted)
     }
@@ -115,7 +117,7 @@ class AndroidMediaImporterTest {
     @Test
     fun `without the grant it reads the redacted bytes and says so`() {
         val opened = mutableListOf<String>()
-        val result = importer(readable = false, opened).import(1L, "content://media/1", "/p") as ImportResult.Imported
+        val result = importer(readable = false, opened).import(1L, "content://media/1", "/p", ownership) as ImportResult.Imported
         assertEquals(listOf("plain"), opened)
         assertTrue(result.locationRedacted)
     }
@@ -125,7 +127,7 @@ class AndroidMediaImporterTest {
     fun `a grant revoked between check and open falls back to the redacted read`() {
         val opened = mutableListOf<String>()
         val result = importer(readable = true, opened, original = { throw UnsupportedOperationException("Caller must hold ACCESS_MEDIA_LOCATION") })
-            .import(1L, "content://media/1", "/p") as ImportResult.Imported
+            .import(1L, "content://media/1", "/p", ownership) as ImportResult.Imported
         assertEquals(listOf("plain"), opened)
         assertTrue(result.locationRedacted)
     }
@@ -144,26 +146,29 @@ class AndroidMediaImporterTest {
     ) : NativeIrohBlobsProvider {
         val calls = mutableListOf<String>()
         var serveFailure: Exception? = null
+        private var nextGen = 0L
 
-        override fun importMedia(dataPath: String?, source: Any): NativeMediaImport {
+        override fun importMedia(dataPath: String?, source: Any, expectedEpoch: Long): NativeMediaImport {
             calls += "import:$dataPath:$source"
             importFailure?.let { throw it }
             return import
         }
 
-        override fun serve(hash: String): String {
+        override fun serveLeased(hash: String, importId: Long, expectedEpoch: Long, reservationId: Long): NativeServedLease {
             serveFailure?.let { throw it }
-            return "ticket:$hash"
+            return NativeServedLease("ticket:$hash", ++nextGen)
         }
 
-        override fun release(hash: String) {
-            calls += "release:$hash"
+        override fun releaseImport(hash: String, importId: Long): Boolean {
+            calls += "release:$hash:$importId"
             releaseFailure?.let { throw it }
+            return true
         }
 
-        override fun stopActiveFetch(queueSequence: Long) = Unit
-        override fun releaseRetention(hash: String) = Unit
-        override fun revoke(hash: String) = Unit
-        override fun transferStatus(): TransferStatus = TransferStatus.InProgress(connected = false, idleForMs = null, source = SourceFault.CHANGED)
+        override fun stopLease(leaseGen: Long): Boolean = true
+        override fun releaseLeaseRetention(leaseGen: Long): Boolean = true
+        override fun revoke() = Unit
+        override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus =
+            TransferStatus.InProgress(connected = false, idleForMs = null, source = SourceFault.CHANGED)
     }
 }

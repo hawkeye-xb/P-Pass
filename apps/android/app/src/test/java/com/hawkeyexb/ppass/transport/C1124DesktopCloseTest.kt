@@ -90,11 +90,11 @@ class C1124DesktopCloseTest {
     /** 假 provider：登记监听后，由测试像 Rust 那样回调 (NodeId, code)。 */
     private class FakeProvider : com.hawkeyexb.ppass.backup.flow.NativeIrohBlobsProvider {
         var listener: com.hawkeyexb.ppass.ffi.PeerCloseListener? = null
-        override fun serve(hash: String): String = error("unused")
-        override fun stopActiveFetch(queueSequence: Long) = Unit
-        override fun releaseRetention(hash: String) = Unit
-        override fun revoke(hash: String) = Unit
-        override fun transferStatus() = com.hawkeyexb.ppass.backup.flow.TransferStatus.NoLease
+        override fun serveLeased(hash: String, importId: Long, expectedEpoch: Long, reservationId: Long) = error("unused")
+        override fun stopLease(leaseGen: Long) = true
+        override fun releaseLeaseRetention(leaseGen: Long) = true
+        override fun revoke() = Unit
+        override fun leaseHealthSnapshot(leaseGen: Long) = com.hawkeyexb.ppass.backup.flow.TransferStatus.NoLease
         override fun setPeerCloseListener(listener: com.hawkeyexb.ppass.ffi.PeerCloseListener?) {
             this.listener = listener
         }

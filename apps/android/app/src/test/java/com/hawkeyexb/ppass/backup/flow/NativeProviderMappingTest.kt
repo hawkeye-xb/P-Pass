@@ -25,19 +25,59 @@ class NativeProviderMappingTest {
     @Test
     fun `import record maps every field`() {
         assertEquals(
-            NativeMediaImport(hash, 42L, byReference = true, fallback = null, detail = null),
-            MediaImport(hash, 42UL, true, null, null).toNative(),
+            NativeMediaImport(
+                contentHash = hash,
+                sizeBytes = 42L,
+                byReference = true,
+                fallback = null,
+                detail = null,
+                importId = 7L,
+                revokeEpoch = 2L,
+            ),
+            MediaImport(
+                hash = hash,
+                size = 42UL,
+                importId = 7UL,
+                revokeEpoch = 2UL,
+                byReference = true,
+                fallback = null,
+                detail = null,
+            ).toNative(),
         )
         assertEquals(
-            NativeMediaImport(hash, 9L, byReference = false, fallback = "no_path", detail = "why"),
-            MediaImport(hash, 9UL, false, "no_path", "why").toNative(),
+            NativeMediaImport(
+                contentHash = hash,
+                sizeBytes = 9L,
+                byReference = false,
+                fallback = "no_path",
+                detail = "why",
+                importId = 11L,
+                revokeEpoch = 3L,
+            ),
+            MediaImport(
+                hash = hash,
+                size = 9UL,
+                importId = 11UL,
+                revokeEpoch = 3UL,
+                byReference = false,
+                fallback = "no_path",
+                detail = "why",
+            ).toNative(),
         )
     }
 
     @Test
     fun `a malformed import hash is rejected`() {
         try {
-            MediaImport("abc", 1UL, true, null, null).toNative()
+            MediaImport(
+                hash = "abc",
+                size = 1UL,
+                importId = 1UL,
+                revokeEpoch = 0UL,
+                byReference = true,
+                fallback = null,
+                detail = null,
+            ).toNative()
             fail("expected a malformed hash to be rejected")
         } catch (_: IllegalArgumentException) {
         }

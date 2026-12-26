@@ -68,6 +68,21 @@ class CompositeMediaSnapshotSource(
  * 组合导入器：按来源分发 import 并把 folder 侧 [SecurityException] 转为 [SourceUnavailableException]（防止误记单张失败）。
  */
 internal class CompositeMediaImporter(private val primary: MediaImporter) : MediaImporter by primary {
+    override fun import(
+        mediaId: Long,
+        contentUri: String,
+        dataPath: String?,
+        ownership: com.hawkeyexb.ppass.backup.flow.ImportOwnershipToken,
+    ): com.hawkeyexb.ppass.backup.flow.ImportResult = try {
+        primary.import(mediaId, contentUri, dataPath, ownership)
+    } catch (failure: SecurityException) {
+        if (isFolderId(mediaId)) {
+            throw SourceUnavailableException("folder permission revoked (mediaId bit62): ${failure.javaClass.simpleName}", failure)
+        } else {
+            throw failure
+        }
+    }
+
     override fun import(mediaId: Long, contentUri: String, dataPath: String?): com.hawkeyexb.ppass.backup.flow.ImportResult = try {
         primary.import(mediaId, contentUri, dataPath)
     } catch (failure: SecurityException) {

@@ -18,6 +18,7 @@ import com.hawkeyexb.ppass.backup.picked.PickedState
 import com.hawkeyexb.ppass.backup.picked.PickedStore
 import com.hawkeyexb.ppass.proto.FLOW_SOURCE_PICKED
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
 import com.hawkeyexb.ppass.proto.FLOW_SUPERSEDE_CAPABILITY
 import com.hawkeyexb.ppass.proto.SupersedeRefusal
 import kotlin.coroutines.cancellation.CancellationException
@@ -62,6 +63,8 @@ internal class FlowEngine(
     /** 单写者 scope。 */
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher,
+    /** #2476：由配对状态与撤配/重配统一排序处签发的原配对不可变 `(pairingId, expectedEpoch)` 令牌。 */
+    private val importOwnership: (PairingId) -> ImportOwnershipToken? = { pid -> ImportOwnershipToken(pid, 0L) },
     private val log: FlowLogger = FlowLogger { },
     private val clock: () -> Long = System::currentTimeMillis,
     /** 每轮结束后冲刷审计 outbox；仅在连上过桌面时搭车上报，不为审计单独建连。 */
@@ -997,17 +1000,25 @@ internal class FlowEngine(
             bump()
             return StepResult.Next
         }
+        val ownership = ownershipForImport(pid)
+            ?: return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
         store.mark(item.id, PickedState.TRANSFERRING)
         val imported = try {
-            withContext(io) { importer.importPicked(item.uri) }
+            runImportWithHandoff { importer.importPicked(item.uri, ownership) }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: RevokedEpochException) {
+            return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
         } catch (failure: Exception) {
             log.log("picked ${item.id}: import failed (${failure.javaClass.simpleName}: ${failure.message})")
             return settle(PickedState.FAILED)
         }
+        if (imported is ImportResult.RevokedEpoch) {
+            return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
+        }
         if (imported !is ImportResult.Imported) return settle(PickedState.FAILED)
-        val hash = imported.contentHash
+        val handle = imported.handle
+        val hash = handle.contentHash
         val details = MediaDetails(
             snapshot = MediaSnapshot(mediaId = 0L, sourceVersion = "", bucketId = 0L, generation = 0L),
             uri = item.uri,
@@ -1016,15 +1027,20 @@ internal class FlowEngine(
             sizeBytes = imported.sizeBytes,
             captureAtMs = item.captureAtMs,
         )
-        val request = DeliveryRequest(item.queueSequence, pid, hash, details, source = FLOW_SOURCE_PICKED)
-        return releasingOnAbort(hash) {
+        val request = DeliveryRequest(
+            orderId = item.queueSequence,
+            pairingId = pid,
+            contentHash = hash,
+            details = details,
+            source = FLOW_SOURCE_PICKED,
+            importId = handle.importId,
+            revokeEpoch = handle.revokeEpoch,
+        )
+        return withHeldImport(handle) {
             _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(item.queueSequence, item.fileName, 0L, imported.sizeBytes))
             val outcome = when (val attempt = deliverWithRetries(request, round, logItemRetry = false)) {
                 is DeliveryAttemptResult.Outcome -> attempt.outcome
-                is DeliveryAttemptResult.Stop -> {
-                    importer.release(hash)
-                    return@releasingOnAbort StepResult.Exit(attempt.reason)
-                }
+                is DeliveryAttemptResult.Stop -> return@withHeldImport StepResult.Exit(attempt.reason)
             }
             when (outcome) {
                 is DeliveryOutcome.Confirmed -> {
@@ -1032,7 +1048,6 @@ internal class FlowEngine(
                     val valid = receipt.queueSequence == item.queueSequence && receipt.pairingId == pid &&
                         (receipt.contentHash == null || receipt.contentHash == hash)
                     if (!valid) {
-                        importer.release(hash)
                         settle(PickedState.FAILED)
                     } else {
                         val sent = _status.value.current?.bytesSent ?: 0L
@@ -1040,15 +1055,11 @@ internal class FlowEngine(
                     }
                 }
                 DeliveryOutcome.SourceMissing -> {
-                    importer.release(hash)
                     delivery.discardPartial(item.queueSequence, pid)
                     settle(PickedState.FAILED)
                 }
-                is DeliveryOutcome.ItemFailure -> {
-                    importer.release(hash)
-                    settle(PickedState.FAILED)
-                }
-                // 路径 / 对端 / 配对 / 版本：这张还没结，留在「传输中」，退出循环，下一次用户在场时续传。
+                is DeliveryOutcome.ItemFailure -> settle(PickedState.FAILED)
+                // 路径 / 对端 / 配对 / 版本：这张还没结，留在「传输中」，退出循环，下一次用户在场时续传（句柄由外层 withHeldImport 释放）。
                 is DeliveryOutcome.PathFailure -> StepResult.Exit(WaitReason.DESKTOP_UNREACHABLE)
                 is DeliveryOutcome.PeerFailure -> StepResult.Exit(waitReasonOf(outcome.kind))
                 DeliveryOutcome.PairingLost -> StepResult.Exit(WaitReason.NOT_PAIRED)
@@ -1064,40 +1075,50 @@ internal class FlowEngine(
     private suspend fun processUpgrade(order: Order, pid: PairingId): StepResult {
         val client = supersede ?: return StepResult.Next
         val old = order.contentHash ?: return StepResult.Next
+        val ownership = ownershipForImport(pid)
+            ?: return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
         val details = withContext(io) { media.lookup(order.mediaId) }
             ?: return endUpgrade(order, LocationVerdict.SOURCE_GONE)
         if (details.snapshot.sourceVersion != order.sourceVersion) return endUpgrade(order, LocationVerdict.VERSION_CHANGED)
         // 范围是查询条件：移出范围的不是待办（[hasUpgradeCandidate] 不数它），相册加回来再补。
         if (!inScope(details.snapshot.bucketId, details.snapshot.dateAddedSec, details.snapshot.mediaId)) return StepResult.Next
-        val (result, failure) = importWithRetry(details)
+        val (result, failure) = importWithRetry(details, ownership)
         val imported = when (result) {
             is ImportResult.Imported -> result
+            ImportResult.RevokedEpoch -> return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
             ImportResult.SourceMissing -> return endUpgrade(order, LocationVerdict.SOURCE_GONE)
             null -> return endUpgrade(order, LocationVerdict.UNREADABLE, failure)
         }
-        val hash = imported.contentHash
-        return releasingOnAbort(hash) {
+        val handle = imported.handle
+        val hash = handle.contentHash
+        return withHeldImport(handle) {
             when {
-                imported.locationRedacted -> {
-                    // 检查与打开之间权限被收回：读到的仍是抹过的，什么都不做。
-                    importer.release(hash)
-                }
+                imported.locationRedacted -> Unit
                 hash == old -> {
-                    importer.release(hash)
                     store.resolveLocationRedaction(order.id, LocationVerdict.NO_LOCATION)
                     bump()
                 }
                 else -> {
+                    val lease = ProviderLease(order.id, "supersede-${order.id}", hash, handle.importId, handle.revokeEpoch)
+                    val reservationId = importer.beginServeReservation()
+                    val servedRef = AtomicReference<ServedProviderLease?>(null)
                     val outcome = try {
-                        val ticket = importer.serve(ProviderLease(order.id, "supersede-${order.id}", hash))
-                        client.supersede(pid, old, hash, ticket)
+                        val s = withContext(io) {
+                            importer.serve(lease, reservationId).also { servedRef.set(it) }
+                        }
+                        currentCoroutineContext().ensureActive()
+                        client.supersede(pid, old, hash, s.ticket)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
                         log.log("media ${order.mediaId}: supersede ${old.take(8)} → ${hash.take(8)} not reached (${failure.javaClass.simpleName}: ${failure.message}); next round")
                         null
+                    } finally {
+                        withContext(NonCancellable) {
+                            runCatching { importer.cancelServeReservation(reservationId) }
+                            servedRef.getAndSet(null)?.let { runCatching { importer.pause(it) } }
+                        }
                     }
-                    importer.release(hash)
                     when (outcome) {
                         null -> Unit
                         SupersedeOutcome.Replaced -> {
@@ -1129,14 +1150,49 @@ internal class FlowEngine(
         return StepResult.Next
     }
 
-    /** 导入（准备这一步唯一读文件的地方），单张失败当场重试 1 次。first = null 表示两次都抛了，second 是原因。 */
-    private suspend fun importWithRetry(details: MediaDetails): Pair<ImportResult?, String> {
+    /** #2476：进入 I/O 或导入层前先取得原配对不可变 `(pairingId, expectedEpoch)`。 */
+    private fun ownershipForImport(pid: PairingId): ImportOwnershipToken? =
+        importOwnership(pid)?.takeIf { it.pairingId == pid }
+
+    /**
+     * #2476：原生返回即建立精确释放兜底（闭合 `withContext(io)` 切回外层 dispatcher 前协程取消丢弃句柄空窗）。
+     * 在 `io` 线程拿到原生返回的 `ImportResult.Imported` 同一执行段即登记进 `handoff`；
+     * 若切回外层前或 `ensureActive()` 抛出任何异常/取消，立即在 `NonCancellable` 中释放该句柄。
+     */
+    private suspend fun runImportWithHandoff(doImport: () -> ImportResult): ImportResult {
+        val handoff = AtomicReference<ImportHandle?>(null)
+        return try {
+            val result = withContext(io) {
+                val res = doImport()
+                if (res is ImportResult.Imported) {
+                    handoff.set(res.handle)
+                }
+                res
+            }
+            currentCoroutineContext().ensureActive()
+            handoff.set(null)
+            result
+        } catch (aborted: Throwable) {
+            handoff.getAndSet(null)?.let { leaked ->
+                withContext(NonCancellable) { runCatching { importer.release(leaked) } }
+            }
+            throw aborted
+        }
+    }
+
+    /** 导入（准备这一步唯一读文件的地方），单张失败当场重试 1 次。代次过期立即返回，绝不重试、绝不重领代次。 */
+    private suspend fun importWithRetry(details: MediaDetails, ownership: ImportOwnershipToken): Pair<ImportResult?, String> {
         var reason = "import"
         repeat(2) { attempt ->
             try {
-                return withContext(io) { importer.import(details.snapshot.mediaId, details.uri, details.dataPath) } to reason
+                val result = runImportWithHandoff {
+                    importer.import(details.snapshot.mediaId, details.uri, details.dataPath, ownership)
+                }
+                return result to reason
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: RevokedEpochException) {
+                return ImportResult.RevokedEpoch to reason
             } catch (unavailable: SourceUnavailableException) {
                 // 目录来源授权失效须抛到轮次级处理（WAITING/sourceUnavailable），不可被单张重试吞掉。
                 throw unavailable
@@ -1149,6 +1205,9 @@ internal class FlowEngine(
     }
 
     private suspend fun processFresh(snapshot: MediaSnapshot, origin: Origin, round: Round, pid: PairingId): StepResult {
+        // 进入 I/O 或导入层前先绑定原配对不可变 `(pairingId, expectedEpoch)`。
+        val ownership = ownershipForImport(pid)
+            ?: return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
         val progress = progressOf(snapshot, origin)
         val details = withContext(io) { media.lookup(snapshot.mediaId) }
         if (details == null || !inScope(details.snapshot.bucketId, details.snapshot.dateAddedSec, details.snapshot.mediaId)) {
@@ -1158,13 +1217,17 @@ internal class FlowEngine(
         val version = details.snapshot.sourceVersion
         val bucket = details.snapshot.bucketId
         val added = details.snapshot.dateAddedSec
-        val (imported, failure) = importWithRetry(details)
+        val (imported, failure) = importWithRetry(details, ownership)
         when (imported) {
             null -> {
                 // 读不出来（两次）：记一次失败（有上限），游标照常推进，不在这张上打转。
                 val row = store.insert(NewOrder(snapshot.mediaId, version, bucket, null, OrderState.TRANSFERRING, pid.value, dateAddedSec = added))
                 fail(row, progress, failure)
                 return StepResult.Next
+            }
+            ImportResult.RevokedEpoch -> {
+                // 原配对撤配代次过期：不建行、不推进游标、不计失败，退出本轮。
+                return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
             }
             ImportResult.SourceMissing -> {
                 // MediaStore 还列着、文件读不到：记「源已删」（同版本即结局，不再算待办），游标推进。
@@ -1181,23 +1244,27 @@ internal class FlowEngine(
                 return StepResult.Next
             }
             is ImportResult.Imported -> {
-                // 导入后立即进入资源作用域：建 order 时也可能因磁盘满抛 SQLiteFullException。
-                return releasingOnAbort(imported.contentHash) {
+                // 导入后立即纳入全退出作用域守卫：正常/失败/退轮/取消/异常全出口均精确释放。
+                val handle = imported.handle
+                return withHeldImport(handle) {
                     val row = store.insert(
-                        NewOrder(snapshot.mediaId, version, bucket, imported.contentHash, OrderState.TRANSFERRING, pid.value, imported.locationRedacted, added),
+                        NewOrder(snapshot.mediaId, version, bucket, handle.contentHash, OrderState.TRANSFERRING, pid.value, imported.locationRedacted, added),
                     )
                     bump()
-                    deliverAndCommit(row, imported.contentHash, details, progress, round, pid)
+                    deliverAndCommit(row, handle, details, progress, round, pid)
                 }
             }
         }
     }
 
     /**
-     * 已有 order（遗留续传 / 对账补传）：开始前按原图、版本、范围重检；重新导入（暂停 / revoke 会放掉全部导入）
+     * 已有 order（遗留续传 / 对账补传）：开始前按原图、版本、范围重检；重新导入
      * 拿 hash 与行里记的比对，通过后置为传输中。已有 order 提交时**不推进任何游标**。
      */
     private suspend fun processExisting(order: Order, round: Round, pid: PairingId): StepResult {
+        // 进入 I/O 或导入层前先绑定原配对不可变 `(pairingId, expectedEpoch)`。
+        val ownership = ownershipForImport(pid)
+            ?: return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
         val transferring = order.state == OrderState.TRANSFERRING
         val details = withContext(io) { media.lookup(order.mediaId) }
         if (details == null || details.snapshot.sourceVersion != order.sourceVersion) {
@@ -1213,11 +1280,14 @@ internal class FlowEngine(
             }
             return StepResult.Next
         }
-        val (imported, failure) = importWithRetry(details)
+        val (imported, failure) = importWithRetry(details, ownership)
         val current = when (imported) {
             null -> {
                 if (store.transition(order.id, OPEN, OrderState.TRANSFERRING)) fail(order, Progress(), failure)
                 return StepResult.Next
+            }
+            ImportResult.RevokedEpoch -> {
+                return StepResult.Exit(if (pairingId() == null) WaitReason.NOT_PAIRED else WaitReason.DESKTOP_UNREACHABLE)
             }
             ImportResult.SourceMissing -> {
                 settleSourceMissing(order, "gone", discard = transferring)
@@ -1225,40 +1295,39 @@ internal class FlowEngine(
             }
             is ImportResult.Imported -> imported
         }
-        val hash = current.contentHash
-        // 从拿到导入起即纳入资源作用域，确保后续任一步落库异常都能释放导入。
-        return releasingOnAbort(hash) {
+        val handle = current.handle
+        val hash = handle.contentHash
+        // 从拿到导入起即纳入全退出作用域守卫，确保所有正常/失败/退轮/取消/异常出口均精确释放。
+        return withHeldImport(handle) {
             if (order.contentHash != null && order.contentHash != hash) {
                 // 同一版本读出不同字节（原地改写或新获位置权限）：作废旧 lease 并以新字节另起一行，否则扫描不会重建。
                 if (!settleSourceMissing(order, "content_changed", discard = true)) {
                     // 这一行已被别处结掉（例如用户取消剩余）：不另起。
-                    importer.release(hash)
-                    return@releasingOnAbort StepResult.Next
+                    return@withHeldImport StepResult.Next
                 }
                 val row = store.insert(
                     NewOrder(order.mediaId, order.sourceVersion, order.bucketId, hash, OrderState.TRANSFERRING, pid.value, current.locationRedacted, details.snapshot.dateAddedSec),
                 )
                 bump()
-                return@releasingOnAbort deliverAndCommit(row, hash, details, Progress(), round, pid)
+                return@withHeldImport deliverAndCommit(row, handle, details, Progress(), round, pid)
             }
             if (!store.transition(order.id, OPEN, OrderState.TRANSFERRING, contentHash = hash)) {
-                importer.release(hash)
-                return@releasingOnAbort StepResult.Next
+                return@withHeldImport StepResult.Next
             }
             val row = store.get(order.id)!!.copy(contentHash = hash)
-            deliverAndCommit(row, hash, details, Progress(), round, pid)
+            deliverAndCommit(row, handle, details, Progress(), round, pid)
         }
     }
 
     /**
-     * 一次导入在复制回退下占整份文件空间：[block] 异常退出时一律 release（含取消与存储满异常）。
+     * #2476：单件导入句柄全退出作用域守卫——无论正常返回任一业务分支或异常/取消退出，
+     * 离开作用域时一律在 [NonCancellable] 中按精确句柄释放（幂等，绝不误伤同 hash 其他持有者）。
      */
-    private suspend fun <T> releasingOnAbort(hash: String, block: suspend () -> T): T =
+    private suspend fun <T> withHeldImport(handle: ImportHandle, block: suspend () -> T): T =
         try {
             block()
-        } catch (aborted: Throwable) {
-            withContext(NonCancellable) { runCatching { importer.release(hash) } }
-            throw aborted
+        } finally {
+            withContext(NonCancellable) { runCatching { importer.release(handle) } }
         }
 
     /** 返回这一行是否由本次结掉（不在 OPEN 状态里的行不动）。 */
@@ -1273,15 +1342,20 @@ internal class FlowEngine(
         return settled
     }
 
-    private suspend fun deliverAndCommit(order: Order, hash: String, details: MediaDetails, progress: Progress, round: Round, pid: PairingId): StepResult {
-        val request = DeliveryRequest(order.id, pid, hash, details)
+    private suspend fun deliverAndCommit(order: Order, handle: ImportHandle, details: MediaDetails, progress: Progress, round: Round, pid: PairingId): StepResult {
+        val hash = handle.contentHash
+        val request = DeliveryRequest(
+            orderId = order.id,
+            pairingId = pid,
+            contentHash = hash,
+            details = details,
+            importId = handle.importId,
+            revokeEpoch = handle.revokeEpoch,
+        )
         _status.value = LoopStatus(LoopPhase.RUNNING, CurrentItem(order.id, details.fileName, 0L, details.sizeBytes))
         val outcome = when (val attempt = deliverWithRetries(request, round)) {
             is DeliveryAttemptResult.Outcome -> attempt.outcome
-            is DeliveryAttemptResult.Stop -> {
-                importer.release(hash)
-                return StepResult.Exit(attempt.reason)
-            }
+            is DeliveryAttemptResult.Stop -> return StepResult.Exit(attempt.reason)
         }
         return when (outcome) {
             is DeliveryOutcome.Confirmed -> {
@@ -1321,8 +1395,7 @@ internal class FlowEngine(
                 StepResult.Next
             }
             DeliveryOutcome.SourceMissing -> {
-                // 原图在供数期间被删 / 被改：源已删，不计失败；丢弃桌面半截、放掉导入。
-                importer.release(hash)
+                // 原图在供数期间被删 / 被改：源已删，不计失败；丢弃桌面半截（句柄由外层 withHeldImport 释放）。
                 val fact = itemAudit(AuditKinds.ITEM_SOURCE_MISSING, order.mediaId, mapOf("queueSequence" to order.id.toString()))
                 if (store.transition(
                         order.id,
@@ -1341,12 +1414,11 @@ internal class FlowEngine(
                 StepResult.Next
             }
             is DeliveryOutcome.ItemFailure -> {
-                importer.release(hash)
                 fail(order, progress, outcome.reason)
                 StepResult.Next
             }
             is DeliveryOutcome.PathFailure -> {
-                // 路径失败：order 保持「传输中」可续传，不计失败次数，退出循环并登记探测。
+                // 路径失败：order 保持「传输中」可续传，不计失败次数，退出循环并登记探测（句柄由外层 withHeldImport 释放）。
                 log.log("order ${order.id}: path failure (${outcome.reason}); leaving it resumable")
                 StepResult.Exit(WaitReason.DESKTOP_UNREACHABLE)
             }

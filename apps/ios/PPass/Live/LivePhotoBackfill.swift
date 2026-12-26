@@ -187,23 +187,33 @@ final class NoopCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     }
 }
 
-/// #2264: 将 `.MOV` 临时文件导入本机 iroh-blobs provider 的最小端口（生产 = `NativeProvider` FFI；单测可注入假实现）。
+/// #2264 / #2476: 将 `.MOV` 临时文件导入本机 iroh-blobs provider 的最小端口（生产 = `NativeProvider` FFI；单测可注入假实现）。
 protocol CompanionBlobImporting: Sendable {
-    func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64)
-    func releaseCompanionBlob(hash: String)
+    func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64)
+    func releaseCompanionBlob(_ handle: ImportHandle)
 }
 
 struct FfiCompanionBlobImporter: CompanionBlobImporting {
     let provider: NativeProvider
 
-    func importCompanionFile(at url: URL) async throws -> (hash: String, sizeBytes: Int64) {
+    func importCompanionFile(at url: URL, ownership: ImportOwnershipToken) async throws -> (handle: ImportHandle, sizeBytes: Int64) {
         let path = url.path
-        let imported = try await provider.run { try $0.importFile(path: path) }
-        return (hash: imported.hash, sizeBytes: Int64(imported.size))
+        let expectedEpoch = ownership.expectedEpoch
+        let imported = try await provider.run { try $0.importFile(path: path, expectedEpoch: expectedEpoch) }
+        let handle = ImportHandle(contentHash: imported.hash, importId: imported.importId, revokeEpoch: imported.revokeEpoch)
+        var handedOff = false
+        defer {
+            if !handedOff {
+                _ = try? provider.ffi.releaseImport(hash: handle.contentHash, importId: handle.importId)
+            }
+        }
+        try Task.checkCancellation()
+        handedOff = true
+        return (handle: handle, sizeBytes: Int64(imported.size))
     }
 
-    func releaseCompanionBlob(hash: String) {
-        try? provider.ffi.release(hash: hash)
+    func releaseCompanionBlob(_ handle: ImportHandle) {
+        _ = try? provider.ffi.releaseImport(hash: handle.contentHash, importId: handle.importId)
     }
 }
 
@@ -371,29 +381,38 @@ struct PrimaryCoordinatedBlobProvider: BlobProvider {
     let inner: any BlobProvider
     let coordinator: ProviderLeaseCoordinator
 
-    func serve(_ lease: ProviderLease) async throws -> String {
+    func beginServeReservation() -> UInt64 {
+        inner.beginServeReservation()
+    }
+
+    func cancelServeReservation(_ reservationId: UInt64) {
+        inner.cancelServeReservation(reservationId)
+    }
+
+    func serve(_ lease: ProviderLease, reservationId: UInt64) async throws -> ServedProviderLease {
         await coordinator.acquireForPrimary()
         do {
             // 等待回填释放期间若主图任务已被取消，立刻释放 primaryActive 并中止，绝不调用原生 serve。
             try Task.checkCancellation()
-            return try await inner.serve(lease)
+            return try await inner.serve(lease, reservationId: reservationId)
         } catch {
+            inner.cancelServeReservation(reservationId)
             coordinator.releasePrimary()
             throw error
         }
     }
 
-    func transferStatus() -> PPassCore.TransferStatus {
-        inner.transferStatus()
+    func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus {
+        inner.transferStatus(for: served)
     }
 
-    func pause(_ lease: ProviderLease) {
-        inner.pause(lease)
+    func pause(_ served: ServedProviderLease) {
+        inner.pause(served)
         coordinator.releasePrimary()
     }
 
-    func releaseRetention(_ lease: ProviderLease) {
-        inner.releaseRetention(lease)
+    func releaseRetention(_ served: ServedProviderLease) {
+        inner.releaseRetention(served)
         coordinator.releasePrimary()
     }
 }
@@ -421,6 +440,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private let blobProvider: any BlobProvider
     private let desktop: any FlowDesktop
     private let currentPairingId: @Sendable () -> String?
+    private let importOwnership: @Sendable (String) -> ImportOwnershipToken?
     private let leaseCoordinator: ProviderLeaseCoordinator
     private let pairingLoss: PairingLoss
     private let logger: CoreLogger
@@ -440,6 +460,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         blobProvider: any BlobProvider,
         desktop: any FlowDesktop,
         currentPairingId: @escaping @Sendable () -> String?,
+        importOwnership: (@Sendable (String) -> ImportOwnershipToken?)? = nil,
         isEngineBusy: @escaping @Sendable () -> Bool = { false },
         leaseCoordinator: ProviderLeaseCoordinator? = nil,
         pairingLoss: PairingLoss = PairingLoss(),
@@ -454,6 +475,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         self.blobProvider = blobProvider
         self.desktop = desktop
         self.currentPairingId = currentPairingId
+        self.importOwnership = importOwnership ?? { pid in ImportOwnershipToken(pairingId: pid, expectedEpoch: 0) }
         self.leaseCoordinator = leaseCoordinator ?? ProviderLeaseCoordinator(isEngineBusy: isEngineBusy)
         self.pairingLoss = pairingLoss
         self.logger = logger
@@ -523,19 +545,26 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             return .networkUnavailable
         }
 
-        // 2. 通过 Rust Provider FFI 导入临时 MOV 并核对 BLAKE3 哈希与字节数。
-        let imported: (hash: String, sizeBytes: Int64)
+        // 2. 先绑定原配对不可变 `(pairingId, expectedEpoch)`，再通过 Rust Provider FFI 导入临时 MOV 并核对 BLAKE3 哈希与字节数。
+        guard let ownership = importOwnership(pairingId), ownership.pairingId == pairingId else {
+            return .networkUnavailable
+        }
+        let imported: (handle: ImportHandle, sizeBytes: Int64)
         do {
-            imported = try await importer.importCompanionFile(at: fileURL)
+            imported = try await importer.importCompanionFile(at: fileURL, ownership: ownership)
         } catch is CancellationError {
             return .networkUnavailable
+        } catch let error as FfiError {
+            if case .RevokedEpoch = error { return .networkUnavailable }
+            logger.log("live-backfill: import companion failed: \(error)")
+            return .failed("import failed: \(error)")
         } catch {
             logger.log("live-backfill: import companion failed: \(error)")
             return .failed("import failed: \(error)")
         }
-        defer { importer.releaseCompanionBlob(hash: imported.hash) }
+        defer { importer.releaseCompanionBlob(imported.handle) }
 
-        guard imported.sizeBytes > 0, imported.hash.lowercased() == companionHash.lowercased() else {
+        guard imported.sizeBytes > 0, imported.handle.contentHash.lowercased() == companionHash.lowercased() else {
             logger.log("live-backfill: imported companion hash/size mismatch")
             return .failed("imported companion hash mismatch")
         }
@@ -575,8 +604,8 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             }
         }
 
-        let lease = ProviderLease(orderId: seq, leaseToken: leaseToken, contentHash: imported.hash)
-        var leaseStarted = false
+        let lease = ProviderLease(orderId: seq, leaseToken: leaseToken, handle: imported.handle)
+        var servedLease: ServedProviderLease?
         var leaseSettled = false
         var slotReleased = false
         let releaseSlotOnce: () -> Void = {
@@ -585,32 +614,40 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             releaseCoordinatorSlot()
         }
         defer {
-            if leaseStarted && !leaseSettled {
-                blobProvider.pause(lease)
+            if let served = servedLease, !leaseSettled {
+                blobProvider.pause(served)
             }
             releaseSlotOnce()
         }
 
-        let ticket: String
+        let reservationId = blobProvider.beginServeReservation()
+        let served: ServedProviderLease
         do {
-            ticket = try await blobProvider.serve(lease)
-            leaseStarted = true
+            served = try await withTaskCancellationHandler {
+                try await blobProvider.serve(lease, reservationId: reservationId)
+            } onCancel: { [blobProvider] in
+                blobProvider.cancelServeReservation(reservationId)
+            }
+            servedLease = served
         } catch is CancellationError {
+            blobProvider.cancelServeReservation(reservationId)
             return .networkUnavailable
         } catch let failure as ProviderFailure {
+            blobProvider.cancelServeReservation(reservationId)
             switch failure {
-            case .offline:
+            case .offline, .revokedEpoch, .reservationStale:
                 return .networkUnavailable
             case .sourceMissing, .sourceChanged:
                 return .failed("companion temp source unavailable")
             }
         } catch {
+            blobProvider.cancelServeReservation(reservationId)
             logger.log("live-backfill: serve companion failed: \(error)")
             return .networkUnavailable
         }
 
         if Task.isCancelled || (lane == .idleCoordinator && leaseCoordinator.isPrimaryPreempting) {
-            blobProvider.pause(lease)
+            blobProvider.pause(served)
             leaseSettled = true
             return .networkUnavailable
         }
@@ -625,10 +662,10 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             queueSequence: UInt64(seq),
             pairingId: pairingId,
             leaseToken: leaseToken,
-            contentHash: imported.hash,
+            contentHash: imported.handle.contentHash,
             fileName: fileName,
             mediaType: mimeType,
-            provider: ticket,
+            provider: served.ticket,
             captureAtMs: metadata.captureAtMs,
             sizeBytes: imported.sizeBytes,
             source: nil,
@@ -643,19 +680,19 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
 
         do {
             let reply = try await desktop.offer(fetch)
-            if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+            if let done = try acceptIfCompleted(reply, fetch: fetch, served: served) {
                 leaseSettled = true
                 return done
             }
-            let polled = try await pollUntilSettled(fetch: fetch, tuple: tuple, lease: lease, pairingId: pairingId, lane: lane)
+            let polled = try await pollUntilSettled(fetch: fetch, tuple: tuple, served: served, pairingId: pairingId, lane: lane)
             leaseSettled = true
             return polled
         } catch is CancellationError {
             leaseSettled = true
-            await suspendAfterCancel(tuple: tuple, tupleKey: tupleKey, lease: lease, releaseSlot: releaseSlotOnce)
+            await suspendAfterCancel(tuple: tuple, tupleKey: tupleKey, served: served, releaseSlot: releaseSlotOnce)
             return .networkUnavailable
         } catch let rejected as DesktopRejected {
-            blobProvider.pause(lease)
+            blobProvider.pause(served)
             leaseSettled = true
             pairingLoss.record(pairingId: pairingId, failure: rejected)
             if rejected.reasonClass == .itemFailure {
@@ -665,10 +702,10 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         } catch {
             if Task.isCancelled {
                 leaseSettled = true
-                await suspendAfterCancel(tuple: tuple, tupleKey: tupleKey, lease: lease, releaseSlot: releaseSlotOnce)
+                await suspendAfterCancel(tuple: tuple, tupleKey: tupleKey, served: served, releaseSlot: releaseSlotOnce)
                 return .networkUnavailable
             }
-            blobProvider.pause(lease)
+            blobProvider.pause(served)
             leaseSettled = true
             logger.log("live-backfill: companion offer/poll error: \(error)")
             return .networkUnavailable
@@ -702,15 +739,15 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private func acceptIfCompleted(
         _ reply: FlowStatusReply,
         fetch: FlowFetchRequest,
-        lease: ProviderLease
+        served: ServedProviderLease
     ) throws -> CompanionUploadOutcome? {
         switch try flowStatusPollOutcome(reply) {
         case let .completed(receipt):
             _ = try relayFlowCompletion(receipt, fetch)
-            blobProvider.releaseRetention(lease)
+            blobProvider.releaseRetention(served)
             return .uploaded
         case .cancelled:
-            blobProvider.pause(lease)
+            blobProvider.pause(served)
             return .networkUnavailable
         case .keepPolling:
             return nil
@@ -720,7 +757,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private func pollUntilSettled(
         fetch: FlowFetchRequest,
         tuple: FlowTupleRef,
-        lease: ProviderLease,
+        served: ServedProviderLease,
         pairingId: String,
         lane: CompanionUploadLane
     ) async throws -> CompanionUploadOutcome {
@@ -730,21 +767,21 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         while true {
             try Task.checkCancellation()
             if currentPairingId() != pairingId || (lane == .idleCoordinator && leaseCoordinator.isPrimaryPreempting) {
-                blobProvider.pause(lease)
+                blobProvider.pause(served)
                 return .networkUnavailable
             }
-            let local = blobProvider.transferStatus()
+            let local = blobProvider.transferStatus(for: served)
             switch local {
             case let .aborted(_, source):
                 if source != nil {
-                    blobProvider.pause(lease)
+                    blobProvider.pause(served)
                     return .failed("companion source fault while serving")
                 }
                 let reply = try await desktop.status(tuple)
-                if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+                if let done = try acceptIfCompleted(reply, fetch: fetch, served: served) {
                     return done
                 }
-                blobProvider.pause(lease)
+                blobProvider.pause(served)
                 return .networkUnavailable
             case let .inProgress(_, _, bytesSent, _, _):
                 if let sent = bytesSent, sent > lastSentBytes {
@@ -756,18 +793,18 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
             }
 
             if clockMs() - lastProgressAtMs >= noProgressTimeoutMs {
-                blobProvider.pause(lease)
+                blobProvider.pause(served)
                 return .networkUnavailable
             }
 
             try await sleepMs(pollIntervalMs)
             try Task.checkCancellation()
             if currentPairingId() != pairingId || (lane == .idleCoordinator && leaseCoordinator.isPrimaryPreempting) {
-                blobProvider.pause(lease)
+                blobProvider.pause(served)
                 return .networkUnavailable
             }
             let reply = try await desktop.status(tuple)
-            if let done = try acceptIfCompleted(reply, fetch: fetch, lease: lease) {
+            if let done = try acceptIfCompleted(reply, fetch: fetch, served: served) {
                 return done
             }
         }
@@ -786,12 +823,12 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     private func suspendAfterCancel(
         tuple: FlowTupleRef,
         tupleKey: FlowTupleKey,
-        lease: ProviderLease,
+        served: ServedProviderLease,
         releaseSlot: () -> Void
     ) async {
         // 先同步 pause 释放本机 NativeProvider 租约，并登记该 tuple 的在途 suspendTask，
         // 交还槽位后再放行 suspendFetch，保证并发订单不会被先启动的 suspendFetch 抢跑阻塞。
-        blobProvider.pause(lease)
+        blobProvider.pause(served)
         let desktop = self.desktop
         var startSuspendCont: AsyncStream<Void>.Continuation!
         let startSuspend = AsyncStream<Void> { startSuspendCont = $0 }

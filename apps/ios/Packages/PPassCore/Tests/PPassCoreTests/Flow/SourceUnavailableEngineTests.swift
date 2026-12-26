@@ -169,17 +169,33 @@ final class SourceUnavailableEngineTests: XCTestCase {
         XCTAssertTrue(rig.importer.released.get().contains("blake3:c1"), "桌面已有也释放")
     }
 
-    // 源缺失出口释放行里记录的旧 hash。
+    // #2476：上一轮因路径失败退出时 `withHeldImport` 已精确释放旧句柄；下一轮发现源已删仅结案为 skippedSourceMissing，
+    // 不按持久化行里的裸 hash 再次调用 release（避免跨轮次/同 hash 误清）。而在本轮导入后供数期间遇源缺失时，精确释放本次句柄。
     func testSourceMissingReleasesTheRecordedHash() async throws {
-        let rig = try Rig()
-        let p = rig.photo(1, generation: 1)
-        try rig.order(p, .pending)
-        rig.media.remove(1)
-        await rig.start()
-        await rig.trigger(.periodic)
+        // 场景 A：本轮导入后供数期间触发 sourceMissing → 离开 withHeldImport 作用域时精确释放本次句柄。
+        do {
+            let rig = try Rig()
+            _ = rig.photo(1, generation: 1)
+            rig.delivery.script.update { $0.append { _ in .sourceMissing } }
+            await rig.start()
+            await rig.trigger(.periodic)
 
-        XCTAssertEqual(try rig.state(1), .skippedSourceMissing)
-        XCTAssertTrue(rig.importer.released.get().contains("blake3:c1"), "源缺失结案释放旧 hash")
+            XCTAssertEqual(try rig.state(1), .skippedSourceMissing)
+            XCTAssertEqual(rig.importer.released.get(), ["blake3:c1"], "本轮导入后源缺失结案必须精确释放本次句柄")
+        }
+
+        // 场景 B：未导入前（lookup 即消失）结案为 skippedSourceMissing，本轮未导入则零额外 release（绝不按裸 hash 误清他人）。
+        do {
+            let rig = try Rig()
+            let p = rig.photo(1, generation: 1)
+            try rig.order(p, .pending)
+            rig.media.remove(1)
+            await rig.start()
+            await rig.trigger(.periodic)
+
+            XCTAssertEqual(try rig.state(1), .skippedSourceMissing)
+            XCTAssertEqual(rig.importer.released.get(), [], "未导入即源缺失时不按持久化裸 hash 误清")
+        }
     }
 
     // release 幂等（引擎不重复释放同一张）：确认后下一轮不再次释放。

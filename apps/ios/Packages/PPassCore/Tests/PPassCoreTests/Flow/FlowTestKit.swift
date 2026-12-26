@@ -198,7 +198,7 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
     /// 可选异步钩子（用于确定性编排分阶段 onFetch 顺序与重试进度）；返回 nil 时回落默认行为。
     let onMediaImport = Locked<(@Sendable (MediaDetails, Int, @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult?)?>(nil)
 
-    func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+    func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         let id = details.snapshot.mediaId
         let attempt = imported.update { list -> Int in
             let prior = list.filter { $0 == id }.count
@@ -229,11 +229,11 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
     /// 可选异步钩子（用于确定性编排手选导入的分阶段 onFetch 顺序）；返回 nil 时回落默认行为。
     let onPickedImport = Locked<(@Sendable (PickedItem, @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult?)?>(nil)
 
-    func importPicked(_ item: PickedItem) async throws -> ImportResult {
-        try await importPicked(item, onFetch: { _ in })
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult {
+        try await importPicked(item, ownership: ownership, onFetch: { _ in })
     }
 
-    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
         pickedImported.update { $0.append(item.fileName) }
         if let hook = onPickedImport.get(), let result = try await hook(item, onFetch) {
             return result
@@ -247,7 +247,7 @@ final class FakeImporter: MediaImporter, @unchecked Sendable {
         return .imported(contentHash: "picked-hash-\(item.fileName)", sizeBytes: 1_000)
     }
 
-    func release(_ contentHash: String) { released.update { $0.append(contentHash) } }
+    func release(_ handle: ImportHandle) { released.update { $0.append(handle.contentHash) } }
 }
 
 /// 一个可以反复用的闸门：wait 挂起直到 open，或在被取消时抛 CancellationError。

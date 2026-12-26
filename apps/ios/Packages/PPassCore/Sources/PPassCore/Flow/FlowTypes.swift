@@ -320,40 +320,76 @@ extension MediaSource {
 
 // MARK: - 导入（准备这一步唯一读文件的地方）
 
+/// #2476：原配对不可变归属令牌，由配对状态与撤配/重配统一排序处签发，在进入 I/O 或导入层前绑定并贯穿全过程。
+public struct ImportOwnershipToken: Equatable, Sendable {
+    public let pairingId: String
+    public let expectedEpoch: UInt64
+
+    public init(pairingId: String, expectedEpoch: UInt64) {
+        self.pairingId = pairingId
+        self.expectedEpoch = expectedEpoch
+    }
+}
+
+/// #2476：原生导入精确句柄，按 `(contentHash, importId, revokeEpoch)` 隔离同 hash 多持有者并校验撤配代次。
+public struct ImportHandle: Equatable, Hashable, Sendable {
+    public let contentHash: String
+    public let importId: UInt64
+    public let revokeEpoch: UInt64
+
+    public init(contentHash: String, importId: UInt64 = 0, revokeEpoch: UInt64 = 0) {
+        self.contentHash = contentHash
+        self.importId = importId
+        self.revokeEpoch = revokeEpoch
+    }
+}
+
 public enum ImportResult: Equatable, Sendable {
-    /// 流式读一次原图，得到 BLAKE3。
-    case imported(contentHash: String, sizeBytes: Int64)
+    /// 流式读一次原图，得到 BLAKE3 与唯一导入句柄。
+    case imported(handle: ImportHandle, sizeBytes: Int64)
     /// 照片库还列着、原图读不到（被删）。
     case sourceMissing
     /// iCloud 优化存储下原图不在本机且网络拉取失败（暂态，不计失败预算）；非网络错误应抛错。
     case originalUnavailable(reason: String)
     /// 本机空间不足导致临时文件写不下，不计失败预算、整体等待。
     case localStorageFull(reason: String)
+    /// #2476：原配对撤配代次已过期（跨断开或同电脑重配），按取消/配对变化退出，绝不重领代次、绝不计单张失败。
+    case revokedEpoch
+
+    /// 便捷构造（兼容仅关心内容哈希与大小的纯核心测试）。
+    public static func imported(
+        contentHash: String,
+        sizeBytes: Int64,
+        importId: UInt64 = 0,
+        revokeEpoch: UInt64 = 0
+    ) -> ImportResult {
+        .imported(handle: ImportHandle(contentHash: contentHash, importId: importId, revokeEpoch: revokeEpoch), sizeBytes: sizeBytes)
+    }
 }
 
 /// 原图 → 手机侧 iroh store。导入与供数分两步：先取 hash 建 order，再凭 lease 供数。
 public protocol MediaImporter: Sendable {
-    /// 拉取原始字节导入；必须响应 Task 取消（取消下载、删临时文件、抛 CancellationError）；
+    /// 拉取原始字节导入；必须以调用方前置绑定的 [ownership] 校验撤配代次并响应 Task 取消；
     /// 仅明确的网络错误才返回 `.originalUnavailable`；从 iCloud 下载时经 [onFetch] 回报进度。
-    func importMedia(_ details: MediaDetails, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
+    func importMedia(_ details: MediaDetails, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
 
     /// 导入手选图片（system picker itemProvider / PHAsset），仅轮到该项时读取并负责清理临时文件；
     /// 从 iCloud 拉取原图时经 [onFetch] 回报下载进度，供持续后台任务推进 0...300 阶段防 stalled。
-    func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult
 
     /// 导入手选图片（无进度回调兼容重载）。
-    func importPicked(_ item: PickedItem) async throws -> ImportResult
+    func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult
 
-    /// 这份内容不再需要（桌面已有、放弃这一张、这一轮走不完）。幂等、不许抛。
-    func release(_ contentHash: String)
+    /// 精确释放本次导入句柄（仅摘除自身 `importId`，绝不误清同 hash 其他持有者）。幂等、不许抛。
+    func release(_ handle: ImportHandle)
 }
 
 public struct PickedImportUnsupported: Error { public init() {} }
 
 extension MediaImporter {
-    public func importPicked(_ item: PickedItem) async throws -> ImportResult { throw PickedImportUnsupported() }
-    public func importPicked(_ item: PickedItem, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
-        try await importPicked(item)
+    public func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken) async throws -> ImportResult { throw PickedImportUnsupported() }
+    public func importPicked(_ item: PickedItem, ownership: ImportOwnershipToken, onFetch: @escaping @Sendable (OriginalFetchUpdate) -> Void) async throws -> ImportResult {
+        try await importPicked(item, ownership: ownership)
     }
 }
 
@@ -363,17 +399,23 @@ extension MediaImporter {
 public struct DeliveryRequest: Equatable, Sendable {
     public let orderId: Int64
     public let pairingId: String
-    public let contentHash: String
+    public let importHandle: ImportHandle
     public let details: MediaDetails
     /// `"picked"` = 手选；nil = 自动备份。
     public let source: String?
 
-    public init(orderId: Int64, pairingId: String, contentHash: String, details: MediaDetails, source: String? = nil) {
+    public var contentHash: String { importHandle.contentHash }
+
+    public init(orderId: Int64, pairingId: String, importHandle: ImportHandle, details: MediaDetails, source: String? = nil) {
         self.orderId = orderId
         self.pairingId = pairingId
-        self.contentHash = contentHash
+        self.importHandle = importHandle
         self.details = details
         self.source = source
+    }
+
+    public init(orderId: Int64, pairingId: String, contentHash: String, details: MediaDetails, source: String? = nil) {
+        self.init(orderId: orderId, pairingId: pairingId, importHandle: ImportHandle(contentHash: contentHash), details: details, source: source)
     }
 
     public var leaseToken: String { leaseTokenFor(orderId) }

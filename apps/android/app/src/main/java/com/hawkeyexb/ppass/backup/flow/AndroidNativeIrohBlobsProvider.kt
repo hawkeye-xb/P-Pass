@@ -15,36 +15,67 @@ import com.hawkeyexb.ppass.ffi.TransferStatus as FfiTransferStatus
  * Native provider owner. Imports a duplicated [ParcelFileDescriptor] synchronously; callers manage descriptor lifetime.
  * Must stay a process-wide singleton (opening a second instance blocks, see `AndroidFlowRuntime.sharedNativeProvider`).
  */
-internal class AndroidNativeIrohBlobsProvider private constructor(
+internal class AndroidNativeIrohBlobsProvider internal constructor(
     private val provider: Provider,
 ) : NativeIrohBlobsProvider, AutoCloseable {
-    override fun importMedia(dataPath: String?, source: Any): NativeMediaImport {
+    override fun currentRevokeEpoch(): Long = provider.currentRevokeEpoch().toLong()
+
+    override fun beginServeReservation(): Long = provider.beginServeReservation().toLong()
+
+    override fun cancelServeReservation(reservationId: Long) {
+        provider.cancelServeReservation(reservationId.toULong())
+    }
+
+    override fun importMedia(dataPath: String?, source: Any, expectedEpoch: Long): NativeMediaImport {
+        if (source is File) {
+            return ffi { provider.importFile(source.absolutePath, expectedEpoch.toULong()) }.toNative()
+        }
         val descriptor = source as? ParcelFileDescriptor
             ?: throw IllegalArgumentException("Android provider source must be a ParcelFileDescriptor")
-        return ffi { provider.importMedia(dataPath, descriptor.fd) }.toNative()
+        return ffi { provider.importMedia(dataPath, descriptor.fd, expectedEpoch.toULong()) }.toNative()
     }
 
-    /** 引用原图已删/已变抛 [FileNotFoundException]（供桥层转为 [SourceMissingException]）；其余抛 [IllegalStateException]。 */
-    override fun serve(hash: String): String = ffi { provider.serve(hash) }
-
-    override fun release(hash: String) {
-        ffi { provider.release(hash) }
+    /** 引用原图已删/已变抛 [FileNotFoundException]；代次过期抛 [RevokedEpochException]；预约失效抛 [ServeReservationStaleException]；其余（含 NotImported）抛 [IllegalStateException]。 */
+    override fun serveLeased(
+        hash: String,
+        importId: Long,
+        expectedEpoch: Long,
+        reservationId: Long,
+    ): NativeServedLease {
+        val served = ffi {
+            provider.serveLeased(
+                hash = hash,
+                importId = importId.toULong(),
+                expectedEpoch = expectedEpoch.toULong(),
+                reservationId = reservationId.toULong(),
+            )
+        }
+        return NativeServedLease(ticket = served.ticket, leaseGen = served.leaseGen.toLong())
     }
 
-    override fun stopActiveFetch(queueSequence: Long) {
-        provider.stopActiveFetch()
-    }
+    override fun releaseImport(hash: String, importId: Long): Boolean =
+        ffi { provider.releaseImport(hash, importId.toULong()) }
 
-    override fun releaseRetention(hash: String) {
-        provider.releaseRetention()
-    }
+    override fun stopLease(leaseGen: Long): Boolean =
+        provider.stopLease(leaseGen.toULong())
 
-    override fun revoke(hash: String) {
+    override fun releaseLeaseRetention(leaseGen: Long): Boolean =
+        provider.releaseLeaseRetention(leaseGen.toULong())
+
+    override fun revoke() {
         provider.revoke()
     }
 
-    /** 状态与原图故障分两次调用取；合并规则（`Completed` 不附带故障）见 [mergeTransferStatus]。 */
-    override fun transferStatus(): TransferStatus = mergeTransferStatus(provider.transferStatus(), provider.sourceFault())
+    /** 按精确代次取原子健康快照（Rust 侧在锁外算完状态与源探测并二次短锁复核 `lease_gen && active.is_some()`）。 */
+    override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus {
+        val snapshot = provider.leaseHealthSnapshot(leaseGen.toULong())
+        return mergeTransferStatus(snapshot.status, snapshot.sourceFault)
+    }
+
+    override fun heldImportCount(hash: String): Long =
+        ffi { provider.heldImportCount(hash) }.toLong()
+
+    override fun totalHeldImports(): Long = provider.totalHeldImports().toLong()
 
     override fun networkChange() = provider.networkChange()
 
@@ -100,18 +131,27 @@ private inline fun <T> ffi(block: () -> T): T =
         throw providerFailure(error)
     }
 
-/** 将 `SourceFault` 译为 [FileNotFoundException]（供桥层转 [SourceMissingException]），其余译为 [IllegalStateException]。 */
-internal fun providerFailure(error: FfiException): Exception =
-    if (error is FfiException.SourceFault) {
-        FileNotFoundException(error.message).apply { initCause(error) }
-    } else {
-        IllegalStateException(error.message, error)
-    }
+/** 将 `SourceFault`/`RevokedEpoch`/`ServeReservationStale`/`Timeout` 精确映射为领域异常；其余（含 `NotImported`）译为 [IllegalStateException]。 */
+internal fun providerFailure(error: FfiException): Exception = when (error) {
+    is FfiException.SourceFault -> FileNotFoundException(error.message).apply { initCause(error) }
+    is FfiException.RevokedEpoch -> RevokedEpochException(error.message, error)
+    is FfiException.ServeReservationStale -> ServeReservationStaleException(error.message, error)
+    is FfiException.Timeout -> ProviderOfflineException(error.message, error)
+    else -> IllegalStateException(error.message, error)
+}
 
 /** 将 uniffi 记录转为领域类型并校验 hash 格式。 */
 internal fun MediaImport.toNative(): NativeMediaImport {
     require(hash.length == 64) { "native import returned a malformed hash" }
-    return NativeMediaImport(hash, size.toLong(), byReference, fallback, detail)
+    return NativeMediaImport(
+        contentHash = hash,
+        sizeBytes = size.toLong(),
+        byReference = byReference,
+        fallback = fallback,
+        detail = detail,
+        importId = importId.toLong(),
+        revokeEpoch = revokeEpoch.toLong(),
+    )
 }
 
 /** uniffi 状态与原图故障合并：`Completed` 不附带故障，`Aborted`/`InProgress` 识别 `"missing"`/`"changed"`。 */

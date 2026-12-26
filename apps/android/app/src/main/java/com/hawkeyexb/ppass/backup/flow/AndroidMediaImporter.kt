@@ -22,14 +22,24 @@ internal class AndroidMediaImporter(
     private val locationReadable: () -> Boolean = { true },
 ) : MediaImporter {
 
-    override fun import(mediaId: Long, contentUri: String, dataPath: String?): ImportResult =
-        importFrom(mediaId, contentUri, dataPath, allowOriginal = true)
+    override fun import(mediaId: Long, contentUri: String, dataPath: String?, ownership: ImportOwnershipToken): ImportResult =
+        importFrom(mediaId, contentUri, dataPath, allowOriginal = true, expectedEpoch = ownership.expectedEpoch)
 
     /** 系统选择器 URI 无 `setRequireOriginal`，按普通描述符读并如实记 locationRedacted。 */
-    override fun importPicked(contentUri: String): ImportResult =
-        importFrom(0L, contentUri, null, allowOriginal = false)
+    override fun importPicked(contentUri: String, ownership: ImportOwnershipToken): ImportResult =
+        importFrom(0L, contentUri, null, allowOriginal = false, expectedEpoch = ownership.expectedEpoch)
 
-    private fun importFrom(mediaId: Long, contentUri: String, dataPath: String?, allowOriginal: Boolean): ImportResult {
+    private fun importFrom(
+        mediaId: Long,
+        contentUri: String,
+        dataPath: String?,
+        allowOriginal: Boolean,
+        expectedEpoch: Long,
+    ): ImportResult {
+        // 入口快速核验：跨断开/同电脑重配后在打开 ContentResolver 描述符之前即拒绝（零文件/FD 打开）。
+        if (bridge.currentRevokeEpoch() != expectedEpoch) {
+            return ImportResult.RevokedEpoch
+        }
         var original = allowOriginal && locationReadable()
         val source = try {
             if (original) {
@@ -47,22 +57,46 @@ internal class AndroidMediaImporter(
         } catch (_: SourceMissingException) {
             null
         } ?: return ImportResult.SourceMissing
-        val imported = source.use { bridge.importMedia(dataPath, it) }
+        val imported = try {
+            source.use { bridge.importMedia(dataPath, it, expectedEpoch) }
+        } catch (_: RevokedEpochException) {
+            return ImportResult.RevokedEpoch
+        }
         if (!imported.byReference) {
             // 引用回退到复制会多读写整张图，保留可见日志以便排查。
             log.log("import media=$mediaId copied: fallback=${imported.fallback} ${imported.detail.orEmpty()}")
         }
-        return ImportResult.Imported(imported.contentHash, imported.sizeBytes, imported.byReference, locationRedacted = !original)
+        return ImportResult.Imported(
+            contentHash = imported.contentHash,
+            sizeBytes = imported.sizeBytes,
+            byReference = imported.byReference,
+            locationRedacted = !original,
+            importId = imported.importId,
+            revokeEpoch = imported.revokeEpoch,
+        )
     }
 
-    /** 原图已删 / 已变 → [SourceMissingException]；这份内容没导入过或已 release → IllegalStateException。 */
-    override fun serve(lease: ProviderLease): String = bridge.serve(lease)
+    override fun beginServeReservation(): Long = bridge.beginServeReservation()
 
-    override fun release(contentHash: String) {
+    override fun cancelServeReservation(reservationId: Long) = bridge.cancelServeReservation(reservationId)
+
+    /** 原图已删 / 已变 → [SourceMissingException]；这份内容没导入过或已 release → IllegalStateException。 */
+    override fun serve(lease: ProviderLease, reservationId: Long): ServedProviderLease =
+        bridge.serve(lease, reservationId)
+
+    override fun pause(served: ServedProviderLease) {
         try {
-            bridge.release(contentHash)
+            bridge.pause(served)
         } catch (failure: Exception) {
-            log.log("release ${contentHash.take(8)} failed; ignoring: $failure")
+            log.log("pause leaseGen=${served.leaseGen} failed; ignoring: $failure")
+        }
+    }
+
+    override fun release(handle: ImportHandle) {
+        try {
+            bridge.release(handle)
+        } catch (failure: Exception) {
+            log.log("release ${handle.contentHash.take(8)}#${handle.importId} failed; ignoring: $failure")
         }
     }
 
