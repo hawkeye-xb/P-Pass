@@ -410,15 +410,22 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
         .await
         .expect("bind no_blobs_peer");
     no_blobs_peer.add_peer(desktop.local_addr());
-    let mut blobs_bi = no_blobs_peer
-        .connect(desktop_id, ALPN_BLOBS)
-        .await
-        .expect("dial blobs without handler");
-    let _ = blobs_bi.send_frame(&frame(b"probe")).await;
-    let res = tokio::time::timeout(Duration::from_secs(5), blobs_bi.recv_frame())
-        .await
-        .expect("no blobs_handler must actively close connection");
-    assert!(res.is_err(), "expected close error, got {res:?}");
+    // 无 blobs_handler 时服务端在握手完成即主动关闭；Windows 上 close 可能先于 open_bi 返回到达，
+    // connect() 本身就直接返回 Err(PeerClosed)。两种时序都算「被服务端关闭」#2499。
+    let closed = match no_blobs_peer.connect(desktop_id, ALPN_BLOBS).await {
+        Ok(mut blobs_bi) => {
+            let _ = blobs_bi.send_frame(&frame(b"probe")).await;
+            tokio::time::timeout(Duration::from_secs(5), blobs_bi.recv_frame())
+                .await
+                .expect("no blobs_handler must actively close connection")
+                .is_err()
+        }
+        Err(_) => true,
+    };
+    assert!(
+        closed,
+        "expected close error after connecting without blobs_handler"
+    );
     wait_for_condition("no_blobs_peer removed from inbound", || {
         desktop.inbound_tracked_count(no_blobs_peer.node_id()) == 0
     })
@@ -562,18 +569,18 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
         .await
         .expect("bind orphan_peer");
     orphan_peer.add_peer(closed_listener_tp.local_addr());
-    let mut orphan_bi = orphan_peer
-        .connect(closed_id, ALPN_CTRL)
-        .await
-        .expect("dial closed listener");
-    let _ = orphan_bi.send_frame(&frame(b"hi")).await;
-    let res = tokio::time::timeout(Duration::from_secs(5), orphan_bi.recv_frame())
-        .await
-        .expect("dropped listener channel must actively close connection");
-    assert!(
-        res.is_err(),
-        "expected close when listener dropped, got {res:?}"
-    );
+    // 监听通道已 drop 时服务端在握手完成即主动关闭；同 (a)，connect() 自身也可能直接 Err。
+    let closed = match orphan_peer.connect(closed_id, ALPN_CTRL).await {
+        Ok(mut orphan_bi) => {
+            let _ = orphan_bi.send_frame(&frame(b"hi")).await;
+            tokio::time::timeout(Duration::from_secs(5), orphan_bi.recv_frame())
+                .await
+                .expect("dropped listener channel must actively close connection")
+                .is_err()
+        }
+        Err(_) => true,
+    };
+    assert!(closed, "expected close when listener dropped");
     wait_for_condition("orphan_peer removed from inbound", || {
         closed_listener_tp.inbound_tracked_count(orphan_peer.node_id()) == 0
     })
