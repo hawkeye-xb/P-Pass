@@ -52,18 +52,30 @@ class C2480CorruptCompletedCancelledRecoveryTest {
             pairingId = "e1",
         )
         val nativeEvents = mutableListOf<String>()
+        var nextLeaseGen = 0L
         val native = object : NativeIrohBlobsProvider {
-            override fun serve(hash: String): String = "ticket-$orderId"
-            override fun stopActiveFetch(queueSequence: Long) {
-                nativeEvents += "stop:$queueSequence"
+            override fun serveLeased(
+                hash: String,
+                importId: Long,
+                expectedEpoch: Long,
+                reservationId: Long,
+            ): NativeServedLease = NativeServedLease("ticket-$orderId", ++nextLeaseGen)
+
+            override fun stopLease(leaseGen: Long): Boolean {
+                nativeEvents += "stop_lease:$leaseGen"
+                return true
             }
-            override fun releaseRetention(hash: String) {
+
+            override fun releaseLeaseRetention(leaseGen: Long): Boolean {
                 nativeEvents += "release"
+                return true
             }
-            override fun revoke(hash: String) {
+
+            override fun revoke() {
                 nativeEvents += "revoke"
             }
-            override fun transferStatus(): TransferStatus =
+
+            override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus =
                 TransferStatus.InProgress(connected = false, idleForMs = null)
         }
 
@@ -118,7 +130,7 @@ class C2480CorruptCompletedCancelledRecoveryTest {
         assertEquals(DeliveryOutcome.PathFailure("cancelled"), firstOutcome)
         assertEquals(1, offers.size)
         assertTrue("status 必须被实际轮询一次", statusCalls >= 1)
-        assertTrue("收到 cancelled 须暂停本地供数", nativeEvents.contains("stop:$orderId"))
+        assertTrue("收到 cancelled 须按精确 leaseGen 暂停本地供数", nativeEvents.contains("stop_lease:1"))
 
         // 2) 接入生产 FlowEngine：首轮收到 PathFailure("cancelled") 触发重新 offer，
         //    补传成功后确认入账且单件失败计数 attempts == 0。
