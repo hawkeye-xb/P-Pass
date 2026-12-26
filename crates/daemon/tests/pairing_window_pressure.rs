@@ -336,19 +336,26 @@ async fn ticket_quota_full_actively_closes_with_not_paired() {
 
     // 5th connection hits `Router::classify(peer) == None` and must receive 401.
     let overflow = bind_same_phone().await;
-    let mut stream = overflow.connect(d.node, ALPN_CTRL).await.unwrap();
-    let req = Req {
-        id: "overflow".into(),
-        method: methods::HELLO.into(),
-        ..Default::default()
+    // 服务端在握手完成瞬间就会 close_not_paired(401)（不等客户端发帧）；Windows 上
+    // CONNECTION_CLOSE 可能先于 open_bi 返回到达，此时 connect() 本身就返回 PeerClosed(401)。
+    // 两条路径（connect 直接 Err / connect 成功后在 recv_frame 拿到 Err）都算命中，#2499。
+    let err = match overflow.connect(d.node, ALPN_CTRL).await {
+        Err(err) => err,
+        Ok(mut stream) => {
+            let req = Req {
+                id: "overflow".into(),
+                method: methods::HELLO.into(),
+                ..Default::default()
+            };
+            let _ = stream
+                .send_frame(&proto::codec::encode(&req).unwrap())
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), stream.recv_frame())
+                .await
+                .expect("quota-rejected connection must close promptly")
+                .expect_err("must close with NOT_PAIRED_CLOSE_CODE")
+        }
     };
-    let _ = stream
-        .send_frame(&proto::codec::encode(&req).unwrap())
-        .await;
-    let err = tokio::time::timeout(Duration::from_secs(5), stream.recv_frame())
-        .await
-        .expect("quota-rejected connection must close promptly")
-        .expect_err("must close with NOT_PAIRED_CLOSE_CODE");
     assert!(
         matches!(
             err,

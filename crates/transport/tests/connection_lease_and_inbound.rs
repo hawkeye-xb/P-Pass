@@ -305,8 +305,12 @@ async fn tc_core_002_inbound_isolation_push_survival_explicit_close_and_unified_
             .await
             .expect("outbound from desktop");
         let mut bi = conn.accept_bi().await.expect("accept bi");
-        while let Ok(Some(_)) = bi.recv_frame().await {}
-        drop(conn);
+        // 读到首帧后保留 conn 与 bi 存活（由下方 phone_srv.abort() 清理）。
+        // 若在这里读到 FIN 就 drop，会把 CONNECTION_CLOSE 提前送到 desktop，
+        // evict_idle_now() 会把它算进 closed_ids 而不是 to_evict（Windows 多核调度下必现，#2499）。
+        let _ = bi.recv_frame().await;
+        let _held = (conn, bi);
+        std::future::pending::<()>().await;
     });
 
     let mut desktop_out = desktop
@@ -927,6 +931,12 @@ async fn tc_core_003_close_peer_epoch_fences_redial_superseded_and_dedicated() {
                             while let Ok(Some(f)) = bi.recv_frame().await {
                                 let _ = bi.send_frame(&f).await;
                             }
+                            // 读到 EOF 后保留 conn 与 bi 存活（对齐 tc_core_002 / #2499）：
+                            // 若在这里 drop，peer 会主动发 CONNECTION_CLOSE；Windows 上它先于
+                            // desktop.evict_idle_now() 到达，服务器侧走 closed_ids 而非 to_evict，
+                            // 第 972 行会返回 0（期望 1）。
+                            let _held = (conn, bi);
+                            std::future::pending::<()>().await;
                         }
                         Err(TransportError::PeerClosed { code, .. }) => {
                             close_codes.lock().unwrap().push(code);
