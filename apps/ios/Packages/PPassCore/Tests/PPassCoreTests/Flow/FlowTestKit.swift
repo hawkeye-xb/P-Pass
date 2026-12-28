@@ -519,6 +519,7 @@ final class Rig: @unchecked Sendable {
     /// 手选队列与前台标志。
     let picked: PickedQueue
     let foreground = Locked(true)
+    let backgroundMs = Locked<Int64>(0)
     /// 自动备份规则开关。
     let autoRule = Locked(true)
     /// 引擎请求退避等待的记录与可选可控闸门。
@@ -575,6 +576,7 @@ final class Rig: @unchecked Sendable {
             picked: picked,
             isForeground: { [foreground] in foreground.get() },
             autoRuleEnabled: { [autoRule] in autoRule.get() },
+            backgroundRemainingMs: { [backgroundMs] in backgroundMs.get() },
             sleep: { [sleeps, sleepHook] ms in
                 try Task.checkCancellation()
                 sleeps.update { $0.append(ms) }

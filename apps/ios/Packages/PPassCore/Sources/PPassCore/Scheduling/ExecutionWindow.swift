@@ -17,6 +17,7 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     private var backgroundTask = false
     private var nightlyTask = false
     private var shortTask = false
+    private var shortDeadline: TimeInterval?
     private var writeAccessAllowed = true
     private var nextContinuedLeaseId: UInt64 = 1
     private var activeContinuedLeases: Set<UInt64> = []
@@ -68,9 +69,17 @@ public final class ExecutionWindow: ExecutionLease, @unchecked Sendable {
     }
 
     /// 系统给的 BGAppRefreshTask 窗口（短任务）开始 / 结束。
-    public func setShortTask(_ open: Bool) {
+    public var shortRemainingMs: Int64 {
+        lock.lock(); defer { lock.unlock() }
+        guard shortTask && !(appActive || finishingTime || backgroundTask || nightlyTask || continuedTaskOpen) else { return .max }
+        guard let shortDeadline else { return 0 }
+        return Int64(max(0, min(91, shortDeadline - ProcessInfo.processInfo.systemUptime)) * 1000)
+    }
+
+    public func setShortTask(_ open: Bool, budget: TimeInterval? = nil) {
         lock.lock(); defer { lock.unlock() }
         shortTask = open
+        shortDeadline = open ? budget.map { ProcessInfo.processInfo.systemUptime + $0 } : nil
     }
 
     /// 更新实时可写资格标记（与 `openContinuedTaskLeaseIfAllowed` 共用同一串行锁边界）。
@@ -230,7 +239,7 @@ public enum BackgroundRun {
         let started = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(started) * 1000) }
         logger.log("short task: woken (budget \(Int(budget))s, others=\(window.openSourcesExceptShort))")
-        window.setShortTask(true)
+        window.setShortTask(true, budget: budget)
         let budgetReached = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             let once = ResumeOnce(cont)
             let timer = Task {

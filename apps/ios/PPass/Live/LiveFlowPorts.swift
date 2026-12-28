@@ -297,6 +297,14 @@ final class OriginalProgress: @unchecked Sendable {
 
 /// PPassCore `BlobProvider` 端口：无可变单槽，全操作按 `reservationId` 与 `served.leaseGen` 下沉原生原子核验。
 struct FfiBlobProvider: BlobProvider {
+    static func sourceFailure(_ fault: String) -> ProviderFailure {
+        switch SourceFault(rawValue: fault) {
+        case .missing: return .sourceMissing
+        case .changed: return .sourceChanged
+        case .unavailable, nil: return .sourceUnavailable
+        }
+    }
+
     let provider: NativeProvider
 
     func beginServeReservation() -> UInt64 {
@@ -331,7 +339,7 @@ struct FfiBlobProvider: BlobProvider {
             return ServedProviderLease(lease: lease, ticket: served.ticket, leaseGen: served.leaseGen)
         } catch let error as FfiError {
             switch error {
-            case .SourceFault(let fault): throw fault == "changed" ? ProviderFailure.sourceChanged : ProviderFailure.sourceMissing
+            case .SourceFault(let fault): throw Self.sourceFailure(fault)
             case .Timeout(let msg): throw ProviderFailure.offline(msg)
             case .RevokedEpoch: throw ProviderFailure.revokedEpoch
             case .ServeReservationStale: throw ProviderFailure.reservationStale
@@ -342,7 +350,7 @@ struct FfiBlobProvider: BlobProvider {
 
     func transferStatus(for served: ServedProviderLease) -> PPassCore.TransferStatus {
         let snapshot = provider.ffi.leaseHealthSnapshot(leaseGen: served.leaseGen)
-        let source = snapshot.sourceFault.flatMap(SourceFault.init(rawValue:))
+        let source = snapshot.sourceFault.map { SourceFault(rawValue: $0) ?? .unavailable }
         switch snapshot.status {
         case .noLease: return .noLease
         case .completed(let hash): return .completed(hash: hash)

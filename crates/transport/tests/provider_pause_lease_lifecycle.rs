@@ -129,7 +129,7 @@ fn tc_core_005_stop_lease_preserves_import_and_resumes_missing_ranges() {
 
     let epoch = provider.current_revoke_epoch();
     let imported = provider
-        .import_media_with_epoch(None, File::open(&source).unwrap(), epoch)
+        .import_media_with_epoch(None, File::open(&source).unwrap(), epoch, false)
         .unwrap();
     assert_eq!(provider.held_count(imported.hash), 1);
     assert_eq!(provider.total_held_count(), 1);
@@ -211,7 +211,7 @@ fn tc_core_005_post_online_source_probe_catches_mutation_during_online_wait() {
 
     let epoch = provider.current_revoke_epoch();
     let imported = provider
-        .import_media_with_epoch(Some(&source), File::open(&source).unwrap(), epoch)
+        .import_media_with_epoch(Some(&source), File::open(&source).unwrap(), epoch, false)
         .unwrap();
     assert!(
         imported.by_reference,
@@ -284,10 +284,10 @@ fn tc_core_008_same_pairing_reservation_fencing_and_snapshot_recheck() {
 
     let epoch = provider.current_revoke_epoch();
     let imp_a = provider
-        .import_media_with_epoch(None, File::open(&file_a).unwrap(), epoch)
+        .import_media_with_epoch(None, File::open(&file_a).unwrap(), epoch, false)
         .unwrap();
     let imp_b = provider
-        .import_media_with_epoch(None, File::open(&file_b).unwrap(), epoch)
+        .import_media_with_epoch(None, File::open(&file_b).unwrap(), epoch, false)
         .unwrap();
 
     // Case 1: A pre-claims reservation BEFORE entering serve, then B supersedes
@@ -430,7 +430,7 @@ fn tc_core_009_import_epoch_fencing_and_same_hash_multi_holder_isolation() {
     let p1 = Arc::clone(&provider);
     let f1 = file1.clone();
     let t1 = std::thread::spawn(move || {
-        p1.import_media_with_epoch(None, File::open(&f1).unwrap(), epoch0)
+        p1.import_media_with_epoch(None, File::open(&f1).unwrap(), epoch0, false)
     });
 
     // Wait deterministically until thread 1 holds `import_lock` and is paused before gate 3.
@@ -455,7 +455,7 @@ fn tc_core_009_import_epoch_fencing_and_same_hash_multi_holder_isolation() {
     let p2 = Arc::clone(&provider);
     let f2 = file2.clone();
     let t2 = std::thread::spawn(move || {
-        p2.import_media_with_epoch(None, File::open(&f2).unwrap(), epoch0)
+        p2.import_media_with_epoch(None, File::open(&f2).unwrap(), epoch0, false)
     });
     // Deterministically wait until thread 2 has passed gate 1 (while epoch is still `epoch0`)
     // and is immediately entering `import_lock`.
@@ -495,10 +495,10 @@ fn tc_core_009_import_epoch_fencing_and_same_hash_multi_holder_isolation() {
 
     // New pairing (`epoch1`) imports the same content twice (two distinct holders for the same hash).
     let h1 = provider
-        .import_media_with_epoch(None, File::open(&file1).unwrap(), epoch1)
+        .import_media_with_epoch(None, File::open(&file1).unwrap(), epoch1, false)
         .unwrap();
     let h2 = provider
-        .import_media_with_epoch(None, File::open(&file1).unwrap(), epoch1)
+        .import_media_with_epoch(None, File::open(&file1).unwrap(), epoch1, false)
         .unwrap();
     assert_eq!(h1.hash, h2.hash);
     assert_ne!(h1.import_id, h2.import_id);

@@ -346,6 +346,70 @@ mod reference {
     }
 
     #[test]
+    fn reference_only_rejects_before_copy() {
+        let dir = tempdir().unwrap();
+        let bytes = photo_bytes(2 * 1024 * 1024, 2482);
+        let source = write_photo(dir.path(), "source.mov", &bytes);
+        let other = write_photo(dir.path(), "other.mov", &bytes);
+        let provider = AndroidBlobsProvider::new_loopback(dir.path()).unwrap();
+        let result = provider.import_media_with_epoch(
+            Some(&other),
+            File::open(&source).unwrap(),
+            provider.current_revoke_epoch(),
+            true,
+        );
+        provider.sync_store().unwrap();
+        let files = store_files(dir.path());
+        assert!(!has_extension(&files, "data"), "unexpected copy: {files:?}");
+        assert!(matches!(
+            result,
+            Err(transport::ImportError::ReferenceRejected(
+                ImportFallback::IdentityMismatch
+            ))
+        ));
+        assert!(!provider.has_blob(blake3_of(&bytes)));
+    }
+
+    #[test]
+    fn reference_only_keeps_same_path_and_rejects_shared_path_without_copy() {
+        let dir = tempdir().unwrap();
+        let bytes = photo_bytes(2 * 1024 * 1024, 2483);
+        let source = write_photo(dir.path(), "z.mov", &bytes);
+        let other = write_photo(dir.path(), "a.mov", &bytes);
+        let provider = AndroidBlobsProvider::new_loopback(dir.path()).unwrap();
+        let strict = |path: &Path| {
+            provider.import_media_with_epoch(
+                Some(path),
+                File::open(path).unwrap(),
+                provider.current_revoke_epoch(),
+                true,
+            )
+        };
+        let first = strict(&source).unwrap();
+        let second = strict(&source).unwrap();
+        assert!(first.by_reference && second.by_reference);
+        assert_eq!(first.hash, second.hash);
+        assert_ne!(first.import_id, second.import_id);
+        assert!(matches!(
+            strict(&other),
+            Err(transport::ImportError::ReferenceRejected(
+                ImportFallback::SharedReference
+            ))
+        ));
+        assert!(provider.release_import(first.hash, first.import_id));
+        fs::remove_file(other).unwrap();
+        provider.sync_store().unwrap();
+        assert!(!has_extension(&store_files(dir.path()), "data"));
+        let ticket = provider.serve(second.hash).unwrap();
+        assert_eq!(pull(&provider, dir.path(), &ticket).unwrap(), bytes);
+        let small = write_photo(dir.path(), "inline.jpg", &[42; 16384]);
+        assert_eq!(
+            strict(&small).unwrap().fallback,
+            Some(ImportFallback::Small)
+        );
+    }
+
+    #[test]
     fn reference_import_serves_without_a_copy() {
         let dir = tempdir().unwrap();
         let bytes = photo_bytes(5 * 1024 * 1024, 10);
@@ -552,6 +616,33 @@ mod reference {
             provider.serve(import.hash),
             Err(ServeError::Source(SourceFault::Missing))
         ));
+    }
+
+    #[test]
+    fn inaccessible_original_is_unavailable_and_recovers_without_reimport() {
+        let dir = tempdir().unwrap();
+        let album = dir.path().join("album");
+        let parked = dir.path().join("parked");
+        fs::create_dir(&album).unwrap();
+        let source = write_photo(&album, "photo.jpg", &photo_bytes(65536, 2482));
+        let provider = AndroidBlobsProvider::new_loopback(dir.path()).unwrap();
+        let import = import_ref(&provider, &source);
+        provider.serve(import.hash).unwrap();
+
+        // ENOTDIR is deterministic even when the runner can bypass mode bits.
+        fs::rename(&album, &parked).unwrap();
+        fs::write(&album, b"temporarily inaccessible").unwrap();
+        assert_eq!(
+            provider.source_fault().map(SourceFault::as_str),
+            Some("unavailable")
+        );
+        assert!(
+            matches!(provider.serve(import.hash), Err(ServeError::Source(fault)) if fault.as_str() == "unavailable")
+        );
+        fs::remove_file(&album).unwrap();
+        fs::rename(&parked, &album).unwrap();
+        provider.serve(import.hash).unwrap();
+        assert_eq!(provider.source_fault(), None);
     }
 
     #[test]

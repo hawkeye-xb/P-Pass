@@ -266,7 +266,7 @@ struct HeroCard: View {
         case .noAlbums: return nil
         case .pending(let k): return L.p("state_pending", Int(k))
         case .paused: return L.s("state_paused")
-        case .trouble: return L.s("state_trouble")
+        case .trouble: return L.s(app.facts.troubleTextKey)
         case .allSafe:
             let allowed = HomeProjection.allSafeTextAllowed(app.access, app.triplet, connection: app.connection,
                                                             missingSource: app.facts.missingSourceUnacknowledged)

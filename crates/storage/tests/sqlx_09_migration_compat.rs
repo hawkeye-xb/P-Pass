@@ -119,6 +119,9 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
         .expect("seeded 0.8.6 grant must exist");
     assert_eq!(old_grant.lease_token, "lease-v086");
     assert_eq!(old_grant.state, FlowGrantState::Active);
+    assert_eq!(old_grant.source_kind, None);
+    assert_eq!(old_grant.source_album, None);
+    assert_eq!(old_grant.capture_at_ms, 0);
 
     // 3. 验证 0.9.1 下写入新资产、新交付租约与配对轮换均正常。
     let new_hash = vec![0xC3u8; 32];
@@ -154,6 +157,9 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
         state: FlowGrantState::Active,
         receipt_id: None,
         source: "picked".to_string(),
+        source_kind: None,
+        source_album: None,
+        capture_at_ms: 0,
         pair_group_id: None,
         pair_role: None,
         pair_kind: None,
@@ -193,6 +199,9 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
         state: FlowGrantState::Active,
         receipt_id: None,
         source: "picked".to_string(),
+        source_kind: None,
+        source_album: None,
+        capture_at_ms: 0,
         pair_group_id: None,
         pair_role: None,
         pair_kind: None,
@@ -208,6 +217,7 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
     let (_, after_checksums) = read_migration_checksums(&copied).await;
     assert_eq!(&after_checksums[..before_checksums.len()], before_checksums);
     assert_eq!(after_checksums[18].0, 19);
+    assert_eq!(after_checksums[19].0, 20);
 
     let vacuumed = dir.path().join("vacuumed.sqlite");
     storage::copy::vacuum_into(&copied, &vacuumed)
@@ -225,7 +235,7 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
             .map(|(_, n)| *n)
             .unwrap_or(-1)
     };
-    assert_eq!(count_of("_sqlx_migrations"), 19);
+    assert_eq!(count_of("_sqlx_migrations"), 20);
     assert_eq!(count_of("asset"), 2);
     assert_eq!(count_of("device_profile"), 1);
     assert_eq!(count_of("pairing"), 1);

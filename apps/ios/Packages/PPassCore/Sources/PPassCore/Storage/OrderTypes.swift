@@ -27,6 +27,10 @@ public enum OrderState: String, CaseIterable, Codable, Sendable {
 public enum OrderStoreLimits {
     /// 同一行最多失败次数（当场重试 1 次 + 兜底对账 1 次）；之后保持失败直至用户手动重试。
     public static let maxFailures = 2
+    public static let maxChangeRetries = 12
+    static func changeDelayMs(_ count: Int) -> Int64 {
+        [5_000, 15_000, 30_000, 60_000][min(count - 1, 3)]
+    }
 }
 
 /// 媒体身份的排序：UTF-8 字节序（与 SQLite 默认的 BINARY 排序一致）。Swift 的 `String <` 按 Unicode 规范等价比较，
@@ -64,6 +68,10 @@ public struct Order: Equatable, Sendable {
     public let updatedAtMs: Int64
     /// 照片库里已经没有这张的原图；CONFIRMED 不改写，只打此标记。
     public let sourceMissing: Bool
+    public var nextRetryAtMs: Int64 = 0
+    public var changeRetries: Int = 0
+    /// 手动重试将变化次数归零，但保留到期时间为「现在」，仍按同一路径跟踪新版本。
+    var tracksChangingSource: Bool { changeRetries > 0 || (nextRetryAtMs > 0 && nextRetryAtMs != .max) }
 }
 
 public struct NewOrder: Equatable, Sendable {

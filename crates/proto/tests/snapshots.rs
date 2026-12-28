@@ -768,3 +768,38 @@ fn flow_2479_terminal_wire_is_bidirectionally_compatible() {
         assert_roundtrip(&current);
     }
 }
+
+#[test]
+fn folder_offer_remains_readable_by_legacy_desktop() {
+    // 升级前的桌面已预留来源字段，自动备份省略 source；不认识的分类不影响解码。
+    #[derive(serde::Deserialize)]
+    struct LegacyOffer {
+        #[serde(default)]
+        source: FlowItemSource,
+        source_kind: Option<String>,
+        source_album: Option<String>,
+        capture_at_ms: i64,
+        content_hash: String,
+    }
+    let fixture = include_str!("snapshots/snapshots__flow_fetch_request_pair_meta.snap")
+        .splitn(3, "---")
+        .nth(2)
+        .unwrap();
+    let mut offer: FlowFetchRequest = serde_json::from_str(fixture).unwrap();
+    offer.source_kind = Some("folder".into());
+    let wire = serde_json::to_value(&offer).unwrap();
+    for key in [
+        "pair_group_id",
+        "pair_role",
+        "pair_kind",
+        "pair_primary_hash",
+    ] {
+        assert!(wire[key].is_string(), "{key}");
+    }
+    let legacy: LegacyOffer = serde_json::from_value(wire).unwrap();
+    assert_eq!(legacy.source, FlowItemSource::Auto);
+    assert_eq!(legacy.source_kind.as_deref(), Some("folder"));
+    assert_eq!(legacy.source_album.as_deref(), Some("Recents"));
+    assert_eq!(legacy.capture_at_ms, 1_790_243_013_123);
+    assert_eq!(legacy.content_hash, offer.content_hash);
+}

@@ -119,6 +119,7 @@ public enum ProviderFailure: Error, Equatable, Sendable {
     case sourceMissing
     /// 导入之后原文件被改 / 截断：内容与导入时的 hash 对不上。
     case sourceChanged
+    case sourceUnavailable
     /// provider 端点在限时内没上线（`wait_online` 超时）——网络问题，不是这张照片的问题。
     case offline(String)
     /// #2476：导入/供数所属的撤配代次已过期（跨断开或重配），按配对变化退出，绝不计单张失败。
@@ -127,16 +128,18 @@ public enum ProviderFailure: Error, Equatable, Sendable {
     case reservationStale
 }
 
-/// 供数失败的分类：源已删 / 已变 → 源已删（不计失败）；provider 上线超时 / 代次过期 / 预约失效 → 路径失败；其它（含 NotImported）→ 单张失败。
+/// 供数失败的分类：源已删与变化冷却分开（均不计失败）；provider 上线超时 / 代次过期 / 预约失效 → 路径失败；其它（含 NotImported）→ 单张失败。
 public func classifyProviderFailure(_ error: Error) -> DeliveryOutcome {
     switch error as? ProviderFailure {
-    case .sourceMissing?, .sourceChanged?: return .sourceMissing
+    case .sourceMissing?: return .sourceMissing
+    case .sourceChanged?: return .sourceChanged
+    case .sourceUnavailable?: return .sourceUnavailable
     case .offline?: return .pathFailure("provider_offline")
     case .revokedEpoch?: return .pathFailure("pairing_changed")
     case .reservationStale?: return .pathFailure("serve_reservation_stale")
     case nil:
         let text = "\(error)"
-        if text.contains("does not match its declared content hash") { return .sourceMissing }
+        if text.contains("does not match its declared content hash") { return .sourceChanged }
         if text.contains("did not become online") { return .pathFailure("provider_offline") }
         return .itemFailure("provider:\(type(of: error))")
     }
@@ -210,6 +213,15 @@ public func parseFlowPushOutcome(kind: String, data: JSONValue, tuple: FlowTuple
 public enum SourceFault: String, Sendable {
     case missing
     case changed
+    case unavailable
+
+    var outcome: DeliveryOutcome {
+        switch self {
+        case .missing: return .sourceMissing
+        case .changed: return .sourceChanged
+        case .unavailable: return .sourceUnavailable
+        }
+    }
 }
 
 /// 原生 provider 作为 iroh-blobs 发送端能观察到的本地传输状态。

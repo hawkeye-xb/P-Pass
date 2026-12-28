@@ -1076,15 +1076,24 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         // 授权素材文件夹返回显示名
         XCTAssertEqual(resolver.resolve(source: nil, bucketId: ScopeKey.encode(albums: ["folder:f1"], capturedAtMs: 1_000)), "Work Scans")
 
-        // FlowFetchRequestV2: sourceAlbum 为 nil 时 JSON 省略 source_album 字段
-        let base = FlowFetchRequest(queueSequence: 1, pairingId: "p", leaseToken: "l", contentHash: "h", fileName: "a.jpg", mediaType: "image/jpeg", provider: "t", captureAtMs: 1, sizeBytes: 10, source: nil)
-        let omitted = try JSONEncoder().encode(FlowFetchRequestV2(from: base, sourceAlbum: nil))
-        let omittedText = String(decoding: omitted, as: UTF8.self)
-        XCTAssertFalse(omittedText.contains("source_album"))
-
-        let present = try JSONEncoder().encode(FlowFetchRequestV2(from: base, sourceAlbum: "Kyoto 2026"))
-        let presentText = String(decoding: present, as: UTF8.self)
-        XCTAssertTrue(presentText.contains("\"source_album\":\"Kyoto 2026\""))
+        var base = FlowFetchRequest(queueSequence: 1, captureAtMs: 123, pairGroupId: "g",
+                                    pairRole: "companion", pairKind: "live_photo", pairPrimaryHash: "hash")
+        let folder = resolver.enrich(base, bucketId: ScopeKey.encode(albums: ["folder:f1"], capturedAtMs: 123))
+        let wire = try JSONDecoder().decode(FlowFetchRequest.self, from: JSONEncoder().encode(folder))
+        base.sourceKind = "folder"
+        base.sourceAlbum = "Work Scans"
+        XCTAssertEqual(wire, base)
+        XCTAssertEqual(resolver.enrich(base, bucketId: "folder:unknown").sourceKind, "folder")
+        XCTAssertEqual(resolver.enrich(base, bucketId: nil), base)
+        let library = resolver.enrich(base, bucketId: "trip")
+        XCTAssertEqual(library.sourceKind, "library")
+        XCTAssertEqual(library.sourceAlbum, "Kyoto 2026")
+        base.source = "picked"
+        let picked = resolver.enrich(base, bucketId: "folder:f1")
+        XCTAssertEqual(picked.sourceKind, "picked")
+        XCTAssertNil(picked.sourceAlbum)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(picked)) as? [String: Any])
+        XCTAssertNil(json["source_album"])
     }
 
     // MARK: - albums.changed 实时刷新

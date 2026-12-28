@@ -17,6 +17,7 @@ final class OrderCountsTests: XCTestCase {
             if failing.contains("confirmed") { throw Boom() }
             return 10
         }
+        func countWaitingForStability() throws -> Int64 { 0 }
         func lastConfirmedAtMs() throws -> Int64 {
             if failing.contains("last") { throw Boom() }
             return 777

@@ -123,6 +123,7 @@ class NativeProviderMappingTest {
 
     @Test
     fun `a gone original is FileNotFound and everything else IllegalState`() {
+        assertTrue(providerFailure(FfiException.SourceFault("unavailable")) is IllegalStateException)
         val gone = FfiException.SourceFault("missing")
         val failure = providerFailure(gone)
         assertTrue(failure is FileNotFoundException)

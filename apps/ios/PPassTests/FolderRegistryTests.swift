@@ -71,19 +71,20 @@ final class FolderRegistryTests: XCTestCase {
     func testPathNormalization() throws {
         XCTAssertEqual(try FolderPaths.normalize("a/b.jpg"), "a/b.jpg")
         XCTAssertEqual(try FolderPaths.normalize("./a/./b.jpg"), "a/b.jpg")
-        XCTAssertEqual(try FolderPaths.normalize("a//b.jpg"), "a/b.jpg")
+        XCTAssertThrowsError(try FolderPaths.normalize("a//b.jpg"))
         XCTAssertThrowsError(try FolderPaths.normalize("/abs/a.jpg"))
         XCTAssertThrowsError(try FolderPaths.normalize("a/../b.jpg"))
         XCTAssertThrowsError(try FolderPaths.normalize(".."))
     }
 
-    // Unicode 不折叠：NFD 与预组合是两条路径、两个 opaque id（判等按原始 UTF-8 字节）。
-    func testUnicodeIsNotFolded() throws {
+    // 仅完整枚举同时看到两个不同字节路径，才为等价名称分配两个 ID。
+    func testUnicodeCollisionRequiresTwoObservedFiles() throws {
         let combining = "cafe\u{0301}.jpg"
         let precomposed = "caf\u{00E9}.jpg"
         XCTAssertNotEqual(Array(nfcBytes(combining)), Array(nfcBytes(precomposed)))
         let url = try makeFolder(name: "uni")
         let id = try registry.addFolder(at: url, displayName: "uni")
+        _ = try registry.reconcile(sourceId: id, observedPaths: [combining, precomposed])
         let o1 = registry.opaqueId(sourceId: id, relativePath: combining)
         let o2 = registry.opaqueId(sourceId: id, relativePath: precomposed)
         XCTAssertNotEqual(o1, o2, "不同字节序 → 不同 id，不得合并两个文件")
