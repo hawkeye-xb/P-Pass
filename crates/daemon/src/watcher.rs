@@ -10,7 +10,7 @@
 //!   审计如实记本地导入；hash dedup 天然幂等——ingest 自产事件扫到
 //!   已索引文件 = Duplicate 跳过）
 //! - 删除 → 局部对账（[`Db::list_asset_paths_under`] +
-//!   [`Reconcile::remove_asset`]，不逐事件删——ingest 移动文件产生的
+//!   [`Reconcile::reconcile_missing_asset`]，不逐事件删——ingest 移动文件产生的
 //!   瞬态 remove 由防抖窗口吸收）
 //!
 //! 变化 → [`Throttle`] 合并 emit `timeline.invalidated`（批量一次）。
@@ -55,7 +55,6 @@ struct WatcherInner {
     db: Db,
     ingestor: Ingestor,
     reconcile: Reconcile,
-    library_root: PathBuf,
     originals: PathBuf,
     /// 本机 node_id —— 本地导入文件的 src_device（审计 actor + 布局目录）。
     src_device: Vec<u8>,
@@ -65,6 +64,12 @@ struct WatcherInner {
 }
 
 impl LibraryWatcher {
+    #[cfg(test)]
+    pub(crate) async fn test_reconcile_root(&mut self, r: Reconcile) -> usize {
+        Arc::get_mut(&mut self.inner).unwrap().reconcile = r;
+        self.reconcile_under(std::slice::from_ref(&self.inner.originals))
+            .await
+    }
     /// `library_root` = daemon 数据目录（与 Reconcile/Ingestor 同根）；
     /// `node_id` = 本机身份（`transport::NodeId.0`）。
     pub fn new(
@@ -90,7 +95,6 @@ impl LibraryWatcher {
                     .with_file_name_sanitizer(platform::adapter().ingest_file_name_sanitizer()),
                 db,
                 reconcile,
-                library_root: library_root.clone(),
                 originals,
                 src_device: node_id.to_vec(),
                 throttle: Some(Throttle::new(events, DEFAULT_THROTTLE_WINDOW)),
@@ -305,7 +309,7 @@ impl LibraryWatcher {
     }
 
     /// 局部对账（删除方向）：对变化目录枚举索引子树，磁盘缺失即清理。
-    /// 复用 [`Reconcile::remove_asset`]（thumb 约定 + 审计口径只此一份）。
+    /// 复用 [`Reconcile::reconcile_missing_asset`]（thumb 约定 + 审计口径只此一份）。
     async fn reconcile_under(&self, dirs: &[PathBuf]) -> usize {
         let mut removed = 0usize;
         if !self.inner.reconcile.library_here() {
@@ -336,15 +340,27 @@ impl LibraryWatcher {
             // 本身时就是全库。每行一次 stat，成本线性且可预估（5 万行约
             // 百毫秒级），但必须整批下放 spawn_blocking——逐行同步 stat
             // 会把 async 运行时的工作线程钉住。
-            let root = self.inner.library_root.clone();
-            let missing = tokio::task::spawn_blocking(move || {
+            let reconcile = self.inner.reconcile.clone();
+            let missing = match tokio::task::spawn_blocking(move || {
                 paths
                     .into_iter()
-                    .filter(|(_, rel_path)| !root.join(rel_path).exists())
+                    .filter(|(_, rel_path)| match reconcile.path_present(rel_path) {
+                        Ok(present) => !present,
+                        Err(e) => {
+                            tracing::warn!("监听初查失败，保留资产：{e}");
+                            false
+                        }
+                    })
                     .collect::<Vec<_>>()
             })
             .await
-            .unwrap_or_default();
+            {
+                Ok(paths) => paths,
+                Err(e) => {
+                    tracing::warn!("监听初查任务失败：{e}");
+                    continue;
+                }
+            };
 
             for (hash, rel_path) in missing {
                 match self
@@ -364,7 +380,8 @@ impl LibraryWatcher {
                             t.signal();
                         }
                     }
-                    Ok(crate::reconcile::MissingAssetOutcome::ConcurrentChanged) | Err(_) => {}
+                    Ok(crate::reconcile::MissingAssetOutcome::ConcurrentChanged) => {}
+                    Err(e) => tracing::warn!("监听对账失败，保留资产：{e}"),
                 }
             }
         }

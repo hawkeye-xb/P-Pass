@@ -494,7 +494,7 @@ impl Ingestor {
                         .await?;
                 }
             }
-            self.clear_detached_live_pair_on_move(&expected_hash, &new_rel)
+            self.clear_detached_live_pair_on_move(&expected_hash)
                 .await?;
             self.register_pairing_for_asset(
                 &expected_hash,
@@ -960,42 +960,24 @@ impl Ingestor {
         .await
     }
 
-    async fn clear_detached_live_pair_on_move(&self, hash: &[u8], new_rel: &str) -> Result<()> {
+    async fn clear_detached_live_pair_on_move(&self, hash: &[u8]) -> Result<()> {
         let mut removed = false;
-        if let Some(pair) = self.db.get_pair_by_primary(hash).await? {
-            if pair.pair_kind == PairKind::LivePhoto {
-                if let Some(comp) = self.db.get_asset(&pair.companion_hash).await? {
-                    let valid = motion::is_live_pair_still_valid(
-                        &self.library_root,
-                        &pair.pair_id,
-                        pair.pair_kind,
-                        new_rel,
-                        &comp.rel_path,
-                        true,
-                    )
-                    .await;
-                    if !valid && self.db.delete_asset_pair(&pair.pair_id).await? > 0 {
-                        removed = true;
-                    }
-                }
+        for cur in self.db.pairs_with_paths(Some(hash)).await? {
+            if cur.pair.pair_kind != PairKind::LivePhoto || cur.move_token.is_none() {
+                continue;
             }
-        }
-        if let Some(pair) = self.db.get_pair_by_companion(hash).await? {
-            if pair.pair_kind == PairKind::LivePhoto {
-                if let Some(prim) = self.db.get_asset(&pair.primary_hash).await? {
-                    let valid = motion::is_live_pair_still_valid(
-                        &self.library_root,
-                        &pair.pair_id,
-                        pair.pair_kind,
-                        &prim.rel_path,
-                        new_rel,
-                        true,
-                    )
-                    .await;
-                    if !valid && self.db.delete_asset_pair(&pair.pair_id).await? > 0 {
-                        removed = true;
-                    }
-                }
+            match motion::is_live_pair_still_valid(
+                &self.library_root,
+                &cur.pair.pair_id,
+                cur.pair.pair_kind,
+                &cur.primary_rel_path,
+                &cur.companion_rel_path,
+                true,
+            )
+            .await
+            {
+                Ok(valid) => removed |= self.db.finish_pair_check(&cur, valid).await?,
+                Err(e) => tracing::warn!("移动已提交，配对核验延期：{e}"),
             }
         }
         if removed {
@@ -1137,8 +1119,7 @@ impl Ingestor {
                     self.db.set_asset_motion(&hash, detected.as_ref()).await?;
                 }
             }
-            self.clear_detached_live_pair_on_move(&hash, &new_rel)
-                .await?;
+            self.clear_detached_live_pair_on_move(&hash).await?;
             self.register_pairing_for_asset(
                 &hash,
                 &new_rel,

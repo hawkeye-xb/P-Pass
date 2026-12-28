@@ -30,6 +30,12 @@ use sqlx::Row;
 
 use crate::{Db, Result};
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExternalRemoval {
+    ConcurrentChanged,
+    Removed { had_pair: bool },
+}
+
 // ── Compatibility facade (pairing/device/ingest/rebuild call sites) ────
 
 /// A new audit entry to append — the AUDIT-01 shape, preserved so
@@ -411,6 +417,50 @@ impl Db {
     }
 
     // ── Canonical tombstone ───────────────────────────────────────────
+
+    /// 文件探测完成后才取写锁。路径已晋升则放弃旧判断；来源和配对由外键级联删除。
+    pub async fn remove_external_if_current(
+        &self,
+        hash: &[u8],
+        rel_path: &str,
+        tombstone_id: &str,
+        occurred_at: i64,
+    ) -> Result<ExternalRemoval> {
+        let mut tx = self.begin_immediate().await?;
+        let had_pair: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM asset_pair WHERE primary_hash=?1 OR companion_hash=?1)",
+        )
+        .bind(hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        let deleted = sqlx::query("DELETE FROM asset WHERE hash = ? AND rel_path = ?")
+            .bind(hash)
+            .bind(rel_path)
+            .execute(&mut *tx)
+            .await?;
+        if deleted.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(ExternalRemoval::ConcurrentChanged);
+        }
+        // 这里不允许幂等忽略：即使触发器 RAISE(IGNORE)，也要回滚本次删除。
+        let inserted = sqlx::query(
+            "INSERT INTO audit_tombstone
+            (tombstone_id,asset_ref,reason,discoverer,occurred_at,recoverable,payload)
+            VALUES (?,?,'external_delete',NULL,?,0,json_object('relPath',?))",
+        )
+        .bind(tombstone_id)
+        .bind(hash)
+        .bind(occurred_at)
+        .bind(rel_path)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Err(sqlx::Error::RowNotFound.into());
+        }
+        tx.commit().await?;
+        Ok(ExternalRemoval::Removed { had_pair })
+    }
 
     pub async fn append_tombstone(&self, e: &TombstoneEntry) -> Result<bool> {
         let result = sqlx::query(
