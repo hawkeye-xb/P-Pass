@@ -29,7 +29,8 @@ pub use asset_repo::{
 };
 pub use audit_repo::{
     AuditEntry, AuditOperationEntry, AuditOperationRecord, AuditRecord, DecisionEntry,
-    DecisionRecord, ItemEvidenceEntry, ItemEvidenceRecord, TombstoneEntry, TombstoneRecord,
+    DecisionRecord, ExternalRemoval, ItemEvidenceEntry, ItemEvidenceRecord, TombstoneEntry,
+    TombstoneRecord,
 };
 pub use db::Db;
 pub use device_repo::{DepartedBy, DeviceProfile, DeviceRow, DeviceWatermark, Pairing, Role};

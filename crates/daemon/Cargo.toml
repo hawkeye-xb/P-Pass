@@ -50,7 +50,7 @@ governor = "0.10"
 lru = "0.18"
 
 [dev-dependencies]
-sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio", "sqlite"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 tempfile = "3"
 pair-pake = { path = "../pair-pake" }
 # #763：让目录拒绝新建文件（平台分叉只许在 platform crate，测试脚手架同理）。

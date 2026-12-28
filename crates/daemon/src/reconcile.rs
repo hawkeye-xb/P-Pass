@@ -23,7 +23,7 @@
 //! 同源备忘）。identity 文件被删场景：daemon 重启后 load_or_mint_identity
 //! 会铸造新身份（老设备失去访问权）——属既有行为，不在本卡范围。
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -94,9 +94,35 @@ pub struct Reconcile {
     local_node_id: Option<Vec<u8>>,
     /// #1260：缩略图根（本机）。默认库盘 `.ppf/thumbs`（老布局）。
     thumbs_root: PathBuf,
+    #[cfg(test)]
+    probe: PathProbe,
+    #[cfg(test)]
+    candidate: fn(&std::path::Path) -> std::io::Result<CandidateProbe>,
+    #[cfg(test)]
+    before_delete: Option<std::sync::Arc<tokio::sync::Barrier>>,
 }
 
+#[cfg(test)]
+type PathProbe = std::sync::Arc<dyn Fn(&std::path::Path) -> std::io::Result<bool> + Send + Sync>;
 impl Reconcile {
+    pub(crate) fn path_present(&self, rel: &str) -> core_index::Result<bool> {
+        let path = self.library_root.join(rel);
+        #[cfg(test)]
+        let present = (self.probe)(&path);
+        #[cfg(not(test))]
+        let present = path.try_exists();
+        present.map_err(|source| core_index::IndexError::Io { path, source })
+    }
+    #[cfg(test)]
+    pub(crate) async fn watch_root(&self) -> usize {
+        let mut watcher = crate::watcher::LibraryWatcher::new(
+            self.db.clone(),
+            &self.library_root,
+            [0; 32],
+            events::bus().0,
+        );
+        watcher.test_reconcile_root(self.clone()).await
+    }
     pub fn new(db: Db, library_root: impl Into<PathBuf>) -> Self {
         let library_root = library_root.into();
         Self {
@@ -105,6 +131,12 @@ impl Reconcile {
             library_root,
             total_removed: std::sync::Arc::new(AtomicUsize::new(0)),
             events: None,
+            #[cfg(test)]
+            probe: std::sync::Arc::new(std::path::Path::try_exists),
+            #[cfg(test)]
+            candidate: probe_candidate_file,
+            #[cfg(test)]
+            before_delete: None,
             local_node_id: None,
         }
     }
@@ -150,14 +182,6 @@ impl Reconcile {
         // 索引的筛选查询。
         self.purge_non_media_rows().await;
 
-        // #2264：在 `adopt_orphans` 原地晋升路径前拍下现存 `asset_pair` 路径快照，
-        // 以便本轮结束后识别「伴随 `.MOV` 被外部移出原配对目录/词干」的失效配对并降级回普通静图。
-        let before_pairs = self
-            .db
-            .list_asset_pairs_with_paths()
-            .await
-            .unwrap_or_default();
-
         // IDX-01 / #2149: 先跑孤儿收编与路径原地晋升，再跑缺失路径对账：
         // - 若用户在 Finder 里将照片从目录 X 移到目录 Y，先跑 `adopt_orphans` 会识别出
         //   旧 `rel_path` 已消失且 Y 的 BLAKE3 哈希匹配既有资产，当场 `promote_asset_path`
@@ -180,28 +204,24 @@ impl Reconcile {
             // 对账是收敛手段，不能把 daemon 启动搞挂。
             return report;
         };
+        let mut protected = HashSet::new();
         for (hash, rel_path) in paths {
-            if !self.library_root.join(&rel_path).exists() {
-                if let Ok(MissingAssetOutcome::Removed) =
-                    self.reconcile_missing_asset(&hash, &rel_path).await
-                {
+            match self.reconcile_path(&hash, &rel_path).await {
+                Ok(Some(MissingAssetOutcome::Removed)) => {
                     report.removed += 1;
                     self.total_removed.fetch_add(1, Ordering::Relaxed);
                 }
-            } else if let Ok(candidates) = self.db.list_distinct_source_rel_paths(&hash).await {
-                // 主路径仍在，清理 `asset_source` 里已被用户删除的次要物理副本路径并归并来源到主路径。
-                for cand in candidates {
-                    if cand != rel_path && !self.library_root.join(&cand).exists() {
-                        let _ = self
-                            .db
-                            .prune_dead_source_path(&hash, &cand, &rel_path)
-                            .await;
-                    }
+                Ok(Some(MissingAssetOutcome::ConcurrentChanged)) => {
+                    protected.insert(hash);
                 }
+                Err(e) => {
+                    tracing::warn!("对账失败，本轮保留资产及配对：{e}");
+                    protected.insert(hash);
+                }
+                Ok(_) => {}
             }
         }
-
-        self.reconcile_stale_pairs(&before_pairs).await;
+        self.reconcile_stale_pairs(&protected).await;
 
         if let Some(bus) = &self.events {
             events::emit(bus, events::TIMELINE_INVALIDATED, serde_json::json!({}));
@@ -209,51 +229,64 @@ impl Reconcile {
         report
     }
 
+    async fn reconcile_path(
+        &self,
+        hash: &[u8],
+        rel: &str,
+    ) -> core_index::Result<Option<MissingAssetOutcome>> {
+        if !self.path_present(rel)? {
+            return self.reconcile_missing_asset(hash, rel).await.map(Some);
+        }
+        // 全部探测完成才裁剪，避免后一个来源不确定时已改写前面的来源。
+        let mut dead = Vec::new();
+        for cand in self.db.list_distinct_source_rel_paths(hash).await? {
+            if cand != rel && !self.path_present(&cand)? {
+                dead.push(cand);
+            }
+        }
+        for cand in dead {
+            self.db.prune_dead_source_path(hash, &cand, rel).await?;
+        }
+        Ok(None)
+    }
+
     /// 清理确实损坏/失效的 `asset_pair`（任一端文件缺失、或两端 CID 冲突/拆离且不满足同目录同词干），
     /// 让主静图干净降级为普通静态照片；若双端均在磁盘且 `ContentIdentifier` 仍匹配（含跨目录/改名）
     /// 或双端同目录同词干成对迁徙，则保留配对（#2264）。
-    async fn reconcile_stale_pairs(&self, before_pairs: &[storage::AssetPairWithPaths]) {
+    async fn reconcile_stale_pairs(&self, protected: &HashSet<Vec<u8>>) {
         let Ok(current_pairs) = self.db.list_asset_pairs_with_paths().await else {
             return;
         };
         if current_pairs.is_empty() {
             return;
         }
-        let before_by_id: HashMap<&str, (&str, &str)> = before_pairs
-            .iter()
-            .map(|p| {
-                (
-                    p.pair.pair_id.as_str(),
-                    (p.primary_rel_path.as_str(), p.companion_rel_path.as_str()),
-                )
-            })
-            .collect();
-
         let mut deleted = 0u64;
         for cur in current_pairs {
-            let moved_apart =
-                before_by_id
-                    .get(cur.pair.pair_id.as_str())
-                    .is_some_and(|(old_p, old_c)| {
-                        cur.primary_rel_path != *old_p || cur.companion_rel_path != *old_c
-                    });
+            if protected.contains(&cur.pair.primary_hash)
+                || protected.contains(&cur.pair.companion_hash)
+            {
+                continue;
+            }
             let valid = core_index::is_live_pair_still_valid(
                 &self.library_root,
                 &cur.pair.pair_id,
                 cur.pair.pair_kind,
                 &cur.primary_rel_path,
                 &cur.companion_rel_path,
-                moved_apart,
+                cur.move_token.is_some(),
             )
             .await;
-            if !valid {
-                match self.db.delete_asset_pair(&cur.pair.pair_id).await {
-                    Ok(n) => deleted += n,
+            match valid {
+                Err(e) => {
+                    tracing::warn!("无法核验 Live Photo 配对 {}，保留：{e}", cur.pair.pair_id)
+                }
+                Ok(valid) => match self.db.finish_pair_check(&cur, valid).await {
+                    Ok(removed) => deleted += u64::from(removed),
                     Err(e) => tracing::warn!(
                         "#2264: 清理失效 Live Photo 配对 {} 失败：{e}",
                         cur.pair.pair_id
                     ),
-                }
+                },
             }
         }
         if deleted > 0 {
@@ -304,7 +337,11 @@ impl Reconcile {
         if let Ok(h32) = <[u8; 32]>::try_from(hash) {
             let paths = media_codec::thumb_paths(&self.thumbs_root, &h32);
             for p in paths.all() {
-                let _ = std::fs::remove_file(p);
+                if let Err(e) = std::fs::remove_file(p) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!("删除缩略图失败：{e}");
+                    }
+                }
             }
         }
     }
@@ -333,7 +370,11 @@ impl Reconcile {
         hash: &[u8],
         rel_path: &str,
     ) -> core_index::Result<MissingAssetOutcome> {
-        self.reconcile_missing_asset_with(hash, rel_path, probe_candidate_file)
+        #[cfg(test)]
+        let candidate = self.candidate;
+        #[cfg(not(test))]
+        let candidate = probe_candidate_file;
+        self.reconcile_missing_asset_with(hash, rel_path, candidate)
             .await
     }
 
@@ -388,68 +429,52 @@ impl Reconcile {
                 }
             }
         }
-        match self.db.get_asset(hash).await? {
-            None => return Ok(MissingAssetOutcome::ConcurrentChanged),
-            Some(current) if current.rel_path != rel_path => {
-                return Ok(MissingAssetOutcome::ConcurrentChanged);
-            }
-            Some(_) => {}
-        }
-        if self.library_root.join(rel_path).exists() {
+        if self.path_present(rel_path)? {
             return Ok(MissingAssetOutcome::ConcurrentChanged);
         }
-        self.remove_asset(hash, rel_path).await?;
-        Ok(MissingAssetOutcome::Removed)
+        #[cfg(test)]
+        if let Some(gate) = &self.before_delete {
+            gate.wait().await;
+            gate.wait().await;
+        }
+        self.remove_asset(hash, rel_path).await
     }
 
-    /// WATCH-01: `pub(crate)`——目录监听的局部对账复用同一清理逻辑
-    /// （thumb 路径约定 + 审计口径只此一份，不复制）。
-    ///
-    /// AUDIT-04: an external delete is exactly case matrix §5's
-    /// "Desktop 外部删除" — it must leave a durable `audit_tombstone`
-    /// (asset_ref = the removed hash, discoverer = None because the
-    /// filesystem cannot say who), NOT just a plain audit_operation row.
-    /// Deleting the `asset` row must never delete this tombstone or any
-    /// prior item evidence for the same hash (card decision #3) — the
-    /// `asset_ref` column is intentionally not a foreign key.
-    pub(crate) async fn remove_asset(&self, hash: &[u8], rel_path: &str) -> storage::Result<()> {
+    /// 只有事务提交后才能清缩略图、刷新相册和记录兼容活动。收尾失败不改变删除事实。
+    async fn remove_asset(
+        &self,
+        hash: &[u8],
+        rel_path: &str,
+    ) -> core_index::Result<MissingAssetOutcome> {
+        let storage::ExternalRemoval::Removed { had_pair } = self
+            .db
+            .remove_external_if_current(hash, rel_path, &fresh_id(), now_ms())
+            .await?
+        else {
+            return Ok(MissingAssetOutcome::ConcurrentChanged);
+        };
         self.remove_thumbs(hash);
-        // #2264：先清理并感知受影响的 Live Photo 配对，再删资产行，确保失效配对同步反映到 `.ppf/albums.json`。
-        let deleted_pairs = self.db.delete_pairs_for_hash(hash).await?;
-        // asset 行（索引是派生数据，文件没了行就没意义）。
-        self.db.delete_asset(hash).await?;
-        if deleted_pairs > 0 {
-            let _ = core_index::sync_albums_snapshot(&self.db, &self.library_root).await;
+        if had_pair {
+            if let Err(e) = core_index::sync_albums_snapshot(&self.db, &self.library_root).await {
+                tracing::warn!("外部删除已提交，相册快照更新失败：{e}");
+            }
         }
-        // AUDIT-04: tombstone first — this is the case-matrix "外部删除"
-        // fact, unattributable by design (filesystem cannot say who).
-        self.db
-            .append_tombstone(&storage::TombstoneEntry {
-                tombstone_id: fresh_id(),
-                item_ref: None,
-                asset_ref: hash.to_vec(),
-                evidence_ref: None,
-                reason: "external_delete".into(),
-                discoverer: None,
-                occurred_at: now_ms(),
-                recoverable: false,
-                payload: Some(serde_json::json!({ "relPath": rel_path }).to_string()),
-            })
-            .await?;
-        // 审计：外部删除无法归因（actor=NULL，文件系统不背锅）——保留
-        // AUDIT-01 的 `asset.removed_external` operation 行以兼容既有
-        // activity 消费者；tombstone 是本卡新增的、随资产行删除仍存活
-        // 的权威证据。
-        self.db
+        match self
+            .db
             .append_audit(&AuditEntry::local(
                 now_ms(),
                 None,
                 "asset.removed_external",
                 Some(hash.to_vec()),
-                Some(serde_json::json!({ "relPath": rel_path }).to_string()),
+                Some(serde_json::json!({"relPath":rel_path}).to_string()),
             ))
-            .await?;
-        Ok(())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => tracing::warn!("外部删除已提交，兼容活动写入被忽略"),
+            Err(e) => tracing::warn!("外部删除已提交，兼容活动写入失败：{e}"),
+        }
+        Ok(MissingAssetOutcome::Removed)
     }
 }
 
@@ -468,6 +493,9 @@ fn now_ms() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    mod atomic_tests {
+        include!("reconcile/atomic_tests.rs");
+    }
     use storage::PairKind;
 
     use super::*;
@@ -1123,7 +1151,7 @@ mod tests {
     /// `reconcile_stale_pairs` 清除失效 `asset_pair` 让原静图降级为普通照片、移出的视频独立显现；
     /// 若静图与 `.MOV` 双端成对迁入同一新目录，则必须保留配对关系。
     ///
-    /// 反证：若把 `run_once` 里的 `self.reconcile_stale_pairs(&before_pairs).await;` 注释掉，
+    /// 反证：若把 `run_once` 里的 `self.reconcile_stale_pairs(&protected).await;` 注释掉，
     /// 下方单侧移走 `.MOV` 后的 `get_pair_by_primary(&s1_hash).is_none()` 与独立视频时间线数量断言必红。
     #[tokio::test(flavor = "multi_thread")]
     async fn external_mov_move_away_clears_stale_pair_while_joint_move_keeps_pair() {
