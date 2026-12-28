@@ -158,11 +158,18 @@ async fn viewer_browses_but_backup_is_denied() {
     assert_eq!(err.code(), codes::INVALID_REQUEST);
     assert_eq!(err.reason(), &proto::Reason::UnsupportedMethod);
 
-    // backup.* is cut off at the checkpoint.
+    // 已登记的备份方法对 Viewer 禁用。
     let resp = call(&ctp, dtp.node_id(), "backup.begin").await;
     let err = resp.error.expect("denied");
     assert_eq!(err.code(), codes::NOT_AUTHORIZED);
     assert_eq!(err.reason(), &proto::Reason::RoleForbidden);
+
+    // 未登记的同前缀方法不是角色受限，客户端应收到不支持该方法。
+    for method in ["backup.foo", "flow.foo"] {
+        let resp = call(&ctp, dtp.node_id(), method).await;
+        let err = resp.error.expect("未知方法必须拒绝");
+        assert_eq!(err.reason(), &proto::Reason::UnsupportedMethod, "{method}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
