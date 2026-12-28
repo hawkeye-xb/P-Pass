@@ -92,19 +92,18 @@ async fn mismatched_epoch_lease_or_hash_never_starts_a_native_fetch() {
         .await
         .unwrap();
 
-    // The active protocol addresses a grant by tuple (epoch + lease + seq):
-    // a stale epoch or lease names no grant, and a status poll on it must
-    // neither find one nor start a native fetch. #1050: the old full-request
-    // `flow.fetch` also compared content_hash/provider; no active method
-    // takes those any more, so that third variant is gone with it.
-    for invalid in [
-        request("epoch-stale", "lease-current", hash, provider.clone()),
-        request("epoch-current", "lease-stale", hash, provider),
+    // Unknown epoch vs superseded lease: neither status starts a fetch.
+    for (epoch, lease, expected) in [
+        ("epoch-stale", "lease-current", "not_found"),
+        ("epoch-current", "lease-stale", "cancelled"),
     ] {
-        assert!(matches!(
-            common::await_receipt(&delivery, provider_transport.node_id(), &invalid).await,
-            Err(DeliveryError::GrantNotFound)
-        ));
+        let status = delivery
+            .status(provider_transport.node_id(), &tuple_ref(epoch, lease, 7))
+            .await
+            .unwrap();
+        assert_eq!(status.state, expected);
+        assert!(!status.task_running);
+        assert!(status.failure_reason.is_none());
     }
     assert_eq!(receiver_blobs.local_bytes(hash).await.unwrap(), 0);
     assert!(db
@@ -2156,7 +2155,8 @@ async fn suspend_on_one_device_does_not_touch_another_devices_grant_for_the_same
         "device B's independent grant for the same content hash must be unaffected by device A's suspend"
     );
 
-    // Both fetches must still be able to complete independently.
+    // Only an explicit re-offer resumes the suspended device.
+    delivery.offer(device_a, &offer_a).await.unwrap();
     common::await_receipt(&delivery, device_a, &offer_a)
         .await
         .unwrap();
@@ -2220,8 +2220,6 @@ async fn suspend_interrupts_an_in_progress_fetch_and_keeps_the_grant_active() {
         let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
         delivery.offer(provider_node, &offer).await.unwrap();
 
-        // Never poll the delivery here: a status poll would respawn the very
-        // task this test is about to interrupt (NET-15).
         if !common::wait_mid_flight(&db, provider_node, &offer, &receiver_store, KILL_THRESHOLD)
             .await
         {
@@ -2252,15 +2250,7 @@ async fn suspend_interrupts_an_in_progress_fetch_and_keeps_the_grant_active() {
             "suspend must not return before the interrupted fetch task has ended"
         );
 
-        // The grant must still be active — suspend never touches durable
-        // state — so status must NOT report cancelled/not_found. NET-15
-        // changed what a status poll MEANS on an Active grant with no
-        // running task: the poll itself respawns the delivery — a caller
-        // polling this exact tuple is waiting on it, which is the same
-        // resume fact a later `flow.offer` carries (grants are per-peer, so
-        // one peer's pause can never be disturbed by another peer's poll).
-        // The interrupt itself is asserted above via the fetch outcome and
-        // the 2s bound; the registry is no longer a read-only observable.
+        // Only a fresh offer may resume a suspended grant.
         let status = delivery
             .status(
                 provider_node,
@@ -2273,8 +2263,8 @@ async fn suspend_interrupts_an_in_progress_fetch_and_keeps_the_grant_active() {
             "suspend must leave the grant active, unlike cancel"
         );
         assert!(
-            status.task_running,
-            "NET-15: a status poll on the Active-but-interrupted grant respawns the delivery"
+            !status.task_running,
+            "a status poll must not restart the interrupted delivery"
         );
 
         suspended_mid_flight = true;
@@ -2338,8 +2328,6 @@ async fn suspend_then_resume_completes_from_the_retained_partial() {
         let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
         delivery.offer(provider_node, &offer).await.unwrap();
 
-        // Never poll the delivery here: a status poll would respawn the very
-        // task this test is about to interrupt (NET-15).
         if !common::wait_mid_flight(&db, provider_node, &offer, &receiver_store, KILL_THRESHOLD)
             .await
         {
@@ -2395,17 +2383,9 @@ async fn suspend_then_resume_completes_from_the_retained_partial() {
     );
 }
 
-/// NET-15: a daemon restart must not orphan an Active delivery. A brand-new
-/// `FlowDelivery` over the same durable db + retained blob store models the
-/// process restart: the in-memory task registry is empty while the grant row
-/// still says Active. The phone's only post-restart signal is its `flow.status`
-/// poll — that poll must respawn the background fetch itself (no fresh offer)
-/// and the respawned transfer must resume from the retained partial, not
-/// restart from zero bytes. `suspend` here is only the in-process stand-in
-/// for process death: it interrupts the task and, exactly like a restart,
-/// leaves the durable grant Active with nothing running.
+/// 重启后只允许新 offer 恢复旧分片，查询本身不得重启拉取。
 #[tokio::test(flavor = "multi_thread")]
-async fn status_respawns_the_delivery_task_lost_to_a_daemon_restart() {
+async fn flow_2479_restart_requires_fresh_offer_to_resume_retained_partial() {
     const PAYLOAD: usize = 24 * 1024 * 1024;
     let mut payload = Vec::with_capacity(PAYLOAD);
     let mut s: u64 = 0x5EAF_00D1_2345_6789;
@@ -2452,8 +2432,6 @@ async fn status_respawns_the_delivery_task_lost_to_a_daemon_restart() {
         let delivery = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
         delivery.offer(provider_node, &offer).await.unwrap();
 
-        // Never poll the delivery here: a status poll would respawn the very
-        // task this test is about to interrupt (NET-15).
         if !common::wait_mid_flight(&db, provider_node, &offer, &receiver_store, KILL_THRESHOLD)
             .await
         {
@@ -2491,42 +2469,37 @@ async fn status_respawns_the_delivery_task_lost_to_a_daemon_restart() {
 
         // The restarted daemon: fresh handle, same db + same retained store.
         let restarted = FlowDelivery::new(db.clone(), receiver_blobs.clone(), root.path());
-        let reply = restarted
-            .status(
-                provider_node,
-                &tuple_ref("epoch-current", "lease-current", 7),
-            )
-            .await
-            .unwrap();
+        restarted.converge_on_boot().await.unwrap();
+        let previous = tuple_ref("epoch-current", "lease-current", 7);
+        let failed = restarted.status(provider_node, &previous).await.unwrap();
+        assert_eq!(failed.state, "cancelled");
+        assert!(!failed.task_running);
+        assert_eq!(failed.retry_after_ms, Some(2000));
         assert_eq!(
-            reply.state, "active",
-            "the grant must still be Active after restart"
+            restarted.offer(provider_node, &offer).await.unwrap(),
+            failed
         );
-        assert!(
-            reply.task_running,
-            "NET-15: status() must respawn the delivery task lost to the restart \
-             (grant Active, no task running)"
+        let mut retry = offer.clone();
+        retry.lease_token = "lease-retry".into();
+        restarted.offer(provider_node, &retry).await.unwrap();
+        assert_eq!(
+            restarted.status(provider_node, &previous).await.unwrap(),
+            failed
         );
-
-        // No fresh offer happens — the waiting phone only polls status. The
-        // delivery must converge to completed on the respawned task alone.
         let started = std::time::Instant::now();
         let receipt = loop {
             let reply = restarted
-                .status(
-                    provider_node,
-                    &tuple_ref("epoch-current", "lease-current", 7),
-                )
+                .status(provider_node, &tuple_ref("epoch-current", "lease-retry", 7))
                 .await
                 .unwrap();
             match reply.state.as_str() {
                 "completed" => break reply.receipt.expect("completed carries a receipt"),
                 "active" => {}
-                other => panic!("unexpected state while waiting for respawned delivery: {other}"),
+                other => panic!("unexpected state while waiting for reoffered delivery: {other}"),
             }
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(60),
-                "respawned delivery did not converge to completed within 60s"
+                "reoffered delivery did not converge to completed within 60s"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
@@ -2534,7 +2507,7 @@ async fn status_respawns_the_delivery_task_lost_to_a_daemon_restart() {
         assert_eq!(
             receiver_blobs.local_bytes(hash).await.unwrap(),
             PAYLOAD as u64,
-            "respawned transfer must end with the full byte count, not the partial"
+            "reoffered transfer must end with the full byte count, not the partial"
         );
 
         recovered = true;
@@ -3092,8 +3065,7 @@ async fn complete_flow_grant_before_cancel_converges_to_completed() {
 /// request and then waited forever, while the phone kept polling `active`.
 /// With no payload byte inside the stall limit the fetch must fail, push
 /// `flow.failed` with `fetch_failed` (a path failure on the phone, which then
-/// serves and offers again), and stop running, so the next offer / status
-/// poll starts a fresh attempt.
+/// serves and offers again), and stop running until a new lease is offered.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_that_receives_no_bytes_fails_within_the_stall_limit_and_pushes_flow_failed() {
     use transport::Transport;
@@ -3159,9 +3131,13 @@ async fn a_fetch_that_receives_no_bytes_fails_within_the_stall_limit_and_pushes_
         Some("lease-current")
     );
 
-    // The grant stays active (a path failure is resumable), and the stalled
-    // task is gone: the next offer starts a fresh fetch task.
-    let again = delivery.offer(provider_node, &offer).await.unwrap();
+    let failed = delivery.offer(provider_node, &offer).await.unwrap();
+    assert_eq!(failed.state, "cancelled");
+    assert_eq!(failed.failure_reason, Some(proto::Reason::FetchFailed));
+    assert!(!failed.task_running);
+    let mut retry = offer;
+    retry.lease_token = "lease-retry".into();
+    let again = delivery.offer(provider_node, &retry).await.unwrap();
     assert_eq!(again.state, "active");
     assert!(
         again.task_running,
@@ -3577,7 +3553,7 @@ async fn flow_offer_companion_live_photo_pairs_fresh_and_dedup_hit_without_dupli
 
 /// #2264：daemon 重启恢复回归测试（`COMPANION_DIFFERENT_STEM.MOV`）。
 /// 持久化 active `FlowGrant`（含 `pair_role` / `pair_kind` / `pair_primary_hash`）后重启 `FlowDelivery`，
-/// 通过 `status()` 走 `resume_request(&grant)` 拉取并入库，验证不依赖文件名词干也能恢复 `asset_pair`。
+/// 通过新租约重提拉取并入库，验证不依赖文件名词干也能恢复 `asset_pair`。
 #[tokio::test(flavor = "multi_thread")]
 async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_daemon_restart() {
     let root = tempfile::tempdir().unwrap();
@@ -3681,7 +3657,7 @@ async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_da
     drop(delivery_1);
 
     // 第二阶段（模拟 daemon 重启后的全新 FlowDelivery 实例，内存无任何原始 offer）：
-    // 手机轮询 status() 触发 resume_request(&grant) 重建拉取并入库，必须恢复配对关系。
+    // 启动收敛保留配对字段，手机以新租约重提。
     let receiver_transport_2 =
         IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
             .await
@@ -3692,12 +3668,44 @@ async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_da
             .unwrap(),
     );
     let restarted_delivery = FlowDelivery::new(db.clone(), receiver_blobs_2, root.path());
+    restarted_delivery.converge_on_boot().await.unwrap();
+    let prior = db
+        .flow_grant(
+            &provider_transport.node_id().0,
+            "epoch-2264-restart",
+            companion_seq,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(prior.state, storage::FlowGrantState::Failed);
+    let mut retry = request(
+        "epoch-2264-restart",
+        "companion-retry",
+        hash_mov,
+        prior.provider,
+    );
+    retry.queue_sequence = companion_seq as u64;
+    retry.file_name = prior.file_name;
+    retry.media_type = prior.media_type;
+    retry.pair_group_id = prior.pair_group_id;
+    retry.pair_role = prior.pair_role;
+    retry.pair_kind = prior.pair_kind;
+    retry.pair_primary_hash = prior.pair_primary_hash;
+    restarted_delivery
+        .offer(provider_transport.node_id(), &retry)
+        .await
+        .unwrap();
     let restart_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let reply = restarted_delivery
             .status(
                 provider_transport.node_id(),
-                &tuple_ref("epoch-2264-restart", "companion-99", companion_seq as u64),
+                &tuple_ref(
+                    "epoch-2264-restart",
+                    "companion-retry",
+                    companion_seq as u64,
+                ),
             )
             .await
             .unwrap();
@@ -3711,11 +3719,9 @@ async fn companion_flow_grant_persists_pair_fields_and_recovers_pairing_after_da
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    let restored_pair = db
-        .get_pair_by_primary(&hash_still)
-        .await
-        .unwrap()
-        .expect("daemon restart via resume_request(&grant) must restore asset_pair even with different filename stem");
+    let restored_pair = db.get_pair_by_primary(&hash_still).await.unwrap().expect(
+        "re-offer after daemon restart must restore asset_pair even with different filename stem",
+    );
     assert_eq!(restored_pair.companion_hash, hash_mov);
     assert_eq!(restored_pair.pair_kind, storage::PairKind::LivePhoto);
     assert_eq!(restored_pair.pair_id, "group-restart-99");
@@ -3783,7 +3789,7 @@ async fn wait_for_flow_event(
 /// TC-CORE-038：0 字节 / 等长改写 / 同名目录占位下：
 /// - 无票据 `status` 遇已证坏件 completed 元组必须返 `"cancelled"`（严禁返 `"not_found"` 或假 `"completed"`）；
 /// - 保留 SQLite 历史 completed 行与原 `receipt_id`，零网络拉取；
-/// - 未知元组与异 `lease_token` 继续返 `"not_found"`；
+/// - 未知元组返 `"not_found"`，异 `lease_token` 返 `"cancelled"`；
 /// - 携带有效 `provider` 的新 `offer` 通过 CAS 重开、真实拉取、不破坏原占位并签发新回执。
 #[tokio::test(flavor = "multi_thread")]
 async fn tc_core_038_corrupt_completed_status_returns_cancelled_and_reoffer_recovers() {
@@ -3890,14 +3896,14 @@ async fn tc_core_038_corrupt_completed_status_returns_cancelled_and_reoffer_reco
         assert_eq!(stored_before.state, storage::FlowGrantState::Completed);
         assert_eq!(stored_before.receipt_id.as_deref(), Some(old_rcpt.as_str()));
 
-        // 真未知元组与异 lease 仍返回 not_found。
+        // 异 lease 已被取代；只有真未知元组返回 not_found。
         assert_eq!(
             delivery
                 .status(provider_node, &tuple_ref("epoch-2480", "wrong-lease", seq))
                 .await
                 .unwrap()
                 .state,
-            "not_found"
+            "cancelled"
         );
         assert_eq!(
             delivery
@@ -4365,7 +4371,8 @@ async fn tc_core_038_restart_distinguishes_durable_active_from_corrupt_completed
         .with_trusted_root(trusted_root)
         .with_events(event_bus);
 
-    // 1) durable active：status 自动续拉并收敛到 completed。
+    // 1) durable active：启动收敛后仅由新 offer 续拉。
+    restarted.converge_on_boot().await.unwrap();
     let r_active = restarted
         .status(
             provider_node,
@@ -4373,8 +4380,17 @@ async fn tc_core_038_restart_distinguishes_durable_active_from_corrupt_completed
         )
         .await
         .unwrap();
-    assert_eq!(r_active.state, "active");
-    assert!(r_active.task_running);
+    assert_eq!(r_active.state, "cancelled");
+    assert_eq!(r_active.failure_reason, Some(proto::Reason::FetchFailed));
+    assert!(!r_active.task_running);
+    let mut retry = request(
+        "epoch-restart-sep",
+        "lease-retry-101",
+        h_active,
+        provider_transport.local_addr().to_string(),
+    );
+    retry.queue_sequence = 101;
+    restarted.offer(provider_node, &retry).await.unwrap();
     let ev = wait_for_flow_event(&mut event_rx, events::FLOW_DELIVERED, 101).await;
     assert_eq!(
         ev["data"]["receipt"]["content_hash"].as_str(),

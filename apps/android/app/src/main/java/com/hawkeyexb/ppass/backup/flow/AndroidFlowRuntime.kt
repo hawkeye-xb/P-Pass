@@ -332,7 +332,9 @@ private fun buildRuntime(app: Context, daemonNodeId: String, pairingId: String, 
         captureAtMs = captureTimeReader::read,
     )
     val sourceAlbumResolver = SourceAlbumResolver.forAndroid(app, folderRegistry)
+    val control = FlowControlStore(app.filesDir)
     val delivery = NativeFlowDeliveryPort(
+        attempts = FlowAttempts(control) { androidBootInstant(app)?.bootCount },
         bridge = bridge,
         serve = { lease, _, reservationId -> importer.serve(lease, reservationId) },
         resolveSourceAlbum = sourceAlbumResolver::resolve,
@@ -377,7 +379,6 @@ private fun buildRuntime(app: Context, daemonNodeId: String, pairingId: String, 
     val scopeTimeOf = { mediaId: Long, storedSec: Long ->
         compositeMedia.lookup(mediaId)?.snapshot?.dateAddedSec ?: storedSec
     }
-    val control = FlowControlStore(app.filesDir)
     // 切换绑定线路后需重置两端点套接字以使用新网络绑定。
     val route = UnmeteredNetworkRoute(
         app,

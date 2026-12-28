@@ -25,6 +25,8 @@ internal data class FlowControlState(
     val retryLadderSpent: Boolean = false,
     /** 连续开启却未处理完任何一张的轮次计数。 */
     val resumeStrikes: Int = 0,
+    /** 只有权威失败后才生成；完成、主动丢弃或更换配对后清理。 */
+    val attempts: Map<Long, FlowAttempt> = emptyMap(),
 )
 
 private fun instantOf(boot: Int, elapsedMs: Long): BootInstant? =
@@ -64,6 +66,10 @@ class FlowControlStore(private val dir: File, private val clock: () -> Long = Sy
             }
         }
     }
+
+    internal fun attempts(): Map<Long, FlowAttempt> = load().attempts
+
+    internal fun saveAttempts(attempts: Map<Long, FlowAttempt>) = update { it.copy(attempts = attempts) }
 
     override fun paused(): Boolean = load().paused
 

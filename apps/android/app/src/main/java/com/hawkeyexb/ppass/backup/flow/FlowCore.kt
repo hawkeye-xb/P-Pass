@@ -172,7 +172,7 @@ data class DeliveryRequest(
 sealed interface DeliveryOutcome {
     data class Confirmed(val receipt: CompletionReceipt) : DeliveryOutcome
     data object SourceMissing : DeliveryOutcome
-    data class ItemFailure(val reason: String) : DeliveryOutcome
+    data class ItemFailure(val reason: String, val permanent: Boolean = false) : DeliveryOutcome
     data class PathFailure(val reason: String) : DeliveryOutcome
     data class PeerFailure(val kind: PeerFailureKind, val code: String) : DeliveryOutcome
     data object PairingLost : DeliveryOutcome

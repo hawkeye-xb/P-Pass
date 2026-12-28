@@ -437,6 +437,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
     }
 
     private let importer: any CompanionBlobImporting
+    private let retries: FlowRetryLeases
     private let blobProvider: any BlobProvider
     private let desktop: any FlowDesktop
     private let currentPairingId: @Sendable () -> String?
@@ -457,6 +458,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
 
     init(
         importer: any CompanionBlobImporting,
+        retries: FlowRetryLeases = FlowRetryLeases(),
         blobProvider: any BlobProvider,
         desktop: any FlowDesktop,
         currentPairingId: @escaping @Sendable () -> String?,
@@ -472,6 +474,7 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         onAwaitingPendingSuspend: (@Sendable () -> Void)? = nil
     ) {
         self.importer = importer
+        self.retries = retries
         self.blobProvider = blobProvider
         self.desktop = desktop
         self.currentPairingId = currentPairingId
@@ -570,7 +573,9 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         }
 
         let seq = Self.queueSequence(for: order.id)
-        let leaseToken = Self.leaseToken(for: order.id)
+        let attempt = retries.current(pairingId: pairingId, sequence: UInt64(seq), original: Self.leaseToken(for: order.id))
+        if attempt.delayMs > 0 { return .networkUnavailable }
+        let leaseToken = attempt.token
         let tupleKey = FlowTupleKey(queueSequence: UInt64(seq), pairingId: pairingId, leaseToken: leaseToken)
 
         // 若同一 tuple 前一次取消的远端 suspendFetch 仍在途，必须等待其结束再重发 offer，
@@ -745,7 +750,11 @@ final class FlowCompanionClipUploader: CompanionClipUploading, @unchecked Sendab
         case let .completed(receipt):
             _ = try relayFlowCompletion(receipt, fetch)
             blobProvider.releaseRetention(served)
+            retries.clear(pairingId: fetch.pairingId, sequence: fetch.queueSequence, token: fetch.leaseToken)
             return .uploaded
+        case let .failed(reason, delay):
+            retries.failed(fetch, retryAfterMs: delay)
+            throw DesktopRejected(reason: reason, method: "companion flow")
         case .cancelled:
             blobProvider.pause(served)
             return .networkUnavailable

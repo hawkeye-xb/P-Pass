@@ -37,6 +37,13 @@ class C413DeliveryPortTest {
     private inner class Harness(val test: TestScope) {
         val nativeEvents = mutableListOf<String>()
         private var nextGen = 0L
+        var imported = true
+        val cancels = mutableListOf<FlowTupleRef>()
+        private val source = ByteArray(4_321) { it.toByte() }
+        fun readMissingRange(ticket: String, offset: Int): ByteArray {
+            check(ticket == "ticket" && imported && nativeEvents.isEmpty()) { "NotImported" }
+            return source.copyOfRange(offset, source.size)
+        }
         val native = object : NativeIrohBlobsProvider {
             override fun serveLeased(hash: String, importId: Long, expectedEpoch: Long, reservationId: Long): NativeServedLease =
                 NativeServedLease("ticket", ++nextGen)
@@ -48,16 +55,20 @@ class C413DeliveryPortTest {
                 nativeEvents += "release"
                 return true
             }
+            override fun releaseImport(hash: String, importId: Long): Boolean {
+                imported = false
+                return true
+            }
             override fun revoke() {
                 nativeEvents += "revoke"
             }
             override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus = localStatus()
         }
         var localStatus: () -> TransferStatus = { TransferStatus.InProgress(connected = true, idleForMs = 0, bytesSent = 1, byteIdleForMs = 0) }
-        var statusImpl: suspend (FlowTupleRef) -> FlowStatusReply = { FlowStatusReply(state = "active") }
+        var statusImpl: suspend (FlowTupleRef) -> FlowStatusReply = { FlowStatusReply(state = "active", taskRunning = true) }
         val statusCalls = mutableListOf<Long>()
         var subscribeImpl: (suspend (Int, () -> Unit) -> Unit)? = null
-        var offerReply: (FlowFetchRequest) -> FlowStatusReply = { FlowStatusReply(state = "active") }
+        var offerReply: (FlowFetchRequest) -> FlowStatusReply = { FlowStatusReply(state = "active", taskRunning = true) }
         var offerFailure: Throwable? = null
         val offers = mutableListOf<FlowFetchRequest>()
         val suspends = mutableListOf<FlowTupleRef>()
@@ -94,7 +105,7 @@ class C413DeliveryPortTest {
                     awaitCancellation()
                 }
             },
-            cancelTuple = { _, _ -> },
+            cancelTuple = { _, tuple -> cancels += tuple },
             clock = { test.testScheduler.currentTime },
             sideEffects = CoroutineScope(test.coroutineContext + Job()),
             subscriptionRetryDelaysMs = longArrayOf(1_000),
@@ -110,6 +121,7 @@ class C413DeliveryPortTest {
         fun receipt(orderId: Long) = FlowCompletionReceipt(orderId, "r$orderId", "e1", leaseTokenFor(orderId), hash)
 
         fun pushDelivered(orderId: Long) {
+            statusImpl = { FlowStatusReply("completed", receipt(orderId)) }
             push!!(
                 "flow.delivered",
                 buildJsonObject {
@@ -280,20 +292,135 @@ class C413DeliveryPortTest {
         assertNull(waitReasonOf(DesktopHealth(full, libraryWritable = true)))
     }
 
-    // 真机（S9210）：传大视频时桌面后台服务被停。本地 Aborted（非源文件问题）→ 立即短超时问一次桌面；
-    // 问不到就判路径失败（引擎：保持传输中、退出循环、释放 FGS、WAITING(DESKTOP_UNREACHABLE)、挂探测），
-    // 不再沿着 1→8 秒退避一直等回执。
-    // 反证：去掉 suspect 分支 → 走旧的 CheckStatusNow 退避，3.1 秒时还没结果，红。
     @Test
-    fun `a local abort with a silent desktop is a path failure within the short timeout`() = runTest {
+    fun `review2479 legacy repeated failure hints coalesce and cannot stop the lease`() = runTest {
+        val h = Harness(this)
+        fun failed() = h.push!!("flow.failed", buildJsonObject {
+            put("queue_sequence", JsonPrimitive(1))
+            put("pairing_id", JsonPrimitive("e1"))
+            put("lease_token", JsonPrimitive(leaseTokenFor(1)))
+            put("reason", JsonPrimitive("storage_full"))
+        })
+        h.statusImpl = {
+            if (h.statusCalls.size < 9) repeat(3) { failed() }
+            FlowStatusReply("active", taskRunning = true)
+        }
+        val job = async { h.port.deliver(h.request(1)) {} }
+        runCurrent()
+        failed()
+        advanceTimeBy(20_000)
+        assertEquals(listOf(500L, 1_500L, 3_500L, 6_500L, 11_500L, 19_500L), h.statusCalls)
+        assertTrue(!job.isCompleted && h.nativeEvents.isEmpty())
+        h.pushDelivered(1)
+        advanceTimeBy(1_000)
+        assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+    }
+
+    @Test
+    fun `review2479 bytes resuming during first or final failed status cancel path failure`() = runTest {
+        for (resumeAt in listOf(1, 5)) {
+            val h = Harness(this)
+            var resumed = false
+            h.localStatus = { TransferStatus.InProgress(true, 0, if (resumed) testScheduler.currentTime else 0L) }
+            h.statusImpl = {
+                if (h.statusCalls.size == resumeAt) resumed = true
+                error("control unavailable")
+            }
+            val job = async { h.port.deliver(h.request(1)) {} }
+            advanceTimeBy(45_000)
+            assertTrue(!job.isCompleted && h.nativeEvents.isEmpty())
+            assertEquals(resumeAt, h.statusCalls.size)
+            h.pushDelivered(1)
+            advanceTimeBy(1_000)
+            assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+        }
+    }
+
+    @Test
+    fun `review2479 source loss before offer or reoffer or status beats failure without rotating token`() = runTest {
+        for (stage in listOf("offer", "status", "reoffer", "invalid", "rejected")) {
+            val h = Harness(this)
+            val failed = FlowStatusReply("cancelled", failureReason = "fetch_failed", failureClass = "transient")
+            h.localStatus = { TransferStatus.Aborted(hash) }
+            fun missing(): FlowStatusReply {
+                h.localStatus = { TransferStatus.Aborted(hash, SourceFault.CHANGED) }
+                return when (stage) {
+                    "invalid" -> FlowStatusReply("completed", h.receipt(1).copy(contentHash = "wrong"))
+                    "rejected" -> throw DesktopRejectedException("storage_full", "flow.offer")
+                    else -> failed
+                }
+            }
+            h.offerReply = {
+                if (stage in listOf("offer", "invalid", "rejected") || h.offers.size > 1) missing()
+                else FlowStatusReply("active", taskRunning = true)
+            }
+            h.statusImpl = { if (stage == "reoffer") FlowStatusReply("active") else missing() }
+            assertEquals(stage, DeliveryOutcome.SourceMissing, h.port.deliver(h.request(1)) {})
+            h.port.discardPartial(1, PairingId("e1"))
+            assertEquals(stage, leaseTokenFor(1), h.cancels.single().leaseToken)
+        }
+    }
+
+    @Test
+    fun `review2479 valid receipt wins and source disappearing after local completion cannot stop commit`() = runTest {
+        for (completed in listOf(false, true)) {
+            val h = Harness(this)
+            h.localStatus = { if (completed) TransferStatus.Completed(hash) else TransferStatus.Aborted(hash) }
+            h.statusImpl = {
+                h.localStatus = { TransferStatus.InProgress(true, 0, source = SourceFault.MISSING) }
+                if (completed && h.statusCalls.size < 3) FlowStatusReply("active", taskRunning = true)
+                else FlowStatusReply("completed", h.receipt(1))
+            }
+            assertTrue(h.port.deliver(h.request(1)) {} is DeliveryOutcome.Confirmed)
+            assertEquals(listOf("release"), h.nativeEvents)
+        }
+    }
+
+    @Test
+    fun `review2479 rebuilding runtime in same process retains unknown boot backoff`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("flow-runtime").toFile()
+        try {
+            val attempts = FlowAttempts(FlowControlStore(dir))
+            attempts.failed(FlowTupleRef(1, "e1", leaseTokenFor(1)), 8_000)
+            val runtime = FlowAttempts(FlowControlStore(dir))
+            assertEquals(attempts.current("e1", 1), runtime.ready("e1", 1) { 5_000L })
+            assertEquals(3_000L, testScheduler.currentTime)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `review2479 unknown boot keeps in memory delay but never restores old clock deadline`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("flow-boot").toFile()
+        try {
+            val attempts = FlowAttempts(FlowControlStore(dir))
+            attempts.failed(FlowTupleRef(1, "e1", leaseTokenFor(1)), 8_000)
+            val token = attempts.current("e1", 1)
+            assertTrue(token != leaseTokenFor(1))
+            assertEquals(token, FlowAttempts(FlowControlStore(dir), process = "restarted").ready("e1", 1) { 0L })
+            assertEquals(0L, testScheduler.currentTime)
+            assertEquals(token, attempts.ready("e1", 1) { 0L })
+            assertEquals(8_000L, testScheduler.currentTime)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a local abort only becomes a path failure after consecutive status failures`() = runTest {
         val h = Harness(this)
         h.localStatus = { TransferStatus.Aborted(hash) }
-        h.statusImpl = { kotlinx.coroutines.awaitCancellation() }
+        h.statusImpl = { error("RPC failed") }
         val job = async { h.port.deliver(h.request(1)) {} }
-        advanceTimeBy(STALL_STATUS_TIMEOUT_MS + 100)
+        advanceTimeBy(3_100)
         runCurrent()
-        assertTrue("resolved within the short timeout", job.isCompleted)
-        assertEquals(DeliveryOutcome.PathFailure("desktop_unreachable:local_aborted"), job.await())
+        assertTrue(!job.isCompleted && h.nativeEvents.isEmpty())
+        advanceTimeBy(15_000)
+        runCurrent()
+        assertTrue(job.isCompleted)
+        assertEquals(5, h.statusCalls.size)
+        assertEquals(DeliveryOutcome.PathFailure("desktop_unreachable:status"), job.await())
         assertTrue(h.nativeEvents.contains("stop_lease:1"))
         assertTrue("pause 不得调用 revoke", !h.nativeEvents.contains("revoke"))
     }
@@ -316,30 +443,178 @@ class C413DeliveryPortTest {
         job.cancel()
     }
 
-    // 推送订阅断了、一次重建也没连上 → 同样立即短超时问一次桌面，问不到判路径失败。
-    // 反证：keepSubscribed 不置 subscriptionLost → 连着的本地信号下循环只等推送，10 秒时还没结果，红。
     @Test
-    fun `a lost push subscription whose rebuild fails triggers the same check`() = runTest {
+    fun `TC2479 lost subscription cannot stop moving bytes during a four second status call`() = runTest {
         val h = Harness(this)
-        h.subscribeImpl = { n, onConnected ->
-            if (n == 0) {
-                onConnected()
-                kotlinx.coroutines.delay(2_000)
-                error("stream reset")
-            } else {
-                error("connect failed")
-            }
+        h.subscribeImpl = { n, connected ->
+            if (n == 0) connected() else error("offline")
         }
-        h.statusImpl = { kotlinx.coroutines.awaitCancellation() }
-        val job = async { h.port.deliver(h.request(1)) {} }
-        advanceTimeBy(10_000)
-        runCurrent()
-        assertTrue(job.isCompleted)
-        assertEquals(DeliveryOutcome.PathFailure("desktop_unreachable:subscription_lost"), job.await())
+        h.localStatus = {
+            if (testScheduler.currentTime < 10_000) TransferStatus.InProgress(true, 0, testScheduler.currentTime + 1)
+            else TransferStatus.Completed(hash)
+        }
+        h.statusImpl = {
+            kotlinx.coroutines.delay(4_000)
+            FlowStatusReply("completed", h.receipt(1))
+        }
+        assertTrue(h.port.deliver(h.request(1)) {} is DeliveryOutcome.Confirmed)
+        assertEquals(listOf(10_000L), h.statusCalls)
+        assertTrue(h.subscribeCalls > 3)
+        assertEquals(listOf("release"), h.nativeEvents)
     }
 
-    // 常量对账：CRITICALLY_LOW_BYTES 与 daemon 的 SPACE_RESERVE_BYTES 同值，
-    // 改一边另一边必须跟上（FlowContract.kt 上的注释互相指认）。
+    @Test
+    fun `TC2479 old and new cancelled fixtures terminate on both offer and status`() = runTest {
+        val plain = """{"state":"cancelled","task_running":false}"""
+        val permanent = """{"state":"cancelled","task_running":false,"failure_reason":"storage_full","failure_class":"permanent"}"""
+        for (wire in listOf(plain, permanent)) {
+            val old = ProtoJson.decodeFromString(LegacyReply.serializer(), wire)
+            assertEquals("cancelled", old.state)
+            assertNull(old.receipt)
+            assertTrue(!old.taskRunning)
+            val reply = ProtoJson.decodeFromString(FlowStatusReply.serializer(), wire)
+            for (offer in listOf(true, false)) {
+                val h = Harness(this)
+                h.localStatus = { TransferStatus.Completed(hash) }
+                if (offer) h.offerReply = { reply } else h.statusImpl = { reply }
+                val outcome = h.port.deliver(h.request(1)) {}
+                if (wire == plain) assertTrue(outcome is DeliveryOutcome.PathFailure)
+                else assertEquals(DeliveryOutcome.PeerFailure(PeerFailureKind.STORAGE_FULL, "storage_full"), outcome)
+                assertEquals(1, h.offers.size)
+                assertEquals(if (offer) 0 else 1, h.statusCalls.size)
+            }
+        }
+    }
+
+    @Test
+    fun `TC2479 transient wire fixture gates actual reoffer and rotates only the failed attempt`() = runTest {
+        val wire = """{"state":"cancelled","task_running":false,"failure_reason":"fetch_failed","failure_class":"transient","retry_after_ms":2000}"""
+        assertEquals("cancelled", ProtoJson.decodeFromString(LegacyReply.serializer(), wire).state)
+        val reply = ProtoJson.decodeFromString(FlowStatusReply.serializer(), wire)
+        for (offer in listOf(true, false)) {
+            val h = Harness(this)
+            h.localStatus = { TransferStatus.Completed(hash) }
+            if (offer) h.offerReply = { reply } else h.statusImpl = { reply }
+            assertEquals(DeliveryOutcome.PathFailure("fetch_failed"), h.port.deliver(h.request(1)) {})
+            h.offerReply = { FlowStatusReply("completed", h.receipt(1).copy(leaseToken = it.leaseToken)) }
+            val retry = async { h.port.deliver(h.request(1)) {} }
+            advanceTimeBy(1_999)
+            assertEquals(1, h.offers.size)
+            advanceTimeBy(1)
+            runCurrent()
+            assertTrue(retry.isCompleted && retry.await() is DeliveryOutcome.Confirmed)
+            assertEquals(2, h.offers.map { it.leaseToken }.distinct().size)
+        }
+    }
+
+    @Test
+    fun `TC2479 old active without running task reoffers with backoff on the live lease`() = runTest {
+        val h = Harness(this)
+        h.statusImpl = { FlowStatusReply("active", taskRunning = false) }
+        h.offerReply = { if (h.offers.size == 1) FlowStatusReply("active", taskRunning = false) else FlowStatusReply("completed", h.receipt(1)) }
+        val job = async { h.port.deliver(h.request(1)) {} }
+        advanceTimeBy(999)
+        assertEquals(1, h.offers.size)
+        advanceTimeBy(5_000)
+        assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+        assertEquals(2, h.offers.size)
+        assertEquals(h.offers.first(), h.offers.last())
+        assertEquals(listOf("release"), h.nativeEvents)
+    }
+
+    @Test
+    fun `TC2479 permanent failure permits a fresh user retry and suspend and discard follow its token`() = runTest {
+        val h = Harness(this)
+        h.offerReply = { ProtoJson.decodeFromString(FlowStatusReply.serializer(),
+            """{"state":"cancelled","failure_reason":"bad_request","failure_class":"permanent"}""") }
+        val outcome = h.port.deliver(h.request(1)) {}
+        assertTrue(outcome is DeliveryOutcome.ItemFailure && outcome.permanent)
+        h.offerReply = { FlowStatusReply("active", taskRunning = true) }
+        val job = async { h.port.deliver(h.request(1)) {} }
+        runCurrent()
+        val token = h.offers.last().leaseToken
+        assertTrue(token != leaseTokenFor(1))
+        job.cancel()
+        runCurrent()
+        assertEquals(token, h.suspends.single().leaseToken)
+        h.port.discardPartial(1, PairingId("e1"))
+        assertEquals(token, h.cancels.single().leaseToken)
+    }
+
+    @Test
+    fun `TC2479 process restart preserves rotated lease and remaining delay`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("flow-reconciliation").toFile()
+        try {
+            val tuple = FlowTupleRef(1, "e1", leaseTokenFor(1))
+            val attempts = FlowAttempts(FlowControlStore(dir)) { 7 }
+            attempts.failed(tuple, 7_000)
+            val token = attempts.current("e1", 1)
+            val restored = FlowAttempts(FlowControlStore(dir), process = "restarted") { 7 }
+            assertEquals(token, restored.ready("e1", 1) { testScheduler.currentTime })
+            assertEquals(7_000L, testScheduler.currentTime)
+            assertEquals(leaseTokenFor(1), restored.current("e2", 1))
+            restored.clear("e1", 1, token)
+            assertTrue(FlowControlStore(dir).attempts().isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `TC2479 unsupported old provider polls beyond three minutes then offset alone counts as progress`() = runTest {
+        val h = Harness(this)
+        h.localStatus = {
+            val now = testScheduler.currentTime
+            TransferStatus.InProgress(true, 0, if (now < 200_000) null else now)
+        }
+        val job = async { h.port.deliver(h.request(1)) {} }
+        advanceTimeBy(200_000)
+        val polls = h.statusCalls.size
+        assertTrue(polls in 20..35)
+        advanceTimeBy(300_000)
+        assertEquals(polls, h.statusCalls.size)
+        assertTrue(h.nativeEvents.isEmpty())
+        h.pushDelivered(1)
+        advanceTimeBy(1_000)
+        assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+    }
+
+    @kotlinx.serialization.Serializable
+    private data class LegacyReply(
+        val state: String,
+        val receipt: FlowCompletionReceipt? = null,
+        @kotlinx.serialization.SerialName("task_running") val taskRunning: Boolean = false,
+    )
+
+    @Test
+    fun `TC2479 local completion retains the lease for a ten minute desktop commit and refetch`() = runTest {
+        val h = Harness(this)
+        h.localStatus = { TransferStatus.Completed(hash) }
+        h.statusImpl = {
+            if (testScheduler.currentTime >= 600_000) FlowStatusReply("completed", h.receipt(1))
+            else FlowStatusReply("active", taskRunning = true)
+        }
+        val job = async { h.port.deliver(h.request(1)) {} }
+        advanceTimeBy(590_000)
+        assertTrue(!job.isCompleted && h.nativeEvents.isEmpty())
+        assertTrue(h.statusCalls.size in 70..90)
+        val missing = h.readMissingRange(h.offers.single().provider, 225)
+        assertTrue(missing.contentEquals(ByteArray(4_096) { (it + 225).toByte() }))
+        assertTrue(job.await() is DeliveryOutcome.Confirmed)
+        assertTrue(!h.imported)
+        assertEquals(listOf("release"), h.nativeEvents)
+    }
+
+    @Test
+    fun `TC2479 unchanged offset asks status after three minutes without stopping`() = runTest {
+        val h = Harness(this)
+        h.localStatus = { TransferStatus.InProgress(true, 0, 1, testScheduler.currentTime) }
+        h.statusImpl = { FlowStatusReply("completed", h.receipt(1)) }
+        assertTrue(h.port.deliver(h.request(1)) {} is DeliveryOutcome.Confirmed)
+        assertEquals(listOf(180_000L), h.statusCalls)
+        assertEquals(listOf("release"), h.nativeEvents)
+    }
+
     @Test
     fun `the critically-low line matches the daemon space reserve`() {
         val src = File(repoRoot(), "crates/daemon/src/flow_delivery.rs").readText()

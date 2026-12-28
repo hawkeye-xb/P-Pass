@@ -118,6 +118,26 @@ fn registry() -> Vec<(&'static str, Vec<u128>, &'static str)> {
             "ms",
         ),
         (
+            "daemon::flow_delivery::CANCEL_AWAIT_TIMEOUT",
+            vec![ms(flow_delivery::CANCEL_AWAIT_TIMEOUT)],
+            "ms",
+        ),
+        (
+            "daemon::flow_delivery::FAILED_OUTCOME_CAPACITY",
+            vec![flow_delivery::FAILED_OUTCOME_CAPACITY as u128],
+            "条",
+        ),
+        (
+            "daemon::flow_delivery::FLOW_RETRY_AFTER_MS",
+            vec![flow_delivery::FLOW_RETRY_AFTER_MS as u128],
+            "ms",
+        ),
+        (
+            "daemon::flow_delivery::STATUS_VERIFY_WAIT",
+            vec![ms(flow_delivery::STATUS_VERIFY_WAIT)],
+            "ms",
+        ),
+        (
             "daemon::flow_delivery::GRANT_RESUME_TTL_MS",
             vec![flow_delivery::GRANT_RESUME_TTL_MS as u128],
             "ms",

@@ -147,17 +147,17 @@ daemon 是 `config.toml` 与诊断包的唯一写者：照片库位置只经 IPC
 - `Active` → `Completed`（`complete_flow_grant`，写 receipt；completed 不可变）/ `Cancelled`（`cancel_flow_grant`）。cancelled 的行可被新 offer 重新置为 active。
 - `flow.suspend`（`FlowDelivery::suspend`）：只中断后台任务，grant 保持 active，残片仍受 GC 保护；已终态时幂等（C-01、C-05）。
 - `flow.cancel_tuple`（`FlowDelivery::cancel_by_tuple`）：只凭 `queue_sequence + pairing_id + lease_token` 取消，残片失去保护；grant 已终态时回 ok 不改状态（#1027）；tuple 不存在或 lease 已被取代回 `GuardMismatch`。
-- `flow.status`：只读；grant 为 active 而进程内没有任务时（daemon 重启后），由这次轮询重新拉起任务（`status_respawns_the_delivery_task_lost_to_a_daemon_restart`）。
+- `flow.status` 只读，不重启拉取。重启遗留的 `Active` 收敛为暂时失败，手机退避后用新租约重提。`Failed` 与 `Completed` 互斥；失败对外沿用 `cancelled` 并附原因、类别及适用的退避时间。验盘超过查询窗口时，后续查询继续等待同一结果。
 - 拉取路径：fetch → 导出到 `.ppf/flow-staging/{node_hex}-{queue_sequence}-{hash_hex}` → `Ingestor::ingest_flow` → `complete_flow_grant` → 推 `flow.delivered`（E-01）。
 
 ### 3.3 拉取停滞
 
 - 桌面侧：连续 `FETCH_BYTE_STALL_LIMIT` 没有新字节 → `DeliveryError::Fetch`（`fetch_failed`），推 `flow.failed`。supersede 的区间拉取同一阈值。测试 `flow_delivery::a_fetch_that_receives_no_bytes_fails_within_the_stall_limit_and_pushes_flow_failed`。
-- 手机侧另有 3 分钟无字节判路径失败（C-10）。两个阈值各管各端，互不推导。
+- 手机连续 3 分钟无新字节只触发 `flow.status` 对账，不直接断开（C-10）。两个阈值各管各端，互不推导。
 
 ### 3.4 回收
 
-- 3 天回收（H-05）：`FlowDelivery::expire_stale_grants`，`last_resumed_ms` 早于 `now − GRANT_RESUME_TTL_MS` 且进程内没有在跑的 active grant 被取消。`last_resumed_ms` 由 offer 与 status 重驱刷新。启动扫一轮，之后每小时（§5.4）。
+- 3 天回收（H-05）：`FlowDelivery::expire_stale_grants`，`last_resumed_ms` 早于 `now − GRANT_RESUME_TTL_MS` 且进程内没有在跑的 active grant 被取消。`last_resumed_ms` 由 offer 刷新，status 不续期。启动扫一轮，之后每小时（§5.4）。
 - flow-blobs GC：`.ppf/flow-blobs` 每 `FLOW_BLOBS_GC_INTERVAL`（60 s）一轮（`main` 里 `Blobs::open_with_periodic_gc`），只保护 `Db::active_flow_content_hashes`；保护集查询失败则跳过本轮。
 - flow-staging：ingest 成功（含 Duplicate）即删对应 staging 文件；其余由库残留清扫回收（§5.7 `flow-staging`）。
 
@@ -526,6 +526,10 @@ Windows 真机验证清单：#1056。
 | `daemon::flow_delivery::SPACE_RESERVE_BYTES` | daemon | 268435456 | B | offer 空间预检保留 256 MiB（§3.1） |
 | `daemon::flow_delivery::FETCH_BYTE_STALL_LIMIT` | daemon | 60000 | ms | 拉取 60 s 无字节判失败（§3.3） |
 | `daemon::flow_delivery::GRANT_RESUME_TTL_MS` | daemon | 259200000 | ms | active grant 3 天无人续传即取消（§3.4） |
+| `daemon::flow_delivery::CANCEL_AWAIT_TIMEOUT` | daemon | 2000 | ms | 取消等待上限，超时不移交仍在提交的任务（§3.2） |
+| `daemon::flow_delivery::FAILED_OUTCOME_CAPACITY` | daemon | 1024 | 条 | 写库失败时的内存失败记录上限（§3.2） |
+| `daemon::flow_delivery::FLOW_RETRY_AFTER_MS` | daemon | 2000 | ms | 暂时失败后的建议重试间隔（§3.2） |
+| `daemon::flow_delivery::STATUS_VERIFY_WAIT` | daemon | 50 | ms | 单次状态查询等待后台验盘的窗口（§3.2） |
 | `daemon::backup::STAGING_ORPHAN_GRACE` | daemon | 3600000 | ms | staging / flow-staging 孤儿宽限 1 h（§5.7） |
 | `daemon::residue::RESIDUE_GRACE` | daemon | 3600000 | ms | 缩略图临时文件与孤儿宽限 1 h（§5.7） |
 | `daemon::backup::SESSION_IDLE_TTL` | daemon | 3600000 | ms | 旧管线会话空闲 1 h 回收（§11.2） |

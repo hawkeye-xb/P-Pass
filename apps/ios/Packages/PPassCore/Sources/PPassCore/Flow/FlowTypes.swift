@@ -169,7 +169,7 @@ public func wakePlanOf(_ reason: WaitReason) -> WakePlan {
     }
 }
 
-/// `lease_token` 的线上形状：queue_sequence / lease_token 都由 order 行 id 填，线协议不改。
+/// 首次尝试的 lease_token。桌面权威失败后由交付端口换新 token，queue_sequence 不变。
 public func leaseTokenFor(_ orderId: Int64) -> String { "lease-\(orderId)" }
 
 /// 桌面给出的完成凭据（已由传输端口对过字段）。
@@ -395,7 +395,7 @@ extension MediaImporter {
 
 // MARK: - 传输
 
-/// 传一张的请求。queue_sequence = [orderId]，lease_token = [leaseTokenFor]。
+/// 传一张的请求。queue_sequence = [orderId]，初始 lease_token = [leaseTokenFor]。
 public struct DeliveryRequest: Equatable, Sendable {
     public let orderId: Int64
     public let pairingId: String
@@ -426,8 +426,8 @@ public enum DeliveryOutcome: Equatable, Sendable {
     case confirmed(CompletionReceipt)
     /// 原图没了 / 供数时内容变了：源已删，不计失败。
     case sourceMissing
-    /// 这一张的问题：立即重试 1 次，仍失败记 FAILED、计次数。
-    case itemFailure(String)
+    /// 这一张的问题：除桌面明确的永久失败外立即重试 1 次，仍失败记 FAILED、计次数。
+    case itemFailure(String, retryable: Bool = true)
     /// 路走不通：order 保持「传输中」可续传，退出循环，不计次数。
     case pathFailure(String)
     /// 桌面自身的问题：退出循环，不计次数，原因带回手机显示。

@@ -741,6 +741,13 @@ pub struct FlowStatusReply {
     /// respawn logic (a caller sees `state == "active"` with
     /// `task_running == false` and knows to re-offer).
     pub task_running: bool,
+    /// 失败沿用 cancelled，旧端无需识别新状态。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<crate::Reason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 // ── Flow audit outbox delivery (AUDIT-01) ───────────
@@ -1815,6 +1822,7 @@ mod tests {
             state: "active".into(),
             receipt: None,
             task_running: true,
+            ..Default::default()
         }
     );
 
@@ -1831,6 +1839,7 @@ mod tests {
                 content_hash: "ab".repeat(32),
             }),
             task_running: false,
+            ..Default::default()
         }
     );
 

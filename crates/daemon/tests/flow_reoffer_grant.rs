@@ -297,8 +297,7 @@ impl Desk {
             .map(|r| r.receipt_id)
     }
 
-    /// 像手机一样轮询 flow.status 直到终态（NET-15：轮询会重起丢失的任务，
-    /// 读的是库里最新的 provider）。
+    /// 像手机一样轮询 flow.status 直到终态。
     async fn poll_to_terminal(&self, provider: &GatedProvider) -> Result<String, String> {
         let failed_before = self.failed_reasons().len();
         let request = offer_request(self.hash, provider.ticket.clone());
@@ -518,52 +517,45 @@ async fn reoffer_five_times_one_second_apart_keeps_the_running_fetch() {
     assert_reoffer_keeps_the_running_task(5, Duration::from_secs(1)).await;
 }
 
-/// 验收 3：P1 失效（闸门拒绝），重发时带了新的 provider P2。旧任务如实以
-/// `fetch_failed` 结束（P1 确实拿不到）；之后的尝试——手机轮询 status 触发的
-/// 重起，或手机重新 offer——用的都是库里最新的 P2，照片完成、只入库一次，
-/// 全程没有 grant_* / cancelled。
-async fn dead_first_provider_then(recover_by_reoffer: bool) {
+/// 验收 3：P1 失效后，查询和同租约重提均只重放终态；新租约才允许拉 P2。
+#[tokio::test(flavor = "multi_thread")]
+async fn dead_first_provider_does_not_restart_on_status_poll() {
     let s = run_scenario(1, Duration::from_millis(200), false).await;
     let d = &s.desk;
     let p2 = &s.others[0];
-    let receipt_before_recovery = d.receipt_now().await;
-    let hits_before_recovery = p2.hits();
-    let reoffer_reply = if recover_by_reoffer {
-        Some(d.offer(p2).await)
-    } else {
-        None
-    };
-    let final_status = d.poll_to_terminal(p2).await;
-    d.dump(&format!("recover_by_reoffer={recover_by_reoffer}"));
-    eprintln!(
-        "RESULT dead_p1 recover_by_reoffer={recover_by_reoffer} replies={:?} reoffer_reply={reoffer_reply:?} \
-         failed={:?} delivered={:?} p2_hits_before={hits_before_recovery} p2_hits_after={} \
-         final={final_status:?} assets={}",
-        s.replies,
-        d.failed_reasons(),
-        d.delivered_receipts(),
-        p2.hits(),
-        d.asset_count().await,
-    );
-
-    assert_eq!(s.replies.len(), 2);
-    assert!(receipt_before_recovery.is_none());
-    assert_eq!(hits_before_recovery, 0, "P1 失败前没有第二个任务去连 P2");
-    assert_eq!(d.failed_reasons(), vec!["fetch_failed".to_string()]);
-    let receipt = final_status.expect("换了 provider 之后照片必须完成");
-    assert!(p2.hits() > 0, "恢复后的尝试必须从 P2 拿");
-    assert_eq!(d.delivered_receipts(), vec![receipt]);
-    assert_eq!(d.asset_count().await, 1);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn dead_first_provider_recovers_from_the_stored_provider_on_status_poll() {
-    dead_first_provider_then(false).await;
+    let request = offer_request(d.hash, p2.ticket.clone());
+    let reply = d
+        .delivery
+        .status(d.phone, &common::tuple_of(&request))
+        .await
+        .unwrap();
+    assert_eq!(reply.state, "cancelled");
+    assert_eq!(reply.failure_reason, Some(proto::Reason::FetchFailed));
+    assert!(!reply.task_running);
+    assert_eq!(d.delivery.offer(d.phone, &request).await.unwrap(), reply);
+    assert_eq!(p2.hits(), 0);
+    assert!(d.receipt_now().await.is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dead_first_provider_recovers_on_phone_reoffer() {
-    dead_first_provider_then(true).await;
+    let s = run_scenario(1, Duration::from_millis(200), false).await;
+    let d = &s.desk;
+    let p2 = &s.others[0];
+    assert_eq!(s.replies.len(), 2);
+    assert!(d.receipt_now().await.is_none());
+    assert_eq!(p2.hits(), 0, "P1 失败前没有第二个任务去连 P2");
+    let mut retry = offer_request(d.hash, p2.ticket.clone());
+    retry.lease_token = "lease-retry".into();
+    d.delivery.offer(d.phone, &retry).await.unwrap();
+    let receipt = common::await_receipt(&d.delivery, d.phone, &retry)
+        .await
+        .expect("换了 provider 之后照片必须完成");
+    d.await_terminal_pushes(2).await;
+    assert_eq!(d.failed_reasons(), vec!["fetch_failed".to_string()]);
+    assert!(p2.hits() > 0, "恢复后的尝试必须从 P2 拿");
+    assert_eq!(d.delivered_receipts(), vec![receipt.receipt_id]);
+    assert_eq!(d.asset_count().await, 1);
 }
 
 /// 验收 4：旧任务已过 `require_active`、尚未写回执的窗口内重发。

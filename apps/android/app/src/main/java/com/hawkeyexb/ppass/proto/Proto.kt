@@ -485,6 +485,9 @@ data class FlowStatusReply(
     val state: String = "",
     val receipt: FlowCompletionReceipt? = null,
     @SerialName("task_running") val taskRunning: Boolean = false,
+    @SerialName("failure_reason") val failureReason: String? = null,
+    @SerialName("failure_class") val failureClass: String? = null,
+    @SerialName("retry_after_ms") val retryAfterMs: Long? = null,
 )
 
 // ── Flow audit outbox delivery ──────────────────────

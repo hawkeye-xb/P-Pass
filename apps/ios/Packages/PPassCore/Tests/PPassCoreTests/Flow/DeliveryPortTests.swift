@@ -33,10 +33,12 @@ final class FakeProvider: BlobProvider, @unchecked Sendable {
 }
 
 final class FakeDesktop: FlowDesktop, @unchecked Sendable {
-    let offerReply = Locked<FlowStatusReply>(FlowStatusReply(state: "active"))
+    let offerReply = Locked<FlowStatusReply>(FlowStatusReply(state: "active", taskRunning: true))
     let offerError = Locked<Error?>(nil)
+    let offerHook = Locked<(@Sendable () throws -> Void)?>(nil)
     let statusReply = Locked<() throws -> FlowStatusReply>({ FlowStatusReply(state: "active") })
-    let statusHang = Locked(false)
+    let statusDelay = Locked<Int64>(0)
+    let statusHook = Locked<(@Sendable () async throws -> Void)?>(nil)
     let suspendHang = Locked(false)
     let offers = Locked<[FlowFetchRequest]>([])
     let offerTimes = Locked<[Int64]>([])
@@ -63,13 +65,15 @@ final class FakeDesktop: FlowDesktop, @unchecked Sendable {
     func offer(_ request: FlowFetchRequest) async throws -> FlowStatusReply {
         offers.update { $0.append(request) }
         offerTimes.update { $0.append(Int64(ProcessInfo.processInfo.systemUptime * 1000)) }
+        try offerHook.get()?()
         if let e = offerError.get() { throw e }
         return offerReply.get()
     }
 
     func status(_ tuple: FlowTupleRef) async throws -> FlowStatusReply {
         statusCalls.update { $0 += 1 }
-        if statusHang.get() { try await never.wait() }
+        if statusDelay.get() > 0 { try await taskSleepMs(statusDelay.get()) }
+        try await statusHook.get()?()
         return try statusReply.get()()
     }
 
@@ -125,18 +129,20 @@ final class PortHarness: @unchecked Sendable {
     let hash = String(repeating: "ab", count: 32)
     let orderId: Int64 = 1_790_000_000_123
     var timings = DeliveryTimings()
+    var clock: @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) }
+    var sleeper: (@Sendable (Int64) async throws -> Void)?
+    var retries = FlowRetryLeases()
     private(set) lazy var port = FlowDeliveryPort(
         provider: provider, currentPairingId: { [pairingId] in pairingId.get() }, desktop: desktop, push: push, logger: logger,
-        timings: timings, pairingLoss: loss
+        clock: clock, sleep: sleeper, timings: timings, pairingLoss: loss, retries: retries
     )
 
     init() {
-        timings.idleStallThresholdMs = 40
-        timings.byteStallThresholdMs = 400
+        timings.firstByteReconcileThresholdMs = 40
+        timings.transferStallReconcileThresholdMs = 400
         timings.subscriptionRetryDelaysMs = [10]
         timings.localStatusRecheckMs = 3
         timings.subscriptionReadyTimeoutMs = 300
-        timings.stallStatusTimeoutMs = 60
         timings.controlCallTimeoutMs = 60
         timings.statusPollDelayScale = 0.003
     }
@@ -260,6 +266,7 @@ final class DeliveryPortTests: XCTestCase {
         await eventually("rebuilt") { h.push.calls.get() >= 2 && h.push.live.get() != nil }
         var fields = h.tupleFields()
         fields["receipt"] = try JSONValue.from(h.receipt())
+        h.desktop.statusReply.set { FlowStatusReply(state: "completed", receipt: h.receipt()) }
         h.push.emit("flow.delivered", fields)
         let outcome = try await task.value
         guard case .confirmed = outcome else { return XCTFail("\(outcome)") }
@@ -274,19 +281,6 @@ final class DeliveryPortTests: XCTestCase {
         let calls = h.push.calls.get()
         try await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertEqual(h.push.calls.get(), calls)
-    }
-
-    /// 订阅丢了、重建也没连上：马上问一次桌面；桌面不回 → 路径失败。
-    func testALostPushSubscriptionWhoseRebuildFailsTriggersAStatusCheck() async throws {
-        let h = PortHarness()
-        h.provider.status.set { .inProgress(connected: true, idleForMs: 0, bytesSent: 1, byteIdleForMs: 0, source: nil) }
-        h.push.impl.set { n, connected, _ in
-            if n == 0 { connected(); return }
-            throw URLError(.cannotConnectToHost)
-        }
-        h.desktop.statusHang.set(true)
-        let outcome = try await h.deliver()
-        XCTAssertEqual(outcome, .pathFailure("desktop_unreachable:subscription_lost"))
     }
 
     // MARK: offer
@@ -331,7 +325,7 @@ final class DeliveryPortTests: XCTestCase {
         let h = PortHarness()
         h.desktop.offerReply.set(FlowStatusReply(state: "completed", receipt: h.receipt(hash: String(repeating: "cd", count: 32))))
         let outcome = try await h.deliver()
-        guard case let .itemFailure(reason) = outcome else { return XCTFail("\(outcome)") }
+        guard case let .itemFailure(reason, _) = outcome else { return XCTFail("\(outcome)") }
         XCTAssertTrue(reason.contains("ReceiptMismatch"), reason)
         XCTAssertFalse(h.provider.events.get().contains("release:\(h.orderId)"))
     }
@@ -349,15 +343,6 @@ final class DeliveryPortTests: XCTestCase {
 
     // MARK: 等待循环（C-10 / C-11 / R-05）
 
-    /// C-10：连着、但太久没有新的文件字节 → 主动断开，路径失败（不计次）。
-    func testConnectedButNoNewFileBytesIsAPathFailureAndDisconnects() async throws {
-        let h = PortHarness()
-        h.provider.status.set { .inProgress(connected: true, idleForMs: 0, bytesSent: 10, byteIdleForMs: 500, source: nil) }
-        let outcome = try await within(3, "stall detection") { try await h.deliver() }
-        XCTAssertEqual(outcome, .pathFailure("byte_stall"))
-        XCTAssertTrue(h.provider.events.get().contains("pause:\(h.orderId)"))
-    }
-
     /// 字节一直在走就永远不是停滞（连接类事件不刷新字节计时，这里只看字节）。
     func testBytesThatKeepMovingAreNeverMistakenForAStall() async throws {
         let h = PortHarness()
@@ -368,6 +353,7 @@ final class DeliveryPortTests: XCTestCase {
         var fields = h.tupleFields()
         fields["receipt"] = try JSONValue.from(h.receipt())
         await eventually("subscribed") { h.push.live.get() != nil }
+        h.desktop.statusReply.set { FlowStatusReply(state: "completed", receipt: h.receipt()) }
         h.push.emit("flow.delivered", fields)
         let outcome = try await task.value
         guard case .confirmed = outcome else { return XCTFail("\(outcome)") }
@@ -431,15 +417,17 @@ final class DeliveryPortTests: XCTestCase {
         guard case .itemFailure = outcome else { return XCTFail("\(outcome)") }
     }
 
-    /// 本地中止 + 桌面不吭声：短超时内判路径失败（不沿着退避一直等）。
-    func testALocalAbortWithASilentDesktopIsAPathFailureWithinTheShortTimeout() async throws {
+    func testAbortSurvivesTemporaryStatusErrors() async throws {
         let h = PortHarness()
         h.provider.status.set { .aborted(hash: "x", source: nil) }
-        h.desktop.statusHang.set(true)
-        let before = Date()
-        let outcome = try await h.deliver()
-        XCTAssertEqual(outcome, .pathFailure("desktop_unreachable:local_aborted"))
-        XCTAssertLessThan(Date().timeIntervalSince(before), 1.0)
+        h.desktop.statusReply.set {
+            if h.desktop.statusCalls.get() < 3 { throw URLError(.timedOut) }
+            return FlowStatusReply(state: "completed", receipt: h.receipt())
+        }
+        let result = try await h.deliver()
+        guard case .confirmed = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(h.desktop.statusCalls.get(), 3)
+        XCTAssertFalse(h.provider.events.get().contains("pause:\(h.orderId)"))
     }
 
     /// 本地中止 + 桌面还在且已经完成：照常确认。
@@ -504,16 +492,8 @@ final class DeliveryPortTests: XCTestCase {
     }
 
     func testWaitStepThresholds() {
-        let quiet = TransferStatus.inProgress(connected: false, idleForMs: 14_999, bytesSent: nil, byteIdleForMs: nil, source: nil)
-        XCTAssertEqual(flowWaitStep(pushed: nil, local: quiet, idleStallThresholdMs: 15_000, byteStallThresholdMs: 180_000, attemptElapsedMs: 1), .keepWaitingForPush)
-        let idle = TransferStatus.inProgress(connected: false, idleForMs: 15_000, bytesSent: nil, byteIdleForMs: nil, source: nil)
-        XCTAssertEqual(flowWaitStep(pushed: nil, local: idle, idleStallThresholdMs: 15_000, byteStallThresholdMs: 180_000, attemptElapsedMs: 1), .checkStatusNow)
-        let stuck = TransferStatus.inProgress(connected: true, idleForMs: 0, bytesSent: 1, byteIdleForMs: 180_000, source: nil)
-        XCTAssertEqual(flowWaitStep(pushed: nil, local: stuck, idleStallThresholdMs: 15_000, byteStallThresholdMs: 180_000, attemptElapsedMs: 1), .stalled)
-        XCTAssertEqual(flowWaitStep(pushed: .failed(.registered(.fetchFailed)), local: stuck, idleStallThresholdMs: 15_000, byteStallThresholdMs: 180_000, attemptElapsedMs: 1), .failed(.registered(.fetchFailed)))
-        XCTAssertEqual(flowWaitStep(pushed: nil, local: .noLease, idleStallThresholdMs: 15_000, byteStallThresholdMs: 180_000, attemptElapsedMs: 1), .checkStatusNow)
-        XCTAssertEqual(DeliveryTimings().idleStallThresholdMs, 15_000, "#410：15 秒")
-        XCTAssertEqual(DeliveryTimings().byteStallThresholdMs, 180_000, "#410：3 分钟")
+        XCTAssertEqual(DeliveryTimings().firstByteReconcileThresholdMs, 15_000, "#410：15 秒")
+        XCTAssertEqual(DeliveryTimings().transferStallReconcileThresholdMs, 180_000, "#410：3 分钟")
         XCTAssertEqual((0...7).map(nextStatusPollDelayMs), [1_000, 2_000, 3_000, 5_000, 8_000, 8_000, 8_000, 8_000])
     }
 
@@ -678,5 +658,377 @@ final class EngineWithPortTests: XCTestCase {
         XCTAssertEqual(written, 1)
         XCTAssertEqual(h.desktop.cancels.get().map(\.queueSequence), [UInt64(order.id)])
         XCTAssertEqual(try rig.state(1), .skippedByUser)
+    }
+}
+
+final class FlowReconciliationTests: XCTestCase {
+    private let old = #"{"state":"cancelled","task_running":false}"#
+    private let permanent = #"{"state":"cancelled","task_running":false,"failure_reason":"storage_full","failure_class":"permanent"}"#
+    private let transient = #"{"state":"cancelled","task_running":false,"failure_reason":"fetch_failed","failure_class":"transient","retry_after_ms":2000}"#
+
+    func testDisconnectedPushDoesNotKillMovingBytesDuringSlowStatus() async throws {
+        let h = PortHarness()
+        h.push.impl.set { n, connected, _ in
+            if n == 0 { connected(); return }
+            throw URLError(.cannotConnectToHost)
+        }
+        let bytes = Locked<Int64>(0)
+        h.provider.status.set {
+            if h.push.calls.get() >= 4 { return .completed(hash: h.hash) }
+            return .inProgress(connected: true, idleForMs: 0, bytesSent: bytes.update { $0 += 1; return $0 }, byteIdleForMs: nil, source: nil)
+        }
+        h.desktop.statusDelay.set(4_000)
+        h.desktop.statusReply.set { FlowStatusReply(state: "completed", receipt: h.receipt()) }
+        let result = try await within(7) { try await h.deliver() }
+        guard case .confirmed = result else { return XCTFail("\(result)") }
+        XCTAssertGreaterThanOrEqual(h.push.calls.get(), 4)
+        XCTAssertGreaterThan(bytes.get(), 1)
+        XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+    }
+
+    func testClockJumpAndStaleNativeIdleNeedFullWindowBeforeStatus() async throws {
+        let h = PortHarness()
+        h.timings = DeliveryTimings()
+        let now = Locked<Int64>(0)
+        h.clock = { now.get() }
+        h.sleeper = { ms in try Task.checkCancellation(); if ms == 500 { now.update { $0 += 500 } } }
+        let checks = Locked<[Int64]>([])
+        h.provider.status.set {
+            if now.get() == 20_000 { now.set(320_000) }
+            let t = now.get()
+            let bytes: Int64 = t < 15_000 || checks.get().isEmpty ? 0 : (t < 18_000 ? 1 : (t < 19_000 ? 10 : 3))
+            return .inProgress(connected: true, idleForMs: 0, bytesSent: bytes, byteIdleForMs: t >= 320_000 ? 300_000 : nil, source: nil)
+        }
+        h.desktop.statusReply.set {
+            checks.update { $0.append(now.get()) }
+            return checks.get().count == 1 ? FlowStatusReply(state: "active", taskRunning: true) : FlowStatusReply(state: "completed", receipt: h.receipt())
+        }
+        let result = try await within(2) { try await h.deliver() }
+        XCTAssertEqual(checks.get(), [15_000, 500_000])
+        guard case .confirmed = result else { return XCTFail("\(result)") }
+        XCTAssertFalse(h.provider.events.get().contains("pause:\(h.orderId)"))
+    }
+
+    func testUnsupportedThenTenMinuteCommitRetainsLeaseForReread() async throws {
+        let h = PortHarness()
+        let now = Locked<Int64>(0)
+        let rereads = Locked(0)
+        h.timings = DeliveryTimings()
+        h.clock = { now.get() }
+        h.sleeper = { ms in try Task.checkCancellation(); if ms != 2_000 { now.update { $0 += ms } } }
+        h.provider.status.set {
+            if now.get() < 200_000 { return .inProgress(connected: true, idleForMs: nil, bytesSent: nil, byteIdleForMs: nil, source: nil) }
+            if now.get() >= 500_000 && rereads.get() == 0 {
+                XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)"])
+                rereads.set(1)
+                return .inProgress(connected: true, idleForMs: 0, bytesSent: 10, byteIdleForMs: 0, source: nil)
+            }
+            return .completed(hash: h.hash)
+        }
+        h.desktop.statusReply.set {
+            if now.get() < 810_000 { return FlowStatusReply(state: "active", taskRunning: true) }
+            return FlowStatusReply(state: "completed", receipt: h.receipt())
+        }
+        let result = try await within(2) { try await h.deliver() }
+        guard case .confirmed = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(rereads.get(), 1)
+        XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+    }
+
+    func testBothRPCsDecodeOldAndNewWireAndThrottleActualNextOffer() async throws {
+        struct Legacy: Decodable { let state: String; let task_running: Bool; let receipt: FlowCompletionReceipt? }
+        for wire in [old, permanent, transient] {
+            let data = Data(wire.utf8)
+            let legacy = try JSONDecoder().decode(Legacy.self, from: data)
+            XCTAssertEqual(legacy.state, "cancelled")
+            XCTAssertFalse(legacy.task_running)
+            XCTAssertNil(legacy.receipt)
+            let reply = try JSONDecoder().decode(FlowStatusReply.self, from: data)
+            XCTAssertEqual(try JSONValue.parse(JSONEncoder().encode(reply)), try JSONValue.parse(data))
+            for viaOffer in [true, false] {
+                let h = PortHarness()
+                let waits = Locked<[Int64]>([])
+                h.retries = FlowRetryLeases(now: { 100 })
+                h.sleeper = { ms in try Task.checkCancellation(); waits.update { $0.append(ms) } }
+                h.provider.status.set { .completed(hash: h.hash) }
+                if viaOffer { h.desktop.offerReply.set(reply) } else { h.desktop.statusReply.set { reply } }
+                let result = try await h.deliver()
+                if wire == old {
+                    XCTAssertEqual(result, .pathFailure(viaOffer ? "offer_cancelled" : "cancelled"))
+                    continue
+                }
+                if wire == permanent { XCTAssertEqual(result, .peerFailure(.storageFull, code: "storage_full")) }
+                else { XCTAssertEqual(result, .pathFailure("fetch_failed")) }
+                h.desktop.offerReply.set(FlowStatusReply(state: "cancelled"))
+                _ = try await h.deliver()
+                let offers = h.desktop.offers.get()
+                XCTAssertEqual(offers.count, 2)
+                XCTAssertNotEqual(offers.first?.leaseToken, offers.last?.leaseToken)
+                if wire == transient { XCTAssertTrue(waits.get().contains(2_000)) }
+            }
+        }
+    }
+}
+
+extension FlowReconciliationTests {
+    func testSameTupleSharesStatusAndCancellingOneWaiterLeavesOthersAlive() async throws {
+        let h = PortHarness()
+        let flights = FlowStatusFlights()
+        let (gate, signal) = AsyncStream<Void>.makeStream()
+        h.desktop.statusHook.set { for await _ in gate { break } }
+        let first = Task { try await flights.status(h.tuple, desktop: h.desktop) }
+        let second = Task { try await flights.status(h.tuple, desktop: h.desktop) }
+        let third = Task { try await flights.status(h.tuple, desktop: h.desktop) }
+        await eventually("three waiters") { await flights.waiterCount(h.tuple) == 3 }
+        first.cancel()
+        do { _ = try await first.value; XCTFail("cancelled waiter received reply") } catch is CancellationError {}
+        signal.finish()
+        let a = try await second.value
+        let b = try await third.value
+        XCTAssertEqual(a, b)
+        XCTAssertEqual(h.desktop.statusCalls.get(), 1)
+        _ = try await flights.status(h.tuple, desktop: h.desktop)
+        XCTAssertEqual(h.desktop.statusCalls.get(), 2, "已完成结果不得缓存")
+    }
+
+    func testFailedPushOnlyHintsAndLegacyIdleTaskRecoversByPolling() async throws {
+        let h = PortHarness()
+        let sent = Locked<Int64>(0)
+        h.provider.status.set {
+            .inProgress(connected: true, idleForMs: 0, bytesSent: sent.update { $0 += 1; return $0 }, byteIdleForMs: nil, source: nil)
+        }
+        h.desktop.statusReply.set {
+            if h.desktop.statusCalls.get() == 1 { return FlowStatusReply(state: "active", taskRunning: false) }
+            return FlowStatusReply(state: "completed", receipt: h.receipt())
+        }
+        let task = h.start()
+        await eventually("offer") { !h.desktop.offers.get().isEmpty && h.push.live.get() != nil }
+        var fields = h.tupleFields()
+        fields["reason"] = .string("not_paired")
+        h.push.emit("flow.failed", fields)
+        defer { task.cancel() }
+        let outcome = try await within(2) { try await task.value }
+        guard case .confirmed = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(h.desktop.statusCalls.get(), 2)
+        XCTAssertEqual(h.loss.changeCount, 0)
+        XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+    }
+
+    func testTransientRetryHonorsRemainingDeadlineAcrossRestartAndUsesNewTupleForSuspendAndDiscard() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let h = PortHarness()
+        h.retries = FlowRetryLeases(store: FlowControlStore(directory: root), now: { 100 })
+        h.desktop.offerReply.set(FlowStatusReply(state: "cancelled", failureReason: "storage_failed", failureClass: "transient", retryAfterMs: 9_000))
+        let outcome = try await h.deliver()
+        XCTAssertEqual(outcome, .pathFailure("storage_failed"))
+        let restarted = PortHarness()
+        restarted.retries = FlowRetryLeases(store: FlowControlStore(directory: root), now: { 2_100 })
+        let waits = Locked<[Int64]>([])
+        restarted.sleeper = { ms in
+            try Task.checkCancellation()
+            if ms == 60 { try await taskSleepMs(ms) }
+            if ms == 7_000 {
+                XCTAssertTrue(restarted.desktop.offers.get().isEmpty)
+                XCTAssertTrue(restarted.provider.events.get().isEmpty)
+                waits.update { $0.append(ms) }
+            }
+        }
+        restarted.desktop.statusHook.set { try await Gate().wait() }
+        let task = restarted.start()
+        await eventually("re-offered") { restarted.desktop.statusCalls.get() == 1 }
+        task.cancel()
+        _ = await task.result
+        XCTAssertEqual(waits.get(), [7_000])
+        let retry = try XCTUnwrap(restarted.desktop.offers.get().first)
+        XCTAssertNotEqual(retry.leaseToken, h.request.leaseToken)
+        XCTAssertEqual(restarted.desktop.suspends.get().first?.leaseToken, retry.leaseToken)
+        let restored = PortHarness()
+        restored.retries = FlowRetryLeases(store: FlowControlStore(directory: root))
+        await restored.port.discardPartial(orderId: h.orderId, pairingId: "e1")
+        XCTAssertEqual(restored.desktop.cancels.get().first?.leaseToken, retry.leaseToken)
+    }
+
+    func testEngineActuallyReoffersTransientAfterBackoffAndDoesNotRetryPermanentBadRequest() async throws {
+        for transient in [true, false] {
+            let h = PortHarness()
+            let now = Locked<Int64>(0)
+            h.retries = FlowRetryLeases(now: { now.get() })
+            h.sleeper = { ms in
+                if ms == 5_000 {
+                    XCTAssertEqual(h.desktop.offers.get().count, 1)
+                    now.update { $0 += ms }
+                }
+            }
+            h.desktop.offerReply.set(FlowStatusReply(state: "cancelled", failureReason: transient ? "fetch_failed" : "bad_request",
+                                                     failureClass: transient ? "transient" : "permanent", retryAfterMs: transient ? 7_000 : nil))
+            let rig = try Rig(port: h.port)
+            rig.sleepHook.set { ms in
+                now.update { $0 += ms }
+                h.desktop.offerReply.set(FlowStatusReply(state: "active", taskRunning: true))
+            }
+            h.desktop.statusReply.set {
+                let offer = try XCTUnwrap(h.desktop.offers.get().last)
+                return FlowStatusReply(state: "completed", receipt: FlowCompletionReceipt(queueSequence: offer.queueSequence, receiptId: "r", pairingId: offer.pairingId, leaseToken: offer.leaseToken, contentHash: offer.contentHash))
+            }
+            rig.photo(1, generation: 1)
+            await rig.start()
+            await rig.engine.trigger(.mediaChange)
+            await rig.engine.awaitIdle()
+            let offers = h.desktop.offers.get()
+            XCTAssertEqual(offers.count, transient ? 2 : 1)
+            if transient {
+                XCTAssertEqual(now.get(), 7_000)
+                XCTAssertNotEqual(offers.first?.leaseToken, offers.last?.leaseToken)
+                XCTAssertEqual(try rig.state(1), .confirmed)
+            }
+        }
+    }
+}
+
+extension FlowReconciliationTests {
+    func testInactiveDesktopGetsBackedOffSameLeaseReofferWithoutRelease() async throws {
+        let h = PortHarness()
+        let delays = Locked<[Int64]>([])
+        h.timings.statusPollDelayScale = 1
+        h.sleeper = { ms in
+            try Task.checkCancellation()
+            if ms >= 1_000 {
+                XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)"])
+                delays.update { $0.append(ms) }
+            }
+        }
+        h.provider.status.set { .completed(hash: h.hash) }
+        h.desktop.statusReply.set {
+            if h.desktop.offers.get().count == 2 { return FlowStatusReply(state: "completed", receipt: h.receipt()) }
+            if h.desktop.statusCalls.get() > 4 { return FlowStatusReply(state: "cancelled") }
+            return FlowStatusReply(state: "active", taskRunning: false)
+        }
+        let outcome = try await within(2) { try await h.deliver() }
+        guard case .confirmed = outcome else { return XCTFail("\(outcome)") }
+        XCTAssertEqual(h.desktop.offers.get().count, 2)
+        XCTAssertEqual(h.desktop.offers.get().first, h.desktop.offers.get().last)
+        XCTAssertEqual(delays.get().first, 1_000)
+        XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+    }
+}
+
+extension FlowReconciliationTests {
+    func testRecoveryProgressDuringLastFailedRPCResetsFailureBudget() async throws {
+        for recoverAt in [2, 5] {
+            let h = PortHarness()
+            h.timings.transferStallReconcileThresholdMs = 0
+            let bytes = Locked<Int64>(0)
+            h.provider.status.set {
+                guard bytes.get() > 0 else { return .noLease }
+                return .inProgress(connected: true, idleForMs: nil, bytesSent: bytes.get(), byteIdleForMs: nil, source: nil)
+            }
+            h.desktop.statusReply.set {
+                let calls = h.desktop.statusCalls.get()
+                if calls == recoverAt { bytes.set(42) }
+                if calls < recoverAt + 5 { throw URLError(.timedOut) }
+                return FlowStatusReply(state: "completed", receipt: h.receipt())
+            }
+            let result = try await within(2) { try await h.deliver() }
+            guard case .confirmed = result else { XCTFail("\(result)"); continue }
+            XCTAssertEqual(h.progress.get(), [42])
+            XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+        }
+    }
+
+    func testRecoveryReofferTimeoutWhileBytesResumeDoesNotPause() async throws {
+        let h = PortHarness()
+        h.timings.statusPollMaxConsecutiveFailures = 1
+        h.desktop.offerReply.set(FlowStatusReply(state: "active", taskRunning: false))
+        h.desktop.offerHook.set {
+            if h.desktop.offers.get().count == 2 {
+                h.provider.status.set { .inProgress(connected: true, idleForMs: nil, bytesSent: 87, byteIdleForMs: nil, source: nil) }
+                throw URLError(.timedOut)
+            }
+        }
+        h.desktop.statusReply.set {
+            if h.desktop.offers.get().count == 1 { return FlowStatusReply(state: "active", taskRunning: false) }
+            return FlowStatusReply(state: "completed", receipt: h.receipt())
+        }
+        let result = try await within(2) { try await h.deliver() }
+        guard case .confirmed = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(h.progress.get(), [87])
+        XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
+    }
+
+    func testRecoverySourceFaultBeatsNonSuccessWithoutChangingAttempt() async throws {
+        enum RPC: CaseIterable { case offer, status, reoffer }
+        for rpc in RPC.allCases {
+            for reply in [FlowStatusReply(state: "cancelled", failureReason: "fetch_failed", failureClass: "transient"),
+                          FlowStatusReply(state: "cancelled", failureReason: "storage_full", failureClass: "permanent"),
+                          FlowStatusReply(state: "completed", receipt: PortHarness().receipt(hash: "wrong")),
+                          FlowStatusReply(state: "completed", receipt: PortHarness().receipt())] {
+                let h = PortHarness()
+                let fault: @Sendable () -> Void = {
+                    h.provider.status.set { .aborted(hash: "x", source: .missing) }
+                }
+                h.desktop.offerReply.set(FlowStatusReply(state: "active", taskRunning: false))
+                h.desktop.offerHook.set {
+                    if rpc == .offer || (rpc == .reoffer && h.desktop.offers.get().count == 2) {
+                        fault()
+                        h.desktop.offerReply.set(reply)
+                    }
+                }
+                h.desktop.statusReply.set {
+                    if rpc == .status { fault(); return reply }
+                    return FlowStatusReply(state: "active", taskRunning: false)
+                }
+                let outcome = try await within(2) { try await h.deliver() }
+                if reply.receipt == h.receipt() {
+                    guard case .confirmed = outcome else { return XCTFail("\(rpc): \(outcome)") }
+                } else {
+                    XCTAssertEqual(outcome, .sourceMissing, "\(rpc)")
+                }
+                let attempt = h.retries.current(pairingId: "e1", sequence: h.tuple.queueSequence, original: h.tuple.leaseToken)
+                XCTAssertEqual(attempt.token, h.tuple.leaseToken)
+                XCTAssertEqual(attempt.delayMs, 0)
+            }
+        }
+    }
+
+    func testRecoveryCommitIgnoresLateSourceFault() async throws {
+        let h = PortHarness()
+        h.provider.status.set { .completed(hash: h.hash) }
+        h.desktop.statusReply.set {
+            h.provider.status.set { .aborted(hash: "x", source: .changed) }
+            return FlowStatusReply(state: "cancelled", failureReason: "storage_full", failureClass: "permanent")
+        }
+        let result = try await h.deliver()
+        XCTAssertEqual(result, .peerFailure(.storageFull, code: "storage_full"))
+    }
+}
+
+extension FlowReconciliationTests {
+    func testRecoveryRepeatedFailureHintsUseCappedBackoffAndNeverDecide() async throws {
+        let h = PortHarness()
+        h.timings.statusPollDelayScale = 1
+        let delays = Locked<[Int64]>([])
+        let hint: @Sendable () -> Void = {
+            var data = h.tupleFields()
+            data["reason"] = .string("storage_full")
+            for _ in 0..<5 { h.push.emit("flow.failed", data) }
+        }
+        h.provider.status.set { .inProgress(connected: true, idleForMs: nil, bytesSent: 1, byteIdleForMs: nil, source: nil) }
+        h.desktop.offerHook.set { hint() }
+        h.desktop.statusReply.set {
+            if h.desktop.statusCalls.get() == 7 { return FlowStatusReply(state: "completed", receipt: h.receipt()) }
+            hint()
+            return FlowStatusReply(state: "active", taskRunning: true)
+        }
+        h.sleeper = { ms in
+            try Task.checkCancellation()
+            if ms == h.timings.subscriptionReadyTimeoutMs { try await taskSleepMs(ms) }
+            else { delays.update { $0.append(ms) } }
+        }
+        let result = try await within(2) { try await h.deliver() }
+        guard case .confirmed = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(delays.get(), [1_000, 2_000, 3_000, 5_000, 8_000, 8_000])
+        XCTAssertEqual(h.provider.events.get(), ["serve:\(h.orderId)", "release:\(h.orderId)"])
     }
 }

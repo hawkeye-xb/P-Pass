@@ -1789,7 +1789,7 @@ public actor FlowEngine {
             }
             bump()
             return .next
-        case let .itemFailure(reason):
+        case let .itemFailure(reason, _):
             try fail(order, progress, reason)
             return .next
         case let .pathFailure(reason):
@@ -1833,7 +1833,7 @@ public actor FlowEngine {
         while true {
             let outcome = try await deliverOnce(request, observed: observed)
             switch outcome {
-            case let .itemFailure(reason) where itemRetries == 0:
+            case let .itemFailure(reason, retryable) where retryable && itemRetries == 0:
                 itemRetries += 1
                 if !isPicked {
                     log("order \(request.orderId): item failure (\(reason)); retrying once")

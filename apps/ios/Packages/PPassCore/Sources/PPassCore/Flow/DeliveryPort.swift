@@ -139,7 +139,7 @@ public final class PairingLoss: @unchecked Sendable {
         markLost(pairingId: pairingId)
     }
 
-    /// `flow.failed` 推送归类为配对失效（推送与应答共用同一分类表）。
+    /// 桌面权威应答确认配对失效。
     public func markLost(pairingId: String) {
         lock.lock()
         lostPairingId = pairingId
@@ -186,6 +186,48 @@ func boundedWait<T: Sendable>(_ timeoutMs: Int64, sleep: @escaping @Sendable (In
     }
 }
 
+/// 同一 tuple 在飞的调用共享一份结果；单个等待者取消不影响其它等待者。
+actor FlowStatusFlights {
+    private struct Flight {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<FlowStatusReply, Error>]
+    }
+    private var flights: [FlowTupleRef: Flight] = [:]
+
+    func waiterCount(_ tuple: FlowTupleRef) -> Int { flights[tuple]?.waiters.count ?? 0 }
+
+    func status(_ tuple: FlowTupleRef, desktop: FlowDesktop) async throws -> FlowStatusReply {
+        try Task.checkCancellation()
+        let id = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiter in
+                if flights[tuple] != nil {
+                    flights[tuple]?.waiters[id] = waiter
+                    return
+                }
+                let task = Task {
+                    let result: Result<FlowStatusReply, Error>
+                    do { result = .success(try await desktop.status(tuple)) }
+                    catch { result = .failure(error) }
+                    guard let flight = flights[tuple], flight.id == id else { return }
+                    flights.removeValue(forKey: tuple)
+                    for waiter in flight.waiters.values { waiter.resume(with: result) }
+                }
+                flights[tuple] = Flight(id: id, task: task, waiters: [id: waiter])
+            }
+        } onCancel: {
+            Task { await self.cancel(tuple, id) }
+        }
+    }
+
+    private func cancel(_ tuple: FlowTupleRef, _ id: UUID) {
+        guard let waiter = flights[tuple]?.waiters.removeValue(forKey: id) else { return }
+        waiter.resume(throwing: CancellationError())
+        if flights[tuple]?.waiters.isEmpty == true { flights.removeValue(forKey: tuple)?.task.cancel() }
+    }
+}
+
 /// 传输端口。
 public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
     private let provider: BlobProvider
@@ -201,6 +243,8 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
 
     private let lock = NSLock()
     private var round: Round?
+    private let flights = FlowStatusFlights()
+    private let retries: FlowRetryLeases
 
     public init(
         provider: BlobProvider,
@@ -211,8 +255,10 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         clock: @escaping @Sendable () -> Int64 = { Int64(ProcessInfo.processInfo.systemUptime * 1000) },
         sleep: (@Sendable (Int64) async throws -> Void)? = nil,
         timings: DeliveryTimings = DeliveryTimings(),
-        pairingLoss: PairingLoss = PairingLoss()
+        pairingLoss: PairingLoss = PairingLoss(),
+        retries: FlowRetryLeases = FlowRetryLeases()
     ) {
+        self.retries = retries
         self.provider = provider
         self.currentPairingId = currentPairingId
         self.desktop = desktop
@@ -231,7 +277,6 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         private var connectedFlag = false
         private var readyWaiters: [CheckedContinuation<Void, Never>] = []
         var readyAwaited = false
-        private var lostFlag = false
 
         func append(_ kind: String, _ data: JSONValue) {
             lock.lock(); defer { lock.unlock() }
@@ -263,16 +308,10 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         func markConnected() {
             lock.lock()
             connectedFlag = true
-            lostFlag = false
             let waiters = readyWaiters
             readyWaiters.removeAll()
             lock.unlock()
             waiters.forEach { $0.resume() }
-        }
-
-        var subscriptionLost: Bool {
-            get { lock.lock(); defer { lock.unlock() }; return lostFlag }
-            set { lock.lock(); lostFlag = newValue; lock.unlock() }
         }
 
         /// 等订阅就绪，最多 [timeoutMs]；返回是否就绪。
@@ -337,7 +376,14 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
     private func deliverIn(_ r: Round, _ request: DeliveryRequest, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
         guard let pairingId = currentPairingId() else { return .pairingLost }
         if pairingId != request.pairingId { return .pathFailure("pairing_changed") }
-        let lease = ProviderLease(orderId: request.orderId, leaseToken: request.leaseToken, handle: request.importHandle)
+        let attempt = retries.current(pairingId: pairingId, sequence: UInt64(request.orderId), original: request.leaseToken)
+        // 引擎已有有限重试和网络条件检查；只补足桌面建议中尚未等待的部分，且不占用供数租约。
+        if attempt.delayMs > 0 {
+            try await sleep(attempt.delayMs)
+            try Task.checkCancellation()
+            guard currentPairingId() == pairingId else { return .pathFailure("pairing_changed") }
+        }
+        let lease = ProviderLease(orderId: request.orderId, leaseToken: attempt.token, handle: request.importHandle)
         let reservationId = provider.beginServeReservation()
         let served: ServedProviderLease
         do {
@@ -369,7 +415,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         }
         let details = request.details
         let fetch = FlowFetchRequest(
-            queueSequence: UInt64(request.orderId), pairingId: request.pairingId, leaseToken: request.leaseToken,
+            queueSequence: UInt64(request.orderId), pairingId: request.pairingId, leaseToken: attempt.token,
             contentHash: request.contentHash, fileName: details.fileName, mediaType: details.mimeType, provider: served.ticket,
             captureAtMs: details.captureAtMs, sizeBytes: max(0, details.sizeBytes), source: request.source
         )
@@ -385,19 +431,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
             // 整轮共用一条订阅：offer 之前积压的都是别的 tuple / 上一次尝试的，丢掉。
             r.clearEvents()
             try Task.checkCancellation()
-            let offerReply = try await desktop.offer(fetch)
-            try Task.checkCancellation()
-            switch try flowStatusPollOutcome(offerReply) {
-            case let .completed(receipt):
-                log("Flow resolved by=offer_reply seq=\(fetch.queueSequence)")
-                return try accept(receipt, fetch, served)
-            case .cancelled:
-                provider.pause(served)
-                return .pathFailure("offer_cancelled")
-            case .keepPolling:
-                break
-            }
-            return try await waitForCompletion(r, fetch, tuple, served, request.pairingId, onProgress)
+            return try await waitForCompletion(r, fetch, tuple, served, onProgress)
         } catch {
             if error is CancellationError || Task.isCancelled {
                 // 暂停 / 执行时间被收回 / 断网：停掉原生传输，再同步、有界地告诉桌面「先停，别丢」（flow.suspend）。
@@ -423,129 +457,134 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         }
     }
 
-    /// 短超时的一次 `flow.status`（本地中止 / 订阅丢了之后用）。超时或网络错误 → nil（调用方判路径失败）；
-    /// 桌面可达但拒绝照常抛出，由外层分类。
-    private func quickStatus(_ tuple: FlowTupleRef) async throws -> FlowStatusReply? {
-        let result = await boundedWait(timings.stallStatusTimeoutMs, sleep: sleep) { [desktop] in try await desktop.status(tuple) }
-        switch result {
-        case nil: return nil
-        case let .success(reply)?: return reply
-        case let .failure(e)?:
-            if e is DesktopRejected { throw e }
-            return nil
+    private func resolve(_ reply: FlowStatusReply, _ fetch: FlowFetchRequest, _ served: ServedProviderLease,
+                         viaOffer: Bool, sourceFault: Bool) throws -> DeliveryOutcome? {
+        // 仅四字段核验通过的持久回执可以覆盖源故障。判定前不得改写重提记录。
+        do {
+            switch try flowStatusPollOutcome(reply) {
+            case let .completed(receipt):
+                return try accept(receipt, fetch, served)
+            case _ where sourceFault:
+                break
+            case let .failed(reason, delay):
+                retries.failed(fetch, retryAfterMs: delay)
+                provider.pause(served)
+                if delay != nil { return .pathFailure(reason.description) }
+                let rejected = DesktopRejected(reason: reason, method: viaOffer ? "flow.offer" : "flow.status")
+                pairingLoss.record(pairingId: fetch.pairingId, failure: rejected)
+                if rejected.reasonClass == .itemFailure { return .itemFailure("rejected:\(reason)", retryable: false) }
+                return classifyDeliveryFailure(rejected)
+            case .cancelled:
+                provider.pause(served)
+                return .pathFailure(viaOffer ? "offer_cancelled" : "cancelled")
+            case .keepPolling:
+                return nil
+            }
+        } catch where sourceFault {
+            // 缺失或不匹配的回执不是成功，仍以本地已确认的故障为准。
         }
+        provider.pause(served)
+        return .sourceMissing
     }
 
-    private func waitForCompletion(_ r: Round, _ fetch: FlowFetchRequest, _ tuple: FlowTupleRef, _ served: ServedProviderLease, _ pairingId: String, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
-        // 优先级：推送 → 本地 iroh-blobs 信号 → 有界 status() 兜底。
-        let seq = fetch.queueSequence
+    private func waitForCompletion(_ r: Round, _ fetch: FlowFetchRequest, _ tuple: FlowTupleRef,
+                                   _ served: ServedProviderLease, _ onProgress: @escaping @Sendable (Int64) -> Void) async throws -> DeliveryOutcome {
+        enum Call { case initialOffer, status, reoffer }
+        var call = Call.initialOffer
+        var needsRecovery = false
+        var window = FlowReconciliation()
         var pollIndex = 0
-        var consecutiveStatusFailures = 0
+        var failures = 0
         var lastBytes: Int64 = -1
-        let startedAt = clock()
-        var abortChecked = false
+        var sourceFault = false
+        var shouldPoll = false
+
+        // 退避结束与 RPC 返回都是新的观测点。只认新的正高水位，不把连接事件、重读或零字节当恢复。
+        func observe() {
+            let local = provider.transferStatus(for: served)
+            shouldPoll = window.shouldPoll(local, now: clock(), timings: timings)
+            let fault: SourceFault?
+            switch local {
+            case let .aborted(_, source): fault = source
+            case let .inProgress(_, _, sent, _, source):
+                fault = source
+                if let sent, sent > lastBytes {
+                    lastBytes = sent
+                    onProgress(sent)
+                    if sent > 0 {
+                        failures = 0
+                        if call == .reoffer { call = .status }
+                    }
+                }
+            default: fault = nil
+            }
+            sourceFault = window.phase != .awaitingDesktopCommit && (sourceFault || fault != nil)
+        }
+
         while true {
             try Task.checkCancellation()
-            if currentPairingId() != pairingId {
+            guard currentPairingId() == fetch.pairingId else {
                 provider.pause(served)
                 return .pathFailure("pairing_changed")
             }
-            // 按 tuple 过滤：不是这一张的推送直接丢（整轮共用一条订阅）。
-            var pushed: FlowPushOutcome?
-            while pushed == nil, let (kind, data) = r.popEvent() {
-                pushed = parseFlowPushOutcome(kind: kind, data: data, tuple: tuple)
-            }
-            let local = provider.transferStatus(for: served)
-            // 引用的原图在供数期间被删/改时桌面只会报 fetch_failed，故先检查本地状态（已有完整回执除外）。
-            var fault: SourceFault?
-            switch local {
-            case let .aborted(_, source): fault = source
-            case let .inProgress(_, _, _, _, source): fault = source
-            default: fault = nil
-            }
-            if let fault, !{ if case .delivered? = pushed { return true }; return false }() {
-                log("order \(seq): source \(fault.rawValue) while serving; abandoning as source missing")
-                provider.pause(served)
-                return .sourceMissing
-            }
-            // 本地传输中止（不是源文件的问题）或推送订阅断了且重建失败：立即、短超时问一次桌面；问不到就判路径失败。
-            var suspect: String?
-            if case .aborted = local, !abortChecked { suspect = "local_aborted" } else if r.subscriptionLost { suspect = "subscription_lost" }
-            if let suspect, pushed == nil {
-                if case .aborted = local { abortChecked = true }
-                r.subscriptionLost = false
-                guard let reply = try await quickStatus(tuple) else {
-                    log("order \(seq): \(suspect) and the desktop did not answer flow.status within \(timings.stallStatusTimeoutMs)ms; path failure")
-                    provider.pause(served)
-                    return .pathFailure("desktop_unreachable:\(suspect)")
+            if call != .initialOffer {
+                observe()
+                var hinted = false
+                while let (kind, data) = r.popEvent() {
+                    if parseFlowPushOutcome(kind: kind, data: data, tuple: tuple) != nil { hinted = true }
                 }
-                switch try flowStatusPollOutcome(reply) {
-                case let .completed(receipt): return try accept(receipt, fetch, served)
-                case .cancelled:
-                    provider.pause(served)
-                    return .pathFailure("cancelled")
-                case .keepPolling:
-                    log("order \(seq): \(suspect) but the desktop still reports \(reply.state); waiting")
-                }
-            }
-            if case let .inProgress(_, _, sent?, _, _) = local, sent != lastBytes {
-                lastBytes = sent
-                onProgress(sent)
-            }
-            let elapsed = clock() - startedAt
-            switch flowWaitStep(pushed: pushed, local: local, idleStallThresholdMs: timings.idleStallThresholdMs, byteStallThresholdMs: timings.byteStallThresholdMs, attemptElapsedMs: elapsed) {
-            case let .resolved(outcome):
-                switch outcome {
-                case let .completed(receipt):
-                    log("Flow resolved by=push seq=\(seq)")
-                    return try accept(receipt, fetch, served)
-                case .cancelled:
-                    provider.pause(served)
-                    return .pathFailure("cancelled")
-                case .keepPolling:
+                if !shouldPoll && !hinted && !needsRecovery && !sourceFault && failures == 0 {
+                    try await sleep(timings.localStatusRecheckMs)
                     continue
                 }
-            case let .failed(reason):
-                provider.pause(served)
-                let outcome = classifyPushedFailure(reason)
-                if outcome == .pairingLost { pairingLoss.markLost(pairingId: pairingId) }
-                return outcome
-            case .stalled:
-                // 连接仍在但长期无新文件字节 → 主动断开，路径失败。
-                log("order \(seq): no new file bytes for \(timings.byteStallThresholdMs)ms; disconnecting")
-                provider.pause(served)
-                return .pathFailure("byte_stall")
-            case .keepWaitingForPush:
-                try await sleep(timings.localStatusRecheckMs)
-            case .checkStatusNow:
-                let reply: FlowStatusReply
-                do {
-                    reply = try await desktop.status(tuple)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let rejected as DesktopRejected {
-                    throw rejected
-                } catch {
-                    consecutiveStatusFailures += 1
-                    log("Flow status poll failed seq=\(seq) #\(consecutiveStatusFailures) (\(error))")
-                    if consecutiveStatusFailures >= timings.statusPollMaxConsecutiveFailures { throw error }
-                    try await sleep(pollDelay(pollIndex))
-                    pollIndex += 1
-                    continue
+                if sourceFault { call = .status }
+            }
+            let sentBeforeCall = lastBytes
+            let issued = call
+            let reply: FlowStatusReply
+            do {
+                switch issued {
+                case .initialOffer, .reoffer: reply = try await desktop.offer(fetch)
+                case .status: reply = try await flights.status(tuple, desktop: desktop)
                 }
-                consecutiveStatusFailures = 0
-                switch try flowStatusPollOutcome(reply) {
-                case let .completed(receipt):
-                    log("Flow resolved by=status seq=\(seq)")
-                    return try accept(receipt, fetch, served)
-                case .cancelled:
+            } catch {
+                try Task.checkCancellation()
+                observe()
+                if sourceFault {
                     provider.pause(served)
-                    return .pathFailure("cancelled")
-                case .keepPolling:
-                    // C-11：桌面回 active 就继续等，不判失败（字节停滞由 stalled 兜底）。
-                    try await sleep(pollDelay(pollIndex))
-                    pollIndex += 1
+                    return .sourceMissing
                 }
+                if error is DesktopRejected { throw error }
+                if lastBytes > max(0, sentBeforeCall) {
+                    // 即使 offer 回包丢失，字节已走也证明桌面接到了票，改为对账而不是再次发票。
+                    call = .status
+                    needsRecovery = false
+                } else if issued == .initialOffer {
+                    throw error
+                } else {
+                    failures += 1
+                }
+                log("Flow \(issued) failed seq=\(fetch.queueSequence) #\(failures) (\(error))")
+                if failures >= timings.statusPollMaxConsecutiveFailures {
+                    provider.pause(served)
+                    return .pathFailure("network:\(type(of: error))")
+                }
+                try await sleep(pollDelay(pollIndex))
+                pollIndex += 1
+                continue
+            }
+            try Task.checkCancellation()
+            observe()
+            failures = 0
+            if let outcome = try resolve(reply, fetch, served, viaOffer: issued != .status, sourceFault: sourceFault) { return outcome }
+            // 先允许旧桌面经 status 自行恢复；连续两次无任务，退避后原票重提，不换租约。
+            let idle = reply.state == "active" && !reply.taskRunning
+            call = issued == .status && needsRecovery && idle ? .reoffer : .status
+            needsRecovery = idle
+            if issued == .status {
+                // 推送只加速下一次查询；持续失败提示也不能跳过退避。
+                try await sleep(pollDelay(pollIndex))
+                pollIndex += 1
             }
         }
     }
@@ -558,6 +597,7 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         let completed = try relayFlowCompletion(receipt, fetch)
         // BLOB-03：只在核对通过之后按代次放掉供数占用。
         provider.releaseRetention(served)
+        retries.clear(pairingId: fetch.pairingId, sequence: fetch.queueSequence, token: fetch.leaseToken)
         return .confirmed(completed)
     }
 
@@ -566,11 +606,9 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
         var attempt = 0
         while !Task.isCancelled {
             if attempt > 0 { log("Flow push subscription rebuild #\(attempt)") }
-            let connectedThisAttempt = LockedFlag()
             var reason = "stream_ended"
             do {
                 try await push.subscribe(onConnected: {
-                    connectedThisAttempt.set()
                     r.markConnected()
                 }, onEvent: { kind, data in r.append(kind, data) })
             } catch is CancellationError {
@@ -580,8 +618,6 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
                 reason = "\(error)"
             }
             if Task.isCancelled { return }
-            // 断开之后的重建也没连上：告诉等待循环去问一次桌面（桌面多半不在了）。
-            if attempt >= 1 && !connectedThisAttempt.value { r.subscriptionLost = true }
             let delays = timings.subscriptionRetryDelaysMs
             let retryIn = delays[min(attempt, delays.count - 1)]
             log("Flow push subscription closed attempt=\(attempt) reason=\(reason); retry in \(retryIn)ms")
@@ -592,7 +628,9 @@ public final class FlowDeliveryPort: ItemDelivery, @unchecked Sendable {
 
     public func discardPartial(orderId: Int64, pairingId: String) async {
         guard currentPairingId() != nil else { return }
-        let tuple = FlowTupleRef(queueSequence: UInt64(orderId), pairingId: pairingId, leaseToken: leaseTokenFor(orderId))
+        let attempt = retries.current(pairingId: pairingId, sequence: UInt64(orderId), original: leaseTokenFor(orderId))
+        let tuple = FlowTupleRef(queueSequence: UInt64(orderId), pairingId: pairingId, leaseToken: attempt.token)
+        retries.clear(pairingId: pairingId, sequence: tuple.queueSequence, token: attempt.token)
         await boundedControlCall("flow.cancel_tuple", tuple.queueSequence) { [desktop] in try await desktop.cancelTuple(tuple) }
     }
 }
@@ -606,13 +644,6 @@ private final class OnceFlag: @unchecked Sendable {
         done = true
         return true
     }
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var flag = false
-    func set() { lock.lock(); flag = true; lock.unlock() }
-    var value: Bool { lock.lock(); defer { lock.unlock() }; return flag }
 }
 
 /// `hello` 探测（有超时）：检查桌面可达性、配对代号及健康状态。

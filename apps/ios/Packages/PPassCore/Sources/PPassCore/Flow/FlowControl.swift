@@ -72,10 +72,11 @@ public final class FlowControlStore: FlowControl, @unchecked Sendable {
         var leaseBlockedAtMs: Int64 = 0
         var missingSourceAckAtMs: Int64 = 0
         var retryLadderSpent = false
+        fileprivate var retries: [FlowRetryLeases.Entry]?
 
         init() {}
 
-        enum CodingKeys: String, CodingKey { case paused, waitReason, leaseBlocked, leaseBlockedAtMs, missingSourceAckAtMs, retryLadderSpent }
+        enum CodingKeys: String, CodingKey { case paused, waitReason, leaseBlocked, leaseBlockedAtMs, missingSourceAckAtMs, retryLadderSpent, retries }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -84,6 +85,7 @@ public final class FlowControlStore: FlowControl, @unchecked Sendable {
             leaseBlocked = try c.value(.leaseBlocked, default: "")
             leaseBlockedAtMs = try c.value(.leaseBlockedAtMs, default: 0)
             missingSourceAckAtMs = try c.value(.missingSourceAckAtMs, default: 0)
+            retries = try c.decodeIfPresent([FlowRetryLeases.Entry].self, forKey: .retries)
             retryLadderSpent = try c.value(.retryLadderSpent, default: false)
         }
     }
@@ -146,4 +148,62 @@ public final class FlowControlStore: FlowControl, @unchecked Sendable {
     public func missingSourceAckAt() -> Int64 { load().missingSourceAckAtMs }
 
     public func setMissingSourceAckAt(_ atMs: Int64) { update { $0.missingSourceAckAtMs = atMs } }
+
+    fileprivate var retries: [FlowRetryLeases.Entry] {
+        get { load().retries ?? [] }
+        set { update { $0.retries = newValue.isEmpty ? nil : newValue } }
+    }
+}
+
+/// 只有桌面明确宣告本次尝试失败时才换 token。暂停、普通网络中断和重启继续用原 token。
+/// 复用控制文件，成功或丢弃即移除，断配时只清重提记录，长期遗留的失败记录有界。
+public final class FlowRetryLeases: @unchecked Sendable {
+    fileprivate struct Entry: Codable, Equatable {
+        let pairingId: String
+        let sequence: UInt64
+        let token: String
+        let notBeforeMs: Int64
+    }
+
+    private let lock = NSLock()
+    private let store: FlowControlStore?
+    private var entries: [Entry]
+    private let now: @Sendable () -> Int64
+
+    public init(store: FlowControlStore? = nil, now: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1000) }) {
+        self.store = store
+        entries = store?.retries ?? []
+        self.now = now
+    }
+
+    public func current(pairingId: String, sequence: UInt64, original: String) -> (token: String, delayMs: Int64) {
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = entries.first(where: { $0.pairingId == pairingId && $0.sequence == sequence }) else { return (original, 0) }
+        return (entry.token, max(0, entry.notBeforeMs - now()))
+    }
+
+    public func failed(_ fetch: FlowFetchRequest, retryAfterMs: Int64?) {
+        lock.lock(); defer { lock.unlock() }
+        if let index = entries.firstIndex(where: { $0.pairingId == fetch.pairingId && $0.sequence == fetch.queueSequence }) {
+            guard entries[index].token == fetch.leaseToken else { return }
+            entries.remove(at: index)
+        }
+        entries.append(Entry(pairingId: fetch.pairingId, sequence: fetch.queueSequence, token: UUID().uuidString,
+                             notBeforeMs: now() + (retryAfterMs ?? 0)))
+        if entries.count > 1024 { entries.removeFirst() }
+        store?.retries = entries
+    }
+
+    public func clearAll() {
+        lock.lock(); defer { lock.unlock() }
+        entries.removeAll()
+        store?.retries = []
+    }
+
+    public func clear(pairingId: String, sequence: UInt64, token: String) {
+        lock.lock(); defer { lock.unlock() }
+        guard let index = entries.firstIndex(where: { $0.pairingId == pairingId && $0.sequence == sequence && $0.token == token }) else { return }
+        entries.remove(at: index)
+        store?.retries = entries
+    }
 }

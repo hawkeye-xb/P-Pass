@@ -158,6 +158,7 @@ public func relayFlowCompletion(_ receipt: FlowCompletionReceipt, _ request: Flo
 public enum FlowStatusPollOutcome: Equatable, Sendable {
     case completed(FlowCompletionReceipt)
     case cancelled
+    case failed(DesktopReason, retryAfterMs: Int64?)
     case keepPolling
 }
 
@@ -166,7 +167,11 @@ public func flowStatusPollOutcome(_ reply: FlowStatusReply) throws -> FlowStatus
     case "completed":
         guard let receipt = reply.receipt else { throw InconsistentReply(detail: "flow.status: completed with no receipt") }
         return .completed(receipt)
-    case "cancelled": return .cancelled
+    case "cancelled":
+        guard let reason = reply.failureReason else { return .cancelled }
+        // 有退避时间表示可重提；未给建议时采用引擎的首档退避，防止零间隔重提。
+        let delay = reply.failureClass == "transient" ? Int64(min(max(reply.retryAfterMs ?? 2_000, 1_000), UInt64.max / 1_000_000)) : nil
+        return .failed(DesktopReason(wire: reason), retryAfterMs: delay)
     case "not_found": throw InconsistentReply(detail: "flow.status: daemon has no record of our own grant")
     default: return .keepPolling
     }
@@ -239,32 +244,46 @@ public enum TransferStatus: Equatable, Sendable {
     }
 }
 
-/// 等待循环下一步动作。
-public enum FlowWaitStep: Equatable, Sendable {
-    case resolved(FlowStatusPollOutcome)
-    case failed(DesktopReason)
-    /// 连接仍在但长期无新文件字节，主动断开判路径失败。
-    case stalled
-    case keepWaitingForPush
-    case checkStatusNow
-}
-
-/// 推送优先；本地终态则向桌面查询持久回执；进行中则检查字节停滞与空闲超时。
-public func flowWaitStep(pushed: FlowPushOutcome?, local: TransferStatus, idleStallThresholdMs: Int64, byteStallThresholdMs: Int64, attemptElapsedMs: Int64) -> FlowWaitStep {
-    switch pushed {
-    case let .delivered(receipt)?: return .resolved(.completed(receipt))
-    case let .failed(reason)?: return .failed(reason)
-    case nil: break
+/// 一次 offer 的观测窗口。只决定何时查询，不能结束尝试或释放供数。
+struct FlowReconciliation {
+    enum Phase: Equatable {
+        case unsupported, awaitingFirstByte, transferring, awaitingDesktopCommit
     }
-    switch local {
-    case .completed, .aborted, .noLease:
-        return .checkStatusNow
-    case let .inProgress(connected, idleForMs, _, byteIdleForMs, _):
-        let sinceBytes = byteIdleForMs ?? attemptElapsedMs
-        if sinceBytes >= byteStallThresholdMs { return .stalled }
-        if connected { return .keepWaitingForPush }
-        if (idleForMs ?? attemptElapsedMs) >= idleStallThresholdMs { return .checkStatusNow }
-        return .keepWaitingForPush
+
+    private(set) var phase: Phase = .unsupported
+    private var highWater: Int64 = 0
+    private var lastTick: Int64?
+    private var idleMs: Int64 = 0
+    private var reconciling = false
+
+    mutating func shouldPoll(_ local: TransferStatus, now: Int64, timings: DeliveryTimings) -> Bool {
+        if phase == .awaitingDesktopCommit { return true }
+        let delta = now - (lastTick ?? now)
+        lastTick = now
+        // 前台恢复、后台冻结或一次阻塞跨过多个采样周期：从当前样本重新观察完整窗口。
+        if delta < 0 || delta > max(2_000, timings.localStatusRecheckMs * 4) { idleMs = 0 }
+        else { idleMs += delta }
+        switch local {
+        case .completed:
+            phase = .awaitingDesktopCommit
+            return true
+        case .aborted, .noLease:
+            return true
+        case let .inProgress(_, _, sent, idle, _):
+            if let sent, sent > highWater {
+                highWater = sent
+                reconciling = false
+                phase = .transferring
+                idleMs = 0
+            } else if phase == .unsupported {
+                guard sent != nil || idle != nil else { return true }
+                phase = .awaitingFirstByte
+                idleMs = 0
+            }
+            let threshold = phase == .awaitingFirstByte ? timings.firstByteReconcileThresholdMs : timings.transferStallReconcileThresholdMs
+            if idleMs >= threshold { reconciling = true }
+            return reconciling
+        }
     }
 }
 
@@ -276,18 +295,16 @@ public func nextStatusPollDelayMs(_ index: Int) -> Int64 {
 
 /// 传输端口时间参数。
 public struct DeliveryTimings: Sendable {
-    /// 无人来连时去问桌面的空闲阈值。
-    public var idleStallThresholdMs: Int64 = 15_000
-    /// 连接还在但无新文件字节时的路径失败阈值。
-    public var byteStallThresholdMs: Int64 = 180_000
+    /// 已知支持采样但还没有首字节时的对账阈值。
+    public var firstByteReconcileThresholdMs: Int64 = 15_000
+    /// 高水位停止前进时的对账阈值。
+    public var transferStallReconcileThresholdMs: Int64 = 180_000
     /// 推送订阅断开后的重建退避（封顶 10 s）。
     public var subscriptionRetryDelaysMs: [Int64] = [1_000, 2_000, 5_000, 10_000]
     /// 等待循环多久重读一次本地信号。
     public var localStatusRecheckMs: Int64 = 500
     /// 每轮首张 offer 之前最多等订阅就绪多久（超时照样 offer，status 兜底）。
     public var subscriptionReadyTimeoutMs: Int64 = 2_000
-    /// 本地中止 / 推送订阅丢了之后那一次 `flow.status` 最多等多久。
-    public var stallStatusTimeoutMs: Int64 = 3_000
     /// `flow.suspend` / `flow.cancel_tuple` 最多等多久（暂停不能被一次 15 秒的连接超时卡住）。
     public var controlCallTimeoutMs: Int64 = 3_000
     /// 连着这么多次状态往返失败就放弃这次尝试（路径失败）。
