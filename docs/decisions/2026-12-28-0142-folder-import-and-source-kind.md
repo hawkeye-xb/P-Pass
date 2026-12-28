@@ -20,7 +20,7 @@
    - `FolderMediaSource.inScope(after:limit:)`（`:144-163`）每次分页都重新调用 `self.scan()` 全量递归枚举，多页遍历期间目录变更会导致漏项或重复，且无单轮稳定快照绑定。
 4. **iOS 存在手抄 `FlowFetchRequestV2` 双轨协议，且桌面 `flow_delivery` 丢失 `source_kind` / `source_album` / `capture_at_ms`**：
    - `apps/ios/PPass/Live/TimelineWireV2.swift:118-159` 与 `SourceAlbumResolver.swift:84-116` 手抄一份 `FlowFetchRequestV2`，不仅漏传 `source_kind` 与 `pair_*` 字段，还与 `PPassCore/Proto/Messages.swift:710-747` 权威 `FlowFetchRequest` 产生双轨漂移。
-   - `crates/storage/src/flow_delivery_repo.rs:18-37` 的 `FlowGrant` 未持久化 `source_kind`、`source_album`、`capture_at_ms`；`crates/daemon/src/flow_delivery.rs:3688-3707` 的 `resume_request` 将 `capture_at_ms` 硬编码为 `0` 且无 `source_album`；`source_hint_for_grant`（`:3915-3933`）只认 `"picked"` 与 `"library"`，导致 `source_kind = "folder"` 首次传输和 daemon 重启续传时双双退化为 `"library"`，并丢失拍摄时间与相册归属。
+   - `crates/storage/src/flow_delivery_repo.rs:18-37` 的 `FlowGrant` 未持久化 `source_kind`、`source_album`、`capture_at_ms`；`crates/daemon/src/flow_delivery.rs:3688-3707` 的 `resume_request` 将 `capture_at_ms` 硬编码为 `0` 且无 `source_album`；`source_hint_for_grant`（`:3915-3933`）只认 `"picked"` 与 `"library"`。因此，`source_kind = "folder"` 在首次传输与 daemon 重启续传时双双丢失并退化为 `"library"`；拍摄时间（`capture_at_ms`）在首次传输时并未丢失，仅在 daemon 重启后的 `resume_request` 续传路径丢失（被硬编码为 `0`），同时重启续传亦丢失 `source_album` 归属。
 
 ## 第一性原理本质与标准解
 
@@ -63,8 +63,8 @@
   - **Unicode NFC/NFD 归一化与存量 Registry 兼容**：
     - 新建相对路径统一按 **NFC（`precomposedStringWithCanonicalMapping`）** 规范化后逐段校验（拒绝 `.`、`..`、空段与绝对路径），保证 APFS/HFS+ 下相同文件名在 NFC/NFD 间稳定映射为同一个 `opaqueItemId`，且与 `MediaOrder` 的 UTF-8 字节序一致。
     - 对 `FolderRegistry` 历史上已按原始字节（可能为 NFD）落盘的 `items` 映射：**启动/查询时执行无损兼容查找**（先按精确 UTF-8 字节匹配，未命中再按 NFC 规范化键回退匹配已有 `opaqueItemId`，复用原 `opaqueItemId` 不产生重复 ID 或假 `Missing`，仅当同一目录下真存在 NFC 冲突双文件时保持原始字节区分并记诊断日志）。
-  - **分页枚举绑定单轮稳定快照**：`FolderMediaSource` 为每轮对账物化一次有序快照（`RoundSnapshot`，按 `mediaId` UTF-8 字节序排序，绑定轮次 ID / 过期失效或 `after == nil` 时刷新），同一轮内 `inScope(after:limit:)` 的后续分页直接切分该稳定快照，不再每页重扫整棵目录树；轮次结束或 `markScanDirty` 时释放快照。
-- **反例**：`/var/mobile/...` 根与 `/private/var/mobile/...` 子项截出坏路径；`/Root` 误匹配 `/Root2/a.mov`；目录内符号链接指向根外文件被放行；分页过程中每页重复 `FileManager.enumerator` 全量扫描导致跳项；或已有 NFD 旧映射在升级后被当成新文件重传或旧文件误判 `Missing`。
+  - **分页枚举绑定单轮稳定快照与未密封禁判缺席**：`FolderMediaSource` 为每轮对账物化一次有序快照（`RoundSnapshot`，按 `mediaId` UTF-8 字节序排序，绑定轮次 ID / 过期失效或 `after == nil` 时刷新），同一轮内 `inScope(after:limit:)` 的后续分页直接切分该稳定快照，不再每页重扫整棵目录树；轮次结束或 `markScanDirty` 时释放快照。**硬约束**：单轮分页快照若因后台中断、取消或枚举异常未能完成全量枚举密封（`sealed == false`），**严禁用于 `Missing` 缺席判定**，必须丢弃并在下一轮重建完整快照；目录或文件的权限错误（如授权失效、EACCES/EPERM、书签不可达）一律归类为 `SourceUnavailable` 或显式读取错误，**严禁冒充 `Missing` 误判源文件已删除**。
+- **反例**：`/var/mobile/...` 根与 `/private/var/mobile/...` 子项截出坏路径；`/Root` 误匹配 `/Root2/a.mov`；目录内符号链接指向根外文件被放行；分页过程中每页重复 `FileManager.enumerator` 全量扫描导致跳项；后台中断导致的未密封半截快照被用来把未扫到的文件标成 `Missing`；目录/文件权限错误被静默吞掉冒充 `Missing`；或已有 NFD 旧映射在升级后被当成新文件重传或旧文件误判 `Missing`。
 
 ### `INV-2482-4`（单一 `flow.offer` 协议源、契约防漂移与桌面 `flow_delivery` 元数据自包含持久化）
 
@@ -125,7 +125,7 @@
 | --- | --- | --- |
 | `INV-2482-1` | E1/E2（Rust `transport` + iOS `PPassTests`） | ① `reference_only = true` 面对 `IdentityMismatch` / `HeadMismatch` / `SharedReference` / `ReferenceFailed` 返回 `ReferenceRejected` 且 `blobs/` 0 字节写入（反证：去掉前置拦截后 `.data` 文件出现）；② `<= 16 KiB` 小文件内联正常通过、`AlreadyInStore` 走去重/拒绝不复制；③ 确定性拒绝仅调用 1 次 FFI（非 4 次）；④ 并发同 hash 多 `importId` 释放其一时另一 `FolderScopeLease` 仍有效，全出口关闭无泄漏。 |
 | `INV-2482-2` | E1/E2（`PPassCoreTests` + `PPassTests`） | ① 模拟写入中文件持续变长触发 `ChangedDuringImport` / `SourceFault::Changed`：断言状态非 `SKIPPED_SOURCE_MISSING`、`attempts == 0`、`next_retry_at_ms` 按 `5s → 15s → 30s → 60s` 推进；② 同目录稳定文件在写入中文件冷却期间正常完成传输；③ 超 `MAX_CHANGE_RETRIES` 进入需关注提示态；④ 后台租约将到期时写 checkpoint 正常结轮；⑤ 冷却中文件被删除后下轮迁移至 `SKIPPED_SOURCE_MISSING`。 |
-| `INV-2482-3` | E1/E2（iOS `PPassTests`） | 覆盖上表全部 8 类路径边界用例 + 存量 NFD `FolderRegistry` 迁移兼容复用 `opaqueItemId` + 分页 `RoundSnapshot` 稳定性测试（反证：恢复 `dropFirst` 或去掉快照后相应测试变红）。 |
+| `INV-2482-3` | E1/E2（iOS `PPassTests`） | 覆盖上表全部 8 类路径边界用例 + 存量 NFD `FolderRegistry` 迁移兼容复用 `opaqueItemId` + 分页 `RoundSnapshot` 稳定性测试 + 后台中断未密封快照禁判 `Missing`（丢弃重建）与权限错误不冒充 `Missing` 反证（反证：恢复 `dropFirst`、去掉快照密封门禁或将权限错误归入 `Missing` 后相应测试变红）。 |
 | `INV-2482-4` | E1/E2（Rust `storage`/`daemon` + iOS `PPassTests`） | ① Rust ↔ Swift `FlowFetchRequest` JSON 契约测试校验 `source_kind`/`source_album`/`capture_at_ms`/`pair_*` 全部存在，且仓内不再存在 `FlowFetchRequestV2`；② SQLite 迁移测试验证旧库升新表、旧 INSERT 默认值、旧 UPDATE 不擦列；③ 桌面首次入库、去重快路、rebind、daemon 重启 `resume_request` 四个路径均完整保留 `source_kind = "folder"`、`source_album` 与 `capture_at_ms`，并刷新虚拟相册快照。 |
 | `INV-2482-5` | E2（Rust `daemon` 契约测试） | 「旧手机缺省 `source_kind` → 新桌面推导 `library`/`picked`」「新手机带 `source_kind = "folder"` → 旧结构反序列化兼容」双向测试全绿。 |
 | 真机闭环 | E3（iPhone 17e + macOS/Win 桌面） | Blackmagic Camera 真实目录多 GB ProRes 录制中/封片后备份：验证 `by_reference = true`、App 沙盒 `du -sh` 占盘 1x 无拷贝增长、录制中视频冷却后自动传完、重启桌面续传后 `asset_source.source_kind == "folder"` 且拍摄时间与相册名不丢失。 |
