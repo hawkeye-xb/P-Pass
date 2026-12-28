@@ -762,14 +762,6 @@ impl FlowTaskRegistry {
         }
     }
 
-    /// 跨等待后校验 `reserved_gen` 仍为当前预约。
-    fn is_reserved_current(&self, key: &TupleSlotKey, reserved_gen: u64) -> bool {
-        let slots = self.slots.lock().expect("flow task registry lock");
-        slots
-            .get(key)
-            .is_some_and(|s| s.reserved_gen == reserved_gen && !s.committing)
-    }
-
     /// 跨等待后核对 `reserved_gen` 仍当前并安装新后台任务所有权；失配返 `None`。
     fn install_task_if_reserved(
         &self,
@@ -863,6 +855,57 @@ impl FlowTaskRegistry {
             key: key.clone(),
             owner_gen,
         })
+    }
+
+    /// 内联坏件重开 CAS 前的提交门：仅当 `reserved_gen` 仍当前且无任务/提交在途时置 `committing = true`
+    /// 并绑定 `owner_gen = reserved_gen` 与 `lease_token`，使并发 `cancel_for_tuple` 必须等重开与安装完成。
+    fn enter_commit_if_reserved(
+        &self,
+        key: &TupleSlotKey,
+        reserved_gen: u64,
+        lease_token: String,
+    ) -> Option<CommitGuard> {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots.get_mut(key)?;
+        if slot.reserved_gen != reserved_gen || slot.committing || slot.task_running {
+            return None;
+        }
+        slot.owner_gen = reserved_gen;
+        slot.lease_token = lease_token;
+        slot.committing = true;
+        Some(CommitGuard {
+            tasks: self.clone(),
+            key: key.clone(),
+            owner_gen: reserved_gen,
+        })
+    }
+
+    /// 在持有 `enter_commit_if_reserved` 的 `CommitGuard` 期间原子安装新后台任务所有权。
+    fn install_task_while_committing(
+        &self,
+        key: &TupleSlotKey,
+        owner_gen: u64,
+        lease_token: String,
+        phase: TupleOwnerPhase,
+    ) -> Option<(u64, CancellationToken, CancellationToken)> {
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let slot = slots.get_mut(key)?;
+        if slot.owner_gen != owner_gen
+            || slot.reserved_gen != owner_gen
+            || !slot.committing
+            || slot.task_running
+        {
+            return None;
+        }
+        let cancel = CancellationToken::new();
+        let exited = CancellationToken::new();
+        slot.lease_token = lease_token;
+        slot.phase = Some(phase);
+        slot.cancel = cancel.clone();
+        slot.exited = Some(exited.clone());
+        slot.task_running = true;
+        slot.ready_once = None;
+        Some((owner_gen, cancel, exited))
     }
 
     fn leave_commit(&self, key: &TupleSlotKey, owner_gen: u64) {
@@ -1896,7 +1939,11 @@ impl FlowDelivery {
                     drop(root_handle);
                     let reservation = self.admit_and_reserve(&hash, request.size_bytes).await?;
                     let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
-                    if !self.tasks.is_reserved_current(&slot_key, my_res) {
+                    let Some(reopen_guard) = self.tasks.enter_commit_if_reserved(
+                        &slot_key,
+                        my_res,
+                        grant.lease_token.clone(),
+                    ) else {
                         drop(reservation);
                         return self
                             .status(
@@ -1908,23 +1955,26 @@ impl FlowDelivery {
                                 },
                             )
                             .await;
-                    }
+                    };
                     let reopened = self
                         .db
                         .reopen_corrupt_completed_flow_grant_cas(&grant, &db_snap, (self.now)())
                         .await
                         .map_err(storage_error)?;
                     if !reopened {
+                        drop(reopen_guard);
                         drop(reservation);
                         continue;
                     }
                     let stored = self.matching_grant(&grant).await?;
-                    if let Some((owner_gen, cancel, exited)) = self.tasks.install_task_if_reserved(
+                    let spawned = self.tasks.install_task_while_committing(
                         &slot_key,
                         my_res,
                         stored.lease_token.clone(),
                         TupleOwnerPhase::ActiveDelivery,
-                    ) {
+                    );
+                    drop(reopen_guard);
+                    if let Some((owner_gen, cancel, exited)) = spawned {
                         self.spawn_fetch_task_owned(
                             peer,
                             slot_key,
@@ -2422,9 +2472,9 @@ impl FlowDelivery {
                 return;
             }
         };
-        if !self.tasks.is_current_owner_and_live(&slot_key, owner_gen) {
+        let Some(reopen_guard) = self.tasks.enter_commit(&slot_key, owner_gen) else {
             return;
-        }
+        };
         let reopened = match self
             .db
             .reopen_corrupt_completed_flow_grant_cas(&grant, &db_snap, (self.now)())
@@ -2432,6 +2482,7 @@ impl FlowDelivery {
         {
             Ok(ok) => ok,
             Err(e) => {
+                drop(reopen_guard);
                 self.emit_flow_failed(peer, &grant, &storage_error(e));
                 return;
             }
@@ -2442,15 +2493,18 @@ impl FlowDelivery {
         let stored = match self.matching_grant(&grant).await {
             Ok(g) => g,
             Err(e) => {
+                drop(reopen_guard);
                 self.emit_flow_failed(peer, &grant, &e);
                 return;
             }
         };
-        if !self.tasks.promote_verify_to_active_if_owner(
+        let promoted = self.tasks.promote_verify_to_active_if_owner(
             &slot_key,
             owner_gen,
             stored.lease_token.clone(),
-        ) {
+        );
+        drop(reopen_guard);
+        if !promoted {
             return;
         }
         let _reservation = reservation;
@@ -2825,12 +2879,19 @@ impl FlowDelivery {
         }
         let staged_name = self.staged_file_name(grant, owner_gen);
         let staged_abs = self.staging.join(&staged_name);
-        let export_res = tokio::select! {
-            res = self.blobs.export_to(hash, &staged_abs) => res,
-            _ = cancel.cancelled() => {
-                let _ = std::fs::remove_file(&staged_abs);
-                let _ = std::fs::remove_file(transport::export_temp_path(&staged_abs));
-                return Err(DeliveryError::Cancelled);
+        let export_res = {
+            let export_fut = self.blobs.export_to(hash, &staged_abs);
+            tokio::pin!(export_fut);
+            tokio::select! {
+                res = &mut export_fut => res,
+                _ = cancel.cancelled() => {
+                    // 丢弃 export_to 不会终止底层 iroh-blobs 导出任务：先等它结束，
+                    // 再在磁盘预约仍有效时彻底清理暂存与 .export 临时文件。
+                    let _ = export_fut.await;
+                    let _ = std::fs::remove_file(&staged_abs);
+                    let _ = std::fs::remove_file(transport::export_temp_path(&staged_abs));
+                    return Err(DeliveryError::Cancelled);
+                }
             }
         };
         if let Err(e) = export_res {
