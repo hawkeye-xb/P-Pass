@@ -303,7 +303,6 @@ final class AlbumsAndBatchStateTests: XCTestCase {
         L.apply(.zh, defaults: defaults)
 
         let gate = AsyncSuspensionGate()
-        let delivered = AsyncDeliveryTracker()
         let entries = (0..<6).map { idx in
             AlbumEntry(
                 item: TimelineItem(
@@ -319,7 +318,7 @@ final class AlbumsAndBatchStateTests: XCTestCase {
                 addedAt: Int64(idx + 1)
             )
         }
-        let albumService = GatedAlbumItemsService(entries: entries, gate: gate, tracker: delivered)
+        let albumService = GatedAlbumItemsService(entries: entries, gate: gate)
         let fake = FakeBackend.make(.normal)
         let backend = Backend(
             isDemo: true,
@@ -369,11 +368,17 @@ final class AlbumsAndBatchStateTests: XCTestCase {
             "加载完成前空 source 相册不应渲染右侧空 PlatterView 胶囊。\n\(describeNavBar(navBar, navController: navController))"
         )
 
-        // 阶段 2：放行异步加载返回 6 张照片（hasItems: false -> true），走自然 RunLoop 更新周期（含 1.0s 稳定窗口）后，
-        // 顶栏必须动态插入非零高度的可见更多菜单控件。
+        // 阶段 2：服务返回后，详情页还要在 MainActor 写入 entries，SwiftUI 才会更新顶栏。
+        // 不在主线程嵌套跑 RunLoop；异步等真实菜单与胶囊同时可见，超时后由下方断言给出现场。
         await gate.release()
-        await delivered.waitUntilDelivered()
-        pumpNaturalRunLoop(duration: 1.0)
+        let menuVisible = XCTNSPredicateExpectation(predicate: NSPredicate { [self] _, _ in
+            MainActor.assumeIsolated {
+                let controls = trailingNavBarControls(in: navBar, window: window)
+                return controls.count == 1 && controls[0].hasMenu && controls[0].frameInWindow.height > 10
+                    && trailingPlatterCount(in: navBar, window: window) >= 1
+            }
+        }, object: nil)
+        await fulfillment(of: [menuVisible], timeout: 5)
 
         let trailingControls = trailingNavBarControls(in: navBar, window: window)
         XCTAssertEqual(
@@ -1979,41 +1984,19 @@ private final class StubLocalNodeTimeline: TimelineSource {
     func localNodeId() -> String? { nodeId }
 }
 
-private actor AsyncDeliveryTracker {
-    private var delivered = false
-    private var waiter: CheckedContinuation<Void, Never>?
-
-    func markDelivered() {
-        delivered = true
-        let pending = waiter
-        waiter = nil
-        pending?.resume()
-    }
-
-    func waitUntilDelivered() async {
-        if delivered { return }
-        await withCheckedContinuation { cont in
-            waiter = cont
-        }
-    }
-}
-
 private final class GatedAlbumItemsService: AlbumService {
     private let entries: [AlbumEntry]
     private let gate: AsyncSuspensionGate
-    private let tracker: AsyncDeliveryTracker
 
-    init(entries: [AlbumEntry], gate: AsyncSuspensionGate, tracker: AsyncDeliveryTracker) {
+    init(entries: [AlbumEntry], gate: AsyncSuspensionGate) {
         self.entries = entries
         self.gate = gate
-        self.tracker = tracker
     }
 
     func cachedAlbums() -> [AlbumSummaryV2] { [] }
     func listAlbums() async throws -> [AlbumSummaryV2] { [] }
     func items(albumId: String, cursor: String?) async throws -> AlbumItemsPage {
         await gate.awaitGate()
-        await tracker.markDelivered()
         return AlbumItemsPage(albumId: albumId, albumsRev: 1, entries: entries, nextCursor: nil)
     }
     func createSharedAlbum(name: String) async throws -> AlbumSummaryV2 {
