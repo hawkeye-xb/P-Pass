@@ -335,13 +335,12 @@ internal class NativeFlowDeliveryPort(
     private val clock: () -> Long = System::nanoTime.let { nano -> { nano() / 1_000_000 } },
     /** 发给桌面的控制面请求（suspend / cancel_tuple）跑在这里，调用方只有界地等结果。 */
     private val sideEffects: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-    private val idleStallThresholdMs: Long = LOCAL_IDLE_STALL_THRESHOLD_MS,
-    private val byteStallThresholdMs: Long = BYTE_STALL_THRESHOLD_MS,
+    private val attempts: FlowAttempts = FlowAttempts(),
     private val subscriptionRetryDelaysMs: LongArray = SUBSCRIPTION_RETRY_DELAYS_MS,
     private val subscriptionReadyTimeoutMs: Long = SUBSCRIPTION_READY_TIMEOUT_MS,
     private val controlCallTimeoutMs: Long = CONTROL_CALL_TIMEOUT_MS,
-    private val stallStatusTimeoutMs: Long = STALL_STATUS_TIMEOUT_MS,
 ) : ItemDelivery {
+    private val flights = FlowStatusFlights(sideEffects)
     private val pairingIdGuard = FlowDeliveryPairingIdGuard(pairing)
 
     /** 一轮的推送订阅：缓冲无界（整轮共用，旧 tuple 的推送不许把要等的那条挤掉），按 tuple 过滤。 */
@@ -351,9 +350,6 @@ internal class NativeFlowDeliveryPort(
 
         /** 首张 offer 之前等过订阅就绪了没有（只等一次）。 */
         var readyAwaited = false
-
-        /** 订阅断了、而且至少一次重建也没连上：等待循环要马上问一次桌面（桌面多半不在了）。 */
-        @Volatile var subscriptionLost = false
     }
 
     @Volatile private var round: Round? = null
@@ -383,9 +379,11 @@ internal class NativeFlowDeliveryPort(
     private suspend fun deliverIn(r: Round, request: DeliveryRequest, onProgress: (Long) -> Unit): DeliveryOutcome {
         val currentPairing = pairing() ?: return DeliveryOutcome.PairingLost
         if (currentPairing.pairingId != request.pairingId.value) return DeliveryOutcome.PathFailure("pairing_changed")
+        val token = attempts.ready(request.pairingId.value, request.orderId, clock)
+        if (!pairingIdGuard.isCurrent(request.pairingId)) return DeliveryOutcome.PathFailure("pairing_changed")
         val lease = ProviderLease(
             orderId = request.orderId,
-            leaseToken = request.leaseToken,
+            leaseToken = token,
             contentHash = request.contentHash,
             importId = request.importId,
             revokeEpoch = request.revokeEpoch,
@@ -420,7 +418,7 @@ internal class NativeFlowDeliveryPort(
         val fetch = FlowFetchRequest(
             queueSequence = request.orderId,
             pairingId = request.pairingId.value,
-            leaseToken = request.leaseToken,
+            leaseToken = token,
             contentHash = request.contentHash,
             fileName = request.details.fileName.ifBlank { request.details.uri.substringAfterLast('/') },
             mediaType = request.details.mimeType,
@@ -447,18 +445,7 @@ internal class NativeFlowDeliveryPort(
             val offerReply = client.offer(fetch)
             log.log("Flow offer replied seq=${fetch.queueSequence} state=${offerReply.state} inMs=${clock() - offerAt}")
             // Terminal state may already ride back on the offer reply (dedup / rebind).
-            when (val immediate = flowStatusPollOutcome(offerReply)) {
-                is FlowStatusPollOutcome.Completed -> {
-                    log.log("Flow resolved by=offer_reply seq=${fetch.queueSequence}")
-                    return accept(immediate.receipt, fetch, served)
-                }
-                FlowStatusPollOutcome.Cancelled -> {
-                    bridge.pause(served)
-                    return DeliveryOutcome.PathFailure("offer_cancelled")
-                }
-                FlowStatusPollOutcome.KeepPolling -> Unit
-            }
-            waitForCompletion(r, client, fetch, tuple, served, request.pairingId, onProgress)
+            waitForCompletion(r, client, fetch, tuple, served, request.pairingId, onProgress, offerReply)
         } catch (cancelled: CancellationException) {
             // 暂停 / FGS 被收走 / 断网：停掉本次代次原生传输，再同步、有界地告诉桌面「先停，别丢」（flow.suspend）。
             // 半截在桌面保持受保护，续传只补缺的。取消本身照样抛出去。
@@ -475,17 +462,6 @@ internal class NativeFlowDeliveryPort(
                 log.log("order ${request.orderId}: delivery ended with $it (${failure.javaClass.simpleName}: ${failure.message})")
             }
         }
-    }
-
-    /**
-     * 短超时的一次 `flow.status`（本地中止 / 订阅丢了之后用）。超时或网络错误 → null（调用方判路径失败）；
-     * 桌面可达但拒绝（[DesktopRejectedException]）照常抛出，由外层分类。与 [boundedControlCall] 一样只有界地等结果。
-     */
-    private suspend fun quickStatus(desktop: FlowReceiptClient, tuple: FlowTupleRef): FlowStatusReply? {
-        val job = sideEffects.async { runCatching { desktop.status(tuple) } }
-        val result = withTimeoutOrNull(stallStatusTimeoutMs) { job.await() } ?: return null
-        result.exceptionOrNull()?.let { if (it is DesktopRejectedException) throw it }
-        return result.getOrNull()
     }
 
     /**
@@ -510,142 +486,102 @@ internal class NativeFlowDeliveryPort(
         served: ServedProviderLease,
         pid: PairingId,
         onProgress: (Long) -> Unit,
+        offerReply: FlowStatusReply,
     ): DeliveryOutcome {
-        // Priority order: push, local iroh-blobs signal, then bounded status() check.
         val seq = fetch.queueSequence
-        var pollDelayIndex = 0
-        var consecutiveStatusFailures = 0
+        val monitor = FlowReconciliation()
+        var pollIndex = 0
+        var failures = 0
         var lastBytes = -1L
-        val attemptStartedAt = clock()
-        var localDoneAt: Long? = null
-        var abortChecked = false
+        var nextPollAt = 0L
+        var reply = offerReply
+        var fromOffer = true
+        var sourceFault = false
         while (true) {
             if (!pairingIdGuard.isCurrent(pid)) {
                 bridge.pause(served)
                 return DeliveryOutcome.PathFailure("pairing_changed")
             }
-            // 按 tuple 过滤：不是这一张的推送直接丢（整轮共用一条订阅）。
-            var pushed: FlowPushOutcome? = null
-            while (pushed == null) {
-                val (kind, data) = r.events.tryReceive().getOrNull() ?: break
-                pushed = parseFlowPushOutcome(kind, data, tuple)
-                log.log("Flow push received kind=$kind seq=$seq matched=${pushed != null} elapsedMs=${clock() - attemptStartedAt}")
+            when (val outcome = flowStatusPollOutcome(reply)) {
+                is FlowStatusPollOutcome.Completed -> {
+                    log.log("Flow resolved by=${if (fromOffer) "offer_reply" else "status"} seq=$seq")
+                    return accept(outcome.receipt, fetch, served)
+                }
+                is FlowStatusPollOutcome.Failed -> {
+                    val retry = outcome.retryAfterMs
+                    attempts.failed(tuple, retry?.let { clock().coerceAtMost(Long.MAX_VALUE - it) + it })
+                    bridge.pause(served)
+                    if (retry != null) return DeliveryOutcome.PathFailure(outcome.reason)
+                    val failure = deliveryOutcomeOf(outcome.reason, REJECTED)
+                    if (failure == DeliveryOutcome.PairingLost) flowDeliveryPairingLoss.recordLost(pid)
+                    return if (failure is DeliveryOutcome.ItemFailure) failure.copy(permanent = true) else failure
+                }
+                FlowStatusPollOutcome.Cancelled -> {
+                    bridge.pause(served)
+                    return DeliveryOutcome.PathFailure(if (fromOffer) "offer_cancelled" else "cancelled")
+                }
+                FlowStatusPollOutcome.KeepPolling -> Unit
             }
-            val local = bridge.transferStatus(served)
-            // 引用的原图在供数期间被删/被改时桌面只会报 fetch_failed，须优先识别本地源缺失（完整回执已做 BLAKE3 校验的除外）。
-            val fault = (local as? TransferStatus.Aborted)?.source ?: (local as? TransferStatus.InProgress)?.source
-            if (fault != null && pushed !is FlowPushOutcome.Delivered) {
-                log.log("order $seq: source ${fault.name.lowercase()} while serving; abandoning as source missing")
+            if (sourceFault) {
                 bridge.pause(served)
                 return DeliveryOutcome.SourceMissing
             }
-            // 本地传输中止（不是源文件的问题）或推送订阅断了且重建失败：桌面多半不在了（后台服务被停、断网）。
-            // 立即、短超时问一次桌面状态；问不到就判路径失败——不再沿着 1→8 秒的退避一直等回执、进度条卡住。
-            val suspect = when {
-                local is TransferStatus.Aborted && !abortChecked -> "local_aborted"
-                r.subscriptionLost -> "subscription_lost"
-                else -> null
+            // 旧桌面丢了任务：复用同一 ticket 退避重提，绝不因 active 停供。
+            val noTask = reply.state == "active" && !reply.taskRunning
+            if (!fromOffer && noTask) {
+                delay(nextStatusPollDelayMs(pollIndex++))
+                if (!pairingIdGuard.isCurrent(pid)) continue
+                reply = desktop.offer(fetch)
+                fromOffer = true
+                continue
             }
-            if (suspect != null && pushed == null) {
-                if (local is TransferStatus.Aborted) abortChecked = true
-                r.subscriptionLost = false
-                val reply = quickStatus(desktop, tuple)
-                if (reply == null) {
-                    log.log("order $seq: $suspect and the desktop did not answer flow.status within ${stallStatusTimeoutMs}ms; path failure")
-                    bridge.pause(served)
-                    return DeliveryOutcome.PathFailure("desktop_unreachable:$suspect")
+            // 两种推送都只加速对账，不以通知的回执或失败码结账。
+            while (true) {
+                var hint = false
+                while (true) {
+                    val (kind, data) = r.events.tryReceive().getOrNull() ?: break
+                    if (parseFlowPushOutcome(kind, data, tuple) != null) hint = true
                 }
-                when (val outcome = flowStatusPollOutcome(reply)) {
-                    is FlowStatusPollOutcome.Completed -> {
-                        log.log("Flow resolved by=status seq=$seq after $suspect")
-                        return accept(outcome.receipt, fetch, served)
-                    }
-                    FlowStatusPollOutcome.Cancelled -> {
-                        bridge.pause(served)
-                        return DeliveryOutcome.PathFailure("cancelled")
-                    }
-                    // 桌面还在、说 active：照现有逻辑继续等（status 兜底 / 字节停滞）。
-                    FlowStatusPollOutcome.KeepPolling -> log.log("order $seq: $suspect but the desktop still reports ${reply.state}; waiting")
-                }
-            }
-            if (localDoneAt == null && (local is TransferStatus.Completed || local is TransferStatus.Aborted)) {
-                localDoneAt = clock()
-                log.log("Flow local transfer ended seq=$seq local=$local elapsedMs=${localDoneAt - attemptStartedAt}; waiting for desktop receipt")
-            }
-            (local as? TransferStatus.InProgress)?.bytesSent?.let { sent ->
-                if (sent != lastBytes) {
+                val local = bridge.transferStatus(served)
+                sourceFault = (local as? TransferStatus.Aborted)?.source != null ||
+                    (local as? TransferStatus.InProgress)?.source != null
+                val sent = if (local is TransferStatus.Completed) fetch.sizeBytes else (local as? TransferStatus.InProgress)?.bytesSent
+                if (sent != null && sent > lastBytes) {
                     lastBytes = sent
                     onProgress(sent)
                 }
-            }
-            // 本地传输完成时补发一次满字节进度（Completed 帧不含字节数，避免等待回执期间卡在 99%）。
-            if (local is TransferStatus.Completed && fetch.sizeBytes > 0 && lastBytes < fetch.sizeBytes) {
-                lastBytes = fetch.sizeBytes
-                onProgress(fetch.sizeBytes)
-            }
-            val elapsed = clock() - attemptStartedAt
-            when (val step = flowWaitStep(pushed, local, idleStallThresholdMs, byteStallThresholdMs, elapsed)) {
-                is FlowWaitStep.Resolved -> when (val outcome = step.outcome) {
-                    is FlowStatusPollOutcome.Completed -> {
-                        log.log("Flow resolved by=push seq=$seq")
-                        return accept(outcome.receipt, fetch, served)
-                    }
-                    FlowStatusPollOutcome.Cancelled -> {
-                        bridge.pause(served)
-                        return DeliveryOutcome.PathFailure("cancelled")
-                    }
-                    FlowStatusPollOutcome.KeepPolling -> continue
-                }
-                // 推送失败与被拒走同一外层分类与配对校验出口。
-                is FlowWaitStep.Failed -> throw FlowPushedFailureException(step.reason)
-                FlowWaitStep.Stalled -> {
-                    // 连接还在但长时间无新字节，主动断开判路径失败。
-                    log.log("order $seq: no new file bytes for ${byteStallThresholdMs}ms; disconnecting")
+                val now = clock()
+                val due = monitor.needsStatus(local, now)
+                // offer 的空闲快照可能与启动交错，先用 status 确认，再决定是否重提。
+                if (hint || sourceFault || ((due || noTask) && now >= nextPollAt)) break
+                delay(LOCAL_STATUS_RECHECK_MS)
+                if (!pairingIdGuard.isCurrent(pid)) {
                     bridge.pause(served)
-                    return DeliveryOutcome.PathFailure("byte_stall")
+                    return DeliveryOutcome.PathFailure("pairing_changed")
                 }
-                FlowWaitStep.KeepWaitingForPush -> delay(LOCAL_STATUS_RECHECK_MS)
-                FlowWaitStep.CheckStatusNow -> {
-                    val reply = try {
-                        desktop.status(tuple)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: DesktopRejectedException) {
-                        throw failure
-                    } catch (failure: Throwable) {
-                        consecutiveStatusFailures += 1
-                        log.log("Flow status poll failed seq=$seq #$consecutiveStatusFailures (${failure.javaClass.simpleName}: ${failure.message})")
-                        if (consecutiveStatusFailures >= STATUS_POLL_MAX_CONSECUTIVE_FAILURES) throw failure
-                        delay(nextStatusPollDelayMs(pollDelayIndex++))
-                        continue
+            }
+            while (true) {
+                try {
+                    reply = flights.query(desktop, tuple)
+                    failures = 0
+                    fromOffer = false
+                    nextPollAt = clock() + nextStatusPollDelayMs(pollIndex++)
+                    break
+                } catch (rejected: DesktopRejectedException) {
+                    throw rejected
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    failures++
+                    log.log("Flow status poll failed seq=$seq #$failures (${failure.javaClass.simpleName})")
+                    if (failures >= STATUS_POLL_MAX_CONSECUTIVE_FAILURES) {
+                        bridge.pause(served)
+                        return DeliveryOutcome.PathFailure("desktop_unreachable:status")
                     }
-                    consecutiveStatusFailures = 0
-                    when (val outcome = flowStatusPollOutcome(reply)) {
-                        is FlowStatusPollOutcome.Completed -> {
-                            val sinceLocal = localDoneAt?.let { clock() - it }
-                            log.log("Flow resolved by=status seq=$seq local=$local elapsedMs=$elapsed sinceLocalDoneMs=${sinceLocal ?: "-"} subscription=${subscriptionState.name}")
-                            return accept(outcome.receipt, fetch, served)
-                        }
-                        FlowStatusPollOutcome.Cancelled -> {
-                            bridge.pause(served)
-                            return DeliveryOutcome.PathFailure("cancelled")
-                        }
-                        // 桌面仍 active 则继续等（由 Stalled 兜底无字节进度超时）。
-                        FlowStatusPollOutcome.KeepPolling -> {
-                            val next = nextStatusPollDelayMs(pollDelayIndex++)
-                            log.log("Flow status poll seq=$seq state=${reply.state} elapsedMs=$elapsed local=$local subscription=${subscriptionState.name} nextInMs=$next")
-                            delay(next)
-                        }
-                    }
+                    delay(nextStatusPollDelayMs(pollIndex++))
                 }
             }
         }
     }
-
-    /** 订阅当前状态，写入 status 兜底日志以排查推送丢失。 */
-    private enum class SubscriptionState { CONNECTING, CONNECTED, DOWN }
-
-    @Volatile private var subscriptionState = SubscriptionState.DOWN
 
     /**
      * 维持本轮推送订阅，断流后按 [subscriptionRetryDelaysMs] 退避重建直到 [session] 结束。
@@ -657,26 +593,17 @@ internal class NativeFlowDeliveryPort(
         while (true) {
             if (attempt > 0) log.log("Flow push subscription rebuild #$attempt")
             val startedAt = clock()
-            subscriptionState = SubscriptionState.CONNECTING
-            var connectedThisAttempt = false
             val reason = try {
                 subscribe(r.pairing, {
-                    connectedThisAttempt = true
-                    r.subscriptionLost = false
-                    subscriptionState = SubscriptionState.CONNECTED
                     r.connected.complete(Unit)
                     log.log("Flow push subscription connected attempt=$attempt inMs=${clock() - startedAt} sinceRoundStartMs=${clock() - roundStartedAt}")
                 }) { kind, data -> r.events.trySend(kind to data) }
                 "stream_ended"
             } catch (cancelled: CancellationException) {
-                subscriptionState = SubscriptionState.DOWN
                 throw cancelled
             } catch (failure: Throwable) {
                 "${failure.javaClass.simpleName}: ${failure.message}"
             }
-            subscriptionState = SubscriptionState.DOWN
-            // 断开之后的重建也没连上：告诉等待循环去问一次桌面。
-            if (attempt >= 1 && !connectedThisAttempt) r.subscriptionLost = true
             val retryIn = subscriptionRetryDelaysMs.getOrElse(attempt) { subscriptionRetryDelaysMs.last() }
             log.log("Flow push subscription closed attempt=$attempt afterMs=${clock() - startedAt} reason=$reason; retry in ${retryIn}ms")
             delay(retryIn)
@@ -686,6 +613,7 @@ internal class NativeFlowDeliveryPort(
 
     private fun accept(receipt: FlowCompletionReceipt, fetch: FlowFetchRequest, served: ServedProviderLease): DeliveryOutcome {
         val completed = relayFlowCompletion(receipt, fetch)
+        attempts.clear(fetch.pairingId, fetch.queueSequence, fetch.leaseToken)
         // Release provider retention only at the validated success boundary.
         runCatching { release(served) }
         return DeliveryOutcome.Confirmed(completed)
@@ -693,8 +621,13 @@ internal class NativeFlowDeliveryPort(
 
     override suspend fun discardPartial(orderId: Long, pairingId: PairingId) {
         val currentPairing = pairing() ?: return
-        val tuple = FlowTupleRef(queueSequence = orderId, pairingId = pairingId.value, leaseToken = leaseTokenFor(orderId))
-        withContext(NonCancellable) { boundedControlCall("flow.cancel_tuple", orderId) { cancelTuple(currentPairing, tuple) } }
+        val tuple = FlowTupleRef(queueSequence = orderId, pairingId = pairingId.value, leaseToken = attempts.current(pairingId.value, orderId))
+        withContext(NonCancellable) {
+            boundedControlCall("flow.cancel_tuple", orderId) {
+                cancelTuple(currentPairing, tuple)
+                attempts.clear(tuple.pairingId, orderId, tuple.leaseToken)
+            }
+        }
     }
 }
 
@@ -764,6 +697,7 @@ internal class DaemonDesktopProbe(
 /** Pure decision over one [FlowStatusReply]; "not_found" indicates an inconsistency. */
 internal sealed interface FlowStatusPollOutcome {
     data class Completed(val receipt: FlowCompletionReceipt) : FlowStatusPollOutcome
+    data class Failed(val reason: String, val retryAfterMs: Long?) : FlowStatusPollOutcome
     object Cancelled : FlowStatusPollOutcome
     object KeepPolling : FlowStatusPollOutcome
 }
@@ -771,7 +705,10 @@ internal sealed interface FlowStatusPollOutcome {
 internal fun flowStatusPollOutcome(reply: FlowStatusReply): FlowStatusPollOutcome =
     when (reply.state) {
         "completed" -> FlowStatusPollOutcome.Completed(reply.receipt ?: error("flow.status: completed with no receipt"))
-        "cancelled" -> FlowStatusPollOutcome.Cancelled
+        "cancelled" -> reply.failureReason?.let { reason ->
+            val transient = reply.failureClass == "transient" || (reply.failureClass == null && reason == "fetch_failed")
+            FlowStatusPollOutcome.Failed(reason, if (transient) (reply.retryAfterMs ?: 2_000L).coerceAtLeast(1_000L) else null)
+        } ?: FlowStatusPollOutcome.Cancelled
         "not_found" -> error("flow.status: daemon has no record of our own grant")
         else -> FlowStatusPollOutcome.KeepPolling
     }
@@ -796,7 +733,7 @@ internal fun parseFlowPushOutcome(kind: String, data: JsonObject, tuple: FlowTup
     return when (kind) {
         "flow.delivered" -> {
             val receiptElement = data["receipt"] ?: return null
-            FlowPushOutcome.Delivered(ProtoJson.decodeFromJsonElement(FlowCompletionReceipt.serializer(), receiptElement))
+            runCatching { FlowPushOutcome.Delivered(ProtoJson.decodeFromJsonElement(FlowCompletionReceipt.serializer(), receiptElement)) }.getOrNull()
         }
         // 载荷为 proto::FlowFailedPush，原因在 `reason`（旧字段名为 `code`）。
         "flow.failed" -> FlowPushOutcome.Failed((data["reason"] as? JsonPrimitive)?.content ?: "unknown")
@@ -805,53 +742,6 @@ internal fun parseFlowPushOutcome(kind: String, data: JsonObject, tuple: FlowTup
 }
 
 /** Next action for the wait loop. */
-internal sealed interface FlowWaitStep {
-    data class Resolved(val outcome: FlowStatusPollOutcome) : FlowWaitStep
-    data class Failed(val reason: String) : FlowWaitStep
-    /** 3 分钟没有新的文件字节——主动断开，判路径失败。 */
-    object Stalled : FlowWaitStep
-    object KeepWaitingForPush : FlowWaitStep
-    object CheckStatusNow : FlowWaitStep
-}
-
-/**
- * - push 优先：Delivered → 结账；Failed(code) → 按 code 分类。
- * - 本地终态（Completed / Aborted / NoLease）→ 问桌面要持久回执，绝不拿本地信号当回执。
- * - 进行中：
- *   - 字节停滞 ≥ [byteStallThresholdMs]（从最后一次字节前进算；还没有字节就从这次尝试开始算）→ [FlowWaitStep.Stalled]。
- *     连接类事件不刷新这个计时（原生侧保证），relay 限流时字节仍在走，不会误杀。
- *     执行方裁定：「没人来连、桌面一直说 active」也受这条约束——否则 FGS 可以无上限地挂着一张不动的照片。
- *   - 连着 → 安静等推送。
- *   - 没连着且空闲 ≥ [idleStallThresholdMs]（15s）→ 问桌面；回 active 就继续等。
- */
-internal fun flowWaitStep(
-    pushed: FlowPushOutcome?,
-    localStatus: TransferStatus,
-    idleStallThresholdMs: Long,
-    byteStallThresholdMs: Long,
-    attemptElapsedMs: Long,
-): FlowWaitStep {
-    when (pushed) {
-        is FlowPushOutcome.Delivered -> return FlowWaitStep.Resolved(FlowStatusPollOutcome.Completed(pushed.receipt))
-        is FlowPushOutcome.Failed -> return FlowWaitStep.Failed(pushed.reason)
-        null -> {}
-    }
-    return when (localStatus) {
-        is TransferStatus.Completed, is TransferStatus.Aborted -> FlowWaitStep.CheckStatusNow
-        TransferStatus.NoLease -> FlowWaitStep.CheckStatusNow
-        is TransferStatus.InProgress -> {
-            val sinceBytes = localStatus.byteIdleForMs ?: attemptElapsedMs
-            when {
-                sinceBytes >= byteStallThresholdMs -> FlowWaitStep.Stalled
-                localStatus.connected -> FlowWaitStep.KeepWaitingForPush
-                (localStatus.idleForMs ?: attemptElapsedMs) >= idleStallThresholdMs -> FlowWaitStep.CheckStatusNow
-                else -> FlowWaitStep.KeepWaitingForPush
-            }
-        }
-    }
-}
-
-/** Status-poll backoff: starts fast and caps at ceiling. */
 internal fun nextStatusPollDelayMs(pollIndex: Int): Long =
     STATUS_POLL_DELAYS_MS.getOrElse(pollIndex) { STATUS_POLL_DELAYS_MS.last() }
 
@@ -860,10 +750,10 @@ private val STATUS_POLL_DELAYS_MS = longArrayOf(1_000, 2_000, 3_000, 5_000, 8_00
 /** A run of this many consecutive status round-trip failures gives up on this attempt (path failure). */
 internal const val STATUS_POLL_MAX_CONSECUTIVE_FAILURES = 5
 
-/** 无人来连多久后主动询问桌面状态。 */
+/** 已知支持采样，但尚无首字节时的对账窗口。 */
 internal const val LOCAL_IDLE_STALL_THRESHOLD_MS = 15_000L
 
-/** 连接仍在但多久无新字节进展时判路径失败。 */
+/** 高水位不再增加时的对账窗口。 */
 internal const val BYTE_STALL_THRESHOLD_MS = 180_000L
 
 /** 推送订阅断开后的重建退避（封顶 10s）。 */
@@ -874,9 +764,6 @@ internal const val LOCAL_STATUS_RECHECK_MS = 500L
 
 /** 每轮首张 offer 前等待推送订阅就绪的上限（超时仍继续，由 status 兜底）。 */
 internal const val SUBSCRIPTION_READY_TIMEOUT_MS = 2_000L
-
-/** 本地传输中止或订阅丢失后那次 `flow.status` 的超时上限，超时判路径失败。 */
-internal const val STALL_STATUS_TIMEOUT_MS = 3_000L
 
 /** `flow.suspend` / `flow.cancel_tuple` 等控制面请求的超时上限（避免暂停被长连接超时卡住）。 */
 internal const val CONTROL_CALL_TIMEOUT_MS = 3_000L

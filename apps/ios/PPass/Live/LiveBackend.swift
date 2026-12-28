@@ -30,6 +30,7 @@ final class LiveBackend: @unchecked Sendable {
     let threeBucketCache: ThreeBucketCache
     let localLibrary: LocalFirstOriginals
     let control: FlowControlStore
+    private let retryLeases: FlowRetryLeases
     /// 目录来源注册表（单进程唯一实例）及运行时替换 Composite 集合的落点。
     let folders: FolderRegistry
     private let compositeMedia: CompositeMediaSource
@@ -406,8 +407,9 @@ final class LiveBackend: @unchecked Sendable {
             inner: FfiBlobProvider(provider: provider),
             coordinator: leaseCoordinator
         )
+        retryLeases = FlowRetryLeases(store: control)
         let delivery = FlowDeliveryPort(provider: primaryProvider, currentPairingId: pairingId, desktop: offerDesktop,
-                                        push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss)
+                                        push: ControlPlanePush(transport: CurrentPeerTransport(plane: plane, store: pairingStore)), logger: logger, pairingLoss: pairingLoss, retries: retryLeases)
         let scope: @Sendable () -> Set<String> = {
             do {
                 return Self.engineSelectedScope(saved: try media.savedScope(), known: media.knownAlbums(), records: folderRegistry.allRecords())
@@ -463,6 +465,7 @@ final class LiveBackend: @unchecked Sendable {
         let pairingRef = self.pairingStore
         let companionUploader = FlowCompanionClipUploader(
             importer: FfiCompanionBlobImporter(provider: provider),
+            retries: retryLeases,
             blobProvider: FfiBlobProvider(provider: provider),
             desktop: desktop,
             currentPairingId: pairingId,
@@ -1047,6 +1050,7 @@ final class LiveBackend: @unchecked Sendable {
         continuedBackup.cancelAll()
         continuedCycleTracker.resetForDisconnect()
         await engine.stopForDisconnect()
+        retryLeases.clearAll()
         picked.clearAll()
 
         let existingCoord: OriginalAssetCoordinator? = timelineLock.withLock { originalsCoordinator }

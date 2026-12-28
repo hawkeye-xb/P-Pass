@@ -1461,7 +1461,7 @@ internal class FlowEngine(
         while (true) {
             val outcome = deliverOnce(request)
             when {
-                outcome is DeliveryOutcome.ItemFailure && itemRetries == 0 -> {
+                outcome is DeliveryOutcome.ItemFailure && !outcome.permanent && itemRetries == 0 -> {
                     itemRetries++
                     if (logItemRetry) {
                         log.log("order ${request.orderId}: item failure (${outcome.reason}); retrying once")

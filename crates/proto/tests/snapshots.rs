@@ -478,6 +478,7 @@ fn snapshot_flow_delivery() {
         state: "completed".into(),
         receipt: Some(receipt),
         task_running: false,
+        ..Default::default()
     };
     assert_roundtrip(&completed);
     snapshot_message("flow_status_reply_completed", &completed);
@@ -486,6 +487,7 @@ fn snapshot_flow_delivery() {
         state: "active".into(),
         receipt: None,
         task_running: true,
+        ..Default::default()
     };
     assert_roundtrip(&active);
     snapshot_message("flow_status_reply_active", &active);
@@ -739,4 +741,30 @@ fn snapshot_hello_m25_capabilities() {
     };
     assert_roundtrip(&hello);
     snapshot_message("hello_m25_capabilities", &hello);
+}
+
+#[test]
+fn flow_2479_terminal_wire_is_bidirectionally_compatible() {
+    #[derive(serde::Deserialize)]
+    struct LegacyReply {
+        state: String,
+        task_running: bool,
+        receipt: Option<FlowCompletionReceipt>,
+    }
+    for wire in [
+        r#"{"state":"cancelled","task_running":false}"#,
+        r#"{"state":"cancelled","task_running":false,"failure_reason":"storage_full","failure_class":"permanent"}"#,
+        r#"{"state":"cancelled","task_running":false,"failure_reason":"fetch_failed","failure_class":"transient","retry_after_ms":2000}"#,
+    ] {
+        let current: FlowStatusReply = serde_json::from_str(wire).unwrap();
+        let encoded = serde_json::to_value(&current).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::from_str::<serde_json::Value>(wire).unwrap()
+        );
+        let old: LegacyReply = serde_json::from_value(encoded).unwrap();
+        assert_eq!(old.state, "cancelled");
+        assert!(!old.task_running && old.receipt.is_none());
+        assert_roundtrip(&current);
+    }
 }

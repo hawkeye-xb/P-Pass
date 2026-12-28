@@ -71,7 +71,7 @@ enum MatrixRegistry {
         "C-07": .same(["FlowEngineIOSTests/testTheLeaseIsRecheckedBeforeEveryItem"]),
         "C-08": .variant(["FlowEngineTests/testARefusedLeaseWaitsAndTheNextTriggerSimplyTriesAgain", "FlowEngineIOSTests/testEveryWaitReasonRegistersTheRightWake"]),
         "C-09": .same(["FlowEngineTests/testAFailingPhotoIsRetriedOnceOnTheSpotAndOnceByReconciliation", "FlowEngineTests/testAnImportThatThrowsTwiceCountsOneFailureAndMovesOn"]),
-        "C-10": .same(["DeliveryPortTests/testConnectedButNoNewFileBytesIsAPathFailureAndDisconnects", "DeliveryPortTests/testBytesThatKeepMovingAreNeverMistakenForAStall"]),
+        "C-10": .same(["FlowReconciliationTests/testClockJumpAndStaleNativeIdleNeedFullWindowBeforeStatus", "DeliveryPortTests/testBytesThatKeepMovingAreNeverMistakenForAStall"]),
         "C-11": .same(["DeliveryPortTests/testNobodyConnectedAsksTheDesktopAndKeepsWaitingWhileItSaysActive"]),
         "C-12": .same(["FlowEngineTests/testPeerPathAndSourceMissingOutcomesNeverCountAFailure", "DeliveryPortTests/testDesktopCodesMapToTheContract", "DeliveryPortTests/testAnOfferRefusedForSpaceIsAPeerFailure"]),
         "C-13": .variant(["FlowEngineTests/testLosingTheNetworkStopsTheInFlightItemAsAPathFailure"]),
@@ -157,7 +157,7 @@ final class CaseMatrixCoverageTests: XCTestCase {
     /// 运行时枚举所有测试类里真实存在的测试方法（"Class/testName"）。
     static var existingTests: Set<String> {
         let classes: [XCTestCase.Type] = [
-            FlowEngineTests.self, FlowEngineIOSTests.self, CaseMatrixTests.self, DeliveryPortTests.self, EngineWithPortTests.self,
+            FlowEngineTests.self, FlowEngineIOSTests.self, CaseMatrixTests.self, DeliveryPortTests.self, FlowReconciliationTests.self, EngineWithPortTests.self,
             OrderStoreTests.self, FlowControlStoreTests.self, PrefsTests.self, DisconnectManifestTests.self, StorageRootTests.self, InboxDiscoveryTests.self,
             MediaChangeWatcherTests.self, ForegroundMediaChangeTests.self,
         ]

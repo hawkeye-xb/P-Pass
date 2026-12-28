@@ -1032,8 +1032,7 @@ async fn a_grant_nobody_resumes_for_three_days_is_cancelled_and_its_partial_recl
 }
 
 /// A re-offer is the resume signal: the deadline is measured from the last
-/// offer, not the first. The provider serves no such blob, so each offer's
-/// fetch fails fast and leaves the grant active with nothing running.
+/// offer, not the first. Suspend before any bytes arrive to keep a resumable grant.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_resume_deadline_restarts_on_every_reoffer_of_the_tuple() {
     let root = tempdir().unwrap();
@@ -1042,18 +1041,18 @@ async fn the_resume_deadline_restarts_on_every_reoffer_of_the_tuple() {
         IrohTransport::bind(TransportConfig::loopback(vec![ALPN_BLOBS.into()]))
             .await
             .unwrap();
-    let mut provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
+    let provider_blobs = Blobs::open(&provider_transport, &root.path().join("provider-store"))
         .await
         .unwrap();
-    provider_blobs.serve();
+    let gate: transport::PeerGate = Arc::new(|_| Box::pin(std::future::pending::<bool>()));
+    provider_blobs.attach_to_listener(gate);
+    let _listener = provider_transport.listen().await;
     let provider_node = provider_transport.node_id();
     let db = paired_db(provider_node).await;
     let (_t, blobs) = receiver_blobs(root.path()).await;
-    let (event_bus, mut event_rx) = events::bus();
     let clock = Arc::new(AtomicI64::new(1_000_000));
     let clock_seen = Arc::clone(&clock);
     let delivery = FlowDelivery::new(db, blobs, &library)
-        .with_events_and_window(event_bus, std::time::Duration::from_millis(20))
         .with_free_space_probe(free_space(Some(100 * GIB)))
         .with_clock(move || clock_seen.load(Ordering::Relaxed));
     let hash = *blake3::hash(b"the provider never had this").as_bytes();
@@ -1063,24 +1062,24 @@ async fn the_resume_deadline_restarts_on_every_reoffer_of_the_tuple() {
         provider_transport.local_addr().to_string(),
         10,
     );
-    let mut offer_and_wait_for_failure = async || {
+    let offer_and_suspend = async || {
         delivery.offer(provider_node, &offer).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(45), async {
-            loop {
-                let event = event_rx.recv().await.unwrap();
-                if event["event"].as_str() == Some(events::FLOW_FAILED) {
-                    return;
-                }
-            }
-        })
-        .await
-        .expect("the fetch of a blob the provider lacks must fail");
+        delivery
+            .suspend(provider_node, &tuple("lease-1"))
+            .await
+            .unwrap();
+        let status = delivery
+            .status(provider_node, &tuple("lease-1"))
+            .await
+            .unwrap();
+        assert_eq!(status.state, "active");
+        assert!(!status.task_running);
     };
 
     let first = clock.load(Ordering::Relaxed);
-    offer_and_wait_for_failure().await;
+    offer_and_suspend().await;
     clock.store(first + GRANT_RESUME_TTL_MS - 1, Ordering::Relaxed);
-    offer_and_wait_for_failure().await;
+    offer_and_suspend().await;
     clock.store(first + GRANT_RESUME_TTL_MS + 1, Ordering::Relaxed);
     assert_eq!(
         delivery.expire_stale_grants().await.unwrap(),

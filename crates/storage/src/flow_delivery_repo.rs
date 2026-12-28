@@ -41,6 +41,25 @@ pub enum FlowGrantState {
     Active,
     Cancelled,
     Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowFailure {
+    pub failure_reason: String,
+    pub failure_class: String,
+    pub retry_after_ms: Option<u64>,
+}
+
+fn retry_ms(value: Option<u64>) -> Result<Option<i64>> {
+    value
+        .map(|ms| {
+            i64::try_from(ms).map_err(|_| crate::StorageError::InvalidEnum {
+                field: "retry_after_ms",
+                value: ms.to_string(),
+            })
+        })
+        .transpose()
 }
 
 impl FlowGrantState {
@@ -49,6 +68,7 @@ impl FlowGrantState {
             Self::Active => "active",
             Self::Cancelled => "cancelled",
             Self::Completed => "completed",
+            Self::Failed => "failed",
         }
     }
 
@@ -57,6 +77,7 @@ impl FlowGrantState {
             "active" => Self::Active,
             "cancelled" => Self::Cancelled,
             "completed" => Self::Completed,
+            "failed" => Self::Failed,
             _ => Self::Cancelled,
         }
     }
@@ -172,6 +193,9 @@ impl Db {
                 media_type = excluded.media_type,
                 provider = excluded.provider,
                 state = excluded.state,
+                failure_reason = NULL,
+                failure_class = NULL,
+                retry_after_ms = NULL,
                 receipt_id = NULL,
                 last_resumed_ms = excluded.last_resumed_ms,
                 source = excluded.source,
@@ -200,8 +224,7 @@ impl Db {
         Ok(())
     }
 
-    /// #413 §6: a status poll that respawns a lost fetch is the phone
-    /// actively waiting on this tuple — the same resume fact as an offer.
+    /// Refresh the resume clock for an active transfer, never on a status read.
     /// Only an active row is touched; returns whether one was.
     pub async fn touch_active_flow_grant(&self, grant: &FlowGrant, now_ms: i64) -> Result<bool> {
         let result = sqlx::query(
@@ -270,6 +293,17 @@ impl Db {
         pairing_id: &str,
         queue_sequence: i64,
     ) -> Result<Option<FlowGrant>> {
+        self.flow_grant_by_sequence(node_id, pairing_id, queue_sequence)
+            .await
+    }
+
+    /// Read the current lease independently of the caller's (possibly stale) token.
+    pub async fn flow_grant_by_sequence(
+        &self,
+        node_id: &[u8],
+        pairing_id: &str,
+        queue_sequence: i64,
+    ) -> Result<Option<FlowGrant>> {
         let row = sqlx::query(concat!(
             grant_select_sql!(),
             " WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ?"
@@ -313,6 +347,107 @@ impl Db {
         .execute(self.pool())
         .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Record the first terminal result only. The history trigger shares this CAS.
+    pub async fn fail_flow_grant(
+        &self,
+        grant: &FlowGrant,
+        reason: &str,
+        class: &str,
+        retry_after_ms: Option<u64>,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE flow_delivery SET state = 'failed', failure_reason = ?, failure_class = ?, retry_after_ms = ?
+             WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
+               AND content_hash = ? AND state = 'active'",
+        )
+        .bind(reason)
+        .bind(class)
+        .bind(retry_ms(retry_after_ms)?)
+        .bind(&grant.pairing_id)
+        .bind(grant.queue_sequence)
+        .bind(&grant.lease_token)
+        .bind(&grant.content_hash)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// A new lease can fail disk verification before taking over an existing receipt.
+    /// Only record the new attempt if that exact completed snapshot is still current.
+    pub async fn fail_flow_rebind(
+        &self,
+        grant: &FlowGrant,
+        expected_snap: &DbGrantSnapshot,
+        reason: &str,
+        class: &str,
+        retry_after_ms: Option<u64>,
+    ) -> Result<bool> {
+        if expected_snap.state != FlowGrantState::Completed
+            || grant.content_hash != expected_snap.content_hash
+            || grant.lease_token == expected_snap.lease_token
+        {
+            return Ok(false);
+        }
+        let result = sqlx::query(
+            "INSERT INTO flow_failure (pairing_id, queue_sequence, lease_token, failure_reason, failure_class, retry_after_ms)
+             SELECT pairing_id, queue_sequence, ?, ?, ?, ? FROM flow_delivery
+             WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
+               AND content_hash = ? AND state = 'completed' AND receipt_id = ?
+             ON CONFLICT(pairing_id, queue_sequence, lease_token) DO NOTHING",
+        )
+        .bind(&grant.lease_token)
+        .bind(reason)
+        .bind(class)
+        .bind(retry_ms(retry_after_ms)?)
+        .bind(&grant.pairing_id)
+        .bind(grant.queue_sequence)
+        .bind(&expected_snap.lease_token)
+        .bind(&grant.content_hash)
+        .bind(&expected_snap.receipt_id)
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Called once before accepting offers. A process restart has lost all fetch owners.
+    pub async fn converge_inflight_grants_on_boot(&self) -> Result<u64> {
+        let result = sqlx::query(
+            "UPDATE flow_delivery SET state = 'failed', failure_reason = 'fetch_failed',
+                failure_class = 'transient', retry_after_ms = 2000 WHERE state = 'active'",
+        )
+        .execute(self.pool())
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    /// Peer-scoped, read-only lookup for both current and superseded failures.
+    pub async fn flow_failure(
+        &self,
+        node_id: &[u8],
+        pairing_id: &str,
+        queue_sequence: i64,
+        lease_token: &str,
+    ) -> Result<Option<FlowFailure>> {
+        let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
+            "SELECT f.failure_reason, f.failure_class, f.retry_after_ms
+             FROM flow_failure f JOIN pairing p ON p.id = f.pairing_id
+             WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ? AND f.lease_token = ?",
+        )
+        .bind(node_id)
+        .bind(pairing_id)
+        .bind(queue_sequence)
+        .bind(lease_token)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(
+            row.map(|(failure_reason, failure_class, retry)| FlowFailure {
+                failure_reason,
+                failure_class,
+                retry_after_ms: retry.map(|ms| ms as u64),
+            }),
+        )
     }
 
     /// Atomically record a receipt after the original is materialized. The
@@ -735,6 +870,266 @@ mod tests {
             pair_kind: None,
             pair_primary_hash: None,
         }
+    }
+
+    #[tokio::test]
+    async fn failed_lease_cannot_be_revived_by_reoffer() {
+        let db = paired_db("pairing").await;
+        let g = grant(1, FlowGrantState::Active, 1);
+        db.upsert_flow_grant(&g).await.unwrap();
+        sqlx::query("UPDATE flow_delivery SET state='failed', failure_reason='storage_full', failure_class='permanent'")
+            .execute(db.pool()).await.unwrap();
+        db.upsert_flow_grant(&g).await.unwrap();
+        assert!(!db.complete_flow_grant(&g, "late").await.unwrap());
+        let state: String = sqlx::query_scalar("SELECT state FROM flow_delivery")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(state, "failed");
+    }
+
+    #[tokio::test]
+    async fn wal_reads_last_committed_failure_while_writer_holds_next_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("index.sqlite")).await.unwrap();
+        pair(&db, "pairing").await;
+        let g = grant(1, FlowGrantState::Active, 1);
+        db.upsert_flow_grant(&g).await.unwrap();
+        assert!(db
+            .fail_flow_grant(&g, "storage_full", "permanent", None)
+            .await
+            .unwrap());
+        let mut tx = db.begin_immediate().await.unwrap();
+        sqlx::query("UPDATE flow_delivery SET state='active', lease_token='next', failure_reason=NULL, failure_class=NULL")
+            .execute(&mut *tx).await.unwrap();
+        // Warm the second connection before measuring only the two snapshot reads.
+        let reader = db.pool().acquire().await.unwrap();
+        drop(reader);
+        tokio::time::timeout(std::time::Duration::from_millis(100), async {
+            let row = db
+                .flow_grant_by_sequence(&g.node_id, "pairing", 1)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.state, FlowGrantState::Failed);
+            assert_eq!(row.lease_token, g.lease_token);
+            assert_eq!(
+                db.flow_failure(&g.node_id, "pairing", 1, &row.lease_token)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .failure_reason,
+                "storage_full"
+            );
+        })
+        .await
+        .expect("snapshot reads must not wait for commit");
+        tx.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_write_failure_rolls_back_the_terminal_cas() {
+        let db = paired_db("pairing").await;
+        let g = grant(1, FlowGrantState::Active, 1);
+        db.upsert_flow_grant(&g).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_history BEFORE INSERT ON flow_failure BEGIN SELECT RAISE(ABORT, 'write failed'); END")
+            .execute(db.pool()).await.unwrap();
+        let err = db
+            .fail_flow_grant(&g, "storage_full", "permanent", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("write failed"));
+        assert!(db
+            .flow_failure(&g.node_id, "pairing", 1, &g.lease_token)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.flow_grant(&g.node_id, "pairing", 1).await.unwrap(),
+            Some(g)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_cas_has_one_winner_even_on_separate_wal_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let db = Db::open(&path).await.unwrap();
+        pair(&db, "pairing").await;
+        let g = grant(1, FlowGrantState::Active, 1);
+        db.upsert_flow_grant(&g).await.unwrap();
+        let other = Db::open(&path).await.unwrap();
+        let (success, failure) = tokio::join!(
+            db.complete_flow_grant(&g, "winner"),
+            other.fail_flow_grant(&g, "storage_full", "permanent", None),
+        );
+        let success = success.unwrap();
+        assert_ne!(success, failure.unwrap());
+        assert!(!db.complete_flow_grant(&g, "late").await.unwrap());
+        assert!(!db
+            .fail_flow_grant(&g, "fetch_failed", "transient", Some(2000))
+            .await
+            .unwrap());
+        let row = db
+            .flow_grant(&g.node_id, "pairing", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let failed = db
+            .flow_failure(&g.node_id, "pairing", 1, &g.lease_token)
+            .await
+            .unwrap();
+        assert_eq!(row.receipt_id.as_deref(), success.then_some("winner"));
+        assert_eq!(
+            failed.map(|f| f.failure_reason),
+            (!success).then(|| "storage_full".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn boot_converges_only_active_and_retains_peer_scoped_history_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        let db = Db::open(&path).await.unwrap();
+        pair(&db, "pairing").await;
+        let interrupted = grant(1, FlowGrantState::Active, 1);
+        let done = grant(2, FlowGrantState::Active, 2);
+        let cancelled = grant(3, FlowGrantState::Active, 3);
+        let failed = grant(4, FlowGrantState::Active, 4);
+        for g in [&interrupted, &done, &cancelled, &failed] {
+            db.upsert_flow_grant(g).await.unwrap();
+        }
+        assert!(db.complete_flow_grant(&done, "kept").await.unwrap());
+        assert!(db.cancel_flow_grant(&cancelled).await.unwrap());
+        assert!(db
+            .fail_flow_grant(&failed, "storage_full", "permanent", None)
+            .await
+            .unwrap());
+        db.close().await;
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(db.converge_inflight_grants_on_boot().await.unwrap(), 1);
+        assert_eq!(db.converge_inflight_grants_on_boot().await.unwrap(), 0);
+        let peer = &[9; 32];
+        for (seq, state) in [
+            (1, FlowGrantState::Failed),
+            (2, FlowGrantState::Completed),
+            (3, FlowGrantState::Cancelled),
+            (4, FlowGrantState::Failed),
+        ] {
+            assert_eq!(
+                db.flow_grant_by_sequence(peer, "pairing", seq)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                state
+            );
+        }
+        assert!(db.active_flow_content_hashes().await.unwrap().is_empty());
+        let mut fresh = interrupted.clone();
+        fresh.lease_token = "next".into();
+        db.upsert_flow_grant(&fresh).await.unwrap();
+        db.upsert_flow_grant(&interrupted).await.unwrap();
+        assert!(!db
+            .fail_flow_grant(&interrupted, "storage_full", "permanent", None)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.flow_grant(peer, "pairing", 1).await.unwrap(),
+            Some(fresh.clone())
+        );
+        assert!(db.complete_flow_grant(&fresh, "fresh").await.unwrap());
+        db.close().await;
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(
+            db.flow_failure(peer, "pairing", 1, "lease-1")
+                .await
+                .unwrap(),
+            Some(super::FlowFailure {
+                failure_reason: "fetch_failed".into(),
+                failure_class: "transient".into(),
+                retry_after_ms: Some(2000),
+            })
+        );
+        assert_eq!(
+            db.flow_failure(peer, "pairing", 4, "lease-4")
+                .await
+                .unwrap(),
+            Some(super::FlowFailure {
+                failure_reason: "storage_full".into(),
+                failure_class: "permanent".into(),
+                retry_after_ms: None,
+            })
+        );
+        assert!(db
+            .flow_failure(&[8; 32], "pairing", 1, "lease-1")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .flow_failure(peer, "pairing", 1, "next")
+            .await
+            .unwrap()
+            .is_none());
+        db.remove_pairing(peer, None, DepartedBy::Owner, 1)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM flow_failure")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn failed_rebind_preserves_receipt_and_blocks_replay_of_failed_token() {
+        let db = paired_db("pairing").await;
+        let mut g = grant(1, FlowGrantState::Active, 1);
+        db.upsert_flow_grant(&g).await.unwrap();
+        assert!(db.complete_flow_grant(&g, "receipt").await.unwrap());
+        let old = db
+            .flow_grant(&g.node_id, "pairing", 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let snap = super::DbGrantSnapshot::from(&old);
+        assert!(!db
+            .fail_flow_rebind(&g, &snap, "storage_failed", "transient", Some(2000))
+            .await
+            .unwrap());
+        g.lease_token = "new".into();
+        assert!(db
+            .fail_flow_rebind(&g, &snap, "storage_failed", "transient", Some(2000))
+            .await
+            .unwrap());
+        assert!(!db
+            .fail_flow_rebind(&g, &snap, "storage_full", "permanent", None)
+            .await
+            .unwrap());
+        assert!(!db.rebind_completed_flow_grant(&g).await.unwrap());
+        assert!(!db
+            .reopen_corrupt_completed_flow_grant_cas(&g, &snap, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            db.flow_grant(&g.node_id, "pairing", 1).await.unwrap(),
+            Some(old)
+        );
+        assert_eq!(
+            db.flow_failure(&g.node_id, "pairing", 1, "new")
+                .await
+                .unwrap()
+                .unwrap()
+                .failure_reason,
+            "storage_failed"
+        );
+        g.lease_token = "fresh".into();
+        assert!(db.rebind_completed_flow_grant(&g).await.unwrap());
+        g.lease_token = "late".into();
+        assert!(!db
+            .fail_flow_rebind(&g, &snap, "storage_full", "permanent", None)
+            .await
+            .unwrap());
     }
 
     /// #1272：电脑端记下每一张是怎么来的（自动备份 / 手动挑选）。

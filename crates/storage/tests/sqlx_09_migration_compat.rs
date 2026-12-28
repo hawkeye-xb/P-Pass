@@ -206,7 +206,8 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
 
     // 4. 逐条核对升级后 18 条 SHA-384 校验和仍 100% 一致，并验证 copy::vacuum_into 与 table_counts。
     let (_, after_checksums) = read_migration_checksums(&copied).await;
-    assert_eq!(after_checksums, before_checksums);
+    assert_eq!(&after_checksums[..before_checksums.len()], before_checksums);
+    assert_eq!(after_checksums[18].0, 19);
 
     let vacuumed = dir.path().join("vacuumed.sqlite");
     storage::copy::vacuum_into(&copied, &vacuumed)
@@ -224,7 +225,7 @@ async fn v086_migrated_fixture_opens_cleanly_under_sqlx_09_preserving_checksums_
             .map(|(_, n)| *n)
             .unwrap_or(-1)
     };
-    assert_eq!(count_of("_sqlx_migrations"), 18);
+    assert_eq!(count_of("_sqlx_migrations"), 19);
     assert_eq!(count_of("asset"), 2);
     assert_eq!(count_of("device_profile"), 1);
     assert_eq!(count_of("pairing"), 1);

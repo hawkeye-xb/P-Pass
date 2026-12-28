@@ -657,7 +657,7 @@ public struct BlobTicketResponse: Codable, Equatable, Sendable {
 
 // MARK: - Flow 逐张交付
 
-/// `flow.offer` 的参数。queue_sequence = order 行 id，lease_token = `lease-<id>`。
+/// `flow.offer` 的参数。queue_sequence = order 行 id，初始 lease_token = `lease-<id>`，失败重提后携带新 token。
 public struct FlowFetchRequest: Codable, Equatable, Sendable {
     public var queueSequence: UInt64
     public var pairingId: String
@@ -851,7 +851,7 @@ public struct FlowCompletionReceipt: Codable, Equatable, Sendable {
 }
 
 /// `flow.status` / `flow.suspend` / `flow.cancel_tuple` 的参数：只按 tuple 身份定位，不带 hash / provider。
-public struct FlowTupleRef: Codable, Equatable, Sendable {
+public struct FlowTupleRef: Codable, Hashable, Sendable {
     public var queueSequence: UInt64
     public var pairingId: String
     public var leaseToken: String
@@ -877,20 +877,33 @@ public struct FlowStatusReply: Codable, Equatable, Sendable {
     public var state: String
     public var receipt: FlowCompletionReceipt?
     public var taskRunning: Bool
+    public var failureReason: String?
+    public var failureClass: String?
+    public var retryAfterMs: UInt64?
 
-    public init(state: String = "", receipt: FlowCompletionReceipt? = nil, taskRunning: Bool = false) {
+    public init(state: String = "", receipt: FlowCompletionReceipt? = nil, taskRunning: Bool = false,
+                failureReason: String? = nil, failureClass: String? = nil, retryAfterMs: UInt64? = nil) {
         self.state = state
         self.receipt = receipt
         self.taskRunning = taskRunning
+        self.failureReason = failureReason
+        self.failureClass = failureClass
+        self.retryAfterMs = retryAfterMs
     }
 
-    enum CodingKeys: String, CodingKey { case state, receipt, taskRunning = "task_running" }
+    enum CodingKeys: String, CodingKey {
+        case state, receipt, taskRunning = "task_running"
+        case failureReason = "failure_reason", failureClass = "failure_class", retryAfterMs = "retry_after_ms"
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         state = try c.value(.state, default: "")
         receipt = try c.decodeIfPresent(FlowCompletionReceipt.self, forKey: .receipt)
         taskRunning = try c.value(.taskRunning, default: false)
+        failureReason = try c.decodeIfPresent(String.self, forKey: .failureReason)
+        failureClass = try c.decodeIfPresent(String.self, forKey: .failureClass)
+        retryAfterMs = try c.decodeIfPresent(UInt64.self, forKey: .retryAfterMs)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -898,6 +911,9 @@ public struct FlowStatusReply: Codable, Equatable, Sendable {
         try c.encode(state, forKey: .state)
         try c.encodeIfPresent(receipt, forKey: .receipt)
         try c.encode(taskRunning, forKey: .taskRunning)
+        try c.encodeIfPresent(failureReason, forKey: .failureReason)
+        try c.encodeIfPresent(failureClass, forKey: .failureClass)
+        try c.encodeIfPresent(retryAfterMs, forKey: .retryAfterMs)
     }
 }
 

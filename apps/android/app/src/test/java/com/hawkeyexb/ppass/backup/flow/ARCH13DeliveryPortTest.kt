@@ -1,4 +1,4 @@
-// NativeFlowDeliveryPort 虚拟时间契约测试：订阅重建与取消清理、3 分钟无新字节超时、15s 询问 active 继续等及取消发 suspend。
+// NativeFlowDeliveryPort 虚拟时间契约测试：订阅重建与取消清理、3 分钟无新字节对账、15s 询问 active 继续等及取消发 suspend。
 package com.hawkeyexb.ppass.backup.flow
 
 import com.hawkeyexb.ppass.backup.order.LEGACY_VOLUME
@@ -55,8 +55,8 @@ class ARCH13DeliveryPortTest {
             }
             override fun leaseHealthSnapshot(leaseGen: Long): TransferStatus = status()
         }
-        var offerReply = FlowStatusReply(state = "active")
-        var statusReply: (Long) -> FlowStatusReply = { FlowStatusReply(state = "active") }
+        var offerReply = FlowStatusReply(state = "active", taskRunning = true)
+        var statusReply: (Long) -> FlowStatusReply = { FlowStatusReply(state = "active", taskRunning = true) }
         val offers = mutableListOf<FlowFetchRequest>()
         val statusCallsAt = mutableListOf<Long>()
         val suspends = mutableListOf<FlowTupleRef>()
@@ -114,6 +114,7 @@ class ARCH13DeliveryPortTest {
         /** 推给**当前活着的**那条订阅；没有活着的订阅 = 这条推送丢了（与桌面 broadcast 无订阅者时一致）。 */
         fun pushEvent(kind: String, extra: Map<String, kotlinx.serialization.json.JsonElement> = emptyMap()) {
             val live = push ?: return
+            if (kind == "flow.delivered") statusReply = { FlowStatusReply("completed", receipt()) }
             live(
                 kind,
                 buildJsonObject {
@@ -163,10 +164,10 @@ class ARCH13DeliveryPortTest {
         runCurrent()
         assertTrue("resolved by the rebuilt subscription's push", job.isCompleted)
         assertTrue(job.await() is DeliveryOutcome.Confirmed)
-        assertTrue("connected wait never needed status()", h.statusCallsAt.isEmpty())
+        assertEquals(1, h.statusCallsAt.size)
         assertTrue(h.logLines.toString(), h.logLines.any { it.startsWith("Flow push subscription closed") && it.contains("reason=stream_ended") })
         assertTrue(h.logLines.toString(), h.logLines.any { it.startsWith("Flow push subscription rebuild") })
-        assertTrue(h.logLines.toString(), h.logLines.any { it.startsWith("Flow resolved by=push") })
+        assertTrue(h.logLines.toString(), h.logLines.any { it.startsWith("Flow resolved by=status") })
     }
 
     // 订阅重建循环随本张结束而停止，不得在后台继续重连。
@@ -198,9 +199,9 @@ class ARCH13DeliveryPortTest {
         assertEquals("no reconnect after the item finished", callsAtEnd, h.subscribeCalls)
     }
 
-    // 连接仍在但 3 分钟无新字节进展 → 主动断开，判路径失败。
+    // 连接仍在但 3 分钟无新字节进展 → 只对账，不停供。
     @Test
-    fun `C-10 connected but no new file bytes for three minutes is a path failure and disconnects`() = runTest {
+    fun `C-10 connected but no new file bytes for three minutes reconciles without disconnecting`() = runTest {
         val h = Harness(this)
         val startedAt = testScheduler.currentTime
         h.status = {
@@ -213,10 +214,10 @@ class ARCH13DeliveryPortTest {
         assertFalse("still waiting before three minutes", job.isCompleted)
         advanceTimeBy(2_000)
         runCurrent()
-        assertTrue(job.isCompleted)
-        assertEquals(DeliveryOutcome.PathFailure("byte_stall"), job.await())
-        assertTrue("disconnected", h.nativeEvents.contains("stop_lease:1"))
-        assertFalse("pause 不得调用 revoke", h.nativeEvents.contains("revoke"))
+        assertFalse(job.isCompleted)
+        assertEquals(180_000L, h.statusCallsAt.first())
+        assertTrue(h.nativeEvents.isEmpty())
+        job.cancel()
     }
 
     // relay 限流时只要字节仍在前进就不误杀，进度正常上报。
@@ -249,7 +250,7 @@ class ARCH13DeliveryPortTest {
                 TransferStatus.Completed(hash)
             }
         }
-        h.statusReply = { now -> if (now >= 30_000) FlowStatusReply(state = "completed", receipt = h.receipt()) else FlowStatusReply(state = "active") }
+        h.statusReply = { now -> if (now >= 30_000) FlowStatusReply(state = "completed", receipt = h.receipt()) else FlowStatusReply(state = "active", taskRunning = true) }
         val job = h.start()
         advanceTimeBy(10_000)
         runCurrent()
@@ -261,11 +262,12 @@ class ARCH13DeliveryPortTest {
         assertEquals("只报一次满", listOf(700_000L, 1_000_000L), h.progress)
     }
 
-    // 15 秒无人来连去问桌面：回 active 继续等，不判失败。
+    // 15 秒无首字节去问桌面：回 active 继续等，不判失败。
     @Test
-    fun `C-11 nobody connected for fifteen seconds asks the desktop and keeps waiting while it says active`() = runTest {
+    fun `C-11 no first byte for fifteen seconds asks the desktop and keeps waiting while it says active`() = runTest {
         val h = Harness(this)
-        h.statusReply = { now -> if (now >= 60_000) FlowStatusReply(state = "completed", receipt = h.receipt()) else FlowStatusReply(state = "active") }
+        h.status = { TransferStatus.InProgress(true, 0, bytesSent = 0) }
+        h.statusReply = { now -> if (now >= 60_000) FlowStatusReply(state = "completed", receipt = h.receipt()) else FlowStatusReply(state = "active", taskRunning = true) }
         val job = h.start()
         advanceTimeBy(14_000)
         runCurrent()
@@ -279,25 +281,18 @@ class ARCH13DeliveryPortTest {
         assertTrue(job.await() is DeliveryOutcome.Confirmed)
     }
 
-    // 桌面推送 flow.failed 按错误码分类。
     @Test
-    fun `pushed failure codes are classified - storage is a peer failure, fetch is a path failure, unknown is an item failure`() = runTest {
-        for ((code, expected) in listOf(
-            "storage_full" to DeliveryOutcome.PeerFailure(PeerFailureKind.STORAGE_FULL, "storage_full"),
-            "library_unavailable" to DeliveryOutcome.PeerFailure(PeerFailureKind.LIBRARY_UNAVAILABLE, "library_unavailable"),
-            "storage_failed" to DeliveryOutcome.PeerFailure(PeerFailureKind.STORAGE_ERROR, "storage_failed"),
-            "fetch_failed" to DeliveryOutcome.PathFailure("fetch_failed"),
-            "something_new" to DeliveryOutcome.ItemFailure("pushed:something_new"),
-        )) {
-            val h = Harness(this)
-            h.status = { TransferStatus.InProgress(connected = true, idleForMs = 0, bytesSent = 1, byteIdleForMs = 0) }
-            val job = h.start()
-            runCurrent()
-            h.pushEvent("flow.failed", mapOf("reason" to JsonPrimitive(code)))
-            advanceTimeBy(1_000)
-            runCurrent()
-            assertEquals(code, expected, job.await())
-        }
+    fun `failed push only accelerates status and cannot override a receipt`() = runTest {
+        val h = Harness(this)
+        h.status = { TransferStatus.InProgress(true, 0, 1) }
+        h.statusReply = { FlowStatusReply("completed", h.receipt()) }
+        val job = h.start()
+        runCurrent()
+        h.pushEvent("flow.failed", mapOf("reason" to JsonPrimitive("storage_full")))
+        advanceTimeBy(1_000)
+        assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+        assertEquals(1, h.statusCallsAt.size)
+        assertEquals(listOf("release"), h.nativeEvents)
     }
 
     @Test
@@ -339,15 +334,42 @@ class ARCH13DeliveryPortTest {
     }
 
     @Test
-    fun `wait step thresholds - fifteen seconds to ask, three minutes of no bytes to give up`() {
-        val quiet = TransferStatus.InProgress(connected = false, idleForMs = null)
-        assertEquals(FlowWaitStep.KeepWaitingForPush, flowWaitStep(null, quiet, 15_000, 180_000, 14_999))
-        assertEquals(FlowWaitStep.CheckStatusNow, flowWaitStep(null, quiet, 15_000, 180_000, 15_000))
-        val connected = TransferStatus.InProgress(connected = true, idleForMs = 0, bytesSent = 1, byteIdleForMs = 179_999)
-        assertEquals(FlowWaitStep.KeepWaitingForPush, flowWaitStep(null, connected, 15_000, 180_000, 999_999))
-        assertEquals(FlowWaitStep.Stalled, flowWaitStep(null, connected.copy(byteIdleForMs = 180_000), 15_000, 180_000, 0))
-        assertEquals(FlowWaitStep.Failed("storage_failed"), flowWaitStep(FlowPushOutcome.Failed("storage_failed"), connected, 15_000, 180_000, 0))
-        assertEquals(15_000L, LOCAL_IDLE_STALL_THRESHOLD_MS)
-        assertEquals(180_000L, BYTE_STALL_THRESHOLD_MS)
+    fun `unsupported polls, positive offsets without idle start independent budget and wake resets anchor`() {
+        val monitor = FlowReconciliation()
+        val old = TransferStatus.InProgress(true, 0)
+        assertTrue(monitor.needsStatus(old, 0))
+        assertTrue(monitor.needsStatus(old, 200_000))
+        val first = old.copy(bytesSent = 0)
+        assertFalse(monitor.needsStatus(first, 201_000))
+        assertTrue(monitor.needsStatus(first, 216_000))
+        val moving = first.copy(bytesSent = 1)
+        assertFalse(monitor.needsStatus(moving, 216_500))
+        for (i in 1L..20L) assertFalse(monitor.needsStatus(moving.copy(bytesSent = i + 1), 216_500 + i * 10_000))
+        val stalled = moving.copy(bytesSent = 21, byteIdleForMs = 300_000)
+        assertFalse(monitor.needsStatus(stalled, 716_500))
+        for (i in 1L..17L) assertFalse(monitor.needsStatus(stalled, 716_500 + i * 10_000))
+        assertTrue(monitor.needsStatus(stalled, 896_500))
+        assertTrue(monitor.needsStatus(TransferStatus.Completed(hash), 897_000))
+        assertTrue(monitor.needsStatus(moving.copy(bytesSent = 99), 897_500))
+    }
+
+    @Test
+    fun `same tuple shares a single in flight RPC even when a waiter cancels`() = runTest {
+        val h = Harness(this)
+        val calls = FlowStatusFlights(this)
+        val tuple = FlowTupleRef(orderId, "e1", leaseTokenFor(orderId))
+        val reply = kotlinx.coroutines.CompletableDeferred<FlowStatusReply>()
+        val desktop = object : FlowReceiptClient by h.desktop {
+            override suspend fun status(tuple: FlowTupleRef): FlowStatusReply {
+                h.statusCallsAt += testScheduler.currentTime
+                return reply.await()
+            }
+        }
+        val jobs = List(5) { async { calls.query(desktop, tuple) } }
+        runCurrent()
+        jobs.first().cancel()
+        reply.complete(FlowStatusReply("completed", h.receipt()))
+        jobs.drop(1).forEach { assertEquals(h.receipt(), it.await().receipt) }
+        assertEquals(1, h.statusCallsAt.size)
     }
 }

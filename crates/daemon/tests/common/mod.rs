@@ -31,8 +31,7 @@ pub fn tuple_of(request: &FlowFetchRequest) -> FlowTupleRef {
 /// Poll `flow.status` for this offer's tuple until it is terminal, the way a
 /// phone does: `completed` yields the durable receipt, `cancelled` is
 /// [`DeliveryError::Cancelled`], an unknown tuple is
-/// [`DeliveryError::GuardMismatch`]. `active` keeps waiting (a status poll
-/// itself respawns a lost task, NET-15), up to [`AWAIT_DEADLINE`].
+/// [`DeliveryError::GuardMismatch`]. `active` keeps waiting up to [`AWAIT_DEADLINE`].
 pub async fn await_receipt(
     delivery: &FlowDelivery,
     peer: NodeId,
@@ -83,9 +82,7 @@ pub fn dir_bytes(dir: &Path) -> u64 {
 
 /// Wait until `threshold` bytes sit under `store` while the offer's grant has
 /// no receipt yet. `true` = caught the transfer mid-flight; `false` = it
-/// completed first (the caller retries with a fresh attempt). Unlike a
-/// status poll this never touches the delivery, so it cannot respawn a task
-/// the test is about to suspend.
+/// completed first (the caller retries with a fresh attempt).
 pub async fn wait_mid_flight(
     db: &Db,
     peer: NodeId,
