@@ -466,14 +466,18 @@ impl VolumeSpaceReservation {
             grants: Vec::new(),
         }
     }
-}
 
-impl Drop for VolumeSpaceReservation {
-    fn drop(&mut self) {
+    fn release(&mut self) {
         if !self.grants.is_empty() {
             self.ledger.release(&self.grants);
             self.grants.clear();
         }
+    }
+}
+
+impl Drop for VolumeSpaceReservation {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -2104,6 +2108,7 @@ impl FlowDelivery {
                     }
                     match self
                         .try_complete_without_fetch_verified(
+                            None,
                             peer,
                             root_handle.pinned_root(),
                             &copy,
@@ -2286,8 +2291,10 @@ impl FlowDelivery {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn try_complete_without_fetch_verified(
         &self,
+        reservation: Option<&mut VolumeSpaceReservation>,
         peer: NodeId,
         pinned_root: &platform::PinnedLibraryRoot,
         verified: &VerifiedDurableCopy,
@@ -2317,6 +2324,9 @@ impl FlowDelivery {
                     }
                 }
                 let receipt = receipt_from(grant, receipt_id);
+                if let Some(reservation) = reservation {
+                    reservation.release();
+                }
                 self.emit_flow_delivered(peer, grant, &receipt);
                 Ok(Some(FlowStatusReply {
                     state: "completed".into(),
@@ -2628,9 +2638,9 @@ impl FlowDelivery {
             }
         };
         drop(reopen_guard);
-        let _reservation = reservation;
         match self
             .fetch_or_join(
+                reservation,
                 peer,
                 &slot_key,
                 owner_gen,
@@ -2685,7 +2695,7 @@ impl FlowDelivery {
         let attempted = Some(grant.clone());
         self.spawn_guarded(exit, attempted, async move {
             let _awake = awake;
-            let mut _reservation = reservation;
+            let mut reservation = reservation;
 
             if verify_existing_first {
                 let root_handle = match delivery.acquire_root_handle() {
@@ -2715,6 +2725,7 @@ impl FlowDelivery {
                         };
                         match delivery
                             .try_complete_without_fetch_verified(
+                                None,
                                 peer,
                                 root_handle.pinned_root(),
                                 &copy,
@@ -2751,7 +2762,7 @@ impl FlowDelivery {
                 drop(root_handle);
                 // 磁盘坏件：补做容量准入（失败则取消刚写的 active grant 并推送 storage_full）。
                 match delivery.admit_and_reserve(&hash, request.size_bytes).await {
-                    Ok(res) => _reservation = res,
+                    Ok(res) => reservation = res,
                     Err(error) => {
                         delivery
                             .record_owned_failure(peer, owner_gen, &grant, &error)
@@ -2763,6 +2774,7 @@ impl FlowDelivery {
 
             let outcome = delivery
                 .fetch_or_join(
+                    reservation,
                     peer,
                     &slot_key,
                     owner_gen,
@@ -2797,8 +2809,10 @@ impl FlowDelivery {
     /// wait for another tuple of the same peer pulling the same hash and reuse
     /// its result ONLY after running real confined BLAKE3 verification + commit gate.
     #[allow(clippy::too_many_arguments)]
+    // 预留归拉取过程所有，返回调用方发布终态前必须释放，避免下一次准入重复扣减。
     async fn fetch_or_join(
         &self,
+        mut reservation: VolumeSpaceReservation,
         peer: NodeId,
         slot_key: &TupleSlotKey,
         owner_gen: u64,
@@ -2858,6 +2872,7 @@ impl FlowDelivery {
                             };
                             if self
                                 .try_complete_without_fetch_verified(
+                                    Some(&mut reservation),
                                     peer,
                                     root_handle.pinned_root(),
                                     &copy,
