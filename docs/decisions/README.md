@@ -48,6 +48,7 @@ ADR，验收人拍板后再拆卡实现。代码注释里出现的 ADR-003、ADR
 | 2026-12-16 | [TransportConfig::loopback 改绑 127.0.0.1 消除 macOS 测试防火墙弹窗](2026-12-16-transport-loopback-bind-localhost.md) | 已采纳 |
 | 2026-12-21 | [macOS 更新校验使用系统临时目录并记录失败阶段](2026-12-21-macos-updater-tempdir-and-diagnostics.md) | 已采纳 |
 | 2026-12-25 | [四端统一 i18n 工程化架构方案（中立注册表、6 桶解耦、离线生成与并行多语言 CI）](2026-12-25-i18n-architecture.md) | 已采纳 |
+| 2026-12-28 | [流式同步数据面、权威状态与推送三层边界方案（#2479）](2026-12-28-0142-flow-control-data-plane-boundary.md) | 已采纳 |
 
 ## 写法
 
