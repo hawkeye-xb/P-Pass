@@ -23,7 +23,7 @@
 //! 同源备忘）。identity 文件被删场景：daemon 重启后 load_or_mint_identity
 //! 会铸造新身份（老设备失去访问权）——属既有行为，不在本卡范围。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -182,14 +182,6 @@ impl Reconcile {
         // 索引的筛选查询。
         self.purge_non_media_rows().await;
 
-        // #2264：在 `adopt_orphans` 原地晋升路径前拍下现存 `asset_pair` 路径快照，
-        // 以便本轮结束后识别「伴随 `.MOV` 被外部移出原配对目录/词干」的失效配对并降级回普通静图。
-        let before_pairs = self
-            .db
-            .list_asset_pairs_with_paths()
-            .await
-            .unwrap_or_default();
-
         // IDX-01 / #2149: 先跑孤儿收编与路径原地晋升，再跑缺失路径对账：
         // - 若用户在 Finder 里将照片从目录 X 移到目录 Y，先跑 `adopt_orphans` 会识别出
         //   旧 `rel_path` 已消失且 Y 的 BLAKE3 哈希匹配既有资产，当场 `promote_asset_path`
@@ -229,7 +221,7 @@ impl Reconcile {
                 Ok(_) => {}
             }
         }
-        self.reconcile_stale_pairs(&before_pairs, &protected).await;
+        self.reconcile_stale_pairs(&protected).await;
 
         if let Some(bus) = &self.events {
             events::emit(bus, events::TIMELINE_INVALIDATED, serde_json::json!({}));
@@ -261,27 +253,13 @@ impl Reconcile {
     /// 清理确实损坏/失效的 `asset_pair`（任一端文件缺失、或两端 CID 冲突/拆离且不满足同目录同词干），
     /// 让主静图干净降级为普通静态照片；若双端均在磁盘且 `ContentIdentifier` 仍匹配（含跨目录/改名）
     /// 或双端同目录同词干成对迁徙，则保留配对（#2264）。
-    async fn reconcile_stale_pairs(
-        &self,
-        before_pairs: &[storage::AssetPairWithPaths],
-        protected: &HashSet<Vec<u8>>,
-    ) {
+    async fn reconcile_stale_pairs(&self, protected: &HashSet<Vec<u8>>) {
         let Ok(current_pairs) = self.db.list_asset_pairs_with_paths().await else {
             return;
         };
         if current_pairs.is_empty() {
             return;
         }
-        let before_by_id: HashMap<&str, (&str, &str)> = before_pairs
-            .iter()
-            .map(|p| {
-                (
-                    p.pair.pair_id.as_str(),
-                    (p.primary_rel_path.as_str(), p.companion_rel_path.as_str()),
-                )
-            })
-            .collect();
-
         let mut deleted = 0u64;
         for cur in current_pairs {
             if protected.contains(&cur.pair.primary_hash)
@@ -289,28 +267,21 @@ impl Reconcile {
             {
                 continue;
             }
-            let moved_apart =
-                before_by_id
-                    .get(cur.pair.pair_id.as_str())
-                    .is_some_and(|(old_p, old_c)| {
-                        cur.primary_rel_path != *old_p || cur.companion_rel_path != *old_c
-                    });
             let valid = core_index::is_live_pair_still_valid(
                 &self.library_root,
                 &cur.pair.pair_id,
                 cur.pair.pair_kind,
                 &cur.primary_rel_path,
                 &cur.companion_rel_path,
-                moved_apart,
+                cur.move_token.is_some(),
             )
             .await;
             match valid {
                 Err(e) => {
                     tracing::warn!("无法核验 Live Photo 配对 {}，保留：{e}", cur.pair.pair_id)
                 }
-                Ok(true) => {}
-                Ok(false) => match self.db.delete_asset_pair(&cur.pair.pair_id).await {
-                    Ok(n) => deleted += n,
+                Ok(valid) => match self.db.finish_pair_check(&cur, valid).await {
+                    Ok(removed) => deleted += u64::from(removed),
                     Err(e) => tracing::warn!(
                         "#2264: 清理失效 Live Photo 配对 {} 失败：{e}",
                         cur.pair.pair_id
@@ -1180,7 +1151,7 @@ mod tests {
     /// `reconcile_stale_pairs` 清除失效 `asset_pair` 让原静图降级为普通照片、移出的视频独立显现；
     /// 若静图与 `.MOV` 双端成对迁入同一新目录，则必须保留配对关系。
     ///
-    /// 反证：若把 `run_once` 里的 `self.reconcile_stale_pairs(&before_pairs).await;` 注释掉，
+    /// 反证：若把 `run_once` 里的 `self.reconcile_stale_pairs(&protected).await;` 注释掉，
     /// 下方单侧移走 `.MOV` 后的 `get_pair_by_primary(&s1_hash).is_none()` 与独立视频时间线数量断言必红。
     #[tokio::test(flavor = "multi_thread")]
     async fn external_mov_move_away_clears_stale_pair_while_joint_move_keeps_pair() {

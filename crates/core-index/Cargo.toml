@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+tracing.workspace = true
 storage = { path = "../storage" }
 # EXIF metadata (T-013: ingest 换用 core-media, as planned at T-011).
 core-media = { path = "../core-media" }

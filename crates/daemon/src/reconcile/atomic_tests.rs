@@ -252,3 +252,101 @@ async fn inv2481_pair_errors() {
             .is_none());
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moved_with_unreadable_partner_still_audits_and_retries_after_reopen() {
+    let f = Fixture::new().await;
+    let root = f.dir.path();
+    let moved = "originals/b/new.mov";
+    fs::rename(root.join(MOV), root.join(moved)).unwrap();
+    let hash = core_index::hash_file(&root.join(moved)).unwrap().to_vec();
+    let mut asset = f.check.get_asset(&[2; 32]).await.unwrap().unwrap();
+    f.check.delete_asset(&asset.hash).await.unwrap();
+    asset.hash = hash.clone();
+    f.check.insert_asset(&asset).await.unwrap();
+    f.check
+        .upsert_asset_pair(&storage::AssetPair {
+            pair_id: "explicit".into(),
+            pair_kind: PairKind::LivePhoto,
+            primary_hash: H.to_vec(),
+            companion_hash: hash,
+            src_device: vec![9; 32],
+            created_at: 10,
+        })
+        .await
+        .unwrap();
+    fs::create_dir(root.join(A)).unwrap();
+    let incoming = core_index::IncomingFile {
+        src_path: root.join(moved),
+        file_name: "new.mov".into(),
+        media_type: "video/quicktime".into(),
+        src_device: vec![9; 32],
+        capture_at_ms_hint: None,
+    };
+    let ing = core_index::Ingestor::new(f.check.clone(), root);
+    assert_eq!(
+        ing.ingest(&incoming).await.unwrap(),
+        core_index::IngestOutcome::Moved(moved.into())
+    );
+    assert!(f
+        .check
+        .list_audit(10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.entry.kind == "asset.relocated"));
+    assert_eq!(f.check.count_asset_pairs().await.unwrap(), 1);
+    fs::remove_dir(root.join(A)).unwrap();
+    fs::write(root.join(A), b"still").unwrap();
+    Reconcile::new(Db::open(&root.join("index.db")).await.unwrap(), root)
+        .run_once()
+        .await;
+    assert_eq!(f.check.count_asset_pairs().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn protected_move_rechecks_explicit_pair_after_recovery() {
+    let mut f = Fixture::new().await;
+    let root = f.dir.path();
+    let mut pair = f.check.get_pair_by_primary(&H).await.unwrap().unwrap();
+    f.check.delete_asset_pair(&pair.pair_id).await.unwrap();
+    pair.pair_id = "explicit".into();
+    f.check.upsert_asset_pair(&pair).await.unwrap();
+    fs::write(root.join(B), b"still").unwrap();
+    f.check.promote_asset_path(&H, A, B).await.unwrap();
+    f.deny(B, 0);
+    f.r.run_once().await;
+    assert_eq!(f.check.count_asset_pairs().await.unwrap(), 1);
+    f.r.run_once().await;
+    assert_eq!(f.check.count_asset_pairs().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn stale_probe_cannot_clear_newer_move() {
+    let f = Fixture::new().await;
+    f.check.promote_asset_path(&H, A, B).await.unwrap();
+    let old = f
+        .check
+        .list_asset_pairs_with_paths()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(old.move_token.is_some());
+    f.check.promote_asset_path(&H, B, A).await.unwrap();
+    assert!(!f.check.finish_pair_check(&old, false).await.unwrap());
+    let current = f
+        .check
+        .list_asset_pairs_with_paths()
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_ne!(old.move_token, current.move_token);
+    assert!(current.move_token.is_some());
+    fs::write(f.dir.path().join(A), b"still").unwrap();
+    f.r.run_once().await;
+    assert!(f.check.list_asset_pairs_with_paths().await.unwrap()[0]
+        .move_token
+        .is_none());
+}

@@ -41,6 +41,8 @@ pub struct AssetMetaExtra {
 /// 携带主/伴随资产当前 `rel_path` 的配对行，供 `Reconcile` 判定伴随 `.MOV` 是否已被删/移。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetPairWithPaths {
+    /// 每次位移更换，避免旧核验结果覆盖下一次移动。
+    pub move_token: Option<String>,
     pub pair: AssetPair,
     pub primary_rel_path: String,
     pub companion_rel_path: String,
@@ -313,27 +315,85 @@ impl Db {
     }
 
     pub async fn list_asset_pairs_with_paths(&self) -> Result<Vec<AssetPairWithPaths>> {
+        // 资产删除会级联删除配对；清理不再对应任何配对的延期标记。
+        sqlx::query(
+            "DELETE FROM library_meta WHERE key GLOB 'pair-move:*'
+            AND NOT EXISTS (SELECT 1 FROM asset_pair WHERE pair_id = substr(library_meta.key, 11))",
+        )
+        .execute(self.pool())
+        .await?;
+        self.pairs_with_paths(None).await
+    }
+
+    pub async fn pairs_with_paths(&self, hash: Option<&[u8]>) -> Result<Vec<AssetPairWithPaths>> {
         let rows = sqlx::query(
             "SELECT ap.pair_id, ap.pair_kind, ap.primary_hash, ap.companion_hash,
                     ap.src_device, ap.created_at,
-                    p.rel_path AS primary_rel_path,
+                    m.value AS move_token, p.rel_path AS primary_rel_path,
                     c.rel_path AS companion_rel_path
              FROM asset_pair ap
              INNER JOIN asset p ON p.hash = ap.primary_hash
              INNER JOIN asset c ON c.hash = ap.companion_hash
+             LEFT JOIN library_meta m ON m.key = 'pair-move:' || ap.pair_id
+             WHERE ?1 IS NULL OR ap.primary_hash=?1 OR ap.companion_hash=?1
              ORDER BY ap.created_at ASC, ap.pair_id ASC",
         )
+        .bind(hash)
         .fetch_all(self.pool())
         .await?;
         rows.iter()
             .map(|r| {
                 Ok(AssetPairWithPaths {
+                    move_token: r.get("move_token"),
                     pair: pair_from_row(r)?,
                     primary_rel_path: r.get("primary_rel_path"),
                     companion_rel_path: r.get("companion_rel_path"),
                 })
             })
             .collect()
+    }
+
+    /// 只应用本次探测对应的移动结果。新一次晋升会产生不同标记。
+    pub async fn finish_pair_check(
+        &self,
+        snapshot: &AssetPairWithPaths,
+        valid: bool,
+    ) -> Result<bool> {
+        if valid && snapshot.move_token.is_none() {
+            return Ok(false);
+        }
+        let mut tx = self.begin_immediate().await?;
+        let id = &snapshot.pair.pair_id;
+        let current: Option<String> =
+            sqlx::query_scalar("SELECT value FROM library_meta WHERE key='pair-move:' || ?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if current != snapshot.move_token {
+            return Ok(false);
+        }
+        let removed = if valid {
+            false
+        } else {
+            sqlx::query(
+                "DELETE FROM asset_pair WHERE pair_id=? AND primary_hash=? AND companion_hash=?",
+            )
+            .bind(id)
+            .bind(&snapshot.pair.primary_hash)
+            .bind(&snapshot.pair.companion_hash)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0
+        };
+        if current.is_some() {
+            sqlx::query("DELETE FROM library_meta WHERE key='pair-move:' || ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(removed)
     }
 
     /// 批量查询一组主资产对应的统一动态照片描述符 `MotionClipInfo`，供 `daemon::query`
@@ -543,6 +603,12 @@ pub(crate) async fn upsert_asset_pair_tx(
     .bind(pair.created_at)
     .execute(&mut **tx)
     .await?;
+    if existing.is_none() {
+        sqlx::query("DELETE FROM library_meta WHERE key='pair-move:' || ?")
+            .bind(&pair.pair_id)
+            .execute(&mut **tx)
+            .await?;
+    }
     Ok(!already_same)
 }
 
@@ -597,6 +663,15 @@ pub(crate) async fn promote_asset_path_tx(
         .await?;
     let affected = res.rows_affected();
     if affected > 0 && dead_rel_path != survivor_rel_path {
+        // 路径和配对待核验状态一起生效，跨进程重启也不会忘记单侧移动。
+        sqlx::query(
+            "INSERT OR REPLACE INTO library_meta(key,value)
+            SELECT 'pair-move:' || pair_id, hex(randomblob(16)) FROM asset_pair
+            WHERE pair_kind='live_photo' AND (primary_hash=?1 OR companion_hash=?1)",
+        )
+        .bind(hash)
+        .execute(&mut **tx)
+        .await?;
         sqlx::query(
             "INSERT INTO asset_source (
                  hash, rel_path, src_device, file_name, source_kind, source_album, added_at
