@@ -1,6 +1,6 @@
 # 备份与流式交付按完整方法名授权
 
-状态：已采纳 · 2026-12-28 · [#2485 产品定案](https://github.com/hawkeye-xb/P-Pass/issues/2485#issuecomment-8141520750)
+- 状态：已采纳 · 2026-12-28 · [#2485 产品定案](https://github.com/hawkeye-xb/P-Pass/issues/2485#issuecomment-8141520750)
 
 ## 决定
 
