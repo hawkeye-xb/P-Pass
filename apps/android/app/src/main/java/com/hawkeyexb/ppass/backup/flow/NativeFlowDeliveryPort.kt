@@ -429,6 +429,7 @@ internal class NativeFlowDeliveryPort(
             sourceAlbum = sourceAlbum,
         )
         val tuple = FlowTupleRef(queueSequence = fetch.queueSequence, pairingId = fetch.pairingId, leaseToken = fetch.leaseToken)
+        val monitor = FlowReconciliation()
         var desktop: FlowReceiptClient? = null
         return try {
             val client = desktopFor(currentPairing).also { desktop = it }
@@ -445,7 +446,7 @@ internal class NativeFlowDeliveryPort(
             val offerReply = client.offer(fetch)
             log.log("Flow offer replied seq=${fetch.queueSequence} state=${offerReply.state} inMs=${clock() - offerAt}")
             // Terminal state may already ride back on the offer reply (dedup / rebind).
-            waitForCompletion(r, client, fetch, tuple, served, request.pairingId, onProgress, offerReply)
+            waitForCompletion(r, client, fetch, tuple, served, request.pairingId, onProgress, offerReply, monitor)
         } catch (cancelled: CancellationException) {
             // 暂停 / FGS 被收走 / 断网：停掉本次代次原生传输，再同步、有界地告诉桌面「先停，别丢」（flow.suspend）。
             // 半截在桌面保持受保护，续传只补缺的。取消本身照样抛出去。
@@ -455,8 +456,11 @@ internal class NativeFlowDeliveryPort(
             }
             throw cancelled
         } catch (failure: Throwable) {
+            // 拒绝、无效回执和异常同样不能覆盖已确认的源故障。停供后快照可能只剩 NoLease。
+            runCatching { monitor.observeSource(bridge.transferStatus(served)) }
             runCatching { bridge.pause(served) }
             if (!pairingIdGuard.isCurrent(request.pairingId)) return DeliveryOutcome.PathFailure("pairing_changed")
+            if (monitor.sourceMissing) return DeliveryOutcome.SourceMissing
             flowDeliveryPairingLoss.record(request.pairingId, failure)
             classifyDeliveryFailure(failure).also {
                 log.log("order ${request.orderId}: delivery ended with $it (${failure.javaClass.simpleName}: ${failure.message})")
@@ -487,99 +491,111 @@ internal class NativeFlowDeliveryPort(
         pid: PairingId,
         onProgress: (Long) -> Unit,
         offerReply: FlowStatusReply,
+        monitor: FlowReconciliation,
     ): DeliveryOutcome {
         val seq = fetch.queueSequence
-        val monitor = FlowReconciliation()
         var pollIndex = 0
         var failures = 0
         var lastBytes = -1L
         var nextPollAt = 0L
-        var reply = offerReply
+        var pending: FlowStatusReply? = offerReply
         var fromOffer = true
-        var sourceFault = false
+        var checkIdleOffer = false
+        var failureHint = false
         while (true) {
             if (!pairingIdGuard.isCurrent(pid)) {
                 bridge.pause(served)
                 return DeliveryOutcome.PathFailure("pairing_changed")
             }
-            when (val outcome = flowStatusPollOutcome(reply)) {
-                is FlowStatusPollOutcome.Completed -> {
-                    log.log("Flow resolved by=${if (fromOffer) "offer_reply" else "status"} seq=$seq")
-                    return accept(outcome.receipt, fetch, served)
-                }
-                is FlowStatusPollOutcome.Failed -> {
-                    val retry = outcome.retryAfterMs
-                    attempts.failed(tuple, retry?.let { clock().coerceAtMost(Long.MAX_VALUE - it) + it })
-                    bridge.pause(served)
-                    if (retry != null) return DeliveryOutcome.PathFailure(outcome.reason)
-                    val failure = deliveryOutcomeOf(outcome.reason, REJECTED)
-                    if (failure == DeliveryOutcome.PairingLost) flowDeliveryPairingLoss.recordLost(pid)
-                    return if (failure is DeliveryOutcome.ItemFailure) failure.copy(permanent = true) else failure
-                }
-                FlowStatusPollOutcome.Cancelled -> {
-                    bridge.pause(served)
-                    return DeliveryOutcome.PathFailure(if (fromOffer) "offer_cancelled" else "cancelled")
-                }
-                FlowStatusPollOutcome.KeepPolling -> Unit
+            val reply = pending
+            pending = null
+            val outcome = reply?.let(::flowStatusPollOutcome)
+            if (outcome is FlowStatusPollOutcome.Completed) {
+                val confirmed = accept(outcome.receipt, fetch, served)
+                log.log("Flow resolved by=${if (fromOffer) "offer_reply" else "status"} seq=$seq")
+                return confirmed
             }
-            if (sourceFault) {
+
+            // 每次 RPC 返回（包括失败上限那次）先重新取样。只有真实推进能清除控制面失败。
+            val local = bridge.transferStatus(served)
+            val generation = monitor.progressGeneration
+            val now = clock()
+            val due = monitor.needsStatus(local, now)
+            if (monitor.sourceMissing) {
                 bridge.pause(served)
                 return DeliveryOutcome.SourceMissing
             }
-            // 旧桌面丢了任务：复用同一 ticket 退避重提，绝不因 active 停供。
-            val noTask = reply.state == "active" && !reply.taskRunning
-            if (!fromOffer && noTask) {
-                delay(nextStatusPollDelayMs(pollIndex++))
-                if (!pairingIdGuard.isCurrent(pid)) continue
-                reply = desktop.offer(fetch)
-                fromOffer = true
+            if (generation != monitor.progressGeneration) {
+                failures = 0
+                pollIndex = 0
+                checkIdleOffer = false
+            }
+            if (failures >= STATUS_POLL_MAX_CONSECUTIVE_FAILURES) {
+                bridge.pause(served)
+                return DeliveryOutcome.PathFailure("desktop_unreachable:status")
+            }
+            if (reply != null) {
+                when (outcome) {
+                    is FlowStatusPollOutcome.Failed -> {
+                        val retry = outcome.retryAfterMs
+                        attempts.failed(tuple, retry?.let { clock().coerceAtMost(Long.MAX_VALUE - it) + it })
+                        bridge.pause(served)
+                        if (retry != null) return DeliveryOutcome.PathFailure(outcome.reason)
+                        val failure = deliveryOutcomeOf(outcome.reason, REJECTED)
+                        if (failure == DeliveryOutcome.PairingLost) flowDeliveryPairingLoss.recordLost(pid)
+                        return if (failure is DeliveryOutcome.ItemFailure) failure.copy(permanent = true) else failure
+                    }
+                    FlowStatusPollOutcome.Cancelled -> {
+                        bridge.pause(served)
+                        return DeliveryOutcome.PathFailure(if (fromOffer) "offer_cancelled" else "cancelled")
+                    }
+                    else -> Unit
+                }
+                // 旧桌面丢了任务：先用 status 确认，再复用同一 ticket 退避重提。
+                checkIdleOffer = reply.state == "active" && !reply.taskRunning
+                if (!fromOffer && checkIdleOffer) {
+                    delay(nextStatusPollDelayMs(pollIndex++))
+                    if (!pairingIdGuard.isCurrent(pid)) continue
+                    monitor.observeSource(bridge.transferStatus(served))
+                    if (monitor.sourceMissing) continue
+                    pending = desktop.offer(fetch)
+                    fromOffer = true
+                    continue
+                }
+            }
+            val sent = if (local is TransferStatus.Completed) fetch.sizeBytes else (local as? TransferStatus.InProgress)?.bytesSent
+            if (sent != null && sent > lastBytes) {
+                lastBytes = sent
+                onProgress(sent)
+            }
+            // 旧桌面每次 status 可能重新拉取再推失败；合并提示且不绕过退避，避免紧循环。
+            var deliveredHint = false
+            while (true) {
+                val (kind, data) = r.events.tryReceive().getOrNull() ?: break
+                when (parseFlowPushOutcome(kind, data, tuple)) {
+                    is FlowPushOutcome.Delivered -> deliveredHint = true
+                    is FlowPushOutcome.Failed -> failureHint = true
+                    null -> Unit
+                }
+            }
+            val needsPoll = due || checkIdleOffer || failures > 0 || failureHint
+            if (!deliveredHint && (!needsPoll || now < nextPollAt)) {
+                delay(LOCAL_STATUS_RECHECK_MS)
                 continue
             }
-            // 两种推送都只加速对账，不以通知的回执或失败码结账。
-            while (true) {
-                var hint = false
-                while (true) {
-                    val (kind, data) = r.events.tryReceive().getOrNull() ?: break
-                    if (parseFlowPushOutcome(kind, data, tuple) != null) hint = true
-                }
-                val local = bridge.transferStatus(served)
-                sourceFault = (local as? TransferStatus.Aborted)?.source != null ||
-                    (local as? TransferStatus.InProgress)?.source != null
-                val sent = if (local is TransferStatus.Completed) fetch.sizeBytes else (local as? TransferStatus.InProgress)?.bytesSent
-                if (sent != null && sent > lastBytes) {
-                    lastBytes = sent
-                    onProgress(sent)
-                }
-                val now = clock()
-                val due = monitor.needsStatus(local, now)
-                // offer 的空闲快照可能与启动交错，先用 status 确认，再决定是否重提。
-                if (hint || sourceFault || ((due || noTask) && now >= nextPollAt)) break
-                delay(LOCAL_STATUS_RECHECK_MS)
-                if (!pairingIdGuard.isCurrent(pid)) {
-                    bridge.pause(served)
-                    return DeliveryOutcome.PathFailure("pairing_changed")
-                }
+            failureHint = false
+            try {
+                pending = flights.query(desktop, tuple)
+                failures = 0
+                fromOffer = false
+            } catch (rejected: DesktopRejectedException) {
+                throw rejected
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                failures++
+                log.log("Flow status poll failed seq=$seq #$failures (${failure.javaClass.simpleName})")
             }
-            while (true) {
-                try {
-                    reply = flights.query(desktop, tuple)
-                    failures = 0
-                    fromOffer = false
-                    nextPollAt = clock() + nextStatusPollDelayMs(pollIndex++)
-                    break
-                } catch (rejected: DesktopRejectedException) {
-                    throw rejected
-                } catch (failure: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    failures++
-                    log.log("Flow status poll failed seq=$seq #$failures (${failure.javaClass.simpleName})")
-                    if (failures >= STATUS_POLL_MAX_CONSECUTIVE_FAILURES) {
-                        bridge.pause(served)
-                        return DeliveryOutcome.PathFailure("desktop_unreachable:status")
-                    }
-                    delay(nextStatusPollDelayMs(pollIndex++))
-                }
-            }
+            nextPollAt = clock() + nextStatusPollDelayMs(pollIndex++)
         }
     }
 

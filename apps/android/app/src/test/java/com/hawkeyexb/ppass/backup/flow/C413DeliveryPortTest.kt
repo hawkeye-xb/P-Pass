@@ -292,10 +292,121 @@ class C413DeliveryPortTest {
         assertNull(waitReasonOf(DesktopHealth(full, libraryWritable = true)))
     }
 
-    // 真机（S9210）：传大视频时桌面后台服务被停。本地 Aborted（非源文件问题）→ 立即短超时问一次桌面；
-    // 问不到就判路径失败（引擎：保持传输中、退出循环、释放 FGS、WAITING(DESKTOP_UNREACHABLE)、挂探测），
-    // 不再沿着 1→8 秒退避一直等回执。
-    // 反证：去掉 suspect 分支 → 走旧的 CheckStatusNow 退避，3.1 秒时还没结果，红。
+    @Test
+    fun `review2479 legacy repeated failure hints coalesce and cannot stop the lease`() = runTest {
+        val h = Harness(this)
+        fun failed() = h.push!!("flow.failed", buildJsonObject {
+            put("queue_sequence", JsonPrimitive(1))
+            put("pairing_id", JsonPrimitive("e1"))
+            put("lease_token", JsonPrimitive(leaseTokenFor(1)))
+            put("reason", JsonPrimitive("storage_full"))
+        })
+        h.statusImpl = {
+            if (h.statusCalls.size < 9) repeat(3) { failed() }
+            FlowStatusReply("active", taskRunning = true)
+        }
+        val job = async { h.port.deliver(h.request(1)) {} }
+        runCurrent()
+        failed()
+        advanceTimeBy(20_000)
+        assertEquals(listOf(500L, 1_500L, 3_500L, 6_500L, 11_500L, 19_500L), h.statusCalls)
+        assertTrue(!job.isCompleted && h.nativeEvents.isEmpty())
+        h.pushDelivered(1)
+        advanceTimeBy(1_000)
+        assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+    }
+
+    @Test
+    fun `review2479 bytes resuming during first or final failed status cancel path failure`() = runTest {
+        for (resumeAt in listOf(1, 5)) {
+            val h = Harness(this)
+            var resumed = false
+            h.localStatus = { TransferStatus.InProgress(true, 0, if (resumed) testScheduler.currentTime else 0L) }
+            h.statusImpl = {
+                if (h.statusCalls.size == resumeAt) resumed = true
+                error("control unavailable")
+            }
+            val job = async { h.port.deliver(h.request(1)) {} }
+            advanceTimeBy(45_000)
+            assertTrue(!job.isCompleted && h.nativeEvents.isEmpty())
+            assertEquals(resumeAt, h.statusCalls.size)
+            h.pushDelivered(1)
+            advanceTimeBy(1_000)
+            assertTrue(job.isCompleted && job.await() is DeliveryOutcome.Confirmed)
+        }
+    }
+
+    @Test
+    fun `review2479 source loss before offer or reoffer or status beats failure without rotating token`() = runTest {
+        for (stage in listOf("offer", "status", "reoffer", "invalid", "rejected")) {
+            val h = Harness(this)
+            val failed = FlowStatusReply("cancelled", failureReason = "fetch_failed", failureClass = "transient")
+            h.localStatus = { TransferStatus.Aborted(hash) }
+            fun missing(): FlowStatusReply {
+                h.localStatus = { TransferStatus.Aborted(hash, SourceFault.CHANGED) }
+                return when (stage) {
+                    "invalid" -> FlowStatusReply("completed", h.receipt(1).copy(contentHash = "wrong"))
+                    "rejected" -> throw DesktopRejectedException("storage_full", "flow.offer")
+                    else -> failed
+                }
+            }
+            h.offerReply = {
+                if (stage in listOf("offer", "invalid", "rejected") || h.offers.size > 1) missing()
+                else FlowStatusReply("active", taskRunning = true)
+            }
+            h.statusImpl = { if (stage == "reoffer") FlowStatusReply("active") else missing() }
+            assertEquals(stage, DeliveryOutcome.SourceMissing, h.port.deliver(h.request(1)) {})
+            h.port.discardPartial(1, PairingId("e1"))
+            assertEquals(stage, leaseTokenFor(1), h.cancels.single().leaseToken)
+        }
+    }
+
+    @Test
+    fun `review2479 valid receipt wins and source disappearing after local completion cannot stop commit`() = runTest {
+        for (completed in listOf(false, true)) {
+            val h = Harness(this)
+            h.localStatus = { if (completed) TransferStatus.Completed(hash) else TransferStatus.Aborted(hash) }
+            h.statusImpl = {
+                h.localStatus = { TransferStatus.InProgress(true, 0, source = SourceFault.MISSING) }
+                if (completed && h.statusCalls.size < 3) FlowStatusReply("active", taskRunning = true)
+                else FlowStatusReply("completed", h.receipt(1))
+            }
+            assertTrue(h.port.deliver(h.request(1)) {} is DeliveryOutcome.Confirmed)
+            assertEquals(listOf("release"), h.nativeEvents)
+        }
+    }
+
+    @Test
+    fun `review2479 rebuilding runtime in same process retains unknown boot backoff`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("flow-runtime").toFile()
+        try {
+            val attempts = FlowAttempts(FlowControlStore(dir))
+            attempts.failed(FlowTupleRef(1, "e1", leaseTokenFor(1)), 8_000)
+            val runtime = FlowAttempts(FlowControlStore(dir))
+            assertEquals(attempts.current("e1", 1), runtime.ready("e1", 1) { 5_000L })
+            assertEquals(3_000L, testScheduler.currentTime)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `review2479 unknown boot keeps in memory delay but never restores old clock deadline`() = runTest {
+        val dir = java.nio.file.Files.createTempDirectory("flow-boot").toFile()
+        try {
+            val attempts = FlowAttempts(FlowControlStore(dir))
+            attempts.failed(FlowTupleRef(1, "e1", leaseTokenFor(1)), 8_000)
+            val token = attempts.current("e1", 1)
+            assertTrue(token != leaseTokenFor(1))
+            assertEquals(token, FlowAttempts(FlowControlStore(dir), process = "restarted").ready("e1", 1) { 0L })
+            assertEquals(0L, testScheduler.currentTime)
+            assertEquals(token, attempts.ready("e1", 1) { 0L })
+            assertEquals(8_000L, testScheduler.currentTime)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     @Test
     fun `a local abort only becomes a path failure after consecutive status failures`() = runTest {
         val h = Harness(this)
@@ -332,8 +443,6 @@ class C413DeliveryPortTest {
         job.cancel()
     }
 
-    // 推送订阅断了、一次重建也没连上 → 同样立即短超时问一次桌面，问不到判路径失败。
-    // 反证：keepSubscribed 不置 subscriptionLost → 连着的本地信号下循环只等推送，10 秒时还没结果，红。
     @Test
     fun `TC2479 lost subscription cannot stop moving bytes during a four second status call`() = runTest {
         val h = Harness(this)
@@ -440,7 +549,7 @@ class C413DeliveryPortTest {
             val attempts = FlowAttempts(FlowControlStore(dir)) { 7 }
             attempts.failed(tuple, 7_000)
             val token = attempts.current("e1", 1)
-            val restored = FlowAttempts(FlowControlStore(dir)) { 7 }
+            val restored = FlowAttempts(FlowControlStore(dir), process = "restarted") { 7 }
             assertEquals(token, restored.ready("e1", 1) { testScheduler.currentTime })
             assertEquals(7_000L, testScheduler.currentTime)
             assertEquals(leaseTokenFor(1), restored.current("e2", 1))

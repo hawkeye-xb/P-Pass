@@ -22,10 +22,25 @@ internal class FlowReconciliation(
     private var previousTick: Long? = null
     private var idle = 0L
     private var awaitingDesktopCommit = false
+    var sourceMissing = false
+        private set
+    var progressGeneration = 0L
+        private set
+
+    fun observeSource(local: TransferStatus) {
+        if (awaitingDesktopCommit || sourceMissing) return
+        if (local is TransferStatus.Completed) {
+            awaitingDesktopCommit = true
+            progressGeneration++
+        } else {
+            sourceMissing = (local as? TransferStatus.Aborted)?.source != null ||
+                (local as? TransferStatus.InProgress)?.source != null
+        }
+    }
 
     fun needsStatus(local: TransferStatus, now: Long): Boolean {
-        if (local is TransferStatus.Completed) awaitingDesktopCommit = true
-        if (awaitingDesktopCommit || local !is TransferStatus.InProgress) return true
+        observeSource(local)
+        if (local !is TransferStatus.InProgress) return true
         val step = previousTick?.let { now - it } ?: 0L
         previousTick = now
         // 异常跳变后从恢复时刻重新观察完整窗口，连接事件不刷新高水位。
@@ -33,13 +48,14 @@ internal class FlowReconciliation(
         val offset = local.bytesSent
         if (offset != null && offset > highWater) {
             highWater = offset
+            progressGeneration++
             observation = Observation.Progressing
             idle = 0
         } else if (observation == Observation.Unsupported && (offset != null || local.byteIdleForMs != null)) {
             observation = Observation.NotStarted
             idle = 0
         }
-        return when (observation) {
+        return awaitingDesktopCommit || when (observation) {
             Observation.Unsupported -> true
             Observation.NotStarted -> idle >= firstByteReconcileThresholdMs
             Observation.Progressing -> idle >= transferStallReconcileThresholdMs
@@ -67,11 +83,21 @@ internal class FlowStatusFlights(private val scope: CoroutineScope) {
 }
 
 @kotlinx.serialization.Serializable
-internal data class FlowAttempt(val pairingId: String, val token: String, val retryAt: Long?, val boot: Int?)
+internal data class FlowAttempt(
+    val pairingId: String,
+    val token: String,
+    val retryAt: Long?,
+    val boot: Int?,
+    val process: String? = null,
+)
+
+// 仅在本机比较单调时钟来源；同进程重建 runtime 不影响退避，进程退出后失效。
+private val flowClockProcess = UUID.randomUUID().toString()
 
 /** 与暂停意图一起保存换发的 token；进程重启、恢复、主动丢弃均须找到同一次尝试。 */
 internal class FlowAttempts(
     private val control: FlowControlStore? = null,
+    private val process: String = flowClockProcess,
     private val boot: () -> Int? = { null },
 ) {
     private var entries = control?.attempts().orEmpty()
@@ -85,7 +111,9 @@ internal class FlowAttempts(
 
     suspend fun ready(pid: String, id: Long, clock: () -> Long): String {
         val attempt = synchronized(this) { entries[id] }
-        if (attempt != null && attempt.pairingId == pid && attempt.retryAt != null && attempt.boot == boot()) {
+        if (attempt != null && attempt.pairingId == pid && attempt.retryAt != null &&
+            (attempt.process == process || (attempt.boot != null && attempt.boot == boot()))
+        ) {
             delay((attempt.retryAt - clock()).coerceAtLeast(0))
         }
         return current(pid, id)
@@ -94,7 +122,7 @@ internal class FlowAttempts(
     @Synchronized
     fun failed(tuple: FlowTupleRef, deadline: Long?) {
         if (current(tuple.pairingId, tuple.queueSequence) != tuple.leaseToken) return
-        val next = FlowAttempt(tuple.pairingId, UUID.randomUUID().toString(), deadline, boot())
+        val next = FlowAttempt(tuple.pairingId, UUID.randomUUID().toString(), deadline, boot(), process)
         entries = entries.filterValues { it.pairingId == tuple.pairingId } + (tuple.queueSequence to next)
     }
 

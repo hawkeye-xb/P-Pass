@@ -37,7 +37,7 @@ pub use device_repo::{DepartedBy, DeviceProfile, DeviceRow, DeviceWatermark, Pai
 pub use diag_repo::DiagEvent;
 pub use flow_delivery_repo::{
     completed_picked_count_at, DbGrantSnapshot, FlowDuplicateCompleteOutcome, FlowFailure,
-    FlowGrant, FlowGrantState, FlowRebindOutcome, FlowReceipt,
+    FlowGrant, FlowGrantState, FlowRebindOutcome, FlowReceipt, FLOW_RETRY_AFTER_MS,
 };
 pub use low_space_repo::LowSpaceNotice;
 pub use pairing_vault::{MemoryVault, PairingVault, VaultAlignment};

@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 use core_index::{
@@ -146,6 +146,8 @@ pub enum DeliveryError {
     /// phone's fault).
     #[error("inconsistent delivery state: {0}")]
     Inconsistent(&'static str),
+    #[error("previous flow commit is still pending; retry later")]
+    CommitPending,
     #[error("delivery was cancelled before completion")]
     Cancelled,
     #[error("invalid flow delivery request: {0}")]
@@ -193,6 +195,7 @@ impl DeliveryError {
             DeliveryError::GrantNotFound => "grant_not_found",
             DeliveryError::GrantConflict => "grant_conflict",
             DeliveryError::Inconsistent(_) => "inconsistent_state",
+            DeliveryError::CommitPending => "commit_pending",
             DeliveryError::Cancelled => "cancelled",
             DeliveryError::InvalidRequest(_) => "invalid_request",
             DeliveryError::Fetch(_) => "fetch_failed",
@@ -216,7 +219,7 @@ impl DeliveryError {
             | DeliveryError::MaterializeIngest { failure, .. } => failure.reason(),
             DeliveryError::InsufficientSpace { .. } => Reason::StorageFull,
             DeliveryError::LibraryUnavailable(_) => Reason::LibraryUnavailable,
-            DeliveryError::Storage(_) => Reason::StorageFailed,
+            DeliveryError::Storage(_) | DeliveryError::CommitPending => Reason::StorageFailed,
             DeliveryError::PairingMismatch => Reason::PairingMismatch,
             DeliveryError::GrantNotFound => Reason::GrantNotFound,
             DeliveryError::GrantConflict => Reason::GrantConflict,
@@ -235,7 +238,9 @@ impl DeliveryError {
             | DeliveryError::MaterializeIngest { failure, .. } => Some(*failure),
             DeliveryError::InsufficientSpace { .. } => Some(PeerFailure::StorageFull),
             DeliveryError::LibraryUnavailable(_) => Some(PeerFailure::LibraryUnavailable),
-            DeliveryError::Storage(_) => Some(PeerFailure::StorageFailed),
+            DeliveryError::Storage(_) | DeliveryError::CommitPending => {
+                Some(PeerFailure::StorageFailed)
+            }
             _ => None,
         }
     }
@@ -531,6 +536,7 @@ enum TupleOwnerPhase {
 /// 绝非进程内完成布尔缓存：单次消费即从槽位移除，且消费时仍须相对可信根执行轻量 `fstatat` 复核
 /// `(dev_or_vol, ino_or_file_id, bytes, mtime_ns)`；任何后续 `status` 均须重新按实盘证据核验。
 struct VerifyReadyOnce {
+    stat: AsyncMutex<Option<tokio::task::JoinHandle<Result<bool, DeliveryError>>>>,
     db_snap: DbGrantSnapshot,
     rel_path: String,
     identity: VerifiedFileIdentity,
@@ -584,7 +590,7 @@ impl FailedOutcomeCache {
 
     fn insert(&mut self, key: TupleSlotKey, lease: String, reply: FlowStatusReply) {
         self.remove(&key, &lease);
-        if self.0.len() == 1024 {
+        if self.0.len() == FAILED_OUTCOME_CAPACITY {
             self.0.pop_front();
         }
         self.0.push_back((key, lease, reply));
@@ -597,11 +603,11 @@ struct TupleAttemptSlot {
     lease_token: String,
     phase: Option<TupleOwnerPhase>,
     committing: bool,
-    commit_settled: Arc<Notify>,
+    commit_settled: CancellationToken,
     cancel: CancellationToken,
     exited: Option<CancellationToken>,
     task_running: bool,
-    ready_once: Option<VerifyReadyOnce>,
+    ready_once: Option<Arc<VerifyReadyOnce>>,
 }
 
 impl TupleAttemptSlot {
@@ -612,7 +618,7 @@ impl TupleAttemptSlot {
             lease_token: String::new(),
             phase: None,
             committing: false,
-            commit_settled: Arc::new(Notify::new()),
+            commit_settled: CancellationToken::new(),
             cancel: CancellationToken::new(),
             exited: None,
             task_running: false,
@@ -694,7 +700,10 @@ impl Drop for TaskExit {
     }
 }
 
-const CANCEL_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) use storage::FLOW_RETRY_AFTER_MS;
+pub(crate) const FAILED_OUTCOME_CAPACITY: usize = 1024;
+pub(crate) const STATUS_VERIFY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+pub(crate) const CANCEL_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[must_use = "await the interrupted tasks' exit"]
 struct Interrupted(Vec<CancellationToken>);
@@ -704,22 +713,26 @@ impl Interrupted {
         self.0.len()
     }
 
-    async fn exited(self) {
+    async fn exited(self) -> bool {
+        self.exited_by(tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT)
+            .await
+    }
+
+    async fn exited_by(self, deadline: tokio::time::Instant) -> bool {
         let drain = async {
             for exited in &self.0 {
                 exited.cancelled().await;
             }
         };
-        if tokio::time::timeout(CANCEL_AWAIT_TIMEOUT, drain)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout_at(deadline, drain).await.is_err() {
             tracing::warn!("flow cancellation timeout; detaching previous generation");
             // Wake same-content joiners as well; release_hash checks generation.
             for exited in self.0 {
                 exited.cancel();
             }
+            return false;
         }
+        true
     }
 }
 
@@ -730,7 +743,7 @@ enum CompletedSlotObservation {
     VerifyError(DeliveryError),
     CorruptAwaitingOffer,
     VerifyingRunning,
-    ReadyOnce(VerifyReadyOnce),
+    ReadyOnce(Arc<VerifyReadyOnce>),
 }
 
 impl FlowTaskRegistry {
@@ -770,43 +783,37 @@ impl FlowTaskRegistry {
         })
     }
 
-    /// 等待当前槽位退出提交阶段（锁外等待，避免 missed-wakeup）。
-    async fn wait_until_not_committing(&self, key: &TupleSlotKey) {
-        let (generation, notified) = {
-            let slots = self.slots.lock().expect("flow task registry lock");
-            let Some(slot) = slots.get(key).filter(|s| s.committing) else {
-                return;
-            };
-            (
-                slot.owner_gen,
-                Arc::clone(&slot.commit_settled).notified_owned(),
-            )
-        };
-        if tokio::time::timeout(CANCEL_AWAIT_TIMEOUT, notified)
+    // Only CommitGuard::drop proves that publication has settled. A timeout
+    // ends the caller's wait, never the writer's ownership or exit signal.
+    async fn await_commit(
+        settled: CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), DeliveryError> {
+        tokio::time::timeout_at(deadline, settled.cancelled())
             .await
-            .is_err()
-        {
-            tracing::warn!(
-                generation,
-                "flow commit timeout; detaching previous generation"
-            );
-            let mut slots = self.slots.lock().expect("flow task registry lock");
-            if let Some(slot) = slots
-                .get_mut(key)
-                .filter(|s| s.owner_gen == generation && s.committing)
-            {
-                slot.cancel.cancel();
-                if let Some(exit) = slot.exited.take() {
-                    exit.cancel();
-                }
-                slot.commit_settled.notify_waiters();
-                slots.remove(key);
-            }
+            .map_err(|_| {
+                tracing::warn!("flow commit still pending; retaining owner");
+                DeliveryError::CommitPending
+            })
+    }
+
+    async fn wait_until_not_committing(&self, key: &TupleSlotKey) -> Result<(), DeliveryError> {
+        let deadline = tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT;
+        loop {
+            let settled = {
+                let slots = self.slots.lock().expect("flow task registry lock");
+                let Some(slot) = slots.get(key).filter(|s| s.committing) else {
+                    return Ok(());
+                };
+                slot.commit_settled.clone()
+            };
+            Self::await_commit(settled, deadline).await?;
         }
     }
 
     /// 预约本槽位的新尝试代次，并通知仍在运行的前任任务退出（不持锁等待）。
-    async fn reserve_and_stop_previous(&self, key: &TupleSlotKey) -> u64 {
+    async fn reserve_and_stop_previous(&self, key: &TupleSlotKey) -> Result<u64, DeliveryError> {
+        let deadline = tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT;
         loop {
             let wait_action = {
                 let mut slots = self.slots.lock().expect("flow task registry lock");
@@ -814,7 +821,7 @@ impl FlowTaskRegistry {
                     .entry(key.clone())
                     .or_insert_with(TupleAttemptSlot::empty);
                 if slot.committing {
-                    Err(())
+                    Err(slot.commit_settled.clone())
                 } else {
                     let my_res = self.next_gen();
                     slot.reserved_gen = my_res;
@@ -829,10 +836,10 @@ impl FlowTaskRegistry {
                 }
             };
             match wait_action {
-                Err(()) => self.wait_until_not_committing(key).await,
+                Err(settled) => Self::await_commit(settled, deadline).await?,
                 Ok((my_res, old_exited)) => {
                     if let Some(exited) = old_exited {
-                        Interrupted(vec![exited]).exited().await;
+                        Interrupted(vec![exited]).exited_by(deadline).await;
                         let mut slots = self.slots.lock().expect("flow task registry lock");
                         if let Some(slot) = slots
                             .get_mut(key)
@@ -843,7 +850,7 @@ impl FlowTaskRegistry {
                             slot.phase = None;
                         }
                     }
-                    return my_res;
+                    return Ok(my_res);
                 }
             }
         }
@@ -909,6 +916,7 @@ impl FlowTaskRegistry {
         if slot.owner_gen != owner_gen || slot.cancel.is_cancelled() || slot.committing {
             return None;
         }
+        slot.commit_settled = CancellationToken::new();
         slot.committing = true;
         Some(CommitGuard {
             tasks: self.clone(),
@@ -931,7 +939,9 @@ impl FlowTaskRegistry {
             return None;
         }
         slot.owner_gen = reserved_gen;
+        slot.cancel = CancellationToken::new();
         slot.lease_token = lease_token;
+        slot.commit_settled = CancellationToken::new();
         slot.committing = true;
         Some(CommitGuard {
             tasks: self.clone(),
@@ -953,6 +963,7 @@ impl FlowTaskRegistry {
         if slot.owner_gen != owner_gen
             || slot.reserved_gen != owner_gen
             || !slot.committing
+            || slot.cancel.is_cancelled()
             || slot.task_running
         {
             return None;
@@ -973,7 +984,10 @@ impl FlowTaskRegistry {
         if let Some(slot) = slots.get_mut(key) {
             if slot.owner_gen == owner_gen && slot.committing {
                 slot.committing = false;
-                slot.commit_settled.notify_waiters();
+                slot.commit_settled.cancel();
+                if slot.is_garbage() {
+                    slots.remove(key);
+                }
             }
         }
     }
@@ -1021,7 +1035,7 @@ impl FlowTaskRegistry {
             return false;
         }
         slot.phase = next_phase;
-        slot.ready_once = ready_once;
+        slot.ready_once = ready_once.map(Arc::new);
         true
     }
 
@@ -1058,6 +1072,43 @@ impl FlowTaskRegistry {
         }
     }
 
+    /// 票据属于槽位，不属于某次 RPC。超时只放弃等待，下一次继续等待同一个 stat。
+    async fn consume_stat(
+        &self,
+        key: &TupleSlotKey,
+        ready: &Arc<VerifyReadyOnce>,
+        deadline: tokio::time::Instant,
+        check: impl FnOnce() -> Result<bool, DeliveryError> + Send + 'static,
+    ) -> Result<Option<bool>, DeliveryError> {
+        let Ok(mut pending) = ready.stat.try_lock() else {
+            return Ok(None);
+        };
+        let handle = pending.get_or_insert_with(|| tokio::task::spawn_blocking(check));
+        let Ok(result) = tokio::time::timeout_at(deadline, handle).await else {
+            return Ok(None);
+        };
+        // 不重复 poll 已完成的 JoinHandle；代次变化或并发消费后不得发布旧结果。
+        *pending = None;
+        let mut slots = self.slots.lock().expect("flow task registry lock");
+        let Some(slot) = slots.get_mut(key) else {
+            return Ok(None);
+        };
+        if !slot
+            .ready_once
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, ready))
+        {
+            return Ok(None);
+        }
+        slot.ready_once = None;
+        if slot.is_garbage() {
+            slots.remove(key);
+        }
+        let valid = result
+            .map_err(|_| DeliveryError::Inconsistent("status verification worker stopped"))??;
+        Ok(Some(valid && ready.expires_at > std::time::Instant::now()))
+    }
+
     /// `status` 查询历史 `completed` 行时读取单槽现态；一次性 `ready_once` 被消费即清除。
     fn observe_completed_slot(
         &self,
@@ -1068,13 +1119,11 @@ impl FlowTaskRegistry {
         let Some(slot) = slots.get_mut(key) else {
             return CompletedSlotObservation::None;
         };
-        if let Some(ready) = slot.ready_once.take() {
+        if let Some(ready) = &slot.ready_once {
             if ready.db_snap == *db_snap && ready.expires_at > std::time::Instant::now() {
-                if slot.is_garbage() {
-                    slots.remove(key);
-                }
-                return CompletedSlotObservation::ReadyOnce(ready);
+                return CompletedSlotObservation::ReadyOnce(ready.clone());
             }
+            slot.ready_once = None;
         }
         match &slot.phase {
             Some(TupleOwnerPhase::VerifyError { db_snap: s, error }) if s == db_snap => {
@@ -1112,10 +1161,6 @@ impl FlowTaskRegistry {
             if slot.owner_gen == owner_gen {
                 slot.task_running = false;
                 slot.exited = None;
-                if slot.committing {
-                    slot.committing = false;
-                    slot.commit_settled.notify_waiters();
-                }
                 // 活跃阶段退出时若未转为静止态（如 CorruptAwaitingOffer / VerifySuspended），清空 phase。
                 if matches!(
                     slot.phase,
@@ -1141,50 +1186,50 @@ impl FlowTaskRegistry {
     /// #2480：`suspend` 仅中断匹配 `lease_token` 的当前任务，等其退出后再次核对 `owner_gen` 与
     /// `reserved_gen` 仍未变化才写入 `VerifySuspended`；等待期间若被新尝试 B 接管（即便同 `lease`），
     /// 保守退出绝不误停 B。
-    async fn suspend_matching_lease(&self, key: &TupleSlotKey, lease_token: &str) {
-        let captured = {
-            let mut slots = self.slots.lock().expect("flow task registry lock");
-            let Some(slot) = slots.get_mut(key) else {
-                return;
-            };
-            if slot.lease_token != lease_token {
-                return;
-            }
-            slot.ready_once = None;
-            if !slot.task_running {
-                if slot.is_garbage() {
-                    slots.remove(key);
+    async fn suspend_matching_lease(
+        &self,
+        key: &TupleSlotKey,
+        lease_token: &str,
+    ) -> Result<(), DeliveryError> {
+        let deadline = tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT;
+        let mut generation = None;
+        let (target_gen, verifying_snap, exited) = loop {
+            let settled = {
+                let mut slots = self.slots.lock().expect("flow task registry lock");
+                let Some(slot) = slots.get_mut(key) else {
+                    return Ok(());
+                };
+                if slot.lease_token != lease_token
+                    || generation.is_some_and(|g| g != slot.owner_gen)
+                {
+                    return Ok(());
                 }
-                return;
-            }
-            let target_gen = slot.owner_gen;
-            let verifying_snap = match &slot.phase {
-                Some(TupleOwnerPhase::VerifyingCompleted { db_snap, .. }) => Some(db_snap.clone()),
-                _ => None,
+                if !slot.committing {
+                    slot.ready_once = None;
+                    if !slot.task_running {
+                        if slot.is_garbage() {
+                            slots.remove(key);
+                        }
+                        return Ok(());
+                    }
+                    let snap = match &slot.phase {
+                        Some(TupleOwnerPhase::VerifyingCompleted { db_snap }) => {
+                            Some(db_snap.clone())
+                        }
+                        _ => None,
+                    };
+                    // Cancellation and entry to commit are mutually exclusive under this lock.
+                    slot.cancel.cancel();
+                    break (slot.owner_gen, snap, slot.exited.clone());
+                }
+                generation = Some(slot.owner_gen);
+                slot.commit_settled.clone()
             };
-            if !slot.committing {
-                slot.cancel.cancel();
-            }
-            (target_gen, verifying_snap, slot.exited.clone())
+            Self::await_commit(settled, deadline).await?;
         };
-        let (target_gen, verifying_snap, exited) = captured;
         if let Some(ex) = exited {
-            Interrupted(vec![ex]).exited().await;
-            let mut slots = self.slots.lock().expect("flow task registry lock");
-            if let Some(slot) = slots
-                .get_mut(key)
-                .filter(|s| s.owner_gen == target_gen && s.task_running)
-            {
-                slot.cancel.cancel();
-                slot.commit_settled.notify_waiters();
-                slot.committing = false;
-                slot.task_running = false;
-                slot.exited = None;
-                slot.phase = None;
-                if slot.is_garbage() {
-                    slots.remove(key);
-                }
-            }
+            Interrupted(vec![ex]).exited_by(deadline).await;
+            self.on_task_exit(key, target_gen);
         }
         if let Some(snap) = verifying_snap {
             let mut slots = self.slots.lock().expect("flow task registry lock");
@@ -1206,6 +1251,7 @@ impl FlowTaskRegistry {
                 slot.ready_once = None;
             }
         }
+        Ok(())
     }
 
     /// 显式整单取消：若当前任务已进 `committing` 则先锁外等待结案；否则推进 `reserved_gen` 并取消当前尝试，
@@ -1214,16 +1260,19 @@ impl FlowTaskRegistry {
         &self,
         key: &TupleSlotKey,
         lease_token: &str,
-    ) -> Option<CancellationToken> {
+    ) -> Result<Option<CancellationToken>, DeliveryError> {
+        let deadline = tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT;
         loop {
             let step = {
                 let mut slots = self.slots.lock().expect("flow task registry lock");
-                let slot = slots.get_mut(key)?;
+                let Some(slot) = slots.get_mut(key) else {
+                    return Ok(None);
+                };
                 if slot.lease_token != lease_token {
-                    return None;
+                    return Ok(None);
                 }
                 if slot.committing {
-                    Err(())
+                    Err(slot.commit_settled.clone())
                 } else {
                     let cancel_gen = self.next_gen();
                     slot.reserved_gen = cancel_gen;
@@ -1241,8 +1290,8 @@ impl FlowTaskRegistry {
                 }
             };
             match step {
-                Err(()) => self.wait_until_not_committing(key).await,
-                Ok(exited) => return exited,
+                Err(settled) => Self::await_commit(settled, deadline).await?,
+                Ok(exited) => return Ok(exited),
             }
         }
     }
@@ -1286,7 +1335,16 @@ impl FlowTaskRegistry {
             }
             slot.cancel.cancel();
             slot.ready_once = None;
-            if let Some(ex) = slot.exited.clone() {
+            if slot.committing {
+                // A group timeout may wake its own waiter, not the actual writer's joiners.
+                out.push(
+                    slot.exited
+                        .as_ref()
+                        .unwrap_or(&slot.commit_settled)
+                        .child_token(),
+                );
+                true
+            } else if let Some(ex) = slot.exited.clone() {
                 out.push(ex);
                 true
             } else {
@@ -1303,7 +1361,16 @@ impl FlowTaskRegistry {
         slots.retain(|_, slot| {
             slot.cancel.cancel();
             slot.ready_once = None;
-            if let Some(ex) = slot.exited.clone() {
+            if slot.committing {
+                // A group timeout may wake its own waiter, not the actual writer's joiners.
+                out.push(
+                    slot.exited
+                        .as_ref()
+                        .unwrap_or(&slot.commit_settled)
+                        .child_token(),
+                );
+                true
+            } else if let Some(ex) = slot.exited.clone() {
                 out.push(ex);
                 true
             } else {
@@ -1463,13 +1530,14 @@ impl FlowDelivery {
 
     /// Run exactly once, before accepting offers (never on clone or reconnect).
     pub async fn converge_on_boot(&self) -> Result<(), DeliveryError> {
-        let count = self
-            .db
-            .converge_inflight_grants_on_boot()
-            .await
-            .map_err(storage_error)?;
-        if count > 0 {
-            tracing::info!(count, "recovered interrupted flow deliveries");
+        match self.db.converge_inflight_grants_on_boot().await {
+            Ok(0) => {}
+            Ok(count) => tracing::info!(count, "recovered interrupted flow deliveries"),
+            Err(error) => {
+                // Storage now projects interrupted leases as failed on read and
+                // retries persistence before admitting any new active lease.
+                tracing::warn!(%error, "flow recovery write deferred; serving interrupted leases read-only");
+            }
         }
         Ok(())
     }
@@ -1891,7 +1959,7 @@ impl FlowDelivery {
         let pair_hint = pair_hint_for_request(request);
 
         for _round in 0..4 {
-            self.tasks.wait_until_not_committing(&slot_key).await;
+            self.tasks.wait_until_not_committing(&slot_key).await?;
 
             // 先查持久行：历史 completed 元组必须经实盘内容核验与快照 CAS（严禁未验盘直接重绑）。
             if let Some(existing) = self
@@ -1971,7 +2039,7 @@ impl FlowDelivery {
                         }
                         InlineVerifyOutcome::NeedsBackgroundHash(_) => {
                             drop(root_handle);
-                            let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
+                            let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await?;
                             let phase = TupleOwnerPhase::VerifyingCompleted {
                                 db_snap: db_snap.clone(),
                             };
@@ -2021,7 +2089,7 @@ impl FlowDelivery {
                     // 已证坏件且当前为携带有效 provider 的明确 offer：过容量准入后按旧快照 CAS 重开。
                     drop(root_handle);
                     let reservation = self.admit_and_reserve(&hash, request.size_bytes).await?;
-                    let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
+                    let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await?;
                     let Some(reopen_guard) = self.tasks.enter_commit_if_reserved(
                         &slot_key,
                         my_res,
@@ -2264,7 +2332,7 @@ impl FlowDelivery {
         reservation: VolumeSpaceReservation,
         verify_existing_first: bool,
     ) -> Result<FlowStatusReply, DeliveryError> {
-        let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await;
+        let my_res = self.tasks.reserve_and_stop_previous(&slot_key).await?;
         if let Some((owner_gen, cancel, exited)) = self.tasks.install_task_if_reserved(
             &slot_key,
             my_res,
@@ -2516,6 +2584,7 @@ impl FlowDelivery {
                         }
                         if copy.confirm_at_root(root_handle.pinned_root()) {
                             let ready = VerifyReadyOnce {
+                                stat: AsyncMutex::new(None),
                                 db_snap: db_snap.clone(),
                                 rel_path: copy.rel_path.clone(),
                                 identity: copy.identity,
@@ -3005,7 +3074,7 @@ impl FlowDelivery {
             | Reason::NotPaired
             | Reason::BadRequest => ("permanent", None),
             Reason::Cancelled => return,
-            _ => ("transient", Some(2000)),
+            _ => ("transient", Some(FLOW_RETRY_AFTER_MS)),
         };
         let key = TupleSlotKey::of_grant(peer, grant);
         let reply = FlowStatusReply {
@@ -3435,8 +3504,12 @@ impl FlowDelivery {
     pub async fn release_library(&self) {
         let interrupted = self.tasks.interrupt_all();
         let n = interrupted.count();
-        interrupted.exited().await;
-        if tokio::time::timeout(CANCEL_AWAIT_TIMEOUT, self.blobs.wait_idle())
+        let deadline = tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT;
+        if !interrupted.exited_by(deadline).await {
+            tracing::warn!("flow workers still draining on library release");
+            return;
+        }
+        if tokio::time::timeout_at(deadline, self.blobs.wait_idle())
             .await
             .is_err()
         {
@@ -3464,17 +3537,18 @@ impl FlowDelivery {
         };
         let slot_key = TupleSlotKey::of_grant(peer, &grant);
         // 先过单槽取消门（若对方已进入 committing 则先锁外等待结案；否则阻断 enter_commit 确保 0 落盘）。
+        let deadline = tokio::time::Instant::now() + CANCEL_AWAIT_TIMEOUT;
         let exited = self
             .tasks
             .cancel_for_tuple(&slot_key, &grant.lease_token)
-            .await;
+            .await?;
         let _ = self
             .db
             .cancel_flow_grant(&grant)
             .await
             .map_err(storage_error)?;
         if let Some(ex) = exited {
-            Interrupted(vec![ex]).exited().await;
+            Interrupted(vec![ex]).exited_by(deadline).await;
         }
         if self
             .paths
@@ -3532,7 +3606,7 @@ impl FlowDelivery {
                 let db_snap = DbGrantSnapshot::from(&grant);
                 // One fast-path wait at most. Late verification stays attached to
                 // the slot for the next poll; never cancel it on a query timeout.
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(50);
+                let deadline = tokio::time::Instant::now() + STATUS_VERIFY_WAIT;
                 let mut started = false;
                 loop {
                     match self.tasks.observe_completed_slot(&slot_key, &db_snap) {
@@ -3552,22 +3626,22 @@ impl FlowDelivery {
                         CompletedSlotObservation::VerifyingRunning => break,
                         CompletedSlotObservation::ReadyOnce(ready) => {
                             let delivery = self.clone();
-                            let stat = tokio::task::spawn_blocking(move || {
-                                let root_handle = delivery.acquire_root_handle()?;
-                                Ok::<_, DeliveryError>(
-                                    root_handle
+                            let path = ready.rel_path.clone();
+                            let identity = ready.identity;
+                            match self
+                                .tasks
+                                .consume_stat(&slot_key, &ready, deadline, move || {
+                                    let root_handle = delivery.acquire_root_handle()?;
+                                    Ok(root_handle
                                         .pinned_root()
-                                        .stat_confined_regular_file(&ready.rel_path)
-                                        .is_ok_and(|st| ready.identity.matches_stat(&st)),
-                                )
-                            });
-                            let Ok(result) = tokio::time::timeout_at(deadline, stat).await else {
-                                break;
-                            };
-                            if result.map_err(|_| {
-                                DeliveryError::Inconsistent("status verification worker stopped")
-                            })?? {
-                                return self.reply_for_grant(peer, &grant).await;
+                                        .stat_confined_regular_file(&path)
+                                        .is_ok_and(|st| identity.matches_stat(&st)))
+                                })
+                                .await?
+                            {
+                                None => break,
+                                Some(true) => return self.reply_for_grant(peer, &grant).await,
+                                Some(false) => {}
                             }
                         }
                         CompletedSlotObservation::None => {}
@@ -3675,8 +3749,7 @@ impl FlowDelivery {
         let slot_key = TupleSlotKey::of_tuple(peer, tuple);
         self.tasks
             .suspend_matching_lease(&slot_key, &grant.lease_token)
-            .await;
-        Ok(())
+            .await
     }
 
     /// Read only the registry; unlike status this does not verify completed files.
@@ -3864,7 +3937,9 @@ impl FlowDelivery {
     pub async fn release_peer(&self, peer: NodeId) -> usize {
         let tasks = self.tasks.interrupt_peer(peer);
         let interrupted = tasks.count();
-        tasks.exited().await;
+        if !tasks.exited().await {
+            tracing::warn!("flow workers still draining after unpair");
+        }
         self.failures
             .lock()
             .expect("flow failures")
@@ -4296,3 +4371,5 @@ mod tests {
 
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod commit_owner_tests;

@@ -1005,7 +1005,7 @@ async fn run() -> anyhow::Result<()> {
         .with_subscriptions(subscriptions.clone())
         // NET-26 (#419): keep the machine awake while any fetch runs.
         .with_awake(awake.clone());
-    // No router or background fetch may own a grant until recovery finishes.
+    // Establish durable recovery or its read-only fallback before routing any offers.
     flow_delivery.converge_on_boot().await?;
     // #1260：用户推出照片库所在的卷之前，系统先问我们：停下在途传输（grant 保留，手机之后续传）、
     // 等库盘上的文件关掉，再放行——推出不会因为我们「磁盘正在使用」。最多等 5 秒，到点照样放行

@@ -9,6 +9,7 @@
 //! 配对记录一删，它名下的租约与回执随之删除；重新配对拿新 id，序号空间独立。
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sqlx::Row;
 
@@ -168,6 +169,24 @@ macro_rules! grant_select_sql {
     };
 }
 
+/// Before routing starts, every active row belongs to the previous process.
+/// If the startup write fails, keep that invariant until one writer durably
+/// retires all those leases. Readers never acquire the writer gate or load a
+/// list of interrupted tuples. All clones of a Db share this state.
+#[derive(Default)]
+pub(crate) struct FlowRecovery {
+    pending: AtomicBool,
+    writer: tokio::sync::Mutex<()>,
+}
+
+impl FlowRecovery {
+    fn pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
+    }
+}
+
+pub const FLOW_RETRY_AFTER_MS: u64 = 2_000;
+
 impl Db {
     /// Persist or replace a non-completed single-item grant. Completed rows
     /// are immutable receipts; callers must not overwrite their evidence.
@@ -181,6 +200,7 @@ impl Db {
     /// offer is the phone resuming this tuple, so it restarts the
     /// [`Self::stale_active_flow_grants`] clock (#413 §6).
     pub async fn upsert_flow_grant_at(&self, grant: &FlowGrant, now_ms: i64) -> Result<()> {
+        self.finish_pending_flow_recovery().await?;
         sqlx::query(
             "INSERT INTO flow_delivery
                 (pairing_id, queue_sequence, lease_token, content_hash, file_name, media_type, provider, state, receipt_id, last_resumed_ms, source,
@@ -227,6 +247,9 @@ impl Db {
     /// Refresh the resume clock for an active transfer, never on a status read.
     /// Only an active row is touched; returns whether one was.
     pub async fn touch_active_flow_grant(&self, grant: &FlowGrant, now_ms: i64) -> Result<bool> {
+        if self.flow_recovery.pending() {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "UPDATE flow_delivery SET last_resumed_ms = ?
              WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
@@ -245,6 +268,9 @@ impl Db {
     /// Selection only — the caller decides (e.g. skips a still-running
     /// fetch) and cancels through the guarded [`Self::cancel_flow_grant`].
     pub async fn stale_active_flow_grants(&self, cutoff_ms: i64) -> Result<Vec<FlowGrant>> {
+        if self.flow_recovery.pending() {
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(concat!(
             grant_select_sql!(),
             " WHERE f.state = 'active' AND f.last_resumed_ms < ?
@@ -304,22 +330,38 @@ impl Db {
         pairing_id: &str,
         queue_sequence: i64,
     ) -> Result<Option<FlowGrant>> {
-        let row = sqlx::query(concat!(
-            grant_select_sql!(),
-            " WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ?"
-        ))
-        .bind(node_id)
-        .bind(pairing_id)
-        .bind(queue_sequence)
-        .fetch_optional(self.pool())
-        .await?;
-        Ok(row.map(flow_grant_from_row))
+        loop {
+            let pending = self.flow_recovery.pending();
+            let row = sqlx::query(concat!(
+                grant_select_sql!(),
+                " WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ?"
+            ))
+            .bind(node_id)
+            .bind(pairing_id)
+            .bind(queue_sequence)
+            .fetch_optional(self.pool())
+            .await?;
+            // If the gate opened during this read, the snapshot could be
+            // either pre-recovery or a newly admitted offer. Read it again.
+            if pending && !self.flow_recovery.pending() {
+                continue;
+            }
+            return Ok(row.map(flow_grant_from_row).map(|mut grant| {
+                if pending && grant.state == FlowGrantState::Active {
+                    grant.state = FlowGrantState::Failed;
+                }
+                grant
+            }));
+        }
     }
 
     /// Hashes of Flow items whose durable state still permits/resumes a native
     /// fetch. This is the sole storage-backed protection source for the
     /// flow-blobs GC callback.
     pub async fn active_flow_content_hashes(&self) -> Result<HashSet<[u8; 32]>> {
+        if self.flow_recovery.pending() {
+            return Ok(HashSet::new());
+        }
         let hashes: Vec<Vec<u8>> =
             sqlx::query_scalar("SELECT content_hash FROM flow_delivery WHERE state = 'active'")
                 .fetch_all(self.pool())
@@ -335,6 +377,9 @@ impl Db {
     /// is not part of it, so a re-offer that only swapped the provider ticket
     /// is still the same item.
     pub async fn cancel_flow_grant(&self, grant: &FlowGrant) -> Result<bool> {
+        if self.flow_recovery.pending() {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "UPDATE flow_delivery SET state = 'cancelled'
              WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
@@ -357,6 +402,9 @@ impl Db {
         class: &str,
         retry_after_ms: Option<u64>,
     ) -> Result<bool> {
+        if self.flow_recovery.pending() {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "UPDATE flow_delivery SET state = 'failed', failure_reason = ?, failure_class = ?, retry_after_ms = ?
              WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
@@ -413,12 +461,32 @@ impl Db {
 
     /// Called once before accepting offers. A process restart has lost all fetch owners.
     pub async fn converge_inflight_grants_on_boot(&self) -> Result<u64> {
+        self.flow_recovery.pending.store(true, Ordering::Release);
+        self.finish_pending_flow_recovery().await
+    }
+
+    /// A failed or cancelled write leaves recovery pending. Never bulk-fail
+    /// active rows again after a concurrent fresh offer has passed this gate.
+    async fn finish_pending_flow_recovery(&self) -> Result<u64> {
+        if !self.flow_recovery.pending() {
+            return Ok(0);
+        }
+        let _guard = self.flow_recovery.writer.lock().await;
+        if !self.flow_recovery.pending() {
+            return Ok(0);
+        }
+        // An abandoned sqlx worker must not execute a late bulk UPDATE after
+        // the next writer opens the gate. Roll back on cancellation.
+        let mut tx = self.begin_immediate().await?;
         let result = sqlx::query(
             "UPDATE flow_delivery SET state = 'failed', failure_reason = 'fetch_failed',
-                failure_class = 'transient', retry_after_ms = 2000 WHERE state = 'active'",
+                failure_class = 'transient', retry_after_ms = ? WHERE state = 'active'",
         )
-        .execute(self.pool())
+        .bind(FLOW_RETRY_AFTER_MS as i64)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
+        self.flow_recovery.pending.store(false, Ordering::Release);
         Ok(result.rows_affected())
     }
 
@@ -430,6 +498,26 @@ impl Db {
         queue_sequence: i64,
         lease_token: &str,
     ) -> Result<Option<FlowFailure>> {
+        if self.flow_recovery.pending() {
+            let interrupted: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM flow_delivery f JOIN pairing p ON p.id = f.pairing_id
+                 WHERE p.node_id = ? AND f.pairing_id = ? AND f.queue_sequence = ?
+                   AND f.lease_token = ? AND f.state = 'active')",
+            )
+            .bind(node_id)
+            .bind(pairing_id)
+            .bind(queue_sequence)
+            .bind(lease_token)
+            .fetch_one(self.pool())
+            .await?;
+            if interrupted && self.flow_recovery.pending() {
+                return Ok(Some(FlowFailure {
+                    failure_reason: "fetch_failed".into(),
+                    failure_class: "transient".into(),
+                    retry_after_ms: Some(FLOW_RETRY_AFTER_MS),
+                }));
+            }
+        }
         let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
             "SELECT f.failure_reason, f.failure_class, f.retry_after_ms
              FROM flow_failure f JOIN pairing p ON p.id = f.pairing_id
@@ -455,6 +543,9 @@ impl Db {
     /// or the pairing record having been deleted — can never receive a
     /// completion receipt. #1076: the provider is not rechecked.
     pub async fn complete_flow_grant(&self, grant: &FlowGrant, receipt_id: &str) -> Result<bool> {
+        if self.flow_recovery.pending() {
+            return Ok(false);
+        }
         let result = sqlx::query(
             "UPDATE flow_delivery SET state = 'completed', receipt_id = ?
              WHERE pairing_id = ? AND queue_sequence = ? AND lease_token = ?
@@ -537,6 +628,9 @@ impl Db {
     where
         F: FnOnce(&[u8], &str, i64) -> bool,
     {
+        if self.flow_recovery.pending() {
+            return Ok(FlowDuplicateCompleteOutcome::GrantNotActive);
+        }
         let mut tx = self.begin_immediate().await?;
 
         let direct: Option<(Vec<u8>, String, i64)> =
@@ -728,6 +822,7 @@ impl Db {
         expected_snap: &DbGrantSnapshot,
         now_ms: i64,
     ) -> Result<bool> {
+        self.finish_pending_flow_recovery().await?;
         if expected_snap.state != FlowGrantState::Completed {
             return Ok(false);
         }
@@ -984,6 +1079,64 @@ mod tests {
             failed.map(|f| f.failure_reason),
             (!success).then(|| "storage_full".to_owned())
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_boot_recovery_covers_more_than_the_cache_and_does_not_retire_new_offers() {
+        let db = paired_db("pairing").await;
+        sqlx::query("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<1025)
+            INSERT INTO flow_delivery (pairing_id,queue_sequence,lease_token,content_hash,file_name,media_type,provider,state)
+            SELECT 'pairing',n,'old',zeroblob(32),'photo','image/jpeg','ticket','active' FROM seq")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("CREATE TRIGGER full BEFORE INSERT ON flow_failure BEGIN SELECT RAISE(ABORT,'full'); END")
+            .execute(db.pool()).await.unwrap();
+        assert!(db.converge_inflight_grants_on_boot().await.is_err());
+        let a = grant(1, FlowGrantState::Active, 1);
+        let b = grant(2, FlowGrantState::Active, 1025);
+        assert!(db.upsert_flow_grant(&a).await.is_err());
+        for g in [&a, &b] {
+            let old = db
+                .flow_grant(&g.node_id, "pairing", g.queue_sequence)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(old.state, FlowGrantState::Failed);
+            assert!(!db.cancel_flow_grant(&old).await.unwrap());
+            assert!(!db.complete_flow_grant(&old, "late").await.unwrap());
+            assert!(!db
+                .fail_flow_grant(&old, "storage_full", "permanent", None)
+                .await
+                .unwrap());
+            assert!(db
+                .flow_failure(&[8; 32], "pairing", g.queue_sequence, "old")
+                .await
+                .unwrap()
+                .is_none());
+        }
+        sqlx::query("DROP TRIGGER full")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let (first, second) = tokio::join!(db.upsert_flow_grant(&a), db.upsert_flow_grant(&b));
+        first.unwrap();
+        second.unwrap();
+        for g in [&a, &b] {
+            assert_eq!(
+                db.flow_grant(&g.node_id, "pairing", g.queue_sequence)
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                Some(g)
+            );
+            assert_eq!(
+                db.flow_failure(&g.node_id, "pairing", g.queue_sequence, "old")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .failure_reason,
+                "fetch_failed"
+            );
+        }
     }
 
     #[tokio::test]

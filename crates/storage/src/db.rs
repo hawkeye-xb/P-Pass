@@ -23,6 +23,7 @@ pub(crate) static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migratio
 #[derive(Clone)]
 pub struct Db {
     pool: SqlitePool,
+    pub(crate) flow_recovery: Arc<crate::flow_delivery_repo::FlowRecovery>,
     pairings: PairingIndex,
     /// 配对记录的写入一次只走一个：事务提交和副本更新作为一个整体，
     /// 并发的配对 / 删除不会让副本与库的先后顺序不一致。
@@ -108,6 +109,7 @@ impl Db {
         run_migrations(&pool).await?;
         let db = Db {
             pool,
+            flow_recovery: Arc::default(),
             pairings: Arc::default(),
             pairing_writes: Arc::default(),
             vault: None,
@@ -124,6 +126,7 @@ impl Db {
         run_migrations(&pool).await?;
         let db = Db {
             pool,
+            flow_recovery: Arc::default(),
             pairings: Arc::default(),
             pairing_writes: Arc::default(),
             vault: Some(vault),
