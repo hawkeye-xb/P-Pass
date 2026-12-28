@@ -961,6 +961,10 @@ impl Ingestor {
     }
 
     async fn clear_detached_live_pair_on_move(&self, hash: &[u8], new_rel: &str) -> Result<()> {
+        let probe_error = |source| IndexError::Io {
+            path: self.library_root.clone(),
+            source,
+        };
         let mut removed = false;
         if let Some(pair) = self.db.get_pair_by_primary(hash).await? {
             if pair.pair_kind == PairKind::LivePhoto {
@@ -973,7 +977,8 @@ impl Ingestor {
                         &comp.rel_path,
                         true,
                     )
-                    .await;
+                    .await
+                    .map_err(probe_error)?;
                     if !valid && self.db.delete_asset_pair(&pair.pair_id).await? > 0 {
                         removed = true;
                     }
@@ -991,7 +996,8 @@ impl Ingestor {
                         new_rel,
                         true,
                     )
-                    .await;
+                    .await
+                    .map_err(probe_error)?;
                     if !valid && self.db.delete_asset_pair(&pair.pair_id).await? > 0 {
                         removed = true;
                     }

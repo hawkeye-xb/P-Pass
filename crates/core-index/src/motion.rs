@@ -1,5 +1,6 @@
 //! Live Photo / Motion Photo 入库与重建共享判据与辅助方法（#2264）。
 
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use storage::{AssetMotion, AssetPair, Db, PairKind};
@@ -93,11 +94,99 @@ pub(crate) async fn upsert_pair_and_sync(
     Ok(())
 }
 
+// 媒体解析器将格式不匹配和底层 I/O 故障都折叠为 None。只在核验已有配对时
+// 记录首个底层错误，避免 EXIF / HEIF 等解析分支的回退掩盖故障。
+struct CheckedReader<R> {
+    inner: R,
+    error: Option<io::Error>,
+}
+
+impl<R> CheckedReader<R> {
+    fn record<T>(&mut self, result: io::Result<T>) -> io::Result<T> {
+        result.map_err(|err| {
+            let kind = err.kind();
+            self.error.get_or_insert(err);
+            kind.into()
+        })
+    }
+}
+
+impl<R: Read> Read for CheckedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let result = self.inner.read(buf);
+        self.record(result)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        let result = self.inner.read_exact(buf);
+        self.record(result)
+    }
+}
+
+impl<R: Seek> Seek for CheckedReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let result = self.inner.seek(pos);
+        self.record(result)
+    }
+}
+
+fn checked_content_id(reader: impl Read + Seek) -> io::Result<Option<String>> {
+    let mut reader = CheckedReader {
+        inner: reader,
+        error: None,
+    };
+    let cid = core_media::read_content_identifier_reader(&mut reader);
+    match reader.error {
+        Some(err) => Err(err),
+        None => Ok(cid),
+    }
+}
+
+enum PairFile {
+    Missing,
+    Present(Option<String>),
+}
+
+fn probe_pair_file(
+    path: &Path,
+    read_cid: bool,
+    open: impl FnOnce(&Path) -> io::Result<std::fs::File>,
+) -> io::Result<PairFile> {
+    match std::fs::metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(PairFile::Missing),
+        Err(e) => return Err(e),
+        Ok(meta) if !meta.is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected regular file",
+            ))
+        }
+        Ok(_) => {}
+    }
+    // stat 后文件消失也是本轮不确定，不能将打开失败当成已确认缺失。
+    let cid = if read_cid {
+        checked_content_id(BufReader::new(open(path)?))?
+    } else {
+        None
+    };
+    Ok(PairFile::Present(cid))
+}
+
+async fn run_pair_probe(
+    probe: impl FnOnce() -> io::Result<bool> + Send + 'static,
+) -> io::Result<bool> {
+    tokio::task::spawn_blocking(probe)
+        .await
+        .map_err(io::Error::other)?
+}
+
 /// 核验一组已有 `asset_pair` 在当前磁盘路径上是否仍然有效（#2264）：
 /// - 双侧物理文件均必须存在；
 /// - 若双侧文件均带有同一 Apple `ContentIdentifier`，即便跨目录或已改名也视为有效；
 /// - 否则若同目录同词干且未出现单侧缺失/CID 冲突则视为有效；
 /// - 未发生位移的非 `live:` 显式/快照配对予以保留（除非双侧 CID 明确冲突）。
+///
+/// `Err` 表示本轮无法确认，调用方必须保留配对。
 pub async fn is_live_pair_still_valid(
     library_root: &Path,
     pair_id: &str,
@@ -105,32 +194,29 @@ pub async fn is_live_pair_still_valid(
     primary_rel: &str,
     companion_rel: &str,
     moved_apart: bool,
-) -> bool {
-    let root = library_root.to_path_buf();
-    let p_rel = primary_rel.to_string();
-    let c_rel = companion_rel.to_string();
-    let pid = pair_id.to_string();
-    tokio::task::spawn_blocking(move || {
-        let p_abs = root.join(&p_rel);
-        let c_abs = root.join(&c_rel);
-        if !p_abs.exists() || !c_abs.exists() {
-            return false;
-        }
-        if pair_kind != PairKind::LivePhoto {
-            return true;
-        }
-        let same_stem = same_dir_same_stem(&p_rel, &c_rel);
-        let p_cid = core_media::read_content_identifier(&p_abs);
-        let c_cid = core_media::read_content_identifier(&c_abs);
-        match (p_cid.as_deref(), c_cid.as_deref()) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ if same_stem && p_cid.is_none() && c_cid.is_none() => true,
-            _ if !moved_apart && !pid.starts_with("live:") => true,
-            _ => false,
-        }
+) -> io::Result<bool> {
+    let primary = library_root.join(primary_rel);
+    let companion = library_root.join(companion_rel);
+    let same_stem = same_dir_same_stem(primary_rel, companion_rel);
+    let explicit = !moved_apart && !pair_id.starts_with("live:");
+    run_pair_probe(move || {
+        let live = pair_kind == PairKind::LivePhoto;
+        // 一端缺失也须探测另一端；不确定优先于缺失。
+        let probe = |path: &Path| {
+            probe_pair_file(path, live, |p| std::fs::File::open(p))
+                .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", path.display())))
+        };
+        let (PairFile::Present(p), PairFile::Present(c)) = (probe(&primary)?, probe(&companion)?)
+        else {
+            return Ok(false);
+        };
+        Ok(match (p, c) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            (None, None) => !live || same_stem || explicit,
+            _ => explicit,
+        })
     })
     .await
-    .unwrap_or(false)
 }
 
 /// 针对单个已入库资产，尝试在同目录同词干范围内查找另一半并注册 Live Photo 配对。
@@ -218,4 +304,58 @@ pub(crate) async fn pair_same_dir_stem_for_asset(
         upsert_pair_and_sync(db, library_root, &pair).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FaultyReader {
+        fail_seek: bool,
+    }
+    impl Read for FaultyReader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    impl Seek for FaultyReader {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            if self.fail_seek {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(if matches!(pos, SeekFrom::End(_)) {
+                1024
+            } else {
+                0
+            })
+        }
+    }
+
+    #[test]
+    fn live_pair_probe_does_not_swallow_reader_errors_as_absent_cid() {
+        for (fail_seek, kind) in [
+            (true, io::ErrorKind::BrokenPipe),
+            (false, io::ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(
+                checked_content_id(FaultyReader { fail_seek })
+                    .unwrap_err()
+                    .kind(),
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn live_pair_probe_open_failure_after_stat_is_not_missing() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let result = probe_pair_file(tmp.path(), true, |_| Err(io::ErrorKind::NotFound.into()));
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::NotFound));
+    }
+
+    #[tokio::test]
+    async fn live_pair_probe_task_failure_is_not_invalidity() {
+        let err = run_pair_probe(|| panic!("probe failed")).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+    }
 }

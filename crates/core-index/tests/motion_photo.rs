@@ -1199,28 +1199,26 @@ async fn ingest_companion_mov_aligns_with_primary_dir_and_stem_on_name_collision
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        is_live_pair_still_valid(
-            &lib,
-            &legacy_pair.pair_id,
-            legacy_pair.pair_kind,
-            &legacy_still_rel,
-            &legacy_mov_rel,
-            false,
-        )
-        .await
-    );
-    assert!(
-        is_live_pair_still_valid(
-            &lib,
-            &pair.pair_id,
-            pair.pair_kind,
-            &live_still_rel,
-            &live_mov_rel,
-            false,
-        )
-        .await
-    );
+    assert!(is_live_pair_still_valid(
+        &lib,
+        &legacy_pair.pair_id,
+        legacy_pair.pair_kind,
+        &legacy_still_rel,
+        &legacy_mov_rel,
+        false,
+    )
+    .await
+    .unwrap());
+    assert!(is_live_pair_still_valid(
+        &lib,
+        &pair.pair_id,
+        pair.pair_kind,
+        &live_still_rel,
+        &live_mov_rel,
+        false,
+    )
+    .await
+    .unwrap());
 
     let rebuilt_db = Db::open(&tmp.path().join("rebuilt.sqlite")).await.unwrap();
     rebuild(&rebuilt_db, &lib, &dev).await.unwrap();
@@ -1512,4 +1510,47 @@ async fn companion_placement_reserves_255_byte_budget_on_collision_without_clobb
     assert!(m2_name.len() <= 255, "len={}", m2_name.len());
     assert!(m2_name.ends_with("-1.mov"), "actual={m2_name}");
     assert_eq!(std::fs::read(&utf8_occupied_mov).unwrap(), b"utf8 occupied");
+}
+
+#[tokio::test]
+async fn live_pair_probe_distinguishes_missing_no_cid_and_io_failure_on_either_side() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let probe =
+        |p, c| is_live_pair_still_valid(root, "live:test", PairKind::LivePhoto, p, c, false);
+    std::fs::write(root.join("A.jpg"), jpeg_with_app1_and_tail(b"", b"")).unwrap();
+    assert!(!probe("A.jpg", "A.mov").await.unwrap());
+    std::fs::write(root.join("A.mov"), minimal_quicktime_mov(None, b"test")).unwrap();
+    assert!(probe("A.jpg", "A.mov").await.unwrap());
+    std::fs::rename(root.join("A.mov"), root.join("B.mov")).unwrap();
+    assert!(!probe("A.jpg", "B.mov").await.unwrap());
+    assert!(is_live_pair_still_valid(
+        root,
+        "snapshot",
+        PairKind::LivePhoto,
+        "A.jpg",
+        "B.mov",
+        false
+    )
+    .await
+    .unwrap());
+    std::fs::rename(root.join("B.mov"), root.join("A.mov")).unwrap();
+    std::fs::create_dir(root.join("bad")).unwrap();
+    for (p, c) in [
+        ("bad", "A.mov"),
+        ("A.jpg", "bad"),
+        ("absent", "bad"),
+        ("bad", "absent"),
+    ] {
+        probe(p, c)
+            .await
+            .expect_err("不是普通文件不能判为无 CID 或缺失");
+    }
+    let invalid = "bad\0name";
+    for (p, c) in [(invalid, "A.mov"), ("A.jpg", invalid), ("absent", invalid)] {
+        assert_eq!(
+            probe(p, c).await.unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
 }
